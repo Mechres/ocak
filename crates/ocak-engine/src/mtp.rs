@@ -7,7 +7,7 @@ use ocak_cpu::{gemv, ops};
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
 #[cfg(feature = "hip")]
-use ocak_hip::{HipBuffer, HipIqKernels, HipStream, HipWType};
+use ocak_hip::{HipBuffer, HipGraphExec, HipIqKernels, HipStream, HipWType};
 #[cfg(feature = "vulkan")]
 use ocak_vk::{Buffer, VkContext, WType};
 use std::sync::Arc;
@@ -133,6 +133,9 @@ struct MtpHip {
     argmax_out: HipBuffer,
     xq: HipBuffer,
     xsc: HipBuffer,
+    step_meta: HipBuffer,
+    graph_draft: Option<HipGraphExec>,
+    graph_draft_chain: Option<HipGraphExec>,
 }
 
 #[cfg(feature = "hip")]
@@ -375,8 +378,8 @@ impl MtpDrafter {
             .sum();
         let c = &self.cfg;
         let kv = (self.max_ctx.div_ceil(16) + 1) * 2 * 16 * c.n_head_kv * c.head_dim * 2;
-        // Activation scratch, logits and argmax buffers are small next to the weights.
-        (w + kv) as u64 + 64 * 1024 * 1024
+        // Activation scratch, logits, norms, and argmax buffers are ~3-6 MiB total.
+        (w + kv) as u64 + 8 * 1024 * 1024
     }
 
     /// Attaches a shared HIP context + compiled kernels + `lm_head` weight so MTP drafting runs on HIP.
@@ -475,6 +478,9 @@ impl MtpDrafter {
             argmax_out: mk(1)?,
             xq,
             xsc,
+            step_meta: shared.ctx.alloc_buffer(8).map_err(map_e)?,
+            graph_draft: None,
+            graph_draft_chain: None,
             stream,
             shared,
         });
@@ -741,7 +747,7 @@ impl MtpDrafter {
             return Ok(best[0]);
         }
         #[cfg(feature = "hip")]
-        if let Some(hp) = &self.hip {
+        if let Some(hp) = &mut self.hip {
             if pos >= self.max_ctx {
                 return Err(EngineError::Context("MTP pos >= max_ctx".into()));
             }
@@ -753,45 +759,80 @@ impl MtpDrafter {
             let rb = self.embd.row_bytes();
             let r = token as usize;
             dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut tok_e, ne);
-            let s = &hp.stream;
             hp.tok_e.upload(bytemuck::cast_slice(&tok_e)).map_err(map_e)?;
             if let Some(h) = h_main {
                 hp.h_in.upload(bytemuck::cast_slice(h)).map_err(map_e)?;
+            }
+            let meta = [0u32, pos as u32];
+            hp.step_meta.upload(bytemuck::cast_slice(&meta)).map_err(map_e)?;
+
+            let is_chain = h_main.is_none();
+            let need_capture = if is_chain { hp.graph_draft_chain.is_none() } else { hp.graph_draft.is_none() };
+            if need_capture {
+                let g = hp
+                    .stream
+                    .capture_graph(|s| {
+                        let qmv_s = |buf: &HipBuffer, ty: HipWType, k: u32, m: u32, x_f32: &HipBuffer, y: &HipBuffer, quantize: bool| {
+                            if quantize && ty.uses_q8_act() {
+                                hp.shared.kernels.quant_q8(s, x_f32, &hp.xq, &hp.xsc, k / 32)?;
+                            }
+                            if ty.is_iq() {
+                                hp.shared.iq_kernels.as_ref().unwrap().qmv(
+                                    ty, s, buf, &hp.xq, &hp.xsc, y, hp.shared.iq_tbl.as_ref().unwrap(), k, m, 1,
+                                )
+                            } else {
+                                hp.shared.kernels.qmv(ty, s, buf, x_f32, &hp.xq, &hp.xsc, y, k, m, 1)
+                            }
+                        };
+                        if is_chain {
+                            hp.h_in.copy_from_at_async(0, &hp.h_out, 0, ne * 4, s)?;
+                        }
+                        hp.shared.kernels.rms_norm_at(s, &hp.tok_e, 0, &hp.enorm, &hp.concat, 0, ne as u32, 1, c.eps)?;
+                        hp.shared.kernels.rms_norm_at(s, &hp.h_in, 0, &hp.hnorm, &hp.concat, ne * 4, ne as u32, 1, c.eps)?;
+                        qmv_s(&hp.eh_proj.buf, hp.eh_proj.ty, hp.eh_proj.k, hp.eh_proj.m, &hp.concat, &hp.x, true)?;
+                        hp.shared.kernels.rms_norm(s, &hp.x, &hp.attn_norm, &hp.xn, ne as u32, 1, c.eps)?;
+                        if hp.wq.ty.uses_q8_act() || hp.wk.ty.uses_q8_act() || hp.wv.ty.uses_q8_act() {
+                            hp.shared.kernels.quant_q8(s, &hp.xn, &hp.xq, &hp.xsc, (ne / 32) as u32)?;
+                        }
+                        qmv_s(&hp.wq.buf, hp.wq.ty, hp.wq.k, hp.wq.m, &hp.xn, &hp.qg, false)?;
+                        qmv_s(&hp.wk.buf, hp.wk.ty, hp.wk.k, hp.wk.m, &hp.xn, &hp.k, false)?;
+                        qmv_s(&hp.wv.buf, hp.wv.ty, hp.wv.k, hp.wv.m, &hp.xn, &hp.v, false)?;
+                        hp.shared.hops.split_qg(s, &hp.qg, &hp.q, &hp.q_gate, nh as u32, hd as u32, 1)?;
+                        hp.shared.ops.rms_norm_heads(s, &hp.q, &hp.q_norm, hd as u32, nh as u32, c.eps)?;
+                        hp.shared.ops.rms_norm_heads(s, &hp.k, &hp.k_norm, hd as u32, nkv as u32, c.eps)?;
+                        hp.shared.ops.rope_or_meta(s, &hp.q, nh as u32, hd as u32, c.n_rot as u32, 0, Some(&hp.step_meta), c.rope_base, 1, 1)?;
+                        hp.shared.ops.rope_or_meta(s, &hp.k, nkv as u32, hd as u32, c.n_rot as u32, 0, Some(&hp.step_meta), c.rope_base, 1, 1)?;
+                        hp.shared.ops.kv_write_or_meta(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, 0, Some(&hp.step_meta), kv_dim as u32, 1)?;
+                        hp.shared.ops.attention_prefill_or_meta(s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, 0, Some(&hp.step_meta), 0, 1)?;
+                        hp.shared.hops.mul_sigmoid(s, &hp.attn, &hp.q_gate, (nh * hd) as u32)?;
+                        qmv_s(&hp.wo.buf, hp.wo.ty, hp.wo.k, hp.wo.m, &hp.attn, &hp.o, true)?;
+                        hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.post_attn_norm, &hp.xn, ne as u32, 1, c.eps)?;
+                        if hp.ffn_gate.ty.uses_q8_act() || hp.ffn_up.ty.uses_q8_act() {
+                            hp.shared.kernels.quant_q8(s, &hp.xn, &hp.xq, &hp.xsc, (ne / 32) as u32)?;
+                        }
+                        qmv_s(&hp.ffn_gate.buf, hp.ffn_gate.ty, hp.ffn_gate.k, hp.ffn_gate.m, &hp.xn, &hp.gf, false)?;
+                        qmv_s(&hp.ffn_up.buf, hp.ffn_up.ty, hp.ffn_up.k, hp.ffn_up.m, &hp.xn, &hp.uf, false)?;
+                        hp.shared.ops.swiglu(s, &hp.gf, &hp.uf, &hp.af, c.n_ff as u32)?;
+                        qmv_s(&hp.ffn_down.buf, hp.ffn_down.ty, hp.ffn_down.k, hp.ffn_down.m, &hp.af, &hp.o, true)?;
+                        hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.head_norm, &hp.h_out, ne as u32, 1, c.eps)?;
+                        qmv_s(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, true)?;
+                        hp.shared.ops.argmax(s, &hp.logits, &hp.argmax_pv, &hp.argmax_pi, &hp.argmax_out, c.n_vocab as u32)?;
+                        Ok(())
+                    })
+                    .map_err(map_e)?;
+                if is_chain {
+                    hp.graph_draft_chain = Some(g);
+                } else {
+                    hp.graph_draft = Some(g);
+                }
+            }
+            let graph = if is_chain {
+                hp.graph_draft_chain.as_ref().unwrap()
             } else {
-                hp.h_in.copy_from_at_async(0, &hp.h_out, 0, ne * 4, s).map_err(map_e)?;
-            }
-            hp.shared.kernels.rms_norm_at(s, &hp.tok_e, 0, &hp.enorm, &hp.concat, 0, ne as u32, 1, c.eps).map_err(map_e)?;
-            hp.shared.kernels.rms_norm_at(s, &hp.h_in, 0, &hp.hnorm, &hp.concat, ne * 4, ne as u32, 1, c.eps).map_err(map_e)?;
-            hp.qmv(&hp.eh_proj, &hp.concat, &hp.x, true)?;
-            hp.shared.kernels.rms_norm(s, &hp.x, &hp.attn_norm, &hp.xn, ne as u32, 1, c.eps).map_err(map_e)?;
-            let quant_qkv = hp.wq.ty.uses_q8_act() || hp.wk.ty.uses_q8_act() || hp.wv.ty.uses_q8_act();
-            if quant_qkv {
-                hp.shared.kernels.quant_q8(s, &hp.xn, &hp.xq, &hp.xsc, (ne / 32) as u32).map_err(map_e)?;
-            }
-            hp.qmv(&hp.wq, &hp.xn, &hp.qg, false)?;
-            hp.qmv(&hp.wk, &hp.xn, &hp.k, false)?;
-            hp.qmv(&hp.wv, &hp.xn, &hp.v, false)?;
-            hp.shared.hops.split_qg(s, &hp.qg, &hp.q, &hp.q_gate, nh as u32, hd as u32, 1).map_err(map_e)?;
-            hp.shared.ops.rms_norm_heads(s, &hp.q, &hp.q_norm, hd as u32, nh as u32, c.eps).map_err(map_e)?;
-            hp.shared.ops.rms_norm_heads(s, &hp.k, &hp.k_norm, hd as u32, nkv as u32, c.eps).map_err(map_e)?;
-            hp.shared.ops.rope(s, &hp.q, nh as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1, 1).map_err(map_e)?;
-            hp.shared.ops.rope(s, &hp.k, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1, 1).map_err(map_e)?;
-            hp.shared.ops.kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1).map_err(map_e)?;
-            hp.shared.ops.attention_prefill(s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1).map_err(map_e)?;
-            hp.shared.hops.mul_sigmoid(s, &hp.attn, &hp.q_gate, (nh * hd) as u32).map_err(map_e)?;
-            hp.qmv(&hp.wo, &hp.attn, &hp.o, true)?;
-            hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.post_attn_norm, &hp.xn, ne as u32, 1, c.eps).map_err(map_e)?;
-            if hp.ffn_gate.ty.uses_q8_act() || hp.ffn_up.ty.uses_q8_act() {
-                hp.shared.kernels.quant_q8(s, &hp.xn, &hp.xq, &hp.xsc, (ne / 32) as u32).map_err(map_e)?;
-            }
-            hp.qmv(&hp.ffn_gate, &hp.xn, &hp.gf, false)?;
-            hp.qmv(&hp.ffn_up, &hp.xn, &hp.uf, false)?;
-            hp.shared.ops.swiglu(s, &hp.gf, &hp.uf, &hp.af, c.n_ff as u32).map_err(map_e)?;
-            hp.qmv(&hp.ffn_down, &hp.af, &hp.o, true)?;
-            hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.head_norm, &hp.h_out, ne as u32, 1, c.eps).map_err(map_e)?;
-            hp.qmv_buf(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, true)?;
-            hp.shared.ops.argmax(s, &hp.logits, &hp.argmax_pv, &hp.argmax_pi, &hp.argmax_out, c.n_vocab as u32).map_err(map_e)?;
-            s.synchronize().map_err(map_e)?;
+                hp.graph_draft.as_ref().unwrap()
+            };
+            graph.launch(&hp.stream).map_err(map_e)?;
+            hp.stream.synchronize().map_err(map_e)?;
             let mut best = [0u32; 1];
             hp.argmax_out.download(bytemuck::cast_slice_mut(&mut best)).map_err(map_e)?;
             return Ok(best[0]);

@@ -104,7 +104,7 @@ pub struct HipExec {
     pt_buf: HipBuffer,
     pt_last: Vec<u32>,
     max_pages: usize,
-    // Scratch buffers sized for PREFILL_BATCH
+    // Scratch buffers sized for PREFILL_BATCH (mixer & FFN groups aliased in one arena)
     toks_buf: HipBuffer,
     x: HipBuffer,
     xn: HipBuffer,
@@ -117,6 +117,7 @@ pub struct HipExec {
     attn: HipBuffer,
     o: HipBuffer,
     bcx: HipBuffer,
+    sc_out: HipBuffer,
     qkv_raw: HipBuffer,
     qkv_conv: HipBuffer,
     z_buf: HipBuffer,
@@ -147,6 +148,7 @@ pub struct HipExec {
     argmax_out: HipBuffer,
     // Speculative verify scratch & recurrent state rollback snapshots (allocated lazily on first verify)
     rec_snaps: Option<Vec<(HipBuffer, Option<HipBuffer>)>>,
+    rec_snap_slots: usize,
     verify_logits: Option<HipBuffer>,
     verify_argmax: Option<HipBuffer>,
     logits: Vec<f32>,
@@ -179,26 +181,72 @@ pub(crate) fn hip_wtype(ty: GgmlType) -> Result<HipWType, EngineError> {
     }
 }
 
-fn upload_f32(ctx: &Arc<HipContext>, g: &GgufFile, name: &str) -> Result<HipBuffer, EngineError> {
+fn align256(n: usize) -> usize {
+    (n + 255) & !255
+}
+
+fn default_mtp_drafts() -> usize {
+    std::env::var("OCAK_MTP_DRAFTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, MAX_VERIFY - 1)
+}
+
+/// Bump-allocates all model weights and 1D f32 tensors inside one contiguous `HipBuffer` slab
+/// to eliminate ROCm per-allocation padding/fragmentation across hundreds of tensors.
+struct WeightSlab {
+    ctx: Arc<HipContext>,
+    slab: HipBuffer,
+    off: usize,
+}
+
+impl WeightSlab {
+    fn new(ctx: &Arc<HipContext>, total_bytes: usize) -> Result<Self, EngineError> {
+        let slab = ctx
+            .alloc_buffer(total_bytes.max(256))
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        Ok(Self { ctx: Arc::clone(ctx), slab, off: 0 })
+    }
+
+    fn alloc_and_upload(&mut self, bytes: &[u8]) -> Result<HipBuffer, EngineError> {
+        let off = align256(self.off);
+        let end = off + bytes.len();
+        if end <= self.slab.size() {
+            let sub = self
+                .slab
+                .sub_buffer(off, bytes.len())
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            if !bytes.is_empty() {
+                sub.upload(bytes)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+            }
+            self.off = end;
+            Ok(sub)
+        } else {
+            self.ctx
+                .buffer_from_slice(bytes)
+                .map_err(|e| EngineError::Backend(e.to_string()))
+        }
+    }
+}
+
+fn upload_f32(slab: &mut WeightSlab, g: &GgufFile, name: &str) -> Result<HipBuffer, EngineError> {
     let ti = g
         .tensor(name)
         .ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))?;
     let data = g.tensor_to_f32(ti);
-    ctx.buffer_from_slice(&data)
-        .map_err(|e| EngineError::Backend(e.to_string()))
+    slab.alloc_and_upload(bytemuck::cast_slice(&data))
 }
 
 fn upload_weight(
-    ctx: &Arc<HipContext>,
+    slab: &mut WeightSlab,
     g: &GgufFile,
     ti: &TensorInfo,
 ) -> Result<HipWeight, EngineError> {
     let ty = hip_wtype(ti.ty)?;
     let raw = g.tensor_data(ti);
-    let buf = Arc::new(
-        ctx.buffer_from_slice(raw)
-            .map_err(|e| EngineError::Backend(e.to_string()))?,
-    );
+    let buf = Arc::new(slab.alloc_and_upload(raw)?);
     Ok(HipWeight {
         buf,
         ty,
@@ -210,6 +258,67 @@ fn upload_weight(
 fn req_tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineError> {
     g.tensor(name)
         .ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))
+}
+
+fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
+    let raw_sz = |name: &str| -> usize {
+        g.tensor(name).map_or(0, |ti| align256(g.tensor_data(ti).len()))
+    };
+    let f32_sz = |name: &str| -> usize {
+        g.tensor(name).map_or(0, |ti| align256(ti.n_elems() as usize * 4))
+    };
+    let mut total = 0usize;
+    for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
+        let p = |s: &str| format!("blk.{i}.{s}");
+        match kind {
+            LayerKind::FullAttn { qk_norm, head_gate, .. } => {
+                for s in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"] {
+                    total += raw_sz(&p(s));
+                }
+                if head_gate {
+                    total += raw_sz(&p("attn_gate.weight"));
+                }
+                if cfg.qkv_bias {
+                    for s in ["attn_q.bias", "attn_k.bias", "attn_v.bias"] {
+                        total += f32_sz(&p(s));
+                    }
+                }
+                if qk_norm {
+                    total += f32_sz(&p("attn_q_norm.weight"));
+                    total += f32_sz(&p("attn_k_norm.weight"));
+                }
+            }
+            LayerKind::ShortConv { .. } => {
+                total += raw_sz(&p("shortconv.in_proj.weight"));
+                total += raw_sz(&p("shortconv.out_proj.weight"));
+                total += f32_sz(&p("shortconv.conv.weight"));
+            }
+            LayerKind::DeltaNet { .. } => {
+                for s in ["attn_qkv.weight", "attn_gate.weight", "ssm_alpha.weight", "ssm_beta.weight", "ssm_out.weight"] {
+                    total += raw_sz(&p(s));
+                }
+                for s in ["ssm_conv1d.weight", "ssm_dt.bias", "ssm_a", "ssm_norm.weight"] {
+                    total += f32_sz(&p(s));
+                }
+            }
+        }
+        total += f32_sz(&p("attn_norm.weight"));
+        total += f32_sz(&p(&cfg.ffn_norm_suffix));
+        if cfg.has_post_norms {
+            total += f32_sz(&p("post_attention_norm.weight"));
+            total += f32_sz(&p("post_ffw_norm.weight"));
+        }
+        for s in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+            total += raw_sz(&p(s));
+        }
+    }
+    total += raw_sz("token_embd.weight");
+    total += f32_sz(&cfg.output_norm_name);
+    total += f32_sz("rope_freqs.weight");
+    if !cfg.tied_output {
+        total += raw_sz("output.weight");
+    }
+    total
 }
 
 impl HipExec {
@@ -250,6 +359,8 @@ impl HipExec {
                 .map_err(|e| EngineError::Backend(e.to_string()))
         };
 
+        let mut slab = WeightSlab::new(&ctx, estimate_weight_slab_bytes(&g, &cfg))?;
+
         let mut max_conv_ch = 4usize;
         let mut max_v_dim = 4usize;
         let mut max_v_heads = 4usize;
@@ -273,23 +384,31 @@ impl HipExec {
                     if gated_q {
                         has_gated_q = true;
                     }
-                    let opt_bias = |s: &str| -> Result<Option<HipBuffer>, EngineError> {
-                        if cfg.qkv_bias && g.tensor(&p(s)).is_some() {
-                            Ok(Some(upload_f32(&ctx, &g, &p(s))?))
-                        } else {
-                            Ok(None)
-                        }
+                    let bq = if cfg.qkv_bias && g.tensor(&p("attn_q.bias")).is_some() {
+                        Some(upload_f32(&mut slab, &g, &p("attn_q.bias"))?)
+                    } else {
+                        None
+                    };
+                    let bk = if cfg.qkv_bias && g.tensor(&p("attn_k.bias")).is_some() {
+                        Some(upload_f32(&mut slab, &g, &p("attn_k.bias"))?)
+                    } else {
+                        None
+                    };
+                    let bv = if cfg.qkv_bias && g.tensor(&p("attn_v.bias")).is_some() {
+                        Some(upload_f32(&mut slab, &g, &p("attn_v.bias"))?)
+                    } else {
+                        None
                     };
                     HipMixer::FullAttn {
-                        wq: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_q.weight"))?)?,
-                        wk: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_k.weight"))?)?,
-                        wv: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_v.weight"))?)?,
-                        wo: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_output.weight"))?)?,
-                        bq: opt_bias("attn_q.bias")?,
-                        bk: opt_bias("attn_k.bias")?,
-                        bv: opt_bias("attn_v.bias")?,
-                        q_norm: if qk_norm { Some(upload_f32(&ctx, &g, &p("attn_q_norm.weight"))?) } else { None },
-                        k_norm: if qk_norm { Some(upload_f32(&ctx, &g, &p("attn_k_norm.weight"))?) } else { None },
+                        wq: upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_q.weight"))?)?,
+                        wk: upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_k.weight"))?)?,
+                        wv: upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_v.weight"))?)?,
+                        wo: upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_output.weight"))?)?,
+                        bq,
+                        bk,
+                        bv,
+                        q_norm: if qk_norm { Some(upload_f32(&mut slab, &g, &p("attn_q_norm.weight"))?) } else { None },
+                        k_norm: if qk_norm { Some(upload_f32(&mut slab, &g, &p("attn_k_norm.weight"))?) } else { None },
                         gated_q,
                         n_head_kv: n_head_kv as u32,
                         kv_layer_idx,
@@ -297,7 +416,7 @@ impl HipExec {
                         rope_base,
                         use_rope_factors,
                         head_gate_w: if head_gate {
-                            Some(upload_weight(&ctx, &g, req_tensor(&g, &p("attn_gate.weight"))?)?)
+                            Some(upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_gate.weight"))?)?)
                         } else {
                             None
                         },
@@ -308,9 +427,9 @@ impl HipExec {
                     let state = mk_f32(cfg.n_embd * (l_cache - 1))?;
                     state.zero().map_err(|e| EngineError::Backend(e.to_string()))?;
                     HipMixer::ShortConv {
-                        in_proj: upload_weight(&ctx, &g, req_tensor(&g, &p("shortconv.in_proj.weight"))?)?,
-                        out_proj: upload_weight(&ctx, &g, req_tensor(&g, &p("shortconv.out_proj.weight"))?)?,
-                        conv_w: upload_f32(&ctx, &g, &p("shortconv.conv.weight"))?,
+                        in_proj: upload_weight(&mut slab, &g, req_tensor(&g, &p("shortconv.in_proj.weight"))?)?,
+                        out_proj: upload_weight(&mut slab, &g, req_tensor(&g, &p("shortconv.out_proj.weight"))?)?,
+                        conv_w: upload_f32(&mut slab, &g, &p("shortconv.conv.weight"))?,
                         state,
                         l_cache: l_cache as u32,
                     }
@@ -331,15 +450,15 @@ impl HipExec {
                     conv_state.zero().map_err(|e| EngineError::Backend(e.to_string()))?;
                     ssm_state.zero().map_err(|e| EngineError::Backend(e.to_string()))?;
                     HipMixer::DeltaNet {
-                        wqkv: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_qkv.weight"))?)?,
-                        wgate: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_gate.weight"))?)?,
-                        walpha: upload_weight(&ctx, &g, req_tensor(&g, &p("ssm_alpha.weight"))?)?,
-                        wbeta: upload_weight(&ctx, &g, req_tensor(&g, &p("ssm_beta.weight"))?)?,
-                        wout: upload_weight(&ctx, &g, req_tensor(&g, &p("ssm_out.weight"))?)?,
-                        conv_w: upload_f32(&ctx, &g, &p("ssm_conv1d.weight"))?,
-                        dt_bias: upload_f32(&ctx, &g, &p("ssm_dt.bias"))?,
-                        ssm_a: upload_f32(&ctx, &g, &p("ssm_a"))?,
-                        ssm_norm: upload_f32(&ctx, &g, &p("ssm_norm.weight"))?,
+                        wqkv: upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_qkv.weight"))?)?,
+                        wgate: upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_gate.weight"))?)?,
+                        walpha: upload_weight(&mut slab, &g, req_tensor(&g, &p("ssm_alpha.weight"))?)?,
+                        wbeta: upload_weight(&mut slab, &g, req_tensor(&g, &p("ssm_beta.weight"))?)?,
+                        wout: upload_weight(&mut slab, &g, req_tensor(&g, &p("ssm_out.weight"))?)?,
+                        conv_w: upload_f32(&mut slab, &g, &p("ssm_conv1d.weight"))?,
+                        dt_bias: upload_f32(&mut slab, &g, &p("ssm_dt.bias"))?,
+                        ssm_a: upload_f32(&mut slab, &g, &p("ssm_a"))?,
+                        ssm_norm: upload_f32(&mut slab, &g, &p("ssm_norm.weight"))?,
                         conv_state,
                         ssm_state,
                         n_k_heads: n_k_heads as u32,
@@ -352,36 +471,36 @@ impl HipExec {
             };
 
             layers.push(HipLayer {
-                attn_norm: upload_f32(&ctx, &g, &p("attn_norm.weight"))?,
-                ffn_norm: upload_f32(&ctx, &g, &p(&cfg.ffn_norm_suffix))?,
+                attn_norm: upload_f32(&mut slab, &g, &p("attn_norm.weight"))?,
+                ffn_norm: upload_f32(&mut slab, &g, &p(&cfg.ffn_norm_suffix))?,
                 post_attn_norm: if cfg.has_post_norms {
-                    Some(upload_f32(&ctx, &g, &p("post_attention_norm.weight"))?)
+                    Some(upload_f32(&mut slab, &g, &p("post_attention_norm.weight"))?)
                 } else {
                     None
                 },
                 post_ffw_norm: if cfg.has_post_norms {
-                    Some(upload_f32(&ctx, &g, &p("post_ffw_norm.weight"))?)
+                    Some(upload_f32(&mut slab, &g, &p("post_ffw_norm.weight"))?)
                 } else {
                     None
                 },
                 mixer,
-                gate: upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_gate.weight"))?)?,
-                up: upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_up.weight"))?)?,
-                down: upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_down.weight"))?)?,
+                gate: upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate.weight"))?)?,
+                up: upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_up.weight"))?)?,
+                down: upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_down.weight"))?)?,
             });
         }
 
-        let embd = upload_weight(&ctx, &g, req_tensor(&g, "token_embd.weight")?)?;
-        let out_norm = upload_f32(&ctx, &g, &cfg.output_norm_name)?;
+        let embd = upload_weight(&mut slab, &g, req_tensor(&g, "token_embd.weight")?)?;
+        let out_norm = upload_f32(&mut slab, &g, &cfg.output_norm_name)?;
         let rope_factors = if g.tensor("rope_freqs.weight").is_some() {
-            upload_f32(&ctx, &g, "rope_freqs.weight")?
+            upload_f32(&mut slab, &g, "rope_freqs.weight")?
         } else {
             mk_f32(cfg.head_dim / 2)?
         };
         let output = if cfg.tied_output {
             None
         } else {
-            Some(upload_weight(&ctx, &g, req_tensor(&g, "output.weight")?)?)
+            Some(upload_weight(&mut slab, &g, req_tensor(&g, "output.weight")?)?)
         };
 
         let has_iq = embd.ty.is_iq()
@@ -443,6 +562,65 @@ impl HipExec {
             .alloc_buffer((max_q_elems / 32).max(1) * 16)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
 
+        // Alias disjoint mixer (FullAttn / ShortConv / DeltaNet) and FFN scratch buffers into one arena.
+        let f32_b = |elems: usize| align256(elems.max(4) * 4);
+        let qg_b = f32_b(if has_gated_q { 2 * q_dim * PREFILL_BATCH } else { 4 });
+        let q_b = f32_b(q_dim * PREFILL_BATCH);
+        let q_gate_b = f32_b(if has_gated_q { q_dim * PREFILL_BATCH } else { 4 });
+        let hg_b = f32_b(cfg.n_head * PREFILL_BATCH);
+        let kv_b = f32_b(kv_dim * PREFILL_BATCH);
+        let g_attn = qg_b + q_b + q_gate_b + hg_b + kv_b * 2 + q_b;
+
+        let bcx_b = f32_b(if has_shortconv { 3 * cfg.n_embd * PREFILL_BATCH } else { 4 });
+        let sc_out_b = f32_b(if has_shortconv { cfg.n_embd * PREFILL_BATCH } else { 4 });
+        let g_sc = bcx_b + sc_out_b;
+
+        let conv_b = f32_b(max_conv_ch * PREFILL_BATCH);
+        let vdim_b = f32_b(max_v_dim * PREFILL_BATCH);
+        let vhd_b = f32_b(max_v_heads * PREFILL_BATCH);
+        let g_dn = conv_b * 2 + vdim_b * 3 + vhd_b * 2;
+
+        let ff_b = f32_b(cfg.n_ff * PREFILL_BATCH);
+        // swiglu is elementwise (act[i] = silu(gate[i]) * up[i]), so act aliases gate in-place.
+        let g_ffn = ff_b * 2;
+
+        let arena = ctx
+            .alloc_buffer(g_attn.max(g_sc).max(g_dn).max(g_ffn))
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let slice = |off: &mut usize, bytes: usize| -> Result<HipBuffer, EngineError> {
+            let b = arena
+                .sub_buffer(*off, bytes)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            *off += bytes;
+            Ok(b)
+        };
+        let mut a = 0usize;
+        let qg = slice(&mut a, qg_b)?;
+        let q = slice(&mut a, q_b)?;
+        let q_gate = slice(&mut a, q_gate_b)?;
+        let head_gate_buf = slice(&mut a, hg_b)?;
+        let k = slice(&mut a, kv_b)?;
+        let v = slice(&mut a, kv_b)?;
+        let attn = slice(&mut a, q_b)?;
+
+        let mut a = 0usize;
+        let bcx = slice(&mut a, bcx_b)?;
+        let sc_out = slice(&mut a, sc_out_b)?;
+
+        let mut a = 0usize;
+        let qkv_raw = slice(&mut a, conv_b)?;
+        let qkv_conv = slice(&mut a, conv_b)?;
+        let z_buf = slice(&mut a, vdim_b)?;
+        let alpha_buf = slice(&mut a, vhd_b)?;
+        let beta_buf = slice(&mut a, vhd_b)?;
+        let dn_out = slice(&mut a, vdim_b)?;
+        let dn_norm = slice(&mut a, vdim_b)?;
+
+        let mut a = 0usize;
+        let gate = slice(&mut a, ff_b)?;
+        let up = slice(&mut a, ff_b)?;
+        let act = gate.clone();
+
         Ok(Self {
             ctx: Arc::clone(&ctx),
             stream,
@@ -471,28 +649,31 @@ impl HipExec {
                 .map_err(|e| EngineError::Backend(e.to_string()))?,
             x: mk_f32(cfg.n_embd * PREFILL_BATCH)?,
             xn: mk_f32(cfg.n_embd * PREFILL_BATCH)?,
-            qg: mk_f32(if has_gated_q { 2 * q_dim * PREFILL_BATCH } else { 4 })?,
-            q: mk_f32(q_dim * PREFILL_BATCH)?,
-            q_gate: mk_f32(if has_gated_q { q_dim * PREFILL_BATCH } else { 4 })?,
-            head_gate_buf: mk_f32(cfg.n_head * PREFILL_BATCH)?,
-            k: mk_f32(kv_dim * PREFILL_BATCH)?,
-            v: mk_f32(kv_dim * PREFILL_BATCH)?,
-            attn: mk_f32(q_dim * PREFILL_BATCH)?,
+            qg,
+            q,
+            q_gate,
+            head_gate_buf,
+            k,
+            v,
+            attn,
             o: mk_f32(cfg.n_embd * PREFILL_BATCH)?,
-            bcx: mk_f32(if has_shortconv { 3 * cfg.n_embd * PREFILL_BATCH } else { 4 })?,
-            qkv_raw: mk_f32(max_conv_ch * PREFILL_BATCH)?,
-            qkv_conv: mk_f32(max_conv_ch * PREFILL_BATCH)?,
-            z_buf: mk_f32(max_v_dim * PREFILL_BATCH)?,
-            alpha_buf: mk_f32(max_v_heads * PREFILL_BATCH)?,
-            beta_buf: mk_f32(max_v_heads * PREFILL_BATCH)?,
-            dn_out: mk_f32(max_v_dim * PREFILL_BATCH)?,
-            dn_norm: mk_f32(max_v_dim * PREFILL_BATCH)?,
-            gate: mk_f32(cfg.n_ff * PREFILL_BATCH)?,
-            up: mk_f32(cfg.n_ff * PREFILL_BATCH)?,
-            act: mk_f32(cfg.n_ff * PREFILL_BATCH)?,
+            bcx,
+            sc_out,
+            qkv_raw,
+            qkv_conv,
+            z_buf,
+            alpha_buf,
+            beta_buf,
+            dn_out,
+            dn_norm,
+            gate,
+            up,
+            act,
             xq,
             xsc,
-            split_buf: mk_f32(PREFILL_BATCH * cfg.n_embd.max(q_dim).max(max_v_dim) * 4)?,
+            // Split-K only activates for small-m projections (gx * gy < 40); 8 MiB suffices and
+            // qmm_with_split clamps n_splits to the buffer size.
+            split_buf: mk_f32(2 * 1024 * 1024)?,
             attn_part_out: mk_f32(cfg.n_head * DECODE_ATTN_SPLITS as usize * cfg.head_dim)?,
             attn_part_ml: mk_f32(cfg.n_head * DECODE_ATTN_SPLITS as usize * 2)?,
             step_meta: ctx
@@ -507,6 +688,7 @@ impl HipExec {
             argmax_pi: mk_f32(256)?,
             argmax_out: mk_f32(1)?,
             rec_snaps: None,
+            rec_snap_slots: 0,
             verify_logits: None,
             verify_argmax: None,
             logits: vec![0f32; cfg.n_vocab],
@@ -688,8 +870,8 @@ impl HipExec {
                 }
                 HipMixer::ShortConv { in_proj, out_proj, conv_w, state, l_cache } => {
                     self.qmv(in_proj, s, &self.xn, &self.bcx)?;
-                    self.hops.shortconv_step_q8(s, &self.bcx, conv_w, state, &self.gate, &self.xq, &self.xsc, ne, *l_cache)?;
-                    self.qmv(out_proj, s, &self.gate, &self.o)?;
+                    self.hops.shortconv_step_q8(s, &self.bcx, conv_w, state, &self.sc_out, &self.xq, &self.xsc, ne, *l_cache)?;
+                    self.qmv(out_proj, s, &self.sc_out, &self.o)?;
                 }
                 HipMixer::DeltaNet {
                     wqkv, wgate, walpha, wbeta, wout, conv_w, dt_bias, ssm_a, ssm_norm,
@@ -763,10 +945,13 @@ impl HipExec {
         Ok(())
     }
 
-    fn ensure_rec_snaps(&mut self) -> Result<(), EngineError> {
-        if self.rec_snaps.is_some() {
+    fn ensure_rec_snaps(&mut self, min_slots: usize) -> Result<(), EngineError> {
+        let want = min_slots.max(default_mtp_drafts()).clamp(1, MAX_VERIFY - 1);
+        if self.rec_snaps.is_some() && self.rec_snap_slots >= want {
             return Ok(());
         }
+        // Reallocating snapshot buffers invalidates any captured verify graphs.
+        self.graph_verify_argmax = [None, None, None];
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         let mut snaps = Vec::new();
         for l in &self.layers {
@@ -775,15 +960,15 @@ impl HipExec {
                     snaps.push((self.ctx.alloc_buffer(state.size()).map_err(map_e)?, None));
                 }
                 HipMixer::DeltaNet { conv_state, ssm_state, .. } => {
-                    let n_slots = MAX_VERIFY - 1;
-                    let cs = self.ctx.alloc_buffer(conv_state.size() * n_slots).map_err(map_e)?;
-                    let ss = self.ctx.alloc_buffer(ssm_state.size() * n_slots).map_err(map_e)?;
+                    let cs = self.ctx.alloc_buffer(conv_state.size() * want).map_err(map_e)?;
+                    let ss = self.ctx.alloc_buffer(ssm_state.size() * want).map_err(map_e)?;
                     snaps.push((cs, Some(ss)));
                 }
                 HipMixer::FullAttn { .. } => {}
             }
         }
         self.rec_snaps = Some(snaps);
+        self.rec_snap_slots = want;
         Ok(())
     }
 
@@ -840,11 +1025,29 @@ impl HipExec {
                             .quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
                     }
                     let q_dst = if *gated_q { &self.qg } else { &self.q };
-                    self.qmm(wq, s, &self.xn, q_dst, b)?;
-                    self.qmm(wk, s, &self.xn, &self.k, b)?;
-                    self.qmm(wv, s, &self.xn, &self.v, b)?;
-                    if let Some(hgw) = head_gate_w {
-                        self.qmm(hgw, s, &self.xn, &self.head_gate_buf, b)?;
+                    if use_meta {
+                        let sb = &self.stream_b;
+                        let sc = &self.stream_c;
+                        self.ev_fork.record(s)?;
+                        sb.wait_event(&self.ev_fork)?;
+                        sc.wait_event(&self.ev_fork)?;
+                        self.qmm(wq, s, &self.xn, q_dst, b)?;
+                        self.qmm(wk, sb, &self.xn, &self.k, b)?;
+                        self.qmm(wv, sc, &self.xn, &self.v, b)?;
+                        if let Some(hgw) = head_gate_w {
+                            self.qmm(hgw, sc, &self.xn, &self.head_gate_buf, b)?;
+                        }
+                        self.ev_join_b.record(sb)?;
+                        self.ev_join_c.record(sc)?;
+                        s.wait_event(&self.ev_join_b)?;
+                        s.wait_event(&self.ev_join_c)?;
+                    } else {
+                        self.qmm(wq, s, &self.xn, q_dst, b)?;
+                        self.qmm(wk, s, &self.xn, &self.k, b)?;
+                        self.qmm(wv, s, &self.xn, &self.v, b)?;
+                        if let Some(hgw) = head_gate_w {
+                            self.qmm(hgw, s, &self.xn, &self.head_gate_buf, b)?;
+                        }
                     }
 
                     if *gated_q {
@@ -887,12 +1090,12 @@ impl HipExec {
                         self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
                     }
                     self.qmm(in_proj, s, &self.xn, &self.bcx, b)?;
-                    self.hops.shortconv_step(s, &self.bcx, conv_w, state, &self.gate, ne, *l_cache, b)?;
+                    self.hops.shortconv_step(s, &self.bcx, conv_w, state, &self.sc_out, ne, *l_cache, b)?;
                     rec_snap_idx += 1;
                     if out_proj.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.gate, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
+                        self.kernels.quant_q8(s, &self.sc_out, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
                     }
-                    self.qmm(out_proj, s, &self.gate, &self.o, b)?;
+                    self.qmm(out_proj, s, &self.sc_out, &self.o, b)?;
                 }
                 HipMixer::DeltaNet {
                     wqkv, wgate, walpha, wbeta, wout, conv_w, dt_bias, ssm_a, ssm_norm,
@@ -901,10 +1104,26 @@ impl HipExec {
                     if wqkv.ty.uses_q8_act() || wgate.ty.uses_q8_act() || walpha.ty.uses_q8_act() || wbeta.ty.uses_q8_act() {
                         self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
                     }
-                    self.qmm(wqkv, s, &self.xn, &self.qkv_raw, b)?;
-                    self.qmm(wgate, s, &self.xn, &self.z_buf, b)?;
-                    self.qmm(walpha, s, &self.xn, &self.alpha_buf, b)?;
-                    self.qmm(wbeta, s, &self.xn, &self.beta_buf, b)?;
+                    if use_meta {
+                        let sb = &self.stream_b;
+                        let sc = &self.stream_c;
+                        self.ev_fork.record(s)?;
+                        sb.wait_event(&self.ev_fork)?;
+                        sc.wait_event(&self.ev_fork)?;
+                        self.qmm(wqkv, s, &self.xn, &self.qkv_raw, b)?;
+                        self.qmm(wgate, sb, &self.xn, &self.z_buf, b)?;
+                        self.qmm(walpha, sc, &self.xn, &self.alpha_buf, b)?;
+                        self.qmm(wbeta, sc, &self.xn, &self.beta_buf, b)?;
+                        self.ev_join_b.record(sb)?;
+                        self.ev_join_c.record(sc)?;
+                        s.wait_event(&self.ev_join_b)?;
+                        s.wait_event(&self.ev_join_c)?;
+                    } else {
+                        self.qmm(wqkv, s, &self.xn, &self.qkv_raw, b)?;
+                        self.qmm(wgate, s, &self.xn, &self.z_buf, b)?;
+                        self.qmm(walpha, s, &self.xn, &self.alpha_buf, b)?;
+                        self.qmm(wbeta, s, &self.xn, &self.beta_buf, b)?;
+                    }
 
                     if snap_after && (2..=MAX_VERIFY as u32).contains(&b) {
                         let snaps = self.rec_snaps.as_ref().unwrap();
@@ -944,8 +1163,18 @@ impl HipExec {
             if l.gate.ty.uses_q8_act() || l.up.ty.uses_q8_act() {
                 self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
             }
-            self.qmm(&l.gate, s, &self.xn, &self.gate, b)?;
-            self.qmm(&l.up, s, &self.xn, &self.up, b)?;
+            if use_meta {
+                let sb = &self.stream_b;
+                self.ev_fork.record(s)?;
+                sb.wait_event(&self.ev_fork)?;
+                self.qmm(&l.gate, s, &self.xn, &self.gate, b)?;
+                self.qmm(&l.up, sb, &self.xn, &self.up, b)?;
+                self.ev_join_b.record(sb)?;
+                s.wait_event(&self.ev_join_b)?;
+            } else {
+                self.qmm(&l.gate, s, &self.xn, &self.gate, b)?;
+                self.qmm(&l.up, s, &self.xn, &self.up, b)?;
+            }
             self.ops.swiglu(s, &self.gate, &self.up, &self.act, (batch * self.cfg.n_ff) as u32)?;
 
             if l.down.ty.uses_q8_act() {
@@ -1273,7 +1502,7 @@ impl Executor for HipExec {
         if !(2..=MAX_VERIFY).contains(&n) {
             return Ok(None);
         }
-        self.ensure_rec_snaps()?;
+        self.ensure_rec_snaps(n - 1)?;
         self.ensure_verify_bufs()?;
         self.sync_page_table(page_table)?;
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
@@ -1334,7 +1563,7 @@ impl Executor for HipExec {
         if !(2..=MAX_VERIFY).contains(&n) {
             return Ok(None);
         }
-        self.ensure_rec_snaps()?;
+        self.ensure_rec_snaps(n - 1)?;
         self.ensure_verify_bufs()?;
         self.sync_page_table(page_table)?;
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
@@ -1410,7 +1639,7 @@ impl Executor for HipExec {
     }
 
     fn snapshot_recurrent(&mut self) -> Result<(), EngineError> {
-        self.ensure_rec_snaps()?;
+        self.ensure_rec_snaps(1)?;
         let snaps = self.rec_snaps.as_ref().unwrap();
         if snaps.is_empty() {
             return Ok(());
@@ -1487,12 +1716,13 @@ impl Executor for HipExec {
 
     fn mtp_hip_verify_bytes(&self) -> u64 {
         // Mirrors ensure_rec_snaps + ensure_verify_bufs.
+        let n_slots = default_mtp_drafts();
         let snaps: usize = self
             .layers
             .iter()
             .map(|l| match &l.mixer {
                 HipMixer::ShortConv { state, .. } => state.size(),
-                HipMixer::DeltaNet { conv_state, ssm_state, .. } => (conv_state.size() + ssm_state.size()) * (MAX_VERIFY - 1),
+                HipMixer::DeltaNet { conv_state, ssm_state, .. } => (conv_state.size() + ssm_state.size()) * n_slots,
                 HipMixer::FullAttn { .. } => 0,
             })
             .sum();

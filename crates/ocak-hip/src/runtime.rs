@@ -101,8 +101,12 @@ impl HipContext {
         let alloc_bytes = size.max(1).saturating_add(BUFFER_TAIL_PAD);
         let mut ptr: *mut c_void = ptr::null_mut();
         self.api.check(unsafe { (self.api.malloc)(&mut ptr, alloc_bytes) })?;
-        Ok(HipBuffer {
+        let alloc = Arc::new(HipAlloc {
             ctx: Arc::clone(self),
+            raw: ptr,
+        });
+        Ok(HipBuffer {
+            alloc,
             ptr,
             size,
         })
@@ -239,9 +243,27 @@ fn query_device_info(api: &HipApi, device_id: i32) -> Result<DeviceInfo, HipErro
     })
 }
 
-/// Device-resident VRAM buffer (`hipMalloc` / `hipFree`).
-pub struct HipBuffer {
+struct HipAlloc {
     ctx: Arc<HipContext>,
+    raw: *mut c_void,
+}
+
+unsafe impl Send for HipAlloc {}
+unsafe impl Sync for HipAlloc {}
+
+impl Drop for HipAlloc {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            let _ = unsafe { (self.ctx.api.free)(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
+/// Device-resident VRAM buffer (`hipMalloc` / `hipFree`), cheaply cloneable & sub-sliceable.
+#[derive(Clone)]
+pub struct HipBuffer {
+    alloc: Arc<HipAlloc>,
     ptr: *mut c_void,
     size: usize,
 }
@@ -256,6 +278,25 @@ impl HipBuffer {
 
     pub fn as_device_ptr(&self) -> *mut c_void {
         self.ptr
+    }
+
+    /// Returns a bounds-checked sub-buffer view sharing the underlying `hipMalloc` allocation.
+    pub fn sub_buffer(&self, byte_offset: usize, size: usize) -> Result<HipBuffer, HipError> {
+        let end = byte_offset
+            .checked_add(size)
+            .ok_or_else(|| HipError::InvalidArg("sub_buffer range overflow".into()))?;
+        if end > self.size {
+            return Err(HipError::InvalidArg(format!(
+                "sub_buffer {byte_offset}..{end} exceeds buffer size {}",
+                self.size
+            )));
+        }
+        let ptr = unsafe { (self.ptr as *mut u8).add(byte_offset) as *mut c_void };
+        Ok(HipBuffer {
+            alloc: Arc::clone(&self.alloc),
+            ptr,
+            size,
+        })
     }
 
     /// Byte-offset device pointer (bounds-checked against `self.size`).
@@ -287,8 +328,8 @@ impl HipBuffer {
             return Ok(());
         }
         let dst = self.device_ptr_at(byte_offset)?;
-        self.ctx.api.check(unsafe {
-            (self.ctx.api.memcpy)(dst, src.as_ptr() as *const c_void, src.len(), MemcpyKind::H2D.raw())
+        self.alloc.ctx.api.check(unsafe {
+            (self.alloc.ctx.api.memcpy)(dst, src.as_ptr() as *const c_void, src.len(), MemcpyKind::H2D.raw())
         })
     }
 
@@ -310,8 +351,8 @@ impl HipBuffer {
             return Ok(());
         }
         let src = self.device_ptr_at(byte_offset)?;
-        self.ctx.api.check(unsafe {
-            (self.ctx.api.memcpy)(
+        self.alloc.ctx.api.check(unsafe {
+            (self.alloc.ctx.api.memcpy)(
                 dst.as_mut_ptr() as *mut c_void,
                 src as *const c_void,
                 dst.len(),
@@ -338,8 +379,8 @@ impl HipBuffer {
             return Ok(());
         }
         let dst = self.device_ptr_at(byte_offset)?;
-        self.ctx.api.check(unsafe {
-            (self.ctx.api.memcpy_async)(
+        self.alloc.ctx.api.check(unsafe {
+            (self.alloc.ctx.api.memcpy_async)(
                 dst,
                 src.host_ptr as *const c_void,
                 bytes,
@@ -367,8 +408,8 @@ impl HipBuffer {
             return Ok(());
         }
         let src = self.device_ptr_at(byte_offset)?;
-        self.ctx.api.check(unsafe {
-            (self.ctx.api.memcpy_async)(
+        self.alloc.ctx.api.check(unsafe {
+            (self.alloc.ctx.api.memcpy_async)(
                 dst.host_ptr,
                 src as *const c_void,
                 bytes,
@@ -383,9 +424,10 @@ impl HipBuffer {
         if self.size == 0 {
             return Ok(());
         }
-        self.ctx
+        self.alloc
+            .ctx
             .api
-            .check(unsafe { (self.ctx.api.memset)(self.ptr, 0, self.size) })
+            .check(unsafe { (self.alloc.ctx.api.memset)(self.ptr, 0, self.size) })
     }
 
     /// Asynchronously zeros the entire buffer on `stream`.
@@ -393,9 +435,10 @@ impl HipBuffer {
         if self.size == 0 {
             return Ok(());
         }
-        self.ctx
+        self.alloc
+            .ctx
             .api
-            .check(unsafe { (self.ctx.api.memset_async)(self.ptr, 0, self.size, stream.raw) })
+            .check(unsafe { (self.alloc.ctx.api.memset_async)(self.ptr, 0, self.size, stream.raw) })
     }
 
     /// Asynchronously copies `bytes` from `src[src_offset..]` to `self[dst_offset..]` on `stream`.
@@ -421,8 +464,8 @@ impl HipBuffer {
         }
         let dst_p = self.device_ptr_at(dst_offset)?;
         let src_p = src.device_ptr_at(src_offset)?;
-        self.ctx.api.check(unsafe {
-            (self.ctx.api.memcpy_async)(
+        self.alloc.ctx.api.check(unsafe {
+            (self.alloc.ctx.api.memcpy_async)(
                 dst_p,
                 src_p as *const c_void,
                 bytes,
@@ -430,15 +473,6 @@ impl HipBuffer {
                 stream.raw,
             )
         })
-    }
-}
-
-impl Drop for HipBuffer {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            let _ = unsafe { (self.ctx.api.free)(self.ptr) };
-            self.ptr = ptr::null_mut();
-        }
     }
 }
 
