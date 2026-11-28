@@ -301,7 +301,8 @@ impl Tokenizer {
             }
         }
         struct Node {
-            sym: String,
+            start: usize,
+            end: usize,
             prev: usize,
             next: usize,
             alive: bool,
@@ -309,10 +310,11 @@ impl Tokenizer {
         }
         const NONE: usize = usize::MAX;
         let mut nodes: Vec<Node> = norm
-            .chars()
+            .char_indices()
             .enumerate()
-            .map(|(i, c)| Node {
-                sym: c.to_string(),
+            .map(|(i, (s, c))| Node {
+                start: s,
+                end: s + c.len_utf8(),
                 prev: if i == 0 { NONE } else { i - 1 },
                 next: i + 1,
                 alive: true,
@@ -324,15 +326,12 @@ impl Tokenizer {
         }
         if nodes.len() >= 2 {
             let mut heap: BinaryHeap<SpmCand> = BinaryHeap::with_capacity(nodes.len());
-            let mut cand = String::new();
-            let try_push = |l: usize, r: usize, nodes: &[Node], cand: &mut String, heap: &mut BinaryHeap<SpmCand>| {
+            let try_push = |l: usize, r: usize, nodes: &[Node], heap: &mut BinaryHeap<SpmCand>| {
                 if l == NONE || r == NONE || !nodes[l].alive || !nodes[r].alive {
                     return;
                 }
-                cand.clear();
-                cand.push_str(&nodes[l].sym);
-                cand.push_str(&nodes[r].sym);
-                if let Some(&id) = self.tok_to_id.get(cand.as_str()) {
+                let merged = &norm[nodes[l].start..nodes[r].end];
+                if let Some(&id) = self.tok_to_id.get(merged) {
                     let score = self.scores.get(id as usize).copied().unwrap_or(0.0);
                     heap.push(SpmCand {
                         score,
@@ -344,7 +343,7 @@ impl Tokenizer {
                 }
             };
             for i in 0..nodes.len() - 1 {
-                try_push(i, i + 1, &nodes, &mut cand, &mut heap);
+                try_push(i, i + 1, &nodes, &mut heap);
             }
             while let Some(c) = heap.pop() {
                 let (l, r) = (c.left, c.right);
@@ -356,8 +355,7 @@ impl Tokenizer {
                 {
                     continue;
                 }
-                let r_sym = std::mem::take(&mut nodes[r].sym);
-                nodes[l].sym.push_str(&r_sym);
+                nodes[l].end = nodes[r].end;
                 nodes[l].gen += 1;
                 nodes[r].alive = false;
                 let rn = nodes[r].next;
@@ -365,13 +363,13 @@ impl Tokenizer {
                 if rn != NONE {
                     nodes[rn].prev = l;
                 }
-                try_push(nodes[l].prev, l, &nodes, &mut cand, &mut heap);
-                try_push(l, rn, &nodes, &mut cand, &mut heap);
+                try_push(nodes[l].prev, l, &nodes, &mut heap);
+                try_push(l, rn, &nodes, &mut heap);
             }
         }
         let mut cur = if nodes.is_empty() { NONE } else { 0 };
         while cur != NONE {
-            let p = &nodes[cur].sym;
+            let p = &norm[nodes[cur].start..nodes[cur].end];
             if let Some(&id) = self.tok_to_id.get(p) {
                 out.push(id);
             } else {
@@ -387,7 +385,8 @@ impl Tokenizer {
 
     fn encode_bpe(&self, text: &str, out: &mut Vec<u32>) {
         struct Node {
-            sym: String,
+            start: usize,
+            end: usize,
             prev: usize,
             next: usize,
             alive: bool,
@@ -395,39 +394,49 @@ impl Tokenizer {
         }
         const NONE: usize = usize::MAX;
         let b2c = gpt2_byte_to_char();
+        let mut mapped = String::new();
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut heap: BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>> = BinaryHeap::new();
         for (s, e) in pre_tokenize_bpe(text, self.llama3_pre) {
             let bytes = &text.as_bytes()[s..e];
-            let mut nodes: Vec<Node> = bytes
-                .iter()
-                .enumerate()
-                .map(|(i, &b)| Node {
-                    sym: b2c[b as usize].to_string(),
+            mapped.clear();
+            nodes.clear();
+            for (i, &b) in bytes.iter().enumerate() {
+                let ch = b2c[b as usize];
+                let start = mapped.len();
+                mapped.push(ch);
+                let end = mapped.len();
+                nodes.push(Node {
+                    start,
+                    end,
                     prev: if i == 0 { NONE } else { i - 1 },
                     next: i + 1,
                     alive: true,
                     gen: 0,
-                })
-                .collect();
+                });
+            }
             if let Some(last) = nodes.last_mut() {
                 last.next = NONE;
             }
             if !self.merges.is_empty() && nodes.len() >= 2 {
                 // O(n log n) min-heap BPE merge with exact leftmost tie-breaking
-                let mut heap: BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>> =
-                    BinaryHeap::with_capacity(nodes.len());
+                heap.clear();
                 let try_push = |l: usize,
                                 r: usize,
+                                mapped: &str,
                                 nodes: &[Node],
                                 heap: &mut BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>>| {
                     if l == NONE || r == NONE || !nodes[l].alive || !nodes[r].alive {
                         return;
                     }
-                    if let Some(&rank) = self.merges.get(nodes[l].sym.as_str()).and_then(|m| m.get(nodes[r].sym.as_str())) {
+                    let ls = &mapped[nodes[l].start..nodes[l].end];
+                    let rs = &mapped[nodes[r].start..nodes[r].end];
+                    if let Some(&rank) = self.merges.get(ls).and_then(|m| m.get(rs)) {
                         heap.push(Reverse((rank, l, r, nodes[l].gen, nodes[r].gen)));
                     }
                 };
                 for i in 0..nodes.len() - 1 {
-                    try_push(i, i + 1, &nodes, &mut heap);
+                    try_push(i, i + 1, &mapped, &nodes, &mut heap);
                 }
                 while let Some(Reverse((_, l, r, gl, gr))) = heap.pop() {
                     if !nodes[l].alive
@@ -438,8 +447,7 @@ impl Tokenizer {
                     {
                         continue;
                     }
-                    let r_sym = std::mem::take(&mut nodes[r].sym);
-                    nodes[l].sym.push_str(&r_sym);
+                    nodes[l].end = nodes[r].end;
                     nodes[l].gen += 1;
                     nodes[r].alive = false;
                     let rn = nodes[r].next;
@@ -447,20 +455,21 @@ impl Tokenizer {
                     if rn != NONE {
                         nodes[rn].prev = l;
                     }
-                    try_push(nodes[l].prev, l, &nodes, &mut heap);
-                    try_push(l, rn, &nodes, &mut heap);
+                    try_push(nodes[l].prev, l, &mapped, &nodes, &mut heap);
+                    try_push(l, rn, &mapped, &nodes, &mut heap);
                 }
             }
             let mut cur = if nodes.is_empty() { NONE } else { 0 };
             while cur != NONE {
-                let sym = &nodes[cur].sym;
+                let sym = &mapped[nodes[cur].start..nodes[cur].end];
                 if let Some(&id) = self.tok_to_id.get(sym) {
                     out.push(id);
                 } else {
                     // Fallback byte-by-byte
+                    let mut buf = [0u8; 4];
                     for ch in sym.chars() {
-                        let s1 = ch.to_string();
-                        if let Some(&id) = self.tok_to_id.get(&s1) {
+                        let s1 = ch.encode_utf8(&mut buf);
+                        if let Some(&id) = self.tok_to_id.get(s1) {
                             out.push(id);
                         }
                     }

@@ -429,34 +429,28 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
         json_mode: false,
         thinking: None,
     };
-    let st_c = Arc::clone(&st);
-    let model_id = entry.id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let mut guard = st_c.native.blocking_lock();
-        let Some(active) = guard.as_mut() else {
-            return Err("native engine unloaded before request ran".to_string());
-        };
-        if active.id != model_id {
-            return Err(format!("model mismatch: requested '{model_id}' but '{}' is loaded", active.id));
-        }
-        let out = active.engine.generate(&greq, |_, _| true).map_err(|e| e.to_string());
-        st_c.governor.blocking_lock().touch(&model_id, Instant::now());
-        out
-    })
-    .await;
-    match res {
-        Ok(Ok(gr)) => {
-            st.tokens_generated_total.fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
-            st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
-            Json(json!({
-                "id": format!("cmpl-{}", Uuid::new_v4()),
-                "object": "text_completion",
-                "model": entry.id,
-                "choices": [{ "index": 0, "text": gr.text, "finish_reason": gr.finish_reason }],
-                "timings": gr.timings
-            }))
-            .into_response()
-        }
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    st.batcher.submit(
+        Arc::clone(&st),
+        batch::BatchJob {
+            model_id: entry.id.clone(),
+            greq,
+            token_tx: None,
+            done_tx,
+        },
+    );
+    match done_rx.await {
+        Ok(Ok(gr)) => Json(json!({
+            "id": format!("cmpl-{}", Uuid::new_v4()),
+            "object": "text_completion",
+            "model": entry.id,
+            "choices": [{ "index": 0, "text": gr.text, "finish_reason": match gr.finish_reason {
+                FinishReason::Length => "length",
+                FinishReason::Stop | FinishReason::Cancelled => "stop",
+            } }],
+            "timings": gr.timings
+        }))
+        .into_response(),
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }

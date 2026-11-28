@@ -456,13 +456,13 @@ impl NativeEngine {
             if let Some(tg) = &mut think_gov {
                 tg.observe(next_tok);
             }
-            let bytes = self.tokenizer.token_bytes(next_tok);
+            let bytes = self.tokenizer.token_bytes_ref(next_tok);
             if let Some(jg) = &mut json_g {
-                for &b in &bytes {
+                for &b in bytes {
                     jg.feed_byte(b);
                 }
             }
-            let piece = detok.push(&bytes);
+            let piece = detok.push(bytes);
             gen_tokens.push(next_tok);
             tokens.push(next_tok);
             full_text.push_str(&piece);
@@ -551,8 +551,8 @@ impl NativeEngine {
                                     break 'gen;
                                 }
                                 sampler.accept(dt);
-                                let b2 = self.tokenizer.token_bytes(dt);
-                                let p2 = detok.push(&b2);
+                                let b2 = self.tokenizer.token_bytes_ref(dt);
+                                let p2 = detok.push(b2);
                                 gen_tokens.push(dt);
                                 tokens.push(dt);
                                 full_text.push_str(&p2);
@@ -639,8 +639,8 @@ impl NativeEngine {
                                         break;
                                     }
                                     sampler.accept(dt);
-                                    let b2 = self.tokenizer.token_bytes(dt);
-                                    let p2 = detok.push(&b2);
+                                    let b2 = self.tokenizer.token_bytes_ref(dt);
+                                    let p2 = detok.push(b2);
                                     gen_tokens.push(dt);
                                     tokens.push(dt);
                                     full_text.push_str(&p2);
@@ -696,8 +696,8 @@ impl NativeEngine {
                                     break;
                                 }
                                 sampler.accept(dt);
-                                let b2 = self.tokenizer.token_bytes(dt);
-                                let p2 = detok.push(&b2);
+                                let b2 = self.tokenizer.token_bytes_ref(dt);
+                                let p2 = detok.push(b2);
                                 gen_tokens.push(dt);
                                 tokens.push(dt);
                                 full_text.push_str(&p2);
@@ -863,8 +863,8 @@ impl NativeEngine {
             if self.tokenizer.is_eog(next_tok) {
                 break;
             }
-            let bytes = self.tokenizer.token_bytes(next_tok);
-            text.push_str(&detok.push(&bytes));
+            let bytes = self.tokenizer.token_bytes_ref(next_tok);
+            text.push_str(&detok.push(bytes));
             if step + 1 == max_tokens || pos >= self.max_ctx {
                 break;
             }
@@ -988,13 +988,13 @@ impl NativeEngine {
             if let Some(tg) = &mut s.think_gov {
                 tg.observe(next_tok);
             }
-            let bytes = self.tokenizer.token_bytes(next_tok);
+            let bytes = self.tokenizer.token_bytes_ref(next_tok);
             if let Some(jg) = &mut s.json_g {
-                for &b in &bytes {
+                for &b in bytes {
                     jg.feed_byte(b);
                 }
             }
-            let piece = s.detok.push(&bytes);
+            let piece = s.detok.push(bytes);
             s.gen_tokens.push(next_tok);
             s.tokens.push(next_tok);
             s.full_text.push_str(&piece);

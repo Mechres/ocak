@@ -317,10 +317,27 @@ pub fn gemv(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize
     let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
     assert!(w.len() >= rb * m && y.len() >= m && x.len() >= k);
     let x = &x[..k];
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c");
+    let dot_row = |r: usize| -> f32 {
+        let row = &w[r * rb..(r + 1) * rb];
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            return unsafe { row_dot_avx2(ty, row, x) };
+        }
+        row_dot_scalar(ty, row, x)
+    };
+    if m <= 64 {
+        for (r, yv) in y[..m].iter_mut().enumerate() {
+            *yv = dot_row(r);
+        }
+        return;
+    }
     y[..m].par_chunks_mut(8).enumerate().for_each(|(ci, ys)| {
         for (i, yv) in ys.iter_mut().enumerate() {
-            let r = ci * 8 + i;
-            *yv = row_dot(ty, &w[r * rb..(r + 1) * rb], x);
+            *yv = dot_row(ci * 8 + i);
         }
     });
 }

@@ -45,6 +45,7 @@ pub struct AppState {
     pub tokens_generated_total: AtomicU64,
     pub kv_radix_hits_total: AtomicU64,
     pub requests_total: AtomicU64,
+    telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>>,
 }
 
 pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
@@ -103,6 +104,7 @@ impl AppState {
             tokens_generated_total: AtomicU64::new(0),
             kv_radix_hits_total: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
+            telemetry_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -353,25 +355,47 @@ impl AppState {
     }
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {
-        let g = self.governor.lock().await;
-        let models = self
-            .catalog
-            .iter()
-            .map(|e| ModelStatus {
-                id: e.id.clone(),
-                arch: e.arch.clone(),
-                quant: e.quant_summary.clone(),
-                size_bytes: e.size_bytes,
-                sha256: e.sha256.clone(),
-                engine: engine_kind_for(e).into(),
-                residency: g.state_of(&e.id),
-                is_mmproj: e.is_mmproj,
-            })
-            .collect();
+        let models = {
+            let g = self.governor.lock().await;
+            self.catalog
+                .iter()
+                .map(|e| ModelStatus {
+                    id: e.id.clone(),
+                    arch: e.arch.clone(),
+                    quant: e.quant_summary.clone(),
+                    size_bytes: e.size_bytes,
+                    sha256: e.sha256.clone(),
+                    engine: engine_kind_for(e).into(),
+                    residency: g.state_of(&e.id),
+                    is_mmproj: e.is_mmproj,
+                })
+                .collect()
+        };
+        let (gpu, host_memory, cpu) = {
+            let now = Instant::now();
+            let cached = {
+                let guard = self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().and_then(|(ts, g, hm, ci)| {
+                    (now.duration_since(*ts) < Duration::from_millis(400))
+                        .then_some((*g, *hm, *ci))
+                })
+            };
+            match cached {
+                Some(hit) => hit,
+                None => {
+                    let g = self.gpu.as_ref().map(|d| d.telemetry());
+                    let hm = host_memory();
+                    let ci = cpu_info();
+                    let mut guard = self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some((now, g, hm, ci));
+                    (g, hm, ci)
+                }
+            }
+        };
         StatusSnapshot {
-            gpu: self.gpu.as_ref().map(|d| d.telemetry()),
-            host_memory: host_memory(),
-            cpu: cpu_info(),
+            gpu,
+            host_memory,
+            cpu,
             hip: self.hip.clone(),
             tokens_generated_total: self.tokens_generated_total.load(Ordering::Relaxed),
             kv_radix_hits_total: self.kv_radix_hits_total.load(Ordering::Relaxed),

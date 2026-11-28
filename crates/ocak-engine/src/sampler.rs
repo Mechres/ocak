@@ -27,6 +27,8 @@ pub struct Sampler {
     p: SamplerParams,
     state: u64,
     recent: Vec<u32>,
+    cand_buf: Vec<(u32, f32)>,
+    w_buf: Vec<f32>,
 }
 
 impl Sampler {
@@ -40,7 +42,7 @@ impl Sampler {
         } else {
             p.seed
         };
-        Self { p, state: seed, recent: Vec::new() }
+        Self { p, state: seed, recent: Vec::new(), cand_buf: Vec::new(), w_buf: Vec::new() }
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -112,8 +114,11 @@ impl Sampler {
             cand.sort_by(cmp);
             return self.sample_sorted(&cand, &p);
         }
-        let mut cand: Vec<(u32, f32)> = logits.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, &v)| (i as u32, v)).collect();
+        let mut cand = std::mem::take(&mut self.cand_buf);
+        cand.clear();
+        cand.extend(logits.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, &v)| (i as u32, v)));
         if cand.is_empty() {
+            self.cand_buf = cand;
             return 0;
         }
         if p.top_k == 0 || p.top_k >= cand.len() {
@@ -121,18 +126,23 @@ impl Sampler {
             let mx = cand.iter().fold(f32::NEG_INFINITY, |a, c| a.max(c.1));
             let inv_t = 1.0 / p.temperature;
             if p.top_p >= 1.0 && p.min_p <= 0.0 {
-                // Plain temperature sampling: no ordering needed; the weights are computed once
-                // and reused for the draw (same values and summation order as before).
-                let w: Vec<f32> = cand.iter().map(|c| ((c.1 - mx) * inv_t).exp()).collect();
+                // Plain temperature sampling: no ordering needed; reuse scratch weight buffer.
+                let mut w = std::mem::take(&mut self.w_buf);
+                w.clear();
+                w.extend(cand.iter().map(|c| ((c.1 - mx) * inv_t).exp()));
                 let sum_all: f32 = w.iter().sum();
                 let mut r = self.next_f32() * sum_all;
+                let mut picked = cand[cand.len() - 1].0;
                 for (c, &wi) in cand.iter().zip(&w) {
                     r -= wi;
                     if r <= 0.0 {
-                        return c.0;
+                        picked = c.0;
+                        break;
                     }
                 }
-                return cand[cand.len() - 1].0;
+                self.w_buf = w;
+                self.cand_buf = cand;
+                return picked;
             }
             let sum_all: f32 = cand.iter().map(|c| ((c.1 - mx) * inv_t).exp()).sum();
             // Nucleus / min-p: sort only a top-M prefix, growing M until it covers the cut. The
@@ -174,13 +184,17 @@ impl Sampler {
             // top_p / min_p are already applied: renormalizing over the prefix and cutting again
             // would shrink the nucleus.
             let q = SamplerParams { top_p: 1.0, min_p: 0.0, ..p.clone() };
-            return self.sample_sorted(&cand, &q);
+            let picked = self.sample_sorted(&cand, &q);
+            self.cand_buf = cand;
+            return picked;
         } else {
             cand.select_nth_unstable_by(p.top_k - 1, cmp);
             cand.truncate(p.top_k);
             cand.sort_by(cmp);
         }
-        self.sample_sorted(&cand, &p)
+        let picked = self.sample_sorted(&cand, &p);
+        self.cand_buf = cand;
+        picked
     }
 
     /// Draw from candidates sorted by descending logit, applying temperature, min_p and top_p.

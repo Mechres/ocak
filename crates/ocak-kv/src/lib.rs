@@ -1,6 +1,7 @@
 //! Fixed-page (16-token) KV cache allocator with Copy-on-Write Radix prefix tree.
 use rustc_hash::FxHashMap;
 use serde::Serialize;
+use std::collections::BTreeSet;
 
 pub const PAGE_TOKENS: usize = 16;
 pub type PageId = u32;
@@ -35,6 +36,8 @@ struct Node {
     page: PageId,
     children: FxHashMap<[u32; PAGE_TOKENS], usize>,
     alive: bool,
+    /// If present in `evict_lru`, holds the exact `last_access` key stored there.
+    in_lru: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -44,6 +47,8 @@ pub struct RadixPager {
     nodes: Vec<Node>,
     free_nodes: Vec<usize>,
     roots: FxHashMap<[u32; PAGE_TOKENS], usize>,
+    /// Ordered index of evictable leaves (`alive && children.is_empty() && refcount == 0`).
+    evict_lru: BTreeSet<(u64, usize)>,
     clock: u64,
     stats: PagerStats,
 }
@@ -60,6 +65,7 @@ impl RadixPager {
             nodes: Vec::new(),
             free_nodes: Vec::new(),
             roots: FxHashMap::default(),
+            evict_lru: BTreeSet::new(),
             clock: 0,
             stats: PagerStats::default(),
         }
@@ -72,6 +78,21 @@ impl RadixPager {
     fn tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock
+    }
+
+    fn sync_evictable(&mut self, nid: usize) {
+        if let Some(old_t) = self.nodes[nid].in_lru.take() {
+            self.evict_lru.remove(&(old_t, nid));
+        }
+        let n = &self.nodes[nid];
+        if n.alive && n.children.is_empty() {
+            let pm = &self.pages[n.page as usize];
+            if pm.refcount == 0 {
+                let t = pm.last_access;
+                self.evict_lru.insert((t, nid));
+                self.nodes[nid].in_lru = Some(t);
+            }
+        }
     }
 
     pub fn match_prefix(&mut self, tokens: &[u32]) -> PrefixMatch {
@@ -90,6 +111,7 @@ impl RadixPager {
                     let pm = &mut self.pages[pid as usize];
                     pm.refcount += 1;
                     pm.last_access = t;
+                    self.sync_evictable(nid);
                     matched.push(pid);
                     cur = Some(nid);
                 }
@@ -114,19 +136,10 @@ impl RadixPager {
             self.stats.allocs += 1;
             return Some(pid);
         }
-        // Evict LRU zero-refcount leaf node.
-        let mut victim: Option<(usize, PageId, u64)> = None;
-        for (nid, node) in self.nodes.iter().enumerate() {
-            if !node.alive || !node.children.is_empty() {
-                continue;
-            }
-            let pm = &self.pages[node.page as usize];
-            if pm.refcount == 0
-                && victim.is_none_or(|(_, _, best_t)| pm.last_access < best_t) {
-                    victim = Some((nid, node.page, pm.last_access));
-                }
-        }
-        let (nid, pid, _) = victim?;
+        // Evict LRU zero-refcount leaf node in O(log N).
+        let (_, nid) = self.evict_lru.pop_first()?;
+        self.nodes[nid].in_lru = None;
+        let pid = self.nodes[nid].page;
         self.unlink_leaf(nid);
         let t = self.tick();
         let pm = &mut self.pages[pid as usize];
@@ -139,6 +152,9 @@ impl RadixPager {
     }
 
     fn unlink_leaf(&mut self, nid: usize) {
+        if let Some(old_t) = self.nodes[nid].in_lru.take() {
+            self.evict_lru.remove(&(old_t, nid));
+        }
         let (parent, key) = {
             let n = &mut self.nodes[nid];
             debug_assert!(n.children.is_empty());
@@ -152,6 +168,7 @@ impl RadixPager {
             }
             Some(p) => {
                 self.nodes[p].children.remove(&key);
+                self.sync_evictable(p);
             }
         }
         self.free_nodes.push(nid);
@@ -170,6 +187,7 @@ impl RadixPager {
                 let t = self.tick();
                 let pid = self.nodes[nid].page;
                 self.pages[pid as usize].last_access = t;
+                self.sync_evictable(nid);
                 cur = Some(nid);
                 continue;
             }
@@ -184,6 +202,7 @@ impl RadixPager {
                 page: pid,
                 children: FxHashMap::default(),
                 alive: true,
+                in_lru: None,
             };
             let new_nid = if let Some(slot) = self.free_nodes.pop() {
                 self.nodes[slot] = node;
@@ -199,23 +218,41 @@ impl RadixPager {
                 }
                 Some(p) => {
                     self.nodes[p].children.insert(key, new_nid);
+                    self.sync_evictable(p);
                 }
             }
             let t = self.tick();
             let pm = &mut self.pages[pid as usize];
             pm.node_id = Some(new_nid);
             pm.last_access = t;
+            self.sync_evictable(new_nid);
             cur = Some(new_nid);
         }
     }
 
     pub fn release(&mut self, pages: &[PageId]) {
         for &pid in pages {
-            let pm = &mut self.pages[pid as usize];
-            if pm.refcount > 0 {
-                pm.refcount -= 1;
-                if pm.refcount == 0 && pm.node_id.is_none() {
-                    self.free_list.push(pid);
+            let (become_zero, nid_opt) = {
+                let pm = &mut self.pages[pid as usize];
+                if pm.refcount > 0 {
+                    pm.refcount -= 1;
+                    if pm.refcount == 0 {
+                        if pm.node_id.is_none() {
+                            self.free_list.push(pid);
+                            (false, None)
+                        } else {
+                            (true, pm.node_id)
+                        }
+                    } else {
+                        (false, None)
+                    }
+                } else {
+                    (false, None)
+                }
+            };
+            if become_zero {
+                if let Some(nid) = nid_opt {
+                    self.sync_evictable(nid);
                 }
             }
         }

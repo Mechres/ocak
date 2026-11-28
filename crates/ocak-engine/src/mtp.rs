@@ -209,6 +209,7 @@ pub struct MtpDrafter {
     head_norm: Vec<f32>,
     head_w: TensorInfo,
     kv: Vec<f32>,
+    tok_e_scratch: Vec<f32>,
     max_ctx: usize,
     #[cfg(feature = "vulkan")]
     gpu: Option<MtpGpu>,
@@ -271,6 +272,7 @@ impl MtpDrafter {
             head_w,
             embd,
             kv: vec![0f32; 2 * max_ctx * kv_dim],
+            tok_e_scratch: vec![0f32; cfg.n_embd],
             max_ctx,
             cfg,
             g,
@@ -525,17 +527,17 @@ impl MtpDrafter {
         let c = &self.cfg;
         let (ne, nh, nkv, hd) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim);
         let kv_dim = nkv * hd;
-        let mut tok_e = vec![0f32; ne];
         let rb = self.embd.row_bytes();
         let r = token as usize;
-        dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut tok_e, ne);
+        dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut self.tok_e_scratch, ne);
+        let tok_e = &self.tok_e_scratch;
 
         #[cfg(feature = "vulkan")]
         if let Some(gp) = &self.gpu {
-            gp.ctx.upload(&gp.tok_e, 0, bytemuck::cast_slice(&tok_e)).map_err(|e| EngineError::Backend(e.to_string()))?;
-            gp.ctx.upload(&gp.h_in, 0, bytemuck::cast_slice(h_main)).map_err(|e| EngineError::Backend(e.to_string()))?;
             let mut rec = gp.ctx.begin();
             rec.set_defer_barriers(true);
+            rec.update(&gp.tok_e, 0, bytemuck::cast_slice(tok_e));
+            rec.update(&gp.h_in, 0, bytemuck::cast_slice(h_main));
             rec.rms_norm(&gp.tok_e, 0, &gp.enorm, 0, &gp.concat, 0, ne as u32, c.eps);
             rec.rms_norm(&gp.h_in, 0, &gp.hnorm, 0, &gp.concat, ne as u64, ne as u32, c.eps);
             rec.barrier();
@@ -560,7 +562,7 @@ impl MtpDrafter {
         if let Some(hp) = &self.hip {
             let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
             let s = &hp.stream;
-            hp.tok_e.upload(bytemuck::cast_slice(&tok_e)).map_err(map_e)?;
+            hp.tok_e.upload(bytemuck::cast_slice(tok_e)).map_err(map_e)?;
             hp.h_in.upload(bytemuck::cast_slice(h_main)).map_err(map_e)?;
             hp.shared.kernels.rms_norm_at(s, &hp.tok_e, 0, &hp.enorm, &hp.concat, 0, ne as u32, 1, c.eps).map_err(map_e)?;
             hp.shared.kernels.rms_norm_at(s, &hp.h_in, 0, &hp.hnorm, &hp.concat, ne * 4, ne as u32, 1, c.eps).map_err(map_e)?;
@@ -577,7 +579,7 @@ impl MtpDrafter {
 
         let mut e_norm = vec![0f32; ne];
         let mut h_norm = vec![0f32; ne];
-        ops::rms_norm(&tok_e, &self.enorm, &mut e_norm, c.eps);
+        ops::rms_norm(tok_e, &self.enorm, &mut e_norm, c.eps);
         ops::rms_norm(h_main, &self.hnorm, &mut h_norm, c.eps);
         let mut concat = Vec::with_capacity(2 * ne);
         concat.extend_from_slice(&e_norm);
@@ -761,14 +763,13 @@ impl MtpDrafter {
             let c = &self.cfg;
             let (ne, nh, nkv, hd) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim);
             let kv_dim = nkv * hd;
-            let mut tok_e = vec![0f32; ne];
             let rb = self.embd.row_bytes();
             let r = token as usize;
-            dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut tok_e, ne);
+            dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut self.tok_e_scratch, ne);
             // Inputs written inside the same submit (no separate upload round trips).
             let mut rec = gp.ctx.begin();
             rec.set_defer_barriers(true);
-            rec.update(&gp.tok_e, 0, bytemuck::cast_slice(&tok_e));
+            rec.update(&gp.tok_e, 0, bytemuck::cast_slice(&self.tok_e_scratch));
             if let Some(h) = h_main {
                 rec.update(&gp.h_in, 0, bytemuck::cast_slice(h));
             }
@@ -834,11 +835,10 @@ impl MtpDrafter {
             let c = &self.cfg;
             let (ne, nh, nkv, hd) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim);
             let kv_dim = nkv * hd;
-            let mut tok_e = vec![0f32; ne];
             let rb = self.embd.row_bytes();
             let r = token as usize;
-            dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut tok_e, ne);
-            hp.tok_e.upload(bytemuck::cast_slice(&tok_e)).map_err(map_e)?;
+            dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut self.tok_e_scratch, ne);
+            hp.tok_e.upload(bytemuck::cast_slice(&self.tok_e_scratch)).map_err(map_e)?;
             if let Some(h) = h_main {
                 hp.h_in.upload(bytemuck::cast_slice(h)).map_err(map_e)?;
             }
@@ -937,17 +937,17 @@ impl MtpDrafter {
         let (ne, nh, nkv, hd) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim);
         let kv_dim = nkv * hd;
 
-        let mut tok_e = vec![0f32; ne];
         let rb = self.embd.row_bytes();
         let r = token as usize;
-        dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut tok_e, ne);
+        dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut self.tok_e_scratch, ne);
+        let tok_e = &self.tok_e_scratch;
 
         #[cfg(feature = "vulkan")]
         if let Some(gp) = &self.gpu {
-            gp.ctx.upload(&gp.tok_e, 0, bytemuck::cast_slice(&tok_e)).map_err(|e| EngineError::Backend(e.to_string()))?;
-            gp.ctx.upload(&gp.h_in, 0, bytemuck::cast_slice(h_main)).map_err(|e| EngineError::Backend(e.to_string()))?;
             let mut rec = gp.ctx.begin();
             rec.set_defer_barriers(true);
+            rec.update(&gp.tok_e, 0, bytemuck::cast_slice(tok_e));
+            rec.update(&gp.h_in, 0, bytemuck::cast_slice(h_main));
             rec.rms_norm(&gp.tok_e, 0, &gp.enorm, 0, &gp.concat, 0, ne as u32, c.eps);
             rec.rms_norm(&gp.h_in, 0, &gp.hnorm, 0, &gp.concat, ne as u64, ne as u32, c.eps);
             rec.barrier();
@@ -1001,7 +1001,7 @@ impl MtpDrafter {
         if let Some(hp) = &self.hip {
             let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
             let s = &hp.stream;
-            hp.tok_e.upload(bytemuck::cast_slice(&tok_e)).map_err(map_e)?;
+            hp.tok_e.upload(bytemuck::cast_slice(tok_e)).map_err(map_e)?;
             hp.h_in.upload(bytemuck::cast_slice(h_main)).map_err(map_e)?;
             hp.shared.kernels.rms_norm_at(s, &hp.tok_e, 0, &hp.enorm, &hp.concat, 0, ne as u32, 1, c.eps).map_err(map_e)?;
             hp.shared.kernels.rms_norm_at(s, &hp.h_in, 0, &hp.hnorm, &hp.concat, ne * 4, ne as u32, 1, c.eps).map_err(map_e)?;
@@ -1040,7 +1040,7 @@ impl MtpDrafter {
 
         let mut e_norm = vec![0f32; ne];
         let mut h_norm = vec![0f32; ne];
-        ops::rms_norm(&tok_e, &self.enorm, &mut e_norm, c.eps);
+        ops::rms_norm(tok_e, &self.enorm, &mut e_norm, c.eps);
         ops::rms_norm(h_main, &self.hnorm, &mut h_norm, c.eps);
 
         let mut concat = Vec::with_capacity(2 * ne);

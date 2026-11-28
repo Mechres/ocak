@@ -110,13 +110,23 @@ impl JsonGrammar {
     }
 
     pub fn feed_byte(&mut self, b: u8) -> bool {
-        // Roll back on rejection without cloning the mask cache.
-        let (stack, state) = (self.stack.clone(), self.state);
+        // Roll back on rejection in O(1) without cloning `self.stack` (`step` performs at most
+        // one push, pop, or top-element overwrite).
+        let saved_len = self.stack.len();
+        let saved_top = self.stack.last().copied();
+        let saved_state = self.state;
         if self.step(b) {
             true
         } else {
-            self.stack = stack;
-            self.state = state;
+            self.state = saved_state;
+            self.stack.truncate(saved_len);
+            if self.stack.len() < saved_len {
+                if let Some(top) = saved_top {
+                    self.stack.push(top);
+                }
+            } else if let (Some(slot), Some(top)) = (self.stack.last_mut(), saved_top) {
+                *slot = top;
+            }
             false
         }
     }
@@ -336,9 +346,25 @@ impl JsonGrammar {
             *cache = Some(MaskCache { stack: self.stack.clone(), state: self.state, bits: self.build_mask(tok, n) });
         }
         let bits = &cache.as_ref().unwrap().bits;
-        for (i, l) in logits.iter_mut().enumerate() {
-            if (bits[i >> 6] >> (i & 63)) & 1 == 0 {
-                *l = f32::NEG_INFINITY;
+        for (wi, &word) in bits.iter().enumerate() {
+            let base = wi << 6;
+            if word == u64::MAX {
+                continue;
+            }
+            let end = (base + 64).min(n);
+            if word == 0 {
+                logits[base..end].fill(f32::NEG_INFINITY);
+                continue;
+            }
+            let mut inv = !word;
+            while inv != 0 {
+                let b = inv.trailing_zeros() as usize;
+                let idx = base + b;
+                if idx >= end {
+                    break;
+                }
+                logits[idx] = f32::NEG_INFINITY;
+                inv &= inv - 1;
             }
         }
     }
