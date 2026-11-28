@@ -1251,6 +1251,134 @@ void attention_slots_f16(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 8. PrismML online normalized Sylvester Walsh-Hadamard transform (block_size <= 1024)
+//    Supports forward (H * (signs * perm(x))) and inverse (signs * (H * x)),
+//    plus fused Q8 activation quantization for forward matmul inputs.
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void hadamard_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ signs,
+    float* __restrict__ y,
+    u32 dim,
+    u32 block_size,
+    u32 inverse,
+    u32 perm_nk,
+    u32 perm_rep,
+    u32 perm_hd
+) {
+    __shared__ float smem[1024];
+    u32 lid = threadIdx.x;
+    u32 blk = blockIdx.x;
+    u32 tok = blockIdx.y;
+    u32 base = blk * block_size;
+    u64 row_off = (u64)tok * dim;
+
+    for (u32 i = lid; i < block_size; i += 256u) {
+        u32 out_idx = base + i;
+        u32 src_idx = out_idx;
+        if (perm_rep > 1u) {
+            u32 out_h = out_idx / perm_hd;
+            u32 d = out_idx - out_h * perm_hd;
+            u32 k = out_h / perm_rep;
+            u32 r = out_h - k * perm_rep;
+            src_idx = (r * perm_nk + k) * perm_hd + d;
+        }
+        float v = x[row_off + src_idx];
+        if (inverse == 0u && signs != nullptr) v *= signs[out_idx];
+        smem[i] = v;
+    }
+    lds_barrier();
+
+    u32 half_n = block_size >> 1;
+    for (u32 h = 1u; h < block_size; h <<= 1u) {
+        u32 mask = h - 1u;
+        for (u32 p = lid; p < half_n; p += 256u) {
+            u32 j = p & mask;
+            u32 i0 = ((p - j) << 1) | j;
+            u32 i1 = i0 + h;
+            float a = smem[i0];
+            float b = smem[i1];
+            smem[i0] = a + b;
+            smem[i1] = a - b;
+        }
+        lds_barrier();
+    }
+
+    float sc = rsqrtf((float)block_size);
+    for (u32 i = lid; i < block_size; i += 256u) {
+        u32 out_idx = base + i;
+        float v = smem[i] * sc;
+        if (inverse != 0u && signs != nullptr) v *= signs[out_idx];
+        y[row_off + out_idx] = v;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hadamard_q8_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ signs,
+    float* __restrict__ y,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 dim,
+    u32 block_size,
+    u32 perm_nk,
+    u32 perm_rep,
+    u32 perm_hd
+) {
+    __shared__ float smem[1024];
+    u32 lid = threadIdx.x;
+    u32 blk = blockIdx.x;
+    u32 tok = blockIdx.y;
+    u32 base = blk * block_size;
+    u64 row_off = (u64)tok * dim;
+
+    for (u32 i = lid; i < block_size; i += 256u) {
+        u32 out_idx = base + i;
+        u32 src_idx = out_idx;
+        if (perm_rep > 1u) {
+            u32 out_h = out_idx / perm_hd;
+            u32 d = out_idx - out_h * perm_hd;
+            u32 k = out_h / perm_rep;
+            u32 r = out_h - k * perm_rep;
+            src_idx = (r * perm_nk + k) * perm_hd + d;
+        }
+        float v = x[row_off + src_idx];
+        if (signs != nullptr) v *= signs[out_idx];
+        smem[i] = v;
+    }
+    lds_barrier();
+
+    u32 half_n = block_size >> 1;
+    for (u32 h = 1u; h < block_size; h <<= 1u) {
+        u32 mask = h - 1u;
+        for (u32 p = lid; p < half_n; p += 256u) {
+            u32 j = p & mask;
+            u32 i0 = ((p - j) << 1) | j;
+            u32 i1 = i0 + h;
+            float a = smem[i0];
+            float b = smem[i1];
+            smem[i0] = a + b;
+            smem[i1] = a - b;
+        }
+        lds_barrier();
+    }
+
+    float sc = rsqrtf((float)block_size);
+    u32 warp = lid >> 5;
+    u32 lane = lid & 31u;
+    u32 q_blks_per_blk = block_size >> 5;
+    u32 q_blk_base = (u32)(row_off >> 5) + blk * q_blks_per_blk;
+    for (u32 qb = warp; qb < q_blks_per_blk; qb += 8u) {
+        u32 i = qb * 32u + lane;
+        float v = smem[i] * sc;
+        if (y != nullptr) y[row_off + base + i] = v;
+        warp_quant_q8_block(v, lane, q_blk_base + qb, xq, xsc);
+    }
+}
 "#;
 
 /// Compiled dense transformer op bundle for `HipExec`.
@@ -1282,6 +1410,8 @@ pub struct HipDenseOps {
     attention_slots_f16: HipFunction,
     argmax_p1: HipFunction,
     argmax_p2: HipFunction,
+    hadamard_f32: HipFunction,
+    hadamard_q8_f32: HipFunction,
 }
 
 impl HipDenseOps {
@@ -1315,6 +1445,8 @@ impl HipDenseOps {
             attention_slots_f16: module.function("attention_slots_f16")?,
             argmax_p1: module.function("argmax_p1")?,
             argmax_p2: module.function("argmax_p2")?,
+            hadamard_f32: module.function("hadamard_f32")?,
+            hadamard_q8_f32: module.function("hadamard_q8_f32")?,
             _module: module,
         })
     }
@@ -2320,6 +2452,108 @@ impl HipDenseOps {
         unsafe {
             self.attention_slots_f16
                 .launch(stream, (n_heads, batch, 1), (32, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// PrismML normalized Sylvester Walsh-Hadamard transform (forward or inverse) in f32.
+    /// `perm = Some((n_k_heads, rep, head_dim))` applies the `gdn_v_grouped` tiled->grouped permutation.
+    pub fn hadamard(
+        &self,
+        stream: &HipStream,
+        x: &HipBuffer,
+        signs: Option<&HipBuffer>,
+        y: &HipBuffer,
+        dim: u32,
+        block_size: u32,
+        batch: u32,
+        inverse: bool,
+        perm: Option<(u32, u32, u32)>,
+    ) -> Result<(), HipError> {
+        if block_size == 0 || !block_size.is_power_of_two() || block_size > 1024 {
+            return Err(HipError::InvalidArg(format!("hadamard invalid block_size={block_size}")));
+        }
+        if dim == 0 || !dim.is_multiple_of(block_size) {
+            return Err(HipError::InvalidArg(format!("hadamard dim={dim} not multiple of block_size={block_size}")));
+        }
+        if batch == 0 {
+            return Ok(());
+        }
+        let (pnk, prep, phd) = perm.unwrap_or((1, 1, 1));
+        let mut xp = x.as_device_ptr();
+        let mut sp = signs.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut yp = y.as_device_ptr();
+        let mut d = dim;
+        let mut bs = block_size;
+        let mut inv = u32::from(inverse);
+        let mut nk = pnk;
+        let mut rep = prep;
+        let mut hd = phd;
+        let mut params: [*mut c_void; 9] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut d as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+            &mut inv as *mut _ as *mut c_void,
+            &mut nk as *mut _ as *mut c_void,
+            &mut rep as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.hadamard_f32
+                .launch(stream, (dim / block_size, batch, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Fused forward PrismML Hadamard transform + Q8 activation quantization.
+    pub fn hadamard_q8(
+        &self,
+        stream: &HipStream,
+        x: &HipBuffer,
+        signs: Option<&HipBuffer>,
+        y: Option<&HipBuffer>,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        dim: u32,
+        block_size: u32,
+        batch: u32,
+        perm: Option<(u32, u32, u32)>,
+    ) -> Result<(), HipError> {
+        if block_size < 32 || !block_size.is_power_of_two() || block_size > 1024 {
+            return Err(HipError::InvalidArg(format!("hadamard_q8 invalid block_size={block_size}")));
+        }
+        if dim == 0 || !dim.is_multiple_of(block_size) {
+            return Err(HipError::InvalidArg(format!("hadamard_q8 dim={dim} not multiple of block_size={block_size}")));
+        }
+        if batch == 0 {
+            return Ok(());
+        }
+        let (pnk, prep, phd) = perm.unwrap_or((1, 1, 1));
+        let mut xp = x.as_device_ptr();
+        let mut sp = signs.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut yp = y.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut xqp = xq.as_device_ptr();
+        let mut xscp = xsc.as_device_ptr();
+        let mut d = dim;
+        let mut bs = block_size;
+        let mut nk = pnk;
+        let mut rep = prep;
+        let mut hd = phd;
+        let mut params: [*mut c_void; 10] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut xqp as *mut _ as *mut c_void,
+            &mut xscp as *mut _ as *mut c_void,
+            &mut d as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+            &mut nk as *mut _ as *mut c_void,
+            &mut rep as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.hadamard_q8_f32
+                .launch(stream, (dim / block_size, batch, 1), (256, 1, 1), 0, &mut params)
         }
     }
 }

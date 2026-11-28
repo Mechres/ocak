@@ -1,0 +1,52 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_8bit_storage : require
+layout(local_size_x = 32, local_size_y = 4) in;
+layout(set = 0, binding = 0) readonly buffer W { uint8_t w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint w_off; uint x_off; uint y_off; uint k; uint m; uint row_bytes; } pc;
+const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+float f16_at(uint base) {
+    return unpackHalf2x16(uint(w[base]) | (uint(w[base + 1u]) << 8)).x;
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint row = gl_WorkGroupID.x * 4u + ly;
+    float acc = 0.0;
+    if (row < pc.m) {
+        uint rbase = pc.w_off + row * pc.row_bytes;
+        uint nblk = pc.k >> 7;
+        for (uint blk = tid; blk < nblk; blk += 32u) {
+            uint b = rbase + blk * 28u;
+            float d = f16_at(b + 26u);
+            uint xo = pc.x_off + blk * 128u;
+            float sum = 0.0;
+            for (uint n = 0u; n < 5u; n++) {
+                uint p = POW3[n];
+                for (uint j = 0u; j < 16u; j++) {
+                    uint qb = (uint(w[b + j]) * p) & 0xFFu;
+                    sum += float(int((qb * 3u) >> 8) - 1) * x[xo + n * 16u + j];
+                }
+            }
+            for (uint n = 0u; n < 5u; n++) {
+                uint p = POW3[n];
+                for (uint j = 0u; j < 8u; j++) {
+                    uint qb = (uint(w[b + 16u + j]) * p) & 0xFFu;
+                    sum += float(int((qb * 3u) >> 8) - 1) * x[xo + 80u + n * 8u + j];
+                }
+            }
+            uint b0 = uint(w[b + 24u]);
+            uint b1 = uint(w[b + 25u]);
+            for (uint n = 0u; n < 4u; n++) {
+                uint p = POW3[n];
+                sum += float(int((((b0 * p) & 0xFFu) * 3u) >> 8) - 1) * x[xo + 120u + 2u * n];
+                sum += float(int((((b1 * p) & 0xFFu) * 3u) >> 8) - 1) * x[xo + 120u + 2u * n + 1u];
+            }
+            acc += d * sum;
+        }
+    }
+    float s_out = subgroupClusteredAdd(acc, 32u);
+    if (tid == 0u && row < pc.m) y[pc.y_off + row] = s_out;
+}

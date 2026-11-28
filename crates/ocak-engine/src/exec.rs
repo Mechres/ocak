@@ -38,6 +38,8 @@ pub struct HipMtpShared {
     pub head_ty: ocak_hip::HipWType,
     pub head_k: u32,
     pub head_m: u32,
+    /// Optional PrismML forward Hadamard `(signs_buf, block_size)` required before `head_buf`.
+    pub head_hadamard: Option<(Option<std::sync::Arc<ocak_hip::HipBuffer>>, u32)>,
 }
 
 /// One-token-at-a-time transformer/hybrid forward pass with paged KV + recurrent states.

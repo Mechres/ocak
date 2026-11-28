@@ -275,7 +275,8 @@ macro_rules! dispatch_row {
             GgmlType::Q5K => dot_q5k($w, $x),
             GgmlType::Q6K => dot_q6k($w, $x),
             GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S
-            | GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ4NL | GgmlType::IQ4XS | GgmlType::NVFP4 => {
+            | GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ4NL | GgmlType::IQ4XS | GgmlType::NVFP4
+            | GgmlType::PTQ1_0 => {
                 dot_iq_generic($ty, $w, $x)
             }
             t => panic!("cpu gemv: unsupported type {}", t.name()),
@@ -300,6 +301,7 @@ pub fn supported(ty: GgmlType) -> bool {
             | GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
             | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S
             | GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ4NL | GgmlType::IQ4XS | GgmlType::NVFP4
+            | GgmlType::PTQ1_0
     )
 }
 

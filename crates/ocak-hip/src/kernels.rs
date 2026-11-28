@@ -32,6 +32,7 @@ pub enum HipWType {
     Q4_1,
     Q5_0,
     Q5_1,
+    PTQ1_0,
 }
 
 impl HipWType {
@@ -60,6 +61,7 @@ impl HipWType {
             Self::Q4_1 => 20,
             Self::Q5_0 => 21,
             Self::Q5_1 => 22,
+            Self::PTQ1_0 => 23,
         }
     }
 
@@ -87,6 +89,7 @@ impl HipWType {
             Self::IQ4NL => (k / 32) * 18,
             Self::IQ4XS => (k / 256) * 136,
             Self::NVFP4 => (k / 64) * 36,
+            Self::PTQ1_0 => (k / 128) * 28,
         }
     }
 
@@ -95,6 +98,7 @@ impl HipWType {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::IQ4NL => 32,
             Self::NVFP4 => 64,
+            Self::PTQ1_0 => 128,
             Self::Q4K
             | Self::Q5K
             | Self::Q6K
@@ -747,6 +751,66 @@ DEFINE_QMV_NOMIN(qmv_q8_0, dqi32_q8_0)
 DEFINE_QMV_MIN(qmv_q4_k, dqi32_q4_k)
 DEFINE_QMV_MIN(qmv_q5_k, dqi32_q5_k)
 
+__device__ __forceinline__ u32 ptq1_unpack4(u32 w4, u32 p3) {
+    u32 r = 0u;
+    #pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        u32 qb = (w4 >> (i * 8u)) & 0xFFu;
+        u32 q = (qb * p3) & 0xFFu;
+        i32 xi = (i32)((q * 3u) >> 8) - 1;
+        r |= ((u32)(xi & 0xFF)) << (i * 8u);
+    }
+    return r;
+}
+
+__device__ __forceinline__ u32 ptq1_trit_byte(u32 qb, u32 p3) {
+    u32 q = (qb * p3) & 0xFFu;
+    i32 xi = (i32)((q * 3u) >> 8) - 1;
+    return (u32)(xi & 0xFF);
+}
+
+// PTQ1_0: 28 bytes / 128 elems (qs[24] + qh[2] + f16 d). 4 sub-blocks of 32 elems per block.
+__device__ __forceinline__ void dqi32_ptq1_0(
+    const u32* __restrict__ w32, u32 rb, u32 blk, u32 q[8], float& d
+) {
+    u32 b = rb + (blk >> 2) * 28u;
+    u32 sub = blk & 3u;
+    d = f16at(w32, b + 26u);
+    if (sub == 0u) {
+        u32 w0 = bytes4(w32, b), w1 = bytes4(w32, b + 4u), w2 = bytes4(w32, b + 8u), w3 = bytes4(w32, b + 12u);
+        q[0] = ptq1_unpack4(w0, 1u); q[1] = ptq1_unpack4(w1, 1u);
+        q[2] = ptq1_unpack4(w2, 1u); q[3] = ptq1_unpack4(w3, 1u);
+        q[4] = ptq1_unpack4(w0, 3u); q[5] = ptq1_unpack4(w1, 3u);
+        q[6] = ptq1_unpack4(w2, 3u); q[7] = ptq1_unpack4(w3, 3u);
+    } else if (sub == 1u) {
+        u32 w0 = bytes4(w32, b), w1 = bytes4(w32, b + 4u), w2 = bytes4(w32, b + 8u), w3 = bytes4(w32, b + 12u);
+        q[0] = ptq1_unpack4(w0, 9u);  q[1] = ptq1_unpack4(w1, 9u);
+        q[2] = ptq1_unpack4(w2, 9u);  q[3] = ptq1_unpack4(w3, 9u);
+        q[4] = ptq1_unpack4(w0, 27u); q[5] = ptq1_unpack4(w1, 27u);
+        q[6] = ptq1_unpack4(w2, 27u); q[7] = ptq1_unpack4(w3, 27u);
+    } else if (sub == 2u) {
+        u32 w0 = bytes4(w32, b), w1 = bytes4(w32, b + 4u), w2 = bytes4(w32, b + 8u), w3 = bytes4(w32, b + 12u);
+        u32 w4 = bytes4(w32, b + 16u), w5 = bytes4(w32, b + 20u);
+        q[0] = ptq1_unpack4(w0, 81u); q[1] = ptq1_unpack4(w1, 81u);
+        q[2] = ptq1_unpack4(w2, 81u); q[3] = ptq1_unpack4(w3, 81u);
+        q[4] = ptq1_unpack4(w4, 1u);  q[5] = ptq1_unpack4(w5, 1u);
+        q[6] = ptq1_unpack4(w4, 3u);  q[7] = ptq1_unpack4(w5, 3u);
+    } else {
+        u32 w4 = bytes4(w32, b + 16u), w5 = bytes4(w32, b + 20u), w6 = bytes4(w32, b + 24u);
+        q[0] = ptq1_unpack4(w4, 9u);  q[1] = ptq1_unpack4(w5, 9u);
+        q[2] = ptq1_unpack4(w4, 27u); q[3] = ptq1_unpack4(w5, 27u);
+        q[4] = ptq1_unpack4(w4, 81u); q[5] = ptq1_unpack4(w5, 81u);
+        u32 h0 = w6 & 0xFFu;
+        u32 h1 = (w6 >> 8) & 0xFFu;
+        q[6] = ptq1_trit_byte(h0, 1u) | (ptq1_trit_byte(h1, 1u) << 8)
+             | (ptq1_trit_byte(h0, 3u) << 16) | (ptq1_trit_byte(h1, 3u) << 24);
+        q[7] = ptq1_trit_byte(h0, 9u) | (ptq1_trit_byte(h1, 9u) << 8)
+             | (ptq1_trit_byte(h0, 27u) << 16) | (ptq1_trit_byte(h1, 27u) << 24);
+    }
+}
+
+DEFINE_QMV_NOMIN(qmv_ptq1_0, dqi32_ptq1_0)
+
 // Specialized batch == 1 decode matvec (scalar acc, no MAXB=8 array/loop)
 #define DEFINE_QMV1_NOMIN(NAME, UNPACK) \
 extern "C" __global__ __launch_bounds__(128) \
@@ -817,6 +881,7 @@ DEFINE_QMV1_MIN(qmv1_q5_1, dqi32_q5_1)
 DEFINE_QMV1_NOMIN(qmv1_q8_0, dqi32_q8_0)
 DEFINE_QMV1_MIN(qmv1_q4_k, dqi32_q4_k)
 DEFINE_QMV1_MIN(qmv1_q5_k, dqi32_q5_k)
+DEFINE_QMV1_NOMIN(qmv1_ptq1_0, dqi32_ptq1_0)
 
 extern "C" __global__ __launch_bounds__(128)
 void qmv1_q6_k(
@@ -1247,6 +1312,8 @@ DEFINE_QMVB_MIN(qmv2_q5_1, dqi32_q5_1, 2u)
 DEFINE_QMVB_MIN(qmv3_q4_1, dqi32_q4_1, 3u)
 DEFINE_QMVB_NOMIN(qmv3_q5_0, dqi32_q5_0, 3u)
 DEFINE_QMVB_MIN(qmv3_q5_1, dqi32_q5_1, 3u)
+DEFINE_QMVB_NOMIN(qmv2_ptq1_0, dqi32_ptq1_0, 2u)
+DEFINE_QMVB_NOMIN(qmv3_ptq1_0, dqi32_ptq1_0, 3u)
 
 // ---------------------------------------------------------------------------
 // 5. Prefill tiled int8-dot matmul: BM=64, BN=128, BK=32, TM=4, TN=8, 256 threads
@@ -1603,6 +1670,35 @@ DEFINE_QMM_MIN(qmm_q5_1, dqi8_q5_1)
 DEFINE_QMM_NOMIN(qmm_q8_0, dqi8_q8_0)
 DEFINE_QMM_MIN(qmm_q4_k, dqi8_q4_k)
 DEFINE_QMM_MIN(qmm_q5_k, dqi8_q5_k)
+
+__device__ __forceinline__ void dqi8_ptq1_0(
+    const u32* __restrict__ w32, u32 rb, u32 k0, u32& q0, u32& q1, float& d
+) {
+    static const u32 POW3[5] = {1u, 3u, 9u, 27u, 81u};
+    u32 b = rb + (k0 >> 7) * 28u;
+    u32 l = k0 & 127u;
+    d = f16at(w32, b + 26u);
+    if (l < 80u) {
+        u32 p3 = POW3[l >> 4];
+        u32 m = l & 8u;
+        q0 = ptq1_unpack4(bytes4(w32, b + m), p3);
+        q1 = ptq1_unpack4(bytes4(w32, b + m + 4u), p3);
+    } else if (l < 120u) {
+        u32 p3 = POW3[(l - 80u) >> 3];
+        q0 = ptq1_unpack4(bytes4(w32, b + 16u), p3);
+        q1 = ptq1_unpack4(bytes4(w32, b + 20u), p3);
+    } else {
+        u32 w6 = bytes4(w32, b + 24u);
+        u32 h0 = w6 & 0xFFu;
+        u32 h1 = (w6 >> 8) & 0xFFu;
+        q0 = ptq1_trit_byte(h0, 1u) | (ptq1_trit_byte(h1, 1u) << 8)
+           | (ptq1_trit_byte(h0, 3u) << 16) | (ptq1_trit_byte(h1, 3u) << 24);
+        q1 = ptq1_trit_byte(h0, 9u) | (ptq1_trit_byte(h1, 9u) << 8)
+           | (ptq1_trit_byte(h0, 27u) << 16) | (ptq1_trit_byte(h1, 27u) << 24);
+    }
+}
+
+DEFINE_QMM_NOMIN(qmm_ptq1_0, dqi8_ptq1_0)
 
 // Q6_K has a per-16 scale (two halves per 32-block).
 extern "C" __global__ __launch_bounds__(256, 2)
@@ -2254,6 +2350,7 @@ pub struct HipKernels {
     qmv_q2_k: HipFunction,
     qmv_q3_k: HipFunction,
     qmv_nvfp4: HipFunction,
+    qmv_ptq1_0: HipFunction,
     qmv1_q4_0: HipFunction,
     qmv1_q4_1: HipFunction,
     qmv1_q5_0: HipFunction,
@@ -2265,6 +2362,7 @@ pub struct HipKernels {
     qmv1_q2_k: HipFunction,
     qmv1_q3_k: HipFunction,
     qmv1_nvfp4: HipFunction,
+    qmv1_ptq1_0: HipFunction,
     qmv2_q4_0: HipFunction,
     qmv2_q4_1: HipFunction,
     qmv2_q5_0: HipFunction,
@@ -2276,6 +2374,7 @@ pub struct HipKernels {
     qmv2_q2_k: HipFunction,
     qmv2_q3_k: HipFunction,
     qmv2_nvfp4: HipFunction,
+    qmv2_ptq1_0: HipFunction,
     qmv3_q4_0: HipFunction,
     qmv3_q4_1: HipFunction,
     qmv3_q5_0: HipFunction,
@@ -2287,6 +2386,7 @@ pub struct HipKernels {
     qmv3_q2_k: HipFunction,
     qmv3_q3_k: HipFunction,
     qmv3_nvfp4: HipFunction,
+    qmv3_ptq1_0: HipFunction,
     qmm_f32: HipFunction,
     qmm_f16: HipFunction,
     qmm_bf16: HipFunction,
@@ -2301,6 +2401,7 @@ pub struct HipKernels {
     qmm_q2_k: HipFunction,
     qmm_q3_k: HipFunction,
     qmm_nvfp4: HipFunction,
+    qmm_ptq1_0: HipFunction,
     qmm_q4_k_g256: HipFunction,
     sum_splits_f32: HipFunction,
 }
@@ -2337,6 +2438,7 @@ impl HipKernels {
             qmv_q2_k: module.function("qmv_q2_k")?,
             qmv_q3_k: module.function("qmv_q3_k")?,
             qmv_nvfp4: module.function("qmv_nvfp4")?,
+            qmv_ptq1_0: module.function("qmv_ptq1_0")?,
             qmv1_q4_0: module.function("qmv1_q4_0")?,
             qmv1_q4_1: module.function("qmv1_q4_1")?,
             qmv1_q5_0: module.function("qmv1_q5_0")?,
@@ -2348,6 +2450,7 @@ impl HipKernels {
             qmv1_q2_k: module.function("qmv1_q2_k")?,
             qmv1_q3_k: module.function("qmv1_q3_k")?,
             qmv1_nvfp4: module.function("qmv1_nvfp4")?,
+            qmv1_ptq1_0: module.function("qmv1_ptq1_0")?,
             qmv2_q4_0: module.function("qmv2_q4_0")?,
             qmv2_q4_1: module.function("qmv2_q4_1")?,
             qmv2_q5_0: module.function("qmv2_q5_0")?,
@@ -2359,6 +2462,7 @@ impl HipKernels {
             qmv2_q2_k: module.function("qmv2_q2_k")?,
             qmv2_q3_k: module.function("qmv2_q3_k")?,
             qmv2_nvfp4: module.function("qmv2_nvfp4")?,
+            qmv2_ptq1_0: module.function("qmv2_ptq1_0")?,
             qmv3_q4_0: module.function("qmv3_q4_0")?,
             qmv3_q4_1: module.function("qmv3_q4_1")?,
             qmv3_q5_0: module.function("qmv3_q5_0")?,
@@ -2370,6 +2474,7 @@ impl HipKernels {
             qmv3_q2_k: module.function("qmv3_q2_k")?,
             qmv3_q3_k: module.function("qmv3_q3_k")?,
             qmv3_nvfp4: module.function("qmv3_nvfp4")?,
+            qmv3_ptq1_0: module.function("qmv3_ptq1_0")?,
             qmm_f32: module.function("qmm_f32")?,
             qmm_f16: module.function("qmm_f16")?,
             qmm_bf16: module.function("qmm_bf16")?,
@@ -2384,6 +2489,7 @@ impl HipKernels {
             qmm_q2_k: module.function("qmm_q2_k")?,
             qmm_q3_k: module.function("qmm_q3_k")?,
             qmm_nvfp4: module.function("qmm_nvfp4")?,
+            qmm_ptq1_0: module.function("qmm_ptq1_0")?,
             qmm_q4_k_g256: module.function("qmm_q4_k_g256")?,
             sum_splits_f32: module.function("sum_splits_f32")?,
             _module: module,
@@ -2514,6 +2620,7 @@ impl HipKernels {
                 (1, HipWType::Q2K) => self.launch_qmv1(&self.qmv1_q2_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (1, HipWType::Q3K) => self.launch_qmv1(&self.qmv1_q3_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (1, HipWType::NVFP4) => self.launch_qmv1(&self.qmv1_nvfp4, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (1, HipWType::PTQ1_0) => self.launch_qmv1(&self.qmv1_ptq1_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q4_0) => self.launch_qmv1(&self.qmv2_q4_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q4_1) => self.launch_qmv1(&self.qmv2_q4_1, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q5_0) => self.launch_qmv1(&self.qmv2_q5_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
@@ -2525,6 +2632,7 @@ impl HipKernels {
                 (2, HipWType::Q2K) => self.launch_qmv1(&self.qmv2_q2_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q3K) => self.launch_qmv1(&self.qmv2_q3_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::NVFP4) => self.launch_qmv1(&self.qmv2_nvfp4, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (2, HipWType::PTQ1_0) => self.launch_qmv1(&self.qmv2_ptq1_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q4_0) => self.launch_qmv1(&self.qmv3_q4_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q4_1) => self.launch_qmv1(&self.qmv3_q4_1, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q5_0) => self.launch_qmv1(&self.qmv3_q5_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
@@ -2536,6 +2644,7 @@ impl HipKernels {
                 (3, HipWType::Q2K) => self.launch_qmv1(&self.qmv3_q2_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q3K) => self.launch_qmv1(&self.qmv3_q3_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::NVFP4) => self.launch_qmv1(&self.qmv3_nvfp4, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (3, HipWType::PTQ1_0) => self.launch_qmv1(&self.qmv3_ptq1_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 _ => Err(HipError::InvalidArg(format!("use HipIqKernels for {ty:?}"))),
             };
         }
@@ -2554,6 +2663,7 @@ impl HipKernels {
             HipWType::Q2K => self.launch_qmv(&self.qmv_q2_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
             HipWType::Q3K => self.launch_qmv(&self.qmv_q3_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
             HipWType::NVFP4 => self.launch_qmv(&self.qmv_nvfp4, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
+            HipWType::PTQ1_0 => self.launch_qmv(&self.qmv_ptq1_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
             _ => Err(HipError::InvalidArg(format!("use HipIqKernels for {ty:?}"))),
         }
     }
@@ -2612,6 +2722,7 @@ impl HipKernels {
             HipWType::Q2K => &self.qmm_q2_k,
             HipWType::Q3K => &self.qmm_q3_k,
             HipWType::NVFP4 => &self.qmm_nvfp4,
+            HipWType::PTQ1_0 => &self.qmm_ptq1_0,
             _ => return Err(HipError::InvalidArg(format!("use HipIqKernels for {ty:?}"))),
         };
         let gx = m.div_ceil(64);

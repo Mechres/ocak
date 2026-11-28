@@ -51,6 +51,8 @@ fn main() {
         "qmv_iq4_nl",
         "qmv_iq4_xs",
         "qmv_nvfp4",
+        "qmv_ptq1_0",
+        "hadamard",
         "hc_sinkhorn",
         "hc_mix",
         "rope_yarn_mla",
@@ -93,7 +95,7 @@ fn main() {
     // Sources compiled several times with different defines: (output name, source, defines).
     println!("cargo:rerun-if-changed=shaders/dequant_i8.glsl");
     println!("cargo:rerun-if-changed=shaders/qmv_q8.comp");
-    let variants: [(&str, &str, &[&str]); 72] = [
+    let variants: [(&str, &str, &[&str]); 76] = [
         ("attention_prefill_128", "shaders/attention_prefill.comp", &["-DHDMAX=128"]),
         ("attention_prefill_256", "shaders/attention_prefill.comp", &["-DHDMAX=256"]),
         ("attention_prefill_128_f2", "shaders/attention_prefill.comp", &["-DHDMAX=128", "-DFDOT2"]),
@@ -118,6 +120,7 @@ fn main() {
         ("qmmq256_iq1_s", "shaders/qmm_q8.comp", &["-DIQ1_S", "-DACT256"]),
         ("qmmq256_iq1_m", "shaders/qmm_q8.comp", &["-DIQ1_M", "-DACT256"]),
         ("qmmq256_nvfp4", "shaders/qmm_q8.comp", &["-DNVFP4", "-DACT256"]),
+        ("qmmq256_ptq1_0", "shaders/qmm_q8.comp", &["-DPTQ1_0", "-DACT256"]),
         ("qmmq_q4_k", "shaders/qmm_q8.comp", &["-DQ4_K"]),
         ("qmmq_q5_k", "shaders/qmm_q8.comp", &["-DQ5_K"]),
         ("qmmq_q6_k", "shaders/qmm_q8.comp", &["-DQ6_K"]),
@@ -134,6 +137,7 @@ fn main() {
         ("qmmq_iq1_s", "shaders/qmm_q8.comp", &["-DIQ1_S"]),
         ("qmmq_iq1_m", "shaders/qmm_q8.comp", &["-DIQ1_M"]),
         ("qmmq_nvfp4", "shaders/qmm_q8.comp", &["-DNVFP4"]),
+        ("qmmq_ptq1_0", "shaders/qmm_q8.comp", &["-DPTQ1_0"]),
         ("qmvq_q4_k", "shaders/qmv_q8.comp", &["-DQ4_K"]),
         ("qmvq_q5_k", "shaders/qmv_q8.comp", &["-DQ5_K"]),
         ("qmvq_q6_k", "shaders/qmv_q8.comp", &["-DQ6_K"]),
@@ -150,6 +154,7 @@ fn main() {
         ("qmvq_iq1_s", "shaders/qmv_q8.comp", &["-DIQ1_S"]),
         ("qmvq_iq1_m", "shaders/qmv_q8.comp", &["-DIQ1_M"]),
         ("qmvq_nvfp4", "shaders/qmv_q8.comp", &["-DNVFP4"]),
+        ("qmvq_ptq1_0", "shaders/qmv_q8.comp", &["-DPTQ1_0"]),
         ("qmmqg_q4_k", "shaders/qmm_q8.comp", &["-DQ4_K", "-DGROUPED"]),
         ("qmmqg_q5_k", "shaders/qmm_q8.comp", &["-DQ5_K", "-DGROUPED"]),
         ("qmmqg_q6_k", "shaders/qmm_q8.comp", &["-DQ6_K", "-DGROUPED"]),
@@ -166,6 +171,7 @@ fn main() {
         ("qmmqg_iq1_s", "shaders/qmm_q8.comp", &["-DIQ1_S", "-DGROUPED"]),
         ("qmmqg_iq1_m", "shaders/qmm_q8.comp", &["-DIQ1_M", "-DGROUPED"]),
         ("qmmqg_nvfp4", "shaders/qmm_q8.comp", &["-DNVFP4", "-DGROUPED"]),
+        ("qmmqg_ptq1_0", "shaders/qmm_q8.comp", &["-DPTQ1_0", "-DGROUPED"]),
     ];
     for (name, src, defs) in variants {
         println!("cargo:rerun-if-changed={src}");
@@ -177,7 +183,7 @@ fn main() {
         ("q8_0", "Q8_0"), ("q4_0", "Q4_0"), ("f16", "F16"), ("f32", "F32"),
         ("iq3_s", "IQ3_S"), ("iq3_xxs", "IQ3_XXS"), ("iq2_xs", "IQ2_XS"), ("iq2_s", "IQ2_S"),
         ("iq2_xxs", "IQ2_XXS"), ("iq1_s", "IQ1_S"), ("iq1_m", "IQ1_M"), ("iq4_xs", "IQ4_XS"), ("iq4_nl", "IQ4_NL"),
-        ("bf16", "BF16"), ("nvfp4", "NVFP4"),
+        ("bf16", "BF16"), ("nvfp4", "NVFP4"), ("ptq1_0", "PTQ1_0"),
     ];
     let src = "shaders/qmm_tiled.comp";
     println!("cargo:rerun-if-changed={src}");

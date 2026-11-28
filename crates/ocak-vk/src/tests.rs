@@ -54,6 +54,9 @@ fn rand_weights(ty: WType, k: usize, m: usize, rng: &mut Lcg) -> Vec<u8> {
         WType::NVFP4 => for blk in v.chunks_exact_mut(bb) {
             for s in 0..4 { blk[s] = (rng.next() as u8) & 0x7E; }
         },
+        WType::PTQ1_0 => for blk in v.chunks_exact_mut(bb) {
+            blk[26..28].copy_from_slice(&f16::from_f32(rng.f() * 0.2).to_le_bytes());
+        },
         WType::Q6K => for blk in v.chunks_exact_mut(bb) { blk[208..210].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes()); },
     }
     v
@@ -68,6 +71,7 @@ fn vk_qmv_all_types_match_cpu() {
         WType::Q2K, WType::Q3K, WType::Q4K, WType::Q5K, WType::Q6K,
         WType::IQ2XXS, WType::IQ2XS, WType::IQ2S, WType::IQ3XXS, WType::IQ3S,
         WType::IQ1S, WType::IQ1M, WType::IQ4NL, WType::IQ4XS, WType::NVFP4,
+        WType::PTQ1_0,
     ] {
         let (k, m) = (512usize, 37usize);
         let w = rand_weights(ty, k, m, &mut rng);
@@ -992,7 +996,7 @@ fn vk_qmm_int8_matches_qmv() {
         let by_a = c.create_device_buffer((batch * m * 4) as u64).unwrap();
         let by_b = c.create_device_buffer((batch * m * 4) as u64).unwrap();
         let by_ref = c.create_device_buffer((batch * m * 4) as u64).unwrap();
-        for wt in [WType::Q4K, WType::Q5K, WType::Q6K, WType::Q8_0, WType::Q2K, WType::Q3K, WType::IQ4NL, WType::IQ4XS, WType::IQ3S, WType::IQ3XXS, WType::IQ2XS, WType::IQ2S, WType::IQ2XXS, WType::IQ1S, WType::IQ1M, WType::NVFP4] {
+        for wt in [WType::Q4K, WType::Q5K, WType::Q6K, WType::Q8_0, WType::Q2K, WType::Q3K, WType::IQ4NL, WType::IQ4XS, WType::IQ3S, WType::IQ3XXS, WType::IQ2XS, WType::IQ2S, WType::IQ2XXS, WType::IQ1S, WType::IQ1M, WType::NVFP4, WType::PTQ1_0] {
             let rb = wt.row_bytes(k as u32) as usize;
             let raw: Vec<u8> = (0..m * rb).map(|_| next_u8() & 0x3F).collect();
             let bw = c.create_device_buffer(raw.len() as u64).unwrap();

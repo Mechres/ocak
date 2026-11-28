@@ -24,6 +24,7 @@ pub enum WType {
     IQ4NL,
     IQ4XS,
     NVFP4,
+    PTQ1_0,
 }
 
 impl WType {
@@ -49,6 +50,7 @@ impl WType {
             GgmlType::IQ4NL => WType::IQ4NL,
             GgmlType::IQ4XS => WType::IQ4XS,
             GgmlType::NVFP4 => WType::NVFP4,
+            GgmlType::PTQ1_0 => WType::PTQ1_0,
             o => return Err(VkError::UnsupportedType(o.name())),
         })
     }
@@ -75,6 +77,7 @@ impl WType {
             WType::IQ4NL => GgmlType::IQ4NL,
             WType::IQ4XS => GgmlType::IQ4XS,
             WType::NVFP4 => GgmlType::NVFP4,
+            WType::PTQ1_0 => GgmlType::PTQ1_0,
         }
     }
 

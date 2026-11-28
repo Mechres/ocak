@@ -142,6 +142,28 @@ void main() {
         uint g = tbl[1280u + idx];
         uint gv = (g >> (8u * (j & 3u))) & 0xFFu;
         val = db * float(gv) * (((sg & (1u << j)) != 0u) ? -1.0 : 1.0);
+    } else if (pc.ty == 143u) { // PTQ1_0
+        uint blk = i >> 7;
+        uint sub = i & 127u;
+        uint b = rbase + blk * 28u;
+        float d = f16_at(b + 26u);
+        const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+        uint byte_val;
+        uint n;
+        if (sub < 80u) {
+            n = sub >> 4;
+            byte_val = uint(w[b + (sub & 15u)]);
+        } else if (sub < 120u) {
+            uint s = sub - 80u;
+            n = s >> 3;
+            byte_val = uint(w[b + 16u + (s & 7u)]);
+        } else {
+            uint s = sub - 120u;
+            n = s >> 1;
+            byte_val = uint(w[b + 24u + (s & 1u)]);
+        }
+        uint qb = (byte_val * POW3[n]) & 0xFFu;
+        val = d * float(int((qb * 3u) >> 8) - 1);
     }
     o[pc.out_off + i] = val;
 }

@@ -78,6 +78,8 @@ struct MtpGpu {
     h_out: Buffer,
     logits: Buffer,
     argmax_out: Buffer,
+    /// Optional PrismML forward Hadamard `(signs_buf, scratch_buf, block_size)` before `head_buf`.
+    head_hadamard: Option<(Option<Buffer>, Buffer, u32)>,
     /// Batched prompt-warmup scratch (allocated on first use).
     warm: Option<WarmBufs>,
 }
@@ -321,6 +323,19 @@ impl MtpDrafter {
         let pt_buf = ctx.create_device_buffer((pt.len() * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()))?;
         ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt)).map_err(|e| EngineError::Backend(e.to_string()))?;
         let kv = mk(n_pages * 2 * 16 * (kv_dim / 2))?;
+        let head_hadamard = if let Some(h) = &c.hadamard {
+            if h.needs_forward(&self.head_w.name) {
+                let signs = match h.signs.get(&(head_k as usize)) {
+                    Some(v) => Some(up_f32(v)?),
+                    None => None,
+                };
+                Some((signs, mk(head_k as usize)?, h.block_size as u32))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         self.gpu = Some(MtpGpu {
             eh_proj: up_mat(&self.eh_proj)?,
@@ -358,6 +373,7 @@ impl MtpDrafter {
             h_out: mk(c.n_embd)?,
             logits: mk(c.n_vocab)?,
             argmax_out: mk(4)?,
+            head_hadamard,
             warm: None,
             ctx,
             head_buf,
@@ -518,20 +534,54 @@ impl MtpDrafter {
         gemv(ti.ty, self.g.tensor_data(ti), x, y, ti.n_cols(), ti.n_rows());
     }
 
+    fn lookup_embd_into(&self, token: u32, dst: &mut [f32]) {
+        let ne = self.cfg.n_embd;
+        let rb = self.embd.row_bytes();
+        let r = token as usize;
+        dequantize_row(
+            self.embd.ty,
+            &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb],
+            dst,
+            ne,
+        );
+        if let Some(h) = &self.cfg.hadamard {
+            if h.needs_inverse(&self.embd.name) {
+                let signs = h.signs.get(&ne).map(|v| v.as_slice());
+                ops::hadamard_inverse(dst, signs, h.block_size);
+            }
+        }
+    }
+
+    fn lookup_embd_scratch(&mut self, token: u32) {
+        let ne = self.cfg.n_embd;
+        let rb = self.embd.row_bytes();
+        let r = token as usize;
+        dequantize_row(
+            self.embd.ty,
+            &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb],
+            &mut self.tok_e_scratch,
+            ne,
+        );
+        if let Some(h) = &self.cfg.hadamard {
+            if h.needs_inverse(&self.embd.name) {
+                let signs = h.signs.get(&ne).map(|v| v.as_slice());
+                ops::hadamard_inverse(&mut self.tok_e_scratch, signs, h.block_size);
+            }
+        }
+    }
+
     /// Populates the MTP drafter's KV cache at `pos` from `(h_main, token)` during prompt warmup.
     /// Skips attention, FFN, and lm_head (only computes `eh_proj -> wk/wv -> k_norm -> rope -> kv_write`).
     pub fn warmup_kv(&mut self, h_main: &[f32], token: u32, pos: usize) -> Result<(), EngineError> {
         if pos >= self.max_ctx {
             return Err(EngineError::Context("MTP pos >= max_ctx".into()));
         }
+        self.lookup_embd_scratch(token);
         let c = &self.cfg;
         let (ne, nh, nkv, hd) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim);
         #[cfg(not(feature = "vulkan"))]
         let _ = nh; // only the Vulkan path ropes q
         let kv_dim = nkv * hd;
-        let rb = self.embd.row_bytes();
-        let r = token as usize;
-        dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut self.tok_e_scratch, ne);
         let tok_e = &self.tok_e_scratch;
 
         #[cfg(feature = "vulkan")]
@@ -614,15 +664,13 @@ impl MtpDrafter {
             let c = self.cfg.clone();
             let (ne, nkv, hd) = (c.n_embd, c.n_head_kv, c.head_dim);
             let kv_dim = nkv * hd;
-            let rb = self.embd.row_bytes();
             let mut done = 0usize;
             while done < n_all {
                 let n = (n_all - done).min(WARM_ROWS);
                 let mut tok_e = vec![0f32; n * ne];
                 let mut hcat = vec![0f32; n * ne];
                 for r in 0..n {
-                    let t = tokens[done + r] as usize;
-                    dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[t * rb..(t + 1) * rb], &mut tok_e[r * ne..(r + 1) * ne], ne);
+                    self.lookup_embd_into(tokens[done + r], &mut tok_e[r * ne..(r + 1) * ne]);
                     hcat[r * ne..(r + 1) * ne].copy_from_slice(&hs[done + r]);
                 }
                 let Some(gp) = self.gpu.as_mut() else { break };
@@ -674,7 +722,6 @@ impl MtpDrafter {
             let c = self.cfg.clone();
             let (ne, nkv, hd) = (c.n_embd, c.n_head_kv, c.head_dim);
             let kv_dim = nkv * hd;
-            let rb = self.embd.row_bytes();
             let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
             let max_n = n_all.min(HIP_WARM_ROWS);
             let mk = |elems: usize| hp.shared.ctx.alloc_buffer(elems * 4).map_err(map_e);
@@ -712,8 +759,7 @@ impl MtpDrafter {
                 let mut tok_e = vec![0f32; n * ne];
                 let mut hcat = vec![0f32; n * ne];
                 for r in 0..n {
-                    let t = tokens[done + r] as usize;
-                    dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[t * rb..(t + 1) * rb], &mut tok_e[r * ne..(r + 1) * ne], ne);
+                    self.lookup_embd_into(tokens[done + r], &mut tok_e[r * ne..(r + 1) * ne]);
                     hcat[r * ne..(r + 1) * ne].copy_from_slice(&hs[done + r]);
                 }
                 w_tok.upload_at(0, bytemuck::cast_slice(&tok_e)).map_err(map_e)?;
@@ -758,16 +804,15 @@ impl MtpDrafter {
 
     fn draft_token_impl(&mut self, h_main: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
         #[cfg(feature = "vulkan")]
-        if let Some(gp) = &self.gpu {
+        if self.gpu.is_some() {
             if pos >= self.max_ctx {
                 return Err(EngineError::Context("MTP pos >= max_ctx".into()));
             }
+            self.lookup_embd_scratch(token);
+            let gp = self.gpu.as_ref().unwrap();
             let c = &self.cfg;
             let (ne, nh, nkv, hd) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim);
             let kv_dim = nkv * hd;
-            let rb = self.embd.row_bytes();
-            let r = token as usize;
-            dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut self.tok_e_scratch, ne);
             // Inputs written inside the same submit (no separate upload round trips).
             let mut rec = gp.ctx.begin();
             rec.set_defer_barriers(true);
@@ -820,7 +865,14 @@ impl MtpDrafter {
             rec.barrier();
             rec.rms_norm(&gp.x, 0, &gp.head_norm, 0, &gp.h_out, 0, ne as u32, c.eps);
             rec.barrier();
-            rec.qmv(gp.head_ty, &gp.head_buf, 0, &gp.h_out, 0, &gp.logits, 0, gp.head_k, gp.head_m);
+            let head_in = if let Some((signs, hbuf, bs)) = &gp.head_hadamard {
+                rec.hadamard(&gp.h_out, 0, signs.as_ref(), hbuf, 0, gp.head_k, *bs, 1, false, None);
+                rec.barrier();
+                hbuf
+            } else {
+                &gp.h_out
+            };
+            rec.qmv(gp.head_ty, &gp.head_buf, 0, head_in, 0, &gp.logits, 0, gp.head_k, gp.head_m);
             rec.barrier();
             rec.argmax(&gp.logits, 0, &gp.argmax_out, c.n_vocab as u32);
             rec.barrier();
@@ -829,17 +881,16 @@ impl MtpDrafter {
             return Ok(best[0]);
         }
         #[cfg(feature = "hip")]
-        if let Some(hp) = &mut self.hip {
+        if self.hip.is_some() {
             if pos >= self.max_ctx {
                 return Err(EngineError::Context("MTP pos >= max_ctx".into()));
             }
+            self.lookup_embd_scratch(token);
+            let hp = self.hip.as_mut().unwrap();
             let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
             let c = &self.cfg;
             let (ne, nh, nkv, hd) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim);
             let kv_dim = nkv * hd;
-            let rb = self.embd.row_bytes();
-            let r = token as usize;
-            dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut self.tok_e_scratch, ne);
             hp.tok_e.upload(bytemuck::cast_slice(&self.tok_e_scratch)).map_err(map_e)?;
             if let Some(h) = h_main {
                 hp.h_in.upload(bytemuck::cast_slice(h)).map_err(map_e)?;
@@ -896,7 +947,23 @@ impl MtpDrafter {
                         hp.shared.ops.swiglu(s, &hp.gf, &hp.uf, &hp.af, c.n_ff as u32)?;
                         qmv_s(&hp.ffn_down.buf, hp.ffn_down.ty, hp.ffn_down.k, hp.ffn_down.m, &hp.af, &hp.o, true)?;
                         hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.head_norm, &hp.h_out, ne as u32, 1, c.eps)?;
-                        qmv_s(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, true)?;
+                        if let Some((signs, bs)) = &hp.shared.head_hadamard {
+                            hp.shared.ops.hadamard_q8(
+                                s,
+                                &hp.h_out,
+                                signs.as_deref(),
+                                None,
+                                &hp.xq,
+                                &hp.xsc,
+                                hp.shared.head_k,
+                                *bs,
+                                1,
+                                None,
+                            )?;
+                            qmv_s(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, false)?;
+                        } else {
+                            qmv_s(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, true)?;
+                        }
                         hp.shared.ops.argmax(s, &hp.logits, &hp.argmax_pv, &hp.argmax_pi, &hp.argmax_out, c.n_vocab as u32)?;
                         Ok(())
                     })
@@ -935,13 +1002,10 @@ impl MtpDrafter {
         if pos >= self.max_ctx {
             return Err(EngineError::Context("MTP pos >= max_ctx".into()));
         }
+        self.lookup_embd_scratch(token);
         let c = &self.cfg;
         let (ne, nh, nkv, hd) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim);
         let kv_dim = nkv * hd;
-
-        let rb = self.embd.row_bytes();
-        let r = token as usize;
-        dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut self.tok_e_scratch, ne);
         let tok_e = &self.tok_e_scratch;
 
         #[cfg(feature = "vulkan")]
@@ -991,7 +1055,14 @@ impl MtpDrafter {
             rec.barrier();
             rec.rms_norm(&gp.x, 0, &gp.head_norm, 0, &gp.h_out, 0, ne as u32, c.eps);
             rec.barrier();
-            rec.qmv(gp.head_ty, &gp.head_buf, 0, &gp.h_out, 0, &gp.logits, 0, gp.head_k, gp.head_m);
+            let head_in = if let Some((signs, hbuf, bs)) = &gp.head_hadamard {
+                rec.hadamard(&gp.h_out, 0, signs.as_ref(), hbuf, 0, gp.head_k, *bs, 1, false, None);
+                rec.barrier();
+                hbuf
+            } else {
+                &gp.h_out
+            };
+            rec.qmv(gp.head_ty, &gp.head_buf, 0, head_in, 0, &gp.logits, 0, gp.head_k, gp.head_m);
             rec.barrier();
             rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
             let mut logits = vec![0f32; c.n_vocab];
@@ -1033,7 +1104,26 @@ impl MtpDrafter {
             hp.shared.ops.swiglu(s, &hp.gf, &hp.uf, &hp.af, c.n_ff as u32).map_err(map_e)?;
             hp.qmv(&hp.ffn_down, &hp.af, &hp.o, true)?;
             hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.head_norm, &hp.h_out, ne as u32, 1, c.eps).map_err(map_e)?;
-            hp.qmv_buf(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, true)?;
+            if let Some((signs, bs)) = &hp.shared.head_hadamard {
+                hp.shared
+                    .ops
+                    .hadamard_q8(
+                        s,
+                        &hp.h_out,
+                        signs.as_deref(),
+                        None,
+                        &hp.xq,
+                        &hp.xsc,
+                        hp.shared.head_k,
+                        *bs,
+                        1,
+                        None,
+                    )
+                    .map_err(map_e)?;
+                hp.qmv_buf(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, false)?;
+            } else {
+                hp.qmv_buf(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, true)?;
+            }
             s.synchronize().map_err(map_e)?;
             let mut logits = vec![0f32; c.n_vocab];
             hp.logits.download(bytemuck::cast_slice_mut(&mut logits)).map_err(map_e)?;
@@ -1117,6 +1207,12 @@ impl MtpDrafter {
 
         let mut h_out = vec![0f32; ne];
         ops::rms_norm(&x, &self.head_norm, &mut h_out, c.eps);
+        if let Some(h) = &self.cfg.hadamard {
+            if h.needs_forward(&self.head_w.name) {
+                let signs = h.signs.get(&ne).map(|v| v.as_slice());
+                ops::hadamard_forward(&mut h_out, signs, h.block_size);
+            }
+        }
         let mut logits = vec![0f32; c.n_vocab];
         self.mv(&self.head_w, &h_out, &mut logits);
         Ok(logits)

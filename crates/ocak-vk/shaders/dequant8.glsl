@@ -97,6 +97,35 @@ void dq8(uint rb, uint k0, out float v[8]) {
     uint l = k0 & 31u;
     float d = f16at(b);
     for (uint i = 0u; i < 8u; i++) v[i] = d * float(int8_t(w[b + 2u + l + i]));
+#elif defined(PTQ1_0)
+    uint b = rb + (k0 >> 7) * 28u;
+    uint sub = k0 & 127u;
+    float d = f16at(b + 26u);
+    const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    if (sub < 80u) {
+        uint n = sub >> 4;
+        uint m0 = sub & 15u;
+        uint p = POW3[n];
+        for (uint i = 0u; i < 8u; i++) {
+            uint qb = (uint(w[b + m0 + i]) * p) & 0xFFu;
+            v[i] = d * float(int((qb * 3u) >> 8) - 1);
+        }
+    } else if (sub < 120u) {
+        uint n = (sub - 80u) >> 3;
+        uint p = POW3[n];
+        for (uint i = 0u; i < 8u; i++) {
+            uint qb = (uint(w[b + 16u + i]) * p) & 0xFFu;
+            v[i] = d * float(int((qb * 3u) >> 8) - 1);
+        }
+    } else {
+        uint b0 = uint(w[b + 24u]);
+        uint b1 = uint(w[b + 25u]);
+        for (uint n = 0u; n < 4u; n++) {
+            uint p = POW3[n];
+            v[2u * n]      = d * float(int((((b0 * p) & 0xFFu) * 3u) >> 8) - 1);
+            v[2u * n + 1u] = d * float(int((((b1 * p) & 0xFFu) * 3u) >> 8) - 1);
+        }
+    }
 #elif defined(Q4_0)
     uint b = rb + (k0 >> 5) * 18u;
     uint l = k0 & 31u;

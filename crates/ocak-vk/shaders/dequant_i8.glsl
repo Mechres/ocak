@@ -268,6 +268,40 @@ void dqi8(uint rb, uint k0, out uint q0, out uint q1, out float d, out float m) 
     }
     q0 = pack4(v[0], v[1], v[2], v[3]);
     q1 = pack4(v[4], v[5], v[6], v[7]);
+#elif defined(PTQ1_0)
+    // 28-byte blocks of 128 ternary weights: qs[24] (5 trits/byte) + qh[2] (4 trits/byte) + f16 d.
+    uint b = rb + (k0 >> 7) * 28u;
+    uint sub = k0 & 127u;
+    d = f16at(b + 26u);
+    m = 0.0;
+    const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    int v[8];
+    if (sub < 80u) {
+        uint n = sub >> 4;
+        uint m0 = sub & 15u;
+        uint p = POW3[n];
+        for (uint i = 0u; i < 8u; i++) {
+            uint qb = (uint(w[b + m0 + i]) * p) & 0xFFu;
+            v[i] = int((qb * 3u) >> 8) - 1;
+        }
+    } else if (sub < 120u) {
+        uint n = (sub - 80u) >> 3;
+        uint p = POW3[n];
+        for (uint i = 0u; i < 8u; i++) {
+            uint qb = (uint(w[b + 16u + i]) * p) & 0xFFu;
+            v[i] = int((qb * 3u) >> 8) - 1;
+        }
+    } else {
+        uint b0 = uint(w[b + 24u]);
+        uint b1 = uint(w[b + 25u]);
+        for (uint n = 0u; n < 4u; n++) {
+            uint p = POW3[n];
+            v[2u * n]      = int((((b0 * p) & 0xFFu) * 3u) >> 8) - 1;
+            v[2u * n + 1u] = int((((b1 * p) & 0xFFu) * 3u) >> 8) - 1;
+        }
+    }
+    q0 = pack4(v[0], v[1], v[2], v[3]);
+    q1 = pack4(v[4], v[5], v[6], v[7]);
 #else
 #error "dequant_i8.glsl: unsupported weight format"
 #endif
@@ -278,7 +312,7 @@ void dqi8(uint rb, uint k0, out uint q0, out uint q1, out float d, out float m) 
 // dqi32(rb, blk, q, dm): whole 32-weight block `blk` of the row at rb for the decode matvec:
 // weights = d_h * q[i] - m_h with h = i / 4 (16-weight halves), dm = (d0, d1, m0, m1).
 // One address / scale computation and a few wide loads per block (decode is instruction-bound).
-#if defined(IQ2_XXS) || defined(IQ2_XS) || defined(IQ2_S) || defined(IQ3_XXS) || defined(IQ3_S) || defined(IQ1_S) || defined(IQ1_M) || defined(Q4_K) || defined(Q5_K) || defined(Q6_K) || defined(Q2_K) || defined(Q3_K) || defined(IQ4_XS)
+#if defined(IQ2_XXS) || defined(IQ2_XS) || defined(IQ2_S) || defined(IQ3_XXS) || defined(IQ3_S) || defined(IQ1_S) || defined(IQ1_M) || defined(Q4_K) || defined(Q5_K) || defined(Q6_K) || defined(Q2_K) || defined(Q3_K) || defined(IQ4_XS) || defined(PTQ1_0)
 #define HAS_DQI32
 // 1 -> 4 bytes expansion helpers
 uint byte_of(uint w4, uint i) { return (w4 >> (8u * i)) & 0xFFu; }
@@ -519,6 +553,42 @@ void dqi32(uint rb, uint blk, out uint q[8], out vec4 dm) {
         dh[h] = d * float(int(lo4 | (hi2 << 4)) - 32);
     }
     dm = vec4(dh[0], dh[1], 0.0, 0.0);
+#elif defined(PTQ1_0)
+    uint b = rb + (blk >> 2) * 28u;
+    uint sub = (blk & 3u) * 32u;
+    float d = f16at(b + 26u);
+    const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    for (uint g = 0u; g < 4u; g++) {
+        uint s = sub + g * 8u;
+        int v[8];
+        if (s < 80u) {
+            uint n = s >> 4;
+            uint m0 = s & 15u;
+            uint p = POW3[n];
+            for (uint i = 0u; i < 8u; i++) {
+                uint qb = (uint(w[b + m0 + i]) * p) & 0xFFu;
+                v[i] = int((qb * 3u) >> 8) - 1;
+            }
+        } else if (s < 120u) {
+            uint n = (s - 80u) >> 3;
+            uint p = POW3[n];
+            for (uint i = 0u; i < 8u; i++) {
+                uint qb = (uint(w[b + 16u + i]) * p) & 0xFFu;
+                v[i] = int((qb * 3u) >> 8) - 1;
+            }
+        } else {
+            uint b0 = uint(w[b + 24u]);
+            uint b1 = uint(w[b + 25u]);
+            for (uint n = 0u; n < 4u; n++) {
+                uint p = POW3[n];
+                v[2u * n]      = int((((b0 * p) & 0xFFu) * 3u) >> 8) - 1;
+                v[2u * n + 1u] = int((((b1 * p) & 0xFFu) * 3u) >> 8) - 1;
+            }
+        }
+        q[2u * g]      = pack4(v[0], v[1], v[2], v[3]);
+        q[2u * g + 1u] = pack4(v[4], v[5], v[6], v[7]);
+    }
+    dm = vec4(d, d, 0.0, 0.0);
 #endif
 }
 #endif

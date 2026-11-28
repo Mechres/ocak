@@ -106,6 +106,11 @@ mod tests {
                     }
                 }
             }
+            GgmlType::PTQ1_0 => {
+                for blk in v.chunks_exact_mut(bb) {
+                    blk[26..28].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
+                }
+            }
             GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => {
                 for blk in v.chunks_exact_mut(bb) {
                     blk[0..2].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
@@ -958,5 +963,93 @@ mod tests {
         // 5. Buffer bounds checks
         assert!(dummy.sub_buffer(200, 100).is_err());
         assert!(dummy.device_ptr_at(257).is_err());
+    }
+
+    #[test]
+    fn hip_ptq1_0_and_hadamard_match_cpu() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let stream = ctx.create_stream().unwrap();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let ops = HipDenseOps::compile(&ctx).unwrap();
+        let mut rng = Lcg(7777);
+
+        // 1. PTQ1_0 embed + qmv (batch=1,2,3,4) + qmm (batch=16) vs CPU reference
+        let k = 1024usize;
+        let m = 64usize;
+        let w = rand_weights(GgmlType::PTQ1_0, k, m, &mut rng);
+        let bw = ctx.buffer_from_slice(&w).unwrap();
+
+        // Embed lookup (row 5)
+        let bemb = ctx.alloc_buffer(k * 4).unwrap();
+        ops.embed_token(&stream, &bw, HipWType::PTQ1_0, None, &bemb, 5, k as u32).unwrap();
+        stream.synchronize().unwrap();
+        let mut emb_gpu = vec![0f32; k];
+        bemb.download(bytemuck::cast_slice_mut(&mut emb_gpu)).unwrap();
+        let rb = GgmlType::PTQ1_0.row_bytes(k).unwrap();
+        let mut emb_cpu = vec![0f32; k];
+        ocak_gguf::quant::dequantize_row(GgmlType::PTQ1_0, &w[5 * rb..6 * rb], &mut emb_cpu, k);
+        for i in 0..k {
+            assert!((emb_gpu[i] - emb_cpu[i]).abs() < 1e-6, "PTQ1_0 embed[{i}]: gpu={} cpu={}", emb_gpu[i], emb_cpu[i]);
+        }
+
+        // qmv (1,2,3) and qmm (16)
+        for batch in [1usize, 2, 3, 16] {
+            let x: Vec<f32> = (0..batch * k).map(|_| rng.f()).collect();
+            let bx = ctx.buffer_from_slice(&x).unwrap();
+            let bxq = ctx.alloc_buffer(batch * k).unwrap();
+            let bxsc = ctx.alloc_buffer(batch * (k / 32) * 16).unwrap();
+            let by = ctx.alloc_buffer(batch * m * 4).unwrap();
+            kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (batch * k / 32) as u32).unwrap();
+            kernels.qmm(HipWType::PTQ1_0, &stream, &bw, &bx, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32).unwrap();
+            stream.synchronize().unwrap();
+            let mut y_gpu = vec![0f32; batch * m];
+            by.download(bytemuck::cast_slice_mut(&mut y_gpu)).unwrap();
+            let mut y_cpu = vec![0f32; m];
+            for b in 0..batch {
+                ocak_cpu::gemv::gemv(GgmlType::PTQ1_0, &w, &x[b * k..(b + 1) * k], &mut y_cpu, k, m);
+                let scale = y_cpu.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
+                for r in 0..m {
+                    assert!(
+                        (y_gpu[b * m + r] - y_cpu[r]).abs() < 0.02 * scale,
+                        "PTQ1_0 batch={batch} b={b} r={r}: gpu={} cpu={}",
+                        y_gpu[b * m + r], y_cpu[r]
+                    );
+                }
+            }
+        }
+
+        // 2. Hadamard forward + inverse + gdn_v_grouped permute vs CPU
+        let dim = 6144usize;
+        let bs = 1024usize;
+        let x: Vec<f32> = (0..dim).map(|_| rng.f()).collect();
+        let signs: Vec<f32> = (0..dim).map(|_| if rng.next() & 1 == 0 { 1.0 } else { -1.0 }).collect();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let bsigns = ctx.buffer_from_slice(&signs).unwrap();
+        let by = ctx.alloc_buffer(dim * 4).unwrap();
+        let bxq = ctx.alloc_buffer(dim).unwrap();
+        let bxsc = ctx.alloc_buffer((dim / 32) * 16).unwrap();
+
+        // Forward with gdn_v_grouped (nk=16, rep=3, hd=128)
+        ops.hadamard_q8(&stream, &bx, Some(&bsigns), Some(&by), &bxq, &bxsc, dim as u32, bs as u32, 1, Some((16, 3, 128))).unwrap();
+        stream.synchronize().unwrap();
+        let mut y_gpu = vec![0f32; dim];
+        by.download(bytemuck::cast_slice_mut(&mut y_gpu)).unwrap();
+        let mut y_cpu = vec![0f32; dim];
+        ocak_cpu::ops::gdn_v_tiled_to_grouped(&x, &mut y_cpu, 16, 48, 128);
+        ocak_cpu::ops::hadamard_forward(&mut y_cpu, Some(&signs), bs);
+        for i in 0..dim {
+            assert!((y_gpu[i] - y_cpu[i]).abs() < 1e-4, "hadamard_fwd[{i}]: gpu={} cpu={}", y_gpu[i], y_cpu[i]);
+        }
+
+        // Inverse roundtrip (without perm)
+        let bx2 = ctx.buffer_from_slice(&x).unwrap();
+        ops.hadamard(&stream, &bx2, Some(&bsigns), &by, dim as u32, bs as u32, 1, false, None).unwrap();
+        ops.hadamard(&stream, &by, Some(&bsigns), &bx2, dim as u32, bs as u32, 1, true, None).unwrap();
+        stream.synchronize().unwrap();
+        let mut rt = vec![0f32; dim];
+        bx2.download(bytemuck::cast_slice_mut(&mut rt)).unwrap();
+        for i in 0..dim {
+            assert!((rt[i] - x[i]).abs() < 1e-4, "hadamard_rt[{i}]: got={} orig={}", rt[i], x[i]);
+        }
     }
 }

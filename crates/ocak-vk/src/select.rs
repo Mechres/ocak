@@ -24,6 +24,7 @@ pub(crate) fn qmmt_index(ty: WType) -> usize {
         WType::IQ4NL => 17,
         WType::BF16 => 18,
         WType::NVFP4 => 19,
+        WType::PTQ1_0 => 20,
     }
 }
 
@@ -46,6 +47,7 @@ pub(crate) fn qmmq_index(ty: WType) -> Option<usize> {
         WType::IQ1S => Some(13),
         WType::IQ1M => Some(14),
         WType::NVFP4 => Some(15),
+        WType::PTQ1_0 => Some(16),
         _ => None,
     }
 }

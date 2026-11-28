@@ -46,6 +46,7 @@ impl<'a> Recorder<'a> {
             WType::IQ4NL => (&self.ctx.pipelines.qmv_iq4_nl, true),
             WType::IQ4XS => (&self.ctx.pipelines.qmv_iq4_xs, true),
             WType::NVFP4 => (&self.ctx.pipelines.qmv_nvfp4, false),
+            WType::PTQ1_0 => (&self.ctx.pipelines.qmv_ptq1_0, false),
         };
         if needs_iq {
             self.dispatch_raw(pipe, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, 1, 1);

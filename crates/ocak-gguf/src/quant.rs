@@ -36,6 +36,7 @@ pub enum GgmlType {
     BF16,
     MXFP4,
     NVFP4,
+    PTQ1_0,
     Other(u32),
 }
 
@@ -47,7 +48,7 @@ impl GgmlType {
             10 => Q2K, 11 => Q3K, 12 => Q4K, 13 => Q5K, 14 => Q6K, 15 => Q8K,
             16 => IQ2XXS, 17 => IQ2XS, 18 => IQ3XXS, 19 => IQ1S, 20 => IQ4NL, 21 => IQ3S,
             22 => IQ2S, 23 => IQ4XS, 24 => I8, 25 => I16, 26 => I32, 27 => I64, 28 => F64,
-            29 => IQ1M, 30 => BF16, 39 => MXFP4, 40 => NVFP4, o => Other(o),
+            29 => IQ1M, 30 => BF16, 39 => MXFP4, 40 => NVFP4, 143 => PTQ1_0, o => Other(o),
         }
     }
 
@@ -58,7 +59,7 @@ impl GgmlType {
             Q2K => 10, Q3K => 11, Q4K => 12, Q5K => 13, Q6K => 14, Q8K => 15,
             IQ2XXS => 16, IQ2XS => 17, IQ3XXS => 18, IQ1S => 19, IQ4NL => 20, IQ3S => 21,
             IQ2S => 22, IQ4XS => 23, I8 => 24, I16 => 25, I32 => 26, I64 => 27, F64 => 28,
-            IQ1M => 29, BF16 => 30, MXFP4 => 39, NVFP4 => 40, Other(o) => o,
+            IQ1M => 29, BF16 => 30, MXFP4 => 39, NVFP4 => 40, PTQ1_0 => 143, Other(o) => o,
         }
     }
 
@@ -109,6 +110,7 @@ impl GgmlType {
             IQ4XS => (QK_K, 136),
             MXFP4 => (32, 17),
             NVFP4 => (64, 36),
+            PTQ1_0 => (128, 28),
             Other(_) => return None,
         })
     }
@@ -127,7 +129,7 @@ impl GgmlType {
         matches!(
             self,
             F32 | F16 | BF16 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2K | Q3K | Q4K | Q5K | Q6K
-                | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ1S | IQ1M | IQ4NL | IQ4XS | NVFP4
+                | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ1S | IQ1M | IQ4NL | IQ4XS | NVFP4 | PTQ1_0
         )
     }
 }
@@ -627,6 +629,39 @@ pub fn dequantize_row(t: GgmlType, src: &[u8], dst: &mut [f32], n: usize) {
                         let qv = qs[s * 8 + j];
                         dst[out + j] = KVALUES_FP4[(qv & 0xF) as usize] as f32 * d;
                         dst[out + 8 + j] = KVALUES_FP4[(qv >> 4) as usize] as f32 * d;
+                    }
+                }
+            }
+        }
+        PTQ1_0 => {
+            const POW3: [u8; 5] = [1, 3, 9, 27, 81];
+            for (bi, b) in src.chunks_exact(28).take(n / 128).enumerate() {
+                let d = f16::from_le_bytes([b[26], b[27]]).to_f32();
+                let qs = &b[0..24];
+                let qh = &b[24..26];
+                let mut out = bi * 128;
+                for &p3 in &POW3 {
+                    for &qb in &qs[0..16] {
+                        let q = qb.wrapping_mul(p3);
+                        let xi = (((q as u16) * 3) >> 8) as i32 - 1;
+                        dst[out] = xi as f32 * d;
+                        out += 1;
+                    }
+                }
+                for &p3 in &POW3 {
+                    for &qb in &qs[16..24] {
+                        let q = qb.wrapping_mul(p3);
+                        let xi = (((q as u16) * 3) >> 8) as i32 - 1;
+                        dst[out] = xi as f32 * d;
+                        out += 1;
+                    }
+                }
+                for &p3 in &POW3[..4] {
+                    for &qb in qh {
+                        let q = qb.wrapping_mul(p3);
+                        let xi = (((q as u16) * 3) >> 8) as i32 - 1;
+                        dst[out] = xi as f32 * d;
+                        out += 1;
                     }
                 }
             }

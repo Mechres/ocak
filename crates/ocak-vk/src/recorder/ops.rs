@@ -228,6 +228,44 @@ impl<'a> Recorder<'a> {
         self.dispatch_raw(&self.ctx.pipelines.embed, &[table.buf, out.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), k.div_ceil(256), 1, 1);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn hadamard(
+        &mut self,
+        x: &Buffer,
+        x_off: u64,
+        signs: Option<&Buffer>,
+        y: &Buffer,
+        y_off: u64,
+        k: u32,
+        block_size: u32,
+        batch: u32,
+        inverse: bool,
+        gdn_perm: Option<(u32, u32, u32)>,
+    ) {
+        debug_assert!(block_size.is_power_of_two() && block_size <= 1024 && k.is_multiple_of(block_size));
+        let (nk, rep, hd) = gdn_perm.unwrap_or((0, 0, 0));
+        let pc = [
+            off_u32(x_off),
+            off_u32(y_off),
+            k,
+            block_size,
+            u32::from(signs.is_some()),
+            u32::from(inverse),
+            nk,
+            rep,
+            hd,
+        ];
+        let s_buf = signs.map_or(x.buf, |b| b.buf);
+        self.dispatch_raw(
+            &self.ctx.pipelines.hadamard,
+            &[x.buf, s_buf, y.buf],
+            bytemuck::cast_slice(&pc),
+            k / block_size,
+            batch,
+            1,
+        );
+    }
+
     pub fn rms_norm_heads(&mut self, x: &Buffer, x_off: u64, w: &Buffer, n_heads: u32, head_dim: u32, eps: f32) {
         self.rms_norm_heads_batch(x, x_off, w, n_heads, head_dim, eps, 1);
     }

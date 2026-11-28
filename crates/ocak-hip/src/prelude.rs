@@ -328,13 +328,36 @@ __device__ __forceinline__ float dequant_elem(
         u8 q = row[b + 6u + (l & 15u)];
         u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
         return (float)((i32)(nib | (((qh >> l) & 1u) << 4)) - 16) * f16at_u8(row, b);
-    } else {
+    } else if (wtype == 22u) {
         // Q5_1: 24 bytes / 32
         u32 b = (col >> 5) * 24u, l = col & 31u;
         u32 qh = (u32)row[b + 4u] | ((u32)row[b + 5u] << 8) | ((u32)row[b + 6u] << 16) | ((u32)row[b + 7u] << 24);
         u8 q = row[b + 8u + (l & 15u)];
         u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
         return (float)(nib | (((qh >> l) & 1u) << 4)) * f16at_u8(row, b) + f16at_u8(row, b + 2u);
+    } else {
+        // PTQ1_0 (wtype == 23): 28 bytes / 128 (qs[24] + qh[2] + f16 d)
+        static const u8 POW3[5] = {1u, 3u, 9u, 27u, 81u};
+        u32 b = (col >> 7) * 28u;
+        u32 l = col & 127u;
+        float d = f16at_u8(row, b + 26u);
+        u8 qb;
+        u32 n;
+        if (l < 80u) {
+            n = l >> 4;
+            qb = row[b + (l & 15u)];
+        } else if (l < 120u) {
+            u32 r = l - 80u;
+            n = r >> 3;
+            qb = row[b + 16u + (r & 7u)];
+        } else {
+            u32 r = l - 120u;
+            n = r >> 1;
+            qb = row[b + 24u + (r & 1u)];
+        }
+        u8 q = (u8)(qb * POW3[n]);
+        i32 xi = (i32)(((u32)q * 3u) >> 8) - 1;
+        return (float)xi * d;
     }
 }
 

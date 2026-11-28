@@ -16,6 +16,73 @@ pub fn add(a: &mut [f32], b: &[f32]) {
     }
 }
 
+/// In-place normalized Sylvester Walsh-Hadamard transform over contiguous `block_size` chunks
+/// (where `block_size` is a power of two). Symmetric orthogonal: `H^{-1} = H`.
+pub fn fwht_inplace(x: &mut [f32], block_size: usize) {
+    debug_assert!(block_size.is_power_of_two() && x.len().is_multiple_of(block_size));
+    let scale = 1.0 / (block_size as f32).sqrt();
+    for blk in x.chunks_exact_mut(block_size) {
+        let mut h = 1usize;
+        while h < block_size {
+            let step = h * 2;
+            let mut i = 0;
+            while i < block_size {
+                for j in 0..h {
+                    let a = blk[i + j];
+                    let b = blk[i + j + h];
+                    blk[i + j] = a + b;
+                    blk[i + j + h] = a - b;
+                }
+                i += step;
+            }
+            h = step;
+        }
+        for v in blk.iter_mut() {
+            *v *= scale;
+        }
+    }
+}
+
+/// Forward PrismML Hadamard rotation: `H * (signs * x)`.
+pub fn hadamard_forward(x: &mut [f32], signs: Option<&[f32]>, block_size: usize) {
+    if let Some(s) = signs {
+        for (v, &sg) in x.iter_mut().zip(s) {
+            *v *= sg;
+        }
+    }
+    fwht_inplace(x, block_size);
+}
+
+/// Inverse PrismML Hadamard rotation (for `token_embd.weight`): `signs * (H * x)`.
+pub fn hadamard_inverse(x: &mut [f32], signs: Option<&[f32]>, block_size: usize) {
+    fwht_inplace(x, block_size);
+    if let Some(s) = signs {
+        for (v, &sg) in x.iter_mut().zip(s) {
+            *v *= sg;
+        }
+    }
+}
+
+/// GDN value-head permutation for `prism.hadamard.gdn_v_grouped`:
+/// tiled `[rep, n_k_heads, head_dim]` -> grouped `[n_k_heads, rep, head_dim]`.
+pub fn gdn_v_tiled_to_grouped(
+    src: &[f32],
+    dst: &mut [f32],
+    n_k_heads: usize,
+    n_v_heads: usize,
+    head_dim: usize,
+) {
+    let rep = n_v_heads / n_k_heads;
+    for r in 0..rep {
+        for k in 0..n_k_heads {
+            let src_h = r * n_k_heads + k;
+            let dst_h = k * rep + r;
+            dst[dst_h * head_dim..(dst_h + 1) * head_dim]
+                .copy_from_slice(&src[src_h * head_dim..(src_h + 1) * head_dim]);
+        }
+    }
+}
+
 pub fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
     for i in 0..gate.len() {
         let g = gate[i];

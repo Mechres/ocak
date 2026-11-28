@@ -1,5 +1,89 @@
 use crate::exec::EngineError;
 use ocak_gguf::GgufFile;
+use std::collections::{HashMap, HashSet};
+
+/// PrismML online blockwise Walsh-Hadamard rotation metadata (`prism.hadamard.*`).
+#[derive(Debug, Clone)]
+pub struct PrismHadamardConfig {
+    pub block_size: usize,
+    /// Input width -> explicit `+1.0 / -1.0` sign vector (empty when `sign_mode == "identity"`).
+    pub signs: HashMap<usize, Vec<f32>>,
+    /// Weight tensor names whose inputs must be forward-rotated: `H * (signs * x)`.
+    pub weight_names: HashSet<String>,
+    /// Embedding tensor names whose looked-up rows must be inverse-rotated: `signs * (H * z)`.
+    pub inverse_weight_names: HashSet<String>,
+    /// When true, `*.ssm_out.weight` expects value heads permuted tiled `[rep, nk, hd]` -> grouped `[nk, rep, hd]`.
+    pub gdn_v_grouped: bool,
+}
+
+impl PrismHadamardConfig {
+    pub fn from_gguf(g: &GgufFile) -> Result<Option<Self>, EngineError> {
+        let Some(ver) = g.get_u64("prism.hadamard.version") else {
+            return Ok(None);
+        };
+        if ver != 1 && ver != 2 {
+            return Err(EngineError::Unsupported(format!("prism.hadamard.version={ver}")));
+        }
+        let block_size = g.get_u64("prism.hadamard.block_size").unwrap_or(0) as usize;
+        if block_size == 0 || !block_size.is_power_of_two() || block_size > 1024 {
+            return Err(EngineError::Unsupported(format!("prism.hadamard.block_size={block_size}")));
+        }
+        let transform = g.get_str("prism.hadamard.transform").unwrap_or("");
+        if transform != "normalized-sylvester-walsh-hadamard" {
+            return Err(EngineError::Unsupported(format!("prism.hadamard.transform={transform}")));
+        }
+        let axis = g.get_str("prism.hadamard.axis").unwrap_or("");
+        if axis != "input-last-dimension" {
+            return Err(EngineError::Unsupported(format!("prism.hadamard.axis={axis}")));
+        }
+        let sign_mode = g.get_str("prism.hadamard.sign_mode").unwrap_or("identity");
+        let mut signs = HashMap::new();
+        if sign_mode == "explicit" {
+            let widths = g
+                .ints("prism.hadamard.sign_widths")
+                .ok_or_else(|| EngineError::Unsupported("missing prism.hadamard.sign_widths".into()))?;
+            let values = g
+                .ints("prism.hadamard.sign_values")
+                .ok_or_else(|| EngineError::Unsupported("missing prism.hadamard.sign_values".into()))?;
+            let mut off = 0usize;
+            for &w in widths {
+                let w = w as usize;
+                if off + w > values.len() {
+                    return Err(EngineError::Unsupported("prism.hadamard.sign_values truncated".into()));
+                }
+                let vec: Vec<f32> = values[off..off + w].iter().map(|&v| if v < 0 { -1.0 } else { 1.0 }).collect();
+                signs.insert(w, vec);
+                off += w;
+            }
+        } else if sign_mode != "identity" {
+            return Err(EngineError::Unsupported(format!("prism.hadamard.sign_mode={sign_mode}")));
+        }
+        let weight_names: HashSet<String> = g
+            .strings("prism.hadamard.weight_names")
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default();
+        let inverse_weight_names: HashSet<String> = g
+            .strings("prism.hadamard.inverse_weight_names")
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default();
+        let gdn_v_grouped = g.get_bool("prism.hadamard.gdn_v_grouped").unwrap_or(false);
+        Ok(Some(Self {
+            block_size,
+            signs,
+            weight_names,
+            inverse_weight_names,
+            gdn_v_grouped,
+        }))
+    }
+
+    pub fn needs_forward(&self, tensor_name: &str) -> bool {
+        self.weight_names.contains(tensor_name)
+    }
+
+    pub fn needs_inverse(&self, tensor_name: &str) -> bool {
+        self.inverse_weight_names.contains(tensor_name)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LayerKind {
@@ -49,6 +133,7 @@ pub struct ModelConfig {
     pub layer_kinds: Vec<LayerKind>,
     pub is_hybrid: bool,
     pub has_post_norms: bool,
+    pub hadamard: Option<PrismHadamardConfig>,
 }
 
 impl ModelConfig {
@@ -178,6 +263,7 @@ impl ModelConfig {
             "ffn_norm.weight".to_string()
         };
 
+        let hadamard = PrismHadamardConfig::from_gguf(g)?;
         let cfg = ModelConfig {
             n_layer,
             n_kv_layers: n_kv_layers.max(1),
@@ -199,6 +285,7 @@ impl ModelConfig {
             layer_kinds,
             is_hybrid,
             has_post_norms,
+            hadamard,
             arch,
         };
 
