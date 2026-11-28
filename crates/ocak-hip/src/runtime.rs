@@ -152,7 +152,8 @@ impl HipContext {
         })
     }
 
-    /// Allocates a host-mapped GTT `HipBuffer` and copies `data` directly into host RAM.
+    /// Allocates a host-mapped GTT `HipBuffer` and copies `data` directly into host RAM
+    /// (multi-threaded for large tensors to parallelize first-touch page faults + memcpy).
     pub fn host_mapped_buffer_from_slice<T: bytemuck::Pod>(
         self: &Arc<Self>,
         data: &[T],
@@ -160,8 +161,34 @@ impl HipContext {
         let bytes: &[u8] = bytemuck::cast_slice(data);
         let buf = self.alloc_host_mapped_buffer(bytes.len())?;
         if !bytes.is_empty() {
-            unsafe {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), buf.alloc.raw as *mut u8, bytes.len());
+            let dst_addr = buf.alloc.raw as usize;
+            let n = bytes.len();
+            let n_threads = if n >= (4 << 20) {
+                std::thread::available_parallelism()
+                    .map(|p| p.get().min(8))
+                    .unwrap_or(4)
+            } else {
+                1
+            };
+            if n_threads <= 1 {
+                unsafe {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), dst_addr as *mut u8, n);
+                }
+            } else {
+                let chunk = n.div_ceil(n_threads);
+                std::thread::scope(|s| {
+                    for (t, src_chunk) in bytes.chunks(chunk).enumerate() {
+                        let off = t * chunk;
+                        let len = src_chunk.len();
+                        s.spawn(move || unsafe {
+                            ptr::copy_nonoverlapping(
+                                src_chunk.as_ptr(),
+                                (dst_addr + off) as *mut u8,
+                                len,
+                            );
+                        });
+                    }
+                });
             }
         }
         Ok(buf)

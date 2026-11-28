@@ -9,7 +9,7 @@ Designed and verified on a consumer Linux workstation (**AMD Ryzen 5 5600 + Rade
 ## Highlights
 
 - **Ground-up GPU compute engine (`ocak-vk`)**: Raw `ash` Vulkan 1.3/1.4 compute pipeline with 74 hand-written GLSL shaders (218 SPIR-V modules with per-format variants) compiled in parallel at build time via `glslc` or `glslangValidator` — zero graphics/render middleware, `VK_KHR_push_descriptor` zero-allocation dispatch, hardware `subgroupClusteredAdd(32)` reductions, 100% coalesced super-block `qmv` decode & Wave32 GPU `argmax` (4-byte greedy readback), fused `add_rms_norm`, 8-row LDS shared-memory tiled `qmm` prefill across 8 formats, int8 dot-product prefill matmuls and flash-style attention, `HOST_VISIBLE` GTT tensor placement for >12 GiB MoE models, deferred parallel barriers with single `vkQueueSubmit` forward pass per token across dense, hybrid-recurrent, and MoE architectures, and full `VkDevice` teardown on idle sleep.
-- **Optional HIP backend (`ocak-hip`, `--backend hip`)**: `dlopen`s `libamdhip64.so` + `libhiprtc.so` at run time (no ROCm needed to build), JIT-compiles HIP C++ kernels with an on-disk HSACO cache, and runs dense and hybrid-recurrent models (Llama, LFM2/3, Qwen3.5/3.8) with HIP Graph decode, Split-K attention, `v_dot4` int8 prefill, all K-quant and IQ formats, and GPU MTP verify. Greedy output matches Vulkan; MTP is only attached when it fits in free VRAM. Xing and Inkling (MoE) fall back to Vulkan.
+- **Optional HIP backend (`ocak-hip`, `--backend hip`)**: `dlopen`s `libamdhip64.so` + `libhiprtc.so` at run time (no ROCm needed to build), JIT-compiles HIP C++ kernels with an on-disk HSACO cache, and runs all supported architectures — dense, hybrid-recurrent (Llama, LFM2/3, Qwen3.5/3.8), MoE (Xing4.0, Inkling-2-Mini with L2-cached GTT overflow and `sdot4` grouped prefill/decode), and Qwen3-ASR — with HIP Graph decode, Split-K attention, `v_dot4` int8 prefill, all 23 GGUF weight formats, multi-slot batching, embeddings, and GPU MTP verify.
 - **Zero-copy GGUF v2/v3 & 20 Vulkan / 20 CPU quantization formats (`ocak-gguf`, `ocak-cpu`, `ocak-vk`)**: Direct `mmap` loading with stat-verified `.digest` SHA-256 caching and native `models-preset.ini` parsing.
   - Vulkan + CPU (20): `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `NVFP4` (plus `Q4_1`, `Q5_0`, `Q5_1` on CPU).
 - **Native architectures (`ocak-engine`)**:
@@ -80,9 +80,12 @@ HIP backend (`--backend hip`), from [`ci/bench-baseline-hip.md`](ci/bench-baseli
 | `Ornith-1.5-9B-Q4_K_M` (MTP) | 951.5 tok/s | **85.4 tok/s** |
 | `Qwen3.8-27B-UD-IQ2_S` | 302.5 tok/s | **30.7 tok/s** |
 | `RVN-IQ2_S-mtp` (MTP) | 284.7 tok/s | **47.6 tok/s** |
-| `Qwen3.8-27B.i1-Q2_K` | 289.1 tok/s | **27.3 tok/s** |
+| `Qwen3.8-27B.i1-Q2_K` (MTP) | 290.3 tok/s | **43.4 tok/s** |
+| `Xing4.0-29B-A4B-IQ3_XXS` | 179.4 tok/s | **21.0 tok/s** |
+| `Xing4.0-29B-A4B-IQ3_M` | 185.6 tok/s | **19.6 tok/s** |
+| `Inkling-2-Mini-UD-Q4_K_XL` | 128.6 tok/s | **15.0 tok/s** |
 
-HIP prefill is faster than Vulkan on short prompts (up to ~1.8x below 100 tokens). At 512+ tokens it is about even with Vulkan, and decode is 5-15% slower. The HIP runtime uses ~350 MiB more VRAM than Vulkan, so on the 12 GiB card the 10 GiB `Qwen3.8-27B.i1-Q2_K` runs without MTP under HIP. Vulkan stays the default backend.
+HIP prefill is faster than Vulkan on short prompts (up to ~1.8x below 100 tokens), and with VRAM slabbing/aliasing `Qwen3.8-27B.i1-Q2_K` fits GPU MTP on the 12 GiB card (**43.4 tok/s**). Short-prompt HIP Graph MoE decode reaches **30.8 tok/s** on Xing4.0 and **19.0 tok/s** on Inkling-2-Mini. Vulkan stays the default backend.
 
 - **Native NextN MTP draft verification (`ocak mtp-test`)**: Verified on 27B `RVN-IQ2_S-mtp` (`"The capital of France is"` -> trunk `+1`: `" Paris"`, MTP draft `+2`: `"."`, trunk verify `+2`: `"."`, `match=true`). Greedy output with MTP on and off is identical (lossless).
 - **1-submit-per-token batched full-GPU MoE (`XingExec` & `InklingExec`)**: zero per-layer CPU↔GPU fence waits, top-k-batched MoE dispatches, device-side greedy argmax, and 3×-looped-core VRAM priority for Inkling (experts that do not fit the 12 GiB card live in host-visible GTT memory).

@@ -734,8 +734,16 @@ mod tests {
             assert!((sum - 1.5).abs() < 1e-4, "moe_topk weight sum {sum} != 1.5");
         }
 
-        // 2. qmv_id_batch + qmm_grouped (IQ3_XXS and NVFP4)
-        for (ty, hty) in [(GgmlType::IQ3XXS, HipWType::IQ3XXS), (GgmlType::NVFP4, HipWType::NVFP4)] {
+        // 2. qmv_id_batch + qmm_grouped + sdot4 q8 variants (IQ3_XXS, IQ3_S, NVFP4, Q4_K, Q6_K, Q8_0)
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        for (ty, hty) in [
+            (GgmlType::IQ3XXS, HipWType::IQ3XXS),
+            (GgmlType::IQ3S, HipWType::IQ3S),
+            (GgmlType::NVFP4, HipWType::NVFP4),
+            (GgmlType::Q4K, HipWType::Q4K),
+            (GgmlType::Q6K, HipWType::Q6K),
+            (GgmlType::Q8_0, HipWType::Q8_0),
+        ] {
             let (k, m, n_groups) = (256usize, 40usize, 4usize);
             let slice_bytes = ty.row_bytes(k).unwrap() * m;
             let mut w_all = Vec::with_capacity(slice_bytes * n_groups);
@@ -746,28 +754,46 @@ mod tests {
             let g_ids: Vec<u32> = (0..n_groups as u32).collect();
             let bw = ctx.host_mapped_buffer_from_slice(&w_all).unwrap(); // also tests GTT host-mapped buffer!
             let bx = ctx.buffer_from_slice(&x).unwrap();
+            let bxq = ctx.alloc_buffer(n_groups * k).unwrap();
+            let bxsc = ctx.alloc_buffer((n_groups * k / 32) * 16).unwrap();
             let bgids = ctx.buffer_from_slice(&g_ids).unwrap();
             let by_id = ctx.alloc_buffer(n_groups * m * 4).unwrap();
+            let by_id_q8 = ctx.alloc_buffer(n_groups * m * 4).unwrap();
             let by_grp = ctx.alloc_buffer(n_groups * m * 4).unwrap();
+            let by_grp_q8 = ctx.alloc_buffer(n_groups * m * 4).unwrap();
 
+            kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (n_groups * k / 32) as u32).unwrap();
             moe.qmv_id_batch(&stream, hty, &bw, &iq_tbl, &bgids, 0, n_groups as u32, &bx, 0, k as u32, &by_id, 0, k as u32, m as u32, slice_bytes as u64).unwrap();
+            assert!(moe.qmv_id_q8_batch(&stream, hty, &bw, &bxq, &bxsc, &iq_tbl, &bgids, 0, n_groups as u32, &by_id_q8, 0, k as u32, m as u32, slice_bytes as u64, (k / 32) as u32).unwrap());
             moe.qmm_grouped(&stream, hty, &bw, &iq_tbl, slice_bytes as u64, &bx, 0, k as u32, 1, &by_grp, 0, k as u32, m as u32, n_groups as u32, None, 1).unwrap();
+            assert!(moe.qmm_grouped_q8(&stream, hty, &bw, &bxq, &bxsc, &iq_tbl, slice_bytes as u64, 1, &by_grp_q8, 0, k as u32, m as u32, n_groups as u32, None, 1).unwrap());
             stream.synchronize().unwrap();
 
             let mut out_id = vec![0f32; n_groups * m];
+            let mut out_id_q8 = vec![0f32; n_groups * m];
             let mut out_grp = vec![0f32; n_groups * m];
+            let mut out_grp_q8 = vec![0f32; n_groups * m];
             by_id.download(bytemuck::cast_slice_mut(&mut out_id)).unwrap();
+            by_id_q8.download(bytemuck::cast_slice_mut(&mut out_id_q8)).unwrap();
             by_grp.download(bytemuck::cast_slice_mut(&mut out_grp)).unwrap();
+            by_grp_q8.download(bytemuck::cast_slice_mut(&mut out_grp_q8)).unwrap();
             let rb = ty.row_bytes(k).unwrap();
             let mut row_f32 = vec![0f32; k];
+            let mut ref_all = vec![0f32; n_groups * m];
             for g in 0..n_groups {
                 for r in 0..m {
                     let off = g * slice_bytes + r * rb;
                     ocak_gguf::quant::dequantize_row(ty, &w_all[off..off + rb], &mut row_f32, k);
-                    let ref_v: f32 = row_f32.iter().zip(&x[g * k..(g + 1) * k]).map(|(a, b)| a * b).sum();
-                    assert!((out_id[g * m + r] - ref_v).abs() < 1e-3, "{ty:?} qmv_id mismatch: {} vs {ref_v}", out_id[g * m + r]);
-                    assert!((out_grp[g * m + r] - ref_v).abs() < 1e-3, "{ty:?} qmm_grouped mismatch: {} vs {ref_v}", out_grp[g * m + r]);
+                    ref_all[g * m + r] = row_f32.iter().zip(&x[g * k..(g + 1) * k]).map(|(a, b)| a * b).sum();
                 }
+            }
+            let scale = ref_all.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
+            for idx in 0..n_groups * m {
+                let ref_v = ref_all[idx];
+                assert!((out_id[idx] - ref_v).abs() < 1e-3, "{ty:?} qmv_id mismatch: {} vs {ref_v}", out_id[idx]);
+                assert!((out_grp[idx] - ref_v).abs() < 1e-3, "{ty:?} qmm_grouped mismatch: {} vs {ref_v}", out_grp[idx]);
+                assert!((out_id_q8[idx] - ref_v).abs() < 0.02 * scale, "{ty:?} qmv_id_q8 mismatch: {} vs {ref_v} (scale={scale})", out_id_q8[idx]);
+                assert!((out_grp_q8[idx] - ref_v).abs() < 0.02 * scale, "{ty:?} qmm_grouped_q8 mismatch: {} vs {ref_v} (scale={scale})", out_grp_q8[idx]);
             }
         }
     }

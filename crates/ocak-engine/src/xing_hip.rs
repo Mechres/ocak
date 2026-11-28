@@ -7,7 +7,8 @@ use crate::xing_exec::XingConfig;
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
 use ocak_hip::{
-    HipBuffer, HipContext, HipDenseOps, HipIqKernels, HipKernels, HipMoeOps, HipStream, HipWType,
+    HipBuffer, HipContext, HipDenseOps, HipGraphExec, HipIqKernels, HipKernels, HipMoeOps,
+    HipStream, HipWType,
 };
 use std::sync::Arc;
 
@@ -110,6 +111,9 @@ pub struct XingHipExec {
     argmax_pv: HipBuffer,
     argmax_pi: HipBuffer,
     argmax_out: HipBuffer,
+    step_meta: HipBuffer,
+    graph_argmax: Option<HipGraphExec>,
+    graph_logits: Option<HipGraphExec>,
     max_ctx: usize,
     logits: Vec<f32>,
     hidden: Vec<f32>,
@@ -293,6 +297,8 @@ impl XingHipExec {
         let max_k = (4 * cfg.n_embd)
             .max(cfg.n_ff_dense)
             .max(cfg.n_head * cfg.value_dim)
+            .max(cfg.n_head * cfg.kv_rank)
+            .max(cfg.n_used * cfg.n_ff_exp)
             .max(cfg.q_rank);
         let head_ids_u32: Vec<u32> = (0..cfg.n_head as u32).collect();
 
@@ -336,6 +342,9 @@ impl XingHipExec {
             argmax_pv: mk_f32(256)?,
             argmax_pi: mk_f32(256)?,
             argmax_out: mk_f32(1)?,
+            step_meta: mk_f32(1)?,
+            graph_argmax: None,
+            graph_logits: None,
             max_ctx,
             cfg,
             ctx,
@@ -375,21 +384,14 @@ impl XingHipExec {
         }
     }
 
-    fn run_chunk(
-        &mut self,
-        chunk: &[u32],
+    fn record_chunk(
+        &self,
+        bs: usize,
         pos0: usize,
         out: Out,
         argmax: bool,
-    ) -> Result<Option<u32>, EngineError> {
-        let bs = chunk.len();
-        if pos0 + bs > self.max_ctx {
-            return Err(EngineError::Context(format!(
-                "pos {} >= max_ctx {}",
-                pos0 + bs - 1,
-                self.max_ctx
-            )));
-        }
+        use_meta: bool,
+    ) -> Result<(), ocak_hip::HipError> {
         let c = &self.cfg;
         let (ne, nh, latent, n_rot, nope) = (c.n_embd, c.n_head, c.kv_rank, c.n_rot, c.key_dim - c.n_rot);
         let hd = latent + n_rot;
@@ -405,7 +407,248 @@ impl XingHipExec {
         let high = corr_dim(c.yarn_beta_slow).ceil().min((n_rot - 1) as f32);
         let attn_factor = if yarn { 1.0 / (1.0 + 0.1 * c.rope_factor.ln()) } else { 1.0 };
         let rope_mscale = if yarn { (1.0 + 0.1 * c.rope_factor.ln()) * attn_factor } else { 1.0 };
+        let meta = if use_meta { Some(&self.step_meta) } else { None };
 
+        let s = &self.stream;
+        let mut cur_a = true;
+        for li in 0..c.n_layer {
+            let l = &self.layers[li];
+            let (st_cur, st_nxt) = if cur_a { (&self.streams_a, &self.streams_b) } else { (&self.streams_b, &self.streams_a) };
+
+            // 1. HC pre (attn)
+            self.kernels.rms_norm(s, st_cur, &self.ones, &self.streams_norm, (4 * ne) as u32, batch, c.eps)?;
+            self.qmm_mat(&l.hc_attn_fn, &self.streams_norm, &self.hc_mixes, batch, true)?;
+            self.moe.hc_sinkhorn(s, &self.hc_mixes, &l.hc_attn_params, &self.hc_out, c.hc_iters as u32, c.hc_eps, batch)?;
+            self.moe.hc_mix(s, st_cur, &self.block_out, &self.hc_out, &self.inp, ne as u32, 0, batch)?;
+
+            // 2. MLA Attention
+            self.kernels.rms_norm(s, &self.inp, &l.attn_norm, &self.normed, ne as u32, batch, c.eps)?;
+            if l.wq_a.ty.uses_q8_act() || l.wkv_a.ty.uses_q8_act() {
+                self.kernels.quant_q8(s, &self.normed, &self.xq, &self.xsc, (batch * ne as u32) / 32)?;
+            }
+            self.qmm_mat(&l.wq_a, &self.normed, &self.q_a, batch, false)?;
+            self.qmm_mat(&l.wkv_a, &self.normed, &self.kv_raw, batch, false)?;
+            self.kernels.rms_norm(s, &self.q_a, &l.q_a_norm, &self.q_an, c.q_rank as u32, batch, c.eps)?;
+            self.moe.rms_norm_strided(s, &self.kv_raw, 0, hd as u32, &l.kv_a_norm, &self.kv_raw, 0, hd as u32, latent as u32, batch, c.eps)?;
+            self.qmm_mat(&l.wq_b, &self.q_an, &self.q_full, batch, true)?;
+
+            let kv_layer_off = (li * self.max_ctx * (hd / 2)) as u32;
+            self.moe.rope_yarn_mla(
+                s, &self.q_full, &self.kv_raw, &self.kv_cache, meta,
+                nh as u32, c.key_dim as u32, nope as u32, n_rot as u32, latent as u32,
+                pos0 as u32, kv_layer_off, c.rope_base, c.rope_factor, low, high, rope_mscale, batch,
+            )?;
+
+            if bs == 1 {
+                self.moe.qmv_id_batch(
+                    s, l.wk_b.ty, &l.wk_b.buf, &self.iq_tbl, &self.head_ids, 0, nh as u32,
+                    &self.q_full, 0, c.key_dim as u32, &self.q_lat, 0, l.wk_b.k, l.wk_b.m, l.wk_b.slice_bytes,
+                )?;
+            } else {
+                self.moe.qmm_grouped(
+                    s, l.wk_b.ty, &l.wk_b.buf, &self.iq_tbl, l.wk_b.slice_bytes,
+                    &self.q_full, 0, c.key_dim as u32, 1, &self.q_lat, 0, l.wk_b.k, l.wk_b.m, nh as u32, None, batch,
+                )?;
+            }
+
+            self.moe.mla_attn(
+                s, &self.q_lat, &self.q_full, &self.kv_cache, &self.attn_lat, &self.split_buf, meta,
+                nh as u32, c.key_dim as u32, nope as u32, n_rot as u32, latent as u32,
+                pos0 as u32, kv_layer_off, kq_scale, batch,
+            )?;
+
+            if bs == 1 {
+                self.kernels.quant_q8(s, &self.attn_lat, &self.xq, &self.xsc, (nh as u32 * latent as u32) / 32)?;
+                if !self.moe.qmv_id_q8_batch(
+                    s, l.wv_b.ty, &l.wv_b.buf, &self.xq, &self.xsc, &self.iq_tbl, &self.head_ids, 0, nh as u32,
+                    &self.val_all, 0, l.wv_b.k, l.wv_b.m, l.wv_b.slice_bytes, (latent / 32) as u32,
+                )? {
+                    self.moe.qmv_id_batch(
+                        s, l.wv_b.ty, &l.wv_b.buf, &self.iq_tbl, &self.head_ids, 0, nh as u32,
+                        &self.attn_lat, 0, latent as u32, &self.val_all, 0, l.wv_b.k, l.wv_b.m, l.wv_b.slice_bytes,
+                    )?;
+                }
+            } else {
+                self.kernels.quant_q8(s, &self.attn_lat, &self.xq, &self.xsc, (batch * nh as u32 * latent as u32) / 32)?;
+                if !self.moe.qmm_grouped_q8(
+                    s, l.wv_b.ty, &l.wv_b.buf, &self.xq, &self.xsc, &self.iq_tbl, l.wv_b.slice_bytes,
+                    1, &self.val_all, 0, l.wv_b.k, l.wv_b.m, nh as u32, None, batch,
+                )? {
+                    self.moe.qmm_grouped(
+                        s, l.wv_b.ty, &l.wv_b.buf, &self.iq_tbl, l.wv_b.slice_bytes,
+                        &self.attn_lat, 0, latent as u32, 1, &self.val_all, 0, l.wv_b.k, l.wv_b.m, nh as u32, None, batch,
+                    )?;
+                }
+            }
+
+            self.qmm_mat(&l.wo, &self.val_all, &self.block_out, batch, true)?;
+            self.moe.hc_mix(s, st_cur, &self.block_out, &self.hc_out, st_nxt, ne as u32, 1, batch)?;
+            cur_a = !cur_a;
+
+            // 3. HC pre (FFN)
+            let (st_cur, st_nxt) = if cur_a { (&self.streams_a, &self.streams_b) } else { (&self.streams_b, &self.streams_a) };
+            self.kernels.rms_norm(s, st_cur, &self.ones, &self.streams_norm, (4 * ne) as u32, batch, c.eps)?;
+            self.qmm_mat(&l.hc_ffn_fn, &self.streams_norm, &self.hc_mixes, batch, true)?;
+            self.moe.hc_sinkhorn(s, &self.hc_mixes, &l.hc_ffn_params, &self.hc_out, c.hc_iters as u32, c.hc_eps, batch)?;
+            self.moe.hc_mix(s, st_cur, &self.block_out, &self.hc_out, &self.inp, ne as u32, 0, batch)?;
+            self.kernels.rms_norm(s, &self.inp, &l.ffn_norm, &self.normed, ne as u32, batch, c.eps)?;
+
+            // 4. Dense or MoE FFN
+            match &l.ffn {
+                XingHipFfn::Dense { gate, up, down } => {
+                    if gate.ty.uses_q8_act() || up.ty.uses_q8_act() {
+                        self.kernels.quant_q8(s, &self.normed, &self.xq, &self.xsc, (batch * ne as u32) / 32)?;
+                    }
+                    self.qmm_mat(gate, &self.normed, &self.ffn_g, batch, false)?;
+                    self.qmm_mat(up, &self.normed, &self.ffn_u, batch, false)?;
+                    self.ops.swiglu(s, &self.ffn_g, &self.ffn_u, &self.ffn_a, batch * c.n_ff_dense as u32)?;
+                    self.qmm_mat(down, &self.ffn_a, &self.block_out, batch, true)?;
+                }
+                XingHipFfn::Moe {
+                    gate_inp, exp_probs_b, gate_exps, up_exps, down_exps, gate_sh, up_sh, down_sh,
+                } => {
+                    let sh_off = bs * c.n_used * c.n_ff_exp;
+                    let sh_bytes = sh_off * 4;
+                    let sh_len = bs * c.n_ff_exp * 4;
+                    let bg_sh = self.ffn_g.sub_buffer(sh_bytes, sh_len)?;
+                    let bu_sh = self.ffn_u.sub_buffer(sh_bytes, sh_len)?;
+                    let ba_sh = self.ffn_a.sub_buffer(sh_bytes, sh_len)?;
+
+                    if gate_inp.ty.uses_q8_act() || gate_sh.ty.uses_q8_act() || up_sh.ty.uses_q8_act() {
+                        self.kernels.quant_q8(s, &self.normed, &self.xq, &self.xsc, (batch * ne as u32) / 32)?;
+                    }
+                    self.qmm_mat(gate_inp, &self.normed, &self.router_logits, batch, false)?;
+                    self.qmm_mat(gate_sh, &self.normed, &bg_sh, batch, false)?;
+                    self.qmm_mat(up_sh, &self.normed, &bu_sh, batch, false)?;
+
+                    let (bias_buf, has_bias) = match exp_probs_b {
+                        Some(b) => (b, true),
+                        None => (&self.dummy_bias, false),
+                    };
+                    let n_used = c.n_used as u32;
+                    self.moe.moe_topk(
+                        s, &self.router_logits, bias_buf, &self.top_ids, &self.top_w,
+                        c.n_expert as u32, n_used, has_bias, c.exp_weights_norm, c.exp_weights_scale, batch,
+                    )?;
+                    self.ops.swiglu(s, &bg_sh, &bu_sh, &ba_sh, batch * c.n_ff_exp as u32)?;
+                    self.qmm_mat(down_sh, &ba_sh, &self.block_out, batch, true)?;
+
+                    if bs == 1 {
+                        self.kernels.quant_q8(s, &self.normed, &self.xq, &self.xsc, (ne / 32) as u32)?;
+                        if !self.moe.qmv_id_q8_batch(
+                            s, gate_exps.ty, &gate_exps.buf, &self.xq, &self.xsc, &self.iq_tbl, &self.top_ids, 0, n_used,
+                            &self.ffn_g, 0, gate_exps.k, gate_exps.m, gate_exps.slice_bytes, 0,
+                        )? {
+                            self.moe.qmv_id_batch(
+                                s, gate_exps.ty, &gate_exps.buf, &self.iq_tbl, &self.top_ids, 0, n_used,
+                                &self.normed, 0, 0, &self.ffn_g, 0, gate_exps.k, gate_exps.m, gate_exps.slice_bytes,
+                            )?;
+                        }
+                        if !self.moe.qmv_id_q8_batch(
+                            s, up_exps.ty, &up_exps.buf, &self.xq, &self.xsc, &self.iq_tbl, &self.top_ids, 0, n_used,
+                            &self.ffn_u, 0, up_exps.k, up_exps.m, up_exps.slice_bytes, 0,
+                        )? {
+                            self.moe.qmv_id_batch(
+                                s, up_exps.ty, &up_exps.buf, &self.iq_tbl, &self.top_ids, 0, n_used,
+                                &self.normed, 0, 0, &self.ffn_u, 0, up_exps.k, up_exps.m, up_exps.slice_bytes,
+                            )?;
+                        }
+                        self.ops.swiglu(s, &self.ffn_g, &self.ffn_u, &self.ffn_a, n_used * c.n_ff_exp as u32)?;
+                        self.kernels.quant_q8(s, &self.ffn_a, &self.xq, &self.xsc, (n_used * c.n_ff_exp as u32) / 32)?;
+                        if !self.moe.qmv_id_q8_batch(
+                            s, down_exps.ty, &down_exps.buf, &self.xq, &self.xsc, &self.iq_tbl, &self.top_ids, 0, n_used,
+                            &self.moe_tmp, 0, down_exps.k, down_exps.m, down_exps.slice_bytes, (c.n_ff_exp / 32) as u32,
+                        )? {
+                            self.moe.qmv_id_batch(
+                                s, down_exps.ty, &down_exps.buf, &self.iq_tbl, &self.top_ids, 0, n_used,
+                                &self.ffn_a, 0, c.n_ff_exp as u32, &self.moe_tmp, 0, down_exps.k, down_exps.m, down_exps.slice_bytes,
+                            )?;
+                        }
+                    } else {
+                        let n_entries = batch * n_used;
+                        let n_exp = c.n_expert as u32;
+                        let (wg_buf, wu_buf, wd_buf) = match &self.moe_stage {
+                            Some(st) if gate_exps.in_gtt && bs >= 32 => {
+                                st[0].copy_from_at_async(0, &gate_exps.buf, 0, gate_exps.slice_bytes as usize * c.n_expert, s)?;
+                                st[1].copy_from_at_async(0, &up_exps.buf, 0, up_exps.slice_bytes as usize * c.n_expert, s)?;
+                                st[2].copy_from_at_async(0, &down_exps.buf, 0, down_exps.slice_bytes as usize * c.n_expert, s)?;
+                                (&st[0], &st[1], &st[2])
+                            }
+                            _ => (&gate_exps.buf, &up_exps.buf, &down_exps.buf),
+                        };
+                        self.moe.moe_group(s, &self.top_ids, &self.moe_list, n_entries, n_exp, n_entries)?;
+                        self.kernels.quant_q8(s, &self.normed, &self.xq, &self.xsc, (batch * ne as u32) / 32)?;
+                        if !self.moe.qmm_grouped_q8(
+                            s, gate_exps.ty, wg_buf, &self.xq, &self.xsc, &self.iq_tbl, gate_exps.slice_bytes,
+                            n_used, &self.ffn_g, 0, gate_exps.k, gate_exps.m, n_exp, Some(&self.moe_list), n_entries,
+                        )? {
+                            self.moe.qmm_grouped(
+                                s, gate_exps.ty, wg_buf, &self.iq_tbl, gate_exps.slice_bytes,
+                                &self.normed, 0, ne as u32, n_used, &self.ffn_g, 0, gate_exps.k, gate_exps.m, n_exp, Some(&self.moe_list), n_entries,
+                            )?;
+                        }
+                        if !self.moe.qmm_grouped_q8(
+                            s, up_exps.ty, wu_buf, &self.xq, &self.xsc, &self.iq_tbl, up_exps.slice_bytes,
+                            n_used, &self.ffn_u, 0, up_exps.k, up_exps.m, n_exp, Some(&self.moe_list), n_entries,
+                        )? {
+                            self.moe.qmm_grouped(
+                                s, up_exps.ty, wu_buf, &self.iq_tbl, up_exps.slice_bytes,
+                                &self.normed, 0, ne as u32, n_used, &self.ffn_u, 0, up_exps.k, up_exps.m, n_exp, Some(&self.moe_list), n_entries,
+                            )?;
+                        }
+                        self.ops.swiglu(s, &self.ffn_g, &self.ffn_u, &self.ffn_a, n_entries * c.n_ff_exp as u32)?;
+                        self.kernels.quant_q8(s, &self.ffn_a, &self.xq, &self.xsc, (n_entries * c.n_ff_exp as u32) / 32)?;
+                        if !self.moe.qmm_grouped_q8(
+                            s, down_exps.ty, wd_buf, &self.xq, &self.xsc, &self.iq_tbl, down_exps.slice_bytes,
+                            1, &self.moe_tmp, 0, down_exps.k, down_exps.m, n_exp, Some(&self.moe_list), n_entries,
+                        )? {
+                            self.moe.qmm_grouped(
+                                s, down_exps.ty, wd_buf, &self.iq_tbl, down_exps.slice_bytes,
+                                &self.ffn_a, 0, c.n_ff_exp as u32, 1, &self.moe_tmp, 0, down_exps.k, down_exps.m, n_exp, Some(&self.moe_list), n_entries,
+                            )?;
+                        }
+                    }
+                    self.moe.add_scaled_id(
+                        s, &self.block_out, 0, &self.moe_tmp, 0, &self.top_w, ne as u32, 0, n_used, false, batch,
+                    )?;
+                }
+            }
+            self.moe.hc_mix(s, st_cur, &self.block_out, &self.hc_out, st_nxt, ne as u32, 1, batch)?;
+            cur_a = !cur_a;
+        }
+
+        let st_final = if cur_a { &self.streams_a } else { &self.streams_b };
+        if out.logits || out.hidden || argmax {
+            let last_st = st_final.sub_buffer((bs - 1) * 4 * ne * 4, 4 * ne * 4)?;
+            self.moe.hc_mix(s, &last_st, &self.block_out, &self.hc_out, &self.inp, ne as u32, 2, 1)?;
+            self.kernels.rms_norm(s, &self.inp, &self.out_norm, &self.hidden_buf, ne as u32, 1, c.eps)?;
+        }
+        if out.logits || argmax {
+            self.qmm_mat(&self.output, &self.hidden_buf, &self.logits_buf, 1, true)?;
+        }
+        if argmax {
+            self.ops
+                .argmax_at(s, &self.logits_buf, 0, &self.argmax_pv, &self.argmax_pi, &self.argmax_out, 0, c.n_vocab as u32)?;
+        }
+        Ok(())
+    }
+
+    fn run_chunk(
+        &mut self,
+        chunk: &[u32],
+        pos0: usize,
+        out: Out,
+        argmax: bool,
+    ) -> Result<Option<u32>, EngineError> {
+        let bs = chunk.len();
+        if pos0 + bs > self.max_ctx {
+            return Err(EngineError::Context(format!(
+                "pos {} >= max_ctx {}",
+                pos0 + bs - 1,
+                self.max_ctx
+            )));
+        }
+        let ne = self.cfg.n_embd;
         let rb = self.embd.row_bytes();
         let emb_raw = self.g.tensor_data(&self.embd);
         let mut streams = vec![0f32; bs * 4 * ne];
@@ -423,187 +666,37 @@ impl XingHipExec {
             .upload_at(0, bytemuck::cast_slice(&streams))
             .map_err(map_e)?;
 
-        let s = &self.stream;
-        let mut cur_a = true;
-        for li in 0..c.n_layer {
-            let l = &self.layers[li];
-            let (st_cur, st_nxt) = if cur_a { (&self.streams_a, &self.streams_b) } else { (&self.streams_b, &self.streams_a) };
-
-            // 1. HC pre (attn)
-            self.kernels.rms_norm(s, st_cur, &self.ones, &self.streams_norm, (4 * ne) as u32, batch, c.eps).map_err(map_e)?;
-            self.qmm_mat(&l.hc_attn_fn, &self.streams_norm, &self.hc_mixes, batch, true).map_err(map_e)?;
-            self.moe.hc_sinkhorn(s, &self.hc_mixes, &l.hc_attn_params, &self.hc_out, c.hc_iters as u32, c.hc_eps, batch).map_err(map_e)?;
-            self.moe.hc_mix(s, st_cur, &self.block_out, &self.hc_out, &self.inp, ne as u32, 0, batch).map_err(map_e)?;
-
-            // 2. MLA Attention
-            self.kernels.rms_norm(s, &self.inp, &l.attn_norm, &self.normed, ne as u32, batch, c.eps).map_err(map_e)?;
-            if l.wq_a.ty.uses_q8_act() || l.wkv_a.ty.uses_q8_act() {
-                self.kernels.quant_q8(s, &self.normed, &self.xq, &self.xsc, (batch * ne as u32) / 32).map_err(map_e)?;
+        if bs == 1 && argmax {
+            let meta = [pos0 as u32];
+            self.step_meta.upload_at(0, bytemuck::cast_slice(&meta)).map_err(map_e)?;
+            if self.graph_argmax.is_none() {
+                let g = self.stream.capture_graph(|_| {
+                    self.record_chunk(1, 0, Out { logits: false, hidden: false }, true, true)
+                }).map_err(map_e)?;
+                self.graph_argmax = Some(g);
             }
-            self.qmm_mat(&l.wq_a, &self.normed, &self.q_a, batch, false).map_err(map_e)?;
-            self.qmm_mat(&l.wkv_a, &self.normed, &self.kv_raw, batch, false).map_err(map_e)?;
-            self.kernels.rms_norm(s, &self.q_a, &l.q_a_norm, &self.q_an, c.q_rank as u32, batch, c.eps).map_err(map_e)?;
-            self.moe.rms_norm_strided(s, &self.kv_raw, 0, hd as u32, &l.kv_a_norm, &self.kv_raw, 0, hd as u32, latent as u32, batch, c.eps).map_err(map_e)?;
-            self.qmm_mat(&l.wq_b, &self.q_an, &self.q_full, batch, true).map_err(map_e)?;
-
-            let kv_layer_off = (li * self.max_ctx * (hd / 2)) as u32;
-            self.moe.rope_yarn_mla(
-                s, &self.q_full, &self.kv_raw, &self.kv_cache,
-                nh as u32, c.key_dim as u32, nope as u32, n_rot as u32, latent as u32,
-                pos0 as u32, kv_layer_off, c.rope_base, c.rope_factor, low, high, rope_mscale, batch,
-            ).map_err(map_e)?;
-
-            if bs == 1 {
-                self.moe.qmv_id_batch(
-                    s, l.wk_b.ty, &l.wk_b.buf, &self.iq_tbl, &self.head_ids, 0, nh as u32,
-                    &self.q_full, 0, c.key_dim as u32, &self.q_lat, 0, l.wk_b.k, l.wk_b.m, l.wk_b.slice_bytes,
-                ).map_err(map_e)?;
-            } else {
-                self.moe.qmm_grouped(
-                    s, l.wk_b.ty, &l.wk_b.buf, &self.iq_tbl, l.wk_b.slice_bytes,
-                    &self.q_full, 0, c.key_dim as u32, 1, &self.q_lat, 0, l.wk_b.k, l.wk_b.m, nh as u32, None, batch,
-                ).map_err(map_e)?;
+            self.graph_argmax.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
+        } else if bs == 1 && out.logits && !out.hidden {
+            let meta = [pos0 as u32];
+            self.step_meta.upload_at(0, bytemuck::cast_slice(&meta)).map_err(map_e)?;
+            if self.graph_logits.is_none() {
+                let g = self.stream.capture_graph(|_| {
+                    self.record_chunk(1, 0, Out { logits: true, hidden: false }, false, true)
+                }).map_err(map_e)?;
+                self.graph_logits = Some(g);
             }
-
-            self.moe.mla_attn(
-                s, &self.q_lat, &self.q_full, &self.kv_cache, &self.attn_lat, &self.split_buf,
-                nh as u32, c.key_dim as u32, nope as u32, n_rot as u32, latent as u32,
-                pos0 as u32, kv_layer_off, kq_scale, batch,
-            ).map_err(map_e)?;
-
-            if bs == 1 {
-                self.moe.qmv_id_batch(
-                    s, l.wv_b.ty, &l.wv_b.buf, &self.iq_tbl, &self.head_ids, 0, nh as u32,
-                    &self.attn_lat, 0, latent as u32, &self.val_all, 0, l.wv_b.k, l.wv_b.m, l.wv_b.slice_bytes,
-                ).map_err(map_e)?;
-            } else {
-                self.moe.qmm_grouped(
-                    s, l.wv_b.ty, &l.wv_b.buf, &self.iq_tbl, l.wv_b.slice_bytes,
-                    &self.attn_lat, 0, latent as u32, 1, &self.val_all, 0, l.wv_b.k, l.wv_b.m, nh as u32, None, batch,
-                ).map_err(map_e)?;
-            }
-
-            self.qmm_mat(&l.wo, &self.val_all, &self.block_out, batch, true).map_err(map_e)?;
-            self.moe.hc_mix(s, st_cur, &self.block_out, &self.hc_out, st_nxt, ne as u32, 1, batch).map_err(map_e)?;
-            cur_a = !cur_a;
-
-            // 3. HC pre (FFN)
-            let (st_cur, st_nxt) = if cur_a { (&self.streams_a, &self.streams_b) } else { (&self.streams_b, &self.streams_a) };
-            self.kernels.rms_norm(s, st_cur, &self.ones, &self.streams_norm, (4 * ne) as u32, batch, c.eps).map_err(map_e)?;
-            self.qmm_mat(&l.hc_ffn_fn, &self.streams_norm, &self.hc_mixes, batch, true).map_err(map_e)?;
-            self.moe.hc_sinkhorn(s, &self.hc_mixes, &l.hc_ffn_params, &self.hc_out, c.hc_iters as u32, c.hc_eps, batch).map_err(map_e)?;
-            self.moe.hc_mix(s, st_cur, &self.block_out, &self.hc_out, &self.inp, ne as u32, 0, batch).map_err(map_e)?;
-            self.kernels.rms_norm(s, &self.inp, &l.ffn_norm, &self.normed, ne as u32, batch, c.eps).map_err(map_e)?;
-
-            // 4. Dense or MoE FFN
-            match &l.ffn {
-                XingHipFfn::Dense { gate, up, down } => {
-                    if gate.ty.uses_q8_act() || up.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.normed, &self.xq, &self.xsc, (batch * ne as u32) / 32).map_err(map_e)?;
-                    }
-                    self.qmm_mat(gate, &self.normed, &self.ffn_g, batch, false).map_err(map_e)?;
-                    self.qmm_mat(up, &self.normed, &self.ffn_u, batch, false).map_err(map_e)?;
-                    self.ops.swiglu(s, &self.ffn_g, &self.ffn_u, &self.ffn_a, batch * c.n_ff_dense as u32).map_err(map_e)?;
-                    self.qmm_mat(down, &self.ffn_a, &self.block_out, batch, true).map_err(map_e)?;
-                }
-                XingHipFfn::Moe {
-                    gate_inp, exp_probs_b, gate_exps, up_exps, down_exps, gate_sh, up_sh, down_sh,
-                } => {
-                    let sh_off = bs * c.n_used * c.n_ff_exp;
-                    let sh_bytes = sh_off * 4;
-                    let sh_len = bs * c.n_ff_exp * 4;
-                    let bg_sh = self.ffn_g.sub_buffer(sh_bytes, sh_len).map_err(map_e)?;
-                    let bu_sh = self.ffn_u.sub_buffer(sh_bytes, sh_len).map_err(map_e)?;
-                    let ba_sh = self.ffn_a.sub_buffer(sh_bytes, sh_len).map_err(map_e)?;
-
-                    if gate_inp.ty.uses_q8_act() || gate_sh.ty.uses_q8_act() || up_sh.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.normed, &self.xq, &self.xsc, (batch * ne as u32) / 32).map_err(map_e)?;
-                    }
-                    self.qmm_mat(gate_inp, &self.normed, &self.router_logits, batch, false).map_err(map_e)?;
-                    self.qmm_mat(gate_sh, &self.normed, &bg_sh, batch, false).map_err(map_e)?;
-                    self.qmm_mat(up_sh, &self.normed, &bu_sh, batch, false).map_err(map_e)?;
-
-                    let (bias_buf, has_bias) = match exp_probs_b {
-                        Some(b) => (b, true),
-                        None => (&self.dummy_bias, false),
-                    };
-                    let n_used = c.n_used as u32;
-                    self.moe.moe_topk(
-                        s, &self.router_logits, bias_buf, &self.top_ids, &self.top_w,
-                        c.n_expert as u32, n_used, has_bias, c.exp_weights_norm, c.exp_weights_scale, batch,
-                    ).map_err(map_e)?;
-                    self.ops.swiglu(s, &bg_sh, &bu_sh, &ba_sh, batch * c.n_ff_exp as u32).map_err(map_e)?;
-                    self.qmm_mat(down_sh, &ba_sh, &self.block_out, batch, true).map_err(map_e)?;
-
-                    if bs == 1 {
-                        self.moe.qmv_id_batch(
-                            s, gate_exps.ty, &gate_exps.buf, &self.iq_tbl, &self.top_ids, 0, n_used,
-                            &self.normed, 0, 0, &self.ffn_g, 0, gate_exps.k, gate_exps.m, gate_exps.slice_bytes,
-                        ).map_err(map_e)?;
-                        self.moe.qmv_id_batch(
-                            s, up_exps.ty, &up_exps.buf, &self.iq_tbl, &self.top_ids, 0, n_used,
-                            &self.normed, 0, 0, &self.ffn_u, 0, up_exps.k, up_exps.m, up_exps.slice_bytes,
-                        ).map_err(map_e)?;
-                        self.ops.swiglu(s, &self.ffn_g, &self.ffn_u, &self.ffn_a, n_used * c.n_ff_exp as u32).map_err(map_e)?;
-                        self.moe.qmv_id_batch(
-                            s, down_exps.ty, &down_exps.buf, &self.iq_tbl, &self.top_ids, 0, n_used,
-                            &self.ffn_a, 0, c.n_ff_exp as u32, &self.moe_tmp, 0, down_exps.k, down_exps.m, down_exps.slice_bytes,
-                        ).map_err(map_e)?;
-                    } else {
-                        let n_entries = batch * n_used;
-                        let n_exp = c.n_expert as u32;
-                        let (wg_buf, wu_buf, wd_buf) = match &self.moe_stage {
-                            Some(st) if gate_exps.in_gtt && bs >= 32 => {
-                                st[0].copy_from_at_async(0, &gate_exps.buf, 0, gate_exps.slice_bytes as usize * c.n_expert, s).map_err(map_e)?;
-                                st[1].copy_from_at_async(0, &up_exps.buf, 0, up_exps.slice_bytes as usize * c.n_expert, s).map_err(map_e)?;
-                                st[2].copy_from_at_async(0, &down_exps.buf, 0, down_exps.slice_bytes as usize * c.n_expert, s).map_err(map_e)?;
-                                (&st[0], &st[1], &st[2])
-                            }
-                            _ => (&gate_exps.buf, &up_exps.buf, &down_exps.buf),
-                        };
-                        self.moe.moe_group(s, &self.top_ids, &self.moe_list, n_entries, n_exp, n_entries).map_err(map_e)?;
-                        self.moe.qmm_grouped(
-                            s, gate_exps.ty, wg_buf, &self.iq_tbl, gate_exps.slice_bytes,
-                            &self.normed, 0, ne as u32, n_used, &self.ffn_g, 0, gate_exps.k, gate_exps.m, n_exp, Some(&self.moe_list), n_entries,
-                        ).map_err(map_e)?;
-                        self.moe.qmm_grouped(
-                            s, up_exps.ty, wu_buf, &self.iq_tbl, up_exps.slice_bytes,
-                            &self.normed, 0, ne as u32, n_used, &self.ffn_u, 0, up_exps.k, up_exps.m, n_exp, Some(&self.moe_list), n_entries,
-                        ).map_err(map_e)?;
-                        self.ops.swiglu(s, &self.ffn_g, &self.ffn_u, &self.ffn_a, n_entries * c.n_ff_exp as u32).map_err(map_e)?;
-                        self.moe.qmm_grouped(
-                            s, down_exps.ty, wd_buf, &self.iq_tbl, down_exps.slice_bytes,
-                            &self.ffn_a, 0, c.n_ff_exp as u32, 1, &self.moe_tmp, 0, down_exps.k, down_exps.m, n_exp, Some(&self.moe_list), n_entries,
-                        ).map_err(map_e)?;
-                    }
-                    self.moe.add_scaled_id(
-                        s, &self.block_out, 0, &self.moe_tmp, 0, &self.top_w, ne as u32, 0, n_used, false, batch,
-                    ).map_err(map_e)?;
-                }
-            }
-            self.moe.hc_mix(s, st_cur, &self.block_out, &self.hc_out, st_nxt, ne as u32, 1, batch).map_err(map_e)?;
-            cur_a = !cur_a;
+            self.graph_logits.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
+        } else {
+            self.record_chunk(bs, pos0, out, argmax, false).map_err(map_e)?;
         }
 
-        let st_final = if cur_a { &self.streams_a } else { &self.streams_b };
-        if out.logits || out.hidden || argmax {
-            let last_st = st_final.sub_buffer((bs - 1) * 4 * ne * 4, 4 * ne * 4).map_err(map_e)?;
-            self.moe.hc_mix(s, &last_st, &self.block_out, &self.hc_out, &self.inp, ne as u32, 2, 1).map_err(map_e)?;
-            self.kernels.rms_norm(s, &self.inp, &self.out_norm, &self.hidden_buf, ne as u32, 1, c.eps).map_err(map_e)?;
-        }
-        if out.logits || argmax {
-            self.qmm_mat(&self.output, &self.hidden_buf, &self.logits_buf, 1, true).map_err(map_e)?;
-        }
         if argmax {
-            self.ops
-                .argmax_at(s, &self.logits_buf, 0, &self.argmax_pv, &self.argmax_pi, &self.argmax_out, 0, c.n_vocab as u32)
-                .map_err(map_e)?;
-            s.synchronize().map_err(map_e)?;
+            self.stream.synchronize().map_err(map_e)?;
             let mut idx = [0u32; 1];
             self.argmax_out.download(bytemuck::cast_slice_mut(&mut idx)).map_err(map_e)?;
             return Ok(Some(idx[0]));
         }
-        s.synchronize().map_err(map_e)?;
+        self.stream.synchronize().map_err(map_e)?;
         if out.hidden {
             self.hidden_buf.download(bytemuck::cast_slice_mut(&mut self.hidden)).map_err(map_e)?;
         }

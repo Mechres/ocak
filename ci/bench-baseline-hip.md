@@ -9,6 +9,6 @@
 | Qwen3.8-27B-UD-IQ2_S | qwen35 | 7.80 GiB | 3391 | 304.8 | 31.4 | - |
 | RVN-IQ2_S-mtp | qwen35 | 9.14 GiB | 5289 | 289.7 | 48.8 | 42/42 (100%) |
 | Qwen3.8-27B.i1-Q2_K | qwen35 | 10.12 GiB | 5807 | 290.3 | 43.4 | 42/42 (100%) |
-| Xing4.0-29B-A4B-IQ3_XXS | xing4_0 | 10.79 GiB | 12102 | 120.2 | 22.4 | - |
-| Xing4.0-29B-A4B-IQ3_M | xing4_0 | 12.92 GiB | 17861 | 111.7 | 20.8 | - |
-| Inkling-2-Mini-UD-Q4_K_XL | inkling2_loop | 16.42 GiB | 51693 | 69.0 | 13.8 | - |
+| Xing4.0-29B-A4B-IQ3_XXS | xing4_0 | 10.79 GiB | 10658 | 179.4 | 21.0 | - |
+| Xing4.0-29B-A4B-IQ3_M | xing4_0 | 12.92 GiB | 19160 | 185.6 | 19.6 | - |
+| Inkling-2-Mini-UD-Q4_K_XL | inkling2_loop | 16.42 GiB | 55796 | 128.6 | 15.0 | - |
