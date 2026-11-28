@@ -533,11 +533,20 @@ pub struct Qwen3AsrEngine {
 
 impl Qwen3AsrEngine {
     pub fn load(model_path: impl AsRef<Path>, mmproj_path: impl AsRef<Path>, use_vulkan: bool) -> Result<Self, EngineError> {
+        let backend = if use_vulkan { BackendKind::Vulkan } else { BackendKind::CpuAvx2 };
+        Self::load_with_backend(model_path, mmproj_path, backend)
+    }
+
+    pub fn load_with_backend(
+        model_path: impl AsRef<Path>,
+        mmproj_path: impl AsRef<Path>,
+        backend: BackendKind,
+    ) -> Result<Self, EngineError> {
         let encoder = Qwen3AEncoder::load(mmproj_path)?;
         let decoder = NativeEngine::load(
             model_path,
             EngineOptions {
-                backend: if use_vulkan { BackendKind::Vulkan } else { BackendKind::CpuAvx2 },
+                backend,
                 max_ctx: 4096,
                 kv_pages: 256,
             },

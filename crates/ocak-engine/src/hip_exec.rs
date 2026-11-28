@@ -137,6 +137,7 @@ pub struct HipExec {
     attn_part_ml: HipBuffer,
     // Device-resident [token, pos] metadata for static HIP Graph decode & verify
     step_meta: HipBuffer,
+    slot_meta: HipBuffer,
     graph_argmax: Option<HipGraphExec>,
     graph_logits: Option<HipGraphExec>,
     graph_embd: Option<HipGraphExec>,
@@ -164,6 +165,9 @@ pub(crate) fn hip_wtype(ty: GgmlType) -> Result<HipWType, EngineError> {
         GgmlType::BF16 => Ok(HipWType::BF16),
         GgmlType::NVFP4 => Ok(HipWType::NVFP4),
         GgmlType::Q4_0 => Ok(HipWType::Q4_0),
+        GgmlType::Q4_1 => Ok(HipWType::Q4_1),
+        GgmlType::Q5_0 => Ok(HipWType::Q5_0),
+        GgmlType::Q5_1 => Ok(HipWType::Q5_1),
         GgmlType::Q8_0 => Ok(HipWType::Q8_0),
         GgmlType::Q4K => Ok(HipWType::Q4K),
         GgmlType::Q5K => Ok(HipWType::Q5K),
@@ -682,6 +686,9 @@ impl HipExec {
             attn_part_ml: mk_f32(cfg.n_head * DECODE_ATTN_SPLITS as usize * 2)?,
             step_meta: ctx
                 .alloc_buffer(8)
+                .map_err(|e| EngineError::Backend(e.to_string()))?,
+            slot_meta: ctx
+                .alloc_buffer(PREFILL_BATCH * 8)
                 .map_err(|e| EngineError::Backend(e.to_string()))?,
             graph_argmax: None,
             graph_logits: None,
@@ -1824,9 +1831,10 @@ impl Executor for HipExec {
             }
         }
         let mut pt_packed = Vec::new();
-        let mut pt_offs = Vec::with_capacity(slots.len());
+        let mut slot_meta_host = Vec::with_capacity(slots.len() * 2);
         for s in slots {
-            pt_offs.push(pt_packed.len());
+            slot_meta_host.push(s.pos as u32);
+            slot_meta_host.push(pt_packed.len() as u32);
             pt_packed.extend_from_slice(s.page_table);
         }
         if pt_packed.len() > self.max_pages {
@@ -1837,6 +1845,9 @@ impl Executor for HipExec {
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         self.pt_buf
             .upload_at(0, bytemuck::cast_slice(&pt_packed))
+            .map_err(map_e)?;
+        self.slot_meta
+            .upload_at(0, bytemuck::cast_slice(&slot_meta_host))
             .map_err(map_e)?;
         self.pt_last.clear();
 
@@ -1929,42 +1940,36 @@ impl Executor for HipExec {
                 }
 
                 let kv_off = *kv_layer_idx * self.layer_stride_bytes;
-                let q_stride_bytes = qd as usize * 4;
-                let kv_stride_bytes = kv_dim * 4;
-                for (bi, slot) in slots.iter().enumerate() {
-                    let q_b = self.q.sub_buffer(bi * q_stride_bytes, q_stride_bytes).map_err(map_e)?;
-                    let k_b = self.k.sub_buffer(bi * kv_stride_bytes, kv_stride_bytes).map_err(map_e)?;
-                    let v_b = self.v.sub_buffer(bi * kv_stride_bytes, kv_stride_bytes).map_err(map_e)?;
-                    let attn_b = self.attn.sub_buffer(bi * q_stride_bytes, q_stride_bytes).map_err(map_e)?;
-                    let pt_b = self
-                        .pt_buf
-                        .sub_buffer(pt_offs[bi] * 4, (pt_packed.len() - pt_offs[bi]) * 4)
-                        .map_err(map_e)?;
-                    if *use_rope_factors {
+                if *use_rope_factors {
+                    let q_stride_bytes = qd as usize * 4;
+                    let kv_stride_bytes = kv_dim * 4;
+                    for (bi, slot) in slots.iter().enumerate() {
+                        let q_b = self.q.sub_buffer(bi * q_stride_bytes, q_stride_bytes).map_err(map_e)?;
+                        let k_b = self.k.sub_buffer(bi * kv_stride_bytes, kv_stride_bytes).map_err(map_e)?;
                         self.hops
                             .rope_ext_or_meta(
                                 s, &q_b, &k_b, &self.rope_factors, nh, *n_head_kv, hd, nr,
                                 slot.pos as u32, None, mode, *rope_base, true, 1,
                             )
                             .map_err(map_e)?;
-                    } else {
-                        self.ops
-                            .rope(s, &q_b, nh, hd, nr, slot.pos as u32, *rope_base, mode, 1)
-                            .map_err(map_e)?;
-                        self.ops
-                            .rope(s, &k_b, *n_head_kv, hd, nr, slot.pos as u32, *rope_base, mode, 1)
-                            .map_err(map_e)?;
                     }
+                } else {
                     self.ops
-                        .kv_write(s, &k_b, &v_b, &self.kv, kv_off, &pt_b, slot.pos as u32, *n_head_kv * hd, 1)
+                        .rope_slots(s, &self.q, &self.slot_meta, nh, hd, nr, *rope_base, mode, b)
                         .map_err(map_e)?;
                     self.ops
-                        .attention_prefill(
-                            s, &q_b, &self.kv, kv_off, &pt_b, &attn_b,
-                            nh, *n_head_kv, hd, slot.pos as u32, *sliding_window, 1,
-                        )
+                        .rope_slots(s, &self.k, &self.slot_meta, *n_head_kv, hd, nr, *rope_base, mode, b)
                         .map_err(map_e)?;
                 }
+                self.ops
+                    .kv_write_slots(s, &self.k, &self.v, &self.kv, kv_off, &self.pt_buf, &self.slot_meta, *n_head_kv * hd, b)
+                    .map_err(map_e)?;
+                self.ops
+                    .attention_slots(
+                        s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.slot_meta, &self.attn,
+                        nh, *n_head_kv, hd, *sliding_window, b,
+                    )
+                    .map_err(map_e)?;
 
                 if *gated_q {
                     self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, b * qd).map_err(map_e)?;

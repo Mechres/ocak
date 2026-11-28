@@ -220,7 +220,7 @@ __device__ __forceinline__ float dequant_elem(
         // BF16: 2 bytes / elem
         u32 h = (u32)row[col * 2u] | ((u32)row[col * 2u + 1u] << 8);
         return __uint_as_float(h << 16);
-    } else {
+    } else if (wtype == 19u) {
         // NVFP4: 36 bytes / 64 elems (4 ue4m3 scales + 32 bytes packed nibbles)
         static const i8 FP4_LUT[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
         u32 b = (col >> 6) * 36u;
@@ -236,6 +236,34 @@ __device__ __forceinline__ float dequant_elem(
         u8 qv = row[b + 4u + sub * 8u + (l & 7u)];
         u32 nib = (l < 8u) ? (qv & 0xFu) : (qv >> 4);
         return d * (float)FP4_LUT[nib];
+    } else if (wtype == 20u) {
+        // Q4_1: 20 bytes / 32 elems
+        u32 b = (col >> 5) * 20u;
+        u32 l = col & 31u;
+        float d = f16at(row, b), m = f16at(row, b + 2u);
+        u8 q = row[b + 4u + (l & 15u)];
+        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
+        return (float)nib * d + m;
+    } else if (wtype == 21u) {
+        // Q5_0: 22 bytes / 32 elems
+        u32 b = (col >> 5) * 22u;
+        u32 l = col & 31u;
+        float d = f16at(row, b);
+        u32 qh = (u32)row[b + 2u] | ((u32)row[b + 3u] << 8) | ((u32)row[b + 4u] << 16) | ((u32)row[b + 5u] << 24);
+        u8 q = row[b + 6u + (l & 15u)];
+        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
+        u32 hi = ((qh >> l) & 1u) << 4;
+        return (float)((i32)(nib | hi) - 16) * d;
+    } else {
+        // Q5_1: 24 bytes / 32 elems
+        u32 b = (col >> 5) * 24u;
+        u32 l = col & 31u;
+        float d = f16at(row, b), m = f16at(row, b + 2u);
+        u32 qh = (u32)row[b + 4u] | ((u32)row[b + 5u] << 8) | ((u32)row[b + 6u] << 16) | ((u32)row[b + 7u] << 24);
+        u8 q = row[b + 8u + (l & 15u)];
+        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
+        u32 hi = ((qh >> l) & 1u) << 4;
+        return (float)(nib | hi) * d + m;
     }
 }
 
@@ -1262,6 +1290,158 @@ void argmax_p2(
         out_idx[0] = mi;
     }
 }
+
+// ---------------------------------------------------------------------------
+// 7. Fused multi-slot decode kernels (continuous batching across independent sequences)
+//    slot_meta[2*t] = pos_t, slot_meta[2*t + 1] = pt_offset_t
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void rope_slots_f32(
+    float* __restrict__ x,
+    const u32* __restrict__ slot_meta,
+    u32 n_heads,
+    u32 head_dim,
+    u32 n_rot,
+    float rope_base,
+    u32 mode,
+    u32 batch
+) {
+    u32 half_rot = n_rot >> 1;
+    u32 idx = blockIdx.x * 256u + threadIdx.x;
+    u32 total_per_tok = n_heads * half_rot;
+    u32 t = blockIdx.y;
+    if (idx >= total_per_tok || t >= batch) return;
+
+    u32 h = idx / half_rot;
+    u32 j = idx % half_rot;
+    float pos = (float)slot_meta[2u * t];
+    float freq = powf(rope_base, -(2.0f * (float)j) / (float)n_rot);
+    float c, s;
+    sincosf(pos * freq, &s, &c);
+
+    float* base = x + ((u64)t * n_heads + h) * head_dim;
+    u32 i0 = (mode == 0u) ? (2u * j) : j;
+    u32 i1 = (mode == 0u) ? (2u * j + 1u) : (j + half_rot);
+    float x0 = base[i0];
+    float x1 = base[i1];
+    base[i0] = x0 * c - x1 * s;
+    base[i1] = x0 * s + x1 * c;
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void kv_write_slots_f16(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    u32* __restrict__ kv_layer,
+    const u32* __restrict__ page_table,
+    const u32* __restrict__ slot_meta,
+    u32 kv_dim,
+    u32 batch
+) {
+    u32 half_kv = kv_dim >> 1;
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    u32 t = blockIdx.y;
+    if (i >= half_kv || t >= batch) return;
+
+    u32 pos = slot_meta[2u * t];
+    u32 pt_off = slot_meta[2u * t + 1u];
+    u32 page = page_table[pt_off + (pos >> 4)];
+    u32 slot = pos & 15u;
+    u64 k_off = ((u64)page * 32u + slot) * half_kv + i;
+    u64 v_off = ((u64)page * 32u + 16u + slot) * half_kv + i;
+    u64 src = (u64)t * kv_dim + 2u * i;
+    kv_layer[k_off] = (u32)f32_to_f16(k[src]) | ((u32)f32_to_f16(k[src + 1u]) << 16);
+    kv_layer[v_off] = (u32)f32_to_f16(v[src]) | ((u32)f32_to_f16(v[src + 1u]) << 16);
+}
+
+extern "C" __global__ __launch_bounds__(32)
+void attention_slots_f16(
+    const float* __restrict__ q,
+    const u32* __restrict__ kv_layer,
+    const u32* __restrict__ page_table,
+    const u32* __restrict__ slot_meta,
+    float* __restrict__ out,
+    u32 n_heads,
+    u32 n_kv_heads,
+    u32 head_dim,
+    u32 sliding_window,
+    u32 batch
+) {
+    u32 h = blockIdx.x;
+    u32 t = blockIdx.y;
+    if (t >= batch) return;
+    u32 lane = threadIdx.x;
+
+    u32 pos = slot_meta[2u * t];
+    const u32* pt = page_table + slot_meta[2u * t + 1u];
+    u32 kvh = (h * n_kv_heads) / n_heads;
+    u32 half_kv = (n_kv_heads * head_dim) >> 1;
+    u32 half_hd = head_dim >> 1;
+    u32 n_pairs = (half_hd + 31u) >> 5;
+    float scale = rsqrtf((float)head_dim);
+
+    u32 k_start = (sliding_window > 0u && (pos + 1u) > sliding_window)
+        ? (pos + 1u - sliding_window) : 0u;
+
+    float q0[4], q1[4], acc0[4], acc1[4];
+    const float* qr = q + ((u64)t * n_heads + h) * head_dim;
+    for (u32 p = 0; p < n_pairs; p++) {
+        u32 idx = lane + p * 32u;
+        if (idx < half_hd) {
+            q0[p] = qr[2u * idx] * scale;
+            q1[p] = qr[2u * idx + 1u] * scale;
+        } else {
+            q0[p] = 0.0f;
+            q1[p] = 0.0f;
+        }
+        acc0[p] = 0.0f;
+        acc1[p] = 0.0f;
+    }
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    for (u32 kp = k_start; kp <= pos; kp++) {
+        u32 page = pt[kp >> 4];
+        u32 slot = kp & 15u;
+        u64 k_base = ((u64)page * 32u + slot) * half_kv + (u64)kvh * half_hd;
+        u64 v_base = ((u64)page * 32u + 16u + slot) * half_kv + (u64)kvh * half_hd;
+
+        float dot = 0.0f;
+        for (u32 p = 0; p < n_pairs; p++) {
+            u32 idx = lane + p * 32u;
+            if (idx < half_hd) {
+                u32 pk = kv_layer[k_base + idx];
+                dot = __fmaf_rn(q0[p], f16_to_f32((u16)(pk & 0xFFFFu)), dot);
+                dot = __fmaf_rn(q1[p], f16_to_f32((u16)(pk >> 16)), dot);
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+
+        float m_new = fmaxf(m_val, dot);
+        float alpha = __expf(m_val - m_new);
+        float beta = __expf(dot - m_new);
+        l_val = l_val * alpha + beta;
+        m_val = m_new;
+        for (u32 p = 0; p < n_pairs; p++) {
+            u32 idx = lane + p * 32u;
+            if (idx < half_hd) {
+                u32 pv = kv_layer[v_base + idx];
+                acc0[p] = __fmaf_rn(acc0[p], alpha, beta * f16_to_f32((u16)(pv & 0xFFFFu)));
+                acc1[p] = __fmaf_rn(acc1[p], alpha, beta * f16_to_f32((u16)(pv >> 16)));
+            }
+        }
+    }
+
+    float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    float* orow = out + ((u64)t * n_heads + h) * head_dim;
+    for (u32 p = 0; p < n_pairs; p++) {
+        u32 idx = lane + p * 32u;
+        if (idx < half_hd) {
+            orow[2u * idx]      = acc0[p] * inv_l;
+            orow[2u * idx + 1u] = acc1[p] * inv_l;
+        }
+    }
+}
 "#;
 
 /// Compiled dense transformer op bundle for `HipExec`.
@@ -1288,6 +1468,9 @@ pub struct HipDenseOps {
     attention_merge_f16: HipFunction,
     attention_merge_q8_f16: HipFunction,
     attention_prefill_f16: HipFunction,
+    rope_slots_f32: HipFunction,
+    kv_write_slots_f16: HipFunction,
+    attention_slots_f16: HipFunction,
     argmax_p1: HipFunction,
     argmax_p2: HipFunction,
 }
@@ -1317,6 +1500,9 @@ impl HipDenseOps {
             attention_merge_f16: module.function("attention_merge_f16")?,
             attention_merge_q8_f16: module.function("attention_merge_q8_f16")?,
             attention_prefill_f16: module.function("attention_prefill_f16")?,
+            rope_slots_f32: module.function("rope_slots_f32")?,
+            kv_write_slots_f16: module.function("kv_write_slots_f16")?,
+            attention_slots_f16: module.function("attention_slots_f16")?,
             argmax_p1: module.function("argmax_p1")?,
             argmax_p2: module.function("argmax_p2")?,
             _module: module,
@@ -2113,5 +2299,120 @@ impl HipDenseOps {
             &mut np as *mut _ as *mut c_void,
         ];
         unsafe { self.argmax_p2.launch(stream, (1, 1, 1), (256, 1, 1), 0, &mut p2) }
+    }
+
+    pub fn rope_slots(
+        &self,
+        stream: &HipStream,
+        x: &HipBuffer,
+        slot_meta: &HipBuffer,
+        n_heads: u32,
+        head_dim: u32,
+        n_rot: u32,
+        rope_base: f32,
+        mode: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut xp = x.as_device_ptr();
+        let mut mp = slot_meta.as_device_ptr();
+        let mut nh = n_heads;
+        let mut hd = head_dim;
+        let mut nr = n_rot;
+        let mut rb = rope_base;
+        let mut md = mode;
+        let mut b = batch;
+        let total = n_heads * (n_rot / 2);
+        let mut params: [*mut c_void; 8] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut nr as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+            &mut md as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.rope_slots_f32
+                .launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    pub fn kv_write_slots(
+        &self,
+        stream: &HipStream,
+        k: &HipBuffer,
+        v: &HipBuffer,
+        kv: &HipBuffer,
+        kv_byte_offset: usize,
+        page_table: &HipBuffer,
+        slot_meta: &HipBuffer,
+        kv_dim: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut kp = k.as_device_ptr();
+        let mut vp = v.as_device_ptr();
+        let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
+        let mut ptp = page_table.as_device_ptr();
+        let mut mp = slot_meta.as_device_ptr();
+        let mut kd = kv_dim;
+        let mut b = batch;
+        let half_kv = kv_dim / 2;
+        let mut params: [*mut c_void; 7] = [
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut kvp as *mut _ as *mut c_void,
+            &mut ptp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.kv_write_slots_f16
+                .launch(stream, (half_kv.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    pub fn attention_slots(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kv: &HipBuffer,
+        kv_byte_offset: usize,
+        page_table: &HipBuffer,
+        slot_meta: &HipBuffer,
+        out: &HipBuffer,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        sliding_window: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut qp = q.as_device_ptr();
+        let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
+        let mut ptp = page_table.as_device_ptr();
+        let mut mp = slot_meta.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut nh = n_heads;
+        let mut nkv = n_kv_heads;
+        let mut hd = head_dim;
+        let mut sw = sliding_window;
+        let mut b = batch;
+        let mut params: [*mut c_void; 10] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kvp as *mut _ as *mut c_void,
+            &mut ptp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nkv as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut sw as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.attention_slots_f16
+                .launch(stream, (n_heads, batch, 1), (32, 1, 1), 0, &mut params)
+        }
     }
 }

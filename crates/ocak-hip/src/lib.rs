@@ -103,9 +103,15 @@ mod tests {
                     }
                 }
             }
-            GgmlType::Q4_0 | GgmlType::Q8_0 => {
+            GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => {
                 for blk in v.chunks_exact_mut(bb) {
                     blk[0..2].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
+                }
+            }
+            GgmlType::Q4_1 | GgmlType::Q5_1 => {
+                for blk in v.chunks_exact_mut(bb) {
+                    blk[0..2].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
                 }
             }
             GgmlType::Q4K | GgmlType::Q5K => {
@@ -243,6 +249,9 @@ mod tests {
             (GgmlType::BF16, HipWType::BF16),
             (GgmlType::NVFP4, HipWType::NVFP4),
             (GgmlType::Q4_0, HipWType::Q4_0),
+            (GgmlType::Q4_1, HipWType::Q4_1),
+            (GgmlType::Q5_0, HipWType::Q5_0),
+            (GgmlType::Q5_1, HipWType::Q5_1),
             (GgmlType::Q8_0, HipWType::Q8_0),
             (GgmlType::Q4K, HipWType::Q4K),
             (GgmlType::Q5K, HipWType::Q5K),
@@ -264,8 +273,18 @@ mod tests {
             let x: Vec<f32> = (0..batch * k).map(|_| rng.f()).collect();
 
             let mut y_cpu = vec![0f32; batch * m];
-            for b in 0..batch {
-                ocak_cpu::gemv(ty, &w, &x[b * k..(b + 1) * k], &mut y_cpu[b * m..(b + 1) * m], k, m);
+            let rb = ty.row_bytes(k).unwrap();
+            let mut row_f32 = vec![0f32; k];
+            for r in 0..m {
+                ocak_gguf::quant::dequantize_row(ty, &w[r * rb..(r + 1) * rb], &mut row_f32, k);
+                for b in 0..batch {
+                    let xr = &x[b * k..(b + 1) * k];
+                    let mut sum = 0.0f32;
+                    for i in 0..k {
+                        sum += row_f32[i] * xr[i];
+                    }
+                    y_cpu[b * m + r] = sum;
+                }
             }
 
             let bw = ctx.buffer_from_slice(&w).unwrap();

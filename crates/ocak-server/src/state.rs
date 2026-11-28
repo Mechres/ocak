@@ -192,8 +192,9 @@ impl AppState {
             .set_state(&entry.id, est, ModelResidencyState::Loading, Instant::now());
         let model_path = entry.path.clone();
         let mmproj_owned = mmproj.to_path_buf();
+        let backend = self.cfg.backend;
         let res = tokio::task::spawn_blocking(move || {
-            ocak_engine::asr::Qwen3AsrEngine::load(&model_path, &mmproj_owned, true)
+            ocak_engine::asr::Qwen3AsrEngine::load_with_backend(&model_path, &mmproj_owned, backend)
         })
         .await
         .map_err(|e| format!("join error: {e}"))

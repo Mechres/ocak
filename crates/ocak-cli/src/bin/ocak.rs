@@ -70,7 +70,7 @@ enum Cmd {
         #[arg(long, default_value = "The capital of France is")]
         prompt: String,
     },
-    /// Transcribe a WAV file natively using Qwen3-ASR (qwen3a mmproj + qwen3vl Vulkan decoder)
+    /// Transcribe a WAV file natively using Qwen3-ASR (qwen3a mmproj + Vulkan/HIP/CPU decoder)
     Asr {
         #[arg(long)]
         model: Option<PathBuf>,
@@ -80,6 +80,8 @@ enum Cmd {
         wav: PathBuf,
         #[arg(long, default_value_t = 128)]
         max_tokens: usize,
+        #[arg(long, default_value = "vk")]
+        backend: String,
     },
     /// Long-context counting parity test ("Counting: 1, 2, ..., N," -> expects N+1) across native architectures
     CountTest {
@@ -279,12 +281,17 @@ async fn main() -> Result<()> {
             println!("  MTP draft +2 token    : {draft2} ({:?})", eng.tokenizer.token_text(draft2).unwrap_or("?"));
             println!("  Main trunk +2 verify  : {true2} ({:?}) | match={}", eng.tokenizer.token_text(true2).unwrap_or("?"), draft2 == true2);
         }
-        Cmd::Asr { model, mmproj, wav, max_tokens } => {
+        Cmd::Asr { model, mmproj, wav, max_tokens, backend } => {
             let base = default_models_dir().join("Qwen3-ASR-1.7B");
             let model = model.unwrap_or_else(|| base.join("Qwen3-ASR-1.7B-Q8_0.gguf"));
             let mmproj = mmproj.unwrap_or_else(|| base.join("mmproj-Qwen3-ASR-1.7B-Q8_0.gguf"));
+            let bk = match backend.as_str() {
+                "cpu" => BackendKind::CpuAvx2,
+                "hip" => BackendKind::Hip,
+                _ => BackendKind::Vulkan,
+            };
             let t0 = std::time::Instant::now();
-            let mut asr = ocak_engine::asr::Qwen3AsrEngine::load(&model, &mmproj, true)?;
+            let mut asr = ocak_engine::asr::Qwen3AsrEngine::load_with_backend(&model, &mmproj, bk)?;
             eprintln!("Loaded Qwen3-ASR native (qwen3a + {}) in {} ms", asr.decoder.backend_name(), t0.elapsed().as_millis());
             let bytes = std::fs::read(&wav)?;
             let t1 = std::time::Instant::now();
