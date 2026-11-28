@@ -5,6 +5,7 @@ pub mod ffi;
 pub mod hybrid_ops;
 pub mod iq_kernels;
 pub mod kernels;
+pub mod moe_ops;
 pub mod rtc;
 pub mod runtime;
 
@@ -16,6 +17,7 @@ pub use ffi::{
 pub use hybrid_ops::HipHybridOps;
 pub use iq_kernels::HipIqKernels;
 pub use kernels::{HipKernels, HipWType};
+pub use moe_ops::HipMoeOps;
 pub use rtc::Hiprtc;
 pub use runtime::{
     HipBuffer, HipContext, HipEvent, HipFunction, HipGraphExec, HipModule, HipPinnedBuffer,
@@ -698,6 +700,74 @@ mod tests {
                     best_dt * 1e6,
                     raw.len() as f64 / best_dt / 1e9
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn hip_moe_ops_match_cpu() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(4242);
+
+        // 1. moe_topk + moe_group
+        let (n_exp, n_used, batch) = (16usize, 4usize, 6usize);
+        let logits: Vec<f32> = (0..batch * n_exp).map(|_| rng.f() * 2.0).collect();
+        let bias: Vec<f32> = (0..n_exp).map(|_| rng.f() * 0.2).collect();
+        let blog = ctx.buffer_from_slice(&logits).unwrap();
+        let bbias = ctx.buffer_from_slice(&bias).unwrap();
+        let bids = ctx.alloc_buffer(batch * n_used * 4).unwrap();
+        let bwts = ctx.alloc_buffer(batch * n_used * 4).unwrap();
+        moe.moe_topk(&stream, &blog, &bbias, &bids, &bwts, n_exp as u32, n_used as u32, true, true, 1.5, batch as u32).unwrap();
+        let cap = (batch * n_used) as u32;
+        let blist = ctx.alloc_buffer((n_exp * (cap as usize + 1)) * 4).unwrap();
+        moe.moe_group(&stream, &bids, &blist, cap, n_exp as u32, cap).unwrap();
+        stream.synchronize().unwrap();
+        let mut ids = vec![0u32; batch * n_used];
+        let mut wts = vec![0f32; batch * n_used];
+        bids.download(bytemuck::cast_slice_mut(&mut ids)).unwrap();
+        bwts.download(bytemuck::cast_slice_mut(&mut wts)).unwrap();
+        for b in 0..batch {
+            let sum: f32 = wts[b * n_used..(b + 1) * n_used].iter().sum();
+            assert!((sum - 1.5).abs() < 1e-4, "moe_topk weight sum {sum} != 1.5");
+        }
+
+        // 2. qmv_id_batch + qmm_grouped (IQ3_XXS and NVFP4)
+        for (ty, hty) in [(GgmlType::IQ3XXS, HipWType::IQ3XXS), (GgmlType::NVFP4, HipWType::NVFP4)] {
+            let (k, m, n_groups) = (256usize, 40usize, 4usize);
+            let slice_bytes = ty.row_bytes(k).unwrap() * m;
+            let mut w_all = Vec::with_capacity(slice_bytes * n_groups);
+            for _ in 0..n_groups {
+                w_all.extend_from_slice(&rand_weights(ty, k, m, &mut rng));
+            }
+            let x: Vec<f32> = (0..n_groups * k).map(|_| rng.f()).collect();
+            let g_ids: Vec<u32> = (0..n_groups as u32).collect();
+            let bw = ctx.host_mapped_buffer_from_slice(&w_all).unwrap(); // also tests GTT host-mapped buffer!
+            let bx = ctx.buffer_from_slice(&x).unwrap();
+            let bgids = ctx.buffer_from_slice(&g_ids).unwrap();
+            let by_id = ctx.alloc_buffer(n_groups * m * 4).unwrap();
+            let by_grp = ctx.alloc_buffer(n_groups * m * 4).unwrap();
+
+            moe.qmv_id_batch(&stream, hty, &bw, &iq_tbl, &bgids, 0, n_groups as u32, &bx, 0, k as u32, &by_id, 0, k as u32, m as u32, slice_bytes as u64).unwrap();
+            moe.qmm_grouped(&stream, hty, &bw, &iq_tbl, slice_bytes as u64, &bx, 0, k as u32, 1, &by_grp, 0, k as u32, m as u32, n_groups as u32, None, 1).unwrap();
+            stream.synchronize().unwrap();
+
+            let mut out_id = vec![0f32; n_groups * m];
+            let mut out_grp = vec![0f32; n_groups * m];
+            by_id.download(bytemuck::cast_slice_mut(&mut out_id)).unwrap();
+            by_grp.download(bytemuck::cast_slice_mut(&mut out_grp)).unwrap();
+            let rb = ty.row_bytes(k).unwrap();
+            let mut row_f32 = vec![0f32; k];
+            for g in 0..n_groups {
+                for r in 0..m {
+                    let off = g * slice_bytes + r * rb;
+                    ocak_gguf::quant::dequantize_row(ty, &w_all[off..off + rb], &mut row_f32, k);
+                    let ref_v: f32 = row_f32.iter().zip(&x[g * k..(g + 1) * k]).map(|(a, b)| a * b).sum();
+                    assert!((out_id[g * m + r] - ref_v).abs() < 1e-3, "{ty:?} qmv_id mismatch: {} vs {ref_v}", out_id[g * m + r]);
+                    assert!((out_grp[g * m + r] - ref_v).abs() < 1e-3, "{ty:?} qmm_grouped mismatch: {} vs {ref_v}", out_grp[g * m + r]);
+                }
             }
         }
     }

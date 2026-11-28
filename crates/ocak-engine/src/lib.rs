@@ -6,6 +6,10 @@ pub mod engine;
 pub mod exec;
 #[cfg(feature = "hip")]
 pub mod hip_exec;
+#[cfg(feature = "hip")]
+pub mod inkling_hip;
+#[cfg(feature = "hip")]
+pub mod xing_hip;
 #[cfg(feature = "vulkan")]
 pub mod inkling_exec;
 pub mod mtp;

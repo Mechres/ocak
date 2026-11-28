@@ -55,6 +55,7 @@ pub const HIP_MEMCPY_D2D: c_int = 3;
 pub const HIP_HOST_MALLOC_DEFAULT: c_uint = 0;
 pub const HIP_HOST_MALLOC_MAPPED: c_uint = 2;
 pub const HIP_HOST_MALLOC_WRITE_COMBINED: c_uint = 4;
+pub const HIP_HOST_MALLOC_NON_COHERENT: c_uint = 0x8000_0000;
 
 pub const HIP_STREAM_NON_BLOCKING: c_uint = 1;
 pub const HIP_EVENT_DEFAULT: c_uint = 0;

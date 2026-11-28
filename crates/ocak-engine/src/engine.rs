@@ -118,25 +118,27 @@ impl NativeEngine {
         }
         let kv_bytes = n_pages as u64 * page_bytes;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
-        // Xing and Inkling have no HIP executor: run their GPU path on Vulkan rather than
-        // silently dropping to the CPU.
-        let moe_gpu = match opts.backend {
-            BackendKind::Vulkan => true,
-            BackendKind::Hip if matches!(cfg.arch.as_str(), "xing4_0" | "inkling2_loop") => {
-                eprintln!("ocak: {} has no HIP backend; using Vulkan", cfg.arch);
-                true
-            }
-            _ => false,
-        };
         let exec: Box<dyn Executor> = if cfg.arch == "xing4_0" {
             let n_cpu_moe = if g.file_len() > 11 * (1u64 << 30) { 12 } else { 8 };
-            Box::new(crate::xing_exec::XingExec::new(Arc::clone(&g), moe_gpu, max_ctx, n_cpu_moe)?)
+            match opts.backend {
+                #[cfg(feature = "hip")]
+                BackendKind::Hip => Box::new(crate::xing_hip::XingHipExec::new(Arc::clone(&g), max_ctx, n_cpu_moe)?),
+                #[cfg(not(feature = "hip"))]
+                BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
+                _ => Box::new(crate::xing_exec::XingExec::new(Arc::clone(&g), opts.backend == BackendKind::Vulkan, max_ctx, n_cpu_moe)?),
+            }
         } else if cfg.arch == "inkling2_loop" {
-            // 24 physical MoE layers (~14.8 GB NVFP4): keep 12 on RX 6700 XT VRAM (~7.4 GB) + 12 mmap CPU
-            #[cfg(feature = "vulkan")]
-            { Box::new(crate::inkling_exec::InklingExec::new(Arc::clone(&g), moe_gpu, max_ctx, 12)?) }
-            #[cfg(not(feature = "vulkan"))]
-            { return Err(EngineError::Backend("inkling2_loop needs the vulkan feature".into())); }
+            // 24 physical MoE layers (~14.8 GB NVFP4): keep 12 on RX 6700 XT VRAM (~7.4 GB) + 12 GTT/CPU
+            match opts.backend {
+                #[cfg(feature = "hip")]
+                BackendKind::Hip => Box::new(crate::inkling_hip::InklingHipExec::new(Arc::clone(&g), max_ctx, 12)?),
+                #[cfg(not(feature = "hip"))]
+                BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
+                #[cfg(feature = "vulkan")]
+                _ => Box::new(crate::inkling_exec::InklingExec::new(Arc::clone(&g), opts.backend == BackendKind::Vulkan, max_ctx, 12)?),
+                #[cfg(not(feature = "vulkan"))]
+                _ => return Err(EngineError::Backend("inkling2_loop needs the vulkan or hip feature".into())),
+            }
         } else { match opts.backend {
             #[cfg(feature = "vulkan")]
             BackendKind::Vulkan => Box::new(VkExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),

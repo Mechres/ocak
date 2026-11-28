@@ -4,7 +4,8 @@ use crate::ffi::{
     DeviceInfo, HipApi, HipError, MemcpyKind, HIP_ATTR_CLOCK_RATE, HIP_ATTR_L2_CACHE_SIZE,
     HIP_ATTR_MAX_SHARED_MEM_PER_BLOCK, HIP_ATTR_MEM_BUS_WIDTH, HIP_ATTR_MEM_CLOCK_RATE,
     HIP_ATTR_MULTIPROCESSOR_COUNT, HIP_ATTR_WARP_SIZE, HIP_EVENT_DEFAULT,
-    HIP_EVENT_DISABLE_TIMING, HIP_HOST_MALLOC_MAPPED, HIP_PROP_R0600_GCN_ARCH_LEN,
+    HIP_EVENT_DISABLE_TIMING, HIP_HOST_MALLOC_MAPPED, HIP_HOST_MALLOC_NON_COHERENT,
+    HIP_PROP_R0600_GCN_ARCH_LEN,
     HIP_PROP_R0600_GCN_ARCH_OFFSET, HIP_PROP_R0600_MIN_SIZE, HIP_STREAM_CAPTURE_MODE_RELAXED,
     HIP_STREAM_NON_BLOCKING,
 };
@@ -104,12 +105,66 @@ impl HipContext {
         let alloc = Arc::new(HipAlloc {
             ctx: Arc::clone(self),
             raw: ptr,
+            is_host: false,
         });
         Ok(HipBuffer {
             alloc,
             ptr,
             size,
         })
+    }
+
+    /// Allocates `size` bytes of page-locked, device-mapped host memory (GTT) exposed as a `HipBuffer`.
+    pub fn alloc_host_mapped_buffer(self: &Arc<Self>, size: usize) -> Result<HipBuffer, HipError> {
+        let alloc_bytes = size.max(1).saturating_add(BUFFER_TAIL_PAD);
+        let mut host_ptr: *mut c_void = ptr::null_mut();
+        // Request non-coherent (GPU L2 cached) GTT mapping for read-only weight tensors;
+        // fall back to plain mapped if unsupported.
+        let rc = unsafe {
+            (self.api.host_malloc)(
+                &mut host_ptr,
+                alloc_bytes,
+                HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_NON_COHERENT,
+            )
+        };
+        if rc != 0 {
+            self.api.check(unsafe {
+                (self.api.host_malloc)(&mut host_ptr, alloc_bytes, HIP_HOST_MALLOC_MAPPED)
+            })?;
+        }
+        let mut dev_ptr: *mut c_void = ptr::null_mut();
+        if let Err(e) = self
+            .api
+            .check(unsafe { (self.api.host_get_device_ptr)(&mut dev_ptr, host_ptr, 0) })
+        {
+            let _ = unsafe { (self.api.host_free)(host_ptr) };
+            return Err(e);
+        }
+        let alloc = Arc::new(HipAlloc {
+            ctx: Arc::clone(self),
+            raw: host_ptr,
+            is_host: true,
+        });
+        Ok(HipBuffer {
+            alloc,
+            ptr: dev_ptr,
+            size,
+        })
+    }
+
+    /// Allocates a host-mapped GTT `HipBuffer` and copies `data` directly into host RAM.
+    pub fn host_mapped_buffer_from_slice<T: bytemuck::Pod>(
+        self: &Arc<Self>,
+        data: &[T],
+    ) -> Result<HipBuffer, HipError> {
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        let buf = self.alloc_host_mapped_buffer(bytes.len())?;
+        if !bytes.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), buf.alloc.raw as *mut u8, bytes.len());
+            }
+        }
+        Ok(buf)
     }
 
     /// Allocates a device buffer and synchronously uploads `data`.
@@ -246,6 +301,7 @@ fn query_device_info(api: &HipApi, device_id: i32) -> Result<DeviceInfo, HipErro
 struct HipAlloc {
     ctx: Arc<HipContext>,
     raw: *mut c_void,
+    is_host: bool,
 }
 
 unsafe impl Send for HipAlloc {}
@@ -254,7 +310,11 @@ unsafe impl Sync for HipAlloc {}
 impl Drop for HipAlloc {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            let _ = unsafe { (self.ctx.api.free)(self.raw) };
+            if self.is_host {
+                let _ = unsafe { (self.ctx.api.host_free)(self.raw) };
+            } else {
+                let _ = unsafe { (self.ctx.api.free)(self.raw) };
+            }
             self.raw = ptr::null_mut();
         }
     }

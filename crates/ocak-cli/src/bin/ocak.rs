@@ -387,8 +387,6 @@ async fn main() -> Result<()> {
                             e.arch.as_str(),
                             "llama" | "qwen2" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
                         )
-                        // Xing and Inkling have no HIP executor (they would run on Vulkan).
-                        && !(bk == BackendKind::Hip && matches!(e.arch.as_str(), "xing4_0" | "inkling2_loop"))
                         && filter
                             .as_deref()
                             .is_none_or(|f| e.id.to_lowercase().contains(&f.to_lowercase()))
