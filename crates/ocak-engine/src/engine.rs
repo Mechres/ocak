@@ -1127,7 +1127,7 @@ fn load_foreign_mtp(path: &str, cfg: &ModelConfig, max_ctx: usize) -> Result<cra
 
 /// Headroom left free after attaching the HIP MTP head (driver and runtime allocations).
 #[cfg(feature = "hip")]
-const HIP_MTP_MARGIN: u64 = 256 * 1024 * 1024;
+const HIP_MTP_MARGIN: u64 = 128 * 1024 * 1024;
 
 #[cfg(feature = "hip")]
 fn vram_free_bytes() -> Option<u64> {

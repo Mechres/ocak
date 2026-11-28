@@ -217,6 +217,7 @@ async fn end_to_end_openai_anthropic_embeddings_radix_kv_and_warm_sleep() {
     let bad_origin = Request::builder()
         .method("POST")
         .uri("/v1/ocak/models/foo/sleep")
+        .header("host", "127.0.0.1")
         .header("origin", "https://evil.example.com")
         .body(Body::empty())
         .unwrap();
@@ -224,11 +225,17 @@ async fn end_to_end_openai_anthropic_embeddings_radix_kv_and_warm_sleep() {
 
     let auth_cfg = ServerConfig { api_key: Some("secret-test-key".into()), ..Default::default() };
     let auth_app = build_router(AppState::new(auth_cfg));
-    let no_key = Request::builder().method("GET").uri("/v1/models").body(Body::empty()).unwrap();
+    let no_key = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header("host", "127.0.0.1")
+        .body(Body::empty())
+        .unwrap();
     assert_eq!(auth_app.clone().oneshot(no_key).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     let ok_key = Request::builder()
         .method("GET")
         .uri("/v1/models")
+        .header("host", "127.0.0.1")
         .header("authorization", "Bearer secret-test-key")
         .body(Body::empty())
         .unwrap();
