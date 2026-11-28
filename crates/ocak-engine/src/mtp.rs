@@ -656,6 +656,77 @@ impl MtpDrafter {
             }
             return Ok(n_all);
         }
+        #[cfg(feature = "hip")]
+        if let Some(hp) = self.hip.as_ref().filter(|_| n_all > 1) {
+            const HIP_WARM_ROWS: usize = 64;
+            let c = self.cfg.clone();
+            let (ne, nkv, hd) = (c.n_embd, c.n_head_kv, c.head_dim);
+            let kv_dim = nkv * hd;
+            let rb = self.embd.row_bytes();
+            let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
+            let max_n = n_all.min(HIP_WARM_ROWS);
+            let mk = |elems: usize| hp.shared.ctx.alloc_buffer(elems * 4).map_err(map_e);
+            let w_tok = mk(max_n * ne)?;
+            let w_h = mk(max_n * ne)?;
+            let w_cat = mk(max_n * 2 * ne)?;
+            let w_x = mk(max_n * ne)?;
+            let w_xn = mk(max_n * ne)?;
+            let w_k = mk(max_n * kv_dim)?;
+            let w_v = mk(max_n * kv_dim)?;
+            let max_k = (2 * ne).max(kv_dim);
+            let w_xq = hp.shared.ctx.alloc_buffer(max_n * max_k).map_err(map_e)?;
+            let w_xsc = hp.shared.ctx.alloc_buffer((max_n * max_k / 32) * 16).map_err(map_e)?;
+            let s = &hp.stream;
+
+            let qmm_mat = |mat: &MtpHipMat, x_f32: &HipBuffer, y: &HipBuffer, batch: u32, quantize: bool| -> Result<(), EngineError> {
+                if quantize && mat.ty.uses_q8_act() {
+                    hp.shared.kernels.quant_q8(s, x_f32, &w_xq, &w_xsc, (batch * mat.k) / 32).map_err(map_e)?;
+                }
+                if mat.ty.is_iq() {
+                    hp.shared.iq_kernels.as_ref().unwrap().qmm_with_split(
+                        mat.ty, s, &mat.buf, &w_xq, &w_xsc, y,
+                        hp.shared.iq_tbl.as_ref().unwrap(), None, mat.k, mat.m, batch,
+                    ).map_err(map_e)
+                } else {
+                    hp.shared.kernels.qmm(
+                        mat.ty, s, &mat.buf, x_f32, &w_xq, &w_xsc, y, mat.k, mat.m, batch,
+                    ).map_err(map_e)
+                }
+            };
+
+            let mut done = 0usize;
+            while done < n_all {
+                let n = (n_all - done).min(HIP_WARM_ROWS);
+                let mut tok_e = vec![0f32; n * ne];
+                let mut hcat = vec![0f32; n * ne];
+                for r in 0..n {
+                    let t = tokens[done + r] as usize;
+                    dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[t * rb..(t + 1) * rb], &mut tok_e[r * ne..(r + 1) * ne], ne);
+                    hcat[r * ne..(r + 1) * ne].copy_from_slice(&hs[done + r]);
+                }
+                w_tok.upload_at(0, bytemuck::cast_slice(&tok_e)).map_err(map_e)?;
+                w_h.upload_at(0, bytemuck::cast_slice(&hcat)).map_err(map_e)?;
+                let (ne32, nb) = (ne as u32, n as u32);
+                let pos = (pos0 + done) as u32;
+                for r in 0..n {
+                    hp.shared.kernels.rms_norm_at(s, &w_tok, r * ne * 4, &hp.enorm, &w_cat, r * 2 * ne * 4, ne32, 1, c.eps).map_err(map_e)?;
+                    hp.shared.kernels.rms_norm_at(s, &w_h, r * ne * 4, &hp.hnorm, &w_cat, (r * 2 + 1) * ne * 4, ne32, 1, c.eps).map_err(map_e)?;
+                }
+                qmm_mat(&hp.eh_proj, &w_cat, &w_x, nb, true)?;
+                hp.shared.kernels.rms_norm(s, &w_x, &hp.attn_norm, &w_xn, ne32, nb, c.eps).map_err(map_e)?;
+                if hp.wk.ty.uses_q8_act() || hp.wv.ty.uses_q8_act() {
+                    hp.shared.kernels.quant_q8(s, &w_xn, &w_xq, &w_xsc, (nb * ne32) / 32).map_err(map_e)?;
+                }
+                qmm_mat(&hp.wk, &w_xn, &w_k, nb, false)?;
+                qmm_mat(&hp.wv, &w_xn, &w_v, nb, false)?;
+                hp.shared.ops.rms_norm_heads(s, &w_k, &hp.k_norm, hd as u32, nb * nkv as u32, c.eps).map_err(map_e)?;
+                hp.shared.ops.rope(s, &w_k, nkv as u32, hd as u32, c.n_rot as u32, pos, c.rope_base, 1, nb).map_err(map_e)?;
+                hp.shared.ops.kv_write(s, &w_k, &w_v, &hp.kv, 0, &hp.pt_buf, pos, kv_dim as u32, nb).map_err(map_e)?;
+                s.synchronize().map_err(map_e)?;
+                done += n;
+            }
+            return Ok(n_all);
+        }
         for i in 0..n_all {
             self.warmup_kv(&hs[i], tokens[i], pos0 + i)?;
         }

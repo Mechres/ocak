@@ -26,6 +26,8 @@ pub enum HipWType {
     IQ3S,
     IQ4NL,
     IQ4XS,
+    BF16,
+    NVFP4,
 }
 
 impl HipWType {
@@ -49,13 +51,15 @@ impl HipWType {
             Self::IQ3S => 15,
             Self::IQ4NL => 16,
             Self::IQ4XS => 17,
+            Self::BF16 => 18,
+            Self::NVFP4 => 19,
         }
     }
 
     pub fn row_bytes(self, k: u32) -> u32 {
         match self {
             Self::F32 => k * 4,
-            Self::F16 => k * 2,
+            Self::F16 | Self::BF16 => k * 2,
             Self::Q4_0 => (k / 32) * 18,
             Self::Q8_0 => (k / 32) * 34,
             Self::Q4K => (k / 256) * 144,
@@ -72,11 +76,12 @@ impl HipWType {
             Self::IQ3S => (k / 256) * 110,
             Self::IQ4NL => (k / 32) * 18,
             Self::IQ4XS => (k / 256) * 136,
+            Self::NVFP4 => (k / 64) * 36,
         }
     }
 
     pub fn uses_q8_act(self) -> bool {
-        !matches!(self, Self::F32 | Self::F16)
+        !matches!(self, Self::F32 | Self::F16 | Self::BF16)
     }
 
     pub fn is_iq(self) -> bool {
@@ -444,6 +449,50 @@ __device__ __forceinline__ void dqi32_q3_k(
     d1_out = d * (float)((i32)(lo1 | (hi1 << 4)) - 32);
 }
 
+__device__ __forceinline__ float bf16_bits_to_f32(u16 h) {
+    return __uint_as_float((u32)h << 16);
+}
+
+__device__ __forceinline__ float ue4m3_to_fp32(u8 x) {
+    if (x == 0u || x == 0x7Fu) return 0.0f;
+    i32 exp = (i32)((x >> 3) & 0xFu);
+    float man = (float)(x & 7u);
+    return (exp == 0) ? ldexpf(man, -10) : ldexpf(1.0f + man * 0.125f, exp - 8);
+}
+
+__device__ __forceinline__ u32 pack4_fp4(u32 nibs) {
+    static const i8 LUT[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    u32 b0 = (u32)(u8)LUT[nibs & 15u];
+    u32 b1 = (u32)(u8)LUT[(nibs >> 8) & 15u];
+    u32 b2 = (u32)(u8)LUT[(nibs >> 16) & 15u];
+    u32 b3 = (u32)(u8)LUT[(nibs >> 24) & 15u];
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__device__ __forceinline__ void dqi32_nvfp4(
+    const u32* __restrict__ w32, u32 rb, u32 blk, u32 q[8], float& d0_out, float& d1_out
+) {
+    u32 b = rb + (blk >> 1) * 36u;
+    u32 bw = b >> 2;
+    u32 half_ = blk & 1u;
+    u32 scales = w32[bw];
+    d0_out = ue4m3_to_fp32((u8)((scales >> (half_ * 16u)) & 0xFFu));
+    d1_out = ue4m3_to_fp32((u8)((scales >> (half_ * 16u + 8u)) & 0xFFu));
+    u32 s0 = half_ * 2u;
+    u32 v0 = w32[bw + 1u + s0 * 2u];
+    u32 v1 = w32[bw + 2u + s0 * 2u];
+    q[0] = pack4_fp4(v0 & 0x0F0F0F0Fu);
+    q[1] = pack4_fp4(v1 & 0x0F0F0F0Fu);
+    q[2] = pack4_fp4((v0 >> 4) & 0x0F0F0F0Fu);
+    q[3] = pack4_fp4((v1 >> 4) & 0x0F0F0F0Fu);
+    u32 v2 = w32[bw + 3u + s0 * 2u];
+    u32 v3 = w32[bw + 4u + s0 * 2u];
+    q[4] = pack4_fp4(v2 & 0x0F0F0F0Fu);
+    q[5] = pack4_fp4(v3 & 0x0F0F0F0Fu);
+    q[6] = pack4_fp4((v2 >> 4) & 0x0F0F0F0Fu);
+    q[7] = pack4_fp4((v3 >> 4) & 0x0F0F0F0Fu);
+}
+
 // ---------------------------------------------------------------------------
 // 4. Decode matvec (batch = 1..8): 32 lanes/row, 4 rows/workgroup
 // ---------------------------------------------------------------------------
@@ -492,6 +541,33 @@ void qmv_f16(
         const u16* wr = w + (u64)row * k;
         for (u32 i = tid; i < k; i += 32u) {
             float wv = f16_bits_to_f32(wr[i]);
+            for (u32 t = 0; t < batch; t++) acc[t] = __fmaf_rn(wv, x[(u64)t * k + i], acc[t]);
+        }
+    }
+    for (u32 t = 0; t < batch; t++) {
+        float v = acc[t];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (tid == 0u && row < m) y[(u64)t * m + row] = v;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void qmv_bf16(
+    const u16* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    u32 k, u32 m, u32 batch
+) {
+    u32 tid = threadIdx.x;
+    u32 row = blockIdx.x * 4u + threadIdx.y;
+    float acc[MAXB];
+    #pragma unroll
+    for (u32 t = 0; t < MAXB; t++) acc[t] = 0.0f;
+    if (row < m) {
+        const u16* wr = w + (u64)row * k;
+        for (u32 i = tid; i < k; i += 32u) {
+            float wv = bf16_bits_to_f32(wr[i]);
             for (u32 t = 0; t < batch; t++) acc[t] = __fmaf_rn(wv, x[(u64)t * k + i], acc[t]);
         }
     }
@@ -1036,6 +1112,45 @@ DEFINE_QMVB_MIN(qmv3_q5_k, dqi32_q5_k, 3u)
 DEFINE_QMVB_S16(qmv3_q6_k, dqi32_q6_k, 3u)
 DEFINE_QMVB_Q2K(qmv3_q2_k, 3u)
 DEFINE_QMVB_S16(qmv3_q3_k, dqi32_q3_k, 3u)
+
+extern "C" __global__ __launch_bounds__(128)
+void qmv_nvfp4(
+    const u32* __restrict__ w32, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
+    float* __restrict__ y, u32 k, u32 m, u32 row_bytes, u32 batch
+) {
+    u32 tid = threadIdx.x;
+    u32 row = blockIdx.x * 4u + threadIdx.y;
+    float acc[MAXB];
+    #pragma unroll
+    for (u32 t = 0; t < MAXB; t++) acc[t] = 0.0f;
+    if (row < m) {
+        u32 rb = row * row_bytes;
+        u32 kblocks = k >> 5;
+        for (u32 blk = tid; blk < kblocks; blk += 32u) {
+            u32 q[8]; float d0, d1;
+            dqi32_nvfp4(w32, rb, blk, q, d0, d1);
+            for (u32 t = 0; t < batch; t++) {
+                u32 xb = t * kblocks + blk;
+                u32x4 xa = xq4[xb * 2u], xc = xq4[xb * 2u + 1u];
+                i32 i0 = sdot4_zero(q[0], xa.x);
+                i0 = sdot4(q[1], xa.y, i0); i0 = sdot4(q[2], xa.z, i0); i0 = sdot4(q[3], xa.w, i0);
+                i32 i1 = sdot4_zero(q[4], xc.x);
+                i1 = sdot4(q[5], xc.y, i1); i1 = sdot4(q[6], xc.z, i1); i1 = sdot4(q[7], xc.w, i1);
+                acc[t] = __fmaf_rn(xsc[xb].x, __fmaf_rn(d0, (float)i0, d1 * (float)i1), acc[t]);
+            }
+        }
+    }
+    for (u32 t = 0; t < batch; t++) {
+        float v = acc[t];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (tid == 0u && row < m) y[(u64)t * m + row] = v;
+    }
+}
+
+DEFINE_QMVB_S16(qmv1_nvfp4, dqi32_nvfp4, 1u)
+DEFINE_QMVB_S16(qmv2_nvfp4, dqi32_nvfp4, 2u)
+DEFINE_QMVB_S16(qmv3_nvfp4, dqi32_nvfp4, 3u)
 
 // ---------------------------------------------------------------------------
 // 5. Prefill tiled int8-dot matmul: BM=64, BN=128, BK=32, TM=4, TN=8, 256 threads
@@ -1652,6 +1767,109 @@ void qmm_q3_k(
     }
 }
 
+__device__ __forceinline__ void dqi8_nvfp4(
+    const u32* __restrict__ w32, u32 rb, u32 k0, u32& q0, u32& q1, float& d
+) {
+    u32 b = rb + (k0 >> 6) * 36u;
+    u32 bw = b >> 2;
+    u32 sub = (k0 >> 4) & 3u;
+    u32 hi = (k0 >> 3) & 1u;
+    u32 scales = w32[bw];
+    d = ue4m3_to_fp32((u8)((scales >> (sub * 8u)) & 0xFFu));
+    u32 v0 = w32[bw + 1u + sub * 2u];
+    u32 v1 = w32[bw + 2u + sub * 2u];
+    u32 sh = hi * 4u;
+    q0 = pack4_fp4((v0 >> sh) & 0x0F0F0F0Fu);
+    q1 = pack4_fp4((v1 >> sh) & 0x0F0F0F0Fu);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void qmm_nvfp4(
+    const u32* __restrict__ w32, const u32* __restrict__ xq, const f32x4* __restrict__ xsc,
+    float* __restrict__ y, u32 k, u32 m, u32 row_bytes, u32 batch, u32 kbchunk, u32 split_stride
+) {
+    __shared__ u32x4 ws[8u * (BM / 4u)];
+    __shared__ u32x4 xs[8u * (BN / 4u)];
+    __shared__ float wsd[2u * BM];
+    __shared__ float xsd[BN];
+    u32 lid = threadIdx.x; u32 row0 = blockIdx.x * BM; u32 tok0 = blockIdx.y * BN;
+    u32 ld_row = lid >> 2; u32 ld_part = lid & 3u;
+    u32 rb = min(row0 + ld_row, m - 1u) * row_bytes;
+    u32 x_col = lid >> 1; u32 x_part = lid & 1u;
+    u32 col = min(tok0 + x_col, batch - 1u);
+    u32 kblocks = k >> 5; u32 xblk0 = col * kblocks;
+    u32 kb_beg = blockIdx.z * kbchunk;
+    u32 kb_end = min(kblocks, kb_beg + kbchunk);
+    if (kb_beg >= kb_end) return;
+    float* ybase = y + (u64)blockIdx.z * split_stride;
+    u32 tx = lid & 15u; u32 ty = lid >> 4;
+    float acc[TN][TM];
+    #pragma unroll
+    for (u32 j = 0; j < TN; j++) for (u32 i = 0; i < TM; i++) acc[j][i] = 0.0f;
+    u32 pq0, pq1; float pd; u32 pxv[4]; float pxs;
+    dqi8_nvfp4(w32, rb, (kb_beg << 5) + ld_part * 8u, pq0, pq1, pd);
+    #pragma unroll
+    for (u32 c = 0; c < 4u; c++) pxv[c] = xq[(xblk0 + kb_beg) * 8u + x_part * 4u + c];
+    pxs = xsc[xblk0 + kb_beg].x;
+    for (u32 kb = kb_beg; kb < kb_end; kb++) {
+        u32 kw = ld_part * 2u;
+        ((u32*)&ws[kw * (BM / 4u) + (ld_row >> 2)])[ld_row & 3u] = pq0;
+        ((u32*)&ws[(kw + 1u) * (BM / 4u) + (ld_row >> 2)])[ld_row & 3u] = pq1;
+        if ((ld_part & 1u) == 0u) wsd[(ld_part >> 1) * BM + ld_row] = pd;
+        #pragma unroll
+        for (u32 c = 0; c < 4u; c++)
+            ((u32*)&xs[(x_part * 4u + c) * (BN / 4u) + (x_col >> 2)])[x_col & 3u] = pxv[c];
+        if (x_part == 0u) xsd[x_col] = pxs;
+        lds_barrier();
+        if (kb + 1u < kb_end) {
+            dqi8_nvfp4(w32, rb, ((kb + 1u) << 5) + ld_part * 8u, pq0, pq1, pd);
+            #pragma unroll
+            for (u32 c = 0; c < 4u; c++) pxv[c] = xq[(xblk0 + kb + 1u) * 8u + x_part * 4u + c];
+            pxs = xsc[xblk0 + kb + 1u].x;
+        }
+        const u32x4* wp = &ws[tx]; const u32x4* xp = &xs[ty * 2u];
+        #pragma unroll
+        for (u32 half_ = 0; half_ < 2u; half_++) {
+            i32 ia[TN][TM];
+            #pragma unroll
+            for (u32 k2 = 0; k2 < 4u; k2++) {
+                u32 kk = half_ * 4u + k2;
+                u32x4 wv = wp[kk * (BM / 4u)];
+                u32x4 xv0 = xp[kk * (BN / 4u)], xv1 = xp[kk * (BN / 4u) + 1u];
+                u32 xv[8] = { xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w };
+                #pragma unroll
+                for (u32 j = 0; j < TN; j++) {
+                    if (k2 == 0u) {
+                        ia[j][0] = sdot4_zero(wv.x, xv[j]); ia[j][1] = sdot4_zero(wv.y, xv[j]);
+                        ia[j][2] = sdot4_zero(wv.z, xv[j]); ia[j][3] = sdot4_zero(wv.w, xv[j]);
+                    } else {
+                        ia[j][0] = sdot4(wv.x, xv[j], ia[j][0]); ia[j][1] = sdot4(wv.y, xv[j], ia[j][1]);
+                        ia[j][2] = sdot4(wv.z, xv[j], ia[j][2]); ia[j][3] = sdot4(wv.w, xv[j], ia[j][3]);
+                    }
+                }
+            }
+            float wd[4];
+            #pragma unroll
+            for (u32 i = 0; i < 4u; i++) wd[i] = wsd[half_ * BM + tx * 4u + i];
+            #pragma unroll
+            for (u32 j = 0; j < TN; j++) {
+                float dx = xsd[ty * TN + j];
+                #pragma unroll
+                for (u32 i = 0; i < 4u; i++) acc[j][i] = __fmaf_rn(wd[i] * dx, (float)ia[j][i], acc[j][i]);
+            }
+        }
+        lds_barrier();
+    }
+    #pragma unroll
+    for (u32 j = 0; j < TN; j++) {
+        u32 c = tok0 + ty * TN + j;
+        if (c < batch) for (u32 i = 0; i < TM; i++) {
+            u32 r = row0 + tx * 4u + i;
+            if (r < m) ybase[(u64)c * m + r] = acc[j][i];
+        }
+    }
+}
+
 // Opt-in GROUP256 Q4_K prefill (64x128, TM=4, TN=8): rescales acc once per 256 elements.
 extern "C" __global__ __launch_bounds__(256, 2)
 void qmm_q4_k_g256(
@@ -1830,6 +2048,42 @@ void qmm_f16(
         }
     }
 }
+
+extern "C" __global__ __launch_bounds__(256)
+void qmm_bf16(
+    const u16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+    u32 k, u32 m, u32 batch
+) {
+    __shared__ float ws[16][32];
+    __shared__ float xs[16][32];
+    u32 tx = threadIdx.x; u32 ty = threadIdx.y;
+    u32 row0 = blockIdx.x * 32u; u32 tok0 = blockIdx.y * 32u;
+    float acc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+    for (u32 k0 = 0; k0 < k; k0 += 16u) {
+        for (u32 p = 0; p < 2u; p++) {
+            u32 r = row0 + ty * 2u + p;
+            ws[tx][ty * 2u + p] = (r < m && k0 + tx < k) ? bf16_bits_to_f32(w[(u64)r * k + k0 + tx]) : 0.0f;
+            u32 c = tok0 + ty * 2u + p;
+            xs[tx][ty * 2u + p] = (c < batch && k0 + tx < k) ? x[(u64)c * k + k0 + tx] : 0.0f;
+        }
+        lds_barrier();
+        #pragma unroll
+        for (u32 kk = 0; kk < 16u; kk++) {
+            float w0 = ws[kk][tx * 2u], w1 = ws[kk][tx * 2u + 1u];
+            float x0 = xs[kk][ty * 2u], x1 = xs[kk][ty * 2u + 1u];
+            acc[0][0] = __fmaf_rn(w0, x0, acc[0][0]); acc[0][1] = __fmaf_rn(w1, x0, acc[0][1]);
+            acc[1][0] = __fmaf_rn(w0, x1, acc[1][0]); acc[1][1] = __fmaf_rn(w1, x1, acc[1][1]);
+        }
+        lds_barrier();
+    }
+    for (u32 j = 0; j < 2u; j++) {
+        u32 c = tok0 + ty * 2u + j;
+        if (c < batch) for (u32 i = 0; i < 2u; i++) {
+            u32 r = row0 + tx * 2u + i;
+            if (r < m) y[(u64)c * m + r] = acc[j][i];
+        }
+    }
+}
 "#;
 
 /// Compiled matvec/matmul/quant/norm kernel bundle for `HipContext`.
@@ -1840,6 +2094,7 @@ pub struct HipKernels {
     quant_q8_g256: HipFunction,
     qmv_f32: HipFunction,
     qmv_f16: HipFunction,
+    qmv_bf16: HipFunction,
     qmv_q4_0: HipFunction,
     qmv_q8_0: HipFunction,
     qmv_q4_k: HipFunction,
@@ -1847,6 +2102,7 @@ pub struct HipKernels {
     qmv_q6_k: HipFunction,
     qmv_q2_k: HipFunction,
     qmv_q3_k: HipFunction,
+    qmv_nvfp4: HipFunction,
     qmv1_q4_0: HipFunction,
     qmv1_q8_0: HipFunction,
     qmv1_q4_k: HipFunction,
@@ -1854,6 +2110,7 @@ pub struct HipKernels {
     qmv1_q6_k: HipFunction,
     qmv1_q2_k: HipFunction,
     qmv1_q3_k: HipFunction,
+    qmv1_nvfp4: HipFunction,
     qmv2_q4_0: HipFunction,
     qmv2_q8_0: HipFunction,
     qmv2_q4_k: HipFunction,
@@ -1861,6 +2118,7 @@ pub struct HipKernels {
     qmv2_q6_k: HipFunction,
     qmv2_q2_k: HipFunction,
     qmv2_q3_k: HipFunction,
+    qmv2_nvfp4: HipFunction,
     qmv3_q4_0: HipFunction,
     qmv3_q8_0: HipFunction,
     qmv3_q4_k: HipFunction,
@@ -1868,8 +2126,10 @@ pub struct HipKernels {
     qmv3_q6_k: HipFunction,
     qmv3_q2_k: HipFunction,
     qmv3_q3_k: HipFunction,
+    qmv3_nvfp4: HipFunction,
     qmm_f32: HipFunction,
     qmm_f16: HipFunction,
+    qmm_bf16: HipFunction,
     qmm_q4_0: HipFunction,
     qmm_q8_0: HipFunction,
     qmm_q4_k: HipFunction,
@@ -1877,6 +2137,7 @@ pub struct HipKernels {
     qmm_q6_k: HipFunction,
     qmm_q2_k: HipFunction,
     qmm_q3_k: HipFunction,
+    qmm_nvfp4: HipFunction,
     qmm_q4_k_g256: HipFunction,
     sum_splits_f32: HipFunction,
 }
@@ -1890,6 +2151,7 @@ impl HipKernels {
             quant_q8_g256: module.function("quant_q8_g256")?,
             qmv_f32: module.function("qmv_f32")?,
             qmv_f16: module.function("qmv_f16")?,
+            qmv_bf16: module.function("qmv_bf16")?,
             qmv_q4_0: module.function("qmv_q4_0")?,
             qmv_q8_0: module.function("qmv_q8_0")?,
             qmv_q4_k: module.function("qmv_q4_k")?,
@@ -1897,6 +2159,7 @@ impl HipKernels {
             qmv_q6_k: module.function("qmv_q6_k")?,
             qmv_q2_k: module.function("qmv_q2_k")?,
             qmv_q3_k: module.function("qmv_q3_k")?,
+            qmv_nvfp4: module.function("qmv_nvfp4")?,
             qmv1_q4_0: module.function("qmv1_q4_0")?,
             qmv1_q8_0: module.function("qmv1_q8_0")?,
             qmv1_q4_k: module.function("qmv1_q4_k")?,
@@ -1904,6 +2167,7 @@ impl HipKernels {
             qmv1_q6_k: module.function("qmv1_q6_k")?,
             qmv1_q2_k: module.function("qmv1_q2_k")?,
             qmv1_q3_k: module.function("qmv1_q3_k")?,
+            qmv1_nvfp4: module.function("qmv1_nvfp4")?,
             qmv2_q4_0: module.function("qmv2_q4_0")?,
             qmv2_q8_0: module.function("qmv2_q8_0")?,
             qmv2_q4_k: module.function("qmv2_q4_k")?,
@@ -1911,6 +2175,7 @@ impl HipKernels {
             qmv2_q6_k: module.function("qmv2_q6_k")?,
             qmv2_q2_k: module.function("qmv2_q2_k")?,
             qmv2_q3_k: module.function("qmv2_q3_k")?,
+            qmv2_nvfp4: module.function("qmv2_nvfp4")?,
             qmv3_q4_0: module.function("qmv3_q4_0")?,
             qmv3_q8_0: module.function("qmv3_q8_0")?,
             qmv3_q4_k: module.function("qmv3_q4_k")?,
@@ -1918,8 +2183,10 @@ impl HipKernels {
             qmv3_q6_k: module.function("qmv3_q6_k")?,
             qmv3_q2_k: module.function("qmv3_q2_k")?,
             qmv3_q3_k: module.function("qmv3_q3_k")?,
+            qmv3_nvfp4: module.function("qmv3_nvfp4")?,
             qmm_f32: module.function("qmm_f32")?,
             qmm_f16: module.function("qmm_f16")?,
+            qmm_bf16: module.function("qmm_bf16")?,
             qmm_q4_0: module.function("qmm_q4_0")?,
             qmm_q8_0: module.function("qmm_q8_0")?,
             qmm_q4_k: module.function("qmm_q4_k")?,
@@ -1927,6 +2194,7 @@ impl HipKernels {
             qmm_q6_k: module.function("qmm_q6_k")?,
             qmm_q2_k: module.function("qmm_q2_k")?,
             qmm_q3_k: module.function("qmm_q3_k")?,
+            qmm_nvfp4: module.function("qmm_nvfp4")?,
             qmm_q4_k_g256: module.function("qmm_q4_k_g256")?,
             sum_splits_f32: module.function("sum_splits_f32")?,
             _module: module,
@@ -2035,6 +2303,7 @@ impl HipKernels {
             return match (batch, ty) {
                 (_, HipWType::F32) => self.launch_qmv_float(&self.qmv_f32, stream, w, x_f32, y, k, m, batch),
                 (_, HipWType::F16) => self.launch_qmv_float(&self.qmv_f16, stream, w, x_f32, y, k, m, batch),
+                (_, HipWType::BF16) => self.launch_qmv_float(&self.qmv_bf16, stream, w, x_f32, y, k, m, batch),
                 (1, HipWType::Q4_0) => self.launch_qmv1(&self.qmv1_q4_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (1, HipWType::Q8_0) => self.launch_qmv1(&self.qmv1_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (1, HipWType::Q4K) => self.launch_qmv1(&self.qmv1_q4_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
@@ -2042,6 +2311,7 @@ impl HipKernels {
                 (1, HipWType::Q6K) => self.launch_qmv1(&self.qmv1_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (1, HipWType::Q2K) => self.launch_qmv1(&self.qmv1_q2_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (1, HipWType::Q3K) => self.launch_qmv1(&self.qmv1_q3_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (1, HipWType::NVFP4) => self.launch_qmv1(&self.qmv1_nvfp4, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q4_0) => self.launch_qmv1(&self.qmv2_q4_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q8_0) => self.launch_qmv1(&self.qmv2_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q4K) => self.launch_qmv1(&self.qmv2_q4_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
@@ -2049,6 +2319,7 @@ impl HipKernels {
                 (2, HipWType::Q6K) => self.launch_qmv1(&self.qmv2_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q2K) => self.launch_qmv1(&self.qmv2_q2_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q3K) => self.launch_qmv1(&self.qmv2_q3_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (2, HipWType::NVFP4) => self.launch_qmv1(&self.qmv2_nvfp4, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q4_0) => self.launch_qmv1(&self.qmv3_q4_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q8_0) => self.launch_qmv1(&self.qmv3_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q4K) => self.launch_qmv1(&self.qmv3_q4_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
@@ -2056,12 +2327,14 @@ impl HipKernels {
                 (3, HipWType::Q6K) => self.launch_qmv1(&self.qmv3_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q2K) => self.launch_qmv1(&self.qmv3_q2_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q3K) => self.launch_qmv1(&self.qmv3_q3_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (3, HipWType::NVFP4) => self.launch_qmv1(&self.qmv3_nvfp4, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 _ => Err(HipError::InvalidArg(format!("use HipIqKernels for {ty:?}"))),
             };
         }
         match ty {
             HipWType::F32 => self.launch_qmv_float(&self.qmv_f32, stream, w, x_f32, y, k, m, batch),
             HipWType::F16 => self.launch_qmv_float(&self.qmv_f16, stream, w, x_f32, y, k, m, batch),
+            HipWType::BF16 => self.launch_qmv_float(&self.qmv_bf16, stream, w, x_f32, y, k, m, batch),
             HipWType::Q4_0 => self.launch_qmv(&self.qmv_q4_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
             HipWType::Q8_0 => self.launch_qmv(&self.qmv_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
             HipWType::Q4K => self.launch_qmv(&self.qmv_q4_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
@@ -2069,6 +2342,7 @@ impl HipKernels {
             HipWType::Q6K => self.launch_qmv(&self.qmv_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
             HipWType::Q2K => self.launch_qmv(&self.qmv_q2_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
             HipWType::Q3K => self.launch_qmv(&self.qmv_q3_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
+            HipWType::NVFP4 => self.launch_qmv(&self.qmv_nvfp4, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
             _ => Err(HipError::InvalidArg(format!("use HipIqKernels for {ty:?}"))),
         }
     }
@@ -2111,6 +2385,7 @@ impl HipKernels {
         let func = match ty {
             HipWType::F32 => return self.launch_qmm_float(&self.qmm_f32, stream, w, x_f32, y, k, m, batch),
             HipWType::F16 => return self.launch_qmm_float(&self.qmm_f16, stream, w, x_f32, y, k, m, batch),
+            HipWType::BF16 => return self.launch_qmm_float(&self.qmm_bf16, stream, w, x_f32, y, k, m, batch),
             HipWType::Q4_0 => &self.qmm_q4_0,
             HipWType::Q8_0 => &self.qmm_q8_0,
             HipWType::Q4K => &self.qmm_q4_k,
@@ -2118,6 +2393,7 @@ impl HipKernels {
             HipWType::Q6K => &self.qmm_q6_k,
             HipWType::Q2K => &self.qmm_q2_k,
             HipWType::Q3K => &self.qmm_q3_k,
+            HipWType::NVFP4 => &self.qmm_nvfp4,
             _ => return Err(HipError::InvalidArg(format!("use HipIqKernels for {ty:?}"))),
         };
         let gx = m.div_ceil(64);

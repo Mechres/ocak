@@ -204,7 +204,7 @@ __device__ __forceinline__ float dequant_elem(
         u8 q = row[b + 2u + (l & 15u)];
         u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
         return d * (float)(i32)tbl[1920u + nib];
-    } else {
+    } else if (wtype == 17u) {
         // IQ4_XS: 136 bytes / 256 elems
         u32 b = (col >> 8) * 136u;
         u32 ib = (col >> 5) & 7u;
@@ -216,6 +216,26 @@ __device__ __forceinline__ float dequant_elem(
         u8 q = row[b + 8u + ib * 16u + (l & 15u)];
         u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
         return d * (float)(i32)tbl[1920u + nib];
+    } else if (wtype == 18u) {
+        // BF16: 2 bytes / elem
+        u32 h = (u32)row[col * 2u] | ((u32)row[col * 2u + 1u] << 8);
+        return __uint_as_float(h << 16);
+    } else {
+        // NVFP4: 36 bytes / 64 elems (4 ue4m3 scales + 32 bytes packed nibbles)
+        static const i8 FP4_LUT[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        u32 b = (col >> 6) * 36u;
+        u32 sub = (col >> 4) & 3u;
+        u32 l = col & 15u;
+        u8 sx = row[b + sub];
+        float d = 0.0f;
+        if (sx != 0u && sx != 0x7Fu) {
+            i32 e = (i32)((sx >> 3) & 0xFu);
+            float m = (float)(sx & 7u);
+            d = (e == 0) ? ldexpf(m, -10) : ldexpf(1.0f + m * 0.125f, e - 8);
+        }
+        u8 qv = row[b + 4u + sub * 8u + (l & 7u)];
+        u32 nib = (l < 8u) ? (qv & 0xFu) : (qv >> 4);
+        return d * (float)FP4_LUT[nib];
     }
 }
 

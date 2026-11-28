@@ -161,6 +161,8 @@ pub(crate) fn hip_wtype(ty: GgmlType) -> Result<HipWType, EngineError> {
     match ty {
         GgmlType::F32 => Ok(HipWType::F32),
         GgmlType::F16 => Ok(HipWType::F16),
+        GgmlType::BF16 => Ok(HipWType::BF16),
+        GgmlType::NVFP4 => Ok(HipWType::NVFP4),
         GgmlType::Q4_0 => Ok(HipWType::Q4_0),
         GgmlType::Q8_0 => Ok(HipWType::Q8_0),
         GgmlType::Q4K => Ok(HipWType::Q4K),

@@ -89,6 +89,20 @@ mod tests {
                     c.copy_from_slice(&f16::from_f32(rng.f() * 0.5).to_le_bytes());
                 }
             }
+            GgmlType::BF16 => {
+                for c in v.chunks_exact_mut(2) {
+                    let bits = (rng.f() * 0.5).to_bits();
+                    c.copy_from_slice(&((bits >> 16) as u16).to_le_bytes());
+                }
+            }
+            GgmlType::NVFP4 => {
+                for blk in v.chunks_exact_mut(bb) {
+                    for s in 0..4 {
+                        // Valid ue4m3 scale in [0x10..0x4F] (small positive exponents, no NaN/zero)
+                        blk[s] = 0x18 + (rng.next() % 0x28) as u8;
+                    }
+                }
+            }
             GgmlType::Q4_0 | GgmlType::Q8_0 => {
                 for blk in v.chunks_exact_mut(bb) {
                     blk[0..2].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
@@ -226,6 +240,8 @@ mod tests {
         for (ty, hty) in [
             (GgmlType::F32, HipWType::F32),
             (GgmlType::F16, HipWType::F16),
+            (GgmlType::BF16, HipWType::BF16),
+            (GgmlType::NVFP4, HipWType::NVFP4),
             (GgmlType::Q4_0, HipWType::Q4_0),
             (GgmlType::Q8_0, HipWType::Q8_0),
             (GgmlType::Q4K, HipWType::Q4K),
