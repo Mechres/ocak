@@ -77,6 +77,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         thinking: think_budget.map(|m| ThinkingCfg { max_tokens: m }),
     };
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
+    // Opaque `signature` for thinking blocks: clients echo it back unchanged; ocak never needs
+    // to verify it (prior-turn thinking is dropped from the prompt).
+    let signature = format!("ocak-{}", Uuid::new_v4().simple());
     let model_id = entry.id.clone();
 
     if req.stream {
@@ -111,28 +114,29 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 if !r_delta.is_empty() {
                     if cur_block_kind != Some("thinking") {
                         if cur_block_kind.is_some() {
-                            if tx.send(Ok(Event::default().event("content_block_stop").data(json!({ "type": "content_block_stop", "index": cur_block_idx }).to_string()))).await.is_err() { return; }
+                            if tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await.is_err() { return; }
                             cur_block_idx += 1;
                         }
-                        let blk = json!({ "type": "content_block_start", "index": cur_block_idx, "content_block": { "type": "thinking", "thinking": "" } });
-                        if tx.send(Ok(Event::default().event("content_block_start").data(blk.to_string()))).await.is_err() { return; }
+                        let blk = sse_block_start(cur_block_idx, "thinking");
+                        if tx.send(Ok(Event::default().event("content_block_start").data(blk))).await.is_err() { return; }
                         cur_block_kind = Some("thinking");
                     }
-                    let d = json!({ "type": "content_block_delta", "index": cur_block_idx, "delta": { "type": "thinking_delta", "thinking": r_delta } });
-                    if tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string()))).await.is_err() { return; }
+                    let d = sse_block_delta(cur_block_idx, true, &r_delta);
+                    if tx.send(Ok(Event::default().event("content_block_delta").data(d))).await.is_err() { return; }
                 }
                 if !c_delta.is_empty() {
                     if cur_block_kind != Some("text") {
                         if cur_block_kind.is_some() {
-                            if tx.send(Ok(Event::default().event("content_block_stop").data(json!({ "type": "content_block_stop", "index": cur_block_idx }).to_string()))).await.is_err() { return; }
+                            if cur_block_kind == Some("thinking") && tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(cur_block_idx, &signature)))).await.is_err() { return; }
+                            if tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await.is_err() { return; }
                             cur_block_idx += 1;
                         }
-                        let blk = json!({ "type": "content_block_start", "index": cur_block_idx, "content_block": { "type": "text", "text": "" } });
-                        if tx.send(Ok(Event::default().event("content_block_start").data(blk.to_string()))).await.is_err() { return; }
+                        let blk = sse_block_start(cur_block_idx, "text");
+                        if tx.send(Ok(Event::default().event("content_block_start").data(blk))).await.is_err() { return; }
                         cur_block_kind = Some("text");
                     }
-                    let d = json!({ "type": "content_block_delta", "index": cur_block_idx, "delta": { "type": "text_delta", "text": c_delta } });
-                    if tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string()))).await.is_err() { return; }
+                    let d = sse_block_delta(cur_block_idx, false, &c_delta);
+                    if tx.send(Ok(Event::default().event("content_block_delta").data(d))).await.is_err() { return; }
                 }
             }
             match done_rx.await {
@@ -146,22 +150,23 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                         let (clean, calls) = tools::parse_tool_calls(&answer, "toolu_");
                         let mut idx = 0usize;
                         if let Some(r_txt) = r_opt {
-                            let blk = json!({ "type": "content_block_start", "index": idx, "content_block": { "type": "thinking", "thinking": "" } });
-                            let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk.to_string()))).await;
-                            let d = json!({ "type": "content_block_delta", "index": idx, "delta": { "type": "thinking_delta", "thinking": r_txt } });
-                            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string()))).await;
-                            let _ = tx.send(Ok(Event::default().event("content_block_stop").data(json!({ "type": "content_block_stop", "index": idx }).to_string()))).await;
+                            let blk = sse_block_start(idx, "thinking");
+                            let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk))).await;
+                            let d = sse_block_delta(idx, true, &r_txt);
+                            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
+                            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(idx, &signature)))).await;
+                            let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(idx)))).await;
                             idx += 1;
                         }
                         if !clean.is_empty() || calls.is_empty() {
-                            let blk = json!({ "type": "content_block_start", "index": idx, "content_block": { "type": "text", "text": "" } });
-                            let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk.to_string()))).await;
+                            let blk = sse_block_start(idx, "text");
+                            let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk))).await;
                             let txt = if calls.is_empty() { &answer } else { &clean };
                             if !txt.is_empty() {
-                                let d = json!({ "type": "content_block_delta", "index": idx, "delta": { "type": "text_delta", "text": txt } });
-                                let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string()))).await;
+                                let d = sse_block_delta(idx, false, txt);
+                                let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
                             }
-                            let _ = tx.send(Ok(Event::default().event("content_block_stop").data(json!({ "type": "content_block_stop", "index": idx }).to_string()))).await;
+                            let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(idx)))).await;
                             idx += 1;
                         }
                         if !calls.is_empty() {
@@ -179,7 +184,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                                     "delta": { "type": "input_json_delta", "partial_json": tc.arguments.to_string() }
                                 });
                                 let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string()))).await;
-                                let _ = tx.send(Ok(Event::default().event("content_block_stop").data(json!({ "type": "content_block_stop", "index": idx }).to_string()))).await;
+                                let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(idx)))).await;
                                 idx += 1;
                             }
                         }
@@ -188,31 +193,33 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                         if !r_tail.is_empty() {
                             if cur_block_kind != Some("thinking") {
                                 if cur_block_kind.is_some() {
-                                    let _ = tx.send(Ok(Event::default().event("content_block_stop").data(json!({ "type": "content_block_stop", "index": cur_block_idx }).to_string()))).await;
+                                    let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
                                     cur_block_idx += 1;
                                 }
-                                let blk = json!({ "type": "content_block_start", "index": cur_block_idx, "content_block": { "type": "thinking", "thinking": "" } });
-                                let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk.to_string()))).await;
+                                let blk = sse_block_start(cur_block_idx, "thinking");
+                                let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk))).await;
                                 cur_block_kind = Some("thinking");
                             }
-                            let d = json!({ "type": "content_block_delta", "index": cur_block_idx, "delta": { "type": "thinking_delta", "thinking": r_tail } });
-                            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string()))).await;
+                            let d = sse_block_delta(cur_block_idx, true, &r_tail);
+                            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
                         }
                         if !c_tail.is_empty() {
                             if cur_block_kind != Some("text") {
                                 if cur_block_kind.is_some() {
-                                    let _ = tx.send(Ok(Event::default().event("content_block_stop").data(json!({ "type": "content_block_stop", "index": cur_block_idx }).to_string()))).await;
+                                    if cur_block_kind == Some("thinking") { let _ = tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(cur_block_idx, &signature)))).await; }
+                                    let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
                                     cur_block_idx += 1;
                                 }
-                                let blk = json!({ "type": "content_block_start", "index": cur_block_idx, "content_block": { "type": "text", "text": "" } });
-                                let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk.to_string()))).await;
+                                let blk = sse_block_start(cur_block_idx, "text");
+                                let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk))).await;
                                 cur_block_kind = Some("text");
                             }
-                            let d = json!({ "type": "content_block_delta", "index": cur_block_idx, "delta": { "type": "text_delta", "text": c_tail } });
-                            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string()))).await;
+                            let d = sse_block_delta(cur_block_idx, false, &c_tail);
+                            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
                         }
                         if cur_block_kind.is_some() {
-                            let _ = tx.send(Ok(Event::default().event("content_block_stop").data(json!({ "type": "content_block_stop", "index": cur_block_idx }).to_string()))).await;
+                            if cur_block_kind == Some("thinking") { let _ = tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(cur_block_idx, &signature)))).await; }
+                            let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
                         }
                     }
                     let md = json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": { "output_tokens": gr.timings.predicted_n } });
@@ -251,7 +258,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
             let (r_opt, answer) = reasoning::split_reasoning(&gr.text, started_in_think);
             let mut blocks = Vec::new();
             if let Some(r_txt) = r_opt {
-                blocks.push(json!({ "type": "thinking", "thinking": r_txt }));
+                blocks.push(json!({ "type": "thinking", "thinking": r_txt, "signature": signature }));
             }
             let stop_reason = if has_tools {
                 let (clean, calls) = tools::parse_tool_calls(&answer, "toolu_");
@@ -322,4 +329,47 @@ pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json
     .flatten()
     .unwrap_or(fallback);
     Json(json!({ "input_tokens": n })).into_response()
+}
+
+// Per-token SSE events are built from typed structs instead of `json!` Value trees
+// (one allocation for the output string, no intermediate map).
+#[derive(serde::Serialize)]
+struct BlockDelta<'a> {
+    #[serde(rename = "type")]
+    ty: &'static str,
+    index: usize,
+    delta: DeltaBody<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct DeltaBody<'a> {
+    #[serde(rename = "type")]
+    ty: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<&'a str>,
+}
+
+fn sse_block_delta(index: usize, thinking: bool, s: &str) -> String {
+    let delta = if thinking {
+        DeltaBody { ty: "thinking_delta", thinking: Some(s), text: None }
+    } else {
+        DeltaBody { ty: "text_delta", thinking: None, text: Some(s) }
+    };
+    serde_json::to_string(&BlockDelta { ty: "content_block_delta", index, delta }).unwrap_or_default()
+}
+
+/// `kind` is "thinking" or "text"; the block starts with that field empty.
+fn sse_block_start(index: usize, kind: &'static str) -> String {
+    format!(r#"{{"type":"content_block_start","index":{index},"content_block":{{"type":"{kind}","{kind}":""}}}}"#)
+}
+
+/// `signature_delta` sent just before a thinking block's `content_block_stop`.
+fn sse_signature(index: usize, signature: &str) -> String {
+    format!(r#"{{"type":"content_block_delta","index":{index},"delta":{{"type":"signature_delta","signature":"{signature}"}}}}"#)
+}
+
+fn sse_block_stop(index: usize) -> String {
+    format!(r#"{{"type":"content_block_stop","index":{index}}}"#)
 }

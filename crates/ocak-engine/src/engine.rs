@@ -269,7 +269,8 @@ impl NativeEngine {
     }
 
     /// Computes an L2-normalized mean-pooled embedding vector for `text`.
-    pub fn embed_text(&mut self, text: &str) -> Result<Vec<f32>, EngineError> {
+    /// Mean-pooled, L2-normalized hidden state of `text`, plus the number of tokens it ran.
+    pub fn embed_text(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
         let mut tokens = self.tokenizer.encode(text, true, false);
         if tokens.is_empty() {
             if let Some(b) = self.tokenizer.bos() { tokens.push(b); } else { tokens.push(0); }
@@ -294,7 +295,7 @@ impl NativeEngine {
         for s in &mut sum { *s /= n; }
         let norm = sum.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
         for s in &mut sum { *s /= norm; }
-        Ok(sum)
+        Ok((sum, tokens.len()))
     }
 
     /// Generates completion tokens with Radix KV prefix reuse and calls `on_chunk` for each decoded UTF-8 piece.

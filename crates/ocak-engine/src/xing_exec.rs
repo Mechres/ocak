@@ -11,12 +11,13 @@ use ocak_vk::{Buffer, VkContext, WType};
 use rayon::prelude::*;
 use std::sync::Arc;
 
+#[cfg(feature = "vulkan")]
 const XING_PREFILL_BATCH: usize = 1024;
 /// Layers per queue submit in batched prefill (keeps each submit far below the amdgpu TDR).
 #[cfg(feature = "vulkan")]
 const XING_LAYERS_PER_SUBMIT: usize = 8;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct XingConfig {
     pub n_layer: usize,
     pub n_embd: usize,
@@ -44,6 +45,37 @@ pub struct XingConfig {
     pub yarn_log_mul: f32,
     pub n_vocab: usize,
     pub n_ctx_train: usize,
+}
+
+/// YaRN RoPE constants derived from the config (computed once per forward, shared by the CPU and
+/// GPU paths so all of them use bit-identical values).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct YarnConsts {
+    pub low: f32,
+    pub high: f32,
+    /// cos/sin scale applied inside RoPE.
+    pub rope_mscale: f32,
+    /// Attention softmax scale (YaRN mscale^2 / sqrt(key_dim)).
+    pub kq_scale: f32,
+}
+
+impl XingConfig {
+    pub(crate) fn yarn(&self) -> YarnConsts {
+        let n_rot = self.n_rot;
+        let yarn = self.rope_factor > 1.0;
+        // yarn_log_mul is already the true multiplier (see the config load).
+        let mscale = if yarn { 1.0 + 0.1 * self.yarn_log_mul * self.rope_factor.ln() } else { 1.0 };
+        let kq_scale = mscale * mscale / (self.key_dim as f32).sqrt();
+        let corr_dim = |n_r: f32| -> f32 {
+            (n_rot as f32 * (self.rope_orig_ctx as f32 / (n_r * 2.0 * std::f32::consts::PI)).ln())
+                / (2.0 * self.rope_base.ln())
+        };
+        let low = corr_dim(self.yarn_beta_fast).floor().max(0.0);
+        let high = corr_dim(self.yarn_beta_slow).ceil().min((n_rot - 1) as f32);
+        let attn_factor = if yarn { 1.0 / (1.0 + 0.1 * self.rope_factor.ln()) } else { 1.0 };
+        let rope_mscale = if yarn { (1.0 + 0.1 * self.rope_factor.ln()) * attn_factor } else { 1.0 };
+        YarnConsts { low, high, rope_mscale, kq_scale }
+    }
 }
 
 impl XingConfig {
@@ -311,6 +343,8 @@ impl XingExec {
         let cfg = XingConfig::from_gguf(&g)?;
         #[cfg(feature = "vulkan")]
         let vk = if use_vulkan { VkContext::new().ok() } else { None };
+        #[cfg(not(feature = "vulkan"))]
+        let _ = (use_vulkan, n_cpu_moe);
 
         // Count MoE layers so we place the first (total_moe - n_cpu_moe) MoE layers on GPU VRAM
         // and keep the last `n_cpu_moe` MoE layers zero-copy mmap'd in system RAM for Ryzen AVX2.
@@ -320,9 +354,12 @@ impl XingExec {
                 moe_indices.push(i);
             }
         }
+        #[cfg(feature = "vulkan")]
         let gpu_moe_target = moe_indices.len().saturating_sub(n_cpu_moe);
+        #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
         let mut gpu_moe_placed = 0usize;
         let mut cpu_moe_placed = 0usize;
+        #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
         let mut moe_in_gtt = 0usize;
         // Reserve the expert staging buffers up front, while VRAM is still free, if the model is
         // unlikely to fit entirely (weights + ~1.5 GiB for KV cache and activations).
@@ -399,6 +436,7 @@ impl XingExec {
                 let gate_shexp = req(&g, &p("ffn_gate_shexp.weight"))?;
                 let up_shexp = req(&g, &p("ffn_up_shexp.weight"))?;
                 let down_shexp = req(&g, &p("ffn_down_shexp.weight"))?;
+                #[cfg(feature = "vulkan")]
                 let place_on_gpu = gpu_moe_placed < gpu_moe_target;
                 #[cfg(feature = "vulkan")]
                 let (vk_gate_exps, vk_up_exps, vk_down_exps, vk_gate_sh, vk_up_sh, vk_down_sh) = match &vk {
@@ -737,14 +775,7 @@ impl XingExec {
         let n_rot = self.cfg.n_rot;
         let factor = self.cfg.rope_factor;
         let yarn = factor > 1.0;
-        let attn_factor = if yarn { 1.0 / (1.0 + 0.1 * factor.ln()) } else { 1.0 };
-        let corr_dim = |n_r: f32| -> f32 {
-            (n_rot as f32 * (self.cfg.rope_orig_ctx as f32 / (n_r * 2.0 * std::f32::consts::PI)).ln())
-                / (2.0 * self.cfg.rope_base.ln())
-        };
-        let low = corr_dim(self.cfg.yarn_beta_fast).floor().max(0.0);
-        let high = corr_dim(self.cfg.yarn_beta_slow).ceil().min((n_rot - 1) as f32);
-        let mscale = if yarn { (1.0 + 0.1 * factor.ln()) * attn_factor } else { 1.0 };
+        let YarnConsts { low, high, rope_mscale: mscale, .. } = self.cfg.yarn();
 
         for i in 0..n_rot / 2 {
             let freq_base_inv = self.cfg.rope_base.powf(-2.0 * i as f32 / n_rot as f32);
@@ -846,15 +877,13 @@ fn qmmt_ok(ty: ocak_vk::WType) -> bool {
 #[cfg(feature = "vulkan")]
 impl XingExec {
     fn forward_batch_gpu_chunk(&mut self, chunk: &[u32], pos0: usize, out: Out) -> Result<(), EngineError> {
-        let c = self.cfg.clone();
+        let c = self.cfg;
         let (ne, nh, latent, n_rot, nope, vdim) = (c.n_embd, c.n_head, c.kv_rank, c.n_rot, c.key_dim - c.n_rot, c.value_dim);
         let hd = latent + n_rot;
         let bs = chunk.len();
         let batch = bs as u32;
-        let yarn = c.rope_factor > 1.0;
-        // Same as `forward`: yarn_log_mul is already the true multiplier (see the config load).
-        let mscale = if yarn { 1.0 + 0.1 * c.yarn_log_mul * c.rope_factor.ln() } else { 1.0 };
-        let kq_scale = mscale * mscale / (c.key_dim as f32).sqrt();
+        let yc = c.yarn();
+        let kq_scale = yc.kq_scale;
 
         let rb = self.embd.row_bytes();
         let emb_raw = self.g.tensor_data(&self.embd);
@@ -876,14 +905,7 @@ impl XingExec {
         };
 
         c_vk.upload(&gp.streams_a, 0, bytemuck::cast_slice(&streams)).map_err(|e| EngineError::Backend(e.to_string()))?;
-        let corr_dim = |n_r: f32| -> f32 {
-            (n_rot as f32 * (c.rope_orig_ctx as f32 / (n_r * 2.0 * std::f32::consts::PI)).ln())
-                / (2.0 * c.rope_base.ln())
-        };
-        let low = corr_dim(c.yarn_beta_fast).floor().max(0.0);
-        let high = corr_dim(c.yarn_beta_slow).ceil().min((n_rot - 1) as f32);
-        let attn_factor = if yarn { 1.0 / (1.0 + 0.1 * c.rope_factor.ln()) } else { 1.0 };
-        let rope_mscale = if yarn { (1.0 + 0.1 * c.rope_factor.ln()) * attn_factor } else { 1.0 };
+        let YarnConsts { low, high, rope_mscale, .. } = yc;
 
         let mut rec = c_vk.begin();
         rec.set_defer_barriers(true);
@@ -1101,12 +1123,11 @@ impl XingExec {
         if pos >= self.max_ctx {
             return Err(EngineError::Context(format!("pos {pos} >= max_ctx {}", self.max_ctx)));
         }
-        let c = self.cfg.clone();
+        let c = self.cfg;
         let (ne, nh, latent, n_rot, nope, vdim) = (c.n_embd, c.n_head, c.kv_rank, c.n_rot, c.key_dim - c.n_rot, c.value_dim);
         let hd = latent + n_rot;
-        let yarn = c.rope_factor > 1.0;
-        let mscale = if yarn { 1.0 + 0.1 * c.yarn_log_mul * c.rope_factor.ln() } else { 1.0 };
-        let kq_scale = mscale * mscale / (c.key_dim as f32).sqrt();
+        let yc = c.yarn();
+        let kq_scale = yc.kq_scale;
 
         // Embed token & repeat across 4 hyper-connection streams
         let mut emb = vec![0f32; ne];
@@ -1124,14 +1145,7 @@ impl XingExec {
             &self.vk, &self.gpu_pipe, &self.vk_g, &self.vk_u, &self.vk_a, &self.vk_output,
         ) {
             c_vk.upload(&gp.streams_a, 0, bytemuck::cast_slice(&streams)).map_err(|e| EngineError::Backend(e.to_string()))?;
-            let corr_dim = |n_r: f32| -> f32 {
-                (n_rot as f32 * (c.rope_orig_ctx as f32 / (n_r * 2.0 * std::f32::consts::PI)).ln())
-                    / (2.0 * c.rope_base.ln())
-            };
-            let low = corr_dim(c.yarn_beta_fast).floor().max(0.0);
-            let high = corr_dim(c.yarn_beta_slow).ceil().min((n_rot - 1) as f32);
-            let attn_factor = if yarn { 1.0 / (1.0 + 0.1 * c.rope_factor.ln()) } else { 1.0 };
-            let rope_mscale = if yarn { (1.0 + 0.1 * c.rope_factor.ln()) * attn_factor } else { 1.0 };
+            let YarnConsts { low, high, rope_mscale, .. } = yc;
 
             let mut rec = c_vk.begin();
             rec.set_defer_barriers(true);
@@ -1290,6 +1304,7 @@ impl XingExec {
         let mut q_an = vec![0f32; c.q_rank];
         let mut q_full = vec![0f32; nh * c.key_dim];
         let mut kv_raw = vec![0f32; hd];
+        #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
         let mut q_lat = vec![0f32; nh * latent];
         let mut attn_lat = vec![0f32; nh * latent];
         let mut val_all = vec![0f32; nh * vdim];

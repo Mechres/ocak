@@ -39,6 +39,15 @@ impl Presets {
         std::fs::read_to_string(path).map(|t| Self::parse(&t)).unwrap_or_default()
     }
 
+    /// One key for a model: its own section first, then `[*]` (no map clone, unlike `resolve`).
+    pub fn get(&self, model: &str, key: &str) -> Option<&str> {
+        self.models
+            .get(model)
+            .and_then(|m| m.get(key))
+            .or_else(|| self.defaults.get(key))
+            .map(String::as_str)
+    }
+
     /// Defaults overlaid with the model's own section.
     pub fn resolve(&self, model: &str) -> BTreeMap<String, String> {
         let mut m = self.defaults.clone();
@@ -60,6 +69,10 @@ mod tests {
         assert_eq!(r["fa"], "1");
         assert_eq!(r["n-cpu-moe"], "10");
         assert_eq!(p.resolve("other")["c"], "65536");
+        assert_eq!(p.get("Xing", "c"), Some("131072"));
+        assert_eq!(p.get("Xing", "fa"), Some("1"));
+        assert_eq!(p.get("other", "c"), Some("65536"));
+        assert_eq!(p.get("other", "n-cpu-moe"), None);
     }
     #[test]
     fn parses_real_preset() {

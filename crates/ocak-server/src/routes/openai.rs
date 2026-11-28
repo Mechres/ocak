@@ -68,9 +68,9 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 pub(crate) fn build_sampler(st: &AppState, model_id: &str, req: &ChatReq) -> SamplerParams {
-    let p = st.presets.resolve(model_id);
-    let f = |k: &str, d: f32| p.get(k).and_then(|s| s.parse().ok()).unwrap_or(d);
-    let u = |k: &str, d: usize| p.get(k).and_then(|s| s.parse().ok()).unwrap_or(d);
+    let p = &st.presets;
+    let f = |k: &str, d: f32| p.get(model_id, k).and_then(|s| s.parse().ok()).unwrap_or(d);
+    let u = |k: &str, d: usize| p.get(model_id, k).and_then(|s| s.parse().ok()).unwrap_or(d);
     SamplerParams {
         temperature: req.temperature.unwrap_or_else(|| f("temp", 0.7)),
         top_p: req.top_p.unwrap_or_else(|| f("top-p", 0.95)),
@@ -205,50 +205,26 @@ pub(crate) async fn chat_completions(
                 while let Some(piece) = tok_rx.recv().await {
                     let (r_delta, c_delta) = splitter.push(&piece);
                     if !r_delta.is_empty() {
-                        let chunk = json!({
-                            "id": id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{ "index": 0, "delta": { "reasoning_content": r_delta }, "finish_reason": null }]
-                        });
-                        if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                        let chunk = delta_chunk(&id, created, &model_id, true, &r_delta);
+                        if tx.send(Ok(Event::default().data(chunk))).await.is_err() {
                             return;
                         }
                     }
                     if !c_delta.is_empty() {
-                        let chunk = json!({
-                            "id": id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{ "index": 0, "delta": { "content": c_delta }, "finish_reason": null }]
-                        });
-                        if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                        let chunk = delta_chunk(&id, created, &model_id, false, &c_delta);
+                        if tx.send(Ok(Event::default().data(chunk))).await.is_err() {
                             return;
                         }
                     }
                 }
                 let (r_tail, c_tail) = splitter.flush();
                 if !r_tail.is_empty() {
-                    let chunk = json!({
-                        "id": id,
-                        "object": "chat.completion.chunk",
-                            "created": created,
-                        "model": model_id,
-                        "choices": [{ "index": 0, "delta": { "reasoning_content": r_tail }, "finish_reason": null }]
-                    });
-                    let _ = tx.send(Ok(Event::default().data(chunk.to_string()))).await;
+                    let chunk = delta_chunk(&id, created, &model_id, true, &r_tail);
+                    let _ = tx.send(Ok(Event::default().data(chunk))).await;
                 }
                 if !c_tail.is_empty() {
-                    let chunk = json!({
-                        "id": id,
-                        "object": "chat.completion.chunk",
-                            "created": created,
-                        "model": model_id,
-                        "choices": [{ "index": 0, "delta": { "content": c_tail }, "finish_reason": null }]
-                    });
-                    let _ = tx.send(Ok(Event::default().data(chunk.to_string()))).await;
+                    let chunk = delta_chunk(&id, created, &model_id, false, &c_tail);
+                    let _ = tx.send(Ok(Event::default().data(chunk))).await;
                 }
             }
             if let Ok(Ok(gr)) = done_rx.await {
@@ -259,25 +235,13 @@ pub(crate) async fn chat_completions(
                 if has_tools {
                     let (r_opt, answer) = reasoning::split_reasoning(&gr.text, started_in_think);
                     if let Some(r_txt) = r_opt {
-                        let rc = json!({
-                            "id": id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{ "index": 0, "delta": { "reasoning_content": r_txt }, "finish_reason": null }]
-                        });
-                        let _ = tx.send(Ok(Event::default().data(rc.to_string()))).await;
+                        let rc = delta_chunk(&id, created, &model_id, true, &r_txt);
+                        let _ = tx.send(Ok(Event::default().data(rc))).await;
                     }
                     let (clean, calls) = tools::parse_tool_calls(&answer, "call_");
                     if !clean.is_empty() {
-                        let c = json!({
-                            "id": id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{ "index": 0, "delta": { "content": clean }, "finish_reason": null }]
-                        });
-                        let _ = tx.send(Ok(Event::default().data(c.to_string()))).await;
+                        let c = delta_chunk(&id, created, &model_id, false, &clean);
+                        let _ = tx.send(Ok(Event::default().data(c))).await;
                     }
                     if !calls.is_empty() {
                         let tc_json: Vec<Value> = calls
@@ -486,17 +450,67 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
             return Err(format!("model mismatch: requested '{model_id}' but '{}' is loaded", active.id));
         }
         let mut data = Vec::with_capacity(inputs.len());
+        let mut n_tokens = 0usize;
         for (idx, txt) in inputs.iter().enumerate() {
-            let vec = active.engine.embed_text(txt).map_err(|e| e.to_string())?;
+            let (vec, n) = active.engine.embed_text(txt).map_err(|e| e.to_string())?;
+            n_tokens += n;
             data.push(json!({ "object": "embedding", "index": idx, "embedding": vec }));
         }
         st_c.governor.blocking_lock().touch(&model_id, Instant::now());
-        Ok(data)
+        Ok((data, n_tokens))
     })
     .await;
     match res {
-        Ok(Ok(data)) => Json(json!({ "object": "list", "model": entry.id, "data": data })).into_response(),
+        Ok(Ok((data, n_tokens))) => Json(json!({
+            "object": "list",
+            "model": entry.id,
+            "data": data,
+            "usage": { "prompt_tokens": n_tokens, "total_tokens": n_tokens }
+        }))
+        .into_response(),
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
+}
+
+// Per-token stream chunks are serialized from typed structs instead of `json!` Value trees.
+#[derive(serde::Serialize)]
+struct StreamChunk<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [ChunkChoice<'a>; 1],
+}
+
+#[derive(serde::Serialize)]
+struct ChunkChoice<'a> {
+    index: u32,
+    delta: ChunkDelta<'a>,
+    finish_reason: Option<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct ChunkDelta<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<&'a str>,
+}
+
+/// One `chat.completion.chunk` carrying a reasoning or content delta.
+fn delta_chunk(id: &str, created: u64, model: &str, reasoning: bool, s: &str) -> String {
+    let delta = if reasoning {
+        ChunkDelta { reasoning_content: Some(s), content: None }
+    } else {
+        ChunkDelta { reasoning_content: None, content: Some(s) }
+    };
+    let c = StreamChunk {
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [ChunkChoice { index: 0, delta, finish_reason: None }],
+    };
+    serde_json::to_string(&c).unwrap_or_default()
 }

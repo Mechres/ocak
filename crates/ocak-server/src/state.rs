@@ -130,8 +130,12 @@ impl AppState {
         let clean = id.trim_end_matches(".gguf");
         self.catalog
             .iter()
-            .find(|e| e.id == clean || e.id.eq_ignore_ascii_case(clean) || e.path.to_string_lossy() == id)
-            .or_else(|| self.catalog.iter().find(|e| !e.is_mmproj && e.id.to_lowercase().contains(&clean.to_lowercase())))
+            .find(|e| e.id == clean || e.id.eq_ignore_ascii_case(clean) || e.path.as_os_str() == id)
+            .or_else(|| {
+                // Substring fallback: lowercase the query once, not per catalog entry.
+                let q = clean.to_lowercase();
+                self.catalog.iter().find(|e| !e.is_mmproj && e.id.to_lowercase().contains(&q))
+            })
     }
 
     pub async fn sleep_model(&self, id: &str) {

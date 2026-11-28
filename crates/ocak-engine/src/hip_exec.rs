@@ -137,6 +137,8 @@ pub struct HipExec {
     attn_part_ml: HipBuffer,
     // Device-resident [token, pos] metadata for static HIP Graph decode & verify
     step_meta: HipBuffer,
+    /// Pinned host staging for `step_meta` (async H2D copy instead of a blocking hipMemcpy).
+    meta_pinned: ocak_hip::HipPinnedBuffer,
     slot_meta: HipBuffer,
     graph_argmax: Option<HipGraphExec>,
     graph_logits: Option<HipGraphExec>,
@@ -687,6 +689,9 @@ impl HipExec {
             step_meta: ctx
                 .alloc_buffer(8)
                 .map_err(|e| EngineError::Backend(e.to_string()))?,
+            meta_pinned: ctx
+                .alloc_pinned(8)
+                .map_err(|e| EngineError::Backend(e.to_string()))?,
             slot_meta: ctx
                 .alloc_buffer(PREFILL_BATCH * 8)
                 .map_err(|e| EngineError::Backend(e.to_string()))?,
@@ -708,6 +713,16 @@ impl HipExec {
             hidden: vec![0f32; cfg.n_embd],
             cfg,
         })
+    }
+
+    /// Stage `[token, pos]` for the decode/verify graphs: write the pinned buffer and enqueue
+    /// an async copy on `self.stream` ahead of the graph launch. Every caller synchronizes the
+    /// stream before returning, so the pinned bytes are never rewritten while a copy is pending.
+    fn set_step_meta(&mut self, meta: [u32; 2]) -> Result<(), ocak_hip::HipError> {
+        self.meta_pinned.as_mut_slice()[..8].copy_from_slice(bytemuck::cast_slice(&meta));
+        // SAFETY: meta_pinned and step_meta live as long as self; the stream is synchronized
+        // (by the caller) before meta_pinned is written again.
+        unsafe { self.step_meta.upload_pinned_async(0, &self.meta_pinned, 8, &self.stream) }
     }
 
     fn sync_page_table(&mut self, page_table: &[u32]) -> Result<(), EngineError> {
@@ -1269,9 +1284,7 @@ impl Executor for HipExec {
         self.sync_page_table(page_table)?;
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         let meta = [token, pos as u32];
-        self.step_meta
-            .upload(bytemuck::cast_slice(&meta))
-            .map_err(map_e)?;
+        self.set_step_meta(meta).map_err(map_e)?;
         if self.graph_logits.is_none() {
             let g = self
                 .stream
@@ -1313,9 +1326,7 @@ impl Executor for HipExec {
         self.sync_page_table(page_table)?;
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         let meta = [token, pos as u32];
-        self.step_meta
-            .upload(bytemuck::cast_slice(&meta))
-            .map_err(map_e)?;
+        self.set_step_meta(meta).map_err(map_e)?;
         if self.graph_argmax.is_none() {
             let g = self
                 .stream
@@ -1598,9 +1609,7 @@ impl Executor for HipExec {
             .upload_at(0, bytemuck::cast_slice(tokens))
             .map_err(map_e)?;
         let meta = [0u32, pos0 as u32];
-        self.step_meta
-            .upload(bytemuck::cast_slice(&meta))
-            .map_err(map_e)?;
+        self.set_step_meta(meta).map_err(map_e)?;
 
         if self.graph_verify_argmax[n - 2].is_none() {
             let g = self
@@ -1789,9 +1798,7 @@ impl Executor for HipExec {
             .upload_at(0, bytemuck::cast_slice(embd))
             .map_err(map_e)?;
         let meta = [0u32, pos as u32];
-        self.step_meta
-            .upload(bytemuck::cast_slice(&meta))
-            .map_err(map_e)?;
+        self.set_step_meta(meta).map_err(map_e)?;
         if self.graph_embd.is_none() {
             let g = self
                 .stream

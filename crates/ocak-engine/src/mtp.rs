@@ -526,6 +526,8 @@ impl MtpDrafter {
         }
         let c = &self.cfg;
         let (ne, nh, nkv, hd) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim);
+        #[cfg(not(feature = "vulkan"))]
+        let _ = nh; // only the Vulkan path ropes q
         let kv_dim = nkv * hd;
         let rb = self.embd.row_bytes();
         let r = token as usize;

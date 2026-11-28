@@ -399,35 +399,15 @@ impl Executor for VkExec {
         pos0: usize,
         page_table: &[u32],
     ) -> Result<Option<([Vec<f32>; 2], [Vec<f32>; 2])>, EngineError> {
-        if page_table.len() > self.max_pages {
-            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
-        }
-        self.ensure_rec_snaps()?;
-        self.upload_pt(page_table)?;
-        let c = &self.cfg;
-        let ne = c.n_embd as u32;
-        let mut rec = self.ctx.begin();
-        rec.set_defer_barriers(true);
-        self.record_batch_layers(&mut rec, &tokens, pos0, true, 0..self.layers.len());
-        // Final norm + lm_head for BOTH tokens using a single 2-token qmm!
-        rec.rms_norm(&self.x, 0, &self.out_norm, 0, &self.hidden_buf2, 0, ne, c.eps);
-        rec.rms_norm(&self.x, ne as u64, &self.out_norm, 0, &self.hidden_buf2, ne as u64, ne, c.eps);
-        rec.barrier();
-        let w = self.output.as_ref().unwrap_or(&self.embd);
-        rec.qmm(w.ty, &w.buf, 0, &self.hidden_buf2, 0, &self.logits_buf2, 0, w.k, w.m, 2);
-        rec.barrier();
-        rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
-
-        let mut h_both = vec![0f32; 2 * c.n_embd];
-        let mut l_both = vec![0f32; 2 * c.n_vocab];
-        self.ctx.download(&self.hidden_buf2, 0, bytemuck::cast_slice_mut(&mut h_both)).map_err(|e| EngineError::Backend(e.to_string()))?;
-        self.ctx.download(&self.logits_buf2, 0, bytemuck::cast_slice_mut(&mut l_both)).map_err(|e| EngineError::Backend(e.to_string()))?;
-        let h0 = h_both[..c.n_embd].to_vec();
-        let h1 = h_both[c.n_embd..].to_vec();
-        let l0 = l_both[..c.n_vocab].to_vec();
-        let l1 = l_both[c.n_vocab..].to_vec();
-        self.hidden.copy_from_slice(&h1);
-        self.logits.copy_from_slice(&l1);
+        // Same kernels as the n-token verify; it reads logits + hiddens back in the submit that
+        // runs the forward (one fence wait instead of a wait plus two blocking downloads).
+        let Some((mut ls, mut hs)) = self.forward_verify_logits(&tokens, pos0, page_table)? else {
+            return Ok(None);
+        };
+        let l1 = ls.pop().unwrap();
+        let l0 = ls.pop().unwrap();
+        let h1 = hs.pop().unwrap();
+        let h0 = hs.pop().unwrap();
         Ok(Some(([l0, l1], [h0, h1])))
     }
 
