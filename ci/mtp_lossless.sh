@@ -4,10 +4,10 @@
 # (a silently disabled head would make the comparison vacuous).
 #
 # Usage: ci/mtp_lossless.sh [backend...]   (default: vk hip)
-# Env:   OCAK (binary, default target/release/ocak), OCAK_MODELS_DIR (default ~/models)
+# Env:   OCAK (binary, default $CARGO_TARGET_DIR/release/ocak), OCAK_MODELS_DIR (default ~/models)
 set -uo pipefail
 
-OCAK=${OCAK:-target/release/ocak}
+OCAK=${OCAK:-${CARGO_TARGET_DIR:-target}/release/ocak}
 DIR=${OCAK_MODELS_DIR:-$HOME/models}
 if [ $# -gt 0 ]; then BACKENDS=("$@"); else BACKENDS=(vk hip); fi
 MODELS=(RVN-IQ2_S-mtp.gguf)
