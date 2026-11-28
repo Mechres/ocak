@@ -4,7 +4,7 @@
 //! GQA-grouped Split-K decode attention, 4-byte GPU argmax) and batched prefill (256-token chunks,
 //! paged flash attention, Split-K `qmm`).
 use crate::config::{LayerKind, ModelConfig};
-use crate::exec::{EngineError, Executor, HipMtpShared, Out};
+use crate::exec::{EngineError, Executor, HipMtpShared, Out, SlotStep};
 use ocak_gguf::{GgmlType, GgufFile, TensorInfo};
 use ocak_hip::{
     HipBuffer, HipContext, HipDenseOps, HipEvent, HipGraphExec, HipHybridOps, HipIqKernels,
@@ -139,10 +139,12 @@ pub struct HipExec {
     step_meta: HipBuffer,
     graph_argmax: Option<HipGraphExec>,
     graph_logits: Option<HipGraphExec>,
+    graph_embd: Option<HipGraphExec>,
     graph_verify_argmax: [Option<HipGraphExec>; 3],
     // Output buffers
     hidden_buf: HipBuffer,
     logits_buf: HipBuffer,
+    multi_logits: Option<(usize, HipBuffer)>,
     argmax_pv: HipBuffer,
     argmax_pi: HipBuffer,
     argmax_out: HipBuffer,
@@ -681,9 +683,11 @@ impl HipExec {
                 .map_err(|e| EngineError::Backend(e.to_string()))?,
             graph_argmax: None,
             graph_logits: None,
+            graph_embd: None,
             graph_verify_argmax: [None, None, None],
             hidden_buf: mk_f32(cfg.n_embd)?,
             logits_buf: mk_f32(cfg.n_vocab)?,
+            multi_logits: None,
             argmax_pv: mk_f32(256)?,
             argmax_pi: mk_f32(256)?,
             argmax_out: mk_f32(1)?,
@@ -778,6 +782,15 @@ impl HipExec {
     /// Records the 1-token decode pass onto `s` using fused Q8 norms/swiglu/rope+kv/attn-merge
     /// and a 3-stream HIP Graph DAG (`wq/wk/wv`, `DeltaNet` projections, and `gate/up` concurrent).
     fn record_decode_step(&self, s: &HipStream, with_argmax: bool) -> Result<(), ocak_hip::HipError> {
+        self.record_decode_step_inner(s, true, with_argmax)
+    }
+
+    fn record_decode_step_inner(
+        &self,
+        s: &HipStream,
+        with_embed: bool,
+        with_argmax: bool,
+    ) -> Result<(), ocak_hip::HipError> {
         let ne = self.cfg.n_embd as u32;
         let nh = self.cfg.n_head as u32;
         let hd = self.cfg.head_dim as u32;
@@ -787,15 +800,17 @@ impl HipExec {
         let sb = &self.stream_b;
         let sc = &self.stream_c;
 
-        self.ops.embed_token_meta(
-            s,
-            &self.embd.buf,
-            self.embd.ty,
-            self.iq_tbl.as_deref(),
-            &self.step_meta,
-            &self.x,
-            ne,
-        )?;
+        if with_embed {
+            self.ops.embed_token_meta(
+                s,
+                &self.embd.buf,
+                self.embd.ty,
+                self.iq_tbl.as_deref(),
+                &self.step_meta,
+                &self.x,
+                ne,
+            )?;
+        }
         self.ops
             .rms_norm_q8(s, &self.x, &self.layers[0].attn_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
 
@@ -1743,6 +1758,279 @@ impl Executor for HipExec {
             head_k: head.k,
             head_m: head.m,
         })
+    }
+
+    fn forward_embd(
+        &mut self,
+        embd: &[f32],
+        pos: usize,
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        if embd.len() != self.cfg.n_embd {
+            return Err(EngineError::Context(format!(
+                "embedding length {} != n_embd {}",
+                embd.len(),
+                self.cfg.n_embd
+            )));
+        }
+        self.sync_page_table(page_table)?;
+        let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
+        self.x
+            .upload_at(0, bytemuck::cast_slice(embd))
+            .map_err(map_e)?;
+        let meta = [0u32, pos as u32];
+        self.step_meta
+            .upload(bytemuck::cast_slice(&meta))
+            .map_err(map_e)?;
+        if self.graph_embd.is_none() {
+            let g = self
+                .stream
+                .capture_graph(|s| self.record_decode_step_inner(s, false, false))
+                .map_err(map_e)?;
+            self.graph_embd = Some(g);
+        }
+        self.graph_embd
+            .as_ref()
+            .unwrap()
+            .launch(&self.stream)
+            .map_err(map_e)?;
+        self.stream.synchronize().map_err(map_e)?;
+        if out.hidden {
+            self.xn
+                .download_at(0, bytemuck::cast_slice_mut(&mut self.hidden))
+                .map_err(map_e)?;
+        }
+        if out.logits {
+            self.logits_buf
+                .download(bytemuck::cast_slice_mut(&mut self.logits))
+                .map_err(map_e)?;
+        }
+        Ok(())
+    }
+
+    fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+        if self.cfg.is_hybrid || slots.is_empty() || slots.len() > PREFILL_BATCH {
+            return Ok(None);
+        }
+        for s in slots {
+            if s.token as usize >= self.cfg.n_vocab {
+                return Err(EngineError::Context(format!(
+                    "token id {} out of range (n_vocab={})",
+                    s.token, self.cfg.n_vocab
+                )));
+            }
+        }
+        let mut pt_packed = Vec::new();
+        let mut pt_offs = Vec::with_capacity(slots.len());
+        for s in slots {
+            pt_offs.push(pt_packed.len());
+            pt_packed.extend_from_slice(s.page_table);
+        }
+        if pt_packed.len() > self.max_pages {
+            return Err(EngineError::Context(
+                "multi-slot page tables exceed GPU capacity".into(),
+            ));
+        }
+        let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
+        self.pt_buf
+            .upload_at(0, bytemuck::cast_slice(&pt_packed))
+            .map_err(map_e)?;
+        self.pt_last.clear();
+
+        if slots.len() > 1 {
+            let need_alloc = self.multi_logits.as_ref().is_none_or(|(cap, _)| *cap < slots.len());
+            if need_alloc {
+                let cap = slots.len().max(8);
+                let buf = self
+                    .ctx
+                    .alloc_buffer(cap * self.cfg.n_vocab * 4)
+                    .map_err(map_e)?;
+                self.multi_logits = Some((cap, buf));
+            }
+        }
+
+        let batch = slots.len();
+        let b = batch as u32;
+        let ne = self.cfg.n_embd as u32;
+        let nh = self.cfg.n_head as u32;
+        let hd = self.cfg.head_dim as u32;
+        let qd = nh * hd;
+        let nr = self.cfg.n_rot as u32;
+        let eps = self.cfg.eps;
+        let mode = self.cfg.rope_mode;
+
+        let toks: Vec<u32> = slots.iter().map(|s| s.token).collect();
+        self.toks_buf
+            .upload_at(0, bytemuck::cast_slice(&toks))
+            .map_err(map_e)?;
+
+        let s = &self.stream;
+        self.ops
+            .embed_tokens_batch(
+                s,
+                &self.embd.buf,
+                self.embd.ty,
+                self.iq_tbl.as_deref(),
+                &self.toks_buf,
+                &self.x,
+                ne,
+                b,
+            )
+            .map_err(map_e)?;
+        if !self.layers.is_empty() {
+            self.kernels
+                .rms_norm(s, &self.x, &self.layers[0].attn_norm, &self.xn, ne, b, eps)
+                .map_err(map_e)?;
+        }
+
+        for (li, l) in self.layers.iter().enumerate() {
+            if let HipMixer::FullAttn {
+                wq, wk, wv, wo, bq, bk, bv, q_norm, k_norm, gated_q,
+                n_head_kv, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate_w,
+            } = &l.mixer
+            {
+                let kv_dim = (*n_head_kv * hd) as usize;
+                let need_q8 = wq.ty.uses_q8_act()
+                    || wk.ty.uses_q8_act()
+                    || wv.ty.uses_q8_act()
+                    || head_gate_w.as_ref().is_some_and(|w| w.ty.uses_q8_act());
+                if need_q8 {
+                    self.kernels
+                        .quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)
+                        .map_err(map_e)?;
+                }
+                let q_dst = if *gated_q { &self.qg } else { &self.q };
+                self.qmm(wq, s, &self.xn, q_dst, b).map_err(map_e)?;
+                self.qmm(wk, s, &self.xn, &self.k, b).map_err(map_e)?;
+                self.qmm(wv, s, &self.xn, &self.v, b).map_err(map_e)?;
+                if let Some(hgw) = head_gate_w {
+                    self.qmm(hgw, s, &self.xn, &self.head_gate_buf, b).map_err(map_e)?;
+                }
+                if *gated_q {
+                    self.hops.split_qg(s, &self.qg, &self.q, &self.q_gate, nh, hd, b).map_err(map_e)?;
+                }
+                if let Some(bq) = bq {
+                    self.ops.add_bias(s, &self.q, bq, qd, b).map_err(map_e)?;
+                }
+                if let Some(bk) = bk {
+                    self.ops.add_bias(s, &self.k, bk, *n_head_kv * hd, b).map_err(map_e)?;
+                }
+                if let Some(bv) = bv {
+                    self.ops.add_bias(s, &self.v, bv, *n_head_kv * hd, b).map_err(map_e)?;
+                }
+                if let Some(qn) = q_norm {
+                    self.ops.rms_norm_heads(s, &self.q, qn, hd, b * nh, eps).map_err(map_e)?;
+                }
+                if let Some(kn) = k_norm {
+                    self.ops.rms_norm_heads(s, &self.k, kn, hd, b * *n_head_kv, eps).map_err(map_e)?;
+                }
+
+                let kv_off = *kv_layer_idx * self.layer_stride_bytes;
+                let q_stride_bytes = qd as usize * 4;
+                let kv_stride_bytes = kv_dim * 4;
+                for (bi, slot) in slots.iter().enumerate() {
+                    let q_b = self.q.sub_buffer(bi * q_stride_bytes, q_stride_bytes).map_err(map_e)?;
+                    let k_b = self.k.sub_buffer(bi * kv_stride_bytes, kv_stride_bytes).map_err(map_e)?;
+                    let v_b = self.v.sub_buffer(bi * kv_stride_bytes, kv_stride_bytes).map_err(map_e)?;
+                    let attn_b = self.attn.sub_buffer(bi * q_stride_bytes, q_stride_bytes).map_err(map_e)?;
+                    let pt_b = self
+                        .pt_buf
+                        .sub_buffer(pt_offs[bi] * 4, (pt_packed.len() - pt_offs[bi]) * 4)
+                        .map_err(map_e)?;
+                    if *use_rope_factors {
+                        self.hops
+                            .rope_ext_or_meta(
+                                s, &q_b, &k_b, &self.rope_factors, nh, *n_head_kv, hd, nr,
+                                slot.pos as u32, None, mode, *rope_base, true, 1,
+                            )
+                            .map_err(map_e)?;
+                    } else {
+                        self.ops
+                            .rope(s, &q_b, nh, hd, nr, slot.pos as u32, *rope_base, mode, 1)
+                            .map_err(map_e)?;
+                        self.ops
+                            .rope(s, &k_b, *n_head_kv, hd, nr, slot.pos as u32, *rope_base, mode, 1)
+                            .map_err(map_e)?;
+                    }
+                    self.ops
+                        .kv_write(s, &k_b, &v_b, &self.kv, kv_off, &pt_b, slot.pos as u32, *n_head_kv * hd, 1)
+                        .map_err(map_e)?;
+                    self.ops
+                        .attention_prefill(
+                            s, &q_b, &self.kv, kv_off, &pt_b, &attn_b,
+                            nh, *n_head_kv, hd, slot.pos as u32, *sliding_window, 1,
+                        )
+                        .map_err(map_e)?;
+                }
+
+                if *gated_q {
+                    self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, b * qd).map_err(map_e)?;
+                }
+                if head_gate_w.is_some() {
+                    self.hops
+                        .mul_head_sigmoid(s, &self.attn, &self.head_gate_buf, nh, hd, b)
+                        .map_err(map_e)?;
+                }
+                if wo.ty.uses_q8_act() {
+                    self.kernels
+                        .quant_q8(s, &self.attn, &self.xq, &self.xsc, (batch * qd as usize / 32) as u32)
+                        .map_err(map_e)?;
+                }
+                self.qmm(wo, s, &self.attn, &self.o, b).map_err(map_e)?;
+            }
+
+            if let Some(pan) = &l.post_attn_norm {
+                self.kernels.rms_norm(s, &self.o, pan, &self.o, ne, b, eps).map_err(map_e)?;
+            }
+            self.ops.add_rms_norm(s, &self.x, &self.o, &l.ffn_norm, &self.xn, ne, b, eps).map_err(map_e)?;
+
+            if l.gate.ty.uses_q8_act() || l.up.ty.uses_q8_act() {
+                self.kernels
+                    .quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)
+                    .map_err(map_e)?;
+            }
+            self.qmm(&l.gate, s, &self.xn, &self.gate, b).map_err(map_e)?;
+            self.qmm(&l.up, s, &self.xn, &self.up, b).map_err(map_e)?;
+            self.ops.swiglu(s, &self.gate, &self.up, &self.act, (batch * self.cfg.n_ff) as u32).map_err(map_e)?;
+
+            if l.down.ty.uses_q8_act() {
+                self.kernels
+                    .quant_q8(s, &self.act, &self.xq, &self.xsc, (batch * self.cfg.n_ff / 32) as u32)
+                    .map_err(map_e)?;
+            }
+            self.qmm(&l.down, s, &self.act, &self.o, b).map_err(map_e)?;
+
+            if let Some(pfn) = &l.post_ffw_norm {
+                self.kernels.rms_norm(s, &self.o, pfn, &self.o, ne, b, eps).map_err(map_e)?;
+            }
+            let next_norm = if li + 1 < self.layers.len() {
+                &self.layers[li + 1].attn_norm
+            } else {
+                &self.out_norm
+            };
+            self.ops.add_rms_norm(s, &self.x, &self.o, next_norm, &self.xn, ne, b, eps).map_err(map_e)?;
+        }
+
+        let head = self.output.as_ref().unwrap_or(&self.embd);
+        if head.ty.uses_q8_act() {
+            self.kernels
+                .quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)
+                .map_err(map_e)?;
+        }
+        let lbuf = if batch > 1 {
+            &self.multi_logits.as_ref().unwrap().1
+        } else {
+            &self.logits_buf
+        };
+        self.qmm(head, s, &self.xn, lbuf, b).map_err(map_e)?;
+        self.stream.synchronize().map_err(map_e)?;
+
+        let mut all = vec![0f32; batch * self.cfg.n_vocab];
+        lbuf.download_at(0, bytemuck::cast_slice_mut(&mut all))
+            .map_err(map_e)?;
+        let out: Vec<Vec<f32>> = all.chunks_exact(self.cfg.n_vocab).map(|ch| ch.to_vec()).collect();
+        Ok(Some(out))
     }
 
     fn logits(&self) -> &[f32] {
