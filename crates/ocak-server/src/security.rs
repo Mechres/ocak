@@ -74,11 +74,14 @@ pub(crate) async fn security_middleware(
     next: Next,
 ) -> Response {
     if !st.cfg.allow_remote_host {
-        // A header that is present but not valid UTF-8 fails the check (fail closed).
-        if let Some(host) = req.headers().get("host") {
-            if !host.to_str().is_ok_and(is_loopback_host) {
-                return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid Host header" }))).into_response();
-            }
+        // Missing or non-UTF-8 Host header fails closed against DNS-rebinding / HTTP/1.0 bypasses.
+        let host_ok = req
+            .headers()
+            .get("host")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(is_loopback_host);
+        if !host_ok {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid Host header" }))).into_response();
         }
         if let Some(origin) = req.headers().get("origin") {
             if !origin.to_str().is_ok_and(is_loopback_origin) {
@@ -88,12 +91,15 @@ pub(crate) async fn security_middleware(
     }
     if let Some(ref expected) = st.cfg.api_key {
         let path = req.uri().path();
-        if path.starts_with("/v1/") {
+        if path.starts_with("/v1/") || path == "/metrics" {
             let bearer = req
                 .headers()
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "));
+                .and_then(|v| {
+                    let (scheme, token) = v.split_once(' ')?;
+                    scheme.eq_ignore_ascii_case("bearer").then_some(token)
+                });
             let x_api = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
             // Query param api_key is accepted ONLY on SSE /v1/ocak/events (EventSource cannot set headers)
             let query_key = if path == "/v1/ocak/events" {

@@ -112,20 +112,24 @@ pub fn rms_norm_heads(x: &mut [f32], w: &[f32], n_heads: usize, head_dim: usize,
 /// LFM2 ShortConv: bcx has [B (E), C (E), X (E)]; state has [E, d_conv] where d_conv = l_cache - 1;
 /// conv_w has [E, l_cache] (ne[0] = l_cache contiguous per channel).
 pub fn shortconv_step(bcx: &[f32], conv_w: &[f32], state: &mut [f32], out: &mut [f32], n_embd: usize, l_cache: usize) {
+    if l_cache == 0 {
+        out[..n_embd].fill(0.0);
+        return;
+    }
     let d_conv = l_cache - 1;
     let b = &bcx[0..n_embd];
     let c = &bcx[n_embd..2 * n_embd];
     let x = &bcx[2 * n_embd..3 * n_embd];
     for e in 0..n_embd {
         let bx_cur = b[e] * x[e];
-        let st = &mut state[e * d_conv..(e + 1) * d_conv];
         let w = &conv_w[e * l_cache..(e + 1) * l_cache];
-        let mut acc = 0f32;
-        for t in 0..d_conv { acc += st[t] * w[t]; }
-        acc += bx_cur * w[d_conv];
-        // shift left, append bx_cur
-        for t in 0..d_conv - 1 { st[t] = st[t + 1]; }
-        st[d_conv - 1] = bx_cur;
+        let mut acc = bx_cur * w[d_conv];
+        if d_conv > 0 {
+            let st = &mut state[e * d_conv..(e + 1) * d_conv];
+            for t in 0..d_conv { acc += st[t] * w[t]; }
+            for t in 0..d_conv - 1 { st[t] = st[t + 1]; }
+            st[d_conv - 1] = bx_cur;
+        }
         out[e] = c[e] * acc;
     }
 }

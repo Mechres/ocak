@@ -85,6 +85,7 @@ pub struct NativeEngine {
     exec: Box<dyn Executor>,
     mtp: Option<crate::mtp::MtpDrafter>,
     pager: RadixPager,
+    pager_epoch: u64,
     max_ctx: usize,
     backend_name: String,
     vram_bytes: u64,
@@ -202,6 +203,7 @@ impl NativeEngine {
             exec,
             mtp,
             pager: RadixPager::new(n_pages),
+            pager_epoch: 0,
             max_ctx,
             backend_name,
             vram_bytes,
@@ -214,7 +216,10 @@ impl NativeEngine {
     pub fn backend_name(&self) -> &str { &self.backend_name }
     pub fn estimated_vram_bytes(&self) -> u64 { self.vram_bytes }
     pub fn pager_stats(&self) -> PagerStats { self.pager.stats() }
-    pub fn clear_kv(&mut self) { self.pager.clear(); }
+    pub fn clear_kv(&mut self) {
+        self.pager.clear();
+        self.pager_epoch = self.pager_epoch.wrapping_add(1);
+    }
 
     /// Evaluates `tokens` and returns `(logits, final_hidden)` (used by MTP drafter verification).
     /// Allocates `n` KV pages, releasing the ones already taken if the pool runs out.
@@ -881,10 +886,14 @@ impl NativeEngine {
         if tokens.len() >= self.max_ctx {
             return Err(EngineError::Context(format!("prompt {} >= max_ctx {}", tokens.len(), self.max_ctx)));
         }
-        let match_slice = if tokens.len() > 1 { &tokens[..tokens.len() - 1] } else { &[] };
-        let pm = self.pager.match_prefix(match_slice);
-        let cache_n = pm.matched_tokens;
-        let mut pages = pm.pages;
+        let (cache_n, mut pages) = if self.cfg.is_hybrid {
+            self.exec.reset_recurrent()?;
+            (0usize, Vec::new())
+        } else {
+            let match_slice = if tokens.len() > 1 { &tokens[..tokens.len() - 1] } else { &[] };
+            let pm = self.pager.match_prefix(match_slice);
+            (pm.matched_tokens, pm.pages)
+        };
 
         let prompt_len = tokens.len();
         let need_pages = (prompt_len - 1) / PAGE_TOKENS + 1;
@@ -906,7 +915,9 @@ impl NativeEngine {
         }
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
-        self.pager.insert_prefix(&tokens, &pages);
+        if !self.cfg.is_hybrid {
+            self.pager.insert_prefix(&tokens, &pages);
+        }
 
         let mut sampler = Sampler::new(req.sampler.clone());
         for &t in &tokens {
@@ -924,6 +935,7 @@ impl NativeEngine {
             tokens,
             eval_len: prompt_len,
             pages,
+            pager_epoch: self.pager_epoch,
             logits: self.exec.logits().to_vec(),
             sampler,
             detok: IncrementalDetokenizer::new(),
@@ -951,6 +963,9 @@ impl NativeEngine {
         for (i, s) in slots.iter_mut().enumerate() {
             if s.done {
                 continue;
+            }
+            if s.pager_epoch != self.pager_epoch {
+                return Err(EngineError::Context("active slot invalidated by clear_kv".into()));
             }
             if s.gen_tokens.len() >= s.max_tokens || s.tokens.len() >= self.max_ctx {
                 s.done = true;
@@ -1047,8 +1062,12 @@ impl NativeEngine {
         if !tail.is_empty() {
             slot.full_text.push_str(&tail);
         }
-        self.pager.insert_prefix(&slot.tokens[..slot.eval_len.min(slot.tokens.len())], &slot.pages);
-        self.pager.release(&slot.pages);
+        if slot.pager_epoch == self.pager_epoch {
+            if !self.cfg.is_hybrid {
+                self.pager.insert_prefix(&slot.tokens[..slot.eval_len.min(slot.tokens.len())], &slot.pages);
+            }
+            self.pager.release(&slot.pages);
+        }
         let dec_ms = slot.t_dec.elapsed().as_secs_f64() * 1000.0;
         let timings = Timings {
             prompt_n: slot.prompt_len,
@@ -1071,6 +1090,7 @@ pub struct ActiveSlot {
     tokens: Vec<u32>,
     eval_len: usize,
     pages: Vec<u32>,
+    pager_epoch: u64,
     logits: Vec<f32>,
     sampler: Sampler,
     detok: IncrementalDetokenizer,

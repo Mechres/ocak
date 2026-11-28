@@ -2172,6 +2172,9 @@ impl HipMoeOps {
         scale: f32,
         batch: u32,
     ) -> Result<(), HipError> {
+        if n_exp == 0 || n_exp > 256 || n_used > n_exp {
+            return Err(HipError::InvalidArg(format!("moe_topk invalid n_exp={n_exp}, n_used={n_used} (max 256)")));
+        }
         let mut lp = logits.as_device_ptr();
         let mut bp = bias.as_device_ptr();
         let mut ip = ids.as_device_ptr();
@@ -2204,6 +2207,9 @@ impl HipMoeOps {
         n_groups: u32,
         cap: u32,
     ) -> Result<(), HipError> {
+        if n_groups == 0 || n_groups > 256 {
+            return Err(HipError::InvalidArg(format!("moe_group invalid n_groups={n_groups} (max 256)")));
+        }
         let mut ip = ids.as_device_ptr();
         let mut lp = list.as_device_ptr();
         let mut ne = n_entries;

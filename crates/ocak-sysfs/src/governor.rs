@@ -94,6 +94,9 @@ impl VramGovernor {
             used -= m.vram_bytes.min(used);
             evict.push(m.id.clone());
         }
+        if used + candidate_bytes > usable {
+            return Admission::TooLarge;
+        }
         Admission::EvictFirst(evict)
     }
 
@@ -153,6 +156,10 @@ mod tests {
             o => panic!("{o:?}"),
         }
         assert_eq!(g.plan(13 * GIB), Admission::TooLarge);
+        // Un-evictable Loading model consuming VRAM must return TooLarge rather than empty EvictFirst.
+        let mut g2 = VramGovernor::new(VramBudgetConfig::default());
+        g2.set_state("loading", 9 * GIB, ModelResidencyState::Loading, t0);
+        assert_eq!(g2.plan(3 * GIB), Admission::TooLarge);
     }
 
     #[test]

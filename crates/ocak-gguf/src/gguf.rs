@@ -115,7 +115,9 @@ impl<'a> Cur<'a> {
     fn u64(&mut self) -> R<u64> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
     fn string(&mut self) -> R<String> {
         let n = self.u64()? as usize;
-        if n > 256 << 20 { return Err(GgufError::Bad("string too long".into())); }
+        if n > 256 << 20 || n > self.b.len().saturating_sub(self.p) {
+            return Err(GgufError::Bad("string too long".into()));
+        }
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
     fn scalar(&mut self, ty: u32) -> R<Value> {
@@ -139,7 +141,8 @@ impl<'a> Cur<'a> {
         if ty != 9 { return self.scalar(ty); }
         let et = self.u32()?;
         let n = self.u64()? as usize;
-        if n > 64_000_000 { return Err(GgufError::Bad("array too large".into())); }
+        let rem = self.b.len().saturating_sub(self.p);
+        if n > 64_000_000 || n > rem { return Err(GgufError::Bad("array too large".into())); }
         Ok(Value::Array(match et {
             8 => ArrayValue::Strings((0..n).map(|_| self.string()).collect::<R<_>>()?),
             6 | 12 => ArrayValue::Floats(
@@ -168,7 +171,10 @@ impl GgufFile {
         if version != 2 && version != 3 { return Err(GgufError::Bad(format!("version {version}"))); }
         let n_tensors = c.u64()? as usize;
         let n_kv = c.u64()? as usize;
-        if n_tensors > 1_000_000 || n_kv > 1_000_000 { return Err(GgufError::Bad("counts".into())); }
+        let rem = c.b.len().saturating_sub(c.p);
+        if n_tensors > 1_000_000 || n_kv > 1_000_000 || n_tensors > rem || n_kv > rem {
+            return Err(GgufError::Bad("counts".into()));
+        }
         let mut kv = HashMap::new();
         let mut kv_order = Vec::new();
         for _ in 0..n_kv {

@@ -61,7 +61,11 @@ pub fn format_tools_system(tools: &[ToolDef]) -> String {
                 "parameters": t.parameters,
             }
         });
-        s.push_str(&entry.to_string());
+        let mut serialized = entry.to_string();
+        if serialized.contains("</tools>") {
+            serialized = serialized.replace("</tools>", "<\u{200B}/tools>");
+        }
+        s.push_str(&serialized);
         s.push('\n');
     }
     s.push_str(

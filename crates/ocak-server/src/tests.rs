@@ -23,6 +23,46 @@ fn loopback_host_and_origin_are_strict() {
     assert_eq!(crate::query_decode("a%2Bb%3D%2F+c%"), "a+b=/ c%");
 }
 
+#[tokio::test]
+async fn loopback_security_middleware_enforces_host_and_auth() {
+    let cfg = ServerConfig {
+        api_key: Some("secret-key".into()),
+        allow_remote_host: false,
+        ..Default::default()
+    };
+    let app = build_router(AppState::new(cfg));
+
+    // Missing Host header fails closed on loopback mode.
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // /metrics requires API key when configured; lowercase "bearer" is accepted.
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").header("host", "127.0.0.1").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header("host", "127.0.0.1")
+                .header("authorization", "bearer secret-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
@@ -33,10 +73,16 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
         Some(v) => Request::builder()
             .method(method)
             .uri(uri)
+            .header("host", "127.0.0.1")
             .header("content-type", "application/json")
             .body(Body::from(v.to_string()))
             .unwrap(),
-        None => Request::builder().method(method).uri(uri).body(Body::empty()).unwrap(),
+        None => Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1")
+            .body(Body::empty())
+            .unwrap(),
     };
     let resp = app.clone().oneshot(req).await.unwrap();
     let st = resp.status();

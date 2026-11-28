@@ -1935,6 +1935,9 @@ impl HipDenseOps {
         sliding_window: u32,
         n_splits: u32,
     ) -> Result<(), HipError> {
+        if n_splits == 0 || n_splits > 8 {
+            return Err(HipError::InvalidArg(format!("attention_decode_split_meta n_splits={n_splits} out of 1..=8")));
+        }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
         let mut ptp = page_table.as_device_ptr();
@@ -2139,6 +2142,9 @@ impl HipDenseOps {
         sliding_window: u32,
         n_splits: u32,
     ) -> Result<(), HipError> {
+        if n_splits == 0 || n_splits > 8 {
+            return Err(HipError::InvalidArg(format!("attention_decode_split_meta n_splits={n_splits} out of 1..=8")));
+        }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
         let mut ptp = page_table.as_device_ptr();

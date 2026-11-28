@@ -117,7 +117,7 @@ enum Cmd {
 
 fn top_k_str(logits: &[f32], tok: &ocak_tok::Tokenizer, k: usize) -> String {
     let mut idx: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    idx.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    idx.sort_by(|a, b| b.1.total_cmp(&a.1));
     idx.truncate(k);
     idx.into_iter()
         .map(|(i, v)| format!("{i}({:?}:{v:.2})", tok.token_text(i as u32).unwrap_or("?")))
@@ -269,13 +269,13 @@ async fn main() -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("model has no Qwen3.5 NextN MTP head"))?;
             let tokens = eng.tokenizer.encode(&prompt, true, false);
             let (logits_main, h_main) = eng.eval_logits_and_hidden(&tokens)?;
-            let next1 = logits_main.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            let next1 = logits_main.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
             let draft_logits = mtp.draft_logits(&h_main, next1, tokens.len() - 1)?;
-            let draft2 = draft_logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            let draft2 = draft_logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
             let mut ext = tokens.clone();
             ext.push(next1);
             let logits_verify = eng.eval_logits(&ext)?;
-            let true2 = logits_verify.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            let true2 = logits_verify.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
             println!("Prompt: {prompt:?}");
             println!("  Main trunk next token : {next1} ({:?})", eng.tokenizer.token_text(next1).unwrap_or("?"));
             println!("  MTP draft +2 token    : {draft2} ({:?})", eng.tokenizer.token_text(draft2).unwrap_or("?"));

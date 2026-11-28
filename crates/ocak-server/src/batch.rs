@@ -38,8 +38,17 @@ impl BatchCoordinator {
         }
     }
 
+    const MAX_QUEUE_DEPTH: usize = 128;
+
     pub fn submit(self: &Arc<Self>, st: Arc<AppState>, job: BatchJob) {
-        self.queue.lock().unwrap().push_back(job);
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= Self::MAX_QUEUE_DEPTH {
+                let _ = job.done_tx.send(Err("batch queue full".into()));
+                return;
+            }
+            q.push_back(job);
+        }
         if self
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -117,7 +126,7 @@ impl BatchCoordinator {
                             Err(mpsc::error::TrySendError::Closed(_)) => false,
                         }
                     } else {
-                        true
+                        !first_job.done_tx.is_closed()
                     }
                 });
                 if let Ok(gr) = &res {
@@ -144,15 +153,13 @@ impl BatchCoordinator {
 
             // Continuous batching loop: admit newly arrived compatible jobs between every decode step!
             while !live.is_empty() {
-                // Admit any queued jobs for the same model up to MAX_BATCH_SLOTS
+                // Admit any queued jobs for the same model up to MAX_BATCH_SLOTS (avoiding HOL blocking)
                 while live.len() < MAX_BATCH_SLOTS {
                     let next_opt = {
-                        let mut q = self.queue.lock().unwrap();
-                        if q.front().map(|j| j.model_id == target_model).unwrap_or(false) {
-                            q.pop_front()
-                        } else {
-                            None
-                        }
+                        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        q.iter()
+                            .position(|j| j.model_id == target_model)
+                            .and_then(|pos| q.remove(pos))
                     };
                     let Some(job) = next_opt else { break };
                     match active.engine.open_slot(job.greq) {
@@ -178,7 +185,7 @@ impl BatchCoordinator {
 
                 let step_res = active.engine.step_slots(&mut slots_tmp, |idx, _tok, piece| {
                     if piece.is_empty() {
-                        return true;
+                        return !metas[idx].1.is_closed();
                     }
                     if let Some(tx) = &metas[idx].0 {
                         match tx.try_send(piece.to_string()) {
@@ -190,7 +197,7 @@ impl BatchCoordinator {
                             Err(mpsc::error::TrySendError::Closed(_)) => false,
                         }
                     } else {
-                        true
+                        !metas[idx].1.is_closed()
                     }
                 });
 

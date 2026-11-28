@@ -502,6 +502,14 @@ impl MtpDrafter {
 
     pub fn reset(&mut self) {
         self.kv.fill(0.0);
+        #[cfg(feature = "vulkan")]
+        if let Some(gp) = &self.gpu {
+            let _ = gp.ctx.zero_buffer(&gp.kv);
+        }
+        #[cfg(feature = "hip")]
+        if let Some(hp) = &self.hip {
+            let _ = hp.kv.zero();
+        }
     }
 
     fn mv(&self, ti: &TensorInfo, x: &[f32], y: &mut [f32]) {

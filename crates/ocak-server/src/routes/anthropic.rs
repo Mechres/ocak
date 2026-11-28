@@ -336,13 +336,17 @@ pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json
     let n = tokio::task::spawn_blocking(move || {
         static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<ocak_tok::Tokenizer>>>> = std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(Default::default);
-        let cached = cache.lock().unwrap().get(&path).cloned();
+        let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path).cloned();
         let tok = match cached {
             Some(t) => t,
             None => {
                 let gf = ocak_gguf::GgufFile::open(&path).ok()?;
                 let t = Arc::new(ocak_tok::Tokenizer::from_gguf(&gf).ok()?);
-                cache.lock().unwrap().insert(path, Arc::clone(&t));
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= 16 {
+                    guard.clear();
+                }
+                guard.insert(path, Arc::clone(&t));
                 t
             }
         };

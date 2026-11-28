@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ocak_engine::{GenRequest, SamplerParams, ThinkingCfg};
+use ocak_engine::{FinishReason, GenRequest, SamplerParams, ThinkingCfg};
 use ocak_tok::template::render;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -92,13 +92,14 @@ pub(crate) async fn chat_completions(
     if headers.get("x-ocak-tier").and_then(|v| v.to_str().ok()) == Some("fleet")
         || req.model.starts_with("fleet:")
     {
-        let body = serde_json::to_vec(&json!({
+        let Ok(body) = serde_json::to_vec(&json!({
             "model": req.model.trim_start_matches("fleet:"),
             "messages": req.messages,
             "max_tokens": req.max_tokens,
             "stream": false
-        }))
-        .unwrap();
+        })) else {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "failed to serialize request" }))).into_response();
+        };
         return match st.mergen.forward_json("/v1/chat/completions", &body).await {
             Ok((code, b)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), b).into_response(),
             Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
@@ -112,13 +113,14 @@ pub(crate) async fn chat_completions(
     if engine_kind_for(&entry) != "native-vulkan" {
         return match st.ensure_bridge(&entry).await {
             Ok(addr) => {
-                let body = serde_json::to_vec(&json!({
+                let Ok(body) = serde_json::to_vec(&json!({
                     "model": entry.id,
                     "messages": req.messages,
                     "max_tokens": req.max_tokens,
                     "stream": false
-                }))
-                .unwrap();
+                })) else {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": "failed to serialize request" }))).into_response();
+                };
                 match ocak_federation::bridges::http_request(&addr, "POST", "/v1/chat/completions", "application/json", &body).await {
                     Ok((code, b)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), b).into_response(),
                     Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
@@ -250,7 +252,10 @@ pub(crate) async fn chat_completions(
                 }
             }
             if let Ok(Ok(gr)) = done_rx.await {
-                let mut finish_reason = json!(gr.finish_reason);
+                let mut finish_reason = json!(match gr.finish_reason {
+                    FinishReason::Length => "length",
+                    FinishReason::Stop | FinishReason::Cancelled => "stop",
+                });
                 if has_tools {
                     let (r_opt, answer) = reasoning::split_reasoning(&gr.text, started_in_think);
                     if let Some(r_txt) = r_opt {
@@ -362,10 +367,16 @@ pub(crate) async fn chat_completions(
             let content_val = if clean.is_empty() { Value::Null } else { json!(clean) };
             (json!({ "role": "assistant", "content": content_val, "tool_calls": tc_json }), json!("tool_calls"))
         } else {
-            (json!({ "role": "assistant", "content": answer_text }), json!(gr.finish_reason))
+            (json!({ "role": "assistant", "content": answer_text }), json!(match gr.finish_reason {
+                FinishReason::Length => "length",
+                FinishReason::Stop | FinishReason::Cancelled => "stop",
+            }))
         }
     } else {
-        (json!({ "role": "assistant", "content": answer_text }), json!(gr.finish_reason))
+        (json!({ "role": "assistant", "content": answer_text }), json!(match gr.finish_reason {
+            FinishReason::Length => "length",
+            FinishReason::Stop | FinishReason::Cancelled => "stop",
+        }))
     };
     if let Some(r_txt) = reasoning_opt {
         if let Some(obj) = msg_obj.as_object_mut() {

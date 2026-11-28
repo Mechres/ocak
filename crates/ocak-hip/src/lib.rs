@@ -205,8 +205,10 @@ mod tests {
         pinned_in.as_mut_slice().copy_from_slice(bytemuck::cast_slice(&data));
         let mut pinned_out = ctx.alloc_pinned(data.len() * 4).unwrap();
         buf.zero_async(&stream).unwrap();
-        buf.upload_pinned_async(0, &pinned_in, data.len() * 4, &stream).unwrap();
-        buf.download_pinned_async(0, &mut pinned_out, data.len() * 4, &stream).unwrap();
+        unsafe {
+            buf.upload_pinned_async(0, &pinned_in, data.len() * 4, &stream).unwrap();
+            buf.download_pinned_async(0, &mut pinned_out, data.len() * 4, &stream).unwrap();
+        }
         stream.synchronize().unwrap();
         assert_eq!(pinned_out.as_slice(), bytemuck::cast_slice(&data));
     }

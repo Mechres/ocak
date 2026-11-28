@@ -42,8 +42,13 @@ pub(crate) async fn audio_transcriptions(
     // Native path: if a RIFF/WAVE payload is present (raw or inside multipart) and mmproj exists alongside the model, transcribe natively on Vulkan
     if let Some(riff_pos) = body.windows(12).position(|w| &w[0..4] == b"RIFF" && &w[8..12] == b"WAVE") {
         // The RIFF size field bounds the file: inside multipart, the closing boundary follows it.
-        let riff_len = u32::from_le_bytes(body[riff_pos + 4..riff_pos + 8].try_into().unwrap()) as usize + 8;
-        let wav_slice = &body[riff_pos..(riff_pos + riff_len).min(body.len())];
+        let riff_size = body
+            .get(riff_pos + 4..riff_pos + 8)
+            .and_then(|s| s.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0) as usize;
+        let wav_end = riff_pos.saturating_add(riff_size).saturating_add(8).min(body.len());
+        let wav_slice = &body[riff_pos..wav_end];
         let mmproj_path = entry.path.parent().and_then(|dir| {
             std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
                 let p = e.path();

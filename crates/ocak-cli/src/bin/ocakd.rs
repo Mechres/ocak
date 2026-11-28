@@ -63,6 +63,9 @@ async fn main() -> anyhow::Result<()> {
         api_key: args.api_key.filter(|s| !s.is_empty()),
         allow_remote_host,
     };
+    if cfg.allow_remote_host && cfg.api_key.is_none() {
+        tracing::warn!(host = %args.host, "ocakd bound to non-loopback address without --api-key; /v1/* and /metrics are unauthenticated");
+    }
     let state = AppState::new(cfg);
     state.spawn_watchdog();
     tracing::info!(models = state.catalog.len(), sleep_idle_seconds = args.sleep_idle_seconds, "ocakd catalog ready");

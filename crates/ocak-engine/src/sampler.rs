@@ -65,7 +65,25 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, logits: &mut [f32]) -> u32 {
-        let p = self.p.clone();
+        let mut p = self.p.clone();
+        if !p.repeat_penalty.is_finite() || p.repeat_penalty <= 0.0 {
+            p.repeat_penalty = 1.0;
+        }
+        if !p.frequency_penalty.is_finite() {
+            p.frequency_penalty = 0.0;
+        }
+        if !p.presence_penalty.is_finite() {
+            p.presence_penalty = 0.0;
+        }
+        if !p.temperature.is_finite() {
+            p.temperature = 0.0;
+        }
+        if !p.top_p.is_finite() || p.top_p <= 0.0 {
+            p.top_p = 1.0;
+        }
+        if !p.min_p.is_finite() || p.min_p < 0.0 {
+            p.min_p = 0.0;
+        }
         if p.repeat_last_n > 0 && (p.repeat_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0) {
             let start = self.recent.len().saturating_sub(p.repeat_last_n);
             let mut counts: std::collections::HashMap<u32, u32> = Default::default();
@@ -83,7 +101,7 @@ impl Sampler {
         if p.temperature <= 0.0 {
             return logits.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32;
         }
-        let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.partial_cmp(&a.1).unwrap();
+        let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1);
         if p.top_k > 0 && p.top_k <= 1024 {
             // Small top-k: one streaming pass keeping the k largest (no copy of the whole
             // vocabulary, no full partition).
@@ -279,6 +297,22 @@ mod tests {
         let mut s = Sampler::new(SamplerParams { repeat_penalty: 10.0, ..SamplerParams::greedy() });
         s.accept(1);
         assert_eq!(s.sample(&mut [1.0, 2.0, 1.5]), 2);
+    }
+
+    #[test]
+    fn degenerate_and_nan_params_do_not_panic() {
+        let p = SamplerParams {
+            temperature: f32::NAN,
+            top_p: f32::NAN,
+            min_p: f32::NAN,
+            repeat_penalty: 0.0,
+            frequency_penalty: f32::NAN,
+            presence_penalty: f32::NAN,
+            ..Default::default()
+        };
+        let mut s = Sampler::new(p);
+        s.accept(0);
+        assert_eq!(s.sample(&mut [1.0, 5.0, f32::NAN]), 1);
     }
 }
 

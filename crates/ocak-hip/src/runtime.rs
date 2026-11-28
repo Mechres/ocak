@@ -449,7 +449,11 @@ impl HipBuffer {
     }
 
     /// Asynchronously uploads from a pinned host buffer on `stream`.
-    pub fn upload_pinned_async(
+    ///
+    /// # Safety
+    /// `src` (and `self`) must remain alive and `src`'s contents must not be mutated until
+    /// `stream` has synchronized past this transfer.
+    pub unsafe fn upload_pinned_async(
         &self,
         byte_offset: usize,
         src: &HipPinnedBuffer,
@@ -478,7 +482,11 @@ impl HipBuffer {
     }
 
     /// Asynchronously downloads into a pinned host buffer on `stream`.
-    pub fn download_pinned_async(
+    ///
+    /// # Safety
+    /// `dst` (and `self`) must remain alive and `dst`'s contents must not be read or mutated
+    /// until `stream` has synchronized past this transfer.
+    pub unsafe fn download_pinned_async(
         &self,
         byte_offset: usize,
         dst: &mut HipPinnedBuffer,
@@ -572,7 +580,6 @@ pub struct HipPinnedBuffer {
 }
 
 unsafe impl Send for HipPinnedBuffer {}
-unsafe impl Sync for HipPinnedBuffer {}
 
 impl HipPinnedBuffer {
     pub fn size(&self) -> usize {
@@ -637,7 +644,26 @@ impl HipStream {
         self.ctx
             .api
             .check(unsafe { begin(self.raw, HIP_STREAM_CAPTURE_MODE_RELAXED) })?;
+        struct CaptureGuard<'a> {
+            stream: &'a HipStream,
+            end: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int,
+            gdestroy: unsafe extern "C" fn(*mut c_void) -> c_int,
+            armed: bool,
+        }
+        impl Drop for CaptureGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut graph: *mut c_void = ptr::null_mut();
+                    let _ = unsafe { (self.end)(self.stream.raw, &mut graph) };
+                    if !graph.is_null() {
+                        let _ = unsafe { (self.gdestroy)(graph) };
+                    }
+                }
+            }
+        }
+        let mut guard = CaptureGuard { stream: self, end, gdestroy, armed: true };
         let body_res = f(self);
+        guard.armed = false;
         let mut graph: *mut c_void = ptr::null_mut();
         let end_rc = unsafe { end(self.raw, &mut graph) };
         if let Err(e) = body_res {
