@@ -2,6 +2,7 @@
 //! `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`.
 //! Compiled on demand via `libhiprtc` (with on-disk HSACO cache) so non-IQ models pay zero
 //! compile/load overhead.
+#![allow(clippy::too_many_arguments)]
 use crate::ffi::HipError;
 use crate::kernels::HipWType;
 use crate::runtime::{HipBuffer, HipContext, HipFunction, HipModule, HipStream};
@@ -9,28 +10,6 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 pub const IQ_KERNELS_SRC: &str = r#"
-typedef unsigned char      u8;
-typedef unsigned short     u16;
-typedef unsigned int       u32;
-typedef unsigned long long u64;
-typedef int                i32;
-typedef signed char        i8;
-
-struct __align__(16) u32x4 { u32 x, y, z, w; };
-struct __align__(16) f32x4 { float x, y, z, w; };
-
-__device__ __forceinline__ float f16_bits_to_f32(u16 h) {
-    union { u16 u; _Float16 f; } v;
-    v.u = h;
-    return (float)v.f;
-}
-
-__device__ __forceinline__ float f16at(const u32* __restrict__ w32, u32 byte_off) {
-    u32 word = w32[byte_off >> 2];
-    u16 h = (u16)(word >> ((byte_off & 2u) << 3));
-    return f16_bits_to_f32(h);
-}
-
 __device__ __forceinline__ u32 u16at(const u32* __restrict__ w32, u32 byte_off) {
     return (w32[byte_off >> 2] >> ((byte_off & 2u) << 3)) & 0xFFFFu;
 }
@@ -41,16 +20,6 @@ __device__ __forceinline__ u32 byte_at(const u32* __restrict__ w32, u32 byte_off
 
 __device__ __forceinline__ u32 byte_of(u32 w4, u32 i) {
     return (w4 >> (8u * i)) & 0xFFu;
-}
-
-__device__ __forceinline__ u32 bytes4(const u32* __restrict__ w32, u32 byte_off) {
-    u32 a = byte_off >> 2;
-    u32 sh = (byte_off & 3u) << 3;
-    return (w32[a] >> sh) | ((w32[a + 1u] << 1u) << (31u - sh));
-}
-
-__device__ __forceinline__ u32 sub_bytes(u32 x, u32 c) {
-    return ((x | 0x80808080u) - c) ^ 0x80808080u;
 }
 
 __device__ __forceinline__ u32 pack4(i32 a, i32 b, i32 c, i32 e) {
@@ -65,20 +34,6 @@ __device__ __forceinline__ u32 apply_signs4(u32 g, u32 bits) {
 
 __device__ __forceinline__ u32 neg_bytes(u32 g, u32 m) {
     return (g ^ m) + ((m >> 7) & 0x01010101u);
-}
-
-__device__ __forceinline__ i32 sdot4(u32 a, u32 b, i32 acc) {
-    return __builtin_amdgcn_sdot4((i32)a, (i32)b, acc, false);
-}
-
-__device__ __forceinline__ i32 sdot4_zero(u32 a, u32 b) {
-    i32 dst;
-    asm("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(dst) : "v"(a), "v"(b));
-    return dst;
-}
-
-__device__ __forceinline__ void lds_barrier() {
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
 
 // ---------------------------------------------------------------------------
@@ -1127,7 +1082,9 @@ pub struct HipIqKernels {
 
 impl HipIqKernels {
     pub fn compile(ctx: &Arc<HipContext>) -> Result<Self, HipError> {
-        let module = Arc::new(ctx.compile_module(IQ_KERNELS_SRC, "ocak_hip_iq_kernels.hip", &[])?);
+        let opts = crate::rtc::matmul_fast_math_opts();
+        let src = crate::prelude::with_prelude(IQ_KERNELS_SRC, false);
+        let module = Arc::new(ctx.compile_module(&src, "ocak_hip_iq_kernels.hip", opts)?);
         let get = |name: &str| module.function(name);
         Ok(Self {
             qmv1_iq1_s: get("qmv1_iq1_s")?,
@@ -1193,6 +1150,10 @@ impl HipIqKernels {
         m: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        ty.validate_k(k)?;
+        if batch == 0 || batch > 8 {
+            return Err(HipError::InvalidArg(format!("iq qmv batch={batch} out of 1..=8")));
+        }
         let rb = ty.row_bytes(k);
         if batch == 1 || batch == 2 || batch == 3 {
             let func = match (batch, ty) {
@@ -1256,6 +1217,10 @@ impl HipIqKernels {
         m: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        ty.validate_k(k)?;
+        if batch == 0 {
+            return Err(HipError::InvalidArg("iq qmm batch must be > 0".into()));
+        }
         if batch <= 8 {
             return self.qmv(ty, stream, w, xq, xsc, y, tbl, k, m, batch);
         }
@@ -1275,20 +1240,8 @@ impl HipIqKernels {
         let gy = batch.div_ceil(128);
         let kblocks = k / 32;
         let out_elems = (batch as usize) * (m as usize);
-        let n_splits = if let Some(sb) = split_buf {
-            if gx * gy < 40 && kblocks >= 16 {
-                let target = 64u32.div_ceil(gx * gy).clamp(1, 8);
-                let max_by_k = (kblocks / 8).max(1);
-                let max_by_buf = (sb.size() / (out_elems * 4).max(1)) as u32;
-                target.min(max_by_k).min(max_by_buf).max(1)
-            } else {
-                1
-            }
-        } else {
-            1
-        };
-        if n_splits > 1 {
-            let sb = split_buf.unwrap();
+        let n_splits = crate::prelude::compute_split_k(gx, gy, kblocks, out_elems, split_buf);
+        if let Some(sb) = split_buf.filter(|_| n_splits > 1) {
             self.launch_qmm_split(func, stream, w, xq, xsc, sb, tbl, k, m, ty.row_bytes(k), batch, n_splits)?;
             let mut pp = sb.as_device_ptr();
             let mut yp = y.as_device_ptr();

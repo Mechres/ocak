@@ -39,10 +39,7 @@ jobs:
       - name: MTP losslessness (greedy, MTP on == OCAK_DISABLE_MTP=1)
         run: ci/mtp_lossless.sh vk
 
-      - name: MTP losslessness (HIP, known failing)
-        # HIP batch verify is not bitwise-identical to HIP decode yet (pre-existing; diverges
-        # after ~15 lines on RVN-IQ2_S). Reported but not blocking until that is fixed.
-        continue-on-error: true
+      - name: MTP losslessness (HIP, greedy, MTP on == OCAK_DISABLE_MTP=1)
         run: ci/mtp_lossless.sh hip
 
       - name: Benchmark

@@ -10,9 +10,28 @@ use crate::ffi::{
     HIP_STREAM_NON_BLOCKING,
 };
 use crate::rtc::Hiprtc;
+use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// Process-wide lock separating synchronous HIP memory operations (`hipMemcpy`, `hipMemset`)
+/// from `hipStreamBeginCapture..hipStreamEndCapture` so concurrent threads cannot hit
+/// `hipErrorStreamCaptureImplicit (906)`.
+static CAPTURE_LOCK: RwLock<()> = RwLock::new(());
+
+thread_local! {
+    static IN_CAPTURE: Cell<usize> = const { Cell::new(0) };
+}
+
+fn acquire_sync_mem_guard() -> Result<std::sync::RwLockReadGuard<'static, ()>, HipError> {
+    if IN_CAPTURE.with(|c| c.get() > 0) {
+        return Err(HipError::InvalidArg(
+            "synchronous HIP memory operation called during stream capture".into(),
+        ));
+    }
+    Ok(CAPTURE_LOCK.read().unwrap_or_else(|e| e.into_inner()))
+}
 
 /// Extra trailing bytes allocated on every `HipBuffer` so unaligned 32-bit funnel-shift loads
 /// at the end of quantized rows never read past the allocation.
@@ -21,7 +40,7 @@ const BUFFER_TAIL_PAD: usize = 16;
 pub struct HipContext {
     pub(crate) api: HipApi,
     pub info: DeviceInfo,
-    rtc: OnceLock<Result<Hiprtc, String>>,
+    rtc: OnceLock<Result<Hiprtc, (bool, String)>>,
 }
 
 impl HipContext {
@@ -259,10 +278,16 @@ impl HipContext {
     }
 
     fn rtc(&self) -> Result<&Hiprtc, HipError> {
-        let res = self.rtc.get_or_init(|| Hiprtc::load().map_err(|e| e.to_string()));
+        let res = self.rtc.get_or_init(|| {
+            Hiprtc::load().map_err(|e| match e {
+                HipError::RtcUnavailable => (true, String::new()),
+                other => (false, other.to_string()),
+            })
+        });
         match res {
             Ok(r) => Ok(r),
-            Err(_) => Err(HipError::RtcUnavailable),
+            Err((true, _)) => Err(HipError::RtcUnavailable),
+            Err((false, msg)) => Err(HipError::Symbol(msg.clone())),
         }
     }
 }
@@ -276,27 +301,25 @@ fn query_device_info(api: &HipApi, device_id: i32) -> Result<DeviceInfo, HipErro
             device_id,
         )
     })?;
+    name_buf[name_buf.len() - 1] = 0;
     let name = unsafe { CStr::from_ptr(name_buf.as_ptr() as *const c_char) }
         .to_string_lossy()
         .into_owned();
 
-    let attr = |a: c_int| -> i32 {
+    let attr = |a: c_int| -> Result<i32, HipError> {
         let mut v: c_int = 0;
-        let rc = unsafe { (api.device_get_attr)(&mut v, a, device_id) };
-        if rc == 0 { v } else { 0 }
+        api.check(unsafe { (api.device_get_attr)(&mut v, a, device_id) })?;
+        Ok(v)
     };
 
     let mut gcn_arch_name = String::new();
     if let Some(get_props) = api.get_device_props_r0600 {
         let mut raw = vec![0u8; HIP_PROP_R0600_MIN_SIZE];
-        let rc = unsafe { get_props(raw.as_mut_ptr() as *mut c_void, device_id) };
-        if rc == 0 {
-            let slice = &raw[HIP_PROP_R0600_GCN_ARCH_OFFSET
-                ..HIP_PROP_R0600_GCN_ARCH_OFFSET + HIP_PROP_R0600_GCN_ARCH_LEN];
-            if let Some(nul) = slice.iter().position(|&b| b == 0) {
-                gcn_arch_name = String::from_utf8_lossy(&slice[..nul]).into_owned();
-            }
-        }
+        api.check(unsafe { get_props(raw.as_mut_ptr() as *mut c_void, device_id) })?;
+        let slice = &raw[HIP_PROP_R0600_GCN_ARCH_OFFSET
+            ..HIP_PROP_R0600_GCN_ARCH_OFFSET + HIP_PROP_R0600_GCN_ARCH_LEN];
+        let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        gcn_arch_name = String::from_utf8_lossy(&slice[..nul]).into_owned();
     }
     let gfx_arch = gcn_arch_name
         .split(':')
@@ -306,20 +329,20 @@ fn query_device_info(api: &HipApi, device_id: i32) -> Result<DeviceInfo, HipErro
 
     let mut free_vram_bytes: usize = 0;
     let mut total_vram_bytes: usize = 0;
-    let _ = unsafe { (api.mem_get_info)(&mut free_vram_bytes, &mut total_vram_bytes) };
+    api.check(unsafe { (api.mem_get_info)(&mut free_vram_bytes, &mut total_vram_bytes) })?;
 
     Ok(DeviceInfo {
         device_id,
         name,
         gcn_arch_name,
         gfx_arch,
-        warp_size: attr(HIP_ATTR_WARP_SIZE),
-        cu_count: attr(HIP_ATTR_MULTIPROCESSOR_COUNT),
-        max_shared_mem_per_block: attr(HIP_ATTR_MAX_SHARED_MEM_PER_BLOCK),
-        clock_khz: attr(HIP_ATTR_CLOCK_RATE),
-        mem_clock_khz: attr(HIP_ATTR_MEM_CLOCK_RATE),
-        mem_bus_width_bits: attr(HIP_ATTR_MEM_BUS_WIDTH),
-        l2_cache_bytes: attr(HIP_ATTR_L2_CACHE_SIZE),
+        warp_size: attr(HIP_ATTR_WARP_SIZE)?,
+        cu_count: attr(HIP_ATTR_MULTIPROCESSOR_COUNT)?,
+        max_shared_mem_per_block: attr(HIP_ATTR_MAX_SHARED_MEM_PER_BLOCK)?,
+        clock_khz: attr(HIP_ATTR_CLOCK_RATE)?,
+        mem_clock_khz: attr(HIP_ATTR_MEM_CLOCK_RATE)?,
+        mem_bus_width_bits: attr(HIP_ATTR_MEM_BUS_WIDTH)?,
+        l2_cache_bytes: attr(HIP_ATTR_L2_CACHE_SIZE)?,
         total_vram_bytes,
         free_vram_bytes,
     })
@@ -414,6 +437,7 @@ impl HipBuffer {
         if src.is_empty() {
             return Ok(());
         }
+        let _guard = acquire_sync_mem_guard()?;
         let dst = self.device_ptr_at(byte_offset)?;
         self.alloc.ctx.api.check(unsafe {
             (self.alloc.ctx.api.memcpy)(dst, src.as_ptr() as *const c_void, src.len(), MemcpyKind::H2D.raw())
@@ -437,6 +461,7 @@ impl HipBuffer {
         if dst.is_empty() {
             return Ok(());
         }
+        let _guard = acquire_sync_mem_guard()?;
         let src = self.device_ptr_at(byte_offset)?;
         self.alloc.ctx.api.check(unsafe {
             (self.alloc.ctx.api.memcpy)(
@@ -519,6 +544,7 @@ impl HipBuffer {
         if self.size == 0 {
             return Ok(());
         }
+        let _guard = acquire_sync_mem_guard()?;
         self.alloc
             .ctx
             .api
@@ -633,14 +659,27 @@ impl HipStream {
     where
         F: FnOnce(&HipStream) -> Result<(), HipError>,
     {
-        let (Some(begin), Some(end), Some(inst), Some(gdestroy)) = (
+        let (Some(begin), Some(end), Some(inst), Some(gdestroy), Some(_launch), Some(_exec_destroy)) = (
             self.ctx.api.stream_begin_capture,
             self.ctx.api.stream_end_capture,
             self.ctx.api.graph_instantiate,
             self.ctx.api.graph_destroy,
+            self.ctx.api.graph_launch,
+            self.ctx.api.graph_exec_destroy,
         ) else {
             return Err(HipError::Symbol("HIP graph APIs unavailable".into()));
         };
+
+        let _cap_lock = CAPTURE_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        struct InCaptureGuard;
+        impl Drop for InCaptureGuard {
+            fn drop(&mut self) {
+                IN_CAPTURE.with(|c| c.set(c.get().saturating_sub(1)));
+            }
+        }
+        IN_CAPTURE.with(|c| c.set(c.get() + 1));
+        let _in_cap = InCaptureGuard;
+
         self.ctx
             .api
             .check(unsafe { begin(self.raw, HIP_STREAM_CAPTURE_MODE_RELAXED) })?;
@@ -661,21 +700,35 @@ impl HipStream {
                 }
             }
         }
+        struct GraphGuard {
+            graph: *mut c_void,
+            gdestroy: unsafe extern "C" fn(*mut c_void) -> c_int,
+        }
+        impl Drop for GraphGuard {
+            fn drop(&mut self) {
+                if !self.graph.is_null() {
+                    let _ = unsafe { (self.gdestroy)(self.graph) };
+                    self.graph = ptr::null_mut();
+                }
+            }
+        }
         let mut guard = CaptureGuard { stream: self, end, gdestroy, armed: true };
         let body_res = f(self);
         guard.armed = false;
-        let mut graph: *mut c_void = ptr::null_mut();
-        let end_rc = unsafe { end(self.raw, &mut graph) };
-        if let Err(e) = body_res {
-            if !graph.is_null() {
-                let _ = unsafe { gdestroy(graph) };
-            }
-            return Err(e);
-        }
+        let mut raw_graph: *mut c_void = ptr::null_mut();
+        let end_rc = unsafe { end(self.raw, &mut raw_graph) };
+        let graph_guard = GraphGuard { graph: raw_graph, gdestroy };
+        body_res?;
         self.ctx.api.check(end_rc)?;
+        if graph_guard.graph.is_null() {
+            return Err(HipError::Api {
+                code: -1,
+                msg: "hipStreamEndCapture returned null graph".into(),
+            });
+        }
         let mut exec: *mut c_void = ptr::null_mut();
-        let inst_rc = unsafe { inst(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0) };
-        let _ = unsafe { gdestroy(graph) };
+        let inst_rc = unsafe { inst(&mut exec, graph_guard.graph, ptr::null_mut(), ptr::null_mut(), 0) };
+        drop(graph_guard);
         self.ctx.api.check(inst_rc)?;
         Ok(HipGraphExec {
             ctx: Arc::clone(&self.ctx),

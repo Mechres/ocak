@@ -838,6 +838,7 @@ impl HipExec {
         self.ops
             .rms_norm_q8(s, &self.x, &self.layers[0].attn_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
 
+        let trace = std::env::var_os("OCAK_HIP_TRACE_LAYERS").is_some();
         for (li, l) in self.layers.iter().enumerate() {
             match &l.mixer {
                 HipMixer::FullAttn {
@@ -967,6 +968,14 @@ impl HipExec {
             } else {
                 self.ops.add_rms_norm_q8(s, &self.x, &self.o, next_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
             }
+            if trace {
+                s.synchronize()?;
+                let mut v = vec![0f32; self.cfg.n_embd];
+                self.xn.download_at(0, bytemuck::cast_slice_mut(&mut v))?;
+                let sum: f64 = v.iter().map(|&x| x as f64).sum();
+                let hash: u64 = v.iter().fold(0u64, |acc, &x| acc.wrapping_mul(1315423911).wrapping_add(x.to_bits() as u64));
+                eprintln!("[trace decode] L{li:02} sum={sum:.6} hash={hash:016x} first4={:?}", &v[..4]);
+            }
         }
 
         let head = self.output.as_ref().unwrap_or(&self.embd);
@@ -1051,6 +1060,7 @@ impl HipExec {
         self.kernels
             .rms_norm(s, &self.x, &self.layers[0].attn_norm, &self.xn, ne, b, eps)?;
 
+        let trace = std::env::var_os("OCAK_HIP_TRACE_LAYERS").is_some();
         for (li, l) in self.layers.iter().enumerate() {
             match &l.mixer {
                 HipMixer::FullAttn {
@@ -1108,10 +1118,26 @@ impl HipExec {
                     let kv_off = *kv_layer_idx * self.layer_stride_bytes;
                     let kv_dim = *n_head_kv * hd;
                     self.ops.kv_write_or_meta(s, &self.k, &self.v, &self.kv, kv_off, &self.pt_buf, pos0 as u32, meta, kv_dim, b)?;
-                    self.ops.attention_prefill_or_meta(
-                        s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.attn,
-                        nh, *n_head_kv, hd, pos0 as u32, meta, *sliding_window, b,
-                    )?;
+                    if snap_after && batch <= MAX_VERIFY {
+                        // Use the exact same 8-way split-K attention + merge as 1-token decode
+                        // so MTP verify is bitwise-identical to single-token decode.
+                        let row_bytes = (nh as usize) * (hd as usize) * 4;
+                        for t in 0..batch {
+                            let q_t = self.q.sub_buffer(t * row_bytes, row_bytes)?;
+                            let out_t = self.attn.sub_buffer(t * row_bytes, row_bytes)?;
+                            let p_arg = if use_meta { t as u32 } else { (pos0 + t) as u32 };
+                            self.ops.attention_decode_split_or_meta(
+                                s, &q_t, &self.kv, kv_off, &self.pt_buf, p_arg, meta,
+                                &self.attn_part_out, &self.attn_part_ml, &out_t,
+                                nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS,
+                            )?;
+                        }
+                    } else {
+                        self.ops.attention_prefill_or_meta(
+                            s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.attn,
+                            nh, *n_head_kv, hd, pos0 as u32, meta, *sliding_window, b,
+                        )?;
+                    }
 
                     if *gated_q {
                         self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, b * nh * hd)?;
@@ -1230,6 +1256,14 @@ impl HipExec {
                 &self.out_norm
             };
             self.ops.add_rms_norm(s, &self.x, &self.o, next_norm, &self.xn, ne, b, eps)?;
+            if trace && !use_meta {
+                s.synchronize()?;
+                let mut v = vec![0f32; self.cfg.n_embd];
+                self.xn.download_at(0, bytemuck::cast_slice_mut(&mut v))?;
+                let sum: f64 = v.iter().map(|&x| x as f64).sum();
+                let hash: u64 = v.iter().fold(0u64, |acc, &x| acc.wrapping_mul(1315423911).wrapping_add(x.to_bits() as u64));
+                eprintln!("[trace batch={b}] L{li:02} tok0 sum={sum:.6} hash={hash:016x} first4={:?}", &v[..4]);
+            }
         }
         Ok(())
     }
@@ -1285,18 +1319,22 @@ impl Executor for HipExec {
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         let meta = [token, pos as u32];
         self.set_step_meta(meta).map_err(map_e)?;
-        if self.graph_logits.is_none() {
-            let g = self
-                .stream
-                .capture_graph(|s| self.record_decode_step(s, false))
+        if std::env::var_os("OCAK_HIP_TRACE_LAYERS").is_some() {
+            self.record_decode_step(&self.stream, false).map_err(map_e)?;
+        } else {
+            if self.graph_logits.is_none() {
+                let g = self
+                    .stream
+                    .capture_graph(|s| self.record_decode_step(s, false))
+                    .map_err(map_e)?;
+                self.graph_logits = Some(g);
+            }
+            self.graph_logits
+                .as_ref()
+                .unwrap()
+                .launch(&self.stream)
                 .map_err(map_e)?;
-            self.graph_logits = Some(g);
         }
-        self.graph_logits
-            .as_ref()
-            .unwrap()
-            .launch(&self.stream)
-            .map_err(map_e)?;
         self.stream.synchronize().map_err(map_e)?;
         if out.hidden {
             self.xn
@@ -2053,5 +2091,123 @@ impl Executor for HipExec {
 
     fn hidden(&self) -> &[f32] {
         &self.hidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ModelConfig;
+    use ocak_gguf::GgufFile;
+    use std::path::PathBuf;
+
+    fn find_test_model() -> Option<PathBuf> {
+        if let Ok(p) = std::env::var("OCAK_HIP_TEST_MODEL") {
+            let pb = PathBuf::from(p);
+            if pb.exists() {
+                return Some(pb);
+            }
+        }
+        let dir = std::env::var("OCAK_MODELS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("models"));
+        for name in ["Qwen3.5-4B-Q4_K_M.gguf", "RVN-IQ2_S-mtp.gguf", "minicpm5-2b-abliterated-Q4_K_M.gguf"] {
+            let p = dir.join(name);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn hip_decode_matches_verify_bitwise() {
+        let Some(model_path) = find_test_model() else {
+            eprintln!("skipping hip_decode_matches_verify_bitwise: no test model found");
+            return;
+        };
+        let g = Arc::new(GgufFile::open(&model_path).unwrap());
+        let cfg = ModelConfig::from_gguf(&g).unwrap();
+        let mut exec = match HipExec::new(Arc::clone(&g), cfg.clone(), 16) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("skipping hip_decode_matches_verify_bitwise: {e}");
+                return;
+            }
+        };
+
+        let pt: Vec<u32> = (0..16).collect();
+        let prompt = [1u32, 42, 100, 200, 300, 400];
+        let test_toks = [500u32, 600, 700, 800];
+
+        for n in 2..=4 {
+            let toks = &test_toks[..n];
+            // Path A: single-token decode (n calls)
+            exec.reset_recurrent().unwrap();
+            exec.forward_batch(&prompt, 0, &pt, Out { logits: false, hidden: false }).unwrap();
+            let mut dec_logits = Vec::with_capacity(n);
+            let mut dec_hiddens = Vec::with_capacity(n);
+            for (i, &tok) in toks.iter().enumerate() {
+                exec.forward(tok, prompt.len() + i, &pt, Out { logits: true, hidden: true }).unwrap();
+                dec_logits.push(exec.logits().to_vec());
+                dec_hiddens.push(exec.hidden().to_vec());
+            }
+
+            // Path B: batched verify_logits (1 call of n tokens)
+            exec.reset_recurrent().unwrap();
+            exec.forward_batch(&prompt, 0, &pt, Out { logits: false, hidden: false }).unwrap();
+            let (ver_logits, ver_hiddens) = exec
+                .forward_verify_logits(toks, prompt.len(), &pt)
+                .unwrap()
+                .expect("verify_logits returned None");
+
+            // Also check verify_argmax matches decode argmax
+            exec.reset_recurrent().unwrap();
+            exec.forward_batch(&prompt, 0, &pt, Out { logits: false, hidden: false }).unwrap();
+            let (ver_argmax, _) = exec
+                .forward_verify_argmax(toks, prompt.len(), &pt)
+                .unwrap()
+                .expect("verify_argmax returned None");
+
+            for i in 0..n {
+                let mut h_diffs = 0usize;
+                let mut h_max_abs = 0.0f32;
+                let mut h_max_ulp = 0u32;
+                for (&a, &b) in dec_hiddens[i].iter().zip(&ver_hiddens[i]) {
+                    if a.to_bits() != b.to_bits() {
+                        h_diffs += 1;
+                        h_max_abs = h_max_abs.max((a - b).abs());
+                        h_max_ulp = h_max_ulp.max(a.to_bits().abs_diff(b.to_bits()));
+                    }
+                }
+                let mut l_diffs = 0usize;
+                let mut l_max_abs = 0.0f32;
+                let mut l_max_ulp = 0u32;
+                for (&a, &b) in dec_logits[i].iter().zip(&ver_logits[i]) {
+                    if a.to_bits() != b.to_bits() {
+                        l_diffs += 1;
+                        l_max_abs = l_max_abs.max((a - b).abs());
+                        l_max_ulp = l_max_ulp.max(a.to_bits().abs_diff(b.to_bits()));
+                    }
+                }
+                let dec_top = dec_logits[i]
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(idx, _)| idx as u32)
+                    .unwrap();
+                assert_eq!(
+                    h_diffs, 0,
+                    "n={n} tok[{i}] hidden mismatch ({} diffs, max_abs={h_max_abs:.3e}, max_ulp={h_max_ulp}) on {}",
+                    h_diffs, model_path.display()
+                );
+                assert_eq!(
+                    l_diffs, 0,
+                    "n={n} tok[{i}] logits mismatch ({} diffs, max_abs={l_max_abs:.3e}, max_ulp={l_max_ulp}) on {}",
+                    l_diffs, model_path.display()
+                );
+                assert_eq!(dec_top, ver_argmax[i], "n={n} tok[{i}] argmax mismatch");
+            }
+        }
     }
 }

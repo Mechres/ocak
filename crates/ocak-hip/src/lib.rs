@@ -6,6 +6,7 @@ pub mod hybrid_ops;
 pub mod iq_kernels;
 pub mod kernels;
 pub mod moe_ops;
+pub mod prelude;
 pub mod rtc;
 pub mod runtime;
 
@@ -99,9 +100,9 @@ mod tests {
             }
             GgmlType::NVFP4 => {
                 for blk in v.chunks_exact_mut(bb) {
-                    for s in 0..4 {
+                    for b in &mut blk[..4] {
                         // Valid ue4m3 scale in [0x10..0x4F] (small positive exponents, no NaN/zero)
-                        blk[s] = 0x18 + (rng.next() % 0x28) as u8;
+                        *b = 0x18 + (rng.next() % 0x28) as u8;
                     }
                 }
             }
@@ -165,15 +166,9 @@ mod tests {
         v
     }
 
-    // ROCm's synchronous `hipMemcpy` (used by `buffer_from_slice`/`download`) fails with
-    // `hipErrorStreamCaptureImplicit (906)` if another thread in the same process is inside
-    // `hipStreamBeginCapture`. Serialize GPU tests within this test binary.
-    static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn try_ctx() -> Option<(std::sync::MutexGuard<'static, ()>, std::sync::Arc<HipContext>)> {
-        let guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fn try_ctx() -> Option<((), std::sync::Arc<HipContext>)> {
         match HipContext::new(0) {
-            Ok(c) => Some((guard, c)),
+            Ok(c) => Some(((), c)),
             Err(HipError::Unavailable) => None,
             Err(e) => panic!("HIP init failed: {e}"),
         }
@@ -798,5 +793,170 @@ mod tests {
                 assert!((out_grp_q8[idx] - ref_v).abs() < 0.02 * scale, "{ty:?} qmm_grouped_q8 mismatch: {} vs {ref_v} (scale={scale})", out_grp_q8[idx]);
             }
         }
+    }
+
+    #[test]
+    fn offline_rtc_cache_and_gfx_arch_validation() {
+        // gfx_arch validation
+        assert!(rtc::validate_gfx_arch("gfx1031").is_ok());
+        assert!(rtc::validate_gfx_arch("gfx1100").is_ok());
+        assert!(rtc::validate_gfx_arch("").is_err());
+        assert!(rtc::validate_gfx_arch("gfx").is_err());
+        assert!(rtc::validate_gfx_arch("sm_89").is_err());
+        assert!(rtc::validate_gfx_arch("gfx1031:xnack-").is_err());
+
+        // cache_key distinguishes version, arch, unit_name, opts, source
+        let k1 = rtc::cache_key((6, 2), "gfx1031", "a.hip", &["-O3"], "src");
+        let k2 = rtc::cache_key((6, 3), "gfx1031", "a.hip", &["-O3"], "src");
+        let k3 = rtc::cache_key((6, 2), "gfx1100", "a.hip", &["-O3"], "src");
+        let k4 = rtc::cache_key((6, 2), "gfx1031", "b.hip", &["-O3"], "src");
+        let k5 = rtc::cache_key((6, 2), "gfx1031", "a.hip", &["-O2"], "src");
+        let k6 = rtc::cache_key((6, 2), "gfx1031", "a.hip", &["-O3"], "src2");
+        for other in [&k2, &k3, &k4, &k5, &k6] {
+            assert_ne!(&k1, other);
+        }
+
+        // cache write/read/corrupt/concurrent
+        let dir = std::env::temp_dir().join(format!("ocak-hip-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("test.hsaco");
+        let payload = b"fake-hsaco-payload-bytes-0123456789".to_vec();
+        rtc::write_cache_file(&path, &payload).unwrap();
+        assert_eq!(rtc::read_cache_file(&path).as_deref(), Some(payload.as_slice()));
+
+        // Corrupt magic
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[0] ^= 0xFF;
+        std::fs::write(&path, &raw).unwrap();
+        assert!(rtc::read_cache_file(&path).is_none());
+
+        // Corrupt payload byte (sha256 mismatch)
+        rtc::write_cache_file(&path, &payload).unwrap();
+        let mut raw = std::fs::read(&path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        std::fs::write(&path, &raw).unwrap();
+        assert!(rtc::read_cache_file(&path).is_none());
+
+        // Truncated file
+        raw.truncate(12);
+        std::fs::write(&path, &raw).unwrap();
+        assert!(rtc::read_cache_file(&path).is_none());
+
+        // Concurrent writers
+        let p_ref = &path;
+        let pay_ref = &payload;
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(move || {
+                    for _ in 0..10 {
+                        rtc::write_cache_file(p_ref, pay_ref).unwrap();
+                        if let Some(got) = rtc::read_cache_file(p_ref) {
+                            assert_eq!(got, *pay_ref);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(rtc::read_cache_file(&path).as_deref(), Some(payload.as_slice()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hip_phase1_safety_canary_tails_geometry_nan() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let stream = ctx.create_stream().unwrap();
+        let ops = HipDenseOps::compile(&ctx).unwrap();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+
+        // 1. MoE group canary test: 10 entries all mapped to expert 0 with cap = 3
+        let n_groups = 4u32;
+        let cap = 3u32;
+        let ids_host = vec![0u32; 10];
+        let list_elems = (n_groups + n_groups * cap) as usize;
+        let canary_elems = 16usize;
+        let canary_val = 0xDEAD_BEEFu32;
+        let mut init_list = vec![0u32; list_elems + canary_elems];
+        for v in &mut init_list[list_elems..] {
+            *v = canary_val;
+        }
+        let bids = ctx.buffer_from_slice(&ids_host).unwrap();
+        let blist_full = ctx.buffer_from_slice(&init_list).unwrap();
+        let blist = blist_full.sub_buffer(0, list_elems * 4).unwrap();
+        moe.moe_group(&stream, &bids, &blist, 10, n_groups, cap).unwrap();
+        stream.synchronize().unwrap();
+        let mut out_list = vec![0u32; list_elems + canary_elems];
+        blist_full.download(bytemuck::cast_slice_mut(&mut out_list)).unwrap();
+        assert_eq!(out_list[0], cap, "count must be clamped to cap");
+        assert!(out_list[list_elems..].iter().all(|&v| v == canary_val), "canary corrupted!");
+        // Invalid cap / undersized list rejected
+        assert!(moe.moe_group(&stream, &bids, &blist, 10, n_groups, 0).is_err());
+        let small = blist_full.sub_buffer(0, 8).unwrap();
+        assert!(moe.moe_group(&stream, &bids, &small, 10, n_groups, cap).is_err());
+
+        // 2. 37-element tail test for swiglu_q8, mul_sigmoid_q8, mul_head_sigmoid_q8, shortconv_step_q8
+        let n = 37usize;
+        let n_blks = n.div_ceil(32);
+        let mut rng = Lcg(4242);
+        let gate: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let up: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let bg = ctx.buffer_from_slice(&gate).unwrap();
+        let bu = ctx.buffer_from_slice(&up).unwrap();
+        let bout = ctx.alloc_buffer(n * 4).unwrap();
+        let bxq = ctx.alloc_buffer(n_blks * 32).unwrap();
+        let bxsc = ctx.alloc_buffer(n_blks * 16).unwrap();
+        ops.swiglu_q8(&stream, &bg, &bu, &bout, &bxq, &bxsc, n as u32).unwrap();
+        stream.synchronize().unwrap();
+        let mut swi_gpu = vec![0f32; n];
+        bout.download(bytemuck::cast_slice_mut(&mut swi_gpu)).unwrap();
+        for i in 0..n {
+            let ref_v = (gate[i] / (1.0 + (-gate[i]).exp())) * up[i];
+            assert!((swi_gpu[i] - ref_v).abs() < 1e-4, "swiglu_q8 tail[{i}]: gpu={} ref={ref_v}", swi_gpu[i]);
+        }
+
+        // mul_sigmoid_q8 on 37 elements
+        let bx = ctx.buffer_from_slice(&up).unwrap();
+        hops.mul_sigmoid_q8(&stream, &bx, &bg, &bxq, &bxsc, n as u32).unwrap();
+        stream.synchronize().unwrap();
+        let mut ms_gpu = vec![0f32; n];
+        bx.download(bytemuck::cast_slice_mut(&mut ms_gpu)).unwrap();
+        for i in 0..n {
+            let ref_v = up[i] * (1.0 / (1.0 + (-gate[i]).exp()));
+            assert!((ms_gpu[i] - ref_v).abs() < 1e-4, "mul_sigmoid_q8 tail[{i}]");
+        }
+
+        // 3. Geometry validation rejects invalid arguments
+        let dummy = ctx.alloc_buffer(256).unwrap();
+        assert!(ops.attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 3, 64, 0, 0, 1).is_err());
+        assert!(ops.attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 2, 512, 0, 0, 1).is_err());
+        assert!(hops.shortconv_step(&stream, &dummy, &dummy, &dummy, &dummy, 32, 10, 1).is_err());
+        assert!(hops.deltanet_step(&stream, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, 2, 4, 256, 1e-5, 1).is_err());
+        assert!(moe.situ(&stream, &dummy, 0, &dummy, 0, 32, 1.0, 0.0, 0.0).is_err());
+        assert!(kernels.qmv(HipWType::Q4K, &stream, &dummy, &dummy, &dummy, &dummy, &dummy, 100, 4, 1).is_err());
+
+        // 4. NaN policy for argmax: NaNs ignored, finite value wins; all-NaN returns 0
+        let logits_nan = vec![f32::NAN, -1000.0f32, f32::NAN, -500.0f32, f32::NAN];
+        let bl = ctx.buffer_from_slice(&logits_nan).unwrap();
+        let bpv = ctx.alloc_buffer(256 * 4).unwrap();
+        let bpi = ctx.alloc_buffer(256 * 4).unwrap();
+        let bout_i = ctx.alloc_buffer(4).unwrap();
+        ops.argmax(&stream, &bl, &bpv, &bpi, &bout_i, logits_nan.len() as u32).unwrap();
+        stream.synchronize().unwrap();
+        let mut idx = [99u32];
+        bout_i.download(bytemuck::cast_slice_mut(&mut idx)).unwrap();
+        assert_eq!(idx[0], 3, "argmax must pick finite -500.0 over NaNs");
+
+        let all_nan = vec![f32::NAN; 16];
+        let bl2 = ctx.buffer_from_slice(&all_nan).unwrap();
+        ops.argmax(&stream, &bl2, &bpv, &bpi, &bout_i, all_nan.len() as u32).unwrap();
+        stream.synchronize().unwrap();
+        bout_i.download(bytemuck::cast_slice_mut(&mut idx)).unwrap();
+        assert_eq!(idx[0], 0, "all-NaN argmax must return 0");
+
+        // 5. Buffer bounds checks
+        assert!(dummy.sub_buffer(200, 100).is_err());
+        assert!(dummy.device_ptr_at(257).is_err());
     }
 }

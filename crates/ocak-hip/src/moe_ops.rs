@@ -1,5 +1,6 @@
 //! HIP C++ kernels for MoE routing, indexed/grouped expert matmuls, `xing4_0` (MLA +
 //! Hyper-Connections), and `inkling2_loop` (depth-mixing, dynamic conv, clipped attention, SiTU).
+#![allow(clippy::too_many_arguments)]
 use crate::ffi::HipError;
 use crate::kernels::HipWType;
 use crate::runtime::{HipBuffer, HipContext, HipFunction, HipModule, HipStream};
@@ -7,28 +8,6 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 const MOE_OPS_SRC: &str = r#"
-typedef unsigned int u32;
-typedef unsigned short u16;
-typedef unsigned char u8;
-typedef signed char i8;
-typedef int i32;
-typedef unsigned long long u64;
-
-struct __align__(16) f32x4 { float x, y, z, w; };
-
-__device__ __forceinline__ i32 sdot4(u32 a, u32 b, i32 acc) {
-    return __builtin_amdgcn_sdot4(a, b, acc, false);
-}
-
-__device__ __forceinline__ i32 sdot4_zero(u32 a, u32 b) {
-    return __builtin_amdgcn_sdot4(a, b, 0, false);
-}
-
-__device__ __forceinline__ u32 sub_bytes(u32 x, u32 sub) {
-    u32 lo = (x & 0x7F7F7F7Fu) + 0x80808080u - (sub & 0x7F7F7F7Fu);
-    return (lo & 0x7F7F7F7Fu) | ((lo ^ x ^ sub ^ 0x80808080u) & 0x80808080u);
-}
-
 __device__ __forceinline__ u32 apply_signs4(u32 g, u32 sg) {
     u32 b0 = g & 0xFFu;
     u32 b1 = (g >> 8) & 0xFFu;
@@ -41,279 +20,8 @@ __device__ __forceinline__ u32 apply_signs4(u32 g, u32 sg) {
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
-__device__ __forceinline__ u32 pack4_fp4_u8(u32 nibs) {
-    static const i8 LUT[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-    u32 b0 = (u32)(u8)LUT[nibs & 15u];
-    u32 b1 = (u32)(u8)LUT[(nibs >> 8) & 15u];
-    u32 b2 = (u32)(u8)LUT[(nibs >> 16) & 15u];
-    u32 b3 = (u32)(u8)LUT[(nibs >> 24) & 15u];
-    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-}
-
 __device__ __forceinline__ u32 load_u32_u8(const u8* p) {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
-}
-
-__device__ __forceinline__ void lds_barrier() {
-    __syncthreads();
-}
-
-__device__ __forceinline__ float f16_to_f32(u16 h) {
-    u32 s = ((u32)(h & 0x8000u)) << 16;
-    u32 e = (h >> 10) & 0x1Fu;
-    u32 m = h & 0x03FFu;
-    u32 f;
-    if (e == 0u) {
-        if (m == 0u) f = s;
-        else {
-            e = 1u;
-            while ((m & 0x0400u) == 0u) { m <<= 1; e--; }
-            m &= 0x03FFu;
-            f = s | ((e + 112u) << 23) | (m << 13);
-        }
-    } else if (e == 31u) {
-        f = s | 0x7F800000u | (m << 13);
-    } else {
-        f = s | ((e + 112u) << 23) | (m << 13);
-    }
-    return __uint_as_float(f);
-}
-
-__device__ __forceinline__ u16 f32_to_f16(float x) {
-    u32 f = __float_as_uint(x);
-    u32 s = (f >> 16) & 0x8000u;
-    i32 e = (i32)((f >> 23) & 0xFFu) - 127 + 15;
-    u32 m = f & 0x007FFFFFu;
-    if (e <= 0) {
-        if (e < -10) return (u16)s;
-        m |= 0x00800000u;
-        u32 sh = (u32)(14 - e);
-        return (u16)(s | ((m + (1u << (sh - 1u))) >> sh));
-    }
-    if (e >= 31) return (u16)(s | 0x7C00u);
-    return (u16)(s | ((u32)e << 10) | ((m + 0x00001000u) >> 13));
-}
-
-__device__ __forceinline__ float f16at_u8(const u8* p, u32 off) {
-    u16 h = (u16)p[off] | ((u16)p[off + 1u] << 8);
-    return f16_to_f32(h);
-}
-
-__device__ __forceinline__ u32 pack_f16x2(float a, float b) {
-    return (u32)f32_to_f16(a) | ((u32)f32_to_f16(b) << 16);
-}
-
-// Unified single-element dequantizer supporting all 23 GGUF weight formats (matches HipWType::code()).
-__device__ __forceinline__ float dequant_elem_any(
-    const u8* __restrict__ row,
-    const u32* __restrict__ tbl,
-    u32 col,
-    u32 wtype
-) {
-    if (wtype == 0u) {
-        return ((const float*)row)[col];
-    } else if (wtype == 1u) {
-        return f16at_u8(row, col * 2u);
-    } else if (wtype == 2u) {
-        // Q4_0: 18 bytes / 32
-        u32 b = (col >> 5) * 18u, l = col & 31u;
-        u8 q = row[b + 2u + (l & 15u)];
-        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
-        return f16at_u8(row, b) * (float)((i32)nib - 8);
-    } else if (wtype == 3u) {
-        // Q8_0: 34 bytes / 32
-        u32 b = (col >> 5) * 34u;
-        return f16at_u8(row, b) * (float)(i8)row[b + 2u + (col & 31u)];
-    } else if (wtype == 4u) {
-        // Q4_K: 144 bytes / 256
-        u32 b = (col >> 8) * 144u, j = (col >> 5) & 7u, l = col & 31u;
-        u32 sc, m;
-        if (j < 4u) { sc = row[b + 4u + j] & 63u; m = row[b + 8u + j] & 63u; }
-        else {
-            u32 b2 = row[b + 12u + (j - 4u)];
-            sc = (b2 & 0xFu) | (((row[b + 4u + (j - 4u)] >> 6) & 3u) << 4);
-            m  = (b2 >> 4)   | (((row[b + 8u + (j - 4u)] >> 6) & 3u) << 4);
-        }
-        u8 q = row[b + 16u + (j >> 1) * 32u + l];
-        u32 nib = ((j & 1u) == 0u) ? (q & 0xFu) : (q >> 4);
-        return f16at_u8(row, b) * (float)sc * (float)nib - f16at_u8(row, b + 2u) * (float)m;
-    } else if (wtype == 5u) {
-        // Q5_K: 176 bytes / 256
-        u32 b = (col >> 8) * 176u, j = (col >> 5) & 7u, l = col & 31u;
-        u32 sc, m;
-        if (j < 4u) { sc = row[b + 4u + j] & 63u; m = row[b + 8u + j] & 63u; }
-        else {
-            u32 b2 = row[b + 12u + (j - 4u)];
-            sc = (b2 & 0xFu) | (((row[b + 4u + (j - 4u)] >> 6) & 3u) << 4);
-            m  = (b2 >> 4)   | (((row[b + 8u + (j - 4u)] >> 6) & 3u) << 4);
-        }
-        u8 q = row[b + 48u + (j >> 1) * 32u + l];
-        u32 lo = ((j & 1u) == 0u) ? (q & 0xFu) : (q >> 4);
-        u32 hi = ((row[b + 16u + l] >> j) & 1u) << 4;
-        return f16at_u8(row, b) * (float)sc * (float)(lo | hi) - f16at_u8(row, b + 2u) * (float)m;
-    } else if (wtype == 6u) {
-        // Q6_K: 210 bytes / 256
-        u32 b = (col >> 8) * 210u, n = col & 255u, half_ = n >> 7, g = (n >> 5) & 3u, l = n & 31u;
-        u32 lo = (row[b + half_ * 64u + (g & 1u) * 32u + l] >> ((g >> 1) * 4u)) & 0xFu;
-        u32 hi = (row[b + 128u + half_ * 32u + l] >> (g * 2u)) & 3u;
-        i8 sc = (i8)row[b + 192u + half_ * 8u + (l >> 4) + 2u * g];
-        return f16at_u8(row, b + 208u) * (float)sc * (float)((i32)(lo | (hi << 4)) - 32);
-    } else if (wtype == 7u) {
-        // Q2_K: 84 bytes / 256
-        u32 b = (col >> 8) * 84u, n = col & 255u, half_ = n >> 7, g = (n >> 5) & 3u, l = n & 31u;
-        u8 sc = row[b + half_ * 8u + 2u * g + (l >> 4)];
-        u32 q = (row[b + 16u + half_ * 32u + l] >> (2u * g)) & 3u;
-        return f16at_u8(row, b + 80u) * (float)(sc & 0xFu) * (float)q - f16at_u8(row, b + 82u) * (float)(sc >> 4);
-    } else if (wtype == 8u) {
-        // Q3_K: 110 bytes / 256
-        u32 b = (col >> 8) * 110u, n = col & 255u, half_ = n >> 7, g = (n >> 5) & 3u, l = n & 31u;
-        u32 is = half_ * 8u + 2u * g + (l >> 4);
-        u32 lo4 = (row[b + 96u + (is & 7u)] >> (4u * (is >> 3))) & 0xFu;
-        u32 hi2 = (row[b + 104u + (is & 3u)] >> (2u * (is >> 2))) & 3u;
-        float d = f16at_u8(row, b + 108u) * (float)((i32)(lo4 | (hi2 << 4)) - 32);
-        u32 qlo = (row[b + 32u + half_ * 32u + l] >> (2u * g)) & 3u;
-        u32 qhi = (row[b + l] >> (half_ * 4u + g)) & 1u;
-        return d * (float)((i32)(qlo | (qhi << 2)) - 4);
-    } else if (wtype == 9u) {
-        // IQ1_S: 50 bytes / 256
-        u32 b = (col >> 8) * 50u, sub = col & 255u, ib = sub >> 5, rem = sub & 31u, l = rem >> 3, j = rem & 7u;
-        u32 qh = (u32)row[b + 34u + ib * 2u] | ((u32)row[b + 35u + ib * 2u] << 8);
-        float dl = f16at_u8(row, b) * (float)(2u * ((qh >> 12) & 7u) + 1u);
-        float delta = ((qh & 0x8000u) != 0u) ? -0.125f : 0.125f;
-        u32 idx = (u32)row[b + 2u + ib * 4u + l] | (((qh >> (3u * l)) & 7u) << 8);
-        u32 gword = tbl[4496u + idx * 2u + (j >> 2)];
-        i8 gv = (i8)((gword >> (8u * (j & 3u))) & 0xFFu);
-        return dl * ((float)gv + delta);
-    } else if (wtype == 10u) {
-        // IQ1_M: 56 bytes / 256
-        u32 b = (col >> 8) * 56u, sub = col & 255u, ib = sub >> 5, rem = sub & 31u, l = rem >> 3, j = rem & 7u;
-        u32 sc0 = (u32)row[b + 48u] | ((u32)row[b + 49u] << 8);
-        u32 sc1 = (u32)row[b + 50u] | ((u32)row[b + 51u] << 8);
-        u32 sc2 = (u32)row[b + 52u] | ((u32)row[b + 53u] << 8);
-        u32 sc3 = (u32)row[b + 54u] | ((u32)row[b + 55u] << 8);
-        u16 dbits = (u16)(((sc0 >> 12) & 0xFu) | (((sc1 >> 12) & 0xFu) << 4) | (((sc2 >> 12) & 0xFu) << 8) | (((sc3 >> 12) & 0xFu) << 12));
-        u32 sc = (ib < 2u) ? sc0 : ((ib < 4u) ? sc1 : ((ib < 6u) ? sc2 : sc3));
-        u32 sh = (ib & 1u) * 6u + (l >> 1) * 3u;
-        float dl = f16_to_f32(dbits) * (float)(2u * ((sc >> sh) & 7u) + 1u);
-        u32 qhb = row[b + 32u + ib * 2u + (l >> 1)];
-        u32 qh = ((l & 1u) == 0u) ? (qhb & 0xFu) : (qhb >> 4);
-        float delta = ((qh & 8u) != 0u) ? -0.125f : 0.125f;
-        u32 idx = (u32)row[b + ib * 4u + l] | ((qh & 7u) << 8);
-        u32 gword = tbl[4496u + idx * 2u + (j >> 2)];
-        i8 gv = (i8)((gword >> (8u * (j & 3u))) & 0xFFu);
-        return dl * ((float)gv + delta);
-    } else if (wtype == 11u) {
-        // IQ2_XXS: 66 bytes / 256
-        u32 b = (col >> 8) * 66u, sub = col & 255u, ib = sub >> 5, rem = sub & 31u, l = rem >> 3, j = rem & 7u;
-        u32 o = b + 2u + ib * 8u;
-        u32 a1 = (u32)row[o + 4u] | ((u32)row[o + 5u] << 8) | ((u32)row[o + 6u] << 16) | ((u32)row[o + 7u] << 24);
-        float dl = f16at_u8(row, b) * (0.5f + (float)(a1 >> 28)) * 0.25f;
-        u32 gidx = row[o + l];
-        u32 sg = tbl[1792u + ((a1 >> (7u * l)) & 127u)];
-        u32 gword = tbl[1936u + gidx * 2u + (j >> 2)];
-        u32 gv = (gword >> (8u * (j & 3u))) & 0xFFu;
-        return dl * (float)gv * (((sg & (1u << j)) != 0u) ? -1.0f : 1.0f);
-    } else if (wtype == 12u) {
-        // IQ2_XS: 74 bytes / 256
-        u32 b = (col >> 8) * 74u, sub = col & 255u, ib = sub >> 5, rem = sub & 31u, l = rem >> 3, j = rem & 7u;
-        u32 o = b + 2u + ib * 8u + l * 2u;
-        u32 qq = (u32)row[o] | ((u32)row[o + 1u] << 8);
-        u32 sc = row[b + 66u + ib];
-        float dl = f16at_u8(row, b) * 0.25f * (0.5f + (float)((l < 2u) ? (sc & 0xFu) : (sc >> 4)));
-        u32 gidx = qq & 511u;
-        u32 sg = tbl[1792u + (qq >> 9)];
-        u32 gword = tbl[gidx * 2u + (j >> 2)];
-        u32 gv = (gword >> (8u * (j & 3u))) & 0xFFu;
-        return dl * (float)gv * (((sg & (1u << j)) != 0u) ? -1.0f : 1.0f);
-    } else if (wtype == 13u) {
-        // IQ2_S: 82 bytes / 256
-        u32 b = (col >> 8) * 82u, sub = col & 255u, ib = sub >> 5, rem = sub & 31u, l = rem >> 3, j = rem & 7u;
-        u32 qhb = row[b + 66u + ib];
-        u32 sc = row[b + 74u + ib];
-        float dl = f16at_u8(row, b) * 0.25f * (0.5f + (float)((l < 2u) ? (sc & 0xFu) : (sc >> 4)));
-        u32 gidx = (u32)row[b + 2u + ib * 4u + l] | ((qhb << (8u - 2u * l)) & 0x300u);
-        u32 sg = row[b + 34u + ib * 4u + l];
-        u32 gword = tbl[2448u + gidx * 2u + (j >> 2)];
-        u32 gv = (gword >> (8u * (j & 3u))) & 0xFFu;
-        return dl * (float)gv * (((sg & (1u << j)) != 0u) ? -1.0f : 1.0f);
-    } else if (wtype == 14u) {
-        // IQ3_XXS: 98 bytes / 256
-        u32 b = (col >> 8) * 98u, sub = col & 255u, ib = sub >> 5, rem = sub & 31u, l = rem >> 3, j = rem & 7u;
-        u32 ao = b + 66u + ib * 4u;
-        u32 aux32 = (u32)row[ao] | ((u32)row[ao + 1u] << 8) | ((u32)row[ao + 2u] << 16) | ((u32)row[ao + 3u] << 24);
-        float dl = f16at_u8(row, b) * (0.5f + (float)(aux32 >> 28)) * 0.5f;
-        u32 sg = tbl[1792u + ((aux32 >> (7u * l)) & 127u)];
-        u32 gidx = row[b + 2u + ib * 8u + l * 2u + (j >> 2)];
-        u32 gword = tbl[1024u + gidx];
-        u32 gv = (gword >> (8u * (j & 3u))) & 0xFFu;
-        return dl * (float)gv * (((sg & (1u << j)) != 0u) ? -1.0f : 1.0f);
-    } else if (wtype == 15u) {
-        // IQ3_S: 110 bytes / 256
-        u32 b = (col >> 8) * 110u, sub = col & 255u, ib = sub >> 5, rem = sub & 31u, l = rem >> 3, j = rem & 7u;
-        u32 sc = row[b + 106u + (ib >> 1)];
-        float db = f16at_u8(row, b) * (float)(1u + 2u * (((ib & 1u) == 0u) ? (sc & 0xFu) : (sc >> 4)));
-        u32 qh = row[b + 66u + ib];
-        u32 qs_off = b + 2u + ib * 8u;
-        u32 sg = row[b + 74u + ib * 4u + l];
-        u32 idx = (j < 4u)
-            ? ((u32)row[qs_off + 2u * l] | ((qh << (8u - 2u * l)) & 256u))
-            : ((u32)row[qs_off + 2u * l + 1u] | ((qh << (7u - 2u * l)) & 256u));
-        u32 gv = (tbl[1280u + idx] >> (8u * (j & 3u))) & 0xFFu;
-        return db * (float)gv * (((sg & (1u << j)) != 0u) ? -1.0f : 1.0f);
-    } else if (wtype == 16u) {
-        // IQ4_NL: 18 bytes / 32
-        u32 b = (col >> 5) * 18u, l = col & 31u;
-        u8 q = row[b + 2u + (l & 15u)];
-        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
-        return f16at_u8(row, b) * (float)(i32)tbl[1920u + nib];
-    } else if (wtype == 17u) {
-        // IQ4_XS: 136 bytes / 256
-        u32 b = (col >> 8) * 136u, ib = (col >> 5) & 7u, l = col & 31u;
-        u32 shb = (u32)row[b + 2u] | ((u32)row[b + 3u] << 8);
-        u32 sl = row[b + 4u + (ib >> 1)];
-        i32 ls = (i32)((sl >> (4u * (ib & 1u))) & 0xFu) | (i32)(((shb >> (2u * ib)) & 3u) << 4);
-        u8 q = row[b + 8u + ib * 16u + (l & 15u)];
-        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
-        return f16at_u8(row, b) * (float)(ls - 32) * (float)(i32)tbl[1920u + nib];
-    } else if (wtype == 18u) {
-        // BF16: 2 bytes / elem
-        u32 h = (u32)row[col * 2u] | ((u32)row[col * 2u + 1u] << 8);
-        return __uint_as_float(h << 16);
-    } else if (wtype == 19u) {
-        // NVFP4: 36 bytes / 64
-        static const i8 FP4_LUT[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-        u32 b = (col >> 6) * 36u, sub = (col >> 4) & 3u, l = col & 15u;
-        u8 sx = row[b + sub];
-        float d = 0.0f;
-        if (sx != 0u && sx != 0x7Fu) {
-            i32 e = (i32)((sx >> 3) & 0xFu);
-            float m = (float)(sx & 7u);
-            d = (e == 0) ? ldexpf(m, -10) : ldexpf(1.0f + m * 0.125f, e - 8);
-        }
-        u8 qv = row[b + 4u + sub * 8u + (l & 7u)];
-        u32 nib = (l < 8u) ? (qv & 0xFu) : (qv >> 4);
-        return d * (float)FP4_LUT[nib];
-    } else if (wtype == 20u) {
-        // Q4_1: 20 bytes / 32
-        u32 b = (col >> 5) * 20u, l = col & 31u;
-        u8 q = row[b + 4u + (l & 15u)];
-        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
-        return (float)nib * f16at_u8(row, b) + f16at_u8(row, b + 2u);
-    } else if (wtype == 21u) {
-        // Q5_0: 22 bytes / 32
-        u32 b = (col >> 5) * 22u, l = col & 31u;
-        u32 qh = (u32)row[b + 2u] | ((u32)row[b + 3u] << 8) | ((u32)row[b + 4u] << 16) | ((u32)row[b + 5u] << 24);
-        u8 q = row[b + 6u + (l & 15u)];
-        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
-        return (float)((i32)(nib | (((qh >> l) & 1u) << 4)) - 16) * f16at_u8(row, b);
-    } else {
-        // Q5_1: 24 bytes / 32
-        u32 b = (col >> 5) * 24u, l = col & 31u;
-        u32 qh = (u32)row[b + 4u] | ((u32)row[b + 5u] << 8) | ((u32)row[b + 6u] << 16) | ((u32)row[b + 7u] << 24);
-        u8 q = row[b + 8u + (l & 15u)];
-        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
-        return (float)(nib | (((qh >> l) & 1u) << 4)) * f16at_u8(row, b) + f16at_u8(row, b + 2u);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -332,36 +40,84 @@ void moe_topk_f32(
     float scale
 ) {
     __shared__ float sb[256];
+    __shared__ float sp[256];
+    __shared__ u32   used[256];
+    __shared__ float wv[8];
+    __shared__ u32   wi[8];
+    __shared__ u32   wok[8];
     __shared__ float sel_p[256];
     u32 b = blockIdx.y;
     u32 e = threadIdx.x;
+    u32 warp = e >> 5;
+    u32 lane = e & 31u;
     u32 lg_off = b * n_exp;
     u32 out_off = b * n_used;
-    float p = 0.0f;
     if (e < n_exp) {
-        p = 1.0f / (1.0f + expf(-logits[lg_off + e]));
+        float p = 1.0f / (1.0f + expf(-logits[lg_off + e]));
+        sp[e] = p;
         sb[e] = p + ((has_bias != 0u) ? bias[e] : 0.0f);
+        used[e] = 0u;
+    } else {
+        used[e] = 1u;
     }
     lds_barrier();
-    u32 rank = 0xFFFFFFFFu;
-    if (e < n_exp) {
-        float v = sb[e];
-        rank = 0u;
-        for (u32 o = 0u; o < n_exp; o++) {
-            float u = sb[o];
-            rank += (u > v || (u == v && o < e)) ? 1u : 0u;
+
+    // Iterative O(n_used * log2(256)) parallel selection preserving exact tie & NaN semantics:
+    // finite values always beat NaN; ties and NaN-vs-NaN break to the lowest index.
+    auto topk_better = [](float av, u32 ai, bool a_ok, bool a_nan, float bv, u32 bi, bool b_ok, bool b_nan) -> bool {
+        if (!a_ok) return false;
+        if (!b_ok) return true;
+        if (!a_nan && b_nan) return true;
+        if (a_nan && !b_nan) return false;
+        if (a_nan && b_nan) return ai < bi;
+        return (av > bv) || (av == bv && ai < bi);
+    };
+
+    for (u32 k = 0u; k < n_used; k++) {
+        bool ok = (e < n_exp) && (used[e] == 0u);
+        float v = ok ? sb[e] : 0.0f;
+        bool vn = ok ? (((__float_as_uint(v) & 0x7FFFFFFFu) > 0x7F800000u)) : true;
+        u32 idx = e;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(v, off, 32);
+            u32 oi = __shfl_xor(idx, off, 32);
+            bool ook = __shfl_xor((int)ok, off, 32) != 0;
+            bool ovn = __shfl_xor((int)vn, off, 32) != 0;
+            if (topk_better(ov, oi, ook, ovn, v, idx, ok, vn)) {
+                v = ov; idx = oi; ok = ook; vn = ovn;
+            }
         }
-        if (rank < n_used) {
-            ids[out_off + rank] = e;
-            sel_p[rank] = p;
+        if (lane == 0u) {
+            wv[warp] = v;
+            wi[warp] = idx;
+            wok[warp] = (ok ? 1u : 0u) | (vn ? 2u : 0u);
         }
+        lds_barrier();
+        if (e == 0u) {
+            float mv = wv[0];
+            u32 mi = wi[0];
+            bool mok = (wok[0] & 1u) != 0u;
+            bool mnan = (wok[0] & 2u) != 0u;
+            for (u32 w = 1u; w < 8u; w++) {
+                bool cok = (wok[w] & 1u) != 0u;
+                bool cnan = (wok[w] & 2u) != 0u;
+                if (topk_better(wv[w], wi[w], cok, cnan, mv, mi, mok, mnan)) {
+                    mv = wv[w]; mi = wi[w]; mok = cok; mnan = cnan;
+                }
+            }
+            used[mi] = 1u;
+            ids[out_off + k] = mi;
+            sel_p[k] = sp[mi];
+        }
+        lds_barrier();
     }
-    lds_barrier();
-    if (rank < n_used) {
+
+    if (e < n_used) {
         float wsum = 0.0f;
         for (u32 k = 0u; k < n_used; k++) wsum += sel_p[k];
         float mult = (norm_w != 0u) ? (scale / (wsum + 1e-20f)) : scale;
-        weights[out_off + rank] = p * mult;
+        weights[out_off + e] = sel_p[e] * mult;
     }
 }
 
@@ -380,10 +136,10 @@ void moe_group_u32(
     for (u32 i = tid; i < n_entries; i += 256u) {
         u32 e = min(ids[i], n_groups - 1u);
         u32 j = atomicAdd(&cnt[e], 1u);
-        list[n_groups + e * cap + j] = i;
+        if (j < cap) list[n_groups + e * cap + j] = i;
     }
     lds_barrier();
-    if (tid < n_groups) list[tid] = cnt[tid];
+    if (tid < n_groups) list[tid] = min(cnt[tid], cap);
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -1743,7 +1499,8 @@ void inkling_conv_f32(
             }
         }
     }
-    lds_barrier();
+    // Global-memory WAR barrier: warps tl=1..7 read `hist` above before warp tl=0 overwrites it.
+    __syncthreads();
     if (ch_ok && tl == 0u) {
         for (u32 k = 0u; k < 8u; k++) if (k < nh) hist[ho + k] = last[k];
     }
@@ -2113,7 +1870,8 @@ pub struct HipMoeOps {
 
 impl HipMoeOps {
     pub fn compile(ctx: &Arc<HipContext>) -> Result<Self, HipError> {
-        let module = Arc::new(ctx.compile_module(MOE_OPS_SRC, "ocak_hip_moe_ops.hip", &[])?);
+        let src = crate::prelude::with_prelude(MOE_OPS_SRC, true);
+        let module = Arc::new(ctx.compile_module(&src, "ocak_hip_moe_ops.hip", &[])?);
         Ok(Self {
             moe_topk_f32: module.function("moe_topk_f32")?,
             moe_group_u32: module.function("moe_group_u32")?,
@@ -2209,6 +1967,29 @@ impl HipMoeOps {
     ) -> Result<(), HipError> {
         if n_groups == 0 || n_groups > 256 {
             return Err(HipError::InvalidArg(format!("moe_group invalid n_groups={n_groups} (max 256)")));
+        }
+        if cap == 0 {
+            return Err(HipError::InvalidArg("moe_group cap must be > 0".into()));
+        }
+        let need_elems = (n_groups as usize)
+            .checked_mul(cap as usize)
+            .and_then(|v| v.checked_add(n_groups as usize))
+            .ok_or_else(|| HipError::InvalidArg("moe_group list size overflow".into()))?;
+        let need_bytes = need_elems
+            .checked_mul(4)
+            .ok_or_else(|| HipError::InvalidArg("moe_group list byte size overflow".into()))?;
+        if list.size() < need_bytes {
+            return Err(HipError::InvalidArg(format!(
+                "moe_group list buffer {} bytes < required {need_bytes} bytes (n_groups={n_groups}, cap={cap})",
+                list.size()
+            )));
+        }
+        if ids.size() < (n_entries as usize).saturating_mul(4) {
+            return Err(HipError::InvalidArg(format!(
+                "moe_group ids buffer {} bytes < required {} bytes",
+                ids.size(),
+                (n_entries as usize).saturating_mul(4)
+            )));
         }
         let mut ip = ids.as_device_ptr();
         let mut lp = list.as_device_ptr();
@@ -2863,6 +2644,9 @@ impl HipMoeOps {
         beta: f32,
         lin_beta: f32,
     ) -> Result<(), HipError> {
+        if !beta.is_finite() || beta == 0.0 {
+            return Err(HipError::InvalidArg(format!("situ invalid beta={beta}")));
+        }
         let mut gp = gu.as_device_ptr();
         let mut op = out.as_device_ptr();
         let mut go = gu_off;
@@ -2897,6 +2681,9 @@ impl HipMoeOps {
         beta: f32,
         lin_beta: f32,
     ) -> Result<(), HipError> {
+        if !beta.is_finite() || beta == 0.0 {
+            return Err(HipError::InvalidArg(format!("situ invalid beta={beta}")));
+        }
         let mut gp = gu.as_device_ptr();
         let mut op = out.as_device_ptr();
         let mut ip = ids.as_device_ptr();
@@ -3010,6 +2797,12 @@ impl HipMoeOps {
         dy_stride: u32,
         out_stride: u32,
     ) -> Result<(), HipError> {
+        if !(2..=9).contains(&n_conv) {
+            return Err(HipError::InvalidArg(format!("inkling_conv n_conv={n_conv} out of 2..=9")));
+        }
+        if has_dyn && head_ch == 0 {
+            return Err(HipError::InvalidArg("inkling_conv head_ch must be > 0 when has_dyn".into()));
+        }
         let mut ip = inp.as_device_ptr();
         let mut wp = wt.as_device_ptr();
         let mut dp = dy.as_device_ptr();
@@ -3139,6 +2932,15 @@ impl HipMoeOps {
         tau: f32,
         eps: f32,
     ) -> Result<(), HipError> {
+        if n_rel > 32 {
+            return Err(HipError::InvalidArg(format!("inkling_attn n_rel={n_rel} > 32")));
+        }
+        if hd == 0 || hd > 128 || !hd.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!("inkling_attn invalid hd={hd} (must be even 2..=128)")));
+        }
+        if n_head_kv == 0 || n_head == 0 || !n_head.is_multiple_of(n_head_kv) {
+            return Err(HipError::InvalidArg(format!("inkling_attn invalid heads {n_head}/{n_head_kv}")));
+        }
         let mut qp = q.as_device_ptr();
         let mut kp = kc.as_device_ptr();
         let mut vp = vc.as_device_ptr();
@@ -3228,6 +3030,15 @@ impl HipMoeOps {
         qk_clip: f32, rel_clip: f32, log_alpha: f32, log_floor: f32,
         n_tok: u32,
     ) -> Result<(), HipError> {
+        if n_rel > 32 {
+            return Err(HipError::InvalidArg(format!("inkling_attn_batch n_rel={n_rel} > 32")));
+        }
+        if hd == 0 || hd > 128 || !hd.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!("inkling_attn_batch invalid hd={hd} (must be even 2..=128)")));
+        }
+        if n_head_kv == 0 || n_head == 0 || !n_head.is_multiple_of(n_head_kv) {
+            return Err(HipError::InvalidArg(format!("inkling_attn_batch invalid heads {n_head}/{n_head_kv}")));
+        }
         let mut qp = q.as_device_ptr();
         let mut rp = r.as_device_ptr();
         let mut sp = sinks.as_device_ptr();

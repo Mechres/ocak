@@ -1,6 +1,7 @@
 //! HIP C++ matvec/matmul/norm/quant kernels compiled at runtime via `libhiprtc`.
 //! Supports `F32`, `F16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, and `Q6_K` for both decode (`qmv`)
 //! and tiled int8-dot prefill (`qmm`).
+#![allow(clippy::too_many_arguments)]
 use crate::ffi::HipError;
 use crate::runtime::{HipBuffer, HipContext, HipFunction, HipModule, HipStream};
 use std::ffi::c_void;
@@ -89,6 +90,37 @@ impl HipWType {
         }
     }
 
+    pub fn block_elems(self) -> u32 {
+        match self {
+            Self::F32 | Self::F16 | Self::BF16 => 1,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::IQ4NL => 32,
+            Self::NVFP4 => 64,
+            Self::Q4K
+            | Self::Q5K
+            | Self::Q6K
+            | Self::Q2K
+            | Self::Q3K
+            | Self::IQ1S
+            | Self::IQ1M
+            | Self::IQ2XXS
+            | Self::IQ2XS
+            | Self::IQ2S
+            | Self::IQ3XXS
+            | Self::IQ3S
+            | Self::IQ4XS => 256,
+        }
+    }
+
+    pub fn validate_k(self, k: u32) -> Result<(), HipError> {
+        let be = self.block_elems();
+        if k == 0 || !k.is_multiple_of(be) {
+            return Err(HipError::InvalidArg(format!(
+                "invalid k={k} for {self:?} (must be non-zero multiple of {be})"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn uses_q8_act(self) -> bool {
         !matches!(self, Self::F32 | Self::F16 | Self::BF16)
     }
@@ -110,56 +142,6 @@ impl HipWType {
 }
 
 pub const KERNELS_SRC: &str = r#"
-typedef unsigned char      u8;
-typedef unsigned short     u16;
-typedef unsigned int       u32;
-typedef unsigned long long u64;
-typedef int                i32;
-typedef signed char        i8;
-
-struct __align__(16) u32x4 { u32 x, y, z, w; };
-struct __align__(16) f32x4 { float x, y, z, w; };
-
-__device__ __forceinline__ float f16_bits_to_f32(u16 h) {
-    union { u16 u; _Float16 f; } v;
-    v.u = h;
-    return (float)v.f;
-}
-
-__device__ __forceinline__ float f16at(const u32* __restrict__ w32, u32 byte_off) {
-    u32 word = w32[byte_off >> 2];
-    u16 h = (u16)(word >> ((byte_off & 2u) << 3));
-    return f16_bits_to_f32(h);
-}
-
-// 4 bytes at any offset via two aligned 32-bit loads (buffers have 16-byte tail pad).
-__device__ __forceinline__ u32 bytes4(const u32* __restrict__ w32, u32 byte_off) {
-    u32 a = byte_off >> 2;
-    u32 sh = (byte_off & 3u) << 3;
-    return (w32[a] >> sh) | ((w32[a + 1u] << 1u) << (31u - sh));
-}
-
-// Per-byte (b - c) for packed bytes with b in [0, 127], c <= 0x7F: no cross-byte borrows.
-__device__ __forceinline__ u32 sub_bytes(u32 x, u32 c) {
-    return ((x | 0x80808080u) - c) ^ 0x80808080u;
-}
-
-__device__ __forceinline__ i32 sdot4(u32 a, u32 b, i32 acc) {
-    return __builtin_amdgcn_sdot4((i32)a, (i32)b, acc, false);
-}
-
-// VOP3P v_dot4_i32_i8 with inline literal 0: avoids `v_mov_b32 vdst, 0` + `v_dot4c`.
-__device__ __forceinline__ i32 sdot4_zero(u32 a, u32 b) {
-    i32 dst;
-    asm("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(dst) : "v"(a), "v"(b));
-    return dst;
-}
-
-// Workgroup LDS-only barrier: avoids `buffer_gl0_inv` L0 cache flush from __syncthreads().
-__device__ __forceinline__ void lds_barrier() {
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-}
-
 // ---------------------------------------------------------------------------
 // 1. RMSNorm: y[row] = rms_norm(x[row], w, eps)
 // ---------------------------------------------------------------------------
@@ -638,6 +620,48 @@ void qmv_bf16(
         if (tid == 0u && row < m) y[(u64)t * m + row] = v;
     }
 }
+
+#define DEFINE_QMV_FLOAT_EXACT(NAME, T, CVT, B) \
+extern "C" __global__ __launch_bounds__(128) \
+void NAME( \
+    const T* __restrict__ w, \
+    const float* __restrict__ x, \
+    float* __restrict__ y, \
+    u32 k, u32 m \
+) { \
+    u32 tid = threadIdx.x; \
+    u32 row = blockIdx.x * 4u + threadIdx.y; \
+    float acc[B]; \
+    _Pragma("unroll") \
+    for (u32 t = 0u; t < (B); t++) acc[t] = 0.0f; \
+    if (row < m) { \
+        const T* wr = w + (u64)row * k; \
+        for (u32 i = tid; i < k; i += 32u) { \
+            float wv = CVT(wr[i]); \
+            _Pragma("unroll") \
+            for (u32 t = 0u; t < (B); t++) acc[t] = __fmaf_rn(wv, x[(u64)t * k + i], acc[t]); \
+        } \
+    } \
+    _Pragma("unroll") \
+    for (u32 t = 0u; t < (B); t++) { \
+        float v = acc[t]; \
+        _Pragma("unroll") \
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32); \
+        if (tid == 0u && row < m) y[(u64)t * m + row] = v; \
+    } \
+}
+
+#define CVT_F32(v) (v)
+DEFINE_QMV_FLOAT_EXACT(qmv1_f32, float, CVT_F32, 1u)
+DEFINE_QMV_FLOAT_EXACT(qmv2_f32, float, CVT_F32, 2u)
+DEFINE_QMV_FLOAT_EXACT(qmv3_f32, float, CVT_F32, 3u)
+DEFINE_QMV_FLOAT_EXACT(qmv1_f16, u16, f16_bits_to_f32, 1u)
+DEFINE_QMV_FLOAT_EXACT(qmv2_f16, u16, f16_bits_to_f32, 2u)
+DEFINE_QMV_FLOAT_EXACT(qmv3_f16, u16, f16_bits_to_f32, 3u)
+DEFINE_QMV_FLOAT_EXACT(qmv1_bf16, u16, bf16_bits_to_f32, 1u)
+DEFINE_QMV_FLOAT_EXACT(qmv2_bf16, u16, bf16_bits_to_f32, 2u)
+DEFINE_QMV_FLOAT_EXACT(qmv3_bf16, u16, bf16_bits_to_f32, 3u)
+#undef CVT_F32
 
 #define DEFINE_QMV_NOMIN(NAME, UNPACK) \
 extern "C" __global__ __launch_bounds__(128) \
@@ -2210,6 +2234,15 @@ pub struct HipKernels {
     qmv_f32: HipFunction,
     qmv_f16: HipFunction,
     qmv_bf16: HipFunction,
+    qmv1_f32: HipFunction,
+    qmv2_f32: HipFunction,
+    qmv3_f32: HipFunction,
+    qmv1_f16: HipFunction,
+    qmv2_f16: HipFunction,
+    qmv3_f16: HipFunction,
+    qmv1_bf16: HipFunction,
+    qmv2_bf16: HipFunction,
+    qmv3_bf16: HipFunction,
     qmv_q4_0: HipFunction,
     qmv_q4_1: HipFunction,
     qmv_q5_0: HipFunction,
@@ -2274,7 +2307,9 @@ pub struct HipKernels {
 
 impl HipKernels {
     pub fn compile(ctx: &Arc<HipContext>) -> Result<Self, HipError> {
-        let module = Arc::new(ctx.compile_module(KERNELS_SRC, "ocak_hip_kernels.hip", &[])?);
+        let opts = crate::rtc::matmul_fast_math_opts();
+        let src = crate::prelude::with_prelude(KERNELS_SRC, false);
+        let module = Arc::new(ctx.compile_module(&src, "ocak_hip_kernels.hip", opts)?);
         Ok(Self {
             rms_norm_f32: module.function("rms_norm_f32")?,
             quant_q8: module.function("quant_q8")?,
@@ -2282,6 +2317,15 @@ impl HipKernels {
             qmv_f32: module.function("qmv_f32")?,
             qmv_f16: module.function("qmv_f16")?,
             qmv_bf16: module.function("qmv_bf16")?,
+            qmv1_f32: module.function("qmv1_f32")?,
+            qmv2_f32: module.function("qmv2_f32")?,
+            qmv3_f32: module.function("qmv3_f32")?,
+            qmv1_f16: module.function("qmv1_f16")?,
+            qmv2_f16: module.function("qmv2_f16")?,
+            qmv3_f16: module.function("qmv3_f16")?,
+            qmv1_bf16: module.function("qmv1_bf16")?,
+            qmv2_bf16: module.function("qmv2_bf16")?,
+            qmv3_bf16: module.function("qmv3_bf16")?,
             qmv_q4_0: module.function("qmv_q4_0")?,
             qmv_q4_1: module.function("qmv_q4_1")?,
             qmv_q5_0: module.function("qmv_q5_0")?,
@@ -2444,11 +2488,21 @@ impl HipKernels {
         m: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        ty.validate_k(k)?;
+        if batch == 0 || batch > 8 {
+            return Err(HipError::InvalidArg(format!("qmv batch={batch} out of 1..=8")));
+        }
         if batch == 1 || batch == 2 || batch == 3 {
             return match (batch, ty) {
-                (_, HipWType::F32) => self.launch_qmv_float(&self.qmv_f32, stream, w, x_f32, y, k, m, batch),
-                (_, HipWType::F16) => self.launch_qmv_float(&self.qmv_f16, stream, w, x_f32, y, k, m, batch),
-                (_, HipWType::BF16) => self.launch_qmv_float(&self.qmv_bf16, stream, w, x_f32, y, k, m, batch),
+                (1, HipWType::F32) => self.launch_qmv_float_exact(&self.qmv1_f32, stream, w, x_f32, y, k, m),
+                (2, HipWType::F32) => self.launch_qmv_float_exact(&self.qmv2_f32, stream, w, x_f32, y, k, m),
+                (3, HipWType::F32) => self.launch_qmv_float_exact(&self.qmv3_f32, stream, w, x_f32, y, k, m),
+                (1, HipWType::F16) => self.launch_qmv_float_exact(&self.qmv1_f16, stream, w, x_f32, y, k, m),
+                (2, HipWType::F16) => self.launch_qmv_float_exact(&self.qmv2_f16, stream, w, x_f32, y, k, m),
+                (3, HipWType::F16) => self.launch_qmv_float_exact(&self.qmv3_f16, stream, w, x_f32, y, k, m),
+                (1, HipWType::BF16) => self.launch_qmv_float_exact(&self.qmv1_bf16, stream, w, x_f32, y, k, m),
+                (2, HipWType::BF16) => self.launch_qmv_float_exact(&self.qmv2_bf16, stream, w, x_f32, y, k, m),
+                (3, HipWType::BF16) => self.launch_qmv_float_exact(&self.qmv3_bf16, stream, w, x_f32, y, k, m),
                 (1, HipWType::Q4_0) => self.launch_qmv1(&self.qmv1_q4_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (1, HipWType::Q4_1) => self.launch_qmv1(&self.qmv1_q4_1, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (1, HipWType::Q5_0) => self.launch_qmv1(&self.qmv1_q5_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
@@ -2536,6 +2590,10 @@ impl HipKernels {
         m: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        ty.validate_k(k)?;
+        if batch == 0 {
+            return Err(HipError::InvalidArg("qmm batch must be > 0".into()));
+        }
         if batch <= 8 {
             return self.qmv(ty, stream, w, x_f32, xq, xsc, y, k, m, batch);
         }
@@ -2560,20 +2618,8 @@ impl HipKernels {
         let gy = batch.div_ceil(128);
         let kblocks = k / 32;
         let out_elems = (batch as usize) * (m as usize);
-        let n_splits = if let Some(sb) = split_buf {
-            if gx * gy < 40 && kblocks >= 16 {
-                let target = 64u32.div_ceil(gx * gy).clamp(1, 8);
-                let max_by_k = (kblocks / 8).max(1);
-                let max_by_buf = (sb.size() / (out_elems * 4).max(1)) as u32;
-                target.min(max_by_k).min(max_by_buf).max(1)
-            } else {
-                1
-            }
-        } else {
-            1
-        };
-        if n_splits > 1 {
-            let sb = split_buf.unwrap();
+        let n_splits = crate::prelude::compute_split_k(gx, gy, kblocks, out_elems, split_buf);
+        if let Some(sb) = split_buf.filter(|_| n_splits > 1) {
             self.launch_qmm_split(func, stream, w, xq, xsc, sb, k, m, ty.row_bytes(k), batch, n_splits)?;
             let mut pp = sb.as_device_ptr();
             let mut yp = y.as_device_ptr();
@@ -2609,6 +2655,31 @@ impl HipKernels {
 
     pub fn qmm_q4_k_g256(&self, stream: &HipStream, w: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, y: &HipBuffer, k: u32, m: u32, batch: u32) -> Result<(), HipError> {
         self.launch_qmm_nosplit(&self.qmm_q4_k_g256, stream, w, xq, xsc, y, k, m, HipWType::Q4K.row_bytes(k), batch)
+    }
+
+    fn launch_qmv_float_exact(
+        &self,
+        func: &HipFunction,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+    ) -> Result<(), HipError> {
+        let mut wp = w.as_device_ptr();
+        let mut xp = x.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut k = k;
+        let mut m = m;
+        let mut params: [*mut c_void; 5] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+        ];
+        unsafe { func.launch(stream, (m.div_ceil(4), 1, 1), (32, 4, 1), 0, &mut params) }
     }
 
     fn launch_qmv_float(

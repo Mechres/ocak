@@ -167,7 +167,7 @@ Add `--backend hip` to use the HIP backend (also accepted by `ocakd`, `ocak benc
 | `crates/ocak-tok` | SentencePiece & byte-level BPE tokenizers, chat templates (ChatML/Llama2/3/Zephyr/Xing/Inkling), `<think>` budget, JSON grammar |
 | `crates/ocak-cpu` | x86-64 CPU quantized GEMV (compiled with AVX2/FMA target flags) and hybrid transformer ops |
 | `crates/ocak-vk` | Raw `ash` Vulkan 1.3/1.4 compute runtime + 74 GLSL compute shaders (20 GPU weight quant formats) |
-| `crates/ocak-hip` | HIP backend (`--backend hip`): `dlopen("libamdhip64.so")` runtime, hiprtc-compiled kernels, HIP Graph decode and MTP verify; dense/hybrid models only (Xing and Inkling run on Vulkan) |
+| `crates/ocak-hip` | HIP backend (`--backend hip`): `dlopen("libamdhip64.so")` runtime, hiprtc-compiled kernels (all 23 quant formats), HIP Graph decode, lossless MTP verify, and native MoE executors for Xing & Inkling (single-device `device_id = 0`) |
 | `crates/ocak-engine` | Native executors (`VkExec`, `CpuExec`, `XingExec`, `InklingExec`), `MtpDrafter`, sampler & generator |
 | `crates/ocak-federation` | `libllama.so` parity oracle, managed bridge, `mergen` fleet bridge, HIP `dlopen` probe |
 | `crates/ocak-server` | `axum` OpenAI + Anthropic + Embeddings + Audio + Prometheus + embedded `/ui` |
@@ -189,6 +189,11 @@ Performance work log (methodology, what helped, and what was tried and rejected)
 Experimental: `OCAK_MTP_FROM=/path/to/other.gguf` borrows the NextN MTP draft head from another GGUF of the same model when the loaded file has none (e.g. a Qwen3.8 IQ2_S quant without `blk.64`), enabling lossless speculative decoding.
 
 Opt-in: `OCAK_PREFILL_Q256=1` quantizes prefill activations to int8 with one scale per 256 values instead of 32 (lossy, about 1.6-1.9x the int8 rounding error; Qwen3.8 IQ2_S prefill +4%).
+
+HIP environment variables (single-device `device_id = 0` assumed):
+- `OCAK_HIP_CACHE_DISABLE=1`: bypass the on-disk HSACO JIT cache (`$XDG_CACHE_HOME/ocak/hip`).
+- `OCAK_HIP_FAST_MATH=1`: opt-in `-ffast-math` for matmul kernel modules (`HipKernels`, `HipIqKernels`; off by default to preserve lossless MTP parity and strict attention/logits/argmax).
+- `OCAK_HIP_TRACE_LAYERS=1`: disable decode graph capture and dump per-layer hidden checksums for debugging decode-vs-verify parity.
 
 ---
 

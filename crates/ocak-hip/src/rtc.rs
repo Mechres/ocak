@@ -4,9 +4,42 @@ use crate::ffi::HipError;
 use libloading::{Library, Symbol};
 use sha2::{Digest, Sha256};
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const CACHE_MAGIC: &[u8; 8] = b"OCAKHS02";
+const CACHE_HEADER_LEN: usize = 8 + 8 + 32; // magic + payload_len (u64 LE) + sha256
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `["-ffast-math"]` when `OCAK_HIP_FAST_MATH=1|true` is set, else `[]`.
+/// Applied only to matmul kernel modules (`HipKernels`, `HipIqKernels`); attention,
+/// norms, RoPE, argmax, and MoE routing always stay strict `-O3`.
+pub(crate) fn matmul_fast_math_opts() -> &'static [&'static str] {
+    let enabled = std::env::var("OCAK_HIP_FAST_MATH")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if enabled {
+        &["-ffast-math"]
+    } else {
+        &[]
+    }
+}
+
+/// Validates that `gfx_arch` is a non-empty ROCm target like `"gfx1031"`.
+pub fn validate_gfx_arch(gfx_arch: &str) -> Result<(), HipError> {
+    if gfx_arch.len() < 4
+        || !gfx_arch.starts_with("gfx")
+        || !gfx_arch.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(HipError::InvalidArg(format!(
+            "invalid or empty gfx_arch: {gfx_arch:?}"
+        )));
+    }
+    Ok(())
+}
 
 type HiprtcVersionFn = unsafe extern "C" fn(*mut c_int, *mut c_int) -> c_int;
 type HiprtcCreateProgramFn = unsafe extern "C" fn(
@@ -68,7 +101,13 @@ impl Hiprtc {
         let lib = found.ok_or(HipError::RtcUnavailable)?;
         let version_fn: HiprtcVersionFn = sym(&lib, b"hiprtcVersion\0")?;
         let (mut maj, mut min): (c_int, c_int) = (0, 0);
-        let _ = unsafe { version_fn(&mut maj, &mut min) };
+        let vrc = unsafe { version_fn(&mut maj, &mut min) };
+        if vrc != 0 {
+            return Err(HipError::RtcCompile {
+                code: vrc,
+                log: "hiprtcVersion failed".into(),
+            });
+        }
 
         Ok(Self {
             version: (maj, min),
@@ -91,18 +130,16 @@ impl Hiprtc {
         gfx_arch: &str,
         extra_opts: &[&str],
     ) -> Result<Vec<u8>, HipError> {
+        validate_gfx_arch(gfx_arch)?;
         let c_src = CString::new(source).map_err(|e| HipError::InvalidArg(e.to_string()))?;
         let c_name = CString::new(unit_name).map_err(|e| HipError::InvalidArg(e.to_string()))?;
 
         let mut opts_c: Vec<CString> = Vec::with_capacity(extra_opts.len() + 3);
-        if !gfx_arch.is_empty() {
-            opts_c.push(
-                CString::new(format!("--offload-arch={gfx_arch}"))
-                    .map_err(|e| HipError::InvalidArg(e.to_string()))?,
-            );
-        }
+        opts_c.push(
+            CString::new(format!("--offload-arch={gfx_arch}"))
+                .map_err(|e| HipError::InvalidArg(e.to_string()))?,
+        );
         opts_c.push(CString::new("-O3").unwrap());
-        opts_c.push(CString::new("-ffast-math").unwrap());
         for &o in extra_opts {
             opts_c.push(CString::new(o).map_err(|e| HipError::InvalidArg(e.to_string()))?);
         }
@@ -179,7 +216,7 @@ impl Hiprtc {
         Ok(code)
     }
 
-    /// Compiles to HSACO with an on-disk cache keyed by `(hiprtc_version, gfx_arch, opts, source)`.
+    /// Compiles to HSACO with an on-disk cache keyed by `(hiprtc_version, gfx_arch, unit_name, opts, source)`.
     pub fn compile_cached(
         &self,
         source: &str,
@@ -187,43 +224,96 @@ impl Hiprtc {
         gfx_arch: &str,
         extra_opts: &[&str],
     ) -> Result<Vec<u8>, HipError> {
+        validate_gfx_arch(gfx_arch)?;
         let cache_disabled = std::env::var("OCAK_HIP_CACHE_DISABLE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-
-        let key = cache_key(self.version, gfx_arch, extra_opts, source);
+        let key = cache_key(self.version, gfx_arch, unit_name, extra_opts, source);
         let path = cache_dir().join(format!("{gfx_arch}_{key}.hsaco"));
 
         if !cache_disabled {
-            if let Ok(bytes) = fs::read(&path) {
-                if !bytes.is_empty() {
-                    return Ok(bytes);
-                }
+            if let Some(bytes) = read_cache_file(&path) {
+                return Ok(bytes);
             }
         }
 
         let hsaco = self.compile_to_hsaco(source, unit_name, gfx_arch, extra_opts)?;
         if !cache_disabled {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-            if fs::write(&tmp, &hsaco).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            }
+            let _ = write_cache_file(&path, &hsaco);
         }
         Ok(hsaco)
     }
 }
 
-fn cache_key(ver: (i32, i32), gfx_arch: &str, opts: &[&str], source: &str) -> String {
+pub(crate) fn read_cache_file(path: &Path) -> Option<Vec<u8>> {
+    let raw = fs::read(path).ok()?;
+    if raw.len() <= CACHE_HEADER_LEN || &raw[..8] != CACHE_MAGIC {
+        return None;
+    }
+    let payload_len = u64::from_le_bytes(raw[8..16].try_into().ok()?) as usize;
+    if payload_len == 0 || raw.len() != CACHE_HEADER_LEN + payload_len {
+        return None;
+    }
+    let stored_hash = &raw[16..48];
+    let payload = &raw[CACHE_HEADER_LEN..];
+    let actual_hash = Sha256::digest(payload);
+    if actual_hash.as_slice() != stored_hash {
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+pub(crate) fn write_cache_file(path: &Path, hsaco: &[u8]) -> std::io::Result<()> {
+    if hsaco.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let digest = Sha256::digest(hsaco);
+    let pid = std::process::id();
+    let tid = format!("{:?}", std::thread::current().id())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{pid}.{tid}.{seq}"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(CACHE_MAGIC)?;
+        f.write_all(&(hsaco.len() as u64).to_le_bytes())?;
+        f.write_all(digest.as_slice())?;
+        f.write_all(hsaco)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(crate) fn cache_key(
+    ver: (i32, i32),
+    gfx_arch: &str,
+    unit_name: &str,
+    opts: &[&str],
+    source: &str,
+) -> String {
     let mut h = Sha256::new();
-    h.update(b"ocak-hip-v1:");
-    h.update(format!("{}.{}:{}:", ver.0, ver.1, gfx_arch).as_bytes());
+    h.update(b"ocak-hip-v2-strict:");
+    h.update(format!("{}.{}:{}:{}:", ver.0, ver.1, gfx_arch, unit_name).as_bytes());
     for o in opts {
         h.update(o.as_bytes());
         h.update(b"\0");
     }
+    h.update(b"\0");
     h.update(source.as_bytes());
     let digest = h.finalize();
     let mut hex = String::with_capacity(24);

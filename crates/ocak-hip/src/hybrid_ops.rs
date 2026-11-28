@@ -1,57 +1,13 @@
 //! Hybrid recurrent/gated HIP kernels for `LFM2`, `LFM3`, and `Qwen3.5`:
 //! `shortconv_step`, `ssm_conv_silu`, `deltanet_step`, `gated_rms_norm`,
 //! `split_qg`, `mul_sigmoid`, `mul_head_sigmoid`, and `rope_ext` (with `rope_freqs`).
+#![allow(clippy::too_many_arguments)]
 use crate::ffi::HipError;
 use crate::runtime::{HipBuffer, HipContext, HipFunction, HipModule, HipStream};
 use std::ffi::c_void;
 use std::sync::Arc;
 
 pub const HYBRID_OPS_SRC: &str = r#"
-typedef unsigned short     u16;
-typedef unsigned int       u32;
-typedef unsigned long long u64;
-
-struct __align__(16) f32x4 { float x, y, z, w; };
-struct __align__(8)  f32x2 { float x, y; };
-
-__device__ __forceinline__ u16 f32_to_f16(float x) {
-    union { u16 u; _Float16 f; } v;
-    v.f = (_Float16)x;
-    return v.u;
-}
-
-__device__ __forceinline__ void lds_barrier() {
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-}
-
-__device__ __forceinline__ void warp_quant_q8_block(
-    float v, u32 lane, u32 blk, u32* __restrict__ xq, f32x4* __restrict__ xsc
-) {
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
-    float dx = amax * (1.0f / 127.0f);
-    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    int q = min(127, max(-127, __float2int_rn(v * inv)));
-    int q1 = __shfl_down(q, 1, 32);
-    int q2 = __shfl_down(q, 2, 32);
-    int q3 = __shfl_down(q, 3, 32);
-    if ((lane & 3u) == 0u) {
-        xq[blk * 8u + (lane >> 2)] = (u32)(q & 0xFF)
-            | ((u32)(q1 & 0xFF) << 8)
-            | ((u32)(q2 & 0xFF) << 16)
-            | ((u32)(q3 & 0xFF) << 24);
-    }
-    int s0 = (lane < 16u) ? q : 0;
-    int s1 = (lane < 16u) ? 0 : q;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        s0 += __shfl_xor(s0, off, 32);
-        s1 += __shfl_xor(s1, off, 32);
-    }
-    if (lane == 0u) xsc[blk] = { dx, dx * (float)s0, dx * (float)s1, 0.0f };
-}
-
 // ---------------------------------------------------------------------------
 // 1. LFM2 / LFM3 ShortConv: o = c * conv(b * x), state in registers across batch
 // ---------------------------------------------------------------------------
@@ -112,19 +68,22 @@ void shortconv_step_q8_f32(
     u32 warp = lid >> 5;
     u32 lane = lid & 31u;
     u32 blk = blockIdx.x * 8u + warp;
-    if (blk >= (n_embd >> 5)) return;
+    if (blk >= ((n_embd + 31u) >> 5)) return;
     u32 e = blk * 32u + lane;
-    u32 d_conv = l_cache - 1u;
-    u32 sb = e * d_conv;
-    u32 wb = e * l_cache;
-    float bx = bcx[e] * bcx[2u * n_embd + e];
-    float c = bcx[n_embd + e];
-    float acc = bx * cw[wb + d_conv];
-    for (u32 t = 0u; t < d_conv; t++) acc = __fmaf_rn(st[sb + t], cw[wb + t], acc);
-    for (u32 t = 0u; t + 1u < d_conv; t++) st[sb + t] = st[sb + t + 1u];
-    st[sb + d_conv - 1u] = bx;
-    float v = c * acc;
-    o[e] = v;
+    float v = 0.0f;
+    if (e < n_embd) {
+        u32 d_conv = l_cache - 1u;
+        u32 sb = e * d_conv;
+        u32 wb = e * l_cache;
+        float bx = bcx[e] * bcx[2u * n_embd + e];
+        float c = bcx[n_embd + e];
+        float acc = bx * cw[wb + d_conv];
+        for (u32 t = 0u; t < d_conv; t++) acc = __fmaf_rn(st[sb + t], cw[wb + t], acc);
+        for (u32 t = 0u; t + 1u < d_conv; t++) st[sb + t] = st[sb + t + 1u];
+        st[sb + d_conv - 1u] = bx;
+        v = c * acc;
+        o[e] = v;
+    }
     warp_quant_q8_block(v, lane, blk, xq, xsc);
 }
 
@@ -619,7 +578,7 @@ void gated_rms_norm_q8_f32(
     }
 }
 
-// 1-token mul_sigmoid + fused Q8 quantize (1 warp per 32-element block, 8 blocks/WG).
+// 1-token mul_sigmoid + fused Q8 quantize (1 warp per 32-element block, 8 blocks/WG; tails zero-padded).
 extern "C" __global__ __launch_bounds__(256)
 void mul_sigmoid_q8_f32(
     float* __restrict__ x,
@@ -632,14 +591,17 @@ void mul_sigmoid_q8_f32(
     u32 warp = lid >> 5;
     u32 lane = lid & 31u;
     u32 blk = blockIdx.x * 8u + warp;
-    if (blk >= (n >> 5)) return;
+    if (blk >= ((n + 31u) >> 5)) return;
     u32 i = blk * 32u + lane;
-    float v = x[i] * (1.0f / (1.0f + __expf(-g[i])));
-    x[i] = v;
+    float v = 0.0f;
+    if (i < n) {
+        v = x[i] * (1.0f / (1.0f + __expf(-g[i])));
+        x[i] = v;
+    }
     warp_quant_q8_block(v, lane, blk, xq, xsc);
 }
 
-// 1-token mul_head_sigmoid + fused Q8 quantize (head_dim % 32 == 0).
+// 1-token mul_head_sigmoid + fused Q8 quantize (tails zero-padded).
 extern "C" __global__ __launch_bounds__(256)
 void mul_head_sigmoid_q8_f32(
     float* __restrict__ x,
@@ -653,12 +615,16 @@ void mul_head_sigmoid_q8_f32(
     u32 warp = lid >> 5;
     u32 lane = lid & 31u;
     u32 blk = blockIdx.x * 8u + warp;
-    u32 total_blks = (n_heads * head_dim) >> 5;
+    u32 total = n_heads * head_dim;
+    u32 total_blks = (total + 31u) >> 5;
     if (blk >= total_blks) return;
     u32 i = blk * 32u + lane;
-    u32 h = i / head_dim;
-    float v = x[i] * (1.0f / (1.0f + __expf(-g[h])));
-    x[i] = v;
+    float v = 0.0f;
+    if (i < total) {
+        u32 h = i / head_dim;
+        v = x[i] * (1.0f / (1.0f + __expf(-g[h])));
+        x[i] = v;
+    }
     warp_quant_q8_block(v, lane, blk, xq, xsc);
 }
 
@@ -715,12 +681,15 @@ void post_rms_add_rms_norm_q8_f32(
     lds_barrier();
     float sc_next = rsqrtf(smem[0] / (float)n + eps);
 
-    // 3) y = x * sc_next * w_next + fused Q8 quantize
-    u32 n_blocks = n >> 5;
+    // 3) y = x * sc_next * w_next + fused Q8 quantize (tails zero-padded)
+    u32 n_blocks = (n + 31u) >> 5;
     for (u32 blk = warp; blk < n_blocks; blk += 8u) {
         u32 idx = blk * 32u + lane;
-        float v = x[idx] * sc_next * w_next[idx];
-        y[idx] = v;
+        float v = 0.0f;
+        if (idx < n) {
+            v = x[idx] * sc_next * w_next[idx];
+            y[idx] = v;
+        }
         warp_quant_q8_block(v, lane, blk, xq, xsc);
     }
 }
@@ -769,7 +738,8 @@ void mul_head_sigmoid_f32(
 }
 
 // Extended RoPE supporting optional `rope_freqs` factors (for LFM3), batched.
-extern "C" __global__ __launch_bounds__(64)
+// Hoists powf/sincosf into LDS once per token.
+extern "C" __global__ __launch_bounds__(256)
 void rope_ext_f32(
     float* __restrict__ q,
     float* __restrict__ k,
@@ -784,31 +754,43 @@ void rope_ext_f32(
     float freq_base,
     u32 use_factors
 ) {
-    u32 wg = blockIdx.x;
+    __shared__ float s_cos[128];
+    __shared__ float s_sin[128];
     u32 tok = blockIdx.y;
+    u32 lid = threadIdx.x;
     u32 p0 = step_meta ? step_meta[1] : pos0;
     u32 pos = p0 + tok;
     u32 half_rot = n_rot >> 1;
-    for (u32 i = threadIdx.x; i < half_rot; i += 64u) {
-        float inv_f = (use_factors != 0u) ? (1.0f / factors[i]) : 1.0f;
-        float theta = (float)pos * powf(freq_base, -2.0f * (float)i / (float)n_rot) * inv_f;
+    if (lid < half_rot) {
+        float inv_f = (use_factors != 0u) ? (1.0f / factors[lid]) : 1.0f;
+        float theta = (float)pos * powf(freq_base, -2.0f * (float)lid / (float)n_rot) * inv_f;
         float c, s;
         sincosf(theta, &s, &c);
+        s_cos[lid] = c;
+        s_sin[lid] = s;
+    }
+    lds_barrier();
+
+    u32 total_heads = n_heads + n_kv_heads;
+    u32 total = total_heads * half_rot;
+    for (u32 idx = lid; idx < total; idx += 256u) {
+        u32 wg = idx / half_rot;
+        u32 i = idx % half_rot;
+        float c = s_cos[i];
+        float s = s_sin[i];
         u32 a = (mode == 0u) ? (2u * i) : i;
         u32 b = (mode == 0u) ? (2u * i + 1u) : (i + half_rot);
         if (wg < n_heads) {
             float* base = q + ((u64)tok * n_heads + wg) * head_dim;
             float x0 = base[a], x1 = base[b];
-            base[a] = x0 * c - x1 * s;
-            base[b] = x0 * s + x1 * c;
+            base[a] = __fmaf_rn(x0, c, -(x1 * s));
+            base[b] = __fmaf_rn(x0, s, x1 * c);
         } else {
             u32 h = wg - n_heads;
-            if (h < n_kv_heads) {
-                float* base = k + ((u64)tok * n_kv_heads + h) * head_dim;
-                float x0 = base[a], x1 = base[b];
-                base[a] = x0 * c - x1 * s;
-                base[b] = x0 * s + x1 * c;
-            }
+            float* base = k + ((u64)tok * n_kv_heads + h) * head_dim;
+            float x0 = base[a], x1 = base[b];
+            base[a] = __fmaf_rn(x0, c, -(x1 * s));
+            base[b] = __fmaf_rn(x0, s, x1 * c);
         }
     }
 }
@@ -847,8 +829,8 @@ void rope_ext_kv_write_meta(
             u32 i0 = (mode == 0u) ? (2u * lid) : lid;
             u32 i1 = (mode == 0u) ? (2u * lid + 1u) : (lid + half_rot);
             float x0 = base[i0], x1 = base[i1];
-            base[i0] = x0 * c - x1 * s;
-            base[i1] = x0 * s + x1 * c;
+            base[i0] = __fmaf_rn(x0, c, -(x1 * s));
+            base[i1] = __fmaf_rn(x0, s, x1 * c);
         }
     } else {
         u32 kvh = bid - n_heads;
@@ -862,8 +844,8 @@ void rope_ext_kv_write_meta(
             u32 i0 = (mode == 0u) ? (2u * lid) : lid;
             u32 i1 = (mode == 0u) ? (2u * lid + 1u) : (lid + half_rot);
             float x0 = kbase[i0], x1 = kbase[i1];
-            kbase[i0] = x0 * c - x1 * s;
-            kbase[i1] = x0 * s + x1 * c;
+            kbase[i0] = __fmaf_rn(x0, c, -(x1 * s));
+            kbase[i1] = __fmaf_rn(x0, s, x1 * c);
         }
         lds_barrier();
         if (lid < half_hd) {
@@ -904,7 +886,8 @@ pub struct HipHybridOps {
 
 impl HipHybridOps {
     pub fn compile(ctx: &Arc<HipContext>) -> Result<Self, HipError> {
-        let module = Arc::new(ctx.compile_module(HYBRID_OPS_SRC, "ocak_hip_hybrid_ops.hip", &[])?);
+        let src = crate::prelude::with_prelude(HYBRID_OPS_SRC, false);
+        let module = Arc::new(ctx.compile_module(&src, "ocak_hip_hybrid_ops.hip", &[])?);
         Ok(Self {
             shortconv_step_f32: module.function("shortconv_step_f32")?,
             shortconv_step_q8_f32: module.function("shortconv_step_q8_f32")?,
@@ -939,6 +922,13 @@ impl HipHybridOps {
         n_embd: u32,
         l_cache: u32,
     ) -> Result<(), HipError> {
+        if !(2..=9).contains(&l_cache) {
+            return Err(HipError::InvalidArg(format!("shortconv_step_q8 l_cache={l_cache} out of 2..=9")));
+        }
+        let n_blocks = n_embd.div_ceil(32);
+        if n_blocks == 0 {
+            return Ok(());
+        }
         let mut bp = bcx.as_device_ptr();
         let mut wp = cw.as_device_ptr();
         let mut sp = st.as_device_ptr();
@@ -957,7 +947,7 @@ impl HipHybridOps {
             &mut ne as *mut _ as *mut c_void,
             &mut lc as *mut _ as *mut c_void,
         ];
-        unsafe { self.shortconv_step_q8_f32.launch(stream, ((n_embd / 32).div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe { self.shortconv_step_q8_f32.launch(stream, (n_blocks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn shortconv_step(
@@ -971,6 +961,9 @@ impl HipHybridOps {
         l_cache: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        if !(2..=9).contains(&l_cache) {
+            return Err(HipError::InvalidArg(format!("shortconv_step l_cache={l_cache} out of 2..=9")));
+        }
         let mut bp = bcx.as_device_ptr();
         let mut wp = cw.as_device_ptr();
         let mut sp = st.as_device_ptr();
@@ -1001,6 +994,9 @@ impl HipHybridOps {
         k_conv: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        if !(2..=9).contains(&k_conv) {
+            return Err(HipError::InvalidArg(format!("ssm_conv_silu k_conv={k_conv} out of 2..=9")));
+        }
         let mut xp = x.as_device_ptr();
         let mut wp = cw.as_device_ptr();
         let mut sp = st.as_device_ptr();
@@ -1033,6 +1029,9 @@ impl HipHybridOps {
         batch: u32,
         n_snaps: u32,
     ) -> Result<(), HipError> {
+        if !(2..=9).contains(&k_conv) {
+            return Err(HipError::InvalidArg(format!("ssm_conv_silu_snap k_conv={k_conv} out of 2..=9")));
+        }
         let mut xp = x.as_device_ptr();
         let mut wp = cw.as_device_ptr();
         let mut sp = st.as_device_ptr();
@@ -1074,6 +1073,11 @@ impl HipHybridOps {
         batch: u32,
         n_snaps: u32,
     ) -> Result<(), HipError> {
+        if head_dim == 0 || head_dim > 128 || n_k_heads == 0 || n_v_heads == 0 {
+            return Err(HipError::InvalidArg(format!(
+                "deltanet_step_snap invalid geometry head_dim={head_dim} (1..=128), n_k_heads={n_k_heads}, n_v_heads={n_v_heads}"
+            )));
+        }
         let mut qp = qkv.as_device_ptr();
         let mut ap = alpha.as_device_ptr();
         let mut bp = beta.as_device_ptr();
@@ -1124,6 +1128,11 @@ impl HipHybridOps {
         eps: f32,
         batch: u32,
     ) -> Result<(), HipError> {
+        if head_dim == 0 || head_dim > 128 || n_k_heads == 0 || n_v_heads == 0 {
+            return Err(HipError::InvalidArg(format!(
+                "deltanet_step invalid geometry head_dim={head_dim} (1..=128), n_k_heads={n_k_heads}, n_v_heads={n_v_heads}"
+            )));
+        }
         let mut qp = qkv.as_device_ptr();
         let mut ap = alpha.as_device_ptr();
         let mut bp = beta.as_device_ptr();
@@ -1172,6 +1181,11 @@ impl HipHybridOps {
         head_dim: u32,
         eps: f32,
     ) -> Result<(), HipError> {
+        if head_dim == 0 || !head_dim.is_multiple_of(32) {
+            return Err(HipError::InvalidArg(format!(
+                "gated_rms_norm_q8 head_dim={head_dim} must be non-zero multiple of 32"
+            )));
+        }
         let mut xp = x.as_device_ptr();
         let mut wp = w.as_device_ptr();
         let mut zp = z.as_device_ptr();
@@ -1216,7 +1230,11 @@ impl HipHybridOps {
             &mut sp as *mut _ as *mut c_void,
             &mut n as *mut _ as *mut c_void,
         ];
-        unsafe { self.mul_sigmoid_q8_f32.launch(stream, ((n / 32).div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params) }
+        let n_blocks = n.div_ceil(32);
+        if n_blocks == 0 {
+            return Ok(());
+        }
+        unsafe { self.mul_sigmoid_q8_f32.launch(stream, (n_blocks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn mul_head_sigmoid_q8(
@@ -1229,6 +1247,9 @@ impl HipHybridOps {
         n_heads: u32,
         head_dim: u32,
     ) -> Result<(), HipError> {
+        if head_dim == 0 {
+            return Err(HipError::InvalidArg("mul_head_sigmoid_q8 head_dim must be > 0".into()));
+        }
         let mut xp = x.as_device_ptr();
         let mut gp = g.as_device_ptr();
         let mut qp = xq.as_device_ptr();
@@ -1243,7 +1264,10 @@ impl HipHybridOps {
             &mut nh as *mut _ as *mut c_void,
             &mut hd as *mut _ as *mut c_void,
         ];
-        let total_blks = (n_heads * head_dim) / 32;
+        let total_blks = (n_heads * head_dim).div_ceil(32);
+        if total_blks == 0 {
+            return Ok(());
+        }
         unsafe { self.mul_head_sigmoid_q8_f32.launch(stream, (total_blks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
@@ -1443,7 +1467,13 @@ impl HipHybridOps {
             &mut fb as *mut _ as *mut c_void,
             &mut uf as *mut _ as *mut c_void,
         ];
-        unsafe { self.rope_ext_f32.launch(stream, (n_heads + n_kv_heads, batch, 1), (64, 1, 1), 0, &mut params) }
+        if n_rot > 256 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
+            return Err(HipError::InvalidArg(format!("rope_ext invalid n_rot={n_rot} for head_dim={head_dim}")));
+        }
+        if batch == 0 || n_rot == 0 {
+            return Ok(());
+        }
+        unsafe { self.rope_ext_f32.launch(stream, (1, batch, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn rope_ext_kv_write_meta(

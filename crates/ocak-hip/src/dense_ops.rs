@@ -1,6 +1,7 @@
 //! Dense transformer HIP compute kernels for `HipExec`:
 //! `embed`, `add`, `add_bias`, `add_rms_norm`, `rms_norm_heads`, `rope`,
 //! paged FP16 `kv_write`, `attention_decode`, `attention_prefill`, `swiglu`, and 2-pass `argmax`.
+#![allow(clippy::too_many_arguments)]
 use crate::ffi::HipError;
 use crate::kernels::HipWType;
 use crate::runtime::{HipBuffer, HipContext, HipFunction, HipModule, HipStream};
@@ -8,265 +9,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 pub const DENSE_OPS_SRC: &str = r#"
-typedef unsigned char      u8;
-typedef unsigned short     u16;
-typedef unsigned int       u32;
-typedef unsigned long long u64;
-typedef int                i32;
-typedef signed char        i8;
-
-struct __align__(16) f32x4 { float x, y, z, w; };
-
-__device__ __forceinline__ float f16_to_f32(u16 h) {
-    union { u16 u; _Float16 f; } v;
-    v.u = h;
-    return (float)v.f;
-}
-
-__device__ __forceinline__ u16 f32_to_f16(float x) {
-    union { u16 u; _Float16 f; } v;
-    v.f = (_Float16)x;
-    return v.u;
-}
-
-__device__ __forceinline__ float f16at(const u8* __restrict__ w, u64 off) {
-    u16 h = (u16)w[off] | ((u16)w[off + 1] << 8);
-    return f16_to_f32(h);
-}
-
-__device__ __forceinline__ void lds_barrier() {
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-}
-
-// Helper: quantize one 32-element block held across 32 lanes (1 float per lane) into xq/xsc.
-__device__ __forceinline__ void warp_quant_q8_block(
-    float v, u32 lane, u32 blk, u32* __restrict__ xq, f32x4* __restrict__ xsc
-) {
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
-    float dx = amax * (1.0f / 127.0f);
-    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    i32 q = min(127, max(-127, __float2int_rn(v * inv)));
-
-    // Pack 4 consecutive lanes into 1 u32 via shuffle-down; lane % 4 == 0 writes.
-    i32 q1 = __shfl_down(q, 1, 32);
-    i32 q2 = __shfl_down(q, 2, 32);
-    i32 q3 = __shfl_down(q, 3, 32);
-    if ((lane & 3u) == 0u) {
-        xq[blk * 8u + (lane >> 2)] = (u32)(q & 0xFF)
-            | ((u32)(q1 & 0xFF) << 8)
-            | ((u32)(q2 & 0xFF) << 16)
-            | ((u32)(q3 & 0xFF) << 24);
-    }
-
-    i32 s0 = (lane < 16u) ? q : 0;
-    i32 s1 = (lane < 16u) ? 0 : q;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        s0 += __shfl_xor(s0, off, 32);
-        s1 += __shfl_xor(s1, off, 32);
-    }
-    if (lane == 0u) {
-        xsc[blk] = { dx, dx * (float)s0, dx * (float)s1, 0.0f };
-    }
-}
-
 // ---------------------------------------------------------------------------
-// 1. Embedding lookup & dequantization (single token or batched token array)
-//    wtype: 0=F32, 1=F16, 2=Q4_0, 3=Q8_0, 4=Q4_K, 5=Q5_K, 6=Q6_K, 7=Q2_K, 8=Q3_K,
-//           15=IQ3_S, 16=IQ4_NL, 17=IQ4_XS
+// 1. Embedding lookup & dequantization (uses unified 23-format dequant_elem from prelude)
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ float dequant_elem(
-    const u8* __restrict__ row, const u32* __restrict__ tbl, u32 col, u32 wtype
-) {
-    if (wtype == 0u) {
-        return ((const float*)row)[col];
-    } else if (wtype == 1u) {
-        return f16at(row, (u64)col * 2u);
-    } else if (wtype == 2u) {
-        // Q4_0: 18 bytes / 32 elems
-        u32 b = (col >> 5) * 18u;
-        u32 l = col & 31u;
-        float d = f16at(row, b);
-        u8 q = row[b + 2u + (l & 15u)];
-        i32 v = (l < 16u) ? (i32)(q & 0xFu) : (i32)(q >> 4);
-        return d * (float)(v - 8);
-    } else if (wtype == 3u) {
-        // Q8_0: 34 bytes / 32 elems
-        u32 b = (col >> 5) * 34u;
-        float d = f16at(row, b);
-        return d * (float)((i8)row[b + 2u + (col & 31u)]);
-    } else if (wtype == 4u) {
-        // Q4_K: 144 bytes / 256 elems
-        u32 b = (col >> 8) * 144u;
-        u32 j = (col >> 5) & 7u;
-        u32 l = col & 31u;
-        u32 sb = b + 4u;
-        u32 sc, mn;
-        if (j < 4u) {
-            sc = row[sb + j] & 63u;
-            mn = row[sb + j + 4u] & 63u;
-        } else {
-            sc = (row[sb + j + 4u] & 0xFu) | ((row[sb + j - 4u] >> 6) << 4);
-            mn = (row[sb + j + 4u] >> 4)   | ((row[sb + j] >> 6) << 4);
-        }
-        float d = f16at(row, b) * (float)sc;
-        float m = f16at(row, b + 2u) * (float)mn;
-        u8 qb = row[b + 16u + (j >> 1) * 32u + l];
-        u32 q = (j & 1u) ? (qb >> 4) : (qb & 0xFu);
-        return d * (float)q - m;
-    } else if (wtype == 5u) {
-        // Q5_K: 176 bytes / 256 elems
-        u32 b = (col >> 8) * 176u;
-        u32 j = (col >> 5) & 7u;
-        u32 l = col & 31u;
-        u32 sb = b + 4u;
-        u32 sc, mn;
-        if (j < 4u) {
-            sc = row[sb + j] & 63u;
-            mn = row[sb + j + 4u] & 63u;
-        } else {
-            sc = (row[sb + j + 4u] & 0xFu) | ((row[sb + j - 4u] >> 6) << 4);
-            mn = (row[sb + j + 4u] >> 4)   | ((row[sb + j] >> 6) << 4);
-        }
-        float d = f16at(row, b) * (float)sc;
-        float m = f16at(row, b + 2u) * (float)mn;
-        u8 qb = row[b + 48u + (j >> 1) * 32u + l];
-        u32 qlo = (j & 1u) ? (qb >> 4) : (qb & 0xFu);
-        u32 qhi = (row[b + 16u + l] >> j) & 1u;
-        return d * (float)(qlo | (qhi << 4)) - m;
-    } else if (wtype == 6u) {
-        // Q6_K: 210 bytes / 256 elems
-        u32 b = (col >> 8) * 210u;
-        u32 n = col & 255u;
-        u32 half_ = n >> 7;
-        u32 g = (n >> 5) & 3u;
-        u32 l = n & 31u;
-        u8 lo = row[b + half_ * 64u + (g & 1u) * 32u + l];
-        u8 hi = row[b + 128u + half_ * 32u + l];
-        u32 qlo = (lo >> ((g >> 1) * 4u)) & 0xFu;
-        u32 qhi = (hi >> (g * 2u)) & 3u;
-        i32 q = (i32)(qlo | (qhi << 4)) - 32;
-        float d = f16at(row, b + 208u) * (float)((i8)row[b + 192u + half_ * 8u + (l >> 4) + 2u * g]);
-        return d * (float)q;
-    } else if (wtype == 7u) {
-        // Q2_K: 84 bytes / 256 elems
-        u32 b = (col >> 8) * 84u;
-        u32 n = col & 255u;
-        u32 half_ = n >> 7;
-        u32 g = (n >> 5) & 3u;
-        u32 l = n & 31u;
-        u8 sc = row[b + half_ * 8u + 2u * g + (l >> 4)];
-        float d = f16at(row, b + 80u) * (float)(sc & 0xFu);
-        float m = f16at(row, b + 82u) * (float)(sc >> 4);
-        u8 qb = row[b + 16u + half_ * 32u + l];
-        u32 q = (qb >> (2u * g)) & 3u;
-        return d * (float)q - m;
-    } else if (wtype == 8u) {
-        // Q3_K: 110 bytes / 256 elems
-        u32 b = (col >> 8) * 110u;
-        u32 n = col & 255u;
-        u32 half_ = n >> 7;
-        u32 g = (n >> 5) & 3u;
-        u32 l = n & 31u;
-        u32 is = half_ * 8u + 2u * g + (l >> 4);
-        u32 lo4 = (is < 8u) ? (row[b + 96u + is] & 0xFu) : (row[b + 96u + is - 8u] >> 4);
-        u32 hi2 = (row[b + 104u + (is & 3u)] >> (2u * (is >> 2))) & 3u;
-        float d = f16at(row, b + 108u) * (float)((i32)(lo4 | (hi2 << 4)) - 32);
-        u32 qlo = (row[b + 32u + half_ * 32u + l] >> (2u * g)) & 3u;
-        u32 qhi = (row[b + l] >> (half_ * 4u + g)) & 1u;
-        return d * (float)((i32)(qlo | (qhi << 2)) - 4);
-    } else if (wtype == 15u) {
-        // IQ3_S: 110 bytes / 256 elems
-        u32 b = (col >> 8) * 110u;
-        u32 sub = col & 255u;
-        u32 ib32 = sub >> 5;
-        u32 rem32 = sub & 31u;
-        u32 l = rem32 >> 3;
-        u32 j = rem32 & 7u;
-        u32 sc = row[b + 106u + (ib32 >> 1)];
-        float db = f16at(row, b) * (float)(1u + 2u * (((ib32 & 1u) == 0u) ? (sc & 0xFu) : (sc >> 4)));
-        u32 qh = row[b + 66u + ib32];
-        u32 qs_off = b + 2u + ib32 * 8u;
-        u32 sg = row[b + 74u + ib32 * 4u + l];
-        u32 idx = (j < 4u)
-            ? ((u32)row[qs_off + 2u * l] | ((qh << (8u - 2u * l)) & 256u))
-            : ((u32)row[qs_off + 2u * l + 1u] | ((qh << (7u - 2u * l)) & 256u));
-        u32 g = tbl[1280u + idx];
-        u32 gv = (g >> (8u * (j & 3u))) & 0xFFu;
-        return db * (float)gv * (((sg & (1u << j)) != 0u) ? -1.0f : 1.0f);
-    } else if (wtype == 16u) {
-        // IQ4_NL: 18 bytes / 32 elems
-        u32 b = (col >> 5) * 18u;
-        u32 l = col & 31u;
-        float d = f16at(row, b);
-        u8 q = row[b + 2u + (l & 15u)];
-        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
-        return d * (float)(i32)tbl[1920u + nib];
-    } else if (wtype == 17u) {
-        // IQ4_XS: 136 bytes / 256 elems
-        u32 b = (col >> 8) * 136u;
-        u32 ib = (col >> 5) & 7u;
-        u32 l = col & 31u;
-        u32 shb = (u32)row[b + 2u] | ((u32)row[b + 3u] << 8);
-        u32 sl = row[b + 4u + (ib >> 1)];
-        i32 ls = (i32)((sl >> (4u * (ib & 1u))) & 0xFu) | (i32)(((shb >> (2u * ib)) & 3u) << 4);
-        float d = f16at(row, b) * (float)(ls - 32);
-        u8 q = row[b + 8u + ib * 16u + (l & 15u)];
-        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
-        return d * (float)(i32)tbl[1920u + nib];
-    } else if (wtype == 18u) {
-        // BF16: 2 bytes / elem
-        u32 h = (u32)row[col * 2u] | ((u32)row[col * 2u + 1u] << 8);
-        return __uint_as_float(h << 16);
-    } else if (wtype == 19u) {
-        // NVFP4: 36 bytes / 64 elems (4 ue4m3 scales + 32 bytes packed nibbles)
-        static const i8 FP4_LUT[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-        u32 b = (col >> 6) * 36u;
-        u32 sub = (col >> 4) & 3u;
-        u32 l = col & 15u;
-        u8 sx = row[b + sub];
-        float d = 0.0f;
-        if (sx != 0u && sx != 0x7Fu) {
-            i32 e = (i32)((sx >> 3) & 0xFu);
-            float m = (float)(sx & 7u);
-            d = (e == 0) ? ldexpf(m, -10) : ldexpf(1.0f + m * 0.125f, e - 8);
-        }
-        u8 qv = row[b + 4u + sub * 8u + (l & 7u)];
-        u32 nib = (l < 8u) ? (qv & 0xFu) : (qv >> 4);
-        return d * (float)FP4_LUT[nib];
-    } else if (wtype == 20u) {
-        // Q4_1: 20 bytes / 32 elems
-        u32 b = (col >> 5) * 20u;
-        u32 l = col & 31u;
-        float d = f16at(row, b), m = f16at(row, b + 2u);
-        u8 q = row[b + 4u + (l & 15u)];
-        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
-        return (float)nib * d + m;
-    } else if (wtype == 21u) {
-        // Q5_0: 22 bytes / 32 elems
-        u32 b = (col >> 5) * 22u;
-        u32 l = col & 31u;
-        float d = f16at(row, b);
-        u32 qh = (u32)row[b + 2u] | ((u32)row[b + 3u] << 8) | ((u32)row[b + 4u] << 16) | ((u32)row[b + 5u] << 24);
-        u8 q = row[b + 6u + (l & 15u)];
-        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
-        u32 hi = ((qh >> l) & 1u) << 4;
-        return (float)((i32)(nib | hi) - 16) * d;
-    } else {
-        // Q5_1: 24 bytes / 32 elems
-        u32 b = (col >> 5) * 24u;
-        u32 l = col & 31u;
-        float d = f16at(row, b), m = f16at(row, b + 2u);
-        u32 qh = (u32)row[b + 4u] | ((u32)row[b + 5u] << 8) | ((u32)row[b + 6u] << 16) | ((u32)row[b + 7u] << 24);
-        u8 q = row[b + 8u + (l & 15u)];
-        u32 nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
-        u32 hi = ((qh >> l) & 1u) << 4;
-        return (float)(nib | hi) * d + m;
-    }
-}
-
 extern "C" __global__ __launch_bounds__(256)
 void embed_token(
     const u8* __restrict__ w,
@@ -452,16 +197,19 @@ void rms_norm_q8_f32(
     }
     lds_barrier();
     float scale = rsqrtf(smem[0] / (float)n + eps);
-    u32 n_blocks = n >> 5;
+    u32 n_blocks = (n + 31u) >> 5;
     for (u32 blk = warp; blk < n_blocks; blk += 8u) {
         u32 idx = blk * 32u + lane;
-        float v = x[idx] * scale * w[idx];
-        y[idx] = v;
+        float v = 0.0f;
+        if (idx < n) {
+            v = x[idx] * scale * w[idx];
+            y[idx] = v;
+        }
         warp_quant_q8_block(v, lane, blk, xq, xsc);
     }
 }
 
-// Fused residual add + RMSNorm + Q8 activation quantize (single row, n % 32 == 0).
+// Fused residual add + RMSNorm + Q8 activation quantize (single row; tails zero-padded for Q8).
 extern "C" __global__ __launch_bounds__(256)
 void add_rms_norm_q8_f32(
     float* __restrict__ x,
@@ -493,16 +241,19 @@ void add_rms_norm_q8_f32(
     }
     lds_barrier();
     float scale = rsqrtf(smem[0] / (float)n + eps);
-    u32 n_blocks = n >> 5;
+    u32 n_blocks = (n + 31u) >> 5;
     for (u32 blk = warp; blk < n_blocks; blk += 8u) {
         u32 idx = blk * 32u + lane;
-        float v = x[idx] * scale * w[idx];
-        y[idx] = v;
+        float v = 0.0f;
+        if (idx < n) {
+            v = x[idx] * scale * w[idx];
+            y[idx] = v;
+        }
         warp_quant_q8_block(v, lane, blk, xq, xsc);
     }
 }
 
-// Fused SwiGLU + Q8 activation quantize (1 warp per 32-element block, 8 blocks/WG).
+// Fused SwiGLU + Q8 activation quantize (1 warp per 32-element block, 8 blocks/WG; tails zero-padded).
 extern "C" __global__ __launch_bounds__(256)
 void swiglu_q8_f32(
     const float* __restrict__ gate,
@@ -516,11 +267,14 @@ void swiglu_q8_f32(
     u32 warp = lid >> 5;
     u32 lane = lid & 31u;
     u32 blk = blockIdx.x * 8u + warp;
-    if (blk >= (n >> 5)) return;
+    if (blk >= ((n + 31u) >> 5)) return;
     u32 idx = blk * 32u + lane;
-    float g = gate[idx];
-    float v = (g / (1.0f + __expf(-g))) * up[idx];
-    out[idx] = v;
+    float v = 0.0f;
+    if (idx < n) {
+        float g = gate[idx];
+        v = (g / (1.0f + __expf(-g))) * up[idx];
+        out[idx] = v;
+    }
     warp_quant_q8_block(v, lane, blk, xq, xsc);
 }
 
@@ -557,8 +311,8 @@ void rope_qk_kv_write_meta(
             u32 i0 = (mode == 0u) ? (2u * lid) : lid;
             u32 i1 = (mode == 0u) ? (2u * lid + 1u) : (lid + half_rot);
             float x0 = base[i0], x1 = base[i1];
-            base[i0] = x0 * c - x1 * s;
-            base[i1] = x0 * s + x1 * c;
+            base[i0] = __fmaf_rn(x0, c, -(x1 * s));
+            base[i1] = __fmaf_rn(x0, s, x1 * c);
         }
     } else {
         // Apply RoPE to K head `kvh` AND immediately write K, V head `kvh` to FP16 KV page
@@ -572,8 +326,8 @@ void rope_qk_kv_write_meta(
             u32 i0 = (mode == 0u) ? (2u * lid) : lid;
             u32 i1 = (mode == 0u) ? (2u * lid + 1u) : (lid + half_rot);
             float x0 = kbase[i0], x1 = kbase[i1];
-            kbase[i0] = x0 * c - x1 * s;
-            kbase[i1] = x0 * s + x1 * c;
+            kbase[i0] = __fmaf_rn(x0, c, -(x1 * s));
+            kbase[i1] = __fmaf_rn(x0, s, x1 * c);
         }
         lds_barrier();
         if (lid < half_hd) {
@@ -593,6 +347,7 @@ void rope_qk_kv_write_meta(
 
 // ---------------------------------------------------------------------------
 // 3. RoPE (single or batched, mode 0 = adjacent pairs, mode 1 = NeoX split halves)
+//    Hoists powf/sincosf into LDS once per token (n_heads x fewer transcendentals).
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void rope_f32(
@@ -606,28 +361,38 @@ void rope_f32(
     u32 mode,
     u32 batch
 ) {
+    __shared__ float s_cos[128];
+    __shared__ float s_sin[128];
     u32 half_rot = n_rot >> 1;
-    u32 idx = blockIdx.x * 256u + threadIdx.x;
-    u32 total_per_tok = n_heads * half_rot;
+    u32 lid = threadIdx.x;
     u32 t = blockIdx.y;
-    if (idx >= total_per_tok || t >= batch) return;
+    if (t >= batch) return;
 
     u32 p0 = step_meta ? step_meta[1] : pos0;
-    u32 h = idx / half_rot;
-    u32 j = idx % half_rot;
     float pos = (float)(p0 + t);
-    float freq = powf(rope_base, -(2.0f * (float)j) / (float)n_rot);
-    float ang = pos * freq;
-    float c, s;
-    sincosf(ang, &s, &c);
+    if (lid < half_rot) {
+        float freq = powf(rope_base, -(2.0f * (float)lid) / (float)n_rot);
+        float c, s;
+        sincosf(pos * freq, &s, &c);
+        s_cos[lid] = c;
+        s_sin[lid] = s;
+    }
+    lds_barrier();
 
-    float* base = x + ((u64)t * n_heads + h) * head_dim;
-    u32 i0 = (mode == 0u) ? (2u * j) : j;
-    u32 i1 = (mode == 0u) ? (2u * j + 1u) : (j + half_rot);
-    float x0 = base[i0];
-    float x1 = base[i1];
-    base[i0] = x0 * c - x1 * s;
-    base[i1] = x0 * s + x1 * c;
+    u32 total_per_tok = n_heads * half_rot;
+    for (u32 idx = blockIdx.x * 256u + lid; idx < total_per_tok; idx += gridDim.x * 256u) {
+        u32 h = idx / half_rot;
+        u32 j = idx % half_rot;
+        float c = s_cos[j];
+        float s = s_sin[j];
+        float* base = x + ((u64)t * n_heads + h) * head_dim;
+        u32 i0 = (mode == 0u) ? (2u * j) : j;
+        u32 i1 = (mode == 0u) ? (2u * j + 1u) : (j + half_rot);
+        float x0 = base[i0];
+        float x1 = base[i1];
+        base[i0] = __fmaf_rn(x0, c, -(x1 * s));
+        base[i1] = __fmaf_rn(x0, s, x1 * c);
+    }
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -640,26 +405,34 @@ void rope_f32_meta(
     float rope_base,
     u32 mode
 ) {
+    __shared__ float s_cos[128];
+    __shared__ float s_sin[128];
     u32 half_rot = n_rot >> 1;
-    u32 idx = blockIdx.x * 256u + threadIdx.x;
-    u32 total = n_heads * half_rot;
-    if (idx >= total) return;
-
-    u32 h = idx / half_rot;
-    u32 j = idx % half_rot;
+    u32 lid = threadIdx.x;
     float pos = (float)step_meta[1];
-    float freq = powf(rope_base, -(2.0f * (float)j) / (float)n_rot);
-    float ang = pos * freq;
-    float c, s;
-    sincosf(ang, &s, &c);
+    if (lid < half_rot) {
+        float freq = powf(rope_base, -(2.0f * (float)lid) / (float)n_rot);
+        float c, s;
+        sincosf(pos * freq, &s, &c);
+        s_cos[lid] = c;
+        s_sin[lid] = s;
+    }
+    lds_barrier();
 
-    float* base = x + (u64)h * head_dim;
-    u32 i0 = (mode == 0u) ? (2u * j) : j;
-    u32 i1 = (mode == 0u) ? (2u * j + 1u) : (j + half_rot);
-    float x0 = base[i0];
-    float x1 = base[i1];
-    base[i0] = x0 * c - x1 * s;
-    base[i1] = x0 * s + x1 * c;
+    u32 total = n_heads * half_rot;
+    for (u32 idx = blockIdx.x * 256u + lid; idx < total; idx += gridDim.x * 256u) {
+        u32 h = idx / half_rot;
+        u32 j = idx % half_rot;
+        float c = s_cos[j];
+        float s = s_sin[j];
+        float* base = x + (u64)h * head_dim;
+        u32 i0 = (mode == 0u) ? (2u * j) : j;
+        u32 i1 = (mode == 0u) ? (2u * j + 1u) : (j + half_rot);
+        float x0 = base[i0];
+        float x1 = base[i1];
+        base[i0] = __fmaf_rn(x0, c, -(x1 * s));
+        base[i1] = __fmaf_rn(x0, s, x1 * c);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -733,6 +506,7 @@ void attention_split_f16_meta(
     const float* __restrict__ q,
     const u32* __restrict__ kv_layer,
     const u32* __restrict__ page_table,
+    u32 pos0,
     const u32* __restrict__ step_meta,
     float* __restrict__ part_out,  // [n_heads, n_splits, head_dim]
     float* __restrict__ part_ml,   // [n_heads, n_splits, 2] (max, sum)
@@ -755,7 +529,7 @@ void attention_split_f16_meta(
     u32 lid = gy * 32u + lane;
     u32 nthreads = blockDim.y * 32u;
 
-    u32 pos = step_meta[1];
+    u32 pos = (step_meta != nullptr) ? (step_meta[1] + pos0) : pos0;
     u32 k_start = (sliding_window > 0u && pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u;
     u32 n_keys = pos + 1u - k_start;
     u32 chunk = (n_keys + n_splits - 1u) / n_splits;
@@ -1212,7 +986,15 @@ void attention_f16(
 
 // ---------------------------------------------------------------------------
 // 6. Two-pass GPU argmax (4-byte greedy readback)
+//    NaN policy: NaN values are never selected over finite/-inf values; if all
+//    inputs are NaN, index 0 is returned; ties break to the lowest index.
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ bool argmax_better(float av, u32 ai, bool a_ok, float bv, u32 bi, bool b_ok) {
+    if (!a_ok) return false;
+    if (!b_ok) return true;
+    return (av > bv) || (av == bv && ai < bi);
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void argmax_p1(
     const float* __restrict__ x,
@@ -1222,34 +1004,42 @@ void argmax_p1(
 ) {
     __shared__ float sv[8];
     __shared__ u32   si[8];
+    __shared__ u32   sok[8];
     u32 lid = threadIdx.x;
     u32 bid = blockIdx.x;
     u32 stride = gridDim.x * 256u;
 
-    float bv = -1e38f;
+    float bv = __uint_as_float(0x7FC00000u); // canonical quiet NaN when !ok
     u32 bi = 0u;
+    bool ok = false;
     for (u32 i = bid * 256u + lid; i < n; i += stride) {
         float v = x[i];
-        if (v > bv) { bv = v; bi = i; }
+        bool v_ok = !is_nan_f32(v);
+        if (argmax_better(v, i, v_ok, bv, bi, ok)) { bv = v; bi = i; ok = true; }
     }
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_xor(bv, off, 32);
         u32 oi = __shfl_xor(bi, off, 32);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        bool ook = __shfl_xor((int)ok, off, 32) != 0;
+        if (argmax_better(ov, oi, ook, bv, bi, ok)) { bv = ov; bi = oi; ok = true; }
     }
     if ((lid & 31u) == 0u) {
         sv[lid >> 5] = bv;
         si[lid >> 5] = bi;
+        sok[lid >> 5] = ok ? 1u : 0u;
     }
     lds_barrier();
     if (lid == 0u) {
         float mv = sv[0];
         u32 mi = si[0];
+        bool mok = sok[0] != 0u;
         for (u32 w = 1; w < 8u; w++) {
-            if (sv[w] > mv || (sv[w] == mv && si[w] < mi)) { mv = sv[w]; mi = si[w]; }
+            if (argmax_better(sv[w], si[w], sok[w] != 0u, mv, mi, mok)) {
+                mv = sv[w]; mi = si[w]; mok = true;
+            }
         }
         part_v[bid] = mv;
-        part_i[bid] = mi;
+        part_i[bid] = mok ? mi : 0u;
     }
 }
 
@@ -1262,32 +1052,40 @@ void argmax_p2(
 ) {
     __shared__ float sv[8];
     __shared__ u32   si[8];
+    __shared__ u32   sok[8];
     u32 lid = threadIdx.x;
 
-    float bv = -1e38f;
+    float bv = __uint_as_float(0x7FC00000u);
     u32 bi = 0u;
+    bool ok = false;
     for (u32 i = lid; i < n_parts; i += 256u) {
         float v = part_v[i];
         u32 idx = part_i[i];
-        if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+        bool v_ok = !is_nan_f32(v);
+        if (argmax_better(v, idx, v_ok, bv, bi, ok)) { bv = v; bi = idx; ok = true; }
     }
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_xor(bv, off, 32);
         u32 oi = __shfl_xor(bi, off, 32);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        bool ook = __shfl_xor((int)ok, off, 32) != 0;
+        if (argmax_better(ov, oi, ook, bv, bi, ok)) { bv = ov; bi = oi; ok = true; }
     }
     if ((lid & 31u) == 0u) {
         sv[lid >> 5] = bv;
         si[lid >> 5] = bi;
+        sok[lid >> 5] = ok ? 1u : 0u;
     }
     lds_barrier();
     if (lid == 0u) {
         float mv = sv[0];
         u32 mi = si[0];
+        bool mok = sok[0] != 0u;
         for (u32 w = 1; w < 8u; w++) {
-            if (sv[w] > mv || (sv[w] == mv && si[w] < mi)) { mv = sv[w]; mi = si[w]; }
+            if (argmax_better(sv[w], si[w], sok[w] != 0u, mv, mi, mok)) {
+                mv = sv[w]; mi = si[w]; mok = true;
+            }
         }
-        out_idx[0] = mi;
+        out_idx[0] = mok ? mi : 0u;
     }
 }
 
@@ -1306,26 +1104,37 @@ void rope_slots_f32(
     u32 mode,
     u32 batch
 ) {
+    __shared__ float s_cos[128];
+    __shared__ float s_sin[128];
     u32 half_rot = n_rot >> 1;
-    u32 idx = blockIdx.x * 256u + threadIdx.x;
-    u32 total_per_tok = n_heads * half_rot;
+    u32 lid = threadIdx.x;
     u32 t = blockIdx.y;
-    if (idx >= total_per_tok || t >= batch) return;
+    if (t >= batch) return;
 
-    u32 h = idx / half_rot;
-    u32 j = idx % half_rot;
     float pos = (float)slot_meta[2u * t];
-    float freq = powf(rope_base, -(2.0f * (float)j) / (float)n_rot);
-    float c, s;
-    sincosf(pos * freq, &s, &c);
+    if (lid < half_rot) {
+        float freq = powf(rope_base, -(2.0f * (float)lid) / (float)n_rot);
+        float c, s;
+        sincosf(pos * freq, &s, &c);
+        s_cos[lid] = c;
+        s_sin[lid] = s;
+    }
+    lds_barrier();
 
-    float* base = x + ((u64)t * n_heads + h) * head_dim;
-    u32 i0 = (mode == 0u) ? (2u * j) : j;
-    u32 i1 = (mode == 0u) ? (2u * j + 1u) : (j + half_rot);
-    float x0 = base[i0];
-    float x1 = base[i1];
-    base[i0] = x0 * c - x1 * s;
-    base[i1] = x0 * s + x1 * c;
+    u32 total_per_tok = n_heads * half_rot;
+    for (u32 idx = blockIdx.x * 256u + lid; idx < total_per_tok; idx += gridDim.x * 256u) {
+        u32 h = idx / half_rot;
+        u32 j = idx % half_rot;
+        float c = s_cos[j];
+        float s = s_sin[j];
+        float* base = x + ((u64)t * n_heads + h) * head_dim;
+        u32 i0 = (mode == 0u) ? (2u * j) : j;
+        u32 i1 = (mode == 0u) ? (2u * j + 1u) : (j + half_rot);
+        float x0 = base[i0];
+        float x1 = base[i1];
+        base[i0] = __fmaf_rn(x0, c, -(x1 * s));
+        base[i1] = __fmaf_rn(x0, s, x1 * c);
+    }
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -1477,7 +1286,8 @@ pub struct HipDenseOps {
 
 impl HipDenseOps {
     pub fn compile(ctx: &Arc<HipContext>) -> Result<Self, HipError> {
-        let module = Arc::new(ctx.compile_module(DENSE_OPS_SRC, "ocak_hip_dense_ops.hip", &[])?);
+        let src = crate::prelude::with_prelude(DENSE_OPS_SRC, true);
+        let module = Arc::new(ctx.compile_module(&src, "ocak_hip_dense_ops.hip", &[])?);
         Ok(Self {
             embed_token: module.function("embed_token")?,
             embed_token_meta: module.function("embed_token_meta")?,
@@ -1765,7 +1575,13 @@ impl HipDenseOps {
             &mut b as *mut _ as *mut c_void,
         ];
         let total = n_heads * (n_rot / 2);
-        unsafe { self.rope_f32.launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+        if n_rot > 256 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
+            return Err(HipError::InvalidArg(format!("rope invalid n_rot={n_rot} for head_dim={head_dim}")));
+        }
+        if total == 0 || batch == 0 {
+            return Ok(());
+        }
+        unsafe { self.rope_f32.launch(stream, (1, batch, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn kv_write(
@@ -1833,6 +1649,12 @@ impl HipDenseOps {
         sliding_window: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
+        }
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!("attention invalid head_dim={head_dim} (must be even 2..=256)")));
+        }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
         let mut ptp = page_table.as_device_ptr();
@@ -1886,7 +1708,13 @@ impl HipDenseOps {
             &mut md as *mut _ as *mut c_void,
         ];
         let total = n_heads * (n_rot / 2);
-        unsafe { self.rope_f32_meta.launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        if n_rot > 256 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
+            return Err(HipError::InvalidArg(format!("rope_meta invalid n_rot={n_rot} for head_dim={head_dim}")));
+        }
+        if total == 0 {
+            return Ok(());
+        }
+        unsafe { self.rope_f32_meta.launch(stream, (1, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn kv_write_meta(
@@ -1935,13 +1763,48 @@ impl HipDenseOps {
         sliding_window: u32,
         n_splits: u32,
     ) -> Result<(), HipError> {
+        self.attention_decode_split_or_meta(
+            stream, q, kv, kv_byte_offset, page_table, 0, Some(step_meta),
+            part_out, part_ml, out, n_heads, n_kv_heads, head_dim, sliding_window, n_splits,
+        )
+    }
+
+    pub fn attention_decode_split_or_meta(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kv: &HipBuffer,
+        kv_byte_offset: usize,
+        page_table: &HipBuffer,
+        pos0: u32,
+        step_meta: Option<&HipBuffer>,
+        part_out: &HipBuffer,
+        part_ml: &HipBuffer,
+        out: &HipBuffer,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        sliding_window: u32,
+        n_splits: u32,
+    ) -> Result<(), HipError> {
         if n_splits == 0 || n_splits > 8 {
             return Err(HipError::InvalidArg(format!("attention_decode_split_meta n_splits={n_splits} out of 1..=8")));
+        }
+        if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(HipError::InvalidArg(format!("attention_decode_split_meta invalid heads {n_heads}/{n_kv_heads}")));
+        }
+        let group_size = n_heads / n_kv_heads;
+        if group_size > 16 {
+            return Err(HipError::InvalidArg(format!("attention_decode_split_meta group_size={group_size} > 16")));
+        }
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!("attention_decode_split_meta invalid head_dim={head_dim} (must be even 2..=256)")));
         }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
         let mut ptp = page_table.as_device_ptr();
-        let mut mp = step_meta.as_device_ptr();
+        let mut p0 = pos0;
+        let mut mp = step_meta.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
         let mut pop = part_out.as_device_ptr();
         let mut pmlp = part_ml.as_device_ptr();
         let mut nh = n_heads;
@@ -1949,10 +1812,11 @@ impl HipDenseOps {
         let mut hd = head_dim;
         let mut sw = sliding_window;
         let mut ns = n_splits;
-        let mut p1: [*mut c_void; 11] = [
+        let mut p1: [*mut c_void; 12] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
+            &mut p0 as *mut _ as *mut c_void,
             &mut mp as *mut _ as *mut c_void,
             &mut pop as *mut _ as *mut c_void,
             &mut pmlp as *mut _ as *mut c_void,
@@ -1962,7 +1826,6 @@ impl HipDenseOps {
             &mut sw as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
         ];
-        let group_size = (n_heads / n_kv_heads).max(1);
         unsafe {
             self.attention_split_f16_meta
                 .launch(stream, (n_kv_heads, n_splits, 1), (32, group_size, 1), 0, &mut p1)
@@ -2070,7 +1933,10 @@ impl HipDenseOps {
             &mut sp as *mut _ as *mut c_void,
             &mut n as *mut _ as *mut c_void,
         ];
-        let n_blocks = n / 32;
+        let n_blocks = n.div_ceil(32);
+        if n_blocks == 0 {
+            return Ok(());
+        }
         unsafe { self.swiglu_q8_f32.launch(stream, (n_blocks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
@@ -2091,6 +1957,12 @@ impl HipDenseOps {
         rope_base: f32,
         mode: u32,
     ) -> Result<(), HipError> {
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!("rope_qk_kv_write_meta invalid head_dim={head_dim}")));
+        }
+        if n_rot > head_dim || !n_rot.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!("rope_qk_kv_write_meta invalid n_rot={n_rot} for head_dim={head_dim}")));
+        }
         let mut qp = q.as_device_ptr();
         let mut kp = k.as_device_ptr();
         let mut vp = v.as_device_ptr();
@@ -2145,9 +2017,20 @@ impl HipDenseOps {
         if n_splits == 0 || n_splits > 8 {
             return Err(HipError::InvalidArg(format!("attention_decode_split_meta n_splits={n_splits} out of 1..=8")));
         }
+        if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(HipError::InvalidArg(format!("attention_decode_split_meta invalid heads {n_heads}/{n_kv_heads}")));
+        }
+        let group_size = n_heads / n_kv_heads;
+        if group_size > 16 {
+            return Err(HipError::InvalidArg(format!("attention_decode_split_meta group_size={group_size} > 16")));
+        }
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!("attention_decode_split_meta invalid head_dim={head_dim} (must be even 2..=256)")));
+        }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
         let mut ptp = page_table.as_device_ptr();
+        let mut p0 = 0u32;
         let mut mp = step_meta.as_device_ptr();
         let mut pop = part_out.as_device_ptr();
         let mut pmlp = part_ml.as_device_ptr();
@@ -2156,10 +2039,11 @@ impl HipDenseOps {
         let mut hd = head_dim;
         let mut sw = sliding_window;
         let mut ns = n_splits;
-        let mut p1: [*mut c_void; 11] = [
+        let mut p1: [*mut c_void; 12] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
+            &mut p0 as *mut _ as *mut c_void,
             &mut mp as *mut _ as *mut c_void,
             &mut pop as *mut _ as *mut c_void,
             &mut pmlp as *mut _ as *mut c_void,
@@ -2169,7 +2053,6 @@ impl HipDenseOps {
             &mut sw as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
         ];
-        let group_size = (n_heads / n_kv_heads).max(1);
         unsafe {
             self.attention_split_f16_meta
                 .launch(stream, (n_kv_heads, n_splits, 1), (32, group_size, 1), 0, &mut p1)
@@ -2228,6 +2111,12 @@ impl HipDenseOps {
         sliding_window: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
+        }
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!("attention invalid head_dim={head_dim} (must be even 2..=256)")));
+        }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
         let mut ptp = page_table.as_device_ptr();
@@ -2328,6 +2217,12 @@ impl HipDenseOps {
         let mut md = mode;
         let mut b = batch;
         let total = n_heads * (n_rot / 2);
+        if n_rot > 256 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
+            return Err(HipError::InvalidArg(format!("rope_slots invalid n_rot={n_rot} for head_dim={head_dim}")));
+        }
+        if total == 0 || batch == 0 {
+            return Ok(());
+        }
         let mut params: [*mut c_void; 8] = [
             &mut xp as *mut _ as *mut c_void,
             &mut mp as *mut _ as *mut c_void,
@@ -2340,7 +2235,7 @@ impl HipDenseOps {
         ];
         unsafe {
             self.rope_slots_f32
-                .launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+                .launch(stream, (1, batch, 1), (256, 1, 1), 0, &mut params)
         }
     }
 
@@ -2394,6 +2289,12 @@ impl HipDenseOps {
         sliding_window: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
+        }
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!("attention invalid head_dim={head_dim} (must be even 2..=256)")));
+        }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
         let mut ptp = page_table.as_device_ptr();

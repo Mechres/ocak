@@ -203,3 +203,46 @@ big lever is fewer fix-ups (coarser activation scales: lossy). Reference: llama.
 - MLA prefill attention is still the largest share of Xing's long-prompt prefill (66% at 15.7k
   tokens before the FDOT2 kernel); the value accumulation (2 v_fma_mix per pair per row) is now
   the bigger half.
+
+## `ocak-hip` Audit Baseline & Results (Nov 2026)
+
+### Phase 0 Baseline (`6b60450`, RX 6700 XT / `gfx1031`, `--prompt-tokens 512 --decode-tokens 64 --backend hip`)
+
+- `cargo test --release -p ocak-hip`: 8 passed, 0 failed, 2 ignored (0.28s)
+- `ci/mtp_lossless.sh hip` on `RVN-IQ2_S-mtp.gguf`:
+  - prompt 0: **FAIL** (`mtp: 68/127`, first diverges at line 15: `"Of endless, deep, and silent grace."` vs `"Of ocean's deep, eternal grace."`)
+  - prompt 1: ok (`mtp: 104/108`)
+  - prompt 2: **FAIL** (`mtp: 87/136`, first diverges at line 8: `"rect entry is returned."` vs `"rect data is returned despite the collision."`)
+
+| Model | Arch | Size | Load (ms) | Prefill (tok/s) | Decode (tok/s) | MTP |
+|---|---|---:|---:|---:|---:|---|
+| minicpm5-2b-abliterated-Q4_K_M | llama | 1.45 GiB | 870 | 2363.3 | 132.4 | - |
+| LFM3-1.7B-AD-Q6_K | lfm3 | 1.48 GiB | 1017 | 3683.8 | 155.0 | - |
+| LFM2.5-2.6B-Q4_K_M | lfm2 | 1.56 GiB | 967 | 2794.9 | 152.3 | - |
+| Qwen3.5-4B-Q4_K_M | qwen35 | 2.55 GiB | 1598 | 1817.6 | 91.6 | - |
+| Qwopus3.5-9B-coder-Exp-Q4_K_M | qwen35 | 5.24 GiB | 3840 | 998.6 | 57.0 | - |
+| Ornith-1.5-9B-Q4_K_M | qwen35 | 5.38 GiB | 4166 | 948.4 | 62.5 | 41/42 (98%) |
+| Qwen3.8-27B-UD-IQ2_S | qwen35 | 7.80 GiB | 5613 | 302.4 | 31.1 | - |
+| RVN-IQ2_S-mtp | qwen35 | 9.14 GiB | 5761 | 287.6 | 45.0 | 42/42 (100%) |
+| Qwen3.8-27B.i1-Q2_K | qwen35 | 10.12 GiB | 6918 | 289.2 | 27.6 | - |
+| Xing4.0-29B-A4B-IQ3_XXS | xing4_0 | 10.79 GiB | 13198 | 177.3 | 20.9 | - |
+| Xing4.0-29B-A4B-IQ3_M | xing4_0 | 12.92 GiB | 16265 | 180.1 | 19.5 | - |
+| Inkling-2-Mini-UD-Q4_K_XL | inkling2_loop | 16.42 GiB | 41959 | 129.2 | 15.1 | - |
+
+### Post-Audit Results (Phases 1–4)
+
+- **Phase 1 (Safety & correctness)**: bounded `moe_group_u32` writes & validated `cap`/buffer sizes; fixed dropped tails on fused Q8 kernels (`swiglu_q8`, `shortconv_step_q8`, `mul_sigmoid_q8`, `mul_head_sigmoid_q8`, `rms_norm_q8`, `add_rms_norm_q8`, `post_rms_add_rms_norm_q8`); added wrapper geometry validation (`head_dim`, `conv`, `n_rel`, `group_size`, `k % block_elems`, `beta`); RAII graph ownership + process-wide `CAPTURE_LOCK` (removed test-only `GPU_TEST_LOCK`); JIT cache v2 with magic/len/SHA-256 validation and atomic unique temp files; strict device query error propagation & `gfx_arch` validation; bit-level NaN policy for `argmax` and `moe_topk_f32`.
+- **Phase 2 (HIP MTP losslessness — now blocking in `.github/workflows/gpu.yml`)**:
+  - Root causes: (1) decode used 8-way split-K attention (`attention_split_f16_meta`) while MTP verify used single-pass tiled `attention_prefill_f16`; (2) unconditional `-ffast-math` in `rtc.rs` caused different FP contraction/reciprocal sequences between fused decode kernels and unfused verify kernels; (3) `-ffp-contract=fast` contracted `x0 * c - x1 * s` differently in LDS-hoisted vs fused RoPE until made explicit with `__fmaf_rn`.
+  - `hip_decode_matches_verify_bitwise`: **0 diffs** across `n=2..4` on both `Qwen3.5-4B-Q4_K_M` and `RVN-IQ2_S-mtp`.
+  - `ci/mtp_lossless.sh hip`: **3/3 prompts pass** (`prompt 0: 46/103`, `prompt 1: 104/108`, `prompt 2: 89/134`).
+- **Phase 3 (Performance, strict `-O3` default vs baseline)**:
+  - `Xing4.0-29B-A4B-IQ3_XXS`: prefill `177.3 -> 200.8` (+13.3%), decode `20.9 -> 21.2` (+1.4%) from iterative parallel `moe_topk_f32` + exact-batch float/BF16 `qmv1/2/3`.
+  - `LFM3-1.7B-AD-Q6_K`: decode `155.0 -> 156.4` (+0.9%), prefill `3683.8 -> 3617.4` (-1.8%).
+  - `minicpm5-2b-abliterated-Q4_K_M`: prefill `2363.3 -> 2329.7` (-1.4%), decode `132.4 -> 127.8` (-3.5%, strict `-O3`).
+  - `Qwen3.5-4B-Q4_K_M`: strict `-O3` `1784.3 / 87.2`; with opt-in `OCAK_HIP_FAST_MATH=1` on matmuls: `1805.6 / 90.4` (+3.7% decode, lossy for MTP).
+  - `RVN-IQ2_S-mtp`: prefill `287.6 -> 253.5` (-11.9%, strict `-O3`), decode `45.0 -> 43.1` (-4.2%, now 100% lossless with MTP).
+  - `Inkling-2-Mini-UD-Q4_K_XL`: prefill `129.2 -> 116.8` (-9.6%, strict `-O3`), decode `15.1 -> 15.1`.
+  - **Audit item rejected as unsafe**: removing the barrier in `inkling_conv_f32` (`moe_ops.rs:1746`) is **invalid** — warps `tl=1..7` read global `hist` before warp `tl=0` overwrites `hist[ho + k] = last[k]` when `n_tok > 1 && n_conv > 2`. Kept as explicit `__syncthreads()` while upgrading all true LDS-only barriers in `moe_ops.rs` to `lds_barrier()` (`s_waitcnt lgkmcnt(0); s_barrier`).
+  - **Audit items already present / unused**: `HipIqKernels` already had exact-batch `qmv1/2/3`; `attention_f16` (`dense_ops.rs:1139`) is unused by all production executors (only `attention_split_f16_meta` and `attention_prefill_f16` are used, both already LDS-staged).
+- **Phase 4 (Maintainability)**: unified `prelude.rs` (`HIP_PRELUDE` + 23-format `HIP_DEQUANT_ELEM` + `compute_split_k`), eliminating ~700 lines of duplicated HIP C++ and fixing missing IQ1/IQ2/IQ3_XXS dequant cases in `dense_ops.rs`; zero clippy warnings in `ocak-hip`; updated `README.md`.
