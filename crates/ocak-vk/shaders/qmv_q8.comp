@@ -138,8 +138,11 @@ void main() {
         }
 #endif
     }
+    // Reduce only the tokens in use (decode is batch 1: 7 of 8 cross-lane reductions were
+    // wasted). pc.batch is uniform, so the subgroup operation stays in uniform control flow.
     for (uint t = 0u; t < MAXB; t++) {
+        if (t >= pc.batch) break;
         float r = subgroupClusteredAdd(acc[t], 32u);
-        if (tid == 0u && row < pc.m && t < pc.batch) y[pc.y_off + t * pc.m + row] = r;
+        if (tid == 0u && row < pc.m) y[pc.y_off + t * pc.m + row] = r;
     }
 }
