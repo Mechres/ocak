@@ -79,6 +79,40 @@ __device__ __forceinline__ void kv_store_word(
     }
 }
 
+// Writes one full Q8 block (32 source values -> 8 int8 data words + f32 scale).
+// One invocation reads the block once, replacing 9 redundant `kv_store_word` calls.
+// Byte order and scale bits are identical to `kv_store_word` / ocak-vk kv_write.comp.
+__device__ __forceinline__ void kv_store_block(
+    u32* __restrict__ kv, u64 base, u32 blk,
+    const float* __restrict__ row, u32 nvals
+) {
+    float v[32];
+    #pragma unroll
+    for (u32 j = 0u; j < 32u; j++) {
+        u32 idx = blk * 32u + j;
+        v[j] = (idx < nvals) ? row[idx] : 0.0f;
+    }
+    float amax = 0.0f;
+    #pragma unroll
+    for (u32 j = 0u; j < 32u; j++) {
+        amax = fmaxf(amax, fabsf(v[j]));
+    }
+    float d = fmaxf(amax / 127.0f, 1e-20f);
+    u64 dst = base + (u64)blk * 9u;
+    kv[dst + 8u] = (u32)__float_as_int(d);
+    #pragma unroll
+    for (u32 w = 0u; w < 8u; w++) {
+        u32 word = 0u;
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; k++) {
+            i32 q = __float2int_rn(v[w * 4u + k] / d);
+            q = min(127, max(-127, q));
+            word |= ((u32)q & 0xFFu) << (8u * k);
+        }
+        kv[dst + w] = word;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Embedding lookup & dequantization (uses unified 23-format dequant_elem from prelude)
 // ---------------------------------------------------------------------------
@@ -409,11 +443,16 @@ void rope_qk_kv_write_meta(
         u64 head_off = (u64)kvh * (q8 ? head_words : half_hd);
         u64 k_off = ((u64)page * 32u + slot) * row_stride + head_off;
         u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride + head_off;
-        u32 words = q8 ? head_words : half_hd;
         const float* vbase = v + (u64)kvh * head_dim;
-        for (u32 w = lid; w < words; w += blockDim.x) {
-            kv_store_word(kv_layer, k_off, w, kbase, head_dim, q8);
-            kv_store_word(kv_layer, v_off, w, vbase, head_dim, q8);
+        if (q8 != 0u) {
+            u32 nblk = (head_dim + 31u) >> 5;
+            for (u32 blk = lid; blk < nblk; blk += blockDim.x) {
+                kv_store_block(kv_layer, k_off, blk, kbase, head_dim);
+                kv_store_block(kv_layer, v_off, blk, vbase, head_dim);
+            }
+        } else if (lid < half_hd) {
+            kv_store_word(kv_layer, k_off, lid, kbase, head_dim, 0u);
+            kv_store_word(kv_layer, v_off, lid, vbase, head_dim, 0u);
         }
     }
 }
@@ -527,10 +566,11 @@ void kv_write_f16(
 ) {
     u32 half_kv = kv_dim >> 1;
     u32 row_words = kv_q8_head_words(half_kv); // whole-row word count (matches ocak-vk)
+    u32 nblk = (kv_dim + 31u) >> 5;
     u32 i = blockIdx.x * 256u + threadIdx.x;
     u32 t = blockIdx.y;
-    u32 words = q8 ? row_words : half_kv;
-    if (i >= words || t >= batch) return;
+    // Q8: one invocation per 32-value block; FP16: one per packed pair.
+    if (i >= (q8 ? nblk : half_kv) || t >= batch) return;
 
     u32 p0 = step_meta ? step_meta[1] : pos0;
     u32 pos = p0 + t;
@@ -542,8 +582,13 @@ void kv_write_f16(
 
     const float* kt = k + (u64)t * kv_dim;
     const float* vt = v + (u64)t * kv_dim;
-    kv_store_word(kv_layer, k_off, i, kt, kv_dim, q8);
-    kv_store_word(kv_layer, v_off, i, vt, kv_dim, q8);
+    if (q8 != 0u) {
+        kv_store_block(kv_layer, k_off, i, kt, kv_dim);
+        kv_store_block(kv_layer, v_off, i, vt, kv_dim);
+    } else {
+        kv_store_word(kv_layer, k_off, i, kt, kv_dim, 0u);
+        kv_store_word(kv_layer, v_off, i, vt, kv_dim, 0u);
+    }
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -558,9 +603,9 @@ void kv_write_f16_meta(
 ) {
     u32 half_kv = kv_dim >> 1;
     u32 row_words = kv_q8_head_words(half_kv);
+    u32 nblk = (kv_dim + 31u) >> 5;
     u32 i = blockIdx.x * 256u + threadIdx.x;
-    u32 words = q8 ? row_words : half_kv;
-    if (i >= words) return;
+    if (i >= (q8 ? nblk : half_kv)) return;
 
     u32 pos = step_meta[1];
     u32 page = page_table[pos >> 4];
@@ -569,8 +614,13 @@ void kv_write_f16_meta(
     u64 k_off = ((u64)page * 32u + slot) * row_stride;
     u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride;
 
-    kv_store_word(kv_layer, k_off, i, k, kv_dim, q8);
-    kv_store_word(kv_layer, v_off, i, v, kv_dim, q8);
+    if (q8 != 0u) {
+        kv_store_block(kv_layer, k_off, i, k, kv_dim);
+        kv_store_block(kv_layer, v_off, i, v, kv_dim);
+    } else {
+        kv_store_word(kv_layer, k_off, i, k, kv_dim, 0u);
+        kv_store_word(kv_layer, v_off, i, v, kv_dim, 0u);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1243,10 +1293,11 @@ void kv_write_slots_f16(
 ) {
     u32 half_kv = kv_dim >> 1;
     u32 row_words = kv_q8_head_words(half_kv);
+    u32 nblk = (kv_dim + 31u) >> 5;
     u32 i = blockIdx.x * 256u + threadIdx.x;
     u32 t = blockIdx.y;
-    u32 words = q8 ? row_words : half_kv;
-    if (i >= words || t >= batch) return;
+    // Q8: one invocation per 32-value block; FP16: one per packed pair.
+    if (i >= (q8 ? nblk : half_kv) || t >= batch) return;
 
     u32 pos = slot_meta[2u * t];
     u32 pt_off = slot_meta[2u * t + 1u];
@@ -1257,8 +1308,13 @@ void kv_write_slots_f16(
     u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride;
     const float* kt = k + (u64)t * kv_dim;
     const float* vt = v + (u64)t * kv_dim;
-    kv_store_word(kv_layer, k_off, i, kt, kv_dim, q8);
-    kv_store_word(kv_layer, v_off, i, vt, kv_dim, q8);
+    if (q8 != 0u) {
+        kv_store_block(kv_layer, k_off, i, kt, kv_dim);
+        kv_store_block(kv_layer, v_off, i, vt, kv_dim);
+    } else {
+        kv_store_word(kv_layer, k_off, i, kt, kv_dim, 0u);
+        kv_store_word(kv_layer, v_off, i, vt, kv_dim, 0u);
+    }
 }
 
 extern "C" __global__ __launch_bounds__(32)
@@ -1869,7 +1925,7 @@ impl HipDenseOps {
             &mut qkv8 as *mut _ as *mut c_void,
         ];
         let gx = if q8 {
-            (((kv_dim / 2).div_ceil(16)) * 9).div_ceil(256)
+            kv_dim.div_ceil(32).div_ceil(256)
         } else {
             (kv_dim / 2).div_ceil(256)
         };
@@ -1991,7 +2047,7 @@ impl HipDenseOps {
             &mut qkv8 as *mut _ as *mut c_void,
         ];
         let gx = if q8 {
-            (((kv_dim / 2).div_ceil(16)) * 9).div_ceil(256)
+            kv_dim.div_ceil(32).div_ceil(256)
         } else {
             (kv_dim / 2).div_ceil(256)
         };
@@ -2537,7 +2593,7 @@ impl HipDenseOps {
             &mut qkv8 as *mut _ as *mut c_void,
         ];
         let gx = if q8 {
-            (((kv_dim / 2).div_ceil(16)) * 9).div_ceil(256)
+            kv_dim.div_ceil(32).div_ceil(256)
         } else {
             (kv_dim / 2).div_ceil(256)
         };

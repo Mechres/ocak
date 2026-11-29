@@ -312,7 +312,7 @@ void dqi8(uint rb, uint k0, out uint q0, out uint q1, out float d, out float m) 
 // dqi32(rb, blk, q, dm): whole 32-weight block `blk` of the row at rb for the decode matvec:
 // weights = d_h * q[i] - m_h with h = i / 4 (16-weight halves), dm = (d0, d1, m0, m1).
 // One address / scale computation and a few wide loads per block (decode is instruction-bound).
-#if defined(IQ2_XXS) || defined(IQ2_XS) || defined(IQ2_S) || defined(IQ3_XXS) || defined(IQ3_S) || defined(IQ1_S) || defined(IQ1_M) || defined(Q4_K) || defined(Q5_K) || defined(Q6_K) || defined(Q2_K) || defined(Q3_K) || defined(IQ4_XS) || defined(PTQ1_0)
+#if defined(IQ2_XXS) || defined(IQ2_XS) || defined(IQ2_S) || defined(IQ3_XXS) || defined(IQ3_S) || defined(IQ1_S) || defined(IQ1_M) || defined(Q4_K) || defined(Q5_K) || defined(Q6_K) || defined(Q2_K) || defined(Q3_K) || defined(IQ4_XS) || defined(PTQ1_0) || defined(Q8_0)
 #define HAS_DQI32
 // 1 -> 4 bytes expansion helpers
 uint byte_of(uint w4, uint i) { return (w4 >> (8u * i)) & 0xFFu; }
@@ -588,6 +588,12 @@ void dqi32(uint rb, uint blk, out uint q[8], out vec4 dm) {
         q[2u * g]      = pack4(v[0], v[1], v[2], v[3]);
         q[2u * g + 1u] = pack4(v[4], v[5], v[6], v[7]);
     }
+    dm = vec4(d, d, 0.0, 0.0);
+#elif defined(Q8_0)
+    // 34-byte blocks: f16 scale + 32 int8 weights. Four bytes per q word, no min term.
+    uint b = rb + blk * 34u;
+    float d = f16at(b);
+    for (uint l = 0u; l < 8u; l++) q[l] = bytes4(b + 2u + l * 4u);
     dm = vec4(d, d, 0.0, 0.0);
 #endif
 }

@@ -13,46 +13,40 @@ layout(push_constant) uniform PC {
     uint kv_dim;
 } pc;
 
-// Q8 KV cache: 4 x int8 per u32, one f32 scale per block of 32 values (16 packed pairs).
-// A K or V row of `pairs = kv_dim/2` pairs occupies (pairs/16)*9 words:
-//   [8 data words][1 scale word] repeated per block.
+// Q8 KV cache: one invocation per 32-value block. Reads the block once, then writes 8 data words
+// (4 signed int8 each) plus one f32 scale word. A K/V row of `kv_dim` values therefore occupies
+// (kv_dim/32)*9 words; each plane of a 16-token page holds 16 such rows.
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    uint pairs = pc.kv_dim >> 1;
-    uint row_words = ((pairs + 15u) / 16u) * 9u;
-    if (i >= row_words) return;
-    uint blk = i / 9u;
-    uint wi = i % 9u;
+    uint blk = gl_GlobalInvocationID.x;
+    uint nblk = (pc.kv_dim + 31u) >> 5;
+    if (blk >= nblk) return;
     uint tok = gl_WorkGroupID.y;  // batched: token index
     uint pos = pc.pos + tok;
-    uint koff = pc.k_off + tok * pc.kv_dim;
-    uint voff = pc.v_off + tok * pc.kv_dim;
+    uint koff = pc.k_off + tok * pc.kv_dim + blk * 32u;
+    uint voff = pc.v_off + tok * pc.kv_dim + blk * 32u;
     uint page = pt[pc.pt_off + (pos >> 4)];
     uint slot = pos & 15u;
-    uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + i;
-    uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + i;
+    uint row_words = nblk * 9u;
+    uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + blk * 9u;
+    uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + blk * 9u;
 
-    if (wi == 8u) {
-        uint base = blk * 32u;
-        float ak = 0.0, av = 0.0;
-        for (uint j = 0u; j < 32u; j++) {
-            ak = max(ak, abs(k[koff + base + j]));
-            av = max(av, abs(v[voff + base + j]));
+    float ak = 0.0, av = 0.0;
+    for (uint j = 0u; j < 32u; j++) {
+        ak = max(ak, abs(k[koff + j]));
+        av = max(av, abs(v[voff + j]));
+    }
+    float dk = max(ak / 127.0, 1e-20);
+    float dv = max(av / 127.0, 1e-20);
+    kv[ko + 8u] = floatBitsToUint(dk);
+    kv[vo + 8u] = floatBitsToUint(dv);
+    for (uint w = 0u; w < 8u; w++) {
+        uvec4 qk = uvec4(0u), qv = uvec4(0u);
+        for (uint j = 0u; j < 4u; j++) {
+            uint i = w * 4u + j;
+            qk[j] = uint(int(clamp(round(k[koff + i] / dk), -127.0, 127.0))) & 0xFFu;
+            qv[j] = uint(int(clamp(round(v[voff + i] / dv), -127.0, 127.0))) & 0xFFu;
         }
-        kv[ko] = floatBitsToUint(max(ak / 127.0, 1e-20));
-        kv[vo] = floatBitsToUint(max(av / 127.0, 1e-20));
-    } else {
-        uint base = blk * 32u + wi * 4u;
-        float ak = 0.0, av = 0.0;
-        for (uint j = 0u; j < 32u; j++) {
-            ak = max(ak, abs(k[koff + blk * 32u + j]));
-            av = max(av, abs(v[voff + blk * 32u + j]));
-        }
-        float dk = max(ak / 127.0, 1e-20);
-        float dv = max(av / 127.0, 1e-20);
-        vec4 qk = clamp(vec4(k[koff + base], k[koff + base + 1u], k[koff + base + 2u], k[koff + base + 3u]) / dk, -127.0, 127.0);
-        vec4 qv = clamp(vec4(v[voff + base], v[voff + base + 1u], v[voff + base + 2u], v[voff + base + 3u]) / dv, -127.0, 127.0);
-        kv[ko] = packSnorm4x8(qk / 127.0);
-        kv[vo] = packSnorm4x8(qv / 127.0);
+        kv[ko + w] = qk.x | (qk.y << 8u) | (qk.z << 16u) | (qk.w << 24u);
+        kv[vo + w] = qv.x | (qv.y << 8u) | (qv.z << 16u) | (qv.w << 24u);
     }
 }

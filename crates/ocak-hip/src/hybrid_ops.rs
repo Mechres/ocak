@@ -70,6 +70,39 @@ __device__ __forceinline__ void kv_store_word(
     }
 }
 
+// One Q8 block per invocation: 32 source values -> 8 int8 data words + f32 scale.
+// Same byte order / scale bits as kv_store_word and ocak-vk kv_write.comp.
+__device__ __forceinline__ void kv_store_block(
+    u32* __restrict__ kv, u64 base, u32 blk,
+    const float* __restrict__ row, u32 nvals
+) {
+    float v[32];
+    #pragma unroll
+    for (u32 j = 0u; j < 32u; j++) {
+        u32 idx = blk * 32u + j;
+        v[j] = (idx < nvals) ? row[idx] : 0.0f;
+    }
+    float amax = 0.0f;
+    #pragma unroll
+    for (u32 j = 0u; j < 32u; j++) {
+        amax = fmaxf(amax, fabsf(v[j]));
+    }
+    float d = fmaxf(amax / 127.0f, 1e-20f);
+    u64 dst = base + (u64)blk * 9u;
+    kv[dst + 8u] = (u32)__float_as_int(d);
+    #pragma unroll
+    for (u32 w = 0u; w < 8u; w++) {
+        u32 word = 0u;
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; k++) {
+            i32 q = __float2int_rn(v[w * 4u + k] / d);
+            q = min(127, max(-127, q));
+            word |= ((u32)q & 0xFFu) << (8u * k);
+        }
+        kv[dst + w] = word;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. LFM2 / LFM3 ShortConv: o = c * conv(b * x), state in registers across batch
 // ---------------------------------------------------------------------------
@@ -919,11 +952,16 @@ void rope_ext_kv_write_meta(
         u64 head_off = (u64)kvh * (q8 ? head_words : half_hd);
         u64 k_off = ((u64)page * 32u + slot) * row_stride + head_off;
         u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride + head_off;
-        u32 words = q8 ? head_words : half_hd;
         const float* vbase = v + (u64)kvh * head_dim;
-        for (u32 w = lid; w < words; w += blockDim.x) {
-            kv_store_word(kv_layer, k_off, w, kbase, head_dim, q8);
-            kv_store_word(kv_layer, v_off, w, vbase, head_dim, q8);
+        if (q8 != 0u) {
+            u32 nblk = (head_dim + 31u) >> 5;
+            for (u32 blk = lid; blk < nblk; blk += blockDim.x) {
+                kv_store_block(kv_layer, k_off, blk, kbase, head_dim);
+                kv_store_block(kv_layer, v_off, blk, vbase, head_dim);
+            }
+        } else if (lid < half_hd) {
+            kv_store_word(kv_layer, k_off, lid, kbase, head_dim, 0u);
+            kv_store_word(kv_layer, v_off, lid, vbase, head_dim, 0u);
         }
     }
 }
