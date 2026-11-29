@@ -163,6 +163,11 @@ impl<'a> Cur<'a> {
 impl GgufFile {
     pub fn open(path: impl AsRef<Path>) -> R<Self> {
         let path = path.as_ref().to_path_buf();
+        // Model paths can come from API callers: refuse FIFOs / devices (open would block or the
+        // mapping would be meaningless) before opening.
+        if !std::fs::metadata(&path)?.is_file() {
+            return Err(GgufError::Bad("not a regular file".into()));
+        }
         let file = File::open(&path)?;
         let mmap = unsafe { Mmap::map(&file)? };
         let mut c = Cur { b: &mmap, p: 0 };
@@ -177,15 +182,29 @@ impl GgufFile {
         }
         let mut kv = HashMap::new();
         let mut kv_order = Vec::new();
+        // Array elements decode into up to ~24x their file size (String / i64 per element), so a
+        // small hostile file could otherwise claim gigabytes: cap the total across all keys
+        // (real vocabularies are ~250k tokens + merges).
+        let mut array_elems = 0usize;
         for _ in 0..n_kv {
             let k = c.string()?;
             let t = c.u32()?;
             let v = c.value(t)?;
+            if let Value::Array(a) = &v {
+                array_elems += match a {
+                    ArrayValue::Strings(x) => x.len(),
+                    ArrayValue::Floats(x) => x.len(),
+                    ArrayValue::Ints(x) => x.len(),
+                };
+                if array_elems > 64_000_000 {
+                    return Err(GgufError::Bad("metadata arrays too large".into()));
+                }
+            }
             kv_order.push(k.clone());
             kv.insert(k, v);
         }
         let alignment = kv.get("general.alignment").and_then(|v| v.as_u64()).unwrap_or(32).max(1);
-        let mut tensors = Vec::with_capacity(n_tensors);
+        let mut tensors = Vec::with_capacity(n_tensors.min(16_384));
         for _ in 0..n_tensors {
             let name = c.string()?;
             let n_dims = c.u32()?;
@@ -200,8 +219,16 @@ impl GgufFile {
                     .checked_mul(dim)
                     .ok_or_else(|| GgufError::Bad(format!("tensor {name} dims overflow")))?;
             }
+            if offset % alignment != 0 {
+                return Err(GgufError::Bad(format!("tensor {name} offset {offset} not aligned to {alignment}")));
+            }
             let n_bytes = match ty.block() {
                 Some((be, bb)) => {
+                    // Rows are whole blocks: otherwise the byte size (and row_bytes) would
+                    // silently truncate and kernels would read past the tensor.
+                    if ne[0] % be as u64 != 0 {
+                        return Err(GgufError::Bad(format!("tensor {name}: row length {} is not a multiple of the {be}-element block", ne[0])));
+                    }
                     let blocks = n_elems / be as u64;
                     blocks
                         .checked_mul(bb as u64)
@@ -404,5 +431,56 @@ mod tests {
         std::fs::File::create(&p).unwrap().write_all(&b).unwrap();
         assert!(matches!(GgufFile::open(&p), Err(GgufError::Bad(_))));
         let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn header(n_tensors: u64, n_kv: u64) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&n_tensors.to_le_bytes());
+        b.extend_from_slice(&n_kv.to_le_bytes());
+        b
+    }
+
+    fn tensor(b: &mut Vec<u8>, name: &str, ne0: u64, ty: u32, offset: u64) {
+        b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        b.extend_from_slice(name.as_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&ne0.to_le_bytes());
+        b.extend_from_slice(&ty.to_le_bytes());
+        b.extend_from_slice(&offset.to_le_bytes());
+    }
+
+    fn open_bytes(tag: &str, b: &[u8]) -> R<GgufFile> {
+        let p = std::env::temp_dir().join(format!("ocak-gguf-{tag}-{}.gguf", std::process::id()));
+        std::fs::write(&p, b).unwrap();
+        let r = GgufFile::open(&p);
+        std::fs::remove_file(&p).ok();
+        r
+    }
+
+    #[test]
+    fn rejects_partial_blocks_unaligned_offsets_and_non_files() {
+        // Q4_0 (type 2, 32-element blocks): 33 columns is not a whole number of blocks.
+        let mut b = header(1, 0);
+        tensor(&mut b, "t", 33, 2, 0);
+        b.resize(b.len() + 4096, 0);
+        assert!(open_bytes("partial", &b).is_err());
+        // Offset not aligned to the default 32 bytes.
+        let mut b = header(1, 0);
+        tensor(&mut b, "t", 32, 2, 7);
+        b.resize(b.len() + 4096, 0);
+        assert!(open_bytes("unaligned", &b).is_err());
+        // A well-formed file still opens.
+        let mut b = header(1, 0);
+        tensor(&mut b, "t", 32, 2, 0);
+        b.resize(b.len() + 4096, 0);
+        assert!(open_bytes("ok", &b).is_ok());
+        // Directories (and FIFOs / devices) are refused before open.
+        assert!(GgufFile::open(std::env::temp_dir()).is_err());
     }
 }

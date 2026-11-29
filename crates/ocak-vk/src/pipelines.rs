@@ -156,6 +156,14 @@ impl Pipelines {
 }
 
 
+/// Which compute pipelines get `requiredSubgroupSize = 32` (see `VkContext::new`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sg32Policy {
+    None,
+    PrefillMatmuls,
+    All,
+}
+
 pub(crate) fn build_pipeline(
     dev: &Device,
     spv_bytes: &[u8],
@@ -163,6 +171,7 @@ pub(crate) fn build_pipeline(
     n_bindings: u32,
     push_size: u32,
     use_push_desc: bool,
+    require_sg32: bool,
 ) -> Result<PipelineBundle, VkError> {
     assert_eq!(spv_bytes.len() % 4, 0);
     let code: Vec<u32> = spv_bytes
@@ -203,10 +212,14 @@ pub(crate) fn build_pipeline(
             None,
         )?;
         let entry = CString::new("main").unwrap();
-        let stage = vk::PipelineShaderStageCreateInfo::default()
+        let mut sg32 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(sm)
             .name(&entry);
+        if require_sg32 {
+            stage = stage.push_next(&mut sg32);
+        }
         let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let pipeline = dev
             .create_compute_pipelines(vk::PipelineCache::null(), &ci, None)
@@ -219,8 +232,17 @@ pub(crate) fn build_pipeline(
 
 impl Pipelines {
     /// Builds every compute pipeline (the `_f2` variants only with the VALVE mixed-float dot).
-    pub(crate) unsafe fn create(device: &Device, use_push_desc: bool, has_mixed_dot: bool) -> Result<Self, VkError> {
-        let bp = |spv: &[u8], name: &'static str, nb: u32, pc: u32| build_pipeline(device, spv, name, nb, pc, use_push_desc);
+    pub(crate) unsafe fn create(device: &Device, use_push_desc: bool, has_mixed_dot: bool, sg: Sg32Policy) -> Result<Self, VkError> {
+        let bp = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
+            let sg32 = match sg {
+                Sg32Policy::All => true,
+                // Dense int8 prefill matmuls only: the grouped MoE ones (qmmqg_*) measured
+                // 1-2% slower pinned to wave32 (Xing / Inkling prefill).
+                Sg32Policy::PrefillMatmuls => name.starts_with("qmmq") && !name.starts_with("qmmqg"),
+                Sg32Policy::None => false,
+            };
+            build_pipeline(device, spv, name, nb, pc, use_push_desc, sg32)
+        };
         Ok(Pipelines {
             rms_norm: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm.spv")), "rms_norm", 3, 28)?,
             add_rms_norm: bp(include_bytes!(concat!(env!("OUT_DIR"), "/add_rms_norm.spv")), "add_rms_norm", 4, 24)?,
@@ -230,7 +252,7 @@ impl Pipelines {
             swiglu: bp(include_bytes!(concat!(env!("OUT_DIR"), "/swiglu.spv")), "swiglu", 3, 16)?,
             situ: bp(include_bytes!(concat!(env!("OUT_DIR"), "/situ.spv")), "situ", 2, 24)?,
             rope: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rope.spv")), "rope", 2, 36)?,
-            kv_write: bp(include_bytes!(concat!(env!("OUT_DIR"), "/kv_write.spv")), "kv_write", 4, 24)?,
+            kv_write: bp(include_bytes!(concat!(env!("OUT_DIR"), "/kv_write.spv")), "kv_write", 4, 28)?,
             attention: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv")), "attention", 4, 36)?,
             attention_split: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attention_split.spv")), "attention_split", 4, 40)?,
             attention_split_gqa4: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attention_split_gqa4.spv")), "attention_split_gqa4", 4, 40)?,

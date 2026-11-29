@@ -19,7 +19,7 @@ pub use hybrid_ops::HipHybridOps;
 pub use iq_kernels::HipIqKernels;
 pub use kernels::{HipKernels, HipWType};
 pub use moe_ops::HipMoeOps;
-pub use rtc::Hiprtc;
+pub use rtc::{fast_math_enabled, Hiprtc};
 pub use runtime::{
     HipBuffer, HipContext, HipEvent, HipFunction, HipGraphExec, HipModule, HipPinnedBuffer,
     HipStream,

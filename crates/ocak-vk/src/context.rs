@@ -225,6 +225,34 @@ impl VkContext {
                 dev_exts.push(MIXED_DOT_EXT.as_ptr());
             }
 
+            // The shaders are written for subgroups of at least 32 lanes (subgroupClusteredAdd(x,
+            // 32), wave index = tid >> 5); 64-lane subgroups are fine (RADV compiles some
+            // kernels as wave64). Drivers that may go narrower (Intel: SIMD8/16 although the
+            // default reports 32) get every pipeline pinned to 32. Where 32 is merely allowed,
+            // only the int8 prefill matmuls are pinned: wave32 measured faster for them
+            // (+3-10% prefill) and slower for the decode matvecs (-10-19% per kernel).
+            let (sg_min_below_32, sg32_allowed) = {
+                let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
+                instance.get_physical_device_properties2(phys, &mut props2);
+                let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13);
+                instance.get_physical_device_features2(phys, &mut f2);
+                let allowed = f13.subgroup_size_control != 0
+                    && p13.min_subgroup_size <= 32
+                    && p13.max_subgroup_size >= 32
+                    && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+                (p13.min_subgroup_size < 32, allowed)
+            };
+            let sg_policy = match (sg_min_below_32, sg32_allowed) {
+                (true, true) => Sg32Policy::All,
+                (false, true) => Sg32Policy::PrefillMatmuls,
+                (true, false) => {
+                    eprintln!("ocak: warning: {device_name} may run compute shaders with fewer than 32 lanes and cannot be pinned to 32; results may be wrong");
+                    Sg32Policy::None
+                }
+                (false, false) => Sg32Policy::None,
+            };
             let prio = [1.0f32];
             let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
             let mut feat12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -232,7 +260,9 @@ impl VkContext {
                 .shader_int8(true)
                 .shader_float16(true);
             // shaderIntegerDotProduct is a required Vulkan 1.3 feature (int8 dot matmul).
-            let mut feat13 = vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(true);
+            let mut feat13 = vk::PhysicalDeviceVulkan13Features::default()
+                .shader_integer_dot_product(true)
+                .subgroup_size_control(sg_policy != Sg32Policy::None);
             let mut feat2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat12).push_next(&mut feat13);
             let mut mixed = MixedDotFeatures { f16_acc32: 1, ..Default::default() };
             if has_mixed_dot {
@@ -251,7 +281,7 @@ impl VkContext {
             };
             let queue = device.get_device_queue(qf, 0);
 
-            let pipelines = Pipelines::create(&device, use_push_desc, has_mixed_dot)?;
+            let pipelines = Pipelines::create(&device, use_push_desc, has_mixed_dot, sg_policy)?;
 
             let cmd_pool = device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()

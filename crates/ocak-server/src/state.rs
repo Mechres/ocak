@@ -49,6 +49,8 @@ pub struct AppState {
     pub kv_radix_hits_total: AtomicU64,
     pub requests_total: AtomicU64,
     telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>>,
+    /// Last engine status read while the engine was idle, served while a generation holds it.
+    active_status_cache: std::sync::Mutex<Option<ActiveEngineStatus>>,
 }
 
 pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
@@ -109,6 +111,7 @@ impl AppState {
             kv_radix_hits_total: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             telemetry_cache: std::sync::Mutex::new(None),
+            active_status_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -314,6 +317,7 @@ impl AppState {
         let opens = ocak_tok::template::opens_think_on_request(eng.tokenizer.chat_template());
         let multi = eng.supports_multi_slot();
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
+        self.cache_engine_status(&entry.id, &eng);
         *self.native.lock().await = Some(ActiveNative { id: entry.id.clone(), engine: eng });
         *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
         self.governor
@@ -405,23 +409,20 @@ impl AppState {
                 }
             }
         };
-        let active = {
-            let guard = self.native.lock().await;
-            guard.as_ref().map(|a| {
-                let st = a.engine.pager_stats();
-                ActiveEngineStatus {
-                    id: a.id.clone(),
-                    backend: a.engine.backend_name().to_string(),
-                    kv_format: a.engine.kv_format().to_string(),
-                    max_ctx: a.engine.max_ctx(),
-                    kv_pages: a.engine.kv_pages(),
-                    estimated_vram_bytes: a.engine.estimated_vram_bytes(),
-                    pager_hits: st.hits,
-                    pager_misses: st.misses,
-                    pager_evictions: st.evictions,
-                    pager_allocs: st.allocs,
-                }
-            })
+        // The batcher holds the engine lock for a whole generation: never wait for it here (the
+        // status endpoint would hang until the reply finished). Serve the last idle snapshot of
+        // the same model with `generating: true` instead; pager counters may then be stale.
+        let active = match self.native.try_lock() {
+            Ok(guard) => {
+                let fresh = guard.as_ref().map(|a| engine_status(&a.id, &a.engine));
+                *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+                fresh
+            }
+            Err(_) => {
+                let loaded = self.active_meta.read().unwrap().as_ref().map(|m| m.0.clone());
+                let cached = self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                cached.filter(|c| Some(&c.id) == loaded.as_ref()).map(|c| ActiveEngineStatus { generating: true, ..c })
+            }
         };
         StatusSnapshot {
             gpu,
@@ -449,6 +450,31 @@ pub struct ModelStatus {
     pub is_mmproj: bool,
 }
 
+/// Status of a loaded engine (taken while its lock is held).
+pub(crate) fn engine_status(id: &str, e: &NativeEngine) -> ActiveEngineStatus {
+    let st = e.pager_stats();
+    ActiveEngineStatus {
+        id: id.to_string(),
+        backend: e.backend_name().to_string(),
+        kv_format: e.kv_format().to_string(),
+        max_ctx: e.max_ctx(),
+        kv_pages: e.kv_pages(),
+        estimated_vram_bytes: e.estimated_vram_bytes(),
+        pager_hits: st.hits,
+        pager_misses: st.misses,
+        pager_evictions: st.evictions,
+        pager_allocs: st.allocs,
+        generating: false,
+    }
+}
+
+impl AppState {
+    /// Refreshes the status snapshot served while the engine is busy (call with the lock held).
+    pub(crate) fn cache_engine_status(&self, id: &str, e: &NativeEngine) {
+        *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine_status(id, e));
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveEngineStatus {
     pub id: String,
@@ -461,6 +487,8 @@ pub struct ActiveEngineStatus {
     pub pager_misses: u64,
     pub pager_evictions: u64,
     pub pager_allocs: u64,
+    /// The engine was busy generating; the other fields are the last idle snapshot.
+    pub generating: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

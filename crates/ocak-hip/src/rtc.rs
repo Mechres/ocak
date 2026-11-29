@@ -18,14 +18,18 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Applied only to matmul kernel modules (`HipKernels`, `HipIqKernels`); attention,
 /// norms, RoPE, argmax, and MoE routing always stay strict `-O3`.
 pub(crate) fn matmul_fast_math_opts() -> &'static [&'static str] {
-    let enabled = std::env::var("OCAK_HIP_FAST_MATH")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if enabled {
+    if fast_math_enabled() {
         &["-ffast-math"]
     } else {
         &[]
     }
+}
+
+/// Whether `OCAK_HIP_FAST_MATH=1|true` compiles the matmul modules with `-ffast-math`. That
+/// module also holds the verify path's activation quantizer, so decode (strict, fused) and
+/// verify can round differently: callers must not attach lossless MTP when this is on.
+pub fn fast_math_enabled() -> bool {
+    std::env::var("OCAK_HIP_FAST_MATH").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
 }
 
 /// Validates that `gfx_arch` is a non-empty ROCm target like `"gfx1031"`.

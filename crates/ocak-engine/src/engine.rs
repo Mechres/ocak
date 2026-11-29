@@ -239,7 +239,15 @@ impl NativeEngine {
                         max_ctx = new_ctx;
                     }
                 }
-                n_pages = n_pages.min(pages);
+                // Never below what the (possibly shrunk) context needs: with too little free RAM
+                // `pages` could reach 0 and every request would fail with KvExhausted.
+                let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
+                if pages < min_pages {
+                    return Err(EngineError::Backend(format!(
+                        "OCAK_KV_GTT: available host RAM fits {pages} KV pages, the minimum {max_ctx}-token context needs {min_pages}"
+                    )));
+                }
+                n_pages = n_pages.min(pages).max(min_pages);
             }
         } else if clamp && page_bytes > 0 {
             let budget = if host_budget { host_kv_budget() } else { vram_kv_budget(weight_bytes) };
@@ -259,7 +267,9 @@ impl NativeEngine {
                 n_pages = n_pages.min(fit_pages).max(min_pages);
             }
         }
-        let kv_format = if kv_gtt {
+        let kv_format = if matches!(opts.backend, BackendKind::CpuAvx2) && generic {
+            "f32"
+        } else if kv_gtt {
             "q8-gtt"
         } else if kv_q8 {
             "q8"
@@ -337,7 +347,12 @@ impl NativeEngine {
             if std::env::var("OCAK_MTP_PROFILE").is_ok() {
                 eprintln!("[mtp-profile] hip head + verify {} MiB, VRAM free {} MiB", need >> 20, free.unwrap_or(0) >> 20);
             }
-            if free.is_some_and(|f| f < need + HIP_MTP_MARGIN) {
+            if ocak_hip::fast_math_enabled() {
+                // -ffast-math matmul kernels round the verify path differently from the strict
+                // fused decode kernels, so greedy output would change with MTP on.
+                eprintln!("ocak: MTP disabled: OCAK_HIP_FAST_MATH breaks lossless speculative decoding");
+                mtp = None;
+            } else if free.is_some_and(|f| f < need + HIP_MTP_MARGIN) {
                 eprintln!(
                     "ocak: MTP disabled: it needs {} MiB, only {} MiB VRAM free",
                     need >> 20,
