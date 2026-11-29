@@ -178,7 +178,10 @@ pub(crate) async fn chat_completions(
     let greq = GenRequest {
         prompt,
         parse_special: true,
-        max_tokens: req.max_completion_tokens.or(req.max_tokens).unwrap_or_else(def_max_tok),
+        // No limit given: generate until EOS or the context window is full (as llama-server and
+        // OpenAI do). A fixed default cut replies off mid-answer, and thinking models often spent
+        // it all on reasoning and returned empty content.
+        max_tokens: req.max_completion_tokens.or(req.max_tokens).unwrap_or(usize::MAX),
         sampler,
         stop: req.stop,
         json_mode,
@@ -227,7 +230,13 @@ pub(crate) async fn chat_completions(
                     let _ = tx.send(Ok(Event::default().data(chunk))).await;
                 }
             }
-            if let Ok(Ok(gr)) = done_rx.await {
+            // With tools nothing is streamed until the end, so watch the client directly: returning
+            // drops `done_rx`, which the batcher sees as a cancelled request.
+            let done = tokio::select! {
+                d = done_rx => d,
+                _ = tx.closed() => return,
+            };
+            if let Ok(Ok(gr)) = done {
                 let mut finish_reason = json!(match gr.finish_reason {
                     FinishReason::Length => "length",
                     FinishReason::Stop | FinishReason::Cancelled => "stop",

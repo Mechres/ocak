@@ -34,10 +34,19 @@ impl Default for EngineOptions {
     }
 }
 
-/// Keep a short head (system prompt / BOS) plus the most recent tokens when a prompt does not fit.
-/// One token is always reserved so decoding has room for at least one output token.
-fn fit_prompt_tokens(tokens: &[u32], max_ctx: usize) -> (Vec<u32>, usize) {
-    let limit = max_ctx.saturating_sub(1).max(1);
+/// Output room kept free when an over-long prompt has to be trimmed: the requested `max_tokens`,
+/// capped at 1/8 of the window so trimming does not throw away most of the conversation.
+fn trim_reserve(max_tokens: usize, max_ctx: usize) -> usize {
+    max_tokens.clamp(1, (max_ctx / 8).max(1))
+}
+
+/// Keep a short head (system prompt / BOS) plus the most recent tokens when a prompt does not fit
+/// in `max_ctx - reserve` (`reserve` = output tokens to leave room for, at least 1).
+fn fit_prompt_tokens(tokens: &[u32], max_ctx: usize, reserve: usize) -> (Vec<u32>, usize) {
+    if tokens.len() < max_ctx {
+        return (tokens.to_vec(), 0);
+    }
+    let limit = max_ctx.saturating_sub(reserve.max(1)).max(1);
     if tokens.len() <= limit {
         return (tokens.to_vec(), 0);
     }
@@ -53,14 +62,17 @@ impl NativeEngine {
     /// Structure-aware trim: keep the system message (or first message) plus the most recent
     /// user turn, dropping whole older turns. Falls back to head+tail when no template markers
     /// are found in the token stream.
-    fn fit_prompt_tokens_smart(&self, tokens: &[u32]) -> (Vec<u32>, usize) {
+    fn fit_prompt_tokens_smart(&self, tokens: &[u32], reserve: usize) -> (Vec<u32>, usize) {
         const START_MARKERS: &[&str] = &[
             "<|im_start|>", "<|start_header_id|>", "<|message_user|>", "<_user>", "<|user|>", "[INST]",
         ];
-        let limit = self.max_ctx.saturating_sub(1).max(1);
-        if tokens.len() <= limit {
+        // Prompts that fit are left alone; once trimming is unavoidable, also free `reserve` tokens
+        // for the reply (trimming to max_ctx-1 left room for a single token, so every later turn
+        // of an over-long chat ended after one token with finish=length).
+        if tokens.len() < self.max_ctx {
             return (tokens.to_vec(), 0);
         }
+        let limit = self.max_ctx.saturating_sub(reserve.max(1)).max(1);
         let mut starts = Vec::new();
         for marker in START_MARKERS {
             let ids = self.tokenizer.encode(marker, false, true);
@@ -69,7 +81,7 @@ impl NativeEngine {
             }
         }
         if starts.is_empty() {
-            return fit_prompt_tokens(tokens, self.max_ctx);
+            return fit_prompt_tokens(tokens, self.max_ctx, reserve);
         }
         let at: Vec<usize> = tokens
             .iter()
@@ -78,7 +90,7 @@ impl NativeEngine {
             .map(|(i, _)| i)
             .collect();
         if at.len() < 3 {
-            return fit_prompt_tokens(tokens, self.max_ctx);
+            return fit_prompt_tokens(tokens, self.max_ctx, reserve);
         }
         // at[0]=system, at[1]=first user, at[last]=generation prompt, so at[last-1] starts the
         // most recent user turn.
@@ -86,13 +98,16 @@ impl NativeEngine {
         let head_end = at[1].min(head_cap);
         let mut tail_start = at[at.len() - 2];
         if tail_start <= head_end {
-            return fit_prompt_tokens(tokens, self.max_ctx);
+            return fit_prompt_tokens(tokens, self.max_ctx, reserve);
         }
         let room = limit - head_end;
         if tokens.len() - tail_start > room {
             if let Some(p) = at.iter().copied().find(|&p| p >= tokens.len() - room && p < at[at.len() - 1]) {
                 tail_start = p;
             }
+        } else if let Some(p) = at.iter().copied().find(|&p| p > head_end && tokens.len() - p <= room) {
+            // Keep as many recent whole turns as fit, not just the latest one.
+            tail_start = p.min(tail_start);
         }
         if tokens.len() - tail_start > room {
             tail_start = tokens.len() - room;
@@ -543,7 +558,7 @@ impl NativeEngine {
         if tokens.is_empty() {
             if let Some(b) = self.tokenizer.bos() { tokens.push(b); } else { tokens.push(0); }
         }
-        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens);
+        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx));
         if dropped > 0 {
             eprintln!("ocak: prompt trimmed from {} to {} tokens (max_ctx {})", dropped + tokens.len(), tokens.len(), self.max_ctx);
         }
@@ -1130,7 +1145,7 @@ impl NativeEngine {
         if tokens.is_empty() {
             if let Some(b) = self.tokenizer.bos() { tokens.push(b); } else { tokens.push(0); }
         }
-        let (tokens, dropped) = self.fit_prompt_tokens_smart(&tokens);
+        let (tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx));
         if dropped > 0 {
             eprintln!("ocak: slot prompt trimmed from {} to {} tokens (max_ctx {})", dropped + tokens.len(), tokens.len(), self.max_ctx);
         }
@@ -1505,7 +1520,7 @@ mod tests {
     #[test]
     fn fit_prompt_keeps_head_and_tail() {
         let toks: Vec<u32> = (0..100).collect();
-        let (kept, dropped) = fit_prompt_tokens(&toks, 21);
+        let (kept, dropped) = fit_prompt_tokens(&toks, 21, 1);
         assert_eq!(dropped, 80);
         assert_eq!(kept.len(), 20);
         assert_eq!(&kept[..5], &[0, 1, 2, 3, 4]);
@@ -1515,7 +1530,16 @@ mod tests {
     #[test]
     fn fit_prompt_leaves_short_prompts_alone() {
         let toks: Vec<u32> = (0..10).collect();
-        assert_eq!(fit_prompt_tokens(&toks, 2048), (toks, 0));
+        assert_eq!(fit_prompt_tokens(&toks, 2048, 512), (toks, 0));
+    }
+
+    #[test]
+    fn fit_prompt_reserves_output_room_when_trimming() {
+        let toks: Vec<u32> = (0..100).collect();
+        let (kept, dropped) = fit_prompt_tokens(&toks, 64, super::trim_reserve(usize::MAX, 64));
+        assert_eq!(kept.len(), 64 - 8);
+        assert_eq!(dropped, 100 - 56);
+        assert_eq!(*kept.last().unwrap(), 99);
     }
 
     #[test]
@@ -1534,7 +1558,7 @@ mod tests {
             "filler ".repeat(300)
         );
         let ids = eng.tokenizer.encode(&prompt, true, true);
-        let (kept, _) = eng.fit_prompt_tokens_smart(&ids);
+        let (kept, _) = eng.fit_prompt_tokens_smart(&ids, 1);
         let text = eng.tokenizer.decode(&kept);
         assert!(kept.len() <= 63, "kept {} tokens", kept.len());
         assert!(text.contains("SYS"), "system message lost: {text}");

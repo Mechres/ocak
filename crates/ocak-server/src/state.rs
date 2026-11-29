@@ -39,6 +39,9 @@ pub struct AppState {
     /// Loaded native model: (id, template family, multi-slot, template opens `<think>` only on
     /// an explicit `enable_thinking: true`).
     pub(crate) active_meta: std::sync::RwLock<Option<(String, ocak_tok::TemplateFamily, bool, bool)>>,
+    /// Effective context window of the loaded native model (0 = none), readable without waiting
+    /// for the engine lock that the batcher holds during generation.
+    pub(crate) active_max_ctx: AtomicU64,
     pub(crate) batcher: Arc<batch::BatchCoordinator>,
     pub(crate) bridges: Mutex<HashMap<String, LlamaBridgeHandle>>,
     pub(crate) next_bridge_port: AtomicU64,
@@ -98,6 +101,7 @@ impl AppState {
             native: Mutex::new(None),
             asr: Mutex::new(None),
             active_meta: std::sync::RwLock::new(None),
+            active_max_ctx: AtomicU64::new(0),
             batcher: Arc::new(batch::BatchCoordinator::new()),
             bridges: Mutex::new(HashMap::new()),
             next_bridge_port: AtomicU64::new(39100),
@@ -257,6 +261,7 @@ impl AppState {
                     let fam = detect_family(a.engine.tokenizer.chat_template());
                     let multi = a.engine.supports_multi_slot();
                     let opens = ocak_tok::template::opens_think_on_request(a.engine.tokenizer.chat_template());
+                    self.active_max_ctx.store(a.engine.max_ctx() as u64, Ordering::Relaxed);
                     *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
                     self.governor.lock().await.touch(&entry.id, Instant::now());
                     return Ok((fam, multi));
@@ -308,6 +313,7 @@ impl AppState {
         let fam = detect_family(eng.tokenizer.chat_template());
         let opens = ocak_tok::template::opens_think_on_request(eng.tokenizer.chat_template());
         let multi = eng.supports_multi_slot();
+        self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
         *self.native.lock().await = Some(ActiveNative { id: entry.id.clone(), engine: eng });
         *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
         self.governor

@@ -67,6 +67,19 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     let chat_msgs = anthropic_to_chat(&req);
     let started_in_think = fam == ocak_tok::TemplateFamily::Xing && enable_thinking;
     let prompt = render(fam, &chat_msgs, true, enable_thinking);
+    // Count the prompt up front: `message_start` must carry the real input size (Claude Code uses
+    // it to decide when to compact), and a prompt that does not fit must be rejected with the
+    // standard "prompt is too long" error rather than silently trimmed (which would drop the
+    // system prompt / tool definitions).
+    let input_tokens = cached_token_count(entry.path.clone(), prompt.clone(), true).await;
+    let max_ctx = st.active_max_ctx.load(Ordering::Relaxed) as usize;
+    if let Some(n) = input_tokens {
+        if max_ctx > 0 && n >= max_ctx {
+            let msg = format!("prompt is too long: {n} tokens > {} maximum", max_ctx - 1);
+            return (StatusCode::BAD_REQUEST, Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } }))).into_response();
+        }
+    }
+    let input_tokens = input_tokens.unwrap_or(0);
     let greq = GenRequest {
         prompt,
         parse_special: true,
@@ -98,7 +111,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         tokio::spawn(async move {
             let start = json!({
                 "type": "message_start",
-                "message": { "id": msg_id, "type": "message", "role": "assistant", "content": [], "model": model_id, "stop_reason": null, "usage": { "input_tokens": 0, "output_tokens": 0 } }
+                "message": { "id": msg_id, "type": "message", "role": "assistant", "content": [], "model": model_id, "stop_reason": null, "usage": { "input_tokens": input_tokens, "output_tokens": 0 } }
             });
             if tx.send(Ok(Event::default().event("message_start").data(start.to_string()))).await.is_err() {
                 return;
@@ -106,7 +119,14 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
             let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
             let mut cur_block_idx = 0usize;
             let mut cur_block_kind: Option<&'static str> = None;
-            while let Some(piece) = tok_rx.recv().await {
+            loop {
+                // Watch the client too: with tools nothing is streamed until the end, so a send
+                // error would never reveal a disconnect. Returning drops `tok_rx`, which makes the
+                // batcher's next send fail and cancels the generation.
+                let piece = tokio::select! {
+                    p = tok_rx.recv() => match p { Some(p) => p, None => break },
+                    _ = tx.closed() => return,
+                };
                 if piece.is_empty() || has_tools {
                     continue;
                 }
@@ -139,7 +159,11 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                     if tx.send(Ok(Event::default().event("content_block_delta").data(d))).await.is_err() { return; }
                 }
             }
-            match done_rx.await {
+            let done = tokio::select! {
+                d = done_rx => d,
+                _ = tx.closed() => return,
+            };
+            match done {
                 Ok(Ok(gr)) => {
                     let mut stop_reason = match gr.finish_reason {
                         FinishReason::Length => "max_tokens",
@@ -222,7 +246,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                             let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
                         }
                     }
-                    let md = json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": { "output_tokens": gr.timings.predicted_n } });
+                    let md = json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": { "input_tokens": gr.timings.prompt_n, "output_tokens": gr.timings.predicted_n } });
                     let _ = tx.send(Ok(Event::default().event("message_delta").data(md.to_string()))).await;
                     let _ = tx.send(Ok(Event::default().event("message_stop").data(json!({ "type": "message_stop" }).to_string()))).await;
                 }
@@ -304,8 +328,14 @@ pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json
     let fallback = text.len() / 4;
     // Opening the GGUF and building the tokenizer is blocking work: off the async workers, and
     // cached per model file.
-    let path = entry.path.clone();
-    let n = tokio::task::spawn_blocking(move || {
+    let n = cached_token_count(entry.path.clone(), text, false).await.unwrap_or(fallback);
+    Json(json!({ "input_tokens": n })).into_response()
+}
+
+/// Token count of `text` with the tokenizer of the GGUF at `path`. Opening the GGUF and building
+/// the tokenizer is blocking work, so it runs off the async workers and is cached per model file.
+pub(crate) async fn cached_token_count(path: std::path::PathBuf, text: String, parse_special: bool) -> Option<usize> {
+    tokio::task::spawn_blocking(move || {
         static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<ocak_tok::Tokenizer>>>> = std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(Default::default);
         let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path).cloned();
@@ -322,13 +352,11 @@ pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json
                 t
             }
         };
-        Some(tok.encode(&text, true, true).len())
+        Some(tok.encode(&text, true, parse_special).len())
     })
     .await
     .ok()
     .flatten()
-    .unwrap_or(fallback);
-    Json(json!({ "input_tokens": n })).into_response()
 }
 
 // Per-token SSE events are built from typed structs instead of `json!` Value trees
