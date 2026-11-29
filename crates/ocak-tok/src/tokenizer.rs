@@ -70,6 +70,41 @@ fn gpt2_char_to_byte() -> FxHashMap<char, u8> {
     rev
 }
 
+/// Opens a literal span in text passed to `Tokenizer::encode` (Unicode private use).
+pub const LITERAL_OPEN: char = '\u{E000}';
+/// Closes a literal span.
+pub const LITERAL_CLOSE: char = '\u{E001}';
+
+/// Removes literal-span fences, returning the clean text and the byte ranges (in the clean text)
+/// that were fenced. Text without fences is borrowed unchanged.
+fn strip_literal_fences(text: &str) -> (std::borrow::Cow<'_, str>, Vec<std::ops::Range<usize>>) {
+    if !text.contains(LITERAL_OPEN) {
+        return (std::borrow::Cow::Borrowed(text), Vec::new());
+    }
+    let mut clean = String::with_capacity(text.len());
+    let mut ranges = Vec::new();
+    let mut open: Option<usize> = None;
+    for ch in text.chars() {
+        match ch {
+            LITERAL_OPEN if open.is_none() => open = Some(clean.len()),
+            LITERAL_CLOSE if open.is_some() => {
+                let start = open.take().unwrap();
+                if start < clean.len() {
+                    ranges.push(start..clean.len());
+                }
+            }
+            LITERAL_OPEN | LITERAL_CLOSE => {}
+            c => clean.push(c),
+        }
+    }
+    if let Some(start) = open {
+        if start < clean.len() {
+            ranges.push(start..clean.len());
+        }
+    }
+    (std::borrow::Cow::Owned(clean), ranges)
+}
+
 impl Tokenizer {
     pub fn from_gguf(g: &GgufFile) -> Result<Self, TokError> {
         let model = g.get_str("tokenizer.ggml.model").unwrap_or("llama");
@@ -215,10 +250,17 @@ impl Tokenizer {
         if text.is_empty() {
             return out;
         }
+        // Literal spans (chat message content fenced by the template): special tokens are not
+        // recognised inside them, so user text cannot inject role / turn / sequence tokens. The
+        // fence characters are removed; fragment boundaries stay where they were, so prompts
+        // without special-token text inside content tokenize exactly as before.
+        let (clean, literal) = strip_literal_fences(text);
+        let text: &str = &clean;
         if !parse_special || self.specials.is_empty() {
             self.encode_fragment(text, true, &mut out);
             return out;
         }
+        let mut lit = literal.iter().peekable();
         // Split on control / user_defined tokens longest-first
         let mut pos = 0;
         let mut seg_start = 0;
@@ -226,7 +268,11 @@ impl Tokenizer {
         while pos < text.len() {
             let rest = &text[pos..];
             let mut matched: Option<(usize, u32)> = None;
-            if self.special_first[rest.as_bytes()[0] as usize] {
+            while lit.peek().is_some_and(|r| r.end <= pos) {
+                lit.next();
+            }
+            let in_literal = lit.peek().is_some_and(|r| r.start <= pos);
+            if !in_literal && self.special_first[rest.as_bytes()[0] as usize] {
                 for (sp, id) in &self.specials {
                     if rest.starts_with(sp.as_str()) {
                         matched = Some((sp.len(), *id));
