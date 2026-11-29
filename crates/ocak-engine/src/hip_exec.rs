@@ -584,7 +584,7 @@ impl HipExec {
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.kv_dim();
         // Q8 row: 9 words per 32 KV values (8 int8 words + 1 f32 scale), K and V planes.
-        let q8_row_words = ((kv_dim + 31) / 32) * 9;
+        let q8_row_words = kv_dim.div_ceil(32) * 9;
         let layer_stride_bytes = if q8_kv {
             n_pages * 2 * 16 * q8_row_words * 4
         } else {

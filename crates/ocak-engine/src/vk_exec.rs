@@ -161,12 +161,12 @@ fn upload_weight(
 
 /// u32 words per KV row in the packed Q8 layout (8 int8 data words + 1 f32 scale per 32 values).
 fn kv_row_words(kv_dim: usize) -> usize {
-    ((kv_dim + 31) / 32) * 9
+    kv_dim.div_ceil(32) * 9
 }
 
 fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, out: &mut [f32]) {
     let pairs = head_dim / 2;
-    let blocks = (pairs + 15) / 16;
+    let blocks = pairs.div_ceil(16);
     let head_words = blocks * 9;
     for h in 0..n_kv_heads {
         for blk in 0..blocks {
@@ -187,7 +187,7 @@ fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, out: &mut
 
 fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, out: &mut [u32]) {
     let pairs = head_dim / 2;
-    let blocks = (pairs + 15) / 16;
+    let blocks = pairs.div_ceil(16);
     let head_words = blocks * 9;
     for h in 0..n_kv_heads {
         for blk in 0..blocks {
@@ -339,7 +339,7 @@ impl VkExec {
 
         // Q8 packed KV cache: 9 u32 per 32 values (8 x 4 int8 + 1 f32 scale), ~1.78x the context
         // of the previous packed-FP16 layout for the same VRAM budget.
-        let row_words = ((cfg.kv_dim() + 31) / 32) * 9;
+        let row_words = cfg.kv_dim().div_ceil(32) * 9;
         let layer_stride = (n_pages * 2 * 16 * row_words) as u64;
         // OCAK_KV_GTT=1 keeps the whole paged KV cache in host-visible GTT memory. Attention reads
         // it over PCIe, but context is then limited by system RAM instead of VRAM.

@@ -686,7 +686,7 @@ fn vk_attention_prefill_matches_batch() {
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);
         // Paged Q8 KV cache with a shuffled page table: 8 int8 data words + 1 f32 scale per 32 values.
-        let row_words = ((nkv as usize * hd as usize + 31) / 32) * 9;
+        let row_words = (nkv as usize * hd as usize).div_ceil(32) * 9;
         let kv_row: Vec<u32> = {
             let mut row = vec![0u32; row_words];
             for blk in 0..(nkv as usize * hd as usize / 32) {

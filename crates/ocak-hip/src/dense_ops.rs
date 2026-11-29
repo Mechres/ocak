@@ -1869,7 +1869,7 @@ impl HipDenseOps {
             &mut qkv8 as *mut _ as *mut c_void,
         ];
         let gx = if q8 {
-            (((kv_dim / 2 + 15) / 16) * 9).div_ceil(256)
+            (((kv_dim / 2).div_ceil(16)) * 9).div_ceil(256)
         } else {
             (kv_dim / 2).div_ceil(256)
         };
@@ -1991,7 +1991,7 @@ impl HipDenseOps {
             &mut qkv8 as *mut _ as *mut c_void,
         ];
         let gx = if q8 {
-            (((kv_dim / 2 + 15) / 16) * 9).div_ceil(256)
+            (((kv_dim / 2).div_ceil(16)) * 9).div_ceil(256)
         } else {
             (kv_dim / 2).div_ceil(256)
         };
@@ -2537,7 +2537,7 @@ impl HipDenseOps {
             &mut qkv8 as *mut _ as *mut c_void,
         ];
         let gx = if q8 {
-            (((kv_dim / 2 + 15) / 16) * 9).div_ceil(256)
+            (((kv_dim / 2).div_ceil(16)) * 9).div_ceil(256)
         } else {
             (kv_dim / 2).div_ceil(256)
         };

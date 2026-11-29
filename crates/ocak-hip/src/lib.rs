@@ -877,8 +877,8 @@ mod tests {
         let kv_dim = nkv * hd;
         let n_pages = 4usize;
         let pt = vec![3u32, 1u32, 2u32, 0u32];
-        let row_words = ((kv_dim + 31) / 32) * 9;
-        let head_words = ((hd / 2 + 15) / 16) * 9;
+        let row_words = kv_dim.div_ceil(32) * 9;
+        let head_words = (hd / 2).div_ceil(16) * 9;
         let bkv = ctx.alloc_buffer(n_pages * 2 * 16 * row_words * 4).unwrap();
         let bpt = ctx.buffer_from_slice(&pt).unwrap();
 

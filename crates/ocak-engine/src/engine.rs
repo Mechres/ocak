@@ -1352,7 +1352,7 @@ fn vram_free_bytes() -> Option<u64> {
 fn kv_page_bytes(cfg: &ModelConfig, q8: bool) -> u64 {
     let rows = 2u64 * PAGE_TOKENS as u64 * cfg.n_kv_layers as u64;
     if q8 {
-        let row_words = (((cfg.kv_dim() + 31) / 32) * 9) as u64;
+        let row_words = (cfg.kv_dim().div_ceil(32) * 9) as u64;
         rows * row_words * 4
     } else {
         rows * cfg.kv_dim() as u64 * 2
@@ -1425,7 +1425,7 @@ fn inkling_kv_plan(g: &GgufFile, max_ctx: usize) -> (u64, u64) {
             full += 1;
         }
     }
-    (full.max(1) * PAGE_TOKENS as u64 * kv_dim as u64 * 4, swa as u64)
+    (full.max(1) * PAGE_TOKENS as u64 * kv_dim as u64 * 4, swa)
 }
 
 /// Available host RAM for f32/GTT KV caches (6 GiB margin for weights and runtime).

@@ -447,6 +447,7 @@ impl KvFileCache {
     }
 
     pub fn len(&self) -> usize { self.store.len() }
+    pub fn is_empty(&self) -> bool { self.store.is_empty() }
     pub fn used_bytes(&self) -> usize { self.store.used_bytes() }
     pub fn prefixes(&self) -> Vec<Vec<u32>> { self.store.export_compressed().into_iter().map(|(k, _)| k).collect() }
 
