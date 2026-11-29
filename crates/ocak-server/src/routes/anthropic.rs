@@ -109,7 +109,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     let model_id = entry.id.clone();
 
     if req.stream {
-        let (tok_tx, mut tok_rx) = mpsc::channel::<String>(256);
+        let (tok_tx, mut tok_rx) = mpsc::channel::<String>(batch::TOKEN_CHANNEL_CAP);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         st.batcher.submit(
             Arc::clone(&st),
@@ -180,6 +180,12 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 _ = tx.closed() => return,
             };
             match done {
+                Ok(Ok(gr)) if gr.finish_reason == FinishReason::Cancelled => {
+                    // Cancelled while the client is still connected (token channel overflow or
+                    // shutdown): an error event, not a normal end_turn for a cut-off reply.
+                    let err = json!({ "type": "error", "error": { "type": "api_error", "message": "generation was cancelled before it finished" } });
+                    let _ = tx.send(Ok(Event::default().event("error").data(err.to_string()))).await;
+                }
                 Ok(Ok(gr)) => {
                     let mut stop_reason = match gr.finish_reason {
                         FinishReason::Length => "max_tokens",

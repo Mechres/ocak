@@ -10,6 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
+/// Capacity of a request's streamed-token channel. When a client reads slower than the model
+/// generates, the batcher would otherwise have to cancel the request once the channel is full
+/// (it never blocks the GPU loop). tokio's bounded channel allocates its slots in small blocks as
+/// they fill, so this costs nothing up front; pending tokens are short strings.
+pub(crate) const TOKEN_CHANNEL_CAP: usize = 1 << 17;
+
 pub const MAX_BATCH_SLOTS: usize = 8;
 
 pub struct BatchJob {

@@ -222,7 +222,7 @@ pub(crate) async fn chat_completions(
 
     if req.stream {
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(1024);
-        let (tok_tx, mut tok_rx) = mpsc::channel::<String>(1024);
+        let (tok_tx, mut tok_rx) = mpsc::channel::<String>(batch::TOKEN_CHANNEL_CAP);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         st.batcher.submit(
             Arc::clone(&st),
@@ -276,6 +276,16 @@ pub(crate) async fn chat_completions(
                 d = done_rx => d,
                 _ = tx.closed() => return,
             };
+            if let Ok(Ok(gr)) = &done {
+                if gr.finish_reason == FinishReason::Cancelled {
+                    // Cancelled while the client is still connected (its token channel overflowed
+                    // or the server is shutting down): do not present a cut-off reply as complete.
+                    let err = json!({ "error": { "message": "generation was cancelled before it finished", "type": "server_error", "code": null } });
+                    let _ = tx.send(Ok(Event::default().data(err.to_string()))).await;
+                    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    return;
+                }
+            }
             if let Ok(Ok(gr)) = done {
                 let mut finish_reason = json!(match gr.finish_reason {
                     FinishReason::Length => "length",
@@ -466,7 +476,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
     };
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     if req.stream {
-        let (tok_tx, mut tok_rx) = mpsc::channel::<String>(1024);
+        let (tok_tx, mut tok_rx) = mpsc::channel::<String>(batch::TOKEN_CHANNEL_CAP);
         st.batcher.submit(Arc::clone(&st), batch::BatchJob { model_id: model_id.clone(), greq, token_tx: Some(tok_tx), done_tx });
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(1024);
         tokio::spawn(async move {
@@ -484,7 +494,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
                 }
             }
             match done_rx.await {
-                Ok(Ok(gr)) => {
+                Ok(Ok(gr)) if gr.finish_reason != FinishReason::Cancelled => {
                     let _ = tx.send(Ok(Event::default().data(chunk("", Some(finish(gr.finish_reason)))))).await;
                 }
                 _ => {
