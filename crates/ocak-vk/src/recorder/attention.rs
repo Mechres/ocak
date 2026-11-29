@@ -267,7 +267,8 @@ impl<'a> Recorder<'a> {
             return;
         }
         // Split-K: (n_heads x n_splits) partial passes, then a per-head merge.
-        let n_splits = n_t.div_ceil(ATTN_SPLIT_CHUNK);
+        let chunk = attn_split_chunk(n_t);
+        let n_splits = n_t.div_ceil(chunk);
         let bytes = n_heads as u64 * n_splits as u64 * (head_dim as u64 + 2) * 4;
         assert!(bytes <= ATTN_SCRATCH_BYTES, "attention scratch too small: need {bytes} bytes");
         if self.scratch_cursor + bytes > ATTN_SCRATCH_BYTES {
@@ -278,7 +279,7 @@ impl<'a> Recorder<'a> {
         let scratch_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes;
         let scratch = self.ctx.attn_scratch;
-        let pc1 = [off_u32(q_off), off_u32(layer_kv_off), off_u32(pt_off), scratch_off, n_heads, n_kv_heads, head_dim, pos, t_start, ATTN_SPLIT_CHUNK];
+        let pc1 = [off_u32(q_off), off_u32(layer_kv_off), off_u32(pt_off), scratch_off, n_heads, n_kv_heads, head_dim, pos, t_start, chunk];
         self.dispatch_raw(&self.ctx.pipelines.attention_split, &[q.buf, kv.buf, page_table.buf, scratch], bytemuck::cast_slice(&pc1), n_heads, n_splits, 1);
         self.dep_barrier();
         assert!(n_splits <= 1024, "attention_merge supports <= 1024 splits");

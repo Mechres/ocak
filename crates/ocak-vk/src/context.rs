@@ -89,10 +89,17 @@ pub(crate) const ATTN_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
 /// (override with `OCAK_ATTN_SPLIT_MIN` for tuning / A-B testing).
 pub(crate) fn attn_split_min_tokens() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_ATTN_SPLIT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(512))
+    *V.get_or_init(|| std::env::var("OCAK_ATTN_SPLIT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
 }
 /// Tokens per split-K chunk.
-pub(crate) const ATTN_SPLIT_CHUNK: u32 = 256;
+/// Tokens per split-K decode-attention workgroup for a context of `n_t` tokens. Each of the
+/// workgroup's 8 waves walks its share of the chunk serially, so short chunks keep that dependent
+/// chain short; the split count is capped at 256 so the merge pass stays cheap at long context.
+pub(crate) fn attn_split_chunk(n_t: u32) -> u32 {
+    static MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let min = *MIN.get_or_init(|| std::env::var("OCAK_ATTN_SPLIT_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(64).max(8));
+    min.max(n_t.div_ceil(256))
+}
 
 /// u32 words one KV head of `head_dim` values occupies in the packed Q8 KV layout: 32-value
 /// blocks of 8 int8 data words + 1 f32 scale, zero-padded so blocks never span two heads.
