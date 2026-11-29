@@ -36,6 +36,8 @@ pub struct Tokenizer {
     add_bos: bool,
     add_space_prefix: bool,
     llama3_pre: bool,
+    /// Pre-tokenizer letter class is `[\p{L}\p{M}]` (llama.cpp's `qwen35`), else `\p{L}`.
+    marks_are_letters: bool,
     chat_template: Option<String>,
     /// Decoded bytes of every token, built on first use (JSON-mode masking reads all of them per
     /// generated token).
@@ -188,6 +190,7 @@ impl Tokenizer {
             || pre.contains("minicpm")
             || pre.contains("inkling")
             || pre.contains("lfm");
+        let marks_are_letters = pre == "qwen35";
         let chat_template = g.get_str("tokenizer.chat_template").map(|s| s.to_string());
 
         Ok(Self {
@@ -206,6 +209,7 @@ impl Tokenizer {
             add_bos,
             add_space_prefix,
             llama3_pre,
+            marks_are_letters,
             chat_template,
             bytes_table: std::sync::OnceLock::new(),
         })
@@ -443,7 +447,7 @@ impl Tokenizer {
         let mut mapped = String::new();
         let mut nodes: Vec<Node> = Vec::new();
         let mut heap: BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>> = BinaryHeap::new();
-        for (s, e) in pre_tokenize_bpe(text, self.llama3_pre) {
+        for (s, e) in pre_tokenize_bpe(text, self.llama3_pre, self.marks_are_letters) {
             let bytes = &text.as_bytes()[s..e];
             mapped.clear();
             nodes.clear();
@@ -610,12 +614,29 @@ impl Tokenizer {
     }
 }
 
-/// Hand-written pre-tokenizer matching Qwen2 / Llama-3 byte-level BPE regexes.
-fn pre_tokenize_bpe(text: &str, llama3: bool) -> Vec<(usize, usize)> {
+/// `\p{L}` (general category L*), or `[\p{L}\p{M}]` with `marks`: the letter class of llama.cpp's
+/// pre-tokenizer regexes. `char::is_alphabetic` is the Alphabetic *property* instead, which adds
+/// some combining marks (Devanagari / Thai vowel signs) and letter numbers (Roman numerals) but
+/// not others (Thai tone marks), so word splits differed from llama.cpp on Indic and Thai text.
+fn is_letter(c: char, marks: bool) -> bool {
+    use unicode_general_category::{get_general_category, GeneralCategory as G};
+    if c.is_ascii() {
+        return c.is_ascii_alphabetic();
+    }
+    match get_general_category(c) {
+        G::UppercaseLetter | G::LowercaseLetter | G::TitlecaseLetter | G::ModifierLetter | G::OtherLetter => true,
+        G::NonspacingMark | G::SpacingMark | G::EnclosingMark => marks,
+        _ => false,
+    }
+}
+
+/// Hand-written pre-tokenizer matching the Qwen2 / Qwen3.5 / Llama-3 byte-level BPE regexes.
+fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool) -> Vec<(usize, usize)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let byte_end = |idx: usize| if idx < n { chars[idx].0 } else { text.len() };
-    let is_l = |i: usize| i < n && chars[i].1.is_alphabetic();
+    let is_l = |i: usize| i < n && is_letter(chars[i].1, marks_are_letters);
+    // \p{N} = Nd | Nl | No, which is exactly char::is_numeric.
     let is_n = |i: usize| i < n && chars[i].1.is_numeric();
     let is_ws = |i: usize| i < n && chars[i].1.is_whitespace();
     let is_nl = |i: usize| i < n && (chars[i].1 == '\r' || chars[i].1 == '\n');

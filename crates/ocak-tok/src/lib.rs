@@ -258,3 +258,17 @@ mod literal_fence_tests {
         eprintln!("literal fence checked on {checked} model tokenizers");
     }
 }
+
+#[cfg(test)]
+mod oracle_cli_tests {
+    /// Prints token ids for OCAK_TOK_TEXT (no BOS, no special parsing) with OCAK_TOK_MODEL's
+    /// tokenizer, for comparison against llama.cpp's `llama-tokenize --ids --no-bos`.
+    #[test]
+    #[ignore = "manual oracle comparison"]
+    fn print_ids() {
+        let (Ok(m), Ok(t)) = (std::env::var("OCAK_TOK_MODEL"), std::env::var("OCAK_TOK_TEXT")) else { return };
+        let gf = ocak_gguf::GgufFile::open(&m).unwrap();
+        let tok = super::Tokenizer::from_gguf(&gf).unwrap();
+        println!("IDS {:?}", tok.encode(&t, false, false));
+    }
+}

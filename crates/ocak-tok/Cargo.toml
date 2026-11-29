@@ -8,3 +8,4 @@ ocak-gguf.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+unicode-general-category = "1.1"
