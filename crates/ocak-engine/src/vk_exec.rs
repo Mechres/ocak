@@ -695,6 +695,64 @@ impl Executor for VkExec {
         Ok(())
     }
 
+    fn supports_recurrent_export(&self) -> bool {
+        true
+    }
+
+    fn export_recurrent(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+        let mut out = Vec::new();
+        for l in &self.layers {
+            let mut grab = |b: &Buffer| -> Result<(), EngineError> {
+                let at = out.len();
+                out.resize(at + b.size() as usize, 0u8);
+                self.ctx.download(b, 0, &mut out[at..]).map_err(be)
+            };
+            match &l.mixer {
+                VkMixer::ShortConv { state, .. } => grab(state)?,
+                VkMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    grab(conv_state)?;
+                    grab(ssm_state)?;
+                }
+                VkMixer::FullAttn { .. } => {}
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn import_recurrent(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+        let mut total = 0usize;
+        for l in &self.layers {
+            match &l.mixer {
+                VkMixer::ShortConv { state, .. } => total += state.size() as usize,
+                VkMixer::DeltaNet { conv_state, ssm_state, .. } => total += (conv_state.size() + ssm_state.size()) as usize,
+                VkMixer::FullAttn { .. } => {}
+            }
+        }
+        if total != data.len() {
+            return Ok(false);
+        }
+        let mut at = 0usize;
+        for l in &self.layers {
+            let mut put = |b: &Buffer| -> Result<(), EngineError> {
+                let n = b.size() as usize;
+                self.ctx.upload(b, 0, &data[at..at + n]).map_err(be)?;
+                at += n;
+                Ok(())
+            };
+            match &l.mixer {
+                VkMixer::ShortConv { state, .. } => put(state)?,
+                VkMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    put(conv_state)?;
+                    put(ssm_state)?;
+                }
+                VkMixer::FullAttn { .. } => {}
+            }
+        }
+        Ok(true)
+    }
+
     fn mtp_gpu_shared(&self) -> Option<(Arc<VkContext>, Arc<Buffer>, WType, u32, u32)> {
         let w = self.output.as_ref().unwrap_or(&self.embd);
         Some((Arc::clone(&self.ctx), Arc::clone(&w.buf), w.ty, w.k, w.m))

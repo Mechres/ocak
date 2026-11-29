@@ -175,6 +175,10 @@ pub struct NativeEngine {
     mtp: Option<crate::mtp::MtpDrafter>,
     pager: RadixPager,
     pager_epoch: u64,
+    /// Recurrent-state snapshots at page-aligned prompt prefixes (hybrid models only).
+    rec: RecSnapCache,
+    rec_ok: bool,
+    rec_every: usize,
     max_ctx: usize,
     backend_name: String,
     kv_format: &'static str,
@@ -364,6 +368,9 @@ impl NativeEngine {
                 mtp = None;
             }
         }
+        let cfg_hybrid = cfg.is_hybrid;
+        let rec_ok = cfg_hybrid && rec_budget_bytes() > 0 && exec.supports_recurrent_export();
+        let rec_budget = rec_budget_bytes();
         Ok(Self {
             cfg,
             tokenizer,
@@ -371,6 +378,9 @@ impl NativeEngine {
             mtp,
             pager: RadixPager::new(n_pages),
             pager_epoch: 0,
+            rec_ok,
+            rec: RecSnapCache::new(rec_budget),
+            rec_every: rec_every_tokens(),
             max_ctx,
             backend_name,
             kv_format,
@@ -496,6 +506,7 @@ impl NativeEngine {
             }
         }
         self.pager.clear();
+        self.rec.clear();
         self.pager_epoch = self.pager_epoch.wrapping_add(1);
         self.kv_cache_loaded = false;
     }
@@ -602,15 +613,9 @@ impl NativeEngine {
             }
         }
 
-        // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it
-        let (cache_n, mut pages) = if self.cfg.is_hybrid {
-            self.exec.reset_recurrent()?;
-            (0usize, Vec::new())
-        } else {
-            let match_slice = if tokens.len() > 1 { &tokens[..tokens.len() - 1] } else { &[] };
-            let pm = self.pager.match_prefix(match_slice);
-            (pm.matched_tokens, pm.pages)
-        };
+        // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it.
+        // Hybrid models can only resume at a page boundary where a recurrent-state snapshot exists.
+        let (cache_n, mut pages) = self.match_prefix_for_prompt(&tokens)?;
 
         let ensure_page = |pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize| -> Result<(), EngineError> {
             let need = pos / PAGE_TOKENS + 1;
@@ -639,44 +644,59 @@ impl NativeEngine {
         }
         let mut mtp_pos = 0usize;
         if cache_n < prompt_len {
-            if use_mtp && cache_n == 0 && prompt_len >= 2 {
-                let hiddens = match self.exec.forward_batch_collect_hiddens_tail(
-                    &tokens[cache_n..prompt_len],
-                    cache_n,
-                    &pages,
-                    256,
-                ) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        self.pager.release(&pages);
-                        return Err(e);
-                    }
-                };
-                if hiddens.len() == prompt_len {
-                    if let Some(m) = self.mtp.as_mut() {
-                        let start = prompt_len.saturating_sub(256);
-                        if let Ok(n) = m.warmup_kv_batch(&hiddens[start..prompt_len - 1], &tokens[start + 1..prompt_len], mtp_pos) {
-                            mtp_pos += n;
+            let snap_points = self.plan_snap_points(&tokens, cache_n);
+            let collect_mtp = use_mtp && cache_n == 0 && prompt_len >= 2;
+            let win_start = prompt_len.saturating_sub(256);
+            let mut tail_rows: Vec<Vec<f32>> = Vec::new();
+            let mut rows_ok = collect_mtp;
+            let mut seg_start = cache_n;
+            let mut bounds = snap_points.clone();
+            bounds.push(prompt_len);
+            for &seg_end in &bounds {
+                let is_last = seg_end == prompt_len;
+                let seg = &tokens[seg_start..seg_end];
+                let res: Result<(), EngineError> = if collect_mtp && seg_end > win_start {
+                    match self.exec.forward_batch_collect_hiddens_tail(seg, seg_start, &pages, 256) {
+                        Ok(h) => {
+                            if h.len() == seg.len() {
+                                let skip = win_start.saturating_sub(seg_start);
+                                tail_rows.extend(h.into_iter().skip(skip));
+                            } else {
+                                rows_ok = false;
+                            }
+                            Ok(())
                         }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    let out = if is_last { Out { logits: true, hidden: use_mtp } } else { Out { logits: false, hidden: false } };
+                    self.exec.forward_batch(seg, seg_start, &pages, out)
+                };
+                if let Err(e) = res {
+                    self.pager.release(&pages);
+                    return Err(e);
+                }
+                if !is_last {
+                    self.store_snapshot(&tokens, seg_end);
+                }
+                seg_start = seg_end;
+            }
+            if collect_mtp && rows_ok && tail_rows.len() == prompt_len - win_start {
+                if let Some(m) = self.mtp.as_mut() {
+                    let n_rows = prompt_len - 1 - win_start;
+                    if let Ok(n) = m.warmup_kv_batch(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos) {
+                        mtp_pos += n;
                     }
                 }
-            } else if let Err(e) = self.exec.forward_batch(
-                &tokens[cache_n..prompt_len],
-                cache_n,
-                &pages,
-                Out { logits: true, hidden: use_mtp },
-            ) {
-                self.pager.release(&pages);
-                return Err(e);
             }
         }
         let mut eval_len = prompt_len;
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
 
-        // Register full prompt pages in Radix tree right away (hybrid models never reuse a prefix:
-        // their recurrent state is not cached, so registering would only pin pages until evicted).
-        if !self.cfg.is_hybrid {
+        // Register full prompt pages in Radix tree right away. Hybrid models without recurrent-state
+        // snapshots never reuse a prefix, so registering would only pin pages until evicted.
+        if !self.cfg.is_hybrid || self.rec_ok {
             self.pager.insert_prefix(&tokens, &pages);
         }
 
@@ -1485,6 +1505,165 @@ impl ActiveSlot {
 /// Returns None when no AMD GPU telemetry is available (no clamping is applied then).
 /// MTP drafter from another GGUF (`OCAK_MTP_FROM`): same architecture, width, layer count and
 /// vocabulary as the loaded model, with a NextN layer.
+// ---------------------------------------------------------------------------------------------
+// Recurrent-state prefix reuse (hybrid models)
+//
+// DeltaNet / ShortConv layers carry a state that summarises the whole prefix, so a cached KV
+// prefix is only usable together with the recurrent state at the same position. During prefill the
+// engine captures that state at page-aligned positions and keeps it (host memory, LRU, byte budget)
+// keyed by a hash of the token prefix. A later prompt resumes from the longest snapshot that is
+// still covered by KV pages in the radix tree.
+// ---------------------------------------------------------------------------------------------
+
+type SnapKey = (u64, u64);
+
+fn rec_budget_bytes() -> usize {
+    let mb = std::env::var("OCAK_REC_SNAP_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536);
+    mb * 1024 * 1024
+}
+
+fn rec_every_tokens() -> usize {
+    let n = std::env::var("OCAK_REC_SNAP_EVERY").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2048);
+    (n.max(PAGE_TOKENS) / PAGE_TOKENS) * PAGE_TOKENS
+}
+
+/// Hash of every page-aligned token prefix: `out[j]` covers `tokens[..16 * (j + 1)]`.
+fn prefix_page_keys(tokens: &[u32]) -> Vec<SnapKey> {
+    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut b: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut out = Vec::with_capacity(tokens.len() / PAGE_TOKENS);
+    for (i, &t) in tokens.iter().enumerate() {
+        a = (a ^ t as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        b = (b.rotate_left(5) ^ (t as u64).wrapping_add(0x1234_5678)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        if (i + 1) % PAGE_TOKENS == 0 {
+            out.push((a, b ^ (i as u64 + 1)));
+        }
+    }
+    out
+}
+
+struct RecSnap {
+    state: std::sync::Arc<Vec<u8>>,
+    last_use: u64,
+}
+
+pub(crate) struct RecSnapCache {
+    map: std::collections::HashMap<SnapKey, RecSnap>,
+    bytes: usize,
+    budget: usize,
+    clock: u64,
+}
+
+impl RecSnapCache {
+    fn new(budget: usize) -> Self {
+        Self { map: Default::default(), bytes: 0, budget, clock: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+
+    fn contains(&self, key: &SnapKey) -> bool {
+        self.map.contains_key(key)
+    }
+
+    /// Longest snapshot among the first `max_pages` page prefixes: `(tokens, state)`.
+    fn lookup(&mut self, keys: &[SnapKey], max_pages: usize) -> Option<(usize, std::sync::Arc<Vec<u8>>)> {
+        for j in (0..max_pages.min(keys.len())).rev() {
+            if let Some(snap) = self.map.get_mut(&keys[j]) {
+                self.clock += 1;
+                snap.last_use = self.clock;
+                return Some(((j + 1) * PAGE_TOKENS, std::sync::Arc::clone(&snap.state)));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: SnapKey, state: Vec<u8>) {
+        if state.len() > self.budget {
+            return;
+        }
+        self.clock += 1;
+        if let Some(old) = self.map.remove(&key) {
+            self.bytes -= old.state.len();
+        }
+        while self.bytes + state.len() > self.budget {
+            let Some(victim) = self.map.iter().min_by_key(|(_, v)| v.last_use).map(|(k, _)| *k) else { break };
+            let v = self.map.remove(&victim).unwrap();
+            self.bytes -= v.state.len();
+        }
+        self.bytes += state.len();
+        self.map.insert(key, RecSnap { state: std::sync::Arc::new(state), last_use: self.clock });
+    }
+}
+
+impl NativeEngine {
+    /// Finds the reusable cached prefix for `tokens`: returns `(cached_tokens, pages)` with the
+    /// executor's recurrent state already positioned after `cached_tokens` tokens.
+    fn match_prefix_for_prompt(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
+        let hybrid = self.cfg.is_hybrid;
+        if hybrid && !self.rec_ok {
+            self.exec.reset_recurrent()?;
+            return Ok((0, Vec::new()));
+        }
+        let match_slice = if tokens.len() > 1 { &tokens[..tokens.len() - 1] } else { &[] };
+        let pm = self.pager.match_prefix(match_slice);
+        if !hybrid {
+            return Ok((pm.matched_tokens, pm.pages));
+        }
+        let mut pages = pm.pages;
+        if !pages.is_empty() {
+            let keys = prefix_page_keys(&tokens[..pm.matched_tokens]);
+            if let Some((len, state)) = self.rec.lookup(&keys, pm.matched_tokens / PAGE_TOKENS) {
+                if self.exec.import_recurrent(&state)? {
+                    let keep = len / PAGE_TOKENS;
+                    self.pager.release(&pages[keep..]);
+                    pages.truncate(keep);
+                    return Ok((len, pages));
+                }
+            }
+        }
+        self.pager.release(&pages);
+        self.exec.reset_recurrent()?;
+        Ok((0, Vec::new()))
+    }
+
+    /// Page-aligned positions in `(cache_n, prompt_len - 1]` where the recurrent state should be
+    /// captured during prefill: periodic ones plus one a little before the end of the prompt, which
+    /// is where the next turn of a chat diverges (the generation header differs).
+    fn plan_snap_points(&self, tokens: &[u32], cache_n: usize) -> Vec<usize> {
+        if !self.rec_ok {
+            return Vec::new();
+        }
+        let prompt_len = tokens.len();
+        let last = prompt_len.saturating_sub(1) / PAGE_TOKENS * PAGE_TOKENS;
+        let mut pts: Vec<usize> = (1..)
+            .map(|i| i * self.rec_every)
+            .take_while(|&p| p <= last)
+            .filter(|&p| p > cache_n)
+            .collect();
+        if last > PAGE_TOKENS && last - PAGE_TOKENS > cache_n {
+            pts.push(last - PAGE_TOKENS);
+        }
+        pts.sort_unstable();
+        pts.dedup();
+        let keys = prefix_page_keys(&tokens[..last]);
+        pts.retain(|&p| !self.rec.contains(&keys[p / PAGE_TOKENS - 1]));
+        pts
+    }
+
+    /// Captures the executor's recurrent state, which must be positioned after `tokens[..len]`.
+    fn store_snapshot(&mut self, tokens: &[u32], len: usize) {
+        let keys = prefix_page_keys(&tokens[..len]);
+        match self.exec.export_recurrent() {
+            Ok(Some(state)) => self.rec.insert(keys[len / PAGE_TOKENS - 1], state),
+            Ok(None) => self.rec_ok = false,
+            Err(e) => eprintln!("ocak: recurrent snapshot failed: {e}"),
+        }
+    }
+}
+
 fn load_foreign_mtp(path: &str, cfg: &ModelConfig, max_ctx: usize) -> Result<crate::mtp::MtpDrafter, EngineError> {
     let g = Arc::new(GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?);
     let other = ModelConfig::from_gguf(&g)?;
@@ -1707,5 +1886,42 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(r.timings.cache_n, mem_cache_n, "restored prefix length");
         assert_eq!(r.text, mem_text);
+    }
+
+    /// Hybrid prefix reuse: a second prompt that extends the first resumes from a recurrent-state
+    /// snapshot and must produce exactly the text a full prefill gives. Skips without the model.
+    #[test]
+    fn hybrid_prefix_reuse_matches_full_prefill() {
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let model = std::env::var("OCAK_TEST_HYBRID_MODEL")
+            .unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+        if !std::path::Path::new(&model).exists() {
+            eprintln!("skipping: {model} not found");
+            return;
+        }
+        let opts = EngineOptions { backend: if std::env::var("OCAK_TEST_HIP").is_ok() { BackendKind::Hip } else { BackendKind::Vulkan }, max_ctx: 2048, kv_pages: 160 };
+        let mk = |prompt: String| GenRequest {
+            prompt,
+            parse_special: false,
+            max_tokens: 24,
+            sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+            stop: Vec::new(),
+            json_mode: false,
+            thinking: None,
+        };
+        let base = "The quick brown fox jumps over the lazy dog. ".repeat(40);
+        let first = mk(base.clone() + "Count from one to ten:");
+        let second = mk(base + "Count from one to ten: one two three. Now continue counting:");
+        let mut a = NativeEngine::load(&model, opts.clone()).unwrap();
+        assert!(a.rec_ok, "recurrent snapshots should be enabled for a hybrid model");
+        a.generate(&first, |_, _| true).unwrap();
+        let reused = a.generate(&second, |_, _| true).unwrap();
+        assert!(reused.timings.cache_n >= 256, "expected a snapshot hit, got cache_n={}", reused.timings.cache_n);
+        let mut b = NativeEngine::load(&model, opts).unwrap();
+        let full = b.generate(&second, |_, _| true).unwrap();
+        assert_eq!(full.timings.cache_n, 0);
+        assert_eq!(reused.text, full.text, "resumed generation differs from full prefill");
     }
 }

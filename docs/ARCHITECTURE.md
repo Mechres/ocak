@@ -73,7 +73,11 @@ the cache lives in system RAM.
 A radix tree over 16-token chunks maps prompt prefixes to pages, so a new request that starts
 with an already-processed prefix (the same system prompt, the previous turns of a chat) only
 prefills the rest. Unused pages are evicted least-recently-used. Models with recurrent layers
-(DeltaNet, short convolutions) cannot resume from a cached prefix and always prefill fully.
+(DeltaNet, short convolutions) also need the recurrent state at the resume point: during prefill the
+engine snapshots it (host memory, LRU, `OCAK_REC_SNAP_MB` budget) at page-aligned positions, every
+`OCAK_REC_SNAP_EVERY` tokens plus one just before the end of the prompt, and a later prompt resumes
+from the longest snapshot still covered by KV pages. Xing and Inkling do not export their state yet
+and still prefill fully.
 
 With `OCAK_KV_CACHE_FILE`, cached prefixes are written to disk when the model is unloaded
 (8-bit compressed, tagged with the model file and KV layout) and restored on the next matching

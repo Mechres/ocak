@@ -1902,6 +1902,66 @@ impl Executor for HipExec {
         self.stream.synchronize().map_err(map_e)
     }
 
+    fn supports_recurrent_export(&self) -> bool {
+        true
+    }
+
+    fn export_recurrent(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
+        self.stream.synchronize().map_err(map_e)?;
+        let mut out = Vec::new();
+        for l in &self.layers {
+            let mut grab = |b: &HipBuffer| -> Result<(), EngineError> {
+                let at = out.len();
+                out.resize(at + b.size(), 0u8);
+                b.download(&mut out[at..]).map_err(map_e)
+            };
+            match &l.mixer {
+                HipMixer::ShortConv { state, .. } => grab(state)?,
+                HipMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    grab(conv_state)?;
+                    grab(ssm_state)?;
+                }
+                HipMixer::FullAttn { .. } => {}
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn import_recurrent(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
+        let mut total = 0usize;
+        for l in &self.layers {
+            match &l.mixer {
+                HipMixer::ShortConv { state, .. } => total += state.size(),
+                HipMixer::DeltaNet { conv_state, ssm_state, .. } => total += conv_state.size() + ssm_state.size(),
+                HipMixer::FullAttn { .. } => {}
+            }
+        }
+        if total != data.len() {
+            return Ok(false);
+        }
+        self.stream.synchronize().map_err(map_e)?;
+        let mut at = 0usize;
+        for l in &self.layers {
+            let mut put = |b: &HipBuffer| -> Result<(), EngineError> {
+                let n = b.size();
+                b.upload(&data[at..at + n]).map_err(map_e)?;
+                at += n;
+                Ok(())
+            };
+            match &l.mixer {
+                HipMixer::ShortConv { state, .. } => put(state)?,
+                HipMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    put(conv_state)?;
+                    put(ssm_state)?;
+                }
+                HipMixer::FullAttn { .. } => {}
+            }
+        }
+        Ok(true)
+    }
+
     fn restore_recurrent(&mut self) -> Result<(), EngineError> {
         self.restore_recurrent_to(0)
     }

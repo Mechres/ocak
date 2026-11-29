@@ -70,6 +70,8 @@ passed to `llama-server`.
 | `OCAK_KV_PAGES` | KV page count (same as `--kv-pages`). |
 | `OCAK_KV_GTT=1` | Keep the KV cache of dense / hybrid models in system RAM (host-visible GPU memory) instead of VRAM: context is then limited by RAM, at some decode speed cost. |
 | `OCAK_KV_CACHE_FILE=PATH` | Persist the prefix KV cache to this file when a model is unloaded and restore matching prefixes after a restart (Vulkan, non-hybrid models; tagged with the model, so one file is safe to share). |
+| `OCAK_REC_SNAP_MB=N` | Host-memory budget for recurrent-state snapshots used for prefix reuse on hybrid models (default 1536, `0` disables). A 27B DeltaNet model needs ~150 MiB per snapshot. |
+| `OCAK_REC_SNAP_EVERY=N` | Tokens between periodic recurrent-state snapshots during prefill (default 2048, rounded to 16). |
 | `OCAK_DISABLE_MTP=1` | Turn speculative decoding off. |
 | `OCAK_MTP_DRAFTS=1..3` | Draft tokens per speculative step (default 2). |
 | `OCAK_MTP_FROM=PATH` | Borrow the NextN MTP head from another GGUF of the same model when the loaded file has none (e.g. a Qwen3.8 IQ2_S quant). |

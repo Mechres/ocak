@@ -194,6 +194,58 @@ impl Executor for CpuExec {
         Ok(())
     }
 
+    fn supports_recurrent_export(&self) -> bool {
+        true
+    }
+
+    fn export_recurrent(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            match &l.mixer {
+                CpuMixer::ShortConv { state, .. } => out.extend_from_slice(bytemuck::cast_slice(state)),
+                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    out.extend_from_slice(bytemuck::cast_slice(conv_state));
+                    out.extend_from_slice(bytemuck::cast_slice(ssm_state));
+                }
+                CpuMixer::FullAttn { .. } => {}
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn import_recurrent(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        let mut total = 0usize;
+        for l in &self.layers {
+            match &l.mixer {
+                CpuMixer::ShortConv { state, .. } => total += state.len() * 4,
+                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => total += (conv_state.len() + ssm_state.len()) * 4,
+                CpuMixer::FullAttn { .. } => {}
+            }
+        }
+        if total != data.len() {
+            return Ok(false);
+        }
+        let mut at = 0usize;
+        let mut take = |dst: &mut Vec<f32>| {
+            let n = dst.len() * 4;
+            for (d, c) in dst.iter_mut().zip(data[at..at + n].chunks_exact(4)) {
+                *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            at += n;
+        };
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                CpuMixer::ShortConv { state, .. } => take(state),
+                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    take(conv_state);
+                    take(ssm_state);
+                }
+                CpuMixer::FullAttn { .. } => {}
+            }
+        }
+        Ok(true)
+    }
+
     fn forward(&mut self, token: u32, pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         let c = &self.cfg;
         let mut x = vec![0f32; c.n_embd];

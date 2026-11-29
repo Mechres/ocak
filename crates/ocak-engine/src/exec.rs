@@ -155,6 +155,20 @@ pub trait Executor: Send {
     fn restore_recurrent(&mut self) -> Result<(), EngineError> {
         Ok(())
     }
+    /// True when `export_recurrent` / `import_recurrent` are implemented (enables recurrent-state prefix reuse).
+    fn supports_recurrent_export(&self) -> bool {
+        false
+    }
+    /// Copies every recurrent (DeltaNet / ShortConv) layer state to host memory, in layer order.
+    /// `None` when the executor cannot export its state (then hybrid prompts are always prefilled in full).
+    fn export_recurrent(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        Ok(None)
+    }
+    /// Loads a blob produced by `export_recurrent` back into the recurrent layer states.
+    /// Returns false when the blob does not match this executor's layout (nothing was changed).
+    fn import_recurrent(&mut self, _data: &[u8]) -> Result<bool, EngineError> {
+        Ok(false)
+    }
     /// Optional shared Vulkan context + lm_head weight for GPU-accelerated MTP drafting.
     #[cfg(feature = "vulkan")]
     fn mtp_gpu_shared(&self) -> Option<(std::sync::Arc<ocak_vk::VkContext>, std::sync::Arc<ocak_vk::Buffer>, ocak_vk::WType, u32, u32)> {
