@@ -49,7 +49,8 @@ pub fn detect_family(chat_template: Option<&str>) -> TemplateFamily {
 /// template control tokens via `m.role`.
 fn safe_role(role: &str) -> &'static str {
     match role {
-        "system" => "system",
+        // OpenAI's newer name for the system role (o1+ / current SDKs).
+        "system" | "developer" => "system",
         "assistant" => "assistant",
         "tool" => "tool",
         _ => "user",

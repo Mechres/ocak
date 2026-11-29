@@ -2,9 +2,7 @@
 use axum::extract::{Request as AxRequest, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
-use serde_json::json;
+use axum::response::Response;
 use std::sync::Arc;
 use crate::*;
 
@@ -81,11 +79,11 @@ pub(crate) async fn security_middleware(
             .and_then(|h| h.to_str().ok())
             .is_some_and(is_loopback_host);
         if !host_ok {
-            return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid Host header" }))).into_response();
+            return oai_error(StatusCode::FORBIDDEN, "invalid Host header");
         }
         if let Some(origin) = req.headers().get("origin") {
             if !origin.to_str().is_ok_and(is_loopback_origin) {
-                return (StatusCode::FORBIDDEN, Json(json!({ "error": "cross-origin request blocked" }))).into_response();
+                return oai_error(StatusCode::FORBIDDEN, "cross-origin request blocked");
             }
         }
     }
@@ -115,7 +113,7 @@ pub(crate) async fn security_middleware(
                 || x_api.is_some_and(|k| ct_eq(k, expected))
                 || query_key.is_some_and(|k| ct_eq(&k, expected));
             if !ok {
-                return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+                return oai_error(StatusCode::UNAUTHORIZED, "unauthorized");
             }
         }
     }

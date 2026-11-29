@@ -48,6 +48,19 @@ pub(crate) struct ChatReq {
 
 pub(crate) fn def_max_tok() -> usize { 256 }
 
+/// Error response in the OpenAI shape, `{"error": {"message", "type", "code"}}` (SDKs read
+/// `error.message`).
+pub(crate) fn oai_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
+    let ty = match status.as_u16() {
+        401 | 403 => "authentication_error",
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        400..=499 => "invalid_request_error",
+        _ => "server_error",
+    };
+    (status, Json(json!({ "error": { "message": message.to_string(), "type": ty, "code": null } }))).into_response()
+}
+
 pub(crate) fn de_stop<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -70,15 +83,29 @@ pub(crate) fn unix_now() -> u64 {
 pub(crate) fn build_sampler(st: &AppState, model_id: &str, req: &ChatReq) -> SamplerParams {
     let p = &st.presets;
     let f = |k: &str, d: f32| p.get(model_id, k).and_then(|s| s.parse().ok()).unwrap_or(d);
-    let u = |k: &str, d: usize| p.get(model_id, k).and_then(|s| s.parse().ok()).unwrap_or(d);
     SamplerParams {
-        temperature: req.temperature.unwrap_or_else(|| f("temp", 0.7)),
-        top_p: req.top_p.unwrap_or_else(|| f("top-p", 0.95)),
-        top_k: req.top_k.unwrap_or_else(|| u("top-k", 40)),
         min_p: req.min_p.unwrap_or_else(|| f("min-p", 0.0)),
         repeat_penalty: req.repeat_penalty.unwrap_or_else(|| f("repeat-penalty", 1.0)),
         presence_penalty: req.presence_penalty.unwrap_or_else(|| f("presence-penalty", 0.0)),
         frequency_penalty: req.frequency_penalty.unwrap_or_else(|| f("frequency-penalty", 0.0)),
+        ..preset_sampler(st, model_id, req.temperature, req.top_p, req.top_k)
+    }
+}
+
+/// Sampler settings from the model's preset, with the request's temperature / top_p / top_k on
+/// top (shared by the OpenAI and Anthropic routes).
+pub(crate) fn preset_sampler(st: &AppState, model_id: &str, temperature: Option<f32>, top_p: Option<f32>, top_k: Option<usize>) -> SamplerParams {
+    let p = &st.presets;
+    let f = |k: &str, d: f32| p.get(model_id, k).and_then(|s| s.parse().ok()).unwrap_or(d);
+    let u = |k: &str, d: usize| p.get(model_id, k).and_then(|s| s.parse().ok()).unwrap_or(d);
+    SamplerParams {
+        temperature: temperature.unwrap_or_else(|| f("temp", 0.7)),
+        top_p: top_p.unwrap_or_else(|| f("top-p", 0.95)),
+        top_k: top_k.unwrap_or_else(|| u("top-k", 40)),
+        min_p: f("min-p", 0.0),
+        repeat_penalty: f("repeat-penalty", 1.0),
+        presence_penalty: f("presence-penalty", 0.0),
+        frequency_penalty: f("frequency-penalty", 0.0),
         ..Default::default()
     }
 }
@@ -98,16 +125,16 @@ pub(crate) async fn chat_completions(
             "max_tokens": req.max_tokens,
             "stream": false
         })) else {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "failed to serialize request" }))).into_response();
+            return oai_error(StatusCode::BAD_REQUEST, "failed to serialize request");
         };
         return match st.mergen.forward_json("/v1/chat/completions", &body).await {
             Ok((code, b)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), b).into_response(),
-            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+            Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
         };
     }
 
     let Some(entry) = st.find_model(&req.model).cloned() else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("unknown model {}", req.model) }))).into_response();
+        return oai_error(StatusCode::NOT_FOUND, format!("unknown model {}", req.model));
     };
 
     if engine_kind_for(&entry) != "native-vulkan" {
@@ -119,20 +146,20 @@ pub(crate) async fn chat_completions(
                     "max_tokens": req.max_tokens,
                     "stream": false
                 })) else {
-                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": "failed to serialize request" }))).into_response();
+                    return oai_error(StatusCode::BAD_REQUEST, "failed to serialize request");
                 };
                 match ocak_federation::bridges::http_request(&addr, "POST", "/v1/chat/completions", "application/json", &body).await {
                     Ok((code, b)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), b).into_response(),
-                    Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+                    Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
                 }
             }
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+            Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
         };
     }
 
     let (fam, multi_slot) = match st.ensure_native(&entry).await {
         Ok(m) => m,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
     let json_mode = req
@@ -322,8 +349,8 @@ pub(crate) async fn chat_completions(
     );
     let gr = match done_rx.await {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Ok(Err(e)) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let (reasoning_opt, answer_text) = reasoning::split_reasoning(&gr.text, started_in_think);
     let (mut msg_obj, finish_reason) = if has_tools {
@@ -379,53 +406,103 @@ pub(crate) async fn chat_completions(
 #[derive(Debug, Deserialize)]
 pub(crate) struct CompReq {
     pub(crate) model: String,
-    pub(crate) prompt: String,
+    /// A string, or a list whose first string is used (n > 1 prompts are not batched).
+    pub(crate) prompt: Value,
     #[serde(default = "def_max_tok")]
     pub(crate) max_tokens: usize,
     pub(crate) temperature: Option<f32>,
+    pub(crate) top_p: Option<f32>,
+    pub(crate) top_k: Option<usize>,
+    #[serde(default, deserialize_with = "de_stop")]
+    pub(crate) stop: Vec<String>,
+    #[serde(default)]
+    pub(crate) stream: bool,
 }
 
 pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<CompReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let Some(entry) = st.find_model(&req.model).cloned() else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "model not found" }))).into_response();
+        return oai_error(StatusCode::NOT_FOUND, "model not found");
+    };
+    let prompt = match &req.prompt {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => match a.first() {
+            Some(Value::String(s)) => s.clone(),
+            None => String::new(),
+            _ => return oai_error(StatusCode::BAD_REQUEST, "prompt must be a string or a list of strings"),
+        },
+        _ => return oai_error(StatusCode::BAD_REQUEST, "prompt must be a string or a list of strings"),
     };
     if let Err(e) = st.ensure_native(&entry).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
+        return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
     let greq = GenRequest {
-        prompt: req.prompt,
+        prompt,
         parse_special: false,
         max_tokens: req.max_tokens,
-        sampler: SamplerParams { temperature: req.temperature.unwrap_or(0.0), ..Default::default() },
-        stop: Vec::new(),
+        // Plain completions keep their historical greedy default when no temperature is given.
+        sampler: preset_sampler(&st, &entry.id, Some(req.temperature.unwrap_or(0.0)), req.top_p, req.top_k),
+        stop: req.stop,
         json_mode: false,
         thinking: None,
     };
+    let id = format!("cmpl-{}", Uuid::new_v4());
+    let created = unix_now();
+    let model_id = entry.id.clone();
+    let finish = |f: FinishReason| match f {
+        FinishReason::Length => "length",
+        FinishReason::Stop | FinishReason::Cancelled => "stop",
+    };
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    st.batcher.submit(
-        Arc::clone(&st),
-        batch::BatchJob {
-            model_id: entry.id.clone(),
-            greq,
-            token_tx: None,
-            done_tx,
-        },
-    );
+    if req.stream {
+        let (tok_tx, mut tok_rx) = mpsc::channel::<String>(1024);
+        st.batcher.submit(Arc::clone(&st), batch::BatchJob { model_id: model_id.clone(), greq, token_tx: Some(tok_tx), done_tx });
+        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(1024);
+        tokio::spawn(async move {
+            let chunk = |text: &str, fr: Option<&str>| {
+                json!({ "id": id, "object": "text_completion", "created": created, "model": model_id,
+                        "choices": [{ "index": 0, "text": text, "logprobs": null, "finish_reason": fr }] })
+                .to_string()
+            };
+            while let Some(piece) = tok_rx.recv().await {
+                if piece.is_empty() {
+                    continue;
+                }
+                if tx.send(Ok(Event::default().data(chunk(&piece, None)))).await.is_err() {
+                    return;
+                }
+            }
+            match done_rx.await {
+                Ok(Ok(gr)) => {
+                    let _ = tx.send(Ok(Event::default().data(chunk("", Some(finish(gr.finish_reason)))))).await;
+                }
+                _ => {
+                    let err = json!({ "error": { "message": "generation failed or model swapped", "type": "server_error", "code": null } });
+                    let _ = tx.send(Ok(Event::default().data(err.to_string()))).await;
+                }
+            }
+            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+        });
+        return Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response();
+    }
+    st.batcher.submit(Arc::clone(&st), batch::BatchJob { model_id: model_id.clone(), greq, token_tx: None, done_tx });
     match done_rx.await {
         Ok(Ok(gr)) => Json(json!({
-            "id": format!("cmpl-{}", Uuid::new_v4()),
+            "id": id,
             "object": "text_completion",
-            "model": entry.id,
-            "choices": [{ "index": 0, "text": gr.text, "finish_reason": match gr.finish_reason {
-                FinishReason::Length => "length",
-                FinishReason::Stop | FinishReason::Cancelled => "stop",
-            } }],
+            "created": created,
+            "model": model_id,
+            "choices": [{ "index": 0, "text": gr.text, "logprobs": null, "finish_reason": finish(gr.finish_reason) }],
+            "usage": {
+                "prompt_tokens": gr.timings.prompt_n,
+                "completion_tokens": gr.timings.predicted_n,
+                "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n
+            },
             "timings": gr.timings
         }))
         .into_response(),
-        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Ok(Err(e)) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -438,10 +515,10 @@ pub(crate) struct EmbReq {
 pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<EmbReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let Some(entry) = st.find_model(&req.model).cloned() else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "model not found" }))).into_response();
+        return oai_error(StatusCode::NOT_FOUND, "model not found");
     };
     if let Err(e) = st.ensure_native(&entry).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
+        return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
     let inputs: Vec<String> = match req.input {
         Value::String(s) => vec![s],
@@ -477,8 +554,8 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
             "usage": { "prompt_tokens": n_tokens, "total_tokens": n_tokens }
         }))
         .into_response(),
-        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Ok(Err(e)) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 

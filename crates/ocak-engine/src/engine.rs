@@ -2,6 +2,7 @@ use crate::config::ModelConfig;
 use crate::cpu_exec::CpuExec;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::sampler::{Sampler, SamplerParams};
+use crate::stop::StopFilter;
 #[cfg(feature = "hip")]
 use crate::hip_exec::HipExec;
 #[cfg(feature = "vulkan")]
@@ -162,6 +163,8 @@ pub struct GenResult {
     pub text: String,
     pub tokens: Vec<u32>,
     pub finish_reason: FinishReason,
+    /// The caller-supplied stop sequence that ended generation (not part of `text`).
+    pub stop_sequence: Option<String>,
     pub timings: Timings,
 }
 
@@ -395,6 +398,17 @@ impl NativeEngine {
         }
         cache.flush().map_err(|e| EngineError::Backend(format!("KV cache write: {e}")))?;
         Ok(saved)
+    }
+
+    /// Whether the prompt ends inside an open `<think>` block (opened by the chat template for
+    /// the model to continue), i.e. its last `<think>` comes after its last `</think>`.
+    fn prompt_in_think(&self, tokens: &[u32]) -> bool {
+        let (Some(open), Some(close)) = (self.tokenizer.token_id("<think>"), self.tokenizer.token_id("</think>")) else {
+            return false;
+        };
+        let last_open = tokens.iter().rposition(|&t| t == open);
+        let last_close = tokens.iter().rposition(|&t| t == close);
+        last_open.is_some() && last_open > last_close
     }
 
     /// Identity stamped into the disk KV cache: pages are only valid for the same model file
@@ -656,15 +670,17 @@ impl NativeEngine {
             sampler.accept(t);
         }
         let mut detok = IncrementalDetokenizer::new();
-        let mut json_g = req.json_mode.then(JsonGrammar::new);
+        let in_think = self.prompt_in_think(&tokens);
+        let mut json_g = req.json_mode.then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>")));
         let mut think_gov = req.thinking.as_ref().and_then(|tc| {
             let open = self.tokenizer.token_id("<think>")?;
             let close = self.tokenizer.token_id("</think>")?;
-            Some(ThinkingGovernor::new(open, close, tc.max_tokens))
+            Some(ThinkingGovernor::new(open, close, tc.max_tokens).starting_in_thinking(in_think))
         });
 
         let mut gen_tokens = Vec::new();
         let mut full_text = String::new();
+        let mut stopf = StopFilter::new(&req.stop);
         let mut finish = FinishReason::Length;
         let t_dec = Instant::now();
 
@@ -720,20 +736,19 @@ impl NativeEngine {
             }
             let bytes = self.tokenizer.token_bytes_ref(next_tok);
             if let Some(jg) = &mut json_g {
-                for &b in bytes {
-                    jg.feed_byte(b);
-                }
+                jg.observe(next_tok, bytes);
             }
             let piece = detok.push(bytes);
             gen_tokens.push(next_tok);
             tokens.push(next_tok);
-            full_text.push_str(&piece);
-
-            if req.stop.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
+            let (emit, stopped) = stopf.push(&piece);
+            full_text.push_str(&emit);
+            if stopped {
+                let _ = on_chunk(next_tok, &emit);
                 finish = FinishReason::Stop;
                 break;
             }
-            if !on_chunk(next_tok, &piece) {
+            if !on_chunk(next_tok, &emit) {
                 finish = FinishReason::Cancelled;
                 break;
             }
@@ -817,12 +832,14 @@ impl NativeEngine {
                                 let p2 = detok.push(b2);
                                 gen_tokens.push(dt);
                                 tokens.push(dt);
-                                full_text.push_str(&p2);
-                                if req.stop.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
+                                let (emit, stopped) = stopf.push(&p2);
+                                full_text.push_str(&emit);
+                                if stopped {
+                                    let _ = on_chunk(dt, &emit);
                                     finish = FinishReason::Stop;
                                     break 'gen;
                                 }
-                                if !on_chunk(dt, &p2) {
+                                if !on_chunk(dt, &emit) {
                                     finish = FinishReason::Cancelled;
                                     break 'gen;
                                 }
@@ -905,12 +922,14 @@ impl NativeEngine {
                                     let p2 = detok.push(b2);
                                     gen_tokens.push(dt);
                                     tokens.push(dt);
-                                    full_text.push_str(&p2);
-                                    if req.stop.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
+                                    let (emit, stopped) = stopf.push(&p2);
+                                    full_text.push_str(&emit);
+                                    if stopped {
+                                        let _ = on_chunk(dt, &emit);
                                         finish = FinishReason::Stop;
                                         break;
                                     }
-                                    if !on_chunk(dt, &p2) {
+                                    if !on_chunk(dt, &emit) {
                                         finish = FinishReason::Cancelled;
                                         break;
                                     }
@@ -962,12 +981,14 @@ impl NativeEngine {
                                 let p2 = detok.push(b2);
                                 gen_tokens.push(dt);
                                 tokens.push(dt);
-                                full_text.push_str(&p2);
-                                if req.stop.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
+                                let (emit, stopped) = stopf.push(&p2);
+                                full_text.push_str(&emit);
+                                if stopped {
+                                    let _ = on_chunk(dt, &emit);
                                     finish = FinishReason::Stop;
                                     break;
                                 }
-                                if !on_chunk(dt, &p2) {
+                                if !on_chunk(dt, &emit) {
                                     finish = FinishReason::Cancelled;
                                     break;
                                 }
@@ -1028,10 +1049,15 @@ impl NativeEngine {
             }
         }
 
-        let tail = detok.flush();
-        if !tail.is_empty() {
-            full_text.push_str(&tail);
-            let _ = on_chunk(0, &tail);
+        // Text still held by the detokenizer (incomplete UTF-8) or the stop filter (a possible
+        // stop-sequence start) is released unless a stop sequence ended the generation.
+        if !stopf.stopped() {
+            let (mut tail, _) = stopf.push(&detok.flush());
+            tail.push_str(&stopf.flush());
+            if !tail.is_empty() {
+                full_text.push_str(&tail);
+                let _ = on_chunk(0, &tail);
+            }
         }
 
         // Only cache tokens whose forward pass actually populated the KV cache!
@@ -1059,7 +1085,7 @@ impl NativeEngine {
             mtp_accepted,
         };
 
-        Ok(GenResult { text: full_text, tokens: gen_tokens, finish_reason: finish, timings })
+        Ok(GenResult { text: full_text, tokens: gen_tokens, finish_reason: finish, stop_sequence: stopf.matched().map(str::to_string), timings })
     }
 
     /// Runs multimodal greedy decode: `prefix_tokens` -> `embds` (audio/vision) -> `suffix_tokens` -> greedy decode.
@@ -1196,15 +1222,16 @@ impl NativeEngine {
         for &t in &tokens {
             sampler.accept(t);
         }
-        let json_g = req.json_mode.then(JsonGrammar::new);
+        let in_think = self.prompt_in_think(&tokens);
+        let json_g = req.json_mode.then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>")));
         let think_gov = req.thinking.as_ref().and_then(|tc| {
             let open = self.tokenizer.token_id("<think>")?;
             let close = self.tokenizer.token_id("</think>")?;
-            Some(ThinkingGovernor::new(open, close, tc.max_tokens))
+            Some(ThinkingGovernor::new(open, close, tc.max_tokens).starting_in_thinking(in_think))
         });
         Ok(ActiveSlot {
             max_tokens: req.max_tokens,
-            stop: req.stop,
+            stopf: StopFilter::new(&req.stop),
             tokens,
             eval_len: prompt_len,
             pages,
@@ -1242,6 +1269,10 @@ impl NativeEngine {
             }
             if s.gen_tokens.len() >= s.max_tokens || s.tokens.len() >= self.max_ctx {
                 s.done = true;
+                let tail = s.drain_tail();
+                if !tail.is_empty() {
+                    let _ = on_token(i, 0, &tail);
+                }
                 continue;
             }
             let next_tok = if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
@@ -1255,6 +1286,10 @@ impl NativeEngine {
             if self.tokenizer.is_eog(next_tok) {
                 s.finish = FinishReason::Stop;
                 s.done = true;
+                let tail = s.drain_tail();
+                if !tail.is_empty() {
+                    let _ = on_token(i, 0, &tail);
+                }
                 continue;
             }
             s.sampler.accept(next_tok);
@@ -1263,27 +1298,30 @@ impl NativeEngine {
             }
             let bytes = self.tokenizer.token_bytes_ref(next_tok);
             if let Some(jg) = &mut s.json_g {
-                for &b in bytes {
-                    jg.feed_byte(b);
-                }
+                jg.observe(next_tok, bytes);
             }
             let piece = s.detok.push(bytes);
             s.gen_tokens.push(next_tok);
             s.tokens.push(next_tok);
-            s.full_text.push_str(&piece);
-            if s.stop.iter().any(|st| !st.is_empty() && s.full_text.ends_with(st)) {
+            let (emit, stopped) = s.stopf.push(&piece);
+            s.full_text.push_str(&emit);
+            if stopped {
                 s.finish = FinishReason::Stop;
                 s.done = true;
-                let _ = on_token(i, next_tok, &piece);
+                let _ = on_token(i, next_tok, &emit);
                 continue;
             }
-            if !on_token(i, next_tok, &piece) {
+            if !on_token(i, next_tok, &emit) {
                 s.finish = FinishReason::Cancelled;
                 s.done = true;
                 continue;
             }
             if s.gen_tokens.len() >= s.max_tokens || s.tokens.len() >= self.max_ctx {
                 s.done = true;
+                let tail = s.drain_tail();
+                if !tail.is_empty() {
+                    let _ = on_token(i, 0, &tail);
+                }
                 continue;
             }
             let pos = s.tokens.len() - 1;
@@ -1331,10 +1369,7 @@ impl NativeEngine {
 
     /// Finalizes an `ActiveSlot`, registering its evaluated pages in the Radix KV tree and releasing active refs.
     pub fn close_slot(&mut self, mut slot: ActiveSlot) -> GenResult {
-        let tail = slot.detok.flush();
-        if !tail.is_empty() {
-            slot.full_text.push_str(&tail);
-        }
+        slot.drain_tail();
         if slot.pager_epoch == self.pager_epoch {
             if !self.cfg.is_hybrid {
                 self.pager.insert_prefix(&slot.tokens[..slot.eval_len.min(slot.tokens.len())], &slot.pages);
@@ -1353,13 +1388,13 @@ impl NativeEngine {
             mtp_drafted: 0,
             mtp_accepted: 0,
         };
-        GenResult { text: slot.full_text, tokens: slot.gen_tokens, finish_reason: slot.finish, timings }
+        GenResult { stop_sequence: slot.stopf.matched().map(str::to_string), text: slot.full_text, tokens: slot.gen_tokens, finish_reason: slot.finish, timings }
     }
 }
 
 pub struct ActiveSlot {
     max_tokens: usize,
-    stop: Vec<String>,
+    stopf: StopFilter,
     tokens: Vec<u32>,
     eval_len: usize,
     pages: Vec<u32>,
@@ -1367,7 +1402,7 @@ pub struct ActiveSlot {
     logits: Vec<f32>,
     sampler: Sampler,
     detok: IncrementalDetokenizer,
-    json_g: Option<JsonGrammar>,
+    json_g: Option<JsonGate>,
     think_gov: Option<ThinkingGovernor>,
     gen_tokens: Vec<u32>,
     full_text: String,
@@ -1378,6 +1413,56 @@ pub struct ActiveSlot {
     prompt_ms: f64,
     t_dec: Instant,
     done: bool,
+}
+
+/// JSON-mode grammar that only starts after the reasoning block: when the prompt ends inside an
+/// open `<think>` (templates that open it for the model), the model must be free to think and
+/// to emit `</think>`; the JSON constraint applies to the answer after it.
+struct JsonGate {
+    g: JsonGrammar,
+    /// `</think>` id while the generation is still inside the reasoning block.
+    wait_close: Option<u32>,
+}
+
+impl JsonGate {
+    fn new(prompt_in_think: bool, think_close: Option<u32>) -> Self {
+        Self { g: JsonGrammar::new(), wait_close: think_close.filter(|_| prompt_in_think) }
+    }
+
+    fn mask_logits(&self, tok: &Tokenizer, logits: &mut [f32]) {
+        if self.wait_close.is_none() {
+            self.g.mask_logits(tok, logits);
+        }
+    }
+
+    fn observe(&mut self, id: u32, bytes: &[u8]) {
+        match self.wait_close {
+            Some(close) => {
+                if id == close {
+                    self.wait_close = None;
+                }
+            }
+            None => {
+                for &b in bytes {
+                    self.g.feed_byte(b);
+                }
+            }
+        }
+    }
+}
+
+impl ActiveSlot {
+    /// Releases text held by the detokenizer / stop filter at the end of generation (nothing
+    /// after a stop sequence), appends it to `full_text` and returns it for streaming.
+    fn drain_tail(&mut self) -> String {
+        if self.stopf.stopped() {
+            return String::new();
+        }
+        let (mut tail, _) = self.stopf.push(&self.detok.flush());
+        tail.push_str(&self.stopf.flush());
+        self.full_text.push_str(&tail);
+        tail
+    }
 }
 
 /// Free VRAM (bytes) left for the KV cache after loading `weight_bytes` of weights, from the

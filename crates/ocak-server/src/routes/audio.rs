@@ -37,7 +37,7 @@ pub(crate) async fn audio_transcriptions(
         .or_else(|| st.catalog.iter().find(|e| !e.is_mmproj && e.id.to_ascii_lowercase().contains("asr")))
         .cloned();
     let Some(entry) = entry else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "no ASR model found in the model catalog" }))).into_response();
+        return oai_error(StatusCode::NOT_FOUND, "no ASR model found in the model catalog");
     };
     // Native path: if a RIFF/WAVE payload is present (raw or inside multipart) and mmproj exists alongside the model, transcribe natively on Vulkan
     if let Some(riff_pos) = body.windows(12).position(|w| &w[0..4] == b"RIFF" && &w[8..12] == b"WAVE") {
@@ -90,8 +90,8 @@ pub(crate) async fn audio_transcriptions(
     match st.ensure_bridge(&entry).await {
         Ok(addr) => match ocak_federation::bridges::http_request(&addr, "POST", "/v1/audio/transcriptions", ct, &body).await {
             Ok((code, b)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), b).into_response(),
-            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+            Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

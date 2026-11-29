@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ocak_engine::{FinishReason, GenRequest, SamplerParams, ThinkingCfg};
+use ocak_engine::{FinishReason, GenRequest, ThinkingCfg};
 use ocak_tok::template::{render, ChatMessage};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,6 +28,10 @@ pub(crate) struct AnthropicReq {
     #[serde(default)]
     pub(crate) stream: bool,
     pub(crate) temperature: Option<f32>,
+    pub(crate) top_p: Option<f32>,
+    pub(crate) top_k: Option<usize>,
+    #[serde(default)]
+    pub(crate) stop_sequences: Vec<String>,
     #[serde(default)]
     pub(crate) tools: Vec<Value>,
     #[allow(dead_code)]
@@ -84,8 +88,8 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         prompt,
         parse_special: true,
         max_tokens: req.max_tokens,
-        sampler: SamplerParams { temperature: req.temperature.unwrap_or(0.7), ..Default::default() },
-        stop: Vec::new(),
+        sampler: preset_sampler(&st, &entry.id, req.temperature, req.top_p, req.top_k),
+        stop: req.stop_sequences.clone(),
         json_mode: false,
         thinking: think_budget.map(|m| ThinkingCfg { max_tokens: m }),
     };
@@ -167,6 +171,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 Ok(Ok(gr)) => {
                     let mut stop_reason = match gr.finish_reason {
                         FinishReason::Length => "max_tokens",
+                        _ if gr.stop_sequence.is_some() => "stop_sequence",
                         _ => "end_turn",
                     };
                     if has_tools {
@@ -246,7 +251,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                             let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
                         }
                     }
-                    let md = json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": { "input_tokens": gr.timings.prompt_n, "output_tokens": gr.timings.predicted_n } });
+                    let md = json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason, "stop_sequence": gr.stop_sequence }, "usage": { "input_tokens": gr.timings.prompt_n, "output_tokens": gr.timings.predicted_n } });
                     let _ = tx.send(Ok(Event::default().event("message_delta").data(md.to_string()))).await;
                     let _ = tx.send(Ok(Event::default().event("message_stop").data(json!({ "type": "message_stop" }).to_string()))).await;
                 }
@@ -277,6 +282,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         Ok(Ok(gr)) => {
             let default_stop = match gr.finish_reason {
                 FinishReason::Length => "max_tokens",
+                _ if gr.stop_sequence.is_some() => "stop_sequence",
                 _ => "end_turn",
             };
             let (r_opt, answer) = reasoning::split_reasoning(&gr.text, started_in_think);
@@ -310,6 +316,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 "model": model_id,
                 "content": content,
                 "stop_reason": stop_reason,
+                "stop_sequence": gr.stop_sequence,
                 "usage": { "input_tokens": gr.timings.prompt_n, "output_tokens": gr.timings.predicted_n }
             }))
             .into_response()
@@ -321,7 +328,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
 
 pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json(req): Json<AnthropicReq>) -> Response {
     let Some(entry) = st.find_model(&req.model).cloned() else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "model not found" }))).into_response();
+        return (StatusCode::NOT_FOUND, Json(json!({ "type": "error", "error": { "type": "not_found_error", "message": "model not found" } }))).into_response();
     };
     let chat_msgs = anthropic_to_chat(&req);
     let text: String = chat_msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");

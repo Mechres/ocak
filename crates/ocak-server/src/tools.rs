@@ -211,15 +211,19 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolC
         }
         if let Ok(v) = serde_json::from_str::<Value>(inner) {
             if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                // Arguments given as a JSON string must parse: running the tool with `{}` instead
+                // would silently drop what the model asked for, so a malformed call stays text.
                 let arguments = match v.get("arguments").or_else(|| v.get("input")) {
-                    Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
-                    Some(obj) => obj.clone(),
-                    None => json!({}),
+                    Some(Value::String(s)) => serde_json::from_str(s).ok(),
+                    Some(obj) => Some(obj.clone()),
+                    None => Some(json!({})),
                 };
-                let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
-                calls.push(ParsedToolCall { id, name: name.to_string(), arguments });
-                rest = &after[end + "</tool_call>".len()..];
-                continue;
+                if let Some(arguments) = arguments {
+                    let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
+                    calls.push(ParsedToolCall { id, name: name.to_string(), arguments });
+                    rest = &after[end + "</tool_call>".len()..];
+                    continue;
+                }
             }
         }
         clean.push_str(&rest[start..start + "<tool_call>".len() + end + "</tool_call>".len()]);
@@ -232,6 +236,17 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_string_arguments_stay_text() {
+        let t = r#"<tool_call>{"name": "f", "arguments": "{\"a\": 1"}</tool_call>"#;
+        let (clean, calls) = parse_tool_calls(t, "call_");
+        assert!(calls.is_empty());
+        assert_eq!(clean, t);
+        let ok = r#"<tool_call>{"name": "f", "arguments": "{\"a\": 1}"}</tool_call>"#;
+        let (_, calls) = parse_tool_calls(ok, "call_");
+        assert_eq!(calls[0].arguments, json!({"a": 1}));
+    }
 
     #[test]
     fn tool_call_roundtrip_and_parsing() {

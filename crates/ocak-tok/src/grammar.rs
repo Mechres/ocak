@@ -22,6 +22,13 @@ impl ThinkingGovernor {
         }
     }
 
+    /// For prompts that already end inside an open `<think>` block (templates that open it for
+    /// the model): the budget counts from the first generated token.
+    pub fn starting_in_thinking(mut self, in_thinking: bool) -> Self {
+        self.in_thinking = in_thinking;
+        self
+    }
+
     pub fn observe(&mut self, tok: u32) {
         if tok == self.think_open {
             self.in_thinking = true;
