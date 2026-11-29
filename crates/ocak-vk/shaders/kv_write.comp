@@ -11,19 +11,27 @@ layout(push_constant) uniform PC {
     uint pt_off;
     uint pos;
     uint kv_dim;
+    uint head_dim;
 } pc;
 
 // Q8 KV cache: one invocation per 32-value block. Reads the block once, then writes 8 data words
-// (4 signed int8 each) plus one f32 scale word. A K/V row of `kv_dim` values therefore occupies
-// (kv_dim/32)*9 words; each plane of a 16-token page holds 16 such rows.
+// (4 signed int8 each) plus one f32 scale word. Blocks never span heads: each head of `head_dim`
+// values occupies ceil(head_dim/32)*9 words (the tail block zero-padded), which is the layout every
+// attention reader indexes (row_words = n_kv_heads * head_words). Each plane of a 16-token page
+// holds 16 such rows.
 void main() {
     uint blk = gl_GlobalInvocationID.x;
-    uint nblk = (pc.kv_dim + 31u) >> 5;
+    uint bph = (pc.head_dim + 31u) >> 5;  // blocks per head
+    uint n_kv = pc.kv_dim / pc.head_dim;
+    uint nblk = n_kv * bph;
     if (blk >= nblk) return;
+    uint head = blk / bph;
+    uint e0 = (blk - head * bph) * 32u;   // first element of this block within the head
+    uint nvals = min(32u, pc.head_dim - e0);
     uint tok = gl_WorkGroupID.y;  // batched: token index
     uint pos = pc.pos + tok;
-    uint koff = pc.k_off + tok * pc.kv_dim + blk * 32u;
-    uint voff = pc.v_off + tok * pc.kv_dim + blk * 32u;
+    uint koff = pc.k_off + tok * pc.kv_dim + head * pc.head_dim + e0;
+    uint voff = pc.v_off + tok * pc.kv_dim + head * pc.head_dim + e0;
     uint page = pt[pc.pt_off + (pos >> 4)];
     uint slot = pos & 15u;
     uint row_words = nblk * 9u;
@@ -31,7 +39,7 @@ void main() {
     uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + blk * 9u;
 
     float ak = 0.0, av = 0.0;
-    for (uint j = 0u; j < 32u; j++) {
+    for (uint j = 0u; j < nvals; j++) {
         ak = max(ak, abs(k[koff + j]));
         av = max(av, abs(v[voff + j]));
     }
@@ -43,8 +51,10 @@ void main() {
         uvec4 qk = uvec4(0u), qv = uvec4(0u);
         for (uint j = 0u; j < 4u; j++) {
             uint i = w * 4u + j;
-            qk[j] = uint(int(clamp(round(k[koff + i] / dk), -127.0, 127.0))) & 0xFFu;
-            qv[j] = uint(int(clamp(round(v[voff + i] / dv), -127.0, 127.0))) & 0xFFu;
+            if (i < nvals) {
+                qk[j] = uint(int(clamp(round(k[koff + i] / dk), -127.0, 127.0))) & 0xFFu;
+                qv[j] = uint(int(clamp(round(v[voff + i] / dv), -127.0, 127.0))) & 0xFFu;
+            }
         }
         kv[ko + w] = qk.x | (qk.y << 8u) | (qk.z << 16u) | (qk.w << 24u);
         kv[vo + w] = qv.x | (qv.y << 8u) | (qv.z << 16u) | (qv.w << 24u);

@@ -93,6 +93,17 @@ pub(crate) fn attn_split_min_tokens() -> u32 {
 }
 /// Tokens per split-K chunk.
 pub(crate) const ATTN_SPLIT_CHUNK: u32 = 256;
+
+/// u32 words one KV head of `head_dim` values occupies in the packed Q8 KV layout: 32-value
+/// blocks of 8 int8 data words + 1 f32 scale, zero-padded so blocks never span two heads.
+pub const fn q8_head_words(head_dim: u32) -> u32 {
+    head_dim.div_ceil(32) * 9
+}
+
+/// u32 words per K (or V) row of `n_kv_heads` heads in the packed Q8 KV layout.
+pub const fn q8_kv_row_words(n_kv_heads: usize, head_dim: usize) -> usize {
+    n_kv_heads * head_dim.div_ceil(32) * 9
+}
 pub(crate) const MAX_DESC_SETS: u32 = 65536;
 
 

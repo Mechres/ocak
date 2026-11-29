@@ -323,7 +323,7 @@ impl MtpDrafter {
         let pt_buf = ctx.create_device_buffer((pt.len() * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()))?;
         ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt)).map_err(|e| EngineError::Backend(e.to_string()))?;
         // Vulkan MTP shares the Q8 kv_write / attention pipelines with VkExec.
-        let kv = mk(n_pages * 2 * 16 * (kv_dim.div_ceil(32) * 9))?;
+        let kv = mk(n_pages * 2 * 16 * ocak_vk::q8_kv_row_words(c.n_head_kv, c.head_dim))?;
         let head_hadamard = if let Some(h) = &c.hadamard {
             if h.needs_forward(&self.head_w.name) {
                 let signs = match h.signs.get(&(head_k as usize)) {
@@ -605,7 +605,7 @@ impl MtpDrafter {
             rec.barrier();
             rec.rope(&gp.q, 0, &gp.k, 0, nh as u32, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1);
             rec.barrier();
-            rec.kv_write(&gp.k, 0, &gp.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos as u32, kv_dim as u32);
+            rec.kv_write(&gp.k, 0, &gp.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos as u32, kv_dim as u32, c.head_dim as u32);
             rec.barrier();
             rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
             return Ok(());
@@ -710,7 +710,7 @@ impl MtpDrafter {
                 // K only (no query heads): the q binding is unused.
                 rec.rope_ext_batch(&wb.k, 0, &wb.k, 0, &wb.k, false, 0, nkv as u32, hd as u32, c.n_rot as u32, pos, c.rope_base, 1, nb);
                 rec.barrier();
-                rec.kv_write_batch(&wb.k, 0, &wb.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos, kv_dim as u32, nb);
+                rec.kv_write_batch(&wb.k, 0, &wb.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos, kv_dim as u32, c.head_dim as u32, nb);
                 rec.barrier();
                 rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
                 done += n;
@@ -843,7 +843,7 @@ impl MtpDrafter {
             rec.barrier();
             rec.rope(&gp.q, 0, &gp.k, 0, nh as u32, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1);
             rec.barrier();
-            rec.kv_write(&gp.k, 0, &gp.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos as u32, kv_dim as u32);
+            rec.kv_write(&gp.k, 0, &gp.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos as u32, kv_dim as u32, c.head_dim as u32);
             rec.barrier();
             rec.attention_swa(&gp.q, 0, &gp.kv, 0, &gp.pt_buf, 0, &gp.attn, 0, nh as u32, nkv as u32, hd as u32, pos as u32, 0);
             rec.barrier();
@@ -1033,7 +1033,7 @@ impl MtpDrafter {
             rec.barrier();
             rec.rope(&gp.q, 0, &gp.k, 0, nh as u32, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1);
             rec.barrier();
-            rec.kv_write(&gp.k, 0, &gp.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos as u32, kv_dim as u32);
+            rec.kv_write(&gp.k, 0, &gp.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos as u32, kv_dim as u32, c.head_dim as u32);
             rec.barrier();
             rec.attention_swa(&gp.q, 0, &gp.kv, 0, &gp.pt_buf, 0, &gp.attn, 0, nh as u32, nkv as u32, hd as u32, pos as u32, 0);
             rec.barrier();

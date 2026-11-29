@@ -159,10 +159,6 @@ fn upload_weight(
     Ok(WeightBuf { buf: Arc::new(buf), ty, k: ti.n_cols() as u32, m: ti.n_rows() as u32, hadamard, gdn_v_perm })
 }
 
-/// u32 words per KV row in the packed Q8 layout (8 int8 data words + 1 f32 scale per 32 values).
-fn kv_row_words(kv_dim: usize) -> usize {
-    kv_dim.div_ceil(32) * 9
-}
 
 fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, out: &mut [f32]) {
     let pairs = head_dim / 2;
@@ -175,8 +171,9 @@ fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, out: &mut
             for wi in 0..8 {
                 let packed = words[base + wi];
                 for j in 0..4 {
-                    let idx = h * head_dim + blk * 32 + wi * 4 + j;
-                    if idx < out.len() {
+                    let e = blk * 32 + wi * 4 + j;
+                    let idx = h * head_dim + e;
+                    if e < head_dim && idx < out.len() {
                         out[idx] = ((packed >> (8 * j)) as u8 as i8) as f32 * d;
                     }
                 }
@@ -195,7 +192,7 @@ fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, out: &mut [u
             let mut amax = 0f32;
             for j in 0..32 {
                 let i = h * head_dim + blk * 32 + j;
-                if i < vals.len() {
+                if blk * 32 + j < head_dim && i < vals.len() {
                     amax = amax.max(vals[i].abs());
                 }
             }
@@ -204,8 +201,9 @@ fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, out: &mut [u
             for wi in 0..8 {
                 let mut packed = 0u32;
                 for j in 0..4 {
-                    let i = h * head_dim + blk * 32 + wi * 4 + j;
-                    let q = if i < vals.len() { (vals[i] / d).round().clamp(-127.0, 127.0) as i8 } else { 0 };
+                    let e = blk * 32 + wi * 4 + j;
+                    let i = h * head_dim + e;
+                    let q = if e < head_dim && i < vals.len() { (vals[i] / d).round().clamp(-127.0, 127.0) as i8 } else { 0 };
                     packed |= ((q as u8) as u32) << (8 * j);
                 }
                 out[base + wi] = packed;
@@ -339,7 +337,7 @@ impl VkExec {
 
         // Q8 packed KV cache: 9 u32 per 32 values (8 x 4 int8 + 1 f32 scale), ~1.78x the context
         // of the previous packed-FP16 layout for the same VRAM budget.
-        let row_words = cfg.kv_dim().div_ceil(32) * 9;
+        let row_words = ocak_vk::q8_kv_row_words(cfg.kv_dim() / cfg.head_dim, cfg.head_dim);
         let layer_stride = (n_pages * 2 * 16 * row_words) as u64;
         // OCAK_KV_GTT=1 keeps the whole paged KV cache in host-visible GTT memory. Attention reads
         // it over PCIe, but context is then limited by system RAM instead of VRAM.
@@ -766,7 +764,7 @@ impl Executor for VkExec {
                 rec.barrier();
                 let kv_off = *kv_layer_idx as u64 * self.layer_stride;
                 for (b, s) in slots.iter().enumerate() {
-                    rec.kv_write(&self.k, (b * kv_dim) as u64, &self.v, (b * kv_dim) as u64, &self.kv, kv_off, &self.pt_buf, pt_offs[b], s.pos as u32, kv_dim as u32);
+                    rec.kv_write(&self.k, (b * kv_dim) as u64, &self.v, (b * kv_dim) as u64, &self.kv, kv_off, &self.pt_buf, pt_offs[b], s.pos as u32, kv_dim as u32, c.head_dim as u32);
                 }
                 rec.barrier();
                 for (b, s) in slots.iter().enumerate() {
@@ -846,7 +844,7 @@ impl Executor for VkExec {
     }
 
     fn export_kv_page(&self, layer: usize, page: u32, kv_dim: usize, out: &mut [f32]) -> Result<(), EngineError> {
-        let row_words = kv_row_words(kv_dim);
+        let row_words = ocak_vk::q8_kv_row_words(kv_dim / self.cfg.head_dim, self.cfg.head_dim);
         let words_per_page = 2 * 16 * row_words;
         let off_words = layer as u64 * self.layer_stride + page as u64 * words_per_page as u64;
         let mut words = vec![0u32; words_per_page];
@@ -867,7 +865,7 @@ impl Executor for VkExec {
     }
 
     fn import_kv_page(&mut self, layer: usize, page: u32, kv_dim: usize, data: &[f32]) -> Result<(), EngineError> {
-        let row_words = kv_row_words(kv_dim);
+        let row_words = ocak_vk::q8_kv_row_words(kv_dim / self.cfg.head_dim, self.cfg.head_dim);
         let words_per_page = 2 * 16 * row_words;
         let off_words = layer as u64 * self.layer_stride + page as u64 * words_per_page as u64;
         let mut words = vec![0u32; words_per_page];
@@ -978,7 +976,7 @@ impl VkExec {
                     rec.rope_ext(&self.q, 0, &self.k, 0, &self.rope_factors, *use_rope_factors, c.n_head as u32, *n_head_kv, c.head_dim as u32, c.n_rot as u32, pos as u32, *rope_base, c.rope_mode);
                     rec.barrier();
                     let kv_off = *kv_layer_idx as u64 * self.layer_stride;
-                    rec.kv_write(&self.k, 0, &self.v, 0, &self.kv, kv_off, &self.pt_buf, 0, pos as u32, *n_head_kv * c.head_dim as u32);
+                    rec.kv_write(&self.k, 0, &self.v, 0, &self.kv, kv_off, &self.pt_buf, 0, pos as u32, *n_head_kv * c.head_dim as u32, c.head_dim as u32);
                     rec.barrier();
                     rec.attention_swa(&self.q, 0, &self.kv, kv_off, &self.pt_buf, 0, &self.attn, 0, c.n_head as u32, *n_head_kv, c.head_dim as u32, pos as u32, *sliding_window);
                     rec.barrier();
@@ -1269,7 +1267,7 @@ impl VkExec {
                     rec.rope_ext_batch(&self.q, 0, &self.k, 0, &self.rope_factors, *use_rope_factors, c.n_head as u32, *n_head_kv, c.head_dim as u32, c.n_rot as u32, pos0 as u32, *rope_base, c.rope_mode, batch);
                     rec.barrier();
                     let kv_off = *kv_layer_idx as u64 * self.layer_stride;
-                    rec.kv_write_batch(&self.k, 0, &self.v, 0, &self.kv, kv_off, &self.pt_buf, 0, pos0 as u32, kv_dim as u32, batch);
+                    rec.kv_write_batch(&self.k, 0, &self.v, 0, &self.kv, kv_off, &self.pt_buf, 0, pos0 as u32, kv_dim as u32, c.head_dim as u32, batch);
                     rec.barrier();
                     if batch >= 16 {
                         rec.attention_prefill(&self.q, 0, &self.kv, kv_off, &self.pt_buf, 0, &self.attn, 0, c.n_head as u32, *n_head_kv, c.head_dim as u32, pos0 as u32, *sliding_window, batch);

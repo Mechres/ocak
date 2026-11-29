@@ -181,6 +181,9 @@ impl NativeEngine {
         let q8_kv = matches!(opts.backend, BackendKind::Vulkan) && generic;
         let hip_q8 = matches!(opts.backend, BackendKind::Hip)
             && generic
+            // HIP's batch Q8 KV writers pack blocks across the whole row, which matches the
+            // per-head readers only when heads are whole 32-value blocks; use FP16 otherwise.
+            && cfg.head_dim.is_multiple_of(32)
             && std::env::var("OCAK_HIP_Q8_KV").is_ok();
         let kv_q8 = q8_kv || hip_q8;
         let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
@@ -1395,7 +1398,8 @@ fn vram_free_bytes() -> Option<u64> {
 fn kv_page_bytes(cfg: &ModelConfig, q8: bool) -> u64 {
     let rows = 2u64 * PAGE_TOKENS as u64 * cfg.n_kv_layers as u64;
     if q8 {
-        let row_words = (cfg.kv_dim().div_ceil(32) * 9) as u64;
+        // Same layout as ocak_vk::q8_kv_row_words: 32-value blocks padded per head.
+        let row_words = ((cfg.kv_dim() / cfg.head_dim) * cfg.head_dim.div_ceil(32) * 9) as u64;
         rows * row_words * 4
     } else {
         rows * cfg.kv_dim() as u64 * 2

@@ -120,7 +120,9 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
     for i in 0..n { assert!((out_cpu[i] - out_gpu[i]).abs() < 1e-4); }
 
     // paged attention with non-identity page table [5, 2, 9] across 38 tokens (pos=37)
-    let (nh, nkv, hd, pos) = (32usize, 4usize, 64usize, 37usize);
+    // head_dim 80 checks the per-head padded Q8 layout (heads that are not whole 32-value blocks).
+    for &(nh, nkv, hd) in &[(32usize, 4usize, 64usize), (8, 2, 80)] {
+    let pos = 37usize;
     let kv_dim = nkv * hd;
     let n_pages = 12usize;
     let pt = vec![5u32, 2, 9];
@@ -137,7 +139,7 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
         c.upload(&bk, 0, bytemuck::cast_slice(&k)).unwrap();
         c.upload(&bv, 0, bytemuck::cast_slice(&v)).unwrap();
         let mut rec = c.begin();
-        rec.kv_write(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, t as u32, kv_dim as u32);
+        rec.kv_write(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, t as u32, kv_dim as u32, hd as u32);
         rec.finish_and_wait().unwrap();
     }
     let q: Vec<f32> = (0..nh * hd).map(|_| rng.f()).collect();
@@ -153,6 +155,7 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
     c.download(&bo, 0, bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
     for i in 0..a_cpu.len() {
         assert!((a_cpu[i] - a_gpu[i]).abs() < 2e-3, "attn[{i}]: cpu={} gpu={}", a_cpu[i], a_gpu[i]);
+    }
     }
 
     // embed Q4K check
