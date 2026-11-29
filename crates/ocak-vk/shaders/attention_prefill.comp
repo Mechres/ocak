@@ -106,30 +106,48 @@ void main() {
 
     // K/V tile staging with a register prefetch of the next tile (loads in flight during compute).
     #define LPT ((BK * HHD) / 256u)
-    // Word u of the tile: (key, dim pair) from idx = tid + 256 u.
-    #define V_KEY_DIM(u, kk, e, ok) { uint idx_ = tid + 256u * (u); kk = idx_ / hhd; e = idx_ % hhd; ok = idx_ < BK * hhd; }
-    #define KV_ADDR(t, w) (pc.layer_kv_off + ((pt[pc.pt_off + ((t) >> 4)] * 2u) * 16u + ((t) & 15u)) * row_words + kvh * head_words + (w))
     #define KV_Q8_WORD(p) (((p) / 16u) * 9u + (((p) & 15u) >> 1u))
     #define KV_Q8_SCALE(p) (((p) / 16u) * 9u + 8u)
+    // Per-thread staging slots are the same for every tile: the (key, packed dim) of word u and
+    // its Q8 word / scale offsets are computed once here (integer division by the runtime head
+    // size inside the tile loop cost ~28% of the kernel).
+    uint s_key[LPT];
+    uint s_word[LPT];
+    uint s_scale[LPT];
+    bool s_ok[LPT];
+    for (uint u = 0u; u < LPT; u++) {
+        uint idx_ = tid + 256u * u;
+        uint e_ = idx_ % hhd;
+        s_key[u] = idx_ / hhd;
+        s_ok[u] = idx_ < BK * hhd;
+        s_word[u] = kvh * head_words + KV_Q8_WORD(e_) ;
+        s_scale[u] = kvh * head_words + KV_Q8_SCALE(e_);
+        // Low or high pair of the unpacked word, folded into bit 31 of s_word.
+        s_word[u] |= (e_ & 1u) << 31;
+    }
+    #define KV_ROW(t) (pc.layer_kv_off + ((pt[pc.pt_off + ((t) >> 4)] * 2u) * 16u + ((t) & 15u)) * row_words)
     #define LOAD_KV(T0, u) { \
-        uint idx_k = tid + 256u * (u); uint kk_k = idx_k / hhd; uint t_k = (T0) + kk_k; uint e_k = idx_k % hhd; \
-        bool ok_k = idx_k < BK * hhd && t_k <= max_qpos; \
-        vec4 qk = ok_k ? unpackSnorm4x8(kv[KV_ADDR(t_k, KV_Q8_WORD(e_k))]) * 127.0 : vec4(0.0); \
-        float dk = ok_k ? uintBitsToFloat(kv[KV_ADDR(t_k, KV_Q8_SCALE(e_k))]) : 0.0; \
-        pk[u] = packHalf2x16(((e_k & 1u) == 0u) ? qk.xy * dk : qk.zw * dk); \
-        uint kk_v, e_v; bool ok_v; V_KEY_DIM(u, kk_v, e_v, ok_v); uint t_v = (T0) + kk_v; \
-        ok_v = ok_v && t_v <= max_qpos; \
-        vec4 qv = ok_v ? unpackSnorm4x8(kv[KV_ADDR(t_v, KV_Q8_WORD(e_v)) + 16u * row_words]) * 127.0 : vec4(0.0); \
-        float dv = ok_v ? uintBitsToFloat(kv[KV_ADDR(t_v, KV_Q8_SCALE(e_v)) + 16u * row_words]) : 0.0; \
-        pv[u] = packHalf2x16(((e_v & 1u) == 0u) ? qv.xy * dv : qv.zw * dv); }
+        uint t_ = (T0) + s_key[u]; \
+        bool ok_ = s_ok[u] && t_ <= max_qpos; \
+        uint base_ = ok_ ? KV_ROW(t_) : 0u; \
+        uint w_ = s_word[u] & 0x7FFFFFFFu; \
+        bool hi_ = (s_word[u] >> 31) != 0u; \
+        vec4 qk = ok_ ? unpackSnorm4x8(kv[base_ + w_]) * 127.0 : vec4(0.0); \
+        float dk = ok_ ? uintBitsToFloat(kv[base_ + s_scale[u]]) : 0.0; \
+        pk[u] = packHalf2x16(hi_ ? qk.zw * dk : qk.xy * dk); \
+        vec4 qv = ok_ ? unpackSnorm4x8(kv[base_ + w_ + 16u * row_words]) * 127.0 : vec4(0.0); \
+        float dv = ok_ ? uintBitsToFloat(kv[base_ + s_scale[u] + 16u * row_words]) : 0.0; \
+        pv[u] = packHalf2x16(hi_ ? qv.zw * dv : qv.xy * dv); }
     uint pk[LPT];
     uint pv[LPT];
     for (uint u = 0u; u < LPT; u++) LOAD_KV(t_lo, u);
     for (uint t0 = t_lo; t0 <= max_qpos; t0 += BK) {
         for (uint u = 0u; u < LPT; u++) {
-            uint idx = tid + 256u * u;
-            if (idx < BK * hhd) ks[(idx / hhd) * HS + idx % hhd] = pk[u];
-            if (idx < BK * hhd) vs[(idx / hhd) * HS + idx % hhd] = pv[u];
+            if (s_ok[u]) {
+                uint si = s_key[u] * HS + (tid + 256u * u - s_key[u] * hhd);
+                ks[si] = pk[u];
+                vs[si] = pv[u];
+            }
         }
         barrier();
         uint t1 = t0 + BK;

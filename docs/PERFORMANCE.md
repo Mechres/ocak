@@ -211,8 +211,14 @@ Q6_K down 1163 vs 1160 us (equal), k/v (m = 256) 61 vs 60 us (equal since 512-to
 prefill attention 382 vs 309 us per layer. End to end 2705 vs 3368 tok/s. Timing-only
 experiment: dropping Q4_K's min fix-up (wrong results) takes gate/up 872 -> 814 us, so the min
 term costs ~6% and the rest of the Q4_K gap (~9%) is tile / occupancy, where TM = 8 and
-double-buffered tiles were already slower (see above). Next candidates: Q4_K min term as a
-separate K/32-deep matmul (removes 32 FMAs per block per thread), and the prefill attention.
+double-buffered tiles were already slower (see above). A separate min-term pass does not pay
+(subtracting it re-reads / re-writes the whole output, ~65 us vs ~58 us saved).
+Prefill attention (timing-only experiments): without the per-tile K/V loads the kernel takes 273
+instead of 381 us; dropping the Q8 scale loads alone changes nothing (cached). Hoisting the
+per-thread staging indices (division by the runtime head size) out of the tile loop gave 381 ->
+366 us (hd 256: 1073 -> 990 us); the rest is load latency the next-tile prefetch does not hide at
+~42 KB LDS per workgroup (low occupancy). Next idea there: smaller LDS footprint (f16 P, Q in
+registers for fewer rows) so two workgroups fit per CU.
 
 ## Open ideas (not tried yet)
 
