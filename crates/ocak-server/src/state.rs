@@ -126,6 +126,16 @@ impl AppState {
                     g.idle_candidates(Instant::now())
                 };
                 for id in idle {
+                    // `last_used` is refreshed when a request is admitted and when a generation
+                    // ends, so a reply running longer than the idle timeout looks idle. The
+                    // batcher holds the engine lock for the whole generation: a busy engine is
+                    // not idle, so restart its timer instead of unloading it right after the
+                    // reply (which cost the next turn a full reload and the prefix cache).
+                    let loaded = st.active_meta.read().unwrap().as_ref().map(|m| m.0.clone());
+                    if loaded.as_deref() == Some(id.as_str()) && st.native.try_lock().is_err() {
+                        st.governor.lock().await.touch(&id, Instant::now());
+                        continue;
+                    }
                     tracing::info!(model = %id, "idle timeout reached -> WarmSleep (releasing GPU)");
                     st.sleep_model(&id).await;
                 }
