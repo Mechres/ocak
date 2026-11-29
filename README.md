@@ -50,7 +50,7 @@ flowchart TD
 
 ## Verified Benchmarks (Ryzen 5 5600 + RX 6700 XT, Mesa RADV Vulkan 1.4)
 
-Throughput from the GPU CI baseline ([`ci/bench-baseline.md`](ci/bench-baseline.md): `ocak bench --prompt-tokens 512 --decode-tokens 64`, re-measured on every push to `master`); parity cross-checked with `ocak parity-test` against the CPU path and `libllama.so`:
+Throughput from the benchmark baseline ([`ci/bench-baseline.md`](ci/bench-baseline.md): `ocak bench --prompt-tokens 512 --decode-tokens 64`, checked locally with `ci/gpu_check.sh --bench`); parity cross-checked with `ocak parity-test` against the CPU path and `libllama.so`:
 
 | Model | Architecture | Size | Vulkan vs `libllama.so` `cos_sim` | Prefill (512 tok) | Decode |
 | :--- | :--- | :---: | :---: | :---: | :---: |
@@ -68,7 +68,7 @@ Throughput from the GPU CI baseline ([`ci/bench-baseline.md`](ci/bench-baseline.
 
 Decode in the CI table is measured right after a 512-token prompt; short-prompt greedy decode is higher (e.g. Xing ~47 tok/s, Inkling ~25 tok/s), and MTP models gain further with `OCAK_MTP_DRAFTS`. `docs/PERFORMANCE.md` logs how each number was reached and what was tried and rejected.
 
-HIP backend (`--backend hip`), from [`ci/bench-baseline-hip.md`](ci/bench-baseline-hip.md) (same settings, also checked on every push, together with a HIP long-context `count-test`):
+HIP backend (`--backend hip`), from [`ci/bench-baseline-hip.md`](ci/bench-baseline-hip.md) (same settings, checked by `ci/gpu_check.sh` together with a HIP long-context `count-test`):
 
 | Model | Prefill (512 tok) | Decode |
 | :--- | :---: | :---: |
@@ -181,7 +181,7 @@ Add `--backend hip` to use the HIP backend (also accepted by `ocakd`, `ocak benc
 - [x] **M4 / M4b**: Native `LFM2`, `LFM3`, `Qwen3.5`/`Qwen3.8` Gated DeltaNet & Gated Attention, `Q2_K`/`Q3_K` & all `IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`/`IQ4_NL`/`IQ4_XS` shaders.
 - [x] **M5 / M5b**: Native hybrid GPU+CPU MoE for `Xing4.0-29B-A4B` (fused GPU MoE + parallel MLA) and `Inkling-2-Mini` (`inkling2_loop` 3× looped MoE + `NVFP4` & `BF16` shaders).
 - [x] **M6**: Native `Qwen3.5`/`RVN` NextN MTP draft head (`MtpDrafter` with prompt KV warmup + GPU argmax), native `Qwen3-ASR-1.7B` audio frontend (`qwen3a` + `qwen3vl` on Vulkan), `ocak bench`, `O(n log n)` BPE/SPM tokenizer, and GitHub Actions CI.
-- [x] **M7**: Optional HIP backend (`ocak-hip`): hiprtc JIT kernels, HIP Graph decode, dense + hybrid models, all K-quant/IQ formats, GPU MTP verify, and HIP coverage in the GPU CI.
+- [x] **M7**: Optional HIP backend (`ocak-hip`): hiprtc JIT kernels, HIP Graph decode, dense + hybrid models, all K-quant/IQ formats, GPU MTP verify, and HIP coverage in the GPU checks (`ci/gpu_check.sh`).
 - [ ] **Future**: Native vision (`Qwen3-VL` `mmproj` image input).
 
 Performance work log (methodology, what helped, and what was tried and rejected): [docs/PERFORMANCE.md](docs/PERFORMANCE.md).

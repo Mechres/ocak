@@ -13,9 +13,9 @@ experiments are not repeated. Keep it up to date when you try something new: add
 - **End-to-end:** `ocak bench --prompt-tokens 512 --decode-tokens 64` (prefill / decode tok/s per
   model), or `ocak run --model M --prompt P --max-tokens 128 --temp 0` (prints prompt / decode
   tok/s). Run twice: the GPU's clock / thermal state moves results by ~5-10% between runs.
-- **Never benchmark while the GPU CI job is running** (`gh run list --workflow gpu.yml`): the
-  self-hosted runner shares the GPU and both measurements become garbage. After pushing, wait for
-  the run (`gh run watch`) before measuring again.
+- **Never benchmark while anything else uses the GPU** (games, video, another `ocak` / llama.cpp
+  run): both measurements become garbage. The GPU checks are local now (`ci/gpu_check.sh`,
+  `--bench` adds the baseline comparison; the self-hosted GPU CI was dropped on 2026-11-30).
 - **Per-shape GPU time:** `OCAK_GPU_PROFILE=grid` keys the table by pipeline *and* workgroup
   grid, which separates the matmul shapes (q/k/v/o/gate/up/down) behind one pipeline name.
   Compare with llama.cpp's per-op table: `GGML_VK_PERF_LOGGER=1 llama-bench -p 512 -n 0 -r 1`
@@ -265,7 +265,7 @@ per-thread staging indices (division by the runtime head size) out of the tile l
 ### Post-Audit Results (Phases 1–4)
 
 - **Phase 1 (Safety & correctness)**: bounded `moe_group_u32` writes & validated `cap`/buffer sizes; fixed dropped tails on fused Q8 kernels (`swiglu_q8`, `shortconv_step_q8`, `mul_sigmoid_q8`, `mul_head_sigmoid_q8`, `rms_norm_q8`, `add_rms_norm_q8`, `post_rms_add_rms_norm_q8`); added wrapper geometry validation (`head_dim`, `conv`, `n_rel`, `group_size`, `k % block_elems`, `beta`); RAII graph ownership + process-wide `CAPTURE_LOCK` (removed test-only `GPU_TEST_LOCK`); JIT cache v2 with magic/len/SHA-256 validation and atomic unique temp files; strict device query error propagation & `gfx_arch` validation; bit-level NaN policy for `argmax` and `moe_topk_f32`.
-- **Phase 2 (HIP MTP losslessness — now blocking in `.github/workflows/gpu.yml`)**:
+- **Phase 2 (HIP MTP losslessness — checked by `ci/gpu_check.sh`; was blocking in the former GPU CI)**:
   - Root causes: (1) decode used 8-way split-K attention (`attention_split_f16_meta`) while MTP verify used single-pass tiled `attention_prefill_f16`; (2) unconditional `-ffast-math` in `rtc.rs` caused different FP contraction/reciprocal sequences between fused decode kernels and unfused verify kernels; (3) `-ffp-contract=fast` contracted `x0 * c - x1 * s` differently in LDS-hoisted vs fused RoPE until made explicit with `__fmaf_rn`.
   - `hip_decode_matches_verify_bitwise`: **0 diffs** across `n=2..4` on both `Qwen3.5-4B-Q4_K_M` and `RVN-IQ2_S-mtp`.
   - `ci/mtp_lossless.sh hip`: **3/3 prompts pass** (`prompt 0: 46/103`, `prompt 1: 104/108`, `prompt 2: 89/134`).
