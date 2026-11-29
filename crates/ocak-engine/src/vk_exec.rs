@@ -280,8 +280,18 @@ impl VkExec {
         let head_gate_buf = mk(PREFILL_BATCH * cfg.n_head)?;
         let output = if cfg.tied_output { None } else { Some(upload_weight(&ctx, &g, req_tensor(&g, "output.weight")?, hdmd)?) };
 
-        // FP16 packed KV cache: 2 f16s per u32 (half the VRAM & attention bandwidth!)
-        let layer_stride = (n_pages * 2 * 16 * (cfg.kv_dim() / 2)) as u64;
+        // Q8 packed KV cache: 9 u32 per 32 values (8 x 4 int8 + 1 f32 scale), ~1.78x the context
+        // of the previous packed-FP16 layout for the same VRAM budget.
+        let row_words = ((cfg.kv_dim() + 31) / 32) * 9;
+        let layer_stride = (n_pages * 2 * 16 * row_words) as u64;
+        // OCAK_KV_GTT=1 keeps the whole paged KV cache in host-visible GTT memory. Attention reads
+        // it over PCIe, but context is then limited by system RAM instead of VRAM.
+        let kv_bytes = layer_stride * cfg.n_kv_layers as u64 * 4;
+        let kv = if std::env::var("OCAK_KV_GTT").is_ok() {
+            ctx.create_gtt_buffer(kv_bytes).map_err(|e| EngineError::Backend(e.to_string()))?
+        } else {
+            mk(layer_stride as usize * cfg.n_kv_layers)?
+        };
         let qd = cfg.n_head * cfg.head_dim;
         let max_hdmd_k = cfg.n_embd.max(cfg.n_ff).max(qd).max(max_v_dim);
         let hdmd_buf = if hdmd.is_some() { mk(PREFILL_BATCH * max_hdmd_k)? } else { mk(4)? };
@@ -291,7 +301,7 @@ impl VkExec {
         let prefill_chunk = if all_tiled { PREFILL_BATCH } else { SLOW_PREFILL_CHUNK };
         Ok(Self {
             prefill_chunk,
-            kv: mk(layer_stride as usize * cfg.n_kv_layers)?,
+            kv,
             layer_stride,
             pt_buf: mk((n_pages * 4).max(64))?,
             pt_last: Vec::new(),

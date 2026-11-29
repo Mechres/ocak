@@ -34,6 +34,21 @@ impl Default for EngineOptions {
     }
 }
 
+/// Keep a short head (system prompt / BOS) plus the most recent tokens when a prompt does not fit.
+/// One token is always reserved so decoding has room for at least one output token.
+fn fit_prompt_tokens(tokens: &[u32], max_ctx: usize) -> (Vec<u32>, usize) {
+    let limit = max_ctx.saturating_sub(1).max(1);
+    if tokens.len() <= limit {
+        return (tokens.to_vec(), 0);
+    }
+    let head = (limit / 4).clamp(1, 512);
+    let tail = limit - head;
+    let mut kept = Vec::with_capacity(limit);
+    kept.extend_from_slice(&tokens[..head]);
+    kept.extend_from_slice(&tokens[tokens.len() - tail..]);
+    (kept, tokens.len() - limit)
+}
+
 #[derive(Debug, Clone)]
 pub struct ThinkingCfg {
     pub max_tokens: usize,
@@ -97,12 +112,52 @@ impl NativeEngine {
         let cfg = ModelConfig::from_gguf(&g)?;
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
         let mut max_ctx = opts.max_ctx.min(cfg.n_ctx_train.max(2048));
-        let page_bytes = (cfg.n_kv_layers * 2 * PAGE_TOKENS * cfg.kv_dim() * 2) as u64;
+        let n_cpu_moe = if cfg.arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) { 8 } else { 12 };
+        let weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
+        // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
+        let q8_kv = matches!(opts.backend, BackendKind::Vulkan)
+            && cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop";
+        let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
+        let mut budget_offset = 0u64;
+        let clamp = matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip);
+        let mut host_budget = false;
+        let page_bytes = if cfg.arch == "xing4_0" {
+            let x = crate::xing_exec::XingConfig::from_gguf(&g)?;
+            let hd = x.kv_rank + x.n_rot;
+            if matches!(opts.backend, BackendKind::Hip) {
+                PAGE_TOKENS as u64 * x.n_layer as u64 * hd as u64 * 2
+            } else {
+                // Vulkan Xing keeps its KV in host f32 when experts are offloaded, so budget
+                // against available system RAM instead of VRAM.
+                host_budget = true;
+                PAGE_TOKENS as u64 * x.n_layer as u64 * hd as u64 * 4
+            }
+        } else if cfg.arch == "inkling2_loop" {
+            let (growth, swa) = inkling_kv_plan(&g, max_ctx);
+            budget_offset = swa;
+            growth
+        } else {
+            kv_page_bytes(&cfg, q8_kv)
+        };
         let mut n_pages = opts.kv_pages.max(max_ctx.div_ceil(PAGE_TOKENS) + 16);
-        // Size the paged KV cache to the VRAM that is actually free (dense / hybrid VkExec models;
-        // Xing and Inkling manage their own placement). Shrinks the context rather than overcommit.
-        if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) && cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop" && page_bytes > 0 {
-            if let Some(budget) = vram_kv_budget(g.file_len()) {
+        // Shrink the context rather than overcommitting VRAM.
+        if kv_gtt && page_bytes > 0 {
+            if let Some(ram) = host_kv_budget() {
+                let pages = (ram / page_bytes) as usize;
+                let need = max_ctx.div_ceil(PAGE_TOKENS) + 16;
+                if pages < need {
+                    let new_ctx = ((pages.saturating_sub(16) * PAGE_TOKENS) / 256 * 256).max(2048).min(max_ctx);
+                    if new_ctx < max_ctx {
+                        eprintln!("ocak: requested max_ctx {max_ctx} does not fit in host RAM; using {new_ctx}");
+                        max_ctx = new_ctx;
+                    }
+                }
+                n_pages = n_pages.min(pages);
+            }
+        } else if clamp && page_bytes > 0 {
+            let budget = if host_budget { host_kv_budget() } else { vram_kv_budget(weight_bytes) };
+            if let Some(budget) = budget {
+                let budget = budget.saturating_sub(budget_offset);
                 let fit_pages = (budget / page_bytes) as usize;
                 let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
                 if fit_pages < min_pages {
@@ -120,7 +175,6 @@ impl NativeEngine {
         let kv_bytes = n_pages as u64 * page_bytes;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
         let exec: Box<dyn Executor> = if cfg.arch == "xing4_0" {
-            let n_cpu_moe = if g.file_len() > 11 * (1u64 << 30) { 12 } else { 8 };
             match opts.backend {
                 #[cfg(feature = "hip")]
                 BackendKind::Hip => Box::new(crate::xing_hip::XingHipExec::new(Arc::clone(&g), max_ctx, n_cpu_moe)?),
@@ -132,11 +186,11 @@ impl NativeEngine {
             // 24 physical MoE layers (~14.8 GB NVFP4): keep 12 on RX 6700 XT VRAM (~7.4 GB) + 12 GTT/CPU
             match opts.backend {
                 #[cfg(feature = "hip")]
-                BackendKind::Hip => Box::new(crate::inkling_hip::InklingHipExec::new(Arc::clone(&g), max_ctx, 12)?),
+                BackendKind::Hip => Box::new(crate::inkling_hip::InklingHipExec::new(Arc::clone(&g), max_ctx, n_cpu_moe)?),
                 #[cfg(not(feature = "hip"))]
                 BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
                 #[cfg(feature = "vulkan")]
-                _ => Box::new(crate::inkling_exec::InklingExec::new(Arc::clone(&g), opts.backend == BackendKind::Vulkan, max_ctx, 12)?),
+                _ => Box::new(crate::inkling_exec::InklingExec::new(Arc::clone(&g), opts.backend == BackendKind::Vulkan, max_ctx, n_cpu_moe)?),
                 #[cfg(not(feature = "vulkan"))]
                 _ => return Err(EngineError::Backend("inkling2_loop needs the vulkan or hip feature".into())),
             }
@@ -308,8 +362,9 @@ impl NativeEngine {
         if tokens.is_empty() {
             if let Some(b) = self.tokenizer.bos() { tokens.push(b); } else { tokens.push(0); }
         }
-        if tokens.len() >= self.max_ctx {
-            return Err(EngineError::Context(format!("prompt {} >= max_ctx {}", tokens.len(), self.max_ctx)));
+        let (mut tokens, dropped) = fit_prompt_tokens(&tokens, self.max_ctx);
+        if dropped > 0 {
+            eprintln!("ocak: prompt trimmed from {} to {} tokens (max_ctx {})", dropped + tokens.len(), tokens.len(), self.max_ctx);
         }
 
         // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it
@@ -884,8 +939,9 @@ impl NativeEngine {
         if tokens.is_empty() {
             if let Some(b) = self.tokenizer.bos() { tokens.push(b); } else { tokens.push(0); }
         }
-        if tokens.len() >= self.max_ctx {
-            return Err(EngineError::Context(format!("prompt {} >= max_ctx {}", tokens.len(), self.max_ctx)));
+        let (tokens, dropped) = fit_prompt_tokens(&tokens, self.max_ctx);
+        if dropped > 0 {
+            eprintln!("ocak: slot prompt trimmed from {} to {} tokens (max_ctx {})", dropped + tokens.len(), tokens.len(), self.max_ctx);
         }
         let (cache_n, mut pages) = if self.cfg.is_hybrid {
             self.exec.reset_recurrent()?;
@@ -1136,6 +1192,100 @@ fn vram_free_bytes() -> Option<u64> {
     (tel.vram_total_bytes > 0).then(|| tel.vram_total_bytes.saturating_sub(tel.vram_used_bytes))
 }
 
+/// Bytes per 16-token KV page across all KV layers.
+/// `q8` is the packed layout used by Vulkan VkExec (9 u32 words per 32 values).
+fn kv_page_bytes(cfg: &ModelConfig, q8: bool) -> u64 {
+    let rows = 2u64 * PAGE_TOKENS as u64 * cfg.n_kv_layers as u64;
+    if q8 {
+        let row_words = (((cfg.kv_dim() + 31) / 32) * 9) as u64;
+        rows * row_words * 4
+    } else {
+        rows * cfg.kv_dim() as u64 * 2
+    }
+}
+
+/// Expert tensors placed in GTT/host memory do not consume VRAM, so subtract them from the
+/// GGUF file size before budgeting KV cache space.
+fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
+    let mut sum = 0u64;
+    if arch == "xing4_0" {
+        let mut layers = Vec::new();
+        for i in 0..512 {
+            if g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some() {
+                layers.push(i);
+            }
+        }
+        for i in layers.into_iter().rev().take(n_cpu) {
+            for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                if let Some(t) = g.tensor(&format!("blk.{i}.{name}")) {
+                    sum += t.n_bytes;
+                }
+            }
+        }
+    } else if arch == "inkling2_loop" {
+        let n_phys = g.arch_u64("block_count").unwrap_or(0) as usize;
+        let start = g.arch_u64("loop.start").unwrap_or(0) as usize;
+        let end = g.arch_u64("loop.end").unwrap_or(0) as usize;
+        let mut order: Vec<usize> = (start..end.max(start)).collect();
+        order.extend(0..start);
+        order.extend(end..n_phys);
+        for i in order.into_iter().rev().take(n_cpu) {
+            for name in ["ffn_gate_up_exps.weight", "ffn_down_exps.weight"] {
+                if let Some(t) = g.tensor(&format!("blk.{i}.{name}")) {
+                    sum += t.n_bytes;
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// Inkling's VRAM KV cache grows only with full-attention slots; SWA slots are capped rings.
+/// Returns (bytes per 16 tokens of growth, one-off bytes for the SWA rings).
+fn inkling_kv_plan(g: &GgufFile, max_ctx: usize) -> (u64, u64) {
+    let n_phys = g.arch_u64("block_count").unwrap_or(0) as usize;
+    let start = g.arch_u64("loop.start").unwrap_or(0) as usize;
+    let end = g.arch_u64("loop.end").unwrap_or(0) as usize;
+    let passes = g.arch_u64("loop.count").unwrap_or(1) as usize;
+    let span = end.saturating_sub(start).max(1);
+    let n_slot = n_phys + passes.saturating_sub(1) * span;
+    let hd = g.arch_u64("attention.key_length").unwrap_or(128) as usize;
+    let n_kv = g
+        .ints("inkling2_loop.attention.head_count_kv")
+        .and_then(|a| a.first().copied())
+        .unwrap_or(g.arch_u64("attention.head_count_kv").unwrap_or(1) as i64)
+        .max(1) as usize;
+    let kv_dim = n_kv * hd;
+    let n_swa = g.arch_u64("attention.sliding_window").unwrap_or(0) as usize;
+    let pat = g.ints("inkling2_loop.attention.sliding_window_pattern");
+    let pb_worst = 2048usize;
+    let mut full = 0u64;
+    let mut swa = 0u64;
+    for il in 0..n_slot {
+        let ip = if il < n_phys { il } else { start + (il - n_phys) % span };
+        let is_swa = pat.as_ref().and_then(|a| a.get(ip)).map(|&v| v != 0).unwrap_or(false);
+        if is_swa {
+            swa += (max_ctx.min(n_swa + 16 + pb_worst) * kv_dim * 4) as u64;
+        } else {
+            full += 1;
+        }
+    }
+    (full.max(1) * PAGE_TOKENS as u64 * kv_dim as u64 * 4, swa as u64)
+}
+
+/// Available host RAM for f32/GTT KV caches (6 GiB margin for weights and runtime).
+fn host_kv_budget() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = info
+        .lines()
+        .find(|l| l.starts_with("MemAvailable:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    Some((kb * 1024).saturating_sub(6 * 1024 * 1024 * 1024))
+}
+
 fn vram_kv_budget(weight_bytes: u64) -> Option<u64> {
     const MARGIN: u64 = 768 * 1024 * 1024;
     let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
@@ -1144,4 +1294,25 @@ fn vram_kv_budget(weight_bytes: u64) -> Option<u64> {
     }
     let free = tel.vram_total_bytes.saturating_sub(tel.vram_used_bytes);
     Some(free.saturating_sub(weight_bytes).saturating_sub(MARGIN))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_prompt_tokens;
+
+    #[test]
+    fn fit_prompt_keeps_head_and_tail() {
+        let toks: Vec<u32> = (0..100).collect();
+        let (kept, dropped) = fit_prompt_tokens(&toks, 21);
+        assert_eq!(dropped, 80);
+        assert_eq!(kept.len(), 20);
+        assert_eq!(&kept[..5], &[0, 1, 2, 3, 4]);
+        assert_eq!(&kept[5..], (85..100).collect::<Vec<_>>().as_slice());
+    }
+
+    #[test]
+    fn fit_prompt_leaves_short_prompts_alone() {
+        let toks: Vec<u32> = (0..10).collect();
+        assert_eq!(fit_prompt_tokens(&toks, 2048), (toks, 0));
+    }
 }

@@ -221,7 +221,8 @@ impl<'a> Recorder<'a> {
     /// Write K/V rows for tokens pos..pos+batch (rows of kv_dim floats) into the paged cache.
     pub fn kv_write_batch(&mut self, k: &Buffer, k_off: u64, v: &Buffer, v_off: u64, kv: &Buffer, layer_kv_off: u64, page_table: &Buffer, pt_off: u64, pos: u32, kv_dim: u32, batch: u32) {
         let pc = [off_u32(k_off), off_u32(v_off), off_u32(layer_kv_off), off_u32(pt_off), pos, kv_dim];
-        self.dispatch_raw(&self.ctx.pipelines.kv_write, &[k.buf, v.buf, kv.buf, page_table.buf], bytemuck::cast_slice(&pc), (kv_dim / 2).div_ceil(256), batch, 1);
+        // Q8 layout: 9 words per 32 values (8 int8 data words + 1 f32 scale).
+        self.dispatch_raw(&self.ctx.pipelines.kv_write, &[k.buf, v.buf, kv.buf, page_table.buf], bytemuck::cast_slice(&pc), (((kv_dim + 31) / 32) * 9).div_ceil(256), batch, 1);
     }
 
     pub fn attention(&mut self, q: &Buffer, q_off: u64, kv: &Buffer, layer_kv_off: u64, page_table: &Buffer, pt_off: u64, out: &Buffer, out_off: u64, n_heads: u32, n_kv_heads: u32, head_dim: u32, pos: u32) {

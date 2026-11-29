@@ -12,18 +12,47 @@ layout(push_constant) uniform PC {
     uint pos;
     uint kv_dim;
 } pc;
+
+// Q8 KV cache: 4 x int8 per u32, one f32 scale per block of 32 values (16 packed pairs).
+// A K or V row of `pairs = kv_dim/2` pairs occupies (pairs/16)*9 words:
+//   [8 data words][1 scale word] repeated per block.
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    uint half_dim = pc.kv_dim >> 1;
-    if (i >= half_dim) return;
+    uint pairs = pc.kv_dim >> 1;
+    uint row_words = ((pairs + 15u) / 16u) * 9u;
+    if (i >= row_words) return;
+    uint blk = i / 9u;
+    uint wi = i % 9u;
     uint tok = gl_WorkGroupID.y;  // batched: token index
     uint pos = pc.pos + tok;
     uint koff = pc.k_off + tok * pc.kv_dim;
     uint voff = pc.v_off + tok * pc.kv_dim;
     uint page = pt[pc.pt_off + (pos >> 4)];
     uint slot = pos & 15u;
-    uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * half_dim + i;
-    uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * half_dim + i;
-    kv[ko] = packHalf2x16(vec2(k[koff + 2u * i], k[koff + 2u * i + 1u]));
-    kv[vo] = packHalf2x16(vec2(v[voff + 2u * i], v[voff + 2u * i + 1u]));
+    uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + i;
+    uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + i;
+
+    if (wi == 8u) {
+        uint base = blk * 32u;
+        float ak = 0.0, av = 0.0;
+        for (uint j = 0u; j < 32u; j++) {
+            ak = max(ak, abs(k[koff + base + j]));
+            av = max(av, abs(v[voff + base + j]));
+        }
+        kv[ko] = floatBitsToUint(max(ak / 127.0, 1e-20));
+        kv[vo] = floatBitsToUint(max(av / 127.0, 1e-20));
+    } else {
+        uint base = blk * 32u + wi * 4u;
+        float ak = 0.0, av = 0.0;
+        for (uint j = 0u; j < 32u; j++) {
+            ak = max(ak, abs(k[koff + blk * 32u + j]));
+            av = max(av, abs(v[voff + blk * 32u + j]));
+        }
+        float dk = max(ak / 127.0, 1e-20);
+        float dv = max(av / 127.0, 1e-20);
+        vec4 qk = clamp(vec4(k[koff + base], k[koff + base + 1u], k[koff + base + 2u], k[koff + base + 3u]) / dk, -127.0, 127.0);
+        vec4 qv = clamp(vec4(v[voff + base], v[voff + base + 1u], v[voff + base + 2u], v[voff + base + 3u]) / dv, -127.0, 127.0);
+        kv[ko] = packSnorm4x8(qk / 127.0);
+        kv[vo] = packSnorm4x8(qv / 127.0);
+    }
 }

@@ -350,6 +350,23 @@ impl VkContext {
         Ok(Buffer { ctx: Arc::clone(self), buf, mem, size })
     }
 
+    /// Allocates an empty GPU-readable GTT (`HOST_VISIBLE | HOST_COHERENT`) storage buffer.
+    pub fn create_gtt_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
+        let size = bytes.max(16);
+        let (buf, mem) = unsafe {
+            alloc_raw_buffer(
+                &self.device,
+                &self.mem_props,
+                size,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?
+        };
+        Ok(Buffer { ctx: Arc::clone(self), buf, mem, size })
+    }
+
     /// Allocates a GPU-readable GTT (`HOST_VISIBLE | HOST_COHERENT`) storage buffer and copies `data` directly
     /// from host memory (no staging copy). Ideal for sparse MoE weights that spill beyond 12 GiB VRAM.
     pub fn create_gtt_buffer_from_slice(self: &Arc<Self>, data: &[u8]) -> Result<Buffer, VkError> {

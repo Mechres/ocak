@@ -685,9 +685,27 @@ fn vk_attention_prefill_matches_batch() {
     for &(nh, nkv, hd, pos0, ntok, sw) in &[(16u32, 4u32, 128u32, 37u32, 75u32, 0u32), (8, 8, 64, 0, 40, 0), (16, 2, 256, 300, 50, 0), (12, 4, 128, 500, 70, 64), (24, 4, 256, 100, 70, 0)] {
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);
-        let half_kv_dim = (nkv * hd / 2) as usize;
-        // Paged cache with a shuffled page table.
-        let kvd: Vec<u32> = (0..n_pages * 2 * 16 * half_kv_dim).map(|_| half::f16::from_f32(rnd()).to_bits() as u32 | ((half::f16::from_f32(rnd()).to_bits() as u32) << 16)).collect();
+        // Paged Q8 KV cache with a shuffled page table: 8 int8 data words + 1 f32 scale per 32 values.
+        let row_words = ((nkv as usize * hd as usize + 31) / 32) * 9;
+        let kv_row: Vec<u32> = {
+            let mut row = vec![0u32; row_words];
+            for blk in 0..(nkv as usize * hd as usize / 32) {
+                let vals: Vec<f32> = (0..32).map(|_| rnd()).collect();
+                let amax = vals.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let d = (amax / 127.0).max(1e-20);
+                row[blk * 9 + 8] = d.to_bits();
+                for w in 0..8 {
+                    let mut packed = 0u32;
+                    for j in 0..4 {
+                        let q = (vals[w * 4 + j] / d).round().clamp(-127.0, 127.0) as i8;
+                        packed |= ((q as u8) as u32) << (8 * j);
+                    }
+                    row[blk * 9 + w] = packed;
+                }
+            }
+            row
+        };
+        let kvd: Vec<u32> = (0..n_pages * 2 * 16).flat_map(|_| kv_row.iter().copied()).collect();
         let pt: Vec<u32> = (0..n_pages as u32).rev().collect();
         let qv: Vec<f32> = (0..(ntok * nh * hd) as usize).map(|_| rnd() * 2.0).collect();
         let bkv = c.create_device_buffer((kvd.len() * 4) as u64).unwrap();

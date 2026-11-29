@@ -27,6 +27,14 @@ shared float sm_m[NG];
 shared float sm_l[NG];
 shared vec2 sm_acc[NG][128];
 
+// Q8 pair: 16 pairs / block, 8 int8 data words + 1 f32 scale word.
+vec2 q8_pair(uint base, uint pair) {
+    uint blk = pair >> 4u;
+    vec4 q = unpackSnorm4x8(kv[base + blk * 9u + ((pair & 15u) >> 1u)]) * 127.0;
+    float d = uintBitsToFloat(kv[base + blk * 9u + 8u]);
+    return ((pair & 1u) == 0u) ? q.xy * d : q.zw * d;
+}
+
 void main() {
     uint h = gl_WorkGroupID.x;
     uint s = gl_WorkGroupID.y;
@@ -37,7 +45,8 @@ void main() {
     uint group = pc.n_heads / pc.n_kv_heads;
     uint kvh = h / group;
     uint half_hd = pc.head_dim >> 1;
-    uint half_kv_dim = pc.n_kv_heads * half_hd;
+    uint head_words = ((half_hd + 15u) / 16u) * 9u;
+    uint row_words = pc.n_kv_heads * head_words;
     float scale = inversesqrt(float(pc.head_dim));
 
     vec2 qreg[4];
@@ -60,12 +69,12 @@ void main() {
     for (uint t = c0 + g; t < c1; t += NG) {
         uint page = pt[pc.pt_off + (t >> 4)];
         uint slot = t & 15u;
-        uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * half_kv_dim + kvh * half_hd;
-        uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * half_kv_dim + kvh * half_hd;
+        uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + kvh * head_words;
+        uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + kvh * head_words;
         float part = 0.0;
         for (uint j = 0u; j < 4u; j++) {
             uint d2 = lane + j * 32u;
-            if (d2 < half_hd) part += dot(qreg[j], unpackHalf2x16(kv[ko + d2]));
+            if (d2 < half_hd) part += dot(qreg[j], q8_pair(ko, d2));
         }
         float score = subgroupClusteredAdd(part, 32u) * scale;
         float m_new = max(m, score);
@@ -74,7 +83,7 @@ void main() {
         l = l * alpha + p;
         for (uint j = 0u; j < 4u; j++) {
             uint d2 = lane + j * 32u;
-            if (d2 < half_hd) acc[j] = acc[j] * alpha + p * unpackHalf2x16(kv[vo + d2]);
+            if (d2 < half_hd) acc[j] = acc[j] * alpha + p * q8_pair(vo, d2);
         }
         m = m_new;
     }
