@@ -109,6 +109,91 @@ pub(crate) fn preset_sampler(st: &AppState, model_id: &str, temperature: Option<
     }
 }
 
+/// Request body for an upstream OpenAI-compatible server (llama-server bridge, fleet): every
+/// field ocak understands is forwarded (they used to be dropped except model / messages /
+/// max_tokens). Always non-streaming upstream; `upstream_chat_response` re-streams for clients
+/// that asked for SSE.
+pub(crate) fn upstream_chat_body(req: &ChatReq, model: &str) -> Value {
+    let mut b = json!({ "model": model, "messages": req.messages, "stream": false });
+    let o = b.as_object_mut().unwrap();
+    let mut put = |k: &str, v: Value| {
+        if !v.is_null() {
+            o.insert(k.to_string(), v);
+        }
+    };
+    put("max_tokens", json!(req.max_completion_tokens.or(req.max_tokens)));
+    put("temperature", json!(req.temperature));
+    put("top_p", json!(req.top_p));
+    put("top_k", json!(req.top_k));
+    put("min_p", json!(req.min_p));
+    put("repeat_penalty", json!(req.repeat_penalty));
+    put("presence_penalty", json!(req.presence_penalty));
+    put("frequency_penalty", json!(req.frequency_penalty));
+    if !req.stop.is_empty() {
+        put("stop", json!(req.stop));
+    }
+    if !req.tools.is_empty() {
+        put("tools", json!(req.tools));
+    }
+    put("tool_choice", json!(req.tool_choice));
+    put("response_format", json!(req.response_format));
+    put("chat_template_kwargs", json!(req.chat_template_kwargs));
+    b
+}
+
+fn include_usage_requested(req: &ChatReq) -> bool {
+    req.stream_options.as_ref().and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Relays an upstream non-streaming chat completion: as JSON (with a JSON content type; it went
+/// out as application/octet-stream before), or, when the client asked for `stream: true`, as an
+/// SSE stream with the same content (one delta chunk, the finish chunk, usage if requested,
+/// [DONE]) so streaming clients get the protocol they expect.
+pub(crate) fn upstream_chat_response(code: u16, body: Vec<u8>, stream: bool, include_usage: bool) -> Response {
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+    let parsed = serde_json::from_slice::<Value>(&body).ok();
+    let (true, true, Some(v)) = (stream, status.is_success(), parsed) else {
+        return (status, [(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response();
+    };
+    let id = v.get("id").cloned().unwrap_or_else(|| json!(format!("chatcmpl-{}", Uuid::new_v4())));
+    let model = v.get("model").cloned().unwrap_or(Value::Null);
+    let created = v.get("created").cloned().unwrap_or_else(|| json!(unix_now()));
+    let choice = v.pointer("/choices/0").cloned().unwrap_or(Value::Null);
+    let msg = choice.get("message").cloned().unwrap_or_else(|| json!({}));
+    let mut delta = json!({ "role": "assistant" });
+    for k in ["content", "reasoning_content"] {
+        if let Some(x) = msg.get(k).filter(|x| !x.is_null()) {
+            delta[k] = x.clone();
+        }
+    }
+    if let Some(Value::Array(calls)) = msg.get("tool_calls") {
+        let calls: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut c = c.clone();
+                c["index"] = json!(i);
+                c
+            })
+            .collect();
+        delta["tool_calls"] = json!(calls);
+    }
+    let chunk = |delta: Value, fr: Value| {
+        json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": fr }] })
+        .to_string()
+    };
+    let mut events = vec![chunk(delta, Value::Null), chunk(json!({}), choice.get("finish_reason").cloned().unwrap_or(json!("stop")))];
+    if include_usage {
+        if let Some(u) = v.get("usage") {
+            events.push(json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": u }).to_string());
+        }
+    }
+    events.push("[DONE]".to_string());
+    let stream = tokio_stream::iter(events.into_iter().map(|e| Ok::<_, Infallible>(Event::default().data(e))));
+    Sse::new(stream).into_response()
+}
+
 pub(crate) async fn chat_completions(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -118,16 +203,11 @@ pub(crate) async fn chat_completions(
     if headers.get("x-ocak-tier").and_then(|v| v.to_str().ok()) == Some("fleet")
         || req.model.starts_with("fleet:")
     {
-        let Ok(body) = serde_json::to_vec(&json!({
-            "model": req.model.trim_start_matches("fleet:"),
-            "messages": req.messages,
-            "max_tokens": req.max_tokens,
-            "stream": false
-        })) else {
+        let Ok(body) = serde_json::to_vec(&upstream_chat_body(&req, req.model.trim_start_matches("fleet:"))) else {
             return oai_error(StatusCode::BAD_REQUEST, "failed to serialize request");
         };
         return match st.mergen.forward_json("/v1/chat/completions", &body).await {
-            Ok((code, b)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), b).into_response(),
+            Ok((code, b)) => upstream_chat_response(code, b, req.stream, include_usage_requested(&req)),
             Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
         };
     }
@@ -139,16 +219,11 @@ pub(crate) async fn chat_completions(
     if engine_kind_for(&entry) != "native-vulkan" {
         return match st.ensure_bridge(&entry).await {
             Ok(addr) => {
-                let Ok(body) = serde_json::to_vec(&json!({
-                    "model": entry.id,
-                    "messages": req.messages,
-                    "max_tokens": req.max_tokens,
-                    "stream": false
-                })) else {
+                let Ok(body) = serde_json::to_vec(&upstream_chat_body(&req, &entry.id)) else {
                     return oai_error(StatusCode::BAD_REQUEST, "failed to serialize request");
                 };
                 match ocak_federation::bridges::http_request(&addr, "POST", "/v1/chat/completions", "application/json", &body).await {
-                    Ok((code, b)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), b).into_response(),
+                    Ok((code, b)) => upstream_chat_response(code, b, req.stream, include_usage_requested(&req)),
                     Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
                 }
             }

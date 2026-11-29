@@ -89,7 +89,12 @@ pub(crate) async fn audio_transcriptions(
         .unwrap_or("multipart/form-data");
     match st.ensure_bridge(&entry).await {
         Ok(addr) => match ocak_federation::bridges::http_request(&addr, "POST", "/v1/audio/transcriptions", ct, &body).await {
-            Ok((code, b)) => (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), b).into_response(),
+            Ok((code, b)) => {
+                // The bridge's reply is JSON (default) or plain text (response_format=text);
+                // say which instead of sending application/octet-stream.
+                let ct = if b.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{') { "application/json" } else { "text/plain; charset=utf-8" };
+                (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY), [(axum::http::header::CONTENT_TYPE, ct)], b).into_response()
+            }
             Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
         },
         Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),

@@ -444,3 +444,42 @@ async fn loopback_large_bodies_reach_handlers() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND, "3 MB body must reach the handler (unknown model -> 404)");
 }
+
+/// Bridge / fleet relay: all request fields are forwarded, replies carry a JSON content type,
+/// and a client that asked for `stream: true` gets SSE with the same content.
+#[tokio::test]
+async fn loopback_upstream_relay_forwards_fields_and_restreams() {
+    let req: ChatReq = serde_json::from_value(serde_json::json!({
+        "model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true,
+        "max_tokens": 7, "temperature": 0.2, "stop": ["END"], "tools": [{"type": "function", "function": {"name": "f"}}],
+        "tool_choice": "required", "stream_options": {"include_usage": true}
+    }))
+    .unwrap();
+    let b = upstream_chat_body(&req, "bridge-model");
+    assert_eq!(b["model"], "bridge-model");
+    assert_eq!(b["stream"], false);
+    assert_eq!(b["max_tokens"], 7);
+    assert_eq!(b["stop"][0], "END");
+    assert_eq!(b["tools"][0]["function"]["name"], "f");
+    assert_eq!(b["tool_choice"], "required");
+    assert!(b.get("top_k").is_none(), "unset fields are not sent");
+
+    let upstream = serde_json::json!({
+        "id": "x", "model": "bridge-model", "created": 1,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": null,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+            "finish_reason": "tool_calls"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    });
+    let bytes = serde_json::to_vec(&upstream).unwrap();
+    let plain = upstream_chat_response(200, bytes.clone(), false, false);
+    assert_eq!(plain.headers()["content-type"], "application/json");
+    let sse = upstream_chat_response(200, bytes, true, true);
+    assert!(sse.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    let body = String::from_utf8(axum::body::to_bytes(sse.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("\"tool_calls\":[{"), "{body}");
+    assert!(body.contains("\"index\":0"));
+    assert!(body.contains("\"finish_reason\":\"tool_calls\""));
+    assert!(body.contains("\"usage\""));
+    assert!(body.trim_end().ends_with("data: [DONE]"));
+}
