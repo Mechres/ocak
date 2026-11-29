@@ -86,6 +86,8 @@ pub struct VkExec {
     /// Largest prefill chunk: PREFILL_BATCH when every layer matrix has a tiled matmul,
     /// otherwise SLOW_PREFILL_CHUNK (untiled formats run one matvec per token).
     prefill_chunk: usize,
+    /// When set, hidden collection only downloads the last N rows of the prefill batch.
+    hidden_tail: Option<usize>,
     layers: Vec<VkLayer>,
     embd: WeightBuf,
     out_norm: Buffer,
@@ -301,6 +303,7 @@ impl VkExec {
         let prefill_chunk = if all_tiled { PREFILL_BATCH } else { SLOW_PREFILL_CHUNK };
         Ok(Self {
             prefill_chunk,
+            hidden_tail: None,
             kv,
             layer_stride,
             pt_buf: mk((n_pages * 4).max(64))?,
@@ -433,6 +436,19 @@ impl Executor for VkExec {
             offset += chunk.len();
         }
         Ok(hiddens)
+    }
+
+    fn forward_batch_collect_hiddens_tail(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        tail: usize,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.hidden_tail = Some(tail.max(1));
+        let res = self.forward_batch_collect_hiddens(tokens, pos0, page_table, Out { logits: true, hidden: true });
+        self.hidden_tail = None;
+        res
     }
 
     fn forward_verify2(
@@ -1069,15 +1085,20 @@ impl VkExec {
         rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
 
         if let Some(h_out) = collect_hiddens.as_mut() {
-            let mut batch_h = vec![0f32; chunk.len() * c.n_embd];
+            let rows = self.hidden_tail.unwrap_or(chunk.len()).min(chunk.len());
+            let first = chunk.len() - rows;
+            let mut batch_h = vec![0f32; rows * c.n_embd];
             self.ctx
-                .download(&self.xn, 0, bytemuck::cast_slice_mut(&mut batch_h))
+                .download(&self.xn, (first * c.n_embd) as u64, bytemuck::cast_slice_mut(&mut batch_h))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
-            for b in 0..chunk.len() {
+            for _ in 0..first {
+                h_out.push(vec![0f32; c.n_embd]);
+            }
+            for b in 0..rows {
                 h_out.push(batch_h[b * c.n_embd..(b + 1) * c.n_embd].to_vec());
             }
             if out.hidden {
-                let last = (chunk.len() - 1) * c.n_embd;
+                let last = (rows - 1) * c.n_embd;
                 self.hidden.copy_from_slice(&batch_h[last..last + c.n_embd]);
             }
         } else if out.hidden {

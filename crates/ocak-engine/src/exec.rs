@@ -80,6 +80,19 @@ pub trait Executor: Send {
         self.forward_batch(tokens, pos0, page_table, out)?;
         Ok(Vec::new())
     }
+    /// Like `forward_batch_collect_hiddens`, but only the final `tail` rows need to be real.
+    /// Earlier rows may be zero-filled. Used to avoid downloading the whole prompt's hidden
+    /// states when only the last 256 rows are needed for MTP warmup.
+    fn forward_batch_collect_hiddens_tail(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        _tail: usize,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.forward_batch_collect_hiddens(tokens, pos0, page_table, Out { logits: true, hidden: true })
+    }
+
     /// Runs a 2-token speculative verify batch `[t0, t1]` at `pos0, pos0 + 1`, returning
     /// `Some(([logits0, logits1], [hidden0, hidden1]))` when supported.
     fn forward_verify2(

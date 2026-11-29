@@ -49,6 +49,62 @@ fn fit_prompt_tokens(tokens: &[u32], max_ctx: usize) -> (Vec<u32>, usize) {
     (kept, tokens.len() - limit)
 }
 
+impl NativeEngine {
+    /// Structure-aware trim: keep the system message (or first message) plus the most recent
+    /// user turn, dropping whole older turns. Falls back to head+tail when no template markers
+    /// are found in the token stream.
+    fn fit_prompt_tokens_smart(&self, tokens: &[u32]) -> (Vec<u32>, usize) {
+        const START_MARKERS: &[&str] = &[
+            "<|im_start|>", "<|start_header_id|>", "<|message_user|>", "<_user>", "<|user|>", "[INST]",
+        ];
+        let limit = self.max_ctx.saturating_sub(1).max(1);
+        if tokens.len() <= limit {
+            return (tokens.to_vec(), 0);
+        }
+        let mut starts = Vec::new();
+        for marker in START_MARKERS {
+            let ids = self.tokenizer.encode(marker, false, true);
+            if ids.len() == 1 && !starts.contains(&ids[0]) {
+                starts.push(ids[0]);
+            }
+        }
+        if starts.is_empty() {
+            return fit_prompt_tokens(tokens, self.max_ctx);
+        }
+        let at: Vec<usize> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| starts.contains(t))
+            .map(|(i, _)| i)
+            .collect();
+        if at.len() < 3 {
+            return fit_prompt_tokens(tokens, self.max_ctx);
+        }
+        // at[0]=system, at[1]=first user, at[last]=generation prompt, so at[last-1] starts the
+        // most recent user turn.
+        let head_cap = (limit / 4).clamp(1, 512);
+        let head_end = at[1].min(head_cap);
+        let mut tail_start = at[at.len() - 2];
+        if tail_start <= head_end {
+            return fit_prompt_tokens(tokens, self.max_ctx);
+        }
+        let room = limit - head_end;
+        if tokens.len() - tail_start > room {
+            if let Some(p) = at.iter().copied().find(|&p| p >= tokens.len() - room && p < at[at.len() - 1]) {
+                tail_start = p;
+            }
+        }
+        if tokens.len() - tail_start > room {
+            tail_start = tokens.len() - room;
+        }
+        let mut kept = Vec::with_capacity(limit);
+        kept.extend_from_slice(&tokens[..head_end]);
+        kept.extend_from_slice(&tokens[tail_start..]);
+        let trimmed = tokens.len() - kept.len();
+        (kept, trimmed)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ThinkingCfg {
     pub max_tokens: usize,
@@ -103,6 +159,7 @@ pub struct NativeEngine {
     pager_epoch: u64,
     max_ctx: usize,
     backend_name: String,
+    kv_format: &'static str,
     vram_bytes: u64,
 }
 
@@ -172,6 +229,17 @@ impl NativeEngine {
                 n_pages = n_pages.min(fit_pages).max(min_pages);
             }
         }
+        let kv_format = if kv_gtt {
+            "q8-gtt"
+        } else if q8_kv {
+            "q8"
+        } else if cfg.arch == "xing4_0" {
+            if host_budget { "mla-f32-host" } else { "mla-f16" }
+        } else if cfg.arch == "inkling2_loop" {
+            "inkling-f16"
+        } else {
+            "f16"
+        };
         let kv_bytes = n_pages as u64 * page_bytes;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
         let exec: Box<dyn Executor> = if cfg.arch == "xing4_0" {
@@ -260,6 +328,7 @@ impl NativeEngine {
             pager_epoch: 0,
             max_ctx,
             backend_name,
+            kv_format,
             vram_bytes,
         })
     }
@@ -268,6 +337,9 @@ impl NativeEngine {
     pub fn supports_multi_slot(&self) -> bool { !self.cfg.is_hybrid }
 
     pub fn backend_name(&self) -> &str { &self.backend_name }
+    pub fn kv_format(&self) -> &'static str { self.kv_format }
+    pub fn max_ctx(&self) -> usize { self.max_ctx }
+    pub fn kv_pages(&self) -> usize { self.pager.capacity() }
     pub fn estimated_vram_bytes(&self) -> u64 { self.vram_bytes }
     pub fn pager_stats(&self) -> PagerStats { self.pager.stats() }
     pub fn clear_kv(&mut self) {
@@ -362,7 +434,7 @@ impl NativeEngine {
         if tokens.is_empty() {
             if let Some(b) = self.tokenizer.bos() { tokens.push(b); } else { tokens.push(0); }
         }
-        let (mut tokens, dropped) = fit_prompt_tokens(&tokens, self.max_ctx);
+        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens);
         if dropped > 0 {
             eprintln!("ocak: prompt trimmed from {} to {} tokens (max_ctx {})", dropped + tokens.len(), tokens.len(), self.max_ctx);
         }
@@ -405,11 +477,11 @@ impl NativeEngine {
         let mut mtp_pos = 0usize;
         if cache_n < prompt_len {
             if use_mtp && cache_n == 0 && prompt_len >= 2 {
-                let hiddens = match self.exec.forward_batch_collect_hiddens(
+                let hiddens = match self.exec.forward_batch_collect_hiddens_tail(
                     &tokens[cache_n..prompt_len],
                     cache_n,
                     &pages,
-                    Out { logits: true, hidden: true },
+                    256,
                 ) {
                     Ok(h) => h,
                     Err(e) => {
@@ -939,7 +1011,7 @@ impl NativeEngine {
         if tokens.is_empty() {
             if let Some(b) = self.tokenizer.bos() { tokens.push(b); } else { tokens.push(0); }
         }
-        let (tokens, dropped) = fit_prompt_tokens(&tokens, self.max_ctx);
+        let (tokens, dropped) = self.fit_prompt_tokens_smart(&tokens);
         if dropped > 0 {
             eprintln!("ocak: slot prompt trimmed from {} to {} tokens (max_ctx {})", dropped + tokens.len(), tokens.len(), self.max_ctx);
         }
@@ -1314,5 +1386,29 @@ mod tests {
     fn fit_prompt_leaves_short_prompts_alone() {
         let toks: Vec<u32> = (0..10).collect();
         assert_eq!(fit_prompt_tokens(&toks, 2048), (toks, 0));
+    }
+
+    #[test]
+    #[ignore = "needs a ChatML model via OCAK_TEST_MODEL"]
+    fn smart_trim_keeps_system_and_last_turn() {
+        use super::{BackendKind, EngineOptions, NativeEngine};
+        let path = std::env::var("OCAK_TEST_MODEL").expect("set OCAK_TEST_MODEL");
+        let eng = NativeEngine::load(
+            &path,
+            EngineOptions { backend: BackendKind::CpuAvx2, max_ctx: 64, kv_pages: 64 },
+        )
+        .unwrap();
+        let prompt = format!(
+            "<|im_start|>system\nSYS<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n\
+             <|im_start|>assistant\nOK<|im_end|>\n<|im_start|>user\nLAST<|im_end|>\n<|im_start|>assistant\n",
+            "filler ".repeat(300)
+        );
+        let ids = eng.tokenizer.encode(&prompt, true, true);
+        let (kept, _) = eng.fit_prompt_tokens_smart(&ids);
+        let text = eng.tokenizer.decode(&kept);
+        assert!(kept.len() <= 63, "kept {} tokens", kept.len());
+        assert!(text.contains("SYS"), "system message lost: {text}");
+        assert!(text.contains("LAST"), "last user turn lost: {text}");
+        assert!(!text.contains("filler"), "middle turn not dropped: {text}");
     }
 }

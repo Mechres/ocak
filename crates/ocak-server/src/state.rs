@@ -283,7 +283,7 @@ impl AppState {
         let path = entry.path.clone();
         // Room for two full-length contexts (prefix cache + concurrent slots share the pool).
         // NativeEngine::load clamps this, and max_ctx itself, to the VRAM actually free.
-        let kv_pages = (self.cfg.max_ctx / 16 * 2).max(1024);
+        let kv_pages = self.cfg.kv_pages.unwrap_or((self.cfg.max_ctx / 16 * 2).max(1024));
         let opts = EngineOptions {
             backend: self.cfg.backend,
             max_ctx: self.cfg.max_ctx,
@@ -396,6 +396,24 @@ impl AppState {
                 }
             }
         };
+        let active = {
+            let guard = self.native.lock().await;
+            guard.as_ref().map(|a| {
+                let st = a.engine.pager_stats();
+                ActiveEngineStatus {
+                    id: a.id.clone(),
+                    backend: a.engine.backend_name().to_string(),
+                    kv_format: a.engine.kv_format().to_string(),
+                    max_ctx: a.engine.max_ctx(),
+                    kv_pages: a.engine.kv_pages(),
+                    estimated_vram_bytes: a.engine.estimated_vram_bytes(),
+                    pager_hits: st.hits,
+                    pager_misses: st.misses,
+                    pager_evictions: st.evictions,
+                    pager_allocs: st.allocs,
+                }
+            })
+        };
         StatusSnapshot {
             gpu,
             host_memory,
@@ -405,6 +423,7 @@ impl AppState {
             kv_radix_hits_total: self.kv_radix_hits_total.load(Ordering::Relaxed),
             requests_total: self.requests_total.load(Ordering::Relaxed),
             models,
+            active,
         }
     }
 }
@@ -422,6 +441,20 @@ pub struct ModelStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ActiveEngineStatus {
+    pub id: String,
+    pub backend: String,
+    pub kv_format: String,
+    pub max_ctx: usize,
+    pub kv_pages: usize,
+    pub estimated_vram_bytes: u64,
+    pub pager_hits: u64,
+    pub pager_misses: u64,
+    pub pager_evictions: u64,
+    pub pager_allocs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusSnapshot {
     pub gpu: Option<GpuTelemetry>,
     pub host_memory: HostMemory,
@@ -431,4 +464,6 @@ pub struct StatusSnapshot {
     pub kv_radix_hits_total: u64,
     pub requests_total: u64,
     pub models: Vec<ModelStatus>,
+    /// Effective settings of the currently resident native model (after VRAM/RAM clamping).
+    pub active: Option<ActiveEngineStatus>,
 }

@@ -28,6 +28,8 @@ pub struct ServerConfig {
     pub sleep_idle_seconds: u64,
     pub backend: BackendKind,
     pub max_ctx: usize,
+    /// Explicit KV page count; when None the server uses `2 * max_ctx / 16` pages.
+    pub kv_pages: Option<usize>,
     pub api_key: Option<String>,
     pub allow_remote_host: bool,
 }
@@ -50,6 +52,10 @@ impl Default for ServerConfig {
             sleep_idle_seconds: 120,
             backend: BackendKind::Vulkan,
             max_ctx: 16384,
+            kv_pages: std::env::var("OCAK_KV_PAGES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v > 0),
             api_key: std::env::var("OCAK_API_KEY").ok().filter(|s| !s.is_empty()),
             allow_remote_host: std::env::var("OCAK_ALLOW_REMOTE_HOST").ok().as_deref() == Some("1"),
         }

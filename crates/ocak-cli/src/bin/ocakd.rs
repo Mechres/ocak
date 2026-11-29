@@ -25,6 +25,9 @@ struct Args {
     #[arg(long, default_value_t = 16384)]
     /// Context window per request; clamped per model to the VRAM actually free at load time
     max_ctx: usize,
+    #[arg(long, env = "OCAK_KV_PAGES")]
+    /// Number of 16-token KV pages; default is twice the requested context
+    kv_pages: Option<usize>,
     #[arg(long, default_value = "vk")]
     backend: String,
     #[arg(long, env = "OCAK_API_KEY")]
@@ -60,6 +63,7 @@ async fn main() -> anyhow::Result<()> {
         sleep_idle_seconds: args.sleep_idle_seconds,
         backend,
         max_ctx: args.max_ctx,
+        kv_pages: args.kv_pages.filter(|&v| v > 0),
         api_key: args.api_key.filter(|s| !s.is_empty()),
         allow_remote_host,
     };
