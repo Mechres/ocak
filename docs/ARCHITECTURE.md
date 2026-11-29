@@ -113,3 +113,9 @@ looped middle layers for VRAM because they run three times per token.
 `ocak-sysfs` reads the GPU's sysfs counters. After the idle timeout the server drops the engine,
 which destroys the Vulkan device and lets the GPU clock down; the next request reloads the model
 from the page cache.
+
+Models without an MTP head use **prompt lookup** instead: the most recent earlier occurrence of the
+current 3- (else 2-) token n-gram in the prompt and output so far proposes up to 3 following
+tokens, which go through the same verify and rollback path. It costs no extra model pass, helps
+most on code editing and agent work where output repeats input, and backs off for a while after
+several fully rejected proposals. JSON mode and reasoning budgets disable it.

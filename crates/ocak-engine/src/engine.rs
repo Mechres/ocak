@@ -748,6 +748,15 @@ impl NativeEngine {
             && json_g.is_none()
             && think_gov.is_none();
         let (mut ms_draft, mut ms_v2, mut ms_rej) = (0.0f64, 0.0f64, 0.0f64);
+        // Prompt-lookup drafting for models without an MTP drafter: propose the tokens that
+        // followed the most recent earlier occurrence of the current n-gram, verified by the same
+        // batched pass as MTP drafts (lossless). Backs off while proposals keep being rejected.
+        let mut use_lookup = self.mtp.is_none()
+            && !req.json_mode
+            && req.thinking.is_none()
+            && std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true);
+        let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
+        let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
         'gen: while gen_tokens.len() < req.max_tokens && tokens.len() < self.max_ctx {
             let next_tok = if let Some(ft) = forced_tok.take() {
@@ -806,10 +815,23 @@ impl NativeEngine {
             // falls through (chain or verify unavailable): the 2-token path reuses it instead of
             // drafting the same pair again at the next slot.
             let mut pre_draft: Option<u32> = None;
-            if use_mtp && nd >= 2 {
+            let lookup_now = use_lookup && !use_mtp && {
+                if lk_cool > 0 {
+                    lk_cool -= 1;
+                    false
+                } else {
+                    true
+                }
+            };
+            if (use_mtp && nd >= 2) || lookup_now {
                 let t0 = Instant::now();
                 let mut drafts: Vec<u32> = Vec::with_capacity(nd);
-                if let Some(m) = self.mtp.as_mut() {
+                if lookup_now {
+                    let k = LOOKUP_MAX_DRAFTS
+                        .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
+                        .min(self.max_ctx.saturating_sub(tokens.len() + 1));
+                    drafts = lookup_draft(&tokens, k);
+                } else if let Some(m) = self.mtp.as_mut() {
                     if let Ok(d) = m.draft_token(&hidden_buf, next_tok, mtp_pos) {
                         mtp_pos += 1;
                         drafts.push(d);
@@ -823,7 +845,7 @@ impl NativeEngine {
                     }
                 }
                 ms_draft += t0.elapsed().as_secs_f64() * 1000.0;
-                if drafts.len() >= 2 {
+                if drafts.len() >= if lookup_now { 1 } else { 2 } {
                     let nd = drafts.len();
                     if let Err(e) = ensure_page(&mut self.pager, &mut pages, pos + nd) {
                         self.pager.release(&pages);
@@ -845,6 +867,9 @@ impl NativeEngine {
                         Ok(Some((v, mut ls, hs))) => {
                             ms_v2 += t2.elapsed().as_secs_f64() * 1000.0;
                             mtp_drafted += nd;
+                            if lookup_now {
+                                lk_total_drafted += nd;
+                            }
                             let mut acc = 0usize;
                             // Token chosen at position acc (argmax, or a sample from its logits).
                             let pick = |ls: &mut Vec<Vec<f32>>, i: usize, sampler: &mut crate::sampler::Sampler| -> u32 {
@@ -890,6 +915,17 @@ impl NativeEngine {
                                     chosen = pick(&mut ls, acc, &mut sampler);
                                 }
                             }
+                            if lookup_now {
+                                lk_total_accepted += acc;
+                                if acc == 0 {
+                                    lk_miss += 1;
+                                    if lk_miss >= 4 {
+                                        lk_cool = 8 << (lk_miss - 4).min(4);
+                                    }
+                                } else {
+                                    lk_miss = 0;
+                                }
+                            }
                             if acc >= 1 && acc < nd {
                                 chain_ema *= 0.9; // a chained draft after an accepted one was rejected
                             }
@@ -913,14 +949,20 @@ impl NativeEngine {
                             hidden_buf = hs[acc].clone();
                             continue;
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            use_lookup = false;
+                        }
                         Err(e) => {
                             self.pager.release(&pages);
                             return Err(e);
                         }
                     }
                 }
-                pre_draft = drafts.first().copied();
+                if lookup_now {
+                    pre_draft = None;
+                } else {
+                    pre_draft = drafts.first().copied();
+                }
             }
             // Real 2-token batched speculative MTP verify when greedy + MTP drafter available
             if use_mtp && gen_tokens.len() + 1 < req.max_tokens && tokens.len() + 1 < self.max_ctx {
@@ -1105,7 +1147,7 @@ impl NativeEngine {
         if prof_mtp {
             let gpu_ok = self.mtp.as_ref().map(|m| m.has_gpu()).unwrap_or(false);
             eprintln!(
-                "[mtp-profile] gpu={gpu_ok} drafted={mtp_drafted} accepted={mtp_accepted} draft={ms_draft:.1}ms v2={ms_v2:.1}ms rej={ms_rej:.1}ms total={dec_ms:.1}ms"
+                "[mtp-profile] lookup_drafted={lk_total_drafted} lookup_accepted={lk_total_accepted} gpu={gpu_ok} drafted={mtp_drafted} accepted={mtp_accepted} draft={ms_draft:.1}ms v2={ms_v2:.1}ms rej={ms_rej:.1}ms total={dec_ms:.1}ms"
             );
         }
         let timings = Timings {
@@ -1505,6 +1547,42 @@ impl ActiveSlot {
 /// Returns None when no AMD GPU telemetry is available (no clamping is applied then).
 /// MTP drafter from another GGUF (`OCAK_MTP_FROM`): same architecture, width, layer count and
 /// vocabulary as the loaded model, with a NextN layer.
+/// Most drafted tokens per prompt-lookup step (the batched verify handles up to 4 positions).
+const LOOKUP_MAX_DRAFTS: usize = 3;
+
+/// Prompt-lookup draft: finds the most recent earlier occurrence of the longest suffix n-gram
+/// (3, then 2 tokens) of `tokens` and returns up to `k` tokens that followed it.
+fn lookup_draft(tokens: &[u32], k: usize) -> Vec<u32> {
+    const WINDOW: usize = 32 * 1024;
+    let len = tokens.len();
+    if k == 0 || len < 4 {
+        return Vec::new();
+    }
+    let lo = len.saturating_sub(WINDOW);
+    for n in [3usize, 2] {
+        if len < n + 1 {
+            continue;
+        }
+        let suffix = &tokens[len - n..];
+        // Candidate start `i` has tokens[i..i+n] == suffix and at least one token after it.
+        let mut i = len - n - 1;
+        loop {
+            if tokens[i..i + n] == *suffix {
+                let from = i + n;
+                let take = k.min(len - from);
+                if take > 0 {
+                    return tokens[from..from + take].to_vec();
+                }
+            }
+            if i == lo {
+                break;
+            }
+            i -= 1;
+        }
+    }
+    Vec::new()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Recurrent-state prefix reuse (hybrid models)
 //
@@ -1923,5 +2001,56 @@ mod tests {
         let full = b.generate(&second, |_, _| true).unwrap();
         assert_eq!(full.timings.cache_n, 0);
         assert_eq!(reused.text, full.text, "resumed generation differs from full prefill");
+    }
+
+    #[test]
+    fn lookup_draft_finds_latest_repeat() {
+        use super::lookup_draft;
+        // ... 1 2 3 4 5 ... 1 2 3 | -> 4 5
+        assert_eq!(lookup_draft(&[9, 1, 2, 3, 4, 5, 8, 1, 2, 3], 3), vec![4, 5, 8]);
+        // most recent earlier occurrence wins
+        assert_eq!(lookup_draft(&[1, 2, 3, 7, 7, 1, 2, 3, 6, 6, 1, 2, 3], 2), vec![6, 6]);
+        // falls back to a 2-gram
+        assert_eq!(lookup_draft(&[5, 6, 7, 8, 0, 6, 7], 2), vec![8, 0]);
+        // never reads past the end; no match -> empty
+        assert!(lookup_draft(&[1, 2, 3, 4, 5, 6], 3).is_empty());
+        assert!(lookup_draft(&[1, 2, 3], 3).is_empty());
+    }
+
+    /// Prompt-lookup speculation is lossless: greedy output equals plain decoding, and on text
+    /// that repeats the prompt it accepts drafts. Skips without the model.
+    #[test]
+    fn prompt_lookup_matches_plain_decoding() {
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let model = std::env::var("OCAK_TEST_LOOKUP_MODEL")
+            .unwrap_or_else(|_| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf"));
+        if !std::path::Path::new(&model).exists() {
+            eprintln!("skipping: {model} not found");
+            return;
+        }
+        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() { BackendKind::Hip } else { BackendKind::Vulkan };
+        let opts = EngineOptions { backend, max_ctx: 2048, kv_pages: 160 };
+        let req = GenRequest {
+            prompt: "Repeat this list exactly: alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa.\nalpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa.\nalpha, beta, gamma, delta, epsilon, zeta, eta,".into(),
+            parse_special: false,
+            max_tokens: 64,
+            sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+            stop: Vec::new(),
+            json_mode: false,
+            thinking: None,
+        };
+        let mut eng = NativeEngine::load(&model, opts).unwrap();
+        let with = eng.generate(&req, |_, _| true).unwrap();
+        eng.clear_kv();
+        std::env::set_var("OCAK_PROMPT_LOOKUP", "0");
+        let without = eng.generate(&req, |_, _| true).unwrap();
+        std::env::remove_var("OCAK_PROMPT_LOOKUP");
+        eprintln!("lookup {:.1} tok/s (drafted {}, accepted {}), plain {:.1} tok/s", with.timings.predicted_per_second, with.timings.mtp_drafted, with.timings.mtp_accepted, without.timings.predicted_per_second);
+        assert_eq!(with.text, without.text, "lookup changed the output");
+        assert!(with.timings.mtp_drafted > 0, "no lookup drafts were verified");
+        assert!(with.timings.mtp_accepted > 0, "no lookup draft was accepted on repeating text");
+        assert_eq!(without.timings.mtp_drafted, 0);
     }
 }
