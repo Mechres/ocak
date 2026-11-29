@@ -1,0 +1,150 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// GQA split-K ("flash-decoding") pass 1. Grid = (n_kv_heads * nsub, n_splits) with
+// nsub = ceil(group / GMAX). Workgroup (kvh * nsub + sub, s) attends query heads
+// [sub*GMAX, sub*GMAX + GMAX) of KV head `kvh`'s group over context chunk s: each K/V row is
+// loaded and dequantized once and reused by up to GMAX query heads (attention_split.comp
+// re-reads it once per query head). Writes the same UNNORMALIZED partial softmax state per (query head, split)
+// as attention_split.comp, [m, l, acc[head_dim]], so attention_merge.comp combines it unchanged.
+// Requires head_dim <= 256.
+#ifndef GMAX
+#define GMAX 8u
+#endif
+#ifndef NG
+#define NG 4u
+#endif
+layout(local_size_x = NG * 32u) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
+layout(set = 0, binding = 2) readonly buffer PT { uint pt[]; };
+layout(set = 0, binding = 3) writeonly buffer S { float scratch[]; };
+layout(push_constant) uniform PC {
+    uint q_off;
+    uint layer_kv_off;
+    uint pt_off;
+    uint scratch_off;   // in floats
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos;
+    uint t_start;
+    uint chunk;         // tokens per split
+} pc;
+
+shared float sm_m[NG][GMAX];
+shared float sm_l[NG][GMAX];
+shared vec2 sm_acc[NG][128];
+
+// Q8 pair: 16 pairs / block, 8 int8 data words + 1 f32 scale word.
+vec2 q8_pair(uint base, uint pair) {
+    uint blk = pair >> 4u;
+    vec4 qv = unpackSnorm4x8(kv[base + blk * 9u + ((pair & 15u) >> 1u)]) * 127.0;
+    float d = uintBitsToFloat(kv[base + blk * 9u + 8u]);
+    return ((pair & 1u) == 0u) ? qv.xy * d : qv.zw * d;
+}
+
+void main() {
+    uint group_full = pc.n_heads / pc.n_kv_heads;
+    uint nsub = (group_full + GMAX - 1u) / GMAX;
+    uint kvh = gl_WorkGroupID.x / nsub;
+    uint sub = gl_WorkGroupID.x - kvh * nsub;
+    uint h0 = kvh * group_full + sub * GMAX;               // first query head of this workgroup
+    uint s = gl_WorkGroupID.y;
+    uint n_splits = gl_NumWorkGroups.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint g_wave = tid >> 5;
+    uint lane = tid & 31u;
+    uint group = min(GMAX, group_full - sub * GMAX);      // query heads handled here
+    uint half_hd = pc.head_dim >> 1;
+    uint head_words = ((half_hd + 15u) / 16u) * 9u;
+    uint row_words = pc.n_kv_heads * head_words;
+    float scale = inversesqrt(float(pc.head_dim));
+
+    vec2 qreg[GMAX][4];
+    vec2 acc[GMAX][4];
+    float m[GMAX];
+    float l[GMAX];
+    for (uint g = 0u; g < GMAX; g++) {
+        uint h = h0 + min(g, group - 1u);
+        for (uint j = 0u; j < 4u; j++) {
+            uint d2 = lane + j * 32u;
+            if (d2 < half_hd) {
+                uint qb = pc.q_off + h * pc.head_dim + 2u * d2;
+                qreg[g][j] = vec2(q[qb], q[qb + 1u]);
+            } else {
+                qreg[g][j] = vec2(0.0);
+            }
+            acc[g][j] = vec2(0.0);
+        }
+        m[g] = -3.402823466e38;
+        l[g] = 0.0;
+    }
+
+    uint c0 = pc.t_start + s * pc.chunk;
+    uint c1 = min(c0 + pc.chunk, pc.pos + 1u);
+    for (uint t = c0 + g_wave; t < c1; t += NG) {
+        uint page = pt[pc.pt_off + (t >> 4)];
+        uint slot = t & 15u;
+        uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + kvh * head_words;
+        uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + kvh * head_words;
+        vec2 kp[4];
+        vec2 vp[4];
+        for (uint j = 0u; j < 4u; j++) {
+            uint d2 = lane + j * 32u;
+            kp[j] = (d2 < half_hd) ? q8_pair(ko, d2) : vec2(0.0);
+            vp[j] = (d2 < half_hd) ? q8_pair(vo, d2) : vec2(0.0);
+        }
+        float part[GMAX];
+        for (uint g = 0u; g < GMAX; g++) {
+            part[g] = dot(qreg[g][0], kp[0]) + dot(qreg[g][1], kp[1]) + dot(qreg[g][2], kp[2]) + dot(qreg[g][3], kp[3]);
+        }
+        for (uint g = 0u; g < GMAX; g++) {
+            if (g < group) {
+                float score = subgroupClusteredAdd(part[g], 32u) * scale;
+                float m_new = max(m[g], score);
+                float alpha = exp(m[g] - m_new);
+                float p = exp(score - m_new);
+                l[g] = l[g] * alpha + p;
+                for (uint j = 0u; j < 4u; j++) acc[g][j] = acc[g][j] * alpha + p * vp[j];
+                m[g] = m_new;
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        for (uint g = 0u; g < GMAX; g++) {
+            sm_m[g_wave][g] = m[g];
+            sm_l[g_wave][g] = l[g];
+        }
+    }
+    // Combine the NG waves' partial states one query head at a time (sm_acc is reused).
+    for (uint g = 0u; g < GMAX; g++) {
+        if (g >= group) break;
+        for (uint j = 0u; j < 4u; j++) {
+            uint d2 = lane + j * 32u;
+            if (d2 < half_hd) sm_acc[g_wave][d2] = acc[g][j];
+        }
+        barrier();
+        float gm = -3.402823466e38;
+        for (uint k = 0u; k < NG; k++) if (sm_l[k][g] > 0.0) gm = max(gm, sm_m[k][g]);
+        float wk[NG];
+        float L = 0.0;
+        for (uint k = 0u; k < NG; k++) {
+            wk[k] = (sm_l[k][g] > 0.0) ? exp(sm_m[k][g] - gm) : 0.0;
+            L += sm_l[k][g] * wk[k];
+        }
+        uint h = h0 + g;
+        uint base = pc.scratch_off + (h * n_splits + s) * (pc.head_dim + 2u);
+        if (tid == 0u) {
+            scratch[base] = gm;
+            scratch[base + 1u] = L;   // L == 0 marks an empty split
+        }
+        for (uint d2 = tid; d2 < half_hd; d2 += NG * 32u) {
+            vec2 r = vec2(0.0);
+            for (uint k = 0u; k < NG; k++) r += sm_acc[k][d2] * wk[k];
+            scratch[base + 2u + 2u * d2] = r.x;
+            scratch[base + 3u + 2u * d2] = r.y;
+        }
+        barrier();
+    }
+}

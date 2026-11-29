@@ -22,6 +22,9 @@ pub(crate) struct Pipelines {
     pub(crate) kv_write: PipelineBundle,
     pub(crate) attention: PipelineBundle,
     pub(crate) attention_split: PipelineBundle,
+    /// GQA split-K decode attention (one workgroup per KV head), for groups of <= 4 / <= 8.
+    pub(crate) attention_split_gqa4: PipelineBundle,
+    pub(crate) attention_split_gqa8: PipelineBundle,
     pub(crate) attention_merge: PipelineBundle,
     pub(crate) embed: PipelineBundle,
     pub(crate) qmv_f32: PipelineBundle,
@@ -111,7 +114,7 @@ impl Pipelines {
     pub(crate) unsafe fn destroy(&self, dev: &Device) {
         for p in [
             &self.rms_norm, &self.add_rms_norm, &self.add, &self.add_scaled, &self.copy, &self.swiglu, &self.situ, &self.rope,
-            &self.kv_write, &self.attention, &self.attention_split, &self.attention_merge, &self.embed,
+            &self.kv_write, &self.attention, &self.attention_split, &self.attention_split_gqa4, &self.attention_split_gqa8, &self.attention_merge, &self.embed,
             &self.qmv_f32, &self.qmv_f16, &self.qmv_bf16, &self.qmv_q8_0, &self.qmv_q4_0,
             &self.qmv_q4_k, &self.qmv_q5_k, &self.qmv_q6_k, &self.qmv_q2_k, &self.qmv_q3_k,
             &self.rms_norm_heads, &self.shortconv_step, &self.ssm_conv_silu, &self.deltanet_step, &self.deltanet_step_tok,
@@ -230,6 +233,8 @@ impl Pipelines {
             kv_write: bp(include_bytes!(concat!(env!("OUT_DIR"), "/kv_write.spv")), "kv_write", 4, 24)?,
             attention: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv")), "attention", 4, 36)?,
             attention_split: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attention_split.spv")), "attention_split", 4, 40)?,
+            attention_split_gqa4: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attention_split_gqa4.spv")), "attention_split_gqa4", 4, 40)?,
+            attention_split_gqa8: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attention_split_gqa8.spv")), "attention_split_gqa8", 4, 40)?,
             attention_merge: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attention_merge.spv")), "attention_merge", 2, 16)?,
             embed: bp(include_bytes!(concat!(env!("OUT_DIR"), "/embed.spv")), "embed", 3, 20)?,
             qmv_f32: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_f32.spv")), "qmv_f32", 3, 24)?,

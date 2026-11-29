@@ -1170,3 +1170,50 @@ fn vk_qmm_matches_qmv() {
         }
     }
 }
+
+/// Split-K decode attention (per-head and GQA kernels) vs the CPU reference over long, paged
+/// contexts: group sizes 8, 4, 6 (GQA8 with an idle lane) and 1, head_dim 64/128/256.
+#[test]
+fn vk_split_decode_attention_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(4242);
+    for &(nh, nkv, hd, pos) in &[(16usize, 2usize, 128usize, 700usize), (16, 4, 256, 900), (24, 4, 256, 300), (32, 8, 64, 200), (8, 8, 128, 400)] {
+        let kv_dim = nkv * hd;
+        let n_tok = pos + 1;
+        let n_pages = n_tok.div_ceil(16) + 3;
+        // Shuffled page table.
+        let mut pt: Vec<u32> = (0..n_pages as u32).collect();
+        for i in (1..pt.len()).rev() {
+            let j = (rng.next() as usize) % (i + 1);
+            pt.swap(i, j);
+        }
+        let k: Vec<f32> = (0..n_tok * kv_dim).map(|_| rng.f()).collect();
+        let v: Vec<f32> = (0..n_tok * kv_dim).map(|_| rng.f()).collect();
+        let mut kv_cpu = vec![0f32; n_pages * 2 * 16 * kv_dim];
+        for t in 0..n_tok {
+            ocak_cpu::ops::kv_write(&k[t * kv_dim..(t + 1) * kv_dim], &v[t * kv_dim..(t + 1) * kv_dim], &mut kv_cpu, 0, &pt, t, kv_dim);
+        }
+        let bkv = c.create_device_buffer((n_pages * 2 * 16 * q8_kv_row_words(nkv, hd) * 4) as u64).unwrap();
+        let bpt = c.create_device_buffer((pt.len() * 4) as u64).unwrap();
+        let bk = c.create_device_buffer((k.len() * 4) as u64).unwrap();
+        let bv = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&bpt, 0, bytemuck::cast_slice(&pt)).unwrap();
+        c.upload(&bk, 0, bytemuck::cast_slice(&k)).unwrap();
+        c.upload(&bv, 0, bytemuck::cast_slice(&v)).unwrap();
+        let q: Vec<f32> = (0..nh * hd).map(|_| rng.f()).collect();
+        let bq = c.create_device_buffer((q.len() * 4) as u64).unwrap();
+        let bo = c.create_device_buffer((q.len() * 4) as u64).unwrap();
+        c.upload(&bq, 0, bytemuck::cast_slice(&q)).unwrap();
+        let mut rec = c.begin();
+        rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd as u32, n_tok as u32);
+        rec.barrier();
+        rec.attention(&bq, 0, &bkv, 0, &bpt, 0, &bo, 0, nh as u32, nkv as u32, hd as u32, pos as u32);
+        rec.finish_and_wait().unwrap();
+        let mut a_gpu = vec![0f32; nh * hd];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
+        let mut a_cpu = vec![0f32; nh * hd];
+        ocak_cpu::ops::attention(&q, &kv_cpu, 0, &pt, &mut a_cpu, nh, nkv, hd, pos);
+        let err = a_cpu.iter().zip(&a_gpu).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(err < 2e-3, "(nh {nh}, nkv {nkv}, hd {hd}, pos {pos}): max err {err}");
+    }
+}

@@ -95,7 +95,9 @@ fn main() {
     // Sources compiled several times with different defines: (output name, source, defines).
     println!("cargo:rerun-if-changed=shaders/dequant_i8.glsl");
     println!("cargo:rerun-if-changed=shaders/qmv_q8.comp");
-    let variants: [(&str, &str, &[&str]); 76] = [
+    let variants: [(&str, &str, &[&str]); 78] = [
+        ("attention_split_gqa4", "shaders/attention_split_gqa.comp", &["-DGMAX=4u"]),
+        ("attention_split_gqa8", "shaders/attention_split_gqa.comp", &["-DGMAX=8u"]),
         ("attention_prefill_128", "shaders/attention_prefill.comp", &["-DHDMAX=128"]),
         ("attention_prefill_256", "shaders/attention_prefill.comp", &["-DHDMAX=256"]),
         ("attention_prefill_128_f2", "shaders/attention_prefill.comp", &["-DHDMAX=128", "-DFDOT2"]),

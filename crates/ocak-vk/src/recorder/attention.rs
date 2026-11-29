@@ -266,8 +266,18 @@ impl<'a> Recorder<'a> {
             self.dispatch_raw(&self.ctx.pipelines.attention, &[q.buf, kv.buf, page_table.buf, out.buf], bytemuck::cast_slice(&pc), n_heads, 1, 1);
             return;
         }
-        // Split-K: (n_heads x n_splits) partial passes, then a per-head merge.
-        let chunk = attn_split_chunk(n_t);
+        // Split-K: partial passes per (query head, split) -- or per (KV head, split) for all of its
+        // query heads at once (GQA) -- then a per-head merge.
+        let group = n_heads / n_kv_heads.max(1);
+        // (pipeline, workgroups per KV head)
+        let gqa_pipe = if attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 256 && head_dim.is_multiple_of(2) {
+            let hpw = if group <= 4 { 4 } else { attn_gqa_hpw() };
+            let pipe = if hpw == 4 { &self.ctx.pipelines.attention_split_gqa4 } else { &self.ctx.pipelines.attention_split_gqa8 };
+            Some((pipe, group.div_ceil(hpw)))
+        } else {
+            None
+        };
+        let chunk = if gqa_pipe.is_some() { attn_gqa_chunk(n_t) } else { attn_split_chunk(n_t) };
         let n_splits = n_t.div_ceil(chunk);
         let bytes = n_heads as u64 * n_splits as u64 * (head_dim as u64 + 2) * 4;
         assert!(bytes <= ATTN_SCRATCH_BYTES, "attention scratch too small: need {bytes} bytes");
@@ -280,7 +290,10 @@ impl<'a> Recorder<'a> {
         self.scratch_cursor += bytes;
         let scratch = self.ctx.attn_scratch;
         let pc1 = [off_u32(q_off), off_u32(layer_kv_off), off_u32(pt_off), scratch_off, n_heads, n_kv_heads, head_dim, pos, t_start, chunk];
-        self.dispatch_raw(&self.ctx.pipelines.attention_split, &[q.buf, kv.buf, page_table.buf, scratch], bytemuck::cast_slice(&pc1), n_heads, n_splits, 1);
+        match gqa_pipe {
+            Some((pipe, nsub)) => self.dispatch_raw(pipe, &[q.buf, kv.buf, page_table.buf, scratch], bytemuck::cast_slice(&pc1), n_kv_heads * nsub, n_splits, 1),
+            None => self.dispatch_raw(&self.ctx.pipelines.attention_split, &[q.buf, kv.buf, page_table.buf, scratch], bytemuck::cast_slice(&pc1), n_heads, n_splits, 1),
+        }
         self.dep_barrier();
         assert!(n_splits <= 1024, "attention_merge supports <= 1024 splits");
         let pc2 = [scratch_off, off_u32(out_off), head_dim, n_splits];

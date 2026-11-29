@@ -92,6 +92,30 @@ pub(crate) fn attn_split_min_tokens() -> u32 {
     *V.get_or_init(|| std::env::var("OCAK_ATTN_SPLIT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
 }
 /// Tokens per split-K chunk.
+/// GQA split-K decode attention (attention_split_gqa.comp) is on unless OCAK_ATTN_GQA=0.
+pub(crate) fn attn_gqa_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_ATTN_GQA").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Query heads per GQA split-K workgroup: 4 (default) or 8 (OCAK_ATTN_GQA_HPW). Larger groups
+/// are split across several workgroups.
+pub(crate) fn attn_gqa_hpw() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| if std::env::var("OCAK_ATTN_GQA_HPW").ok().as_deref() == Some("8") { 8 } else { 4 })
+}
+
+/// Tokens per GQA split-K workgroup: about 40 splits per context, at least 32 tokens
+/// (OCAK_ATTN_GQA_CHUNK overrides the minimum). Shorter chunks lengthen nothing but the fixed
+/// per-workgroup cost (loading the group's queries, combining partial states) and the merge,
+/// whose cost grows with the split count; longer ones lengthen each wave's dependent per-token
+/// chain. Measured on minicpm5 / Qwen3.5 at 512-1900 tokens.
+pub(crate) fn attn_gqa_chunk(n_t: u32) -> u32 {
+    static C: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let c = *C.get_or_init(|| std::env::var("OCAK_ATTN_GQA_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(32).max(4));
+    c.max(n_t.div_ceil(40))
+}
+
 /// Tokens per split-K decode-attention workgroup for a context of `n_t` tokens. Each of the
 /// workgroup's 8 waves walks its share of the chunk serially, so short chunks keep that dependent
 /// chain short; the split count is capped at 256 so the merge pass stays cheap at long context.
