@@ -434,7 +434,9 @@ void rope_qk_kv_write_meta(
             kbase[i0] = __fmaf_rn(x0, c, -(x1 * s));
             kbase[i1] = __fmaf_rn(x0, s, x1 * c);
         }
-        lds_barrier();
+        // Rotated K is handed to other threads (other waves) through global memory, so this needs
+        // a full block barrier with a memory fence, not lds_barrier() (which only waits for LDS).
+        __syncthreads();
         u32 page = page_table[pos >> 4];
         u32 slot = pos & 15u;
         u32 head_words = kv_q8_head_words(half_hd);
