@@ -302,18 +302,36 @@ impl RadixPager {
     }
 }
 
-/// Host-RAM Q8_0 compressed KV page store for `WarmSleep` teardown and long-context spill.
+/// Host-RAM Q8_0 compressed KV page store (the disk prefix cache's in-memory form).
 /// Compresses each 32-float block into `[f32 scale (4B) + 32 x i8 (32B)]` = 36B (3.55x reduction).
+///
+/// Entries are keyed by their full token prefix (exact matching: a page can only be restored for
+/// the very tokens it was computed from). Restores walk a prefix chain from depth 1 and stop at the
+/// first missing depth, so eviction keeps chains intact: least recently stored first, never a
+/// prefix of the entry being added, and an evicted entry takes its (now unreachable) descendants
+/// with it.
 #[derive(Default)]
 pub struct CompressedKvStore {
-    pages: FxHashMap<Vec<u32>, Vec<u8>>,
+    pages: FxHashMap<Vec<u32>, StoredPage>,
     max_bytes: usize,
+    /// Payload plus key bytes.
     used_bytes: usize,
+    tick: u64,
+}
+
+struct StoredPage {
+    comp: Vec<u8>,
+    /// Store order (higher = more recent).
+    tick: u64,
+}
+
+fn entry_bytes(key: &[u32], comp: &[u8]) -> usize {
+    comp.len() + key.len() * 4
 }
 
 impl CompressedKvStore {
     pub fn new(max_bytes: usize) -> Self {
-        Self { pages: FxHashMap::default(), max_bytes, used_bytes: 0 }
+        Self { pages: FxHashMap::default(), max_bytes, used_bytes: 0, tick: 0 }
     }
 
     pub fn compress_f32(src: &[f32]) -> Vec<u8> {
@@ -341,34 +359,17 @@ impl CompressedKvStore {
 
     pub fn put(&mut self, prefix_key: Vec<u32>, kv_f32: &[f32]) -> bool {
         let comp = Self::compress_f32(kv_f32);
-        if comp.len() > self.max_bytes {
-            return false;
-        }
-        if let Some(old) = self.pages.remove(&prefix_key) {
-            self.used_bytes -= old.len();
-        }
-        while self.used_bytes + comp.len() > self.max_bytes {
-            if let Some(k) = self.pages.keys().next().cloned() {
-                if let Some(v) = self.pages.remove(&k) {
-                    self.used_bytes -= v.len();
-                }
-            } else {
-                break;
-            }
-        }
-        self.used_bytes += comp.len();
-        self.pages.insert(prefix_key, comp);
-        true
+        self.insert_compressed(prefix_key, comp)
     }
 
     /// Decompresses the entry for `prefix_key` into `dst`. Returns false when the entry is missing
     /// or was stored with a different size than `dst` (a page of another model / KV layout).
     pub fn get(&self, prefix_key: &[u32], dst: &mut [f32]) -> bool {
-        if let Some(comp) = self.pages.get(prefix_key) {
-            if !dst.len().is_multiple_of(32) || comp.len() != dst.len() / 32 * 36 {
+        if let Some(e) = self.pages.get(prefix_key) {
+            if !dst.len().is_multiple_of(32) || e.comp.len() != dst.len() / 32 * 36 {
                 return false;
             }
-            Self::decompress_f32(comp, dst);
+            Self::decompress_f32(&e.comp, dst);
             true
         } else {
             false
@@ -379,46 +380,60 @@ impl CompressedKvStore {
     pub fn len(&self) -> usize { self.pages.len() }
     pub fn is_empty(&self) -> bool { self.pages.is_empty() }
 
-    /// Reinserts a page previously returned by `export_compressed`.
-    pub fn insert_compressed(&mut self, key: Vec<u32>, comp: Vec<u8>) {
-        if comp.len() > self.max_bytes {
-            return;
+    /// Stores an already compressed page as the most recent entry, evicting older entries (see
+    /// the type docs) to stay within the budget. Returns false when it does not fit.
+    pub fn insert_compressed(&mut self, key: Vec<u32>, comp: Vec<u8>) -> bool {
+        let need = entry_bytes(&key, &comp);
+        if need > self.max_bytes {
+            return false;
         }
         if let Some(old) = self.pages.remove(&key) {
-            self.used_bytes -= old.len();
+            self.used_bytes -= entry_bytes(&key, &old.comp);
         }
-        while self.used_bytes + comp.len() > self.max_bytes {
-            if let Some(k) = self.pages.keys().next().cloned() {
-                if let Some(v) = self.pages.remove(&k) {
-                    self.used_bytes -= v.len();
-                }
-            } else {
-                break;
+        while self.used_bytes + need > self.max_bytes {
+            if !self.evict_one(&key) {
+                return false;
             }
         }
-        self.used_bytes += comp.len();
-        self.pages.insert(key, comp);
+        self.tick += 1;
+        self.used_bytes += need;
+        self.pages.insert(key, StoredPage { comp, tick: self.tick });
+        true
     }
 
-    pub fn export_compressed(&self) -> Vec<(Vec<u32>, Vec<u8>)> {
-        self.pages.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    /// Evicts the least recently stored entry that is not a prefix of `keep` (which is about to
+    /// be added; its ancestors must stay restorable), together with its descendants.
+    fn evict_one(&mut self, keep: &[u32]) -> bool {
+        let victim = self
+            .pages
+            .iter()
+            .filter(|(k, _)| !keep.starts_with(k))
+            .min_by_key(|(k, e)| (e.tick, std::cmp::Reverse(k.len())))
+            .map(|(k, _)| k.clone());
+        let Some(victim) = victim else { return false };
+        let doomed: Vec<Vec<u32>> = self.pages.keys().filter(|k| k.starts_with(&victim)).cloned().collect();
+        for k in doomed {
+            if let Some(e) = self.pages.remove(&k) {
+                self.used_bytes -= entry_bytes(&k, &e.comp);
+            }
+        }
+        true
     }
-}
 
-/// Serde-friendly form of `CompressedKvStore` (JSON object keys must be strings).
-#[derive(serde::Serialize, serde::Deserialize)]
-struct KvFileStore {
-    /// Identity of the model + KV layout the pages were exported from; a file written for a
-    /// different identity is ignored (and overwritten on the next flush).
-    #[serde(default)]
-    id: String,
-    max_bytes: usize,
-    used_bytes: usize,
-    pages: Vec<(Vec<u32>, Vec<u8>)>,
+    /// Entries from least to most recently stored.
+    fn ordered(&self) -> Vec<(&Vec<u32>, &StoredPage)> {
+        let mut v: Vec<_> = self.pages.iter().collect();
+        v.sort_by_key(|(_, e)| e.tick);
+        v
+    }
 }
 
 /// Disk-backed compressed KV prefix cache. Each entry is keyed by the token prefix whose KV it
 /// holds; entries survive process restarts and can be restored instead of re-prefilling.
+///
+/// Binary file: magic `OCAKKV02`, u32 id length + id bytes, then per entry (least recently stored
+/// first) u32 key length, key u32s, u32 payload length, payload; all little endian. A file with
+/// another magic (e.g. the old JSON format) or id is ignored and replaced on the next flush.
 pub struct KvFileCache {
     path: std::path::PathBuf,
     id: String,
@@ -426,23 +441,53 @@ pub struct KvFileCache {
     dirty: bool,
 }
 
+const KV_FILE_MAGIC: &[u8; 8] = b"OCAKKV02";
+
+/// Parses a cache file into `store` (entries in file order = least recent first).
+fn read_kv_file(bytes: &[u8], id: &str, store: &mut CompressedKvStore) -> Option<()> {
+    struct Rd<'a>(&'a [u8]);
+    impl<'a> Rd<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            if n > self.0.len() {
+                return None;
+            }
+            let (a, b) = self.0.split_at(n);
+            self.0 = b;
+            Some(a)
+        }
+        fn u32(&mut self) -> Option<u32> {
+            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        }
+    }
+    let mut r = Rd(bytes);
+    if r.take(8)? != KV_FILE_MAGIC {
+        return None;
+    }
+    let id_len = r.u32()? as usize;
+    if r.take(id_len)? != id.as_bytes() {
+        return None;
+    }
+    while !r.0.is_empty() {
+        let klen = r.u32()? as usize;
+        let key: Vec<u32> = r.take(klen.checked_mul(4)?)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let clen = r.u32()? as usize;
+        let comp = r.take(clen)?.to_vec();
+        store.insert_compressed(key, comp);
+    }
+    Some(())
+}
+
 impl KvFileCache {
     /// Opens the cache file at `path` for the model/KV layout named by `id`. Entries written under a
     /// different `id` are discarded, so one file can never feed KV of one model into another.
     pub fn open(path: impl Into<std::path::PathBuf>, max_bytes: usize, id: &str) -> Self {
         let path = path.into();
-        let store = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<KvFileStore>(&b).ok())
-            .filter(|f| f.id == id)
-            .map(|f| {
-                let mut s = CompressedKvStore::new(f.max_bytes);
-                for (k, v) in f.pages {
-                    s.insert_compressed(k, v);
-                }
-                s
-            })
-            .unwrap_or_else(|| CompressedKvStore::new(max_bytes));
+        let mut store = CompressedKvStore::new(max_bytes);
+        if let Ok(bytes) = std::fs::read(&path) {
+            if read_kv_file(&bytes, id, &mut store).is_none() {
+                store = CompressedKvStore::new(max_bytes);
+            }
+        }
         Self { path, id: id.to_string(), store, dirty: false }
     }
 
@@ -462,26 +507,32 @@ impl KvFileCache {
     pub fn len(&self) -> usize { self.store.len() }
     pub fn is_empty(&self) -> bool { self.store.is_empty() }
     pub fn used_bytes(&self) -> usize { self.store.used_bytes() }
-    pub fn prefixes(&self) -> Vec<Vec<u32>> { self.store.export_compressed().into_iter().map(|(k, _)| k).collect() }
 
-    /// Writes the cache atomically when it has changed since the last flush.
+    /// Writes the cache atomically (temp file + rename) when it has changed since the last flush.
     pub fn flush(&mut self) -> std::io::Result<()> {
+        use std::io::Write;
         if !self.dirty {
             return Ok(());
         }
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("tmp");
-        let file = KvFileStore {
-            id: self.id.clone(),
-            max_bytes: self.store.max_bytes,
-            used_bytes: self.store.used_bytes(),
-            pages: self.store.export_compressed(),
-        };
-        let bytes = serde_json::to_vec(&file)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&tmp, bytes)?;
+        let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
+        {
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+            w.write_all(KV_FILE_MAGIC)?;
+            w.write_all(&(self.id.len() as u32).to_le_bytes())?;
+            w.write_all(self.id.as_bytes())?;
+            for (key, e) in self.store.ordered() {
+                w.write_all(&(key.len() as u32).to_le_bytes())?;
+                for t in key {
+                    w.write_all(&t.to_le_bytes())?;
+                }
+                w.write_all(&(e.comp.len() as u32).to_le_bytes())?;
+                w.write_all(&e.comp)?;
+            }
+            w.flush()?;
+        }
         std::fs::rename(tmp, &self.path)?;
         self.dirty = false;
         Ok(())
@@ -578,11 +629,63 @@ mod tests {
     }
 
     #[test]
+    fn compressed_store_eviction_keeps_restore_chains_intact() {
+        let page = vec![0.5f32; 64];
+        let one = (64 / 32) * 36;
+        let chain = |base: u32, depth: usize| -> Vec<u32> { (0..depth as u32 * 16).map(|i| base + i).collect() };
+        // Budget for exactly three pages (payload + 16..48 key words).
+        let mut st = CompressedKvStore::new(3 * one + (16 + 32 + 48) * 4);
+        assert!(st.put(chain(1000, 1), &page));
+        assert!(st.put(chain(1000, 2), &page));
+        assert!(st.put(chain(5000, 1), &page));
+        // New chain needs room: the oldest chain (1000) is evicted whole, never 5000's depth 1.
+        assert!(st.put(chain(5000, 2), &page));
+        assert!(st.put(chain(5000, 3), &page));
+        let mut buf = vec![0f32; 64];
+        assert!(!st.get(&chain(1000, 1), &mut buf) && !st.get(&chain(1000, 2), &mut buf));
+        for d in 1..=3 {
+            assert!(st.get(&chain(5000, d), &mut buf), "depth {d} of the current chain");
+        }
+        // A chain deeper than the budget does not evict its own ancestors.
+        assert!(!st.put(chain(5000, 4), &page));
+        for d in 1..=3 {
+            assert!(st.get(&chain(5000, d), &mut buf));
+        }
+    }
+
+    #[test]
+    fn disk_cache_binary_roundtrip_keeps_store_order() {
+        let dir = std::env::temp_dir().join(format!("ocak-kv-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.bin");
+        let page = vec![0.25f32; 64];
+        let one = (64 / 32) * 36 + 16 * 4;
+        {
+            let mut c = KvFileCache::open(&path, 2 * one, "m");
+            assert!(c.put(&seq(1, 16), &page));
+            assert!(c.put(&seq(100, 16), &page));
+            c.flush().unwrap();
+        }
+        let mut c = KvFileCache::open(&path, 2 * one, "m");
+        assert_eq!(c.len(), 2);
+        // The reopened store keeps the order: adding one more evicts the oldest (seq 1).
+        assert!(c.put(&seq(200, 16), &page));
+        let mut buf = vec![0f32; 64];
+        assert!(!c.get(&seq(1, 16), &mut buf));
+        assert!(c.get(&seq(100, 16), &mut buf) && c.get(&seq(200, 16), &mut buf));
+        // A truncated file is ignored rather than half-loaded.
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 5]).unwrap();
+        assert!(KvFileCache::open(&path, 2 * one, "m").is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn compressed_kv_q8_roundtrip_and_budget() {
         let kv: Vec<f32> = (0..1024).map(|i| ((i as f32) * 0.13).sin() * 2.5).collect();
         let mut store = CompressedKvStore::new(4096);
         assert!(store.put(vec![1, 2, 3], &kv));
-        assert_eq!(store.used_bytes(), (1024 / 32) * 36);
+        assert_eq!(store.used_bytes(), (1024 / 32) * 36 + 3 * 4);
         let mut out = vec![0f32; 1024];
         assert!(store.get(&[1, 2, 3], &mut out));
         let max_err = kv.iter().zip(&out).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
