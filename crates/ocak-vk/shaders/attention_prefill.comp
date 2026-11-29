@@ -16,11 +16,10 @@ float fdot2mix(f16vec2 a, f16vec2 b, float c);
 #ifndef HDMAX
 #define HDMAX 128
 #endif
-#if HDMAX > 128
+// 16-key tiles for both head sizes: with HDMAX 128, BK = 32 needed ~42 KB of LDS per workgroup
+// (3 per WGP); BK = 16 (~29 KB) fits 4 and was 11% faster. HDMAX 256 with BK = 8 was 30% slower
+// (its LDS is dominated by the Q tile, so occupancy does not improve).
 #define BK 16u
-#else
-#define BK 32u
-#endif
 #define R 64u
 #define HHD (uint(HDMAX) / 2u)   // packed f16x2 per row
 #define KPT (BK / 4u)      // keys per lane

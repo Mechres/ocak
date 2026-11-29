@@ -114,6 +114,7 @@ experiments are not repeated. Keep it up to date when you try something new: add
 | GQA split-K decode attention (`attention_split_gqa.comp`, GMAX=4/8): one workgroup per (KV head, up to 4 query heads, split) loads and dequantizes each Q8 K/V row once for the group; 4 waves, chunk max(32, n_t/40) tokens (~40 splits); `OCAK_ATTN_GQA=0` restores the per-query-head kernel | decode at 5.5k context: minicpm5 (16q/2kv) 106.7 -> 125.6 tok/s (+18%), Qwen3.5-4B 93.3 -> 98.5 (+5.6%); at 512-1024: minicpm +2-4%, Qwen +0.5-1%, Qwen3.8-27B +0.5-1%; counting to 1000 identical |
 | Prefill chunk 512 tokens (was 256) for models whose file is at most half of VRAM; larger ones keep 256 (activation buffers cost ~0.3-0.6 MB per token). Grid profile on minicpm5: the k/v matmuls (m = 256) ran 8 workgroups (16 with split-K) per 256-token chunk on 40 CUs, 1.8x llama.cpp's per-512 time | prefill +3-8% (minicpm5 2500 -> 2705, LFM3 +6%, LFM2.5 +4%, Qwen3.5-4B / Qwopus / Ornith +3-4%); 27B models unchanged (256); greedy identical except Ornith (hybrid DeltaNet chunk boundary moves; MTP still lossless) |
 | Last layer of a batched prefill: FFN only for the chunk's final row when only the final token's logits / hidden are read, and skipped for non-final chunks (llama.cpp does the same; its op table shows 82 gate/up matmuls + 2 matvecs for 42 layers). Paths that collect every row's hidden state (MTP warmup, verify) keep the full layer | prefill +1.1-2.3% (minicpm5 2714 -> 2749, LFM2.5 +2.2%, Qwen3.5-4B +1.6%, Qwen3.8-27B +1.1%); greedy output identical on 5 models incl. a 500-token prompt |
+| Prefill attention (hd 128): 16-key tiles instead of 32 (LDS ~42 -> ~29 KB per workgroup, 4 instead of 3 per WGP), after hoisting the staging index math out of the tile loop | serialized kernel 381 -> 317 us at 512 tokens, but end to end much more (overlap with neighbouring dispatches): minicpm5 prefill 2875 -> 3194 tok/s at 512 tokens (with the last-layer skip), 1745 -> 2125 at 5.5k (+22%); vs llama.cpp now -5% at both 512 (3194 vs 3368) and 4096 tokens (2450 vs 2571) |
 | `attention_merge`: subgroupMax/subgroupAdd instead of two 7-step LDS tree reductions, and 4 independent accumulators in the per-dim loop over splits (one serial load chain before) | merge 8.2 -> 3.1 us at 40 splits, 12.8 -> 4.5 us at 80 (minicpm5, serialized profile) |
 | int8 matvec in 8-token groups for 9..31-token batches (short prompts; used to fall back to the old 8-token float kernels at ~1.4 ms per call) | Qwen3.8 IQ2_S 12-token prompt 22 -> 115 tok/s; Qwen3.5-4B 219 -> 337 |
 | MTP verify with device-side argmax for plain greedy sampling (no 2 x vocab logits download / CPU sampling) | verify host overhead 6.7 -> ~1.4 ms; Qwen3.8 IQ2_S (borrowed head) 40.4 -> 46.8 tok/s, Q2_K 32 -> 38 |
@@ -191,6 +192,7 @@ on HIP needs ~250 MiB of HIP overhead cut.
 | GQA decode attention with all 8 query heads of a group in one workgroup (GMAX=8, `OCAK_ATTN_GQA_HPW=8`) | minicpm5 (group 8) slower than two 4-head workgroups (p1024: 144.8-152.5 vs 151.3-154.4 tok/s), worse than the old kernel at small chunks | 8 serial clustered-add reductions per token and ~2x the VGPRs (q + acc for 8 heads); per-workgroup combine loops over 8 heads |
 | GQA decode attention: chunk from a workgroup-count target (n_splits = target / n_kv_heads) | best target differed per model (80 for 2 KV heads, 160 for 4) | both optima were the same ~26-token chunk at 1024 context, so the chunk itself is the right knob |
 | GQA decode attention with 2 or 8 waves per workgroup (vs 4) | 2 waves: up to 2x slower at long chunks; 8 waves: idle waves at short chunks | 4 waves x ~6-8 tokens each balanced the per-token chain against workgroup overhead |
+| Prefill attention hd 256 with 8-key tiles | 30% slower (990 -> 1307 us) | its LDS is dominated by the 64 x 129-word Q tile, so occupancy does not improve; only the per-tile overhead grows |
 | qmm_q8 ACT256: int32 accumulation of `ia * weight_scale` (Nov 2026) | not built | `wsd` only holds the scales of the current 32-column block, so there is no lookahead for a per-256-group integer scale; a fixed scale either rounds small f16 block scales to zero or overflows int32 across blocks, and ACO emits quarter-rate `v_mul_lo_u32` unless operand ranges are provable |
 
 ### Prefill matmul ISA (RADV_DEBUG=shaders, qmm_q8 non-SCALE16 main loop, Nov 2026)
@@ -217,8 +219,7 @@ Prefill attention (timing-only experiments): without the per-tile K/V loads the 
 instead of 381 us; dropping the Q8 scale loads alone changes nothing (cached). Hoisting the
 per-thread staging indices (division by the runtime head size) out of the tile loop gave 381 ->
 366 us (hd 256: 1073 -> 990 us); the rest is load latency the next-tile prefetch does not hide at
-~42 KB LDS per workgroup (low occupancy). Next idea there: smaller LDS footprint (f16 P, Q in
-registers for fewer rows) so two workgroups fit per CU.
+~42 KB LDS per workgroup (low occupancy). Done: 16-key tiles for hd 128 (see What worked).
 
 ## Open ideas (not tried yet)
 
