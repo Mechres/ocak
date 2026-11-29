@@ -72,7 +72,14 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         .unwrap_or(true);
     let chat_msgs = anthropic_to_chat(&req);
     let started_in_think = fam == ocak_tok::TemplateFamily::Xing && enable_thinking;
-    let prompt = render(fam, &chat_msgs, true, enable_thinking);
+    let mut prompt = render(fam, &chat_msgs, true, enable_thinking);
+    // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
+    let call_prefix = if has_tools && !started_in_think {
+        tools::ToolChoice::parse(req.tool_choice.as_ref()).prefill().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    prompt.push_str(&call_prefix);
     // Count the prompt up front: `message_start` must carry the real input size (Claude Code uses
     // it to decide when to compact), and a prompt that does not fit must be rejected with the
     // standard "prompt is too long" error rather than silently trimmed (which would drop the
@@ -123,7 +130,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 return;
             }
             let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
-            let mut gate = tools::ToolCallGate::new(has_tools);
+            let mut gate = if call_prefix.is_empty() { tools::ToolCallGate::new(has_tools) } else { tools::ToolCallGate::in_call() };
             let mut cur_block_idx = 0usize;
             let mut cur_block_kind: Option<&'static str> = None;
             loop {
@@ -214,7 +221,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                         let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
                     }
                     if has_tools {
-                        let (_, answer) = reasoning::split_reasoning(&gr.text, started_in_think);
+                        let (_, answer) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
                         let (clean, calls) = tools::parse_tool_calls(&answer, "toolu_");
                         let mut idx = if cur_block_kind.is_some() { cur_block_idx + 1 } else { 0 };
                         // Text after the calls (or a malformed call kept as text) was not streamed.
@@ -283,7 +290,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 _ if gr.stop_sequence.is_some() => "stop_sequence",
                 _ => "end_turn",
             };
-            let (r_opt, answer) = reasoning::split_reasoning(&gr.text, started_in_think);
+            let (r_opt, answer) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
             let mut blocks = Vec::new();
             if let Some(r_txt) = r_opt {
                 blocks.push(json!({ "type": "thinking", "thinking": r_txt, "signature": signature }));

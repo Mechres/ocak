@@ -203,6 +203,10 @@ pub(crate) async fn chat_completions(
     if think_opened {
         prompt.push_str("<think>\n");
     }
+    let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened;
+    // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
+    let call_prefix = if has_tools && !started_in_think { tool_choice.prefill().unwrap_or_default() } else { String::new() };
+    prompt.push_str(&call_prefix);
     let greq = GenRequest {
         prompt,
         parse_special: true,
@@ -216,7 +220,6 @@ pub(crate) async fn chat_completions(
         thinking: req.reasoning_max_tokens.map(|m| ThinkingCfg { max_tokens: m }),
     };
 
-    let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened;
     if req.stream {
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(1024);
         let (tok_tx, mut tok_rx) = mpsc::channel::<String>(1024);
@@ -235,7 +238,7 @@ pub(crate) async fn chat_completions(
             // `<tool_call>` tag starts (a possible tag start is held back); the calls are parsed
             // from the full text at the end.
             let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
-            let mut gate = tools::ToolCallGate::new(has_tools);
+            let mut gate = if call_prefix.is_empty() { tools::ToolCallGate::new(has_tools) } else { tools::ToolCallGate::in_call() };
             loop {
                 let piece = tokio::select! {
                     p = tok_rx.recv() => match p { Some(p) => p, None => break },
@@ -279,7 +282,7 @@ pub(crate) async fn chat_completions(
                     FinishReason::Stop | FinishReason::Cancelled => "stop",
                 });
                 if has_tools {
-                    let (_, answer) = reasoning::split_reasoning(&gr.text, started_in_think);
+                    let (_, answer) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
                     let (clean, calls) = tools::parse_tool_calls(&answer, "call_");
                     // Text after the first tool call (or of a malformed one) was not streamed.
                     let rest = gate.unstreamed(&clean);
@@ -360,7 +363,7 @@ pub(crate) async fn chat_completions(
         Ok(Err(e)) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let (reasoning_opt, answer_text) = reasoning::split_reasoning(&gr.text, started_in_think);
+    let (reasoning_opt, answer_text) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
     let (mut msg_obj, finish_reason) = if has_tools {
         let (clean, calls) = tools::parse_tool_calls(&answer_text, "call_");
         if !calls.is_empty() {

@@ -86,6 +86,18 @@ impl ToolChoice {
         }
     }
 
+    /// Assistant-turn prefill that forces the call when the reply starts with the answer (not
+    /// inside an open reasoning block): a named tool gets `<tool_call>` plus its name, so the model
+    /// can only write the arguments; "required" gets the bare tag and the model picks the tool.
+    /// The prefill is prepended to the generated text before parsing.
+    pub fn prefill(&self) -> Option<String> {
+        match self {
+            Self::Required => Some("<tool_call>\n".to_string()),
+            Self::Named(n) => Some(format!("<tool_call>\n{{\"name\": {}, \"arguments\": ", serde_json::to_string(n).ok()?)),
+            _ => None,
+        }
+    }
+
     /// Appends the "must call" instruction to the tools system message (models without
     /// constrained decoding follow it reliably enough; nothing is forced).
     pub fn instruct(&self, msgs: &mut [ChatMessage]) {
@@ -262,6 +274,13 @@ impl ToolCallGate {
         Self { filter: has_tools.then(|| ocak_engine::stop::StopFilter::new(&["<tool_call>".to_string()])), streamed: String::new() }
     }
 
+    /// The reply was prefilled with an open `<tool_call>`: nothing is streamed as text.
+    pub fn in_call() -> Self {
+        let mut f = ocak_engine::stop::StopFilter::new(&["<tool_call>".to_string()]);
+        let _ = f.push("<tool_call>");
+        Self { filter: Some(f), streamed: String::new() }
+    }
+
     /// Text of `delta` that may be streamed now.
     pub fn push(&mut self, delta: &str) -> String {
         let out = match &mut self.filter {
@@ -290,6 +309,25 @@ impl ToolCallGate {
     }
 }
 
+/// One call object `{"name": .., "arguments" | "input": ..}`, optionally in a code fence.
+/// Arguments given as a JSON string must parse: running the tool with `{}` instead would silently
+/// drop what the model asked for, so such a call is rejected (and stays text).
+fn parse_call_json(inner: &str, id_prefix: &str) -> Option<ParsedToolCall> {
+    let mut inner = inner;
+    if let Some(stripped) = inner.strip_prefix("```json").or_else(|| inner.strip_prefix("```")) {
+        inner = stripped.trim().trim_end_matches("```").trim();
+    }
+    let v = serde_json::from_str::<Value>(inner).ok()?;
+    let name = v.get("name")?.as_str()?;
+    let arguments = match v.get("arguments").or_else(|| v.get("input")) {
+        Some(Value::String(s)) => serde_json::from_str(s).ok()?,
+        Some(obj) => obj.clone(),
+        None => json!({}),
+    };
+    let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
+    Some(ParsedToolCall { id, name: name.to_string(), arguments })
+}
+
 pub fn parse_tool_calls(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolCall>) {
     let mut calls = Vec::new();
     let mut clean = String::with_capacity(text.len());
@@ -298,31 +336,21 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolC
         clean.push_str(&rest[..start]);
         let after = &rest[start + "<tool_call>".len()..];
         let Some(end) = after.find("</tool_call>") else {
-            // Unclosed tag: leave untouched
-            clean.push_str(&rest[start..]);
+            // Unclosed tag at the end of the reply: some models stop right after the call's JSON
+            // (seen with a forced tool_choice prefill). Accept it when the rest is a complete
+            // call object; otherwise leave the text untouched.
+            if let Some(call) = parse_call_json(after.trim(), id_prefix) {
+                calls.push(call);
+            } else {
+                clean.push_str(&rest[start..]);
+            }
             rest = "";
             break;
         };
-        let mut inner = after[..end].trim();
-        if let Some(stripped) = inner.strip_prefix("```json").or_else(|| inner.strip_prefix("```")) {
-            inner = stripped.trim().trim_end_matches("```").trim();
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(inner) {
-            if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
-                // Arguments given as a JSON string must parse: running the tool with `{}` instead
-                // would silently drop what the model asked for, so a malformed call stays text.
-                let arguments = match v.get("arguments").or_else(|| v.get("input")) {
-                    Some(Value::String(s)) => serde_json::from_str(s).ok(),
-                    Some(obj) => Some(obj.clone()),
-                    None => Some(json!({})),
-                };
-                if let Some(arguments) = arguments {
-                    let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
-                    calls.push(ParsedToolCall { id, name: name.to_string(), arguments });
-                    rest = &after[end + "</tool_call>".len()..];
-                    continue;
-                }
-            }
+        if let Some(call) = parse_call_json(after[..end].trim(), id_prefix) {
+            calls.push(call);
+            rest = &after[end + "</tool_call>".len()..];
+            continue;
         }
         clean.push_str(&rest[start..start + "<tool_call>".len() + end + "</tool_call>".len()]);
         rest = &after[end + "</tool_call>".len()..];
@@ -334,6 +362,28 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unclosed_final_call_is_accepted_only_when_complete() {
+        let (clean, calls) = parse_tool_calls("<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": 1}}\n", "call_");
+        assert_eq!((clean.as_str(), calls.len()), ("", 1));
+        let t = "<tool_call>\n{\"name\": \"f\", \"argu";
+        let (clean, calls) = parse_tool_calls(t, "call_");
+        assert_eq!((clean.as_str(), calls.len()), (t, 0));
+    }
+
+    #[test]
+    fn named_prefill_parses_as_a_call() {
+        let pre = ToolChoice::Named("get_time".into()).prefill().unwrap();
+        let generated = "{\"city\": \"Tokyo\"}}\n</tool_call>";
+        let (clean, calls) = parse_tool_calls(&format!("{pre}{generated}"), "call_");
+        assert!(clean.is_empty());
+        assert_eq!(calls[0].name, "get_time");
+        assert_eq!(calls[0].arguments, json!({"city": "Tokyo"}));
+        let mut g = ToolCallGate::in_call();
+        assert_eq!(g.push("anything"), "");
+        assert_eq!(g.flush(), "");
+    }
 
     #[test]
     fn tool_choice_parsing_and_filtering() {
