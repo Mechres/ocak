@@ -1441,7 +1441,7 @@ struct JsonGate {
 
 impl JsonGate {
     fn new(prompt_in_think: bool, think_close: Option<u32>) -> Self {
-        Self { g: JsonGrammar::new(), wait_close: think_close.filter(|_| prompt_in_think) }
+        Self { g: JsonGrammar::new_object(), wait_close: think_close.filter(|_| prompt_in_think) }
     }
 
     fn mask_logits(&self, tok: &Tokenizer, logits: &mut [f32]) {

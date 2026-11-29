@@ -63,8 +63,15 @@ pub struct JsonGrammar {
     /// Last vocabulary mask (bit set = token allowed) and the exact grammar state it was built
     /// for: inside strings / numbers consecutive tokens usually see the same state, so masking is
     /// a bitset apply instead of stepping every token's bytes.
-    mask_cache: std::cell::RefCell<Option<MaskCache>>,
+    mask_cache: std::cell::RefCell<Vec<MaskCache>>,
+    /// The document must be an object (OpenAI `json_object` mode); otherwise any JSON value.
+    top_object: bool,
 }
+
+/// Masks kept per grammar: JSON output keeps returning to the same few structural states
+/// (after a value, expecting a key, ...), which all missed a single-entry cache (1-3 ms to rebuild
+/// at a 248k vocabulary vs 0.24 ms to apply). ~31 KB each at that vocabulary size.
+const MASK_CACHE_ENTRIES: usize = 32;
 
 #[derive(Debug, Clone)]
 struct MaskCache {
@@ -103,7 +110,14 @@ impl Default for JsonGrammar {
 
 impl JsonGrammar {
     pub fn new() -> Self {
-        Self { stack: Vec::new(), state: State::ExpectValue, mask_cache: std::cell::RefCell::new(None) }
+        Self { stack: Vec::new(), state: State::ExpectValue, mask_cache: Default::default(), top_object: false }
+    }
+
+    /// Grammar whose document must be a JSON object (OpenAI `json_object` mode): otherwise a
+    /// model may answer with a bare number or string, which is valid JSON but not what clients
+    /// parse.
+    pub fn new_object() -> Self {
+        Self { top_object: true, ..Self::new() }
     }
 
     pub fn is_complete(&self) -> bool {
@@ -240,6 +254,9 @@ impl JsonGrammar {
                 if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
                     return true;
                 }
+                if self.top_object && self.stack.is_empty() && b != b'{' {
+                    return false;
+                }
                 if let Some(&Frame::ArrayValueOrEnd) = self.stack.last() {
                     if b == b']' {
                         self.stack.pop();
@@ -348,11 +365,20 @@ impl JsonGrammar {
     pub fn mask_logits(&self, tok: &Tokenizer, logits: &mut [f32]) {
         let n = logits.len();
         let mut cache = self.mask_cache.borrow_mut();
-        let hit = matches!(&*cache, Some(c) if c.state == self.state && c.stack == self.stack && c.bits.len() == n.div_ceil(64));
-        if !hit {
-            *cache = Some(MaskCache { stack: self.stack.clone(), state: self.state, bits: self.build_mask(tok, n) });
+        let words = n.div_ceil(64);
+        match cache.iter().position(|c| c.state == self.state && c.stack == self.stack && c.bits.len() == words) {
+            Some(0) => {}
+            Some(i) => {
+                let e = cache.remove(i);
+                cache.insert(0, e);
+            }
+            None => {
+                let e = MaskCache { stack: self.stack.clone(), state: self.state, bits: self.build_mask(tok, n) };
+                cache.insert(0, e);
+                cache.truncate(MASK_CACHE_ENTRIES);
+            }
         }
-        let bits = &cache.as_ref().unwrap().bits;
+        let bits = &cache[0].bits;
         for (wi, &word) in bits.iter().enumerate() {
             let base = wi << 6;
             if word == u64::MAX {
@@ -380,7 +406,7 @@ impl JsonGrammar {
     pub(crate) fn build_mask(&self, tok: &Tokenizer, n: usize) -> Vec<u64> {
         let mut bits = vec![0u64; n.div_ceil(64)];
         let complete = self.is_complete();
-        let mut g = JsonGrammar { stack: Vec::with_capacity(self.stack.len() + 8), state: self.state, mask_cache: Default::default() };
+        let mut g = JsonGrammar { stack: Vec::with_capacity(self.stack.len() + 8), state: self.state, mask_cache: Default::default(), top_object: self.top_object };
         let reset = |g: &mut JsonGrammar| {
             g.stack.clear();
             g.stack.extend_from_slice(&self.stack);
@@ -447,6 +473,20 @@ impl JsonGrammar {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn object_mode_rejects_bare_values_at_top_level() {
+        let feed = |g: &mut super::JsonGrammar, s: &str| s.bytes().all(|b| g.feed_byte(b));
+        let mut g = super::JsonGrammar::new_object();
+        assert!(!feed(&mut g, "1.1"), "a bare number is not an object");
+        let mut g = super::JsonGrammar::new_object();
+        assert!(!feed(&mut g, "[1]"));
+        let mut g = super::JsonGrammar::new_object();
+        assert!(feed(&mut g, "  {\"a\": [1, {\"b\": 2}], \"c\": \"d\"}") && g.is_complete());
+        // Nested values may be anything; only the document itself must be an object.
+        let mut g = super::JsonGrammar::new();
+        assert!(feed(&mut g, "1.1"));
+    }
+
     use super::JsonGrammar;
 
     fn accepts(doc: &[u8]) -> bool {
