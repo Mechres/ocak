@@ -178,6 +178,8 @@ on HIP needs ~250 MiB of HIP overhead cut.
 | GPU token-embedding lookup for HIP Xing / Inkling | not done | Xing's embedding (IQ3_S, untied from the output head) is not on the GPU; uploading it costs ~230 MB of VRAM/GTT on a card that already spills expert layers, to save one CPU row dequant (~µs) per token |
 | Pitfall: changing `add_rms_norm` / `rms_norm` thread counts independently | broke lossless MTP (text changed with MTP on) | different reduction order in decode vs verify; int8 quantization amplifies the last-bit difference |
 | Driver note | RADV/ACO (Mesa 26.2.6) segfaulted compiling a qmm_q8 variant with a vec4 shared array whose components went unused | scalar shared arrays avoid it |
+| MLA prefill: transpose value half in LDS for 16-byte reads (Nov 2026) | slower: Xing IQ3_XXS prefill 974-989 -> 900-906 tok/s | the transposed staging adds more traffic than the 16 -> 4 LDS-read reduction saves; same result as the earlier 16-byte LDS-read attempt |
+| qmm_q8 ACT256: int32 accumulation of `ia * weight_scale` (Nov 2026) | not built | `wsd` only holds the scales of the current 32-column block, so there is no lookahead for a per-256-group integer scale; a fixed scale either rounds small f16 block scales to zero or overflows int32 across blocks, and ACO emits quarter-rate `v_mul_lo_u32` unless operand ranges are provable |
 
 ### Prefill matmul ISA (RADV_DEBUG=shaders, qmm_q8 non-SCALE16 main loop, Nov 2026)
 
