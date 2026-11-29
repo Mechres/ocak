@@ -361,8 +361,13 @@ impl CompressedKvStore {
         true
     }
 
+    /// Decompresses the entry for `prefix_key` into `dst`. Returns false when the entry is missing
+    /// or was stored with a different size than `dst` (a page of another model / KV layout).
     pub fn get(&self, prefix_key: &[u32], dst: &mut [f32]) -> bool {
         if let Some(comp) = self.pages.get(prefix_key) {
+            if !dst.len().is_multiple_of(32) || comp.len() != dst.len() / 32 * 36 {
+                return false;
+            }
             Self::decompress_f32(comp, dst);
             true
         } else {
@@ -403,6 +408,10 @@ impl CompressedKvStore {
 /// Serde-friendly form of `CompressedKvStore` (JSON object keys must be strings).
 #[derive(serde::Serialize, serde::Deserialize)]
 struct KvFileStore {
+    /// Identity of the model + KV layout the pages were exported from; a file written for a
+    /// different identity is ignored (and overwritten on the next flush).
+    #[serde(default)]
+    id: String,
     max_bytes: usize,
     used_bytes: usize,
     pages: Vec<(Vec<u32>, Vec<u8>)>,
@@ -412,16 +421,20 @@ struct KvFileStore {
 /// holds; entries survive process restarts and can be restored instead of re-prefilling.
 pub struct KvFileCache {
     path: std::path::PathBuf,
+    id: String,
     store: CompressedKvStore,
     dirty: bool,
 }
 
 impl KvFileCache {
-    pub fn open(path: impl Into<std::path::PathBuf>, max_bytes: usize) -> Self {
+    /// Opens the cache file at `path` for the model/KV layout named by `id`. Entries written under a
+    /// different `id` are discarded, so one file can never feed KV of one model into another.
+    pub fn open(path: impl Into<std::path::PathBuf>, max_bytes: usize, id: &str) -> Self {
         let path = path.into();
         let store = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<KvFileStore>(&b).ok())
+            .filter(|f| f.id == id)
             .map(|f| {
                 let mut s = CompressedKvStore::new(f.max_bytes);
                 for (k, v) in f.pages {
@@ -430,7 +443,7 @@ impl KvFileCache {
                 s
             })
             .unwrap_or_else(|| CompressedKvStore::new(max_bytes));
-        Self { path, store, dirty: false }
+        Self { path, id: id.to_string(), store, dirty: false }
     }
 
     pub fn put(&mut self, prefix: &[u32], kv_f32: &[f32]) -> bool {
@@ -461,6 +474,7 @@ impl KvFileCache {
         }
         let tmp = self.path.with_extension("tmp");
         let file = KvFileStore {
+            id: self.id.clone(),
             max_bytes: self.store.max_bytes,
             used_bytes: self.store.used_bytes(),
             pages: self.store.export_compressed(),
@@ -545,15 +559,21 @@ mod tests {
         let path = dir.join("cache.json");
         let kv: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.07).sin() * 3.0).collect();
         {
-            let mut cache = KvFileCache::open(&path, 1 << 20);
+            let mut cache = KvFileCache::open(&path, 1 << 20, "m");
             assert!(cache.put(&[7, 8, 9], &kv));
             cache.flush().unwrap();
         }
-        let cache = KvFileCache::open(&path, 1 << 20);
+        let cache = KvFileCache::open(&path, 1 << 20, "m");
         let mut out = vec![0f32; kv.len()];
         assert!(cache.get(&[7, 8, 9], &mut out));
         let err = kv.iter().zip(&out).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
         assert!(err < 0.02, "roundtrip error {err}");
+        // A page of a different size (other model / KV layout) is rejected, not half-copied.
+        let mut wrong = vec![0f32; kv.len() * 2];
+        assert!(!cache.get(&[7, 8, 9], &mut wrong));
+        // A file written for another model identity is ignored.
+        let other = KvFileCache::open(&path, 1 << 20, "other-model");
+        assert!(other.is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -163,10 +163,13 @@ pub struct NativeEngine {
     vram_bytes: u64,
     kv_cache_path: Option<PathBuf>,
     kv_cache_loaded: bool,
+    model_path: PathBuf,
+    model_len: u64,
 }
 
 impl NativeEngine {
     pub fn load(path: impl AsRef<Path>, opts: EngineOptions) -> Result<Self, EngineError> {
+        let model_path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
         let g = Arc::new(GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?);
         let cfg = ModelConfig::from_gguf(&g)?;
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
@@ -338,10 +341,17 @@ impl NativeEngine {
             vram_bytes,
             kv_cache_path: std::env::var("OCAK_KV_CACHE_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
             kv_cache_loaded: false,
+            model_len: g.file_len(),
+            model_path,
         })
     }
 
     pub fn has_mtp(&self) -> bool { self.mtp.is_some() }
+    /// Overrides `OCAK_KV_CACHE_FILE` (disk-backed prefix cache) for this engine.
+    pub fn set_kv_cache_file(&mut self, path: Option<PathBuf>) {
+        self.kv_cache_path = path;
+        self.kv_cache_loaded = false;
+    }
     pub fn supports_multi_slot(&self) -> bool { !self.cfg.is_hybrid }
 
     pub fn backend_name(&self) -> &str { &self.backend_name }
@@ -352,7 +362,7 @@ impl NativeEngine {
     pub fn pager_stats(&self) -> PagerStats { self.pager.stats() }
     /// Persists all cached KV prefixes into a compressed disk cache.
     pub fn save_kv_cache(&self, path: &Path) -> Result<usize, EngineError> {
-        let mut cache = KvFileCache::open(path, 512 * 1024 * 1024);
+        let mut cache = KvFileCache::open(path, 512 * 1024 * 1024, &self.kv_cache_id());
         let kv_dim = self.cfg.kv_dim();
         let per_layer = 2 * PAGE_TOKENS * kv_dim;
         let mut page = vec![0f32; per_layer * self.cfg.n_kv_layers];
@@ -369,33 +379,66 @@ impl NativeEngine {
         Ok(saved)
     }
 
-    /// Restores cached prefixes that match the beginning of `tokens`.
+    /// Identity stamped into the disk KV cache: pages are only valid for the same model file
+    /// and KV layout (format, layer count, row width).
+    fn kv_cache_id(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            self.model_path.display(),
+            self.model_len,
+            self.cfg.arch,
+            self.kv_format,
+            self.cfg.n_kv_layers,
+            self.cfg.kv_dim()
+        )
+    }
+
+    /// Restores the longest cached chain of prefix pages that matches the beginning of `tokens`.
+    /// Pages are restored in depth order (16, 32, ... tokens) and inserted as one radix chain, so
+    /// every page lands under the node for its own token range; restoring stops at the first
+    /// missing depth.
     pub fn load_kv_cache(&mut self, path: &Path, tokens: &[u32]) -> Result<usize, EngineError> {
-        let cache = KvFileCache::open(path, 512 * 1024 * 1024);
+        if self.cfg.is_hybrid {
+            // Hybrid models never reuse KV prefixes (their recurrent state is not cached).
+            return Ok(0);
+        }
+        let cache = KvFileCache::open(path, 512 * 1024 * 1024, &self.kv_cache_id());
+        if cache.is_empty() {
+            return Ok(0);
+        }
         let kv_dim = self.cfg.kv_dim();
         let per_layer = 2 * PAGE_TOKENS * kv_dim;
         let mut page = vec![0f32; per_layer * self.cfg.n_kv_layers];
-        let mut restored = 0;
-        let prefixes = cache.prefixes();
-        eprintln!("ocak: KV cache {} entries, prompt {} tokens", prefixes.len(), tokens.len());
-        for prefix in prefixes {
-            if prefix.is_empty() || prefix.len() % PAGE_TOKENS != 0 || prefix.len() > tokens.len()
-                || tokens[..prefix.len()] != prefix[..]
-            {
-                continue;
+        let mut chain = Vec::new();
+        // Leave the last token to the forward pass (it needs logits), like prefix matching does.
+        let max_depth = tokens.len().saturating_sub(1) / PAGE_TOKENS;
+        let mut result = Ok(());
+        for depth in 1..=max_depth {
+            if !cache.get(&tokens[..depth * PAGE_TOKENS], &mut page) {
+                break;
             }
-            if !cache.get(&prefix, &mut page) {
-                continue;
-            }
+            // Pages already in `chain` hold a reference, so allocation never evicts them.
             let Some(pid) = self.pager.alloc_page() else { break };
+            chain.push(pid);
             for layer in 0..self.cfg.n_kv_layers {
-                self.exec.import_kv_page(layer, pid, kv_dim, &page[layer * per_layer..(layer + 1) * per_layer])?;
+                if let Err(e) = self.exec.import_kv_page(layer, pid, kv_dim, &page[layer * per_layer..(layer + 1) * per_layer]) {
+                    result = Err(e);
+                    break;
+                }
             }
-            self.pager.insert_prefix(&prefix, &[pid]);
-            self.pager.release(&[pid]);
-            restored += 1;
+            if result.is_err() {
+                chain.pop();
+                self.pager.release(&[pid]);
+                break;
+            }
         }
-        Ok(restored)
+        let restored = chain.len();
+        if restored > 0 {
+            self.pager.insert_prefix(&tokens[..restored * PAGE_TOKENS], &chain);
+            self.pager.release(&chain);
+        }
+        eprintln!("ocak: KV cache {} entries, restored {restored} pages for a {}-token prompt", cache.len(), tokens.len());
+        result.map(|_| restored)
     }
 
     pub fn clear_kv(&mut self) {
@@ -505,7 +548,7 @@ impl NativeEngine {
             if !self.kv_cache_loaded {
                 self.kv_cache_loaded = true;
                 match self.load_kv_cache(&path, &tokens) {
-                    Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV prefixes from {}", path.display()),
+                    Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
                     Ok(_) => {}
                     Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
                 }
@@ -1092,7 +1135,7 @@ impl NativeEngine {
             if !self.kv_cache_loaded {
                 self.kv_cache_loaded = true;
                 match self.load_kv_cache(&path, &tokens) {
-                    Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV prefixes from {}", path.display()),
+                    Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
                     Ok(_) => {}
                     Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
                 }
@@ -1493,5 +1536,48 @@ mod tests {
         assert!(text.contains("SYS"), "system message lost: {text}");
         assert!(text.contains("LAST"), "last user turn lost: {text}");
         assert!(!text.contains("filler"), "middle turn not dropped: {text}");
+    }
+
+    /// Disk prefix cache: pages saved by `clear_kv` and restored by a fresh engine must give the
+    /// same result as an in-memory prefix hit. Skips when the model is not present.
+    #[test]
+    fn disk_kv_cache_restores_like_memory_hit() {
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let model = std::env::var("OCAK_TEST_MODEL")
+            .unwrap_or_else(|_| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf"));
+        if !std::path::Path::new(&model).exists() {
+            eprintln!("skipping: {model} not found");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ocak-diskkv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("kv.json");
+        let opts = EngineOptions { backend: BackendKind::Vulkan, max_ctx: 1024, kv_pages: 128 };
+        let req = GenRequest {
+            prompt: "The quick brown fox jumps over the lazy dog. ".repeat(12) + "Count from one to ten:",
+            parse_special: false,
+            max_tokens: 24,
+            sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+            stop: Vec::new(),
+            json_mode: false,
+            thinking: None,
+        };
+        let (mem_text, mem_cache_n) = {
+            let mut a = NativeEngine::load(&model, opts.clone()).unwrap();
+            a.set_kv_cache_file(Some(cache.clone()));
+            a.generate(&req, |_, _| true).unwrap();
+            let r = a.generate(&req, |_, _| true).unwrap();
+            assert!(r.timings.cache_n >= 64, "in-memory prefix hit expected, got {}", r.timings.cache_n);
+            a.clear_kv();
+            (r.text, r.timings.cache_n)
+        };
+        let mut b = NativeEngine::load(&model, opts).unwrap();
+        b.set_kv_cache_file(Some(cache.clone()));
+        let r = b.generate(&req, |_, _| true).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(r.timings.cache_n, mem_cache_n, "restored prefix length");
+        assert_eq!(r.text, mem_text);
     }
 }
