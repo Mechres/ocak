@@ -47,10 +47,15 @@ port; Ocak does not implement Ollama's `/api/*` endpoints).
 
 ## Request features
 
-**Chat templates.** Prompts are rendered with a built-in template chosen from the model's GGUF
-chat template: ChatML (Qwen, LFM), Llama 2 / Llama 3, Zephyr, and the native Xing and Inkling
-formats. Message content never becomes control tokens: special-token text typed by a user
-(`<|im_end|>`, `</s>`, …) stays plain text.
+**Chat templates.** ChatML (Qwen, LFM), Llama 3 and the native Xing and Inkling formats use
+built-in renderers. For every other model (Gemma, Phi, DeepSeek, GLM, Mistral, ...) the chat
+template stored in the GGUF is rendered with minijinja (`raise_exception`, `strftime_now` and
+Python string methods are available). If the template rejects a system message (Gemma 2), the
+system text is merged into the first user turn; a template that does not compile or fails a
+sample render falls back to a plain layout. The BOS token is left out of the rendered text when the
+tokenizer adds it itself. Message content never becomes control tokens: special-token text typed
+by a user (`<|im_end|>`, `</s>`, …) stays plain text. Tool definitions are still folded into the
+messages by the server rather than passed as a `tools` template variable.
 
 **Length.** Without `max_tokens`, generation runs until the model stops or the context is full.
 A conversation longer than the context window is trimmed on the OpenAI routes: the system

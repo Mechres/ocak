@@ -5,7 +5,6 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ocak_engine::{FinishReason, GenRequest, SamplerParams, ThinkingCfg};
-use ocak_tok::template::render;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -265,7 +264,7 @@ pub(crate) async fn chat_completions(
         .and_then(|v| v.get("enable_thinking"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let mut prompt = render(fam, &chat_msgs, true, enable_thinking);
+    let mut prompt = st.render_prompt(fam, &chat_msgs, enable_thinking);
     // An explicit `enable_thinking: true` on a template that only thinks when asked (Qwen3.5):
     // open the reasoning block as the model's own template would.
     let explicit_think = req

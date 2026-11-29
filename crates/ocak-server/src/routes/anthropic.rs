@@ -5,7 +5,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ocak_engine::{FinishReason, GenRequest, ThinkingCfg};
-use ocak_tok::template::{render, ChatMessage};
+use ocak_tok::template::ChatMessage;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -72,7 +72,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         .unwrap_or(true);
     let chat_msgs = anthropic_to_chat(&req);
     let started_in_think = fam == ocak_tok::TemplateFamily::Xing && enable_thinking;
-    let mut prompt = render(fam, &chat_msgs, true, enable_thinking);
+    let mut prompt = st.render_prompt(fam, &chat_msgs, enable_thinking);
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
         tools::ToolChoice::parse(req.tool_choice.as_ref()).prefill().unwrap_or_default()

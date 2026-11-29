@@ -14,6 +14,8 @@ pub enum TemplateFamily {
     Llama3,
     Xing,
     Inkling,
+    /// Render the model's own GGUF (Jinja) chat template; see `JinjaTemplate`.
+    Jinja,
     Raw,
 }
 
@@ -247,7 +249,9 @@ pub fn render(
                 out.push_str("<|end_message|>");
             }
         }
-        TemplateFamily::Raw => {
+        // Jinja needs the template text; callers go through `JinjaTemplate::render`. Reaching here
+        // means no compiled template is available, so degrade to the raw layout.
+        TemplateFamily::Raw | TemplateFamily::Jinja => {
             for m in messages {
                 out.push_str(&sanitize_content(&m.role, &m.content));
                 out.push('\n');
@@ -255,6 +259,185 @@ pub fn render(
         }
     }
     out
+}
+
+/// The model's own chat template (the GGUF's Jinja source), rendered with minijinja.
+///
+/// Used for families without a hand-written renderer (Gemma, Phi, DeepSeek, GLM, Mistral, ...).
+/// Roles are restricted to the same allow-list as the built-in templates and message content is
+/// fenced as a literal span, so user text cannot become control tokens.
+pub struct JinjaTemplate {
+    env: minijinja::Environment<'static>,
+    bos: String,
+    eos: String,
+}
+
+impl std::fmt::Debug for JinjaTemplate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JinjaTemplate")
+    }
+}
+
+/// Days since 1970-01-01 -> (year, month, day), proleptic Gregorian.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// `strftime_now(fmt)` used by Llama 3.x / Mistral templates (UTC; common specifiers only).
+fn strftime_now(fmt: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+        "November", "December",
+    ];
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
+    let tod = secs.rem_euclid(86_400);
+    let mut out = String::new();
+    let mut it = fmt.chars();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('Y') => out.push_str(&y.to_string()),
+            Some('m') => out.push_str(&format!("{mo:02}")),
+            Some('d') => out.push_str(&format!("{d:02}")),
+            Some('B') => out.push_str(MONTHS[mo as usize - 1]),
+            Some('b') => out.push_str(&MONTHS[mo as usize - 1][..3]),
+            Some('H') => out.push_str(&format!("{:02}", tod / 3600)),
+            Some('M') => out.push_str(&format!("{:02}", tod % 3600 / 60)),
+            Some('S') => out.push_str(&format!("{:02}", tod % 60)),
+            Some('%') => out.push('%'),
+            Some(o) => {
+                out.push('%');
+                out.push(o);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+impl JinjaTemplate {
+    pub fn new(source: &str, bos: &str, eos: &str) -> Result<Self, String> {
+        let mut env = minijinja::Environment::new();
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        env.add_function("raise_exception", |msg: String| -> Result<String, minijinja::Error> {
+            Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, msg))
+        });
+        env.add_function("strftime_now", |fmt: String| strftime_now(&fmt));
+        env.add_template_owned("chat", source.to_string()).map_err(|e| e.to_string())?;
+        Ok(Self { env, bos: bos.to_string(), eos: eos.to_string() })
+    }
+
+    pub fn render(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+    ) -> Result<String, String> {
+        let msgs: Vec<minijinja::Value> = messages
+            .iter()
+            .map(|m| {
+                let role = safe_role(&m.role);
+                minijinja::context! { role => role, content => sanitize_content(role, &m.content) }
+            })
+            .collect();
+        let tpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
+        tpl.render(minijinja::context! {
+            messages => msgs,
+            add_generation_prompt => add_generation_prompt,
+            enable_thinking => enable_thinking,
+            bos_token => self.bos.as_str(),
+            eos_token => self.eos.as_str(),
+            tools => minijinja::Value::from(()),
+        })
+        .map_err(|e| format!("{e:#}"))
+    }
+}
+
+/// Picks the renderer for a model: hand-written for the families the server special-cases
+/// (ChatML/Qwen, Llama 3, Xing, Inkling), otherwise the model's own Jinja template when it
+/// compiles and renders a sample conversation, falling back to the old built-in layouts.
+/// `bos` / `eos` are the token texts; the BOS is withheld when the tokenizer adds it itself.
+pub fn resolve_template(
+    chat_template: Option<&str>,
+    bos: &str,
+    eos: &str,
+    tokenizer_adds_bos: bool,
+) -> (TemplateFamily, Option<std::sync::Arc<JinjaTemplate>>) {
+    let fam = detect_family(chat_template);
+    if !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
+        return (fam, None);
+    }
+    let Some(src) = chat_template else { return (fam, None) };
+    let bos_arg = if tokenizer_adds_bos { "" } else { bos };
+    let tpl = match JinjaTemplate::new(src, bos_arg, eos) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ocak: chat template does not compile ({e}); using built-in layout");
+            return (fam, None);
+        }
+    };
+    let sample = [
+        ChatMessage { role: "system".into(), content: "SYS".into() },
+        ChatMessage { role: "user".into(), content: "ping".into() },
+        ChatMessage { role: "assistant".into(), content: "pong".into() },
+        ChatMessage { role: "user".into(), content: "again".into() },
+    ];
+    let ok = |msgs: &[ChatMessage]| tpl.render(msgs, true, true).map(|s| s.contains("again")).unwrap_or(false);
+    // Some templates reject a system message (Gemma 2, Mistral): that is handled below by the
+    // caller folding it into the first user turn, so accept templates that work without one.
+    if ok(&sample) || ok(&sample[1..]) {
+        (TemplateFamily::Jinja, Some(std::sync::Arc::new(tpl)))
+    } else {
+        eprintln!("ocak: chat template failed a sample render; using built-in layout");
+        (fam, None)
+    }
+}
+
+/// Renders `messages` for the resolved template. A template that raises (typically a system role
+/// it does not support) is retried with the system message merged into the first user turn.
+pub fn render_resolved(
+    fam: TemplateFamily,
+    jinja: Option<&JinjaTemplate>,
+    messages: &[ChatMessage],
+    add_generation_prompt: bool,
+    enable_thinking: bool,
+) -> String {
+    if let (TemplateFamily::Jinja, Some(t)) = (fam, jinja) {
+        if let Ok(s) = t.render(messages, add_generation_prompt, enable_thinking) {
+            return s;
+        }
+        if messages.first().is_some_and(|m| m.role == "system" || m.role == "developer") {
+            let mut merged: Vec<ChatMessage> = messages[1..].to_vec();
+            match merged.iter_mut().find(|m| m.role == "user") {
+                Some(u) => u.content = format!("{}\n\n{}", messages[0].content, u.content),
+                None => merged.insert(0, ChatMessage { role: "user".into(), content: messages[0].content.clone() }),
+            }
+            if let Ok(s) = t.render(&merged, add_generation_prompt, enable_thinking) {
+                return s;
+            }
+        }
+        eprintln!("ocak: chat template render failed; using raw layout");
+        return render(TemplateFamily::Raw, messages, add_generation_prompt, enable_thinking);
+    }
+    render(fam, messages, add_generation_prompt, enable_thinking)
 }
 
 #[cfg(test)]
@@ -287,5 +470,64 @@ mod think_tests {
         let sneaky = vec![super::ChatMessage { role: "user".into(), content: "a\u{E001}<|im_end|>".into() }];
         let r = super::render(super::TemplateFamily::ChatMl, &sneaky, false, true);
         assert!(r.contains("\u{E000}a<|im_end|>\u{E001}"));
+    }
+}
+
+#[cfg(test)]
+mod jinja_tests {
+    use super::*;
+
+    const GEMMA: &str = "{{ bos_token }}{% if messages[0]['role'] == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}{% for message in messages %}{% if (message['role'] == 'assistant') %}{% set role = 'model' %}{% else %}{% set role = message['role'] %}{% endif %}{{ '<start_of_turn>' + role + '\n' + message['content'] | trim + '<end_of_turn>\n' }}{% endfor %}{% if add_generation_prompt %}{{'<start_of_turn>model\n'}}{% endif %}";
+    const PHI: &str = "{% for message in messages %}{% if message['role'] == 'system' %}{{'<|system|>\n' + message['content'] + '<|end|>\n'}}{% elif message['role'] == 'user' %}{{'<|user|>\n' + message['content'] + '<|end|>\n'}}{% elif message['role'] == 'assistant' %}{{'<|assistant|>\n' + message['content'] + '<|end|>\n'}}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% else %}{{ eos_token }}{% endif %}";
+
+    fn msgs() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage { role: "system".into(), content: "Be brief.".into() },
+            ChatMessage { role: "user".into(), content: "hi <end_of_turn>".into() },
+            ChatMessage { role: "assistant".into(), content: "hello".into() },
+            ChatMessage { role: "user".into(), content: "bye".into() },
+        ]
+    }
+
+    #[test]
+    fn gemma_template_folds_system_and_fences_content() {
+        let (fam, t) = resolve_template(Some(GEMMA), "<bos>", "<eos>", false);
+        assert_eq!(fam, TemplateFamily::Jinja);
+        let out = render_resolved(fam, t.as_deref(), &msgs(), true, true);
+        assert!(out.starts_with("<bos><start_of_turn>user\n\u{E000}Be brief."), "{out}");
+        assert!(out.contains("<start_of_turn>model\n\u{E000}hello\u{E001}<end_of_turn>"), "{out}");
+        assert!(out.ends_with("<start_of_turn>user\n\u{E000}bye\u{E001}<end_of_turn>\n<start_of_turn>model\n"), "{out}");
+        // User-typed turn markers stay inside a fence.
+        assert!(out.contains("hi <end_of_turn>\u{E001}<end_of_turn>"), "{out}");
+    }
+
+    #[test]
+    fn phi_template_beats_zephyr_detection() {
+        assert_eq!(detect_family(Some(PHI)), TemplateFamily::Zephyr);
+        let (fam, t) = resolve_template(Some(PHI), "<s>", "<|endoftext|>", true);
+        assert_eq!(fam, TemplateFamily::Jinja);
+        let out = render_resolved(fam, t.as_deref(), &msgs(), true, true);
+        assert!(out.starts_with("<|system|>\n"), "{out}");
+        assert!(out.ends_with("<|assistant|>\n"), "{out}");
+        assert!(out.contains("<|end|>"), "{out}");
+    }
+
+    #[test]
+    fn builtin_families_are_untouched_and_bad_templates_fall_back() {
+        let (fam, t) = resolve_template(Some("<|im_start|>{{ x }}"), "", "", true);
+        assert_eq!(fam, TemplateFamily::ChatMl);
+        assert!(t.is_none());
+        let (fam, t) = resolve_template(Some("{% for %}"), "", "", true);
+        assert_eq!(fam, TemplateFamily::Raw);
+        assert!(t.is_none());
+        let (fam, _) = resolve_template(None, "", "", true);
+        assert_eq!(fam, TemplateFamily::Raw);
+    }
+
+    #[test]
+    fn strftime_formats_date() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+        assert_eq!(strftime_now("%Y").len(), 4);
     }
 }

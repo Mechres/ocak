@@ -9,7 +9,7 @@ use ocak_sysfs::{
     cpu_info, discover_amd_gpu, host_memory, Admission, CpuInfo, GpuDevice, GpuTelemetry,
     HostMemory, ModelResidencyState, VramBudgetConfig, VramGovernor,
 };
-use ocak_tok::template::detect_family;
+use ocak_tok::template::resolve_template;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +41,8 @@ pub struct AppState {
     pub(crate) active_meta: std::sync::RwLock<Option<(String, ocak_tok::TemplateFamily, bool, bool)>>,
     /// Effective context window of the loaded native model (0 = none), readable without waiting
     /// for the engine lock that the batcher holds during generation.
+    /// The loaded model's own Jinja chat template when its family is `TemplateFamily::Jinja`.
+    pub(crate) active_jinja: std::sync::RwLock<Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>>,
     pub(crate) active_max_ctx: AtomicU64,
     pub(crate) batcher: Arc<batch::BatchCoordinator>,
     pub(crate) bridges: Mutex<HashMap<String, LlamaBridgeHandle>>,
@@ -51,6 +53,11 @@ pub struct AppState {
     telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>>,
     /// Last engine status read while the engine was idle, served while a generation holds it.
     active_status_cache: std::sync::Mutex<Option<ActiveEngineStatus>>,
+}
+
+fn resolve_for(tok: &ocak_tok::Tokenizer) -> (ocak_tok::TemplateFamily, Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>) {
+    let text = |id: Option<u32>| id.and_then(|i| tok.token_text(i)).unwrap_or("").to_string();
+    resolve_template(tok.chat_template(), &text(tok.bos()), &text(tok.eos()), tok.add_bos())
 }
 
 pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
@@ -103,6 +110,7 @@ impl AppState {
             native: Mutex::new(None),
             asr: Mutex::new(None),
             active_meta: std::sync::RwLock::new(None),
+            active_jinja: std::sync::RwLock::new(None),
             active_max_ctx: AtomicU64::new(0),
             batcher: Arc::new(batch::BatchCoordinator::new()),
             bridges: Mutex::new(HashMap::new()),
@@ -164,6 +172,7 @@ impl AppState {
                 }
                 *nat = None; // Drop VkExec -> vkDestroyDevice -> releases RX 6700 XT clocks
                 *self.active_meta.write().unwrap() = None;
+                *self.active_jinja.write().unwrap() = None;
             }
         }
         {
@@ -247,6 +256,17 @@ impl AppState {
         matches!(&*self.active_meta.read().unwrap(), Some((mid, _, _, true)) if mid == id)
     }
 
+    /// Renders `msgs` with the loaded model's chat template.
+    pub(crate) fn render_prompt(
+        &self,
+        fam: ocak_tok::TemplateFamily,
+        msgs: &[ocak_tok::ChatMessage],
+        enable_thinking: bool,
+    ) -> String {
+        let jinja = self.active_jinja.read().unwrap().clone();
+        ocak_tok::template::render_resolved(fam, jinja.as_deref(), msgs, true, enable_thinking)
+    }
+
     pub async fn ensure_native(&self, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
         // Fast lock-free check so concurrent requests can join the continuous batcher immediately!
         let fast = self.active_meta.read().unwrap().clone();
@@ -271,7 +291,8 @@ impl AppState {
             let nat = self.native.lock().await;
             if let Some(a) = nat.as_ref() {
                 if a.id == entry.id {
-                    let fam = detect_family(a.engine.tokenizer.chat_template());
+                    let (fam, jinja) = resolve_for(&a.engine.tokenizer);
+                    *self.active_jinja.write().unwrap() = jinja;
                     let multi = a.engine.supports_multi_slot();
                     let opens = ocak_tok::template::opens_think_on_request(a.engine.tokenizer.chat_template());
                     self.active_max_ctx.store(a.engine.max_ctx() as u64, Ordering::Relaxed);
@@ -296,6 +317,7 @@ impl AppState {
         // Drop previous native model before loading new one
         *self.native.lock().await = None;
         *self.active_meta.write().unwrap() = None;
+        *self.active_jinja.write().unwrap() = None;
         self.governor
             .lock()
             .await
@@ -323,7 +345,8 @@ impl AppState {
             }
         };
         let vram = eng.estimated_vram_bytes();
-        let fam = detect_family(eng.tokenizer.chat_template());
+        let (fam, jinja) = resolve_for(&eng.tokenizer);
+        *self.active_jinja.write().unwrap() = jinja;
         let opens = ocak_tok::template::opens_think_on_request(eng.tokenizer.chat_template());
         let multi = eng.supports_multi_slot();
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);

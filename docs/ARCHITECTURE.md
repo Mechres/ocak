@@ -19,7 +19,7 @@ flowchart TD
 | Crate | Responsibility |
 | :--- | :--- |
 | `ocak-gguf` | Zero-copy `mmap` GGUF v2/v3 parsing (validated against malformed files), reference dequantization for all formats, the model catalog and `models-preset.ini`. |
-| `ocak-tok` | SentencePiece and byte-level BPE tokenizers (pre-tokenizers matching llama.cpp's), chat templates, the reasoning-budget governor and the JSON grammar used for JSON mode. |
+| `ocak-tok` | SentencePiece and byte-level BPE tokenizers (pre-tokenizers matching llama.cpp's), chat templates (built-in plus the model's own Jinja template), the reasoning-budget governor and the JSON grammar used for JSON mode. |
 | `ocak-kv` | The paged KV allocator (16-token pages), the radix tree that shares prompt prefixes between requests, and the disk-backed prefix cache. |
 | `ocak-vk` | The Vulkan runtime on `ash`: device and memory management, a command recorder with push descriptors and deferred barriers, and the GLSL compute kernels compiled to SPIR-V at build time. |
 | `ocak-hip` | The optional HIP backend: loads `libamdhip64` / `libhiprtc` at run time, JIT-compiles its kernels (cached on disk) and records decode steps as HIP graphs. |

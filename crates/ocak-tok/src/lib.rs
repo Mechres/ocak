@@ -272,3 +272,40 @@ mod oracle_cli_tests {
         println!("IDS {:?}", tok.encode(&t, false, false));
     }
 }
+
+#[cfg(test)]
+mod real_template_tests {
+    use super::*;
+
+    /// Every local model's real chat template: reports which renderer it gets and, for Jinja ones,
+    /// checks the rendered prompt keeps the conversation in order.
+    #[test]
+    fn real_templates_resolve_and_render() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let Ok(rd) = std::fs::read_dir(format!("{home}/models")) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("gguf")
+                || std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 12_000_000_000
+            {
+                continue;
+            }
+            let Ok(gf) = ocak_gguf::GgufFile::open(&p) else { continue };
+            let Ok(tok) = Tokenizer::from_gguf(&gf) else { continue };
+            let text = |id: Option<u32>| id.and_then(|i| tok.token_text(i)).unwrap_or("").to_string();
+            let (fam, jinja) =
+                template::resolve_template(tok.chat_template(), &text(tok.bos()), &text(tok.eos()), tok.add_bos());
+            eprintln!("{}: {fam:?}", p.file_name().unwrap().to_string_lossy());
+            if let Some(j) = jinja {
+                let msgs: Vec<ChatMessage> = [("system", "SYSMSG"), ("user", "FIRSTQ"), ("assistant", "FIRSTA"), ("user", "SECONDQ")]
+                    .iter()
+                    .map(|(r, c)| ChatMessage { role: r.to_string(), content: c.to_string() })
+                    .collect();
+                let out = template::render_resolved(fam, Some(&j), &msgs, true, true);
+                eprintln!("{out}");
+                let pos: Vec<_> = ["FIRSTQ", "FIRSTA", "SECONDQ"].iter().map(|k| out.find(k).unwrap()).collect();
+                assert!(pos[0] < pos[1] && pos[1] < pos[2]);
+            }
+        }
+    }
+}
