@@ -16,6 +16,10 @@ experiments are not repeated. Keep it up to date when you try something new: add
 - **Never benchmark while the GPU CI job is running** (`gh run list --workflow gpu.yml`): the
   self-hosted runner shares the GPU and both measurements become garbage. After pushing, wait for
   the run (`gh run watch`) before measuring again.
+- **Per-shape GPU time:** `OCAK_GPU_PROFILE=grid` keys the table by pipeline *and* workgroup
+  grid, which separates the matmul shapes (q/k/v/o/gate/up/down) behind one pipeline name.
+  Compare with llama.cpp's per-op table: `GGML_VK_PERF_LOGGER=1 llama-bench -p 512 -n 0 -r 1`
+  (~/llama.cpp-xing/build-vulkan/bin).
 - **Shader statistics / ISA:** `MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats`
   (VGPRs, "Subgroups per SIMD" = occupancy, instruction counts, full disassembly). Counting the
   instructions in a hot loop explained more than any amount of guessing (see "decode is
@@ -108,6 +112,7 @@ experiments are not repeated. Keep it up to date when you try something new: add
 | Two-pass argmax, wide norms | argmax 252 -> 5 us, add_rms_norm 11 -> 3.7 us |
 | Split-K decode attention: 64-token chunks (were 256: each of 8 waves walked 32 tokens serially at ~500 context) and split from 128 tokens (was 512) | minicpm5 decode +6% at 128 tokens, +12% at 512, +5% at 1900; Qwen3.5-4B +2-3% |
 | GQA split-K decode attention (`attention_split_gqa.comp`, GMAX=4/8): one workgroup per (KV head, up to 4 query heads, split) loads and dequantizes each Q8 K/V row once for the group; 4 waves, chunk max(32, n_t/40) tokens (~40 splits); `OCAK_ATTN_GQA=0` restores the per-query-head kernel | decode at 5.5k context: minicpm5 (16q/2kv) 106.7 -> 125.6 tok/s (+18%), Qwen3.5-4B 93.3 -> 98.5 (+5.6%); at 512-1024: minicpm +2-4%, Qwen +0.5-1%, Qwen3.8-27B +0.5-1%; counting to 1000 identical |
+| Prefill chunk 512 tokens (was 256) for models whose file is at most half of VRAM; larger ones keep 256 (activation buffers cost ~0.3-0.6 MB per token). Grid profile on minicpm5: the k/v matmuls (m = 256) ran 8 workgroups (16 with split-K) per 256-token chunk on 40 CUs, 1.8x llama.cpp's per-512 time | prefill +3-8% (minicpm5 2500 -> 2705, LFM3 +6%, LFM2.5 +4%, Qwen3.5-4B / Qwopus / Ornith +3-4%); 27B models unchanged (256); greedy identical except Ornith (hybrid DeltaNet chunk boundary moves; MTP still lossless) |
 | `attention_merge`: subgroupMax/subgroupAdd instead of two 7-step LDS tree reductions, and 4 independent accumulators in the per-dim loop over splits (one serial load chain before) | merge 8.2 -> 3.1 us at 40 splits, 12.8 -> 4.5 us at 80 (minicpm5, serialized profile) |
 | int8 matvec in 8-token groups for 9..31-token batches (short prompts; used to fall back to the old 8-token float kernels at ~1.4 ms per call) | Qwen3.8 IQ2_S 12-token prompt 22 -> 115 tok/s; Qwen3.5-4B 219 -> 337 |
 | MTP verify with device-side argmax for plain greedy sampling (no 2 x vocab logits download / CPU sampling) | verify host overhead 6.7 -> ~1.4 ms; Qwen3.8 IQ2_S (borrowed head) 40.4 -> 46.8 tok/s, Q2_K 32 -> 38 |

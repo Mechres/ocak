@@ -146,7 +146,7 @@ impl<'a> Recorder<'a> {
             self.ctx.device.cmd_dispatch(self.exec.cmd_buf, gx, gy, gz);
             if timed {
                 self.ctx.device.cmd_write_timestamp(self.exec.cmd_buf, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qpool, qi + 1);
-                self.exec.q_names.push(pipe.name);
+                self.exec.q_names.push(profile_key(pipe.name, gx, gy, gz));
             }
             if !self.defer_barriers || qpool != vk::QueryPool::null() {
                 self.barrier();

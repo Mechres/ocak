@@ -599,12 +599,23 @@ fn vk_inkling_shaders_match_cpu() {
 #[ignore = "benchmark"]
 fn vk_qmm_tiled_bench() {
     let c = VkContext::new().expect("vulkan init");
-    let (k, m, batch) = (5120usize, 17408usize, 256usize);
+    // OCAK_BENCH_SHAPE="k,m,batch" overrides the default shape, OCAK_BENCH_TYPES="Q4K,Q6K" the formats.
+    let (k, m, batch) = std::env::var("OCAK_BENCH_SHAPE")
+        .ok()
+        .and_then(|v| {
+            let p: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (p.len() == 3).then(|| (p[0], p[1], p[2]))
+        })
+        .unwrap_or((5120, 17408, 256));
+    let only = std::env::var("OCAK_BENCH_TYPES").ok();
     let x: Vec<f32> = (0..batch * k).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
     let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
     c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
     let by = c.create_device_buffer((batch * m * 4) as u64).unwrap();
     for wt in [WType::F32, WType::F16, WType::Q8_0, WType::Q4K, WType::Q6K, WType::Q2K, WType::Q3K, WType::IQ3S, WType::IQ3XXS, WType::IQ2XS, WType::IQ2XXS, WType::IQ2S, WType::IQ1S] {
+        if only.as_deref().is_some_and(|o| !o.split(',').any(|t| t == format!("{wt:?}"))) {
+            continue;
+        }
         let rb = wt.row_bytes(k as u32) as usize;
         let raw: Vec<u8> = (0..m * rb).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8 & 0x3F).collect();
         let bw = c.create_device_buffer(raw.len() as u64).unwrap();

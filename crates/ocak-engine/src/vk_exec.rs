@@ -5,7 +5,12 @@ use ocak_vk::{Buffer, VkContext, WType};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const PREFILL_BATCH: usize = 256;
+/// Largest prefill chunk (tokens per batched forward). 512 halves the dispatch count of a long
+/// prompt and keeps small matrices (k/v projections: m = 256-1024) from leaving most of the GPU
+/// idle (+3-8% prefill on 2-9B models), but its activation buffers cost ~0.3-0.6 MB per token,
+/// so models that fill more than half of VRAM keep 256.
+const PREFILL_BATCH: usize = 512;
+const PREFILL_BATCH_TIGHT: usize = 256;
 /// Layers recorded per queue submit during batched prefill. Splitting a chunk across several
 /// submits keeps each one far below amdgpu's ~2 s TDR timeout even on 64-layer 27B models.
 const LAYERS_PER_SUBMIT: usize = 8;
@@ -83,6 +88,8 @@ struct VkLayer {
 pub struct VkExec {
     ctx: Arc<VkContext>,
     cfg: ModelConfig,
+    /// Activation buffers hold this many tokens (PREFILL_BATCH or PREFILL_BATCH_TIGHT).
+    prefill_max: usize,
     /// Largest prefill chunk: PREFILL_BATCH when every layer matrix has a tiled matmul,
     /// otherwise SLOW_PREFILL_CHUNK (untiled formats run one matvec per token).
     prefill_chunk: usize,
@@ -226,6 +233,7 @@ impl VkExec {
         }
         g.prefetch_background();
         let ctx = VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?;
+        let pb = if g.file_len() <= ctx.vram_bytes() / 2 { PREFILL_BATCH } else { PREFILL_BATCH_TIGHT };
         let mk = |elems: usize| -> Result<Buffer, EngineError> {
             ctx.create_device_buffer((elems.max(4) * 4) as u64)
                 .map_err(|e| EngineError::Backend(e.to_string()))
@@ -332,7 +340,7 @@ impl VkExec {
         } else {
             mk(cfg.head_dim / 2)?
         };
-        let head_gate_buf = mk(PREFILL_BATCH * cfg.n_head)?;
+        let head_gate_buf = mk(pb * cfg.n_head)?;
         let output = if cfg.tied_output { None } else { Some(upload_weight(&ctx, &g, req_tensor(&g, "output.weight")?, hdmd)?) };
 
         // Q8 packed KV cache: 9 u32 per 32 values (8 x 4 int8 + 1 f32 scale), ~1.78x the context
@@ -349,39 +357,40 @@ impl VkExec {
         };
         let qd = cfg.n_head * cfg.head_dim;
         let max_hdmd_k = cfg.n_embd.max(cfg.n_ff).max(qd).max(max_v_dim);
-        let hdmd_buf = if hdmd.is_some() { mk(PREFILL_BATCH * max_hdmd_k)? } else { mk(4)? };
+        let hdmd_buf = if hdmd.is_some() { mk(pb * max_hdmd_k)? } else { mk(4)? };
         let all_tiled = g.tensors.iter().filter(|t| t.name.starts_with("blk.") && t.n_dims >= 2).all(|t| {
             WType::from_ggml(t.ty).map(ocak_vk::has_tiled_qmm).unwrap_or(false)
         });
-        let prefill_chunk = if all_tiled { PREFILL_BATCH } else { SLOW_PREFILL_CHUNK };
+        let prefill_chunk = if all_tiled { pb } else { SLOW_PREFILL_CHUNK };
         Ok(Self {
             prefill_chunk,
+            prefill_max: pb,
             hidden_tail: None,
             kv,
             layer_stride,
             pt_buf: mk((n_pages * 4).max(64))?,
             pt_last: Vec::new(),
             max_pages: (n_pages * 4).max(64),
-            x: mk(PREFILL_BATCH * cfg.n_embd)?,
-            xn: mk(PREFILL_BATCH * cfg.n_embd)?,
-            qg: mk(PREFILL_BATCH * 2 * qd)?,
-            q: mk(PREFILL_BATCH * qd)?,
-            q_gate: mk(PREFILL_BATCH * qd)?,
-            k: mk(PREFILL_BATCH * cfg.kv_dim())?,
-            v: mk(PREFILL_BATCH * cfg.kv_dim())?,
-            attn: mk(PREFILL_BATCH * qd)?,
-            o: mk(PREFILL_BATCH * cfg.n_embd)?,
-            bcx: mk(PREFILL_BATCH * 3 * cfg.n_embd)?,
-            qkv_raw: mk(PREFILL_BATCH * max_conv_ch)?,
-            qkv_conv: mk(PREFILL_BATCH * max_conv_ch)?,
-            z_buf: mk(PREFILL_BATCH * max_v_dim)?,
-            alpha_buf: mk(PREFILL_BATCH * max_v_heads)?,
-            beta_buf: mk(PREFILL_BATCH * max_v_heads)?,
-            dn_out: mk(PREFILL_BATCH * max_v_dim)?,
-            dn_norm: mk(PREFILL_BATCH * max_v_dim)?,
-            gate: mk(PREFILL_BATCH * cfg.n_ff)?,
-            up: mk(PREFILL_BATCH * cfg.n_ff)?,
-            act: mk(PREFILL_BATCH * cfg.n_ff)?,
+            x: mk(pb * cfg.n_embd)?,
+            xn: mk(pb * cfg.n_embd)?,
+            qg: mk(pb * 2 * qd)?,
+            q: mk(pb * qd)?,
+            q_gate: mk(pb * qd)?,
+            k: mk(pb * cfg.kv_dim())?,
+            v: mk(pb * cfg.kv_dim())?,
+            attn: mk(pb * qd)?,
+            o: mk(pb * cfg.n_embd)?,
+            bcx: mk(pb * 3 * cfg.n_embd)?,
+            qkv_raw: mk(pb * max_conv_ch)?,
+            qkv_conv: mk(pb * max_conv_ch)?,
+            z_buf: mk(pb * max_v_dim)?,
+            alpha_buf: mk(pb * max_v_heads)?,
+            beta_buf: mk(pb * max_v_heads)?,
+            dn_out: mk(pb * max_v_dim)?,
+            dn_norm: mk(pb * max_v_dim)?,
+            gate: mk(pb * cfg.n_ff)?,
+            up: mk(pb * cfg.n_ff)?,
+            act: mk(pb * cfg.n_ff)?,
             hidden_buf: mk(cfg.n_embd)?,
             logits_buf: mk(cfg.n_vocab)?,
             hidden_buf2: mk(MAX_VERIFY * cfg.n_embd)?,
@@ -447,7 +456,7 @@ impl Executor for VkExec {
         self.upload_pt(page_table)?;
 
         // Keep each single vkQueueSubmit well below Linux amdgpu's 2s TDR timeout on 27B+ models
-        let chunk_max = std::env::var("OCAK_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(self.prefill_chunk).clamp(1, PREFILL_BATCH);
+        let chunk_max = std::env::var("OCAK_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(self.prefill_chunk).clamp(1, self.prefill_max);
         let mut offset = 0usize;
         while offset < tokens.len() {
             let chunk = &tokens[offset..(offset + chunk_max).min(tokens.len())];
@@ -478,7 +487,7 @@ impl Executor for VkExec {
         }
         self.upload_pt(page_table)?;
 
-        let chunk_max = std::env::var("OCAK_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(self.prefill_chunk).clamp(1, PREFILL_BATCH);
+        let chunk_max = std::env::var("OCAK_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(self.prefill_chunk).clamp(1, self.prefill_max);
         let mut hiddens = Vec::with_capacity(tokens.len());
         let mut offset = 0usize;
         while offset < tokens.len() {
@@ -679,7 +688,7 @@ impl Executor for VkExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if self.cfg.is_hybrid || slots.is_empty() || slots.len() > PREFILL_BATCH {
+        if self.cfg.is_hybrid || slots.is_empty() || slots.len() > self.prefill_max {
             return Ok(None);
         }
         // Pack all slots' page tables contiguously into self.pt_buf
