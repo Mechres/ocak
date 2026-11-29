@@ -179,6 +179,7 @@ pub struct NativeEngine {
     rec: RecSnapCache,
     rec_ok: bool,
     rec_every: usize,
+    prompt_lookup: bool,
     max_ctx: usize,
     backend_name: String,
     kv_format: &'static str,
@@ -381,6 +382,7 @@ impl NativeEngine {
             rec_ok,
             rec: RecSnapCache::new(rec_budget),
             rec_every: rec_every_tokens(),
+            prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
             max_ctx,
             backend_name,
             kv_format,
@@ -392,6 +394,8 @@ impl NativeEngine {
         })
     }
 
+    /// Enables or disables prompt-lookup speculative decoding (on by default).
+    pub fn set_prompt_lookup(&mut self, on: bool) { self.prompt_lookup = on; }
     pub fn has_mtp(&self) -> bool { self.mtp.is_some() }
     /// Overrides `OCAK_KV_CACHE_FILE` (disk-backed prefix cache) for this engine.
     pub fn set_kv_cache_file(&mut self, path: Option<PathBuf>) {
@@ -754,7 +758,9 @@ impl NativeEngine {
         let mut use_lookup = self.mtp.is_none()
             && !req.json_mode
             && req.thinking.is_none()
-            && std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true);
+            && self.prompt_lookup
+            && self.exec.max_verify_drafts() > 0;
+        let lookup_cap = LOOKUP_MAX_DRAFTS.min(self.exec.max_verify_drafts());
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
@@ -827,7 +833,7 @@ impl NativeEngine {
                 let t0 = Instant::now();
                 let mut drafts: Vec<u32> = Vec::with_capacity(nd);
                 if lookup_now {
-                    let k = LOOKUP_MAX_DRAFTS
+                    let k = lookup_cap
                         .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
                         .min(self.max_ctx.saturating_sub(tokens.len() + 1));
                     drafts = lookup_draft(&tokens, k);
@@ -876,7 +882,7 @@ impl NativeEngine {
                                 if verify_greedy { v[i] } else { sampler.sample(&mut ls[i]) }
                             };
                             let mut chosen = pick(&mut ls, 0, &mut sampler);
-                            while acc < nd && chosen == drafts[acc] {
+                                            while acc < nd && chosen == drafts[acc] {
                                 if acc >= 1 {
                                     chain_ema = 0.9 * chain_ema + 0.1;
                                 }
@@ -2044,13 +2050,51 @@ mod tests {
         let mut eng = NativeEngine::load(&model, opts).unwrap();
         let with = eng.generate(&req, |_, _| true).unwrap();
         eng.clear_kv();
-        std::env::set_var("OCAK_PROMPT_LOOKUP", "0");
+        eng.set_prompt_lookup(false);
         let without = eng.generate(&req, |_, _| true).unwrap();
-        std::env::remove_var("OCAK_PROMPT_LOOKUP");
         eprintln!("lookup {:.1} tok/s (drafted {}, accepted {}), plain {:.1} tok/s", with.timings.predicted_per_second, with.timings.mtp_drafted, with.timings.mtp_accepted, without.timings.predicted_per_second);
         assert_eq!(with.text, without.text, "lookup changed the output");
-        assert!(with.timings.mtp_drafted > 0, "no lookup drafts were verified");
-        assert!(with.timings.mtp_accepted > 0, "no lookup draft was accepted on repeating text");
+        if eng.exec.max_verify_drafts() > 0 {
+            assert!(with.timings.mtp_drafted > 0, "no lookup drafts were verified");
+            assert!(with.timings.mtp_accepted > 0, "no lookup draft was accepted on repeating text");
+        } else {
+            assert_eq!(with.timings.mtp_drafted, 0);
+        }
         assert_eq!(without.timings.mtp_drafted, 0);
+    }
+
+    /// Greedy output with prompt lookup on and off must be identical on a hybrid model with a long
+    /// repetitive prompt (rollback of recurrent state after rejected drafts).
+    #[test]
+    fn prompt_lookup_lossless_on_hybrid_repetitive_prompt() {
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let model = std::env::var("OCAK_TEST_HYBRID_MODEL")
+            .unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+        if !std::path::Path::new(&model).exists() {
+            return;
+        }
+        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() { BackendKind::Hip } else { BackendKind::Vulkan };
+        let opts = EngineOptions { backend, max_ctx: 2048, kv_pages: 160 };
+        let base = "The quick brown fox jumps over the lazy dog. ".repeat(40);
+        let req = GenRequest {
+            prompt: base + "Count from one to ten: one two three. Now continue counting:",
+            parse_special: false,
+            max_tokens: 24,
+            sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+            stop: Vec::new(),
+            json_mode: false,
+            thinking: None,
+        };
+        let mut eng = NativeEngine::load(&model, opts).unwrap();
+        eng.set_prompt_lookup(false);
+        let plain = eng.generate(&req, |_, _| true).unwrap();
+        eng.clear_kv();
+        eng.set_prompt_lookup(true);
+        let spec = eng.generate(&req, |_, _| true).unwrap();
+        eprintln!("drafted {} accepted {}", spec.timings.mtp_drafted, spec.timings.mtp_accepted);
+        assert_eq!(plain.text, spec.text);
+        assert_eq!(plain.tokens, spec.tokens);
     }
 }

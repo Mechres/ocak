@@ -1902,6 +1902,15 @@ impl Executor for HipExec {
         self.stream.synchronize().map_err(map_e)
     }
 
+    fn max_verify_drafts(&self) -> usize {
+        // ShortConv layers keep a single rollback snapshot, and only the Vulkan 2-token verify takes it.
+        if self.cfg.layer_kinds.iter().any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. })) {
+            0
+        } else {
+            3
+        }
+    }
+
     fn supports_recurrent_export(&self) -> bool {
         true
     }

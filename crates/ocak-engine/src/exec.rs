@@ -155,6 +155,11 @@ pub trait Executor: Send {
     fn restore_recurrent(&mut self) -> Result<(), EngineError> {
         Ok(())
     }
+    /// Most drafted tokens a speculative verify can roll back exactly on this executor
+    /// (0 = no rollback for this model, so speculation must not be used without an MTP head).
+    fn max_verify_drafts(&self) -> usize {
+        3
+    }
     /// True when `export_recurrent` / `import_recurrent` are implemented (enables recurrent-state prefix reuse).
     fn supports_recurrent_export(&self) -> bool {
         false
