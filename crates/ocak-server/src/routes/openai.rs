@@ -42,7 +42,6 @@ pub(crate) struct ChatReq {
     pub(crate) response_format: Option<Value>,
     #[serde(default)]
     pub(crate) tools: Vec<Value>,
-    #[allow(dead_code)]
     pub(crate) tool_choice: Option<Value>,
 }
 
@@ -179,9 +178,11 @@ pub(crate) async fn chat_completions(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let model_id = entry.id.clone();
-    let tool_defs = tools::extract_openai_tools(&req.tools);
+    let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
+    let tool_defs = tool_choice.filter(tools::extract_openai_tools(&req.tools));
     let has_tools = !tool_defs.is_empty();
-    let chat_msgs = tools::openai_to_chat(&req.messages, &tool_defs);
+    let mut chat_msgs = tools::openai_to_chat(&req.messages, &tool_defs);
+    tool_choice.instruct(&mut chat_msgs);
 
     let enable_thinking = req
         .chat_template_kwargs
@@ -225,40 +226,49 @@ pub(crate) async fn chat_completions(
             batch::BatchJob {
                 model_id: model_id.clone(),
                 greq,
-                token_tx: if has_tools { None } else { Some(tok_tx) },
+                token_tx: Some(tok_tx),
                 done_tx,
             },
         );
         tokio::spawn(async move {
-            if !has_tools {
-                let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
-                while let Some(piece) = tok_rx.recv().await {
-                    let (r_delta, c_delta) = splitter.push(&piece);
-                    if !r_delta.is_empty() {
-                        let chunk = delta_chunk(&id, created, &model_id, true, &r_delta);
-                        if tx.send(Ok(Event::default().data(chunk))).await.is_err() {
-                            return;
-                        }
-                    }
-                    if !c_delta.is_empty() {
-                        let chunk = delta_chunk(&id, created, &model_id, false, &c_delta);
-                        if tx.send(Ok(Event::default().data(chunk))).await.is_err() {
-                            return;
-                        }
+            // Reasoning and text stream live. With tools, text stops streaming where a
+            // `<tool_call>` tag starts (a possible tag start is held back); the calls are parsed
+            // from the full text at the end.
+            let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
+            let mut gate = tools::ToolCallGate::new(has_tools);
+            loop {
+                let piece = tokio::select! {
+                    p = tok_rx.recv() => match p { Some(p) => p, None => break },
+                    _ = tx.closed() => return,
+                };
+                let (r_delta, c_delta) = splitter.push(&piece);
+                let c_delta = gate.push(&c_delta);
+                if !r_delta.is_empty() {
+                    let chunk = delta_chunk(&id, created, &model_id, true, &r_delta);
+                    if tx.send(Ok(Event::default().data(chunk))).await.is_err() {
+                        return;
                     }
                 }
-                let (r_tail, c_tail) = splitter.flush();
-                if !r_tail.is_empty() {
-                    let chunk = delta_chunk(&id, created, &model_id, true, &r_tail);
-                    let _ = tx.send(Ok(Event::default().data(chunk))).await;
-                }
-                if !c_tail.is_empty() {
-                    let chunk = delta_chunk(&id, created, &model_id, false, &c_tail);
-                    let _ = tx.send(Ok(Event::default().data(chunk))).await;
+                if !c_delta.is_empty() {
+                    let chunk = delta_chunk(&id, created, &model_id, false, &c_delta);
+                    if tx.send(Ok(Event::default().data(chunk))).await.is_err() {
+                        return;
+                    }
                 }
             }
-            // With tools nothing is streamed until the end, so watch the client directly: returning
-            // drops `done_rx`, which the batcher sees as a cancelled request.
+            let (r_tail, c_tail) = splitter.flush();
+            let mut c_tail = gate.push(&c_tail);
+            c_tail.push_str(&gate.flush());
+            if !r_tail.is_empty() {
+                let chunk = delta_chunk(&id, created, &model_id, true, &r_tail);
+                let _ = tx.send(Ok(Event::default().data(chunk))).await;
+            }
+            if !c_tail.is_empty() {
+                let chunk = delta_chunk(&id, created, &model_id, false, &c_tail);
+                let _ = tx.send(Ok(Event::default().data(chunk))).await;
+            }
+            // Watch the client while waiting: returning drops `done_rx`, which the batcher sees as
+            // a cancelled request.
             let done = tokio::select! {
                 d = done_rx => d,
                 _ = tx.closed() => return,
@@ -269,14 +279,12 @@ pub(crate) async fn chat_completions(
                     FinishReason::Stop | FinishReason::Cancelled => "stop",
                 });
                 if has_tools {
-                    let (r_opt, answer) = reasoning::split_reasoning(&gr.text, started_in_think);
-                    if let Some(r_txt) = r_opt {
-                        let rc = delta_chunk(&id, created, &model_id, true, &r_txt);
-                        let _ = tx.send(Ok(Event::default().data(rc))).await;
-                    }
+                    let (_, answer) = reasoning::split_reasoning(&gr.text, started_in_think);
                     let (clean, calls) = tools::parse_tool_calls(&answer, "call_");
-                    if !clean.is_empty() {
-                        let c = delta_chunk(&id, created, &model_id, false, &clean);
+                    // Text after the first tool call (or of a malformed one) was not streamed.
+                    let rest = gate.unstreamed(&clean);
+                    if !rest.is_empty() {
+                        let c = delta_chunk(&id, created, &model_id, false, rest);
                         let _ = tx.send(Ok(Event::default().data(c))).await;
                     }
                     if !calls.is_empty() {

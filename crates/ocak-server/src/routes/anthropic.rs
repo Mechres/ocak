@@ -34,14 +34,16 @@ pub(crate) struct AnthropicReq {
     pub(crate) stop_sequences: Vec<String>,
     #[serde(default)]
     pub(crate) tools: Vec<Value>,
-    #[allow(dead_code)]
     pub(crate) tool_choice: Option<Value>,
     pub(crate) thinking: Option<Value>,
 }
 
 pub(crate) fn anthropic_to_chat(req: &AnthropicReq) -> Vec<ChatMessage> {
-    let tool_defs = tools::extract_anthropic_tools(&req.tools);
-    tools::anthropic_messages_to_chat(req.system.as_ref(), &req.messages, &tool_defs)
+    let choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
+    let tool_defs = choice.filter(tools::extract_anthropic_tools(&req.tools));
+    let mut msgs = tools::anthropic_messages_to_chat(req.system.as_ref(), &req.messages, &tool_defs);
+    choice.instruct(&mut msgs);
+    msgs
 }
 
 pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req): Json<AnthropicReq>) -> Response {
@@ -53,7 +55,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         Ok(m) => m,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "type": "error", "error": { "type": "api_error", "message": e } }))).into_response(),
     };
-    let has_tools = !req.tools.is_empty();
+    let has_tools = !tools::ToolChoice::parse(req.tool_choice.as_ref()).filter(tools::extract_anthropic_tools(&req.tools)).is_empty();
     // `thinking: {"type": "enabled", "budget_tokens": N}` caps the reasoning block.
     let think_budget = req
         .thinking
@@ -121,20 +123,23 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 return;
             }
             let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
+            let mut gate = tools::ToolCallGate::new(has_tools);
             let mut cur_block_idx = 0usize;
             let mut cur_block_kind: Option<&'static str> = None;
             loop {
-                // Watch the client too: with tools nothing is streamed until the end, so a send
-                // error would never reveal a disconnect. Returning drops `tok_rx`, which makes the
-                // batcher's next send fail and cancels the generation.
+                // Watch the client too (a tool call is buffered, so a send error alone would not
+                // reveal a disconnect). Returning drops `tok_rx`, which makes the batcher's next
+                // send fail and cancels the generation.
                 let piece = tokio::select! {
                     p = tok_rx.recv() => match p { Some(p) => p, None => break },
                     _ = tx.closed() => return,
                 };
-                if piece.is_empty() || has_tools {
+                if piece.is_empty() {
                     continue;
                 }
                 let (r_delta, c_delta) = splitter.push(&piece);
+                // With tools, text streams up to a `<tool_call>` tag; calls are parsed at the end.
+                let c_delta = gate.push(&c_delta);
                 if !r_delta.is_empty() {
                     if cur_block_kind != Some("thinking") {
                         if cur_block_kind.is_some() {
@@ -174,25 +179,51 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                         _ if gr.stop_sequence.is_some() => "stop_sequence",
                         _ => "end_turn",
                     };
-                    if has_tools {
-                        let (r_opt, answer) = reasoning::split_reasoning(&gr.text, started_in_think);
-                        let (clean, calls) = tools::parse_tool_calls(&answer, "toolu_");
-                        let mut idx = 0usize;
-                        if let Some(r_txt) = r_opt {
-                            let blk = sse_block_start(idx, "thinking");
+                    let (r_tail, c_tail) = splitter.flush();
+                    let mut c_tail = gate.push(&c_tail);
+                    c_tail.push_str(&gate.flush());
+                    if !r_tail.is_empty() {
+                        if cur_block_kind != Some("thinking") {
+                            if cur_block_kind.is_some() {
+                                let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
+                                cur_block_idx += 1;
+                            }
+                            let blk = sse_block_start(cur_block_idx, "thinking");
                             let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk))).await;
-                            let d = sse_block_delta(idx, true, &r_txt);
-                            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
-                            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(idx, &signature)))).await;
-                            let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(idx)))).await;
-                            idx += 1;
+                            cur_block_kind = Some("thinking");
                         }
-                        if !clean.is_empty() || calls.is_empty() {
+                        let d = sse_block_delta(cur_block_idx, true, &r_tail);
+                        let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
+                    }
+                    if !c_tail.is_empty() {
+                        if cur_block_kind != Some("text") {
+                            if cur_block_kind.is_some() {
+                                if cur_block_kind == Some("thinking") { let _ = tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(cur_block_idx, &signature)))).await; }
+                                let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
+                                cur_block_idx += 1;
+                            }
+                            let blk = sse_block_start(cur_block_idx, "text");
+                            let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk))).await;
+                            cur_block_kind = Some("text");
+                        }
+                        let d = sse_block_delta(cur_block_idx, false, &c_tail);
+                        let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
+                    }
+                    if cur_block_kind.is_some() {
+                        if cur_block_kind == Some("thinking") { let _ = tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(cur_block_idx, &signature)))).await; }
+                        let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
+                    }
+                    if has_tools {
+                        let (_, answer) = reasoning::split_reasoning(&gr.text, started_in_think);
+                        let (clean, calls) = tools::parse_tool_calls(&answer, "toolu_");
+                        let mut idx = if cur_block_kind.is_some() { cur_block_idx + 1 } else { 0 };
+                        // Text after the calls (or a malformed call kept as text) was not streamed.
+                        let rest = gate.unstreamed(&clean);
+                        if !rest.is_empty() || (calls.is_empty() && cur_block_kind.is_none()) {
                             let blk = sse_block_start(idx, "text");
                             let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk))).await;
-                            let txt = if calls.is_empty() { &answer } else { &clean };
-                            if !txt.is_empty() {
-                                let d = sse_block_delta(idx, false, txt);
+                            if !rest.is_empty() {
+                                let d = sse_block_delta(idx, false, rest);
                                 let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
                             }
                             let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(idx)))).await;
@@ -216,39 +247,6 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                                 let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(idx)))).await;
                                 idx += 1;
                             }
-                        }
-                    } else {
-                        let (r_tail, c_tail) = splitter.flush();
-                        if !r_tail.is_empty() {
-                            if cur_block_kind != Some("thinking") {
-                                if cur_block_kind.is_some() {
-                                    let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
-                                    cur_block_idx += 1;
-                                }
-                                let blk = sse_block_start(cur_block_idx, "thinking");
-                                let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk))).await;
-                                cur_block_kind = Some("thinking");
-                            }
-                            let d = sse_block_delta(cur_block_idx, true, &r_tail);
-                            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
-                        }
-                        if !c_tail.is_empty() {
-                            if cur_block_kind != Some("text") {
-                                if cur_block_kind.is_some() {
-                                    if cur_block_kind == Some("thinking") { let _ = tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(cur_block_idx, &signature)))).await; }
-                                    let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
-                                    cur_block_idx += 1;
-                                }
-                                let blk = sse_block_start(cur_block_idx, "text");
-                                let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk))).await;
-                                cur_block_kind = Some("text");
-                            }
-                            let d = sse_block_delta(cur_block_idx, false, &c_tail);
-                            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
-                        }
-                        if cur_block_kind.is_some() {
-                            if cur_block_kind == Some("thinking") { let _ = tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(cur_block_idx, &signature)))).await; }
-                            let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
                         }
                     }
                     let md = json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason, "stop_sequence": gr.stop_sequence }, "usage": { "input_tokens": gr.timings.prompt_n, "output_tokens": gr.timings.predicted_n } });

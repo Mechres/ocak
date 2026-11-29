@@ -44,6 +44,63 @@ pub fn extract_anthropic_tools(raw: &[Value]) -> Vec<ToolDef> {
         .collect()
 }
 
+/// `tool_choice` of either API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    /// Tools must not be called: they are left out of the prompt.
+    None,
+    /// At least one tool must be called (OpenAI "required", Anthropic "any").
+    Required,
+    /// This tool must be called.
+    Named(String),
+}
+
+impl ToolChoice {
+    /// OpenAI: "auto" | "none" | "required" | {"type": "function", "function": {"name": ..}}.
+    /// Anthropic: {"type": "auto" | "any" | "none" | "tool", "name": ..}.
+    pub fn parse(v: Option<&Value>) -> Self {
+        let Some(v) = v else { return Self::Auto };
+        if let Some(s) = v.as_str() {
+            return match s {
+                "none" => Self::None,
+                "required" | "any" => Self::Required,
+                _ => Self::Auto,
+            };
+        }
+        let name = v.get("function").and_then(|f| f.get("name")).or_else(|| v.get("name")).and_then(|n| n.as_str());
+        match (v.get("type").and_then(|t| t.as_str()), name) {
+            (Some("none"), _) => Self::None,
+            (Some("any") | Some("required"), _) => Self::Required,
+            (Some("function") | Some("tool"), Some(n)) => Self::Named(n.to_string()),
+            _ => Self::Auto,
+        }
+    }
+
+    /// Restricts the tool list (none / one named tool).
+    pub fn filter(&self, tools: Vec<ToolDef>) -> Vec<ToolDef> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Named(n) => tools.into_iter().filter(|t| &t.name == n).collect(),
+            _ => tools,
+        }
+    }
+
+    /// Appends the "must call" instruction to the tools system message (models without
+    /// constrained decoding follow it reliably enough; nothing is forced).
+    pub fn instruct(&self, msgs: &mut [ChatMessage]) {
+        let text = match self {
+            Self::Required => "You must call at least one of these functions in your reply.".to_string(),
+            Self::Named(n) => format!("You must call the function `{n}` in your reply."),
+            _ => return,
+        };
+        if let Some(first) = msgs.first_mut().filter(|m| m.role == "system" && m.content.contains("<tools>")) {
+            first.content.push_str("\n\n");
+            first.content.push_str(&text);
+        }
+    }
+}
+
 pub fn format_tools_system(tools: &[ToolDef]) -> String {
     if tools.is_empty() {
         return String::new();
@@ -192,6 +249,47 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
 }
 
 /// Parses `<tool_call>...</tool_call>` blocks from model output, returning `(remaining_text, tool_calls)`.
+/// Streams answer text up to the first `<tool_call>` tag when tools are enabled: text that could
+/// be the start of the tag is held back, nothing after the tag is streamed (tool calls are parsed
+/// from the full text at the end). Without tools it passes everything through.
+pub struct ToolCallGate {
+    filter: Option<ocak_engine::stop::StopFilter>,
+    streamed: String,
+}
+
+impl ToolCallGate {
+    pub fn new(has_tools: bool) -> Self {
+        Self { filter: has_tools.then(|| ocak_engine::stop::StopFilter::new(&["<tool_call>".to_string()])), streamed: String::new() }
+    }
+
+    /// Text of `delta` that may be streamed now.
+    pub fn push(&mut self, delta: &str) -> String {
+        let out = match &mut self.filter {
+            Some(f) => f.push(delta).0,
+            None => return delta.to_string(),
+        };
+        self.streamed.push_str(&out);
+        out
+    }
+
+    /// End of generation: held-back text that turned out not to be a tag.
+    pub fn flush(&mut self) -> String {
+        let out = self.filter.as_mut().map(|f| f.flush()).unwrap_or_default();
+        self.streamed.push_str(&out);
+        out
+    }
+
+    /// The part of the final clean answer text (tool calls removed, trimmed) that was not
+    /// streamed yet: text after the tool calls, or a malformed call left as text.
+    pub fn unstreamed<'a>(&self, clean: &'a str) -> &'a str {
+        let sent = self.streamed.trim();
+        if sent.is_empty() {
+            return clean;
+        }
+        clean.strip_prefix(sent).map(str::trim_start).unwrap_or("")
+    }
+}
+
 pub fn parse_tool_calls(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolCall>) {
     let mut calls = Vec::new();
     let mut clean = String::with_capacity(text.len());
@@ -236,6 +334,34 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_choice_parsing_and_filtering() {
+        assert_eq!(ToolChoice::parse(Some(&json!("none"))), ToolChoice::None);
+        assert_eq!(ToolChoice::parse(Some(&json!("required"))), ToolChoice::Required);
+        assert_eq!(ToolChoice::parse(Some(&json!({"type": "any"}))), ToolChoice::Required);
+        assert_eq!(ToolChoice::parse(Some(&json!({"type": "function", "function": {"name": "f"}}))), ToolChoice::Named("f".into()));
+        assert_eq!(ToolChoice::parse(Some(&json!({"type": "tool", "name": "g"}))), ToolChoice::Named("g".into()));
+        assert_eq!(ToolChoice::parse(None), ToolChoice::Auto);
+        let tools = extract_openai_tools(&[json!({"type": "function", "function": {"name": "f"}}), json!({"type": "function", "function": {"name": "g"}})]);
+        assert_eq!(ToolChoice::Named("g".into()).filter(tools.clone()).len(), 1);
+        assert!(ToolChoice::None.filter(tools).is_empty());
+    }
+
+    #[test]
+    fn tool_call_gate_streams_text_before_the_tag_only() {
+        let mut g = ToolCallGate::new(true);
+        let mut out = String::new();
+        for p in ["Let me check.", " <tool", "_call>{\"name\": \"f\"", "}</tool_call>"] {
+            out.push_str(&g.push(p));
+        }
+        out.push_str(&g.flush());
+        assert_eq!(out, "Let me check. ");
+        let full = "Let me check. <tool_call>{\"name\": \"f\"}</tool_call> done";
+        let (clean, calls) = parse_tool_calls(full, "call_");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(g.unstreamed(&clean), "done");
+    }
 
     #[test]
     fn malformed_string_arguments_stay_text() {
