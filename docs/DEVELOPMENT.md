@@ -1,0 +1,91 @@
+# Development
+
+## Requirements
+
+- **Rust**, stable (the CI pins 1.97.0 for clippy).
+- **Vulkan 1.3** loader and driver with `shaderInt8`, `storageBuffer8BitAccess`, `shaderFloat16`
+  and integer dot products. Developed on Mesa RADV (RDNA 2); other drivers are untested.
+- **Shader compiler**: `glslc` (shaderc) or `glslangValidator`; `build.rs` compiles all kernels to
+  SPIR-V in parallel.
+- *Optional* — HIP backend: the ROCm runtime and HIPRTC (`libamdhip64.so`, `libhiprtc.so` in the
+  library path or `/opt/rocm/lib`; on Arch `hip-runtime-amd`). Nothing from ROCm is needed to
+  build; it is loaded at run time. Tested on `gfx1031` (RX 6700 XT).
+- *Optional* — parity oracle and llama.cpp bridge: a llama.cpp build in `$LLAMA_CPP_DIR`
+  (default `~/llama.cpp`, needs `include/llama.h` and `build/bin/libllama.so`). Without it,
+  `ocak parity-test` reports the oracle as unavailable and nothing else changes.
+
+```bash
+cargo build --release            # ocak and ocakd in target/release
+```
+
+## Tests
+
+```bash
+cargo test --release --workspace
+```
+
+This runs the unit tests and the GPU kernel tests (every Vulkan kernel against the CPU
+reference; HIP kernels too when the ROCm runtime is present). Tests that need model files look
+in `~/models` and skip when a model is missing.
+
+## Before pushing GPU-related changes
+
+There is no GPU CI: changes to kernels, executors, the engine or speculative decoding are checked
+locally with
+
+```bash
+ci/gpu_check.sh            # build, all tests, count-test and MTP losslessness on Vulkan and HIP
+ci/gpu_check.sh --bench    # also benchmark every model against ci/bench-baseline*.md
+```
+
+The checks:
+
+- **`ocak count-test`**: every native model must continue "Counting: 1, 2, …, N," correctly at
+  N = 20 and 120 (catches broken attention, RoPE and KV handling at longer contexts).
+- **`ci/mtp_lossless.sh vk|hip`**: greedy output must be identical with speculative decoding on
+  and off. The decode and verify paths must stay bit-identical: same kernels, same reduction
+  order (changing a norm kernel's thread count has broken this before).
+- **Benchmarks** (`--bench`): fails when a model is more than 25% below its baseline. Run it with
+  the GPU otherwise idle.
+
+For kernel changes, also compare greedy output against the previous build on a few models
+(numerics changes, e.g. a different summation order, may legitimately change the text; check it
+stays coherent and `count-test` passes), and run once with `OCAK_VK_VALIDATION=1` (Vulkan
+validation layer) after changing pipelines, push constants or synchronization.
+
+## CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push on a GitHub-hosted machine:
+clippy with warnings as errors, a check without the GPU features, the CPU unit tests and the
+server's loopback tests (`cargo test -p ocak-server --lib loopback`).
+
+The clippy command used there:
+
+```bash
+cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments \
+  -A clippy::needless_range_loop -A clippy::type_complexity -D warnings
+```
+
+## Performance work
+
+[PERFORMANCE.md](PERFORMANCE.md) is the log of every optimization tried, with measurements, and
+describes the tools:
+
+- `OCAK_GPU_PROFILE=1` (or `=grid`) with `ocak run` / `ocak bench`: GPU time per kernel.
+  Profiling serializes dispatches, so it understates gains that come from kernels overlapping;
+  confirm with alternating wall-clock runs of the old and new build.
+- `GGML_VK_PERF_LOGGER=1 llama-bench -p 512 -n 0` for llama.cpp's per-operation times on the
+  same card.
+- `cargo test --release -p ocak-vk vk_qmm_tiled_bench -- --ignored --nocapture` (matmul
+  micro-benchmark; `OCAK_BENCH_SHAPE=k,m,batch`, `OCAK_BENCH_TYPES=Q4K,Q6K`).
+- `MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats` for register use and ISA.
+
+Add a line to PERFORMANCE.md for every experiment, including the ones that did not work.
+
+## Comparing tokenization with llama.cpp
+
+```bash
+OCAK_TOK_MODEL=~/models/Qwen3.5-4B-Q4_K_M.gguf OCAK_TOK_TEXT="नमस्ते दुनिया" \
+  cargo test --release -p ocak-tok print_ids -- --ignored --nocapture
+~/llama.cpp/build/bin/llama-tokenize -m ~/models/Qwen3.5-4B-Q4_K_M.gguf -p "नमस्ते दुनिया" --ids --no-bos --log-disable
+```

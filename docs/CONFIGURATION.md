@@ -1,0 +1,122 @@
+# Configuration
+
+## `ocakd` options
+
+| Option | Default | Meaning |
+| :--- | :--- | :--- |
+| `--host ADDR` | `127.0.0.1` | Listen address. A non-loopback address also accepts non-loopback `Host` headers. |
+| `--port N` | `8090` | Listen port. |
+| `--compat-port N` | — | Serve the same routes on a second port. |
+| `--models-dir DIR` | `$OCAK_MODELS_DIR` or `~/models` | Where GGUF models are found (`.gguf` files, `mmproj-*` files for audio). |
+| `--extra-models-dir DIR` | — | A second directory to scan. |
+| `--presets FILE` | `<models-dir>/models-preset.ini` | Per-model presets (below). |
+| `--sleep-idle-seconds N` | `120` | Unload an idle model and release the GPU after N seconds (`0`: use `sleep-idle-seconds` from the preset file's `[*]` section, else 120). |
+| `--max-ctx N` | `16384` | Context window per request. Clamped per model to its training context and to the VRAM free at load time. |
+| `--kv-pages N` | twice the context | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). Also `OCAK_KV_PAGES`. |
+| `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |
+| `--api-key KEY` | — | Require this key on `/v1/*` and `/metrics`. Also `OCAK_API_KEY`. |
+
+Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
+
+## `ocak` command line
+
+| Command | Purpose |
+| :--- | :--- |
+| `ocak hw` | GPU / CPU / Vulkan / HIP telemetry and capabilities |
+| `ocak inspect` | List models in the models directory with architecture, size and quant types |
+| `ocak run --model M --prompt P` | Generate from a raw prompt (`--max-tokens`, `--temp`, `--max-ctx`, `--backend`) |
+| `ocak bench` | Prefill / decode throughput of every local model as a Markdown table (`--filter`, `--prompt-tokens`, `--decode-tokens`, `--backend`) |
+| `ocak count-test` | Long-context correctness check: continue "Counting: 1, 2, …, N," on every native model |
+| `ocak parity-test` | Compare logits against the CPU path and llama.cpp (needs the parity oracle, see [DEVELOPMENT.md](DEVELOPMENT.md)) |
+| `ocak mtp-test` | Check that a model's MTP draft head agrees with the main model |
+| `ocak asr --wav FILE` | Transcribe a WAV file with Qwen3-ASR (`--model`, `--mmproj` default to the ones in the models directory) |
+| `ocak top` | Live terminal dashboard of a running `ocakd` (`--addr`, `--api-key`) |
+
+`ocak run` sends the prompt as is; apply the model's chat format yourself (or use `ocakd`, which
+renders chat templates).
+
+## Model presets
+
+`models-preset.ini` (llama.cpp's router preset format) holds per-model defaults. `[*]` applies to
+every model; a section named after a model (its file name without `.gguf`) overrides it.
+
+```ini
+version = 1
+
+[*]
+sleep-idle-seconds = 120
+
+[Qwen3.5-4B-Q4_K_M]
+temp = 0.6
+top-p = 0.95
+top-k = 20
+```
+
+Keys Ocak's native engine uses for sampling defaults (requests override them): `temp`, `top-p`,
+`top-k`, `min-p`, `repeat-penalty`, `presence-penalty`, `frequency-penalty`. Built-in defaults:
+temperature 0.7, top-p 0.95, top-k 40, the rest off. Models served through the llama.cpp bridge
+additionally get `c`, `cache-type-k`, `cache-type-v`, `fa`, `n-gpu-layers`, `n-cpu-moe` and `ub`
+passed to `llama-server`.
+
+## Environment variables
+
+### Common
+
+| Variable | Meaning |
+| :--- | :--- |
+| `OCAK_MODELS_DIR` | Models directory (default `~/models`). |
+| `OCAK_API_KEY` | API key (same as `--api-key`). |
+| `OCAK_ALLOW_REMOTE_HOST=1` | Accept non-loopback `Host` headers while bound to loopback (e.g. behind a reverse proxy). |
+| `OCAK_KV_PAGES` | KV page count (same as `--kv-pages`). |
+| `OCAK_KV_GTT=1` | Keep the KV cache of dense / hybrid models in system RAM (host-visible GPU memory) instead of VRAM: context is then limited by RAM, at some decode speed cost. |
+| `OCAK_KV_CACHE_FILE=PATH` | Persist the prefix KV cache to this file when a model is unloaded and restore matching prefixes after a restart (Vulkan, non-hybrid models; tagged with the model, so one file is safe to share). |
+| `OCAK_DISABLE_MTP=1` | Turn speculative decoding off. |
+| `OCAK_MTP_DRAFTS=1..3` | Draft tokens per speculative step (default 2). |
+| `OCAK_MTP_FROM=PATH` | Borrow the NextN MTP head from another GGUF of the same model when the loaded file has none (e.g. a Qwen3.8 IQ2_S quant). |
+| `OCAK_SEED=N` | Fixed sampling seed (default: random per request). |
+| `LLAMA_CPP_DIR` | llama.cpp checkout used for the `llama-server` bridge and, at build time, the parity oracle (default `~/llama.cpp`). |
+| `MERGEN_SERVER_URL` | Fleet server for `fleet:` models (default `127.0.0.1:8088`). |
+
+### Performance tuning (Vulkan)
+
+Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
+([PERFORMANCE.md](PERFORMANCE.md) explains each choice).
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `OCAK_PREFILL_CHUNK` | 512 / 256 | Tokens per prefill chunk (512 for models up to half the VRAM, else 256; can only be lowered). |
+| `OCAK_PREFILL_Q256=1` | off | Coarser int8 activation scales in prefill (one per 256 values): a few % faster, slightly less accurate. |
+| `OCAK_MMQ=0` | on | Disable the int8 prefill matmuls (use fp16 tiles). |
+| `OCAK_QMV_INT8=0` | on | Disable the int8 decode matvecs. |
+| `OCAK_QMMT_MIN` | 32 | Smallest batch that uses tiled matmuls. |
+| `OCAK_ATTN_SPLIT_MIN` | 128 | Context length from which decode attention is split across workgroups. |
+| `OCAK_ATTN_SPLIT_CHUNK` | 64 | Minimum tokens per split (per-head kernel). |
+| `OCAK_ATTN_GQA=0` | on | Disable the grouped-query split attention kernel. |
+| `OCAK_ATTN_GQA_HPW=8` | 4 | Query heads per workgroup in the grouped kernel. |
+| `OCAK_ATTN_GQA_CHUNK` | 32 | Minimum tokens per split (grouped kernel; grows with context). |
+| `OCAK_NO_FDOT2=1` | off | Do not use `VK_VALVE_shader_mixed_float_dot_product` in attention. |
+| `OCAK_INKLING_ATTN_OLD=1` | off | Inkling: previous single-pass decode attention. |
+
+### HIP backend
+
+| Variable | Meaning |
+| :--- | :--- |
+| `OCAK_HIP_Q8_KV=1` | 8-bit KV cache for dense / hybrid models (~1.8× context; head sizes that are multiples of 32). |
+| `OCAK_HIP_FAST_MATH=1` | Compile the matmul kernels with `-ffast-math` (a few % faster; disables MTP, which would no longer be lossless). |
+| `OCAK_HIP_CACHE_DISABLE=1` | Bypass the compiled-kernel cache in `$XDG_CACHE_HOME/ocak/hip`. |
+| `OCAK_HIP_TRACE_LAYERS=1` | Debug: no decode graph capture, per-layer hidden-state checksums. |
+
+### Profiling and debugging
+
+| Variable | Meaning |
+| :--- | :--- |
+| `OCAK_GPU_PROFILE=1` | After `ocak run` / `ocak bench`, print GPU time per kernel (dispatches are serialized while profiling). `=grid` splits it per dispatch shape. |
+| `OCAK_MTP_PROFILE=1` | Print speculative decoding statistics and timings. |
+| `OCAK_MTP_NOFILL=1` | Experiment: skip refilling the draft head's KV for accepted tokens. |
+| `OCAK_VK_VALIDATION=1` | Enable the Vulkan validation layer (needs it installed). |
+
+### Tests and benchmarks
+
+`OCAK_TEST_MODEL`, `OCAK_HIP_TEST_MODEL` (model used by some ignored tests), `OCAK_BENCH_SHAPE` /
+`OCAK_BENCH_TYPES` (matmul micro-benchmark shape `k,m,batch` and formats), `OCAK_TOK_MODEL` /
+`OCAK_TOK_TEXT` (print token ids for comparisons with llama.cpp). See [DEVELOPMENT.md](DEVELOPMENT.md).

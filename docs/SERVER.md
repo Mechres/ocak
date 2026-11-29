@@ -1,0 +1,150 @@
+# The Ocak server (`ocakd`)
+
+`ocakd` loads GGUF models on demand from a models directory and serves them over HTTP with
+OpenAI- and Anthropic-compatible APIs. One native model is resident at a time; requests for
+another model unload the current one (or, if it is idle, the power governor already did).
+
+```bash
+./target/release/ocakd --models-dir ~/models --port 8090
+```
+
+All options and environment variables are listed in [CONFIGURATION.md](CONFIGURATION.md).
+
+## Endpoints
+
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/v1/models` | Models found in the models directory |
+| `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
+| `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
+| `POST` | `/v1/embeddings` | L2-normalised mean-pooled embeddings |
+| `POST` | `/v1/audio/transcriptions` | Speech to text with Qwen3-ASR (WAV upload) |
+| `POST` | `/v1/messages` | Anthropic Messages API (streaming, tools, thinking) |
+| `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
+| `GET` | `/v1/ocak/status` | Loaded model, context size, KV format and pages, GPU / host telemetry |
+| `GET` | `/v1/ocak/events` | The same status as a server-sent event stream |
+| `POST` | `/v1/ocak/models/{id}/load` | Load a model now |
+| `POST` | `/v1/ocak/models/{id}/sleep` | Unload a model and release the GPU |
+| `GET` | `/metrics` | Prometheus metrics |
+| `GET` | `/health` | Liveness check |
+| `GET` | `/ui` | Web dashboard |
+
+`--compat-port N` serves the same routes on a second port (handy for clients that expect a fixed
+port; Ocak does not implement Ollama's `/api/*` endpoints).
+
+## Using it from clients
+
+- **OpenAI SDKs, Open WebUI, Continue, aider, …**: base URL `http://127.0.0.1:8090/v1`, any API
+  key (or the one set with `--api-key`).
+- **Claude Code**:
+  ```bash
+  ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_API_KEY=local claude
+  ```
+  Claude Code sends long system prompts and many tool definitions, so start `ocakd` with a
+  context large enough for them (`--max-ctx 32768` or more if VRAM allows). If a prompt does
+  not fit, `/v1/messages` returns the standard `prompt is too long` error, which makes Claude Code
+  compact the conversation.
+
+## Request features
+
+**Chat templates.** Prompts are rendered with a built-in template chosen from the model's GGUF
+chat template: ChatML (Qwen, LFM), Llama 2 / Llama 3, Zephyr, and the native Xing and Inkling
+formats. Message content never becomes control tokens: special-token text typed by a user
+(`<|im_end|>`, `</s>`, …) stays plain text.
+
+**Length.** Without `max_tokens`, generation runs until the model stops or the context is full.
+A conversation longer than the context window is trimmed on the OpenAI routes: the system
+message and as many recent whole turns as fit are kept, and room is left for the reply. The
+Anthropic route rejects it instead (see above).
+
+**Sampling.** `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty` and
+`frequency_penalty` are supported; anything not set in the request comes from the model's preset
+(see [CONFIGURATION.md](CONFIGURATION.md#model-presets)). `temperature: 0` is greedy decoding.
+
+**Stop sequences.** `stop` (OpenAI) and `stop_sequences` (Anthropic) are matched anywhere in the
+output, even inside a token, and are never included in the reply or the stream. Anthropic
+responses report `stop_reason: "stop_sequence"` with the matched string.
+
+**Reasoning models.** Thinking output is returned separately: `reasoning_content` on OpenAI
+routes, `thinking` blocks on `/v1/messages`.
+- OpenAI: `chat_template_kwargs: {"enable_thinking": true|false}` switches thinking on templates
+  that support it; `reasoning_max_tokens: N` caps the reasoning length.
+- Anthropic: `thinking: {"type": "enabled", "budget_tokens": N}` or `{"type": "disabled"}`.
+
+**Tool calling.** OpenAI `tools` / `tool_calls` and Anthropic `tools` / `tool_use` are supported
+in both streaming and non-streaming mode. While a reply is streamed, text is sent as it is
+generated; tool calls follow when the model emits them. `tool_choice`:
+- `"auto"` (default): the model decides.
+- `"none"`: tools are left out of the prompt.
+- `"required"` / `{"type": "any"}`: the reply is started as a tool call, the model picks the tool.
+- a named function / tool: the reply is started as a call to that tool, so the model only writes
+  the arguments.
+
+Forcing works by pre-filling the start of the reply, so it applies when the reply begins with the
+answer; when the template opens a reasoning block first, a "must call" instruction is used
+instead.
+
+**JSON mode.** `response_format: {"type": "json_object"}` (or `json_schema`) constrains decoding to
+a valid JSON *object*. Schemas are not enforced beyond that. With reasoning models the constraint
+starts after the reasoning block.
+
+**Cancellation.** Closing the connection cancels the generation (also when tools are in use).
+
+**Concurrency.** Up to 8 requests for the same dense model (`llama` / `qwen2` architectures) are
+batched into one forward pass per step (continuous batching). Models with recurrent or MoE layers
+(LFM, Qwen3.5 / 3.8, Xing, Inkling) run one request at a time; further requests queue.
+
+**Errors.** OpenAI routes return `{"error": {"message", "type", "code"}}`, the Anthropic route
+returns `{"type": "error", "error": {"type", "message"}}`. Request bodies may be up to 64 MB.
+
+## Security
+
+By default `ocakd` listens on `127.0.0.1` and only accepts requests whose `Host` header is a
+loopback address (protection against DNS rebinding); cross-origin browser requests are refused.
+
+- `--api-key KEY` (or `OCAK_API_KEY`) requires `Authorization: Bearer KEY` or `x-api-key: KEY` on
+  `/v1/*` and `/metrics`.
+- Binding a non-loopback address (`--host 0.0.0.0`) or setting `OCAK_ALLOW_REMOTE_HOST=1`
+  accepts other `Host` headers. Use an API key when the server is reachable from other machines.
+
+## Monitoring
+
+- `GET /v1/ocak/status`: the loaded model with its effective `max_ctx`, KV page count, KV format
+  (`q8`, `q8-gtt`, `mla-f16`, …), prefix-cache counters, VRAM / GTT use, GPU power and
+  temperature. While a reply is being generated it answers immediately with the last snapshot and
+  `"generating": true`.
+- `GET /metrics`: Prometheus counters (requests, generated tokens, prefix-cache hits) and GPU
+  gauges.
+- `/ui`: a dark-mode dashboard with a chat panel.
+- `ocak top --addr 127.0.0.1:8090`: the same telemetry in the terminal.
+
+## Power management
+
+After `--sleep-idle-seconds` (default 120) without requests the model is unloaded and the Vulkan
+device destroyed, which lets the RX 6700 XT return to ~29 W idle instead of staying clocked up
+(about 54 W). The next request reloads the model, mostly from the page cache (a few hundred
+milliseconds for small models). A model that is still generating is never unloaded.
+
+## Other model sources
+
+- **llama.cpp bridge.** Models whose architecture Ocak does not implement natively are served by
+  a `llama-server` child process started on demand (from `$LLAMA_CPP_DIR/build/bin`, default
+  `~/llama.cpp`), configured from the preset file. Requests are forwarded with all their fields.
+- **Fleet.** Requests with the header `x-ocak-tier: fleet` or a model name starting with `fleet:`
+  are forwarded to a mergen fleet server (`MERGEN_SERVER_URL`,
+  default `127.0.0.1:8088`).
+
+Both bridges answer streaming requests with a valid SSE stream, but the reply arrives in one piece
+rather than token by token.
+
+## Running as a service
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp packaging/ocakd.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now ocakd.service
+```
+
+The unit runs `~/.local/bin/ocakd` on port 8090 (plus `--compat-port 11434`) and uses
+`OCAK_MODELS_DIR` / the default models directory; edit its `ExecStart` line for other options.
