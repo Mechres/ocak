@@ -423,3 +423,24 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
         assert!(!swap_res.text.is_empty());
     }
 }
+
+/// Bodies above axum's 2 MB extractor default (long audio uploads, very large prompts) reach the
+/// handler instead of failing with 413.
+#[tokio::test]
+async fn loopback_large_bodies_reach_handlers() {
+    let app = build_router(AppState::new(ServerConfig { api_key: None, allow_remote_host: false, ..Default::default() }));
+    let big = format!(r#"{{"model":"no-such-model","max_tokens":1,"messages":[{{"role":"user","content":"{}"}}]}}"#, "a".repeat(3 << 20));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages/count_tokens")
+                .header("host", "127.0.0.1")
+                .header("content-type", "application/json")
+                .body(Body::from(big))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "3 MB body must reach the handler (unknown model -> 404)");
+}

@@ -62,6 +62,9 @@ impl Default for ServerConfig {
     }
 }
 
+/// Largest accepted request body (audio uploads, long agent prompts).
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(ui_page))
@@ -80,6 +83,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/ocak/models/{id}/load", post(ocak_load))
         .route("/v1/ocak/models/{id}/sleep", post(ocak_sleep))
         .layer(middleware::from_fn_with_state(state.clone(), security_middleware))
-        .layer(RequestBodyLimitLayer::new(64 * 1024 * 1024))
+        // axum's extractors (Json, Bytes) apply their own 2 MB default unless told otherwise,
+        // which made long audio uploads and very large prompts fail with 413 despite the 64 MB
+        // transport limit below.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .with_state(state)
 }
