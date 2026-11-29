@@ -170,6 +170,15 @@ pub trait Executor: Send {
     fn mtp_hip_verify_bytes(&self) -> u64 {
         0
     }
+    /// Exports one 16-token KV page of a KV layer as f32 in `[K slots][V slots]` order.
+    /// Used for disk-backed prefix-cache persistence. `out` must hold `2 * 16 * kv_dim` floats.
+    fn export_kv_page(&self, _layer: usize, _page: u32, _kv_dim: usize, _out: &mut [f32]) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported("KV page export not implemented for this executor".into()))
+    }
+    /// Imports a page previously produced by `export_kv_page`.
+    fn import_kv_page(&mut self, _layer: usize, _page: u32, _kv_dim: usize, _data: &[f32]) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported("KV page import not implemented for this executor".into()))
+    }
     /// Processes a precomputed input embedding vector (`[n_embd]`) at position `pos` (for multimodal audio/vision).
     fn forward_embd(&mut self, _embd: &[f32], _pos: usize, _page_table: &[u32], _out: Out) -> Result<(), EngineError> {
         Err(EngineError::Unsupported("forward_embd not implemented for this executor".into()))

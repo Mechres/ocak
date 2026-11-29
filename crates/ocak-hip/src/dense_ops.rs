@@ -10,6 +10,76 @@ use std::sync::Arc;
 
 pub const DENSE_OPS_SRC: &str = r#"
 // ---------------------------------------------------------------------------
+// Packed Q8 KV cache helpers (byte layout identical to ocak-vk shaders):
+// a K/V row of `pairs` values is split into 16-pair blocks (32 floats):
+// [8 u32 data words (4 int8 each)][1 u32 word holding the f32 scale bits].
+// `q8 == 0` keeps the legacy packed FP16 layout (1 u32 = 2 f16 halves per pair).
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ u32 kv_q8_head_words(u32 pairs) {
+    return ((pairs + 15u) / 16u) * 9u;
+}
+__device__ __forceinline__ u32 kv_q8_row_words(u32 pairs, u32 nkv) {
+    return kv_q8_head_words(pairs) * nkv;
+}
+__device__ __forceinline__ u64 kv_q8_pair_word(u64 base, u32 pair) {
+    return base + ((u64)(pair >> 4u) * 9u) + ((u64)((pair & 15u) >> 1u));
+}
+__device__ __forceinline__ u64 kv_q8_scale_word(u64 base, u32 pair) {
+    return base + ((u64)(pair >> 4u) * 9u) + 8u;
+}
+
+// Returns a packed f16x2 word for one (decoded) K/V pair.
+__device__ __forceinline__ u32 kv_load_f16x2(const u32* __restrict__ kv, u64 base, u32 pair, u32 q8) {
+    if (q8 == 0u) return kv[base + pair];
+    u32 w = kv[kv_q8_pair_word(base, pair)];
+    float d = __uint_as_float(kv[kv_q8_scale_word(base, pair)]);
+    float q0 = (float)(i8)(u8)(w & 0xFFu) * d;
+    float q1 = (float)(i8)(u8)((w >> 8) & 0xFFu) * d;
+    float q2 = (float)(i8)(u8)((w >> 16) & 0xFFu) * d;
+    float q3 = (float)(i8)(u8)(w >> 24) * d;
+    return ((pair & 1u) == 0u) ? pack_f16x2(q0, q1) : pack_f16x2(q2, q3);
+}
+
+// Writes one KV word. FP16: `widx` is a pair index into `row` (2 f16 halves).
+// Q8: `widx` is a word index; widx%9==8 stores the block's f32 scale, the
+// other 8 words store 4 int8 values each. Reads past `nvals` are clamped to 0.
+__device__ __forceinline__ void kv_store_word(
+    u32* __restrict__ kv, u64 base, u32 widx,
+    const float* __restrict__ row, u32 nvals, u32 q8
+) {
+    if (q8 == 0u) {
+        kv[base + widx] = pack_f16x2(row[2u * widx], row[2u * widx + 1u]);
+        return;
+    }
+    u32 blk = widx / 9u;
+    u32 wi = widx - blk * 9u;
+    u32 b0 = blk * 32u;
+    float amax = 0.0f;
+    #pragma unroll
+    for (u32 j = 0u; j < 32u; j++) {
+        u32 idx = b0 + j;
+        float v = (idx < nvals) ? fabsf(row[idx]) : 0.0f;
+        amax = fmaxf(amax, v);
+    }
+    float d = fmaxf(amax / 127.0f, 1e-20f);
+    u64 dst = base + widx;
+    if (wi == 8u) {
+        kv[dst] = (u32)__float_as_int(d);
+    } else {
+        u32 idx = b0 + wi * 4u;
+        u32 word = 0u;
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; k++) {
+            float v = (idx + k < nvals) ? row[idx + k] : 0.0f;
+            i32 q = __float2int_rn(v / d);
+            q = min(127, max(-127, q));
+            word |= ((u32)q & 0xFFu) << (8u * k);
+        }
+        kv[dst] = word;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 1. Embedding lookup & dequantization (uses unified 23-format dequant_elem from prelude)
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
@@ -278,7 +348,7 @@ void swiglu_q8_f32(
     warp_quant_q8_block(v, lane, blk, xq, xsc);
 }
 
-// Fused RoPE(Q) + RoPE(K) + paged FP16 KV write for 1-token decode (reads pos from step_meta[1]).
+// Fused RoPE(Q) + RoPE(K) + paged FP16/Q8 KV write for 1-token decode (pos from step_meta[1]).
 // Grid: (n_heads + n_kv_heads, 1, 1), Block: (128, 1, 1) (supports head_dim <= 256).
 extern "C" __global__ __launch_bounds__(128)
 void rope_qk_kv_write_meta(
@@ -293,7 +363,8 @@ void rope_qk_kv_write_meta(
     u32 head_dim,
     u32 n_rot,
     float rope_base,
-    u32 mode
+    u32 mode,
+    u32 q8
 ) {
     u32 bid = blockIdx.x;
     u32 lid = threadIdx.x;
@@ -315,7 +386,7 @@ void rope_qk_kv_write_meta(
             base[i1] = __fmaf_rn(x0, s, x1 * c);
         }
     } else {
-        // Apply RoPE to K head `kvh` AND immediately write K, V head `kvh` to FP16 KV page
+        // Apply RoPE to K head `kvh` AND immediately write K, V head `kvh` to the KV page.
         u32 kvh = bid - n_heads;
         if (kvh >= n_kv_heads) return;
         float* kbase = k + (u64)kvh * head_dim;
@@ -330,17 +401,19 @@ void rope_qk_kv_write_meta(
             kbase[i1] = __fmaf_rn(x0, s, x1 * c);
         }
         lds_barrier();
-        if (lid < half_hd) {
-            u32 page = page_table[pos >> 4];
-            u32 slot = pos & 15u;
-            u32 half_kv = n_kv_heads * half_hd;
-            u64 k_off = ((u64)page * 32u + slot) * half_kv + (u64)kvh * half_hd + lid;
-            u64 v_off = ((u64)page * 32u + 16u + slot) * half_kv + (u64)kvh * half_hd + lid;
-            const float* vbase = v + (u64)kvh * head_dim;
-            u32 pk = (u32)f32_to_f16(kbase[2u * lid]) | ((u32)f32_to_f16(kbase[2u * lid + 1u]) << 16);
-            u32 pv = (u32)f32_to_f16(vbase[2u * lid]) | ((u32)f32_to_f16(vbase[2u * lid + 1u]) << 16);
-            kv_layer[k_off] = pk;
-            kv_layer[v_off] = pv;
+        u32 page = page_table[pos >> 4];
+        u32 slot = pos & 15u;
+        u32 head_words = kv_q8_head_words(half_hd);
+        u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
+        u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
+        u64 head_off = (u64)kvh * (q8 ? head_words : half_hd);
+        u64 k_off = ((u64)page * 32u + slot) * row_stride + head_off;
+        u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride + head_off;
+        u32 words = q8 ? head_words : half_hd;
+        const float* vbase = v + (u64)kvh * head_dim;
+        for (u32 w = lid; w < words; w += blockDim.x) {
+            kv_store_word(kv_layer, k_off, w, kbase, head_dim, q8);
+            kv_store_word(kv_layer, v_off, w, vbase, head_dim, q8);
         }
     }
 }
@@ -436,8 +509,9 @@ void rope_f32_meta(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Paged FP16 KV write (16 tokens/page; packed u16 pairs in u32)
-//    Layout matches ocak-vk: kv[layer_off + page * 2 * 16 * half_kv + is_v * 16 * half_kv + slot * half_kv + i]
+// 4. Paged KV write (16 tokens/page). FP16: packed u16 pairs in u32; Q8: exact
+//    ocak-vk kv_write.comp layout (16 pairs/block, 8 int8 words + f32 scale).
+//    Layout: kv[layer_off + (page * 2 + is_v) * 16 * row_words + slot * row_words + w]
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void kv_write_f16(
@@ -448,26 +522,28 @@ void kv_write_f16(
     u32 pos0,
     const u32* __restrict__ step_meta,
     u32 kv_dim,
-    u32 batch
+    u32 batch,
+    u32 q8
 ) {
     u32 half_kv = kv_dim >> 1;
+    u32 row_words = kv_q8_head_words(half_kv); // whole-row word count (matches ocak-vk)
     u32 i = blockIdx.x * 256u + threadIdx.x;
     u32 t = blockIdx.y;
-    if (i >= half_kv || t >= batch) return;
+    u32 words = q8 ? row_words : half_kv;
+    if (i >= words || t >= batch) return;
 
     u32 p0 = step_meta ? step_meta[1] : pos0;
     u32 pos = p0 + t;
     u32 page = page_table[pos >> 4];
     u32 slot = pos & 15u;
-    u64 k_off = ((u64)page * 32u + slot) * half_kv + i;
-    u64 v_off = ((u64)page * 32u + 16u + slot) * half_kv + i;
+    u64 row_stride = q8 ? row_words : half_kv;
+    u64 k_off = ((u64)page * 32u + slot) * row_stride;
+    u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride;
 
     const float* kt = k + (u64)t * kv_dim;
     const float* vt = v + (u64)t * kv_dim;
-    u32 pk = (u32)f32_to_f16(kt[2u * i]) | ((u32)f32_to_f16(kt[2u * i + 1u]) << 16);
-    u32 pv = (u32)f32_to_f16(vt[2u * i]) | ((u32)f32_to_f16(vt[2u * i + 1u]) << 16);
-    kv_layer[k_off] = pk;
-    kv_layer[v_off] = pv;
+    kv_store_word(kv_layer, k_off, i, kt, kv_dim, q8);
+    kv_store_word(kv_layer, v_off, i, vt, kv_dim, q8);
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -477,22 +553,24 @@ void kv_write_f16_meta(
     u32* __restrict__ kv_layer,
     const u32* __restrict__ page_table,
     const u32* __restrict__ step_meta,
-    u32 kv_dim
+    u32 kv_dim,
+    u32 q8
 ) {
     u32 half_kv = kv_dim >> 1;
+    u32 row_words = kv_q8_head_words(half_kv);
     u32 i = blockIdx.x * 256u + threadIdx.x;
-    if (i >= half_kv) return;
+    u32 words = q8 ? row_words : half_kv;
+    if (i >= words) return;
 
     u32 pos = step_meta[1];
     u32 page = page_table[pos >> 4];
     u32 slot = pos & 15u;
-    u64 k_off = ((u64)page * 32u + slot) * half_kv + i;
-    u64 v_off = ((u64)page * 32u + 16u + slot) * half_kv + i;
+    u64 row_stride = q8 ? row_words : half_kv;
+    u64 k_off = ((u64)page * 32u + slot) * row_stride;
+    u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride;
 
-    u32 pk = (u32)f32_to_f16(k[2u * i]) | ((u32)f32_to_f16(k[2u * i + 1u]) << 16);
-    u32 pv = (u32)f32_to_f16(v[2u * i]) | ((u32)f32_to_f16(v[2u * i + 1u]) << 16);
-    kv_layer[k_off] = pk;
-    kv_layer[v_off] = pv;
+    kv_store_word(kv_layer, k_off, i, k, kv_dim, q8);
+    kv_store_word(kv_layer, v_off, i, v, kv_dim, q8);
 }
 
 // ---------------------------------------------------------------------------
@@ -514,7 +592,8 @@ void attention_split_f16_meta(
     u32 n_kv_heads,
     u32 head_dim,
     u32 sliding_window,
-    u32 n_splits
+    u32 n_splits,
+    u32 q8
 ) {
     // 16-key KV page staged once per workgroup (max head_dim=256 -> half_hd=128 -> 16 KB LDS).
     __shared__ u32 sk[16 * 128];
@@ -545,8 +624,11 @@ void attention_split_f16_meta(
         return;
     }
 
-    u32 half_kv = (n_kv_heads * head_dim) >> 1;
     u32 half_hd = head_dim >> 1;
+    u32 head_words = kv_q8_head_words(half_hd);
+    u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
+    u32 kv_head_words = q8 ? head_words : half_hd; // KV words per (token, KV head)
+    u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
     u32 n_pairs = (half_hd + 31u) >> 5;
     float scale = rsqrtf((float)head_dim);
     const float* qr = q + (u64)h * head_dim;
@@ -576,17 +658,19 @@ void attention_split_f16_meta(
         u32 s_beg = (kt0 < kb) ? (kb - kt0) : 0u;
         u32 s_end = (kt0 + 16u <= ke) ? 16u : (ke - kt0);
         u32 n_slots = s_end - s_beg;
+        // LDS always stages one packed f16x2 per pair, even when KV storage is Q8
+        // (one Q8 data word holds 4 int8 values = 2 pairs).
         u32 tile_words = n_slots * half_hd;
 
         u32 page = page_table[pg_idx];
-        u64 k_pg_base = ((u64)page * 32u + s_beg) * half_kv + (u64)kvh * half_hd;
-        u64 v_pg_base = ((u64)page * 32u + 16u + s_beg) * half_kv + (u64)kvh * half_hd;
+        u64 k_pg_base = ((u64)page * 32u + s_beg) * row_stride + (u64)kvh * kv_head_words;
+        u64 v_pg_base = ((u64)page * 32u + 16u + s_beg) * row_stride + (u64)kvh * kv_head_words;
 
         for (u32 w = lid; w < tile_words; w += nthreads) {
             u32 slot = w / half_hd;
             u32 col = w - slot * half_hd;
-            sk[w] = kv_layer[k_pg_base + (u64)slot * half_kv + col];
-            sv[w] = kv_layer[v_pg_base + (u64)slot * half_kv + col];
+            sk[w] = kv_load_f16x2(kv_layer, k_pg_base + (u64)slot * row_stride, col, q8);
+            sv[w] = kv_load_f16x2(kv_layer, v_pg_base + (u64)slot * row_stride, col, q8);
         }
         lds_barrier();
 
@@ -736,7 +820,8 @@ void attention_prefill_f16(
     u32 pos0,
     const u32* __restrict__ step_meta,
     u32 sliding_window,
-    u32 batch
+    u32 batch,
+    u32 q8
 ) {
     // Max head_dim = 256 -> half_hd = 128 u32s -> 16 * 128 = 2048 u32s = 8 KB for K + 8 KB for V = 16 KB LDS.
     __shared__ u32 sk[16 * 128];
@@ -752,8 +837,11 @@ void attention_prefill_f16(
     bool live = (t < batch);
 
     u32 kvh = (h * n_kv_heads) / n_heads;
-    u32 half_kv = (n_kv_heads * head_dim) >> 1;
     u32 half_hd = head_dim >> 1;
+    u32 head_words = kv_q8_head_words(half_hd);
+    u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
+    u32 kv_head_words = q8 ? head_words : half_hd;
+    u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
     u32 n_pairs = (half_hd + 31u) >> 5;
     float scale = rsqrtf((float)head_dim);
 
@@ -784,19 +872,20 @@ void attention_prefill_f16(
 
     u32 pg_beg = min_k_start >> 4;
     u32 pg_end = (max_pos >> 4) + 1u;
+    // LDS is packed f16x2 per pair (not per Q8 word).
     u32 tile_words = 16u * half_hd;
 
     for (u32 pg_idx = pg_beg; pg_idx < pg_end; pg_idx++) {
         u32 page = page_table[pg_idx];
-        u64 k_pg_base = (u64)page * 32u * half_kv + (u64)kvh * half_hd;
-        u64 v_pg_base = ((u64)page * 32u + 16u) * half_kv + (u64)kvh * half_hd;
+        u64 k_pg_base = ((u64)page * 32u) * row_stride + (u64)kvh * kv_head_words;
+        u64 v_pg_base = ((u64)page * 32u + 16u) * row_stride + (u64)kvh * kv_head_words;
 
         // Cooperative coalesced load of this 16-token KV page into LDS
         for (u32 w = lid; w < tile_words; w += 256u) {
             u32 slot = w / half_hd;
             u32 col = w - slot * half_hd;
-            sk[w] = kv_layer[k_pg_base + (u64)slot * half_kv + col];
-            sv[w] = kv_layer[v_pg_base + (u64)slot * half_kv + col];
+            sk[w] = kv_load_f16x2(kv_layer, k_pg_base + (u64)slot * row_stride, col, q8);
+            sv[w] = kv_load_f16x2(kv_layer, v_pg_base + (u64)slot * row_stride, col, q8);
         }
         lds_barrier();
 
@@ -867,7 +956,8 @@ void attention_f16(
     u32 head_dim,
     u32 pos0,
     u32 sliding_window,
-    u32 batch
+    u32 batch,
+    u32 q8
 ) {
     __shared__ float s_max[8];
     __shared__ float s_sum[8];
@@ -884,8 +974,11 @@ void attention_f16(
     u32 pos = pos0 + t;
     u32 k_start = (sliding_window > 0u && pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u;
     u32 kvh = (h * n_kv_heads) / n_heads;
-    u32 half_kv = (n_kv_heads * head_dim) >> 1;
     u32 half_hd = head_dim >> 1;
+    u32 head_words = kv_q8_head_words(half_hd);
+    u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
+    u32 plane_words = q8 ? head_words : half_hd;
+    u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
     float scale = rsqrtf((float)head_dim);
 
     const float* qr = q + ((u64)t * n_heads + h) * head_dim;
@@ -913,15 +1006,15 @@ void attention_f16(
     for (u32 kt = k_start + warp; kt <= pos; kt += 8u) {
         u32 page = page_table[kt >> 4];
         u32 slot = kt & 15u;
-        u64 k_base = ((u64)page * 32u + slot) * half_kv + (u64)kvh * half_hd;
-        u64 v_base = ((u64)page * 32u + 16u + slot) * half_kv + (u64)kvh * half_hd;
+        u64 k_base = ((u64)page * 32u + slot) * row_stride + (u64)kvh * plane_words;
+        u64 v_base = ((u64)page * 32u + 16u + slot) * row_stride + (u64)kvh * plane_words;
 
         float dot = 0.0f;
         #pragma unroll
         for (u32 p = 0; p < 4u; p++) {
             u32 idx = lane + p * 32u;
             if (idx < half_hd) {
-                u32 pk = kv_layer[k_base + idx];
+                u32 pk = kv_load_f16x2(kv_layer, k_base, idx, q8);
                 float k0 = f16_to_f32((u16)(pk & 0xFFFFu));
                 float k1 = f16_to_f32((u16)(pk >> 16));
                 dot = __fmaf_rn(q0[p], k0, dot);
@@ -941,7 +1034,7 @@ void attention_f16(
         for (u32 p = 0; p < 4u; p++) {
             u32 idx = lane + p * 32u;
             if (idx < half_hd) {
-                u32 pv = kv_layer[v_base + idx];
+                u32 pv = kv_load_f16x2(kv_layer, v_base, idx, q8);
                 float v0 = f16_to_f32((u16)(pv & 0xFFFFu));
                 float v1 = f16_to_f32((u16)(pv >> 16));
                 acc0[p] = __fmaf_rn(w_k, v0, acc0[p] * alpha);
@@ -1145,22 +1238,27 @@ void kv_write_slots_f16(
     const u32* __restrict__ page_table,
     const u32* __restrict__ slot_meta,
     u32 kv_dim,
-    u32 batch
+    u32 batch,
+    u32 q8
 ) {
     u32 half_kv = kv_dim >> 1;
+    u32 row_words = kv_q8_head_words(half_kv);
     u32 i = blockIdx.x * 256u + threadIdx.x;
     u32 t = blockIdx.y;
-    if (i >= half_kv || t >= batch) return;
+    u32 words = q8 ? row_words : half_kv;
+    if (i >= words || t >= batch) return;
 
     u32 pos = slot_meta[2u * t];
     u32 pt_off = slot_meta[2u * t + 1u];
     u32 page = page_table[pt_off + (pos >> 4)];
     u32 slot = pos & 15u;
-    u64 k_off = ((u64)page * 32u + slot) * half_kv + i;
-    u64 v_off = ((u64)page * 32u + 16u + slot) * half_kv + i;
-    u64 src = (u64)t * kv_dim + 2u * i;
-    kv_layer[k_off] = (u32)f32_to_f16(k[src]) | ((u32)f32_to_f16(k[src + 1u]) << 16);
-    kv_layer[v_off] = (u32)f32_to_f16(v[src]) | ((u32)f32_to_f16(v[src + 1u]) << 16);
+    u64 row_stride = q8 ? row_words : half_kv;
+    u64 k_off = ((u64)page * 32u + slot) * row_stride;
+    u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride;
+    const float* kt = k + (u64)t * kv_dim;
+    const float* vt = v + (u64)t * kv_dim;
+    kv_store_word(kv_layer, k_off, i, kt, kv_dim, q8);
+    kv_store_word(kv_layer, v_off, i, vt, kv_dim, q8);
 }
 
 extern "C" __global__ __launch_bounds__(32)
@@ -1174,7 +1272,8 @@ void attention_slots_f16(
     u32 n_kv_heads,
     u32 head_dim,
     u32 sliding_window,
-    u32 batch
+    u32 batch,
+    u32 q8
 ) {
     u32 h = blockIdx.x;
     u32 t = blockIdx.y;
@@ -1184,8 +1283,11 @@ void attention_slots_f16(
     u32 pos = slot_meta[2u * t];
     const u32* pt = page_table + slot_meta[2u * t + 1u];
     u32 kvh = (h * n_kv_heads) / n_heads;
-    u32 half_kv = (n_kv_heads * head_dim) >> 1;
     u32 half_hd = head_dim >> 1;
+    u32 head_words = kv_q8_head_words(half_hd);
+    u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
+    u32 plane_words = q8 ? head_words : half_hd;
+    u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
     u32 n_pairs = (half_hd + 31u) >> 5;
     float scale = rsqrtf((float)head_dim);
 
@@ -1212,14 +1314,14 @@ void attention_slots_f16(
     for (u32 kp = k_start; kp <= pos; kp++) {
         u32 page = pt[kp >> 4];
         u32 slot = kp & 15u;
-        u64 k_base = ((u64)page * 32u + slot) * half_kv + (u64)kvh * half_hd;
-        u64 v_base = ((u64)page * 32u + 16u + slot) * half_kv + (u64)kvh * half_hd;
+        u64 k_base = ((u64)page * 32u + slot) * row_stride + (u64)kvh * plane_words;
+        u64 v_base = ((u64)page * 32u + 16u + slot) * row_stride + (u64)kvh * plane_words;
 
         float dot = 0.0f;
         for (u32 p = 0; p < n_pairs; p++) {
             u32 idx = lane + p * 32u;
             if (idx < half_hd) {
-                u32 pk = kv_layer[k_base + idx];
+                u32 pk = kv_load_f16x2(kv_layer, k_base, idx, q8);
                 dot = __fmaf_rn(q0[p], f16_to_f32((u16)(pk & 0xFFFFu)), dot);
                 dot = __fmaf_rn(q1[p], f16_to_f32((u16)(pk >> 16)), dot);
             }
@@ -1234,7 +1336,7 @@ void attention_slots_f16(
         for (u32 p = 0; p < n_pairs; p++) {
             u32 idx = lane + p * 32u;
             if (idx < half_hd) {
-                u32 pv = kv_layer[v_base + idx];
+                u32 pv = kv_load_f16x2(kv_layer, v_base, idx, q8);
                 acc0[p] = __fmaf_rn(acc0[p], alpha, beta * f16_to_f32((u16)(pv & 0xFFFFu)));
                 acc1[p] = __fmaf_rn(acc1[p], alpha, beta * f16_to_f32((u16)(pv >> 16)));
             }
@@ -1727,8 +1829,9 @@ impl HipDenseOps {
         pos0: u32,
         kv_dim: u32,
         batch: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
-        self.kv_write_or_meta(stream, k, v, kv, kv_byte_offset, page_table, pos0, None, kv_dim, batch)
+        self.kv_write_or_meta(stream, k, v, kv, kv_byte_offset, page_table, pos0, None, kv_dim, batch, q8)
     }
 
     pub fn kv_write_or_meta(
@@ -1743,6 +1846,7 @@ impl HipDenseOps {
         step_meta: Option<&HipBuffer>,
         kv_dim: u32,
         batch: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
         let mut kp = k.as_device_ptr();
         let mut vp = v.as_device_ptr();
@@ -1752,7 +1856,8 @@ impl HipDenseOps {
         let mut mp = step_meta.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
         let mut kd = kv_dim;
         let mut b = batch;
-        let mut params: [*mut c_void; 8] = [
+        let mut qkv8 = u32::from(q8);
+        let mut params: [*mut c_void; 9] = [
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
@@ -1761,9 +1866,14 @@ impl HipDenseOps {
             &mut mp as *mut _ as *mut c_void,
             &mut kd as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
+            &mut qkv8 as *mut _ as *mut c_void,
         ];
-        let half_kv = kv_dim / 2;
-        unsafe { self.kv_write_f16.launch(stream, (half_kv.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+        let gx = if q8 {
+            (((kv_dim / 2 + 15) / 16) * 9).div_ceil(256)
+        } else {
+            (kv_dim / 2).div_ceil(256)
+        };
+        unsafe { self.kv_write_f16.launch(stream, (gx, batch, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn attention(
@@ -1780,6 +1890,7 @@ impl HipDenseOps {
         pos0: u32,
         sliding_window: u32,
         batch: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
@@ -1797,7 +1908,8 @@ impl HipDenseOps {
         let mut p0 = pos0;
         let mut sw = sliding_window;
         let mut b = batch;
-        let mut params: [*mut c_void; 10] = [
+        let mut qkv8 = u32::from(q8);
+        let mut params: [*mut c_void; 11] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -1808,6 +1920,7 @@ impl HipDenseOps {
             &mut p0 as *mut _ as *mut c_void,
             &mut sw as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
+            &mut qkv8 as *mut _ as *mut c_void,
         ];
         unsafe { self.attention_f16.launch(stream, (n_heads, batch, 1), (256, 1, 1), 0, &mut params) }
     }
@@ -1859,6 +1972,7 @@ impl HipDenseOps {
         page_table: &HipBuffer,
         step_meta: &HipBuffer,
         kv_dim: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
         let mut kp = k.as_device_ptr();
         let mut vp = v.as_device_ptr();
@@ -1866,16 +1980,22 @@ impl HipDenseOps {
         let mut ptp = page_table.as_device_ptr();
         let mut mp = step_meta.as_device_ptr();
         let mut kd = kv_dim;
-        let mut params: [*mut c_void; 6] = [
+        let mut qkv8 = u32::from(q8);
+        let mut params: [*mut c_void; 7] = [
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
             &mut mp as *mut _ as *mut c_void,
             &mut kd as *mut _ as *mut c_void,
+            &mut qkv8 as *mut _ as *mut c_void,
         ];
-        let half_kv = kv_dim / 2;
-        unsafe { self.kv_write_f16_meta.launch(stream, (half_kv.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        let gx = if q8 {
+            (((kv_dim / 2 + 15) / 16) * 9).div_ceil(256)
+        } else {
+            (kv_dim / 2).div_ceil(256)
+        };
+        unsafe { self.kv_write_f16_meta.launch(stream, (gx, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn attention_decode_split_meta(
@@ -1894,10 +2014,11 @@ impl HipDenseOps {
         head_dim: u32,
         sliding_window: u32,
         n_splits: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
         self.attention_decode_split_or_meta(
             stream, q, kv, kv_byte_offset, page_table, 0, Some(step_meta),
-            part_out, part_ml, out, n_heads, n_kv_heads, head_dim, sliding_window, n_splits,
+            part_out, part_ml, out, n_heads, n_kv_heads, head_dim, sliding_window, n_splits, q8,
         )
     }
 
@@ -1918,6 +2039,7 @@ impl HipDenseOps {
         head_dim: u32,
         sliding_window: u32,
         n_splits: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
         if n_splits == 0 || n_splits > 8 {
             return Err(HipError::InvalidArg(format!("attention_decode_split_meta n_splits={n_splits} out of 1..=8")));
@@ -1944,7 +2066,8 @@ impl HipDenseOps {
         let mut hd = head_dim;
         let mut sw = sliding_window;
         let mut ns = n_splits;
-        let mut p1: [*mut c_void; 12] = [
+        let mut qkv8 = u32::from(q8);
+        let mut p1: [*mut c_void; 13] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -1957,6 +2080,7 @@ impl HipDenseOps {
             &mut hd as *mut _ as *mut c_void,
             &mut sw as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
+            &mut qkv8 as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_split_f16_meta
@@ -2088,6 +2212,7 @@ impl HipDenseOps {
         n_rot: u32,
         rope_base: f32,
         mode: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
         if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(HipError::InvalidArg(format!("rope_qk_kv_write_meta invalid head_dim={head_dim}")));
@@ -2107,7 +2232,8 @@ impl HipDenseOps {
         let mut nr = n_rot;
         let mut rb = rope_base;
         let mut md = mode;
-        let mut params: [*mut c_void; 12] = [
+        let mut qkv8 = u32::from(q8);
+        let mut params: [*mut c_void; 13] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
@@ -2120,6 +2246,7 @@ impl HipDenseOps {
             &mut nr as *mut _ as *mut c_void,
             &mut rb as *mut _ as *mut c_void,
             &mut md as *mut _ as *mut c_void,
+            &mut qkv8 as *mut _ as *mut c_void,
         ];
         unsafe {
             self.rope_qk_kv_write_meta
@@ -2145,6 +2272,7 @@ impl HipDenseOps {
         head_dim: u32,
         sliding_window: u32,
         n_splits: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
         if n_splits == 0 || n_splits > 8 {
             return Err(HipError::InvalidArg(format!("attention_decode_split_meta n_splits={n_splits} out of 1..=8")));
@@ -2171,7 +2299,8 @@ impl HipDenseOps {
         let mut hd = head_dim;
         let mut sw = sliding_window;
         let mut ns = n_splits;
-        let mut p1: [*mut c_void; 12] = [
+        let mut qkv8 = u32::from(q8);
+        let mut p1: [*mut c_void; 13] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -2184,6 +2313,7 @@ impl HipDenseOps {
             &mut hd as *mut _ as *mut c_void,
             &mut sw as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
+            &mut qkv8 as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_split_f16_meta
@@ -2223,8 +2353,9 @@ impl HipDenseOps {
         pos0: u32,
         sliding_window: u32,
         batch: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
-        self.attention_prefill_or_meta(stream, q, kv, kv_byte_offset, page_table, out, n_heads, n_kv_heads, head_dim, pos0, None, sliding_window, batch)
+        self.attention_prefill_or_meta(stream, q, kv, kv_byte_offset, page_table, out, n_heads, n_kv_heads, head_dim, pos0, None, sliding_window, batch, q8)
     }
 
     pub fn attention_prefill_or_meta(
@@ -2242,6 +2373,7 @@ impl HipDenseOps {
         step_meta: Option<&HipBuffer>,
         sliding_window: u32,
         batch: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
@@ -2260,7 +2392,8 @@ impl HipDenseOps {
         let mut mp = step_meta.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
         let mut sw = sliding_window;
         let mut b = batch;
-        let mut params: [*mut c_void; 11] = [
+        let mut qkv8 = u32::from(q8);
+        let mut params: [*mut c_void; 12] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -2272,6 +2405,7 @@ impl HipDenseOps {
             &mut mp as *mut _ as *mut c_void,
             &mut sw as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
+            &mut qkv8 as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_prefill_f16
@@ -2382,6 +2516,7 @@ impl HipDenseOps {
         slot_meta: &HipBuffer,
         kv_dim: u32,
         batch: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
         let mut kp = k.as_device_ptr();
         let mut vp = v.as_device_ptr();
@@ -2390,8 +2525,8 @@ impl HipDenseOps {
         let mut mp = slot_meta.as_device_ptr();
         let mut kd = kv_dim;
         let mut b = batch;
-        let half_kv = kv_dim / 2;
-        let mut params: [*mut c_void; 7] = [
+        let mut qkv8 = u32::from(q8);
+        let mut params: [*mut c_void; 8] = [
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
@@ -2399,10 +2534,16 @@ impl HipDenseOps {
             &mut mp as *mut _ as *mut c_void,
             &mut kd as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
+            &mut qkv8 as *mut _ as *mut c_void,
         ];
+        let gx = if q8 {
+            (((kv_dim / 2 + 15) / 16) * 9).div_ceil(256)
+        } else {
+            (kv_dim / 2).div_ceil(256)
+        };
         unsafe {
             self.kv_write_slots_f16
-                .launch(stream, (half_kv.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+                .launch(stream, (gx, batch, 1), (256, 1, 1), 0, &mut params)
         }
     }
 
@@ -2420,6 +2561,7 @@ impl HipDenseOps {
         head_dim: u32,
         sliding_window: u32,
         batch: u32,
+        q8: bool,
     ) -> Result<(), HipError> {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
@@ -2437,7 +2579,8 @@ impl HipDenseOps {
         let mut hd = head_dim;
         let mut sw = sliding_window;
         let mut b = batch;
-        let mut params: [*mut c_void; 10] = [
+        let mut qkv8 = u32::from(q8);
+        let mut params: [*mut c_void; 11] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -2448,6 +2591,7 @@ impl HipDenseOps {
             &mut hd as *mut _ as *mut c_void,
             &mut sw as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
+            &mut qkv8 as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_slots_f16

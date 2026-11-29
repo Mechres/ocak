@@ -625,7 +625,7 @@ impl MtpDrafter {
             hp.qmv(&hp.wv, &hp.xn, &hp.v, false)?;
             hp.shared.ops.rms_norm_heads(s, &hp.k, &hp.k_norm, hd as u32, nkv as u32, c.eps).map_err(map_e)?;
             hp.shared.ops.rope(s, &hp.k, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1, 1).map_err(map_e)?;
-            hp.shared.ops.kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1).map_err(map_e)?;
+            hp.shared.ops.kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1, false).map_err(map_e)?;
             s.synchronize().map_err(map_e)?;
             return Ok(());
         }
@@ -780,7 +780,7 @@ impl MtpDrafter {
                 qmm_mat(&hp.wv, &w_xn, &w_v, nb, false)?;
                 hp.shared.ops.rms_norm_heads(s, &w_k, &hp.k_norm, hd as u32, nb * nkv as u32, c.eps).map_err(map_e)?;
                 hp.shared.ops.rope(s, &w_k, nkv as u32, hd as u32, c.n_rot as u32, pos, c.rope_base, 1, nb).map_err(map_e)?;
-                hp.shared.ops.kv_write(s, &w_k, &w_v, &hp.kv, 0, &hp.pt_buf, pos, kv_dim as u32, nb).map_err(map_e)?;
+                hp.shared.ops.kv_write(s, &w_k, &w_v, &hp.kv, 0, &hp.pt_buf, pos, kv_dim as u32, nb, false).map_err(map_e)?;
                 s.synchronize().map_err(map_e)?;
                 done += n;
             }
@@ -935,8 +935,8 @@ impl MtpDrafter {
                         hp.shared.ops.rms_norm_heads(s, &hp.k, &hp.k_norm, hd as u32, nkv as u32, c.eps)?;
                         hp.shared.ops.rope_or_meta(s, &hp.q, nh as u32, hd as u32, c.n_rot as u32, 0, Some(&hp.step_meta), c.rope_base, 1, 1)?;
                         hp.shared.ops.rope_or_meta(s, &hp.k, nkv as u32, hd as u32, c.n_rot as u32, 0, Some(&hp.step_meta), c.rope_base, 1, 1)?;
-                        hp.shared.ops.kv_write_or_meta(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, 0, Some(&hp.step_meta), kv_dim as u32, 1)?;
-                        hp.shared.ops.attention_prefill_or_meta(s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, 0, Some(&hp.step_meta), 0, 1)?;
+                        hp.shared.ops.kv_write_or_meta(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, 0, Some(&hp.step_meta), kv_dim as u32, 1, false)?;
+                        hp.shared.ops.attention_prefill_or_meta(s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, 0, Some(&hp.step_meta), 0, 1, false)?;
                         hp.shared.hops.mul_sigmoid(s, &hp.attn, &hp.q_gate, (nh * hd) as u32)?;
                         qmv_s(&hp.wo.buf, hp.wo.ty, hp.wo.k, hp.wo.m, &hp.attn, &hp.o, true)?;
                         hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.post_attn_norm, &hp.xn, ne as u32, 1, c.eps)?;
@@ -1092,8 +1092,8 @@ impl MtpDrafter {
             hp.shared.ops.rms_norm_heads(s, &hp.k, &hp.k_norm, hd as u32, nkv as u32, c.eps).map_err(map_e)?;
             hp.shared.ops.rope(s, &hp.q, nh as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1, 1).map_err(map_e)?;
             hp.shared.ops.rope(s, &hp.k, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1, 1).map_err(map_e)?;
-            hp.shared.ops.kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1).map_err(map_e)?;
-            hp.shared.ops.attention_prefill(s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1).map_err(map_e)?;
+            hp.shared.ops.kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1, false).map_err(map_e)?;
+            hp.shared.ops.attention_prefill(s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, false).map_err(map_e)?;
             hp.shared.hops.mul_sigmoid(s, &hp.attn, &hp.q_gate, (nh * hd) as u32).map_err(map_e)?;
             hp.qmv(&hp.wo, &hp.attn, &hp.o, true)?;
             hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.post_attn_norm, &hp.xn, ne as u32, 1, c.eps).map_err(map_e)?;

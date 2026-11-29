@@ -104,6 +104,8 @@ pub struct HipExec {
     output: Option<HipWeight>,
     kv: HipBuffer,
     layer_stride_bytes: usize,
+    /// Opt-in packed Q8 KV cache for the main model (MTP keeps its own FP16 KV).
+    q8_kv: bool,
     pt_buf: HipBuffer,
     pt_last: Vec<u32>,
     max_pages: usize,
@@ -345,7 +347,8 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
 }
 
 impl HipExec {
-    pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize) -> Result<Self, EngineError> {
+    /// `q8_kv` selects the packed Q8 KV layout shared with `ocak-vk`; `false` keeps packed FP16.
+    pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize, q8_kv: bool) -> Result<Self, EngineError> {
         if cfg.head_dim > 256 {
             return Err(EngineError::Unsupported(format!(
                 "HIP attention supports head_dim <= 256 (got {})",
@@ -580,7 +583,13 @@ impl HipExec {
 
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.kv_dim();
-        let layer_stride_bytes = n_pages * 2 * 16 * kv_dim * 2;
+        // Q8 row: 9 words per 32 KV values (8 int8 words + 1 f32 scale), K and V planes.
+        let q8_row_words = ((kv_dim + 31) / 32) * 9;
+        let layer_stride_bytes = if q8_kv {
+            n_pages * 2 * 16 * q8_row_words * 4
+        } else {
+            n_pages * 2 * 16 * kv_dim * 2
+        };
         let kv = ctx
             .alloc_buffer((cfg.n_kv_layers * layer_stride_bytes).max(16))
             .map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -676,6 +685,7 @@ impl HipExec {
             output,
             kv,
             layer_stride_bytes,
+            q8_kv,
             pt_buf,
             pt_last: Vec::new(),
             max_pages: n_pages,
@@ -950,12 +960,12 @@ impl HipExec {
                         self.hops.rope_ext_kv_write_meta(
                             s, &self.q, &self.k, &self.v, &self.rope_factors,
                             &self.kv, kv_off, &self.pt_buf, &self.step_meta,
-                            nh, *n_head_kv, hd, nr, *rope_base, mode, true,
+                            nh, *n_head_kv, hd, nr, *rope_base, mode, true, self.q8_kv,
                         )?;
                     } else {
                         self.ops.rope_qk_kv_write_meta(
                             s, &self.q, &self.k, &self.v, &self.kv, kv_off,
-                            &self.pt_buf, &self.step_meta, nh, *n_head_kv, hd, nr, *rope_base, mode,
+                            &self.pt_buf, &self.step_meta, nh, *n_head_kv, hd, nr, *rope_base, mode, self.q8_kv,
                         )?;
                     }
 
@@ -963,7 +973,7 @@ impl HipExec {
                         self.ops.attention_decode_split_meta(
                             s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.step_meta,
                             &self.attn_part_out, &self.attn_part_ml, &self.attn,
-                            nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS,
+                            nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS, self.q8_kv,
                         )?;
                         if *gated_q {
                             self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, nh * hd)?;
@@ -976,7 +986,7 @@ impl HipExec {
                         self.ops.attention_decode_split_meta(
                             s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.step_meta,
                             &self.attn_part_out, &self.attn_part_ml, &self.attn,
-                            nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS,
+                            nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS, self.q8_kv,
                         )?;
                         if *gated_q && head_gate_w.is_none() {
                             self.hops.mul_sigmoid_q8(s, &self.attn, &self.q_gate, &self.xq, &self.xsc, nh * hd)?;
@@ -990,7 +1000,7 @@ impl HipExec {
                         self.ops.attention_decode_split_q8_meta(
                             s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.step_meta,
                             &self.attn_part_out, &self.attn_part_ml, &self.attn,
-                            &self.xq, &self.xsc, nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS,
+                            &self.xq, &self.xsc, nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS, self.q8_kv,
                         )?;
                     }
                     self.qmv(wo, s, &self.attn, &self.o)?;
@@ -1234,7 +1244,7 @@ impl HipExec {
 
                     let kv_off = *kv_layer_idx * self.layer_stride_bytes;
                     let kv_dim = *n_head_kv * hd;
-                    self.ops.kv_write_or_meta(s, &self.k, &self.v, &self.kv, kv_off, &self.pt_buf, pos0 as u32, meta, kv_dim, b)?;
+                    self.ops.kv_write_or_meta(s, &self.k, &self.v, &self.kv, kv_off, &self.pt_buf, pos0 as u32, meta, kv_dim, b, self.q8_kv)?;
                     if snap_after && batch <= MAX_VERIFY {
                         // Use the exact same 8-way split-K attention + merge as 1-token decode
                         // so MTP verify is bitwise-identical to single-token decode.
@@ -1246,13 +1256,13 @@ impl HipExec {
                             self.ops.attention_decode_split_or_meta(
                                 s, &q_t, &self.kv, kv_off, &self.pt_buf, p_arg, meta,
                                 &self.attn_part_out, &self.attn_part_ml, &out_t,
-                                nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS,
+                                nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS, self.q8_kv,
                             )?;
                         }
                     } else {
                         self.ops.attention_prefill_or_meta(
                             s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.attn,
-                            nh, *n_head_kv, hd, pos0 as u32, meta, *sliding_window, b,
+                            nh, *n_head_kv, hd, pos0 as u32, meta, *sliding_window, b, self.q8_kv,
                         )?;
                     }
 
@@ -2164,12 +2174,12 @@ impl Executor for HipExec {
                         .map_err(map_e)?;
                 }
                 self.ops
-                    .kv_write_slots(s, &self.k, &self.v, &self.kv, kv_off, &self.pt_buf, &self.slot_meta, *n_head_kv * hd, b)
+                    .kv_write_slots(s, &self.k, &self.v, &self.kv, kv_off, &self.pt_buf, &self.slot_meta, *n_head_kv * hd, b, self.q8_kv)
                     .map_err(map_e)?;
                 self.ops
                     .attention_slots(
                         s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.slot_meta, &self.attn,
-                        nh, *n_head_kv, hd, *sliding_window, b,
+                        nh, *n_head_kv, hd, *sliding_window, b, self.q8_kv,
                     )
                     .map_err(map_e)?;
 
@@ -2293,7 +2303,7 @@ mod tests {
         };
         let g = Arc::new(GgufFile::open(&model_path).unwrap());
         let cfg = ModelConfig::from_gguf(&g).unwrap();
-        let mut exec = match HipExec::new(Arc::clone(&g), cfg.clone(), 16) {
+        let mut exec = match HipExec::new(Arc::clone(&g), cfg.clone(), 16, false) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("skipping hip_decode_matches_verify_bitwise: {e}");

@@ -373,6 +373,104 @@ impl CompressedKvStore {
     pub fn used_bytes(&self) -> usize { self.used_bytes }
     pub fn len(&self) -> usize { self.pages.len() }
     pub fn is_empty(&self) -> bool { self.pages.is_empty() }
+
+    /// Reinserts a page previously returned by `export_compressed`.
+    pub fn insert_compressed(&mut self, key: Vec<u32>, comp: Vec<u8>) {
+        if comp.len() > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.pages.remove(&key) {
+            self.used_bytes -= old.len();
+        }
+        while self.used_bytes + comp.len() > self.max_bytes {
+            if let Some(k) = self.pages.keys().next().cloned() {
+                if let Some(v) = self.pages.remove(&k) {
+                    self.used_bytes -= v.len();
+                }
+            } else {
+                break;
+            }
+        }
+        self.used_bytes += comp.len();
+        self.pages.insert(key, comp);
+    }
+
+    pub fn export_compressed(&self) -> Vec<(Vec<u32>, Vec<u8>)> {
+        self.pages.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+}
+
+/// Serde-friendly form of `CompressedKvStore` (JSON object keys must be strings).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KvFileStore {
+    max_bytes: usize,
+    used_bytes: usize,
+    pages: Vec<(Vec<u32>, Vec<u8>)>,
+}
+
+/// Disk-backed compressed KV prefix cache. Each entry is keyed by the token prefix whose KV it
+/// holds; entries survive process restarts and can be restored instead of re-prefilling.
+pub struct KvFileCache {
+    path: std::path::PathBuf,
+    store: CompressedKvStore,
+    dirty: bool,
+}
+
+impl KvFileCache {
+    pub fn open(path: impl Into<std::path::PathBuf>, max_bytes: usize) -> Self {
+        let path = path.into();
+        let store = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<KvFileStore>(&b).ok())
+            .map(|f| {
+                let mut s = CompressedKvStore::new(f.max_bytes);
+                for (k, v) in f.pages {
+                    s.insert_compressed(k, v);
+                }
+                s
+            })
+            .unwrap_or_else(|| CompressedKvStore::new(max_bytes));
+        Self { path, store, dirty: false }
+    }
+
+    pub fn put(&mut self, prefix: &[u32], kv_f32: &[f32]) -> bool {
+        if self.store.put(prefix.to_vec(), kv_f32) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get(&self, prefix: &[u32], dst: &mut [f32]) -> bool {
+        self.store.get(prefix, dst)
+    }
+
+    pub fn len(&self) -> usize { self.store.len() }
+    pub fn used_bytes(&self) -> usize { self.store.used_bytes() }
+    pub fn prefixes(&self) -> Vec<Vec<u32>> { self.store.export_compressed().into_iter().map(|(k, _)| k).collect() }
+
+    /// Writes the cache atomically when it has changed since the last flush.
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = self.path.with_extension("tmp");
+        let file = KvFileStore {
+            max_bytes: self.store.max_bytes,
+            used_bytes: self.store.used_bytes(),
+            pages: self.store.export_compressed(),
+        };
+        let bytes = serde_json::to_vec(&file)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(tmp, &self.path)?;
+        self.dirty = false;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -437,6 +535,25 @@ mod tests {
         assert!(ex.iter().any(|(path, pid)| path == &t[..16] && *pid == a));
         assert!(ex.iter().any(|(path, pid)| path == &t[..32] && *pid == b));
         p.release(&[a, b]);
+    }
+
+    #[test]
+    fn disk_cache_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("ocak-kv-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.json");
+        let kv: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.07).sin() * 3.0).collect();
+        {
+            let mut cache = KvFileCache::open(&path, 1 << 20);
+            assert!(cache.put(&[7, 8, 9], &kv));
+            cache.flush().unwrap();
+        }
+        let cache = KvFileCache::open(&path, 1 << 20);
+        let mut out = vec![0f32; kv.len()];
+        assert!(cache.get(&[7, 8, 9], &mut out));
+        let err = kv.iter().zip(&out).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        assert!(err < 0.02, "roundtrip error {err}");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

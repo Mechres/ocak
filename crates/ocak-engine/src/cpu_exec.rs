@@ -73,6 +73,8 @@ pub struct CpuExec {
     layer_stride: usize,
     logits: Vec<f32>,
     hidden: Vec<f32>,
+    /// Set by `forward_embd` so the next `forward` starts from a supplied embedding.
+    pending_embd: Option<Vec<f32>>,
 }
 
 fn t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
@@ -160,6 +162,7 @@ impl CpuExec {
             layer_stride,
             logits: vec![0.0; cfg.n_vocab],
             hidden: vec![0.0; cfg.n_embd],
+            pending_embd: None,
             layers,
             embd,
             output,
@@ -177,6 +180,7 @@ impl Executor for CpuExec {
     fn name(&self) -> String { "cpu-avx2".into() }
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        self.pending_embd = None;
         for l in &mut self.layers {
             match &mut l.mixer {
                 CpuMixer::ShortConv { state, .. } => state.fill(0.0),
@@ -193,7 +197,10 @@ impl Executor for CpuExec {
     fn forward(&mut self, token: u32, pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         let c = &self.cfg;
         let mut x = vec![0f32; c.n_embd];
-        {
+        if let Some(e) = self.pending_embd.take() {
+            let n = e.len().min(c.n_embd);
+            x[..n].copy_from_slice(&e[..n]);
+        } else {
             let rb = self.embd.row_bytes();
             let data = self.g.tensor_data(&self.embd);
             let r = token as usize;
@@ -302,6 +309,31 @@ impl Executor for CpuExec {
             self.mv(&output, &h, &mut lg);
             self.logits = lg;
         }
+        Ok(())
+    }
+
+    fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        self.pending_embd = Some(embd.to_vec());
+        self.forward(0, pos, page_table, out)
+    }
+
+    fn export_kv_page(&self, layer: usize, page: u32, kv_dim: usize, out: &mut [f32]) -> Result<(), EngineError> {
+        let n = 2 * ops::PAGE * kv_dim;
+        let base = layer * self.layer_stride + page as usize * n;
+        if base + n > self.kv.len() || out.len() < n {
+            return Err(EngineError::Backend("KV page export out of range".into()));
+        }
+        out[..n].copy_from_slice(&self.kv[base..base + n]);
+        Ok(())
+    }
+
+    fn import_kv_page(&mut self, layer: usize, page: u32, kv_dim: usize, data: &[f32]) -> Result<(), EngineError> {
+        let n = 2 * ops::PAGE * kv_dim;
+        let base = layer * self.layer_stride + page as usize * n;
+        if base + n > self.kv.len() || data.len() < n {
+            return Err(EngineError::Backend("KV page import out of range".into()));
+        }
+        self.kv[base..base + n].copy_from_slice(&data[..n]);
         Ok(())
     }
 

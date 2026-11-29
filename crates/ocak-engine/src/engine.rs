@@ -7,10 +7,10 @@ use crate::hip_exec::HipExec;
 #[cfg(feature = "vulkan")]
 use crate::vk_exec::VkExec;
 use ocak_gguf::GgufFile;
-use ocak_kv::{PagerStats, RadixPager, PAGE_TOKENS};
+use ocak_kv::{KvFileCache, PagerStats, RadixPager, PAGE_TOKENS};
 use ocak_tok::{IncrementalDetokenizer, JsonGrammar, ThinkingGovernor, Tokenizer};
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -161,6 +161,8 @@ pub struct NativeEngine {
     backend_name: String,
     kv_format: &'static str,
     vram_bytes: u64,
+    kv_cache_path: Option<PathBuf>,
+    kv_cache_loaded: bool,
 }
 
 impl NativeEngine {
@@ -172,8 +174,12 @@ impl NativeEngine {
         let n_cpu_moe = if cfg.arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) { 8 } else { 12 };
         let weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
         // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
-        let q8_kv = matches!(opts.backend, BackendKind::Vulkan)
-            && cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop";
+        let generic = cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop";
+        let q8_kv = matches!(opts.backend, BackendKind::Vulkan) && generic;
+        let hip_q8 = matches!(opts.backend, BackendKind::Hip)
+            && generic
+            && std::env::var("OCAK_HIP_Q8_KV").is_ok();
+        let kv_q8 = q8_kv || hip_q8;
         let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
         let mut budget_offset = 0u64;
         let clamp = matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip);
@@ -194,7 +200,7 @@ impl NativeEngine {
             budget_offset = swa;
             growth
         } else {
-            kv_page_bytes(&cfg, q8_kv)
+            kv_page_bytes(&cfg, kv_q8)
         };
         let mut n_pages = opts.kv_pages.max(max_ctx.div_ceil(PAGE_TOKENS) + 16);
         // Shrink the context rather than overcommitting VRAM.
@@ -231,7 +237,7 @@ impl NativeEngine {
         }
         let kv_format = if kv_gtt {
             "q8-gtt"
-        } else if q8_kv {
+        } else if kv_q8 {
             "q8"
         } else if cfg.arch == "xing4_0" {
             if host_budget { "mla-f32-host" } else { "mla-f16" }
@@ -268,7 +274,7 @@ impl NativeEngine {
             #[cfg(not(feature = "vulkan"))]
             BackendKind::Vulkan => return Err(EngineError::Backend("vulkan feature disabled".into())),
             #[cfg(feature = "hip")]
-            BackendKind::Hip => Box::new(HipExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),
+            BackendKind::Hip => Box::new(HipExec::new(Arc::clone(&g), cfg.clone(), n_pages, hip_q8)?),
             #[cfg(not(feature = "hip"))]
             BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
             BackendKind::CpuAvx2 => Box::new(CpuExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),
@@ -330,6 +336,8 @@ impl NativeEngine {
             backend_name,
             kv_format,
             vram_bytes,
+            kv_cache_path: std::env::var("OCAK_KV_CACHE_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+            kv_cache_loaded: false,
         })
     }
 
@@ -342,9 +350,64 @@ impl NativeEngine {
     pub fn kv_pages(&self) -> usize { self.pager.capacity() }
     pub fn estimated_vram_bytes(&self) -> u64 { self.vram_bytes }
     pub fn pager_stats(&self) -> PagerStats { self.pager.stats() }
+    /// Persists all cached KV prefixes into a compressed disk cache.
+    pub fn save_kv_cache(&self, path: &Path) -> Result<usize, EngineError> {
+        let mut cache = KvFileCache::open(path, 512 * 1024 * 1024);
+        let kv_dim = self.cfg.kv_dim();
+        let per_layer = 2 * PAGE_TOKENS * kv_dim;
+        let mut page = vec![0f32; per_layer * self.cfg.n_kv_layers];
+        let mut saved = 0;
+        for (prefix, pid) in self.pager.export_cached() {
+            for layer in 0..self.cfg.n_kv_layers {
+                self.exec.export_kv_page(layer, pid, kv_dim, &mut page[layer * per_layer..(layer + 1) * per_layer])?;
+            }
+            if cache.put(&prefix, &page) {
+                saved += 1;
+            }
+        }
+        cache.flush().map_err(|e| EngineError::Backend(format!("KV cache write: {e}")))?;
+        Ok(saved)
+    }
+
+    /// Restores cached prefixes that match the beginning of `tokens`.
+    pub fn load_kv_cache(&mut self, path: &Path, tokens: &[u32]) -> Result<usize, EngineError> {
+        let cache = KvFileCache::open(path, 512 * 1024 * 1024);
+        let kv_dim = self.cfg.kv_dim();
+        let per_layer = 2 * PAGE_TOKENS * kv_dim;
+        let mut page = vec![0f32; per_layer * self.cfg.n_kv_layers];
+        let mut restored = 0;
+        let prefixes = cache.prefixes();
+        eprintln!("ocak: KV cache {} entries, prompt {} tokens", prefixes.len(), tokens.len());
+        for prefix in prefixes {
+            if prefix.is_empty() || prefix.len() % PAGE_TOKENS != 0 || prefix.len() > tokens.len()
+                || tokens[..prefix.len()] != prefix[..]
+            {
+                continue;
+            }
+            if !cache.get(&prefix, &mut page) {
+                continue;
+            }
+            let Some(pid) = self.pager.alloc_page() else { break };
+            for layer in 0..self.cfg.n_kv_layers {
+                self.exec.import_kv_page(layer, pid, kv_dim, &page[layer * per_layer..(layer + 1) * per_layer])?;
+            }
+            self.pager.insert_prefix(&prefix, &[pid]);
+            self.pager.release(&[pid]);
+            restored += 1;
+        }
+        Ok(restored)
+    }
+
     pub fn clear_kv(&mut self) {
+        if let Some(path) = self.kv_cache_path.clone() {
+            eprintln!("ocak: saving KV cache to {}", path.display());
+            if let Err(e) = self.save_kv_cache(&path) {
+                eprintln!("ocak: could not save KV cache to {}: {e}", path.display());
+            }
+        }
         self.pager.clear();
         self.pager_epoch = self.pager_epoch.wrapping_add(1);
+        self.kv_cache_loaded = false;
     }
 
     /// Evaluates `tokens` and returns `(logits, final_hidden)` (used by MTP drafter verification).
@@ -437,6 +500,16 @@ impl NativeEngine {
         let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens);
         if dropped > 0 {
             eprintln!("ocak: prompt trimmed from {} to {} tokens (max_ctx {})", dropped + tokens.len(), tokens.len(), self.max_ctx);
+        }
+        if let Some(path) = self.kv_cache_path.clone() {
+            if !self.kv_cache_loaded {
+                self.kv_cache_loaded = true;
+                match self.load_kv_cache(&path, &tokens) {
+                    Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV prefixes from {}", path.display()),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
+                }
+            }
         }
 
         // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it
@@ -1014,6 +1087,16 @@ impl NativeEngine {
         let (tokens, dropped) = self.fit_prompt_tokens_smart(&tokens);
         if dropped > 0 {
             eprintln!("ocak: slot prompt trimmed from {} to {} tokens (max_ctx {})", dropped + tokens.len(), tokens.len(), self.max_ctx);
+        }
+        if let Some(path) = self.kv_cache_path.clone() {
+            if !self.kv_cache_loaded {
+                self.kv_cache_loaded = true;
+                match self.load_kv_cache(&path, &tokens) {
+                    Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV prefixes from {}", path.display()),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
+                }
+            }
         }
         let (cache_n, mut pages) = if self.cfg.is_hybrid {
             self.exec.reset_recurrent()?;

@@ -142,6 +142,9 @@ impl AppState {
         {
             let mut nat = self.native.lock().await;
             if nat.as_ref().map(|a| a.id.as_str()) == Some(id) {
+                if let Some(a) = nat.as_mut() {
+                    a.engine.clear_kv(); // persists the compressed prefix cache when configured
+                }
                 *nat = None; // Drop VkExec -> vkDestroyDevice -> releases RX 6700 XT clocks
                 *self.active_meta.write().unwrap() = None;
             }

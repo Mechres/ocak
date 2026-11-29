@@ -159,6 +159,61 @@ fn upload_weight(
     Ok(WeightBuf { buf: Arc::new(buf), ty, k: ti.n_cols() as u32, m: ti.n_rows() as u32, hadamard, gdn_v_perm })
 }
 
+/// u32 words per KV row in the packed Q8 layout (8 int8 data words + 1 f32 scale per 32 values).
+fn kv_row_words(kv_dim: usize) -> usize {
+    ((kv_dim + 31) / 32) * 9
+}
+
+fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, out: &mut [f32]) {
+    let pairs = head_dim / 2;
+    let blocks = (pairs + 15) / 16;
+    let head_words = blocks * 9;
+    for h in 0..n_kv_heads {
+        for blk in 0..blocks {
+            let base = h * head_words + blk * 9;
+            let d = f32::from_bits(words[base + 8]);
+            for wi in 0..8 {
+                let packed = words[base + wi];
+                for j in 0..4 {
+                    let idx = h * head_dim + blk * 32 + wi * 4 + j;
+                    if idx < out.len() {
+                        out[idx] = ((packed >> (8 * j)) as u8 as i8) as f32 * d;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, out: &mut [u32]) {
+    let pairs = head_dim / 2;
+    let blocks = (pairs + 15) / 16;
+    let head_words = blocks * 9;
+    for h in 0..n_kv_heads {
+        for blk in 0..blocks {
+            let base = h * head_words + blk * 9;
+            let mut amax = 0f32;
+            for j in 0..32 {
+                let i = h * head_dim + blk * 32 + j;
+                if i < vals.len() {
+                    amax = amax.max(vals[i].abs());
+                }
+            }
+            let d = (amax / 127.0).max(1e-20);
+            out[base + 8] = d.to_bits();
+            for wi in 0..8 {
+                let mut packed = 0u32;
+                for j in 0..4 {
+                    let i = h * head_dim + blk * 32 + wi * 4 + j;
+                    let q = if i < vals.len() { (vals[i] / d).round().clamp(-127.0, 127.0) as i8 } else { 0 };
+                    packed |= ((q as u8) as u32) << (8 * j);
+                }
+                out[base + wi] = packed;
+            }
+        }
+    }
+}
+
 fn req_tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineError> {
     g.tensor(name).ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))
 }
@@ -788,6 +843,47 @@ impl Executor for VkExec {
 
     fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         self.forward_inner(None, Some(embd), pos, page_table, out, false).map(|_| ())
+    }
+
+    fn export_kv_page(&self, layer: usize, page: u32, kv_dim: usize, out: &mut [f32]) -> Result<(), EngineError> {
+        let row_words = kv_row_words(kv_dim);
+        let words_per_page = 2 * 16 * row_words;
+        let off_words = layer as u64 * self.layer_stride + page as u64 * words_per_page as u64;
+        let mut words = vec![0u32; words_per_page];
+        self.ctx
+            .download(&self.kv, off_words * 4, bytemuck::cast_slice_mut(&mut words))
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let hd = self.cfg.head_dim;
+        let nkv = self.cfg.n_head_kv;
+        let per_plane = 16 * kv_dim;
+        for plane in 0..2 {
+            for slot in 0..16 {
+                let src = &words[(plane * 16 + slot) * row_words..(plane * 16 + slot + 1) * row_words];
+                let dst = &mut out[plane * per_plane + slot * kv_dim..plane * per_plane + (slot + 1) * kv_dim];
+                dequant_q8_words(src, hd, nkv, dst);
+            }
+        }
+        Ok(())
+    }
+
+    fn import_kv_page(&mut self, layer: usize, page: u32, kv_dim: usize, data: &[f32]) -> Result<(), EngineError> {
+        let row_words = kv_row_words(kv_dim);
+        let words_per_page = 2 * 16 * row_words;
+        let off_words = layer as u64 * self.layer_stride + page as u64 * words_per_page as u64;
+        let mut words = vec![0u32; words_per_page];
+        let hd = self.cfg.head_dim;
+        let nkv = self.cfg.n_head_kv;
+        let per_plane = 16 * kv_dim;
+        for plane in 0..2 {
+            for slot in 0..16 {
+                let src = &data[plane * per_plane + slot * kv_dim..plane * per_plane + (slot + 1) * kv_dim];
+                let dst = &mut words[(plane * 16 + slot) * row_words..(plane * 16 + slot + 1) * row_words];
+                quant_q8_words(src, hd, nkv, dst);
+            }
+        }
+        self.ctx
+            .upload(&self.kv, off_words * 4, bytemuck::cast_slice(&words))
+            .map_err(|e| EngineError::Backend(e.to_string()))
     }
 
     fn logits(&self) -> &[f32] { &self.logits }

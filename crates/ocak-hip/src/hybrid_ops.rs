@@ -9,6 +9,68 @@ use std::sync::Arc;
 
 pub const HYBRID_OPS_SRC: &str = r#"
 // ---------------------------------------------------------------------------
+// Packed Q8 KV cache helpers, identical to ocak-hip dense_ops (and ocak-vk):
+// 16 pairs (32 values) per block = 8 int8 data u32 words + 1 f32 scale word.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ u32 kv_q8_head_words(u32 pairs) {
+    return ((pairs + 15u) / 16u) * 9u;
+}
+__device__ __forceinline__ u32 kv_q8_row_words(u32 pairs, u32 nkv) {
+    return kv_q8_head_words(pairs) * nkv;
+}
+__device__ __forceinline__ u64 kv_q8_pair_word(u64 base, u32 pair) {
+    return base + ((u64)(pair >> 4u) * 9u) + ((u64)((pair & 15u) >> 1u));
+}
+__device__ __forceinline__ u64 kv_q8_scale_word(u64 base, u32 pair) {
+    return base + ((u64)(pair >> 4u) * 9u) + 8u;
+}
+__device__ __forceinline__ u32 kv_load_f16x2(const u32* __restrict__ kv, u64 base, u32 pair, u32 q8) {
+    if (q8 == 0u) return kv[base + pair];
+    u32 w = kv[kv_q8_pair_word(base, pair)];
+    float d = __uint_as_float(kv[kv_q8_scale_word(base, pair)]);
+    float q0 = (float)(i8)(u8)(w & 0xFFu) * d;
+    float q1 = (float)(i8)(u8)((w >> 8) & 0xFFu) * d;
+    float q2 = (float)(i8)(u8)((w >> 16) & 0xFFu) * d;
+    float q3 = (float)(i8)(u8)(w >> 24) * d;
+    return ((pair & 1u) == 0u) ? pack_f16x2(q0, q1) : pack_f16x2(q2, q3);
+}
+__device__ __forceinline__ void kv_store_word(
+    u32* __restrict__ kv, u64 base, u32 widx,
+    const float* __restrict__ row, u32 nvals, u32 q8
+) {
+    if (q8 == 0u) {
+        kv[base + widx] = pack_f16x2(row[2u * widx], row[2u * widx + 1u]);
+        return;
+    }
+    u32 blk = widx / 9u;
+    u32 wi = widx - blk * 9u;
+    u32 b0 = blk * 32u;
+    float amax = 0.0f;
+    #pragma unroll
+    for (u32 j = 0u; j < 32u; j++) {
+        u32 idx = b0 + j;
+        float v = (idx < nvals) ? fabsf(row[idx]) : 0.0f;
+        amax = fmaxf(amax, v);
+    }
+    float d = fmaxf(amax / 127.0f, 1e-20f);
+    u64 dst = base + widx;
+    if (wi == 8u) {
+        kv[dst] = (u32)__float_as_int(d);
+    } else {
+        u32 idx = b0 + wi * 4u;
+        u32 word = 0u;
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; k++) {
+            float v = (idx + k < nvals) ? row[idx + k] : 0.0f;
+            i32 q = __float2int_rn(v / d);
+            q = min(127, max(-127, q));
+            word |= ((u32)q & 0xFFu) << (8u * k);
+        }
+        kv[dst] = word;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 1. LFM2 / LFM3 ShortConv: o = c * conv(b * x), state in registers across batch
 // ---------------------------------------------------------------------------
 #define MAXD 8u
@@ -795,7 +857,7 @@ void rope_ext_f32(
     }
 }
 
-// Device-meta fused RoPE(Q,K with optional rope_freqs) + paged FP16 KV write for HIP Graph decode.
+// Device-meta fused RoPE(Q,K with optional rope_freqs) + paged FP16/Q8 KV write for HIP Graph decode.
 extern "C" __global__ __launch_bounds__(128)
 void rope_ext_kv_write_meta(
     float* __restrict__ q,
@@ -811,7 +873,8 @@ void rope_ext_kv_write_meta(
     u32 n_rot,
     float freq_base,
     u32 mode,
-    u32 use_factors
+    u32 use_factors,
+    u32 q8
 ) {
     u32 bid = blockIdx.x;
     u32 lid = threadIdx.x;
@@ -848,15 +911,19 @@ void rope_ext_kv_write_meta(
             kbase[i1] = __fmaf_rn(x0, s, x1 * c);
         }
         lds_barrier();
-        if (lid < half_hd) {
-            u32 page = page_table[pos >> 4];
-            u32 slot = pos & 15u;
-            u32 half_kv = n_kv_heads * half_hd;
-            u64 k_off = ((u64)page * 32u + slot) * half_kv + (u64)kvh * half_hd + lid;
-            u64 v_off = ((u64)page * 32u + 16u + slot) * half_kv + (u64)kvh * half_hd + lid;
-            const float* vbase = v + (u64)kvh * head_dim;
-            kv_layer[k_off] = (u32)f32_to_f16(kbase[2u * lid]) | ((u32)f32_to_f16(kbase[2u * lid + 1u]) << 16);
-            kv_layer[v_off] = (u32)f32_to_f16(vbase[2u * lid]) | ((u32)f32_to_f16(vbase[2u * lid + 1u]) << 16);
+        u32 page = page_table[pos >> 4];
+        u32 slot = pos & 15u;
+        u32 head_words = kv_q8_head_words(half_hd);
+        u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
+        u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
+        u64 head_off = (u64)kvh * (q8 ? head_words : half_hd);
+        u64 k_off = ((u64)page * 32u + slot) * row_stride + head_off;
+        u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride + head_off;
+        u32 words = q8 ? head_words : half_hd;
+        const float* vbase = v + (u64)kvh * head_dim;
+        for (u32 w = lid; w < words; w += blockDim.x) {
+            kv_store_word(kv_layer, k_off, w, kbase, head_dim, q8);
+            kv_store_word(kv_layer, v_off, w, vbase, head_dim, q8);
         }
     }
 }
@@ -1494,6 +1561,7 @@ impl HipHybridOps {
         freq_base: f32,
         mode: u32,
         use_factors: bool,
+        q8: bool,
     ) -> Result<(), HipError> {
         let mut qp = q.as_device_ptr();
         let mut kp = k.as_device_ptr();
@@ -1509,7 +1577,8 @@ impl HipHybridOps {
         let mut fb = freq_base;
         let mut md = mode;
         let mut uf = u32::from(use_factors);
-        let mut params: [*mut c_void; 14] = [
+        let mut qkv8 = u32::from(q8);
+        let mut params: [*mut c_void; 15] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
@@ -1524,6 +1593,7 @@ impl HipHybridOps {
             &mut fb as *mut _ as *mut c_void,
             &mut md as *mut _ as *mut c_void,
             &mut uf as *mut _ as *mut c_void,
+            &mut qkv8 as *mut _ as *mut c_void,
         ];
         unsafe {
             self.rope_ext_kv_write_meta
