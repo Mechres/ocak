@@ -5,6 +5,19 @@ use ocak_vk::{Buffer, VkContext, WType};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// How much of the model's last layer FFN a batched forward computes. Only the rows that are
+/// read afterwards matter: the output norm reads just the last row (logits / hidden of the final
+/// token), and nothing reads a non-final prefill chunk's output at all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastFfn {
+    /// Every row (hidden states of all rows are collected, or a verify pass needs them).
+    All,
+    /// Only the chunk's last row.
+    LastRow,
+    /// None: the chunk's output is not read (non-final prefill chunk).
+    Skip,
+}
+
 /// Largest prefill chunk (tokens per batched forward). 512 halves the dispatch count of a long
 /// prompt and keeps small matrices (k/v projections: m = 256-1024) from leaving most of the GPU
 /// idle (+3-8% prefill on 2-9B models), but its activation buffers cost ~0.3-0.6 MB per token,
@@ -562,7 +575,7 @@ impl Executor for VkExec {
         let ne = c.n_embd as u32;
         let mut rec = self.ctx.begin();
         rec.set_defer_barriers(true);
-        self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len());
+        self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All);
         for t in 0..n as u64 {
             rec.rms_norm(&self.x, t * ne as u64, &self.out_norm, 0, &self.hidden_buf2, t * ne as u64, ne, c.eps);
         }
@@ -600,7 +613,7 @@ impl Executor for VkExec {
         let ne = c.n_embd as u32;
         let mut rec = self.ctx.begin();
         rec.set_defer_barriers(true);
-        self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len());
+        self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All);
         for t in 0..n as u64 {
             rec.rms_norm(&self.x, t * ne as u64, &self.out_norm, 0, &self.hidden_buf2, t * ne as u64, ne, c.eps);
         }
@@ -1154,14 +1167,21 @@ impl VkExec {
             let mut rec = self.ctx.begin();
             rec.set_defer_barriers(true);
             rec.set_attn_split(false);
-            self.record_batch_layers(&mut rec, chunk, pos0, false, l0..l0 + LAYERS_PER_SUBMIT);
+            self.record_batch_layers(&mut rec, chunk, pos0, false, l0..l0 + LAYERS_PER_SUBMIT, LastFfn::All);
             rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
             l0 += LAYERS_PER_SUBMIT;
         }
         let mut rec = self.ctx.begin();
         rec.set_defer_barriers(true);
         rec.set_attn_split(false);
-        self.record_batch_layers(&mut rec, chunk, pos0, false, l0..n_layer);
+        let last_ffn = if collect_hiddens.is_some() || chunk.len() < 2 {
+            LastFfn::All
+        } else if out.logits || out.hidden {
+            LastFfn::LastRow
+        } else {
+            LastFfn::Skip
+        };
+        self.record_batch_layers(&mut rec, chunk, pos0, false, l0..n_layer, last_ffn);
 
         let last_off = ((chunk.len() - 1) * c.n_embd) as u64;
         if collect_hiddens.is_some() {
@@ -1216,7 +1236,7 @@ impl VkExec {
     /// Record layers `layers` of a batched forward pass (token embedding included when the
     /// range starts at layer 0). Activations live in GPU buffers, so consecutive ranges may be
     /// recorded into separate submits.
-    fn record_batch_layers(&self, rec: &mut ocak_vk::Recorder<'_>, chunk: &[u32], pos0: usize, snap_after_t0: bool, layers: std::ops::Range<usize>) {
+    fn record_batch_layers(&self, rec: &mut ocak_vk::Recorder<'_>, chunk: &[u32], pos0: usize, snap_after_t0: bool, layers: std::ops::Range<usize>, last_ffn: LastFfn) {
         let c = &self.cfg;
         let batch = chunk.len() as u32;
         let ne = c.n_embd as u32;
@@ -1234,6 +1254,7 @@ impl VkExec {
 
         // The residual add closing each layer is fused with the next layer's attn norm
         // (add_rms_norm_batch: bit-identical to the decode path's add_rms_norm).
+        let ends_model = layers.end == self.layers.len();
         let layer_list = &self.layers[layers];
         for (li, l) in layer_list.iter().enumerate() {
             if li == 0 {
@@ -1366,12 +1387,21 @@ impl VkExec {
                     rec.barrier();
                 }
             }
+            let model_last = ends_model && li + 1 == layer_list.len();
+            let last_ffn = if model_last { last_ffn } else { LastFfn::All };
+            if last_ffn == LastFfn::Skip {
+                // Nothing reads this chunk's output past the last layer's attention block.
+                continue;
+            }
+            // LastRow: only the final row goes through the FFN (written to row 0 of xn / o).
+            let (rows, x_last) = if last_ffn == LastFfn::LastRow { (1u32, ((batch - 1) * ne) as u64) } else { (batch, 0) };
             if let Some(pan) = &l.post_attn_norm {
-                rec.rms_norm_batch(&self.o, 0, pan, 0, &self.o, 0, ne, c.eps, batch);
+                rec.rms_norm_batch(&self.o, x_last, pan, 0, &self.o, x_last, ne, c.eps, rows);
                 rec.barrier();
             }
-            rec.add_rms_norm_batch(&self.x, 0, &self.o, 0, &l.ffn_norm, 0, &self.xn, 0, ne, c.eps, batch);
+            rec.add_rms_norm_batch(&self.x, x_last, &self.o, x_last, &l.ffn_norm, 0, &self.xn, 0, ne, c.eps, rows);
             rec.barrier();
+            let batch = rows;
             let (fin, foff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
             rec.qmm(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m, batch);
             rec.qmm(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m, batch);
@@ -1388,7 +1418,7 @@ impl VkExec {
             if let Some(next) = layer_list.get(li + 1) {
                 rec.add_rms_norm_batch(&self.x, 0, &self.o, 0, &next.attn_norm, 0, &self.xn, 0, ne, c.eps, batch);
             } else {
-                rec.add(&self.x, 0, &self.o, 0, batch * ne);
+                rec.add(&self.x, x_last, &self.o, 0, batch * ne);
             }
             rec.barrier();
         }
