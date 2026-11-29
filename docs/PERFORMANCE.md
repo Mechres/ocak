@@ -202,6 +202,17 @@ SCALE16 formats (IQ2_XS / IQ2_S / IQ1_M / Q3_K / Q6_K) pay the fix-up twice per 
 big lever is fewer fix-ups (coarser activation scales: lossy). Reference: llama.cpp Vulkan
 (build d1e573195) pp512 on Qwen3.8 IQ2_S is 246 tok/s; ocak 296.
 
+### Prefill vs llama.cpp per shape (minicpm5 2B, 512 tokens, Nov 29 2026)
+
+`OCAK_GPU_PROFILE=grid` vs `GGML_VK_PERF_LOGGER=1 llama-bench -p 512` (llama.cpp d1e573195, one
+512-token pass): Q4_K gate/up (6144x2048) 872 vs 744 us, Q4_K q/o + down avg 454 vs ~403 us,
+Q6_K down 1163 vs 1160 us (equal), k/v (m = 256) 61 vs 60 us (equal since 512-token chunks),
+prefill attention 382 vs 309 us per layer. End to end 2705 vs 3368 tok/s. Timing-only
+experiment: dropping Q4_K's min fix-up (wrong results) takes gate/up 872 -> 814 us, so the min
+term costs ~6% and the rest of the Q4_K gap (~9%) is tile / occupancy, where TM = 8 and
+double-buffered tiles were already slower (see above). Next candidates: Q4_K min term as a
+separate K/32-deep matmul (removes 32 FMAs per block per thread), and the prefill attention.
+
 ## Open ideas (not tried yet)
 
 - MTP prompt warmup still downloads all prompt hidden states (one ~10 MB read) before the
