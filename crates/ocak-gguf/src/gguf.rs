@@ -349,7 +349,17 @@ impl GgufFile {
     }
 
     /// Dequantizes a full tensor to f32 (reference path; used for embeddings, norms and tests).
+    /// Dequantizes a whole tensor. Types the dequantizer cannot handle (unknown ids, MXFP4, ...)
+    /// are refused before anything is allocated: their byte size was never checked against the
+    /// file (it is 0), so a crafted shape would otherwise request an arbitrarily large buffer and
+    /// abort the process instead of failing the model load.
     pub fn tensor_to_f32(&self, t: &TensorInfo) -> Vec<f32> {
+        assert!(
+            t.ty.dequant_supported(),
+            "tensor {}: type {} is not supported by the dequantizer",
+            t.name,
+            t.ty.name()
+        );
         let n = t.n_elems() as usize;
         let mut out = vec![0f32; n];
         crate::quant::dequantize_row(t.ty, self.tensor_data(t), &mut out, n);
@@ -482,5 +492,17 @@ mod hardening_tests {
         assert!(open_bytes("ok", &b).is_ok());
         // Directories (and FIFOs / devices) are refused before open.
         assert!(GgufFile::open(std::env::temp_dir()).is_err());
+    }
+
+    #[test]
+    fn unknown_type_with_huge_shape_fails_without_allocating() {
+        // Type id 200 (unknown): byte size 0, so the shape is unchecked; 2^40 elements.
+        let mut b = header(1, 0);
+        tensor(&mut b, "t", 1u64 << 40, 200, 0);
+        b.resize(b.len() + 4096, 0);
+        let g = open_bytes("unknown", &b).expect("unknown types still parse (bridge models)");
+        let t = g.tensor("t").unwrap().clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.tensor_to_f32(&t)));
+        assert!(r.is_err(), "must refuse, not allocate 4 TiB");
     }
 }
