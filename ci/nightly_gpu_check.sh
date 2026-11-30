@@ -21,7 +21,7 @@ for card in /sys/class/drm/card*/device; do
   [ "$busy" -gt "$MAX_BUSY" ] && skip "GPU ${busy}% busy"
   [ "$used" -gt "$MAX_VRAM_MB" ] && skip "${used} MiB VRAM in use (limit $MAX_VRAM_MB)"
 done
-pgrep -x -f 'ocakd|llama-server|llama-bench|ocak' >/dev/null && skip "another ocak / llama process is running"
+pgrep -f '(^|/)(ocakd|ocak|llama-server|llama-bench)( |$)' >/dev/null && skip "another ocak / llama process is running"
 
 if ci/gpu_check.sh "$@" >"$LOG" 2>&1; then
   echo "$(date -Is) ok ($LOG)" >>"$STATE/nightly.log"
