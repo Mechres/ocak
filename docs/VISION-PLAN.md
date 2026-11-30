@@ -92,9 +92,9 @@ decoding/resizing and batching are still open. Image parts are still rejected wi
   and splices the real markers into the rendered prompt outside the fence; forged placeholders or literal
   `<|image_pad|>` in text make the marker count differ from the image count and get a 400.
   Not done: prefix-cache reuse for image requests, batching, remote image URLs.
-- **Known cost**: 448x448 (196 tokens) takes ~36 s on the CPU, because every token re-reads all weights
-  (per-token `gemv`). Needs a batched matmul (tile several tokens per weight pass) or the Vulkan path before it
-  is usable; correctness work does not depend on it.
+- **Encoder speed**: a batched matmul (each weight row dequantised once and used for all tokens, AVX2 dot)
+  took 448x448 (196 tokens) from 36 s to 3.5 s on the CPU with unchanged checksums. The decoder prefill of the
+  image tokens (one token at a time through `forward_image_embd`) is now the larger CPU cost.
 - llama.cpp's `build/bin` mixed binaries from two builds (segfault); `llama-mtmd-debug` / `llama-mtmd-cli` were
   rebuilt in place (`cmake --build build --target llama-mtmd-debug llama-mtmd-cli`).
 

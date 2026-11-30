@@ -12,7 +12,7 @@
 
 use crate::asr::layer_norm;
 use crate::exec::EngineError;
-use ocak_cpu::gemv;
+use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
 use rayon::prelude::*;
 use std::path::Path;
@@ -183,13 +183,44 @@ impl Qwen3VlEncoder {
         self.mm2.b.len()
     }
 
-    fn apply(&self, l: &Linear, x: &[f32]) -> Vec<f32> {
-        let mut y = vec![0f32; l.b.len()];
-        gemv(l.w.ty, self.g.tensor_data(&l.w), x, &mut y, l.w.n_cols(), l.w.n_rows());
-        for (v, b) in y.iter_mut().zip(&l.b) {
-            *v += b;
-        }
+    /// `y = x W^T + b` for `n` rows of `x` (`[n][k]` flat) -> `[n][m]` flat. Every weight row is dequantised once
+    /// and used for all `n` inputs, so the weights are read from memory once per call instead of once per token.
+    fn linear(&self, l: &Linear, x: &[f32], n: usize) -> Vec<f32> {
+        let (k, m) = (l.w.n_cols(), l.w.n_rows());
+        debug_assert_eq!(x.len(), n * k);
+        let data = self.g.tensor_data(&l.w);
+        let rb = l.w.row_bytes();
+        const RB: usize = 4; // weight rows per task
+        let mut out_t = vec![0f32; m * n]; // [m][n], transposed afterwards
+        out_t.par_chunks_mut(RB * n).enumerate().for_each(|(ci, chunk)| {
+            let r0 = ci * RB;
+            let rows = chunk.len() / n;
+            let mut buf = vec![0f32; rows * k];
+            for j in 0..rows {
+                dequantize_row(l.w.ty, &data[(r0 + j) * rb..(r0 + j + 1) * rb], &mut buf[j * k..(j + 1) * k], k);
+            }
+            for t in 0..n {
+                let xt = &x[t * k..(t + 1) * k];
+                for j in 0..rows {
+                    chunk[j * n + t] = dot(&buf[j * k..(j + 1) * k], xt);
+                }
+            }
+        });
+        let mut y = vec![0f32; n * m];
+        y.par_chunks_mut(m).enumerate().for_each(|(t, row)| {
+            for (r, v) in row.iter_mut().enumerate() {
+                *v = out_t[r * n + t] + l.b[r];
+            }
+        });
         y
+    }
+
+    fn norm_rows(&self, x: &[f32], width: usize, w: &[f32], b: &[f32]) -> Vec<f32> {
+        let mut out = vec![0f32; x.len()];
+        out.par_chunks_mut(width)
+            .zip(x.par_chunks(width))
+            .for_each(|(o, r)| o.copy_from_slice(&layer_norm(r, w, b, self.eps)));
+        out
     }
 
     /// Bilinear resize (align-corners) of the learned `[side][side]` position table to `[h][w]`.
@@ -252,25 +283,20 @@ impl Qwen3VlEncoder {
                 }
             }
         }
-        let mut hid: Vec<Vec<f32>> = order
-            .par_iter()
-            .map(|&(py, px)| {
-                let mut patch = [0f32; PATCH_TAPS];
-                for c in 0..3 {
-                    for ky in 0..16 {
-                        let row = &chw[(c * h + py * 16 + ky) * w + px * 16..][..16];
-                        patch[(c * 16 + ky) * 16..][..16].copy_from_slice(row);
-                    }
+        let mut hid: Vec<f32> = vec![0f32; n * d];
+        hid.par_chunks_mut(d).zip(order.par_iter()).for_each(|(h_t, &(py, px))| {
+            let mut patch = [0f32; PATCH_TAPS];
+            for c in 0..3 {
+                for ky in 0..16 {
+                    let row = &chw[(c * h + py * 16 + ky) * w + px * 16..][..16];
+                    patch[(c * 16 + ky) * 16..][..16].copy_from_slice(row);
                 }
-                let p = &pos[(py * pw + px) * d..][..d];
-                (0..d)
-                    .map(|o| {
-                        let wr = &self.patch_w[o * PATCH_TAPS..(o + 1) * PATCH_TAPS];
-                        wr.iter().zip(&patch).map(|(a, b)| a * b).sum::<f32>() + self.patch_b[o] + p[o]
-                    })
-                    .collect()
-            })
-            .collect();
+            }
+            let p = &pos[(py * pw + px) * d..][..d];
+            for o in 0..d {
+                h_t[o] = dot(&self.patch_w[o * PATCH_TAPS..(o + 1) * PATCH_TAPS], &patch) + self.patch_b[o] + p[o];
+            }
+        });
 
         let hd = d / self.n_head;
         let half = hd / 2; // rotation pairs (i, i + half)
@@ -291,23 +317,17 @@ impl Qwen3VlEncoder {
             })
             .collect();
         let scale = 1.0 / (hd as f32).sqrt();
-        let mut taps: Vec<Vec<Vec<f32>>> = Vec::new();
+        let merge_w = self.merge * self.merge * d;
+        let mut taps: Vec<Vec<f32>> = Vec::new();
 
         for (bi, b) in self.blocks.iter().enumerate() {
-            // attention
-            let qkv: Vec<Vec<f32>> = hid
-                .iter()
-                .map(|t| self.apply(&b.qkv, &layer_norm(t, &b.ln1_w, &b.ln1_b, self.eps)))
-                .collect();
-            let mut q = vec![vec![0f32; d]; n];
-            let mut k = vec![vec![0f32; d]; n];
-            for t in 0..n {
-                q[t].copy_from_slice(&qkv[t][..d]);
-                k[t].copy_from_slice(&qkv[t][d..2 * d]);
+            // attention: qkv rows are [q | k | v], each `d` wide with `n_head` heads of `hd`
+            let mut qkv = self.linear(&b.qkv, &self.norm_rows(&hid, d, &b.ln1_w, &b.ln1_b), n);
+            qkv.par_chunks_mut(3 * d).enumerate().for_each(|(t, row)| {
                 let (c, s) = &rot[t];
                 for head in 0..self.n_head {
-                    for v in [&mut q[t], &mut k[t]] {
-                        let hv = &mut v[head * hd..(head + 1) * hd];
+                    for off in [0, d] {
+                        let hv = &mut row[off + head * hd..off + (head + 1) * hd];
                         for p in 0..half {
                             let (x0, x1) = (hv[p], hv[p + half]);
                             hv[p] = x0 * c[p] - x1 * s[p];
@@ -315,87 +335,96 @@ impl Qwen3VlEncoder {
                         }
                     }
                 }
-            }
-            let attn: Vec<Vec<f32>> = (0..n)
-                .into_par_iter()
-                .map(|t| {
-                    let mut out = vec![0f32; d];
-                    let mut sc = vec![0f32; n];
-                    for head in 0..self.n_head {
-                        let qh = &q[t][head * hd..(head + 1) * hd];
-                        let mut mx = f32::NEG_INFINITY;
-                        for s in 0..n {
-                            let kh = &k[s][head * hd..(head + 1) * hd];
-                            let dot: f32 = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
-                            sc[s] = dot;
-                            mx = mx.max(dot);
-                        }
-                        let mut den = 0f32;
-                        for v in sc.iter_mut() {
-                            *v = (*v - mx).exp();
-                            den += *v;
-                        }
-                        for s in 0..n {
-                            let wgt = sc[s] / den;
-                            let vh = &qkv[s][2 * d + head * hd..2 * d + (head + 1) * hd];
-                            for i in 0..hd {
-                                out[head * hd + i] += wgt * vh[i];
-                            }
+            });
+            let mut attn = vec![0f32; n * d];
+            attn.par_chunks_mut(d).enumerate().for_each(|(t, out)| {
+                let mut sc = vec![0f32; n];
+                for head in 0..self.n_head {
+                    let qh = &qkv[t * 3 * d + head * hd..][..hd];
+                    let mut mx = f32::NEG_INFINITY;
+                    for (s, sv) in sc.iter_mut().enumerate() {
+                        *sv = dot(qh, &qkv[s * 3 * d + d + head * hd..][..hd]) * scale;
+                        mx = mx.max(*sv);
+                    }
+                    let mut den = 0f32;
+                    for v in sc.iter_mut() {
+                        *v = (*v - mx).exp();
+                        den += *v;
+                    }
+                    let oh = &mut out[head * hd..(head + 1) * hd];
+                    for (s, &p) in sc.iter().enumerate() {
+                        let wgt = p / den;
+                        let vh = &qkv[s * 3 * d + 2 * d + head * hd..][..hd];
+                        for i in 0..hd {
+                            oh[i] += wgt * vh[i];
                         }
                     }
-                    out
-                })
-                .collect();
-            for t in 0..n {
-                let o = self.apply(&b.out, &attn[t]);
-                for i in 0..d {
-                    hid[t][i] += o[i];
                 }
-                // MLP
-                let n2 = layer_norm(&hid[t], &b.ln2_w, &b.ln2_b, self.eps);
-                let mut up = self.apply(&b.up, &n2);
-                for v in up.iter_mut() {
-                    *v = gelu_tanh(*v);
-                }
-                let dn = self.apply(&b.down, &up);
-                for i in 0..d {
-                    hid[t][i] += dn[i];
-                }
-            }
+            });
+            let o = self.linear(&b.out, &attn, n);
+            hid.par_iter_mut().zip(o.par_iter()).for_each(|(a, b)| *a += b);
+            // MLP
+            let mut up = self.linear(&b.up, &self.norm_rows(&hid, d, &b.ln2_w, &b.ln2_b), n);
+            up.par_iter_mut().for_each(|v| *v = gelu_tanh(*v));
+            let dn = self.linear(&b.down, &up, n);
+            hid.par_iter_mut().zip(dn.par_iter()).for_each(|(a, b)| *a += b);
             if let Some(ds) = self.deepstack.iter().find(|ds| ds.block == bi) {
-                taps.push(self.merge_tokens(&hid, |x| {
-                    let mut f = self.apply(&ds.fc1, &layer_norm(x, &ds.norm_w, &ds.norm_b, self.eps));
-                    for v in f.iter_mut() {
-                        *v = gelu_tanh(*v);
-                    }
-                    self.apply(&ds.fc2, &f)
-                }));
+                // 2x2 groups are consecutive tokens, so a group is one `merge_w`-wide row of `hid`.
+                let nm = n / (self.merge * self.merge);
+                let mut f = self.linear(&ds.fc1, &self.norm_rows(&hid, merge_w, &ds.norm_w, &ds.norm_b), nm);
+                f.par_iter_mut().for_each(|v| *v = gelu_tanh(*v));
+                taps.push(self.linear(&ds.fc2, &f, nm));
             }
         }
 
-        let normed: Vec<Vec<f32>> = hid
-            .iter()
-            .map(|t| layer_norm(t, &self.post_ln_w, &self.post_ln_b, self.eps))
-            .collect();
-        let main = self.merge_tokens(&normed, |x| {
-            let mut f = self.apply(&self.mm0, x);
-            for v in f.iter_mut() {
-                *v = gelu_tanh(*v);
-            }
-            self.apply(&self.mm2, &f)
-        });
+        let nm = n / (self.merge * self.merge);
+        let normed = self.norm_rows(&hid, d, &self.post_ln_w, &self.post_ln_b);
+        let mut f = self.linear(&self.mm0, &normed, nm);
+        f.par_iter_mut().for_each(|v| *v = gelu_tanh(*v));
+        let main = self.linear(&self.mm2, &f, nm);
+        let rows = |flat: Vec<f32>| -> Vec<Vec<f32>> { flat.chunks(self.n_out()).map(|c| c.to_vec()).collect() };
         Ok(VisionEmbeds {
             grid: (ph / self.merge, pw / self.merge),
-            main,
-            deepstack: taps,
+            main: rows(main),
+            deepstack: taps.into_iter().map(rows).collect(),
         })
     }
+}
 
-    /// Concatenates every 2x2 group of consecutive tokens (`merge^2 * n_embd` wide) and maps it with `f`.
-    fn merge_tokens(&self, toks: &[Vec<f32>], f: impl Fn(&[f32]) -> Vec<f32> + Sync) -> Vec<Vec<f32>> {
-        let g = self.merge * self.merge;
-        toks.chunks(g).map(|c| f(&c.concat())).collect()
+/// Dot product, AVX2 + FMA when the CPU has them.
+#[inline]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: the features were just detected.
+            return unsafe { dot_avx2(a, b) };
+        }
     }
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let (mut s0, mut s1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    let mut i = 0;
+    while i + 16 <= n {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a.as_ptr().add(i)), _mm256_loadu_ps(b.as_ptr().add(i)), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a.as_ptr().add(i + 8)), _mm256_loadu_ps(b.as_ptr().add(i + 8)), s1);
+        i += 16;
+    }
+    let s = _mm256_add_ps(s0, s1);
+    let mut lanes = [0f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), s);
+    let mut sum: f32 = lanes.iter().sum();
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
 }
 
 /// Image preprocessing identical to llama.cpp's Qwen-VL path: the size is rounded to multiples of 32
