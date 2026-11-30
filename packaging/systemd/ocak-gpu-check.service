@@ -1,0 +1,11 @@
+[Unit]
+Description=ocak nightly GPU regression check (tests, count-test, MTP losslessness)
+
+[Service]
+Type=oneshot
+# Edit the path to your checkout. Add --bench to also compare against ci/bench-baseline*.md.
+WorkingDirectory=%h/Projeler/ocak
+ExecStart=%h/Projeler/ocak/ci/nightly_gpu_check.sh
+Nice=10
+# A hung GPU test must not hold the machine for hours.
+TimeoutStartSec=3h

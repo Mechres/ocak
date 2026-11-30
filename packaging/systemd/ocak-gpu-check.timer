@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the ocak GPU regression check at night
+
+[Timer]
+# Pick an hour you are not using the machine; the wrapper also skips when the GPU is busy.
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=10min
+# Do not catch up missed runs after boot / resume: that is when the machine is in use.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

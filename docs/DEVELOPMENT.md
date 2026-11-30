@@ -91,3 +91,24 @@ OCAK_TOK_MODEL=~/models/Qwen3.5-4B-Q4_K_M.gguf OCAK_TOK_TEXT="नमस्ते
 ```
 
 - **`OCAK_HIP_PROFILE=1`**: per-kernel wall time on the HIP backend (synchronizes after every launch, so it slows the run; the top kernels are printed at exit). The Vulkan equivalent is `OCAK_GPU_PROFILE=1`.
+
+## Nightly GPU check
+
+There is no GPU CI runner, so regressions in kernels, executors and MTP are caught by a nightly
+`ci/gpu_check.sh` run from a systemd user timer:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp packaging/systemd/ocak-gpu-check.{service,timer} ~/.config/systemd/user/
+# edit the checkout path in the .service, and OnCalendar in the .timer (default 04:30)
+systemctl --user daemon-reload
+systemctl --user enable --now ocak-gpu-check.timer
+systemctl --user list-timers ocak-gpu-check.timer      # next run
+journalctl --user -u ocak-gpu-check.service            # last run
+```
+
+`ci/nightly_gpu_check.sh` skips the night (logged in `~/.local/state/ocak/nightly.log`) when the GPU is
+more than 10% busy, more than 3000 MiB of VRAM is in use (`OCAK_NIGHTLY_MAX_VRAM_MB`), or an `ocak` /
+llama process is running; otherwise it writes the full log to `~/.local/state/ocak/gpu-check-DATE.log` and
+sends a desktop notification on failure. Missed runs are not caught up after boot (`Persistent=false`),
+because that is when the machine is in use.
