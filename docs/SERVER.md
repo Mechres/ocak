@@ -66,6 +66,13 @@ messages by the server rather than passed as a `tools` template variable.
 any JSON object. A schema using something else (`allOf`, an unknown `type`, a `$ref` that recurses
 too deeply, ...) is rejected with a 400 naming the construct.
 
+**Log-probabilities.** `logprobs: true` with `top_logprobs` (0-20) returns, per generated token, its
+log-probability under the model's own distribution (before penalties and grammar masks) and the most likely
+alternatives, in the OpenAI `choices[].logprobs.content` shape. Non-streaming only (`stream` is rejected), and
+speculative decoding is off for such a request.
+
+**Bridged models** (llama.cpp): `stream: true` is relayed live from llama-server's own SSE, token by token.
+
 **Seed, `n`, images.** `seed` (chat and completions) makes sampled replies reproducible. `n` (1-16,
 non-streaming only) returns several choices, run as concurrent requests with seeds `seed`, `seed + 1`,
 ...; `n > 1` with `stream` is rejected. Image parts in messages (`image_url`, `input_image`, Anthropic

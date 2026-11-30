@@ -104,6 +104,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         stop: req.stop_sequences.clone(),
         json_mode: false,
         json_schema: None,
+        logprobs: None,
         thinking: think_budget.map(|m| ThinkingCfg { max_tokens: m }),
     };
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());

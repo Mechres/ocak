@@ -365,6 +365,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                 stop: Vec::new(),
                 json_mode: false,
                 json_schema: None,
+                logprobs: None,
                 thinking: None,
             },
             token_tx: Some(slow_tx),
@@ -383,6 +384,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                 stop: Vec::new(),
                 json_mode: false,
                 json_schema: None,
+                logprobs: None,
                 thinking: None,
             },
             token_tx: None,
@@ -412,6 +414,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                     stop: Vec::new(),
                     json_mode: false,
                     json_schema: None,
+                    logprobs: None,
                     thinking: None,
                 },
                 token_tx: None,
@@ -466,6 +469,9 @@ async fn loopback_upstream_relay_forwards_fields_and_restreams() {
     assert_eq!(b["tools"][0]["function"]["name"], "f");
     assert_eq!(b["tool_choice"], "required");
     assert!(b.get("top_k").is_none(), "unset fields are not sent");
+    let bs = crate::routes::upstream_chat_body_with(&req, "bridge-model", true);
+    assert_eq!(bs["stream"], true);
+    assert_eq!(bs["stream_options"]["include_usage"], true);
 
     let upstream = serde_json::json!({
         "id": "x", "model": "bridge-model", "created": 1,
@@ -585,4 +591,46 @@ async fn openai_json_schema_is_enforced() {
     let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({ "allOf": [ { "type": "string" } ] })))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{b}");
     assert!(b.contains("allOf"), "{b}");
+}
+
+/// `logprobs` / `top_logprobs`: one entry per generated token, sorted alternatives, and the chosen
+/// token of a greedy run is the most likely one. Skips without the model.
+#[tokio::test]
+async fn openai_logprobs() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model_path = PathBuf::from(&home).join("models/minicpm5-2b-abliterated-Q4_K_M.gguf");
+    if !model_path.exists() {
+        return;
+    }
+    let mut cfg = ServerConfig::default();
+    cfg.models_dirs.push(model_path.parent().unwrap().to_path_buf());
+    let app = build_router(AppState::new(cfg));
+    let body = |extra: Value| {
+        let mut b = json!({ "model": "minicpm5-2b-abliterated-Q4_K_M", "max_tokens": 6, "temperature": 0.0,
+            "messages": [ { "role": "user", "content": "Say hello." } ] });
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({ "logprobs": true, "top_logprobs": 3 })))).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let j: Value = serde_json::from_str(&b).unwrap();
+    let content = j["choices"][0]["logprobs"]["content"].as_array().unwrap();
+    assert_eq!(content.len() as u64, j["usage"]["completion_tokens"].as_u64().unwrap());
+    for t in content {
+        let lp = t["logprob"].as_f64().unwrap();
+        assert!(lp <= 1e-6, "{t}");
+        let top = t["top_logprobs"].as_array().unwrap();
+        assert_eq!(top.len(), 3);
+        let vals: Vec<f64> = top.iter().map(|x| x["logprob"].as_f64().unwrap()).collect();
+        assert!(vals.windows(2).all(|w| w[0] >= w[1]), "top_logprobs sorted: {vals:?}");
+        assert!((lp - vals[0]).abs() < 1e-4, "greedy picks the most likely token: {t}");
+    }
+    // Greedy output is the same with and without logprobs (speculation is off for the former only).
+    let (_, plain) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({})))).await;
+    let jp: Value = serde_json::from_str(&plain).unwrap();
+    assert_eq!(jp["choices"][0]["message"]["content"], j["choices"][0]["message"]["content"]);
+    let (st, _) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({ "logprobs": true, "stream": true })))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 }

@@ -184,6 +184,220 @@ impl StrataBridge {
     }
 }
 
+/// A streamed upstream response: status plus the body as it arrives (chunked transfer encoding is
+/// decoded). The channel closes at the end of the body; an `Err` item reports a failed read.
+pub struct StreamedResponse {
+    pub status: u16,
+    pub body: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkState {
+    Size,
+    Data(usize),
+    DataCrlf,
+    Done,
+}
+
+/// Incremental decoder for HTTP/1.1 chunked bodies.
+struct ChunkedDecoder {
+    buf: Vec<u8>,
+    state: ChunkState,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self { buf: Vec::new(), state: ChunkState::Size }
+    }
+
+    /// Feeds raw bytes and returns the payload decoded so far.
+    fn feed(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        loop {
+            match self.state {
+                ChunkState::Done => break,
+                ChunkState::Size => {
+                    let Some(eol) = self.buf.windows(2).position(|w| w == b"\r\n") else { break };
+                    let line = String::from_utf8_lossy(&self.buf[..eol]).into_owned();
+                    let hex = line.split(';').next().unwrap_or("").trim();
+                    let size = usize::from_str_radix(hex, 16).map_err(|_| format!("bad chunk size {hex:?}"))?;
+                    self.buf.drain(..eol + 2);
+                    self.state = if size == 0 { ChunkState::Done } else { ChunkState::Data(size) };
+                }
+                ChunkState::Data(n) => {
+                    let take = n.min(self.buf.len());
+                    if take == 0 {
+                        break;
+                    }
+                    out.extend(self.buf.drain(..take));
+                    self.state = if take == n { ChunkState::DataCrlf } else { ChunkState::Data(n - take) };
+                }
+                ChunkState::DataCrlf => {
+                    if self.buf.len() < 2 {
+                        break;
+                    }
+                    self.buf.drain(..2);
+                    self.state = ChunkState::Size;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn is_done(&self) -> bool {
+        self.state == ChunkState::Done
+    }
+}
+
+/// POSTs `body` and returns as soon as the response headers are in; the body is relayed through the
+/// returned channel while it is generated (used to stream llama-server's SSE token by token).
+pub async fn http_post_stream(
+    addr: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> Result<StreamedResponse, String> {
+    let mut stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("connect {addr}: timed out"))?
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let extra: String = headers
+        .iter()
+        .filter(|(k, v)| !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']))
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+        body.len()
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.write_all(body).await
+    })
+    .await
+    .map_err(|_| format!("http write POST {addr}{path}: timed out"))?
+    .map_err(|e| e.to_string())?;
+
+    let idle = Duration::from_secs(300);
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let split = loop {
+        if let Some(p) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p;
+        }
+        if head.len() > 64 * 1024 {
+            return Err("upstream response header too large".into());
+        }
+        let n = tokio::time::timeout(idle, stream.read(&mut chunk))
+            .await
+            .map_err(|_| format!("http read POST {addr}{path}: idle timeout"))?
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("upstream closed the connection before sending headers".into());
+        }
+        head.extend_from_slice(&chunk[..n]);
+    };
+    let head_text = String::from_utf8_lossy(&head[..split]).into_owned();
+    let status = head_text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or("bad upstream status line")?;
+    let chunked = head_text.lines().any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.starts_with("transfer-encoding:") && l.contains("chunked")
+    });
+    let leftover = head[split + 4..].to_vec();
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    tokio::spawn(async move {
+        let mut dec = ChunkedDecoder::new();
+        let mut first = Some(leftover);
+        loop {
+            let data = match first.take() {
+                Some(d) if !d.is_empty() => d,
+                Some(_) => continue,
+                None => match tokio::time::timeout(idle, stream.read(&mut chunk)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => chunk[..n].to_vec(),
+                    Ok(Err(e)) => {
+                        let _ = tx.send(Err(e.to_string())).await;
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = tx.send(Err("upstream idle timeout".into())).await;
+                        break;
+                    }
+                },
+            };
+            let out = if chunked {
+                match dec.feed(&data) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                }
+            } else {
+                data
+            };
+            if !out.is_empty() && tx.send(Ok(out)).await.is_err() {
+                break; // client went away: dropping the socket cancels the upstream request
+            }
+            if chunked && dec.is_done() {
+                break;
+            }
+        }
+    });
+    Ok(StreamedResponse { status, body: rx })
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn chunked_decoder_handles_split_input() {
+        let wire = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
+        for step in [1usize, 2, 3, 7, wire.len()] {
+            let mut d = ChunkedDecoder::new();
+            let mut out = Vec::new();
+            for part in wire.chunks(step) {
+                out.extend(d.feed(part).unwrap());
+            }
+            assert_eq!(out, b"hello world", "step {step}");
+            assert!(d.is_done());
+        }
+        assert!(ChunkedDecoder::new().feed(b"zz\r\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn streams_chunks_before_the_response_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+            sock.write_all(b"9\r\ndata: one\r\n").await.unwrap();
+            let _ = go_rx.await; // the second piece is only sent once the client saw the first
+            sock.write_all(b"9\r\ndata: two\r\n0\r\n\r\n").await.unwrap();
+        });
+        let mut r = http_post_stream(&addr, "/x", "application/json", b"{}", &[]).await.unwrap();
+        assert_eq!(r.status, 200);
+        let first = r.body.recv().await.unwrap().unwrap();
+        assert_eq!(first, b"data: one");
+        go_tx.send(()).unwrap();
+        let second = r.body.recv().await.unwrap().unwrap();
+        assert_eq!(second, b"data: two");
+        assert!(r.body.recv().await.is_none());
+    }
+}
+
 /// Minimal async HTTP/1.1 client over `TcpStream` with connect + idle-read timeouts
 /// (safe for long-running llama-server / mergen fleet generations).
 pub async fn http_request(

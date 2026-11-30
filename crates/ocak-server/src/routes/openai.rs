@@ -46,6 +46,10 @@ pub(crate) struct ChatReq {
     pub(crate) seed: Option<i64>,
     /// Number of completions to return (non-streaming only).
     pub(crate) n: Option<usize>,
+    /// Return per-token log-probabilities (non-streaming only).
+    #[serde(default)]
+    pub(crate) logprobs: bool,
+    pub(crate) top_logprobs: Option<usize>,
 }
 
 /// Maps a request seed to the sampler's (0 = random).
@@ -134,7 +138,12 @@ pub(crate) fn preset_sampler(st: &AppState, model_id: &str, temperature: Option<
 /// max_tokens). Always non-streaming upstream; `upstream_chat_response` re-streams for clients
 /// that asked for SSE.
 pub(crate) fn upstream_chat_body(req: &ChatReq, model: &str) -> Value {
-    let mut b = json!({ "model": model, "messages": req.messages, "stream": false });
+    upstream_chat_body_with(req, model, false)
+}
+
+/// As `upstream_chat_body`, optionally asking the upstream to stream (SSE) so tokens are relayed live.
+pub(crate) fn upstream_chat_body_with(req: &ChatReq, model: &str, stream: bool) -> Value {
+    let mut b = json!({ "model": model, "messages": req.messages, "stream": stream });
     let o = b.as_object_mut().unwrap();
     let mut put = |k: &str, v: Value| {
         if !v.is_null() {
@@ -147,6 +156,13 @@ pub(crate) fn upstream_chat_body(req: &ChatReq, model: &str) -> Value {
     put("top_k", json!(req.top_k));
     put("seed", json!(req.seed));
     put("n", json!(req.n));
+    if stream {
+        put("stream_options", json!(req.stream_options));
+    }
+    if req.logprobs {
+        put("logprobs", json!(true));
+        put("top_logprobs", json!(req.top_logprobs));
+    }
     put("min_p", json!(req.min_p));
     put("repeat_penalty", json!(req.repeat_penalty));
     put("presence_penalty", json!(req.presence_penalty));
@@ -241,9 +257,32 @@ pub(crate) async fn chat_completions(
     if engine_kind_for(&entry) != "native-vulkan" {
         return match st.ensure_bridge(&entry).await {
             Ok(addr) => {
-                let Ok(body) = serde_json::to_vec(&upstream_chat_body(&req, &entry.id)) else {
+                let Ok(body) = serde_json::to_vec(&upstream_chat_body_with(&req, &entry.id, req.stream)) else {
                     return oai_error(StatusCode::BAD_REQUEST, "failed to serialize request");
                 };
+                if req.stream {
+                    // Relay llama-server's own SSE as it is generated (token by token) instead of
+                    // waiting for the whole reply and replaying it.
+                    return match ocak_federation::bridges::http_post_stream(&addr, "/v1/chat/completions", "application/json", &body, &[]).await {
+                        Ok(r) if (200..300).contains(&r.status) => {
+                            let stream = tokio_stream::StreamExt::map(tokio_stream::wrappers::ReceiverStream::new(r.body), |c| c.map(axum::body::Bytes::from).map_err(std::io::Error::other));
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                                .header(axum::http::header::CACHE_CONTROL, "no-cache")
+                                .body(axum::body::Body::from_stream(stream))
+                                .unwrap_or_else(|e| oai_error(StatusCode::INTERNAL_SERVER_ERROR, e))
+                        }
+                        Ok(mut r) => {
+                            let mut err = Vec::new();
+                            while let Some(Ok(part)) = r.body.recv().await {
+                                err.extend(part);
+                            }
+                            upstream_chat_response(r.status, err, false, false)
+                        }
+                        Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
+                    };
+                }
                 match ocak_federation::bridges::http_request(&addr, "POST", "/v1/chat/completions", "application/json", &body).await {
                     Ok((code, b)) => upstream_chat_response(code, b, req.stream, include_usage_requested(&req)),
                     Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
@@ -268,6 +307,15 @@ pub(crate) async fn chat_completions(
     if n_choices > 1 && req.stream {
         return oai_error(StatusCode::BAD_REQUEST, "n > 1 is not supported together with stream");
     }
+
+    let top_lp = req.top_logprobs.unwrap_or(0);
+    if top_lp > 20 {
+        return oai_error(StatusCode::BAD_REQUEST, "top_logprobs must be at most 20");
+    }
+    if req.logprobs && req.stream {
+        return oai_error(StatusCode::BAD_REQUEST, "logprobs is not supported together with stream");
+    }
+    let logprobs = req.logprobs.then_some(top_lp);
 
     let json_mode = req
         .response_format
@@ -340,6 +388,7 @@ pub(crate) async fn chat_completions(
         stop: req.stop,
         json_mode,
         json_schema,
+        logprobs,
         thinking: req.reasoning_max_tokens.map(|m| ThinkingCfg { max_tokens: m }),
     };
 
@@ -533,7 +582,22 @@ pub(crate) async fn chat_completions(
             obj.insert("reasoning_content".into(), json!(r_txt));
         }
     }
-    json!({ "index": index, "message": msg_obj, "finish_reason": finish_reason })
+    let mut choice = json!({ "index": index, "message": msg_obj, "finish_reason": finish_reason });
+    if req.logprobs {
+        let tok = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let content: Vec<Value> = gr
+            .logprobs
+            .iter()
+            .map(|t| json!({
+                "token": tok(&t.bytes),
+                "logprob": t.logprob,
+                "bytes": t.bytes,
+                "top_logprobs": t.top.iter().map(|(_, b, lp)| json!({ "token": tok(b), "logprob": lp, "bytes": b })).collect::<Vec<_>>()
+            }))
+            .collect();
+        choice["logprobs"] = json!({ "content": content });
+    }
+    choice
 };
 let choices: Vec<Value> = results.iter().enumerate().map(|(i, gr)| build_choice(i, gr)).collect();
 let gr = &results[0];
@@ -597,6 +661,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
         stop: req.stop,
         json_mode: false,
         json_schema: None,
+        logprobs: None,
         thinking: None,
     };
     let id = format!("cmpl-{}", Uuid::new_v4());

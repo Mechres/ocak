@@ -136,6 +136,9 @@ pub struct GenRequest {
     pub json_mode: bool,
     /// With `json_mode`: constrain the output to this JSON Schema (see `ocak_tok::SchemaGrammar`).
     pub json_schema: Option<std::sync::Arc<serde_json::Value>>,
+    /// `Some(k)`: record the log-probability of every generated token and its `k` most likely
+    /// alternatives (OpenAI `logprobs` / `top_logprobs`). Turns speculative decoding off for the request.
+    pub logprobs: Option<usize>,
     pub thinking: Option<ThinkingCfg>,
 }
 
@@ -160,10 +163,22 @@ pub struct Timings {
     pub mtp_accepted: usize,
 }
 
+/// Log-probability of one generated token under the model's own distribution (before sampling
+/// penalties and grammar masks), with its most likely alternatives.
+#[derive(Debug, Clone)]
+pub struct TokenLogprob {
+    pub token: u32,
+    pub bytes: Vec<u8>,
+    pub logprob: f32,
+    pub top: Vec<(u32, Vec<u8>, f32)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct GenResult {
     pub text: String,
     pub tokens: Vec<u32>,
+    /// One entry per generated token when `GenRequest::logprobs` was set (else empty).
+    pub logprobs: Vec<TokenLogprob>,
     pub finish_reason: FinishReason,
     /// The caller-supplied stop sequence that ended generation (not part of `text`).
     pub stop_sequence: Option<String>,
@@ -671,6 +686,7 @@ impl NativeEngine {
         let use_mtp = self.mtp.is_some()
             && !req.json_mode
             && req.thinking.is_none()
+            && req.logprobs.is_none()
             // Sampled decoding is lossless too: the next token is sampled from the target model's
             // own logits and the draft is accepted only if it equals that sample.
             && std::env::var("OCAK_DISABLE_MTP").is_err();
@@ -773,6 +789,7 @@ impl NativeEngine {
             && req.sampler.frequency_penalty == 0.0
             && json_g.is_none()
             && think_gov.is_none()
+            && req.logprobs.is_none()
             && !use_mtp;
         let prof_mtp = std::env::var("OCAK_MTP_PROFILE").is_ok();
         let mtp_fill_gaps = std::env::var("OCAK_MTP_NOFILL").is_err();
@@ -794,9 +811,11 @@ impl NativeEngine {
         // Prompt-lookup drafting for models without an MTP drafter: propose the tokens that
         // followed the most recent earlier occurrence of the current n-gram, verified by the same
         // batched pass as MTP drafts (lossless). Backs off while proposals keep being rejected.
+        let mut lp_out: Vec<TokenLogprob> = Vec::new();
         let mut use_lookup = self.mtp.is_none()
             && !req.json_mode
             && req.thinking.is_none()
+            && req.logprobs.is_none()
             && self.prompt_lookup
             && self.verify_cap > 0;
         let lookup_cap = LOOKUP_MAX_DRAFTS.min(self.verify_cap);
@@ -804,6 +823,8 @@ impl NativeEngine {
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
         'gen: while gen_tokens.len() < req.max_tokens && tokens.len() < self.max_ctx {
+            // Raw model logits for the log-probabilities, taken before grammar masks and sampling.
+            let raw_logits = req.logprobs.map(|_| logits_buf.clone());
             let next_tok = if let Some(ft) = forced_tok.take() {
                 ft
             } else if let Some(forced) = think_gov.as_mut().and_then(|g| g.forced_next()) {
@@ -814,6 +835,9 @@ impl NativeEngine {
                 }
                 sampler.sample(&mut logits_buf)
             };
+            if let (Some(k), Some(raw)) = (req.logprobs, &raw_logits) {
+                lp_out.push(token_logprob(&self.tokenizer, raw, next_tok, k));
+            }
 
             if self.tokenizer.is_eog(next_tok) {
                 finish = FinishReason::Stop;
@@ -1208,7 +1232,7 @@ impl NativeEngine {
             mtp_accepted,
         };
 
-        Ok(GenResult { text: full_text, tokens: gen_tokens, finish_reason: finish, stop_sequence: stopf.matched().map(str::to_string), timings })
+        Ok(GenResult { text: full_text, tokens: gen_tokens, logprobs: lp_out, finish_reason: finish, stop_sequence: stopf.matched().map(str::to_string), timings })
     }
 
     /// Runs multimodal greedy decode: `prefix_tokens` -> `embds` (audio/vision) -> `suffix_tokens` -> greedy decode.
@@ -1402,6 +1426,8 @@ impl NativeEngine {
             t_dec: Instant::now(),
             done: false,
             rec_slot,
+            lp_k: req.logprobs,
+            logprobs: Vec::new(),
         })
     }
 
@@ -1427,6 +1453,7 @@ impl NativeEngine {
                 }
                 continue;
             }
+            let raw_logits = s.lp_k.map(|_| s.logits.clone());
             let next_tok = if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
                 forced
             } else {
@@ -1435,6 +1462,9 @@ impl NativeEngine {
                 }
                 s.sampler.sample(&mut s.logits)
             };
+            if let (Some(k), Some(raw)) = (s.lp_k, &raw_logits) {
+                s.logprobs.push(token_logprob(&self.tokenizer, raw, next_tok, k));
+            }
             if self.tokenizer.is_eog(next_tok) {
                 s.finish = FinishReason::Stop;
                 s.done = true;
@@ -1539,7 +1569,7 @@ impl NativeEngine {
             mtp_drafted: 0,
             mtp_accepted: 0,
         };
-        GenResult { stop_sequence: slot.stopf.matched().map(str::to_string), text: slot.full_text, tokens: slot.gen_tokens, finish_reason: slot.finish, timings }
+        GenResult { stop_sequence: slot.stopf.matched().map(str::to_string), text: slot.full_text, tokens: slot.gen_tokens, logprobs: slot.logprobs, finish_reason: slot.finish, timings }
     }
 }
 
@@ -1566,6 +1596,8 @@ pub struct ActiveSlot {
     done: bool,
     /// Recurrent-state slot (hybrid models).
     rec_slot: Option<usize>,
+    lp_k: Option<usize>,
+    logprobs: Vec<TokenLogprob>,
 }
 
 /// JSON-mode grammar that only starts after the reasoning block: when the prompt ends inside an
@@ -1655,6 +1687,31 @@ impl ActiveSlot {
 /// Returns None when no AMD GPU telemetry is available (no clamping is applied then).
 /// MTP drafter from another GGUF (`OCAK_MTP_FROM`): same architecture, width, layer count and
 /// vocabulary as the loaded model, with a NextN layer.
+/// Log-softmax data for `tok` and the `k` most likely tokens of `raw` logits.
+fn token_logprob(tokenizer: &Tokenizer, raw: &[f32], tok: u32, k: usize) -> TokenLogprob {
+    let max = raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f64 = raw.iter().map(|&x| ((x - max) as f64).exp()).sum();
+    let lse = max as f64 + sum.ln();
+    let lp = |i: usize| (raw[i] as f64 - lse) as f32;
+    let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
+    if k > 0 {
+        for (i, &x) in raw.iter().enumerate() {
+            if top.len() == k && x <= top[k - 1].1 {
+                continue;
+            }
+            let pos = top.iter().position(|&(_, v)| x > v).unwrap_or(top.len());
+            top.insert(pos, (i, x));
+            top.truncate(k);
+        }
+    }
+    TokenLogprob {
+        token: tok,
+        bytes: tokenizer.token_bytes(tok),
+        logprob: raw.get(tok as usize).map_or(f32::NEG_INFINITY, |_| lp(tok as usize)),
+        top: top.into_iter().map(|(i, _)| (i as u32, tokenizer.token_bytes(i as u32), lp(i))).collect(),
+    }
+}
+
 /// Most drafted tokens per prompt-lookup step (the batched verify handles up to 4 positions).
 const LOOKUP_MAX_DRAFTS: usize = 3;
 
@@ -2133,6 +2190,7 @@ mod tests {
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
+            logprobs: None,
             thinking: None,
         };
         let (mem_text, mem_cache_n) = {
@@ -2175,6 +2233,7 @@ mod tests {
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
+            logprobs: None,
             thinking: None,
         };
         let base = "The quick brown fox jumps over the lazy dog. ".repeat(40);
@@ -2232,6 +2291,7 @@ mod tests {
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
+            logprobs: None,
             thinking: None,
         };
         let mut eng = NativeEngine::load(&model, opts).unwrap();
@@ -2274,6 +2334,7 @@ mod tests {
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
+            logprobs: None,
             thinking: None,
         };
         let mut eng = NativeEngine::load(&model, opts).unwrap();
@@ -2310,6 +2371,7 @@ mod tests {
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
+            logprobs: None,
             thinking: None,
         };
         let prompts = [
@@ -2376,6 +2438,7 @@ mod tests {
                         stop: Vec::new(),
                         json_mode: false,
                         json_schema: None,
+                        logprobs: None,
                         thinking: None,
                     })
                     .unwrap()
