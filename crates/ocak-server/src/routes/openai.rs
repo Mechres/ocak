@@ -42,7 +42,27 @@ pub(crate) struct ChatReq {
     #[serde(default)]
     pub(crate) tools: Vec<Value>,
     pub(crate) tool_choice: Option<Value>,
+    /// Makes sampled output reproducible (OpenAI `seed`).
+    pub(crate) seed: Option<i64>,
+    /// Number of completions to return (non-streaming only).
+    pub(crate) n: Option<usize>,
 }
+
+/// Maps a request seed to the sampler's (0 = random).
+pub(crate) fn sampler_seed(seed: Option<i64>) -> u64 {
+    seed.map(|s| (s as u64).max(1)).unwrap_or(0)
+}
+
+/// True when any message carries an image part (OpenAI `image_url` / `input_image`, Anthropic `image`).
+pub(crate) fn has_image_parts(messages: &[Value]) -> bool {
+    messages.iter().any(|m| {
+        m.get("content").and_then(|c| c.as_array()).is_some_and(|parts| {
+            parts.iter().any(|p| matches!(p.get("type").and_then(|t| t.as_str()), Some("image_url" | "image" | "input_image")))
+        })
+    })
+}
+
+pub(crate) const IMAGE_UNSUPPORTED: &str = "image inputs are not supported by native models (vision models are not implemented); remove the image parts or use a bridged model";
 
 pub(crate) fn def_max_tok() -> usize { 256 }
 
@@ -86,6 +106,7 @@ pub(crate) fn build_sampler(st: &AppState, model_id: &str, req: &ChatReq) -> Sam
         repeat_penalty: req.repeat_penalty.unwrap_or_else(|| f("repeat-penalty", 1.0)),
         presence_penalty: req.presence_penalty.unwrap_or_else(|| f("presence-penalty", 0.0)),
         frequency_penalty: req.frequency_penalty.unwrap_or_else(|| f("frequency-penalty", 0.0)),
+        seed: sampler_seed(req.seed),
         ..preset_sampler(st, model_id, req.temperature, req.top_p, req.top_k)
     }
 }
@@ -124,6 +145,8 @@ pub(crate) fn upstream_chat_body(req: &ChatReq, model: &str) -> Value {
     put("temperature", json!(req.temperature));
     put("top_p", json!(req.top_p));
     put("top_k", json!(req.top_k));
+    put("seed", json!(req.seed));
+    put("n", json!(req.n));
     put("min_p", json!(req.min_p));
     put("repeat_penalty", json!(req.repeat_penalty));
     put("presence_penalty", json!(req.presence_penalty));
@@ -234,6 +257,17 @@ pub(crate) async fn chat_completions(
         Ok(m) => m,
         Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+
+    if has_image_parts(&req.messages) {
+        return oai_error(StatusCode::BAD_REQUEST, IMAGE_UNSUPPORTED);
+    }
+    let n_choices = req.n.unwrap_or(1);
+    if n_choices == 0 || n_choices > 16 {
+        return oai_error(StatusCode::BAD_REQUEST, "n must be between 1 and 16");
+    }
+    if n_choices > 1 && req.stream {
+        return oai_error(StatusCode::BAD_REQUEST, "n > 1 is not supported together with stream");
+    }
 
     let json_mode = req
         .response_format
@@ -432,22 +466,28 @@ pub(crate) async fn chat_completions(
     }
 
     let _ = multi_slot;
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    st.batcher.submit(
-        Arc::clone(&st),
-        batch::BatchJob {
-            model_id: model_id.clone(),
-            greq,
-            token_tx: None,
-            done_tx,
-        },
-    );
-    let gr = match done_rx.await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let (reasoning_opt, answer_text) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
+    // n completions run as concurrent requests (batched together on models that support it); each
+    // gets its own sampler stream unless the caller pinned a seed, then seed + index.
+    let mut receivers = Vec::with_capacity(n_choices);
+    for i in 0..n_choices {
+        let mut g = greq.clone();
+        if i > 0 && g.sampler.seed != 0 {
+            g.sampler.seed = g.sampler.seed.wrapping_add(i as u64).max(1);
+        }
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        st.batcher.submit(Arc::clone(&st), batch::BatchJob { model_id: model_id.clone(), greq: g, token_tx: None, done_tx });
+        receivers.push(done_rx);
+    }
+    let mut results = Vec::with_capacity(n_choices);
+    for rx in receivers {
+        match rx.await {
+            Ok(Ok(r)) => results.push(r),
+            Ok(Err(e)) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+            Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    }
+    let build_choice = |index: usize, gr: &ocak_engine::GenResult| -> Value {
+        let (reasoning_opt, answer_text) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
     let (mut msg_obj, finish_reason) = if has_tools {
         let (clean, calls) = tools::parse_tool_calls(&answer_text, "call_");
         if !calls.is_empty() {
@@ -478,20 +518,21 @@ pub(crate) async fn chat_completions(
             obj.insert("reasoning_content".into(), json!(r_txt));
         }
     }
+    json!({ "index": index, "message": msg_obj, "finish_reason": finish_reason })
+};
+let choices: Vec<Value> = results.iter().enumerate().map(|(i, gr)| build_choice(i, gr)).collect();
+let gr = &results[0];
+let (prompt_n, completion_n) = (gr.timings.prompt_n, results.iter().map(|r| r.timings.predicted_n).sum::<usize>());
     Json(json!({
         "id": id,
         "object": "chat.completion",
         "created": created,
         "model": model_id,
-        "choices": [{
-            "index": 0,
-            "message": msg_obj,
-            "finish_reason": finish_reason
-        }],
+        "choices": choices,
         "usage": {
-            "prompt_tokens": gr.timings.prompt_n,
-            "completion_tokens": gr.timings.predicted_n,
-            "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n
+            "prompt_tokens": prompt_n,
+            "completion_tokens": completion_n,
+            "total_tokens": prompt_n + completion_n
         },
         "timings": gr.timings
     }))
@@ -512,6 +553,7 @@ pub(crate) struct CompReq {
     pub(crate) stop: Vec<String>,
     #[serde(default)]
     pub(crate) stream: bool,
+    pub(crate) seed: Option<i64>,
 }
 
 pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<CompReq>) -> Response {
@@ -536,7 +578,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
         parse_special: false,
         max_tokens: req.max_tokens,
         // Plain completions keep their historical greedy default when no temperature is given.
-        sampler: preset_sampler(&st, &entry.id, Some(req.temperature.unwrap_or(0.0)), req.top_p, req.top_k),
+        sampler: SamplerParams { seed: sampler_seed(req.seed), ..preset_sampler(&st, &entry.id, Some(req.temperature.unwrap_or(0.0)), req.top_p, req.top_k) },
         stop: req.stop,
         json_mode: false,
         thinking: None,

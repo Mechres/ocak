@@ -57,6 +57,11 @@ tokenizer adds it itself. Message content never becomes control tokens: special-
 by a user (`<|im_end|>`, `</s>`, …) stays plain text. Tool definitions are still folded into the
 messages by the server rather than passed as a `tools` template variable.
 
+**Seed, `n`, images.** `seed` (chat and completions) makes sampled replies reproducible. `n` (1-16,
+non-streaming only) returns several choices, run as concurrent requests with seeds `seed`, `seed + 1`,
+...; `n > 1` with `stream` is rejected. Image parts in messages (`image_url`, `input_image`, Anthropic
+`image`) get a 400 on native models instead of being dropped silently; bridged models still receive them.
+
 **Length.** Without `max_tokens`, generation runs until the model stops or the context is full.
 A conversation longer than the context window is trimmed on the OpenAI routes: the system
 message and as many recent whole turns as fit are kept, and room is left for the reply. The

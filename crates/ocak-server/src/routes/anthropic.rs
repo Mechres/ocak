@@ -55,6 +55,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         Ok(m) => m,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "type": "error", "error": { "type": "api_error", "message": e } }))).into_response(),
     };
+    if super::openai::has_image_parts(&req.messages) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": super::openai::IMAGE_UNSUPPORTED } }))).into_response();
+    }
     let has_tools = !tools::ToolChoice::parse(req.tool_choice.as_ref()).filter(tools::extract_anthropic_tools(&req.tools)).is_empty();
     // `thinking: {"type": "enabled", "budget_tokens": N}` caps the reasoning block.
     let think_budget = req

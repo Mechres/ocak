@@ -483,3 +483,59 @@ async fn loopback_upstream_relay_forwards_fields_and_restreams() {
     assert!(body.contains("\"usage\""));
     assert!(body.trim_end().ends_with("data: [DONE]"));
 }
+
+#[test]
+fn image_parts_and_seed_helpers() {
+    use crate::routes::{has_image_parts, sampler_seed};
+    let img = vec![json!({ "role": "user", "content": [ { "type": "text", "text": "hi" }, { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } } ] })];
+    assert!(has_image_parts(&img));
+    let anth = vec![json!({ "role": "user", "content": [ { "type": "image", "source": { "type": "base64", "data": "AAAA" } } ] })];
+    assert!(has_image_parts(&anth));
+    let text = vec![json!({ "role": "user", "content": [ { "type": "text", "text": "hi" } ] }), json!({ "role": "user", "content": "plain" })];
+    assert!(!has_image_parts(&text));
+    assert_eq!(sampler_seed(None), 0);
+    assert_eq!(sampler_seed(Some(0)), 1);
+    assert_eq!(sampler_seed(Some(42)), 42);
+}
+
+/// Seeds make sampled replies reproducible, `n` returns several choices, and unsupported inputs
+/// fail loudly. Skips without the model.
+#[tokio::test]
+async fn openai_seed_n_and_unsupported_inputs() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model_path = PathBuf::from(&home).join("models/minicpm5-2b-abliterated-Q4_K_M.gguf");
+    if !model_path.exists() {
+        return;
+    }
+    let mut cfg = ServerConfig::default();
+    cfg.models_dirs.push(model_path.parent().unwrap().to_path_buf());
+    let app = build_router(AppState::new(cfg));
+    let model = "minicpm5-2b-abliterated-Q4_K_M";
+    let chat = |extra: Value| {
+        let mut b = json!({ "model": model, "max_tokens": 12, "messages": [ { "role": "user", "content": "Write one word." } ] });
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+
+    let (st, body) = call(&app, "POST", "/v1/chat/completions", Some(chat(json!({
+        "messages": [ { "role": "user", "content": [ { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } } ] } ]
+    })))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("image"), "{body}");
+
+    let (st, _) = call(&app, "POST", "/v1/chat/completions", Some(chat(json!({ "n": 2, "stream": true })))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let req = chat(json!({ "n": 3, "temperature": 1.0, "seed": 7 }));
+    let (st, a) = call(&app, "POST", "/v1/chat/completions", Some(req.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    let (_, b) = call(&app, "POST", "/v1/chat/completions", Some(req)).await;
+    let (ja, jb): (Value, Value) = (serde_json::from_str(&a).unwrap(), serde_json::from_str(&b).unwrap());
+    let texts = |j: &Value| j["choices"].as_array().unwrap().iter().map(|c| c["message"]["content"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(texts(&ja).len(), 3);
+    assert_eq!(texts(&ja), texts(&jb), "same seed must reproduce every choice");
+    let idx: Vec<u64> = ja["choices"].as_array().unwrap().iter().map(|c| c["index"].as_u64().unwrap()).collect();
+    assert_eq!(idx, vec![0, 1, 2]);
+}
