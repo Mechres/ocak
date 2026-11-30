@@ -1831,6 +1831,13 @@ pub struct ActiveSlot {
     logprobs: Vec<TokenLogprob>,
 }
 
+impl ActiveSlot {
+    /// Log-probabilities recorded so far (empty unless the request set `GenRequest::logprobs`).
+    pub fn logprobs(&self) -> &[TokenLogprob] {
+        &self.logprobs
+    }
+}
+
 /// JSON-mode grammar that only starts after the reasoning block: when the prompt ends inside an
 /// open `<think>` (templates that open it for the model), the model must be free to think and
 /// to emit `</think>`; the JSON constraint applies to the answer after it.

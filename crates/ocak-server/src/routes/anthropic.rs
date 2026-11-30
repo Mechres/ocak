@@ -142,6 +142,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 model_id: model_id.clone(),
                 greq,
                 token_tx: Some(tok_tx),
+                lp_tx: None,
                 done_tx,
             },
         );
@@ -376,6 +377,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
             model_id: model_id.clone(),
             greq,
             token_tx: None,
+            lp_tx: None,
             done_tx,
         },
     );

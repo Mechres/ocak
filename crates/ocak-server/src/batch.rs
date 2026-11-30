@@ -3,7 +3,7 @@
 //! admitted into the active slot pool and decoded together via `NativeEngine::step_slots`
 //! (`forward_multi_slot`) in a single batched Vulkan submit per decode step.
 use crate::AppState;
-use ocak_engine::{ActiveSlot, GenRequest, GenResult};
+use ocak_engine::{ActiveSlot, GenRequest, GenResult, TokenLogprob};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,9 @@ pub struct BatchJob {
     pub model_id: String,
     pub greq: GenRequest,
     pub token_tx: Option<mpsc::Sender<String>>,
+    /// Per-token log-probabilities for streaming requests with `GenRequest::logprobs`. Sent as the
+    /// engine produces them (single-slot decode: all at the end). Unbounded: at most `max_tokens` entries.
+    pub lp_tx: Option<mpsc::UnboundedSender<TokenLogprob>>,
     pub done_tx: oneshot::Sender<Result<GenResult, String>>,
 }
 
@@ -69,6 +72,8 @@ impl BatchCoordinator {
         struct LiveJob {
             slot: ActiveSlot,
             token_tx: Option<mpsc::Sender<String>>,
+            lp_tx: Option<mpsc::UnboundedSender<TokenLogprob>>,
+            lp_sent: usize,
             done_tx: oneshot::Sender<Result<GenResult, String>>,
         }
 
@@ -150,6 +155,11 @@ impl BatchCoordinator {
                     st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
                 }
                 let lost = res.as_ref().err().is_some_and(|e| e.is_device_lost());
+                if let (Some(tx), Ok(gr)) = (&first_job.lp_tx, &res) {
+                    for l in &gr.logprobs {
+                        let _ = tx.send(l.clone());
+                    }
+                }
                 let _ = first_job.done_tx.send(res.map_err(|e| e.to_string()));
                 if lost {
                     st.forget_native_after_device_loss(&mut guard, &target_model);
@@ -165,6 +175,8 @@ impl BatchCoordinator {
                 Ok(slot) => live.push(LiveJob {
                     slot,
                     token_tx: first_job.token_tx,
+                    lp_tx: first_job.lp_tx,
+                    lp_sent: 0,
                     done_tx: first_job.done_tx,
                 }),
                 Err(e) => {
@@ -189,16 +201,24 @@ impl BatchCoordinator {
                         model_id,
                         greq,
                         token_tx,
+                        lp_tx,
                         done_tx,
                     } = job;
                     match active.engine.open_slot(greq.clone()) {
-                        Ok(slot) => live.push(LiveJob { slot, token_tx, done_tx }),
+                        Ok(slot) => live.push(LiveJob {
+                            slot,
+                            token_tx,
+                            lp_tx,
+                            lp_sent: 0,
+                            done_tx,
+                        }),
                         Err(ocak_engine::EngineError::SlotsBusy) => {
                             // No device memory for another hybrid sequence: wait for a slot to finish.
                             self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_front(BatchJob {
                                 model_id,
                                 greq,
                                 token_tx,
+                                lp_tx,
                                 done_tx,
                             });
                             break;
@@ -211,11 +231,15 @@ impl BatchCoordinator {
 
                 // Extract slots slice temporarily for step_slots
                 let mut slots_tmp: Vec<ActiveSlot> = Vec::with_capacity(live.len());
-                let mut metas: Vec<(Option<mpsc::Sender<String>>, oneshot::Sender<Result<GenResult, String>>)> =
-                    Vec::with_capacity(live.len());
+                let mut metas: Vec<(
+                    Option<mpsc::Sender<String>>,
+                    oneshot::Sender<Result<GenResult, String>>,
+                    Option<mpsc::UnboundedSender<TokenLogprob>>,
+                    usize,
+                )> = Vec::with_capacity(live.len());
                 for lj in live.drain(..) {
                     slots_tmp.push(lj.slot);
-                    metas.push((lj.token_tx, lj.done_tx));
+                    metas.push((lj.token_tx, lj.done_tx, lj.lp_tx, lj.lp_sent));
                 }
 
                 let step_res = active.engine.step_slots(&mut slots_tmp, |idx, _tok, piece| {
@@ -238,7 +262,13 @@ impl BatchCoordinator {
 
                 match step_res {
                     Ok(done_flags) => {
-                        for ((slot, (token_tx, done_tx)), is_done) in slots_tmp.into_iter().zip(metas).zip(done_flags) {
+                        for ((slot, (token_tx, done_tx, lp_tx, mut lp_sent)), is_done) in slots_tmp.into_iter().zip(metas).zip(done_flags) {
+                            if let Some(tx) = &lp_tx {
+                                for l in &slot.logprobs()[lp_sent..] {
+                                    let _ = tx.send(l.clone());
+                                }
+                                lp_sent = slot.logprobs().len();
+                            }
                             if is_done {
                                 let gr = active.engine.close_slot(slot);
                                 st.tokens_generated_total
@@ -246,13 +276,19 @@ impl BatchCoordinator {
                                 st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
                                 let _ = done_tx.send(Ok(gr));
                             } else {
-                                live.push(LiveJob { slot, token_tx, done_tx });
+                                live.push(LiveJob {
+                                    slot,
+                                    token_tx,
+                                    lp_tx,
+                                    lp_sent,
+                                    done_tx,
+                                });
                             }
                         }
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        for (slot, (_tx, done_tx)) in slots_tmp.into_iter().zip(metas) {
+                        for (slot, (_tx, done_tx, _lp, _n)) in slots_tmp.into_iter().zip(metas) {
                             let _ = active.engine.close_slot(slot);
                             let _ = done_tx.send(Err(msg.clone()));
                         }

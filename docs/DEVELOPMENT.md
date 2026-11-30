@@ -129,7 +129,7 @@ Decided against, or not possible here, with the reason:
 - **Vulkan / HIP executor duplication**: both backends implement the same layer loop against different
   kernel APIs; a shared layer-graph description would remove it but touches every hot path and both
   benchmarks' tuning. Not done.
-- **Streaming `logprobs`, vision (Qwen3-VL)**: not implemented; requests that need them fail clearly
-  (400) instead of being degraded silently.
+- **Vision (Qwen3-VL)**: not implemented; requests that need it fail clearly (400) instead of being
+  degraded silently.
 - **Intel and NVIDIA GPUs**: never run (no hardware here). The Vulkan path pins subgroup sizes, which is
   the part most likely to need work there; HIP is AMD-only.

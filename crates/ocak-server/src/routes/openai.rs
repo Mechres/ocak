@@ -340,9 +340,6 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     if top_lp > 20 {
         return oai_error(StatusCode::BAD_REQUEST, "top_logprobs must be at most 20");
     }
-    if req.logprobs && req.stream {
-        return oai_error(StatusCode::BAD_REQUEST, "logprobs is not supported together with stream");
-    }
     let logprobs = req.logprobs.then_some(top_lp);
 
     let json_mode = req
@@ -437,12 +434,15 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(1024);
         let (tok_tx, mut tok_rx) = mpsc::channel::<String>(batch::TOKEN_CHANNEL_CAP);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (lp_tx, mut lp_rx) = mpsc::unbounded_channel::<ocak_engine::TokenLogprob>();
+        let want_lp = logprobs.is_some();
         st.batcher.submit(
             Arc::clone(&st),
             batch::BatchJob {
                 model_id: model_id.clone(),
                 greq,
                 token_tx: Some(tok_tx),
+                lp_tx: want_lp.then_some(lp_tx),
                 done_tx,
             },
         );
@@ -461,6 +461,20 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                     p = tok_rx.recv() => match p { Some(p) => p, None => break },
                     _ = tx.closed() => return,
                 };
+                // Log-probabilities of the tokens decoded so far ride in their own chunk, ahead of
+                // the text they belong to (a token's text can be held back by the stop filter).
+                let mut lps = Vec::new();
+                while let Ok(l) = lp_rx.try_recv() {
+                    lps.push(l);
+                }
+                if !lps.is_empty()
+                    && tx
+                        .send(Ok(Event::default().data(logprob_chunk(&id, created, &model_id, &lps))))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
                 let (r_delta, c_delta) = splitter.push(&piece);
                 let c_delta = gate.push(&c_delta);
                 if !r_delta.is_empty() {
@@ -475,6 +489,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                         return;
                     }
                 }
+            }
+            let mut lps = Vec::new();
+            while let Ok(l) = lp_rx.try_recv() {
+                lps.push(l);
             }
             let (r_tail, c_tail) = splitter.flush();
             let mut c_tail = gate.push(&c_tail);
@@ -541,6 +559,15 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                         finish_reason = json!("tool_calls");
                     }
                 }
+                // The batcher sends a request's last log-probabilities before it completes it.
+                while let Ok(l) = lp_rx.try_recv() {
+                    lps.push(l);
+                }
+                if !lps.is_empty() {
+                    let _ = tx
+                        .send(Ok(Event::default().data(logprob_chunk(&id, created, &model_id, &lps))))
+                        .await;
+                }
                 let done_chunk = json!({
                     "id": id,
                     "object": "chat.completion.chunk",
@@ -592,6 +619,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 model_id: model_id.clone(),
                 greq: g,
                 token_tx: None,
+                lp_tx: None,
                 done_tx,
             },
         );
@@ -650,17 +678,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         }
         let mut choice = json!({ "index": index, "message": msg_obj, "finish_reason": finish_reason });
         if req.logprobs {
-            let tok = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-            let content: Vec<Value> = gr
-            .logprobs
-            .iter()
-            .map(|t| json!({
-                "token": tok(&t.bytes),
-                "logprob": t.logprob,
-                "bytes": t.bytes,
-                "top_logprobs": t.top.iter().map(|(_, b, lp)| json!({ "token": tok(b), "logprob": lp, "bytes": b })).collect::<Vec<_>>()
-            }))
-            .collect();
+            let content = logprob_entries(&gr.logprobs);
             choice["logprobs"] = json!({ "content": content });
         }
         choice
@@ -749,6 +767,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
                 model_id: model_id.clone(),
                 greq,
                 token_tx: Some(tok_tx),
+                lp_tx: None,
                 done_tx,
             },
         );
@@ -786,6 +805,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
             model_id: model_id.clone(),
             greq,
             token_tx: None,
+            lp_tx: None,
             done_tx,
         },
     );
@@ -860,6 +880,30 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
         Ok(Err(e)) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+/// OpenAI `logprobs.content` entries for a run of generated tokens.
+fn logprob_entries(lps: &[ocak_engine::TokenLogprob]) -> Vec<Value> {
+    let tok = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    lps.iter()
+        .map(|t| {
+            json!({
+                "token": tok(&t.bytes),
+                "logprob": t.logprob,
+                "bytes": t.bytes,
+                "top_logprobs": t.top.iter().map(|(_, b, lp)| json!({ "token": tok(b), "logprob": lp, "bytes": b })).collect::<Vec<_>>()
+            })
+        })
+        .collect()
+}
+
+/// A stream chunk with an empty delta that carries only log-probabilities.
+fn logprob_chunk(id: &str, created: u64, model: &str, lps: &[ocak_engine::TokenLogprob]) -> String {
+    json!({
+        "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+        "choices": [{ "index": 0, "delta": {}, "logprobs": { "content": logprob_entries(lps) }, "finish_reason": null }]
+    })
+    .to_string()
 }
 
 // Per-token stream chunks are serialized from typed structs instead of `json!` Value trees.

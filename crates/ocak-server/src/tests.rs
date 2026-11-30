@@ -392,6 +392,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                 thinking: None,
             },
             token_tx: Some(slow_tx),
+            lp_tx: None,
             done_tx: slow_done_tx,
         },
     );
@@ -414,6 +415,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                 thinking: None,
             },
             token_tx: None,
+            lp_tx: None,
             done_tx: fast_done_tx,
         },
     );
@@ -447,6 +449,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                     thinking: None,
                 },
                 token_tx: None,
+                lp_tx: None,
                 done_tx: swap_done_tx,
             },
         );
@@ -708,12 +711,24 @@ async fn openai_logprobs() {
     let (_, plain) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({})))).await;
     let jp: Value = serde_json::from_str(&plain).unwrap();
     assert_eq!(jp["choices"][0]["message"]["content"], j["choices"][0]["message"]["content"]);
-    let (st, _) = call(
+    // Streaming carries the same log-probabilities, in chunks with `logprobs.content`.
+    let (st, sse) = call(
         &app,
         "POST",
         "/v1/chat/completions",
-        Some(body(json!({ "logprobs": true, "stream": true }))),
+        Some(body(json!({ "logprobs": true, "top_logprobs": 3, "stream": true }))),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(st, StatusCode::OK, "{sse}");
+    let mut streamed = Vec::new();
+    for line in sse.lines().filter_map(|l| l.strip_prefix("data: ")) {
+        if line == "[DONE]" {
+            continue;
+        }
+        let v: Value = serde_json::from_str(line).unwrap();
+        if let Some(c) = v["choices"][0]["logprobs"]["content"].as_array() {
+            streamed.extend(c.iter().cloned());
+        }
+    }
+    assert_eq!(&streamed, content, "streamed log-probabilities match the non-streaming ones");
 }
