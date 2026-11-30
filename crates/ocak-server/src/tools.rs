@@ -188,13 +188,40 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef]) {
 fn value_content_to_string(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|p| p.get("text").or_else(|| p.get("content")).and_then(|t| t.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Some(Value::Array(arr)) => parts_to_string(arr),
         _ => String::new(),
     }
+}
+
+/// Text parts joined by newlines; an image part becomes the model's image marker (glued to its neighbours,
+/// as the Qwen3-VL chat template does) that the engine later expands to the image's tokens.
+fn parts_to_string(parts: &[Value]) -> String {
+    let mut out = String::new();
+    let mut prev_text = false;
+    for p in parts {
+        if crate::vision::is_image_part(p) {
+            out.push(crate::vision::IMAGE_PLACEHOLDER);
+            prev_text = false;
+            continue;
+        }
+        let nested = p.get("content").filter(|c| c.is_array());
+        let text = match nested {
+            Some(Value::Array(inner)) => Some(parts_to_string(inner)),
+            _ => p
+                .get("text")
+                .or_else(|| p.get("content"))
+                .and_then(|t| t.as_str())
+                .map(str::to_string),
+        };
+        if let Some(t) = text {
+            if prev_text {
+                out.push('\n');
+            }
+            out.push_str(&crate::vision::clean_text(&t));
+            prev_text = true;
+        }
+    }
+    out
 }
 
 pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef]) -> Vec<ChatMessage> {
@@ -280,6 +307,7 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
                             let body = value_content_to_string(b.get("content"));
                             parts.push(format!("<tool_response>\n{body}\n</tool_response>"));
                         }
+                        Some("image") => parts.push(crate::vision::IMAGE_PLACEHOLDER.to_string()),
                         _ => {
                             if let Some(t) = b.get("text").or_else(|| b.get("content")).and_then(|t| t.as_str()) {
                                 parts.push(t.to_string());

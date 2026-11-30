@@ -278,7 +278,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         return oai_error(StatusCode::NOT_FOUND, format!("unknown model {}", req.model));
     };
 
-    if engine_kind_for(&entry) != "native-vulkan" {
+    if st.engine_kind(&entry) != "native-vulkan" {
         return match st.ensure_bridge(&entry).await {
             Ok(addr) => {
                 let Ok(body) = serde_json::to_vec(&upstream_chat_body_with(&req, &entry.id, req.stream)) else {
@@ -325,9 +325,14 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
-    if has_image_parts(&req.messages) {
-        return oai_error(StatusCode::BAD_REQUEST, IMAGE_UNSUPPORTED);
-    }
+    let images = if has_image_parts(&req.messages) {
+        match st.prepare_images(&entry, &req.messages).await {
+            Ok(v) => v,
+            Err((code, msg)) => return oai_error(code, msg),
+        }
+    } else {
+        Vec::new()
+    };
     let n_choices = req.n.unwrap_or(1);
     if n_choices == 0 || n_choices > 16 {
         return oai_error(StatusCode::BAD_REQUEST, "n must be between 1 and 16");
@@ -395,6 +400,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     let mut prompt = st.render_prompt(fam, &chat_msgs, enable_thinking);
+    let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
+    if vision_model {
+        prompt = crate::vision::splice_markers(&prompt);
+    }
     // An explicit `enable_thinking: true` on a template that only thinks when asked (Qwen3.5):
     // open the reasoning block as the model's own template would.
     let explicit_think = req
@@ -415,6 +424,12 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         String::new()
     };
     prompt.push_str(&call_prefix);
+    if vision_model && prompt.matches(crate::vision::IMAGE_PAD).count() != images.len() {
+        return oai_error(
+            StatusCode::BAD_REQUEST,
+            "the number of <|image_pad|> markers does not match the number of images",
+        );
+    }
     let greq = GenRequest {
         prompt,
         parse_special: true,
@@ -428,7 +443,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         json_schema,
         logprobs,
         thinking: req.reasoning_max_tokens.map(|m| ThinkingCfg { max_tokens: m }),
-        images: Vec::new(),
+        images,
     };
 
     if req.stream {

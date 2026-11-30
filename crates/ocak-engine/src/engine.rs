@@ -1605,6 +1605,11 @@ impl NativeEngine {
     /// Opens a continuous-batching decode slot: matches Radix KV prefix, prefills uncached prompt tokens,
     /// and returns an `ActiveSlot` ready for interleaved multi-slot `step_slots` calls.
     pub fn open_slot(&mut self, req: GenRequest) -> Result<ActiveSlot, EngineError> {
+        if !req.images.is_empty() {
+            return Err(EngineError::Unsupported(
+                "image requests are not served by the batched slot path".into(),
+            ));
+        }
         let mut tokens = self.tokenizer.encode(&req.prompt, true, req.parse_special);
         if tokens.is_empty() {
             if let Some(b) = self.tokenizer.bos() {

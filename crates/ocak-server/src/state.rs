@@ -34,6 +34,8 @@ pub struct AppState {
     pub(crate) load_lock: Mutex<()>,
     pub(crate) native: Mutex<Option<ActiveNative>>,
     pub(crate) asr: Mutex<Option<(String, ocak_engine::asr::Qwen3AsrEngine)>>,
+    /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
+    pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::Qwen3VlEncoder>)>>,
     /// Loaded native model: (id, template family, multi-slot, template opens `<think>` only on
     /// an explicit `enable_thinking: true`).
     pub(crate) active_meta: std::sync::RwLock<Option<(String, ocak_tok::TemplateFamily, bool, bool)>>,
@@ -70,6 +72,91 @@ pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
 }
 
 impl AppState {
+    /// The vision projector of a Qwen3-VL decoder that the native engine serves with image input
+    /// (`native_vision` on, a `qwen3vl_merger` mmproj in the same directory, not the ASR model).
+    pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
+        if !self.cfg.native_vision || e.arch != "qwen3vl" || e.is_mmproj || e.id.to_lowercase().contains("asr") {
+            return None;
+        }
+        let dir = e.path.parent()?;
+        let mut cands: Vec<&CatalogEntry> = self
+            .catalog
+            .iter()
+            .filter(|m| m.is_mmproj && m.path.parent() == Some(dir))
+            .filter(|m| {
+                ocak_gguf::GgufFile::open(&m.path)
+                    .ok()
+                    .is_some_and(|g| g.get_str("clip.projector_type") == Some("qwen3vl_merger"))
+            })
+            .collect();
+        cands.sort_by_key(|m| !m.id.to_lowercase().contains("f16")); // the validated precision first
+        cands.first().map(|m| m.path.clone())
+    }
+
+    pub(crate) fn engine_kind(&self, e: &CatalogEntry) -> &'static str {
+        if self.vision_mmproj(e).is_some() {
+            "native-vulkan"
+        } else {
+            engine_kind_for(e)
+        }
+    }
+
+    async fn ensure_vision(
+        &self,
+        entry: &CatalogEntry,
+        mmproj: &std::path::Path,
+    ) -> Result<Arc<ocak_engine::vision::Qwen3VlEncoder>, String> {
+        let mut slot = self.vision.lock().await;
+        if let Some((id, enc)) = slot.as_ref() {
+            if *id == entry.id {
+                return Ok(Arc::clone(enc));
+            }
+        }
+        *slot = None;
+        let path = mmproj.to_path_buf();
+        let enc = tokio::task::spawn_blocking(move || ocak_engine::vision::Qwen3VlEncoder::load(&path))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("vision encoder load failed: {e}"))?;
+        let enc = Arc::new(enc);
+        *slot = Some((entry.id.clone(), Arc::clone(&enc)));
+        Ok(enc)
+    }
+
+    /// Decodes the images of a chat request and runs the vision encoder on each. The error carries the HTTP
+    /// status: 400 for something the client sent, 500 for a failing model.
+    pub(crate) async fn prepare_images(
+        &self,
+        entry: &CatalogEntry,
+        messages: &[serde_json::Value],
+    ) -> Result<Vec<Arc<ocak_engine::vision::VisionEmbeds>>, (axum::http::StatusCode, String)> {
+        use axum::http::StatusCode;
+        let Some(mmproj) = self.vision_mmproj(entry) else {
+            return Err((StatusCode::BAD_REQUEST, crate::routes::IMAGE_UNSUPPORTED.to_string()));
+        };
+        let sources = crate::vision::extract_images(messages).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let enc = self
+            .ensure_vision(entry, &mmproj)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let max_tokens = self.cfg.vision_max_tokens;
+        tokio::task::spawn_blocking(move || {
+            sources
+                .iter()
+                .map(|bytes| {
+                    let (rgb, w, h) = crate::vision::decode_rgb(bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                    let (chw, ph, pw) =
+                        ocak_engine::vision::preprocess(&rgb, w, h, max_tokens).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                    enc.encode(&chw, ph, pw)
+                        .map(Arc::new)
+                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    }
+
     /// Stops all llama-server bridge processes (called on shutdown: `AppState` itself is kept
     /// alive by background tasks, so the handles' `Drop` would never run).
     pub async fn shutdown(&self) {
@@ -110,6 +197,7 @@ impl AppState {
             load_lock: Mutex::new(()),
             native: Mutex::new(None),
             asr: Mutex::new(None),
+            vision: Mutex::new(None),
             active_meta: std::sync::RwLock::new(None),
             active_jinja: std::sync::RwLock::new(None),
             active_max_ctx: AtomicU64::new(0),
@@ -346,7 +434,12 @@ impl AppState {
         // NativeEngine::load clamps this, and max_ctx itself, to the VRAM actually free.
         let kv_pages = self.cfg.kv_pages.unwrap_or((self.cfg.max_ctx / 16 * 2).max(1024));
         let opts = EngineOptions {
-            backend: self.cfg.backend,
+            backend: if self.vision_mmproj(entry).is_some() {
+                // Image input is implemented on the CPU executor only so far.
+                BackendKind::CpuAvx2
+            } else {
+                self.cfg.backend
+            },
             max_ctx: self.cfg.max_ctx,
             kv_pages,
         };
@@ -439,7 +532,7 @@ impl AppState {
                     quant: e.quant_summary.clone(),
                     size_bytes: e.size_bytes,
                     sha256: e.sha256.clone(),
-                    engine: engine_kind_for(e).into(),
+                    engine: self.engine_kind(e).into(),
                     residency: g.state_of(&e.id),
                     is_mmproj: e.is_mmproj,
                 })

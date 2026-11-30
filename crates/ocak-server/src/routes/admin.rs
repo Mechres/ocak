@@ -45,7 +45,7 @@ pub(crate) async fn ocak_load(State(st): State<Arc<AppState>>, AxPath(id): AxPat
     let Some(entry) = st.find_model(&id).cloned() else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "model not found" }))).into_response();
     };
-    let res = if engine_kind_for(&entry) == "native-vulkan" {
+    let res = if st.engine_kind(&entry) == "native-vulkan" {
         st.ensure_native(&entry).await.map(|_| ())
     } else {
         st.ensure_bridge(&entry).await.map(|_| ())

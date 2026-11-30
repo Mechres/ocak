@@ -65,13 +65,20 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 .into_response()
         }
     };
-    if super::openai::has_image_parts(&req.messages) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": super::openai::IMAGE_UNSUPPORTED } })),
-        )
-            .into_response();
-    }
+    let images = if super::openai::has_image_parts(&req.messages) {
+        match st.prepare_images(&entry, &req.messages).await {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                return (
+                    code,
+                    Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } })),
+                )
+                    .into_response()
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let has_tools = !tools::ToolChoice::parse(req.tool_choice.as_ref())
         .filter(tools::extract_anthropic_tools(&req.tools))
         .is_empty();
@@ -92,6 +99,10 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     let chat_msgs = anthropic_to_chat(&req);
     let started_in_think = fam == ocak_tok::TemplateFamily::Xing && enable_thinking;
     let mut prompt = st.render_prompt(fam, &chat_msgs, enable_thinking);
+    let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
+    if vision_model {
+        prompt = crate::vision::splice_markers(&prompt);
+    }
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
         tools::ToolChoice::parse(req.tool_choice.as_ref()).prefill().unwrap_or_default()
@@ -103,7 +114,18 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     // it to decide when to compact), and a prompt that does not fit must be rejected with the
     // standard "prompt is too long" error rather than silently trimmed (which would drop the
     // system prompt / tool definitions).
-    let input_tokens = cached_token_count(entry.path.clone(), prompt.clone(), true).await;
+    if vision_model && prompt.matches(crate::vision::IMAGE_PAD).count() != images.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "the number of <|image_pad|> markers does not match the number of images" } })),
+        )
+            .into_response();
+    }
+    // Every image marker expands to one token per image patch.
+    let image_extra: usize = images.iter().map(|i| i.main.len().saturating_sub(1)).sum();
+    let input_tokens = cached_token_count(entry.path.clone(), prompt.clone(), true)
+        .await
+        .map(|n| n + image_extra);
     let max_ctx = st.active_max_ctx.load(Ordering::Relaxed) as usize;
     if let Some(n) = input_tokens {
         if max_ctx > 0 && n >= max_ctx {
@@ -126,7 +148,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         json_schema: None,
         logprobs: None,
         thinking: think_budget.map(|m| ThinkingCfg { max_tokens: m }),
-        images: Vec::new(),
+        images,
     };
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
     // Opaque `signature` for thinking blocks: clients echo it back unchanged; ocak never needs

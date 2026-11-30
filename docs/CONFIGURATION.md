@@ -12,6 +12,8 @@
 | `--presets FILE` | `<models-dir>/models-preset.ini` | Per-model presets (below). |
 | `--sleep-idle-seconds N` | `120` | Unload an idle model and release the GPU after N seconds (`0`: use `sleep-idle-seconds` from the preset file's `[*]` section, else 120). |
 | `--max-ctx N` | `16384` | Context window per request. Clamped per model to its training context and to the VRAM free at load time. |
+| `--native-vision` | off | Serve Qwen3-VL models (decoder + `mmproj` in the same directory) with the native engine on the CPU, with image input; see SERVER.md. Also `OCAK_NATIVE_VISION=1`. |
+| `--vision-max-tokens N` | 256 | Most decoder tokens one image may take. Also `OCAK_VISION_MAX_TOKENS`. |
 | `--kv-pages N` | twice the context | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). Also `OCAK_KV_PAGES`. |
 | `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |
 | `--api-key KEY` | — | Require this key on `/v1/*` and `/metrics`. Also `OCAK_API_KEY`. |

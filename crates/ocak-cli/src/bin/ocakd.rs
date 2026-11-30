@@ -32,6 +32,12 @@ struct Args {
     backend: String,
     #[arg(long, env = "OCAK_API_KEY")]
     api_key: Option<String>,
+    /// Serve Qwen3-VL models (decoder + vision mmproj) with the native engine on the CPU instead of the llama-server bridge
+    #[arg(long, env = "OCAK_NATIVE_VISION")]
+    native_vision: bool,
+    /// Most decoder tokens one image may take (larger images are scaled down)
+    #[arg(long, env = "OCAK_VISION_MAX_TOKENS", default_value_t = 256)]
+    vision_max_tokens: usize,
 }
 
 #[tokio::main]
@@ -66,6 +72,8 @@ async fn main() -> anyhow::Result<()> {
         kv_pages: args.kv_pages.filter(|&v| v > 0),
         api_key: args.api_key.filter(|s| !s.is_empty()),
         allow_remote_host,
+        native_vision: args.native_vision,
+        vision_max_tokens: args.vision_max_tokens.max(8),
     };
     if cfg.allow_remote_host && cfg.api_key.is_none() {
         tracing::warn!(host = %args.host, "ocakd bound to non-loopback address without --api-key; /v1/* and /metrics are unauthenticated");

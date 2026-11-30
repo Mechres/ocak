@@ -735,3 +735,84 @@ async fn openai_logprobs() {
     }
     assert_eq!(&streamed, content, "streamed log-probabilities match the non-streaming ones");
 }
+
+/// Image input through the OpenAI and Anthropic APIs (CPU Qwen3-VL path). Skips without the model files.
+#[tokio::test]
+async fn chat_with_images_native_qwen3vl() {
+    use base64::Engine as _;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = PathBuf::from(&home).join("models/qwen3-vl-2b");
+    if !dir.join("Qwen3VL-2B-Instruct-Q4_K_M.gguf").exists() || !dir.join("mmproj-Qwen3VL-2B-Instruct-F16.gguf").exists() {
+        return;
+    }
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir],
+        native_vision: true,
+        ..Default::default()
+    }));
+    // Light background, red disc in the middle, blue square lower left.
+    let img = image::RgbImage::from_fn(224, 224, |x, y| {
+        let (dx, dy) = (x as i32 - 112, y as i32 - 112);
+        if dx * dx + dy * dy < 70 * 70 {
+            image::Rgb([220, 30, 30])
+        } else if (20..70).contains(&x) && (150..200).contains(&y) {
+            image::Rgb([20, 60, 200])
+        } else {
+            image::Rgb([240, 240, 240])
+        }
+    });
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let q = "Which colors are the circle and the square? Answer in one short sentence.";
+    let body = |stream: bool| {
+        json!({ "model": "Qwen3VL-2B-Instruct-Q4_K_M", "max_tokens": 32, "temperature": 0.0, "stream": stream,
+            "messages": [ { "role": "user", "content": [
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } },
+                { "type": "text", "text": q } ] } ] })
+    };
+    let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(body(false))).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let j: Value = serde_json::from_str(&b).unwrap();
+    let text = j["choices"][0]["message"]["content"].as_str().unwrap().to_lowercase();
+    assert!(text.contains("red") && text.contains("blue"), "answer: {text}");
+    assert!(j["usage"]["prompt_tokens"].as_u64().unwrap() > 60, "image tokens are counted: {b}");
+
+    // Streaming gives the same text.
+    let (st, sse) = call(&app, "POST", "/v1/chat/completions", Some(body(true))).await;
+    assert_eq!(st, StatusCode::OK);
+    let mut streamed = String::new();
+    for line in sse.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|l| *l != "[DONE]") {
+        let v: Value = serde_json::from_str(line).unwrap();
+        if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+            streamed.push_str(c);
+        }
+    }
+    assert_eq!(streamed.to_lowercase(), text);
+
+    // Anthropic Messages API with a base64 image source.
+    let (st, b) = call(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some(json!({ "model": "Qwen3VL-2B-Instruct-Q4_K_M", "max_tokens": 32, "temperature": 0.0,
+            "messages": [ { "role": "user", "content": [
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": b64 } },
+                { "type": "text", "text": q } ] } ] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let j: Value = serde_json::from_str(&b).unwrap();
+    let a = j["content"][0]["text"].as_str().unwrap().to_lowercase();
+    assert!(a.contains("red") && a.contains("blue"), "anthropic answer: {a}");
+
+    // Client mistakes are 400s, not crashes.
+    let mut bad = body(false);
+    bad["messages"][0]["content"][0]["image_url"]["url"] = json!("https://example.com/x.png");
+    let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(bad)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{b}");
+    let mut bad = body(false);
+    bad["messages"][0]["content"][1]["text"] = json!("<|image_pad|> what is this");
+    let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(bad)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{b}");
+}

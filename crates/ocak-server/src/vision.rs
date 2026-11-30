@@ -1,0 +1,168 @@
+//! Image input for chat requests: finds the image parts of OpenAI / Anthropic messages, decodes them
+//! (base64 `data:` URLs / Anthropic base64 sources only: the server never fetches URLs on a client's behalf)
+//! and marks their place in the rendered prompt.
+use base64::Engine as _;
+use serde_json::Value;
+
+/// What the model's chat template puts where an image goes; the engine expands the pad token.
+pub(crate) const IMAGE_MARKER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+/// Stands for an image in message text until the prompt is rendered. Message text is fenced against special
+/// tokens (`LITERAL_OPEN`..`LITERAL_CLOSE`), so the real marker has to be spliced in outside the fence; this
+/// private-use character survives the fencing, and is stripped from client text so it cannot be forged.
+pub(crate) const IMAGE_PLACEHOLDER: char = '\u{E002}';
+
+/// Replaces the placeholders of a rendered prompt by the real image markers (closing and reopening the
+/// literal fence around them).
+pub(crate) fn splice_markers(prompt: &str) -> String {
+    use ocak_tok::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
+    prompt.replace(IMAGE_PLACEHOLDER, &format!("{LITERAL_CLOSE}{IMAGE_MARKER}{LITERAL_OPEN}"))
+}
+
+/// Client text with the placeholder character removed.
+pub(crate) fn clean_text(s: &str) -> String {
+    s.chars().filter(|&c| c != IMAGE_PLACEHOLDER).collect()
+}
+pub(crate) const IMAGE_PAD: &str = "<|image_pad|>";
+
+const MAX_IMAGES: usize = 8;
+const MAX_ENCODED_BYTES: usize = 32 << 20;
+const MAX_PIXELS: u64 = 64 << 20;
+
+pub(crate) fn is_image_part(p: &Value) -> bool {
+    matches!(p.get("type").and_then(|t| t.as_str()), Some("image_url" | "image" | "input_image"))
+}
+
+/// The raw (still encoded) bytes of one image part.
+fn part_bytes(p: &Value) -> Result<Vec<u8>, String> {
+    let b64_engine = base64::engine::general_purpose::STANDARD;
+    let from_data_url = |url: &str| -> Result<Vec<u8>, String> {
+        let rest = url
+            .strip_prefix("data:")
+            .ok_or_else(|| "only base64 data: URLs are accepted for images (the server does not fetch remote URLs)".to_string())?;
+        let (meta, data) = rest.split_once(',').ok_or("malformed data: URL")?;
+        if !meta.ends_with(";base64") {
+            return Err("image data: URLs must be base64 encoded".into());
+        }
+        decode_b64(&b64_engine, data)
+    };
+    match p.get("type").and_then(|t| t.as_str()) {
+        Some("image_url") => {
+            let url = p
+                .pointer("/image_url/url")
+                .or_else(|| p.get("image_url"))
+                .and_then(|u| u.as_str())
+                .ok_or("image_url part without a url")?;
+            from_data_url(url)
+        }
+        Some("input_image") => from_data_url(
+            p.get("image_url")
+                .and_then(|u| u.as_str())
+                .ok_or("input_image part without image_url")?,
+        ),
+        _ => match p.pointer("/source/type").and_then(|t| t.as_str()) {
+            Some("base64") => decode_b64(
+                &b64_engine,
+                p.pointer("/source/data")
+                    .and_then(|d| d.as_str())
+                    .ok_or("image source without data")?,
+            ),
+            _ => Err("only base64 image sources are accepted (the server does not fetch remote URLs)".into()),
+        },
+    }
+}
+
+fn decode_b64(e: &base64::engine::GeneralPurpose, data: &str) -> Result<Vec<u8>, String> {
+    if data.len() / 4 * 3 > MAX_ENCODED_BYTES {
+        return Err(format!("image larger than {} MiB", MAX_ENCODED_BYTES >> 20));
+    }
+    e.decode(data.trim()).map_err(|_| "image data is not valid base64".to_string())
+}
+
+fn collect(content: &Value, out: &mut Vec<Value>) {
+    if let Some(parts) = content.as_array() {
+        for p in parts {
+            if is_image_part(p) {
+                out.push(p.clone());
+            } else if let Some(inner) = p.get("content") {
+                collect(inner, out); // Anthropic tool_result blocks
+            }
+        }
+    }
+}
+
+/// Encoded images of all messages, in the order their markers appear in the rendered prompt.
+pub(crate) fn extract_images(messages: &[Value]) -> Result<Vec<Vec<u8>>, String> {
+    let mut parts = Vec::new();
+    for m in messages {
+        if let Some(c) = m.get("content") {
+            collect(c, &mut parts);
+        }
+    }
+    if parts.len() > MAX_IMAGES {
+        return Err(format!("at most {MAX_IMAGES} images per request"));
+    }
+    parts.iter().map(part_bytes).collect()
+}
+
+/// Decodes PNG / JPEG into interleaved RGB8 after checking the dimensions, so a small file cannot
+/// claim a huge canvas.
+pub(crate) fn decode_rgb(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let (w, h) = reader.into_dimensions().map_err(|e| format!("unsupported or corrupt image: {e}"))?;
+    if w == 0 || h == 0 || w as u64 * h as u64 > MAX_PIXELS {
+        return Err(format!("image of {w}x{h} pixels is out of range"));
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(512 << 20);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("unsupported or corrupt image: {e}"))?;
+    let rgb = img.to_rgb8();
+    Ok((rgb.to_vec(), w as usize, h as usize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn png_data_url() -> String {
+        let img = image::RgbImage::from_fn(40, 24, |x, y| image::Rgb([x as u8 * 5, y as u8 * 9, 7]));
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).unwrap();
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(buf))
+    }
+
+    #[test]
+    fn extracts_and_decodes_openai_and_anthropic_images() {
+        let url = png_data_url();
+        let b64 = url.split_once(',').unwrap().1.to_string();
+        let msgs = vec![
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "image_url", "image_url": {"url": url}},
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}]},
+            ]}),
+        ];
+        let imgs = extract_images(&msgs).unwrap();
+        assert_eq!(imgs.len(), 2);
+        let (rgb, w, h) = decode_rgb(&imgs[0]).unwrap();
+        assert_eq!((w, h, rgb.len()), (40, 24, 40 * 24 * 3));
+        assert_eq!(&rgb[..3], &[0, 0, 7]);
+    }
+
+    #[test]
+    fn rejects_remote_urls_bad_data_and_garbage() {
+        let remote = vec![json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://127.0.0.1/x.png"}}]})];
+        assert!(extract_images(&remote).unwrap_err().contains("data: URLs"));
+        let bad = vec![json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,@@@"}}]})];
+        assert!(extract_images(&bad).is_err());
+        assert!(decode_rgb(b"not an image").is_err());
+    }
+}

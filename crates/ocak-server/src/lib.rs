@@ -8,6 +8,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 pub mod tools;
+mod vision;
 
 use axum::middleware::{self};
 use axum::routing::{get, post};
@@ -32,6 +33,11 @@ pub struct ServerConfig {
     pub kv_pages: Option<usize>,
     pub api_key: Option<String>,
     pub allow_remote_host: bool,
+    /// Serve Qwen3-VL models (a decoder with a vision `mmproj` next to it) with the native engine, on the CPU
+    /// (`forward_image_embd` exists only there for now). Off: they stay on the llama-server bridge.
+    pub native_vision: bool,
+    /// Upper bound on the decoder tokens one image may take (larger images are scaled down).
+    pub vision_max_tokens: usize,
 }
 
 impl Default for ServerConfig {
@@ -58,6 +64,12 @@ impl Default for ServerConfig {
                 .filter(|&v| v > 0),
             api_key: std::env::var("OCAK_API_KEY").ok().filter(|s| !s.is_empty()),
             allow_remote_host: std::env::var("OCAK_ALLOW_REMOTE_HOST").ok().as_deref() == Some("1"),
+            native_vision: std::env::var("OCAK_NATIVE_VISION").ok().as_deref() == Some("1"),
+            vision_max_tokens: std::env::var("OCAK_VISION_MAX_TOKENS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&v| v >= 8)
+                .unwrap_or(256),
         }
     }
 }

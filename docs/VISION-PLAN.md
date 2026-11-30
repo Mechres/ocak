@@ -82,6 +82,16 @@ decoding/resizing and batching are still open. Image parts are still rejected wi
   `examples/vision_chat.rs` answers questions about a PPM image; greedy output is identical to
   `llama-mtmd-cli` for two different questions on a synthetic 224x224 image (Q4_K_M decoder, F16 mmproj).
   Decoder on CPU: ~13 s for 49 image tokens + 40 tokens of text; the encoder takes 8.6 s for those 49 tokens.
+- **Step 5-6 done for the CPU path** (`generate()` + server): image markers (`<|vision_start|><|image_pad|><|vision_end|>`) in
+  the prompt expand to one KV slot per patch; prefill runs text spans through `forward_batch` and patches with
+  their (t, h, w) ids and DeepStack features; the rope offset is reset after every image request. The server
+  accepts base64 PNG/JPEG on the OpenAI and Anthropic endpoints (`--native-vision`), decodes with the `image`
+  crate (the only new dependencies besides `base64`; the engine crate stays free of decoders), preprocesses like
+  llama.cpp (verified: same greedy answer for a 300x200 image) and caps image size with `--vision-max-tokens`.
+  Message text is fenced against special tokens, so the server writes a private-use placeholder for an image
+  and splices the real markers into the rendered prompt outside the fence; forged placeholders or literal
+  `<|image_pad|>` in text make the marker count differ from the image count and get a 400.
+  Not done: prefix-cache reuse for image requests, batching, remote image URLs.
 - **Known cost**: 448x448 (196 tokens) takes ~36 s on the CPU, because every token re-reads all weights
   (per-token `gemv`). Needs a batched matmul (tile several tokens per weight pass) or the Vulkan path before it
   is usable; correctness work does not depend on it.
