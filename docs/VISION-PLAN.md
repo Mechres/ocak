@@ -33,8 +33,14 @@ Status: planning only. Today image parts are rejected with 400 (`routes/openai.r
 
 ## Order of work (each step testable alone)
 
-1. Get a model: `Qwen3-VL-2B-Instruct` GGUF + `mmproj` (none in `~/models` today). 2B first, 4B/8B after.
+1. Model (downloaded to `~/models/qwen3-vl-2b/`): `Qwen3VL-2B-Instruct-Q4_K_M.gguf` (decoder) plus
+   `mmproj-Qwen3VL-2B-Instruct-F16.gguf` (accuracy reference) and `-Q8_0.gguf` (smaller, same loader path as the
+   ASR mmproj). 2B first, 4B/8B after.
 2. Encoder on CPU, checked against llama.cpp `mtmd` embeddings for the same image (cosine > 0.999 per token).
+   Reference tooling is built at `~/llama.cpp/build/bin`: `llama-mtmd-debug -p encode --image <white|cb|rainbow|...>
+   -n <edge>` dumps encoder output for synthetic square images (no image decoding needed for the first
+   comparison; `-p preproc` checks the resize/normalise step), and `llama-mtmd-cli` gives end-to-end answers
+   for the final check.
 3. M-RoPE position ids in the CPU reference path, then Vulkan, then HIP. Test: text-only output unchanged
    (t=h=w must reproduce plain RoPE bit-for-bit).
 4. DeepStack add in the executors. Test: logits for a fixed image prompt vs llama.cpp.
