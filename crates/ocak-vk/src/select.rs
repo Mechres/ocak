@@ -53,12 +53,6 @@ pub(crate) fn qmmq_index(ty: WType) -> Option<usize> {
 }
 
 /// Integer-dot prefill matmuls are on unless OCAK_MMQ=0.
-/// `OCAK_INKLING_ATTN_OLD=1`: the pre-split-K Inkling decode attention kernel (read once).
-pub(crate) fn inkling_attn_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_INKLING_ATTN_OLD").is_ok())
-}
-
 pub(crate) fn mmq_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("OCAK_MMQ").map_or(true, |v| v != "0"))

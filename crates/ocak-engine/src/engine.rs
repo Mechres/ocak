@@ -1528,7 +1528,6 @@ impl NativeEngine {
                 })
                 .collect();
             if let Some(all_logits) = self.exec.forward_multi_slot(&steps)? {
-                if std::env::var("OCAK_SLOT_DEBUG").is_ok() { eprintln!("multi-slot batch of {}", steps.len()); }
                 for (&idx, l) in need_fwd.iter().zip(all_logits) {
                     slots[idx].logits = l;
                     slots[idx].eval_len = slots[idx].tokens.len();

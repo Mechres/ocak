@@ -170,7 +170,7 @@ impl<'a> Recorder<'a> {
         // for all query heads of the group, merge with sink + gate. The single-kernel version
         // below runs one workgroup per head over the whole context (decode halved at 5.7k tokens).
         let group = n_head / n_head_kv.max(1);
-        if hd == 128 && n_rel <= 16 && n_head.is_multiple_of(n_head_kv) && (1..=4).contains(&group) && !inkling_attn_old() {
+        if hd == 128 && n_rel <= 16 && n_head.is_multiple_of(n_head_kv) && (1..=4).contains(&group) {
             let t_start = if is_swa && pos + 1 > n_swa { pos + 1 - n_swa } else { 0 };
             let t_len = pos + 1 - t_start;
             let splits = t_len.div_ceil(256).clamp(1, 32);
