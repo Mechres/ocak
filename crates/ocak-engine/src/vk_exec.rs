@@ -799,6 +799,13 @@ impl Executor for VkExec {
         self.cfg.is_hybrid
     }
 
+    fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        if want_drafts.min(self.max_verify_drafts()) == 0 || self.ensure_rec_snaps().is_err() {
+            return 0;
+        }
+        want_drafts.min(self.max_verify_drafts())
+    }
+
     fn supports_recurrent_export(&self) -> bool {
         true
     }

@@ -71,9 +71,10 @@ passed to `llama-server`.
 | `OCAK_KV_GTT=1` | Keep the KV cache of dense / hybrid models in system RAM (host-visible GPU memory) instead of VRAM: context is then limited by RAM, at some decode speed cost. |
 | `OCAK_KV_CACHE_FILE=PATH` | Persist the prefix KV cache to this file when a model is unloaded and restore matching prefixes after a restart (Vulkan, non-hybrid models; tagged with the model, so one file is safe to share). |
 | `OCAK_REC_SNAP_MB=N` | Host-memory budget for recurrent-state snapshots used for prefix reuse on hybrid models (default 1536, `0` disables). A 27B DeltaNet model needs ~150 MiB per snapshot. |
+| `OCAK_REC_SNAP_MIN=N` | Shortest prompt (tokens) that gets recurrent-state snapshots (default 1024). Capturing one splits the prefill, which costs an extra pass over the weights (~0.2-0.4 s on a 27B), more than a short prompt is worth. |
 | `OCAK_REC_SNAP_EVERY=N` | Tokens between periodic recurrent-state snapshots during prefill (default 2048, rounded to 16). |
 | `OCAK_DISABLE_MTP=1` | Turn speculative decoding off. |
-| `OCAK_PROMPT_LOOKUP=0` | Turn off prompt-lookup speculative decoding, which models without an MTP drafter use by default: tokens that followed an earlier occurrence of the current 2-3-token n-gram are drafted and verified in one batched pass (lossless; backs off while drafts are rejected). |
+| `OCAK_PROMPT_LOOKUP=0` | Turn off prompt-lookup speculative decoding, which models without an MTP drafter use by default: tokens that followed an earlier occurrence of the current 3-token n-gram are drafted and verified in one batched pass (lossless; backs off while drafts are rejected). |
 | `OCAK_MTP_DRAFTS=1..3` | Draft tokens per speculative step (default 2). |
 | `OCAK_MTP_FROM=PATH` | Borrow the NextN MTP head from another GGUF of the same model when the loaded file has none (e.g. a Qwen3.8 IQ2_S quant). |
 | `OCAK_SEED=N` | Fixed sampling seed (default: random per request). |

@@ -89,3 +89,5 @@ OCAK_TOK_MODEL=~/models/Qwen3.5-4B-Q4_K_M.gguf OCAK_TOK_TEXT="नमस्ते
   cargo test --release -p ocak-tok print_ids -- --ignored --nocapture
 ~/llama.cpp/build/bin/llama-tokenize -m ~/models/Qwen3.5-4B-Q4_K_M.gguf -p "नमस्ते दुनिया" --ids --no-bos --log-disable
 ```
+
+- **`OCAK_HIP_PROFILE=1`**: per-kernel wall time on the HIP backend (synchronizes after every launch, so it slows the run; the top kernels are printed at exit). The Vulkan equivalent is `OCAK_GPU_PROFILE=1`.

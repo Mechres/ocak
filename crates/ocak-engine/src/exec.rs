@@ -184,6 +184,13 @@ pub trait Executor: Send {
     fn max_verify_drafts(&self) -> usize {
         3
     }
+    /// Allocates the speculative-verify state (recurrent rollback snapshots, verify logits) now
+    /// instead of at the first verify, so running out of VRAM disables speculation at load time
+    /// instead of failing a request. Returns how many drafted tokens per verify are available
+    /// (at most `want_drafts`; 0 = none). Executors that never fail here need no override.
+    fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        want_drafts.min(self.max_verify_drafts())
+    }
     /// True when `export_recurrent` / `import_recurrent` are implemented (enables recurrent-state prefix reuse).
     fn supports_recurrent_export(&self) -> bool {
         false

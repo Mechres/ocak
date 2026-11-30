@@ -64,11 +64,20 @@ __device__ __forceinline__ i32 sdot4(u32 a, u32 b, i32 acc) {
 }
 
 // VOP3P v_dot4_i32_i8 with inline literal 0: avoids `v_mov_b32 vdst, 0` + `v_dot4c`.
+// The inline-asm form below suits the dense / IQ matmuls, but it is opaque to the scheduler: in the
+// grouped MoE matmuls (qmmg_*) it costs ~30% (Xing IQ3_XXS prefill 156 vs 224 tok/s), so that module
+// is compiled with -DOCAK_SDOT4_ZERO_BUILTIN to use the plain builtin.
+#ifdef OCAK_SDOT4_ZERO_BUILTIN
+__device__ __forceinline__ i32 sdot4_zero(u32 a, u32 b) {
+    return __builtin_amdgcn_sdot4((i32)a, (i32)b, 0, false);
+}
+#else
 __device__ __forceinline__ i32 sdot4_zero(u32 a, u32 b) {
     i32 dst;
     asm("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(dst) : "v"(a), "v"(b));
     return dst;
 }
+#endif
 
 // Workgroup LDS-only barrier: avoids `buffer_gl0_inv` L0 cache flush from __syncthreads().
 __device__ __forceinline__ void lds_barrier() {

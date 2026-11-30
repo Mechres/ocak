@@ -179,10 +179,13 @@ pub struct NativeEngine {
     rec: RecSnapCache,
     rec_ok: bool,
     rec_every: usize,
+    rec_min: usize,
     /// Free recurrent-state slot ids for hybrid multi-slot decoding.
     rec_slot_free: Vec<usize>,
     rec_slot_next: usize,
     prompt_lookup: bool,
+    /// Drafted tokens per verify whose state is reserved (speculative decoding limit).
+    verify_cap: usize,
     max_ctx: usize,
     backend_name: String,
     kv_format: &'static str,
@@ -290,7 +293,7 @@ impl NativeEngine {
         };
         let kv_bytes = n_pages as u64 * page_bytes;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
-        let exec: Box<dyn Executor> = if cfg.arch == "xing4_0" {
+        let mut exec: Box<dyn Executor> = if cfg.arch == "xing4_0" {
             match opts.backend {
                 #[cfg(feature = "hip")]
                 BackendKind::Hip => Box::new(crate::xing_hip::XingHipExec::new(Arc::clone(&g), max_ctx, n_cpu_moe)?),
@@ -372,6 +375,26 @@ impl NativeEngine {
                 mtp = None;
             }
         }
+        // Reserve the speculative-verify state now (see `Executor::reserve_verify_state`).
+        let mut verify_cap = 0usize;
+        if mtp.is_some() {
+            verify_cap = exec.reserve_verify_state(3);
+            if verify_cap == 0 {
+                eprintln!("ocak: MTP disabled: no VRAM left for its verify state");
+                mtp = None;
+            }
+        }
+        if mtp.is_none() {
+            #[cfg(feature = "hip")]
+            let room = {
+                // amdgpu evicts to GTT instead of failing an allocation, so check free VRAM first.
+                let need = exec.mtp_hip_verify_bytes();
+                !matches!(opts.backend, BackendKind::Hip) || vram_free_bytes().is_none_or(|f| f >= need + HIP_MTP_MARGIN)
+            };
+            #[cfg(not(feature = "hip"))]
+            let room = true;
+            verify_cap = if room { exec.reserve_verify_state(LOOKUP_MAX_DRAFTS) } else { 0 };
+        }
         let cfg_hybrid = cfg.is_hybrid;
         let rec_ok = cfg_hybrid && rec_budget_bytes() > 0 && exec.supports_recurrent_export();
         let rec_budget = rec_budget_bytes();
@@ -385,8 +408,10 @@ impl NativeEngine {
             rec_ok,
             rec: RecSnapCache::new(rec_budget),
             rec_every: rec_every_tokens(),
+            rec_min: rec_min_tokens(),
             rec_slot_free: Vec::new(),
             rec_slot_next: 0,
+            verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
             max_ctx,
             backend_name,
@@ -401,6 +426,8 @@ impl NativeEngine {
 
     /// Enables or disables prompt-lookup speculative decoding (on by default).
     pub fn set_prompt_lookup(&mut self, on: bool) { self.prompt_lookup = on; }
+    /// Shortest prompt (tokens) that gets recurrent-state snapshots on hybrid models.
+    pub fn set_rec_snap_min(&mut self, tokens: usize) { self.rec_min = tokens; }
     pub fn has_mtp(&self) -> bool { self.mtp.is_some() }
     /// Overrides `OCAK_KV_CACHE_FILE` (disk-backed prefix cache) for this engine.
     pub fn set_kv_cache_file(&mut self, path: Option<PathBuf>) {
@@ -750,7 +777,7 @@ impl NativeEngine {
         // Greedy MTP drafts per step (chained through the drafter's own hidden state).
         let (mut chain_ema, mut mtp_step) = (0.6f32, 0usize);
         let n_drafts = if self.mtp.as_ref().is_some_and(|m| m.has_gpu()) {
-            std::env::var("OCAK_MTP_DRAFTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 3)
+            std::env::var("OCAK_MTP_DRAFTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 3).min(self.verify_cap.max(1))
         } else {
             1
         };
@@ -769,8 +796,8 @@ impl NativeEngine {
             && !req.json_mode
             && req.thinking.is_none()
             && self.prompt_lookup
-            && self.exec.max_verify_drafts() > 0;
-        let lookup_cap = LOOKUP_MAX_DRAFTS.min(self.exec.max_verify_drafts());
+            && self.verify_cap > 0;
+        let lookup_cap = LOOKUP_MAX_DRAFTS.min(self.verify_cap);
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
@@ -934,12 +961,13 @@ impl NativeEngine {
                             if lookup_now {
                                 lk_total_accepted += acc;
                                 if acc == 0 {
+                                    // A rejected proposal turned a fast decode step into a verify
+                                    // step: back off exponentially (4..32 steps) while they keep missing.
                                     lk_miss += 1;
-                                    if lk_miss >= 4 {
-                                        lk_cool = 8 << (lk_miss - 4).min(4);
-                                    }
+                                    lk_cool = 2u32 << lk_miss.min(4);
                                 } else {
                                     lk_miss = 0;
+                                    lk_cool = 0;
                                 }
                             }
                             if acc >= 1 && acc < nd {
@@ -1597,7 +1625,7 @@ impl ActiveSlot {
 const LOOKUP_MAX_DRAFTS: usize = 3;
 
 /// Prompt-lookup draft: finds the most recent earlier occurrence of the longest suffix n-gram
-/// (3, then 2 tokens) of `tokens` and returns up to `k` tokens that followed it.
+/// (3 tokens: shorter matches are common in ordinary text and cost more verify steps than they save) of `tokens` and returns up to `k` tokens that followed it.
 fn lookup_draft(tokens: &[u32], k: usize) -> Vec<u32> {
     const WINDOW: usize = 32 * 1024;
     let len = tokens.len();
@@ -1605,7 +1633,7 @@ fn lookup_draft(tokens: &[u32], k: usize) -> Vec<u32> {
         return Vec::new();
     }
     let lo = len.saturating_sub(WINDOW);
-    for n in [3usize, 2] {
+    for n in [3usize] {
         if len < n + 1 {
             continue;
         }
@@ -1678,6 +1706,12 @@ type SnapKey = (u64, u64);
 fn rec_budget_bytes() -> usize {
     let mb = std::env::var("OCAK_REC_SNAP_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536);
     mb * 1024 * 1024
+}
+
+/// Prompts shorter than this are not snapshotted: splitting the prefill to capture a state costs an
+/// extra pass over the weights (~0.2-0.4 s on a 27B), more than re-prefilling a short prompt saves.
+fn rec_min_tokens() -> usize {
+    std::env::var("OCAK_REC_SNAP_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024)
 }
 
 fn rec_every_tokens() -> usize {
@@ -1791,7 +1825,7 @@ impl NativeEngine {
     /// captured during prefill: periodic ones plus one a little before the end of the prompt, which
     /// is where the next turn of a chat diverges (the generation header differs).
     fn plan_snap_points(&self, tokens: &[u32], cache_n: usize) -> Vec<usize> {
-        if !self.rec_ok {
+        if !self.rec_ok || tokens.len() < self.rec_min {
             return Vec::new();
         }
         let prompt_len = tokens.len();
@@ -2075,6 +2109,7 @@ mod tests {
         let first = mk(base.clone() + "Count from one to ten:");
         let second = mk(base + "Count from one to ten: one two three. Now continue counting:");
         let mut a = NativeEngine::load(&model, opts.clone()).unwrap();
+        a.set_rec_snap_min(0);
         assert!(a.rec_ok, "recurrent snapshots should be enabled for a hybrid model");
         a.generate(&first, |_, _| true).unwrap();
         let reused = a.generate(&second, |_, _| true).unwrap();
@@ -2092,8 +2127,8 @@ mod tests {
         assert_eq!(lookup_draft(&[9, 1, 2, 3, 4, 5, 8, 1, 2, 3], 3), vec![4, 5, 8]);
         // most recent earlier occurrence wins
         assert_eq!(lookup_draft(&[1, 2, 3, 7, 7, 1, 2, 3, 6, 6, 1, 2, 3], 2), vec![6, 6]);
-        // falls back to a 2-gram
-        assert_eq!(lookup_draft(&[5, 6, 7, 8, 0, 6, 7], 2), vec![8, 0]);
+        // a 2-token match alone is not enough
+        assert!(lookup_draft(&[5, 6, 7, 8, 0, 6, 7], 2).is_empty());
         // never reads past the end; no match -> empty
         assert!(lookup_draft(&[1, 2, 3, 4, 5, 6], 3).is_empty());
         assert!(lookup_draft(&[1, 2, 3], 3).is_empty());

@@ -835,6 +835,7 @@ impl HipModule {
             (self.ctx.api.module_get_function)(&mut func, self.raw, cname.as_ptr())
         })?;
         Ok(HipFunction {
+            name: name.to_string(),
             _module: Arc::clone(self),
             ctx: Arc::clone(&self.ctx),
             raw: func,
@@ -853,6 +854,7 @@ impl Drop for HipModule {
 
 /// Resolved kernel handle that keeps its parent `HipModule` alive.
 pub struct HipFunction {
+    name: String,
     _module: Arc<HipModule>,
     ctx: Arc<HipContext>,
     raw: *mut c_void,
@@ -875,6 +877,11 @@ impl HipFunction {
         shared_bytes: u32,
         params: &mut [*mut c_void],
     ) -> Result<(), HipError> {
+        let prof = hip_profile_on();
+        if prof {
+            let _ = stream.synchronize();
+        }
+        let t0 = prof.then(std::time::Instant::now);
         let rc = unsafe {
             (self.ctx.api.module_launch_kernel)(
                 self.raw,
@@ -890,6 +897,48 @@ impl HipFunction {
                 ptr::null_mut(),
             )
         };
+        if prof {
+            let _ = stream.synchronize();
+            if let Some(t0) = t0 {
+                hip_profile_add(&self.name, t0.elapsed().as_secs_f64());
+            }
+        }
         self.ctx.api.check(rc)
     }
+}
+
+fn hip_profile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("OCAK_HIP_PROFILE").is_ok();
+        if on {
+            unsafe extern "C" {
+                fn atexit(cb: extern "C" fn()) -> i32;
+            }
+            extern "C" fn report() {
+                let m = hip_profile_map().lock().unwrap();
+                let mut v: Vec<_> = m.iter().collect();
+                v.sort_by(|a, b| b.1 .1.partial_cmp(&a.1 .1).unwrap());
+                let total: f64 = v.iter().map(|x| x.1 .1).sum();
+                eprintln!("[hip-profile] total {:.1} ms", total * 1e3);
+                for (n, (c, t)) in v.iter().take(14) {
+                    eprintln!("[hip-profile] {:>9.1} ms {:>7} calls {:>8.1} us/call  {}", t * 1e3, c, t * 1e6 / *c as f64, n);
+                }
+            }
+            unsafe { atexit(report) };
+        }
+        on
+    })
+}
+
+fn hip_profile_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, f64)>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u64, f64)>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn hip_profile_add(name: &str, secs: f64) {
+    let mut m = hip_profile_map().lock().unwrap();
+    let e = m.entry(name.to_string()).or_insert((0, 0.0));
+    e.0 += 1;
+    e.1 += secs;
 }

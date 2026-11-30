@@ -1962,6 +1962,17 @@ impl Executor for HipExec {
         self.cfg.is_hybrid
     }
 
+    fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        let mut d = want_drafts.min(self.max_verify_drafts());
+        while d >= 1 {
+            if self.ensure_rec_snaps(d).is_ok() && self.ensure_verify_bufs().is_ok() {
+                return d;
+            }
+            d -= 1;
+        }
+        0
+    }
+
     fn supports_recurrent_export(&self) -> bool {
         true
     }

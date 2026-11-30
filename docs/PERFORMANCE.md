@@ -223,6 +223,17 @@ per-thread staging indices (division by the runtime head size) out of the tile l
 366 us (hd 256: 1073 -> 990 us); the rest is load latency the next-tile prefetch does not hide at
 ~42 KB LDS per workgroup (low occupancy). Done: 16-key tiles for hd 128 (see What worked).
 
+### HIP prefill regression on Xing / Inkling, found and fixed (Nov 30 2026)
+
+Bisect (`ocak bench --backend hip`, Xing IQ3_XXS, 512 tokens): 201 tok/s at `d4c7a7c`, 158 from
+`aab922e` (shared prelude). `OCAK_HIP_PROFILE=1` (per-kernel wall time, synchronizing after every launch,
+report at exit) showed one kernel: the grouped MoE matmul `qmmg_iq3_xxs` 3.8 -> 6.8 ms per call. The
+kernel source was identical; the prelude's `sdot4_zero` is inline asm (`v_dot4_i32_i8 ..., 0`), opaque to
+the scheduler, which the old MoE module did not use. The MoE module now compiles with
+`-DOCAK_SDOT4_ZERO_BUILTIN`: Xing IQ3_XXS prefill 158 -> 224 tok/s (above the old 201), Inkling 100 -> 138,
+decode unchanged. The same switch on the dense / IQ matmuls did not help (minicpm5, Qwen3.5-4B, LFM2.5
+within noise), so they keep the asm form. `-ffast-math` on the MoE module was worth only 0.5%.
+
 ## Open ideas (not tried yet)
 
 - MTP prompt warmup still downloads all prompt hidden states (one ~10 MB read) before the

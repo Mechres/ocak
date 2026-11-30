@@ -1871,7 +1871,7 @@ pub struct HipMoeOps {
 impl HipMoeOps {
     pub fn compile(ctx: &Arc<HipContext>) -> Result<Self, HipError> {
         let src = crate::prelude::with_prelude(MOE_OPS_SRC, true);
-        let module = Arc::new(ctx.compile_module(&src, "ocak_hip_moe_ops.hip", &[])?);
+        let module = Arc::new(ctx.compile_module(&src, "ocak_hip_moe_ops.hip", &["-DOCAK_SDOT4_ZERO_BUILTIN"])?);
         Ok(Self {
             moe_topk_f32: module.function("moe_topk_f32")?,
             moe_group_u32: module.function("moe_group_u32")?,
