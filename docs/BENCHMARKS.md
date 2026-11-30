@@ -58,7 +58,9 @@ dense models.
 
 ## Compared with llama.cpp
 
-Same machine and session, llama.cpp's Vulkan backend with flash attention
+The current, reproducible comparison (both commit ids, method, more models, speculative decoding,
+longer prompts) is in [COMPARISON.md](COMPARISON.md). Below is an earlier run against llama.cpp
+`d1e573195` (September), same machine and session, Vulkan backend with flash attention
 (`llama-bench -ngl 99 -fa on`; prefill `-p 512`, decode `-n 64 -d 512`):
 
 | Model | Prefill: Ocak / llama.cpp | Decode: Ocak / llama.cpp |
