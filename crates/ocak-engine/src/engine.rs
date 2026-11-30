@@ -2115,6 +2115,8 @@ mod tests {
         let reused = a.generate(&second, |_, _| true).unwrap();
         assert!(reused.timings.cache_n >= 256, "expected a snapshot hit, got cache_n={}", reused.timings.cache_n);
         let mut b = NativeEngine::load(&model, opts).unwrap();
+        // Same prefill segmentation as the resumed run, so both end with identical small-batch kernels.
+        b.set_rec_snap_min(0);
         let full = b.generate(&second, |_, _| true).unwrap();
         assert_eq!(full.timings.cache_n, 0);
         assert_eq!(reused.text, full.text, "resumed generation differs from full prefill");

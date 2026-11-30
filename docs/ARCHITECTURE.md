@@ -76,7 +76,7 @@ prefills the rest. Unused pages are evicted least-recently-used. Models with rec
 (DeltaNet, short convolutions) also need the recurrent state at the resume point: during prefill the
 engine snapshots it (host memory, LRU, `OCAK_REC_SNAP_MB` budget) at page-aligned positions, every
 `OCAK_REC_SNAP_EVERY` tokens plus one just before the end of the prompt, and a later prompt resumes
-from the longest snapshot still covered by KV pages. Xing and Inkling do not export their state yet
+from the longest snapshot still covered by KV pages. A resumed run finishes the prompt in a smaller batch than a full prefill would, so floating-point rounding can differ slightly and a near-tie greedy token may differ between the two. Xing and Inkling do not export their state yet
 and still prefill fully.
 
 With `OCAK_KV_CACHE_FILE`, cached prefixes are written to disk when the model is unloaded
