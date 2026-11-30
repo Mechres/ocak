@@ -167,10 +167,17 @@ impl AppState {
         {
             let mut nat = self.native.lock().await;
             if nat.as_ref().map(|a| a.id.as_str()) == Some(id) {
-                if let Some(a) = nat.as_mut() {
-                    a.engine.clear_kv(); // persists the compressed prefix cache when configured
+                // Persisting the prefix cache (GPU reads, compression, disk) and tearing the device
+                // down take seconds: do it on a blocking thread so the async runtime keeps serving
+                // other requests. The lock stays held so no model loads while this one is still
+                // releasing VRAM.
+                if let Some(mut a) = nat.take() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        a.engine.clear_kv(); // persists the compressed prefix cache when configured
+                        drop(a); // Drop VkExec -> vkDestroyDevice -> releases RX 6700 XT clocks
+                    })
+                    .await;
                 }
-                *nat = None; // Drop VkExec -> vkDestroyDevice -> releases RX 6700 XT clocks
                 *self.active_meta.write().unwrap() = None;
                 *self.active_jinja.write().unwrap() = None;
             }
@@ -254,6 +261,17 @@ impl AppState {
     /// is explicitly requested (Qwen3.5 style), so the prompt must do it for `enable_thinking: true`.
     pub(crate) fn template_opens_think(&self, id: &str) -> bool {
         matches!(&*self.active_meta.read().unwrap(), Some((mid, _, _, true)) if mid == id)
+    }
+
+    /// The GPU device was lost (driver reset): drop the loaded engine so the next request reloads
+    /// the model on a fresh device instead of failing forever. Called from the batcher thread.
+    pub(crate) fn forget_native_after_device_loss(&self, guard: &mut Option<ActiveNative>, id: &str) {
+        tracing::error!(model = %id, "GPU device lost; unloading the model, it reloads on the next request");
+        *guard = None;
+        *self.active_meta.write().unwrap() = None;
+        *self.active_jinja.write().unwrap() = None;
+        self.active_max_ctx.store(0, Ordering::Relaxed);
+        self.governor.blocking_lock().set_state(id, 0, ModelResidencyState::ColdCatalog, Instant::now());
     }
 
     /// Renders `msgs` with the loaded model's chat template.

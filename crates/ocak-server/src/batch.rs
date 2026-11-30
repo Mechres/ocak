@@ -72,7 +72,7 @@ impl BatchCoordinator {
             done_tx: oneshot::Sender<Result<GenResult, String>>,
         }
 
-        loop {
+        'serve: loop {
             let first = {
                 let mut q = self.queue.lock().unwrap();
                 q.pop_front()
@@ -148,7 +148,12 @@ impl BatchCoordinator {
                     st.tokens_generated_total.fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
                     st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
                 }
+                let lost = res.as_ref().err().is_some_and(|e| e.is_device_lost());
                 let _ = first_job.done_tx.send(res.map_err(|e| e.to_string()));
+                if lost {
+                    st.forget_native_after_device_loss(&mut guard, &target_model);
+                    continue;
+                }
                 st.cache_engine_status(&active.id, &active.engine);
                 st.governor.blocking_lock().touch(&target_model, Instant::now());
                 continue;
@@ -163,6 +168,9 @@ impl BatchCoordinator {
                 }),
                 Err(e) => {
                     let _ = first_job.done_tx.send(Err(e.to_string()));
+                    if e.is_device_lost() {
+                        st.forget_native_after_device_loss(&mut guard, &target_model);
+                    }
                     continue;
                 }
             }
@@ -244,6 +252,10 @@ impl BatchCoordinator {
                         for (slot, (_tx, done_tx)) in slots_tmp.into_iter().zip(metas) {
                             let _ = active.engine.close_slot(slot);
                             let _ = done_tx.send(Err(msg.clone()));
+                        }
+                        if e.is_device_lost() {
+                            st.forget_native_after_device_loss(&mut guard, &target_model);
+                            continue 'serve;
                         }
                         break;
                     }

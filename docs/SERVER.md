@@ -170,3 +170,13 @@ systemctl --user enable --now ocakd.service
 
 The unit runs `~/.local/bin/ocakd` on port 8090 (plus `--compat-port 11434`) and uses
 `OCAK_MODELS_DIR` / the default models directory; edit its `ExecStart` line for other options.
+
+## Failure handling
+
+- **Lost GPU device.** If a request fails with a device-lost error (Vulkan `ERROR_DEVICE_LOST`, HIP
+  launch failure / illegal address) after a driver reset, the running requests get the error, the model
+  is unloaded and the next request reloads it on a fresh device, instead of every request failing until
+  `ocakd` restarts.
+- **Sleep / unload.** Persisting the disk prefix cache (`OCAK_KV_CACHE_FILE`) and releasing the device
+  run on a blocking thread, so other requests are served meanwhile; no model loads until the old one has
+  released its VRAM.

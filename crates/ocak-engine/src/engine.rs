@@ -205,7 +205,7 @@ impl NativeEngine {
         let cfg = ModelConfig::from_gguf(&g)?;
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
         let mut max_ctx = opts.max_ctx.min(cfg.n_ctx_train.max(2048));
-        let n_cpu_moe = if cfg.arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) { 8 } else { 12 };
+        let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, vram_total_free());
         let weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
         // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
         let generic = cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop";
@@ -1913,6 +1913,42 @@ fn vram_free_bytes() -> Option<u64> {
     (tel.vram_total_bytes > 0).then(|| tel.vram_total_bytes.saturating_sub(tel.vram_used_bytes))
 }
 
+/// MoE layers whose experts live in host memory (GTT) instead of VRAM, so the rest of the model plus
+/// the KV cache and prefill buffers fit. The fixed defaults (8 for Xing up to 11 GiB, otherwise 12) were
+/// tuned on a 12 GB card; when less VRAM is free (a desktop using more of it) the count grows until the
+/// device-resident weights fit the free VRAM minus a per-model reserve for KV and scratch, because
+/// overcommitting makes amdgpu evict buffers to GTT and every kernel thrash. It never goes below the
+/// tuned default. `OCAK_N_CPU_MOE=N` overrides.
+fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: Option<u64>) -> usize {
+    if let Some(n) = std::env::var("OCAK_N_CPU_MOE").ok().and_then(|v| v.parse::<usize>().ok()) {
+        return n;
+    }
+    let fixed = if arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) { 8 } else { 12 };
+    let (reserve, n_layers) = match arch {
+        "xing4_0" => (1536u64 << 20, (0..512).filter(|i| g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some()).count()),
+        "inkling2_loop" => (2560u64 << 20, g.arch_u64("block_count").unwrap_or(0) as usize),
+        _ => return fixed,
+    };
+    // Only HIP and Vulkan place experts on the device.
+    if n_layers == 0 || matches!(backend, BackendKind::CpuAvx2) {
+        return fixed;
+    }
+    let Some(free) = free_vram else { return fixed };
+    let budget = free.saturating_sub(reserve);
+    let derived = (0..=n_layers).find(|&n| g.file_len().saturating_sub(offloaded_expert_bytes(g, arch, n)) <= budget).unwrap_or(n_layers);
+    let n = derived.max(fixed).min(n_layers);
+    if n != fixed {
+        eprintln!("ocak: only {} MiB VRAM free: keeping the experts of {n} layers in host memory (default {fixed})", free >> 20);
+    }
+    n
+}
+
+/// Free VRAM (bytes) on the AMD GPU, if telemetry is available.
+fn vram_total_free() -> Option<u64> {
+    let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
+    (tel.vram_total_bytes > 0).then(|| tel.vram_total_bytes.saturating_sub(tel.vram_used_bytes))
+}
+
 /// Bytes per 16-token KV page across all KV layers.
 /// `q8` is the packed layout used by Vulkan VkExec (9 u32 words per 32 values).
 fn kv_page_bytes(cfg: &ModelConfig, q8: bool) -> u64 {
@@ -2356,6 +2392,24 @@ mod tests {
                 }
             }
             eprintln!("slots={n}: {:.1} tok/s aggregate", total as f64 / t.elapsed().as_secs_f64());
+        }
+    }
+
+    /// Prints the derived expert-offload count for the local MoE models (no GPU needed).
+    #[test]
+    #[ignore = "manual: needs MoE models in ~/models"]
+    fn n_cpu_moe_derivation_report() {
+        use super::{choose_n_cpu_moe, vram_total_free, BackendKind};
+        let home = std::env::var("HOME").unwrap_or_default();
+        for m in ["Xing4.0-29B-A4B-IQ3_XXS", "Xing4.0-29B-A4B-IQ3_M", "Inkling-2-Mini-UD-Q4_K_XL"] {
+            let p = format!("{home}/models/{m}.gguf");
+            let Ok(g) = ocak_gguf::GgufFile::open(&p) else { continue };
+            let cfg = crate::config::ModelConfig::from_gguf(&g).unwrap();
+            let free = vram_total_free();
+            eprintln!("{m}: free {:?} MiB -> {} (default {})", free.map(|f| f >> 20), choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, free), choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, None));
+            for gib in [8u64, 10] {
+                eprintln!("  with {gib} GiB free -> {}", choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, Some(gib << 30)));
+            }
         }
     }
 }

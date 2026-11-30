@@ -15,6 +15,24 @@ pub enum EngineError {
     SlotsBusy,
 }
 
+impl EngineError {
+    /// True when the GPU device (or the driver context) is gone: after a driver reset every further
+    /// call on the same device fails, so the engine must be dropped and reloaded.
+    pub fn is_device_lost(&self) -> bool {
+        const MARKERS: [&str; 8] = [
+            "ERROR_DEVICE_LOST",
+            "ERROR_INITIALIZATION_FAILED",
+            "unspecified launch failure",
+            "illegal memory access",
+            "hipErrorLaunchFailure",
+            "hipErrorIllegalAddress",
+            "hipErrorNoDevice",
+            "device lost",
+        ];
+        matches!(self, EngineError::Backend(m) if MARKERS.iter().any(|k| m.contains(k)))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Out {
     pub logits: bool,
@@ -236,4 +254,17 @@ pub trait Executor: Send {
     fn logits(&self) -> &[f32];
     /// Final-norm hidden state of the last forward (when requested).
     fn hidden(&self) -> &[f32];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EngineError;
+
+    #[test]
+    fn device_loss_is_recognised() {
+        assert!(EngineError::Backend("vulkan error: ERROR_DEVICE_LOST".into()).is_device_lost());
+        assert!(EngineError::Backend("hipError_t(719): unspecified launch failure".into()).is_device_lost());
+        assert!(!EngineError::Backend("vulkan error: ERROR_OUT_OF_DEVICE_MEMORY".into()).is_device_lost());
+        assert!(!EngineError::KvExhausted.is_device_lost());
+    }
 }

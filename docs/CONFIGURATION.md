@@ -73,6 +73,7 @@ passed to `llama-server`.
 | `OCAK_REC_SNAP_MB=N` | Host-memory budget for recurrent-state snapshots used for prefix reuse on hybrid models (default 1536, `0` disables). A 27B DeltaNet model needs ~150 MiB per snapshot. |
 | `OCAK_REC_SNAP_MIN=N` | Shortest prompt (tokens) that gets recurrent-state snapshots (default 1024). Capturing one splits the prefill, which costs an extra pass over the weights (~0.2-0.4 s on a 27B), more than a short prompt is worth. |
 | `OCAK_REC_SNAP_EVERY=N` | Tokens between periodic recurrent-state snapshots during prefill (default 2048, rounded to 16). |
+| `OCAK_N_CPU_MOE=N` | Xing / Inkling: number of MoE layers whose experts stay in host memory. Default 8 (Xing up to 11 GiB) or 12, raised automatically when less VRAM is free than the model needs (keeps the weights plus a KV / scratch reserve on the device). |
 | `OCAK_DISABLE_MTP=1` | Turn speculative decoding off. |
 | `OCAK_PROMPT_LOOKUP=0` | Turn off prompt-lookup speculative decoding, which models without an MTP drafter use by default: tokens that followed an earlier occurrence of the current 3-token n-gram are drafted and verified in one batched pass (lossless; backs off while drafts are rejected). |
 | `OCAK_MTP_DRAFTS=1..3` | Draft tokens per speculative step (default 2). |
