@@ -81,10 +81,12 @@ non-streaming only) returns several choices, run as concurrent requests with see
 `image`) get a 400 on native models instead of being dropped silently, except Qwen3-VL (below); bridged models
 still receive them.
 
-**Images (Qwen3-VL, native).** With `--native-vision` (`OCAK_NATIVE_VISION=1`), a Qwen3-VL decoder that has its
-vision `mmproj-*.gguf` in the same directory is served by the native engine, on the CPU for now (image input
-is implemented in the CPU executor only; without the flag such models stay on the llama-server bridge on the
-GPU). Images must be base64: OpenAI `image_url` / `input_image` with a `data:` URL, Anthropic `image` with a
+**Images (Qwen3-VL, native).** A Qwen3-VL decoder that has its vision `mmproj-*.gguf` in the same directory is
+served by the native engine with image input (on by default; `--native-vision false` / `OCAK_NATIVE_VISION=0`
+keeps such models on the llama-server bridge). The decoder runs on Vulkan (or the CPU with `--backend cpu`; with
+`--backend hip` vision models load on Vulkan, the HIP graph executor has no image path); the vision encoder runs
+on the CPU (about 1 s for 50 tokens, 5 s for 256) and its output is cached per image, so a conversation that keeps
+sending the same picture pays once. Images must be base64: OpenAI `image_url` / `input_image` with a `data:` URL, Anthropic `image` with a
 `base64` source; remote URLs are refused (400) rather than fetched. PNG and JPEG, up to 8 images per request.
 Each image is scaled (aspect ratio kept, sides multiples of 32) to at most `--vision-max-tokens` decoder tokens
 (default 256), so latency is bounded; streaming, `n`, sampling and stop sequences work as for text. Image

@@ -112,6 +112,11 @@ pub struct VkExec {
     embd: WeightBuf,
     out_norm: Buffer,
     rope_factors: Buffer,
+    /// Qwen3-VL: DeepStack features of the image patch being processed (one `n_embd` vector per tapped layer).
+    ds_buf: Buffer,
+    /// KV slot -> RoPE position offset (see `Executor::set_rope_delta`).
+    rope_delta: i64,
+    pending_image: Option<([i32; 3], Vec<f32>)>,
     head_gate_buf: Buffer,
     output: Option<WeightBuf>,
     kv: Buffer,
@@ -503,6 +508,9 @@ impl VkExec {
             embd,
             out_norm,
             rope_factors,
+            ds_buf: mk(cfg.n_deepstack.max(1) * cfg.n_embd)?,
+            rope_delta: 0,
+            pending_image: None,
             head_gate_buf,
             output,
             cfg,
@@ -1027,7 +1035,7 @@ impl Executor for VkExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if slots.is_empty() || slots.len() > self.prefill_max {
+        if slots.is_empty() || slots.len() > self.prefill_max || self.rope_delta != 0 {
             return Ok(None);
         }
         if self.cfg.is_hybrid {
@@ -1414,6 +1422,30 @@ impl Executor for VkExec {
         self.forward_inner(None, Some(embd), pos, page_table, out, false).map(|_| ())
     }
 
+    fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
+        self.rope_delta = delta;
+        Ok(())
+    }
+
+    fn forward_image_embd(
+        &mut self,
+        embd: &[f32],
+        deepstack: &[&[f32]],
+        pos: usize,
+        rope: [i32; 3],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        if self.cfg.rope_sections.is_none()
+            || deepstack.len() > self.cfg.n_deepstack
+            || deepstack.iter().any(|d| d.len() != self.cfg.n_embd)
+        {
+            return Err(EngineError::Unsupported("image embedding does not fit this model".into()));
+        }
+        self.pending_image = Some((rope, deepstack.concat()));
+        self.forward_inner(None, Some(embd), pos, page_table, out, false).map(|_| ())
+    }
+
     fn export_kv_page(&self, layer: usize, page: u32, kv_dim: usize, out: &mut [f32]) -> Result<(), EngineError> {
         let row_words = ocak_vk::q8_kv_row_words(kv_dim / self.cfg.head_dim, self.cfg.head_dim);
         let words_per_page = 2 * 16 * row_words;
@@ -1555,6 +1587,16 @@ impl VkExec {
                 .upload(&self.x, 0, bytemuck::cast_slice(e))
                 .map_err(|er| EngineError::Backend(er.to_string()))?;
         }
+        let image = self.pending_image.take();
+        if let Some((_, ds)) = &image {
+            if !ds.is_empty() {
+                self.ctx
+                    .upload(&self.ds_buf, 0, bytemuck::cast_slice(ds))
+                    .map_err(|er| EngineError::Backend(er.to_string()))?;
+            }
+        }
+        let n_ds = image.as_ref().map_or(0, |(_, ds)| ds.len() / self.cfg.n_embd.max(1));
+        let rope_pos = (pos as i64 + self.rope_delta) as u32;
 
         let c = &self.cfg;
         let ne = c.n_embd as u32;
@@ -1629,21 +1671,37 @@ impl VkExec {
                         }
                         rec.barrier();
                     }
-                    rec.rope_ext(
-                        &self.q,
-                        0,
-                        &self.k,
-                        0,
-                        &self.rope_factors,
-                        *use_rope_factors,
-                        c.n_head as u32,
-                        *n_head_kv,
-                        c.head_dim as u32,
-                        c.n_rot as u32,
-                        pos as u32,
-                        *rope_base,
-                        c.rope_mode,
-                    );
+                    if let (Some((rp, _)), Some(sec)) = (&image, c.rope_sections) {
+                        rec.rope_imrope(
+                            &self.q,
+                            0,
+                            &self.k,
+                            0,
+                            c.n_head as u32,
+                            *n_head_kv,
+                            c.head_dim as u32,
+                            c.n_rot as u32,
+                            [rp[0], rp[1], rp[2], 0],
+                            [sec[0] as u32, sec[1] as u32, sec[2] as u32, sec[3] as u32],
+                            *rope_base,
+                        );
+                    } else {
+                        rec.rope_ext(
+                            &self.q,
+                            0,
+                            &self.k,
+                            0,
+                            &self.rope_factors,
+                            *use_rope_factors,
+                            c.n_head as u32,
+                            *n_head_kv,
+                            c.head_dim as u32,
+                            c.n_rot as u32,
+                            rope_pos,
+                            *rope_base,
+                            c.rope_mode,
+                        );
+                    }
                     rec.barrier();
                     let kv_off = *kv_layer_idx as u64 * self.layer_stride;
                     rec.kv_write(
@@ -1771,6 +1829,11 @@ impl VkExec {
             rec.barrier();
             if let Some(pfn) = &l.post_ffw_norm {
                 rec.rms_norm(&self.o, 0, pfn, 0, &self.o, 0, ne, c.eps);
+                rec.barrier();
+            }
+            if li < n_ds {
+                // DeepStack: x += o + ds[li]; folding ds into o keeps the fused add + norm below exact.
+                rec.add(&self.o, 0, &self.ds_buf, (li * c.n_embd) as u64, ne);
                 rec.barrier();
             }
             if li + 1 < self.layers.len() {
@@ -2064,7 +2127,7 @@ impl VkExec {
                         *n_head_kv,
                         c.head_dim as u32,
                         c.n_rot as u32,
-                        pos0 as u32,
+                        (pos0 as i64 + self.rope_delta) as u32,
                         *rope_base,
                         c.rope_mode,
                         batch,

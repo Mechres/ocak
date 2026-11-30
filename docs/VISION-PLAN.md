@@ -1,8 +1,7 @@
 # Vision (Qwen3-VL) plan
 
-Status: encoder and CPU decoder path verified against llama.cpp (see Progress); server, GPU executors, image
-decoding/resizing and batching are still open. Image parts are still rejected with 400 (`routes/openai.rs`,
-`routes/anthropic.rs`).
+Status: done end to end for Qwen3-VL on Vulkan and the CPU (see Progress); open: HIP executor, GPU vision
+encoder, prefix cache / batching for image requests.
 
 ## What already exists (reuse)
 
@@ -92,6 +91,12 @@ decoding/resizing and batching are still open. Image parts are still rejected wi
   and splices the real markers into the rendered prompt outside the fence; forged placeholders or literal
   `<|image_pad|>` in text make the marker count differ from the image count and get a 400.
   Not done: prefix-cache reuse for image requests, batching, remote image URLs.
+- **Vulkan executor done**: new `rope_imrope.comp` (single-token interleaved M-RoPE), `Recorder::rope_imrope`,
+  DeepStack added to the layer output in `forward_inner` (`o += ds[li]` before the fused add + norm), RoPE
+  position = KV slot + `rope_delta` in the single-token and batched paths (slot batching is skipped while a
+  delta is active). Greedy output on the 300x200 test image is identical to the CPU path and llama.cpp; the
+  decode of the image request dropped from 12.7 s (CPU) to 0.3 s. The server loads vision models on Vulkan
+  (HIP falls back to Vulkan), keeps `--native-vision` on by default and caches encoder outputs per image.
 - **Encoder speed**: a batched matmul (each weight row dequantised once and used for all tokens, AVX2 dot)
   took 448x448 (196 tokens) from 36 s to 3.5 s on the CPU with unchanged checksums. The decoder prefill of the
   image tokens (one token at a time through `forward_image_embd`) is now the larger CPU cost.

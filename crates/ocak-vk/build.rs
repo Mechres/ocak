@@ -41,6 +41,7 @@ fn main() {
         "mul_sigmoid",
         "mul_head_sigmoid",
         "rope_ext",
+        "rope_imrope",
         "qmv_iq2_xxs",
         "qmv_iq2_xs",
         "qmv_iq2_s",

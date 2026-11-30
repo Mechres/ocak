@@ -1,5 +1,6 @@
 //! `vision_chat <decoder.gguf> <mmproj.gguf> <image.ppm> "<question>" [max_tokens]`
-//! Answers a question about a binary PPM (P6) image with the CPU Qwen3-VL path (greedy). The image
+//! Answers a question about a binary PPM (P6) image with the Qwen3-VL path (greedy; CPU, or
+//! `OCAK_BACKEND=vk|hip` for the GPU executors). The image
 //! may have any size (resized like llama.cpp). Compare with
 //! `llama-mtmd-cli -m <decoder> --mmproj <mmproj> --image <image.ppm> -p "<question>" --temp 0`.
 use ocak_engine::vision::Qwen3VlEncoder;
@@ -35,7 +36,11 @@ fn main() {
     let mut eng = NativeEngine::load(
         &a[1],
         EngineOptions {
-            backend: BackendKind::CpuAvx2,
+            backend: match std::env::var("OCAK_BACKEND").as_deref() {
+                Ok("vk") => BackendKind::Vulkan,
+                Ok("hip") => BackendKind::Hip,
+                _ => BackendKind::CpuAvx2,
+            },
             max_ctx: 4096,
             kv_pages: 512,
         },

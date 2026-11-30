@@ -36,6 +36,8 @@ pub struct AppState {
     pub(crate) asr: Mutex<Option<(String, ocak_engine::asr::Qwen3AsrEngine)>>,
     /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
     pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::Qwen3VlEncoder>)>>,
+    /// Recent encoder outputs by image content, so a multi-turn chat does not re-encode the same picture.
+    pub(crate) vision_cache: std::sync::Mutex<Vec<(String, Arc<ocak_engine::vision::VisionEmbeds>)>>,
     /// Loaded native model: (id, template family, multi-slot, template opens `<think>` only on
     /// an explicit `enable_thinking: true`).
     pub(crate) active_meta: std::sync::RwLock<Option<(String, ocak_tok::TemplateFamily, bool, bool)>>,
@@ -58,6 +60,16 @@ pub struct AppState {
 fn resolve_for(tok: &ocak_tok::Tokenizer) -> (ocak_tok::TemplateFamily, Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>) {
     let text = |id: Option<u32>| id.and_then(|i| tok.token_text(i)).unwrap_or("").to_string();
     resolve_template(tok.chat_template(), &text(tok.bos()), &text(tok.eos()), tok.add_bos())
+}
+
+/// Cache key of one image for one model and size limit.
+fn image_key(model: &str, max_tokens: usize, bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(model.as_bytes());
+    h.update(max_tokens.to_le_bytes());
+    h.update(bytes);
+    format!("{:x}", h.finalize())
 }
 
 pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
@@ -140,21 +152,41 @@ impl AppState {
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let max_tokens = self.cfg.vision_max_tokens;
-        tokio::task::spawn_blocking(move || {
-            sources
-                .iter()
-                .map(|bytes| {
-                    let (rgb, w, h) = crate::vision::decode_rgb(bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                    let (chw, ph, pw) =
-                        ocak_engine::vision::preprocess(&rgb, w, h, max_tokens).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                    enc.encode(&chw, ph, pw)
-                        .map(Arc::new)
-                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-                })
+        let keys: Vec<String> = sources.iter().map(|b| image_key(&entry.id, max_tokens, b)).collect();
+        let mut found: Vec<Option<Arc<ocak_engine::vision::VisionEmbeds>>> = {
+            let c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
+            keys.iter()
+                .map(|k| c.iter().find(|(ck, _)| ck == k).map(|(_, v)| Arc::clone(v)))
                 .collect()
-        })
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        };
+        let todo: Vec<(usize, Vec<u8>)> = sources.into_iter().enumerate().filter(|(i, _)| found[*i].is_none()).collect();
+        if !todo.is_empty() {
+            let encoded: Vec<(usize, Arc<ocak_engine::vision::VisionEmbeds>)> = tokio::task::spawn_blocking(move || {
+                todo.iter()
+                    .map(|(i, bytes)| {
+                        let (rgb, w, h) = crate::vision::decode_rgb(bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                        let (chw, ph, pw) = ocak_engine::vision::preprocess(&rgb, w, h, max_tokens)
+                            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                        enc.encode(&chw, ph, pw)
+                            .map(|e| (*i, Arc::new(e)))
+                            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+                    })
+                    .collect::<Result<Vec<_>, (StatusCode, String)>>()
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+            let mut c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, emb) in encoded {
+                found[i] = Some(Arc::clone(&emb));
+                c.retain(|(k, _)| *k != keys[i]);
+                c.push((keys[i].clone(), emb));
+            }
+            // A few recent pictures are enough for a conversation; embeddings of big images are tens of MB.
+            while c.len() > 4 {
+                c.remove(0);
+            }
+        }
+        Ok(found.into_iter().flatten().collect())
     }
 
     /// Stops all llama-server bridge processes (called on shutdown: `AppState` itself is kept
@@ -198,6 +230,7 @@ impl AppState {
             native: Mutex::new(None),
             asr: Mutex::new(None),
             vision: Mutex::new(None),
+            vision_cache: std::sync::Mutex::new(Vec::new()),
             active_meta: std::sync::RwLock::new(None),
             active_jinja: std::sync::RwLock::new(None),
             active_max_ctx: AtomicU64::new(0),
@@ -434,9 +467,9 @@ impl AppState {
         // NativeEngine::load clamps this, and max_ctx itself, to the VRAM actually free.
         let kv_pages = self.cfg.kv_pages.unwrap_or((self.cfg.max_ctx / 16 * 2).max(1024));
         let opts = EngineOptions {
-            backend: if self.vision_mmproj(entry).is_some() {
-                // Image input is implemented on the CPU executor only so far.
-                BackendKind::CpuAvx2
+            backend: if self.vision_mmproj(entry).is_some() && self.cfg.backend == BackendKind::Hip {
+                // Image input is implemented in the Vulkan and CPU executors, not in the HIP graph executor.
+                BackendKind::Vulkan
             } else {
                 self.cfg.backend
             },

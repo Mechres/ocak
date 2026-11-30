@@ -32,8 +32,8 @@ struct Args {
     backend: String,
     #[arg(long, env = "OCAK_API_KEY")]
     api_key: Option<String>,
-    /// Serve Qwen3-VL models (decoder + vision mmproj) with the native engine on the CPU instead of the llama-server bridge
-    #[arg(long, env = "OCAK_NATIVE_VISION")]
+    /// Serve Qwen3-VL models (decoder + vision mmproj) with the native engine and image input; `false` keeps them on the llama-server bridge
+    #[arg(long, env = "OCAK_NATIVE_VISION", default_value_t = true, action = clap::ArgAction::Set)]
     native_vision: bool,
     /// Most decoder tokens one image may take (larger images are scaled down)
     #[arg(long, env = "OCAK_VISION_MAX_TOKENS", default_value_t = 256)]

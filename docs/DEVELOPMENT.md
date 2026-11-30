@@ -129,8 +129,8 @@ Decided against, or not possible here, with the reason:
 - **Vulkan / HIP executor duplication**: both backends implement the same layer loop against different
   kernel APIs; a shared layer-graph description would remove it but touches every hot path and both
   benchmarks' tuning. Not done.
-- **Vision (Qwen3-VL) on GPU**: image input works on the CPU executor only (`--native-vision`); the Vulkan
-  and HIP executors lack M-RoPE / DeepStack and the vision encoder is CPU-only, so VL models stay on the
-  llama-server bridge by default. See docs/VISION-PLAN.md.
+- **Vision (Qwen3-VL)**: the HIP graph executor has no image path (vision models load on Vulkan when
+  `--backend hip`), the vision encoder runs on the CPU (256 tokens ~5 s, cost grows quadratically), and image
+  requests skip the prefix cache and slot batching. See docs/VISION-PLAN.md.
 - **Intel and NVIDIA GPUs**: never run (no hardware here). The Vulkan path pins subgroup sizes, which is
   the part most likely to need work there; HIP is AMD-only.

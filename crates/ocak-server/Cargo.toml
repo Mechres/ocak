@@ -14,6 +14,7 @@ ocak-gguf.workspace = true
 ocak-sysfs.workspace = true
 ocak-tok = { path = "../ocak-tok" }
 serde.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true

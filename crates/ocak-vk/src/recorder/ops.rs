@@ -755,6 +755,47 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
+    /// Interleaved multi-section RoPE of one token with (t, h, w, e) position ids (Qwen3-VL image patches).
+    pub fn rope_imrope(
+        &mut self,
+        q: &Buffer,
+        q_off: u64,
+        k: &Buffer,
+        k_off: u64,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        n_rot: u32,
+        pos: [i32; 4],
+        sections: [u32; 4],
+        freq_base: f32,
+    ) {
+        let pc = [
+            off_u32(q_off),
+            off_u32(k_off),
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            n_rot,
+            freq_base.to_bits(),
+            pos[0] as u32,
+            pos[1] as u32,
+            pos[2] as u32,
+            pos[3] as u32,
+            sections[0],
+            sections[1],
+            sections[2],
+            sections.iter().sum::<u32>().max(1),
+        ];
+        self.dispatch_raw(
+            &self.ctx.pipelines.rope_imrope,
+            &[q.buf, k.buf],
+            bytemuck::cast_slice(&pc),
+            n_heads + n_kv_heads,
+            1,
+            1,
+        );
+    }
     /// RoPE for tokens pos..pos+batch; q rows are n_heads*head_dim, k rows n_kv_heads*head_dim.
     pub fn rope_ext_batch(
         &mut self,

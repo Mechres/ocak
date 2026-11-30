@@ -1,0 +1,60 @@
+#version 460
+// Interleaved multi-section RoPE (Qwen3-VL) for one token, split-halves pairing. Pair i takes its
+// angle from the h id when i % 3 == 1 (below 3 * sec1), from w when i % 3 == 2 (below 3 * sec2), from t
+// when i % 3 == 0 (below 3 * sec0) and from e otherwise; i is taken modulo the section total.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Q { float q[]; };
+layout(set = 0, binding = 1) buffer K { float k[]; };
+layout(push_constant) uniform PC {
+    uint q_off;
+    uint k_off;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint n_rot;
+    float freq_base;
+    int pos_t;
+    int pos_h;
+    int pos_w;
+    int pos_e;
+    uint sec0;
+    uint sec1;
+    uint sec2;
+    uint sect_dims;
+} pc;
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint half_rot = pc.n_rot / 2u;
+    for (uint i = gl_LocalInvocationID.x; i < half_rot; i += 64u) {
+        uint sector = i % pc.sect_dims;
+        int p = pc.pos_e;
+        if (sector % 3u == 1u && sector < 3u * pc.sec1) {
+            p = pc.pos_h;
+        } else if (sector % 3u == 2u && sector < 3u * pc.sec2) {
+            p = pc.pos_w;
+        } else if (sector % 3u == 0u && sector < 3u * pc.sec0) {
+            p = pc.pos_t;
+        }
+        float theta = float(p) * pow(pc.freq_base, -2.0 * float(i) / float(pc.n_rot));
+        float c = cos(theta);
+        float s = sin(theta);
+        uint a = i;
+        uint b = i + half_rot;
+        if (wg < pc.n_heads) {
+            uint base = pc.q_off + wg * pc.head_dim;
+            float x0 = q[base + a];
+            float x1 = q[base + b];
+            q[base + a] = x0 * c - x1 * s;
+            q[base + b] = x0 * s + x1 * c;
+        } else {
+            uint h = wg - pc.n_heads;
+            if (h < pc.n_kv_heads) {
+                uint base = pc.k_off + h * pc.head_dim;
+                float x0 = k[base + a];
+                float x1 = k[base + b];
+                k[base + a] = x0 * c - x1 * s;
+                k[base + b] = x0 * s + x1 * c;
+            }
+        }
+    }
+}
