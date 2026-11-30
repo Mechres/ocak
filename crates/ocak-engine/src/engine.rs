@@ -1394,6 +1394,39 @@ impl NativeEngine {
         })
     }
 
+    /// Greedy decode of `prefix_tokens`, one image (vision-encoder output), `suffix_tokens` (Qwen3-VL).
+    /// Image patches take consecutive KV slots; their RoPE ids are (t, h, w) = (p, p + row, p + col) for
+    /// start position `p`, and the text after the image continues at `p + max(rows, cols)`.
+    pub fn generate_image_greedy(
+        &mut self,
+        prefix_tokens: &[u32],
+        image: &crate::vision::VisionEmbeds,
+        suffix_tokens: &[u32],
+        max_tokens: usize,
+    ) -> Result<String, EngineError> {
+        self.exec.reset_recurrent()?;
+        let n_img = image.main.len();
+        let total_in = prefix_tokens.len() + n_img + suffix_tokens.len();
+        if total_in >= self.max_ctx {
+            return Err(EngineError::Context(format!(
+                "multimodal prompt {total_in} >= max_ctx {}",
+                self.max_ctx
+            )));
+        }
+        if image.deepstack.len() != self.cfg.n_deepstack {
+            return Err(EngineError::Unsupported(format!(
+                "vision encoder gives {} DeepStack taps, decoder expects {}",
+                image.deepstack.len(),
+                self.cfg.n_deepstack
+            )));
+        }
+        let mut pages = Vec::new();
+        let res = self.multimodal_greedy_inner(&mut pages, prefix_tokens, &[], Some(image), suffix_tokens, max_tokens);
+        let _ = self.exec.set_rope_delta(0);
+        self.pager.release(&pages);
+        res
+    }
+
     /// Runs multimodal greedy decode: `prefix_tokens` -> `embds` (audio/vision) -> `suffix_tokens` -> greedy decode.
     pub fn generate_multimodal_greedy(
         &mut self,
@@ -1411,7 +1444,7 @@ impl NativeEngine {
             )));
         }
         let mut pages = Vec::new();
-        let res = self.multimodal_greedy_inner(&mut pages, prefix_tokens, embds, suffix_tokens, max_tokens);
+        let res = self.multimodal_greedy_inner(&mut pages, prefix_tokens, embds, None, suffix_tokens, max_tokens);
         self.pager.release(&pages);
         res
     }
@@ -1421,6 +1454,7 @@ impl NativeEngine {
         pages: &mut Vec<u32>,
         prefix_tokens: &[u32],
         embds: &[Vec<f32>],
+        image: Option<&crate::vision::VisionEmbeds>,
         suffix_tokens: &[u32],
         max_tokens: usize,
     ) -> Result<String, EngineError> {
@@ -1457,6 +1491,29 @@ impl NativeEngine {
                 },
             )?;
             pos += 1;
+        }
+        if let Some(img) = image {
+            let start = pos as i32;
+            let cols = img.grid.1;
+            for (i, emb) in img.main.iter().enumerate() {
+                ensure_page(&mut self.pager, pages, pos)?;
+                let ds: Vec<&[f32]> = img.deepstack.iter().map(|t| t[i].as_slice()).collect();
+                let rope = [start, start + (i / cols) as i32, start + (i % cols) as i32];
+                self.exec.forward_image_embd(
+                    emb,
+                    &ds,
+                    pos,
+                    rope,
+                    pages,
+                    Out {
+                        logits: false,
+                        hidden: false,
+                    },
+                )?;
+                pos += 1;
+            }
+            let span = img.grid.0.max(img.grid.1) as i64;
+            self.exec.set_rope_delta(span - img.main.len() as i64)?;
         }
         for (i, &tok) in suffix_tokens.iter().enumerate() {
             ensure_page(&mut self.pager, pages, pos)?;

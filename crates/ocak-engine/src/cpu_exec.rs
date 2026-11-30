@@ -75,6 +75,9 @@ pub struct CpuExec {
     hidden: Vec<f32>,
     /// Set by `forward_embd` so the next `forward` starts from a supplied embedding.
     pending_embd: Option<Vec<f32>>,
+    /// Set by `forward_image_embd`: (t, h, w) rope ids and the DeepStack features for the next forward.
+    pending_image: Option<([i32; 3], Vec<Vec<f32>>)>,
+    rope_delta: i64,
 }
 
 fn t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
@@ -187,6 +190,8 @@ impl CpuExec {
             logits: vec![0.0; cfg.n_vocab],
             hidden: vec![0.0; cfg.n_embd],
             pending_embd: None,
+            pending_image: None,
+            rope_delta: 0,
             layers,
             embd,
             output,
@@ -207,6 +212,8 @@ impl Executor for CpuExec {
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
         self.pending_embd = None;
+        self.pending_image = None;
+        self.rope_delta = 0;
         for l in &mut self.layers {
             match &mut l.mixer {
                 CpuMixer::ShortConv { state, .. } => state.fill(0.0),
@@ -274,6 +281,12 @@ impl Executor for CpuExec {
 
     fn forward(&mut self, token: u32, pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         let c = &self.cfg;
+        let image = self.pending_image.take();
+        let rope_pos = (pos as i64 + self.rope_delta) as i32;
+        let rope4 = match &image {
+            Some((r, _)) => [r[0], r[1], r[2], 0],
+            None => [rope_pos; 4],
+        };
         let mut x = vec![0f32; c.n_embd];
         if let Some(e) = self.pending_embd.take() {
             let n = e.len().min(c.n_embd);
@@ -348,8 +361,13 @@ impl Executor for CpuExec {
                         ops::rms_norm_heads(&mut k, kn, n_kv, hd, c.eps);
                     }
                     let rf = if *use_rope_factors { self.rope_factors.as_deref() } else { None };
-                    ops::rope_ext(&mut q, rf, n_h, hd, c.n_rot, pos, *rope_base, c.rope_mode);
-                    ops::rope_ext(&mut k, rf, n_kv, hd, c.n_rot, pos, *rope_base, c.rope_mode);
+                    if let Some(sec) = c.rope_sections {
+                        ops::rope_imrope(&mut q, n_h, hd, c.n_rot, rope4, sec, *rope_base);
+                        ops::rope_imrope(&mut k, n_kv, hd, c.n_rot, rope4, sec, *rope_base);
+                    } else {
+                        ops::rope_ext(&mut q, rf, n_h, hd, c.n_rot, rope_pos as usize, *rope_base, c.rope_mode);
+                        ops::rope_ext(&mut k, rf, n_kv, hd, c.n_rot, rope_pos as usize, *rope_base, c.rope_mode);
+                    }
                     let off = *kv_layer_idx * self.layer_stride;
                     ops::kv_write(&k, &v, &mut self.kv, off, page_table, pos, kv_dim);
                     let mut attn = vec![0f32; n_h * hd];
@@ -461,6 +479,9 @@ impl Executor for CpuExec {
                 ops::rms_norm(&tmp, pfn, &mut o, c.eps);
             }
             ops::add(&mut x, &o);
+            if let Some(ds) = image.as_ref().and_then(|(_, d)| d.get(li)) {
+                ops::add(&mut x, ds);
+            }
         }
         if out.logits || out.hidden {
             ops::rms_norm(&x, &self.out_norm, &mut self.hidden, c.eps);
@@ -473,6 +494,28 @@ impl Executor for CpuExec {
             self.logits = lg;
         }
         Ok(())
+    }
+
+    fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
+        self.rope_delta = delta;
+        Ok(())
+    }
+
+    fn forward_image_embd(
+        &mut self,
+        embd: &[f32],
+        deepstack: &[&[f32]],
+        pos: usize,
+        rope: [i32; 3],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        if self.cfg.rope_sections.is_none() {
+            return Err(EngineError::Unsupported("model has no M-RoPE sections".into()));
+        }
+        self.pending_embd = Some(embd.to_vec());
+        self.pending_image = Some((rope, deepstack.iter().map(|d| d.to_vec()).collect()));
+        self.forward(0, pos, page_table, out)
     }
 
     fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {

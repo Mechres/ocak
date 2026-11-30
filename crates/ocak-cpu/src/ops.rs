@@ -112,6 +112,40 @@ pub fn rope_ext(
     }
 }
 
+/// Interleaved multi-section RoPE (Qwen3-VL "IMROPE"), split-halves pairing (i, i + n_rot/2).
+/// `pos` holds the (t, h, w, e) position ids; rotation pair `i` takes its angle from h when `i % 3 == 1`
+/// (below `3 * sections[1]`), from w when `i % 3 == 2` (below `3 * sections[2]`), from t when `i % 3 == 0`
+/// (below `3 * sections[0]`) and from e otherwise. With all four equal this is plain NEOX RoPE.
+pub fn rope_imrope(v: &mut [f32], n_heads: usize, head_dim: usize, n_rot: usize, pos: [i32; 4], sections: [usize; 4], freq_base: f32) {
+    let sect_dims: usize = sections.iter().sum();
+    let half = n_rot / 2;
+    let cs: Vec<(f32, f32)> = (0..half)
+        .map(|i| {
+            let sector = i % sect_dims.max(1);
+            let p = if sector % 3 == 1 && sector < 3 * sections[1] {
+                pos[1]
+            } else if sector % 3 == 2 && sector < 3 * sections[2] {
+                pos[2]
+            } else if sector % 3 == 0 && sector < 3 * sections[0] {
+                pos[0]
+            } else {
+                pos[3]
+            };
+            let theta = p as f32 * freq_base.powf(-2.0 * i as f32 / n_rot as f32);
+            let (s, c) = theta.sin_cos();
+            (c, s)
+        })
+        .collect();
+    for h in 0..n_heads {
+        let hv = &mut v[h * head_dim..(h + 1) * head_dim];
+        for (i, &(c, s)) in cs.iter().enumerate() {
+            let (x0, x1) = (hv[i], hv[i + half]);
+            hv[i] = x0 * c - x1 * s;
+            hv[i + half] = x0 * s + x1 * c;
+        }
+    }
+}
+
 #[inline]
 pub fn kv_index(page: usize, kv: usize, slot: usize, kv_dim: usize) -> usize {
     ((page * 2 + kv) * PAGE + slot) * kv_dim
@@ -342,6 +376,23 @@ pub fn mul_sigmoid_inplace(x: &mut [f32], gate: &[f32]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imrope_with_equal_positions_is_plain_neox_rope() {
+        let (heads, hd) = (2usize, 128usize);
+        let v: Vec<f32> = (0..heads * hd).map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0).collect();
+        let (mut a, mut b) = (v.clone(), v.clone());
+        rope_ext(&mut a, None, heads, hd, hd, 1234, 5e6, 1);
+        rope_imrope(&mut b, heads, hd, hd, [1234; 4], [24, 20, 20, 0], 5e6);
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-6);
+        }
+        // An image token (e = 0) leaves the last interleaved pairs unrotated, and h/w differ from t.
+        let mut c = v.clone();
+        rope_imrope(&mut c, heads, hd, hd, [10, 13, 17, 0], [24, 20, 20, 0], 5e6);
+        assert!(c.iter().zip(&v).any(|(x, y)| (x - y).abs() > 1e-3));
+        assert_eq!(c[61], v[61]); // pair 61 uses e = 0
+    }
+
     use super::*;
     #[test]
     fn rms_norm_unit() {

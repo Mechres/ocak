@@ -134,6 +134,10 @@ pub struct ModelConfig {
     pub is_hybrid: bool,
     pub has_post_norms: bool,
     pub hadamard: Option<PrismHadamardConfig>,
+    /// Qwen3-VL: number of decoder layers whose output receives a DeepStack image feature (0 otherwise).
+    pub n_deepstack: usize,
+    /// Qwen3-VL interleaved M-RoPE section sizes (`rope.dimension_sections`); `None` for plain RoPE models.
+    pub rope_sections: Option<[usize; 4]>,
 }
 
 impl ModelConfig {
@@ -157,9 +161,6 @@ impl ModelConfig {
             return Err(EngineError::Unsupported(format!(
                 "architecture '{arch}' (native engine supports llama, qwen2, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
             )));
-        }
-        if arch == "qwen3vl" && g.arch_u64("n_deepstack_layers").unwrap_or(0) > 0 {
-            return Err(EngineError::Unsupported("qwen3vl with deepstack layers".into()));
         }
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
         let block_count = req("block_count")? as usize;
@@ -303,6 +304,11 @@ impl ModelConfig {
             is_hybrid,
             has_post_norms,
             hadamard,
+            n_deepstack: g.arch_u64("n_deepstack_layers").unwrap_or(0) as usize,
+            rope_sections: g
+                .ints(&format!("{arch}.rope.dimension_sections"))
+                .filter(|v| arch == "qwen3vl" && v.len() == 4 && v.iter().all(|&x| x >= 0))
+                .map(|v| [v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize]),
             arch,
         };
 

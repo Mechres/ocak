@@ -270,6 +270,32 @@ pub trait Executor: Send {
     fn forward_embd(&mut self, _embd: &[f32], _pos: usize, _page_table: &[u32], _out: Out) -> Result<(), EngineError> {
         Err(EngineError::Unsupported("forward_embd not implemented for this executor".into()))
     }
+    /// Offset between KV slot and RoPE position for every following `forward` (M-RoPE models after an image:
+    /// the text continues at `start + max(grid_h, grid_w)` while the image used `n_patches` KV slots).
+    fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
+        if delta == 0 {
+            Ok(())
+        } else {
+            Err(EngineError::Unsupported(
+                "rope position offset not implemented for this executor".into(),
+            ))
+        }
+    }
+    /// One image-patch embedding at KV slot `pos`: `rope` is its (t, h, w) position id (the fourth id is 0) and
+    /// `deepstack[k]` is added to the hidden state after decoder layer `k`.
+    fn forward_image_embd(
+        &mut self,
+        _embd: &[f32],
+        _deepstack: &[&[f32]],
+        _pos: usize,
+        _rope: [i32; 3],
+        _page_table: &[u32],
+        _out: Out,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported(
+            "image embeddings are not implemented for this executor".into(),
+        ))
+    }
     fn logits(&self) -> &[f32];
     /// Final-norm hidden state of the last forward (when requested).
     fn hidden(&self) -> &[f32];

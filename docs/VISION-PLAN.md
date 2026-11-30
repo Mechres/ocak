@@ -1,6 +1,8 @@
 # Vision (Qwen3-VL) plan
 
-Status: planning only. Today image parts are rejected with 400 (`routes/openai.rs`, `routes/anthropic.rs`).
+Status: encoder and CPU decoder path verified against llama.cpp (see Progress); server, GPU executors, image
+decoding/resizing and batching are still open. Image parts are still rejected with 400 (`routes/openai.rs`,
+`routes/anthropic.rs`).
 
 ## What already exists (reuse)
 
@@ -71,6 +73,15 @@ Status: planning only. Today image parts are rejected with 400 (`routes/openai.r
   pins two of those values. Confirmed details: still image = both temporal kernels summed, tokens in
   2x2-merge-window order, GELU is the tanh form, rotary pair j rotates (j, j+32) with the row position for j < 16
   and the column position otherwise, theta base 10000.
+- **Steps 3-4 done on the CPU executor**: `ops::rope_imrope` (interleaved sections [24, 20, 20, 0], image tokens
+  use ids (t, h, w) = (p, p + row, p + col) and e = 0, text uses one id for all four so it stays plain RoPE),
+  DeepStack additions after decoder layers 0..2, `Executor::{forward_image_embd, set_rope_delta}` (default:
+  unsupported), `ModelConfig::{n_deepstack, rope_sections}` (the deepstack rejection is gone; the VL decoder now
+  also loads as a text-only model on every backend), and `NativeEngine::generate_image_greedy` (next text
+  position is p + max(rows, cols), so the KV slot and the RoPE position differ by a delta).
+  `examples/vision_chat.rs` answers questions about a PPM image; greedy output is identical to
+  `llama-mtmd-cli` for two different questions on a synthetic 224x224 image (Q4_K_M decoder, F16 mmproj).
+  Decoder on CPU: ~13 s for 49 image tokens + 40 tokens of text; the encoder takes 8.6 s for those 49 tokens.
 - **Known cost**: 448x448 (196 tokens) takes ~36 s on the CPU, because every token re-reads all weights
   (per-token `gemv`). Needs a batched matmul (tile several tokens per weight pass) or the Vulkan path before it
   is usable; correctness work does not depend on it.
