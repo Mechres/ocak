@@ -1633,13 +1633,7 @@ impl NativeEngine {
     /// Reserves a recurrent-state slot (device memory) for a new hybrid sequence; `None` when the
     /// executor has no memory for another one.
     fn acquire_rec_slot(&mut self) -> Result<Option<usize>, EngineError> {
-        let id = match self.rec_slot_free.pop() {
-            Some(id) => id,
-            None => {
-                let id = self.rec_slot_next;
-                id
-            }
-        };
+        let id = self.rec_slot_free.pop().unwrap_or(self.rec_slot_next);
         if !self.exec.slot_state_alloc(id)? {
             return Ok(None);
         }
