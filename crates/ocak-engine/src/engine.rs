@@ -2013,6 +2013,7 @@ mod tests {
     /// same result as an in-memory prefix hit. Skips when the model is not present.
     #[test]
     fn disk_kv_cache_restores_like_memory_hit() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();
@@ -2056,6 +2057,7 @@ mod tests {
     /// snapshot and must produce exactly the text a full prefill gives. Skips without the model.
     #[test]
     fn hybrid_prefix_reuse_matches_full_prefill() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();
@@ -2107,6 +2109,7 @@ mod tests {
     /// that repeats the prompt it accepts drafts. Skips without the model.
     #[test]
     fn prompt_lookup_matches_plain_decoding() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();
@@ -2147,6 +2150,7 @@ mod tests {
     /// repetitive prompt (rollback of recurrent state after rejected drafts).
     #[test]
     fn prompt_lookup_lossless_on_hybrid_repetitive_prompt() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();
@@ -2182,6 +2186,7 @@ mod tests {
     /// the others are mid-decode, must each produce the tokens of their solo `generate` run.
     #[test]
     fn hybrid_multi_slot_matches_solo_generate() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();
@@ -2246,6 +2251,7 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn hybrid_multi_slot_throughput() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();

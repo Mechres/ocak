@@ -101,14 +101,14 @@ The server's batcher runs one model at a time. For dense models it keeps up to 8
 flight and advances all of them with one batched forward pass per step, admitting new requests
 between steps.
 
-Hybrid models (Qwen3.5 / 3.8, LFM) on Vulkan also batch: every sequence owns a device copy of its
+Hybrid models (Qwen3.5 / 3.8, LFM) on Vulkan and HIP also batch: every sequence owns a device copy of its
 recurrent state, the projections and FFN run batched across sequences, and only the recurrent
 step itself (conv + DeltaNet / ShortConv, which are inherently per sequence) runs once per slot on
 that slot's state. A lone request still takes the single-request path (MTP, prompt lookup, prefix
 snapshots); slots are used when another request for the model is already waiting, so a request
 that arrives mid-generation waits for that generation to finish. If the GPU has no memory for
-another sequence state, the request waits for a running one to finish. Xing and Inkling (MoE) and
-the HIP backend still process one request at a time.
+another sequence state, the request waits for a running one to finish. Xing and Inkling (MoE) still
+process one request at a time.
 
 ## Memory planning for large models
 

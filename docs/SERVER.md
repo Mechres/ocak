@@ -97,10 +97,10 @@ starts after the reasoning block.
 
 **Concurrency.** Up to 8 requests for the same dense model (`llama` / `qwen2` architectures) are
 batched into one forward pass per step (continuous batching). The same holds for the hybrid
-models (LFM, Qwen3.5 / 3.8) on the Vulkan backend, each sequence needing extra VRAM for its
+models (LFM, Qwen3.5 / 3.8), each sequence needing extra VRAM for its
 recurrent state (~150 MiB on a 27B model); a lone request keeps speculative decoding and prefix
-reuse, and requests that queue up behind a running one are then decoded together. Xing, Inkling
-and the HIP backend run one request at a time; further requests queue.
+reuse, and requests that queue up behind a running one are then decoded together. Xing and Inkling
+run one request at a time; further requests queue.
 
 **Errors.** OpenAI routes return `{"error": {"message", "type", "code"}}`, the Anthropic route
 returns `{"type": "error", "error": {"type", "message"}}`. Request bodies may be up to 64 MB.

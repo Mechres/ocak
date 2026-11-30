@@ -23,3 +23,8 @@ pub use config::ModelConfig;
 pub use engine::{ActiveSlot, BackendKind, EngineOptions, FinishReason, GenRequest, GenResult, NativeEngine, ThinkingCfg, Timings};
 pub use exec::{EngineError, Executor, Out, SlotStep};
 pub use sampler::{Sampler, SamplerParams};
+
+/// GPU tests load whole models; run concurrently on one card they thrash VRAM and can wedge the
+/// amdgpu driver (threads stuck on buffer-object locks), so they take this lock.
+#[cfg(test)]
+pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

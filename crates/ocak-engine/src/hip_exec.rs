@@ -162,6 +162,8 @@ pub struct HipExec {
     argmax_out: HipBuffer,
     // Speculative verify scratch & recurrent state rollback snapshots (allocated lazily on first verify)
     rec_snaps: Option<Vec<(HipBuffer, Option<HipBuffer>)>>,
+    /// Per-sequence recurrent states for hybrid multi-slot decoding, indexed by slot id.
+    slot_states: Vec<Option<Vec<(HipBuffer, Option<HipBuffer>)>>>,
     rec_snap_slots: usize,
     verify_logits: Option<HipBuffer>,
     verify_argmax: Option<HipBuffer>,
@@ -744,6 +746,7 @@ impl HipExec {
             argmax_pi: mk_f32(256)?,
             argmax_out: mk_f32(1)?,
             rec_snaps: None,
+            slot_states: Vec::new(),
             rec_snap_slots: 0,
             verify_logits: None,
             verify_argmax: None,
@@ -1911,6 +1914,54 @@ impl Executor for HipExec {
         }
     }
 
+    fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+        if !self.cfg.is_hybrid {
+            return Ok(false);
+        }
+        if self.slot_states.len() <= id {
+            self.slot_states.resize_with(id + 1, || None);
+        }
+        if self.slot_states[id].is_some() {
+            return Ok(true);
+        }
+        let mut v = Vec::new();
+        for l in &self.layers {
+            match &l.mixer {
+                HipMixer::ShortConv { state, .. } => match self.ctx.alloc_buffer(state.size()) {
+                    Ok(b) => v.push((b, None)),
+                    Err(_) => return Ok(false),
+                },
+                HipMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    match (self.ctx.alloc_buffer(conv_state.size()), self.ctx.alloc_buffer(ssm_state.size())) {
+                        (Ok(a), Ok(b)) => v.push((a, Some(b))),
+                        _ => return Ok(false),
+                    }
+                }
+                HipMixer::FullAttn { .. } => {}
+            }
+        }
+        self.slot_states[id] = Some(v);
+        Ok(true)
+    }
+
+    fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+        self.copy_slot_state(id, true)
+    }
+
+    fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+        self.copy_slot_state(id, false)
+    }
+
+    fn slot_state_free(&mut self, id: usize) {
+        if let Some(s) = self.slot_states.get_mut(id) {
+            *s = None;
+        }
+    }
+
+    fn supports_hybrid_slots(&self) -> bool {
+        self.cfg.is_hybrid
+    }
+
     fn supports_recurrent_export(&self) -> bool {
         true
     }
@@ -2097,7 +2148,10 @@ impl Executor for HipExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if self.cfg.is_hybrid || slots.is_empty() || slots.len() > PREFILL_BATCH {
+        if slots.is_empty() || slots.len() > PREFILL_BATCH {
+            return Ok(None);
+        }
+        if self.cfg.is_hybrid && !slots.iter().all(|s| matches!(self.slot_states.get(s.rec_slot), Some(Some(_)))) {
             return Ok(None);
         }
         for s in slots {
@@ -2176,7 +2230,74 @@ impl Executor for HipExec {
                 .map_err(map_e)?;
         }
 
+        let mut rec_idx = 0usize;
         for (li, l) in self.layers.iter().enumerate() {
+            match &l.mixer {
+                HipMixer::ShortConv { in_proj, out_proj, conv_w, l_cache, .. } => {
+                    if in_proj.hadamard {
+                        self.hadamard_q8(s, &self.xn, ne, b, None).map_err(map_e)?;
+                    } else if in_proj.ty.uses_q8_act() {
+                        self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32).map_err(map_e)?;
+                    }
+                    self.qmm(in_proj, s, &self.xn, &self.bcx, b).map_err(map_e)?;
+                    // Each slot's conv state is its own: one single-token step per slot on row views.
+                    let (bcx_row, out_row) = (3 * self.cfg.n_embd * 4, self.cfg.n_embd * 4);
+                    for (bi, sl) in slots.iter().enumerate() {
+                        let st = &self.slot_states[sl.rec_slot].as_ref().unwrap()[rec_idx].0;
+                        let bv = self.bcx.sub_buffer(bi * bcx_row, bcx_row).map_err(map_e)?;
+                        let ov = self.sc_out.sub_buffer(bi * out_row, out_row).map_err(map_e)?;
+                        self.hops.shortconv_step(s, &bv, conv_w, st, &ov, ne, *l_cache, 1).map_err(map_e)?;
+                    }
+                    if out_proj.hadamard {
+                        self.hadamard_q8(s, &self.sc_out, out_proj.k, b, None).map_err(map_e)?;
+                    } else if out_proj.ty.uses_q8_act() {
+                        self.kernels.quant_q8(s, &self.sc_out, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32).map_err(map_e)?;
+                    }
+                    self.qmm(out_proj, s, &self.sc_out, &self.o, b).map_err(map_e)?;
+                    rec_idx += 1;
+                }
+                HipMixer::DeltaNet {
+                    wqkv, wgate, walpha, wbeta, wout, conv_w, dt_bias, ssm_a, ssm_norm,
+                    n_k_heads, n_v_heads, state_dim, k_conv, conv_ch, ..
+                } => {
+                    if wqkv.hadamard || wgate.hadamard {
+                        self.hadamard_q8(s, &self.xn, ne, b, None).map_err(map_e)?;
+                    } else if wqkv.ty.uses_q8_act() || wgate.ty.uses_q8_act() || walpha.ty.uses_q8_act() || wbeta.ty.uses_q8_act() {
+                        self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32).map_err(map_e)?;
+                    }
+                    self.qmm(wqkv, s, &self.xn, &self.qkv_raw, b).map_err(map_e)?;
+                    self.qmm(wgate, s, &self.xn, &self.z_buf, b).map_err(map_e)?;
+                    self.qmm(walpha, s, &self.xn, &self.alpha_buf, b).map_err(map_e)?;
+                    self.qmm(wbeta, s, &self.xn, &self.beta_buf, b).map_err(map_e)?;
+                    let (r_qkv, r_al, r_be) = (wqkv.m as usize * 4, walpha.m as usize * 4, wbeta.m as usize * 4);
+                    let (r_conv, r_dn) = (*conv_ch as usize * 4, (*n_v_heads * *state_dim) as usize * 4);
+                    for (bi, sl) in slots.iter().enumerate() {
+                        let (cs, ss) = {
+                            let p = &self.slot_states[sl.rec_slot].as_ref().unwrap()[rec_idx];
+                            (&p.0, p.1.as_ref().unwrap())
+                        };
+                        let qkv_v = self.qkv_raw.sub_buffer(bi * r_qkv, r_qkv).map_err(map_e)?;
+                        let al_v = self.alpha_buf.sub_buffer(bi * r_al, r_al).map_err(map_e)?;
+                        let be_v = self.beta_buf.sub_buffer(bi * r_be, r_be).map_err(map_e)?;
+                        let conv_v = self.qkv_conv.sub_buffer(bi * r_conv, r_conv).map_err(map_e)?;
+                        let dn_v = self.dn_out.sub_buffer(bi * r_dn, r_dn).map_err(map_e)?;
+                        self.hops.ssm_conv_silu(s, &qkv_v, conv_w, cs, &conv_v, *conv_ch, *k_conv, 1).map_err(map_e)?;
+                        self.hops
+                            .deltanet_step(s, &conv_v, &al_v, &be_v, dt_bias, ssm_a, ss, &dn_v, *n_k_heads, *n_v_heads, *state_dim, eps, 1)
+                            .map_err(map_e)?;
+                    }
+                    self.hops.gated_rms_norm(s, &self.dn_out, ssm_norm, &self.z_buf, &self.dn_norm, *n_v_heads, *state_dim, eps, b).map_err(map_e)?;
+                    if wout.hadamard {
+                        let perm = wout.gdn_v_perm.then_some((*n_k_heads, *n_v_heads / *n_k_heads, *state_dim));
+                        self.hadamard_q8(s, &self.dn_norm, wout.k, b, perm).map_err(map_e)?;
+                    } else if wout.ty.uses_q8_act() {
+                        self.kernels.quant_q8(s, &self.dn_norm, &self.xq, &self.xsc, (batch * wout.k as usize / 32) as u32).map_err(map_e)?;
+                    }
+                    self.qmm(wout, s, &self.dn_norm, &self.o, b).map_err(map_e)?;
+                    rec_idx += 1;
+                }
+                HipMixer::FullAttn { .. } => {}
+            }
             if let HipMixer::FullAttn {
                 wq, wk, wv, wo, bq, bk, bv, q_norm, k_norm, gated_q,
                 n_head_kv, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate_w,
@@ -2338,6 +2459,39 @@ impl Executor for HipExec {
     }
 }
 
+impl HipExec {
+    /// Copies the working recurrent state to (`to_slot`) or from slot `id`'s state buffers.
+    fn copy_slot_state(&self, id: usize, to_slot: bool) -> Result<(), EngineError> {
+        let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
+        let Some(Some(slot)) = self.slot_states.get(id) else {
+            return Err(EngineError::Backend(format!("recurrent slot {id} not allocated")));
+        };
+        let mut idx = 0usize;
+        for l in &self.layers {
+            let cp = |work: &HipBuffer, held: &HipBuffer| -> Result<(), EngineError> {
+                if to_slot {
+                    held.copy_from_at_async(0, work, 0, work.size(), &self.stream).map_err(map_e)
+                } else {
+                    work.copy_from_at_async(0, held, 0, work.size(), &self.stream).map_err(map_e)
+                }
+            };
+            match &l.mixer {
+                HipMixer::ShortConv { state, .. } => {
+                    cp(state, &slot[idx].0)?;
+                    idx += 1;
+                }
+                HipMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    cp(conv_state, &slot[idx].0)?;
+                    cp(ssm_state, slot[idx].1.as_ref().unwrap())?;
+                    idx += 1;
+                }
+                HipMixer::FullAttn { .. } => {}
+            }
+        }
+        self.stream.synchronize().map_err(map_e)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2366,6 +2520,7 @@ mod tests {
 
     #[test]
     fn hip_decode_matches_verify_bitwise() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(model_path) = find_test_model() else {
             eprintln!("skipping hip_decode_matches_verify_bitwise: no test model found");
             return;
