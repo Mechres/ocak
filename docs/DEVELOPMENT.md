@@ -112,3 +112,24 @@ more than 10% busy, more than 3000 MiB of VRAM is in use (`OCAK_NIGHTLY_MAX_VRAM
 llama process is running; otherwise it writes the full log to `~/.local/state/ocak/gpu-check-DATE.log` and
 sends a desktop notification on failure. Missed runs are not caught up after boot (`Persistent=false`),
 because that is when the machine is in use.
+
+## Known gaps
+
+Decided against, or not possible here, with the reason:
+
+- **Xing / Inkling concurrent requests**: separate MoE executors that keep no exportable recurrent state;
+  batching them is a per-executor rewrite, and with experts partly in host memory a batch gains little.
+- **HIP Q8 KV for head sizes that are not a multiple of 32**: the HIP Q8 KV layout is opt-in
+  (`OCAK_HIP_Q8_KV`) and falls back to FP16 for such heads (checked at load). Supporting them means a
+  padded per-head layout in every writer and reader kernel, for models that are rare.
+- **Vulkan `Recorder` buffer lifetimes**: a recording is consumed by `finish_and_wait` in the scope that
+  owns its buffers. Making the compiler prove it (`&'a Buffer` on every op) was tried: it only fails on
+  the read-back paths that mutate `self.logits` / `self.hidden` while the recorder borrows `self`, so it
+  needs the decode paths restructured for no behavioural gain. Not done.
+- **Vulkan / HIP executor duplication**: both backends implement the same layer loop against different
+  kernel APIs; a shared layer-graph description would remove it but touches every hot path and both
+  benchmarks' tuning. Not done.
+- **Streaming `logprobs`, vision (Qwen3-VL)**: not implemented; requests that need them fail clearly
+  (400) instead of being degraded silently.
+- **Intel and NVIDIA GPUs**: never run (no hardware here). The Vulkan path pins subgroup sizes, which is
+  the part most likely to need work there; HIP is AMD-only.
