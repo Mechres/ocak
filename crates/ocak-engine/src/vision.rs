@@ -61,6 +61,7 @@ struct DeepStack {
 
 /// Encoder output: one `[n_embd]` embedding per 2x2 patch group (`main`), and for every DeepStack tap the
 /// matching per-token features to add to the decoder hidden state after its first layers.
+#[derive(Debug)]
 pub struct VisionEmbeds {
     /// Patch grid after merging (rows, columns).
     pub grid: (usize, usize),
@@ -395,6 +396,53 @@ impl Qwen3VlEncoder {
         let g = self.merge * self.merge;
         toks.chunks(g).map(|c| f(&c.concat())).collect()
     }
+}
+
+/// Image preprocessing identical to llama.cpp's Qwen-VL path: the size is rounded to multiples of 32
+/// (patch 16 x merge 2) keeping the aspect ratio, scaled down to at most `max_tokens` merged tokens (and up to
+/// at least 8), resized bilinearly (align-corners, truncating to 8 bit) and normalised with mean = std = 0.5.
+/// `rgb` is `h * w * 3` interleaved bytes; returns the planar `[3][h'][w']` floats and `(h', w')`.
+pub fn preprocess(rgb: &[u8], w: usize, h: usize, max_tokens: usize) -> Result<(Vec<f32>, usize, usize), EngineError> {
+    if w == 0 || h == 0 || rgb.len() != w * h * 3 {
+        return Err(EngineError::Unsupported("empty or malformed image".into()));
+    }
+    const ALIGN: usize = 32;
+    let area = (ALIGN * ALIGN) as f32;
+    let (min_px, max_px) = (8.0 * area, max_tokens.max(8) as f32 * area);
+    let round_f = |x: f32| ((x / ALIGN as f32).round() as usize * ALIGN).max(ALIGN);
+    let ceil_f = |x: f32| (((x / ALIGN as f32).ceil() as usize) * ALIGN).max(ALIGN);
+    let floor_f = |x: f32| (((x / ALIGN as f32).floor() as usize) * ALIGN).max(ALIGN);
+    let (mut w2, mut h2) = (round_f(w as f32), round_f(h as f32));
+    if (h2 * w2) as f32 > max_px {
+        let beta = ((h * w) as f32 / max_px).sqrt();
+        h2 = floor_f(h as f32 / beta);
+        w2 = floor_f(w as f32 / beta);
+    } else if ((h2 * w2) as f32) < min_px {
+        let beta = (min_px / (h * w) as f32).sqrt();
+        h2 = ceil_f(h as f32 * beta);
+        w2 = ceil_f(w as f32 * beta);
+    }
+    let xr = if w2 > 1 { (w - 1) as f32 / (w2 - 1) as f32 } else { 0.0 };
+    let yr = if h2 > 1 { (h - 1) as f32 / (h2 - 1) as f32 } else { 0.0 };
+    let mut chw = vec![0f32; 3 * h2 * w2];
+    let px = |x: usize, y: usize, c: usize| rgb[(y * w + x) * 3 + c] as f32;
+    for y in 0..h2 {
+        let py = y as f32 * yr;
+        let (y0, yf) = ((py as usize).min(h - 1), py - (py as usize).min(h - 1) as f32);
+        let y1 = (y0 + 1).min(h - 1);
+        for x in 0..w2 {
+            let pxf = x as f32 * xr;
+            let (x0, xf) = ((pxf as usize).min(w - 1), pxf - (pxf as usize).min(w - 1) as f32);
+            let x1 = (x0 + 1).min(w - 1);
+            for c in 0..3 {
+                let top = px(x0, y0, c) + (px(x1, y0, c) - px(x0, y0, c)) * xf;
+                let bot = px(x0, y1, c) + (px(x1, y1, c) - px(x0, y1, c)) * xf;
+                let v = (top + (bot - top) * yf) as u8 as f32; // truncation, as llama.cpp
+                chw[(c * h2 + y) * w2 + x] = (v / 255.0 - 0.5) / 0.5;
+            }
+        }
+    }
+    Ok((chw, h2, w2))
 }
 
 #[cfg(test)]

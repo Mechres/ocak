@@ -428,6 +428,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         json_schema,
         logprobs,
         thinking: req.reasoning_max_tokens.map(|m| ThinkingCfg { max_tokens: m }),
+        images: Vec::new(),
     };
 
     if req.stream {
@@ -750,6 +751,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
         json_schema: None,
         logprobs: None,
         thinking: None,
+        images: Vec::new(),
     };
     let id = format!("cmpl-{}", Uuid::new_v4());
     let created = unix_now();

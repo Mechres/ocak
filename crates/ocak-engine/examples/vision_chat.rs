@@ -1,9 +1,9 @@
 //! `vision_chat <decoder.gguf> <mmproj.gguf> <image.ppm> "<question>" [max_tokens]`
-//! Answers a question about a binary PPM (P6) image with the CPU Qwen3-VL path (greedy). The image sides
-//! must already be multiples of 32 (no resizing yet). Compare with
+//! Answers a question about a binary PPM (P6) image with the CPU Qwen3-VL path (greedy). The image
+//! may have any size (resized like llama.cpp). Compare with
 //! `llama-mtmd-cli -m <decoder> --mmproj <mmproj> --image <image.ppm> -p "<question>" --temp 0`.
 use ocak_engine::vision::Qwen3VlEncoder;
-use ocak_engine::{BackendKind, EngineOptions, NativeEngine};
+use ocak_engine::{BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerParams};
 
 fn read_ppm(path: &str) -> (usize, usize, Vec<u8>) {
     let d = std::fs::read(path).expect("read image");
@@ -27,18 +27,11 @@ fn read_ppm(path: &str) -> (usize, usize, Vec<u8>) {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (w, h, rgb) = read_ppm(&a[3]);
-    let mut chw = vec![0f32; 3 * w * h];
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..3 {
-                chw[(c * h + y) * w + x] = (rgb[(y * w + x) * 3 + c] as f32 / 255.0 - 0.5) / 0.5;
-            }
-        }
-    }
+    let (chw, h, w) = ocak_engine::vision::preprocess(&rgb, w, h, 4096).expect("preprocess");
     let t0 = std::time::Instant::now();
     let enc = Qwen3VlEncoder::load(&a[2]).expect("mmproj");
     let emb = enc.encode(&chw, h, w).expect("encode");
-    eprintln!("vision: {} tokens in {:.1}s", emb.main.len(), t0.elapsed().as_secs_f32());
+    eprintln!("vision: {w}x{h}, {} tokens in {:.1}s", emb.main.len(), t0.elapsed().as_secs_f32());
     let mut eng = NativeEngine::load(
         &a[1],
         EngineOptions {
@@ -48,13 +41,32 @@ fn main() {
         },
     )
     .expect("decoder");
-    let prefix = eng.tokenizer.encode("<|im_start|>user\n<|vision_start|>", false, true);
-    let suffix = eng
-        .tokenizer
-        .encode(&format!("<|vision_end|>{}<|im_end|>\n<|im_start|>assistant\n", a[4]), false, true);
+    let req = GenRequest {
+        prompt: format!(
+            "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>{}<|im_end|>\n<|im_start|>assistant\n",
+            a[4]
+        ),
+        parse_special: true,
+        max_tokens: a.get(5).map(|s| s.parse().unwrap()).unwrap_or(64),
+        sampler: SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: vec![std::sync::Arc::new(emb)],
+    };
     let t1 = std::time::Instant::now();
-    let max: usize = a.get(5).map(|s| s.parse().unwrap()).unwrap_or(64);
-    let out = eng.generate_image_greedy(&prefix, &emb, &suffix, max).expect("generate");
-    eprintln!("decode: {:.1}s", t1.elapsed().as_secs_f32());
-    println!("{out}");
+    let mut text = String::new();
+    let res = eng
+        .generate(&req, |_, piece| {
+            text.push_str(piece);
+            true
+        })
+        .expect("generate");
+    eprintln!("decode: {:.1}s, {} prompt tokens", t1.elapsed().as_secs_f32(), res.timings.prompt_n);
+    println!("{text}");
 }

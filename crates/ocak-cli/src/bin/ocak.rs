@@ -249,6 +249,7 @@ async fn main() -> Result<()> {
                 json_schema: None,
                 logprobs: None,
                 thinking: None,
+                images: Vec::new(),
             };
             let res = eng.generate(&req, |_, piece| {
                 print!("{piece}");
@@ -335,6 +336,7 @@ async fn main() -> Result<()> {
                     json_schema: None,
                     logprobs: None,
                     thinking: None,
+                    images: Vec::new(),
                 },
                 |_, _| true,
             )?;
@@ -494,6 +496,7 @@ async fn main() -> Result<()> {
                             json_schema: None,
                             logprobs: None,
                             thinking: None,
+                            images: Vec::new(),
                         },
                         |_, _| true,
                     )?;
@@ -589,6 +592,7 @@ async fn main() -> Result<()> {
                         json_schema: None,
                         logprobs: None,
                         thinking: None,
+                        images: Vec::new(),
                     },
                     |_, _| true,
                 )?;
