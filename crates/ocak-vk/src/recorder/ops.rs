@@ -755,6 +755,65 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
+    /// LayerNorm with bias of `rows` rows of width `n` (`x` and `out` must be different buffers).
+    pub fn layernorm_rows(
+        &mut self,
+        x: &Buffer,
+        x_off: u64,
+        w: &Buffer,
+        b: &Buffer,
+        out: &Buffer,
+        out_off: u64,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) {
+        let pc = [off_u32(x_off), off_u32(out_off), n, eps.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.layernorm_rows,
+            &[x.buf, w.buf, b.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            rows,
+            1,
+            1,
+        );
+    }
+    /// `y[i] = act(y[i] + bias[i % m])` over `n` elements; `gelu` selects the tanh GELU.
+    pub fn bias_act(&mut self, y: &Buffer, y_off: u64, bias: &Buffer, n: u32, m: u32, gelu: bool) {
+        let pc = [off_u32(y_off), n, m, gelu as u32];
+        self.dispatch_raw(
+            &self.ctx.pipelines.bias_act,
+            &[y.buf, bias.buf],
+            bytemuck::cast_slice(&pc),
+            n.div_ceil(256),
+            1,
+            1,
+        );
+    }
+    /// 2D vision RoPE on fused qkv rows (`pos` holds a (row, column) pair per token).
+    pub fn rope_vision(&mut self, qkv: &Buffer, pos: &Buffer, n_tokens: u32, n_heads: u32, head_dim: u32, d: u32, freq_base: f32) {
+        let pc = [n_heads, head_dim, d, freq_base.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.rope_vision,
+            &[qkv.buf, pos.buf],
+            bytemuck::cast_slice(&pc),
+            2 * n_heads,
+            n_tokens,
+            1,
+        );
+    }
+    /// Bidirectional flash attention over fused qkv rows (`head_dim` must be 64).
+    pub fn attention_bidir(&mut self, qkv: &Buffer, out: &Buffer, n: u32, n_heads: u32, head_dim: u32, d: u32, scale: f32) {
+        let pc = [n, n_heads, head_dim, d, scale.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.attention_bidir,
+            &[qkv.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n_heads,
+            n.div_ceil(16),
+            1,
+        );
+    }
     /// Interleaved multi-section RoPE of one token with (t, h, w, e) position ids (Qwen3-VL image patches).
     pub fn rope_imrope(
         &mut self,

@@ -15,6 +15,8 @@ pub mod sampler;
 pub mod stop;
 pub mod vision;
 #[cfg(feature = "vulkan")]
+pub mod vision_vk;
+#[cfg(feature = "vulkan")]
 pub mod vk_exec;
 pub mod xing_exec;
 #[cfg(feature = "hip")]

@@ -1,7 +1,7 @@
 # Vision (Qwen3-VL) plan
 
-Status: done end to end for Qwen3-VL on Vulkan and the CPU (see Progress); open: HIP executor, GPU vision
-encoder, prefix cache / batching for image requests.
+Status: done end to end for Qwen3-VL on Vulkan and the CPU (see Progress); open: HIP executor, batched
+prefill of image patches, slot batching for image requests.
 
 ## What already exists (reuse)
 
@@ -97,7 +97,17 @@ encoder, prefix cache / batching for image requests.
   delta is active). Greedy output on the 300x200 test image is identical to the CPU path and llama.cpp; the
   decode of the image request dropped from 12.7 s (CPU) to 0.3 s. The server loads vision models on Vulkan
   (HIP falls back to Vulkan), keeps `--native-vision` on by default and caches encoder outputs per image.
-- **Encoder speed**: a batched matmul (each weight row dequantised once and used for all tokens, AVX2 dot)
+- **GPU encoder done** (`vision_vk.rs`, shaders layernorm_rows / bias_act / rope_vision / attention_bidir,
+  matmuls through the existing `qmm`): patch embedding stays on the CPU, everything else runs on Vulkan, cosine
+  > 0.9995 against the CPU encoder on every output (main + 3 taps). 448 px: 0.17 s (CPU 3.5 s), 768 px: 0.7 s,
+  1024 px (1024 tokens): 1.8 s. The first attention kernel (a thread per key, strided loads) took 2 s at 768 px
+  and then lost the device; the replacement is a flash-style kernel (16 queries x 64-key tiles in shared memory,
+  online softmax; head_dim 64). `VisionEncoder::load(path, gpu)` picks Vulkan and falls back to the CPU encoder.
+- **Prefix cache for image requests**: the radix keys replace the pad tokens by ids derived from the image
+  content hash (`VisionEmbeds::key`), so identical pictures share KV pages and different ones never do; a hit can
+  start in the middle of an image (patches are independent given the cached prefix). Server test checks that a
+  repeated request answers identically and that another picture under the same text does not hit.
+- **Encoder speed (CPU)**: a batched matmul (each weight row dequantised once and used for all tokens, AVX2 dot)
   took 448x448 (196 tokens) from 36 s to 3.5 s on the CPU with unchanged checksums. The decoder prefill of the
   image tokens (one token at a time through `forward_image_embd`) is now the larger CPU cost.
 - llama.cpp's `build/bin` mixed binaries from two builds (segfault); `llama-mtmd-debug` / `llama-mtmd-cli` were

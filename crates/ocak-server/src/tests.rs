@@ -778,6 +778,37 @@ async fn chat_with_images_native_qwen3vl() {
     assert!(text.contains("red") && text.contains("blue"), "answer: {text}");
     assert!(j["usage"]["prompt_tokens"].as_u64().unwrap() > 60, "image tokens are counted: {b}");
 
+    // The same request again reuses the cached KV pages of the prompt and answers identically.
+    let (st, b2) = call(&app, "POST", "/v1/chat/completions", Some(body(false))).await;
+    assert_eq!(st, StatusCode::OK, "{b2}");
+    let j2: Value = serde_json::from_str(&b2).unwrap();
+    assert_eq!(j2["choices"][0]["message"]["content"].as_str().unwrap().to_lowercase(), text);
+    // A different picture under the same text must not hit the first picture's cache entries.
+    let other = image::RgbImage::from_fn(224, 224, |x, y| {
+        let (dx, dy) = (x as i32 - 112, y as i32 - 112);
+        if dx * dx + dy * dy < 70 * 70 {
+            image::Rgb([20, 170, 40])
+        } else if (20..70).contains(&x) && (150..200).contains(&y) {
+            image::Rgb([220, 30, 30])
+        } else {
+            image::Rgb([240, 240, 240])
+        }
+    });
+    let mut png2 = Vec::new();
+    other
+        .write_to(&mut std::io::Cursor::new(&mut png2), image::ImageFormat::Png)
+        .unwrap();
+    let mut b_other = body(false);
+    b_other["messages"][0]["content"][0]["image_url"]["url"] = json!(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png2)
+    ));
+    let (st, b3) = call(&app, "POST", "/v1/chat/completions", Some(b_other)).await;
+    assert_eq!(st, StatusCode::OK, "{b3}");
+    let j3: Value = serde_json::from_str(&b3).unwrap();
+    let t3 = j3["choices"][0]["message"]["content"].as_str().unwrap().to_lowercase();
+    assert!(t3.contains("green") && !t3.contains("blue"), "second picture answer: {t3}");
+
     // Streaming gives the same text.
     let (st, sse) = call(&app, "POST", "/v1/chat/completions", Some(body(true))).await;
     assert_eq!(st, StatusCode::OK);

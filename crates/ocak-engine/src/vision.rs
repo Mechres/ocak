@@ -61,12 +61,44 @@ struct DeepStack {
 
 /// Encoder output: one `[n_embd]` embedding per 2x2 patch group (`main`), and for every DeepStack tap the
 /// matching per-token features to add to the decoder hidden state after its first layers.
+/// Output of the patch embedding stage.
+pub(crate) struct Patches {
+    pub ph: usize,
+    pub pw: usize,
+    pub hid: Vec<f32>,
+    pub order: Vec<(usize, usize)>,
+}
+
 #[derive(Debug)]
 pub struct VisionEmbeds {
     /// Patch grid after merging (rows, columns).
     pub grid: (usize, usize),
     pub main: Vec<Vec<f32>>,
     pub deepstack: Vec<Vec<Vec<f32>>>,
+    /// Hash of the embeddings (and grid): identifies the image content in the KV prefix cache.
+    pub key: u64,
+}
+
+impl VisionEmbeds {
+    pub fn new(grid: (usize, usize), main: Vec<Vec<f32>>, deepstack: Vec<Vec<Vec<f32>>>) -> Self {
+        // FNV-1a over the bit patterns: the same picture through the same encoder always hashes the same.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut feed = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        feed(grid.0 as u64);
+        feed(grid.1 as u64);
+        for x in main.iter().flatten() {
+            feed(x.to_bits() as u64);
+        }
+        Self {
+            grid,
+            main,
+            deepstack,
+            key: h,
+        }
+    }
 }
 
 pub struct Qwen3VlEncoder {
@@ -173,6 +205,19 @@ impl Qwen3VlEncoder {
         })
     }
 
+    pub(crate) fn gguf(&self) -> &Arc<GgufFile> {
+        &self.g
+    }
+    pub(crate) fn dims(&self) -> (usize, usize, f32) {
+        (self.n_embd, self.n_head, self.eps)
+    }
+    pub(crate) fn tap_blocks(&self) -> Vec<usize> {
+        self.deepstack.iter().map(|d| d.block).collect()
+    }
+    pub(crate) fn n_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
     /// Number of DeepStack taps (the decoder's `n_deepstack_layers` must match).
     pub fn n_deepstack(&self) -> usize {
         self.deepstack.len()
@@ -263,7 +308,8 @@ impl Qwen3VlEncoder {
 
     /// Encodes a planar `[3][h][w]` image (already normalised: `(x - mean) / std`). `h` and `w` must be
     /// multiples of 32 (patch 16 x merge 2).
-    pub fn encode(&self, chw: &[f32], h: usize, w: usize) -> Result<VisionEmbeds, EngineError> {
+    /// Patch embeddings (+ learned positions) in 2x2-merge-window order, with each token's (row, column).
+    pub(crate) fn embed_patches(&self, chw: &[f32], h: usize, w: usize) -> Result<Patches, EngineError> {
         if h == 0 || w == 0 || !h.is_multiple_of(32) || !w.is_multiple_of(32) || chw.len() != 3 * h * w {
             return Err(EngineError::Unsupported(format!("image {w}x{h}: sides must be multiples of 32")));
         }
@@ -297,6 +343,15 @@ impl Qwen3VlEncoder {
                 h_t[o] = dot(&self.patch_w[o * PATCH_TAPS..(o + 1) * PATCH_TAPS], &patch) + self.patch_b[o] + p[o];
             }
         });
+        Ok(Patches { ph, pw, hid, order })
+    }
+
+    /// Encodes a planar `[3][h][w]` image (already normalised: `(x - mean) / std`). `h` and `w` must be
+    /// multiples of 32 (patch 16 x merge 2).
+    pub fn encode(&self, chw: &[f32], h: usize, w: usize) -> Result<VisionEmbeds, EngineError> {
+        let Patches { ph, pw, mut hid, order } = self.embed_patches(chw, h, w)?;
+        let n = ph * pw;
+        let d = self.n_embd;
 
         let hd = d / self.n_head;
         let half = hd / 2; // rotation pairs (i, i + half)
@@ -383,17 +438,17 @@ impl Qwen3VlEncoder {
         f.par_iter_mut().for_each(|v| *v = gelu_tanh(*v));
         let main = self.linear(&self.mm2, &f, nm);
         let rows = |flat: Vec<f32>| -> Vec<Vec<f32>> { flat.chunks(self.n_out()).map(|c| c.to_vec()).collect() };
-        Ok(VisionEmbeds {
-            grid: (ph / self.merge, pw / self.merge),
-            main: rows(main),
-            deepstack: taps.into_iter().map(rows).collect(),
-        })
+        Ok(VisionEmbeds::new(
+            (ph / self.merge, pw / self.merge),
+            rows(main),
+            taps.into_iter().map(rows).collect(),
+        ))
     }
 }
 
 /// Dot product, AVX2 + FMA when the CPU has them.
 #[inline]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
@@ -425,6 +480,44 @@ unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
         i += 1;
     }
     sum
+}
+
+/// The vision encoder on whichever device is available: Vulkan when asked for and loadable, else the CPU.
+pub enum VisionEncoder {
+    Cpu(Box<Qwen3VlEncoder>),
+    #[cfg(feature = "vulkan")]
+    Vk(Box<crate::vision_vk::Qwen3VlVkEncoder>),
+}
+
+impl VisionEncoder {
+    /// `gpu`: try the Vulkan encoder first (any failure to set it up falls back to the CPU one).
+    pub fn load(mmproj_path: impl AsRef<Path>, gpu: bool) -> Result<Self, EngineError> {
+        #[cfg(feature = "vulkan")]
+        if gpu {
+            match crate::vision_vk::Qwen3VlVkEncoder::load(mmproj_path.as_ref()) {
+                Ok(e) => return Ok(Self::Vk(Box::new(e))),
+                Err(e) => eprintln!("ocak: Vulkan vision encoder unavailable ({e}); using the CPU encoder"),
+            }
+        }
+        let _ = gpu;
+        Ok(Self::Cpu(Box::new(Qwen3VlEncoder::load(mmproj_path)?)))
+    }
+
+    pub fn encode(&self, chw: &[f32], h: usize, w: usize) -> Result<VisionEmbeds, EngineError> {
+        match self {
+            Self::Cpu(e) => e.encode(chw, h, w),
+            #[cfg(feature = "vulkan")]
+            Self::Vk(e) => e.encode(chw, h, w),
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Cpu(_) => "cpu",
+            #[cfg(feature = "vulkan")]
+            Self::Vk(_) => "vulkan",
+        }
+    }
 }
 
 /// Image preprocessing identical to llama.cpp's Qwen-VL path: the size is rounded to multiples of 32

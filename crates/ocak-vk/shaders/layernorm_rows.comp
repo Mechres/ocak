@@ -1,0 +1,35 @@
+#version 460
+// LayerNorm (with bias) of `rows` rows of width n: workgroup per row.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) readonly buffer B { float b[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint x_off; uint o_off; uint n; float eps; } pc;
+shared float red[256];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint xb = pc.x_off + row * pc.n;
+    float s = 0.0;
+    for (uint i = t; i < pc.n; i += 256u) s += x[xb + i];
+    red[t] = s;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1) {
+        if (t < st) red[t] += red[t + st];
+        barrier();
+    }
+    float mean = red[0] / float(pc.n);
+    barrier();
+    float v = 0.0;
+    for (uint i = t; i < pc.n; i += 256u) { float d = x[xb + i] - mean; v += d * d; }
+    red[t] = v;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1) {
+        if (t < st) red[t] += red[t + st];
+        barrier();
+    }
+    float inv = inversesqrt(red[0] / float(pc.n) + pc.eps);
+    uint ob = pc.o_off + row * pc.n;
+    for (uint i = t; i < pc.n; i += 256u) o[ob + i] = (x[xb + i] - mean) * inv * w[i] + b[i];
+}

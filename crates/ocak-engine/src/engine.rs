@@ -798,6 +798,13 @@ impl NativeEngine {
             self.expand_image_tokens(&mut tokens, &req.images)?
         };
         let has_images = !spans.is_empty();
+        // Radix-cache keys: the pad tokens of an image are replaced by ids derived from the image content (above
+        // the vocabulary), so two prompts share KV pages only when their pictures are the same.
+        let cache_keys: Vec<u32> = if has_images {
+            self.image_cache_keys(&tokens, &spans, &req.images)
+        } else {
+            Vec::new()
+        };
         if let Some(path) = self.kv_cache_path.clone() {
             if !self.kv_cache_loaded {
                 self.kv_cache_loaded = true;
@@ -812,7 +819,8 @@ impl NativeEngine {
         // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it.
         // Hybrid models can only resume at a page boundary where a recurrent-state snapshot exists.
         let (cache_n, mut pages) = if has_images {
-            (0, Vec::new())
+            let pm = self.pager.match_prefix(&cache_keys[..cache_keys.len().saturating_sub(1)]);
+            (pm.matched_tokens, pm.pages)
         } else {
             self.match_prefix_for_prompt(&tokens)?
         };
@@ -846,7 +854,7 @@ impl NativeEngine {
         }
         let mut mtp_pos = 0usize;
         if has_images {
-            if let Err(e) = self.prefill_with_images(&tokens, &spans, &req.images, &pages) {
+            if let Err(e) = self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n) {
                 self.pager.release(&pages);
                 return Err(e);
             }
@@ -913,7 +921,9 @@ impl NativeEngine {
 
         // Register full prompt pages in Radix tree right away. Hybrid models without recurrent-state
         // snapshots never reuse a prefix, so registering would only pin pages until evicted.
-        if !has_images && (!self.cfg.is_hybrid || self.rec_ok) {
+        if has_images {
+            self.pager.insert_prefix(&cache_keys, &pages);
+        } else if !self.cfg.is_hybrid || self.rec_ok {
             self.pager.insert_prefix(&tokens, &pages);
         }
 
@@ -1390,7 +1400,14 @@ impl NativeEngine {
         }
 
         // Only cache tokens whose forward pass actually populated the KV cache!
-        if !self.cfg.is_hybrid && !has_images {
+        if has_images {
+            let upto = eval_len.min(tokens.len());
+            if upto > prompt_len {
+                let mut keys = cache_keys.clone();
+                keys.extend_from_slice(&tokens[prompt_len..upto]);
+                self.pager.insert_prefix(&keys, &pages);
+            }
+        } else if !self.cfg.is_hybrid {
             self.pager.insert_prefix(&tokens[..eval_len.min(tokens.len())], &pages);
         }
         self.pager.release(&pages);
@@ -2311,47 +2328,72 @@ impl NativeEngine {
         Ok(spans)
     }
 
-    /// Prefill for a prompt with images: text runs go through `forward_batch`, image patches one by one with
-    /// their (t, h, w) RoPE ids and DeepStack features. After each image the RoPE position falls behind the KV
-    /// slot by `patches - max(rows, cols)`; that offset stays in the executor for the decode steps.
+    /// Cache keys of an expanded image prompt (see `generate_impl`).
+    fn image_cache_keys(&self, tokens: &[u32], spans: &[ImageSpan], images: &[std::sync::Arc<crate::vision::VisionEmbeds>]) -> Vec<u32> {
+        let mut keys = tokens.to_vec();
+        let base = self.cfg.n_vocab as u32 + 1;
+        for sp in spans {
+            let img = &images[sp.image];
+            for i in 0..img.main.len() {
+                // splitmix64 of (image hash, patch index) folded into 31 bits above the vocabulary
+                let mut z = img.key ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                keys[sp.start + i] = base + (z as u32 & 0x3fff_ffff);
+            }
+        }
+        keys
+    }
+
+    /// Prefill from position `from` (earlier positions come from the prefix cache) for a prompt with images:
+    /// text runs go through `forward_batch`, image patches one by one with their (t, h, w) RoPE ids and DeepStack
+    /// features. After an image the RoPE position falls behind the KV slot by `patches - max(rows, cols)`; the
+    /// total offset stays in the executor for the decode steps.
     fn prefill_with_images(
         &mut self,
         tokens: &[u32],
         spans: &[ImageSpan],
         images: &[std::sync::Arc<crate::vision::VisionEmbeds>],
         pages: &[u32],
+        from: usize,
     ) -> Result<(), EngineError> {
         let n = tokens.len();
-        let mut pos = 0usize;
-        let mut delta = 0i64;
-        let mut next = spans.iter().peekable();
+        let len_of = |sp: &ImageSpan| images[sp.image].main.len();
+        // RoPE offset in effect at a position: images that end at or before it.
+        let delta_at = |p: usize| -> i64 {
+            spans
+                .iter()
+                .filter(|sp| sp.start + len_of(sp) <= p)
+                .map(|sp| images[sp.image].grid.0.max(images[sp.image].grid.1) as i64 - len_of(sp) as i64)
+                .sum()
+        };
+        let mut pos = from;
         while pos < n {
-            if let Some(sp) = next.next_if(|s| s.start == pos) {
+            if let Some(sp) = spans.iter().find(|sp| sp.start <= pos && pos < sp.start + len_of(sp)) {
                 let img = &images[sp.image];
-                let start = pos as i64 + delta;
+                let start = sp.start as i64 + delta_at(sp.start);
                 let cols = img.grid.1;
-                let count = img.main.len();
-                for (i, emb) in img.main.iter().enumerate() {
+                for i in (pos - sp.start)..img.main.len() {
                     let ds: Vec<&[f32]> = img.deepstack.iter().map(|t| t[i].as_slice()).collect();
                     let rope = [start as i32, (start + (i / cols) as i64) as i32, (start + (i % cols) as i64) as i32];
-                    let last = pos + i + 1 == n;
+                    let slot = sp.start + i;
                     self.exec.forward_image_embd(
-                        emb,
+                        &img.main[i],
                         &ds,
-                        pos + i,
+                        slot,
                         rope,
                         pages,
                         Out {
-                            logits: last,
+                            logits: slot + 1 == n,
                             hidden: false,
                         },
                     )?;
                 }
-                pos += count;
-                delta += img.grid.0.max(img.grid.1) as i64 - count as i64;
-                self.exec.set_rope_delta(delta)?;
+                pos = sp.start + img.main.len();
             } else {
-                let end = next.peek().map(|s| s.start).unwrap_or(n);
+                let end = spans.iter().map(|sp| sp.start).find(|&s| s > pos).unwrap_or(n);
+                self.exec.set_rope_delta(delta_at(pos))?;
                 self.exec.forward_batch(
                     &tokens[pos..end],
                     pos,
@@ -2364,7 +2406,7 @@ impl NativeEngine {
                 pos = end;
             }
         }
-        Ok(())
+        self.exec.set_rope_delta(delta_at(n))
     }
 
     fn match_prefix_for_prompt(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {

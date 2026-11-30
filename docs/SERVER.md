@@ -85,12 +85,13 @@ still receive them.
 served by the native engine with image input (on by default; `--native-vision false` / `OCAK_NATIVE_VISION=0`
 keeps such models on the llama-server bridge). The decoder runs on Vulkan (or the CPU with `--backend cpu`; with
 `--backend hip` vision models load on Vulkan, the HIP graph executor has no image path); the vision encoder runs
-on the CPU (about 1 s for 50 tokens, 5 s for 256) and its output is cached per image, so a conversation that keeps
-sending the same picture pays once. Images must be base64: OpenAI `image_url` / `input_image` with a `data:` URL, Anthropic `image` with a
+on Vulkan too (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up) and
+its output is cached per image; the KV pages of a prompt with an image are cached as well (keyed by the picture's
+content), so a conversation that keeps sending the same picture pays once. Images must be base64: OpenAI `image_url` / `input_image` with a `data:` URL, Anthropic `image` with a
 `base64` source; remote URLs are refused (400) rather than fetched. PNG and JPEG, up to 8 images per request.
 Each image is scaled (aspect ratio kept, sides multiples of 32) to at most `--vision-max-tokens` decoder tokens
-(default 256), so latency is bounded; streaming, `n`, sampling and stop sequences work as for text. Image
-requests skip the prefix cache, speculation and slot batching. Output matches `llama-mtmd-cli` for greedy
+(default 512), so latency is bounded; streaming, `n`, sampling and stop sequences work as for text. Image
+requests skip speculation and slot batching. Output matches `llama-mtmd-cli` for greedy
 decoding on the same image.
 
 **Length.** Without `max_tokens`, generation runs until the model stops or the context is full.

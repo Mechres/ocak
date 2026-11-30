@@ -35,7 +35,7 @@ pub struct AppState {
     pub(crate) native: Mutex<Option<ActiveNative>>,
     pub(crate) asr: Mutex<Option<(String, ocak_engine::asr::Qwen3AsrEngine)>>,
     /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
-    pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::Qwen3VlEncoder>)>>,
+    pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::VisionEncoder>)>>,
     /// Recent encoder outputs by image content, so a multi-turn chat does not re-encode the same picture.
     pub(crate) vision_cache: std::sync::Mutex<Vec<(String, Arc<ocak_engine::vision::VisionEmbeds>)>>,
     /// Loaded native model: (id, template family, multi-slot, template opens `<think>` only on
@@ -117,7 +117,7 @@ impl AppState {
         &self,
         entry: &CatalogEntry,
         mmproj: &std::path::Path,
-    ) -> Result<Arc<ocak_engine::vision::Qwen3VlEncoder>, String> {
+    ) -> Result<Arc<ocak_engine::vision::VisionEncoder>, String> {
         let mut slot = self.vision.lock().await;
         if let Some((id, enc)) = slot.as_ref() {
             if *id == entry.id {
@@ -126,7 +126,8 @@ impl AppState {
         }
         *slot = None;
         let path = mmproj.to_path_buf();
-        let enc = tokio::task::spawn_blocking(move || ocak_engine::vision::Qwen3VlEncoder::load(&path))
+        let gpu = self.cfg.backend != BackendKind::CpuAvx2;
+        let enc = tokio::task::spawn_blocking(move || ocak_engine::vision::VisionEncoder::load(&path, gpu))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("vision encoder load failed: {e}"))?;

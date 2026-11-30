@@ -36,7 +36,7 @@ struct Args {
     #[arg(long, env = "OCAK_NATIVE_VISION", default_value_t = true, action = clap::ArgAction::Set)]
     native_vision: bool,
     /// Most decoder tokens one image may take (larger images are scaled down)
-    #[arg(long, env = "OCAK_VISION_MAX_TOKENS", default_value_t = 256)]
+    #[arg(long, env = "OCAK_VISION_MAX_TOKENS", default_value_t = 512)]
     vision_max_tokens: usize,
 }
 

@@ -1,6 +1,6 @@
 //! `cargo run --release -p ocak-engine --example vision_debug -- <mmproj.gguf> <white|gray|black|cb|rainbow> <edge> [dump.bin]`
 //! Runs the CPU Qwen3-VL encoder on the same synthetic raw images as llama.cpp's `llama-mtmd-debug -p encode`
-//! and prints the output shape, first values and a checksum. `dump.bin` receives all embeddings as f32
+//! (`OCAK_BACKEND=vk`: the Vulkan encoder) and prints the output shape, first values and a checksum. `dump.bin` receives all embeddings as f32
 //! (`main` then each DeepStack tap, token-major).
 use ocak_engine::vision::Qwen3VlEncoder;
 
@@ -46,12 +46,37 @@ fn image(kind: &str, n: usize) -> Vec<f32> {
     chw
 }
 
+#[cfg(feature = "vulkan")]
+fn vk_encode(path: &str, img: &[f32], n: usize, t0: std::time::Instant) -> ocak_engine::vision::VisionEmbeds {
+    let enc = ocak_engine::vision_vk::Qwen3VlVkEncoder::load(path).expect("load mmproj");
+    eprintln!("load {:.2}s", t0.elapsed().as_secs_f32());
+    let t1 = std::time::Instant::now();
+    let _warm = enc.encode(img, n, n).expect("encode");
+    eprintln!("first encode {:.3}s", t1.elapsed().as_secs_f32());
+    let t2 = std::time::Instant::now();
+    let out = enc.encode(img, n, n).expect("encode");
+    eprintln!("second encode {:.3}s", t2.elapsed().as_secs_f32());
+    out
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn vk_encode(_: &str, _: &[f32], _: usize, _: std::time::Instant) -> ocak_engine::vision::VisionEmbeds {
+    panic!("built without the vulkan feature")
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let enc = Qwen3VlEncoder::load(&a[1]).expect("load mmproj");
     let n: usize = a[3].parse().unwrap();
+    let img = image(&a[2], n);
     let t0 = std::time::Instant::now();
-    let out = enc.encode(&image(&a[2], n), n, n).expect("encode");
+    let out = if std::env::var("OCAK_BACKEND").as_deref() == Ok("vk") {
+        vk_encode(&a[1], &img, n, t0)
+    } else {
+        Qwen3VlEncoder::load(&a[1])
+            .expect("load mmproj")
+            .encode(&img, n, n)
+            .expect("encode")
+    };
     eprintln!(
         "encode {:.2}s, grid {:?}, tokens {}, taps {}",
         t0.elapsed().as_secs_f32(),

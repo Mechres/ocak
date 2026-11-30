@@ -1,0 +1,25 @@
+#version 460
+// 2D vision RoPE of fused qkv rows [t][q | k | v] (each `d` wide): the first half of the rotation pairs of a
+// head turn with the patch row, the second half with the patch column. Pairs are (p, p + head_dim/2).
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer QKV { float qkv[]; };
+layout(set = 0, binding = 1) readonly buffer P { uint pos[]; };   // [t][2] = row, column
+layout(push_constant) uniform PC { uint n_heads; uint head_dim; uint d; float freq_base; } pc;
+void main() {
+    uint slot = gl_WorkGroupID.x;      // 0..n_heads-1: q heads, n_heads..2*n_heads-1: k heads
+    uint tok = gl_WorkGroupID.y;
+    uint half_hd = pc.head_dim / 2u;
+    uint quarter = pc.head_dim / 4u;
+    uint base = tok * 3u * pc.d + (slot < pc.n_heads ? slot * pc.head_dim : pc.d + (slot - pc.n_heads) * pc.head_dim);
+    for (uint p = gl_LocalInvocationID.x; p < half_hd; p += 64u) {
+        uint pp = p < quarter ? pos[2u * tok] : pos[2u * tok + 1u];
+        uint j = p < quarter ? p : p - quarter;
+        float theta = float(pp) * pow(pc.freq_base, -float(j) / float(quarter));
+        float c = cos(theta);
+        float s = sin(theta);
+        float x0 = qkv[base + p];
+        float x1 = qkv[base + p + half_hd];
+        qkv[base + p] = x0 * c - x1 * s;
+        qkv[base + p + half_hd] = x0 * s + x1 * c;
+    }
+}

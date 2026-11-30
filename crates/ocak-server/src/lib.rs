@@ -69,7 +69,7 @@ impl Default for ServerConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|&v| v >= 8)
-                .unwrap_or(256),
+                .unwrap_or(512),
         }
     }
 }
