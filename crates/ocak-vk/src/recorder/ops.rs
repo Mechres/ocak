@@ -755,6 +755,44 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
+    /// `rope_imrope` for `batch` tokens whose (t, h, w) ids are in `pos` (`[batch][3]` i32); e = 0.
+    pub fn rope_imrope_batch(
+        &mut self,
+        q: &Buffer,
+        q_off: u64,
+        k: &Buffer,
+        k_off: u64,
+        pos: &Buffer,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        n_rot: u32,
+        sections: [u32; 4],
+        freq_base: f32,
+        batch: u32,
+    ) {
+        let pc = [
+            off_u32(q_off),
+            off_u32(k_off),
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            n_rot,
+            freq_base.to_bits(),
+            sections[0],
+            sections[1],
+            sections[2],
+            sections.iter().sum::<u32>().max(1),
+        ];
+        self.dispatch_raw(
+            &self.ctx.pipelines.rope_imrope_batch,
+            &[q.buf, k.buf, pos.buf],
+            bytemuck::cast_slice(&pc),
+            n_heads + n_kv_heads,
+            batch,
+            1,
+        );
+    }
     /// LayerNorm with bias of `rows` rows of width `n` (`x` and `out` must be different buffers).
     pub fn layernorm_rows(
         &mut self,

@@ -114,6 +114,11 @@ pub struct VkExec {
     rope_factors: Buffer,
     /// Qwen3-VL: DeepStack features of the image patch being processed (one `n_embd` vector per tapped layer).
     ds_buf: Buffer,
+    /// Batched image prefill: DeepStack features as `[layer][token][n_embd]` and (t, h, w) ids per token.
+    ds_batch_buf: Buffer,
+    img_pos_buf: Buffer,
+    /// Set while an image batch is recorded: `x` already holds the embeddings, RoPE uses `img_pos_buf`.
+    image_batch: Option<usize>,
     /// KV slot -> RoPE position offset (see `Executor::set_rope_delta`).
     rope_delta: i64,
     pending_image: Option<([i32; 3], Vec<f32>)>,
@@ -509,6 +514,9 @@ impl VkExec {
             out_norm,
             rope_factors,
             ds_buf: mk(cfg.n_deepstack.max(1) * cfg.n_embd)?,
+            ds_batch_buf: mk(cfg.n_deepstack.max(1) * pb * cfg.n_embd)?,
+            img_pos_buf: mk(pb * 3)?,
+            image_batch: None,
             rope_delta: 0,
             pending_image: None,
             head_gate_buf,
@@ -1427,6 +1435,87 @@ impl Executor for VkExec {
         Ok(())
     }
 
+    fn forward_image_batch(
+        &mut self,
+        embds: &[&[f32]],
+        deepstack: &[Vec<&[f32]>],
+        pos0: usize,
+        rope: &[[i32; 3]],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        let ne = self.cfg.n_embd;
+        let n_ds = self.cfg.n_deepstack;
+        if self.cfg.rope_sections.is_none()
+            || embds.len() != rope.len()
+            || embds.len() != deepstack.len()
+            || embds.iter().any(|e| e.len() != ne)
+            || deepstack.iter().any(|d| d.len() != n_ds || d.iter().any(|v| v.len() != ne))
+        {
+            return Err(EngineError::Unsupported("image batch does not fit this model".into()));
+        }
+        if embds.len() <= 1 || self.cfg.is_hybrid {
+            for i in 0..embds.len() {
+                let last = i + 1 == embds.len();
+                self.forward_image_embd(
+                    embds[i],
+                    &deepstack[i],
+                    pos0 + i,
+                    rope[i],
+                    page_table,
+                    Out {
+                        logits: last && out.logits,
+                        hidden: last && out.hidden,
+                    },
+                )?;
+            }
+            return Ok(());
+        }
+        if page_table.len() > self.max_pages {
+            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
+        }
+        self.upload_pt(page_table)?;
+        let chunk_max = self.prefill_chunk.min(self.prefill_max).max(1);
+        let mut offset = 0usize;
+        while offset < embds.len() {
+            let n = (embds.len() - offset).min(chunk_max);
+            let flat: Vec<f32> = embds[offset..offset + n].iter().flat_map(|e| e.iter().copied()).collect();
+            self.ctx
+                .upload(&self.x, 0, bytemuck::cast_slice(&flat))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            for k in 0..n_ds {
+                let layer: Vec<f32> = (0..n).flat_map(|i| deepstack[offset + i][k].iter().copied()).collect();
+                self.ctx
+                    .upload(
+                        &self.ds_batch_buf,
+                        (k * self.prefill_max * ne * 4) as u64,
+                        bytemuck::cast_slice(&layer),
+                    )
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+            }
+            let ids: Vec<i32> = rope[offset..offset + n].iter().flat_map(|r| r.iter().copied()).collect();
+            self.ctx
+                .upload(&self.img_pos_buf, 0, bytemuck::cast_slice(&ids))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            let last = offset + n == embds.len();
+            self.image_batch = Some(n_ds);
+            let dummy = vec![0u32; n];
+            let r = self.forward_batch_chunk(
+                &dummy,
+                pos0 + offset,
+                Out {
+                    logits: last && out.logits,
+                    hidden: last && out.hidden,
+                },
+                None,
+            );
+            self.image_batch = None;
+            r?;
+            offset += n;
+        }
+        Ok(())
+    }
+
     fn forward_image_embd(
         &mut self,
         embd: &[f32],
@@ -2033,13 +2122,15 @@ impl VkExec {
         let batch = chunk.len() as u32;
         let ne = c.n_embd as u32;
         let qd = (c.n_head * c.head_dim) as u32;
+        let l_start = layers.start;
+        let image_n_ds = self.image_batch;
         // Recurrent-state snapshot slots are numbered over the non-attention layers.
         let mut rec_snap_idx = self.layers[..layers.start]
             .iter()
             .filter(|l| !matches!(l.mixer, VkMixer::FullAttn { .. }))
             .count();
 
-        if layers.start == 0 {
+        if layers.start == 0 && image_n_ds.is_none() {
             for (b, &tok) in chunk.iter().enumerate() {
                 rec.embed(self.embd.ty, &self.embd.buf, tok, &self.x, (b * c.n_embd) as u64, ne);
             }
@@ -2116,22 +2207,39 @@ impl VkExec {
                         }
                         rec.barrier();
                     }
-                    rec.rope_ext_batch(
-                        &self.q,
-                        0,
-                        &self.k,
-                        0,
-                        &self.rope_factors,
-                        *use_rope_factors,
-                        c.n_head as u32,
-                        *n_head_kv,
-                        c.head_dim as u32,
-                        c.n_rot as u32,
-                        (pos0 as i64 + self.rope_delta) as u32,
-                        *rope_base,
-                        c.rope_mode,
-                        batch,
-                    );
+                    if let (Some(_), Some(sec)) = (image_n_ds, c.rope_sections) {
+                        rec.rope_imrope_batch(
+                            &self.q,
+                            0,
+                            &self.k,
+                            0,
+                            &self.img_pos_buf,
+                            c.n_head as u32,
+                            *n_head_kv,
+                            c.head_dim as u32,
+                            c.n_rot as u32,
+                            [sec[0] as u32, sec[1] as u32, sec[2] as u32, sec[3] as u32],
+                            *rope_base,
+                            batch,
+                        );
+                    } else {
+                        rec.rope_ext_batch(
+                            &self.q,
+                            0,
+                            &self.k,
+                            0,
+                            &self.rope_factors,
+                            *use_rope_factors,
+                            c.n_head as u32,
+                            *n_head_kv,
+                            c.head_dim as u32,
+                            c.n_rot as u32,
+                            (pos0 as i64 + self.rope_delta) as u32,
+                            *rope_base,
+                            c.rope_mode,
+                            batch,
+                        );
+                    }
                     rec.barrier();
                     let kv_off = *kv_layer_idx as u64 * self.layer_stride;
                     rec.kv_write_batch(
@@ -2371,6 +2479,15 @@ impl VkExec {
             if let Some(pfn) = &l.post_ffw_norm {
                 rec.rms_norm_batch(&self.o, 0, pfn, 0, &self.o, 0, ne, c.eps, batch);
                 rec.barrier();
+            }
+            if let Some(n_ds) = image_n_ds {
+                let abs_li = l_start + li;
+                if abs_li < n_ds {
+                    // DeepStack: x += o + ds[layer] (folded into o so the fused add + norm stays exact).
+                    let off = (abs_li * self.prefill_max * c.n_embd) as u64;
+                    rec.add(&self.o, 0, &self.ds_batch_buf, off, batch * ne);
+                    rec.barrier();
+                }
             }
             if let Some(next) = layer_list.get(li + 1) {
                 rec.add_rms_norm_batch(&self.x, 0, &self.o, 0, &next.attn_norm, 0, &self.xn, 0, ne, c.eps, batch);

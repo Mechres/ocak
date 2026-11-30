@@ -130,7 +130,7 @@ Decided against, or not possible here, with the reason:
   kernel APIs; a shared layer-graph description would remove it but touches every hot path and both
   benchmarks' tuning. Not done.
 - **Vision (Qwen3-VL)**: the HIP graph executor has no image path (vision models load on Vulkan when
-  `--backend hip`), image patches are prefilled one token at a time (about 4 ms each on Vulkan), and image
-  requests skip speculation and slot batching. See docs/VISION-PLAN.md.
+  `--backend hip`), image requests skip speculation and slot batching, and the GPU vision encoder only handles
+  64-wide attention heads (Qwen3-VL 2B/4B; the 8B's 72-wide heads use the CPU encoder, ~15 s for 484 tokens). See docs/VISION-PLAN.md.
 - **Intel and NVIDIA GPUs**: never run (no hardware here). The Vulkan path pins subgroup sizes, which is
   the part most likely to need work there; HIP is AMD-only.

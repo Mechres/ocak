@@ -2374,22 +2374,27 @@ impl NativeEngine {
                 let img = &images[sp.image];
                 let start = sp.start as i64 + delta_at(sp.start);
                 let cols = img.grid.1;
-                for i in (pos - sp.start)..img.main.len() {
-                    let ds: Vec<&[f32]> = img.deepstack.iter().map(|t| t[i].as_slice()).collect();
-                    let rope = [start as i32, (start + (i / cols) as i64) as i32, (start + (i % cols) as i64) as i32];
-                    let slot = sp.start + i;
-                    self.exec.forward_image_embd(
-                        &img.main[i],
-                        &ds,
-                        slot,
-                        rope,
-                        pages,
-                        Out {
-                            logits: slot + 1 == n,
-                            hidden: false,
-                        },
-                    )?;
-                }
+                let range = (pos - sp.start)..img.main.len();
+                let embds: Vec<&[f32]> = range.clone().map(|i| img.main[i].as_slice()).collect();
+                let ds: Vec<Vec<&[f32]>> = range
+                    .clone()
+                    .map(|i| img.deepstack.iter().map(|t| t[i].as_slice()).collect())
+                    .collect();
+                let rope: Vec<[i32; 3]> = range
+                    .map(|i| [start as i32, (start + (i / cols) as i64) as i32, (start + (i % cols) as i64) as i32])
+                    .collect();
+                let last = sp.start + img.main.len() == n;
+                self.exec.forward_image_batch(
+                    &embds,
+                    &ds,
+                    pos,
+                    &rope,
+                    pages,
+                    Out {
+                        logits: last,
+                        hidden: false,
+                    },
+                )?;
                 pos = sp.start + img.main.len();
             } else {
                 let end = spans.iter().map(|sp| sp.start).find(|&s| s > pos).unwrap_or(n);

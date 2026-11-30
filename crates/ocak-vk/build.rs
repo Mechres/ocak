@@ -42,6 +42,7 @@ fn main() {
         "mul_head_sigmoid",
         "rope_ext",
         "rope_imrope",
+        "rope_imrope_batch",
         "layernorm_rows",
         "bias_act",
         "rope_vision",

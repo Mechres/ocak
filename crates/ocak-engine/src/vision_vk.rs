@@ -84,6 +84,14 @@ fn up_lin(ctx: &Arc<VkContext>, g: &GgufFile, base: &str) -> Result<GLin, Engine
 impl Qwen3VlVkEncoder {
     pub fn load(mmproj_path: impl AsRef<Path>) -> Result<Self, EngineError> {
         let cpu = Qwen3VlEncoder::load(mmproj_path)?;
+        let (d, n_head, _) = cpu.dims();
+        if d / n_head != 64 {
+            // The attention kernel is written for 64-wide heads; the caller falls back to the CPU encoder.
+            return Err(EngineError::Unsupported(format!(
+                "GPU encoder needs head_dim 64, got {}",
+                d / n_head
+            )));
+        }
         let ctx = VkContext::new().map_err(be)?;
         let g = Arc::clone(cpu.gguf());
         let mut blocks = Vec::new();

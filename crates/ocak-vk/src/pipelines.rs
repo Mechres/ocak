@@ -48,6 +48,7 @@ pub(crate) struct Pipelines {
     pub(crate) mul_head_sigmoid: PipelineBundle,
     pub(crate) rope_ext: PipelineBundle,
     pub(crate) rope_imrope: PipelineBundle,
+    pub(crate) rope_imrope_batch: PipelineBundle,
     pub(crate) layernorm_rows: PipelineBundle,
     pub(crate) bias_act: PipelineBundle,
     pub(crate) rope_vision: PipelineBundle,
@@ -153,6 +154,7 @@ impl Pipelines {
             &self.mul_head_sigmoid,
             &self.rope_ext,
             &self.rope_imrope,
+            &self.rope_imrope_batch,
             &self.layernorm_rows,
             &self.bias_act,
             &self.rope_vision,
@@ -400,6 +402,12 @@ impl Pipelines {
             )?,
             rope_ext: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rope_ext.spv")), "rope_ext", 3, 40)?,
             rope_imrope: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rope_imrope.spv")), "rope_imrope", 2, 60)?,
+            rope_imrope_batch: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/rope_imrope_batch.spv")),
+                "rope_imrope_batch",
+                3,
+                44,
+            )?,
             layernorm_rows: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/layernorm_rows.spv")),
                 "layernorm_rows",

@@ -296,6 +296,33 @@ pub trait Executor: Send {
             "image embeddings are not implemented for this executor".into(),
         ))
     }
+    /// A run of consecutive image patches (KV slots `pos0..`): `embds[i]`, its DeepStack features
+    /// `deepstack[i][k]` and RoPE ids `rope[i]`. The default feeds them one by one.
+    fn forward_image_batch(
+        &mut self,
+        embds: &[&[f32]],
+        deepstack: &[Vec<&[f32]>],
+        pos0: usize,
+        rope: &[[i32; 3]],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        for i in 0..embds.len() {
+            let last = i + 1 == embds.len();
+            self.forward_image_embd(
+                embds[i],
+                &deepstack[i],
+                pos0 + i,
+                rope[i],
+                page_table,
+                Out {
+                    logits: last && out.logits,
+                    hidden: last && out.hidden,
+                },
+            )?;
+        }
+        Ok(())
+    }
     fn logits(&self) -> &[f32];
     /// Final-norm hidden state of the last forward (when requested).
     fn hidden(&self) -> &[f32];
