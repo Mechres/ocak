@@ -152,8 +152,23 @@ pub struct VkExec {
     embd_inv_hadamard: bool,
     hdmd_buf: Buffer,
     rec_snaps: Option<Vec<(Buffer, Option<Buffer>)>>,
+    /// Per-sequence recurrent states for hybrid multi-slot decoding, indexed by slot id.
+    slot_states: Vec<Option<Vec<(Buffer, Option<Buffer>)>>>,
+    slot_scratch: Option<SlotScratch>,
     logits: Vec<f32>,
     hidden: Vec<f32>,
+}
+
+/// One-row scratch for running a recurrent layer's single-token step for one slot of a batch:
+/// the kernels bind whole buffers, so a slot's input rows are copied here and its output copied back.
+struct SlotScratch {
+    qkv_raw: Buffer,
+    alpha: Buffer,
+    beta: Buffer,
+    qkv_conv: Buffer,
+    dn_out: Buffer,
+    bcx: Buffer,
+    xn: Buffer,
 }
 
 fn upload_f32(ctx: &Arc<VkContext>, g: &GgufFile, name: &str) -> Result<Buffer, EngineError> {
@@ -415,6 +430,8 @@ impl VkExec {
             embd_inv_hadamard,
             hdmd_buf,
             rec_snaps: None,
+            slot_states: Vec::new(),
+            slot_scratch: None,
             logits: vec![0.0; cfg.n_vocab],
             hidden: vec![0.0; cfg.n_embd],
             layers,
@@ -704,6 +721,84 @@ impl Executor for VkExec {
         }
     }
 
+    fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+        if !self.cfg.is_hybrid {
+            return Ok(false);
+        }
+        if self.slot_states.len() <= id {
+            self.slot_states.resize_with(id + 1, || None);
+        }
+        if self.slot_states[id].is_some() {
+            return Ok(true);
+        }
+        let mk = |b: u64| self.ctx.create_device_buffer(b);
+        let mut v = Vec::new();
+        for l in &self.layers {
+            let r = match &l.mixer {
+                VkMixer::ShortConv { state, .. } => mk(state.size()).map(|b| Some((b, None))),
+                VkMixer::DeltaNet { conv_state, ssm_state, .. } => match (mk(conv_state.size()), mk(ssm_state.size())) {
+                    (Ok(a), Ok(b)) => Ok(Some((a, Some(b)))),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                },
+                VkMixer::FullAttn { .. } => Ok(None),
+            };
+            match r {
+                Ok(Some(p)) => v.push(p),
+                Ok(None) => {}
+                Err(_) => return Ok(false),
+            }
+        }
+        if self.slot_scratch.is_none() {
+            let (mut qkv, mut al, mut be, mut conv, mut dn) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for l in &self.layers {
+                if let VkMixer::DeltaNet { wqkv, walpha, wbeta, n_v_heads, state_dim, conv_ch, .. } = &l.mixer {
+                    qkv = qkv.max(wqkv.m as u64);
+                    al = al.max(walpha.m as u64);
+                    be = be.max(wbeta.m as u64);
+                    conv = conv.max(*conv_ch as u64);
+                    dn = dn.max((*n_v_heads * *state_dim) as u64);
+                }
+            }
+            let ne = self.cfg.n_embd as u64;
+            let mk4 = |n: u64| self.ctx.create_device_buffer(n * 4);
+            let built = (|| -> Result<SlotScratch, ocak_vk::VkError> {
+                Ok(SlotScratch {
+                    qkv_raw: mk4(qkv.max(1))?,
+                    alpha: mk4(al.max(1))?,
+                    beta: mk4(be.max(1))?,
+                    qkv_conv: mk4(conv.max(1))?,
+                    dn_out: mk4(dn.max(1))?,
+                    bcx: mk4(3 * ne)?,
+                    xn: mk4(ne)?,
+                })
+            })();
+            match built {
+                Ok(sc) => self.slot_scratch = Some(sc),
+                Err(_) => return Ok(false),
+            }
+        }
+        self.slot_states[id] = Some(v);
+        Ok(true)
+    }
+
+    fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+        self.copy_slot_state(id, true)
+    }
+
+    fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+        self.copy_slot_state(id, false)
+    }
+
+    fn slot_state_free(&mut self, id: usize) {
+        if let Some(s) = self.slot_states.get_mut(id) {
+            *s = None;
+        }
+    }
+
+    fn supports_hybrid_slots(&self) -> bool {
+        self.cfg.is_hybrid
+    }
+
     fn supports_recurrent_export(&self) -> bool {
         true
     }
@@ -768,8 +863,15 @@ impl Executor for VkExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if self.cfg.is_hybrid || slots.is_empty() || slots.len() > self.prefill_max {
+        if slots.is_empty() || slots.len() > self.prefill_max {
             return Ok(None);
+        }
+        if self.cfg.is_hybrid {
+            let ready = self.slot_scratch.is_some()
+                && slots.iter().all(|s| matches!(self.slot_states.get(s.rec_slot), Some(Some(_))));
+            if !ready {
+                return Ok(None);
+            }
         }
         // Pack all slots' page tables contiguously into self.pt_buf
         let mut pt_packed = Vec::new();
@@ -812,7 +914,65 @@ impl Executor for VkExec {
             rec.barrier();
         }
 
+        let mut rec_idx = 0usize;
         for (li, l) in self.layers.iter().enumerate() {
+            if !matches!(l.mixer, VkMixer::FullAttn { .. }) {
+                let sc = self.slot_scratch.as_ref().unwrap();
+                match &l.mixer {
+                    VkMixer::ShortConv { in_proj, out_proj, conv_w, l_cache, .. } => {
+                        let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, batch, in_proj.hadamard, None);
+                        rec.qmm(in_proj.ty, &in_proj.buf, 0, xin, xoff, &self.bcx, 0, in_proj.k, in_proj.m, batch);
+                        rec.barrier();
+                        for (b, s) in slots.iter().enumerate() {
+                            let st = &self.slot_states[s.rec_slot].as_ref().unwrap()[rec_idx].0;
+                            rec.copy(&self.bcx, (b * 3 * c.n_embd) as u64, &sc.bcx, 0, 3 * ne);
+                            rec.barrier();
+                            rec.shortconv_step_batch(&sc.bcx, conv_w, st, &sc.xn, ne, *l_cache, 1);
+                            rec.barrier();
+                            rec.copy(&sc.xn, 0, &self.xn, (b * c.n_embd) as u64, ne);
+                            rec.barrier();
+                        }
+                        let (oin, ooff) = self.prepare_hadamard(&mut rec, &self.xn, 0, out_proj.k, batch, out_proj.hadamard, None);
+                        rec.qmm(out_proj.ty, &out_proj.buf, 0, oin, ooff, &self.o, 0, out_proj.k, out_proj.m, batch);
+                        rec.barrier();
+                    }
+                    VkMixer::DeltaNet { wqkv, wgate, walpha, wbeta, wout, conv_w, dt_bias, ssm_a, ssm_norm, n_k_heads, n_v_heads, state_dim, k_conv, conv_ch, .. } => {
+                        let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, batch, wqkv.hadamard || wgate.hadamard, None);
+                        let (ain, aoff) = if walpha.hadamard { (xin, xoff) } else { (&self.xn, 0) };
+                        let (bin, boff) = if wbeta.hadamard { (xin, xoff) } else { (&self.xn, 0) };
+                        rec.qmm(wqkv.ty, &wqkv.buf, 0, xin, xoff, &self.qkv_raw, 0, wqkv.k, wqkv.m, batch);
+                        rec.qmm(wgate.ty, &wgate.buf, 0, xin, xoff, &self.z_buf, 0, wgate.k, wgate.m, batch);
+                        rec.qmm(walpha.ty, &walpha.buf, 0, ain, aoff, &self.alpha_buf, 0, walpha.k, walpha.m, batch);
+                        rec.qmm(wbeta.ty, &wbeta.buf, 0, bin, boff, &self.beta_buf, 0, wbeta.k, wbeta.m, batch);
+                        rec.barrier();
+                        let dn_row = (*n_v_heads * *state_dim) as u64;
+                        for (b, s) in slots.iter().enumerate() {
+                            let (cs, ss) = {
+                                let p = &self.slot_states[s.rec_slot].as_ref().unwrap()[rec_idx];
+                                (&p.0, p.1.as_ref().unwrap())
+                            };
+                            rec.copy(&self.qkv_raw, b as u64 * wqkv.m as u64, &sc.qkv_raw, 0, wqkv.m);
+                            rec.copy(&self.alpha_buf, b as u64 * walpha.m as u64, &sc.alpha, 0, walpha.m);
+                            rec.copy(&self.beta_buf, b as u64 * wbeta.m as u64, &sc.beta, 0, wbeta.m);
+                            rec.barrier();
+                            rec.ssm_conv_silu_batch(&sc.qkv_raw, conv_w, cs, &sc.qkv_conv, *conv_ch, *k_conv, 1);
+                            rec.barrier();
+                            rec.deltanet_step_batch(&sc.qkv_conv, &sc.alpha, &sc.beta, dt_bias, ssm_a, ss, &sc.dn_out, *n_k_heads, *n_v_heads, *state_dim, c.eps, 1);
+                            rec.barrier();
+                            rec.copy(&sc.dn_out, 0, &self.dn_out, b as u64 * dn_row, dn_row as u32);
+                            rec.barrier();
+                        }
+                        rec.gated_rms_norm_batch(&self.dn_out, ssm_norm, &self.z_buf, &self.dn_norm, *n_v_heads, *state_dim, c.eps, batch);
+                        rec.barrier();
+                        let perm = wout.gdn_v_perm.then_some((*n_k_heads, *n_v_heads / *n_k_heads, *state_dim));
+                        let (oin, ooff) = self.prepare_hadamard(&mut rec, &self.dn_norm, 0, wout.k, batch, wout.hadamard, perm);
+                        rec.qmm(wout.ty, &wout.buf, 0, oin, ooff, &self.o, 0, wout.k, wout.m, batch);
+                        rec.barrier();
+                    }
+                    VkMixer::FullAttn { .. } => unreachable!(),
+                }
+                rec_idx += 1;
+            }
             if let VkMixer::FullAttn { wq, wk, wv, wo, bq, bk, bv, q_norm, k_norm, gated_q, n_head_kv, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate_w } = &l.mixer {
                 let kv_dim = (*n_head_kv as usize) * c.head_dim;
                 let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, batch, wq.hadamard || wk.hadamard || wv.hadamard, None);
@@ -975,6 +1135,35 @@ impl Executor for VkExec {
 
     fn logits(&self) -> &[f32] { &self.logits }
     fn hidden(&self) -> &[f32] { &self.hidden }
+}
+
+impl VkExec {
+    /// Copies the working recurrent state to (`to_slot`) or from slot `id`'s state buffers.
+    fn copy_slot_state(&self, id: usize, to_slot: bool) -> Result<(), EngineError> {
+        let Some(Some(slot)) = self.slot_states.get(id) else {
+            return Err(EngineError::Backend(format!("recurrent slot {id} not allocated")));
+        };
+        let mut rec = self.ctx.begin();
+        let mut idx = 0usize;
+        for l in &self.layers {
+            let mut cp = |work: &Buffer, held: &Buffer| {
+                if to_slot { rec.copy_buf_bytes(work, held, work.size()) } else { rec.copy_buf_bytes(held, work, work.size()) }
+            };
+            match &l.mixer {
+                VkMixer::ShortConv { state, .. } => {
+                    cp(state, &slot[idx].0);
+                    idx += 1;
+                }
+                VkMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    cp(conv_state, &slot[idx].0);
+                    cp(ssm_state, slot[idx].1.as_ref().unwrap());
+                    idx += 1;
+                }
+                VkMixer::FullAttn { .. } => {}
+            }
+        }
+        rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))
+    }
 }
 
 impl VkExec {

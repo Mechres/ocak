@@ -10,6 +10,9 @@ pub enum EngineError {
     Context(String),
     #[error("KV cache exhausted")]
     KvExhausted,
+    /// No device memory for another hybrid sequence slot right now; retry once one finishes.
+    #[error("all recurrent-state slots are in use")]
+    SlotsBusy,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -24,6 +27,8 @@ pub struct SlotStep<'a> {
     pub token: u32,
     pub pos: usize,
     pub page_table: &'a [u32],
+    /// Recurrent-state slot of this sequence (hybrid models; see `Executor::slot_state_alloc`).
+    pub rec_slot: usize,
 }
 
 #[cfg(feature = "hip")]
@@ -146,6 +151,25 @@ pub trait Executor: Send {
     /// returning one logits vector per slot when supported.
     fn forward_multi_slot(&mut self, _slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
         Ok(None)
+    }
+    /// Hybrid models: reserves device memory for sequence-slot `id`'s own recurrent state so several
+    /// sequences can be decoded together. False when unsupported or the memory is not available.
+    fn slot_state_alloc(&mut self, _id: usize) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    /// Copies the working recurrent state into slot `id`'s state.
+    fn slot_state_save(&mut self, _id: usize) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported("slot states".into()))
+    }
+    /// Copies slot `id`'s state into the working recurrent state (for single-sequence forwards).
+    fn slot_state_load(&mut self, _id: usize) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported("slot states".into()))
+    }
+    /// Releases slot `id`'s recurrent state.
+    fn slot_state_free(&mut self, _id: usize) {}
+    /// Whether `forward_multi_slot` can decode hybrid models (needs `slot_state_*`).
+    fn supports_hybrid_slots(&self) -> bool {
+        false
     }
     /// Snapshots recurrent (DeltaNet / ShortConv) states for speculative rollback.
     fn snapshot_recurrent(&mut self) -> Result<(), EngineError> {

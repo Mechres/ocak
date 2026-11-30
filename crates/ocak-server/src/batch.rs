@@ -116,7 +116,16 @@ impl BatchCoordinator {
                 )));
                 continue;
             }
-            if !active.engine.supports_multi_slot() {
+            // Hybrid models keep MTP / prompt lookup / prefix snapshots on the single-request path
+            // and switch to slots only when another request for the model is already waiting.
+            let alone = active.engine.slots_only_when_concurrent()
+                && !self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|j| j.model_id == target_model);
+            if !active.engine.supports_multi_slot() || alone {
                 let mut token_tx = first_job.token_tx;
                 let res = active.engine.generate(&first_job.greq, |_, piece| {
                     if piece.is_empty() {
@@ -169,14 +178,19 @@ impl BatchCoordinator {
                             .and_then(|pos| q.remove(pos))
                     };
                     let Some(job) = next_opt else { break };
-                    match active.engine.open_slot(job.greq) {
-                        Ok(slot) => live.push(LiveJob {
-                            slot,
-                            token_tx: job.token_tx,
-                            done_tx: job.done_tx,
-                        }),
+                    let BatchJob { model_id, greq, token_tx, done_tx } = job;
+                    match active.engine.open_slot(greq.clone()) {
+                        Ok(slot) => live.push(LiveJob { slot, token_tx, done_tx }),
+                        Err(ocak_engine::EngineError::SlotsBusy) => {
+                            // No device memory for another hybrid sequence: wait for a slot to finish.
+                            self.queue
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push_front(BatchJob { model_id, greq, token_tx, done_tx });
+                            break;
+                        }
                         Err(e) => {
-                            let _ = job.done_tx.send(Err(e.to_string()));
+                            let _ = done_tx.send(Err(e.to_string()));
                         }
                     }
                 }

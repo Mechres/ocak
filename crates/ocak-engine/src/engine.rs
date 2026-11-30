@@ -179,6 +179,9 @@ pub struct NativeEngine {
     rec: RecSnapCache,
     rec_ok: bool,
     rec_every: usize,
+    /// Free recurrent-state slot ids for hybrid multi-slot decoding.
+    rec_slot_free: Vec<usize>,
+    rec_slot_next: usize,
     prompt_lookup: bool,
     max_ctx: usize,
     backend_name: String,
@@ -382,6 +385,8 @@ impl NativeEngine {
             rec_ok,
             rec: RecSnapCache::new(rec_budget),
             rec_every: rec_every_tokens(),
+            rec_slot_free: Vec::new(),
+            rec_slot_next: 0,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
             max_ctx,
             backend_name,
@@ -402,7 +407,12 @@ impl NativeEngine {
         self.kv_cache_path = path;
         self.kv_cache_loaded = false;
     }
-    pub fn supports_multi_slot(&self) -> bool { !self.cfg.is_hybrid }
+    /// Whether several requests can be decoded together (dense models; hybrid models when the
+    /// executor keeps per-sequence recurrent state).
+    pub fn supports_multi_slot(&self) -> bool { !self.cfg.is_hybrid || self.exec.supports_hybrid_slots() }
+    /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
+    /// slots when requests are actually concurrent.
+    pub fn slots_only_when_concurrent(&self) -> bool { self.cfg.is_hybrid }
 
     pub fn backend_name(&self) -> &str { &self.backend_name }
     pub fn kv_format(&self) -> &'static str { self.kv_format }
@@ -1268,13 +1278,20 @@ impl NativeEngine {
                 }
             }
         }
-        let (cache_n, mut pages) = if self.cfg.is_hybrid {
-            self.exec.reset_recurrent()?;
-            (0usize, Vec::new())
+        let rec_slot = if self.cfg.is_hybrid {
+            match self.acquire_rec_slot()? {
+                Some(id) => Some(id),
+                None => return Err(EngineError::SlotsBusy),
+            }
         } else {
-            let match_slice = if tokens.len() > 1 { &tokens[..tokens.len() - 1] } else { &[] };
-            let pm = self.pager.match_prefix(match_slice);
-            (pm.matched_tokens, pm.pages)
+            None
+        };
+        let (cache_n, mut pages) = match self.match_prefix_for_prompt(&tokens) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(id) = rec_slot { self.release_rec_slot(id); }
+                return Err(e);
+            }
         };
 
         let prompt_len = tokens.len();
@@ -1284,20 +1301,41 @@ impl NativeEngine {
                 Some(p) => pages.push(p),
                 None => {
                     self.pager.release(&pages);
+                    if let Some(id) = rec_slot { self.release_rec_slot(id); }
                     return Err(EngineError::KvExhausted);
                 }
             }
         }
         let t_prefill = Instant::now();
         if cache_n < prompt_len {
-            if let Err(e) = self.exec.forward_batch(&tokens[cache_n..prompt_len], cache_n, &pages, Out { logits: true, hidden: false }) {
+            let snap_points = self.plan_snap_points(&tokens, cache_n);
+            let mut bounds = snap_points;
+            bounds.push(prompt_len);
+            let mut seg_start = cache_n;
+            for &seg_end in &bounds {
+                let is_last = seg_end == prompt_len;
+                let out = Out { logits: is_last, hidden: false };
+                if let Err(e) = self.exec.forward_batch(&tokens[seg_start..seg_end], seg_start, &pages, out) {
+                    self.pager.release(&pages);
+                    if let Some(id) = rec_slot { self.release_rec_slot(id); }
+                    return Err(e);
+                }
+                if !is_last {
+                    self.store_snapshot(&tokens, seg_end);
+                }
+                seg_start = seg_end;
+            }
+        }
+        if let Some(id) = rec_slot {
+            if let Err(e) = self.exec.slot_state_save(id) {
                 self.pager.release(&pages);
+                self.release_rec_slot(id);
                 return Err(e);
             }
         }
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
-        if !self.cfg.is_hybrid {
+        if !self.cfg.is_hybrid || self.rec_ok {
             self.pager.insert_prefix(&tokens, &pages);
         }
 
@@ -1333,6 +1371,7 @@ impl NativeEngine {
             prompt_ms,
             t_dec: Instant::now(),
             done: false,
+            rec_slot,
         })
     }
 
@@ -1424,27 +1463,23 @@ impl NativeEngine {
                         token: *s.tokens.last().unwrap(),
                         pos: s.tokens.len() - 1,
                         page_table: &s.pages,
+                        rec_slot: s.rec_slot.unwrap_or(usize::MAX),
                     }
                 })
                 .collect();
             if let Some(all_logits) = self.exec.forward_multi_slot(&steps)? {
+                if std::env::var("OCAK_SLOT_DEBUG").is_ok() { eprintln!("multi-slot batch of {}", steps.len()); }
                 for (&idx, l) in need_fwd.iter().zip(all_logits) {
                     slots[idx].logits = l;
                     slots[idx].eval_len = slots[idx].tokens.len();
                 }
             } else {
                 for &idx in &need_fwd {
-                    let s = &mut slots[idx];
-                    self.exec.forward(*s.tokens.last().unwrap(), s.tokens.len() - 1, &s.pages, Out { logits: true, hidden: false })?;
-                    s.logits.copy_from_slice(self.exec.logits());
-                    s.eval_len = s.tokens.len();
+                    self.forward_one_slot(&mut slots[idx])?;
                 }
             }
         } else if let Some(&idx) = need_fwd.first() {
-            let s = &mut slots[idx];
-            self.exec.forward(*s.tokens.last().unwrap(), s.tokens.len() - 1, &s.pages, Out { logits: true, hidden: false })?;
-            s.logits.copy_from_slice(self.exec.logits());
-            s.eval_len = s.tokens.len();
+            self.forward_one_slot(&mut slots[idx])?;
         }
 
         Ok(slots.iter().map(|s| s.done).collect())
@@ -1453,6 +1488,9 @@ impl NativeEngine {
     /// Finalizes an `ActiveSlot`, registering its evaluated pages in the Radix KV tree and releasing active refs.
     pub fn close_slot(&mut self, mut slot: ActiveSlot) -> GenResult {
         slot.drain_tail();
+        if let Some(id) = slot.rec_slot.take() {
+            self.release_rec_slot(id);
+        }
         if slot.pager_epoch == self.pager_epoch {
             if !self.cfg.is_hybrid {
                 self.pager.insert_prefix(&slot.tokens[..slot.eval_len.min(slot.tokens.len())], &slot.pages);
@@ -1496,6 +1534,8 @@ pub struct ActiveSlot {
     prompt_ms: f64,
     t_dec: Instant,
     done: bool,
+    /// Recurrent-state slot (hybrid models).
+    rec_slot: Option<usize>,
 }
 
 /// JSON-mode grammar that only starts after the reasoning block: when the prompt ends inside an
@@ -1587,6 +1627,46 @@ fn lookup_draft(tokens: &[u32], k: usize) -> Vec<u32> {
         }
     }
     Vec::new()
+}
+
+impl NativeEngine {
+    /// Reserves a recurrent-state slot (device memory) for a new hybrid sequence; `None` when the
+    /// executor has no memory for another one.
+    fn acquire_rec_slot(&mut self) -> Result<Option<usize>, EngineError> {
+        let id = match self.rec_slot_free.pop() {
+            Some(id) => id,
+            None => {
+                let id = self.rec_slot_next;
+                id
+            }
+        };
+        if !self.exec.slot_state_alloc(id)? {
+            return Ok(None);
+        }
+        if id == self.rec_slot_next {
+            self.rec_slot_next += 1;
+        }
+        Ok(Some(id))
+    }
+
+    fn release_rec_slot(&mut self, id: usize) {
+        self.exec.slot_state_free(id);
+        self.rec_slot_free.push(id);
+    }
+
+    /// One decode step for a single slot through the working state (hybrid: slot state in/out).
+    fn forward_one_slot(&mut self, s: &mut ActiveSlot) -> Result<(), EngineError> {
+        if let Some(id) = s.rec_slot {
+            self.exec.slot_state_load(id)?;
+        }
+        self.exec.forward(*s.tokens.last().unwrap(), s.tokens.len() - 1, &s.pages, Out { logits: true, hidden: false })?;
+        if let Some(id) = s.rec_slot {
+            self.exec.slot_state_save(id)?;
+        }
+        s.logits.copy_from_slice(self.exec.logits());
+        s.eval_len = s.tokens.len();
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2096,5 +2176,109 @@ mod tests {
         eprintln!("drafted {} accepted {}", spec.timings.mtp_drafted, spec.timings.mtp_accepted);
         assert_eq!(plain.text, spec.text);
         assert_eq!(plain.tokens, spec.tokens);
+    }
+
+    /// Hybrid multi-slot decoding: three sequences of different lengths, the third opened while
+    /// the others are mid-decode, must each produce the tokens of their solo `generate` run.
+    #[test]
+    fn hybrid_multi_slot_matches_solo_generate() {
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let model = std::env::var("OCAK_TEST_HYBRID_MODEL")
+            .unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+        if !std::path::Path::new(&model).exists() {
+            return;
+        }
+        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() { BackendKind::Hip } else { BackendKind::Vulkan };
+        let opts = EngineOptions { backend, max_ctx: 2048, kv_pages: 256 };
+        let mk = |p: &str| GenRequest {
+            prompt: p.to_string(),
+            parse_special: false,
+            max_tokens: 24,
+            sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+            stop: Vec::new(),
+            json_mode: false,
+            thinking: None,
+        };
+        let prompts = [
+            "Write the first five prime numbers separated by commas:".to_string(),
+            "The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is".to_string(),
+            "Once upon a time ".repeat(30) + "there was a",
+        ];
+        let mut solo = NativeEngine::load(&model, opts.clone()).unwrap();
+        solo.set_prompt_lookup(false);
+        let want: Vec<Vec<u32>> = prompts
+            .iter()
+            .map(|p| {
+                solo.clear_kv();
+                solo.generate(&mk(p), |_, _| true).unwrap().tokens
+            })
+            .collect();
+        let mut eng = NativeEngine::load(&model, opts).unwrap();
+        assert!(eng.supports_multi_slot(), "hybrid multi-slot should be supported");
+        let mut slots = vec![eng.open_slot(mk(&prompts[0])).unwrap(), eng.open_slot(mk(&prompts[1])).unwrap()];
+        let mut order = vec![0usize, 1];
+        let mut done: Vec<Option<Vec<u32>>> = vec![None, None, None];
+        let mut steps = 0;
+        while !slots.is_empty() {
+            let fin = eng.step_slots(&mut slots, |_, _, _| true).unwrap();
+            steps += 1;
+            if steps == 6 {
+                slots.push(eng.open_slot(mk(&prompts[2])).unwrap());
+                order.push(2);
+                continue;
+            }
+            for i in (0..fin.len()).rev() {
+                if fin[i] {
+                    let id = order.remove(i);
+                    let r = eng.close_slot(slots.remove(i));
+                    done[id] = Some(r.tokens);
+                }
+            }
+        }
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(done[i].as_ref().unwrap(), w, "slot {i} differs from solo generate");
+        }
+    }
+
+    /// Aggregate decode throughput of N concurrent hybrid slots (manual benchmark).
+    #[test]
+    #[ignore = "benchmark"]
+    fn hybrid_multi_slot_throughput() {
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let model = std::env::var("OCAK_TEST_HYBRID_MODEL")
+            .unwrap_or_else(|_| format!("{home}/models/Qwen3.5-4B-Q4_K_M.gguf"));
+        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() { BackendKind::Hip } else { BackendKind::Vulkan };
+        let mut eng = NativeEngine::load(&model, EngineOptions { backend, max_ctx: 2048, kv_pages: 512 }).unwrap();
+        for n in [1usize, 2, 4, 8] {
+            let mut slots: Vec<_> = (0..n)
+                .map(|i| {
+                    eng.open_slot(GenRequest {
+                        prompt: format!("Story number {i}: once upon a time"),
+                        parse_special: false,
+                        max_tokens: 96,
+                        sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+                        stop: Vec::new(),
+                        json_mode: false,
+                        thinking: None,
+                    })
+                    .unwrap()
+                })
+                .collect();
+            let t = std::time::Instant::now();
+            let mut total = 0usize;
+            while !slots.is_empty() {
+                let fin = eng.step_slots(&mut slots, |_, _, _| true).unwrap();
+                for i in (0..fin.len()).rev() {
+                    if fin[i] {
+                        total += eng.close_slot(slots.remove(i)).tokens.len();
+                    }
+                }
+            }
+            eprintln!("slots={n}: {:.1} tok/s aggregate", total as f64 / t.elapsed().as_secs_f64());
+        }
     }
 }
