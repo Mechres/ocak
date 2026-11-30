@@ -364,6 +364,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                 sampler: SamplerParams { temperature: 0.0, ..Default::default() },
                 stop: Vec::new(),
                 json_mode: false,
+                json_schema: None,
                 thinking: None,
             },
             token_tx: Some(slow_tx),
@@ -381,6 +382,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                 sampler: SamplerParams { temperature: 0.0, ..Default::default() },
                 stop: Vec::new(),
                 json_mode: false,
+                json_schema: None,
                 thinking: None,
             },
             token_tx: None,
@@ -409,6 +411,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                     sampler: SamplerParams { temperature: 0.0, ..Default::default() },
                     stop: Vec::new(),
                     json_mode: false,
+                    json_schema: None,
                     thinking: None,
                 },
                 token_tx: None,
@@ -538,4 +541,48 @@ async fn openai_seed_n_and_unsupported_inputs() {
     assert_eq!(texts(&ja), texts(&jb), "same seed must reproduce every choice");
     let idx: Vec<u64> = ja["choices"].as_array().unwrap().iter().map(|c| c["index"].as_u64().unwrap()).collect();
     assert_eq!(idx, vec![0, 1, 2]);
+}
+
+/// `response_format: json_schema` constrains the reply to the schema; a schema the compiler cannot
+/// express is a 400. Skips without the model.
+#[tokio::test]
+async fn openai_json_schema_is_enforced() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model_path = PathBuf::from(&home).join("models/minicpm5-2b-abliterated-Q4_K_M.gguf");
+    if !model_path.exists() {
+        return;
+    }
+    let mut cfg = ServerConfig::default();
+    cfg.models_dirs.push(model_path.parent().unwrap().to_path_buf());
+    let app = build_router(AppState::new(cfg));
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "city": { "enum": ["Paris", "Rome", "Oslo"] },
+            "population_millions": { "type": "number" },
+            "capital": { "type": "boolean" }
+        },
+        "required": ["city", "population_millions", "capital"]
+    });
+    let body = |schema: Value| json!({
+        "model": "minicpm5-2b-abliterated-Q4_K_M",
+        "max_tokens": 80,
+        "temperature": 1.0,
+        "messages": [ { "role": "user", "content": "Tell me about a European city." } ],
+        "response_format": { "type": "json_schema", "json_schema": { "name": "city", "strict": true, "schema": schema } }
+    });
+    for _ in 0..3 {
+        let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(body(schema.clone()))).await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+        let j: Value = serde_json::from_str(&b).unwrap();
+        let content = j["choices"][0]["message"]["content"].as_str().unwrap();
+        let doc: Value = serde_json::from_str(content).unwrap_or_else(|e| panic!("not JSON ({e}): {content:?}"));
+        assert!(["Paris", "Rome", "Oslo"].contains(&doc["city"].as_str().unwrap()), "{content}");
+        assert!(doc["population_millions"].is_number(), "{content}");
+        assert!(doc["capital"].is_boolean(), "{content}");
+        assert_eq!(doc.as_object().unwrap().len(), 3, "{content}");
+    }
+    let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({ "allOf": [ { "type": "string" } ] })))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("allOf"), "{b}");
 }

@@ -57,6 +57,15 @@ tokenizer adds it itself. Message content never becomes control tokens: special-
 by a user (`<|im_end|>`, `</s>`, …) stays plain text. Tool definitions are still folded into the
 messages by the server rather than passed as a `tools` template variable.
 
+**Structured output.** `response_format: {"type": "json_object"}` forces a JSON object. With
+`{"type": "json_schema", "json_schema": {"schema": {...}}}` the reply is constrained to the schema
+(properties are emitted in declared order, only declared properties, `required` honoured). Supported:
+`type` (also as a list), `enum`, `const`, `anyOf` / `oneOf`, `properties` / `required`, `items` with
+`minItems` / `maxItems` (up to 64), local `$ref` (bounded depth) and `nullable`; keywords such as
+`pattern`, `minLength` or numeric bounds are ignored, and an object schema without `properties` accepts
+any JSON object. A schema using something else (`allOf`, an unknown `type`, a `$ref` that recurses
+too deeply, ...) is rejected with a 400 naming the construct.
+
 **Seed, `n`, images.** `seed` (chat and completions) makes sampled replies reproducible. `n` (1-16,
 non-streaming only) returns several choices, run as concurrent requests with seeds `seed`, `seed + 1`,
 ...; `n > 1` with `stream` is rejected. Image parts in messages (`image_url`, `input_image`, Anthropic

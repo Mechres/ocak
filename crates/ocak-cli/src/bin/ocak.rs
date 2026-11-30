@@ -191,6 +191,7 @@ async fn main() -> Result<()> {
                 sampler: SamplerParams { temperature: temp, ..Default::default() },
                 stop: Vec::new(),
                 json_mode: false,
+                json_schema: None,
                 thinking: None,
             };
             let res = eng.generate(&req, |_, piece| {
@@ -253,6 +254,7 @@ async fn main() -> Result<()> {
                     sampler: SamplerParams::greedy(),
                     stop: Vec::new(),
                     json_mode: false,
+                    json_schema: None,
                     thinking: None,
                 },
                 |_, _| true,
@@ -353,6 +355,7 @@ async fn main() -> Result<()> {
                             sampler: SamplerParams { temperature: 0.0, ..Default::default() },
                             stop: Vec::new(),
                             json_mode: false,
+                            json_schema: None,
                             thinking: None,
                         },
                         |_, _| true,
@@ -438,6 +441,7 @@ async fn main() -> Result<()> {
                         sampler: SamplerParams::greedy(),
                         stop: Vec::new(),
                         json_mode: false,
+                        json_schema: None,
                         thinking: None,
                     },
                     |_, _| true,

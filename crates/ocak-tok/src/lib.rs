@@ -1,9 +1,11 @@
 //! GGUF tokenizer (SentencePiece + byte-level BPE), chat templates, thinking budget, and JSON grammar.
 pub mod grammar;
+pub mod schema;
 pub mod template;
 pub mod tokenizer;
 
 pub use grammar::{JsonGrammar, ThinkingGovernor};
+pub use schema::SchemaGrammar;
 pub use template::{ChatMessage, TemplateFamily};
 pub use tokenizer::{IncrementalDetokenizer, TokError, Tokenizer};
 

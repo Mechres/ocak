@@ -134,6 +134,8 @@ pub struct GenRequest {
     pub sampler: SamplerParams,
     pub stop: Vec<String>,
     pub json_mode: bool,
+    /// With `json_mode`: constrain the output to this JSON Schema (see `ocak_tok::SchemaGrammar`).
+    pub json_schema: Option<std::sync::Arc<serde_json::Value>>,
     pub thinking: Option<ThinkingCfg>,
 }
 
@@ -747,7 +749,7 @@ impl NativeEngine {
         }
         let mut detok = IncrementalDetokenizer::new();
         let in_think = self.prompt_in_think(&tokens);
-        let mut json_g = req.json_mode.then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>")));
+        let mut json_g = req.json_mode.then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>"), req.json_schema.as_deref()));
         let mut think_gov = req.thinking.as_ref().and_then(|tc| {
             let open = self.tokenizer.token_id("<think>")?;
             let close = self.tokenizer.token_id("</think>")?;
@@ -1372,7 +1374,7 @@ impl NativeEngine {
             sampler.accept(t);
         }
         let in_think = self.prompt_in_think(&tokens);
-        let json_g = req.json_mode.then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>")));
+        let json_g = req.json_mode.then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>"), req.json_schema.as_deref()));
         let think_gov = req.thinking.as_ref().and_then(|tc| {
             let open = self.tokenizer.token_id("<think>")?;
             let close = self.tokenizer.token_id("</think>")?;
@@ -1569,15 +1571,47 @@ pub struct ActiveSlot {
 /// JSON-mode grammar that only starts after the reasoning block: when the prompt ends inside an
 /// open `<think>` (templates that open it for the model), the model must be free to think and
 /// to emit `</think>`; the JSON constraint applies to the answer after it.
+enum JsonG {
+    Free(JsonGrammar),
+    Schema(ocak_tok::SchemaGrammar),
+}
+
+impl JsonG {
+    fn mask_logits(&self, tok: &Tokenizer, logits: &mut [f32]) {
+        match self {
+            JsonG::Free(g) => g.mask_logits(tok, logits),
+            JsonG::Schema(g) => g.mask_logits(tok, logits),
+        }
+    }
+    fn feed_byte(&mut self, b: u8) {
+        match self {
+            JsonG::Free(g) => {
+                g.feed_byte(b);
+            }
+            JsonG::Schema(g) => {
+                g.feed_byte(b);
+            }
+        }
+    }
+}
+
 struct JsonGate {
-    g: JsonGrammar,
+    g: JsonG,
     /// `</think>` id while the generation is still inside the reasoning block.
     wait_close: Option<u32>,
 }
 
 impl JsonGate {
-    fn new(prompt_in_think: bool, think_close: Option<u32>) -> Self {
-        Self { g: JsonGrammar::new_object(), wait_close: think_close.filter(|_| prompt_in_think) }
+    fn new(prompt_in_think: bool, think_close: Option<u32>, schema: Option<&serde_json::Value>) -> Self {
+        let g = match schema.map(ocak_tok::SchemaGrammar::new) {
+            Some(Ok(g)) => JsonG::Schema(g),
+            Some(Err(e)) => {
+                eprintln!("ocak: json_schema not enforced ({e}); constraining to a JSON object");
+                JsonG::Free(JsonGrammar::new_object())
+            }
+            None => JsonG::Free(JsonGrammar::new_object()),
+        };
+        Self { g, wait_close: think_close.filter(|_| prompt_in_think) }
     }
 
     fn mask_logits(&self, tok: &Tokenizer, logits: &mut [f32]) {
@@ -2062,6 +2096,7 @@ mod tests {
             sampler: SamplerParams { temperature: 0.0, ..Default::default() },
             stop: Vec::new(),
             json_mode: false,
+            json_schema: None,
             thinking: None,
         };
         let (mem_text, mem_cache_n) = {
@@ -2103,6 +2138,7 @@ mod tests {
             sampler: SamplerParams { temperature: 0.0, ..Default::default() },
             stop: Vec::new(),
             json_mode: false,
+            json_schema: None,
             thinking: None,
         };
         let base = "The quick brown fox jumps over the lazy dog. ".repeat(40);
@@ -2159,6 +2195,7 @@ mod tests {
             sampler: SamplerParams { temperature: 0.0, ..Default::default() },
             stop: Vec::new(),
             json_mode: false,
+            json_schema: None,
             thinking: None,
         };
         let mut eng = NativeEngine::load(&model, opts).unwrap();
@@ -2200,6 +2237,7 @@ mod tests {
             sampler: SamplerParams { temperature: 0.0, ..Default::default() },
             stop: Vec::new(),
             json_mode: false,
+            json_schema: None,
             thinking: None,
         };
         let mut eng = NativeEngine::load(&model, opts).unwrap();
@@ -2235,6 +2273,7 @@ mod tests {
             sampler: SamplerParams { temperature: 0.0, ..Default::default() },
             stop: Vec::new(),
             json_mode: false,
+            json_schema: None,
             thinking: None,
         };
         let prompts = [
@@ -2300,6 +2339,7 @@ mod tests {
                         sampler: SamplerParams { temperature: 0.0, ..Default::default() },
                         stop: Vec::new(),
                         json_mode: false,
+                        json_schema: None,
                         thinking: None,
                     })
                     .unwrap()

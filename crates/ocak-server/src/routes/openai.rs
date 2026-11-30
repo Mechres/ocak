@@ -276,6 +276,20 @@ pub(crate) async fn chat_completions(
         .and_then(|v| v.as_str())
         .map(|t| t == "json_object" || t == "json_schema")
         .unwrap_or(false);
+    // `response_format: {"type": "json_schema", "json_schema": {"schema": {...}}}` constrains the
+    // output to the schema; a schema the compiler cannot express is a 400, not silently ignored.
+    let json_schema = match req.response_format.as_ref().filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("json_schema")) {
+        Some(rf) => match rf.pointer("/json_schema/schema") {
+            Some(schema) => {
+                if let Err(e) = ocak_tok::SchemaGrammar::new(schema) {
+                    return oai_error(StatusCode::BAD_REQUEST, format!("unsupported json_schema: {e}"));
+                }
+                Some(Arc::new(schema.clone()))
+            }
+            None => return oai_error(StatusCode::BAD_REQUEST, "response_format json_schema needs a json_schema.schema object"),
+        },
+        None => None,
+    };
     let sampler = build_sampler(&st, &entry.id, &req);
     let id = format!("chatcmpl-{}", Uuid::new_v4());
     let created = unix_now();
@@ -325,6 +339,7 @@ pub(crate) async fn chat_completions(
         sampler,
         stop: req.stop,
         json_mode,
+        json_schema,
         thinking: req.reasoning_max_tokens.map(|m| ThinkingCfg { max_tokens: m }),
     };
 
@@ -581,6 +596,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
         sampler: SamplerParams { seed: sampler_seed(req.seed), ..preset_sampler(&st, &entry.id, Some(req.temperature.unwrap_or(0.0)), req.top_p, req.top_k) },
         stop: req.stop,
         json_mode: false,
+        json_schema: None,
         thinking: None,
     };
     let id = format!("cmpl-{}", Uuid::new_v4());
