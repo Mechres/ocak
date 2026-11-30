@@ -13,6 +13,7 @@ pub mod inkling_hip;
 pub mod mtp;
 pub mod sampler;
 pub mod stop;
+pub mod vision;
 #[cfg(feature = "vulkan")]
 pub mod vk_exec;
 pub mod xing_exec;
