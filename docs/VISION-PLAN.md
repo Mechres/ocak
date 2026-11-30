@@ -1,0 +1,53 @@
+# Vision (Qwen3-VL) plan
+
+Status: planning only. Today image parts are rejected with 400 (`routes/openai.rs`, `routes/anthropic.rs`).
+
+## What already exists (reuse)
+
+- `asr.rs` is the template: an `mmproj` GGUF is loaded by an encoder, the encoder output (`Vec<Vec<f32>>`, one
+  `[n_embd]` per position) is fed to the decoder through `Executor::forward_embd` between prefix and suffix tokens
+  (`NativeEngine::generate_multimodal_greedy`). Both Vulkan and HIP executors implement `forward_embd`.
+- `qwen3vl` is already a supported decoder architecture (ASR uses it), `catalog.rs` already flags `mmproj-*` files,
+  and `ensure_asr` shows how the server loads and budgets a second GGUF.
+
+## What is missing
+
+1. **DeepStack.** `config.rs` rejects `qwen3vl` with `n_deepstack_layers > 0`, which is what Qwen3-VL has. Visual
+   features from several ViT layers are added to the hidden state of the first N decoder layers at the image
+   token positions. Needs a per-position "extra add" input in both executors' layer loops (after layers 0..N-1).
+2. **M-RoPE.** Image tokens need 3-component position ids (t, h, w) with the interleaved section layout from
+   `rope.dimension_sections`; text tokens use t=h=w. Needs a position-id vector per token in the RoPE kernels
+   (Vulkan + HIP + CPU) instead of one scalar `pos`, and the KV position bookkeeping after an image (next text
+   position = max position used + 1, not the token count).
+3. **Vision encoder** (new `vision.rs`): ViT with patch embedding (conv 16x16 as matmul, plus temporal dim 2),
+   learned + 2D-rope position embeddings, 24-27 blocks with LayerNorm/GELU MLP, patch merger (2x2 -> 1) and the
+   DeepStack mergers. Run on CPU first (like `Qwen3AEncoder`), Vulkan later if it is the bottleneck.
+4. **Image pipeline**: decode base64 `data:` URLs / http(s) (PNG, JPEG via the `image` crate or a minimal decoder),
+   smart-resize to multiples of 32 within min/max pixel limits, normalise, patchify.
+5. **Prompt/engine integration**: chat template emits `<|vision_start|><|image_pad|>...<|vision_end|>`; the pad
+   run is replaced by N embeddings. The current engine API takes a token list only, so it needs a prompt made of
+   segments (tokens | embeddings) with real sampling, KV radix cache keys that include an image hash, streaming,
+   logprobs and batching - `generate_multimodal_greedy` is greedy and single request only.
+6. **Server**: parse `image_url` (OpenAI) / `image` (Anthropic) parts, locate `mmproj-*` next to the model,
+   memory accounting for the encoder, `/v1/models` capability flag, remove the 400.
+
+## Order of work (each step testable alone)
+
+1. Get a model: `Qwen3-VL-2B-Instruct` GGUF + `mmproj` (none in `~/models` today). 2B first, 4B/8B after.
+2. Encoder on CPU, checked against llama.cpp `mtmd` embeddings for the same image (cosine > 0.999 per token).
+3. M-RoPE position ids in the CPU reference path, then Vulkan, then HIP. Test: text-only output unchanged
+   (t=h=w must reproduce plain RoPE bit-for-bit).
+4. DeepStack add in the executors. Test: logits for a fixed image prompt vs llama.cpp.
+5. Segment-based prompt in `GenRequest` + sampling/stop/logprobs reuse; radix cache key with image hash.
+6. Server wiring, then `ocak chat --image`, docs, CI test that skips without the model.
+
+## Risks / open questions
+
+- Largest cost is step 3-4: touching the RoPE and layer-loop kernels in three backends and both benchmarks'
+  tuning. Keep the scalar-position fast path untouched for text-only requests.
+- Vision token counts are large (hundreds per image): prefill speed and KV budget on small GPUs; cap image
+  resolution by default and expose it as a setting.
+- Concurrent batching (`step_slots`) has to accept slots whose prompt contains embeddings; start with images
+  only on the single-slot path and fall back to it when a request carries an image.
+- Other multimodal families (Qwen3.5 / Gemma-style) are out of scope; the segment-prompt design should not
+  hard-code Qwen3-VL, but only Qwen3-VL is verified.
