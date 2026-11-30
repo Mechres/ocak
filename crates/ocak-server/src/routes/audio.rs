@@ -1,4 +1,5 @@
 //! Audio transcription (native Qwen3-ASR, or a llama-server bridge).
+use crate::*;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -8,7 +9,6 @@ use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
-use crate::*;
 
 /// Value of a simple text field `name` in a multipart/form-data body.
 pub(crate) fn multipart_field(body: &[u8], name: &str) -> Option<String> {
@@ -22,11 +22,7 @@ pub(crate) fn multipart_field(body: &[u8], name: &str) -> Option<String> {
     (!v.is_empty() && v.len() < 256).then(|| v.to_string())
 }
 
-pub(crate) async fn audio_transcriptions(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     // The multipart `model` field picks the model; otherwise any ASR model in the catalog.
     let requested = multipart_field(&body, "model");
@@ -34,7 +30,11 @@ pub(crate) async fn audio_transcriptions(
         .as_deref()
         .and_then(|m| st.find_model(m))
         .or_else(|| st.find_model("Qwen3-ASR-1.7B"))
-        .or_else(|| st.catalog.iter().find(|e| !e.is_mmproj && e.id.to_ascii_lowercase().contains("asr")))
+        .or_else(|| {
+            st.catalog
+                .iter()
+                .find(|e| !e.is_mmproj && e.id.to_ascii_lowercase().contains("asr"))
+        })
         .cloned();
     let Some(entry) = entry else {
         return oai_error(StatusCode::NOT_FOUND, "no ASR model found in the model catalog");
@@ -92,8 +92,17 @@ pub(crate) async fn audio_transcriptions(
             Ok((code, b)) => {
                 // The bridge's reply is JSON (default) or plain text (response_format=text);
                 // say which instead of sending application/octet-stream.
-                let ct = if b.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{') { "application/json" } else { "text/plain; charset=utf-8" };
-                (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY), [(axum::http::header::CONTENT_TYPE, ct)], b).into_response()
+                let ct = if b.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{') {
+                    "application/json"
+                } else {
+                    "text/plain; charset=utf-8"
+                };
+                (
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+                    [(axum::http::header::CONTENT_TYPE, ct)],
+                    b,
+                )
+                    .into_response()
             }
             Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
         },

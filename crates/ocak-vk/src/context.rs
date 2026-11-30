@@ -1,9 +1,9 @@
 //! Device setup (`VkContext`), uploads / downloads and the shared execution state.
+use crate::*;
 use ash::{vk, Device, Entry, Instance};
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use crate::*;
 
 pub(crate) struct ExecState {
     pub(crate) cmd_pool: vk::CommandPool,
@@ -55,7 +55,6 @@ pub struct VkContext {
     pub(crate) ts_period_ns: f64,
 }
 
-
 pub(crate) const MIXED_DOT_EXT: &CStr = c"VK_VALVE_shader_mixed_float_dot_product";
 
 /// VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE (not in ash 0.38).
@@ -89,7 +88,12 @@ pub(crate) const ATTN_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
 /// (override with `OCAK_ATTN_SPLIT_MIN` for tuning / A-B testing).
 pub(crate) fn attn_split_min_tokens() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_ATTN_SPLIT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
+    *V.get_or_init(|| {
+        std::env::var("OCAK_ATTN_SPLIT_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128)
+    })
 }
 /// Tokens per split-K chunk.
 /// GQA split-K decode attention (attention_split_gqa.comp) is on unless OCAK_ATTN_GQA=0.
@@ -102,7 +106,13 @@ pub(crate) fn attn_gqa_enabled() -> bool {
 /// are split across several workgroups.
 pub(crate) fn attn_gqa_hpw() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| if std::env::var("OCAK_ATTN_GQA_HPW").ok().as_deref() == Some("8") { 8 } else { 4 })
+    *V.get_or_init(|| {
+        if std::env::var("OCAK_ATTN_GQA_HPW").ok().as_deref() == Some("8") {
+            8
+        } else {
+            4
+        }
+    })
 }
 
 /// Tokens per GQA split-K workgroup: about 40 splits per context, at least 32 tokens
@@ -112,7 +122,13 @@ pub(crate) fn attn_gqa_hpw() -> u32 {
 /// chain. Measured on minicpm5 / Qwen3.5 at 512-1900 tokens.
 pub(crate) fn attn_gqa_chunk(n_t: u32) -> u32 {
     static C: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let c = *C.get_or_init(|| std::env::var("OCAK_ATTN_GQA_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(32).max(4));
+    let c = *C.get_or_init(|| {
+        std::env::var("OCAK_ATTN_GQA_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(32)
+            .max(4)
+    });
     c.max(n_t.div_ceil(40))
 }
 
@@ -121,7 +137,13 @@ pub(crate) fn attn_gqa_chunk(n_t: u32) -> u32 {
 /// chain short; the split count is capped at 256 so the merge pass stays cheap at long context.
 pub(crate) fn attn_split_chunk(n_t: u32) -> u32 {
     static MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let min = *MIN.get_or_init(|| std::env::var("OCAK_ATTN_SPLIT_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(64).max(8));
+    let min = *MIN.get_or_init(|| {
+        std::env::var("OCAK_ATTN_SPLIT_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64)
+            .max(8)
+    });
     min.max(n_t.div_ceil(256))
 }
 
@@ -136,7 +158,6 @@ pub const fn q8_kv_row_words(n_kv_heads: usize, head_dim: usize) -> usize {
     n_kv_heads * head_dim.div_ceil(32) * 9
 }
 pub(crate) const MAX_DESC_SETS: u32 = 65536;
-
 
 impl VkContext {
     pub fn new() -> Result<Arc<Self>, VkError> {
@@ -186,8 +207,12 @@ impl VkContext {
                     .max()
                     .unwrap_or(0);
                 let mut score = 0i32;
-                if props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU { score += 100; }
-                if props.vendor_id == 0x1002 { score += 50; }
+                if props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
+                    score += 100;
+                }
+                if props.vendor_id == 0x1002 {
+                    score += 50;
+                }
                 if best.as_ref().is_none_or(|b| score > b.5) {
                     best = Some((pd, qf, name, sg.subgroup_size, vram, score));
                 }
@@ -196,9 +221,9 @@ impl VkContext {
             let mem_props = instance.get_physical_device_memory_properties(phys);
 
             let exts = instance.enumerate_device_extension_properties(phys)?;
-            let has_push_desc_ext = exts.iter().any(|e| {
-                CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::push_descriptor::NAME
-            });
+            let has_push_desc_ext = exts
+                .iter()
+                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::push_descriptor::NAME);
             let use_push_desc = if has_push_desc_ext {
                 let mut pd_props = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pd_props);
@@ -217,7 +242,10 @@ impl VkContext {
                 && std::env::var("OCAK_NO_FDOT2").is_err()
                 && {
                     let mut q = MixedDotFeatures::default();
-                    let mut f2 = vk::PhysicalDeviceFeatures2 { p_next: &mut q as *mut MixedDotFeatures as *mut std::ffi::c_void, ..Default::default() };
+                    let mut f2 = vk::PhysicalDeviceFeatures2 {
+                        p_next: &mut q as *mut MixedDotFeatures as *mut std::ffi::c_void,
+                        ..Default::default()
+                    };
                     instance.get_physical_device_features2(phys, &mut f2);
                     q.f16_acc32 != 0
                 };
@@ -264,7 +292,10 @@ impl VkContext {
                 .shader_integer_dot_product(true)
                 .subgroup_size_control(sg_policy != Sg32Policy::None);
             let mut feat2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat12).push_next(&mut feat13);
-            let mut mixed = MixedDotFeatures { f16_acc32: 1, ..Default::default() };
+            let mut mixed = MixedDotFeatures {
+                f16_acc32: 1,
+                ..Default::default()
+            };
             if has_mixed_dot {
                 mixed.p_next = feat2.p_next;
                 feat2.p_next = &mut mixed as *mut MixedDotFeatures as *mut std::ffi::c_void;
@@ -301,24 +332,34 @@ impl VkContext {
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(n_sets * 12)];
             let desc_pool = device.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(n_sets)
-                    .pool_sizes(&pool_sizes),
+                &vk::DescriptorPoolCreateInfo::default().max_sets(n_sets).pool_sizes(&pool_sizes),
                 None,
             )?;
             let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
             let up_cmd_vec = device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default().command_pool(cmd_pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2),
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(2),
             )?;
             let up_cmds = [up_cmd_vec[0], up_cmd_vec[1]];
-            let up_fences = [device.create_fence(&vk::FenceCreateInfo::default(), None)?, device.create_fence(&vk::FenceCreateInfo::default(), None)?];
+            let up_fences = [
+                device.create_fence(&vk::FenceCreateInfo::default(), None)?,
+                device.create_fence(&vk::FenceCreateInfo::default(), None)?,
+            ];
 
             // Host-cached staging when available: downloads (e.g. 1 MB of logits per sampled token)
             // read it back on the CPU, and uncached (write-combined) memory reads at ~200 MB/s.
             let staging_usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
             let host_cc = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let (staging_buf, staging_mem) = alloc_raw_buffer(&device, &mem_props, STAGING_SIZE, staging_usage, host_cc | vk::MemoryPropertyFlags::HOST_CACHED)
-                .or_else(|_| alloc_raw_buffer(&device, &mem_props, STAGING_SIZE, staging_usage, host_cc))?;
+            let (staging_buf, staging_mem) = alloc_raw_buffer(
+                &device,
+                &mem_props,
+                STAGING_SIZE,
+                staging_usage,
+                host_cc | vk::MemoryPropertyFlags::HOST_CACHED,
+            )
+            .or_else(|_| alloc_raw_buffer(&device, &mem_props, STAGING_SIZE, staging_usage, host_cc))?;
             let staging_ptr = device.map_memory(staging_mem, 0, STAGING_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
             let iq_data = ocak_gguf::iq_tables::packed_gpu_table();
             let iq_bytes = bytemuck::cast_slice::<u32, u8>(&iq_data);
@@ -330,7 +371,10 @@ impl VkContext {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )?;
             std::ptr::copy_nonoverlapping(iq_bytes.as_ptr(), staging_ptr, iq_bytes.len());
-            device.begin_command_buffer(cmd_buf, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            device.begin_command_buffer(
+                cmd_buf,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
             let reg = [vk::BufferCopy::default().src_offset(0).dst_offset(0).size(iq_bytes.len() as u64)];
             device.cmd_copy_buffer(cmd_buf, staging_buf, iq_buf, &reg);
             device.end_command_buffer(cmd_buf)?;
@@ -356,7 +400,9 @@ impl VkContext {
             let ts_period_ns = instance.get_physical_device_properties(phys).limits.timestamp_period as f64;
             let qpool = if gpu_profile() {
                 device.create_query_pool(
-                    &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROF_QUERIES),
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(PROF_QUERIES),
                     None,
                 )?
             } else {
@@ -402,9 +448,15 @@ impl VkContext {
         }
     }
 
-    pub fn device_name(&self) -> String { self.device_name.clone() }
-    pub fn subgroup_size(&self) -> u32 { self.subgroup_size }
-    pub fn vram_bytes(&self) -> u64 { self.vram_bytes }
+    pub fn device_name(&self) -> String {
+        self.device_name.clone()
+    }
+    pub fn subgroup_size(&self) -> u32 {
+        self.subgroup_size
+    }
+    pub fn vram_bytes(&self) -> u64 {
+        self.vram_bytes
+    }
 
     pub fn create_device_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
         let size = bytes.max(16);
@@ -413,13 +465,16 @@ impl VkContext {
                 &self.device,
                 &self.mem_props,
                 size,
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )?
         };
-        Ok(Buffer { ctx: Arc::clone(self), buf, mem, size })
+        Ok(Buffer {
+            ctx: Arc::clone(self),
+            buf,
+            mem,
+            size,
+        })
     }
 
     /// Allocates an empty GPU-readable GTT (`HOST_VISIBLE | HOST_COHERENT`) storage buffer.
@@ -430,13 +485,16 @@ impl VkContext {
                 &self.device,
                 &self.mem_props,
                 size,
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             )?
         };
-        Ok(Buffer { ctx: Arc::clone(self), buf, mem, size })
+        Ok(Buffer {
+            ctx: Arc::clone(self),
+            buf,
+            mem,
+            size,
+        })
     }
 
     /// Allocates a GPU-readable GTT (`HOST_VISIBLE | HOST_COHERENT`) storage buffer and copies `data` directly
@@ -454,10 +512,14 @@ impl VkContext {
             let ptr = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
             self.device.unmap_memory(mem);
-            Ok(Buffer { ctx: Arc::clone(self), buf, mem, size })
+            Ok(Buffer {
+                ctx: Arc::clone(self),
+                buf,
+                mem,
+                size,
+            })
         }
     }
-
 
     /// Wait for pipelined uploads still in flight (they use the staging buffer).
     pub(crate) fn drain_async(&self, exec: &mut ExecState) {
@@ -497,13 +559,27 @@ impl VkContext {
                 std::ptr::copy_nonoverlapping(data.as_ptr().add(off), exec.staging_ptr.add(slot * half), chunk);
                 let cb = exec.up_cmds[slot];
                 self.device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-                self.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
-                let region = [vk::BufferCopy::default().src_offset((slot * half) as u64).dst_offset(dst_off + off as u64).size(chunk as u64)];
+                self.device.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let region = [vk::BufferCopy::default()
+                    .src_offset((slot * half) as u64)
+                    .dst_offset(dst_off + off as u64)
+                    .size(chunk as u64)];
                 self.device.cmd_copy_buffer(cb, exec.staging_buf, dst.buf, &region);
                 let bar = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-                self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &bar, &[], &[]);
+                self.device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &bar,
+                    &[],
+                    &[],
+                );
                 self.device.end_command_buffer(cb)?;
                 let bufs = [cb];
                 let si = [vk::SubmitInfo::default().command_buffers(&bufs)];
@@ -523,7 +599,9 @@ impl VkContext {
     }
 
     pub fn upload(&self, dst: &Buffer, dst_off: u64, data: &[u8]) -> Result<(), VkError> {
-        if data.is_empty() { return Ok(()); }
+        if data.is_empty() {
+            return Ok(());
+        }
         assert!(dst_off.saturating_add(data.len() as u64) <= dst.size, "vk upload out of bounds");
         let mut exec = self.exec.lock().unwrap();
         self.drain_async(&mut exec);
@@ -532,7 +610,8 @@ impl VkContext {
             let chunk = (data.len() - off).min(exec.staging_cap as usize);
             unsafe {
                 std::ptr::copy_nonoverlapping(data.as_ptr().add(off), exec.staging_ptr, chunk);
-                self.device.reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())?;
+                self.device
+                    .reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())?;
                 self.device.begin_command_buffer(
                     exec.cmd_buf,
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
@@ -563,7 +642,9 @@ impl VkContext {
     }
 
     pub fn download(&self, src: &Buffer, src_off: u64, out: &mut [u8]) -> Result<(), VkError> {
-        if out.is_empty() { return Ok(()); }
+        if out.is_empty() {
+            return Ok(());
+        }
         assert!(src_off.saturating_add(out.len() as u64) <= src.size, "vk download out of bounds");
         let mut exec = self.exec.lock().unwrap();
         self.drain_async(&mut exec);
@@ -571,7 +652,8 @@ impl VkContext {
         while off < out.len() {
             let chunk = (out.len() - off).min(exec.staging_cap as usize);
             unsafe {
-                self.device.reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())?;
+                self.device
+                    .reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())?;
                 self.device.begin_command_buffer(
                     exec.cmd_buf,
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
@@ -627,7 +709,8 @@ impl VkContext {
         let mut exec = self.exec.lock().unwrap();
         self.drain_async(&mut exec);
         unsafe {
-            self.device.reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())?;
+            self.device
+                .reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())?;
             self.device.begin_command_buffer(
                 exec.cmd_buf,
                 &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
@@ -636,7 +719,15 @@ impl VkContext {
             let bar = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-            self.device.cmd_pipeline_barrier(exec.cmd_buf, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &bar, &[], &[]);
+            self.device.cmd_pipeline_barrier(
+                exec.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &bar,
+                &[],
+                &[],
+            );
             self.device.end_command_buffer(exec.cmd_buf)?;
             self.submit_wait(&exec)?;
         }
@@ -648,23 +739,38 @@ impl VkContext {
         self.drain_async(&mut exec);
         unsafe {
             if self.push_desc.is_none() {
-                self.device.reset_descriptor_pool(exec.desc_pool, vk::DescriptorPoolResetFlags::empty()).unwrap();
+                self.device
+                    .reset_descriptor_pool(exec.desc_pool, vk::DescriptorPoolResetFlags::empty())
+                    .unwrap();
             }
-            self.device.reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty()).unwrap();
-            self.device.begin_command_buffer(
-                exec.cmd_buf,
-                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            ).unwrap();
+            self.device
+                .reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            self.device
+                .begin_command_buffer(
+                    exec.cmd_buf,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .unwrap();
         }
         let mut exec = exec;
         if exec.qpool != vk::QueryPool::null() {
             unsafe { self.device.cmd_reset_query_pool(exec.cmd_buf, exec.qpool, 0, PROF_QUERIES) };
             exec.q_names.clear();
         }
-        Recorder { ctx: self, exec, defer_barriers: false, scratch_cursor: 0, attn_split: true, q8_cursor: 0, q8_cache: None, mmq: mmq_enabled(), flash_attn: true }
+        Recorder {
+            ctx: self,
+            exec,
+            defer_barriers: false,
+            scratch_cursor: 0,
+            attn_split: true,
+            q8_cursor: 0,
+            q8_cache: None,
+            mmq: mmq_enabled(),
+            flash_attn: true,
+        }
     }
 }
-
 
 impl Drop for VkContext {
     fn drop(&mut self) {

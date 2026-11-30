@@ -6,21 +6,23 @@ pub mod engine;
 pub mod exec;
 #[cfg(feature = "hip")]
 pub mod hip_exec;
-#[cfg(feature = "hip")]
-pub mod inkling_hip;
-#[cfg(feature = "hip")]
-pub mod xing_hip;
 #[cfg(feature = "vulkan")]
 pub mod inkling_exec;
+#[cfg(feature = "hip")]
+pub mod inkling_hip;
 pub mod mtp;
 pub mod sampler;
 pub mod stop;
-pub mod xing_exec;
 #[cfg(feature = "vulkan")]
 pub mod vk_exec;
+pub mod xing_exec;
+#[cfg(feature = "hip")]
+pub mod xing_hip;
 
 pub use config::ModelConfig;
-pub use engine::{ActiveSlot, BackendKind, EngineOptions, FinishReason, GenRequest, GenResult, NativeEngine, TokenLogprob, ThinkingCfg, Timings};
+pub use engine::{
+    ActiveSlot, BackendKind, EngineOptions, FinishReason, GenRequest, GenResult, NativeEngine, ThinkingCfg, Timings, TokenLogprob,
+};
 pub use exec::{EngineError, Executor, Out, SlotStep};
 pub use sampler::{Sampler, SamplerParams};
 

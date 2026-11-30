@@ -23,18 +23,32 @@ pub enum ArrayValue {
 
 #[derive(Debug, Clone)]
 pub enum Value {
-    U8(u8), I8(i8), U16(u16), I16(i16), U32(u32), I32(i32), F32(f32), Bool(bool),
-    Str(String), U64(u64), I64(i64), F64(f64),
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    Bool(bool),
+    Str(String),
+    U64(u64),
+    I64(i64),
+    F64(f64),
     Array(ArrayValue),
 }
 
 impl Value {
     pub fn as_u64(&self) -> Option<u64> {
         Some(match self {
-            Value::U8(v) => *v as u64, Value::U16(v) => *v as u64, Value::U32(v) => *v as u64,
+            Value::U8(v) => *v as u64,
+            Value::U16(v) => *v as u64,
+            Value::U32(v) => *v as u64,
             Value::U64(v) => *v,
-            Value::I8(v) if *v >= 0 => *v as u64, Value::I16(v) if *v >= 0 => *v as u64,
-            Value::I32(v) if *v >= 0 => *v as u64, Value::I64(v) if *v >= 0 => *v as u64,
+            Value::I8(v) if *v >= 0 => *v as u64,
+            Value::I16(v) if *v >= 0 => *v as u64,
+            Value::I32(v) if *v >= 0 => *v as u64,
+            Value::I64(v) if *v >= 0 => *v as u64,
             _ => return None,
         })
     }
@@ -46,10 +60,18 @@ impl Value {
         }
     }
     pub fn as_str(&self) -> Option<&str> {
-        if let Value::Str(s) = self { Some(s) } else { None }
+        if let Value::Str(s) = self {
+            Some(s)
+        } else {
+            None
+        }
     }
     pub fn as_bool(&self) -> Option<bool> {
-        if let Value::Bool(b) = self { Some(*b) } else { None }
+        if let Value::Bool(b) = self {
+            Some(*b)
+        } else {
+            None
+        }
     }
     pub fn display(&self) -> String {
         match self {
@@ -81,9 +103,15 @@ impl TensorInfo {
         self.ne.iter().product()
     }
     /// ne[0] is the contiguous dimension (columns / K).
-    pub fn n_cols(&self) -> usize { self.ne[0] as usize }
-    pub fn n_rows(&self) -> usize { (self.ne[1] * self.ne[2] * self.ne[3]) as usize }
-    pub fn row_bytes(&self) -> usize { self.ty.row_bytes(self.n_cols()).unwrap_or(0) }
+    pub fn n_cols(&self) -> usize {
+        self.ne[0] as usize
+    }
+    pub fn n_rows(&self) -> usize {
+        (self.ne[1] * self.ne[2] * self.ne[3]) as usize
+    }
+    pub fn row_bytes(&self) -> usize {
+        self.ty.row_bytes(self.n_cols()).unwrap_or(0)
+    }
 }
 
 pub struct GgufFile {
@@ -98,7 +126,10 @@ pub struct GgufFile {
     mmap: Mmap,
 }
 
-struct Cur<'a> { b: &'a [u8], p: usize }
+struct Cur<'a> {
+    b: &'a [u8],
+    p: usize,
+}
 
 impl<'a> Cur<'a> {
     fn take(&mut self, n: usize) -> R<&'a [u8]> {
@@ -109,10 +140,18 @@ impl<'a> Cur<'a> {
         self.p += n;
         Ok(s)
     }
-    fn u8(&mut self) -> R<u8> { Ok(self.take(1)?[0]) }
-    fn u16(&mut self) -> R<u16> { Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap())) }
-    fn u32(&mut self) -> R<u32> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
-    fn u64(&mut self) -> R<u64> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
+    fn u8(&mut self) -> R<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> R<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> R<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> R<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
     fn string(&mut self) -> R<String> {
         let n = self.u64()? as usize;
         if n > 256 << 20 || n > self.b.len().saturating_sub(self.p) {
@@ -138,24 +177,33 @@ impl<'a> Cur<'a> {
         })
     }
     fn value(&mut self, ty: u32) -> R<Value> {
-        if ty != 9 { return self.scalar(ty); }
+        if ty != 9 {
+            return self.scalar(ty);
+        }
         let et = self.u32()?;
         let n = self.u64()? as usize;
         let rem = self.b.len().saturating_sub(self.p);
-        if n > 64_000_000 || n > rem { return Err(GgufError::Bad("array too large".into())); }
+        if n > 64_000_000 || n > rem {
+            return Err(GgufError::Bad("array too large".into()));
+        }
         Ok(Value::Array(match et {
             8 => ArrayValue::Strings((0..n).map(|_| self.string()).collect::<R<_>>()?),
-            6 | 12 => ArrayValue::Floats(
-                (0..n).map(|_| self.scalar(et).map(|v| v.as_f64().unwrap())).collect::<R<_>>()?),
+            6 | 12 => ArrayValue::Floats((0..n).map(|_| self.scalar(et).map(|v| v.as_f64().unwrap())).collect::<R<_>>()?),
             9 => return Err(GgufError::Bad("nested arrays".into())),
-            _ => ArrayValue::Ints((0..n).map(|_| {
-                self.scalar(et).map(|v| match v {
-                    Value::Bool(b) => b as i64,
-                    Value::I8(x) => x as i64, Value::I16(x) => x as i64,
-                    Value::I32(x) => x as i64, Value::I64(x) => x,
-                    o => o.as_u64().unwrap_or(0) as i64,
-                })
-            }).collect::<R<_>>()?),
+            _ => ArrayValue::Ints(
+                (0..n)
+                    .map(|_| {
+                        self.scalar(et).map(|v| match v {
+                            Value::Bool(b) => b as i64,
+                            Value::I8(x) => x as i64,
+                            Value::I16(x) => x as i64,
+                            Value::I32(x) => x as i64,
+                            Value::I64(x) => x,
+                            o => o.as_u64().unwrap_or(0) as i64,
+                        })
+                    })
+                    .collect::<R<_>>()?,
+            ),
         }))
     }
 }
@@ -171,9 +219,13 @@ impl GgufFile {
         let file = File::open(&path)?;
         let mmap = unsafe { Mmap::map(&file)? };
         let mut c = Cur { b: &mmap, p: 0 };
-        if c.take(4)? != b"GGUF" { return Err(GgufError::Bad("magic".into())); }
+        if c.take(4)? != b"GGUF" {
+            return Err(GgufError::Bad("magic".into()));
+        }
         let version = c.u32()?;
-        if version != 2 && version != 3 { return Err(GgufError::Bad(format!("version {version}"))); }
+        if version != 2 && version != 3 {
+            return Err(GgufError::Bad(format!("version {version}")));
+        }
         let n_tensors = c.u64()? as usize;
         let n_kv = c.u64()? as usize;
         let rem = c.b.len().saturating_sub(c.p);
@@ -208,9 +260,13 @@ impl GgufFile {
         for _ in 0..n_tensors {
             let name = c.string()?;
             let n_dims = c.u32()?;
-            if n_dims == 0 || n_dims > 4 { return Err(GgufError::Bad(format!("n_dims {n_dims}"))); }
+            if n_dims == 0 || n_dims > 4 {
+                return Err(GgufError::Bad(format!("n_dims {n_dims}")));
+            }
             let mut ne = [1u64; 4];
-            for d in 0..n_dims as usize { ne[d] = c.u64()?; }
+            for d in 0..n_dims as usize {
+                ne[d] = c.u64()?;
+            }
             let ty = GgmlType::from_u32(c.u32()?);
             let offset = c.u64()?;
             let mut n_elems: u64 = 1;
@@ -227,7 +283,10 @@ impl GgufFile {
                     // Rows are whole blocks: otherwise the byte size (and row_bytes) would
                     // silently truncate and kernels would read past the tensor.
                     if ne[0] % be as u64 != 0 {
-                        return Err(GgufError::Bad(format!("tensor {name}: row length {} is not a multiple of the {be}-element block", ne[0])));
+                        return Err(GgufError::Bad(format!(
+                            "tensor {name}: row length {} is not a multiple of the {be}-element block",
+                            ne[0]
+                        )));
                     }
                     let blocks = n_elems / be as u64;
                     blocks
@@ -236,7 +295,14 @@ impl GgufFile {
                 }
                 None => 0,
             };
-            tensors.push(TensorInfo { name, ne, n_dims, ty, offset, n_bytes });
+            tensors.push(TensorInfo {
+                name,
+                ne,
+                n_dims,
+                ty,
+                offset,
+                n_bytes,
+            });
         }
         let data_offset = (c.p as u64)
             .checked_add(alignment - 1)
@@ -252,7 +318,17 @@ impl GgufFile {
             }
         }
         let index = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        Ok(Self { path, version, alignment, data_offset, kv, kv_order, tensors, index, mmap })
+        Ok(Self {
+            path,
+            version,
+            alignment,
+            data_offset,
+            kv,
+            kv_order,
+            tensors,
+            index,
+            mmap,
+        })
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
@@ -264,7 +340,9 @@ impl GgufFile {
         &self.mmap[s..s + t.n_bytes as usize]
     }
 
-    pub fn file_len(&self) -> u64 { self.mmap.len() as u64 }
+    pub fn file_len(&self) -> u64 {
+        self.mmap.len() as u64
+    }
 
     /// Estimated fraction of the mapped file resident in the page cache (mincore on 256 evenly
     /// spaced pages; a full scan of a 10 GB mapping costs tens of ms). 0 when unknown.
@@ -321,12 +399,22 @@ impl GgufFile {
         });
     }
 
-    pub fn get_str(&self, k: &str) -> Option<&str> { self.kv.get(k).and_then(|v| v.as_str()) }
-    pub fn get_u64(&self, k: &str) -> Option<u64> { self.kv.get(k).and_then(|v| v.as_u64()) }
-    pub fn get_f64(&self, k: &str) -> Option<f64> { self.kv.get(k).and_then(|v| v.as_f64()) }
-    pub fn get_bool(&self, k: &str) -> Option<bool> { self.kv.get(k).and_then(|v| v.as_bool()) }
+    pub fn get_str(&self, k: &str) -> Option<&str> {
+        self.kv.get(k).and_then(|v| v.as_str())
+    }
+    pub fn get_u64(&self, k: &str) -> Option<u64> {
+        self.kv.get(k).and_then(|v| v.as_u64())
+    }
+    pub fn get_f64(&self, k: &str) -> Option<f64> {
+        self.kv.get(k).and_then(|v| v.as_f64())
+    }
+    pub fn get_bool(&self, k: &str) -> Option<bool> {
+        self.kv.get(k).and_then(|v| v.as_bool())
+    }
 
-    pub fn architecture(&self) -> Option<&str> { self.get_str("general.architecture") }
+    pub fn architecture(&self) -> Option<&str> {
+        self.get_str("general.architecture")
+    }
 
     /// Looks up `<arch>.<suffix>`.
     pub fn arch_u64(&self, suffix: &str) -> Option<u64> {
@@ -339,13 +427,22 @@ impl GgufFile {
     }
 
     pub fn strings(&self, k: &str) -> Option<&Vec<String>> {
-        match self.kv.get(k) { Some(Value::Array(ArrayValue::Strings(v))) => Some(v), _ => None }
+        match self.kv.get(k) {
+            Some(Value::Array(ArrayValue::Strings(v))) => Some(v),
+            _ => None,
+        }
     }
     pub fn ints(&self, k: &str) -> Option<&Vec<i64>> {
-        match self.kv.get(k) { Some(Value::Array(ArrayValue::Ints(v))) => Some(v), _ => None }
+        match self.kv.get(k) {
+            Some(Value::Array(ArrayValue::Ints(v))) => Some(v),
+            _ => None,
+        }
     }
     pub fn floats(&self, k: &str) -> Option<&Vec<f64>> {
-        match self.kv.get(k) { Some(Value::Array(ArrayValue::Floats(v))) => Some(v), _ => None }
+        match self.kv.get(k) {
+            Some(Value::Array(ArrayValue::Floats(v))) => Some(v),
+            _ => None,
+        }
     }
 
     /// Dequantizes a full tensor to f32 (reference path; used for embeddings, norms and tests).
@@ -402,8 +499,12 @@ mod tests {
         b.extend_from_slice(&2u64.to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes()); // F32
         b.extend_from_slice(&0u64.to_le_bytes());
-        while b.len() % 32 != 0 { b.push(0); }
-        for i in 0..8 { b.extend_from_slice(&(i as f32).to_le_bytes()); }
+        while b.len() % 32 != 0 {
+            b.push(0);
+        }
+        for i in 0..8 {
+            b.extend_from_slice(&(i as f32).to_le_bytes());
+        }
         let p = std::env::temp_dir().join(format!("ocak-gguf-test-{}.gguf", std::process::id()));
         std::fs::File::create(&p).unwrap().write_all(&b).unwrap();
         let g = GgufFile::open(&p).unwrap();

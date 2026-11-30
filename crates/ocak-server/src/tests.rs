@@ -1,4 +1,5 @@
 //! Server tests (end-to-end ones need models in ~/models and a GPU).
+use crate::*;
 use axum::http::StatusCode;
 use axum::Router;
 use ocak_engine::{GenRequest, SamplerParams};
@@ -8,13 +9,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use crate::*;
 #[test]
 fn loopback_host_and_origin_are_strict() {
     for h in ["localhost", "localhost:8080", "127.0.0.1:1", "[::1]", "[::1]:443", "LocalHost:80"] {
         assert!(crate::is_loopback_host(h), "{h}");
     }
-    for h in ["evil.example", "localhost.evil", "localhost:80@evil.example", "[::1]junk", "[::1]:", "127.0.0.1:x", "::1"] {
+    for h in [
+        "evil.example",
+        "localhost.evil",
+        "localhost:80@evil.example",
+        "[::1]junk",
+        "[::1]:",
+        "127.0.0.1:x",
+        "::1",
+    ] {
         assert!(!crate::is_loopback_host(h), "{h}");
     }
     assert!(crate::is_loopback_origin("http://localhost:3000"));
@@ -43,7 +51,13 @@ async fn loopback_security_middleware_enforces_host_and_auth() {
     // /metrics requires API key when configured; lowercase "bearer" is accepted.
     let resp = app
         .clone()
-        .oneshot(Request::builder().uri("/metrics").header("host", "127.0.0.1").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
@@ -104,7 +118,10 @@ async fn end_to_end_openai_anthropic_embeddings_radix_kv_and_warm_sleep() {
     let Some(model_path) = find_test_tinyllama() else {
         return;
     };
-    let mut cfg = ServerConfig { sleep_idle_seconds: 2, ..Default::default() };
+    let mut cfg = ServerConfig {
+        sleep_idle_seconds: 2,
+        ..Default::default()
+    };
     if let Some(dir) = model_path.parent() {
         if !cfg.models_dirs.iter().any(|d| d == dir) {
             cfg.models_dirs.push(dir.to_path_buf());
@@ -223,7 +240,10 @@ async fn end_to_end_openai_anthropic_embeddings_radix_kv_and_warm_sleep() {
         .unwrap();
     assert_eq!(app.clone().oneshot(bad_origin).await.unwrap().status(), StatusCode::FORBIDDEN);
 
-    let auth_cfg = ServerConfig { api_key: Some("secret-test-key".into()), ..Default::default() };
+    let auth_cfg = ServerConfig {
+        api_key: Some("secret-test-key".into()),
+        ..Default::default()
+    };
     let auth_app = build_router(AppState::new(auth_cfg));
     let no_key = Request::builder()
         .method("GET")
@@ -361,7 +381,10 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                 prompt: "Count to twenty: 1, 2, 3,".into(),
                 parse_special: false,
                 max_tokens: 24,
-                sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+                sampler: SamplerParams {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
                 stop: Vec::new(),
                 json_mode: false,
                 json_schema: None,
@@ -380,7 +403,10 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                 prompt: "The capital of France is".into(),
                 parse_special: false,
                 max_tokens: 8,
-                sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+                sampler: SamplerParams {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
                 stop: Vec::new(),
                 json_mode: false,
                 json_schema: None,
@@ -410,7 +436,10 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
                     prompt: "Hello".into(),
                     parse_special: false,
                     max_tokens: 6,
-                    sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+                    sampler: SamplerParams {
+                        temperature: 0.0,
+                        ..Default::default()
+                    },
                     stop: Vec::new(),
                     json_mode: false,
                     json_schema: None,
@@ -434,8 +463,15 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
 /// handler instead of failing with 413.
 #[tokio::test]
 async fn loopback_large_bodies_reach_handlers() {
-    let app = build_router(AppState::new(ServerConfig { api_key: None, allow_remote_host: false, ..Default::default() }));
-    let big = format!(r#"{{"model":"no-such-model","max_tokens":1,"messages":[{{"role":"user","content":"{}"}}]}}"#, "a".repeat(3 << 20));
+    let app = build_router(AppState::new(ServerConfig {
+        api_key: None,
+        allow_remote_host: false,
+        ..Default::default()
+    }));
+    let big = format!(
+        r#"{{"model":"no-such-model","max_tokens":1,"messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "a".repeat(3 << 20)
+    );
     let resp = app
         .oneshot(
             Request::builder()
@@ -448,7 +484,11 @@ async fn loopback_large_bodies_reach_handlers() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "3 MB body must reach the handler (unknown model -> 404)");
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "3 MB body must reach the handler (unknown model -> 404)"
+    );
 }
 
 /// Bridge / fleet relay: all request fields are forwarded, replies carry a JSON content type,
@@ -496,11 +536,16 @@ async fn loopback_upstream_relay_forwards_fields_and_restreams() {
 #[test]
 fn image_parts_and_seed_helpers() {
     use crate::routes::{has_image_parts, sampler_seed};
-    let img = vec![json!({ "role": "user", "content": [ { "type": "text", "text": "hi" }, { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } } ] })];
+    let img = vec![
+        json!({ "role": "user", "content": [ { "type": "text", "text": "hi" }, { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } } ] }),
+    ];
     assert!(has_image_parts(&img));
     let anth = vec![json!({ "role": "user", "content": [ { "type": "image", "source": { "type": "base64", "data": "AAAA" } } ] })];
     assert!(has_image_parts(&anth));
-    let text = vec![json!({ "role": "user", "content": [ { "type": "text", "text": "hi" } ] }), json!({ "role": "user", "content": "plain" })];
+    let text = vec![
+        json!({ "role": "user", "content": [ { "type": "text", "text": "hi" } ] }),
+        json!({ "role": "user", "content": "plain" }),
+    ];
     assert!(!has_image_parts(&text));
     assert_eq!(sampler_seed(None), 0);
     assert_eq!(sampler_seed(Some(0)), 1);
@@ -528,9 +573,15 @@ async fn openai_seed_n_and_unsupported_inputs() {
         b
     };
 
-    let (st, body) = call(&app, "POST", "/v1/chat/completions", Some(chat(json!({
-        "messages": [ { "role": "user", "content": [ { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } } ] } ]
-    })))).await;
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(chat(json!({
+            "messages": [ { "role": "user", "content": [ { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } } ] } ]
+        }))),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("image"), "{body}");
 
@@ -542,10 +593,22 @@ async fn openai_seed_n_and_unsupported_inputs() {
     assert_eq!(st, StatusCode::OK, "{a}");
     let (_, b) = call(&app, "POST", "/v1/chat/completions", Some(req)).await;
     let (ja, jb): (Value, Value) = (serde_json::from_str(&a).unwrap(), serde_json::from_str(&b).unwrap());
-    let texts = |j: &Value| j["choices"].as_array().unwrap().iter().map(|c| c["message"]["content"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let texts = |j: &Value| {
+        j["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["message"]["content"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(texts(&ja).len(), 3);
     assert_eq!(texts(&ja), texts(&jb), "same seed must reproduce every choice");
-    let idx: Vec<u64> = ja["choices"].as_array().unwrap().iter().map(|c| c["index"].as_u64().unwrap()).collect();
+    let idx: Vec<u64> = ja["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["index"].as_u64().unwrap())
+        .collect();
     assert_eq!(idx, vec![0, 1, 2]);
 }
 
@@ -570,13 +633,15 @@ async fn openai_json_schema_is_enforced() {
         },
         "required": ["city", "population_millions", "capital"]
     });
-    let body = |schema: Value| json!({
-        "model": "minicpm5-2b-abliterated-Q4_K_M",
-        "max_tokens": 80,
-        "temperature": 1.0,
-        "messages": [ { "role": "user", "content": "Tell me about a European city." } ],
-        "response_format": { "type": "json_schema", "json_schema": { "name": "city", "strict": true, "schema": schema } }
-    });
+    let body = |schema: Value| {
+        json!({
+            "model": "minicpm5-2b-abliterated-Q4_K_M",
+            "max_tokens": 80,
+            "temperature": 1.0,
+            "messages": [ { "role": "user", "content": "Tell me about a European city." } ],
+            "response_format": { "type": "json_schema", "json_schema": { "name": "city", "strict": true, "schema": schema } }
+        })
+    };
     for _ in 0..3 {
         let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(body(schema.clone()))).await;
         assert_eq!(st, StatusCode::OK, "{b}");
@@ -588,7 +653,13 @@ async fn openai_json_schema_is_enforced() {
         assert!(doc["capital"].is_boolean(), "{content}");
         assert_eq!(doc.as_object().unwrap().len(), 3, "{content}");
     }
-    let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({ "allOf": [ { "type": "string" } ] })))).await;
+    let (st, b) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(body(json!({ "allOf": [ { "type": "string" } ] }))),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{b}");
     assert!(b.contains("allOf"), "{b}");
 }
@@ -613,7 +684,13 @@ async fn openai_logprobs() {
         }
         b
     };
-    let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({ "logprobs": true, "top_logprobs": 3 })))).await;
+    let (st, b) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(body(json!({ "logprobs": true, "top_logprobs": 3 }))),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{b}");
     let j: Value = serde_json::from_str(&b).unwrap();
     let content = j["choices"][0]["logprobs"]["content"].as_array().unwrap();
@@ -631,6 +708,12 @@ async fn openai_logprobs() {
     let (_, plain) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({})))).await;
     let jp: Value = serde_json::from_str(&plain).unwrap();
     assert_eq!(jp["choices"][0]["message"]["content"], j["choices"][0]["message"]["content"]);
-    let (st, _) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({ "logprobs": true, "stream": true })))).await;
+    let (st, _) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(body(json!({ "logprobs": true, "stream": true }))),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }

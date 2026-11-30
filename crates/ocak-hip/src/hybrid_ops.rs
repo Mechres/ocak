@@ -1054,7 +1054,10 @@ impl HipHybridOps {
             &mut ne as *mut _ as *mut c_void,
             &mut lc as *mut _ as *mut c_void,
         ];
-        unsafe { self.shortconv_step_q8_f32.launch(stream, (n_blocks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.shortconv_step_q8_f32
+                .launch(stream, (n_blocks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn shortconv_step(
@@ -1087,7 +1090,10 @@ impl HipHybridOps {
             &mut lc as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
         ];
-        unsafe { self.shortconv_step_f32.launch(stream, (n_embd.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.shortconv_step_f32
+                .launch(stream, (n_embd.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn ssm_conv_silu(
@@ -1120,7 +1126,10 @@ impl HipHybridOps {
             &mut kc as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
         ];
-        unsafe { self.ssm_conv_silu_f32.launch(stream, (channels.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.ssm_conv_silu_f32
+                .launch(stream, (channels.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn ssm_conv_silu_snap(
@@ -1159,7 +1168,10 @@ impl HipHybridOps {
             &mut b as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
         ];
-        unsafe { self.ssm_conv_silu_snap_f32.launch(stream, (channels.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.ssm_conv_silu_snap_f32
+                .launch(stream, (channels.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn deltanet_step_snap(
@@ -1216,7 +1228,10 @@ impl HipHybridOps {
             &mut ns as *mut _ as *mut c_void,
         ];
         let gx = (n_v_heads * head_dim).div_ceil(8);
-        unsafe { self.deltanet_step_tok_snap_f32.launch(stream, (gx, 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.deltanet_step_tok_snap_f32
+                .launch(stream, (gx, 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn deltanet_step(
@@ -1313,7 +1328,10 @@ impl HipHybridOps {
             &mut hd as *mut _ as *mut c_void,
             &mut eps as *mut _ as *mut c_void,
         ];
-        unsafe { self.gated_rms_norm_q8_f32.launch(stream, (n_heads, 1, 1), (128, 1, 1), 0, &mut params) }
+        unsafe {
+            self.gated_rms_norm_q8_f32
+                .launch(stream, (n_heads, 1, 1), (128, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn mul_sigmoid_q8(
@@ -1341,7 +1359,10 @@ impl HipHybridOps {
         if n_blocks == 0 {
             return Ok(());
         }
-        unsafe { self.mul_sigmoid_q8_f32.launch(stream, (n_blocks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.mul_sigmoid_q8_f32
+                .launch(stream, (n_blocks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn mul_head_sigmoid_q8(
@@ -1375,7 +1396,10 @@ impl HipHybridOps {
         if total_blks == 0 {
             return Ok(());
         }
-        unsafe { self.mul_head_sigmoid_q8_f32.launch(stream, (total_blks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.mul_head_sigmoid_q8_f32
+                .launch(stream, (total_blks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn post_rms_add_rms_norm_q8(
@@ -1411,7 +1435,10 @@ impl HipHybridOps {
             &mut n as *mut _ as *mut c_void,
             &mut eps as *mut _ as *mut c_void,
         ];
-        unsafe { self.post_rms_add_rms_norm_q8_f32.launch(stream, (1, 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.post_rms_add_rms_norm_q8_f32
+                .launch(stream, (1, 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn gated_rms_norm(
@@ -1442,7 +1469,10 @@ impl HipHybridOps {
             &mut hd as *mut _ as *mut c_void,
             &mut eps as *mut _ as *mut c_void,
         ];
-        unsafe { self.gated_rms_norm_f32.launch(stream, (n_heads, batch, 1), (128, 1, 1), 0, &mut params) }
+        unsafe {
+            self.gated_rms_norm_f32
+                .launch(stream, (n_heads, batch, 1), (128, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn split_qg(
@@ -1468,16 +1498,13 @@ impl HipHybridOps {
             &mut hd as *mut _ as *mut c_void,
         ];
         let total = n_heads * head_dim;
-        unsafe { self.split_qg_f32.launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.split_qg_f32
+                .launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
-    pub fn mul_sigmoid(
-        &self,
-        stream: &HipStream,
-        x: &HipBuffer,
-        g: &HipBuffer,
-        n: u32,
-    ) -> Result<(), HipError> {
+    pub fn mul_sigmoid(&self, stream: &HipStream, x: &HipBuffer, g: &HipBuffer, n: u32) -> Result<(), HipError> {
         let mut xp = x.as_device_ptr();
         let mut gp = g.as_device_ptr();
         let mut n = n;
@@ -1486,7 +1513,10 @@ impl HipHybridOps {
             &mut gp as *mut _ as *mut c_void,
             &mut n as *mut _ as *mut c_void,
         ];
-        unsafe { self.mul_sigmoid_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.mul_sigmoid_f32
+                .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn mul_head_sigmoid(
@@ -1509,7 +1539,10 @@ impl HipHybridOps {
             &mut hd as *mut _ as *mut c_void,
         ];
         let total = n_heads * head_dim;
-        unsafe { self.mul_head_sigmoid_f32.launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.mul_head_sigmoid_f32
+                .launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn rope_ext(
@@ -1528,7 +1561,22 @@ impl HipHybridOps {
         use_factors: bool,
         batch: u32,
     ) -> Result<(), HipError> {
-        self.rope_ext_or_meta(stream, q, k, factors, n_heads, n_kv_heads, head_dim, n_rot, pos0, None, mode, freq_base, use_factors, batch)
+        self.rope_ext_or_meta(
+            stream,
+            q,
+            k,
+            factors,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            n_rot,
+            pos0,
+            None,
+            mode,
+            freq_base,
+            use_factors,
+            batch,
+        )
     }
 
     pub fn rope_ext_or_meta(
@@ -1575,7 +1623,9 @@ impl HipHybridOps {
             &mut uf as *mut _ as *mut c_void,
         ];
         if n_rot > 256 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
-            return Err(HipError::InvalidArg(format!("rope_ext invalid n_rot={n_rot} for head_dim={head_dim}")));
+            return Err(HipError::InvalidArg(format!(
+                "rope_ext invalid n_rot={n_rot} for head_dim={head_dim}"
+            )));
         }
         if batch == 0 || n_rot == 0 {
             return Ok(());

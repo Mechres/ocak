@@ -6,9 +6,9 @@ mod pipelines;
 mod profile;
 mod recorder;
 mod select;
-mod wtype;
 #[cfg(test)]
 mod tests;
+mod wtype;
 
 pub use buffer::*;
 pub use context::*;

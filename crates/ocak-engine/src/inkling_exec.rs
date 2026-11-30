@@ -64,17 +64,17 @@ struct InklingBatch {
     proj: Buffer,        // per-projection regions [PB][m]
     k_conv: Buffer,      // [PB][kv_dim]
     v_conv: Buffer,
-    attn_cat: Buffer,    // [PB][n_head * hd]
-    o_proj: Buffer,      // [PB][ne]
+    attn_cat: Buffer, // [PB][n_head * hd]
+    o_proj: Buffer,   // [PB][ne]
     x_moe: Buffer,
-    router: Buffer,      // [PB][n_expert]
-    top_ids: Buffer,     // [PB * n_used]
+    router: Buffer,  // [PB][n_expert]
+    top_ids: Buffer, // [PB * n_used]
     top_w: Buffer,
-    moe_list: Buffer,    // moe_group layout
-    moe_gu: Buffer,      // [PB * n_used][2 * n_ff]
-    moe_mid: Buffer,     // [PB * n_used][n_ff]
-    moe_tmp: Buffer,     // [PB * n_used][ne]
-    moe_out: Buffer,     // [PB][ne]
+    moe_list: Buffer, // moe_group layout
+    moe_gu: Buffer,   // [PB * n_used][2 * n_ff]
+    moe_mid: Buffer,  // [PB * n_used][n_ff]
+    moe_tmp: Buffer,  // [PB * n_used][ne]
+    moe_out: Buffer,  // [PB][ne]
     /// VRAM staging for GTT-resident experts (gate_up, down), when it could be allocated.
     stage: Option<(Buffer, Buffer)>,
 }
@@ -179,28 +179,28 @@ struct InklingGpuState {
     ffn_inp: Buffer,
     blocks_norm: Buffer,
     bank_norm: Buffer,
-    inputs_buf: Buffer,   // 3 * ne
-    in_norm_buf: Buffer,  // 3 * ne
-    msgs_buf: Buffer,     // 4 * ne
-    ctrl_cat: Buffer,     // 2 * ne
-    ctrl_gate: Buffer,    // 3 * rank
-    ctrl_gf: Buffer,      // 6 * ne
+    inputs_buf: Buffer,  // 3 * ne
+    in_norm_buf: Buffer, // 3 * ne
+    msgs_buf: Buffer,    // 4 * ne
+    ctrl_cat: Buffer,    // 2 * ne
+    ctrl_gate: Buffer,   // 3 * rank
+    ctrl_gf: Buffer,     // 6 * ne
     ctrl_rank: u32,
-    proj_buf: Buffer,     // q + k + v + r + sinks + gate + k_dyn + v_dyn
-    k_conv_buf: Buffer,   // kv_dim
-    v_conv_buf: Buffer,   // kv_dim
-    attn_cat: Buffer,     // n_head * hd
-    o_proj: Buffer,       // ne
-    x_moe: Buffer,        // ne
+    proj_buf: Buffer,      // q + k + v + r + sinks + gate + k_dyn + v_dyn
+    k_conv_buf: Buffer,    // kv_dim
+    v_conv_buf: Buffer,    // kv_dim
+    attn_cat: Buffer,      // n_head * hd
+    o_proj: Buffer,        // ne
+    x_moe: Buffer,         // ne
     router_logits: Buffer, // n_expert
-    top_ids: Buffer,      // n_expert_used
-    top_w: Buffer,        // n_expert_used
-    moe_gu: Buffer,       // n_expert_used * 2 * n_ff_exp
-    moe_mid: Buffer,      // n_expert_used * n_ff_exp
-    moe_tmp: Buffer,      // n_expert_used * ne
-    moe_out: Buffer,      // ne
-    hidden_buf: Buffer,   // ne
-    logits_buf: Buffer,   // n_vocab_padded
+    top_ids: Buffer,       // n_expert_used
+    top_w: Buffer,         // n_expert_used
+    moe_gu: Buffer,        // n_expert_used * 2 * n_ff_exp
+    moe_mid: Buffer,       // n_expert_used * n_ff_exp
+    moe_tmp: Buffer,       // n_expert_used * ne
+    moe_out: Buffer,       // ne
+    hidden_buf: Buffer,    // ne
+    logits_buf: Buffer,    // n_vocab_padded
     /// Device-side greedy pick (`forward_argmax`).
     argmax_buf: Buffer,
     // Persistent slot states (KV + ShortConv histories)
@@ -215,7 +215,9 @@ struct InklingGpuState {
 
 fn upload_f32(c: &Arc<VkContext>, v: &[f32]) -> Result<Buffer, EngineError> {
     let bytes = bytemuck::cast_slice(v);
-    let b = c.create_device_buffer(bytes.len() as u64).map_err(|e| EngineError::Backend(e.to_string()))?;
+    let b = c
+        .create_device_buffer(bytes.len() as u64)
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
     c.upload(&b, 0, bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
     Ok(b)
 }
@@ -228,7 +230,8 @@ fn upload_mat_gtt_or_vram(g: &GgufFile, c: &Arc<VkContext>, name: &str) -> Resul
         c.upload(&b, 0, data).map_err(|e| EngineError::Backend(e.to_string()))?;
         b
     } else {
-        c.create_gtt_buffer_from_slice(data).map_err(|e| EngineError::Backend(e.to_string()))?
+        c.create_gtt_buffer_from_slice(data)
+            .map_err(|e| EngineError::Backend(e.to_string()))?
     };
     Ok((buf, wt, t.n_cols() as u32, t.n_rows() as u32))
 }
@@ -301,7 +304,9 @@ fn load_mat(g: &GgufFile, vk: Option<&Arc<VkContext>>, name: &str, to_gpu: bool)
     let gpu = if to_gpu {
         if let (Some(c), Ok(wt)) = (vk, WType::from_ggml(t.ty)) {
             let data = g.tensor_data(t);
-            let buf = c.create_device_buffer(data.len() as u64).map_err(|e| EngineError::Backend(e.to_string()))?;
+            let buf = c
+                .create_device_buffer(data.len() as u64)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
             c.upload(&buf, 0, data).map_err(|e| EngineError::Backend(e.to_string()))?;
             Some((buf, wt))
         } else {
@@ -310,7 +315,13 @@ fn load_mat(g: &GgufFile, vk: Option<&Arc<VkContext>>, name: &str, to_gpu: bool)
     } else {
         None
     };
-    Ok(Mat2D { name: name.to_string(), ty: t.ty, k, m, gpu })
+    Ok(Mat2D {
+        name: name.to_string(),
+        ty: t.ty,
+        k,
+        m,
+        gpu,
+    })
 }
 
 #[inline]
@@ -369,7 +380,9 @@ fn mix_depth(blocks: &[Vec<f32>], cur: &[f32], query: &[f32], n_embd: usize, n_q
                 dot += st[j] * qv[j];
             }
             sc[i] = dot * inv_sqrt;
-            if sc[i] > mx { mx = sc[i]; }
+            if sc[i] > mx {
+                mx = sc[i];
+            }
         }
         let mut sum = 0f32;
         for v in &mut sc {
@@ -391,9 +404,9 @@ fn mix_depth(blocks: &[Vec<f32>], cur: &[f32], query: &[f32], n_embd: usize, n_q
 
 fn convolve_step(
     cur: &[f32],
-    weight: &[f32],      // [n_channels * n_conv]
+    weight: &[f32],          // [n_channels * n_conv]
     dynamic: Option<&[f32]>, // [n_heads * n_conv]
-    hist: &mut [f32],    // [n_channels * (n_conv - 1)]
+    hist: &mut [f32],        // [n_channels * (n_conv - 1)]
     n_conv: usize,
 ) -> Vec<f32> {
     let n_ch = cur.len();
@@ -436,15 +449,25 @@ fn convolve_step(
 
 impl InklingExec {
     pub fn new(g: Arc<GgufFile>, use_vulkan: bool, max_ctx: usize, n_cpu_moe: usize) -> Result<Self, EngineError> {
-        let vk = if use_vulkan { Some(VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?) } else { None };
-        let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing inkling2_loop.{s}")));
+        let vk = if use_vulkan {
+            Some(VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?)
+        } else {
+            None
+        };
+        let req = |s: &str| {
+            g.arch_u64(s)
+                .ok_or_else(|| EngineError::Unsupported(format!("missing inkling2_loop.{s}")))
+        };
         let n_phys = req("block_count")? as usize;
         let core_start = req("loop.start")? as usize;
         let core_end = req("loop.end")? as usize;
         let n_passes = req("loop.count")? as usize;
         let n_slot = n_phys + (n_passes - 1) * (core_end - core_start);
         let n_embd = req("embedding_length")? as usize;
-        let n_ff_exp = g.arch_u64("expert_feed_forward_length").or_else(|| g.arch_u64("feed_forward_length")).unwrap_or(1152) as usize;
+        let n_ff_exp = g
+            .arch_u64("expert_feed_forward_length")
+            .or_else(|| g.arch_u64("feed_forward_length"))
+            .unwrap_or(1152) as usize;
         let head_dim = g.arch_u64("attention.key_length").unwrap_or(128) as usize;
         let n_expert = req("expert_count")? as usize;
         let n_expert_used = req("expert_used_count")? as usize;
@@ -482,11 +505,22 @@ impl InklingExec {
         let situ_lin_beta = g.arch_f64("activation.situ_linear_beta").unwrap_or(25.0) as f32;
         let softcap = g.arch_f64("final_logit_softcapping").unwrap_or(30.0) as f32;
 
-        let head_arr = g.ints("inkling2_loop.attention.head_count").map(|s| s.to_vec()).unwrap_or_else(|| vec![24; n_phys]);
-        let kv_arr = g.ints("inkling2_loop.attention.head_count_kv").map(|s| s.to_vec()).unwrap_or_else(|| vec![8; n_phys]);
-        let swa_arr = g.ints("inkling2_loop.attention.sliding_window_pattern").map(|s| s.to_vec()).unwrap_or_else(|| vec![1; n_phys]);
+        let head_arr = g
+            .ints("inkling2_loop.attention.head_count")
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![24; n_phys]);
+        let kv_arr = g
+            .ints("inkling2_loop.attention.head_count_kv")
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![8; n_phys]);
+        let swa_arr = g
+            .ints("inkling2_loop.attention.sliding_window_pattern")
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![1; n_phys]);
 
-        let tok_t = g.tensor("token_embd.weight").ok_or_else(|| EngineError::Unsupported("missing token_embd.weight".into()))?;
+        let tok_t = g
+            .tensor("token_embd.weight")
+            .ok_or_else(|| EngineError::Unsupported("missing token_embd.weight".into()))?;
         let tok_embd_ty = tok_t.ty;
         let tok_norm = load_f32_vec(&g, "token_embd_norm.weight")?;
         let output_norm = load_f32_vec(&g, "output_norm.weight")?;
@@ -521,15 +555,32 @@ impl InklingExec {
             let ffn_post_conv = load_f32_vec(&g, &format!("blk.{i}.ffn_post_conv.weight"))?;
 
             let (attn_norm, attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, attn_k_conv_proj, attn_v_conv_proj) = if is_swa {
-                (Some(load_f32_vec(&g, &format!("blk.{i}.attn_norm.weight"))?), None, None, None, None, None)
+                (
+                    Some(load_f32_vec(&g, &format!("blk.{i}.attn_norm.weight"))?),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             } else {
                 (
                     None,
                     Some(load_f32_vec(&g, &format!("blk.{i}.attn_q_inp_norm.weight"))?),
                     Some(load_f32_vec(&g, &format!("blk.{i}.attn_k_inp_norm.weight"))?),
                     Some(load_f32_vec(&g, &format!("blk.{i}.attn_v_inp_norm.weight"))?),
-                    Some(load_mat(&g, vk.as_ref(), &format!("blk.{i}.attn_k_conv_proj.weight"), vk.is_some())?),
-                    Some(load_mat(&g, vk.as_ref(), &format!("blk.{i}.attn_v_conv_proj.weight"), vk.is_some())?),
+                    Some(load_mat(
+                        &g,
+                        vk.as_ref(),
+                        &format!("blk.{i}.attn_k_conv_proj.weight"),
+                        vk.is_some(),
+                    )?),
+                    Some(load_mat(
+                        &g,
+                        vk.as_ref(),
+                        &format!("blk.{i}.attn_v_conv_proj.weight"),
+                        vk.is_some(),
+                    )?),
                 )
             };
 
@@ -545,8 +596,12 @@ impl InklingExec {
 
             let gu_name = format!("blk.{i}.ffn_gate_up_exps.weight");
             let dn_name = format!("blk.{i}.ffn_down_exps.weight");
-            let t_gu = g.tensor(&gu_name).ok_or_else(|| EngineError::Unsupported(format!("missing {gu_name}")))?;
-            let t_dn = g.tensor(&dn_name).ok_or_else(|| EngineError::Unsupported(format!("missing {dn_name}")))?;
+            let t_gu = g
+                .tensor(&gu_name)
+                .ok_or_else(|| EngineError::Unsupported(format!("missing {gu_name}")))?;
+            let t_dn = g
+                .tensor(&dn_name)
+                .ok_or_else(|| EngineError::Unsupported(format!("missing {dn_name}")))?;
             let gu_stride = t_gu.ty.row_bytes(n_embd).unwrap() * (2 * n_ff_exp);
             let dn_stride = t_dn.ty.row_bytes(n_ff_exp).unwrap() * n_embd;
             let gu_scale = load_f32_vec(&g, &format!("blk.{i}.ffn_gate_up_exps.scale")).unwrap_or_else(|_| vec![1.0; n_expert]);
@@ -555,39 +610,96 @@ impl InklingExec {
             // Defer MoE expert GPU placement until after all non-MoE weights are placed so we can
             // prioritize VRAM for the 3x-looped core (core_start..core_end) before prelude/postlude!
             phys.push(PhysLayer {
-                is_swa, n_head, n_head_kv, n_extent,
-                wq, wk, wv, wo, wqkv_gate, attn_q_clip, attn_sink_proj,
-                attn_rel, attn_rel_bias, attn_rel_clip,
-                attn_k_conv, attn_v_conv, attn_post_conv, ffn_post_conv,
-                attn_norm, attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm,
-                attn_k_conv_proj, attn_v_conv_proj,
-                attn_res_query, ffn_res_query, ffn_norm, ffn_gate_inp, exp_probs_b,
-                exps: MoEExps { gu_name, dn_name, gu_ty: t_gu.ty, dn_ty: t_dn.ty, gu_stride, dn_stride, gu_scale, dn_scale, gpu_gu: None, gpu_dn: None, gtt: false },
+                is_swa,
+                n_head,
+                n_head_kv,
+                n_extent,
+                wq,
+                wk,
+                wv,
+                wo,
+                wqkv_gate,
+                attn_q_clip,
+                attn_sink_proj,
+                attn_rel,
+                attn_rel_bias,
+                attn_rel_clip,
+                attn_k_conv,
+                attn_v_conv,
+                attn_post_conv,
+                ffn_post_conv,
+                attn_norm,
+                attn_q_inp_norm,
+                attn_k_inp_norm,
+                attn_v_inp_norm,
+                attn_k_conv_proj,
+                attn_v_conv_proj,
+                attn_res_query,
+                ffn_res_query,
+                ffn_norm,
+                ffn_gate_inp,
+                exp_probs_b,
+                exps: MoEExps {
+                    gu_name,
+                    dn_name,
+                    gu_ty: t_gu.ty,
+                    dn_ty: t_dn.ty,
+                    gu_stride,
+                    dn_stride,
+                    gu_scale,
+                    dn_scale,
+                    gpu_gu: None,
+                    gpu_dn: None,
+                    gtt: false,
+                },
             });
         }
 
         // Upload MoE experts with VRAM priority: 3x-looped core FIRST, then prelude & postlude!
         let mut moe_order: Vec<usize> = Vec::with_capacity(n_phys);
-        for i in core_start..core_end { moe_order.push(i); }
-        for i in 0..core_start { moe_order.push(i); }
-        for i in core_end..n_phys { moe_order.push(i); }
+        for i in core_start..core_end {
+            moe_order.push(i);
+        }
+        for i in 0..core_start {
+            moe_order.push(i);
+        }
+        for i in core_end..n_phys {
+            moe_order.push(i);
+        }
         let mut vram_moe_placed = 0usize;
         for &i in &moe_order {
             let ex = &mut phys[i].exps;
             let t_gu = g.tensor(&ex.gu_name).unwrap();
             let t_dn = g.tensor(&ex.dn_name).unwrap();
             let put_vram = vram_moe_placed < gpu_moe_limit;
-            let (gpu_gu, gpu_dn) = if let (Some(c), Ok(wt_gu), Ok(wt_dn)) = (vk.as_ref(), WType::from_ggml(t_gu.ty), WType::from_ggml(t_dn.ty)) {
-                if put_vram {
-                    let b_gu = c.create_device_buffer(t_gu.n_bytes).ok();
-                    let b_dn = c.create_device_buffer(t_dn.n_bytes).ok();
-                    if let (Some(b_gu), Some(b_dn)) = (b_gu, b_dn) {
-                        c.upload(&b_gu, 0, g.tensor_data(t_gu)).map_err(|e| EngineError::Backend(e.to_string()))?;
-                        c.upload(&b_dn, 0, g.tensor_data(t_dn)).map_err(|e| EngineError::Backend(e.to_string()))?;
-                        vram_moe_placed += 1;
-                        gpu_moe_count += 1;
-                        (Some((b_gu, wt_gu)), Some((b_dn, wt_dn)))
-                    } else if let (Ok(b_gu), Ok(b_dn)) = (c.create_gtt_buffer_from_slice(g.tensor_data(t_gu)), c.create_gtt_buffer_from_slice(g.tensor_data(t_dn))) {
+            let (gpu_gu, gpu_dn) =
+                if let (Some(c), Ok(wt_gu), Ok(wt_dn)) = (vk.as_ref(), WType::from_ggml(t_gu.ty), WType::from_ggml(t_dn.ty)) {
+                    if put_vram {
+                        let b_gu = c.create_device_buffer(t_gu.n_bytes).ok();
+                        let b_dn = c.create_device_buffer(t_dn.n_bytes).ok();
+                        if let (Some(b_gu), Some(b_dn)) = (b_gu, b_dn) {
+                            c.upload(&b_gu, 0, g.tensor_data(t_gu))
+                                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                            c.upload(&b_dn, 0, g.tensor_data(t_dn))
+                                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                            vram_moe_placed += 1;
+                            gpu_moe_count += 1;
+                            (Some((b_gu, wt_gu)), Some((b_dn, wt_dn)))
+                        } else if let (Ok(b_gu), Ok(b_dn)) = (
+                            c.create_gtt_buffer_from_slice(g.tensor_data(t_gu)),
+                            c.create_gtt_buffer_from_slice(g.tensor_data(t_dn)),
+                        ) {
+                            gpu_moe_count += 1;
+                            ex.gtt = true;
+                            (Some((b_gu, wt_gu)), Some((b_dn, wt_dn)))
+                        } else {
+                            cpu_moe_count += 1;
+                            (None, None)
+                        }
+                    } else if let (Ok(b_gu), Ok(b_dn)) = (
+                        c.create_gtt_buffer_from_slice(g.tensor_data(t_gu)),
+                        c.create_gtt_buffer_from_slice(g.tensor_data(t_dn)),
+                    ) {
                         gpu_moe_count += 1;
                         ex.gtt = true;
                         (Some((b_gu, wt_gu)), Some((b_dn, wt_dn)))
@@ -595,18 +707,10 @@ impl InklingExec {
                         cpu_moe_count += 1;
                         (None, None)
                     }
-                } else if let (Ok(b_gu), Ok(b_dn)) = (c.create_gtt_buffer_from_slice(g.tensor_data(t_gu)), c.create_gtt_buffer_from_slice(g.tensor_data(t_dn))) {
-                    gpu_moe_count += 1;
-                    ex.gtt = true;
-                    (Some((b_gu, wt_gu)), Some((b_dn, wt_dn)))
                 } else {
                     cpu_moe_count += 1;
                     (None, None)
-                }
-            } else {
-                cpu_moe_count += 1;
-                (None, None)
-            };
+                };
             ex.gpu_gu = gpu_gu;
             ex.gpu_dn = gpu_dn;
         }
@@ -633,7 +737,11 @@ impl InklingExec {
 
         let mut slots = Vec::with_capacity(n_slot);
         for il in 0..n_slot {
-            let ip = if il < n_phys { il } else { core_start + (il - n_phys) % (core_end - core_start) };
+            let ip = if il < n_phys {
+                il
+            } else {
+                core_start + (il - n_phys) % (core_end - core_start)
+            };
             let kv_dim = phys[ip].n_head_kv * head_dim;
             let ctx_cap = if phys[ip].is_swa { max_ctx.min(n_swa + 16) } else { max_ctx };
             slots.push(SlotState {
@@ -649,11 +757,26 @@ impl InklingExec {
         let max_dim = n_vocab_padded.max(n_embd * 8);
         let (gpu_x, gpu_y, gpu_gu, gpu_mid, gpu_sum) = if let Some(c) = &vk {
             (
-                Some(c.create_device_buffer((n_embd * 3 * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()))?),
-                Some(c.create_device_buffer((max_dim * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()))?),
-                Some(c.create_device_buffer((2 * n_ff_exp * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()))?),
-                Some(c.create_device_buffer((n_ff_exp * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()))?),
-                Some(c.create_device_buffer((n_embd * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()))?),
+                Some(
+                    c.create_device_buffer((n_embd * 3 * 4) as u64)
+                        .map_err(|e| EngineError::Backend(e.to_string()))?,
+                ),
+                Some(
+                    c.create_device_buffer((max_dim * 4) as u64)
+                        .map_err(|e| EngineError::Backend(e.to_string()))?,
+                ),
+                Some(
+                    c.create_device_buffer((2 * n_ff_exp * 4) as u64)
+                        .map_err(|e| EngineError::Backend(e.to_string()))?,
+                ),
+                Some(
+                    c.create_device_buffer((n_ff_exp * 4) as u64)
+                        .map_err(|e| EngineError::Backend(e.to_string()))?,
+                ),
+                Some(
+                    c.create_device_buffer((n_embd * 4) as u64)
+                        .map_err(|e| EngineError::Backend(e.to_string()))?,
+                ),
             )
         } else {
             (None, None, None, None, None)
@@ -703,13 +826,32 @@ impl InklingExec {
                     });
                 }
                 let kv_dim = phys[0].n_head_kv * head_dim;
-                pb = pick_prefill_chunk(&phys, n_slot, n_phys, core_start, core_end, n_embd, kv_dim, head_dim, n_expert, n_expert_used, n_ff_exp, max_ctx, n_swa, &g);
+                pb = pick_prefill_chunk(
+                    &phys,
+                    n_slot,
+                    n_phys,
+                    core_start,
+                    core_end,
+                    n_embd,
+                    kv_dim,
+                    head_dim,
+                    n_expert,
+                    n_expert_used,
+                    n_ff_exp,
+                    max_ctx,
+                    n_swa,
+                    &g,
+                );
                 eprintln!("ocak: inkling batched prefill chunk: {pb} tokens");
                 let mut slot_kv_offsets = Vec::with_capacity(n_slot);
                 let mut slot_caps = Vec::with_capacity(n_slot);
                 let mut total_kv_u32 = 0usize;
                 for il in 0..n_slot {
-                    let ip = if il < n_phys { il } else { core_start + (il - n_phys) % (core_end - core_start) };
+                    let ip = if il < n_phys {
+                        il
+                    } else {
+                        core_start + (il - n_phys) % (core_end - core_start)
+                    };
                     // A batched prefill chunk writes pb keys before attending, so the SWA ring
                     // must hold the window plus a full chunk.
                     let cap = if phys[ip].is_swa { max_ctx.min(n_swa + 16 + pb) } else { max_ctx };
@@ -717,7 +859,10 @@ impl InklingExec {
                     slot_caps.push(cap as u32);
                     total_kv_u32 += cap * (kv_dim / 2);
                 }
-                let mk = |n: usize| c.create_device_buffer((n * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()));
+                let mk = |n: usize| {
+                    c.create_device_buffer((n * 4) as u64)
+                        .map_err(|e| EngineError::Backend(e.to_string()))
+                };
                 let k_hist = mk(n_slot * kv_dim * (n_conv - 1))?;
                 let v_hist = mk(n_slot * kv_dim * (n_conv - 1))?;
                 let attn_post_hist = mk(n_slot * n_embd * (n_conv - 1))?;
@@ -793,13 +938,49 @@ impl InklingExec {
         }
 
         Ok(Self {
-            gguf: g, vk, n_phys, core_start, core_end, n_passes,
-            n_embd, n_ff_exp, head_dim, n_expert, n_expert_used, n_rel, n_swa, n_conv, block_size,
-            n_vocab_unpadded, eps, qk_clip, rel_clip, log_scale_floor, log_scale_alpha,
-            exp_w_scale, situ_beta, situ_lin_beta, softcap, max_ctx,
-            tok_embd_name: "token_embd.weight".into(), tok_embd_ty,
-            tok_norm, output_norm, output_res_query, output_w, phys, loop_layers, slots,
-            gpu_x, gpu_y, gpu_gu, gpu_mid, gpu_sum, gpu_moe_count, cpu_moe_count, gpu_pipe,
+            gguf: g,
+            vk,
+            n_phys,
+            core_start,
+            core_end,
+            n_passes,
+            n_embd,
+            n_ff_exp,
+            head_dim,
+            n_expert,
+            n_expert_used,
+            n_rel,
+            n_swa,
+            n_conv,
+            block_size,
+            n_vocab_unpadded,
+            eps,
+            qk_clip,
+            rel_clip,
+            log_scale_floor,
+            log_scale_alpha,
+            exp_w_scale,
+            situ_beta,
+            situ_lin_beta,
+            softcap,
+            max_ctx,
+            tok_embd_name: "token_embd.weight".into(),
+            tok_embd_ty,
+            tok_norm,
+            output_norm,
+            output_res_query,
+            output_w,
+            phys,
+            loop_layers,
+            slots,
+            gpu_x,
+            gpu_y,
+            gpu_gu,
+            gpu_mid,
+            gpu_sum,
+            gpu_moe_count,
+            cpu_moe_count,
+            gpu_pipe,
             batch: None,
             batch_tried: false,
             pb,
@@ -811,11 +992,13 @@ impl InklingExec {
     fn matvec(&self, m: &Mat2D, x: &[f32]) -> Result<Vec<f32>, EngineError> {
         let mut y = vec![0f32; m.m];
         if let (Some(c), Some((buf, wt)), Some(bx), Some(by)) = (&self.vk, &m.gpu, &self.gpu_x, &self.gpu_y) {
-            c.upload(bx, 0, bytemuck::cast_slice(&x[..m.k])).map_err(|e| EngineError::Backend(e.to_string()))?;
+            c.upload(bx, 0, bytemuck::cast_slice(&x[..m.k]))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
             let mut rec = c.begin();
             rec.qmv(*wt, buf, 0, bx, 0, by, 0, m.k as u32, m.m as u32);
             rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
-            c.download(by, 0, bytemuck::cast_slice_mut(&mut y)).map_err(|e| EngineError::Backend(e.to_string()))?;
+            c.download(by, 0, bytemuck::cast_slice_mut(&mut y))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
         } else {
             let t = self.gguf.tensor(&m.name).unwrap();
             ocak_cpu::gemv(m.ty, self.gguf.tensor_data(t), &x[..m.k], &mut y, m.k, m.m);
@@ -827,12 +1010,17 @@ impl InklingExec {
         let mut cat = rms_norm_unweighted(cur, 1e-6);
         cat.extend_from_slice(&rms_norm_unweighted(msg, 1e-6));
         let (gain, forget) = if let (Some(c), Some(bx), Some(by), Some((bd, wtd)), Some((bg, wtg)), Some((bf, wtf))) = (
-            &self.vk, &self.gpu_x, &self.gpu_y,
-            &lp.ctrl_down[ctrl].gpu, &lp.ctrl_gain[ctrl].gpu, &lp.ctrl_forget[ctrl].gpu,
+            &self.vk,
+            &self.gpu_x,
+            &self.gpu_y,
+            &lp.ctrl_down[ctrl].gpu,
+            &lp.ctrl_gain[ctrl].gpu,
+            &lp.ctrl_forget[ctrl].gpu,
         ) {
             let rank = lp.ctrl_down[ctrl].m as u32;
             let ne = self.n_embd as u32;
-            c.upload(bx, 0, bytemuck::cast_slice(&cat)).map_err(|e| EngineError::Backend(e.to_string()))?;
+            c.upload(bx, 0, bytemuck::cast_slice(&cat))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
             let mut rec = c.begin();
             // down -> by[0..rank], gain -> by[rank..rank+ne], forget -> by[rank+ne..rank+2*ne]
             rec.qmv(*wtd, bd, 0, bx, 0, by, 0, 2 * ne, rank);
@@ -840,7 +1028,8 @@ impl InklingExec {
             rec.qmv(*wtf, bf, 0, by, 0, by, (rank + ne) as u64, rank, ne);
             rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
             let mut gf = vec![0f32; 2 * self.n_embd];
-            c.download(by, (rank as u64) * 4, bytemuck::cast_slice_mut(&mut gf)).map_err(|e| EngineError::Backend(e.to_string()))?;
+            c.download(by, (rank as u64) * 4, bytemuck::cast_slice_mut(&mut gf))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
             (gf[..self.n_embd].to_vec(), gf[self.n_embd..].to_vec())
         } else {
             let gate = self.matvec(&lp.ctrl_down[ctrl], &cat)?;
@@ -897,7 +1086,9 @@ impl InklingExec {
         if is_swa {
             let nw = self.phys[ip].attn_norm.as_ref().unwrap();
             if messages.is_some() {
-                for j in 0..3 { inputs[j] = rms_norm_weighted(&inputs[j], nw, self.eps); }
+                for j in 0..3 {
+                    inputs[j] = rms_norm_weighted(&inputs[j], nw, self.eps);
+                }
             } else {
                 inputs[0] = rms_norm_weighted(&inputs[0], nw, self.eps);
                 inputs[1] = inputs[0].clone();
@@ -910,80 +1101,119 @@ impl InklingExec {
         }
 
         // 4. Fused Q, K, V, R, Sink, Gate (+ dynamic conv) projections in ONE Vulkan submission
-        let (mut q, k_raw, v_raw, mut r, sinks, gate, k_dyn, v_dyn) = if let (Some(c), Some(bx), Some(by)) = (&self.vk, &self.gpu_x, &self.gpu_y) {
-            let p = &self.phys[ip];
-            if let (Some((bq, wtq)), Some((bk, wtk)), Some((bv, wtv)), Some((br, wtr)), Some((bs, wts)), Some((bg, wtg))) = (
-                &p.wq.gpu, &p.wk.gpu, &p.wv.gpu, &p.attn_rel.gpu, &p.attn_sink_proj.gpu, &p.wqkv_gate.gpu,
-            ) {
-                let mut x_pack = Vec::with_capacity(3 * self.n_embd);
-                x_pack.extend_from_slice(&inputs[0]);
-                x_pack.extend_from_slice(&inputs[1]);
-                x_pack.extend_from_slice(&inputs[2]);
-                c.upload(bx, 0, bytemuck::cast_slice(&x_pack)).map_err(|e| EngineError::Backend(e.to_string()))?;
-                let o_q = 0u64;
-                let o_k = o_q + p.wq.m as u64;
-                let o_v = o_k + p.wk.m as u64;
-                let o_r = o_v + p.wv.m as u64;
-                let o_s = o_r + p.attn_rel.m as u64;
-                let o_g = o_s + p.attn_sink_proj.m as u64;
-                let o_kd = o_g + p.wqkv_gate.m as u64;
-                let mut total = o_kd;
-                let mut rec = c.begin();
-                let ne = self.n_embd as u32;
-                rec.qmv(*wtq, bq, 0, bx, 0, by, o_q, ne, p.wq.m as u32);
-                rec.qmv(*wtk, bk, 0, bx, ne as u64, by, o_k, ne, p.wk.m as u32);
-                rec.qmv(*wtv, bv, 0, bx, (2 * ne) as u64, by, o_v, ne, p.wv.m as u32);
-                rec.qmv(*wtr, br, 0, bx, 0, by, o_r, ne, p.attn_rel.m as u32);
-                rec.qmv(*wts, bs, 0, bx, 0, by, o_s, ne, p.attn_sink_proj.m as u32);
-                rec.qmv(*wtg, bg, 0, bx, 0, by, o_g, ne, p.wqkv_gate.m as u32);
-                let mut o_vd = o_kd;
-                if let (Some(kp), Some(vp)) = (&p.attn_k_conv_proj, &p.attn_v_conv_proj) {
-                    if let (Some((bkd, wtkd)), Some((bvd, wtvd))) = (&kp.gpu, &vp.gpu) {
-                        o_vd = o_kd + kp.m as u64;
-                        total = o_vd + vp.m as u64;
-                        rec.qmv(*wtkd, bkd, 0, bx, ne as u64, by, o_kd, ne, kp.m as u32);
-                        rec.qmv(*wtvd, bvd, 0, bx, (2 * ne) as u64, by, o_vd, ne, vp.m as u32);
+        let (mut q, k_raw, v_raw, mut r, sinks, gate, k_dyn, v_dyn) =
+            if let (Some(c), Some(bx), Some(by)) = (&self.vk, &self.gpu_x, &self.gpu_y) {
+                let p = &self.phys[ip];
+                if let (Some((bq, wtq)), Some((bk, wtk)), Some((bv, wtv)), Some((br, wtr)), Some((bs, wts)), Some((bg, wtg))) = (
+                    &p.wq.gpu,
+                    &p.wk.gpu,
+                    &p.wv.gpu,
+                    &p.attn_rel.gpu,
+                    &p.attn_sink_proj.gpu,
+                    &p.wqkv_gate.gpu,
+                ) {
+                    let mut x_pack = Vec::with_capacity(3 * self.n_embd);
+                    x_pack.extend_from_slice(&inputs[0]);
+                    x_pack.extend_from_slice(&inputs[1]);
+                    x_pack.extend_from_slice(&inputs[2]);
+                    c.upload(bx, 0, bytemuck::cast_slice(&x_pack))
+                        .map_err(|e| EngineError::Backend(e.to_string()))?;
+                    let o_q = 0u64;
+                    let o_k = o_q + p.wq.m as u64;
+                    let o_v = o_k + p.wk.m as u64;
+                    let o_r = o_v + p.wv.m as u64;
+                    let o_s = o_r + p.attn_rel.m as u64;
+                    let o_g = o_s + p.attn_sink_proj.m as u64;
+                    let o_kd = o_g + p.wqkv_gate.m as u64;
+                    let mut total = o_kd;
+                    let mut rec = c.begin();
+                    let ne = self.n_embd as u32;
+                    rec.qmv(*wtq, bq, 0, bx, 0, by, o_q, ne, p.wq.m as u32);
+                    rec.qmv(*wtk, bk, 0, bx, ne as u64, by, o_k, ne, p.wk.m as u32);
+                    rec.qmv(*wtv, bv, 0, bx, (2 * ne) as u64, by, o_v, ne, p.wv.m as u32);
+                    rec.qmv(*wtr, br, 0, bx, 0, by, o_r, ne, p.attn_rel.m as u32);
+                    rec.qmv(*wts, bs, 0, bx, 0, by, o_s, ne, p.attn_sink_proj.m as u32);
+                    rec.qmv(*wtg, bg, 0, bx, 0, by, o_g, ne, p.wqkv_gate.m as u32);
+                    let mut o_vd = o_kd;
+                    if let (Some(kp), Some(vp)) = (&p.attn_k_conv_proj, &p.attn_v_conv_proj) {
+                        if let (Some((bkd, wtkd)), Some((bvd, wtvd))) = (&kp.gpu, &vp.gpu) {
+                            o_vd = o_kd + kp.m as u64;
+                            total = o_vd + vp.m as u64;
+                            rec.qmv(*wtkd, bkd, 0, bx, ne as u64, by, o_kd, ne, kp.m as u32);
+                            rec.qmv(*wtvd, bvd, 0, bx, (2 * ne) as u64, by, o_vd, ne, vp.m as u32);
+                        }
                     }
-                }
-                rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
-                let mut y_pack = vec![0f32; total as usize];
-                c.download(by, 0, bytemuck::cast_slice_mut(&mut y_pack)).map_err(|e| EngineError::Backend(e.to_string()))?;
-                let q = y_pack[o_q as usize..o_k as usize].to_vec();
-                let k_raw = y_pack[o_k as usize..o_v as usize].to_vec();
-                let v_raw = y_pack[o_v as usize..o_r as usize].to_vec();
-                let r = y_pack[o_r as usize..o_s as usize].to_vec();
-                let sinks = y_pack[o_s as usize..o_g as usize].to_vec();
-                let gate = y_pack[o_g as usize..o_kd as usize].to_vec();
-                let (k_dyn, v_dyn) = if total > o_kd {
-                    (Some(y_pack[o_kd as usize..o_vd as usize].to_vec()), Some(y_pack[o_vd as usize..total as usize].to_vec()))
+                    rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+                    let mut y_pack = vec![0f32; total as usize];
+                    c.download(by, 0, bytemuck::cast_slice_mut(&mut y_pack))
+                        .map_err(|e| EngineError::Backend(e.to_string()))?;
+                    let q = y_pack[o_q as usize..o_k as usize].to_vec();
+                    let k_raw = y_pack[o_k as usize..o_v as usize].to_vec();
+                    let v_raw = y_pack[o_v as usize..o_r as usize].to_vec();
+                    let r = y_pack[o_r as usize..o_s as usize].to_vec();
+                    let sinks = y_pack[o_s as usize..o_g as usize].to_vec();
+                    let gate = y_pack[o_g as usize..o_kd as usize].to_vec();
+                    let (k_dyn, v_dyn) = if total > o_kd {
+                        (
+                            Some(y_pack[o_kd as usize..o_vd as usize].to_vec()),
+                            Some(y_pack[o_vd as usize..total as usize].to_vec()),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    (q, k_raw, v_raw, r, sinks, gate, k_dyn, v_dyn)
                 } else {
-                    (None, None)
-                };
-                (q, k_raw, v_raw, r, sinks, gate, k_dyn, v_dyn)
+                    let q = self.matvec(&self.phys[ip].wq, &inputs[0])?;
+                    let k_raw = self.matvec(&self.phys[ip].wk, &inputs[1])?;
+                    let v_raw = self.matvec(&self.phys[ip].wv, &inputs[2])?;
+                    let k_dyn = if let Some(ref p) = self.phys[ip].attn_k_conv_proj {
+                        Some(self.matvec(p, &inputs[1])?)
+                    } else {
+                        None
+                    };
+                    let v_dyn = if let Some(ref p) = self.phys[ip].attn_v_conv_proj {
+                        Some(self.matvec(p, &inputs[2])?)
+                    } else {
+                        None
+                    };
+                    let r = self.matvec(&self.phys[ip].attn_rel, &inputs[0])?;
+                    let sinks = self.matvec(&self.phys[ip].attn_sink_proj, &inputs[0])?;
+                    let gate = self.matvec(&self.phys[ip].wqkv_gate, &inputs[0])?;
+                    (q, k_raw, v_raw, r, sinks, gate, k_dyn, v_dyn)
+                }
             } else {
                 let q = self.matvec(&self.phys[ip].wq, &inputs[0])?;
                 let k_raw = self.matvec(&self.phys[ip].wk, &inputs[1])?;
                 let v_raw = self.matvec(&self.phys[ip].wv, &inputs[2])?;
-                let k_dyn = if let Some(ref p) = self.phys[ip].attn_k_conv_proj { Some(self.matvec(p, &inputs[1])?) } else { None };
-                let v_dyn = if let Some(ref p) = self.phys[ip].attn_v_conv_proj { Some(self.matvec(p, &inputs[2])?) } else { None };
+                let k_dyn = if let Some(ref p) = self.phys[ip].attn_k_conv_proj {
+                    Some(self.matvec(p, &inputs[1])?)
+                } else {
+                    None
+                };
+                let v_dyn = if let Some(ref p) = self.phys[ip].attn_v_conv_proj {
+                    Some(self.matvec(p, &inputs[2])?)
+                } else {
+                    None
+                };
                 let r = self.matvec(&self.phys[ip].attn_rel, &inputs[0])?;
                 let sinks = self.matvec(&self.phys[ip].attn_sink_proj, &inputs[0])?;
                 let gate = self.matvec(&self.phys[ip].wqkv_gate, &inputs[0])?;
                 (q, k_raw, v_raw, r, sinks, gate, k_dyn, v_dyn)
-            }
-        } else {
-            let q = self.matvec(&self.phys[ip].wq, &inputs[0])?;
-            let k_raw = self.matvec(&self.phys[ip].wk, &inputs[1])?;
-            let v_raw = self.matvec(&self.phys[ip].wv, &inputs[2])?;
-            let k_dyn = if let Some(ref p) = self.phys[ip].attn_k_conv_proj { Some(self.matvec(p, &inputs[1])?) } else { None };
-            let v_dyn = if let Some(ref p) = self.phys[ip].attn_v_conv_proj { Some(self.matvec(p, &inputs[2])?) } else { None };
-            let r = self.matvec(&self.phys[ip].attn_rel, &inputs[0])?;
-            let sinks = self.matvec(&self.phys[ip].attn_sink_proj, &inputs[0])?;
-            let gate = self.matvec(&self.phys[ip].wqkv_gate, &inputs[0])?;
-            (q, k_raw, v_raw, r, sinks, gate, k_dyn, v_dyn)
-        };
-        let mut k = convolve_step(&k_raw, &self.phys[ip].attn_k_conv, k_dyn.as_deref(), &mut self.slots[il].k_hist, self.n_conv);
-        let mut v = convolve_step(&v_raw, &self.phys[ip].attn_v_conv, v_dyn.as_deref(), &mut self.slots[il].v_hist, self.n_conv);
+            };
+        let mut k = convolve_step(
+            &k_raw,
+            &self.phys[ip].attn_k_conv,
+            k_dyn.as_deref(),
+            &mut self.slots[il].k_hist,
+            self.n_conv,
+        );
+        let mut v = convolve_step(
+            &v_raw,
+            &self.phys[ip].attn_v_conv,
+            v_dyn.as_deref(),
+            &mut self.slots[il].v_hist,
+            self.n_conv,
+        );
 
         // 5. Clip Q, K, R; RMSNorm V; apply tau on full-attention layers
         clip_heads(&mut q, Some(&self.phys[ip].attn_q_clip), hd, n_head, self.qk_clip);
@@ -992,17 +1222,25 @@ impl InklingExec {
             let sl = &mut v[h * hd..(h + 1) * hd];
             let ms = sl.iter().map(|x| x * x).sum::<f32>() / hd as f32;
             let inv = 1.0 / (ms + self.eps).sqrt();
-            for x in sl.iter_mut() { *x *= inv; }
+            for x in sl.iter_mut() {
+                *x *= inv;
+            }
         }
         clip_heads(&mut r, Some(&self.phys[ip].attn_rel_clip), self.n_rel, n_head, self.rel_clip);
         if !is_swa {
-            for x in &mut q { *x *= tau; }
-            for x in &mut r { *x *= tau; }
+            for x in &mut q {
+                *x *= tau;
+            }
+            for x in &mut r {
+                *x *= tau;
+            }
         }
 
         // 6. Store K, V in slot cache (ring buffer for SWA, linear for Full)
         if self.slots[il].k_cache.is_empty() {
-            return Err(EngineError::Backend("inkling: host KV cache not allocated (GPU pipeline active)".into()));
+            return Err(EngineError::Backend(
+                "inkling: host KV cache not allocated (GPU pipeline active)".into(),
+            ));
         }
         let cap = self.slots[il].k_cache.len() / kv_dim;
         let slot_pos = if is_swa { pos % cap } else { pos };
@@ -1032,19 +1270,25 @@ impl InklingExec {
                     let sp = if is_swa { t % cap } else { t };
                     let kh = &k_cache[sp * kv_dim + kvh * hd..sp * kv_dim + (kvh + 1) * hd];
                     let mut dot = 0f32;
-                    for d in 0..hd { dot += qh[d] * kh[d]; }
+                    for d in 0..hd {
+                        dot += qh[d] * kh[d];
+                    }
                     let dist = pos - t;
                     let rb = if dist < n_extent {
                         let row = &rel_bias[dist * n_rel..(dist + 1) * n_rel];
                         let mut b = 0f32;
-                        for j in 0..n_rel { b += row[j] * rh[j]; }
+                        for j in 0..n_rel {
+                            b += row[j] * rh[j];
+                        }
                         b
                     } else {
                         0.0
                     };
                     let sc = dot * scale + rb - sink_t;
                     scores[idx] = sc;
-                    if sc > mx { mx = sc; }
+                    if sc > mx {
+                        mx = sc;
+                    }
                 }
                 let mut denom = (-mx).exp(); // zero sink contribution
                 for s in &mut scores {
@@ -1057,7 +1301,9 @@ impl InklingExec {
                     let w = scores[idx] * inv;
                     let sp = if is_swa { t % cap } else { t };
                     let vh = &v_cache[sp * kv_dim + kvh * hd..sp * kv_dim + (kvh + 1) * hd];
-                    for d in 0..hd { oh[d] += w * vh[d]; }
+                    for d in 0..hd {
+                        oh[d] += w * vh[d];
+                    }
                 }
                 oh
             })
@@ -1071,13 +1317,21 @@ impl InklingExec {
             }
         }
         let o_proj = self.matvec(&self.phys[ip].wo, &attn_cat)?;
-        let mut cur = convolve_step(&o_proj, &self.phys[ip].attn_post_conv, None, &mut self.slots[il].attn_post_hist, self.n_conv);
+        let mut cur = convolve_step(
+            &o_proj,
+            &self.phys[ip].attn_post_conv,
+            None,
+            &mut self.slots[il].attn_post_hist,
+            self.n_conv,
+        );
 
         // 8. Block boundary vs residual add
         if ip.is_multiple_of(self.block_size) {
             blocks.push(inp_sa);
         } else {
-            for i in 0..self.n_embd { cur[i] += inp_sa[i]; }
+            for i in 0..self.n_embd {
+                cur[i] += inp_sa[i];
+            }
         }
         let ffn_inp = cur.clone();
 
@@ -1110,20 +1364,49 @@ impl InklingExec {
         let mut moe_out = vec![0f32; self.n_embd];
 
         if let (Some(c), Some((b_gu, wt_gu)), Some((b_dn, wt_dn)), Some(bx), Some(bgu), Some(bmid), Some(by), Some(bsum)) = (
-            &self.vk, &exps.gpu_gu, &exps.gpu_dn, &self.gpu_x, &self.gpu_gu, &self.gpu_mid, &self.gpu_y, &self.gpu_sum,
+            &self.vk,
+            &exps.gpu_gu,
+            &exps.gpu_dn,
+            &self.gpu_x,
+            &self.gpu_gu,
+            &self.gpu_mid,
+            &self.gpu_y,
+            &self.gpu_sum,
         ) {
             // Single-command-buffer fused GPU MoE (all 8 active experts: NVFP4 gate_up -> SITU -> NVFP4 down -> add_scaled)
-            c.upload(bx, 0, bytemuck::cast_slice(&x_moe)).map_err(|e| EngineError::Backend(e.to_string()))?;
+            c.upload(bx, 0, bytemuck::cast_slice(&x_moe))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
             let mut rec = c.begin();
             rec.zero_buf(bsum);
             for &(e, ew) in &top_w {
-                rec.qmv(*wt_gu, b_gu, (e * exps.gu_stride) as u64, bx, 0, bgu, 0, self.n_embd as u32, (2 * n_ff) as u32);
+                rec.qmv(
+                    *wt_gu,
+                    b_gu,
+                    (e * exps.gu_stride) as u64,
+                    bx,
+                    0,
+                    bgu,
+                    0,
+                    self.n_embd as u32,
+                    (2 * n_ff) as u32,
+                );
                 rec.situ(bgu, 0, bmid, 0, n_ff as u32, exps.gu_scale[e], beta, lb);
-                rec.qmv(*wt_dn, b_dn, (e * exps.dn_stride) as u64, bmid, 0, by, 0, n_ff as u32, self.n_embd as u32);
+                rec.qmv(
+                    *wt_dn,
+                    b_dn,
+                    (e * exps.dn_stride) as u64,
+                    bmid,
+                    0,
+                    by,
+                    0,
+                    n_ff as u32,
+                    self.n_embd as u32,
+                );
                 rec.add_scaled(bsum, 0, by, 0, self.n_embd as u32, ew * exps.dn_scale[e]);
             }
             rec.finish_and_wait().map_err(|er| EngineError::Backend(er.to_string()))?;
-            c.download(bsum, 0, bytemuck::cast_slice_mut(&mut moe_out)).map_err(|er| EngineError::Backend(er.to_string()))?;
+            c.download(bsum, 0, bytemuck::cast_slice_mut(&mut moe_out))
+                .map_err(|er| EngineError::Backend(er.to_string()))?;
         } else {
             let t_gu = self.gguf.tensor(&exps.gu_name).unwrap();
             let t_dn = self.gguf.tensor(&exps.dn_name).unwrap();
@@ -1133,7 +1416,14 @@ impl InklingExec {
             let mut mid = vec![0f32; n_ff];
             let mut dn_buf = vec![0f32; self.n_embd];
             for &(e, ew) in &top_w {
-                ocak_cpu::gemv(exps.gu_ty, &d_gu[e * exps.gu_stride..(e + 1) * exps.gu_stride], &x_moe, &mut gu_buf, self.n_embd, 2 * n_ff);
+                ocak_cpu::gemv(
+                    exps.gu_ty,
+                    &d_gu[e * exps.gu_stride..(e + 1) * exps.gu_stride],
+                    &x_moe,
+                    &mut gu_buf,
+                    self.n_embd,
+                    2 * n_ff,
+                );
                 let gs = exps.gu_scale[e];
                 for j in 0..n_ff {
                     let g = gu_buf[j] * gs;
@@ -1142,16 +1432,33 @@ impl InklingExec {
                     let lin = if lb > 0.0 { lb * (u / lb).tanh() } else { u };
                     mid[j] = act * lin;
                 }
-                ocak_cpu::gemv(exps.dn_ty, &d_dn[e * exps.dn_stride..(e + 1) * exps.dn_stride], &mid, &mut dn_buf, n_ff, self.n_embd);
+                ocak_cpu::gemv(
+                    exps.dn_ty,
+                    &d_dn[e * exps.dn_stride..(e + 1) * exps.dn_stride],
+                    &mid,
+                    &mut dn_buf,
+                    n_ff,
+                    self.n_embd,
+                );
                 let ds = ew * exps.dn_scale[e];
-                for j in 0..self.n_embd { moe_out[j] += ds * dn_buf[j]; }
+                for j in 0..self.n_embd {
+                    moe_out[j] += ds * dn_buf[j];
+                }
             }
         }
 
         // 11. FFN post ShortConv + residual add
-        let ffn_out = convolve_step(&moe_out, &self.phys[ip].ffn_post_conv, None, &mut self.slots[il].ffn_post_hist, self.n_conv);
+        let ffn_out = convolve_step(
+            &moe_out,
+            &self.phys[ip].ffn_post_conv,
+            None,
+            &mut self.slots[il].ffn_post_hist,
+            self.n_conv,
+        );
         let mut out = vec![0f32; self.n_embd];
-        for i in 0..self.n_embd { out[i] = ffn_inp[i] + ffn_out[i]; }
+        for i in 0..self.n_embd {
+            out[i] = ffn_inp[i] + ffn_out[i];
+        }
         Ok(out)
     }
     fn record_layer_gpu(
@@ -1203,7 +1510,17 @@ impl InklingExec {
             rec.barrier();
             for j in 0..3u32 {
                 let (ref bd, wtd, kd, md) = gl.ctrl_down[j as usize];
-                rec.qmv(wtd, bd, 0, &gp.ctrl_cat, (j * 2 * ne) as u64, &gp.ctrl_gate, (j * rk) as u64, kd, md);
+                rec.qmv(
+                    wtd,
+                    bd,
+                    0,
+                    &gp.ctrl_cat,
+                    (j * 2 * ne) as u64,
+                    &gp.ctrl_gate,
+                    (j * rk) as u64,
+                    kd,
+                    md,
+                );
             }
             rec.barrier();
             for j in 0..3u32 {
@@ -1230,9 +1547,36 @@ impl InklingExec {
                 rec.rms_norm(&gp.inputs_buf, off, nw, 0, &gp.in_norm_buf, off, ne, self.eps);
             }
         } else {
-            rec.rms_norm(&gp.inputs_buf, 0, gph.attn_q_inp_norm.as_ref().unwrap(), 0, &gp.in_norm_buf, 0, ne, self.eps);
-            rec.rms_norm(&gp.inputs_buf, ne as u64, gph.attn_k_inp_norm.as_ref().unwrap(), 0, &gp.in_norm_buf, ne as u64, ne, self.eps);
-            rec.rms_norm(&gp.inputs_buf, (2 * ne) as u64, gph.attn_v_inp_norm.as_ref().unwrap(), 0, &gp.in_norm_buf, (2 * ne) as u64, ne, self.eps);
+            rec.rms_norm(
+                &gp.inputs_buf,
+                0,
+                gph.attn_q_inp_norm.as_ref().unwrap(),
+                0,
+                &gp.in_norm_buf,
+                0,
+                ne,
+                self.eps,
+            );
+            rec.rms_norm(
+                &gp.inputs_buf,
+                ne as u64,
+                gph.attn_k_inp_norm.as_ref().unwrap(),
+                0,
+                &gp.in_norm_buf,
+                ne as u64,
+                ne,
+                self.eps,
+            );
+            rec.rms_norm(
+                &gp.inputs_buf,
+                (2 * ne) as u64,
+                gph.attn_v_inp_norm.as_ref().unwrap(),
+                0,
+                &gp.in_norm_buf,
+                (2 * ne) as u64,
+                ne,
+                self.eps,
+            );
         }
         rec.barrier();
 
@@ -1271,18 +1615,75 @@ impl InklingExec {
 
         // 5. ShortConv on K and V (both in parallel!)
         let kv_hist_off = (il as u32 * kv_dim * nh_hist) as u64;
-        let (dy_buf, kd_off, vd_off) = if has_dyn { (&gp.proj_buf, o_kd, o_vd) } else { (&gp.dummy_dyn, 0, 0) };
-        rec.inkling_conv(&gp.proj_buf, o_k, &gph.attn_k_conv, dy_buf, kd_off, &gp.k_hist, kv_hist_off, &gp.k_conv_buf, 0, kv_dim, self.n_conv as u32, has_dyn, hd);
-        rec.inkling_conv(&gp.proj_buf, o_v, &gph.attn_v_conv, dy_buf, vd_off, &gp.v_hist, kv_hist_off, &gp.v_conv_buf, 0, kv_dim, self.n_conv as u32, has_dyn, hd);
+        let (dy_buf, kd_off, vd_off) = if has_dyn {
+            (&gp.proj_buf, o_kd, o_vd)
+        } else {
+            (&gp.dummy_dyn, 0, 0)
+        };
+        rec.inkling_conv(
+            &gp.proj_buf,
+            o_k,
+            &gph.attn_k_conv,
+            dy_buf,
+            kd_off,
+            &gp.k_hist,
+            kv_hist_off,
+            &gp.k_conv_buf,
+            0,
+            kv_dim,
+            self.n_conv as u32,
+            has_dyn,
+            hd,
+        );
+        rec.inkling_conv(
+            &gp.proj_buf,
+            o_v,
+            &gph.attn_v_conv,
+            dy_buf,
+            vd_off,
+            &gp.v_hist,
+            kv_hist_off,
+            &gp.v_conv_buf,
+            0,
+            kv_dim,
+            self.n_conv as u32,
+            has_dyn,
+            hd,
+        );
         rec.barrier();
 
         // 6. Attention (clip Q/K/R, norm V, KV store, relative bias + zero sink + sigmoid gate) -> attn_cat
         rec.inkling_attn(
-            &gp.proj_buf, &gp.k_conv_buf, &gp.v_conv_buf, &gp.proj_buf, &gp.proj_buf, &gp.proj_buf,
-            &gph.attn_q_clip, &gph.attn_rel_clip, &gph.attn_rel_bias, &gp.k_cache, &gp.v_cache, &gp.attn_cat,
-            o_q as u32, o_r as u32, o_s as u32, o_g as u32,
-            p.n_head as u32, p.n_head_kv as u32, hd, self.n_rel as u32, p.n_extent as u32, self.n_swa as u32, p.is_swa,
-            gp.slot_caps[il], pos as u32, gp.slot_kv_offsets[il], self.qk_clip, self.rel_clip, tau, self.eps,
+            &gp.proj_buf,
+            &gp.k_conv_buf,
+            &gp.v_conv_buf,
+            &gp.proj_buf,
+            &gp.proj_buf,
+            &gp.proj_buf,
+            &gph.attn_q_clip,
+            &gph.attn_rel_clip,
+            &gph.attn_rel_bias,
+            &gp.k_cache,
+            &gp.v_cache,
+            &gp.attn_cat,
+            o_q as u32,
+            o_r as u32,
+            o_s as u32,
+            o_g as u32,
+            p.n_head as u32,
+            p.n_head_kv as u32,
+            hd,
+            self.n_rel as u32,
+            p.n_extent as u32,
+            self.n_swa as u32,
+            p.is_swa,
+            gp.slot_caps[il],
+            pos as u32,
+            gp.slot_kv_offsets[il],
+            self.qk_clip,
+            self.rel_clip,
+            tau,
+            self.eps,
         );
         rec.barrier();
 
@@ -1291,7 +1692,21 @@ impl InklingExec {
         rec.qmv(*wtwo, bwo, 0, &gp.attn_cat, 0, &gp.o_proj, 0, p.wo.k as u32, ne);
         rec.barrier();
         let post_hist_off = (il as u32 * ne * nh_hist) as u64;
-        rec.inkling_conv(&gp.o_proj, 0, &gph.attn_post_conv, &gp.dummy_dyn, 0, &gp.attn_post_hist, post_hist_off, &gp.cur, 0, ne, self.n_conv as u32, false, 1);
+        rec.inkling_conv(
+            &gp.o_proj,
+            0,
+            &gph.attn_post_conv,
+            &gp.dummy_dyn,
+            0,
+            &gp.attn_post_hist,
+            post_hist_off,
+            &gp.cur,
+            0,
+            ne,
+            self.n_conv as u32,
+            false,
+            1,
+        );
 
         // 8. Block boundary vs residual add
         if ip.is_multiple_of(self.block_size) {
@@ -1337,21 +1752,83 @@ impl InklingExec {
             None => (&gp.dummy_bias, false),
         };
         let n_used = self.n_expert_used as u32;
-        rec.moe_topk(&gp.router_logits, bias_b, &gp.top_ids, &gp.top_w, self.n_expert as u32, n_used, has_b, true, self.exp_w_scale);
+        rec.moe_topk(
+            &gp.router_logits,
+            bias_b,
+            &gp.top_ids,
+            &gp.top_w,
+            self.n_expert as u32,
+            n_used,
+            has_b,
+            true,
+            self.exp_w_scale,
+        );
         rec.barrier();
         let (b_gu, wt_gu) = p.exps.gpu_gu.as_ref().unwrap();
         let (b_dn, wt_dn) = p.exps.gpu_dn.as_ref().unwrap();
-        rec.qmv_id_batch(*wt_gu, b_gu, &gp.top_ids, 0, n_used, &gp.x_moe, 0, 0, &gp.moe_gu, 0, ne, (2 * self.n_ff_exp) as u32, p.exps.gu_stride as u64);
+        rec.qmv_id_batch(
+            *wt_gu,
+            b_gu,
+            &gp.top_ids,
+            0,
+            n_used,
+            &gp.x_moe,
+            0,
+            0,
+            &gp.moe_gu,
+            0,
+            ne,
+            (2 * self.n_ff_exp) as u32,
+            p.exps.gu_stride as u64,
+        );
         rec.barrier();
-        rec.situ_id_batch(&gp.moe_gu, &gp.moe_mid, &gp.top_ids, &gph.gu_scale, self.n_ff_exp as u32, 0, n_used, self.situ_beta, self.situ_lin_beta);
+        rec.situ_id_batch(
+            &gp.moe_gu,
+            &gp.moe_mid,
+            &gp.top_ids,
+            &gph.gu_scale,
+            self.n_ff_exp as u32,
+            0,
+            n_used,
+            self.situ_beta,
+            self.situ_lin_beta,
+        );
         rec.barrier();
-        rec.qmv_id_batch(*wt_dn, b_dn, &gp.top_ids, 0, n_used, &gp.moe_mid, 0, self.n_ff_exp as u32, &gp.moe_tmp, 0, self.n_ff_exp as u32, ne, p.exps.dn_stride as u64);
+        rec.qmv_id_batch(
+            *wt_dn,
+            b_dn,
+            &gp.top_ids,
+            0,
+            n_used,
+            &gp.moe_mid,
+            0,
+            self.n_ff_exp as u32,
+            &gp.moe_tmp,
+            0,
+            self.n_ff_exp as u32,
+            ne,
+            p.exps.dn_stride as u64,
+        );
         rec.barrier();
         rec.add_scaled_exp_id_batch(&gp.moe_out, &gp.moe_tmp, &gp.top_w, &gp.top_ids, &gph.dn_scale, ne, 0, n_used, true);
         rec.barrier();
 
         // 11. FFN post ShortConv + residual add -> cur
-        rec.inkling_conv(&gp.moe_out, 0, &gph.ffn_post_conv, &gp.dummy_dyn, 0, &gp.ffn_post_hist, post_hist_off, &gp.cur, 0, ne, self.n_conv as u32, false, 1);
+        rec.inkling_conv(
+            &gp.moe_out,
+            0,
+            &gph.ffn_post_conv,
+            &gp.dummy_dyn,
+            0,
+            &gp.ffn_post_hist,
+            post_hist_off,
+            &gp.cur,
+            0,
+            ne,
+            self.n_conv as u32,
+            false,
+            1,
+        );
         rec.barrier();
         rec.add(&gp.cur, 0, &gp.ffn_inp, 0, ne);
         rec.barrier();
@@ -1383,7 +1860,11 @@ fn vram_free_after_margin() -> Option<u64> {
     if tel.vram_total_bytes == 0 {
         return None;
     }
-    Some(tel.vram_total_bytes.saturating_sub(tel.vram_used_bytes).saturating_sub(INK_PB_VRAM_MARGIN))
+    Some(
+        tel.vram_total_bytes
+            .saturating_sub(tel.vram_used_bytes)
+            .saturating_sub(INK_PB_VRAM_MARGIN),
+    )
 }
 
 /// Largest batched-prefill chunk for which the KV cache (SWA rings grow with the chunk) and the
@@ -1392,8 +1873,19 @@ fn vram_free_after_margin() -> Option<u64> {
 /// `OCAK_PREFILL_CHUNK` overrides it (rounded to one of the supported sizes).
 #[allow(clippy::too_many_arguments)]
 fn pick_prefill_chunk(
-    phys: &[PhysLayer], n_slot: usize, n_phys: usize, core_start: usize, core_end: usize,
-    ne: usize, kv_dim: usize, head_dim: usize, n_expert: usize, nu: usize, n_ff: usize, max_ctx: usize, n_swa: usize,
+    phys: &[PhysLayer],
+    n_slot: usize,
+    n_phys: usize,
+    core_start: usize,
+    core_end: usize,
+    ne: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    n_expert: usize,
+    nu: usize,
+    n_ff: usize,
+    max_ctx: usize,
+    n_swa: usize,
     gguf: &GgufFile,
 ) -> usize {
     let smallest = INK_PB_CHOICES[INK_PB_CHOICES.len() - 1];
@@ -1404,7 +1896,11 @@ fn pick_prefill_chunk(
     let per_tok = batch_floats_per_token(phys, ne, kv_dim, head_dim, n_expert, nu, n_ff);
     let free = free.saturating_sub(expert_stage_bytes(gguf, phys));
     let is_swa = |il: usize| {
-        let ip = if il < n_phys { il } else { core_start + (il - n_phys) % (core_end - core_start).max(1) };
+        let ip = if il < n_phys {
+            il
+        } else {
+            core_start + (il - n_phys) % (core_end - core_start).max(1)
+        };
         phys[ip].is_swa
     };
     // FP16 K + V cache for chunk size c (same caps as InklingExec::new).
@@ -1439,7 +1935,12 @@ fn proj_regions(p: &PhysLayer, pb: usize) -> [u64; 8] {
 }
 
 fn proj_total(p: &PhysLayer) -> usize {
-    p.wq.m + p.wk.m + p.wv.m + p.attn_rel.m + p.attn_sink_proj.m + p.wqkv_gate.m
+    p.wq.m
+        + p.wk.m
+        + p.wv.m
+        + p.attn_rel.m
+        + p.attn_sink_proj.m
+        + p.wqkv_gate.m
         + p.attn_k_conv_proj.as_ref().map_or(0, |m| m.m)
         + p.attn_v_conv_proj.as_ref().map_or(0, |m| m.m)
 }
@@ -1454,15 +1955,30 @@ impl InklingExec {
             return false;
         }
         self.batch_tried = true;
-        let (Some(c), Some(gp)) = (&self.vk, &self.gpu_pipe) else { return false };
+        let (Some(c), Some(gp)) = (&self.vk, &self.gpu_pipe) else {
+            return false;
+        };
         // Re-check against the VRAM actually free now (KV cache and all weights allocated); the
         // load-time choice is an upper bound (it sized the SWA rings).
         if std::env::var("OCAK_PREFILL_CHUNK").is_err() {
             if let Some(free) = vram_free_after_margin() {
                 let free = free.saturating_sub(expert_stage_bytes(&self.gguf, &self.phys));
-                let per_tok = batch_floats_per_token(&self.phys, self.n_embd, gp.kv_dim, self.head_dim, self.n_expert, self.n_expert_used, self.n_ff_exp) as u64 * 4;
+                let per_tok = batch_floats_per_token(
+                    &self.phys,
+                    self.n_embd,
+                    gp.kv_dim,
+                    self.head_dim,
+                    self.n_expert,
+                    self.n_expert_used,
+                    self.n_ff_exp,
+                ) as u64
+                    * 4;
                 let smallest = INK_PB_CHOICES[INK_PB_CHOICES.len() - 1];
-                let fit = INK_PB_CHOICES.iter().copied().find(|&c| c <= self.pb && c as u64 * per_tok <= free).unwrap_or(smallest);
+                let fit = INK_PB_CHOICES
+                    .iter()
+                    .copied()
+                    .find(|&c| c <= self.pb && c as u64 * per_tok <= free)
+                    .unwrap_or(smallest);
                 if fit < self.pb {
                     eprintln!("ocak: inkling batched prefill chunk reduced to {fit} tokens (free VRAM)");
                     self.pb = fit;
@@ -1560,7 +2076,19 @@ impl InklingExec {
         rec.copy(&bb.cur, 0, &bb.inp_sa, 0, n);
         if let Some(ref rq) = gph.attn_res_query {
             let n_q = if p.is_swa { 1u32 } else { 3u32 };
-            rec.inkling_mix_batch(&bb.blocks_norm, &bb.cur, rq, &bb.inputs, ne, 0, *blk_count, n_q, pb * ne, pb * ne, b);
+            rec.inkling_mix_batch(
+                &bb.blocks_norm,
+                &bb.cur,
+                rq,
+                &bb.inputs,
+                ne,
+                0,
+                *blk_count,
+                n_q,
+                pb * ne,
+                pb * ne,
+                b,
+            );
             rec.barrier();
             if p.is_swa {
                 rec.copy(&bb.inputs, 0, &bb.inputs, part, n);
@@ -1582,7 +2110,19 @@ impl InklingExec {
             let gr = (pb * gp.ctrl_rank) as u64;
             for j in 0..3u64 {
                 rec.rms_norm_batch_io(&bb.inputs, j * part, ne, &gp.ones, 0, &bb.ctrl_cat, j * cc, 2 * ne, ne, 1e-6, b);
-                rec.rms_norm_batch_io(&bb.msgs, j * part, ne, &gp.ones, 0, &bb.ctrl_cat, j * cc + ne as u64, 2 * ne, ne, 1e-6, b);
+                rec.rms_norm_batch_io(
+                    &bb.msgs,
+                    j * part,
+                    ne,
+                    &gp.ones,
+                    0,
+                    &bb.ctrl_cat,
+                    j * cc + ne as u64,
+                    2 * ne,
+                    ne,
+                    1e-6,
+                    b,
+                );
             }
             rec.barrier();
             for j in 0..3usize {
@@ -1594,7 +2134,18 @@ impl InklingExec {
                 let (ref bg, wtg, kg, mg) = gl.ctrl_gain[j];
                 let (ref bf, wtf, kf, mf) = gl.ctrl_forget[j];
                 rec.qmm(wtg, bg, 0, &bb.ctrl_gate, j as u64 * gr, &bb.ctrl_gf, j as u64 * gfp, kg, mg, b);
-                rec.qmm(wtf, bf, 0, &bb.ctrl_gate, j as u64 * gr, &bb.ctrl_gf, j as u64 * gfp + n as u64, kf, mf, b);
+                rec.qmm(
+                    wtf,
+                    bf,
+                    0,
+                    &bb.ctrl_gate,
+                    j as u64 * gr,
+                    &bb.ctrl_gf,
+                    j as u64 * gfp + n as u64,
+                    kf,
+                    mf,
+                    b,
+                );
             }
             rec.barrier();
             for j in 0..3u64 {
@@ -1610,9 +2161,39 @@ impl InklingExec {
                 rec.rms_norm_batch(&bb.inputs, j * part, nw, 0, &bb.in_norm, j * part, ne, self.eps, b);
             }
         } else {
-            rec.rms_norm_batch(&bb.inputs, 0, gph.attn_q_inp_norm.as_ref().unwrap(), 0, &bb.in_norm, 0, ne, self.eps, b);
-            rec.rms_norm_batch(&bb.inputs, part, gph.attn_k_inp_norm.as_ref().unwrap(), 0, &bb.in_norm, part, ne, self.eps, b);
-            rec.rms_norm_batch(&bb.inputs, 2 * part, gph.attn_v_inp_norm.as_ref().unwrap(), 0, &bb.in_norm, 2 * part, ne, self.eps, b);
+            rec.rms_norm_batch(
+                &bb.inputs,
+                0,
+                gph.attn_q_inp_norm.as_ref().unwrap(),
+                0,
+                &bb.in_norm,
+                0,
+                ne,
+                self.eps,
+                b,
+            );
+            rec.rms_norm_batch(
+                &bb.inputs,
+                part,
+                gph.attn_k_inp_norm.as_ref().unwrap(),
+                0,
+                &bb.in_norm,
+                part,
+                ne,
+                self.eps,
+                b,
+            );
+            rec.rms_norm_batch(
+                &bb.inputs,
+                2 * part,
+                gph.attn_v_inp_norm.as_ref().unwrap(),
+                0,
+                &bb.in_norm,
+                2 * part,
+                ne,
+                self.eps,
+                b,
+            );
         }
         rec.barrier();
 
@@ -1644,23 +2225,108 @@ impl InklingExec {
         // 5. ShortConv on K and V over the token batch
         let kv_hist_off = (il as u32 * kv_dim * nh_hist) as u64;
         let nconv = self.n_conv as u32;
-        let (kdb, kdo, kds) = if has_dyn { (&bb.proj, o_kd, dyn_w.0) } else { (&gp.dummy_dyn, 0, 0) };
-        let (vdb, vdo, vds) = if has_dyn { (&bb.proj, o_vd, dyn_w.1) } else { (&gp.dummy_dyn, 0, 0) };
-        rec.inkling_conv_batch(&bb.proj, o_k, p.wk.m as u32, &gph.attn_k_conv, kdb, kdo, kds, &gp.k_hist, kv_hist_off, &bb.k_conv, 0, kv_dim, kv_dim, nconv, has_dyn, hd, b);
-        rec.inkling_conv_batch(&bb.proj, o_v, p.wv.m as u32, &gph.attn_v_conv, vdb, vdo, vds, &gp.v_hist, kv_hist_off, &bb.v_conv, 0, kv_dim, kv_dim, nconv, has_dyn, hd, b);
+        let (kdb, kdo, kds) = if has_dyn {
+            (&bb.proj, o_kd, dyn_w.0)
+        } else {
+            (&gp.dummy_dyn, 0, 0)
+        };
+        let (vdb, vdo, vds) = if has_dyn {
+            (&bb.proj, o_vd, dyn_w.1)
+        } else {
+            (&gp.dummy_dyn, 0, 0)
+        };
+        rec.inkling_conv_batch(
+            &bb.proj,
+            o_k,
+            p.wk.m as u32,
+            &gph.attn_k_conv,
+            kdb,
+            kdo,
+            kds,
+            &gp.k_hist,
+            kv_hist_off,
+            &bb.k_conv,
+            0,
+            kv_dim,
+            kv_dim,
+            nconv,
+            has_dyn,
+            hd,
+            b,
+        );
+        rec.inkling_conv_batch(
+            &bb.proj,
+            o_v,
+            p.wv.m as u32,
+            &gph.attn_v_conv,
+            vdb,
+            vdo,
+            vds,
+            &gp.v_hist,
+            kv_hist_off,
+            &bb.v_conv,
+            0,
+            kv_dim,
+            kv_dim,
+            nconv,
+            has_dyn,
+            hd,
+            b,
+        );
         rec.barrier();
 
         // 6. Store K/V for the whole batch, then attend
         let cap = gp.slot_caps[il];
         let kv_off = gp.slot_kv_offsets[il];
-        rec.inkling_kv_store(&bb.k_conv, 0, &bb.v_conv, 0, &gp.k_cache, &gp.v_cache, kv_dim, p.n_head_kv as u32, hd, p.is_swa, cap, pos0 as u32, kv_off, self.qk_clip, self.eps, b);
+        rec.inkling_kv_store(
+            &bb.k_conv,
+            0,
+            &bb.v_conv,
+            0,
+            &gp.k_cache,
+            &gp.v_cache,
+            kv_dim,
+            p.n_head_kv as u32,
+            hd,
+            p.is_swa,
+            cap,
+            pos0 as u32,
+            kv_off,
+            self.qk_clip,
+            self.eps,
+            b,
+        );
         rec.barrier();
         rec.inkling_attn_batch(
-            &bb.proj, &bb.proj, &bb.proj, &bb.proj,
-            &gph.attn_q_clip, &gph.attn_rel_clip, &gph.attn_rel_bias, &gp.k_cache, &gp.v_cache, &bb.attn_cat,
-            (o_q as u32, p.wq.m as u32), (o_r as u32, p.attn_rel.m as u32), (o_s as u32, p.attn_sink_proj.m as u32), (o_g as u32, p.wqkv_gate.m as u32),
-            p.n_head as u32, p.n_head_kv as u32, hd, self.n_rel as u32, p.n_extent as u32, self.n_swa as u32, p.is_swa,
-            cap, pos0 as u32, kv_off, self.qk_clip, self.rel_clip, self.log_scale_alpha, self.log_scale_floor, b,
+            &bb.proj,
+            &bb.proj,
+            &bb.proj,
+            &bb.proj,
+            &gph.attn_q_clip,
+            &gph.attn_rel_clip,
+            &gph.attn_rel_bias,
+            &gp.k_cache,
+            &gp.v_cache,
+            &bb.attn_cat,
+            (o_q as u32, p.wq.m as u32),
+            (o_r as u32, p.attn_rel.m as u32),
+            (o_s as u32, p.attn_sink_proj.m as u32),
+            (o_g as u32, p.wqkv_gate.m as u32),
+            p.n_head as u32,
+            p.n_head_kv as u32,
+            hd,
+            self.n_rel as u32,
+            p.n_extent as u32,
+            self.n_swa as u32,
+            p.is_swa,
+            cap,
+            pos0 as u32,
+            kv_off,
+            self.qk_clip,
+            self.rel_clip,
+            self.log_scale_alpha,
+            self.log_scale_floor,
+            b,
         );
         rec.barrier();
 
@@ -1669,7 +2335,25 @@ impl InklingExec {
         rec.qmm(*wtwo, bwo, 0, &bb.attn_cat, 0, &bb.o_proj, 0, p.wo.k as u32, ne, b);
         rec.barrier();
         let post_hist_off = (il as u32 * ne * nh_hist) as u64;
-        rec.inkling_conv_batch(&bb.o_proj, 0, ne, &gph.attn_post_conv, &gp.dummy_dyn, 0, 0, &gp.attn_post_hist, post_hist_off, &bb.cur, 0, ne, ne, nconv, false, 1, b);
+        rec.inkling_conv_batch(
+            &bb.o_proj,
+            0,
+            ne,
+            &gph.attn_post_conv,
+            &gp.dummy_dyn,
+            0,
+            0,
+            &gp.attn_post_hist,
+            post_hist_off,
+            &bb.cur,
+            0,
+            ne,
+            ne,
+            nconv,
+            false,
+            1,
+            b,
+        );
 
         // 8. Block boundary vs residual add
         if ip.is_multiple_of(self.block_size) {
@@ -1684,7 +2368,19 @@ impl InklingExec {
 
         // 9. FFN residual mix + loop controller 3 + ffn_norm -> x_moe
         rec.copy(&bb.cur, 0, &bb.ffn_inp, 0, n);
-        rec.inkling_mix_batch(&bb.blocks_norm, &bb.cur, &gph.ffn_res_query, &bb.o_proj, ne, 0, *blk_count, 1, pb * ne, pb * ne, b);
+        rec.inkling_mix_batch(
+            &bb.blocks_norm,
+            &bb.cur,
+            &gph.ffn_res_query,
+            &bb.o_proj,
+            ne,
+            0,
+            *blk_count,
+            1,
+            pb * ne,
+            pb * ne,
+            b,
+        );
         rec.barrier();
         if let Some(li) = loop_idx {
             let gl = &gp.loops[li];
@@ -1716,7 +2412,18 @@ impl InklingExec {
             Some(bb_) => (bb_, true),
             None => (&gp.dummy_bias, false),
         };
-        rec.moe_topk_batch(&bb.router, bias_b, &bb.top_ids, &bb.top_w, n_exp, nu, has_b, true, self.exp_w_scale, b);
+        rec.moe_topk_batch(
+            &bb.router,
+            bias_b,
+            &bb.top_ids,
+            &bb.top_w,
+            n_exp,
+            nu,
+            has_b,
+            true,
+            self.exp_w_scale,
+            b,
+        );
         let (b_gu, wt_gu) = p.exps.gpu_gu.as_ref().unwrap();
         let (b_dn, wt_dn) = p.exps.gpu_dn.as_ref().unwrap();
         let (gu_buf, dn_buf) = match &bb.stage {
@@ -1730,19 +2437,91 @@ impl InklingExec {
         rec.barrier();
         rec.moe_group(&bb.top_ids, &bb.moe_list, b * nu, n_exp, b);
         rec.barrier();
-        let ok_gu = rec.qmm_grouped(*wt_gu, gu_buf, 0, p.exps.gu_stride as u64, &bb.x_moe, 0, ne, nu, b, &bb.moe_gu, 0, ne, 2 * n_ff, n_exp, Some(&bb.moe_list), b);
+        let ok_gu = rec.qmm_grouped(
+            *wt_gu,
+            gu_buf,
+            0,
+            p.exps.gu_stride as u64,
+            &bb.x_moe,
+            0,
+            ne,
+            nu,
+            b,
+            &bb.moe_gu,
+            0,
+            ne,
+            2 * n_ff,
+            n_exp,
+            Some(&bb.moe_list),
+            b,
+        );
         if !ok_gu {
             for t in 0..b {
-                rec.qmv_id_batch(*wt_gu, gu_buf, &bb.top_ids, t * nu, nu, &bb.x_moe, (t * ne) as u64, 0, &bb.moe_gu, (t * nu * 2 * n_ff) as u64, ne, 2 * n_ff, p.exps.gu_stride as u64);
+                rec.qmv_id_batch(
+                    *wt_gu,
+                    gu_buf,
+                    &bb.top_ids,
+                    t * nu,
+                    nu,
+                    &bb.x_moe,
+                    (t * ne) as u64,
+                    0,
+                    &bb.moe_gu,
+                    (t * nu * 2 * n_ff) as u64,
+                    ne,
+                    2 * n_ff,
+                    p.exps.gu_stride as u64,
+                );
             }
         }
         rec.barrier();
-        rec.situ_id_batch(&bb.moe_gu, &bb.moe_mid, &bb.top_ids, &gph.gu_scale, n_ff, 0, b * nu, self.situ_beta, self.situ_lin_beta);
+        rec.situ_id_batch(
+            &bb.moe_gu,
+            &bb.moe_mid,
+            &bb.top_ids,
+            &gph.gu_scale,
+            n_ff,
+            0,
+            b * nu,
+            self.situ_beta,
+            self.situ_lin_beta,
+        );
         rec.barrier();
-        let ok_dn = rec.qmm_grouped(*wt_dn, dn_buf, 0, p.exps.dn_stride as u64, &bb.moe_mid, 0, n_ff, 1, b * nu, &bb.moe_tmp, 0, n_ff, ne, n_exp, Some(&bb.moe_list), b);
+        let ok_dn = rec.qmm_grouped(
+            *wt_dn,
+            dn_buf,
+            0,
+            p.exps.dn_stride as u64,
+            &bb.moe_mid,
+            0,
+            n_ff,
+            1,
+            b * nu,
+            &bb.moe_tmp,
+            0,
+            n_ff,
+            ne,
+            n_exp,
+            Some(&bb.moe_list),
+            b,
+        );
         if !ok_dn {
             for t in 0..b {
-                rec.qmv_id_batch(*wt_dn, dn_buf, &bb.top_ids, t * nu, nu, &bb.moe_mid, (t * nu * n_ff) as u64, n_ff, &bb.moe_tmp, (t * nu * ne) as u64, n_ff, ne, p.exps.dn_stride as u64);
+                rec.qmv_id_batch(
+                    *wt_dn,
+                    dn_buf,
+                    &bb.top_ids,
+                    t * nu,
+                    nu,
+                    &bb.moe_mid,
+                    (t * nu * n_ff) as u64,
+                    n_ff,
+                    &bb.moe_tmp,
+                    (t * nu * ne) as u64,
+                    n_ff,
+                    ne,
+                    p.exps.dn_stride as u64,
+                );
             }
         }
         rec.barrier();
@@ -1750,7 +2529,25 @@ impl InklingExec {
         rec.barrier();
 
         // 11. FFN post ShortConv + residual add -> cur
-        rec.inkling_conv_batch(&bb.moe_out, 0, ne, &gph.ffn_post_conv, &gp.dummy_dyn, 0, 0, &gp.ffn_post_hist, post_hist_off, &bb.cur, 0, ne, ne, nconv, false, 1, b);
+        rec.inkling_conv_batch(
+            &bb.moe_out,
+            0,
+            ne,
+            &gph.ffn_post_conv,
+            &gp.dummy_dyn,
+            0,
+            0,
+            &gp.ffn_post_hist,
+            post_hist_off,
+            &bb.cur,
+            0,
+            ne,
+            ne,
+            nconv,
+            false,
+            1,
+            b,
+        );
         rec.barrier();
         rec.add(&bb.cur, 0, &bb.ffn_inp, 0, n);
         rec.barrier();
@@ -1806,7 +2603,13 @@ impl InklingExec {
                 let bank_start = prelude_blk_count + 1;
                 bank_count = blk_count.saturating_sub(bank_start);
                 if bank_count > 0 {
-                    rec.copy(&bb.blocks_norm, bank_start as u64 * part, &bb.bank_norm, 0, bank_count * part as u32);
+                    rec.copy(
+                        &bb.blocks_norm,
+                        bank_start as u64 * part,
+                        &bb.bank_norm,
+                        0,
+                        bank_count * part as u32,
+                    );
                 }
                 rec.copy(&bb.cur, 0, &bb.bank_out, 0, n);
                 rec.barrier();
@@ -1815,12 +2618,28 @@ impl InklingExec {
                 blk_count = prelude_blk_count;
             }
             for ip in self.core_start..self.core_end {
-                let il = if pass == 0 { ip } else { self.n_phys + (pass - 1) * (self.core_end - self.core_start) + (ip - self.core_start) };
+                let il = if pass == 0 {
+                    ip
+                } else {
+                    self.n_phys + (pass - 1) * (self.core_end - self.core_start) + (ip - self.core_start)
+                };
                 if pass == 0 {
                     layer!(il, ip, None);
                 } else {
                     let li = ip - self.core_start;
-                    rec.inkling_mix_batch(&bb.bank_norm, &bb.bank_out, &gp.loops[li].msg_query, &bb.msgs, ne32, 0, bank_count, 4, part as u32, part as u32, b);
+                    rec.inkling_mix_batch(
+                        &bb.bank_norm,
+                        &bb.bank_out,
+                        &gp.loops[li].msg_query,
+                        &bb.msgs,
+                        ne32,
+                        0,
+                        bank_count,
+                        4,
+                        part as u32,
+                        part as u32,
+                        b,
+                    );
                     rec.barrier();
                     layer!(il, ip, Some(li));
                 }
@@ -1830,9 +2649,30 @@ impl InklingExec {
             layer!(il, il, None);
         }
         if out.logits || out.hidden {
-            rec.inkling_mix_batch(&bb.blocks_norm, &bb.cur, &gp.output_res_query, &bb.o_proj, ne32, 0, blk_count, 1, part as u32, part as u32, b);
+            rec.inkling_mix_batch(
+                &bb.blocks_norm,
+                &bb.cur,
+                &gp.output_res_query,
+                &bb.o_proj,
+                ne32,
+                0,
+                blk_count,
+                1,
+                part as u32,
+                part as u32,
+                b,
+            );
             rec.barrier();
-            rec.rms_norm(&bb.o_proj, ((nb - 1) * ne) as u64, &gp.output_norm, 0, &gp.hidden_buf, 0, ne32, self.eps);
+            rec.rms_norm(
+                &bb.o_proj,
+                ((nb - 1) * ne) as u64,
+                &gp.output_norm,
+                0,
+                &gp.hidden_buf,
+                0,
+                ne32,
+                self.eps,
+            );
             rec.barrier();
         }
         if out.logits {
@@ -1857,7 +2697,11 @@ impl InklingExec {
         if out.logits {
             for i in 0..self.n_vocab_unpadded {
                 let v = full[i];
-                self.logits[i] = if self.softcap > 0.0 { self.softcap * (v / self.softcap).tanh() } else { v };
+                self.logits[i] = if self.softcap > 0.0 {
+                    self.softcap * (v / self.softcap).tanh()
+                } else {
+                    v
+                };
             }
         }
         Ok(())
@@ -1868,27 +2712,51 @@ impl Executor for InklingExec {
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         if tokens.len() > 1 && self.gpu_pipe.is_some() && self.ensure_batch() {
             if pos0 + tokens.len() > self.max_ctx {
-                return Err(EngineError::Context(format!("pos {} >= max_ctx {}", pos0 + tokens.len() - 1, self.max_ctx)));
+                return Err(EngineError::Context(format!(
+                    "pos {} >= max_ctx {}",
+                    pos0 + tokens.len() - 1,
+                    self.max_ctx
+                )));
             }
             let mut off = 0usize;
             while off < tokens.len() {
                 let chunk = &tokens[off..(off + self.pb).min(tokens.len())];
                 let is_last = off + chunk.len() == tokens.len();
-                self.forward_batch_gpu(chunk, pos0 + off, Out { logits: is_last && out.logits, hidden: is_last && out.hidden })?;
+                self.forward_batch_gpu(
+                    chunk,
+                    pos0 + off,
+                    Out {
+                        logits: is_last && out.logits,
+                        hidden: is_last && out.hidden,
+                    },
+                )?;
                 off += chunk.len();
             }
             return Ok(());
         }
         for (i, &tok) in tokens.iter().enumerate() {
             let is_last = i + 1 == tokens.len();
-            self.forward(tok, pos0 + i, page_table, Out { logits: is_last && out.logits, hidden: is_last && out.hidden })?;
+            self.forward(
+                tok,
+                pos0 + i,
+                page_table,
+                Out {
+                    logits: is_last && out.logits,
+                    hidden: is_last && out.hidden,
+                },
+            )?;
         }
         Ok(())
     }
 
     fn name(&self) -> String {
         if let Some(c) = &self.vk {
-            format!("vulkan-inkling-1sub ({}, gpu_moe={}, cpu_moe={})", c.device_name(), self.gpu_moe_count, self.cpu_moe_count)
+            format!(
+                "vulkan-inkling-1sub ({}, gpu_moe={}, cpu_moe={})",
+                c.device_name(),
+                self.gpu_moe_count,
+                self.cpu_moe_count
+            )
         } else {
             format!("cpu-inkling (cpu_moe={})", self.cpu_moe_count)
         }
@@ -1920,11 +2788,23 @@ impl Executor for InklingExec {
         if self.gpu_pipe.is_none() {
             return Ok(None);
         }
-        self.forward_inner(token, pos, Out { logits: true, hidden: false }, true)
+        self.forward_inner(
+            token,
+            pos,
+            Out {
+                logits: true,
+                hidden: false,
+            },
+            true,
+        )
     }
 
-    fn logits(&self) -> &[f32] { &self.logits }
-    fn hidden(&self) -> &[f32] { &self.hidden }
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+    fn hidden(&self) -> &[f32] {
+        &self.hidden
+    }
 }
 
 impl InklingExec {
@@ -1946,7 +2826,8 @@ impl InklingExec {
         // Fast path: ENTIRE 48-layer looped forward pass in ONE SINGLE Vulkan vkQueueSubmit!
         if let (Some(c), Some(gp)) = (&self.vk, &self.gpu_pipe) {
             let ne = self.n_embd as u32;
-            c.upload(&gp.cur, 0, bytemuck::cast_slice(&emb)).map_err(|e| EngineError::Backend(e.to_string()))?;
+            c.upload(&gp.cur, 0, bytemuck::cast_slice(&emb))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
             let mut rec = c.begin();
             rec.set_defer_barriers(true);
             rec.rms_norm(&gp.cur, 0, &gp.tok_norm, 0, &gp.cur, 0, ne, self.eps);
@@ -1987,7 +2868,16 @@ impl InklingExec {
                         self.record_layer_gpu(&mut rec, gp, il, ip, pos, tau, &mut blk_count, None);
                     } else {
                         let li = ip - self.core_start;
-                        rec.inkling_mix(&gp.bank_norm, &gp.bank_out, &gp.loops[li].msg_query, &gp.msgs_buf, ne, 0, bank_count, 4);
+                        rec.inkling_mix(
+                            &gp.bank_norm,
+                            &gp.bank_out,
+                            &gp.loops[li].msg_query,
+                            &gp.msgs_buf,
+                            ne,
+                            0,
+                            bank_count,
+                            4,
+                        );
                         rec.barrier();
                         self.record_layer_gpu(&mut rec, gp, il, ip, pos, tau, &mut blk_count, Some(li));
                     }
@@ -2015,7 +2905,8 @@ impl InklingExec {
                 rec.argmax(&gp.logits_buf, 0, &gp.argmax_buf, self.n_vocab_unpadded as u32);
                 rec.barrier();
                 let mut idx = [0u32; 1];
-                rec.finish_and_read(&mut [(&gp.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx))]).map_err(|e| EngineError::Backend(e.to_string()))?;
+                rec.finish_and_read(&mut [(&gp.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx))])
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
                 return Ok(Some(idx[0]));
             }
             // Hidden state and logits are read back inside the same submit, straight into the
@@ -2025,7 +2916,11 @@ impl InklingExec {
                 reads.push((&gp.hidden_buf, 0, bytemuck::cast_slice_mut(&mut self.hidden)));
             }
             if out.logits {
-                reads.push((&gp.logits_buf, 0, bytemuck::cast_slice_mut(&mut self.logits[..self.n_vocab_unpadded])));
+                reads.push((
+                    &gp.logits_buf,
+                    0,
+                    bytemuck::cast_slice_mut(&mut self.logits[..self.n_vocab_unpadded]),
+                ));
             }
             rec.finish_and_read(&mut reads).map_err(|e| EngineError::Backend(e.to_string()))?;
             if out.logits && self.softcap > 0.0 {

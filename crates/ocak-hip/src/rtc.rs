@@ -29,34 +29,24 @@ pub(crate) fn matmul_fast_math_opts() -> &'static [&'static str] {
 /// module also holds the verify path's activation quantizer, so decode (strict, fused) and
 /// verify can round differently: callers must not attach lossless MTP when this is on.
 pub fn fast_math_enabled() -> bool {
-    std::env::var("OCAK_HIP_FAST_MATH").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+    std::env::var("OCAK_HIP_FAST_MATH")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
 }
 
 /// Validates that `gfx_arch` is a non-empty ROCm target like `"gfx1031"`.
 pub fn validate_gfx_arch(gfx_arch: &str) -> Result<(), HipError> {
-    if gfx_arch.len() < 4
-        || !gfx_arch.starts_with("gfx")
-        || !gfx_arch.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
-        return Err(HipError::InvalidArg(format!(
-            "invalid or empty gfx_arch: {gfx_arch:?}"
-        )));
+    if gfx_arch.len() < 4 || !gfx_arch.starts_with("gfx") || !gfx_arch.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(HipError::InvalidArg(format!("invalid or empty gfx_arch: {gfx_arch:?}")));
     }
     Ok(())
 }
 
 type HiprtcVersionFn = unsafe extern "C" fn(*mut c_int, *mut c_int) -> c_int;
-type HiprtcCreateProgramFn = unsafe extern "C" fn(
-    *mut *mut c_void,
-    *const c_char,
-    *const c_char,
-    c_int,
-    *const *const c_char,
-    *const *const c_char,
-) -> c_int;
+type HiprtcCreateProgramFn =
+    unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char, c_int, *const *const c_char, *const *const c_char) -> c_int;
 type HiprtcDestroyProgramFn = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
-type HiprtcCompileProgramFn =
-    unsafe extern "C" fn(*mut c_void, c_int, *const *const c_char) -> c_int;
+type HiprtcCompileProgramFn = unsafe extern "C" fn(*mut c_void, c_int, *const *const c_char) -> c_int;
 type HiprtcGetProgramLogSizeFn = unsafe extern "C" fn(*mut c_void, *mut usize) -> c_int;
 type HiprtcGetProgramLogFn = unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int;
 type HiprtcGetCodeSizeFn = unsafe extern "C" fn(*mut c_void, *mut usize) -> c_int;
@@ -127,22 +117,13 @@ impl Hiprtc {
     }
 
     /// Compiles HIP C++ source to an HSACO binary for `gfx_arch` (e.g. `"gfx1031"`).
-    pub fn compile_to_hsaco(
-        &self,
-        source: &str,
-        unit_name: &str,
-        gfx_arch: &str,
-        extra_opts: &[&str],
-    ) -> Result<Vec<u8>, HipError> {
+    pub fn compile_to_hsaco(&self, source: &str, unit_name: &str, gfx_arch: &str, extra_opts: &[&str]) -> Result<Vec<u8>, HipError> {
         validate_gfx_arch(gfx_arch)?;
         let c_src = CString::new(source).map_err(|e| HipError::InvalidArg(e.to_string()))?;
         let c_name = CString::new(unit_name).map_err(|e| HipError::InvalidArg(e.to_string()))?;
 
         let mut opts_c: Vec<CString> = Vec::with_capacity(extra_opts.len() + 3);
-        opts_c.push(
-            CString::new(format!("--offload-arch={gfx_arch}"))
-                .map_err(|e| HipError::InvalidArg(e.to_string()))?,
-        );
+        opts_c.push(CString::new(format!("--offload-arch={gfx_arch}")).map_err(|e| HipError::InvalidArg(e.to_string()))?);
         opts_c.push(CString::new("-O3").unwrap());
         for &o in extra_opts {
             opts_c.push(CString::new(o).map_err(|e| HipError::InvalidArg(e.to_string()))?);
@@ -150,16 +131,7 @@ impl Hiprtc {
         let opt_ptrs: Vec<*const c_char> = opts_c.iter().map(|s| s.as_ptr()).collect();
 
         let mut prog: *mut c_void = ptr::null_mut();
-        let rc = unsafe {
-            (self.create_program)(
-                &mut prog,
-                c_src.as_ptr(),
-                c_name.as_ptr(),
-                0,
-                ptr::null(),
-                ptr::null(),
-            )
-        };
+        let rc = unsafe { (self.create_program)(&mut prog, c_src.as_ptr(), c_name.as_ptr(), 0, ptr::null(), ptr::null()) };
         if rc != 0 {
             return Err(HipError::RtcCompile {
                 code: rc,
@@ -180,17 +152,13 @@ impl Hiprtc {
         }
         let guard = ProgGuard { rtc: self, prog };
 
-        let rc = unsafe {
-            (self.compile_program)(guard.prog, opt_ptrs.len() as c_int, opt_ptrs.as_ptr())
-        };
+        let rc = unsafe { (self.compile_program)(guard.prog, opt_ptrs.len() as c_int, opt_ptrs.as_ptr()) };
         if rc != 0 {
             let mut log_sz: usize = 0;
             let _ = unsafe { (self.get_log_size)(guard.prog, &mut log_sz) };
             let mut log_buf = vec![0u8; log_sz.max(1)];
             if log_sz > 0 {
-                let _ = unsafe {
-                    (self.get_log)(guard.prog, log_buf.as_mut_ptr() as *mut c_char)
-                };
+                let _ = unsafe { (self.get_log)(guard.prog, log_buf.as_mut_ptr() as *mut c_char) };
             }
             while log_buf.last() == Some(&0) {
                 log_buf.pop();
@@ -221,13 +189,7 @@ impl Hiprtc {
     }
 
     /// Compiles to HSACO with an on-disk cache keyed by `(hiprtc_version, gfx_arch, unit_name, opts, source)`.
-    pub fn compile_cached(
-        &self,
-        source: &str,
-        unit_name: &str,
-        gfx_arch: &str,
-        extra_opts: &[&str],
-    ) -> Result<Vec<u8>, HipError> {
+    pub fn compile_cached(&self, source: &str, unit_name: &str, gfx_arch: &str, extra_opts: &[&str]) -> Result<Vec<u8>, HipError> {
         validate_gfx_arch(gfx_arch)?;
         let cache_disabled = std::env::var("OCAK_HIP_CACHE_DISABLE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -303,13 +265,7 @@ pub(crate) fn write_cache_file(path: &Path, hsaco: &[u8]) -> std::io::Result<()>
     Ok(())
 }
 
-pub(crate) fn cache_key(
-    ver: (i32, i32),
-    gfx_arch: &str,
-    unit_name: &str,
-    opts: &[&str],
-    source: &str,
-) -> String {
+pub(crate) fn cache_key(ver: (i32, i32), gfx_arch: &str, unit_name: &str, opts: &[&str], source: &str) -> String {
     let mut h = Sha256::new();
     h.update(b"ocak-hip-v2-strict:");
     h.update(format!("{}.{}:{}:{}:", ver.0, ver.1, gfx_arch, unit_name).as_bytes());

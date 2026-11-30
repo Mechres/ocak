@@ -132,15 +132,7 @@ impl HipWType {
     pub fn is_iq(self) -> bool {
         matches!(
             self,
-            Self::IQ1S
-                | Self::IQ1M
-                | Self::IQ2XXS
-                | Self::IQ2XS
-                | Self::IQ2S
-                | Self::IQ3XXS
-                | Self::IQ3S
-                | Self::IQ4NL
-                | Self::IQ4XS
+            Self::IQ1S | Self::IQ1M | Self::IQ2XXS | Self::IQ2XS | Self::IQ2S | Self::IQ3XXS | Self::IQ3S | Self::IQ4NL | Self::IQ4XS
         )
     }
 }
@@ -2536,14 +2528,7 @@ impl HipKernels {
         unsafe { self.rms_norm_f32.launch(stream, (rows, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
-    pub fn quant_q8(
-        &self,
-        stream: &HipStream,
-        x: &HipBuffer,
-        xq: &HipBuffer,
-        xsc: &HipBuffer,
-        n_blocks: u32,
-    ) -> Result<(), HipError> {
+    pub fn quant_q8(&self, stream: &HipStream, x: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, n_blocks: u32) -> Result<(), HipError> {
         let mut xp = x.as_device_ptr();
         let mut qp = xq.as_device_ptr();
         let mut sp = xsc.as_device_ptr();
@@ -2558,14 +2543,7 @@ impl HipKernels {
         unsafe { self.quant_q8.launch(stream, (grid_x, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
-    pub fn quant_q8_g256(
-        &self,
-        stream: &HipStream,
-        x: &HipBuffer,
-        xq: &HipBuffer,
-        xsc: &HipBuffer,
-        n_blocks: u32,
-    ) -> Result<(), HipError> {
+    pub fn quant_q8_g256(&self, stream: &HipStream, x: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, n_blocks: u32) -> Result<(), HipError> {
         let mut xp = x.as_device_ptr();
         let mut qp = xq.as_device_ptr();
         let mut sp = xsc.as_device_ptr();
@@ -2742,29 +2720,82 @@ impl HipKernels {
                 &mut n as *mut _ as *mut c_void,
                 &mut ns as *mut _ as *mut c_void,
             ];
-            unsafe { self.sum_splits_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+            unsafe {
+                self.sum_splits_f32
+                    .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+            }
         } else {
             self.launch_qmm_split(func, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch, 1)
         }
     }
 
-    pub fn qmv_q8_0(&self, stream: &HipStream, w: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, y: &HipBuffer, k: u32, m: u32, batch: u32) -> Result<(), HipError> {
+    pub fn qmv_q8_0(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
         self.launch_qmv(&self.qmv_q8_0, stream, w, xq, xsc, y, k, m, HipWType::Q8_0.row_bytes(k), batch)
     }
 
-    pub fn qmv_q4_k(&self, stream: &HipStream, w: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, y: &HipBuffer, k: u32, m: u32, batch: u32) -> Result<(), HipError> {
+    pub fn qmv_q4_k(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
         self.launch_qmv(&self.qmv_q4_k, stream, w, xq, xsc, y, k, m, HipWType::Q4K.row_bytes(k), batch)
     }
 
-    pub fn qmm_q8_0(&self, stream: &HipStream, w: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, y: &HipBuffer, k: u32, m: u32, batch: u32) -> Result<(), HipError> {
+    pub fn qmm_q8_0(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
         self.launch_qmm_split(&self.qmm_q8_0, stream, w, xq, xsc, y, k, m, HipWType::Q8_0.row_bytes(k), batch, 1)
     }
 
-    pub fn qmm_q4_k(&self, stream: &HipStream, w: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, y: &HipBuffer, k: u32, m: u32, batch: u32) -> Result<(), HipError> {
+    pub fn qmm_q4_k(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
         self.launch_qmm_split(&self.qmm_q4_k, stream, w, xq, xsc, y, k, m, HipWType::Q4K.row_bytes(k), batch, 1)
     }
 
-    pub fn qmm_q4_k_g256(&self, stream: &HipStream, w: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, y: &HipBuffer, k: u32, m: u32, batch: u32) -> Result<(), HipError> {
+    pub fn qmm_q4_k_g256(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
         self.launch_qmm_nosplit(&self.qmm_q4_k_g256, stream, w, xq, xsc, y, k, m, HipWType::Q4K.row_bytes(k), batch)
     }
 

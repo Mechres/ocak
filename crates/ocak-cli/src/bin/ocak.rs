@@ -132,17 +132,40 @@ async fn main() -> Result<()> {
         Cmd::Hw => {
             let cpu = cpu_info();
             let mem = host_memory();
-            println!("CPU: {} logical CPUs | AVX2={} FMA={} F16C={}", cpu.logical_cpus, cpu.avx2, cpu.fma, cpu.f16c);
-            println!("RAM: {:.2} GiB available / {:.2} GiB total", mem.available_bytes as f64 / (1u64 << 30) as f64, mem.total_bytes as f64 / (1u64 << 30) as f64);
+            println!(
+                "CPU: {} logical CPUs | AVX2={} FMA={} F16C={}",
+                cpu.logical_cpus, cpu.avx2, cpu.fma, cpu.f16c
+            );
+            println!(
+                "RAM: {:.2} GiB available / {:.2} GiB total",
+                mem.available_bytes as f64 / (1u64 << 30) as f64,
+                mem.total_bytes as f64 / (1u64 << 30) as f64
+            );
             if let Some(g) = discover_amd_gpu() {
                 let t = g.telemetry();
                 println!("AMD GPU ({} {:04x}:{:04x}):", g.card, g.vendor_id, g.device_id);
-                println!("  VRAM: {:.2} / {:.2} GiB", t.vram_used_bytes as f64 / (1u64 << 30) as f64, t.vram_total_bytes as f64 / (1u64 << 30) as f64);
-                println!("  GTT : {:.2} / {:.2} GiB", t.gtt_used_bytes as f64 / (1u64 << 30) as f64, t.gtt_total_bytes as f64 / (1u64 << 30) as f64);
-                println!("  Power: {:.1} W | Temp: {:.1} °C | Busy: {}%", t.power_watts, t.temp_celsius, t.gpu_busy_percent);
+                println!(
+                    "  VRAM: {:.2} / {:.2} GiB",
+                    t.vram_used_bytes as f64 / (1u64 << 30) as f64,
+                    t.vram_total_bytes as f64 / (1u64 << 30) as f64
+                );
+                println!(
+                    "  GTT : {:.2} / {:.2} GiB",
+                    t.gtt_used_bytes as f64 / (1u64 << 30) as f64,
+                    t.gtt_total_bytes as f64 / (1u64 << 30) as f64
+                );
+                println!(
+                    "  Power: {:.1} W | Temp: {:.1} °C | Busy: {}%",
+                    t.power_watts, t.temp_celsius, t.gpu_busy_percent
+                );
             }
             match ocak_vk::VkContext::new() {
-                Ok(vk) => println!("Vulkan 1.3+: {} (subgroup={}, vram={:.2} GiB)", vk.device_name(), vk.subgroup_size(), vk.vram_bytes() as f64 / (1u64 << 30) as f64),
+                Ok(vk) => println!(
+                    "Vulkan 1.3+: {} (subgroup={}, vram={:.2} GiB)",
+                    vk.device_name(),
+                    vk.subgroup_size(),
+                    vk.vram_bytes() as f64 / (1u64 << 30) as f64
+                ),
                 Err(e) => println!("Vulkan: unavailable ({e})"),
             }
             let hip = hip_probe();
@@ -158,9 +181,19 @@ async fn main() -> Result<()> {
                 dirs.push(ed);
             }
             let entries = scan(&dirs);
-            println!("{:<34} {:<10} {:>8} {:<14} {:<10} QUANTS", "MODEL", "ARCH", "SIZE", "BACKEND", "SHA256");
+            println!(
+                "{:<34} {:<10} {:>8} {:<14} {:<10} QUANTS",
+                "MODEL", "ARCH", "SIZE", "BACKEND", "SHA256"
+            );
             for e in entries {
-                let eng = if matches!(e.arch.as_str(), "llama" | "qwen2" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop") { "native-vk" } else { "bridge-llama" };
+                let eng = if matches!(
+                    e.arch.as_str(),
+                    "llama" | "qwen2" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+                ) {
+                    "native-vk"
+                } else {
+                    "bridge-llama"
+                };
                 let sha = e.sha256.as_deref().map(|s| &s[..8]).unwrap_or("none");
                 let has_p = if presets.models.contains_key(&e.id) { "*" } else { " " };
                 println!(
@@ -175,20 +208,42 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Cmd::Run { model, prompt, max_tokens, backend, temp, max_ctx } => {
+        Cmd::Run {
+            model,
+            prompt,
+            max_tokens,
+            backend,
+            temp,
+            max_ctx,
+        } => {
             let bk = match backend.as_str() {
                 "cpu" => BackendKind::CpuAvx2,
                 "hip" => BackendKind::Hip,
                 _ => BackendKind::Vulkan,
             };
             let t0 = Instant::now();
-            let mut eng = NativeEngine::load(&model, EngineOptions { backend: bk, max_ctx, kv_pages: 128 })?;
-            eprintln!("Loaded {} on {} in {:.0} ms", model.display(), eng.backend_name(), t0.elapsed().as_secs_f64() * 1000.0);
+            let mut eng = NativeEngine::load(
+                &model,
+                EngineOptions {
+                    backend: bk,
+                    max_ctx,
+                    kv_pages: 128,
+                },
+            )?;
+            eprintln!(
+                "Loaded {} on {} in {:.0} ms",
+                model.display(),
+                eng.backend_name(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
             let req = GenRequest {
                 prompt,
                 parse_special: true,
                 max_tokens,
-                sampler: SamplerParams { temperature: temp, ..Default::default() },
+                sampler: SamplerParams {
+                    temperature: temp,
+                    ..Default::default()
+                },
                 stop: Vec::new(),
                 json_mode: false,
                 json_schema: None,
@@ -205,15 +260,23 @@ async fn main() -> Result<()> {
                 let rate = 100.0 * res.timings.mtp_accepted as f64 / res.timings.mtp_drafted as f64;
                 eprintln!(
                     "prompt: {} tok (cache={}) {:.1} tok/s | decode: {} tok {:.1} tok/s | mtp: {}/{} ({:.0}%)",
-                    res.timings.prompt_n, res.timings.cache_n, res.timings.prompt_per_second,
-                    res.timings.predicted_n, res.timings.predicted_per_second,
-                    res.timings.mtp_accepted, res.timings.mtp_drafted, rate
+                    res.timings.prompt_n,
+                    res.timings.cache_n,
+                    res.timings.prompt_per_second,
+                    res.timings.predicted_n,
+                    res.timings.predicted_per_second,
+                    res.timings.mtp_accepted,
+                    res.timings.mtp_drafted,
+                    rate
                 );
             } else {
                 eprintln!(
                     "prompt: {} tok (cache={}) {:.1} tok/s | decode: {} tok {:.1} tok/s",
-                    res.timings.prompt_n, res.timings.cache_n, res.timings.prompt_per_second,
-                    res.timings.predicted_n, res.timings.predicted_per_second
+                    res.timings.prompt_n,
+                    res.timings.cache_n,
+                    res.timings.prompt_per_second,
+                    res.timings.predicted_n,
+                    res.timings.predicted_per_second
                 );
             }
             if let Some(report) = ocak_vk::take_gpu_profile_report() {
@@ -221,8 +284,22 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::ParityTest { model, prompt, steps } => {
-            let mut eng_vk = NativeEngine::load(&model, EngineOptions { backend: BackendKind::Vulkan, max_ctx: 512, kv_pages: 64 })?;
-            let mut eng_cpu = NativeEngine::load(&model, EngineOptions { backend: BackendKind::CpuAvx2, max_ctx: 512, kv_pages: 64 })?;
+            let mut eng_vk = NativeEngine::load(
+                &model,
+                EngineOptions {
+                    backend: BackendKind::Vulkan,
+                    max_ctx: 512,
+                    kv_pages: 64,
+                },
+            )?;
+            let mut eng_cpu = NativeEngine::load(
+                &model,
+                EngineOptions {
+                    backend: BackendKind::CpuAvx2,
+                    max_ctx: 512,
+                    kv_pages: 64,
+                },
+            )?;
             let tokens = eng_vk.tokenizer.encode(&prompt, true, false);
             println!("Prompt: {:?} -> {} tokens: {:?}", prompt, tokens.len(), tokens);
 
@@ -263,29 +340,71 @@ async fn main() -> Result<()> {
             )?;
             println!(
                 "Greedy {}-step decode on {}: {:?}\n  prefill: {:.1} tok/s | decode: {:.1} tok/s",
-                steps, eng_vk.backend_name(), res.text, res.timings.prompt_per_second, res.timings.predicted_per_second
+                steps,
+                eng_vk.backend_name(),
+                res.text,
+                res.timings.prompt_per_second,
+                res.timings.predicted_per_second
             );
         }
         Cmd::MtpTest { model, prompt } => {
             let gf = std::sync::Arc::new(ocak_gguf::GgufFile::open(&model)?);
-            let mut eng = NativeEngine::load(&model, EngineOptions { backend: BackendKind::Vulkan, max_ctx: 256, kv_pages: 32 })?;
+            let mut eng = NativeEngine::load(
+                &model,
+                EngineOptions {
+                    backend: BackendKind::Vulkan,
+                    max_ctx: 256,
+                    kv_pages: 32,
+                },
+            )?;
             let mut mtp = ocak_engine::mtp::MtpDrafter::try_load(gf, eng.cfg.clone(), 256)?
                 .ok_or_else(|| anyhow::anyhow!("model has no Qwen3.5 NextN MTP head"))?;
             let tokens = eng.tokenizer.encode(&prompt, true, false);
             let (logits_main, h_main) = eng.eval_logits_and_hidden(&tokens)?;
-            let next1 = logits_main.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+            let next1 = logits_main
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
             let draft_logits = mtp.draft_logits(&h_main, next1, tokens.len() - 1)?;
-            let draft2 = draft_logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+            let draft2 = draft_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
             let mut ext = tokens.clone();
             ext.push(next1);
             let logits_verify = eng.eval_logits(&ext)?;
-            let true2 = logits_verify.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+            let true2 = logits_verify
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
             println!("Prompt: {prompt:?}");
-            println!("  Main trunk next token : {next1} ({:?})", eng.tokenizer.token_text(next1).unwrap_or("?"));
-            println!("  MTP draft +2 token    : {draft2} ({:?})", eng.tokenizer.token_text(draft2).unwrap_or("?"));
-            println!("  Main trunk +2 verify  : {true2} ({:?}) | match={}", eng.tokenizer.token_text(true2).unwrap_or("?"), draft2 == true2);
+            println!(
+                "  Main trunk next token : {next1} ({:?})",
+                eng.tokenizer.token_text(next1).unwrap_or("?")
+            );
+            println!(
+                "  MTP draft +2 token    : {draft2} ({:?})",
+                eng.tokenizer.token_text(draft2).unwrap_or("?")
+            );
+            println!(
+                "  Main trunk +2 verify  : {true2} ({:?}) | match={}",
+                eng.tokenizer.token_text(true2).unwrap_or("?"),
+                draft2 == true2
+            );
         }
-        Cmd::Asr { model, mmproj, wav, max_tokens, backend } => {
+        Cmd::Asr {
+            model,
+            mmproj,
+            wav,
+            max_tokens,
+            backend,
+        } => {
             let base = default_models_dir().join("Qwen3-ASR-1.7B");
             let model = model.unwrap_or_else(|| base.join("Qwen3-ASR-1.7B-Q8_0.gguf"));
             let mmproj = mmproj.unwrap_or_else(|| base.join("mmproj-Qwen3-ASR-1.7B-Q8_0.gguf"));
@@ -296,14 +415,22 @@ async fn main() -> Result<()> {
             };
             let t0 = std::time::Instant::now();
             let mut asr = ocak_engine::asr::Qwen3AsrEngine::load_with_backend(&model, &mmproj, bk)?;
-            eprintln!("Loaded Qwen3-ASR native (qwen3a + {}) in {} ms", asr.decoder.backend_name(), t0.elapsed().as_millis());
+            eprintln!(
+                "Loaded Qwen3-ASR native (qwen3a + {}) in {} ms",
+                asr.decoder.backend_name(),
+                t0.elapsed().as_millis()
+            );
             let bytes = std::fs::read(&wav)?;
             let t1 = std::time::Instant::now();
             let text = asr.transcribe_wav(&bytes, max_tokens)?;
             println!("{text}");
             eprintln!("Transcribed {} bytes in {} ms", bytes.len(), t1.elapsed().as_millis());
         }
-        Cmd::CountTest { models_dir, model, backend } => {
+        Cmd::CountTest {
+            models_dir,
+            model,
+            backend,
+        } => {
             let models_dir = models_dir.unwrap_or_else(default_models_dir);
             let bk = match backend.as_str() {
                 "cpu" => BackendKind::CpuAvx2,
@@ -343,7 +470,11 @@ async fn main() -> Result<()> {
                 }
                 let mut eng = NativeEngine::load(
                     &path,
-                    EngineOptions { backend: bk, max_ctx: 1024, kv_pages: 128 },
+                    EngineOptions {
+                        backend: bk,
+                        max_ctx: 1024,
+                        kv_pages: 128,
+                    },
                 )?;
                 let mut row = Vec::new();
                 for n in [20usize, 120usize] {
@@ -354,7 +485,10 @@ async fn main() -> Result<()> {
                             prompt,
                             parse_special: false,
                             max_tokens: 6,
-                            sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+                            sampler: SamplerParams {
+                                temperature: 0.0,
+                                ..Default::default()
+                            },
                             stop: Vec::new(),
                             json_mode: false,
                             json_schema: None,
@@ -378,7 +512,13 @@ async fn main() -> Result<()> {
                 anyhow::bail!("{failed} counting parity check(s) failed");
             }
         }
-        Cmd::Bench { models_dir, filter, prompt_tokens, decode_tokens, backend } => {
+        Cmd::Bench {
+            models_dir,
+            filter,
+            prompt_tokens,
+            decode_tokens,
+            backend,
+        } => {
             let models_dir = models_dir.unwrap_or_else(default_models_dir);
             let bk = match backend.as_str() {
                 "cpu" => BackendKind::CpuAvx2,
@@ -393,9 +533,7 @@ async fn main() -> Result<()> {
                             e.arch.as_str(),
                             "llama" | "qwen2" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
                         )
-                        && filter
-                            .as_deref()
-                            .is_none_or(|f| e.id.to_lowercase().contains(&f.to_lowercase()))
+                        && filter.as_deref().is_none_or(|f| e.id.to_lowercase().contains(&f.to_lowercase()))
                 })
                 .collect();
             // The scan follows symlinks (e.g. a stages/ directory linking to the same files):
@@ -420,7 +558,11 @@ async fn main() -> Result<()> {
                 let kv_pages = if e.size_bytes > 8 * 1024 * 1024 * 1024 { 128 } else { 256 };
                 let eng_res = NativeEngine::load(
                     &e.path,
-                    EngineOptions { backend: bk, max_ctx: 2048, kv_pages },
+                    EngineOptions {
+                        backend: bk,
+                        max_ctx: 2048,
+                        kv_pages,
+                    },
                 );
                 let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let mut eng = match eng_res {
@@ -483,7 +625,16 @@ async fn main() -> Result<()> {
             let headers: Vec<(&str, &str)> = auth.as_deref().map(|a| vec![("Authorization", a)]).unwrap_or_default();
             loop {
                 print!("\x1b[2J\x1b[H");
-                match ocak_federation::bridges::http_request_with_headers(&clean, "GET", "/v1/ocak/status", "application/json", &[], &headers).await {
+                match ocak_federation::bridges::http_request_with_headers(
+                    &clean,
+                    "GET",
+                    "/v1/ocak/status",
+                    "application/json",
+                    &[],
+                    &headers,
+                )
+                .await
+                {
                     Ok((200, body)) => {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
                             println!("=== OCAK TOP ({clean}) ===  [Ctrl+C to exit]");
@@ -492,21 +643,27 @@ async fn main() -> Result<()> {
                                 let vt = g["vram_total_bytes"].as_f64().unwrap_or(1.0) / (1u64 << 30) as f64;
                                 let gu = g["gtt_used_bytes"].as_f64().unwrap_or(0.0) / (1u64 << 30) as f64;
                                 let gt = g["gtt_total_bytes"].as_f64().unwrap_or(1.0) / (1u64 << 30) as f64;
-                                println!("VRAM: {vu:.2}/{vt:.2} GiB | GTT: {gu:.2}/{gt:.2} GiB | Power: {:.1}W | Temp: {:.0}C | Busy: {}%",
+                                println!(
+                                    "VRAM: {vu:.2}/{vt:.2} GiB | GTT: {gu:.2}/{gt:.2} GiB | Power: {:.1}W | Temp: {:.0}C | Busy: {}%",
                                     g["power_watts"].as_f64().unwrap_or(0.0),
                                     g["temp_celsius"].as_f64().unwrap_or(0.0),
-                                    g["gpu_busy_percent"].as_u64().unwrap_or(0));
+                                    g["gpu_busy_percent"].as_u64().unwrap_or(0)
+                                );
                             }
-                            println!("Tokens: {} | Requests: {} | Radix KV hits: {}",
-                                v["tokens_generated_total"], v["requests_total"], v["kv_radix_hits_total"]);
+                            println!(
+                                "Tokens: {} | Requests: {} | Radix KV hits: {}",
+                                v["tokens_generated_total"], v["requests_total"], v["kv_radix_hits_total"]
+                            );
                             println!("\n{:<34} {:<10} {:<14} STATE", "MODEL", "ARCH", "ENGINE");
                             if let Some(ms) = v.get("models").and_then(|x| x.as_array()) {
                                 for m in ms {
-                                    println!("{:<34} {:<10} {:<14} {}",
+                                    println!(
+                                        "{:<34} {:<10} {:<14} {}",
                                         m["id"].as_str().unwrap_or(""),
                                         m["arch"].as_str().unwrap_or(""),
                                         m["engine"].as_str().unwrap_or(""),
-                                        m["residency"].as_str().unwrap_or(""));
+                                        m["residency"].as_str().unwrap_or("")
+                                    );
                                 }
                             }
                         }

@@ -14,11 +14,7 @@ pub struct HipProbe {
 }
 
 pub fn hip_probe() -> HipProbe {
-    for cand in [
-        "libamdhip64.so.7",
-        "libamdhip64.so",
-        "/opt/rocm/lib/libamdhip64.so",
-    ] {
+    for cand in ["libamdhip64.so.7", "libamdhip64.so", "/opt/rocm/lib/libamdhip64.so"] {
         if unsafe { libloading::Library::new(cand) }.is_ok() {
             return HipProbe {
                 available: true,
@@ -110,15 +106,27 @@ impl ManagedLlamaBridge {
         if let Some(mm) = mmproj_path {
             cmd.arg("--mmproj").arg(mm);
         }
-        if let Some(c) = resolved.get("c") { cmd.args(["-c", c]); }
-        if let Some(k) = resolved.get("cache-type-k") { cmd.args(["--cache-type-k", k]); }
-        if let Some(v) = resolved.get("cache-type-v") { cmd.args(["--cache-type-v", v]); }
+        if let Some(c) = resolved.get("c") {
+            cmd.args(["-c", c]);
+        }
+        if let Some(k) = resolved.get("cache-type-k") {
+            cmd.args(["--cache-type-k", k]);
+        }
+        if let Some(v) = resolved.get("cache-type-v") {
+            cmd.args(["--cache-type-v", v]);
+        }
         if resolved.get("fa").map(|v| v == "1" || v == "on").unwrap_or(false) {
             cmd.args(["-fa", "on"]);
         }
-        if let Some(ngl) = resolved.get("n-gpu-layers") { cmd.args(["-ngl", ngl]); }
-        if let Some(moe) = resolved.get("n-cpu-moe") { cmd.args(["--n-cpu-moe", moe]); }
-        if let Some(ub) = resolved.get("ub") { cmd.args(["-ub", ub]); }
+        if let Some(ngl) = resolved.get("n-gpu-layers") {
+            cmd.args(["-ngl", ngl]);
+        }
+        if let Some(moe) = resolved.get("n-cpu-moe") {
+            cmd.args(["--n-cpu-moe", moe]);
+        }
+        if let Some(ub) = resolved.get("ub") {
+            cmd.args(["-ub", ub]);
+        }
 
         let mut child = cmd.spawn().map_err(|e| format!("spawn llama-server: {e}"))?;
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -129,7 +137,11 @@ impl ManagedLlamaBridge {
             }
             if let Ok((status, _)) = http_request(&addr, "GET", "/health", "application/json", &[]).await {
                 if status == 200 {
-                    return Ok(LlamaBridgeHandle { model_id: model_id.to_string(), port, child });
+                    return Ok(LlamaBridgeHandle {
+                        model_id: model_id.to_string(),
+                        port,
+                        child,
+                    });
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -148,7 +160,9 @@ pub struct MergenBridge {
 impl Default for MergenBridge {
     fn default() -> Self {
         let ep = std::env::var("MERGEN_SERVER_URL").unwrap_or_else(|_| "127.0.0.1:8088".into());
-        Self { endpoint: ep.trim_start_matches("http://").to_string() }
+        Self {
+            endpoint: ep.trim_start_matches("http://").to_string(),
+        }
     }
 }
 
@@ -207,7 +221,10 @@ struct ChunkedDecoder {
 
 impl ChunkedDecoder {
     fn new() -> Self {
-        Self { buf: Vec::new(), state: ChunkState::Size }
+        Self {
+            buf: Vec::new(),
+            state: ChunkState::Size,
+        }
     }
 
     /// Feeds raw bytes and returns the payload decoded so far.
@@ -218,7 +235,9 @@ impl ChunkedDecoder {
             match self.state {
                 ChunkState::Done => break,
                 ChunkState::Size => {
-                    let Some(eol) = self.buf.windows(2).position(|w| w == b"\r\n") else { break };
+                    let Some(eol) = self.buf.windows(2).position(|w| w == b"\r\n") else {
+                        break;
+                    };
                     let line = String::from_utf8_lossy(&self.buf[..eol]).into_owned();
                     let hex = line.split(';').next().unwrap_or("").trim();
                     let size = usize::from_str_radix(hex, 16).map_err(|_| format!("bad chunk size {hex:?}"))?;
@@ -231,7 +250,11 @@ impl ChunkedDecoder {
                         break;
                     }
                     out.extend(self.buf.drain(..take));
-                    self.state = if take == n { ChunkState::DataCrlf } else { ChunkState::Data(n - take) };
+                    self.state = if take == n {
+                        ChunkState::DataCrlf
+                    } else {
+                        ChunkState::Data(n - take)
+                    };
                 }
                 ChunkState::DataCrlf => {
                     if self.buf.len() < 2 {
@@ -382,7 +405,9 @@ mod stream_tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
             let _ = sock.read(&mut buf).await;
-            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
             sock.write_all(b"9\r\ndata: one\r\n").await.unwrap();
             let _ = go_rx.await; // the second piece is only sent once the client saw the first
             sock.write_all(b"9\r\ndata: two\r\n0\r\n\r\n").await.unwrap();
@@ -400,13 +425,7 @@ mod stream_tests {
 
 /// Minimal async HTTP/1.1 client over `TcpStream` with connect + idle-read timeouts
 /// (safe for long-running llama-server / mergen fleet generations).
-pub async fn http_request(
-    addr: &str,
-    method: &str,
-    path: &str,
-    content_type: &str,
-    body: &[u8],
-) -> Result<(u16, Vec<u8>), String> {
+pub async fn http_request(addr: &str, method: &str, path: &str, content_type: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
     http_request_with_headers(addr, method, path, content_type, body, &[]).await
 }
 
@@ -457,7 +476,9 @@ pub async fn http_request_with_headers(
             break;
         }
         if resp.len() + n > MAX_RESPONSE_BYTES {
-            return Err(format!("http read {method} {addr}{path}: response larger than {MAX_RESPONSE_BYTES} bytes"));
+            return Err(format!(
+                "http read {method} {addr}{path}: response larger than {MAX_RESPONSE_BYTES} bytes"
+            ));
         }
         resp.extend_from_slice(&chunk[..n]);
     }
@@ -474,7 +495,8 @@ pub async fn http_request_with_headers(
         .unwrap_or(500);
     let body = &resp[split + 4..];
     let chunked = head.lines().skip(1).any(|l| {
-        l.split_once(':').is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"))
+        l.split_once(':')
+            .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"))
     });
     let body = if chunked { decode_chunked(body)? } else { body.to_vec() };
     Ok((status, body))
@@ -507,7 +529,10 @@ mod tests {
     use super::*;
     #[test]
     fn chunked_bodies_decode() {
-        assert_eq!(decode_chunked(b"4\r\nWiki\r\n6;ext=1\r\npedia \r\n0\r\n\r\n").unwrap(), b"Wikipedia ");
+        assert_eq!(
+            decode_chunked(b"4\r\nWiki\r\n6;ext=1\r\npedia \r\n0\r\n\r\n").unwrap(),
+            b"Wikipedia "
+        );
         assert!(decode_chunked(b"5\r\nabc").is_err());
     }
     #[test]

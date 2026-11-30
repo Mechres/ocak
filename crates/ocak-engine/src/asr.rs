@@ -57,10 +57,14 @@ pub fn parse_wav_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
             sample_rate = u32::from_le_bytes(data[body_start + 4..body_start + 8].try_into().unwrap());
             bits_per_sample = u16::from_le_bytes(data[body_start + 14..body_start + 16].try_into().unwrap());
             if !(1..=8).contains(&channels) {
-                return Err(EngineError::Unsupported(format!("invalid WAV channels={channels} (expected 1..=8)")));
+                return Err(EngineError::Unsupported(format!(
+                    "invalid WAV channels={channels} (expected 1..=8)"
+                )));
             }
             if !(8000..=192000).contains(&sample_rate) {
-                return Err(EngineError::Unsupported(format!("invalid WAV sample_rate={sample_rate} (expected 8000..=192000)")));
+                return Err(EngineError::Unsupported(format!(
+                    "invalid WAV sample_rate={sample_rate} (expected 8000..=192000)"
+                )));
             }
         } else if id == b"data" {
             pcm = Some(&data[body_start..body_end]);
@@ -103,7 +107,9 @@ pub fn parse_wav_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
     let ratio = sample_rate as f64 / 16000.0;
     let out_len = ((mono.len() as f64) / ratio).round() as usize;
     if out_len > MAX_OUT_SAMPLES {
-        return Err(EngineError::Unsupported(format!("WAV audio too long ({out_len} samples > {MAX_OUT_SAMPLES})")));
+        return Err(EngineError::Unsupported(format!(
+            "WAV audio too long ({out_len} samples > {MAX_OUT_SAMPLES})"
+        )));
     }
     let mut resampled = Vec::with_capacity(out_len);
     for i in 0..out_len {
@@ -168,7 +174,9 @@ pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
     }
 
     // Periodic Hann window
-    let hann: Vec<f32> = (0..N_FFT).map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / N_FFT as f32).cos())).collect();
+    let hann: Vec<f32> = (0..N_FFT)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / N_FFT as f32).cos()))
+        .collect();
 
     // Slaney mel filterbank [N_MEL, N_BINS]
     let mel_min = hz_to_mel_slaney(0.0);
@@ -202,7 +210,11 @@ pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
         }
     }
 
-    let n_frames_full = if padded.len() >= N_FFT { (padded.len() - N_FFT) / HOP + 1 } else { 0 };
+    let n_frames_full = if padded.len() >= N_FFT {
+        (padded.len() - N_FFT) / HOP + 1
+    } else {
+        0
+    };
     let n_eff = n_frames_full.min(samples.len() / HOP + 1);
     if n_eff == 0 {
         return Vec::new();
@@ -244,7 +256,9 @@ pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
     let mut mmax = f32::NEG_INFINITY;
     for fm in &frame_mels {
         for &v in fm {
-            if v > mmax { mmax = v; }
+            if v > mmax {
+                mmax = v;
+            }
         }
     }
     let floor = mmax - 8.0;
@@ -313,7 +327,9 @@ pub struct Qwen3AEncoder {
 }
 
 fn req_t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
-    g.tensor(name).cloned().ok_or_else(|| EngineError::Unsupported(format!("qwen3a missing {name}")))
+    g.tensor(name)
+        .cloned()
+        .ok_or_else(|| EngineError::Unsupported(format!("qwen3a missing {name}")))
 }
 fn req_f32(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
     Ok(g.tensor_to_f32(&req_t(g, name)?))
@@ -342,11 +358,15 @@ fn conv2d_3x3_s2_p1_gelu(
                         let w_base = (oc * c_in + ic) * 9;
                         for ky in 0..3 {
                             let iy = oy as isize * 2 + ky as isize - 1;
-                            if iy < 0 || iy >= h_in as isize { continue; }
+                            if iy < 0 || iy >= h_in as isize {
+                                continue;
+                            }
                             let in_row = (ic * h_in + iy as usize) * w_in;
                             for kx in 0..3 {
                                 let ix = ox as isize * 2 + kx as isize - 1;
-                                if ix < 0 || ix >= w_in as isize { continue; }
+                                if ix < 0 || ix >= w_in as isize {
+                                    continue;
+                                }
                                 acc += inp[in_row + ix as usize] * w[w_base + ky * 3 + kx];
                             }
                         }
@@ -358,7 +378,9 @@ fn conv2d_3x3_s2_p1_gelu(
         })
         .collect();
     let mut out = Vec::with_capacity(c_out * h_out * w_out);
-    for p in out_ch { out.extend_from_slice(&p); }
+    for p in out_ch {
+        out.extend_from_slice(&p);
+    }
     (out, h_out, w_out)
 }
 
@@ -409,7 +431,13 @@ impl Qwen3AEncoder {
             mm1_b: req_f32(&g, "mm.a.mlp.1.bias")?,
             mm2_w: req_t(&g, "mm.a.mlp.2.weight")?,
             mm2_b: req_f32(&g, "mm.a.mlp.2.bias")?,
-            d_model, d_ff, d_proj, n_head, eps, layers, g,
+            d_model,
+            d_ff,
+            d_proj,
+            n_head,
+            eps,
+            layers,
+            g,
         })
     }
 
@@ -480,17 +508,26 @@ impl Qwen3AEncoder {
                             for s in 0..n_pos {
                                 let kh = &ks[s][h * hd..(h + 1) * hd];
                                 let mut dot = 0f32;
-                                for d in 0..hd { dot += qh[d] * kh[d]; }
+                                for d in 0..hd {
+                                    dot += qh[d] * kh[d];
+                                }
                                 sc[s] = dot * scale;
-                                if sc[s] > mx { mx = sc[s]; }
+                                if sc[s] > mx {
+                                    mx = sc[s];
+                                }
                             }
                             let mut denom = 0f32;
-                            for v in &mut sc { *v = (*v - mx).exp(); denom += *v; }
+                            for v in &mut sc {
+                                *v = (*v - mx).exp();
+                                denom += *v;
+                            }
                             let inv = 1.0 / denom;
                             for s in 0..n_pos {
                                 let w = sc[s] * inv;
                                 let vh = &vs[s][h * hd..(h + 1) * hd];
-                                for d in 0..hd { out[h * hd + d] += w * vh[d]; }
+                                for d in 0..hd {
+                                    out[h * hd + d] += w * vh[d];
+                                }
                             }
                         }
                         out
@@ -499,14 +536,20 @@ impl Qwen3AEncoder {
                 for t in 0..n_pos {
                     let mut o = vec![0f32; self.d_model];
                     self.mv(&l.wo, &attn_all[t], &mut o);
-                    for i in 0..self.d_model { tokens[t][i] += o[i] + l.bo[i]; }
+                    for i in 0..self.d_model {
+                        tokens[t][i] += o[i] + l.bo[i];
+                    }
                     let n2 = layer_norm(&tokens[t], &l.ln2_w, &l.ln2_b, self.eps);
                     let mut up = vec![0f32; self.d_ff];
                     self.mv(&l.ff_up, &n2, &mut up);
-                    for i in 0..self.d_ff { up[i] = gelu_erf(up[i] + l.ff_up_b[i]); }
+                    for i in 0..self.d_ff {
+                        up[i] = gelu_erf(up[i] + l.ff_up_b[i]);
+                    }
                     let mut dn = vec![0f32; self.d_model];
                     self.mv(&l.ff_dn, &up, &mut dn);
-                    for i in 0..self.d_model { tokens[t][i] += dn[i] + l.ff_dn_b[i]; }
+                    for i in 0..self.d_model {
+                        tokens[t][i] += dn[i] + l.ff_dn_b[i];
+                    }
                 }
             }
 
@@ -515,10 +558,14 @@ impl Qwen3AEncoder {
                 let pn = layer_norm(&tokens[t], &self.post_ln_w, &self.post_ln_b, self.eps);
                 let mut m1 = vec![0f32; self.d_model];
                 self.mv(&self.mm1_w, &pn, &mut m1);
-                for i in 0..self.d_model { m1[i] = gelu_erf(m1[i] + self.mm1_b[i]); }
+                for i in 0..self.d_model {
+                    m1[i] = gelu_erf(m1[i] + self.mm1_b[i]);
+                }
                 let mut m2 = vec![0f32; self.d_proj];
                 self.mv(&self.mm2_w, &m1, &mut m2);
-                for i in 0..self.d_proj { m2[i] += self.mm2_b[i]; }
+                for i in 0..self.d_proj {
+                    m2[i] += self.mm2_b[i];
+                }
                 all_out.push(m2);
             }
         }
@@ -558,7 +605,10 @@ impl Qwen3AsrEngine {
         let samples = parse_wav_mono_16k(wav_bytes)?;
         let audio_embds = self.encoder.encode_samples(&samples);
         let prefix = self.decoder.tokenizer.encode("<|im_start|>user\n<|audio_start|>", false, true);
-        let suffix = self.decoder.tokenizer.encode("<|audio_end|><|im_end|>\n<|im_start|>assistant\n", false, true);
+        let suffix = self
+            .decoder
+            .tokenizer
+            .encode("<|audio_end|><|im_end|>\n<|im_start|>assistant\n", false, true);
         self.decoder.generate_multimodal_greedy(&prefix, &audio_embds, &suffix, max_tokens)
     }
 }

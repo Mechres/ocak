@@ -6,10 +6,7 @@
 use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, HipMtpShared, Out, SlotStep};
 use ocak_gguf::{GgmlType, GgufFile, TensorInfo};
-use ocak_hip::{
-    HipBuffer, HipContext, HipDenseOps, HipEvent, HipGraphExec, HipHybridOps, HipIqKernels,
-    HipKernels, HipStream, HipWType,
-};
+use ocak_hip::{HipBuffer, HipContext, HipDenseOps, HipEvent, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipStream, HipWType};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -228,7 +225,11 @@ impl WeightSlab {
         let slab = ctx
             .alloc_buffer(total_bytes.max(256))
             .map_err(|e| EngineError::Backend(e.to_string()))?;
-        Ok(Self { ctx: Arc::clone(ctx), slab, off: 0 })
+        Ok(Self {
+            ctx: Arc::clone(ctx),
+            slab,
+            off: 0,
+        })
     }
 
     fn alloc_and_upload(&mut self, bytes: &[u8]) -> Result<HipBuffer, EngineError> {
@@ -240,23 +241,18 @@ impl WeightSlab {
                 .sub_buffer(off, bytes.len())
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
             if !bytes.is_empty() {
-                sub.upload(bytes)
-                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                sub.upload(bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
             }
             self.off = end;
             Ok(sub)
         } else {
-            self.ctx
-                .buffer_from_slice(bytes)
-                .map_err(|e| EngineError::Backend(e.to_string()))
+            self.ctx.buffer_from_slice(bytes).map_err(|e| EngineError::Backend(e.to_string()))
         }
     }
 }
 
 fn upload_f32(slab: &mut WeightSlab, g: &GgufFile, name: &str) -> Result<HipBuffer, EngineError> {
-    let ti = g
-        .tensor(name)
-        .ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))?;
+    let ti = g.tensor(name).ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))?;
     let data = g.tensor_to_f32(ti);
     slab.alloc_and_upload(bytemuck::cast_slice(&data))
 }
@@ -283,17 +279,12 @@ fn upload_weight(
 }
 
 fn req_tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineError> {
-    g.tensor(name)
-        .ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))
+    g.tensor(name).ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))
 }
 
 fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
-    let raw_sz = |name: &str| -> usize {
-        g.tensor(name).map_or(0, |ti| align256(g.tensor_data(ti).len()))
-    };
-    let f32_sz = |name: &str| -> usize {
-        g.tensor(name).map_or(0, |ti| align256(ti.n_elems() as usize * 4))
-    };
+    let raw_sz = |name: &str| -> usize { g.tensor(name).map_or(0, |ti| align256(g.tensor_data(ti).len())) };
+    let f32_sz = |name: &str| -> usize { g.tensor(name).map_or(0, |ti| align256(ti.n_elems() as usize * 4)) };
     let mut total = 0usize;
     for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
         let p = |s: &str| format!("blk.{i}.{s}");
@@ -321,7 +312,13 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
                 total += f32_sz(&p("shortconv.conv.weight"));
             }
             LayerKind::DeltaNet { .. } => {
-                for s in ["attn_qkv.weight", "attn_gate.weight", "ssm_alpha.weight", "ssm_beta.weight", "ssm_out.weight"] {
+                for s in [
+                    "attn_qkv.weight",
+                    "attn_gate.weight",
+                    "ssm_alpha.weight",
+                    "ssm_beta.weight",
+                    "ssm_out.weight",
+                ] {
                     total += raw_sz(&p(s));
                 }
                 for s in ["ssm_conv1d.weight", "ssm_dt.bias", "ssm_a", "ssm_norm.weight"] {
@@ -360,31 +357,18 @@ impl HipExec {
 
         g.prefetch_background();
         let ctx = HipContext::new(0).map_err(|e| EngineError::Backend(e.to_string()))?;
-        let stream = ctx
-            .create_stream()
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
-        let stream_b = ctx
-            .create_stream()
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
-        let stream_c = ctx
-            .create_stream()
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
-        let ev_fork = ctx
-            .create_event(false)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
-        let ev_join_b = ctx
-            .create_event(false)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
-        let ev_join_c = ctx
-            .create_event(false)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let stream = ctx.create_stream().map_err(|e| EngineError::Backend(e.to_string()))?;
+        let stream_b = ctx.create_stream().map_err(|e| EngineError::Backend(e.to_string()))?;
+        let stream_c = ctx.create_stream().map_err(|e| EngineError::Backend(e.to_string()))?;
+        let ev_fork = ctx.create_event(false).map_err(|e| EngineError::Backend(e.to_string()))?;
+        let ev_join_b = ctx.create_event(false).map_err(|e| EngineError::Backend(e.to_string()))?;
+        let ev_join_c = ctx.create_event(false).map_err(|e| EngineError::Backend(e.to_string()))?;
         let kernels = Arc::new(HipKernels::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?);
         let ops = Arc::new(HipDenseOps::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?);
         let hops = Arc::new(HipHybridOps::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?);
 
         let mk_f32 = |elems: usize| -> Result<HipBuffer, EngineError> {
-            ctx.alloc_buffer(elems.max(4) * 4)
-                .map_err(|e| EngineError::Backend(e.to_string()))
+            ctx.alloc_buffer(elems.max(4) * 4).map_err(|e| EngineError::Backend(e.to_string()))
         };
 
         let mut slab = WeightSlab::new(&ctx, estimate_weight_slab_bytes(&g, &cfg))?;
@@ -393,9 +377,7 @@ impl HipExec {
         let mut hdmd_signs: HashMap<u32, Arc<HipBuffer>> = HashMap::new();
         if let Some(h) = hdmd {
             for (&width, vals) in &h.signs {
-                let buf = ctx
-                    .buffer_from_slice(vals)
-                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                let buf = ctx.buffer_from_slice(vals).map_err(|e| EngineError::Backend(e.to_string()))?;
                 hdmd_signs.insert(width as u32, Arc::new(buf));
             }
         }
@@ -447,8 +429,16 @@ impl HipExec {
                         bq,
                         bk,
                         bv,
-                        q_norm: if qk_norm { Some(upload_f32(&mut slab, &g, &p("attn_q_norm.weight"))?) } else { None },
-                        k_norm: if qk_norm { Some(upload_f32(&mut slab, &g, &p("attn_k_norm.weight"))?) } else { None },
+                        q_norm: if qk_norm {
+                            Some(upload_f32(&mut slab, &g, &p("attn_q_norm.weight"))?)
+                        } else {
+                            None
+                        },
+                        k_norm: if qk_norm {
+                            Some(upload_f32(&mut slab, &g, &p("attn_k_norm.weight"))?)
+                        } else {
+                            None
+                        },
                         gated_q,
                         n_head_kv: n_head_kv as u32,
                         kv_layer_idx,
@@ -474,7 +464,12 @@ impl HipExec {
                         l_cache: l_cache as u32,
                     }
                 }
-                LayerKind::DeltaNet { n_k_heads, n_v_heads, state_dim, k_conv } => {
+                LayerKind::DeltaNet {
+                    n_k_heads,
+                    n_v_heads,
+                    state_dim,
+                    k_conv,
+                } => {
                     if state_dim > 128 || !state_dim.is_multiple_of(32) {
                         return Err(EngineError::Unsupported(format!(
                             "HIP DeltaNet requires state_dim <= 128 and multiple of 32 (got {state_dim})"
@@ -550,34 +545,35 @@ impl HipExec {
                     || l.up.ty.is_iq()
                     || l.down.ty.is_iq()
                     || match &l.mixer {
-                        HipMixer::FullAttn { wq, wk, wv, wo, head_gate_w, .. } => {
+                        HipMixer::FullAttn {
+                            wq,
+                            wk,
+                            wv,
+                            wo,
+                            head_gate_w,
+                            ..
+                        } => {
                             wq.ty.is_iq()
                                 || wk.ty.is_iq()
                                 || wv.ty.is_iq()
                                 || wo.ty.is_iq()
                                 || head_gate_w.as_ref().is_some_and(|w| w.ty.is_iq())
                         }
-                        HipMixer::ShortConv { in_proj, out_proj, .. } => {
-                            in_proj.ty.is_iq() || out_proj.ty.is_iq()
-                        }
-                        HipMixer::DeltaNet { wqkv, wgate, walpha, wbeta, wout, .. } => {
-                            wqkv.ty.is_iq()
-                                || wgate.ty.is_iq()
-                                || walpha.ty.is_iq()
-                                || wbeta.ty.is_iq()
-                                || wout.ty.is_iq()
-                        }
+                        HipMixer::ShortConv { in_proj, out_proj, .. } => in_proj.ty.is_iq() || out_proj.ty.is_iq(),
+                        HipMixer::DeltaNet {
+                            wqkv,
+                            wgate,
+                            walpha,
+                            wbeta,
+                            wout,
+                            ..
+                        } => wqkv.ty.is_iq() || wgate.ty.is_iq() || walpha.ty.is_iq() || wbeta.ty.is_iq() || wout.ty.is_iq(),
                     }
             });
         let (iq_kernels, iq_tbl) = if has_iq {
             let tbl_data = ocak_gguf::iq_tables::packed_gpu_table();
-            let tbl = Arc::new(
-                ctx.buffer_from_slice(&tbl_data)
-                    .map_err(|e| EngineError::Backend(e.to_string()))?,
-            );
-            let iqk = Arc::new(
-                HipIqKernels::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?,
-            );
+            let tbl = Arc::new(ctx.buffer_from_slice(&tbl_data).map_err(|e| EngineError::Backend(e.to_string()))?);
+            let iqk = Arc::new(HipIqKernels::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?);
             (Some(iqk), Some(tbl))
         } else {
             (None, None)
@@ -601,9 +597,7 @@ impl HipExec {
 
         let max_k = cfg.n_embd.max(cfg.n_ff).max(q_dim).max(max_v_dim);
         let max_q_elems = max_k * PREFILL_BATCH;
-        let xq = ctx
-            .alloc_buffer(max_q_elems)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let xq = ctx.alloc_buffer(max_q_elems).map_err(|e| EngineError::Backend(e.to_string()))?;
         let xsc = ctx
             .alloc_buffer((max_q_elems / 32).max(1) * 16)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -634,9 +628,7 @@ impl HipExec {
             .alloc_buffer(g_attn.max(g_sc).max(g_dn).max(g_ffn))
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let slice = |off: &mut usize, bytes: usize| -> Result<HipBuffer, EngineError> {
-            let b = arena
-                .sub_buffer(*off, bytes)
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            let b = arena.sub_buffer(*off, bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
             *off += bytes;
             Ok(b)
         };
@@ -726,12 +718,8 @@ impl HipExec {
             split_buf: mk_f32(2 * 1024 * 1024)?,
             attn_part_out: mk_f32(cfg.n_head * DECODE_ATTN_SPLITS as usize * cfg.head_dim)?,
             attn_part_ml: mk_f32(cfg.n_head * DECODE_ATTN_SPLITS as usize * 2)?,
-            step_meta: ctx
-                .alloc_buffer(8)
-                .map_err(|e| EngineError::Backend(e.to_string()))?,
-            meta_pinned: ctx
-                .alloc_pinned(8)
-                .map_err(|e| EngineError::Backend(e.to_string()))?,
+            step_meta: ctx.alloc_buffer(8).map_err(|e| EngineError::Backend(e.to_string()))?,
+            meta_pinned: ctx.alloc_pinned(8).map_err(|e| EngineError::Backend(e.to_string()))?,
             slot_meta: ctx
                 .alloc_buffer(PREFILL_BATCH * 8)
                 .map_err(|e| EngineError::Backend(e.to_string()))?,
@@ -780,39 +768,18 @@ impl HipExec {
         Ok(())
     }
 
-    fn qmv(
-        &self,
-        w: &HipWeight,
-        s: &HipStream,
-        x_f32: &HipBuffer,
-        y: &HipBuffer,
-    ) -> Result<(), ocak_hip::HipError> {
+    fn qmv(&self, w: &HipWeight, s: &HipStream, x_f32: &HipBuffer, y: &HipBuffer) -> Result<(), ocak_hip::HipError> {
         if w.ty.is_iq() {
-            self.iq_kernels.as_ref().unwrap().qmv(
-                w.ty,
-                s,
-                &w.buf,
-                &self.xq,
-                &self.xsc,
-                y,
-                self.iq_tbl.as_ref().unwrap(),
-                w.k,
-                w.m,
-                1,
-            )
+            self.iq_kernels
+                .as_ref()
+                .unwrap()
+                .qmv(w.ty, s, &w.buf, &self.xq, &self.xsc, y, self.iq_tbl.as_ref().unwrap(), w.k, w.m, 1)
         } else {
             self.kernels.qmv(w.ty, s, &w.buf, x_f32, &self.xq, &self.xsc, y, w.k, w.m, 1)
         }
     }
 
-    fn qmm(
-        &self,
-        w: &HipWeight,
-        s: &HipStream,
-        x_f32: &HipBuffer,
-        y: &HipBuffer,
-        batch: u32,
-    ) -> Result<(), ocak_hip::HipError> {
+    fn qmm(&self, w: &HipWeight, s: &HipStream, x_f32: &HipBuffer, y: &HipBuffer, batch: u32) -> Result<(), ocak_hip::HipError> {
         if w.ty.is_iq() {
             self.iq_kernels.as_ref().unwrap().qmm_with_split(
                 w.ty,
@@ -853,35 +820,16 @@ impl HipExec {
         gdn_perm: Option<(u32, u32, u32)>,
     ) -> Result<(), ocak_hip::HipError> {
         let signs = self.hdmd_signs.get(&k).map(|b| b.as_ref());
-        self.ops.hadamard_q8(
-            s,
-            src,
-            signs,
-            None,
-            &self.xq,
-            &self.xsc,
-            k,
-            self.hdmd_block_size,
-            batch,
-            gdn_perm,
-        )
+        self.ops
+            .hadamard_q8(s, src, signs, None, &self.xq, &self.xsc, k, self.hdmd_block_size, batch, gdn_perm)
     }
 
     fn maybe_inv_hadamard_embd(&self, s: &HipStream, batch: u32) -> Result<(), ocak_hip::HipError> {
         if self.embd_inv_hadamard {
             let ne = self.cfg.n_embd as u32;
             let signs = self.hdmd_signs.get(&ne).map(|b| b.as_ref());
-            self.ops.hadamard(
-                s,
-                &self.x,
-                signs,
-                &self.x,
-                ne,
-                self.hdmd_block_size,
-                batch,
-                true,
-                None,
-            )?;
+            self.ops
+                .hadamard(s, &self.x, signs, &self.x, ne, self.hdmd_block_size, batch, true, None)?;
         }
         Ok(())
     }
@@ -892,12 +840,7 @@ impl HipExec {
         self.record_decode_step_inner(s, true, with_argmax)
     }
 
-    fn record_decode_step_inner(
-        &self,
-        s: &HipStream,
-        with_embed: bool,
-        with_argmax: bool,
-    ) -> Result<(), ocak_hip::HipError> {
+    fn record_decode_step_inner(&self, s: &HipStream, with_embed: bool, with_argmax: bool) -> Result<(), ocak_hip::HipError> {
         let ne = self.cfg.n_embd as u32;
         let nh = self.cfg.n_head as u32;
         let hd = self.cfg.head_dim as u32;
@@ -926,8 +869,22 @@ impl HipExec {
         for (li, l) in self.layers.iter().enumerate() {
             match &l.mixer {
                 HipMixer::FullAttn {
-                    wq, wk, wv, wo, bq, bk, bv, q_norm, k_norm, gated_q,
-                    n_head_kv, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate_w,
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    bq,
+                    bk,
+                    bv,
+                    q_norm,
+                    k_norm,
+                    gated_q,
+                    n_head_kv,
+                    kv_layer_idx,
+                    sliding_window,
+                    rope_base,
+                    use_rope_factors,
+                    head_gate_w,
                 } => {
                     if wq.hadamard || wk.hadamard || wv.hadamard {
                         self.hadamard_q8(s, &self.xn, ne, 1, None)?;
@@ -947,11 +904,21 @@ impl HipExec {
                     if *gated_q {
                         self.hops.split_qg(s, &self.qg, &self.q, &self.q_gate, nh, hd, 1)?;
                     }
-                    if let Some(bq) = bq { self.ops.add_bias(s, &self.q, bq, nh * hd, 1)?; }
-                    if let Some(bk) = bk { self.ops.add_bias(sb, &self.k, bk, *n_head_kv * hd, 1)?; }
-                    if let Some(bv) = bv { self.ops.add_bias(sc, &self.v, bv, *n_head_kv * hd, 1)?; }
-                    if let Some(qn) = q_norm { self.ops.rms_norm_heads(s, &self.q, qn, hd, nh, eps)?; }
-                    if let Some(kn) = k_norm { self.ops.rms_norm_heads(sb, &self.k, kn, hd, *n_head_kv, eps)?; }
+                    if let Some(bq) = bq {
+                        self.ops.add_bias(s, &self.q, bq, nh * hd, 1)?;
+                    }
+                    if let Some(bk) = bk {
+                        self.ops.add_bias(sb, &self.k, bk, *n_head_kv * hd, 1)?;
+                    }
+                    if let Some(bv) = bv {
+                        self.ops.add_bias(sc, &self.v, bv, *n_head_kv * hd, 1)?;
+                    }
+                    if let Some(qn) = q_norm {
+                        self.ops.rms_norm_heads(s, &self.q, qn, hd, nh, eps)?;
+                    }
+                    if let Some(kn) = k_norm {
+                        self.ops.rms_norm_heads(sb, &self.k, kn, hd, *n_head_kv, eps)?;
+                    }
 
                     self.ev_join_b.record(sb)?;
                     self.ev_join_c.record(sc)?;
@@ -961,22 +928,61 @@ impl HipExec {
                     let kv_off = *kv_layer_idx * self.layer_stride_bytes;
                     if *use_rope_factors {
                         self.hops.rope_ext_kv_write_meta(
-                            s, &self.q, &self.k, &self.v, &self.rope_factors,
-                            &self.kv, kv_off, &self.pt_buf, &self.step_meta,
-                            nh, *n_head_kv, hd, nr, *rope_base, mode, true, self.q8_kv,
+                            s,
+                            &self.q,
+                            &self.k,
+                            &self.v,
+                            &self.rope_factors,
+                            &self.kv,
+                            kv_off,
+                            &self.pt_buf,
+                            &self.step_meta,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            nr,
+                            *rope_base,
+                            mode,
+                            true,
+                            self.q8_kv,
                         )?;
                     } else {
                         self.ops.rope_qk_kv_write_meta(
-                            s, &self.q, &self.k, &self.v, &self.kv, kv_off,
-                            &self.pt_buf, &self.step_meta, nh, *n_head_kv, hd, nr, *rope_base, mode, self.q8_kv,
+                            s,
+                            &self.q,
+                            &self.k,
+                            &self.v,
+                            &self.kv,
+                            kv_off,
+                            &self.pt_buf,
+                            &self.step_meta,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            nr,
+                            *rope_base,
+                            mode,
+                            self.q8_kv,
                         )?;
                     }
 
                     if wo.hadamard {
                         self.ops.attention_decode_split_meta(
-                            s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.step_meta,
-                            &self.attn_part_out, &self.attn_part_ml, &self.attn,
-                            nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS, self.q8_kv,
+                            s,
+                            &self.q,
+                            &self.kv,
+                            kv_off,
+                            &self.pt_buf,
+                            &self.step_meta,
+                            &self.attn_part_out,
+                            &self.attn_part_ml,
+                            &self.attn,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            *sliding_window,
+                            DECODE_ATTN_SPLITS,
+                            self.q8_kv,
                         )?;
                         if *gated_q {
                             self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, nh * hd)?;
@@ -987,43 +993,94 @@ impl HipExec {
                         self.hadamard_q8(s, &self.attn, wo.k, 1, None)?;
                     } else if *gated_q || head_gate_w.is_some() {
                         self.ops.attention_decode_split_meta(
-                            s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.step_meta,
-                            &self.attn_part_out, &self.attn_part_ml, &self.attn,
-                            nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS, self.q8_kv,
+                            s,
+                            &self.q,
+                            &self.kv,
+                            kv_off,
+                            &self.pt_buf,
+                            &self.step_meta,
+                            &self.attn_part_out,
+                            &self.attn_part_ml,
+                            &self.attn,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            *sliding_window,
+                            DECODE_ATTN_SPLITS,
+                            self.q8_kv,
                         )?;
                         if *gated_q && head_gate_w.is_none() {
-                            self.hops.mul_sigmoid_q8(s, &self.attn, &self.q_gate, &self.xq, &self.xsc, nh * hd)?;
+                            self.hops
+                                .mul_sigmoid_q8(s, &self.attn, &self.q_gate, &self.xq, &self.xsc, nh * hd)?;
                         } else if !*gated_q && head_gate_w.is_some() {
-                            self.hops.mul_head_sigmoid_q8(s, &self.attn, &self.head_gate_buf, &self.xq, &self.xsc, nh, hd)?;
+                            self.hops
+                                .mul_head_sigmoid_q8(s, &self.attn, &self.head_gate_buf, &self.xq, &self.xsc, nh, hd)?;
                         } else {
                             self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, nh * hd)?;
-                            self.hops.mul_head_sigmoid_q8(s, &self.attn, &self.head_gate_buf, &self.xq, &self.xsc, nh, hd)?;
+                            self.hops
+                                .mul_head_sigmoid_q8(s, &self.attn, &self.head_gate_buf, &self.xq, &self.xsc, nh, hd)?;
                         }
                     } else {
                         self.ops.attention_decode_split_q8_meta(
-                            s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.step_meta,
-                            &self.attn_part_out, &self.attn_part_ml, &self.attn,
-                            &self.xq, &self.xsc, nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS, self.q8_kv,
+                            s,
+                            &self.q,
+                            &self.kv,
+                            kv_off,
+                            &self.pt_buf,
+                            &self.step_meta,
+                            &self.attn_part_out,
+                            &self.attn_part_ml,
+                            &self.attn,
+                            &self.xq,
+                            &self.xsc,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            *sliding_window,
+                            DECODE_ATTN_SPLITS,
+                            self.q8_kv,
                         )?;
                     }
                     self.qmv(wo, s, &self.attn, &self.o)?;
                 }
-                HipMixer::ShortConv { in_proj, out_proj, conv_w, state, l_cache } => {
+                HipMixer::ShortConv {
+                    in_proj,
+                    out_proj,
+                    conv_w,
+                    state,
+                    l_cache,
+                } => {
                     if in_proj.hadamard {
                         self.hadamard_q8(s, &self.xn, ne, 1, None)?;
                     }
                     self.qmv(in_proj, s, &self.xn, &self.bcx)?;
                     if out_proj.hadamard {
-                        self.hops.shortconv_step(s, &self.bcx, conv_w, state, &self.sc_out, ne, *l_cache, 1)?;
+                        self.hops
+                            .shortconv_step(s, &self.bcx, conv_w, state, &self.sc_out, ne, *l_cache, 1)?;
                         self.hadamard_q8(s, &self.sc_out, out_proj.k, 1, None)?;
                     } else {
-                        self.hops.shortconv_step_q8(s, &self.bcx, conv_w, state, &self.sc_out, &self.xq, &self.xsc, ne, *l_cache)?;
+                        self.hops
+                            .shortconv_step_q8(s, &self.bcx, conv_w, state, &self.sc_out, &self.xq, &self.xsc, ne, *l_cache)?;
                     }
                     self.qmv(out_proj, s, &self.sc_out, &self.o)?;
                 }
                 HipMixer::DeltaNet {
-                    wqkv, wgate, walpha, wbeta, wout, conv_w, dt_bias, ssm_a, ssm_norm,
-                    conv_state, ssm_state, n_k_heads, n_v_heads, state_dim, k_conv, conv_ch,
+                    wqkv,
+                    wgate,
+                    walpha,
+                    wbeta,
+                    wout,
+                    conv_w,
+                    dt_bias,
+                    ssm_a,
+                    ssm_norm,
+                    conv_state,
+                    ssm_state,
+                    n_k_heads,
+                    n_v_heads,
+                    state_dim,
+                    k_conv,
+                    conv_ch,
                 } => {
                     if wqkv.hadamard || wgate.hadamard {
                         self.hadamard_q8(s, &self.xn, ne, 1, None)?;
@@ -1037,32 +1094,66 @@ impl HipExec {
                     self.qmv(walpha, sc, &self.xn, &self.alpha_buf)?;
                     self.qmv(wbeta, sc, &self.xn, &self.beta_buf)?;
 
-                    self.hops.ssm_conv_silu(s, &self.qkv_raw, conv_w, conv_state, &self.qkv_conv, *conv_ch, *k_conv, 1)?;
+                    self.hops
+                        .ssm_conv_silu(s, &self.qkv_raw, conv_w, conv_state, &self.qkv_conv, *conv_ch, *k_conv, 1)?;
 
                     self.ev_join_b.record(sb)?;
                     self.ev_join_c.record(sc)?;
                     s.wait_event(&self.ev_join_c)?;
                     self.hops.deltanet_step(
-                        s, &self.qkv_conv, &self.alpha_buf, &self.beta_buf,
-                        dt_bias, ssm_a, ssm_state, &self.dn_out,
-                        *n_k_heads, *n_v_heads, *state_dim, eps, 1,
+                        s,
+                        &self.qkv_conv,
+                        &self.alpha_buf,
+                        &self.beta_buf,
+                        dt_bias,
+                        ssm_a,
+                        ssm_state,
+                        &self.dn_out,
+                        *n_k_heads,
+                        *n_v_heads,
+                        *state_dim,
+                        eps,
+                        1,
                     )?;
                     s.wait_event(&self.ev_join_b)?;
                     if wout.hadamard {
-                        self.hops.gated_rms_norm(s, &self.dn_out, ssm_norm, &self.z_buf, &self.dn_norm, *n_v_heads, *state_dim, eps, 1)?;
+                        self.hops.gated_rms_norm(
+                            s,
+                            &self.dn_out,
+                            ssm_norm,
+                            &self.z_buf,
+                            &self.dn_norm,
+                            *n_v_heads,
+                            *state_dim,
+                            eps,
+                            1,
+                        )?;
                         let perm = wout.gdn_v_perm.then_some((*n_k_heads, *n_v_heads / *n_k_heads, *state_dim));
                         self.hadamard_q8(s, &self.dn_norm, wout.k, 1, perm)?;
                     } else {
-                        self.hops.gated_rms_norm_q8(s, &self.dn_out, ssm_norm, &self.z_buf, &self.dn_norm, &self.xq, &self.xsc, *n_v_heads, *state_dim, eps)?;
+                        self.hops.gated_rms_norm_q8(
+                            s,
+                            &self.dn_out,
+                            ssm_norm,
+                            &self.z_buf,
+                            &self.dn_norm,
+                            &self.xq,
+                            &self.xsc,
+                            *n_v_heads,
+                            *state_dim,
+                            eps,
+                        )?;
                     }
                     self.qmv(wout, s, &self.dn_norm, &self.o)?;
                 }
             }
 
             if let Some(pan) = &l.post_attn_norm {
-                self.hops.post_rms_add_rms_norm_q8(s, &self.x, &self.o, pan, &l.ffn_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
+                self.hops
+                    .post_rms_add_rms_norm_q8(s, &self.x, &self.o, pan, &l.ffn_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
             } else {
-                self.ops.add_rms_norm_q8(s, &self.x, &self.o, &l.ffn_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
+                self.ops
+                    .add_rms_norm_q8(s, &self.x, &self.o, &l.ffn_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
             }
 
             if l.gate.hadamard || l.up.hadamard {
@@ -1079,7 +1170,8 @@ impl HipExec {
                 self.ops.swiglu(s, &self.gate, &self.up, &self.act, self.cfg.n_ff as u32)?;
                 self.hadamard_q8(s, &self.act, l.down.k, 1, None)?;
             } else {
-                self.ops.swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, self.cfg.n_ff as u32)?;
+                self.ops
+                    .swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, self.cfg.n_ff as u32)?;
             }
             self.qmv(&l.down, s, &self.act, &self.o)?;
 
@@ -1089,16 +1181,20 @@ impl HipExec {
                 &self.out_norm
             };
             if let Some(pfn) = &l.post_ffw_norm {
-                self.hops.post_rms_add_rms_norm_q8(s, &self.x, &self.o, pfn, next_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
+                self.hops
+                    .post_rms_add_rms_norm_q8(s, &self.x, &self.o, pfn, next_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
             } else {
-                self.ops.add_rms_norm_q8(s, &self.x, &self.o, next_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
+                self.ops
+                    .add_rms_norm_q8(s, &self.x, &self.o, next_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
             }
             if trace {
                 s.synchronize()?;
                 let mut v = vec![0f32; self.cfg.n_embd];
                 self.xn.download_at(0, bytemuck::cast_slice_mut(&mut v))?;
                 let sum: f64 = v.iter().map(|&x| x as f64).sum();
-                let hash: u64 = v.iter().fold(0u64, |acc, &x| acc.wrapping_mul(1315423911).wrapping_add(x.to_bits() as u64));
+                let hash: u64 = v
+                    .iter()
+                    .fold(0u64, |acc, &x| acc.wrapping_mul(1315423911).wrapping_add(x.to_bits() as u64));
                 eprintln!("[trace decode] L{li:02} sum={sum:.6} hash={hash:016x} first4={:?}", &v[..4]);
             }
         }
@@ -1151,11 +1247,7 @@ impl HipExec {
     fn ensure_verify_bufs(&mut self) -> Result<(), EngineError> {
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         if self.verify_logits.is_none() {
-            self.verify_logits = Some(
-                self.ctx
-                    .alloc_buffer(MAX_VERIFY * self.cfg.n_vocab * 4)
-                    .map_err(map_e)?,
-            );
+            self.verify_logits = Some(self.ctx.alloc_buffer(MAX_VERIFY * self.cfg.n_vocab * 4).map_err(map_e)?);
         }
         if self.verify_argmax.is_none() {
             self.verify_argmax = Some(self.ctx.alloc_buffer(MAX_VERIFY * 4).map_err(map_e)?);
@@ -1185,19 +1277,34 @@ impl HipExec {
         let meta = if use_meta { Some(&self.step_meta) } else { None };
         let mut rec_snap_idx = 0usize;
 
-        self.kernels
-            .rms_norm(s, &self.x, &self.layers[0].attn_norm, &self.xn, ne, b, eps)?;
+        self.kernels.rms_norm(s, &self.x, &self.layers[0].attn_norm, &self.xn, ne, b, eps)?;
 
         let trace = std::env::var_os("OCAK_HIP_TRACE_LAYERS").is_some();
         for (li, l) in self.layers.iter().enumerate() {
             match &l.mixer {
                 HipMixer::FullAttn {
-                    wq, wk, wv, wo, bq, bk, bv, q_norm, k_norm, gated_q,
-                    n_head_kv, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate_w,
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    bq,
+                    bk,
+                    bv,
+                    q_norm,
+                    k_norm,
+                    gated_q,
+                    n_head_kv,
+                    kv_layer_idx,
+                    sliding_window,
+                    rope_base,
+                    use_rope_factors,
+                    head_gate_w,
                 } => {
                     if wq.hadamard || wk.hadamard || wv.hadamard {
                         self.hadamard_q8(s, &self.xn, ne, b, None)?;
-                    } else if wq.ty.uses_q8_act() || wk.ty.uses_q8_act() || wv.ty.uses_q8_act()
+                    } else if wq.ty.uses_q8_act()
+                        || wk.ty.uses_q8_act()
+                        || wv.ty.uses_q8_act()
                         || head_gate_w.as_ref().is_some_and(|w| w.ty.uses_q8_act())
                     {
                         self.kernels
@@ -1232,22 +1339,61 @@ impl HipExec {
                     if *gated_q {
                         self.hops.split_qg(s, &self.qg, &self.q, &self.q_gate, nh, hd, b)?;
                     }
-                    if let Some(bq) = bq { self.ops.add_bias(s, &self.q, bq, nh * hd, b)?; }
-                    if let Some(bk) = bk { self.ops.add_bias(s, &self.k, bk, *n_head_kv * hd, b)?; }
-                    if let Some(bv) = bv { self.ops.add_bias(s, &self.v, bv, *n_head_kv * hd, b)?; }
-                    if let Some(qn) = q_norm { self.ops.rms_norm_heads(s, &self.q, qn, hd, nh * b, eps)?; }
-                    if let Some(kn) = k_norm { self.ops.rms_norm_heads(s, &self.k, kn, hd, *n_head_kv * b, eps)?; }
+                    if let Some(bq) = bq {
+                        self.ops.add_bias(s, &self.q, bq, nh * hd, b)?;
+                    }
+                    if let Some(bk) = bk {
+                        self.ops.add_bias(s, &self.k, bk, *n_head_kv * hd, b)?;
+                    }
+                    if let Some(bv) = bv {
+                        self.ops.add_bias(s, &self.v, bv, *n_head_kv * hd, b)?;
+                    }
+                    if let Some(qn) = q_norm {
+                        self.ops.rms_norm_heads(s, &self.q, qn, hd, nh * b, eps)?;
+                    }
+                    if let Some(kn) = k_norm {
+                        self.ops.rms_norm_heads(s, &self.k, kn, hd, *n_head_kv * b, eps)?;
+                    }
 
                     if *use_rope_factors {
-                        self.hops.rope_ext_or_meta(s, &self.q, &self.k, &self.rope_factors, nh, *n_head_kv, hd, nr, pos0 as u32, meta, mode, *rope_base, true, b)?;
+                        self.hops.rope_ext_or_meta(
+                            s,
+                            &self.q,
+                            &self.k,
+                            &self.rope_factors,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            nr,
+                            pos0 as u32,
+                            meta,
+                            mode,
+                            *rope_base,
+                            true,
+                            b,
+                        )?;
                     } else {
-                        self.ops.rope_or_meta(s, &self.q, nh, hd, nr, pos0 as u32, meta, *rope_base, mode, b)?;
-                        self.ops.rope_or_meta(s, &self.k, *n_head_kv, hd, nr, pos0 as u32, meta, *rope_base, mode, b)?;
+                        self.ops
+                            .rope_or_meta(s, &self.q, nh, hd, nr, pos0 as u32, meta, *rope_base, mode, b)?;
+                        self.ops
+                            .rope_or_meta(s, &self.k, *n_head_kv, hd, nr, pos0 as u32, meta, *rope_base, mode, b)?;
                     }
 
                     let kv_off = *kv_layer_idx * self.layer_stride_bytes;
                     let kv_dim = *n_head_kv * hd;
-                    self.ops.kv_write_or_meta(s, &self.k, &self.v, &self.kv, kv_off, &self.pt_buf, pos0 as u32, meta, kv_dim, b, self.q8_kv)?;
+                    self.ops.kv_write_or_meta(
+                        s,
+                        &self.k,
+                        &self.v,
+                        &self.kv,
+                        kv_off,
+                        &self.pt_buf,
+                        pos0 as u32,
+                        meta,
+                        kv_dim,
+                        b,
+                        self.q8_kv,
+                    )?;
                     if snap_after && batch <= MAX_VERIFY {
                         // Use the exact same 8-way split-K attention + merge as 1-token decode
                         // so MTP verify is bitwise-identical to single-token decode.
@@ -1257,15 +1403,40 @@ impl HipExec {
                             let out_t = self.attn.sub_buffer(t * row_bytes, row_bytes)?;
                             let p_arg = if use_meta { t as u32 } else { (pos0 + t) as u32 };
                             self.ops.attention_decode_split_or_meta(
-                                s, &q_t, &self.kv, kv_off, &self.pt_buf, p_arg, meta,
-                                &self.attn_part_out, &self.attn_part_ml, &out_t,
-                                nh, *n_head_kv, hd, *sliding_window, DECODE_ATTN_SPLITS, self.q8_kv,
+                                s,
+                                &q_t,
+                                &self.kv,
+                                kv_off,
+                                &self.pt_buf,
+                                p_arg,
+                                meta,
+                                &self.attn_part_out,
+                                &self.attn_part_ml,
+                                &out_t,
+                                nh,
+                                *n_head_kv,
+                                hd,
+                                *sliding_window,
+                                DECODE_ATTN_SPLITS,
+                                self.q8_kv,
                             )?;
                         }
                     } else {
                         self.ops.attention_prefill_or_meta(
-                            s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.attn,
-                            nh, *n_head_kv, hd, pos0 as u32, meta, *sliding_window, b, self.q8_kv,
+                            s,
+                            &self.q,
+                            &self.kv,
+                            kv_off,
+                            &self.pt_buf,
+                            &self.attn,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            pos0 as u32,
+                            meta,
+                            *sliding_window,
+                            b,
+                            self.q8_kv,
                         )?;
                     }
 
@@ -1278,34 +1449,59 @@ impl HipExec {
                     if wo.hadamard {
                         self.hadamard_q8(s, &self.attn, wo.k, b, None)?;
                     } else if wo.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.attn, &self.xq, &self.xsc, (batch * wo.k as usize / 32) as u32)?;
+                        self.kernels
+                            .quant_q8(s, &self.attn, &self.xq, &self.xsc, (batch * wo.k as usize / 32) as u32)?;
                     }
                     self.qmm(wo, s, &self.attn, &self.o, b)?;
                 }
-                HipMixer::ShortConv { in_proj, out_proj, conv_w, state, l_cache } => {
+                HipMixer::ShortConv {
+                    in_proj,
+                    out_proj,
+                    conv_w,
+                    state,
+                    l_cache,
+                } => {
                     if in_proj.hadamard {
                         self.hadamard_q8(s, &self.xn, ne, b, None)?;
                     } else if in_proj.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
+                        self.kernels
+                            .quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
                     }
                     self.qmm(in_proj, s, &self.xn, &self.bcx, b)?;
-                    self.hops.shortconv_step(s, &self.bcx, conv_w, state, &self.sc_out, ne, *l_cache, b)?;
+                    self.hops
+                        .shortconv_step(s, &self.bcx, conv_w, state, &self.sc_out, ne, *l_cache, b)?;
                     rec_snap_idx += 1;
                     if out_proj.hadamard {
                         self.hadamard_q8(s, &self.sc_out, out_proj.k, b, None)?;
                     } else if out_proj.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.sc_out, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
+                        self.kernels
+                            .quant_q8(s, &self.sc_out, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
                     }
                     self.qmm(out_proj, s, &self.sc_out, &self.o, b)?;
                 }
                 HipMixer::DeltaNet {
-                    wqkv, wgate, walpha, wbeta, wout, conv_w, dt_bias, ssm_a, ssm_norm,
-                    conv_state, ssm_state, n_k_heads, n_v_heads, state_dim, k_conv, conv_ch,
+                    wqkv,
+                    wgate,
+                    walpha,
+                    wbeta,
+                    wout,
+                    conv_w,
+                    dt_bias,
+                    ssm_a,
+                    ssm_norm,
+                    conv_state,
+                    ssm_state,
+                    n_k_heads,
+                    n_v_heads,
+                    state_dim,
+                    k_conv,
+                    conv_ch,
                 } => {
                     if wqkv.hadamard || wgate.hadamard {
                         self.hadamard_q8(s, &self.xn, ne, b, None)?;
                     } else if wqkv.ty.uses_q8_act() || wgate.ty.uses_q8_act() || walpha.ty.uses_q8_act() || wbeta.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
+                        self.kernels
+                            .quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
                     }
                     if use_meta {
                         let sb = &self.stream_b;
@@ -1332,30 +1528,71 @@ impl HipExec {
                         let snaps = self.rec_snaps.as_ref().unwrap();
                         let n_snaps = b - 1;
                         self.hops.ssm_conv_silu_snap(
-                            s, &self.qkv_raw, conv_w, conv_state, &self.qkv_conv,
-                            &snaps[rec_snap_idx].0, *conv_ch, *k_conv, b, n_snaps,
+                            s,
+                            &self.qkv_raw,
+                            conv_w,
+                            conv_state,
+                            &self.qkv_conv,
+                            &snaps[rec_snap_idx].0,
+                            *conv_ch,
+                            *k_conv,
+                            b,
+                            n_snaps,
                         )?;
                         self.hops.deltanet_step_snap(
-                            s, &self.qkv_conv, &self.alpha_buf, &self.beta_buf,
-                            dt_bias, ssm_a, ssm_state, &self.dn_out,
+                            s,
+                            &self.qkv_conv,
+                            &self.alpha_buf,
+                            &self.beta_buf,
+                            dt_bias,
+                            ssm_a,
+                            ssm_state,
+                            &self.dn_out,
                             snaps[rec_snap_idx].1.as_ref().unwrap(),
-                            *n_k_heads, *n_v_heads, *state_dim, eps, b, n_snaps,
+                            *n_k_heads,
+                            *n_v_heads,
+                            *state_dim,
+                            eps,
+                            b,
+                            n_snaps,
                         )?;
                     } else {
-                        self.hops.ssm_conv_silu(s, &self.qkv_raw, conv_w, conv_state, &self.qkv_conv, *conv_ch, *k_conv, b)?;
+                        self.hops
+                            .ssm_conv_silu(s, &self.qkv_raw, conv_w, conv_state, &self.qkv_conv, *conv_ch, *k_conv, b)?;
                         self.hops.deltanet_step(
-                            s, &self.qkv_conv, &self.alpha_buf, &self.beta_buf,
-                            dt_bias, ssm_a, ssm_state, &self.dn_out,
-                            *n_k_heads, *n_v_heads, *state_dim, eps, b,
+                            s,
+                            &self.qkv_conv,
+                            &self.alpha_buf,
+                            &self.beta_buf,
+                            dt_bias,
+                            ssm_a,
+                            ssm_state,
+                            &self.dn_out,
+                            *n_k_heads,
+                            *n_v_heads,
+                            *state_dim,
+                            eps,
+                            b,
                         )?;
                     }
                     rec_snap_idx += 1;
-                    self.hops.gated_rms_norm(s, &self.dn_out, ssm_norm, &self.z_buf, &self.dn_norm, *n_v_heads, *state_dim, eps, b)?;
+                    self.hops.gated_rms_norm(
+                        s,
+                        &self.dn_out,
+                        ssm_norm,
+                        &self.z_buf,
+                        &self.dn_norm,
+                        *n_v_heads,
+                        *state_dim,
+                        eps,
+                        b,
+                    )?;
                     if wout.hadamard {
                         let perm = wout.gdn_v_perm.then_some((*n_k_heads, *n_v_heads / *n_k_heads, *state_dim));
                         self.hadamard_q8(s, &self.dn_norm, wout.k, b, perm)?;
                     } else if wout.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.dn_norm, &self.xq, &self.xsc, (batch * wout.k as usize / 32) as u32)?;
+                        self.kernels
+                            .quant_q8(s, &self.dn_norm, &self.xq, &self.xsc, (batch * wout.k as usize / 32) as u32)?;
                     }
                     self.qmm(wout, s, &self.dn_norm, &self.o, b)?;
                 }
@@ -1369,7 +1606,8 @@ impl HipExec {
             if l.gate.hadamard || l.up.hadamard {
                 self.hadamard_q8(s, &self.xn, ne, b, None)?;
             } else if l.gate.ty.uses_q8_act() || l.up.ty.uses_q8_act() {
-                self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
+                self.kernels
+                    .quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
             }
             if use_meta {
                 let sb = &self.stream_b;
@@ -1383,12 +1621,14 @@ impl HipExec {
                 self.qmm(&l.gate, s, &self.xn, &self.gate, b)?;
                 self.qmm(&l.up, s, &self.xn, &self.up, b)?;
             }
-            self.ops.swiglu(s, &self.gate, &self.up, &self.act, (batch * self.cfg.n_ff) as u32)?;
+            self.ops
+                .swiglu(s, &self.gate, &self.up, &self.act, (batch * self.cfg.n_ff) as u32)?;
 
             if l.down.hadamard {
                 self.hadamard_q8(s, &self.act, l.down.k, b, None)?;
             } else if l.down.ty.uses_q8_act() {
-                self.kernels.quant_q8(s, &self.act, &self.xq, &self.xsc, (batch * self.cfg.n_ff / 32) as u32)?;
+                self.kernels
+                    .quant_q8(s, &self.act, &self.xq, &self.xsc, (batch * self.cfg.n_ff / 32) as u32)?;
             }
             self.qmm(&l.down, s, &self.act, &self.o, b)?;
 
@@ -1406,7 +1646,9 @@ impl HipExec {
                 let mut v = vec![0f32; self.cfg.n_embd];
                 self.xn.download_at(0, bytemuck::cast_slice_mut(&mut v))?;
                 let sum: f64 = v.iter().map(|&x| x as f64).sum();
-                let hash: u64 = v.iter().fold(0u64, |acc, &x| acc.wrapping_mul(1315423911).wrapping_add(x.to_bits() as u64));
+                let hash: u64 = v
+                    .iter()
+                    .fold(0u64, |acc, &x| acc.wrapping_mul(1315423911).wrapping_add(x.to_bits() as u64));
                 eprintln!("[trace batch={b}] L{li:02} tok0 sum={sum:.6} hash={hash:016x} first4={:?}", &v[..4]);
             }
         }
@@ -1450,13 +1692,7 @@ impl Executor for HipExec {
         self.stream.synchronize().map_err(map_e)
     }
 
-    fn forward(
-        &mut self,
-        token: u32,
-        pos: usize,
-        page_table: &[u32],
-        out: Out,
-    ) -> Result<(), EngineError> {
+    fn forward(&mut self, token: u32, pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         if token as usize >= self.cfg.n_vocab {
             return Err(EngineError::Context(format!(
                 "token id {token} out of range (n_vocab={})",
@@ -1471,23 +1707,14 @@ impl Executor for HipExec {
             self.record_decode_step(&self.stream, false).map_err(map_e)?;
         } else {
             if self.graph_logits.is_none() {
-                let g = self
-                    .stream
-                    .capture_graph(|s| self.record_decode_step(s, false))
-                    .map_err(map_e)?;
+                let g = self.stream.capture_graph(|s| self.record_decode_step(s, false)).map_err(map_e)?;
                 self.graph_logits = Some(g);
             }
-            self.graph_logits
-                .as_ref()
-                .unwrap()
-                .launch(&self.stream)
-                .map_err(map_e)?;
+            self.graph_logits.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
         }
         self.stream.synchronize().map_err(map_e)?;
         if out.hidden {
-            self.xn
-                .download_at(0, bytemuck::cast_slice_mut(&mut self.hidden))
-                .map_err(map_e)?;
+            self.xn.download_at(0, bytemuck::cast_slice_mut(&mut self.hidden)).map_err(map_e)?;
         }
         if out.logits {
             self.logits_buf
@@ -1497,12 +1724,7 @@ impl Executor for HipExec {
         Ok(())
     }
 
-    fn forward_argmax(
-        &mut self,
-        token: u32,
-        pos: usize,
-        page_table: &[u32],
-    ) -> Result<Option<u32>, EngineError> {
+    fn forward_argmax(&mut self, token: u32, pos: usize, page_table: &[u32]) -> Result<Option<u32>, EngineError> {
         if token as usize >= self.cfg.n_vocab {
             return Err(EngineError::Context(format!(
                 "token id {token} out of range (n_vocab={})",
@@ -1514,32 +1736,17 @@ impl Executor for HipExec {
         let meta = [token, pos as u32];
         self.set_step_meta(meta).map_err(map_e)?;
         if self.graph_argmax.is_none() {
-            let g = self
-                .stream
-                .capture_graph(|s| self.record_decode_step(s, true))
-                .map_err(map_e)?;
+            let g = self.stream.capture_graph(|s| self.record_decode_step(s, true)).map_err(map_e)?;
             self.graph_argmax = Some(g);
         }
-        self.graph_argmax
-            .as_ref()
-            .unwrap()
-            .launch(&self.stream)
-            .map_err(map_e)?;
+        self.graph_argmax.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
         self.stream.synchronize().map_err(map_e)?;
         let mut idx = [0u32; 1];
-        self.argmax_out
-            .download(bytemuck::cast_slice_mut(&mut idx))
-            .map_err(map_e)?;
+        self.argmax_out.download(bytemuck::cast_slice_mut(&mut idx)).map_err(map_e)?;
         Ok(Some(idx[0]))
     }
 
-    fn forward_batch(
-        &mut self,
-        tokens: &[u32],
-        pos0: usize,
-        page_table: &[u32],
-        out: Out,
-    ) -> Result<(), EngineError> {
+    fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         if tokens.is_empty() {
             return Ok(());
         }
@@ -1561,9 +1768,7 @@ impl Executor for HipExec {
         while offset < tokens.len() {
             let chunk = &tokens[offset..(offset + PREFILL_BATCH).min(tokens.len())];
             let is_last = offset + chunk.len() == tokens.len();
-            self.toks_buf
-                .upload_at(0, bytemuck::cast_slice(chunk))
-                .map_err(map_e)?;
+            self.toks_buf.upload_at(0, bytemuck::cast_slice(chunk)).map_err(map_e)?;
             self.ops
                 .embed_tokens_batch(
                     &self.stream,
@@ -1576,8 +1781,7 @@ impl Executor for HipExec {
                     chunk.len() as u32,
                 )
                 .map_err(map_e)?;
-            self.maybe_inv_hadamard_embd(&self.stream, chunk.len() as u32)
-                .map_err(map_e)?;
+            self.maybe_inv_hadamard_embd(&self.stream, chunk.len() as u32).map_err(map_e)?;
             self.run_layers_prefill(&self.stream, pos0 + offset, false, chunk.len(), false)
                 .map_err(map_e)?;
 
@@ -1618,7 +1822,15 @@ impl Executor for HipExec {
             return Ok(Vec::new());
         }
         if tokens.len() == 1 {
-            self.forward(tokens[0], pos0, page_table, Out { logits: out.logits, hidden: true })?;
+            self.forward(
+                tokens[0],
+                pos0,
+                page_table,
+                Out {
+                    logits: out.logits,
+                    hidden: true,
+                },
+            )?;
             return Ok(vec![self.hidden.clone()]);
         }
         for &tok in tokens {
@@ -1638,9 +1850,7 @@ impl Executor for HipExec {
         while offset < tokens.len() {
             let chunk = &tokens[offset..(offset + PREFILL_BATCH).min(tokens.len())];
             let is_last = offset + chunk.len() == tokens.len();
-            self.toks_buf
-                .upload_at(0, bytemuck::cast_slice(chunk))
-                .map_err(map_e)?;
+            self.toks_buf.upload_at(0, bytemuck::cast_slice(chunk)).map_err(map_e)?;
             self.ops
                 .embed_tokens_batch(
                     &self.stream,
@@ -1653,8 +1863,7 @@ impl Executor for HipExec {
                     chunk.len() as u32,
                 )
                 .map_err(map_e)?;
-            self.maybe_inv_hadamard_embd(&self.stream, chunk.len() as u32)
-                .map_err(map_e)?;
+            self.maybe_inv_hadamard_embd(&self.stream, chunk.len() as u32).map_err(map_e)?;
             self.run_layers_prefill(&self.stream, pos0 + offset, false, chunk.len(), false)
                 .map_err(map_e)?;
 
@@ -1668,9 +1877,7 @@ impl Executor for HipExec {
             self.stream.synchronize().map_err(map_e)?;
 
             let mut h_chunk = vec![0f32; chunk.len() * ne];
-            self.xn
-                .download_at(0, bytemuck::cast_slice_mut(&mut h_chunk))
-                .map_err(map_e)?;
+            self.xn.download_at(0, bytemuck::cast_slice_mut(&mut h_chunk)).map_err(map_e)?;
             for h in h_chunk.chunks_exact(ne) {
                 hiddens.push(h.to_vec());
             }
@@ -1734,9 +1941,7 @@ impl Executor for HipExec {
         let ne = self.cfg.n_embd;
         let nv = self.cfg.n_vocab;
 
-        self.toks_buf
-            .upload_at(0, bytemuck::cast_slice(tokens))
-            .map_err(map_e)?;
+        self.toks_buf.upload_at(0, bytemuck::cast_slice(tokens)).map_err(map_e)?;
         self.ops
             .embed_tokens_batch(
                 &self.stream,
@@ -1749,33 +1954,25 @@ impl Executor for HipExec {
                 n as u32,
             )
             .map_err(map_e)?;
-        self.maybe_inv_hadamard_embd(&self.stream, n as u32)
-            .map_err(map_e)?;
-        self.run_layers_prefill(&self.stream, pos0, false, n, true)
-            .map_err(map_e)?;
+        self.maybe_inv_hadamard_embd(&self.stream, n as u32).map_err(map_e)?;
+        self.run_layers_prefill(&self.stream, pos0, false, n, true).map_err(map_e)?;
 
         let head = self.output.as_ref().unwrap_or(&self.embd);
         if head.hadamard {
-            self.hadamard_q8(&self.stream, &self.xn, ne as u32, n as u32, None)
-                .map_err(map_e)?;
+            self.hadamard_q8(&self.stream, &self.xn, ne as u32, n as u32, None).map_err(map_e)?;
         } else if head.ty.uses_q8_act() {
             self.kernels
                 .quant_q8(&self.stream, &self.xn, &self.xq, &self.xsc, (n * ne / 32) as u32)
                 .map_err(map_e)?;
         }
         let v_logits = self.verify_logits.as_ref().unwrap();
-        self.qmm(head, &self.stream, &self.xn, v_logits, n as u32)
-            .map_err(map_e)?;
+        self.qmm(head, &self.stream, &self.xn, v_logits, n as u32).map_err(map_e)?;
         self.stream.synchronize().map_err(map_e)?;
 
         let mut l_all = vec![0f32; n * nv];
         let mut h_all = vec![0f32; n * ne];
-        v_logits
-            .download_at(0, bytemuck::cast_slice_mut(&mut l_all))
-            .map_err(map_e)?;
-        self.xn
-            .download_at(0, bytemuck::cast_slice_mut(&mut h_all))
-            .map_err(map_e)?;
+        v_logits.download_at(0, bytemuck::cast_slice_mut(&mut l_all)).map_err(map_e)?;
+        self.xn.download_at(0, bytemuck::cast_slice_mut(&mut h_all)).map_err(map_e)?;
         let ls: Vec<Vec<f32>> = l_all.chunks_exact(nv).map(|c| c.to_vec()).collect();
         let hs: Vec<Vec<f32>> = h_all.chunks_exact(ne).map(|c| c.to_vec()).collect();
         self.hidden.copy_from_slice(&hs[n - 1]);
@@ -1800,9 +1997,7 @@ impl Executor for HipExec {
         let ne = self.cfg.n_embd;
         let nv = self.cfg.n_vocab;
 
-        self.toks_buf
-            .upload_at(0, bytemuck::cast_slice(tokens))
-            .map_err(map_e)?;
+        self.toks_buf.upload_at(0, bytemuck::cast_slice(tokens)).map_err(map_e)?;
         let meta = [0u32, pos0 as u32];
         self.set_step_meta(meta).map_err(map_e)?;
 
@@ -1858,12 +2053,8 @@ impl Executor for HipExec {
         let v_argmax = self.verify_argmax.as_ref().unwrap();
         let mut idx = vec![0u32; n];
         let mut h_all = vec![0f32; n * ne];
-        v_argmax
-            .download_at(0, bytemuck::cast_slice_mut(&mut idx))
-            .map_err(map_e)?;
-        self.xn
-            .download_at(0, bytemuck::cast_slice_mut(&mut h_all))
-            .map_err(map_e)?;
+        v_argmax.download_at(0, bytemuck::cast_slice_mut(&mut idx)).map_err(map_e)?;
+        self.xn.download_at(0, bytemuck::cast_slice_mut(&mut h_all)).map_err(map_e)?;
         let hs: Vec<Vec<f32>> = h_all.chunks_exact(ne).map(|c| c.to_vec()).collect();
         self.hidden.copy_from_slice(&hs[n - 1]);
         Ok(Some((idx, hs)))
@@ -1907,7 +2098,12 @@ impl Executor for HipExec {
 
     fn max_verify_drafts(&self) -> usize {
         // ShortConv layers keep a single rollback snapshot, and only the Vulkan 2-token verify takes it.
-        if self.cfg.layer_kinds.iter().any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. })) {
+        if self
+            .cfg
+            .layer_kinds
+            .iter()
+            .any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. }))
+        {
             0
         } else {
             3
@@ -2111,13 +2307,7 @@ impl Executor for HipExec {
         })
     }
 
-    fn forward_embd(
-        &mut self,
-        embd: &[f32],
-        pos: usize,
-        page_table: &[u32],
-        out: Out,
-    ) -> Result<(), EngineError> {
+    fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         if embd.len() != self.cfg.n_embd {
             return Err(EngineError::Context(format!(
                 "embedding length {} != n_embd {}",
@@ -2127,9 +2317,7 @@ impl Executor for HipExec {
         }
         self.sync_page_table(page_table)?;
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
-        self.x
-            .upload_at(0, bytemuck::cast_slice(embd))
-            .map_err(map_e)?;
+        self.x.upload_at(0, bytemuck::cast_slice(embd)).map_err(map_e)?;
         let meta = [0u32, pos as u32];
         self.set_step_meta(meta).map_err(map_e)?;
         if self.graph_embd.is_none() {
@@ -2139,16 +2327,10 @@ impl Executor for HipExec {
                 .map_err(map_e)?;
             self.graph_embd = Some(g);
         }
-        self.graph_embd
-            .as_ref()
-            .unwrap()
-            .launch(&self.stream)
-            .map_err(map_e)?;
+        self.graph_embd.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
         self.stream.synchronize().map_err(map_e)?;
         if out.hidden {
-            self.xn
-                .download_at(0, bytemuck::cast_slice_mut(&mut self.hidden))
-                .map_err(map_e)?;
+            self.xn.download_at(0, bytemuck::cast_slice_mut(&mut self.hidden)).map_err(map_e)?;
         }
         if out.logits {
             self.logits_buf
@@ -2181,27 +2363,18 @@ impl Executor for HipExec {
             pt_packed.extend_from_slice(s.page_table);
         }
         if pt_packed.len() > self.max_pages {
-            return Err(EngineError::Context(
-                "multi-slot page tables exceed GPU capacity".into(),
-            ));
+            return Err(EngineError::Context("multi-slot page tables exceed GPU capacity".into()));
         }
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
-        self.pt_buf
-            .upload_at(0, bytemuck::cast_slice(&pt_packed))
-            .map_err(map_e)?;
-        self.slot_meta
-            .upload_at(0, bytemuck::cast_slice(&slot_meta_host))
-            .map_err(map_e)?;
+        self.pt_buf.upload_at(0, bytemuck::cast_slice(&pt_packed)).map_err(map_e)?;
+        self.slot_meta.upload_at(0, bytemuck::cast_slice(&slot_meta_host)).map_err(map_e)?;
         self.pt_last.clear();
 
         if slots.len() > 1 {
             let need_alloc = self.multi_logits.as_ref().is_none_or(|(cap, _)| *cap < slots.len());
             if need_alloc {
                 let cap = slots.len().max(8);
-                let buf = self
-                    .ctx
-                    .alloc_buffer(cap * self.cfg.n_vocab * 4)
-                    .map_err(map_e)?;
+                let buf = self.ctx.alloc_buffer(cap * self.cfg.n_vocab * 4).map_err(map_e)?;
                 self.multi_logits = Some((cap, buf));
             }
         }
@@ -2217,9 +2390,7 @@ impl Executor for HipExec {
         let mode = self.cfg.rope_mode;
 
         let toks: Vec<u32> = slots.iter().map(|s| s.token).collect();
-        self.toks_buf
-            .upload_at(0, bytemuck::cast_slice(&toks))
-            .map_err(map_e)?;
+        self.toks_buf.upload_at(0, bytemuck::cast_slice(&toks)).map_err(map_e)?;
 
         let s = &self.stream;
         self.ops
@@ -2244,11 +2415,19 @@ impl Executor for HipExec {
         let mut rec_idx = 0usize;
         for (li, l) in self.layers.iter().enumerate() {
             match &l.mixer {
-                HipMixer::ShortConv { in_proj, out_proj, conv_w, l_cache, .. } => {
+                HipMixer::ShortConv {
+                    in_proj,
+                    out_proj,
+                    conv_w,
+                    l_cache,
+                    ..
+                } => {
                     if in_proj.hadamard {
                         self.hadamard_q8(s, &self.xn, ne, b, None).map_err(map_e)?;
                     } else if in_proj.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32).map_err(map_e)?;
+                        self.kernels
+                            .quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)
+                            .map_err(map_e)?;
                     }
                     self.qmm(in_proj, s, &self.xn, &self.bcx, b).map_err(map_e)?;
                     // Each slot's conv state is its own: one single-token step per slot on row views.
@@ -2262,19 +2441,36 @@ impl Executor for HipExec {
                     if out_proj.hadamard {
                         self.hadamard_q8(s, &self.sc_out, out_proj.k, b, None).map_err(map_e)?;
                     } else if out_proj.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.sc_out, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32).map_err(map_e)?;
+                        self.kernels
+                            .quant_q8(s, &self.sc_out, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)
+                            .map_err(map_e)?;
                     }
                     self.qmm(out_proj, s, &self.sc_out, &self.o, b).map_err(map_e)?;
                     rec_idx += 1;
                 }
                 HipMixer::DeltaNet {
-                    wqkv, wgate, walpha, wbeta, wout, conv_w, dt_bias, ssm_a, ssm_norm,
-                    n_k_heads, n_v_heads, state_dim, k_conv, conv_ch, ..
+                    wqkv,
+                    wgate,
+                    walpha,
+                    wbeta,
+                    wout,
+                    conv_w,
+                    dt_bias,
+                    ssm_a,
+                    ssm_norm,
+                    n_k_heads,
+                    n_v_heads,
+                    state_dim,
+                    k_conv,
+                    conv_ch,
+                    ..
                 } => {
                     if wqkv.hadamard || wgate.hadamard {
                         self.hadamard_q8(s, &self.xn, ne, b, None).map_err(map_e)?;
                     } else if wqkv.ty.uses_q8_act() || wgate.ty.uses_q8_act() || walpha.ty.uses_q8_act() || wbeta.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32).map_err(map_e)?;
+                        self.kernels
+                            .quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)
+                            .map_err(map_e)?;
                     }
                     self.qmm(wqkv, s, &self.xn, &self.qkv_raw, b).map_err(map_e)?;
                     self.qmm(wgate, s, &self.xn, &self.z_buf, b).map_err(map_e)?;
@@ -2292,17 +2488,35 @@ impl Executor for HipExec {
                         let be_v = self.beta_buf.sub_buffer(bi * r_be, r_be).map_err(map_e)?;
                         let conv_v = self.qkv_conv.sub_buffer(bi * r_conv, r_conv).map_err(map_e)?;
                         let dn_v = self.dn_out.sub_buffer(bi * r_dn, r_dn).map_err(map_e)?;
-                        self.hops.ssm_conv_silu(s, &qkv_v, conv_w, cs, &conv_v, *conv_ch, *k_conv, 1).map_err(map_e)?;
                         self.hops
-                            .deltanet_step(s, &conv_v, &al_v, &be_v, dt_bias, ssm_a, ss, &dn_v, *n_k_heads, *n_v_heads, *state_dim, eps, 1)
+                            .ssm_conv_silu(s, &qkv_v, conv_w, cs, &conv_v, *conv_ch, *k_conv, 1)
+                            .map_err(map_e)?;
+                        self.hops
+                            .deltanet_step(
+                                s, &conv_v, &al_v, &be_v, dt_bias, ssm_a, ss, &dn_v, *n_k_heads, *n_v_heads, *state_dim, eps, 1,
+                            )
                             .map_err(map_e)?;
                     }
-                    self.hops.gated_rms_norm(s, &self.dn_out, ssm_norm, &self.z_buf, &self.dn_norm, *n_v_heads, *state_dim, eps, b).map_err(map_e)?;
+                    self.hops
+                        .gated_rms_norm(
+                            s,
+                            &self.dn_out,
+                            ssm_norm,
+                            &self.z_buf,
+                            &self.dn_norm,
+                            *n_v_heads,
+                            *state_dim,
+                            eps,
+                            b,
+                        )
+                        .map_err(map_e)?;
                     if wout.hadamard {
                         let perm = wout.gdn_v_perm.then_some((*n_k_heads, *n_v_heads / *n_k_heads, *state_dim));
                         self.hadamard_q8(s, &self.dn_norm, wout.k, b, perm).map_err(map_e)?;
                     } else if wout.ty.uses_q8_act() {
-                        self.kernels.quant_q8(s, &self.dn_norm, &self.xq, &self.xsc, (batch * wout.k as usize / 32) as u32).map_err(map_e)?;
+                        self.kernels
+                            .quant_q8(s, &self.dn_norm, &self.xq, &self.xsc, (batch * wout.k as usize / 32) as u32)
+                            .map_err(map_e)?;
                     }
                     self.qmm(wout, s, &self.dn_norm, &self.o, b).map_err(map_e)?;
                     rec_idx += 1;
@@ -2310,8 +2524,22 @@ impl Executor for HipExec {
                 HipMixer::FullAttn { .. } => {}
             }
             if let HipMixer::FullAttn {
-                wq, wk, wv, wo, bq, bk, bv, q_norm, k_norm, gated_q,
-                n_head_kv, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate_w,
+                wq,
+                wk,
+                wv,
+                wo,
+                bq,
+                bk,
+                bv,
+                q_norm,
+                k_norm,
+                gated_q,
+                n_head_kv,
+                kv_layer_idx,
+                sliding_window,
+                rope_base,
+                use_rope_factors,
+                head_gate_w,
             } = &l.mixer
             {
                 let kv_dim = (*n_head_kv * hd) as usize;
@@ -2361,8 +2589,20 @@ impl Executor for HipExec {
                         let k_b = self.k.sub_buffer(bi * kv_stride_bytes, kv_stride_bytes).map_err(map_e)?;
                         self.hops
                             .rope_ext_or_meta(
-                                s, &q_b, &k_b, &self.rope_factors, nh, *n_head_kv, hd, nr,
-                                slot.pos as u32, None, mode, *rope_base, true, 1,
+                                s,
+                                &q_b,
+                                &k_b,
+                                &self.rope_factors,
+                                nh,
+                                *n_head_kv,
+                                hd,
+                                nr,
+                                slot.pos as u32,
+                                None,
+                                mode,
+                                *rope_base,
+                                true,
+                                1,
                             )
                             .map_err(map_e)?;
                     }
@@ -2375,12 +2615,34 @@ impl Executor for HipExec {
                         .map_err(map_e)?;
                 }
                 self.ops
-                    .kv_write_slots(s, &self.k, &self.v, &self.kv, kv_off, &self.pt_buf, &self.slot_meta, *n_head_kv * hd, b, self.q8_kv)
+                    .kv_write_slots(
+                        s,
+                        &self.k,
+                        &self.v,
+                        &self.kv,
+                        kv_off,
+                        &self.pt_buf,
+                        &self.slot_meta,
+                        *n_head_kv * hd,
+                        b,
+                        self.q8_kv,
+                    )
                     .map_err(map_e)?;
                 self.ops
                     .attention_slots(
-                        s, &self.q, &self.kv, kv_off, &self.pt_buf, &self.slot_meta, &self.attn,
-                        nh, *n_head_kv, hd, *sliding_window, b, self.q8_kv,
+                        s,
+                        &self.q,
+                        &self.kv,
+                        kv_off,
+                        &self.pt_buf,
+                        &self.slot_meta,
+                        &self.attn,
+                        nh,
+                        *n_head_kv,
+                        hd,
+                        *sliding_window,
+                        b,
+                        self.q8_kv,
                     )
                     .map_err(map_e)?;
 
@@ -2405,7 +2667,9 @@ impl Executor for HipExec {
             if let Some(pan) = &l.post_attn_norm {
                 self.kernels.rms_norm(s, &self.o, pan, &self.o, ne, b, eps).map_err(map_e)?;
             }
-            self.ops.add_rms_norm(s, &self.x, &self.o, &l.ffn_norm, &self.xn, ne, b, eps).map_err(map_e)?;
+            self.ops
+                .add_rms_norm(s, &self.x, &self.o, &l.ffn_norm, &self.xn, ne, b, eps)
+                .map_err(map_e)?;
 
             if l.gate.hadamard || l.up.hadamard {
                 self.hadamard_q8(s, &self.xn, ne, b, None).map_err(map_e)?;
@@ -2416,7 +2680,9 @@ impl Executor for HipExec {
             }
             self.qmm(&l.gate, s, &self.xn, &self.gate, b).map_err(map_e)?;
             self.qmm(&l.up, s, &self.xn, &self.up, b).map_err(map_e)?;
-            self.ops.swiglu(s, &self.gate, &self.up, &self.act, (batch * self.cfg.n_ff) as u32).map_err(map_e)?;
+            self.ops
+                .swiglu(s, &self.gate, &self.up, &self.act, (batch * self.cfg.n_ff) as u32)
+                .map_err(map_e)?;
 
             if l.down.hadamard {
                 self.hadamard_q8(s, &self.act, l.down.k, b, None).map_err(map_e)?;
@@ -2435,7 +2701,9 @@ impl Executor for HipExec {
             } else {
                 &self.out_norm
             };
-            self.ops.add_rms_norm(s, &self.x, &self.o, next_norm, &self.xn, ne, b, eps).map_err(map_e)?;
+            self.ops
+                .add_rms_norm(s, &self.x, &self.o, next_norm, &self.xn, ne, b, eps)
+                .map_err(map_e)?;
         }
 
         let head = self.output.as_ref().unwrap_or(&self.embd);
@@ -2455,8 +2723,7 @@ impl Executor for HipExec {
         self.stream.synchronize().map_err(map_e)?;
 
         let mut all = vec![0f32; batch * self.cfg.n_vocab];
-        lbuf.download_at(0, bytemuck::cast_slice_mut(&mut all))
-            .map_err(map_e)?;
+        lbuf.download_at(0, bytemuck::cast_slice_mut(&mut all)).map_err(map_e)?;
         let out: Vec<Vec<f32>> = all.chunks_exact(self.cfg.n_vocab).map(|ch| ch.to_vec()).collect();
         Ok(Some(out))
     }
@@ -2520,7 +2787,11 @@ mod tests {
         let dir = std::env::var("OCAK_MODELS_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("models"));
-        for name in ["Qwen3.5-4B-Q4_K_M.gguf", "RVN-IQ2_S-mtp.gguf", "minicpm5-2b-abliterated-Q4_K_M.gguf"] {
+        for name in [
+            "Qwen3.5-4B-Q4_K_M.gguf",
+            "RVN-IQ2_S-mtp.gguf",
+            "minicpm5-2b-abliterated-Q4_K_M.gguf",
+        ] {
             let p = dir.join(name);
             if p.exists() {
                 return Some(p);
@@ -2554,18 +2825,45 @@ mod tests {
             let toks = &test_toks[..n];
             // Path A: single-token decode (n calls)
             exec.reset_recurrent().unwrap();
-            exec.forward_batch(&prompt, 0, &pt, Out { logits: false, hidden: false }).unwrap();
+            exec.forward_batch(
+                &prompt,
+                0,
+                &pt,
+                Out {
+                    logits: false,
+                    hidden: false,
+                },
+            )
+            .unwrap();
             let mut dec_logits = Vec::with_capacity(n);
             let mut dec_hiddens = Vec::with_capacity(n);
             for (i, &tok) in toks.iter().enumerate() {
-                exec.forward(tok, prompt.len() + i, &pt, Out { logits: true, hidden: true }).unwrap();
+                exec.forward(
+                    tok,
+                    prompt.len() + i,
+                    &pt,
+                    Out {
+                        logits: true,
+                        hidden: true,
+                    },
+                )
+                .unwrap();
                 dec_logits.push(exec.logits().to_vec());
                 dec_hiddens.push(exec.hidden().to_vec());
             }
 
             // Path B: batched verify_logits (1 call of n tokens)
             exec.reset_recurrent().unwrap();
-            exec.forward_batch(&prompt, 0, &pt, Out { logits: false, hidden: false }).unwrap();
+            exec.forward_batch(
+                &prompt,
+                0,
+                &pt,
+                Out {
+                    logits: false,
+                    hidden: false,
+                },
+            )
+            .unwrap();
             let (ver_logits, ver_hiddens) = exec
                 .forward_verify_logits(toks, prompt.len(), &pt)
                 .unwrap()
@@ -2573,7 +2871,16 @@ mod tests {
 
             // Also check verify_argmax matches decode argmax
             exec.reset_recurrent().unwrap();
-            exec.forward_batch(&prompt, 0, &pt, Out { logits: false, hidden: false }).unwrap();
+            exec.forward_batch(
+                &prompt,
+                0,
+                &pt,
+                Out {
+                    logits: false,
+                    hidden: false,
+                },
+            )
+            .unwrap();
             let (ver_argmax, _) = exec
                 .forward_verify_argmax(toks, prompt.len(), &pt)
                 .unwrap()
@@ -2607,14 +2914,18 @@ mod tests {
                     .map(|(idx, _)| idx as u32)
                     .unwrap();
                 assert_eq!(
-                    h_diffs, 0,
+                    h_diffs,
+                    0,
                     "n={n} tok[{i}] hidden mismatch ({} diffs, max_abs={h_max_abs:.3e}, max_ulp={h_max_ulp}) on {}",
-                    h_diffs, model_path.display()
+                    h_diffs,
+                    model_path.display()
                 );
                 assert_eq!(
-                    l_diffs, 0,
+                    l_diffs,
+                    0,
                     "n={n} tok[{i}] logits mismatch ({} diffs, max_abs={l_max_abs:.3e}, max_ulp={l_max_ulp}) on {}",
-                    l_diffs, model_path.display()
+                    l_diffs,
+                    model_path.display()
                 );
                 assert_eq!(dec_top, ver_argmax[i], "n={n} tok[{i}] argmax mismatch");
             }

@@ -95,9 +95,22 @@ enum State {
     ExpectValue,
     /// `cont`: UTF-8 continuation bytes still expected, the next one in `lo..=hi` (rejects
     /// malformed, overlong and surrogate sequences).
-    InString { for_key: bool, escape: bool, hex_rem: u8, cont: u8, lo: u8, hi: u8 },
+    InString {
+        for_key: bool,
+        escape: bool,
+        hex_rem: u8,
+        cont: u8,
+        lo: u8,
+        hi: u8,
+    },
     /// `lead_zero`: the integer part is exactly "0" so far (no further digit allowed).
-    InNumber { need_digit: bool, seen_dot: bool, seen_exp: bool, exp_sign_ok: bool, lead_zero: bool },
+    InNumber {
+        need_digit: bool,
+        seen_dot: bool,
+        seen_exp: bool,
+        exp_sign_ok: bool,
+        lead_zero: bool,
+    },
     InLiteral(&'static [u8], usize),
     AfterValue,
 }
@@ -110,24 +123,29 @@ impl Default for JsonGrammar {
 
 impl JsonGrammar {
     pub fn new() -> Self {
-        Self { stack: Vec::new(), state: State::ExpectValue, mask_cache: Default::default(), top_object: false }
+        Self {
+            stack: Vec::new(),
+            state: State::ExpectValue,
+            mask_cache: Default::default(),
+            top_object: false,
+        }
     }
 
     /// Grammar whose document must be a JSON object (OpenAI `json_object` mode): otherwise a
     /// model may answer with a bare number or string, which is valid JSON but not what clients
     /// parse.
     pub fn new_object() -> Self {
-        Self { top_object: true, ..Self::new() }
+        Self {
+            top_object: true,
+            ..Self::new()
+        }
     }
 
     pub fn is_complete(&self) -> bool {
         if !self.stack.is_empty() {
             return false;
         }
-        matches!(
-            self.state,
-            State::AfterValue | State::InNumber { need_digit: false, .. }
-        )
+        matches!(self.state, State::AfterValue | State::InNumber { need_digit: false, .. })
     }
 
     pub fn feed_byte(&mut self, b: u8) -> bool {
@@ -154,34 +172,76 @@ impl JsonGrammar {
 
     fn step(&mut self, b: u8) -> bool {
         match self.state {
-            State::InString { for_key, escape, hex_rem, cont, lo, hi } => {
+            State::InString {
+                for_key,
+                escape,
+                hex_rem,
+                cont,
+                lo,
+                hi,
+            } => {
                 if cont > 0 {
                     if b < lo || b > hi {
                         return false;
                     }
-                    self.state = State::InString { for_key, escape: false, hex_rem: 0, cont: cont - 1, lo: 0x80, hi: 0xBF };
+                    self.state = State::InString {
+                        for_key,
+                        escape: false,
+                        hex_rem: 0,
+                        cont: cont - 1,
+                        lo: 0x80,
+                        hi: 0xBF,
+                    };
                     return true;
                 }
                 if hex_rem > 0 {
                     if !b.is_ascii_hexdigit() {
                         return false;
                     }
-                    self.state = State::InString { for_key, escape: false, hex_rem: hex_rem - 1, cont: 0, lo: 0x80, hi: 0xBF };
+                    self.state = State::InString {
+                        for_key,
+                        escape: false,
+                        hex_rem: hex_rem - 1,
+                        cont: 0,
+                        lo: 0x80,
+                        hi: 0xBF,
+                    };
                     return true;
                 }
                 if escape {
                     if b == b'u' {
-                        self.state = State::InString { for_key, escape: false, hex_rem: 4, cont: 0, lo: 0x80, hi: 0xBF };
+                        self.state = State::InString {
+                            for_key,
+                            escape: false,
+                            hex_rem: 4,
+                            cont: 0,
+                            lo: 0x80,
+                            hi: 0xBF,
+                        };
                         return true;
                     }
                     if matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
-                        self.state = State::InString { for_key, escape: false, hex_rem: 0, cont: 0, lo: 0x80, hi: 0xBF };
+                        self.state = State::InString {
+                            for_key,
+                            escape: false,
+                            hex_rem: 0,
+                            cont: 0,
+                            lo: 0x80,
+                            hi: 0xBF,
+                        };
                         return true;
                     }
                     return false;
                 }
                 if b == b'\\' {
-                    self.state = State::InString { for_key, escape: true, hex_rem: 0, cont: 0, lo: 0x80, hi: 0xBF };
+                    self.state = State::InString {
+                        for_key,
+                        escape: true,
+                        hex_rem: 0,
+                        cont: 0,
+                        lo: 0x80,
+                        hi: 0xBF,
+                    };
                     return true;
                 }
                 if b == b'"' {
@@ -207,7 +267,14 @@ impl JsonGrammar {
                     0xF4 => (3, 0x80, 0x8F),
                     _ => return false,
                 };
-                self.state = State::InString { for_key, escape: false, hex_rem: 0, cont: n, lo, hi };
+                self.state = State::InString {
+                    for_key,
+                    escape: false,
+                    hex_rem: 0,
+                    cont: n,
+                    lo,
+                    hi,
+                };
                 true
             }
             State::InLiteral(lit, idx) => {
@@ -221,26 +288,56 @@ impl JsonGrammar {
                 }
                 true
             }
-            State::InNumber { need_digit, seen_dot, seen_exp, exp_sign_ok, lead_zero } => {
+            State::InNumber {
+                need_digit,
+                seen_dot,
+                seen_exp,
+                exp_sign_ok,
+                lead_zero,
+            } => {
                 if b.is_ascii_digit() {
                     if lead_zero {
                         return false; // no leading zeros ("01")
                     }
                     // First integer digit (after '-'): a '0' must stand alone.
                     let first_int = need_digit && !seen_dot && !seen_exp;
-                    self.state = State::InNumber { need_digit: false, seen_dot, seen_exp, exp_sign_ok: false, lead_zero: first_int && b == b'0' };
+                    self.state = State::InNumber {
+                        need_digit: false,
+                        seen_dot,
+                        seen_exp,
+                        exp_sign_ok: false,
+                        lead_zero: first_int && b == b'0',
+                    };
                     return true;
                 }
                 if !need_digit && !seen_dot && !seen_exp && b == b'.' {
-                    self.state = State::InNumber { need_digit: true, seen_dot: true, seen_exp: false, exp_sign_ok: false, lead_zero: false };
+                    self.state = State::InNumber {
+                        need_digit: true,
+                        seen_dot: true,
+                        seen_exp: false,
+                        exp_sign_ok: false,
+                        lead_zero: false,
+                    };
                     return true;
                 }
                 if !need_digit && !seen_exp && (b == b'e' || b == b'E') {
-                    self.state = State::InNumber { need_digit: true, seen_dot, seen_exp: true, exp_sign_ok: true, lead_zero: false };
+                    self.state = State::InNumber {
+                        need_digit: true,
+                        seen_dot,
+                        seen_exp: true,
+                        exp_sign_ok: true,
+                        lead_zero: false,
+                    };
                     return true;
                 }
                 if exp_sign_ok && (b == b'+' || b == b'-') {
-                    self.state = State::InNumber { need_digit: true, seen_dot, seen_exp, exp_sign_ok: false, lead_zero: false };
+                    self.state = State::InNumber {
+                        need_digit: true,
+                        seen_dot,
+                        seen_exp,
+                        exp_sign_ok: false,
+                        lead_zero: false,
+                    };
                     return true;
                 }
                 if need_digit {
@@ -277,20 +374,48 @@ impl JsonGrammar {
                         true
                     }
                     b'"' => {
-                        self.state = State::InString { for_key: false, escape: false, hex_rem: 0, cont: 0, lo: 0x80, hi: 0xBF };
+                        self.state = State::InString {
+                            for_key: false,
+                            escape: false,
+                            hex_rem: 0,
+                            cont: 0,
+                            lo: 0x80,
+                            hi: 0xBF,
+                        };
                         true
                     }
                     b'-' => {
-                        self.state = State::InNumber { need_digit: true, seen_dot: false, seen_exp: false, exp_sign_ok: false, lead_zero: false };
+                        self.state = State::InNumber {
+                            need_digit: true,
+                            seen_dot: false,
+                            seen_exp: false,
+                            exp_sign_ok: false,
+                            lead_zero: false,
+                        };
                         true
                     }
                     b'0'..=b'9' => {
-                        self.state = State::InNumber { need_digit: false, seen_dot: false, seen_exp: false, exp_sign_ok: false, lead_zero: b == b'0' };
+                        self.state = State::InNumber {
+                            need_digit: false,
+                            seen_dot: false,
+                            seen_exp: false,
+                            exp_sign_ok: false,
+                            lead_zero: b == b'0',
+                        };
                         true
                     }
-                    b't' => { self.state = State::InLiteral(b"true", 1); true }
-                    b'f' => { self.state = State::InLiteral(b"false", 1); true }
-                    b'n' => { self.state = State::InLiteral(b"null", 1); true }
+                    b't' => {
+                        self.state = State::InLiteral(b"true", 1);
+                        true
+                    }
+                    b'f' => {
+                        self.state = State::InLiteral(b"false", 1);
+                        true
+                    }
+                    b'n' => {
+                        self.state = State::InLiteral(b"null", 1);
+                        true
+                    }
                     _ => false,
                 }
             }
@@ -307,7 +432,14 @@ impl JsonGrammar {
                             true
                         } else if b == b'"' {
                             *self.stack.last_mut().unwrap() = Frame::ObjectCommaOrEnd;
-                            self.state = State::InString { for_key: true, escape: false, hex_rem: 0, cont: 0, lo: 0x80, hi: 0xBF };
+                            self.state = State::InString {
+                                for_key: true,
+                                escape: false,
+                                hex_rem: 0,
+                                cont: 0,
+                                lo: 0x80,
+                                hi: 0xBF,
+                            };
                             true
                         } else {
                             false
@@ -316,7 +448,14 @@ impl JsonGrammar {
                     Some(Frame::ObjectKeyOnly) => {
                         if b == b'"' {
                             *self.stack.last_mut().unwrap() = Frame::ObjectCommaOrEnd;
-                            self.state = State::InString { for_key: true, escape: false, hex_rem: 0, cont: 0, lo: 0x80, hi: 0xBF };
+                            self.state = State::InString {
+                                for_key: true,
+                                escape: false,
+                                hex_rem: 0,
+                                cont: 0,
+                                lo: 0x80,
+                                hi: 0xBF,
+                            };
                             true
                         } else {
                             false
@@ -366,14 +505,21 @@ impl JsonGrammar {
         let n = logits.len();
         let mut cache = self.mask_cache.borrow_mut();
         let words = n.div_ceil(64);
-        match cache.iter().position(|c| c.state == self.state && c.stack == self.stack && c.bits.len() == words) {
+        match cache
+            .iter()
+            .position(|c| c.state == self.state && c.stack == self.stack && c.bits.len() == words)
+        {
             Some(0) => {}
             Some(i) => {
                 let e = cache.remove(i);
                 cache.insert(0, e);
             }
             None => {
-                let e = MaskCache { stack: self.stack.clone(), state: self.state, bits: self.build_mask(tok, n) };
+                let e = MaskCache {
+                    stack: self.stack.clone(),
+                    state: self.state,
+                    bits: self.build_mask(tok, n),
+                };
                 cache.insert(0, e);
                 cache.truncate(MASK_CACHE_ENTRIES);
             }
@@ -406,7 +552,12 @@ impl JsonGrammar {
     pub(crate) fn build_mask(&self, tok: &Tokenizer, n: usize) -> Vec<u64> {
         let mut bits = vec![0u64; n.div_ceil(64)];
         let complete = self.is_complete();
-        let mut g = JsonGrammar { stack: Vec::with_capacity(self.stack.len() + 8), state: self.state, mask_cache: Default::default(), top_object: self.top_object };
+        let mut g = JsonGrammar {
+            stack: Vec::with_capacity(self.stack.len() + 8),
+            state: self.state,
+            mask_cache: Default::default(),
+            top_object: self.top_object,
+        };
         let reset = |g: &mut JsonGrammar| {
             g.stack.clear();
             g.stack.extend_from_slice(&self.stack);
@@ -421,7 +572,15 @@ impl JsonGrammar {
         }
         // Inside a string (no pending escape or UTF-8 sequence) an ASCII byte >= 0x20 other than '"'
         // and '\\' is accepted and leaves the state unchanged, so such tokens need no stepping.
-        let plain_string = matches!(self.state, State::InString { escape: false, hex_rem: 0, cont: 0, .. });
+        let plain_string = matches!(
+            self.state,
+            State::InString {
+                escape: false,
+                hex_rem: 0,
+                cont: 0,
+                ..
+            }
+        );
         // JSON whitespace that leaves the state unchanged here (between values): skip a token's
         // leading whitespace and test its first other byte (~40% of BPE tokens start with ' ').
         let mut ws_noop = [false; 256];
@@ -515,10 +674,10 @@ mod tests {
             b"\x0c{}",
             b"[1,\x0c2]",
             b"\"\xff\"",
-            b"\"\xc0\xaf\"",         // overlong '/'
-            b"\"\xed\xa0\x80\"",     // UTF-16 surrogate
-            b"\"\xe2\x82\"",         // truncated sequence
-            b"\"\x80\"",             // stray continuation byte
+            b"\"\xc0\xaf\"",     // overlong '/'
+            b"\"\xed\xa0\x80\"", // UTF-16 surrogate
+            b"\"\xe2\x82\"",     // truncated sequence
+            b"\"\x80\"",         // stray continuation byte
         ] {
             assert!(!accepts(d), "accepted {:?}", d);
         }

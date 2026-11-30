@@ -56,7 +56,10 @@ pub struct VramGovernor {
 
 impl VramGovernor {
     pub fn new(cfg: VramBudgetConfig) -> Self {
-        Self { cfg, models: BTreeMap::new() }
+        Self {
+            cfg,
+            models: BTreeMap::new(),
+        }
     }
 
     pub fn usable_bytes(&self) -> u64 {
@@ -66,7 +69,12 @@ impl VramGovernor {
     pub fn resident_bytes(&self) -> u64 {
         self.models
             .values()
-            .filter(|m| matches!(m.state, ModelResidencyState::ActiveGpu | ModelResidencyState::CoResident | ModelResidencyState::Loading))
+            .filter(|m| {
+                matches!(
+                    m.state,
+                    ModelResidencyState::ActiveGpu | ModelResidencyState::CoResident | ModelResidencyState::Loading
+                )
+            })
             .map(|m| m.vram_bytes)
             .sum()
     }
@@ -165,7 +173,10 @@ mod tests {
     #[test]
     fn idle_sleep_selection() {
         let t0 = Instant::now();
-        let mut g = VramGovernor::new(VramBudgetConfig { sleep_idle_seconds: 10, ..Default::default() });
+        let mut g = VramGovernor::new(VramBudgetConfig {
+            sleep_idle_seconds: 10,
+            ..Default::default()
+        });
         g.set_state("a", GIB, ModelResidencyState::ActiveGpu, t0);
         assert!(g.idle_candidates(t0 + Duration::from_secs(5)).is_empty());
         assert_eq!(g.idle_candidates(t0 + Duration::from_secs(11)), vec!["a".to_string()]);

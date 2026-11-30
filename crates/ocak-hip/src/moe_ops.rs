@@ -1931,7 +1931,9 @@ impl HipMoeOps {
         batch: u32,
     ) -> Result<(), HipError> {
         if n_exp == 0 || n_exp > 256 || n_used > n_exp {
-            return Err(HipError::InvalidArg(format!("moe_topk invalid n_exp={n_exp}, n_used={n_used} (max 256)")));
+            return Err(HipError::InvalidArg(format!(
+                "moe_topk invalid n_exp={n_exp}, n_used={n_used} (max 256)"
+            )));
         }
         let mut lp = logits.as_device_ptr();
         let mut bp = bias.as_device_ptr();
@@ -2030,7 +2032,10 @@ impl HipMoeOps {
             &mut nm as *mut _ as *mut c_void,
             &mut sc as *mut _ as *mut c_void,
         ];
-        unsafe { self.add_scaled_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.add_scaled_f32
+                .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn add_scaled_id(
@@ -2067,7 +2072,10 @@ impl HipMoeOps {
             &mut ct as *mut _ as *mut c_void,
             &mut ow as *mut _ as *mut c_void,
         ];
-        unsafe { self.add_scaled_id_f32.launch(stream, (n.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.add_scaled_id_f32
+                .launch(stream, (n.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn add_scaled_exp_id(
@@ -2104,7 +2112,10 @@ impl HipMoeOps {
             &mut ct as *mut _ as *mut c_void,
             &mut ow as *mut _ as *mut c_void,
         ];
-        unsafe { self.add_scaled_exp_id_f32.launch(stream, (n.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.add_scaled_exp_id_f32
+                .launch(stream, (n.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn rms_norm_strided(
@@ -2200,7 +2211,11 @@ impl HipMoeOps {
                 return unsafe { func.launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params) };
             }
             HipWType::IQ3XXS | HipWType::IQ3S => {
-                let func = if ty == HipWType::IQ3XXS { &self.qmv_id_iq3_xxs } else { &self.qmv_id_iq3_s };
+                let func = if ty == HipWType::IQ3XXS {
+                    &self.qmv_id_iq3_xxs
+                } else {
+                    &self.qmv_id_iq3_s
+                };
                 let mut params: [*mut c_void; 13] = [
                     &mut wp as *mut _ as *mut c_void,
                     &mut xp as *mut _ as *mut c_void,
@@ -2237,7 +2252,10 @@ impl HipMoeOps {
             &mut sb as *mut _ as *mut c_void,
             &mut xs as *mut _ as *mut c_void,
         ];
-        unsafe { self.qmv_id_any.launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params) }
+        unsafe {
+            self.qmv_id_any
+                .launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params)
+        }
     }
 
     pub fn qmm_grouped(
@@ -2298,13 +2316,8 @@ impl HipMoeOps {
             &mut cp as *mut _ as *mut c_void,
         ];
         unsafe {
-            self.qmm_grouped_any.launch(
-                stream,
-                (m.div_ceil(32), n_groups, cols.div_ceil(32)),
-                (16, 16, 1),
-                0,
-                &mut params,
-            )
+            self.qmm_grouped_any
+                .launch(stream, (m.div_ceil(32), n_groups, cols.div_ceil(32)), (16, 16, 1), 0, &mut params)
         }
     }
 
@@ -2372,15 +2385,7 @@ impl HipMoeOps {
             &mut ul as *mut _ as *mut c_void,
             &mut cp as *mut _ as *mut c_void,
         ];
-        unsafe {
-            func.launch(
-                stream,
-                (m.div_ceil(64), n_groups, cols.div_ceil(32)),
-                (256, 1, 1),
-                0,
-                &mut params,
-            )
-        }?;
+        unsafe { func.launch(stream, (m.div_ceil(64), n_groups, cols.div_ceil(32)), (256, 1, 1), 0, &mut params) }?;
         Ok(true)
     }
 
@@ -2495,7 +2500,10 @@ impl HipMoeOps {
             &mut nm as *mut _ as *mut c_void,
             &mut md as *mut _ as *mut c_void,
         ];
-        unsafe { self.hc_mix_f32.launch(stream, (ne.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.hc_mix_f32
+                .launch(stream, (ne.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn rope_yarn_mla(
@@ -2553,7 +2561,10 @@ impl HipMoeOps {
             &mut hi as *mut _ as *mut c_void,
             &mut ms as *mut _ as *mut c_void,
         ];
-        unsafe { self.rope_yarn_mla_f32.launch(stream, (nh + 1, batch, 1), (32, 1, 1), 0, &mut params) }
+        unsafe {
+            self.rope_yarn_mla_f32
+                .launch(stream, (nh + 1, batch, 1), (32, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn mla_attn(
@@ -2615,7 +2626,10 @@ impl HipMoeOps {
             &mut ks as *mut _ as *mut c_void,
             &mut ch as *mut _ as *mut c_void,
         ];
-        unsafe { self.mla_attn_f16.launch(stream, (nh / 8, batch, n_splits), (256, 1, 1), 0, &mut params) }?;
+        unsafe {
+            self.mla_attn_f16
+                .launch(stream, (nh / 8, batch, n_splits), (256, 1, 1), 0, &mut params)
+        }?;
         if n_splits > 1 {
             let mut sp2 = scratch.as_device_ptr();
             let mut op2 = out.as_device_ptr();
@@ -2665,7 +2679,10 @@ impl HipMoeOps {
             &mut bt as *mut _ as *mut c_void,
             &mut lb as *mut _ as *mut c_void,
         ];
-        unsafe { self.situ_f32.launch(stream, (n_ff.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.situ_f32
+                .launch(stream, (n_ff.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn situ_id(
@@ -2702,7 +2719,10 @@ impl HipMoeOps {
             &mut bt as *mut _ as *mut c_void,
             &mut lb as *mut _ as *mut c_void,
         ];
-        unsafe { self.situ_id_f32.launch(stream, (n_ff.div_ceil(256), count, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.situ_id_f32
+                .launch(stream, (n_ff.div_ceil(256), count, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn inkling_ctrl(
@@ -2732,7 +2752,10 @@ impl HipMoeOps {
             &mut go as *mut _ as *mut c_void,
             &mut nm as *mut _ as *mut c_void,
         ];
-        unsafe { self.inkling_ctrl_f32.launch(stream, (ne.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.inkling_ctrl_f32
+                .launch(stream, (ne.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn inkling_mix(
@@ -2839,7 +2862,10 @@ impl HipMoeOps {
             &mut dstr as *mut _ as *mut c_void,
             &mut ostr as *mut _ as *mut c_void,
         ];
-        unsafe { self.inkling_conv_f32.launch(stream, (n_ch.div_ceil(32), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.inkling_conv_f32
+                .launch(stream, (n_ch.div_ceil(32), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn inkling_kv_store(
@@ -2894,7 +2920,10 @@ impl HipMoeOps {
             &mut qc as *mut _ as *mut c_void,
             &mut ep as *mut _ as *mut c_void,
         ];
-        unsafe { self.inkling_kv_store_f16.launch(stream, (n_head_kv, n_tok, 1), (128, 1, 1), 0, &mut params) }
+        unsafe {
+            self.inkling_kv_store_f16
+                .launch(stream, (n_head_kv, n_tok, 1), (128, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn inkling_attn(
@@ -3021,23 +3050,42 @@ impl HipMoeOps {
         kcache: &HipBuffer,
         vcache: &HipBuffer,
         out: &HipBuffer,
-        q_off: u32, q_stride: u32,
-        r_off: u32, r_stride: u32,
-        s_off: u32, s_stride: u32,
-        g_off: u32, g_stride: u32,
-        n_head: u32, n_head_kv: u32, hd: u32, n_rel: u32, n_extent: u32,
-        n_swa: u32, is_swa: bool, cap: u32, pos: u32, kv_slot_off: u32,
-        qk_clip: f32, rel_clip: f32, log_alpha: f32, log_floor: f32,
+        q_off: u32,
+        q_stride: u32,
+        r_off: u32,
+        r_stride: u32,
+        s_off: u32,
+        s_stride: u32,
+        g_off: u32,
+        g_stride: u32,
+        n_head: u32,
+        n_head_kv: u32,
+        hd: u32,
+        n_rel: u32,
+        n_extent: u32,
+        n_swa: u32,
+        is_swa: bool,
+        cap: u32,
+        pos: u32,
+        kv_slot_off: u32,
+        qk_clip: f32,
+        rel_clip: f32,
+        log_alpha: f32,
+        log_floor: f32,
         n_tok: u32,
     ) -> Result<(), HipError> {
         if n_rel > 32 {
             return Err(HipError::InvalidArg(format!("inkling_attn_batch n_rel={n_rel} > 32")));
         }
         if hd == 0 || hd > 128 || !hd.is_multiple_of(2) {
-            return Err(HipError::InvalidArg(format!("inkling_attn_batch invalid hd={hd} (must be even 2..=128)")));
+            return Err(HipError::InvalidArg(format!(
+                "inkling_attn_batch invalid hd={hd} (must be even 2..=128)"
+            )));
         }
         if n_head_kv == 0 || n_head == 0 || !n_head.is_multiple_of(n_head_kv) {
-            return Err(HipError::InvalidArg(format!("inkling_attn_batch invalid heads {n_head}/{n_head_kv}")));
+            return Err(HipError::InvalidArg(format!(
+                "inkling_attn_batch invalid heads {n_head}/{n_head_kv}"
+            )));
         }
         let mut qp = q.as_device_ptr();
         let mut rp = r.as_device_ptr();
@@ -3049,16 +3097,28 @@ impl HipMoeOps {
         let mut kcp = kcache.as_device_ptr();
         let mut vcp = vcache.as_device_ptr();
         let mut op = out.as_device_ptr();
-        let mut qo = q_off; let mut qs = q_stride;
-        let mut ro = r_off; let mut rs = r_stride;
-        let mut so = s_off; let mut ss = s_stride;
-        let mut go = g_off; let mut gs = g_stride;
-        let mut nh = n_head; let mut nkv = n_head_kv; let mut hdm = hd;
-        let mut nr = n_rel; let mut nx = n_extent;
-        let mut nsw = n_swa; let mut isw = is_swa as u32;
-        let mut cp = cap; let mut ps = pos; let mut kso = kv_slot_off;
-        let mut qc = qk_clip; let mut rc = rel_clip;
-        let mut la = log_alpha; let mut lf = log_floor;
+        let mut qo = q_off;
+        let mut qs = q_stride;
+        let mut ro = r_off;
+        let mut rs = r_stride;
+        let mut so = s_off;
+        let mut ss = s_stride;
+        let mut go = g_off;
+        let mut gs = g_stride;
+        let mut nh = n_head;
+        let mut nkv = n_head_kv;
+        let mut hdm = hd;
+        let mut nr = n_rel;
+        let mut nx = n_extent;
+        let mut nsw = n_swa;
+        let mut isw = is_swa as u32;
+        let mut cp = cap;
+        let mut ps = pos;
+        let mut kso = kv_slot_off;
+        let mut qc = qk_clip;
+        let mut rc = rel_clip;
+        let mut la = log_alpha;
+        let mut lf = log_floor;
         let mut params: [*mut c_void; 32] = [
             &mut qp as *mut _ as *mut c_void,
             &mut rp as *mut _ as *mut c_void,
@@ -3093,6 +3153,9 @@ impl HipMoeOps {
             &mut la as *mut _ as *mut c_void,
             &mut lf as *mut _ as *mut c_void,
         ];
-        unsafe { self.inkling_attn_batch_f16.launch(stream, (n_head, n_tok, 1), (128, 1, 1), 0, &mut params) }
+        unsafe {
+            self.inkling_attn_batch_f16
+                .launch(stream, (n_head, n_tok, 1), (128, 1, 1), 0, &mut params)
+        }
     }
 }

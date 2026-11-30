@@ -135,10 +135,16 @@ type HipModuleUnloadFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type HipModuleGetFunctionFn = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int;
 type HipModuleLaunchKernelFn = unsafe extern "C" fn(
     *mut c_void,
-    c_uint, c_uint, c_uint,
-    c_uint, c_uint, c_uint,
-    c_uint, *mut c_void,
-    *mut *mut c_void, *mut *mut c_void,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    *mut c_void,
+    *mut *mut c_void,
+    *mut *mut c_void,
 ) -> c_int;
 
 type HipStreamBeginCaptureFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;

@@ -16,7 +16,12 @@ pub struct StopFilter {
 
 impl StopFilter {
     pub fn new(stops: &[String]) -> Self {
-        Self { stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(), pending: String::new(), stopped: false, matched: None }
+        Self {
+            stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
+            pending: String::new(),
+            stopped: false,
+            matched: None,
+        }
     }
 
     /// Feeds newly detokenized text. Returns the text that may be output now and whether a stop
@@ -30,7 +35,13 @@ impl StopFilter {
         }
         self.pending.push_str(piece);
         // Earliest stop occurrence anywhere in the pending text.
-        if let Some((cut, i)) = self.stops.iter().enumerate().filter_map(|(i, s)| self.pending.find(s.as_str()).map(|c| (c, i))).min() {
+        if let Some((cut, i)) = self
+            .stops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| self.pending.find(s.as_str()).map(|c| (c, i)))
+            .min()
+        {
             self.stopped = true;
             self.matched = Some(self.stops[i].clone());
             let out = self.pending[..cut].to_string();

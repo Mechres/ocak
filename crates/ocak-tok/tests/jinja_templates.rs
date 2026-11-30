@@ -6,10 +6,16 @@ use ocak_tok::{ChatMessage, TemplateFamily};
 fn conv(system: bool) -> Vec<ChatMessage> {
     let mut v = Vec::new();
     if system {
-        v.push(ChatMessage { role: "system".into(), content: "SYSMSG".into() });
+        v.push(ChatMessage {
+            role: "system".into(),
+            content: "SYSMSG".into(),
+        });
     }
     for (r, c) in [("user", "FIRSTQ"), ("assistant", "FIRSTA"), ("user", "SECONDQ")] {
-        v.push(ChatMessage { role: r.into(), content: c.into() });
+        v.push(ChatMessage {
+            role: r.into(),
+            content: c.into(),
+        });
     }
     v
 }
@@ -22,7 +28,10 @@ fn render(name: &str, bos: &str, eos: &str, add_bos: bool) -> (TemplateFamily, S
 }
 
 fn in_order(out: &str) {
-    let pos: Vec<_> = ["SYSMSG", "FIRSTQ", "FIRSTA", "SECONDQ"].iter().map(|k| out.find(k).unwrap_or_else(|| panic!("{k} missing in {out}"))).collect();
+    let pos: Vec<_> = ["SYSMSG", "FIRSTQ", "FIRSTA", "SECONDQ"]
+        .iter()
+        .map(|k| out.find(k).unwrap_or_else(|| panic!("{k} missing in {out}")))
+        .collect();
     assert!(pos.windows(2).all(|w| w[0] < w[1]), "{out}");
 }
 
@@ -56,7 +65,10 @@ fn mistral_v03() {
     let (fam, out) = render("Mistral-7B-Instruct-v0.3", "<s>", "</s>", true);
     assert_eq!(fam, TemplateFamily::Jinja);
     // Mistral v0.3 puts the system message in front of the last user turn, not first.
-    assert!(out.find("FIRSTQ") < out.find("FIRSTA") && out.find("FIRSTA") < out.find("SYSMSG") && out.find("SYSMSG") < out.find("SECONDQ"), "{out}");
+    assert!(
+        out.find("FIRSTQ") < out.find("FIRSTA") && out.find("FIRSTA") < out.find("SYSMSG") && out.find("SYSMSG") < out.find("SECONDQ"),
+        "{out}"
+    );
     assert!(out.contains("[INST]") && out.contains("[/INST]"), "{out}");
 }
 
@@ -70,7 +82,12 @@ fn glm4() {
 
 #[test]
 fn deepseek_r1_distill() {
-    let (fam, out) = render("DeepSeek-R1-Distill-Qwen-7B", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", true);
+    let (fam, out) = render(
+        "DeepSeek-R1-Distill-Qwen-7B",
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        true,
+    );
     assert_eq!(fam, TemplateFamily::Jinja);
     in_order(&out);
     assert!(out.contains("<｜User｜>") && out.ends_with("<｜Assistant｜><think>\n"), "{out}");

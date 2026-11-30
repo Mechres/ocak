@@ -2,12 +2,12 @@
 //! Prometheus `/metrics`, Admin SSE, embedded `/ui`, and RX 6700 XT WarmSleep watchdog.
 pub mod batch;
 pub mod reasoning;
-pub mod tools;
 mod routes;
 mod security;
 mod state;
 #[cfg(test)]
 mod tests;
+pub mod tools;
 
 use axum::middleware::{self};
 use axum::routing::{get, post};

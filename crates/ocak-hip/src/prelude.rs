@@ -382,10 +382,7 @@ __device__ __forceinline__ float dequant_elem_any(
 
 /// Concatenates `HIP_PRELUDE` (and optionally `HIP_DEQUANT_ELEM`) with a kernel module body.
 pub fn with_prelude(body: &str, include_dequant: bool) -> String {
-    let cap = HIP_PRELUDE.len()
-        + if include_dequant { HIP_DEQUANT_ELEM.len() } else { 0 }
-        + body.len()
-        + 4;
+    let cap = HIP_PRELUDE.len() + if include_dequant { HIP_DEQUANT_ELEM.len() } else { 0 } + body.len() + 4;
     let mut s = String::with_capacity(cap);
     s.push_str(HIP_PRELUDE);
     if include_dequant {
@@ -396,13 +393,7 @@ pub fn with_prelude(body: &str, include_dequant: bool) -> String {
 }
 
 /// Computes the Split-K factor for small-`m` tiled matmuls (`HipKernels` and `HipIqKernels`).
-pub fn compute_split_k(
-    gx: u32,
-    gy: u32,
-    kblocks: u32,
-    out_elems: usize,
-    split_buf: Option<&HipBuffer>,
-) -> u32 {
+pub fn compute_split_k(gx: u32, gy: u32, kblocks: u32, out_elems: usize, split_buf: Option<&HipBuffer>) -> u32 {
     let Some(sb) = split_buf else {
         return 1;
     };

@@ -1,4 +1,5 @@
 //! Web UI, health, status / events, model load / sleep, metrics and model list.
+use crate::*;
 use axum::extract::{Path as AxPath, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -10,7 +11,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use crate::*;
 
 pub(crate) async fn ui_page() -> Html<&'static str> {
     Html(include_str!("../ui.html"))
@@ -25,9 +25,7 @@ pub(crate) async fn ocak_status(State(st): State<Arc<AppState>>) -> Json<StatusS
     Json(st.status_snapshot().await)
 }
 
-pub(crate) async fn ocak_events(
-    State(st): State<Arc<AppState>>,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+pub(crate) async fn ocak_events(State(st): State<Arc<AppState>>) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = mpsc::channel(8);
     tokio::spawn(async move {
         let mut iv = tokio::time::interval(Duration::from_millis(500));

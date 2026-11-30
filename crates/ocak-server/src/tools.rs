@@ -23,8 +23,15 @@ pub fn extract_openai_tools(raw: &[Value]) -> Vec<ToolDef> {
             let f = t.get("function").unwrap_or(t);
             let name = f.get("name")?.as_str()?.to_string();
             let description = f.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let parameters = f.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            Some(ToolDef { name, description, parameters })
+            let parameters = f
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            Some(ToolDef {
+                name,
+                description,
+                parameters,
+            })
         })
         .collect()
 }
@@ -39,7 +46,11 @@ pub fn extract_anthropic_tools(raw: &[Value]) -> Vec<ToolDef> {
                 .or_else(|| t.get("parameters"))
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            Some(ToolDef { name, description, parameters })
+            Some(ToolDef {
+                name,
+                description,
+                parameters,
+            })
         })
         .collect()
 }
@@ -68,7 +79,11 @@ impl ToolChoice {
                 _ => Self::Auto,
             };
         }
-        let name = v.get("function").and_then(|f| f.get("name")).or_else(|| v.get("name")).and_then(|n| n.as_str());
+        let name = v
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .or_else(|| v.get("name"))
+            .and_then(|n| n.as_str());
         match (v.get("type").and_then(|t| t.as_str()), name) {
             (Some("none"), _) => Self::None,
             (Some("any") | Some("required"), _) => Self::Required,
@@ -93,7 +108,10 @@ impl ToolChoice {
     pub fn prefill(&self) -> Option<String> {
         match self {
             Self::Required => Some("<tool_call>\n".to_string()),
-            Self::Named(n) => Some(format!("<tool_call>\n{{\"name\": {}, \"arguments\": ", serde_json::to_string(n).ok()?)),
+            Self::Named(n) => Some(format!(
+                "<tool_call>\n{{\"name\": {}, \"arguments\": ",
+                serde_json::to_string(n).ok()?
+            )),
             _ => None,
         }
     }
@@ -158,7 +176,13 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef]) {
             return;
         }
     }
-    msgs.insert(0, ChatMessage { role: "system".into(), content: block });
+    msgs.insert(
+        0,
+        ChatMessage {
+            role: "system".into(),
+            content: block,
+        },
+    );
 }
 
 fn value_content_to_string(v: Option<&Value>) -> String {
@@ -180,7 +204,10 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef]) -> Vec<ChatMessage>
         let mut content = value_content_to_string(m.get("content"));
         if role == "tool" {
             let wrapped = format!("<tool_response>\n{content}\n</tool_response>");
-            out.push(ChatMessage { role: "user".into(), content: wrapped });
+            out.push(ChatMessage {
+                role: "user".into(),
+                content: wrapped,
+            });
             continue;
         }
         if role == "assistant" {
@@ -204,7 +231,10 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef]) -> Vec<ChatMessage>
                 }
             }
         }
-        out.push(ChatMessage { role: role.to_string(), content });
+        out.push(ChatMessage {
+            role: role.to_string(),
+            content,
+        });
     }
     inject_tools_system(&mut out, tools);
     out
@@ -215,11 +245,18 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
     if let Some(sys) = system {
         let s = match sys {
             Value::String(s) => s.clone(),
-            Value::Array(a) => a.iter().filter_map(|v| v.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("\n"),
+            Value::Array(a) => a
+                .iter()
+                .filter_map(|v| v.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
             _ => String::new(),
         };
         if !s.is_empty() {
-            out.push(ChatMessage { role: "system".into(), content: s });
+            out.push(ChatMessage {
+                role: "system".into(),
+                content: s,
+            });
         }
     }
     for m in messages {
@@ -271,14 +308,20 @@ pub struct ToolCallGate {
 
 impl ToolCallGate {
     pub fn new(has_tools: bool) -> Self {
-        Self { filter: has_tools.then(|| ocak_engine::stop::StopFilter::new(&["<tool_call>".to_string()])), streamed: String::new() }
+        Self {
+            filter: has_tools.then(|| ocak_engine::stop::StopFilter::new(&["<tool_call>".to_string()])),
+            streamed: String::new(),
+        }
     }
 
     /// The reply was prefilled with an open `<tool_call>`: nothing is streamed as text.
     pub fn in_call() -> Self {
         let mut f = ocak_engine::stop::StopFilter::new(&["<tool_call>".to_string()]);
         let _ = f.push("<tool_call>");
-        Self { filter: Some(f), streamed: String::new() }
+        Self {
+            filter: Some(f),
+            streamed: String::new(),
+        }
     }
 
     /// Text of `delta` that may be streamed now.
@@ -325,7 +368,11 @@ fn parse_call_json(inner: &str, id_prefix: &str) -> Option<ParsedToolCall> {
         None => json!({}),
     };
     let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
-    Some(ParsedToolCall { id, name: name.to_string(), arguments })
+    Some(ParsedToolCall {
+        id,
+        name: name.to_string(),
+        arguments,
+    })
 }
 
 pub fn parse_tool_calls(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolCall>) {
@@ -390,10 +437,19 @@ mod tests {
         assert_eq!(ToolChoice::parse(Some(&json!("none"))), ToolChoice::None);
         assert_eq!(ToolChoice::parse(Some(&json!("required"))), ToolChoice::Required);
         assert_eq!(ToolChoice::parse(Some(&json!({"type": "any"}))), ToolChoice::Required);
-        assert_eq!(ToolChoice::parse(Some(&json!({"type": "function", "function": {"name": "f"}}))), ToolChoice::Named("f".into()));
-        assert_eq!(ToolChoice::parse(Some(&json!({"type": "tool", "name": "g"}))), ToolChoice::Named("g".into()));
+        assert_eq!(
+            ToolChoice::parse(Some(&json!({"type": "function", "function": {"name": "f"}}))),
+            ToolChoice::Named("f".into())
+        );
+        assert_eq!(
+            ToolChoice::parse(Some(&json!({"type": "tool", "name": "g"}))),
+            ToolChoice::Named("g".into())
+        );
         assert_eq!(ToolChoice::parse(None), ToolChoice::Auto);
-        let tools = extract_openai_tools(&[json!({"type": "function", "function": {"name": "f"}}), json!({"type": "function", "function": {"name": "g"}})]);
+        let tools = extract_openai_tools(&[
+            json!({"type": "function", "function": {"name": "f"}}),
+            json!({"type": "function", "function": {"name": "g"}}),
+        ]);
         assert_eq!(ToolChoice::Named("g".into()).filter(tools.clone()).len(), 1);
         assert!(ToolChoice::None.filter(tools).is_empty());
     }

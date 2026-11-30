@@ -4,8 +4,8 @@ mod attention;
 mod matmul;
 mod moe;
 mod ops;
-use ash::vk;
 use crate::*;
+use ash::vk;
 
 pub struct Recorder<'a> {
     pub(crate) ctx: &'a VkContext,
@@ -26,7 +26,6 @@ pub struct Recorder<'a> {
 pub(crate) fn off_u32(v: u64) -> u32 {
     u32::try_from(v).unwrap_or_else(|_| panic!("vulkan buffer offset {v} exceeds u32::MAX (4 GiB)"))
 }
-
 
 impl<'a> Recorder<'a> {
     /// Enable / disable the integer-dot prefill matmul for this recording (default: on unless
@@ -71,15 +70,7 @@ impl<'a> Recorder<'a> {
         }
     }
 
-    pub(crate) fn dispatch_raw(
-        &mut self,
-        pipe: &PipelineBundle,
-        bufs: &[vk::Buffer],
-        pc: &[u8],
-        gx: u32,
-        gy: u32,
-        gz: u32,
-    ) {
+    pub(crate) fn dispatch_raw(&mut self, pipe: &PipelineBundle, bufs: &[vk::Buffer], pc: &[u8], gx: u32, gy: u32, gz: u32) {
         debug_assert!(bufs.len() <= 16);
         self.q8_cache = None;
         unsafe {
@@ -87,7 +78,9 @@ impl<'a> Recorder<'a> {
             for (i, &b) in bufs.iter().enumerate() {
                 infos[i] = vk::DescriptorBufferInfo::default().buffer(b).offset(0).range(vk::WHOLE_SIZE);
             }
-            self.ctx.device.cmd_bind_pipeline(self.exec.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+            self.ctx
+                .device
+                .cmd_bind_pipeline(self.exec.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
             if let Some(ref pd) = self.ctx.push_desc {
                 let mut writes = [vk::WriteDescriptorSet::default(); 16];
                 for i in 0..bufs.len() {
@@ -105,11 +98,15 @@ impl<'a> Recorder<'a> {
                 );
             } else {
                 let layouts = [pipe.ds_layout];
-                let ds = self.ctx.device.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(self.exec.desc_pool)
-                        .set_layouts(&layouts),
-                ).expect("descriptor set alloc")[0];
+                let ds = self
+                    .ctx
+                    .device
+                    .allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(self.exec.desc_pool)
+                            .set_layouts(&layouts),
+                    )
+                    .expect("descriptor set alloc")[0];
                 let mut writes = [vk::WriteDescriptorSet::default(); 16];
                 for i in 0..bufs.len() {
                     writes[i] = vk::WriteDescriptorSet::default()
@@ -119,33 +116,28 @@ impl<'a> Recorder<'a> {
                         .buffer_info(std::slice::from_ref(&infos[i]));
                 }
                 self.ctx.device.update_descriptor_sets(&writes[..bufs.len()], &[]);
-                self.ctx.device.cmd_bind_descriptor_sets(
-                    self.exec.cmd_buf,
-                    vk::PipelineBindPoint::COMPUTE,
-                    pipe.layout,
-                    0,
-                    &[ds],
-                    &[],
-                );
+                self.ctx
+                    .device
+                    .cmd_bind_descriptor_sets(self.exec.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[ds], &[]);
             }
-            self.ctx.device.cmd_push_constants(
-                self.exec.cmd_buf,
-                pipe.layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                pc,
-            );
+            self.ctx
+                .device
+                .cmd_push_constants(self.exec.cmd_buf, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
             let qpool = self.exec.qpool;
             let qi = 2 * self.exec.q_names.len() as u32;
             let timed = qpool != vk::QueryPool::null() && qi + 2 <= PROF_QUERIES;
             if timed {
                 // Profiling serializes dispatches (barrier after each) so a dispatch's
                 // timestamps bracket only its own work.
-                self.ctx.device.cmd_write_timestamp(self.exec.cmd_buf, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qpool, qi);
+                self.ctx
+                    .device
+                    .cmd_write_timestamp(self.exec.cmd_buf, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qpool, qi);
             }
             self.ctx.device.cmd_dispatch(self.exec.cmd_buf, gx, gy, gz);
             if timed {
-                self.ctx.device.cmd_write_timestamp(self.exec.cmd_buf, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qpool, qi + 1);
+                self.ctx
+                    .device
+                    .cmd_write_timestamp(self.exec.cmd_buf, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qpool, qi + 1);
                 self.exec.q_names.push(profile_key(pipe.name, gx, gy, gz));
             }
             if !self.defer_barriers || qpool != vk::QueryPool::null() {
@@ -166,14 +158,32 @@ impl<'a> Recorder<'a> {
             let pre = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
-            self.ctx.device.cmd_pipeline_barrier(self.exec.cmd_buf, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &pre, &[], &[]);
+            self.ctx.device.cmd_pipeline_barrier(
+                self.exec.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &pre,
+                &[],
+                &[],
+            );
             for (i, ch) in data.chunks(65536).enumerate() {
-                self.ctx.device.cmd_update_buffer(self.exec.cmd_buf, dst.buf, dst_off + (i * 65536) as u64, ch);
+                self.ctx
+                    .device
+                    .cmd_update_buffer(self.exec.cmd_buf, dst.buf, dst_off + (i * 65536) as u64, ch);
             }
             let post = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-            self.ctx.device.cmd_pipeline_barrier(self.exec.cmd_buf, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &post, &[], &[]);
+            self.ctx.device.cmd_pipeline_barrier(
+                self.exec.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &post,
+                &[],
+                &[],
+            );
         }
     }
 
@@ -193,20 +203,41 @@ impl<'a> Recorder<'a> {
         let mut offs = Vec::with_capacity(reads.len());
         unsafe {
             // Covers compute writes and recorded transfers (copies, `update`) before the readback.
-            let pre = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
-            ctx.device.cmd_pipeline_barrier(self.exec.cmd_buf, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &pre, &[], &[]);
+            let pre = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            ctx.device.cmd_pipeline_barrier(
+                self.exec.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &pre,
+                &[],
+                &[],
+            );
             let mut so = 0u64;
             for r in reads.iter() {
                 if !r.2.is_empty() {
                     assert!(r.1 + r.2.len() as u64 <= r.0.size, "vk read out of bounds");
                     let region = [vk::BufferCopy::default().src_offset(r.1).dst_offset(so).size(r.2.len() as u64)];
-                    ctx.device.cmd_copy_buffer(self.exec.cmd_buf, r.0.buf, self.exec.staging_buf, &region);
+                    ctx.device
+                        .cmd_copy_buffer(self.exec.cmd_buf, r.0.buf, self.exec.staging_buf, &region);
                 }
                 offs.push(so);
                 so += (r.2.len() as u64).next_multiple_of(16);
             }
-            let host = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
-            ctx.device.cmd_pipeline_barrier(self.exec.cmd_buf, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &host, &[], &[]);
+            let host = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            ctx.device.cmd_pipeline_barrier(
+                self.exec.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &host,
+                &[],
+                &[],
+            );
         }
         let staging = self.exec.staging_ptr as usize;
         self.end_submit()?;

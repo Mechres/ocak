@@ -22,14 +22,18 @@ fn main() {
     if llama_inc.join("llama.h").exists() && llama_bin.join("libllama.so").exists() {
         let status = Command::new("gcc")
             .args([
-                "-O2", "-shared", "-fPIC",
+                "-O2",
+                "-shared",
+                "-fPIC",
                 "csrc/ocak_llama_oracle.c",
                 &format!("-I{}", llama_inc.display()),
                 &format!("-I{}", ggml_inc.display()),
                 &format!("-L{}", llama_bin.display()),
                 &format!("-Wl,-rpath,{}", llama_bin.display()),
-                "-lllama", "-lggml",
-                "-o", &so_path,
+                "-lllama",
+                "-lggml",
+                "-o",
+                &so_path,
             ])
             .status();
         if let Ok(st) = status {

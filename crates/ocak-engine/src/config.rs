@@ -146,8 +146,14 @@ impl ModelConfig {
     }
 
     pub fn from_gguf(g: &GgufFile) -> Result<Self, EngineError> {
-        let arch = g.architecture().ok_or_else(|| EngineError::Unsupported("no architecture".into()))?.to_string();
-        if !matches!(arch.as_str(), "llama" | "qwen2" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop") {
+        let arch = g
+            .architecture()
+            .ok_or_else(|| EngineError::Unsupported("no architecture".into()))?
+            .to_string();
+        if !matches!(
+            arch.as_str(),
+            "llama" | "qwen2" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+        ) {
             return Err(EngineError::Unsupported(format!(
                 "architecture '{arch}' (native engine supports llama, qwen2, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
             )));
@@ -159,12 +165,18 @@ impl ModelConfig {
         let block_count = req("block_count")? as usize;
         let nextn = g.arch_u64("nextn_predict_layers").unwrap_or(0) as usize;
         let n_layer = block_count.saturating_sub(nextn);
-        let n_head = g.arch_u64("attention.head_count")
-            .or_else(|| g.ints(&format!("{arch}.attention.head_count")).and_then(|a| a.first().map(|&v| v as u64)))
+        let n_head = g
+            .arch_u64("attention.head_count")
+            .or_else(|| {
+                g.ints(&format!("{arch}.attention.head_count"))
+                    .and_then(|a| a.first().map(|&v| v as u64))
+            })
             .ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.attention.head_count")))? as usize;
         let n_embd = req("embedding_length")? as usize;
         let head_dim = g.arch_u64("attention.key_length").map(|v| v as usize).unwrap_or(n_embd / n_head);
-        let embd = g.tensor("token_embd.weight").ok_or_else(|| EngineError::Unsupported("no token_embd.weight".into()))?;
+        let embd = g
+            .tensor("token_embd.weight")
+            .ok_or_else(|| EngineError::Unsupported("no token_embd.weight".into()))?;
 
         // Per-layer head_count_kv (scalar or int array for lfm2)
         let kv_arr = g.ints(&format!("{arch}.attention.head_count_kv"));
@@ -227,7 +239,12 @@ impl ModelConfig {
                     n_kv_layers += 1;
                 } else {
                     is_hybrid = true;
-                    layer_kinds.push(LayerKind::DeltaNet { n_k_heads, n_v_heads, state_dim, k_conv });
+                    layer_kinds.push(LayerKind::DeltaNet {
+                        n_k_heads,
+                        n_v_heads,
+                        state_dim,
+                        k_conv,
+                    });
                 }
             }
         } else {
@@ -289,7 +306,8 @@ impl ModelConfig {
             arch,
         };
 
-        if cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop" && g.arch_f64("rope.scaling.factor").is_some_and(|f| (f - 1.0).abs() > 1e-6) {
+        if cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop" && g.arch_f64("rope.scaling.factor").is_some_and(|f| (f - 1.0).abs() > 1e-6)
+        {
             return Err(EngineError::Unsupported("rope scaling".into()));
         }
 
@@ -305,9 +323,10 @@ impl ModelConfig {
                     }
                 }
                 if (t.name.starts_with("blk.") || t.name == "output.weight" || t.name == "token_embd.weight")
-                    && !ocak_cpu::gemv::supported(t.ty) {
-                        return Err(EngineError::Unsupported(format!("tensor {} has type {}", t.name, t.ty.name())));
-                    }
+                    && !ocak_cpu::gemv::supported(t.ty)
+                {
+                    return Err(EngineError::Unsupported(format!("tensor {} has type {}", t.name, t.ty.name())));
+                }
             }
         }
         Ok(cfg)

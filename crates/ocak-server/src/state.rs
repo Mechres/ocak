@@ -1,13 +1,12 @@
 //! Shared server state: model catalog, residency (VRAM governor), loaded engines and bridges.
+use crate::*;
 use ocak_engine::{EngineOptions, NativeEngine};
-use ocak_federation::{
-    hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge, MergenBridge, StrataBridge,
-};
+use ocak_federation::{hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge, MergenBridge, StrataBridge};
 use ocak_gguf::catalog::{scan, CatalogEntry};
 use ocak_gguf::preset::Presets;
 use ocak_sysfs::{
-    cpu_info, discover_amd_gpu, host_memory, Admission, CpuInfo, GpuDevice, GpuTelemetry,
-    HostMemory, ModelResidencyState, VramBudgetConfig, VramGovernor,
+    cpu_info, discover_amd_gpu, host_memory, Admission, CpuInfo, GpuDevice, GpuTelemetry, HostMemory, ModelResidencyState,
+    VramBudgetConfig, VramGovernor,
 };
 use ocak_tok::template::resolve_template;
 use serde::Serialize;
@@ -16,7 +15,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use crate::*;
 
 pub(crate) struct ActiveNative {
     pub(crate) id: String,
@@ -61,7 +59,10 @@ fn resolve_for(tok: &ocak_tok::Tokenizer) -> (ocak_tok::TemplateFamily, Option<s
 }
 
 pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
-    if matches!(e.arch.as_str(), "llama" | "qwen2" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop") {
+    if matches!(
+        e.arch.as_str(),
+        "llama" | "qwen2" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+    ) {
         "native-vulkan"
     } else {
         "bridge-llama"
@@ -235,17 +236,19 @@ impl AppState {
         let model_path = entry.path.clone();
         let mmproj_owned = mmproj.to_path_buf();
         let backend = self.cfg.backend;
-        let res = tokio::task::spawn_blocking(move || {
-            ocak_engine::asr::Qwen3AsrEngine::load_with_backend(&model_path, &mmproj_owned, backend)
-        })
-        .await
-        .map_err(|e| format!("join error: {e}"))
-        .and_then(|r| r.map_err(|e| format!("ASR load failed: {e}")));
+        let res =
+            tokio::task::spawn_blocking(move || ocak_engine::asr::Qwen3AsrEngine::load_with_backend(&model_path, &mmproj_owned, backend))
+                .await
+                .map_err(|e| format!("join error: {e}"))
+                .and_then(|r| r.map_err(|e| format!("ASR load failed: {e}")));
         let eng = match res {
             Ok(e) => e,
             Err(e) => {
                 // Do not keep the estimate reserved for a model that never loaded.
-                self.governor.lock().await.set_state(&entry.id, 0, ModelResidencyState::ColdCatalog, Instant::now());
+                self.governor
+                    .lock()
+                    .await
+                    .set_state(&entry.id, 0, ModelResidencyState::ColdCatalog, Instant::now());
                 return Err(e);
             }
         };
@@ -271,16 +274,13 @@ impl AppState {
         *self.active_meta.write().unwrap() = None;
         *self.active_jinja.write().unwrap() = None;
         self.active_max_ctx.store(0, Ordering::Relaxed);
-        self.governor.blocking_lock().set_state(id, 0, ModelResidencyState::ColdCatalog, Instant::now());
+        self.governor
+            .blocking_lock()
+            .set_state(id, 0, ModelResidencyState::ColdCatalog, Instant::now());
     }
 
     /// Renders `msgs` with the loaded model's chat template.
-    pub(crate) fn render_prompt(
-        &self,
-        fam: ocak_tok::TemplateFamily,
-        msgs: &[ocak_tok::ChatMessage],
-        enable_thinking: bool,
-    ) -> String {
+    pub(crate) fn render_prompt(&self, fam: ocak_tok::TemplateFamily, msgs: &[ocak_tok::ChatMessage], enable_thinking: bool) -> String {
         let jinja = self.active_jinja.read().unwrap().clone();
         ocak_tok::template::render_resolved(fam, jinja.as_deref(), msgs, true, enable_thinking)
     }
@@ -358,7 +358,10 @@ impl AppState {
             Ok(e) => e,
             Err(e) => {
                 // Do not keep the estimate reserved for a model that never loaded.
-                self.governor.lock().await.set_state(&entry.id, 0, ModelResidencyState::ColdCatalog, Instant::now());
+                self.governor
+                    .lock()
+                    .await
+                    .set_state(&entry.id, 0, ModelResidencyState::ColdCatalog, Instant::now());
                 return Err(e);
             }
         };
@@ -369,7 +372,10 @@ impl AppState {
         let multi = eng.supports_multi_slot();
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
         self.cache_engine_status(&entry.id, &eng);
-        *self.native.lock().await = Some(ActiveNative { id: entry.id.clone(), engine: eng });
+        *self.native.lock().await = Some(ActiveNative {
+            id: entry.id.clone(),
+            engine: eng,
+        });
         *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
         self.governor
             .lock()
@@ -443,10 +449,9 @@ impl AppState {
             let now = Instant::now();
             let cached = {
                 let guard = self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner());
-                guard.as_ref().and_then(|(ts, g, hm, ci)| {
-                    (now.duration_since(*ts) < Duration::from_millis(400))
-                        .then_some((*g, *hm, *ci))
-                })
+                guard
+                    .as_ref()
+                    .and_then(|(ts, g, hm, ci)| (now.duration_since(*ts) < Duration::from_millis(400)).then_some((*g, *hm, *ci)))
             };
             match cached {
                 Some(hit) => hit,
@@ -472,7 +477,9 @@ impl AppState {
             Err(_) => {
                 let loaded = self.active_meta.read().unwrap().as_ref().map(|m| m.0.clone());
                 let cached = self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                cached.filter(|c| Some(&c.id) == loaded.as_ref()).map(|c| ActiveEngineStatus { generating: true, ..c })
+                cached
+                    .filter(|c| Some(&c.id) == loaded.as_ref())
+                    .map(|c| ActiveEngineStatus { generating: true, ..c })
             }
         };
         StatusSnapshot {

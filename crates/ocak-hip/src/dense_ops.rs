@@ -1637,7 +1637,10 @@ impl HipDenseOps {
             &mut rb as *mut _ as *mut c_void,
             &mut wt as *mut _ as *mut c_void,
         ];
-        unsafe { self.embed_token_meta.launch(stream, (n_embd.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.embed_token_meta
+                .launch(stream, (n_embd.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn embed_token(
@@ -1666,7 +1669,10 @@ impl HipDenseOps {
             &mut rb as *mut _ as *mut c_void,
             &mut wt as *mut _ as *mut c_void,
         ];
-        unsafe { self.embed_token.launch(stream, (n_embd.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.embed_token
+                .launch(stream, (n_embd.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn embed_tokens_batch(
@@ -1699,18 +1705,12 @@ impl HipDenseOps {
             &mut b as *mut _ as *mut c_void,
         ];
         unsafe {
-            self.embed_tokens_batch.launch(stream, (n_embd.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+            self.embed_tokens_batch
+                .launch(stream, (n_embd.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
         }
     }
 
-    pub fn add(
-        &self,
-        stream: &HipStream,
-        a: &HipBuffer,
-        b: &HipBuffer,
-        y: &HipBuffer,
-        n: u32,
-    ) -> Result<(), HipError> {
+    pub fn add(&self, stream: &HipStream, a: &HipBuffer, b: &HipBuffer, y: &HipBuffer, n: u32) -> Result<(), HipError> {
         let mut ap = a.as_device_ptr();
         let mut bp = b.as_device_ptr();
         let mut yp = y.as_device_ptr();
@@ -1724,14 +1724,7 @@ impl HipDenseOps {
         unsafe { self.add_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
-    pub fn add_bias(
-        &self,
-        stream: &HipStream,
-        y: &HipBuffer,
-        bias: &HipBuffer,
-        dim: u32,
-        batch: u32,
-    ) -> Result<(), HipError> {
+    pub fn add_bias(&self, stream: &HipStream, y: &HipBuffer, bias: &HipBuffer, dim: u32, batch: u32) -> Result<(), HipError> {
         let mut yp = y.as_device_ptr();
         let mut bp = bias.as_device_ptr();
         let mut d = dim;
@@ -1742,7 +1735,10 @@ impl HipDenseOps {
             &mut d as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
         ];
-        unsafe { self.add_bias_f32.launch(stream, (dim.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.add_bias_f32
+                .launch(stream, (dim.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn add_rms_norm(
@@ -1794,17 +1790,13 @@ impl HipDenseOps {
             &mut nh as *mut _ as *mut c_void,
             &mut eps as *mut _ as *mut c_void,
         ];
-        unsafe { self.rms_norm_heads_f32.launch(stream, (n_heads_total, 1, 1), (64, 1, 1), 0, &mut params) }
+        unsafe {
+            self.rms_norm_heads_f32
+                .launch(stream, (n_heads_total, 1, 1), (64, 1, 1), 0, &mut params)
+        }
     }
 
-    pub fn swiglu(
-        &self,
-        stream: &HipStream,
-        gate: &HipBuffer,
-        up: &HipBuffer,
-        out: &HipBuffer,
-        n: u32,
-    ) -> Result<(), HipError> {
+    pub fn swiglu(&self, stream: &HipStream, gate: &HipBuffer, up: &HipBuffer, out: &HipBuffer, n: u32) -> Result<(), HipError> {
         let mut gp = gate.as_device_ptr();
         let mut up_p = up.as_device_ptr();
         let mut op = out.as_device_ptr();
@@ -1954,7 +1946,9 @@ impl HipDenseOps {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
         }
         if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
-            return Err(HipError::InvalidArg(format!("attention invalid head_dim={head_dim} (must be even 2..=256)")));
+            return Err(HipError::InvalidArg(format!(
+                "attention invalid head_dim={head_dim} (must be even 2..=256)"
+            )));
         }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
@@ -2012,7 +2006,9 @@ impl HipDenseOps {
         ];
         let total = n_heads * (n_rot / 2);
         if n_rot > 256 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
-            return Err(HipError::InvalidArg(format!("rope_meta invalid n_rot={n_rot} for head_dim={head_dim}")));
+            return Err(HipError::InvalidArg(format!(
+                "rope_meta invalid n_rot={n_rot} for head_dim={head_dim}"
+            )));
         }
         if total == 0 {
             return Ok(());
@@ -2075,8 +2071,22 @@ impl HipDenseOps {
         q8: bool,
     ) -> Result<(), HipError> {
         self.attention_decode_split_or_meta(
-            stream, q, kv, kv_byte_offset, page_table, 0, Some(step_meta),
-            part_out, part_ml, out, n_heads, n_kv_heads, head_dim, sliding_window, n_splits, q8,
+            stream,
+            q,
+            kv,
+            kv_byte_offset,
+            page_table,
+            0,
+            Some(step_meta),
+            part_out,
+            part_ml,
+            out,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            sliding_window,
+            n_splits,
+            q8,
         )
     }
 
@@ -2100,17 +2110,25 @@ impl HipDenseOps {
         q8: bool,
     ) -> Result<(), HipError> {
         if n_splits == 0 || n_splits > 8 {
-            return Err(HipError::InvalidArg(format!("attention_decode_split_meta n_splits={n_splits} out of 1..=8")));
+            return Err(HipError::InvalidArg(format!(
+                "attention_decode_split_meta n_splits={n_splits} out of 1..=8"
+            )));
         }
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
-            return Err(HipError::InvalidArg(format!("attention_decode_split_meta invalid heads {n_heads}/{n_kv_heads}")));
+            return Err(HipError::InvalidArg(format!(
+                "attention_decode_split_meta invalid heads {n_heads}/{n_kv_heads}"
+            )));
         }
         let group_size = n_heads / n_kv_heads;
         if group_size > 16 {
-            return Err(HipError::InvalidArg(format!("attention_decode_split_meta group_size={group_size} > 16")));
+            return Err(HipError::InvalidArg(format!(
+                "attention_decode_split_meta group_size={group_size} > 16"
+            )));
         }
         if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
-            return Err(HipError::InvalidArg(format!("attention_decode_split_meta invalid head_dim={head_dim} (must be even 2..=256)")));
+            return Err(HipError::InvalidArg(format!(
+                "attention_decode_split_meta invalid head_dim={head_dim} (must be even 2..=256)"
+            )));
         }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
@@ -2251,7 +2269,10 @@ impl HipDenseOps {
         if n_blocks == 0 {
             return Ok(());
         }
-        unsafe { self.swiglu_q8_f32.launch(stream, (n_blocks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.swiglu_q8_f32
+                .launch(stream, (n_blocks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn rope_qk_kv_write_meta(
@@ -2276,7 +2297,9 @@ impl HipDenseOps {
             return Err(HipError::InvalidArg(format!("rope_qk_kv_write_meta invalid head_dim={head_dim}")));
         }
         if n_rot > head_dim || !n_rot.is_multiple_of(2) {
-            return Err(HipError::InvalidArg(format!("rope_qk_kv_write_meta invalid n_rot={n_rot} for head_dim={head_dim}")));
+            return Err(HipError::InvalidArg(format!(
+                "rope_qk_kv_write_meta invalid n_rot={n_rot} for head_dim={head_dim}"
+            )));
         }
         let mut qp = q.as_device_ptr();
         let mut kp = k.as_device_ptr();
@@ -2333,17 +2356,25 @@ impl HipDenseOps {
         q8: bool,
     ) -> Result<(), HipError> {
         if n_splits == 0 || n_splits > 8 {
-            return Err(HipError::InvalidArg(format!("attention_decode_split_meta n_splits={n_splits} out of 1..=8")));
+            return Err(HipError::InvalidArg(format!(
+                "attention_decode_split_meta n_splits={n_splits} out of 1..=8"
+            )));
         }
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
-            return Err(HipError::InvalidArg(format!("attention_decode_split_meta invalid heads {n_heads}/{n_kv_heads}")));
+            return Err(HipError::InvalidArg(format!(
+                "attention_decode_split_meta invalid heads {n_heads}/{n_kv_heads}"
+            )));
         }
         let group_size = n_heads / n_kv_heads;
         if group_size > 16 {
-            return Err(HipError::InvalidArg(format!("attention_decode_split_meta group_size={group_size} > 16")));
+            return Err(HipError::InvalidArg(format!(
+                "attention_decode_split_meta group_size={group_size} > 16"
+            )));
         }
         if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
-            return Err(HipError::InvalidArg(format!("attention_decode_split_meta invalid head_dim={head_dim} (must be even 2..=256)")));
+            return Err(HipError::InvalidArg(format!(
+                "attention_decode_split_meta invalid head_dim={head_dim} (must be even 2..=256)"
+            )));
         }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
@@ -2413,7 +2444,22 @@ impl HipDenseOps {
         batch: u32,
         q8: bool,
     ) -> Result<(), HipError> {
-        self.attention_prefill_or_meta(stream, q, kv, kv_byte_offset, page_table, out, n_heads, n_kv_heads, head_dim, pos0, None, sliding_window, batch, q8)
+        self.attention_prefill_or_meta(
+            stream,
+            q,
+            kv,
+            kv_byte_offset,
+            page_table,
+            out,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos0,
+            None,
+            sliding_window,
+            batch,
+            q8,
+        )
     }
 
     pub fn attention_prefill_or_meta(
@@ -2437,7 +2483,9 @@ impl HipDenseOps {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
         }
         if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
-            return Err(HipError::InvalidArg(format!("attention invalid head_dim={head_dim} (must be even 2..=256)")));
+            return Err(HipError::InvalidArg(format!(
+                "attention invalid head_dim={head_dim} (must be even 2..=256)"
+            )));
         }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
@@ -2542,7 +2590,9 @@ impl HipDenseOps {
         let mut b = batch;
         let total = n_heads * (n_rot / 2);
         if n_rot > 256 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
-            return Err(HipError::InvalidArg(format!("rope_slots invalid n_rot={n_rot} for head_dim={head_dim}")));
+            return Err(HipError::InvalidArg(format!(
+                "rope_slots invalid n_rot={n_rot} for head_dim={head_dim}"
+            )));
         }
         if total == 0 || batch == 0 {
             return Ok(());
@@ -2557,10 +2607,7 @@ impl HipDenseOps {
             &mut md as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
         ];
-        unsafe {
-            self.rope_slots_f32
-                .launch(stream, (1, batch, 1), (256, 1, 1), 0, &mut params)
-        }
+        unsafe { self.rope_slots_f32.launch(stream, (1, batch, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn kv_write_slots(
@@ -2599,10 +2646,7 @@ impl HipDenseOps {
         } else {
             (kv_dim / 2).div_ceil(256)
         };
-        unsafe {
-            self.kv_write_slots_f16
-                .launch(stream, (gx, batch, 1), (256, 1, 1), 0, &mut params)
-        }
+        unsafe { self.kv_write_slots_f16.launch(stream, (gx, batch, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn attention_slots(
@@ -2625,7 +2669,9 @@ impl HipDenseOps {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
         }
         if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
-            return Err(HipError::InvalidArg(format!("attention invalid head_dim={head_dim} (must be even 2..=256)")));
+            return Err(HipError::InvalidArg(format!(
+                "attention invalid head_dim={head_dim} (must be even 2..=256)"
+            )));
         }
         let mut qp = q.as_device_ptr();
         let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
@@ -2675,7 +2721,9 @@ impl HipDenseOps {
             return Err(HipError::InvalidArg(format!("hadamard invalid block_size={block_size}")));
         }
         if dim == 0 || !dim.is_multiple_of(block_size) {
-            return Err(HipError::InvalidArg(format!("hadamard dim={dim} not multiple of block_size={block_size}")));
+            return Err(HipError::InvalidArg(format!(
+                "hadamard dim={dim} not multiple of block_size={block_size}"
+            )));
         }
         if batch == 0 {
             return Ok(());
@@ -2725,7 +2773,9 @@ impl HipDenseOps {
             return Err(HipError::InvalidArg(format!("hadamard_q8 invalid block_size={block_size}")));
         }
         if dim == 0 || !dim.is_multiple_of(block_size) {
-            return Err(HipError::InvalidArg(format!("hadamard_q8 dim={dim} not multiple of block_size={block_size}")));
+            return Err(HipError::InvalidArg(format!(
+                "hadamard_q8 dim={dim} not multiple of block_size={block_size}"
+            )));
         }
         if batch == 0 {
             return Ok(());

@@ -1,13 +1,10 @@
 //! Safe RAII wrappers around the AMD HIP runtime (`HipContext`, `HipBuffer`, `HipPinnedBuffer`,
 //! `HipStream`, `HipEvent`, `HipModule`, `HipFunction`, `HipGraphExec`).
 use crate::ffi::{
-    DeviceInfo, HipApi, HipError, MemcpyKind, HIP_ATTR_CLOCK_RATE, HIP_ATTR_L2_CACHE_SIZE,
-    HIP_ATTR_MAX_SHARED_MEM_PER_BLOCK, HIP_ATTR_MEM_BUS_WIDTH, HIP_ATTR_MEM_CLOCK_RATE,
-    HIP_ATTR_MULTIPROCESSOR_COUNT, HIP_ATTR_WARP_SIZE, HIP_EVENT_DEFAULT,
-    HIP_EVENT_DISABLE_TIMING, HIP_HOST_MALLOC_MAPPED, HIP_HOST_MALLOC_NON_COHERENT,
-    HIP_PROP_R0600_GCN_ARCH_LEN,
-    HIP_PROP_R0600_GCN_ARCH_OFFSET, HIP_PROP_R0600_MIN_SIZE, HIP_STREAM_CAPTURE_MODE_RELAXED,
-    HIP_STREAM_NON_BLOCKING,
+    DeviceInfo, HipApi, HipError, MemcpyKind, HIP_ATTR_CLOCK_RATE, HIP_ATTR_L2_CACHE_SIZE, HIP_ATTR_MAX_SHARED_MEM_PER_BLOCK,
+    HIP_ATTR_MEM_BUS_WIDTH, HIP_ATTR_MEM_CLOCK_RATE, HIP_ATTR_MULTIPROCESSOR_COUNT, HIP_ATTR_WARP_SIZE, HIP_EVENT_DEFAULT,
+    HIP_EVENT_DISABLE_TIMING, HIP_HOST_MALLOC_MAPPED, HIP_HOST_MALLOC_NON_COHERENT, HIP_PROP_R0600_GCN_ARCH_LEN,
+    HIP_PROP_R0600_GCN_ARCH_OFFSET, HIP_PROP_R0600_MIN_SIZE, HIP_STREAM_CAPTURE_MODE_RELAXED, HIP_STREAM_NON_BLOCKING,
 };
 use crate::rtc::Hiprtc;
 use std::cell::Cell;
@@ -102,14 +99,9 @@ impl HipContext {
 
     /// Creates a HIP event. Set `timing = true` if you will call `elapsed_ms`.
     pub fn create_event(self: &Arc<Self>, timing: bool) -> Result<HipEvent, HipError> {
-        let flags = if timing {
-            HIP_EVENT_DEFAULT
-        } else {
-            HIP_EVENT_DISABLE_TIMING
-        };
+        let flags = if timing { HIP_EVENT_DEFAULT } else { HIP_EVENT_DISABLE_TIMING };
         let mut raw: *mut c_void = ptr::null_mut();
-        self.api
-            .check(unsafe { (self.api.event_create_with_flags)(&mut raw, flags) })?;
+        self.api.check(unsafe { (self.api.event_create_with_flags)(&mut raw, flags) })?;
         Ok(HipEvent {
             ctx: Arc::clone(self),
             raw,
@@ -126,11 +118,7 @@ impl HipContext {
             raw: ptr,
             is_host: false,
         });
-        Ok(HipBuffer {
-            alloc,
-            ptr,
-            size,
-        })
+        Ok(HipBuffer { alloc, ptr, size })
     }
 
     /// Allocates `size` bytes of page-locked, device-mapped host memory (GTT) exposed as a `HipBuffer`.
@@ -139,23 +127,13 @@ impl HipContext {
         let mut host_ptr: *mut c_void = ptr::null_mut();
         // Request non-coherent (GPU L2 cached) GTT mapping for read-only weight tensors;
         // fall back to plain mapped if unsupported.
-        let rc = unsafe {
-            (self.api.host_malloc)(
-                &mut host_ptr,
-                alloc_bytes,
-                HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_NON_COHERENT,
-            )
-        };
+        let rc = unsafe { (self.api.host_malloc)(&mut host_ptr, alloc_bytes, HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_NON_COHERENT) };
         if rc != 0 {
-            self.api.check(unsafe {
-                (self.api.host_malloc)(&mut host_ptr, alloc_bytes, HIP_HOST_MALLOC_MAPPED)
-            })?;
+            self.api
+                .check(unsafe { (self.api.host_malloc)(&mut host_ptr, alloc_bytes, HIP_HOST_MALLOC_MAPPED) })?;
         }
         let mut dev_ptr: *mut c_void = ptr::null_mut();
-        if let Err(e) = self
-            .api
-            .check(unsafe { (self.api.host_get_device_ptr)(&mut dev_ptr, host_ptr, 0) })
-        {
+        if let Err(e) = self.api.check(unsafe { (self.api.host_get_device_ptr)(&mut dev_ptr, host_ptr, 0) }) {
             let _ = unsafe { (self.api.host_free)(host_ptr) };
             return Err(e);
         }
@@ -164,28 +142,19 @@ impl HipContext {
             raw: host_ptr,
             is_host: true,
         });
-        Ok(HipBuffer {
-            alloc,
-            ptr: dev_ptr,
-            size,
-        })
+        Ok(HipBuffer { alloc, ptr: dev_ptr, size })
     }
 
     /// Allocates a host-mapped GTT `HipBuffer` and copies `data` directly into host RAM
     /// (multi-threaded for large tensors to parallelize first-touch page faults + memcpy).
-    pub fn host_mapped_buffer_from_slice<T: bytemuck::Pod>(
-        self: &Arc<Self>,
-        data: &[T],
-    ) -> Result<HipBuffer, HipError> {
+    pub fn host_mapped_buffer_from_slice<T: bytemuck::Pod>(self: &Arc<Self>, data: &[T]) -> Result<HipBuffer, HipError> {
         let bytes: &[u8] = bytemuck::cast_slice(data);
         let buf = self.alloc_host_mapped_buffer(bytes.len())?;
         if !bytes.is_empty() {
             let dst_addr = buf.alloc.raw as usize;
             let n = bytes.len();
             let n_threads = if n >= (4 << 20) {
-                std::thread::available_parallelism()
-                    .map(|p| p.get().min(8))
-                    .unwrap_or(4)
+                std::thread::available_parallelism().map(|p| p.get().min(8)).unwrap_or(4)
             } else {
                 1
             };
@@ -200,11 +169,7 @@ impl HipContext {
                         let off = t * chunk;
                         let len = src_chunk.len();
                         s.spawn(move || unsafe {
-                            ptr::copy_nonoverlapping(
-                                src_chunk.as_ptr(),
-                                (dst_addr + off) as *mut u8,
-                                len,
-                            );
+                            ptr::copy_nonoverlapping(src_chunk.as_ptr(), (dst_addr + off) as *mut u8, len);
                         });
                     }
                 });
@@ -214,10 +179,7 @@ impl HipContext {
     }
 
     /// Allocates a device buffer and synchronously uploads `data`.
-    pub fn buffer_from_slice<T: bytemuck::Pod>(
-        self: &Arc<Self>,
-        data: &[T],
-    ) -> Result<HipBuffer, HipError> {
+    pub fn buffer_from_slice<T: bytemuck::Pod>(self: &Arc<Self>, data: &[T]) -> Result<HipBuffer, HipError> {
         let bytes: &[u8] = bytemuck::cast_slice(data);
         let buf = self.alloc_buffer(bytes.len())?;
         if !bytes.is_empty() {
@@ -230,14 +192,10 @@ impl HipContext {
     pub fn alloc_pinned(self: &Arc<Self>, size: usize) -> Result<HipPinnedBuffer, HipError> {
         let alloc_bytes = size.max(1);
         let mut host_ptr: *mut c_void = ptr::null_mut();
-        self.api.check(unsafe {
-            (self.api.host_malloc)(&mut host_ptr, alloc_bytes, HIP_HOST_MALLOC_MAPPED)
-        })?;
+        self.api
+            .check(unsafe { (self.api.host_malloc)(&mut host_ptr, alloc_bytes, HIP_HOST_MALLOC_MAPPED) })?;
         let mut dev_ptr: *mut c_void = ptr::null_mut();
-        if let Err(e) = self
-            .api
-            .check(unsafe { (self.api.host_get_device_ptr)(&mut dev_ptr, host_ptr, 0) })
-        {
+        if let Err(e) = self.api.check(unsafe { (self.api.host_get_device_ptr)(&mut dev_ptr, host_ptr, 0) }) {
             let _ = unsafe { (self.api.host_free)(host_ptr) };
             return Err(e);
         }
@@ -255,9 +213,8 @@ impl HipContext {
             return Err(HipError::InvalidArg("empty HSACO binary".into()));
         }
         let mut module: *mut c_void = ptr::null_mut();
-        self.api.check(unsafe {
-            (self.api.module_load_data)(&mut module, hsaco.as_ptr() as *const c_void)
-        })?;
+        self.api
+            .check(unsafe { (self.api.module_load_data)(&mut module, hsaco.as_ptr() as *const c_void) })?;
         Ok(HipModule {
             ctx: Arc::clone(self),
             raw: module,
@@ -266,12 +223,7 @@ impl HipContext {
 
     /// Compiles HIP C++ source with `libhiprtc` (cached on disk by arch + options + source hash)
     /// and loads the resulting HSACO into a `HipModule`.
-    pub fn compile_module(
-        self: &Arc<Self>,
-        source: &str,
-        unit_name: &str,
-        extra_opts: &[&str],
-    ) -> Result<HipModule, HipError> {
+    pub fn compile_module(self: &Arc<Self>, source: &str, unit_name: &str, extra_opts: &[&str]) -> Result<HipModule, HipError> {
         let rtc = self.rtc()?;
         let hsaco = rtc.compile_cached(source, unit_name, &self.info.gfx_arch, extra_opts)?;
         self.load_module(&hsaco)
@@ -294,13 +246,7 @@ impl HipContext {
 
 fn query_device_info(api: &HipApi, device_id: i32) -> Result<DeviceInfo, HipError> {
     let mut name_buf = [0u8; 256];
-    api.check(unsafe {
-        (api.device_get_name)(
-            name_buf.as_mut_ptr() as *mut c_char,
-            name_buf.len() as c_int,
-            device_id,
-        )
-    })?;
+    api.check(unsafe { (api.device_get_name)(name_buf.as_mut_ptr() as *mut c_char, name_buf.len() as c_int, device_id) })?;
     name_buf[name_buf.len() - 1] = 0;
     let name = unsafe { CStr::from_ptr(name_buf.as_ptr() as *const c_char) }
         .to_string_lossy()
@@ -316,16 +262,11 @@ fn query_device_info(api: &HipApi, device_id: i32) -> Result<DeviceInfo, HipErro
     if let Some(get_props) = api.get_device_props_r0600 {
         let mut raw = vec![0u8; HIP_PROP_R0600_MIN_SIZE];
         api.check(unsafe { get_props(raw.as_mut_ptr() as *mut c_void, device_id) })?;
-        let slice = &raw[HIP_PROP_R0600_GCN_ARCH_OFFSET
-            ..HIP_PROP_R0600_GCN_ARCH_OFFSET + HIP_PROP_R0600_GCN_ARCH_LEN];
+        let slice = &raw[HIP_PROP_R0600_GCN_ARCH_OFFSET..HIP_PROP_R0600_GCN_ARCH_OFFSET + HIP_PROP_R0600_GCN_ARCH_LEN];
         let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
         gcn_arch_name = String::from_utf8_lossy(&slice[..nul]).into_owned();
     }
-    let gfx_arch = gcn_arch_name
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_string();
+    let gfx_arch = gcn_arch_name.split(':').next().unwrap_or("").to_string();
 
     let mut free_vram_bytes: usize = 0;
     let mut total_vram_bytes: usize = 0;
@@ -412,10 +353,7 @@ impl HipBuffer {
     /// Byte-offset device pointer (bounds-checked against `self.size`).
     pub fn device_ptr_at(&self, byte_offset: usize) -> Result<*mut c_void, HipError> {
         if byte_offset > self.size {
-            return Err(HipError::InvalidArg(format!(
-                "offset {byte_offset} > buffer size {}",
-                self.size
-            )));
+            return Err(HipError::InvalidArg(format!("offset {byte_offset} > buffer size {}", self.size)));
         }
         Ok(unsafe { (self.ptr as *mut u8).add(byte_offset) as *mut c_void })
     }
@@ -439,9 +377,10 @@ impl HipBuffer {
         }
         let _guard = acquire_sync_mem_guard()?;
         let dst = self.device_ptr_at(byte_offset)?;
-        self.alloc.ctx.api.check(unsafe {
-            (self.alloc.ctx.api.memcpy)(dst, src.as_ptr() as *const c_void, src.len(), MemcpyKind::H2D.raw())
-        })
+        self.alloc
+            .ctx
+            .api
+            .check(unsafe { (self.alloc.ctx.api.memcpy)(dst, src.as_ptr() as *const c_void, src.len(), MemcpyKind::H2D.raw()) })
     }
 
     pub fn download(&self, dst: &mut [u8]) -> Result<(), HipError> {
@@ -496,13 +435,7 @@ impl HipBuffer {
         }
         let dst = self.device_ptr_at(byte_offset)?;
         self.alloc.ctx.api.check(unsafe {
-            (self.alloc.ctx.api.memcpy_async)(
-                dst,
-                src.host_ptr as *const c_void,
-                bytes,
-                MemcpyKind::H2D.raw(),
-                stream.raw,
-            )
+            (self.alloc.ctx.api.memcpy_async)(dst, src.host_ptr as *const c_void, bytes, MemcpyKind::H2D.raw(), stream.raw)
         })
     }
 
@@ -529,13 +462,7 @@ impl HipBuffer {
         }
         let src = self.device_ptr_at(byte_offset)?;
         self.alloc.ctx.api.check(unsafe {
-            (self.alloc.ctx.api.memcpy_async)(
-                dst.host_ptr,
-                src as *const c_void,
-                bytes,
-                MemcpyKind::D2H.raw(),
-                stream.raw,
-            )
+            (self.alloc.ctx.api.memcpy_async)(dst.host_ptr, src as *const c_void, bytes, MemcpyKind::D2H.raw(), stream.raw)
         })
     }
 
@@ -585,15 +512,10 @@ impl HipBuffer {
         }
         let dst_p = self.device_ptr_at(dst_offset)?;
         let src_p = src.device_ptr_at(src_offset)?;
-        self.alloc.ctx.api.check(unsafe {
-            (self.alloc.ctx.api.memcpy_async)(
-                dst_p,
-                src_p as *const c_void,
-                bytes,
-                MemcpyKind::D2D.raw(),
-                stream.raw,
-            )
-        })
+        self.alloc
+            .ctx
+            .api
+            .check(unsafe { (self.alloc.ctx.api.memcpy_async)(dst_p, src_p as *const c_void, bytes, MemcpyKind::D2D.raw(), stream.raw) })
     }
 }
 
@@ -680,9 +602,7 @@ impl HipStream {
         IN_CAPTURE.with(|c| c.set(c.get() + 1));
         let _in_cap = InCaptureGuard;
 
-        self.ctx
-            .api
-            .check(unsafe { begin(self.raw, HIP_STREAM_CAPTURE_MODE_RELAXED) })?;
+        self.ctx.api.check(unsafe { begin(self.raw, HIP_STREAM_CAPTURE_MODE_RELAXED) })?;
         struct CaptureGuard<'a> {
             stream: &'a HipStream,
             end: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int,
@@ -712,12 +632,20 @@ impl HipStream {
                 }
             }
         }
-        let mut guard = CaptureGuard { stream: self, end, gdestroy, armed: true };
+        let mut guard = CaptureGuard {
+            stream: self,
+            end,
+            gdestroy,
+            armed: true,
+        };
         let body_res = f(self);
         guard.armed = false;
         let mut raw_graph: *mut c_void = ptr::null_mut();
         let end_rc = unsafe { end(self.raw, &mut raw_graph) };
-        let graph_guard = GraphGuard { graph: raw_graph, gdestroy };
+        let graph_guard = GraphGuard {
+            graph: raw_graph,
+            gdestroy,
+        };
         body_res?;
         self.ctx.api.check(end_rc)?;
         if graph_guard.graph.is_null() {
@@ -756,15 +684,11 @@ unsafe impl Send for HipEvent {}
 
 impl HipEvent {
     pub fn record(&self, stream: &HipStream) -> Result<(), HipError> {
-        self.ctx
-            .api
-            .check(unsafe { (self.ctx.api.event_record)(self.raw, stream.raw) })
+        self.ctx.api.check(unsafe { (self.ctx.api.event_record)(self.raw, stream.raw) })
     }
 
     pub fn synchronize(&self) -> Result<(), HipError> {
-        self.ctx
-            .api
-            .check(unsafe { (self.ctx.api.event_sync)(self.raw) })
+        self.ctx.api.check(unsafe { (self.ctx.api.event_sync)(self.raw) })
     }
 
     /// Elapsed milliseconds between `start` and `self` (both must be created with `timing = true`
@@ -831,9 +755,9 @@ impl HipModule {
     pub fn function(self: &Arc<Self>, name: &str) -> Result<HipFunction, HipError> {
         let cname = CString::new(name).map_err(|e| HipError::Symbol(e.to_string()))?;
         let mut func: *mut c_void = ptr::null_mut();
-        self.ctx.api.check(unsafe {
-            (self.ctx.api.module_get_function)(&mut func, self.raw, cname.as_ptr())
-        })?;
+        self.ctx
+            .api
+            .check(unsafe { (self.ctx.api.module_get_function)(&mut func, self.raw, cname.as_ptr()) })?;
         Ok(HipFunction {
             name: name.to_string(),
             _module: Arc::clone(self),
@@ -922,7 +846,13 @@ fn hip_profile_on() -> bool {
                 let total: f64 = v.iter().map(|x| x.1 .1).sum();
                 eprintln!("[hip-profile] total {:.1} ms", total * 1e3);
                 for (n, (c, t)) in v.iter().take(14) {
-                    eprintln!("[hip-profile] {:>9.1} ms {:>7} calls {:>8.1} us/call  {}", t * 1e3, c, t * 1e6 / *c as f64, n);
+                    eprintln!(
+                        "[hip-profile] {:>9.1} ms {:>7} calls {:>8.1} us/call  {}",
+                        t * 1e3,
+                        c,
+                        t * 1e6 / *c as f64,
+                        n
+                    );
                 }
             }
             unsafe { atexit(report) };

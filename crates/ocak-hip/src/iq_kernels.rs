@@ -1253,7 +1253,10 @@ impl HipIqKernels {
                 &mut n as *mut _ as *mut c_void,
                 &mut ns as *mut _ as *mut c_void,
             ];
-            unsafe { self.sum_splits_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+            unsafe {
+                self.sum_splits_f32
+                    .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+            }
         } else {
             self.launch_qmm_split(func, stream, w, xq, xsc, y, tbl, k, m, ty.row_bytes(k), batch, 1)
         }

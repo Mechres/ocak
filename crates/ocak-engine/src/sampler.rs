@@ -13,13 +13,26 @@ pub struct SamplerParams {
 
 impl Default for SamplerParams {
     fn default() -> Self {
-        Self { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, repeat_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0, repeat_last_n: 64, seed: 0 }
+        Self {
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repeat_last_n: 64,
+            seed: 0,
+        }
     }
 }
 
 impl SamplerParams {
     pub fn greedy() -> Self {
-        Self { temperature: 0.0, ..Default::default() }
+        Self {
+            temperature: 0.0,
+            ..Default::default()
+        }
     }
 }
 
@@ -34,15 +47,27 @@ pub struct Sampler {
 impl Sampler {
     pub fn new(p: SamplerParams) -> Self {
         // seed 0 = random, unless OCAK_SEED fixes it (reproducible sampled runs for testing).
-        let env_seed = std::env::var("OCAK_SEED").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&v| v != 0);
+        let env_seed = std::env::var("OCAK_SEED")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v != 0);
         let seed = if let (0, Some(es)) = (p.seed, env_seed) {
             es
         } else if p.seed == 0 {
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1)
         } else {
             p.seed
         };
-        Self { p, state: seed, recent: Vec::new(), cand_buf: Vec::new(), w_buf: Vec::new() }
+        Self {
+            p,
+            state: seed,
+            recent: Vec::new(),
+            cand_buf: Vec::new(),
+            w_buf: Vec::new(),
+        }
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -95,13 +120,21 @@ impl Sampler {
             for (t, c) in counts {
                 let Some(l) = logits.get_mut(t as usize) else { continue };
                 if l.is_finite() {
-                    if *l > 0.0 { *l /= p.repeat_penalty } else { *l *= p.repeat_penalty }
+                    if *l > 0.0 {
+                        *l /= p.repeat_penalty
+                    } else {
+                        *l *= p.repeat_penalty
+                    }
                     *l -= c as f32 * p.frequency_penalty + p.presence_penalty;
                 }
             }
         }
         if p.temperature <= 0.0 {
-            return logits.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32;
+            return logits
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b })
+                .0 as u32;
         }
         let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1);
         if p.top_k > 0 && p.top_k <= 1024 {
@@ -116,7 +149,13 @@ impl Sampler {
         }
         let mut cand = std::mem::take(&mut self.cand_buf);
         cand.clear();
-        cand.extend(logits.iter().enumerate().filter(|(_, v)| v.is_finite()).map(|(i, &v)| (i as u32, v)));
+        cand.extend(
+            logits
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.is_finite())
+                .map(|(i, &v)| (i as u32, v)),
+        );
         if cand.is_empty() {
             self.cand_buf = cand;
             return 0;
@@ -183,7 +222,11 @@ impl Sampler {
             cand.truncate(keep.max(1));
             // top_p / min_p are already applied: renormalizing over the prefix and cutting again
             // would shrink the nucleus.
-            let q = SamplerParams { top_p: 1.0, min_p: 0.0, ..p.clone() };
+            let q = SamplerParams {
+                top_p: 1.0,
+                min_p: 0.0,
+                ..p.clone()
+            };
             let picked = self.sample_sorted(&cand, &q);
             self.cand_buf = cand;
             return picked;
@@ -214,7 +257,9 @@ impl Sampler {
             for &v in &probs[..keep] {
                 cum += v;
                 n += 1;
-                if cum >= p.top_p { break; }
+                if cum >= p.top_p {
+                    break;
+                }
             }
             keep = n.max(1);
         }
@@ -234,7 +279,11 @@ impl Sampler {
 fn top_k_scan(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
     let mut top: Vec<(u32, f32)> = Vec::with_capacity(k);
     let (mut min_i, mut min_v) = (0usize, f32::INFINITY);
-    let refresh = |top: &[(u32, f32)]| top.iter().enumerate().fold((0usize, f32::INFINITY), |b, (i, c)| if c.1 < b.1 { (i, c.1) } else { b });
+    let refresh = |top: &[(u32, f32)]| {
+        top.iter()
+            .enumerate()
+            .fold((0usize, f32::INFINITY), |b, (i, c)| if c.1 < b.1 { (i, c.1) } else { b })
+    };
     for (i, &v) in logits.iter().enumerate() {
         if !v.is_finite() {
             continue;
@@ -264,7 +313,13 @@ mod tests {
         let w: Vec<f64> = logits.iter().map(|&l| ((l - 2.0) / t).exp() as f64).collect();
         let z: f64 = w.iter().sum();
         for top_p in [1.0f32, 0.8] {
-            let mut sm = Sampler::new(SamplerParams { temperature: t, top_k: 0, top_p, seed: 42, ..Default::default() });
+            let mut sm = Sampler::new(SamplerParams {
+                temperature: t,
+                top_k: 0,
+                top_p,
+                seed: 42,
+                ..Default::default()
+            });
             let mut cnt = [0usize; 6];
             let n = 200_000;
             for _ in 0..n {
@@ -277,7 +332,10 @@ mod tests {
                 let mut cum = 0.0;
                 for (i, wi) in w.iter().enumerate() {
                     cum += wi / z;
-                    if cum >= top_p as f64 { keep = i + 1; break; }
+                    if cum >= top_p as f64 {
+                        keep = i + 1;
+                        break;
+                    }
                 }
             }
             let zk: f64 = w[..keep].iter().sum();
@@ -296,10 +354,18 @@ mod tests {
     }
     #[test]
     fn top_k_one_is_greedy_and_seed_reproducible() {
-        let p = SamplerParams { top_k: 1, temperature: 1.0, seed: 7, ..Default::default() };
+        let p = SamplerParams {
+            top_k: 1,
+            temperature: 1.0,
+            seed: 7,
+            ..Default::default()
+        };
         let mut s = Sampler::new(p);
         assert_eq!(s.sample(&mut [0.1, 3.0, 2.9]), 1);
-        let p = SamplerParams { seed: 99, ..Default::default() };
+        let p = SamplerParams {
+            seed: 99,
+            ..Default::default()
+        };
         let (mut a, mut b) = (Sampler::new(p.clone()), Sampler::new(p));
         let l: Vec<f32> = (0..50).map(|i| (i as f32 * 0.37).sin()).collect();
         for _ in 0..20 {
@@ -308,7 +374,10 @@ mod tests {
     }
     #[test]
     fn repeat_penalty_demotes_seen_token() {
-        let mut s = Sampler::new(SamplerParams { repeat_penalty: 10.0, ..SamplerParams::greedy() });
+        let mut s = Sampler::new(SamplerParams {
+            repeat_penalty: 10.0,
+            ..SamplerParams::greedy()
+        });
         s.accept(1);
         assert_eq!(s.sample(&mut [1.0, 2.0, 1.5]), 2);
     }
@@ -338,11 +407,24 @@ mod speed {
     fn sampler_speed() {
         let n = 248_320usize;
         let mut s = 12345u64;
-        let base: Vec<f32> = (0..n).map(|_| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1); ((s >> 40) as f32 / 16777216.0) * 20.0 - 10.0 }).collect();
+        let base: Vec<f32> = (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((s >> 40) as f32 / 16777216.0) * 20.0 - 10.0
+            })
+            .collect();
         for (k, p) in [(40usize, 0.95f32), (0, 0.95), (0, 1.0)] {
-            let mut sm = Sampler::new(SamplerParams { temperature: 0.7, top_k: k, top_p: p, ..Default::default() });
+            let mut sm = Sampler::new(SamplerParams {
+                temperature: 0.7,
+                top_k: k,
+                top_p: p,
+                ..Default::default()
+            });
             let t = std::time::Instant::now();
-            for _ in 0..20 { let mut l = base.clone(); std::hint::black_box(sm.sample(&mut l)); }
+            for _ in 0..20 {
+                let mut l = base.clone();
+                std::hint::black_box(sm.sample(&mut l));
+            }
             eprintln!("top_k={k} top_p={p}: {:.3} ms", t.elapsed().as_secs_f64() * 1e3 / 20.0);
         }
     }

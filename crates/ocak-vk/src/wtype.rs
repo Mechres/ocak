@@ -1,6 +1,6 @@
 //! GPU weight formats.
-use ocak_gguf::GgmlType;
 use crate::*;
+use ocak_gguf::GgmlType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WType {

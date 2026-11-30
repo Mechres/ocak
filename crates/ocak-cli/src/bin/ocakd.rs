@@ -1,7 +1,7 @@
 use clap::Parser;
-use std::future::IntoFuture;
 use ocak_engine::BackendKind;
 use ocak_server::{build_router, AppState, ServerConfig};
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -72,7 +72,11 @@ async fn main() -> anyhow::Result<()> {
     }
     let state = AppState::new(cfg);
     state.spawn_watchdog();
-    tracing::info!(models = state.catalog.len(), sleep_idle_seconds = args.sleep_idle_seconds, "ocakd catalog ready");
+    tracing::info!(
+        models = state.catalog.len(),
+        sleep_idle_seconds = args.sleep_idle_seconds,
+        "ocakd catalog ready"
+    );
 
     if let Some(cp) = args.compat_port {
         let addr = resolve_addr(&args.host, cp)?;
@@ -95,9 +99,11 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(%addr, ui = %format!("http://{addr}/ui"), "ocakd listening");
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let mut server = tokio::spawn(
-        axum::serve(listener, build_router(state.clone())).with_graceful_shutdown(async {
-            let _ = stop_rx.await;
-        }).into_future(),
+        axum::serve(listener, build_router(state.clone()))
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .into_future(),
     );
     let res = tokio::select! {
         r = &mut server => r,
@@ -122,7 +128,12 @@ fn resolve_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
     let h = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<SocketAddr> = (h, port).to_socket_addrs()?.collect();
     // Prefer IPv4 (`localhost` -> 127.0.0.1, which every client tries).
-    addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).copied().ok_or_else(|| anyhow::anyhow!("--host {host}: no address"))
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or(addrs.first())
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("--host {host}: no address"))
 }
 
 /// Resolves on SIGINT (Ctrl-C) or SIGTERM.

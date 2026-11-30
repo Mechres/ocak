@@ -1,8 +1,8 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn main() {
     println!("cargo:rerun-if-changed=shaders");
@@ -79,9 +79,7 @@ fn main() {
     ];
     let has_glslc = Command::new("glslc").arg("--version").output().is_ok();
     let has_usr_glslc = !has_glslc && Command::new("/usr/bin/glslc").arg("--version").output().is_ok();
-    let has_glslang = !has_glslc
-        && !has_usr_glslc
-        && Command::new("glslangValidator").arg("--version").output().is_ok();
+    let has_glslang = !has_glslc && !has_usr_glslc && Command::new("glslangValidator").arg("--version").output().is_ok();
     if !has_glslc && !has_usr_glslc && !has_glslang {
         panic!("neither `glslc` (shaderc) nor `glslangValidator` (glslang-tools) found in PATH");
     }
@@ -100,8 +98,16 @@ fn main() {
         ("attention_split_gqa8", "shaders/attention_split_gqa.comp", &["-DGMAX=8u"]),
         ("attention_prefill_128", "shaders/attention_prefill.comp", &["-DHDMAX=128"]),
         ("attention_prefill_256", "shaders/attention_prefill.comp", &["-DHDMAX=256"]),
-        ("attention_prefill_128_f2", "shaders/attention_prefill.comp", &["-DHDMAX=128", "-DFDOT2"]),
-        ("attention_prefill_256_f2", "shaders/attention_prefill.comp", &["-DHDMAX=256", "-DFDOT2"]),
+        (
+            "attention_prefill_128_f2",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=128", "-DFDOT2"],
+        ),
+        (
+            "attention_prefill_256_f2",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DFDOT2"],
+        ),
         ("quant_q8", "shaders/quant_q8.comp", &[]),
         ("mla_attn_prefill_f2", "shaders/mla_attn_prefill_f2.comp", &["-DFDOT2"]),
         ("inkling_attn_prefill_f2", "shaders/inkling_attn_prefill.comp", &["-DFDOT2"]),
@@ -181,11 +187,27 @@ fn main() {
     }
     // One tiled-prefill matmul source, specialised per weight format.
     let tiled = [
-        ("q4_k", "Q4_K"), ("q5_k", "Q5_K"), ("q6_k", "Q6_K"), ("q2_k", "Q2_K"), ("q3_k", "Q3_K"),
-        ("q8_0", "Q8_0"), ("q4_0", "Q4_0"), ("f16", "F16"), ("f32", "F32"),
-        ("iq3_s", "IQ3_S"), ("iq3_xxs", "IQ3_XXS"), ("iq2_xs", "IQ2_XS"), ("iq2_s", "IQ2_S"),
-        ("iq2_xxs", "IQ2_XXS"), ("iq1_s", "IQ1_S"), ("iq1_m", "IQ1_M"), ("iq4_xs", "IQ4_XS"), ("iq4_nl", "IQ4_NL"),
-        ("bf16", "BF16"), ("nvfp4", "NVFP4"), ("ptq1_0", "PTQ1_0"),
+        ("q4_k", "Q4_K"),
+        ("q5_k", "Q5_K"),
+        ("q6_k", "Q6_K"),
+        ("q2_k", "Q2_K"),
+        ("q3_k", "Q3_K"),
+        ("q8_0", "Q8_0"),
+        ("q4_0", "Q4_0"),
+        ("f16", "F16"),
+        ("f32", "F32"),
+        ("iq3_s", "IQ3_S"),
+        ("iq3_xxs", "IQ3_XXS"),
+        ("iq2_xs", "IQ2_XS"),
+        ("iq2_s", "IQ2_S"),
+        ("iq2_xxs", "IQ2_XXS"),
+        ("iq1_s", "IQ1_S"),
+        ("iq1_m", "IQ1_M"),
+        ("iq4_xs", "IQ4_XS"),
+        ("iq4_nl", "IQ4_NL"),
+        ("bf16", "BF16"),
+        ("nvfp4", "NVFP4"),
+        ("ptq1_0", "PTQ1_0"),
     ];
     let src = "shaders/qmm_tiled.comp";
     println!("cargo:rerun-if-changed={src}");
@@ -201,7 +223,11 @@ fn main() {
             _ => src,
         };
         let gdef = if kind == 1 { "-DGROUPED" } else { "-DUNGROUPED" };
-        jobs.push((format!("{prefix}_{name}"), src.to_string(), vec![format!("-D{def}"), gdef.to_string()]));
+        jobs.push((
+            format!("{prefix}_{name}"),
+            src.to_string(),
+            vec![format!("-D{def}"), gdef.to_string()],
+        ));
     }
 
     let compiler = if has_glslc {
@@ -232,17 +258,36 @@ enum Compiler {
 fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
     let status = match c {
         Compiler::Glslc(bin) => {
-            let st = Command::new(bin).args(["--target-env=vulkan1.3", "-O"]).args(defs).args([src, "-o"]).arg(dst).status().expect("failed to invoke glslc");
+            let st = Command::new(bin)
+                .args(["--target-env=vulkan1.3", "-O"])
+                .args(defs)
+                .args([src, "-o"])
+                .arg(dst)
+                .status()
+                .expect("failed to invoke glslc");
             if st.success() {
                 st
             } else {
                 // Older spirv-opt builds reject newer capabilities (e.g. the VALVE mixed-float dot
                 // in the *_f2 attention variants): fall back to an unoptimized module.
                 println!("cargo:warning=glslc -O failed on {name}; retrying without optimization");
-                Command::new(bin).args(["--target-env=vulkan1.3"]).args(defs).args([src, "-o"]).arg(dst).status().expect("failed to invoke glslc")
+                Command::new(bin)
+                    .args(["--target-env=vulkan1.3"])
+                    .args(defs)
+                    .args([src, "-o"])
+                    .arg(dst)
+                    .status()
+                    .expect("failed to invoke glslc")
             }
         }
-        Compiler::Glslang => Command::new("glslangValidator").args(["-V", "--target-env", "vulkan1.3"]).args(defs).arg("-o").arg(dst).arg(src).status().expect("failed to invoke glslangValidator"),
+        Compiler::Glslang => Command::new("glslangValidator")
+            .args(["-V", "--target-env", "vulkan1.3"])
+            .args(defs)
+            .arg("-o")
+            .arg(dst)
+            .arg(src)
+            .status()
+            .expect("failed to invoke glslangValidator"),
     };
     assert!(status.success(), "shader compilation failed on {src} ({name})");
     let _ = fs::metadata(dst).expect("spv missing");

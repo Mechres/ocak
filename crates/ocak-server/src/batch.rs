@@ -145,7 +145,8 @@ impl BatchCoordinator {
                     }
                 });
                 if let Ok(gr) = &res {
-                    st.tokens_generated_total.fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
+                    st.tokens_generated_total
+                        .fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
                     st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
                 }
                 let lost = res.as_ref().err().is_some_and(|e| e.is_device_lost());
@@ -181,20 +182,25 @@ impl BatchCoordinator {
                 while live.len() < MAX_BATCH_SLOTS {
                     let next_opt = {
                         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        q.iter()
-                            .position(|j| j.model_id == target_model)
-                            .and_then(|pos| q.remove(pos))
+                        q.iter().position(|j| j.model_id == target_model).and_then(|pos| q.remove(pos))
                     };
                     let Some(job) = next_opt else { break };
-                    let BatchJob { model_id, greq, token_tx, done_tx } = job;
+                    let BatchJob {
+                        model_id,
+                        greq,
+                        token_tx,
+                        done_tx,
+                    } = job;
                     match active.engine.open_slot(greq.clone()) {
                         Ok(slot) => live.push(LiveJob { slot, token_tx, done_tx }),
                         Err(ocak_engine::EngineError::SlotsBusy) => {
                             // No device memory for another hybrid sequence: wait for a slot to finish.
-                            self.queue
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push_front(BatchJob { model_id, greq, token_tx, done_tx });
+                            self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_front(BatchJob {
+                                model_id,
+                                greq,
+                                token_tx,
+                                done_tx,
+                            });
                             break;
                         }
                         Err(e) => {
@@ -232,15 +238,12 @@ impl BatchCoordinator {
 
                 match step_res {
                     Ok(done_flags) => {
-                        for ((slot, (token_tx, done_tx)), is_done) in
-                            slots_tmp.into_iter().zip(metas).zip(done_flags)
-                        {
+                        for ((slot, (token_tx, done_tx)), is_done) in slots_tmp.into_iter().zip(metas).zip(done_flags) {
                             if is_done {
                                 let gr = active.engine.close_slot(slot);
                                 st.tokens_generated_total
                                     .fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
-                                st.kv_radix_hits_total
-                                    .fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
+                                st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
                                 let _ = done_tx.send(Ok(gr));
                             } else {
                                 live.push(LiveJob { slot, token_tx, done_tx });

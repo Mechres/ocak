@@ -48,10 +48,14 @@ fn gpt2_byte_to_char() -> [char; 256] {
     let mut map = ['\0'; 256];
     let mut next = 256u32;
     for b in 0..256u32 {
-        let printable = (b >= b'!' as u32 && b <= b'~' as u32)
-            || (0xA1..=0xAC).contains(&b)
-            || (0xAE..=0xFF).contains(&b);
-        let cp = if printable { b } else { let v = next; next += 1; v };
+        let printable = (b >= b'!' as u32 && b <= b'~' as u32) || (0xA1..=0xAC).contains(&b) || (0xAE..=0xFF).contains(&b);
+        let cp = if printable {
+            b
+        } else {
+            let v = next;
+            next += 1;
+            v
+        };
         map[b as usize] = char::from_u32(cp).unwrap();
     }
     map
@@ -156,7 +160,10 @@ impl Tokenizer {
         if let Some(ms) = g.strings("tokenizer.ggml.merges") {
             for (rank, m) in ms.iter().enumerate() {
                 if let Some((a, b)) = m.split_once(' ') {
-                    merges.entry(a.to_string()).or_insert_with(FxHashMap::default).insert(b.to_string(), rank);
+                    merges
+                        .entry(a.to_string())
+                        .or_insert_with(FxHashMap::default)
+                        .insert(b.to_string(), rank);
                 }
             }
         }
@@ -178,12 +185,8 @@ impl Tokenizer {
             }
         }
 
-        let add_bos = g
-            .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or(kind == VocabKind::Spm);
-        let add_space_prefix = g
-            .get_bool("tokenizer.ggml.add_space_prefix")
-            .unwrap_or(kind == VocabKind::Spm);
+        let add_bos = g.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(kind == VocabKind::Spm);
+        let add_space_prefix = g.get_bool("tokenizer.ggml.add_space_prefix").unwrap_or(kind == VocabKind::Spm);
         let pre = g.get_str("tokenizer.ggml.pre").unwrap_or("");
         let llama3_pre = pre.contains("llama3")
             || pre.contains("llama-bpe")
@@ -296,7 +299,10 @@ impl Tokenizer {
                 // Skip to the next byte that can start a special token.
                 let ch_len = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
                 pos += ch_len;
-                pos += text.as_bytes()[pos..].iter().position(|&b| self.special_first[b as usize]).unwrap_or(text.len() - pos);
+                pos += text.as_bytes()[pos..]
+                    .iter()
+                    .position(|&b| self.special_first[b as usize])
+                    .unwrap_or(text.len() - pos);
             }
         }
         if seg_start < text.len() {
@@ -345,9 +351,7 @@ impl Tokenizer {
         }
         impl Ord for SpmCand {
             fn cmp(&self, other: &Self) -> Ordering {
-                self.score
-                    .total_cmp(&other.score)
-                    .then_with(|| other.left.cmp(&self.left))
+                self.score.total_cmp(&other.score).then_with(|| other.left.cmp(&self.left))
             }
         }
         struct Node {
@@ -397,12 +401,7 @@ impl Tokenizer {
             }
             while let Some(c) = heap.pop() {
                 let (l, r) = (c.left, c.right);
-                if !nodes[l].alive
-                    || !nodes[r].alive
-                    || nodes[l].next != r
-                    || nodes[l].gen != c.gen_l
-                    || nodes[r].gen != c.gen_r
-                {
+                if !nodes[l].alive || !nodes[r].alive || nodes[l].next != r || nodes[l].gen != c.gen_l || nodes[r].gen != c.gen_r {
                     continue;
                 }
                 nodes[l].end = nodes[r].end;
@@ -471,30 +470,22 @@ impl Tokenizer {
             if !self.merges.is_empty() && nodes.len() >= 2 {
                 // O(n log n) min-heap BPE merge with exact leftmost tie-breaking
                 heap.clear();
-                let try_push = |l: usize,
-                                r: usize,
-                                mapped: &str,
-                                nodes: &[Node],
-                                heap: &mut BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>>| {
-                    if l == NONE || r == NONE || !nodes[l].alive || !nodes[r].alive {
-                        return;
-                    }
-                    let ls = &mapped[nodes[l].start..nodes[l].end];
-                    let rs = &mapped[nodes[r].start..nodes[r].end];
-                    if let Some(&rank) = self.merges.get(ls).and_then(|m| m.get(rs)) {
-                        heap.push(Reverse((rank, l, r, nodes[l].gen, nodes[r].gen)));
-                    }
-                };
+                let try_push =
+                    |l: usize, r: usize, mapped: &str, nodes: &[Node], heap: &mut BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>>| {
+                        if l == NONE || r == NONE || !nodes[l].alive || !nodes[r].alive {
+                            return;
+                        }
+                        let ls = &mapped[nodes[l].start..nodes[l].end];
+                        let rs = &mapped[nodes[r].start..nodes[r].end];
+                        if let Some(&rank) = self.merges.get(ls).and_then(|m| m.get(rs)) {
+                            heap.push(Reverse((rank, l, r, nodes[l].gen, nodes[r].gen)));
+                        }
+                    };
                 for i in 0..nodes.len() - 1 {
                     try_push(i, i + 1, &mapped, &nodes, &mut heap);
                 }
                 while let Some(Reverse((_, l, r, gl, gr))) = heap.pop() {
-                    if !nodes[l].alive
-                        || !nodes[r].alive
-                        || nodes[l].next != r
-                        || nodes[l].gen != gl
-                        || nodes[r].gen != gr
-                    {
+                    if !nodes[l].alive || !nodes[r].alive || nodes[l].next != r || nodes[l].gen != gl || nodes[r].gen != gr {
                         continue;
                     }
                     nodes[l].end = nodes[r].end;
@@ -648,7 +639,11 @@ fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool) -> Vec<(u
         // 1. Contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
         if chars[i].1 == '\'' && i + 1 < n {
             let c1 = chars[i + 1].1.to_ascii_lowercase();
-            let c2 = if i + 2 < n { Some(chars[i + 2].1.to_ascii_lowercase()) } else { None };
+            let c2 = if i + 2 < n {
+                Some(chars[i + 2].1.to_ascii_lowercase())
+            } else {
+                None
+            };
             if matches!(c1, 's' | 't' | 'm' | 'd') {
                 out.push((byte_end(start), byte_end(i + 2)));
                 i += 2;
@@ -663,13 +658,17 @@ fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool) -> Vec<(u
         // 2. [^\r\n\p{L}\p{N}]?\p{L}+
         if is_l(i) {
             i += 1;
-            while is_l(i) { i += 1; }
+            while is_l(i) {
+                i += 1;
+            }
             out.push((byte_end(start), byte_end(i)));
             continue;
         }
         if !is_nl(i) && !is_n(i) && i + 1 < n && is_l(i + 1) {
             i += 2;
-            while is_l(i) { i += 1; }
+            while is_l(i) {
+                i += 1;
+            }
             out.push((byte_end(start), byte_end(i)));
             continue;
         }
@@ -677,18 +676,24 @@ fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool) -> Vec<(u
         if is_n(i) {
             let lim = if llama3 { 3 } else { 1 };
             let mut k = 1;
-            while k < lim && is_n(i + k) { k += 1; }
+            while k < lim && is_n(i + k) {
+                k += 1;
+            }
             i += k;
             out.push((byte_end(start), byte_end(i)));
             continue;
         }
         // 4. ' '?[^\s\p{L}\p{N}]+[\r\n]*
-        if (chars[i].1 == ' ' && i + 1 < n && !is_ws(i + 1) && !is_l(i + 1) && !is_n(i + 1))
-            || (!is_ws(i) && !is_l(i) && !is_n(i))
-        {
-            if chars[i].1 == ' ' { i += 1; }
-            while i < n && !is_ws(i) && !is_l(i) && !is_n(i) { i += 1; }
-            while is_nl(i) { i += 1; }
+        if (chars[i].1 == ' ' && i + 1 < n && !is_ws(i + 1) && !is_l(i + 1) && !is_n(i + 1)) || (!is_ws(i) && !is_l(i) && !is_n(i)) {
+            if chars[i].1 == ' ' {
+                i += 1;
+            }
+            while i < n && !is_ws(i) && !is_l(i) && !is_n(i) {
+                i += 1;
+            }
+            while is_nl(i) {
+                i += 1;
+            }
             out.push((byte_end(start), byte_end(i)));
             continue;
         }
@@ -697,7 +702,9 @@ fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool) -> Vec<(u
             let mut j = i;
             let mut last_nl = None;
             while j < n && is_ws(j) {
-                if is_nl(j) { last_nl = Some(j); }
+                if is_nl(j) {
+                    last_nl = Some(j);
+                }
                 j += 1;
             }
             if let Some(nl) = last_nl {

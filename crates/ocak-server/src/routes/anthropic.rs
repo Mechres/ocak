@@ -1,4 +1,5 @@
 //! Anthropic-compatible messages and token counting.
+use crate::*;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -15,7 +16,6 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
-use crate::*;
 
 /// Anthropic Messages API (`/v1/messages`) with streaming SSE + tool_use for Claude Code compatibility.
 #[derive(Debug, Deserialize)]
@@ -49,16 +49,32 @@ pub(crate) fn anthropic_to_chat(req: &AnthropicReq) -> Vec<ChatMessage> {
 pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req): Json<AnthropicReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let Some(entry) = st.find_model(&req.model).cloned() else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "type": "error", "error": { "type": "not_found_error", "message": "model not found" } }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "type": "error", "error": { "type": "not_found_error", "message": "model not found" } })),
+        )
+            .into_response();
     };
     let (fam, _multi_slot) = match st.ensure_native(&entry).await {
         Ok(m) => m,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "type": "error", "error": { "type": "api_error", "message": e } }))).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "type": "error", "error": { "type": "api_error", "message": e } })),
+            )
+                .into_response()
+        }
     };
     if super::openai::has_image_parts(&req.messages) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": super::openai::IMAGE_UNSUPPORTED } }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": super::openai::IMAGE_UNSUPPORTED } })),
+        )
+            .into_response();
     }
-    let has_tools = !tools::ToolChoice::parse(req.tool_choice.as_ref()).filter(tools::extract_anthropic_tools(&req.tools)).is_empty();
+    let has_tools = !tools::ToolChoice::parse(req.tool_choice.as_ref())
+        .filter(tools::extract_anthropic_tools(&req.tools))
+        .is_empty();
     // `thinking: {"type": "enabled", "budget_tokens": N}` caps the reasoning block.
     let think_budget = req
         .thinking
@@ -92,7 +108,11 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     if let Some(n) = input_tokens {
         if max_ctx > 0 && n >= max_ctx {
             let msg = format!("prompt is too long: {n} tokens > {} maximum", max_ctx - 1);
-            return (StatusCode::BAD_REQUEST, Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } }))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } })),
+            )
+                .into_response();
         }
     }
     let input_tokens = input_tokens.unwrap_or(0);
@@ -131,11 +151,19 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 "type": "message_start",
                 "message": { "id": msg_id, "type": "message", "role": "assistant", "content": [], "model": model_id, "stop_reason": null, "usage": { "input_tokens": input_tokens, "output_tokens": 0 } }
             });
-            if tx.send(Ok(Event::default().event("message_start").data(start.to_string()))).await.is_err() {
+            if tx
+                .send(Ok(Event::default().event("message_start").data(start.to_string())))
+                .await
+                .is_err()
+            {
                 return;
             }
             let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
-            let mut gate = if call_prefix.is_empty() { tools::ToolCallGate::new(has_tools) } else { tools::ToolCallGate::in_call() };
+            let mut gate = if call_prefix.is_empty() {
+                tools::ToolCallGate::new(has_tools)
+            } else {
+                tools::ToolCallGate::in_call()
+            };
             let mut cur_block_idx = 0usize;
             let mut cur_block_kind: Option<&'static str> = None;
             loop {
@@ -155,29 +183,58 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 if !r_delta.is_empty() {
                     if cur_block_kind != Some("thinking") {
                         if cur_block_kind.is_some() {
-                            if tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await.is_err() { return; }
+                            if tx
+                                .send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx))))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                             cur_block_idx += 1;
                         }
                         let blk = sse_block_start(cur_block_idx, "thinking");
-                        if tx.send(Ok(Event::default().event("content_block_start").data(blk))).await.is_err() { return; }
+                        if tx.send(Ok(Event::default().event("content_block_start").data(blk))).await.is_err() {
+                            return;
+                        }
                         cur_block_kind = Some("thinking");
                     }
                     let d = sse_block_delta(cur_block_idx, true, &r_delta);
-                    if tx.send(Ok(Event::default().event("content_block_delta").data(d))).await.is_err() { return; }
+                    if tx.send(Ok(Event::default().event("content_block_delta").data(d))).await.is_err() {
+                        return;
+                    }
                 }
                 if !c_delta.is_empty() {
                     if cur_block_kind != Some("text") {
                         if cur_block_kind.is_some() {
-                            if cur_block_kind == Some("thinking") && tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(cur_block_idx, &signature)))).await.is_err() { return; }
-                            if tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await.is_err() { return; }
+                            if cur_block_kind == Some("thinking")
+                                && tx
+                                    .send(Ok(Event::default()
+                                        .event("content_block_delta")
+                                        .data(sse_signature(cur_block_idx, &signature))))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            if tx
+                                .send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx))))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                             cur_block_idx += 1;
                         }
                         let blk = sse_block_start(cur_block_idx, "text");
-                        if tx.send(Ok(Event::default().event("content_block_start").data(blk))).await.is_err() { return; }
+                        if tx.send(Ok(Event::default().event("content_block_start").data(blk))).await.is_err() {
+                            return;
+                        }
                         cur_block_kind = Some("text");
                     }
                     let d = sse_block_delta(cur_block_idx, false, &c_delta);
-                    if tx.send(Ok(Event::default().event("content_block_delta").data(d))).await.is_err() { return; }
+                    if tx.send(Ok(Event::default().event("content_block_delta").data(d))).await.is_err() {
+                        return;
+                    }
                 }
             }
             let done = tokio::select! {
@@ -203,7 +260,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                     if !r_tail.is_empty() {
                         if cur_block_kind != Some("thinking") {
                             if cur_block_kind.is_some() {
-                                let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
+                                let _ = tx
+                                    .send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx))))
+                                    .await;
                                 cur_block_idx += 1;
                             }
                             let blk = sse_block_start(cur_block_idx, "thinking");
@@ -216,8 +275,16 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                     if !c_tail.is_empty() {
                         if cur_block_kind != Some("text") {
                             if cur_block_kind.is_some() {
-                                if cur_block_kind == Some("thinking") { let _ = tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(cur_block_idx, &signature)))).await; }
-                                let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
+                                if cur_block_kind == Some("thinking") {
+                                    let _ = tx
+                                        .send(Ok(Event::default()
+                                            .event("content_block_delta")
+                                            .data(sse_signature(cur_block_idx, &signature))))
+                                        .await;
+                                }
+                                let _ = tx
+                                    .send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx))))
+                                    .await;
                                 cur_block_idx += 1;
                             }
                             let blk = sse_block_start(cur_block_idx, "text");
@@ -228,8 +295,16 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                         let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
                     }
                     if cur_block_kind.is_some() {
-                        if cur_block_kind == Some("thinking") { let _ = tx.send(Ok(Event::default().event("content_block_delta").data(sse_signature(cur_block_idx, &signature)))).await; }
-                        let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx)))).await;
+                        if cur_block_kind == Some("thinking") {
+                            let _ = tx
+                                .send(Ok(Event::default()
+                                    .event("content_block_delta")
+                                    .data(sse_signature(cur_block_idx, &signature))))
+                                .await;
+                        }
+                        let _ = tx
+                            .send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(cur_block_idx))))
+                            .await;
                     }
                     if has_tools {
                         let (_, answer) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
@@ -244,7 +319,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                                 let d = sse_block_delta(idx, false, rest);
                                 let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d))).await;
                             }
-                            let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(idx)))).await;
+                            let _ = tx
+                                .send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(idx))))
+                                .await;
                             idx += 1;
                         }
                         if !calls.is_empty() {
@@ -255,21 +332,29 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                                     "index": idx,
                                     "content_block": { "type": "tool_use", "id": tc.id, "name": tc.name, "input": {} }
                                 });
-                                let _ = tx.send(Ok(Event::default().event("content_block_start").data(blk.to_string()))).await;
+                                let _ = tx
+                                    .send(Ok(Event::default().event("content_block_start").data(blk.to_string())))
+                                    .await;
                                 let d = json!({
                                     "type": "content_block_delta",
                                     "index": idx,
                                     "delta": { "type": "input_json_delta", "partial_json": tc.arguments.to_string() }
                                 });
                                 let _ = tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string()))).await;
-                                let _ = tx.send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(idx)))).await;
+                                let _ = tx
+                                    .send(Ok(Event::default().event("content_block_stop").data(sse_block_stop(idx))))
+                                    .await;
                                 idx += 1;
                             }
                         }
                     }
                     let md = json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason, "stop_sequence": gr.stop_sequence }, "usage": { "input_tokens": gr.timings.prompt_n, "output_tokens": gr.timings.predicted_n } });
                     let _ = tx.send(Ok(Event::default().event("message_delta").data(md.to_string()))).await;
-                    let _ = tx.send(Ok(Event::default().event("message_stop").data(json!({ "type": "message_stop" }).to_string()))).await;
+                    let _ = tx
+                        .send(Ok(Event::default()
+                            .event("message_stop")
+                            .data(json!({ "type": "message_stop" }).to_string())))
+                        .await;
                 }
                 Ok(Err(e)) => {
                     let err = json!({ "type": "error", "error": { "type": "api_error", "message": e } });
@@ -337,14 +422,26 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
             }))
             .into_response()
         }
-        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "type": "error", "error": { "type": "api_error", "message": e } }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "type": "error", "error": { "type": "api_error", "message": e.to_string() } }))).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "type": "error", "error": { "type": "api_error", "message": e } })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "type": "error", "error": { "type": "api_error", "message": e.to_string() } })),
+        )
+            .into_response(),
     }
 }
 
 pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json(req): Json<AnthropicReq>) -> Response {
     let Some(entry) = st.find_model(&req.model).cloned() else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "type": "error", "error": { "type": "not_found_error", "message": "model not found" } }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "type": "error", "error": { "type": "not_found_error", "message": "model not found" } })),
+        )
+            .into_response();
     };
     let chat_msgs = anthropic_to_chat(&req);
     let text: String = chat_msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
@@ -359,7 +456,8 @@ pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json
 /// the tokenizer is blocking work, so it runs off the async workers and is cached per model file.
 pub(crate) async fn cached_token_count(path: std::path::PathBuf, text: String, parse_special: bool) -> Option<usize> {
     tokio::task::spawn_blocking(move || {
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<ocak_tok::Tokenizer>>>> = std::sync::OnceLock::new();
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<ocak_tok::Tokenizer>>>> =
+            std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(Default::default);
         let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path).cloned();
         let tok = match cached {
@@ -404,11 +502,24 @@ struct DeltaBody<'a> {
 
 fn sse_block_delta(index: usize, thinking: bool, s: &str) -> String {
     let delta = if thinking {
-        DeltaBody { ty: "thinking_delta", thinking: Some(s), text: None }
+        DeltaBody {
+            ty: "thinking_delta",
+            thinking: Some(s),
+            text: None,
+        }
     } else {
-        DeltaBody { ty: "text_delta", thinking: None, text: Some(s) }
+        DeltaBody {
+            ty: "text_delta",
+            thinking: None,
+            text: Some(s),
+        }
     };
-    serde_json::to_string(&BlockDelta { ty: "content_block_delta", index, delta }).unwrap_or_default()
+    serde_json::to_string(&BlockDelta {
+        ty: "content_block_delta",
+        index,
+        delta,
+    })
+    .unwrap_or_default()
 }
 
 /// `kind` is "thinking" or "text"; the block starts with that field empty.

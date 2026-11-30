@@ -2,5 +2,5 @@
 //! the VRAM/power residency governor.
 pub mod amdgpu;
 pub mod governor;
-pub use amdgpu::{cpu_info, host_memory, discover_amd_gpu, CpuInfo, GpuDevice, GpuTelemetry, HostMemory};
+pub use amdgpu::{cpu_info, discover_amd_gpu, host_memory, CpuInfo, GpuDevice, GpuTelemetry, HostMemory};
 pub use governor::{Admission, ModelResidencyState, ResidentModel, VramBudgetConfig, VramGovernor};

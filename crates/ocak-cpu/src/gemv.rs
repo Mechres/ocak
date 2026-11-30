@@ -85,16 +85,26 @@ fn dot_q2k(w: &[u8], x: &[f32]) -> f32 {
             let q = &qs[half * 32..half * 32 + 32];
             let mut shift = 0u8;
             for _ in 0..4 {
-                let sc = scales[is]; is += 1;
+                let sc = scales[is];
+                is += 1;
                 let (dl, ml) = (d * (sc & 0xF) as f32, dmin * (sc >> 4) as f32);
                 let (mut s1, mut sx1) = (0f32, 0f32);
-                for l in 0..16 { s1 += ((q[l] >> shift) & 3) as f32 * xb[xi + l]; sx1 += xb[xi + l]; }
-                acc += dl * s1 - ml * sx1; xi += 16;
-                let sc = scales[is]; is += 1;
+                for l in 0..16 {
+                    s1 += ((q[l] >> shift) & 3) as f32 * xb[xi + l];
+                    sx1 += xb[xi + l];
+                }
+                acc += dl * s1 - ml * sx1;
+                xi += 16;
+                let sc = scales[is];
+                is += 1;
                 let (dl, ml) = (d * (sc & 0xF) as f32, dmin * (sc >> 4) as f32);
                 let (mut s2, mut sx2) = (0f32, 0f32);
-                for l in 0..16 { s2 += ((q[l + 16] >> shift) & 3) as f32 * xb[xi + l]; sx2 += xb[xi + l]; }
-                acc += dl * s2 - ml * sx2; xi += 16;
+                for l in 0..16 {
+                    s2 += ((q[l + 16] >> shift) & 3) as f32 * xb[xi + l];
+                    sx2 += xb[xi + l];
+                }
+                acc += dl * s2 - ml * sx2;
+                xi += 16;
                 shift += 2;
             }
         }
@@ -124,7 +134,9 @@ fn dot_q3k(w: &[u8], x: &[f32]) -> f32 {
         let mut scales = [0i8; 16];
         for k in 0..4 {
             let bytes = aux[k].to_le_bytes();
-            for j in 0..4 { scales[k * 4 + j] = bytes[j] as i8; }
+            for j in 0..4 {
+                scales[k * 4 + j] = bytes[j] as i8;
+            }
         }
         let d_all = h(b, 108);
         let mut is = 0usize;
@@ -134,20 +146,24 @@ fn dot_q3k(w: &[u8], x: &[f32]) -> f32 {
             let q = &qs[half * 32..half * 32 + 32];
             let mut shift = 0u8;
             for _ in 0..4 {
-                let dl = d_all * (scales[is] as i32 - 32) as f32; is += 1;
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
                 let mut s1 = 0f32;
                 for l in 0..16 {
                     let v = ((q[l] >> shift) & 3) as i32 - if hm[l] & m != 0 { 0 } else { 4 };
                     s1 += v as f32 * xb[xi + l];
                 }
-                acc += dl * s1; xi += 16;
-                let dl = d_all * (scales[is] as i32 - 32) as f32; is += 1;
+                acc += dl * s1;
+                xi += 16;
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
                 let mut s2 = 0f32;
                 for l in 0..16 {
                     let v = ((q[l + 16] >> shift) & 3) as i32 - if hm[l + 16] & m != 0 { 0 } else { 4 };
                     s2 += v as f32 * xb[xi + l];
                 }
-                acc += dl * s2; xi += 16;
+                acc += dl * s2;
+                xi += 16;
                 shift += 2;
                 m <<= 1;
             }
@@ -255,7 +271,9 @@ fn dot_iq_generic(ty: GgmlType, w: &[u8], x: &[f32]) -> f32 {
     for (b, xb) in w.chunks_exact(bb).zip(x.chunks_exact(be)) {
         ocak_gguf::quant::dequantize_row(ty, b, &mut tmp[..be], be);
         let mut s = 0f32;
-        for i in 0..be { s += tmp[i] * xb[i]; }
+        for i in 0..be {
+            s += tmp[i] * xb[i];
+        }
         acc += s;
     }
     acc
@@ -274,11 +292,17 @@ macro_rules! dispatch_row {
             GgmlType::Q4K => dot_q4k($w, $x),
             GgmlType::Q5K => dot_q5k($w, $x),
             GgmlType::Q6K => dot_q6k($w, $x),
-            GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S
-            | GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ4NL | GgmlType::IQ4XS | GgmlType::NVFP4
-            | GgmlType::PTQ1_0 => {
-                dot_iq_generic($ty, $w, $x)
-            }
+            GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S
+            | GgmlType::IQ3XXS
+            | GgmlType::IQ3S
+            | GgmlType::IQ1S
+            | GgmlType::IQ1M
+            | GgmlType::IQ4NL
+            | GgmlType::IQ4XS
+            | GgmlType::NVFP4
+            | GgmlType::PTQ1_0 => dot_iq_generic($ty, $w, $x),
             t => panic!("cpu gemv: unsupported type {}", t.name()),
         }
     };
@@ -297,10 +321,26 @@ fn row_dot_scalar(ty: GgmlType, w: &[u8], x: &[f32]) -> f32 {
 pub fn supported(ty: GgmlType) -> bool {
     matches!(
         ty,
-        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::Q4_0 | GgmlType::Q8_0
-            | GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
-            | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S
-            | GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ4NL | GgmlType::IQ4XS | GgmlType::NVFP4
+        GgmlType::F32
+            | GgmlType::F16
+            | GgmlType::BF16
+            | GgmlType::Q4_0
+            | GgmlType::Q8_0
+            | GgmlType::Q2K
+            | GgmlType::Q3K
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S
+            | GgmlType::IQ3XXS
+            | GgmlType::IQ3S
+            | GgmlType::IQ1S
+            | GgmlType::IQ1M
+            | GgmlType::IQ4NL
+            | GgmlType::IQ4XS
+            | GgmlType::NVFP4
             | GgmlType::PTQ1_0
     )
 }
@@ -320,9 +360,7 @@ pub fn gemv(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize
     assert!(w.len() >= rb * m && y.len() >= m && x.len() >= k);
     let x = &x[..k];
     #[cfg(target_arch = "x86_64")]
-    let use_avx2 = is_x86_feature_detected!("avx2")
-        && is_x86_feature_detected!("fma")
-        && is_x86_feature_detected!("f16c");
+    let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
     let dot_row = |r: usize| -> f32 {
         let row = &w[r * rb..(r + 1) * rb];
         #[cfg(target_arch = "x86_64")]
@@ -368,8 +406,14 @@ mod tests {
             GgmlType::Q2K => &[80, 82],
             GgmlType::Q3K => &[108],
             GgmlType::Q6K => &[208],
-            GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S
-            | GgmlType::IQ1S | GgmlType::IQ4NL | GgmlType::IQ4XS => &[0],
+            GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S
+            | GgmlType::IQ3XXS
+            | GgmlType::IQ3S
+            | GgmlType::IQ1S
+            | GgmlType::IQ4NL
+            | GgmlType::IQ4XS => &[0],
             _ => &[],
         }
     }
@@ -419,10 +463,26 @@ mod tests {
     fn gemv_matches_dequant_reference_for_all_types() {
         let mut rng = Lcg(42);
         for ty in [
-            GgmlType::F32, GgmlType::F16, GgmlType::BF16, GgmlType::Q4_0, GgmlType::Q8_0,
-            GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K,
-            GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S,
-            GgmlType::IQ1S, GgmlType::IQ1M, GgmlType::IQ4NL, GgmlType::IQ4XS, GgmlType::NVFP4,
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
+            GgmlType::Q4_0,
+            GgmlType::Q8_0,
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::IQ2XXS,
+            GgmlType::IQ2XS,
+            GgmlType::IQ2S,
+            GgmlType::IQ3XXS,
+            GgmlType::IQ3S,
+            GgmlType::IQ1S,
+            GgmlType::IQ1M,
+            GgmlType::IQ4NL,
+            GgmlType::IQ4XS,
+            GgmlType::NVFP4,
         ] {
             let (k, m) = (512usize, 37usize);
             let w = random_rows(ty, k, m, &mut rng);

@@ -1,4 +1,5 @@
 //! OpenAI-compatible chat / text completions and embeddings.
+use crate::*;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -14,7 +15,6 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
-use crate::*;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ChatReq {
@@ -61,14 +61,19 @@ pub(crate) fn sampler_seed(seed: Option<i64>) -> u64 {
 pub(crate) fn has_image_parts(messages: &[Value]) -> bool {
     messages.iter().any(|m| {
         m.get("content").and_then(|c| c.as_array()).is_some_and(|parts| {
-            parts.iter().any(|p| matches!(p.get("type").and_then(|t| t.as_str()), Some("image_url" | "image" | "input_image")))
+            parts
+                .iter()
+                .any(|p| matches!(p.get("type").and_then(|t| t.as_str()), Some("image_url" | "image" | "input_image")))
         })
     })
 }
 
-pub(crate) const IMAGE_UNSUPPORTED: &str = "image inputs are not supported by native models (vision models are not implemented); remove the image parts or use a bridged model";
+pub(crate) const IMAGE_UNSUPPORTED: &str =
+    "image inputs are not supported by native models (vision models are not implemented); remove the image parts or use a bridged model";
 
-pub(crate) fn def_max_tok() -> usize { 256 }
+pub(crate) fn def_max_tok() -> usize {
+    256
+}
 
 /// Error response in the OpenAI shape, `{"error": {"message", "type", "code"}}` (SDKs read
 /// `error.message`).
@@ -80,7 +85,11 @@ pub(crate) fn oai_error(status: StatusCode, message: impl std::fmt::Display) -> 
         400..=499 => "invalid_request_error",
         _ => "server_error",
     };
-    (status, Json(json!({ "error": { "message": message.to_string(), "type": ty, "code": null } }))).into_response()
+    (
+        status,
+        Json(json!({ "error": { "message": message.to_string(), "type": ty, "code": null } })),
+    )
+        .into_response()
 }
 
 pub(crate) fn de_stop<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -99,7 +108,9 @@ pub(crate) fn de_stop<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Stri
 }
 
 pub(crate) fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 pub(crate) fn build_sampler(st: &AppState, model_id: &str, req: &ChatReq) -> SamplerParams {
@@ -117,7 +128,13 @@ pub(crate) fn build_sampler(st: &AppState, model_id: &str, req: &ChatReq) -> Sam
 
 /// Sampler settings from the model's preset, with the request's temperature / top_p / top_k on
 /// top (shared by the OpenAI and Anthropic routes).
-pub(crate) fn preset_sampler(st: &AppState, model_id: &str, temperature: Option<f32>, top_p: Option<f32>, top_k: Option<usize>) -> SamplerParams {
+pub(crate) fn preset_sampler(
+    st: &AppState,
+    model_id: &str,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<usize>,
+) -> SamplerParams {
     let p = &st.presets;
     let f = |k: &str, d: f32| p.get(model_id, k).and_then(|s| s.parse().ok()).unwrap_or(d);
     let u = |k: &str, d: usize| p.get(model_id, k).and_then(|s| s.parse().ok()).unwrap_or(d);
@@ -180,7 +197,11 @@ pub(crate) fn upstream_chat_body_with(req: &ChatReq, model: &str, stream: bool) 
 }
 
 fn include_usage_requested(req: &ChatReq) -> bool {
-    req.stream_options.as_ref().and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false)
+    req.stream_options
+        .as_ref()
+        .and_then(|o| o.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 /// Relays an upstream non-streaming chat completion: as JSON (with a JSON content type; it went
@@ -193,7 +214,10 @@ pub(crate) fn upstream_chat_response(code: u16, body: Vec<u8>, stream: bool, inc
     let (true, true, Some(v)) = (stream, status.is_success(), parsed) else {
         return (status, [(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response();
     };
-    let id = v.get("id").cloned().unwrap_or_else(|| json!(format!("chatcmpl-{}", Uuid::new_v4())));
+    let id = v
+        .get("id")
+        .cloned()
+        .unwrap_or_else(|| json!(format!("chatcmpl-{}", Uuid::new_v4())));
     let model = v.get("model").cloned().unwrap_or(Value::Null);
     let created = v.get("created").cloned().unwrap_or_else(|| json!(unix_now()));
     let choice = v.pointer("/choices/0").cloned().unwrap_or(Value::Null);
@@ -221,10 +245,16 @@ pub(crate) fn upstream_chat_response(code: u16, body: Vec<u8>, stream: bool, inc
                 "choices": [{ "index": 0, "delta": delta, "finish_reason": fr }] })
         .to_string()
     };
-    let mut events = vec![chunk(delta, Value::Null), chunk(json!({}), choice.get("finish_reason").cloned().unwrap_or(json!("stop")))];
+    let mut events = vec![
+        chunk(delta, Value::Null),
+        chunk(json!({}), choice.get("finish_reason").cloned().unwrap_or(json!("stop"))),
+    ];
     if include_usage {
         if let Some(u) = v.get("usage") {
-            events.push(json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": u }).to_string());
+            events.push(
+                json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": u })
+                    .to_string(),
+            );
         }
     }
     events.push("[DONE]".to_string());
@@ -232,15 +262,9 @@ pub(crate) fn upstream_chat_response(code: u16, body: Vec<u8>, stream: bool, inc
     Sse::new(stream).into_response()
 }
 
-pub(crate) async fn chat_completions(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<ChatReq>,
-) -> Response {
+pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<ChatReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
-    if headers.get("x-ocak-tier").and_then(|v| v.to_str().ok()) == Some("fleet")
-        || req.model.starts_with("fleet:")
-    {
+    if headers.get("x-ocak-tier").and_then(|v| v.to_str().ok()) == Some("fleet") || req.model.starts_with("fleet:") {
         let Ok(body) = serde_json::to_vec(&upstream_chat_body(&req, req.model.trim_start_matches("fleet:"))) else {
             return oai_error(StatusCode::BAD_REQUEST, "failed to serialize request");
         };
@@ -263,9 +287,13 @@ pub(crate) async fn chat_completions(
                 if req.stream {
                     // Relay llama-server's own SSE as it is generated (token by token) instead of
                     // waiting for the whole reply and replaying it.
-                    return match ocak_federation::bridges::http_post_stream(&addr, "/v1/chat/completions", "application/json", &body, &[]).await {
+                    return match ocak_federation::bridges::http_post_stream(&addr, "/v1/chat/completions", "application/json", &body, &[])
+                        .await
+                    {
                         Ok(r) if (200..300).contains(&r.status) => {
-                            let stream = tokio_stream::StreamExt::map(tokio_stream::wrappers::ReceiverStream::new(r.body), |c| c.map(axum::body::Bytes::from).map_err(std::io::Error::other));
+                            let stream = tokio_stream::StreamExt::map(tokio_stream::wrappers::ReceiverStream::new(r.body), |c| {
+                                c.map(axum::body::Bytes::from).map_err(std::io::Error::other)
+                            });
                             Response::builder()
                                 .status(StatusCode::OK)
                                 .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
@@ -326,7 +354,11 @@ pub(crate) async fn chat_completions(
         .unwrap_or(false);
     // `response_format: {"type": "json_schema", "json_schema": {"schema": {...}}}` constrains the
     // output to the schema; a schema the compiler cannot express is a 400, not silently ignored.
-    let json_schema = match req.response_format.as_ref().filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("json_schema")) {
+    let json_schema = match req
+        .response_format
+        .as_ref()
+        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("json_schema"))
+    {
         Some(rf) => match rf.pointer("/json_schema/schema") {
             Some(schema) => {
                 if let Err(e) = ocak_tok::SchemaGrammar::new(schema) {
@@ -334,7 +366,12 @@ pub(crate) async fn chat_completions(
                 }
                 Some(Arc::new(schema.clone()))
             }
-            None => return oai_error(StatusCode::BAD_REQUEST, "response_format json_schema needs a json_schema.schema object"),
+            None => {
+                return oai_error(
+                    StatusCode::BAD_REQUEST,
+                    "response_format json_schema needs a json_schema.schema object",
+                )
+            }
         },
         None => None,
     };
@@ -375,7 +412,11 @@ pub(crate) async fn chat_completions(
     }
     let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened;
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
-    let call_prefix = if has_tools && !started_in_think { tool_choice.prefill().unwrap_or_default() } else { String::new() };
+    let call_prefix = if has_tools && !started_in_think {
+        tool_choice.prefill().unwrap_or_default()
+    } else {
+        String::new()
+    };
     prompt.push_str(&call_prefix);
     let greq = GenRequest {
         prompt,
@@ -410,7 +451,11 @@ pub(crate) async fn chat_completions(
             // `<tool_call>` tag starts (a possible tag start is held back); the calls are parsed
             // from the full text at the end.
             let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
-            let mut gate = if call_prefix.is_empty() { tools::ToolCallGate::new(has_tools) } else { tools::ToolCallGate::in_call() };
+            let mut gate = if call_prefix.is_empty() {
+                tools::ToolCallGate::new(has_tools)
+            } else {
+                tools::ToolCallGate::in_call()
+            };
             loop {
                 let piece = tokio::select! {
                     p = tok_rx.recv() => match p { Some(p) => p, None => break },
@@ -476,12 +521,14 @@ pub(crate) async fn chat_completions(
                         let tc_json: Vec<Value> = calls
                             .iter()
                             .enumerate()
-                            .map(|(idx, tc)| json!({
-                                "index": idx,
-                                "id": tc.id,
-                                "type": "function",
-                                "function": { "name": tc.name, "arguments": tc.arguments.to_string() }
-                            }))
+                            .map(|(idx, tc)| {
+                                json!({
+                                    "index": idx,
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": { "name": tc.name, "arguments": tc.arguments.to_string() }
+                                })
+                            })
                             .collect();
                         let tc_chunk = json!({
                             "id": id,
@@ -539,7 +586,15 @@ pub(crate) async fn chat_completions(
             g.sampler.seed = g.sampler.seed.wrapping_add(i as u64).max(1);
         }
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        st.batcher.submit(Arc::clone(&st), batch::BatchJob { model_id: model_id.clone(), greq: g, token_tx: None, done_tx });
+        st.batcher.submit(
+            Arc::clone(&st),
+            batch::BatchJob {
+                model_id: model_id.clone(),
+                greq: g,
+                token_tx: None,
+                done_tx,
+            },
+        );
         receivers.push(done_rx);
     }
     let mut results = Vec::with_capacity(n_choices);
@@ -552,40 +607,51 @@ pub(crate) async fn chat_completions(
     }
     let build_choice = |index: usize, gr: &ocak_engine::GenResult| -> Value {
         let (reasoning_opt, answer_text) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
-    let (mut msg_obj, finish_reason) = if has_tools {
-        let (clean, calls) = tools::parse_tool_calls(&answer_text, "call_");
-        if !calls.is_empty() {
-            let tc_json: Vec<Value> = calls
-                .iter()
-                .map(|tc| json!({
-                    "id": tc.id,
-                    "type": "function",
-                    "function": { "name": tc.name, "arguments": tc.arguments.to_string() }
-                }))
-                .collect();
-            let content_val = if clean.is_empty() { Value::Null } else { json!(clean) };
-            (json!({ "role": "assistant", "content": content_val, "tool_calls": tc_json }), json!("tool_calls"))
+        let (mut msg_obj, finish_reason) = if has_tools {
+            let (clean, calls) = tools::parse_tool_calls(&answer_text, "call_");
+            if !calls.is_empty() {
+                let tc_json: Vec<Value> = calls
+                    .iter()
+                    .map(|tc| {
+                        json!({
+                            "id": tc.id,
+                            "type": "function",
+                            "function": { "name": tc.name, "arguments": tc.arguments.to_string() }
+                        })
+                    })
+                    .collect();
+                let content_val = if clean.is_empty() { Value::Null } else { json!(clean) };
+                (
+                    json!({ "role": "assistant", "content": content_val, "tool_calls": tc_json }),
+                    json!("tool_calls"),
+                )
+            } else {
+                (
+                    json!({ "role": "assistant", "content": answer_text }),
+                    json!(match gr.finish_reason {
+                        FinishReason::Length => "length",
+                        FinishReason::Stop | FinishReason::Cancelled => "stop",
+                    }),
+                )
+            }
         } else {
-            (json!({ "role": "assistant", "content": answer_text }), json!(match gr.finish_reason {
-                FinishReason::Length => "length",
-                FinishReason::Stop | FinishReason::Cancelled => "stop",
-            }))
+            (
+                json!({ "role": "assistant", "content": answer_text }),
+                json!(match gr.finish_reason {
+                    FinishReason::Length => "length",
+                    FinishReason::Stop | FinishReason::Cancelled => "stop",
+                }),
+            )
+        };
+        if let Some(r_txt) = reasoning_opt {
+            if let Some(obj) = msg_obj.as_object_mut() {
+                obj.insert("reasoning_content".into(), json!(r_txt));
+            }
         }
-    } else {
-        (json!({ "role": "assistant", "content": answer_text }), json!(match gr.finish_reason {
-            FinishReason::Length => "length",
-            FinishReason::Stop | FinishReason::Cancelled => "stop",
-        }))
-    };
-    if let Some(r_txt) = reasoning_opt {
-        if let Some(obj) = msg_obj.as_object_mut() {
-            obj.insert("reasoning_content".into(), json!(r_txt));
-        }
-    }
-    let mut choice = json!({ "index": index, "message": msg_obj, "finish_reason": finish_reason });
-    if req.logprobs {
-        let tok = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        let content: Vec<Value> = gr
+        let mut choice = json!({ "index": index, "message": msg_obj, "finish_reason": finish_reason });
+        if req.logprobs {
+            let tok = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            let content: Vec<Value> = gr
             .logprobs
             .iter()
             .map(|t| json!({
@@ -595,13 +661,13 @@ pub(crate) async fn chat_completions(
                 "top_logprobs": t.top.iter().map(|(_, b, lp)| json!({ "token": tok(b), "logprob": lp, "bytes": b })).collect::<Vec<_>>()
             }))
             .collect();
-        choice["logprobs"] = json!({ "content": content });
-    }
-    choice
-};
-let choices: Vec<Value> = results.iter().enumerate().map(|(i, gr)| build_choice(i, gr)).collect();
-let gr = &results[0];
-let (prompt_n, completion_n) = (gr.timings.prompt_n, results.iter().map(|r| r.timings.predicted_n).sum::<usize>());
+            choice["logprobs"] = json!({ "content": content });
+        }
+        choice
+    };
+    let choices: Vec<Value> = results.iter().enumerate().map(|(i, gr)| build_choice(i, gr)).collect();
+    let gr = &results[0];
+    let (prompt_n, completion_n) = (gr.timings.prompt_n, results.iter().map(|r| r.timings.predicted_n).sum::<usize>());
     Json(json!({
         "id": id,
         "object": "chat.completion",
@@ -657,7 +723,10 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
         parse_special: false,
         max_tokens: req.max_tokens,
         // Plain completions keep their historical greedy default when no temperature is given.
-        sampler: SamplerParams { seed: sampler_seed(req.seed), ..preset_sampler(&st, &entry.id, Some(req.temperature.unwrap_or(0.0)), req.top_p, req.top_k) },
+        sampler: SamplerParams {
+            seed: sampler_seed(req.seed),
+            ..preset_sampler(&st, &entry.id, Some(req.temperature.unwrap_or(0.0)), req.top_p, req.top_k)
+        },
         stop: req.stop,
         json_mode: false,
         json_schema: None,
@@ -674,7 +743,15 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     if req.stream {
         let (tok_tx, mut tok_rx) = mpsc::channel::<String>(batch::TOKEN_CHANNEL_CAP);
-        st.batcher.submit(Arc::clone(&st), batch::BatchJob { model_id: model_id.clone(), greq, token_tx: Some(tok_tx), done_tx });
+        st.batcher.submit(
+            Arc::clone(&st),
+            batch::BatchJob {
+                model_id: model_id.clone(),
+                greq,
+                token_tx: Some(tok_tx),
+                done_tx,
+            },
+        );
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(1024);
         tokio::spawn(async move {
             let chunk = |text: &str, fr: Option<&str>| {
@@ -703,7 +780,15 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
         });
         return Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response();
     }
-    st.batcher.submit(Arc::clone(&st), batch::BatchJob { model_id: model_id.clone(), greq, token_tx: None, done_tx });
+    st.batcher.submit(
+        Arc::clone(&st),
+        batch::BatchJob {
+            model_id: model_id.clone(),
+            greq,
+            token_tx: None,
+            done_tx,
+        },
+    );
     match done_rx.await {
         Ok(Ok(gr)) => Json(json!({
             "id": id,
@@ -805,16 +890,26 @@ struct ChunkDelta<'a> {
 /// One `chat.completion.chunk` carrying a reasoning or content delta.
 fn delta_chunk(id: &str, created: u64, model: &str, reasoning: bool, s: &str) -> String {
     let delta = if reasoning {
-        ChunkDelta { reasoning_content: Some(s), content: None }
+        ChunkDelta {
+            reasoning_content: Some(s),
+            content: None,
+        }
     } else {
-        ChunkDelta { reasoning_content: None, content: Some(s) }
+        ChunkDelta {
+            reasoning_content: None,
+            content: Some(s),
+        }
     };
     let c = StreamChunk {
         id,
         object: "chat.completion.chunk",
         created,
         model,
-        choices: [ChunkChoice { index: 0, delta, finish_reason: None }],
+        choices: [ChunkChoice {
+            index: 0,
+            delta,
+            finish_reason: None,
+        }],
     };
     serde_json::to_string(&c).unwrap_or_default()
 }

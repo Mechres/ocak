@@ -44,34 +44,105 @@ impl GgmlType {
     pub fn from_u32(v: u32) -> Self {
         use GgmlType::*;
         match v {
-            0 => F32, 1 => F16, 2 => Q4_0, 3 => Q4_1, 6 => Q5_0, 7 => Q5_1, 8 => Q8_0, 9 => Q8_1,
-            10 => Q2K, 11 => Q3K, 12 => Q4K, 13 => Q5K, 14 => Q6K, 15 => Q8K,
-            16 => IQ2XXS, 17 => IQ2XS, 18 => IQ3XXS, 19 => IQ1S, 20 => IQ4NL, 21 => IQ3S,
-            22 => IQ2S, 23 => IQ4XS, 24 => I8, 25 => I16, 26 => I32, 27 => I64, 28 => F64,
-            29 => IQ1M, 30 => BF16, 39 => MXFP4, 40 => NVFP4, 143 => PTQ1_0, o => Other(o),
+            0 => F32,
+            1 => F16,
+            2 => Q4_0,
+            3 => Q4_1,
+            6 => Q5_0,
+            7 => Q5_1,
+            8 => Q8_0,
+            9 => Q8_1,
+            10 => Q2K,
+            11 => Q3K,
+            12 => Q4K,
+            13 => Q5K,
+            14 => Q6K,
+            15 => Q8K,
+            16 => IQ2XXS,
+            17 => IQ2XS,
+            18 => IQ3XXS,
+            19 => IQ1S,
+            20 => IQ4NL,
+            21 => IQ3S,
+            22 => IQ2S,
+            23 => IQ4XS,
+            24 => I8,
+            25 => I16,
+            26 => I32,
+            27 => I64,
+            28 => F64,
+            29 => IQ1M,
+            30 => BF16,
+            39 => MXFP4,
+            40 => NVFP4,
+            143 => PTQ1_0,
+            o => Other(o),
         }
     }
 
     pub fn id(self) -> u32 {
         use GgmlType::*;
         match self {
-            F32 => 0, F16 => 1, Q4_0 => 2, Q4_1 => 3, Q5_0 => 6, Q5_1 => 7, Q8_0 => 8, Q8_1 => 9,
-            Q2K => 10, Q3K => 11, Q4K => 12, Q5K => 13, Q6K => 14, Q8K => 15,
-            IQ2XXS => 16, IQ2XS => 17, IQ3XXS => 18, IQ1S => 19, IQ4NL => 20, IQ3S => 21,
-            IQ2S => 22, IQ4XS => 23, I8 => 24, I16 => 25, I32 => 26, I64 => 27, F64 => 28,
-            IQ1M => 29, BF16 => 30, MXFP4 => 39, NVFP4 => 40, PTQ1_0 => 143, Other(o) => o,
+            F32 => 0,
+            F16 => 1,
+            Q4_0 => 2,
+            Q4_1 => 3,
+            Q5_0 => 6,
+            Q5_1 => 7,
+            Q8_0 => 8,
+            Q8_1 => 9,
+            Q2K => 10,
+            Q3K => 11,
+            Q4K => 12,
+            Q5K => 13,
+            Q6K => 14,
+            Q8K => 15,
+            IQ2XXS => 16,
+            IQ2XS => 17,
+            IQ3XXS => 18,
+            IQ1S => 19,
+            IQ4NL => 20,
+            IQ3S => 21,
+            IQ2S => 22,
+            IQ4XS => 23,
+            I8 => 24,
+            I16 => 25,
+            I32 => 26,
+            I64 => 27,
+            F64 => 28,
+            IQ1M => 29,
+            BF16 => 30,
+            MXFP4 => 39,
+            NVFP4 => 40,
+            PTQ1_0 => 143,
+            Other(o) => o,
         }
     }
 
     pub fn name(self) -> String {
         use GgmlType::*;
         match self {
-            Q4_0 => "Q4_0".into(), Q4_1 => "Q4_1".into(), Q5_0 => "Q5_0".into(), Q5_1 => "Q5_1".into(),
-            Q8_0 => "Q8_0".into(), Q8_1 => "Q8_1".into(), Q2K => "Q2_K".into(), Q3K => "Q3_K".into(),
-            Q4K => "Q4_K".into(), Q5K => "Q5_K".into(), Q6K => "Q6_K".into(), Q8K => "Q8_K".into(),
-            IQ2XXS => "IQ2_XXS".into(), IQ2XS => "IQ2_XS".into(), IQ3XXS => "IQ3_XXS".into(),
-            IQ1S => "IQ1_S".into(), IQ4NL => "IQ4_NL".into(), IQ3S => "IQ3_S".into(),
-            IQ2S => "IQ2_S".into(), IQ4XS => "IQ4_XS".into(), IQ1M => "IQ1_M".into(),
+            Q4_0 => "Q4_0".into(),
+            Q4_1 => "Q4_1".into(),
+            Q5_0 => "Q5_0".into(),
+            Q5_1 => "Q5_1".into(),
+            Q8_0 => "Q8_0".into(),
+            Q8_1 => "Q8_1".into(),
+            Q2K => "Q2_K".into(),
+            Q3K => "Q3_K".into(),
+            Q4K => "Q4_K".into(),
+            Q5K => "Q5_K".into(),
+            Q6K => "Q6_K".into(),
+            Q8K => "Q8_K".into(),
+            IQ2XXS => "IQ2_XXS".into(),
+            IQ2XS => "IQ2_XS".into(),
+            IQ3XXS => "IQ3_XXS".into(),
+            IQ1S => "IQ1_S".into(),
+            IQ4NL => "IQ4_NL".into(),
+            IQ3S => "IQ3_S".into(),
+            IQ2S => "IQ2_S".into(),
+            IQ4XS => "IQ4_XS".into(),
+            IQ1M => "IQ1_M".into(),
             Other(o) => format!("type{o}"),
             o => format!("{o:?}"),
         }
@@ -128,8 +199,29 @@ impl GgmlType {
         use GgmlType::*;
         matches!(
             self,
-            F32 | F16 | BF16 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2K | Q3K | Q4K | Q5K | Q6K
-                | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ1S | IQ1M | IQ4NL | IQ4XS | NVFP4 | PTQ1_0
+            F32 | F16
+                | BF16
+                | Q4_0
+                | Q4_1
+                | Q5_0
+                | Q5_1
+                | Q8_0
+                | Q2K
+                | Q3K
+                | Q4K
+                | Q5K
+                | Q6K
+                | IQ2XXS
+                | IQ2XS
+                | IQ2S
+                | IQ3XXS
+                | IQ3S
+                | IQ1S
+                | IQ1M
+                | IQ4NL
+                | IQ4XS
+                | NVFP4
+                | PTQ1_0
         )
     }
 }
@@ -244,12 +336,20 @@ pub fn dequantize_row(t: GgmlType, src: &[u8], dst: &mut [f32], n: usize) {
                     let q = &qs[half * 32..half * 32 + 32];
                     let mut shift = 0u8;
                     for _ in 0..4 {
-                        let sc = scales[is]; is += 1;
+                        let sc = scales[is];
+                        is += 1;
                         let (dl, ml) = (d * (sc & 0xF) as f32, dmin * (sc >> 4) as f32);
-                        for l in 0..16 { dst[out] = dl * ((q[l] >> shift) & 3) as f32 - ml; out += 1; }
-                        let sc = scales[is]; is += 1;
+                        for l in 0..16 {
+                            dst[out] = dl * ((q[l] >> shift) & 3) as f32 - ml;
+                            out += 1;
+                        }
+                        let sc = scales[is];
+                        is += 1;
                         let (dl, ml) = (d * (sc & 0xF) as f32, dmin * (sc >> 4) as f32);
-                        for l in 0..16 { dst[out] = dl * ((q[l + 16] >> shift) & 3) as f32 - ml; out += 1; }
+                        for l in 0..16 {
+                            dst[out] = dl * ((q[l + 16] >> shift) & 3) as f32 - ml;
+                            out += 1;
+                        }
                         shift += 2;
                     }
                 }
@@ -275,7 +375,9 @@ pub fn dequantize_row(t: GgmlType, src: &[u8], dst: &mut [f32], n: usize) {
                 let mut scales = [0i8; 16];
                 for k in 0..4 {
                     let bytes = aux[k].to_le_bytes();
-                    for j in 0..4 { scales[k * 4 + j] = bytes[j] as i8; }
+                    for j in 0..4 {
+                        scales[k * 4 + j] = bytes[j] as i8;
+                    }
                 }
                 let d_all = f16_at(b, 108);
                 let mut out = bi * QK_K;
@@ -285,15 +387,19 @@ pub fn dequantize_row(t: GgmlType, src: &[u8], dst: &mut [f32], n: usize) {
                     let q = &qs[half * 32..half * 32 + 32];
                     let mut shift = 0u8;
                     for _ in 0..4 {
-                        let dl = d_all * (scales[is] as i32 - 32) as f32; is += 1;
+                        let dl = d_all * (scales[is] as i32 - 32) as f32;
+                        is += 1;
                         for l in 0..16 {
                             let v = ((q[l] >> shift) & 3) as i32 - if hm[l] & m != 0 { 0 } else { 4 };
-                            dst[out] = dl * v as f32; out += 1;
+                            dst[out] = dl * v as f32;
+                            out += 1;
                         }
-                        let dl = d_all * (scales[is] as i32 - 32) as f32; is += 1;
+                        let dl = d_all * (scales[is] as i32 - 32) as f32;
+                        is += 1;
                         for l in 0..16 {
                             let v = ((q[l + 16] >> shift) & 3) as i32 - if hm[l + 16] & m != 0 { 0 } else { 4 };
-                            dst[out] = dl * v as f32; out += 1;
+                            dst[out] = dl * v as f32;
+                            out += 1;
                         }
                         shift += 2;
                         m <<= 1;
@@ -488,8 +594,7 @@ pub fn dequantize_row(t: GgmlType, src: &[u8], dst: &mut [f32], n: usize) {
                 let scales_l = &b[4..8];
                 let qs = &b[8..136];
                 for ib in 0..8 {
-                    let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32)
-                        | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+                    let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32) | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
                     let dl = d * (ls - 32) as f32;
                     let q = &qs[ib * 16..ib * 16 + 16];
                     let out = bi * QK_K + ib * 32;
@@ -730,8 +835,13 @@ mod tests {
     fn q4k_scale_unpack_matches_reference() {
         // scales packed per ggml: first 4 bytes low 6 bits sc[0..4], next 4 mins[0..4]
         let mut s = [0u8; 12];
-        for i in 0..4 { s[i] = (i as u8 + 1) | (2 << 6); s[i + 4] = (i as u8 + 10) | (1 << 6); }
-        for i in 0..4 { s[i + 8] = (i as u8 + 3) | (((i as u8 + 5) & 0xF) << 4); }
+        for i in 0..4 {
+            s[i] = (i as u8 + 1) | (2 << 6);
+            s[i + 4] = (i as u8 + 10) | (1 << 6);
+        }
+        for i in 0..4 {
+            s[i + 8] = (i as u8 + 3) | (((i as u8 + 5) & 0xF) << 4);
+        }
         assert_eq!(get_scale_min_k4(0, &s), (1, 10));
         let (sc, m) = get_scale_min_k4(4, &s);
         assert_eq!(sc, (s[8] & 0xF) | ((s[0] >> 6) << 4));

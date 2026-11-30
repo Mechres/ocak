@@ -20,7 +20,9 @@ pub struct CatalogEntry {
 fn quant_summary(g: &GgufFile) -> String {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for t in &g.tensors {
-        if t.n_dims < 2 { continue; }
+        if t.n_dims < 2 {
+            continue;
+        }
         let n = t.ty.name();
         match counts.iter_mut().find(|(k, _)| *k == n) {
             Some(c) => c.1 += 1,

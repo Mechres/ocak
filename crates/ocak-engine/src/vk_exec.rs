@@ -174,8 +174,11 @@ struct SlotScratch {
 fn upload_f32(ctx: &Arc<VkContext>, g: &GgufFile, name: &str) -> Result<Buffer, EngineError> {
     let ti = g.tensor(name).ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))?;
     let data = g.tensor_to_f32(ti);
-    let buf = ctx.create_device_buffer((data.len() * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()))?;
-    ctx.upload(&buf, 0, bytemuck::cast_slice(&data)).map_err(|e| EngineError::Backend(e.to_string()))?;
+    let buf = ctx
+        .create_device_buffer((data.len() * 4) as u64)
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    ctx.upload(&buf, 0, bytemuck::cast_slice(&data))
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
     Ok(buf)
 }
 
@@ -187,13 +190,21 @@ fn upload_weight(
 ) -> Result<WeightBuf, EngineError> {
     let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
     let raw = g.tensor_data(ti);
-    let buf = ctx.create_device_buffer(raw.len() as u64).map_err(|e| EngineError::Backend(e.to_string()))?;
+    let buf = ctx
+        .create_device_buffer(raw.len() as u64)
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
     ctx.upload_async(&buf, 0, raw).map_err(|e| EngineError::Backend(e.to_string()))?;
     let hadamard = hdmd.is_some_and(|h| h.needs_forward(&ti.name));
     let gdn_v_perm = hadamard && hdmd.is_some_and(|h| h.gdn_v_grouped && ti.name.contains(".ssm_out."));
-    Ok(WeightBuf { buf: Arc::new(buf), ty, k: ti.n_cols() as u32, m: ti.n_rows() as u32, hadamard, gdn_v_perm })
+    Ok(WeightBuf {
+        buf: Arc::new(buf),
+        ty,
+        k: ti.n_cols() as u32,
+        m: ti.n_rows() as u32,
+        hadamard,
+        gdn_v_perm,
+    })
 }
-
 
 fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, out: &mut [f32]) {
     let pairs = head_dim / 2;
@@ -238,7 +249,11 @@ fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, out: &mut [u
                 for j in 0..4 {
                     let e = blk * 32 + wi * 4 + j;
                     let i = h * head_dim + e;
-                    let q = if e < head_dim && i < vals.len() { (vals[i] / d).round().clamp(-127.0, 127.0) as i8 } else { 0 };
+                    let q = if e < head_dim && i < vals.len() {
+                        (vals[i] / d).round().clamp(-127.0, 127.0) as i8
+                    } else {
+                        0
+                    };
                     packed |= ((q as u8) as u32) << (8 * j);
                 }
                 out[base + wi] = packed;
@@ -261,7 +276,11 @@ impl VkExec {
         }
         g.prefetch_background();
         let ctx = VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?;
-        let pb = if g.file_len() <= ctx.vram_bytes() / 2 { PREFILL_BATCH } else { PREFILL_BATCH_TIGHT };
+        let pb = if g.file_len() <= ctx.vram_bytes() / 2 {
+            PREFILL_BATCH
+        } else {
+            PREFILL_BATCH_TIGHT
+        };
         let mk = |elems: usize| -> Result<Buffer, EngineError> {
             ctx.create_device_buffer((elems.max(4) * 4) as u64)
                 .map_err(|e| EngineError::Backend(e.to_string()))
@@ -276,7 +295,9 @@ impl VkExec {
         if let Some(h) = hdmd {
             for (&width, vals) in &h.signs {
                 let bytes = bytemuck::cast_slice(vals);
-                let buf = ctx.create_device_buffer(bytes.len() as u64).map_err(|e| EngineError::Backend(e.to_string()))?;
+                let buf = ctx
+                    .create_device_buffer(bytes.len() as u64)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
                 ctx.upload(&buf, 0, bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
                 hdmd_signs.insert(width as u32, Arc::new(buf));
             }
@@ -286,9 +307,22 @@ impl VkExec {
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
             let p = |s: &str| format!("blk.{i}.{s}");
             let mixer = match kind {
-                LayerKind::FullAttn { n_head_kv, gated_q, qk_norm, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate } => {
+                LayerKind::FullAttn {
+                    n_head_kv,
+                    gated_q,
+                    qk_norm,
+                    kv_layer_idx,
+                    sliding_window,
+                    rope_base,
+                    use_rope_factors,
+                    head_gate,
+                } => {
                     let b = |s: &str| -> Result<Option<Buffer>, EngineError> {
-                        if cfg.qkv_bias { Ok(Some(upload_f32(&ctx, &g, &p(s))?)) } else { Ok(None) }
+                        if cfg.qkv_bias {
+                            Ok(Some(upload_f32(&ctx, &g, &p(s))?))
+                        } else {
+                            Ok(None)
+                        }
                     };
                     VkMixer::FullAttn {
                         wq: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
@@ -298,15 +332,27 @@ impl VkExec {
                         bq: b("attn_q.bias")?,
                         bk: b("attn_k.bias")?,
                         bv: b("attn_v.bias")?,
-                        q_norm: if qk_norm { Some(upload_f32(&ctx, &g, &p("attn_q_norm.weight"))?) } else { None },
-                        k_norm: if qk_norm { Some(upload_f32(&ctx, &g, &p("attn_k_norm.weight"))?) } else { None },
+                        q_norm: if qk_norm {
+                            Some(upload_f32(&ctx, &g, &p("attn_q_norm.weight"))?)
+                        } else {
+                            None
+                        },
+                        k_norm: if qk_norm {
+                            Some(upload_f32(&ctx, &g, &p("attn_k_norm.weight"))?)
+                        } else {
+                            None
+                        },
                         gated_q,
                         n_head_kv: n_head_kv as u32,
                         kv_layer_idx,
                         sliding_window: sliding_window as u32,
                         rope_base,
                         use_rope_factors,
-                        head_gate_w: if head_gate { Some(upload_weight(&ctx, &g, req_tensor(&g, &p("attn_gate.weight"))?, hdmd)?) } else { None },
+                        head_gate_w: if head_gate {
+                            Some(upload_weight(&ctx, &g, req_tensor(&g, &p("attn_gate.weight"))?, hdmd)?)
+                        } else {
+                            None
+                        },
                     }
                 }
                 LayerKind::ShortConv { l_cache } => {
@@ -320,7 +366,12 @@ impl VkExec {
                         l_cache: l_cache as u32,
                     }
                 }
-                LayerKind::DeltaNet { n_k_heads, n_v_heads, state_dim, k_conv } => {
+                LayerKind::DeltaNet {
+                    n_k_heads,
+                    n_v_heads,
+                    state_dim,
+                    k_conv,
+                } => {
                     let conv_ch = (2 * n_k_heads + n_v_heads) * state_dim;
                     let v_dim = n_v_heads * state_dim;
                     max_conv_ch = max_conv_ch.max(conv_ch);
@@ -353,8 +404,16 @@ impl VkExec {
             layers.push(VkLayer {
                 attn_norm: upload_f32(&ctx, &g, &p("attn_norm.weight"))?,
                 ffn_norm: upload_f32(&ctx, &g, &p(&cfg.ffn_norm_suffix))?,
-                post_attn_norm: if cfg.has_post_norms { Some(upload_f32(&ctx, &g, &p("post_attention_norm.weight"))?) } else { None },
-                post_ffw_norm: if cfg.has_post_norms { Some(upload_f32(&ctx, &g, &p("post_ffw_norm.weight"))?) } else { None },
+                post_attn_norm: if cfg.has_post_norms {
+                    Some(upload_f32(&ctx, &g, &p("post_attention_norm.weight"))?)
+                } else {
+                    None
+                },
+                post_ffw_norm: if cfg.has_post_norms {
+                    Some(upload_f32(&ctx, &g, &p("post_ffw_norm.weight"))?)
+                } else {
+                    None
+                },
                 mixer,
                 gate: upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
                 up: upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
@@ -369,7 +428,11 @@ impl VkExec {
             mk(cfg.head_dim / 2)?
         };
         let head_gate_buf = mk(pb * cfg.n_head)?;
-        let output = if cfg.tied_output { None } else { Some(upload_weight(&ctx, &g, req_tensor(&g, "output.weight")?, hdmd)?) };
+        let output = if cfg.tied_output {
+            None
+        } else {
+            Some(upload_weight(&ctx, &g, req_tensor(&g, "output.weight")?, hdmd)?)
+        };
 
         // Q8 packed KV cache: 9 u32 per 32 values (8 x 4 int8 + 1 f32 scale), ~1.78x the context
         // of the previous packed-FP16 layout for the same VRAM budget.
@@ -386,9 +449,11 @@ impl VkExec {
         let qd = cfg.n_head * cfg.head_dim;
         let max_hdmd_k = cfg.n_embd.max(cfg.n_ff).max(qd).max(max_v_dim);
         let hdmd_buf = if hdmd.is_some() { mk(pb * max_hdmd_k)? } else { mk(4)? };
-        let all_tiled = g.tensors.iter().filter(|t| t.name.starts_with("blk.") && t.n_dims >= 2).all(|t| {
-            WType::from_ggml(t.ty).map(ocak_vk::has_tiled_qmm).unwrap_or(false)
-        });
+        let all_tiled = g
+            .tensors
+            .iter()
+            .filter(|t| t.name.starts_with("blk.") && t.n_dims >= 2)
+            .all(|t| WType::from_ggml(t.ty).map(ocak_vk::has_tiled_qmm).unwrap_or(false));
         let prefill_chunk = if all_tiled { pb } else { SLOW_PREFILL_CHUNK };
         Ok(Self {
             prefill_chunk,
@@ -447,7 +512,9 @@ impl VkExec {
 }
 
 impl Executor for VkExec {
-    fn name(&self) -> String { format!("vulkan ({})", self.ctx.device_name()) }
+    fn name(&self) -> String {
+        format!("vulkan ({})", self.ctx.device_name())
+    }
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
         for l in &self.layers {
@@ -470,7 +537,17 @@ impl Executor for VkExec {
     }
 
     fn forward_argmax(&mut self, token: u32, pos: usize, page_table: &[u32]) -> Result<Option<u32>, EngineError> {
-        self.forward_inner(Some(token), None, pos, page_table, Out { logits: true, hidden: false }, true)
+        self.forward_inner(
+            Some(token),
+            None,
+            pos,
+            page_table,
+            Out {
+                logits: true,
+                hidden: false,
+            },
+            true,
+        )
     }
 
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
@@ -486,12 +563,19 @@ impl Executor for VkExec {
         self.upload_pt(page_table)?;
 
         // Keep each single vkQueueSubmit well below Linux amdgpu's 2s TDR timeout on 27B+ models
-        let chunk_max = std::env::var("OCAK_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(self.prefill_chunk).clamp(1, self.prefill_max);
+        let chunk_max = std::env::var("OCAK_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(self.prefill_chunk)
+            .clamp(1, self.prefill_max);
         let mut offset = 0usize;
         while offset < tokens.len() {
             let chunk = &tokens[offset..(offset + chunk_max).min(tokens.len())];
             let is_last_chunk = offset + chunk.len() == tokens.len();
-            let chunk_out = Out { logits: is_last_chunk && out.logits, hidden: is_last_chunk && out.hidden };
+            let chunk_out = Out {
+                logits: is_last_chunk && out.logits,
+                hidden: is_last_chunk && out.hidden,
+            };
             self.forward_batch_chunk(chunk, pos0 + offset, chunk_out, None)?;
             offset += chunk.len();
         }
@@ -509,7 +593,15 @@ impl Executor for VkExec {
             return Ok(Vec::new());
         }
         if tokens.len() == 1 {
-            self.forward(tokens[0], pos0, page_table, Out { logits: out.logits, hidden: true })?;
+            self.forward(
+                tokens[0],
+                pos0,
+                page_table,
+                Out {
+                    logits: out.logits,
+                    hidden: true,
+                },
+            )?;
             return Ok(vec![self.hidden.clone()]);
         }
         if page_table.len() > self.max_pages {
@@ -517,13 +609,20 @@ impl Executor for VkExec {
         }
         self.upload_pt(page_table)?;
 
-        let chunk_max = std::env::var("OCAK_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(self.prefill_chunk).clamp(1, self.prefill_max);
+        let chunk_max = std::env::var("OCAK_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(self.prefill_chunk)
+            .clamp(1, self.prefill_max);
         let mut hiddens = Vec::with_capacity(tokens.len());
         let mut offset = 0usize;
         while offset < tokens.len() {
             let chunk = &tokens[offset..(offset + chunk_max).min(tokens.len())];
             let is_last_chunk = offset + chunk.len() == tokens.len();
-            let chunk_out = Out { logits: is_last_chunk && out.logits, hidden: is_last_chunk && out.hidden };
+            let chunk_out = Out {
+                logits: is_last_chunk && out.logits,
+                hidden: is_last_chunk && out.hidden,
+            };
             self.forward_batch_chunk(chunk, pos0 + offset, chunk_out, Some(&mut hiddens))?;
             offset += chunk.len();
         }
@@ -538,7 +637,15 @@ impl Executor for VkExec {
         tail: usize,
     ) -> Result<Vec<Vec<f32>>, EngineError> {
         self.hidden_tail = Some(tail.max(1));
-        let res = self.forward_batch_collect_hiddens(tokens, pos0, page_table, Out { logits: true, hidden: true });
+        let res = self.forward_batch_collect_hiddens(
+            tokens,
+            pos0,
+            page_table,
+            Out {
+                logits: true,
+                hidden: true,
+            },
+        );
         self.hidden_tail = None;
         res
     }
@@ -567,7 +674,9 @@ impl Executor for VkExec {
         pos0: usize,
         page_table: &[u32],
     ) -> Result<Option<([u32; 2], [Vec<f32>; 2])>, EngineError> {
-        let Some((idx, mut hs)) = self.forward_verify_argmax(&tokens, pos0, page_table)? else { return Ok(None) };
+        let Some((idx, mut hs)) = self.forward_verify_argmax(&tokens, pos0, page_table)? else {
+            return Ok(None);
+        };
         let h1 = hs.pop().unwrap();
         let h0 = hs.pop().unwrap();
         Ok(Some(([idx[0], idx[1]], [h0, h1])))
@@ -594,7 +703,16 @@ impl Executor for VkExec {
         rec.set_defer_barriers(true);
         self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All);
         for t in 0..n as u64 {
-            rec.rms_norm(&self.x, t * ne as u64, &self.out_norm, 0, &self.hidden_buf2, t * ne as u64, ne, c.eps);
+            rec.rms_norm(
+                &self.x,
+                t * ne as u64,
+                &self.out_norm,
+                0,
+                &self.hidden_buf2,
+                t * ne as u64,
+                ne,
+                c.eps,
+            );
         }
         rec.barrier();
         let w = self.output.as_ref().unwrap_or(&self.embd);
@@ -603,7 +721,11 @@ impl Executor for VkExec {
         rec.barrier();
         let mut l_all = vec![0f32; n * c.n_vocab];
         let mut h_all = vec![0f32; n * c.n_embd];
-        rec.finish_and_read(&mut [(&self.logits_buf2, 0, bytemuck::cast_slice_mut(&mut l_all)), (&self.hidden_buf2, 0, bytemuck::cast_slice_mut(&mut h_all))]).map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.finish_and_read(&mut [
+            (&self.logits_buf2, 0, bytemuck::cast_slice_mut(&mut l_all)),
+            (&self.hidden_buf2, 0, bytemuck::cast_slice_mut(&mut h_all)),
+        ])
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
         let ls: Vec<Vec<f32>> = l_all.chunks(c.n_vocab).map(|l| l.to_vec()).collect();
         let hs: Vec<Vec<f32>> = h_all.chunks(c.n_embd).map(|h| h.to_vec()).collect();
         self.hidden.copy_from_slice(&hs[n - 1]);
@@ -632,7 +754,16 @@ impl Executor for VkExec {
         rec.set_defer_barriers(true);
         self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All);
         for t in 0..n as u64 {
-            rec.rms_norm(&self.x, t * ne as u64, &self.out_norm, 0, &self.hidden_buf2, t * ne as u64, ne, c.eps);
+            rec.rms_norm(
+                &self.x,
+                t * ne as u64,
+                &self.out_norm,
+                0,
+                &self.hidden_buf2,
+                t * ne as u64,
+                ne,
+                c.eps,
+            );
         }
         rec.barrier();
         let w = self.output.as_ref().unwrap_or(&self.embd);
@@ -642,12 +773,22 @@ impl Executor for VkExec {
         // Greedy: argmax of each row on the device; only n indices and the hidden states cross
         // PCIe instead of n x n_vocab logits.
         for t in 0..n as u32 {
-            rec.argmax_at(&self.logits_buf2, t as u64 * c.n_vocab as u64, &self.argmax_buf, t, c.n_vocab as u32);
+            rec.argmax_at(
+                &self.logits_buf2,
+                t as u64 * c.n_vocab as u64,
+                &self.argmax_buf,
+                t,
+                c.n_vocab as u32,
+            );
         }
         rec.barrier();
         let mut idx = vec![0u32; n];
         let mut h_all = vec![0f32; n * c.n_embd];
-        rec.finish_and_read(&mut [(&self.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx)), (&self.hidden_buf2, 0, bytemuck::cast_slice_mut(&mut h_all))]).map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.finish_and_read(&mut [
+            (&self.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx)),
+            (&self.hidden_buf2, 0, bytemuck::cast_slice_mut(&mut h_all)),
+        ])
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
         let hs: Vec<Vec<f32>> = h_all.chunks(c.n_embd).map(|h| h.to_vec()).collect();
         self.hidden.copy_from_slice(&hs[n - 1]);
         Ok(Some((idx, hs)))
@@ -684,7 +825,9 @@ impl Executor for VkExec {
     }
 
     fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
-        let Some(snaps) = self.rec_snaps.as_ref() else { return Ok(()); };
+        let Some(snaps) = self.rec_snaps.as_ref() else {
+            return Ok(());
+        };
         if snaps.is_empty() {
             return Ok(());
         }
@@ -714,7 +857,12 @@ impl Executor for VkExec {
 
     fn max_verify_drafts(&self) -> usize {
         // ShortConv layers keep a single rollback snapshot, and only the Vulkan 2-token verify takes it.
-        if self.cfg.layer_kinds.iter().any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. })) {
+        if self
+            .cfg
+            .layer_kinds
+            .iter()
+            .any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. }))
+        {
             1
         } else {
             3
@@ -751,7 +899,16 @@ impl Executor for VkExec {
         if self.slot_scratch.is_none() {
             let (mut qkv, mut al, mut be, mut conv, mut dn) = (0u64, 0u64, 0u64, 0u64, 0u64);
             for l in &self.layers {
-                if let VkMixer::DeltaNet { wqkv, walpha, wbeta, n_v_heads, state_dim, conv_ch, .. } = &l.mixer {
+                if let VkMixer::DeltaNet {
+                    wqkv,
+                    walpha,
+                    wbeta,
+                    n_v_heads,
+                    state_dim,
+                    conv_ch,
+                    ..
+                } = &l.mixer
+                {
                     qkv = qkv.max(wqkv.m as u64);
                     al = al.max(walpha.m as u64);
                     be = be.max(wbeta.m as u64);
@@ -874,8 +1031,7 @@ impl Executor for VkExec {
             return Ok(None);
         }
         if self.cfg.is_hybrid {
-            let ready = self.slot_scratch.is_some()
-                && slots.iter().all(|s| matches!(self.slot_states.get(s.rec_slot), Some(Some(_))));
+            let ready = self.slot_scratch.is_some() && slots.iter().all(|s| matches!(self.slot_states.get(s.rec_slot), Some(Some(_))));
             if !ready {
                 return Ok(None);
             }
@@ -896,7 +1052,10 @@ impl Executor for VkExec {
             let need_alloc = self.multi_logits_buf.as_ref().is_none_or(|(cap, _)| *cap < slots.len());
             if need_alloc {
                 let cap = slots.len().max(8);
-                let buf = self.ctx.create_device_buffer((cap * self.cfg.n_vocab * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()))?;
+                let buf = self
+                    .ctx
+                    .create_device_buffer((cap * self.cfg.n_vocab * 4) as u64)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
                 self.multi_logits_buf = Some((cap, buf));
             }
         }
@@ -916,7 +1075,16 @@ impl Executor for VkExec {
 
         if !self.layers.is_empty() {
             for b in 0..slots.len() {
-                rec.rms_norm(&self.x, (b * c.n_embd) as u64, &self.layers[0].attn_norm, 0, &self.xn, (b * c.n_embd) as u64, ne, c.eps);
+                rec.rms_norm(
+                    &self.x,
+                    (b * c.n_embd) as u64,
+                    &self.layers[0].attn_norm,
+                    0,
+                    &self.xn,
+                    (b * c.n_embd) as u64,
+                    ne,
+                    c.eps,
+                );
             }
             rec.barrier();
         }
@@ -926,7 +1094,13 @@ impl Executor for VkExec {
             if !matches!(l.mixer, VkMixer::FullAttn { .. }) {
                 let sc = self.slot_scratch.as_ref().unwrap();
                 match &l.mixer {
-                    VkMixer::ShortConv { in_proj, out_proj, conv_w, l_cache, .. } => {
+                    VkMixer::ShortConv {
+                        in_proj,
+                        out_proj,
+                        conv_w,
+                        l_cache,
+                        ..
+                    } => {
                         let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, batch, in_proj.hadamard, None);
                         rec.qmm(in_proj.ty, &in_proj.buf, 0, xin, xoff, &self.bcx, 0, in_proj.k, in_proj.m, batch);
                         rec.barrier();
@@ -943,7 +1117,23 @@ impl Executor for VkExec {
                         rec.qmm(out_proj.ty, &out_proj.buf, 0, oin, ooff, &self.o, 0, out_proj.k, out_proj.m, batch);
                         rec.barrier();
                     }
-                    VkMixer::DeltaNet { wqkv, wgate, walpha, wbeta, wout, conv_w, dt_bias, ssm_a, ssm_norm, n_k_heads, n_v_heads, state_dim, k_conv, conv_ch, .. } => {
+                    VkMixer::DeltaNet {
+                        wqkv,
+                        wgate,
+                        walpha,
+                        wbeta,
+                        wout,
+                        conv_w,
+                        dt_bias,
+                        ssm_a,
+                        ssm_norm,
+                        n_k_heads,
+                        n_v_heads,
+                        state_dim,
+                        k_conv,
+                        conv_ch,
+                        ..
+                    } => {
                         let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, batch, wqkv.hadamard || wgate.hadamard, None);
                         let (ain, aoff) = if walpha.hadamard { (xin, xoff) } else { (&self.xn, 0) };
                         let (bin, boff) = if wbeta.hadamard { (xin, xoff) } else { (&self.xn, 0) };
@@ -964,12 +1154,34 @@ impl Executor for VkExec {
                             rec.barrier();
                             rec.ssm_conv_silu_batch(&sc.qkv_raw, conv_w, cs, &sc.qkv_conv, *conv_ch, *k_conv, 1);
                             rec.barrier();
-                            rec.deltanet_step_batch(&sc.qkv_conv, &sc.alpha, &sc.beta, dt_bias, ssm_a, ss, &sc.dn_out, *n_k_heads, *n_v_heads, *state_dim, c.eps, 1);
+                            rec.deltanet_step_batch(
+                                &sc.qkv_conv,
+                                &sc.alpha,
+                                &sc.beta,
+                                dt_bias,
+                                ssm_a,
+                                ss,
+                                &sc.dn_out,
+                                *n_k_heads,
+                                *n_v_heads,
+                                *state_dim,
+                                c.eps,
+                                1,
+                            );
                             rec.barrier();
                             rec.copy(&sc.dn_out, 0, &self.dn_out, b as u64 * dn_row, dn_row as u32);
                             rec.barrier();
                         }
-                        rec.gated_rms_norm_batch(&self.dn_out, ssm_norm, &self.z_buf, &self.dn_norm, *n_v_heads, *state_dim, c.eps, batch);
+                        rec.gated_rms_norm_batch(
+                            &self.dn_out,
+                            ssm_norm,
+                            &self.z_buf,
+                            &self.dn_norm,
+                            *n_v_heads,
+                            *state_dim,
+                            c.eps,
+                            batch,
+                        );
                         rec.barrier();
                         let perm = wout.gdn_v_perm.then_some((*n_k_heads, *n_v_heads / *n_k_heads, *state_dim));
                         let (oin, ooff) = self.prepare_hadamard(&mut rec, &self.dn_norm, 0, wout.k, batch, wout.hadamard, perm);
@@ -980,7 +1192,25 @@ impl Executor for VkExec {
                 }
                 rec_idx += 1;
             }
-            if let VkMixer::FullAttn { wq, wk, wv, wo, bq, bk, bv, q_norm, k_norm, gated_q, n_head_kv, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate_w } = &l.mixer {
+            if let VkMixer::FullAttn {
+                wq,
+                wk,
+                wv,
+                wo,
+                bq,
+                bk,
+                bv,
+                q_norm,
+                k_norm,
+                gated_q,
+                n_head_kv,
+                kv_layer_idx,
+                sliding_window,
+                rope_base,
+                use_rope_factors,
+                head_gate_w,
+            } = &l.mixer
+            {
                 let kv_dim = (*n_head_kv as usize) * c.head_dim;
                 let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, batch, wq.hadamard || wk.hadamard || wv.hadamard, None);
                 if *gated_q {
@@ -1001,30 +1231,80 @@ impl Executor for VkExec {
                 }
                 if bq.is_some() || bk.is_some() || bv.is_some() {
                     for b in 0..slots.len() {
-                        if let Some(bias) = bq { rec.add(&self.q, (b * qd as usize) as u64, bias, 0, qd); }
-                        if let Some(bias) = bk { rec.add(&self.k, (b * kv_dim) as u64, bias, 0, wk.m); }
-                        if let Some(bias) = bv { rec.add(&self.v, (b * kv_dim) as u64, bias, 0, wv.m); }
+                        if let Some(bias) = bq {
+                            rec.add(&self.q, (b * qd as usize) as u64, bias, 0, qd);
+                        }
+                        if let Some(bias) = bk {
+                            rec.add(&self.k, (b * kv_dim) as u64, bias, 0, wk.m);
+                        }
+                        if let Some(bias) = bv {
+                            rec.add(&self.v, (b * kv_dim) as u64, bias, 0, wv.m);
+                        }
                     }
                     rec.barrier();
                 }
                 if q_norm.is_some() || k_norm.is_some() {
                     for b in 0..slots.len() {
-                        if let Some(qn) = q_norm { rec.rms_norm_heads(&self.q, (b * qd as usize) as u64, qn, c.n_head as u32, c.head_dim as u32, c.eps); }
-                        if let Some(kn) = k_norm { rec.rms_norm_heads(&self.k, (b * kv_dim) as u64, kn, *n_head_kv, c.head_dim as u32, c.eps); }
+                        if let Some(qn) = q_norm {
+                            rec.rms_norm_heads(&self.q, (b * qd as usize) as u64, qn, c.n_head as u32, c.head_dim as u32, c.eps);
+                        }
+                        if let Some(kn) = k_norm {
+                            rec.rms_norm_heads(&self.k, (b * kv_dim) as u64, kn, *n_head_kv, c.head_dim as u32, c.eps);
+                        }
                     }
                     rec.barrier();
                 }
                 for (b, s) in slots.iter().enumerate() {
-                    rec.rope_ext(&self.q, (b * qd as usize) as u64, &self.k, (b * kv_dim) as u64, &self.rope_factors, *use_rope_factors, c.n_head as u32, *n_head_kv, c.head_dim as u32, c.n_rot as u32, s.pos as u32, *rope_base, c.rope_mode);
+                    rec.rope_ext(
+                        &self.q,
+                        (b * qd as usize) as u64,
+                        &self.k,
+                        (b * kv_dim) as u64,
+                        &self.rope_factors,
+                        *use_rope_factors,
+                        c.n_head as u32,
+                        *n_head_kv,
+                        c.head_dim as u32,
+                        c.n_rot as u32,
+                        s.pos as u32,
+                        *rope_base,
+                        c.rope_mode,
+                    );
                 }
                 rec.barrier();
                 let kv_off = *kv_layer_idx as u64 * self.layer_stride;
                 for (b, s) in slots.iter().enumerate() {
-                    rec.kv_write(&self.k, (b * kv_dim) as u64, &self.v, (b * kv_dim) as u64, &self.kv, kv_off, &self.pt_buf, pt_offs[b], s.pos as u32, kv_dim as u32, c.head_dim as u32);
+                    rec.kv_write(
+                        &self.k,
+                        (b * kv_dim) as u64,
+                        &self.v,
+                        (b * kv_dim) as u64,
+                        &self.kv,
+                        kv_off,
+                        &self.pt_buf,
+                        pt_offs[b],
+                        s.pos as u32,
+                        kv_dim as u32,
+                        c.head_dim as u32,
+                    );
                 }
                 rec.barrier();
                 for (b, s) in slots.iter().enumerate() {
-                    rec.attention_swa(&self.q, (b * qd as usize) as u64, &self.kv, kv_off, &self.pt_buf, pt_offs[b], &self.attn, (b * qd as usize) as u64, c.n_head as u32, *n_head_kv, c.head_dim as u32, s.pos as u32, *sliding_window);
+                    rec.attention_swa(
+                        &self.q,
+                        (b * qd as usize) as u64,
+                        &self.kv,
+                        kv_off,
+                        &self.pt_buf,
+                        pt_offs[b],
+                        &self.attn,
+                        (b * qd as usize) as u64,
+                        c.n_head as u32,
+                        *n_head_kv,
+                        c.head_dim as u32,
+                        s.pos as u32,
+                        *sliding_window,
+                    );
                 }
                 rec.barrier();
                 if *gated_q {
@@ -1046,7 +1326,18 @@ impl Executor for VkExec {
                 rec.barrier();
             }
             for b in 0..slots.len() {
-                rec.add_rms_norm(&self.x, (b * c.n_embd) as u64, &self.o, (b * c.n_embd) as u64, &l.ffn_norm, 0, &self.xn, (b * c.n_embd) as u64, ne, c.eps);
+                rec.add_rms_norm(
+                    &self.x,
+                    (b * c.n_embd) as u64,
+                    &self.o,
+                    (b * c.n_embd) as u64,
+                    &l.ffn_norm,
+                    0,
+                    &self.xn,
+                    (b * c.n_embd) as u64,
+                    ne,
+                    c.eps,
+                );
             }
             rec.barrier();
             let (fin, foff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
@@ -1066,12 +1357,34 @@ impl Executor for VkExec {
             }
             if li + 1 < self.layers.len() {
                 for b in 0..slots.len() {
-                    rec.add_rms_norm(&self.x, (b * c.n_embd) as u64, &self.o, (b * c.n_embd) as u64, &self.layers[li + 1].attn_norm, 0, &self.xn, (b * c.n_embd) as u64, ne, c.eps);
+                    rec.add_rms_norm(
+                        &self.x,
+                        (b * c.n_embd) as u64,
+                        &self.o,
+                        (b * c.n_embd) as u64,
+                        &self.layers[li + 1].attn_norm,
+                        0,
+                        &self.xn,
+                        (b * c.n_embd) as u64,
+                        ne,
+                        c.eps,
+                    );
                 }
                 rec.barrier();
             } else {
                 for b in 0..slots.len() {
-                    rec.add_rms_norm(&self.x, (b * c.n_embd) as u64, &self.o, (b * c.n_embd) as u64, &self.out_norm, 0, &self.xn, (b * c.n_embd) as u64, ne, c.eps);
+                    rec.add_rms_norm(
+                        &self.x,
+                        (b * c.n_embd) as u64,
+                        &self.o,
+                        (b * c.n_embd) as u64,
+                        &self.out_norm,
+                        0,
+                        &self.xn,
+                        (b * c.n_embd) as u64,
+                        ne,
+                        c.eps,
+                    );
                 }
                 rec.barrier();
             }
@@ -1090,7 +1403,9 @@ impl Executor for VkExec {
         rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
 
         let mut all = vec![0f32; slots.len() * c.n_vocab];
-        self.ctx.download(lbuf, 0, bytemuck::cast_slice_mut(&mut all)).map_err(|e| EngineError::Backend(e.to_string()))?;
+        self.ctx
+            .download(lbuf, 0, bytemuck::cast_slice_mut(&mut all))
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
         let out: Vec<Vec<f32>> = all.chunks_exact(c.n_vocab).map(|ch| ch.to_vec()).collect();
         Ok(Some(out))
     }
@@ -1140,8 +1455,12 @@ impl Executor for VkExec {
             .map_err(|e| EngineError::Backend(e.to_string()))
     }
 
-    fn logits(&self) -> &[f32] { &self.logits }
-    fn hidden(&self) -> &[f32] { &self.hidden }
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+    fn hidden(&self) -> &[f32] {
+        &self.hidden
+    }
 }
 
 impl VkExec {
@@ -1154,7 +1473,11 @@ impl VkExec {
         let mut idx = 0usize;
         for l in &self.layers {
             let mut cp = |work: &Buffer, held: &Buffer| {
-                if to_slot { rec.copy_buf_bytes(work, held, work.size()) } else { rec.copy_buf_bytes(held, work, work.size()) }
+                if to_slot {
+                    rec.copy_buf_bytes(work, held, work.size())
+                } else {
+                    rec.copy_buf_bytes(held, work, work.size())
+                }
             };
             match &l.mixer {
                 VkMixer::ShortConv { state, .. } => {
@@ -1198,18 +1521,39 @@ impl VkExec {
             return (src, src_off);
         }
         let signs = self.hdmd_signs.get(&k).map(|b| b.as_ref());
-        rec.hadamard(src, src_off, signs, &self.hdmd_buf, 0, k, self.hdmd_block_size, batch, false, gdn_perm);
+        rec.hadamard(
+            src,
+            src_off,
+            signs,
+            &self.hdmd_buf,
+            0,
+            k,
+            self.hdmd_block_size,
+            batch,
+            false,
+            gdn_perm,
+        );
         rec.barrier();
         (&self.hdmd_buf, 0)
     }
 
-    fn forward_inner(&mut self, token: Option<u32>, embd: Option<&[f32]>, pos: usize, page_table: &[u32], out: Out, gpu_argmax: bool) -> Result<Option<u32>, EngineError> {
+    fn forward_inner(
+        &mut self,
+        token: Option<u32>,
+        embd: Option<&[f32]>,
+        pos: usize,
+        page_table: &[u32],
+        out: Out,
+        gpu_argmax: bool,
+    ) -> Result<Option<u32>, EngineError> {
         if page_table.len() > self.max_pages {
             return Err(EngineError::Context("page table exceeds GPU capacity".into()));
         }
         self.upload_pt(page_table)?;
         if let Some(e) = embd {
-            self.ctx.upload(&self.x, 0, bytemuck::cast_slice(e)).map_err(|er| EngineError::Backend(er.to_string()))?;
+            self.ctx
+                .upload(&self.x, 0, bytemuck::cast_slice(e))
+                .map_err(|er| EngineError::Backend(er.to_string()))?;
         }
 
         let c = &self.cfg;
@@ -1229,7 +1573,24 @@ impl VkExec {
 
         for (li, l) in self.layers.iter().enumerate() {
             match &l.mixer {
-                VkMixer::FullAttn { wq, wk, wv, wo, bq, bk, bv, q_norm, k_norm, gated_q, n_head_kv, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate_w } => {
+                VkMixer::FullAttn {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    bq,
+                    bk,
+                    bv,
+                    q_norm,
+                    k_norm,
+                    gated_q,
+                    n_head_kv,
+                    kv_layer_idx,
+                    sliding_window,
+                    rope_base,
+                    use_rope_factors,
+                    head_gate_w,
+                } => {
                     let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, 1, wq.hadamard || wk.hadamard || wv.hadamard, None);
                     if *gated_q {
                         rec.qmv(wq.ty, &wq.buf, 0, xin, xoff, &self.qg, 0, wq.k, wq.m);
@@ -1248,22 +1609,72 @@ impl VkExec {
                         rec.barrier();
                     }
                     if bq.is_some() || bk.is_some() || bv.is_some() {
-                        if let Some(b) = bq { rec.add(&self.q, 0, b, 0, (c.n_head * c.head_dim) as u32); }
-                        if let Some(b) = bk { rec.add(&self.k, 0, b, 0, wk.m); }
-                        if let Some(b) = bv { rec.add(&self.v, 0, b, 0, wv.m); }
+                        if let Some(b) = bq {
+                            rec.add(&self.q, 0, b, 0, (c.n_head * c.head_dim) as u32);
+                        }
+                        if let Some(b) = bk {
+                            rec.add(&self.k, 0, b, 0, wk.m);
+                        }
+                        if let Some(b) = bv {
+                            rec.add(&self.v, 0, b, 0, wv.m);
+                        }
                         rec.barrier();
                     }
                     if q_norm.is_some() || k_norm.is_some() {
-                        if let Some(qn) = q_norm { rec.rms_norm_heads(&self.q, 0, qn, c.n_head as u32, c.head_dim as u32, c.eps); }
-                        if let Some(kn) = k_norm { rec.rms_norm_heads(&self.k, 0, kn, *n_head_kv, c.head_dim as u32, c.eps); }
+                        if let Some(qn) = q_norm {
+                            rec.rms_norm_heads(&self.q, 0, qn, c.n_head as u32, c.head_dim as u32, c.eps);
+                        }
+                        if let Some(kn) = k_norm {
+                            rec.rms_norm_heads(&self.k, 0, kn, *n_head_kv, c.head_dim as u32, c.eps);
+                        }
                         rec.barrier();
                     }
-                    rec.rope_ext(&self.q, 0, &self.k, 0, &self.rope_factors, *use_rope_factors, c.n_head as u32, *n_head_kv, c.head_dim as u32, c.n_rot as u32, pos as u32, *rope_base, c.rope_mode);
+                    rec.rope_ext(
+                        &self.q,
+                        0,
+                        &self.k,
+                        0,
+                        &self.rope_factors,
+                        *use_rope_factors,
+                        c.n_head as u32,
+                        *n_head_kv,
+                        c.head_dim as u32,
+                        c.n_rot as u32,
+                        pos as u32,
+                        *rope_base,
+                        c.rope_mode,
+                    );
                     rec.barrier();
                     let kv_off = *kv_layer_idx as u64 * self.layer_stride;
-                    rec.kv_write(&self.k, 0, &self.v, 0, &self.kv, kv_off, &self.pt_buf, 0, pos as u32, *n_head_kv * c.head_dim as u32, c.head_dim as u32);
+                    rec.kv_write(
+                        &self.k,
+                        0,
+                        &self.v,
+                        0,
+                        &self.kv,
+                        kv_off,
+                        &self.pt_buf,
+                        0,
+                        pos as u32,
+                        *n_head_kv * c.head_dim as u32,
+                        c.head_dim as u32,
+                    );
                     rec.barrier();
-                    rec.attention_swa(&self.q, 0, &self.kv, kv_off, &self.pt_buf, 0, &self.attn, 0, c.n_head as u32, *n_head_kv, c.head_dim as u32, pos as u32, *sliding_window);
+                    rec.attention_swa(
+                        &self.q,
+                        0,
+                        &self.kv,
+                        kv_off,
+                        &self.pt_buf,
+                        0,
+                        &self.attn,
+                        0,
+                        c.n_head as u32,
+                        *n_head_kv,
+                        c.head_dim as u32,
+                        pos as u32,
+                        *sliding_window,
+                    );
                     rec.barrier();
                     if *gated_q {
                         rec.mul_sigmoid(&self.attn, &self.q_gate, (c.n_head * c.head_dim) as u32);
@@ -1277,7 +1688,13 @@ impl VkExec {
                     rec.qmv(wo.ty, &wo.buf, 0, oin, ooff, &self.o, 0, wo.k, wo.m);
                     rec.barrier();
                 }
-                VkMixer::ShortConv { in_proj, out_proj, conv_w, state, l_cache } => {
+                VkMixer::ShortConv {
+                    in_proj,
+                    out_proj,
+                    conv_w,
+                    state,
+                    l_cache,
+                } => {
                     let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, 1, in_proj.hadamard, None);
                     rec.qmv(in_proj.ty, &in_proj.buf, 0, xin, xoff, &self.bcx, 0, in_proj.k, in_proj.m);
                     rec.barrier();
@@ -1288,8 +1705,22 @@ impl VkExec {
                     rec.barrier();
                 }
                 VkMixer::DeltaNet {
-                    wqkv, wgate, walpha, wbeta, wout, conv_w, dt_bias, ssm_a, ssm_norm,
-                    conv_state, ssm_state, n_k_heads, n_v_heads, state_dim, k_conv, conv_ch,
+                    wqkv,
+                    wgate,
+                    walpha,
+                    wbeta,
+                    wout,
+                    conv_w,
+                    dt_bias,
+                    ssm_a,
+                    ssm_norm,
+                    conv_state,
+                    ssm_state,
+                    n_k_heads,
+                    n_v_heads,
+                    state_dim,
+                    k_conv,
+                    conv_ch,
                 } => {
                     let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, 1, wqkv.hadamard || wgate.hadamard, None);
                     let (ain, aoff) = if walpha.hadamard { (xin, xoff) } else { (&self.xn, 0) };
@@ -1301,7 +1732,19 @@ impl VkExec {
                     rec.barrier();
                     rec.ssm_conv_silu(&self.qkv_raw, conv_w, conv_state, &self.qkv_conv, *conv_ch, *k_conv);
                     rec.barrier();
-                    rec.deltanet_step(&self.qkv_conv, &self.alpha_buf, &self.beta_buf, dt_bias, ssm_a, ssm_state, &self.dn_out, *n_k_heads, *n_v_heads, *state_dim, c.eps);
+                    rec.deltanet_step(
+                        &self.qkv_conv,
+                        &self.alpha_buf,
+                        &self.beta_buf,
+                        dt_bias,
+                        ssm_a,
+                        ssm_state,
+                        &self.dn_out,
+                        *n_k_heads,
+                        *n_v_heads,
+                        *state_dim,
+                        c.eps,
+                    );
                     rec.barrier();
                     rec.gated_rms_norm(&self.dn_out, ssm_norm, &self.z_buf, &self.dn_norm, *n_v_heads, *state_dim, c.eps);
                     rec.barrier();
@@ -1380,7 +1823,9 @@ impl VkExec {
         if self.pt_last.len() >= page_table.len() && self.pt_last[..page_table.len()] == *page_table {
             return Ok(());
         }
-        self.ctx.upload(&self.pt_buf, 0, bytemuck::cast_slice(page_table)).map_err(|e| EngineError::Backend(e.to_string()))?;
+        self.ctx
+            .upload(&self.pt_buf, 0, bytemuck::cast_slice(page_table))
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
         if self.pt_last.len() < page_table.len() {
             self.pt_last.resize(page_table.len(), 0);
         }
@@ -1394,14 +1839,23 @@ impl VkExec {
             for l in &self.layers {
                 match &l.mixer {
                     VkMixer::ShortConv { state, .. } => {
-                        let b = self.ctx.create_device_buffer(state.size()).map_err(|e| EngineError::Backend(e.to_string()))?;
+                        let b = self
+                            .ctx
+                            .create_device_buffer(state.size())
+                            .map_err(|e| EngineError::Backend(e.to_string()))?;
                         snaps.push((b, None));
                     }
                     VkMixer::DeltaNet { conv_state, ssm_state, .. } => {
                         // MAX_VERIFY - 1 rollback slots (after each verified token but the last).
                         let n = (MAX_VERIFY - 1) as u64;
-                        let b1 = self.ctx.create_device_buffer(n * conv_state.size()).map_err(|e| EngineError::Backend(e.to_string()))?;
-                        let b2 = self.ctx.create_device_buffer(n * ssm_state.size()).map_err(|e| EngineError::Backend(e.to_string()))?;
+                        let b1 = self
+                            .ctx
+                            .create_device_buffer(n * conv_state.size())
+                            .map_err(|e| EngineError::Backend(e.to_string()))?;
+                        let b2 = self
+                            .ctx
+                            .create_device_buffer(n * ssm_state.size())
+                            .map_err(|e| EngineError::Backend(e.to_string()))?;
                         snaps.push((b1, Some(b2)));
                     }
                     VkMixer::FullAttn { .. } => {}
@@ -1488,10 +1942,14 @@ impl VkExec {
                 self.hidden.copy_from_slice(&batch_h[last..last + c.n_embd]);
             }
         } else if out.hidden {
-            self.ctx.download(&self.hidden_buf, 0, bytemuck::cast_slice_mut(&mut self.hidden)).map_err(|e| EngineError::Backend(e.to_string()))?;
+            self.ctx
+                .download(&self.hidden_buf, 0, bytemuck::cast_slice_mut(&mut self.hidden))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
         }
         if out.logits {
-            self.ctx.download(&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut self.logits)).map_err(|e| EngineError::Backend(e.to_string()))?;
+            self.ctx
+                .download(&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut self.logits))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
         }
         Ok(())
     }
@@ -1499,13 +1957,24 @@ impl VkExec {
     /// Record layers `layers` of a batched forward pass (token embedding included when the
     /// range starts at layer 0). Activations live in GPU buffers, so consecutive ranges may be
     /// recorded into separate submits.
-    fn record_batch_layers(&self, rec: &mut ocak_vk::Recorder<'_>, chunk: &[u32], pos0: usize, snap_after_t0: bool, layers: std::ops::Range<usize>, last_ffn: LastFfn) {
+    fn record_batch_layers(
+        &self,
+        rec: &mut ocak_vk::Recorder<'_>,
+        chunk: &[u32],
+        pos0: usize,
+        snap_after_t0: bool,
+        layers: std::ops::Range<usize>,
+        last_ffn: LastFfn,
+    ) {
         let c = &self.cfg;
         let batch = chunk.len() as u32;
         let ne = c.n_embd as u32;
         let qd = (c.n_head * c.head_dim) as u32;
         // Recurrent-state snapshot slots are numbered over the non-attention layers.
-        let mut rec_snap_idx = self.layers[..layers.start].iter().filter(|l| !matches!(l.mixer, VkMixer::FullAttn { .. })).count();
+        let mut rec_snap_idx = self.layers[..layers.start]
+            .iter()
+            .filter(|l| !matches!(l.mixer, VkMixer::FullAttn { .. }))
+            .count();
 
         if layers.start == 0 {
             for (b, &tok) in chunk.iter().enumerate() {
@@ -1525,7 +1994,24 @@ impl VkExec {
                 rec.barrier();
             }
             match &l.mixer {
-                VkMixer::FullAttn { wq, wk, wv, wo, bq, bk, bv, q_norm, k_norm, gated_q, n_head_kv, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate_w } => {
+                VkMixer::FullAttn {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    bq,
+                    bk,
+                    bv,
+                    q_norm,
+                    k_norm,
+                    gated_q,
+                    n_head_kv,
+                    kv_layer_idx,
+                    sliding_window,
+                    rope_base,
+                    use_rope_factors,
+                    head_gate_w,
+                } => {
                     let kv_dim = (*n_head_kv as usize) * c.head_dim;
                     let (xin, xoff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, wq.hadamard || wk.hadamard || wv.hadamard, None);
                     if *gated_q {
@@ -1546,29 +2032,96 @@ impl VkExec {
                     }
                     if bq.is_some() || bk.is_some() || bv.is_some() {
                         for b in 0..chunk.len() {
-                            if let Some(bias) = bq { rec.add(&self.q, (b * qd as usize) as u64, bias, 0, qd); }
-                            if let Some(bias) = bk { rec.add(&self.k, (b * kv_dim) as u64, bias, 0, wk.m); }
-                            if let Some(bias) = bv { rec.add(&self.v, (b * kv_dim) as u64, bias, 0, wv.m); }
+                            if let Some(bias) = bq {
+                                rec.add(&self.q, (b * qd as usize) as u64, bias, 0, qd);
+                            }
+                            if let Some(bias) = bk {
+                                rec.add(&self.k, (b * kv_dim) as u64, bias, 0, wk.m);
+                            }
+                            if let Some(bias) = bv {
+                                rec.add(&self.v, (b * kv_dim) as u64, bias, 0, wv.m);
+                            }
                         }
                         rec.barrier();
                     }
                     if q_norm.is_some() || k_norm.is_some() {
-                        if let Some(qn) = q_norm { rec.rms_norm_heads_batch(&self.q, 0, qn, c.n_head as u32, c.head_dim as u32, c.eps, batch); }
-                        if let Some(kn) = k_norm { rec.rms_norm_heads_batch(&self.k, 0, kn, *n_head_kv, c.head_dim as u32, c.eps, batch); }
+                        if let Some(qn) = q_norm {
+                            rec.rms_norm_heads_batch(&self.q, 0, qn, c.n_head as u32, c.head_dim as u32, c.eps, batch);
+                        }
+                        if let Some(kn) = k_norm {
+                            rec.rms_norm_heads_batch(&self.k, 0, kn, *n_head_kv, c.head_dim as u32, c.eps, batch);
+                        }
                         rec.barrier();
                     }
-                    rec.rope_ext_batch(&self.q, 0, &self.k, 0, &self.rope_factors, *use_rope_factors, c.n_head as u32, *n_head_kv, c.head_dim as u32, c.n_rot as u32, pos0 as u32, *rope_base, c.rope_mode, batch);
+                    rec.rope_ext_batch(
+                        &self.q,
+                        0,
+                        &self.k,
+                        0,
+                        &self.rope_factors,
+                        *use_rope_factors,
+                        c.n_head as u32,
+                        *n_head_kv,
+                        c.head_dim as u32,
+                        c.n_rot as u32,
+                        pos0 as u32,
+                        *rope_base,
+                        c.rope_mode,
+                        batch,
+                    );
                     rec.barrier();
                     let kv_off = *kv_layer_idx as u64 * self.layer_stride;
-                    rec.kv_write_batch(&self.k, 0, &self.v, 0, &self.kv, kv_off, &self.pt_buf, 0, pos0 as u32, kv_dim as u32, c.head_dim as u32, batch);
+                    rec.kv_write_batch(
+                        &self.k,
+                        0,
+                        &self.v,
+                        0,
+                        &self.kv,
+                        kv_off,
+                        &self.pt_buf,
+                        0,
+                        pos0 as u32,
+                        kv_dim as u32,
+                        c.head_dim as u32,
+                        batch,
+                    );
                     rec.barrier();
                     if batch >= 16 {
-                        rec.attention_prefill(&self.q, 0, &self.kv, kv_off, &self.pt_buf, 0, &self.attn, 0, c.n_head as u32, *n_head_kv, c.head_dim as u32, pos0 as u32, *sliding_window, batch);
+                        rec.attention_prefill(
+                            &self.q,
+                            0,
+                            &self.kv,
+                            kv_off,
+                            &self.pt_buf,
+                            0,
+                            &self.attn,
+                            0,
+                            c.n_head as u32,
+                            *n_head_kv,
+                            c.head_dim as u32,
+                            pos0 as u32,
+                            *sliding_window,
+                            batch,
+                        );
                     } else {
                         // Small batches (speculative verify): per-token decode attention keeps
                         // split-K parallelism over long contexts.
                         for b in 0..chunk.len() {
-                            rec.attention_swa(&self.q, (b * qd as usize) as u64, &self.kv, kv_off, &self.pt_buf, 0, &self.attn, (b * qd as usize) as u64, c.n_head as u32, *n_head_kv, c.head_dim as u32, (pos0 + b) as u32, *sliding_window);
+                            rec.attention_swa(
+                                &self.q,
+                                (b * qd as usize) as u64,
+                                &self.kv,
+                                kv_off,
+                                &self.pt_buf,
+                                0,
+                                &self.attn,
+                                (b * qd as usize) as u64,
+                                c.n_head as u32,
+                                *n_head_kv,
+                                c.head_dim as u32,
+                                (pos0 + b) as u32,
+                                *sliding_window,
+                            );
                         }
                     }
                     rec.barrier();
@@ -1584,7 +2137,13 @@ impl VkExec {
                     rec.qmm(wo.ty, &wo.buf, 0, oin, ooff, &self.o, 0, wo.k, wo.m, batch);
                     rec.barrier();
                 }
-                VkMixer::ShortConv { in_proj, out_proj, conv_w, state, l_cache } => {
+                VkMixer::ShortConv {
+                    in_proj,
+                    out_proj,
+                    conv_w,
+                    state,
+                    l_cache,
+                } => {
                     let (xin, xoff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, in_proj.hadamard, None);
                     rec.qmm(in_proj.ty, &in_proj.buf, 0, xin, xoff, &self.bcx, 0, in_proj.k, in_proj.m, batch);
                     rec.barrier();
@@ -1612,8 +2171,22 @@ impl VkExec {
                     rec.barrier();
                 }
                 VkMixer::DeltaNet {
-                    wqkv, wgate, walpha, wbeta, wout, conv_w, dt_bias, ssm_a, ssm_norm,
-                    conv_state, ssm_state, n_k_heads, n_v_heads, state_dim, k_conv, conv_ch,
+                    wqkv,
+                    wgate,
+                    walpha,
+                    wbeta,
+                    wout,
+                    conv_w,
+                    dt_bias,
+                    ssm_a,
+                    ssm_norm,
+                    conv_state,
+                    ssm_state,
+                    n_k_heads,
+                    n_v_heads,
+                    state_dim,
+                    k_conv,
+                    conv_ch,
                 } => {
                     let (xin, xoff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, wqkv.hadamard || wgate.hadamard, None);
                     let (ain, aoff) = if walpha.hadamard { (xin, xoff) } else { (&self.xn, 0) };
@@ -1629,18 +2202,72 @@ impl VkExec {
                         // rejected drafts) to the snapshot slots from registers.
                         let snaps = self.rec_snaps.as_ref().unwrap();
                         let n = batch - 1;
-                        rec.ssm_conv_silu_batch_snap(&self.qkv_raw, conv_w, conv_state, &self.qkv_conv, *conv_ch, *k_conv, batch, Some((&snaps[rec_snap_idx].0, n)));
+                        rec.ssm_conv_silu_batch_snap(
+                            &self.qkv_raw,
+                            conv_w,
+                            conv_state,
+                            &self.qkv_conv,
+                            *conv_ch,
+                            *k_conv,
+                            batch,
+                            Some((&snaps[rec_snap_idx].0, n)),
+                        );
                         rec.barrier();
-                        rec.deltanet_step_batch_snap(&self.qkv_conv, &self.alpha_buf, &self.beta_buf, dt_bias, ssm_a, ssm_state, &self.dn_out, *n_k_heads, *n_v_heads, *state_dim, c.eps, batch, Some((snaps[rec_snap_idx].1.as_ref().unwrap(), n)));
+                        rec.deltanet_step_batch_snap(
+                            &self.qkv_conv,
+                            &self.alpha_buf,
+                            &self.beta_buf,
+                            dt_bias,
+                            ssm_a,
+                            ssm_state,
+                            &self.dn_out,
+                            *n_k_heads,
+                            *n_v_heads,
+                            *state_dim,
+                            c.eps,
+                            batch,
+                            Some((snaps[rec_snap_idx].1.as_ref().unwrap(), n)),
+                        );
                         rec.barrier();
-                        rec.gated_rms_norm_batch(&self.dn_out, ssm_norm, &self.z_buf, &self.dn_norm, *n_v_heads, *state_dim, c.eps, batch);
+                        rec.gated_rms_norm_batch(
+                            &self.dn_out,
+                            ssm_norm,
+                            &self.z_buf,
+                            &self.dn_norm,
+                            *n_v_heads,
+                            *state_dim,
+                            c.eps,
+                            batch,
+                        );
                         rec.barrier();
                     } else {
                         rec.ssm_conv_silu_batch(&self.qkv_raw, conv_w, conv_state, &self.qkv_conv, *conv_ch, *k_conv, batch);
                         rec.barrier();
-                        rec.deltanet_step_batch(&self.qkv_conv, &self.alpha_buf, &self.beta_buf, dt_bias, ssm_a, ssm_state, &self.dn_out, *n_k_heads, *n_v_heads, *state_dim, c.eps, batch);
+                        rec.deltanet_step_batch(
+                            &self.qkv_conv,
+                            &self.alpha_buf,
+                            &self.beta_buf,
+                            dt_bias,
+                            ssm_a,
+                            ssm_state,
+                            &self.dn_out,
+                            *n_k_heads,
+                            *n_v_heads,
+                            *state_dim,
+                            c.eps,
+                            batch,
+                        );
                         rec.barrier();
-                        rec.gated_rms_norm_batch(&self.dn_out, ssm_norm, &self.z_buf, &self.dn_norm, *n_v_heads, *state_dim, c.eps, batch);
+                        rec.gated_rms_norm_batch(
+                            &self.dn_out,
+                            ssm_norm,
+                            &self.z_buf,
+                            &self.dn_norm,
+                            *n_v_heads,
+                            *state_dim,
+                            c.eps,
+                            batch,
+                        );
                         rec.barrier();
                     }
                     rec_snap_idx += 1;
@@ -1657,7 +2284,11 @@ impl VkExec {
                 continue;
             }
             // LastRow: only the final row goes through the FFN (written to row 0 of xn / o).
-            let (rows, x_last) = if last_ffn == LastFfn::LastRow { (1u32, ((batch - 1) * ne) as u64) } else { (batch, 0) };
+            let (rows, x_last) = if last_ffn == LastFfn::LastRow {
+                (1u32, ((batch - 1) * ne) as u64)
+            } else {
+                (batch, 0)
+            };
             if let Some(pan) = &l.post_attn_norm {
                 rec.rms_norm_batch(&self.o, x_last, pan, 0, &self.o, x_last, ne, c.eps, rows);
                 rec.barrier();

@@ -7,10 +7,7 @@ use crate::exec::{EngineError, Executor, Out};
 use crate::hip_exec::hip_wtype;
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgmlType, GgufFile, TensorInfo};
-use ocak_hip::{
-    HipBuffer, HipContext, HipDenseOps, HipGraphExec, HipIqKernels, HipKernels, HipMoeOps,
-    HipStream, HipWType,
-};
+use ocak_hip::{HipBuffer, HipContext, HipDenseOps, HipGraphExec, HipIqKernels, HipKernels, HipMoeOps, HipStream, HipWType};
 use std::sync::Arc;
 
 const INK_HIP_PB: usize = 256;
@@ -172,12 +169,7 @@ fn req(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
         .ok_or_else(|| EngineError::Unsupported(format!("missing inkling tensor {name}")))
 }
 
-fn upload_mat(
-    ctx: &Arc<HipContext>,
-    g: &GgufFile,
-    name: &str,
-    prefer_vram: bool,
-) -> Result<HipMat, EngineError> {
+fn upload_mat(ctx: &Arc<HipContext>, g: &GgufFile, name: &str, prefer_vram: bool) -> Result<HipMat, EngineError> {
     let ti = req(g, name)?;
     let ty = hip_wtype(ti.ty)?;
     let k = ti.ne[0] as u32;
@@ -200,7 +192,14 @@ fn upload_mat(
             true,
         )
     };
-    Ok(HipMat { buf, ty, k, m, slice_bytes, in_gtt })
+    Ok(HipMat {
+        buf,
+        ty,
+        k,
+        m,
+        slice_bytes,
+        in_gtt,
+    })
 }
 
 fn proj_total(p: &InkHipPhys) -> usize {
@@ -255,9 +254,18 @@ impl InklingHipExec {
         let situ_lin_beta = g.arch_f64("activation.situ_linear_beta").unwrap_or(25.0) as f32;
         let softcap = g.arch_f64("final_logit_softcapping").unwrap_or(30.0) as f32;
 
-        let head_arr = g.ints("inkling2_loop.attention.head_count").map(|s| s.to_vec()).unwrap_or_else(|| vec![24; n_phys]);
-        let kv_arr = g.ints("inkling2_loop.attention.head_count_kv").map(|s| s.to_vec()).unwrap_or_else(|| vec![8; n_phys]);
-        let swa_arr = g.ints("inkling2_loop.attention.sliding_window_pattern").map(|s| s.to_vec()).unwrap_or_else(|| vec![1; n_phys]);
+        let head_arr = g
+            .ints("inkling2_loop.attention.head_count")
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![24; n_phys]);
+        let kv_arr = g
+            .ints("inkling2_loop.attention.head_count_kv")
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![8; n_phys]);
+        let swa_arr = g
+            .ints("inkling2_loop.attention.sliding_window_pattern")
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![1; n_phys]);
 
         let ctx = HipContext::new(0).map_err(|e| EngineError::Backend(e.to_string()))?;
         let stream = ctx.create_stream().map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -405,14 +413,37 @@ impl InklingHipExec {
             }
 
             phys.push(InkHipPhys {
-                is_swa, n_head, n_head_kv, n_extent,
-                wq, wk, wv, wo, wqkv_gate, attn_q_clip, attn_sink_proj,
-                attn_rel, attn_rel_bias, attn_rel_clip,
-                attn_k_conv, attn_v_conv, attn_post_conv, ffn_post_conv,
-                attn_norm, attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm,
-                attn_k_conv_proj, attn_v_conv_proj,
-                attn_res_query, ffn_res_query, ffn_norm, ffn_gate_inp, exp_probs_b,
-                gu_exps, dn_exps,
+                is_swa,
+                n_head,
+                n_head_kv,
+                n_extent,
+                wq,
+                wk,
+                wv,
+                wo,
+                wqkv_gate,
+                attn_q_clip,
+                attn_sink_proj,
+                attn_rel,
+                attn_rel_bias,
+                attn_rel_clip,
+                attn_k_conv,
+                attn_v_conv,
+                attn_post_conv,
+                ffn_post_conv,
+                attn_norm,
+                attn_q_inp_norm,
+                attn_k_inp_norm,
+                attn_v_inp_norm,
+                attn_k_conv_proj,
+                attn_v_conv_proj,
+                attn_res_query,
+                ffn_res_query,
+                ffn_norm,
+                ffn_gate_inp,
+                exp_probs_b,
+                gu_exps,
+                dn_exps,
                 gu_scale: up_f32(&gu_scale_v)?,
                 dn_scale: up_f32(&dn_scale_v)?,
             });
@@ -425,7 +456,11 @@ impl InklingHipExec {
         let mut slot_kv_offsets = Vec::with_capacity(n_slot);
         let mut total_kv_u32 = 0usize;
         for il in 0..n_slot {
-            let ip = if il < n_phys { il } else { core_start + (il - n_phys) % (core_end - core_start) };
+            let ip = if il < n_phys {
+                il
+            } else {
+                core_start + (il - n_phys) % (core_end - core_start)
+            };
             let cap = if phys[ip].is_swa { max_ctx.min(n_swa + 16) } else { max_ctx };
             slot_kv_offsets.push(total_kv_u32 as u32);
             slot_caps.push(cap as u32);
@@ -446,10 +481,7 @@ impl InklingHipExec {
         let pb = INK_HIP_PB;
         let n_head_max = phys.iter().map(|p| p.n_head).max().unwrap_or(24);
         let proj_max = phys.iter().map(proj_total).max().unwrap_or(1);
-        let max_k = (2 * n_embd)
-            .max(n_head_max * head_dim)
-            .max(n_expert_used * n_ff_exp)
-            .max(n_ff_exp);
+        let max_k = (2 * n_embd).max(n_head_max * head_dim).max(n_expert_used * n_ff_exp).max(n_ff_exp);
 
         Ok(Self {
             gguf: g,
@@ -504,36 +536,83 @@ impl InklingHipExec {
             iq_tbl,
             ops,
             moe,
-            n_phys, core_start, core_end, n_passes,
-            n_embd, n_ff_exp, head_dim, n_expert, n_expert_used,
-            n_rel, n_swa, n_conv, block_size, n_vocab_unpadded,
-            eps, qk_clip, rel_clip, log_scale_floor, log_scale_alpha,
-            exp_w_scale, situ_beta, situ_lin_beta, softcap, max_ctx, kv_dim, ctrl_rank,
-            tok_embd, tok_embd_ty, tok_norm, output_norm, output_res_query, output_w,
-            phys, loops, slot_caps, slot_kv_offsets,
-            k_cache, v_cache, k_hist, v_hist, attn_post_hist, ffn_post_hist,
+            n_phys,
+            core_start,
+            core_end,
+            n_passes,
+            n_embd,
+            n_ff_exp,
+            head_dim,
+            n_expert,
+            n_expert_used,
+            n_rel,
+            n_swa,
+            n_conv,
+            block_size,
+            n_vocab_unpadded,
+            eps,
+            qk_clip,
+            rel_clip,
+            log_scale_floor,
+            log_scale_alpha,
+            exp_w_scale,
+            situ_beta,
+            situ_lin_beta,
+            softcap,
+            max_ctx,
+            kv_dim,
+            ctrl_rank,
+            tok_embd,
+            tok_embd_ty,
+            tok_norm,
+            output_norm,
+            output_res_query,
+            output_w,
+            phys,
+            loops,
+            slot_caps,
+            slot_kv_offsets,
+            k_cache,
+            v_cache,
+            k_hist,
+            v_hist,
+            attn_post_hist,
+            ffn_post_hist,
         })
     }
 
-    fn qmm_mat(
-        &self,
-        w: &HipMat,
-        x_f32: &HipBuffer,
-        y: &HipBuffer,
-        batch: u32,
-        quantize: bool,
-    ) -> Result<(), ocak_hip::HipError> {
+    fn qmm_mat(&self, w: &HipMat, x_f32: &HipBuffer, y: &HipBuffer, batch: u32, quantize: bool) -> Result<(), ocak_hip::HipError> {
         let s = &self.stream;
         if quantize && w.ty.uses_q8_act() {
             self.kernels.quant_q8(s, x_f32, &self.xq, &self.xsc, (batch * w.k) / 32)?;
         }
         if w.ty.is_iq() {
             self.iq_kernels.qmm_with_split(
-                w.ty, s, &w.buf, &self.xq, &self.xsc, y, &self.iq_tbl, Some(&self.split_buf), w.k, w.m, batch,
+                w.ty,
+                s,
+                &w.buf,
+                &self.xq,
+                &self.xsc,
+                y,
+                &self.iq_tbl,
+                Some(&self.split_buf),
+                w.k,
+                w.m,
+                batch,
             )
         } else {
             self.kernels.qmm_with_split(
-                w.ty, s, &w.buf, x_f32, &self.xq, &self.xsc, y, Some(&self.split_buf), w.k, w.m, batch,
+                w.ty,
+                s,
+                &w.buf,
+                x_f32,
+                &self.xq,
+                &self.xsc,
+                y,
+                Some(&self.split_buf),
+                w.k,
+                w.m,
+                batch,
             )
         }
     }
@@ -564,12 +643,24 @@ impl InklingHipExec {
         if let Some(ref rq) = p.attn_res_query {
             let n_q = if p.is_swa { 1u32 } else { 3u32 };
             self.moe.inkling_mix(
-                s, &self.blocks_norm, &self.cur, rq, &self.inputs_buf,
-                ne, 0, *blk_count, n_q, part_elems, ne, part_elems, b,
+                s,
+                &self.blocks_norm,
+                &self.cur,
+                rq,
+                &self.inputs_buf,
+                ne,
+                0,
+                *blk_count,
+                n_q,
+                part_elems,
+                ne,
+                part_elems,
+                b,
             )?;
             if p.is_swa {
                 self.inputs_buf.copy_from_at_async(part_bytes, &self.inputs_buf, 0, part_bytes, s)?;
-                self.inputs_buf.copy_from_at_async(2 * part_bytes, &self.inputs_buf, 0, part_bytes, s)?;
+                self.inputs_buf
+                    .copy_from_at_async(2 * part_bytes, &self.inputs_buf, 0, part_bytes, s)?;
             }
         } else {
             for j in 0..3 {
@@ -588,8 +679,10 @@ impl InklingHipExec {
                 let gate_j = self.ctrl_gate.sub_buffer(j * bs * rk * 4, bs * rk * 4)?;
                 let gf_g = self.ctrl_gf.sub_buffer((j * 2) * part_bytes, part_bytes)?;
                 let gf_f = self.ctrl_gf.sub_buffer((j * 2 + 1) * part_bytes, part_bytes)?;
-                self.moe.rms_norm_strided(s, &in_j, 0, ne, &self.ones, &cat_j, 0, 2 * ne, ne, b, 1e-6)?;
-                self.moe.rms_norm_strided(s, &msg_j, 0, ne, &self.ones, &cat_j, ne, 2 * ne, ne, b, 1e-6)?;
+                self.moe
+                    .rms_norm_strided(s, &in_j, 0, ne, &self.ones, &cat_j, 0, 2 * ne, ne, b, 1e-6)?;
+                self.moe
+                    .rms_norm_strided(s, &msg_j, 0, ne, &self.ones, &cat_j, ne, 2 * ne, ne, b, 1e-6)?;
                 self.qmm_mat(&gl.ctrl_down[j], &cat_j, &gate_j, b, true)?;
                 self.qmm_mat(&gl.ctrl_gain[j], &gate_j, &gf_g, b, true)?;
                 self.qmm_mat(&gl.ctrl_forget[j], &gate_j, &gf_f, b, false)?;
@@ -600,18 +693,30 @@ impl InklingHipExec {
                     // handle general bs by passing contiguous [gain(ne), forget(ne)] per token when bs > 1:
                     if bs == 1 {
                         self.moe.inkling_ctrl(
-                            s, &self.inputs_buf, (j * self.n_embd) as u32,
-                            &self.msgs_buf, (j * self.n_embd) as u32,
-                            &self.ctrl_gf, g_off, ne,
+                            s,
+                            &self.inputs_buf,
+                            (j * self.n_embd) as u32,
+                            &self.msgs_buf,
+                            (j * self.n_embd) as u32,
+                            &self.ctrl_gf,
+                            g_off,
+                            ne,
                         )?;
                     } else {
                         // Reuse o_proj[0..2*ne] or ctrl_cat[0..2*ne] as scratch for [gain, forget]
-                        self.ctrl_cat.copy_from_at_async(0, &gf_g, t * self.n_embd * 4, self.n_embd * 4, s)?;
-                        self.ctrl_cat.copy_from_at_async(self.n_embd * 4, &gf_f, t * self.n_embd * 4, self.n_embd * 4, s)?;
+                        self.ctrl_cat
+                            .copy_from_at_async(0, &gf_g, t * self.n_embd * 4, self.n_embd * 4, s)?;
+                        self.ctrl_cat
+                            .copy_from_at_async(self.n_embd * 4, &gf_f, t * self.n_embd * 4, self.n_embd * 4, s)?;
                         self.moe.inkling_ctrl(
-                            s, &self.inputs_buf, (j * bs * self.n_embd) as u32 + t_off,
-                            &self.msgs_buf, (j * bs * self.n_embd) as u32 + t_off,
-                            &self.ctrl_cat, 0, ne,
+                            s,
+                            &self.inputs_buf,
+                            (j * bs * self.n_embd) as u32 + t_off,
+                            &self.msgs_buf,
+                            (j * bs * self.n_embd) as u32 + t_off,
+                            &self.ctrl_cat,
+                            0,
+                            ne,
                         )?;
                     }
                 }
@@ -685,41 +790,138 @@ impl InklingHipExec {
             (&self.dummy_dyn, 0, 0)
         };
         self.moe.inkling_conv(
-            s, &self.proj_buf, &p.attn_k_conv, dy_buf, &self.k_hist, &self.k_conv_buf,
-            o_k, kd_off, kv_hist_off, 0, kv_dim, self.n_conv as u32, has_dyn, hd, b, kv_dim, kd_m, kv_dim,
+            s,
+            &self.proj_buf,
+            &p.attn_k_conv,
+            dy_buf,
+            &self.k_hist,
+            &self.k_conv_buf,
+            o_k,
+            kd_off,
+            kv_hist_off,
+            0,
+            kv_dim,
+            self.n_conv as u32,
+            has_dyn,
+            hd,
+            b,
+            kv_dim,
+            kd_m,
+            kv_dim,
         )?;
         self.moe.inkling_conv(
-            s, &self.proj_buf, &p.attn_v_conv, dy_buf, &self.v_hist, &self.v_conv_buf,
-            o_v, vd_off, kv_hist_off, 0, kv_dim, self.n_conv as u32, has_dyn, hd, b, kv_dim, vd_m, kv_dim,
+            s,
+            &self.proj_buf,
+            &p.attn_v_conv,
+            dy_buf,
+            &self.v_hist,
+            &self.v_conv_buf,
+            o_v,
+            vd_off,
+            kv_hist_off,
+            0,
+            kv_dim,
+            self.n_conv as u32,
+            has_dyn,
+            hd,
+            b,
+            kv_dim,
+            vd_m,
+            kv_dim,
         )?;
 
         // 6. Attention
         if bs == 1 {
             let meta = if use_meta { Some(&self.step_meta) } else { None };
             self.moe.inkling_attn(
-                s, &self.proj_buf, &self.k_conv_buf, &self.v_conv_buf,
-                &self.proj_buf, &self.proj_buf, &self.proj_buf,
-                &p.attn_q_clip, &p.attn_rel_clip, &p.attn_rel_bias,
-                &self.k_cache, &self.v_cache, &self.attn_cat, meta,
-                o_q, o_r, o_s, o_g,
-                p.n_head as u32, p.n_head_kv as u32, hd, self.n_rel as u32, p.n_extent as u32,
-                self.n_swa as u32, p.is_swa, self.slot_caps[il], pos as u32, self.slot_kv_offsets[il],
-                self.qk_clip, self.rel_clip, tau, self.eps,
+                s,
+                &self.proj_buf,
+                &self.k_conv_buf,
+                &self.v_conv_buf,
+                &self.proj_buf,
+                &self.proj_buf,
+                &self.proj_buf,
+                &p.attn_q_clip,
+                &p.attn_rel_clip,
+                &p.attn_rel_bias,
+                &self.k_cache,
+                &self.v_cache,
+                &self.attn_cat,
+                meta,
+                o_q,
+                o_r,
+                o_s,
+                o_g,
+                p.n_head as u32,
+                p.n_head_kv as u32,
+                hd,
+                self.n_rel as u32,
+                p.n_extent as u32,
+                self.n_swa as u32,
+                p.is_swa,
+                self.slot_caps[il],
+                pos as u32,
+                self.slot_kv_offsets[il],
+                self.qk_clip,
+                self.rel_clip,
+                tau,
+                self.eps,
             )?;
         } else {
             self.moe.inkling_kv_store(
-                s, &self.k_conv_buf, &self.v_conv_buf, &self.k_cache, &self.v_cache,
-                0, 0, kv_dim, p.n_head_kv as u32, hd, p.is_swa, self.slot_caps[il],
-                pos as u32, self.slot_kv_offsets[il], self.qk_clip, self.eps, b,
+                s,
+                &self.k_conv_buf,
+                &self.v_conv_buf,
+                &self.k_cache,
+                &self.v_cache,
+                0,
+                0,
+                kv_dim,
+                p.n_head_kv as u32,
+                hd,
+                p.is_swa,
+                self.slot_caps[il],
+                pos as u32,
+                self.slot_kv_offsets[il],
+                self.qk_clip,
+                self.eps,
+                b,
             )?;
             self.moe.inkling_attn_batch(
-                s, &self.proj_buf, &self.proj_buf, &self.proj_buf, &self.proj_buf,
-                &p.attn_q_clip, &p.attn_rel_clip, &p.attn_rel_bias,
-                &self.k_cache, &self.v_cache, &self.attn_cat,
-                o_q, p.wq.m, o_r, p.attn_rel.m, o_s, p.attn_sink_proj.m, o_g, p.wqkv_gate.m,
-                p.n_head as u32, p.n_head_kv as u32, hd, self.n_rel as u32, p.n_extent as u32,
-                self.n_swa as u32, p.is_swa, self.slot_caps[il], pos as u32, self.slot_kv_offsets[il],
-                self.qk_clip, self.rel_clip, self.log_scale_alpha, self.log_scale_floor, b,
+                s,
+                &self.proj_buf,
+                &self.proj_buf,
+                &self.proj_buf,
+                &self.proj_buf,
+                &p.attn_q_clip,
+                &p.attn_rel_clip,
+                &p.attn_rel_bias,
+                &self.k_cache,
+                &self.v_cache,
+                &self.attn_cat,
+                o_q,
+                p.wq.m,
+                o_r,
+                p.attn_rel.m,
+                o_s,
+                p.attn_sink_proj.m,
+                o_g,
+                p.wqkv_gate.m,
+                p.n_head as u32,
+                p.n_head_kv as u32,
+                hd,
+                self.n_rel as u32,
+                p.n_extent as u32,
+                self.n_swa as u32,
+                p.is_swa,
+                self.slot_caps[il],
+                pos as u32,
+                self.slot_kv_offsets[il],
+                self.qk_clip,
+                self.rel_clip,
+                self.log_scale_alpha,
+                self.log_scale_floor,
+                b,
             )?;
         }
 
@@ -727,8 +929,24 @@ impl InklingHipExec {
         self.qmm_mat(&p.wo, &self.attn_cat, &self.o_proj, b, true)?;
         let post_hist_off = il as u32 * ne * nh_hist;
         self.moe.inkling_conv(
-            s, &self.o_proj, &p.attn_post_conv, &self.dummy_dyn, &self.attn_post_hist, &self.cur,
-            0, 0, post_hist_off, 0, ne, self.n_conv as u32, false, 1, b, ne, 0, ne,
+            s,
+            &self.o_proj,
+            &p.attn_post_conv,
+            &self.dummy_dyn,
+            &self.attn_post_hist,
+            &self.cur,
+            0,
+            0,
+            post_hist_off,
+            0,
+            ne,
+            self.n_conv as u32,
+            false,
+            1,
+            b,
+            ne,
+            0,
+            ne,
         )?;
 
         // 8. Block boundary vs residual add
@@ -743,8 +961,19 @@ impl InklingHipExec {
         // 9. Save ffn_inp + FFN mix -> o_proj + loop controller 3 + ffn_norm -> x_moe
         self.ffn_inp.copy_from_at_async(0, &self.cur, 0, part_bytes, s)?;
         self.moe.inkling_mix(
-            s, &self.blocks_norm, &self.cur, &p.ffn_res_query, &self.o_proj,
-            ne, 0, *blk_count, 1, part_elems, ne, part_elems, b,
+            s,
+            &self.blocks_norm,
+            &self.cur,
+            &p.ffn_res_query,
+            &self.o_proj,
+            ne,
+            0,
+            *blk_count,
+            1,
+            part_elems,
+            ne,
+            part_elems,
+            b,
         )?;
         if let Some(li) = loop_idx {
             let gl = &self.loops[li];
@@ -754,21 +983,31 @@ impl InklingHipExec {
             let gate0 = self.ctrl_gate.sub_buffer(0, bs * rk * 4)?;
             let gf_g = self.ctrl_gf.sub_buffer(0, part_bytes)?;
             let gf_f = self.ctrl_gf.sub_buffer(part_bytes, part_bytes)?;
-            self.moe.rms_norm_strided(s, &self.o_proj, 0, ne, &self.ones, &cat0, 0, 2 * ne, ne, b, 1e-6)?;
-            self.moe.rms_norm_strided(s, &msg3, 0, ne, &self.ones, &cat0, ne, 2 * ne, ne, b, 1e-6)?;
+            self.moe
+                .rms_norm_strided(s, &self.o_proj, 0, ne, &self.ones, &cat0, 0, 2 * ne, ne, b, 1e-6)?;
+            self.moe
+                .rms_norm_strided(s, &msg3, 0, ne, &self.ones, &cat0, ne, 2 * ne, ne, b, 1e-6)?;
             self.qmm_mat(&gl.ctrl_down[3], &cat0, &gate0, b, true)?;
             self.qmm_mat(&gl.ctrl_gain[3], &gate0, &gf_g, b, true)?;
             self.qmm_mat(&gl.ctrl_forget[3], &gate0, &gf_f, b, false)?;
             for t in 0..bs {
                 if bs == 1 {
-                    self.moe.inkling_ctrl(s, &self.o_proj, 0, &self.msgs_buf, 3 * ne, &self.ctrl_gf, 0, ne)?;
+                    self.moe
+                        .inkling_ctrl(s, &self.o_proj, 0, &self.msgs_buf, 3 * ne, &self.ctrl_gf, 0, ne)?;
                 } else {
-                    self.ctrl_cat.copy_from_at_async(0, &gf_g, t * self.n_embd * 4, self.n_embd * 4, s)?;
-                    self.ctrl_cat.copy_from_at_async(self.n_embd * 4, &gf_f, t * self.n_embd * 4, self.n_embd * 4, s)?;
+                    self.ctrl_cat
+                        .copy_from_at_async(0, &gf_g, t * self.n_embd * 4, self.n_embd * 4, s)?;
+                    self.ctrl_cat
+                        .copy_from_at_async(self.n_embd * 4, &gf_f, t * self.n_embd * 4, self.n_embd * 4, s)?;
                     self.moe.inkling_ctrl(
-                        s, &self.o_proj, (t * self.n_embd) as u32,
-                        &self.msgs_buf, (3 * bs * self.n_embd + t * self.n_embd) as u32,
-                        &self.ctrl_cat, 0, ne,
+                        s,
+                        &self.o_proj,
+                        (t * self.n_embd) as u32,
+                        &self.msgs_buf,
+                        (3 * bs * self.n_embd + t * self.n_embd) as u32,
+                        &self.ctrl_cat,
+                        0,
+                        ne,
                     )?;
                 }
             }
@@ -783,33 +1022,102 @@ impl InklingHipExec {
         };
         let n_used = self.n_expert_used as u32;
         self.moe.moe_topk(
-            s, &self.router_logits, bias_b, &self.top_ids, &self.top_w,
-            self.n_expert as u32, n_used, has_b, true, self.exp_w_scale, b,
+            s,
+            &self.router_logits,
+            bias_b,
+            &self.top_ids,
+            &self.top_w,
+            self.n_expert as u32,
+            n_used,
+            has_b,
+            true,
+            self.exp_w_scale,
+            b,
         )?;
         if bs == 1 {
             self.kernels.quant_q8(s, &self.x_moe, &self.xq, &self.xsc, ne / 32)?;
             if !self.moe.qmv_id_q8_batch(
-                s, p.gu_exps.ty, &p.gu_exps.buf, &self.xq, &self.xsc, &self.iq_tbl, &self.top_ids, 0, n_used,
-                &self.moe_gu, 0, ne, (2 * self.n_ff_exp) as u32, p.gu_exps.slice_bytes, 0,
+                s,
+                p.gu_exps.ty,
+                &p.gu_exps.buf,
+                &self.xq,
+                &self.xsc,
+                &self.iq_tbl,
+                &self.top_ids,
+                0,
+                n_used,
+                &self.moe_gu,
+                0,
+                ne,
+                (2 * self.n_ff_exp) as u32,
+                p.gu_exps.slice_bytes,
+                0,
             )? {
                 self.moe.qmv_id_batch(
-                    s, p.gu_exps.ty, &p.gu_exps.buf, &self.iq_tbl, &self.top_ids, 0, n_used,
-                    &self.x_moe, 0, 0, &self.moe_gu, 0, ne, (2 * self.n_ff_exp) as u32, p.gu_exps.slice_bytes,
+                    s,
+                    p.gu_exps.ty,
+                    &p.gu_exps.buf,
+                    &self.iq_tbl,
+                    &self.top_ids,
+                    0,
+                    n_used,
+                    &self.x_moe,
+                    0,
+                    0,
+                    &self.moe_gu,
+                    0,
+                    ne,
+                    (2 * self.n_ff_exp) as u32,
+                    p.gu_exps.slice_bytes,
                 )?;
             }
             self.moe.situ_id(
-                s, &self.moe_gu, &self.moe_mid, &self.top_ids, &p.gu_scale,
-                self.n_ff_exp as u32, 0, n_used, self.situ_beta, self.situ_lin_beta,
+                s,
+                &self.moe_gu,
+                &self.moe_mid,
+                &self.top_ids,
+                &p.gu_scale,
+                self.n_ff_exp as u32,
+                0,
+                n_used,
+                self.situ_beta,
+                self.situ_lin_beta,
             )?;
-            self.kernels.quant_q8(s, &self.moe_mid, &self.xq, &self.xsc, (n_used * self.n_ff_exp as u32) / 32)?;
+            self.kernels
+                .quant_q8(s, &self.moe_mid, &self.xq, &self.xsc, (n_used * self.n_ff_exp as u32) / 32)?;
             if !self.moe.qmv_id_q8_batch(
-                s, p.dn_exps.ty, &p.dn_exps.buf, &self.xq, &self.xsc, &self.iq_tbl, &self.top_ids, 0, n_used,
-                &self.moe_tmp, 0, self.n_ff_exp as u32, ne, p.dn_exps.slice_bytes, (self.n_ff_exp / 32) as u32,
+                s,
+                p.dn_exps.ty,
+                &p.dn_exps.buf,
+                &self.xq,
+                &self.xsc,
+                &self.iq_tbl,
+                &self.top_ids,
+                0,
+                n_used,
+                &self.moe_tmp,
+                0,
+                self.n_ff_exp as u32,
+                ne,
+                p.dn_exps.slice_bytes,
+                (self.n_ff_exp / 32) as u32,
             )? {
                 self.moe.qmv_id_batch(
-                    s, p.dn_exps.ty, &p.dn_exps.buf, &self.iq_tbl, &self.top_ids, 0, n_used,
-                    &self.moe_mid, 0, self.n_ff_exp as u32, &self.moe_tmp, 0,
-                    self.n_ff_exp as u32, ne, p.dn_exps.slice_bytes,
+                    s,
+                    p.dn_exps.ty,
+                    &p.dn_exps.buf,
+                    &self.iq_tbl,
+                    &self.top_ids,
+                    0,
+                    n_used,
+                    &self.moe_mid,
+                    0,
+                    self.n_ff_exp as u32,
+                    &self.moe_tmp,
+                    0,
+                    self.n_ff_exp as u32,
+                    ne,
+                    p.dn_exps.slice_bytes,
                 )?;
             }
         } else {
@@ -826,52 +1134,132 @@ impl InklingHipExec {
             self.moe.moe_group(s, &self.top_ids, &self.moe_list, n_entries, n_exp, n_entries)?;
             self.kernels.quant_q8(s, &self.x_moe, &self.xq, &self.xsc, (b * ne) / 32)?;
             if !self.moe.qmm_grouped_q8(
-                s, p.gu_exps.ty, gu_buf, &self.xq, &self.xsc, &self.iq_tbl, p.gu_exps.slice_bytes,
-                n_used, &self.moe_gu, 0, ne, (2 * self.n_ff_exp) as u32, n_exp, Some(&self.moe_list), n_entries,
+                s,
+                p.gu_exps.ty,
+                gu_buf,
+                &self.xq,
+                &self.xsc,
+                &self.iq_tbl,
+                p.gu_exps.slice_bytes,
+                n_used,
+                &self.moe_gu,
+                0,
+                ne,
+                (2 * self.n_ff_exp) as u32,
+                n_exp,
+                Some(&self.moe_list),
+                n_entries,
             )? {
                 self.moe.qmm_grouped(
-                    s, p.gu_exps.ty, gu_buf, &self.iq_tbl, p.gu_exps.slice_bytes,
-                    &self.x_moe, 0, ne, n_used, &self.moe_gu, 0, ne, (2 * self.n_ff_exp) as u32, n_exp, Some(&self.moe_list), n_entries,
+                    s,
+                    p.gu_exps.ty,
+                    gu_buf,
+                    &self.iq_tbl,
+                    p.gu_exps.slice_bytes,
+                    &self.x_moe,
+                    0,
+                    ne,
+                    n_used,
+                    &self.moe_gu,
+                    0,
+                    ne,
+                    (2 * self.n_ff_exp) as u32,
+                    n_exp,
+                    Some(&self.moe_list),
+                    n_entries,
                 )?;
             }
             self.moe.situ_id(
-                s, &self.moe_gu, &self.moe_mid, &self.top_ids, &p.gu_scale,
-                self.n_ff_exp as u32, 0, n_entries, self.situ_beta, self.situ_lin_beta,
+                s,
+                &self.moe_gu,
+                &self.moe_mid,
+                &self.top_ids,
+                &p.gu_scale,
+                self.n_ff_exp as u32,
+                0,
+                n_entries,
+                self.situ_beta,
+                self.situ_lin_beta,
             )?;
-            self.kernels.quant_q8(s, &self.moe_mid, &self.xq, &self.xsc, (n_entries * self.n_ff_exp as u32) / 32)?;
+            self.kernels
+                .quant_q8(s, &self.moe_mid, &self.xq, &self.xsc, (n_entries * self.n_ff_exp as u32) / 32)?;
             if !self.moe.qmm_grouped_q8(
-                s, p.dn_exps.ty, dn_buf, &self.xq, &self.xsc, &self.iq_tbl, p.dn_exps.slice_bytes,
-                1, &self.moe_tmp, 0, self.n_ff_exp as u32, ne, n_exp, Some(&self.moe_list), n_entries,
+                s,
+                p.dn_exps.ty,
+                dn_buf,
+                &self.xq,
+                &self.xsc,
+                &self.iq_tbl,
+                p.dn_exps.slice_bytes,
+                1,
+                &self.moe_tmp,
+                0,
+                self.n_ff_exp as u32,
+                ne,
+                n_exp,
+                Some(&self.moe_list),
+                n_entries,
             )? {
                 self.moe.qmm_grouped(
-                    s, p.dn_exps.ty, dn_buf, &self.iq_tbl, p.dn_exps.slice_bytes,
-                    &self.moe_mid, 0, self.n_ff_exp as u32, 1, &self.moe_tmp, 0, self.n_ff_exp as u32, ne, n_exp, Some(&self.moe_list), n_entries,
+                    s,
+                    p.dn_exps.ty,
+                    dn_buf,
+                    &self.iq_tbl,
+                    p.dn_exps.slice_bytes,
+                    &self.moe_mid,
+                    0,
+                    self.n_ff_exp as u32,
+                    1,
+                    &self.moe_tmp,
+                    0,
+                    self.n_ff_exp as u32,
+                    ne,
+                    n_exp,
+                    Some(&self.moe_list),
+                    n_entries,
                 )?;
             }
         }
         self.moe.add_scaled_exp_id(
-            s, &self.moe_out, &self.moe_tmp, &self.top_w, &self.top_ids, &p.dn_scale,
-            ne, 0, n_used, true, b,
+            s,
+            &self.moe_out,
+            &self.moe_tmp,
+            &self.top_w,
+            &self.top_ids,
+            &p.dn_scale,
+            ne,
+            0,
+            n_used,
+            true,
+            b,
         )?;
 
         // 11. FFN post ShortConv + residual add -> cur
         self.moe.inkling_conv(
-            s, &self.moe_out, &p.ffn_post_conv, &self.dummy_dyn, &self.ffn_post_hist, &self.cur,
-            0, 0, post_hist_off, 0, ne, self.n_conv as u32, false, 1, b, ne, 0, ne,
+            s,
+            &self.moe_out,
+            &p.ffn_post_conv,
+            &self.dummy_dyn,
+            &self.ffn_post_hist,
+            &self.cur,
+            0,
+            0,
+            post_hist_off,
+            0,
+            ne,
+            self.n_conv as u32,
+            false,
+            1,
+            b,
+            ne,
+            0,
+            ne,
         )?;
         self.ops.add(s, &self.cur, &self.ffn_inp, &self.cur, b * ne)?;
         Ok(())
     }
 
-    fn record_chunk(
-        &self,
-        bs: usize,
-        pos0: usize,
-        tau: f32,
-        out: Out,
-        argmax: bool,
-        use_meta: bool,
-    ) -> Result<(), ocak_hip::HipError> {
+    fn record_chunk(&self, bs: usize, pos0: usize, tau: f32, out: Out, argmax: bool, use_meta: bool) -> Result<(), ocak_hip::HipError> {
         let ne = self.n_embd as u32;
         let b = bs as u32;
         let part_bytes = bs * self.n_embd * 4;
@@ -894,8 +1282,13 @@ impl InklingHipExec {
                 let bank_start = prelude_blk_count + 1;
                 bank_count = blk_count.saturating_sub(bank_start);
                 if bank_count > 0 {
-                    self.bank_norm
-                        .copy_from_at_async(0, &self.blocks_norm, bank_start as usize * part_bytes, bank_count as usize * part_bytes, s)?;
+                    self.bank_norm.copy_from_at_async(
+                        0,
+                        &self.blocks_norm,
+                        bank_start as usize * part_bytes,
+                        bank_count as usize * part_bytes,
+                        s,
+                    )?;
                 }
                 self.bank_out.copy_from_at_async(0, &self.cur, 0, part_bytes, s)?;
                 self.cur.copy_from_at_async(0, &self.prelude_cur, 0, part_bytes, s)?;
@@ -912,8 +1305,19 @@ impl InklingHipExec {
                 } else {
                     let li = ip - self.core_start;
                     self.moe.inkling_mix(
-                        s, &self.bank_norm, &self.bank_out, &self.loops[li].msg_query, &self.msgs_buf,
-                        ne, 0, bank_count, 4, part_elems, ne, part_elems, b,
+                        s,
+                        &self.bank_norm,
+                        &self.bank_out,
+                        &self.loops[li].msg_query,
+                        &self.msgs_buf,
+                        ne,
+                        0,
+                        bank_count,
+                        4,
+                        part_elems,
+                        ne,
+                        part_elems,
+                        b,
                     )?;
                     self.run_layer(il, ip, pos0, tau, bs, &mut blk_count, Some(li), use_meta)?;
                 }
@@ -927,36 +1331,46 @@ impl InklingHipExec {
 
         if out.logits || out.hidden || argmax {
             self.moe.inkling_mix(
-                s, &self.blocks_norm, &self.cur, &self.output_res_query, &self.o_proj,
-                ne, 0, blk_count, 1, part_elems, ne, part_elems, b,
+                s,
+                &self.blocks_norm,
+                &self.cur,
+                &self.output_res_query,
+                &self.o_proj,
+                ne,
+                0,
+                blk_count,
+                1,
+                part_elems,
+                ne,
+                part_elems,
+                b,
             )?;
             let last_o = self.o_proj.sub_buffer((bs - 1) * self.n_embd * 4, self.n_embd * 4)?;
-            self.kernels.rms_norm(s, &last_o, &self.output_norm, &self.hidden_buf, ne, 1, self.eps)?;
+            self.kernels
+                .rms_norm(s, &last_o, &self.output_norm, &self.hidden_buf, ne, 1, self.eps)?;
         }
         if out.logits || argmax {
             self.qmm_mat(&self.output_w, &self.hidden_buf, &self.logits_buf, 1, true)?;
         }
         if argmax {
-            self.ops
-                .argmax_at(s, &self.logits_buf, 0, &self.argmax_pv, &self.argmax_pi, &self.argmax_out, 0, self.n_vocab_unpadded as u32)?;
+            self.ops.argmax_at(
+                s,
+                &self.logits_buf,
+                0,
+                &self.argmax_pv,
+                &self.argmax_pi,
+                &self.argmax_out,
+                0,
+                self.n_vocab_unpadded as u32,
+            )?;
         }
         Ok(())
     }
 
-    fn run_chunk(
-        &mut self,
-        chunk: &[u32],
-        pos0: usize,
-        out: Out,
-        argmax: bool,
-    ) -> Result<Option<u32>, EngineError> {
+    fn run_chunk(&mut self, chunk: &[u32], pos0: usize, out: Out, argmax: bool) -> Result<Option<u32>, EngineError> {
         let bs = chunk.len();
         if pos0 + bs > self.max_ctx {
-            return Err(EngineError::Context(format!(
-                "pos {} >= max_ctx {}",
-                pos0 + bs - 1,
-                self.max_ctx
-            )));
+            return Err(EngineError::Context(format!("pos {} >= max_ctx {}", pos0 + bs - 1, self.max_ctx)));
         }
         let tau = 1.0 + self.log_scale_alpha * (((pos0 as f32 + 1.0) / self.log_scale_floor).max(1.0)).ln();
 
@@ -965,7 +1379,12 @@ impl InklingHipExec {
         let mut emb = vec![0f32; bs * self.n_embd];
         for (t, &tok) in chunk.iter().enumerate() {
             let r = tok as usize;
-            dequantize_row(self.tok_embd_ty, &emb_raw[r * rb..(r + 1) * rb], &mut emb[t * self.n_embd..(t + 1) * self.n_embd], self.n_embd);
+            dequantize_row(
+                self.tok_embd_ty,
+                &emb_raw[r * rb..(r + 1) * rb],
+                &mut emb[t * self.n_embd..(t + 1) * self.n_embd],
+                self.n_embd,
+            );
         }
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         self.cur.upload_at(0, bytemuck::cast_slice(&emb)).map_err(map_e)?;
@@ -974,9 +1393,22 @@ impl InklingHipExec {
             let meta = [pos0 as u32, tau.to_bits()];
             self.step_meta.upload_at(0, bytemuck::cast_slice(&meta)).map_err(map_e)?;
             if self.graph_argmax.is_none() {
-                let g = self.stream.capture_graph(|_| {
-                    self.record_chunk(1, 0, 1.0, Out { logits: false, hidden: false }, true, true)
-                }).map_err(map_e)?;
+                let g = self
+                    .stream
+                    .capture_graph(|_| {
+                        self.record_chunk(
+                            1,
+                            0,
+                            1.0,
+                            Out {
+                                logits: false,
+                                hidden: false,
+                            },
+                            true,
+                            true,
+                        )
+                    })
+                    .map_err(map_e)?;
                 self.graph_argmax = Some(g);
             }
             self.graph_argmax.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
@@ -984,9 +1416,22 @@ impl InklingHipExec {
             let meta = [pos0 as u32, tau.to_bits()];
             self.step_meta.upload_at(0, bytemuck::cast_slice(&meta)).map_err(map_e)?;
             if self.graph_logits.is_none() {
-                let g = self.stream.capture_graph(|_| {
-                    self.record_chunk(1, 0, 1.0, Out { logits: true, hidden: false }, false, true)
-                }).map_err(map_e)?;
+                let g = self
+                    .stream
+                    .capture_graph(|_| {
+                        self.record_chunk(
+                            1,
+                            0,
+                            1.0,
+                            Out {
+                                logits: true,
+                                hidden: false,
+                            },
+                            false,
+                            true,
+                        )
+                    })
+                    .map_err(map_e)?;
                 self.graph_logits = Some(g);
             }
             self.graph_logits.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
@@ -1002,7 +1447,9 @@ impl InklingHipExec {
         }
         self.stream.synchronize().map_err(map_e)?;
         if out.hidden {
-            self.hidden_buf.download(bytemuck::cast_slice_mut(&mut self.hidden)).map_err(map_e)?;
+            self.hidden_buf
+                .download(bytemuck::cast_slice_mut(&mut self.hidden))
+                .map_err(map_e)?;
         }
         if out.logits {
             self.logits_buf
@@ -1033,32 +1480,23 @@ impl Executor for InklingHipExec {
         self.stream.synchronize().map_err(map_e)
     }
 
-    fn forward(
-        &mut self,
-        token: u32,
-        pos: usize,
-        _page_table: &[u32],
-        out: Out,
-    ) -> Result<(), EngineError> {
+    fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
         self.run_chunk(&[token], pos, out, false).map(|_| ())
     }
 
-    fn forward_argmax(
-        &mut self,
-        token: u32,
-        pos: usize,
-        _page_table: &[u32],
-    ) -> Result<Option<u32>, EngineError> {
-        self.run_chunk(&[token], pos, Out { logits: false, hidden: false }, true)
+    fn forward_argmax(&mut self, token: u32, pos: usize, _page_table: &[u32]) -> Result<Option<u32>, EngineError> {
+        self.run_chunk(
+            &[token],
+            pos,
+            Out {
+                logits: false,
+                hidden: false,
+            },
+            true,
+        )
     }
 
-    fn forward_batch(
-        &mut self,
-        tokens: &[u32],
-        pos0: usize,
-        _page_table: &[u32],
-        out: Out,
-    ) -> Result<(), EngineError> {
+    fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
         if tokens.is_empty() {
             return Ok(());
         }
@@ -1069,7 +1507,14 @@ impl Executor for InklingHipExec {
             self.run_chunk(
                 &tokens[offset..end],
                 pos0 + offset,
-                if is_last { out } else { Out { logits: false, hidden: false } },
+                if is_last {
+                    out
+                } else {
+                    Out {
+                        logits: false,
+                        hidden: false,
+                    }
+                },
                 false,
             )?;
             offset = end;

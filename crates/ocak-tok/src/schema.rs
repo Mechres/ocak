@@ -147,7 +147,9 @@ impl Nfa {
         let plain = ByteSet::range(0x20, 0x7F).without(b"\"\\");
         self.edges[body as usize].push((plain, body));
         // escapes
-        let hex = ByteSet::range(b'0', b'9').union(ByteSet::range(b'a', b'f')).union(ByteSet::range(b'A', b'F'));
+        let hex = ByteSet::range(b'0', b'9')
+            .union(ByteSet::range(b'a', b'f'))
+            .union(ByteSet::range(b'A', b'F'));
         let h4 = {
             let mut n = body;
             for _ in 0..4 {
@@ -198,7 +200,11 @@ impl<'a> Compiler<'a> {
         let mut d = depth;
         while let Some(r) = cur.get("$ref").and_then(|v| v.as_str()) {
             let path = r.strip_prefix('#').ok_or_else(|| format!("unsupported $ref {r}"))?;
-            let target = if path.is_empty() { Some(self.root) } else { self.root.pointer(path) };
+            let target = if path.is_empty() {
+                Some(self.root)
+            } else {
+                self.root.pointer(path)
+            };
             cur = target.ok_or_else(|| format!("unresolved $ref {r}"))?;
             d += 1;
             if d > depth + MAX_REF_DEPTH {
@@ -426,9 +432,16 @@ impl<'a> Compiler<'a> {
         if let Some(vals) = schema.get("enum").and_then(|v| v.as_array()) {
             let mut alts = Vec::new();
             for v in vals {
-                alts.push(self.nfa.lit(serde_json::to_string(v).map_err(|e| e.to_string())?.as_bytes(), next)?);
+                alts.push(
+                    self.nfa
+                        .lit(serde_json::to_string(v).map_err(|e| e.to_string())?.as_bytes(), next)?,
+                );
             }
-            return if alts.is_empty() { Err("empty enum".into()) } else { self.nfa.alt(&alts) };
+            return if alts.is_empty() {
+                Err("empty enum".into())
+            } else {
+                self.nfa.alt(&alts)
+            };
         }
         for key in ["anyOf", "oneOf"] {
             if let Some(subs) = schema.get(key).and_then(|v| v.as_array()) {
@@ -436,7 +449,11 @@ impl<'a> Compiler<'a> {
                 for s in subs {
                     alts.push(self.value(s, depth + 1, next)?);
                 }
-                return if alts.is_empty() { Err(format!("empty {key}")) } else { self.nfa.alt(&alts) };
+                return if alts.is_empty() {
+                    Err(format!("empty {key}"))
+                } else {
+                    self.nfa.alt(&alts)
+                };
             }
         }
         if schema.get("allOf").is_some() {
@@ -603,12 +620,22 @@ impl SchemaGrammar {
                 return Ok(Self { dfa, state: start });
             }
         }
-        let mut comp = Compiler { nfa: Nfa::default(), root: schema };
+        let mut comp = Compiler {
+            nfa: Nfa::default(),
+            root: schema,
+        };
         let accept = comp.nfa.state()?;
         let end = comp.nfa.ws(accept)?;
         let body = comp.value(schema, 0, end)?;
         let start_ws = comp.nfa.ws(body)?;
-        let mut dfa = Dfa { nfa: comp.nfa, accept, sets: Vec::new(), index: HashMap::new(), trans: Vec::new(), masks: HashMap::new() };
+        let mut dfa = Dfa {
+            nfa: comp.nfa,
+            accept,
+            sets: Vec::new(),
+            index: HashMap::new(),
+            trans: Vec::new(),
+            masks: HashMap::new(),
+        };
         let c0 = dfa.closure(&[start_ws]);
         let s0 = dfa.intern(c0);
         debug_assert_eq!(s0, 0);
@@ -683,11 +710,20 @@ mod tests {
         });
         assert!(accepts(schema.clone(), r#"{"name": "Ada", "age": 36}"#));
         assert!(accepts(schema.clone(), r#"{"name":"Ada","age":-3,"tags":["a","b"],"nick":null}"#));
-        assert!(accepts(schema.clone(), "{\n  \"name\": \"Ada\",\n  \"age\": 36,\n  \"nick\": \"A\"\n}"));
+        assert!(accepts(
+            schema.clone(),
+            "{\n  \"name\": \"Ada\",\n  \"age\": 36,\n  \"nick\": \"A\"\n}"
+        ));
         assert!(!accepts(schema.clone(), r#"{"name": "Ada"}"#), "missing required age");
         assert!(!accepts(schema.clone(), r#"{"name": "Ada", "age": 3.5}"#), "age is an integer");
-        assert!(!accepts(schema.clone(), r#"{"age": 36, "name": "Ada"}"#), "properties keep declared order");
-        assert!(!accepts(schema.clone(), r#"{"name": "Ada", "age": 36, "extra": 1}"#), "undeclared property");
+        assert!(
+            !accepts(schema.clone(), r#"{"age": 36, "name": "Ada"}"#),
+            "properties keep declared order"
+        );
+        assert!(
+            !accepts(schema.clone(), r#"{"name": "Ada", "age": 36, "extra": 1}"#),
+            "undeclared property"
+        );
         assert!(!accepts(schema, r#"{"name": 5, "age": 36}"#));
     }
 
@@ -705,10 +741,19 @@ mod tests {
             "$defs": { "pt": { "type": "object", "properties": { "x": { "type": "number" } }, "required": ["x"] } }
         });
         assert!(accepts(schema.clone(), r#"{"kind": "bb", "v": true, "list": [1.5], "fixed": "x"}"#));
-        assert!(accepts(schema.clone(), r#"{"kind": 3, "v": {"x": -2e3}, "list": [1, 2], "fixed": "x"}"#));
+        assert!(accepts(
+            schema.clone(),
+            r#"{"kind": 3, "v": {"x": -2e3}, "list": [1, 2], "fixed": "x"}"#
+        ));
         assert!(!accepts(schema.clone(), r#"{"kind": "c", "v": true, "list": [1], "fixed": "x"}"#));
-        assert!(!accepts(schema.clone(), r#"{"kind": "a", "v": true, "list": [], "fixed": "x"}"#), "minItems 1");
-        assert!(!accepts(schema.clone(), r#"{"kind": "a", "v": true, "list": [1,2,3], "fixed": "x"}"#), "maxItems 2");
+        assert!(
+            !accepts(schema.clone(), r#"{"kind": "a", "v": true, "list": [], "fixed": "x"}"#),
+            "minItems 1"
+        );
+        assert!(
+            !accepts(schema.clone(), r#"{"kind": "a", "v": true, "list": [1,2,3], "fixed": "x"}"#),
+            "maxItems 2"
+        );
         assert!(!accepts(schema, r#"{"kind": "a", "v": true, "list": [1], "fixed": "y"}"#));
     }
 

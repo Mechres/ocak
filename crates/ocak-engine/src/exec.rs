@@ -86,7 +86,10 @@ pub trait Executor: Send {
                 tok,
                 pos0 + i,
                 page_table,
-                Out { logits: is_last && out.logits, hidden: is_last && out.hidden },
+                Out {
+                    logits: is_last && out.logits,
+                    hidden: is_last && out.hidden,
+                },
             )?;
         }
         Ok(())
@@ -113,7 +116,15 @@ pub trait Executor: Send {
         page_table: &[u32],
         _tail: usize,
     ) -> Result<Vec<Vec<f32>>, EngineError> {
-        self.forward_batch_collect_hiddens(tokens, pos0, page_table, Out { logits: true, hidden: true })
+        self.forward_batch_collect_hiddens(
+            tokens,
+            pos0,
+            page_table,
+            Out {
+                logits: true,
+                hidden: true,
+            },
+        )
     }
 
     /// Runs a 2-token speculative verify batch `[t0, t1]` at `pos0, pos0 + 1`, returning
@@ -225,7 +236,15 @@ pub trait Executor: Send {
     }
     /// Optional shared Vulkan context + lm_head weight for GPU-accelerated MTP drafting.
     #[cfg(feature = "vulkan")]
-    fn mtp_gpu_shared(&self) -> Option<(std::sync::Arc<ocak_vk::VkContext>, std::sync::Arc<ocak_vk::Buffer>, ocak_vk::WType, u32, u32)> {
+    fn mtp_gpu_shared(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<ocak_vk::VkContext>,
+        std::sync::Arc<ocak_vk::Buffer>,
+        ocak_vk::WType,
+        u32,
+        u32,
+    )> {
         None
     }
     /// Optional shared HIP context, compiled kernels, and lm_head weight for HIP-accelerated MTP drafting.

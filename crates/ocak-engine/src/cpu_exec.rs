@@ -78,7 +78,9 @@ pub struct CpuExec {
 }
 
 fn t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
-    g.tensor(name).cloned().ok_or_else(|| EngineError::Unsupported(format!("missing tensor {name}")))
+    g.tensor(name)
+        .cloned()
+        .ok_or_else(|| EngineError::Unsupported(format!("missing tensor {name}")))
 }
 
 fn f32t(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
@@ -92,7 +94,16 @@ impl CpuExec {
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
             let p = |s: &str| format!("blk.{i}.{s}");
             let mixer = match kind {
-                LayerKind::FullAttn { n_head_kv, gated_q, qk_norm, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate } => {
+                LayerKind::FullAttn {
+                    n_head_kv,
+                    gated_q,
+                    qk_norm,
+                    kv_layer_idx,
+                    sliding_window,
+                    rope_base,
+                    use_rope_factors,
+                    head_gate,
+                } => {
                     let bias = |s: &str| if cfg.qkv_bias { f32t(&g, &p(s)).map(Some) } else { Ok(None) };
                     CpuMixer::FullAttn {
                         wq: t(&g, &p("attn_q.weight"))?,
@@ -120,7 +131,12 @@ impl CpuExec {
                     l_cache,
                     state: vec![0f32; cfg.n_embd * (l_cache - 1)],
                 },
-                LayerKind::DeltaNet { n_k_heads, n_v_heads, state_dim, k_conv } => {
+                LayerKind::DeltaNet {
+                    n_k_heads,
+                    n_v_heads,
+                    state_dim,
+                    k_conv,
+                } => {
                     let conv_ch = (2 * n_k_heads + n_v_heads) * state_dim;
                     CpuMixer::DeltaNet {
                         wqkv: t(&g, &p("attn_qkv.weight"))?,
@@ -144,8 +160,16 @@ impl CpuExec {
             layers.push(Layer {
                 attn_norm: f32t(&g, &p("attn_norm.weight"))?,
                 ffn_norm: f32t(&g, &p(&cfg.ffn_norm_suffix))?,
-                post_attn_norm: if cfg.has_post_norms { Some(f32t(&g, &p("post_attention_norm.weight"))?) } else { None },
-                post_ffw_norm: if cfg.has_post_norms { Some(f32t(&g, &p("post_ffw_norm.weight"))?) } else { None },
+                post_attn_norm: if cfg.has_post_norms {
+                    Some(f32t(&g, &p("post_attention_norm.weight"))?)
+                } else {
+                    None
+                },
+                post_ffw_norm: if cfg.has_post_norms {
+                    Some(f32t(&g, &p("post_ffw_norm.weight"))?)
+                } else {
+                    None
+                },
                 mixer,
                 gate: t(&g, &p("ffn_gate.weight"))?,
                 up: t(&g, &p("ffn_up.weight"))?,
@@ -177,7 +201,9 @@ impl CpuExec {
 }
 
 impl Executor for CpuExec {
-    fn name(&self) -> String { "cpu-avx2".into() }
+    fn name(&self) -> String {
+        "cpu-avx2".into()
+    }
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
         self.pending_embd = None;
@@ -270,7 +296,24 @@ impl Executor for CpuExec {
         for li in 0..c.n_layer {
             ops::rms_norm(&x, &self.layers[li].attn_norm, &mut xn, c.eps);
             match &mut self.layers[li].mixer {
-                CpuMixer::FullAttn { wq, wk, wv, wo, bq, bk, bv, q_norm, k_norm, gated_q, n_head_kv, kv_layer_idx, sliding_window, rope_base, use_rope_factors, head_gate_w } => {
+                CpuMixer::FullAttn {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    bq,
+                    bk,
+                    bv,
+                    q_norm,
+                    k_norm,
+                    gated_q,
+                    n_head_kv,
+                    kv_layer_idx,
+                    sliding_window,
+                    rope_base,
+                    use_rope_factors,
+                    head_gate_w,
+                } => {
                     let (hd, n_h, n_kv) = (c.head_dim, c.n_head, *n_head_kv);
                     let kv_dim = n_kv * hd;
                     let mut q = vec![0f32; n_h * hd];
@@ -289,11 +332,21 @@ impl Executor for CpuExec {
                     let mut v = vec![0f32; kv_dim];
                     gemv(wk.ty, self.g.tensor_data(wk), &xn, &mut k, wk.n_cols(), wk.n_rows());
                     gemv(wv.ty, self.g.tensor_data(wv), &xn, &mut v, wv.n_cols(), wv.n_rows());
-                    if let Some(b) = bq { ops::add(&mut q, b); }
-                    if let Some(b) = bk { ops::add(&mut k, b); }
-                    if let Some(b) = bv { ops::add(&mut v, b); }
-                    if let Some(qn) = q_norm { ops::rms_norm_heads(&mut q, qn, n_h, hd, c.eps); }
-                    if let Some(kn) = k_norm { ops::rms_norm_heads(&mut k, kn, n_kv, hd, c.eps); }
+                    if let Some(b) = bq {
+                        ops::add(&mut q, b);
+                    }
+                    if let Some(b) = bk {
+                        ops::add(&mut k, b);
+                    }
+                    if let Some(b) = bv {
+                        ops::add(&mut v, b);
+                    }
+                    if let Some(qn) = q_norm {
+                        ops::rms_norm_heads(&mut q, qn, n_h, hd, c.eps);
+                    }
+                    if let Some(kn) = k_norm {
+                        ops::rms_norm_heads(&mut k, kn, n_kv, hd, c.eps);
+                    }
                     let rf = if *use_rope_factors { self.rope_factors.as_deref() } else { None };
                     ops::rope_ext(&mut q, rf, n_h, hd, c.n_rot, pos, *rope_base, c.rope_mode);
                     ops::rope_ext(&mut k, rf, n_kv, hd, c.n_rot, pos, *rope_base, c.rope_mode);
@@ -311,16 +364,49 @@ impl Executor for CpuExec {
                     }
                     gemv(wo.ty, self.g.tensor_data(wo), &attn, &mut o, wo.n_cols(), wo.n_rows());
                 }
-                CpuMixer::ShortConv { in_proj, out_proj, conv_w, l_cache, state } => {
+                CpuMixer::ShortConv {
+                    in_proj,
+                    out_proj,
+                    conv_w,
+                    l_cache,
+                    state,
+                } => {
                     let mut bcx = vec![0f32; 3 * c.n_embd];
-                    gemv(in_proj.ty, self.g.tensor_data(in_proj), &xn, &mut bcx, in_proj.n_cols(), in_proj.n_rows());
+                    gemv(
+                        in_proj.ty,
+                        self.g.tensor_data(in_proj),
+                        &xn,
+                        &mut bcx,
+                        in_proj.n_cols(),
+                        in_proj.n_rows(),
+                    );
                     let mut sc = vec![0f32; c.n_embd];
                     ops::shortconv_step(&bcx, conv_w, state, &mut sc, c.n_embd, *l_cache);
-                    gemv(out_proj.ty, self.g.tensor_data(out_proj), &sc, &mut o, out_proj.n_cols(), out_proj.n_rows());
+                    gemv(
+                        out_proj.ty,
+                        self.g.tensor_data(out_proj),
+                        &sc,
+                        &mut o,
+                        out_proj.n_cols(),
+                        out_proj.n_rows(),
+                    );
                 }
                 CpuMixer::DeltaNet {
-                    wqkv, wgate, walpha, wbeta, wout, conv_w, dt_bias, ssm_a, ssm_norm,
-                    conv_state, ssm_state, n_k_heads, n_v_heads, state_dim, k_conv,
+                    wqkv,
+                    wgate,
+                    walpha,
+                    wbeta,
+                    wout,
+                    conv_w,
+                    dt_bias,
+                    ssm_a,
+                    ssm_norm,
+                    conv_state,
+                    ssm_state,
+                    n_k_heads,
+                    n_v_heads,
+                    state_dim,
+                    k_conv,
                 } => {
                     let conv_ch = (2 * *n_k_heads + *n_v_heads) * *state_dim;
                     let v_dim = *n_v_heads * *state_dim;
@@ -330,25 +416,50 @@ impl Executor for CpuExec {
                     let mut beta = vec![0f32; *n_v_heads];
                     gemv(wqkv.ty, self.g.tensor_data(wqkv), &xn, &mut qkv_raw, wqkv.n_cols(), wqkv.n_rows());
                     gemv(wgate.ty, self.g.tensor_data(wgate), &xn, &mut z, wgate.n_cols(), wgate.n_rows());
-                    gemv(walpha.ty, self.g.tensor_data(walpha), &xn, &mut alpha, walpha.n_cols(), walpha.n_rows());
+                    gemv(
+                        walpha.ty,
+                        self.g.tensor_data(walpha),
+                        &xn,
+                        &mut alpha,
+                        walpha.n_cols(),
+                        walpha.n_rows(),
+                    );
                     gemv(wbeta.ty, self.g.tensor_data(wbeta), &xn, &mut beta, wbeta.n_cols(), wbeta.n_rows());
                     let mut qkv_conv = vec![0f32; conv_ch];
                     ops::ssm_conv_silu(&qkv_raw, conv_w, conv_state, &mut qkv_conv, conv_ch, *k_conv);
                     let mut dn_out = vec![0f32; v_dim];
-                    ops::deltanet_step(&qkv_conv, &alpha, &beta, dt_bias, ssm_a, ssm_state, &mut dn_out, *n_k_heads, *n_v_heads, *state_dim, c.eps);
+                    ops::deltanet_step(
+                        &qkv_conv,
+                        &alpha,
+                        &beta,
+                        dt_bias,
+                        ssm_a,
+                        ssm_state,
+                        &mut dn_out,
+                        *n_k_heads,
+                        *n_v_heads,
+                        *state_dim,
+                        c.eps,
+                    );
                     let mut dn_norm = vec![0f32; v_dim];
                     ops::gated_rms_norm_heads(&dn_out, ssm_norm, &z, &mut dn_norm, *n_v_heads, *state_dim, c.eps);
                     gemv(wout.ty, self.g.tensor_data(wout), &dn_norm, &mut o, wout.n_cols(), wout.n_rows());
                 }
             }
-            if let Some(pan) = &self.layers[li].post_attn_norm { let tmp = o.clone(); ops::rms_norm(&tmp, pan, &mut o, c.eps); }
+            if let Some(pan) = &self.layers[li].post_attn_norm {
+                let tmp = o.clone();
+                ops::rms_norm(&tmp, pan, &mut o, c.eps);
+            }
             ops::add(&mut x, &o);
             ops::rms_norm(&x, &self.layers[li].ffn_norm, &mut xn, c.eps);
             self.mv(&self.layers[li].gate, &xn, &mut gate_ff);
             self.mv(&self.layers[li].up, &xn, &mut up_ff);
             ops::swiglu(&gate_ff, &up_ff, &mut act_ff);
             self.mv(&self.layers[li].down, &act_ff, &mut o);
-            if let Some(pfn) = &self.layers[li].post_ffw_norm { let tmp = o.clone(); ops::rms_norm(&tmp, pfn, &mut o, c.eps); }
+            if let Some(pfn) = &self.layers[li].post_ffw_norm {
+                let tmp = o.clone();
+                ops::rms_norm(&tmp, pfn, &mut o, c.eps);
+            }
             ops::add(&mut x, &o);
         }
         if out.logits || out.hidden {
@@ -389,6 +500,10 @@ impl Executor for CpuExec {
         Ok(())
     }
 
-    fn logits(&self) -> &[f32] { &self.logits }
-    fn hidden(&self) -> &[f32] { &self.hidden }
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+    fn hidden(&self) -> &[f32] {
+        &self.hidden
+    }
 }

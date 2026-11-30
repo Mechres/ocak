@@ -56,7 +56,11 @@ pub struct RadixPager {
 impl RadixPager {
     pub fn new(n_pages: usize) -> Self {
         let pages = (0..n_pages)
-            .map(|_| PageMeta { refcount: 0, node_id: None, last_access: 0 })
+            .map(|_| PageMeta {
+                refcount: 0,
+                node_id: None,
+                last_access: 0,
+            })
             .collect();
         let free_list = (0..n_pages as PageId).rev().collect();
         Self {
@@ -122,7 +126,10 @@ impl RadixPager {
             }
         }
         self.stats.hits += matched.len() as u64;
-        PrefixMatch { matched_tokens: matched.len() * PAGE_TOKENS, pages: matched }
+        PrefixMatch {
+            matched_tokens: matched.len() * PAGE_TOKENS,
+            pages: matched,
+        }
     }
 
     pub fn alloc_page(&mut self) -> Option<PageId> {
@@ -331,7 +338,12 @@ fn entry_bytes(key: &[u32], comp: &[u8]) -> usize {
 
 impl CompressedKvStore {
     pub fn new(max_bytes: usize) -> Self {
-        Self { pages: FxHashMap::default(), max_bytes, used_bytes: 0, tick: 0 }
+        Self {
+            pages: FxHashMap::default(),
+            max_bytes,
+            used_bytes: 0,
+            tick: 0,
+        }
     }
 
     pub fn compress_f32(src: &[f32]) -> Vec<u8> {
@@ -376,9 +388,15 @@ impl CompressedKvStore {
         }
     }
 
-    pub fn used_bytes(&self) -> usize { self.used_bytes }
-    pub fn len(&self) -> usize { self.pages.len() }
-    pub fn is_empty(&self) -> bool { self.pages.is_empty() }
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
 
     /// Stores an already compressed page as the most recent entry, evicting older entries (see
     /// the type docs) to stay within the budget. Returns false when it does not fit.
@@ -469,7 +487,11 @@ fn read_kv_file(bytes: &[u8], id: &str, store: &mut CompressedKvStore) -> Option
     }
     while !r.0.is_empty() {
         let klen = r.u32()? as usize;
-        let key: Vec<u32> = r.take(klen.checked_mul(4)?)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let key: Vec<u32> = r
+            .take(klen.checked_mul(4)?)?
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
         let clen = r.u32()? as usize;
         let comp = r.take(clen)?.to_vec();
         store.insert_compressed(key, comp);
@@ -488,7 +510,12 @@ impl KvFileCache {
                 store = CompressedKvStore::new(max_bytes);
             }
         }
-        Self { path, id: id.to_string(), store, dirty: false }
+        Self {
+            path,
+            id: id.to_string(),
+            store,
+            dirty: false,
+        }
     }
 
     pub fn put(&mut self, prefix: &[u32], kv_f32: &[f32]) -> bool {
@@ -504,9 +531,15 @@ impl KvFileCache {
         self.store.get(prefix, dst)
     }
 
-    pub fn len(&self) -> usize { self.store.len() }
-    pub fn is_empty(&self) -> bool { self.store.is_empty() }
-    pub fn used_bytes(&self) -> usize { self.store.used_bytes() }
+    pub fn len(&self) -> usize {
+        self.store.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.store.is_empty()
+    }
+    pub fn used_bytes(&self) -> usize {
+        self.store.used_bytes()
+    }
 
     /// Writes the cache atomically (temp file + rename) when it has changed since the last flush.
     pub fn flush(&mut self) -> std::io::Result<()> {

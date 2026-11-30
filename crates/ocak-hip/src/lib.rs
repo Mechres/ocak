@@ -11,19 +11,13 @@ pub mod rtc;
 pub mod runtime;
 
 pub use dense_ops::HipDenseOps;
-pub use ffi::{
-    DeviceInfo, HipError, HipStatus, MemcpyKind, HIP_MEMCPY_D2D, HIP_MEMCPY_D2H, HIP_MEMCPY_H2D,
-    HIP_MEMCPY_H2H,
-};
+pub use ffi::{DeviceInfo, HipError, HipStatus, MemcpyKind, HIP_MEMCPY_D2D, HIP_MEMCPY_D2H, HIP_MEMCPY_H2D, HIP_MEMCPY_H2H};
 pub use hybrid_ops::HipHybridOps;
 pub use iq_kernels::HipIqKernels;
 pub use kernels::{HipKernels, HipWType};
 pub use moe_ops::HipMoeOps;
 pub use rtc::{fast_math_enabled, Hiprtc};
-pub use runtime::{
-    HipBuffer, HipContext, HipEvent, HipFunction, HipGraphExec, HipModule, HipPinnedBuffer,
-    HipStream,
-};
+pub use runtime::{HipBuffer, HipContext, HipEvent, HipFunction, HipGraphExec, HipModule, HipPinnedBuffer, HipStream};
 
 use std::ffi::c_int;
 
@@ -34,9 +28,7 @@ pub struct HipRuntime {
 
 impl HipRuntime {
     pub fn load() -> Result<Self, HipError> {
-        Ok(Self {
-            api: ffi::HipApi::load()?,
-        })
+        Ok(Self { api: ffi::HipApi::load()? })
     }
 
     pub fn probe() -> HipStatus {
@@ -307,24 +299,37 @@ mod tests {
 
             // 1a) Specialized batch = 1 decode qmv1
             if hty.is_iq() {
-                iq_kernels.qmv(hty, &stream, &bw, &bxq, &bxsc, &by, &iq_tbl, k as u32, m as u32, 1).unwrap();
+                iq_kernels
+                    .qmv(hty, &stream, &bw, &bxq, &bxsc, &by, &iq_tbl, k as u32, m as u32, 1)
+                    .unwrap();
             } else {
-                kernels.qmv(hty, &stream, &bw, &bx, &bxq, &bxsc, &by, k as u32, m as u32, 1).unwrap();
+                kernels
+                    .qmv(hty, &stream, &bw, &bx, &bxq, &bxsc, &by, k as u32, m as u32, 1)
+                    .unwrap();
             }
             stream.synchronize().unwrap();
             let mut y_dec1 = vec![0f32; m];
             by.download_at(0, bytemuck::cast_slice_mut(&mut y_dec1)).unwrap();
             for i in 0..m {
                 let err = (y_cpu[i] - y_dec1[i]).abs();
-                assert!(err <= 2e-2 * scale, "qmv1 {ty:?}[{i}]: cpu={} gpu={} err={err} scale={scale}", y_cpu[i], y_dec1[i]);
+                assert!(
+                    err <= 2e-2 * scale,
+                    "qmv1 {ty:?}[{i}]: cpu={} gpu={} err={err} scale={scale}",
+                    y_cpu[i],
+                    y_dec1[i]
+                );
             }
 
             // 1b) Decode qmv for batch = 3
             let b_dec = 3u32;
             if hty.is_iq() {
-                iq_kernels.qmv(hty, &stream, &bw, &bxq, &bxsc, &by, &iq_tbl, k as u32, m as u32, b_dec).unwrap();
+                iq_kernels
+                    .qmv(hty, &stream, &bw, &bxq, &bxsc, &by, &iq_tbl, k as u32, m as u32, b_dec)
+                    .unwrap();
             } else {
-                kernels.qmv(hty, &stream, &bw, &bx, &bxq, &bxsc, &by, k as u32, m as u32, b_dec).unwrap();
+                kernels
+                    .qmv(hty, &stream, &bw, &bx, &bxq, &bxsc, &by, k as u32, m as u32, b_dec)
+                    .unwrap();
             }
             stream.synchronize().unwrap();
             let mut y_dec = vec![0f32; b_dec as usize * m];
@@ -333,7 +338,12 @@ mod tests {
             for i in 0..y_dec.len() {
                 let err = (y_cpu[i] - y_dec[i]).abs();
                 sum_err += err as f64;
-                assert!(err <= 2e-2 * scale, "qmv {ty:?}[{i}]: cpu={} gpu={} err={err} scale={scale}", y_cpu[i], y_dec[i]);
+                assert!(
+                    err <= 2e-2 * scale,
+                    "qmv {ty:?}[{i}]: cpu={} gpu={} err={err} scale={scale}",
+                    y_cpu[i],
+                    y_dec[i]
+                );
             }
             let mean = sum_err / y_dec.len() as f64;
             assert!(mean <= 3e-3 * scale as f64, "qmv {ty:?}: mean err {mean} (scale {scale})");
@@ -341,11 +351,35 @@ mod tests {
             // 2) Prefill qmm (with Split-K) for full batch = 37
             if hty.is_iq() {
                 iq_kernels
-                    .qmm_with_split(hty, &stream, &bw, &bxq, &bxsc, &by, &iq_tbl, Some(&bsplit), k as u32, m as u32, batch as u32)
+                    .qmm_with_split(
+                        hty,
+                        &stream,
+                        &bw,
+                        &bxq,
+                        &bxsc,
+                        &by,
+                        &iq_tbl,
+                        Some(&bsplit),
+                        k as u32,
+                        m as u32,
+                        batch as u32,
+                    )
                     .unwrap();
             } else {
                 kernels
-                    .qmm_with_split(hty, &stream, &bw, &bx, &bxq, &bxsc, &by, Some(&bsplit), k as u32, m as u32, batch as u32)
+                    .qmm_with_split(
+                        hty,
+                        &stream,
+                        &bw,
+                        &bx,
+                        &bxq,
+                        &bxsc,
+                        &by,
+                        Some(&bsplit),
+                        k as u32,
+                        m as u32,
+                        batch as u32,
+                    )
                     .unwrap();
             }
             stream.synchronize().unwrap();
@@ -355,7 +389,12 @@ mod tests {
             for i in 0..y_mm.len() {
                 let err = (y_cpu[i] - y_mm[i]).abs();
                 sum_err_mm += err as f64;
-                assert!(err <= 2e-2 * scale, "qmm {ty:?}[{i}]: cpu={} gpu={} err={err} scale={scale}", y_cpu[i], y_mm[i]);
+                assert!(
+                    err <= 2e-2 * scale,
+                    "qmm {ty:?}[{i}]: cpu={} gpu={} err={err} scale={scale}",
+                    y_cpu[i],
+                    y_mm[i]
+                );
             }
             let mean_mm = sum_err_mm / y_mm.len() as f64;
             assert!(mean_mm <= 3e-3 * scale as f64, "qmm {ty:?}: mean err {mean_mm} (scale {scale})");
@@ -372,7 +411,9 @@ mod tests {
             // 3) Opt-in GROUP256 Q4_K (rescale once per 256)
             if hty == HipWType::Q4K {
                 kernels.quant_q8_g256(&stream, &bx, &bxq, &bxsc, n_blocks).unwrap();
-                kernels.qmm_q4_k_g256(&stream, &bw, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32).unwrap();
+                kernels
+                    .qmm_q4_k_g256(&stream, &bw, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32)
+                    .unwrap();
                 stream.synchronize().unwrap();
                 let mut y_g256 = vec![0f32; batch * m];
                 by.download(bytemuck::cast_slice_mut(&mut y_g256)).unwrap();
@@ -380,10 +421,18 @@ mod tests {
                 for i in 0..y_g256.len() {
                     let err = (y_cpu[i] - y_g256[i]).abs();
                     sum_err_g256 += err as f64;
-                    assert!(err <= 3e-2 * scale, "qmm_g256 Q4K[{i}]: cpu={} gpu={} err={err} scale={scale}", y_cpu[i], y_g256[i]);
+                    assert!(
+                        err <= 3e-2 * scale,
+                        "qmm_g256 Q4K[{i}]: cpu={} gpu={} err={err} scale={scale}",
+                        y_cpu[i],
+                        y_g256[i]
+                    );
                 }
                 let mean_g256 = sum_err_g256 / y_g256.len() as f64;
-                assert!(mean_g256 <= 4e-3 * scale as f64, "qmm_g256 Q4K: mean err {mean_g256} (scale {scale})");
+                assert!(
+                    mean_g256 <= 4e-3 * scale as f64,
+                    "qmm_g256 Q4K: mean err {mean_g256} (scale {scale})"
+                );
             }
         }
     }
@@ -433,7 +482,8 @@ mod tests {
             ocak_cpu::ops::kv_write(&k, &v, &mut kv_cpu, 0, &pt, t, kv_dim);
             let bk = ctx.buffer_from_slice(&k).unwrap();
             let bv = ctx.buffer_from_slice(&v).unwrap();
-            ops.kv_write(&stream, &bk, &bv, &bkv, 0, &bpt, t as u32, kv_dim as u32, 1, false).unwrap();
+            ops.kv_write(&stream, &bk, &bv, &bkv, 0, &bpt, t as u32, kv_dim as u32, 1, false)
+                .unwrap();
             stream.synchronize().unwrap();
         }
         let q: Vec<f32> = (0..nh * hd).map(|_| rng.f()).collect();
@@ -441,7 +491,10 @@ mod tests {
         ocak_cpu::ops::attention(&q, &kv_cpu, 0, &pt, &mut a_cpu, nh, nkv, hd, pos);
         let bq = ctx.buffer_from_slice(&q).unwrap();
         let bo = ctx.alloc_buffer(nh * hd * 4).unwrap();
-        ops.attention(&stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, false).unwrap();
+        ops.attention(
+            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, false,
+        )
+        .unwrap();
         stream.synchronize().unwrap();
         let mut a_gpu = vec![0f32; nh * hd];
         bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
@@ -455,13 +508,18 @@ mod tests {
         let bpout = ctx.alloc_buffer(nh * 8 * hd * 4).unwrap();
         let bpml = ctx.alloc_buffer(nh * 8 * 2 * 4).unwrap();
         ops.attention_decode_split_meta(
-            &stream, &bq, &bkv, 0, &bpt, &bmeta, &bpout, &bpml, &bo,
-            nh as u32, nkv as u32, hd as u32, 0, 8, false,
-        ).unwrap();
+            &stream, &bq, &bkv, 0, &bpt, &bmeta, &bpout, &bpml, &bo, nh as u32, nkv as u32, hd as u32, 0, 8, false,
+        )
+        .unwrap();
         stream.synchronize().unwrap();
         bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
         for i in 0..a_cpu.len() {
-            assert!((a_cpu[i] - a_gpu[i]).abs() < 2e-3, "attn_split[{i}]: cpu={} gpu={}", a_cpu[i], a_gpu[i]);
+            assert!(
+                (a_cpu[i] - a_gpu[i]).abs() < 2e-3,
+                "attn_split[{i}]: cpu={} gpu={}",
+                a_cpu[i],
+                a_gpu[i]
+            );
         }
 
         // 2c) Flash-tiled prefill attention (batch=12 ending at pos=37) vs CPU on final token
@@ -471,13 +529,32 @@ mod tests {
         let bq_pf = ctx.buffer_from_slice(&q_pf).unwrap();
         let bo_pf = ctx.alloc_buffer(b_pf * nh * hd * 4).unwrap();
         ops.attention_prefill(
-            &stream, &bq_pf, &bkv, 0, &bpt, &bo_pf,
-            nh as u32, nkv as u32, hd as u32, (pos + 1 - b_pf) as u32, 0, b_pf as u32, false,
-        ).unwrap();
+            &stream,
+            &bq_pf,
+            &bkv,
+            0,
+            &bpt,
+            &bo_pf,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            (pos + 1 - b_pf) as u32,
+            0,
+            b_pf as u32,
+            false,
+        )
+        .unwrap();
         stream.synchronize().unwrap();
-        bo_pf.download_at((b_pf - 1) * nh * hd * 4, bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
+        bo_pf
+            .download_at((b_pf - 1) * nh * hd * 4, bytemuck::cast_slice_mut(&mut a_gpu))
+            .unwrap();
         for i in 0..a_cpu.len() {
-            assert!((a_cpu[i] - a_gpu[i]).abs() < 2e-3, "attn_prefill[{i}]: cpu={} gpu={}", a_cpu[i], a_gpu[i]);
+            assert!(
+                (a_cpu[i] - a_gpu[i]).abs() < 2e-3,
+                "attn_prefill[{i}]: cpu={} gpu={}",
+                a_cpu[i],
+                a_gpu[i]
+            );
         }
 
         // 3) GPU argmax
@@ -514,13 +591,19 @@ mod tests {
         b_st.zero().unwrap();
         for _ in 0..4 {
             ocak_cpu::ops::shortconv_step(&bcx, &cw, &mut st_cpu, &mut o_cpu, ne, lc);
-            hops.shortconv_step(&stream, &b_bcx, &b_cw, &b_st, &b_o, ne as u32, lc as u32, 1).unwrap();
+            hops.shortconv_step(&stream, &b_bcx, &b_cw, &b_st, &b_o, ne as u32, lc as u32, 1)
+                .unwrap();
         }
         stream.synchronize().unwrap();
         let mut o_gpu = vec![0f32; ne];
         b_o.download(bytemuck::cast_slice_mut(&mut o_gpu)).unwrap();
         for i in 0..ne {
-            assert!((o_cpu[i] - o_gpu[i]).abs() < 1e-4, "shortconv[{i}]: cpu={} gpu={}", o_cpu[i], o_gpu[i]);
+            assert!(
+                (o_cpu[i] - o_gpu[i]).abs() < 1e-4,
+                "shortconv[{i}]: cpu={} gpu={}",
+                o_cpu[i],
+                o_gpu[i]
+            );
         }
 
         // 2) Gated DeltaNet (Qwen3.5)
@@ -542,13 +625,21 @@ mod tests {
         b_st.zero().unwrap();
         for _ in 0..3 {
             ocak_cpu::ops::deltanet_step(&qkv, &alpha, &beta, &dt_bias, &ssm_a, &mut st_cpu, &mut o_cpu, nkh, nvh, hd, 1e-6);
-            hops.deltanet_step(&stream, &b_qkv, &b_al, &b_bt, &b_dt, &b_sa, &b_st, &b_o, nkh as u32, nvh as u32, hd as u32, 1e-6, 1).unwrap();
+            hops.deltanet_step(
+                &stream, &b_qkv, &b_al, &b_bt, &b_dt, &b_sa, &b_st, &b_o, nkh as u32, nvh as u32, hd as u32, 1e-6, 1,
+            )
+            .unwrap();
         }
         stream.synchronize().unwrap();
         let mut o_gpu = vec![0f32; nvh * hd];
         b_o.download(bytemuck::cast_slice_mut(&mut o_gpu)).unwrap();
         for i in 0..o_cpu.len() {
-            assert!((o_cpu[i] - o_gpu[i]).abs() < 1e-3, "deltanet[{i}]: cpu={} gpu={}", o_cpu[i], o_gpu[i]);
+            assert!(
+                (o_cpu[i] - o_gpu[i]).abs() < 1e-3,
+                "deltanet[{i}]: cpu={} gpu={}",
+                o_cpu[i],
+                o_gpu[i]
+            );
         }
     }
 
@@ -614,26 +705,34 @@ mod tests {
             let raw: Vec<u8> = (0..m * rb).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8 & 0x3F).collect();
             let bw = ctx.buffer_from_slice(&raw).unwrap();
             let iters = 20;
-            let run_once = || {
-                match mode {
-                    0 => {
-                        kernels.quant_q8(&stream, &bx, &bxq, &bxsc, n_blocks).unwrap();
-                        kernels.qmm_q8_0(&stream, &bw, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32).unwrap();
-                    }
-                    1 => {
-                        kernels.quant_q8(&stream, &bx, &bxq, &bxsc, n_blocks).unwrap();
-                        kernels.qmm_q4_k(&stream, &bw, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32).unwrap();
-                    }
-                    _ => {
-                        kernels.quant_q8_g256(&stream, &bx, &bxq, &bxsc, n_blocks).unwrap();
-                        kernels.qmm_q4_k_g256(&stream, &bw, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32).unwrap();
-                    }
+            let run_once = || match mode {
+                0 => {
+                    kernels.quant_q8(&stream, &bx, &bxq, &bxsc, n_blocks).unwrap();
+                    kernels
+                        .qmm_q8_0(&stream, &bw, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32)
+                        .unwrap();
+                }
+                1 => {
+                    kernels.quant_q8(&stream, &bx, &bxq, &bxsc, n_blocks).unwrap();
+                    kernels
+                        .qmm_q4_k(&stream, &bw, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32)
+                        .unwrap();
+                }
+                _ => {
+                    kernels.quant_q8_g256(&stream, &bx, &bxq, &bxsc, n_blocks).unwrap();
+                    kernels
+                        .qmm_q4_k_g256(&stream, &bw, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32)
+                        .unwrap();
                 }
             };
-            for _ in 0..2 { run_once(); }
+            for _ in 0..2 {
+                run_once();
+            }
             stream.synchronize().unwrap();
             ev0.record(&stream).unwrap();
-            for _ in 0..iters { run_once(); }
+            for _ in 0..iters {
+                run_once();
+            }
             ev1.record(&stream).unwrap();
             ev1.synchronize().unwrap();
             let dt = (ev1.elapsed_ms(&ev0).unwrap() as f64 / 1e3) / iters as f64;
@@ -680,9 +779,13 @@ mod tests {
                     for i in 0..n {
                         kernels.quant_q8(&stream, &bx, &bxq, &bxsc, nb).unwrap();
                         if hty.is_iq() {
-                            iq_kernels.qmv(hty, &stream, &bws[i % 6], &bxq, &bxsc, &by, &iq_tbl, k as u32, m as u32, batch).unwrap();
+                            iq_kernels
+                                .qmv(hty, &stream, &bws[i % 6], &bxq, &bxsc, &by, &iq_tbl, k as u32, m as u32, batch)
+                                .unwrap();
                         } else {
-                            kernels.qmv(hty, &stream, &bws[i % 6], &bx, &bxq, &bxsc, &by, k as u32, m as u32, batch).unwrap();
+                            kernels
+                                .qmv(hty, &stream, &bws[i % 6], &bx, &bxq, &bxsc, &by, k as u32, m as u32, batch)
+                                .unwrap();
                         }
                     }
                 };
@@ -722,7 +825,20 @@ mod tests {
         let bbias = ctx.buffer_from_slice(&bias).unwrap();
         let bids = ctx.alloc_buffer(batch * n_used * 4).unwrap();
         let bwts = ctx.alloc_buffer(batch * n_used * 4).unwrap();
-        moe.moe_topk(&stream, &blog, &bbias, &bids, &bwts, n_exp as u32, n_used as u32, true, true, 1.5, batch as u32).unwrap();
+        moe.moe_topk(
+            &stream,
+            &blog,
+            &bbias,
+            &bids,
+            &bwts,
+            n_exp as u32,
+            n_used as u32,
+            true,
+            true,
+            1.5,
+            batch as u32,
+        )
+        .unwrap();
         let cap = (batch * n_used) as u32;
         let blist = ctx.alloc_buffer((n_exp * (cap as usize + 1)) * 4).unwrap();
         moe.moe_group(&stream, &bids, &blist, cap, n_exp as u32, cap).unwrap();
@@ -765,10 +881,81 @@ mod tests {
             let by_grp_q8 = ctx.alloc_buffer(n_groups * m * 4).unwrap();
 
             kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (n_groups * k / 32) as u32).unwrap();
-            moe.qmv_id_batch(&stream, hty, &bw, &iq_tbl, &bgids, 0, n_groups as u32, &bx, 0, k as u32, &by_id, 0, k as u32, m as u32, slice_bytes as u64).unwrap();
-            assert!(moe.qmv_id_q8_batch(&stream, hty, &bw, &bxq, &bxsc, &iq_tbl, &bgids, 0, n_groups as u32, &by_id_q8, 0, k as u32, m as u32, slice_bytes as u64, (k / 32) as u32).unwrap());
-            moe.qmm_grouped(&stream, hty, &bw, &iq_tbl, slice_bytes as u64, &bx, 0, k as u32, 1, &by_grp, 0, k as u32, m as u32, n_groups as u32, None, 1).unwrap();
-            assert!(moe.qmm_grouped_q8(&stream, hty, &bw, &bxq, &bxsc, &iq_tbl, slice_bytes as u64, 1, &by_grp_q8, 0, k as u32, m as u32, n_groups as u32, None, 1).unwrap());
+            moe.qmv_id_batch(
+                &stream,
+                hty,
+                &bw,
+                &iq_tbl,
+                &bgids,
+                0,
+                n_groups as u32,
+                &bx,
+                0,
+                k as u32,
+                &by_id,
+                0,
+                k as u32,
+                m as u32,
+                slice_bytes as u64,
+            )
+            .unwrap();
+            assert!(moe
+                .qmv_id_q8_batch(
+                    &stream,
+                    hty,
+                    &bw,
+                    &bxq,
+                    &bxsc,
+                    &iq_tbl,
+                    &bgids,
+                    0,
+                    n_groups as u32,
+                    &by_id_q8,
+                    0,
+                    k as u32,
+                    m as u32,
+                    slice_bytes as u64,
+                    (k / 32) as u32
+                )
+                .unwrap());
+            moe.qmm_grouped(
+                &stream,
+                hty,
+                &bw,
+                &iq_tbl,
+                slice_bytes as u64,
+                &bx,
+                0,
+                k as u32,
+                1,
+                &by_grp,
+                0,
+                k as u32,
+                m as u32,
+                n_groups as u32,
+                None,
+                1,
+            )
+            .unwrap();
+            assert!(moe
+                .qmm_grouped_q8(
+                    &stream,
+                    hty,
+                    &bw,
+                    &bxq,
+                    &bxsc,
+                    &iq_tbl,
+                    slice_bytes as u64,
+                    1,
+                    &by_grp_q8,
+                    0,
+                    k as u32,
+                    m as u32,
+                    n_groups as u32,
+                    None,
+                    1
+                )
+                .unwrap());
             stream.synchronize().unwrap();
 
             let mut out_id = vec![0f32; n_groups * m];
@@ -792,10 +979,26 @@ mod tests {
             let scale = ref_all.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
             for idx in 0..n_groups * m {
                 let ref_v = ref_all[idx];
-                assert!((out_id[idx] - ref_v).abs() < 1e-3, "{ty:?} qmv_id mismatch: {} vs {ref_v}", out_id[idx]);
-                assert!((out_grp[idx] - ref_v).abs() < 1e-3, "{ty:?} qmm_grouped mismatch: {} vs {ref_v}", out_grp[idx]);
-                assert!((out_id_q8[idx] - ref_v).abs() < 0.02 * scale, "{ty:?} qmv_id_q8 mismatch: {} vs {ref_v} (scale={scale})", out_id_q8[idx]);
-                assert!((out_grp_q8[idx] - ref_v).abs() < 0.02 * scale, "{ty:?} qmm_grouped_q8 mismatch: {} vs {ref_v} (scale={scale})", out_grp_q8[idx]);
+                assert!(
+                    (out_id[idx] - ref_v).abs() < 1e-3,
+                    "{ty:?} qmv_id mismatch: {} vs {ref_v}",
+                    out_id[idx]
+                );
+                assert!(
+                    (out_grp[idx] - ref_v).abs() < 1e-3,
+                    "{ty:?} qmm_grouped mismatch: {} vs {ref_v}",
+                    out_grp[idx]
+                );
+                assert!(
+                    (out_id_q8[idx] - ref_v).abs() < 0.02 * scale,
+                    "{ty:?} qmv_id_q8 mismatch: {} vs {ref_v} (scale={scale})",
+                    out_id_q8[idx]
+                );
+                assert!(
+                    (out_grp_q8[idx] - ref_v).abs() < 0.02 * scale,
+                    "{ty:?} qmm_grouped_q8 mismatch: {} vs {ref_v} (scale={scale})",
+                    out_grp_q8[idx]
+                );
             }
         }
     }
@@ -890,7 +1093,8 @@ mod tests {
             let v: Vec<f32> = (0..kv_dim).map(|_| rng.f()).collect();
             let bk = ctx.buffer_from_slice(&k).unwrap();
             let bv = ctx.buffer_from_slice(&v).unwrap();
-            ops.kv_write(&stream, &bk, &bv, &bkv, 0, &bpt, t as u32, kv_dim as u32, 1, true).unwrap();
+            ops.kv_write(&stream, &bk, &bv, &bkv, 0, &bpt, t as u32, kv_dim as u32, 1, true)
+                .unwrap();
             ocak_cpu::ops::kv_write(&k, &v, &mut kv_cpu, 0, &pt, t, kv_dim);
             kvs_k.push(k);
             kvs_v.push(v);
@@ -898,7 +1102,10 @@ mod tests {
         let q: Vec<f32> = (0..nh * hd).map(|_| rng.f()).collect();
         let bq = ctx.buffer_from_slice(&q).unwrap();
         let bo = ctx.alloc_buffer(nh * hd * 4).unwrap();
-        ops.attention(&stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, true).unwrap();
+        ops.attention(
+            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, true,
+        )
+        .unwrap();
         stream.synchronize().unwrap();
 
         // Raw Q8 words must match ocak-vk kv_write.comp byte-for-byte.
@@ -915,7 +1122,11 @@ mod tests {
                         let s = kvh * hd + blk * 32;
                         let amax = src[s..s + 32].iter().map(|x| x.abs()).fold(0f32, f32::max);
                         let d = (amax / 127.0f32).max(1e-20);
-                        assert_eq!(f32::from_bits(words[base + blk * 9 + 8]), d, "Q8 scale t={t} plane={plane} kvh={kvh} blk={blk}");
+                        assert_eq!(
+                            f32::from_bits(words[base + blk * 9 + 8]),
+                            d,
+                            "Q8 scale t={t} plane={plane} kvh={kvh} blk={blk}"
+                        );
                         for wi in 0..8 {
                             let w = words[base + blk * 9 + wi];
                             for j in 0..4 {
@@ -934,7 +1145,12 @@ mod tests {
         let mut a_gpu = vec![0f32; nh * hd];
         bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
         for i in 0..a_cpu.len() {
-            assert!((a_cpu[i] - a_gpu[i]).abs() < 5e-2, "q8 attn[{i}]: cpu={} gpu={}", a_cpu[i], a_gpu[i]);
+            assert!(
+                (a_cpu[i] - a_gpu[i]).abs() < 5e-2,
+                "q8 attn[{i}]: cpu={} gpu={}",
+                a_cpu[i],
+                a_gpu[i]
+            );
         }
 
         // The split-K, flash-prefill and multi-slot paths must read the same Q8 layout.
@@ -942,35 +1158,68 @@ mod tests {
         let bpout = ctx.alloc_buffer(nh * 8 * hd * 4).unwrap();
         let bpml = ctx.alloc_buffer(nh * 8 * 2 * 4).unwrap();
         ops.attention_decode_split_or_meta(
-            &stream, &bq, &bkv, 0, &bpt, 0, Some(&bmeta), &bpout, &bpml, &bo,
-            nh as u32, nkv as u32, hd as u32, 0, 8, true,
-        ).unwrap();
+            &stream,
+            &bq,
+            &bkv,
+            0,
+            &bpt,
+            0,
+            Some(&bmeta),
+            &bpout,
+            &bpml,
+            &bo,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            0,
+            8,
+            true,
+        )
+        .unwrap();
         stream.synchronize().unwrap();
         bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
         for i in 0..a_cpu.len() {
-            assert!((a_cpu[i] - a_gpu[i]).abs() < 5e-2, "q8 split attn[{i}]: cpu={} gpu={}", a_cpu[i], a_gpu[i]);
+            assert!(
+                (a_cpu[i] - a_gpu[i]).abs() < 5e-2,
+                "q8 split attn[{i}]: cpu={} gpu={}",
+                a_cpu[i],
+                a_gpu[i]
+            );
         }
 
         ops.attention_prefill(
             &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, true,
-        ).unwrap();
+        )
+        .unwrap();
         stream.synchronize().unwrap();
         bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
         for i in 0..a_cpu.len() {
-            assert!((a_cpu[i] - a_gpu[i]).abs() < 5e-2, "q8 prefill attn[{i}]: cpu={} gpu={}", a_cpu[i], a_gpu[i]);
+            assert!(
+                (a_cpu[i] - a_gpu[i]).abs() < 5e-2,
+                "q8 prefill attn[{i}]: cpu={} gpu={}",
+                a_cpu[i],
+                a_gpu[i]
+            );
         }
 
         let bk_last = ctx.buffer_from_slice(&kvs_k[pos]).unwrap();
         let bv_last = ctx.buffer_from_slice(&kvs_v[pos]).unwrap();
         let bslot = ctx.buffer_from_slice(&[pos as u32, 0u32]).unwrap();
-        ops.kv_write_slots(&stream, &bk_last, &bv_last, &bkv, 0, &bpt, &bslot, kv_dim as u32, 1, true).unwrap();
+        ops.kv_write_slots(&stream, &bk_last, &bv_last, &bkv, 0, &bpt, &bslot, kv_dim as u32, 1, true)
+            .unwrap();
         ops.attention_slots(
             &stream, &bq, &bkv, 0, &bpt, &bslot, &bo, nh as u32, nkv as u32, hd as u32, 0, 1, true,
-        ).unwrap();
+        )
+        .unwrap();
         stream.synchronize().unwrap();
         bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
         for i in 0..a_cpu.len() {
-            assert!((a_cpu[i] - a_gpu[i]).abs() < 5e-2, "q8 slots attn[{i}]: cpu={} gpu={}", a_cpu[i], a_gpu[i]);
+            assert!(
+                (a_cpu[i] - a_gpu[i]).abs() < 5e-2,
+                "q8 slots attn[{i}]: cpu={} gpu={}",
+                a_cpu[i],
+                a_gpu[i]
+            );
         }
     }
 
@@ -1025,7 +1274,11 @@ mod tests {
         bout.download(bytemuck::cast_slice_mut(&mut swi_gpu)).unwrap();
         for i in 0..n {
             let ref_v = (gate[i] / (1.0 + (-gate[i]).exp())) * up[i];
-            assert!((swi_gpu[i] - ref_v).abs() < 1e-4, "swiglu_q8 tail[{i}]: gpu={} ref={ref_v}", swi_gpu[i]);
+            assert!(
+                (swi_gpu[i] - ref_v).abs() < 1e-4,
+                "swiglu_q8 tail[{i}]: gpu={} ref={ref_v}",
+                swi_gpu[i]
+            );
         }
 
         // mul_sigmoid_q8 on 37 elements
@@ -1041,12 +1294,20 @@ mod tests {
 
         // 3. Geometry validation rejects invalid arguments
         let dummy = ctx.alloc_buffer(256).unwrap();
-        assert!(ops.attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 3, 64, 0, 0, 1, false).is_err());
-        assert!(ops.attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 2, 512, 0, 0, 1, false).is_err());
+        assert!(ops
+            .attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 3, 64, 0, 0, 1, false)
+            .is_err());
+        assert!(ops
+            .attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 2, 512, 0, 0, 1, false)
+            .is_err());
         assert!(hops.shortconv_step(&stream, &dummy, &dummy, &dummy, &dummy, 32, 10, 1).is_err());
-        assert!(hops.deltanet_step(&stream, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, 2, 4, 256, 1e-5, 1).is_err());
+        assert!(hops
+            .deltanet_step(&stream, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, 2, 4, 256, 1e-5, 1)
+            .is_err());
         assert!(moe.situ(&stream, &dummy, 0, &dummy, 0, 32, 1.0, 0.0, 0.0).is_err());
-        assert!(kernels.qmv(HipWType::Q4K, &stream, &dummy, &dummy, &dummy, &dummy, &dummy, 100, 4, 1).is_err());
+        assert!(kernels
+            .qmv(HipWType::Q4K, &stream, &dummy, &dummy, &dummy, &dummy, &dummy, 100, 4, 1)
+            .is_err());
 
         // 4. NaN policy for argmax: NaNs ignored, finite value wins; all-NaN returns 0
         let logits_nan = vec![f32::NAN, -1000.0f32, f32::NAN, -500.0f32, f32::NAN];
@@ -1096,7 +1357,12 @@ mod tests {
         let mut emb_cpu = vec![0f32; k];
         ocak_gguf::quant::dequantize_row(GgmlType::PTQ1_0, &w[5 * rb..6 * rb], &mut emb_cpu, k);
         for i in 0..k {
-            assert!((emb_gpu[i] - emb_cpu[i]).abs() < 1e-6, "PTQ1_0 embed[{i}]: gpu={} cpu={}", emb_gpu[i], emb_cpu[i]);
+            assert!(
+                (emb_gpu[i] - emb_cpu[i]).abs() < 1e-6,
+                "PTQ1_0 embed[{i}]: gpu={} cpu={}",
+                emb_gpu[i],
+                emb_cpu[i]
+            );
         }
 
         // qmv (1,2,3) and qmm (16)
@@ -1107,7 +1373,20 @@ mod tests {
             let bxsc = ctx.alloc_buffer(batch * (k / 32) * 16).unwrap();
             let by = ctx.alloc_buffer(batch * m * 4).unwrap();
             kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (batch * k / 32) as u32).unwrap();
-            kernels.qmm(HipWType::PTQ1_0, &stream, &bw, &bx, &bxq, &bxsc, &by, k as u32, m as u32, batch as u32).unwrap();
+            kernels
+                .qmm(
+                    HipWType::PTQ1_0,
+                    &stream,
+                    &bw,
+                    &bx,
+                    &bxq,
+                    &bxsc,
+                    &by,
+                    k as u32,
+                    m as u32,
+                    batch as u32,
+                )
+                .unwrap();
             stream.synchronize().unwrap();
             let mut y_gpu = vec![0f32; batch * m];
             by.download(bytemuck::cast_slice_mut(&mut y_gpu)).unwrap();
@@ -1119,7 +1398,8 @@ mod tests {
                     assert!(
                         (y_gpu[b * m + r] - y_cpu[r]).abs() < 0.02 * scale,
                         "PTQ1_0 batch={batch} b={b} r={r}: gpu={} cpu={}",
-                        y_gpu[b * m + r], y_cpu[r]
+                        y_gpu[b * m + r],
+                        y_cpu[r]
                     );
                 }
             }
@@ -1137,7 +1417,19 @@ mod tests {
         let bxsc = ctx.alloc_buffer((dim / 32) * 16).unwrap();
 
         // Forward with gdn_v_grouped (nk=16, rep=3, hd=128)
-        ops.hadamard_q8(&stream, &bx, Some(&bsigns), Some(&by), &bxq, &bxsc, dim as u32, bs as u32, 1, Some((16, 3, 128))).unwrap();
+        ops.hadamard_q8(
+            &stream,
+            &bx,
+            Some(&bsigns),
+            Some(&by),
+            &bxq,
+            &bxsc,
+            dim as u32,
+            bs as u32,
+            1,
+            Some((16, 3, 128)),
+        )
+        .unwrap();
         stream.synchronize().unwrap();
         let mut y_gpu = vec![0f32; dim];
         by.download(bytemuck::cast_slice_mut(&mut y_gpu)).unwrap();
@@ -1145,13 +1437,20 @@ mod tests {
         ocak_cpu::ops::gdn_v_tiled_to_grouped(&x, &mut y_cpu, 16, 48, 128);
         ocak_cpu::ops::hadamard_forward(&mut y_cpu, Some(&signs), bs);
         for i in 0..dim {
-            assert!((y_gpu[i] - y_cpu[i]).abs() < 1e-4, "hadamard_fwd[{i}]: gpu={} cpu={}", y_gpu[i], y_cpu[i]);
+            assert!(
+                (y_gpu[i] - y_cpu[i]).abs() < 1e-4,
+                "hadamard_fwd[{i}]: gpu={} cpu={}",
+                y_gpu[i],
+                y_cpu[i]
+            );
         }
 
         // Inverse roundtrip (without perm)
         let bx2 = ctx.buffer_from_slice(&x).unwrap();
-        ops.hadamard(&stream, &bx2, Some(&bsigns), &by, dim as u32, bs as u32, 1, false, None).unwrap();
-        ops.hadamard(&stream, &by, Some(&bsigns), &bx2, dim as u32, bs as u32, 1, true, None).unwrap();
+        ops.hadamard(&stream, &bx2, Some(&bsigns), &by, dim as u32, bs as u32, 1, false, None)
+            .unwrap();
+        ops.hadamard(&stream, &by, Some(&bsigns), &bx2, dim as u32, bs as u32, 1, true, None)
+            .unwrap();
         stream.synchronize().unwrap();
         let mut rt = vec![0f32; dim];
         bx2.download(bytemuck::cast_slice_mut(&mut rt)).unwrap();

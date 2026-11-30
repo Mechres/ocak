@@ -1,10 +1,10 @@
 use crate::config::ModelConfig;
 use crate::cpu_exec::CpuExec;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
-use crate::sampler::{Sampler, SamplerParams};
-use crate::stop::StopFilter;
 #[cfg(feature = "hip")]
 use crate::hip_exec::HipExec;
+use crate::sampler::{Sampler, SamplerParams};
+use crate::stop::StopFilter;
 #[cfg(feature = "vulkan")]
 use crate::vk_exec::VkExec;
 use ocak_gguf::GgufFile;
@@ -31,7 +31,11 @@ pub struct EngineOptions {
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        Self { backend: BackendKind::Vulkan, max_ctx: 2048, kv_pages: 256 }
+        Self {
+            backend: BackendKind::Vulkan,
+            max_ctx: 2048,
+            kv_pages: 256,
+        }
     }
 }
 
@@ -65,7 +69,12 @@ impl NativeEngine {
     /// are found in the token stream.
     fn fit_prompt_tokens_smart(&self, tokens: &[u32], reserve: usize) -> (Vec<u32>, usize) {
         const START_MARKERS: &[&str] = &[
-            "<|im_start|>", "<|start_header_id|>", "<|message_user|>", "<_user>", "<|user|>", "[INST]",
+            "<|im_start|>",
+            "<|start_header_id|>",
+            "<|message_user|>",
+            "<_user>",
+            "<|user|>",
+            "[INST]",
         ];
         // Prompts that fit are left alone; once trimming is unavoidable, also free `reserve` tokens
         // for the reply (trimming to max_ctx-1 left room for a single token, so every later turn
@@ -278,7 +287,11 @@ impl NativeEngine {
                 n_pages = n_pages.min(pages).max(min_pages);
             }
         } else if clamp && page_bytes > 0 {
-            let budget = if host_budget { host_kv_budget() } else { vram_kv_budget(weight_bytes) };
+            let budget = if host_budget {
+                host_kv_budget()
+            } else {
+                vram_kv_budget(weight_bytes)
+            };
             if let Some(budget) = budget {
                 let budget = budget.saturating_sub(budget_offset);
                 let fit_pages = (budget / page_bytes) as usize;
@@ -302,7 +315,11 @@ impl NativeEngine {
         } else if kv_q8 {
             "q8"
         } else if cfg.arch == "xing4_0" {
-            if host_budget { "mla-f32-host" } else { "mla-f16" }
+            if host_budget {
+                "mla-f32-host"
+            } else {
+                "mla-f16"
+            }
         } else if cfg.arch == "inkling2_loop" {
             "inkling-f16"
         } else {
@@ -316,7 +333,12 @@ impl NativeEngine {
                 BackendKind::Hip => Box::new(crate::xing_hip::XingHipExec::new(Arc::clone(&g), max_ctx, n_cpu_moe)?),
                 #[cfg(not(feature = "hip"))]
                 BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
-                _ => Box::new(crate::xing_exec::XingExec::new(Arc::clone(&g), opts.backend == BackendKind::Vulkan, max_ctx, n_cpu_moe)?),
+                _ => Box::new(crate::xing_exec::XingExec::new(
+                    Arc::clone(&g),
+                    opts.backend == BackendKind::Vulkan,
+                    max_ctx,
+                    n_cpu_moe,
+                )?),
             }
         } else if cfg.arch == "inkling2_loop" {
             // 24 physical MoE layers (~14.8 GB NVFP4): keep 12 on RX 6700 XT VRAM (~7.4 GB) + 12 GTT/CPU
@@ -326,24 +348,33 @@ impl NativeEngine {
                 #[cfg(not(feature = "hip"))]
                 BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
                 #[cfg(feature = "vulkan")]
-                _ => Box::new(crate::inkling_exec::InklingExec::new(Arc::clone(&g), opts.backend == BackendKind::Vulkan, max_ctx, n_cpu_moe)?),
+                _ => Box::new(crate::inkling_exec::InklingExec::new(
+                    Arc::clone(&g),
+                    opts.backend == BackendKind::Vulkan,
+                    max_ctx,
+                    n_cpu_moe,
+                )?),
                 #[cfg(not(feature = "vulkan"))]
                 _ => return Err(EngineError::Backend("inkling2_loop needs the vulkan or hip feature".into())),
             }
-        } else { match opts.backend {
-            #[cfg(feature = "vulkan")]
-            BackendKind::Vulkan => Box::new(VkExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),
-            #[cfg(not(feature = "vulkan"))]
-            BackendKind::Vulkan => return Err(EngineError::Backend("vulkan feature disabled".into())),
-            #[cfg(feature = "hip")]
-            BackendKind::Hip => Box::new(HipExec::new(Arc::clone(&g), cfg.clone(), n_pages, hip_q8)?),
-            #[cfg(not(feature = "hip"))]
-            BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
-            BackendKind::CpuAvx2 => Box::new(CpuExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),
-        } };
+        } else {
+            match opts.backend {
+                #[cfg(feature = "vulkan")]
+                BackendKind::Vulkan => Box::new(VkExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),
+                #[cfg(not(feature = "vulkan"))]
+                BackendKind::Vulkan => return Err(EngineError::Backend("vulkan feature disabled".into())),
+                #[cfg(feature = "hip")]
+                BackendKind::Hip => Box::new(HipExec::new(Arc::clone(&g), cfg.clone(), n_pages, hip_q8)?),
+                #[cfg(not(feature = "hip"))]
+                BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
+                BackendKind::CpuAvx2 => Box::new(CpuExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),
+            }
+        };
         let backend_name = exec.name();
         let mut mtp = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
-            crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx).ok().flatten()
+            crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx)
+                .ok()
+                .flatten()
         } else {
             None
         };
@@ -373,7 +404,11 @@ impl NativeEngine {
             let need = m.hip_bytes() + exec.mtp_hip_verify_bytes();
             let free = vram_free_bytes();
             if std::env::var("OCAK_MTP_PROFILE").is_ok() {
-                eprintln!("[mtp-profile] hip head + verify {} MiB, VRAM free {} MiB", need >> 20, free.unwrap_or(0) >> 20);
+                eprintln!(
+                    "[mtp-profile] hip head + verify {} MiB, VRAM free {} MiB",
+                    need >> 20,
+                    free.unwrap_or(0) >> 20
+                );
             }
             if ocak_hip::fast_math_enabled() {
                 // -ffast-math matmul kernels round the verify path differently from the strict
@@ -434,7 +469,10 @@ impl NativeEngine {
             backend_name,
             kv_format,
             vram_bytes,
-            kv_cache_path: std::env::var("OCAK_KV_CACHE_FILE").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+            kv_cache_path: std::env::var("OCAK_KV_CACHE_FILE")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
             kv_cache_loaded: false,
             model_len: g.file_len(),
             model_path,
@@ -442,10 +480,16 @@ impl NativeEngine {
     }
 
     /// Enables or disables prompt-lookup speculative decoding (on by default).
-    pub fn set_prompt_lookup(&mut self, on: bool) { self.prompt_lookup = on; }
+    pub fn set_prompt_lookup(&mut self, on: bool) {
+        self.prompt_lookup = on;
+    }
     /// Shortest prompt (tokens) that gets recurrent-state snapshots on hybrid models.
-    pub fn set_rec_snap_min(&mut self, tokens: usize) { self.rec_min = tokens; }
-    pub fn has_mtp(&self) -> bool { self.mtp.is_some() }
+    pub fn set_rec_snap_min(&mut self, tokens: usize) {
+        self.rec_min = tokens;
+    }
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
     /// Overrides `OCAK_KV_CACHE_FILE` (disk-backed prefix cache) for this engine.
     pub fn set_kv_cache_file(&mut self, path: Option<PathBuf>) {
         self.kv_cache_path = path;
@@ -453,17 +497,33 @@ impl NativeEngine {
     }
     /// Whether several requests can be decoded together (dense models; hybrid models when the
     /// executor keeps per-sequence recurrent state).
-    pub fn supports_multi_slot(&self) -> bool { !self.cfg.is_hybrid || self.exec.supports_hybrid_slots() }
+    pub fn supports_multi_slot(&self) -> bool {
+        !self.cfg.is_hybrid || self.exec.supports_hybrid_slots()
+    }
     /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
     /// slots when requests are actually concurrent.
-    pub fn slots_only_when_concurrent(&self) -> bool { self.cfg.is_hybrid }
+    pub fn slots_only_when_concurrent(&self) -> bool {
+        self.cfg.is_hybrid
+    }
 
-    pub fn backend_name(&self) -> &str { &self.backend_name }
-    pub fn kv_format(&self) -> &'static str { self.kv_format }
-    pub fn max_ctx(&self) -> usize { self.max_ctx }
-    pub fn kv_pages(&self) -> usize { self.pager.capacity() }
-    pub fn estimated_vram_bytes(&self) -> u64 { self.vram_bytes }
-    pub fn pager_stats(&self) -> PagerStats { self.pager.stats() }
+    pub fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+    pub fn kv_format(&self) -> &'static str {
+        self.kv_format
+    }
+    pub fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+    pub fn kv_pages(&self) -> usize {
+        self.pager.capacity()
+    }
+    pub fn estimated_vram_bytes(&self) -> u64 {
+        self.vram_bytes
+    }
+    pub fn pager_stats(&self) -> PagerStats {
+        self.pager.stats()
+    }
     /// Persists all cached KV prefixes into a compressed disk cache.
     pub fn save_kv_cache(&self, path: &Path) -> Result<usize, EngineError> {
         let mut cache = KvFileCache::open(path, 512 * 1024 * 1024, &self.kv_cache_id());
@@ -473,7 +533,8 @@ impl NativeEngine {
         let mut saved = 0;
         for (prefix, pid) in self.pager.export_cached() {
             for layer in 0..self.cfg.n_kv_layers {
-                self.exec.export_kv_page(layer, pid, kv_dim, &mut page[layer * per_layer..(layer + 1) * per_layer])?;
+                self.exec
+                    .export_kv_page(layer, pid, kv_dim, &mut page[layer * per_layer..(layer + 1) * per_layer])?;
             }
             if cache.put(&prefix, &page) {
                 saved += 1;
@@ -536,7 +597,10 @@ impl NativeEngine {
             let Some(pid) = self.pager.alloc_page() else { break };
             chain.push(pid);
             for layer in 0..self.cfg.n_kv_layers {
-                if let Err(e) = self.exec.import_kv_page(layer, pid, kv_dim, &page[layer * per_layer..(layer + 1) * per_layer]) {
+                if let Err(e) = self
+                    .exec
+                    .import_kv_page(layer, pid, kv_dim, &page[layer * per_layer..(layer + 1) * per_layer])
+                {
                     result = Err(e);
                     break;
                 }
@@ -552,7 +616,11 @@ impl NativeEngine {
             self.pager.insert_prefix(&tokens[..restored * PAGE_TOKENS], &chain);
             self.pager.release(&chain);
         }
-        eprintln!("ocak: KV cache {} entries, restored {restored} pages for a {}-token prompt", cache.len(), tokens.len());
+        eprintln!(
+            "ocak: KV cache {} entries, restored {restored} pages for a {}-token prompt",
+            cache.len(),
+            tokens.len()
+        );
         result.map(|_| restored)
     }
 
@@ -591,7 +659,15 @@ impl NativeEngine {
         let mut res = Ok(());
         for (pos, &tok) in tokens.iter().enumerate() {
             let is_last = pos + 1 == tokens.len();
-            if let Err(e) = self.exec.forward(tok, pos, &pages, Out { logits: is_last, hidden: is_last }) {
+            if let Err(e) = self.exec.forward(
+                tok,
+                pos,
+                &pages,
+                Out {
+                    logits: is_last,
+                    hidden: is_last,
+                },
+            ) {
                 res = Err(e);
                 break;
             }
@@ -609,7 +685,15 @@ impl NativeEngine {
         }
         self.exec.reset_recurrent()?;
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
-        let res = self.exec.forward_batch(tokens, 0, &pages, Out { logits: true, hidden: false });
+        let res = self.exec.forward_batch(
+            tokens,
+            0,
+            &pages,
+            Out {
+                logits: true,
+                hidden: false,
+            },
+        );
         let logits = self.exec.logits().to_vec();
         self.pager.release(&pages);
         res?;
@@ -621,15 +705,29 @@ impl NativeEngine {
     pub fn embed_text(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
         let mut tokens = self.tokenizer.encode(text, true, false);
         if tokens.is_empty() {
-            if let Some(b) = self.tokenizer.bos() { tokens.push(b); } else { tokens.push(0); }
+            if let Some(b) = self.tokenizer.bos() {
+                tokens.push(b);
+            } else {
+                tokens.push(0);
+            }
         }
-        if tokens.len() > self.max_ctx { tokens.truncate(self.max_ctx); }
+        if tokens.len() > self.max_ctx {
+            tokens.truncate(self.max_ctx);
+        }
         self.exec.reset_recurrent()?;
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
         let mut sum = vec![0f32; self.cfg.n_embd];
         let mut res = Ok(());
         for (pos, &tok) in tokens.iter().enumerate() {
-            if let Err(e) = self.exec.forward(tok, pos, &pages, Out { logits: false, hidden: true }) {
+            if let Err(e) = self.exec.forward(
+                tok,
+                pos,
+                &pages,
+                Out {
+                    logits: false,
+                    hidden: true,
+                },
+            ) {
                 res = Err(e);
                 break;
             }
@@ -640,9 +738,13 @@ impl NativeEngine {
         self.pager.release(&pages);
         res?;
         let n = tokens.len() as f32;
-        for s in &mut sum { *s /= n; }
+        for s in &mut sum {
+            *s /= n;
+        }
         let norm = sum.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
-        for s in &mut sum { *s /= norm; }
+        for s in &mut sum {
+            *s /= norm;
+        }
         Ok((sum, tokens.len()))
     }
 
@@ -654,11 +756,20 @@ impl NativeEngine {
     {
         let mut tokens = self.tokenizer.encode(&req.prompt, true, req.parse_special);
         if tokens.is_empty() {
-            if let Some(b) = self.tokenizer.bos() { tokens.push(b); } else { tokens.push(0); }
+            if let Some(b) = self.tokenizer.bos() {
+                tokens.push(b);
+            } else {
+                tokens.push(0);
+            }
         }
         let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx));
         if dropped > 0 {
-            eprintln!("ocak: prompt trimmed from {} to {} tokens (max_ctx {})", dropped + tokens.len(), tokens.len(), self.max_ctx);
+            eprintln!(
+                "ocak: prompt trimmed from {} to {} tokens (max_ctx {})",
+                dropped + tokens.len(),
+                tokens.len(),
+                self.max_ctx
+            );
         }
         if let Some(path) = self.kv_cache_path.clone() {
             if !self.kv_cache_loaded {
@@ -728,7 +839,17 @@ impl NativeEngine {
                         Err(e) => Err(e),
                     }
                 } else {
-                    let out = if is_last { Out { logits: true, hidden: use_mtp } } else { Out { logits: false, hidden: false } };
+                    let out = if is_last {
+                        Out {
+                            logits: true,
+                            hidden: use_mtp,
+                        }
+                    } else {
+                        Out {
+                            logits: false,
+                            hidden: false,
+                        }
+                    };
                     self.exec.forward_batch(seg, seg_start, &pages, out)
                 };
                 if let Err(e) = res {
@@ -765,7 +886,9 @@ impl NativeEngine {
         }
         let mut detok = IncrementalDetokenizer::new();
         let in_think = self.prompt_in_think(&tokens);
-        let mut json_g = req.json_mode.then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>"), req.json_schema.as_deref()));
+        let mut json_g = req
+            .json_mode
+            .then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>"), req.json_schema.as_deref()));
         let mut think_gov = req.thinking.as_ref().and_then(|tc| {
             let open = self.tokenizer.token_id("<think>")?;
             let close = self.tokenizer.token_id("</think>")?;
@@ -796,7 +919,12 @@ impl NativeEngine {
         // Greedy MTP drafts per step (chained through the drafter's own hidden state).
         let (mut chain_ema, mut mtp_step) = (0.6f32, 0usize);
         let n_drafts = if self.mtp.as_ref().is_some_and(|m| m.has_gpu()) {
-            std::env::var("OCAK_MTP_DRAFTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 3).min(self.verify_cap.max(1))
+            std::env::var("OCAK_MTP_DRAFTS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(2)
+                .clamp(1, 3)
+                .min(self.verify_cap.max(1))
         } else {
             1
         };
@@ -928,9 +1056,13 @@ impl NativeEngine {
                     // position's token is sampled from the target model's own logits (one draw per
                     // token, as without MTP) and the draft is kept while it equals that sample.
                     let res = if verify_greedy {
-                        self.exec.forward_verify_argmax(&vtoks, pos, &pages).map(|o| o.map(|(v, hs)| (v, Vec::new(), hs)))
+                        self.exec
+                            .forward_verify_argmax(&vtoks, pos, &pages)
+                            .map(|o| o.map(|(v, hs)| (v, Vec::new(), hs)))
                     } else {
-                        self.exec.forward_verify_logits(&vtoks, pos, &pages).map(|o| o.map(|(ls, hs)| (Vec::new(), ls, hs)))
+                        self.exec
+                            .forward_verify_logits(&vtoks, pos, &pages)
+                            .map(|o| o.map(|(ls, hs)| (Vec::new(), ls, hs)))
                     };
                     match res {
                         Ok(Some((v, mut ls, hs))) => {
@@ -942,10 +1074,14 @@ impl NativeEngine {
                             let mut acc = 0usize;
                             // Token chosen at position acc (argmax, or a sample from its logits).
                             let pick = |ls: &mut Vec<Vec<f32>>, i: usize, sampler: &mut crate::sampler::Sampler| -> u32 {
-                                if verify_greedy { v[i] } else { sampler.sample(&mut ls[i]) }
+                                if verify_greedy {
+                                    v[i]
+                                } else {
+                                    sampler.sample(&mut ls[i])
+                                }
                             };
                             let mut chosen = pick(&mut ls, 0, &mut sampler);
-                                            while acc < nd && chosen == drafts[acc] {
+                            while acc < nd && chosen == drafts[acc] {
                                 if acc >= 1 {
                                     chain_ema = 0.9 * chain_ema + 0.1;
                                 }
@@ -1185,7 +1321,15 @@ impl NativeEngine {
                     continue;
                 }
             }
-            if let Err(e) = self.exec.forward(next_tok, pos, &pages, Out { logits: true, hidden: use_mtp }) {
+            if let Err(e) = self.exec.forward(
+                next_tok,
+                pos,
+                &pages,
+                Out {
+                    logits: true,
+                    hidden: use_mtp,
+                },
+            ) {
                 self.pager.release(&pages);
                 return Err(e);
             }
@@ -1224,15 +1368,30 @@ impl NativeEngine {
             prompt_n: prompt_len,
             cache_n,
             prompt_ms,
-            prompt_per_second: if prompt_ms > 0.0 { prefill_eval_n as f64 / (prompt_ms / 1000.0) } else { 0.0 },
+            prompt_per_second: if prompt_ms > 0.0 {
+                prefill_eval_n as f64 / (prompt_ms / 1000.0)
+            } else {
+                0.0
+            },
             predicted_n: gen_tokens.len(),
             predicted_ms: dec_ms,
-            predicted_per_second: if dec_ms > 0.0 { gen_tokens.len() as f64 / (dec_ms / 1000.0) } else { 0.0 },
+            predicted_per_second: if dec_ms > 0.0 {
+                gen_tokens.len() as f64 / (dec_ms / 1000.0)
+            } else {
+                0.0
+            },
             mtp_drafted,
             mtp_accepted,
         };
 
-        Ok(GenResult { text: full_text, tokens: gen_tokens, logprobs: lp_out, finish_reason: finish, stop_sequence: stopf.matched().map(str::to_string), timings })
+        Ok(GenResult {
+            text: full_text,
+            tokens: gen_tokens,
+            logprobs: lp_out,
+            finish_reason: finish,
+            stop_sequence: stopf.matched().map(str::to_string),
+            timings,
+        })
     }
 
     /// Runs multimodal greedy decode: `prefix_tokens` -> `embds` (audio/vision) -> `suffix_tokens` -> greedy decode.
@@ -1246,7 +1405,10 @@ impl NativeEngine {
         self.exec.reset_recurrent()?;
         let total_in = prefix_tokens.len() + embds.len() + suffix_tokens.len();
         if total_in >= self.max_ctx {
-            return Err(EngineError::Context(format!("multimodal prompt {total_in} >= max_ctx {}", self.max_ctx)));
+            return Err(EngineError::Context(format!(
+                "multimodal prompt {total_in} >= max_ctx {}",
+                self.max_ctx
+            )));
         }
         let mut pages = Vec::new();
         let res = self.multimodal_greedy_inner(&mut pages, prefix_tokens, embds, suffix_tokens, max_tokens);
@@ -1272,24 +1434,50 @@ impl NativeEngine {
         let mut pos = 0usize;
         for &tok in prefix_tokens {
             ensure_page(&mut self.pager, pages, pos)?;
-            self.exec.forward(tok, pos, pages, Out { logits: false, hidden: false })?;
+            self.exec.forward(
+                tok,
+                pos,
+                pages,
+                Out {
+                    logits: false,
+                    hidden: false,
+                },
+            )?;
             pos += 1;
         }
         for emb in embds {
             ensure_page(&mut self.pager, pages, pos)?;
-            self.exec.forward_embd(emb, pos, pages, Out { logits: false, hidden: false })?;
+            self.exec.forward_embd(
+                emb,
+                pos,
+                pages,
+                Out {
+                    logits: false,
+                    hidden: false,
+                },
+            )?;
             pos += 1;
         }
         for (i, &tok) in suffix_tokens.iter().enumerate() {
             ensure_page(&mut self.pager, pages, pos)?;
             let is_last = i + 1 == suffix_tokens.len();
-            self.exec.forward(tok, pos, pages, Out { logits: is_last, hidden: false })?;
+            self.exec.forward(
+                tok,
+                pos,
+                pages,
+                Out {
+                    logits: is_last,
+                    hidden: false,
+                },
+            )?;
             pos += 1;
         }
         let mut detok = IncrementalDetokenizer::new();
         let mut text = String::new();
         for step in 0..max_tokens {
-            let next_tok = self.exec.logits()
+            let next_tok = self
+                .exec
+                .logits()
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
@@ -1304,7 +1492,15 @@ impl NativeEngine {
                 break;
             }
             ensure_page(&mut self.pager, pages, pos)?;
-            self.exec.forward(next_tok, pos, pages, Out { logits: true, hidden: false })?;
+            self.exec.forward(
+                next_tok,
+                pos,
+                pages,
+                Out {
+                    logits: true,
+                    hidden: false,
+                },
+            )?;
             pos += 1;
         }
         text.push_str(&detok.flush());
@@ -1316,11 +1512,20 @@ impl NativeEngine {
     pub fn open_slot(&mut self, req: GenRequest) -> Result<ActiveSlot, EngineError> {
         let mut tokens = self.tokenizer.encode(&req.prompt, true, req.parse_special);
         if tokens.is_empty() {
-            if let Some(b) = self.tokenizer.bos() { tokens.push(b); } else { tokens.push(0); }
+            if let Some(b) = self.tokenizer.bos() {
+                tokens.push(b);
+            } else {
+                tokens.push(0);
+            }
         }
         let (tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx));
         if dropped > 0 {
-            eprintln!("ocak: slot prompt trimmed from {} to {} tokens (max_ctx {})", dropped + tokens.len(), tokens.len(), self.max_ctx);
+            eprintln!(
+                "ocak: slot prompt trimmed from {} to {} tokens (max_ctx {})",
+                dropped + tokens.len(),
+                tokens.len(),
+                self.max_ctx
+            );
         }
         if let Some(path) = self.kv_cache_path.clone() {
             if !self.kv_cache_loaded {
@@ -1343,7 +1548,9 @@ impl NativeEngine {
         let (cache_n, mut pages) = match self.match_prefix_for_prompt(&tokens) {
             Ok(v) => v,
             Err(e) => {
-                if let Some(id) = rec_slot { self.release_rec_slot(id); }
+                if let Some(id) = rec_slot {
+                    self.release_rec_slot(id);
+                }
                 return Err(e);
             }
         };
@@ -1355,7 +1562,9 @@ impl NativeEngine {
                 Some(p) => pages.push(p),
                 None => {
                     self.pager.release(&pages);
-                    if let Some(id) = rec_slot { self.release_rec_slot(id); }
+                    if let Some(id) = rec_slot {
+                        self.release_rec_slot(id);
+                    }
                     return Err(EngineError::KvExhausted);
                 }
             }
@@ -1368,10 +1577,15 @@ impl NativeEngine {
             let mut seg_start = cache_n;
             for &seg_end in &bounds {
                 let is_last = seg_end == prompt_len;
-                let out = Out { logits: is_last, hidden: false };
+                let out = Out {
+                    logits: is_last,
+                    hidden: false,
+                };
                 if let Err(e) = self.exec.forward_batch(&tokens[seg_start..seg_end], seg_start, &pages, out) {
                     self.pager.release(&pages);
-                    if let Some(id) = rec_slot { self.release_rec_slot(id); }
+                    if let Some(id) = rec_slot {
+                        self.release_rec_slot(id);
+                    }
                     return Err(e);
                 }
                 if !is_last {
@@ -1398,7 +1612,9 @@ impl NativeEngine {
             sampler.accept(t);
         }
         let in_think = self.prompt_in_think(&tokens);
-        let json_g = req.json_mode.then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>"), req.json_schema.as_deref()));
+        let json_g = req
+            .json_mode
+            .then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>"), req.json_schema.as_deref()));
         let think_gov = req.thinking.as_ref().and_then(|tc| {
             let open = self.tokenizer.token_id("<think>")?;
             let close = self.tokenizer.token_id("</think>")?;
@@ -1552,7 +1768,8 @@ impl NativeEngine {
         }
         if slot.pager_epoch == self.pager_epoch {
             if !self.cfg.is_hybrid {
-                self.pager.insert_prefix(&slot.tokens[..slot.eval_len.min(slot.tokens.len())], &slot.pages);
+                self.pager
+                    .insert_prefix(&slot.tokens[..slot.eval_len.min(slot.tokens.len())], &slot.pages);
             }
             self.pager.release(&slot.pages);
         }
@@ -1561,14 +1778,29 @@ impl NativeEngine {
             prompt_n: slot.prompt_len,
             cache_n: slot.cache_n,
             prompt_ms: slot.prompt_ms,
-            prompt_per_second: if slot.prompt_ms > 0.0 { slot.prefill_eval_n as f64 / (slot.prompt_ms / 1000.0) } else { 0.0 },
+            prompt_per_second: if slot.prompt_ms > 0.0 {
+                slot.prefill_eval_n as f64 / (slot.prompt_ms / 1000.0)
+            } else {
+                0.0
+            },
             predicted_n: slot.gen_tokens.len(),
             predicted_ms: dec_ms,
-            predicted_per_second: if dec_ms > 0.0 { slot.gen_tokens.len() as f64 / (dec_ms / 1000.0) } else { 0.0 },
+            predicted_per_second: if dec_ms > 0.0 {
+                slot.gen_tokens.len() as f64 / (dec_ms / 1000.0)
+            } else {
+                0.0
+            },
             mtp_drafted: 0,
             mtp_accepted: 0,
         };
-        GenResult { stop_sequence: slot.stopf.matched().map(str::to_string), text: slot.full_text, tokens: slot.gen_tokens, logprobs: slot.logprobs, finish_reason: slot.finish, timings }
+        GenResult {
+            stop_sequence: slot.stopf.matched().map(str::to_string),
+            text: slot.full_text,
+            tokens: slot.gen_tokens,
+            logprobs: slot.logprobs,
+            finish_reason: slot.finish,
+            timings,
+        }
     }
 }
 
@@ -1642,7 +1874,10 @@ impl JsonGate {
             }
             None => JsonG::Free(JsonGrammar::new_object()),
         };
-        Self { g, wait_close: think_close.filter(|_| prompt_in_think) }
+        Self {
+            g,
+            wait_close: think_close.filter(|_| prompt_in_think),
+        }
     }
 
     fn mask_logits(&self, tok: &Tokenizer, logits: &mut [f32]) {
@@ -1707,7 +1942,10 @@ fn token_logprob(tokenizer: &Tokenizer, raw: &[f32], tok: u32, k: usize) -> Toke
         token: tok,
         bytes: tokenizer.token_bytes(tok),
         logprob: raw.get(tok as usize).map_or(f32::NEG_INFINITY, |_| lp(tok as usize)),
-        top: top.into_iter().map(|(i, _)| (i as u32, tokenizer.token_bytes(i as u32), lp(i))).collect(),
+        top: top
+            .into_iter()
+            .map(|(i, _)| (i as u32, tokenizer.token_bytes(i as u32), lp(i)))
+            .collect(),
     }
 }
 
@@ -1771,7 +2009,15 @@ impl NativeEngine {
         if let Some(id) = s.rec_slot {
             self.exec.slot_state_load(id)?;
         }
-        self.exec.forward(*s.tokens.last().unwrap(), s.tokens.len() - 1, &s.pages, Out { logits: true, hidden: false })?;
+        self.exec.forward(
+            *s.tokens.last().unwrap(),
+            s.tokens.len() - 1,
+            &s.pages,
+            Out {
+                logits: true,
+                hidden: false,
+            },
+        )?;
         if let Some(id) = s.rec_slot {
             self.exec.slot_state_save(id)?;
         }
@@ -1794,18 +2040,27 @@ impl NativeEngine {
 type SnapKey = (u64, u64);
 
 fn rec_budget_bytes() -> usize {
-    let mb = std::env::var("OCAK_REC_SNAP_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536);
+    let mb = std::env::var("OCAK_REC_SNAP_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1536);
     mb * 1024 * 1024
 }
 
 /// Prompts shorter than this are not snapshotted: splitting the prefill to capture a state costs an
 /// extra pass over the weights (~0.2-0.4 s on a 27B), more than re-prefilling a short prompt saves.
 fn rec_min_tokens() -> usize {
-    std::env::var("OCAK_REC_SNAP_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024)
+    std::env::var("OCAK_REC_SNAP_MIN")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1024)
 }
 
 fn rec_every_tokens() -> usize {
-    let n = std::env::var("OCAK_REC_SNAP_EVERY").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2048);
+    let n = std::env::var("OCAK_REC_SNAP_EVERY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2048);
     (n.max(PAGE_TOKENS) / PAGE_TOKENS) * PAGE_TOKENS
 }
 
@@ -1838,7 +2093,12 @@ pub(crate) struct RecSnapCache {
 
 impl RecSnapCache {
     fn new(budget: usize) -> Self {
-        Self { map: Default::default(), bytes: 0, budget, clock: 0 }
+        Self {
+            map: Default::default(),
+            bytes: 0,
+            budget,
+            clock: 0,
+        }
     }
 
     fn clear(&mut self) {
@@ -1871,12 +2131,20 @@ impl RecSnapCache {
             self.bytes -= old.state.len();
         }
         while self.bytes + state.len() > self.budget {
-            let Some(victim) = self.map.iter().min_by_key(|(_, v)| v.last_use).map(|(k, _)| *k) else { break };
+            let Some(victim) = self.map.iter().min_by_key(|(_, v)| v.last_use).map(|(k, _)| *k) else {
+                break;
+            };
             let v = self.map.remove(&victim).unwrap();
             self.bytes -= v.state.len();
         }
         self.bytes += state.len();
-        self.map.insert(key, RecSnap { state: std::sync::Arc::new(state), last_use: self.clock });
+        self.map.insert(
+            key,
+            RecSnap {
+                state: std::sync::Arc::new(state),
+                last_use: self.clock,
+            },
+        );
     }
 }
 
@@ -1979,9 +2247,18 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
     if let Some(n) = std::env::var("OCAK_N_CPU_MOE").ok().and_then(|v| v.parse::<usize>().ok()) {
         return n;
     }
-    let fixed = if arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) { 8 } else { 12 };
+    let fixed = if arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) {
+        8
+    } else {
+        12
+    };
     let (reserve, n_layers) = match arch {
-        "xing4_0" => (1536u64 << 20, (0..512).filter(|i| g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some()).count()),
+        "xing4_0" => (
+            1536u64 << 20,
+            (0..512)
+                .filter(|i| g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some())
+                .count(),
+        ),
         "inkling2_loop" => (2560u64 << 20, g.arch_u64("block_count").unwrap_or(0) as usize),
         _ => return fixed,
     };
@@ -1991,10 +2268,15 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
     }
     let Some(free) = free_vram else { return fixed };
     let budget = free.saturating_sub(reserve);
-    let derived = (0..=n_layers).find(|&n| g.file_len().saturating_sub(offloaded_expert_bytes(g, arch, n)) <= budget).unwrap_or(n_layers);
+    let derived = (0..=n_layers)
+        .find(|&n| g.file_len().saturating_sub(offloaded_expert_bytes(g, arch, n)) <= budget)
+        .unwrap_or(n_layers);
     let n = derived.max(fixed).min(n_layers);
     if n != fixed {
-        eprintln!("ocak: only {} MiB VRAM free: keeping the experts of {n} layers in host memory (default {fixed})", free >> 20);
+        eprintln!(
+            "ocak: only {} MiB VRAM free: keeping the experts of {n} layers in host memory (default {fixed})",
+            free >> 20
+        );
     }
     n
 }
@@ -2146,7 +2428,11 @@ mod tests {
         let path = std::env::var("OCAK_TEST_MODEL").expect("set OCAK_TEST_MODEL");
         let eng = NativeEngine::load(
             &path,
-            EngineOptions { backend: BackendKind::CpuAvx2, max_ctx: 64, kv_pages: 64 },
+            EngineOptions {
+                backend: BackendKind::CpuAvx2,
+                max_ctx: 64,
+                kv_pages: 64,
+            },
         )
         .unwrap();
         let prompt = format!(
@@ -2171,8 +2457,7 @@ mod tests {
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();
-        let model = std::env::var("OCAK_TEST_MODEL")
-            .unwrap_or_else(|_| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf"));
+        let model = std::env::var("OCAK_TEST_MODEL").unwrap_or_else(|_| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf"));
         if !std::path::Path::new(&model).exists() {
             eprintln!("skipping: {model} not found");
             return;
@@ -2180,12 +2465,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ocak-diskkv-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cache = dir.join("kv.json");
-        let opts = EngineOptions { backend: BackendKind::Vulkan, max_ctx: 1024, kv_pages: 128 };
+        let opts = EngineOptions {
+            backend: BackendKind::Vulkan,
+            max_ctx: 1024,
+            kv_pages: 128,
+        };
         let req = GenRequest {
             prompt: "The quick brown fox jumps over the lazy dog. ".repeat(12) + "Count from one to ten:",
             parse_special: false,
             max_tokens: 24,
-            sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
@@ -2217,18 +2509,28 @@ mod tests {
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();
-        let model = std::env::var("OCAK_TEST_HYBRID_MODEL")
-            .unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+        let model = std::env::var("OCAK_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
         if !std::path::Path::new(&model).exists() {
             eprintln!("skipping: {model} not found");
             return;
         }
-        let opts = EngineOptions { backend: if std::env::var("OCAK_TEST_HIP").is_ok() { BackendKind::Hip } else { BackendKind::Vulkan }, max_ctx: 2048, kv_pages: 160 };
+        let opts = EngineOptions {
+            backend: if std::env::var("OCAK_TEST_HIP").is_ok() {
+                BackendKind::Hip
+            } else {
+                BackendKind::Vulkan
+            },
+            max_ctx: 2048,
+            kv_pages: 160,
+        };
         let mk = |prompt: String| GenRequest {
             prompt,
             parse_special: false,
             max_tokens: 24,
-            sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
@@ -2243,7 +2545,11 @@ mod tests {
         assert!(a.rec_ok, "recurrent snapshots should be enabled for a hybrid model");
         a.generate(&first, |_, _| true).unwrap();
         let reused = a.generate(&second, |_, _| true).unwrap();
-        assert!(reused.timings.cache_n >= 256, "expected a snapshot hit, got cache_n={}", reused.timings.cache_n);
+        assert!(
+            reused.timings.cache_n >= 256,
+            "expected a snapshot hit, got cache_n={}",
+            reused.timings.cache_n
+        );
         let mut b = NativeEngine::load(&model, opts).unwrap();
         // Same prefill segmentation as the resumed run, so both end with identical small-batch kernels.
         b.set_rec_snap_min(0);
@@ -2274,14 +2580,22 @@ mod tests {
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();
-        let model = std::env::var("OCAK_TEST_LOOKUP_MODEL")
-            .unwrap_or_else(|_| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf"));
+        let model =
+            std::env::var("OCAK_TEST_LOOKUP_MODEL").unwrap_or_else(|_| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf"));
         if !std::path::Path::new(&model).exists() {
             eprintln!("skipping: {model} not found");
             return;
         }
-        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() { BackendKind::Hip } else { BackendKind::Vulkan };
-        let opts = EngineOptions { backend, max_ctx: 2048, kv_pages: 160 };
+        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() {
+            BackendKind::Hip
+        } else {
+            BackendKind::Vulkan
+        };
+        let opts = EngineOptions {
+            backend,
+            max_ctx: 2048,
+            kv_pages: 160,
+        };
         let req = GenRequest {
             prompt: "Repeat this list exactly: alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa.\nalpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa.\nalpha, beta, gamma, delta, epsilon, zeta, eta,".into(),
             parse_special: false,
@@ -2298,7 +2612,10 @@ mod tests {
         eng.clear_kv();
         eng.set_prompt_lookup(false);
         let without = eng.generate(&req, |_, _| true).unwrap();
-        eprintln!("lookup {:.1} tok/s (drafted {}, accepted {}), plain {:.1} tok/s", with.timings.predicted_per_second, with.timings.mtp_drafted, with.timings.mtp_accepted, without.timings.predicted_per_second);
+        eprintln!(
+            "lookup {:.1} tok/s (drafted {}, accepted {}), plain {:.1} tok/s",
+            with.timings.predicted_per_second, with.timings.mtp_drafted, with.timings.mtp_accepted, without.timings.predicted_per_second
+        );
         assert_eq!(with.text, without.text, "lookup changed the output");
         if eng.exec.max_verify_drafts() > 0 {
             assert!(with.timings.mtp_drafted > 0, "no lookup drafts were verified");
@@ -2317,19 +2634,29 @@ mod tests {
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();
-        let model = std::env::var("OCAK_TEST_HYBRID_MODEL")
-            .unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+        let model = std::env::var("OCAK_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
         if !std::path::Path::new(&model).exists() {
             return;
         }
-        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() { BackendKind::Hip } else { BackendKind::Vulkan };
-        let opts = EngineOptions { backend, max_ctx: 2048, kv_pages: 160 };
+        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() {
+            BackendKind::Hip
+        } else {
+            BackendKind::Vulkan
+        };
+        let opts = EngineOptions {
+            backend,
+            max_ctx: 2048,
+            kv_pages: 160,
+        };
         let base = "The quick brown fox jumps over the lazy dog. ".repeat(40);
         let req = GenRequest {
             prompt: base + "Count from one to ten: one two three. Now continue counting:",
             parse_special: false,
             max_tokens: 24,
-            sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
@@ -2355,18 +2682,28 @@ mod tests {
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();
-        let model = std::env::var("OCAK_TEST_HYBRID_MODEL")
-            .unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+        let model = std::env::var("OCAK_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
         if !std::path::Path::new(&model).exists() {
             return;
         }
-        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() { BackendKind::Hip } else { BackendKind::Vulkan };
-        let opts = EngineOptions { backend, max_ctx: 2048, kv_pages: 256 };
+        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() {
+            BackendKind::Hip
+        } else {
+            BackendKind::Vulkan
+        };
+        let opts = EngineOptions {
+            backend,
+            max_ctx: 2048,
+            kv_pages: 256,
+        };
         let mk = |p: &str| GenRequest {
             prompt: p.to_string(),
             parse_special: false,
             max_tokens: 24,
-            sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
@@ -2422,10 +2759,21 @@ mod tests {
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
         let home = std::env::var("HOME").unwrap_or_default();
-        let model = std::env::var("OCAK_TEST_HYBRID_MODEL")
-            .unwrap_or_else(|_| format!("{home}/models/Qwen3.5-4B-Q4_K_M.gguf"));
-        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() { BackendKind::Hip } else { BackendKind::Vulkan };
-        let mut eng = NativeEngine::load(&model, EngineOptions { backend, max_ctx: 2048, kv_pages: 512 }).unwrap();
+        let model = std::env::var("OCAK_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/Qwen3.5-4B-Q4_K_M.gguf"));
+        let backend = if std::env::var("OCAK_TEST_HIP").is_ok() {
+            BackendKind::Hip
+        } else {
+            BackendKind::Vulkan
+        };
+        let mut eng = NativeEngine::load(
+            &model,
+            EngineOptions {
+                backend,
+                max_ctx: 2048,
+                kv_pages: 512,
+            },
+        )
+        .unwrap();
         for n in [1usize, 2, 4, 8] {
             let mut slots: Vec<_> = (0..n)
                 .map(|i| {
@@ -2433,7 +2781,10 @@ mod tests {
                         prompt: format!("Story number {i}: once upon a time"),
                         parse_special: false,
                         max_tokens: 96,
-                        sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+                        sampler: SamplerParams {
+                            temperature: 0.0,
+                            ..Default::default()
+                        },
                         stop: Vec::new(),
                         json_mode: false,
                         json_schema: None,
@@ -2468,9 +2819,17 @@ mod tests {
             let Ok(g) = ocak_gguf::GgufFile::open(&p) else { continue };
             let cfg = crate::config::ModelConfig::from_gguf(&g).unwrap();
             let free = vram_total_free();
-            eprintln!("{m}: free {:?} MiB -> {} (default {})", free.map(|f| f >> 20), choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, free), choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, None));
+            eprintln!(
+                "{m}: free {:?} MiB -> {} (default {})",
+                free.map(|f| f >> 20),
+                choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, free),
+                choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, None)
+            );
             for gib in [8u64, 10] {
-                eprintln!("  with {gib} GiB free -> {}", choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, Some(gib << 30)));
+                eprintln!(
+                    "  with {gib} GiB free -> {}",
+                    choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, Some(gib << 30))
+                );
             }
         }
     }

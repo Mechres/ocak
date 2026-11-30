@@ -38,12 +38,8 @@ pub fn parse_digest(text: &str) -> Option<DigestRecord> {
 pub fn cached_sha256(model: &Path) -> Option<String> {
     let rec = parse_digest(&std::fs::read_to_string(digest_path(model)).ok()?)?;
     let md = std::fs::metadata(model).ok()?;
-    (rec.size == md.len()
-        && rec.mtime_sec == md.mtime()
-        && rec.mtime_nsec == md.mtime_nsec()
-        && rec.ino == md.ino()
-        && rec.dev == md.dev())
-    .then_some(rec.sha256)
+    (rec.size == md.len() && rec.mtime_sec == md.mtime() && rec.mtime_nsec == md.mtime_nsec() && rec.ino == md.ino() && rec.dev == md.dev())
+        .then_some(rec.sha256)
 }
 
 pub fn compute_sha256(path: &Path) -> std::io::Result<String> {
@@ -52,7 +48,9 @@ pub fn compute_sha256(path: &Path) -> std::io::Result<String> {
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let n = f.read(&mut buf)?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         h.update(&buf[..n]);
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
@@ -63,7 +61,9 @@ mod tests {
     use super::*;
     #[test]
     fn parses_real_digest_line() {
-        let r = parse_digest("1587969920 1793668175 611652613 28531882 54 4a7d91c094b9a0f8ed094093f3a0eb3cfeeb46b9bd491e33115689fc5d658b22\n").unwrap();
+        let r =
+            parse_digest("1587969920 1793668175 611652613 28531882 54 4a7d91c094b9a0f8ed094093f3a0eb3cfeeb46b9bd491e33115689fc5d658b22\n")
+                .unwrap();
         assert_eq!(r.size, 1587969920);
         assert_eq!(r.dev, 54);
         assert!(parse_digest("1 2 3 4 5 xyz").is_none());
@@ -72,7 +72,10 @@ mod tests {
     fn sha256_of_known_bytes() {
         let p = std::env::temp_dir().join(format!("ocak-sha-{}", std::process::id()));
         std::fs::write(&p, b"abc").unwrap();
-        assert_eq!(compute_sha256(&p).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            compute_sha256(&p).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
         let _ = std::fs::remove_file(p);
     }
 }

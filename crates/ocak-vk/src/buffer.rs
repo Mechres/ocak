@@ -1,18 +1,14 @@
 //! Device memory: buffer allocation and `Buffer`.
+use crate::*;
 use ash::{vk, Device};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use crate::*;
 
 /// Memory type for `flags`, preferring one without unrequested DEVICE_LOCAL / HOST_VISIBLE bits:
 /// with ReBAR (or on APUs) the first type that merely *contains* HOST_VISIBLE can be
 /// DEVICE_LOCAL VRAM, which would put "spill to system RAM" buffers (GTT KV cache, offloaded MoE
 /// experts, staging) back into VRAM, and plain device buffers should not use up the BAR window.
-pub(crate) unsafe fn find_mem_type(
-    mp: &vk::PhysicalDeviceMemoryProperties,
-    type_bits: u32,
-    flags: vk::MemoryPropertyFlags,
-) -> Option<u32> {
+pub(crate) unsafe fn find_mem_type(mp: &vk::PhysicalDeviceMemoryProperties, type_bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
     let avoid = (vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE) & !flags;
     let ok = |i: u32| (type_bits & (1 << i)) != 0 && mp.memory_types[i as usize].property_flags.contains(flags);
     (0..mp.memory_type_count)
@@ -71,7 +67,9 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    pub fn size(&self) -> u64 { self.size }
+    pub fn size(&self) -> u64 {
+        self.size
+    }
 }
 
 impl Drop for Buffer {

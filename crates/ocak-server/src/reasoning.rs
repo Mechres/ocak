@@ -16,24 +16,40 @@ pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, St
             match (next_t, next_c) {
                 (Some(ti), Some(ci)) if ti < ci => {
                     let seg = &rest[..ti];
-                    if in_think { reasoning.push_str(seg); } else { content.push_str(seg); }
+                    if in_think {
+                        reasoning.push_str(seg);
+                    } else {
+                        content.push_str(seg);
+                    }
                     in_think = true;
                     rest = &rest[ti + "<|content_thinking|>".len()..];
                 }
                 (_, Some(ci)) => {
                     let seg = &rest[..ci];
-                    if in_think { reasoning.push_str(seg); } else { content.push_str(seg); }
+                    if in_think {
+                        reasoning.push_str(seg);
+                    } else {
+                        content.push_str(seg);
+                    }
                     in_think = false;
                     rest = &rest[ci + "<|content_text|>".len()..];
                 }
                 (Some(ti), None) => {
                     let seg = &rest[..ti];
-                    if in_think { reasoning.push_str(seg); } else { content.push_str(seg); }
+                    if in_think {
+                        reasoning.push_str(seg);
+                    } else {
+                        content.push_str(seg);
+                    }
                     in_think = true;
                     rest = &rest[ti + "<|content_thinking|>".len()..];
                 }
                 (None, None) => {
-                    if in_think { reasoning.push_str(rest); } else { content.push_str(rest); }
+                    if in_think {
+                        reasoning.push_str(rest);
+                    } else {
+                        content.push_str(rest);
+                    }
                     break;
                 }
             }
@@ -48,7 +64,11 @@ pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, St
         let before = &raw[..end_idx];
         let after = &raw[end_idx + "</think>".len()..];
         let before_clean = before.trim_start().strip_prefix("<think>").unwrap_or(before).trim();
-        let r_opt = if before_clean.is_empty() { None } else { Some(before_clean.to_string()) };
+        let r_opt = if before_clean.is_empty() {
+            None
+        } else {
+            Some(before_clean.to_string())
+        };
         return (r_opt, after.trim_start().to_string());
     }
 
@@ -67,12 +87,7 @@ pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, St
     (None, raw.to_string())
 }
 
-const TAGS: &[&str] = &[
-    "<think>",
-    "</think>",
-    "<|content_thinking|>",
-    "<|content_text|>",
-];
+const TAGS: &[&str] = &["<think>", "</think>", "<|content_thinking|>", "<|content_text|>"];
 
 /// Incremental streaming splitter emitting `(reasoning_delta, content_delta)` chunks.
 pub struct StreamReasoningSplitter {

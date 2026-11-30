@@ -220,7 +220,9 @@ pub struct MtpDrafter {
 }
 
 fn req(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
-    g.tensor(name).cloned().ok_or_else(|| EngineError::Unsupported(format!("MTP missing {name}")))
+    g.tensor(name)
+        .cloned()
+        .ok_or_else(|| EngineError::Unsupported(format!("MTP missing {name}")))
 }
 
 fn f32v(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
@@ -302,26 +304,38 @@ impl MtpDrafter {
                 ctx.upload(&b, 0, raw).map_err(|e| EngineError::Backend(e.to_string()))?;
                 b
             } else {
-                ctx.create_gtt_buffer_from_slice(raw).map_err(|e| EngineError::Backend(e.to_string()))?
+                ctx.create_gtt_buffer_from_slice(raw)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?
             };
-            Ok(MtpGpuMat { buf, ty, k: ti.n_cols() as u32, m: ti.n_rows() as u32 })
+            Ok(MtpGpuMat {
+                buf,
+                ty,
+                k: ti.n_cols() as u32,
+                m: ti.n_rows() as u32,
+            })
         };
         let up_f32 = |v: &[f32]| -> Result<Buffer, EngineError> {
             let bytes = bytemuck::cast_slice(v);
-            let b = ctx.create_device_buffer(bytes.len() as u64).map_err(|e| EngineError::Backend(e.to_string()))?;
+            let b = ctx
+                .create_device_buffer(bytes.len() as u64)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
             ctx.upload(&b, 0, bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
             Ok(b)
         };
         let mk = |elems: usize| -> Result<Buffer, EngineError> {
-            ctx.create_device_buffer((elems.max(4) * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()))
+            ctx.create_device_buffer((elems.max(4) * 4) as u64)
+                .map_err(|e| EngineError::Backend(e.to_string()))
         };
         let c = &self.cfg;
         let qd = c.n_head * c.head_dim;
         let kv_dim = c.n_head_kv * c.head_dim;
         let n_pages = self.max_ctx.div_ceil(16) + 1;
         let pt: Vec<u32> = (0..n_pages as u32).collect();
-        let pt_buf = ctx.create_device_buffer((pt.len() * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()))?;
-        ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt)).map_err(|e| EngineError::Backend(e.to_string()))?;
+        let pt_buf = ctx
+            .create_device_buffer((pt.len() * 4) as u64)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt))
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
         // Vulkan MTP shares the Q8 kv_write / attention pipelines with VkExec.
         let kv = mk(n_pages * 2 * 16 * ocak_vk::q8_kv_row_words(c.n_head_kv, c.head_dim))?;
         let head_hadamard = if let Some(h) = &c.hadamard {
@@ -391,10 +405,19 @@ impl MtpDrafter {
     /// Device bytes `attach_hip` allocates (weights, KV, scratch), used to check it fits in VRAM.
     #[cfg(feature = "hip")]
     pub fn hip_bytes(&self) -> u64 {
-        let w: usize = [&self.eh_proj, &self.wq, &self.wk, &self.wv, &self.wo, &self.ffn_gate, &self.ffn_up, &self.ffn_down]
-            .iter()
-            .map(|t| self.g.tensor_data(t).len())
-            .sum();
+        let w: usize = [
+            &self.eh_proj,
+            &self.wq,
+            &self.wk,
+            &self.wv,
+            &self.wo,
+            &self.ffn_gate,
+            &self.ffn_up,
+            &self.ffn_down,
+        ]
+        .iter()
+        .map(|t| self.g.tensor_data(t).len())
+        .sum();
         let c = &self.cfg;
         let kv = (self.max_ctx.div_ceil(16) + 1) * 2 * 16 * c.n_head_kv * c.head_dim * 2;
         // Activation scratch, logits, norms, and argmax buffers are ~3-6 MiB total.
@@ -408,14 +431,15 @@ impl MtpDrafter {
         let up_mat = |ti: &TensorInfo| -> Result<MtpHipMat, EngineError> {
             let ty = crate::hip_exec::hip_wtype(ti.ty)?;
             let buf = shared.ctx.buffer_from_slice(self.g.tensor_data(ti)).map_err(map_e)?;
-            Ok(MtpHipMat { buf, ty, k: ti.n_cols() as u32, m: ti.n_rows() as u32 })
+            Ok(MtpHipMat {
+                buf,
+                ty,
+                k: ti.n_cols() as u32,
+                m: ti.n_rows() as u32,
+            })
         };
-        let up_f32 = |v: &[f32]| -> Result<HipBuffer, EngineError> {
-            shared.ctx.buffer_from_slice(v).map_err(map_e)
-        };
-        let mk = |elems: usize| -> Result<HipBuffer, EngineError> {
-            shared.ctx.alloc_buffer(elems.max(4) * 4).map_err(map_e)
-        };
+        let up_f32 = |v: &[f32]| -> Result<HipBuffer, EngineError> { shared.ctx.buffer_from_slice(v).map_err(map_e) };
+        let mk = |elems: usize| -> Result<HipBuffer, EngineError> { shared.ctx.alloc_buffer(elems.max(4) * 4).map_err(map_e) };
         let eh_proj = up_mat(&self.eh_proj)?;
         let wq = up_mat(&self.wq)?;
         let wk = up_mat(&self.wk)?;
@@ -539,12 +563,7 @@ impl MtpDrafter {
         let ne = self.cfg.n_embd;
         let rb = self.embd.row_bytes();
         let r = token as usize;
-        dequantize_row(
-            self.embd.ty,
-            &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb],
-            dst,
-            ne,
-        );
+        dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], dst, ne);
         if let Some(h) = &self.cfg.hadamard {
             if h.needs_inverse(&self.embd.name) {
                 let signs = h.signs.get(&ne).map(|v| v.as_slice());
@@ -594,7 +613,17 @@ impl MtpDrafter {
             rec.rms_norm(&gp.tok_e, 0, &gp.enorm, 0, &gp.concat, 0, ne as u32, c.eps);
             rec.rms_norm(&gp.h_in, 0, &gp.hnorm, 0, &gp.concat, ne as u64, ne as u32, c.eps);
             rec.barrier();
-            rec.qmv(gp.eh_proj.ty, &gp.eh_proj.buf, 0, &gp.concat, 0, &gp.x, 0, gp.eh_proj.k, gp.eh_proj.m);
+            rec.qmv(
+                gp.eh_proj.ty,
+                &gp.eh_proj.buf,
+                0,
+                &gp.concat,
+                0,
+                &gp.x,
+                0,
+                gp.eh_proj.k,
+                gp.eh_proj.m,
+            );
             rec.barrier();
             rec.rms_norm(&gp.x, 0, &gp.attn_norm, 0, &gp.xn, 0, ne as u32, c.eps);
             rec.barrier();
@@ -603,9 +632,33 @@ impl MtpDrafter {
             rec.barrier();
             rec.rms_norm_heads(&gp.k, 0, &gp.k_norm, nkv as u32, hd as u32, c.eps);
             rec.barrier();
-            rec.rope(&gp.q, 0, &gp.k, 0, nh as u32, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1);
+            rec.rope(
+                &gp.q,
+                0,
+                &gp.k,
+                0,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                c.n_rot as u32,
+                pos as u32,
+                c.rope_base,
+                1,
+            );
             rec.barrier();
-            rec.kv_write(&gp.k, 0, &gp.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos as u32, kv_dim as u32, c.head_dim as u32);
+            rec.kv_write(
+                &gp.k,
+                0,
+                &gp.v,
+                0,
+                &gp.kv,
+                0,
+                &gp.pt_buf,
+                0,
+                pos as u32,
+                kv_dim as u32,
+                c.head_dim as u32,
+            );
             rec.barrier();
             rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
             return Ok(());
@@ -617,15 +670,33 @@ impl MtpDrafter {
             let s = &hp.stream;
             hp.tok_e.upload(bytemuck::cast_slice(tok_e)).map_err(map_e)?;
             hp.h_in.upload(bytemuck::cast_slice(h_main)).map_err(map_e)?;
-            hp.shared.kernels.rms_norm_at(s, &hp.tok_e, 0, &hp.enorm, &hp.concat, 0, ne as u32, 1, c.eps).map_err(map_e)?;
-            hp.shared.kernels.rms_norm_at(s, &hp.h_in, 0, &hp.hnorm, &hp.concat, ne * 4, ne as u32, 1, c.eps).map_err(map_e)?;
+            hp.shared
+                .kernels
+                .rms_norm_at(s, &hp.tok_e, 0, &hp.enorm, &hp.concat, 0, ne as u32, 1, c.eps)
+                .map_err(map_e)?;
+            hp.shared
+                .kernels
+                .rms_norm_at(s, &hp.h_in, 0, &hp.hnorm, &hp.concat, ne * 4, ne as u32, 1, c.eps)
+                .map_err(map_e)?;
             hp.qmv(&hp.eh_proj, &hp.concat, &hp.x, true)?;
-            hp.shared.kernels.rms_norm(s, &hp.x, &hp.attn_norm, &hp.xn, ne as u32, 1, c.eps).map_err(map_e)?;
+            hp.shared
+                .kernels
+                .rms_norm(s, &hp.x, &hp.attn_norm, &hp.xn, ne as u32, 1, c.eps)
+                .map_err(map_e)?;
             hp.qmv(&hp.wk, &hp.xn, &hp.k, true)?;
             hp.qmv(&hp.wv, &hp.xn, &hp.v, false)?;
-            hp.shared.ops.rms_norm_heads(s, &hp.k, &hp.k_norm, hd as u32, nkv as u32, c.eps).map_err(map_e)?;
-            hp.shared.ops.rope(s, &hp.k, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1, 1).map_err(map_e)?;
-            hp.shared.ops.kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1, false).map_err(map_e)?;
+            hp.shared
+                .ops
+                .rms_norm_heads(s, &hp.k, &hp.k_norm, hd as u32, nkv as u32, c.eps)
+                .map_err(map_e)?;
+            hp.shared
+                .ops
+                .rope(s, &hp.k, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1, 1)
+                .map_err(map_e)?;
+            hp.shared
+                .ops
+                .kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1, false)
+                .map_err(map_e)?;
             s.synchronize().map_err(map_e)?;
             return Ok(());
         }
@@ -676,7 +747,11 @@ impl MtpDrafter {
                 }
                 let Some(gp) = self.gpu.as_mut() else { break };
                 if gp.warm.is_none() {
-                    let mk = |elems: usize| gp.ctx.create_device_buffer((elems * 4) as u64).map_err(|e| EngineError::Backend(e.to_string()));
+                    let mk = |elems: usize| {
+                        gp.ctx
+                            .create_device_buffer((elems * 4) as u64)
+                            .map_err(|e| EngineError::Backend(e.to_string()))
+                    };
                     gp.warm = Some(WarmBufs {
                         tok_e: mk(WARM_ROWS * ne)?,
                         h: mk(WARM_ROWS * ne)?,
@@ -689,8 +764,12 @@ impl MtpDrafter {
                 }
                 let Some(gp) = self.gpu.as_ref() else { break };
                 let Some(wb) = gp.warm.as_ref() else { break };
-                gp.ctx.upload(&wb.tok_e, 0, bytemuck::cast_slice(&tok_e)).map_err(|e| EngineError::Backend(e.to_string()))?;
-                gp.ctx.upload(&wb.h, 0, bytemuck::cast_slice(&hcat)).map_err(|e| EngineError::Backend(e.to_string()))?;
+                gp.ctx
+                    .upload(&wb.tok_e, 0, bytemuck::cast_slice(&tok_e))
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                gp.ctx
+                    .upload(&wb.h, 0, bytemuck::cast_slice(&hcat))
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
                 let (ne32, nb) = (ne as u32, n as u32);
                 let pos = (pos0 + done) as u32;
                 let mut rec = gp.ctx.begin();
@@ -698,7 +777,18 @@ impl MtpDrafter {
                 rec.rms_norm_batch_io(&wb.tok_e, 0, ne32, &gp.enorm, 0, &wb.concat, 0, 2 * ne32, ne32, c.eps, nb);
                 rec.rms_norm_batch_io(&wb.h, 0, ne32, &gp.hnorm, 0, &wb.concat, ne as u64, 2 * ne32, ne32, c.eps, nb);
                 rec.barrier();
-                rec.qmm(gp.eh_proj.ty, &gp.eh_proj.buf, 0, &wb.concat, 0, &wb.x, 0, gp.eh_proj.k, gp.eh_proj.m, nb);
+                rec.qmm(
+                    gp.eh_proj.ty,
+                    &gp.eh_proj.buf,
+                    0,
+                    &wb.concat,
+                    0,
+                    &wb.x,
+                    0,
+                    gp.eh_proj.k,
+                    gp.eh_proj.m,
+                    nb,
+                );
                 rec.barrier();
                 rec.rms_norm_batch(&wb.x, 0, &gp.attn_norm, 0, &wb.xn, 0, ne32, c.eps, nb);
                 rec.barrier();
@@ -708,9 +798,37 @@ impl MtpDrafter {
                 rec.rms_norm_heads_batch(&wb.k, 0, &gp.k_norm, nkv as u32, hd as u32, c.eps, nb);
                 rec.barrier();
                 // K only (no query heads): the q binding is unused.
-                rec.rope_ext_batch(&wb.k, 0, &wb.k, 0, &wb.k, false, 0, nkv as u32, hd as u32, c.n_rot as u32, pos, c.rope_base, 1, nb);
+                rec.rope_ext_batch(
+                    &wb.k,
+                    0,
+                    &wb.k,
+                    0,
+                    &wb.k,
+                    false,
+                    0,
+                    nkv as u32,
+                    hd as u32,
+                    c.n_rot as u32,
+                    pos,
+                    c.rope_base,
+                    1,
+                    nb,
+                );
                 rec.barrier();
-                rec.kv_write_batch(&wb.k, 0, &wb.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos, kv_dim as u32, c.head_dim as u32, nb);
+                rec.kv_write_batch(
+                    &wb.k,
+                    0,
+                    &wb.v,
+                    0,
+                    &gp.kv,
+                    0,
+                    &gp.pt_buf,
+                    0,
+                    pos,
+                    kv_dim as u32,
+                    c.head_dim as u32,
+                    nb,
+                );
                 rec.barrier();
                 rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
                 done += n;
@@ -740,17 +858,35 @@ impl MtpDrafter {
 
             let qmm_mat = |mat: &MtpHipMat, x_f32: &HipBuffer, y: &HipBuffer, batch: u32, quantize: bool| -> Result<(), EngineError> {
                 if quantize && mat.ty.uses_q8_act() {
-                    hp.shared.kernels.quant_q8(s, x_f32, &w_xq, &w_xsc, (batch * mat.k) / 32).map_err(map_e)?;
+                    hp.shared
+                        .kernels
+                        .quant_q8(s, x_f32, &w_xq, &w_xsc, (batch * mat.k) / 32)
+                        .map_err(map_e)?;
                 }
                 if mat.ty.is_iq() {
-                    hp.shared.iq_kernels.as_ref().unwrap().qmm_with_split(
-                        mat.ty, s, &mat.buf, &w_xq, &w_xsc, y,
-                        hp.shared.iq_tbl.as_ref().unwrap(), None, mat.k, mat.m, batch,
-                    ).map_err(map_e)
+                    hp.shared
+                        .iq_kernels
+                        .as_ref()
+                        .unwrap()
+                        .qmm_with_split(
+                            mat.ty,
+                            s,
+                            &mat.buf,
+                            &w_xq,
+                            &w_xsc,
+                            y,
+                            hp.shared.iq_tbl.as_ref().unwrap(),
+                            None,
+                            mat.k,
+                            mat.m,
+                            batch,
+                        )
+                        .map_err(map_e)
                 } else {
-                    hp.shared.kernels.qmm(
-                        mat.ty, s, &mat.buf, x_f32, &w_xq, &w_xsc, y, mat.k, mat.m, batch,
-                    ).map_err(map_e)
+                    hp.shared
+                        .kernels
+                        .qmm(mat.ty, s, &mat.buf, x_f32, &w_xq, &w_xsc, y, mat.k, mat.m, batch)
+                        .map_err(map_e)
                 }
             };
 
@@ -768,19 +904,40 @@ impl MtpDrafter {
                 let (ne32, nb) = (ne as u32, n as u32);
                 let pos = (pos0 + done) as u32;
                 for r in 0..n {
-                    hp.shared.kernels.rms_norm_at(s, &w_tok, r * ne * 4, &hp.enorm, &w_cat, r * 2 * ne * 4, ne32, 1, c.eps).map_err(map_e)?;
-                    hp.shared.kernels.rms_norm_at(s, &w_h, r * ne * 4, &hp.hnorm, &w_cat, (r * 2 + 1) * ne * 4, ne32, 1, c.eps).map_err(map_e)?;
+                    hp.shared
+                        .kernels
+                        .rms_norm_at(s, &w_tok, r * ne * 4, &hp.enorm, &w_cat, r * 2 * ne * 4, ne32, 1, c.eps)
+                        .map_err(map_e)?;
+                    hp.shared
+                        .kernels
+                        .rms_norm_at(s, &w_h, r * ne * 4, &hp.hnorm, &w_cat, (r * 2 + 1) * ne * 4, ne32, 1, c.eps)
+                        .map_err(map_e)?;
                 }
                 qmm_mat(&hp.eh_proj, &w_cat, &w_x, nb, true)?;
-                hp.shared.kernels.rms_norm(s, &w_x, &hp.attn_norm, &w_xn, ne32, nb, c.eps).map_err(map_e)?;
+                hp.shared
+                    .kernels
+                    .rms_norm(s, &w_x, &hp.attn_norm, &w_xn, ne32, nb, c.eps)
+                    .map_err(map_e)?;
                 if hp.wk.ty.uses_q8_act() || hp.wv.ty.uses_q8_act() {
-                    hp.shared.kernels.quant_q8(s, &w_xn, &w_xq, &w_xsc, (nb * ne32) / 32).map_err(map_e)?;
+                    hp.shared
+                        .kernels
+                        .quant_q8(s, &w_xn, &w_xq, &w_xsc, (nb * ne32) / 32)
+                        .map_err(map_e)?;
                 }
                 qmm_mat(&hp.wk, &w_xn, &w_k, nb, false)?;
                 qmm_mat(&hp.wv, &w_xn, &w_v, nb, false)?;
-                hp.shared.ops.rms_norm_heads(s, &w_k, &hp.k_norm, hd as u32, nb * nkv as u32, c.eps).map_err(map_e)?;
-                hp.shared.ops.rope(s, &w_k, nkv as u32, hd as u32, c.n_rot as u32, pos, c.rope_base, 1, nb).map_err(map_e)?;
-                hp.shared.ops.kv_write(s, &w_k, &w_v, &hp.kv, 0, &hp.pt_buf, pos, kv_dim as u32, nb, false).map_err(map_e)?;
+                hp.shared
+                    .ops
+                    .rms_norm_heads(s, &w_k, &hp.k_norm, hd as u32, nb * nkv as u32, c.eps)
+                    .map_err(map_e)?;
+                hp.shared
+                    .ops
+                    .rope(s, &w_k, nkv as u32, hd as u32, c.n_rot as u32, pos, c.rope_base, 1, nb)
+                    .map_err(map_e)?;
+                hp.shared
+                    .ops
+                    .kv_write(s, &w_k, &w_v, &hp.kv, 0, &hp.pt_buf, pos, kv_dim as u32, nb, false)
+                    .map_err(map_e)?;
                 s.synchronize().map_err(map_e)?;
                 done += n;
             }
@@ -828,7 +985,17 @@ impl MtpDrafter {
             rec.rms_norm(&gp.tok_e, 0, &gp.enorm, 0, &gp.concat, 0, ne as u32, c.eps);
             rec.rms_norm(&gp.h_in, 0, &gp.hnorm, 0, &gp.concat, ne as u64, ne as u32, c.eps);
             rec.barrier();
-            rec.qmv(gp.eh_proj.ty, &gp.eh_proj.buf, 0, &gp.concat, 0, &gp.x, 0, gp.eh_proj.k, gp.eh_proj.m);
+            rec.qmv(
+                gp.eh_proj.ty,
+                &gp.eh_proj.buf,
+                0,
+                &gp.concat,
+                0,
+                &gp.x,
+                0,
+                gp.eh_proj.k,
+                gp.eh_proj.m,
+            );
             rec.barrier();
             rec.rms_norm(&gp.x, 0, &gp.attn_norm, 0, &gp.xn, 0, ne as u32, c.eps);
             rec.barrier();
@@ -841,11 +1008,37 @@ impl MtpDrafter {
             rec.rms_norm_heads(&gp.q, 0, &gp.q_norm, nh as u32, hd as u32, c.eps);
             rec.rms_norm_heads(&gp.k, 0, &gp.k_norm, nkv as u32, hd as u32, c.eps);
             rec.barrier();
-            rec.rope(&gp.q, 0, &gp.k, 0, nh as u32, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1);
+            rec.rope(
+                &gp.q,
+                0,
+                &gp.k,
+                0,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                c.n_rot as u32,
+                pos as u32,
+                c.rope_base,
+                1,
+            );
             rec.barrier();
-            rec.kv_write(&gp.k, 0, &gp.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos as u32, kv_dim as u32, c.head_dim as u32);
+            rec.kv_write(
+                &gp.k,
+                0,
+                &gp.v,
+                0,
+                &gp.kv,
+                0,
+                &gp.pt_buf,
+                0,
+                pos as u32,
+                kv_dim as u32,
+                c.head_dim as u32,
+            );
             rec.barrier();
-            rec.attention_swa(&gp.q, 0, &gp.kv, 0, &gp.pt_buf, 0, &gp.attn, 0, nh as u32, nkv as u32, hd as u32, pos as u32, 0);
+            rec.attention_swa(
+                &gp.q, 0, &gp.kv, 0, &gp.pt_buf, 0, &gp.attn, 0, nh as u32, nkv as u32, hd as u32, pos as u32, 0,
+            );
             rec.barrier();
             rec.mul_sigmoid(&gp.attn, &gp.q_gate, (nh * hd) as u32);
             rec.barrier();
@@ -855,12 +1048,32 @@ impl MtpDrafter {
             rec.barrier();
             rec.rms_norm(&gp.x, 0, &gp.post_attn_norm, 0, &gp.xn, 0, ne as u32, c.eps);
             rec.barrier();
-            rec.qmv(gp.ffn_gate.ty, &gp.ffn_gate.buf, 0, &gp.xn, 0, &gp.gf, 0, gp.ffn_gate.k, gp.ffn_gate.m);
+            rec.qmv(
+                gp.ffn_gate.ty,
+                &gp.ffn_gate.buf,
+                0,
+                &gp.xn,
+                0,
+                &gp.gf,
+                0,
+                gp.ffn_gate.k,
+                gp.ffn_gate.m,
+            );
             rec.qmv(gp.ffn_up.ty, &gp.ffn_up.buf, 0, &gp.xn, 0, &gp.uf, 0, gp.ffn_up.k, gp.ffn_up.m);
             rec.barrier();
             rec.swiglu(&gp.gf, 0, &gp.uf, 0, &gp.af, 0, c.n_ff as u32);
             rec.barrier();
-            rec.qmv(gp.ffn_down.ty, &gp.ffn_down.buf, 0, &gp.af, 0, &gp.o, 0, gp.ffn_down.k, gp.ffn_down.m);
+            rec.qmv(
+                gp.ffn_down.ty,
+                &gp.ffn_down.buf,
+                0,
+                &gp.af,
+                0,
+                &gp.o,
+                0,
+                gp.ffn_down.k,
+                gp.ffn_down.m,
+            );
             rec.barrier();
             rec.add(&gp.x, 0, &gp.o, 0, ne as u32);
             rec.barrier();
@@ -878,7 +1091,8 @@ impl MtpDrafter {
             rec.argmax(&gp.logits, 0, &gp.argmax_out, c.n_vocab as u32);
             rec.barrier();
             let mut best = [0u32; 1];
-            rec.finish_and_read(&mut [(&gp.argmax_out, 0, bytemuck::cast_slice_mut(&mut best))]).map_err(|e| EngineError::Backend(e.to_string()))?;
+            rec.finish_and_read(&mut [(&gp.argmax_out, 0, bytemuck::cast_slice_mut(&mut best))])
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
             return Ok(best[0]);
         }
         #[cfg(feature = "hip")]
@@ -900,7 +1114,11 @@ impl MtpDrafter {
             hp.step_meta.upload(bytemuck::cast_slice(&meta)).map_err(map_e)?;
 
             let is_chain = h_main.is_none();
-            let need_capture = if is_chain { hp.graph_draft_chain.is_none() } else { hp.graph_draft.is_none() };
+            let need_capture = if is_chain {
+                hp.graph_draft_chain.is_none()
+            } else {
+                hp.graph_draft.is_none()
+            };
             if need_capture {
                 let g = hp
                     .stream
@@ -911,7 +1129,16 @@ impl MtpDrafter {
                             }
                             if ty.is_iq() {
                                 hp.shared.iq_kernels.as_ref().unwrap().qmv(
-                                    ty, s, buf, &hp.xq, &hp.xsc, y, hp.shared.iq_tbl.as_ref().unwrap(), k, m, 1,
+                                    ty,
+                                    s,
+                                    buf,
+                                    &hp.xq,
+                                    &hp.xsc,
+                                    y,
+                                    hp.shared.iq_tbl.as_ref().unwrap(),
+                                    k,
+                                    m,
+                                    1,
                                 )
                             } else {
                                 hp.shared.kernels.qmv(ty, s, buf, x_f32, &hp.xq, &hp.xsc, y, k, m, 1)
@@ -920,8 +1147,12 @@ impl MtpDrafter {
                         if is_chain {
                             hp.h_in.copy_from_at_async(0, &hp.h_out, 0, ne * 4, s)?;
                         }
-                        hp.shared.kernels.rms_norm_at(s, &hp.tok_e, 0, &hp.enorm, &hp.concat, 0, ne as u32, 1, c.eps)?;
-                        hp.shared.kernels.rms_norm_at(s, &hp.h_in, 0, &hp.hnorm, &hp.concat, ne * 4, ne as u32, 1, c.eps)?;
+                        hp.shared
+                            .kernels
+                            .rms_norm_at(s, &hp.tok_e, 0, &hp.enorm, &hp.concat, 0, ne as u32, 1, c.eps)?;
+                        hp.shared
+                            .kernels
+                            .rms_norm_at(s, &hp.h_in, 0, &hp.hnorm, &hp.concat, ne * 4, ne as u32, 1, c.eps)?;
                         qmv_s(&hp.eh_proj.buf, hp.eh_proj.ty, hp.eh_proj.k, hp.eh_proj.m, &hp.concat, &hp.x, true)?;
                         hp.shared.kernels.rms_norm(s, &hp.x, &hp.attn_norm, &hp.xn, ne as u32, 1, c.eps)?;
                         if hp.wq.ty.uses_q8_act() || hp.wk.ty.uses_q8_act() || hp.wv.ty.uses_q8_act() {
@@ -933,21 +1164,82 @@ impl MtpDrafter {
                         hp.shared.hops.split_qg(s, &hp.qg, &hp.q, &hp.q_gate, nh as u32, hd as u32, 1)?;
                         hp.shared.ops.rms_norm_heads(s, &hp.q, &hp.q_norm, hd as u32, nh as u32, c.eps)?;
                         hp.shared.ops.rms_norm_heads(s, &hp.k, &hp.k_norm, hd as u32, nkv as u32, c.eps)?;
-                        hp.shared.ops.rope_or_meta(s, &hp.q, nh as u32, hd as u32, c.n_rot as u32, 0, Some(&hp.step_meta), c.rope_base, 1, 1)?;
-                        hp.shared.ops.rope_or_meta(s, &hp.k, nkv as u32, hd as u32, c.n_rot as u32, 0, Some(&hp.step_meta), c.rope_base, 1, 1)?;
-                        hp.shared.ops.kv_write_or_meta(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, 0, Some(&hp.step_meta), kv_dim as u32, 1, false)?;
-                        hp.shared.ops.attention_prefill_or_meta(s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, 0, Some(&hp.step_meta), 0, 1, false)?;
+                        hp.shared.ops.rope_or_meta(
+                            s,
+                            &hp.q,
+                            nh as u32,
+                            hd as u32,
+                            c.n_rot as u32,
+                            0,
+                            Some(&hp.step_meta),
+                            c.rope_base,
+                            1,
+                            1,
+                        )?;
+                        hp.shared.ops.rope_or_meta(
+                            s,
+                            &hp.k,
+                            nkv as u32,
+                            hd as u32,
+                            c.n_rot as u32,
+                            0,
+                            Some(&hp.step_meta),
+                            c.rope_base,
+                            1,
+                            1,
+                        )?;
+                        hp.shared.ops.kv_write_or_meta(
+                            s,
+                            &hp.k,
+                            &hp.v,
+                            &hp.kv,
+                            0,
+                            &hp.pt_buf,
+                            0,
+                            Some(&hp.step_meta),
+                            kv_dim as u32,
+                            1,
+                            false,
+                        )?;
+                        hp.shared.ops.attention_prefill_or_meta(
+                            s,
+                            &hp.q,
+                            &hp.kv,
+                            0,
+                            &hp.pt_buf,
+                            &hp.attn,
+                            nh as u32,
+                            nkv as u32,
+                            hd as u32,
+                            0,
+                            Some(&hp.step_meta),
+                            0,
+                            1,
+                            false,
+                        )?;
                         hp.shared.hops.mul_sigmoid(s, &hp.attn, &hp.q_gate, (nh * hd) as u32)?;
                         qmv_s(&hp.wo.buf, hp.wo.ty, hp.wo.k, hp.wo.m, &hp.attn, &hp.o, true)?;
-                        hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.post_attn_norm, &hp.xn, ne as u32, 1, c.eps)?;
+                        hp.shared
+                            .ops
+                            .add_rms_norm(s, &hp.x, &hp.o, &hp.post_attn_norm, &hp.xn, ne as u32, 1, c.eps)?;
                         if hp.ffn_gate.ty.uses_q8_act() || hp.ffn_up.ty.uses_q8_act() {
                             hp.shared.kernels.quant_q8(s, &hp.xn, &hp.xq, &hp.xsc, (ne / 32) as u32)?;
                         }
-                        qmv_s(&hp.ffn_gate.buf, hp.ffn_gate.ty, hp.ffn_gate.k, hp.ffn_gate.m, &hp.xn, &hp.gf, false)?;
+                        qmv_s(
+                            &hp.ffn_gate.buf,
+                            hp.ffn_gate.ty,
+                            hp.ffn_gate.k,
+                            hp.ffn_gate.m,
+                            &hp.xn,
+                            &hp.gf,
+                            false,
+                        )?;
                         qmv_s(&hp.ffn_up.buf, hp.ffn_up.ty, hp.ffn_up.k, hp.ffn_up.m, &hp.xn, &hp.uf, false)?;
                         hp.shared.ops.swiglu(s, &hp.gf, &hp.uf, &hp.af, c.n_ff as u32)?;
                         qmv_s(&hp.ffn_down.buf, hp.ffn_down.ty, hp.ffn_down.k, hp.ffn_down.m, &hp.af, &hp.o, true)?;
-                        hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.head_norm, &hp.h_out, ne as u32, 1, c.eps)?;
+                        hp.shared
+                            .ops
+                            .add_rms_norm(s, &hp.x, &hp.o, &hp.head_norm, &hp.h_out, ne as u32, 1, c.eps)?;
                         if let Some((signs, bs)) = &hp.shared.head_hadamard {
                             hp.shared.ops.hadamard_q8(
                                 s,
@@ -961,11 +1253,29 @@ impl MtpDrafter {
                                 1,
                                 None,
                             )?;
-                            qmv_s(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, false)?;
+                            qmv_s(
+                                &hp.shared.head_buf,
+                                hp.shared.head_ty,
+                                hp.shared.head_k,
+                                hp.shared.head_m,
+                                &hp.h_out,
+                                &hp.logits,
+                                false,
+                            )?;
                         } else {
-                            qmv_s(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, true)?;
+                            qmv_s(
+                                &hp.shared.head_buf,
+                                hp.shared.head_ty,
+                                hp.shared.head_k,
+                                hp.shared.head_m,
+                                &hp.h_out,
+                                &hp.logits,
+                                true,
+                            )?;
                         }
-                        hp.shared.ops.argmax(s, &hp.logits, &hp.argmax_pv, &hp.argmax_pi, &hp.argmax_out, c.n_vocab as u32)?;
+                        hp.shared
+                            .ops
+                            .argmax(s, &hp.logits, &hp.argmax_pv, &hp.argmax_pi, &hp.argmax_out, c.n_vocab as u32)?;
                         Ok(())
                     })
                     .map_err(map_e)?;
@@ -1018,7 +1328,17 @@ impl MtpDrafter {
             rec.rms_norm(&gp.tok_e, 0, &gp.enorm, 0, &gp.concat, 0, ne as u32, c.eps);
             rec.rms_norm(&gp.h_in, 0, &gp.hnorm, 0, &gp.concat, ne as u64, ne as u32, c.eps);
             rec.barrier();
-            rec.qmv(gp.eh_proj.ty, &gp.eh_proj.buf, 0, &gp.concat, 0, &gp.x, 0, gp.eh_proj.k, gp.eh_proj.m);
+            rec.qmv(
+                gp.eh_proj.ty,
+                &gp.eh_proj.buf,
+                0,
+                &gp.concat,
+                0,
+                &gp.x,
+                0,
+                gp.eh_proj.k,
+                gp.eh_proj.m,
+            );
             rec.barrier();
             rec.rms_norm(&gp.x, 0, &gp.attn_norm, 0, &gp.xn, 0, ne as u32, c.eps);
             rec.barrier();
@@ -1031,11 +1351,37 @@ impl MtpDrafter {
             rec.rms_norm_heads(&gp.q, 0, &gp.q_norm, nh as u32, hd as u32, c.eps);
             rec.rms_norm_heads(&gp.k, 0, &gp.k_norm, nkv as u32, hd as u32, c.eps);
             rec.barrier();
-            rec.rope(&gp.q, 0, &gp.k, 0, nh as u32, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1);
+            rec.rope(
+                &gp.q,
+                0,
+                &gp.k,
+                0,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                c.n_rot as u32,
+                pos as u32,
+                c.rope_base,
+                1,
+            );
             rec.barrier();
-            rec.kv_write(&gp.k, 0, &gp.v, 0, &gp.kv, 0, &gp.pt_buf, 0, pos as u32, kv_dim as u32, c.head_dim as u32);
+            rec.kv_write(
+                &gp.k,
+                0,
+                &gp.v,
+                0,
+                &gp.kv,
+                0,
+                &gp.pt_buf,
+                0,
+                pos as u32,
+                kv_dim as u32,
+                c.head_dim as u32,
+            );
             rec.barrier();
-            rec.attention_swa(&gp.q, 0, &gp.kv, 0, &gp.pt_buf, 0, &gp.attn, 0, nh as u32, nkv as u32, hd as u32, pos as u32, 0);
+            rec.attention_swa(
+                &gp.q, 0, &gp.kv, 0, &gp.pt_buf, 0, &gp.attn, 0, nh as u32, nkv as u32, hd as u32, pos as u32, 0,
+            );
             rec.barrier();
             rec.mul_sigmoid(&gp.attn, &gp.q_gate, (nh * hd) as u32);
             rec.barrier();
@@ -1045,12 +1391,32 @@ impl MtpDrafter {
             rec.barrier();
             rec.rms_norm(&gp.x, 0, &gp.post_attn_norm, 0, &gp.xn, 0, ne as u32, c.eps);
             rec.barrier();
-            rec.qmv(gp.ffn_gate.ty, &gp.ffn_gate.buf, 0, &gp.xn, 0, &gp.gf, 0, gp.ffn_gate.k, gp.ffn_gate.m);
+            rec.qmv(
+                gp.ffn_gate.ty,
+                &gp.ffn_gate.buf,
+                0,
+                &gp.xn,
+                0,
+                &gp.gf,
+                0,
+                gp.ffn_gate.k,
+                gp.ffn_gate.m,
+            );
             rec.qmv(gp.ffn_up.ty, &gp.ffn_up.buf, 0, &gp.xn, 0, &gp.uf, 0, gp.ffn_up.k, gp.ffn_up.m);
             rec.barrier();
             rec.swiglu(&gp.gf, 0, &gp.uf, 0, &gp.af, 0, c.n_ff as u32);
             rec.barrier();
-            rec.qmv(gp.ffn_down.ty, &gp.ffn_down.buf, 0, &gp.af, 0, &gp.o, 0, gp.ffn_down.k, gp.ffn_down.m);
+            rec.qmv(
+                gp.ffn_down.ty,
+                &gp.ffn_down.buf,
+                0,
+                &gp.af,
+                0,
+                &gp.o,
+                0,
+                gp.ffn_down.k,
+                gp.ffn_down.m,
+            );
             rec.barrier();
             rec.add(&gp.x, 0, &gp.o, 0, ne as u32);
             rec.barrier();
@@ -1067,7 +1433,9 @@ impl MtpDrafter {
             rec.barrier();
             rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
             let mut logits = vec![0f32; c.n_vocab];
-            gp.ctx.download(&gp.logits, 0, bytemuck::cast_slice_mut(&mut logits)).map_err(|e| EngineError::Backend(e.to_string()))?;
+            gp.ctx
+                .download(&gp.logits, 0, bytemuck::cast_slice_mut(&mut logits))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
             return Ok(logits);
         }
 
@@ -1077,34 +1445,81 @@ impl MtpDrafter {
             let s = &hp.stream;
             hp.tok_e.upload(bytemuck::cast_slice(tok_e)).map_err(map_e)?;
             hp.h_in.upload(bytemuck::cast_slice(h_main)).map_err(map_e)?;
-            hp.shared.kernels.rms_norm_at(s, &hp.tok_e, 0, &hp.enorm, &hp.concat, 0, ne as u32, 1, c.eps).map_err(map_e)?;
-            hp.shared.kernels.rms_norm_at(s, &hp.h_in, 0, &hp.hnorm, &hp.concat, ne * 4, ne as u32, 1, c.eps).map_err(map_e)?;
+            hp.shared
+                .kernels
+                .rms_norm_at(s, &hp.tok_e, 0, &hp.enorm, &hp.concat, 0, ne as u32, 1, c.eps)
+                .map_err(map_e)?;
+            hp.shared
+                .kernels
+                .rms_norm_at(s, &hp.h_in, 0, &hp.hnorm, &hp.concat, ne * 4, ne as u32, 1, c.eps)
+                .map_err(map_e)?;
             hp.qmv(&hp.eh_proj, &hp.concat, &hp.x, true)?;
-            hp.shared.kernels.rms_norm(s, &hp.x, &hp.attn_norm, &hp.xn, ne as u32, 1, c.eps).map_err(map_e)?;
+            hp.shared
+                .kernels
+                .rms_norm(s, &hp.x, &hp.attn_norm, &hp.xn, ne as u32, 1, c.eps)
+                .map_err(map_e)?;
             if hp.wq.ty.uses_q8_act() || hp.wk.ty.uses_q8_act() || hp.wv.ty.uses_q8_act() {
-                hp.shared.kernels.quant_q8(s, &hp.xn, &hp.xq, &hp.xsc, (ne / 32) as u32).map_err(map_e)?;
+                hp.shared
+                    .kernels
+                    .quant_q8(s, &hp.xn, &hp.xq, &hp.xsc, (ne / 32) as u32)
+                    .map_err(map_e)?;
             }
             hp.qmv(&hp.wq, &hp.xn, &hp.qg, false)?;
             hp.qmv(&hp.wk, &hp.xn, &hp.k, false)?;
             hp.qmv(&hp.wv, &hp.xn, &hp.v, false)?;
-            hp.shared.hops.split_qg(s, &hp.qg, &hp.q, &hp.q_gate, nh as u32, hd as u32, 1).map_err(map_e)?;
-            hp.shared.ops.rms_norm_heads(s, &hp.q, &hp.q_norm, hd as u32, nh as u32, c.eps).map_err(map_e)?;
-            hp.shared.ops.rms_norm_heads(s, &hp.k, &hp.k_norm, hd as u32, nkv as u32, c.eps).map_err(map_e)?;
-            hp.shared.ops.rope(s, &hp.q, nh as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1, 1).map_err(map_e)?;
-            hp.shared.ops.rope(s, &hp.k, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1, 1).map_err(map_e)?;
-            hp.shared.ops.kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1, false).map_err(map_e)?;
-            hp.shared.ops.attention_prefill(s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, false).map_err(map_e)?;
-            hp.shared.hops.mul_sigmoid(s, &hp.attn, &hp.q_gate, (nh * hd) as u32).map_err(map_e)?;
+            hp.shared
+                .hops
+                .split_qg(s, &hp.qg, &hp.q, &hp.q_gate, nh as u32, hd as u32, 1)
+                .map_err(map_e)?;
+            hp.shared
+                .ops
+                .rms_norm_heads(s, &hp.q, &hp.q_norm, hd as u32, nh as u32, c.eps)
+                .map_err(map_e)?;
+            hp.shared
+                .ops
+                .rms_norm_heads(s, &hp.k, &hp.k_norm, hd as u32, nkv as u32, c.eps)
+                .map_err(map_e)?;
+            hp.shared
+                .ops
+                .rope(s, &hp.q, nh as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1, 1)
+                .map_err(map_e)?;
+            hp.shared
+                .ops
+                .rope(s, &hp.k, nkv as u32, hd as u32, c.n_rot as u32, pos as u32, c.rope_base, 1, 1)
+                .map_err(map_e)?;
+            hp.shared
+                .ops
+                .kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1, false)
+                .map_err(map_e)?;
+            hp.shared
+                .ops
+                .attention_prefill(
+                    s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, false,
+                )
+                .map_err(map_e)?;
+            hp.shared
+                .hops
+                .mul_sigmoid(s, &hp.attn, &hp.q_gate, (nh * hd) as u32)
+                .map_err(map_e)?;
             hp.qmv(&hp.wo, &hp.attn, &hp.o, true)?;
-            hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.post_attn_norm, &hp.xn, ne as u32, 1, c.eps).map_err(map_e)?;
+            hp.shared
+                .ops
+                .add_rms_norm(s, &hp.x, &hp.o, &hp.post_attn_norm, &hp.xn, ne as u32, 1, c.eps)
+                .map_err(map_e)?;
             if hp.ffn_gate.ty.uses_q8_act() || hp.ffn_up.ty.uses_q8_act() {
-                hp.shared.kernels.quant_q8(s, &hp.xn, &hp.xq, &hp.xsc, (ne / 32) as u32).map_err(map_e)?;
+                hp.shared
+                    .kernels
+                    .quant_q8(s, &hp.xn, &hp.xq, &hp.xsc, (ne / 32) as u32)
+                    .map_err(map_e)?;
             }
             hp.qmv(&hp.ffn_gate, &hp.xn, &hp.gf, false)?;
             hp.qmv(&hp.ffn_up, &hp.xn, &hp.uf, false)?;
             hp.shared.ops.swiglu(s, &hp.gf, &hp.uf, &hp.af, c.n_ff as u32).map_err(map_e)?;
             hp.qmv(&hp.ffn_down, &hp.af, &hp.o, true)?;
-            hp.shared.ops.add_rms_norm(s, &hp.x, &hp.o, &hp.head_norm, &hp.h_out, ne as u32, 1, c.eps).map_err(map_e)?;
+            hp.shared
+                .ops
+                .add_rms_norm(s, &hp.x, &hp.o, &hp.head_norm, &hp.h_out, ne as u32, 1, c.eps)
+                .map_err(map_e)?;
             if let Some((signs, bs)) = &hp.shared.head_hadamard {
                 hp.shared
                     .ops
@@ -1121,9 +1536,25 @@ impl MtpDrafter {
                         None,
                     )
                     .map_err(map_e)?;
-                hp.qmv_buf(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, false)?;
+                hp.qmv_buf(
+                    &hp.shared.head_buf,
+                    hp.shared.head_ty,
+                    hp.shared.head_k,
+                    hp.shared.head_m,
+                    &hp.h_out,
+                    &hp.logits,
+                    false,
+                )?;
             } else {
-                hp.qmv_buf(&hp.shared.head_buf, hp.shared.head_ty, hp.shared.head_k, hp.shared.head_m, &hp.h_out, &hp.logits, true)?;
+                hp.qmv_buf(
+                    &hp.shared.head_buf,
+                    hp.shared.head_ty,
+                    hp.shared.head_k,
+                    hp.shared.head_m,
+                    &hp.h_out,
+                    &hp.logits,
+                    true,
+                )?;
             }
             s.synchronize().map_err(map_e)?;
             let mut logits = vec![0f32; c.n_vocab];
@@ -1183,12 +1614,17 @@ impl MtpDrafter {
                 mx = mx.max(s);
             }
             let mut sum = 0f32;
-            for s in &mut scores { *s = (*s - mx).exp(); sum += *s; }
+            for s in &mut scores {
+                *s = (*s - mx).exp();
+                sum += *s;
+            }
             let oh = &mut attn[h * hd..(h + 1) * hd];
             for t in 0..=pos {
                 let w = scores[t] / sum;
                 let vv = &self.kv[self.max_ctx * kv_dim + t * kv_dim + kvh * hd..self.max_ctx * kv_dim + t * kv_dim + (kvh + 1) * hd];
-                for d in 0..hd { oh[d] += w * vv[d]; }
+                for d in 0..hd {
+                    oh[d] += w * vv[d];
+                }
             }
         }
         ops::mul_sigmoid_inplace(&mut attn, &q_gate);

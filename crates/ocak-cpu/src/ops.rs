@@ -65,20 +65,13 @@ pub fn hadamard_inverse(x: &mut [f32], signs: Option<&[f32]>, block_size: usize)
 
 /// GDN value-head permutation for `prism.hadamard.gdn_v_grouped`:
 /// tiled `[rep, n_k_heads, head_dim]` -> grouped `[n_k_heads, rep, head_dim]`.
-pub fn gdn_v_tiled_to_grouped(
-    src: &[f32],
-    dst: &mut [f32],
-    n_k_heads: usize,
-    n_v_heads: usize,
-    head_dim: usize,
-) {
+pub fn gdn_v_tiled_to_grouped(src: &[f32], dst: &mut [f32], n_k_heads: usize, n_v_heads: usize, head_dim: usize) {
     let rep = n_v_heads / n_k_heads;
     for r in 0..rep {
         for k in 0..n_k_heads {
             let src_h = r * n_k_heads + k;
             let dst_h = k * rep + r;
-            dst[dst_h * head_dim..(dst_h + 1) * head_dim]
-                .copy_from_slice(&src[src_h * head_dim..(src_h + 1) * head_dim]);
+            dst[dst_h * head_dim..(dst_h + 1) * head_dim].copy_from_slice(&src[src_h * head_dim..(src_h + 1) * head_dim]);
         }
     }
 }
@@ -95,7 +88,16 @@ pub fn rope(v: &mut [f32], n_heads: usize, head_dim: usize, n_rot: usize, pos: u
     rope_ext(v, None, n_heads, head_dim, n_rot, pos, freq_base, mode);
 }
 
-pub fn rope_ext(v: &mut [f32], factors: Option<&[f32]>, n_heads: usize, head_dim: usize, n_rot: usize, pos: usize, freq_base: f32, mode: u32) {
+pub fn rope_ext(
+    v: &mut [f32],
+    factors: Option<&[f32]>,
+    n_heads: usize,
+    head_dim: usize,
+    n_rot: usize,
+    pos: usize,
+    freq_base: f32,
+    mode: u32,
+) {
     for h in 0..n_heads {
         let hv = &mut v[h * head_dim..(h + 1) * head_dim];
         for i in 0..n_rot / 2 {
@@ -126,15 +128,40 @@ pub fn kv_write(k: &[f32], v: &[f32], kv: &mut [f32], layer_off: usize, page_tab
 }
 
 /// Single-token GQA attention over keys 0..=pos.
-pub fn attention(q: &[f32], kv: &[f32], layer_off: usize, page_table: &[u32], out: &mut [f32], n_heads: usize, n_kv_heads: usize, head_dim: usize, pos: usize) {
+pub fn attention(
+    q: &[f32],
+    kv: &[f32],
+    layer_off: usize,
+    page_table: &[u32],
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+) {
     attention_swa(q, kv, layer_off, page_table, out, n_heads, n_kv_heads, head_dim, pos, 0);
 }
 
-pub fn attention_swa(q: &[f32], kv: &[f32], layer_off: usize, page_table: &[u32], out: &mut [f32], n_heads: usize, n_kv_heads: usize, head_dim: usize, pos: usize, sliding_window: usize) {
+pub fn attention_swa(
+    q: &[f32],
+    kv: &[f32],
+    layer_off: usize,
+    page_table: &[u32],
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    sliding_window: usize,
+) {
     let kv_dim = n_kv_heads * head_dim;
     let group = n_heads / n_kv_heads;
     let scale = 1.0 / (head_dim as f32).sqrt();
-    let t_start = if sliding_window > 0 && pos >= sliding_window { pos + 1 - sliding_window } else { 0 };
+    let t_start = if sliding_window > 0 && pos >= sliding_window {
+        pos + 1 - sliding_window
+    } else {
+        0
+    };
     let mut scores = vec![0f32; pos + 1];
     for h in 0..n_heads {
         let kvh = h / group;
@@ -166,13 +193,14 @@ pub fn attention_swa(q: &[f32], kv: &[f32], layer_off: usize, page_table: &[u32]
     }
 }
 
-
 pub fn rms_norm_heads(x: &mut [f32], w: &[f32], n_heads: usize, head_dim: usize, eps: f32) {
     for h in 0..n_heads {
         let sl = &mut x[h * head_dim..(h + 1) * head_dim];
         let ss: f32 = sl.iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
         let sc = 1.0 / (ss + eps).sqrt();
-        for d in 0..head_dim { sl[d] = sl[d] * sc * w[d]; }
+        for d in 0..head_dim {
+            sl[d] = sl[d] * sc * w[d];
+        }
     }
 }
 
@@ -193,8 +221,12 @@ pub fn shortconv_step(bcx: &[f32], conv_w: &[f32], state: &mut [f32], out: &mut 
         let mut acc = bx_cur * w[d_conv];
         if d_conv > 0 {
             let st = &mut state[e * d_conv..(e + 1) * d_conv];
-            for t in 0..d_conv { acc += st[t] * w[t]; }
-            for t in 0..d_conv - 1 { st[t] = st[t + 1]; }
+            for t in 0..d_conv {
+                acc += st[t] * w[t];
+            }
+            for t in 0..d_conv - 1 {
+                st[t] = st[t + 1];
+            }
             st[d_conv - 1] = bx_cur;
         }
         out[e] = c[e] * acc;
@@ -208,9 +240,13 @@ pub fn ssm_conv_silu(x: &[f32], conv_w: &[f32], state: &mut [f32], out: &mut [f3
         let st = &mut state[ch * d_conv..(ch + 1) * d_conv];
         let w = &conv_w[ch * k_conv..(ch + 1) * k_conv];
         let mut acc = 0f32;
-        for t in 0..d_conv { acc += st[t] * w[t]; }
+        for t in 0..d_conv {
+            acc += st[t] * w[t];
+        }
         acc += x[ch] * w[d_conv];
-        for t in 0..d_conv - 1 { st[t] = st[t + 1]; }
+        for t in 0..d_conv - 1 {
+            st[t] = st[t + 1];
+        }
         st[d_conv - 1] = x[ch];
         out[ch] = acc / (1.0 + (-acc).exp());
     }
@@ -292,7 +328,9 @@ pub fn gated_rms_norm_heads(x: &[f32], w: &[f32], z: &[f32], out: &mut [f32], n_
 pub fn mul_head_sigmoid_inplace(x: &mut [f32], gate: &[f32], n_heads: usize, head_dim: usize) {
     for h in 0..n_heads {
         let s = 1.0 / (1.0 + (-gate[h]).exp());
-        for d in 0..head_dim { x[h * head_dim + d] *= s; }
+        for d in 0..head_dim {
+            x[h * head_dim + d] *= s;
+        }
     }
 }
 

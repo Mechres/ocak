@@ -12,7 +12,14 @@ impl<'a> Recorder<'a> {
         if k.is_multiple_of(32) {
             let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
             let p = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
-            self.dispatch_raw(p, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), m.div_ceil(4), 1, 1);
+            self.dispatch_raw(
+                p,
+                &[w.buf, x.buf, y.buf, self.ctx.iq_buf],
+                bytemuck::cast_slice(&pc),
+                m.div_ceil(4),
+                1,
+                1,
+            );
             return;
         }
         self.qmv_classic(ty, w, w_off, x, x_off, y, y_off, k, m);
@@ -86,7 +93,11 @@ impl<'a> Recorder<'a> {
         let n_blocks = off_u32(n / 32);
         let pc = [off_u32(x_off / 4), off_u32(q_off / 4), off_u32((q_off + n) / 16), n_blocks];
         let q8 = self.ctx.q8_scratch;
-        let qp = if g256 { &self.ctx.pipelines.quant_q8_256 } else { &self.ctx.pipelines.quant_q8 };
+        let qp = if g256 {
+            &self.ctx.pipelines.quant_q8_256
+        } else {
+            &self.ctx.pipelines.quant_q8
+        };
         self.dispatch_raw(qp, &[x.buf, q8, q8], bytemuck::cast_slice(&pc), n_blocks.div_ceil(32), 1, 1);
         if self.defer_barriers {
             self.barrier();
@@ -96,7 +107,19 @@ impl<'a> Recorder<'a> {
 
     /// Integer-dot matvec for 1..8 tokens (decode / MTP verify): activations quantized to int8
     /// blocks (shared with other matvecs on the same input), weights unpacked to int8.
-    pub(crate) fn qmv_int8(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32, batch: u32) -> bool {
+    pub(crate) fn qmv_int8(
+        &mut self,
+        ty: WType,
+        w: &Buffer,
+        w_off: u64,
+        x: &Buffer,
+        x_off: u64,
+        y: &Buffer,
+        y_off: u64,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> bool {
         // Tiny matvecs (e.g. Xing's per-head absorbed projections, ~1500 per token) would pay an
         // activation-quantize dispatch and barrier each, serializing work that otherwise overlaps.
         // Q8_0 weights gain little from int8 activations (the float kernel is already cheap per
@@ -108,18 +131,63 @@ impl<'a> Recorder<'a> {
     }
 
     /// qmv_int8 without the size / format heuristics (also used directly by tests).
-    pub(crate) fn qmv_int8_dispatch(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32, batch: u32) -> bool {
+    pub(crate) fn qmv_int8_dispatch(
+        &mut self,
+        ty: WType,
+        w: &Buffer,
+        w_off: u64,
+        x: &Buffer,
+        x_off: u64,
+        y: &Buffer,
+        y_off: u64,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> bool {
         let Some(qi) = qmmq_index(ty) else { return false };
         if batch == 0 || batch > 8 || !w_off.is_multiple_of(4) {
             return false;
         }
-        let Some(q_off) = self.quantize_q8(x, x_off, k, batch) else { return false };
+        let Some(q_off) = self.quantize_q8(x, x_off, k, batch) else {
+            return false;
+        };
         let n = batch as u64 * k as u64;
-        let pc = [off_u32(w_off), off_u32(q_off / 8), off_u32((q_off + n) / 16), off_u32(y_off), k, m, ty.row_bytes(k), batch];
+        let pc = [
+            off_u32(w_off),
+            off_u32(q_off / 8),
+            off_u32((q_off + n) / 16),
+            off_u32(y_off),
+            k,
+            m,
+            ty.row_bytes(k),
+            batch,
+        ];
         let q8 = self.ctx.q8_scratch;
         // Rows per workgroup (qmv_q8.comp RPW): 16 for formats with a shared-memory lookup table.
-        let rpw = if matches!(ty, WType::IQ1S | WType::IQ1M | WType::IQ2XS | WType::IQ2XXS | WType::IQ2S | WType::IQ3XXS | WType::IQ3S | WType::IQ4NL | WType::IQ4XS) { 16 } else { 4 };
-        self.dispatch_raw(&self.ctx.pipelines.qmvq[qi], &[w.buf, q8, q8, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), m.div_ceil(rpw), 1, 1);
+        let rpw = if matches!(
+            ty,
+            WType::IQ1S
+                | WType::IQ1M
+                | WType::IQ2XS
+                | WType::IQ2XXS
+                | WType::IQ2S
+                | WType::IQ3XXS
+                | WType::IQ3S
+                | WType::IQ4NL
+                | WType::IQ4XS
+        ) {
+            16
+        } else {
+            4
+        };
+        self.dispatch_raw(
+            &self.ctx.pipelines.qmvq[qi],
+            &[w.buf, q8, q8, y.buf, self.ctx.iq_buf],
+            bytemuck::cast_slice(&pc),
+            m.div_ceil(rpw),
+            1,
+            1,
+        );
         self.q8_cache = Some((x.buf, x_off, k, batch, q_off));
         true
     }
@@ -127,21 +195,43 @@ impl<'a> Recorder<'a> {
     /// Integer-dot prefill matmul: quantizes X to int8 blocks (reusing the previous
     /// quantization when the same X feeds consecutive matmuls), then runs qmm_q8.comp.
     /// Returns false when the format / shape is not supported.
-    pub(crate) fn qmm_int8(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32, batch: u32) -> bool {
+    pub(crate) fn qmm_int8(
+        &mut self,
+        ty: WType,
+        w: &Buffer,
+        w_off: u64,
+        x: &Buffer,
+        x_off: u64,
+        y: &Buffer,
+        y_off: u64,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> bool {
         let Some(qi) = qmmq_index(ty) else { return false };
         if !w_off.is_multiple_of(4) {
             return false;
         }
         let g256 = prefill_q256() && k.is_multiple_of(256);
-        let Some(q_off) = self.quantize_q8_mode(x, x_off, k, batch, g256) else { return false };
-        let pipe = if g256 { &self.ctx.pipelines.qmmq256[qi] } else { &self.ctx.pipelines.qmmq[qi] };
+        let Some(q_off) = self.quantize_q8_mode(x, x_off, k, batch, g256) else {
+            return false;
+        };
+        let pipe = if g256 {
+            &self.ctx.pipelines.qmmq256[qi]
+        } else {
+            &self.ctx.pipelines.qmmq[qi]
+        };
         let n = batch as u64 * k as u64;
         let q8 = self.ctx.q8_scratch;
         let (gx, gy) = (m.div_ceil(QMMT_BM), batch.div_ceil(QMMT_BN));
         let kblocks = k / 32;
         // Small m (e.g. 48-row gate projections, 1024-row KV projections) gives too few
         // workgroups: split the K blocks across workgroup z and sum the partials.
-        let splits = if gx * gy < 80 { (160 / (gx * gy)).min(kblocks / 32).min(32) } else { 1 };
+        let splits = if gx * gy < 80 {
+            (160 / (gx * gy)).min(kblocks / 32).min(32)
+        } else {
+            1
+        };
         let part = batch as u64 * m as u64 * 4;
         if splits >= 2 && part * splits as u64 <= ATTN_SCRATCH_BYTES {
             let bytes = part * splits as u64;
@@ -154,14 +244,50 @@ impl<'a> Recorder<'a> {
             let kbchunk = kblocks.div_ceil(splits);
             let splits = kblocks.div_ceil(kbchunk);
             let scratch = self.ctx.attn_scratch;
-            let pcs = [off_u32(w_off), off_u32(q_off / 16), off_u32((q_off + n) / 16), off_u32(s_off / 4), k, m, ty.row_bytes(k), batch, kbchunk, batch * m];
-            self.dispatch_raw(pipe, &[w.buf, q8, q8, scratch, self.ctx.iq_buf], bytemuck::cast_slice(&pcs), gx, gy, splits);
+            let pcs = [
+                off_u32(w_off),
+                off_u32(q_off / 16),
+                off_u32((q_off + n) / 16),
+                off_u32(s_off / 4),
+                k,
+                m,
+                ty.row_bytes(k),
+                batch,
+                kbchunk,
+                batch * m,
+            ];
+            self.dispatch_raw(
+                pipe,
+                &[w.buf, q8, q8, scratch, self.ctx.iq_buf],
+                bytemuck::cast_slice(&pcs),
+                gx,
+                gy,
+                splits,
+            );
             self.dep_barrier();
             let nn = batch * m;
             let pcr = [off_u32(s_off / 4), off_u32(y_off), nn, splits];
-            self.dispatch_raw(&self.ctx.pipelines.sum_splits, &[scratch, y.buf], bytemuck::cast_slice(&pcr), nn.div_ceil(256), 1, 1);
+            self.dispatch_raw(
+                &self.ctx.pipelines.sum_splits,
+                &[scratch, y.buf],
+                bytemuck::cast_slice(&pcr),
+                nn.div_ceil(256),
+                1,
+                1,
+            );
         } else {
-            let pc = [off_u32(w_off), off_u32(q_off / 16), off_u32((q_off + n) / 16), off_u32(y_off), k, m, ty.row_bytes(k), batch, kblocks, 0];
+            let pc = [
+                off_u32(w_off),
+                off_u32(q_off / 16),
+                off_u32((q_off + n) / 16),
+                off_u32(y_off),
+                k,
+                m,
+                ty.row_bytes(k),
+                batch,
+                kblocks,
+                0,
+            ];
             self.dispatch_raw(pipe, &[w.buf, q8, q8, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, gy, 1);
         }
         self.q8_cache = Some((x.buf, x_off, k | ((g256 as u32) << 31), batch, q_off));
@@ -196,7 +322,15 @@ impl<'a> Recorder<'a> {
             let mut t = 0u32;
             while t < batch {
                 let nb = (batch - t).min(8);
-                let pcg = [off_u32(w_off), off_u32(x_off) + t * k, off_u32(y_off) + t * m, k, m, ty.row_bytes(k), nb];
+                let pcg = [
+                    off_u32(w_off),
+                    off_u32(x_off) + t * k,
+                    off_u32(y_off) + t * m,
+                    k,
+                    m,
+                    ty.row_bytes(k),
+                    nb,
+                ];
                 let p = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
                 self.dispatch_raw(p, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pcg), gx, 1, 1);
                 t += nb;
@@ -230,12 +364,36 @@ impl<'a> Recorder<'a> {
                 let kchunk = k.div_ceil(splits).next_multiple_of(32);
                 let splits = k.div_ceil(kchunk);
                 let scratch = self.ctx.attn_scratch;
-                let pcs = [off_u32(w_off), off_u32(x_off), off_u32(s_off / 4), k, m, ty.row_bytes(k), batch, kchunk, batch * m];
-                self.dispatch_raw(p, &[w.buf, x.buf, scratch, self.ctx.iq_buf], bytemuck::cast_slice(&pcs), gx, gy, splits);
+                let pcs = [
+                    off_u32(w_off),
+                    off_u32(x_off),
+                    off_u32(s_off / 4),
+                    k,
+                    m,
+                    ty.row_bytes(k),
+                    batch,
+                    kchunk,
+                    batch * m,
+                ];
+                self.dispatch_raw(
+                    p,
+                    &[w.buf, x.buf, scratch, self.ctx.iq_buf],
+                    bytemuck::cast_slice(&pcs),
+                    gx,
+                    gy,
+                    splits,
+                );
                 self.dep_barrier();
                 let n = batch * m;
                 let pcr = [off_u32(s_off / 4), off_u32(y_off), n, splits];
-                self.dispatch_raw(&self.ctx.pipelines.sum_splits, &[scratch, y.buf], bytemuck::cast_slice(&pcr), n.div_ceil(256), 1, 1);
+                self.dispatch_raw(
+                    &self.ctx.pipelines.sum_splits,
+                    &[scratch, y.buf],
+                    bytemuck::cast_slice(&pcr),
+                    n.div_ceil(256),
+                    1,
+                    1,
+                );
                 return;
             }
             let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), batch, k, 0];
@@ -248,4 +406,3 @@ impl<'a> Recorder<'a> {
         }
     }
 }
-

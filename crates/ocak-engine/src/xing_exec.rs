@@ -64,17 +64,29 @@ impl XingConfig {
         let n_rot = self.n_rot;
         let yarn = self.rope_factor > 1.0;
         // yarn_log_mul is already the true multiplier (see the config load).
-        let mscale = if yarn { 1.0 + 0.1 * self.yarn_log_mul * self.rope_factor.ln() } else { 1.0 };
+        let mscale = if yarn {
+            1.0 + 0.1 * self.yarn_log_mul * self.rope_factor.ln()
+        } else {
+            1.0
+        };
         let kq_scale = mscale * mscale / (self.key_dim as f32).sqrt();
         let corr_dim = |n_r: f32| -> f32 {
-            (n_rot as f32 * (self.rope_orig_ctx as f32 / (n_r * 2.0 * std::f32::consts::PI)).ln())
-                / (2.0 * self.rope_base.ln())
+            (n_rot as f32 * (self.rope_orig_ctx as f32 / (n_r * 2.0 * std::f32::consts::PI)).ln()) / (2.0 * self.rope_base.ln())
         };
         let low = corr_dim(self.yarn_beta_fast).floor().max(0.0);
         let high = corr_dim(self.yarn_beta_slow).ceil().min((n_rot - 1) as f32);
         let attn_factor = if yarn { 1.0 / (1.0 + 0.1 * self.rope_factor.ln()) } else { 1.0 };
-        let rope_mscale = if yarn { (1.0 + 0.1 * self.rope_factor.ln()) * attn_factor } else { 1.0 };
-        YarnConsts { low, high, rope_mscale, kq_scale }
+        let rope_mscale = if yarn {
+            (1.0 + 0.1 * self.rope_factor.ln()) * attn_factor
+        } else {
+            1.0
+        };
+        YarnConsts {
+            low,
+            high,
+            rope_mscale,
+            kq_scale,
+        }
     }
 }
 
@@ -93,7 +105,9 @@ impl XingConfig {
         let nextn = (0..nextn_meta.min(block_count))
             .take_while(|i| g.tensor(&format!("blk.{}.nextn.eh_proj.weight", block_count - 1 - i)).is_some())
             .count();
-        let embd = g.tensor("token_embd.weight").ok_or_else(|| EngineError::Unsupported("missing token_embd".into()))?;
+        let embd = g
+            .tensor("token_embd.weight")
+            .ok_or_else(|| EngineError::Unsupported("missing token_embd".into()))?;
         Ok(Self {
             n_layer: block_count.saturating_sub(nextn),
             n_embd: u("embedding_length", 3584),
@@ -128,7 +142,9 @@ impl XingConfig {
 }
 
 fn req(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
-    g.tensor(name).cloned().ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))
+    g.tensor(name)
+        .cloned()
+        .ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))
 }
 
 fn f32v(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
@@ -155,7 +171,14 @@ fn try_upload_mat(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo) -> Option
     let k = ti.ne[0] as u32;
     let m = ti.ne[1] as u32;
     let slice_bytes = (ti.row_bytes() * m as usize) as u64;
-    Some(VkMat { buf, ty, k, m, slice_bytes, in_gtt: false })
+    Some(VkMat {
+        buf,
+        ty,
+        k,
+        m,
+        slice_bytes,
+        in_gtt: false,
+    })
 }
 
 #[cfg(feature = "vulkan")]
@@ -166,7 +189,14 @@ fn try_upload_mat_gtt(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo) -> Op
     let k = ti.ne[0] as u32;
     let m = ti.ne[1] as u32;
     let slice_bytes = (ti.row_bytes() * m as usize) as u64;
-    Some(VkMat { buf, ty, k, m, slice_bytes, in_gtt: true })
+    Some(VkMat {
+        buf,
+        ty,
+        k,
+        m,
+        slice_bytes,
+        in_gtt: true,
+    })
 }
 
 #[cfg(feature = "vulkan")]
@@ -367,7 +397,12 @@ impl XingExec {
         let moe_stage: Option<[Buffer; 3]> = match &vk {
             Some(c) if g.file_len() + (3u64 << 29) > c.vram_bytes() && !moe_indices.is_empty() => {
                 let max_bytes = |name: &str| {
-                    moe_indices.iter().filter_map(|i| g.tensor(&format!("blk.{i}.{name}"))).map(|t| t.n_bytes).max().unwrap_or(0)
+                    moe_indices
+                        .iter()
+                        .filter_map(|i| g.tensor(&format!("blk.{i}.{name}")))
+                        .map(|t| t.n_bytes)
+                        .max()
+                        .unwrap_or(0)
                 };
                 let mk = |name: &str| c.create_device_buffer(max_bytes(name).max(4)).ok();
                 match (mk("ffn_gate_exps.weight"), mk("ffn_up_exps.weight"), mk("ffn_down_exps.weight")) {
@@ -415,11 +450,17 @@ impl XingExec {
                 let down = req(&g, &p("ffn_down.weight"))?;
                 #[cfg(feature = "vulkan")]
                 let (vk_gate, vk_up, vk_down) = match &vk {
-                    Some(c) => (try_upload_mat(c, &g, &gate), try_upload_mat(c, &g, &up), try_upload_mat(c, &g, &down)),
+                    Some(c) => (
+                        try_upload_mat(c, &g, &gate),
+                        try_upload_mat(c, &g, &up),
+                        try_upload_mat(c, &g, &down),
+                    ),
                     None => (None, None, None),
                 };
                 XingFfn::Dense {
-                    gate, up, down,
+                    gate,
+                    up,
+                    down,
                     #[cfg(feature = "vulkan")]
                     vk_gate,
                     #[cfg(feature = "vulkan")]
@@ -484,16 +525,24 @@ impl XingExec {
                     }
                 };
                 #[cfg(not(feature = "vulkan"))]
-                { cpu_moe_placed += 1; }
+                {
+                    cpu_moe_placed += 1;
+                }
                 XingFfn::Moe {
-                    gate_inp, exp_probs_b, gate_exps, up_exps, down_exps,
+                    gate_inp,
+                    exp_probs_b,
+                    gate_exps,
+                    up_exps,
+                    down_exps,
                     #[cfg(feature = "vulkan")]
                     vk_gate_exps,
                     #[cfg(feature = "vulkan")]
                     vk_up_exps,
                     #[cfg(feature = "vulkan")]
                     vk_down_exps,
-                    gate_shexp, up_shexp, down_shexp,
+                    gate_shexp,
+                    up_shexp,
+                    down_shexp,
                     #[cfg(feature = "vulkan")]
                     vk_gate_sh,
                     #[cfg(feature = "vulkan")]
@@ -546,7 +595,9 @@ impl XingExec {
             Some(c) => {
                 let x_cap = cfg.n_ff_dense.max(cfg.n_embd).max(cfg.n_head * cfg.kv_rank);
                 let x = c.create_device_buffer((x_cap * 4) as u64).ok();
-                let y = c.create_device_buffer((cfg.n_vocab.max(cfg.n_ff_dense).max(cfg.n_head * (cfg.key_dim + cfg.kv_rank)) * 4) as u64).ok();
+                let y = c
+                    .create_device_buffer((cfg.n_vocab.max(cfg.n_ff_dense).max(cfg.n_head * (cfg.key_dim + cfg.kv_rank)) * 4) as u64)
+                    .ok();
                 let ffn_cap = cfg.n_ff_dense.max((cfg.n_used + 1) * cfg.n_ff_exp);
                 let fg = c.create_device_buffer((XING_PREFILL_BATCH * ffn_cap * 4) as u64).ok();
                 let fu = c.create_device_buffer((XING_PREFILL_BATCH * ffn_cap * 4) as u64).ok();
@@ -589,10 +640,16 @@ impl XingExec {
                         upload_f32_buf(c, &l.kv_a_norm),
                     ) {
                         g_layers.push(XingGpuLayer {
-                            hc_attn_fn: haf, hc_attn_params: hap,
-                            hc_ffn_fn: hff, hc_ffn_params: hfp,
-                            attn_norm: an, ffn_norm: fn_, q_a_norm: qan, kv_a_norm: kvan,
-                            gate_inp, exp_probs_b,
+                            hc_attn_fn: haf,
+                            hc_attn_params: hap,
+                            hc_ffn_fn: hff,
+                            hc_ffn_params: hfp,
+                            attn_norm: an,
+                            ffn_norm: fn_,
+                            q_a_norm: qan,
+                            kv_a_norm: kvan,
+                            gate_inp,
+                            exp_probs_b,
                         });
                     } else {
                         ok = false;
@@ -606,30 +663,94 @@ impl XingExec {
                 let head_ids_v: Vec<f32> = (0..cfg.n_head as u32).map(f32::from_bits).collect();
                 if ok {
                     match (
-                        upload_f32_buf(c, &ones_v), mk(pb * 4 * cfg.n_embd), mk(pb * 4 * cfg.n_embd), mk(pb * 4 * cfg.n_embd),
-                        mk(pb * 24), mk(pb * 24), mk(pb * cfg.n_embd), mk(pb * cfg.n_embd), mk(pb * cfg.n_embd),
-                        mk(pb * cfg.q_rank), mk(pb * cfg.q_rank), mk(pb * hd),
-                        mk(pb * cfg.n_head * cfg.key_dim), mk(pb * cfg.n_head * cfg.kv_rank), mk(pb * cfg.n_head * cfg.kv_rank), mk(pb * cfg.n_head * cfg.value_dim),
+                        upload_f32_buf(c, &ones_v),
+                        mk(pb * 4 * cfg.n_embd),
+                        mk(pb * 4 * cfg.n_embd),
+                        mk(pb * 4 * cfg.n_embd),
+                        mk(pb * 24),
+                        mk(pb * 24),
+                        mk(pb * cfg.n_embd),
+                        mk(pb * cfg.n_embd),
+                        mk(pb * cfg.n_embd),
+                        mk(pb * cfg.q_rank),
+                        mk(pb * cfg.q_rank),
+                        mk(pb * hd),
+                        mk(pb * cfg.n_head * cfg.key_dim),
+                        mk(pb * cfg.n_head * cfg.kv_rank),
+                        mk(pb * cfg.n_head * cfg.kv_rank),
+                        mk(pb * cfg.n_head * cfg.value_dim),
                         mk(cfg.n_layer * max_ctx * (hd / 2)),
-                        mk(pb * cfg.n_expert), mk(pb * cfg.n_used), mk(pb * cfg.n_used), upload_f32_buf(c, &zero_b),
-                        upload_f32_buf(c, &out_norm), mk(cfg.n_embd), mk(cfg.n_vocab), mk(pb * cfg.n_used * cfg.n_embd),
+                        mk(pb * cfg.n_expert),
+                        mk(pb * cfg.n_used),
+                        mk(pb * cfg.n_used),
+                        upload_f32_buf(c, &zero_b),
+                        upload_f32_buf(c, &out_norm),
+                        mk(cfg.n_embd),
+                        mk(cfg.n_vocab),
+                        mk(pb * cfg.n_used * cfg.n_embd),
                         mk(cfg.n_expert.max(1) * (pb + 1)),
-                        upload_f32_buf(c, &head_ids_v), mk(4),
+                        upload_f32_buf(c, &head_ids_v),
+                        mk(4),
                     ) {
                         (
-                            Some(ones), Some(streams_a), Some(streams_b), Some(streams_norm),
-                            Some(hc_mixes), Some(hc_out), Some(inp), Some(normed), Some(block_out),
-                            Some(q_a), Some(q_an), Some(kv_raw),
-                            Some(q_full), Some(q_lat), Some(attn_lat), Some(val_all),
+                            Some(ones),
+                            Some(streams_a),
+                            Some(streams_b),
+                            Some(streams_norm),
+                            Some(hc_mixes),
+                            Some(hc_out),
+                            Some(inp),
+                            Some(normed),
+                            Some(block_out),
+                            Some(q_a),
+                            Some(q_an),
+                            Some(kv_raw),
+                            Some(q_full),
+                            Some(q_lat),
+                            Some(attn_lat),
+                            Some(val_all),
                             Some(kv_cache),
-                            Some(router_logits), Some(top_ids), Some(top_w), Some(dummy_bias),
-                            Some(out_norm_b), Some(hidden_buf), Some(logits_buf), Some(moe_tmp),
+                            Some(router_logits),
+                            Some(top_ids),
+                            Some(top_w),
+                            Some(dummy_bias),
+                            Some(out_norm_b),
+                            Some(hidden_buf),
+                            Some(logits_buf),
+                            Some(moe_tmp),
                             Some(moe_list),
-                            Some(head_ids), Some(argmax_buf),
+                            Some(head_ids),
+                            Some(argmax_buf),
                         ) => Some(XingGpuState {
-                            layers: g_layers, ones, streams_a, streams_b, streams_norm, hc_mixes, hc_out,
-                            inp, normed, block_out, q_a, q_an, kv_raw, q_full, q_lat, attn_lat, val_all,
-                            kv_cache, router_logits, top_ids, top_w, dummy_bias, out_norm: out_norm_b, hidden_buf, logits_buf, argmax_buf, moe_tmp, moe_list, head_ids,
+                            layers: g_layers,
+                            ones,
+                            streams_a,
+                            streams_b,
+                            streams_norm,
+                            hc_mixes,
+                            hc_out,
+                            inp,
+                            normed,
+                            block_out,
+                            q_a,
+                            q_an,
+                            kv_raw,
+                            q_full,
+                            q_lat,
+                            attn_lat,
+                            val_all,
+                            kv_cache,
+                            router_logits,
+                            top_ids,
+                            top_w,
+                            dummy_bias,
+                            out_norm: out_norm_b,
+                            hidden_buf,
+                            logits_buf,
+                            argmax_buf,
+                            moe_tmp,
+                            moe_list,
+                            head_ids,
                         }),
                         _ => None,
                     }
@@ -650,7 +771,11 @@ impl XingExec {
         #[cfg(not(feature = "vulkan"))]
         let need_host_kv = true;
         Ok(Self {
-            kv_cache: if need_host_kv { vec![0f32; cfg.n_layer * max_ctx * hd] } else { Vec::new() },
+            kv_cache: if need_host_kv {
+                vec![0f32; cfg.n_layer * max_ctx * hd]
+            } else {
+                Vec::new()
+            },
             max_ctx,
             gpu_moe_layers: gpu_moe_placed,
             cpu_moe_layers: cpu_moe_placed,
@@ -730,20 +855,29 @@ impl XingExec {
         for d in 0..4 {
             let peak = (0..4).map(|s| c[s][d]).fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0.0f32;
-            for s in 0..4 { c[s][d] = (c[s][d] - peak).exp(); sum += c[s][d]; }
-            for s in 0..4 { c[s][d] /= sum; }
+            for s in 0..4 {
+                c[s][d] = (c[s][d] - peak).exp();
+                sum += c[s][d];
+            }
+            for s in 0..4 {
+                c[s][d] /= sum;
+            }
         }
         let norm_dst = |c: &mut [[f32; 4]; 4], eps: f32| {
             for s in 0..4 {
                 let sum: f32 = eps + (0..4).map(|d| c[s][d]).sum::<f32>();
-                for d in 0..4 { c[s][d] /= sum; }
+                for d in 0..4 {
+                    c[s][d] /= sum;
+                }
             }
         };
         norm_dst(&mut c, self.cfg.hc_eps);
         for _ in 1..self.cfg.hc_iters {
             for d in 0..4 {
                 let sum: f32 = self.cfg.hc_eps + (0..4).map(|s| c[s][d]).sum::<f32>();
-                for s in 0..4 { c[s][d] /= sum; }
+                for s in 0..4 {
+                    c[s][d] /= sum;
+                }
             }
             norm_dst(&mut c, self.cfg.hc_eps);
         }
@@ -751,7 +885,9 @@ impl XingExec {
         for h in 0..4 {
             let p = pre[h];
             let sl = &streams[h * ne..(h + 1) * ne];
-            for e in 0..ne { inp[e] += p * sl[e]; }
+            for e in 0..ne {
+                inp[e] += p * sl[e];
+            }
         }
         (inp, post, c)
     }
@@ -761,11 +897,15 @@ impl XingExec {
         for d in 0..4 {
             let pd = post[d];
             let dst = &mut next[d * ne..(d + 1) * ne];
-            for e in 0..ne { dst[e] = pd * block_out[e]; }
+            for e in 0..ne {
+                dst[e] = pd * block_out[e];
+            }
             for s in 0..4 {
                 let cs = comb[s][d];
                 let src = &streams[s * ne..(s + 1) * ne];
-                for e in 0..ne { dst[e] += cs * src[e]; }
+                for e in 0..ne {
+                    dst[e] += cs * src[e];
+                }
             }
         }
         streams.copy_from_slice(&next);
@@ -775,13 +915,22 @@ impl XingExec {
         let n_rot = self.cfg.n_rot;
         let factor = self.cfg.rope_factor;
         let yarn = factor > 1.0;
-        let YarnConsts { low, high, rope_mscale: mscale, .. } = self.cfg.yarn();
+        let YarnConsts {
+            low,
+            high,
+            rope_mscale: mscale,
+            ..
+        } = self.cfg.yarn();
 
         for i in 0..n_rot / 2 {
             let freq_base_inv = self.cfg.rope_base.powf(-2.0 * i as f32 / n_rot as f32);
             let freq = if yarn {
                 let ramp = if (high - low).abs() < 1e-6 {
-                    if (i as f32) < low { 0.0 } else { 1.0 }
+                    if (i as f32) < low {
+                        0.0
+                    } else {
+                        1.0
+                    }
                 } else {
                     ((i as f32 - low) / (high - low)).clamp(0.0, 1.0)
                 };
@@ -803,10 +952,7 @@ impl XingExec {
 
 impl Executor for XingExec {
     fn name(&self) -> String {
-        format!(
-            "xing4-hybrid (gpu_moe={}, cpu_moe={})",
-            self.gpu_moe_layers, self.cpu_moe_layers
-        )
+        format!("xing4-hybrid (gpu_moe={}, cpu_moe={})", self.gpu_moe_layers, self.cpu_moe_layers)
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
@@ -818,19 +964,37 @@ impl Executor for XingExec {
     fn forward_argmax(&mut self, token: u32, pos: usize, _page_table: &[u32]) -> Result<Option<u32>, EngineError> {
         #[cfg(feature = "vulkan")]
         {
-            if self.vk.is_some() && self.gpu_pipe.is_some() && self.vk_g.is_some() && self.vk_u.is_some() && self.vk_a.is_some() && self.vk_output.is_some() {
+            if self.vk.is_some()
+                && self.gpu_pipe.is_some()
+                && self.vk_g.is_some()
+                && self.vk_u.is_some()
+                && self.vk_a.is_some()
+                && self.vk_output.is_some()
+            {
                 if pos >= self.max_ctx {
                     return Err(EngineError::Context(format!("pos {pos} >= max_ctx {}", self.max_ctx)));
                 }
-                return self.forward_inner(token, pos, Out { logits: true, hidden: false }, true);
+                return self.forward_inner(
+                    token,
+                    pos,
+                    Out {
+                        logits: true,
+                        hidden: false,
+                    },
+                    true,
+                );
             }
         }
         let _ = (token, pos);
         Ok(None)
     }
 
-    fn logits(&self) -> &[f32] { &self.logits }
-    fn hidden(&self) -> &[f32] { &self.hidden }
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+    fn hidden(&self) -> &[f32] {
+        &self.hidden
+    }
 
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         if tokens.len() <= 1 {
@@ -855,7 +1019,10 @@ impl Executor for XingExec {
                 self.forward_batch_gpu_chunk(
                     chunk,
                     pos0 + off,
-                    Out { logits: is_last && out.logits, hidden: is_last && out.hidden },
+                    Out {
+                        logits: is_last && out.logits,
+                        hidden: is_last && out.hidden,
+                    },
                 )?;
                 off += chunk.len();
             }
@@ -863,7 +1030,15 @@ impl Executor for XingExec {
         }
         for (i, &tok) in tokens.iter().enumerate() {
             let is_last = i + 1 == tokens.len();
-            self.forward(tok, pos0 + i, page_table, Out { logits: is_last && out.logits, hidden: is_last && out.hidden })?;
+            self.forward(
+                tok,
+                pos0 + i,
+                page_table,
+                Out {
+                    logits: is_last && out.logits,
+                    hidden: is_last && out.hidden,
+                },
+            )?;
         }
         Ok(())
     }
@@ -898,14 +1073,17 @@ impl XingExec {
             }
         }
 
-        let (Some(c_vk), Some(gp), Some(bg), Some(bu), Some(ba), Some(vout)) = (
-            &self.vk, &self.gpu_pipe, &self.vk_g, &self.vk_u, &self.vk_a, &self.vk_output,
-        ) else {
+        let (Some(c_vk), Some(gp), Some(bg), Some(bu), Some(ba), Some(vout)) =
+            (&self.vk, &self.gpu_pipe, &self.vk_g, &self.vk_u, &self.vk_a, &self.vk_output)
+        else {
             return Err(EngineError::Backend("xing gpu_pipe unavailable".into()));
         };
 
-        c_vk.upload(&gp.streams_a, 0, bytemuck::cast_slice(&streams)).map_err(|e| EngineError::Backend(e.to_string()))?;
-        let YarnConsts { low, high, rope_mscale, .. } = yc;
+        c_vk.upload(&gp.streams_a, 0, bytemuck::cast_slice(&streams))
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let YarnConsts {
+            low, high, rope_mscale, ..
+        } = yc;
 
         let mut rec = c_vk.begin();
         rec.set_defer_barriers(true);
@@ -918,12 +1096,27 @@ impl XingExec {
             }
             let l = &self.layers[li];
             let gl = &gp.layers[li];
-            let (st_cur, st_nxt) = if cur_a { (&gp.streams_a, &gp.streams_b) } else { (&gp.streams_b, &gp.streams_a) };
+            let (st_cur, st_nxt) = if cur_a {
+                (&gp.streams_a, &gp.streams_b)
+            } else {
+                (&gp.streams_b, &gp.streams_a)
+            };
 
             // 1. HC pre (attn)
             rec.rms_norm_batch(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps, batch);
             rec.barrier();
-            rec.qmm(gl.hc_attn_fn.ty, &gl.hc_attn_fn.buf, 0, &gp.streams_norm, 0, &gp.hc_mixes, 0, gl.hc_attn_fn.k, gl.hc_attn_fn.m, batch);
+            rec.qmm(
+                gl.hc_attn_fn.ty,
+                &gl.hc_attn_fn.buf,
+                0,
+                &gp.streams_norm,
+                0,
+                &gp.hc_mixes,
+                0,
+                gl.hc_attn_fn.k,
+                gl.hc_attn_fn.m,
+                batch,
+            );
             rec.barrier();
             rec.hc_sinkhorn_batch(&gp.hc_mixes, &gl.hc_attn_params, &gp.hc_out, c.hc_iters as u32, c.hc_eps, batch);
             rec.barrier();
@@ -943,45 +1136,123 @@ impl XingExec {
             rec.qmm(vkva.ty, &vkva.buf, 0, &gp.normed, 0, &gp.kv_raw, 0, vkva.k, vkva.m, batch);
             rec.barrier();
             rec.rms_norm_batch(&gp.q_a, 0, &gl.q_a_norm, 0, &gp.q_an, 0, c.q_rank as u32, c.eps, batch);
-            rec.rms_norm_batch_strided(&gp.kv_raw, 0, &gl.kv_a_norm, 0, &gp.kv_raw, 0, latent as u32, hd as u32, c.eps, batch);
+            rec.rms_norm_batch_strided(
+                &gp.kv_raw,
+                0,
+                &gl.kv_a_norm,
+                0,
+                &gp.kv_raw,
+                0,
+                latent as u32,
+                hd as u32,
+                c.eps,
+                batch,
+            );
             rec.barrier();
             rec.qmm(vqb.ty, &vqb.buf, 0, &gp.q_an, 0, &gp.q_full, 0, vqb.k, vqb.m, batch);
             rec.barrier();
             let kv_layer_off = (li * self.max_ctx * (hd / 2)) as u32;
             rec.rope_yarn_mla_batch(
-                &gp.q_full, &gp.kv_raw, &gp.kv_cache,
-                nh as u32, c.key_dim as u32, nope as u32, n_rot as u32, latent as u32,
-                pos0 as u32, kv_layer_off, c.rope_base, c.rope_factor, low, high, rope_mscale, batch,
+                &gp.q_full,
+                &gp.kv_raw,
+                &gp.kv_cache,
+                nh as u32,
+                c.key_dim as u32,
+                nope as u32,
+                n_rot as u32,
+                latent as u32,
+                pos0 as u32,
+                kv_layer_off,
+                c.rope_base,
+                c.rope_factor,
+                low,
+                high,
+                rope_mscale,
+                batch,
             );
             rec.barrier();
             // Per-head absorbed K projection: one grouped matmul (group = head, entry = t*nh + h).
-            if !rec.qmm_grouped(vkb.ty, &vkb.buf, 0, vkb.slice_bytes, &gp.q_full, 0, c.key_dim as u32, 1, batch * nh as u32, &gp.q_lat, 0, vkb.k, vkb.m, nh as u32, None, batch) {
+            if !rec.qmm_grouped(
+                vkb.ty,
+                &vkb.buf,
+                0,
+                vkb.slice_bytes,
+                &gp.q_full,
+                0,
+                c.key_dim as u32,
+                1,
+                batch * nh as u32,
+                &gp.q_lat,
+                0,
+                vkb.k,
+                vkb.m,
+                nh as u32,
+                None,
+                batch,
+            ) {
                 for t in 0..bs {
                     for h in 0..nh {
                         rec.qmv(
-                            vkb.ty, &vkb.buf, h as u64 * vkb.slice_bytes,
-                            &gp.q_full, ((t * nh + h) * c.key_dim) as u64,
-                            &gp.q_lat, ((t * nh + h) * latent) as u64,
-                            vkb.k, vkb.m,
+                            vkb.ty,
+                            &vkb.buf,
+                            h as u64 * vkb.slice_bytes,
+                            &gp.q_full,
+                            ((t * nh + h) * c.key_dim) as u64,
+                            &gp.q_lat,
+                            ((t * nh + h) * latent) as u64,
+                            vkb.k,
+                            vkb.m,
                         );
                     }
                 }
             }
             rec.barrier();
             rec.mla_attn_batch(
-                &gp.q_lat, &gp.q_full, &gp.kv_cache, &gp.attn_lat,
-                nh as u32, c.key_dim as u32, nope as u32, n_rot as u32, latent as u32,
-                pos0 as u32, kv_layer_off, kq_scale, batch,
+                &gp.q_lat,
+                &gp.q_full,
+                &gp.kv_cache,
+                &gp.attn_lat,
+                nh as u32,
+                c.key_dim as u32,
+                nope as u32,
+                n_rot as u32,
+                latent as u32,
+                pos0 as u32,
+                kv_layer_off,
+                kq_scale,
+                batch,
             );
             rec.barrier();
-            if !rec.qmm_grouped(vvb.ty, &vvb.buf, 0, vvb.slice_bytes, &gp.attn_lat, 0, latent as u32, 1, batch * nh as u32, &gp.val_all, 0, vvb.k, vvb.m, nh as u32, None, batch) {
+            if !rec.qmm_grouped(
+                vvb.ty,
+                &vvb.buf,
+                0,
+                vvb.slice_bytes,
+                &gp.attn_lat,
+                0,
+                latent as u32,
+                1,
+                batch * nh as u32,
+                &gp.val_all,
+                0,
+                vvb.k,
+                vvb.m,
+                nh as u32,
+                None,
+                batch,
+            ) {
                 for t in 0..bs {
                     for h in 0..nh {
                         rec.qmv(
-                            vvb.ty, &vvb.buf, h as u64 * vvb.slice_bytes,
-                            &gp.attn_lat, ((t * nh + h) * latent) as u64,
-                            &gp.val_all, ((t * nh + h) * vdim) as u64,
-                            vvb.k, vvb.m,
+                            vvb.ty,
+                            &vvb.buf,
+                            h as u64 * vvb.slice_bytes,
+                            &gp.attn_lat,
+                            ((t * nh + h) * latent) as u64,
+                            &gp.val_all,
+                            ((t * nh + h) * vdim) as u64,
+                            vvb.k,
+                            vvb.m,
                         );
                     }
                 }
@@ -994,10 +1265,25 @@ impl XingExec {
             cur_a = !cur_a;
 
             // 3. HC pre (FFN)
-            let (st_cur, st_nxt) = if cur_a { (&gp.streams_a, &gp.streams_b) } else { (&gp.streams_b, &gp.streams_a) };
+            let (st_cur, st_nxt) = if cur_a {
+                (&gp.streams_a, &gp.streams_b)
+            } else {
+                (&gp.streams_b, &gp.streams_a)
+            };
             rec.rms_norm_batch(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps, batch);
             rec.barrier();
-            rec.qmm(gl.hc_ffn_fn.ty, &gl.hc_ffn_fn.buf, 0, &gp.streams_norm, 0, &gp.hc_mixes, 0, gl.hc_ffn_fn.k, gl.hc_ffn_fn.m, batch);
+            rec.qmm(
+                gl.hc_ffn_fn.ty,
+                &gl.hc_ffn_fn.buf,
+                0,
+                &gp.streams_norm,
+                0,
+                &gp.hc_mixes,
+                0,
+                gl.hc_ffn_fn.k,
+                gl.hc_ffn_fn.m,
+                batch,
+            );
             rec.barrier();
             rec.hc_sinkhorn_batch(&gp.hc_mixes, &gl.hc_ffn_params, &gp.hc_out, c.hc_iters as u32, c.hc_eps, batch);
             rec.barrier();
@@ -1008,7 +1294,9 @@ impl XingExec {
 
             // 4. Dense or MoE FFN
             match &l.ffn {
-                XingFfn::Dense { vk_gate, vk_up, vk_down, .. } => {
+                XingFfn::Dense {
+                    vk_gate, vk_up, vk_down, ..
+                } => {
                     let (vg, vu, vd) = (vk_gate.as_ref().unwrap(), vk_up.as_ref().unwrap(), vk_down.as_ref().unwrap());
                     rec.qmm(vg.ty, &vg.buf, 0, &gp.normed, 0, bg, 0, vg.k, vg.m, batch);
                     rec.qmm(vu.ty, &vu.buf, 0, &gp.normed, 0, bu, 0, vu.k, vu.m, batch);
@@ -1018,9 +1306,21 @@ impl XingExec {
                     rec.qmm(vd.ty, &vd.buf, 0, ba, 0, &gp.block_out, 0, vd.k, vd.m, batch);
                     rec.barrier();
                 }
-                XingFfn::Moe { vk_gate_exps, vk_up_exps, vk_down_exps, vk_gate_sh, vk_up_sh, vk_down_sh, .. } => {
+                XingFfn::Moe {
+                    vk_gate_exps,
+                    vk_up_exps,
+                    vk_down_exps,
+                    vk_gate_sh,
+                    vk_up_sh,
+                    vk_down_sh,
+                    ..
+                } => {
                     let vgi = gl.gate_inp.as_ref().unwrap();
-                    let (vgs, vus, vds) = (vk_gate_sh.as_ref().unwrap(), vk_up_sh.as_ref().unwrap(), vk_down_sh.as_ref().unwrap());
+                    let (vgs, vus, vds) = (
+                        vk_gate_sh.as_ref().unwrap(),
+                        vk_up_sh.as_ref().unwrap(),
+                        vk_down_sh.as_ref().unwrap(),
+                    );
                     let sh_off = (bs * c.n_used * c.n_ff_exp) as u64;
                     rec.qmm(vgi.ty, &vgi.buf, 0, &gp.normed, 0, &gp.router_logits, 0, vgi.k, vgi.m, batch);
                     rec.qmm(vgs.ty, &vgs.buf, 0, &gp.normed, 0, bg, sh_off, vgs.k, vgs.m, batch);
@@ -1031,10 +1331,25 @@ impl XingExec {
                         None => (&gp.dummy_bias, false),
                     };
                     let n_used = c.n_used as u32;
-                    rec.moe_topk_batch(&gp.router_logits, bias_buf, &gp.top_ids, &gp.top_w, c.n_expert as u32, n_used, has_bias, c.exp_weights_norm, c.exp_weights_scale, batch);
+                    rec.moe_topk_batch(
+                        &gp.router_logits,
+                        bias_buf,
+                        &gp.top_ids,
+                        &gp.top_w,
+                        c.n_expert as u32,
+                        n_used,
+                        has_bias,
+                        c.exp_weights_norm,
+                        c.exp_weights_scale,
+                        batch,
+                    );
                     rec.swiglu(bg, sh_off, bu, sh_off, ba, sh_off, batch * c.n_ff_exp as u32);
                     rec.barrier();
-                    let (vg, vu, vd) = (vk_gate_exps.as_ref().unwrap(), vk_up_exps.as_ref().unwrap(), vk_down_exps.as_ref().unwrap());
+                    let (vg, vu, vd) = (
+                        vk_gate_exps.as_ref().unwrap(),
+                        vk_up_exps.as_ref().unwrap(),
+                        vk_down_exps.as_ref().unwrap(),
+                    );
                     // Shared down (batched qmm) + all B tokens' routed gate/up in parallel!
                     rec.qmm(vds.ty, &vds.buf, 0, ba, sh_off, &gp.block_out, 0, vds.k, vds.m, batch);
                     // Routed experts: bucket the bs*n_used (token, slot) entries by expert, then one
@@ -1059,27 +1374,120 @@ impl XingExec {
                         rec.barrier();
                         rec.moe_group(&gp.top_ids, &gp.moe_list, batch * n_used, n_exp, batch);
                         rec.barrier();
-                        rec.qmm_grouped(vg.ty, wg_buf, 0, vg.slice_bytes, &gp.normed, 0, ne as u32, n_used, batch, bg, 0, vg.k, vg.m, n_exp, Some(&gp.moe_list), batch);
-                        rec.qmm_grouped(vu.ty, wu_buf, 0, vu.slice_bytes, &gp.normed, 0, ne as u32, n_used, batch, bu, 0, vu.k, vu.m, n_exp, Some(&gp.moe_list), batch);
+                        rec.qmm_grouped(
+                            vg.ty,
+                            wg_buf,
+                            0,
+                            vg.slice_bytes,
+                            &gp.normed,
+                            0,
+                            ne as u32,
+                            n_used,
+                            batch,
+                            bg,
+                            0,
+                            vg.k,
+                            vg.m,
+                            n_exp,
+                            Some(&gp.moe_list),
+                            batch,
+                        );
+                        rec.qmm_grouped(
+                            vu.ty,
+                            wu_buf,
+                            0,
+                            vu.slice_bytes,
+                            &gp.normed,
+                            0,
+                            ne as u32,
+                            n_used,
+                            batch,
+                            bu,
+                            0,
+                            vu.k,
+                            vu.m,
+                            n_exp,
+                            Some(&gp.moe_list),
+                            batch,
+                        );
                     } else {
                         for t in 0..bs {
                             let slot_base = (t * c.n_used) as u32;
                             let y_off = (t * c.n_used * c.n_ff_exp) as u64;
-                            rec.qmv_id_batch(vg.ty, &vg.buf, &gp.top_ids, slot_base, n_used, &gp.normed, (t * ne) as u64, 0, bg, y_off, vg.k, vg.m, vg.slice_bytes);
-                            rec.qmv_id_batch(vu.ty, &vu.buf, &gp.top_ids, slot_base, n_used, &gp.normed, (t * ne) as u64, 0, bu, y_off, vu.k, vu.m, vu.slice_bytes);
+                            rec.qmv_id_batch(
+                                vg.ty,
+                                &vg.buf,
+                                &gp.top_ids,
+                                slot_base,
+                                n_used,
+                                &gp.normed,
+                                (t * ne) as u64,
+                                0,
+                                bg,
+                                y_off,
+                                vg.k,
+                                vg.m,
+                                vg.slice_bytes,
+                            );
+                            rec.qmv_id_batch(
+                                vu.ty,
+                                &vu.buf,
+                                &gp.top_ids,
+                                slot_base,
+                                n_used,
+                                &gp.normed,
+                                (t * ne) as u64,
+                                0,
+                                bu,
+                                y_off,
+                                vu.k,
+                                vu.m,
+                                vu.slice_bytes,
+                            );
                         }
                     }
                     rec.barrier();
                     rec.swiglu(bg, 0, bu, 0, ba, 0, batch * n_used * c.n_ff_exp as u32);
                     rec.barrier();
                     if grouped {
-                        rec.qmm_grouped(vd.ty, wd_buf, 0, vd.slice_bytes, ba, 0, c.n_ff_exp as u32, 1, batch * n_used, &gp.moe_tmp, 0, vd.k, vd.m, n_exp, Some(&gp.moe_list), batch);
+                        rec.qmm_grouped(
+                            vd.ty,
+                            wd_buf,
+                            0,
+                            vd.slice_bytes,
+                            ba,
+                            0,
+                            c.n_ff_exp as u32,
+                            1,
+                            batch * n_used,
+                            &gp.moe_tmp,
+                            0,
+                            vd.k,
+                            vd.m,
+                            n_exp,
+                            Some(&gp.moe_list),
+                            batch,
+                        );
                     } else {
                         for t in 0..bs {
                             let slot_base = (t * c.n_used) as u32;
                             let a_off = (t * c.n_used * c.n_ff_exp) as u64;
                             let tmp_off = (t * c.n_used * ne) as u64;
-                            rec.qmv_id_batch(vd.ty, &vd.buf, &gp.top_ids, slot_base, n_used, ba, a_off, c.n_ff_exp as u32, &gp.moe_tmp, tmp_off, vd.k, vd.m, vd.slice_bytes);
+                            rec.qmv_id_batch(
+                                vd.ty,
+                                &vd.buf,
+                                &gp.top_ids,
+                                slot_base,
+                                n_used,
+                                ba,
+                                a_off,
+                                c.n_ff_exp as u32,
+                                &gp.moe_tmp,
+                                tmp_off,
+                                vd.k,
+                                vd.m,
+                                vd.slice_bytes,
+                            );
                         }
                     }
                     rec.barrier();
@@ -1106,10 +1514,12 @@ impl XingExec {
         }
         rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
         if out.hidden {
-            c_vk.download(&gp.hidden_buf, 0, bytemuck::cast_slice_mut(&mut self.hidden)).map_err(|e| EngineError::Backend(e.to_string()))?;
+            c_vk.download(&gp.hidden_buf, 0, bytemuck::cast_slice_mut(&mut self.hidden))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
         }
         if out.logits {
-            c_vk.download(&gp.logits_buf, 0, bytemuck::cast_slice_mut(&mut self.logits)).map_err(|e| EngineError::Backend(e.to_string()))?;
+            c_vk.download(&gp.logits_buf, 0, bytemuck::cast_slice_mut(&mut self.logits))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
         }
         Ok(())
     }
@@ -1141,11 +1551,14 @@ impl XingExec {
 
         // Fast path: ENTIRE 40-layer forward pass in ONE SINGLE Vulkan vkQueueSubmit!
         #[cfg(feature = "vulkan")]
-        if let (Some(c_vk), Some(gp), Some(bg), Some(bu), Some(ba), Some(vout)) = (
-            &self.vk, &self.gpu_pipe, &self.vk_g, &self.vk_u, &self.vk_a, &self.vk_output,
-        ) {
-            c_vk.upload(&gp.streams_a, 0, bytemuck::cast_slice(&streams)).map_err(|e| EngineError::Backend(e.to_string()))?;
-            let YarnConsts { low, high, rope_mscale, .. } = yc;
+        if let (Some(c_vk), Some(gp), Some(bg), Some(bu), Some(ba), Some(vout)) =
+            (&self.vk, &self.gpu_pipe, &self.vk_g, &self.vk_u, &self.vk_a, &self.vk_output)
+        {
+            c_vk.upload(&gp.streams_a, 0, bytemuck::cast_slice(&streams))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            let YarnConsts {
+                low, high, rope_mscale, ..
+            } = yc;
 
             let mut rec = c_vk.begin();
             rec.set_defer_barriers(true);
@@ -1153,12 +1566,26 @@ impl XingExec {
             for li in 0..c.n_layer {
                 let l = &self.layers[li];
                 let gl = &gp.layers[li];
-                let (st_cur, st_nxt) = if cur_a { (&gp.streams_a, &gp.streams_b) } else { (&gp.streams_b, &gp.streams_a) };
+                let (st_cur, st_nxt) = if cur_a {
+                    (&gp.streams_a, &gp.streams_b)
+                } else {
+                    (&gp.streams_b, &gp.streams_a)
+                };
 
                 // 1. HC pre (attn)
                 rec.rms_norm(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps);
                 rec.barrier();
-                rec.qmv(gl.hc_attn_fn.ty, &gl.hc_attn_fn.buf, 0, &gp.streams_norm, 0, &gp.hc_mixes, 0, gl.hc_attn_fn.k, gl.hc_attn_fn.m);
+                rec.qmv(
+                    gl.hc_attn_fn.ty,
+                    &gl.hc_attn_fn.buf,
+                    0,
+                    &gp.streams_norm,
+                    0,
+                    &gp.hc_mixes,
+                    0,
+                    gl.hc_attn_fn.k,
+                    gl.hc_attn_fn.m,
+                );
                 rec.barrier();
                 rec.hc_sinkhorn(&gp.hc_mixes, &gl.hc_attn_params, &gp.hc_out, c.hc_iters as u32, c.hc_eps);
                 rec.barrier();
@@ -1184,21 +1611,70 @@ impl XingExec {
                 rec.qmv(vqb.ty, &vqb.buf, 0, &gp.q_an, 0, &gp.q_full, 0, vqb.k, vqb.m);
                 rec.barrier();
                 rec.rope_yarn_mla(
-                    &gp.q_full, &gp.kv_raw, &gp.kv_cache,
-                    nh as u32, c.key_dim as u32, nope as u32, n_rot as u32, latent as u32,
-                    pos as u32, kv_layer_off, c.rope_base, c.rope_factor, low, high, rope_mscale,
+                    &gp.q_full,
+                    &gp.kv_raw,
+                    &gp.kv_cache,
+                    nh as u32,
+                    c.key_dim as u32,
+                    nope as u32,
+                    n_rot as u32,
+                    latent as u32,
+                    pos as u32,
+                    kv_layer_off,
+                    c.rope_base,
+                    c.rope_factor,
+                    low,
+                    high,
+                    rope_mscale,
                 );
                 rec.barrier();
                 // All heads in one indexed matvec (slice h * slice_bytes, input stride key_dim).
-                rec.qmv_id_batch(vkb.ty, &vkb.buf, &gp.head_ids, 0, nh as u32, &gp.q_full, 0, c.key_dim as u32, &gp.q_lat, 0, vkb.k, vkb.m, vkb.slice_bytes);
-                rec.barrier();
-                rec.mla_attn(
-                    &gp.q_lat, &gp.q_full, &gp.kv_cache, &gp.attn_lat,
-                    nh as u32, c.key_dim as u32, nope as u32, n_rot as u32, latent as u32,
-                    pos as u32, kv_layer_off, kq_scale,
+                rec.qmv_id_batch(
+                    vkb.ty,
+                    &vkb.buf,
+                    &gp.head_ids,
+                    0,
+                    nh as u32,
+                    &gp.q_full,
+                    0,
+                    c.key_dim as u32,
+                    &gp.q_lat,
+                    0,
+                    vkb.k,
+                    vkb.m,
+                    vkb.slice_bytes,
                 );
                 rec.barrier();
-                rec.qmv_id_batch(vvb.ty, &vvb.buf, &gp.head_ids, 0, nh as u32, &gp.attn_lat, 0, latent as u32, &gp.val_all, 0, vvb.k, vvb.m, vvb.slice_bytes);
+                rec.mla_attn(
+                    &gp.q_lat,
+                    &gp.q_full,
+                    &gp.kv_cache,
+                    &gp.attn_lat,
+                    nh as u32,
+                    c.key_dim as u32,
+                    nope as u32,
+                    n_rot as u32,
+                    latent as u32,
+                    pos as u32,
+                    kv_layer_off,
+                    kq_scale,
+                );
+                rec.barrier();
+                rec.qmv_id_batch(
+                    vvb.ty,
+                    &vvb.buf,
+                    &gp.head_ids,
+                    0,
+                    nh as u32,
+                    &gp.attn_lat,
+                    0,
+                    latent as u32,
+                    &gp.val_all,
+                    0,
+                    vvb.k,
+                    vvb.m,
+                    vvb.slice_bytes,
+                );
                 rec.barrier();
                 rec.qmv(vwo.ty, &vwo.buf, 0, &gp.val_all, 0, &gp.block_out, 0, vwo.k, vwo.m);
                 rec.barrier();
@@ -1207,10 +1683,24 @@ impl XingExec {
                 cur_a = !cur_a;
 
                 // 3. HC pre (FFN)
-                let (st_cur, st_nxt) = if cur_a { (&gp.streams_a, &gp.streams_b) } else { (&gp.streams_b, &gp.streams_a) };
+                let (st_cur, st_nxt) = if cur_a {
+                    (&gp.streams_a, &gp.streams_b)
+                } else {
+                    (&gp.streams_b, &gp.streams_a)
+                };
                 rec.rms_norm(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps);
                 rec.barrier();
-                rec.qmv(gl.hc_ffn_fn.ty, &gl.hc_ffn_fn.buf, 0, &gp.streams_norm, 0, &gp.hc_mixes, 0, gl.hc_ffn_fn.k, gl.hc_ffn_fn.m);
+                rec.qmv(
+                    gl.hc_ffn_fn.ty,
+                    &gl.hc_ffn_fn.buf,
+                    0,
+                    &gp.streams_norm,
+                    0,
+                    &gp.hc_mixes,
+                    0,
+                    gl.hc_ffn_fn.k,
+                    gl.hc_ffn_fn.m,
+                );
                 rec.barrier();
                 rec.hc_sinkhorn(&gp.hc_mixes, &gl.hc_ffn_params, &gp.hc_out, c.hc_iters as u32, c.hc_eps);
                 rec.barrier();
@@ -1221,7 +1711,9 @@ impl XingExec {
 
                 // 4. Dense or Batched 2D MoE FFN (routed + shared in parallel!)
                 match &l.ffn {
-                    XingFfn::Dense { vk_gate, vk_up, vk_down, .. } => {
+                    XingFfn::Dense {
+                        vk_gate, vk_up, vk_down, ..
+                    } => {
                         let (vg, vu, vd) = (vk_gate.as_ref().unwrap(), vk_up.as_ref().unwrap(), vk_down.as_ref().unwrap());
                         rec.qmv(vg.ty, &vg.buf, 0, &gp.normed, 0, bg, 0, vg.k, vg.m);
                         rec.qmv(vu.ty, &vu.buf, 0, &gp.normed, 0, bu, 0, vu.k, vu.m);
@@ -1231,9 +1723,21 @@ impl XingExec {
                         rec.qmv(vd.ty, &vd.buf, 0, ba, 0, &gp.block_out, 0, vd.k, vd.m);
                         rec.barrier();
                     }
-                    XingFfn::Moe { vk_gate_exps, vk_up_exps, vk_down_exps, vk_gate_sh, vk_up_sh, vk_down_sh, .. } => {
+                    XingFfn::Moe {
+                        vk_gate_exps,
+                        vk_up_exps,
+                        vk_down_exps,
+                        vk_gate_sh,
+                        vk_up_sh,
+                        vk_down_sh,
+                        ..
+                    } => {
                         let vgi = gl.gate_inp.as_ref().unwrap();
-                        let (vgs, vus, vds) = (vk_gate_sh.as_ref().unwrap(), vk_up_sh.as_ref().unwrap(), vk_down_sh.as_ref().unwrap());
+                        let (vgs, vus, vds) = (
+                            vk_gate_sh.as_ref().unwrap(),
+                            vk_up_sh.as_ref().unwrap(),
+                            vk_down_sh.as_ref().unwrap(),
+                        );
                         let sh_off = (c.n_used * c.n_ff_exp) as u64;
                         // Router + shared gate/up in parallel!
                         rec.qmv(vgi.ty, &vgi.buf, 0, &gp.normed, 0, &gp.router_logits, 0, vgi.k, vgi.m);
@@ -1245,18 +1749,74 @@ impl XingExec {
                             None => (&gp.dummy_bias, false),
                         };
                         let n_used = c.n_used as u32;
-                        rec.moe_topk(&gp.router_logits, bias_buf, &gp.top_ids, &gp.top_w, c.n_expert as u32, n_used, has_bias, c.exp_weights_norm, c.exp_weights_scale);
+                        rec.moe_topk(
+                            &gp.router_logits,
+                            bias_buf,
+                            &gp.top_ids,
+                            &gp.top_w,
+                            c.n_expert as u32,
+                            n_used,
+                            has_bias,
+                            c.exp_weights_norm,
+                            c.exp_weights_scale,
+                        );
                         rec.swiglu(bg, sh_off, bu, sh_off, ba, sh_off, c.n_ff_exp as u32);
                         rec.barrier();
-                        let (vg, vu, vd) = (vk_gate_exps.as_ref().unwrap(), vk_up_exps.as_ref().unwrap(), vk_down_exps.as_ref().unwrap());
+                        let (vg, vu, vd) = (
+                            vk_gate_exps.as_ref().unwrap(),
+                            vk_up_exps.as_ref().unwrap(),
+                            vk_down_exps.as_ref().unwrap(),
+                        );
                         // Batched 2D routed gate/up + shared down in parallel!
-                        rec.qmv_id_batch(vg.ty, &vg.buf, &gp.top_ids, 0, n_used, &gp.normed, 0, 0, bg, 0, vg.k, vg.m, vg.slice_bytes);
-                        rec.qmv_id_batch(vu.ty, &vu.buf, &gp.top_ids, 0, n_used, &gp.normed, 0, 0, bu, 0, vu.k, vu.m, vu.slice_bytes);
+                        rec.qmv_id_batch(
+                            vg.ty,
+                            &vg.buf,
+                            &gp.top_ids,
+                            0,
+                            n_used,
+                            &gp.normed,
+                            0,
+                            0,
+                            bg,
+                            0,
+                            vg.k,
+                            vg.m,
+                            vg.slice_bytes,
+                        );
+                        rec.qmv_id_batch(
+                            vu.ty,
+                            &vu.buf,
+                            &gp.top_ids,
+                            0,
+                            n_used,
+                            &gp.normed,
+                            0,
+                            0,
+                            bu,
+                            0,
+                            vu.k,
+                            vu.m,
+                            vu.slice_bytes,
+                        );
                         rec.qmv(vds.ty, &vds.buf, 0, ba, sh_off, &gp.block_out, 0, vds.k, vds.m);
                         rec.barrier();
                         rec.swiglu(bg, 0, bu, 0, ba, 0, (c.n_used * c.n_ff_exp) as u32);
                         rec.barrier();
-                        rec.qmv_id_batch(vd.ty, &vd.buf, &gp.top_ids, 0, n_used, ba, 0, c.n_ff_exp as u32, &gp.moe_tmp, 0, vd.k, vd.m, vd.slice_bytes);
+                        rec.qmv_id_batch(
+                            vd.ty,
+                            &vd.buf,
+                            &gp.top_ids,
+                            0,
+                            n_used,
+                            ba,
+                            0,
+                            c.n_ff_exp as u32,
+                            &gp.moe_tmp,
+                            0,
+                            vd.k,
+                            vd.m,
+                            vd.slice_bytes,
+                        );
                         rec.barrier();
                         // Accumulate all 4 weighted routed experts onto shared block_out in 1 dispatch!
                         rec.add_scaled_id_batch(&gp.block_out, 0, &gp.moe_tmp, 0, &gp.top_w, ne as u32, 0, n_used, false);
@@ -1284,7 +1844,8 @@ impl XingExec {
                 rec.argmax(&gp.logits_buf, 0, &gp.argmax_buf, c.n_vocab as u32);
                 rec.barrier();
                 let mut idx = [0u32; 1];
-                rec.finish_and_read(&mut [(&gp.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx))]).map_err(|e| EngineError::Backend(e.to_string()))?;
+                rec.finish_and_read(&mut [(&gp.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx))])
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
                 return Ok(Some(idx[0]));
             }
             // Read back inside the same submit (no separate download submits).
@@ -1318,7 +1879,11 @@ impl XingExec {
             // Fused GPU Submit 1: wq_a + wkv_a from `normed`
             #[cfg(feature = "vulkan")]
             let did_gpu_a = if let (Some(c_vk), Some(bx), Some(by), Some(va), Some(vkva)) = (
-                &self.vk, &self.vk_x, &self.vk_y, &self.layers[li].vk_wq_a, &self.layers[li].vk_wkv_a,
+                &self.vk,
+                &self.vk_x,
+                &self.vk_y,
+                &self.layers[li].vk_wq_a,
+                &self.layers[li].vk_wkv_a,
             ) {
                 let _ = c_vk.upload(bx, 0, bytemuck::cast_slice(&normed));
                 let mut rec = c_vk.begin();
@@ -1346,9 +1911,9 @@ impl XingExec {
 
             // Fused GPU Submit 2: wq_b -> 32x wk_b (absorption) in ONE command buffer!
             #[cfg(feature = "vulkan")]
-            let did_gpu_qk = if let (Some(c_vk), Some(bx), Some(by), Some(vqb), Some(vkb)) = (
-                &self.vk, &self.vk_x, &self.vk_y, &self.layers[li].vk_wq_b, &self.layers[li].vk_wk_b,
-            ) {
+            let did_gpu_qk = if let (Some(c_vk), Some(bx), Some(by), Some(vqb), Some(vkb)) =
+                (&self.vk, &self.vk_x, &self.vk_y, &self.layers[li].vk_wq_b, &self.layers[li].vk_wk_b)
+            {
                 let _ = c_vk.upload(bx, 0, bytemuck::cast_slice(&q_an));
                 let mut rec = c_vk.begin();
                 rec.qmv(vqb.ty, &vqb.buf, 0, bx, 0, by, 0, vqb.k, vqb.m);
@@ -1409,26 +1974,42 @@ impl XingExec {
                     for t in 0..=pos {
                         let kc = &kv_slice[t * hd..(t + 1) * hd];
                         let mut dot = 0f32;
-                        for i in 0..latent { dot += ql[i] * kc[i]; }
-                        for i in 0..n_rot { dot += qp[i] * kc[latent + i]; }
+                        for i in 0..latent {
+                            dot += ql[i] * kc[i];
+                        }
+                        for i in 0..n_rot {
+                            dot += qp[i] * kc[latent + i];
+                        }
                         let s = dot * kq_scale;
                         scores[t] = s;
-                        if s > mx { mx = s; }
+                        if s > mx {
+                            mx = s;
+                        }
                     }
                     let mut sum = 0f32;
-                    for s in &mut scores { *s = (*s - mx).exp(); sum += *s; }
+                    for s in &mut scores {
+                        *s = (*s - mx).exp();
+                        sum += *s;
+                    }
                     let inv = 1.0 / sum;
                     ah.fill(0.0);
                     for t in 0..=pos {
                         let w = scores[t] * inv;
                         let vc = &kv_slice[t * hd..t * hd + latent];
-                        for i in 0..latent { ah[i] += w * vc[i]; }
+                        for i in 0..latent {
+                            ah[i] += w * vc[i];
+                        }
                     }
                 });
                 // Fused GPU Submit 3: 32x wv_b -> wo in ONE command buffer!
                 #[cfg(feature = "vulkan")]
                 let did_gpu_vo = if let (Some(c_vk), Some(bx), Some(by), Some(bacc), Some(vvb), Some(vwo)) = (
-                    &self.vk, &self.vk_x, &self.vk_y, &self.vk_acc, &self.layers[li].vk_wv_b, &self.layers[li].vk_wo,
+                    &self.vk,
+                    &self.vk_x,
+                    &self.vk_y,
+                    &self.vk_acc,
+                    &self.layers[li].vk_wv_b,
+                    &self.layers[li].vk_wo,
                 ) {
                     let _ = c_vk.upload(bx, 0, bytemuck::cast_slice(&attn_lat));
                     let mut rec = c_vk.begin();
@@ -1493,19 +2074,30 @@ impl XingExec {
                     for t in 0..=pos {
                         let kc = &kv_slice[t * hd..(t + 1) * hd];
                         let mut dot = 0f32;
-                        for i in 0..latent { dot += ql[i] * kc[i]; }
-                        for i in 0..n_rot { dot += qp[i] * kc[latent + i]; }
+                        for i in 0..latent {
+                            dot += ql[i] * kc[i];
+                        }
+                        for i in 0..n_rot {
+                            dot += qp[i] * kc[latent + i];
+                        }
                         let s = dot * kq_scale;
                         scores[t] = s;
-                        if s > mx { mx = s; }
+                        if s > mx {
+                            mx = s;
+                        }
                     }
                     let mut sum = 0f32;
-                    for s in &mut scores { *s = (*s - mx).exp(); sum += *s; }
+                    for s in &mut scores {
+                        *s = (*s - mx).exp();
+                        sum += *s;
+                    }
                     let mut ah = vec![0f32; latent];
                     for t in 0..=pos {
                         let w = scores[t] / sum;
                         let vc = &kv_slice[t * hd..t * hd + latent];
-                        for i in 0..latent { ah[i] += w * vc[i]; }
+                        for i in 0..latent {
+                            ah[i] += w * vc[i];
+                        }
                     }
                     let wvb_h = &wv_b_raw[h * wv_b_stride..(h + 1) * wv_b_stride];
                     for r in 0..vdim {
@@ -1525,7 +2117,9 @@ impl XingExec {
 
             match &self.layers[li].ffn {
                 XingFfn::Dense {
-                    gate, up, down,
+                    gate,
+                    up,
+                    down,
                     #[cfg(feature = "vulkan")]
                     vk_gate,
                     #[cfg(feature = "vulkan")]
@@ -1552,14 +2146,20 @@ impl XingExec {
                     }
                 }
                 XingFfn::Moe {
-                    gate_inp, exp_probs_b, gate_exps, up_exps, down_exps,
+                    gate_inp,
+                    exp_probs_b,
+                    gate_exps,
+                    up_exps,
+                    down_exps,
                     #[cfg(feature = "vulkan")]
                     vk_gate_exps,
                     #[cfg(feature = "vulkan")]
                     vk_up_exps,
                     #[cfg(feature = "vulkan")]
                     vk_down_exps,
-                    gate_shexp, up_shexp, down_shexp,
+                    gate_shexp,
+                    up_shexp,
+                    down_shexp,
                     #[cfg(feature = "vulkan")]
                     vk_gate_sh,
                     #[cfg(feature = "vulkan")]
@@ -1581,20 +2181,45 @@ impl XingExec {
                     let mut wts: Vec<f32> = sel.iter().map(|&(idx, _)| probs[idx]).collect();
                     if c.exp_weights_norm {
                         let sum = wts.iter().sum::<f32>().max(6.103_515_6e-5);
-                        for w in &mut wts { *w /= sum; }
+                        for w in &mut wts {
+                            *w /= sum;
+                        }
                     }
                     if c.exp_weights_scale != 1.0 && c.exp_weights_scale != 0.0 {
-                        for w in &mut wts { *w *= c.exp_weights_scale; }
+                        for w in &mut wts {
+                            *w *= c.exp_weights_scale;
+                        }
                     }
 
                     #[cfg(feature = "vulkan")]
                     let did_fused_gpu = if let (
-                        Some(ctx), Some(bx), Some(by), Some(bg), Some(bu), Some(ba), Some(bacc),
-                        Some(vg), Some(vu), Some(vd), Some(vgs), Some(vus), Some(vds),
+                        Some(ctx),
+                        Some(bx),
+                        Some(by),
+                        Some(bg),
+                        Some(bu),
+                        Some(ba),
+                        Some(bacc),
+                        Some(vg),
+                        Some(vu),
+                        Some(vd),
+                        Some(vgs),
+                        Some(vus),
+                        Some(vds),
                     ) = (
-                        &self.vk, &self.vk_x, &self.vk_y, &self.vk_g, &self.vk_u, &self.vk_a, &self.vk_acc,
-                        vk_gate_exps.as_ref(), vk_up_exps.as_ref(), vk_down_exps.as_ref(),
-                        vk_gate_sh.as_ref(), vk_up_sh.as_ref(), vk_down_sh.as_ref(),
+                        &self.vk,
+                        &self.vk_x,
+                        &self.vk_y,
+                        &self.vk_g,
+                        &self.vk_u,
+                        &self.vk_a,
+                        &self.vk_acc,
+                        vk_gate_exps.as_ref(),
+                        vk_up_exps.as_ref(),
+                        vk_down_exps.as_ref(),
+                        vk_gate_sh.as_ref(),
+                        vk_up_sh.as_ref(),
+                        vk_down_sh.as_ref(),
                     ) {
                         if ctx.upload(bx, 0, bytemuck::cast_slice(&normed)).is_ok() {
                             let mut rec = ctx.begin();
@@ -1633,7 +2258,9 @@ impl XingExec {
                             ops::swiglu(&g_e, &u_e, &mut a_e);
                             self.mv_cpu(down_exps, exp_id, &a_e, &mut d_e);
                             let w = wts[k_i];
-                            for e in 0..ne { block_out[e] += w * d_e[e]; }
+                            for e in 0..ne {
+                                block_out[e] += w * d_e[e];
+                            }
                         }
                         self.mv_cpu(gate_shexp, 0, &normed, &mut g_e);
                         self.mv_cpu(up_shexp, 0, &normed, &mut u_e);
@@ -1650,7 +2277,9 @@ impl XingExec {
             let mut mean = vec![0f32; ne];
             for h in 0..4 {
                 let sl = &streams[h * ne..(h + 1) * ne];
-                for e in 0..ne { mean[e] += 0.25 * sl[e]; }
+                for e in 0..ne {
+                    mean[e] += 0.25 * sl[e];
+                }
             }
             ops::rms_norm(&mean, &self.out_norm, &mut self.hidden, c.eps);
         }
@@ -1676,13 +2305,18 @@ mod tests {
     fn xing_vk_vs_cpu_parity() {
         let home = std::env::var("HOME").unwrap_or_default();
         let p = std::path::PathBuf::from(home).join("models/Xing4.0-29B-A4B-IQ3_XXS.gguf");
-        if !p.exists() { return; }
+        if !p.exists() {
+            return;
+        }
         let g = Arc::new(GgufFile::open(&p).unwrap());
         let mut vk = XingExec::new(Arc::clone(&g), true, 64, 0).unwrap();
         let mut cpu = XingExec::new(Arc::clone(&g), false, 64, 40).unwrap();
         let toks = [1u32, 100, 200];
         for (pos, &tok) in toks.iter().enumerate() {
-            let out = Out { logits: true, hidden: false };
+            let out = Out {
+                logits: true,
+                hidden: false,
+            };
             vk.forward(tok, pos, &[], out).unwrap();
             cpu.forward(tok, pos, &[], out).unwrap();
             let lv = vk.logits();
@@ -1700,7 +2334,10 @@ mod tests {
             let cos = dot / (nv.sqrt() * nc.sqrt());
             let top_v = lv.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
             let top_c = lc.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
-            println!("pos={pos} cos_sim={cos:.6} max_diff={max_d:.4} top_vk=({}, {:.3}) top_cpu=({}, {:.3})", top_v.0, top_v.1, top_c.0, top_c.1);
+            println!(
+                "pos={pos} cos_sim={cos:.6} max_diff={max_d:.4} top_vk=({}, {:.3}) top_cpu=({}, {:.3})",
+                top_v.0, top_v.1, top_c.0, top_c.1
+            );
             assert!(cos > 0.999, "Xing VK vs CPU mismatch at pos={pos}: cos_sim={cos}");
         }
     }

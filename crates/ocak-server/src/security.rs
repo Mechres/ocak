@@ -1,15 +1,19 @@
 //! Loopback Host / Origin checks and API-key authentication middleware.
+use crate::*;
 use axum::extract::{Request as AxRequest, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
 use std::sync::Arc;
-use crate::*;
 
 /// `host[:port]` naming the loopback interface, and nothing else (no userinfo, path or junk).
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     let h = host.trim();
-    let port_ok = |p: &str| p.is_empty() || p.strip_prefix(':').is_some_and(|d| !d.is_empty() && d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit()));
+    let port_ok = |p: &str| {
+        p.is_empty()
+            || p.strip_prefix(':')
+                .is_some_and(|d| !d.is_empty() && d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit()))
+    };
     if let Some(rest) = h.strip_prefix('[') {
         return rest.strip_prefix("::1]").is_some_and(port_ok);
     }
@@ -43,10 +47,7 @@ pub(crate) fn query_decode(v: &str) -> String {
 
 pub(crate) fn is_loopback_origin(origin: &str) -> bool {
     let s = origin.trim();
-    let rest = s
-        .strip_prefix("http://")
-        .or_else(|| s.strip_prefix("https://"))
-        .unwrap_or("");
+    let rest = s.strip_prefix("http://").or_else(|| s.strip_prefix("https://")).unwrap_or("");
     if rest.is_empty() {
         return false;
     }
@@ -66,11 +67,7 @@ pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-pub(crate) async fn security_middleware(
-    State(st): State<Arc<AppState>>,
-    req: AxRequest,
-    next: Next,
-) -> Response {
+pub(crate) async fn security_middleware(State(st): State<Arc<AppState>>, req: AxRequest, next: Next) -> Response {
     if !st.cfg.allow_remote_host {
         // Missing or non-UTF-8 Host header fails closed against DNS-rebinding / HTTP/1.0 bypasses.
         let host_ok = req
@@ -90,22 +87,16 @@ pub(crate) async fn security_middleware(
     if let Some(ref expected) = st.cfg.api_key {
         let path = req.uri().path();
         if path.starts_with("/v1/") || path == "/metrics" {
-            let bearer = req
-                .headers()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| {
-                    let (scheme, token) = v.split_once(' ')?;
-                    scheme.eq_ignore_ascii_case("bearer").then_some(token)
-                });
+            let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| {
+                let (scheme, token) = v.split_once(' ')?;
+                scheme.eq_ignore_ascii_case("bearer").then_some(token)
+            });
             let x_api = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
             // Query param api_key is accepted ONLY on SSE /v1/ocak/events (EventSource cannot set headers)
             let query_key = if path == "/v1/ocak/events" {
-                req.uri().query().and_then(|q| {
-                    q.split('&')
-                        .find_map(|pair| pair.strip_prefix("api_key="))
-                        .map(query_decode)
-                })
+                req.uri()
+                    .query()
+                    .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("api_key=")).map(query_decode))
             } else {
                 None
             };
