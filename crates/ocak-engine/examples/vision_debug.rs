@@ -38,8 +38,8 @@ fn image(kind: &str, n: usize) -> Vec<f32> {
                 _ => panic!("unknown image kind {kind}"),
             };
             for c in 0..3 {
-                // Same buffer layout as llama-mtmd-debug (rows of interleaved RGB), handed to the encoder as is.
-                chw[(y * n + x) * 3 + c] = rgb[c];
+                // llama-mtmd-debug passes rows of interleaved RGB; mtmd converts them to planar for the graph.
+                chw[(c * n + y) * n + x] = rgb[c];
             }
         }
     }

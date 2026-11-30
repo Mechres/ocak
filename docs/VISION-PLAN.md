@@ -62,6 +62,21 @@ Status: planning only. Today image parts are rejected with 400 (`routes/openai.r
 5. Segment-based prompt in `GenRequest` + sampling/stop/logprobs reuse; radix cache key with image hash.
 6. Server wiring, then `ocak chat --image`, docs, CI test that skips without the model.
 
+## Progress
+
+- **Step 2 done** (`crates/ocak-engine/src/vision.rs`, CPU encoder + `examples/vision_debug.rs`): the encoder's
+  main embeddings and three DeepStack taps match `llama-mtmd-debug` (F16 mmproj) on gray / checkerboard /
+  rainbow images of 64, 96 and 224 px to 0.01-0.06 % of the total checksum (the residual is llama.cpp's F16
+  compute), including the position-table interpolation and the 2D vision RoPE. `matches_llamacpp_checksums`
+  pins two of those values. Confirmed details: still image = both temporal kernels summed, tokens in
+  2x2-merge-window order, GELU is the tanh form, rotary pair j rotates (j, j+32) with the row position for j < 16
+  and the column position otherwise, theta base 10000.
+- **Known cost**: 448x448 (196 tokens) takes ~36 s on the CPU, because every token re-reads all weights
+  (per-token `gemv`). Needs a batched matmul (tile several tokens per weight pass) or the Vulkan path before it
+  is usable; correctness work does not depend on it.
+- llama.cpp's `build/bin` mixed binaries from two builds (segfault); `llama-mtmd-debug` / `llama-mtmd-cli` were
+  rebuilt in place (`cmake --build build --target llama-mtmd-debug llama-mtmd-cli`).
+
 ## Risks / open questions
 
 - Largest cost is step 3-4: touching the RoPE and layer-loop kernels in three backends and both benchmarks'

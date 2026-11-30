@@ -396,3 +396,51 @@ impl Qwen3VlEncoder {
         toks.chunks(g).map(|c| f(&c.concat())).collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checksums (sum of the main embeddings and the three DeepStack taps) taken from
+    /// `llama-mtmd-debug -p encode` (llama.cpp mtmd, F16 mmproj) on the same synthetic images.
+    /// Skips when the model is absent.
+    #[test]
+    fn matches_llamacpp_checksums() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let p = std::path::PathBuf::from(home).join("models/qwen3-vl-2b/mmproj-Qwen3VL-2B-Instruct-F16.gguf");
+        if !p.exists() {
+            return;
+        }
+        let enc = Qwen3VlEncoder::load(&p).unwrap();
+        assert_eq!(enc.n_deepstack(), 3);
+        assert_eq!(enc.n_out(), 2048);
+        let n = 64;
+        let img = |f: &dyn Fn(usize, usize) -> f32| {
+            let mut v = vec![0f32; 3 * n * n];
+            for c in 0..3 {
+                for y in 0..n {
+                    for x in 0..n {
+                        v[(c * n + y) * n + x] = f(x, y);
+                    }
+                }
+            }
+            v
+        };
+        let total = |e: &VisionEmbeds| -> f64 {
+            std::iter::once(&e.main)
+                .chain(e.deepstack.iter())
+                .flat_map(|t| t.iter().flatten())
+                .map(|&x| x as f64)
+                .sum()
+        };
+        let gray = enc.encode(&img(&|_, _| 0.5), n, n).unwrap();
+        assert_eq!(gray.grid, (2, 2));
+        assert!((total(&gray) - 476.0609).abs() < 0.5, "gray {}", total(&gray));
+        let cb = enc.encode(&img(&|x, y| if (x + y) % 2 == 1 { 0.0 } else { 1.0 }), n, n).unwrap();
+        assert!((total(&cb) + 117.9262).abs() < 0.5, "checkerboard {}", total(&cb));
+        assert!(
+            enc.encode(&vec![0.0; 3 * 40 * 40], 40, 40).is_err(),
+            "sides must be multiples of 32"
+        );
+    }
+}
