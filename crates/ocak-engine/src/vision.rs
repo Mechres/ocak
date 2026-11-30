@@ -104,7 +104,7 @@ impl Qwen3VlEncoder {
         let n_head = g.get_u64("clip.vision.attention.head_count").unwrap_or(16) as usize;
         let n_blk = g.get_u64("clip.vision.block_count").unwrap_or(24) as usize;
         let patch = g.get_u64("clip.vision.patch_size").unwrap_or(16) as usize;
-        if patch != 16 || n_embd % n_head != 0 || (n_embd / n_head) % 4 != 0 {
+        if patch != 16 || !n_embd.is_multiple_of(n_head) || !(n_embd / n_head).is_multiple_of(4) {
             return Err(EngineError::Unsupported(format!(
                 "qwen3vl vision: patch {patch}, width {n_embd}, heads {n_head}"
             )));
@@ -233,7 +233,7 @@ impl Qwen3VlEncoder {
     /// Encodes a planar `[3][h][w]` image (already normalised: `(x - mean) / std`). `h` and `w` must be
     /// multiples of 32 (patch 16 x merge 2).
     pub fn encode(&self, chw: &[f32], h: usize, w: usize) -> Result<VisionEmbeds, EngineError> {
-        if h == 0 || w == 0 || h % 32 != 0 || w % 32 != 0 || chw.len() != 3 * h * w {
+        if h == 0 || w == 0 || !h.is_multiple_of(32) || !w.is_multiple_of(32) || chw.len() != 3 * h * w {
             return Err(EngineError::Unsupported(format!("image {w}x{h}: sides must be multiples of 32")));
         }
         let (ph, pw) = (h / 16, w / 16);

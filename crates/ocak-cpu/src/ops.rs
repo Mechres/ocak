@@ -126,7 +126,7 @@ pub fn rope_imrope(v: &mut [f32], n_heads: usize, head_dim: usize, n_rot: usize,
                 pos[1]
             } else if sector % 3 == 2 && sector < 3 * sections[2] {
                 pos[2]
-            } else if sector % 3 == 0 && sector < 3 * sections[0] {
+            } else if sector.is_multiple_of(3) && sector < 3 * sections[0] {
                 pos[0]
             } else {
                 pos[3]

@@ -17,7 +17,7 @@ fn image(kind: &str, n: usize) -> Vec<f32> {
                     let (cx, cy) = (n as f32 / 2.0, n as f32 / 2.0);
                     let max_dist = (cx * cx + cy * cy).sqrt();
                     let (dx, dy) = (x as f32 - cx, y as f32 - cy);
-                    let mut hue = dy.atan2(dx) / (2.0 * 3.14159265);
+                    let mut hue = dy.atan2(dx) / (2.0 * std::f32::consts::PI);
                     if hue < 0.0 {
                         hue += 1.0;
                     }
