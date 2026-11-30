@@ -31,6 +31,21 @@ Status: planning only. Today image parts are rejected with 400 (`routes/openai.r
 6. **Server**: parse `image_url` (OpenAI) / `image` (Anthropic) parts, locate `mmproj-*` next to the model,
    memory accounting for the encoder, `/v1/models` capability flag, remove the 400.
 
+## Model facts (Qwen3-VL-2B, read from the GGUF headers)
+
+- Decoder `qwen3vl`: 28 layers, n_embd 2048, 16 heads / 8 KV heads, head 128, `rope.freq_base` 5e6,
+  `rope.dimension_sections` [24, 20, 20, 0] (sums to head_dim/2 = 64), `n_deepstack_layers` 3 (added to the
+  hidden state after decoder layers 0, 1, 2 at the image-token positions).
+- Vision tower (`clip`, projector `qwen3vl_merger`): 24 blocks, width 1024, 16 heads, FFN 4096 (GELU), fused
+  `attn_qkv`, LayerNorm eps 1e-6, patch 16, `spatial_merge_size` 2, image mean/std 0.5/0.5. Patch embedding is two
+  conv kernels (`v.patch_embd.weight` and `.weight.1`, the two temporal slices; a still image repeats the frame).
+  Learned position table `v.position_embd.weight` is 48x48 (2304) and is interpolated to the image grid; blocks
+  also use 2D rotary positions (to confirm against `clip.cpp`).
+- Outputs: `v.post_ln` then merger `mm.0` (4096 -> 4096) + GELU + `mm.2` (4096 -> 2048) for the final embeddings;
+  DeepStack taps after ViT blocks 5, 11, 17 (`v.deepstack.N.{norm,fc1,fc2}`, each also 4096 -> 2048), giving three
+  extra `[n_tokens, 2048]` tensors per image.
+- Cost: a 448x448 image is 28x28 patches = 196 merged tokens; limits on image size decide prefill cost.
+
 ## Order of work (each step testable alone)
 
 1. Model (downloaded to `~/models/qwen3-vl-2b/`): `Qwen3VL-2B-Instruct-Q4_K_M.gguf` (decoder) plus
