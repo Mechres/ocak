@@ -840,17 +840,15 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
-    /// Bidirectional flash attention over fused qkv rows (`head_dim` must be 64).
+    /// Bidirectional flash attention over fused qkv rows (`head_dim` 64 or 72).
     pub fn attention_bidir(&mut self, qkv: &Buffer, out: &Buffer, n: u32, n_heads: u32, head_dim: u32, d: u32, scale: f32) {
         let pc = [n, n_heads, head_dim, d, scale.to_bits()];
-        self.dispatch_raw(
-            &self.ctx.pipelines.attention_bidir,
-            &[qkv.buf, out.buf],
-            bytemuck::cast_slice(&pc),
-            n_heads,
-            n.div_ceil(16),
-            1,
-        );
+        let pipe = match head_dim {
+            64 => &self.ctx.pipelines.attention_bidir_64,
+            72 => &self.ctx.pipelines.attention_bidir_72,
+            _ => panic!("attention_bidir: unsupported head_dim {head_dim}"),
+        };
+        self.dispatch_raw(pipe, &[qkv.buf, out.buf], bytemuck::cast_slice(&pc), n_heads, n.div_ceil(16), 1);
     }
     /// Interleaved multi-section RoPE of one token with (t, h, w, e) position ids (Qwen3-VL image patches).
     pub fn rope_imrope(

@@ -46,7 +46,6 @@ fn main() {
         "layernorm_rows",
         "bias_act",
         "rope_vision",
-        "attention_bidir",
         "qmv_iq2_xxs",
         "qmv_iq2_xs",
         "qmv_iq2_s",
@@ -99,7 +98,9 @@ fn main() {
     // Sources compiled several times with different defines: (output name, source, defines).
     println!("cargo:rerun-if-changed=shaders/dequant_i8.glsl");
     println!("cargo:rerun-if-changed=shaders/qmv_q8.comp");
-    let variants: [(&str, &str, &[&str]); 78] = [
+    let variants: [(&str, &str, &[&str]); 80] = [
+        ("attention_bidir_64", "shaders/attention_bidir.comp", &["-DHD=64"]),
+        ("attention_bidir_72", "shaders/attention_bidir.comp", &["-DHD=72"]),
         ("attention_split_gqa4", "shaders/attention_split_gqa.comp", &["-DGMAX=4u"]),
         ("attention_split_gqa8", "shaders/attention_split_gqa.comp", &["-DGMAX=8u"]),
         ("attention_prefill_128", "shaders/attention_prefill.comp", &["-DHDMAX=128"]),

@@ -1,7 +1,7 @@
 # Vision (Qwen3-VL) plan
 
-Status: done end to end for Qwen3-VL on Vulkan and the CPU (see Progress); open: HIP executor, GPU encoder for
-72-wide heads (8B/32B), slot batching for image requests.
+Status: done end to end for Qwen3-VL on Vulkan and the CPU (see Progress); open: HIP executor, slot batching for
+image requests.
 
 ## What already exists (reuse)
 
@@ -113,8 +113,10 @@ Status: done end to end for Qwen3-VL on Vulkan and the CPU (see Progress); open:
   DeepStack features are folded into the layer output like in the single-token path. 484 image tokens now
   prefill in well under a second (decode step of the request: 0.2 s total, was ~4 ms per patch).
 - **Other sizes verified against llama.cpp** (greedy, `llama-mtmd-cli`): Qwen3-VL-2B (54 and 484 image
-  tokens), 4B and 8B all give identical text. The 8B vision tower is 1152 wide with 72-wide heads, so it runs
-  on the CPU encoder (the GPU encoder refuses it at load and `VisionEncoder` falls back).
+  tokens), 4B and 8B all give identical text. The 8B vision tower is 1152 wide with 72-wide heads and a 4304-wide
+  FFN; the attention shader is compiled per head width (`attention_bidir_64` / `_72`, a compile-time constant keeps
+  the accumulators in registers and was faster than the runtime-width version), the 8B encoder takes 0.43 s for
+  196 tokens on the GPU (CPU 5 s) and matches the CPU encoder (cosine > 0.9995; the test covers 2B and 8B).
 - **Encoder speed (CPU)**: a batched matmul (each weight row dequantised once and used for all tokens, AVX2 dot)
   took 448x448 (196 tokens) from 36 s to 3.5 s on the CPU with unchanged checksums. The decoder prefill of the
   image tokens (one token at a time through `forward_image_embd`) is now the larger CPU cost.

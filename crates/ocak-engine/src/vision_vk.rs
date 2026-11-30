@@ -85,11 +85,11 @@ impl Qwen3VlVkEncoder {
     pub fn load(mmproj_path: impl AsRef<Path>) -> Result<Self, EngineError> {
         let cpu = Qwen3VlEncoder::load(mmproj_path)?;
         let (d, n_head, _) = cpu.dims();
-        if d / n_head != 64 {
-            // The attention kernel is written for 64-wide heads; the caller falls back to the CPU encoder.
+        let hd = d / n_head;
+        if hd != 64 && hd != 72 {
+            // The attention kernel is built for these widths (2B/4B and 8B/32B); the caller falls back to the CPU encoder.
             return Err(EngineError::Unsupported(format!(
-                "GPU encoder needs head_dim 64, got {}",
-                d / n_head
+                "GPU encoder supports head_dim 64 and 72, got {hd}"
             )));
         }
         let ctx = VkContext::new().map_err(be)?;
@@ -150,9 +150,6 @@ impl Qwen3VlVkEncoder {
         }
         let (d, n_head, eps) = self.cpu.dims();
         let hd = d / n_head;
-        if hd != 64 {
-            return Err(EngineError::Unsupported(format!("GPU encoder needs head_dim 64, got {hd}")));
-        }
         let nm = n / 4;
         let ffn = self.blocks[0].up.m as usize;
         let d_out = self.cpu.n_out();
@@ -262,12 +259,21 @@ mod tests {
     fn gpu_encoder_matches_cpu_encoder() {
         let _g = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::var("HOME").unwrap_or_default();
-        let p = std::path::PathBuf::from(home).join("models/qwen3-vl-2b/mmproj-Qwen3VL-2B-Instruct-F16.gguf");
-        if !p.exists() {
-            return;
+        // 2B/4B have 64-wide vision heads, 8B has 72-wide heads and a 4304-wide FFN.
+        for rel in [
+            "models/qwen3-vl-2b/mmproj-Qwen3VL-2B-Instruct-F16.gguf",
+            "models/qwen3-vl-8b/mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+        ] {
+            let p = std::path::PathBuf::from(&home).join(rel);
+            if p.exists() {
+                check_gpu_matches_cpu(&p);
+            }
         }
-        let cpu = Qwen3VlEncoder::load(&p).unwrap();
-        let gpu = Qwen3VlVkEncoder::load(&p).unwrap();
+    }
+
+    fn check_gpu_matches_cpu(p: &std::path::Path) {
+        let cpu = Qwen3VlEncoder::load(p).unwrap();
+        let gpu = Qwen3VlVkEncoder::load(p).unwrap();
         let cos = |x: &[Vec<f32>], y: &[Vec<f32>]| -> f64 {
             let (mut dot, mut nx, mut ny) = (0f64, 0f64, 0f64);
             for (r, s) in x.iter().flatten().zip(y.iter().flatten()) {
@@ -290,9 +296,9 @@ mod tests {
             let a = cpu.encode(&chw, h, w).unwrap();
             let b = gpu.encode(&chw, h, w).unwrap();
             assert_eq!(a.grid, b.grid);
-            assert!(cos(&a.main, &b.main) > 0.9995, "{h}x{w} main {}", cos(&a.main, &b.main));
+            assert!(cos(&a.main, &b.main) > 0.9995, "{p:?} {h}x{w} main {}", cos(&a.main, &b.main));
             for (i, (x, y)) in a.deepstack.iter().zip(&b.deepstack).enumerate() {
-                assert!(cos(x, y) > 0.9995, "{h}x{w} deepstack {i}: {}", cos(x, y));
+                assert!(cos(x, y) > 0.9995, "{p:?} {h}x{w} deepstack {i}: {}", cos(x, y));
             }
         }
     }

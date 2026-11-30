@@ -1,42 +1,50 @@
 #version 460
-// Bidirectional flash attention over fused qkv rows [t][q | k | v] (head_dim == 64): a workgroup handles 16 queries
+// Bidirectional flash attention over fused qkv rows [t][q | k | v] (head_dim a multiple of 8, built per width): a workgroup handles 16 queries
 // of one head and streams the keys / values in tiles of 64 through shared memory with an online softmax.
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer QKV { float qkv[]; };
 layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
 layout(push_constant) uniform PC { uint n; uint n_heads; uint head_dim; uint d; float scale; } pc;
-shared float Qs[16][64];
-shared float KV[64][65];
+// HD (head width, a multiple of 8) is a compile-time constant: the per-thread accumulators stay in registers.
+#ifndef HD
+#define HD 64
+#endif
+const uint HDM = HD;
+shared float Qs[16][HDM];
+shared float KV[64][HDM + 1u];
 shared float S[16][65];
 void main() {
     uint head = gl_WorkGroupID.x;
     uint q0 = gl_WorkGroupID.y * 16u;
     uint t = gl_LocalInvocationID.x;
     uint stride = 3u * pc.d;
-    for (uint idx = t; idx < 1024u; idx += 128u) {
-        uint qi = idx >> 6;
-        uint di = idx & 63u;
-        Qs[qi][di] = (q0 + qi < pc.n) ? qkv[(q0 + qi) * stride + head * 64u + di] * pc.scale : 0.0;
+    const uint hd = HD;
+    for (uint idx = t; idx < 16u * hd; idx += 128u) {
+        uint qi = idx / hd;
+        uint di = idx % hd;
+        Qs[qi][di] = (q0 + qi < pc.n) ? qkv[(q0 + qi) * stride + head * hd + di] * pc.scale : 0.0;
     }
     uint row = t >> 3;      // query row of the softmax / value phase (8 threads per row)
-    uint c = t & 7u;        // 8 output channels per thread
+    uint c = t & 7u;        // hd / 8 output channels per thread
+    const uint cw = HD / 8u;
     uint kc = t & 63u;      // key column of the score phase
     uint qg = t >> 6;       // 8 query rows per thread of the score phase
-    float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float acc[HD / 8];
+    for (uint e = 0u; e < cw; ++e) acc[e] = 0.0;
     float m = -1.0e30;
     float l = 0.0;
     uint n_tiles = (pc.n + 63u) >> 6;
     for (uint kt = 0u; kt < n_tiles; ++kt) {
         barrier();
-        for (uint idx = t; idx < 4096u; idx += 128u) {
-            uint kj = idx >> 6;
-            uint di = idx & 63u;
+        for (uint idx = t; idx < 64u * hd; idx += 128u) {
+            uint kj = idx / hd;
+            uint di = idx % hd;
             uint s = kt * 64u + kj;
-            KV[kj][di] = s < pc.n ? qkv[s * stride + pc.d + head * 64u + di] : 0.0;
+            KV[kj][di] = s < pc.n ? qkv[s * stride + pc.d + head * hd + di] : 0.0;
         }
         barrier();
         float sc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for (uint di = 0u; di < 64u; ++di) {
+        for (uint di = 0u; di < hd; ++di) {
             float kv = KV[kc][di];
             for (uint b = 0u; b < 8u; ++b) sc[b] += Qs[qg * 8u + b][di] * kv;
         }
@@ -47,24 +55,24 @@ void main() {
         for (uint j = 0u; j < 64u; ++j) rowmax = max(rowmax, S[row][j]);
         float m_new = max(m, rowmax);
         float rescale = exp(m - m_new);
-        for (uint e = 0u; e < 8u; ++e) acc[e] *= rescale;
+        for (uint e = 0u; e < cw; ++e) acc[e] *= rescale;
         l *= rescale;
         m = m_new;
-        for (uint idx = t; idx < 4096u; idx += 128u) {
-            uint kj = idx >> 6;
-            uint di = idx & 63u;
+        for (uint idx = t; idx < 64u * hd; idx += 128u) {
+            uint kj = idx / hd;
+            uint di = idx % hd;
             uint s = kt * 64u + kj;
-            KV[kj][di] = s < pc.n ? qkv[s * stride + 2u * pc.d + head * 64u + di] : 0.0;
+            KV[kj][di] = s < pc.n ? qkv[s * stride + 2u * pc.d + head * hd + di] : 0.0;
         }
         barrier();
         for (uint j = 0u; j < 64u; ++j) {
             float p = exp(S[row][j] - m);
             l += p;
-            for (uint e = 0u; e < 8u; ++e) acc[e] += p * KV[j][c * 8u + e];
+            for (uint e = 0u; e < cw; ++e) acc[e] += p * KV[j][c * cw + e];
         }
     }
     if (q0 + row < pc.n) {
         float inv = 1.0 / l;
-        for (uint e = 0u; e < 8u; ++e) o[(q0 + row) * pc.d + head * 64u + c * 8u + e] = acc[e] * inv;
+        for (uint e = 0u; e < cw; ++e) o[(q0 + row) * pc.d + head * hd + c * cw + e] = acc[e] * inv;
     }
 }
