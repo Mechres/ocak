@@ -1672,7 +1672,9 @@ impl NativeEngine {
 
     /// Opens a continuous-batching decode slot: matches Radix KV prefix, prefills uncached prompt tokens,
     /// and returns an `ActiveSlot` ready for interleaved multi-slot `step_slots` calls.
-    pub fn open_slot(&mut self, req: GenRequest) -> Result<ActiveSlot, EngineError> {
+    /// Everything `open_slot` does before the prompt is evaluated: tokenizing, trimming, prefix-cache match and
+    /// page allocation. On error nothing stays allocated.
+    fn prepare_slot(&mut self, req: &GenRequest) -> Result<PreparedSlot, EngineError> {
         let _ = self.exec.set_rope_delta(0);
         if !req.images.is_empty() && self.cfg.is_hybrid {
             return Err(EngineError::Unsupported("image requests on hybrid models".into()));
@@ -1760,6 +1762,31 @@ impl NativeEngine {
                 }
             }
         }
+        Ok(PreparedSlot {
+            tokens,
+            spans,
+            has_images,
+            cache_keys,
+            slot_delta,
+            rec_slot,
+            cache_n,
+            pages,
+            prompt_len,
+        })
+    }
+
+    pub fn open_slot(&mut self, req: GenRequest) -> Result<ActiveSlot, EngineError> {
+        let PreparedSlot {
+            tokens,
+            spans,
+            has_images,
+            cache_keys,
+            slot_delta,
+            rec_slot,
+            cache_n,
+            pages,
+            prompt_len,
+        } = self.prepare_slot(&req)?;
         let t_prefill = Instant::now();
         if has_images {
             if let Err(e) = self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n) {
@@ -1791,6 +1818,94 @@ impl NativeEngine {
                 seg_start = seg_end;
             }
         }
+        self.finish_slot_open(
+            &req,
+            PreparedSlot {
+                tokens,
+                spans,
+                has_images,
+                cache_keys,
+                slot_delta,
+                rec_slot,
+                cache_n,
+                pages,
+                prompt_len,
+            },
+            t_prefill.elapsed().as_secs_f64() * 1000.0,
+        )
+    }
+
+    /// Whether `begin_slot_chunked` can interleave this request's prompt evaluation with other slots' decode
+    /// steps: text-only requests on non-hybrid models (a half-evaluated prompt then lives only in its own KV
+    /// pages; hybrid recurrent state and image rope offsets are shared executor state), with multi-slot decode.
+    pub fn can_chunk_prefill(&self, req: &GenRequest) -> bool {
+        !self.cfg.is_hybrid && req.images.is_empty() && self.supports_multi_slot()
+    }
+
+    /// Starts a slot whose prompt is evaluated in chunks by `advance_prefill`. Only valid when
+    /// `can_chunk_prefill` is true.
+    pub fn begin_slot_chunked(&mut self, req: GenRequest) -> Result<PendingSlot, EngineError> {
+        debug_assert!(self.can_chunk_prefill(&req));
+        let _ = self.exec.set_rope_delta(0);
+        let prep = self.prepare_slot(&req)?;
+        Ok(PendingSlot {
+            next: prep.cache_n,
+            prep,
+            req,
+            prefill_ms: 0.0,
+        })
+    }
+
+    /// Evaluates up to `max_tokens` more prompt tokens. Returns `true` when the prompt is complete and the
+    /// slot can be finished with `finish_slot`; this must happen before the executor runs anything else, as
+    /// the last chunk's logits are still in it.
+    pub fn advance_prefill(&mut self, p: &mut PendingSlot, max_tokens: usize) -> Result<bool, EngineError> {
+        let prompt_len = p.prep.prompt_len;
+        if p.next >= prompt_len {
+            return Ok(true);
+        }
+        let end = (p.next + max_tokens.max(1)).min(prompt_len);
+        let is_last = end == prompt_len;
+        let t0 = Instant::now();
+        let out = Out {
+            logits: is_last,
+            hidden: false,
+        };
+        let r = self.exec.forward_batch(&p.prep.tokens[p.next..end], p.next, &p.prep.pages, out);
+        p.prefill_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        r?;
+        p.next = end;
+        Ok(is_last)
+    }
+
+    /// Completes a pending slot whose prompt has been fully evaluated.
+    pub fn finish_slot(&mut self, p: PendingSlot) -> Result<ActiveSlot, EngineError> {
+        debug_assert!(p.next >= p.prep.prompt_len);
+        self.finish_slot_open(&p.req, p.prep, p.prefill_ms)
+    }
+
+    /// Drops a pending slot (client went away or an error elsewhere), freeing its KV pages.
+    pub fn abort_pending(&mut self, p: PendingSlot) {
+        self.pager.release(&p.prep.pages);
+        if let Some(id) = p.prep.rec_slot {
+            self.release_rec_slot(id);
+        }
+    }
+
+    /// Completes `open_slot` after the prompt has been evaluated: saves recurrent state, publishes the
+    /// prefix to the radix cache and builds the slot's sampler / detokenizer state.
+    fn finish_slot_open(&mut self, req: &GenRequest, prep: PreparedSlot, prompt_ms: f64) -> Result<ActiveSlot, EngineError> {
+        let PreparedSlot {
+            tokens,
+            has_images,
+            cache_keys,
+            slot_delta,
+            rec_slot,
+            cache_n,
+            pages,
+            prompt_len,
+            ..
+        } = prep;
         if let Some(id) = rec_slot {
             if let Err(e) = self.exec.slot_state_save(id) {
                 self.pager.release(&pages);
@@ -1798,7 +1913,6 @@ impl NativeEngine {
                 return Err(e);
             }
         }
-        let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
         if has_images {
             self.pager.insert_prefix(&cache_keys, &pages);
@@ -2009,6 +2123,34 @@ impl NativeEngine {
             finish_reason: slot.finish,
             timings,
         }
+    }
+}
+
+/// A request prepared for evaluation: prompt tokens, matched prefix pages and allocated KV pages.
+struct PreparedSlot {
+    tokens: Vec<u32>,
+    spans: Vec<ImageSpan>,
+    has_images: bool,
+    cache_keys: Vec<u32>,
+    slot_delta: i64,
+    rec_slot: Option<usize>,
+    cache_n: usize,
+    pages: Vec<u32>,
+    prompt_len: usize,
+}
+
+/// A slot whose prompt is being evaluated chunk by chunk (see `Engine::begin_slot_chunked`).
+pub struct PendingSlot {
+    prep: PreparedSlot,
+    req: GenRequest,
+    next: usize,
+    prefill_ms: f64,
+}
+
+impl PendingSlot {
+    /// Prompt tokens still to evaluate.
+    pub fn remaining(&self) -> usize {
+        self.prep.prompt_len.saturating_sub(self.next)
     }
 }
 

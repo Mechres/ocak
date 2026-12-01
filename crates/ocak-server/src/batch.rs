@@ -3,7 +3,7 @@
 //! admitted into the active slot pool and decoded together via `NativeEngine::step_slots`
 //! (`forward_multi_slot`) in a single batched Vulkan submit per decode step.
 use crate::AppState;
-use ocak_engine::{ActiveSlot, GenRequest, GenResult, TokenLogprob};
+use ocak_engine::{ActiveSlot, GenRequest, GenResult, PendingSlot, TokenLogprob};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -80,6 +80,17 @@ impl BatchCoordinator {
             }
         }
         let _running_guard = RunningGuard(&self.running);
+        /// A request whose prompt is still being evaluated chunk by chunk between other slots' decode steps.
+        struct PendingJob {
+            slot: PendingSlot,
+            token_tx: Option<mpsc::Sender<String>>,
+            lp_tx: Option<mpsc::UnboundedSender<TokenLogprob>>,
+            done_tx: oneshot::Sender<Result<GenResult, String>>,
+        }
+        /// Prompt tokens evaluated per decode step for an admitted request: long prompts no longer stall the
+        /// slots that are already streaming (head-of-line blocking), at the cost of a slightly slower prefill.
+        const PREFILL_CHUNK: usize = 256;
+
         struct LiveJob {
             slot: ActiveSlot,
             token_tx: Option<mpsc::Sender<String>>,
@@ -200,9 +211,10 @@ impl BatchCoordinator {
             }
 
             // Continuous batching loop: admit newly arrived compatible jobs between every decode step!
-            while !live.is_empty() {
+            let mut pending: Vec<PendingJob> = Vec::new();
+            while !live.is_empty() || !pending.is_empty() {
                 // Admit any queued jobs for the same model up to MAX_BATCH_SLOTS (avoiding HOL blocking)
-                while live.len() < MAX_BATCH_SLOTS {
+                while live.len() + pending.len() < MAX_BATCH_SLOTS {
                     let next_opt = {
                         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                         q.iter().position(|j| j.model_id == target_model).and_then(|pos| q.remove(pos))
@@ -215,6 +227,26 @@ impl BatchCoordinator {
                         lp_tx,
                         done_tx,
                     } = job;
+                    // While other slots stream, evaluate this prompt in chunks between their decode steps.
+                    if (!live.is_empty() || !pending.is_empty()) && active.engine.can_chunk_prefill(&greq) {
+                        match active.engine.begin_slot_chunked(greq.clone()) {
+                            Ok(slot) => {
+                                pending.push(PendingJob {
+                                    slot,
+                                    token_tx,
+                                    lp_tx,
+                                    done_tx,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = done_tx.send(Err(e.to_string()));
+                                if e.is_device_lost() {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     match active.engine.open_slot(greq.clone()) {
                         Ok(slot) => live.push(LiveJob {
                             slot,
@@ -243,6 +275,62 @@ impl BatchCoordinator {
                             }
                         }
                     }
+                }
+
+                // Evaluate one chunk of the oldest pending prompt; when it completes the slot joins the decode
+                // batch right away (the executor still holds that prompt's last logits).
+                if !pending.is_empty() {
+                    if pending[0].done_tx.is_closed() {
+                        let pj = pending.remove(0);
+                        active.engine.abort_pending(pj.slot);
+                    } else {
+                        let adv = active.engine.advance_prefill(&mut pending[0].slot, PREFILL_CHUNK);
+                        match adv {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                let PendingJob {
+                                    slot,
+                                    token_tx,
+                                    lp_tx,
+                                    done_tx,
+                                } = pending.remove(0);
+                                match active.engine.finish_slot(slot) {
+                                    Ok(slot) => live.push(LiveJob {
+                                        slot,
+                                        token_tx,
+                                        lp_tx,
+                                        lp_sent: 0,
+                                        done_tx,
+                                    }),
+                                    Err(e) => {
+                                        let _ = done_tx.send(Err(e.to_string()));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let lost = e.is_device_lost();
+                                // A failed evaluation may have left the executor inconsistent: fail this
+                                // request, and on device loss every other pending one too.
+                                let failed: Vec<PendingJob> = if lost {
+                                    std::mem::take(&mut pending)
+                                } else {
+                                    vec![pending.remove(0)]
+                                };
+                                for pj in failed {
+                                    active.engine.abort_pending(pj.slot);
+                                    let _ = pj.done_tx.send(Err(msg.clone()));
+                                }
+                                if lost && live.is_empty() {
+                                    st.forget_native_after_device_loss(&mut guard, &target_model);
+                                    continue 'serve;
+                                }
+                            }
+                        }
+                    }
+                }
+                if live.is_empty() {
+                    continue; // only prompts still being evaluated: no decode step this round
                 }
 
                 // Extract slots slice temporarily for step_slots
@@ -307,6 +395,10 @@ impl BatchCoordinator {
                         for (slot, (_tx, done_tx, _lp, _n)) in slots_tmp.into_iter().zip(metas) {
                             let _ = active.engine.close_slot(slot);
                             let _ = done_tx.send(Err(msg.clone()));
+                        }
+                        for pj in pending.drain(..) {
+                            active.engine.abort_pending(pj.slot);
+                            let _ = pj.done_tx.send(Err(msg.clone()));
                         }
                         if e.is_device_lost() {
                             st.forget_native_after_device_loss(&mut guard, &target_model);

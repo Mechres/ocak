@@ -24,7 +24,8 @@ pub mod xing_hip;
 
 pub use config::ModelConfig;
 pub use engine::{
-    ActiveSlot, BackendKind, EngineOptions, FinishReason, GenRequest, GenResult, NativeEngine, ThinkingCfg, Timings, TokenLogprob,
+    ActiveSlot, BackendKind, EngineOptions, FinishReason, GenRequest, GenResult, NativeEngine, PendingSlot, ThinkingCfg, Timings,
+    TokenLogprob,
 };
 pub use exec::{EngineError, Executor, Out, SlotStep};
 pub use sampler::{Sampler, SamplerParams};
