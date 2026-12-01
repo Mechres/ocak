@@ -999,10 +999,18 @@ impl InklingHipExec {
                 )?;
             }
         }
-        self.kernels.rms_norm(s, &self.o_proj, &p.ffn_norm, &self.x_moe, ne, b, self.eps)?;
+        // Single token: the norm also leaves the Q8 quantization of `x_moe` in xq/xsc (one fused kernel); it serves the
+        // router matvec and the expert matvecs below (nothing overwrites xq in between).
+        let fused_q8 = bs == 1 && ne.is_multiple_of(32);
+        if fused_q8 {
+            self.ops
+                .rms_norm_q8(s, &self.o_proj, &p.ffn_norm, &self.x_moe, &self.xq, &self.xsc, ne, self.eps)?;
+        } else {
+            self.kernels.rms_norm(s, &self.o_proj, &p.ffn_norm, &self.x_moe, ne, b, self.eps)?;
+        }
 
         // 10. 128-expert / 8-active MoE
-        self.qmm_mat(&p.ffn_gate_inp, &self.x_moe, &self.router_logits, b, true)?;
+        self.qmm_mat(&p.ffn_gate_inp, &self.x_moe, &self.router_logits, b, !fused_q8)?;
         let (bias_b, has_b) = match &p.exp_probs_b {
             Some(bb) => (bb, true),
             None => (&self.dummy_bias, false),
@@ -1022,7 +1030,9 @@ impl InklingHipExec {
             b,
         )?;
         if bs == 1 {
-            self.kernels.quant_q8(s, &self.x_moe, &self.xq, &self.xsc, ne / 32)?;
+            if !fused_q8 {
+                self.kernels.quant_q8(s, &self.x_moe, &self.xq, &self.xsc, ne / 32)?;
+            }
             if !self.moe.qmv_id_q8_batch(
                 s,
                 p.gu_exps.ty,

@@ -358,6 +358,42 @@ impl XingHipExec {
         })
     }
 
+    /// RMSNorm (`x` -> `y`) that also leaves the Q8 activation quantization in `xq`/`xsc` when `quantize` is set:
+    /// one fused kernel for a single token, otherwise the norm followed by `quant_q8`.
+    fn norm_q8(
+        &self,
+        x: &HipBuffer,
+        w: &HipBuffer,
+        y: &HipBuffer,
+        n: u32,
+        batch: u32,
+        eps: f32,
+        quantize: bool,
+    ) -> Result<(), ocak_hip::HipError> {
+        let s = &self.stream;
+        if quantize && batch == 1 && n.is_multiple_of(32) {
+            return self.ops.rms_norm_q8(s, x, w, y, &self.xq, &self.xsc, n, eps);
+        }
+        self.kernels.rms_norm(s, x, w, y, n, batch, eps)?;
+        if quantize {
+            self.kernels.quant_q8(s, y, &self.xq, &self.xsc, (batch * n) / 32)?;
+        }
+        Ok(())
+    }
+
+    /// SwiGLU (`gate`,`up` -> `out`) that also quantizes `out` into `xq`/`xsc` when `quantize` is set.
+    fn swiglu_maybe_q8(&self, gate: &HipBuffer, up: &HipBuffer, out: &HipBuffer, n: u32, quantize: bool) -> Result<(), ocak_hip::HipError> {
+        let s = &self.stream;
+        if quantize && n.is_multiple_of(32) {
+            return self.ops.swiglu_q8(s, gate, up, out, &self.xq, &self.xsc, n);
+        }
+        self.ops.swiglu(s, gate, up, out, n)?;
+        if quantize {
+            self.kernels.quant_q8(s, out, &self.xq, &self.xsc, n / 32)?;
+        }
+        Ok(())
+    }
+
     fn qmm_mat(&self, w: &HipMat, x_f32: &HipBuffer, y: &HipBuffer, batch: u32, quantize: bool) -> Result<(), ocak_hip::HipError> {
         let s = &self.stream;
         if quantize && w.ty.uses_q8_act() {
@@ -446,16 +482,26 @@ impl XingHipExec {
                 .hc_mix(s, st_cur, &self.block_out, &self.hc_out, &self.inp, ne as u32, 0, batch)?;
 
             // 2. MLA Attention
-            self.kernels
-                .rms_norm(s, &self.inp, &l.attn_norm, &self.normed, ne as u32, batch, c.eps)?;
-            if l.wq_a.ty.uses_q8_act() || l.wkv_a.ty.uses_q8_act() {
-                self.kernels
-                    .quant_q8(s, &self.normed, &self.xq, &self.xsc, (batch * ne as u32) / 32)?;
-            }
+            self.norm_q8(
+                &self.inp,
+                &l.attn_norm,
+                &self.normed,
+                ne as u32,
+                batch,
+                c.eps,
+                l.wq_a.ty.uses_q8_act() || l.wkv_a.ty.uses_q8_act(),
+            )?;
             self.qmm_mat(&l.wq_a, &self.normed, &self.q_a, batch, false)?;
             self.qmm_mat(&l.wkv_a, &self.normed, &self.kv_raw, batch, false)?;
-            self.kernels
-                .rms_norm(s, &self.q_a, &l.q_a_norm, &self.q_an, c.q_rank as u32, batch, c.eps)?;
+            self.norm_q8(
+                &self.q_a,
+                &l.q_a_norm,
+                &self.q_an,
+                c.q_rank as u32,
+                batch,
+                c.eps,
+                l.wq_b.ty.uses_q8_act(),
+            )?;
             self.moe.rms_norm_strided(
                 s,
                 &self.kv_raw,
@@ -469,7 +515,7 @@ impl XingHipExec {
                 batch,
                 c.eps,
             )?;
-            self.qmm_mat(&l.wq_b, &self.q_an, &self.q_full, batch, true)?;
+            self.qmm_mat(&l.wq_b, &self.q_an, &self.q_full, batch, false)?;
 
             let kv_layer_off = (li * self.max_ctx * (hd / 2)) as u32;
             self.moe.rope_yarn_mla(
@@ -655,21 +701,27 @@ impl XingHipExec {
             )?;
             self.moe
                 .hc_mix(s, st_cur, &self.block_out, &self.hc_out, &self.inp, ne as u32, 0, batch)?;
-            self.kernels
-                .rms_norm(s, &self.inp, &l.ffn_norm, &self.normed, ne as u32, batch, c.eps)?;
+            let ffn_need_q8 = match &l.ffn {
+                XingHipFfn::Dense { gate, up, .. } => gate.ty.uses_q8_act() || up.ty.uses_q8_act(),
+                XingHipFfn::Moe {
+                    gate_inp, gate_sh, up_sh, ..
+                } => gate_inp.ty.uses_q8_act() || gate_sh.ty.uses_q8_act() || up_sh.ty.uses_q8_act(),
+            };
+            self.norm_q8(&self.inp, &l.ffn_norm, &self.normed, ne as u32, batch, c.eps, ffn_need_q8)?;
 
             // 4. Dense or MoE FFN
             match &l.ffn {
                 XingHipFfn::Dense { gate, up, down } => {
-                    if gate.ty.uses_q8_act() || up.ty.uses_q8_act() {
-                        self.kernels
-                            .quant_q8(s, &self.normed, &self.xq, &self.xsc, (batch * ne as u32) / 32)?;
-                    }
                     self.qmm_mat(gate, &self.normed, &self.ffn_g, batch, false)?;
                     self.qmm_mat(up, &self.normed, &self.ffn_u, batch, false)?;
-                    self.ops
-                        .swiglu(s, &self.ffn_g, &self.ffn_u, &self.ffn_a, batch * c.n_ff_dense as u32)?;
-                    self.qmm_mat(down, &self.ffn_a, &self.block_out, batch, true)?;
+                    self.swiglu_maybe_q8(
+                        &self.ffn_g,
+                        &self.ffn_u,
+                        &self.ffn_a,
+                        batch * c.n_ff_dense as u32,
+                        down.ty.uses_q8_act(),
+                    )?;
+                    self.qmm_mat(down, &self.ffn_a, &self.block_out, batch, false)?;
                 }
                 XingHipFfn::Moe {
                     gate_inp,
@@ -688,10 +740,6 @@ impl XingHipExec {
                     let bu_sh = self.ffn_u.sub_buffer(sh_bytes, sh_len)?;
                     let ba_sh = self.ffn_a.sub_buffer(sh_bytes, sh_len)?;
 
-                    if gate_inp.ty.uses_q8_act() || gate_sh.ty.uses_q8_act() || up_sh.ty.uses_q8_act() {
-                        self.kernels
-                            .quant_q8(s, &self.normed, &self.xq, &self.xsc, (batch * ne as u32) / 32)?;
-                    }
                     self.qmm_mat(gate_inp, &self.normed, &self.router_logits, batch, false)?;
                     self.qmm_mat(gate_sh, &self.normed, &bg_sh, batch, false)?;
                     self.qmm_mat(up_sh, &self.normed, &bu_sh, batch, false)?;
@@ -714,8 +762,8 @@ impl XingHipExec {
                         c.exp_weights_scale,
                         batch,
                     )?;
-                    self.ops.swiglu(s, &bg_sh, &bu_sh, &ba_sh, batch * c.n_ff_exp as u32)?;
-                    self.qmm_mat(down_sh, &ba_sh, &self.block_out, batch, true)?;
+                    self.swiglu_maybe_q8(&bg_sh, &bu_sh, &ba_sh, batch * c.n_ff_exp as u32, down_sh.ty.uses_q8_act())?;
+                    self.qmm_mat(down_sh, &ba_sh, &self.block_out, batch, false)?;
 
                     if bs == 1 {
                         self.kernels.quant_q8(s, &self.normed, &self.xq, &self.xsc, (ne / 32) as u32)?;
@@ -789,10 +837,7 @@ impl XingHipExec {
                                 up_exps.slice_bytes,
                             )?;
                         }
-                        self.ops
-                            .swiglu(s, &self.ffn_g, &self.ffn_u, &self.ffn_a, n_used * c.n_ff_exp as u32)?;
-                        self.kernels
-                            .quant_q8(s, &self.ffn_a, &self.xq, &self.xsc, (n_used * c.n_ff_exp as u32) / 32)?;
+                        self.swiglu_maybe_q8(&self.ffn_g, &self.ffn_u, &self.ffn_a, n_used * c.n_ff_exp as u32, true)?;
                         if !self.moe.qmv_id_q8_batch(
                             s,
                             down_exps.ty,
