@@ -131,7 +131,7 @@ starts after the reasoning block.
 
 **Cancellation.** Closing the connection cancels the generation (also when tools are in use).
 
-**Concurrency.** Up to 8 requests for the same dense model (`llama` / `qwen2` architectures) are
+**Concurrency.** Up to 8 requests for the same dense model (`llama` / `qwen2` / `qwen3` architectures) are
 batched into one forward pass per step (continuous batching). The same holds for the hybrid
 models (LFM, Qwen3.5 / 3.8), each sequence needing extra VRAM for its
 recurrent state (~150 MiB on a 27B model); a lone request keeps speculative decoding and prefix

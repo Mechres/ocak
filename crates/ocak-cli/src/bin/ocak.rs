@@ -62,6 +62,9 @@ enum Cmd {
         prompt: String,
         #[arg(long, default_value_t = 16)]
         steps: usize,
+        /// Minimum logit cosine similarity (raise/lower for prompts far from the training distribution).
+        #[arg(long, default_value_t = 0.999)]
+        min_cos: f64,
     },
     /// Verify native Qwen3.5/RVN NextN MTP draft head predictions against main trunk
     MtpTest {
@@ -188,7 +191,7 @@ async fn main() -> Result<()> {
             for e in entries {
                 let eng = if matches!(
                     e.arch.as_str(),
-                    "llama" | "qwen2" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+                    "llama" | "qwen2" | "qwen3" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
                 ) {
                     "native-vk"
                 } else {
@@ -284,7 +287,12 @@ async fn main() -> Result<()> {
                 eprintln!("{report}");
             }
         }
-        Cmd::ParityTest { model, prompt, steps } => {
+        Cmd::ParityTest {
+            model,
+            prompt,
+            steps,
+            min_cos,
+        } => {
             let mut eng_vk = NativeEngine::load(
                 &model,
                 EngineOptions {
@@ -310,7 +318,10 @@ async fn main() -> Result<()> {
             println!("Vulkan vs CPU AVX2 cosine_sim = {cos_vk_cpu:.6}");
             println!("  VK  top-3: {}", top_k_str(&l_vk, &eng_vk.tokenizer, 3));
             println!("  CPU top-3: {}", top_k_str(&l_cpu, &eng_vk.tokenizer, 3));
-            anyhow::ensure!(cos_vk_cpu > 0.999, "VK vs CPU cosine similarity too low: {cos_vk_cpu}");
+            let mut failures: Vec<String> = Vec::new();
+            if cos_vk_cpu <= min_cos {
+                failures.push(format!("VK vs CPU cosine similarity too low: {cos_vk_cpu}"));
+            }
 
             match eval_with_llama_oracle(&model, &tokens, eng_vk.cfg.n_vocab) {
                 Ok(l_ref) => {
@@ -319,10 +330,13 @@ async fn main() -> Result<()> {
                     println!("Vulkan vs libllama.so cosine_sim = {cos_vk_ref:.6}");
                     println!("CPU    vs libllama.so cosine_sim = {cos_cpu_ref:.6}");
                     println!("  REF top-3: {}", top_k_str(&l_ref, &eng_vk.tokenizer, 3));
-                    anyhow::ensure!(cos_vk_ref > 0.999, "VK vs libllama cosine similarity too low: {cos_vk_ref}");
+                    if cos_vk_ref <= min_cos {
+                        failures.push(format!("VK vs libllama cosine similarity too low: {cos_vk_ref}"));
+                    }
                 }
                 Err(e) => println!("libllama oracle skipped: {e}"),
             }
+            anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
 
             // Greedy multi-step decode benchmark on RX 6700 XT
             let res = eng_vk.generate(
@@ -534,7 +548,7 @@ async fn main() -> Result<()> {
                     !e.is_mmproj
                         && matches!(
                             e.arch.as_str(),
-                            "llama" | "qwen2" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+                            "llama" | "qwen2" | "qwen3" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
                         )
                         && filter.as_deref().is_none_or(|f| e.id.to_lowercase().contains(&f.to_lowercase()))
                 })

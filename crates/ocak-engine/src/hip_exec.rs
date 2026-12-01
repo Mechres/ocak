@@ -1,5 +1,5 @@
 //! Native AMD HIP executor (`HipExec`) for dense & hybrid transformer models
-//! (`llama`, `qwen2`, `qwen3vl`, `lfm2`, `lfm3`, `qwen35`).
+//! (`llama`, `qwen2`, `qwen3`, `qwen3vl`, `lfm2`, `lfm3`, `qwen35`).
 //! Runs a 3-stream HIP Graph DAG for single-token decode (fused Q8 norms/swiglu/rope+kv/attn-merge,
 //! GQA-grouped Split-K decode attention, 4-byte GPU argmax) and batched prefill (256-token chunks,
 //! paged flash attention, Split-K `qmm`).
