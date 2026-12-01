@@ -494,6 +494,10 @@ struct Dfa {
 }
 
 const UNKNOWN: u32 = u32::MAX - 1;
+/// Bounds on lazily built DFA data for one (possibly hostile) schema: states cost 1 KiB of transitions each,
+/// and every cached vocabulary mask ~31 KiB for a 250k vocabulary.
+const MAX_DFA_STATES: usize = 8192;
+const MAX_CACHED_MASKS: usize = 256;
 
 impl Dfa {
     fn closure(&self, seed: &[u32]) -> Vec<u32> {
@@ -542,7 +546,11 @@ impl Dfa {
             DEAD
         } else {
             let c = self.closure(&targets);
-            self.intern(c)
+            if self.sets.len() >= MAX_DFA_STATES && !self.index.contains_key(&c) {
+                DEAD // state budget exhausted: reject the path instead of growing without bound
+            } else {
+                self.intern(c)
+            }
         };
         self.trans[sid as usize][b as usize] = next;
         next
@@ -595,6 +603,9 @@ impl Dfa {
             }
         }
         let m = Arc::new(bits);
+        if self.masks.len() >= MAX_CACHED_MASKS {
+            self.masks.clear();
+        }
         self.masks.insert(sid, Arc::clone(&m));
         m
     }

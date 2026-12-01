@@ -138,7 +138,10 @@ impl AppState {
                 return Ok(Arc::clone(enc));
             }
         }
-        *slot = None;
+        if let Some(old) = slot.take() {
+            // Dropping a GPU encoder tears down a device: keep that off the async workers.
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+        }
         let path = mmproj.to_path_buf();
         let gpu = self.cfg.backend != BackendKind::CpuAvx2;
         let enc = tokio::task::spawn_blocking(move || ocak_engine::vision::VisionEncoder::load(&path, gpu))
@@ -327,7 +330,18 @@ impl AppState {
         {
             let mut asr = self.asr.lock().await;
             if asr.as_ref().map(|(aid, _)| aid.as_str()) == Some(id) {
-                *asr = None;
+                if let Some(old) = asr.take() {
+                    let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                }
+            }
+        }
+        {
+            // A sleeping model must not keep its vision encoder's VRAM.
+            let mut vis = self.vision.lock().await;
+            if vis.as_ref().map(|(vid, _)| vid.as_str()) == Some(id) {
+                if let Some(old) = vis.take() {
+                    let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                }
             }
         }
         let handle = self.bridges.lock().await.remove(id);
@@ -472,7 +486,10 @@ impl AppState {
             self.sleep_model(&old).await;
         }
         // Drop previous native model before loading new one
-        *self.native.lock().await = None;
+        let old_native = self.native.lock().await.take();
+        if let Some(a) = old_native {
+            let _ = tokio::task::spawn_blocking(move || drop(a)).await;
+        }
         *self.active_meta.write().unwrap() = None;
         *self.active_jinja.write().unwrap() = None;
         self.governor

@@ -471,12 +471,8 @@ impl Tokenizer {
             let mut alive = vec![true; n];
             let mut gen = vec![0u32; n];
             let mut heap: BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>> = BinaryHeap::new();
-            let rank_of = |a: (usize, usize), b: (usize, usize)| {
-                self.merges
-                    .get(&mapped[a.0..a.1])
-                    .and_then(|m| m.get(&mapped[b.0..b.1]))
-                    .copied()
-            };
+            let rank_of =
+                |a: (usize, usize), b: (usize, usize)| self.merges.get(&mapped[a.0..a.1]).and_then(|m| m.get(&mapped[b.0..b.1])).copied();
             for i in 0..n.saturating_sub(1) {
                 if let Some(r) = rank_of(st[i], st[i + 1]) {
                     heap.push(Reverse((r, i, i + 1, 0, 0)));
