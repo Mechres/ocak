@@ -59,13 +59,14 @@ pub(crate) fn sampler_seed(seed: Option<i64>) -> u64 {
 
 /// True when any message carries an image part (OpenAI `image_url` / `input_image`, Anthropic `image`).
 pub(crate) fn has_image_parts(messages: &[Value]) -> bool {
-    messages.iter().any(|m| {
-        m.get("content").and_then(|c| c.as_array()).is_some_and(|parts| {
+    fn any_image(content: &Value) -> bool {
+        content.as_array().is_some_and(|parts| {
             parts
                 .iter()
-                .any(|p| matches!(p.get("type").and_then(|t| t.as_str()), Some("image_url" | "image" | "input_image")))
+                .any(|p| crate::vision::is_image_part(p) || p.get("content").is_some_and(any_image))
         })
-    })
+    }
+    messages.iter().any(|m| m.get("content").is_some_and(any_image))
 }
 
 pub(crate) const IMAGE_UNSUPPORTED: &str =

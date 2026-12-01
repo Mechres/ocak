@@ -163,7 +163,7 @@ impl Sampler {
         if p.top_k == 0 || p.top_k >= cand.len() {
             // No top-k truncation: avoid sorting the whole vocabulary (8 ms for 248k tokens).
             let mx = cand.iter().fold(f32::NEG_INFINITY, |a, c| a.max(c.1));
-            let inv_t = 1.0 / p.temperature;
+            let inv_t = 1.0 / p.temperature.max(1e-6);
             if p.top_p >= 1.0 && p.min_p <= 0.0 {
                 // Plain temperature sampling: no ordering needed; reuse scratch weight buffer.
                 let mut w = std::mem::take(&mut self.w_buf);

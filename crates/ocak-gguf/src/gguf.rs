@@ -270,6 +270,9 @@ impl GgufFile {
             let ty = GgmlType::from_u32(c.u32()?);
             let offset = c.u64()?;
             let mut n_elems: u64 = 1;
+            if ne.contains(&0) {
+                return Err(GgufError::Bad(format!("tensor {name} has a zero dimension")));
+            }
             for &dim in &ne {
                 n_elems = n_elems
                     .checked_mul(dim)
@@ -388,7 +391,7 @@ impl GgufFile {
                 return;
             }
             let mut buf = vec![0u8; 16 << 20];
-            let mut left = end - start;
+            let mut left = end.saturating_sub(start);
             while left > 0 {
                 let n = (left as usize).min(buf.len());
                 match f.read(&mut buf[..n]) {

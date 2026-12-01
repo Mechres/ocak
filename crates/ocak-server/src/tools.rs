@@ -205,19 +205,20 @@ fn parts_to_string(parts: &[Value]) -> String {
             continue;
         }
         let nested = p.get("content").filter(|c| c.is_array());
+        // Nested parts are already cleaned (and keep their real image placeholders).
         let text = match nested {
             Some(Value::Array(inner)) => Some(parts_to_string(inner)),
             _ => p
                 .get("text")
                 .or_else(|| p.get("content"))
                 .and_then(|t| t.as_str())
-                .map(str::to_string),
+                .map(crate::vision::clean_text),
         };
         if let Some(t) = text {
             if prev_text {
                 out.push('\n');
             }
-            out.push_str(&crate::vision::clean_text(&t));
+            out.push_str(&t);
             prev_text = true;
         }
     }
