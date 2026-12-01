@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 const PREFILL_BATCH: usize = 256;
 const MAX_VERIFY: usize = 4;
-const DECODE_ATTN_SPLITS: u32 = 8;
+/// Split-K parts for decode attention. 32 beats 8 by 25-45% at 4k context and is neutral at 128 (empty splits exit early).
+const DECODE_ATTN_SPLITS: u32 = 32;
 /// Split-K parts for the 512-wide attention layers (Gemma 4): few KV heads, so more parts keep the GPU busy.
 const WIDE_ATTN_SPLITS: u32 = 32;
 
