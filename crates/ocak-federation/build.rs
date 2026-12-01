@@ -18,6 +18,7 @@ fn main() {
     let ggml_inc = root.join("ggml/include");
     let llama_bin = root.join("build/bin");
     let out_dir = env::var("OUT_DIR").unwrap();
+    println!("cargo:rerun-if-changed={}", llama_inc.join("llama.h").display());
     let so_path = format!("{out_dir}/libocak_llama_oracle.so");
     if llama_inc.join("llama.h").exists() && llama_bin.join("libllama.so").exists() {
         let status = Command::new("gcc")
@@ -36,11 +37,13 @@ fn main() {
                 &so_path,
             ])
             .status();
-        if let Ok(st) = status {
-            if st.success() {
+        match status {
+            Ok(st) if st.success() => {
                 println!("cargo:rustc-env=OCAK_ORACLE_SO={so_path}");
                 return;
             }
+            Ok(st) => println!("cargo:warning=llama.cpp oracle build failed ({st}); oracle disabled"),
+            Err(e) => println!("cargo:warning=could not run gcc for the llama.cpp oracle: {e}; oracle disabled"),
         }
     }
     println!("cargo:rustc-env=OCAK_ORACLE_SO=");

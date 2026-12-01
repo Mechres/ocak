@@ -536,7 +536,7 @@ impl ModelConfig {
                 (0..n_layer)
                     .map(|i| {
                         g.tensor(&format!("blk.{i}.layer_output_scale.weight"))
-                            .and_then(|t| g.tensor_to_f32(t).first().copied())
+                            .and_then(|t| g.try_tensor_to_f32(t).ok()?.first().copied())
                             .unwrap_or(1.0)
                     })
                     .collect()

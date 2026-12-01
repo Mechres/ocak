@@ -20,18 +20,20 @@ pub fn eval_with_llama_oracle(model_path: &Path, tokens: &[u32], n_vocab: usize)
         return Err(OracleError::Unavailable);
     }
     let cpath = CString::new(model_path.to_string_lossy().as_bytes()).map_err(|e| OracleError::Load(e.to_string()))?;
-    let toks: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+    let toks: Vec<i32> = tokens
+        .iter()
+        .map(|&t| i32::try_from(t).map_err(|_| OracleError::Load(format!("token id {t} out of range"))))
+        .collect::<Result<_, _>>()?;
+    let n_tok = i32::try_from(toks.len()).map_err(|_| OracleError::Load("too many tokens".into()))?;
+    let n_vocab_i = i32::try_from(n_vocab).map_err(|_| OracleError::Load("vocabulary too large".into()))?;
     let mut logits = vec![0f32; n_vocab];
+    // llama_backend_init / model loading are not thread-safe: serialize oracle calls.
+    static ORACLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ORACLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let lib = Library::new(so).map_err(|e| OracleError::Load(e.to_string()))?;
         let f: Symbol<EvalFn> = lib.get(b"ocak_oracle_eval").map_err(|e| OracleError::Load(e.to_string()))?;
-        let rc = f(
-            cpath.as_ptr(),
-            toks.as_ptr(),
-            toks.len() as i32,
-            logits.as_mut_ptr(),
-            n_vocab as i32,
-        );
+        let rc = f(cpath.as_ptr(), toks.as_ptr(), n_tok, logits.as_mut_ptr(), n_vocab_i);
         if rc < 0 {
             return Err(OracleError::EvalFailed(rc));
         }

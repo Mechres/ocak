@@ -49,7 +49,8 @@ async fn main() -> anyhow::Result<()> {
     let backend = match args.backend.as_str() {
         "cpu" => BackendKind::CpuAvx2,
         "hip" => BackendKind::Hip,
-        _ => BackendKind::Vulkan,
+        "vk" | "vulkan" => BackendKind::Vulkan,
+        other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
     };
     let allow_remote_host = !matches!(args.host.trim_matches(['[', ']']), "127.0.0.1" | "localhost" | "::1")
         || std::env::var("OCAK_ALLOW_REMOTE_HOST").ok().as_deref() == Some("1");

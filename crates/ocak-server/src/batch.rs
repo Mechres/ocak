@@ -236,6 +236,11 @@ impl BatchCoordinator {
                         }
                         Err(e) => {
                             let _ = done_tx.send(Err(e.to_string()));
+                            if e.is_device_lost() {
+                                // Stop admitting: the next decode step fails with the same loss and
+                                // runs the shared recovery (forget the engine, fail every live job).
+                                break;
+                            }
                         }
                     }
                 }

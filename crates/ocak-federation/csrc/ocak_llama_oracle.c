@@ -9,7 +9,7 @@ int32_t ocak_oracle_eval(
     float * out_logits,
     int32_t max_vocab
 ) {
-    if (!model_path || !tokens || n_tokens <= 0 || !out_logits || max_vocab <= 0) {
+    if (!model_path || !tokens || n_tokens <= 0 || n_tokens > INT32_MAX - 64 || !out_logits || max_vocab <= 0) {
         return -1;
     }
     llama_backend_init();

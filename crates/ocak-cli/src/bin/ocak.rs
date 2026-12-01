@@ -240,7 +240,8 @@ async fn main() -> Result<()> {
             let bk = match backend.as_str() {
                 "cpu" => BackendKind::CpuAvx2,
                 "hip" => BackendKind::Hip,
-                _ => BackendKind::Vulkan,
+                "vk" | "vulkan" => BackendKind::Vulkan,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
             };
             let t0 = Instant::now();
             let mut eng = NativeEngine::load(
@@ -450,7 +451,8 @@ async fn main() -> Result<()> {
             let bk = match backend.as_str() {
                 "cpu" => BackendKind::CpuAvx2,
                 "hip" => BackendKind::Hip,
-                _ => BackendKind::Vulkan,
+                "vk" | "vulkan" => BackendKind::Vulkan,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
             };
             let t0 = std::time::Instant::now();
             let mut asr = ocak_engine::asr::Qwen3AsrEngine::load_with_backend(&model, &mmproj, bk)?;
@@ -474,7 +476,8 @@ async fn main() -> Result<()> {
             let bk = match backend.as_str() {
                 "cpu" => BackendKind::CpuAvx2,
                 "hip" => BackendKind::Hip,
-                _ => BackendKind::Vulkan,
+                "vk" | "vulkan" => BackendKind::Vulkan,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
             };
             let targets: Vec<PathBuf> = if let Some(m) = model {
                 vec![m]
@@ -563,7 +566,8 @@ async fn main() -> Result<()> {
             let bk = match backend.as_str() {
                 "cpu" => BackendKind::CpuAvx2,
                 "hip" => BackendKind::Hip,
-                _ => BackendKind::Vulkan,
+                "vk" | "vulkan" => BackendKind::Vulkan,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
             };
             let mut entries: Vec<_> = scan(&[models_dir])
                 .into_iter()

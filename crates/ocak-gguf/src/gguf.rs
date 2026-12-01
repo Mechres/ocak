@@ -458,16 +458,29 @@ impl GgufFile {
     /// file (it is 0), so a crafted shape would otherwise request an arbitrarily large buffer and
     /// abort the process instead of failing the model load.
     pub fn tensor_to_f32(&self, t: &TensorInfo) -> Vec<f32> {
-        assert!(
-            t.ty.dequant_supported(),
-            "tensor {}: type {} is not supported by the dequantizer",
-            t.name,
-            t.ty.name()
-        );
+        self.try_tensor_to_f32(t).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fallible `tensor_to_f32`: unsupported types and truncated tensor data are errors, not panics.
+    pub fn try_tensor_to_f32(&self, t: &TensorInfo) -> Result<Vec<f32>, GgufError> {
+        if !t.ty.dequant_supported() {
+            return Err(GgufError::Bad(format!(
+                "tensor {}: type {} is not supported by the dequantizer",
+                t.name,
+                t.ty.name()
+            )));
+        }
         let n = t.n_elems() as usize;
+        let need =
+            t.ty.row_bytes(n)
+                .ok_or_else(|| GgufError::Bad(format!("tensor {}: element count {n} is not block aligned", t.name)))?;
+        let data = self.tensor_data(t);
+        if data.len() < need {
+            return Err(GgufError::Bad(format!("tensor {}: data is truncated", t.name)));
+        }
         let mut out = vec![0f32; n];
-        crate::quant::dequantize_row(t.ty, self.tensor_data(t), &mut out, n);
-        out
+        crate::quant::dequantize_row(t.ty, data, &mut out, n);
+        Ok(out)
     }
 }
 

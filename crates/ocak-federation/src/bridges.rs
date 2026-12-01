@@ -128,26 +128,27 @@ impl ManagedLlamaBridge {
             cmd.args(["-ub", ub]);
         }
 
-        let mut child = cmd.spawn().map_err(|e| format!("spawn llama-server: {e}"))?;
+        let child = cmd.spawn().map_err(|e| format!("spawn llama-server: {e}"))?;
+        // Own the child right away: if this future is cancelled (or any path below returns early) the
+        // handle's Drop kills the process instead of leaking a llama-server that holds VRAM.
+        let mut handle = LlamaBridgeHandle {
+            model_id: model_id.to_string(),
+            port,
+            child,
+        };
         let deadline = Instant::now() + Duration::from_secs(60);
         let addr = format!("127.0.0.1:{port}");
         while Instant::now() < deadline {
-            if let Ok(Some(st)) = child.try_wait() {
+            if let Ok(Some(st)) = handle.child.try_wait() {
                 return Err(format!("llama-server exited early: {st}"));
             }
             if let Ok((status, _)) = http_request(&addr, "GET", "/health", "application/json", &[]).await {
                 if status == 200 {
-                    return Ok(LlamaBridgeHandle {
-                        model_id: model_id.to_string(),
-                        port,
-                        child,
-                    });
+                    return Ok(handle);
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let _ = child.kill();
-        let _ = child.wait();
         Err("llama-server health timeout".into())
     }
 }
