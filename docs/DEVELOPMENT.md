@@ -139,7 +139,7 @@ Decided against, or not possible here, with the reason:
   ~34 tok/s decode, ~480 tok/s prefill. Dense layers among the routed ones (`mlp_only_layers`) are rejected at load.
 - **Gemma 4 (`gemma4`)**: E2B, E4B and 12B run on Vulkan (decode, prefill, server) and the CPU; `--backend hip`
   loads them on Vulkan. Every step, including single-token decode, goes through the batched layer loop (batch of
-  one): no split-K decode attention, multi-slot decode or speculative drafts for these models yet. The 512-wide
+  one): no multi-slot decode or speculative drafts for these models yet (split-K attention is on: 8k-token decode 24 -> 71 tok/s on E4B). The 512-wide
   global heads use `attention_wide.comp` (the plain attention kernel with 8 register slots per lane, one workgroup
   per head and token). The attention scale 1.0 is folded into the query-norm weights at load. Verified against
   llama.cpp (logit cosine > 0.9987, greedy text, tokenizer incl. the new `gemma4` BPE, sliding window past 512
