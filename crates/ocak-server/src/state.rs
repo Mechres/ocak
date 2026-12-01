@@ -52,6 +52,8 @@ pub struct AppState {
     pub tokens_generated_total: AtomicU64,
     pub kv_radix_hits_total: AtomicU64,
     pub requests_total: AtomicU64,
+    /// Memoized `vision_mmproj` results per model id (the catalog is fixed after startup; probing opens GGUFs).
+    vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
     telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>>,
     /// Last engine status read while the engine was idle, served while a generation holds it.
     active_status_cache: std::sync::Mutex<Option<ActiveEngineStatus>>,
@@ -90,6 +92,18 @@ impl AppState {
         if !self.cfg.native_vision || e.arch != "qwen3vl" || e.is_mmproj || e.id.to_lowercase().contains("asr") {
             return None;
         }
+        if let Some(hit) = self.vision_mmproj_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&e.id) {
+            return hit.clone();
+        }
+        let found = self.probe_vision_mmproj(e);
+        self.vision_mmproj_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(e.id.clone(), found.clone());
+        found
+    }
+
+    fn probe_vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
         let dir = e.path.parent()?;
         let mut cands: Vec<&CatalogEntry> = self
             .catalog
@@ -245,6 +259,7 @@ impl AppState {
             tokens_generated_total: AtomicU64::new(0),
             kv_radix_hits_total: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
+            vision_mmproj_cache: std::sync::Mutex::new(Default::default()),
             telemetry_cache: std::sync::Mutex::new(None),
             active_status_cache: std::sync::Mutex::new(None),
         })
@@ -554,16 +569,18 @@ impl AppState {
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {
         let models = {
+            let kinds: Vec<&'static str> = self.catalog.iter().map(|e| self.engine_kind(e)).collect();
             let g = self.governor.lock().await;
             self.catalog
                 .iter()
-                .map(|e| ModelStatus {
+                .zip(kinds)
+                .map(|(e, kind)| ModelStatus {
                     id: e.id.clone(),
                     arch: e.arch.clone(),
                     quant: e.quant_summary.clone(),
                     size_bytes: e.size_bytes,
                     sha256: e.sha256.clone(),
-                    engine: self.engine_kind(e).into(),
+                    engine: kind.into(),
                     residency: g.state_of(&e.id),
                     is_mmproj: e.is_mmproj,
                 })

@@ -165,7 +165,14 @@ impl Qwen3VlVkEncoder {
         let o = mk(n * d)?;
         let up = mk(n * ffn)?;
         let merged = mk(nm * 4 * d)?;
-        let fbuf = mk(nm * self.deep.first().map_or(4, |x| x.fc1.m as usize))?;
+        let fbuf_w = self
+            .deep
+            .iter()
+            .map(|x| x.fc1.m as usize)
+            .chain([self.mm0.m as usize, 4])
+            .max()
+            .unwrap_or(4);
+        let fbuf = mk(nm * fbuf_w)?;
         let pos = mk(2 * n)?;
         let taps: Vec<Buffer> = self.deep.iter().map(|_| mk(nm * d_out)).collect::<Result<_, _>>()?;
         let main = mk(nm * d_out)?;

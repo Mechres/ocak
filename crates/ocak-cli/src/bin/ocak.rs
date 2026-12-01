@@ -406,7 +406,7 @@ async fn main() -> Result<()> {
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(i, _)| i as u32)
                 .unwrap_or(0);
-            let draft_logits = mtp.draft_logits(&h_main, next1, tokens.len() - 1)?;
+            let draft_logits = mtp.draft_logits(&h_main, next1, tokens.len().saturating_sub(1))?;
             let draft2 = draft_logits
                 .iter()
                 .enumerate()
@@ -690,15 +690,15 @@ async fn main() -> Result<()> {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
                             println!("=== OCAK TOP ({clean}) ===  [Ctrl+C to exit]");
                             if let Some(g) = v.get("gpu").and_then(|x| x.as_object()) {
-                                let vu = g["vram_used_bytes"].as_f64().unwrap_or(0.0) / (1u64 << 30) as f64;
-                                let vt = g["vram_total_bytes"].as_f64().unwrap_or(1.0) / (1u64 << 30) as f64;
-                                let gu = g["gtt_used_bytes"].as_f64().unwrap_or(0.0) / (1u64 << 30) as f64;
-                                let gt = g["gtt_total_bytes"].as_f64().unwrap_or(1.0) / (1u64 << 30) as f64;
+                                let vu = g.get("vram_used_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0) / (1u64 << 30) as f64;
+                                let vt = g.get("vram_total_bytes").and_then(|x| x.as_f64()).unwrap_or(1.0) / (1u64 << 30) as f64;
+                                let gu = g.get("gtt_used_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0) / (1u64 << 30) as f64;
+                                let gt = g.get("gtt_total_bytes").and_then(|x| x.as_f64()).unwrap_or(1.0) / (1u64 << 30) as f64;
                                 println!(
                                     "VRAM: {vu:.2}/{vt:.2} GiB | GTT: {gu:.2}/{gt:.2} GiB | Power: {:.1}W | Temp: {:.0}C | Busy: {}%",
-                                    g["power_watts"].as_f64().unwrap_or(0.0),
-                                    g["temp_celsius"].as_f64().unwrap_or(0.0),
-                                    g["gpu_busy_percent"].as_u64().unwrap_or(0)
+                                    g.get("power_watts").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                                    g.get("temp_celsius").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                                    g.get("gpu_busy_percent").and_then(|x| x.as_u64()).unwrap_or(0)
                                 );
                             }
                             println!(

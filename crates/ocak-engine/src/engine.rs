@@ -708,6 +708,7 @@ impl NativeEngine {
 
     pub fn eval_logits_and_hidden(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
         self.exec.reset_recurrent()?;
+        let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
         let mut res = Ok(());
         for (pos, &tok) in tokens.iter().enumerate() {
@@ -737,6 +738,7 @@ impl NativeEngine {
             return Err(EngineError::Context("empty token sequence".into()));
         }
         self.exec.reset_recurrent()?;
+        let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
         let res = self.exec.forward_batch(
             tokens,
@@ -768,6 +770,7 @@ impl NativeEngine {
             tokens.truncate(self.max_ctx);
         }
         self.exec.reset_recurrent()?;
+        let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
         let mut sum = vec![0f32; self.cfg.n_embd];
         let mut res = Ok(());

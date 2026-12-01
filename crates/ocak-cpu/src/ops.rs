@@ -19,7 +19,10 @@ pub fn add(a: &mut [f32], b: &[f32]) {
 /// In-place normalized Sylvester Walsh-Hadamard transform over contiguous `block_size` chunks
 /// (where `block_size` is a power of two). Symmetric orthogonal: `H^{-1} = H`.
 pub fn fwht_inplace(x: &mut [f32], block_size: usize) {
-    debug_assert!(block_size.is_power_of_two() && x.len().is_multiple_of(block_size));
+    assert!(
+        block_size.is_power_of_two() && x.len().is_multiple_of(block_size),
+        "fwht block_size must be a power of two dividing the length"
+    );
     let scale = 1.0 / (block_size as f32).sqrt();
     for blk in x.chunks_exact_mut(block_size) {
         let mut h = 1usize;
@@ -278,6 +281,7 @@ pub fn shortconv_step(bcx: &[f32], conv_w: &[f32], state: &mut [f32], out: &mut 
 
 /// Qwen3.5 SSM causal depthwise 1D conv + SiLU over `channels` channels, kernel size `k_conv` (4).
 pub fn ssm_conv_silu(x: &[f32], conv_w: &[f32], state: &mut [f32], out: &mut [f32], channels: usize, k_conv: usize) {
+    assert!(k_conv >= 2, "ssm_conv_silu needs k_conv >= 2");
     let d_conv = k_conv - 1;
     for ch in 0..channels {
         let st = &mut state[ch * d_conv..(ch + 1) * d_conv];
