@@ -281,21 +281,28 @@ pub(crate) fn build_pipeline(
         } else {
             vk::DescriptorSetLayoutCreateFlags::empty()
         };
-        let ds_layout = dev.create_descriptor_set_layout(
-            &vk::DescriptorSetLayoutCreateInfo::default().flags(ds_flags).bindings(&bindings),
-            None,
-        )?;
+        let ds_layout = dev
+            .create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().flags(ds_flags).bindings(&bindings),
+                None,
+            )
+            .inspect_err(|_| dev.destroy_shader_module(sm, None))?;
         let pc_range = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
             .size(push_size)];
         let set_layouts = [ds_layout];
-        let layout = dev.create_pipeline_layout(
-            &vk::PipelineLayoutCreateInfo::default()
-                .set_layouts(&set_layouts)
-                .push_constant_ranges(&pc_range),
-            None,
-        )?;
+        let layout = dev
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&pc_range),
+                None,
+            )
+            .inspect_err(|_| {
+                dev.destroy_descriptor_set_layout(ds_layout, None);
+                dev.destroy_shader_module(sm, None);
+            })?;
         let entry = CString::new("main").unwrap();
         let mut sg32 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
@@ -308,7 +315,12 @@ pub(crate) fn build_pipeline(
         let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let pipeline = dev
             .create_compute_pipelines(vk::PipelineCache::null(), &ci, None)
-            .map_err(|(_, e)| VkError::Vk(e))?[0];
+            .map_err(|(_, e)| {
+                dev.destroy_pipeline_layout(layout, None);
+                dev.destroy_descriptor_set_layout(ds_layout, None);
+                dev.destroy_shader_module(sm, None);
+                VkError::Vk(e)
+            })?[0];
         dev.destroy_shader_module(sm, None);
         Ok(PipelineBundle {
             name,

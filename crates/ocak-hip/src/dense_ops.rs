@@ -2734,9 +2734,9 @@ impl HipDenseOps {
                 "attention_decode_split_meta group_size={group_size} > 16"
             )));
         }
-        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(32) {
             return Err(HipError::InvalidArg(format!(
-                "attention_decode_split_meta invalid head_dim={head_dim} (must be even 2..=256)"
+                "attention_decode_split_meta invalid head_dim={head_dim} (must be a multiple of 32 up to 256)"
             )));
         }
         let mut qp = q.as_device_ptr();

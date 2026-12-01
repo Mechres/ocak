@@ -146,6 +146,9 @@ impl<'a> Recorder<'a> {
         m: u32,
         batch: u32,
     ) -> bool {
+        if m == 0 || batch == 0 {
+            return true; // nothing to compute
+        }
         let Some(qi) = qmmq_index(ty) else { return false };
         if batch == 0 || batch > 8 || !w_off.is_multiple_of(4) {
             return false;
@@ -297,6 +300,9 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn qmm(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32, batch: u32) {
+        if m == 0 || batch == 0 {
+            return;
+        }
         if batch <= 1 {
             self.qmv(ty, w, w_off, x, x_off, y, y_off, k, m);
             return;

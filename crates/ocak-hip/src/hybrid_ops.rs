@@ -1250,7 +1250,7 @@ impl HipHybridOps {
         eps: f32,
         batch: u32,
     ) -> Result<(), HipError> {
-        if head_dim == 0 || head_dim > 128 || n_k_heads == 0 || n_v_heads == 0 {
+        if head_dim == 0 || head_dim > 128 || n_k_heads == 0 || n_v_heads == 0 || (batch >= 16 && !head_dim.is_multiple_of(32)) {
             return Err(HipError::InvalidArg(format!(
                 "deltanet_step invalid geometry head_dim={head_dim} (1..=128), n_k_heads={n_k_heads}, n_v_heads={n_v_heads}"
             )));

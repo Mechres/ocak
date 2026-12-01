@@ -279,6 +279,14 @@ impl ChunkedDecoder {
     }
 }
 
+/// Rejects values that could split or smuggle an HTTP request line / header.
+fn check_http_field(name: &str, v: &str) -> Result<(), String> {
+    if v.contains(['\r', '\n', '\0']) {
+        return Err(format!("invalid {name}: control characters not allowed"));
+    }
+    Ok(())
+}
+
 /// POSTs `body` and returns as soon as the response headers are in; the body is relayed through the
 /// returned channel while it is generated (used to stream llama-server's SSE token by token).
 pub async fn http_post_stream(
@@ -288,6 +296,9 @@ pub async fn http_post_stream(
     body: &[u8],
     headers: &[(&str, &str)],
 ) -> Result<StreamedResponse, String> {
+    check_http_field("addr", addr)?;
+    check_http_field("path", path)?;
+    check_http_field("content_type", content_type)?;
     let mut stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
         .await
         .map_err(|_| format!("connect {addr}: timed out"))?
@@ -444,6 +455,9 @@ pub async fn http_request_with_headers(
     body: &[u8],
     headers: &[(&str, &str)],
 ) -> Result<(u16, Vec<u8>), String> {
+    for (n, v) in [("addr", addr), ("method", method), ("path", path), ("content_type", content_type)] {
+        check_http_field(n, v)?;
+    }
     let connect_timeout = Duration::from_secs(10);
     let write_timeout = Duration::from_secs(30);
     let read_idle_timeout = Duration::from_secs(300);

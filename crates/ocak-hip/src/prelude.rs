@@ -397,6 +397,9 @@ pub fn compute_split_k(gx: u32, gy: u32, kblocks: u32, out_elems: usize, split_b
     let Some(sb) = split_buf else {
         return 1;
     };
+    if gx * gy == 0 {
+        return 1;
+    }
     if gx * gy < 40 && kblocks >= 16 {
         let target = 64u32.div_ceil(gx * gy).clamp(1, 8);
         let max_by_k = (kblocks / 8).max(1);

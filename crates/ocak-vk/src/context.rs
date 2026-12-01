@@ -509,15 +509,17 @@ impl VkContext {
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             )?;
-            let ptr = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
-            self.device.unmap_memory(mem);
-            Ok(Buffer {
+            // Own the allocation first so a failing map frees it (Buffer's Drop) instead of leaking.
+            let buffer = Buffer {
                 ctx: Arc::clone(self),
                 buf,
                 mem,
                 size,
-            })
+            };
+            let ptr = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            self.device.unmap_memory(mem);
+            Ok(buffer)
         }
     }
 
