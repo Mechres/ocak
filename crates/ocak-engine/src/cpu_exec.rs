@@ -113,6 +113,9 @@ fn f32t(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
 
 impl CpuExec {
     pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize) -> Result<Self, EngineError> {
+        if cfg.moe.is_some_and(|m| m.gemma4) {
+            return Err(EngineError::Unsupported("gemma4 routed experts on the CPU executor".into()));
+        }
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
             let p = |s: &str| format!("blk.{i}.{s}");

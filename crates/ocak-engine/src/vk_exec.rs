@@ -95,12 +95,30 @@ enum VkMixer {
 /// Routed-experts FFN of a layer (Qwen3-MoE): the layer's `gate`/`up`/`down` are the stacked expert tensors
 /// (`m` rows per expert), `router` is the `[n_expert, n_embd]` gate.
 struct VkMoe {
+    /// Gemma 4's extra pieces (fused gate/up experts, norms, scales); None for Qwen3-MoE.
+    g4: Option<VkG4Moe>,
     router: WeightBuf,
     g_slice: u64,
     u_slice: u64,
     d_slice: u64,
     /// Expert tensors live in host-visible system memory (VRAM ran out).
     in_gtt: bool,
+}
+
+/// Gemma 4 routed layer: a dense MLP (the layer's `gate`/`up`/`down`) runs next to the experts.
+struct VkG4Moe {
+    /// Fused `[k, 2 * ff, n_expert]` gate|up experts and the `[ff, n_embd, n_expert]` down experts.
+    exp_gu: WeightBuf,
+    exp_down: WeightBuf,
+    gu_slice: u64,
+    d_slice: u64,
+    /// Per-expert output scale (`ffn_down_exps.scale`).
+    escale: Buffer,
+    /// `ffn_gate_inp.scale / sqrt(n_embd)`: the weight of the router's input norm.
+    router_w: Buffer,
+    pre2: Buffer,
+    post1: Buffer,
+    post2: Buffer,
 }
 
 struct VkLayer {
@@ -263,6 +281,32 @@ fn upload_weight(
     })
 }
 
+/// Like `upload_weight`, but into host-visible memory (read by the GPU over PCIe) when `gtt` is set or the device
+/// allocation fails.
+fn upload_weight_p(
+    ctx: &Arc<VkContext>,
+    g: &GgufFile,
+    gtt: bool,
+    ti: &TensorInfo,
+    hdmd: Option<&PrismHadamardConfig>,
+) -> Result<WeightBuf, EngineError> {
+    if !gtt {
+        return upload_weight(ctx, g, ti, hdmd);
+    }
+    let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+    let buf = ctx
+        .create_gtt_buffer_from_slice(g.tensor_data(ti))
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    Ok(WeightBuf {
+        buf: Arc::new(buf),
+        ty,
+        k: ti.n_cols() as u32,
+        m: ti.n_rows() as u32,
+        hadamard: hdmd.is_some_and(|h| h.needs_forward(&ti.name)),
+        gdn_v_perm: false,
+    })
+}
+
 /// Uploads a stacked expert tensor (`[k, m, n_expert]`): `m` is the per-expert row count. In host-visible
 /// memory when `gtt`, or when the device allocation fails.
 fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool) -> Result<(WeightBuf, u64, bool), EngineError> {
@@ -376,6 +420,12 @@ impl VkExec {
                 .map_err(|e| EngineError::Backend(e.to_string()))
         };
         // Expert staging buffers for the grouped prefill matmuls are reserved first, while VRAM is still free.
+        let g4_moe = cfg.moe.is_some_and(|m| m.gemma4);
+        let stage_names: [&str; 3] = if g4_moe {
+            ["ffn_gate_up_exps.weight", "ffn_down_exps.weight", ""]
+        } else {
+            ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
+        };
         let moe_stage: Option<[Buffer; 3]> = if moe_gtt_layers > 0 && cfg.moe.is_some() {
             let mx = |name: &str| {
                 (0..cfg.n_layer)
@@ -386,11 +436,7 @@ impl VkExec {
                     .max(4)
             };
             let mkb = |n: u64| ctx.create_device_buffer(n).ok();
-            match (
-                mkb(mx("ffn_gate_exps.weight")),
-                mkb(mx("ffn_up_exps.weight")),
-                mkb(mx("ffn_down_exps.weight")),
-            ) {
+            match (mkb(mx(stage_names[0])), mkb(mx(stage_names[1])), mkb(mx(stage_names[2]))) {
                 (Some(a), Some(b), Some(d)) => Some([a, b, d]),
                 _ => None,
             }
@@ -416,8 +462,47 @@ impl VkExec {
         }
         let embd_inv_hadamard = hdmd.is_some_and(|h| h.needs_inverse("token_embd.weight"));
 
+        // Weights that do not fit in free VRAM (minus room for KV cache, activations and the tables below) stay in
+        // host-visible memory from some layer on: slower (read over PCIe every token) but it runs.
+        let first_gtt_layer = if cfg.moe.is_some() {
+            cfg.n_layer
+        } else {
+            let layer_bytes = |i: usize| -> u64 {
+                g.tensors
+                    .iter()
+                    .filter(|t| {
+                        t.name
+                            .strip_prefix("blk.")
+                            .and_then(|r| r.split_once('.'))
+                            .is_some_and(|(n, _)| n.parse::<usize>() == Ok(i))
+                    })
+                    .map(|t| t.n_bytes)
+                    .sum()
+            };
+            let fixed: u64 = g.tensors.iter().filter(|t| !t.name.starts_with("blk.")).map(|t| t.n_bytes).sum();
+            let free = ocak_sysfs::amdgpu::discover_amd_gpu()
+                .map(|d| d.telemetry())
+                .filter(|t| t.vram_total_bytes > 0)
+                .map(|t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes))
+                .unwrap_or(u64::MAX);
+            let mut left = free.saturating_sub(fixed).saturating_sub(2560 << 20);
+            let mut first = cfg.n_layer;
+            for i in 0..cfg.n_layer {
+                let lb = layer_bytes(i);
+                if lb > left {
+                    first = i;
+                    break;
+                }
+                left -= lb;
+            }
+            if first < cfg.n_layer {
+                eprintln!("ocak: weights exceed free VRAM: layers {first}.. stay in host memory (slower)");
+            }
+            first
+        };
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
             let p = |s: &str| format!("blk.{i}.{s}");
+            let layer_gtt = i >= first_gtt_layer;
             let mixer = match kind {
                 LayerKind::FullAttn {
                     n_head_kv,
@@ -441,18 +526,18 @@ impl VkExec {
                         }
                     };
                     VkMixer::FullAttn {
-                        wq: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
+                        wq: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
                         // Layers that read another layer's KV may omit K/V projections; Gemma 4 layers without a V
                         // projection use K as V (the same weights run twice).
                         wk: match g.tensor(&p("attn_k.weight")) {
-                            Some(ti) => upload_weight(&ctx, &g, ti, hdmd)?,
-                            None => upload_weight(&ctx, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
+                            Some(ti) => upload_weight_p(&ctx, &g, layer_gtt, ti, hdmd)?,
+                            None => upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
                         },
                         wv: match g.tensor(&p("attn_v.weight")).or_else(|| g.tensor(&p("attn_k.weight"))) {
-                            Some(ti) => upload_weight(&ctx, &g, ti, hdmd)?,
-                            None => upload_weight(&ctx, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
+                            Some(ti) => upload_weight_p(&ctx, &g, layer_gtt, ti, hdmd)?,
+                            None => upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
                         },
-                        wo: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_output.weight"))?, hdmd)?,
+                        wo: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_output.weight"))?, hdmd)?,
                         bq: b("attn_q.bias")?,
                         bk: b("attn_k.bias")?,
                         bv: b("attn_v.bias")?,
@@ -486,7 +571,7 @@ impl VkExec {
                         rope_base,
                         use_rope_factors,
                         head_gate_w: if head_gate {
-                            Some(upload_weight(&ctx, &g, req_tensor(&g, &p("attn_gate.weight"))?, hdmd)?)
+                            Some(upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_gate.weight"))?, hdmd)?)
                         } else {
                             None
                         },
@@ -496,8 +581,8 @@ impl VkExec {
                     let state = mk(cfg.n_embd * (l_cache - 1))?;
                     ctx.zero_buffer(&state).map_err(|e| EngineError::Backend(e.to_string()))?;
                     VkMixer::ShortConv {
-                        in_proj: upload_weight(&ctx, &g, req_tensor(&g, &p("shortconv.in_proj.weight"))?, hdmd)?,
-                        out_proj: upload_weight(&ctx, &g, req_tensor(&g, &p("shortconv.out_proj.weight"))?, hdmd)?,
+                        in_proj: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("shortconv.in_proj.weight"))?, hdmd)?,
+                        out_proj: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("shortconv.out_proj.weight"))?, hdmd)?,
                         conv_w: upload_f32(&ctx, &g, &p("shortconv.conv.weight"))?,
                         state,
                         l_cache: l_cache as u32,
@@ -519,11 +604,11 @@ impl VkExec {
                     ctx.zero_buffer(&conv_state).map_err(|e| EngineError::Backend(e.to_string()))?;
                     ctx.zero_buffer(&ssm_state).map_err(|e| EngineError::Backend(e.to_string()))?;
                     VkMixer::DeltaNet {
-                        wqkv: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_qkv.weight"))?, hdmd)?,
-                        wgate: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_gate.weight"))?, hdmd)?,
-                        walpha: upload_weight(&ctx, &g, req_tensor(&g, &p("ssm_alpha.weight"))?, hdmd)?,
-                        wbeta: upload_weight(&ctx, &g, req_tensor(&g, &p("ssm_beta.weight"))?, hdmd)?,
-                        wout: upload_weight(&ctx, &g, req_tensor(&g, &p("ssm_out.weight"))?, hdmd)?,
+                        wqkv: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_qkv.weight"))?, hdmd)?,
+                        wgate: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_gate.weight"))?, hdmd)?,
+                        walpha: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ssm_alpha.weight"))?, hdmd)?,
+                        wbeta: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ssm_beta.weight"))?, hdmd)?,
+                        wout: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ssm_out.weight"))?, hdmd)?,
                         conv_w: upload_f32(&ctx, &g, &p("ssm_conv1d.weight"))?,
                         dt_bias: upload_f32(&ctx, &g, &p("ssm_dt.bias"))?,
                         ssm_a: upload_f32(&ctx, &g, &p("ssm_a"))?,
@@ -538,18 +623,58 @@ impl VkExec {
                     }
                 }
             };
-            let (gate, up, down, moe) = if cfg.moe.is_some() {
+            let (gate, up, down, moe) = if g4_moe {
+                // Gemma 4 MoE: dense MLP weights as usual, experts (fused gate|up, down) possibly in host memory.
+                let gtt = i + moe_gtt_layers >= cfg.n_layer;
+                let (exp_gu, gu_slice, gu_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_up_exps.weight"))?, gtt)?;
+                let (exp_down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, gtt)?;
+                let rs = g.tensor_to_f32(req_tensor(&g, &p("ffn_gate_inp.scale"))?);
+                let inv = 1.0 / (cfg.n_embd as f32).sqrt();
+                let router_w: Vec<f32> = rs.iter().map(|v| v * inv).collect();
+                let host_buf = |data: &[f32]| -> Result<Buffer, EngineError> {
+                    let b = ctx
+                        .create_device_buffer((data.len() * 4) as u64)
+                        .map_err(|e| EngineError::Backend(e.to_string()))?;
+                    ctx.upload(&b, 0, bytemuck::cast_slice(data))
+                        .map_err(|e| EngineError::Backend(e.to_string()))?;
+                    Ok(b)
+                };
+                (
+                    upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
+                    upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
+                    upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
+                    Some(VkMoe {
+                        g4: Some(VkG4Moe {
+                            exp_gu,
+                            exp_down,
+                            gu_slice,
+                            d_slice,
+                            escale: upload_f32(&ctx, &g, &p("ffn_down_exps.scale"))?,
+                            router_w: host_buf(&router_w)?,
+                            pre2: upload_f32(&ctx, &g, &p("pre_ffw_norm_2.weight"))?,
+                            post1: upload_f32(&ctx, &g, &p("post_ffw_norm_1.weight"))?,
+                            post2: upload_f32(&ctx, &g, &p("post_ffw_norm_2.weight"))?,
+                        }),
+                        router: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?,
+                        g_slice: 0,
+                        u_slice: 0,
+                        d_slice: 0,
+                        in_gtt: gu_gtt || d_gtt,
+                    }),
+                )
+            } else if cfg.moe.is_some() {
                 // The last `moe_gtt_layers` layers keep their experts in host-visible memory.
                 let gtt = i + moe_gtt_layers >= cfg.n_layer;
                 let (gate, g_slice, g_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_exps.weight"))?, gtt)?;
                 let (up, u_slice, u_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_up_exps.weight"))?, gtt)?;
                 let (down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, gtt)?;
-                let router = upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
+                let router = upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
                 (
                     gate,
                     up,
                     down,
                     Some(VkMoe {
+                        g4: None,
                         router,
                         g_slice,
                         u_slice,
@@ -559,9 +684,9 @@ impl VkExec {
                 )
             } else {
                 (
-                    upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
-                    upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
-                    upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
+                    upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
+                    upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
+                    upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
                     None,
                 )
             };
@@ -585,8 +710,8 @@ impl VkExec {
                 moe,
                 ple: if cfg.per_layer_dim > 0 {
                     Some(VkPle {
-                        inp_gate: upload_weight(&ctx, &g, req_tensor(&g, &p("inp_gate.weight"))?, hdmd)?,
-                        proj: upload_weight(&ctx, &g, req_tensor(&g, &p("proj.weight"))?, hdmd)?,
+                        inp_gate: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("inp_gate.weight"))?, hdmd)?,
+                        proj: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("proj.weight"))?, hdmd)?,
                         post_norm: upload_f32(&ctx, &g, &p("post_norm.weight"))?,
                     })
                 } else {
@@ -635,6 +760,7 @@ impl VkExec {
         let hdmd_buf = if hdmd.is_some() { mk(pb * max_hdmd_k)? } else { mk(4)? };
         // (experts, experts used per token, n_embd) of the MoE scratch buffers; zero for dense models.
         let moe_dims = cfg.moe.map_or((0, 0, 0), |m| (m.n_expert, m.n_used, cfg.n_embd));
+        let scratch_ff = cfg.moe.map_or(cfg.n_ff, |m| m.scratch_ff(cfg.n_ff));
         // Gemma 4 per-layer embeddings: the model projection is split per layer (256 rows each) so every layer's
         // `[tok][256]` slice comes out of its own matmul.
         let (ple_tok, ple_proj, ple_proj_norm) = if cfg.per_layer_dim > 0 {
@@ -703,9 +829,9 @@ impl VkExec {
             beta_buf: mk(pb * max_v_heads)?,
             dn_out: mk(pb * max_v_dim)?,
             dn_norm: mk(pb * max_v_dim)?,
-            gate: mk(pb * cfg.n_ff)?,
-            up: mk(pb * cfg.n_ff)?,
-            act: mk(pb * cfg.n_ff)?,
+            gate: mk(pb * scratch_ff)?,
+            up: mk(pb * scratch_ff)?,
+            act: mk(pb * scratch_ff)?,
             ple_tok,
             ple_proj,
             ple_proj_norm,
@@ -1859,6 +1985,10 @@ impl VkExec {
     /// Routed-experts FFN of one layer: `o = sum_i w_i * down_i(swiglu(gate_i(xn), up_i(xn)))` for the `n_used`
     /// experts picked per token by the softmax router. Reads `self.xn`, writes `self.o` (`batch` rows).
     fn record_moe_ffn(&self, rec: &mut ocak_vk::Recorder<'_>, l: &VkLayer, moe: &VkMoe, batch: u32) {
+        if let Some(g4) = &moe.g4 {
+            self.record_gemma4_moe_ffn(rec, l, moe, g4, batch);
+            return;
+        }
         let c = &self.cfg;
         let m = c.moe.as_ref().expect("moe layer without moe config");
         let (ne, n_used, n_exp, n_ffe) = (c.n_embd as u32, m.n_used as u32, m.n_expert as u32, m.n_ff_exp as u32);
@@ -1890,7 +2020,7 @@ impl VkExec {
             );
         }
         rec.barrier();
-        rec.moe_topk_softmax_batch(&self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, batch);
+        rec.moe_topk_softmax_batch(&self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, None, batch);
         rec.barrier();
         // Grouped (expert-sorted) matmuls pay off for prefill-sized batches; small batches (decode, speculative
         // verify, a few slots) read just the selected experts per token. Host-resident experts must first be copied
@@ -2036,6 +2166,181 @@ impl VkExec {
         }
         rec.barrier();
         rec.add_scaled_id_tokens(&self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
+        rec.barrier();
+    }
+
+    /// Gemma 4 routed layer: `o = post1(dense_mlp(xn)) + post2(sum_i w_i * down_i(geglu(gate_up_i(pre2(x)))))`, with the
+    /// router fed by `rms_norm(x) * scale / sqrt(n_embd)` and the per-expert scales folded into the weights `w_i`.
+    /// Reads `self.x` (attention output) and `self.xn` (its `ffn_norm`), writes `self.o`.
+    fn record_gemma4_moe_ffn(&self, rec: &mut ocak_vk::Recorder<'_>, l: &VkLayer, moe: &VkMoe, g4: &VkG4Moe, batch: u32) {
+        let c = &self.cfg;
+        let m = c.moe.as_ref().expect("moe config");
+        let (ne, n_used, n_exp, n_ffe) = (c.n_embd as u32, m.n_used as u32, m.n_expert as u32, m.n_ff_exp as u32);
+        // Dense MLP branch.
+        if batch == 1 {
+            rec.qmv(l.gate.ty, &l.gate.buf, 0, &self.xn, 0, &self.gate, 0, l.gate.k, l.gate.m);
+            rec.qmv(l.up.ty, &l.up.buf, 0, &self.xn, 0, &self.up, 0, l.up.k, l.up.m);
+        } else {
+            rec.qmm(l.gate.ty, &l.gate.buf, 0, &self.xn, 0, &self.gate, 0, l.gate.k, l.gate.m, batch);
+            rec.qmm(l.up.ty, &l.up.buf, 0, &self.xn, 0, &self.up, 0, l.up.k, l.up.m, batch);
+        }
+        rec.barrier();
+        rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m);
+        rec.barrier();
+        if batch == 1 {
+            rec.qmv(l.down.ty, &l.down.buf, 0, &self.act, 0, &self.o, 0, l.down.k, l.down.m);
+        } else {
+            rec.qmm(l.down.ty, &l.down.buf, 0, &self.act, 0, &self.o, 0, l.down.k, l.down.m, batch);
+        }
+        rec.barrier();
+        rec.rms_norm_batch(&self.o, 0, &g4.post1, 0, &self.o, 0, ne, c.eps, batch);
+        // Router input and expert input (both from the attention output `x`).
+        rec.rms_norm_batch(&self.x, 0, &g4.router_w, 0, &self.attn, 0, ne, c.eps, batch);
+        rec.rms_norm_batch(&self.x, 0, &g4.pre2, 0, &self.xn, 0, ne, c.eps, batch);
+        rec.barrier();
+        if batch == 1 {
+            rec.qmv(
+                moe.router.ty,
+                &moe.router.buf,
+                0,
+                &self.attn,
+                0,
+                &self.router_logits,
+                0,
+                moe.router.k,
+                moe.router.m,
+            );
+        } else {
+            rec.qmm(
+                moe.router.ty,
+                &moe.router.buf,
+                0,
+                &self.attn,
+                0,
+                &self.router_logits,
+                0,
+                moe.router.k,
+                moe.router.m,
+                batch,
+            );
+        }
+        rec.barrier();
+        rec.moe_topk_softmax_batch(
+            &self.router_logits,
+            &self.top_ids,
+            &self.top_w,
+            n_exp,
+            n_used,
+            m.scale,
+            Some(&g4.escale),
+            batch,
+        );
+        rec.barrier();
+        let (vgu, vd) = (&g4.exp_gu, &g4.exp_down);
+        let grouped = batch >= if moe.in_gtt { 32 } else { 8 }
+            && ocak_vk::has_tiled_qmm(vgu.ty)
+            && ocak_vk::has_tiled_qmm(vd.ty)
+            && vgu.k.is_multiple_of(32)
+            && vd.k.is_multiple_of(32);
+        let staged = match &self.moe_stage {
+            Some(st) if grouped && moe.in_gtt => {
+                rec.copy_buf_bytes(&vgu.buf, &st[0], g4.gu_slice * n_exp as u64);
+                rec.copy_buf_bytes(&vd.buf, &st[1], g4.d_slice * n_exp as u64);
+                Some(st)
+            }
+            _ => None,
+        };
+        let (wgu, wd) = match staged {
+            Some(st) => (&st[0], &st[1]),
+            None => (&*vgu.buf, &*vd.buf),
+        };
+        if grouped {
+            rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
+            rec.barrier();
+            rec.qmm_grouped(
+                vgu.ty,
+                wgu,
+                0,
+                g4.gu_slice,
+                &self.xn,
+                0,
+                ne,
+                n_used,
+                batch,
+                &self.gate,
+                0,
+                vgu.k,
+                vgu.m,
+                n_exp,
+                Some(&self.moe_list),
+                batch,
+            );
+        } else {
+            for t in 0..batch {
+                rec.qmv_id_batch(
+                    vgu.ty,
+                    &vgu.buf,
+                    &self.top_ids,
+                    t * n_used,
+                    n_used,
+                    &self.xn,
+                    (t * ne) as u64,
+                    0,
+                    &self.gate,
+                    (t * n_used * 2 * n_ffe) as u64,
+                    vgu.k,
+                    vgu.m,
+                    g4.gu_slice,
+                );
+            }
+        }
+        rec.barrier();
+        rec.geglu_split(&self.gate, &self.act, batch * n_used, n_ffe);
+        rec.barrier();
+        if grouped {
+            rec.qmm_grouped(
+                vd.ty,
+                wd,
+                0,
+                g4.d_slice,
+                &self.act,
+                0,
+                n_ffe,
+                1,
+                batch * n_used,
+                &self.moe_tmp,
+                0,
+                vd.k,
+                vd.m,
+                n_exp,
+                Some(&self.moe_list),
+                batch,
+            );
+        } else {
+            for t in 0..batch {
+                rec.qmv_id_batch(
+                    vd.ty,
+                    &vd.buf,
+                    &self.top_ids,
+                    t * n_used,
+                    n_used,
+                    &self.act,
+                    (t * n_used * n_ffe) as u64,
+                    n_ffe,
+                    &self.moe_tmp,
+                    (t * n_used * ne) as u64,
+                    vd.k,
+                    vd.m,
+                    g4.d_slice,
+                );
+            }
+        }
+        rec.barrier();
+        rec.add_scaled_id_tokens(&self.attn, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
+        rec.barrier();
+        rec.rms_norm_batch(&self.attn, 0, &g4.post2, 0, &self.attn, 0, ne, c.eps, batch);
+        rec.barrier();
+        rec.add(&self.o, 0, &self.attn, 0, batch * ne);
         rec.barrier();
     }
 

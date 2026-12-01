@@ -39,6 +39,7 @@ impl<'a> Recorder<'a> {
             WType::Q8_0 => (&self.ctx.pipelines.qmv_q8_0, false),
             WType::Q4_0 => (&self.ctx.pipelines.qmv_q4_0, false),
             WType::Q5_0 => (&self.ctx.pipelines.qmv_q5_0, false),
+            WType::Q5_1 => (&self.ctx.pipelines.qmv_q5_1, false),
             WType::Q4K => (&self.ctx.pipelines.qmv_q4_k, false),
             WType::Q5K => (&self.ctx.pipelines.qmv_q5_k, false),
             WType::Q6K => (&self.ctx.pipelines.qmv_q6_k, false),

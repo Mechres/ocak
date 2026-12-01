@@ -26,6 +26,7 @@ pub(crate) fn qmmt_index(ty: WType) -> usize {
         WType::NVFP4 => 19,
         WType::PTQ1_0 => 20,
         WType::Q5_0 => 21,
+        WType::Q5_1 => 22,
     }
 }
 

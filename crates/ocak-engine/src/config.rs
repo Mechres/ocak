@@ -123,6 +123,17 @@ pub struct MoeConfig {
     pub n_ff_exp: usize,
     /// Multiplier on the (renormalized) routing weights; 1.0 for Qwen3-MoE.
     pub scale: f32,
+    /// Gemma 4: a dense gated-GELU MLP runs next to the experts (its own norms), gate and up come as one fused
+    /// `ffn_gate_up_exps` tensor, the router sees a scaled norm of the residual and the expert outputs carry a
+    /// per-expert scale. False for Qwen3-MoE, where `ffn_gate` / `ffn_up` / `ffn_down` of a layer are the experts.
+    pub gemma4: bool,
+}
+
+impl MoeConfig {
+    /// Activation width the FFN scratch buffers must hold per token.
+    pub fn scratch_ff(&self, n_ff: usize) -> usize {
+        n_ff.max(self.n_used * self.n_ff_exp * if self.gemma4 { 2 } else { 1 })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -424,7 +435,7 @@ impl ModelConfig {
             "ffn_norm.weight".to_string()
         };
 
-        let moe = if arch == "qwen3moe" {
+        let moe = if arch == "qwen3moe" || (arch == "gemma4" && g.arch_u64("expert_count").unwrap_or(0) > 0) {
             let n_expert = req("expert_count")? as usize;
             let n_used = req("expert_used_count")? as usize;
             let n_ff_exp = g
@@ -436,18 +447,25 @@ impl ModelConfig {
                     "qwen3moe with {n_expert} experts / {n_used} used / ffn {n_ff_exp}"
                 )));
             }
-            if g.tensor("blk.0.ffn_gate_exps.weight").is_none() || g.tensor("blk.0.ffn_gate_inp.weight").is_none() {
-                return Err(EngineError::Unsupported("qwen3moe without stacked expert tensors".into()));
+            let gemma4 = arch == "gemma4";
+            let gate_name = if gemma4 {
+                "ffn_gate_up_exps.weight"
+            } else {
+                "ffn_gate_exps.weight"
+            };
+            if g.tensor(&format!("blk.0.{gate_name}")).is_none() || g.tensor("blk.0.ffn_gate_inp.weight").is_none() {
+                return Err(EngineError::Unsupported(format!("{arch} without stacked expert tensors")));
             }
             // A dense layer among the routed ones (mlp_only_layers) is not handled.
-            if (0..n_layer).any(|i| g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_none()) {
-                return Err(EngineError::Unsupported("qwen3moe with dense layers".into()));
+            if (0..n_layer).any(|i| g.tensor(&format!("blk.{i}.{gate_name}")).is_none()) {
+                return Err(EngineError::Unsupported(format!("{arch} with dense layers")));
             }
             Some(MoeConfig {
                 n_expert,
                 n_used,
                 n_ff_exp,
                 scale: 1.0,
+                gemma4,
             })
         } else {
             None
@@ -458,8 +476,8 @@ impl ModelConfig {
             n_kv_layers: n_kv_layers.max(1),
             n_embd,
             n_ff: match &moe {
-                Some(m) => m.n_used * m.n_ff_exp,
-                None => match req("feed_forward_length") {
+                Some(m) if !m.gemma4 => m.n_used * m.n_ff_exp,
+                _ => match req("feed_forward_length") {
                     Ok(v) => v as usize,
                     // Per-layer widths (Gemma 4 E-models): the widest FFN sizes the scratch buffers.
                     Err(e) => (0..n_layer)

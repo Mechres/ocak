@@ -28,13 +28,14 @@ impl<'a> Recorder<'a> {
         n_exp: u32,
         n_used: u32,
         scale: f32,
+        expert_scale: Option<&Buffer>,
         batch: u32,
     ) {
         assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
-        let pc = [n_exp, n_used, scale.to_bits()];
+        let pc = [n_exp, n_used, scale.to_bits(), expert_scale.is_some() as u32];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_topk_softmax,
-            &[logits.buf, ids.buf, weights.buf],
+            &[logits.buf, ids.buf, weights.buf, expert_scale.unwrap_or(logits).buf],
             bytemuck::cast_slice(&pc),
             1,
             batch,

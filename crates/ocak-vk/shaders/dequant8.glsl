@@ -144,6 +144,18 @@ void dq8(uint rb, uint k0, out float v[8]) {
         uint q = ((uint(w[qo + i]) >> sh) & 0xFu) | (((qh >> (l + i)) & 1u) << 4);
         v[i] = d * (float(q) - 16.0);
     }
+#elif defined(Q5_1)
+    uint b = rb + (k0 >> 5) * 24u;
+    uint l = k0 & 31u;
+    float d = f16at(b);
+    float mn = f16at(b + 2u);
+    uint qh = uint(w[b + 4u]) | (uint(w[b + 5u]) << 8) | (uint(w[b + 6u]) << 16) | (uint(w[b + 7u]) << 24);
+    uint qo = b + 8u + (l & 15u);
+    uint sh = (l >> 4) * 4u;
+    for (uint i = 0u; i < 8u; i++) {
+        uint q = ((uint(w[qo + i]) >> sh) & 0xFu) | (((qh >> (l + i)) & 1u) << 4);
+        v[i] = d * float(q) + mn;
+    }
 #elif defined(F16)
     uint o = rb + k0 * 2u;
     for (uint i = 0u; i < 8u; i++) v[i] = f16at(o + 2u * i);

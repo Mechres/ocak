@@ -47,7 +47,7 @@ fn rand_weights(ty: WType, k: usize, m: usize, rng: &mut Lcg) -> Vec<u8> {
                 blk[0..2].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
             }
         }
-        WType::Q4K | WType::Q5K => {
+        WType::Q5_1 | WType::Q4K | WType::Q5K => {
             for blk in v.chunks_exact_mut(bb) {
                 blk[0..2].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
                 blk[2..4].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
@@ -111,6 +111,7 @@ fn vk_qmv_all_types_match_cpu() {
         WType::Q8_0,
         WType::Q4_0,
         WType::Q5_0,
+        WType::Q5_1,
         WType::Q2K,
         WType::Q3K,
         WType::Q4K,
@@ -688,7 +689,7 @@ fn vk_moe_topk_softmax_matches_cpu() {
     let b_wts = c.create_device_buffer((nused * batch * 4) as u64).unwrap();
     c.upload(&b_lg, 0, bytemuck::cast_slice(&logits)).unwrap();
     let mut rec = c.begin();
-    rec.moe_topk_softmax_batch(&b_lg, &b_ids, &b_wts, nexp as u32, nused as u32, 1.0, batch as u32);
+    rec.moe_topk_softmax_batch(&b_lg, &b_ids, &b_wts, nexp as u32, nused as u32, 1.0, None, batch as u32);
     rec.finish_and_wait().unwrap();
     let mut ids = vec![0u32; nused * batch];
     let mut wts = vec![0f32; nused * batch];
@@ -1254,6 +1255,7 @@ fn vk_qmv_multi_matches_classic() {
         WType::Q8_0,
         WType::Q4_0,
         WType::Q5_0,
+        WType::Q5_1,
         WType::F16,
         WType::F32,
         WType::BF16,
@@ -1405,6 +1407,7 @@ fn vk_qmm_tiled_matches_qmv() {
             WType::Q8_0,
             WType::Q4_0,
             WType::Q5_0,
+            WType::Q5_1,
             WType::F16,
             WType::F32,
             WType::IQ3S,
@@ -1631,6 +1634,7 @@ fn vk_qmm_matches_qmv() {
         WType::Q5K,
         WType::Q4_0,
         WType::Q5_0,
+        WType::Q5_1,
         WType::Q8_0,
         WType::F16,
         WType::F32,

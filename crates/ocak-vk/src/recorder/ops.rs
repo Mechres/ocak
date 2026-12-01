@@ -284,6 +284,20 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Gated GELU over a fused gate|up projection (`rows` rows of `2 * ff` values): `out = gelu(gate) * up`.
+    pub fn geglu_split(&mut self, gu: &Buffer, out: &Buffer, rows: u32, ff: u32) {
+        let pc = [rows, ff];
+        let n = rows * ff;
+        self.dispatch_raw(
+            &self.ctx.pipelines.geglu_split,
+            &[gu.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
     /// In-place logit soft-capping `x = tanh(x / cap) * cap` over `x[off..off + n]`.
     pub fn softcap(&mut self, x: &Buffer, off: u64, n: u32, cap: f32) {
         let pc = [off_u32(off), n, cap.to_bits()];

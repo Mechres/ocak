@@ -1,0 +1,17 @@
+#version 460
+// Gated GELU over a fused gate|up projection: row r of `gu` holds `ff` gate values then `ff` up values;
+// out[r * ff + i] = gelu(gu[r * 2ff + i]) * gu[r * 2ff + ff + i].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer G { float gu[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint rows; uint ff; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.rows * pc.ff) return;
+    uint r = i / pc.ff;
+    uint c = i % pc.ff;
+    float g = gu[r * 2u * pc.ff + c];
+    float u = gu[r * 2u * pc.ff + pc.ff + c];
+    float t = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+    o[i] = 0.5 * g * (1.0 + tanh(clamp(t, -20.0, 20.0))) * u;
+}

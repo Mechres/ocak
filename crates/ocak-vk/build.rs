@@ -17,6 +17,7 @@ fn main() {
         "geglu",
         "scale",
         "ple_combine",
+        "geglu_split",
         "softcap",
         "situ",
         "rope",
@@ -31,6 +32,7 @@ fn main() {
         "qmv_q8_0",
         "qmv_q4_0",
         "qmv_q5_0",
+        "qmv_q5_1",
         "qmv_q4_k",
         "qmv_q5_k",
         "qmv_q6_k",
@@ -223,6 +225,7 @@ fn main() {
         ("nvfp4", "NVFP4"),
         ("ptq1_0", "PTQ1_0"),
         ("q5_0", "Q5_0"),
+        ("q5_1", "Q5_1"),
     ];
     let src = "shaders/qmm_tiled.comp";
     println!("cargo:rerun-if-changed={src}");

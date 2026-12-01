@@ -6,10 +6,12 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
 layout(set = 0, binding = 1) writeonly buffer Ids { uint ids[]; };
 layout(set = 0, binding = 2) writeonly buffer Weights { float weights[]; };
+layout(set = 0, binding = 3) readonly buffer EScale { float escale[]; };   // per-expert output scale (Gemma 4)
 layout(push_constant) uniform PC {
     uint n_exp;
     uint n_used;
     float scale;
+    uint use_escale;
 } pc;
 shared float sl[256];
 shared float sel_p[256];
@@ -41,6 +43,7 @@ void main() {
     if (rank < pc.n_used) {
         float wsum = 0.0;
         for (uint k = 0u; k < pc.n_used; k++) wsum += sel_p[k];
-        weights[out_off + rank] = p * (pc.scale / (wsum + 1e-20));
+        float es = (pc.use_escale != 0u) ? escale[e] : 1.0;
+        weights[out_off + rank] = p * (pc.scale / (wsum + 1e-20)) * es;
     }
 }

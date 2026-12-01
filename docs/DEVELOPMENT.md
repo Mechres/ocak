@@ -143,7 +143,13 @@ Decided against, or not possible here, with the reason:
   global heads use `attention_wide.comp` (the plain attention kernel with 8 register slots per lane, one workgroup
   per head and token). The attention scale 1.0 is folded into the query-norm weights at load. Verified against
   llama.cpp (logit cosine > 0.9987, greedy text, tokenizer incl. the new `gemma4` BPE, sliding window past 512
-  tokens). Image/audio towers are not wired. 26B-A4B and 31B: see below.
+  tokens). Image/audio towers are not wired.
+  26B-A4B (MoE: a dense MLP next to 128 fused gate|up experts, scaled-norm router, per-expert output scales) uses
+  the Qwen3-MoE expert machinery (experts of the last N layers in host memory, grouped matmuls with VRAM staging):
+  ~33 tok/s decode on the 12 GB card, same greedy text as llama.cpp up to near-ties; it needs Q5_1 (added to the
+  CPU and Vulkan kernels) and is not available on the CPU executor. 31B (18 GB dense) runs with the layers that do
+  not fit in free VRAM kept in host-visible memory (`ocak: weights exceed free VRAM`, generic for every dense
+  model): ~2.6 tok/s here, output identical to llama.cpp.
 - **Gemma 3**: 1B and 4B are verified against llama.cpp (greedy text, logits, sliding window past 1024 tokens,
   tokenizer, chat template). 27B is rejected at load (its query scale is `1/sqrt(n_embd/n_head)`, not
   `1/sqrt(head_dim)`); the vision tower of the 4B+ models is not wired. On HIP prompt-lookup drafts are off for

@@ -2563,7 +2563,8 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
     if let Some(n) = std::env::var("OCAK_N_CPU_MOE").ok().and_then(|v| v.parse::<usize>().ok()) {
         return n;
     }
-    let fixed = if arch == "qwen3moe" {
+    let gemma4_moe = arch == "gemma4" && g.tensor("blk.0.ffn_gate_up_exps.weight").is_some();
+    let fixed = if arch == "qwen3moe" || gemma4_moe {
         0
     } else if arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) {
         8
@@ -2579,10 +2580,13 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
         ),
         "inkling2_loop" => (2560u64 << 20, g.arch_u64("block_count").unwrap_or(0) as usize),
         // Weights + KV + activations + the expert staging buffers (~0.4 GiB).
-        "qwen3moe" => (
+        "qwen3moe" | "gemma4" if gemma4_moe || arch == "qwen3moe" => (
             2048u64 << 20,
             (0..512)
-                .filter(|i| g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some())
+                .filter(|i| {
+                    g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some()
+                        || g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight")).is_some()
+                })
                 .count(),
         ),
         _ => return fixed,
@@ -2629,15 +2633,22 @@ fn kv_page_bytes(cfg: &ModelConfig, q8: bool) -> u64 {
 /// GGUF file size before budgeting KV cache space.
 fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
     let mut sum = 0u64;
-    if arch == "xing4_0" || arch == "qwen3moe" {
+    if arch == "xing4_0" || arch == "qwen3moe" || (arch == "gemma4" && g.tensor("blk.0.ffn_gate_up_exps.weight").is_some()) {
         let mut layers = Vec::new();
         for i in 0..512 {
-            if g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some() {
+            if g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some()
+                || g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight")).is_some()
+            {
                 layers.push(i);
             }
         }
         for i in layers.into_iter().rev().take(n_cpu) {
-            for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+            for name in [
+                "ffn_gate_exps.weight",
+                "ffn_up_exps.weight",
+                "ffn_down_exps.weight",
+                "ffn_gate_up_exps.weight",
+            ] {
                 if let Some(t) = g.tensor(&format!("blk.{i}.{name}")) {
                     sum += t.n_bytes;
                 }
@@ -2975,6 +2986,8 @@ mod tests {
             ("gemma-4-E2B-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
             ("gemma-4-E4B-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
             ("gemma-4-12b-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
+            ("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
+            ("gemma-4-31B-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
             (
                 "gemma-3-1b-it-Q4_K_M.gguf",
                 "<start_of_turn>user\nWhat is the capital of France? Answer in one word.<end_of_turn>\n<start_of_turn>model\n",
@@ -2987,8 +3000,10 @@ mod tests {
                 continue;
             }
             for backend in [BackendKind::Vulkan, BackendKind::Hip, BackendKind::CpuAvx2] {
-                // The 12B on the CPU runs at ~1 token/s.
-                if backend == BackendKind::CpuAvx2 && file.contains("12b") {
+                // The 12B on the CPU runs at ~1 token/s, and the 26B / 31B do not fit in memory next to a second copy
+                // (HIP loads them on Vulkan anyway): Vulkan only.
+                let big = ["12b", "26B", "31B"].iter().any(|n| file.contains(n));
+                if big && backend != BackendKind::Vulkan {
                     continue;
                 }
                 let Ok(mut eng) = NativeEngine::load(
