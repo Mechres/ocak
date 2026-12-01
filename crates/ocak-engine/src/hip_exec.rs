@@ -13,6 +13,8 @@ use std::sync::Arc;
 const PREFILL_BATCH: usize = 256;
 const MAX_VERIFY: usize = 4;
 const DECODE_ATTN_SPLITS: u32 = 8;
+/// Split-K parts for the 512-wide attention layers (Gemma 4): few KV heads, so more parts keep the GPU busy.
+const WIDE_ATTN_SPLITS: u32 = 32;
 
 struct HipWeight {
     buf: Arc<HipBuffer>,
@@ -847,8 +849,8 @@ impl HipExec {
             // Split-K only activates for small-m projections (gx * gy < 40); 8 MiB suffices and
             // qmm_with_split clamps n_splits to the buffer size.
             split_buf: mk_f32(2 * 1024 * 1024)?,
-            attn_part_out: mk_f32(cfg.n_head * DECODE_ATTN_SPLITS as usize * cfg.head_dim)?,
-            attn_part_ml: mk_f32(cfg.n_head * DECODE_ATTN_SPLITS as usize * 2)?,
+            attn_part_out: mk_f32(cfg.n_head * WIDE_ATTN_SPLITS as usize * cfg.head_dim)?,
+            attn_part_ml: mk_f32(cfg.n_head * WIDE_ATTN_SPLITS as usize * 2)?,
             step_meta: ctx.alloc_buffer(16).map_err(|e| EngineError::Backend(e.to_string()))?,
             meta_pinned: ctx.alloc_pinned(16).map_err(|e| EngineError::Backend(e.to_string()))?,
             slot_meta: ctx
@@ -1648,7 +1650,7 @@ impl HipExec {
                                 *n_head_kv,
                                 hd,
                                 *sliding_window,
-                                DECODE_ATTN_SPLITS,
+                                if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS },
                                 self.q8_kv,
                             )?;
                         }

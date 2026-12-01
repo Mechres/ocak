@@ -137,8 +137,11 @@ Decided against, or not possible here, with the reason:
   read over PCIe by the small-batch matvecs; prefill (batches of 32+) DMA-copies a layer's experts into a VRAM
   staging buffer and runs the expert-grouped tiled matmuls. Qwen3-30B-A3B Q4_K_M with 24 of 48 layers host-resident:
   ~34 tok/s decode, ~480 tok/s prefill. Dense layers among the routed ones (`mlp_only_layers`) are rejected at load.
-- **Gemma 4 (`gemma4`)**: E2B, E4B and 12B run on Vulkan (decode, prefill, server) and the CPU; `--backend hip`
-  loads them on Vulkan. Every step, including single-token decode, goes through the batched layer loop (batch of
+- **Gemma 4 (`gemma4`)**: E2B, E4B, 12B (and the models that fit in VRAM) run on Vulkan, on the HIP executor and on
+  the CPU (HIP: wide-head kernels in a second `HipDenseOps` module compiled with `-DHD_WIDE`, 32-way split-K for the
+  512-wide layers; E4B ~57 tok/s short / 44 tok/s at 8k tokens vs 78 / 71 on Vulkan, same text as llama.cpp).
+  `--backend hip` loads the 26B-A4B and 31B on Vulkan: HIP keeps every weight in VRAM, so those 17-18 GB files
+  cannot load on a 12 GB card anyway, and the routed-experts path exists only in the Vulkan and CPU executors. Every step, including single-token decode, goes through the batched layer loop (batch of
   one): prompt-lookup drafts work (3x on repetitive text) but multi-slot decode runs the slots one after another (split-K attention is on: 8k-token decode 24 -> 71 tok/s on E4B). The 512-wide
   global heads use `attention_wide.comp` (the plain attention kernel with 8 register slots per lane, one workgroup
   per head and token). The attention scale 1.0 is folded into the query-norm weights at load. Verified against

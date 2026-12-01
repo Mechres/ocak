@@ -948,7 +948,7 @@ void attention_merge_f16(
         mg = fmaxf(mg, m);
     }
     float ltot = 0.0f;
-    float sc[8];
+    float sc[32];
     for (u32 sp = 0; sp < n_splits; sp++) {
         float l = part_ml[(h * n_splits + sp) * 2u + 1u];
         float m = part_ml[(h * n_splits + sp) * 2u];
@@ -990,7 +990,7 @@ void attention_merge_q8_f16(
         mg = fmaxf(mg, part_ml[(h * n_splits + sp) * 2u]);
     }
     float ltot = 0.0f;
-    float sc[8];
+    float sc[32];
     for (u32 sp = 0; sp < n_splits; sp++) {
         float l = part_ml[(h * n_splits + sp) * 2u + 1u];
         float m = part_ml[(h * n_splits + sp) * 2u];
@@ -2438,9 +2438,9 @@ impl HipDenseOps {
         n_splits: u32,
         q8: bool,
     ) -> Result<(), HipError> {
-        if n_splits == 0 || n_splits > 8 {
+        if n_splits == 0 || n_splits > 32 {
             return Err(HipError::InvalidArg(format!(
-                "attention_decode_split_meta n_splits={n_splits} out of 1..=8"
+                "attention_decode_split_meta n_splits={n_splits} out of 1..=32"
             )));
         }
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
@@ -2718,9 +2718,9 @@ impl HipDenseOps {
         n_splits: u32,
         q8: bool,
     ) -> Result<(), HipError> {
-        if n_splits == 0 || n_splits > 8 {
+        if n_splits == 0 || n_splits > 32 {
             return Err(HipError::InvalidArg(format!(
-                "attention_decode_split_meta n_splits={n_splits} out of 1..=8"
+                "attention_decode_split_meta n_splits={n_splits} out of 1..=32"
             )));
         }
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
