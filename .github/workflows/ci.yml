@@ -51,7 +51,7 @@ jobs:
       - uses: humbletim/setup-vulkan-sdk@v1.2.1
         with:
           vulkan-query-version: 1.4.309.0
-          vulkan-components: Vulkan-Headers, Vulkan-Loader, SPIRV-Tools, Glslang, Shaderc
+          vulkan-components: Vulkan-Headers, SPIRV-Headers, SPIRV-Tools, Glslang
           vulkan-use-cache: true
       - uses: dtolnay/rust-toolchain@master
         with:
