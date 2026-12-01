@@ -411,7 +411,7 @@ impl HipExec {
             let mixer = match kind {
                 LayerKind::FullAttn {
                     n_head_kv,
-                    head_dim: _,
+                    head_dim: layer_hd,
                     n_head: _,
                     n_rot: _,
                     writes_kv: _,
@@ -450,7 +450,15 @@ impl HipExec {
                         bk,
                         bv,
                         q_norm: if qk_norm {
-                            Some(upload_f32(&mut slab, &g, &p("attn_q_norm.weight"))?)
+                            // A non-default attention scale is folded into the query norm (see `ModelConfig::attn_scale`).
+                            let mult = cfg.attn_scale.map_or(1.0, |sc| sc * (layer_hd as f32).sqrt());
+                            if mult == 1.0 {
+                                Some(upload_f32(&mut slab, &g, &p("attn_q_norm.weight"))?)
+                            } else {
+                                let mut w = g.tensor_to_f32(req_tensor(&g, &p("attn_q_norm.weight"))?);
+                                w.iter_mut().for_each(|v| *v *= mult);
+                                Some(slab.alloc_and_upload(bytemuck::cast_slice(&w))?)
+                            }
                         } else {
                             None
                         },

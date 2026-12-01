@@ -511,7 +511,14 @@ impl ModelConfig {
                 0
             },
             logit_softcap: g.arch_f64("final_logit_softcapping").map(|v| v as f32).unwrap_or(0.0),
-            attn_scale: (arch == "gemma4").then_some(1.0),
+            // Gemma 3 27B (62 layers) scales scores by 1/sqrt(n_embd / n_head) instead of 1/sqrt(head_dim).
+            attn_scale: if arch == "gemma4" {
+                Some(1.0)
+            } else if arch == "gemma3" && n_layer == 62 {
+                Some(1.0 / ((n_embd / n_head) as f32).sqrt())
+            } else {
+                None
+            },
             layer_out_scale: if arch == "gemma4" {
                 (0..n_layer)
                     .map(|i| {
@@ -544,10 +551,6 @@ impl ModelConfig {
             && g.arch_f64("rope.scaling.factor").is_some_and(|f| (f - 1.0).abs() > 1e-6)
         {
             return Err(EngineError::Unsupported("rope scaling".into()));
-        }
-        // Gemma 3 27B (62 layers) scales the query by 1/sqrt(n_embd / n_head) instead of 1/sqrt(head_dim).
-        if cfg.arch == "gemma3" && cfg.n_layer == 62 {
-            return Err(EngineError::Unsupported("gemma3 27B (query_pre_attn_scalar != head_dim)".into()));
         }
 
         // Check all trunk 2D weight tensor types are supported by our kernels

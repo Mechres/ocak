@@ -1086,6 +1086,10 @@ impl Executor for VkExec {
         let (hb, ho) = self.prepare_hadamard(&mut rec, &self.hidden_buf2, 0, w.k, n as u32, w.hadamard, None);
         rec.qmm(w.ty, &w.buf, 0, hb, ho, &self.logits_buf2, 0, w.k, w.m, n as u32);
         rec.barrier();
+        if c.logit_softcap > 0.0 {
+            rec.softcap(&self.logits_buf2, 0, n as u32 * w.m, c.logit_softcap);
+            rec.barrier();
+        }
         let mut l_all = vec![0f32; n * c.n_vocab];
         let mut h_all = vec![0f32; n * c.n_embd];
         rec.finish_and_read(&mut [
@@ -1137,6 +1141,10 @@ impl Executor for VkExec {
         let (hb, ho) = self.prepare_hadamard(&mut rec, &self.hidden_buf2, 0, w.k, n as u32, w.hadamard, None);
         rec.qmm(w.ty, &w.buf, 0, hb, ho, &self.logits_buf2, 0, w.k, w.m, n as u32);
         rec.barrier();
+        if c.logit_softcap > 0.0 {
+            rec.softcap(&self.logits_buf2, 0, n as u32 * w.m, c.logit_softcap);
+            rec.barrier();
+        }
         // Greedy: argmax of each row on the device; only n indices and the hidden states cross
         // PCIe instead of n x n_vocab logits.
         for t in 0..n as u32 {
@@ -1223,10 +1231,6 @@ impl Executor for VkExec {
     }
 
     fn max_verify_drafts(&self) -> usize {
-        // Gemma 4's batched pass (per-layer embeddings, wide heads) is not wired into the verify paths.
-        if self.cfg.arch == "gemma4" {
-            return 0;
-        }
         // ShortConv layers keep a single rollback snapshot, and only the Vulkan 2-token verify takes it.
         if self
             .cfg
