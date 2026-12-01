@@ -26,8 +26,8 @@ pub enum VkError {
     Load(String),
     #[error("vulkan error: {0:?}")]
     Vk(vk::Result),
-    #[error("no suitable Vulkan compute device found")]
-    NoDevice,
+    #[error("no suitable Vulkan compute device found{}", if .0.is_empty() { String::new() } else { format!(" ({})", .0) })]
+    NoDevice(String),
     #[error("no suitable memory type")]
     NoMemoryType,
     #[error("unsupported weight type: {0}")]

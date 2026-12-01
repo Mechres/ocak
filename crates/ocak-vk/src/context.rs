@@ -179,26 +179,46 @@ impl VkContext {
 
             let devs = instance.enumerate_physical_devices()?;
             let mut best: Option<(vk::PhysicalDevice, u32, String, u32, u64, i32)> = None;
+            let mut rejected: Vec<String> = Vec::new();
             for pd in devs {
                 let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
                 instance.get_physical_device_properties2(pd, &mut props2);
                 let props = props2.properties;
-                if props.api_version < vk::make_api_version(0, 1, 3, 0) || sg.subgroup_size < 32 {
+                let dev_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+                if props.api_version < vk::make_api_version(0, 1, 3, 0) {
+                    let v = props.api_version;
+                    rejected.push(format!(
+                        "{dev_name}: Vulkan {}.{}.{} < 1.3 (update the GPU driver)",
+                        vk::api_version_major(v),
+                        vk::api_version_minor(v),
+                        vk::api_version_patch(v)
+                    ));
+                    continue;
+                }
+                if sg.subgroup_size < 32 {
+                    rejected.push(format!("{dev_name}: subgroup size {} < 32", sg.subgroup_size));
                     continue;
                 }
                 let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
                 let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
                 instance.get_physical_device_features2(pd, &mut avail2);
                 if avail12.storage_buffer8_bit_access == 0 || avail12.shader_int8 == 0 || avail12.shader_float16 == 0 {
+                    rejected.push(format!(
+                        "{dev_name}: missing features storageBuffer8BitAccess={} shaderInt8={} shaderFloat16={}",
+                        avail12.storage_buffer8_bit_access, avail12.shader_int8, avail12.shader_float16
+                    ));
                     continue;
                 }
                 let qfs = instance.get_physical_device_queue_family_properties(pd);
                 let qf = match qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)) {
                     Some(i) => i as u32,
-                    None => continue,
+                    None => {
+                        rejected.push(format!("{dev_name}: no compute queue"));
+                        continue;
+                    }
                 };
-                let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+                let name = dev_name;
                 let mp = instance.get_physical_device_memory_properties(pd);
                 let vram: u64 = mp.memory_heaps[..mp.memory_heap_count as usize]
                     .iter()
@@ -217,7 +237,7 @@ impl VkContext {
                     best = Some((pd, qf, name, sg.subgroup_size, vram, score));
                 }
             }
-            let (phys, qf, device_name, subgroup_size, vram_bytes, _) = best.ok_or(VkError::NoDevice)?;
+            let (phys, qf, device_name, subgroup_size, vram_bytes, _) = best.ok_or_else(|| VkError::NoDevice(rejected.join("; ")))?;
             let mem_props = instance.get_physical_device_memory_properties(phys);
 
             let exts = instance.enumerate_device_extension_properties(phys)?;

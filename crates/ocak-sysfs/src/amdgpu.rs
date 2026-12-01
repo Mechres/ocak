@@ -115,6 +115,45 @@ pub fn parse_meminfo(text: &str) -> HostMemory {
     m
 }
 
+#[cfg(windows)]
+pub fn host_memory() -> HostMemory {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    // SAFETY: `st` is a correctly sized, initialised MEMORYSTATUSEX with `length` set.
+    if unsafe { GlobalMemoryStatusEx(&mut st) } == 0 {
+        return HostMemory::default();
+    }
+    HostMemory {
+        total_bytes: st.total_phys,
+        available_bytes: st.avail_phys,
+    }
+}
+
+#[cfg(not(windows))]
 pub fn host_memory() -> HostMemory {
     fs::read_to_string("/proc/meminfo").map(|t| parse_meminfo(&t)).unwrap_or_default()
 }

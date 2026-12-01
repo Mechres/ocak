@@ -26,7 +26,7 @@ pub fn hip_probe() -> HipProbe {
     HipProbe {
         available: false,
         library_path: None,
-        detail: "libamdhip64.so not installed; using native Vulkan 1.4 RADV".into(),
+        detail: "HIP runtime (libamdhip64) not installed; using native Vulkan".into(),
     }
 }
 
