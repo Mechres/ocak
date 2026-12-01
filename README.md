@@ -32,6 +32,7 @@ models larger than the card's VRAM.
 
 | Architecture | Example models | Notes |
 | :--- | :--- | :--- |
+| `gemma4` | Gemma 4 E2B, E4B, 12B | local/global layers with 256/512-wide heads, shared KV layers, per-layer embeddings, logit soft-cap; text only; Vulkan and CPU |
 | `gemma3` | Gemma 3 1B / 4B (12B untested, 27B rejected) | sliding-window + global layers, GeGLU, post-norms; text only |
 | `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan and CPU |
 | `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm |

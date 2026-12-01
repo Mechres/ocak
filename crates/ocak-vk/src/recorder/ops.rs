@@ -284,6 +284,54 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// In-place logit soft-capping `x = tanh(x / cap) * cap` over `x[off..off + n]`.
+    pub fn softcap(&mut self, x: &Buffer, off: u64, n: u32, cap: f32) {
+        let pc = [off_u32(off), n, cap.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.softcap,
+            &[x.buf],
+            bytemuck::cast_slice(&pc),
+            n.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// Gemma 4 per-layer inputs, see `ple_combine.comp`: `proj` / `out` are `[layer][tok_stride][d]`, `raw` is
+    /// `[tok][n_layer * d]`; one workgroup per (layer, token).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_combine(
+        &mut self,
+        proj: &Buffer,
+        raw: &Buffer,
+        w: &Buffer,
+        out: &Buffer,
+        d: u32,
+        n_layer: u32,
+        tok_stride: u32,
+        batch: u32,
+        eps: f32,
+        proj_scale: f32,
+    ) {
+        let pc = [
+            d,
+            n_layer,
+            tok_stride,
+            n_layer * d,
+            eps.to_bits(),
+            (d as f32).sqrt().to_bits(),
+            proj_scale.to_bits(),
+        ];
+        self.dispatch_raw(
+            &self.ctx.pipelines.ple_combine,
+            &[proj.buf, raw.buf, w.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n_layer,
+            batch,
+            1,
+        );
+    }
+
     /// In-place `x[off..off + n] *= s`.
     pub fn scale(&mut self, x: &Buffer, off: u64, n: u32, s: f32) {
         let pc = [off_u32(off), n, s.to_bits()];

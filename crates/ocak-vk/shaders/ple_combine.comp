@@ -1,0 +1,41 @@
+#version 460
+// Gemma 4 per-layer inputs: ple[layer][tok][d] = (rms_norm(proj * proj_scale) * w + raw[tok][layer * d + :] * sqrt(d)) / sqrt(2).
+// proj: model projection of the scaled embedding, [layer][tok_stride][d]; raw: per-layer token embeddings, [tok][n_layer * d].
+// One workgroup per (layer, token), 64 threads.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer P { float proj[]; };
+layout(set = 0, binding = 1) readonly buffer R { float raw[]; };
+layout(set = 0, binding = 2) readonly buffer W { float w[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint d;          // per-layer width (256)
+    uint n_layer;
+    uint tok_stride; // rows reserved per layer in proj / o
+    uint raw_stride; // floats per token in raw
+    float eps;
+    float embd_scale; // sqrt(d)
+    float proj_scale; // 1 / sqrt(n_embd)
+} pc;
+shared float ssum[64];
+void main() {
+    uint layer = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = (layer * pc.tok_stride + tok) * pc.d;
+    float acc = 0.0;
+    for (uint i = tid; i < pc.d; i += 64u) {
+        float v = proj[base + i] * pc.proj_scale;
+        acc += v * v;
+    }
+    ssum[tid] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) ssum[tid] += ssum[tid + s];
+        barrier();
+    }
+    float sc = inversesqrt(ssum[0] / float(pc.d) + pc.eps);
+    for (uint i = tid; i < pc.d; i += 64u) {
+        float e = raw[tok * pc.raw_stride + layer * pc.d + i] * pc.embd_scale;
+        o[base + i] = (proj[base + i] * pc.proj_scale * sc * w[i] + e) * 0.7071067811865476;
+    }
+}

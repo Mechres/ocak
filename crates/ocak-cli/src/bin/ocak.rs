@@ -66,6 +66,13 @@ enum Cmd {
         #[arg(long, default_value_t = 0.999)]
         min_cos: f64,
     },
+    /// Print the token ids of a text with a GGUF model's tokenizer (BOS added, special tokens parsed)
+    Tokenize {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        text: String,
+    },
     /// Verify native Qwen3.5/RVN NextN MTP draft head predictions against main trunk
     MtpTest {
         #[arg(long)]
@@ -196,6 +203,7 @@ async fn main() -> Result<()> {
                         | "qwen3"
                         | "qwen3moe"
                         | "gemma3"
+                        | "gemma4"
                         | "qwen3vl"
                         | "lfm2"
                         | "lfm3"
@@ -296,6 +304,11 @@ async fn main() -> Result<()> {
             if let Some(report) = ocak_vk::take_gpu_profile_report() {
                 eprintln!("{report}");
             }
+        }
+        Cmd::Tokenize { model, text } => {
+            let g = ocak_gguf::GgufFile::open(&model)?;
+            let tok = ocak_tok::Tokenizer::from_gguf(&g)?;
+            println!("{:?}", tok.encode(&text, true, true));
         }
         Cmd::ParityTest {
             model,
@@ -558,7 +571,17 @@ async fn main() -> Result<()> {
                     !e.is_mmproj
                         && matches!(
                             e.arch.as_str(),
-                            "llama" | "qwen2" | "qwen3" | "qwen3moe" | "gemma3" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+                            "llama"
+                                | "qwen2"
+                                | "qwen3"
+                                | "qwen3moe"
+                                | "gemma3"
+                                | "gemma4"
+                                | "lfm2"
+                                | "lfm3"
+                                | "qwen35"
+                                | "xing4_0"
+                                | "inkling2_loop"
                         )
                         && filter.as_deref().is_none_or(|f| e.id.to_lowercase().contains(&f.to_lowercase()))
                 })

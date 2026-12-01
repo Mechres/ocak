@@ -89,6 +89,12 @@ impl PrismHadamardConfig {
 pub enum LayerKind {
     FullAttn {
         n_head_kv: usize,
+        /// Per-layer attention geometry (Gemma 4 mixes 256- and 512-wide heads); equal to the model-wide values elsewhere.
+        head_dim: usize,
+        n_head: usize,
+        n_rot: usize,
+        /// False for layers that read the KV cache of an earlier layer (`kv_layer_idx` then names the source).
+        writes_kv: bool,
         gated_q: bool,
         qk_norm: bool,
         /// Index among attention layers (for compact KV buffer allocation).
@@ -150,6 +156,15 @@ pub struct ModelConfig {
     pub rope_sections: Option<[usize; 4]>,
     /// Routed-experts FFN in every layer (`n_ff` is then `n_used * n_ff_exp`, the per-token activation width).
     pub moe: Option<MoeConfig>,
+    /// Width of the per-layer input embeddings (Gemma 4 E-models), 0 when absent.
+    pub per_layer_dim: usize,
+    /// `tanh(x / c) * c` on the logits (Gemma); 0 = off.
+    pub logit_softcap: f32,
+    /// Attention score scale when it is not `1/sqrt(head_dim)` (Gemma 4: 1.0). Executors fold the ratio into the
+    /// query-norm weights at load, so the attention kernels keep their fixed `1/sqrt(head_dim)`.
+    pub attn_scale: Option<f32>,
+    /// Per-layer output multiplier (`layer_output_scale`, Gemma 4); empty when absent.
+    pub layer_out_scale: Vec<f32>,
     /// Gated GELU (tanh) instead of SwiGLU in the FFN (Gemma).
     pub act_gelu: bool,
     /// Input embeddings are multiplied by this (Gemma: sqrt(n_embd)); 1.0 elsewhere. Not applied to the tied head.
@@ -175,10 +190,21 @@ impl ModelConfig {
             .to_string();
         if !matches!(
             arch.as_str(),
-            "llama" | "qwen2" | "qwen3" | "qwen3moe" | "gemma3" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+            "llama"
+                | "qwen2"
+                | "qwen3"
+                | "qwen3moe"
+                | "gemma3"
+                | "gemma4"
+                | "qwen3vl"
+                | "lfm2"
+                | "lfm3"
+                | "qwen35"
+                | "xing4_0"
+                | "inkling2_loop"
         ) {
             return Err(EngineError::Unsupported(format!(
-                "architecture '{arch}' (native engine supports llama, qwen2, qwen3, qwen3moe, gemma3, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
+                "architecture '{arch}' (native engine supports llama, qwen2, qwen3, qwen3moe, gemma3, gemma4, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
             )));
         }
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
@@ -212,7 +238,8 @@ impl ModelConfig {
         let swa_win = g.arch_u64("attention.sliding_window").unwrap_or(0) as usize;
         let swa_pat = g.ints(&format!("{arch}.attention.sliding_window_pattern"));
         let has_rope_factors = g.tensor("rope_freqs.weight").is_some();
-        let has_post_norms = (arch == "lfm3" || arch == "gemma3") && g.tensor("blk.0.post_attention_norm.weight").is_some();
+        let has_post_norms =
+            (arch == "lfm3" || arch == "gemma3" || arch == "gemma4") && g.tensor("blk.0.post_attention_norm.weight").is_some();
         let rope_linear_factor = if arch == "gemma3" && g.arch_str("rope.scaling.type") == Some("linear") {
             g.arch_f64("rope.scaling.factor")
                 .map(|f| f as f32)
@@ -233,6 +260,10 @@ impl ModelConfig {
                     let is_swa = swa_pat.and_then(|a| a.get(i)).map(|&v| v != 0).unwrap_or(false);
                     layer_kinds.push(LayerKind::FullAttn {
                         n_head_kv: hkv,
+                        head_dim,
+                        n_head,
+                        n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+                        writes_kv: true,
                         gated_q: false,
                         qk_norm: g.tensor(&format!("blk.{i}.attn_q_norm.weight")).is_some(),
                         kv_layer_idx: n_kv_layers,
@@ -256,6 +287,10 @@ impl ModelConfig {
                     n_head_kv_max = n_head_kv_max.max(kv_scalar);
                     layer_kinds.push(LayerKind::FullAttn {
                         n_head_kv: kv_scalar,
+                        head_dim,
+                        n_head,
+                        n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+                        writes_kv: true,
                         gated_q: true,
                         qk_norm: true,
                         kv_layer_idx: n_kv_layers,
@@ -275,6 +310,57 @@ impl ModelConfig {
                     });
                 }
             }
+        } else if arch == "gemma4" {
+            // Local (sliding-window) and global layers differ in head width, rope and KV heads; the last
+            // `shared_kv_layers` layers read the KV cache of the last earlier layer of the same kind.
+            let pat = g
+                .ints("gemma4.attention.sliding_window_pattern")
+                .ok_or_else(|| EngineError::Unsupported("gemma4 without sliding_window_pattern".into()))?;
+            let hd_swa = req("attention.key_length_swa")? as usize;
+            let n_rot_full = g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
+            let n_rot_swa = g.arch_u64("rope.dimension_count_swa").map(|v| v as usize).unwrap_or(hd_swa);
+            let base_swa = g.arch_f64("rope.freq_base_swa").unwrap_or(10000.0) as f32;
+            let n_shared = g.arch_u64("attention.shared_kv_layers").unwrap_or(0) as usize;
+            let kv_from_start = n_layer.saturating_sub(n_shared);
+            if pat.len() < n_layer || swa_win == 0 || kv_from_start < 2 {
+                return Err(EngineError::Unsupported("gemma4 attention layout".into()));
+            }
+            let mut kv_idx_of = vec![0usize; n_layer];
+            for i in 0..n_layer {
+                let is_swa = pat[i] != 0;
+                let hd = if is_swa { hd_swa } else { head_dim };
+                let writes_kv = i < kv_from_start;
+                let src = if writes_kv { i } else { kv_from_start - if is_swa { 2 } else { 1 } };
+                if writes_kv {
+                    kv_idx_of[i] = n_kv_layers;
+                    n_kv_layers += 1;
+                } else {
+                    kv_idx_of[i] = kv_idx_of[src];
+                }
+                // Head counts follow from the projection shapes (the metadata only gives model-wide values).
+                let rows = |name: &str| g.tensor(&format!("blk.{src}.{name}.weight")).map(|t| t.ne[1] as usize);
+                let wq_rows = g
+                    .tensor(&format!("blk.{i}.attn_q.weight"))
+                    .map(|t| t.ne[1] as usize)
+                    .ok_or_else(|| EngineError::Unsupported(format!("missing blk.{i}.attn_q.weight")))?;
+                let n_head_l = wq_rows / hd;
+                let n_kv_l = rows("attn_k").map(|r| r / hd).unwrap_or(kv_scalar);
+                n_head_kv_max = n_head_kv_max.max(n_kv_l);
+                layer_kinds.push(LayerKind::FullAttn {
+                    n_head_kv: n_kv_l,
+                    head_dim: hd,
+                    n_head: n_head_l,
+                    n_rot: if is_swa { n_rot_swa } else { n_rot_full },
+                    writes_kv,
+                    gated_q: false,
+                    qk_norm: true,
+                    kv_layer_idx: kv_idx_of[i],
+                    sliding_window: if is_swa { swa_win } else { 0 },
+                    rope_base: if is_swa { base_swa } else { rope_base_main },
+                    use_rope_factors: !is_swa && has_rope_factors,
+                    head_gate: false,
+                });
+            }
         } else if arch == "gemma3" {
             // 5 local (sliding-window, base 10k) layers then 1 global layer (base 1M, linear scaling).
             let period = g.arch_u64("attention.sliding_window_pattern").unwrap_or(6) as usize;
@@ -287,6 +373,10 @@ impl ModelConfig {
                 let is_swa = i % period < period - 1;
                 layer_kinds.push(LayerKind::FullAttn {
                     n_head_kv: kv_scalar,
+                    head_dim,
+                    n_head,
+                    n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+                    writes_kv: true,
                     gated_q: false,
                     qk_norm: true,
                     kv_layer_idx: i,
@@ -305,6 +395,10 @@ impl ModelConfig {
             for i in 0..n_layer {
                 layer_kinds.push(LayerKind::FullAttn {
                     n_head_kv: kv_scalar,
+                    head_dim,
+                    n_head,
+                    n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+                    writes_kv: true,
                     gated_q: false,
                     qk_norm: g.tensor(&format!("blk.{i}.attn_q_norm.weight")).is_some(),
                     kv_layer_idx: i,
@@ -365,7 +459,15 @@ impl ModelConfig {
             n_embd,
             n_ff: match &moe {
                 Some(m) => m.n_used * m.n_ff_exp,
-                None => req("feed_forward_length")? as usize,
+                None => match req("feed_forward_length") {
+                    Ok(v) => v as usize,
+                    // Per-layer widths (Gemma 4 E-models): the widest FFN sizes the scratch buffers.
+                    Err(e) => (0..n_layer)
+                        .filter_map(|i| g.tensor(&format!("blk.{i}.ffn_gate.weight")))
+                        .map(|t| t.ne[1] as usize)
+                        .max()
+                        .ok_or(e)?,
+                },
             },
             n_head,
             n_head_kv: n_head_kv_max.max(1),
@@ -385,8 +487,30 @@ impl ModelConfig {
             has_post_norms,
             hadamard,
             moe,
-            act_gelu: arch == "gemma3",
-            embd_scale: if arch == "gemma3" { (n_embd as f32).sqrt() } else { 1.0 },
+            per_layer_dim: if arch == "gemma4" {
+                g.arch_u64("embedding_length_per_layer_input").unwrap_or(0) as usize
+            } else {
+                0
+            },
+            logit_softcap: g.arch_f64("final_logit_softcapping").map(|v| v as f32).unwrap_or(0.0),
+            attn_scale: (arch == "gemma4").then_some(1.0),
+            layer_out_scale: if arch == "gemma4" {
+                (0..n_layer)
+                    .map(|i| {
+                        g.tensor(&format!("blk.{i}.layer_output_scale.weight"))
+                            .map(|t| g.tensor_to_f32(t)[0])
+                            .unwrap_or(1.0)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            act_gelu: arch == "gemma3" || arch == "gemma4",
+            embd_scale: if arch == "gemma3" || arch == "gemma4" {
+                (n_embd as f32).sqrt()
+            } else {
+                1.0
+            },
             rope_linear_factor,
             n_deepstack: g.arch_u64("n_deepstack_layers").unwrap_or(0) as usize,
             rope_sections: g

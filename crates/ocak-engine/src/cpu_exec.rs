@@ -18,6 +18,10 @@ enum CpuMixer {
         k_norm: Option<Vec<f32>>,
         gated_q: bool,
         n_head_kv: usize,
+        head_dim: usize,
+        n_head: usize,
+        n_rot: usize,
+        writes_kv: bool,
         kv_layer_idx: usize,
         sliding_window: usize,
         rope_base: f32,
@@ -62,6 +66,15 @@ struct Layer {
     down: TensorInfo,
     /// Router `[n_expert, n_embd]` of a routed-experts layer.
     router: Option<TensorInfo>,
+    /// Gemma 4 per-layer input embedding branch.
+    ple: Option<Ple>,
+}
+
+/// Gemma 4 per-layer embedding branch: `x += post_norm(proj(gelu(inp_gate(x)) * input))`.
+struct Ple {
+    inp_gate: TensorInfo,
+    proj: TensorInfo,
+    post_norm: Vec<f32>,
 }
 
 pub struct CpuExec {
@@ -72,6 +85,10 @@ pub struct CpuExec {
     out_norm: Vec<f32>,
     rope_factors: Option<Vec<f32>>,
     output: TensorInfo,
+    /// Gemma 4: per-layer token embedding table, the projection of the scaled embedding and its norm.
+    ple_tok: Option<TensorInfo>,
+    ple_model_proj: Option<TensorInfo>,
+    ple_proj_norm: Vec<f32>,
     kv: Vec<f32>,
     layer_stride: usize,
     logits: Vec<f32>,
@@ -102,6 +119,10 @@ impl CpuExec {
             let mixer = match kind {
                 LayerKind::FullAttn {
                     n_head_kv,
+                    head_dim,
+                    n_head,
+                    n_rot,
+                    writes_kv,
                     gated_q,
                     qk_norm,
                     kv_layer_idx,
@@ -114,15 +135,28 @@ impl CpuExec {
                     CpuMixer::FullAttn {
                         wq: t(&g, &p("attn_q.weight"))?,
                         wk: t(&g, &p("attn_k.weight"))?,
-                        wv: t(&g, &p("attn_v.weight"))?,
+                        // Gemma 4 layers without a V projection reuse K as V.
+                        wv: t(&g, &p("attn_v.weight")).or_else(|_| t(&g, &p("attn_k.weight")))?,
                         wo: t(&g, &p("attn_output.weight"))?,
                         bq: bias("attn_q.bias")?,
                         bk: bias("attn_k.bias")?,
                         bv: bias("attn_v.bias")?,
-                        q_norm: if qk_norm { Some(f32t(&g, &p("attn_q_norm.weight"))?) } else { None },
+                        q_norm: if qk_norm {
+                            // A non-default attention scale is folded into the query norm (see `ModelConfig::attn_scale`).
+                            let mult = cfg.attn_scale.map_or(1.0, |sc| sc * (head_dim as f32).sqrt());
+                            let mut w = f32t(&g, &p("attn_q_norm.weight"))?;
+                            w.iter_mut().for_each(|v| *v *= mult);
+                            Some(w)
+                        } else {
+                            None
+                        },
                         k_norm: if qk_norm { Some(f32t(&g, &p("attn_k_norm.weight"))?) } else { None },
                         gated_q,
                         n_head_kv,
+                        head_dim,
+                        n_head,
+                        n_rot,
+                        writes_kv,
                         kv_layer_idx,
                         sliding_window,
                         rope_base,
@@ -199,12 +233,33 @@ impl CpuExec {
                 } else {
                     None
                 },
+                ple: if cfg.per_layer_dim > 0 {
+                    Some(Ple {
+                        inp_gate: t(&g, &p("inp_gate.weight"))?,
+                        proj: t(&g, &p("proj.weight"))?,
+                        post_norm: f32t(&g, &p("post_norm.weight"))?,
+                    })
+                } else {
+                    None
+                },
             });
         }
         let embd = t(&g, "token_embd.weight")?;
         let output = if cfg.tied_output { embd.clone() } else { t(&g, "output.weight")? };
         let layer_stride = n_pages * 2 * ops::PAGE * cfg.kv_dim();
+        let (ple_tok, ple_model_proj, ple_proj_norm) = if cfg.per_layer_dim > 0 {
+            (
+                Some(t(&g, "per_layer_token_embd.weight")?),
+                Some(t(&g, "per_layer_model_proj.weight")?),
+                f32t(&g, "per_layer_proj_norm.weight")?,
+            )
+        } else {
+            (None, None, Vec::new())
+        };
         Ok(Self {
+            ple_tok,
+            ple_model_proj,
+            ple_proj_norm,
             out_norm: f32t(&g, &cfg.output_norm_name)?,
             rope_factors: g
                 .tensor("rope_freqs.weight")
@@ -344,6 +399,7 @@ impl Executor for CpuExec {
             None => [rope_pos; 4],
         };
         let mut x = vec![0f32; c.n_embd];
+        let from_embd = self.pending_embd.is_some();
         if let Some(e) = self.pending_embd.take() {
             let n = e.len().min(c.n_embd);
             x[..n].copy_from_slice(&e[..n]);
@@ -359,6 +415,36 @@ impl Executor for CpuExec {
                 x.iter_mut().for_each(|v| *v *= c.embd_scale);
             }
         }
+        // Gemma 4 per-layer inputs: (token embedding * sqrt(d) + norm(model_proj(x) / sqrt(n_embd))) / sqrt(2).
+        let ple_in: Vec<f32> = match (&self.ple_tok, &self.ple_model_proj) {
+            (Some(tok), Some(mp)) if c.per_layer_dim > 0 => {
+                let (d, nl) = (c.per_layer_dim, c.n_layer);
+                let mut proj = vec![0f32; d * nl];
+                gemv(mp.ty, self.g.tensor_data(mp), &x, &mut proj, mp.n_cols(), mp.n_rows());
+                let ps = 1.0 / (c.n_embd as f32).sqrt();
+                proj.iter_mut().for_each(|v| *v *= ps);
+                for l in 0..nl {
+                    let seg = proj[l * d..(l + 1) * d].to_vec();
+                    ops::rms_norm(&seg, &self.ple_proj_norm, &mut proj[l * d..(l + 1) * d], c.eps);
+                }
+                if from_embd {
+                    // Image/audio embeddings carry no token id: only the projected part contributes.
+                    proj.iter_mut().for_each(|v| *v *= std::f32::consts::FRAC_1_SQRT_2);
+                } else {
+                    let rb = tok.row_bytes();
+                    let r = token as usize;
+                    let mut e = vec![0f32; d * nl];
+                    dequantize_row(tok.ty, &self.g.tensor_data(tok)[r * rb..(r + 1) * rb], &mut e, d * nl);
+                    let es = (d as f32).sqrt();
+                    for (pv, ev) in proj.iter_mut().zip(&e) {
+                        *pv = (*pv + ev * es) * std::f32::consts::FRAC_1_SQRT_2;
+                    }
+                }
+                proj
+            }
+            _ => Vec::new(),
+        };
+        let trace = std::env::var_os("OCAK_CPU_TRACE_LAYERS").is_some();
         let mut xn = vec![0f32; c.n_embd];
         let mut o = vec![0f32; c.n_embd];
         let mut gate_ff = vec![0f32; c.n_ff];
@@ -380,13 +466,17 @@ impl Executor for CpuExec {
                     k_norm,
                     gated_q,
                     n_head_kv,
+                    head_dim,
+                    n_head,
+                    n_rot,
+                    writes_kv,
                     kv_layer_idx,
                     sliding_window,
                     rope_base,
                     use_rope_factors,
                     head_gate_w,
                 } => {
-                    let (hd, n_h, n_kv) = (c.head_dim, c.n_head, *n_head_kv);
+                    let (hd, n_h, n_kv) = (*head_dim, *n_head, *n_head_kv);
                     let kv_dim = n_kv * hd;
                     let mut q = vec![0f32; n_h * hd];
                     let mut q_gate = if *gated_q { vec![0f32; n_h * hd] } else { Vec::new() };
@@ -402,8 +492,10 @@ impl Executor for CpuExec {
                     }
                     let mut k = vec![0f32; kv_dim];
                     let mut v = vec![0f32; kv_dim];
-                    gemv(wk.ty, self.g.tensor_data(wk), &xn, &mut k, wk.n_cols(), wk.n_rows());
-                    gemv(wv.ty, self.g.tensor_data(wv), &xn, &mut v, wv.n_cols(), wv.n_rows());
+                    if *writes_kv {
+                        gemv(wk.ty, self.g.tensor_data(wk), &xn, &mut k, wk.n_cols(), wk.n_rows());
+                        gemv(wv.ty, self.g.tensor_data(wv), &xn, &mut v, wv.n_cols(), wv.n_rows());
+                    }
                     if let Some(b) = bq {
                         ops::add(&mut q, b);
                     }
@@ -416,19 +508,31 @@ impl Executor for CpuExec {
                     if let Some(qn) = q_norm {
                         ops::rms_norm_heads(&mut q, qn, n_h, hd, c.eps);
                     }
-                    if let Some(kn) = k_norm {
-                        ops::rms_norm_heads(&mut k, kn, n_kv, hd, c.eps);
+                    if *writes_kv {
+                        if let Some(kn) = k_norm {
+                            ops::rms_norm_heads(&mut k, kn, n_kv, hd, c.eps);
+                        }
+                        if c.arch == "gemma4" {
+                            // Gemma 4 normalizes V per head without a weight.
+                            ops::rms_norm_heads(&mut v, &vec![1.0; hd], n_kv, hd, c.eps);
+                        }
                     }
                     let rf = if *use_rope_factors { self.rope_factors.as_deref() } else { None };
                     if let Some(sec) = c.rope_sections {
-                        ops::rope_imrope(&mut q, n_h, hd, c.n_rot, rope4, sec, *rope_base);
-                        ops::rope_imrope(&mut k, n_kv, hd, c.n_rot, rope4, sec, *rope_base);
+                        ops::rope_imrope(&mut q, n_h, hd, *n_rot, rope4, sec, *rope_base);
+                        if *writes_kv {
+                            ops::rope_imrope(&mut k, n_kv, hd, *n_rot, rope4, sec, *rope_base);
+                        }
                     } else {
-                        ops::rope_ext(&mut q, rf, n_h, hd, c.n_rot, rope_pos as usize, *rope_base, c.rope_mode);
-                        ops::rope_ext(&mut k, rf, n_kv, hd, c.n_rot, rope_pos as usize, *rope_base, c.rope_mode);
+                        ops::rope_ext(&mut q, rf, n_h, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
+                        if *writes_kv {
+                            ops::rope_ext(&mut k, rf, n_kv, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
+                        }
                     }
                     let off = *kv_layer_idx * self.layer_stride;
-                    ops::kv_write(&k, &v, &mut self.kv, off, page_table, pos, kv_dim);
+                    if *writes_kv {
+                        ops::kv_write(&k, &v, &mut self.kv, off, page_table, pos, kv_dim);
+                    }
                     let mut attn = vec![0f32; n_h * hd];
                     ops::attention_swa(&q, &self.kv, off, page_table, &mut attn, n_h, n_kv, hd, pos, *sliding_window);
                     if *gated_q {
@@ -549,6 +653,30 @@ impl Executor for CpuExec {
             if let Some(ds) = image.as_ref().and_then(|(_, d)| d.get(li)) {
                 ops::add(&mut x, ds);
             }
+            if let (Some(ple), false) = (&self.layers[li].ple, ple_in.is_empty()) {
+                let d = c.per_layer_dim;
+                let mut gt = vec![0f32; d];
+                self.mv(&ple.inp_gate, &x, &mut gt);
+                let inp = &ple_in[li * d..(li + 1) * d];
+                // gelu(gate) * input (the gated-GELU op with the per-layer input as the "up" side)
+                let mut act = vec![0f32; d];
+                ops::geglu(&gt, inp, &mut act);
+                let mut pr = vec![0f32; c.n_embd];
+                self.mv(&ple.proj, &act, &mut pr);
+                let mut pn = vec![0f32; c.n_embd];
+                ops::rms_norm(&pr, &ple.post_norm, &mut pn, c.eps);
+                ops::add(&mut x, &pn);
+            }
+            if let Some(&sc) = c.layer_out_scale.get(li) {
+                if sc != 1.0 {
+                    x.iter_mut().for_each(|v| *v *= sc);
+                }
+            }
+            if trace {
+                let amax = x.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+                eprintln!("[cpu-trace] L{li:02} max|x|={amax:.3} rms={rms:.3}");
+            }
         }
         if out.logits || out.hidden {
             ops::rms_norm(&x, &self.out_norm, &mut self.hidden, c.eps);
@@ -558,6 +686,10 @@ impl Executor for CpuExec {
             let output = self.output.clone();
             let mut lg = std::mem::take(&mut self.logits);
             self.mv(&output, &h, &mut lg);
+            if c.logit_softcap > 0.0 {
+                let cap = c.logit_softcap;
+                lg.iter_mut().for_each(|v| *v = (*v / cap).tanh() * cap);
+            }
             self.logits = lg;
         }
         Ok(())

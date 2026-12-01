@@ -16,6 +16,8 @@ fn main() {
         "swiglu",
         "geglu",
         "scale",
+        "ple_combine",
+        "softcap",
         "situ",
         "rope",
         "kv_write",
@@ -102,7 +104,8 @@ fn main() {
     // Sources compiled several times with different defines: (output name, source, defines).
     println!("cargo:rerun-if-changed=shaders/dequant_i8.glsl");
     println!("cargo:rerun-if-changed=shaders/qmv_q8.comp");
-    let variants: [(&str, &str, &[&str]); 80] = [
+    let variants: [(&str, &str, &[&str]); 81] = [
+        ("attention_wide", "shaders/attention.comp", &["-DNJ=8"]),
         ("attention_bidir_64", "shaders/attention_bidir.comp", &["-DHD=64"]),
         ("attention_bidir_72", "shaders/attention_bidir.comp", &["-DHD=72"]),
         ("attention_split_gqa4", "shaders/attention_split_gqa.comp", &["-DGMAX=4u"]),

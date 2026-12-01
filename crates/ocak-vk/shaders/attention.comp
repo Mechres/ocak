@@ -7,6 +7,9 @@
 // flight per head instead of one serial token loop, so decode speed no longer collapses as
 // context grows.
 #define NG 8u
+#ifndef NJ
+#define NJ 4   // head_dim / 64 register slots per lane (4 -> head_dim <= 256, 8 -> <= 512)
+#endif
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
 layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
@@ -26,7 +29,7 @@ layout(push_constant) uniform PC {
 
 shared float sm_m[NG];
 shared float sm_l[NG];
-shared vec2 sm_acc[NG][128];
+shared vec2 sm_acc[NG][NJ * 32];
 
 // Q8 pair: 16 pairs / block, 8 int8 data words + 1 f32 scale word.
 vec2 q8_pair(uint base, uint pair) {
@@ -54,9 +57,9 @@ void main() {
     uint row_words = pc.n_kv_heads * head_words;
     float scale = inversesqrt(float(pc.head_dim));
 
-    vec2 qreg[4];
-    vec2 acc[4];
-    for (uint j = 0u; j < 4u; j++) {
+    vec2 qreg[NJ];
+    vec2 acc[NJ];
+    for (uint j = 0u; j < NJ; j++) {
         uint d2 = lane + j * 32u;
         if (d2 < half_hd) {
             uint qb = q_off + h * pc.head_dim + 2u * d2;
@@ -78,7 +81,7 @@ void main() {
         uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + kvh * head_words;
 
         float part = 0.0;
-        for (uint j = 0u; j < 4u; j++) {
+        for (uint j = 0u; j < NJ; j++) {
             uint d2 = lane + j * 32u;
             if (d2 < half_hd) {
                 part += dot(qreg[j], q8_pair(ko, d2));
@@ -89,7 +92,7 @@ void main() {
         float alpha = exp(m - m_new);
         float p = exp(score - m_new);
         l = l * alpha + p;
-        for (uint j = 0u; j < 4u; j++) {
+        for (uint j = 0u; j < NJ; j++) {
             uint d2 = lane + j * 32u;
             if (d2 < half_hd) {
                 acc[j] = acc[j] * alpha + p * q8_pair(vo, d2);
@@ -103,7 +106,7 @@ void main() {
         sm_m[g] = m;
         sm_l[g] = l;
     }
-    for (uint j = 0u; j < 4u; j++) {
+    for (uint j = 0u; j < NJ; j++) {
         uint d2 = lane + j * 32u;
         if (d2 < half_hd) sm_acc[g][d2] = acc[j];
     }

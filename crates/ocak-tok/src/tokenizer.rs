@@ -15,6 +15,8 @@ pub enum TokError {
 enum VocabKind {
     Spm,
     Bpe,
+    /// Gemma 4: BPE merges over raw UTF-8 characters with `▁` for spaces; the text is only split at newline runs.
+    Gemma4,
 }
 
 pub struct Tokenizer {
@@ -117,6 +119,7 @@ impl Tokenizer {
         let kind = match model {
             "llama" | "spm" => VocabKind::Spm,
             "gpt2" | "bpe" => VocabKind::Bpe,
+            "gemma4" => VocabKind::Gemma4,
             other => return Err(TokError::Unsupported(other.to_string())),
         };
         let tokens = g
@@ -179,7 +182,7 @@ impl Tokenizer {
                 eog.insert(id as u32);
             }
         }
-        for txt in ["</s>", "<|im_end|>", "<|endoftext|>", "<|eot_id|>"] {
+        for txt in ["</s>", "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<turn|>", "<|tool_response>"] {
             if let Some(&id) = tok_to_id.get(txt) {
                 eog.insert(id);
             }
@@ -315,6 +318,7 @@ impl Tokenizer {
         match self.kind {
             VocabKind::Spm => self.encode_spm(text, is_first, out),
             VocabKind::Bpe => self.encode_bpe(text, out),
+            VocabKind::Gemma4 => self.encode_gemma4(text, out),
         }
     }
 
@@ -429,6 +433,72 @@ impl Tokenizer {
                 }
             }
             cur = nodes[cur].next;
+        }
+    }
+
+    /// Gemma 4 tokenizer (llama.cpp `gemma4` pre-tokenizer): split into runs of non-newlines and runs of newlines,
+    /// map spaces to `▁`, then BPE-merge UTF-8 characters. A newline-only run that is itself a token stays whole.
+    fn encode_gemma4(&self, text: &str, out: &mut Vec<u32>) {
+        let mut words: Vec<&str> = Vec::new();
+        let mut start = 0usize;
+        let mut in_nl = false;
+        for (i, ch) in text.char_indices() {
+            let nl = ch == '\n';
+            if i > 0 && nl != in_nl {
+                words.push(&text[start..i]);
+                start = i;
+            }
+            in_nl = nl;
+        }
+        if start < text.len() {
+            words.push(&text[start..]);
+        }
+        for word in words {
+            if word.bytes().all(|b| b == b'\n') {
+                if let Some(&id) = self.tok_to_id.get(word) {
+                    out.push(id);
+                    continue;
+                }
+            }
+            let mapped: String = word.chars().map(|c| if c == ' ' { '\u{2581}' } else { c }).collect();
+            // Symbols as (start, end) byte ranges into `mapped`; merged greedily by rank (leftmost on ties).
+            let mut syms: Vec<(usize, usize)> = mapped.char_indices().map(|(i, c)| (i, i + c.len_utf8())).collect();
+            loop {
+                let mut best: Option<(usize, usize)> = None; // (rank, index)
+                for i in 0..syms.len().saturating_sub(1) {
+                    let l = &mapped[syms[i].0..syms[i].1];
+                    let r = &mapped[syms[i + 1].0..syms[i + 1].1];
+                    if let Some(&rank) = self.merges.get(l).and_then(|m| m.get(r)) {
+                        if best.is_none_or(|(br, _)| rank < br) {
+                            best = Some((rank, i));
+                        }
+                    }
+                }
+                let Some((_, i)) = best else { break };
+                syms[i].1 = syms[i + 1].1;
+                syms.remove(i + 1);
+            }
+            for (a, b) in syms {
+                let sym = &mapped[a..b];
+                if let Some(&id) = self.tok_to_id.get(sym) {
+                    out.push(id);
+                } else {
+                    // Unknown piece: one token per character, else its UTF-8 bytes as `<0xXX>` tokens.
+                    let mut buf = [0u8; 4];
+                    for ch in sym.chars() {
+                        let c = ch.encode_utf8(&mut buf);
+                        if let Some(&id) = self.tok_to_id.get(&*c) {
+                            out.push(id);
+                        } else {
+                            for &byte in c.as_bytes() {
+                                if let Some(id) = self.byte_tokens[byte as usize] {
+                                    out.push(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -570,7 +640,7 @@ impl Tokenizer {
             }
         }
         match self.kind {
-            VocabKind::Spm => tok.replace('\u{2581}', " ").into_bytes(),
+            VocabKind::Spm | VocabKind::Gemma4 => tok.replace('\u{2581}', " ").into_bytes(),
             VocabKind::Bpe => {
                 let rev = gpt2_char_to_byte_cached();
                 let mut bytes = Vec::with_capacity(tok.len());

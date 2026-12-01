@@ -54,6 +54,11 @@ enum VkMixer {
         k_norm: Option<Buffer>,
         gated_q: bool,
         n_head_kv: u32,
+        /// Per-layer attention geometry (Gemma 4: 256- and 512-wide heads) and whether the layer writes its own KV.
+        head_dim: u32,
+        n_head: u32,
+        n_rot: u32,
+        writes_kv: bool,
         kv_layer_idx: usize,
         sliding_window: u32,
         rope_base: f32,
@@ -108,6 +113,16 @@ struct VkLayer {
     up: WeightBuf,
     down: WeightBuf,
     moe: Option<VkMoe>,
+    /// Gemma 4 per-layer embedding branch and the layer output multiplier (1.0 elsewhere).
+    ple: Option<VkPle>,
+    out_scale: f32,
+}
+
+/// Gemma 4 per-layer input branch: `x += post_norm(proj(gelu(inp_gate(x)) * ple))`.
+struct VkPle {
+    inp_gate: WeightBuf,
+    proj: WeightBuf,
+    post_norm: Buffer,
 }
 
 pub struct VkExec {
@@ -137,6 +152,16 @@ pub struct VkExec {
     head_gate_buf: Buffer,
     /// MoE scratch: router logits, selected expert ids / weights, per-(token, expert) down outputs and the
     /// expert-grouped work list. 4-element dummies for dense models.
+    /// Gemma 4 per-layer embeddings: token table, per-layer slices of the model projection, its norm, and scratch
+    /// (`raw` `[tok][n_layer * d]`, `tmp` / `buf` `[layer][prefill_max][d]`); all 4-element dummies otherwise.
+    ple_tok: Option<WeightBuf>,
+    ple_proj: Vec<WeightBuf>,
+    ple_proj_norm: Option<Buffer>,
+    ple_raw: Buffer,
+    ple_tmp: Buffer,
+    ple_buf: Buffer,
+    /// All-ones weight (512) for the unweighted V norm of Gemma 4.
+    ones: Buffer,
     router_logits: Buffer,
     top_ids: Buffer,
     top_w: Buffer,
@@ -332,7 +357,8 @@ fn req_tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineE
 
 impl VkExec {
     pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize, moe_gtt_layers: usize) -> Result<Self, EngineError> {
-        if cfg.head_dim > 256 {
+        // Gemma 4's 512-wide global heads go through `attention_wide` (up to 512); everything else is limited to 256.
+        if cfg.head_dim > if cfg.arch == "gemma4" { 512 } else { 256 } {
             return Err(EngineError::Unsupported(format!(
                 "attention.comp shader supports head_dim <= 256 (got {})",
                 cfg.head_dim
@@ -395,6 +421,10 @@ impl VkExec {
             let mixer = match kind {
                 LayerKind::FullAttn {
                     n_head_kv,
+                    head_dim,
+                    n_head,
+                    n_rot,
+                    writes_kv,
                     gated_q,
                     qk_norm,
                     kv_layer_idx,
@@ -412,14 +442,31 @@ impl VkExec {
                     };
                     VkMixer::FullAttn {
                         wq: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
-                        wk: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_k.weight"))?, hdmd)?,
-                        wv: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_v.weight"))?, hdmd)?,
+                        // Layers that read another layer's KV may omit K/V projections; Gemma 4 layers without a V
+                        // projection use K as V (the same weights run twice).
+                        wk: match g.tensor(&p("attn_k.weight")) {
+                            Some(ti) => upload_weight(&ctx, &g, ti, hdmd)?,
+                            None => upload_weight(&ctx, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
+                        },
+                        wv: match g.tensor(&p("attn_v.weight")).or_else(|| g.tensor(&p("attn_k.weight"))) {
+                            Some(ti) => upload_weight(&ctx, &g, ti, hdmd)?,
+                            None => upload_weight(&ctx, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
+                        },
                         wo: upload_weight(&ctx, &g, req_tensor(&g, &p("attn_output.weight"))?, hdmd)?,
                         bq: b("attn_q.bias")?,
                         bk: b("attn_k.bias")?,
                         bv: b("attn_v.bias")?,
                         q_norm: if qk_norm {
-                            Some(upload_f32(&ctx, &g, &p("attn_q_norm.weight"))?)
+                            // A non-default attention scale is folded into the query norm (see `ModelConfig::attn_scale`).
+                            let mult = cfg.attn_scale.map_or(1.0, |sc| sc * (head_dim as f32).sqrt());
+                            let mut w = g.tensor_to_f32(req_tensor(&g, &p("attn_q_norm.weight"))?);
+                            w.iter_mut().for_each(|v| *v *= mult);
+                            let buf = ctx
+                                .create_device_buffer((w.len() * 4) as u64)
+                                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                            ctx.upload(&buf, 0, bytemuck::cast_slice(&w))
+                                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                            Some(buf)
                         } else {
                             None
                         },
@@ -430,6 +477,10 @@ impl VkExec {
                         },
                         gated_q,
                         n_head_kv: n_head_kv as u32,
+                        head_dim: head_dim as u32,
+                        n_head: n_head as u32,
+                        n_rot: n_rot as u32,
+                        writes_kv,
                         kv_layer_idx,
                         sliding_window: sliding_window as u32,
                         rope_base,
@@ -532,6 +583,16 @@ impl VkExec {
                 up,
                 down,
                 moe,
+                ple: if cfg.per_layer_dim > 0 {
+                    Some(VkPle {
+                        inp_gate: upload_weight(&ctx, &g, req_tensor(&g, &p("inp_gate.weight"))?, hdmd)?,
+                        proj: upload_weight(&ctx, &g, req_tensor(&g, &p("proj.weight"))?, hdmd)?,
+                        post_norm: upload_f32(&ctx, &g, &p("post_norm.weight"))?,
+                    })
+                } else {
+                    None
+                },
+                out_scale: cfg.layer_out_scale.get(i).copied().unwrap_or(1.0),
             });
         }
         let embd = upload_weight(&ctx, &g, req_tensor(&g, "token_embd.weight")?, hdmd)?;
@@ -574,6 +635,42 @@ impl VkExec {
         let hdmd_buf = if hdmd.is_some() { mk(pb * max_hdmd_k)? } else { mk(4)? };
         // (experts, experts used per token, n_embd) of the MoE scratch buffers; zero for dense models.
         let moe_dims = cfg.moe.map_or((0, 0, 0), |m| (m.n_expert, m.n_used, cfg.n_embd));
+        // Gemma 4 per-layer embeddings: the model projection is split per layer (256 rows each) so every layer's
+        // `[tok][256]` slice comes out of its own matmul.
+        let (ple_tok, ple_proj, ple_proj_norm) = if cfg.per_layer_dim > 0 {
+            let d = cfg.per_layer_dim;
+            let tok = upload_weight(&ctx, &g, req_tensor(&g, "per_layer_token_embd.weight")?, None)?;
+            let mp = req_tensor(&g, "per_layer_model_proj.weight")?;
+            let ty = WType::from_ggml(mp.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+            let rb = mp.row_bytes();
+            let raw = g.tensor_data(mp);
+            let mut per_layer = Vec::with_capacity(cfg.n_layer);
+            for l in 0..cfg.n_layer {
+                let slice = &raw[l * d * rb..(l + 1) * d * rb];
+                let buf = ctx
+                    .create_device_buffer(slice.len() as u64)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                ctx.upload_async(&buf, 0, slice).map_err(|e| EngineError::Backend(e.to_string()))?;
+                per_layer.push(WeightBuf {
+                    buf: Arc::new(buf),
+                    ty,
+                    k: mp.ne[0] as u32,
+                    m: d as u32,
+                    hadamard: false,
+                    gdn_v_perm: false,
+                });
+            }
+            (Some(tok), per_layer, Some(upload_f32(&ctx, &g, "per_layer_proj_norm.weight")?))
+        } else {
+            (None, Vec::new(), None)
+        };
+        let ple_total = cfg.per_layer_dim * cfg.n_layer;
+        let ones = {
+            let b = mk(512)?;
+            ctx.upload(&b, 0, bytemuck::cast_slice(&vec![1.0f32; 512]))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            b
+        };
         let all_tiled = g
             .tensors
             .iter()
@@ -609,6 +706,13 @@ impl VkExec {
             gate: mk(pb * cfg.n_ff)?,
             up: mk(pb * cfg.n_ff)?,
             act: mk(pb * cfg.n_ff)?,
+            ple_tok,
+            ple_proj,
+            ple_proj_norm,
+            ple_raw: mk(pb * ple_total)?,
+            ple_tmp: mk(pb * ple_total)?,
+            ple_buf: mk(pb * ple_total)?,
+            ones,
             router_logits: mk(pb * moe_dims.0)?,
             top_ids: mk(pb * moe_dims.1)?,
             top_w: mk(pb * moe_dims.1)?,
@@ -993,6 +1097,10 @@ impl Executor for VkExec {
     }
 
     fn max_verify_drafts(&self) -> usize {
+        // Gemma 4's batched pass (per-layer embeddings, wide heads) is not wired into the verify paths.
+        if self.cfg.arch == "gemma4" {
+            return 0;
+        }
         // ShortConv layers keep a single rollback snapshot, and only the Vulkan 2-token verify takes it.
         if self
             .cfg
@@ -1164,7 +1272,7 @@ impl Executor for VkExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if slots.is_empty() || slots.len() > self.prefill_max {
+        if slots.is_empty() || slots.len() > self.prefill_max || self.cfg.arch == "gemma4" {
             return Ok(None);
         }
         if self.cfg.is_hybrid {
@@ -1346,6 +1454,7 @@ impl Executor for VkExec {
                 rope_base,
                 use_rope_factors,
                 head_gate_w,
+                ..
             } = &l.mixer
             {
                 let kv_dim = (*n_head_kv as usize) * c.head_dim;
@@ -1989,6 +2098,23 @@ impl VkExec {
             return Err(EngineError::Context("page table exceeds GPU capacity".into()));
         }
         self.upload_pt(page_table)?;
+        if self.cfg.arch == "gemma4" {
+            // Gemma 4 runs every step through the batched layer loop (batch of one).
+            let Some(tok) = token else {
+                return Err(EngineError::Unsupported("gemma4: embedding input".into()));
+            };
+            self.forward_batch_chunk(&[tok], pos, out, None)?;
+            if gpu_argmax {
+                let best = self
+                    .logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32);
+                return Ok(best);
+            }
+            return Ok(None);
+        }
         if let Some(e) = embd {
             self.ctx
                 .upload(&self.x, 0, bytemuck::cast_slice(e))
@@ -2039,6 +2165,7 @@ impl VkExec {
                     rope_base,
                     use_rope_factors,
                     head_gate_w,
+                    ..
                 } => {
                     let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, 1, wq.hadamard || wk.hadamard || wv.hadamard, None);
                     if *gated_q {
@@ -2357,6 +2484,28 @@ impl VkExec {
         let mut l0 = 0usize;
         // Small batches (decode-time verify / commit) stay in one submit: each extra submit costs a
         // CPU-GPU round trip, and their GPU time is far from the TDR limit.
+        // OCAK_VK_TRACE_LAYERS=1: one submit per layer, printing the residual stream's statistics of the last token.
+        if std::env::var_os("OCAK_VK_TRACE_LAYERS").is_some() {
+            let last = chunk.len() - 1;
+            for li in 0..n_layer {
+                let mut rec = self.ctx.begin();
+                rec.set_defer_barriers(true);
+                rec.set_attn_split(false);
+                self.record_batch_layers(&mut rec, chunk, pos0, false, li..li + 1, LastFfn::All);
+                rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+                let mut row = vec![0f32; c.n_embd];
+                self.ctx
+                    .download(&self.x, (last * c.n_embd * 4) as u64, bytemuck::cast_slice_mut(&mut row))
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                let amax = row.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let rms = (row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32).sqrt();
+                eprintln!(
+                    "[trace] L{li:02} max|x|={amax:.3} rms={rms:.3} nan={}",
+                    row.iter().filter(|v| !v.is_finite()).count()
+                );
+            }
+            l0 = n_layer;
+        }
         let split = chunk.len() >= 64;
         while split && n_layer - l0 > LAYERS_PER_SUBMIT {
             let mut rec = self.ctx.begin();
@@ -2369,7 +2518,7 @@ impl VkExec {
         let mut rec = self.ctx.begin();
         rec.set_defer_barriers(true);
         rec.set_attn_split(false);
-        let last_ffn = if collect_hiddens.is_some() || chunk.len() < 2 {
+        let last_ffn = if collect_hiddens.is_some() || chunk.len() < 2 || c.arch == "gemma4" {
             LastFfn::All
         } else if out.logits || out.hidden {
             LastFfn::LastRow
@@ -2387,6 +2536,10 @@ impl VkExec {
                 let (hin, hoff) = self.prepare_hadamard(&mut rec, &self.xn, last_off, w.k, 1, w.hadamard, None);
                 rec.qmv(w.ty, &w.buf, 0, hin, hoff, &self.logits_buf, 0, w.k, w.m);
                 rec.barrier();
+                if c.logit_softcap > 0.0 {
+                    rec.softcap(&self.logits_buf, 0, w.m, c.logit_softcap);
+                    rec.barrier();
+                }
             }
         } else {
             if out.logits || out.hidden {
@@ -2398,6 +2551,10 @@ impl VkExec {
                 let (hin, hoff) = self.prepare_hadamard(&mut rec, &self.hidden_buf, 0, w.k, 1, w.hadamard, None);
                 rec.qmv(w.ty, &w.buf, 0, hin, hoff, &self.logits_buf, 0, w.k, w.m);
                 rec.barrier();
+                if c.logit_softcap > 0.0 {
+                    rec.softcap(&self.logits_buf, 0, w.m, c.logit_softcap);
+                    rec.barrier();
+                }
             }
         }
         rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -2447,7 +2604,6 @@ impl VkExec {
         let c = &self.cfg;
         let batch = chunk.len() as u32;
         let ne = c.n_embd as u32;
-        let qd = (c.n_head * c.head_dim) as u32;
         let l_start = layers.start;
         let image_n_ds = self.image_batch;
         // Recurrent-state snapshot slots are numbered over the non-attention layers.
@@ -2462,6 +2618,32 @@ impl VkExec {
             }
             rec.barrier();
             self.maybe_inv_hadamard_embd(rec, batch);
+            if let Some(ple_tok) = &self.ple_tok {
+                // Gemma 4 per-layer inputs for every layer at once (see `ple_combine.comp`).
+                let d = c.per_layer_dim as u32;
+                let total = (c.per_layer_dim * c.n_layer) as u32;
+                for (b, &tok) in chunk.iter().enumerate() {
+                    rec.embed(ple_tok.ty, &ple_tok.buf, tok, &self.ple_raw, (b as u64) * total as u64, total);
+                }
+                for (l, w) in self.ple_proj.iter().enumerate() {
+                    let off = (l * self.prefill_max * c.per_layer_dim) as u64;
+                    rec.qmm(w.ty, &w.buf, 0, &self.x, 0, &self.ple_tmp, off, w.k, w.m, batch);
+                }
+                rec.barrier();
+                rec.ple_combine(
+                    &self.ple_tmp,
+                    &self.ple_raw,
+                    self.ple_proj_norm.as_ref().expect("ple norm"),
+                    &self.ple_buf,
+                    d,
+                    c.n_layer as u32,
+                    self.prefill_max as u32,
+                    batch,
+                    c.eps,
+                    1.0 / (c.n_embd as f32).sqrt(),
+                );
+                rec.barrier();
+            }
         }
 
         // The residual add closing each layer is fused with the next layer's attn norm
@@ -2486,28 +2668,37 @@ impl VkExec {
                     k_norm,
                     gated_q,
                     n_head_kv,
+                    head_dim: layer_hd,
+                    n_head: layer_nh,
+                    n_rot: layer_nr,
+                    writes_kv,
                     kv_layer_idx,
                     sliding_window,
                     rope_base,
                     use_rope_factors,
                     head_gate_w,
                 } => {
-                    let kv_dim = (*n_head_kv as usize) * c.head_dim;
+                    // Per-layer geometry (equals the model-wide values except for Gemma 4).
+                    let (hd, nh, nr) = (*layer_hd, *layer_nh, *layer_nr);
+                    let qd = nh * hd;
+                    let kv_dim = (*n_head_kv as usize) * hd as usize;
                     let (xin, xoff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, wq.hadamard || wk.hadamard || wv.hadamard, None);
                     if *gated_q {
                         rec.qmm(wq.ty, &wq.buf, 0, xin, xoff, &self.qg, 0, wq.k, wq.m, batch);
                     } else {
                         rec.qmm(wq.ty, &wq.buf, 0, xin, xoff, &self.q, 0, wq.k, wq.m, batch);
                     }
-                    rec.qmm(wk.ty, &wk.buf, 0, xin, xoff, &self.k, 0, wk.k, wk.m, batch);
-                    rec.qmm(wv.ty, &wv.buf, 0, xin, xoff, &self.v, 0, wv.k, wv.m, batch);
+                    if *writes_kv {
+                        rec.qmm(wk.ty, &wk.buf, 0, xin, xoff, &self.k, 0, wk.k, wk.m, batch);
+                        rec.qmm(wv.ty, &wv.buf, 0, xin, xoff, &self.v, 0, wv.k, wv.m, batch);
+                    }
                     if let Some(hg) = head_gate_w {
                         let (hin, hoff) = if hg.hadamard { (xin, xoff) } else { (&self.xn, 0) };
                         rec.qmm(hg.ty, &hg.buf, 0, hin, hoff, &self.head_gate_buf, 0, hg.k, hg.m, batch);
                     }
                     rec.barrier();
                     if *gated_q {
-                        rec.split_qg_batch(&self.qg, &self.q, &self.q_gate, c.n_head as u32, c.head_dim as u32, batch);
+                        rec.split_qg_batch(&self.qg, &self.q, &self.q_gate, nh, hd, batch);
                         rec.barrier();
                     }
                     if bq.is_some() || bk.is_some() || bv.is_some() {
@@ -2526,10 +2717,16 @@ impl VkExec {
                     }
                     if q_norm.is_some() || k_norm.is_some() {
                         if let Some(qn) = q_norm {
-                            rec.rms_norm_heads_batch(&self.q, 0, qn, c.n_head as u32, c.head_dim as u32, c.eps, batch);
+                            rec.rms_norm_heads_batch(&self.q, 0, qn, nh, hd, c.eps, batch);
                         }
-                        if let Some(kn) = k_norm {
-                            rec.rms_norm_heads_batch(&self.k, 0, kn, *n_head_kv, c.head_dim as u32, c.eps, batch);
+                        if *writes_kv {
+                            if let Some(kn) = k_norm {
+                                rec.rms_norm_heads_batch(&self.k, 0, kn, *n_head_kv, hd, c.eps, batch);
+                            }
+                            if c.arch == "gemma4" {
+                                // Gemma 4 normalizes V per head without a weight.
+                                rec.rms_norm_heads_batch(&self.v, 0, &self.ones, *n_head_kv, hd, c.eps, batch);
+                            }
                         }
                         rec.barrier();
                     }
@@ -2556,10 +2753,10 @@ impl VkExec {
                             0,
                             &self.rope_factors,
                             *use_rope_factors,
-                            c.n_head as u32,
-                            *n_head_kv,
-                            c.head_dim as u32,
-                            c.n_rot as u32,
+                            nh,
+                            if *writes_kv { *n_head_kv } else { 0 },
+                            hd,
+                            nr,
                             (pos0 as i64 + self.rope_delta) as u32,
                             *rope_base,
                             c.rope_mode,
@@ -2568,22 +2765,41 @@ impl VkExec {
                     }
                     rec.barrier();
                     let kv_off = *kv_layer_idx as u64 * self.layer_stride;
-                    rec.kv_write_batch(
-                        &self.k,
-                        0,
-                        &self.v,
-                        0,
-                        &self.kv,
-                        kv_off,
-                        &self.pt_buf,
-                        0,
-                        pos0 as u32,
-                        kv_dim as u32,
-                        c.head_dim as u32,
-                        batch,
-                    );
-                    rec.barrier();
-                    if batch >= 16 {
+                    if *writes_kv {
+                        rec.kv_write_batch(
+                            &self.k,
+                            0,
+                            &self.v,
+                            0,
+                            &self.kv,
+                            kv_off,
+                            &self.pt_buf,
+                            0,
+                            pos0 as u32,
+                            kv_dim as u32,
+                            hd,
+                            batch,
+                        );
+                        rec.barrier();
+                    }
+                    if hd > 256 {
+                        rec.attention_wide(
+                            &self.q,
+                            0,
+                            &self.kv,
+                            kv_off,
+                            &self.pt_buf,
+                            0,
+                            &self.attn,
+                            0,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            pos0 as u32,
+                            *sliding_window,
+                            batch,
+                        );
+                    } else if batch >= 16 {
                         rec.attention_prefill(
                             &self.q,
                             0,
@@ -2593,9 +2809,9 @@ impl VkExec {
                             0,
                             &self.attn,
                             0,
-                            c.n_head as u32,
+                            nh,
                             *n_head_kv,
-                            c.head_dim as u32,
+                            hd,
                             pos0 as u32,
                             *sliding_window,
                             batch,
@@ -2613,9 +2829,9 @@ impl VkExec {
                                 0,
                                 &self.attn,
                                 (b * qd as usize) as u64,
-                                c.n_head as u32,
+                                nh,
                                 *n_head_kv,
-                                c.head_dim as u32,
+                                hd,
                                 (pos0 + b) as u32,
                                 *sliding_window,
                             );
@@ -2627,7 +2843,7 @@ impl VkExec {
                         rec.barrier();
                     }
                     if head_gate_w.is_some() {
-                        rec.mul_head_sigmoid_batch(&self.attn, &self.head_gate_buf, c.n_head as u32, c.head_dim as u32, batch);
+                        rec.mul_head_sigmoid_batch(&self.attn, &self.head_gate_buf, nh, hd, batch);
                         rec.barrier();
                     }
                     let (oin, ooff) = self.prepare_hadamard(rec, &self.attn, 0, wo.k, batch, wo.hadamard, None);
@@ -2775,7 +2991,8 @@ impl VkExec {
                 }
             }
             let model_last = ends_model && li + 1 == layer_list.len();
-            let last_ffn = if model_last { last_ffn } else { LastFfn::All };
+            // The per-layer embedding branch needs the full residual stream of every row.
+            let last_ffn = if model_last && c.arch != "gemma4" { last_ffn } else { LastFfn::All };
             if last_ffn == LastFfn::Skip {
                 // Nothing reads this chunk's output past the last layer's attention block.
                 continue;
@@ -2801,9 +3018,9 @@ impl VkExec {
                 rec.qmm(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m, batch);
                 rec.barrier();
                 if c.act_gelu {
-                    rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+                    rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m);
                 } else {
-                    rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+                    rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m);
                 }
                 rec.barrier();
                 let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
@@ -2822,6 +3039,56 @@ impl VkExec {
                     rec.add(&self.o, 0, &self.ds_batch_buf, off, batch * ne);
                     rec.barrier();
                 }
+            }
+            if c.arch == "gemma4" {
+                // Gemma 4: x += ffn; [x += post_norm(proj(gelu(inp_gate(x)) * ple[layer]))]; x *= layer scale.
+                rec.add(&self.x, 0, &self.o, 0, batch * ne);
+                rec.barrier();
+                if let Some(ple) = &l.ple {
+                    let d = c.per_layer_dim as u32;
+                    rec.qmm(
+                        ple.inp_gate.ty,
+                        &ple.inp_gate.buf,
+                        0,
+                        &self.x,
+                        0,
+                        &self.gate,
+                        0,
+                        ple.inp_gate.k,
+                        ple.inp_gate.m,
+                        batch,
+                    );
+                    rec.barrier();
+                    let ple_off = ((l_start + li) * self.prefill_max * c.per_layer_dim) as u64;
+                    rec.geglu(&self.gate, 0, &self.ple_buf, ple_off, &self.act, 0, batch * d);
+                    rec.barrier();
+                    rec.qmm(
+                        ple.proj.ty,
+                        &ple.proj.buf,
+                        0,
+                        &self.act,
+                        0,
+                        &self.o,
+                        0,
+                        ple.proj.k,
+                        ple.proj.m,
+                        batch,
+                    );
+                    rec.barrier();
+                    rec.rms_norm_batch(&self.o, 0, &ple.post_norm, 0, &self.o, 0, ne, c.eps, batch);
+                    rec.barrier();
+                    rec.add(&self.x, 0, &self.o, 0, batch * ne);
+                    rec.barrier();
+                }
+                if l.out_scale != 1.0 {
+                    rec.scale(&self.x, 0, batch * ne, l.out_scale);
+                    rec.barrier();
+                }
+                if let Some(next) = layer_list.get(li + 1) {
+                    rec.rms_norm_batch(&self.x, 0, &next.attn_norm, 0, &self.xn, 0, ne, c.eps, batch);
+                    rec.barrier();
+                }
+                continue;
             }
             if let Some(next) = layer_list.get(li + 1) {
                 rec.add_rms_norm_batch(&self.x, 0, &self.o, 0, &next.attn_norm, 0, &self.xn, 0, ne, c.eps, batch);

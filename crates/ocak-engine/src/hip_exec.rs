@@ -361,6 +361,9 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
 impl HipExec {
     /// `q8_kv` selects the packed Q8 KV layout shared with `ocak-vk`; `false` keeps packed FP16.
     pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize, q8_kv: bool) -> Result<Self, EngineError> {
+        if cfg.arch == "gemma4" {
+            return Err(EngineError::Unsupported("gemma4 on HIP".into()));
+        }
         if cfg.head_dim > 256 {
             return Err(EngineError::Unsupported(format!(
                 "HIP attention supports head_dim <= 256 (got {})",
@@ -408,6 +411,10 @@ impl HipExec {
             let mixer = match kind {
                 LayerKind::FullAttn {
                     n_head_kv,
+                    head_dim: _,
+                    n_head: _,
+                    n_rot: _,
+                    writes_kv: _,
                     gated_q,
                     qk_norm,
                     kv_layer_idx,

@@ -836,6 +836,48 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
+    /// Plain (non-split) attention for head widths up to 512 over the paged Q8 cache, `batch` query tokens at
+    /// positions `pos0..` (one workgroup per head and token). Used for Gemma 4's global layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_wide(
+        &mut self,
+        q: &Buffer,
+        q_off: u64,
+        kv: &Buffer,
+        layer_kv_off: u64,
+        page_table: &Buffer,
+        pt_off: u64,
+        out: &Buffer,
+        out_off: u64,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        pos0: u32,
+        sliding_window: u32,
+        batch: u32,
+    ) {
+        assert!(head_dim <= 512, "attention_wide supports head_dim <= 512");
+        let pc = [
+            off_u32(q_off),
+            off_u32(layer_kv_off),
+            off_u32(pt_off),
+            off_u32(out_off),
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos0,
+            sliding_window,
+        ];
+        self.dispatch_raw(
+            &self.ctx.pipelines.attention_wide,
+            &[q.buf, kv.buf, page_table.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n_heads,
+            batch,
+            1,
+        );
+    }
+
     pub fn attention_swa(
         &mut self,
         q: &Buffer,

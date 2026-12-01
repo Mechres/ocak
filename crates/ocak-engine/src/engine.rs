@@ -237,8 +237,9 @@ impl NativeEngine {
         let g = Arc::new(GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?);
         let cfg = ModelConfig::from_gguf(&g)?;
         let mut opts = opts;
-        if cfg.moe.is_some() && opts.backend == BackendKind::Hip {
-            // The routed-experts FFN is implemented in the Vulkan and CPU executors only.
+        if (cfg.moe.is_some() || cfg.arch == "gemma4") && opts.backend == BackendKind::Hip {
+            // Routed experts and Gemma 4 (per-layer embeddings, 512-wide heads) are implemented in the Vulkan and
+            // CPU executors only.
             eprintln!("ocak: {} runs on Vulkan (no HIP routed-experts path)", cfg.arch);
             opts.backend = BackendKind::Vulkan;
         }
@@ -2953,7 +2954,7 @@ mod tests {
         assert_eq!(without.timings.mtp_drafted, 0);
     }
 
-    /// Qwen3 (dense) and Gemma 3 answer a trivial question on the Vulkan, HIP and CPU executors, and Gemma
+    /// Qwen3 (dense), Gemma 3 and Gemma 4 answer a trivial question on the Vulkan, HIP and CPU executors, and Gemma
     /// keeps working past its sliding window (counting prompt longer than the 1024-token window of the 4B).
     /// Skips the models that are not present.
     #[test]
@@ -2971,6 +2972,9 @@ mod tests {
                 "gemma-3-4b-it-Q4_K_M.gguf",
                 "<start_of_turn>user\nWhat is the capital of France? Answer in one word.<end_of_turn>\n<start_of_turn>model\n",
             ),
+            ("gemma-4-E2B-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
+            ("gemma-4-E4B-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
+            ("gemma-4-12b-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
             (
                 "gemma-3-1b-it-Q4_K_M.gguf",
                 "<start_of_turn>user\nWhat is the capital of France? Answer in one word.<end_of_turn>\n<start_of_turn>model\n",
@@ -2983,6 +2987,10 @@ mod tests {
                 continue;
             }
             for backend in [BackendKind::Vulkan, BackendKind::Hip, BackendKind::CpuAvx2] {
+                // The 12B on the CPU runs at ~1 token/s.
+                if backend == BackendKind::CpuAvx2 && file.contains("12b") {
+                    continue;
+                }
                 let Ok(mut eng) = NativeEngine::load(
                     &path,
                     EngineOptions {
