@@ -613,4 +613,97 @@ mod tests {
             "sides must be multiples of 32"
         );
     }
+
+    /// Image requests through the continuous-batching slots (mixed with a text request) and through the
+    /// single path with prompt-lookup speculation must give the same greedy text as the plain single path.
+    #[test]
+    fn image_slots_match_single_path() {
+        use crate::{BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerParams};
+        let home = std::env::var("HOME").unwrap_or_default();
+        let dir = std::path::PathBuf::from(home).join("models/qwen3-vl-2b");
+        let (model, mmproj) = (
+            dir.join("Qwen3VL-2B-Instruct-Q4_K_M.gguf"),
+            dir.join("mmproj-Qwen3VL-2B-Instruct-F16.gguf"),
+        );
+        if !model.exists() || !mmproj.exists() {
+            return;
+        }
+        let enc = VisionEncoder::load(&mmproj, true).unwrap();
+        let mk = |red: bool| {
+            let (w, h) = (224usize, 192usize);
+            let mut rgb = vec![240u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let (dx, dy) = (x as i32 - 100, y as i32 - 90);
+                    let inside = if red {
+                        dx * dx + dy * dy < 60 * 60
+                    } else {
+                        (60..160).contains(&x) && (40..140).contains(&y)
+                    };
+                    if inside {
+                        let c: [u8; 3] = if red { [220, 30, 30] } else { [20, 60, 200] };
+                        rgb[(y * w + x) * 3..][..3].copy_from_slice(&c);
+                    }
+                }
+            }
+            let (chw, h, w) = preprocess(&rgb, w, h, 512).unwrap();
+            std::sync::Arc::new(enc.encode(&chw, h, w).unwrap())
+        };
+        let (img_a, img_b) = (mk(true), mk(false));
+        let req = |img: Option<&std::sync::Arc<VisionEmbeds>>, q: &str| GenRequest {
+            prompt: format!(
+                "<|im_start|>user\n{}{q}<|im_end|>\n<|im_start|>assistant\n",
+                if img.is_some() {
+                    "<|vision_start|><|image_pad|><|vision_end|>"
+                } else {
+                    ""
+                }
+            ),
+            parse_special: true,
+            max_tokens: 28,
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: img.into_iter().cloned().collect(),
+        };
+        let q = "Name the shape and its color, then say the same sentence again.";
+        for backend in [BackendKind::Vulkan, BackendKind::Hip] {
+            let Ok(mut eng) = NativeEngine::load(
+                &model,
+                EngineOptions {
+                    backend,
+                    max_ctx: 2048,
+                    kv_pages: 256,
+                },
+            ) else {
+                continue;
+            };
+            if !eng.supports_multi_slot() {
+                continue;
+            }
+            let reqs = [
+                req(Some(&img_a), q),
+                req(Some(&img_b), q),
+                req(None, "Say hello in French."),
+                req(Some(&img_a), q),
+            ];
+            let single: Vec<String> = reqs.iter().map(|r| eng.generate(r, |_, _| true).unwrap().text).collect();
+            eng.clear_kv();
+            let mut slots: Vec<_> = reqs.iter().map(|r| eng.open_slot(r.clone()).unwrap()).collect();
+            while !eng.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
+            let batched: Vec<String> = slots.into_iter().map(|s| eng.close_slot(s).text).collect();
+            assert_eq!(single, batched, "{backend:?}: slots differ from the single path");
+            eprintln!("image slots checked on {backend:?}: {single:?}");
+            assert!(
+                single[0].to_lowercase().contains("red") && single[1].to_lowercase().contains("blue"),
+                "{single:?}"
+            );
+        }
+    }
 }

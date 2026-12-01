@@ -148,6 +148,8 @@ pub struct HipExec {
     slot_meta: HipBuffer,
     /// KV slot -> RoPE position offset for every following token (M-RoPE models after an image).
     rope_delta: i32,
+    /// Per-slot RoPE offsets of the multi-slot decode (`[PREFILL_BATCH]` i32, zero for text slots).
+    slot_delta: HipBuffer,
     /// DeepStack feature rows per tapped decoder layer (`[PREFILL_BATCH][n_embd]` each); empty for text models.
     ds_bufs: Vec<HipBuffer>,
     /// `[PREFILL_BATCH][3]` (t, h, w) ids of the image patches in flight.
@@ -732,6 +734,9 @@ impl HipExec {
                 .alloc_buffer(PREFILL_BATCH * 8)
                 .map_err(|e| EngineError::Backend(e.to_string()))?,
             rope_delta: 0,
+            slot_delta: ctx
+                .alloc_buffer(PREFILL_BATCH * 4)
+                .map_err(|e| EngineError::Backend(e.to_string()))?,
             ds_bufs: if cfg.rope_sections.is_some() {
                 (0..cfg.n_deepstack)
                     .map(|_| mk_f32(cfg.n_embd * PREFILL_BATCH))
@@ -2490,9 +2495,6 @@ impl Executor for HipExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if self.rope_delta != 0 {
-            return Ok(None);
-        }
         if slots.is_empty() || slots.len() > PREFILL_BATCH {
             return Ok(None);
         }
@@ -2520,6 +2522,8 @@ impl Executor for HipExec {
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         self.pt_buf.upload_at(0, bytemuck::cast_slice(&pt_packed)).map_err(map_e)?;
         self.slot_meta.upload_at(0, bytemuck::cast_slice(&slot_meta_host)).map_err(map_e)?;
+        let deltas: Vec<i32> = slots.iter().map(|s| s.rope_delta as i32).collect();
+        self.slot_delta.upload_at(0, bytemuck::cast_slice(&deltas)).map_err(map_e)?;
         self.pt_last.clear();
 
         if slots.len() > 1 {
@@ -2760,10 +2764,21 @@ impl Executor for HipExec {
                     }
                 } else {
                     self.ops
-                        .rope_slots(s, &self.q, &self.slot_meta, nh, hd, nr, *rope_base, mode, b)
+                        .rope_slots(s, &self.q, &self.slot_meta, &self.slot_delta, nh, hd, nr, *rope_base, mode, b)
                         .map_err(map_e)?;
                     self.ops
-                        .rope_slots(s, &self.k, &self.slot_meta, *n_head_kv, hd, nr, *rope_base, mode, b)
+                        .rope_slots(
+                            s,
+                            &self.k,
+                            &self.slot_meta,
+                            &self.slot_delta,
+                            *n_head_kv,
+                            hd,
+                            nr,
+                            *rope_base,
+                            mode,
+                            b,
+                        )
                         .map_err(map_e)?;
                 }
                 self.ops

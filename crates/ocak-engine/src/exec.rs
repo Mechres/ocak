@@ -47,6 +47,8 @@ pub struct SlotStep<'a> {
     pub page_table: &'a [u32],
     /// Recurrent-state slot of this sequence (hybrid models; see `Executor::slot_state_alloc`).
     pub rec_slot: usize,
+    /// RoPE position minus KV slot (M-RoPE models after an image; 0 otherwise).
+    pub rope_delta: i64,
 }
 
 #[cfg(feature = "hip")]

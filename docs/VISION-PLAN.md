@@ -1,7 +1,7 @@
 # Vision (Qwen3-VL) plan
 
-Status: done end to end for Qwen3-VL on Vulkan, HIP and the CPU (see Progress); open: slot batching for
-image requests.
+Status: done end to end for Qwen3-VL on Vulkan, HIP and the CPU (see Progress); nothing open (image requests also run
+in the batching slots and with prompt-lookup speculation).
 
 ## What already exists (reuse)
 
@@ -130,6 +130,12 @@ image requests.
   active; models with rope factors or hybrid layers reject a delta. The server test runs on HIP too (skipped
   without ROCm); 2B/4B/8B describe the test pictures correctly (HIP and Vulkan differ in greedy wording on text
   alone as well, since HIP quantizes activations).
+
+- **Slots and speculation done**: `ActiveSlot` carries its `rope_delta` and radix `cache_keys`; `SlotStep.rope_delta`
+  feeds the per-slot RoPE position in the Vulkan multi-slot path and a `slot_delta` buffer in the HIP kernel
+  `rope_slots_f32`. `generate` and `open_slot` reset the executor's delta first. Test
+  `image_slots_match_single_path` (2 images + a text request in slots vs the single path with lookup drafting,
+  Vulkan and HIP) passes.
 
 ## Risks / open questions
 

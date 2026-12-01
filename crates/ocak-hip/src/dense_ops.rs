@@ -1294,6 +1294,7 @@ extern "C" __global__ __launch_bounds__(256)
 void rope_slots_f32(
     float* __restrict__ x,
     const u32* __restrict__ slot_meta,
+    const int* __restrict__ slot_delta,
     u32 n_heads,
     u32 head_dim,
     u32 n_rot,
@@ -1308,7 +1309,7 @@ void rope_slots_f32(
     u32 t = blockIdx.y;
     if (t >= batch) return;
 
-    float pos = (float)slot_meta[2u * t];
+    float pos = (float)((int)slot_meta[2u * t] + slot_delta[t]);
     if (lid < half_rot) {
         float freq = powf(rope_base, -(2.0f * (float)lid) / (float)n_rot);
         float c, s;
@@ -2680,6 +2681,7 @@ impl HipDenseOps {
         stream: &HipStream,
         x: &HipBuffer,
         slot_meta: &HipBuffer,
+        slot_delta: &HipBuffer,
         n_heads: u32,
         head_dim: u32,
         n_rot: u32,
@@ -2689,6 +2691,7 @@ impl HipDenseOps {
     ) -> Result<(), HipError> {
         let mut xp = x.as_device_ptr();
         let mut mp = slot_meta.as_device_ptr();
+        let mut dp = slot_delta.as_device_ptr();
         let mut nh = n_heads;
         let mut hd = head_dim;
         let mut nr = n_rot;
@@ -2704,9 +2707,10 @@ impl HipDenseOps {
         if total == 0 || batch == 0 {
             return Ok(());
         }
-        let mut params: [*mut c_void; 8] = [
+        let mut params: [*mut c_void; 9] = [
             &mut xp as *mut _ as *mut c_void,
             &mut mp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
             &mut nh as *mut _ as *mut c_void,
             &mut hd as *mut _ as *mut c_void,
             &mut nr as *mut _ as *mut c_void,

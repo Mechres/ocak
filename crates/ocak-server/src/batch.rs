@@ -130,7 +130,7 @@ impl BatchCoordinator {
                     .unwrap_or_else(|e| e.into_inner())
                     .iter()
                     .any(|j| j.model_id == target_model);
-            if !active.engine.supports_multi_slot() || alone || !first_job.greq.images.is_empty() {
+            if !active.engine.supports_multi_slot() || alone {
                 let mut token_tx = first_job.token_tx;
                 let res = active.engine.generate(&first_job.greq, |_, piece| {
                     if piece.is_empty() {

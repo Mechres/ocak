@@ -1043,7 +1043,7 @@ impl Executor for VkExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if slots.is_empty() || slots.len() > self.prefill_max || self.rope_delta != 0 {
+        if slots.is_empty() || slots.len() > self.prefill_max {
             return Ok(None);
         }
         if self.cfg.is_hybrid {
@@ -1282,7 +1282,7 @@ impl Executor for VkExec {
                         *n_head_kv,
                         c.head_dim as u32,
                         c.n_rot as u32,
-                        s.pos as u32,
+                        (s.pos as i64 + s.rope_delta) as u32,
                         *rope_base,
                         c.rope_mode,
                     );

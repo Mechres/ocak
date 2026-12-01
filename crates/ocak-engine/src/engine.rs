@@ -763,6 +763,8 @@ impl NativeEngine {
     where
         F: FnMut(u32, &str) -> bool,
     {
+        // Slots opened earlier may have left a RoPE offset behind.
+        let _ = self.exec.set_rope_delta(0);
         let res = self.generate_impl(req, on_chunk);
         if !req.images.is_empty() {
             // The RoPE position offset of an image request must not leak into the next request.
@@ -988,7 +990,6 @@ impl NativeEngine {
         // batched pass as MTP drafts (lossless). Backs off while proposals keep being rejected.
         let mut lp_out: Vec<TokenLogprob> = Vec::new();
         let mut use_lookup = self.mtp.is_none()
-            && !has_images
             && !req.json_mode
             && req.thinking.is_none()
             && req.logprobs.is_none()
@@ -1622,10 +1623,9 @@ impl NativeEngine {
     /// Opens a continuous-batching decode slot: matches Radix KV prefix, prefills uncached prompt tokens,
     /// and returns an `ActiveSlot` ready for interleaved multi-slot `step_slots` calls.
     pub fn open_slot(&mut self, req: GenRequest) -> Result<ActiveSlot, EngineError> {
-        if !req.images.is_empty() {
-            return Err(EngineError::Unsupported(
-                "image requests are not served by the batched slot path".into(),
-            ));
+        let _ = self.exec.set_rope_delta(0);
+        if !req.images.is_empty() && self.cfg.is_hybrid {
+            return Err(EngineError::Unsupported("image requests on hybrid models".into()));
         }
         let mut tokens = self.tokenizer.encode(&req.prompt, true, req.parse_special);
         if tokens.is_empty() {
@@ -1635,7 +1635,25 @@ impl NativeEngine {
                 tokens.push(0);
             }
         }
-        let (tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx));
+        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx));
+        let spans = if req.images.is_empty() {
+            Vec::new()
+        } else {
+            self.expand_image_tokens(&mut tokens, &req.images)?
+        };
+        let has_images = !spans.is_empty();
+        let cache_keys: Vec<u32> = if has_images {
+            self.image_cache_keys(&tokens, &spans, &req.images)
+        } else {
+            Vec::new()
+        };
+        let slot_delta: i64 = spans
+            .iter()
+            .map(|sp| {
+                let img = &req.images[sp.image];
+                img.grid.0.max(img.grid.1) as i64 - img.main.len() as i64
+            })
+            .sum();
         if dropped > 0 {
             eprintln!(
                 "ocak: slot prompt trimmed from {} to {} tokens (max_ctx {})",
@@ -1662,7 +1680,13 @@ impl NativeEngine {
         } else {
             None
         };
-        let (cache_n, mut pages) = match self.match_prefix_for_prompt(&tokens) {
+        let matched = if has_images {
+            let pm = self.pager.match_prefix(&cache_keys[..cache_keys.len().saturating_sub(1)]);
+            Ok((pm.matched_tokens, pm.pages))
+        } else {
+            self.match_prefix_for_prompt(&tokens)
+        };
+        let (cache_n, mut pages) = match matched {
             Ok(v) => v,
             Err(e) => {
                 if let Some(id) = rec_slot {
@@ -1687,7 +1711,13 @@ impl NativeEngine {
             }
         }
         let t_prefill = Instant::now();
-        if cache_n < prompt_len {
+        if has_images {
+            if let Err(e) = self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n) {
+                self.pager.release(&pages);
+                let _ = self.exec.set_rope_delta(0);
+                return Err(e);
+            }
+        } else if cache_n < prompt_len {
             let snap_points = self.plan_snap_points(&tokens, cache_n);
             let mut bounds = snap_points;
             bounds.push(prompt_len);
@@ -1720,7 +1750,9 @@ impl NativeEngine {
         }
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
-        if !self.cfg.is_hybrid || self.rec_ok {
+        if has_images {
+            self.pager.insert_prefix(&cache_keys, &pages);
+        } else if !self.cfg.is_hybrid || self.rec_ok {
             self.pager.insert_prefix(&tokens, &pages);
         }
 
@@ -1761,6 +1793,8 @@ impl NativeEngine {
             rec_slot,
             lp_k: req.logprobs,
             logprobs: Vec::new(),
+            rope_delta: slot_delta,
+            cache_keys,
         })
     }
 
@@ -1857,6 +1891,7 @@ impl NativeEngine {
                         pos: s.tokens.len() - 1,
                         page_table: &s.pages,
                         rec_slot: s.rec_slot.unwrap_or(usize::MAX),
+                        rope_delta: s.rope_delta,
                     }
                 })
                 .collect();
@@ -1884,9 +1919,15 @@ impl NativeEngine {
             self.release_rec_slot(id);
         }
         if slot.pager_epoch == self.pager_epoch {
-            if !self.cfg.is_hybrid {
-                self.pager
-                    .insert_prefix(&slot.tokens[..slot.eval_len.min(slot.tokens.len())], &slot.pages);
+            let upto = slot.eval_len.min(slot.tokens.len());
+            if !slot.cache_keys.is_empty() {
+                if upto > slot.prompt_len {
+                    let mut keys = slot.cache_keys.clone();
+                    keys.extend_from_slice(&slot.tokens[slot.prompt_len..upto]);
+                    self.pager.insert_prefix(&keys, &slot.pages);
+                }
+            } else if !self.cfg.is_hybrid {
+                self.pager.insert_prefix(&slot.tokens[..upto], &slot.pages);
             }
             self.pager.release(&slot.pages);
         }
@@ -1946,6 +1987,10 @@ pub struct ActiveSlot {
     rec_slot: Option<usize>,
     lp_k: Option<usize>,
     logprobs: Vec<TokenLogprob>,
+    /// RoPE position minus KV slot of this sequence (images shift the text that follows them).
+    rope_delta: i64,
+    /// Radix keys of the prompt when it holds images (pad tokens replaced by content-derived ids); empty otherwise.
+    cache_keys: Vec<u32>,
 }
 
 impl ActiveSlot {
@@ -2133,6 +2178,7 @@ impl NativeEngine {
         if let Some(id) = s.rec_slot {
             self.exec.slot_state_load(id)?;
         }
+        self.exec.set_rope_delta(s.rope_delta)?;
         self.exec.forward(
             *s.tokens.last().unwrap(),
             s.tokens.len() - 1,
