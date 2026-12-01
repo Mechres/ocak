@@ -92,6 +92,25 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:8090/v1`, open the 
 ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_API_KEY=local claude
 ```
 
+### Windows (experimental)
+
+Windows builds target the **Vulkan** and **CPU** backends and have so far only been compiled in CI,
+not verified on real Windows GPU hardware. Prebuilt `.zip` files are attached to GitHub Releases;
+to build from source install the [Vulkan SDK](https://vulkan.lunarg.com/) (for `glslangValidator`)
+and run `cargo build --release`.
+
+```powershell
+.\ocak.exe hw
+.\ocakd.exe --models-dir C:\models --port 8090
+```
+
+- The HIP backend (ROCm) is Linux-only; on Windows Ocak uses Vulkan, which is slower for large
+  Mixture-of-Experts models such as Xing and Inkling.
+- GPU telemetry read from amdgpu sysfs is Linux-only, so power and temperature readings are not
+  available on Windows.
+- Config and caches live under `%USERPROFILE%` (used in place of `$HOME`).
+- Please report problems with your GPU/driver in a GitHub issue.
+
 ## Documentation
 
 | Document | Contents |
