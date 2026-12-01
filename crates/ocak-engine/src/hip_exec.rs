@@ -1980,7 +1980,8 @@ impl Executor for HipExec {
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         let meta = [token, pos as u32];
         self.set_step_meta(meta).map_err(map_e)?;
-        if std::env::var_os("OCAK_HIP_TRACE_LAYERS").is_some() {
+        // The kernel profiler synchronizes after every launch, which cannot be captured into a graph.
+        if std::env::var_os("OCAK_HIP_TRACE_LAYERS").is_some() || std::env::var_os("OCAK_HIP_PROFILE").is_some() {
             self.record_decode_step(&self.stream, false).map_err(map_e)?;
         } else {
             if self.graph_logits.is_none() {
@@ -2029,11 +2030,15 @@ impl Executor for HipExec {
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         let meta = [token, pos as u32];
         self.set_step_meta(meta).map_err(map_e)?;
-        if self.graph_argmax.is_none() {
-            let g = self.stream.capture_graph(|s| self.record_decode_step(s, true)).map_err(map_e)?;
-            self.graph_argmax = Some(g);
+        if std::env::var_os("OCAK_HIP_PROFILE").is_some() {
+            self.record_decode_step(&self.stream, true).map_err(map_e)?;
+        } else {
+            if self.graph_argmax.is_none() {
+                let g = self.stream.capture_graph(|s| self.record_decode_step(s, true)).map_err(map_e)?;
+                self.graph_argmax = Some(g);
+            }
+            self.graph_argmax.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
         }
-        self.graph_argmax.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
         self.stream.synchronize().map_err(map_e)?;
         let mut idx = [0u32; 1];
         self.argmax_out.download(bytemuck::cast_slice_mut(&mut idx)).map_err(map_e)?;
@@ -2229,6 +2234,10 @@ impl Executor for HipExec {
         pos0: usize,
         page_table: &[u32],
     ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
+        // The kernel profiler cannot run under graph capture: decline speculative verify so decode is plain.
+        if std::env::var_os("OCAK_HIP_PROFILE").is_some() {
+            return Ok(None);
+        }
         let n = tokens.len();
         if !(2..=MAX_VERIFY).contains(&n) {
             return Ok(None);
@@ -2290,6 +2299,10 @@ impl Executor for HipExec {
         pos0: usize,
         page_table: &[u32],
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
+        // The kernel profiler cannot run under graph capture: decline speculative verify so decode is plain.
+        if std::env::var_os("OCAK_HIP_PROFILE").is_some() {
+            return Ok(None);
+        }
         let n = tokens.len();
         if !(2..=MAX_VERIFY).contains(&n) {
             return Ok(None);

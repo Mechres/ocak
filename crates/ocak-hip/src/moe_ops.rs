@@ -1070,6 +1070,70 @@ void qmvid_q8_iq3_xxs_b32(
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
 }
 
+// IQ3_S counterpart of `qmvid_q8_iq3_xxs_b32` (grid in LDS: global table words 1280..1791).
+__device__ __forceinline__ u32 moe_byte_at(const u32* __restrict__ w32, u32 byte_off) {
+    return (w32[byte_off >> 2] >> ((byte_off & 3u) << 3)) & 0xFFu;
+}
+
+__device__ __forceinline__ void dqi32_moe_iq3_s(
+    const u32* __restrict__ w32, const u32* __restrict__ stab,
+    u32 rb, u32 blk, u32 q[8], float& d
+) {
+    u32 ib = blk & 7u;
+    u32 b = rb + (blk >> 3) * 110u;
+    u32 o = b + 2u + ib * 8u;
+    u32 w0 = bytes4(w32, o), w1 = bytes4(w32, o + 4u);
+    u32 sgw = bytes4(w32, b + 74u + ib * 4u);
+    u32 qh = moe_byte_at(w32, b + 66u + ib);
+    u32 sc = moe_byte_at(w32, b + 106u + (ib >> 1));
+    d = f16at(w32, b) * (float)(1u + 2u * (((ib & 1u) == 0u) ? (sc & 0xFu) : (sc >> 4)));
+    #pragma unroll
+    for (u32 l = 0u; l < 4u; l++) {
+        u32 ww = (l < 2u) ? w0 : w1;
+        u32 sh = 16u * (l & 1u);
+        u32 i1 = ((ww >> sh) & 0xFFu) | ((qh << (8u - 2u * l)) & 256u);
+        u32 i2 = ((ww >> (sh + 8u)) & 0xFFu) | ((qh << (7u - 2u * l)) & 256u);
+        u32 sg = (sgw >> (8u * l)) & 0xFFu;
+        q[2u * l]      = apply_signs4(stab[i1], sg);
+        q[2u * l + 1u] = apply_signs4(stab[i2], sg >> 4);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(512)
+void qmvid_q8_iq3_s_b32(
+    const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
+    float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ ids,
+    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk
+) {
+    __shared__ u32 stab[512];
+    u32 tid = threadIdx.x;
+    u32 lid = threadIdx.y * 32u + tid;
+    stab[lid] = tbl[1280u + lid];
+    lds_barrier();
+    u32 row = blockIdx.x * 16u + threadIdx.y;
+    u32 s = blockIdx.y;
+    float acc = 0.0f;
+    if (row < m) {
+        const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+        u32 rb = row * row_bytes;
+        u32 kblocks = k >> 5;
+        u32 xb0 = s * x_stride_blk;
+        for (u32 blk = tid; blk < kblocks; blk += 32u) {
+            u32 q[8]; float d;
+            dqi32_moe_iq3_s(w32, stab, rb, blk, q, d);
+            u32x4 xa = xq4[(xb0 + blk) * 2u];
+            u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+            i32 sd = sdot4_zero(q[0], xa.x);
+            sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+            sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+            acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+}
+
 // 32-weight-per-lane indexed-expert matvecs for Q8_0 and NVFP4 (same structure as `qmvid_q8_iq3_xxs_b32`, no table).
 // Grid: (m.div_ceil(4), count, 1), Block: (32, 4, 1). Requires a 4-byte aligned `slice_bytes`.
 __device__ __forceinline__ void dqi32_moe_q8_0(
@@ -2257,6 +2321,7 @@ pub struct HipMoeOps {
     qmvid_q8_q8_0_b32: HipFunction,
     qmvid_q8_iq3_xxs: HipFunction,
     qmvid_q8_iq3_xxs_b32: HipFunction,
+    qmvid_q8_iq3_s_b32: HipFunction,
     qmvid_q8_iq3_s: HipFunction,
     qmvid_q8_q8_0: HipFunction,
     qmvid_q8_q6_k: HipFunction,
@@ -2308,6 +2373,7 @@ impl HipMoeOps {
             qmvid_q8_q8_0_b32: module.function("qmvid_q8_q8_0_b32")?,
             qmvid_q8_iq3_xxs: module.function("qmvid_q8_iq3_xxs")?,
             qmvid_q8_iq3_xxs_b32: module.function("qmvid_q8_iq3_xxs_b32")?,
+            qmvid_q8_iq3_s_b32: module.function("qmvid_q8_iq3_s_b32")?,
             qmvid_q8_iq3_s: module.function("qmvid_q8_iq3_s")?,
             qmvid_q8_q8_0: module.function("qmvid_q8_q8_0")?,
             qmvid_q8_q6_k: module.function("qmvid_q8_q6_k")?,
@@ -2869,6 +2935,13 @@ impl HipMoeOps {
                 &self.qmvid_q8_q8_0_b32
             };
             return unsafe { f.launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params) }.map(|_| true);
+        }
+        if ty == HipWType::IQ3S && k.is_multiple_of(32) && slice_bytes.is_multiple_of(4) {
+            return unsafe {
+                self.qmvid_q8_iq3_s_b32
+                    .launch(stream, (m.div_ceil(16), count, 1), (32, 16, 1), 0, &mut params)
+            }
+            .map(|_| true);
         }
         if ty == HipWType::IQ3XXS && k.is_multiple_of(32) && slice_bytes.is_multiple_of(4) {
             // 32-weight block decoder with the table in LDS (16 rows per workgroup).
