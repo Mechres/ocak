@@ -2,7 +2,6 @@
 //! A cached digest is trusted only when the stat tuple still matches.
 use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +42,25 @@ pub fn cached_sha256(model: &Path) -> Option<String> {
     }
     let rec = parse_digest(&std::fs::read_to_string(path).ok()?)?;
     let md = std::fs::metadata(model).ok()?;
-    (rec.size == md.len() && rec.mtime_sec == md.mtime() && rec.mtime_nsec == md.mtime_nsec() && rec.ino == md.ino() && rec.dev == md.dev())
-        .then_some(rec.sha256)
+    (rec.size == md.len() && (rec.mtime_sec, rec.mtime_nsec, rec.ino, rec.dev) == stat_tuple(&md)).then_some(rec.sha256)
+}
+
+/// `(mtime_sec, mtime_nsec, inode, device)`. Windows has no stable inode/device in std, so those
+/// are 0 there and the size + mtime pair carries the check.
+#[cfg(unix)]
+fn stat_tuple(md: &std::fs::Metadata) -> (i64, i64, u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (md.mtime(), md.mtime_nsec(), md.ino(), md.dev())
+}
+
+#[cfg(not(unix))]
+fn stat_tuple(md: &std::fs::Metadata) -> (i64, i64, u64, u64) {
+    let d = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    (d.as_secs() as i64, d.subsec_nanos() as i64, 0, 0)
 }
 
 pub fn compute_sha256(path: &Path) -> std::io::Result<String> {

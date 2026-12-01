@@ -42,3 +42,21 @@ jobs:
         run: |
           cargo test --workspace --exclude ocak-vk --exclude ocak-server
           cargo test -p ocak-server --lib loopback
+
+  windows-build:
+    # Vulkan + CPU only: the HIP backend dlopens Linux ROCm libraries and falls back to Vulkan here.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: humbletim/setup-vulkan-sdk@v1.2.1
+        with:
+          vulkan-query-version: 1.4.309.0
+          vulkan-components: Vulkan-Headers, Vulkan-Loader, SPIRV-Tools, Glslang, Shaderc
+          vulkan-use-cache: true
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
+      - name: Build
+        run: cargo build --release -p ocak-cli
+      - name: Unit tests (non-GPU crates)
+        run: cargo test --workspace --exclude ocak-vk --exclude ocak-server --exclude ocak-engine

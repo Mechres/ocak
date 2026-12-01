@@ -137,6 +137,13 @@ fn top_k_str(logits: &[f32], tok: &ocak_tok::Tokenizer, k: usize) -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Windows has no $HOME; the rest of the workspace derives config/cache paths from it.
+    #[cfg(windows)]
+    if std::env::var_os("HOME").is_none() {
+        if let Some(p) = std::env::var_os("USERPROFILE") {
+            std::env::set_var("HOME", p);
+        }
+    }
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Hw => {

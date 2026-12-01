@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y glslc libvulkan-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
+      - run: cargo build --profile dist -p ocak-cli
+      - name: Package
+        run: |
+          mkdir dist-out && cp target/dist/ocak target/dist/ocakd LICENSE README.md dist-out/
+          tar -C dist-out -czf ocak-${{ github.ref_name }}-x86_64-linux.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: "*.tar.gz" }
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: humbletim/setup-vulkan-sdk@v1.2.1
+        with:
+          vulkan-query-version: 1.4.309.0
+          vulkan-components: Vulkan-Headers, Vulkan-Loader, SPIRV-Tools, Glslang, Shaderc
+          vulkan-use-cache: true
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
+      - run: cargo build --profile dist -p ocak-cli
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist-out | Out-Null
+          Copy-Item target/dist/ocak.exe, target/dist/ocakd.exe, LICENSE, README.md dist-out/
+          Compress-Archive -Path dist-out/* -DestinationPath ocak-${{ github.ref_name }}-x86_64-windows.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: "*.zip" }
+
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts, merge-multiple: true }
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

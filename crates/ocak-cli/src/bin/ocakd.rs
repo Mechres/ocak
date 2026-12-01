@@ -42,6 +42,13 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Windows has no $HOME; the rest of the workspace derives config/cache paths from it.
+    #[cfg(windows)]
+    if std::env::var_os("HOME").is_none() {
+        if let Some(p) = std::env::var_os("USERPROFILE") {
+            std::env::set_var("HOME", p);
+        }
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
