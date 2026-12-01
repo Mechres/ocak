@@ -1244,6 +1244,14 @@ impl Executor for VkExec {
         }
     }
 
+    fn prefill_chunk_tokens(&self) -> usize {
+        std::env::var("OCAK_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(self.prefill_chunk)
+            .clamp(1, self.prefill_max)
+    }
+
     fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
         if !self.cfg.is_hybrid {
             return Ok(false);

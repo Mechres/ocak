@@ -28,6 +28,15 @@ pub struct BatchJob {
     pub done_tx: oneshot::Sender<Result<GenResult, String>>,
 }
 
+/// Prompt tokens per decode step for a chunked prompt: the executor's native chunk by default (bit-identical to
+/// unchunked evaluation); `OCAK_BATCH_PREFILL_CHUNK=<n>` caps it lower for smaller stalls at the cost of
+/// slightly different rounding.
+fn prefill_chunk(native: usize) -> usize {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| std::env::var("OCAK_BATCH_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()));
+    cap.map_or(native, |c: usize| c.clamp(1, native))
+}
+
 pub struct BatchCoordinator {
     queue: Mutex<VecDeque<BatchJob>>,
     running: AtomicBool,
@@ -87,9 +96,6 @@ impl BatchCoordinator {
             lp_tx: Option<mpsc::UnboundedSender<TokenLogprob>>,
             done_tx: oneshot::Sender<Result<GenResult, String>>,
         }
-        /// Prompt tokens evaluated per decode step for an admitted request: long prompts no longer stall the
-        /// slots that are already streaming (head-of-line blocking), at the cost of a slightly slower prefill.
-        const PREFILL_CHUNK: usize = 256;
 
         struct LiveJob {
             slot: ActiveSlot,
@@ -227,6 +233,18 @@ impl BatchCoordinator {
                         lp_tx,
                         done_tx,
                     } = job;
+                    // A pending hybrid prompt owns the executor's working recurrent state: nothing else that touches it
+                    // (another prompt, an image request) may start until it completes.
+                    if active.engine.chunked_prefill_exclusive() && !pending.is_empty() {
+                        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_front(BatchJob {
+                            model_id,
+                            greq,
+                            token_tx,
+                            lp_tx,
+                            done_tx,
+                        });
+                        break;
+                    }
                     // While other slots stream, evaluate this prompt in chunks between their decode steps.
                     if (!live.is_empty() || !pending.is_empty()) && active.engine.can_chunk_prefill(&greq) {
                         match active.engine.begin_slot_chunked(greq.clone()) {
@@ -237,6 +255,17 @@ impl BatchCoordinator {
                                     lp_tx,
                                     done_tx,
                                 });
+                            }
+                            Err(ocak_engine::EngineError::SlotsBusy) => {
+                                // No device memory for another hybrid sequence: wait for a slot to finish.
+                                self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_front(BatchJob {
+                                    model_id,
+                                    greq,
+                                    token_tx,
+                                    lp_tx,
+                                    done_tx,
+                                });
+                                break;
                             }
                             Err(e) => {
                                 let _ = done_tx.send(Err(e.to_string()));
@@ -284,7 +313,9 @@ impl BatchCoordinator {
                         let pj = pending.remove(0);
                         active.engine.abort_pending(pj.slot);
                     } else {
-                        let adv = active.engine.advance_prefill(&mut pending[0].slot, PREFILL_CHUNK);
+                        let adv = // One executor prefill chunk per decode step: long prompts no longer stall the slots that are already
+                        // streaming (head-of-line blocking), and the result is bit-identical to unchunked evaluation.
+                        active.engine.advance_prefill(&mut pending[0].slot, prefill_chunk(active.engine.prefill_chunk_hint()));
                         match adv {
                             Ok(false) => {}
                             Ok(true) => {

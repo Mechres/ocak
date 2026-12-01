@@ -218,6 +218,8 @@ pub struct NativeEngine {
     /// Free recurrent-state slot ids for hybrid multi-slot decoding.
     rec_slot_free: Vec<usize>,
     rec_slot_next: usize,
+    /// A hybrid prompt is being evaluated chunk by chunk and owns the executor's working recurrent state.
+    hybrid_pending: bool,
     prompt_lookup: bool,
     /// Drafted tokens per verify whose state is reserved (speculative decoding limit).
     verify_cap: usize,
@@ -493,6 +495,7 @@ impl NativeEngine {
             rec_min: rec_min_tokens(),
             rec_slot_free: Vec::new(),
             rec_slot_next: 0,
+            hybrid_pending: false,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
             max_ctx,
@@ -1836,10 +1839,23 @@ impl NativeEngine {
     }
 
     /// Whether `begin_slot_chunked` can interleave this request's prompt evaluation with other slots' decode
-    /// steps: text-only requests on non-hybrid models (a half-evaluated prompt then lives only in its own KV
-    /// pages; hybrid recurrent state and image rope offsets are shared executor state), with multi-slot decode.
+    /// steps: text-only requests (image rope offsets are shared executor state) on models with multi-slot decode.
+    /// A non-hybrid half-evaluated prompt lives only in its own KV pages. A hybrid one also owns the executor's
+    /// working recurrent state (multi-slot decode uses the per-slot state buffers instead), so at most one may be
+    /// pending at a time: see `chunked_prefill_exclusive`.
     pub fn can_chunk_prefill(&self, req: &GenRequest) -> bool {
-        !self.cfg.is_hybrid && req.images.is_empty() && self.supports_multi_slot()
+        req.images.is_empty() && self.supports_multi_slot() && !self.hybrid_pending
+    }
+
+    /// Prompt tokens to evaluate per `advance_prefill` call: the executor's own prefill chunk, so a chunked prompt is
+    /// computed exactly as an unchunked one would be (same chunk boundaries, bit-identical results).
+    pub fn prefill_chunk_hint(&self) -> usize {
+        self.exec.prefill_chunk_tokens()
+    }
+
+    /// True when only one chunked prompt may be pending at a time (hybrid models).
+    pub fn chunked_prefill_exclusive(&self) -> bool {
+        self.cfg.is_hybrid
     }
 
     /// Starts a slot whose prompt is evaluated in chunks by `advance_prefill`. Only valid when
@@ -1848,8 +1864,16 @@ impl NativeEngine {
         debug_assert!(self.can_chunk_prefill(&req));
         let _ = self.exec.set_rope_delta(0);
         let prep = self.prepare_slot(&req)?;
+        // Chunks stop at the recurrent-state snapshot points so the prefix cache keeps getting its snapshots.
+        let mut bounds = self.plan_snap_points(&prep.tokens, prep.cache_n);
+        bounds.push(prep.prompt_len);
+        if self.cfg.is_hybrid {
+            self.hybrid_pending = true;
+        }
         Ok(PendingSlot {
             next: prep.cache_n,
+            bounds,
+            bound_idx: 0,
             prep,
             req,
             prefill_ms: 0.0,
@@ -1864,7 +1888,11 @@ impl NativeEngine {
         if p.next >= prompt_len {
             return Ok(true);
         }
-        let end = (p.next + max_tokens.max(1)).min(prompt_len);
+        while p.bounds.get(p.bound_idx).is_some_and(|&b| b <= p.next) {
+            p.bound_idx += 1;
+        }
+        let limit = p.bounds.get(p.bound_idx).copied().unwrap_or(prompt_len);
+        let end = (p.next + max_tokens.max(1)).min(limit);
         let is_last = end == prompt_len;
         let t0 = Instant::now();
         let out = Out {
@@ -1875,17 +1903,23 @@ impl NativeEngine {
         p.prefill_ms += t0.elapsed().as_secs_f64() * 1000.0;
         r?;
         p.next = end;
+        if !is_last && p.bounds.get(p.bound_idx) == Some(&end) {
+            self.store_snapshot(&p.prep.tokens, end);
+            p.bound_idx += 1;
+        }
         Ok(is_last)
     }
 
     /// Completes a pending slot whose prompt has been fully evaluated.
     pub fn finish_slot(&mut self, p: PendingSlot) -> Result<ActiveSlot, EngineError> {
         debug_assert!(p.next >= p.prep.prompt_len);
+        self.hybrid_pending = false;
         self.finish_slot_open(&p.req, p.prep, p.prefill_ms)
     }
 
     /// Drops a pending slot (client went away or an error elsewhere), freeing its KV pages.
     pub fn abort_pending(&mut self, p: PendingSlot) {
+        self.hybrid_pending = false;
         self.pager.release(&p.prep.pages);
         if let Some(id) = p.prep.rec_slot {
             self.release_rec_slot(id);
@@ -2144,6 +2178,9 @@ pub struct PendingSlot {
     prep: PreparedSlot,
     req: GenRequest,
     next: usize,
+    /// Positions where the evaluation must stop to capture a recurrent-state snapshot, then the prompt end.
+    bounds: Vec<usize>,
+    bound_idx: usize,
     prefill_ms: f64,
 }
 
@@ -2367,6 +2404,11 @@ impl NativeEngine {
 
     /// One decode step for a single slot through the working state (hybrid: slot state in/out).
     fn forward_one_slot(&mut self, s: &mut ActiveSlot) -> Result<(), EngineError> {
+        // A chunked hybrid prompt in progress owns the working recurrent state: park it while this slot uses it.
+        let parked = if self.hybrid_pending { self.exec.export_recurrent()? } else { None };
+        if self.hybrid_pending && parked.is_none() {
+            return Err(EngineError::Backend("cannot park the recurrent state of a pending prompt".into()));
+        }
         if let Some(id) = s.rec_slot {
             self.exec.slot_state_load(id)?;
         }
@@ -2385,6 +2427,9 @@ impl NativeEngine {
         }
         s.logits.copy_from_slice(self.exec.logits());
         s.eval_len = s.tokens.len();
+        if let Some(state) = parked {
+            self.exec.import_recurrent(&state)?;
+        }
         Ok(())
     }
 }

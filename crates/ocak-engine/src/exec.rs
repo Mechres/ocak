@@ -185,6 +185,11 @@ pub trait Executor: Send {
     }
     /// Hybrid models: reserves device memory for sequence-slot `id`'s own recurrent state so several
     /// sequences can be decoded together. False when unsupported or the memory is not available.
+    /// Tokens per internal prefill chunk of `forward_batch`. Chunking a prompt into pieces of this size (aligned to
+    /// the same start position) reproduces exactly what one `forward_batch` call over the whole prompt computes.
+    fn prefill_chunk_tokens(&self) -> usize {
+        256
+    }
     fn slot_state_alloc(&mut self, _id: usize) -> Result<bool, EngineError> {
         Ok(false)
     }

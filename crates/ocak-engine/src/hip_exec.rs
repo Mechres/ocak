@@ -2430,6 +2430,10 @@ impl Executor for HipExec {
         }
     }
 
+    fn prefill_chunk_tokens(&self) -> usize {
+        self.prefill_batch
+    }
+
     fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
         if !self.cfg.is_hybrid {
             return Ok(false);
