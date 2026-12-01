@@ -193,9 +193,13 @@ impl AppState {
     /// Stops all llama-server bridge processes (called on shutdown: `AppState` itself is kept
     /// alive by background tasks, so the handles' `Drop` would never run).
     pub async fn shutdown(&self) {
-        for (_, mut h) in self.bridges.lock().await.drain() {
-            h.stop();
-        }
+        let handles: Vec<_> = self.bridges.lock().await.drain().map(|(_, h)| h).collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            for mut h in handles {
+                h.stop();
+            }
+        })
+        .await;
     }
 
     pub fn new(cfg: ServerConfig) -> Arc<Self> {
@@ -311,11 +315,9 @@ impl AppState {
                 *asr = None;
             }
         }
-        {
-            let mut br = self.bridges.lock().await;
-            if let Some(mut h) = br.remove(id) {
-                h.stop();
-            }
+        let handle = self.bridges.lock().await.remove(id);
+        if let Some(mut h) = handle {
+            let _ = tokio::task::spawn_blocking(move || h.stop()).await;
         }
         let mut g = self.governor.lock().await;
         g.set_state(id, 0, ModelResidencyState::WarmSleep, Instant::now());

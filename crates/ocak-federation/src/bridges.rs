@@ -236,6 +236,9 @@ impl ChunkedDecoder {
                 ChunkState::Done => break,
                 ChunkState::Size => {
                     let Some(eol) = self.buf.windows(2).position(|w| w == b"\r\n") else {
+                        if self.buf.len() > 4096 {
+                            return Err("chunk size line too long".into());
+                        }
                         break;
                     };
                     let line = String::from_utf8_lossy(&self.buf[..eol]).into_owned();
@@ -259,6 +262,9 @@ impl ChunkedDecoder {
                 ChunkState::DataCrlf => {
                     if self.buf.len() < 2 {
                         break;
+                    }
+                    if &self.buf[..2] != b"\r\n" {
+                        return Err("malformed chunk terminator".into());
                     }
                     self.buf.drain(..2);
                     self.state = ChunkState::Size;
@@ -516,11 +522,12 @@ fn decode_chunked(mut b: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(out);
         }
-        if b.len() < size + 2 || &b[size..size + 2] != b"\r\n" {
+        let end = size.checked_add(2).ok_or("malformed chunk size")?;
+        if b.len() < end || &b[size..end] != b"\r\n" {
             return Err("truncated chunked body".into());
         }
         out.extend_from_slice(&b[..size]);
-        b = &b[size + 2..];
+        b = &b[end..];
     }
 }
 

@@ -56,9 +56,12 @@ pub(crate) async fn ocak_load(State(st): State<Arc<AppState>>, AxPath(id): AxPat
     }
 }
 
-pub(crate) async fn ocak_sleep(State(st): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Json<Value> {
+pub(crate) async fn ocak_sleep(State(st): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
+    if st.find_model(&id).is_none() {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("unknown model '{id}'") }))).into_response();
+    }
     st.sleep_model(&id).await;
-    Json(json!({ "status": "warm_sleep", "model": id }))
+    Json(json!({ "status": "warm_sleep", "model": id })).into_response()
 }
 
 pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> String {

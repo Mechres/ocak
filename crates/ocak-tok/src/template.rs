@@ -341,6 +341,8 @@ impl JinjaTemplate {
         let mut env = minijinja::Environment::new();
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.set_trim_blocks(true);
+        // Chat templates come from untrusted GGUF metadata: bound their execution.
+        env.set_fuel(Some(5_000_000));
         env.set_lstrip_blocks(true);
         env.add_function("raise_exception", |msg: String| -> Result<String, minijinja::Error> {
             Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, msg))

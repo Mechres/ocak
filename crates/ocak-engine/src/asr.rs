@@ -100,10 +100,21 @@ pub fn parse_wav_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
             "unsupported WAV format={audio_fmt} bits={bits_per_sample} (expected 16-bit PCM or 32-bit float)"
         )));
     }
+    const MAX_OUT_SAMPLES: usize = 16000 * 600; // 10 min max audio
+    for v in mono.iter_mut() {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
     if sample_rate == 16000 || mono.is_empty() {
+        if mono.len() > MAX_OUT_SAMPLES {
+            return Err(EngineError::Unsupported(format!(
+                "WAV audio too long ({} samples > {MAX_OUT_SAMPLES})",
+                mono.len()
+            )));
+        }
         return Ok(mono);
     }
-    const MAX_OUT_SAMPLES: usize = 16000 * 600; // 10 min max audio
     let ratio = sample_rate as f64 / 16000.0;
     let out_len = ((mono.len() as f64) / ratio).round() as usize;
     if out_len > MAX_OUT_SAMPLES {

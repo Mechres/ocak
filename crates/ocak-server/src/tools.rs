@@ -187,7 +187,7 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef]) {
 
 fn value_content_to_string(v: Option<&Value>) -> String {
     match v {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => crate::vision::clean_text(s),
         Some(Value::Array(arr)) => parts_to_string(arr),
         _ => String::new(),
     }
@@ -250,10 +250,10 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef]) -> Vec<ChatMessage>
                         if !content.is_empty() {
                             content.push('\n');
                         }
-                        content.push_str(&format!(
+                        content.push_str(&crate::vision::clean_text(&format!(
                             "<tool_call>\n{}\n</tool_call>",
                             json!({ "name": name, "arguments": args })
-                        ));
+                        )));
                     }
                 }
             }
@@ -271,10 +271,11 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
     let mut out = Vec::new();
     if let Some(sys) = system {
         let s = match sys {
-            Value::String(s) => s.clone(),
+            Value::String(s) => crate::vision::clean_text(s),
             Value::Array(a) => a
                 .iter()
                 .filter_map(|v| v.get("text").and_then(|t| t.as_str()))
+                .map(crate::vision::clean_text)
                 .collect::<Vec<_>>()
                 .join("\n"),
             _ => String::new(),
@@ -289,7 +290,7 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
     for m in messages {
         let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
         let content = match m.get("content") {
-            Some(Value::String(s)) => s.clone(),
+            Some(Value::String(s)) => crate::vision::clean_text(s),
             Some(Value::Array(arr)) => {
                 let mut parts = Vec::new();
                 for b in arr {
@@ -297,10 +298,10 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
                         Some("tool_use") => {
                             if let Some(name) = b.get("name").and_then(|v| v.as_str()) {
                                 let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
-                                parts.push(format!(
+                                parts.push(crate::vision::clean_text(&format!(
                                     "<tool_call>\n{}\n</tool_call>",
                                     json!({ "name": name, "arguments": input })
-                                ));
+                                )));
                             }
                         }
                         Some("tool_result") => {
@@ -310,7 +311,7 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
                         Some("image") => parts.push(crate::vision::IMAGE_PLACEHOLDER.to_string()),
                         _ => {
                             if let Some(t) = b.get("text").or_else(|| b.get("content")).and_then(|t| t.as_str()) {
-                                parts.push(t.to_string());
+                                parts.push(crate::vision::clean_text(t));
                             }
                         }
                     }

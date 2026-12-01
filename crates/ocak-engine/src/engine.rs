@@ -552,7 +552,32 @@ impl NativeEngine {
         self.pager.stats()
     }
     /// Persists all cached KV prefixes into a compressed disk cache.
+    /// Whether every KV-writing layer has the same `(n_head_kv, head_dim)`. The disk KV cache stores one
+    /// uniform row width per layer, so mixed-geometry models (Gemma 4) cannot use it.
+    fn kv_geometry_uniform(&self) -> bool {
+        let mut geom = None;
+        for k in &self.cfg.layer_kinds {
+            if let crate::config::LayerKind::FullAttn {
+                n_head_kv,
+                head_dim,
+                writes_kv: true,
+                ..
+            } = *k
+            {
+                match geom {
+                    None => geom = Some((n_head_kv, head_dim)),
+                    Some(g) if g != (n_head_kv, head_dim) => return false,
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
     pub fn save_kv_cache(&self, path: &Path) -> Result<usize, EngineError> {
+        if self.cfg.is_hybrid || !self.kv_geometry_uniform() {
+            return Ok(0);
+        }
         let mut cache = KvFileCache::open(path, 512 * 1024 * 1024, &self.kv_cache_id());
         let kv_dim = self.cfg.kv_dim();
         let per_layer = 2 * PAGE_TOKENS * kv_dim;
@@ -601,8 +626,9 @@ impl NativeEngine {
     /// every page lands under the node for its own token range; restoring stops at the first
     /// missing depth.
     pub fn load_kv_cache(&mut self, path: &Path, tokens: &[u32]) -> Result<usize, EngineError> {
-        if self.cfg.is_hybrid {
-            // Hybrid models never reuse KV prefixes (their recurrent state is not cached).
+        if self.cfg.is_hybrid || !self.kv_geometry_uniform() {
+            // Hybrid models never reuse KV prefixes (their recurrent state is not cached); mixed-geometry
+            // models (Gemma 4) have no uniform page layout to restore into.
             return Ok(0);
         }
         let cache = KvFileCache::open(path, 512 * 1024 * 1024, &self.kv_cache_id());
