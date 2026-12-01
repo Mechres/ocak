@@ -337,11 +337,21 @@ impl ModelConfig {
                 return Err(EngineError::Unsupported("gemma4 attention layout".into()));
             }
             let mut kv_idx_of = vec![0usize; n_layer];
+            // Shared-KV layers read the last KV-writing layer of their own kind (sliding / global).
+            let last_swa_src = (0..kv_from_start).rev().find(|&i| pat[i] != 0);
+            let last_full_src = (0..kv_from_start).rev().find(|&i| pat[i] == 0);
             for i in 0..n_layer {
                 let is_swa = pat[i] != 0;
                 let hd = if is_swa { hd_swa } else { head_dim };
                 let writes_kv = i < kv_from_start;
-                let src = if writes_kv { i } else { kv_from_start - if is_swa { 2 } else { 1 } };
+                let src = if writes_kv {
+                    i
+                } else {
+                    match if is_swa { last_swa_src } else { last_full_src } {
+                        Some(src) => src,
+                        None => return Err(EngineError::Unsupported("gemma4 shared-KV layout".into())),
+                    }
+                };
                 if writes_kv {
                     kv_idx_of[i] = n_kv_layers;
                     n_kv_layers += 1;

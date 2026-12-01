@@ -2888,6 +2888,11 @@ impl HipMoeOps {
         eps: f32,
         n_tok: u32,
     ) -> Result<(), HipError> {
+        if hd != 128 {
+            return Err(HipError::InvalidArg(format!(
+                "inkling_kv_store invalid hd={hd} (kernels are sized for 128)"
+            )));
+        }
         let mut kp = kc.as_device_ptr();
         let mut vp = vc.as_device_ptr();
         let mut kcp = kcache.as_device_ptr();
@@ -2964,8 +2969,10 @@ impl HipMoeOps {
         if n_rel > 32 {
             return Err(HipError::InvalidArg(format!("inkling_attn n_rel={n_rel} > 32")));
         }
-        if hd == 0 || hd > 128 || !hd.is_multiple_of(2) {
-            return Err(HipError::InvalidArg(format!("inkling_attn invalid hd={hd} (must be even 2..=128)")));
+        if hd != 128 {
+            return Err(HipError::InvalidArg(format!(
+                "inkling_attn invalid hd={hd} (kernels are sized for 128)"
+            )));
         }
         if n_head_kv == 0 || n_head == 0 || !n_head.is_multiple_of(n_head_kv) {
             return Err(HipError::InvalidArg(format!("inkling_attn invalid heads {n_head}/{n_head_kv}")));
@@ -3077,9 +3084,9 @@ impl HipMoeOps {
         if n_rel > 32 {
             return Err(HipError::InvalidArg(format!("inkling_attn_batch n_rel={n_rel} > 32")));
         }
-        if hd == 0 || hd > 128 || !hd.is_multiple_of(2) {
+        if hd != 128 {
             return Err(HipError::InvalidArg(format!(
-                "inkling_attn_batch invalid hd={hd} (must be even 2..=128)"
+                "inkling_attn_batch invalid hd={hd} (kernels are sized for 128)"
             )));
         }
         if n_head_kv == 0 || n_head == 0 || !n_head.is_multiple_of(n_head_kv) {
