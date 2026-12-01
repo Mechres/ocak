@@ -312,7 +312,31 @@ impl VkContext {
             };
             let queue = device.get_device_queue(qf, 0);
 
-            let pipelines = Pipelines::create(&device, use_push_desc, has_mixed_dot, sg_policy)?;
+            // Persistent pipeline cache (keyed by the driver's cache UUID): skips shader recompilation on
+            // drivers without their own disk cache. The driver validates the blob header, so stale or
+            // foreign data is ignored; any I/O failure just means no cache.
+            let cache_path = pipeline_cache_path(&instance, phys);
+            let initial = cache_path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+            let cache = device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), None)
+                .or_else(|_| device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))
+                .unwrap_or(vk::PipelineCache::null());
+            let pipelines = Pipelines::create(&device, use_push_desc, has_mixed_dot, sg_policy, cache);
+            if cache != vk::PipelineCache::null() {
+                if let (Ok(data), Some(path)) = (device.get_pipeline_cache_data(cache), cache_path.as_ref()) {
+                    if !data.is_empty() && data.len() != initial.len() {
+                        if let Some(dir) = path.parent() {
+                            let _ = std::fs::create_dir_all(dir);
+                        }
+                        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+                        if std::fs::write(&tmp, &data).is_ok() {
+                            let _ = std::fs::rename(&tmp, path);
+                        }
+                    }
+                }
+                device.destroy_pipeline_cache(cache, None);
+            }
+            let pipelines = pipelines?;
 
             let cmd_pool = device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -804,4 +828,19 @@ impl Drop for VkContext {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+/// `$XDG_CACHE_HOME/ocak/vk/pipeline-cache-<driver cache UUID>.bin` (or `~/.cache/...`); `None` when no cache
+/// directory can be determined. Disabled with `OCAK_VK_PIPELINE_CACHE=0`.
+fn pipeline_cache_path(instance: &ash::Instance, phys: vk::PhysicalDevice) -> Option<std::path::PathBuf> {
+    if std::env::var("OCAK_VK_PIPELINE_CACHE").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
+    let props = unsafe { instance.get_physical_device_properties(phys) };
+    let uuid: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
+    Some(base.join("ocak").join("vk").join(format!("pipeline-cache-{uuid}.bin")))
 }

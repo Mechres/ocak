@@ -259,6 +259,7 @@ pub(crate) fn build_pipeline(
     push_size: u32,
     use_push_desc: bool,
     require_sg32: bool,
+    cache: vk::PipelineCache,
 ) -> Result<PipelineBundle, VkError> {
     assert_eq!(spv_bytes.len() % 4, 0);
     let code: Vec<u32> = spv_bytes
@@ -313,14 +314,12 @@ pub(crate) fn build_pipeline(
             stage = stage.push_next(&mut sg32);
         }
         let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
-        let pipeline = dev
-            .create_compute_pipelines(vk::PipelineCache::null(), &ci, None)
-            .map_err(|(_, e)| {
-                dev.destroy_pipeline_layout(layout, None);
-                dev.destroy_descriptor_set_layout(ds_layout, None);
-                dev.destroy_shader_module(sm, None);
-                VkError::Vk(e)
-            })?[0];
+        let pipeline = dev.create_compute_pipelines(cache, &ci, None).map_err(|(_, e)| {
+            dev.destroy_pipeline_layout(layout, None);
+            dev.destroy_descriptor_set_layout(ds_layout, None);
+            dev.destroy_shader_module(sm, None);
+            VkError::Vk(e)
+        })?[0];
         dev.destroy_shader_module(sm, None);
         Ok(PipelineBundle {
             name,
@@ -333,7 +332,13 @@ pub(crate) fn build_pipeline(
 
 impl Pipelines {
     /// Builds every compute pipeline (the `_f2` variants only with the VALVE mixed-float dot).
-    pub(crate) unsafe fn create(device: &Device, use_push_desc: bool, has_mixed_dot: bool, sg: Sg32Policy) -> Result<Self, VkError> {
+    pub(crate) unsafe fn create(
+        device: &Device,
+        use_push_desc: bool,
+        has_mixed_dot: bool,
+        sg: Sg32Policy,
+        cache: vk::PipelineCache,
+    ) -> Result<Self, VkError> {
         let bp = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
             let sg32 = match sg {
                 Sg32Policy::All => true,
@@ -342,7 +347,7 @@ impl Pipelines {
                 Sg32Policy::PrefillMatmuls => name.starts_with("qmmq") && !name.starts_with("qmmqg"),
                 Sg32Policy::None => false,
             };
-            build_pipeline(device, spv, name, nb, pc, use_push_desc, sg32)
+            build_pipeline(device, spv, name, nb, pc, use_push_desc, sg32, cache)
         };
         Ok(Pipelines {
             rms_norm: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm.spv")), "rms_norm", 3, 28)?,
