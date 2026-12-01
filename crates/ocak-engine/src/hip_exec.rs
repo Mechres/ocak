@@ -1456,6 +1456,10 @@ impl HipExec {
                 total,
                 b,
             )?;
+            if self.ple_proj.first().is_some_and(|w| w.ty.uses_q8_act()) {
+                self.kernels
+                    .quant_q8(s, &self.x, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
+            }
             for (l, w) in self.ple_proj.iter().enumerate() {
                 let dst = self.ple_tmp.sub_buffer(l * PREFILL_BATCH * d * 4, batch * d * 4)?;
                 self.qmm(w, s, &self.x, &dst, b)?;
@@ -2257,6 +2261,11 @@ impl Executor for HipExec {
         }
         let v_logits = self.verify_logits.as_ref().unwrap();
         self.qmm(head, &self.stream, &self.xn, v_logits, n as u32).map_err(map_e)?;
+        if self.cfg.logit_softcap > 0.0 {
+            self.ops
+                .softcap(&self.stream, v_logits, self.cfg.logit_softcap, (n * nv) as u32)
+                .map_err(map_e)?;
+        }
         self.stream.synchronize().map_err(map_e)?;
 
         let mut l_all = vec![0f32; n * nv];

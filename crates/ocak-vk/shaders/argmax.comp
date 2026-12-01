@@ -47,7 +47,8 @@ void main() {
             part[pc.part_off + 2u * gl_WorkGroupID.x] = floatBitsToUint(bv);
             part[pc.part_off + 2u * gl_WorkGroupID.x + 1u] = bi;
         } else {
-            out_idx[pc.out_idx] = bi;
+            // All-NaN / all -inf input leaves no candidate: fall back to token 0 instead of 0xFFFFFFFF.
+            out_idx[pc.out_idx] = (bi == 0xFFFFFFFFu) ? 0u : bi;
         }
     }
 }

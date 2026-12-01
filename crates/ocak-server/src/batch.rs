@@ -69,6 +69,17 @@ impl BatchCoordinator {
     }
 
     fn run_loop(&self, st: Arc<AppState>) {
+        // If the loop unwinds (engine panic), clear `running` so the next submit can respawn it
+        // instead of leaving every later request queued forever.
+        struct RunningGuard<'a>(&'a AtomicBool);
+        impl Drop for RunningGuard<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+        }
+        let _running_guard = RunningGuard(&self.running);
         struct LiveJob {
             slot: ActiveSlot,
             token_tx: Option<mpsc::Sender<String>>,
@@ -79,13 +90,13 @@ impl BatchCoordinator {
 
         'serve: loop {
             let first = {
-                let mut q = self.queue.lock().unwrap();
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 q.pop_front()
             };
             let Some(first_job) = first else {
                 self.running.store(false, Ordering::Release);
                 // Double-check against a race between pop_front and store(false)
-                if self.queue.lock().unwrap().is_empty() {
+                if self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
                     break;
                 }
                 if self

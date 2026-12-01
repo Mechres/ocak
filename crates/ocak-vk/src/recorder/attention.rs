@@ -827,8 +827,14 @@ impl<'a> Recorder<'a> {
             pos,
             sliding_window,
         ];
+        assert!(head_dim <= 512, "attention_batch supports head_dim <= 512");
+        let pipeline = if head_dim > 256 {
+            &self.ctx.pipelines.attention_wide
+        } else {
+            &self.ctx.pipelines.attention
+        };
         self.dispatch_raw(
-            &self.ctx.pipelines.attention,
+            pipeline,
             &[q.buf, kv.buf, page_table.buf, out.buf],
             bytemuck::cast_slice(&pc),
             n_heads,

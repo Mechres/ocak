@@ -17,7 +17,15 @@ fn dot_f32(w: &[u8], x: &[f32]) -> f32 {
             a[i] += f32::from_le_bytes(c[4 * i..4 * i + 4].try_into().unwrap()) * xc[i];
         }
     }
-    a.iter().sum()
+    let wc = w.chunks_exact(32);
+    let xc_rem = x.chunks_exact(8).remainder();
+    let wr = wc.remainder();
+    let mut t = 0f32;
+    for (i, xv) in xc_rem.iter().enumerate() {
+        let c = &wr[4 * i..];
+        t += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * xv;
+    }
+    a.iter().sum::<f32>() + t
 }
 
 #[inline(always)]
@@ -28,7 +36,15 @@ fn dot_f16(w: &[u8], x: &[f32]) -> f32 {
             a[i] += f16::from_le_bytes([c[2 * i], c[2 * i + 1]]).to_f32() * xc[i];
         }
     }
-    a.iter().sum()
+    let wc = w.chunks_exact(16);
+    let xc_rem = x.chunks_exact(8).remainder();
+    let wr = wc.remainder();
+    let mut t = 0f32;
+    for (i, xv) in xc_rem.iter().enumerate() {
+        let c = &wr[2 * i..];
+        t += f16::from_le_bytes([c[0], c[1]]).to_f32() * xv;
+    }
+    a.iter().sum::<f32>() + t
 }
 
 #[inline(always)]
@@ -39,7 +55,15 @@ fn dot_bf16(w: &[u8], x: &[f32]) -> f32 {
             a[i] += bf16::from_le_bytes([c[2 * i], c[2 * i + 1]]).to_f32() * xc[i];
         }
     }
-    a.iter().sum()
+    let wc = w.chunks_exact(16);
+    let xc_rem = x.chunks_exact(8).remainder();
+    let wr = wc.remainder();
+    let mut t = 0f32;
+    for (i, xv) in xc_rem.iter().enumerate() {
+        let c = &wr[2 * i..];
+        t += bf16::from_le_bytes([c[0], c[1]]).to_f32() * xv;
+    }
+    a.iter().sum::<f32>() + t
 }
 
 #[inline(always)]
