@@ -676,6 +676,44 @@ fn vk_mla_attn_prefill_matches_split() {
     }
 }
 
+/// Softmax router with renormalized top-k weights (Qwen3-MoE), batch of 3 tokens, against a CPU reference.
+#[test]
+fn vk_moe_topk_softmax_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(31337);
+    let (nexp, nused, batch) = (128usize, 8usize, 3usize);
+    let logits: Vec<f32> = (0..nexp * batch).map(|_| rng.f() * 4.0).collect();
+    let b_lg = c.create_device_buffer((logits.len() * 4) as u64).unwrap();
+    let b_ids = c.create_device_buffer((nused * batch * 4) as u64).unwrap();
+    let b_wts = c.create_device_buffer((nused * batch * 4) as u64).unwrap();
+    c.upload(&b_lg, 0, bytemuck::cast_slice(&logits)).unwrap();
+    let mut rec = c.begin();
+    rec.moe_topk_softmax_batch(&b_lg, &b_ids, &b_wts, nexp as u32, nused as u32, 1.0, batch as u32);
+    rec.finish_and_wait().unwrap();
+    let mut ids = vec![0u32; nused * batch];
+    let mut wts = vec![0f32; nused * batch];
+    c.download(&b_ids, 0, bytemuck::cast_slice_mut(&mut ids)).unwrap();
+    c.download(&b_wts, 0, bytemuck::cast_slice_mut(&mut wts)).unwrap();
+    for t in 0..batch {
+        let l = &logits[t * nexp..(t + 1) * nexp];
+        let mx = l.iter().cloned().fold(f32::MIN, f32::max);
+        let z: f32 = l.iter().map(|&v| (v - mx).exp()).sum();
+        let mut idx: Vec<usize> = (0..nexp).collect();
+        idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+        idx.truncate(nused);
+        let wsum: f32 = idx.iter().map(|&e| (l[e] - mx).exp() / z).sum();
+        for k in 0..nused {
+            assert_eq!(ids[t * nused + k], idx[k] as u32, "token {t} id[{k}]");
+            let want = (l[idx[k]] - mx).exp() / z / wsum;
+            assert!(
+                (wts[t * nused + k] - want).abs() < 1e-5,
+                "token {t} w[{k}]: {} vs {want}",
+                wts[t * nused + k]
+            );
+        }
+    }
+}
+
 #[test]
 fn vk_inkling_shaders_match_cpu() {
     let c = ctx();

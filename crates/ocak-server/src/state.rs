@@ -75,7 +75,7 @@ fn image_key(model: &str, max_tokens: usize, bytes: &[u8]) -> String {
 pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
     if matches!(
         e.arch.as_str(),
-        "llama" | "qwen2" | "qwen3" | "gemma3" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+        "llama" | "qwen2" | "qwen3" | "qwen3moe" | "gemma3" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
     ) {
         "native-vulkan"
     } else {

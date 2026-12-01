@@ -18,6 +18,30 @@ impl<'a> Recorder<'a> {
         self.moe_topk_batch(logits, bias, ids, weights, n_exp, n_used, has_bias, norm_w, scale, 1);
     }
 
+    /// Softmax-gated router with renormalized top-k weights (Qwen3-MoE), one workgroup per token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_softmax_batch(
+        &mut self,
+        logits: &Buffer,
+        ids: &Buffer,
+        weights: &Buffer,
+        n_exp: u32,
+        n_used: u32,
+        scale: f32,
+        batch: u32,
+    ) {
+        assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
+        let pc = [n_exp, n_used, scale.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.moe_topk_softmax,
+            &[logits.buf, ids.buf, weights.buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            batch,
+            1,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn moe_topk_batch(
         &mut self,

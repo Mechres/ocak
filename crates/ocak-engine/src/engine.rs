@@ -236,6 +236,12 @@ impl NativeEngine {
         let model_path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
         let g = Arc::new(GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?);
         let cfg = ModelConfig::from_gguf(&g)?;
+        let mut opts = opts;
+        if cfg.moe.is_some() && opts.backend == BackendKind::Hip {
+            // The routed-experts FFN is implemented in the Vulkan and CPU executors only.
+            eprintln!("ocak: {} runs on Vulkan (no HIP routed-experts path)", cfg.arch);
+            opts.backend = BackendKind::Vulkan;
+        }
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
         let mut max_ctx = opts.max_ctx.min(cfg.n_ctx_train.max(2048));
         let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, vram_total_free());
@@ -369,7 +375,7 @@ impl NativeEngine {
         } else {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
-                BackendKind::Vulkan => Box::new(VkExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),
+                BackendKind::Vulkan => Box::new(VkExec::new(Arc::clone(&g), cfg.clone(), n_pages, n_cpu_moe)?),
                 #[cfg(not(feature = "vulkan"))]
                 BackendKind::Vulkan => return Err(EngineError::Backend("vulkan feature disabled".into())),
                 #[cfg(feature = "hip")]
@@ -2556,7 +2562,9 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
     if let Some(n) = std::env::var("OCAK_N_CPU_MOE").ok().and_then(|v| v.parse::<usize>().ok()) {
         return n;
     }
-    let fixed = if arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) {
+    let fixed = if arch == "qwen3moe" {
+        0
+    } else if arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) {
         8
     } else {
         12
@@ -2569,6 +2577,13 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
                 .count(),
         ),
         "inkling2_loop" => (2560u64 << 20, g.arch_u64("block_count").unwrap_or(0) as usize),
+        // Weights + KV + activations + the expert staging buffers (~0.4 GiB).
+        "qwen3moe" => (
+            2048u64 << 20,
+            (0..512)
+                .filter(|i| g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some())
+                .count(),
+        ),
         _ => return fixed,
     };
     // Only HIP and Vulkan place experts on the device.
@@ -2613,7 +2628,7 @@ fn kv_page_bytes(cfg: &ModelConfig, q8: bool) -> u64 {
 /// GGUF file size before budgeting KV cache space.
 fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
     let mut sum = 0u64;
-    if arch == "xing4_0" {
+    if arch == "xing4_0" || arch == "qwen3moe" {
         let mut layers = Vec::new();
         for i in 0..512 {
             if g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some() {
@@ -3006,6 +3021,73 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Qwen3-MoE (experts partly in host memory on a 12 GB card): batched slots and prompt-lookup drafts must give
+    /// the greedy text of plain single-sequence decoding. One engine only: the model is large. Skips when absent.
+    #[test]
+    fn qwen3moe_slots_and_lookup_match_plain() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let model = std::env::var("OCAK_TEST_MOE_MODEL").unwrap_or_else(|_| format!("{home}/models/Qwen3-30B-A3B-Q4_K_M.gguf"));
+        if !std::path::Path::new(&model).exists() {
+            eprintln!("skipping: {model} not found");
+            return;
+        }
+        let mut eng = NativeEngine::load(
+            &model,
+            EngineOptions {
+                backend: BackendKind::Vulkan,
+                max_ctx: 2048,
+                kv_pages: 192,
+            },
+        )
+        .unwrap();
+        let mk = |p: &str| GenRequest {
+            prompt: p.to_string(),
+            parse_special: true,
+            max_tokens: 24,
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let chat = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let prompts = [
+            chat("List the first five prime numbers."),
+            chat("Repeat exactly: alpha beta gamma delta alpha beta gamma delta alpha beta gamma"),
+            chat("What is the capital of Italy? One word."),
+        ];
+        eng.set_prompt_lookup(false);
+        let want: Vec<Vec<u32>> = prompts
+            .iter()
+            .map(|p| {
+                eng.clear_kv();
+                eng.generate(&mk(p), |_, _| true).unwrap().tokens
+            })
+            .collect();
+        // Prompt lookup on (verify batches of 2-4 tokens).
+        eng.set_prompt_lookup(true);
+        for (p, w) in prompts.iter().zip(&want) {
+            eng.clear_kv();
+            let got = eng.generate(&mk(p), |_, _| true).unwrap();
+            assert_eq!(&got.tokens, w, "lookup changed the output");
+        }
+        // Three concurrent slots.
+        eng.clear_kv();
+        let mut slots: Vec<_> = prompts.iter().map(|p| eng.open_slot(mk(p)).unwrap()).collect();
+        while !eng.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
+        for (s, w) in slots.into_iter().zip(&want) {
+            assert_eq!(&eng.close_slot(s).tokens, w, "slot differs from solo decoding");
         }
     }
 

@@ -1,0 +1,46 @@
+#version 460
+// MoE router with softmax gating and renormalized top-k weights (Qwen3-MoE): weights are
+// exp(l_i - max) / sum over the selected experts of exp(l_j - max), which equals softmax over all experts
+// followed by renormalizing the chosen ones. Selection order and ties as in moe_topk.comp.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer Ids { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer Weights { float weights[]; };
+layout(push_constant) uniform PC {
+    uint n_exp;
+    uint n_used;
+    float scale;
+} pc;
+shared float sl[256];
+shared float sel_p[256];
+void main() {
+    uint b = gl_WorkGroupID.y;
+    uint e = gl_LocalInvocationID.x;
+    uint lg_off = b * pc.n_exp;
+    uint out_off = b * pc.n_used;
+    if (e < pc.n_exp) sl[e] = logits[lg_off + e];
+    barrier();
+    float mx = sl[0];
+    for (uint o = 1u; o < pc.n_exp; o++) mx = max(mx, sl[o]);
+    uint rank = 0xFFFFFFFFu;
+    float p = 0.0;
+    if (e < pc.n_exp) {
+        float v = sl[e];
+        p = exp(v - mx);
+        rank = 0u;
+        for (uint o = 0u; o < pc.n_exp; o++) {
+            float u = sl[o];
+            rank += (u > v || (u == v && o < e)) ? 1u : 0u;
+        }
+        if (rank < pc.n_used) {
+            ids[out_off + rank] = e;
+            sel_p[rank] = p;
+        }
+    }
+    barrier();
+    if (rank < pc.n_used) {
+        float wsum = 0.0;
+        for (uint k = 0u; k < pc.n_used; k++) wsum += sel_p[k];
+        weights[out_off + rank] = p * (pc.scale / (wsum + 1e-20));
+    }
+}

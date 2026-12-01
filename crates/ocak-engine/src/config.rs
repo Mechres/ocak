@@ -109,6 +109,16 @@ pub enum LayerKind {
     },
 }
 
+/// Mixture-of-experts FFN of the generic executors (Qwen3-MoE): softmax router, top-k experts, renormalized weights.
+#[derive(Debug, Clone, Copy)]
+pub struct MoeConfig {
+    pub n_expert: usize,
+    pub n_used: usize,
+    pub n_ff_exp: usize,
+    /// Multiplier on the (renormalized) routing weights; 1.0 for Qwen3-MoE.
+    pub scale: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub arch: String,
@@ -138,6 +148,8 @@ pub struct ModelConfig {
     pub n_deepstack: usize,
     /// Qwen3-VL interleaved M-RoPE section sizes (`rope.dimension_sections`); `None` for plain RoPE models.
     pub rope_sections: Option<[usize; 4]>,
+    /// Routed-experts FFN in every layer (`n_ff` is then `n_used * n_ff_exp`, the per-token activation width).
+    pub moe: Option<MoeConfig>,
     /// Gated GELU (tanh) instead of SwiGLU in the FFN (Gemma).
     pub act_gelu: bool,
     /// Input embeddings are multiplied by this (Gemma: sqrt(n_embd)); 1.0 elsewhere. Not applied to the tied head.
@@ -163,10 +175,10 @@ impl ModelConfig {
             .to_string();
         if !matches!(
             arch.as_str(),
-            "llama" | "qwen2" | "qwen3" | "gemma3" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+            "llama" | "qwen2" | "qwen3" | "qwen3moe" | "gemma3" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
         ) {
             return Err(EngineError::Unsupported(format!(
-                "architecture '{arch}' (native engine supports llama, qwen2, qwen3, gemma3, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
+                "architecture '{arch}' (native engine supports llama, qwen2, qwen3, qwen3moe, gemma3, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
             )));
         }
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
@@ -318,12 +330,43 @@ impl ModelConfig {
             "ffn_norm.weight".to_string()
         };
 
+        let moe = if arch == "qwen3moe" {
+            let n_expert = req("expert_count")? as usize;
+            let n_used = req("expert_used_count")? as usize;
+            let n_ff_exp = g
+                .arch_u64("expert_feed_forward_length")
+                .map(|v| v as usize)
+                .unwrap_or_else(|| req("feed_forward_length").map(|v| v as usize / n_used.max(1)).unwrap_or(0));
+            if n_expert == 0 || n_used == 0 || n_used > n_expert || n_expert > 256 || n_ff_exp == 0 {
+                return Err(EngineError::Unsupported(format!(
+                    "qwen3moe with {n_expert} experts / {n_used} used / ffn {n_ff_exp}"
+                )));
+            }
+            if g.tensor("blk.0.ffn_gate_exps.weight").is_none() || g.tensor("blk.0.ffn_gate_inp.weight").is_none() {
+                return Err(EngineError::Unsupported("qwen3moe without stacked expert tensors".into()));
+            }
+            // A dense layer among the routed ones (mlp_only_layers) is not handled.
+            if (0..n_layer).any(|i| g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_none()) {
+                return Err(EngineError::Unsupported("qwen3moe with dense layers".into()));
+            }
+            Some(MoeConfig {
+                n_expert,
+                n_used,
+                n_ff_exp,
+                scale: 1.0,
+            })
+        } else {
+            None
+        };
         let hadamard = PrismHadamardConfig::from_gguf(g)?;
         let cfg = ModelConfig {
             n_layer,
             n_kv_layers: n_kv_layers.max(1),
             n_embd,
-            n_ff: req("feed_forward_length")? as usize,
+            n_ff: match &moe {
+                Some(m) => m.n_used * m.n_ff_exp,
+                None => req("feed_forward_length")? as usize,
+            },
             n_head,
             n_head_kv: n_head_kv_max.max(1),
             head_dim,
@@ -341,6 +384,7 @@ impl ModelConfig {
             is_hybrid,
             has_post_norms,
             hadamard,
+            moe,
             act_gelu: arch == "gemma3",
             embd_scale: if arch == "gemma3" { (n_embd as f32).sqrt() } else { 1.0 },
             rope_linear_factor,
@@ -380,6 +424,8 @@ impl ModelConfig {
                 {
                     return Err(EngineError::Unsupported(format!("tensor {} has type {}", t.name, t.ty.name())));
                 }
+            } else if t.name.ends_with("_exps.weight") && !ocak_cpu::gemv::supported(t.ty) {
+                return Err(EngineError::Unsupported(format!("tensor {} has type {}", t.name, t.ty.name())));
             }
         }
         Ok(cfg)

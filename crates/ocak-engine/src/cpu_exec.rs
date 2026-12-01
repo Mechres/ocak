@@ -56,9 +56,12 @@ struct Layer {
     post_attn_norm: Option<Vec<f32>>,
     post_ffw_norm: Option<Vec<f32>>,
     mixer: CpuMixer,
+    /// Dense FFN matrices, or the stacked expert tensors (`[k, m, n_expert]`) of a routed-experts layer.
     gate: TensorInfo,
     up: TensorInfo,
     down: TensorInfo,
+    /// Router `[n_expert, n_embd]` of a routed-experts layer.
+    router: Option<TensorInfo>,
 }
 
 pub struct CpuExec {
@@ -174,9 +177,28 @@ impl CpuExec {
                     None
                 },
                 mixer,
-                gate: t(&g, &p("ffn_gate.weight"))?,
-                up: t(&g, &p("ffn_up.weight"))?,
-                down: t(&g, &p("ffn_down.weight"))?,
+                gate: t(
+                    &g,
+                    &p(if cfg.moe.is_some() {
+                        "ffn_gate_exps.weight"
+                    } else {
+                        "ffn_gate.weight"
+                    }),
+                )?,
+                up: t(&g, &p(if cfg.moe.is_some() { "ffn_up_exps.weight" } else { "ffn_up.weight" }))?,
+                down: t(
+                    &g,
+                    &p(if cfg.moe.is_some() {
+                        "ffn_down_exps.weight"
+                    } else {
+                        "ffn_down.weight"
+                    }),
+                )?,
+                router: if cfg.moe.is_some() {
+                    Some(t(&g, &p("ffn_gate_inp.weight"))?)
+                } else {
+                    None
+                },
             });
         }
         let embd = t(&g, "token_embd.weight")?;
@@ -205,6 +227,37 @@ impl CpuExec {
 
     fn mv(&self, ti: &TensorInfo, x: &[f32], y: &mut [f32]) {
         gemv(ti.ty, self.g.tensor_data(ti), x, y, ti.n_cols(), ti.n_rows());
+    }
+
+    /// Routed-experts FFN: softmax router, top-`n_used` experts with renormalized weights, SwiGLU experts.
+    fn moe_ffn(&self, li: usize, router: &TensorInfo, m: &crate::config::MoeConfig, xn: &[f32], out: &mut [f32]) {
+        let l = &self.layers[li];
+        let mut logits = vec![0f32; m.n_expert];
+        self.mv(router, xn, &mut logits);
+        let mut order: Vec<usize> = (0..m.n_expert).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        let sel = &order[..m.n_used];
+        let mx = logits[sel[0]];
+        let ps: Vec<f32> = sel.iter().map(|&e| (logits[e] - mx).exp()).collect();
+        let sum: f32 = ps.iter().sum();
+        out.fill(0.0);
+        let (gd, ud, dd) = (self.g.tensor_data(&l.gate), self.g.tensor_data(&l.up), self.g.tensor_data(&l.down));
+        let slice = |ti: &TensorInfo| ti.row_bytes() * ti.ne[1] as usize;
+        let (gs, us, ds) = (slice(&l.gate), slice(&l.up), slice(&l.down));
+        let mut g = vec![0f32; m.n_ff_exp];
+        let mut u = vec![0f32; m.n_ff_exp];
+        let mut a = vec![0f32; m.n_ff_exp];
+        let mut d = vec![0f32; self.cfg.n_embd];
+        for (&e, &p) in sel.iter().zip(&ps) {
+            gemv(l.gate.ty, &gd[e * gs..(e + 1) * gs], xn, &mut g, l.gate.n_cols(), m.n_ff_exp);
+            gemv(l.up.ty, &ud[e * us..(e + 1) * us], xn, &mut u, l.up.n_cols(), m.n_ff_exp);
+            ops::swiglu(&g, &u, &mut a);
+            gemv(l.down.ty, &dd[e * ds..(e + 1) * ds], &a, &mut d, l.down.n_cols(), self.cfg.n_embd);
+            let w = p / sum * m.scale;
+            for (o, v) in out.iter_mut().zip(&d) {
+                *o += w * v;
+            }
+        }
     }
 }
 
@@ -476,14 +529,18 @@ impl Executor for CpuExec {
             }
             ops::add(&mut x, &o);
             ops::rms_norm(&x, &self.layers[li].ffn_norm, &mut xn, c.eps);
-            self.mv(&self.layers[li].gate, &xn, &mut gate_ff);
-            self.mv(&self.layers[li].up, &xn, &mut up_ff);
-            if c.act_gelu {
-                ops::geglu(&gate_ff, &up_ff, &mut act_ff);
+            if let (Some(m), Some(router)) = (c.moe, &self.layers[li].router) {
+                self.moe_ffn(li, router, &m, &xn, &mut o);
             } else {
-                ops::swiglu(&gate_ff, &up_ff, &mut act_ff);
+                self.mv(&self.layers[li].gate, &xn, &mut gate_ff);
+                self.mv(&self.layers[li].up, &xn, &mut up_ff);
+                if c.act_gelu {
+                    ops::geglu(&gate_ff, &up_ff, &mut act_ff);
+                } else {
+                    ops::swiglu(&gate_ff, &up_ff, &mut act_ff);
+                }
+                self.mv(&self.layers[li].down, &act_ff, &mut o);
             }
-            self.mv(&self.layers[li].down, &act_ff, &mut o);
             if let Some(pfn) = &self.layers[li].post_ffw_norm {
                 let tmp = o.clone();
                 ops::rms_norm(&tmp, pfn, &mut o, c.eps);

@@ -69,6 +69,7 @@ fn main() {
         "inkling_attn_split",
         "inkling_attn_merge",
         "moe_topk",
+        "moe_topk_softmax",
         "qmv_nvfp4_id",
         "qmv_q4_k_id",
         "situ_id",

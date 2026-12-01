@@ -87,6 +87,17 @@ enum VkMixer {
     },
 }
 
+/// Routed-experts FFN of a layer (Qwen3-MoE): the layer's `gate`/`up`/`down` are the stacked expert tensors
+/// (`m` rows per expert), `router` is the `[n_expert, n_embd]` gate.
+struct VkMoe {
+    router: WeightBuf,
+    g_slice: u64,
+    u_slice: u64,
+    d_slice: u64,
+    /// Expert tensors live in host-visible system memory (VRAM ran out).
+    in_gtt: bool,
+}
+
 struct VkLayer {
     attn_norm: Buffer,
     ffn_norm: Buffer,
@@ -96,6 +107,7 @@ struct VkLayer {
     gate: WeightBuf,
     up: WeightBuf,
     down: WeightBuf,
+    moe: Option<VkMoe>,
 }
 
 pub struct VkExec {
@@ -123,6 +135,16 @@ pub struct VkExec {
     rope_delta: i64,
     pending_image: Option<([i32; 3], Vec<f32>)>,
     head_gate_buf: Buffer,
+    /// MoE scratch: router logits, selected expert ids / weights, per-(token, expert) down outputs and the
+    /// expert-grouped work list. 4-element dummies for dense models.
+    router_logits: Buffer,
+    top_ids: Buffer,
+    top_w: Buffer,
+    moe_tmp: Buffer,
+    moe_list: Buffer,
+    /// VRAM copies of one layer's expert tensors (gate, up, down) that host-resident experts are DMA'd into
+    /// for the grouped prefill matmuls.
+    moe_stage: Option<[Buffer; 3]>,
     output: Option<WeightBuf>,
     kv: Buffer,
     layer_stride: u64,
@@ -216,6 +238,38 @@ fn upload_weight(
     })
 }
 
+/// Uploads a stacked expert tensor (`[k, m, n_expert]`): `m` is the per-expert row count. In host-visible
+/// memory when `gtt`, or when the device allocation fails.
+fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool) -> Result<(WeightBuf, u64, bool), EngineError> {
+    let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+    let raw = g.tensor_data(ti);
+    let (buf, in_gtt) = if gtt {
+        (ctx.create_gtt_buffer_from_slice(raw), true)
+    } else {
+        match ctx.create_device_buffer(raw.len() as u64) {
+            Ok(b) => {
+                ctx.upload_async(&b, 0, raw).map_err(|e| EngineError::Backend(e.to_string()))?;
+                (Ok(b), false)
+            }
+            Err(_) => (ctx.create_gtt_buffer_from_slice(raw), true),
+        }
+    };
+    let buf = buf.map_err(|e| EngineError::Backend(e.to_string()))?;
+    let m = ti.ne[1] as u32;
+    Ok((
+        WeightBuf {
+            buf: Arc::new(buf),
+            ty,
+            k: ti.ne[0] as u32,
+            m,
+            hadamard: false,
+            gdn_v_perm: false,
+        },
+        (ti.row_bytes() * m as usize) as u64,
+        in_gtt,
+    ))
+}
+
 fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, out: &mut [f32]) {
     let pairs = head_dim / 2;
     let blocks = pairs.div_ceil(16);
@@ -277,7 +331,7 @@ fn req_tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineE
 }
 
 impl VkExec {
-    pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize) -> Result<Self, EngineError> {
+    pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize, moe_gtt_layers: usize) -> Result<Self, EngineError> {
         if cfg.head_dim > 256 {
             return Err(EngineError::Unsupported(format!(
                 "attention.comp shader supports head_dim <= 256 (got {})",
@@ -294,6 +348,28 @@ impl VkExec {
         let mk = |elems: usize| -> Result<Buffer, EngineError> {
             ctx.create_device_buffer((elems.max(4) * 4) as u64)
                 .map_err(|e| EngineError::Backend(e.to_string()))
+        };
+        // Expert staging buffers for the grouped prefill matmuls are reserved first, while VRAM is still free.
+        let moe_stage: Option<[Buffer; 3]> = if moe_gtt_layers > 0 && cfg.moe.is_some() {
+            let mx = |name: &str| {
+                (0..cfg.n_layer)
+                    .filter_map(|i| g.tensor(&format!("blk.{i}.{name}")))
+                    .map(|t| t.n_bytes)
+                    .max()
+                    .unwrap_or(0)
+                    .max(4)
+            };
+            let mkb = |n: u64| ctx.create_device_buffer(n).ok();
+            match (
+                mkb(mx("ffn_gate_exps.weight")),
+                mkb(mx("ffn_up_exps.weight")),
+                mkb(mx("ffn_down_exps.weight")),
+            ) {
+                (Some(a), Some(b), Some(d)) => Some([a, b, d]),
+                _ => None,
+            }
+        } else {
+            None
         };
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let mut max_conv_ch = 4usize;
@@ -411,6 +487,33 @@ impl VkExec {
                     }
                 }
             };
+            let (gate, up, down, moe) = if cfg.moe.is_some() {
+                // The last `moe_gtt_layers` layers keep their experts in host-visible memory.
+                let gtt = i + moe_gtt_layers >= cfg.n_layer;
+                let (gate, g_slice, g_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_exps.weight"))?, gtt)?;
+                let (up, u_slice, u_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_up_exps.weight"))?, gtt)?;
+                let (down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, gtt)?;
+                let router = upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
+                (
+                    gate,
+                    up,
+                    down,
+                    Some(VkMoe {
+                        router,
+                        g_slice,
+                        u_slice,
+                        d_slice,
+                        in_gtt: g_gtt || u_gtt || d_gtt,
+                    }),
+                )
+            } else {
+                (
+                    upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
+                    upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
+                    upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
+                    None,
+                )
+            };
             layers.push(VkLayer {
                 attn_norm: upload_f32(&ctx, &g, &p("attn_norm.weight"))?,
                 ffn_norm: upload_f32(&ctx, &g, &p(&cfg.ffn_norm_suffix))?,
@@ -425,9 +528,10 @@ impl VkExec {
                     None
                 },
                 mixer,
-                gate: upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
-                up: upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
-                down: upload_weight(&ctx, &g, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
+                gate,
+                up,
+                down,
+                moe,
             });
         }
         let embd = upload_weight(&ctx, &g, req_tensor(&g, "token_embd.weight")?, hdmd)?;
@@ -468,6 +572,8 @@ impl VkExec {
         let qd = cfg.n_head * cfg.head_dim;
         let max_hdmd_k = cfg.n_embd.max(cfg.n_ff).max(qd).max(max_v_dim);
         let hdmd_buf = if hdmd.is_some() { mk(pb * max_hdmd_k)? } else { mk(4)? };
+        // (experts, experts used per token, n_embd) of the MoE scratch buffers; zero for dense models.
+        let moe_dims = cfg.moe.map_or((0, 0, 0), |m| (m.n_expert, m.n_used, cfg.n_embd));
         let all_tiled = g
             .tensors
             .iter()
@@ -503,6 +609,12 @@ impl VkExec {
             gate: mk(pb * cfg.n_ff)?,
             up: mk(pb * cfg.n_ff)?,
             act: mk(pb * cfg.n_ff)?,
+            router_logits: mk(pb * moe_dims.0)?,
+            top_ids: mk(pb * moe_dims.1)?,
+            top_w: mk(pb * moe_dims.1)?,
+            moe_tmp: mk(pb * moe_dims.1 * moe_dims.2)?,
+            moe_list: mk(moe_dims.0 * (pb + 1))?,
+            moe_stage,
             hidden_buf: mk(cfg.n_embd)?,
             logits_buf: mk(cfg.n_vocab)?,
             hidden_buf2: mk(MAX_VERIFY * cfg.n_embd)?,
@@ -1365,19 +1477,23 @@ impl Executor for VkExec {
                 );
             }
             rec.barrier();
-            let (fin, foff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
-            rec.qmm(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m, batch);
-            rec.qmm(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m, batch);
-            rec.barrier();
-            if c.act_gelu {
-                rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            if let Some(moe) = &l.moe {
+                self.record_moe_ffn(&mut rec, l, moe, batch);
             } else {
-                rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+                let (fin, foff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
+                rec.qmm(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m, batch);
+                rec.qmm(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m, batch);
+                rec.barrier();
+                if c.act_gelu {
+                    rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+                } else {
+                    rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+                }
+                rec.barrier();
+                let (din, doff) = self.prepare_hadamard(&mut rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
+                rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
+                rec.barrier();
             }
-            rec.barrier();
-            let (din, doff) = self.prepare_hadamard(&mut rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
-            rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
-            rec.barrier();
             if let Some(pfn) = &l.post_ffw_norm {
                 for b in 0..slots.len() {
                     rec.rms_norm(&self.o, (b * c.n_embd) as u64, pfn, 0, &self.o, (b * c.n_embd) as u64, ne, c.eps);
@@ -1631,6 +1747,189 @@ impl VkExec {
 }
 
 impl VkExec {
+    /// Routed-experts FFN of one layer: `o = sum_i w_i * down_i(swiglu(gate_i(xn), up_i(xn)))` for the `n_used`
+    /// experts picked per token by the softmax router. Reads `self.xn`, writes `self.o` (`batch` rows).
+    fn record_moe_ffn(&self, rec: &mut ocak_vk::Recorder<'_>, l: &VkLayer, moe: &VkMoe, batch: u32) {
+        let c = &self.cfg;
+        let m = c.moe.as_ref().expect("moe layer without moe config");
+        let (ne, n_used, n_exp, n_ffe) = (c.n_embd as u32, m.n_used as u32, m.n_expert as u32, m.n_ff_exp as u32);
+        let (vg, vu, vd) = (&l.gate, &l.up, &l.down);
+        if batch == 1 {
+            rec.qmv(
+                moe.router.ty,
+                &moe.router.buf,
+                0,
+                &self.xn,
+                0,
+                &self.router_logits,
+                0,
+                moe.router.k,
+                moe.router.m,
+            );
+        } else {
+            rec.qmm(
+                moe.router.ty,
+                &moe.router.buf,
+                0,
+                &self.xn,
+                0,
+                &self.router_logits,
+                0,
+                moe.router.k,
+                moe.router.m,
+                batch,
+            );
+        }
+        rec.barrier();
+        rec.moe_topk_softmax_batch(&self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, batch);
+        rec.barrier();
+        // Grouped (expert-sorted) matmuls pay off for prefill-sized batches; small batches (decode, speculative
+        // verify, a few slots) read just the selected experts per token. Host-resident experts must first be copied
+        // to VRAM wholesale, which only amortizes over a large batch.
+        let grouped = batch >= if moe.in_gtt { 32 } else { 8 }
+            && ocak_vk::has_tiled_qmm(vg.ty)
+            && ocak_vk::has_tiled_qmm(vu.ty)
+            && ocak_vk::has_tiled_qmm(vd.ty)
+            && vg.k.is_multiple_of(32)
+            && vd.k.is_multiple_of(32);
+        // Host-resident experts: one DMA copy per tensor into VRAM so the grouped matmuls read each expert once.
+        let staged = match &self.moe_stage {
+            Some(st) if grouped && moe.in_gtt => {
+                rec.copy_buf_bytes(&vg.buf, &st[0], moe.g_slice * n_exp as u64);
+                rec.copy_buf_bytes(&vu.buf, &st[1], moe.u_slice * n_exp as u64);
+                rec.copy_buf_bytes(&vd.buf, &st[2], moe.d_slice * n_exp as u64);
+                Some(st)
+            }
+            _ => None,
+        };
+        let (wg, wu, wd) = match staged {
+            Some(st) => (&st[0], &st[1], &st[2]),
+            None => (&*vg.buf, &*vu.buf, &*vd.buf),
+        };
+        if grouped {
+            rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
+            rec.barrier();
+            rec.qmm_grouped(
+                vg.ty,
+                wg,
+                0,
+                moe.g_slice,
+                &self.xn,
+                0,
+                ne,
+                n_used,
+                batch,
+                &self.gate,
+                0,
+                vg.k,
+                vg.m,
+                n_exp,
+                Some(&self.moe_list),
+                batch,
+            );
+            rec.qmm_grouped(
+                vu.ty,
+                wu,
+                0,
+                moe.u_slice,
+                &self.xn,
+                0,
+                ne,
+                n_used,
+                batch,
+                &self.up,
+                0,
+                vu.k,
+                vu.m,
+                n_exp,
+                Some(&self.moe_list),
+                batch,
+            );
+        } else {
+            for t in 0..batch {
+                let slot_base = t * n_used;
+                let y_off = (t * n_used * n_ffe) as u64;
+                rec.qmv_id_batch(
+                    vg.ty,
+                    &vg.buf,
+                    &self.top_ids,
+                    slot_base,
+                    n_used,
+                    &self.xn,
+                    (t * ne) as u64,
+                    0,
+                    &self.gate,
+                    y_off,
+                    vg.k,
+                    vg.m,
+                    moe.g_slice,
+                );
+                rec.qmv_id_batch(
+                    vu.ty,
+                    &vu.buf,
+                    &self.top_ids,
+                    slot_base,
+                    n_used,
+                    &self.xn,
+                    (t * ne) as u64,
+                    0,
+                    &self.up,
+                    y_off,
+                    vu.k,
+                    vu.m,
+                    moe.u_slice,
+                );
+            }
+        }
+        rec.barrier();
+        rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * n_used * n_ffe);
+        rec.barrier();
+        if grouped {
+            rec.qmm_grouped(
+                vd.ty,
+                wd,
+                0,
+                moe.d_slice,
+                &self.act,
+                0,
+                n_ffe,
+                1,
+                batch * n_used,
+                &self.moe_tmp,
+                0,
+                vd.k,
+                vd.m,
+                n_exp,
+                Some(&self.moe_list),
+                batch,
+            );
+        } else {
+            for t in 0..batch {
+                let slot_base = t * n_used;
+                let a_off = (t * n_used * n_ffe) as u64;
+                let tmp_off = (t * n_used * ne) as u64;
+                rec.qmv_id_batch(
+                    vd.ty,
+                    &vd.buf,
+                    &self.top_ids,
+                    slot_base,
+                    n_used,
+                    &self.act,
+                    a_off,
+                    n_ffe,
+                    &self.moe_tmp,
+                    tmp_off,
+                    vd.k,
+                    vd.m,
+                    moe.d_slice,
+                );
+            }
+        }
+        rec.barrier();
+        rec.add_scaled_id_tokens(&self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
+        rec.barrier();
+    }
+
     /// Applies the input-embedding scale (Gemma) and the inverse Hadamard (Prism) after an embedding lookup.
     fn maybe_inv_hadamard_embd(&self, rec: &mut ocak_vk::Recorder<'_>, batch: u32) {
         if self.cfg.embd_scale != 1.0 {
@@ -1926,19 +2225,23 @@ impl VkExec {
             }
             rec.add_rms_norm(&self.x, 0, &self.o, 0, &l.ffn_norm, 0, &self.xn, 0, ne, c.eps);
             rec.barrier();
-            let (fin, foff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, 1, l.gate.hadamard || l.up.hadamard, None);
-            rec.qmv(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m);
-            rec.qmv(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m);
-            rec.barrier();
-            if c.act_gelu {
-                rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, c.n_ff as u32);
+            if let Some(moe) = &l.moe {
+                self.record_moe_ffn(&mut rec, l, moe, 1);
             } else {
-                rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, c.n_ff as u32);
+                let (fin, foff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, 1, l.gate.hadamard || l.up.hadamard, None);
+                rec.qmv(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m);
+                rec.qmv(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m);
+                rec.barrier();
+                if c.act_gelu {
+                    rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, c.n_ff as u32);
+                } else {
+                    rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, c.n_ff as u32);
+                }
+                rec.barrier();
+                let (din, doff) = self.prepare_hadamard(&mut rec, &self.act, 0, l.down.k, 1, l.down.hadamard, None);
+                rec.qmv(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m);
+                rec.barrier();
             }
-            rec.barrier();
-            let (din, doff) = self.prepare_hadamard(&mut rec, &self.act, 0, l.down.k, 1, l.down.hadamard, None);
-            rec.qmv(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m);
-            rec.barrier();
             if let Some(pfn) = &l.post_ffw_norm {
                 rec.rms_norm(&self.o, 0, pfn, 0, &self.o, 0, ne, c.eps);
                 rec.barrier();
@@ -2490,19 +2793,23 @@ impl VkExec {
             rec.add_rms_norm_batch(&self.x, x_last, &self.o, x_last, &l.ffn_norm, 0, &self.xn, 0, ne, c.eps, rows);
             rec.barrier();
             let batch = rows;
-            let (fin, foff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
-            rec.qmm(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m, batch);
-            rec.qmm(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m, batch);
-            rec.barrier();
-            if c.act_gelu {
-                rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            if let Some(moe) = &l.moe {
+                self.record_moe_ffn(rec, l, moe, batch);
             } else {
-                rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+                let (fin, foff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
+                rec.qmm(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m, batch);
+                rec.qmm(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m, batch);
+                rec.barrier();
+                if c.act_gelu {
+                    rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+                } else {
+                    rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+                }
+                rec.barrier();
+                let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
+                rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
+                rec.barrier();
             }
-            rec.barrier();
-            let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
-            rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
-            rec.barrier();
             if let Some(pfn) = &l.post_ffw_norm {
                 rec.rms_norm_batch(&self.o, 0, pfn, 0, &self.o, 0, ne, c.eps, batch);
                 rec.barrier();

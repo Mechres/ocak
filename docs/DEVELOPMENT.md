@@ -131,6 +131,12 @@ Decided against, or not possible here, with the reason:
   benchmarks' tuning. Not done.
 - **Vision (Qwen3-VL)**: image requests skip MTP drafting (prompt-lookup speculation and slot batching work), and the GPU vision encoder is built for
   64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See docs/VISION-PLAN.md.
+- **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
+  `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
+  experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are
+  read over PCIe by the small-batch matvecs; prefill (batches of 32+) DMA-copies a layer's experts into a VRAM
+  staging buffer and runs the expert-grouped tiled matmuls. Qwen3-30B-A3B Q4_K_M with 24 of 48 layers host-resident:
+  ~34 tok/s decode, ~480 tok/s prefill. Dense layers among the routed ones (`mlp_only_layers`) are rejected at load.
 - **Gemma 3**: 1B and 4B are verified against llama.cpp (greedy text, logits, sliding window past 1024 tokens,
   tokenizer, chat template). 27B is rejected at load (its query scale is `1/sqrt(n_embd/n_head)`, not
   `1/sqrt(head_dim)`); the vision tower of the 4B+ models is not wired. On HIP prompt-lookup drafts are off for
