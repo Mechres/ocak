@@ -461,22 +461,56 @@ impl Tokenizer {
                 }
             }
             let mapped: String = word.chars().map(|c| if c == ' ' { '\u{2581}' } else { c }).collect();
-            // Symbols as (start, end) byte ranges into `mapped`; merged greedily by rank (leftmost on ties).
-            let mut syms: Vec<(usize, usize)> = mapped.char_indices().map(|(i, c)| (i, i + c.len_utf8())).collect();
-            loop {
-                let mut best: Option<(usize, usize)> = None; // (rank, index)
-                for i in 0..syms.len().saturating_sub(1) {
-                    let l = &mapped[syms[i].0..syms[i].1];
-                    let r = &mapped[syms[i + 1].0..syms[i + 1].1];
-                    if let Some(&rank) = self.merges.get(l).and_then(|m| m.get(r)) {
-                        if best.is_none_or(|(br, _)| rank < br) {
-                            best = Some((rank, i));
-                        }
+            // Symbols as (start, end) byte ranges into `mapped`, merged by lowest rank (leftmost on ties) with a
+            // linked list + min-heap: O(n log n), so one huge newline-free line cannot stall a worker.
+            const NONE: usize = usize::MAX;
+            let mut st: Vec<(usize, usize)> = mapped.char_indices().map(|(i, c)| (i, i + c.len_utf8())).collect();
+            let n = st.len();
+            let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { NONE } else { i - 1 }).collect();
+            let mut next: Vec<usize> = (0..n).map(|i| if i + 1 == n { NONE } else { i + 1 }).collect();
+            let mut alive = vec![true; n];
+            let mut gen = vec![0u32; n];
+            let mut heap: BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>> = BinaryHeap::new();
+            let rank_of = |a: (usize, usize), b: (usize, usize)| {
+                self.merges
+                    .get(&mapped[a.0..a.1])
+                    .and_then(|m| m.get(&mapped[b.0..b.1]))
+                    .copied()
+            };
+            for i in 0..n.saturating_sub(1) {
+                if let Some(r) = rank_of(st[i], st[i + 1]) {
+                    heap.push(Reverse((r, i, i + 1, 0, 0)));
+                }
+            }
+            while let Some(Reverse((_, l, r, gl, gr))) = heap.pop() {
+                if !alive[l] || !alive[r] || next[l] != r || gen[l] != gl || gen[r] != gr {
+                    continue;
+                }
+                st[l].1 = st[r].1;
+                gen[l] += 1;
+                alive[r] = false;
+                let rn = next[r];
+                next[l] = rn;
+                if rn != NONE {
+                    prev[rn] = l;
+                }
+                if prev[l] != NONE {
+                    let p = prev[l];
+                    if let Some(rk) = rank_of(st[p], st[l]) {
+                        heap.push(Reverse((rk, p, l, gen[p], gen[l])));
                     }
                 }
-                let Some((_, i)) = best else { break };
-                syms[i].1 = syms[i + 1].1;
-                syms.remove(i + 1);
+                if rn != NONE {
+                    if let Some(rk) = rank_of(st[l], st[rn]) {
+                        heap.push(Reverse((rk, l, rn, gen[l], gen[rn])));
+                    }
+                }
+            }
+            let mut syms: Vec<(usize, usize)> = Vec::with_capacity(n);
+            let mut cur = if n == 0 { NONE } else { 0 };
+            while cur != NONE {
+                syms.push(st[cur]);
+                cur = next[cur];
             }
             for (a, b) in syms {
                 let sym = &mapped[a..b];
