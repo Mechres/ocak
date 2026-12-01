@@ -199,6 +199,10 @@ impl RadixPager {
                 continue;
             }
             let pid = pages[i];
+            if self.pages[pid as usize].refcount == 0 {
+                // A freed page may already be reallocated: never bind it into the tree.
+                break;
+            }
             if self.pages[pid as usize].node_id.is_some() {
                 // Already bound elsewhere in the tree; stop extending.
                 break;
@@ -370,6 +374,9 @@ impl CompressedKvStore {
     }
 
     pub fn put(&mut self, prefix_key: Vec<u32>, kv_f32: &[f32]) -> bool {
+        if !kv_f32.len().is_multiple_of(32) {
+            return false; // the block format would silently drop the tail
+        }
         let comp = Self::compress_f32(kv_f32);
         self.insert_compressed(prefix_key, comp)
     }
@@ -408,7 +415,7 @@ impl CompressedKvStore {
         if let Some(old) = self.pages.remove(&key) {
             self.used_bytes -= entry_bytes(&key, &old.comp);
         }
-        while self.used_bytes + need > self.max_bytes {
+        while self.used_bytes.saturating_add(need) > self.max_bytes {
             if !self.evict_one(&key) {
                 return false;
             }
@@ -550,7 +557,13 @@ impl KvFileCache {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
+        let tmp = self.path.with_extension(format!(
+            "tmp{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos())
+        ));
         {
             let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
             w.write_all(KV_FILE_MAGIC)?;

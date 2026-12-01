@@ -230,6 +230,9 @@ impl ModelConfig {
             })
             .ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.attention.head_count")))? as usize;
         let n_embd = req("embedding_length")? as usize;
+        if n_head == 0 || n_embd == 0 {
+            return Err(EngineError::Unsupported("zero head count or embedding length".into()));
+        }
         let head_dim = g.arch_u64("attention.key_length").map(|v| v as usize).unwrap_or(n_embd / n_head);
         let embd = g
             .tensor("token_embd.weight")
@@ -287,7 +290,7 @@ impl ModelConfig {
                 }
             }
         } else if arch == "qwen35" {
-            let interval = g.arch_u64("full_attention_interval").unwrap_or(4) as usize;
+            let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
             let k_conv = g.arch_u64("ssm.conv_kernel").unwrap_or(4) as usize;
             let state_dim = g.arch_u64("ssm.state_size").unwrap_or(128) as usize;
             let n_k_heads = g.arch_u64("ssm.group_count").unwrap_or(16) as usize;
@@ -533,7 +536,7 @@ impl ModelConfig {
                 (0..n_layer)
                     .map(|i| {
                         g.tensor(&format!("blk.{i}.layer_output_scale.weight"))
-                            .map(|t| g.tensor_to_f32(t)[0])
+                            .and_then(|t| g.tensor_to_f32(t).first().copied())
                             .unwrap_or(1.0)
                     })
                     .collect()

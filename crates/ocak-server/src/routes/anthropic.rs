@@ -55,6 +55,13 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         )
             .into_response();
     };
+    if st.engine_kind(&entry) != "native-vulkan" {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "type": "error", "error": { "type": "api_error", "message": "this endpoint needs the native engine; the model is served by a llama-server bridge" } })),
+        )
+            .into_response();
+    }
     let (fam, _multi_slot) = match st.ensure_native(&entry).await {
         Ok(m) => m,
         Err(e) => {

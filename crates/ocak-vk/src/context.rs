@@ -737,7 +737,7 @@ impl VkContext {
     }
 
     pub fn begin(&self) -> Recorder<'_> {
-        let mut exec = self.exec.lock().unwrap();
+        let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_async(&mut exec);
         unsafe {
             if self.push_desc.is_none() {

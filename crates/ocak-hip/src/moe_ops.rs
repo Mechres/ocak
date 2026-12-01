@@ -2527,6 +2527,9 @@ impl HipMoeOps {
         mscale: f32,
         batch: u32,
     ) -> Result<(), HipError> {
+        if n_rot == 0 || n_rot > 64 || !n_rot.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!("rope_yarn_mla invalid n_rot={n_rot} (even, 2..=64)")));
+        }
         let mut qp = qf.as_device_ptr();
         let mut krp = kvr.as_device_ptr();
         let mut kcp = kvc.as_device_ptr();
@@ -2586,6 +2589,11 @@ impl HipMoeOps {
         kq_scale: f32,
         batch: u32,
     ) -> Result<(), HipError> {
+        if nh == 0 || !nh.is_multiple_of(8) || latent == 0 || latent > 512 || n_rot == 0 || n_rot > 128 {
+            return Err(HipError::InvalidArg(format!(
+                "mla_attn invalid geometry nh={nh} latent={latent} n_rot={n_rot}"
+            )));
+        }
         let max_by_buf = (scratch.size() / ((nh as usize) * (latent as usize + 2) * 4).max(1)) as u32;
         let n_t = pos0 + batch;
         let n_splits = if step_meta.is_some() && batch == 1 {
@@ -2774,6 +2782,9 @@ impl HipMoeOps {
         out_q_stride: u32,
         batch: u32,
     ) -> Result<(), HipError> {
+        if ne == 0 || ne > 4096 || n_blk >= 32 {
+            return Err(HipError::InvalidArg(format!("inkling_mix invalid ne={ne} n_blk={n_blk}")));
+        }
         let mut bp = blk.as_device_ptr();
         let mut cp = cur.as_device_ptr();
         let mut qp = q.as_device_ptr();

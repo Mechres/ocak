@@ -423,6 +423,9 @@ impl<'a> Compiler<'a> {
             return Err("schema nests too deeply".into());
         }
         let schema = self.resolve(schema, depth)?;
+        if schema == &Value::Bool(false) {
+            return Err("schema `false` matches no value".into());
+        }
         if schema.is_boolean() || schema.as_object().is_some_and(|o| o.is_empty()) {
             return self.any_value(ANY_DEPTH, next);
         }

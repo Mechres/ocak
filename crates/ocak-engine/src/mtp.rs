@@ -563,6 +563,10 @@ impl MtpDrafter {
         let ne = self.cfg.n_embd;
         let rb = self.embd.row_bytes();
         let r = token as usize;
+        if r >= self.embd.n_rows() {
+            dst.fill(0.0); // out-of-vocabulary id: a neutral embedding rather than a slice panic
+            return;
+        }
         dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], dst, ne);
         if let Some(h) = &self.cfg.hadamard {
             if h.needs_inverse(&self.embd.name) {
@@ -576,6 +580,10 @@ impl MtpDrafter {
         let ne = self.cfg.n_embd;
         let rb = self.embd.row_bytes();
         let r = token as usize;
+        if r >= self.embd.n_rows() {
+            self.tok_e_scratch.fill(0.0);
+            return;
+        }
         dequantize_row(
             self.embd.ty,
             &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb],

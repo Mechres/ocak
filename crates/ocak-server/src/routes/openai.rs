@@ -750,6 +750,12 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
         },
         _ => return oai_error(StatusCode::BAD_REQUEST, "prompt must be a string or a list of strings"),
     };
+    if st.engine_kind(&entry) != "native-vulkan" {
+        return oai_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "this endpoint needs the native engine; the model is served by a llama-server bridge",
+        );
+    }
     if let Err(e) = st.ensure_native(&entry).await {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
@@ -858,6 +864,12 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
     let Some(entry) = st.find_model(&req.model).cloned() else {
         return oai_error(StatusCode::NOT_FOUND, "model not found");
     };
+    if st.engine_kind(&entry) != "native-vulkan" {
+        return oai_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "this endpoint needs the native engine; the model is served by a llama-server bridge",
+        );
+    }
     if let Err(e) = st.ensure_native(&entry).await {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
@@ -866,6 +878,13 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
         Value::Array(a) => a.into_iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
         _ => Vec::new(),
     };
+    const MAX_EMBED_INPUTS: usize = 256;
+    if inputs.len() > MAX_EMBED_INPUTS {
+        return oai_error(
+            StatusCode::BAD_REQUEST,
+            format!("at most {MAX_EMBED_INPUTS} inputs per embeddings request"),
+        );
+    }
     let st_c = Arc::clone(&st);
     let model_id = entry.id.clone();
     let res = tokio::task::spawn_blocking(move || {
