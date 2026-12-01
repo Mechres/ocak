@@ -147,6 +147,31 @@ impl Sampler {
             cand.sort_by(cmp);
             return self.sample_sorted(&cand, &p);
         }
+        if p.top_k == 0 && p.top_p >= 1.0 && p.min_p > 0.0 {
+            // min-p only (the common OpenAI-client default): a token survives iff exp((v - mx) / T) >= min_p,
+            // i.e. v >= mx + T * ln(min_p). Find the maximum, then collect only the survivors (a handful of
+            // tokens) instead of building a candidate for every vocabulary entry; the survivors are
+            // renormalized among themselves, so the full-vocabulary softmax sum is not needed.
+            let mx = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+            if !mx.is_finite() {
+                return 0;
+            }
+            let thr = mx + p.temperature.max(1e-6) * p.min_p.ln();
+            let mut cand = std::mem::take(&mut self.cand_buf);
+            cand.clear();
+            cand.extend(
+                logits
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.is_finite() && **v >= thr)
+                    .map(|(i, &v)| (i as u32, v)),
+            );
+            cand.sort_by(cmp);
+            let q = SamplerParams { min_p: 0.0, ..p.clone() };
+            let picked = self.sample_sorted(&cand, &q);
+            self.cand_buf = cand;
+            return picked;
+        }
         let mut cand = std::mem::take(&mut self.cand_buf);
         cand.clear();
         cand.extend(
@@ -304,6 +329,63 @@ fn top_k_scan(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn min_p_only_matches_filtered_softmax() {
+        // top_k = 0, top_p = 1, min_p > 0: frequencies follow the softmax over exactly the tokens whose
+        // probability is at least min_p times the top token's.
+        let logits = [2.0f32, 1.5, 1.0, 0.0, -1.0, -3.0];
+        let (t, min_p) = (0.9f32, 0.2f32);
+        let w: Vec<f64> = logits.iter().map(|&l| ((l - 2.0) / t).exp() as f64).collect();
+        let kept: Vec<bool> = w.iter().map(|&x| x >= min_p as f64).collect();
+        let z: f64 = w.iter().zip(&kept).filter(|(_, &k)| k).map(|(x, _)| x).sum();
+        let mut sm = Sampler::new(SamplerParams {
+            temperature: t,
+            top_k: 0,
+            top_p: 1.0,
+            min_p,
+            seed: 7,
+            ..Default::default()
+        });
+        let mut cnt = [0usize; 6];
+        let n = 200_000;
+        for _ in 0..n {
+            let mut l = logits;
+            cnt[sm.sample(&mut l) as usize] += 1;
+        }
+        for i in 0..6 {
+            let want = if kept[i] { w[i] / z } else { 0.0 };
+            let got = cnt[i] as f64 / n as f64;
+            assert!((got - want).abs() < 0.01, "token {i}: got {got}, want {want}");
+        }
+    }
+
+    #[test]
+    #[ignore = "timing probe"]
+    fn min_p_only_timing_248k_vocab() {
+        let mut rng = 12345u64;
+        let base: Vec<f32> = (0..248_000)
+            .map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                // Peaked like real LM logits: only a few hundred tokens are near the top.
+                ((rng >> 40) as f32 / (1u64 << 24) as f32).powi(40) * 12.0
+            })
+            .collect();
+        let mut sm = Sampler::new(SamplerParams {
+            temperature: 0.7,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.05,
+            seed: 1,
+            ..Default::default()
+        });
+        let t0 = std::time::Instant::now();
+        for _ in 0..200 {
+            let mut l = base.clone();
+            sm.sample(&mut l);
+        }
+        println!("min_p-only sample incl. 1 MB clone: {:?} per token", t0.elapsed() / 200);
+    }
+
     #[test]
     fn untruncated_sampling_matches_softmax() {
         // top_k = 0 paths (no full sort): frequencies follow the temperature softmax, and top_p
