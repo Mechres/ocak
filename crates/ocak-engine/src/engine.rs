@@ -2989,6 +2989,10 @@ mod tests {
             ("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
             ("gemma-4-31B-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
             (
+                "gemma-3-27b-it-Q4_K_M.gguf",
+                "<start_of_turn>user\nWhat is the capital of France? Answer in one word.<end_of_turn>\n<start_of_turn>model\n",
+            ),
+            (
                 "gemma-3-1b-it-Q4_K_M.gguf",
                 "<start_of_turn>user\nWhat is the capital of France? Answer in one word.<end_of_turn>\n<start_of_turn>model\n",
             ),
@@ -3002,7 +3006,7 @@ mod tests {
             for backend in [BackendKind::Vulkan, BackendKind::Hip, BackendKind::CpuAvx2] {
                 // The 12B on the CPU runs at ~1 token/s, and the 26B / 31B do not fit in memory next to a second copy
                 // (HIP loads them on Vulkan anyway): Vulkan only.
-                let big = ["12b", "26B", "31B"].iter().any(|n| file.contains(n));
+                let big = ["12b", "26B", "27b", "31B"].iter().any(|n| file.contains(n));
                 if big && backend != BackendKind::Vulkan {
                     continue;
                 }

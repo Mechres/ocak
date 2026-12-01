@@ -151,8 +151,8 @@ Decided against, or not possible here, with the reason:
   not fit in free VRAM kept in host-visible memory (`ocak: weights exceed free VRAM`, generic for every dense
   model): ~2.6 tok/s here, output identical to llama.cpp.
 - **Gemma 3**: 1B and 4B are verified against llama.cpp (greedy text, logits, sliding window past 1024 tokens,
-  tokenizer, chat template). 27B is rejected at load (its query scale is `1/sqrt(n_embd/n_head)`, not
-  `1/sqrt(head_dim)`); the vision tower of the 4B+ models is not wired. On HIP prompt-lookup drafts are off for
+  tokenizer, chat template). 27B is supported too (its query scale `1/sqrt(n_embd/n_head)` is folded into the
+  query-norm weights at load; ~3.5 tok/s here with half the weights in host memory); the vision tower of the 4B+ models is not wired. On HIP prompt-lookup drafts are off for
   models with post-norms (Gemma, LFM3): the decode path fuses post-norm + residual + norm + Q8 quantize and the
   batched verify pass does not reproduce it bit for bit, so drafts would not be lossless. Vulkan has no such gap.
 - **Intel and NVIDIA GPUs**: never run (no hardware here). The Vulkan path pins subgroup sizes, which is
