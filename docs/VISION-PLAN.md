@@ -1,6 +1,6 @@
 # Vision (Qwen3-VL) plan
 
-Status: done end to end for Qwen3-VL on Vulkan and the CPU (see Progress); open: HIP executor, slot batching for
+Status: done end to end for Qwen3-VL on Vulkan, HIP and the CPU (see Progress); open: slot batching for
 image requests.
 
 ## What already exists (reuse)
@@ -122,6 +122,14 @@ image requests.
   image tokens (one token at a time through `forward_image_embd`) is now the larger CPU cost.
 - llama.cpp's `build/bin` mixed binaries from two builds (segfault); `llama-mtmd-debug` / `llama-mtmd-cli` were
   rebuilt in place (`cmake --build build --target llama-mtmd-debug llama-mtmd-cli`).
+
+- **HIP decoder done**: `step_meta` grew a third word (`rope_delta`) that the meta RoPE kernels add to the KV
+  position, so graph decode, verify and the batched prefill need no re-capture; images go through the
+  non-graph batched prefill (`forward_image_batch`: embeddings uploaded into `x`, new `rope_imrope_batch_f32`
+  kernel, DeepStack rows added to the FFN output of layers 0..2). Multi-slot decode returns None while a delta is
+  active; models with rope factors or hybrid layers reject a delta. The server test runs on HIP too (skipped
+  without ROCm); 2B/4B/8B describe the test pictures correctly (HIP and Vulkan differ in greedy wording on text
+  alone as well, since HIP quantizes activations).
 
 ## Risks / open questions
 

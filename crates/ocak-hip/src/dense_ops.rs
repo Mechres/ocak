@@ -403,6 +403,7 @@ void rope_qk_kv_write_meta(
     u32 bid = blockIdx.x;
     u32 lid = threadIdx.x;
     u32 pos = step_meta[1];
+    u32 rpos = pos + step_meta[2];  // RoPE position (M-RoPE models after an image differ from the KV slot)
     u32 half_rot = n_rot >> 1;
     u32 half_hd = head_dim >> 1;
 
@@ -411,7 +412,7 @@ void rope_qk_kv_write_meta(
         if (lid < half_rot) {
             float freq = powf(rope_base, -(2.0f * (float)lid) / (float)n_rot);
             float c, s;
-            sincosf((float)pos * freq, &s, &c);
+            sincosf((float)rpos * freq, &s, &c);
             float* base = q + (u64)bid * head_dim;
             u32 i0 = (mode == 0u) ? (2u * lid) : lid;
             u32 i1 = (mode == 0u) ? (2u * lid + 1u) : (lid + half_rot);
@@ -427,7 +428,7 @@ void rope_qk_kv_write_meta(
         if (lid < half_rot) {
             float freq = powf(rope_base, -(2.0f * (float)lid) / (float)n_rot);
             float c, s;
-            sincosf((float)pos * freq, &s, &c);
+            sincosf((float)rpos * freq, &s, &c);
             u32 i0 = (mode == 0u) ? (2u * lid) : lid;
             u32 i1 = (mode == 0u) ? (2u * lid + 1u) : (lid + half_rot);
             float x0 = kbase[i0], x1 = kbase[i1];
@@ -482,7 +483,7 @@ void rope_f32(
     u32 t = blockIdx.y;
     if (t >= batch) return;
 
-    u32 p0 = step_meta ? step_meta[1] : pos0;
+    u32 p0 = step_meta ? (step_meta[1] + step_meta[2]) : pos0;
     float pos = (float)(p0 + t);
     if (lid < half_rot) {
         float freq = powf(rope_base, -(2.0f * (float)lid) / (float)n_rot);
@@ -523,7 +524,7 @@ void rope_f32_meta(
     __shared__ float s_sin[128];
     u32 half_rot = n_rot >> 1;
     u32 lid = threadIdx.x;
-    float pos = (float)step_meta[1];
+    float pos = (float)(step_meta[1] + step_meta[2]);
     if (lid < half_rot) {
         float freq = powf(rope_base, -(2.0f * (float)lid) / (float)n_rot);
         float c, s;
@@ -546,6 +547,57 @@ void rope_f32_meta(
         float x1 = base[i1];
         base[i0] = __fmaf_rn(x0, c, -(x1 * s));
         base[i1] = __fmaf_rn(x0, s, x1 * c);
+    }
+}
+
+// Batched interleaved multi-section RoPE (Qwen3-VL image patches, llama.cpp IMROPE): token `t` has its own
+// (t, h, w) ids in pos[t*3..]; the fourth id is 0. Grid: (n_heads + n_kv_heads, batch), Block: 128.
+extern "C" __global__ __launch_bounds__(128)
+void rope_imrope_batch_f32(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const int* __restrict__ pos,
+    u32 n_heads,
+    u32 n_kv_heads,
+    u32 head_dim,
+    u32 n_rot,
+    float rope_base,
+    u32 sec0,
+    u32 sec1,
+    u32 sec2,
+    u32 sect_dims
+) {
+    u32 wg = blockIdx.x;
+    u32 t = blockIdx.y;
+    u32 half_rot = n_rot >> 1;
+    int pt = pos[t * 3u];
+    int ph = pos[t * 3u + 1u];
+    int pw = pos[t * 3u + 2u];
+    float* base;
+    if (wg < n_heads) {
+        base = q + ((u64)t * n_heads + wg) * head_dim;
+    } else {
+        u32 h = wg - n_heads;
+        if (h >= n_kv_heads) return;
+        base = k + ((u64)t * n_kv_heads + h) * head_dim;
+    }
+    for (u32 i = threadIdx.x; i < half_rot; i += 128u) {
+        u32 sector = i % sect_dims;
+        int p = 0;
+        if (sector % 3u == 1u && sector < 3u * sec1) {
+            p = ph;
+        } else if (sector % 3u == 2u && sector < 3u * sec2) {
+            p = pw;
+        } else if (sector % 3u == 0u && sector < 3u * sec0) {
+            p = pt;
+        }
+        float freq = powf(rope_base, -(2.0f * (float)i) / (float)n_rot);
+        float c, s;
+        sincosf((float)p * freq, &s, &c);
+        float x0 = base[i];
+        float x1 = base[i + half_rot];
+        base[i] = x0 * c - x1 * s;
+        base[i + half_rot] = x0 * s + x1 * c;
     }
 }
 
@@ -1557,6 +1609,7 @@ pub struct HipDenseOps {
     swiglu_q8_f32: HipFunction,
     rope_f32: HipFunction,
     rope_f32_meta: HipFunction,
+    rope_imrope_batch_f32: HipFunction,
     rope_qk_kv_write_meta: HipFunction,
     kv_write_f16: HipFunction,
     kv_write_f16_meta: HipFunction,
@@ -1592,6 +1645,7 @@ impl HipDenseOps {
             swiglu_q8_f32: module.function("swiglu_q8_f32")?,
             rope_f32: module.function("rope_f32")?,
             rope_f32_meta: module.function("rope_f32_meta")?,
+            rope_imrope_batch_f32: module.function("rope_imrope_batch_f32")?,
             rope_qk_kv_write_meta: module.function("rope_qk_kv_write_meta")?,
             kv_write_f16: module.function("kv_write_f16")?,
             kv_write_f16_meta: module.function("kv_write_f16_meta")?,
@@ -1975,6 +2029,59 @@ impl HipDenseOps {
             &mut qkv8 as *mut _ as *mut c_void,
         ];
         unsafe { self.attention_f16.launch(stream, (n_heads, batch, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Batched interleaved multi-section RoPE for image patches: `pos` holds `[tok][3]` i32 ids (t, h, w).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_imrope_batch(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        k: &HipBuffer,
+        pos: &HipBuffer,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        n_rot: u32,
+        rope_base: f32,
+        sections: [u32; 4],
+        batch: u32,
+    ) -> Result<(), HipError> {
+        if n_rot > head_dim || !n_rot.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!(
+                "rope_imrope_batch invalid n_rot={n_rot} for head_dim={head_dim}"
+            )));
+        }
+        let mut qp = q.as_device_ptr();
+        let mut kp = k.as_device_ptr();
+        let mut pp = pos.as_device_ptr();
+        let mut nh = n_heads;
+        let mut nkv = n_kv_heads;
+        let mut hd = head_dim;
+        let mut nr = n_rot;
+        let mut rb = rope_base;
+        let mut s0 = sections[0];
+        let mut s1 = sections[1];
+        let mut s2 = sections[2];
+        let mut sd = sections.iter().sum::<u32>().max(1);
+        let mut params: [*mut c_void; 12] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nkv as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut nr as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+            &mut s0 as *mut _ as *mut c_void,
+            &mut s1 as *mut _ as *mut c_void,
+            &mut s2 as *mut _ as *mut c_void,
+            &mut sd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.rope_imrope_batch_f32
+                .launch(stream, (n_heads + n_kv_heads, batch, 1), (128, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn rope_meta(

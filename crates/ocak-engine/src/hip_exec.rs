@@ -146,6 +146,14 @@ pub struct HipExec {
     /// Pinned host staging for `step_meta` (async H2D copy instead of a blocking hipMemcpy).
     meta_pinned: ocak_hip::HipPinnedBuffer,
     slot_meta: HipBuffer,
+    /// KV slot -> RoPE position offset for every following token (M-RoPE models after an image).
+    rope_delta: i32,
+    /// DeepStack feature rows per tapped decoder layer (`[PREFILL_BATCH][n_embd]` each); empty for text models.
+    ds_bufs: Vec<HipBuffer>,
+    /// `[PREFILL_BATCH][3]` (t, h, w) ids of the image patches in flight.
+    img_pos_buf: HipBuffer,
+    /// Set while an image batch runs: number of DeepStack layers to add.
+    image_n_ds: Option<usize>,
     graph_argmax: Option<HipGraphExec>,
     graph_logits: Option<HipGraphExec>,
     graph_embd: Option<HipGraphExec>,
@@ -718,11 +726,23 @@ impl HipExec {
             split_buf: mk_f32(2 * 1024 * 1024)?,
             attn_part_out: mk_f32(cfg.n_head * DECODE_ATTN_SPLITS as usize * cfg.head_dim)?,
             attn_part_ml: mk_f32(cfg.n_head * DECODE_ATTN_SPLITS as usize * 2)?,
-            step_meta: ctx.alloc_buffer(8).map_err(|e| EngineError::Backend(e.to_string()))?,
-            meta_pinned: ctx.alloc_pinned(8).map_err(|e| EngineError::Backend(e.to_string()))?,
+            step_meta: ctx.alloc_buffer(16).map_err(|e| EngineError::Backend(e.to_string()))?,
+            meta_pinned: ctx.alloc_pinned(16).map_err(|e| EngineError::Backend(e.to_string()))?,
             slot_meta: ctx
                 .alloc_buffer(PREFILL_BATCH * 8)
                 .map_err(|e| EngineError::Backend(e.to_string()))?,
+            rope_delta: 0,
+            ds_bufs: if cfg.rope_sections.is_some() {
+                (0..cfg.n_deepstack)
+                    .map(|_| mk_f32(cfg.n_embd * PREFILL_BATCH))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            },
+            img_pos_buf: ctx
+                .alloc_buffer(PREFILL_BATCH * 12)
+                .map_err(|e| EngineError::Backend(e.to_string()))?,
+            image_n_ds: None,
             graph_argmax: None,
             graph_logits: None,
             graph_embd: None,
@@ -748,10 +768,11 @@ impl HipExec {
     /// an async copy on `self.stream` ahead of the graph launch. Every caller synchronizes the
     /// stream before returning, so the pinned bytes are never rewritten while a copy is pending.
     fn set_step_meta(&mut self, meta: [u32; 2]) -> Result<(), ocak_hip::HipError> {
-        self.meta_pinned.as_mut_slice()[..8].copy_from_slice(bytemuck::cast_slice(&meta));
+        let full = [meta[0], meta[1], self.rope_delta as u32];
+        self.meta_pinned.as_mut_slice()[..12].copy_from_slice(bytemuck::cast_slice(&full));
         // SAFETY: meta_pinned and step_meta live as long as self; the stream is synchronized
         // (by the caller) before meta_pinned is written again.
-        unsafe { self.step_meta.upload_pinned_async(0, &self.meta_pinned, 8, &self.stream) }
+        unsafe { self.step_meta.upload_pinned_async(0, &self.meta_pinned, 12, &self.stream) }
     }
 
     fn sync_page_table(&mut self, page_table: &[u32]) -> Result<(), EngineError> {
@@ -1275,6 +1296,8 @@ impl HipExec {
         let eps = self.cfg.eps;
         let mode = self.cfg.rope_mode;
         let meta = if use_meta { Some(&self.step_meta) } else { None };
+        // RoPE position of the first token (the meta kernels add `step_meta[2]` themselves).
+        let rpos0 = (pos0 as i64 + self.rope_delta as i64) as u32;
         let mut rec_snap_idx = 0usize;
 
         self.kernels.rms_norm(s, &self.x, &self.layers[0].attn_norm, &self.xn, ne, b, eps)?;
@@ -1355,7 +1378,21 @@ impl HipExec {
                         self.ops.rms_norm_heads(s, &self.k, kn, hd, *n_head_kv * b, eps)?;
                     }
 
-                    if *use_rope_factors {
+                    if let (Some(_), Some(sec)) = (self.image_n_ds, self.cfg.rope_sections) {
+                        self.ops.rope_imrope_batch(
+                            s,
+                            &self.q,
+                            &self.k,
+                            &self.img_pos_buf,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            nr,
+                            *rope_base,
+                            [sec[0] as u32, sec[1] as u32, sec[2] as u32, sec[3] as u32],
+                            b,
+                        )?;
+                    } else if *use_rope_factors {
                         self.hops.rope_ext_or_meta(
                             s,
                             &self.q,
@@ -1373,10 +1410,9 @@ impl HipExec {
                             b,
                         )?;
                     } else {
+                        self.ops.rope_or_meta(s, &self.q, nh, hd, nr, rpos0, meta, *rope_base, mode, b)?;
                         self.ops
-                            .rope_or_meta(s, &self.q, nh, hd, nr, pos0 as u32, meta, *rope_base, mode, b)?;
-                        self.ops
-                            .rope_or_meta(s, &self.k, *n_head_kv, hd, nr, pos0 as u32, meta, *rope_base, mode, b)?;
+                            .rope_or_meta(s, &self.k, *n_head_kv, hd, nr, rpos0, meta, *rope_base, mode, b)?;
                     }
 
                     let kv_off = *kv_layer_idx * self.layer_stride_bytes;
@@ -1634,6 +1670,12 @@ impl HipExec {
 
             if let Some(pfn) = &l.post_ffw_norm {
                 self.kernels.rms_norm(s, &self.o, pfn, &self.o, ne, b, eps)?;
+            }
+            if let Some(n_ds) = self.image_n_ds {
+                if li < n_ds {
+                    self.ops
+                        .add(s, &self.o, &self.ds_bufs[li], &self.o, (batch * self.cfg.n_embd) as u32)?;
+                }
             }
             let next_norm = if li + 1 < self.layers.len() {
                 &self.layers[li + 1].attn_norm
@@ -2340,7 +2382,117 @@ impl Executor for HipExec {
         Ok(())
     }
 
+    fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
+        if delta != 0 {
+            let factors = self.layers.iter().any(|l| {
+                matches!(
+                    &l.mixer,
+                    HipMixer::FullAttn {
+                        use_rope_factors: true,
+                        ..
+                    }
+                )
+            });
+            if factors || self.cfg.is_hybrid {
+                return Err(EngineError::Unsupported(
+                    "rope position offset not implemented for this model on HIP".into(),
+                ));
+            }
+        }
+        self.rope_delta = delta as i32;
+        Ok(())
+    }
+
+    fn forward_image_embd(
+        &mut self,
+        embd: &[f32],
+        deepstack: &[&[f32]],
+        pos: usize,
+        rope: [i32; 3],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        self.forward_image_batch(&[embd], &[deepstack.to_vec()], pos, &[rope], page_table, out)
+    }
+
+    fn forward_image_batch(
+        &mut self,
+        embds: &[&[f32]],
+        deepstack: &[Vec<&[f32]>],
+        pos0: usize,
+        rope: &[[i32; 3]],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        let ne = self.cfg.n_embd;
+        let n_ds = self.cfg.n_deepstack;
+        if self.cfg.rope_sections.is_none()
+            || self.cfg.is_hybrid
+            || self.ds_bufs.len() != n_ds
+            || embds.len() != rope.len()
+            || embds.len() != deepstack.len()
+            || embds.iter().any(|e| e.len() != ne)
+            || deepstack.iter().any(|d| d.len() != n_ds || d.iter().any(|v| v.len() != ne))
+        {
+            return Err(EngineError::Unsupported("image batch does not fit this model".into()));
+        }
+        self.sync_page_table(page_table)?;
+        let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
+        let n = embds.len();
+        let mut offset = 0usize;
+        while offset < n {
+            let end = (offset + PREFILL_BATCH).min(n);
+            let cnt = end - offset;
+            let is_last = end == n;
+            let mut flat: Vec<f32> = Vec::with_capacity(cnt * ne);
+            for e in &embds[offset..end] {
+                flat.extend_from_slice(e);
+            }
+            self.x.upload_at(0, bytemuck::cast_slice(&flat)).map_err(map_e)?;
+            for k in 0..n_ds {
+                flat.clear();
+                for d in &deepstack[offset..end] {
+                    flat.extend_from_slice(d[k]);
+                }
+                self.ds_bufs[k].upload_at(0, bytemuck::cast_slice(&flat)).map_err(map_e)?;
+            }
+            self.img_pos_buf
+                .upload_at(0, bytemuck::cast_slice(&rope[offset..end]))
+                .map_err(map_e)?;
+            self.maybe_inv_hadamard_embd(&self.stream, cnt as u32).map_err(map_e)?;
+            self.image_n_ds = Some(n_ds);
+            let r = self.run_layers_prefill(&self.stream, pos0 + offset, false, cnt, false);
+            self.image_n_ds = None;
+            r.map_err(map_e)?;
+            if is_last && (out.logits || out.hidden) {
+                let last_off = (cnt - 1) * ne * 4;
+                self.hidden_buf
+                    .copy_from_at_async(0, &self.xn, last_off, ne * 4, &self.stream)
+                    .map_err(map_e)?;
+                if out.logits {
+                    self.run_lm_head(&self.hidden_buf)?;
+                }
+            }
+            self.stream.synchronize().map_err(map_e)?;
+            if is_last && out.hidden {
+                self.hidden_buf
+                    .download(bytemuck::cast_slice_mut(&mut self.hidden))
+                    .map_err(map_e)?;
+            }
+            if is_last && out.logits {
+                self.logits_buf
+                    .download(bytemuck::cast_slice_mut(&mut self.logits))
+                    .map_err(map_e)?;
+            }
+            offset = end;
+        }
+        Ok(())
+    }
+
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+        if self.rope_delta != 0 {
+            return Ok(None);
+        }
         if slots.is_empty() || slots.len() > PREFILL_BATCH {
             return Ok(None);
         }

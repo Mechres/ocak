@@ -739,6 +739,19 @@ async fn openai_logprobs() {
 /// Image input through the OpenAI and Anthropic APIs (CPU Qwen3-VL path). Skips without the model files.
 #[tokio::test]
 async fn chat_with_images_native_qwen3vl() {
+    image_chat_roundtrip(BackendKind::Vulkan).await;
+}
+
+/// Same through the HIP decoder (the vision encoder stays on Vulkan). Skips without a ROCm GPU.
+#[tokio::test]
+async fn chat_with_images_native_qwen3vl_hip() {
+    if !ocak_federation::hip_probe().available {
+        return;
+    }
+    image_chat_roundtrip(BackendKind::Hip).await;
+}
+
+async fn image_chat_roundtrip(backend: BackendKind) {
     use base64::Engine as _;
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = PathBuf::from(&home).join("models/qwen3-vl-2b");
@@ -748,6 +761,7 @@ async fn chat_with_images_native_qwen3vl() {
     let app = build_router(AppState::new(ServerConfig {
         models_dirs: vec![dir],
         native_vision: true,
+        backend,
         ..Default::default()
     }));
     // Light background, red disc in the middle, blue square lower left.

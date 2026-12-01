@@ -468,12 +468,7 @@ impl AppState {
         // NativeEngine::load clamps this, and max_ctx itself, to the VRAM actually free.
         let kv_pages = self.cfg.kv_pages.unwrap_or((self.cfg.max_ctx / 16 * 2).max(1024));
         let opts = EngineOptions {
-            backend: if self.vision_mmproj(entry).is_some() && self.cfg.backend == BackendKind::Hip {
-                // Image input is implemented in the Vulkan and CPU executors, not in the HIP graph executor.
-                BackendKind::Vulkan
-            } else {
-                self.cfg.backend
-            },
+            backend: self.cfg.backend,
             max_ctx: self.cfg.max_ctx,
             kv_pages,
         };

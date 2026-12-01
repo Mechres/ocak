@@ -83,9 +83,8 @@ still receive them.
 
 **Images (Qwen3-VL, native).** A Qwen3-VL decoder that has its vision `mmproj-*.gguf` in the same directory is
 served by the native engine with image input (on by default; `--native-vision false` / `OCAK_NATIVE_VISION=0`
-keeps such models on the llama-server bridge). The decoder runs on Vulkan (or the CPU with `--backend cpu`; with
-`--backend hip` vision models load on Vulkan, the HIP graph executor has no image path); the vision encoder runs
-on Vulkan too (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up) and
+keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP or the CPU (`--backend`); the vision encoder runs
+on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up) and
 its output is cached per image; the KV pages of a prompt with an image are cached as well (keyed by the picture's
 content), so a conversation that keeps sending the same picture pays once. Images must be base64: OpenAI `image_url` / `input_image` with a `data:` URL, Anthropic `image` with a
 `base64` source; remote URLs are refused (400) rather than fetched. PNG and JPEG, up to 8 images per request.
