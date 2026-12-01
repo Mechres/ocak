@@ -41,6 +41,14 @@ lto = "thin"
 codegen-units = 4
 debug = false
 
+# Distribution builds: `cargo build --profile dist`. Slower to build; fat LTO and one codegen unit help the
+# CPU-bound paths (tokenizer, sampler, CPU backend). Add RUSTFLAGS="-C target-cpu=native" for a local-only binary.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+# (panic stays "unwind": the server recovers from an engine panic, see BatchCoordinator.)
+
 [profile.dev]
 opt-level = 1
 

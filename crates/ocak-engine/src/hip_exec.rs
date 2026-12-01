@@ -10,7 +10,11 @@ use ocak_hip::{HipBuffer, HipContext, HipDenseOps, HipEvent, HipGraphExec, HipHy
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const PREFILL_BATCH: usize = 256;
+/// Prefill chunk (tokens per forward). 512 is 3-6% faster than 256 but doubles the prefill scratch, so
+/// it is used only for models small enough to leave plenty of VRAM (see `prefill_batch_for`).
+const PREFILL_BATCH_SMALL_MODEL: usize = 512;
+const PREFILL_BATCH_DEFAULT: usize = 256;
+const SMALL_MODEL_BYTES: u64 = 5 << 30;
 const MAX_VERIFY: usize = 4;
 /// Split-K parts for decode attention. 32 beats 8 by 25-45% at 4k context and is neutral at 128 (empty splits exit early).
 const DECODE_ATTN_SPLITS: u32 = 32;
@@ -134,6 +138,8 @@ pub struct HipExec {
     /// Opt-in packed Q8 KV cache for the main model (MTP keeps its own FP16 KV).
     q8_kv: bool,
     pt_buf: HipBuffer,
+    /// Tokens per prefill chunk (see `PREFILL_BATCH_SMALL_MODEL`).
+    prefill_batch: usize,
     pt_last: Vec<u32>,
     max_pages: usize,
     // Scratch buffers sized for PREFILL_BATCH (mixer & FFN groups aliased in one arena)
@@ -722,7 +728,12 @@ impl HipExec {
             .map_err(|e| EngineError::Backend(e.to_string()))?;
 
         let max_k = cfg.n_embd.max(cfg.n_ff).max(q_dim).max(max_v_dim);
-        let max_q_elems = max_k * PREFILL_BATCH;
+        let pb = if g.file_len() <= SMALL_MODEL_BYTES {
+            PREFILL_BATCH_SMALL_MODEL
+        } else {
+            PREFILL_BATCH_DEFAULT
+        };
+        let max_q_elems = max_k * pb;
         let xq = ctx.alloc_buffer(max_q_elems).map_err(|e| EngineError::Backend(e.to_string()))?;
         let xsc = ctx
             .alloc_buffer((max_q_elems / 32).max(1) * 16)
@@ -730,23 +741,23 @@ impl HipExec {
 
         // Alias disjoint mixer (FullAttn / ShortConv / DeltaNet) and FFN scratch buffers into one arena.
         let f32_b = |elems: usize| align256(elems.max(4) * 4);
-        let qg_b = f32_b(if has_gated_q { 2 * q_dim * PREFILL_BATCH } else { 4 });
-        let q_b = f32_b(q_dim * PREFILL_BATCH);
-        let q_gate_b = f32_b(if has_gated_q { q_dim * PREFILL_BATCH } else { 4 });
-        let hg_b = f32_b(cfg.n_head * PREFILL_BATCH);
-        let kv_b = f32_b(kv_dim * PREFILL_BATCH);
+        let qg_b = f32_b(if has_gated_q { 2 * q_dim * pb } else { 4 });
+        let q_b = f32_b(q_dim * pb);
+        let q_gate_b = f32_b(if has_gated_q { q_dim * pb } else { 4 });
+        let hg_b = f32_b(cfg.n_head * pb);
+        let kv_b = f32_b(kv_dim * pb);
         let g_attn = qg_b + q_b + q_gate_b + hg_b + kv_b * 2 + q_b;
 
-        let bcx_b = f32_b(if has_shortconv { 3 * cfg.n_embd * PREFILL_BATCH } else { 4 });
-        let sc_out_b = f32_b(if has_shortconv { cfg.n_embd * PREFILL_BATCH } else { 4 });
+        let bcx_b = f32_b(if has_shortconv { 3 * cfg.n_embd * pb } else { 4 });
+        let sc_out_b = f32_b(if has_shortconv { cfg.n_embd * pb } else { 4 });
         let g_sc = bcx_b + sc_out_b;
 
-        let conv_b = f32_b(max_conv_ch * PREFILL_BATCH);
-        let vdim_b = f32_b(max_v_dim * PREFILL_BATCH);
-        let vhd_b = f32_b(max_v_heads * PREFILL_BATCH);
+        let conv_b = f32_b(max_conv_ch * pb);
+        let vdim_b = f32_b(max_v_dim * pb);
+        let vhd_b = f32_b(max_v_heads * pb);
         let g_dn = conv_b * 2 + vdim_b * 3 + vhd_b * 2;
 
-        let ff_b = f32_b(cfg.n_ff * PREFILL_BATCH);
+        let ff_b = f32_b(cfg.n_ff * pb);
         // swiglu is elementwise (act[i] = silu(gate[i]) * up[i]), so act aliases gate in-place.
         let g_ffn = ff_b * 2;
 
@@ -786,6 +797,7 @@ impl HipExec {
         let act = gate.clone();
 
         Ok(Self {
+            prefill_batch: pb,
             ctx: Arc::clone(&ctx),
             stream,
             stream_b,
@@ -801,9 +813,9 @@ impl HipExec {
             ple_tok,
             ple_proj,
             ple_proj_norm,
-            ple_raw: mk_f32(PREFILL_BATCH * ple_total)?,
-            ple_tmp: mk_f32(PREFILL_BATCH * ple_total)?,
-            ple_buf: mk_f32(PREFILL_BATCH * ple_total)?,
+            ple_raw: mk_f32(pb * ple_total)?,
+            ple_tmp: mk_f32(pb * ple_total)?,
+            ple_buf: mk_f32(pb * ple_total)?,
             ones,
             hops,
             layers,
@@ -817,11 +829,9 @@ impl HipExec {
             pt_buf,
             pt_last: Vec::new(),
             max_pages: n_pages,
-            toks_buf: ctx
-                .alloc_buffer(PREFILL_BATCH * 4)
-                .map_err(|e| EngineError::Backend(e.to_string()))?,
-            x: mk_f32(cfg.n_embd * PREFILL_BATCH)?,
-            xn: mk_f32(cfg.n_embd * PREFILL_BATCH)?,
+            toks_buf: ctx.alloc_buffer(pb * 4).map_err(|e| EngineError::Backend(e.to_string()))?,
+            x: mk_f32(cfg.n_embd * pb)?,
+            xn: mk_f32(cfg.n_embd * pb)?,
             qg,
             q,
             q_gate,
@@ -829,7 +839,7 @@ impl HipExec {
             k,
             v,
             attn,
-            o: mk_f32(cfg.n_embd * PREFILL_BATCH)?,
+            o: mk_f32(cfg.n_embd * pb)?,
             bcx,
             sc_out,
             qkv_raw,
@@ -854,23 +864,17 @@ impl HipExec {
             attn_part_ml: mk_f32(cfg.n_head * WIDE_ATTN_SPLITS as usize * 2)?,
             step_meta: ctx.alloc_buffer(16).map_err(|e| EngineError::Backend(e.to_string()))?,
             meta_pinned: ctx.alloc_pinned(16).map_err(|e| EngineError::Backend(e.to_string()))?,
-            slot_meta: ctx
-                .alloc_buffer(PREFILL_BATCH * 8)
-                .map_err(|e| EngineError::Backend(e.to_string()))?,
+            slot_meta: ctx.alloc_buffer(pb * 8).map_err(|e| EngineError::Backend(e.to_string()))?,
             rope_delta: 0,
-            slot_delta: ctx
-                .alloc_buffer(PREFILL_BATCH * 4)
-                .map_err(|e| EngineError::Backend(e.to_string()))?,
+            slot_delta: ctx.alloc_buffer(pb * 4).map_err(|e| EngineError::Backend(e.to_string()))?,
             ds_bufs: if cfg.rope_sections.is_some() {
                 (0..cfg.n_deepstack)
-                    .map(|_| mk_f32(cfg.n_embd * PREFILL_BATCH))
+                    .map(|_| mk_f32(cfg.n_embd * pb))
                     .collect::<Result<Vec<_>, _>>()?
             } else {
                 Vec::new()
             },
-            img_pos_buf: ctx
-                .alloc_buffer(PREFILL_BATCH * 12)
-                .map_err(|e| EngineError::Backend(e.to_string()))?,
+            img_pos_buf: ctx.alloc_buffer(pb * 12).map_err(|e| EngineError::Backend(e.to_string()))?,
             image_n_ds: None,
             graph_argmax: None,
             graph_logits: None,
@@ -1462,7 +1466,7 @@ impl HipExec {
                     .quant_q8(s, &self.x, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
             }
             for (l, w) in self.ple_proj.iter().enumerate() {
-                let dst = self.ple_tmp.sub_buffer(l * PREFILL_BATCH * d * 4, batch * d * 4)?;
+                let dst = self.ple_tmp.sub_buffer(l * self.prefill_batch * d * 4, batch * d * 4)?;
                 self.qmm(w, s, &self.x, &dst, b)?;
             }
             self.ops.ple_combine(
@@ -1473,7 +1477,7 @@ impl HipExec {
                 &self.ple_buf,
                 d as u32,
                 self.cfg.n_layer as u32,
-                PREFILL_BATCH as u32,
+                self.prefill_batch as u32,
                 b,
                 eps,
                 1.0 / (self.cfg.n_embd as f32).sqrt(),
@@ -1894,7 +1898,7 @@ impl HipExec {
                     }
                     self.qmm(&ple.inp_gate, s, &self.x, &self.o, b)?;
                     // gelu(gate) * per-layer input of this layer ([layer][PREFILL_BATCH][d] slice)
-                    let layer_in = self.ple_buf.sub_buffer(li * PREFILL_BATCH * d * 4, batch * d * 4)?;
+                    let layer_in = self.ple_buf.sub_buffer(li * self.prefill_batch * d * 4, batch * d * 4)?;
                     self.ops.geglu(s, &self.o, &layer_in, &self.gate, (batch * d) as u32)?;
                     if ple.proj.ty.uses_q8_act() {
                         self.kernels.quant_q8(s, &self.gate, &self.xq, &self.xsc, (batch * d / 32) as u32)?;
@@ -2056,7 +2060,7 @@ impl Executor for HipExec {
 
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let chunk = &tokens[offset..(offset + PREFILL_BATCH).min(tokens.len())];
+            let chunk = &tokens[offset..(offset + self.prefill_batch).min(tokens.len())];
             let is_last = offset + chunk.len() == tokens.len();
             self.toks_buf.upload_at(0, bytemuck::cast_slice(chunk)).map_err(map_e)?;
             self.ops
@@ -2143,7 +2147,7 @@ impl Executor for HipExec {
 
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let chunk = &tokens[offset..(offset + PREFILL_BATCH).min(tokens.len())];
+            let chunk = &tokens[offset..(offset + self.prefill_batch).min(tokens.len())];
             let is_last = offset + chunk.len() == tokens.len();
             self.toks_buf.upload_at(0, bytemuck::cast_slice(chunk)).map_err(map_e)?;
             self.ops
@@ -2705,7 +2709,7 @@ impl Executor for HipExec {
         let n = embds.len();
         let mut offset = 0usize;
         while offset < n {
-            let end = (offset + PREFILL_BATCH).min(n);
+            let end = (offset + self.prefill_batch).min(n);
             let cnt = end - offset;
             let is_last = end == n;
             let mut flat: Vec<f32> = Vec::with_capacity(cnt * ne);
@@ -2754,7 +2758,7 @@ impl Executor for HipExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if slots.is_empty() || slots.len() > PREFILL_BATCH || self.cfg.arch == "gemma4" {
+        if slots.is_empty() || slots.len() > self.prefill_batch || self.cfg.arch == "gemma4" {
             return Ok(None);
         }
         if self.cfg.is_hybrid && !slots.iter().all(|s| matches!(self.slot_states.get(s.rec_slot), Some(Some(_)))) {
