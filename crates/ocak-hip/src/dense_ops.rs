@@ -9,6 +9,15 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 pub const DENSE_OPS_SRC: &str = r#"
+// Head-width limits of the attention kernels: 4 register pairs per lane / 128-pair LDS pages cover head_dim <= 256;
+// the module compiled with -DHD_WIDE covers head_dim <= 512 (Gemma 4 global layers).
+#ifdef HD_WIDE
+#define HD_PAIRS 8
+#define HD_HALF 256
+#else
+#define HD_PAIRS 4
+#define HD_HALF 128
+#endif
 // ---------------------------------------------------------------------------
 // Packed Q8 KV cache helpers (byte layout identical to ocak-vk shaders):
 // a K/V row of `pairs` values is split into 16-pair blocks (32 floats):
@@ -289,6 +298,52 @@ void geglu_f32(
     if (i < n) out[i] = gelu_tanh(gate[i]) * up[i];
 }
 
+// In-place logit soft-capping: x = tanh(x / cap) * cap.
+extern "C" __global__ __launch_bounds__(256)
+void softcap_f32(
+    float* __restrict__ x,
+    float cap,
+    u32 n
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n) x[i] = tanhf(x[i] / cap) * cap;
+}
+
+// Gemma 4 per-layer inputs: out[layer][tok][d] = (rms_norm(proj * proj_scale) * w + raw[tok][layer * d + :] * sqrt(d)) / sqrt(2).
+// proj / out are [layer][tok_stride][d], raw is [tok][n_layer * d]. Grid: (n_layer, batch), Block: 64.
+extern "C" __global__ __launch_bounds__(64)
+void ple_combine_f32(
+    const float* __restrict__ proj,
+    const float* __restrict__ raw,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    u32 d,
+    u32 n_layer,
+    u32 tok_stride,
+    float eps,
+    float proj_scale
+) {
+    __shared__ float smem[2];
+    u32 layer = blockIdx.x;
+    u32 tok = blockIdx.y;
+    u32 lid = threadIdx.x;
+    u64 base = ((u64)layer * tok_stride + tok) * d;
+    float ss = 0.0f;
+    for (u32 i = lid; i < d; i += 64u) {
+        float v = proj[base + i] * proj_scale;
+        ss += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
+    if ((lid & 31u) == 0u) smem[lid >> 5] = ss;
+    lds_barrier();
+    float sc = rsqrtf((smem[0] + smem[1]) / (float)d + eps);
+    float es = sqrtf((float)d);
+    for (u32 i = lid; i < d; i += 64u) {
+        float e = raw[(u64)tok * n_layer * d + (u64)layer * d + i] * es;
+        out[base + i] = (proj[base + i] * proj_scale * sc * w[i] + e) * 0.70710678118654752f;
+    }
+}
+
 // In-place x[i] *= s.
 extern "C" __global__ __launch_bounds__(256)
 void scale_f32(
@@ -529,8 +584,8 @@ void rope_f32(
     u32 mode,
     u32 batch
 ) {
-    __shared__ float s_cos[128];
-    __shared__ float s_sin[128];
+    __shared__ float s_cos[256];
+    __shared__ float s_sin[256];
     u32 half_rot = n_rot >> 1;
     u32 lid = threadIdx.x;
     u32 t = blockIdx.y;
@@ -573,8 +628,8 @@ void rope_f32_meta(
     float rope_base,
     u32 mode
 ) {
-    __shared__ float s_cos[128];
-    __shared__ float s_sin[128];
+    __shared__ float s_cos[256];
+    __shared__ float s_sin[256];
     u32 half_rot = n_rot >> 1;
     u32 lid = threadIdx.x;
     float pos = (float)(step_meta[1] + step_meta[2]);
@@ -753,8 +808,8 @@ void attention_split_f16_meta(
     u32 q8
 ) {
     // 16-key KV page staged once per workgroup (max head_dim=256 -> half_hd=128 -> 16 KB LDS).
-    __shared__ u32 sk[16 * 128];
-    __shared__ u32 sv[16 * 128];
+    __shared__ u32 sk[16 * HD_HALF];
+    __shared__ u32 sv[16 * HD_HALF];
 
     u32 kvh = blockIdx.x;
     u32 sp = blockIdx.y;
@@ -790,7 +845,7 @@ void attention_split_f16_meta(
     float scale = rsqrtf((float)head_dim);
     const float* qr = q + (u64)h * head_dim;
 
-    float q0[4], q1[4], acc0[4], acc1[4];
+    float q0[HD_PAIRS], q1[HD_PAIRS], acc0[HD_PAIRS], acc1[HD_PAIRS];
     for (u32 p = 0; p < n_pairs; p++) {
         u32 idx = lane + p * 32u;
         if (idx < half_hd) {
@@ -981,8 +1036,8 @@ void attention_prefill_f16(
     u32 q8
 ) {
     // Max head_dim = 256 -> half_hd = 128 u32s -> 16 * 128 = 2048 u32s = 8 KB for K + 8 KB for V = 16 KB LDS.
-    __shared__ u32 sk[16 * 128];
-    __shared__ u32 sv[16 * 128];
+    __shared__ u32 sk[16 * HD_HALF];
+    __shared__ u32 sv[16 * HD_HALF];
 
     if (step_meta) pos0 = step_meta[1];
     u32 h = blockIdx.x;
@@ -1009,7 +1064,7 @@ void attention_prefill_f16(
     u32 my_k_start = (sliding_window > 0u && (pos + 1u) > sliding_window)
         ? (pos + 1u - sliding_window) : 0u;
 
-    float q0[4], q1[4], acc0[4], acc1[4];
+    float q0[HD_PAIRS], q1[HD_PAIRS], acc0[HD_PAIRS], acc1[HD_PAIRS];
     const float* qr = q + ((u64)min(t, batch - 1u) * n_heads + h) * head_dim;
     for (u32 p = 0; p < n_pairs; p++) {
         u32 idx = lane + p * 32u;
@@ -1140,8 +1195,8 @@ void attention_f16(
 
     const float* qr = q + ((u64)t * n_heads + h) * head_dim;
     // Load Q into registers: each lane holds pairs at indices `lane, lane+32, ...` up to half_hd (<= 128 -> <= 4 pairs = 8 floats).
-    float q0[4], q1[4];
-    float acc0[4], acc1[4];
+    float q0[HD_PAIRS], q1[HD_PAIRS];
+    float acc0[HD_PAIRS], acc1[HD_PAIRS];
     u32 n_pairs = (half_hd + 31u) >> 5; // <= 4 for head_dim <= 256
     #pragma unroll
     for (u32 p = 0; p < 4u; p++) {
@@ -1355,8 +1410,8 @@ void rope_slots_f32(
     u32 mode,
     u32 batch
 ) {
-    __shared__ float s_cos[128];
-    __shared__ float s_sin[128];
+    __shared__ float s_cos[256];
+    __shared__ float s_sin[256];
     u32 half_rot = n_rot >> 1;
     u32 lid = threadIdx.x;
     u32 t = blockIdx.y;
@@ -1458,7 +1513,7 @@ void attention_slots_f16(
     u32 k_start = (sliding_window > 0u && (pos + 1u) > sliding_window)
         ? (pos + 1u - sliding_window) : 0u;
 
-    float q0[4], q1[4], acc0[4], acc1[4];
+    float q0[HD_PAIRS], q1[HD_PAIRS], acc0[HD_PAIRS], acc1[HD_PAIRS];
     const float* qr = q + ((u64)t * n_heads + h) * head_dim;
     for (u32 p = 0; p < n_pairs; p++) {
         u32 idx = lane + p * 32u;
@@ -1649,6 +1704,8 @@ void hadamard_q8_f32(
 
 /// Compiled dense transformer op bundle for `HipExec`.
 pub struct HipDenseOps {
+    /// Compiled for head widths up to 512 (otherwise 256).
+    wide: bool,
     _module: Arc<HipModule>,
     embed_token: HipFunction,
     embed_token_meta: HipFunction,
@@ -1664,6 +1721,8 @@ pub struct HipDenseOps {
     geglu_f32: HipFunction,
     geglu_q8_f32: HipFunction,
     scale_f32: HipFunction,
+    softcap_f32: HipFunction,
+    ple_combine_f32: HipFunction,
     rope_f32: HipFunction,
     rope_f32_meta: HipFunction,
     rope_imrope_batch_f32: HipFunction,
@@ -1686,9 +1745,33 @@ pub struct HipDenseOps {
 
 impl HipDenseOps {
     pub fn compile(ctx: &Arc<HipContext>) -> Result<Self, HipError> {
+        Self::compile_variant(ctx, false)
+    }
+
+    /// The op bundle for head widths up to 512 (attention, RoPE and KV kernels sized for Gemma 4's global layers).
+    /// Widest attention head this bundle's kernels handle.
+    pub fn max_head_dim(&self) -> u32 {
+        if self.wide {
+            512
+        } else {
+            256
+        }
+    }
+
+    pub fn compile_wide(ctx: &Arc<HipContext>) -> Result<Self, HipError> {
+        Self::compile_variant(ctx, true)
+    }
+
+    fn compile_variant(ctx: &Arc<HipContext>, wide: bool) -> Result<Self, HipError> {
         let src = crate::prelude::with_prelude(DENSE_OPS_SRC, true);
-        let module = Arc::new(ctx.compile_module(&src, "ocak_hip_dense_ops.hip", &[])?);
+        let (unit, opts): (&str, &[&str]) = if wide {
+            ("ocak_hip_dense_ops_wide.hip", &["-DHD_WIDE=1"])
+        } else {
+            ("ocak_hip_dense_ops.hip", &[])
+        };
+        let module = Arc::new(ctx.compile_module(&src, unit, opts)?);
         Ok(Self {
+            wide,
             embed_token: module.function("embed_token")?,
             embed_token_meta: module.function("embed_token_meta")?,
             embed_tokens_batch: module.function("embed_tokens_batch")?,
@@ -1703,6 +1786,8 @@ impl HipDenseOps {
             geglu_f32: module.function("geglu_f32")?,
             geglu_q8_f32: module.function("geglu_q8_f32")?,
             scale_f32: module.function("scale_f32")?,
+            softcap_f32: module.function("softcap_f32")?,
+            ple_combine_f32: module.function("ple_combine_f32")?,
             rope_f32: module.function("rope_f32")?,
             rope_f32_meta: module.function("rope_f32_meta")?,
             rope_imrope_batch_f32: module.function("rope_imrope_batch_f32")?,
@@ -1938,6 +2023,56 @@ impl HipDenseOps {
         unsafe { self.geglu_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
+    /// In-place logit soft-capping `x = tanh(x / cap) * cap` over `x[0..n]`.
+    pub fn softcap(&self, stream: &HipStream, x: &HipBuffer, cap: f32, n: u32) -> Result<(), HipError> {
+        let mut xp = x.as_device_ptr();
+        let mut c = cap;
+        let mut nn = n;
+        let mut params: [*mut c_void; 3] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.softcap_f32
+                .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Gemma 4 per-layer inputs (see `ple_combine_f32`).
+    pub fn ple_combine(
+        &self,
+        stream: &HipStream,
+        proj: &HipBuffer,
+        raw: &HipBuffer,
+        w: &HipBuffer,
+        out: &HipBuffer,
+        d: u32,
+        n_layer: u32,
+        tok_stride: u32,
+        batch: u32,
+        eps: f32,
+        proj_scale: f32,
+    ) -> Result<(), HipError> {
+        let mut pp = proj.as_device_ptr();
+        let mut rp = raw.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let (mut dd, mut nl, mut ts, mut e, mut ps) = (d, n_layer, tok_stride, eps, proj_scale);
+        let mut params: [*mut c_void; 9] = [
+            &mut pp as *mut _ as *mut c_void,
+            &mut rp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut dd as *mut _ as *mut c_void,
+            &mut nl as *mut _ as *mut c_void,
+            &mut ts as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+            &mut ps as *mut _ as *mut c_void,
+        ];
+        unsafe { self.ple_combine_f32.launch(stream, (n_layer, batch, 1), (64, 1, 1), 0, &mut params) }
+    }
+
     /// In-place `x[0..n] *= s`.
     pub fn scale(&self, stream: &HipStream, x: &HipBuffer, s: f32, n: u32) -> Result<(), HipError> {
         let mut xp = x.as_device_ptr();
@@ -2000,7 +2135,7 @@ impl HipDenseOps {
             &mut b as *mut _ as *mut c_void,
         ];
         let total = n_heads * (n_rot / 2);
-        if n_rot > 256 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
+        if n_rot > self.max_head_dim() || !n_rot.is_multiple_of(2) || n_rot > head_dim {
             return Err(HipError::InvalidArg(format!("rope invalid n_rot={n_rot} for head_dim={head_dim}")));
         }
         if total == 0 || batch == 0 {
@@ -2086,7 +2221,7 @@ impl HipDenseOps {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
         }
-        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > self.max_head_dim() || !head_dim.is_multiple_of(2) {
             return Err(HipError::InvalidArg(format!(
                 "attention invalid head_dim={head_dim} (must be even 2..=256)"
             )));
@@ -2319,7 +2454,7 @@ impl HipDenseOps {
                 "attention_decode_split_meta group_size={group_size} > 16"
             )));
         }
-        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > self.max_head_dim() || !head_dim.is_multiple_of(2) {
             return Err(HipError::InvalidArg(format!(
                 "attention_decode_split_meta invalid head_dim={head_dim} (must be even 2..=256)"
             )));
@@ -2710,7 +2845,7 @@ impl HipDenseOps {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
         }
-        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > self.max_head_dim() || !head_dim.is_multiple_of(2) {
             return Err(HipError::InvalidArg(format!(
                 "attention invalid head_dim={head_dim} (must be even 2..=256)"
             )));
@@ -2819,7 +2954,7 @@ impl HipDenseOps {
         let mut md = mode;
         let mut b = batch;
         let total = n_heads * (n_rot / 2);
-        if n_rot > 256 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
+        if n_rot > self.max_head_dim() || !n_rot.is_multiple_of(2) || n_rot > head_dim {
             return Err(HipError::InvalidArg(format!(
                 "rope_slots invalid n_rot={n_rot} for head_dim={head_dim}"
             )));
@@ -2899,7 +3034,7 @@ impl HipDenseOps {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
         }
-        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > self.max_head_dim() || !head_dim.is_multiple_of(2) {
             return Err(HipError::InvalidArg(format!(
                 "attention invalid head_dim={head_dim} (must be even 2..=256)"
             )));

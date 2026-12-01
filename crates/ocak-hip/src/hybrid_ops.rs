@@ -849,8 +849,8 @@ void rope_ext_f32(
     float freq_base,
     u32 use_factors
 ) {
-    __shared__ float s_cos[128];
-    __shared__ float s_sin[128];
+    __shared__ float s_cos[256];
+    __shared__ float s_sin[256];
     u32 tok = blockIdx.y;
     u32 lid = threadIdx.x;
     u32 p0 = step_meta ? step_meta[1] : pos0;
@@ -1622,7 +1622,7 @@ impl HipHybridOps {
             &mut fb as *mut _ as *mut c_void,
             &mut uf as *mut _ as *mut c_void,
         ];
-        if n_rot > 256 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
+        if n_rot > 512 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
             return Err(HipError::InvalidArg(format!(
                 "rope_ext invalid n_rot={n_rot} for head_dim={head_dim}"
             )));

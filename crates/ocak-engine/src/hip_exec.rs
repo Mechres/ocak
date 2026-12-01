@@ -36,6 +36,11 @@ enum HipMixer {
         k_norm: Option<HipBuffer>,
         gated_q: bool,
         n_head_kv: u32,
+        /// Per-layer attention geometry (Gemma 4: 256- and 512-wide heads) and whether the layer writes its own KV.
+        head_dim: u32,
+        n_head: u32,
+        n_rot: u32,
+        writes_kv: bool,
         kv_layer_idx: usize,
         sliding_window: u32,
         rope_base: f32,
@@ -78,6 +83,16 @@ struct HipLayer {
     gate: HipWeight,
     up: HipWeight,
     down: HipWeight,
+    /// Gemma 4 per-layer embedding branch and the layer output multiplier (1.0 elsewhere).
+    ple: Option<HipPle>,
+    out_scale: f32,
+}
+
+/// Gemma 4 per-layer input branch: `x += post_norm(proj(gelu(inp_gate(x)) * ple))`.
+struct HipPle {
+    inp_gate: HipWeight,
+    proj: HipWeight,
+    post_norm: HipBuffer,
 }
 
 pub struct HipExec {
@@ -92,7 +107,19 @@ pub struct HipExec {
     iq_kernels: Option<Arc<HipIqKernels>>,
     iq_tbl: Option<Arc<HipBuffer>>,
     ops: Arc<HipDenseOps>,
+    /// Kernel bundle for head widths up to 512 (Gemma 4 global layers); None for other models.
+    ops_wide: Option<Arc<HipDenseOps>>,
     hops: Arc<HipHybridOps>,
+    /// Gemma 4 per-layer embeddings: token table, per-layer slices of the model projection, its norm, scratch
+    /// (`raw` `[tok][n_layer * d]`, `tmp` / `buf` `[layer][PREFILL_BATCH][d]`), and an all-ones weight for the
+    /// unweighted V norm; dummies otherwise.
+    ple_tok: Option<HipWeight>,
+    ple_proj: Vec<HipWeight>,
+    ple_proj_norm: Option<HipBuffer>,
+    ple_raw: HipBuffer,
+    ple_tmp: HipBuffer,
+    ple_buf: HipBuffer,
+    ones: HipBuffer,
     cfg: ModelConfig,
     layers: Vec<HipLayer>,
     embd: HipWeight,
@@ -361,10 +388,10 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
 impl HipExec {
     /// `q8_kv` selects the packed Q8 KV layout shared with `ocak-vk`; `false` keeps packed FP16.
     pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize, q8_kv: bool) -> Result<Self, EngineError> {
-        if cfg.arch == "gemma4" {
-            return Err(EngineError::Unsupported("gemma4 on HIP".into()));
+        if cfg.moe.is_some() {
+            return Err(EngineError::Unsupported("routed experts on HIP".into()));
         }
-        if cfg.head_dim > 256 {
+        if cfg.head_dim > 256 && cfg.arch != "gemma4" {
             return Err(EngineError::Unsupported(format!(
                 "HIP attention supports head_dim <= 256 (got {})",
                 cfg.head_dim
@@ -381,6 +408,13 @@ impl HipExec {
         let ev_join_c = ctx.create_event(false).map_err(|e| EngineError::Backend(e.to_string()))?;
         let kernels = Arc::new(HipKernels::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?);
         let ops = Arc::new(HipDenseOps::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?);
+        let ops_wide = if cfg.head_dim > 256 {
+            Some(Arc::new(
+                HipDenseOps::compile_wide(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?,
+            ))
+        } else {
+            None
+        };
         let hops = Arc::new(HipHybridOps::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?);
 
         let mk_f32 = |elems: usize| -> Result<HipBuffer, EngineError> {
@@ -412,9 +446,9 @@ impl HipExec {
                 LayerKind::FullAttn {
                     n_head_kv,
                     head_dim: layer_hd,
-                    n_head: _,
-                    n_rot: _,
-                    writes_kv: _,
+                    n_head: layer_nh,
+                    n_rot: layer_nr,
+                    writes_kv,
                     gated_q,
                     qk_norm,
                     kv_layer_idx,
@@ -443,8 +477,16 @@ impl HipExec {
                     };
                     HipMixer::FullAttn {
                         wq: upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
-                        wk: upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_k.weight"))?, hdmd)?,
-                        wv: upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_v.weight"))?, hdmd)?,
+                        // Layers that read another layer's KV may omit K/V projections; Gemma 4 layers without a V
+                        // projection use K as V (the same weights run twice).
+                        wk: match g.tensor(&p("attn_k.weight")) {
+                            Some(ti) => upload_weight(&mut slab, &g, ti, hdmd)?,
+                            None => upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
+                        },
+                        wv: match g.tensor(&p("attn_v.weight")).or_else(|| g.tensor(&p("attn_k.weight"))) {
+                            Some(ti) => upload_weight(&mut slab, &g, ti, hdmd)?,
+                            None => upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
+                        },
                         wo: upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_output.weight"))?, hdmd)?,
                         bq,
                         bk,
@@ -469,6 +511,10 @@ impl HipExec {
                         },
                         gated_q,
                         n_head_kv: n_head_kv as u32,
+                        head_dim: layer_hd as u32,
+                        n_head: layer_nh as u32,
+                        n_rot: layer_nr as u32,
+                        writes_kv,
                         kv_layer_idx,
                         sliding_window: sliding_window as u32,
                         rope_base,
@@ -550,6 +596,16 @@ impl HipExec {
                 gate: upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
                 up: upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
                 down: upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
+                ple: if cfg.per_layer_dim > 0 {
+                    Some(HipPle {
+                        inp_gate: upload_weight(&mut slab, &g, req_tensor(&g, &p("inp_gate.weight"))?, hdmd)?,
+                        proj: upload_weight(&mut slab, &g, req_tensor(&g, &p("proj.weight"))?, hdmd)?,
+                        post_norm: upload_f32(&mut slab, &g, &p("post_norm.weight"))?,
+                    })
+                } else {
+                    None
+                },
+                out_scale: cfg.layer_out_scale.get(i).copied().unwrap_or(1.0),
             });
         }
 
@@ -568,6 +624,41 @@ impl HipExec {
             None
         } else {
             Some(upload_weight(&mut slab, &g, req_tensor(&g, "output.weight")?, hdmd)?)
+        };
+        // Gemma 4 per-layer embeddings: the model projection is split per layer (256 rows each) so every layer's
+        // `[tok][256]` slice comes out of its own matmul.
+        let ple_total = cfg.per_layer_dim * cfg.n_layer;
+        let (ple_tok, ple_proj, ple_proj_norm) = if cfg.per_layer_dim > 0 {
+            let d = cfg.per_layer_dim;
+            let tok = upload_weight(&mut slab, &g, req_tensor(&g, "per_layer_token_embd.weight")?, None)?;
+            let mp = req_tensor(&g, "per_layer_model_proj.weight")?;
+            let whole = upload_weight(&mut slab, &g, mp, None)?;
+            let rb = mp.row_bytes();
+            let mut per_layer = Vec::with_capacity(cfg.n_layer);
+            for l in 0..cfg.n_layer {
+                per_layer.push(HipWeight {
+                    buf: Arc::new(
+                        whole
+                            .buf
+                            .sub_buffer(l * d * rb, d * rb)
+                            .map_err(|e| EngineError::Backend(e.to_string()))?,
+                    ),
+                    ty: whole.ty,
+                    k: whole.k,
+                    m: d as u32,
+                    hadamard: false,
+                    gdn_v_perm: false,
+                });
+            }
+            (Some(tok), per_layer, Some(upload_f32(&mut slab, &g, "per_layer_proj_norm.weight")?))
+        } else {
+            (None, Vec::new(), None)
+        };
+        let ones = {
+            let b = mk_f32(512)?;
+            b.upload_at(0, bytemuck::cast_slice(&vec![1.0f32; 512]))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            b
         };
 
         let has_iq = embd.ty.is_iq()
@@ -703,6 +794,14 @@ impl HipExec {
             iq_kernels,
             iq_tbl,
             ops,
+            ops_wide,
+            ple_tok,
+            ple_proj,
+            ple_proj_norm,
+            ple_raw: mk_f32(PREFILL_BATCH * ple_total)?,
+            ple_tmp: mk_f32(PREFILL_BATCH * ple_total)?,
+            ple_buf: mk_f32(PREFILL_BATCH * ple_total)?,
+            ones,
             hops,
             layers,
             embd,
@@ -946,6 +1045,7 @@ impl HipExec {
                     rope_base,
                     use_rope_factors,
                     head_gate_w,
+                    ..
                 } => {
                     if wq.hadamard || wk.hadamard || wv.hadamard {
                         self.hadamard_q8(s, &self.xn, ne, 1, None)?;
@@ -1333,9 +1433,6 @@ impl HipExec {
     ) -> Result<(), ocak_hip::HipError> {
         let b = batch as u32;
         let ne = self.cfg.n_embd as u32;
-        let nh = self.cfg.n_head as u32;
-        let hd = self.cfg.head_dim as u32;
-        let nr = self.cfg.n_rot as u32;
         let eps = self.cfg.eps;
         let mode = self.cfg.rope_mode;
         let meta = if use_meta { Some(&self.step_meta) } else { None };
@@ -1343,6 +1440,38 @@ impl HipExec {
         let rpos0 = (pos0 as i64 + self.rope_delta as i64) as u32;
         let mut rec_snap_idx = 0usize;
 
+        if let Some(ple_tok) = &self.ple_tok {
+            // Gemma 4 per-layer inputs for every layer at once (see `ple_combine_f32`); `toks_buf` holds the tokens.
+            let d = self.cfg.per_layer_dim;
+            let total = (d * self.cfg.n_layer) as u32;
+            self.ops.embed_tokens_batch(
+                s,
+                &ple_tok.buf,
+                ple_tok.ty,
+                self.iq_tbl.as_deref(),
+                &self.toks_buf,
+                &self.ple_raw,
+                total,
+                b,
+            )?;
+            for (l, w) in self.ple_proj.iter().enumerate() {
+                let dst = self.ple_tmp.sub_buffer(l * PREFILL_BATCH * d * 4, batch * d * 4)?;
+                self.qmm(w, s, &self.x, &dst, b)?;
+            }
+            self.ops.ple_combine(
+                s,
+                &self.ple_tmp,
+                &self.ple_raw,
+                self.ple_proj_norm.as_ref().expect("ple norm"),
+                &self.ple_buf,
+                d as u32,
+                self.cfg.n_layer as u32,
+                PREFILL_BATCH as u32,
+                b,
+                eps,
+                1.0 / (self.cfg.n_embd as f32).sqrt(),
+            )?;
+        }
         self.kernels.rms_norm(s, &self.x, &self.layers[0].attn_norm, &self.xn, ne, b, eps)?;
 
         let trace = std::env::var_os("OCAK_HIP_TRACE_LAYERS").is_some();
@@ -1360,12 +1489,24 @@ impl HipExec {
                     k_norm,
                     gated_q,
                     n_head_kv,
+                    head_dim: layer_hd,
+                    n_head: layer_nh,
+                    n_rot: layer_nr,
+                    writes_kv,
                     kv_layer_idx,
                     sliding_window,
                     rope_base,
                     use_rope_factors,
                     head_gate_w,
                 } => {
+                    // Per-layer geometry (equals the model-wide values except for Gemma 4) and the kernel bundle
+                    // that handles this head width.
+                    let (hd, nh, nr) = (*layer_hd, *layer_nh, *layer_nr);
+                    let ops: &HipDenseOps = if hd > 256 {
+                        self.ops_wide.as_deref().expect("wide ops")
+                    } else {
+                        &self.ops
+                    };
                     if wq.hadamard || wk.hadamard || wv.hadamard {
                         self.hadamard_q8(s, &self.xn, ne, b, None)?;
                     } else if wq.ty.uses_q8_act()
@@ -1395,8 +1536,10 @@ impl HipExec {
                         s.wait_event(&self.ev_join_c)?;
                     } else {
                         self.qmm(wq, s, &self.xn, q_dst, b)?;
-                        self.qmm(wk, s, &self.xn, &self.k, b)?;
-                        self.qmm(wv, s, &self.xn, &self.v, b)?;
+                        if *writes_kv {
+                            self.qmm(wk, s, &self.xn, &self.k, b)?;
+                            self.qmm(wv, s, &self.xn, &self.v, b)?;
+                        }
                         if let Some(hgw) = head_gate_w {
                             self.qmm(hgw, s, &self.xn, &self.head_gate_buf, b)?;
                         }
@@ -1417,8 +1560,14 @@ impl HipExec {
                     if let Some(qn) = q_norm {
                         self.ops.rms_norm_heads(s, &self.q, qn, hd, nh * b, eps)?;
                     }
-                    if let Some(kn) = k_norm {
-                        self.ops.rms_norm_heads(s, &self.k, kn, hd, *n_head_kv * b, eps)?;
+                    if *writes_kv {
+                        if let Some(kn) = k_norm {
+                            self.ops.rms_norm_heads(s, &self.k, kn, hd, *n_head_kv * b, eps)?;
+                        }
+                        if self.cfg.arch == "gemma4" {
+                            // Gemma 4 normalizes V per head without a weight.
+                            self.ops.rms_norm_heads(s, &self.v, &self.ones, hd, *n_head_kv * b, eps)?;
+                        }
                     }
 
                     if let (Some(_), Some(sec)) = (self.image_n_ds, self.cfg.rope_sections) {
@@ -1442,7 +1591,7 @@ impl HipExec {
                             &self.k,
                             &self.rope_factors,
                             nh,
-                            *n_head_kv,
+                            if *writes_kv { *n_head_kv } else { 0 },
                             hd,
                             nr,
                             pos0 as u32,
@@ -1453,27 +1602,30 @@ impl HipExec {
                             b,
                         )?;
                     } else {
-                        self.ops.rope_or_meta(s, &self.q, nh, hd, nr, rpos0, meta, *rope_base, mode, b)?;
-                        self.ops
-                            .rope_or_meta(s, &self.k, *n_head_kv, hd, nr, rpos0, meta, *rope_base, mode, b)?;
+                        ops.rope_or_meta(s, &self.q, nh, hd, nr, rpos0, meta, *rope_base, mode, b)?;
+                        if *writes_kv {
+                            ops.rope_or_meta(s, &self.k, *n_head_kv, hd, nr, rpos0, meta, *rope_base, mode, b)?;
+                        }
                     }
 
                     let kv_off = *kv_layer_idx * self.layer_stride_bytes;
                     let kv_dim = *n_head_kv * hd;
-                    self.ops.kv_write_or_meta(
-                        s,
-                        &self.k,
-                        &self.v,
-                        &self.kv,
-                        kv_off,
-                        &self.pt_buf,
-                        pos0 as u32,
-                        meta,
-                        kv_dim,
-                        b,
-                        self.q8_kv,
-                    )?;
-                    if snap_after && batch <= MAX_VERIFY {
+                    if *writes_kv {
+                        ops.kv_write_or_meta(
+                            s,
+                            &self.k,
+                            &self.v,
+                            &self.kv,
+                            kv_off,
+                            &self.pt_buf,
+                            pos0 as u32,
+                            meta,
+                            kv_dim,
+                            b,
+                            self.q8_kv,
+                        )?;
+                    }
+                    if (snap_after || self.cfg.arch == "gemma4") && batch <= MAX_VERIFY {
                         // Use the exact same 8-way split-K attention + merge as 1-token decode
                         // so MTP verify is bitwise-identical to single-token decode.
                         let row_bytes = (nh as usize) * (hd as usize) * 4;
@@ -1481,7 +1633,7 @@ impl HipExec {
                             let q_t = self.q.sub_buffer(t * row_bytes, row_bytes)?;
                             let out_t = self.attn.sub_buffer(t * row_bytes, row_bytes)?;
                             let p_arg = if use_meta { t as u32 } else { (pos0 + t) as u32 };
-                            self.ops.attention_decode_split_or_meta(
+                            ops.attention_decode_split_or_meta(
                                 s,
                                 &q_t,
                                 &self.kv,
@@ -1501,7 +1653,7 @@ impl HipExec {
                             )?;
                         }
                     } else {
-                        self.ops.attention_prefill_or_meta(
+                        ops.attention_prefill_or_meta(
                             s,
                             &self.q,
                             &self.kv,
@@ -1700,13 +1852,13 @@ impl HipExec {
                 self.qmm(&l.gate, s, &self.xn, &self.gate, b)?;
                 self.qmm(&l.up, s, &self.xn, &self.up, b)?;
             }
-            self.act_gate(s, (batch * self.cfg.n_ff) as u32)?;
+            self.act_gate(s, batch as u32 * l.gate.m)?;
 
             if l.down.hadamard {
                 self.hadamard_q8(s, &self.act, l.down.k, b, None)?;
             } else if l.down.ty.uses_q8_act() {
                 self.kernels
-                    .quant_q8(s, &self.act, &self.xq, &self.xsc, (batch * self.cfg.n_ff / 32) as u32)?;
+                    .quant_q8(s, &self.act, &self.xq, &self.xsc, batch as u32 * l.gate.m / 32)?;
             }
             self.qmm(&l.down, s, &self.act, &self.o, b)?;
 
@@ -1724,7 +1876,33 @@ impl HipExec {
             } else {
                 &self.out_norm
             };
-            self.ops.add_rms_norm(s, &self.x, &self.o, next_norm, &self.xn, ne, b, eps)?;
+            if self.cfg.arch == "gemma4" {
+                // Gemma 4: x += ffn; [x += post_norm(proj(gelu(inp_gate(x)) * ple[layer]))]; x *= layer scale.
+                let n = (batch * self.cfg.n_embd) as u32;
+                self.ops.add(s, &self.x, &self.o, &self.x, n)?;
+                if let Some(ple) = &l.ple {
+                    let d = self.cfg.per_layer_dim;
+                    if ple.inp_gate.ty.uses_q8_act() {
+                        self.kernels.quant_q8(s, &self.x, &self.xq, &self.xsc, n / 32)?;
+                    }
+                    self.qmm(&ple.inp_gate, s, &self.x, &self.o, b)?;
+                    // gelu(gate) * per-layer input of this layer ([layer][PREFILL_BATCH][d] slice)
+                    let layer_in = self.ple_buf.sub_buffer(li * PREFILL_BATCH * d * 4, batch * d * 4)?;
+                    self.ops.geglu(s, &self.o, &layer_in, &self.gate, (batch * d) as u32)?;
+                    if ple.proj.ty.uses_q8_act() {
+                        self.kernels.quant_q8(s, &self.gate, &self.xq, &self.xsc, (batch * d / 32) as u32)?;
+                    }
+                    self.qmm(&ple.proj, s, &self.gate, &self.o, b)?;
+                    self.kernels.rms_norm(s, &self.o, &ple.post_norm, &self.o, ne, b, eps)?;
+                    self.ops.add(s, &self.x, &self.o, &self.x, n)?;
+                }
+                if l.out_scale != 1.0 {
+                    self.ops.scale(s, &self.x, l.out_scale, n)?;
+                }
+                self.kernels.rms_norm(s, &self.x, next_norm, &self.xn, ne, b, eps)?;
+            } else {
+                self.ops.add_rms_norm(s, &self.x, &self.o, next_norm, &self.xn, ne, b, eps)?;
+            }
             if trace && !use_meta {
                 s.synchronize()?;
                 let mut v = vec![0f32; self.cfg.n_embd];
@@ -1777,6 +1955,10 @@ impl Executor for HipExec {
     }
 
     fn forward(&mut self, token: u32, pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        if self.cfg.arch == "gemma4" {
+            // Gemma 4 runs every step through the batched layer loop (batch of one), not the decode graph.
+            return self.forward_batch(&[token], pos, page_table, out);
+        }
         if token as usize >= self.cfg.n_vocab {
             return Err(EngineError::Context(format!(
                 "token id {token} out of range (n_vocab={})",
@@ -1809,6 +1991,23 @@ impl Executor for HipExec {
     }
 
     fn forward_argmax(&mut self, token: u32, pos: usize, page_table: &[u32]) -> Result<Option<u32>, EngineError> {
+        if self.cfg.arch == "gemma4" {
+            self.forward_batch(
+                &[token],
+                pos,
+                page_table,
+                Out {
+                    logits: true,
+                    hidden: false,
+                },
+            )?;
+            return Ok(self
+                .logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32));
+        }
         if token as usize >= self.cfg.n_vocab {
             return Err(EngineError::Context(format!(
                 "token id {token} out of range (n_vocab={})",
@@ -1834,7 +2033,7 @@ impl Executor for HipExec {
         if tokens.is_empty() {
             return Ok(());
         }
-        if tokens.len() == 1 {
+        if tokens.len() == 1 && self.cfg.arch != "gemma4" {
             return self.forward(tokens[0], pos0, page_table, out);
         }
         for &tok in tokens {
@@ -1876,6 +2075,11 @@ impl Executor for HipExec {
                     .map_err(map_e)?;
                 if out.logits {
                     self.run_lm_head(&self.hidden_buf)?;
+                    if self.cfg.logit_softcap > 0.0 {
+                        self.ops
+                            .softcap(&self.stream, &self.logits_buf, self.cfg.logit_softcap, self.cfg.n_vocab as u32)
+                            .map_err(map_e)?;
+                    }
                 }
             }
             self.stream.synchronize().map_err(map_e)?;
@@ -2395,6 +2599,9 @@ impl Executor for HipExec {
     }
 
     fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        if self.cfg.arch == "gemma4" {
+            return Err(EngineError::Unsupported("gemma4: embedding input".into()));
+        }
         if embd.len() != self.cfg.n_embd {
             return Err(EngineError::Context(format!(
                 "embedding length {} != n_embd {}",
@@ -2535,7 +2742,7 @@ impl Executor for HipExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if slots.is_empty() || slots.len() > PREFILL_BATCH {
+        if slots.is_empty() || slots.len() > PREFILL_BATCH || self.cfg.arch == "gemma4" {
             return Ok(None);
         }
         if self.cfg.is_hybrid && !slots.iter().all(|s| matches!(self.slot_states.get(s.rec_slot), Some(Some(_)))) {
@@ -2736,6 +2943,7 @@ impl Executor for HipExec {
                 rope_base,
                 use_rope_factors,
                 head_gate_w,
+                ..
             } = &l.mixer
             {
                 let kv_dim = (*n_head_kv * hd) as usize;

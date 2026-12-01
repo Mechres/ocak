@@ -237,11 +237,22 @@ impl NativeEngine {
         let g = Arc::new(GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?);
         let cfg = ModelConfig::from_gguf(&g)?;
         let mut opts = opts;
-        if (cfg.moe.is_some() || cfg.arch == "gemma4") && opts.backend == BackendKind::Hip {
-            // Routed experts and Gemma 4 (per-layer embeddings, 512-wide heads) are implemented in the Vulkan and
-            // CPU executors only.
-            eprintln!("ocak: {} runs on Vulkan (no HIP routed-experts path)", cfg.arch);
-            opts.backend = BackendKind::Vulkan;
+        if opts.backend == BackendKind::Hip {
+            // Routed experts are implemented in the Vulkan and CPU executors only, and the HIP executor keeps every
+            // weight in VRAM (the Vulkan one spills the rest to host memory).
+            let too_big = vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free);
+            if cfg.moe.is_some() || too_big {
+                eprintln!(
+                    "ocak: {} runs on Vulkan ({})",
+                    cfg.arch,
+                    if cfg.moe.is_some() {
+                        "no HIP routed-experts path"
+                    } else {
+                        "weights exceed free VRAM"
+                    }
+                );
+                opts.backend = BackendKind::Vulkan;
+            }
         }
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
         let mut max_ctx = opts.max_ctx.min(cfg.n_ctx_train.max(2048));
