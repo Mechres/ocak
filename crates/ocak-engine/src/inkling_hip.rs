@@ -1131,7 +1131,7 @@ impl InklingHipExec {
                 }
                 _ => (&p.gu_exps.buf, &p.dn_exps.buf),
             };
-            self.moe.moe_group(s, &self.top_ids, &self.moe_list, n_entries, n_exp, n_entries)?;
+            self.moe.moe_group(s, &self.top_ids, &self.moe_list, n_entries, n_exp, b)?;
             self.kernels.quant_q8(s, &self.x_moe, &self.xq, &self.xsc, (b * ne) / 32)?;
             if !self.moe.qmm_grouped_q8(
                 s,
@@ -1148,7 +1148,7 @@ impl InklingHipExec {
                 (2 * self.n_ff_exp) as u32,
                 n_exp,
                 Some(&self.moe_list),
-                n_entries,
+                b,
             )? {
                 self.moe.qmm_grouped(
                     s,
@@ -1166,7 +1166,7 @@ impl InklingHipExec {
                     (2 * self.n_ff_exp) as u32,
                     n_exp,
                     Some(&self.moe_list),
-                    n_entries,
+                    b,
                 )?;
             }
             self.moe.situ_id(
@@ -1198,7 +1198,7 @@ impl InklingHipExec {
                 ne,
                 n_exp,
                 Some(&self.moe_list),
-                n_entries,
+                b,
             )? {
                 self.moe.qmm_grouped(
                     s,
@@ -1216,7 +1216,7 @@ impl InklingHipExec {
                     ne,
                     n_exp,
                     Some(&self.moe_list),
-                    n_entries,
+                    b,
                 )?;
             }
         }

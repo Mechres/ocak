@@ -840,7 +840,7 @@ impl XingHipExec {
                             }
                             _ => (&gate_exps.buf, &up_exps.buf, &down_exps.buf),
                         };
-                        self.moe.moe_group(s, &self.top_ids, &self.moe_list, n_entries, n_exp, n_entries)?;
+                        self.moe.moe_group(s, &self.top_ids, &self.moe_list, n_entries, n_exp, batch)?;
                         self.kernels
                             .quant_q8(s, &self.normed, &self.xq, &self.xsc, (batch * ne as u32) / 32)?;
                         if !self.moe.qmm_grouped_q8(
@@ -858,7 +858,7 @@ impl XingHipExec {
                             gate_exps.m,
                             n_exp,
                             Some(&self.moe_list),
-                            n_entries,
+                            batch,
                         )? {
                             self.moe.qmm_grouped(
                                 s,
@@ -876,7 +876,7 @@ impl XingHipExec {
                                 gate_exps.m,
                                 n_exp,
                                 Some(&self.moe_list),
-                                n_entries,
+                                batch,
                             )?;
                         }
                         if !self.moe.qmm_grouped_q8(
@@ -894,7 +894,7 @@ impl XingHipExec {
                             up_exps.m,
                             n_exp,
                             Some(&self.moe_list),
-                            n_entries,
+                            batch,
                         )? {
                             self.moe.qmm_grouped(
                                 s,
@@ -912,7 +912,7 @@ impl XingHipExec {
                                 up_exps.m,
                                 n_exp,
                                 Some(&self.moe_list),
-                                n_entries,
+                                batch,
                             )?;
                         }
                         self.ops
@@ -934,7 +934,7 @@ impl XingHipExec {
                             down_exps.m,
                             n_exp,
                             Some(&self.moe_list),
-                            n_entries,
+                            batch,
                         )? {
                             self.moe.qmm_grouped(
                                 s,
@@ -952,7 +952,7 @@ impl XingHipExec {
                                 down_exps.m,
                                 n_exp,
                                 Some(&self.moe_list),
-                                n_entries,
+                                batch,
                             )?;
                         }
                     }
