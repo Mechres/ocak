@@ -240,7 +240,10 @@ impl NativeEngine {
         if opts.backend == BackendKind::Hip {
             // Routed experts are implemented in the Vulkan and CPU executors only, and the HIP executor keeps every
             // weight in VRAM (the Vulkan one spills the rest to host memory).
-            let too_big = vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free);
+            // Xing and Inkling have their own HIP executors that spill routed experts to host memory, so file
+            // size alone must not push them to Vulkan.
+            let spills_experts = matches!(cfg.arch.as_str(), "xing4_0" | "inkling2_loop");
+            let too_big = !spills_experts && vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free);
             if cfg.moe.is_some() || too_big {
                 eprintln!(
                     "ocak: {} runs on Vulkan ({})",
