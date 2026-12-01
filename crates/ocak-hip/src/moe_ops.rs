@@ -1376,6 +1376,29 @@ void inkling_ctrl_f32(
     cur[cur_off + i] = c - f * c + g * m;
 }
 
+// Batched `inkling_ctrl_f32`: grid.y is the token. Gain and forget rows are read in place (row stride `ne`),
+// so prefill needs neither per-token copies nor one launch per token.
+extern "C" __global__ __launch_bounds__(256)
+void inkling_ctrl_batch_f32(
+    float* __restrict__ cur,
+    const float* __restrict__ msg,
+    const float* __restrict__ gain,
+    const float* __restrict__ forget,
+    u32 cur_off,
+    u32 msg_off,
+    u32 ne
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= ne) return;
+    u64 t = blockIdx.y;
+    u64 row = t * ne + i;
+    float c = cur[cur_off + row];
+    float m = msg[msg_off + row];
+    float g = tanhf(gain[row]);
+    float f = tanhf(forget[row]);
+    cur[cur_off + row] = c - f * c + g * m;
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void inkling_mix_f32(
     const float* __restrict__ blk,
@@ -1861,6 +1884,7 @@ pub struct HipMoeOps {
     situ_f32: HipFunction,
     situ_id_f32: HipFunction,
     inkling_ctrl_f32: HipFunction,
+    inkling_ctrl_batch_f32: HipFunction,
     inkling_mix_f32: HipFunction,
     inkling_conv_f32: HipFunction,
     inkling_kv_store_f16: HipFunction,
@@ -1907,6 +1931,7 @@ impl HipMoeOps {
             situ_f32: module.function("situ_f32")?,
             situ_id_f32: module.function("situ_id_f32")?,
             inkling_ctrl_f32: module.function("inkling_ctrl_f32")?,
+            inkling_ctrl_batch_f32: module.function("inkling_ctrl_batch_f32")?,
             inkling_mix_f32: module.function("inkling_mix_f32")?,
             inkling_conv_f32: module.function("inkling_conv_f32")?,
             inkling_kv_store_f16: module.function("inkling_kv_store_f16")?,
@@ -2763,6 +2788,45 @@ impl HipMoeOps {
         unsafe {
             self.inkling_ctrl_f32
                 .launch(stream, (ne.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// `inkling_ctrl` for `batch` tokens in one launch: `cur[cur_off + t*ne ..]` is updated from
+    /// `msg[msg_off + t*ne ..]` with the gain / forget rows `gain[t*ne ..]`, `forget[t*ne ..]`.
+    pub fn inkling_ctrl_batch(
+        &self,
+        stream: &HipStream,
+        cur: &HipBuffer,
+        cur_off: u32,
+        msg: &HipBuffer,
+        msg_off: u32,
+        gain: &HipBuffer,
+        forget: &HipBuffer,
+        ne: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        if ne == 0 || batch == 0 {
+            return Ok(());
+        }
+        let mut cp = cur.as_device_ptr();
+        let mut mp = msg.as_device_ptr();
+        let mut gp = gain.as_device_ptr();
+        let mut fp = forget.as_device_ptr();
+        let mut co = cur_off;
+        let mut mo = msg_off;
+        let mut nm = ne;
+        let mut params: [*mut c_void; 7] = [
+            &mut cp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut fp as *mut _ as *mut c_void,
+            &mut co as *mut _ as *mut c_void,
+            &mut mo as *mut _ as *mut c_void,
+            &mut nm as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.inkling_ctrl_batch_f32
+                .launch(stream, (ne.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
         }
     }
 

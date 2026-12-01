@@ -990,26 +990,21 @@ impl InklingHipExec {
             self.qmm_mat(&gl.ctrl_down[3], &cat0, &gate0, b, true)?;
             self.qmm_mat(&gl.ctrl_gain[3], &gate0, &gf_g, b, true)?;
             self.qmm_mat(&gl.ctrl_forget[3], &gate0, &gf_f, b, false)?;
-            for t in 0..bs {
-                if bs == 1 {
-                    self.moe
-                        .inkling_ctrl(s, &self.o_proj, 0, &self.msgs_buf, 3 * ne, &self.ctrl_gf, 0, ne)?;
-                } else {
-                    self.ctrl_cat
-                        .copy_from_at_async(0, &gf_g, t * self.n_embd * 4, self.n_embd * 4, s)?;
-                    self.ctrl_cat
-                        .copy_from_at_async(self.n_embd * 4, &gf_f, t * self.n_embd * 4, self.n_embd * 4, s)?;
-                    self.moe.inkling_ctrl(
-                        s,
-                        &self.o_proj,
-                        (t * self.n_embd) as u32,
-                        &self.msgs_buf,
-                        (3 * bs * self.n_embd + t * self.n_embd) as u32,
-                        &self.ctrl_cat,
-                        0,
-                        ne,
-                    )?;
-                }
+            if bs == 1 {
+                self.moe
+                    .inkling_ctrl(s, &self.o_proj, 0, &self.msgs_buf, 3 * ne, &self.ctrl_gf, 0, ne)?;
+            } else {
+                self.moe.inkling_ctrl_batch(
+                    s,
+                    &self.o_proj,
+                    0,
+                    &self.msgs_buf,
+                    (3 * bs * self.n_embd) as u32,
+                    &gf_g,
+                    &gf_f,
+                    ne,
+                    b,
+                )?;
             }
         }
         self.kernels.rms_norm(s, &self.o_proj, &p.ffn_norm, &self.x_moe, ne, b, self.eps)?;
