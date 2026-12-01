@@ -1287,6 +1287,148 @@ void mla_attn_f16(
     }
 }
 
+// Prefill variant of `mla_attn_f16`: each wave handles TWO consecutive query tokens of one head. They share
+// every K load and run two independent softmax chains the scheduler can interleave (the single-query kernel is
+// latency-bound on shuffle-reduce -> exp -> update). Per query the arithmetic and key order are unchanged.
+// Grid: (n_heads / 8, batch.div_ceil(2), 1); no split-K, no step meta.
+extern "C" __global__ __launch_bounds__(256)
+void mla_attn_prefill2_f16(
+    const float* __restrict__ ql,
+    const float* __restrict__ qf,
+    const u32* __restrict__ kvc,
+    float* __restrict__ o,
+    u32 key_dim,
+    u32 nope,
+    u32 n_rot,
+    u32 latent,
+    u32 pos0,
+    u32 kv_layer_off,
+    float kq_scale,
+    u32 batch
+) {
+    u32 tid = threadIdx.x;
+    u32 g = tid >> 5;
+    u32 lane = tid & 31u;
+    u32 nh = gridDim.x * 8u;
+    u32 h = blockIdx.x * 8u + g;
+    u32 ba = blockIdx.y * 2u;
+    u32 bb = ba + 1u;
+    bool has_b = bb < batch;
+    u32 half_lat = latent >> 1;
+    u32 half_rot = n_rot >> 1;
+    u32 half_hd = half_lat + half_rot;
+    u32 n_ta = pos0 + ba + 1u;            // keys visible to query A
+    u32 n_tb = has_b ? n_ta + 1u : n_ta;  // query B sees one more key
+    u32 qha = ba * nh + h;
+    u32 qhb = (has_b ? bb : ba) * nh + h;
+
+    float qla0[8], qla1[8], qlb0[8], qlb1[8];
+    float acca0[8], acca1[8], accb0[8], accb1[8];
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 i = lane + 32u * j;
+        if (i < half_lat) {
+            qla0[j] = ql[qha * latent + 2u * i];
+            qla1[j] = ql[qha * latent + 2u * i + 1u];
+            qlb0[j] = ql[qhb * latent + 2u * i];
+            qlb1[j] = ql[qhb * latent + 2u * i + 1u];
+        } else {
+            qla0[j] = 0.0f; qla1[j] = 0.0f; qlb0[j] = 0.0f; qlb1[j] = 0.0f;
+        }
+        acca0[j] = 0.0f; acca1[j] = 0.0f; accb0[j] = 0.0f; accb1[j] = 0.0f;
+    }
+    float qra0[2], qra1[2], qrb0[2], qrb1[2];
+    #pragma unroll
+    for (u32 r = 0u; r < 2u; r++) {
+        u32 i = lane + 32u * r;
+        if (i < half_rot) {
+            qra0[r] = qf[qha * key_dim + nope + 2u * i];
+            qra1[r] = qf[qha * key_dim + nope + 2u * i + 1u];
+            qrb0[r] = qf[qhb * key_dim + nope + 2u * i];
+            qrb1[r] = qf[qhb * key_dim + nope + 2u * i + 1u];
+        } else {
+            qra0[r] = 0.0f; qra1[r] = 0.0f; qrb0[r] = 0.0f; qrb1[r] = 0.0f;
+        }
+    }
+
+    float ma = -1e38f, la = 0.0f, mb = -1e38f, lb = 0.0f;
+    for (u32 t = 0u; t < n_tb; t++) {
+        u32 kb = kv_layer_off + t * half_hd;
+        float k0[8], k1[8];
+        float pa = 0.0f, pb = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 i = lane + 32u * j;
+            if (i < half_lat) {
+                u32 pk = kvc[kb + i];
+                k0[j] = f16_to_f32((u16)(pk & 0xFFFFu));
+                k1[j] = f16_to_f32((u16)(pk >> 16));
+                pa = __fmaf_rn(qla0[j], k0[j], __fmaf_rn(qla1[j], k1[j], pa));
+                pb = __fmaf_rn(qlb0[j], k0[j], __fmaf_rn(qlb1[j], k1[j], pb));
+            } else {
+                k0[j] = 0.0f; k1[j] = 0.0f;
+            }
+        }
+        #pragma unroll
+        for (u32 r = 0u; r < 2u; r++) {
+            u32 i = lane + 32u * r;
+            if (i < half_rot) {
+                u32 pk = kvc[kb + half_lat + i];
+                float x0 = f16_to_f32((u16)(pk & 0xFFFFu));
+                float x1 = f16_to_f32((u16)(pk >> 16));
+                pa = __fmaf_rn(qra0[r], x0, __fmaf_rn(qra1[r], x1, pa));
+                pb = __fmaf_rn(qrb0[r], x0, __fmaf_rn(qrb1[r], x1, pb));
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            pa += __shfl_xor(pa, off, 32);
+            pb += __shfl_xor(pb, off, 32);
+        }
+        if (t < n_ta) {
+            float score = pa * kq_scale;
+            float m_new = fmaxf(ma, score);
+            float alpha = __expf(ma - m_new);
+            float p = __expf(score - m_new);
+            la = la * alpha + p;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                acca0[j] = __fmaf_rn(acca0[j], alpha, p * k0[j]);
+                acca1[j] = __fmaf_rn(acca1[j], alpha, p * k1[j]);
+            }
+            ma = m_new;
+        }
+        if (has_b) {
+            float score = pb * kq_scale;
+            float m_new = fmaxf(mb, score);
+            float alpha = __expf(mb - m_new);
+            float p = __expf(score - m_new);
+            lb = lb * alpha + p;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                accb0[j] = __fmaf_rn(accb0[j], alpha, p * k0[j]);
+                accb1[j] = __fmaf_rn(accb1[j], alpha, p * k1[j]);
+            }
+            mb = m_new;
+        }
+    }
+
+    float inva = (la > 0.0f) ? (1.0f / la) : 0.0f;
+    float invb = (lb > 0.0f) ? (1.0f / lb) : 0.0f;
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 i = lane + 32u * j;
+        if (i < half_lat) {
+            o[qha * latent + 2u * i] = acca0[j] * inva;
+            o[qha * latent + 2u * i + 1u] = acca1[j] * inva;
+            if (has_b) {
+                o[qhb * latent + 2u * i] = accb0[j] * invb;
+                o[qhb * latent + 2u * i + 1u] = accb1[j] * invb;
+            }
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void mla_attn_merge_f32(
     const float* __restrict__ scratch,
@@ -1890,6 +2032,7 @@ pub struct HipMoeOps {
     hc_mix_f32: HipFunction,
     rope_yarn_mla_f32: HipFunction,
     mla_attn_f16: HipFunction,
+    mla_attn_prefill2_f16: HipFunction,
     mla_attn_merge_f32: HipFunction,
     situ_f32: HipFunction,
     situ_id_f32: HipFunction,
@@ -1937,6 +2080,7 @@ impl HipMoeOps {
             hc_mix_f32: module.function("hc_mix_f32")?,
             rope_yarn_mla_f32: module.function("rope_yarn_mla_f32")?,
             mla_attn_f16: module.function("mla_attn_f16")?,
+            mla_attn_prefill2_f16: module.function("mla_attn_prefill2_f16")?,
             mla_attn_merge_f32: module.function("mla_attn_merge_f32")?,
             situ_f32: module.function("situ_f32")?,
             situ_id_f32: module.function("situ_id_f32")?,
@@ -2653,6 +2797,7 @@ impl HipMoeOps {
         let mut ko = kv_layer_off;
         let mut ks = kq_scale;
         let mut ch = chunk;
+        let mut bt = batch;
         let mut params: [*mut c_void; 14] = [
             &mut qlp as *mut _ as *mut c_void,
             &mut qfp as *mut _ as *mut c_void,
@@ -2669,6 +2814,27 @@ impl HipMoeOps {
             &mut ks as *mut _ as *mut c_void,
             &mut ch as *mut _ as *mut c_void,
         ];
+        if n_splits == 1 && step_meta.is_none() && batch >= 2 {
+            // Prefill: two query tokens per wave (shared K loads, two independent softmax chains).
+            let mut p2: [*mut c_void; 12] = [
+                &mut qlp as *mut _ as *mut c_void,
+                &mut qfp as *mut _ as *mut c_void,
+                &mut kcp as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut kd as *mut _ as *mut c_void,
+                &mut np as *mut _ as *mut c_void,
+                &mut nr as *mut _ as *mut c_void,
+                &mut lt as *mut _ as *mut c_void,
+                &mut p0 as *mut _ as *mut c_void,
+                &mut ko as *mut _ as *mut c_void,
+                &mut ks as *mut _ as *mut c_void,
+                &mut bt as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.mla_attn_prefill2_f16
+                    .launch(stream, (nh / 8, batch.div_ceil(2), 1), (256, 1, 1), 0, &mut p2)
+            };
+        }
         unsafe {
             self.mla_attn_f16
                 .launch(stream, (nh / 8, batch, n_splits), (256, 1, 1), 0, &mut params)
