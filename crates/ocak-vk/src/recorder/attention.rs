@@ -912,8 +912,13 @@ impl<'a> Recorder<'a> {
                 pos,
                 sliding_window,
             ];
+            let pipe = if head_dim > 256 {
+                &self.ctx.pipelines.attention_wide
+            } else {
+                &self.ctx.pipelines.attention
+            };
             self.dispatch_raw(
-                &self.ctx.pipelines.attention,
+                pipe,
                 &[q.buf, kv.buf, page_table.buf, out.buf],
                 bytemuck::cast_slice(&pc),
                 n_heads,
@@ -976,7 +981,11 @@ impl<'a> Recorder<'a> {
                 1,
             ),
             None => self.dispatch_raw(
-                &self.ctx.pipelines.attention_split,
+                if head_dim > 256 {
+                    &self.ctx.pipelines.attention_split_wide
+                } else {
+                    &self.ctx.pipelines.attention_split
+                },
                 &[q.buf, kv.buf, page_table.buf, scratch],
                 bytemuck::cast_slice(&pc1),
                 n_heads,

@@ -23,6 +23,7 @@ pub(crate) struct Pipelines {
     pub(crate) softcap: PipelineBundle,
     pub(crate) geglu_split: PipelineBundle,
     pub(crate) attention_wide: PipelineBundle,
+    pub(crate) attention_split_wide: PipelineBundle,
     pub(crate) situ: PipelineBundle,
     pub(crate) rope: PipelineBundle,
     pub(crate) kv_write: PipelineBundle,
@@ -140,6 +141,7 @@ impl Pipelines {
             &self.softcap,
             &self.geglu_split,
             &self.attention_wide,
+            &self.attention_split_wide,
             &self.situ,
             &self.rope,
             &self.kv_write,
@@ -342,6 +344,12 @@ impl Pipelines {
             ple_combine: bp(include_bytes!(concat!(env!("OUT_DIR"), "/ple_combine.spv")), "ple_combine", 4, 28)?,
             softcap: bp(include_bytes!(concat!(env!("OUT_DIR"), "/softcap.spv")), "softcap", 1, 12)?,
             geglu_split: bp(include_bytes!(concat!(env!("OUT_DIR"), "/geglu_split.spv")), "geglu_split", 2, 8)?,
+            attention_split_wide: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_split_wide.spv")),
+                "attention_split_wide",
+                4,
+                40,
+            )?,
             attention_wide: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_wide.spv")),
                 "attention_wide",

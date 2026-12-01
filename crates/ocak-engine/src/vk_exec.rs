@@ -2822,7 +2822,8 @@ impl VkExec {
         }
         let mut rec = self.ctx.begin();
         rec.set_defer_barriers(true);
-        rec.set_attn_split(false);
+        // Gemma 4 decodes through this path with a batch of one: keep split-K attention for long contexts.
+        rec.set_attn_split(chunk.len() == 1 && self.cfg.arch == "gemma4");
         let last_ffn = if collect_hiddens.is_some() || chunk.len() < 2 || c.arch == "gemma4" {
             LastFfn::All
         } else if out.logits || out.hidden {
@@ -3087,7 +3088,7 @@ impl VkExec {
                         );
                         rec.barrier();
                     }
-                    if hd > 256 {
+                    if hd > 256 && batch >= 16 {
                         rec.attention_wide(
                             &self.q,
                             0,
@@ -3104,7 +3105,7 @@ impl VkExec {
                             *sliding_window,
                             batch,
                         );
-                    } else if batch >= 16 {
+                    } else if batch >= 16 && hd <= 256 {
                         rec.attention_prefill(
                             &self.q,
                             0,
