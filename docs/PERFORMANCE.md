@@ -198,6 +198,7 @@ on HIP needs ~250 MiB of HIP overhead cut.
 | HIP MLA prefill with 4 queries per wave (204 VGPRs) | slower than 2 (4428 vs 4219 us/call) | occupancy drops to ~4 waves/SIMD; 3 is worse still (odd grouping) |
 | `ocak-cpu` rayon chunk of `m / (threads * 4)` instead of 8 rows | slower (13.7 vs 14.2 tok/s decode, gemma-3-1b) | |
 | Vulkan: skip redundant `vkCmdBindPipeline` | no change (gemma-3-1b 248, Qwen3-4B 111 tok/s) | consecutive dispatches rarely share a pipeline; reverted |
+| Pitfall: adding or changing any kernel in the shared HIP dense module (`HipKernels` source), even an unused dummy kernel or one appended at the end | dense decode 1.5-2% slower on every dense model (MiniCPM5 146.5 -> 143.9, gemma-3-4b 95.1 -> 93.7 tok/s) | pure code-placement effect from recompiling the module; new kernels for Xing / Inkling go in the MoE module (`HipMoeOps`), which dense models never load |
 | GQA decode attention: chunk from a workgroup-count target (n_splits = target / n_kv_heads) | best target differed per model (80 for 2 KV heads, 160 for 4) | both optima were the same ~26-token chunk at 1024 context, so the chunk itself is the right knob |
 | GQA decode attention with 2 or 8 waves per workgroup (vs 4) | 2 waves: up to 2x slower at long chunks; 8 waves: idle waves at short chunks | 4 waves x ~6-8 tokens each balanced the per-token chain against workgroup overhead |
 | Prefill attention hd 256 with 8-key tiles | 30% slower (990 -> 1307 us) | its LDS is dominated by the 64 x 129-word Q tile, so occupancy does not improve; only the per-tile overhead grows |

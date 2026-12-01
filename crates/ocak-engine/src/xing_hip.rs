@@ -466,8 +466,8 @@ impl XingHipExec {
             };
 
             // 1. HC pre (attn)
-            self.kernels
-                .rms_norm(s, st_cur, &self.ones, &self.streams_norm, (4 * ne) as u32, batch, c.eps)?;
+            self.moe
+                .rms_norm_long(s, st_cur, &self.ones, &self.streams_norm, (4 * ne) as u32, batch, c.eps)?;
             self.qmm_mat(&l.hc_attn_fn, &self.streams_norm, &self.hc_mixes, batch, true)?;
             self.moe.hc_sinkhorn(
                 s,
@@ -687,8 +687,8 @@ impl XingHipExec {
             } else {
                 (&self.streams_b, &self.streams_a)
             };
-            self.kernels
-                .rms_norm(s, st_cur, &self.ones, &self.streams_norm, (4 * ne) as u32, batch, c.eps)?;
+            self.moe
+                .rms_norm_long(s, st_cur, &self.ones, &self.streams_norm, (4 * ne) as u32, batch, c.eps)?;
             self.qmm_mat(&l.hc_ffn_fn, &self.streams_norm, &self.hc_mixes, batch, true)?;
             self.moe.hc_sinkhorn(
                 s,

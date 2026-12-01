@@ -1253,10 +1253,66 @@ DEFINE_QMVID_Q8_NOMIN(qmvid_q8_q8_0, dqi8_moe_q8_0)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_q6_k, dqi8_moe_q6_k)
 DEFINE_QMVID_Q8_MIN(qmvid_q8_q4_k, dqi8_moe_q4_k)
 
+// Long-row variant of `rms_norm_f32` (Xing's 4 x n_embd hyper-connection streams): four independent loads in flight
+// per step, with the squares accumulated in the same per-thread order, so the result is bit-identical. Lives in the
+// MoE module (Xing / Inkling only): changing the dense kernel module shifts dense decode by ~2% (code layout).
+extern "C" __global__ __launch_bounds__(256)
+void rms_norm_long_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ y,
+    u32 n,
+    float eps
+) {
+    __shared__ float smem[8];
+    u32 lid = threadIdx.x;
+    u32 row = blockIdx.x;
+    const float* xr = x + (u64)row * n;
+    float* yr = y + (u64)row * n;
+    float ss = 0.0f;
+    u32 i = lid;
+    for (; i + 768u < n; i += 1024u) {
+        float v0 = xr[i], v1 = xr[i + 256u], v2 = xr[i + 512u], v3 = xr[i + 768u];
+        ss += v0 * v0;
+        ss += v1 * v1;
+        ss += v2 * v2;
+        ss += v3 * v3;
+    }
+    for (; i < n; i += 256u) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
+    if ((lid & 31u) == 0u) smem[lid >> 5] = ss;
+    lds_barrier();
+    if (lid < 8u) {
+        float v = smem[lid];
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[lid] = v;
+    }
+    lds_barrier();
+    float scale = rsqrtf(smem[0] / (float)n + eps);
+    i = lid;
+    for (; i + 768u < n; i += 1024u) {
+        float x0 = xr[i], x1 = xr[i + 256u], x2 = xr[i + 512u], x3 = xr[i + 768u];
+        float w0 = w[i], w1 = w[i + 256u], w2 = w[i + 512u], w3 = w[i + 768u];
+        yr[i] = x0 * scale * w0;
+        yr[i + 256u] = x1 * scale * w1;
+        yr[i + 512u] = x2 * scale * w2;
+        yr[i + 768u] = x3 * scale * w3;
+    }
+    for (; i < n; i += 256u) {
+        yr[i] = xr[i] * scale * w[i];
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Xing4.0 (MLA + Hyper-Connections) kernels
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(1)
+// One wave per token. Lane i = s * 4 + d (< 16) owns matrix entry c[s][d]; the sums over a row or column are gathered
+// with shuffles and added in the original sequential order (eps, then s or d = 0..3), so the result is bit-identical
+// to the former single-thread version while taking a few microseconds instead of tens.
+extern "C" __global__ __launch_bounds__(32)
 void hc_sinkhorn_f32(
     const float* __restrict__ mixes,
     const float* __restrict__ params,
@@ -1266,42 +1322,41 @@ void hc_sinkhorn_f32(
 ) {
     u32 b = blockIdx.y;
     u32 mb = b * 24u;
-    float s0 = params[0], s1 = params[1], s2 = params[2];
-    for (u32 h = 0u; h < 4u; h++) {
-        out_hc[mb + h] = 1.0f / (1.0f + expf(-(mixes[mb + h] * s0 + params[3u + h])));
+    u32 lane = threadIdx.x;
+    if (lane < 4u) {
+        float s0 = params[0];
+        out_hc[mb + lane] = 1.0f / (1.0f + expf(-(mixes[mb + lane] * s0 + params[3u + lane])));
+    } else if (lane < 8u) {
+        float s1 = params[1];
+        u32 h = lane - 4u;
         out_hc[mb + 4u + h] = 2.0f / (1.0f + expf(-(mixes[mb + 4u + h] * s1 + params[3u + 4u + h])));
     }
-    float c[16];
-    for (u32 k = 0u; k < 16u; k++) {
-        u32 s = k & 3u, d = k >> 2;
-        float v = mixes[mb + 8u + k] * s2 + params[3u + 8u + k];
-        c[s * 4u + d] = fminf(fmaxf(v, -30.0f), 30.0f);
-    }
-    for (u32 d = 0u; d < 4u; d++) {
-        float peak = -1e30f;
-        for (u32 s = 0u; s < 4u; s++) peak = fmaxf(peak, c[s * 4u + d]);
-        float sum = 0.0f;
-        for (u32 s = 0u; s < 4u; s++) { c[s * 4u + d] = expf(c[s * 4u + d] - peak); sum += c[s * 4u + d]; }
-        for (u32 s = 0u; s < 4u; s++) c[s * 4u + d] /= sum;
-    }
-    for (u32 s = 0u; s < 4u; s++) {
-        float sum = hc_eps;
-        for (u32 d = 0u; d < 4u; d++) sum += c[s * 4u + d];
-        for (u32 d = 0u; d < 4u; d++) c[s * 4u + d] /= sum;
-    }
+    u32 i = lane & 15u;
+    u32 s = i >> 2, d = i & 3u;
+    float s2 = params[2];
+    // Entry (s, d) came from k = d * 4 + s of the mixes.
+    u32 k = d * 4u + s;
+    float c = fminf(fmaxf(mixes[mb + 8u + k] * s2 + params[3u + 8u + k], -30.0f), 30.0f);
+    // Softmax over s (fixed d).
+    float peak = -1e30f;
+    for (u32 t = 0u; t < 4u; t++) peak = fmaxf(peak, __shfl(c, t * 4u + d, 32));
+    float e = expf(c - peak);
+    float sum = 0.0f;
+    for (u32 t = 0u; t < 4u; t++) sum += __shfl(e, t * 4u + d, 32);
+    c = e / sum;
+    // Row normalization (sum over d for fixed s).
+    sum = hc_eps;
+    for (u32 t = 0u; t < 4u; t++) sum += __shfl(c, s * 4u + t, 32);
+    c /= sum;
     for (u32 it = 1u; it < iters; it++) {
-        for (u32 d = 0u; d < 4u; d++) {
-            float sum = hc_eps;
-            for (u32 s = 0u; s < 4u; s++) sum += c[s * 4u + d];
-            for (u32 s = 0u; s < 4u; s++) c[s * 4u + d] /= sum;
-        }
-        for (u32 s = 0u; s < 4u; s++) {
-            float sum = hc_eps;
-            for (u32 d = 0u; d < 4u; d++) sum += c[s * 4u + d];
-            for (u32 d = 0u; d < 4u; d++) c[s * 4u + d] /= sum;
-        }
+        sum = hc_eps;
+        for (u32 t = 0u; t < 4u; t++) sum += __shfl(c, t * 4u + d, 32);
+        c /= sum;
+        sum = hc_eps;
+        for (u32 t = 0u; t < 4u; t++) sum += __shfl(c, s * 4u + t, 32);
+        c /= sum;
     }
-    for (u32 i = 0u; i < 16u; i++) out_hc[mb + 8u + i] = c[i];
+    if (lane < 16u) out_hc[mb + 8u + i] = c;
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -2302,6 +2357,7 @@ pub struct HipMoeOps {
     add_scaled_id_f32: HipFunction,
     add_scaled_exp_id_f32: HipFunction,
     rms_norm_strided_f32: HipFunction,
+    rms_norm_long_f32: HipFunction,
     qmv_id_any: HipFunction,
     qmv_id_nvfp4: HipFunction,
     qmv_id_iq3_xxs: HipFunction,
@@ -2354,6 +2410,7 @@ impl HipMoeOps {
             add_scaled_id_f32: module.function("add_scaled_id_f32")?,
             add_scaled_exp_id_f32: module.function("add_scaled_exp_id_f32")?,
             rms_norm_strided_f32: module.function("rms_norm_strided_f32")?,
+            rms_norm_long_f32: module.function("rms_norm_long_f32")?,
             qmv_id_any: module.function("qmv_id_any")?,
             qmv_id_nvfp4: module.function("qmv_id_nvfp4")?,
             qmv_id_iq3_xxs: module.function("qmv_id_iq3_xxs")?,
@@ -2597,6 +2654,33 @@ impl HipMoeOps {
             self.add_scaled_exp_id_f32
                 .launch(stream, (n.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
         }
+    }
+
+    /// Row-wise RMSNorm for long rows (n >= 8192, e.g. Xing's 4 x n_embd hyper-connection streams); bit-identical to
+    /// `HipKernels::rms_norm` with more loads in flight.
+    pub fn rms_norm_long(
+        &self,
+        stream: &HipStream,
+        x: &HipBuffer,
+        w: &HipBuffer,
+        y: &HipBuffer,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut xp = x.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut n = n;
+        let mut eps = eps;
+        let mut params: [*mut c_void; 5] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe { self.rms_norm_long_f32.launch(stream, (rows, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn rms_norm_strided(
@@ -2977,7 +3061,7 @@ impl HipMoeOps {
             &mut it as *mut _ as *mut c_void,
             &mut ep as *mut _ as *mut c_void,
         ];
-        unsafe { self.hc_sinkhorn_f32.launch(stream, (1, batch, 1), (1, 1, 1), 0, &mut params) }
+        unsafe { self.hc_sinkhorn_f32.launch(stream, (1, batch, 1), (32, 1, 1), 0, &mut params) }
     }
 
     pub fn hc_mix(
