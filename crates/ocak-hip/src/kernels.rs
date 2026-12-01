@@ -632,7 +632,22 @@ void NAME( \
     for (u32 t = 0u; t < (B); t++) acc[t] = 0.0f; \
     if (row < m) { \
         const T* wr = w + (u64)row * k; \
-        for (u32 i = tid; i < k; i += 32u) { \
+        u32 i = tid; \
+        /* 8 independent loads in flight per lane, then the FMAs in the original per-lane order (bit-exact). */ \
+        for (; i + 224u < k; i += 256u) { \
+            float wv[8]; \
+            _Pragma("unroll") \
+            for (u32 j = 0u; j < 8u; j++) wv[j] = CVT(wr[i + 32u * j]); \
+            _Pragma("unroll") \
+            for (u32 t = 0u; t < (B); t++) { \
+                float xv[8]; \
+                _Pragma("unroll") \
+                for (u32 j = 0u; j < 8u; j++) xv[j] = x[(u64)t * k + i + 32u * j]; \
+                _Pragma("unroll") \
+                for (u32 j = 0u; j < 8u; j++) acc[t] = __fmaf_rn(wv[j], xv[j], acc[t]); \
+            } \
+        } \
+        for (; i < k; i += 32u) { \
             float wv = CVT(wr[i]); \
             _Pragma("unroll") \
             for (u32 t = 0u; t < (B); t++) acc[t] = __fmaf_rn(wv, x[(u64)t * k + i], acc[t]); \

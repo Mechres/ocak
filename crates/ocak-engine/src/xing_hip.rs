@@ -1025,10 +1025,23 @@ impl XingHipExec {
 
         // The kernel profiler synchronizes after every launch, which cannot be captured into a graph.
         let use_graph = std::env::var_os("OCAK_HIP_PROFILE").is_none();
-        if use_graph && bs == 1 && argmax {
+        if bs == 1 && argmax {
             let meta = [pos0 as u32];
             self.step_meta.upload_at(0, bytemuck::cast_slice(&meta)).map_err(map_e)?;
-            if self.graph_argmax.is_none() {
+            if !use_graph {
+                // Profiling: run the graph path's kernels (step-meta variants) directly, without capture.
+                self.record_chunk(
+                    1,
+                    0,
+                    Out {
+                        logits: false,
+                        hidden: false,
+                    },
+                    true,
+                    true,
+                )
+                .map_err(map_e)?;
+            } else if self.graph_argmax.is_none() {
                 let g = self
                     .stream
                     .capture_graph(|_| {
@@ -1046,11 +1059,25 @@ impl XingHipExec {
                     .map_err(map_e)?;
                 self.graph_argmax = Some(g);
             }
-            self.graph_argmax.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
-        } else if use_graph && bs == 1 && out.logits && !out.hidden {
+            if use_graph {
+                self.graph_argmax.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
+            }
+        } else if bs == 1 && out.logits && !out.hidden {
             let meta = [pos0 as u32];
             self.step_meta.upload_at(0, bytemuck::cast_slice(&meta)).map_err(map_e)?;
-            if self.graph_logits.is_none() {
+            if !use_graph {
+                self.record_chunk(
+                    1,
+                    0,
+                    Out {
+                        logits: true,
+                        hidden: false,
+                    },
+                    false,
+                    true,
+                )
+                .map_err(map_e)?;
+            } else if self.graph_logits.is_none() {
                 let g = self
                     .stream
                     .capture_graph(|_| {
@@ -1068,7 +1095,9 @@ impl XingHipExec {
                     .map_err(map_e)?;
                 self.graph_logits = Some(g);
             }
-            self.graph_logits.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
+            if use_graph {
+                self.graph_logits.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
+            }
         } else {
             self.record_chunk(bs, pos0, out, argmax, false).map_err(map_e)?;
         }
