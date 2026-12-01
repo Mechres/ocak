@@ -110,13 +110,19 @@ pub fn rope_ext(
     freq_base: f32,
     mode: u32,
 ) {
-    for h in 0..n_heads {
-        let hv = &mut v[h * head_dim..(h + 1) * head_dim];
-        for i in 0..n_rot / 2 {
+    // The angle depends only on (pos, i): compute sin/cos once and apply it to every head.
+    let half = n_rot / 2;
+    let sc: Vec<(f32, f32)> = (0..half)
+        .map(|i| {
             let inv_f = factors.map(|f| 1.0 / f[i]).unwrap_or(1.0);
             let theta = pos as f32 * freq_base.powf(-2.0 * i as f32 / n_rot as f32) * inv_f;
-            let (s, c) = theta.sin_cos();
-            let (a, b) = if mode == 0 { (2 * i, 2 * i + 1) } else { (i, i + n_rot / 2) };
+            theta.sin_cos()
+        })
+        .collect();
+    for h in 0..n_heads {
+        let hv = &mut v[h * head_dim..(h + 1) * head_dim];
+        for (i, &(s, c)) in sc.iter().enumerate() {
+            let (a, b) = if mode == 0 { (2 * i, 2 * i + 1) } else { (i, i + half) };
             let (x0, x1) = (hv[a], hv[b]);
             hv[a] = x0 * c - x1 * s;
             hv[b] = x0 * s + x1 * c;

@@ -46,6 +46,11 @@ pub struct Tokenizer {
     bytes_table: std::sync::OnceLock<(Vec<u8>, Vec<u32>)>,
 }
 
+fn gpt2_byte_to_char_cached() -> &'static [char; 256] {
+    static MAP: std::sync::OnceLock<[char; 256]> = std::sync::OnceLock::new();
+    MAP.get_or_init(gpt2_byte_to_char)
+}
+
 fn gpt2_byte_to_char() -> [char; 256] {
     let mut map = ['\0'; 256];
     let mut next = 256u32;
@@ -542,7 +547,7 @@ impl Tokenizer {
             gen: u32,
         }
         const NONE: usize = usize::MAX;
-        let b2c = gpt2_byte_to_char();
+        let b2c = gpt2_byte_to_char_cached();
         let mut mapped = String::new();
         let mut nodes: Vec<Node> = Vec::new();
         let mut heap: BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>> = BinaryHeap::new();

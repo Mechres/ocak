@@ -459,9 +459,11 @@ pub fn gemv(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize
         }
         return;
     }
-    y[..m].par_chunks_mut(8).enumerate().for_each(|(ci, ys)| {
+    // 8-row chunks measured faster than ~4 chunks per thread (14.2 vs 13.7 tok/s decode, gemma-3-1b CPU).
+    let chunk = 8usize;
+    y[..m].par_chunks_mut(chunk).enumerate().for_each(|(ci, ys)| {
         for (i, yv) in ys.iter_mut().enumerate() {
-            *yv = dot_row(ci * 8 + i);
+            *yv = dot_row(ci * chunk + i);
         }
     });
 }
