@@ -20,7 +20,7 @@ void main() {
     uint e = gl_LocalInvocationID.x;
     uint lg_off = b * pc.n_exp;
     uint out_off = b * pc.n_used;
-    if (e < pc.n_exp) sl[e] = logits[lg_off + e];
+    if (e < pc.n_exp) { float lv = logits[lg_off + e]; sl[e] = isnan(lv) ? -3.402823466e38 : lv; } // NaN ranks last
     barrier();
     float mx = sl[0];
     for (uint o = 1u; o < pc.n_exp; o++) mx = max(mx, sl[o]);

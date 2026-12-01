@@ -490,6 +490,7 @@ struct Dfa {
     index: HashMap<Vec<u32>, u32>,
     trans: Vec<[u32; 256]>,
     masks: HashMap<u32, Arc<Vec<u64>>>,
+    tok_fp: u64,
 }
 
 const UNKNOWN: u32 = u32::MAX - 1;
@@ -552,6 +553,12 @@ impl Dfa {
     }
 
     fn mask(&mut self, sid: u32, tok: &Tokenizer, n: usize) -> Arc<Vec<u64>> {
+        // The DFA is shared between models; masks are only valid for the vocabulary they were built with.
+        let fp = vocab_fingerprint(tok);
+        if self.tok_fp != fp {
+            self.masks.clear();
+            self.tok_fp = fp;
+        }
         if let Some(m) = self.masks.get(&sid) {
             if m.len() == n.div_ceil(64) {
                 return Arc::clone(m);
@@ -591,6 +598,23 @@ impl Dfa {
         self.masks.insert(sid, Arc::clone(&m));
         m
     }
+}
+
+/// Cheap identity of a tokenizer's vocabulary (size plus sampled token bytes).
+fn vocab_fingerprint(tok: &Tokenizer) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let (data, offs) = tok.token_bytes_table();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.len().hash(&mut h);
+    offs.len().hash(&mut h);
+    let step = (data.len() / 4096).max(1);
+    for b in data.iter().step_by(step) {
+        b.hash(&mut h);
+    }
+    for o in offs.iter().step_by((offs.len() / 1024).max(1)) {
+        o.hash(&mut h);
+    }
+    h.finish()
 }
 
 fn cache() -> &'static Mutex<Vec<(String, Arc<Mutex<Dfa>>)>> {
@@ -635,6 +659,7 @@ impl SchemaGrammar {
             index: HashMap::new(),
             trans: Vec::new(),
             masks: HashMap::new(),
+            tok_fp: 0,
         };
         let c0 = dfa.closure(&[start_ws]);
         let s0 = dfa.intern(c0);

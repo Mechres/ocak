@@ -31,10 +31,10 @@ void main() {
     barrier();
     uint rank = 0xFFFFFFFFu;
     if (e < pc.n_exp) {
-        float v = sb[e];
+        float v = isnan(sb[e]) ? -3.402823466e38 : sb[e]; // NaN ranks last: keeps a total order
         rank = 0u;
         for (uint o = 0u; o < pc.n_exp; o++) {
-            float u = sb[o];
+            float u = isnan(sb[o]) ? -3.402823466e38 : sb[o];
             rank += (u > v || (u == v && o < e)) ? 1u : 0u;
         }
         if (rank < pc.n_used) {

@@ -123,7 +123,7 @@ pub fn render(family: TemplateFamily, messages: &[ChatMessage], add_generation_p
             let mut idx = 0;
             if let Some(first) = messages.first() {
                 if first.role == "system" {
-                    sys = first.content.clone();
+                    sys = sanitize_content("system", &first.content);
                     idx = 1;
                 }
             }
@@ -152,7 +152,7 @@ pub fn render(family: TemplateFamily, messages: &[ChatMessage], add_generation_p
             if let Some(first) = messages.first() {
                 if first.role == "system" {
                     out.push_str("<_system>");
-                    out.push_str(&first.content);
+                    out.push_str(&sanitize_content("system", &first.content));
                     out.push('\n');
                     idx = 1;
                 }
@@ -182,7 +182,7 @@ pub fn render(family: TemplateFamily, messages: &[ChatMessage], add_generation_p
                     }
                     "system" => {
                         out.push_str("<_system>");
-                        out.push_str(&m.content);
+                        out.push_str(&content);
                     }
                     _ => {
                         out.push_str("<_user>");
@@ -213,7 +213,7 @@ pub fn render(family: TemplateFamily, messages: &[ChatMessage], add_generation_p
                 match m.role.as_str() {
                     "system" => {
                         out.push_str("<|message_system|><|content_text|>");
-                        out.push_str(&m.content);
+                        out.push_str(&content);
                         out.push_str("<|end_message|>");
                     }
                     "user" => {
