@@ -1,5 +1,5 @@
 //! Native AMD HIP executor (`HipExec`) for dense & hybrid transformer models
-//! (`llama`, `qwen2`, `qwen3`, `qwen3vl`, `lfm2`, `lfm3`, `qwen35`).
+//! (`llama`, `qwen2`, `qwen3`, `gemma3`, `qwen3vl`, `lfm2`, `lfm3`, `qwen35`).
 //! Runs a 3-stream HIP Graph DAG for single-token decode (fused Q8 norms/swiglu/rope+kv/attn-merge,
 //! GQA-grouped Split-K decode attention, 4-byte GPU argmax) and batched prefill (256-token chunks,
 //! paged flash attention, Split-K `qmm`).
@@ -349,6 +349,9 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
     total += raw_sz("token_embd.weight");
     total += f32_sz(&cfg.output_norm_name);
     total += f32_sz("rope_freqs.weight");
+    if cfg.rope_linear_factor != 1.0 {
+        total += align256(cfg.n_rot * 2);
+    }
     if !cfg.tied_output {
         total += raw_sz("output.weight");
     }
@@ -539,6 +542,10 @@ impl HipExec {
         let out_norm = upload_f32(&mut slab, &g, &cfg.output_norm_name)?;
         let rope_factors = if g.tensor("rope_freqs.weight").is_some() {
             upload_f32(&mut slab, &g, "rope_freqs.weight")?
+        } else if cfg.rope_linear_factor != 1.0 {
+            // Linear RoPE scaling (Gemma 3) as a constant factor vector.
+            let f = vec![cfg.rope_linear_factor; (cfg.n_rot / 2).max(1)];
+            slab.alloc_and_upload(bytemuck::cast_slice(&f))?
         } else {
             mk_f32(cfg.head_dim / 2)?
         };
@@ -850,7 +857,20 @@ impl HipExec {
             .hadamard_q8(s, src, signs, None, &self.xq, &self.xsc, k, self.hdmd_block_size, batch, gdn_perm)
     }
 
+    /// Gated FFN activation `act = f(gate) * up` (SwiGLU, or gated GELU for Gemma).
+    fn act_gate(&self, s: &HipStream, n: u32) -> Result<(), ocak_hip::HipError> {
+        if self.cfg.act_gelu {
+            self.ops.geglu(s, &self.gate, &self.up, &self.act, n)
+        } else {
+            self.ops.swiglu(s, &self.gate, &self.up, &self.act, n)
+        }
+    }
+
+    /// Applies the input-embedding scale (Gemma) and the inverse Hadamard (Prism) after an embedding lookup.
     fn maybe_inv_hadamard_embd(&self, s: &HipStream, batch: u32) -> Result<(), ocak_hip::HipError> {
+        if self.cfg.embd_scale != 1.0 {
+            self.ops.scale(s, &self.x, self.cfg.embd_scale, batch * self.cfg.n_embd as u32)?;
+        }
         if self.embd_inv_hadamard {
             let ne = self.cfg.n_embd as u32;
             let signs = self.hdmd_signs.get(&ne).map(|b| b.as_ref());
@@ -1193,8 +1213,11 @@ impl HipExec {
             s.wait_event(&self.ev_join_b)?;
 
             if l.down.hadamard {
-                self.ops.swiglu(s, &self.gate, &self.up, &self.act, self.cfg.n_ff as u32)?;
+                self.act_gate(s, self.cfg.n_ff as u32)?;
                 self.hadamard_q8(s, &self.act, l.down.k, 1, None)?;
+            } else if self.cfg.act_gelu {
+                self.ops
+                    .geglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, self.cfg.n_ff as u32)?;
             } else {
                 self.ops
                     .swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, self.cfg.n_ff as u32)?;
@@ -1662,8 +1685,7 @@ impl HipExec {
                 self.qmm(&l.gate, s, &self.xn, &self.gate, b)?;
                 self.qmm(&l.up, s, &self.xn, &self.up, b)?;
             }
-            self.ops
-                .swiglu(s, &self.gate, &self.up, &self.act, (batch * self.cfg.n_ff) as u32)?;
+            self.act_gate(s, (batch * self.cfg.n_ff) as u32)?;
 
             if l.down.hadamard {
                 self.hadamard_q8(s, &self.act, l.down.k, b, None)?;
@@ -2145,11 +2167,14 @@ impl Executor for HipExec {
 
     fn max_verify_drafts(&self) -> usize {
         // ShortConv layers keep a single rollback snapshot, and only the Vulkan 2-token verify takes it.
-        if self
-            .cfg
-            .layer_kinds
-            .iter()
-            .any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. }))
+        // Models with post-norms (Gemma, LFM3) decode through a fused post-norm + residual + norm + Q8 kernel
+        // that the batched verify pass does not reproduce bit for bit, so drafts would not be lossless.
+        if self.cfg.has_post_norms
+            || self
+                .cfg
+                .layer_kinds
+                .iter()
+                .any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. }))
         {
             0
         } else {
@@ -2847,9 +2872,7 @@ impl Executor for HipExec {
             }
             self.qmm(&l.gate, s, &self.xn, &self.gate, b).map_err(map_e)?;
             self.qmm(&l.up, s, &self.xn, &self.up, b).map_err(map_e)?;
-            self.ops
-                .swiglu(s, &self.gate, &self.up, &self.act, (batch * self.cfg.n_ff) as u32)
-                .map_err(map_e)?;
+            self.act_gate(s, (batch * self.cfg.n_ff) as u32).map_err(map_e)?;
 
             if l.down.hadamard {
                 self.hadamard_q8(s, &self.act, l.down.k, b, None).map_err(map_e)?;

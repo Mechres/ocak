@@ -434,6 +434,15 @@ impl VkExec {
         let out_norm = upload_f32(&ctx, &g, &cfg.output_norm_name)?;
         let rope_factors = if g.tensor("rope_freqs.weight").is_some() {
             upload_f32(&ctx, &g, "rope_freqs.weight")?
+        } else if cfg.rope_linear_factor != 1.0 {
+            // Linear RoPE scaling (Gemma 3) as a constant factor vector.
+            let f = vec![cfg.rope_linear_factor; (cfg.n_rot / 2).max(1)];
+            let buf = ctx
+                .create_device_buffer((f.len() * 4) as u64)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            ctx.upload(&buf, 0, bytemuck::cast_slice(&f))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            buf
         } else {
             mk(cfg.head_dim / 2)?
         };
@@ -1360,7 +1369,11 @@ impl Executor for VkExec {
             rec.qmm(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m, batch);
             rec.qmm(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m, batch);
             rec.barrier();
-            rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            if c.act_gelu {
+                rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            } else {
+                rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            }
             rec.barrier();
             let (din, doff) = self.prepare_hadamard(&mut rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
             rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
@@ -1618,7 +1631,13 @@ impl VkExec {
 }
 
 impl VkExec {
+    /// Applies the input-embedding scale (Gemma) and the inverse Hadamard (Prism) after an embedding lookup.
     fn maybe_inv_hadamard_embd(&self, rec: &mut ocak_vk::Recorder<'_>, batch: u32) {
+        if self.cfg.embd_scale != 1.0 {
+            rec.barrier();
+            rec.scale(&self.x, 0, batch * self.cfg.n_embd as u32, self.cfg.embd_scale);
+            rec.barrier();
+        }
         if self.embd_inv_hadamard {
             let ne = self.cfg.n_embd as u32;
             let signs = self.hdmd_signs.get(&ne).map(|b| b.as_ref());
@@ -1911,7 +1930,11 @@ impl VkExec {
             rec.qmv(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m);
             rec.qmv(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m);
             rec.barrier();
-            rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, c.n_ff as u32);
+            if c.act_gelu {
+                rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, c.n_ff as u32);
+            } else {
+                rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, c.n_ff as u32);
+            }
             rec.barrier();
             let (din, doff) = self.prepare_hadamard(&mut rec, &self.act, 0, l.down.k, 1, l.down.hadamard, None);
             rec.qmv(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m);
@@ -2471,7 +2494,11 @@ impl VkExec {
             rec.qmm(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m, batch);
             rec.qmm(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m, batch);
             rec.barrier();
-            rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            if c.act_gelu {
+                rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            } else {
+                rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            }
             rec.barrier();
             let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
             rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);

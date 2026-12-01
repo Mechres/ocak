@@ -271,6 +271,35 @@ void swiglu_f32(
     }
 }
 
+__device__ __forceinline__ float gelu_tanh(float g) {
+    float t = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+    t = fminf(fmaxf(t, -20.0f), 20.0f);
+    return 0.5f * g * (1.0f + tanhf(t));
+}
+
+// Gated GELU (tanh form, Gemma): out = gelu(gate) * up.
+extern "C" __global__ __launch_bounds__(256)
+void geglu_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    u32 n
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n) out[i] = gelu_tanh(gate[i]) * up[i];
+}
+
+// In-place x[i] *= s.
+extern "C" __global__ __launch_bounds__(256)
+void scale_f32(
+    float* __restrict__ x,
+    float s,
+    u32 n
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n) x[i] *= s;
+}
+
 // Fused RMSNorm + Q8 activation quantize (single row, n % 32 == 0).
 extern "C" __global__ __launch_bounds__(256)
 void rms_norm_q8_f32(
@@ -377,6 +406,30 @@ void swiglu_q8_f32(
     if (idx < n) {
         float g = gate[idx];
         v = (g / (1.0f + __expf(-g))) * up[idx];
+        out[idx] = v;
+    }
+    warp_quant_q8_block(v, lane, blk, xq, xsc);
+}
+
+// Fused GeGLU + Q8 activation quantize (same layout as swiglu_q8_f32).
+extern "C" __global__ __launch_bounds__(256)
+void geglu_q8_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n
+) {
+    u32 lid = threadIdx.x;
+    u32 warp = lid >> 5;
+    u32 lane = lid & 31u;
+    u32 blk = blockIdx.x * 8u + warp;
+    if (blk >= ((n + 31u) >> 5)) return;
+    u32 idx = blk * 32u + lane;
+    float v = 0.0f;
+    if (idx < n) {
+        v = gelu_tanh(gate[idx]) * up[idx];
         out[idx] = v;
     }
     warp_quant_q8_block(v, lane, blk, xq, xsc);
@@ -1608,6 +1661,9 @@ pub struct HipDenseOps {
     rms_norm_heads_f32: HipFunction,
     swiglu_f32: HipFunction,
     swiglu_q8_f32: HipFunction,
+    geglu_f32: HipFunction,
+    geglu_q8_f32: HipFunction,
+    scale_f32: HipFunction,
     rope_f32: HipFunction,
     rope_f32_meta: HipFunction,
     rope_imrope_batch_f32: HipFunction,
@@ -1644,6 +1700,9 @@ impl HipDenseOps {
             rms_norm_heads_f32: module.function("rms_norm_heads_f32")?,
             swiglu_f32: module.function("swiglu_f32")?,
             swiglu_q8_f32: module.function("swiglu_q8_f32")?,
+            geglu_f32: module.function("geglu_f32")?,
+            geglu_q8_f32: module.function("geglu_q8_f32")?,
+            scale_f32: module.function("scale_f32")?,
             rope_f32: module.function("rope_f32")?,
             rope_f32_meta: module.function("rope_f32_meta")?,
             rope_imrope_batch_f32: module.function("rope_imrope_batch_f32")?,
@@ -1863,6 +1922,33 @@ impl HipDenseOps {
             &mut n as *mut _ as *mut c_void,
         ];
         unsafe { self.swiglu_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    pub fn geglu(&self, stream: &HipStream, gate: &HipBuffer, up: &HipBuffer, out: &HipBuffer, n: u32) -> Result<(), HipError> {
+        let mut gp = gate.as_device_ptr();
+        let mut up_p = up.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut n = n;
+        let mut params: [*mut c_void; 4] = [
+            &mut gp as *mut _ as *mut c_void,
+            &mut up_p as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+        ];
+        unsafe { self.geglu_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// In-place `x[0..n] *= s`.
+    pub fn scale(&self, stream: &HipStream, x: &HipBuffer, s: f32, n: u32) -> Result<(), HipError> {
+        let mut xp = x.as_device_ptr();
+        let mut sv = s;
+        let mut n = n;
+        let mut params: [*mut c_void; 3] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut sv as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+        ];
+        unsafe { self.scale_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn rope(
@@ -2379,6 +2465,40 @@ impl HipDenseOps {
         }
         unsafe {
             self.swiglu_q8_f32
+                .launch(stream, (n_blocks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    pub fn geglu_q8(
+        &self,
+        stream: &HipStream,
+        gate: &HipBuffer,
+        up: &HipBuffer,
+        out: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+    ) -> Result<(), HipError> {
+        let mut gp = gate.as_device_ptr();
+        let mut up_p = up.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut n = n;
+        let mut params: [*mut c_void; 6] = [
+            &mut gp as *mut _ as *mut c_void,
+            &mut up_p as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+        ];
+        let n_blocks = n.div_ceil(32);
+        if n_blocks == 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.geglu_q8_f32
                 .launch(stream, (n_blocks.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params)
         }
     }

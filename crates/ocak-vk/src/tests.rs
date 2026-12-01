@@ -42,7 +42,7 @@ fn rand_weights(ty: WType, k: usize, m: usize, rng: &mut Lcg) -> Vec<u8> {
                 c.copy_from_slice(&half::bf16::from_f32(rng.f()).to_le_bytes());
             }
         }
-        WType::Q4_0 | WType::Q8_0 => {
+        WType::Q4_0 | WType::Q5_0 | WType::Q8_0 => {
             for blk in v.chunks_exact_mut(bb) {
                 blk[0..2].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
             }
@@ -110,6 +110,7 @@ fn vk_qmv_all_types_match_cpu() {
         WType::BF16,
         WType::Q8_0,
         WType::Q4_0,
+        WType::Q5_0,
         WType::Q2K,
         WType::Q3K,
         WType::Q4K,
@@ -1214,6 +1215,7 @@ fn vk_qmv_multi_matches_classic() {
         WType::Q3K,
         WType::Q8_0,
         WType::Q4_0,
+        WType::Q5_0,
         WType::F16,
         WType::F32,
         WType::BF16,
@@ -1364,6 +1366,7 @@ fn vk_qmm_tiled_matches_qmv() {
             WType::Q3K,
             WType::Q8_0,
             WType::Q4_0,
+            WType::Q5_0,
             WType::F16,
             WType::F32,
             WType::IQ3S,
@@ -1589,6 +1592,7 @@ fn vk_qmm_matches_qmv() {
         WType::Q6K,
         WType::Q5K,
         WType::Q4_0,
+        WType::Q5_0,
         WType::Q8_0,
         WType::F16,
         WType::F32,

@@ -184,7 +184,10 @@ impl CpuExec {
         let layer_stride = n_pages * 2 * ops::PAGE * cfg.kv_dim();
         Ok(Self {
             out_norm: f32t(&g, &cfg.output_norm_name)?,
-            rope_factors: g.tensor("rope_freqs.weight").map(|ti| g.tensor_to_f32(ti)),
+            rope_factors: g
+                .tensor("rope_freqs.weight")
+                .map(|ti| g.tensor_to_f32(ti))
+                .or_else(|| (cfg.rope_linear_factor != 1.0).then(|| vec![cfg.rope_linear_factor; (cfg.n_rot / 2).max(1)])),
             kv: vec![0f32; layer_stride * cfg.n_kv_layers],
             layer_stride,
             logits: vec![0.0; cfg.n_vocab],
@@ -299,6 +302,9 @@ impl Executor for CpuExec {
                 return Err(EngineError::Backend(format!("token {token} out of range")));
             }
             dequantize_row(self.embd.ty, &data[r * rb..(r + 1) * rb], &mut x, c.n_embd);
+            if c.embd_scale != 1.0 {
+                x.iter_mut().for_each(|v| *v *= c.embd_scale);
+            }
         }
         let mut xn = vec![0f32; c.n_embd];
         let mut o = vec![0f32; c.n_embd];
@@ -472,7 +478,11 @@ impl Executor for CpuExec {
             ops::rms_norm(&x, &self.layers[li].ffn_norm, &mut xn, c.eps);
             self.mv(&self.layers[li].gate, &xn, &mut gate_ff);
             self.mv(&self.layers[li].up, &xn, &mut up_ff);
-            ops::swiglu(&gate_ff, &up_ff, &mut act_ff);
+            if c.act_gelu {
+                ops::geglu(&gate_ff, &up_ff, &mut act_ff);
+            } else {
+                ops::swiglu(&gate_ff, &up_ff, &mut act_ff);
+            }
             self.mv(&self.layers[li].down, &act_ff, &mut o);
             if let Some(pfn) = &self.layers[li].post_ffw_norm {
                 let tmp = o.clone();

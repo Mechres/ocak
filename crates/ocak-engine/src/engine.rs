@@ -2938,6 +2938,77 @@ mod tests {
         assert_eq!(without.timings.mtp_drafted, 0);
     }
 
+    /// Qwen3 (dense) and Gemma 3 answer a trivial question on the Vulkan, HIP and CPU executors, and Gemma
+    /// keeps working past its sliding window (counting prompt longer than the 1024-token window of the 4B).
+    /// Skips the models that are not present.
+    #[test]
+    fn qwen3_and_gemma3_basic_generation() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let cases = [
+            (
+                "Qwen3-1.7B-Q4_K_M.gguf",
+                "<|im_start|>user\nWhat is the capital of France? Answer in one word.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            ),
+            (
+                "gemma-3-4b-it-Q4_K_M.gguf",
+                "<start_of_turn>user\nWhat is the capital of France? Answer in one word.<end_of_turn>\n<start_of_turn>model\n",
+            ),
+            (
+                "gemma-3-1b-it-Q4_K_M.gguf",
+                "<start_of_turn>user\nWhat is the capital of France? Answer in one word.<end_of_turn>\n<start_of_turn>model\n",
+            ),
+        ];
+        for (file, prompt) in cases {
+            let path = format!("{home}/models/{file}");
+            if !std::path::Path::new(&path).exists() {
+                eprintln!("skipping {file}: not found");
+                continue;
+            }
+            for backend in [BackendKind::Vulkan, BackendKind::Hip, BackendKind::CpuAvx2] {
+                let Ok(mut eng) = NativeEngine::load(
+                    &path,
+                    EngineOptions {
+                        backend,
+                        max_ctx: 4096,
+                        kv_pages: 320,
+                    },
+                ) else {
+                    continue;
+                };
+                let mk = |p: String, n: usize| GenRequest {
+                    prompt: p,
+                    parse_special: true,
+                    max_tokens: n,
+                    sampler: SamplerParams {
+                        temperature: 0.0,
+                        ..Default::default()
+                    },
+                    stop: Vec::new(),
+                    json_mode: false,
+                    json_schema: None,
+                    logprobs: None,
+                    thinking: None,
+                    images: Vec::new(),
+                };
+                let r = eng.generate(&mk(prompt.to_string(), 8), |_, _| true).unwrap();
+                assert!(r.text.contains("Paris"), "{file} on {backend:?}: {:?}", r.text);
+                if file.contains("gemma-3-4b") && backend != BackendKind::CpuAvx2 {
+                    let long = format!("Counting: {},", (1..=450).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+                    eng.clear_kv();
+                    let r = eng.generate(&mk(long, 12), |_, _| true).unwrap();
+                    assert!(
+                        r.text.trim_start().starts_with("451, 452"),
+                        "{file} on {backend:?} long: {:?}",
+                        r.text
+                    );
+                }
+            }
+        }
+    }
+
     /// Greedy output with prompt lookup on and off must be identical on a hybrid model with a long
     /// repetitive prompt (rollback of recurrent state after rejected drafts).
     #[test]

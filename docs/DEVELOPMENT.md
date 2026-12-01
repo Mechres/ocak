@@ -131,5 +131,10 @@ Decided against, or not possible here, with the reason:
   benchmarks' tuning. Not done.
 - **Vision (Qwen3-VL)**: image requests skip MTP drafting (prompt-lookup speculation and slot batching work), and the GPU vision encoder is built for
   64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See docs/VISION-PLAN.md.
+- **Gemma 3**: 1B and 4B are verified against llama.cpp (greedy text, logits, sliding window past 1024 tokens,
+  tokenizer, chat template). 27B is rejected at load (its query scale is `1/sqrt(n_embd/n_head)`, not
+  `1/sqrt(head_dim)`); the vision tower of the 4B+ models is not wired. On HIP prompt-lookup drafts are off for
+  models with post-norms (Gemma, LFM3): the decode path fuses post-norm + residual + norm + Q8 quantize and the
+  batched verify pass does not reproduce it bit for bit, so drafts would not be lossless. Vulkan has no such gap.
 - **Intel and NVIDIA GPUs**: never run (no hardware here). The Vulkan path pins subgroup sizes, which is
   the part most likely to need work there; HIP is AMD-only.

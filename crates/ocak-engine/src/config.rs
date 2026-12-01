@@ -138,6 +138,13 @@ pub struct ModelConfig {
     pub n_deepstack: usize,
     /// Qwen3-VL interleaved M-RoPE section sizes (`rope.dimension_sections`); `None` for plain RoPE models.
     pub rope_sections: Option<[usize; 4]>,
+    /// Gated GELU (tanh) instead of SwiGLU in the FFN (Gemma).
+    pub act_gelu: bool,
+    /// Input embeddings are multiplied by this (Gemma: sqrt(n_embd)); 1.0 elsewhere. Not applied to the tied head.
+    pub embd_scale: f32,
+    /// Linear RoPE scaling divisor of the global-attention layers (Gemma 3 4B and up: 8); 1.0 when absent.
+    /// Applied through a synthesized `rope_freqs` factor vector.
+    pub rope_linear_factor: f32,
 }
 
 impl ModelConfig {
@@ -156,10 +163,10 @@ impl ModelConfig {
             .to_string();
         if !matches!(
             arch.as_str(),
-            "llama" | "qwen2" | "qwen3" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+            "llama" | "qwen2" | "qwen3" | "gemma3" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
         ) {
             return Err(EngineError::Unsupported(format!(
-                "architecture '{arch}' (native engine supports llama, qwen2, qwen3, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
+                "architecture '{arch}' (native engine supports llama, qwen2, qwen3, gemma3, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
             )));
         }
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
@@ -193,7 +200,15 @@ impl ModelConfig {
         let swa_win = g.arch_u64("attention.sliding_window").unwrap_or(0) as usize;
         let swa_pat = g.ints(&format!("{arch}.attention.sliding_window_pattern"));
         let has_rope_factors = g.tensor("rope_freqs.weight").is_some();
-        let has_post_norms = arch == "lfm3" && g.tensor("blk.0.post_attention_norm.weight").is_some();
+        let has_post_norms = (arch == "lfm3" || arch == "gemma3") && g.tensor("blk.0.post_attention_norm.weight").is_some();
+        let rope_linear_factor = if arch == "gemma3" && g.arch_str("rope.scaling.type") == Some("linear") {
+            g.arch_f64("rope.scaling.factor")
+                .map(|f| f as f32)
+                .filter(|f| *f > 0.0)
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
         if arch == "lfm2" || arch == "lfm3" {
             let l_cache = g.arch_u64("shortconv.l_cache").unwrap_or(3) as usize;
             for i in 0..n_layer {
@@ -248,6 +263,28 @@ impl ModelConfig {
                     });
                 }
             }
+        } else if arch == "gemma3" {
+            // 5 local (sliding-window, base 10k) layers then 1 global layer (base 1M, linear scaling).
+            let period = g.arch_u64("attention.sliding_window_pattern").unwrap_or(6) as usize;
+            let base_swa = g.arch_f64("rope.freq_base_swa").unwrap_or(10000.0) as f32;
+            if swa_win == 0 || period == 0 {
+                return Err(EngineError::Unsupported("gemma3 without a sliding window".into()));
+            }
+            n_head_kv_max = kv_scalar;
+            for i in 0..n_layer {
+                let is_swa = i % period < period - 1;
+                layer_kinds.push(LayerKind::FullAttn {
+                    n_head_kv: kv_scalar,
+                    gated_q: false,
+                    qk_norm: true,
+                    kv_layer_idx: i,
+                    sliding_window: if is_swa { swa_win } else { 0 },
+                    rope_base: if is_swa { base_swa } else { rope_base_main },
+                    use_rope_factors: !is_swa && rope_linear_factor != 1.0,
+                    head_gate: false,
+                });
+            }
+            n_kv_layers = n_layer;
         } else {
             if arch == "inkling2_loop" || arch == "xing4_0" {
                 is_hybrid = true;
@@ -304,6 +341,9 @@ impl ModelConfig {
             is_hybrid,
             has_post_norms,
             hadamard,
+            act_gelu: arch == "gemma3",
+            embd_scale: if arch == "gemma3" { (n_embd as f32).sqrt() } else { 1.0 },
+            rope_linear_factor,
             n_deepstack: g.arch_u64("n_deepstack_layers").unwrap_or(0) as usize,
             rope_sections: g
                 .ints(&format!("{arch}.rope.dimension_sections"))
@@ -312,9 +352,16 @@ impl ModelConfig {
             arch,
         };
 
-        if cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop" && g.arch_f64("rope.scaling.factor").is_some_and(|f| (f - 1.0).abs() > 1e-6)
+        if cfg.arch != "xing4_0"
+            && cfg.arch != "inkling2_loop"
+            && cfg.rope_linear_factor == 1.0
+            && g.arch_f64("rope.scaling.factor").is_some_and(|f| (f - 1.0).abs() > 1e-6)
         {
             return Err(EngineError::Unsupported("rope scaling".into()));
+        }
+        // Gemma 3 27B (62 layers) scales the query by 1/sqrt(n_embd / n_head) instead of 1/sqrt(head_dim).
+        if cfg.arch == "gemma3" && cfg.n_layer == 62 {
+            return Err(EngineError::Unsupported("gemma3 27B (query_pre_attn_scalar != head_dim)".into()));
         }
 
         // Check all trunk 2D weight tensor types are supported by our kernels

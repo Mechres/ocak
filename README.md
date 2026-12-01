@@ -32,6 +32,7 @@ models larger than the card's VRAM.
 
 | Architecture | Example models | Notes |
 | :--- | :--- | :--- |
+| `gemma3` | Gemma 3 1B / 4B (12B untested, 27B rejected) | sliding-window + global layers, GeGLU, post-norms; text only |
 | `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm |
 | `lfm2`, `lfm3` | LFM2.5-2.6B, LFM3-1.7B | short convolutions + attention |
 | `qwen35` | Qwen3.5-4B, Qwen3.8-27B, Ornith, RVN, Ternary-Bonsai | Gated DeltaNet hybrid, NextN MTP |

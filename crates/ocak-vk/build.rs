@@ -14,6 +14,8 @@ fn main() {
         "add_scaled",
         "copy",
         "swiglu",
+        "geglu",
+        "scale",
         "situ",
         "rope",
         "kv_write",
@@ -26,6 +28,7 @@ fn main() {
         "qmv_bf16",
         "qmv_q8_0",
         "qmv_q4_0",
+        "qmv_q5_0",
         "qmv_q4_k",
         "qmv_q5_k",
         "qmv_q6_k",
@@ -215,6 +218,7 @@ fn main() {
         ("bf16", "BF16"),
         ("nvfp4", "NVFP4"),
         ("ptq1_0", "PTQ1_0"),
+        ("q5_0", "Q5_0"),
     ];
     let src = "shaders/qmm_tiled.comp";
     println!("cargo:rerun-if-changed={src}");

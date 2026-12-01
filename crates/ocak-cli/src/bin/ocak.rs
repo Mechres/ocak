@@ -191,7 +191,7 @@ async fn main() -> Result<()> {
             for e in entries {
                 let eng = if matches!(
                     e.arch.as_str(),
-                    "llama" | "qwen2" | "qwen3" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+                    "llama" | "qwen2" | "qwen3" | "gemma3" | "qwen3vl" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
                 ) {
                     "native-vk"
                 } else {
@@ -309,7 +309,7 @@ async fn main() -> Result<()> {
                     kv_pages: 64,
                 },
             )?;
-            let tokens = eng_vk.tokenizer.encode(&prompt, true, false);
+            let tokens = eng_vk.tokenizer.encode(&prompt, true, true);
             println!("Prompt: {:?} -> {} tokens: {:?}", prompt, tokens.len(), tokens);
 
             let l_vk = eng_vk.eval_logits(&tokens)?;
@@ -548,7 +548,7 @@ async fn main() -> Result<()> {
                     !e.is_mmproj
                         && matches!(
                             e.arch.as_str(),
-                            "llama" | "qwen2" | "qwen3" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
+                            "llama" | "qwen2" | "qwen3" | "gemma3" | "lfm2" | "lfm3" | "qwen35" | "xing4_0" | "inkling2_loop"
                         )
                         && filter.as_deref().is_none_or(|f| e.id.to_lowercase().contains(&f.to_lowercase()))
                 })

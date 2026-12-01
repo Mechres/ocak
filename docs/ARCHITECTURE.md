@@ -36,7 +36,7 @@ flowchart TD
 
 | Executor | Models | Backend |
 | :--- | :--- | :--- |
-| `VkExec` | `llama`, `qwen2`, `qwen3`, `lfm2`, `lfm3`, `qwen35` | Vulkan |
+| `VkExec` | `llama`, `qwen2`, `qwen3`, `gemma3`, `lfm2`, `lfm3`, `qwen35` | Vulkan |
 | `XingExec` | `xing4_0` | Vulkan (+ CPU for offloaded experts) |
 | `InklingExec` | `inkling2_loop` | Vulkan (+ host memory for experts that do not fit VRAM) |
 | `HipExec`, `XingHipExec`, `InklingHipExec` | as above | HIP |

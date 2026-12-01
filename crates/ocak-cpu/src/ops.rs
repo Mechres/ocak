@@ -76,6 +76,15 @@ pub fn gdn_v_tiled_to_grouped(src: &[f32], dst: &mut [f32], n_k_heads: usize, n_
     }
 }
 
+/// Gated GELU (tanh form, Gemma): `out = gelu(gate) * up`.
+pub fn geglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    for i in 0..gate.len() {
+        let g = gate[i];
+        let t = 0.797_884_6 * (g + 0.044715 * g * g * g);
+        out[i] = 0.5 * g * (1.0 + t.tanh()) * up[i];
+    }
+}
+
 pub fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
     for i in 0..gate.len() {
         let g = gate[i];

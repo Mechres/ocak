@@ -43,6 +43,15 @@ void main() {
         float d = f16_at(b);
         uint q = (sub < 16u) ? (uint(w[b + 2u + sub]) & 0xFu) : (uint(w[b + 2u + (sub - 16u)]) >> 4);
         val = float(int(q) - 8) * d;
+    } else if (pc.ty == 6u) { // Q5_0
+        uint blk = i / 32u;
+        uint sub = i % 32u;
+        uint b = rbase + blk * 22u;
+        float d = f16_at(b);
+        uint qh = uint(w[b + 2u]) | (uint(w[b + 3u]) << 8) | (uint(w[b + 4u]) << 16) | (uint(w[b + 5u]) << 24);
+        uint qb = uint(w[b + 6u + (sub & 15u)]);
+        uint q = ((sub < 16u) ? (qb & 0xFu) : (qb >> 4)) | (((qh >> sub) & 1u) << 4);
+        val = float(int(q) - 16) * d;
     } else if (pc.ty == 8u) { // Q8_0
         uint blk = i / 32u;
         uint sub = i % 32u;

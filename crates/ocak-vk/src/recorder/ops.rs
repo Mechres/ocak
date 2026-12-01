@@ -271,6 +271,32 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Gated GELU (tanh form): `out = gelu(gate) * up`.
+    pub fn geglu(&mut self, gate: &Buffer, g_off: u64, up: &Buffer, u_off: u64, out: &Buffer, o_off: u64, n: u32) {
+        let pc = [off_u32(g_off), off_u32(u_off), off_u32(o_off), n];
+        self.dispatch_raw(
+            &self.ctx.pipelines.geglu,
+            &[gate.buf, up.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// In-place `x[off..off + n] *= s`.
+    pub fn scale(&mut self, x: &Buffer, off: u64, n: u32, s: f32) {
+        let pc = [off_u32(off), n, s.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.scale,
+            &[x.buf],
+            bytemuck::cast_slice(&pc),
+            n.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
     pub fn situ(&mut self, gu: &Buffer, gu_off: u64, out: &Buffer, o_off: u64, n_ff: u32, scale: f32, beta: f32, lin_beta: f32) {
         let pc = [
             off_u32(gu_off),

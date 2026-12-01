@@ -421,6 +421,10 @@ impl GgufFile {
         let a = self.architecture()?;
         self.get_u64(&format!("{a}.{suffix}"))
     }
+    pub fn arch_str(&self, suffix: &str) -> Option<&str> {
+        let a = self.architecture()?;
+        self.get_str(&format!("{a}.{suffix}"))
+    }
     pub fn arch_f64(&self, suffix: &str) -> Option<f64> {
         let a = self.architecture()?;
         self.get_f64(&format!("{a}.{suffix}"))

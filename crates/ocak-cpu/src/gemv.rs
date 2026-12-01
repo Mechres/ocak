@@ -59,6 +59,23 @@ fn dot_q4_0(w: &[u8], x: &[f32]) -> f32 {
 }
 
 #[inline(always)]
+fn dot_q5_0(w: &[u8], x: &[f32]) -> f32 {
+    let mut acc = 0f32;
+    for (b, xb) in w.chunks_exact(22).zip(x.chunks_exact(32)) {
+        let d = h(b, 0);
+        let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+        let mut s = [0f32; 16];
+        for j in 0..16 {
+            let lo = ((b[6 + j] & 0xF) as i32 | (((qh >> j) & 1) << 4) as i32) - 16;
+            let hi = ((b[6 + j] >> 4) as i32 | (((qh >> (j + 16)) & 1) << 4) as i32) - 16;
+            s[j] = lo as f32 * xb[j] + hi as f32 * xb[j + 16];
+        }
+        acc += d * s.iter().sum::<f32>();
+    }
+    acc
+}
+
+#[inline(always)]
 fn dot_q8_0(w: &[u8], x: &[f32]) -> f32 {
     let mut acc = 0f32;
     for (b, xb) in w.chunks_exact(34).zip(x.chunks_exact(32)) {
@@ -286,6 +303,7 @@ macro_rules! dispatch_row {
             GgmlType::F16 => dot_f16($w, $x),
             GgmlType::BF16 => dot_bf16($w, $x),
             GgmlType::Q4_0 => dot_q4_0($w, $x),
+            GgmlType::Q5_0 => dot_q5_0($w, $x),
             GgmlType::Q8_0 => dot_q8_0($w, $x),
             GgmlType::Q2K => dot_q2k($w, $x),
             GgmlType::Q3K => dot_q3k($w, $x),
@@ -325,6 +343,7 @@ pub fn supported(ty: GgmlType) -> bool {
             | GgmlType::F16
             | GgmlType::BF16
             | GgmlType::Q4_0
+            | GgmlType::Q5_0
             | GgmlType::Q8_0
             | GgmlType::Q2K
             | GgmlType::Q3K
@@ -401,7 +420,7 @@ mod tests {
 
     fn scale_offsets(ty: GgmlType) -> &'static [usize] {
         match ty {
-            GgmlType::Q4_0 | GgmlType::Q8_0 => &[0],
+            GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => &[0],
             GgmlType::Q4K | GgmlType::Q5K => &[0, 2],
             GgmlType::Q2K => &[80, 82],
             GgmlType::Q3K => &[108],
@@ -467,6 +486,7 @@ mod tests {
             GgmlType::F16,
             GgmlType::BF16,
             GgmlType::Q4_0,
+            GgmlType::Q5_0,
             GgmlType::Q8_0,
             GgmlType::Q2K,
             GgmlType::Q3K,

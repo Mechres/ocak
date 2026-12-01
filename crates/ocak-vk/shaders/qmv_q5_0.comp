@@ -1,0 +1,36 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_8bit_storage : require
+// Q5_0 blocks: f16 scale, 32 high bits (u32), 16 bytes of low nibbles (22 bytes / 32 weights).
+layout(local_size_x = 32, local_size_y = 4) in;
+layout(set = 0, binding = 0) readonly buffer W { uint8_t w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint w_off; uint x_off; uint y_off; uint k; uint m; uint row_bytes; } pc;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint row = gl_WorkGroupID.x * 4u + ly;
+    float acc = 0.0;
+    if (row < pc.m) {
+        uint rbase = pc.w_off + row * pc.row_bytes;
+        uint nblk = pc.k / 32u;
+        for (uint blk = tid; blk < nblk; blk += 32u) {
+            uint b = rbase + blk * 22u;
+            float d = unpackHalf2x16(uint(w[b]) | (uint(w[b+1]) << 8)).x;
+            uint qh = uint(w[b+2]) | (uint(w[b+3]) << 8) | (uint(w[b+4]) << 16) | (uint(w[b+5]) << 24);
+            uint xb = pc.x_off + blk * 32u;
+            float s = 0.0;
+            for (uint j = 0; j < 16u; j++) {
+                uint qb = uint(w[b + 6u + j]);
+                uint lo = (qb & 0xFu) | (((qh >> j) & 1u) << 4);
+                uint hi = (qb >> 4) | (((qh >> (j + 16u)) & 1u) << 4);
+                s += float(int(lo) - 16) * x[xb + j];
+                s += float(int(hi) - 16) * x[xb + j + 16u];
+            }
+            acc += d * s;
+        }
+    }
+    float s_out = subgroupClusteredAdd(acc, 32u);
+    if (tid == 0u && row < pc.m) y[pc.y_off + row] = s_out;
+}
