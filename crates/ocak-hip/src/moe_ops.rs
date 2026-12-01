@@ -1958,7 +1958,21 @@ void inkling_attn_batch_f16(
             u32 sp = (is_swa != 0u) ? (t % cap) : t;
             u32 kb = kv_slot_off + sp * half_kv_dim + kvh * half_hd;
             float dot = 0.0f;
-            for (u32 e2 = 0u; e2 < half_hd; e2++) {
+            u32 e2 = 0u;
+            if ((kb & 3u) == 0u) {
+                // 16-byte loads (4 packed pairs at a time); the FMA order is unchanged.
+                for (; e2 + 4u <= half_hd; e2 += 4u) {
+                    u32x4 pk4 = *(const u32x4*)(kcache + kb + e2);
+                    u32 pkv[4] = {pk4.x, pk4.y, pk4.z, pk4.w};
+                    #pragma unroll
+                    for (u32 c = 0u; c < 4u; c++) {
+                        u32 pk = pkv[c];
+                        dot = __fmaf_rn(sq[2u * (e2 + c)], f16_to_f32((u16)(pk & 0xFFFFu)),
+                              __fmaf_rn(sq[2u * (e2 + c) + 1u], f16_to_f32((u16)(pk >> 16)), dot));
+                    }
+                }
+            }
+            for (; e2 < half_hd; e2++) {
                 u32 pk = kcache[kb + e2];
                 dot = __fmaf_rn(sq[2u * e2], f16_to_f32((u16)(pk & 0xFFFFu)),
                       __fmaf_rn(sq[2u * e2 + 1u], f16_to_f32((u16)(pk >> 16)), dot));
@@ -1984,7 +1998,23 @@ void inkling_attn_batch_f16(
         l_run = l_run * alpha + ssum[0];
         m_run = m_new;
         acc *= alpha;
-        for (u32 j = 0u; j < tile_len; j++) {
+        u32 j = 0u;
+        // Four V loads are issued before their FMAs (same accumulation order) so they overlap.
+        for (; j + 4u <= tile_len; j += 4u) {
+            u32 pv[4];
+            #pragma unroll
+            for (u32 c = 0u; c < 4u; c++) {
+                u32 t = t_start + base + j + c;
+                u32 sp = (is_swa != 0u) ? (t % cap) : t;
+                pv[c] = vcache[kv_slot_off + sp * half_kv_dim + kvh * half_hd + d2];
+            }
+            #pragma unroll
+            for (u32 c = 0u; c < 4u; c++) {
+                float vv = (lane == 0u) ? f16_to_f32((u16)(pv[c] & 0xFFFFu)) : f16_to_f32((u16)(pv[c] >> 16));
+                acc = __fmaf_rn(tile_p[j + c], vv, acc);
+            }
+        }
+        for (; j < tile_len; j++) {
             u32 t = t_start + base + j;
             u32 sp = (is_swa != 0u) ? (t % cap) : t;
             u32 pv = vcache[kv_slot_off + sp * half_kv_dim + kvh * half_hd + d2];

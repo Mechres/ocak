@@ -686,39 +686,31 @@ impl InklingHipExec {
                 self.qmm_mat(&gl.ctrl_down[j], &cat_j, &gate_j, b, true)?;
                 self.qmm_mat(&gl.ctrl_gain[j], &gate_j, &gf_g, b, true)?;
                 self.qmm_mat(&gl.ctrl_forget[j], &gate_j, &gf_f, b, false)?;
-                for t in 0..bs {
-                    let t_off = (t * self.n_embd) as u32;
-                    let g_off = (j * 2 * bs * self.n_embd + t * self.n_embd) as u32;
-                    // Gain at g_off, forget at g_off + bs * ne -> for bs == 1 that's ne apart;
-                    // handle general bs by passing contiguous [gain(ne), forget(ne)] per token when bs > 1:
-                    if bs == 1 {
-                        self.moe.inkling_ctrl(
-                            s,
-                            &self.inputs_buf,
-                            (j * self.n_embd) as u32,
-                            &self.msgs_buf,
-                            (j * self.n_embd) as u32,
-                            &self.ctrl_gf,
-                            g_off,
-                            ne,
-                        )?;
-                    } else {
-                        // Reuse o_proj[0..2*ne] or ctrl_cat[0..2*ne] as scratch for [gain, forget]
-                        self.ctrl_cat
-                            .copy_from_at_async(0, &gf_g, t * self.n_embd * 4, self.n_embd * 4, s)?;
-                        self.ctrl_cat
-                            .copy_from_at_async(self.n_embd * 4, &gf_f, t * self.n_embd * 4, self.n_embd * 4, s)?;
-                        self.moe.inkling_ctrl(
-                            s,
-                            &self.inputs_buf,
-                            (j * bs * self.n_embd) as u32 + t_off,
-                            &self.msgs_buf,
-                            (j * bs * self.n_embd) as u32 + t_off,
-                            &self.ctrl_cat,
-                            0,
-                            ne,
-                        )?;
-                    }
+                if bs == 1 {
+                    let g_off = (j * 2 * bs * self.n_embd) as u32;
+                    self.moe.inkling_ctrl(
+                        s,
+                        &self.inputs_buf,
+                        (j * self.n_embd) as u32,
+                        &self.msgs_buf,
+                        (j * self.n_embd) as u32,
+                        &self.ctrl_gf,
+                        g_off,
+                        ne,
+                    )?;
+                } else {
+                    // All tokens in one launch: gain / forget rows are read in place (no per-token copies).
+                    self.moe.inkling_ctrl_batch(
+                        s,
+                        &self.inputs_buf,
+                        (j * bs * self.n_embd) as u32,
+                        &self.msgs_buf,
+                        (j * bs * self.n_embd) as u32,
+                        &gf_g,
+                        &gf_f,
+                        ne,
+                        b,
+                    )?;
                 }
             }
         }
