@@ -2334,7 +2334,7 @@ impl HipDenseOps {
             &mut md as *mut _ as *mut c_void,
         ];
         let total = n_heads * (n_rot / 2);
-        if n_rot > 256 || !n_rot.is_multiple_of(2) || n_rot > head_dim {
+        if n_rot > self.max_head_dim() || !n_rot.is_multiple_of(2) || n_rot > head_dim {
             return Err(HipError::InvalidArg(format!(
                 "rope_meta invalid n_rot={n_rot} for head_dim={head_dim}"
             )));

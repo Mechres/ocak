@@ -56,7 +56,7 @@ impl ThinkingGovernor {
 }
 
 /// Pushdown byte automaton validating JSON syntax (RFC 8259).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct JsonGrammar {
     stack: Vec<Frame>,
     state: State,
@@ -66,6 +66,19 @@ pub struct JsonGrammar {
     mask_cache: std::cell::RefCell<Vec<MaskCache>>,
     /// The document must be an object (OpenAI `json_object` mode); otherwise any JSON value.
     top_object: bool,
+}
+
+impl Clone for JsonGrammar {
+    /// Clones the parser state only: the mask cache (~1 MB at a 248k vocabulary) is a pure accelerator
+    /// and rebuilds on demand, so copying it for every request would be wasted work.
+    fn clone(&self) -> Self {
+        Self {
+            stack: self.stack.clone(),
+            state: self.state,
+            mask_cache: std::cell::RefCell::new(Vec::new()),
+            top_object: self.top_object,
+        }
+    }
 }
 
 /// Masks kept per grammar: JSON output keeps returning to the same few structural states

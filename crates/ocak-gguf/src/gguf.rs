@@ -213,10 +213,11 @@ impl GgufFile {
         let path = path.as_ref().to_path_buf();
         // Model paths can come from API callers: refuse FIFOs / devices (open would block or the
         // mapping would be meaningless) before opening.
-        if !std::fs::metadata(&path)?.is_file() {
+        let file = File::open(&path)?;
+        // Checked on the opened handle (not the path) so the file cannot be swapped in between.
+        if !file.metadata()?.is_file() {
             return Err(GgufError::Bad("not a regular file".into()));
         }
-        let file = File::open(&path)?;
         let mmap = unsafe { Mmap::map(&file)? };
         let mut c = Cur { b: &mmap, p: 0 };
         if c.take(4)? != b"GGUF" {
@@ -352,7 +353,11 @@ impl GgufFile {
     pub fn resident_fraction(&self) -> f64 {
         #[cfg(target_os = "linux")]
         {
-            let page = 4096usize;
+            // SAFETY: sysconf has no preconditions.
+            let page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+                p if p > 0 => p as usize,
+                _ => 4096,
+            };
             let pages = self.mmap.len() / page;
             if pages == 0 {
                 return 0.0;

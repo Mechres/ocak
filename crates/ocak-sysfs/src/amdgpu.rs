@@ -58,7 +58,7 @@ pub fn discover_amd_gpu_in(root: &Path) -> Option<GpuDevice> {
         .ok()?
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| n.starts_with("card") && n[4..].chars().all(|c| c.is_ascii_digit()))
+        .filter(|n| n.starts_with("card") && n.len() > 4 && n[4..].chars().all(|c| c.is_ascii_digit()))
         .collect();
     cards.sort();
     for card in cards {
@@ -107,8 +107,8 @@ pub fn parse_meminfo(text: &str) -> HostMemory {
     for line in text.lines() {
         let mut it = line.split_whitespace();
         match (it.next(), it.next().and_then(|v| v.parse::<u64>().ok())) {
-            (Some("MemTotal:"), Some(kb)) => m.total_bytes = kb * 1024,
-            (Some("MemAvailable:"), Some(kb)) => m.available_bytes = kb * 1024,
+            (Some("MemTotal:"), Some(kb)) => m.total_bytes = kb.saturating_mul(1024),
+            (Some("MemAvailable:"), Some(kb)) => m.available_bytes = kb.saturating_mul(1024),
             _ => {}
         }
     }

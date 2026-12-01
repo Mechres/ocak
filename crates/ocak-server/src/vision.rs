@@ -78,11 +78,11 @@ fn decode_b64(e: &base64::engine::GeneralPurpose, data: &str) -> Result<Vec<u8>,
     e.decode(data.trim()).map_err(|_| "image data is not valid base64".to_string())
 }
 
-fn collect(content: &Value, out: &mut Vec<Value>) {
+fn collect<'a>(content: &'a Value, out: &mut Vec<&'a Value>) {
     if let Some(parts) = content.as_array() {
         for p in parts {
             if is_image_part(p) {
-                out.push(p.clone());
+                out.push(p);
             } else if let Some(inner) = p.get("content") {
                 collect(inner, out); // Anthropic tool_result blocks
             }
@@ -96,12 +96,15 @@ pub(crate) fn extract_images(messages: &[Value]) -> Result<Vec<Vec<u8>>, String>
     for m in messages {
         if let Some(c) = m.get("content") {
             collect(c, &mut parts);
+            if parts.len() > MAX_IMAGES {
+                break; // already over the cap: stop before walking the rest of a hostile request
+            }
         }
     }
     if parts.len() > MAX_IMAGES {
         return Err(format!("at most {MAX_IMAGES} images per request"));
     }
-    parts.iter().map(part_bytes).collect()
+    parts.into_iter().map(part_bytes).collect()
 }
 
 /// Decodes PNG / JPEG into interleaved RGB8 after checking the dimensions, so a small file cannot

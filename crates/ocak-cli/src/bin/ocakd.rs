@@ -52,8 +52,9 @@ async fn main() -> anyhow::Result<()> {
         "vk" | "vulkan" => BackendKind::Vulkan,
         other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
     };
-    let allow_remote_host = !matches!(args.host.trim_matches(['[', ']']), "127.0.0.1" | "localhost" | "::1")
-        || std::env::var("OCAK_ALLOW_REMOTE_HOST").ok().as_deref() == Some("1");
+    // Judge the *resolved* address: `localhost` and numeric spellings of loopback all count as local.
+    let allow_remote_host =
+        !resolve_addr(&args.host, args.port)?.ip().is_loopback() || std::env::var("OCAK_ALLOW_REMOTE_HOST").ok().as_deref() == Some("1");
     let models_dir = args.models_dir.unwrap_or_else(|| {
         std::env::var("HOME")
             .map(|h| PathBuf::from(h).join("models"))
@@ -87,6 +88,7 @@ async fn main() -> anyhow::Result<()> {
         "ocakd catalog ready"
     );
 
+    let (compat_stop_tx, compat_stop_rx) = tokio::sync::watch::channel(false);
     if let Some(cp) = args.compat_port {
         let addr = resolve_addr(&args.host, cp)?;
         let router = build_router(state.clone());
@@ -94,7 +96,12 @@ async fn main() -> anyhow::Result<()> {
             match tokio::net::TcpListener::bind(addr).await {
                 Ok(listener) => {
                     tracing::info!(%addr, "ocakd compat listener online");
-                    let _ = axum::serve(listener, router).await;
+                    let mut stop = compat_stop_rx;
+                    let _ = axum::serve(listener, router)
+                        .with_graceful_shutdown(async move {
+                            let _ = stop.wait_for(|v| *v).await;
+                        })
+                        .await;
                 }
                 Err(e) => {
                     tracing::warn!(%addr, error = %e, "ocakd compat listener failed to bind; continuing on primary port");
@@ -119,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
         _ = shutdown_signal() => {
             tracing::info!("ocakd shutting down");
             let _ = stop_tx.send(());
+            let _ = compat_stop_tx.send(true);
             // Long-lived streams (the UI's event stream) never finish on their own.
             match tokio::time::timeout(std::time::Duration::from_secs(5), &mut server).await {
                 Ok(r) => r,

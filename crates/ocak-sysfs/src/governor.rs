@@ -85,7 +85,7 @@ impl VramGovernor {
             return Admission::TooLarge;
         }
         let mut used = self.resident_bytes();
-        if used + candidate_bytes <= usable {
+        if used.saturating_add(candidate_bytes) <= usable {
             return Admission::Fits;
         }
         let mut live: Vec<&ResidentModel> = self
@@ -96,13 +96,13 @@ impl VramGovernor {
         live.sort_by_key(|m| m.last_used);
         let mut evict = Vec::new();
         for m in live {
-            if used + candidate_bytes <= usable {
+            if used.saturating_add(candidate_bytes) <= usable {
                 break;
             }
             used -= m.vram_bytes.min(used);
             evict.push(m.id.clone());
         }
-        if used + candidate_bytes > usable {
+        if used.saturating_add(candidate_bytes) > usable {
             return Admission::TooLarge;
         }
         Admission::EvictFirst(evict)

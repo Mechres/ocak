@@ -36,7 +36,12 @@ pub fn parse_digest(text: &str) -> Option<DigestRecord> {
 
 /// Returns the cached SHA-256 when the `.digest` file matches the model's current stat.
 pub fn cached_sha256(model: &Path) -> Option<String> {
-    let rec = parse_digest(&std::fs::read_to_string(digest_path(model)).ok()?)?;
+    let path = digest_path(model);
+    // A digest record is one short line: refuse anything bigger instead of reading it whole.
+    if std::fs::metadata(&path).ok()?.len() > 4096 {
+        return None;
+    }
+    let rec = parse_digest(&std::fs::read_to_string(path).ok()?)?;
     let md = std::fs::metadata(model).ok()?;
     (rec.size == md.len() && rec.mtime_sec == md.mtime() && rec.mtime_nsec == md.mtime_nsec() && rec.ino == md.ino() && rec.dev == md.dev())
         .then_some(rec.sha256)

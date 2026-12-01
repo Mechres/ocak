@@ -801,6 +801,9 @@ impl HipFunction {
         shared_bytes: u32,
         params: &mut [*mut c_void],
     ) -> Result<(), HipError> {
+        if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
+            return Ok(()); // an empty grid is a no-op (the driver would reject it)
+        }
         let prof = hip_profile_on();
         if prof {
             let _ = stream.synchronize();
@@ -840,9 +843,9 @@ fn hip_profile_on() -> bool {
                 fn atexit(cb: extern "C" fn()) -> i32;
             }
             extern "C" fn report() {
-                let m = hip_profile_map().lock().unwrap();
+                let m = hip_profile_map().lock().unwrap_or_else(|e| e.into_inner());
                 let mut v: Vec<_> = m.iter().collect();
-                v.sort_by(|a, b| b.1 .1.partial_cmp(&a.1 .1).unwrap());
+                v.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
                 let total: f64 = v.iter().map(|x| x.1 .1).sum();
                 eprintln!("[hip-profile] total {:.1} ms", total * 1e3);
                 for (n, (c, t)) in v.iter().take(14) {
@@ -867,7 +870,7 @@ fn hip_profile_map() -> &'static std::sync::Mutex<std::collections::HashMap<Stri
 }
 
 fn hip_profile_add(name: &str, secs: f64) {
-    let mut m = hip_profile_map().lock().unwrap();
+    let mut m = hip_profile_map().lock().unwrap_or_else(|e| e.into_inner());
     let e = m.entry(name.to_string()).or_insert((0, 0.0));
     e.0 += 1;
     e.1 += secs;

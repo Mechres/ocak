@@ -28,7 +28,7 @@ pub(crate) unsafe fn alloc_raw_buffer(
     // Descriptors bind WHOLE_SIZE, so the padding is in range.
     let buf = dev.create_buffer(
         &vk::BufferCreateInfo::default()
-            .size(size + 16)
+            .size(size.saturating_add(16))
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE),
         None,

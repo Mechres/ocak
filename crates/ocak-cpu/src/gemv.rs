@@ -83,6 +83,24 @@ fn dot_q4_0(w: &[u8], x: &[f32]) -> f32 {
 }
 
 #[inline(always)]
+fn dot_q4_1(w: &[u8], x: &[f32]) -> f32 {
+    let mut acc = 0f32;
+    for (b, xb) in w.chunks_exact(20).zip(x.chunks_exact(32)) {
+        let (d, m) = (h(b, 0), h(b, 2));
+        let mut s = 0f32;
+        let mut xs = 0f32;
+        for j in 0..16 {
+            let lo = (b[4 + j] & 0xF) as f32;
+            let hi = (b[4 + j] >> 4) as f32;
+            s += lo * xb[j] + hi * xb[j + 16];
+            xs += xb[j] + xb[j + 16];
+        }
+        acc += d * s + m * xs;
+    }
+    acc
+}
+
+#[inline(always)]
 fn dot_q5_0(w: &[u8], x: &[f32]) -> f32 {
     let mut acc = 0f32;
     for (b, xb) in w.chunks_exact(22).zip(x.chunks_exact(32)) {
@@ -346,6 +364,7 @@ macro_rules! dispatch_row {
             GgmlType::F16 => dot_f16($w, $x),
             GgmlType::BF16 => dot_bf16($w, $x),
             GgmlType::Q4_0 => dot_q4_0($w, $x),
+            GgmlType::Q4_1 => dot_q4_1($w, $x),
             GgmlType::Q5_0 => dot_q5_0($w, $x),
             GgmlType::Q5_1 => dot_q5_1($w, $x),
             GgmlType::Q8_0 => dot_q8_0($w, $x),
@@ -387,6 +406,7 @@ pub fn supported(ty: GgmlType) -> bool {
             | GgmlType::F16
             | GgmlType::BF16
             | GgmlType::Q4_0
+            | GgmlType::Q4_1
             | GgmlType::Q5_0
             | GgmlType::Q5_1
             | GgmlType::Q8_0
@@ -466,7 +486,7 @@ mod tests {
     fn scale_offsets(ty: GgmlType) -> &'static [usize] {
         match ty {
             GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => &[0],
-            GgmlType::Q5_1 => &[0, 2],
+            GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
             GgmlType::Q4K | GgmlType::Q5K => &[0, 2],
             GgmlType::Q2K => &[80, 82],
             GgmlType::Q3K => &[108],
@@ -532,6 +552,7 @@ mod tests {
             GgmlType::F16,
             GgmlType::BF16,
             GgmlType::Q4_0,
+            GgmlType::Q4_1,
             GgmlType::Q5_0,
             GgmlType::Q5_1,
             GgmlType::Q8_0,

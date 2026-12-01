@@ -640,7 +640,7 @@ impl Tokenizer {
             offs.push(0u32);
             for i in 0..self.tokens.len() as u32 {
                 data.extend_from_slice(&self.decode_token_bytes(i));
-                offs.push(data.len() as u32);
+                offs.push(u32::try_from(data.len()).unwrap_or(u32::MAX));
             }
             (data, offs)
         });
