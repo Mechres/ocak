@@ -1376,7 +1376,9 @@ impl InklingHipExec {
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         self.cur.upload_at(0, bytemuck::cast_slice(&emb)).map_err(map_e)?;
 
-        if bs == 1 && argmax {
+        // The kernel profiler synchronizes after every launch, which cannot be captured into a graph.
+        let use_graph = std::env::var_os("OCAK_HIP_PROFILE").is_none();
+        if use_graph && bs == 1 && argmax {
             let meta = [pos0 as u32, tau.to_bits()];
             self.step_meta.upload_at(0, bytemuck::cast_slice(&meta)).map_err(map_e)?;
             if self.graph_argmax.is_none() {
@@ -1399,7 +1401,7 @@ impl InklingHipExec {
                 self.graph_argmax = Some(g);
             }
             self.graph_argmax.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
-        } else if bs == 1 && out.logits && !out.hidden {
+        } else if use_graph && bs == 1 && out.logits && !out.hidden {
             let meta = [pos0 as u32, tau.to_bits()];
             self.step_meta.upload_at(0, bytemuck::cast_slice(&meta)).map_err(map_e)?;
             if self.graph_logits.is_none() {

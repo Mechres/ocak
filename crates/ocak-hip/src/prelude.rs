@@ -54,6 +54,24 @@ __device__ __forceinline__ u32 bytes4(const u32* __restrict__ w32, u32 byte_off)
     return (w32[a] >> sh) | ((w32[a + 1u] << 1u) << (31u - sh));
 }
 
+// Sum across the 32 lanes of a wave, result in every lane (butterfly). On RDNA this stays in the register crossbar
+// (DPP row_xmask within 16-lane rows, `permlanex16` across rows) instead of `ds_bpermute`, which goes through the
+// LDS pipe: 5 of those per reduction dominated per-key attention loops. Every lane gets a bitwise-identical sum.
+__device__ __forceinline__ float wave32_sum_f32(float v) {
+#if defined(__GFX10__) || defined(__GFX11__)
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x161, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x162, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x164, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x168, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, v), 0x76543210u, 0xFEDCBA98u, false, false));
+    return v;
+#else
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+    return v;
+#endif
+}
+
 // Per-byte (b - c) for packed bytes with b in [0, 127], c <= 0x7F: no cross-byte borrows.
 __device__ __forceinline__ u32 sub_bytes(u32 x, u32 c) {
     return ((x | 0x80808080u) - c) ^ 0x80808080u;
@@ -89,13 +107,14 @@ __device__ __forceinline__ bool is_nan_f32(float x) {
     return (__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u;
 }
 
+// Four FP4 (E2M1, stored doubled: 0,1,2,3,4,6,8,12, sign in bit 3) values, one per byte of `nibs` (low nibble of
+// each byte), to four signed bytes. The 8-entry magnitude table lives in two registers and is indexed with one
+// `v_perm_b32` for all four bytes; negation is a per-byte (0 - m) with no cross-byte borrow (m <= 12 < 128).
 __device__ __forceinline__ u32 pack4_fp4_u8(u32 nibs) {
-    static const i8 LUT[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-    u32 b0 = (u32)(u8)LUT[nibs & 15u];
-    u32 b1 = (u32)(u8)LUT[(nibs >> 8) & 15u];
-    u32 b2 = (u32)(u8)LUT[(nibs >> 16) & 15u];
-    u32 b3 = (u32)(u8)LUT[(nibs >> 24) & 15u];
-    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    u32 mag = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, nibs & 0x07070707u);
+    u32 neg = (0x80808080u - mag) ^ 0x80808080u;
+    u32 m = ((nibs >> 3) & 0x01010101u) * 255u;
+    return (mag & ~m) | (neg & m);
 }
 
 // Quantize one 32-element block held across 32 lanes (1 float per lane) into xq/xsc.

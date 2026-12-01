@@ -709,7 +709,7 @@ void NAME( \
     u32 y_off, u32 k, u32 m, u32 row_bytes, u32 x_div, u64 slice_bytes, \
     u32 n_groups, u32 cols, u32 use_list, u32 cap \
 ) { \
-    __shared__ u32 ws[64 * 9]; \
+    __shared__ __align__(16) u32 ws[8 * 68]; /* [k word][row], rows skewed 4 words: 16-byte reads, conflict-free */ \
     __shared__ u32 xs[32 * 9]; \
     __shared__ float wsd[64]; \
     __shared__ float xsd[32]; \
@@ -739,8 +739,8 @@ void NAME( \
     xw = xq[xblk0 * 8u + x_word]; \
     xd = xsc[xblk0].x; \
     for (u32 kb = 0u; kb < kblocks; kb++) { \
-        ws[ld_row * 9u + ld_part * 2u] = q0; \
-        ws[ld_row * 9u + ld_part * 2u + 1u] = q1; \
+        ws[(ld_part * 2u) * 68u + ld_row] = q0; \
+        ws[(ld_part * 2u + 1u) * 68u + ld_row] = q1; \
         if (ld_part == 0u) wsd[ld_row] = pd; \
         xs[x_col * 9u + x_word] = xw; \
         if (x_word == 0u) xsd[x_col] = xd; \
@@ -751,12 +751,18 @@ void NAME( \
         } \
         lds_barrier(); \
         i32 ia[2][4]; \
+        u32 wv[4][8]; \
+        _Pragma("unroll") \
+        for (u32 w_ = 0u; w_ < 8u; w_++) { \
+            u32x4 t_ = *(const u32x4*)&ws[w_ * 68u + tx * 4u]; \
+            wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
+        } \
         _Pragma("unroll") \
         for (u32 j = 0u; j < 2u; j++) { \
             const u32* xp = &xs[(ty * 2u + j) * 9u]; \
             _Pragma("unroll") \
             for (u32 i = 0u; i < 4u; i++) { \
-                const u32* wp = &ws[(tx * 4u + i) * 9u]; \
+                const u32* wp = wv[i]; \
                 i32 s = sdot4_zero(wp[0], xp[0]); \
                 s = sdot4(wp[1], xp[1], s); s = sdot4(wp[2], xp[2], s); s = sdot4(wp[3], xp[3], s); \
                 s = sdot4(wp[4], xp[4], s); s = sdot4(wp[5], xp[5], s); s = sdot4(wp[6], xp[6], s); \
@@ -793,7 +799,7 @@ void NAME( \
     u32 y_off, u32 k, u32 m, u32 row_bytes, u32 x_div, u64 slice_bytes, \
     u32 n_groups, u32 cols, u32 use_list, u32 cap \
 ) { \
-    __shared__ u32 ws[64 * 9]; \
+    __shared__ __align__(16) u32 ws[8 * 68]; /* [k word][row], rows skewed 4 words: 16-byte reads, conflict-free */ \
     __shared__ u32 xs[32 * 9]; \
     __shared__ float wsd[2 * 64]; \
     __shared__ float xsd[32]; \
@@ -818,19 +824,25 @@ void NAME( \
     for (u32 kb = 0u; kb < kblocks; kb++) { \
         u32 q0, q1; float pd; \
         UNPACK(wr, tbl, (kb << 5) + ld_part * 8u, q0, q1, pd); \
-        ws[ld_row * 9u + ld_part * 2u] = q0; \
-        ws[ld_row * 9u + ld_part * 2u + 1u] = q1; \
+        ws[(ld_part * 2u) * 68u + ld_row] = q0; \
+        ws[(ld_part * 2u + 1u) * 68u + ld_row] = q1; \
         if ((ld_part & 1u) == 0u) wsd[(ld_part >> 1) * 64u + ld_row] = pd; \
         xs[x_col * 9u + x_word] = xq[(xblk0 + kb) * 8u + x_word]; \
         if (x_word == 0u) xsd[x_col] = xsc[xblk0 + kb].x; \
         lds_barrier(); \
+        u32 wv[4][8]; \
+        _Pragma("unroll") \
+        for (u32 w_ = 0u; w_ < 8u; w_++) { \
+            u32x4 t_ = *(const u32x4*)&ws[w_ * 68u + tx * 4u]; \
+            wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
+        } \
         _Pragma("unroll") \
         for (u32 j = 0u; j < 2u; j++) { \
             const u32* xp = &xs[(ty * 2u + j) * 9u]; \
             float dx = xsd[ty * 2u + j]; \
             _Pragma("unroll") \
             for (u32 i = 0u; i < 4u; i++) { \
-                const u32* wp = &ws[(tx * 4u + i) * 9u]; \
+                const u32* wp = wv[i]; \
                 i32 s0 = sdot4_zero(wp[0], xp[0]); \
                 s0 = sdot4(wp[1], xp[1], s0); s0 = sdot4(wp[2], xp[2], s0); s0 = sdot4(wp[3], xp[3], s0); \
                 i32 s1 = sdot4_zero(wp[4], xp[4]); \
@@ -863,7 +875,7 @@ void NAME( \
     u32 y_off, u32 k, u32 m, u32 row_bytes, u32 x_div, u64 slice_bytes, \
     u32 n_groups, u32 cols, u32 use_list, u32 cap \
 ) { \
-    __shared__ u32 ws[64 * 9]; \
+    __shared__ __align__(16) u32 ws[8 * 68]; /* [k word][row], rows skewed 4 words: 16-byte reads, conflict-free */ \
     __shared__ u32 xs[32 * 9]; \
     __shared__ float wsd[64]; \
     __shared__ float wsm[64]; \
@@ -890,19 +902,25 @@ void NAME( \
     for (u32 kb = 0u; kb < kblocks; kb++) { \
         u32 q0, q1; float pd, pm; \
         UNPACK(wr, tbl, (kb << 5) + ld_part * 8u, q0, q1, pd, pm); \
-        ws[ld_row * 9u + ld_part * 2u] = q0; \
-        ws[ld_row * 9u + ld_part * 2u + 1u] = q1; \
+        ws[(ld_part * 2u) * 68u + ld_row] = q0; \
+        ws[(ld_part * 2u + 1u) * 68u + ld_row] = q1; \
         if (ld_part == 0u) { wsd[ld_row] = pd; wsm[ld_row] = pm; } \
         xs[x_col * 9u + x_word] = xq[(xblk0 + kb) * 8u + x_word]; \
         if (x_word == 0u) { f32x4 sc = xsc[xblk0 + kb]; xsd[x_col] = sc.x; xsm[x_col] = -(sc.y + sc.z); } \
         lds_barrier(); \
+        u32 wv[4][8]; \
+        _Pragma("unroll") \
+        for (u32 w_ = 0u; w_ < 8u; w_++) { \
+            u32x4 t_ = *(const u32x4*)&ws[w_ * 68u + tx * 4u]; \
+            wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
+        } \
         _Pragma("unroll") \
         for (u32 j = 0u; j < 2u; j++) { \
             const u32* xp = &xs[(ty * 2u + j) * 9u]; \
             float dx = xsd[ty * 2u + j], sx = xsm[ty * 2u + j]; \
             _Pragma("unroll") \
             for (u32 i = 0u; i < 4u; i++) { \
-                const u32* wp = &ws[(tx * 4u + i) * 9u]; \
+                const u32* wp = wv[i]; \
                 i32 s = sdot4_zero(wp[0], xp[0]); \
                 s = sdot4(wp[1], xp[1], s); s = sdot4(wp[2], xp[2], s); s = sdot4(wp[3], xp[3], s); \
                 s = sdot4(wp[4], xp[4], s); s = sdot4(wp[5], xp[5], s); s = sdot4(wp[6], xp[6], s); \
@@ -1287,10 +1305,11 @@ void mla_attn_f16(
     }
 }
 
-// Prefill variant of `mla_attn_f16`: each wave handles TWO consecutive query tokens of one head. They share
-// every K load and run two independent softmax chains the scheduler can interleave (the single-query kernel is
+// Prefill variant of `mla_attn_f16`: each wave handles MLA_QPW consecutive query tokens of one head. They share
+// every K load and run independent softmax chains the scheduler can interleave (the single-query kernel is
 // latency-bound on shuffle-reduce -> exp -> update). Per query the arithmetic and key order are unchanged.
-// Grid: (n_heads / 8, batch.div_ceil(2), 1); no split-K, no step meta.
+// Grid: (n_heads / 8, batch.div_ceil(MLA_QPW), 1); no split-K, no step meta.
+#define MLA_QPW 2
 extern "C" __global__ __launch_bounds__(256)
 void mla_attn_prefill2_f16(
     const float* __restrict__ ql,
@@ -1311,119 +1330,127 @@ void mla_attn_prefill2_f16(
     u32 lane = tid & 31u;
     u32 nh = gridDim.x * 8u;
     u32 h = blockIdx.x * 8u + g;
-    u32 ba = blockIdx.y * 2u;
-    u32 bb = ba + 1u;
-    bool has_b = bb < batch;
+    u32 base = blockIdx.y * MLA_QPW;
     u32 half_lat = latent >> 1;
     u32 half_rot = n_rot >> 1;
     u32 half_hd = half_lat + half_rot;
-    u32 n_ta = pos0 + ba + 1u;            // keys visible to query A
-    u32 n_tb = has_b ? n_ta + 1u : n_ta;  // query B sees one more key
-    u32 qha = ba * nh + h;
-    u32 qhb = (has_b ? bb : ba) * nh + h;
 
-    float qla0[8], qla1[8], qlb0[8], qlb1[8];
-    float acca0[8], acca1[8], accb0[8], accb1[8];
+    // Query i is real when base + i < batch (it then sees pos0 + base + i + 1 keys); padding queries see none.
+    u32 n_t[MLA_QPW];
+    u32 qh[MLA_QPW];
+    u32 n_max = 0u;
     #pragma unroll
-    for (u32 j = 0u; j < 8u; j++) {
-        u32 i = lane + 32u * j;
-        if (i < half_lat) {
-            qla0[j] = ql[qha * latent + 2u * i];
-            qla1[j] = ql[qha * latent + 2u * i + 1u];
-            qlb0[j] = ql[qhb * latent + 2u * i];
-            qlb1[j] = ql[qhb * latent + 2u * i + 1u];
-        } else {
-            qla0[j] = 0.0f; qla1[j] = 0.0f; qlb0[j] = 0.0f; qlb1[j] = 0.0f;
-        }
-        acca0[j] = 0.0f; acca1[j] = 0.0f; accb0[j] = 0.0f; accb1[j] = 0.0f;
-    }
-    float qra0[2], qra1[2], qrb0[2], qrb1[2];
-    #pragma unroll
-    for (u32 r = 0u; r < 2u; r++) {
-        u32 i = lane + 32u * r;
-        if (i < half_rot) {
-            qra0[r] = qf[qha * key_dim + nope + 2u * i];
-            qra1[r] = qf[qha * key_dim + nope + 2u * i + 1u];
-            qrb0[r] = qf[qhb * key_dim + nope + 2u * i];
-            qrb1[r] = qf[qhb * key_dim + nope + 2u * i + 1u];
-        } else {
-            qra0[r] = 0.0f; qra1[r] = 0.0f; qrb0[r] = 0.0f; qrb1[r] = 0.0f;
-        }
+    for (u32 i = 0u; i < MLA_QPW; i++) {
+        bool real = base + i < batch;
+        n_t[i] = real ? pos0 + base + i + 1u : 0u;
+        qh[i] = (real ? base + i : batch - 1u) * nh + h;
+        n_max = max(n_max, n_t[i]);
     }
 
-    float ma = -1e38f, la = 0.0f, mb = -1e38f, lb = 0.0f;
-    for (u32 t = 0u; t < n_tb; t++) {
-        u32 kb = kv_layer_off + t * half_hd;
-        float k0[8], k1[8];
-        float pa = 0.0f, pb = 0.0f;
+    float ql0[MLA_QPW][8], ql1[MLA_QPW][8], acc0[MLA_QPW][8], acc1[MLA_QPW][8];
+    float qr0[MLA_QPW][2], qr1[MLA_QPW][2];
+    #pragma unroll
+    for (u32 i = 0u; i < MLA_QPW; i++) {
         #pragma unroll
         for (u32 j = 0u; j < 8u; j++) {
-            u32 i = lane + 32u * j;
-            if (i < half_lat) {
-                u32 pk = kvc[kb + i];
+            u32 d = lane + 32u * j;
+            if (d < half_lat) {
+                ql0[i][j] = ql[qh[i] * latent + 2u * d];
+                ql1[i][j] = ql[qh[i] * latent + 2u * d + 1u];
+            } else {
+                ql0[i][j] = 0.0f; ql1[i][j] = 0.0f;
+            }
+            acc0[i][j] = 0.0f; acc1[i][j] = 0.0f;
+        }
+        #pragma unroll
+        for (u32 r = 0u; r < 2u; r++) {
+            u32 d = lane + 32u * r;
+            if (d < half_rot) {
+                qr0[i][r] = qf[qh[i] * key_dim + nope + 2u * d];
+                qr1[i][r] = qf[qh[i] * key_dim + nope + 2u * d + 1u];
+            } else {
+                qr0[i][r] = 0.0f; qr1[i][r] = 0.0f;
+            }
+        }
+    }
+
+    float m[MLA_QPW], l[MLA_QPW];
+    #pragma unroll
+    for (u32 i = 0u; i < MLA_QPW; i++) { m[i] = -1e38f; l[i] = 0.0f; }
+    for (u32 t = 0u; t < n_max; t++) {
+        u32 kb = kv_layer_off + t * half_hd;
+        float k0[8], k1[8];
+        float part[MLA_QPW];
+        #pragma unroll
+        for (u32 i = 0u; i < MLA_QPW; i++) part[i] = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            if (d < half_lat) {
+                u32 pk = kvc[kb + d];
                 k0[j] = f16_to_f32((u16)(pk & 0xFFFFu));
                 k1[j] = f16_to_f32((u16)(pk >> 16));
-                pa = __fmaf_rn(qla0[j], k0[j], __fmaf_rn(qla1[j], k1[j], pa));
-                pb = __fmaf_rn(qlb0[j], k0[j], __fmaf_rn(qlb1[j], k1[j], pb));
+                #pragma unroll
+                for (u32 i = 0u; i < MLA_QPW; i++)
+                    part[i] = __fmaf_rn(ql0[i][j], k0[j], __fmaf_rn(ql1[i][j], k1[j], part[i]));
             } else {
                 k0[j] = 0.0f; k1[j] = 0.0f;
             }
         }
         #pragma unroll
         for (u32 r = 0u; r < 2u; r++) {
-            u32 i = lane + 32u * r;
-            if (i < half_rot) {
-                u32 pk = kvc[kb + half_lat + i];
+            u32 d = lane + 32u * r;
+            if (d < half_rot) {
+                u32 pk = kvc[kb + half_lat + d];
                 float x0 = f16_to_f32((u16)(pk & 0xFFFFu));
                 float x1 = f16_to_f32((u16)(pk >> 16));
-                pa = __fmaf_rn(qra0[r], x0, __fmaf_rn(qra1[r], x1, pa));
-                pb = __fmaf_rn(qrb0[r], x0, __fmaf_rn(qrb1[r], x1, pb));
+                #pragma unroll
+                for (u32 i = 0u; i < MLA_QPW; i++)
+                    part[i] = __fmaf_rn(qr0[i][r], x0, __fmaf_rn(qr1[i][r], x1, part[i]));
             }
         }
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            pa += __shfl_xor(pa, off, 32);
-            pb += __shfl_xor(pb, off, 32);
-        }
-        if (t < n_ta) {
-            float score = pa * kq_scale;
-            float m_new = fmaxf(ma, score);
-            float alpha = __expf(ma - m_new);
-            float p = __expf(score - m_new);
-            la = la * alpha + p;
-            #pragma unroll
-            for (u32 j = 0u; j < 8u; j++) {
-                acca0[j] = __fmaf_rn(acca0[j], alpha, p * k0[j]);
-                acca1[j] = __fmaf_rn(acca1[j], alpha, p * k1[j]);
+        for (u32 i = 0u; i < MLA_QPW; i++) part[i] = wave32_sum_f32(part[i]);
+        #pragma unroll
+        for (u32 i = 0u; i < MLA_QPW; i++) {
+            if (t < n_t[i]) {
+                float score = part[i] * kq_scale;
+                float m_new = fmaxf(m[i], score);
+                float p = __expf(score - m_new);
+                if (m_new > m[i]) {
+                    // The running max moved: rescale the accumulators (uniform across the wave).
+                    float alpha = __expf(m[i] - m_new);
+                    l[i] = l[i] * alpha + p;
+                    #pragma unroll
+                    for (u32 j = 0u; j < 8u; j++) {
+                        acc0[i][j] = __fmaf_rn(acc0[i][j], alpha, p * k0[j]);
+                        acc1[i][j] = __fmaf_rn(acc1[i][j], alpha, p * k1[j]);
+                    }
+                    m[i] = m_new;
+                } else {
+                    // alpha == 1 exactly: a single fused multiply-add per element.
+                    l[i] += p;
+                    #pragma unroll
+                    for (u32 j = 0u; j < 8u; j++) {
+                        acc0[i][j] = __fmaf_rn(p, k0[j], acc0[i][j]);
+                        acc1[i][j] = __fmaf_rn(p, k1[j], acc1[i][j]);
+                    }
+                }
             }
-            ma = m_new;
-        }
-        if (has_b) {
-            float score = pb * kq_scale;
-            float m_new = fmaxf(mb, score);
-            float alpha = __expf(mb - m_new);
-            float p = __expf(score - m_new);
-            lb = lb * alpha + p;
-            #pragma unroll
-            for (u32 j = 0u; j < 8u; j++) {
-                accb0[j] = __fmaf_rn(accb0[j], alpha, p * k0[j]);
-                accb1[j] = __fmaf_rn(accb1[j], alpha, p * k1[j]);
-            }
-            mb = m_new;
         }
     }
 
-    float inva = (la > 0.0f) ? (1.0f / la) : 0.0f;
-    float invb = (lb > 0.0f) ? (1.0f / lb) : 0.0f;
     #pragma unroll
-    for (u32 j = 0u; j < 8u; j++) {
-        u32 i = lane + 32u * j;
-        if (i < half_lat) {
-            o[qha * latent + 2u * i] = acca0[j] * inva;
-            o[qha * latent + 2u * i + 1u] = acca1[j] * inva;
-            if (has_b) {
-                o[qhb * latent + 2u * i] = accb0[j] * invb;
-                o[qhb * latent + 2u * i + 1u] = accb1[j] * invb;
+    for (u32 i = 0u; i < MLA_QPW; i++) {
+        if (base + i < batch) {
+            float inv = (l[i] > 0.0f) ? (1.0f / l[i]) : 0.0f;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                u32 d = lane + 32u * j;
+                if (d < half_lat) {
+                    o[qh[i] * latent + 2u * d] = acc0[i][j] * inv;
+                    o[qh[i] * latent + 2u * d + 1u] = acc1[i][j] * inv;
+                }
             }
         }
     }
@@ -2028,6 +2055,9 @@ void inkling_attn_batch_f16(
     o[(tk * n_head + h) * hd + tid] = acc * gv;
 }
 "#;
+
+/// Query tokens per wave in the MLA prefill kernel; must equal `#define MLA_QPW` in the kernel source.
+const MLA_QPW: u32 = 2;
 
 /// Compiled MoE, Xing4.0 (MLA + Hyper-Connections), and Inkling2 (looped MoE) kernel bundle.
 pub struct HipMoeOps {
@@ -2845,7 +2875,7 @@ impl HipMoeOps {
             &mut ch as *mut _ as *mut c_void,
         ];
         if n_splits == 1 && step_meta.is_none() && batch >= 2 {
-            // Prefill: two query tokens per wave (shared K loads, two independent softmax chains).
+            // Prefill: MLA_QPW query tokens per wave (shared K loads, independent softmax chains).
             let mut p2: [*mut c_void; 12] = [
                 &mut qlp as *mut _ as *mut c_void,
                 &mut qfp as *mut _ as *mut c_void,
@@ -2862,7 +2892,7 @@ impl HipMoeOps {
             ];
             return unsafe {
                 self.mla_attn_prefill2_f16
-                    .launch(stream, (nh / 8, batch.div_ceil(2), 1), (256, 1, 1), 0, &mut p2)
+                    .launch(stream, (nh / 8, batch.div_ceil(MLA_QPW), 1), (256, 1, 1), 0, &mut p2)
             };
         }
         unsafe {

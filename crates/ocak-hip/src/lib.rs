@@ -206,6 +206,47 @@ mod tests {
     }
 
     #[test]
+    fn wave32_sum_reduces_every_lane_identically() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        if ctx.info.warp_size != 32 {
+            return;
+        }
+        let src = format!(
+            "{}\nextern \"C\" __global__ void wsum(const float* x, float* y) {{ y[blockIdx.x * 32 + threadIdx.x] = wave32_sum_f32(x[blockIdx.x * 32 + threadIdx.x]); }}",
+            crate::prelude::HIP_PRELUDE
+        );
+        let module = std::sync::Arc::new(ctx.compile_module(&src, "wsum_test", &[]).unwrap());
+        let f = module.function("wsum").unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(4242);
+        let waves = 64usize;
+        let x: Vec<f32> = (0..waves * 32).map(|_| rng.f() * 100.0).collect();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let by = ctx.alloc_buffer(x.len() * 4).unwrap();
+        let (mut xp, mut yp) = (bx.as_device_ptr(), by.as_device_ptr());
+        let mut params: [*mut std::ffi::c_void; 2] = [
+            &mut xp as *mut _ as *mut std::ffi::c_void,
+            &mut yp as *mut _ as *mut std::ffi::c_void,
+        ];
+        unsafe { f.launch(&stream, (waves as u32, 1, 1), (32, 1, 1), 0, &mut params).unwrap() };
+        stream.synchronize().unwrap();
+        let mut y = vec![0f32; x.len()];
+        by.download(bytemuck::cast_slice_mut(&mut y)).unwrap();
+        for w in 0..waves {
+            let want: f64 = x[w * 32..(w + 1) * 32].iter().map(|&v| v as f64).sum();
+            let lanes = &y[w * 32..(w + 1) * 32];
+            for (l, &v) in lanes.iter().enumerate() {
+                assert_eq!(v.to_bits(), lanes[0].to_bits(), "wave {w} lane {l} differs from lane 0");
+            }
+            assert!(
+                (lanes[0] as f64 - want).abs() < 1e-3 * (1.0 + want.abs()),
+                "wave {w}: got {} want {want}",
+                lanes[0]
+            );
+        }
+    }
+
+    #[test]
     fn hip_rms_norm_matches_cpu() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let kernels = HipKernels::compile(&ctx).unwrap();
