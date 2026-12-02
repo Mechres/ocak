@@ -881,3 +881,59 @@ async fn image_chat_roundtrip(backend: BackendKind) {
     let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(bad)).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{b}");
 }
+
+fn catalog_entry(id: &str, path: std::path::PathBuf) -> ocak_gguf::catalog::CatalogEntry {
+    ocak_gguf::catalog::CatalogEntry {
+        id: id.to_string(),
+        path,
+        size_bytes: 0,
+        arch: "gemma3".into(),
+        quant_summary: String::new(),
+        n_layers: 0,
+        n_ctx_train: 0,
+        sha256: None,
+        is_mmproj: false,
+    }
+}
+
+#[test]
+fn draft_choice_resolution_from_presets() {
+    use ocak_engine::DraftChoice;
+    let dir = std::env::temp_dir().join(format!("ocak-draft-choice-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = dir.join("big-27b.gguf");
+    let small = dir.join("small-1b.gguf");
+    std::fs::write(&big, b"x").unwrap();
+    std::fs::write(&small, b"x").unwrap();
+    let target = catalog_entry("big-27b", big.clone());
+    let catalog = vec![target.clone(), catalog_entry("small-1b", small.clone())];
+    let dirs = vec![dir.clone()];
+    let resolve = |v: Option<&str>, t: Option<&str>| crate::state::resolve_draft_choice(v, t, &target, &catalog, &dirs);
+    // Key absent: the environment decides.
+    assert!(matches!(resolve(None, None), DraftChoice::FromEnv));
+    // Explicitly off, any case.
+    assert!(matches!(resolve(Some("none"), None), DraftChoice::Off));
+    assert!(matches!(resolve(Some("OFF"), None), DraftChoice::Off));
+    assert!(matches!(resolve(Some(""), None), DraftChoice::Off));
+    // By catalog id (with or without .gguf, any case), by absolute path, by file name in the models dir.
+    for v in ["small-1b", "small-1b.gguf", "SMALL-1B"] {
+        match resolve(Some(v), Some("4")) {
+            DraftChoice::Model { path, tokens } => {
+                assert_eq!(path, small, "{v}");
+                assert_eq!(tokens, Some(4));
+            }
+            other => panic!("{v}: {other:?}"),
+        }
+    }
+    match resolve(Some(small.to_str().unwrap()), Some("not a number")) {
+        DraftChoice::Model { path, tokens } => {
+            assert_eq!(path, small);
+            assert_eq!(tokens, None, "an unparsable draft-tokens falls back to the default");
+        }
+        other => panic!("{other:?}"),
+    }
+    // A draft that is missing, or the model itself, is switched off.
+    assert!(matches!(resolve(Some("no-such-model"), None), DraftChoice::Off));
+    assert!(matches!(resolve(Some("big-27b"), None), DraftChoice::Off));
+    let _ = std::fs::remove_dir_all(&dir);
+}

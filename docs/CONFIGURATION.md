@@ -54,6 +54,23 @@ top-p = 0.95
 top-k = 20
 ```
 
+### Draft models per model
+
+For dense models that spill to host memory, a small same-family model can speed up decoding
+(speculative decoding; output is unchanged, see `OCAK_DRAFT_MODEL` below for when it pays off).
+Set it per model in the preset file instead of for the whole server:
+
+```ini
+[gemma-3-27b-it-Q4_K_M]
+draft-model = gemma-3-1b-it-Q4_K_M   ; a catalog model id, or a path to a .gguf
+draft-tokens = 5                      ; tokens drafted per verify step (default 5)
+```
+
+`draft-model` overrides `OCAK_DRAFT_MODEL` for that model; `none` (or `off`) disables the draft for it,
+including in `[*]` for every model that has no entry of its own. A draft that cannot be found, is
+the model itself, or has an incompatible vocabulary is ignored with a log message. The draft's size
+is counted when the server plans VRAM, and it loads before the target so it gets its VRAM first.
+
 Keys Ocak's native engine uses for sampling defaults (requests override them): `temp`, `top-p`,
 `top-k`, `min-p`, `repeat-penalty`, `presence-penalty`, `frequency-penalty`. Built-in defaults:
 temperature 0.7, top-p 0.95, top-k 40, the rest off. Models served through the llama.cpp bridge

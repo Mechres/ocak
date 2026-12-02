@@ -39,6 +39,18 @@ impl Default for EngineOptions {
     }
 }
 
+/// Which draft model (speculative decoding) a loaded engine uses.
+#[derive(Debug, Clone, Default)]
+pub enum DraftChoice {
+    /// `OCAK_DRAFT_MODEL` / `OCAK_DRAFT_TOKENS` from the environment, if set.
+    #[default]
+    FromEnv,
+    /// No draft model, whatever the environment says.
+    Off,
+    /// This model, with `tokens` drafted per verify step (default: `OCAK_DRAFT_TOKENS` or 5).
+    Model { path: PathBuf, tokens: Option<usize> },
+}
+
 /// Output room kept free when an over-long prompt has to be trimmed: the requested `max_tokens`,
 /// capped at 1/8 of the window so trimming does not throw away most of the conversation.
 fn trim_reserve(max_tokens: usize, max_ctx: usize) -> usize {
@@ -239,11 +251,15 @@ pub struct NativeEngine {
 
 impl NativeEngine {
     pub fn load(path: impl AsRef<Path>, opts: EngineOptions) -> Result<Self, EngineError> {
-        Self::load_with(path, opts, true)
+        Self::load_with(path, opts, DraftChoice::FromEnv)
     }
 
-    /// `allow_draft`: whether `OCAK_DRAFT_MODEL` may attach a draft model (off for the draft itself).
-    fn load_with(path: impl AsRef<Path>, opts: EngineOptions, allow_draft: bool) -> Result<Self, EngineError> {
+    /// Like `load`, with an explicit draft-model choice (per-model presets).
+    pub fn load_with_draft(path: impl AsRef<Path>, opts: EngineOptions, draft: DraftChoice) -> Result<Self, EngineError> {
+        Self::load_with(path, opts, draft)
+    }
+
+    fn load_with(path: impl AsRef<Path>, opts: EngineOptions, draft_choice: DraftChoice) -> Result<Self, EngineError> {
         let model_path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
         let mut gf = GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?;
         if gf
@@ -286,16 +302,24 @@ impl NativeEngine {
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
         // Draft model for speculative decoding: loaded first so it gets its VRAM before the target
         // sizes its own placement (a target that has to spill anyway loses at most a layer).
-        let draft = if allow_draft && !cfg.is_hybrid {
-            load_draft_model(&tokenizer, &opts)
+        let wants_draft = match &draft_choice {
+            DraftChoice::FromEnv => std::env::var_os("OCAK_DRAFT_MODEL").is_some_and(|v| !v.is_empty()),
+            DraftChoice::Off => false,
+            DraftChoice::Model { .. } => true,
+        };
+        if wants_draft && cfg.is_hybrid {
+            eprintln!("ocak: draft model ignored: draft models are not supported on hybrid (recurrent) models yet");
+        }
+        let draft = if wants_draft && !cfg.is_hybrid {
+            load_draft_model(&draft_choice, &tokenizer, &opts)
         } else {
             None
         };
-        if allow_draft && cfg.is_hybrid && std::env::var_os("OCAK_DRAFT_MODEL").is_some() {
-            eprintln!("ocak: OCAK_DRAFT_MODEL ignored: draft models are not supported on hybrid (recurrent) models yet");
-        }
         let draft_cap = if draft.is_some() {
-            draft_tokens_per_step()
+            match &draft_choice {
+                DraftChoice::Model { tokens: Some(t), .. } => (*t).clamp(1, 12),
+                _ => draft_tokens_per_step(),
+            }
         } else {
             LOOKUP_MAX_DRAFTS
         };
@@ -2464,15 +2488,22 @@ fn draft_tokens_per_step() -> usize {
 
 /// Loads the model named by `OCAK_DRAFT_MODEL` as a speculative-decoding draft for a target with
 /// `target_tok`. `None` (with a message) when it is unset, cannot be loaded, or its vocabulary differs.
-fn load_draft_model(target_tok: &Tokenizer, opts: &EngineOptions) -> Option<Box<NativeEngine>> {
-    let path = std::env::var("OCAK_DRAFT_MODEL").ok().filter(|s| !s.is_empty())?;
-    match build_draft_model(Path::new(&path), target_tok, opts) {
+fn load_draft_model(choice: &DraftChoice, target_tok: &Tokenizer, opts: &EngineOptions) -> Option<Box<NativeEngine>> {
+    let (path, from) = match choice {
+        DraftChoice::Model { path, .. } => (path.clone(), "draft-model"),
+        DraftChoice::FromEnv => (
+            PathBuf::from(std::env::var("OCAK_DRAFT_MODEL").ok().filter(|s| !s.is_empty())?),
+            "OCAK_DRAFT_MODEL",
+        ),
+        DraftChoice::Off => return None,
+    };
+    match build_draft_model(&path, target_tok, opts) {
         Ok(d) => {
-            eprintln!("ocak: draft model {path} attached");
+            eprintln!("ocak: draft model {} attached", path.display());
             Some(d)
         }
         Err(e) => {
-            eprintln!("ocak: OCAK_DRAFT_MODEL={path} ignored: {e}");
+            eprintln!("ocak: {from}={} ignored: {e}", path.display());
             None
         }
     }
@@ -2486,7 +2517,7 @@ fn build_draft_model(path: &Path, target_tok: &Tokenizer, opts: &EngineOptions) 
         max_ctx: opts.max_ctx,
         kv_pages: opts.kv_pages,
     };
-    let mut d = NativeEngine::load_with(path, d_opts, false)?;
+    let mut d = NativeEngine::load_with(path, d_opts, DraftChoice::Off)?;
     if !target_tok.accepts_draft_vocab(&d.tokenizer) {
         return Err(EngineError::Unsupported(
             "the draft model's vocabulary is not a prefix of the target model's".into(),

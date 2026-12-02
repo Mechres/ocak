@@ -74,6 +74,53 @@ fn image_key(model: &str, max_tokens: usize, bytes: &[u8]) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// The per-model draft-model choice from the preset keys `draft-model` / `draft-tokens`.
+///
+/// `value`: `None` (key absent: use the environment), `none` / `off` (no draft), a path to a GGUF
+/// (relative paths are tried against the models directories), or the id of a catalog model.
+/// A draft that cannot be found, or that is the model itself, is switched off with a log message.
+pub(crate) fn resolve_draft_choice(
+    value: Option<&str>,
+    tokens: Option<&str>,
+    target: &CatalogEntry,
+    catalog: &[CatalogEntry],
+    models_dirs: &[std::path::PathBuf],
+) -> ocak_engine::DraftChoice {
+    use ocak_engine::DraftChoice;
+    let Some(v) = value.map(str::trim) else {
+        return DraftChoice::FromEnv;
+    };
+    if v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off") {
+        return DraftChoice::Off;
+    }
+    let as_path = std::path::PathBuf::from(v);
+    let path = if as_path.is_file() {
+        Some(as_path)
+    } else {
+        models_dirs.iter().map(|d| d.join(v)).find(|p| p.is_file()).or_else(|| {
+            let q = v.trim_end_matches(".gguf");
+            catalog
+                .iter()
+                .find(|e| !e.is_mmproj && (e.id == q || e.id.eq_ignore_ascii_case(q)))
+                .map(|e| e.path.clone())
+        })
+    };
+    match path {
+        Some(p) if p == target.path => {
+            tracing::warn!(model = %target.id, "draft-model is the model itself: draft disabled");
+            DraftChoice::Off
+        }
+        Some(p) => DraftChoice::Model {
+            path: p,
+            tokens: tokens.and_then(|t| t.trim().parse::<usize>().ok()),
+        },
+        None => {
+            tracing::warn!(model = %target.id, draft = %v, "draft-model not found: draft disabled");
+            DraftChoice::Off
+        }
+    }
+}
+
 pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
     if ocak_engine::is_native_arch(&e.arch) {
         "native-vulkan"
@@ -511,7 +558,19 @@ impl AppState {
                 }
             }
         }
-        let est = entry.size_bytes + 512 * 1024 * 1024;
+        let draft = resolve_draft_choice(
+            self.presets.get(&entry.id, "draft-model"),
+            self.presets.get(&entry.id, "draft-tokens"),
+            entry,
+            &self.catalog,
+            &self.cfg.models_dirs,
+        );
+        // A draft model takes VRAM of its own: count it when planning evictions.
+        let draft_bytes = match &draft {
+            ocak_engine::DraftChoice::Model { path, .. } => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        };
+        let est = entry.size_bytes + draft_bytes + 512 * 1024 * 1024;
         let evict = {
             let g = self.governor.lock().await;
             match g.plan(est) {
@@ -545,7 +604,7 @@ impl AppState {
             max_ctx: self.cfg.max_ctx,
             kv_pages,
         };
-        let res = tokio::task::spawn_blocking(move || NativeEngine::load(&path, opts))
+        let res = tokio::task::spawn_blocking(move || NativeEngine::load_with_draft(&path, opts, draft))
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r.map_err(|e| e.to_string()));
