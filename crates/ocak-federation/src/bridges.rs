@@ -14,7 +14,11 @@ pub struct HipProbe {
 }
 
 pub fn hip_probe() -> HipProbe {
-    for cand in ["libamdhip64.so.7", "libamdhip64.so", "/opt/rocm/lib/libamdhip64.so"] {
+    #[cfg(windows)]
+    let cands = ["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"];
+    #[cfg(not(windows))]
+    let cands = ["libamdhip64.so.7", "libamdhip64.so", "/opt/rocm/lib/libamdhip64.so"];
+    for cand in cands {
         if unsafe { libloading::Library::new(cand) }.is_ok() {
             return HipProbe {
                 available: true,
@@ -71,7 +75,7 @@ impl Default for ManagedLlamaBridge {
             });
         let lib_dir = root.join("build/bin");
         Self {
-            bin_path: lib_dir.join("llama-server"),
+            bin_path: lib_dir.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)),
             lib_dir,
         }
     }
@@ -97,8 +101,17 @@ impl ManagedLlamaBridge {
         }
         let resolved = presets.resolve(model_id);
         let mut cmd = Command::new(&self.bin_path);
-        cmd.env("LD_LIBRARY_PATH", &self.lib_dir)
-            .arg("-m")
+        // Prepend (not replace) the library search path so ROCm/CUDA libs already on it stay visible;
+        // Windows resolves DLLs through PATH.
+        let lib_var = if cfg!(windows) { "PATH" } else { "LD_LIBRARY_PATH" };
+        let mut search = vec![self.lib_dir.clone()];
+        if let Some(existing) = std::env::var_os(lib_var) {
+            search.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(search) {
+            cmd.env(lib_var, joined);
+        }
+        cmd.arg("-m")
             .arg(model_path)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .stdout(Stdio::null())
@@ -192,7 +205,7 @@ impl StrataBridge {
                     .unwrap_or_else(|_| PathBuf::from("./Strata"))
             });
         Self {
-            binary_present: root.join("engine/strata").exists(),
+            binary_present: root.join(format!("engine/strata{}", std::env::consts::EXE_SUFFIX)).exists(),
             root,
             hip: hip_probe(),
         }

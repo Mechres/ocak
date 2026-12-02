@@ -136,6 +136,9 @@ impl BatchCoordinator {
                 continue;
             };
 
+            if first_job.done_tx.is_closed() {
+                continue; // the client gave up while the job was queued
+            }
             let target_model = first_job.model_id.clone();
             let mut guard = st.native.blocking_lock();
             if guard.as_ref().map(|a| a.id.as_str()) != Some(target_model.as_str()) {
@@ -250,6 +253,9 @@ impl BatchCoordinator {
                             .and_then(|pos| q.remove(pos).map(|j| (pos, j)))
                     };
                     let Some((qpos, job)) = next_opt else { break };
+                    if job.done_tx.is_closed() {
+                        continue; // the client gave up while the job was queued
+                    }
                     let BatchJob {
                         model_id,
                         greq,

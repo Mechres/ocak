@@ -538,7 +538,12 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                     return;
                 }
             }
-            if let Ok(Ok(gr)) = done {
+            let done = match done {
+                Ok(Ok(gr)) => Ok(gr),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("generation failed or model swapped".to_string()),
+            };
+            if let Ok(gr) = done {
                 let mut finish_reason = json!(match gr.finish_reason {
                     FinishReason::Length => "length",
                     FinishReason::Stop | FinishReason::Cancelled => "stop",
@@ -612,7 +617,8 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 }
                 let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
             } else {
-                let err_chunk = json!({ "error": { "message": "generation failed or model swapped" } });
+                let msg = done.err().unwrap_or_default();
+                let err_chunk = json!({ "error": { "message": msg, "type": "server_error", "code": null } });
                 let _ = tx.send(Ok(Event::default().data(err_chunk.to_string()))).await;
                 let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
             }
@@ -802,7 +808,12 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
                         "choices": [{ "index": 0, "text": text, "logprobs": null, "finish_reason": fr }] })
                 .to_string()
             };
-            while let Some(piece) = tok_rx.recv().await {
+            loop {
+                // Watch the client too: returning drops the receivers, which cancels the job.
+                let piece = tokio::select! {
+                    p = tok_rx.recv() => match p { Some(p) => p, None => break },
+                    _ = tx.closed() => return,
+                };
                 if piece.is_empty() {
                     continue;
                 }
@@ -814,8 +825,13 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
                 Ok(Ok(gr)) if gr.finish_reason != FinishReason::Cancelled => {
                     let _ = tx.send(Ok(Event::default().data(chunk("", Some(finish(gr.finish_reason)))))).await;
                 }
-                _ => {
-                    let err = json!({ "error": { "message": "generation failed or model swapped", "type": "server_error", "code": null } });
+                other => {
+                    let msg = match other {
+                        Ok(Err(e)) => e,
+                        Ok(Ok(_)) => "generation was cancelled before it finished".to_string(),
+                        Err(_) => "generation failed or model swapped".to_string(),
+                    };
+                    let err = json!({ "error": { "message": msg, "type": "server_error", "code": null } });
                     let _ = tx.send(Ok(Event::default().data(err.to_string()))).await;
                 }
             }
