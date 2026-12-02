@@ -147,7 +147,7 @@ impl Sampler {
             cand.sort_by(cmp);
             return self.sample_sorted(&cand, &p);
         }
-        if p.top_k == 0 && p.top_p >= 1.0 && p.min_p > 0.0 {
+        if p.top_k == 0 && p.top_p >= 1.0 && p.min_p > 0.0 && p.min_p <= 1.0 {
             // min-p only (the common OpenAI-client default): a token survives iff exp((v - mx) / T) >= min_p,
             // i.e. v >= mx + T * ln(min_p). Find the maximum, then collect only the survivors (a handful of
             // tokens) instead of building a candidate for every vocabulary entry; the survivors are

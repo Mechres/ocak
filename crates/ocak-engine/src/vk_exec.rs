@@ -1851,6 +1851,10 @@ impl Executor for VkExec {
         let (hin, hoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, w.k, batch, w.hadamard, None);
         rec.qmm(w.ty, &w.buf, 0, hin, hoff, lbuf, 0, w.k, w.m, batch);
         rec.barrier();
+        if c.logit_softcap > 0.0 {
+            rec.softcap(lbuf, 0, batch * w.m, c.logit_softcap);
+            rec.barrier();
+        }
         rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
 
         let mut all = vec![0f32; slots.len() * c.n_vocab];
@@ -2787,6 +2791,10 @@ impl VkExec {
             let (hin, hoff) = self.prepare_hadamard(&mut rec, &self.hidden_buf, 0, w.k, 1, w.hadamard, None);
             rec.qmv(w.ty, &w.buf, 0, hin, hoff, &self.logits_buf, 0, w.k, w.m);
             rec.barrier();
+            if c.logit_softcap > 0.0 {
+                rec.softcap(&self.logits_buf, 0, w.m, c.logit_softcap);
+                rec.barrier();
+            }
             if gpu_argmax {
                 rec.argmax(&self.logits_buf, 0, &self.argmax_buf, c.n_vocab as u32);
                 rec.barrier();

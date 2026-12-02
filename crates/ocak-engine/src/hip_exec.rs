@@ -1371,6 +1371,10 @@ impl HipExec {
             self.hadamard_q8(s, &self.xn, ne, 1, None)?;
         }
         self.qmv(head, s, &self.xn, &self.logits_buf)?;
+        if self.cfg.logit_softcap > 0.0 {
+            self.ops
+                .softcap(s, &self.logits_buf, self.cfg.logit_softcap, self.cfg.n_vocab as u32)?;
+        }
         if with_argmax {
             self.ops.argmax(
                 s,
@@ -3162,6 +3166,11 @@ impl Executor for HipExec {
             &self.logits_buf
         };
         self.qmm(head, s, &self.xn, lbuf, b).map_err(map_e)?;
+        if self.cfg.logit_softcap > 0.0 {
+            self.ops
+                .softcap(s, lbuf, self.cfg.logit_softcap, (batch * self.cfg.n_vocab) as u32)
+                .map_err(map_e)?;
+        }
         self.stream.synchronize().map_err(map_e)?;
 
         let mut all = vec![0f32; batch * self.cfg.n_vocab];

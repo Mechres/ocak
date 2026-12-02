@@ -191,6 +191,28 @@ pub struct ModelConfig {
     pub rope_linear_factor: f32,
 }
 
+/// Architectures (GGUF `general.architecture`) the native engine runs; everything else goes to the bridge.
+pub fn is_native_arch(arch: &str) -> bool {
+    matches!(
+        arch,
+        "llama"
+            | "phi3"
+            | "olmo2"
+            | "gemma2"
+            | "qwen2"
+            | "qwen3"
+            | "qwen3moe"
+            | "gemma3"
+            | "gemma4"
+            | "qwen3vl"
+            | "lfm2"
+            | "lfm3"
+            | "qwen35"
+            | "xing4_0"
+            | "inkling2_loop"
+    )
+}
+
 impl ModelConfig {
     pub fn kv_dim(&self) -> usize {
         self.n_head_kv * self.head_dim
@@ -217,24 +239,7 @@ impl ModelConfig {
             .architecture()
             .ok_or_else(|| EngineError::Unsupported("no architecture".into()))?
             .to_string();
-        if !matches!(
-            arch.as_str(),
-            "llama"
-                | "phi3"
-                | "olmo2"
-                | "gemma2"
-                | "qwen2"
-                | "qwen3"
-                | "qwen3moe"
-                | "gemma3"
-                | "gemma4"
-                | "qwen3vl"
-                | "lfm2"
-                | "lfm3"
-                | "qwen35"
-                | "xing4_0"
-                | "inkling2_loop"
-        ) {
+        if !is_native_arch(&arch) {
             return Err(EngineError::Unsupported(format!(
                 "architecture '{arch}' (native engine supports llama, phi3, olmo2, gemma2, qwen2, qwen3, qwen3moe, gemma3, gemma4, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
             )));

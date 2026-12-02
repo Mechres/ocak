@@ -822,10 +822,12 @@ impl XingExec {
     fn mv_hybrid(&self, ti: &TensorInfo, vk_mat: Option<&VkMat>, slice_idx: usize, x: &[f32], y: &mut [f32]) {
         if let (Some(ctx), Some(m), Some(bx), Some(by)) = (&self.vk, vk_mat, &self.vk_x, &self.vk_y) {
             if ctx.upload(bx, 0, bytemuck::cast_slice(x)).is_ok() {
-                let mut rec = ctx.begin();
-                rec.qmv(m.ty, &m.buf, slice_idx as u64 * m.slice_bytes, bx, 0, by, 0, m.k, m.m);
-                if rec.finish_and_wait().is_ok() && ctx.download(by, 0, bytemuck::cast_slice_mut(&mut y[..m.m as usize])).is_ok() {
-                    return;
+                // try_begin: on device loss fall through to the CPU path instead of panicking.
+                if let Ok(mut rec) = ctx.try_begin() {
+                    rec.qmv(m.ty, &m.buf, slice_idx as u64 * m.slice_bytes, bx, 0, by, 0, m.k, m.m);
+                    if rec.finish_and_wait().is_ok() && ctx.download(by, 0, bytemuck::cast_slice_mut(&mut y[..m.m as usize])).is_ok() {
+                        return;
+                    }
                 }
             }
         }

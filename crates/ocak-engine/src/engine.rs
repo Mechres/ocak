@@ -1903,6 +1903,8 @@ impl NativeEngine {
         if p.next >= prompt_len {
             return Ok(true);
         }
+        // A vision slot stepped between chunks may have left a non-zero rope delta.
+        let _ = self.exec.set_rope_delta(0);
         while p.bounds.get(p.bound_idx).is_some_and(|&b| b <= p.next) {
             p.bound_idx += 1;
         }

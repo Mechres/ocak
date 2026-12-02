@@ -22,7 +22,7 @@ pub mod xing_exec;
 #[cfg(feature = "hip")]
 pub mod xing_hip;
 
-pub use config::ModelConfig;
+pub use config::{is_native_arch, ModelConfig};
 pub use engine::{
     ActiveSlot, BackendKind, EngineOptions, FinishReason, GenRequest, GenResult, NativeEngine, PendingSlot, ThinkingCfg, Timings,
     TokenLogprob,

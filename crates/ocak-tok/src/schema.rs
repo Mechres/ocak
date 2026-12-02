@@ -316,10 +316,8 @@ impl<'a> Compiler<'a> {
             let v = c.value(items, depth + 1, after)?;
             c.nfa.ws(v)
         };
-        let n_opt = match max {
-            Some(m) => m - min,
-            None => 0,
-        };
+        // With min == 0 the first item is prepended outside the optional tail, so it counts as one.
+        let n_opt = max.map_or(0, |m| m.saturating_sub(min.max(1)));
         // Trailing optional items (each preceded by a comma).
         let mut tail = close_ws;
         if max.is_none() {
@@ -794,6 +792,19 @@ mod tests {
             "maxItems 2"
         );
         assert!(!accepts(schema, r#"{"kind": "a", "v": true, "list": [1], "fixed": "y"}"#));
+    }
+
+    #[test]
+    fn max_items_without_min_items_is_exact() {
+        for max in 1..=3u32 {
+            let schema = json!({ "type": "array", "items": { "type": "integer" }, "maxItems": max });
+            let ok = |n: u32| {
+                let body = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                accepts(schema.clone(), &format!("[{body}]"))
+            };
+            assert!(ok(0) && ok(max), "maxItems {max}");
+            assert!(!ok(max + 1), "maxItems {max} accepted {} items", max + 1);
+        }
     }
 
     #[test]

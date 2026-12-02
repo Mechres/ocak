@@ -203,21 +203,7 @@ async fn main() -> Result<()> {
                 "MODEL", "ARCH", "SIZE", "BACKEND", "SHA256"
             );
             for e in entries {
-                let eng = if matches!(
-                    e.arch.as_str(),
-                    "llama"
-                        | "qwen2"
-                        | "qwen3"
-                        | "qwen3moe"
-                        | "gemma3"
-                        | "gemma4"
-                        | "qwen3vl"
-                        | "lfm2"
-                        | "lfm3"
-                        | "qwen35"
-                        | "xing4_0"
-                        | "inkling2_loop"
-                ) {
+                let eng = if ocak_engine::is_native_arch(&e.arch) {
                     "native-vk"
                 } else {
                     "bridge-llama"
@@ -580,20 +566,7 @@ async fn main() -> Result<()> {
                 .into_iter()
                 .filter(|e| {
                     !e.is_mmproj
-                        && matches!(
-                            e.arch.as_str(),
-                            "llama"
-                                | "qwen2"
-                                | "qwen3"
-                                | "qwen3moe"
-                                | "gemma3"
-                                | "gemma4"
-                                | "lfm2"
-                                | "lfm3"
-                                | "qwen35"
-                                | "xing4_0"
-                                | "inkling2_loop"
-                        )
+                        && ocak_engine::is_native_arch(&e.arch)
                         && filter.as_deref().is_none_or(|f| e.id.to_lowercase().contains(&f.to_lowercase()))
                 })
                 .collect();

@@ -212,6 +212,7 @@ impl Tokenizer {
         let add_bos = g.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(bos_by_default);
         let add_space_prefix = g.get_bool("tokenizer.ggml.add_space_prefix").unwrap_or(kind == VocabKind::Spm);
         let llama3_pre = pre.contains("llama3")
+            || pre == "llama-v3"
             || pre.contains("llama-bpe")
             || pre == "dbrx"
             || pre.contains("minicpm")
