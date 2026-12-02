@@ -108,8 +108,10 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     // reasoning block as the model's own template would (same rule as `enable_thinking: true` on /v1/chat/completions).
     let explicit_think = req.thinking.as_ref().and_then(|v| v.get("type")).and_then(|v| v.as_str()) == Some("enabled");
     let think_opened = explicit_think && fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&entry.id);
-    let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened;
     let mut prompt = st.render_prompt(fam, &chat_msgs, enable_thinking);
+    // A model's own Jinja template may already end the prompt inside an open `<think>` (DeepSeek-R1 distills).
+    let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja && prompt.trim_end().ends_with("<think>");
+    let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
     if vision_model {
         prompt = crate::vision::splice_markers(&prompt);

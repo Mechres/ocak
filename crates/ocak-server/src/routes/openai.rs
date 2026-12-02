@@ -417,7 +417,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     if think_opened {
         prompt.push_str("<think>\n");
     }
-    let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened;
+    // A model's own Jinja template may already end the prompt inside an open `<think>` (DeepSeek-R1 distills).
+    let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja && prompt.trim_end().ends_with("<think>");
+    let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
         tool_choice.prefill().unwrap_or_default()
