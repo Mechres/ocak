@@ -193,9 +193,16 @@ impl Tokenizer {
             }
         }
 
-        let add_bos = g.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(kind == VocabKind::Spm);
-        let add_space_prefix = g.get_bool("tokenizer.ggml.add_space_prefix").unwrap_or(kind == VocabKind::Spm);
         let pre = g.get_str("tokenizer.ggml.pre").unwrap_or("");
+        // llama.cpp defaults BOS on for SPM and for these llama3-style BPE vocabs when the GGUF has no
+        // explicit `add_bos_token` (Llama 3.x files usually omit it; its chat layout relies on it).
+        let bos_by_default = kind == VocabKind::Spm
+            || matches!(
+                pre,
+                "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0" | "lfm2"
+            );
+        let add_bos = g.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(bos_by_default);
+        let add_space_prefix = g.get_bool("tokenizer.ggml.add_space_prefix").unwrap_or(kind == VocabKind::Spm);
         let llama3_pre = pre.contains("llama3")
             || pre.contains("llama-bpe")
             || pre.contains("minicpm")
