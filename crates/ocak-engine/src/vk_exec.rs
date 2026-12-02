@@ -32,6 +32,14 @@ const LAYERS_PER_SUBMIT: usize = 8;
 const MAX_VERIFY: usize = 4;
 const SLOW_PREFILL_CHUNK: usize = 16;
 
+/// What the last layer's tail does with the residual stream.
+enum LastLayer<'a> {
+    /// Add, then the output RMSNorm into this buffer (row `b` at `b * n_embd`).
+    Norm(&'a Buffer),
+    /// Plain residual add (no logits or hidden state needed).
+    Add,
+}
+
 struct WeightBuf {
     buf: Arc<Buffer>,
     ty: WType,
@@ -1734,97 +1742,9 @@ impl Executor for VkExec {
                     );
                 }
                 rec.barrier();
-                if *gated_q {
-                    rec.mul_sigmoid(&self.attn, &self.q_gate, batch * qd);
-                    rec.barrier();
-                }
-                if head_gate_w.is_some() {
-                    rec.mul_head_sigmoid_batch(&self.attn, &self.head_gate_buf, c.n_head as u32, c.head_dim as u32, batch);
-                    rec.barrier();
-                }
-                let (oin, ooff) = self.prepare_hadamard(&mut rec, &self.attn, 0, wo.k, batch, wo.hadamard, None);
-                rec.qmm(wo.ty, &wo.buf, 0, oin, ooff, &self.o, 0, wo.k, wo.m, batch);
-                rec.barrier();
+                self.record_attn_out(&mut rec, wo, *gated_q, head_gate_w.is_some(), batch, true);
             }
-            if let Some(pan) = &l.post_attn_norm {
-                for b in 0..slots.len() {
-                    rec.rms_norm(&self.o, (b * c.n_embd) as u64, pan, 0, &self.o, (b * c.n_embd) as u64, ne, c.eps);
-                }
-                rec.barrier();
-            }
-            for b in 0..slots.len() {
-                add_pre_norm(
-                    &mut rec,
-                    c,
-                    &self.x,
-                    (b * c.n_embd) as u64,
-                    &self.o,
-                    (b * c.n_embd) as u64,
-                    &l.ffn_norm,
-                    &self.xn,
-                    (b * c.n_embd) as u64,
-                    ne,
-                    1,
-                );
-            }
-            rec.barrier();
-            if let Some(moe) = &l.moe {
-                self.record_moe_ffn(&mut rec, l, moe, batch);
-            } else {
-                let (fin, foff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
-                rec.qmm(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m, batch);
-                rec.qmm(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m, batch);
-                rec.barrier();
-                if c.act_gelu {
-                    rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
-                } else {
-                    rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
-                }
-                rec.barrier();
-                let (din, doff) = self.prepare_hadamard(&mut rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
-                rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
-                rec.barrier();
-            }
-            if let Some(pfn) = &l.post_ffw_norm {
-                for b in 0..slots.len() {
-                    rec.rms_norm(&self.o, (b * c.n_embd) as u64, pfn, 0, &self.o, (b * c.n_embd) as u64, ne, c.eps);
-                }
-                rec.barrier();
-            }
-            if li + 1 < self.layers.len() {
-                for b in 0..slots.len() {
-                    add_pre_norm(
-                        &mut rec,
-                        c,
-                        &self.x,
-                        (b * c.n_embd) as u64,
-                        &self.o,
-                        (b * c.n_embd) as u64,
-                        &self.layers[li + 1].attn_norm,
-                        &self.xn,
-                        (b * c.n_embd) as u64,
-                        ne,
-                        1,
-                    );
-                }
-                rec.barrier();
-            } else {
-                for b in 0..slots.len() {
-                    rec.add_rms_norm(
-                        &self.x,
-                        (b * c.n_embd) as u64,
-                        &self.o,
-                        (b * c.n_embd) as u64,
-                        &self.out_norm,
-                        0,
-                        &self.xn,
-                        (b * c.n_embd) as u64,
-                        ne,
-                        c.eps,
-                    );
-                }
-                rec.barrier();
-            }
+            self.record_layer_tail(&mut rec, li, slots.len(), true, None, LastLayer::Norm(&self.xn));
         }
 
         // Output logits for all B slots using cached multi-slot buffer (zero per-step VRAM allocs)
@@ -2414,6 +2334,133 @@ impl VkExec {
         }
     }
 
+    /// One projection `out = W * src` for `batch` rows: the single-row `qmv` when `multi` is false,
+    /// the batched `qmm` otherwise (the two paths keep their own kernels and numerics).
+    #[allow(clippy::too_many_arguments)]
+    fn record_proj(&self, rec: &mut Recorder<'_>, w: &WeightBuf, src: &Buffer, src_off: u64, out: &Buffer, batch: u32, multi: bool) {
+        if multi {
+            rec.qmm(w.ty, &w.buf, 0, src, src_off, out, 0, w.k, w.m, batch);
+        } else {
+            rec.qmv(w.ty, &w.buf, 0, src, src_off, out, 0, w.k, w.m);
+        }
+    }
+
+    /// Attention output block shared by the decode paths: query/head gates, then the `wo` projection
+    /// into `self.o`.
+    fn record_attn_out(&self, rec: &mut Recorder<'_>, wo: &WeightBuf, gated_q: bool, head_gate: bool, batch: u32, multi: bool) {
+        let c = &self.cfg;
+        if gated_q {
+            rec.mul_sigmoid(&self.attn, &self.q_gate, batch * (c.n_head * c.head_dim) as u32);
+            rec.barrier();
+        }
+        if head_gate {
+            if multi {
+                rec.mul_head_sigmoid_batch(&self.attn, &self.head_gate_buf, c.n_head as u32, c.head_dim as u32, batch);
+            } else {
+                rec.mul_head_sigmoid(&self.attn, &self.head_gate_buf, c.n_head as u32, c.head_dim as u32);
+            }
+            rec.barrier();
+        }
+        let (oin, ooff) = self.prepare_hadamard(rec, &self.attn, 0, wo.k, batch, wo.hadamard, None);
+        self.record_proj(rec, wo, oin, ooff, &self.o, batch, multi);
+        rec.barrier();
+    }
+
+    /// Dense (non-MoE) FFN of layer `l` over `batch` rows of `self.xn`, result in `self.o`.
+    fn record_dense_ffn(&self, rec: &mut Recorder<'_>, l: &VkLayer, batch: u32, multi: bool) {
+        let c = &self.cfg;
+        let ne = c.n_embd as u32;
+        let (fin, foff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
+        self.record_proj(rec, &l.gate, fin, foff, &self.gate, batch, multi);
+        self.record_proj(rec, &l.up, fin, foff, &self.up, batch, multi);
+        rec.barrier();
+        if c.act_gelu {
+            rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+        } else {
+            rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+        }
+        rec.barrier();
+        let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
+        self.record_proj(rec, &l.down, din, doff, &self.o, batch, multi);
+        rec.barrier();
+    }
+
+    /// Everything after a layer's mixer output (`self.o`) for `rows` rows of the residual stream: the
+    /// post-attention norm, residual add + FFN norm, the FFN (MoE or dense), the post-FFN norm, the
+    /// optional DeepStack addend, and the residual add fused with the next layer's input norm (or, for
+    /// the last layer, the final norm / a plain add).
+    fn record_layer_tail(
+        &self,
+        rec: &mut Recorder<'_>,
+        li: usize,
+        rows: usize,
+        multi: bool,
+        deepstack_off: Option<u64>,
+        last: LastLayer<'_>,
+    ) {
+        let c = &self.cfg;
+        let l = &self.layers[li];
+        let ne = c.n_embd as u32;
+        let row = |b: usize| (b * c.n_embd) as u64;
+        if let Some(pan) = &l.post_attn_norm {
+            for b in 0..rows {
+                rec.rms_norm(&self.o, row(b), pan, 0, &self.o, row(b), ne, c.eps);
+            }
+            rec.barrier();
+        }
+        for b in 0..rows {
+            add_pre_norm(rec, c, &self.x, row(b), &self.o, row(b), &l.ffn_norm, &self.xn, row(b), ne, 1);
+        }
+        rec.barrier();
+        if let Some(moe) = &l.moe {
+            self.record_moe_ffn(rec, l, moe, rows as u32);
+        } else {
+            self.record_dense_ffn(rec, l, rows as u32, multi);
+        }
+        if let Some(pfn) = &l.post_ffw_norm {
+            for b in 0..rows {
+                rec.rms_norm(&self.o, row(b), pfn, 0, &self.o, row(b), ne, c.eps);
+            }
+            rec.barrier();
+        }
+        if let Some(off) = deepstack_off {
+            // DeepStack: x += o + ds[li]; folding ds into o keeps the fused add + norm below exact.
+            rec.add(&self.o, 0, &self.ds_buf, off, ne);
+            rec.barrier();
+        }
+        if li + 1 < self.layers.len() {
+            for b in 0..rows {
+                add_pre_norm(
+                    rec,
+                    c,
+                    &self.x,
+                    row(b),
+                    &self.o,
+                    row(b),
+                    &self.layers[li + 1].attn_norm,
+                    &self.xn,
+                    row(b),
+                    ne,
+                    1,
+                );
+            }
+        } else {
+            match last {
+                LastLayer::Norm(dst) => {
+                    for b in 0..rows {
+                        rec.add_rms_norm(&self.x, row(b), &self.o, row(b), &self.out_norm, 0, dst, row(b), ne, c.eps);
+                    }
+                }
+                LastLayer::Add => {
+                    for b in 0..rows {
+                        rec.add(&self.x, row(b), &self.o, row(b), ne);
+                    }
+                }
+            }
+        }
+        rec.barrier();
+    }
+
     /// Records the output projection (`rows` hidden rows -> logits, `qmm` when `use_qmm` else the
     /// single-row `qmv`) and, for Gemma 2, the final logit soft-capping. One place for every decode,
     /// prefill and verify path so none of them can forget the softcap.
@@ -2650,17 +2697,7 @@ impl VkExec {
                         *sliding_window,
                     );
                     rec.barrier();
-                    if *gated_q {
-                        rec.mul_sigmoid(&self.attn, &self.q_gate, (c.n_head * c.head_dim) as u32);
-                        rec.barrier();
-                    }
-                    if head_gate_w.is_some() {
-                        rec.mul_head_sigmoid(&self.attn, &self.head_gate_buf, c.n_head as u32, c.head_dim as u32);
-                        rec.barrier();
-                    }
-                    let (oin, ooff) = self.prepare_hadamard(&mut rec, &self.attn, 0, wo.k, 1, wo.hadamard, None);
-                    rec.qmv(wo.ty, &wo.buf, 0, oin, ooff, &self.o, 0, wo.k, wo.m);
-                    rec.barrier();
+                    self.record_attn_out(&mut rec, wo, *gated_q, head_gate_w.is_some(), 1, false);
                 }
                 VkMixer::ShortConv {
                     in_proj,
@@ -2728,60 +2765,13 @@ impl VkExec {
                     rec.barrier();
                 }
             }
-            if let Some(pan) = &l.post_attn_norm {
-                rec.rms_norm(&self.o, 0, pan, 0, &self.o, 0, ne, c.eps);
-                rec.barrier();
-            }
-            add_pre_norm(&mut rec, c, &self.x, 0, &self.o, 0, &l.ffn_norm, &self.xn, 0, ne, 1);
-            rec.barrier();
-            if let Some(moe) = &l.moe {
-                self.record_moe_ffn(&mut rec, l, moe, 1);
+            let last = if out.logits || out.hidden {
+                LastLayer::Norm(&self.hidden_buf)
             } else {
-                let (fin, foff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, 1, l.gate.hadamard || l.up.hadamard, None);
-                rec.qmv(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m);
-                rec.qmv(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m);
-                rec.barrier();
-                if c.act_gelu {
-                    rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, c.n_ff as u32);
-                } else {
-                    rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, c.n_ff as u32);
-                }
-                rec.barrier();
-                let (din, doff) = self.prepare_hadamard(&mut rec, &self.act, 0, l.down.k, 1, l.down.hadamard, None);
-                rec.qmv(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m);
-                rec.barrier();
-            }
-            if let Some(pfn) = &l.post_ffw_norm {
-                rec.rms_norm(&self.o, 0, pfn, 0, &self.o, 0, ne, c.eps);
-                rec.barrier();
-            }
-            if li < n_ds {
-                // DeepStack: x += o + ds[li]; folding ds into o keeps the fused add + norm below exact.
-                rec.add(&self.o, 0, &self.ds_buf, (li * c.n_embd) as u64, ne);
-                rec.barrier();
-            }
-            if li + 1 < self.layers.len() {
-                add_pre_norm(
-                    &mut rec,
-                    c,
-                    &self.x,
-                    0,
-                    &self.o,
-                    0,
-                    &self.layers[li + 1].attn_norm,
-                    &self.xn,
-                    0,
-                    ne,
-                    1,
-                );
-                rec.barrier();
-            } else if out.logits || out.hidden {
-                rec.add_rms_norm(&self.x, 0, &self.o, 0, &self.out_norm, 0, &self.hidden_buf, 0, ne, c.eps);
-                rec.barrier();
-            } else {
-                rec.add(&self.x, 0, &self.o, 0, ne);
-                rec.barrier();
-            }
+                LastLayer::Add
+            };
+            let ds = (li < n_ds).then(|| (li * c.n_embd) as u64);
+            self.record_layer_tail(&mut rec, li, 1, false, ds, last);
         }
 
         if out.logits {
