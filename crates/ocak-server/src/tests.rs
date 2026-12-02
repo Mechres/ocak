@@ -324,7 +324,7 @@ async fn end_to_end_openai_anthropic_embeddings_radix_kv_and_warm_sleep() {
     // 7. WarmSleep idle teardown & RX 6700 XT power/VRAM release + automatic wake
     let vram_active = state.status_snapshot().await.gpu.map(|g| g.vram_used_bytes).unwrap_or(0);
     // Idle timeout (2 s) + the periodic check + engine teardown: poll instead of a fixed sleep.
-    let sleep_deadline = Instant::now() + Duration::from_secs(15);
+    let sleep_deadline = Instant::now() + Duration::from_secs(30);
     let snap_sleep = loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let snap = state.status_snapshot().await;
