@@ -97,8 +97,9 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_API_KEY=local claude
 
 ### Windows (experimental)
 
-Windows builds target the **Vulkan** and **CPU** backends and have so far only been compiled in CI,
-not verified on real Windows GPU hardware. Prebuilt `.zip` files are attached to GitHub Releases;
+Windows builds target the **Vulkan** and **CPU** backends. Verified on an NVIDIA GeForce RTX 3080 Ti (Windows 11,
+Vulkan 1.3): Qwen3-4B Q4_K_M loads and decodes at 160 tok/s, and the server, web UI endpoint, chat and streaming work.
+Other GPUs and drivers are untested. Prebuilt `.zip` files are attached to GitHub Releases;
 to build from source install the [Vulkan SDK](https://vulkan.lunarg.com/) (for `glslangValidator`)
 and run `cargo build --release`.
 
