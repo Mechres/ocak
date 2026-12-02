@@ -1085,13 +1085,13 @@ impl XingExec {
             low, high, rope_mscale, ..
         } = yc;
 
-        let mut rec = c_vk.begin();
+        let mut rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
         let mut cur_a = true;
         for li in 0..c.n_layer {
             if li > 0 && li % XING_LAYERS_PER_SUBMIT == 0 {
                 rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
-                rec = c_vk.begin();
+                rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                 rec.set_defer_barriers(true);
             }
             let l = &self.layers[li];
@@ -1560,7 +1560,7 @@ impl XingExec {
                 low, high, rope_mscale, ..
             } = yc;
 
-            let mut rec = c_vk.begin();
+            let mut rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_defer_barriers(true);
             let mut cur_a = true; // true -> streams_a is active, false -> streams_b is active
             for li in 0..c.n_layer {
@@ -1886,7 +1886,7 @@ impl XingExec {
                 &self.layers[li].vk_wkv_a,
             ) {
                 let _ = c_vk.upload(bx, 0, bytemuck::cast_slice(&normed));
-                let mut rec = c_vk.begin();
+                let mut rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                 rec.qmv(va.ty, &va.buf, 0, bx, 0, by, 0, va.k, va.m);
                 rec.qmv(vkva.ty, &vkva.buf, 0, bx, 0, by, c.q_rank as u64, vkva.k, vkva.m);
                 if rec.finish_and_wait().is_ok() {
@@ -1915,7 +1915,7 @@ impl XingExec {
                 (&self.vk, &self.vk_x, &self.vk_y, &self.layers[li].vk_wq_b, &self.layers[li].vk_wk_b)
             {
                 let _ = c_vk.upload(bx, 0, bytemuck::cast_slice(&q_an));
-                let mut rec = c_vk.begin();
+                let mut rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                 rec.qmv(vqb.ty, &vqb.buf, 0, bx, 0, by, 0, vqb.k, vqb.m);
                 let q_lat_off = (nh * c.key_dim) as u64;
                 for h in 0..nh {
@@ -2012,7 +2012,7 @@ impl XingExec {
                     &self.layers[li].vk_wo,
                 ) {
                     let _ = c_vk.upload(bx, 0, bytemuck::cast_slice(&attn_lat));
-                    let mut rec = c_vk.begin();
+                    let mut rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                     for h in 0..nh {
                         rec.qmv(
                             vvb.ty,
@@ -2222,7 +2222,7 @@ impl XingExec {
                         vk_down_sh.as_ref(),
                     ) {
                         if ctx.upload(bx, 0, bytemuck::cast_slice(&normed)).is_ok() {
-                            let mut rec = ctx.begin();
+                            let mut rec = ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                             rec.zero_buf(bacc);
                             for (k_i, &(exp_id, _)) in sel.iter().enumerate() {
                                 rec.qmv(vg.ty, &vg.buf, exp_id as u64 * vg.slice_bytes, bx, 0, bg, 0, vg.k, vg.m);

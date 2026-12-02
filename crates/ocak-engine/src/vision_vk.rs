@@ -181,7 +181,7 @@ impl Qwen3VlVkEncoder {
         ctx.upload(&pos, 0, bytemuck::cast_slice(&pos_data)).map_err(be)?;
 
         let (nn, dd) = (n as u32, d as u32);
-        let mut rec = ctx.begin();
+        let mut rec = ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
         for (bi, b) in self.blocks.iter().enumerate() {
             rec.layernorm_rows(&hid, 0, &b.ln1_w, &b.ln1_b, &xn, 0, dd, nn, eps);

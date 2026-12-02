@@ -614,7 +614,7 @@ impl MtpDrafter {
 
         #[cfg(feature = "vulkan")]
         if let Some(gp) = &self.gpu {
-            let mut rec = gp.ctx.begin();
+            let mut rec = gp.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_defer_barriers(true);
             rec.update(&gp.tok_e, 0, bytemuck::cast_slice(tok_e));
             rec.update(&gp.h_in, 0, bytemuck::cast_slice(h_main));
@@ -780,7 +780,7 @@ impl MtpDrafter {
                     .map_err(|e| EngineError::Backend(e.to_string()))?;
                 let (ne32, nb) = (ne as u32, n as u32);
                 let pos = (pos0 + done) as u32;
-                let mut rec = gp.ctx.begin();
+                let mut rec = gp.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                 rec.set_defer_barriers(true);
                 rec.rms_norm_batch_io(&wb.tok_e, 0, ne32, &gp.enorm, 0, &wb.concat, 0, 2 * ne32, ne32, c.eps, nb);
                 rec.rms_norm_batch_io(&wb.h, 0, ne32, &gp.hnorm, 0, &wb.concat, ne as u64, 2 * ne32, ne32, c.eps, nb);
@@ -980,7 +980,7 @@ impl MtpDrafter {
             let (ne, nh, nkv, hd) = (c.n_embd, c.n_head, c.n_head_kv, c.head_dim);
             let kv_dim = nkv * hd;
             // Inputs written inside the same submit (no separate upload round trips).
-            let mut rec = gp.ctx.begin();
+            let mut rec = gp.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_defer_barriers(true);
             rec.update(&gp.tok_e, 0, bytemuck::cast_slice(&self.tok_e_scratch));
             if let Some(h) = h_main {
@@ -1329,7 +1329,7 @@ impl MtpDrafter {
 
         #[cfg(feature = "vulkan")]
         if let Some(gp) = &self.gpu {
-            let mut rec = gp.ctx.begin();
+            let mut rec = gp.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_defer_barriers(true);
             rec.update(&gp.tok_e, 0, bytemuck::cast_slice(tok_e));
             rec.update(&gp.h_in, 0, bytemuck::cast_slice(h_main));

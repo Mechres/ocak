@@ -780,31 +780,33 @@ impl VkContext {
         Ok(())
     }
 
+    /// Starts a recording; panics if the driver refuses (tests and tools). Engine code uses `try_begin` so a
+    /// lost device surfaces as an error the server can recover from.
     pub fn begin(&self) -> Recorder<'_> {
+        self.try_begin().unwrap_or_else(|e| panic!("vkBeginCommandBuffer: {e}"))
+    }
+
+    pub fn try_begin(&self) -> Result<Recorder<'_>, VkError> {
         let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_async(&mut exec);
         unsafe {
             if self.push_desc.is_none() {
                 self.device
-                    .reset_descriptor_pool(exec.desc_pool, vk::DescriptorPoolResetFlags::empty())
-                    .unwrap();
+                    .reset_descriptor_pool(exec.desc_pool, vk::DescriptorPoolResetFlags::empty())?;
             }
             self.device
-                .reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())
-                .unwrap();
-            self.device
-                .begin_command_buffer(
-                    exec.cmd_buf,
-                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .unwrap();
+                .reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())?;
+            self.device.begin_command_buffer(
+                exec.cmd_buf,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
         }
         let mut exec = exec;
         if exec.qpool != vk::QueryPool::null() {
             unsafe { self.device.cmd_reset_query_pool(exec.cmd_buf, exec.qpool, 0, PROF_QUERIES) };
             exec.q_names.clear();
         }
-        Recorder {
+        Ok(Recorder {
             ctx: self,
             exec,
             defer_barriers: false,
@@ -814,7 +816,7 @@ impl VkContext {
             q8_cache: None,
             mmq: mmq_enabled(),
             flash_attn: true,
-        }
+        })
     }
 }
 

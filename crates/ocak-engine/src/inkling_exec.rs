@@ -994,7 +994,7 @@ impl InklingExec {
         if let (Some(c), Some((buf, wt)), Some(bx), Some(by)) = (&self.vk, &m.gpu, &self.gpu_x, &self.gpu_y) {
             c.upload(bx, 0, bytemuck::cast_slice(&x[..m.k]))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
-            let mut rec = c.begin();
+            let mut rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.qmv(*wt, buf, 0, bx, 0, by, 0, m.k as u32, m.m as u32);
             rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
             c.download(by, 0, bytemuck::cast_slice_mut(&mut y))
@@ -1021,7 +1021,7 @@ impl InklingExec {
             let ne = self.n_embd as u32;
             c.upload(bx, 0, bytemuck::cast_slice(&cat))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
-            let mut rec = c.begin();
+            let mut rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             // down -> by[0..rank], gain -> by[rank..rank+ne], forget -> by[rank+ne..rank+2*ne]
             rec.qmv(*wtd, bd, 0, bx, 0, by, 0, 2 * ne, rank);
             rec.qmv(*wtg, bg, 0, by, 0, by, rank as u64, rank, ne);
@@ -1126,7 +1126,7 @@ impl InklingExec {
                     let o_g = o_s + p.attn_sink_proj.m as u64;
                     let o_kd = o_g + p.wqkv_gate.m as u64;
                     let mut total = o_kd;
-                    let mut rec = c.begin();
+                    let mut rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                     let ne = self.n_embd as u32;
                     rec.qmv(*wtq, bq, 0, bx, 0, by, o_q, ne, p.wq.m as u32);
                     rec.qmv(*wtk, bk, 0, bx, ne as u64, by, o_k, ne, p.wk.m as u32);
@@ -1376,7 +1376,7 @@ impl InklingExec {
             // Single-command-buffer fused GPU MoE (all 8 active experts: NVFP4 gate_up -> SITU -> NVFP4 down -> add_scaled)
             c.upload(bx, 0, bytemuck::cast_slice(&x_moe))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
-            let mut rec = c.begin();
+            let mut rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.zero_buf(bsum);
             for &(e, ew) in &top_w {
                 rec.qmv(
@@ -2574,7 +2574,7 @@ impl InklingExec {
         let part = (self.pb * ne) as u64;
         let n = b * ne32;
         c.upload(&bb.cur, 0, bytemuck::cast_slice(&emb)).map_err(be)?;
-        let mut rec = c.begin();
+        let mut rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
         rec.rms_norm_batch(&bb.cur, 0, &gp.tok_norm, 0, &bb.cur, 0, ne32, self.eps, b);
         rec.barrier();
@@ -2586,7 +2586,7 @@ impl InklingExec {
                 passes_recorded += 1;
                 if passes_recorded % INK_LAYERS_PER_SUBMIT == 0 {
                     rec.finish_and_wait().map_err(be)?;
-                    rec = c.begin();
+                    rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                     rec.set_defer_barriers(true);
                 }
             }};
@@ -2828,7 +2828,7 @@ impl InklingExec {
             let ne = self.n_embd as u32;
             c.upload(&gp.cur, 0, bytemuck::cast_slice(&emb))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
-            let mut rec = c.begin();
+            let mut rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_defer_barriers(true);
             rec.rms_norm(&gp.cur, 0, &gp.tok_norm, 0, &gp.cur, 0, ne, self.eps);
             rec.barrier();
