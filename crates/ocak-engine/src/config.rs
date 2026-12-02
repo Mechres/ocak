@@ -174,6 +174,8 @@ pub struct ModelConfig {
     /// Attention score scale when it is not `1/sqrt(head_dim)` (Gemma 4: 1.0). Executors fold the ratio into the
     /// query-norm weights at load, so the attention kernels keep their fixed `1/sqrt(head_dim)`.
     pub attn_scale: Option<f32>,
+    /// cos/sin magnitude scale of RoPE (Phi-3 LongRoPE attention factor); 1.0 elsewhere.
+    pub rope_mscale: f32,
     /// Per-layer output multiplier (`layer_output_scale`, Gemma 4); empty when absent.
     pub layer_out_scale: Vec<f32>,
     /// Gated GELU (tanh) instead of SwiGLU in the FFN (Gemma).
@@ -190,6 +192,18 @@ impl ModelConfig {
         self.n_head_kv * self.head_dim
     }
 
+    /// RoPE factor table for executors: per-frequency divisors (`rope_freqs.weight`, or a constant linear
+    /// factor) followed by one extra element, the cos/sin magnitude scale. `None` when the model has neither.
+    pub fn rope_factor_table(&self, g: &GgufFile) -> Option<Vec<f32>> {
+        let mut v = match g.tensor("rope_freqs.weight") {
+            Some(t) => g.try_tensor_to_f32(t).ok()?,
+            None if self.rope_linear_factor != 1.0 => vec![self.rope_linear_factor; (self.n_rot / 2).max(1)],
+            None => return None,
+        };
+        v.push(self.rope_mscale);
+        Some(v)
+    }
+
     pub fn supports_native_gguf(g: &GgufFile) -> bool {
         Self::from_gguf(g).is_ok()
     }
@@ -202,6 +216,7 @@ impl ModelConfig {
         if !matches!(
             arch.as_str(),
             "llama"
+                | "phi3"
                 | "qwen2"
                 | "qwen3"
                 | "qwen3moe"
@@ -215,7 +230,7 @@ impl ModelConfig {
                 | "inkling2_loop"
         ) {
             return Err(EngineError::Unsupported(format!(
-                "architecture '{arch}' (native engine supports llama, qwen2, qwen3, qwen3moe, gemma3, gemma4, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
+                "architecture '{arch}' (native engine supports llama, phi3, qwen2, qwen3, qwen3moe, gemma3, gemma4, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
             )));
         }
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
@@ -428,7 +443,7 @@ impl ModelConfig {
                     kv_layer_idx: i,
                     sliding_window: 0,
                     rope_base: rope_base_main,
-                    use_rope_factors: false,
+                    use_rope_factors: arch == "phi3" && has_rope_factors,
                     head_gate: false,
                 });
             }
@@ -550,6 +565,14 @@ impl ModelConfig {
                 1.0
             },
             rope_linear_factor,
+            rope_mscale: if arch == "phi3" {
+                g.arch_f64("rope.scaling.attn_factor")
+                    .map(|v| v as f32)
+                    .filter(|v| *v > 0.0)
+                    .unwrap_or(1.0)
+            } else {
+                1.0
+            },
             n_deepstack: g.arch_u64("n_deepstack_layers").unwrap_or(0) as usize,
             rope_sections: g
                 .ints(&format!("{arch}.rope.dimension_sections"))

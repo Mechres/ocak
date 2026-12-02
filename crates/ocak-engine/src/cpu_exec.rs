@@ -264,10 +264,7 @@ impl CpuExec {
             ple_model_proj,
             ple_proj_norm,
             out_norm: f32t(&g, &cfg.output_norm_name)?,
-            rope_factors: g
-                .tensor("rope_freqs.weight")
-                .map(|ti| g.tensor_to_f32(ti))
-                .or_else(|| (cfg.rope_linear_factor != 1.0).then(|| vec![cfg.rope_linear_factor; (cfg.n_rot / 2).max(1)])),
+            rope_factors: cfg.rope_factor_table(&g),
             kv: vec![0f32; layer_stride * cfg.n_kv_layers],
             layer_stride,
             logits: vec![0.0; cfg.n_vocab],

@@ -861,6 +861,7 @@ void rope_ext_f32(
         float theta = (float)pos * powf(freq_base, -2.0f * (float)lid / (float)n_rot) * inv_f;
         float c, s;
         sincosf(theta, &s, &c);
+        if (use_factors != 0u) { float ms = factors[half_rot]; c *= ms; s *= ms; }  // LongRoPE attention factor
         s_cos[lid] = c;
         s_sin[lid] = s;
     }
@@ -921,6 +922,7 @@ void rope_ext_kv_write_meta(
             float theta = (float)pos * powf(freq_base, -2.0f * (float)lid / (float)n_rot) * inv_f;
             float c, s;
             sincosf(theta, &s, &c);
+            if (use_factors != 0u) { float ms = factors[half_rot]; c *= ms; s *= ms; }  // LongRoPE attention factor
             float* base = q + (u64)bid * head_dim;
             u32 i0 = (mode == 0u) ? (2u * lid) : lid;
             u32 i1 = (mode == 0u) ? (2u * lid + 1u) : (lid + half_rot);
@@ -937,6 +939,7 @@ void rope_ext_kv_write_meta(
             float theta = (float)pos * powf(freq_base, -2.0f * (float)lid / (float)n_rot) * inv_f;
             float c, s;
             sincosf(theta, &s, &c);
+            if (use_factors != 0u) { float ms = factors[half_rot]; c *= ms; s *= ms; }  // LongRoPE attention factor
             u32 i0 = (mode == 0u) ? (2u * lid) : lid;
             u32 i1 = (mode == 0u) ? (2u * lid + 1u) : (lid + half_rot);
             float x0 = kbase[i0], x1 = kbase[i1];

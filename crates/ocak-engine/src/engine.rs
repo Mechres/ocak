@@ -236,7 +236,14 @@ pub struct NativeEngine {
 impl NativeEngine {
     pub fn load(path: impl AsRef<Path>, opts: EngineOptions) -> Result<Self, EngineError> {
         let model_path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
-        let g = Arc::new(GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?);
+        let mut gf = GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?;
+        if gf
+            .arch_u64("rope.scaling.original_context_length")
+            .is_some_and(|orig| opts.max_ctx as u64 > orig)
+        {
+            gf.select_longrope();
+        }
+        let g = Arc::new(gf);
         let cfg = ModelConfig::from_gguf(&g)?;
         let mut opts = opts;
         if opts.backend == BackendKind::Hip {
@@ -3013,6 +3020,38 @@ mod tests {
         assert!(text.contains("SYS"), "system message lost: {text}");
         assert!(text.contains("LAST"), "last user turn lost: {text}");
         assert!(!text.contains("filler"), "middle turn not dropped: {text}");
+    }
+
+    /// Phi-3 stores fused QKV and gate/up tensors: the loader must expose them as llama-style row views,
+    /// publish the short LongRoPE factors as `rope_freqs.weight` (long ones for large contexts), and the
+    /// config must carry the attention factor. Skips when the model is not present.
+    #[test]
+    fn phi3_fused_tensors_become_llama_views() {
+        let Some(home) = std::env::var_os("HOME") else { return };
+        let path = std::path::Path::new(&home).join("models-sweep/Phi-3.5-mini-instruct-Q4_K_M.gguf");
+        let Ok(mut g) = ocak_gguf::GgufFile::open(&path) else { return };
+        let cfg = crate::config::ModelConfig::from_gguf(&g).unwrap();
+        for (name, rows) in [
+            ("attn_q", 3072),
+            ("attn_k", 3072),
+            ("attn_v", 3072),
+            ("ffn_gate", 8192),
+            ("ffn_up", 8192),
+        ] {
+            let t = g
+                .tensor(&format!("blk.0.{name}.weight"))
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!((t.ne[0], t.ne[1]), (3072, rows), "{name}");
+        }
+        assert!(g.tensor("blk.0.attn_qkv.weight").is_none());
+        assert!((cfg.rope_mscale - 1.19).abs() < 0.01, "mscale {}", cfg.rope_mscale);
+        let table = cfg.rope_factor_table(&g).unwrap();
+        assert_eq!(table.len(), cfg.n_rot / 2 + 1);
+        assert_eq!(*table.last().unwrap(), cfg.rope_mscale);
+        let short = table[0];
+        g.select_longrope();
+        let long = cfg.rope_factor_table(&g).unwrap()[0];
+        assert_ne!(short, long, "long and short LongRoPE factors should differ");
     }
 
     /// Disk prefix cache: pages saved by `clear_kv` and restored by a fresh engine must give the

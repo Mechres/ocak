@@ -384,7 +384,7 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
     }
     total += raw_sz("token_embd.weight");
     total += f32_sz(&cfg.output_norm_name);
-    total += f32_sz("rope_freqs.weight");
+    total += f32_sz("rope_freqs.weight") + 256; // + the trailing magnitude-scale element
     if cfg.rope_linear_factor != 1.0 {
         total += align256(cfg.n_rot * 2);
     }
@@ -620,11 +620,7 @@ impl HipExec {
 
         let embd = upload_weight(&mut slab, &g, req_tensor(&g, "token_embd.weight")?, hdmd)?;
         let out_norm = upload_f32(&mut slab, &g, &cfg.output_norm_name)?;
-        let rope_factors = if g.tensor("rope_freqs.weight").is_some() {
-            upload_f32(&mut slab, &g, "rope_freqs.weight")?
-        } else if cfg.rope_linear_factor != 1.0 {
-            // Linear RoPE scaling (Gemma 3) as a constant factor vector.
-            let f = vec![cfg.rope_linear_factor; (cfg.n_rot / 2).max(1)];
+        let rope_factors = if let Some(f) = cfg.rope_factor_table(&g) {
             slab.alloc_and_upload(bytemuck::cast_slice(&f))?
         } else {
             mk_f32(cfg.head_dim / 2)?

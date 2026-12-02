@@ -112,11 +112,14 @@ pub fn rope_ext(
 ) {
     // The angle depends only on (pos, i): compute sin/cos once and apply it to every head.
     let half = n_rot / 2;
+    // An extra trailing factor element is the cos/sin magnitude scale (LongRoPE attention factor).
+    let mscale = factors.and_then(|f| f.get(half).copied()).unwrap_or(1.0);
     let sc: Vec<(f32, f32)> = (0..half)
         .map(|i| {
             let inv_f = factors.map(|f| 1.0 / f[i]).unwrap_or(1.0);
             let theta = pos as f32 * freq_base.powf(-2.0 * i as f32 / n_rot as f32) * inv_f;
-            theta.sin_cos()
+            let (s, c) = theta.sin_cos();
+            (s * mscale, c * mscale)
         })
         .collect();
     for h in 0..n_heads {

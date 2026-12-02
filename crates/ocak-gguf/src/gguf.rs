@@ -322,7 +322,7 @@ impl GgufFile {
             }
         }
         let index = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        Ok(Self {
+        let mut file = Self {
             path,
             version,
             alignment,
@@ -332,7 +332,80 @@ impl GgufFile {
             tensors,
             index,
             mmap,
-        })
+        };
+        file.apply_arch_views();
+        Ok(file)
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index = self.tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
+    }
+
+    /// Phi-3 stores fused `attn_qkv` (q, k, v rows stacked) and `ffn_up` (gate rows then up rows).
+    /// Quantized rows are independent, so each fused tensor is exposed as separate row-range views
+    /// under the llama tensor names and the rest of the engine sees a plain llama layout.
+    /// LongRoPE: `rope_factors_short` is published as `rope_freqs.weight` (see `select_longrope`).
+    fn apply_arch_views(&mut self) {
+        if self.architecture() != Some("phi3") {
+            return;
+        }
+        let n_head = self.arch_u64("attention.head_count").unwrap_or(0);
+        let n_kv = self.arch_u64("attention.head_count_kv").unwrap_or(n_head);
+        let n_embd = self.arch_u64("embedding_length").unwrap_or(0);
+        if n_head == 0 || n_embd == 0 {
+            return;
+        }
+        let hd = self.arch_u64("attention.key_length").unwrap_or(n_embd / n_head);
+        let (q_rows, kv_rows) = (n_head * hd, n_kv * hd);
+        let view = |t: &TensorInfo, name: String, row0: u64, rows: u64| {
+            let rb = t.row_bytes() as u64;
+            let mut v = t.clone();
+            v.name = name;
+            v.ne = [t.ne[0], rows, 1, 1];
+            v.n_dims = 2;
+            v.offset = t.offset + row0 * rb;
+            v.n_bytes = rows * rb;
+            v
+        };
+        let mut out = Vec::with_capacity(self.tensors.len() + 8);
+        for t in &self.tensors {
+            let blk = t.name.strip_prefix("blk.").and_then(|r| r.split_once('.'));
+            match blk {
+                Some((i, "attn_qkv.weight")) if t.ne[1] == q_rows + 2 * kv_rows && t.ne[2] == 1 && t.row_bytes() > 0 => {
+                    out.push(view(t, format!("blk.{i}.attn_q.weight"), 0, q_rows));
+                    out.push(view(t, format!("blk.{i}.attn_k.weight"), q_rows, kv_rows));
+                    out.push(view(t, format!("blk.{i}.attn_v.weight"), q_rows + kv_rows, kv_rows));
+                }
+                Some((i, "ffn_up.weight")) if t.ne[1] % 2 == 0 && t.ne[2] == 1 && t.row_bytes() > 0 => {
+                    let half = t.ne[1] / 2;
+                    // ggml_swiglu: silu(first half) * second half.
+                    out.push(view(t, format!("blk.{i}.ffn_gate.weight"), 0, half));
+                    out.push(view(t, format!("blk.{i}.ffn_up.weight"), half, half));
+                }
+                _ => out.push(t.clone()),
+            }
+        }
+        self.tensors = out;
+        if let Some(t) = self.tensors.iter_mut().find(|t| t.name == "rope_factors_short.weight") {
+            t.name = "rope_freqs.weight".into();
+        }
+        self.rebuild_index();
+    }
+
+    /// Phi-3 LongRoPE: use the long factor set (contexts beyond `original_context_length`) as
+    /// `rope_freqs.weight`. A no-op for other architectures or files without both sets.
+    pub fn select_longrope(&mut self) {
+        if self.architecture() != Some("phi3") || !self.index.contains_key("rope_factors_long.weight") {
+            return;
+        }
+        for t in &mut self.tensors {
+            match t.name.as_str() {
+                "rope_freqs.weight" => t.name = "rope_factors_short.weight".into(),
+                "rope_factors_long.weight" => t.name = "rope_freqs.weight".into(),
+                _ => {}
+            }
+        }
+        self.rebuild_index();
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {

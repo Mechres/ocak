@@ -722,11 +722,7 @@ impl VkExec {
         }
         let embd = upload_weight(&ctx, &g, req_tensor(&g, "token_embd.weight")?, hdmd)?;
         let out_norm = upload_f32(&ctx, &g, &cfg.output_norm_name)?;
-        let rope_factors = if g.tensor("rope_freqs.weight").is_some() {
-            upload_f32(&ctx, &g, "rope_freqs.weight")?
-        } else if cfg.rope_linear_factor != 1.0 {
-            // Linear RoPE scaling (Gemma 3) as a constant factor vector.
-            let f = vec![cfg.rope_linear_factor; (cfg.n_rot / 2).max(1)];
+        let rope_factors = if let Some(f) = cfg.rope_factor_table(&g) {
             let buf = ctx
                 .create_device_buffer((f.len() * 4) as u64)
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
