@@ -1022,6 +1022,85 @@ fn vk_attention_prefill_matches_batch() {
 
 #[test]
 #[ignore = "benchmark"]
+fn vk_attention_prefill_bench() {
+    // Qwen3-4B-shaped prefill attention (32 heads, 8 KV heads, head_dim 128) for a 512-token chunk at
+    // the start and at 12k of context; also the max error against the plain batch kernel.
+    let c = VkContext::new().expect("vulkan init");
+    let mut s = 0x51ED_2701u64;
+    let mut rnd = || -> f32 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    };
+    for &(nh, nkv, hd, pos0, ntok) in &[
+        (32u32, 8u32, 128u32, 0u32, 512u32),
+        (32, 8, 128, 12000, 512),
+        (32, 8, 128, 24000, 512),
+    ] {
+        let n_ctx = (pos0 + ntok) as usize;
+        let n_pages = n_ctx.div_ceil(16);
+        let row_words = (nkv as usize * hd as usize).div_ceil(32) * 9;
+        let mut kvd: Vec<u32> = Vec::with_capacity(n_pages * 2 * 16 * row_words);
+        for _ in 0..n_pages * 2 * 16 {
+            for blk in 0..(nkv as usize * hd as usize / 32) {
+                let vals: Vec<f32> = (0..32).map(|_| rnd()).collect();
+                let amax = vals.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let d = (amax / 127.0).max(1e-20);
+                for w in 0..8 {
+                    let mut packed = 0u32;
+                    for j in 0..4 {
+                        let q = (vals[w * 4 + j] / d).round().clamp(-127.0, 127.0) as i8;
+                        packed |= ((q as u8) as u32) << (8 * j);
+                    }
+                    kvd.push(packed);
+                }
+                kvd.push(d.to_bits());
+            }
+        }
+        let pt: Vec<u32> = (0..n_pages as u32).collect();
+        let qv: Vec<f32> = (0..(ntok * nh * hd) as usize).map(|_| rnd() * 4.0).collect();
+        let bkv = c.create_device_buffer((kvd.len() * 4) as u64).unwrap();
+        c.upload(&bkv, 0, bytemuck::cast_slice(&kvd)).unwrap();
+        let bpt = c.create_device_buffer((pt.len() * 4).max(16) as u64).unwrap();
+        c.upload(&bpt, 0, bytemuck::cast_slice(&pt)).unwrap();
+        let bq = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        c.upload(&bq, 0, bytemuck::cast_slice(&qv)).unwrap();
+        let bo1 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        let bo2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        let run = |n: usize| {
+            let mut rec = c.begin();
+            for _ in 0..n {
+                rec.attention_prefill(&bq, 0, &bkv, 0, &bpt, 0, &bo1, 0, nh, nkv, hd, pos0, 0, ntok);
+                rec.barrier();
+            }
+            rec.finish_and_wait().unwrap();
+        };
+        run(2);
+        let t = std::time::Instant::now();
+        run(10);
+        let dt = t.elapsed().as_secs_f64() / 10.0;
+        // Causal work: each query attends to its prefix; QK^T and PV are 2 flops per MAC each.
+        let keys_avg = pos0 as f64 + ntok as f64 / 2.0;
+        let flops = 4.0 * ntok as f64 * nh as f64 * hd as f64 * keys_avg;
+        let mut rec = c.begin();
+        rec.attention_prefill(&bq, 0, &bkv, 0, &bpt, 0, &bo1, 0, nh, nkv, hd, pos0, 0, ntok);
+        rec.attention_batch(&bq, 0, &bkv, 0, &bpt, 0, &bo2, 0, nh, nkv, hd, pos0, 0, ntok);
+        rec.finish_and_wait().unwrap();
+        let mut o1 = vec![0f32; qv.len()];
+        let mut o2 = vec![0f32; qv.len()];
+        c.download(&bo1, 0, bytemuck::cast_slice_mut(&mut o1)).unwrap();
+        c.download(&bo2, 0, bytemuck::cast_slice_mut(&mut o2)).unwrap();
+        let maxerr = o1.iter().zip(&o2).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        let meanerr = o1.iter().zip(&o2).map(|(x, y)| (x - y).abs() as f64).sum::<f64>() / o1.len() as f64;
+        eprintln!(
+            "prefill attention pos0={pos0} ntok={ntok}: {:.3} ms  {:.2} TFLOPS  max err {maxerr:.2e} mean err {meanerr:.2e}",
+            dt * 1e3,
+            flops / dt / 1e12
+        );
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
 fn vk_small_batch_bench() {
     // Decode-shaped matvecs (Qwen3.8 FFN: k=5120, m=17408). Six weight copies are rotated so
     // the weights come from VRAM rather than the 96 MB Infinity Cache.
