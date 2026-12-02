@@ -5,7 +5,7 @@
 use crate::AppState;
 use ocak_engine::{ActiveSlot, GenRequest, GenResult, PendingSlot, TokenLogprob};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
@@ -40,6 +40,10 @@ fn prefill_chunk(native: usize) -> usize {
 pub struct BatchCoordinator {
     queue: Mutex<VecDeque<BatchJob>>,
     running: AtomicBool,
+    /// When a request last arrived while the batcher was already busy (ms since `epoch`, plus one;
+    /// 0 = never). Hybrid models use it to decide between the single-request path and slots.
+    last_overlap_ms: AtomicU64,
+    epoch: Instant,
 }
 
 impl Default for BatchCoordinator {
@@ -53,7 +57,29 @@ impl BatchCoordinator {
         Self {
             queue: Mutex::new(VecDeque::new()),
             running: AtomicBool::new(false),
+            last_overlap_ms: AtomicU64::new(0),
+            epoch: Instant::now(),
         }
+    }
+
+    /// How long after overlapping requests hybrid models keep using slots instead of the solo path.
+    const OVERLAP_WINDOW_MS: u64 = 30_000;
+
+    fn mark_overlap(&self) {
+        self.last_overlap_ms
+            .store(self.epoch.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+    }
+
+    /// True when requests overlapped recently, so a lone hybrid-model request should still go through
+    /// the slot path: the solo path (MTP, prompt lookup) runs a whole generation before any request
+    /// that arrives meanwhile can start. `OCAK_HYBRID_SOLO=1` turns this off (always solo when alone).
+    fn recent_overlap(&self) -> bool {
+        static ALWAYS_SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ALWAYS_SOLO.get_or_init(|| matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("1" | "always"))) {
+            return false;
+        }
+        let at = self.last_overlap_ms.load(Ordering::Relaxed);
+        at != 0 && (self.epoch.elapsed().as_millis() as u64 + 1).saturating_sub(at) < Self::OVERLAP_WINDOW_MS
     }
 
     const MAX_QUEUE_DEPTH: usize = 128;
@@ -74,6 +100,9 @@ impl BatchCoordinator {
         {
             let coord = Arc::clone(self);
             tokio::task::spawn_blocking(move || coord.run_loop(st));
+        } else {
+            // The batcher was already busy: this request overlaps with another one.
+            self.mark_overlap();
         }
     }
 
@@ -165,6 +194,7 @@ impl BatchCoordinator {
             // Hybrid models keep MTP / prompt lookup / prefix snapshots on the single-request path
             // and switch to slots only when another request for the model is already waiting.
             let alone = active.engine.slots_only_when_concurrent()
+                && !self.recent_overlap()
                 && !self
                     .queue
                     .lock()
@@ -491,5 +521,25 @@ impl BatchCoordinator {
             st.cache_engine_status(&active.id, &active.engine);
             st.governor.blocking_lock().touch(&target_model, Instant::now());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_window_is_sticky_but_expires() {
+        let c = BatchCoordinator::new();
+        assert!(!c.recent_overlap(), "no overlap seen yet: lone hybrid requests stay solo");
+        c.mark_overlap();
+        assert!(c.recent_overlap(), "right after an overlap, lone requests use slots");
+        // Same coordinator, but its clock started 100 s ago and the overlap happened at its start.
+        let old = BatchCoordinator {
+            epoch: Instant::now() - std::time::Duration::from_secs(100),
+            ..BatchCoordinator::new()
+        };
+        old.last_overlap_ms.store(1, Ordering::Relaxed);
+        assert!(!old.recent_overlap(), "an overlap older than the window no longer counts");
     }
 }

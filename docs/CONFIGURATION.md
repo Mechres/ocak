@@ -77,6 +77,7 @@ passed to `llama-server`.
 | `OCAK_REC_SNAP_EVERY=N` | Tokens between periodic recurrent-state snapshots during prefill (default 2048, rounded to 16). |
 | `OCAK_N_CPU_MOE=N` | Xing / Inkling: number of MoE layers whose experts stay in host memory. Default 8 (Xing up to 11 GiB) or 12, raised automatically when less VRAM is free than the model needs (keeps the weights plus a KV / scratch reserve on the device). |
 | `OCAK_DISABLE_MTP=1` | Turn speculative decoding off. |
+| `OCAK_HYBRID_SOLO` | Hybrid models (Qwen3.5, LFM) run a lone request on a single-request path with MTP and prompt lookup, and a request that arrives meanwhile waits for it to finish. By default the server switches to batched slots for 30 s after it sees overlapping requests (a one-time wait, then concurrent requests interleave). `1` or `always`: never switch (best single-user speed). `0`: always use slots (about 11-16% slower for one request, 1.4-1.6x the throughput of 2-4 concurrent requests, no head-of-line blocking). |
 | `OCAK_PROMPT_LOOKUP=0` | Turn off prompt-lookup speculative decoding, which models without an MTP drafter use by default: tokens that followed an earlier occurrence of the current 3-token n-gram are drafted and verified in one batched pass (lossless; backs off while drafts are rejected). |
 | `OCAK_MTP_DRAFTS=1..3` | Draft tokens per speculative step (default 2). |
 | `OCAK_MTP_FROM=PATH` | Borrow the NextN MTP head from another GGUF of the same model when the loaded file has none (e.g. a Qwen3.8 IQ2_S quant). |

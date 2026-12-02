@@ -149,6 +149,10 @@ async fn async_main() -> anyhow::Result<()> {
         }
     };
     state.shutdown().await;
+    // OCAK_GPU_PROFILE=1: per-kernel GPU timing of everything the server ran.
+    if let Some(report) = ocak_vk::take_gpu_profile_report() {
+        eprintln!("{report}");
+    }
     res??;
     Ok(())
 }

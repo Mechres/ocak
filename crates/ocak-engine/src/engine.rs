@@ -550,8 +550,14 @@ impl NativeEngine {
     }
     /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
     /// slots when requests are actually concurrent.
+    ///
+    /// A lone request keeps the single-request path for its whole generation, so a request that arrives
+    /// meanwhile waits for it to finish. `OCAK_HYBRID_SOLO=0` sends every request through the slot path
+    /// instead (no MTP / prompt lookup, but concurrent requests interleave).
     pub fn slots_only_when_concurrent(&self) -> bool {
-        self.cfg.is_hybrid
+        static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let solo = *SOLO.get_or_init(|| !matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("0" | "false")));
+        self.cfg.is_hybrid && solo
     }
 
     pub fn backend_name(&self) -> &str {
