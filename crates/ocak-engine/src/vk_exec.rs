@@ -1,7 +1,7 @@
 use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use ocak_gguf::{GgufFile, TensorInfo};
-use ocak_vk::{Buffer, VkContext, WType};
+use ocak_vk::{Buffer, Recorder, VkContext, WType};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -399,6 +399,50 @@ fn req_tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineE
     g.tensor(name).ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))
 }
 
+/// (n_heads, head_dim) a QK-norm dispatch runs over: per head normally; OLMo 2 normalises the whole projection, which
+/// is one "head" as wide as all heads together (its norm weights are `n_head * head_dim` long).
+fn qk_norm_dims(c: &ModelConfig, n_heads: u32, head_dim: u32) -> (u32, u32) {
+    if c.arch == "olmo2" {
+        (1, n_heads * head_dim)
+    } else {
+        (n_heads, head_dim)
+    }
+}
+
+/// Pre-attention / pre-FFN norm: `out = rms_norm(x) * w`, or a plain copy for OLMo 2, whose sub-layers read the
+/// raw residual stream. `batch` consecutive rows of `n` floats.
+fn pre_norm(rec: &mut Recorder<'_>, c: &ModelConfig, x: &Buffer, x_off: u64, w: &Buffer, out: &Buffer, out_off: u64, n: u32, batch: u32) {
+    if c.pre_norms {
+        rec.rms_norm_batch(x, x_off, w, 0, out, out_off, n, c.eps, batch);
+    } else {
+        rec.copy(x, x_off, out, out_off, n * batch);
+    }
+}
+
+/// Residual add followed by the pre-norm of the next sub-layer (`x += r; out = norm(x)`), fused unless the model has
+/// no pre-norms.
+fn add_pre_norm(
+    rec: &mut Recorder<'_>,
+    c: &ModelConfig,
+    x: &Buffer,
+    x_off: u64,
+    r: &Buffer,
+    r_off: u64,
+    w: &Buffer,
+    out: &Buffer,
+    out_off: u64,
+    n: u32,
+    batch: u32,
+) {
+    if c.pre_norms {
+        rec.add_rms_norm_batch(x, x_off, r, r_off, w, 0, out, out_off, n, c.eps, batch);
+    } else {
+        rec.add(x, x_off, r, r_off, n * batch);
+        rec.barrier();
+        rec.copy(x, x_off, out, out_off, n * batch);
+    }
+}
+
 impl VkExec {
     pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize, moe_gtt_layers: usize) -> Result<Self, EngineError> {
         // Gemma 4's 512-wide global heads go through `attention_wide` (up to 512); everything else is limited to 256.
@@ -691,8 +735,17 @@ impl VkExec {
                 )
             };
             layers.push(VkLayer {
-                attn_norm: upload_f32(&ctx, &g, &p("attn_norm.weight"))?,
-                ffn_norm: upload_f32(&ctx, &g, &p(&cfg.ffn_norm_suffix))?,
+                // OLMo 2 has no pre-norms: placeholder buffers keep the layer struct uniform.
+                attn_norm: if cfg.pre_norms {
+                    upload_f32(&ctx, &g, &p("attn_norm.weight"))?
+                } else {
+                    mk(1)?
+                },
+                ffn_norm: if cfg.pre_norms {
+                    upload_f32(&ctx, &g, &p(&cfg.ffn_norm_suffix))?
+                } else {
+                    mk(1)?
+                },
                 post_attn_norm: if cfg.has_post_norms {
                     Some(upload_f32(&ctx, &g, &p("post_attention_norm.weight"))?)
                 } else {
@@ -1454,15 +1507,16 @@ impl Executor for VkExec {
 
         if !self.layers.is_empty() {
             for b in 0..slots.len() {
-                rec.rms_norm(
+                pre_norm(
+                    &mut rec,
+                    c,
                     &self.x,
                     (b * c.n_embd) as u64,
                     &self.layers[0].attn_norm,
-                    0,
                     &self.xn,
                     (b * c.n_embd) as u64,
                     ne,
-                    c.eps,
+                    1,
                 );
             }
             rec.barrier();
@@ -1626,10 +1680,12 @@ impl Executor for VkExec {
                 if q_norm.is_some() || k_norm.is_some() {
                     for b in 0..slots.len() {
                         if let Some(qn) = q_norm {
-                            rec.rms_norm_heads(&self.q, (b * qd as usize) as u64, qn, c.n_head as u32, c.head_dim as u32, c.eps);
+                            let (nh, hd) = qk_norm_dims(c, c.n_head as u32, c.head_dim as u32);
+                            rec.rms_norm_heads(&self.q, (b * qd as usize) as u64, qn, nh, hd, c.eps);
                         }
                         if let Some(kn) = k_norm {
-                            rec.rms_norm_heads(&self.k, (b * kv_dim) as u64, kn, *n_head_kv, c.head_dim as u32, c.eps);
+                            let (nh, hd) = qk_norm_dims(c, *n_head_kv, c.head_dim as u32);
+                            rec.rms_norm_heads(&self.k, (b * kv_dim) as u64, kn, nh, hd, c.eps);
                         }
                     }
                     rec.barrier();
@@ -1706,17 +1762,18 @@ impl Executor for VkExec {
                 rec.barrier();
             }
             for b in 0..slots.len() {
-                rec.add_rms_norm(
+                add_pre_norm(
+                    &mut rec,
+                    c,
                     &self.x,
                     (b * c.n_embd) as u64,
                     &self.o,
                     (b * c.n_embd) as u64,
                     &l.ffn_norm,
-                    0,
                     &self.xn,
                     (b * c.n_embd) as u64,
                     ne,
-                    c.eps,
+                    1,
                 );
             }
             rec.barrier();
@@ -1745,17 +1802,18 @@ impl Executor for VkExec {
             }
             if li + 1 < self.layers.len() {
                 for b in 0..slots.len() {
-                    rec.add_rms_norm(
+                    add_pre_norm(
+                        &mut rec,
+                        c,
                         &self.x,
                         (b * c.n_embd) as u64,
                         &self.o,
                         (b * c.n_embd) as u64,
                         &self.layers[li + 1].attn_norm,
-                        0,
                         &self.xn,
                         (b * c.n_embd) as u64,
                         ne,
-                        c.eps,
+                        1,
                     );
                 }
                 rec.barrier();
@@ -2455,7 +2513,7 @@ impl VkExec {
         }
 
         if !self.layers.is_empty() {
-            rec.rms_norm(&self.x, 0, &self.layers[0].attn_norm, 0, &self.xn, 0, ne, c.eps);
+            pre_norm(&mut rec, c, &self.x, 0, &self.layers[0].attn_norm, &self.xn, 0, ne, 1);
             rec.barrier();
         }
 
@@ -2511,10 +2569,12 @@ impl VkExec {
                     }
                     if q_norm.is_some() || k_norm.is_some() {
                         if let Some(qn) = q_norm {
-                            rec.rms_norm_heads(&self.q, 0, qn, c.n_head as u32, c.head_dim as u32, c.eps);
+                            let (nh, hd) = qk_norm_dims(c, c.n_head as u32, c.head_dim as u32);
+                            rec.rms_norm_heads(&self.q, 0, qn, nh, hd, c.eps);
                         }
                         if let Some(kn) = k_norm {
-                            rec.rms_norm_heads(&self.k, 0, kn, *n_head_kv, c.head_dim as u32, c.eps);
+                            let (nh, hd) = qk_norm_dims(c, *n_head_kv, c.head_dim as u32);
+                            rec.rms_norm_heads(&self.k, 0, kn, nh, hd, c.eps);
                         }
                         rec.barrier();
                     }
@@ -2663,7 +2723,7 @@ impl VkExec {
                 rec.rms_norm(&self.o, 0, pan, 0, &self.o, 0, ne, c.eps);
                 rec.barrier();
             }
-            rec.add_rms_norm(&self.x, 0, &self.o, 0, &l.ffn_norm, 0, &self.xn, 0, ne, c.eps);
+            add_pre_norm(&mut rec, c, &self.x, 0, &self.o, 0, &l.ffn_norm, &self.xn, 0, ne, 1);
             rec.barrier();
             if let Some(moe) = &l.moe {
                 self.record_moe_ffn(&mut rec, l, moe, 1);
@@ -2692,7 +2752,19 @@ impl VkExec {
                 rec.barrier();
             }
             if li + 1 < self.layers.len() {
-                rec.add_rms_norm(&self.x, 0, &self.o, 0, &self.layers[li + 1].attn_norm, 0, &self.xn, 0, ne, c.eps);
+                add_pre_norm(
+                    &mut rec,
+                    c,
+                    &self.x,
+                    0,
+                    &self.o,
+                    0,
+                    &self.layers[li + 1].attn_norm,
+                    &self.xn,
+                    0,
+                    ne,
+                    1,
+                );
                 rec.barrier();
             } else if out.logits || out.hidden {
                 rec.add_rms_norm(&self.x, 0, &self.o, 0, &self.out_norm, 0, &self.hidden_buf, 0, ne, c.eps);
@@ -2966,7 +3038,7 @@ impl VkExec {
         let layer_list = &self.layers[layers];
         for (li, l) in layer_list.iter().enumerate() {
             if li == 0 {
-                rec.rms_norm_batch(&self.x, 0, &l.attn_norm, 0, &self.xn, 0, ne, c.eps, batch);
+                pre_norm(rec, c, &self.x, 0, &l.attn_norm, &self.xn, 0, ne, batch);
                 rec.barrier();
             }
             match &l.mixer {
@@ -3031,11 +3103,13 @@ impl VkExec {
                     }
                     if q_norm.is_some() || k_norm.is_some() {
                         if let Some(qn) = q_norm {
-                            rec.rms_norm_heads_batch(&self.q, 0, qn, nh, hd, c.eps, batch);
+                            let (qh, qd) = qk_norm_dims(c, nh, hd);
+                            rec.rms_norm_heads_batch(&self.q, 0, qn, qh, qd, c.eps, batch);
                         }
                         if *writes_kv {
                             if let Some(kn) = k_norm {
-                                rec.rms_norm_heads_batch(&self.k, 0, kn, *n_head_kv, hd, c.eps, batch);
+                                let (kh, kd) = qk_norm_dims(c, *n_head_kv, hd);
+                                rec.rms_norm_heads_batch(&self.k, 0, kn, kh, kd, c.eps, batch);
                             }
                             if c.arch == "gemma4" {
                                 // Gemma 4 normalizes V per head without a weight.
@@ -3321,7 +3395,7 @@ impl VkExec {
                 rec.rms_norm_batch(&self.o, x_last, pan, 0, &self.o, x_last, ne, c.eps, rows);
                 rec.barrier();
             }
-            rec.add_rms_norm_batch(&self.x, x_last, &self.o, x_last, &l.ffn_norm, 0, &self.xn, 0, ne, c.eps, rows);
+            add_pre_norm(rec, c, &self.x, x_last, &self.o, x_last, &l.ffn_norm, &self.xn, 0, ne, rows);
             rec.barrier();
             let batch = rows;
             if let Some(moe) = &l.moe {
@@ -3399,13 +3473,13 @@ impl VkExec {
                     rec.barrier();
                 }
                 if let Some(next) = layer_list.get(li + 1) {
-                    rec.rms_norm_batch(&self.x, 0, &next.attn_norm, 0, &self.xn, 0, ne, c.eps, batch);
+                    pre_norm(rec, c, &self.x, 0, &next.attn_norm, &self.xn, 0, ne, batch);
                     rec.barrier();
                 }
                 continue;
             }
             if let Some(next) = layer_list.get(li + 1) {
-                rec.add_rms_norm_batch(&self.x, 0, &self.o, 0, &next.attn_norm, 0, &self.xn, 0, ne, c.eps, batch);
+                add_pre_norm(rec, c, &self.x, 0, &self.o, 0, &next.attn_norm, &self.xn, 0, ne, batch);
             } else {
                 rec.add(&self.x, x_last, &self.o, 0, batch * ne);
             }

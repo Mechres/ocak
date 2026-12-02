@@ -7,7 +7,7 @@ Small Q4_K_M GGUFs, greedy decoding, prompt `The three laws of thermodynamics ar
 | :--- | :--- | :--- |
 | Llama-3.2-1B-Instruct | `llama` | runs; text identical to llama.cpp for 40 tokens (after the BOS fix below) |
 | LFM2.5-2.6B | `lfm2` | runs; diverges from llama.cpp at a floating-point near-tie (Ocak CPU = llama.cpp GPU, Ocak Vulkan = llama.cpp CPU) |
-| OLMo-2-0425-1B-Instruct | `olmo2` | **supported on CPU** (added after the sweep): 2 of 4 prompts identical to llama.cpp, a third shares a long prefix, the fourth differs at the first token (llama.cpp CPU agrees with llama.cpp GPU there, so this one is open) |
+| OLMo-2-0425-1B-Instruct | `olmo2` | **supported on Vulkan and CPU** (added after the sweep): Vulkan matches llama.cpp exactly on 3 of 4 prompts (the fourth shares 134 chars); 326 tok/s decode on the RX 6700 XT vs 7.5 on CPU. HIP falls back to Vulkan |
 | Granite-3.3-2B-Instruct | `granite` | not supported |
 | Gemma-2-2B-it | `gemma2` | **supported on CPU** (added after the sweep): matches llama.cpp's CPU run exactly on the first prompt; llama.cpp's own GPU and CPU runs disagree on two prompts (near-ties) |
 | SmolLM3-3B | `smollm3` | not supported |
@@ -40,9 +40,9 @@ wrongly. They can still be served through the llama-server bridge.
   outputs verified on LFM3 and Gemma 3 across Vulkan, HIP and CPU).
 - `<|end|>` is now an end-of-generation token, as in llama.cpp.
 
-## olmo2 and gemma2 notes (CPU executor only so far)
-- Both load through the CPU executor; a Vulkan or HIP request falls back to CPU with a message, because the GPU
-  kernels do not have the needed variants yet.
+## olmo2 and gemma2 notes
+- Gemma 2 loads through the CPU executor only (a Vulkan or HIP request falls back to CPU with a message): the GPU
+  attention kernels need a soft-cap variant. OLMo 2 runs on Vulkan and CPU; a HIP request falls back to Vulkan.
 - OLMo 2: no pre-attention / pre-FFN norm (`ModelConfig::pre_norms`), QK-norm over the whole projection
   (weight length `n_head * head_dim`), post-attention and post-FFN norms. Tokenizer pre-type `dbrx` uses the
   llama3 split regex.

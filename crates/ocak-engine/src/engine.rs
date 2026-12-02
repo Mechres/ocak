@@ -248,9 +248,15 @@ impl NativeEngine {
         let mut opts = opts;
         // These architectures are implemented in the CPU executor only so far (OLMo 2 skips the pre-norms,
         // Gemma 2 caps attention logits inside the attention kernel); the GPU kernels do not support either yet.
-        if matches!(cfg.arch.as_str(), "olmo2" | "gemma2") && opts.backend != BackendKind::CpuAvx2 {
+        // OLMo 2 runs on Vulkan; HIP does not have the no-pre-norm path yet. Gemma 2 needs attention soft-cap kernels.
+        let cpu_only = cfg.arch == "gemma2";
+        let vk_only = cfg.arch == "olmo2";
+        if cpu_only && opts.backend != BackendKind::CpuAvx2 {
             eprintln!("ocak: {} runs on the CPU backend (no GPU kernels for it yet)", cfg.arch);
             opts.backend = BackendKind::CpuAvx2;
+        } else if vk_only && opts.backend == BackendKind::Hip {
+            eprintln!("ocak: {} runs on Vulkan (no HIP path yet)", cfg.arch);
+            opts.backend = BackendKind::Vulkan;
         }
         if opts.backend == BackendKind::Hip {
             // Routed experts are implemented in the Vulkan and CPU executors only, and the HIP executor keeps every
