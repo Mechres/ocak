@@ -126,7 +126,7 @@ answer; when the template opens a reasoning block first, a "must call" instructi
 instead.
 
 **JSON mode.** `response_format: {"type": "json_object"}` (or `json_schema`) constrains decoding to
-a valid JSON *object*. Schemas are not enforced beyond that. With reasoning models the constraint
+a valid JSON *object*; with `json_schema` the reply is constrained to the schema (see Structured output). With reasoning models the constraint
 starts after the reasoning block.
 
 **Cancellation.** Closing the connection cancels the generation (also when tools are in use).
@@ -178,8 +178,7 @@ milliseconds for small models). A model that is still generating is never unload
   are forwarded to a mergen fleet server (`MERGEN_SERVER_URL`,
   default `127.0.0.1:8088`).
 
-Both bridges answer streaming requests with a valid SSE stream, but the reply arrives in one piece
-rather than token by token.
+Both bridges relay streaming requests live from the upstream server's own SSE stream, token by token.
 
 ## Running as a service
 

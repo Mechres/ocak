@@ -78,17 +78,27 @@ impl BatchCoordinator {
     }
 
     fn run_loop(&self, st: Arc<AppState>) {
-        // If the loop unwinds (engine panic), clear `running` so the next submit can respawn it
-        // instead of leaving every later request queued forever.
-        struct RunningGuard<'a>(&'a AtomicBool);
+        // If the loop unwinds (engine panic), clear `running` so the next submit can respawn it instead of
+        // leaving every later request queued forever, and drop the engine: its live slots and pending
+        // prompts were lost mid-flight (leaked KV pages, recurrent slots, hybrid_pending), and the
+        // tokio mutex does not poison, so the next request would otherwise run on corrupt state.
+        struct RunningGuard<'a>(&'a AtomicBool, &'a Arc<AppState>);
         impl Drop for RunningGuard<'_> {
             fn drop(&mut self) {
                 if std::thread::panicking() {
+                    if let Ok(mut g) = self.1.native.try_lock() {
+                        if let Some(a) = g.take() {
+                            let id = a.id.clone();
+                            // A second panic while unwinding would abort the process.
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(a)));
+                            self.1.forget_native_after_device_loss(&mut g, &id);
+                        }
+                    }
                     self.0.store(false, Ordering::Release);
                 }
             }
         }
-        let _running_guard = RunningGuard(&self.running);
+        let _running_guard = RunningGuard(&self.running, &st);
         /// A request whose prompt is still being evaluated chunk by chunk between other slots' decode steps.
         struct PendingJob {
             slot: PendingSlot,
@@ -218,14 +228,28 @@ impl BatchCoordinator {
 
             // Continuous batching loop: admit newly arrived compatible jobs between every decode step!
             let mut pending: Vec<PendingJob> = Vec::new();
+            let mut busy_at: Option<usize> = None;
             while !live.is_empty() || !pending.is_empty() {
                 // Admit any queued jobs for the same model up to MAX_BATCH_SLOTS (avoiding HOL blocking)
                 while live.len() + pending.len() < MAX_BATCH_SLOTS {
+                    // No device memory was left for another hybrid sequence: do not re-tokenize the
+                    // waiting prompt every decode step, wait until a running slot finishes.
+                    if busy_at.is_some_and(|n| live.len() + pending.len() >= n) {
+                        break;
+                    }
+                    busy_at = None;
+                    // A pending hybrid prompt owns the executor's working recurrent state: nothing else that
+                    // touches it (another prompt, an image request) may start until it completes.
+                    if active.engine.chunked_prefill_exclusive() && !pending.is_empty() {
+                        break;
+                    }
                     let next_opt = {
                         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        q.iter().position(|j| j.model_id == target_model).and_then(|pos| q.remove(pos))
+                        q.iter()
+                            .position(|j| j.model_id == target_model)
+                            .and_then(|pos| q.remove(pos).map(|j| (pos, j)))
                     };
-                    let Some(job) = next_opt else { break };
+                    let Some((qpos, job)) = next_opt else { break };
                     let BatchJob {
                         model_id,
                         greq,
@@ -233,18 +257,6 @@ impl BatchCoordinator {
                         lp_tx,
                         done_tx,
                     } = job;
-                    // A pending hybrid prompt owns the executor's working recurrent state: nothing else that touches it
-                    // (another prompt, an image request) may start until it completes.
-                    if active.engine.chunked_prefill_exclusive() && !pending.is_empty() {
-                        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_front(BatchJob {
-                            model_id,
-                            greq,
-                            token_tx,
-                            lp_tx,
-                            done_tx,
-                        });
-                        break;
-                    }
                     // While other slots stream, evaluate this prompt in chunks between their decode steps.
                     if (!live.is_empty() || !pending.is_empty()) && active.engine.can_chunk_prefill(&greq) {
                         match active.engine.begin_slot_chunked(greq.clone()) {
@@ -258,13 +270,22 @@ impl BatchCoordinator {
                             }
                             Err(ocak_engine::EngineError::SlotsBusy) => {
                                 // No device memory for another hybrid sequence: wait for a slot to finish.
-                                self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_front(BatchJob {
-                                    model_id,
-                                    greq,
-                                    token_tx,
-                                    lp_tx,
-                                    done_tx,
-                                });
+                                {
+                                    // Back to its original queue position so other models' jobs ahead of it keep theirs.
+                                    let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                                    let at = qpos.min(q.len());
+                                    q.insert(
+                                        at,
+                                        BatchJob {
+                                            model_id,
+                                            greq,
+                                            token_tx,
+                                            lp_tx,
+                                            done_tx,
+                                        },
+                                    );
+                                }
+                                busy_at = Some(live.len() + pending.len());
                                 break;
                             }
                             Err(e) => {
@@ -286,13 +307,22 @@ impl BatchCoordinator {
                         }),
                         Err(ocak_engine::EngineError::SlotsBusy) => {
                             // No device memory for another hybrid sequence: wait for a slot to finish.
-                            self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_front(BatchJob {
-                                model_id,
-                                greq,
-                                token_tx,
-                                lp_tx,
-                                done_tx,
-                            });
+                            {
+                                // Back to its original queue position so other models' jobs ahead of it keep theirs.
+                                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                                let at = qpos.min(q.len());
+                                q.insert(
+                                    at,
+                                    BatchJob {
+                                        model_id,
+                                        greq,
+                                        token_tx,
+                                        lp_tx,
+                                        done_tx,
+                                    },
+                                );
+                            }
+                            busy_at = Some(live.len() + pending.len());
                             break;
                         }
                         Err(e) => {
@@ -335,6 +365,19 @@ impl BatchCoordinator {
                                     }),
                                     Err(e) => {
                                         let _ = done_tx.send(Err(e.to_string()));
+                                        if e.is_device_lost() {
+                                            let msg = e.to_string();
+                                            for pj in pending.drain(..) {
+                                                active.engine.abort_pending(pj.slot);
+                                                let _ = pj.done_tx.send(Err(msg.clone()));
+                                            }
+                                            if live.is_empty() {
+                                                st.forget_native_after_device_loss(&mut guard, &target_model);
+                                                continue 'serve;
+                                            }
+                                            // Live slots remain: their next decode step fails with the same
+                                            // loss and runs the shared recovery.
+                                        }
                                     }
                                 }
                             }

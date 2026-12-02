@@ -47,6 +47,7 @@ debug = false
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+strip = "symbols"
 # (panic stays "unwind": the server recovers from an engine panic, see BatchCoordinator.)
 
 [profile.dev]

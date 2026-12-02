@@ -78,6 +78,11 @@ impl Default for ServerConfig {
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    if state.cfg.allow_remote_host && state.cfg.api_key.is_none() {
+        tracing::warn!(
+            "OCAK_ALLOW_REMOTE_HOST=1 without OCAK_API_KEY disables the Host/Origin checks and leaves the load/sleep admin endpoints open to any web page or host; set OCAK_API_KEY"
+        );
+    }
     Router::new()
         .route("/", get(ui_page))
         .route("/ui", get(ui_page))

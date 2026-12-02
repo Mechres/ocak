@@ -40,15 +40,22 @@ struct Args {
     vision_max_tokens: usize,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    // Windows has no $HOME; the rest of the workspace derives config/cache paths from it.
+fn main() -> anyhow::Result<()> {
+    // Windows has no $HOME; the rest of the workspace derives config/cache paths from it. Set it before
+    // the runtime spawns worker threads: mutating the environment afterwards races with their reads.
     #[cfg(windows)]
     if std::env::var_os("HOME").is_none() {
         if let Some(p) = std::env::var_os("USERPROFILE") {
             std::env::set_var("HOME", p);
         }
     }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();

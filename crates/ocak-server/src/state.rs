@@ -305,7 +305,14 @@ impl AppState {
             })
     }
 
+    /// Puts `id` to warm sleep. Serialized with model loads; callers already holding `load_lock`
+    /// (the `ensure_*` paths) use `sleep_model_locked` instead.
     pub async fn sleep_model(&self, id: &str) {
+        let _load_guard = self.load_lock.lock().await;
+        self.sleep_model_locked(id).await;
+    }
+
+    pub(crate) async fn sleep_model_locked(&self, id: &str) {
         {
             let mut nat = self.native.lock().await;
             if nat.as_ref().map(|a| a.id.as_str()) == Some(id) {
@@ -322,6 +329,8 @@ impl AppState {
                 }
                 *self.active_meta.write().unwrap() = None;
                 *self.active_jinja.write().unwrap() = None;
+                self.active_max_ctx.store(0, Ordering::Relaxed);
+                *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
         {
@@ -376,9 +385,17 @@ impl AppState {
             }
         };
         for old in evict {
-            self.sleep_model(&old).await;
+            self.sleep_model_locked(&old).await;
         }
-        *self.asr.lock().await = None;
+        let old_asr = self.asr.lock().await.take();
+        if let Some((old_id, old)) = old_asr {
+            // Drop off the async worker and release the old model's governor charge.
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+            self.governor
+                .lock()
+                .await
+                .set_state(&old_id, 0, ModelResidencyState::WarmSleep, Instant::now());
+        }
         self.governor
             .lock()
             .await
@@ -480,12 +497,13 @@ impl AppState {
             }
         };
         for old in evict {
-            self.sleep_model(&old).await;
+            self.sleep_model_locked(&old).await;
         }
-        // Drop previous native model before loading new one
-        let old_native = self.native.lock().await.take();
-        if let Some(a) = old_native {
-            let _ = tokio::task::spawn_blocking(move || drop(a)).await;
+        // Release the previous native model through the sleep path so its governor charge is cleared
+        // and its prefix cache persisted, even when the plan said the new model fits alongside it.
+        let old_id = self.native.lock().await.as_ref().map(|a| a.id.clone());
+        if let Some(old) = old_id {
+            self.sleep_model_locked(&old).await;
         }
         *self.active_meta.write().unwrap() = None;
         *self.active_jinja.write().unwrap() = None;
@@ -559,7 +577,7 @@ impl AppState {
             _ => Vec::new(),
         };
         for old in evict {
-            self.sleep_model(&old).await;
+            self.sleep_model_locked(&old).await;
         }
         let mmproj = entry.path.parent().and_then(|dir| {
             self.catalog

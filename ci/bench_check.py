@@ -8,8 +8,9 @@ slowdown (another process using the GPU during one run) does not fail the check.
 - A model whose row is ERR (load/generate failure) fails the check.
 - Prefill or decode throughput more than WARN_PCT below the baseline emits a GitHub
   warning annotation; more than FAIL_PCT below fails the check.
-- Models missing from either side are reported but do not fail (the model set on the
-  runner can change). Refresh the baseline by copying a known-good run's table over it.
+- A model in the baseline that is missing from the benchmark output fails the check (an
+  empty or truncated run is not a pass); a model only in the output is reported and ignored.
+  Refresh the baseline by copying a known-good run's table over it.
 """
 import sys
 

@@ -25,8 +25,8 @@ wrongly. They can still be served through the llama-server bridge.
   Now matches llama.cpp.
 
 ## Likely next architectures, by reuse
-- Dense, near the existing path: `phi3` (fused QKV and gate/up tensors), `gemma2` (soft-capping, sliding
-  window), `olmo2` (post-norm placement, QK-norm), `granite` (scaling multipliers), `smollm3` (NoPE layers).
+- Dense, near the existing path: `granite` (scaling multipliers), `smollm3` (NoPE layers). (`phi3`,
+  `gemma2` and `olmo2` are done as of 0.1.1.)
 - MoE on the `qwen3moe` router path: `olmoe`, Mixtral/Qwen2-MoE variants.
 - Larger: gpt-oss (MXFP4, attention sinks), DeepSeek-V2 (MLA exists for Xing).
 

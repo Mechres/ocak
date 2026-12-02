@@ -66,11 +66,32 @@ fn safe_role(role: &str) -> &'static str {
 /// characters already in the content are dropped so it cannot close its own span early.
 fn sanitize_content(_role: &str, text: &str) -> String {
     use crate::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
+    // Nothing to inject: keep empty content empty so `{% if message.content %}` stays false.
+    if text.chars().all(|c| c == LITERAL_OPEN || c == LITERAL_CLOSE) {
+        return String::new();
+    }
     let mut s = String::with_capacity(text.len() + 6);
     s.push(LITERAL_OPEN);
     s.extend(text.chars().filter(|&c| c != LITERAL_OPEN && c != LITERAL_CLOSE));
     s.push(LITERAL_CLOSE);
     s
+}
+
+/// `str::trim` that also trims whitespace just inside a literal fence, dropping an emptied fence.
+fn trim_fenced(v: &str) -> String {
+    use crate::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
+    let t = v.trim();
+    match t.strip_prefix(LITERAL_OPEN).and_then(|r| r.strip_suffix(LITERAL_CLOSE)) {
+        Some(inner) => {
+            let inner = inner.trim();
+            if inner.is_empty() {
+                String::new()
+            } else {
+                format!("{LITERAL_OPEN}{inner}{LITERAL_CLOSE}")
+            }
+        }
+        None => t.to_string(),
+    }
 }
 
 pub fn render(family: TemplateFamily, messages: &[ChatMessage], add_generation_prompt: bool, enable_thinking: bool) -> String {
@@ -347,6 +368,8 @@ impl JinjaTemplate {
         env.add_function("raise_exception", |msg: String| -> Result<String, minijinja::Error> {
             Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, msg))
         });
+        // `| trim` must see through the literal fence around message content (Gemma and others trim it).
+        env.add_filter("trim", |v: String| -> String { trim_fenced(&v) });
         env.add_function("strftime_now", |fmt: String| strftime_now(&fmt));
         env.add_template_owned("chat", source.to_string()).map_err(|e| e.to_string())?;
         Ok(Self {
@@ -532,6 +555,22 @@ mod jinja_tests {
                 content: "bye".into(),
             },
         ]
+    }
+
+    #[test]
+    fn trim_and_emptiness_see_through_the_literal_fence() {
+        let t = JinjaTemplate::new(
+            "{% for m in messages %}[{% if m.content %}{{ m.content | trim }}{% else %}EMPTY{% endif %}]{% endfor %}",
+            "",
+            "",
+        )
+        .unwrap();
+        let msg = |c: &str| ChatMessage {
+            role: "user".into(),
+            content: c.into(),
+        };
+        let out = t.render(&[msg("  hi \n"), msg("")], false, false).unwrap();
+        assert_eq!(out, "[\u{E000}hi\u{E001}][EMPTY]");
     }
 
     #[test]

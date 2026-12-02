@@ -82,7 +82,8 @@ mod tests {
             return;
         }
         let p = Presets::load(&path);
-        if !p.models.is_empty() {
+        // Only a preset that actually lists this model (the maintainer's) is checked.
+        if p.models.contains_key("Xing4.0-29B-A4B-IQ3_M") {
             assert_eq!(p.resolve("Xing4.0-29B-A4B-IQ3_M")["n-cpu-moe"], "10");
             assert_eq!(p.defaults["sleep-idle-seconds"], "120");
         }

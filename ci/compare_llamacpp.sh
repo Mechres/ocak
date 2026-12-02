@@ -15,5 +15,5 @@ echo "ocak $(git rev-parse --short HEAD)   llama.cpp $("$LB" --version 2>&1 | gr
     | grep -E '^\| .*(pp|tg)[0-9]+' | awk -F'|' '{printf "llama.cpp %s %s\n", $(NF-2), $(NF-1)}' )
 for i in 1 2 3; do
   OCAK_DISABLE_MTP=1 OCAK_PROMPT_LOOKUP=0 timeout 300 "$OC" bench --filter "$f" --prompt-tokens "$p" --decode-tokens 128 2>/dev/null \
-    | grep -E "^\| $f" | awk -F'|' -v p="$p" '{printf "ocak vk    pp%s %s  tg128 %s\n", p, $6, $7}'
+    | grep -iE "^\| $f" | awk -F'|' -v p="$p" '{printf "ocak vk    pp%s %s  tg128 %s\n", p, $6, $7}'
 done

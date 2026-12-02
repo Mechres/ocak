@@ -306,7 +306,10 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
                             }
                         }
                         Some("tool_result") => {
-                            let body = value_content_to_string(b.get("content"));
+                            let mut body = value_content_to_string(b.get("content"));
+                            if b.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                                body = format!("Error: {body}");
+                            }
                             parts.push(format!("<tool_response>\n{body}\n</tool_response>"));
                         }
                         Some("image") => parts.push(crate::vision::IMAGE_PLACEHOLDER.to_string()),
