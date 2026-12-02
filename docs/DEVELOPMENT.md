@@ -160,3 +160,17 @@ Decided against, or not possible here, with the reason:
   batched verify pass does not reproduce it bit for bit, so drafts would not be lossless. Vulkan has no such gap.
 - **Intel and NVIDIA GPUs**: never run (no hardware here). The Vulkan path pins subgroup sizes, which is
   the part most likely to need work there; HIP is AMD-only.
+- **Phi-3, OLMo 2, Gemma 2 (added 2026-12-02, see docs/COMPATIBILITY.md)**: all three run on Vulkan and CPU; a HIP request
+  loads them on Vulkan (no HIP path for the no-pre-norm layer, the soft-cap attention variant, or the fused-tensor views
+  beyond what `GgufFile` already exposes for Phi-3). Gemma 2 prefill uses the plain attention kernel because the
+  flash-style prefill kernel has no soft-cap variant. Gemma 2 27B is rejected (its query scale cannot be folded into
+  QK-norm weights because Gemma 2 has no QK-norm).
+- **HIP on RDNA3 / RDNA4**: all kernel modules compile for gfx1100 and gfx1201 through a source rewrite applied only
+  on those targets (`prelude::portable_for_rdna3`); never run on that hardware.
+- **Vulkan memory sub-allocation** (suggested in a review): not done. The largest models here have ~1000 tensors, so
+  ~1100 `vkAllocateMemory` calls against a driver limit of 4096 (NVIDIA, AMD and Intel all report at least that),
+  and per-allocation padding is a fraction of a percent of VRAM. A sub-allocator also has to give blocks back when a
+  model unloads (blocks referenced weakly, tails wasted), which costs about what it saves. Revisit if a model with
+  more than ~3000 tensors shows up.
+- **Vulkan `VkContext::begin`**: engine call sites now use `try_begin` and return an error on a lost device; the
+  panicking `begin` remains for tests and one `()`-returning helper (`XingExec::mv_hybrid`).
