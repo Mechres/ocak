@@ -28,7 +28,6 @@ fn loopback_host_and_origin_are_strict() {
     assert!(crate::is_loopback_origin("http://localhost:3000"));
     assert!(!crate::is_loopback_origin("http://localhost:80@evil.example"));
     assert!(!crate::is_loopback_origin("null"));
-    assert_eq!(crate::query_decode("a%2Bb%3D%2F+c%"), "a+b=/ c%");
 }
 
 #[tokio::test]

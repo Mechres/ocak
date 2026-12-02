@@ -252,12 +252,32 @@ function renderStatus(s) {
 async function modelAction(id, op) {
   await fetch('/v1/ocak/models/' + encodeURIComponent(id) + '/' + op, { method: 'POST', headers: authHeaders() });
 }
-let es = null;
-function connectEvents() {
-  if (es) es.close();
-  const k = apiKey();
-  es = new EventSource(k ? '/v1/ocak/events?api_key=' + encodeURIComponent(k) : '/v1/ocak/events');
-  es.onmessage = e => { try { renderStatus(JSON.parse(e.data)); } catch {} };
+let evAbort = null;
+// Status stream over fetch(): EventSource cannot send an Authorization header, and a key in the URL
+// would end up in browser history and server logs.
+async function connectEvents() {
+  if (evAbort) evAbort.abort();
+  const ac = new AbortController(); evAbort = ac;
+  while (!ac.signal.aborted) {
+    try {
+      const r = await fetch('/v1/ocak/events', { headers: authHeaders(), signal: ac.signal });
+      if (!r.ok || !r.body) throw new Error('status ' + r.status);
+      const rd = r.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let at;
+        while ((at = buf.indexOf('\n\n')) >= 0) {
+          const ev = buf.slice(0, at); buf = buf.slice(at + 2);
+          const data = ev.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('\n');
+          if (data) { try { renderStatus(JSON.parse(data)); } catch {} }
+        }
+      }
+    } catch (e) { if (ac.signal.aborted) return; }
+    await new Promise(res => setTimeout(res, 2000));
+  }
 }
 
 // ---------------- settings ----------------

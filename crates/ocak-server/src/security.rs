@@ -21,30 +21,6 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     matches!(bare.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1") && port_ok(port)
 }
 
-/// Percent-decodes a query value (`+` is a space, as in form encoding).
-pub(crate) fn query_decode(v: &str) -> String {
-    let b = v.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let hex = |c: u8| (c as char).to_digit(16);
-        match b[i] {
-            b'%' if i + 2 < b.len() => {
-                if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'%');
-            }
-            b'+' => out.push(b' '),
-            c => out.push(c),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 pub(crate) fn is_loopback_origin(origin: &str) -> bool {
     let s = origin.trim();
     let rest = s.strip_prefix("http://").or_else(|| s.strip_prefix("https://")).unwrap_or("");
@@ -92,17 +68,7 @@ pub(crate) async fn security_middleware(State(st): State<Arc<AppState>>, req: Ax
                 scheme.eq_ignore_ascii_case("bearer").then_some(token)
             });
             let x_api = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
-            // Query param api_key is accepted ONLY on SSE /v1/ocak/events (EventSource cannot set headers)
-            let query_key = if path == "/v1/ocak/events" {
-                req.uri()
-                    .query()
-                    .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("api_key=")).map(query_decode))
-            } else {
-                None
-            };
-            let ok = bearer.is_some_and(|k| ct_eq(k, expected))
-                || x_api.is_some_and(|k| ct_eq(k, expected))
-                || query_key.is_some_and(|k| ct_eq(&k, expected));
+            let ok = bearer.is_some_and(|k| ct_eq(k, expected)) || x_api.is_some_and(|k| ct_eq(k, expected));
             if !ok {
                 return oai_error(StatusCode::UNAUTHORIZED, "unauthorized");
             }
