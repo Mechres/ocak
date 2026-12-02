@@ -187,7 +187,15 @@ impl Tokenizer {
                 eog.insert(id as u32);
             }
         }
-        for txt in ["</s>", "<|im_end|>", "<|end|>", "<|endoftext|>", "<|eot_id|>", "<turn|>", "<|tool_response>"] {
+        for txt in [
+            "</s>",
+            "<|im_end|>",
+            "<|end|>",
+            "<|endoftext|>",
+            "<|eot_id|>",
+            "<turn|>",
+            "<|tool_response>",
+        ] {
             if let Some(&id) = tok_to_id.get(txt) {
                 eog.insert(id);
             }
