@@ -1265,6 +1265,27 @@ mod tests {
     }
 
     #[test]
+    fn hip_softcap_matches_cpu_and_respects_length() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let stream = ctx.create_stream().unwrap();
+        let ops = HipDenseOps::compile(&ctx).unwrap();
+        let cap = 30.0f32;
+        // 300 values (not a multiple of the 256-thread block), canary values behind `n`.
+        let n = 300usize;
+        let x: Vec<f32> = (0..n + 8).map(|i| if i >= n { 1000.0 } else { (i as f32 - 150.0) * 0.7 }).collect();
+        let b = ctx.buffer_from_slice(&x).unwrap();
+        ops.softcap(&stream, &b, cap, n as u32).unwrap();
+        stream.synchronize().unwrap();
+        let mut got = vec![0f32; n + 8];
+        b.download(bytemuck::cast_slice_mut(&mut got)).unwrap();
+        for i in 0..n {
+            let want = (x[i] / cap).tanh() * cap;
+            assert!((got[i] - want).abs() < 1e-3, "[{i}] cpu={want} gpu={}", got[i]);
+        }
+        assert!(got[n..].iter().all(|&v| v == 1000.0), "wrote past n");
+    }
+
+    #[test]
     fn hip_phase1_safety_canary_tails_geometry_nan() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let stream = ctx.create_stream().unwrap();

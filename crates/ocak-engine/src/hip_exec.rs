@@ -1939,7 +1939,14 @@ impl HipExec {
                 .quant_q8(&self.stream, hidden_src, &self.xq, &self.xsc, (self.cfg.n_embd / 32) as u32)
                 .map_err(map_e)?;
         }
-        self.qmv(head, &self.stream, hidden_src, &self.logits_buf).map_err(map_e)
+        self.qmv(head, &self.stream, hidden_src, &self.logits_buf).map_err(map_e)?;
+        // Gemma 2 final logit soft-capping: every single-row LM-head path goes through here.
+        if self.cfg.logit_softcap > 0.0 {
+            self.ops
+                .softcap(&self.stream, &self.logits_buf, self.cfg.logit_softcap, self.cfg.n_vocab as u32)
+                .map_err(map_e)?;
+        }
+        Ok(())
     }
 }
 
@@ -2091,11 +2098,6 @@ impl Executor for HipExec {
                     .map_err(map_e)?;
                 if out.logits {
                     self.run_lm_head(&self.hidden_buf)?;
-                    if self.cfg.logit_softcap > 0.0 {
-                        self.ops
-                            .softcap(&self.stream, &self.logits_buf, self.cfg.logit_softcap, self.cfg.n_vocab as u32)
-                            .map_err(map_e)?;
-                    }
                 }
             }
             self.stream.synchronize().map_err(map_e)?;
