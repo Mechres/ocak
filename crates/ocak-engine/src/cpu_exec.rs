@@ -201,8 +201,16 @@ impl CpuExec {
                 }
             };
             layers.push(Layer {
-                attn_norm: f32t(&g, &p("attn_norm.weight"))?,
-                ffn_norm: f32t(&g, &p(&cfg.ffn_norm_suffix))?,
+                attn_norm: if cfg.pre_norms {
+                    f32t(&g, &p("attn_norm.weight"))?
+                } else {
+                    Vec::new()
+                },
+                ffn_norm: if cfg.pre_norms {
+                    f32t(&g, &p(&cfg.ffn_norm_suffix))?
+                } else {
+                    Vec::new()
+                },
                 post_attn_norm: if cfg.has_post_norms {
                     Some(f32t(&g, &p("post_attention_norm.weight"))?)
                 } else {
@@ -452,7 +460,11 @@ impl Executor for CpuExec {
         let mut act_ff = vec![0f32; c.n_ff];
 
         for li in 0..c.n_layer {
-            ops::rms_norm(&x, &self.layers[li].attn_norm, &mut xn, c.eps);
+            if c.pre_norms {
+                ops::rms_norm(&x, &self.layers[li].attn_norm, &mut xn, c.eps);
+            } else {
+                xn.copy_from_slice(&x);
+            }
             match &mut self.layers[li].mixer {
                 CpuMixer::FullAttn {
                     wq,
@@ -506,11 +518,22 @@ impl Executor for CpuExec {
                         ops::add(&mut v, b);
                     }
                     if let Some(qn) = q_norm {
-                        ops::rms_norm_heads(&mut q, qn, n_h, hd, c.eps);
+                        // OLMo 2 normalises the whole projection (weight length n_head * head_dim).
+                        if qn.len() == q.len() && n_h > 1 {
+                            let n = q.len();
+                            ops::rms_norm_heads(&mut q, qn, 1, n, c.eps);
+                        } else {
+                            ops::rms_norm_heads(&mut q, qn, n_h, hd, c.eps);
+                        }
                     }
                     if *writes_kv {
                         if let Some(kn) = k_norm {
-                            ops::rms_norm_heads(&mut k, kn, n_kv, hd, c.eps);
+                            if kn.len() == k.len() && n_kv > 1 {
+                                let n = k.len();
+                                ops::rms_norm_heads(&mut k, kn, 1, n, c.eps);
+                            } else {
+                                ops::rms_norm_heads(&mut k, kn, n_kv, hd, c.eps);
+                            }
                         }
                         if c.arch == "gemma4" {
                             // Gemma 4 normalizes V per head without a weight.
@@ -534,7 +557,19 @@ impl Executor for CpuExec {
                         ops::kv_write(&k, &v, &mut self.kv, off, page_table, pos, kv_dim);
                     }
                     let mut attn = vec![0f32; n_h * hd];
-                    ops::attention_swa(&q, &self.kv, off, page_table, &mut attn, n_h, n_kv, hd, pos, *sliding_window);
+                    ops::attention_swa_cap(
+                        &q,
+                        &self.kv,
+                        off,
+                        page_table,
+                        &mut attn,
+                        n_h,
+                        n_kv,
+                        hd,
+                        pos,
+                        *sliding_window,
+                        c.attn_softcap,
+                    );
                     if *gated_q {
                         ops::mul_sigmoid_inplace(&mut attn, &q_gate);
                     }
@@ -632,7 +667,11 @@ impl Executor for CpuExec {
                 ops::rms_norm(&tmp, pan, &mut o, c.eps);
             }
             ops::add(&mut x, &o);
-            ops::rms_norm(&x, &self.layers[li].ffn_norm, &mut xn, c.eps);
+            if c.pre_norms {
+                ops::rms_norm(&x, &self.layers[li].ffn_norm, &mut xn, c.eps);
+            } else {
+                xn.copy_from_slice(&x);
+            }
             if let (Some(m), Some(router)) = (c.moe, &self.layers[li].router) {
                 self.moe_ffn(li, router, &m, &xn, &mut o);
             } else {

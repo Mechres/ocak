@@ -209,6 +209,36 @@ pub fn attention_swa(
     pos: usize,
     sliding_window: usize,
 ) {
+    attention_swa_cap(
+        q,
+        kv,
+        layer_off,
+        page_table,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        pos,
+        sliding_window,
+        0.0,
+    );
+}
+
+/// `attention_swa` with Gemma 2 attention-logit soft-capping: `cap * tanh(score / cap)` before the
+/// softmax (`softcap == 0` disables it).
+pub fn attention_swa_cap(
+    q: &[f32],
+    kv: &[f32],
+    layer_off: usize,
+    page_table: &[u32],
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    sliding_window: usize,
+    softcap: f32,
+) {
     let kv_dim = n_kv_heads * head_dim;
     let group = n_heads / n_kv_heads;
     let scale = 1.0 / (head_dim as f32).sqrt();
@@ -226,7 +256,10 @@ pub fn attention_swa(
             let page = page_table[t / PAGE] as usize;
             let o = layer_off + kv_index(page, 0, t % PAGE, kv_dim) + kvh * head_dim;
             let kk = &kv[o..o + head_dim];
-            let s: f32 = qh.iter().zip(kk).map(|(a, b)| a * b).sum::<f32>() * scale;
+            let mut s: f32 = qh.iter().zip(kk).map(|(a, b)| a * b).sum::<f32>() * scale;
+            if softcap > 0.0 {
+                s = softcap * (s / softcap).tanh();
+            }
             scores[t] = s;
             mx = mx.max(s);
         }

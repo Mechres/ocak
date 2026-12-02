@@ -174,6 +174,10 @@ pub struct ModelConfig {
     /// Attention score scale when it is not `1/sqrt(head_dim)` (Gemma 4: 1.0). Executors fold the ratio into the
     /// query-norm weights at load, so the attention kernels keep their fixed `1/sqrt(head_dim)`.
     pub attn_scale: Option<f32>,
+    /// Gemma 2 attention-logit soft-cap (`cap * tanh(score / cap)`); 0 disables it.
+    pub attn_softcap: f32,
+    /// False for OLMo 2, whose attention and FFN read the un-normalised residual stream.
+    pub pre_norms: bool,
     /// cos/sin magnitude scale of RoPE (Phi-3 LongRoPE attention factor); 1.0 elsewhere.
     pub rope_mscale: f32,
     /// Per-layer output multiplier (`layer_output_scale`, Gemma 4); empty when absent.
@@ -217,6 +221,8 @@ impl ModelConfig {
             arch.as_str(),
             "llama"
                 | "phi3"
+                | "olmo2"
+                | "gemma2"
                 | "qwen2"
                 | "qwen3"
                 | "qwen3moe"
@@ -230,7 +236,7 @@ impl ModelConfig {
                 | "inkling2_loop"
         ) {
             return Err(EngineError::Unsupported(format!(
-                "architecture '{arch}' (native engine supports llama, phi3, qwen2, qwen3, qwen3moe, gemma3, gemma4, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
+                "architecture '{arch}' (native engine supports llama, phi3, olmo2, gemma2, qwen2, qwen3, qwen3moe, gemma3, gemma4, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
             )));
         }
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
@@ -267,8 +273,8 @@ impl ModelConfig {
         let swa_win = g.arch_u64("attention.sliding_window").unwrap_or(0) as usize;
         let swa_pat = g.ints(&format!("{arch}.attention.sliding_window_pattern"));
         let has_rope_factors = g.tensor("rope_freqs.weight").is_some();
-        let has_post_norms =
-            (arch == "lfm3" || arch == "gemma3" || arch == "gemma4") && g.tensor("blk.0.post_attention_norm.weight").is_some();
+        let has_post_norms = matches!(arch.as_str(), "lfm3" | "gemma2" | "gemma3" | "gemma4" | "olmo2")
+            && g.tensor("blk.0.post_attention_norm.weight").is_some();
         let rope_linear_factor = if arch == "gemma3" && g.arch_str("rope.scaling.type") == Some("linear") {
             g.arch_f64("rope.scaling.factor")
                 .map(|f| f as f32)
@@ -400,9 +406,19 @@ impl ModelConfig {
                     head_gate: false,
                 });
             }
-        } else if arch == "gemma3" {
-            // 5 local (sliding-window, base 10k) layers then 1 global layer (base 1M, linear scaling).
-            let period = g.arch_u64("attention.sliding_window_pattern").unwrap_or(6) as usize;
+        } else if arch == "gemma3" || arch == "gemma2" {
+            // Gemma 3: 5 local (sliding-window, base 10k) layers then 1 global layer (base 1M, linear scaling).
+            // Gemma 2: local and global layers alternate (local first) with the same base and no QK-norm.
+            if arch == "gemma2" && n_layer == 46 {
+                return Err(EngineError::Unsupported(
+                    "gemma2 27B (query_pre_attn_scalar needs a folded attention scale, not supported)".into(),
+                ));
+            }
+            let period = if arch == "gemma2" {
+                2
+            } else {
+                g.arch_u64("attention.sliding_window_pattern").unwrap_or(6) as usize
+            };
             let base_swa = g.arch_f64("rope.freq_base_swa").unwrap_or(10000.0) as f32;
             if swa_win == 0 || period == 0 {
                 return Err(EngineError::Unsupported("gemma3 without a sliding window".into()));
@@ -417,7 +433,7 @@ impl ModelConfig {
                     n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
                     writes_kv: true,
                     gated_q: false,
-                    qk_norm: true,
+                    qk_norm: arch == "gemma3",
                     kv_layer_idx: i,
                     sliding_window: if is_swa { swa_win } else { 0 },
                     rope_base: if is_swa { base_swa } else { rope_base_main },
@@ -457,6 +473,8 @@ impl ModelConfig {
         } else {
             return Err(EngineError::Unsupported("missing output_norm/token_embd_norm".into()));
         };
+        // OLMo 2 has no pre-attention / pre-FFN norm: the sub-layers read the raw residual stream.
+        let pre_norms = arch != "olmo2";
         let ffn_norm_suffix = if arch == "qwen35" {
             "post_attention_norm.weight".to_string()
         } else {
@@ -558,13 +576,15 @@ impl ModelConfig {
             } else {
                 Vec::new()
             },
-            act_gelu: arch == "gemma3" || arch == "gemma4",
-            embd_scale: if arch == "gemma3" || arch == "gemma4" {
+            act_gelu: matches!(arch.as_str(), "gemma2" | "gemma3" | "gemma4"),
+            embd_scale: if matches!(arch.as_str(), "gemma2" | "gemma3" | "gemma4") {
                 (n_embd as f32).sqrt()
             } else {
                 1.0
             },
             rope_linear_factor,
+            attn_softcap: g.arch_f64("attn_logit_softcapping").map(|v| v as f32).unwrap_or(0.0),
+            pre_norms,
             rope_mscale: if arch == "phi3" {
                 g.arch_f64("rope.scaling.attn_factor")
                     .map(|v| v as f32)

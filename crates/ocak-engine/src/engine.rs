@@ -246,6 +246,12 @@ impl NativeEngine {
         let g = Arc::new(gf);
         let cfg = ModelConfig::from_gguf(&g)?;
         let mut opts = opts;
+        // These architectures are implemented in the CPU executor only so far (OLMo 2 skips the pre-norms,
+        // Gemma 2 caps attention logits inside the attention kernel); the GPU kernels do not support either yet.
+        if matches!(cfg.arch.as_str(), "olmo2" | "gemma2") && opts.backend != BackendKind::CpuAvx2 {
+            eprintln!("ocak: {} runs on the CPU backend (no GPU kernels for it yet)", cfg.arch);
+            opts.backend = BackendKind::CpuAvx2;
+        }
         if opts.backend == BackendKind::Hip {
             // Routed experts are implemented in the Vulkan and CPU executors only, and the HIP executor keeps every
             // weight in VRAM (the Vulkan one spills the rest to host memory).
@@ -3052,6 +3058,36 @@ mod tests {
         g.select_longrope();
         let long = cfg.rope_factor_table(&g).unwrap()[0];
         assert_ne!(short, long, "long and short LongRoPE factors should differ");
+    }
+
+    /// OLMo 2 (no pre-norms, whole-vector QK-norm, post-norms) and Gemma 2 (attention/final soft-caps,
+    /// alternating local/global layers) configs. Skips when the models are not present.
+    #[test]
+    fn olmo2_and_gemma2_configs() {
+        use crate::config::{LayerKind, ModelConfig};
+        let Some(home) = std::env::var_os("HOME") else { return };
+        let dir = std::path::Path::new(&home).join("models-sweep");
+        if let Ok(g) = ocak_gguf::GgufFile::open(dir.join("OLMo-2-0425-1B-Instruct-Q4_K_M.gguf")) {
+            let c = ModelConfig::from_gguf(&g).unwrap();
+            assert!(!c.pre_norms && c.has_post_norms);
+            assert!(matches!(c.layer_kinds[0], LayerKind::FullAttn { qk_norm: true, .. }));
+            assert_eq!(c.attn_softcap, 0.0);
+        }
+        if let Ok(g) = ocak_gguf::GgufFile::open(dir.join("gemma-2-2b-it-Q4_K_M.gguf")) {
+            let c = ModelConfig::from_gguf(&g).unwrap();
+            assert!(c.pre_norms && c.has_post_norms && c.act_gelu);
+            assert_eq!((c.attn_softcap, c.logit_softcap), (50.0, 30.0));
+            let sw: Vec<usize> = c
+                .layer_kinds
+                .iter()
+                .map(|k| match k {
+                    LayerKind::FullAttn { sliding_window, .. } => *sliding_window,
+                    _ => usize::MAX,
+                })
+                .collect();
+            assert_eq!(&sw[..4], &[4096, 0, 4096, 0], "local layers come first");
+            assert!(matches!(c.layer_kinds[0], LayerKind::FullAttn { qk_norm: false, .. }));
+        }
     }
 
     /// Disk prefix cache: pages saved by `clear_kv` and restored by a fresh engine must give the
