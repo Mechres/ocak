@@ -25,8 +25,12 @@ pub struct Tokenizer {
     scores: Vec<f32>,
     token_types: Vec<i32>,
     tok_to_id: FxHashMap<String, u32>,
-    /// BPE merge ranks as left -> right -> rank (looked up with `&str` keys, no allocation).
-    merges: FxHashMap<String, FxHashMap<String, usize>>,
+    /// BPE merges keyed by the token ids of the two halves (`left << 32 | right`): value is
+    /// (rank, id of the merged token). Merges whose halves or result are not vocabulary tokens
+    /// can never produce a token and are left out.
+    merge_ranks: FxHashMap<u64, (u32, u32)>,
+    /// Token id of each byte's GPT-2 character (`u32::MAX` when the vocabulary lacks it).
+    byte_char_ids: [u32; 256],
     specials: Vec<(String, u32)>,
     /// Bytes that start some special token (a special can only begin at such a byte, which is
     /// always a UTF-8 char boundary).
@@ -44,6 +48,11 @@ pub struct Tokenizer {
     /// Decoded bytes of every token, built on first use (JSON-mode masking reads all of them per
     /// generated token).
     bytes_table: std::sync::OnceLock<(Vec<u8>, Vec<u32>)>,
+}
+
+#[inline]
+fn merge_key(left: u32, right: u32) -> u64 {
+    (left as u64) << 32 | right as u64
 }
 
 fn gpt2_byte_to_char_cached() -> &'static [char; 256] {
@@ -164,15 +173,29 @@ impl Tokenizer {
             special_first[sp.as_bytes()[0] as usize] = true;
         }
 
-        let mut merges = FxHashMap::default();
+        let mut merge_ranks: FxHashMap<u64, (u32, u32)> = FxHashMap::default();
         if let Some(ms) = g.strings("tokenizer.ggml.merges") {
+            merge_ranks.reserve(ms.len());
+            let mut cat = String::new();
             for (rank, m) in ms.iter().enumerate() {
-                if let Some((a, b)) = m.split_once(' ') {
-                    merges
-                        .entry(a.to_string())
-                        .or_insert_with(FxHashMap::default)
-                        .insert(b.to_string(), rank);
+                let Some((a, b)) = m.split_once(' ') else { continue };
+                let (Some(&ia), Some(&ib)) = (tok_to_id.get(a), tok_to_id.get(b)) else {
+                    continue;
+                };
+                cat.clear();
+                cat.push_str(a);
+                cat.push_str(b);
+                if let Some(&im) = tok_to_id.get(cat.as_str()) {
+                    merge_ranks.insert(merge_key(ia, ib), (rank as u32, im));
                 }
+            }
+        }
+        let mut byte_char_ids = [u32::MAX; 256];
+        let b2c = gpt2_byte_to_char_cached();
+        let mut chbuf = [0u8; 4];
+        for (b, slot) in byte_char_ids.iter_mut().enumerate() {
+            if let Some(&id) = tok_to_id.get(&*b2c[b].encode_utf8(&mut chbuf)) {
+                *slot = id;
             }
         }
 
@@ -227,7 +250,8 @@ impl Tokenizer {
             scores,
             token_types,
             tok_to_id,
-            merges,
+            merge_ranks,
+            byte_char_ids,
             specials,
             special_first,
             byte_tokens,
@@ -493,18 +517,29 @@ impl Tokenizer {
             let mut alive = vec![true; n];
             let mut gen = vec![0u32; n];
             let mut heap: BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>> = BinaryHeap::new();
-            let rank_of =
-                |a: (usize, usize), b: (usize, usize)| self.merges.get(&mapped[a.0..a.1]).and_then(|m| m.get(&mapped[b.0..b.1])).copied();
+            // Token id of each symbol (`u32::MAX`: not a vocabulary token, so it never merges).
+            let mut ids: Vec<u32> = st
+                .iter()
+                .map(|&(a, b)| self.tok_to_id.get(&mapped[a..b]).copied().unwrap_or(u32::MAX))
+                .collect();
+            let pair = |ids: &[u32], l: usize, r: usize| -> Option<(u32, u32)> {
+                if ids[l] == u32::MAX || ids[r] == u32::MAX {
+                    return None;
+                }
+                self.merge_ranks.get(&merge_key(ids[l], ids[r])).copied()
+            };
             for i in 0..n.saturating_sub(1) {
-                if let Some(r) = rank_of(st[i], st[i + 1]) {
-                    heap.push(Reverse((r, i, i + 1, 0, 0)));
+                if let Some((r, _)) = pair(&ids, i, i + 1) {
+                    heap.push(Reverse((r as usize, i, i + 1, 0, 0)));
                 }
             }
             while let Some(Reverse((_, l, r, gl, gr))) = heap.pop() {
                 if !alive[l] || !alive[r] || next[l] != r || gen[l] != gl || gen[r] != gr {
                     continue;
                 }
+                let merged = self.merge_ranks[&merge_key(ids[l], ids[r])].1;
                 st[l].1 = st[r].1;
+                ids[l] = merged;
                 gen[l] += 1;
                 alive[r] = false;
                 let rn = next[r];
@@ -514,13 +549,13 @@ impl Tokenizer {
                 }
                 if prev[l] != NONE {
                     let p = prev[l];
-                    if let Some(rk) = rank_of(st[p], st[l]) {
-                        heap.push(Reverse((rk, p, l, gen[p], gen[l])));
+                    if let Some((rk, _)) = pair(&ids, p, l) {
+                        heap.push(Reverse((rk as usize, p, l, gen[p], gen[l])));
                     }
                 }
                 if rn != NONE {
-                    if let Some(rk) = rank_of(st[l], st[rn]) {
-                        heap.push(Reverse((rk, l, rn, gen[l], gen[rn])));
+                    if let Some((rk, _)) = pair(&ids, l, rn) {
+                        heap.push(Reverse((rk as usize, l, rn, gen[l], gen[rn])));
                     }
                 }
             }
@@ -556,18 +591,23 @@ impl Tokenizer {
 
     fn encode_bpe(&self, text: &str, out: &mut Vec<u32>) {
         struct Node {
+            /// Byte range in `mapped` (only needed for the fallback of symbols without a token).
             start: usize,
             end: usize,
             prev: usize,
             next: usize,
             alive: bool,
             gen: u32,
+            /// Token id of this symbol (`u32::MAX`: not a vocabulary token, so it never merges).
+            id: u32,
         }
         const NONE: usize = usize::MAX;
+        // (rank, left, right, left gen, right gen, merged token id)
+        type Cand = Reverse<(u32, usize, usize, u32, u32, u32)>;
         let b2c = gpt2_byte_to_char_cached();
         let mut mapped = String::new();
         let mut nodes: Vec<Node> = Vec::new();
-        let mut heap: BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>> = BinaryHeap::new();
+        let mut heap: BinaryHeap<Cand> = BinaryHeap::new();
         for (s, e) in pre_tokenize_bpe(text, self.llama3_pre, self.marks_are_letters) {
             let bytes = &text.as_bytes()[s..e];
             mapped.clear();
@@ -584,55 +624,59 @@ impl Tokenizer {
                     next: i + 1,
                     alive: true,
                     gen: 0,
+                    id: self.byte_char_ids[b as usize],
                 });
             }
             if let Some(last) = nodes.last_mut() {
                 last.next = NONE;
             }
-            if !self.merges.is_empty() && nodes.len() >= 2 {
-                // O(n log n) min-heap BPE merge with exact leftmost tie-breaking
+            if !self.merge_ranks.is_empty() && nodes.len() >= 2 {
+                // O(n log n) min-heap BPE merge with exact leftmost tie-breaking, on token ids: no string
+                // hashing in the loop, and the merged token id comes with the rank.
                 heap.clear();
-                let try_push =
-                    |l: usize, r: usize, mapped: &str, nodes: &[Node], heap: &mut BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>>| {
-                        if l == NONE || r == NONE || !nodes[l].alive || !nodes[r].alive {
-                            return;
-                        }
-                        let ls = &mapped[nodes[l].start..nodes[l].end];
-                        let rs = &mapped[nodes[r].start..nodes[r].end];
-                        if let Some(&rank) = self.merges.get(ls).and_then(|m| m.get(rs)) {
-                            heap.push(Reverse((rank, l, r, nodes[l].gen, nodes[r].gen)));
-                        }
-                    };
+                let try_push = |l: usize, r: usize, nodes: &[Node], heap: &mut BinaryHeap<Cand>| {
+                    if l == NONE || r == NONE || !nodes[l].alive || !nodes[r].alive {
+                        return;
+                    }
+                    let (il, ir) = (nodes[l].id, nodes[r].id);
+                    if il == u32::MAX || ir == u32::MAX {
+                        return;
+                    }
+                    if let Some(&(rank, merged)) = self.merge_ranks.get(&merge_key(il, ir)) {
+                        heap.push(Reverse((rank, l, r, nodes[l].gen, nodes[r].gen, merged)));
+                    }
+                };
                 for i in 0..nodes.len() - 1 {
-                    try_push(i, i + 1, &mapped, &nodes, &mut heap);
+                    try_push(i, i + 1, &nodes, &mut heap);
                 }
-                while let Some(Reverse((_, l, r, gl, gr))) = heap.pop() {
+                while let Some(Reverse((_, l, r, gl, gr, merged))) = heap.pop() {
                     if !nodes[l].alive || !nodes[r].alive || nodes[l].next != r || nodes[l].gen != gl || nodes[r].gen != gr {
                         continue;
                     }
                     nodes[l].end = nodes[r].end;
                     nodes[l].gen += 1;
+                    nodes[l].id = merged;
                     nodes[r].alive = false;
                     let rn = nodes[r].next;
                     nodes[l].next = rn;
                     if rn != NONE {
                         nodes[rn].prev = l;
                     }
-                    try_push(nodes[l].prev, l, &mapped, &nodes, &mut heap);
-                    try_push(l, rn, &mapped, &nodes, &mut heap);
+                    try_push(nodes[l].prev, l, &nodes, &mut heap);
+                    try_push(l, rn, &nodes, &mut heap);
                 }
             }
             let mut cur = if nodes.is_empty() { NONE } else { 0 };
             while cur != NONE {
-                let sym = &mapped[nodes[cur].start..nodes[cur].end];
-                if let Some(&id) = self.tok_to_id.get(sym) {
-                    out.push(id);
+                if nodes[cur].id != u32::MAX {
+                    out.push(nodes[cur].id);
                 } else {
-                    // Fallback byte-by-byte
+                    // A byte whose character is not a token: fall back character by character.
+                    let sym = &mapped[nodes[cur].start..nodes[cur].end];
                     let mut buf = [0u8; 4];
                     for ch in sym.chars() {
                         let s1 = ch.encode_utf8(&mut buf);
-                        if let Some(&id) = self.tok_to_id.get(s1) {
+                        if let Some(&id) = self.tok_to_id.get(&*s1) {
                             out.push(id);
                         }
                     }
