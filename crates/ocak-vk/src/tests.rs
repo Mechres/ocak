@@ -1041,7 +1041,7 @@ fn vk_attention_prefill_bench() {
         let row_words = (nkv as usize * hd as usize).div_ceil(32) * 9;
         let mut kvd: Vec<u32> = Vec::with_capacity(n_pages * 2 * 16 * row_words);
         for _ in 0..n_pages * 2 * 16 {
-            for blk in 0..(nkv as usize * hd as usize / 32) {
+            for _blk in 0..(nkv as usize * hd as usize / 32) {
                 let vals: Vec<f32> = (0..32).map(|_| rnd()).collect();
                 let amax = vals.iter().fold(0f32, |a, v| a.max(v.abs()));
                 let d = (amax / 127.0).max(1e-20);
