@@ -83,32 +83,50 @@ void main() {
 
     uint c0 = pc.t_start + s * pc.chunk;
     uint c1 = min(c0 + pc.chunk, pc.pos + 1u);
-    for (uint t = c0 + g_wave; t < c1; t += NG) {
+    // Two tokens per iteration: both K/V rows are loaded before either is processed, so two memory
+    // round trips overlap (this wave walks its tokens serially). The online-softmax updates still run
+    // in token order, so the result is bit-identical to a one-token loop.
+    for (uint t = c0 + g_wave; t < c1; t += 2u * NG) {
+        uint t2 = t + NG;
+        bool has2 = t2 < c1;
         uint page = pt[pc.pt_off + (t >> 4)];
         uint slot = t & 15u;
         uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + kvh * head_words;
         uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + kvh * head_words;
+        uint page2 = pt[pc.pt_off + (min(t2, c1 - 1u) >> 4)];
+        uint slot2 = min(t2, c1 - 1u) & 15u;
+        uint ko2 = pc.layer_kv_off + ((page2 * 2u + 0u) * 16u + slot2) * row_words + kvh * head_words;
+        uint vo2 = pc.layer_kv_off + ((page2 * 2u + 1u) * 16u + slot2) * row_words + kvh * head_words;
         vec2 kp[4];
         vec2 vp[4];
+        vec2 kp2[4];
+        vec2 vp2[4];
         for (uint j = 0u; j < 4u; j++) {
             uint d2 = lane + j * 32u;
             kp[j] = (d2 < half_hd) ? q8_pair(ko, d2) : vec2(0.0);
             vp[j] = (d2 < half_hd) ? q8_pair(vo, d2) : vec2(0.0);
+            kp2[j] = (d2 < half_hd) ? q8_pair(ko2, d2) : vec2(0.0);
+            vp2[j] = (d2 < half_hd) ? q8_pair(vo2, d2) : vec2(0.0);
         }
-        float part[GMAX];
-        for (uint g = 0u; g < GMAX; g++) {
-            part[g] = dot(qreg[g][0], kp[0]) + dot(qreg[g][1], kp[1]) + dot(qreg[g][2], kp[2]) + dot(qreg[g][3], kp[3]);
-        }
-        for (uint g = 0u; g < GMAX; g++) {
-            if (g < group) {
-                float score = subgroupClusteredAdd(part[g], 32u) * scale;
-                if (pc.softcap > 0.0) score = pc.softcap * tanh(score / pc.softcap);
-                float m_new = max(m[g], score);
-                float alpha = exp(m[g] - m_new);
-                float p = exp(score - m_new);
-                l[g] = l[g] * alpha + p;
-                for (uint j = 0u; j < 4u; j++) acc[g][j] = acc[g][j] * alpha + p * vp[j];
-                m[g] = m_new;
+        for (uint u = 0u; u < 2u; u++) {
+            if (u == 1u && !has2) break;
+            float part[GMAX];
+            for (uint g = 0u; g < GMAX; g++) {
+                part[g] = (u == 0u)
+                    ? dot(qreg[g][0], kp[0]) + dot(qreg[g][1], kp[1]) + dot(qreg[g][2], kp[2]) + dot(qreg[g][3], kp[3])
+                    : dot(qreg[g][0], kp2[0]) + dot(qreg[g][1], kp2[1]) + dot(qreg[g][2], kp2[2]) + dot(qreg[g][3], kp2[3]);
+            }
+            for (uint g = 0u; g < GMAX; g++) {
+                if (g < group) {
+                    float score = subgroupClusteredAdd(part[g], 32u) * scale;
+                    if (pc.softcap > 0.0) score = pc.softcap * tanh(score / pc.softcap);
+                    float m_new = max(m[g], score);
+                    float alpha = exp(m[g] - m_new);
+                    float p = exp(score - m_new);
+                    l[g] = l[g] * alpha + p;
+                    for (uint j = 0u; j < 4u; j++) acc[g][j] = acc[g][j] * alpha + p * ((u == 0u) ? vp[j] : vp2[j]);
+                    m[g] = m_new;
+                }
             }
         }
     }
