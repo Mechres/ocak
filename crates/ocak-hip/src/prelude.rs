@@ -428,3 +428,50 @@ pub fn compute_split_k(gx: u32, gy: u32, kblocks: u32, out_elems: usize, split_b
         1
     }
 }
+
+/// True for RDNA3 / RDNA4 targets, which have neither `v_dot4_i32_i8` / `__builtin_amdgcn_sdot4` (only the mixed-sign
+/// iu8 form) nor `s_waitcnt lgkmcnt` on gfx12.
+pub fn needs_portable_prelude(gfx_arch: &str) -> bool {
+    gfx_arch.starts_with("gfx11") || gfx_arch.starts_with("gfx12")
+}
+
+/// Rewrites the RDNA2-only pieces of the prelude for RDNA3 / RDNA4: a byte-wise `sdot4`, the plain-builtin
+/// `sdot4_zero` branch (via a prepended define) and a `__syncthreads` based `lds_barrier`. It is applied to the
+/// source only for those targets, because even comment-only edits to the shared prelude shift RDNA2 code
+/// generation by ~1.7% on dense decode. Compile-checked for gfx1100 and gfx1201 but not run on that hardware.
+pub fn portable_for_rdna3(src: &str) -> String {
+    let dot = "return __builtin_amdgcn_sdot4((i32)a, (i32)b, acc, false);";
+    let dot_zero = "return __builtin_amdgcn_sdot4((i32)a, (i32)b, 0, false);";
+    let barrier = "asm volatile(\"s_waitcnt lgkmcnt(0)\\n\\ts_barrier\" ::: \"memory\");";
+    let portable_dot = "i32 r = acc;\n    for (u32 k = 0; k < 4; k++) r += (i32)(signed char)((a >> (8 * k)) & 0xFFu) * (i32)(signed char)((b >> (8 * k)) & 0xFFu);\n    return r;";
+    let mut out = String::with_capacity(src.len() + 256);
+    out.push_str("#define OCAK_SDOT4_ZERO_BUILTIN 1\n");
+    out.push_str(
+        &src.replace(dot, portable_dot)
+            .replace(dot_zero, "return sdot4(a, b, 0);")
+            .replace(barrier, "__syncthreads();"),
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rdna3_rewrite_removes_unsupported_instructions() {
+        let src = super::HIP_PRELUDE;
+        let out = super::portable_for_rdna3(src);
+        assert!(!out.contains("__builtin_amdgcn_sdot4((i32)a, (i32)b, acc"), "sdot4 builtin left in");
+        assert!(
+            !out.contains("__builtin_amdgcn_sdot4((i32)a, (i32)b, 0"),
+            "sdot4_zero builtin left in"
+        );
+        assert!(!out.contains("s_waitcnt lgkmcnt"), "lgkmcnt asm left in");
+        assert!(
+            src.contains("s_waitcnt lgkmcnt"),
+            "original barrier text changed: update the rewrite"
+        );
+        assert!(out.starts_with("#define OCAK_SDOT4_ZERO_BUILTIN 1"));
+        assert!(super::needs_portable_prelude("gfx1100") && super::needs_portable_prelude("gfx1201"));
+        assert!(!super::needs_portable_prelude("gfx1031"));
+    }
+}

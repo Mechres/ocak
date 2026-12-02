@@ -301,3 +301,11 @@ within noise), so they keep the asm form. `-ffast-math` on the MoE module was wo
   - **Audit item rejected as unsafe**: removing the barrier in `inkling_conv_f32` (`moe_ops.rs:1746`) is **invalid** — warps `tl=1..7` read global `hist` before warp `tl=0` overwrites `hist[ho + k] = last[k]` when `n_tok > 1 && n_conv > 2`. Kept as explicit `__syncthreads()` while upgrading all true LDS-only barriers in `moe_ops.rs` to `lds_barrier()` (`s_waitcnt lgkmcnt(0); s_barrier`).
   - **Audit items already present / unused**: `HipIqKernels` already had exact-batch `qmv1/2/3`; `attention_f16` (`dense_ops.rs:1139`) is unused by all production executors (only `attention_split_f16_meta` and `attention_prefill_f16` are used, both already LDS-staged).
 - **Phase 4 (Maintainability)**: unified `prelude.rs` (`HIP_PRELUDE` + 23-format `HIP_DEQUANT_ELEM` + `compute_split_k`), eliminating ~700 lines of duplicated HIP C++ and fixing missing IQ1/IQ2/IQ3_XXS dequant cases in `dense_ops.rs`; zero clippy warnings in `ocak-hip`; updated `README.md`.
+
+## HIP on RDNA3 / RDNA4 (compile-checked, not run)
+The original kernel source failed HIPRTC on gfx1100 (`__builtin_amdgcn_sdot4 needs target feature dot1-insts`) and on
+gfx1201 (the `s_barrier` inline asm is not supported). `prelude::portable_for_rdna3` now rewrites those pieces (byte-wise
+dot product, `__syncthreads` barrier) when the device is gfx11 or gfx12; all five kernel modules compile for gfx1100 and
+gfx1201. It has not been run on that hardware, so performance and numerics there are unverified.
+It is a source substitution and not an `#if` in the prelude on purpose: any change to the shared prelude text, even
+15 comment lines, cost RDNA2 dense decode 1.7% (110.2 -> 108.3 tok/s on Qwen3-4B). Keep RDNA2 source byte-identical.
