@@ -10,16 +10,59 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Value of a simple text field `name` in a multipart/form-data body.
+/// The multipart delimiter (`--boundary`) from the first line of the body.
+fn multipart_delimiter(body: &[u8]) -> Option<&[u8]> {
+    if !body.starts_with(b"--") {
+        return None;
+    }
+    let end = body.windows(2).position(|w| w == b"\r\n")?;
+    (end > 2 && end < 200).then(|| &body[..end])
+}
+
+/// Byte offset where the multipart part containing `pos` ends (just before the next delimiter),
+/// or the end of the body when it is not multipart.
+fn multipart_part_end(body: &[u8], pos: usize) -> usize {
+    let Some(delim) = multipart_delimiter(body) else {
+        return body.len();
+    };
+    let mut needle = b"\r\n".to_vec();
+    needle.extend_from_slice(delim);
+    body[pos..]
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .map_or(body.len(), |p| pos + p)
+}
+
+/// Value of a simple text field `name` in a multipart/form-data body. Only part headers are
+/// matched, so a file's bytes can never be mistaken for a field.
 pub(crate) fn multipart_field(body: &[u8], name: &str) -> Option<String> {
-    let needle = format!("name=\"{name}\"");
-    let at = body.windows(needle.len()).position(|w| w == needle.as_bytes())?;
-    let rest = &body[at + needle.len()..];
-    let start = rest.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-    let val = &rest[start..];
-    let end = val.windows(2).position(|w| w == b"\r\n")?;
-    let v = std::str::from_utf8(&val[..end]).ok()?.trim();
-    (!v.is_empty() && v.len() < 256).then(|| v.to_string())
+    let delim = multipart_delimiter(body)?;
+    let mut sep = b"\r\n".to_vec();
+    sep.extend_from_slice(delim);
+    let mut pos = delim.len();
+    loop {
+        // After a delimiter: "--" ends the body, CRLF starts a part.
+        let rest = body.get(pos..)?;
+        if !rest.starts_with(b"\r\n") {
+            return None;
+        }
+        let part = &rest[2..];
+        let hdr_end = part.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let headers = String::from_utf8_lossy(&part[..hdr_end]);
+        let data = &part[hdr_end + 4..];
+        let end = data.windows(sep.len()).position(|w| w == sep.as_slice())?;
+        let is_field = headers.lines().any(|l| {
+            let l = l.to_ascii_lowercase();
+            l.starts_with("content-disposition:")
+                && !l.contains("filename=")
+                && l.split(';').any(|p| p.trim() == format!("name=\"{}\"", name.to_ascii_lowercase()))
+        });
+        if is_field {
+            let v = std::str::from_utf8(&data[..end]).ok()?.trim();
+            return (!v.is_empty() && v.len() < 256).then(|| v.to_string());
+        }
+        pos = (data.as_ptr() as usize - body.as_ptr() as usize) + end + sep.len();
+    }
 }
 
 pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -47,7 +90,12 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
             .and_then(|s| s.try_into().ok())
             .map(u32::from_le_bytes)
             .unwrap_or(0) as usize;
-        let wav_end = riff_pos.saturating_add(riff_size).saturating_add(8).min(body.len());
+        // Streamed WAVs write 0 or 0xFFFFFFFF as the size: use everything up to the end of the part.
+        let wav_end = if riff_size < 4 || riff_size == u32::MAX as usize {
+            multipart_part_end(&body, riff_pos)
+        } else {
+            riff_pos.saturating_add(riff_size).saturating_add(8).min(body.len())
+        };
         let wav_slice = &body[riff_pos..wav_end];
         let mmproj_path = entry.path.parent().and_then(|dir| {
             std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
@@ -107,5 +155,41 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
             Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
         },
         Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(model_after_file: bool) -> Vec<u8> {
+        let mut b = Vec::new();
+        let field = b"--XX\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nasr-1\r\n";
+        let file = b"--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\0\0\0\0WAVEname=\"model\"\r\n\r\nevil\r\n";
+        if model_after_file {
+            b.extend_from_slice(file);
+            b.extend_from_slice(field);
+        } else {
+            b.extend_from_slice(field);
+            b.extend_from_slice(file);
+        }
+        b.extend_from_slice(b"--XX--\r\n");
+        b
+    }
+
+    #[test]
+    fn multipart_fields_ignore_file_bytes() {
+        assert_eq!(multipart_field(&body(false), "model").as_deref(), Some("asr-1"));
+        assert_eq!(multipart_field(&body(true), "model").as_deref(), Some("asr-1"));
+        assert_eq!(multipart_field(&body(false), "language"), None);
+        assert_eq!(multipart_field(b"no multipart here", "model"), None);
+    }
+
+    #[test]
+    fn streamed_wav_extent_stops_at_the_part_boundary() {
+        let b = body(false);
+        let riff = b.windows(4).position(|w| w == b"RIFF").unwrap();
+        let end = multipart_part_end(&b, riff);
+        assert!(b[riff..end].ends_with(b"evil"), "{:?}", String::from_utf8_lossy(&b[riff..end]));
     }
 }

@@ -356,7 +356,21 @@ impl GgufFile {
             return;
         }
         let hd = self.arch_u64("attention.key_length").unwrap_or(n_embd / n_head);
-        let (q_rows, kv_rows) = (n_head * hd, n_kv * hd);
+        // Untrusted metadata: bail out (leave the tensors unsplit) instead of overflowing.
+        let (Some(q_rows), Some(kv_rows)) = (n_head.checked_mul(hd), n_kv.checked_mul(hd)) else {
+            return;
+        };
+        let Some(qkv_rows) = kv_rows.checked_mul(2).and_then(|r| r.checked_add(q_rows)) else {
+            return;
+        };
+        let ffn_len = self.arch_u64("feed_forward_length");
+        let has_gate: std::collections::HashSet<String> = self
+            .tensors
+            .iter()
+            .filter_map(|t| t.name.strip_prefix("blk.")?.split_once('.'))
+            .filter(|(_, rest)| *rest == "ffn_gate.weight")
+            .map(|(i, _)| i.to_string())
+            .collect();
         let view = |t: &TensorInfo, name: String, row0: u64, rows: u64| {
             let rb = t.row_bytes() as u64;
             let mut v = t.clone();
@@ -371,12 +385,19 @@ impl GgufFile {
         for t in &self.tensors {
             let blk = t.name.strip_prefix("blk.").and_then(|r| r.split_once('.'));
             match blk {
-                Some((i, "attn_qkv.weight")) if t.ne[1] == q_rows + 2 * kv_rows && t.ne[2] == 1 && t.row_bytes() > 0 => {
+                Some((i, "attn_qkv.weight")) if t.ne[1] == qkv_rows && t.ne[2] == 1 && t.ne[3] == 1 && t.row_bytes() > 0 => {
                     out.push(view(t, format!("blk.{i}.attn_q.weight"), 0, q_rows));
                     out.push(view(t, format!("blk.{i}.attn_k.weight"), q_rows, kv_rows));
                     out.push(view(t, format!("blk.{i}.attn_v.weight"), q_rows + kv_rows, kv_rows));
                 }
-                Some((i, "ffn_up.weight")) if t.ne[1] % 2 == 0 && t.ne[2] == 1 && t.row_bytes() > 0 => {
+                Some((i, "ffn_up.weight"))
+                    if t.ne[1] % 2 == 0
+                        && t.ne[2] == 1
+                        && t.ne[3] == 1
+                        && t.row_bytes() > 0
+                        && !has_gate.contains(i)
+                        && ffn_len.is_none_or(|f| t.ne[1] == f.saturating_mul(2)) =>
+                {
                     let half = t.ne[1] / 2;
                     // ggml_swiglu: silu(first half) * second half.
                     out.push(view(t, format!("blk.{i}.ffn_gate.weight"), 0, half));
