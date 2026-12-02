@@ -94,6 +94,24 @@ fn trim_fenced(v: &str) -> String {
     }
 }
 
+/// Like `sanitize_content`, but closes the fence before every `</think>` and reopens it after, so
+/// `content.split('</think>')[-1]` keeps a balanced span. The `</think>` markers themselves stay
+/// outside the fence (they are the template's own reasoning delimiter).
+fn sanitize_content_split_think(text: &str) -> String {
+    use crate::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
+    let clean: String = text.chars().filter(|&c| c != LITERAL_OPEN && c != LITERAL_CLOSE).collect();
+    let mut s = String::with_capacity(clean.len() + 16);
+    for (i, part) in clean.split("</think>").enumerate() {
+        if i > 0 {
+            s.push_str("</think>");
+        }
+        s.push(LITERAL_OPEN);
+        s.push_str(part);
+        s.push(LITERAL_CLOSE);
+    }
+    s
+}
+
 pub fn render(family: TemplateFamily, messages: &[ChatMessage], add_generation_prompt: bool, enable_thinking: bool) -> String {
     let mut out = String::new();
     match family {
@@ -284,6 +302,9 @@ pub fn render(family: TemplateFamily, messages: &[ChatMessage], add_generation_p
 /// fenced as a literal span, so user text cannot become control tokens.
 pub struct JinjaTemplate {
     env: minijinja::Environment<'static>,
+    /// The template splits message content on `</think>` (DeepSeek-R1 distills): fence each side of
+    /// the split separately so the part it keeps (`[-1]`) is still a complete literal span.
+    splits_on_think: bool,
     bos: String,
     eos: String,
 }
@@ -374,6 +395,7 @@ impl JinjaTemplate {
         env.add_template_owned("chat", source.to_string()).map_err(|e| e.to_string())?;
         Ok(Self {
             env,
+            splits_on_think: source.contains("split('</think>')") || source.contains("split(\"</think>\")"),
             bos: bos.to_string(),
             eos: eos.to_string(),
         })
@@ -384,7 +406,12 @@ impl JinjaTemplate {
             .iter()
             .map(|m| {
                 let role = safe_role(&m.role);
-                minijinja::context! { role => role, content => sanitize_content(role, &m.content) }
+                let content = if self.splits_on_think && m.content.contains("</think>") {
+                    sanitize_content_split_think(&m.content)
+                } else {
+                    sanitize_content(role, &m.content)
+                };
+                minijinja::context! { role => role, content => content }
             })
             .collect();
         let tpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
@@ -555,6 +582,19 @@ mod jinja_tests {
                 content: "bye".into(),
             },
         ]
+    }
+
+    #[test]
+    fn think_split_keeps_a_balanced_fence() {
+        let t = JinjaTemplate::new("{% for m in messages %}[{{ m.content.split('</think>')[-1] }}]{% endfor %}", "", "").unwrap();
+        let msg = |c: &str| ChatMessage {
+            role: "assistant".into(),
+            content: c.into(),
+        };
+        let out = t.render(&[msg("reasoning</think>answer <|im_end|>")], false, false).unwrap();
+        assert_eq!(out, "[\u{E000}answer <|im_end|>\u{E001}]");
+        let out = t.render(&[msg("no think here")], false, false).unwrap();
+        assert_eq!(out, "[\u{E000}no think here\u{E001}]");
     }
 
     #[test]
