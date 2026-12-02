@@ -1132,14 +1132,7 @@ impl Executor for VkExec {
             );
         }
         rec.barrier();
-        let w = self.output.as_ref().unwrap_or(&self.embd);
-        let (hb, ho) = self.prepare_hadamard(&mut rec, &self.hidden_buf2, 0, w.k, n as u32, w.hadamard, None);
-        rec.qmm(w.ty, &w.buf, 0, hb, ho, &self.logits_buf2, 0, w.k, w.m, n as u32);
-        rec.barrier();
-        if c.logit_softcap > 0.0 {
-            rec.softcap(&self.logits_buf2, 0, n as u32 * w.m, c.logit_softcap);
-            rec.barrier();
-        }
+        self.record_lm_head(&mut rec, &self.hidden_buf2, 0, &self.logits_buf2, n as u32, true);
         let mut l_all = vec![0f32; n * c.n_vocab];
         let mut h_all = vec![0f32; n * c.n_embd];
         rec.finish_and_read(&mut [
@@ -1188,14 +1181,7 @@ impl Executor for VkExec {
             );
         }
         rec.barrier();
-        let w = self.output.as_ref().unwrap_or(&self.embd);
-        let (hb, ho) = self.prepare_hadamard(&mut rec, &self.hidden_buf2, 0, w.k, n as u32, w.hadamard, None);
-        rec.qmm(w.ty, &w.buf, 0, hb, ho, &self.logits_buf2, 0, w.k, w.m, n as u32);
-        rec.barrier();
-        if c.logit_softcap > 0.0 {
-            rec.softcap(&self.logits_buf2, 0, n as u32 * w.m, c.logit_softcap);
-            rec.barrier();
-        }
+        self.record_lm_head(&mut rec, &self.hidden_buf2, 0, &self.logits_buf2, n as u32, true);
         // Greedy: argmax of each row on the device; only n indices and the hidden states cross
         // PCIe instead of n x n_vocab logits.
         for t in 0..n as u32 {
@@ -1842,19 +1828,12 @@ impl Executor for VkExec {
         }
 
         // Output logits for all B slots using cached multi-slot buffer (zero per-step VRAM allocs)
-        let w = self.output.as_ref().unwrap_or(&self.embd);
         let lbuf = if slots.len() > 2 {
             &self.multi_logits_buf.as_ref().unwrap().1
         } else {
             &self.logits_buf2
         };
-        let (hin, hoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, w.k, batch, w.hadamard, None);
-        rec.qmm(w.ty, &w.buf, 0, hin, hoff, lbuf, 0, w.k, w.m, batch);
-        rec.barrier();
-        if c.logit_softcap > 0.0 {
-            rec.softcap(lbuf, 0, batch * w.m, c.logit_softcap);
-            rec.barrier();
-        }
+        self.record_lm_head(&mut rec, &self.xn, 0, lbuf, batch, true);
         rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
 
         let mut all = vec![0f32; slots.len() * c.n_vocab];
@@ -2435,6 +2414,25 @@ impl VkExec {
         }
     }
 
+    /// Records the output projection (`rows` hidden rows -> logits, `qmm` when `use_qmm` else the
+    /// single-row `qmv`) and, for Gemma 2, the final logit soft-capping. One place for every decode,
+    /// prefill and verify path so none of them can forget the softcap.
+    #[allow(clippy::too_many_arguments)]
+    fn record_lm_head(&self, rec: &mut ocak_vk::Recorder<'_>, src: &Buffer, src_off: u64, out: &Buffer, rows: u32, use_qmm: bool) {
+        let w = self.output.as_ref().unwrap_or(&self.embd);
+        let (hin, hoff) = self.prepare_hadamard(rec, src, src_off, w.k, rows, w.hadamard, None);
+        if use_qmm {
+            rec.qmm(w.ty, &w.buf, 0, hin, hoff, out, 0, w.k, w.m, rows);
+        } else {
+            rec.qmv(w.ty, &w.buf, 0, hin, hoff, out, 0, w.k, w.m);
+        }
+        rec.barrier();
+        if self.cfg.logit_softcap > 0.0 {
+            rec.softcap(out, 0, rows * w.m, self.cfg.logit_softcap);
+            rec.barrier();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_hadamard<'b>(
         &'b self,
@@ -2787,14 +2785,7 @@ impl VkExec {
         }
 
         if out.logits {
-            let w = self.output.as_ref().unwrap_or(&self.embd);
-            let (hin, hoff) = self.prepare_hadamard(&mut rec, &self.hidden_buf, 0, w.k, 1, w.hadamard, None);
-            rec.qmv(w.ty, &w.buf, 0, hin, hoff, &self.logits_buf, 0, w.k, w.m);
-            rec.barrier();
-            if c.logit_softcap > 0.0 {
-                rec.softcap(&self.logits_buf, 0, w.m, c.logit_softcap);
-                rec.barrier();
-            }
+            self.record_lm_head(&mut rec, &self.hidden_buf, 0, &self.logits_buf, 1, false);
             if gpu_argmax {
                 rec.argmax(&self.logits_buf, 0, &self.argmax_buf, c.n_vocab as u32);
                 rec.barrier();
@@ -2936,14 +2927,7 @@ impl VkExec {
             rec.rms_norm_batch(&self.x, 0, &self.out_norm, 0, &self.xn, 0, ne, c.eps, chunk.len() as u32);
             rec.barrier();
             if out.logits {
-                let w = self.output.as_ref().unwrap_or(&self.embd);
-                let (hin, hoff) = self.prepare_hadamard(&mut rec, &self.xn, last_off, w.k, 1, w.hadamard, None);
-                rec.qmv(w.ty, &w.buf, 0, hin, hoff, &self.logits_buf, 0, w.k, w.m);
-                rec.barrier();
-                if c.logit_softcap > 0.0 {
-                    rec.softcap(&self.logits_buf, 0, w.m, c.logit_softcap);
-                    rec.barrier();
-                }
+                self.record_lm_head(&mut rec, &self.xn, last_off, &self.logits_buf, 1, false);
             }
         } else {
             if out.logits || out.hidden {
@@ -2951,14 +2935,7 @@ impl VkExec {
                 rec.barrier();
             }
             if out.logits {
-                let w = self.output.as_ref().unwrap_or(&self.embd);
-                let (hin, hoff) = self.prepare_hadamard(&mut rec, &self.hidden_buf, 0, w.k, 1, w.hadamard, None);
-                rec.qmv(w.ty, &w.buf, 0, hin, hoff, &self.logits_buf, 0, w.k, w.m);
-                rec.barrier();
-                if c.logit_softcap > 0.0 {
-                    rec.softcap(&self.logits_buf, 0, w.m, c.logit_softcap);
-                    rec.barrier();
-                }
+                self.record_lm_head(&mut rec, &self.hidden_buf, 0, &self.logits_buf, 1, false);
             }
         }
         rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
