@@ -153,7 +153,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     }
     let input_tokens = input_tokens.unwrap_or(0);
     let greq = GenRequest {
-        prompt,
+        prompt: prompt.into(),
         parse_special: true,
         max_tokens: req.max_tokens,
         sampler: preset_sampler(&st, &entry.id, req.temperature, req.top_p, req.top_k),

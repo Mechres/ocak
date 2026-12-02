@@ -129,6 +129,16 @@ impl AppState {
         entry: &CatalogEntry,
         mmproj: &std::path::Path,
     ) -> Result<Arc<ocak_engine::vision::VisionEncoder>, String> {
+        {
+            let slot = self.vision.lock().await;
+            if let Some((id, enc)) = slot.as_ref() {
+                if *id == entry.id {
+                    return Ok(Arc::clone(enc));
+                }
+            }
+        }
+        // Loading the encoder allocates device memory: serialize with model loads and sleeps.
+        let _load_guard = self.load_lock.lock().await;
         let mut slot = self.vision.lock().await;
         if let Some((id, enc)) = slot.as_ref() {
             if *id == entry.id {
@@ -176,20 +186,34 @@ impl AppState {
         };
         let todo: Vec<(usize, Vec<u8>)> = sources.into_iter().enumerate().filter(|(i, _)| found[*i].is_none()).collect();
         if !todo.is_empty() {
-            let encoded: Vec<(usize, Arc<ocak_engine::vision::VisionEmbeds>)> = tokio::task::spawn_blocking(move || {
-                todo.iter()
-                    .map(|(i, bytes)| {
-                        let (rgb, w, h) = crate::vision::decode_rgb(bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                        let (chw, ph, pw) = ocak_engine::vision::preprocess(&rgb, w, h, max_tokens)
-                            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                        enc.encode(&chw, ph, pw)
-                            .map(|e| (*i, Arc::new(e)))
-                            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-                    })
-                    .collect::<Result<Vec<_>, (StatusCode, String)>>()
-            })
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+            let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let lost_in = Arc::clone(&lost);
+            let encoded: Result<Vec<(usize, Arc<ocak_engine::vision::VisionEmbeds>)>, (StatusCode, String)> =
+                tokio::task::spawn_blocking(move || {
+                    todo.iter()
+                        .map(|(i, bytes)| {
+                            let (rgb, w, h) = crate::vision::decode_rgb(bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                            let (chw, ph, pw) = ocak_engine::vision::preprocess(&rgb, w, h, max_tokens)
+                                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                            enc.encode(&chw, ph, pw).map(|e| (*i, Arc::new(e))).map_err(|e| {
+                                if e.is_device_lost() {
+                                    lost_in.store(true, Ordering::Relaxed);
+                                }
+                                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                            })
+                        })
+                        .collect::<Result<Vec<_>, (StatusCode, String)>>()
+                })
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            if lost.load(Ordering::Relaxed) {
+                // The encoder's device is dead: drop it so the next image request loads a fresh one.
+                tracing::error!(model = %entry.id, "GPU device lost in the vision encoder; it reloads on the next image request");
+                if let Some(old) = self.vision.lock().await.take() {
+                    let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                }
+            }
+            let encoded = encoded?;
             let mut c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
             for (i, emb) in encoded {
                 found[i] = Some(Arc::clone(&emb));

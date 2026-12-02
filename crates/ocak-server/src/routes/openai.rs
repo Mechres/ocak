@@ -432,7 +432,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         );
     }
     let greq = GenRequest {
-        prompt,
+        prompt: prompt.into(),
         parse_special: true,
         // No limit given: generate until EOS or the context window is full (as llama-server and
         // OpenAI do). A fixed default cut replies off mid-answer, and thinking models often spent
@@ -760,7 +760,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
     let greq = GenRequest {
-        prompt,
+        prompt: prompt.into(),
         parse_special: false,
         max_tokens: req.max_tokens,
         // Plain completions keep their historical greedy default when no temperature is given.
@@ -898,7 +898,16 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
         let mut data = Vec::with_capacity(inputs.len());
         let mut n_tokens = 0usize;
         for (idx, txt) in inputs.iter().enumerate() {
-            let (vec, n) = active.engine.embed_text(txt).map_err(|e| e.to_string())?;
+            let (vec, n) = match active.engine.embed_text(txt) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if e.is_device_lost() {
+                        st_c.forget_native_after_device_loss(&mut guard, &model_id);
+                    }
+                    return Err(msg);
+                }
+            };
             n_tokens += n;
             data.push(json!({ "object": "embedding", "index": idx, "embedding": vec }));
         }

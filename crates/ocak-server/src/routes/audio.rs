@@ -119,9 +119,28 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
                     if aid != &model_id {
                         return Err("ASR model swapped".to_string());
                     }
-                    let out = eng.transcribe_wav(&wav_owned, 256).map_err(|e| e.to_string());
-                    st_c.governor.blocking_lock().touch(&model_id, Instant::now());
-                    out
+                    let out = eng.transcribe_wav(&wav_owned, 256);
+                    match out {
+                        Ok(text) => {
+                            st_c.governor.blocking_lock().touch(&model_id, Instant::now());
+                            Ok(text)
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if e.is_device_lost() {
+                                // Dead device: drop the ASR engine so the next request reloads it.
+                                tracing::error!(model = %model_id, "GPU device lost in ASR; it reloads on the next request");
+                                *guard = None;
+                                st_c.governor.blocking_lock().set_state(
+                                    &model_id,
+                                    0,
+                                    ocak_sysfs::ModelResidencyState::ColdCatalog,
+                                    Instant::now(),
+                                );
+                            }
+                            Err(msg)
+                        }
+                    }
                 })
                 .await;
                 if let Ok(Ok(raw)) = res {

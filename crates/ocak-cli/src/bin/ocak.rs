@@ -259,7 +259,7 @@ async fn async_main() -> Result<()> {
                 t0.elapsed().as_secs_f64() * 1000.0
             );
             let req = GenRequest {
-                prompt,
+                prompt: prompt.into(),
                 parse_special: true,
                 max_tokens,
                 sampler: SamplerParams {
@@ -365,7 +365,7 @@ async fn async_main() -> Result<()> {
             // Greedy multi-step decode benchmark on RX 6700 XT
             let res = eng_vk.generate(
                 &GenRequest {
-                    prompt,
+                    prompt: prompt.into(),
                     parse_special: false,
                     max_tokens: steps,
                     sampler: SamplerParams::greedy(),
@@ -524,7 +524,7 @@ async fn async_main() -> Result<()> {
                     let exp = (n + 1).to_string();
                     let gr = eng.generate(
                         &GenRequest {
-                            prompt,
+                            prompt: prompt.into(),
                             parse_special: false,
                             max_tokens: 6,
                             sampler: SamplerParams {
@@ -621,7 +621,7 @@ async fn async_main() -> Result<()> {
                 };
                 let gr = eng.generate(
                     &GenRequest {
-                        prompt: prompt.clone(),
+                        prompt: prompt.as_str().into(),
                         parse_special: false,
                         max_tokens: decode_tokens,
                         sampler: SamplerParams::greedy(),

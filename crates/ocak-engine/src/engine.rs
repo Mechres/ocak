@@ -137,7 +137,7 @@ pub struct ThinkingCfg {
 
 #[derive(Debug, Clone)]
 pub struct GenRequest {
-    pub prompt: String,
+    pub prompt: std::sync::Arc<str>,
     pub parse_special: bool,
     pub max_tokens: usize,
     pub sampler: SamplerParams,
@@ -3116,7 +3116,7 @@ mod tests {
             kv_pages: 128,
         };
         let req = GenRequest {
-            prompt: "The quick brown fox jumps over the lazy dog. ".repeat(12) + "Count from one to ten:",
+            prompt: ("The quick brown fox jumps over the lazy dog. ".repeat(12) + "Count from one to ten:").into(),
             parse_special: false,
             max_tokens: 24,
             sampler: SamplerParams {
@@ -3170,7 +3170,7 @@ mod tests {
             kv_pages: 160,
         };
         let mk = |prompt: String| GenRequest {
-            prompt,
+            prompt: prompt.into(),
             parse_special: false,
             max_tokens: 24,
             sampler: SamplerParams {
@@ -3330,7 +3330,7 @@ mod tests {
                     continue;
                 };
                 let mk = |p: String, n: usize| GenRequest {
-                    prompt: p,
+                    prompt: p.into(),
                     parse_special: true,
                     max_tokens: n,
                     sampler: SamplerParams {
@@ -3383,7 +3383,7 @@ mod tests {
         )
         .unwrap();
         let mk = |p: &str| GenRequest {
-            prompt: p.to_string(),
+            prompt: p.to_string().into(),
             parse_special: true,
             max_tokens: 24,
             sampler: SamplerParams {
@@ -3451,7 +3451,7 @@ mod tests {
         };
         let base = "The quick brown fox jumps over the lazy dog. ".repeat(40);
         let req = GenRequest {
-            prompt: base + "Count from one to ten: one two three. Now continue counting:",
+            prompt: (base + "Count from one to ten: one two three. Now continue counting:").into(),
             parse_special: false,
             max_tokens: 24,
             sampler: SamplerParams {
@@ -3499,7 +3499,7 @@ mod tests {
             kv_pages: 256,
         };
         let mk = |p: &str| GenRequest {
-            prompt: p.to_string(),
+            prompt: p.to_string().into(),
             parse_special: false,
             max_tokens: 24,
             sampler: SamplerParams {
@@ -3581,7 +3581,7 @@ mod tests {
             let mut slots: Vec<_> = (0..n)
                 .map(|i| {
                     eng.open_slot(GenRequest {
-                        prompt: format!("Story number {i}: once upon a time"),
+                        prompt: format!("Story number {i}: once upon a time").into(),
                         parse_special: false,
                         max_tokens: 96,
                         sampler: SamplerParams {

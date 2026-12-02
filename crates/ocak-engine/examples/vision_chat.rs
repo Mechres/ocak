@@ -50,7 +50,8 @@ fn main() {
         prompt: format!(
             "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>{}<|im_end|>\n<|im_start|>assistant\n",
             a[4]
-        ),
+        )
+        .into(),
         parse_special: true,
         max_tokens: a.get(5).map(|s| s.parse().unwrap()).unwrap_or(64),
         sampler: SamplerParams {

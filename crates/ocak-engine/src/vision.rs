@@ -658,7 +658,8 @@ mod tests {
                 } else {
                     ""
                 }
-            ),
+            )
+            .into(),
             parse_special: true,
             max_tokens: 28,
             sampler: SamplerParams {
