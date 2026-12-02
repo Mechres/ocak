@@ -9,6 +9,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+/// The GPU tests check global VRAM / share one device: run them one at a time even under the default
+/// parallel test runner.
+static GPU_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[test]
 fn loopback_host_and_origin_are_strict() {
     for h in ["localhost", "localhost:8080", "127.0.0.1:1", "[::1]", "[::1]:443", "LocalHost:80"] {
@@ -114,6 +118,7 @@ fn find_test_tinyllama() -> Option<PathBuf> {
 
 #[tokio::test]
 async fn end_to_end_openai_anthropic_embeddings_radix_kv_and_warm_sleep() {
+    let _gpu = GPU_TEST_LOCK.lock().await;
     let Some(model_path) = find_test_tinyllama() else {
         return;
     };
@@ -366,6 +371,7 @@ async fn end_to_end_openai_anthropic_embeddings_radix_kv_and_warm_sleep() {
 
 #[tokio::test]
 async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
+    let _gpu = GPU_TEST_LOCK.lock().await;
     let Some(tiny) = find_test_tinyllama() else {
         return;
     };
@@ -572,6 +578,7 @@ fn image_parts_and_seed_helpers() {
 /// fail loudly. Skips without the model.
 #[tokio::test]
 async fn openai_seed_n_and_unsupported_inputs() {
+    let _gpu = GPU_TEST_LOCK.lock().await;
     let home = std::env::var("HOME").unwrap_or_default();
     let model_path = PathBuf::from(&home).join("models/minicpm5-2b-abliterated-Q4_K_M.gguf");
     if !model_path.exists() {
@@ -632,6 +639,7 @@ async fn openai_seed_n_and_unsupported_inputs() {
 /// express is a 400. Skips without the model.
 #[tokio::test]
 async fn openai_json_schema_is_enforced() {
+    let _gpu = GPU_TEST_LOCK.lock().await;
     let home = std::env::var("HOME").unwrap_or_default();
     let model_path = PathBuf::from(&home).join("models/minicpm5-2b-abliterated-Q4_K_M.gguf");
     if !model_path.exists() {
@@ -684,6 +692,7 @@ async fn openai_json_schema_is_enforced() {
 /// token of a greedy run is the most likely one. Skips without the model.
 #[tokio::test]
 async fn openai_logprobs() {
+    let _gpu = GPU_TEST_LOCK.lock().await;
     let home = std::env::var("HOME").unwrap_or_default();
     let model_path = PathBuf::from(&home).join("models/minicpm5-2b-abliterated-Q4_K_M.gguf");
     if !model_path.exists() {
@@ -762,6 +771,7 @@ async fn chat_with_images_native_qwen3vl_hip() {
 }
 
 async fn image_chat_roundtrip(backend: BackendKind) {
+    let _gpu = GPU_TEST_LOCK.lock().await;
     use base64::Engine as _;
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = PathBuf::from(&home).join("models/qwen3-vl-2b");
