@@ -29,7 +29,14 @@ const PREFILL_BATCH_TIGHT: usize = 256;
 const LAYERS_PER_SUBMIT: usize = 8;
 /// Prefill chunk used when some layer weight format has no tiled matmul kernel.
 /// Max tokens in one MTP verification (current token + drafts).
-const MAX_VERIFY: usize = 4;
+const DEFAULT_MAX_VERIFY: usize = 4;
+
+/// Speculative-verify batch capacity (drafted tokens + 1).
+fn max_verify() -> usize {
+    crate::exec::max_verify_override()
+        .unwrap_or(DEFAULT_MAX_VERIFY)
+        .max(DEFAULT_MAX_VERIFY)
+}
 const SLOW_PREFILL_CHUNK: usize = 16;
 
 /// What the last layer's tail does with the residual stream.
@@ -904,10 +911,10 @@ impl VkExec {
             moe_stage,
             hidden_buf: mk(cfg.n_embd)?,
             logits_buf: mk(cfg.n_vocab)?,
-            hidden_buf2: mk(MAX_VERIFY * cfg.n_embd)?,
-            logits_buf2: mk(MAX_VERIFY * cfg.n_vocab)?,
+            hidden_buf2: mk(max_verify() * cfg.n_embd)?,
+            logits_buf2: mk(max_verify() * cfg.n_vocab)?,
             multi_logits_buf: None,
-            argmax_buf: mk(4)?,
+            argmax_buf: mk(max_verify())?,
             hdmd_block_size,
             hdmd_signs,
             embd_inv_hadamard,
@@ -1113,7 +1120,7 @@ impl Executor for VkExec {
         page_table: &[u32],
     ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
         let n = tokens.len();
-        if !(2..=MAX_VERIFY).contains(&n) {
+        if !(2..=max_verify()).contains(&n) {
             return Ok(None);
         }
         if page_table.len() > self.max_pages {
@@ -1162,7 +1169,7 @@ impl Executor for VkExec {
         page_table: &[u32],
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
         let n = tokens.len();
-        if !(2..=MAX_VERIFY).contains(&n) {
+        if !(2..=max_verify()).contains(&n) {
             return Ok(None);
         }
         if page_table.len() > self.max_pages {
@@ -1287,7 +1294,7 @@ impl Executor for VkExec {
         {
             1
         } else {
-            3
+            max_verify() - 1
         }
     }
 
@@ -2833,7 +2840,7 @@ impl VkExec {
                     }
                     VkMixer::DeltaNet { conv_state, ssm_state, .. } => {
                         // MAX_VERIFY - 1 rollback slots (after each verified token but the last).
-                        let n = (MAX_VERIFY - 1) as u64;
+                        let n = (max_verify() - 1) as u64;
                         let b1 = self
                             .ctx
                             .create_device_buffer(n * conv_state.size())
@@ -3282,7 +3289,7 @@ impl VkExec {
                     rec.qmm(walpha.ty, &walpha.buf, 0, ain, aoff, &self.alpha_buf, 0, walpha.k, walpha.m, batch);
                     rec.qmm(wbeta.ty, &wbeta.buf, 0, bin, boff, &self.beta_buf, 0, wbeta.k, wbeta.m, batch);
                     rec.barrier();
-                    if snap_after_t0 && (2..=MAX_VERIFY as u32).contains(&batch) {
+                    if snap_after_t0 && (2..=max_verify() as u32).contains(&batch) {
                         // All verified tokens in one dispatch per kernel; the kernels also write
                         // the exact state after each token but the last (rollback points for
                         // rejected drafts) to the snapshot slots from registers.

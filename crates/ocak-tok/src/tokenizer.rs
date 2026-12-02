@@ -296,6 +296,18 @@ impl Tokenizer {
         self.tok_to_id.get(text).copied()
     }
 
+    /// True when every token id of `draft` means the same here (same text and type, same BOS / EOS) and
+    /// this vocabulary is at least as large, so a draft model's token ids are valid for this model
+    /// (draft-model speculation; e.g. Gemma 3 1B drafting for 27B, whose vocabulary adds image ids).
+    pub fn accepts_draft_vocab(&self, draft: &Tokenizer) -> bool {
+        let n = draft.tokens.len();
+        self.tokens.len() >= n
+            && self.tokens[..n] == draft.tokens[..]
+            && self.token_types.get(..n) == draft.token_types.get(..n)
+            && self.bos == draft.bos
+            && self.eos == draft.eos
+    }
+
     pub fn encode(&self, text: &str, add_special: bool, parse_special: bool) -> Vec<u32> {
         let mut out = Vec::new();
         if add_special && self.add_bos {

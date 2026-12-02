@@ -208,6 +208,10 @@ pub struct NativeEngine {
     pub tokenizer: Tokenizer,
     exec: Box<dyn Executor>,
     mtp: Option<crate::mtp::MtpDrafter>,
+    /// Small same-vocabulary model that proposes tokens for batched verification (`OCAK_DRAFT_MODEL`).
+    draft: Option<Box<NativeEngine>>,
+    /// Most drafted tokens per verify step (`LOOKUP_MAX_DRAFTS` without a draft model).
+    draft_cap: usize,
     pager: RadixPager,
     pager_epoch: u64,
     /// Recurrent-state snapshots at page-aligned prompt prefixes (hybrid models only).
@@ -235,6 +239,11 @@ pub struct NativeEngine {
 
 impl NativeEngine {
     pub fn load(path: impl AsRef<Path>, opts: EngineOptions) -> Result<Self, EngineError> {
+        Self::load_with(path, opts, true)
+    }
+
+    /// `allow_draft`: whether `OCAK_DRAFT_MODEL` may attach a draft model (off for the draft itself).
+    fn load_with(path: impl AsRef<Path>, opts: EngineOptions, allow_draft: bool) -> Result<Self, EngineError> {
         let model_path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
         let mut gf = GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?;
         if gf
@@ -275,6 +284,23 @@ impl NativeEngine {
             }
         }
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
+        // Draft model for speculative decoding: loaded first so it gets its VRAM before the target
+        // sizes its own placement (a target that has to spill anyway loses at most a layer).
+        let draft = if allow_draft && !cfg.is_hybrid {
+            load_draft_model(&tokenizer, &opts)
+        } else {
+            None
+        };
+        if allow_draft && cfg.is_hybrid && std::env::var_os("OCAK_DRAFT_MODEL").is_some() {
+            eprintln!("ocak: OCAK_DRAFT_MODEL ignored: draft models are not supported on hybrid (recurrent) models yet");
+        }
+        let draft_cap = if draft.is_some() {
+            draft_tokens_per_step()
+        } else {
+            LOOKUP_MAX_DRAFTS
+        };
+        // The executor sizes its verify buffers at construction: give it room for the drafts.
+        crate::exec::set_max_verify(if draft.is_some() { draft_cap + 1 } else { 0 });
         let mut max_ctx = opts.max_ctx.min(cfg.n_ctx_train.max(2048));
         let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, vram_total_free());
         let weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
@@ -492,7 +518,7 @@ impl NativeEngine {
             };
             #[cfg(not(feature = "hip"))]
             let room = true;
-            verify_cap = if room { exec.reserve_verify_state(LOOKUP_MAX_DRAFTS) } else { 0 };
+            verify_cap = if room { exec.reserve_verify_state(draft_cap) } else { 0 };
         }
         let cfg_hybrid = cfg.is_hybrid;
         let rec_ok = cfg_hybrid && rec_budget_bytes() > 0 && exec.supports_recurrent_export();
@@ -513,6 +539,8 @@ impl NativeEngine {
             hybrid_pending: false,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
+            draft,
+            draft_cap,
             max_ctx,
             backend_name,
             kv_format,
@@ -525,6 +553,52 @@ impl NativeEngine {
             model_len: g.file_len(),
             model_path,
         })
+    }
+
+    /// Greedy continuation of `ctx` (already tokenized, special tokens included) by up to `k` tokens, for
+    /// use as speculative drafts. The draft model's prefix cache keeps the KV of everything it has seen, so
+    /// repeated calls over a growing context only evaluate the new tokens. Empty on any error.
+    fn draft_tokens(&mut self, ctx: &[u32], k: usize) -> Vec<u32> {
+        let req = GenRequest {
+            prompt: "".into(),
+            parse_special: false,
+            max_tokens: k,
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..SamplerParams::default()
+            },
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let _ = self.exec.set_rope_delta(0);
+        self.generate_impl(&req, Some(ctx), |_, _| true)
+            .map(|r| r.tokens)
+            .unwrap_or_default()
+    }
+
+    /// Attaches `path` as a draft model after loading (same effect as `OCAK_DRAFT_MODEL` at load, but
+    /// the verify capacity is whatever the executor already has, and the draft loads after the target
+    /// has taken its VRAM). Not supported on hybrid models or when the vocabularies are incompatible.
+    pub fn attach_draft_model(&mut self, path: impl AsRef<Path>, opts: EngineOptions) -> Result<(), EngineError> {
+        if self.cfg.is_hybrid {
+            return Err(EngineError::Unsupported("draft models on hybrid (recurrent) models".into()));
+        }
+        if self.verify_cap == 0 {
+            return Err(EngineError::Unsupported("this model has no speculative-verify capacity".into()));
+        }
+        let d = build_draft_model(path.as_ref(), &self.tokenizer, &opts)?;
+        self.draft_cap = LOOKUP_MAX_DRAFTS.max(draft_tokens_per_step()).min(self.verify_cap);
+        self.draft = Some(d);
+        Ok(())
+    }
+
+    /// Detaches the draft model (if any).
+    pub fn detach_draft_model(&mut self) {
+        self.draft = None;
     }
 
     /// Enables or disables prompt-lookup speculative decoding (on by default).
@@ -557,7 +631,8 @@ impl NativeEngine {
     pub fn slots_only_when_concurrent(&self) -> bool {
         static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let solo = *SOLO.get_or_init(|| !matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("0" | "false")));
-        self.cfg.is_hybrid && solo
+        // A draft model also lives on the single-request path (speculation only exists in `generate`).
+        (self.cfg.is_hybrid || self.draft.is_some()) && solo
     }
 
     pub fn backend_name(&self) -> &str {
@@ -839,7 +914,7 @@ impl NativeEngine {
     {
         // Slots opened earlier may have left a RoPE offset behind.
         let _ = self.exec.set_rope_delta(0);
-        let res = self.generate_impl(req, on_chunk);
+        let res = self.generate_impl(req, None, on_chunk);
         if !req.images.is_empty() {
             // The RoPE position offset of an image request must not leak into the next request.
             let _ = self.exec.set_rope_delta(0);
@@ -847,11 +922,15 @@ impl NativeEngine {
         res
     }
 
-    fn generate_impl<F>(&mut self, req: &GenRequest, mut on_chunk: F) -> Result<GenResult, EngineError>
+    /// `prompt_tokens`: a pre-tokenized prompt used instead of `req.prompt` (no BOS is added).
+    fn generate_impl<F>(&mut self, req: &GenRequest, prompt_tokens: Option<&[u32]>, mut on_chunk: F) -> Result<GenResult, EngineError>
     where
         F: FnMut(u32, &str) -> bool,
     {
-        let mut tokens = self.tokenizer.encode(&req.prompt, true, req.parse_special);
+        let mut tokens = match prompt_tokens {
+            Some(t) => t.to_vec(),
+            None => self.tokenizer.encode(&req.prompt, true, req.parse_special),
+        };
         if tokens.is_empty() {
             if let Some(b) = self.tokenizer.bos() {
                 tokens.push(b);
@@ -1063,13 +1142,14 @@ impl NativeEngine {
         // followed the most recent earlier occurrence of the current n-gram, verified by the same
         // batched pass as MTP drafts (lossless). Backs off while proposals keep being rejected.
         let mut lp_out: Vec<TokenLogprob> = Vec::new();
+        let use_draft = self.draft.is_some();
         let mut use_lookup = self.mtp.is_none()
             && !req.json_mode
             && req.thinking.is_none()
             && req.logprobs.is_none()
-            && self.prompt_lookup
+            && (self.prompt_lookup || use_draft)
             && self.verify_cap > 0;
-        let lookup_cap = LOOKUP_MAX_DRAFTS.min(self.verify_cap);
+        let lookup_cap = self.draft_cap.min(self.verify_cap);
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
@@ -1150,7 +1230,10 @@ impl NativeEngine {
                     let k = lookup_cap
                         .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
                         .min(self.max_ctx.saturating_sub(tokens.len() + 1));
-                    drafts = lookup_draft(&tokens, k);
+                    drafts = match self.draft.as_mut() {
+                        Some(d) => d.draft_tokens(&tokens, k),
+                        None => lookup_draft(&tokens, k),
+                    };
                 } else if let Some(m) = self.mtp.as_mut() {
                     if let Ok(d) = m.draft_token(&hidden_buf, next_tok, mtp_pos) {
                         mtp_pos += 1;
@@ -2370,6 +2453,52 @@ fn token_logprob(tokenizer: &Tokenizer, raw: &[f32], tok: u32, k: usize) -> Toke
     }
 }
 
+/// Drafted tokens per verify step with a draft model (`OCAK_DRAFT_TOKENS`, default 5, 1..=12; longer verify passes stop being free).
+fn draft_tokens_per_step() -> usize {
+    std::env::var("OCAK_DRAFT_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(5)
+        .clamp(1, 12)
+}
+
+/// Loads the model named by `OCAK_DRAFT_MODEL` as a speculative-decoding draft for a target with
+/// `target_tok`. `None` (with a message) when it is unset, cannot be loaded, or its vocabulary differs.
+fn load_draft_model(target_tok: &Tokenizer, opts: &EngineOptions) -> Option<Box<NativeEngine>> {
+    let path = std::env::var("OCAK_DRAFT_MODEL").ok().filter(|s| !s.is_empty())?;
+    match build_draft_model(Path::new(&path), target_tok, opts) {
+        Ok(d) => {
+            eprintln!("ocak: draft model {path} attached");
+            Some(d)
+        }
+        Err(e) => {
+            eprintln!("ocak: OCAK_DRAFT_MODEL={path} ignored: {e}");
+            None
+        }
+    }
+}
+
+/// Loads `path` as a draft for a target with `target_tok`; fails when its vocabulary is not a prefix
+/// of the target's (its token ids must mean the same to the target).
+fn build_draft_model(path: &Path, target_tok: &Tokenizer, opts: &EngineOptions) -> Result<Box<NativeEngine>, EngineError> {
+    let d_opts = EngineOptions {
+        backend: opts.backend,
+        max_ctx: opts.max_ctx,
+        kv_pages: opts.kv_pages,
+    };
+    let mut d = NativeEngine::load_with(path, d_opts, false)?;
+    if !target_tok.accepts_draft_vocab(&d.tokenizer) {
+        return Err(EngineError::Unsupported(
+            "the draft model's vocabulary is not a prefix of the target model's".into(),
+        ));
+    }
+    // The draft only proposes tokens: no speculation of its own.
+    d.mtp = None;
+    d.prompt_lookup = false;
+    d.draft = None;
+    Ok(Box::new(d))
+}
+
 /// Most drafted tokens per prompt-lookup step (the batched verify handles up to 4 positions).
 const LOOKUP_MAX_DRAFTS: usize = 3;
 
@@ -3283,6 +3412,66 @@ mod tests {
     /// Qwen3 (dense), Gemma 3 and Gemma 4 answer a trivial question on the Vulkan, HIP and CPU executors, and Gemma
     /// keeps working past its sliding window (counting prompt longer than the 1024-token window of the 4B).
     /// Skips the models that are not present.
+    /// Draft-model speculation is lossless: greedy and seeded-sampled output equal plain decoding.
+    #[test]
+    fn draft_model_matches_plain_decoding() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let target = format!("{home}/models/Qwen3-4B-Q4_K_M.gguf");
+        let draft = format!("{home}/models/Qwen3-1.7B-Q4_K_M.gguf");
+        if !std::path::Path::new(&target).exists() || !std::path::Path::new(&draft).exists() {
+            eprintln!("skipping: {target} or {draft} not found");
+            return;
+        }
+        let opts = EngineOptions {
+            backend: BackendKind::Vulkan,
+            max_ctx: 2048,
+            kv_pages: 160,
+        };
+        let mut eng = NativeEngine::load(&target, opts.clone()).unwrap();
+        eng.set_prompt_lookup(false);
+        let mk = |temp: f32| GenRequest {
+            prompt: "Write a short paragraph explaining why the sky is blue.".into(),
+            parse_special: false,
+            max_tokens: 96,
+            sampler: SamplerParams {
+                temperature: temp,
+                seed: 7,
+                ..Default::default()
+            },
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let plain_greedy = eng.generate(&mk(0.0), |_, _| true).unwrap();
+        eng.clear_kv();
+        let plain_sampled = eng.generate(&mk(0.7), |_, _| true).unwrap();
+        eng.clear_kv();
+        eng.attach_draft_model(&draft, opts).unwrap();
+        let spec_greedy = eng.generate(&mk(0.0), |_, _| true).unwrap();
+        eng.clear_kv();
+        let spec_sampled = eng.generate(&mk(0.7), |_, _| true).unwrap();
+        eprintln!(
+            "draft greedy: drafted {} accepted {}; sampled: drafted {} accepted {}",
+            spec_greedy.timings.mtp_drafted,
+            spec_greedy.timings.mtp_accepted,
+            spec_sampled.timings.mtp_drafted,
+            spec_sampled.timings.mtp_accepted
+        );
+        assert_eq!(plain_greedy.tokens, spec_greedy.tokens, "draft model changed the greedy output");
+        assert_eq!(
+            plain_sampled.tokens, spec_sampled.tokens,
+            "draft model changed the seeded sampled output"
+        );
+        assert!(spec_greedy.timings.mtp_drafted > 0, "no draft tokens were verified");
+        assert!(spec_greedy.timings.mtp_accepted > 0, "no draft token was accepted");
+    }
+
     #[test]
     fn qwen3_and_gemma3_basic_generation() {
         let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

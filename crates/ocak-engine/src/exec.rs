@@ -335,6 +335,21 @@ pub trait Executor: Send {
     fn hidden(&self) -> &[f32];
 }
 
+/// Largest speculative-verify batch (drafted tokens + 1) the executors size their buffers for;
+/// `None` = the built-in 4. Raised (before the executor is created) only when a draft model is attached.
+static MAX_VERIFY_OVERRIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn set_max_verify(n: usize) {
+    MAX_VERIFY_OVERRIDE.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn max_verify_override() -> Option<usize> {
+    match MAX_VERIFY_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::EngineError;
