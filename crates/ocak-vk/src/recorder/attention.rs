@@ -671,6 +671,11 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Sets the attention-logit soft-cap for the attention dispatches recorded from now on (0 = none).
+    pub fn set_attn_softcap(&mut self, cap: f32) {
+        self.attn_softcap = cap;
+    }
+
     pub fn attention(
         &mut self,
         q: &Buffer,
@@ -722,6 +727,26 @@ impl<'a> Recorder<'a> {
         sliding_window: u32,
         batch: u32,
     ) {
+        if self.attn_softcap > 0.0 {
+            // The flash-style prefill kernel has no soft-cap variant.
+            self.attention_batch(
+                q,
+                q_off,
+                kv,
+                layer_kv_off,
+                page_table,
+                pt_off,
+                out,
+                out_off,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                pos,
+                sliding_window,
+                batch,
+            );
+            return;
+        }
         let group = n_heads / n_kv_heads.max(1);
         let pipe = match head_dim {
             0..=128 => self
@@ -826,6 +851,7 @@ impl<'a> Recorder<'a> {
             head_dim,
             pos,
             sliding_window,
+            self.attn_softcap.to_bits(),
         ];
         assert!(head_dim <= 512, "attention_batch supports head_dim <= 512");
         let pipeline = if head_dim > 256 {
@@ -873,6 +899,7 @@ impl<'a> Recorder<'a> {
             head_dim,
             pos0,
             sliding_window,
+            self.attn_softcap.to_bits(),
         ];
         self.dispatch_raw(
             &self.ctx.pipelines.attention_wide,
@@ -917,6 +944,7 @@ impl<'a> Recorder<'a> {
                 head_dim,
                 pos,
                 sliding_window,
+                self.attn_softcap.to_bits(),
             ];
             let pipe = if head_dim > 256 {
                 &self.ctx.pipelines.attention_wide
@@ -976,6 +1004,7 @@ impl<'a> Recorder<'a> {
             pos,
             t_start,
             chunk,
+            self.attn_softcap.to_bits(),
         ];
         match gqa_pipe {
             Some((pipe, nsub)) => self.dispatch_raw(

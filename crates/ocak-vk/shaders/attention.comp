@@ -25,6 +25,7 @@ layout(push_constant) uniform PC {
     uint head_dim;
     uint pos;
     uint sliding_window;
+    float softcap;
 } pc;
 
 shared float sm_m[NG];
@@ -88,6 +89,7 @@ void main() {
             }
         }
         float score = subgroupClusteredAdd(part, 32u) * scale;
+        if (pc.softcap > 0.0) score = pc.softcap * tanh(score / pc.softcap);
         float m_new = max(m, score);
         float alpha = exp(m - m_new);
         float p = exp(score - m_new);

@@ -816,6 +816,7 @@ impl VkContext {
             q8_cache: None,
             mmq: mmq_enabled(),
             flash_attn: true,
+            attn_softcap: 0.0,
         })
     }
 }

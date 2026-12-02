@@ -20,6 +20,9 @@ pub struct Recorder<'a> {
     pub(crate) q8_cache: Option<(vk::Buffer, u64, u32, u32, u64)>,
     pub(crate) mmq: bool,
     pub(crate) flash_attn: bool,
+    /// Gemma 2 attention-logit soft-cap (`cap * tanh(score / cap)`); 0 disables it. Pushed to the plain and split
+    /// attention shaders; the flash-style prefill kernel does not implement it, so prefill falls back to the plain one.
+    pub(crate) attn_softcap: f32,
 }
 
 #[inline]

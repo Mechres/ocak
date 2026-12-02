@@ -1116,6 +1116,7 @@ impl Executor for VkExec {
         let c = &self.cfg;
         let ne = c.n_embd as u32;
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.set_attn_softcap(self.cfg.attn_softcap);
         rec.set_defer_barriers(true);
         self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All);
         for t in 0..n as u64 {
@@ -1171,6 +1172,7 @@ impl Executor for VkExec {
         let c = &self.cfg;
         let ne = c.n_embd as u32;
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.set_attn_softcap(self.cfg.attn_softcap);
         rec.set_defer_barriers(true);
         self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All);
         for t in 0..n as u64 {
@@ -1225,6 +1227,7 @@ impl Executor for VkExec {
             return Ok(());
         }
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.set_attn_softcap(self.cfg.attn_softcap);
         let mut idx = 0usize;
         for l in &self.layers {
             match &l.mixer {
@@ -1256,6 +1259,7 @@ impl Executor for VkExec {
             return Ok(());
         }
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.set_attn_softcap(self.cfg.attn_softcap);
         let mut idx = 0usize;
         for l in &self.layers {
             match &l.mixer {
@@ -1498,6 +1502,7 @@ impl Executor for VkExec {
         let qd = (c.n_head * c.head_dim) as u32;
 
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.set_attn_softcap(self.cfg.attn_softcap);
         rec.set_defer_barriers(true);
         for (b, s) in slots.iter().enumerate() {
             rec.embed(self.embd.ty, &self.embd.buf, s.token, &self.x, (b * c.n_embd) as u64, ne);
@@ -2021,6 +2026,7 @@ impl VkExec {
             return Err(EngineError::Backend(format!("recurrent slot {id} not allocated")));
         };
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.set_attn_softcap(self.cfg.attn_softcap);
         let mut idx = 0usize;
         for l in &self.layers {
             let mut cp = |work: &Buffer, held: &Buffer| {
@@ -2505,6 +2511,7 @@ impl VkExec {
         let c = &self.cfg;
         let ne = c.n_embd as u32;
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.set_attn_softcap(self.cfg.attn_softcap);
         rec.set_defer_barriers(true);
         if let Some(tok) = token {
             rec.embed(self.embd.ty, &self.embd.buf, tok, &self.x, 0, ne);
@@ -2874,6 +2881,7 @@ impl VkExec {
             let last = chunk.len() - 1;
             for li in 0..n_layer {
                 let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+                rec.set_attn_softcap(self.cfg.attn_softcap);
                 rec.set_defer_barriers(true);
                 rec.set_attn_split(false);
                 self.record_batch_layers(&mut rec, chunk, pos0, false, li..li + 1, LastFfn::All);
@@ -2894,6 +2902,7 @@ impl VkExec {
         let split = chunk.len() >= 64;
         while split && n_layer - l0 > LAYERS_PER_SUBMIT {
             let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+            rec.set_attn_softcap(self.cfg.attn_softcap);
             rec.set_defer_barriers(true);
             rec.set_attn_split(false);
             self.record_batch_layers(&mut rec, chunk, pos0, false, l0..l0 + LAYERS_PER_SUBMIT, LastFfn::All);
@@ -2901,6 +2910,7 @@ impl VkExec {
             l0 += LAYERS_PER_SUBMIT;
         }
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.set_attn_softcap(self.cfg.attn_softcap);
         rec.set_defer_barriers(true);
         // Gemma 4 decodes through this path with a batch of one: keep split-K attention for long contexts.
         rec.set_attn_split(chunk.len() == 1 && self.cfg.arch == "gemma4");

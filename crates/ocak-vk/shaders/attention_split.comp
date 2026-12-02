@@ -24,6 +24,7 @@ layout(push_constant) uniform PC {
     uint pos;
     uint t_start;
     uint chunk;         // tokens per split
+    float softcap;
 } pc;
 
 shared float sm_m[NG];
@@ -80,6 +81,7 @@ void main() {
             if (d2 < half_hd) part += dot(qreg[j], q8_pair(ko, d2));
         }
         float score = subgroupClusteredAdd(part, 32u) * scale;
+        if (pc.softcap > 0.0) score = pc.softcap * tanh(score / pc.softcap);
         float m_new = max(m, score);
         float alpha = exp(m - m_new);
         float p = exp(score - m_new);
