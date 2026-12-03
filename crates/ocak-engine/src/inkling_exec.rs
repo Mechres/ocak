@@ -254,7 +254,14 @@ fn upload_mat_gtt_or_vram(g: &GgufFile, c: &Arc<VkContext>, name: &str) -> Resul
 /// expert VRAM at `gpu_moe_limit` layers' worth. Returns (resident layers, cache slots per cached layer); no
 /// cache (0 slots) when everything fits, when disabled with `OCAK_EXPERT_CACHE=0`, or when the cache would be
 /// too small to help. `OCAK_EXPERT_CACHE=N` sets the target cache size (default 24).
-fn plan_expert_cache(vulkan: bool, n_phys: usize, resident_now: usize, n_expert: usize, n_used: usize) -> (usize, usize) {
+fn plan_expert_cache(
+    vulkan: bool,
+    n_phys: usize,
+    resident_now: usize,
+    n_expert: usize,
+    n_used: usize,
+    max_total: Option<usize>,
+) -> (usize, usize) {
     let target = std::env::var("OCAK_EXPERT_CACHE")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -264,8 +271,13 @@ fn plan_expert_cache(vulkan: bool, n_phys: usize, resident_now: usize, n_expert:
     }
     let target = target.clamp(n_used, n_expert - 1);
     // Leave about half a layer of headroom: the cache buffers and their state cost a little more than the
-    // resident layers they replace, and the batched prefill chunk size is sized against what is left.
-    let total = (resident_now * n_expert).saturating_sub(n_expert / 2);
+    // resident layers they replace. When more headroom lets the batched prefill use a bigger chunk (`max_total`
+    // is the most expert slots that still leave room for it), take that, unless it costs too much cache.
+    let default_total = (resident_now * n_expert).saturating_sub(n_expert / 2);
+    let total = match max_total {
+        Some(m) if m < default_total && m * 4 >= resident_now * n_expert * 3 => m,
+        _ => default_total,
+    };
     // Largest R with (total - R * n_expert) / (n_phys - R) >= target.
     let r = total.saturating_sub(n_phys * target) / (n_expert - target);
     let r = r.min(resident_now);
@@ -747,7 +759,33 @@ impl InklingExec {
         // Expert cache: some layers' experts stay in host memory with a VRAM cache of `cache_slots` experts, paid
         // for by keeping fewer layers fully resident (same total VRAM): R resident layers + n_phys - R cached
         // ones, R * n_expert + (n_phys - R) * cache_slots = resident layers * n_expert.
-        let (resident_layers, cache_slots) = plan_expert_cache(vk.is_some(), n_phys, gpu_moe_limit, n_expert, n_expert_used);
+        let max_total = vk.as_ref().and_then(|_| {
+            let free = vram_free_after_margin()?;
+            let kv_dim = phys[0].n_head_kv * head_dim;
+            let want = prefill_chunk_bytes(
+                &phys,
+                n_slot,
+                n_phys,
+                core_start,
+                core_end,
+                n_embd,
+                kv_dim,
+                head_dim,
+                n_expert,
+                n_expert_used,
+                n_ff_exp,
+                max_ctx,
+                n_swa,
+                INK_PB_CHOICES[0],
+            );
+            let t0 = g.tensor(&phys[0].exps.gu_name)?.n_bytes + g.tensor(&phys[0].exps.dn_name)?.n_bytes;
+            let slot_bytes = (phys[0].exps.gu_stride + phys[0].exps.dn_stride) as u64;
+            // Chunk buffers + the staging layer + 1 GiB of slack (other buffers allocated after the experts) come
+            // out of the free VRAM first.
+            let room = free.checked_sub(want + t0 + (1024 << 20))?;
+            Some((room / slot_bytes) as usize)
+        });
+        let (resident_layers, cache_slots) = plan_expert_cache(vk.is_some(), n_phys, gpu_moe_limit, n_expert, n_expert_used, max_total);
         let mut vram_moe_placed = 0usize;
         for &i in &moe_order {
             let ex = &mut phys[i].exps;
@@ -2044,8 +2082,38 @@ fn pick_prefill_chunk(
         return INK_PB_CHOICES.iter().copied().find(|&c| c <= v).unwrap_or(smallest);
     }
     let Some(free) = vram_free_after_margin() else { return smallest };
-    let per_tok = batch_floats_per_token(phys, ne, kv_dim, head_dim, n_expert, nu, n_ff);
     let free = free.saturating_sub(expert_stage_bytes(gguf, phys));
+    INK_PB_CHOICES
+        .iter()
+        .copied()
+        .find(|&c| {
+            prefill_chunk_bytes(
+                phys, n_slot, n_phys, core_start, core_end, ne, kv_dim, head_dim, n_expert, nu, n_ff, max_ctx, n_swa, c,
+            ) <= free
+        })
+        .unwrap_or(smallest)
+}
+
+/// VRAM a batched-prefill chunk of `c` tokens needs: its activation buffers plus the FP16 K/V cache (the SWA
+/// rings grow with the chunk, same caps as `InklingExec::new`).
+#[allow(clippy::too_many_arguments)]
+fn prefill_chunk_bytes(
+    phys: &[PhysLayer],
+    n_slot: usize,
+    n_phys: usize,
+    core_start: usize,
+    core_end: usize,
+    ne: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    n_expert: usize,
+    nu: usize,
+    n_ff: usize,
+    max_ctx: usize,
+    n_swa: usize,
+    c: usize,
+) -> u64 {
+    let per_tok = batch_floats_per_token(phys, ne, kv_dim, head_dim, n_expert, nu, n_ff);
     let is_swa = |il: usize| {
         let ip = if il < n_phys {
             il
@@ -2054,18 +2122,11 @@ fn pick_prefill_chunk(
         };
         phys[ip].is_swa
     };
-    // FP16 K + V cache for chunk size c (same caps as InklingExec::new).
-    let kv_bytes = |c: usize| -> u64 {
-        (0..n_slot)
-            .map(|il| if is_swa(il) { max_ctx.min(n_swa + 16 + c) } else { max_ctx })
-            .map(|cap| (cap * kv_dim * 2 * 2) as u64)
-            .sum()
-    };
-    INK_PB_CHOICES
-        .iter()
-        .copied()
-        .find(|&c| c as u64 * per_tok as u64 * 4 + kv_bytes(c) <= free)
-        .unwrap_or(smallest)
+    let kv: u64 = (0..n_slot)
+        .map(|il| if is_swa(il) { max_ctx.min(n_swa + 16 + c) } else { max_ctx })
+        .map(|cap| (cap * kv_dim * 2 * 2) as u64)
+        .sum();
+    c as u64 * per_tok as u64 * 4 + kv
 }
 
 /// Float offsets of the per-projection regions in `InklingBatch::proj` for one physical layer:
@@ -3173,11 +3234,11 @@ mod cache_plan_tests {
     fn expert_cache_plan_keeps_total_vram() {
         // Inkling 2 Mini at 12 layers resident: the cache never grows past the VRAM those layers used.
         std::env::remove_var("OCAK_EXPERT_CACHE");
-        let (r, slots) = super::plan_expert_cache(true, 24, 12, 128, 8);
+        let (r, slots) = super::plan_expert_cache(true, 24, 12, 128, 8, None);
         assert!(r < 12 && (8..128).contains(&slots));
         assert!(r * 128 + (24 - r) * slots <= 12 * 128);
         // Everything resident, or not Vulkan: no cache.
-        assert_eq!(super::plan_expert_cache(true, 24, 24, 128, 8), (24, 0));
-        assert_eq!(super::plan_expert_cache(false, 24, 12, 128, 8), (12, 0));
+        assert_eq!(super::plan_expert_cache(true, 24, 24, 128, 8, None), (24, 0));
+        assert_eq!(super::plan_expert_cache(false, 24, 12, 128, 8, None), (12, 0));
     }
 }
