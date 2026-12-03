@@ -42,6 +42,13 @@ void main() {
     uint nm = 0u;
     for (uint i = 0u; i < pc.n_used; i++) {
         if (pending[i] == 0u) continue;
+        // The same expert may appear twice in one call (several tokens): a miss already served earlier in this
+        // loop is a hit now.
+        uint again = state[tbl + ids[i]];
+        if (again != 0u) {
+            if (tid == 0u) slot_ids[i] = again - 1u;
+            continue;
+        }
         // Least recently used slot not touched by this call (lowest index on ties).
         uint st = (tid < pc.n_slots) ? state[stp + tid] : 0xFFFFFFFFu;
         if (st == clk) st = 0xFFFFFFFFu;

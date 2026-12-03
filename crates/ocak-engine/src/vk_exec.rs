@@ -118,6 +118,8 @@ struct VkMoe {
     d_slice: u64,
     /// Expert tensors live in host-visible system memory (VRAM ran out).
     in_gtt: bool,
+    /// VRAM LRU cache of this layer's experts (gate, up, down) used for decoding when they live in host memory.
+    cache: Option<crate::expert_cache::ExpertCache>,
 }
 
 /// Gemma 4 routed layer: a dense MLP (the layer's `gate`/`up`/`down`) runs next to the experts.
@@ -158,8 +160,52 @@ struct VkPle {
     post_norm: Buffer,
 }
 
+/// `OCAK_EXPERT_TRACE=<file>` (routed-experts models): appends the expert ids of every decoded token, one byte
+/// each, `n_used` per MoE layer in layer order, to the file. For measuring routing skew and cache hit rates.
+struct ExpertTrace {
+    buf: Buffer,
+    file: std::io::BufWriter<std::fs::File>,
+    moe_layers: Vec<usize>,
+    n_used: usize,
+}
+
+impl ExpertTrace {
+    fn from_env(ctx: &Arc<VkContext>, cfg: &ModelConfig) -> Option<Self> {
+        let path = std::env::var("OCAK_EXPERT_TRACE").ok().filter(|p| !p.is_empty())?;
+        let m = cfg.moe.as_ref()?;
+        let file = std::fs::File::create(&path).ok()?;
+        let buf = ctx.create_device_buffer((cfg.n_layer * m.n_used * 4) as u64).ok()?;
+        eprintln!("ocak: tracing routed experts of decoded tokens to {path}");
+        Some(Self {
+            buf,
+            file: std::io::BufWriter::new(file),
+            moe_layers: Vec::new(),
+            n_used: m.n_used,
+        })
+    }
+
+    fn write(&mut self, ids: &[u32], cfg: &ModelConfig) {
+        use std::io::Write;
+        if self.moe_layers.is_empty() {
+            self.moe_layers = (0..cfg.n_layer).collect();
+            eprintln!(
+                "ocak: expert trace: {} layers, {} used of {} experts, 1 byte per id",
+                cfg.n_layer,
+                self.n_used,
+                cfg.moe.as_ref().map_or(0, |m| m.n_expert)
+            );
+        }
+        let bytes: Vec<u8> = ids.iter().map(|&i| i as u8).collect();
+        let _ = self.file.write_all(&bytes).and_then(|_| self.file.flush());
+    }
+}
+
 pub struct VkExec {
     ctx: Arc<VkContext>,
+    expert_trace: Option<ExpertTrace>,
+    /// Expert-cache scratch: slot per routed id, and the (expert, slot) list of misses.
+    cache_slot_ids: Buffer,
+    cache_misses: Buffer,
     cfg: ModelConfig,
     /// Activation buffers hold this many tokens (PREFILL_BATCH or PREFILL_BATCH_TIGHT).
     prefill_max: usize,
@@ -486,6 +532,27 @@ impl VkExec {
         } else {
             ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
         };
+        // Qwen3-MoE / Gemma 4 MoE with host-resident experts: keep fewer layers fully resident and give the others a VRAM expert
+        // cache (same total VRAM), see `expert_cache`.
+        let (resident_layers, cache_slots) = match (&cfg.moe, g4_moe) {
+            (Some(m), _) if moe_gtt_layers > 0 => crate::expert_cache::plan(
+                true,
+                cfg.n_layer,
+                cfg.n_layer.saturating_sub(moe_gtt_layers),
+                m.n_expert,
+                m.n_used,
+                None,
+            ),
+            _ => (cfg.n_layer.saturating_sub(moe_gtt_layers), 0),
+        };
+        if cache_slots > 0 {
+            eprintln!(
+                "ocak: expert cache: {} layers with {cache_slots} of {} experts in VRAM, {resident_layers} layers fully resident",
+                cfg.n_layer - resident_layers,
+                cfg.moe.as_ref().map_or(0, |m| m.n_expert)
+            );
+        }
+        let moe_gtt_layers = cfg.n_layer - resident_layers;
         let moe_stage: Option<[Buffer; 3]> = if moe_gtt_layers > 0 && cfg.moe.is_some() {
             let mx = |name: &str| {
                 (0..cfg.n_layer)
@@ -685,7 +752,7 @@ impl VkExec {
             };
             let (gate, up, down, moe) = if g4_moe {
                 // Gemma 4 MoE: dense MLP weights as usual, experts (fused gate|up, down) possibly in host memory.
-                let gtt = i + moe_gtt_layers >= cfg.n_layer;
+                let gtt = i >= resident_layers;
                 let (exp_gu, gu_slice, gu_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_up_exps.weight"))?, gtt)?;
                 let (exp_down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, gtt)?;
                 let rs = g.tensor_to_f32(req_tensor(&g, &p("ffn_gate_inp.scale"))?);
@@ -720,11 +787,17 @@ impl VkExec {
                         u_slice: 0,
                         d_slice: 0,
                         in_gtt: gu_gtt || d_gtt,
+                        cache: if gtt && cache_slots > 0 && gu_gtt && d_gtt {
+                            let n = cfg.moe.as_ref().map_or(0, |m| m.n_expert);
+                            crate::expert_cache::ExpertCache::new(&ctx, &[gu_slice, d_slice], n, cache_slots)
+                        } else {
+                            None
+                        },
                     }),
                 )
             } else if cfg.moe.is_some() {
                 // The last `moe_gtt_layers` layers keep their experts in host-visible memory.
-                let gtt = i + moe_gtt_layers >= cfg.n_layer;
+                let gtt = i >= resident_layers;
                 let (gate, g_slice, g_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_exps.weight"))?, gtt)?;
                 let (up, u_slice, u_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_up_exps.weight"))?, gtt)?;
                 let (down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, gtt)?;
@@ -740,6 +813,12 @@ impl VkExec {
                         u_slice,
                         d_slice,
                         in_gtt: g_gtt || u_gtt || d_gtt,
+                        cache: if gtt && cache_slots > 0 && g_gtt && u_gtt && d_gtt {
+                            let n = cfg.moe.as_ref().map_or(0, |m| m.n_expert);
+                            crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], n, cache_slots)
+                        } else {
+                            None
+                        },
                     }),
                 )
             } else {
@@ -874,7 +953,17 @@ impl VkExec {
             .filter(|t| t.name.starts_with("blk.") && t.n_dims >= 2)
             .all(|t| WType::from_ggml(t.ty).map(ocak_vk::has_tiled_qmm).unwrap_or(false));
         let prefill_chunk = if all_tiled { pb } else { SLOW_PREFILL_CHUNK };
+        let expert_trace = ExpertTrace::from_env(&ctx, &cfg);
+        let cache_slot_ids = ctx
+            .create_device_buffer((crate::expert_cache::MAX_IDS * 4) as u64)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let cache_misses = ctx
+            .create_device_buffer(((1 + 2 * crate::expert_cache::MAX_IDS) * 4) as u64)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
         Ok(Self {
+            expert_trace,
+            cache_slot_ids,
+            cache_misses,
             prefill_chunk,
             prefill_max: pb,
             hidden_tail: None,
@@ -2034,6 +2123,11 @@ impl VkExec {
             Some(st) => (&st[0], &st[1], &st[2]),
             None => (&*vg.buf, &*vu.buf, &*vd.buf),
         };
+        // Host-resident experts decode through the VRAM cache when this many ids fit one lookup.
+        let cached = moe
+            .cache
+            .as_ref()
+            .filter(|c| !grouped && ((batch * n_used) as usize) <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
         if grouped {
             rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
             rec.barrier();
@@ -2074,13 +2168,29 @@ impl VkExec {
                 batch,
             );
         } else {
+            if let Some(cache) = cached {
+                cache.record(
+                    rec,
+                    &self.top_ids,
+                    &self.cache_slot_ids,
+                    &self.cache_misses,
+                    batch * n_used,
+                    n_exp,
+                    &[&vg.buf, &vu.buf, &vd.buf],
+                    &[moe.g_slice, moe.u_slice, moe.d_slice],
+                );
+            }
+            let (ids, wg, wu) = match cached {
+                Some(c) => (&self.cache_slot_ids, &c.bufs[0], &c.bufs[1]),
+                None => (&self.top_ids, &*vg.buf, &*vu.buf),
+            };
             for t in 0..batch {
                 let slot_base = t * n_used;
                 let y_off = (t * n_used * n_ffe) as u64;
                 rec.qmv_id_batch(
                     vg.ty,
-                    &vg.buf,
-                    &self.top_ids,
+                    wg,
+                    ids,
                     slot_base,
                     n_used,
                     &self.xn,
@@ -2094,8 +2204,8 @@ impl VkExec {
                 );
                 rec.qmv_id_batch(
                     vu.ty,
-                    &vu.buf,
-                    &self.top_ids,
+                    wu,
+                    ids,
                     slot_base,
                     n_used,
                     &self.xn,
@@ -2132,14 +2242,18 @@ impl VkExec {
                 batch,
             );
         } else {
+            let wd_ids: (&Buffer, &Buffer) = match cached {
+                Some(c) => (&c.bufs[2], &self.cache_slot_ids),
+                None => (&*vd.buf, &self.top_ids),
+            };
             for t in 0..batch {
                 let slot_base = t * n_used;
                 let a_off = (t * n_used * n_ffe) as u64;
                 let tmp_off = (t * n_used * ne) as u64;
                 rec.qmv_id_batch(
                     vd.ty,
-                    &vd.buf,
-                    &self.top_ids,
+                    wd_ids.0,
+                    wd_ids.1,
                     slot_base,
                     n_used,
                     &self.act,
@@ -2243,6 +2357,23 @@ impl VkExec {
             Some(st) => (&st[0], &st[1]),
             None => (&*vgu.buf, &*vd.buf),
         };
+        // Host-resident experts decode through the VRAM cache when this many ids fit one lookup.
+        let cached = moe
+            .cache
+            .as_ref()
+            .filter(|c| !grouped && ((batch * n_used) as usize) <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
+        if let Some(cache) = cached {
+            cache.record(
+                rec,
+                &self.top_ids,
+                &self.cache_slot_ids,
+                &self.cache_misses,
+                batch * n_used,
+                n_exp,
+                &[&vgu.buf, &vd.buf],
+                &[g4.gu_slice, g4.d_slice],
+            );
+        }
         if grouped {
             rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
             rec.barrier();
@@ -2268,8 +2399,8 @@ impl VkExec {
             for t in 0..batch {
                 rec.qmv_id_batch(
                     vgu.ty,
-                    &vgu.buf,
-                    &self.top_ids,
+                    cached.map_or(&*vgu.buf, |c| &c.bufs[0]),
+                    cached.map_or(&self.top_ids, |_| &self.cache_slot_ids),
                     t * n_used,
                     n_used,
                     &self.xn,
@@ -2309,8 +2440,8 @@ impl VkExec {
             for t in 0..batch {
                 rec.qmv_id_batch(
                     vd.ty,
-                    &vd.buf,
-                    &self.top_ids,
+                    cached.map_or(&*vd.buf, |c| &c.bufs[1]),
+                    cached.map_or(&self.top_ids, |_| &self.cache_slot_ids),
                     t * n_used,
                     n_used,
                     &self.act,
@@ -2428,6 +2559,10 @@ impl VkExec {
         rec.barrier();
         if let Some(moe) = &l.moe {
             self.record_moe_ffn(rec, l, moe, rows as u32);
+            if let (Some(tr), 1) = (&self.expert_trace, rows) {
+                let nb = (tr.n_used * 4) as u64;
+                rec.copy_buf_region(&self.top_ids, 0, &tr.buf, li as u64 * nb, nb);
+            }
         } else {
             self.record_dense_ffn(rec, l, rows as u32, multi);
         }
@@ -2809,7 +2944,14 @@ impl VkExec {
                     reads.push((&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut self.logits)));
                 }
             }
+            let mut ids = vec![0u32; self.expert_trace.as_ref().map_or(0, |t| c.n_layer * t.n_used)];
+            if let Some(tr) = &self.expert_trace {
+                reads.push((&tr.buf, 0, bytemuck::cast_slice_mut(&mut ids)));
+            }
             rec.finish_and_read(&mut reads).map_err(|e| EngineError::Backend(e.to_string()))?;
+            if let Some(tr) = self.expert_trace.as_mut() {
+                tr.write(&ids, c);
+            }
         }
         if out.logits && gpu_argmax {
             return Ok(Some(idx[0]));

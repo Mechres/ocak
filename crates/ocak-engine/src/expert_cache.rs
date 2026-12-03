@@ -1,0 +1,125 @@
+//! VRAM LRU cache of routed experts for layers whose experts live in host memory (decode only).
+//!
+//! The expert tensors of a host-resident layer stay in host-visible memory; a small cache of `slots` experts per
+//! layer lives in VRAM. For each layer use, `moe_cache_resolve` maps the routed expert ids to cache slots
+//! (evicting least recently used ones) and `moe_cache_fill` copies the missing experts in; the ordinary expert
+//! matmuls then read the cache through the slot ids. Output is identical to reading the host copy.
+
+use ocak_vk::{Buffer, Recorder, VkContext};
+use std::sync::Arc;
+
+/// Most expert ids one `resolve` call can map (tokens x experts used per token).
+pub const MAX_IDS: usize = 32;
+
+/// Chooses how many layers stay fully resident and how many experts each other layer caches, keeping the total
+/// expert VRAM at `gpu_moe_limit` layers' worth. Returns (resident layers, cache slots per cached layer); no
+/// cache (0 slots) when everything fits, when disabled with `OCAK_EXPERT_CACHE=0`, or when the cache would be
+/// too small to help. `OCAK_EXPERT_CACHE=N` sets the target cache size (default 24).
+pub fn plan(
+    vulkan: bool,
+    n_layers: usize,
+    resident_now: usize,
+    n_expert: usize,
+    n_used: usize,
+    max_total: Option<usize>,
+) -> (usize, usize) {
+    let target = std::env::var("OCAK_EXPERT_CACHE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(24);
+    if !vulkan || resident_now >= n_layers || target == 0 {
+        return (resident_now, 0);
+    }
+    let target = target.clamp(n_used, n_expert - 1);
+    // Leave about half a layer of headroom: the cache buffers and their state cost a little more than the
+    // resident layers they replace. When more headroom lets the batched prefill use a bigger chunk (`max_total`
+    // is the most expert slots that still leave room for it), take that, unless it costs too much cache.
+    let default_total = (resident_now * n_expert).saturating_sub(n_expert / 2);
+    let total = match max_total {
+        Some(m) if m < default_total && m * 4 >= resident_now * n_expert * 3 => m,
+        _ => default_total,
+    };
+    // Largest R with (total - R * n_expert) / (n_layers - R) >= target.
+    let r = total.saturating_sub(n_layers * target) / (n_expert - target);
+    let r = r.min(resident_now);
+    let slots = ((total - r * n_expert) / (n_layers - r)).min(n_expert - 1);
+    if slots < n_used {
+        return (resident_now, 0);
+    }
+    (r, slots)
+}
+
+/// Cache state and slot storage of one layer: one buffer per expert tensor, stacked by slot.
+pub struct ExpertCache {
+    pub bufs: Vec<Buffer>,
+    pub state: Buffer,
+    pub slots: u32,
+}
+
+impl ExpertCache {
+    /// `slice_bytes[i]` is the per-expert size of tensor `i` (a multiple of 16). None when VRAM runs out.
+    pub fn new(ctx: &Arc<VkContext>, slice_bytes: &[u64], n_expert: usize, slots: usize) -> Option<Self> {
+        if slice_bytes.iter().any(|b| b % 16 != 0) {
+            return None;
+        }
+        let bufs = slice_bytes
+            .iter()
+            .map(|&b| ctx.create_device_buffer(b * slots as u64).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let words = 1 + n_expert + 2 * slots;
+        let state = ctx.create_device_buffer((words * 4) as u64).ok()?;
+        ctx.upload(&state, 0, &vec![0u8; words * 4]).ok()?;
+        Some(Self {
+            bufs,
+            state,
+            slots: slots as u32,
+        })
+    }
+
+    /// Records the lookup and copies for `count` routed ids (`ids`): afterwards `slot_ids` holds each id's slot and
+    /// `self.bufs[i]` holds the id's slice of tensor `i`. `srcs[i]` is the full stacked tensor in host memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        rec: &mut Recorder<'_>,
+        ids: &Buffer,
+        slot_ids: &Buffer,
+        misses: &Buffer,
+        count: u32,
+        n_expert: u32,
+        srcs: &[&Buffer],
+        slice_bytes: &[u64],
+    ) {
+        debug_assert!(count as usize <= MAX_IDS && srcs.len() == self.bufs.len());
+        rec.moe_cache_resolve(ids, &self.state, slot_ids, misses, count, n_expert, self.slots);
+        rec.barrier();
+        // The fill shader copies two tensors per dispatch.
+        for i in (0..srcs.len()).step_by(2) {
+            let v0 = (slice_bytes[i] / 16) as u32;
+            let (s1, b1, v1) = match srcs.get(i + 1) {
+                Some(&s1) => (s1, &self.bufs[i + 1], (slice_bytes[i + 1] / 16) as u32),
+                None => (srcs[i], &self.bufs[i], 0),
+            };
+            rec.moe_cache_fill(misses, srcs[i], &self.bufs[i], s1, b1, v0, v1, count);
+        }
+        rec.barrier();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn plan_keeps_total_vram() {
+        // Inkling 2 Mini at 12 layers resident: the cache never grows past the VRAM those layers used.
+        std::env::remove_var("OCAK_EXPERT_CACHE");
+        let (r, slots) = super::plan(true, 24, 12, 128, 8, None);
+        assert!(r < 12 && (8..128).contains(&slots));
+        assert!(r * 128 + (24 - r) * slots <= 12 * 128);
+        // Qwen3-30B-A3B at 24 of 48 layers resident.
+        let (r, slots) = super::plan(true, 48, 24, 128, 8, None);
+        assert!(r < 24 && slots >= 16 && r * 128 + (48 - r) * slots <= 24 * 128);
+        // Everything resident, or not Vulkan: no cache.
+        assert_eq!(super::plan(true, 24, 24, 128, 8, None), (24, 0));
+        assert_eq!(super::plan(false, 24, 12, 128, 8, None), (12, 0));
+    }
+}

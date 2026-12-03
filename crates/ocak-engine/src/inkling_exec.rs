@@ -250,44 +250,6 @@ fn upload_mat_gtt_or_vram(g: &GgufFile, c: &Arc<VkContext>, name: &str) -> Resul
     Ok((buf, wt, t.n_cols() as u32, t.n_rows() as u32))
 }
 
-/// Chooses how many layers stay fully resident and how many experts each other layer caches, keeping the total
-/// expert VRAM at `gpu_moe_limit` layers' worth. Returns (resident layers, cache slots per cached layer); no
-/// cache (0 slots) when everything fits, when disabled with `OCAK_EXPERT_CACHE=0`, or when the cache would be
-/// too small to help. `OCAK_EXPERT_CACHE=N` sets the target cache size (default 24).
-fn plan_expert_cache(
-    vulkan: bool,
-    n_phys: usize,
-    resident_now: usize,
-    n_expert: usize,
-    n_used: usize,
-    max_total: Option<usize>,
-) -> (usize, usize) {
-    let target = std::env::var("OCAK_EXPERT_CACHE")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(24);
-    if !vulkan || resident_now >= n_phys || target == 0 {
-        return (resident_now, 0);
-    }
-    let target = target.clamp(n_used, n_expert - 1);
-    // Leave about half a layer of headroom: the cache buffers and their state cost a little more than the
-    // resident layers they replace. When more headroom lets the batched prefill use a bigger chunk (`max_total`
-    // is the most expert slots that still leave room for it), take that, unless it costs too much cache.
-    let default_total = (resident_now * n_expert).saturating_sub(n_expert / 2);
-    let total = match max_total {
-        Some(m) if m < default_total && m * 4 >= resident_now * n_expert * 3 => m,
-        _ => default_total,
-    };
-    // Largest R with (total - R * n_expert) / (n_phys - R) >= target.
-    let r = total.saturating_sub(n_phys * target) / (n_expert - target);
-    let r = r.min(resident_now);
-    let slots = ((total - r * n_expert) / (n_phys - r)).min(n_expert - 1);
-    if slots < n_used {
-        return (resident_now, 0);
-    }
-    (r, slots)
-}
-
 /// `OCAK_EXPERT_TRACE=<file>`: appends the routed expert ids of every decoded token (one byte each, one
 /// group of `n_used` per logical layer slot) to the file, for measuring routing skew.
 struct ExpertTrace {
@@ -785,7 +747,8 @@ impl InklingExec {
             let room = free.checked_sub(want + t0 + (1024 << 20))?;
             Some((room / slot_bytes) as usize)
         });
-        let (resident_layers, cache_slots) = plan_expert_cache(vk.is_some(), n_phys, gpu_moe_limit, n_expert, n_expert_used, max_total);
+        let (resident_layers, cache_slots) =
+            crate::expert_cache::plan(vk.is_some(), n_phys, gpu_moe_limit, n_expert, n_expert_used, max_total);
         let mut vram_moe_placed = 0usize;
         for &i in &moe_order {
             let ex = &mut phys[i].exps;
@@ -3225,20 +3188,5 @@ impl InklingExec {
             }
         }
         Ok(None)
-    }
-}
-
-#[cfg(test)]
-mod cache_plan_tests {
-    #[test]
-    fn expert_cache_plan_keeps_total_vram() {
-        // Inkling 2 Mini at 12 layers resident: the cache never grows past the VRAM those layers used.
-        std::env::remove_var("OCAK_EXPERT_CACHE");
-        let (r, slots) = super::plan_expert_cache(true, 24, 12, 128, 8, None);
-        assert!(r < 12 && (8..128).contains(&slots));
-        assert!(r * 128 + (24 - r) * slots <= 12 * 128);
-        // Everything resident, or not Vulkan: no cache.
-        assert_eq!(super::plan_expert_cache(true, 24, 24, 128, 8, None), (24, 0));
-        assert_eq!(super::plan_expert_cache(false, 24, 12, 128, 8, None), (12, 0));
     }
 }

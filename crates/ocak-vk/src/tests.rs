@@ -1847,8 +1847,15 @@ fn vk_split_decode_attention_matches_cpu() {
 /// assignment must match and every id's slot must hold exactly that expert's data afterwards.
 #[test]
 fn moe_expert_cache_matches_lru_model() {
+    expert_cache_case(40, 8, 12, false);
+    // Several tokens per call (speculative verify): up to 32 ids with repeats.
+    expert_cache_case(40, 16, 20, true);
+    expert_cache_case(40, 32, 34, true);
+    expert_cache_case(128, 24, 32, true);
+}
+
+fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
     let c = ctx();
-    let (n_exp, n_used, n_slots) = (40usize, 8usize, 12usize);
     let (gu_v4, dn_v4) = (96usize, 40usize);
     let gu_words = gu_v4 * 4;
     let dn_words = dn_v4 * 4;
@@ -1879,7 +1886,7 @@ fn moe_expert_cache_matches_lru_model() {
         let mut ids: Vec<usize> = Vec::new();
         while ids.len() < n_used {
             let e = if next() % 3 == 0 { next() % n_exp } else { next() % 14 };
-            if !ids.contains(&e) {
+            if dups || !ids.contains(&e) {
                 ids.push(e);
             }
         }
@@ -1896,6 +1903,10 @@ fn moe_expert_cache_matches_lru_model() {
             }
         }
         for &i in &pending {
+            if let Some(s) = table[ids[i]] {
+                want[i] = s;
+                continue;
+            }
             let v = (0..n_slots).filter(|&s| stamp[s] != clock).min_by_key(|&s| (stamp[s], s)).unwrap();
             if let Some(old) = owner[v] {
                 table[old] = None;
@@ -1943,5 +1954,5 @@ fn moe_expert_cache_matches_lru_model() {
             );
         }
     }
-    assert!(total_miss > 100, "test must exercise eviction ({total_miss} misses)");
+    assert!(total_miss > 50, "test must exercise eviction ({total_miss} misses)");
 }
