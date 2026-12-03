@@ -3570,7 +3570,7 @@ impl HipMoeOps {
         cols: u32,
     ) -> Result<bool, HipError> {
         let func = match ty {
-            HipWType::NVFP4 if (k / 32) % 2 == 0 && std::env::var_os("OCAK_HIP_QMMG_X1").is_none() => &self.qmmg_nvfp4_x2,
+            HipWType::NVFP4 if (k / 32).is_multiple_of(2) && std::env::var_os("OCAK_HIP_QMMG_X1").is_none() => &self.qmmg_nvfp4_x2,
             HipWType::NVFP4 => &self.qmmg_nvfp4,
             HipWType::IQ3XXS => &self.qmmg_iq3_xxs,
             HipWType::IQ3S => &self.qmmg_iq3_s,
