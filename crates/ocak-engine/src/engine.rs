@@ -358,7 +358,7 @@ impl NativeEngine {
             budget_offset = swa;
             growth
         } else {
-            kv_page_bytes(&cfg, kv_q8, matches!(opts.backend, BackendKind::Vulkan))
+            kv_page_bytes(&cfg, kv_q8, true)
         };
         let mut n_pages = opts.kv_pages.max(max_ctx.div_ceil(PAGE_TOKENS) + 16);
         // Shrink the context rather than overcommitting VRAM.

@@ -134,7 +134,8 @@ pub struct HipExec {
     rope_factors: HipBuffer,
     output: Option<HipWeight>,
     kv: HipBuffer,
-    layer_stride_bytes: usize,
+    /// Byte offset of each KV layer's region (layers differ in geometry on Gemma 4).
+    kv_layer_off: Vec<usize>,
     /// Opt-in packed Q8 KV cache for the main model (MTP keeps its own FP16 KV).
     q8_kv: bool,
     pt_buf: HipBuffer,
@@ -709,15 +710,20 @@ impl HipExec {
 
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.kv_dim();
-        // Q8 row: 9 words per 32 KV values (8 int8 words + 1 f32 scale), K and V planes.
-        let q8_row_words = kv_dim.div_ceil(32) * 9;
-        let layer_stride_bytes = if q8_kv {
-            n_pages * 2 * 16 * q8_row_words * 4
-        } else {
-            n_pages * 2 * 16 * kv_dim * 2
-        };
+        // Per-layer regions: Q8 row = 9 words per 32 KV values (8 int8 words + 1 f32 scale), K and V planes.
+        let mut kv_layer_off = Vec::with_capacity(cfg.n_kv_layers + 1);
+        let mut kv_total = 0usize;
+        for (nkv, hd) in cfg.kv_layer_dims() {
+            kv_layer_off.push(kv_total);
+            let dim = nkv * hd;
+            kv_total += if q8_kv {
+                n_pages * 2 * 16 * dim.div_ceil(32) * 9 * 4
+            } else {
+                n_pages * 2 * 16 * dim * 2
+            };
+        }
         let kv = ctx
-            .alloc_buffer((cfg.n_kv_layers * layer_stride_bytes).max(16))
+            .alloc_buffer(kv_total.max(16))
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let pt_buf = ctx
             .alloc_buffer(n_pages.max(16) * 4)
@@ -820,7 +826,7 @@ impl HipExec {
             rope_factors,
             output,
             kv,
-            layer_stride_bytes,
+            kv_layer_off,
             q8_kv,
             pt_buf,
             pt_last: Vec::new(),
@@ -1089,7 +1095,7 @@ impl HipExec {
                     s.wait_event(&self.ev_join_b)?;
                     s.wait_event(&self.ev_join_c)?;
 
-                    let kv_off = *kv_layer_idx * self.layer_stride_bytes;
+                    let kv_off = self.kv_layer_off[*kv_layer_idx];
                     if *use_rope_factors {
                         self.hops.rope_ext_kv_write_meta(
                             s,
@@ -1619,7 +1625,7 @@ impl HipExec {
                         }
                     }
 
-                    let kv_off = *kv_layer_idx * self.layer_stride_bytes;
+                    let kv_off = self.kv_layer_off[*kv_layer_idx];
                     let kv_dim = *n_head_kv * hd;
                     if *writes_kv {
                         ops.kv_write_or_meta(
@@ -3038,7 +3044,7 @@ impl Executor for HipExec {
                     self.ops.rms_norm_heads(s, &self.k, kn, hd, b * *n_head_kv, eps).map_err(map_e)?;
                 }
 
-                let kv_off = *kv_layer_idx * self.layer_stride_bytes;
+                let kv_off = self.kv_layer_off[*kv_layer_idx];
                 if *use_rope_factors {
                     let q_stride_bytes = qd as usize * 4;
                     let kv_stride_bytes = kv_dim * 4;
