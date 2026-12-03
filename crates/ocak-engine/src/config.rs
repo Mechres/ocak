@@ -218,6 +218,27 @@ impl ModelConfig {
         self.n_head_kv * self.head_dim
     }
 
+    /// `(n_head_kv, head_dim)` of every KV-writing attention layer, indexed by `kv_layer_idx`. Gemma 4 mixes
+    /// 8 x 256 sliding-window layers with 1 x 512 global ones; every other model has one geometry throughout.
+    pub fn kv_layer_dims(&self) -> Vec<(usize, usize)> {
+        let mut dims = vec![(self.n_head_kv, self.head_dim); self.n_kv_layers];
+        for k in &self.layer_kinds {
+            if let LayerKind::FullAttn {
+                writes_kv: true,
+                kv_layer_idx,
+                n_head_kv,
+                head_dim,
+                ..
+            } = k
+            {
+                if let Some(d) = dims.get_mut(*kv_layer_idx) {
+                    *d = (*n_head_kv, *head_dim);
+                }
+            }
+        }
+        dims
+    }
+
     /// RoPE factor table for executors: per-frequency divisors (`rope_freqs.weight`, or a constant linear
     /// factor) followed by one extra element, the cos/sin magnitude scale. `None` when the model has neither.
     pub fn rope_factor_table(&self, g: &GgufFile) -> Option<Vec<f32>> {

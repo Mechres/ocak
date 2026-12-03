@@ -358,7 +358,7 @@ impl NativeEngine {
             budget_offset = swa;
             growth
         } else {
-            kv_page_bytes(&cfg, kv_q8)
+            kv_page_bytes(&cfg, kv_q8, matches!(opts.backend, BackendKind::Vulkan))
         };
         let mut n_pages = opts.kv_pages.max(max_ctx.div_ceil(PAGE_TOKENS) + 16);
         // Shrink the context rather than overcommitting VRAM.
@@ -3043,15 +3043,25 @@ fn vram_total_free() -> Option<u64> {
 
 /// Bytes per 16-token KV page across all KV layers.
 /// `q8` is the packed layout used by Vulkan VkExec (9 u32 words per 32 values).
-fn kv_page_bytes(cfg: &ModelConfig, q8: bool) -> u64 {
-    let rows = 2u64 * PAGE_TOKENS as u64 * cfg.n_kv_layers as u64;
-    if q8 {
-        // Same layout as ocak_vk::q8_kv_row_words: 32-value blocks padded per head.
-        let row_words = ((cfg.kv_dim() / cfg.head_dim) * cfg.head_dim.div_ceil(32) * 9) as u64;
-        rows * row_words * 4
+/// Bytes of one 16-token KV page across all layers. With `per_layer` (the Vulkan executor) each layer is
+/// sized by its own geometry; otherwise every layer is sized for the model-wide one (HIP's layout).
+fn kv_page_bytes(cfg: &ModelConfig, q8: bool, per_layer: bool) -> u64 {
+    let page = PAGE_TOKENS as u64;
+    let dims: Vec<(usize, usize)> = if per_layer {
+        cfg.kv_layer_dims()
     } else {
-        rows * cfg.kv_dim() as u64 * 2
-    }
+        vec![(cfg.n_head_kv, cfg.head_dim); cfg.n_kv_layers]
+    };
+    dims.iter()
+        .map(|&(nkv, hd)| {
+            if q8 {
+                // Same layout as ocak_vk::q8_kv_row_words: 32-value blocks padded per head.
+                2 * page * (nkv * hd.div_ceil(32) * 9) as u64 * 4
+            } else {
+                2 * page * (nkv * hd) as u64 * 2
+            }
+        })
+        .sum()
 }
 
 /// Expert tensors placed in GTT/host memory do not consume VRAM, so subtract them from the
@@ -3174,6 +3184,31 @@ fn vram_kv_budget(weight_bytes: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::fit_prompt_tokens;
+
+    /// Per-layer KV sizing leaves uniform models exactly as they were and shrinks Gemma 4 (skipped without the models).
+    #[test]
+    fn per_layer_kv_page_bytes() {
+        use super::kv_page_bytes;
+        let home = std::env::var("HOME").unwrap_or_default();
+        for (file, shrinks) in [("Qwen3-4B-Q4_K_M.gguf", false), ("gemma-4-12b-it-Q4_K_M.gguf", true)] {
+            let path = std::path::PathBuf::from(&home).join("models").join(file);
+            if !path.exists() {
+                eprintln!("skipping: {} not found", path.display());
+                continue;
+            }
+            let g = ocak_gguf::GgufFile::open(&path).unwrap();
+            let cfg = crate::config::ModelConfig::from_gguf(&g).unwrap();
+            for q8 in [true, false] {
+                let (uniform, exact) = (kv_page_bytes(&cfg, q8, false), kv_page_bytes(&cfg, q8, true));
+                if shrinks {
+                    // 40 sliding-window layers of 8 x 256 and 8 global ones of 1 x 512, against 48 x (8 x 512).
+                    assert!(exact * 2 < uniform, "{file} q8={q8}: {exact} vs {uniform}");
+                } else {
+                    assert_eq!(exact, uniform, "{file} q8={q8}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn vulkan_kv_cap_keeps_buffers_under_4_gib() {

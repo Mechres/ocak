@@ -205,7 +205,8 @@ pub struct VkExec {
     moe_stage: Option<[Buffer; 3]>,
     output: Option<WeightBuf>,
     kv: Buffer,
-    layer_stride: u64,
+    /// Start (in u32 words) of each KV layer's region of the KV buffer; layers can differ in row size (Gemma 4).
+    kv_layer_off: Vec<u64>,
     pt_buf: Buffer,
     /// Contents last uploaded to pt_buf: the page table changes once per 16-token page, so the
     /// per-step synchronous upload (a submit + fence wait) is skipped when it is unchanged.
@@ -809,15 +810,21 @@ impl VkExec {
 
         // Q8 packed KV cache: 9 u32 per 32 values (8 x 4 int8 + 1 f32 scale), ~1.78x the context
         // of the previous packed-FP16 layout for the same VRAM budget.
-        let row_words = ocak_vk::q8_kv_row_words(cfg.kv_dim() / cfg.head_dim, cfg.head_dim);
-        let layer_stride = (n_pages * 2 * 16 * row_words) as u64;
+        // Each layer's region is sized by its own geometry (Gemma 4: 8 x 256 sliding-window layers next to
+        // 1 x 512 global ones), not by the largest layer's.
+        let mut kv_layer_off: Vec<u64> = Vec::with_capacity(cfg.n_kv_layers + 1);
+        let mut kv_words = 0u64;
+        for (nkv, hd) in cfg.kv_layer_dims() {
+            kv_layer_off.push(kv_words);
+            kv_words += (n_pages * 2 * 16 * ocak_vk::q8_kv_row_words(nkv, hd)) as u64;
+        }
         // OCAK_KV_GTT=1 keeps the whole paged KV cache in host-visible GTT memory. Attention reads
         // it over PCIe, but context is then limited by system RAM instead of VRAM.
-        let kv_bytes = layer_stride * cfg.n_kv_layers as u64 * 4;
+        let kv_bytes = kv_words * 4;
         let kv = if std::env::var("OCAK_KV_GTT").is_ok() {
             ctx.create_gtt_buffer(kv_bytes).map_err(|e| EngineError::Backend(e.to_string()))?
         } else {
-            mk(layer_stride as usize * cfg.n_kv_layers)?
+            mk(kv_words as usize)?
         };
         let qd = cfg.n_head * cfg.head_dim;
         let max_hdmd_k = cfg.n_embd.max(cfg.n_ff).max(qd).max(max_v_dim);
@@ -872,7 +879,7 @@ impl VkExec {
             prefill_max: pb,
             hidden_tail: None,
             kv,
-            layer_stride,
+            kv_layer_off,
             pt_buf: mk((n_pages * 4).max(64))?,
             pt_last: Vec::new(),
             max_pages: (n_pages * 4).max(64),
@@ -1714,7 +1721,7 @@ impl Executor for VkExec {
                     );
                 }
                 rec.barrier();
-                let kv_off = *kv_layer_idx as u64 * self.layer_stride;
+                let kv_off = self.kv_layer_off[*kv_layer_idx];
                 for (b, s) in slots.iter().enumerate() {
                     rec.kv_write(
                         &self.k,
@@ -1883,7 +1890,7 @@ impl Executor for VkExec {
     fn export_kv_page(&self, layer: usize, page: u32, kv_dim: usize, out: &mut [f32]) -> Result<(), EngineError> {
         let row_words = ocak_vk::q8_kv_row_words(kv_dim / self.cfg.head_dim, self.cfg.head_dim);
         let words_per_page = 2 * 16 * row_words;
-        let off_words = layer as u64 * self.layer_stride + page as u64 * words_per_page as u64;
+        let off_words = self.kv_layer_off[layer] + page as u64 * words_per_page as u64;
         let mut words = vec![0u32; words_per_page];
         self.ctx
             .download(&self.kv, off_words * 4, bytemuck::cast_slice_mut(&mut words))
@@ -1904,7 +1911,7 @@ impl Executor for VkExec {
     fn import_kv_page(&mut self, layer: usize, page: u32, kv_dim: usize, data: &[f32]) -> Result<(), EngineError> {
         let row_words = ocak_vk::q8_kv_row_words(kv_dim / self.cfg.head_dim, self.cfg.head_dim);
         let words_per_page = 2 * 16 * row_words;
-        let off_words = layer as u64 * self.layer_stride + page as u64 * words_per_page as u64;
+        let off_words = self.kv_layer_off[layer] + page as u64 * words_per_page as u64;
         let mut words = vec![0u32; words_per_page];
         let hd = self.cfg.head_dim;
         let nkv = self.cfg.n_head_kv;
@@ -2673,7 +2680,7 @@ impl VkExec {
                         );
                     }
                     rec.barrier();
-                    let kv_off = *kv_layer_idx as u64 * self.layer_stride;
+                    let kv_off = self.kv_layer_off[*kv_layer_idx];
                     rec.kv_write(
                         &self.k,
                         0,
@@ -3144,7 +3151,7 @@ impl VkExec {
                         );
                     }
                     rec.barrier();
-                    let kv_off = *kv_layer_idx as u64 * self.layer_stride;
+                    let kv_off = self.kv_layer_off[*kv_layer_idx];
                     if *writes_kv {
                         rec.kv_write_batch(
                             &self.k,
