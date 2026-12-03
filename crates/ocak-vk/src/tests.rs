@@ -1956,3 +1956,26 @@ fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
     }
     assert!(total_miss > 50, "test must exercise eviction ({total_miss} misses)");
 }
+
+/// Cost of a GPU -> CPU round trip per layer (what running cache misses on the CPU would need): tiny submits
+/// with a small read-back, one after another.
+#[test]
+#[ignore]
+fn submit_roundtrip_latency() {
+    let c = ctx();
+    let a = c.create_device_buffer(4096).unwrap();
+    let mut out = [0u32; 8];
+    for round in 0..3 {
+        let t = std::time::Instant::now();
+        let n = 200;
+        for _ in 0..n {
+            let mut rec = c.begin();
+            rec.scale(&a, 0, 64, 1.0);
+            rec.finish_and_read(&mut [(&a, 0, bytemuck::cast_slice_mut(&mut out))]).unwrap();
+        }
+        eprintln!(
+            "round {round}: {:.1} us per submit+read-back",
+            t.elapsed().as_secs_f64() * 1e6 / n as f64
+        );
+    }
+}
