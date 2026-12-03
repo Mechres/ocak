@@ -14,7 +14,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/v1/models` | Models found in the models directory |
+| `GET` | `/v1/models` | Models found in the models directory; `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others |
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
 | `POST` | `/v1/embeddings` | L2-normalised mean-pooled embeddings |

@@ -27,6 +27,11 @@ fn default_models_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("./models"))
 }
 
+#[path = "../chat.rs"]
+mod chat;
+#[path = "../hf.rs"]
+mod hf;
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Print live GPU/CPU/Vulkan/HIP hardware telemetry
@@ -114,6 +119,35 @@ enum Cmd {
         decode_tokens: usize,
         #[arg(long, default_value = "vk")]
         backend: String,
+    },
+    /// Download a GGUF from Hugging Face: `owner/repo`, `owner/repo:Q4_K_M`, `owner/repo/file.gguf` or a URL
+    Pull {
+        spec: String,
+        #[arg(long, env = "OCAK_MODELS_DIR")]
+        models_dir: Option<PathBuf>,
+        /// Hugging Face token for gated or private repos.
+        #[arg(long, env = "HF_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+    },
+    /// Chat in the terminal with a model served by ocakd (starts a private ocakd when none is running)
+    Chat {
+        /// Model id (or part of it); asked for when several are available.
+        model: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        addr: String,
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(long, env = "OCAK_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+        #[arg(long, env = "OCAK_MODELS_DIR")]
+        models_dir: Option<PathBuf>,
+        /// Context window when this command starts its own ocakd.
+        #[arg(long, default_value_t = 16384)]
+        max_ctx: usize,
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        #[arg(long)]
+        temp: Option<f32>,
     },
     /// Zero-dependency ANSI live dashboard polling ocakd
     Top {
@@ -660,6 +694,32 @@ async fn async_main() -> Result<()> {
                     eprintln!("{report}");
                 }
             }
+        }
+        Cmd::Pull { spec, models_dir, token } => {
+            let dir = models_dir.unwrap_or_else(default_models_dir);
+            hf::pull(&spec, &dir, token)?;
+        }
+        Cmd::Chat {
+            model,
+            addr,
+            system,
+            api_key,
+            models_dir,
+            max_ctx,
+            max_tokens,
+            temp,
+        } => {
+            let models_dir = Some(models_dir.unwrap_or_else(default_models_dir));
+            chat::run(chat::ChatOpts {
+                addr,
+                model,
+                system,
+                api_key,
+                models_dir,
+                max_ctx,
+                max_tokens,
+                temperature: temp,
+            })?;
         }
         Cmd::Top { addr, api_key } => {
             let clean = addr.trim_start_matches("http://").to_string();

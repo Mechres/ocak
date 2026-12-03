@@ -83,11 +83,14 @@ pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> String {
 
 pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> {
     let snap = st.status_snapshot().await;
+    // Only the resident model has a served context: it is clamped to the VRAM free when it loaded.
+    let active = snap.active.as_ref().map(|a| (a.id.clone(), a.max_ctx));
     let data: Vec<Value> = snap
         .models
         .into_iter()
         .filter(|m| !m.is_mmproj)
         .map(|m| {
+            let served = active.as_ref().filter(|(id, _)| *id == m.id).map(|(_, c)| *c);
             json!({
                 "id": m.id,
                 "object": "model",
@@ -99,6 +102,7 @@ pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> 
                     "sha256": m.sha256,
                     "engine": m.engine,
                     "residency": m.residency,
+                    "max_ctx": served,
                 }
             })
         })

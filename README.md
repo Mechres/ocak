@@ -76,6 +76,12 @@ git clone https://github.com/Mechres/ocak.git
 cd ocak
 cargo build --release
 
+# Get a model from Hugging Face into ~/models (owner/repo[:QUANT], default Q4_K_M)
+./target/release/ocak pull unsloth/Qwen3-4B-GGUF
+
+# Chat in the terminal (starts a private ocakd if none is running)
+./target/release/ocak chat Qwen3-4B
+
 # What does Ocak see?
 ./target/release/ocak hw
 ./target/release/ocak inspect --models-dir ~/models

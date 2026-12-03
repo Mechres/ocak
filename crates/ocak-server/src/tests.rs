@@ -140,6 +140,8 @@ async fn end_to_end_openai_anthropic_embeddings_radix_kv_and_warm_sleep() {
     assert_eq!(st, StatusCode::OK);
     let models: Value = serde_json::from_str(&body).unwrap();
     assert!(models["data"].as_array().unwrap().len() >= 2);
+    // `ocak.max_ctx` is the served context of the resident model (null for the others).
+    assert!(models["data"][0]["ocak"].get("max_ctx").is_some());
     let (st_ui, ui_html) = call(&app, "GET", "/ui", None).await;
     assert_eq!(st_ui, StatusCode::OK);
     assert!(ui_html.contains("Message Ocak") && ui_html.contains("/v1/chat/completions"));
