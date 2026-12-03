@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// it is used only for models small enough to leave plenty of VRAM (see `prefill_batch_for`).
 const PREFILL_BATCH_SMALL_MODEL: usize = 512;
 const PREFILL_BATCH_DEFAULT: usize = 256;
-const SMALL_MODEL_BYTES: u64 = 5 << 30;
+const SMALL_MODEL_BYTES: u64 = 6 << 30;
 const MAX_VERIFY: usize = 4;
 /// Split-K parts for decode attention. 32 beats 8 by 25-45% at 4k context and is neutral at 128 (empty splits exit early).
 const DECODE_ATTN_SPLITS: u32 = 32;
