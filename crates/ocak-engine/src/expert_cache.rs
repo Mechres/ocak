@@ -11,12 +11,23 @@ use std::sync::Arc;
 /// Most expert ids one `resolve` call can map (tokens x experts used per token).
 pub const MAX_IDS: usize = 32;
 
+/// Default cache sizes (experts of 128 per host-resident layer), the best total time for a 2k-token prompt with a
+/// 400-token reply and for an 8k prompt with a 300-token reply in a sweep on a 12 GB RX 6700 XT (see
+/// docs/CONFIGURATION.md): Inkling loses prefill speed past 24 (the prefill chunk shrinks), while Qwen3-MoE and
+/// Gemma 4 MoE keep gaining decode speed up to about 32 for little prefill cost.
+pub const TARGET_INKLING: usize = 24;
+pub const TARGET_QWEN3_GEMMA4: usize = 32;
+
 /// Chooses how many layers stay fully resident and how many experts each other layer caches, keeping the total
 /// expert VRAM at `gpu_moe_limit` layers' worth. Returns (resident layers, cache slots per cached layer); no
 /// cache (0 slots) when everything fits, when disabled with `OCAK_EXPERT_CACHE=0`, or when the cache would be
-/// too small to help. `OCAK_EXPERT_CACHE=N` sets the target cache size (default 24).
+/// too small to help. `OCAK_EXPERT_CACHE=N` overrides the target cache size `default_target` (a per-model value,
+/// see the `TARGET_*` constants); explicit values are capped at 3/8 of the experts, since a cache that big
+/// leaves no layer resident and no VRAM headroom (a 64-of-128 target made the driver lose the device).
+#[allow(clippy::too_many_arguments)]
 pub fn plan(
     vulkan: bool,
+    default_target: usize,
     n_layers: usize,
     resident_now: usize,
     n_expert: usize,
@@ -26,11 +37,11 @@ pub fn plan(
     let target = std::env::var("OCAK_EXPERT_CACHE")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(24);
+        .unwrap_or(default_target);
     if !vulkan || resident_now >= n_layers || target == 0 {
         return (resident_now, 0);
     }
-    let target = target.clamp(n_used, n_expert - 1);
+    let target = target.clamp(n_used, n_expert * 3 / 8);
     // Leave about half a layer of headroom: the cache buffers and their state cost a little more than the
     // resident layers they replace. When more headroom lets the batched prefill use a bigger chunk (`max_total`
     // is the most expert slots that still leave room for it), take that, unless it costs too much cache.
@@ -112,14 +123,19 @@ mod tests {
     fn plan_keeps_total_vram() {
         // Inkling 2 Mini at 12 layers resident: the cache never grows past the VRAM those layers used.
         std::env::remove_var("OCAK_EXPERT_CACHE");
-        let (r, slots) = super::plan(true, 24, 12, 128, 8, None);
+        let (r, slots) = super::plan(true, super::TARGET_INKLING, 24, 12, 128, 8, None);
         assert!(r < 12 && (8..128).contains(&slots));
         assert!(r * 128 + (24 - r) * slots <= 12 * 128);
         // Qwen3-30B-A3B at 24 of 48 layers resident.
-        let (r, slots) = super::plan(true, 48, 24, 128, 8, None);
+        // An oversized explicit target is capped.
+        std::env::set_var("OCAK_EXPERT_CACHE", "64");
+        let (r, slots) = super::plan(true, 24, 48, 24, 128, 8, None);
+        assert!(r > 0 && slots <= 48 + 8, "{r} {slots}");
+        std::env::remove_var("OCAK_EXPERT_CACHE");
+        let (r, slots) = super::plan(true, super::TARGET_QWEN3_GEMMA4, 48, 24, 128, 8, None);
         assert!(r < 24 && slots >= 16 && r * 128 + (48 - r) * slots <= 24 * 128);
         // Everything resident, or not Vulkan: no cache.
-        assert_eq!(super::plan(true, 24, 24, 128, 8, None), (24, 0));
-        assert_eq!(super::plan(false, 24, 12, 128, 8, None), (12, 0));
+        assert_eq!(super::plan(true, 24, 24, 24, 128, 8, None), (24, 0));
+        assert_eq!(super::plan(false, 24, 24, 12, 128, 8, None), (12, 0));
     }
 }

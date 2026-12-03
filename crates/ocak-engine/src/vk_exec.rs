@@ -537,6 +537,7 @@ impl VkExec {
         let (resident_layers, cache_slots) = match (&cfg.moe, g4_moe) {
             (Some(m), _) if moe_gtt_layers > 0 => crate::expert_cache::plan(
                 true,
+                crate::expert_cache::TARGET_QWEN3_GEMMA4,
                 cfg.n_layer,
                 cfg.n_layer.saturating_sub(moe_gtt_layers),
                 m.n_expert,

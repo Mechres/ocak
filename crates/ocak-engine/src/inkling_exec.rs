@@ -747,8 +747,15 @@ impl InklingExec {
             let room = free.checked_sub(want + t0 + (1024 << 20))?;
             Some((room / slot_bytes) as usize)
         });
-        let (resident_layers, cache_slots) =
-            crate::expert_cache::plan(vk.is_some(), n_phys, gpu_moe_limit, n_expert, n_expert_used, max_total);
+        let (resident_layers, cache_slots) = crate::expert_cache::plan(
+            vk.is_some(),
+            crate::expert_cache::TARGET_INKLING,
+            n_phys,
+            gpu_moe_limit,
+            n_expert,
+            n_expert_used,
+            max_total,
+        );
         let mut vram_moe_placed = 0usize;
         for &i in &moe_order {
             let ex = &mut phys[i].exps;
