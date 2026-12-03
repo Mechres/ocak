@@ -18,6 +18,9 @@ pub enum ToolDialect {
     /// `<|tool_call>call:NAME{key:<|"|>text<|"|>,..}<tool_call|>`, tools declared and results returned in the
     /// model's own Jinja template (Gemma 4).
     Gemma4,
+    /// `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>` (the Qwen3.5
+    /// family: RVN, Ternary Bonsai, ...).
+    QwenXml,
 }
 
 impl ToolDialect {
@@ -33,6 +36,8 @@ impl ToolDialect {
     pub fn for_model(fam: TemplateFamily, arch: &str) -> Self {
         if arch == "gemma4" {
             Self::Gemma4
+        } else if arch == "qwen35" {
+            Self::QwenXml
         } else {
             Self::for_family(fam)
         }
@@ -48,7 +53,7 @@ impl ToolDialect {
 
     /// Dialects whose history is kept as structured messages for the model's own renderer.
     fn structured(self) -> bool {
-        !matches!(self, Self::Hermes)
+        !matches!(self, Self::Hermes | Self::QwenXml)
     }
 }
 
@@ -197,6 +202,9 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
          You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
     );
+    if dialect == ToolDialect::QwenXml {
+        s = String::from("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+    }
     for t in tools {
         let entry = json!({
             "type": "function",
@@ -214,6 +222,16 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
         s.push('\n');
     }
     match dialect {
+        ToolDialect::QwenXml => s.push_str(
+            "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
+             <tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n\
+             <parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n\
+             </parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified \
+             format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required \
+             parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE \
+             the function call, but NOT after\n- If there is no function call available, answer the question like normal with \
+             your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
+        ),
         ToolDialect::Hermes | ToolDialect::Inkling | ToolDialect::Gemma4 => s.push_str(
             "</tools>\n\nFor each function call, return a json object with function name and arguments within \
              <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
@@ -273,6 +291,26 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
         }
     }
     msgs.insert(0, ChatMessage::new("system", block));
+}
+
+/// A tool call as the model's own template writes it in an assistant message (text dialects).
+fn render_call_text(dialect: ToolDialect, name: &str, args: &Value) -> String {
+    if dialect == ToolDialect::QwenXml {
+        let mut out = format!("<tool_call>\n<function={name}>\n");
+        if let Some(obj) = args.as_object() {
+            for (k, v) in obj {
+                let val = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                out.push_str(&format!("<parameter={k}>\n{val}\n</parameter>\n"));
+            }
+        }
+        out.push_str("</function>\n</tool_call>");
+        out
+    } else {
+        format!("<tool_call>\n{}\n</tool_call>", json!({ "name": name, "arguments": args }))
+    }
 }
 
 fn value_content_to_string(v: Option<&Value>) -> String {
@@ -365,10 +403,7 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef], dialect: ToolDialec
                         if !content.is_empty() {
                             content.push('\n');
                         }
-                        content.push_str(&crate::vision::clean_text(&format!(
-                            "<tool_call>\n{}\n</tool_call>",
-                            json!({ "name": name, "arguments": args })
-                        )));
+                        content.push_str(&crate::vision::clean_text(&render_call_text(dialect, name, &args)));
                     }
                 }
             }
@@ -425,10 +460,7 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
                                         arguments: input,
                                     });
                                 } else {
-                                    parts.push(crate::vision::clean_text(&format!(
-                                        "<tool_call>\n{}\n</tool_call>",
-                                        json!({ "name": name, "arguments": input })
-                                    )));
+                                    parts.push(crate::vision::clean_text(&render_call_text(dialect, name, &input)));
                                 }
                             }
                         }
@@ -919,6 +951,99 @@ fn parse_gemma_call(body: &str, id_prefix: &str) -> Option<ParsedToolCall> {
     })
 }
 
+/// Body of a Qwen3.5-family call: `<function=NAME>` with `<parameter=KEY>\nVALUE\n</parameter>` blocks. Tolerates a
+/// model that names the tag after the parameter (`<command>..</command>`) and one that answers in JSON.
+fn parse_qwen_xml_call(body: &str, tools: &[ToolDef], id_prefix: &str) -> Option<ParsedToolCall> {
+    let body = body.trim();
+    if body.starts_with('{') {
+        return parse_call_json(body, id_prefix);
+    }
+    let after = &body[body.find("<function=")? + "<function=".len()..];
+    let gt = after.find('>')?;
+    let name = after[..gt].trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+        return None;
+    }
+    let rest = &after[gt + 1..];
+    let params = &rest[..rest.rfind("</function>").unwrap_or(rest.len())];
+    let mut args = serde_json::Map::new();
+    let mut cur = params;
+    while let Some(lt) = cur.find('<') {
+        let tag_rest = &cur[lt + 1..];
+        let Some(gt) = tag_rest.find('>') else { break };
+        let tag = &tag_rest[..gt];
+        let (key, close, exact) = if let Some(k) = tag.strip_prefix("parameter=") {
+            (k.trim().to_string(), "</parameter>".to_string(), true)
+        } else if !tag.is_empty() && !tag.starts_with('/') && tag.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            (tag.to_string(), format!("</{tag}>"), false)
+        } else {
+            cur = &tag_rest[gt + 1..];
+            continue;
+        };
+        let value_start = &tag_rest[gt + 1..];
+        let end = value_start.find(close.as_str())?;
+        let raw = &value_start[..end];
+        let raw = if exact {
+            let v = raw.trim_matches('\n');
+            // `<parameter=k> value </parameter>` on one line: the padding is not part of the value, but a
+            // multi-line value (code!) keeps its leading spaces.
+            if !v.contains('\n') && v.starts_with(' ') && v.ends_with(' ') {
+                v.trim()
+            } else {
+                v
+            }
+        } else {
+            raw.trim()
+        };
+        let types = param_types(tools, name, &key);
+        args.insert(key, coerce_param(raw, types.as_deref()));
+        cur = &value_start[end + close.len()..];
+    }
+    let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
+    Some(ParsedToolCall {
+        id,
+        name: name.to_string(),
+        arguments: Value::Object(args),
+    })
+}
+
+/// Qwen3.5-family calls in a whole reply: every `<function=...>...</function>` block is a call, however the
+/// `<tool_call>` wrappers around them were (or were not) written; a reply with no function block falls back
+/// to wrapped bodies (a model that answers in JSON).
+fn parse_qwen_xml_text(text: &str, tools: &[ToolDef], id_prefix: &str) -> (String, Vec<ParsedToolCall>) {
+    if !text.contains("<function=") {
+        return parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_qwen_xml_call(b, tools, id_prefix));
+    }
+    let mut calls = Vec::new();
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("<function=") {
+        let mut before = &rest[..pos];
+        // A `<tool_call>` opener right in front of the block belongs to the call.
+        if let Some(b) = before.trim_end().strip_suffix("<tool_call>") {
+            before = b;
+        }
+        clean.push_str(before);
+        let after = &rest[pos..];
+        let (block, remain) = match after.find("</function>") {
+            Some(e) => after.split_at(e + "</function>".len()),
+            None => (after, ""),
+        };
+        match parse_qwen_xml_call(block, tools, id_prefix) {
+            Some(c) => calls.push(c),
+            None => clean.push_str(block),
+        }
+        // ... and so do closers right after it.
+        let mut r = remain;
+        while let Some(x) = r.trim_start().strip_prefix("</tool_call>") {
+            r = x;
+        }
+        rest = r;
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}
+
 /// Extracts `<tool_call>...</tool_call>` blocks, parsing each body with `parse_body`.
 fn parse_tagged(text: &str, open: &str, close: &str, parse_body: &dyn Fn(&str) -> Option<ParsedToolCall>) -> (String, Vec<ParsedToolCall>) {
     let mut calls = Vec::new();
@@ -970,6 +1095,7 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
         ToolDialect::Hermes => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_call_json(b, id_prefix)),
         ToolDialect::Xing => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_xing_call(b, tools, id_prefix)),
         ToolDialect::Inkling => parse_inkling_calls(text, id_prefix),
+        ToolDialect::QwenXml => parse_qwen_xml_text(text, tools, id_prefix),
         ToolDialect::Gemma4 => parse_tagged(text, "<|tool_call>", "<tool_call|>", &|b| parse_gemma_call(b, id_prefix)),
     }
 }
@@ -1289,5 +1415,88 @@ mod tests {
         }
         out.push_str(&g.flush());
         assert_eq!(out, "Let me look. ");
+    }
+
+    #[test]
+    fn qwen_xml_calls_parse_canonical_and_deviating_forms() {
+        let tools = bash_tool();
+        // The template's layout (multi-line values keep their inner newlines).
+        let canon = "I'll check.\n\n<tool_call>\n<function=bash>\n<parameter=command>\nls -la\nwc -l *.py\n</parameter>\n<parameter=timeout>\n10\n</parameter>\n</function>\n</tool_call>";
+        let (clean, calls) = parse_tool_calls(canon, "call_", ToolDialect::QwenXml, &tools);
+        assert_eq!(clean, "I'll check.");
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments, json!({"command": "ls -la\nwc -l *.py", "timeout": 10}));
+        // What RVN actually produced: the tag named after the parameter.
+        let rvn = "<tool_call> <function=bash> <command> pwd && ls -la</command> </function> </tool_call>";
+        let (clean, calls) = parse_tool_calls(rvn, "call_", ToolDialect::QwenXml, &tools);
+        assert!(clean.is_empty(), "{clean:?}");
+        assert_eq!(calls[0].arguments, json!({"command": "pwd && ls -la"}));
+        // A string parameter that looks like a number stays a string; a model answering in JSON works too.
+        let num = "<tool_call>\n<function=bash>\n<parameter=command>\n123\n</parameter>\n</function>\n</tool_call>";
+        assert_eq!(
+            parse_tool_calls(num, "call_", ToolDialect::QwenXml, &tools).1[0].arguments,
+            json!({"command": "123"})
+        );
+        let js = "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>";
+        assert_eq!(
+            parse_tool_calls(js, "call_", ToolDialect::QwenXml, &tools).1[0].arguments,
+            json!({"command": "ls"})
+        );
+        // Not a function block at all: stays text.
+        let junk = "<tool_call>just words</tool_call>";
+        assert!(parse_tool_calls(junk, "call_", ToolDialect::QwenXml, &tools).1.is_empty());
+    }
+
+    #[test]
+    fn qwen_xml_history_and_tools_block_use_the_models_layout() {
+        let oa = extract_openai_tools(&[
+            json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}),
+        ]);
+        let msgs = openai_to_chat(
+            &[
+                json!({ "role": "user", "content": "list files" }),
+                json!({"role": "assistant", "content": "On it.", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"ls\"}" } }]}),
+                json!({ "role": "tool", "tool_call_id": "c1", "content": "a.py" }),
+            ],
+            &oa,
+            ToolDialect::QwenXml,
+        );
+        assert_eq!(msgs[0].role, "system");
+        assert!(
+            msgs[0]
+                .content
+                .starts_with("# Tools\n\nYou have access to the following functions:\n\n<tools>\n"),
+            "{}",
+            msgs[0].content
+        );
+        assert!(msgs[0].content.contains("<function=example_function_name>"));
+        assert!(msgs[2].tool_calls.is_empty(), "text dialect keeps the call in the content");
+        assert!(
+            msgs[2].content.contains("On it.<tool_call>")
+                || msgs[2]
+                    .content
+                    .contains("<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"),
+            "{}",
+            msgs[2].content
+        );
+        assert!(msgs[3].content.contains("<tool_response>\na.py\n</tool_response>"));
+    }
+
+    #[test]
+    fn qwen_xml_reply_with_several_or_sloppily_wrapped_blocks() {
+        // Two function blocks under one opener, a second opener before the first was closed (Bonsai).
+        let raw = "Reading both.\n<tool_call> <function=read> <parameter=path> a.py </parameter> </function> <tool_call> <function=read> <parameter=path> b.py </parameter> </function> </tool_call>";
+        let (clean, calls) = parse_tool_calls(raw, "call_", ToolDialect::QwenXml, &[]);
+        assert_eq!(clean, "Reading both.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments, json!({"path": "a.py"}));
+        assert_eq!(calls[1].arguments, json!({"path": "b.py"}));
+        // Properly wrapped consecutive calls, and text after them is kept.
+        let two = "<tool_call>\n<function=a>\n</function>\n</tool_call>\n<tool_call>\n<function=b>\n</function>\n</tool_call>\nDone.";
+        let (clean, calls) = parse_tool_calls(two, "call_", ToolDialect::QwenXml, &[]);
+        assert_eq!((clean.as_str(), calls.len()), ("Done.", 2));
+        // An unfinished block at the end of the reply is still parsed when its parameters are complete.
+        let cut = "<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n";
+        assert_eq!(parse_tool_calls(cut, "call_", ToolDialect::QwenXml, &[]).1.len(), 1);
     }
 }
