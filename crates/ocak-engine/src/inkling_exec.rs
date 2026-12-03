@@ -3053,11 +3053,48 @@ impl Executor for InklingExec {
 impl InklingExec {
     /// Single-token forward; with `argmax` (GPU pipeline only) returns the greedy token instead
     /// of reading back logits.
+    /// `OCAK_EXPERT_STATS=N`: every N decoded tokens, print the expert caches' hit rate (core / outer layers).
+    fn print_expert_stats(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static TOKENS: AtomicU64 = AtomicU64::new(0);
+        static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let every = *EVERY.get_or_init(|| std::env::var("OCAK_EXPERT_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if every == 0 || TOKENS.fetch_add(1, Relaxed) % every != every - 1 {
+            return;
+        }
+        let Some(c) = &self.vk else { return };
+        let (mut core, mut outer) = ([0u64; 2], [0u64; 2]);
+        for (i, p) in self.phys.iter().enumerate() {
+            let Some(cache) = &p.exps.cache else { continue };
+            let mut v = [0u32; 2];
+            let off = ((1 + self.n_expert + 2 * cache.slots as usize) * 4) as u64;
+            let _ = c.download(&cache.state, off, bytemuck::cast_slice_mut(&mut v));
+            let t = if (self.core_start..self.core_end).contains(&i) {
+                &mut core
+            } else {
+                &mut outer
+            };
+            t[0] += v[0] as u64;
+            t[1] += v[1] as u64;
+        }
+        let rate = |t: [u64; 2]| 100.0 * t[0] as f64 / (t[0] + t[1]).max(1) as f64;
+        eprintln!(
+            "[expert-stats] core hits {} misses {} ({:.1}%), outer hits {} misses {} ({:.1}%)",
+            core[0],
+            core[1],
+            rate(core),
+            outer[0],
+            outer[1],
+            rate(outer)
+        );
+    }
+
     fn forward_inner(&mut self, token: u32, pos: usize, out: Out, argmax: bool) -> Result<Option<u32>, EngineError> {
         if pos >= self.max_ctx {
             return Err(EngineError::Context(format!("pos {pos} >= max_ctx {}", self.max_ctx)));
         }
         let tau = 1.0 + self.log_scale_alpha * (((pos as f32 + 1.0) / self.log_scale_floor).max(1.0)).ln();
+        self.print_expert_stats();
 
         // Token embedding
         let te = self.gguf.tensor(&self.tok_embd_name).unwrap();
