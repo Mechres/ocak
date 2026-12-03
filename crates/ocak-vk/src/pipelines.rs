@@ -99,6 +99,8 @@ pub(crate) struct Pipelines {
     /// MoE expert matvec for any format (qmv_id_multi.comp), same indexing as `qmmt`.
     pub(crate) qmvi: Vec<PipelineBundle>,
     pub(crate) moe_group: PipelineBundle,
+    pub(crate) moe_cache_resolve: PipelineBundle,
+    pub(crate) moe_cache_fill: PipelineBundle,
     pub(crate) inkling_kv_store: PipelineBundle,
     pub(crate) inkling_attn_batch: PipelineBundle,
     pub(crate) inkling_attn_prefill: PipelineBundle,
@@ -224,6 +226,8 @@ impl Pipelines {
         .chain(self.qmmqg.iter())
         .chain([
             &self.moe_group,
+            &self.moe_cache_resolve,
+            &self.moe_cache_fill,
             &self.inkling_kv_store,
             &self.inkling_attn_batch,
             &self.inkling_attn_prefill,
@@ -639,6 +643,18 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_q5_1.spv")), "qmvm_q5_1", 4, 28)?,
             ],
             moe_group: bp(include_bytes!(concat!(env!("OUT_DIR"), "/moe_group.spv")), "moe_group", 2, 12)?,
+            moe_cache_resolve: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/moe_cache_resolve.spv")),
+                "moe_cache_resolve",
+                4,
+                12,
+            )?,
+            moe_cache_fill: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/moe_cache_fill.spv")),
+                "moe_cache_fill",
+                5,
+                12,
+            )?,
             inkling_kv_store: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/inkling_kv_store.spv")),
                 "inkling_kv_store",

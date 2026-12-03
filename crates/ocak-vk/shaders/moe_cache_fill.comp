@@ -1,0 +1,20 @@
+#version 460
+// Copies the experts that moe_cache_resolve found missing from the host-memory copy of the layer's expert
+// tensors into their cache slots. Workgroup (j, c) copies chunk c of miss j; surplus groups exit at once.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Misses { uint misses[]; };
+layout(set = 0, binding = 1) readonly buffer SrcGu { uvec4 src_gu[]; };
+layout(set = 0, binding = 2) writeonly buffer DstGu { uvec4 dst_gu[]; };
+layout(set = 0, binding = 3) readonly buffer SrcDn { uvec4 src_dn[]; };
+layout(set = 0, binding = 4) writeonly buffer DstDn { uvec4 dst_dn[]; };
+layout(push_constant) uniform PC { uint gu_vec4; uint dn_vec4; uint n_chunks; } pc;
+void main() {
+    uint j = gl_WorkGroupID.x;
+    if (j >= misses[0]) return;
+    uint e = misses[1u + 2u * j];
+    uint slot = misses[2u + 2u * j];
+    uint stride = pc.n_chunks * 256u;
+    uint first = gl_WorkGroupID.y * 256u + gl_LocalInvocationID.x;
+    for (uint i = first; i < pc.gu_vec4; i += stride) dst_gu[slot * pc.gu_vec4 + i] = src_gu[e * pc.gu_vec4 + i];
+    for (uint i = first; i < pc.dn_vec4; i += stride) dst_dn[slot * pc.dn_vec4 + i] = src_dn[e * pc.dn_vec4 + i];
+}

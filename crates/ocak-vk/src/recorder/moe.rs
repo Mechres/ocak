@@ -169,6 +169,56 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Maps one layer use's routed `ids` to slots of that layer's expert cache (LRU, see moe_cache_resolve.comp
+    /// for the `state` layout, which needs `1 + n_expert + 2 * n_slots` u32s) and lists the misses in `misses`
+    /// (`1 + 2 * n_used` u32s).
+    pub fn moe_cache_resolve(
+        &mut self,
+        ids: &Buffer,
+        state: &Buffer,
+        slot_ids: &Buffer,
+        misses: &Buffer,
+        n_used: u32,
+        n_expert: u32,
+        n_slots: u32,
+    ) {
+        assert!((n_used as usize..=128).contains(&(n_slots as usize)) && n_used <= 32);
+        let pc = [n_used, n_expert, n_slots];
+        self.dispatch_raw(
+            &self.ctx.pipelines.moe_cache_resolve,
+            &[ids.buf, state.buf, slot_ids.buf, misses.buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            1,
+            1,
+        );
+    }
+
+    /// Copies the experts listed in `misses` from the full gate-up / down tensors (`src_*`, stacked by expert)
+    /// into the cache buffers (`dst_*`, stacked by slot). `*_vec4` are the per-expert slice sizes in 16-byte units.
+    pub fn moe_cache_fill(
+        &mut self,
+        misses: &Buffer,
+        src_gu: &Buffer,
+        dst_gu: &Buffer,
+        src_dn: &Buffer,
+        dst_dn: &Buffer,
+        gu_vec4: u32,
+        dn_vec4: u32,
+        n_used: u32,
+    ) {
+        const CHUNKS: u32 = 32;
+        let pc = [gu_vec4, dn_vec4, CHUNKS];
+        self.dispatch_raw(
+            &self.ctx.pipelines.moe_cache_fill,
+            &[misses.buf, src_gu.buf, dst_gu.buf, src_dn.buf, dst_dn.buf],
+            bytemuck::cast_slice(&pc),
+            n_used,
+            CHUNKS,
+            1,
+        );
+    }
+
     /// Grouped tiled matmul. For each group g (expert or head), multiplies weight slice
     /// `w_off + g * slice_bytes` ([m, k]) with the group's columns:
     /// - `list = Some(buf)`: columns are the entries moe_group wrote for g (at most `cols` = cap);

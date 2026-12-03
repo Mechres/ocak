@@ -1842,3 +1842,106 @@ fn vk_split_decode_attention_matches_cpu() {
         assert!(err < 2e-3, "(nh {nh}, nkv {nkv}, hd {hd}, pos {pos}): max err {err}");
     }
 }
+
+/// The expert cache (moe_cache_resolve + moe_cache_fill) against a CPU model of the same LRU policy: slot
+/// assignment must match and every id's slot must hold exactly that expert's data afterwards.
+#[test]
+fn moe_expert_cache_matches_lru_model() {
+    let c = ctx();
+    let (n_exp, n_used, n_slots) = (40usize, 8usize, 12usize);
+    let (gu_v4, dn_v4) = (96usize, 40usize);
+    let gu_words = gu_v4 * 4;
+    let dn_words = dn_v4 * 4;
+    let src_gu_data: Vec<u32> = (0..n_exp * gu_words).map(|i| (i as u32).wrapping_mul(2654435761)).collect();
+    let src_dn_data: Vec<u32> = (0..n_exp * dn_words).map(|i| (i as u32).wrapping_mul(40503) ^ 0xABCD).collect();
+    let src_gu = c.create_gtt_buffer_from_slice(bytemuck::cast_slice(&src_gu_data)).unwrap();
+    let src_dn = c.create_gtt_buffer_from_slice(bytemuck::cast_slice(&src_dn_data)).unwrap();
+    let dst_gu = c.create_device_buffer((n_slots * gu_words * 4) as u64).unwrap();
+    let dst_dn = c.create_device_buffer((n_slots * dn_words * 4) as u64).unwrap();
+    let state_words = 1 + n_exp + 2 * n_slots;
+    let state = c.create_device_buffer((state_words * 4) as u64).unwrap();
+    c.upload(&state, 0, bytemuck::cast_slice(&vec![0u32; state_words])).unwrap();
+    let bids = c.create_device_buffer((n_used * 4) as u64).unwrap();
+    let bslots = c.create_device_buffer((n_used * 4) as u64).unwrap();
+    let bmiss = c.create_device_buffer(((1 + 2 * n_used) * 4) as u64).unwrap();
+
+    // CPU model.
+    let (mut table, mut owner, mut stamp, mut clock) =
+        (vec![None::<usize>; n_exp], vec![None::<usize>; n_slots], vec![0u32; n_slots], 0u32);
+    let mut seed = 12345u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize
+    };
+    let mut total_miss = 0;
+    for step in 0..300 {
+        // Skewed routing so there are plenty of hits and misses.
+        let mut ids: Vec<usize> = Vec::new();
+        while ids.len() < n_used {
+            let e = if next() % 3 == 0 { next() % n_exp } else { next() % 14 };
+            if !ids.contains(&e) {
+                ids.push(e);
+            }
+        }
+        clock += 1;
+        let mut want = vec![0usize; n_used];
+        let mut pending = Vec::new();
+        for (i, &e) in ids.iter().enumerate() {
+            match table[e] {
+                Some(s) => {
+                    stamp[s] = clock;
+                    want[i] = s;
+                }
+                None => pending.push(i),
+            }
+        }
+        for &i in &pending {
+            let v = (0..n_slots).filter(|&s| stamp[s] != clock).min_by_key(|&s| (stamp[s], s)).unwrap();
+            if let Some(old) = owner[v] {
+                table[old] = None;
+            }
+            table[ids[i]] = Some(v);
+            owner[v] = Some(ids[i]);
+            stamp[v] = clock;
+            want[i] = v;
+            total_miss += 1;
+        }
+        let ids32: Vec<u32> = ids.iter().map(|&e| e as u32).collect();
+        c.upload(&bids, 0, bytemuck::cast_slice(&ids32)).unwrap();
+        let mut rec = c.begin();
+        rec.moe_cache_resolve(&bids, &state, &bslots, &bmiss, n_used as u32, n_exp as u32, n_slots as u32);
+        rec.barrier();
+        rec.moe_cache_fill(
+            &bmiss,
+            &src_gu,
+            &dst_gu,
+            &src_dn,
+            &dst_dn,
+            gu_v4 as u32,
+            dn_v4 as u32,
+            n_used as u32,
+        );
+        rec.finish_and_wait().unwrap();
+        let mut got = vec![0u32; n_used];
+        c.download(&bslots, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
+        let mut gu = vec![0u32; n_slots * gu_words];
+        let mut dn = vec![0u32; n_slots * dn_words];
+        c.download(&dst_gu, 0, bytemuck::cast_slice_mut(&mut gu)).unwrap();
+        c.download(&dst_dn, 0, bytemuck::cast_slice_mut(&mut dn)).unwrap();
+        for (i, &e) in ids.iter().enumerate() {
+            assert_eq!(got[i] as usize, want[i], "step {step} id {i}: slot");
+            let s = got[i] as usize;
+            assert_eq!(
+                &gu[s * gu_words..(s + 1) * gu_words],
+                &src_gu_data[e * gu_words..(e + 1) * gu_words],
+                "step {step} gu {e}"
+            );
+            assert_eq!(
+                &dn[s * dn_words..(s + 1) * dn_words],
+                &src_dn_data[e * dn_words..(e + 1) * dn_words],
+                "step {step} dn {e}"
+            );
+        }
+    }
+    assert!(total_miss > 100, "test must exercise eviction ({total_miss} misses)");
+}

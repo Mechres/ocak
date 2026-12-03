@@ -33,6 +33,17 @@ struct MoEExps {
     gpu_dn: Option<(Buffer, WType)>,
     /// Expert tensors live in host memory (GTT) because VRAM ran out.
     gtt: bool,
+    /// LRU cache of some of this layer's experts in VRAM (decode reads these instead of host memory).
+    cache: Option<ExpertCache>,
+}
+
+/// VRAM cache of `slots` experts of one layer: gate-up and down slices stacked by slot, plus the LRU state
+/// that `moe_cache_resolve` maintains on the GPU.
+struct ExpertCache {
+    gu: Buffer,
+    dn: Buffer,
+    state: Buffer,
+    slots: u32,
 }
 
 /// Tokens per batched-prefill chunk.
@@ -194,13 +205,16 @@ struct InklingGpuState {
     x_moe: Buffer,         // ne
     router_logits: Buffer, // n_expert
     top_ids: Buffer,       // n_expert_used
-    top_w: Buffer,         // n_expert_used
-    moe_gu: Buffer,        // n_expert_used * 2 * n_ff_exp
-    moe_mid: Buffer,       // n_expert_used * n_ff_exp
-    moe_tmp: Buffer,       // n_expert_used * ne
-    moe_out: Buffer,       // ne
-    hidden_buf: Buffer,    // ne
-    logits_buf: Buffer,    // n_vocab_padded
+    /// Expert-cache scratch: slot per routed id, and the (expert, slot) list of misses to copy in.
+    cache_slot_ids: Buffer,
+    cache_misses: Buffer,
+    top_w: Buffer,      // n_expert_used
+    moe_gu: Buffer,     // n_expert_used * 2 * n_ff_exp
+    moe_mid: Buffer,    // n_expert_used * n_ff_exp
+    moe_tmp: Buffer,    // n_expert_used * ne
+    moe_out: Buffer,    // ne
+    hidden_buf: Buffer, // ne
+    logits_buf: Buffer, // n_vocab_padded
     /// Device-side greedy pick (`forward_argmax`).
     argmax_buf: Buffer,
     // Persistent slot states (KV + ShortConv histories)
@@ -234,6 +248,32 @@ fn upload_mat_gtt_or_vram(g: &GgufFile, c: &Arc<VkContext>, name: &str) -> Resul
             .map_err(|e| EngineError::Backend(e.to_string()))?
     };
     Ok((buf, wt, t.n_cols() as u32, t.n_rows() as u32))
+}
+
+/// Chooses how many layers stay fully resident and how many experts each other layer caches, keeping the total
+/// expert VRAM at `gpu_moe_limit` layers' worth. Returns (resident layers, cache slots per cached layer); no
+/// cache (0 slots) when everything fits, when disabled with `OCAK_EXPERT_CACHE=0`, or when the cache would be
+/// too small to help. `OCAK_EXPERT_CACHE=N` sets the target cache size (default 24).
+fn plan_expert_cache(vulkan: bool, n_phys: usize, resident_now: usize, n_expert: usize, n_used: usize) -> (usize, usize) {
+    let target = std::env::var("OCAK_EXPERT_CACHE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(24);
+    if !vulkan || resident_now >= n_phys || target == 0 {
+        return (resident_now, 0);
+    }
+    let target = target.clamp(n_used, n_expert - 1);
+    // Leave about half a layer of headroom: the cache buffers and their state cost a little more than the
+    // resident layers they replace, and the batched prefill chunk size is sized against what is left.
+    let total = (resident_now * n_expert).saturating_sub(n_expert / 2);
+    // Largest R with (total - R * n_expert) / (n_phys - R) >= target.
+    let r = total.saturating_sub(n_phys * target) / (n_expert - target);
+    let r = r.min(resident_now);
+    let slots = ((total - r * n_expert) / (n_phys - r)).min(n_expert - 1);
+    if slots < n_used {
+        return (resident_now, 0);
+    }
+    (r, slots)
 }
 
 /// `OCAK_EXPERT_TRACE=<file>`: appends the routed expert ids of every decoded token (one byte each, one
@@ -688,6 +728,7 @@ impl InklingExec {
                     gpu_gu: None,
                     gpu_dn: None,
                     gtt: false,
+                    cache: None,
                 },
             });
         }
@@ -703,12 +744,16 @@ impl InklingExec {
         for i in core_end..n_phys {
             moe_order.push(i);
         }
+        // Expert cache: some layers' experts stay in host memory with a VRAM cache of `cache_slots` experts, paid
+        // for by keeping fewer layers fully resident (same total VRAM): R resident layers + n_phys - R cached
+        // ones, R * n_expert + (n_phys - R) * cache_slots = resident layers * n_expert.
+        let (resident_layers, cache_slots) = plan_expert_cache(vk.is_some(), n_phys, gpu_moe_limit, n_expert, n_expert_used);
         let mut vram_moe_placed = 0usize;
         for &i in &moe_order {
             let ex = &mut phys[i].exps;
             let t_gu = g.tensor(&ex.gu_name).unwrap();
             let t_dn = g.tensor(&ex.dn_name).unwrap();
-            let put_vram = vram_moe_placed < gpu_moe_limit;
+            let put_vram = vram_moe_placed < resident_layers;
             let (gpu_gu, gpu_dn) =
                 if let (Some(c), Ok(wt_gu), Ok(wt_dn)) = (vk.as_ref(), WType::from_ggml(t_gu.ty), WType::from_ggml(t_dn.ty)) {
                     if put_vram {
@@ -750,6 +795,33 @@ impl InklingExec {
                 };
             ex.gpu_gu = gpu_gu;
             ex.gpu_dn = gpu_dn;
+            if let (true, Some(c), Some((b_gu, _)), Some((b_dn, _))) = (ex.gtt && cache_slots > 0, vk.as_ref(), &ex.gpu_gu, &ex.gpu_dn) {
+                let _ = (b_gu, b_dn);
+                if ex.gu_stride % 16 == 0 && ex.dn_stride % 16 == 0 {
+                    let n = cache_slots;
+                    let st_words = 1 + n_expert + 2 * n;
+                    if let (Ok(gu), Ok(dn), Ok(state)) = (
+                        c.create_device_buffer((n * ex.gu_stride) as u64),
+                        c.create_device_buffer((n * ex.dn_stride) as u64),
+                        c.create_device_buffer((st_words * 4) as u64),
+                    ) {
+                        c.upload(&state, 0, &vec![0u8; st_words * 4])
+                            .map_err(|e| EngineError::Backend(e.to_string()))?;
+                        ex.cache = Some(ExpertCache {
+                            gu,
+                            dn,
+                            state,
+                            slots: n as u32,
+                        });
+                    }
+                }
+            }
+        }
+        if cache_slots > 0 {
+            let cached = phys.iter().filter(|p| p.exps.cache.is_some()).count();
+            eprintln!(
+                "ocak: inkling expert cache: {cached} layers with {cache_slots} of {n_expert} experts in VRAM, {resident_layers} layers fully resident"
+            );
         }
 
         let mut loop_layers = Vec::with_capacity(core_end - core_start);
@@ -943,6 +1015,8 @@ impl InklingExec {
                     x_moe: mk(n_embd)?,
                     router_logits: mk(n_expert)?,
                     top_ids: mk(n_expert_used)?,
+                    cache_slot_ids: mk(n_expert_used)?,
+                    cache_misses: mk(1 + 2 * n_expert_used)?,
                     top_w: mk(n_expert_used)?,
                     moe_gu: mk(n_expert_used * 2 * n_ff_exp)?,
                     moe_mid: mk(n_expert_used * n_ff_exp)?,
@@ -1814,10 +1888,39 @@ impl InklingExec {
         rec.barrier();
         let (b_gu, wt_gu) = p.exps.gpu_gu.as_ref().unwrap();
         let (b_dn, wt_dn) = p.exps.gpu_dn.as_ref().unwrap();
+        // With an expert cache the matmuls read the VRAM copies through slot ids; scales and weights below keep
+        // using the real expert ids.
+        let (b_gu, b_dn, mm_ids) = match &p.exps.cache {
+            Some(cache) => {
+                rec.moe_cache_resolve(
+                    &gp.top_ids,
+                    &cache.state,
+                    &gp.cache_slot_ids,
+                    &gp.cache_misses,
+                    n_used,
+                    self.n_expert as u32,
+                    cache.slots,
+                );
+                rec.barrier();
+                rec.moe_cache_fill(
+                    &gp.cache_misses,
+                    b_gu,
+                    &cache.gu,
+                    b_dn,
+                    &cache.dn,
+                    (p.exps.gu_stride / 16) as u32,
+                    (p.exps.dn_stride / 16) as u32,
+                    n_used,
+                );
+                rec.barrier();
+                (&cache.gu, &cache.dn, &gp.cache_slot_ids)
+            }
+            None => (b_gu, b_dn, &gp.top_ids),
+        };
         rec.qmv_id_batch(
             *wt_gu,
             b_gu,
-            &gp.top_ids,
+            mm_ids,
             0,
             n_used,
             &gp.x_moe,
@@ -1845,7 +1948,7 @@ impl InklingExec {
         rec.qmv_id_batch(
             *wt_dn,
             b_dn,
-            &gp.top_ids,
+            mm_ids,
             0,
             n_used,
             &gp.moe_mid,
@@ -3061,5 +3164,20 @@ impl InklingExec {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod cache_plan_tests {
+    #[test]
+    fn expert_cache_plan_keeps_total_vram() {
+        // Inkling 2 Mini at 12 layers resident: the cache never grows past the VRAM those layers used.
+        std::env::remove_var("OCAK_EXPERT_CACHE");
+        let (r, slots) = super::plan_expert_cache(true, 24, 12, 128, 8);
+        assert!(r < 12 && (8..128).contains(&slots));
+        assert!(r * 128 + (24 - r) * slots <= 12 * 128);
+        // Everything resident, or not Vulkan: no cache.
+        assert_eq!(super::plan_expert_cache(true, 24, 24, 128, 8), (24, 0));
+        assert_eq!(super::plan_expert_cache(false, 24, 12, 128, 8), (12, 0));
     }
 }

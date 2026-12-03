@@ -86,6 +86,8 @@ fn main() {
         "argmax",
         "sum_splits",
         "moe_group",
+        "moe_cache_resolve",
+        "moe_cache_fill",
         "inkling_kv_store",
         "inkling_attn_batch",
         "inkling_attn_prefill",

@@ -1,0 +1,82 @@
+#version 460
+// Expert cache lookup for one MoE layer use (decode): maps the routed expert ids to slots of a small VRAM
+// cache holding a subset of the layer's experts, LRU-evicting for the ids that are not resident.
+//   state[0]                      = use counter (clock)
+//   state[1 .. 1+E)               = table: slot + 1 of expert e, 0 when not resident
+//   state[1+E .. 1+E+S)           = owner: expert + 1 held by slot s, 0 when empty
+//   state[1+E+S .. 1+E+2S)        = stamp: clock of the slot's last use
+//   misses[0]                     = number of misses, then (expert, slot) pairs to copy in
+// Single workgroup of 128 threads (S <= 128, n_used <= 32). Slots used by this call are never evicted
+// by it, so S must be >= n_used.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Ids { uint ids[]; };
+layout(set = 0, binding = 1) buffer State { uint state[]; };
+layout(set = 0, binding = 2) writeonly buffer SlotIds { uint slot_ids[]; };
+layout(set = 0, binding = 3) writeonly buffer Misses { uint misses[]; };
+layout(push_constant) uniform PC { uint n_used; uint n_expert; uint n_slots; } pc;
+shared uint red[128];
+shared uint pending[32];
+shared uint victim;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint clk = state[0] + 1u;
+    uint tbl = 1u;
+    uint own = 1u + pc.n_expert;
+    uint stp = own + pc.n_slots;
+    if (tid < 32u) pending[tid] = 0u;
+    barrier();
+    // Hits first, so a miss can never evict a slot that another id of this call needs.
+    if (tid < pc.n_used) {
+        uint e = ids[tid];
+        uint t = state[tbl + e];
+        if (t != 0u) {
+            state[stp + t - 1u] = clk;
+            slot_ids[tid] = t - 1u;
+        } else {
+            pending[tid] = 1u;
+        }
+    }
+    memoryBarrierBuffer();
+    memoryBarrierShared();
+    barrier();
+    uint nm = 0u;
+    for (uint i = 0u; i < pc.n_used; i++) {
+        if (pending[i] == 0u) continue;
+        // Least recently used slot not touched by this call (lowest index on ties).
+        uint st = (tid < pc.n_slots) ? state[stp + tid] : 0xFFFFFFFFu;
+        if (st == clk) st = 0xFFFFFFFFu;
+        red[tid] = st;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1) {
+            if (tid < s) red[tid] = min(red[tid], red[tid + s]);
+            barrier();
+        }
+        uint mn = red[0];
+        barrier();
+        red[tid] = (tid < pc.n_slots && st == mn) ? tid : 0xFFFFFFFFu;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1) {
+            if (tid < s) red[tid] = min(red[tid], red[tid + s]);
+            barrier();
+        }
+        if (tid == 0u) {
+            uint v = red[0];
+            uint e = ids[i];
+            uint old = state[own + v];
+            if (old != 0u) state[tbl + old - 1u] = 0u;
+            state[tbl + e] = v + 1u;
+            state[own + v] = e + 1u;
+            state[stp + v] = clk;
+            slot_ids[i] = v;
+            misses[1u + 2u * nm] = e;
+            misses[2u + 2u * nm] = v;
+        }
+        nm++;
+        memoryBarrierBuffer();
+        barrier();
+    }
+    if (tid == 0u) {
+        misses[0] = nm;
+        state[0] = clk;
+    }
+}
