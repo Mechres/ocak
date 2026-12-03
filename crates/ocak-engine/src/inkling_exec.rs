@@ -2968,6 +2968,59 @@ impl Executor for InklingExec {
         Ok(())
     }
 
+    fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+        let mut out = Vec::new();
+        if let (Some(c), Some(gp)) = (&self.vk, &self.gpu_pipe) {
+            for b in [&gp.k_hist, &gp.v_hist, &gp.attn_post_hist, &gp.ffn_post_hist] {
+                let at = out.len();
+                out.resize(at + b.size() as usize, 0u8);
+                c.download(b, 0, &mut out[at..]).map_err(be)?;
+            }
+        } else {
+            for s in &self.slots {
+                for h in [&s.k_hist, &s.v_hist, &s.attn_post_hist, &s.ffn_post_hist] {
+                    out.extend_from_slice(bytemuck::cast_slice(h));
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+        if let (Some(c), Some(gp)) = (&self.vk, &self.gpu_pipe) {
+            let bufs = [&gp.k_hist, &gp.v_hist, &gp.attn_post_hist, &gp.ffn_post_hist];
+            if data.len() != bufs.iter().map(|b| b.size() as usize).sum::<usize>() {
+                return Ok(false);
+            }
+            let mut at = 0usize;
+            for b in bufs {
+                let n = b.size() as usize;
+                c.upload(b, 0, &data[at..at + n]).map_err(be)?;
+                at += n;
+            }
+            return Ok(true);
+        }
+        let total: usize = self
+            .slots
+            .iter()
+            .map(|s| (s.k_hist.len() + s.v_hist.len() + s.attn_post_hist.len() + s.ffn_post_hist.len()) * 4)
+            .sum();
+        if data.len() != total {
+            return Ok(false);
+        }
+        let mut at = 0usize;
+        for s in &mut self.slots {
+            for h in [&mut s.k_hist, &mut s.v_hist, &mut s.attn_post_hist, &mut s.ffn_post_hist] {
+                let n = h.len() * 4;
+                bytemuck::cast_slice_mut::<f32, u8>(h).copy_from_slice(&data[at..at + n]);
+                at += n;
+            }
+        }
+        Ok(true)
+    }
+
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
         self.forward_inner(token, pos, out, false).map(|_| ())
     }

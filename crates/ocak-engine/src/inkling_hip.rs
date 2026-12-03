@@ -1571,6 +1571,33 @@ impl Executor for InklingHipExec {
         format!("HIP ({}, {}, inkling2_loop)", self.ctx.info.name, self.ctx.info.gfx_arch)
     }
 
+    fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
+        self.stream.synchronize().map_err(map_e)?;
+        let mut out = Vec::new();
+        for b in [&self.k_hist, &self.v_hist, &self.attn_post_hist, &self.ffn_post_hist] {
+            let at = out.len();
+            out.resize(at + b.size(), 0u8);
+            b.download(&mut out[at..]).map_err(map_e)?;
+        }
+        Ok(Some(out))
+    }
+
+    fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
+        let bufs = [&self.k_hist, &self.v_hist, &self.attn_post_hist, &self.ffn_post_hist];
+        if data.len() != bufs.iter().map(|b| b.size()).sum::<usize>() {
+            return Ok(false);
+        }
+        self.stream.synchronize().map_err(map_e)?;
+        let mut at = 0usize;
+        for b in bufs {
+            b.upload(&data[at..at + b.size()]).map_err(map_e)?;
+            at += b.size();
+        }
+        Ok(true)
+    }
+
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         self.k_hist.zero_async(&self.stream).map_err(map_e)?;

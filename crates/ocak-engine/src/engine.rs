@@ -236,6 +236,12 @@ pub struct NativeEngine {
     rec_slot_next: usize,
     /// A hybrid prompt is being evaluated chunk by chunk and owns the executor's working recurrent state.
     hybrid_pending: bool,
+    /// Xing / Inkling keep one linear KV cache (no radix pages): the tokens whose KV (and, for
+    /// Inkling, conv state) it holds after the last completed request, for prefix reuse.
+    linear_cached: Vec<u32>,
+    /// Inkling: the conv-history state right after the last prompt's prefill (tokens, blob), valid while the
+    /// generation after it stayed short enough not to wrap the sliding-window KV ring.
+    linear_snap: Option<(Vec<u32>, Vec<u8>)>,
     prompt_lookup: bool,
     /// Drafted tokens per verify whose state is reserved (speculative decoding limit).
     verify_cap: usize,
@@ -580,6 +586,8 @@ impl NativeEngine {
             rec_slot_free: Vec::new(),
             rec_slot_next: 0,
             hybrid_pending: false,
+            linear_cached: Vec::new(),
+            linear_snap: None,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
             draft,
@@ -1115,6 +1123,11 @@ impl NativeEngine {
                 }
             }
         }
+        let pending_snap = if !has_images && !self.rec_ok && self.cfg.arch == "inkling2_loop" && prompt_len > 1 {
+            self.exec.export_linear_state()?.map(|b| (tokens[..prompt_len].to_vec(), b))
+        } else {
+            None
+        };
         let mut eval_len = prompt_len;
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
@@ -1612,6 +1625,13 @@ impl NativeEngine {
             }
         } else if !self.cfg.is_hybrid {
             self.pager.insert_prefix(&tokens[..eval_len.min(tokens.len())], &pages);
+        } else if !self.rec_ok && matches!(self.cfg.arch.as_str(), "xing4_0" | "inkling2_loop") {
+            self.linear_cached = tokens[..eval_len.min(tokens.len())].to_vec();
+            // The sliding-window ring is only intact for the snapshot position while the generation
+            // stayed within its slack (n_swa + 16 + chunk; 256 is below every executor's).
+            if eval_len.saturating_sub(prompt_len) <= 256 {
+                self.linear_snap = pending_snap;
+            }
         }
         self.pager.release(&pages);
 
@@ -2925,6 +2945,30 @@ impl NativeEngine {
     fn match_prefix_for_prompt(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
         let hybrid = self.cfg.is_hybrid;
         if hybrid && !self.rec_ok {
+            let cached = std::mem::take(&mut self.linear_cached);
+            let snap = self.linear_snap.take();
+            let limit = tokens.len().saturating_sub(1);
+            let lcp = cached.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
+            if self.cfg.arch == "inkling2_loop" && !(lcp > 0 && lcp == cached.len()) {
+                // The next chat turn re-renders the previous reply, so it rarely extends the whole previous
+                // sequence; it does extend the previous prompt, whose end-of-prefill state was kept.
+                if let Some((st, blob)) = snap {
+                    let n = st.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
+                    if n > 0 && n == st.len() && self.exec.import_linear_state(&blob)? {
+                        return Ok((n, Vec::new()));
+                    }
+                }
+            }
+            // Xing's cache is pure per-position KV, so any common prefix resumes. Inkling also carries conv
+            // histories and a sliding-window ring that only match the end of the previous sequence.
+            let usable = match self.cfg.arch.as_str() {
+                "xing4_0" => lcp,
+                "inkling2_loop" if lcp == cached.len() => lcp,
+                _ => 0,
+            };
+            if usable > 0 {
+                return Ok((usable, Vec::new()));
+            }
             self.exec.reset_recurrent()?;
             return Ok((0, Vec::new()));
         }

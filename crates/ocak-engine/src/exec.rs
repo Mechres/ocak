@@ -241,6 +241,15 @@ pub trait Executor: Send {
     fn import_recurrent(&mut self, _data: &[u8]) -> Result<bool, EngineError> {
         Ok(false)
     }
+    /// Copies the small conv-history state of a linear-KV executor (Inkling) to host memory, so a later
+    /// prompt that extends this one can resume from here. `None` when the executor has no such state.
+    fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        Ok(None)
+    }
+    /// Loads a blob produced by `export_linear_state`; false (nothing changed) when it does not fit.
+    fn import_linear_state(&mut self, _data: &[u8]) -> Result<bool, EngineError> {
+        Ok(false)
+    }
     /// Optional shared Vulkan context + lm_head weight for GPU-accelerated MTP drafting.
     #[cfg(feature = "vulkan")]
     fn mtp_gpu_shared(
