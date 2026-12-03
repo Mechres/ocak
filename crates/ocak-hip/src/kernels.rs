@@ -2329,6 +2329,18 @@ void qmm_bf16(
 "#;
 
 /// Compiled matvec/matmul/quant/norm kernel bundle for `HipContext`.
+/// Largest batch (above the 8-row matvec limit) that `qmm_with_split` runs as groups of matvecs.
+/// `OCAK_HIP_SMALL_BATCH` overrides it (0 disables).
+pub(crate) fn small_batch_max() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OCAK_HIP_SMALL_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(31)
+    })
+}
+
 pub struct HipKernels {
     _module: Arc<HipModule>,
     rms_norm_f32: HipFunction,
@@ -2699,6 +2711,30 @@ impl HipKernels {
         }
         if batch <= 8 {
             return self.qmv(ty, stream, w, x_f32, xq, xsc, y, k, m, batch);
+        }
+        if batch <= small_batch_max() {
+            // Short prompts: the 128-token qmm tile is mostly empty, so run the matvec kernel on groups of
+            // 8 rows instead (each group re-reads the weights, still far cheaper than a padded tile).
+            let (ku, mu) = (k as usize, m as usize);
+            let mut done = 0u32;
+            while done < batch {
+                let nb = (batch - done).min(8);
+                let (r, n) = (done as usize, nb as usize);
+                self.qmv(
+                    ty,
+                    stream,
+                    w,
+                    &x_f32.sub_buffer(r * ku * 4, n * ku * 4)?,
+                    &xq.sub_buffer(r * ku, n * ku)?,
+                    &xsc.sub_buffer(r * (ku / 32) * 16, n * (ku / 32) * 16)?,
+                    &y.sub_buffer(r * mu * 4, n * mu * 4)?,
+                    k,
+                    m,
+                    nb,
+                )?;
+                done += nb;
+            }
+            return Ok(());
         }
         let func = match ty {
             HipWType::F32 => return self.launch_qmm_float(&self.qmm_f32, stream, w, x_f32, y, k, m, batch),

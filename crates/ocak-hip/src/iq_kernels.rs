@@ -1224,6 +1224,29 @@ impl HipIqKernels {
         if batch <= 8 {
             return self.qmv(ty, stream, w, xq, xsc, y, tbl, k, m, batch);
         }
+        if batch <= crate::kernels::small_batch_max() {
+            // See `HipKernels::qmm_with_split`: matvec groups beat a mostly-empty 128-token qmm tile.
+            let (ku, mu) = (k as usize, m as usize);
+            let mut done = 0u32;
+            while done < batch {
+                let nb = (batch - done).min(8);
+                let (r, n) = (done as usize, nb as usize);
+                self.qmv(
+                    ty,
+                    stream,
+                    w,
+                    &xq.sub_buffer(r * ku, n * ku)?,
+                    &xsc.sub_buffer(r * (ku / 32) * 16, n * (ku / 32) * 16)?,
+                    &y.sub_buffer(r * mu * 4, n * mu * 4)?,
+                    tbl,
+                    k,
+                    m,
+                    nb,
+                )?;
+                done += nb;
+            }
+            return Ok(());
+        }
         let func = match ty {
             HipWType::IQ1S => &self.qmm_iq1_s,
             HipWType::IQ1M => &self.qmm_iq1_m,
