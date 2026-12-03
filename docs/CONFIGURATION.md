@@ -133,6 +133,8 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_HIP_Q8_KV=1` | 8-bit KV cache for dense / hybrid models (~1.8× context; head sizes that are multiples of 32). |
 | `OCAK_HIP_FAST_MATH=1` | Compile the matmul kernels with `-ffast-math` (a few % faster; disables MTP, which would no longer be lossless). |
 | `OCAK_HIP_CACHE_DISABLE=1` | Bypass the compiled-kernel cache in `$XDG_CACHE_HOME/ocak/hip`. |
+| `OCAK_HIP_SMALL_BATCH=N` | Prefill chunks of 9..N tokens run their matmuls as groups of 8-row matvecs instead of a 128-token tile (default 31; `0` disables). 11-token prompts prefill 2.2x faster, 15-token ones on a 27B IQ model 3.1x. |
+| `OCAK_EMBD_VRAM=1` | HIP and Vulkan: keep a large untied `token_embd.weight` in VRAM. By default it lives in host-visible memory (it is only gathered, one row per token) and frees 400-550 MiB on 9B-27B Qwen models. |
 | `OCAK_HIP_TRACE_LAYERS=1` | Debug: no decode graph capture, per-layer hidden-state checksums. |
 
 ### Profiling and debugging
