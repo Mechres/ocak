@@ -168,9 +168,15 @@ fn stream_reply(agent: &ureq::Agent, base: &str, opts: &ChatOpts, model: &str, m
 }
 
 pub fn run(opts: ChatOpts) -> Result<()> {
-    let agent = crate::hf::agent();
-    let addr = opts.addr.trim_start_matches("http://").trim_end_matches('/').to_string();
-    let base = format!("http://{addr}");
+    let agent = crate::hf::chat_agent();
+    let https = opts.addr.starts_with("https://");
+    let addr = opts
+        .addr
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let base = format!("{}://{addr}", if https { "https" } else { "http" });
     let mut _server = None;
     if !healthy(&agent, &base) {
         let (host, port) = addr.rsplit_once(':').ok_or_else(|| anyhow!("--addr must be host:port"))?;

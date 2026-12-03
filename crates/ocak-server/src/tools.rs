@@ -161,10 +161,14 @@ impl ToolChoice {
     /// The prefill is prepended to the generated text before parsing.
     /// The forced-call prefill is written in the Hermes layout, so other dialects do not use it.
     pub fn prefill_for(&self, dialect: ToolDialect) -> Option<String> {
-        if dialect == ToolDialect::Hermes {
-            self.prefill()
-        } else {
-            None
+        match dialect {
+            ToolDialect::Hermes => self.prefill(),
+            ToolDialect::QwenXml => match self {
+                Self::Required => Some("<tool_call>\n<function=".to_string()),
+                Self::Named(n) => Some(format!("<tool_call>\n<function={n}>\n")),
+                _ => None,
+            },
+            _ => None,
         }
     }
 

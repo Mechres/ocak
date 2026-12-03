@@ -872,7 +872,11 @@ impl VkExec {
                 out_scale: cfg.layer_out_scale.get(i).copied().unwrap_or(1.0),
             });
         }
-        let embd = upload_weight(&ctx, &g, req_tensor(&g, "token_embd.weight")?, hdmd)?;
+        // An untied token_embd is only gathered (one row per token), so a large one stays in host-visible
+        // memory instead of taking 400-550 MiB of VRAM. `OCAK_EMBD_VRAM=1` keeps it on the device.
+        let embd_ti = req_tensor(&g, "token_embd.weight")?;
+        let embd_gtt = !cfg.tied_output && std::env::var("OCAK_EMBD_VRAM").is_err() && g.tensor_data(embd_ti).len() >= (64 << 20);
+        let embd = upload_weight_p(&ctx, &g, embd_gtt, embd_ti, hdmd)?;
         let out_norm = upload_f32(&ctx, &g, &cfg.output_norm_name)?;
         let rope_factors = if let Some(f) = cfg.rope_factor_table(&g) {
             let buf = ctx
@@ -976,9 +980,9 @@ impl VkExec {
             hidden_tail: None,
             kv,
             kv_layer_off,
-            pt_buf: mk((n_pages * 4).max(64))?,
+            pt_buf: mk((n_pages * 8).max(64))?,
             pt_last: Vec::new(),
-            max_pages: (n_pages * 4).max(64),
+            max_pages: (n_pages * 8).max(64),
             x: mk(pb * cfg.n_embd)?,
             xn: mk(pb * cfg.n_embd)?,
             qg: mk(pb * 2 * qd)?,

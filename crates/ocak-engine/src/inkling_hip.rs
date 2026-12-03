@@ -155,6 +155,8 @@ pub struct InklingHipExec {
     cache_misses: HipBuffer,
     xq: HipBuffer,
     xsc: HipBuffer,
+    /// True when `xq`/`xsc` hold the Q8 form of the current `qmm_mat` input (a float weight skips quantizing).
+    xq_valid: std::sync::atomic::AtomicBool,
     split_buf: HipBuffer,
     hidden_buf: HipBuffer,
     logits_buf: HipBuffer,
@@ -493,7 +495,13 @@ impl InklingHipExec {
             } else {
                 core_start + (il - n_phys) % (core_end - core_start)
             };
-            let cap = if phys[ip].is_swa { max_ctx.min(n_swa + 16) } else { max_ctx };
+            // A prefill chunk writes INK_HIP_PB keys before attending, so the ring must hold
+            // the window plus a full chunk (same as inkling_exec.rs).
+            let cap = if phys[ip].is_swa {
+                max_ctx.min(n_swa + 16 + INK_HIP_PB)
+            } else {
+                max_ctx
+            };
             slot_kv_offsets.push(total_kv_u32 as u32);
             slot_caps.push(cap as u32);
             total_kv_u32 += cap * half_kv;
@@ -554,6 +562,7 @@ impl InklingHipExec {
             cache_misses,
             xq: ctx.alloc_buffer(pb * max_k).map_err(map_e)?,
             xsc: ctx.alloc_buffer((pb * max_k / 32) * 16).map_err(map_e)?,
+            xq_valid: std::sync::atomic::AtomicBool::new(false),
             split_buf: mk_f32(2 * 1024 * 1024)?,
             hidden_buf: mk_f32(n_embd)?,
             logits_buf: mk_f32(n_vocab_padded)?,
@@ -617,8 +626,15 @@ impl InklingHipExec {
 
     fn qmm_mat(&self, w: &HipMat, x_f32: &HipBuffer, y: &HipBuffer, batch: u32, quantize: bool) -> Result<(), ocak_hip::HipError> {
         let s = &self.stream;
-        if quantize && w.ty.uses_q8_act() {
+        // `quantize: false` reuses the Q8 input of the preceding `quantize: true` call, which is
+        // only populated when that weight was quantized; otherwise quantize here.
+        use std::sync::atomic::Ordering::Relaxed;
+        if quantize {
+            self.xq_valid.store(w.ty.uses_q8_act(), Relaxed);
+        }
+        if w.ty.uses_q8_act() && (quantize || !self.xq_valid.load(Relaxed)) {
             self.kernels.quant_q8(s, x_f32, &self.xq, &self.xsc, (batch * w.k) / 32)?;
+            self.xq_valid.store(true, Relaxed);
         }
         if w.ty.is_iq() {
             self.iq_kernels.qmm_with_split(

@@ -539,7 +539,14 @@ impl NativeEngine {
         // Reserve the speculative-verify state now (see `Executor::reserve_verify_state`).
         let mut verify_cap = 0usize;
         if mtp.is_some() {
-            verify_cap = exec.reserve_verify_state(3);
+            // Reserve only the configured draft count (same default/clamp as `n_drafts` in generate
+            // and `mtp_hip_verify_bytes`); a hardcoded 3 allocated an extra recurrent snapshot.
+            let want = std::env::var("OCAK_MTP_DRAFTS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(2)
+                .clamp(1, 3);
+            verify_cap = exec.reserve_verify_state(want);
             if verify_cap == 0 {
                 eprintln!("ocak: MTP disabled: no VRAM left for its verify state");
                 mtp = None;
@@ -2246,7 +2253,28 @@ impl NativeEngine {
                 }
             }
         } else if let Some(&idx) = need_fwd.first() {
-            self.forward_one_slot(&mut slots[idx])?;
+            // While a hybrid prompt is chunk-prefilling, forward_one_slot parks and restores the whole
+            // working recurrent state (~600 MiB of copies per token on 27B). The multi-slot path runs
+            // on the slot's own state in place, so use it for a single step too.
+            let mut done = false;
+            if self.hybrid_pending && slots[idx].rec_slot.is_some() {
+                let s = &slots[idx];
+                let step = SlotStep {
+                    token: *s.tokens.last().unwrap(),
+                    pos: s.tokens.len() - 1,
+                    page_table: &s.pages,
+                    rec_slot: s.rec_slot.unwrap_or(usize::MAX),
+                    rope_delta: s.rope_delta,
+                };
+                if let Some(mut l) = self.exec.forward_multi_slot(&[step])? {
+                    slots[idx].logits = l.swap_remove(0);
+                    slots[idx].eval_len = slots[idx].tokens.len();
+                    done = true;
+                }
+            }
+            if !done {
+                self.forward_one_slot(&mut slots[idx])?;
+            }
         }
 
         Ok(slots.iter().map(|s| s.done).collect())

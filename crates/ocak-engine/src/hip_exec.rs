@@ -325,6 +325,15 @@ fn upload_weight(
     })
 }
 
+/// An untied `token_embd.weight` is only gathered (one row per token), never multiplied, so a large one
+/// lives in host-mapped GTT instead of taking 400-550 MiB of VRAM.
+fn embd_in_gtt(g: &GgufFile, cfg: &ModelConfig) -> bool {
+    const MIN_BYTES: usize = 64 << 20;
+    !cfg.tied_output
+        && std::env::var("OCAK_EMBD_VRAM").is_err()
+        && g.tensor("token_embd.weight").is_some_and(|ti| g.tensor_data(ti).len() >= MIN_BYTES)
+}
+
 fn req_tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineError> {
     g.tensor(name).ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))
 }
@@ -383,7 +392,9 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
             total += raw_sz(&p(s));
         }
     }
-    total += raw_sz("token_embd.weight");
+    if !embd_in_gtt(g, cfg) {
+        total += raw_sz("token_embd.weight");
+    }
     total += f32_sz(&cfg.output_norm_name);
     total += f32_sz("rope_freqs.weight") + 256; // + the trailing magnitude-scale element
     if cfg.rope_linear_factor != 1.0 {
@@ -619,7 +630,25 @@ impl HipExec {
             });
         }
 
-        let embd = upload_weight(&mut slab, &g, req_tensor(&g, "token_embd.weight")?, hdmd)?;
+        let embd = if embd_in_gtt(&g, &cfg) {
+            let ti = req_tensor(&g, "token_embd.weight")?;
+            let ty = hip_wtype(ti.ty)?;
+            let buf = Arc::new(
+                ctx.host_mapped_buffer_from_slice(g.tensor_data(ti))
+                    .map_err(|e| EngineError::Backend(e.to_string()))?,
+            );
+            let hadamard = hdmd.is_some_and(|h| h.needs_forward(&ti.name));
+            HipWeight {
+                buf,
+                ty,
+                k: ti.n_cols() as u32,
+                m: ti.n_rows() as u32,
+                hadamard,
+                gdn_v_perm: false,
+            }
+        } else {
+            upload_weight(&mut slab, &g, req_tensor(&g, "token_embd.weight")?, hdmd)?
+        };
         let out_norm = upload_f32(&mut slab, &g, &cfg.output_norm_name)?;
         let rope_factors = if let Some(f) = cfg.rope_factor_table(&g) {
             slab.alloc_and_upload(bytemuck::cast_slice(&f))?
@@ -726,7 +755,7 @@ impl HipExec {
             .alloc_buffer(kv_total.max(16))
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let pt_buf = ctx
-            .alloc_buffer(n_pages.max(16) * 4)
+            .alloc_buffer((n_pages * 8).max(16) * 4)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
 
         let max_k = cfg.n_embd.max(cfg.n_ff).max(q_dim).max(max_v_dim);
@@ -830,7 +859,8 @@ impl HipExec {
             q8_kv,
             pt_buf,
             pt_last: Vec::new(),
-            max_pages: n_pages,
+            // Slots sharing a prefix repeat its pages, so packed tables can exceed n_pages.
+            max_pages: n_pages * 8,
             toks_buf: ctx.alloc_buffer(pb * 4).map_err(|e| EngineError::Backend(e.to_string()))?,
             x: mk_f32(cfg.n_embd * pb)?,
             xn: mk_f32(cfg.n_embd * pb)?,

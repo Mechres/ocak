@@ -20,6 +20,18 @@ pub fn agent() -> ureq::Agent {
         .into()
 }
 
+/// Client for `ocak chat`: a cold model load plus a long prefill can take minutes before the
+/// first response byte, so the response timeout is far longer than for downloads.
+pub fn chat_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(1800)))
+        .user_agent("ocak")
+        .build()
+        .into()
+}
+
 /// What a pull spec resolves to.
 #[derive(Debug, PartialEq)]
 pub enum Spec {
@@ -216,7 +228,9 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
         if size > 0 { format!(" ({})", human(size)) } else { String::new() }
     );
     let mut req = agent.get(&url);
-    if let Some(t) = &token {
+    // Only send the token to Hugging Face over https (never to arbitrary or plaintext hosts).
+    let hf_host = url.starts_with("https://huggingface.co/") || url.starts_with("https://hf.co/");
+    if let (Some(t), true) = (&token, hf_host) {
         req = req.header("Authorization", &format!("Bearer {t}"));
     }
     if have > 0 {

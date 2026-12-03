@@ -65,7 +65,14 @@ pub enum TemplateFamily {
 /// `if enable_thinking is defined and enable_thinking is true` -> `<think>\n`, otherwise an empty
 /// think block). Such models skip reasoning unless the prompt opens the block.
 pub fn opens_think_on_request(chat_template: Option<&str>) -> bool {
-    chat_template.is_some_and(|t| t.contains("enable_thinking is true") && t.contains("'<think>\\n'"))
+    chat_template.is_some_and(|t| {
+        if t.contains("enable_thinking is true") && t.contains("'<think>\\n'") {
+            return true;
+        }
+        // Qwen3.8-style: `enable_thinking is false` -> empty think block, `else` -> open `<think>\n`.
+        let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+        compact.contains("enable_thinkingisfalse") && compact.contains("{%-else%}<think>{%-endif%}")
+    })
 }
 
 pub fn detect_family(chat_template: Option<&str>) -> TemplateFamily {
@@ -701,6 +708,9 @@ mod think_tests {
         assert!(opens_think_on_request(Some(qwen35)));
         let qwen3 = "{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}";
         assert!(!opens_think_on_request(Some(qwen3)));
+        let qwen38 =
+            "{%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{%- else %}<think>\n{%- endif %}";
+        assert!(opens_think_on_request(Some(qwen38)));
         assert!(!opens_think_on_request(None));
     }
 
