@@ -2617,7 +2617,7 @@ impl InklingExec {
         let (b_gu, wt_gu) = p.exps.gpu_gu.as_ref().unwrap();
         let (b_dn, wt_dn) = p.exps.gpu_dn.as_ref().unwrap();
         let (gu_buf, dn_buf) = match &bb.stage {
-            Some((sg, sd)) if p.exps.gtt => {
+            Some((sg, sd)) if p.exps.gtt && b >= 32 => {
                 rec.copy_buf_bytes(b_gu, sg, (p.exps.gu_stride * self.n_expert) as u64);
                 rec.copy_buf_bytes(b_dn, sd, (p.exps.dn_stride * self.n_expert) as u64);
                 (sg, sd)
