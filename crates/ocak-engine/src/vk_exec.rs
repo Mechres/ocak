@@ -2981,7 +2981,7 @@ impl VkExec {
             }
             if self.stats_every > 0 {
                 self.stats_tokens += 1;
-                if self.stats_tokens % self.stats_every == 0 {
+                if self.stats_tokens.is_multiple_of(self.stats_every) {
                     self.print_expert_cache_stats();
                 }
             }
