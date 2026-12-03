@@ -2116,6 +2116,13 @@ fn proj_regions(p: &PhysLayer, pb: usize) -> [u64; 8] {
     [o_q, o_k, o_v, o_r, o_s, o_g, o_kd, o_vd]
 }
 
+/// Upper bound on block-boundary norms alive at once in a batched traversal: one per `block_size`-th
+/// physical layer, plus the core layers revisited by a pass (the count resets to the prelude's each pass).
+fn max_block_norms(n_phys: usize, core_span: usize, block_size: usize) -> usize {
+    let bs = block_size.max(1);
+    n_phys.div_ceil(bs) + core_span.div_ceil(bs) + 1
+}
+
 fn proj_total(p: &PhysLayer) -> usize {
     p.wq.m
         + p.wk.m
@@ -2170,6 +2177,7 @@ impl InklingExec {
         let pb = self.pb;
         let ne = self.n_embd;
         let nu = self.n_expert_used;
+        let max_blk = max_block_norms(self.phys.len(), self.core_end - self.core_start, self.block_size);
         let rank = gp.ctrl_rank as usize;
         let kv_dim = gp.kv_dim;
         let n_head_max = self.phys.iter().map(|p| p.n_head).max().unwrap_or(1);
@@ -2182,8 +2190,8 @@ impl InklingExec {
                 prelude_cur: mk(pb * ne)?,
                 bank_out: mk(pb * ne)?,
                 ffn_inp: mk(pb * ne)?,
-                blocks_norm: mk(16 * pb * ne)?,
-                bank_norm: mk(16 * pb * ne)?,
+                blocks_norm: mk(max_blk * pb * ne)?,
+                bank_norm: mk(max_blk * pb * ne)?,
                 inputs: mk(3 * pb * ne)?,
                 in_norm: mk(3 * pb * ne)?,
                 msgs: mk(4 * pb * ne)?,

@@ -519,6 +519,7 @@ impl InklingHipExec {
         ffn_post_hist.zero().map_err(map_e)?;
 
         let pb = INK_HIP_PB;
+        let max_blk = (n_phys.div_ceil(block_size.max(1)) + (core_end - core_start).div_ceil(block_size.max(1)) + 1).max(1);
         let n_head_max = phys.iter().map(|p| p.n_head).max().unwrap_or(24);
         let proj_max = phys.iter().map(proj_total).max().unwrap_or(1);
         let max_k = (2 * n_embd).max(n_head_max * head_dim).max(n_expert_used * n_ff_exp).max(n_ff_exp);
@@ -535,8 +536,8 @@ impl InklingHipExec {
             prelude_cur: mk_f32(pb * n_embd)?,
             bank_out: mk_f32(pb * n_embd)?,
             ffn_inp: mk_f32(pb * n_embd)?,
-            blocks_norm: mk_f32(16 * pb * n_embd)?,
-            bank_norm: mk_f32(16 * pb * n_embd)?,
+            blocks_norm: mk_f32(max_blk * pb * n_embd)?,
+            bank_norm: mk_f32(max_blk * pb * n_embd)?,
             inputs_buf: mk_f32(3 * pb * n_embd)?,
             in_norm_buf: mk_f32(3 * pb * n_embd)?,
             msgs_buf: mk_f32(4 * pb * n_embd)?,
