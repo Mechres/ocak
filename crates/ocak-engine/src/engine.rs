@@ -251,6 +251,8 @@ pub struct NativeEngine {
     vram_bytes: u64,
     kv_cache_path: Option<PathBuf>,
     kv_cache_loaded: bool,
+    /// The disk KV cache, read once and kept resident so every request can restore its own prefix.
+    kv_file: Option<KvFileCache>,
     model_path: PathBuf,
     model_len: u64,
 }
@@ -601,6 +603,7 @@ impl NativeEngine {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
             kv_cache_loaded: false,
+            kv_file: None,
             model_len: g.file_len(),
             model_path,
         })
@@ -667,6 +670,7 @@ impl NativeEngine {
     pub fn set_kv_cache_file(&mut self, path: Option<PathBuf>) {
         self.kv_cache_path = path;
         self.kv_cache_loaded = false;
+        self.kv_file = None;
     }
     /// Whether several requests can be decoded together (dense models; hybrid models when the
     /// executor keeps per-sequence recurrent state).
@@ -774,32 +778,43 @@ impl NativeEngine {
         )
     }
 
-    /// Restores the longest cached chain of prefix pages that matches the beginning of `tokens`.
-    /// Pages are restored in depth order (16, 32, ... tokens) and inserted as one radix chain, so
-    /// every page lands under the node for its own token range; restoring stops at the first
-    /// missing depth.
+    /// Restores cached prefix pages beyond what the radix tree already holds for `tokens` (the cache keys of the
+    /// prompt: the tokens, or the image-aware keys). Pages are restored in depth order (16, 32, ... tokens) and
+    /// inserted as one radix chain, so every page lands under the node for its own token range; restoring stops
+    /// at the first missing depth. The file is read once and kept resident; returns the pages restored.
     pub fn load_kv_cache(&mut self, path: &Path, tokens: &[u32]) -> Result<usize, EngineError> {
         if self.cfg.is_hybrid || !self.kv_geometry_uniform() {
             // Hybrid models never reuse KV prefixes (their recurrent state is not cached); mixed-geometry
             // models (Gemma 4) have no uniform page layout to restore into.
             return Ok(0);
         }
-        let cache = KvFileCache::open(path, 512 * 1024 * 1024, &self.kv_cache_id());
-        if cache.is_empty() {
+        if !self.kv_cache_loaded {
+            self.kv_cache_loaded = true;
+            let cache = KvFileCache::open(path, 512 * 1024 * 1024, &self.kv_cache_id());
+            eprintln!("ocak: KV cache {} entries from {}", cache.len(), path.display());
+            self.kv_file = Some(cache);
+        }
+        if self.kv_file.as_ref().is_none_or(|c| c.is_empty()) {
             return Ok(0);
         }
         let kv_dim = self.cfg.kv_dim();
         let per_layer = 2 * PAGE_TOKENS * kv_dim;
         let mut page = vec![0f32; per_layer * self.cfg.n_kv_layers];
-        let mut chain = Vec::new();
         // Leave the last token to the forward pass (it needs logits), like prefix matching does.
         let max_depth = tokens.len().saturating_sub(1) / PAGE_TOKENS;
+        // Pages the radix tree already has (these hold a reference, so allocation never evicts them).
+        let pm = self.pager.match_prefix(&tokens[..max_depth * PAGE_TOKENS]);
+        let have = pm.pages.len();
+        let mut chain = pm.pages;
         let mut result = Ok(());
-        for depth in 1..=max_depth {
-            if !cache.get(&tokens[..depth * PAGE_TOKENS], &mut page) {
+        for depth in have + 1..=max_depth {
+            let hit = self
+                .kv_file
+                .as_ref()
+                .is_some_and(|c| c.get(&tokens[..depth * PAGE_TOKENS], &mut page));
+            if !hit {
                 break;
             }
-            // Pages already in `chain` hold a reference, so allocation never evicts them.
             let Some(pid) = self.pager.alloc_page() else { break };
             chain.push(pid);
             for layer in 0..self.cfg.n_kv_layers {
@@ -817,16 +832,11 @@ impl NativeEngine {
                 break;
             }
         }
-        let restored = chain.len();
+        let restored = chain.len() - have;
         if restored > 0 {
-            self.pager.insert_prefix(&tokens[..restored * PAGE_TOKENS], &chain);
-            self.pager.release(&chain);
+            self.pager.insert_prefix(&tokens[..chain.len() * PAGE_TOKENS], &chain);
         }
-        eprintln!(
-            "ocak: KV cache {} entries, restored {restored} pages for a {}-token prompt",
-            cache.len(),
-            tokens.len()
-        );
+        self.pager.release(&chain);
         result.map(|_| restored)
     }
 
@@ -841,6 +851,7 @@ impl NativeEngine {
         self.rec.clear();
         self.pager_epoch = self.pager_epoch.wrapping_add(1);
         self.kv_cache_loaded = false;
+        self.kv_file = None;
     }
 
     /// Evaluates `tokens` and returns `(logits, final_hidden)` (used by MTP drafter verification).
@@ -1012,13 +1023,11 @@ impl NativeEngine {
             Vec::new()
         };
         if let Some(path) = self.kv_cache_path.clone() {
-            if !self.kv_cache_loaded {
-                self.kv_cache_loaded = true;
-                match self.load_kv_cache(&path, &tokens) {
-                    Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
-                    Ok(_) => {}
-                    Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
-                }
+            let keys = if has_images { &cache_keys } else { &tokens };
+            match self.load_kv_cache(&path, keys) {
+                Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
+                Ok(_) => {}
+                Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
             }
         }
 
@@ -1887,13 +1896,10 @@ impl NativeEngine {
             );
         }
         if let Some(path) = self.kv_cache_path.clone() {
-            if !self.kv_cache_loaded {
-                self.kv_cache_loaded = true;
-                match self.load_kv_cache(&path, &tokens) {
-                    Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
-                    Ok(_) => {}
-                    Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
-                }
+            match self.load_kv_cache(&path, &tokens) {
+                Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
+                Ok(_) => {}
+                Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
             }
         }
         let rec_slot = if self.cfg.is_hybrid {
