@@ -984,6 +984,104 @@ void NAME( \
     } \
 }
 
+
+#define DEFINE_QMMG_S16X2(NAME, UNPACK) \
+extern "C" __global__ __launch_bounds__(256, 2) \
+void NAME( \
+    const u8* __restrict__ w, const u32* __restrict__ xq, const f32x4* __restrict__ xsc, \
+    float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ list, \
+    u32 y_off, u32 k, u32 m, u32 row_bytes, u32 x_div, u64 slice_bytes, \
+    u32 n_groups, u32 cols, u32 use_list, u32 cap \
+) { \
+    __shared__ __align__(16) u32 ws[2][8 * 68]; /* [k word][row], rows skewed 4 words: 16-byte reads, conflict-free */ \
+    __shared__ u32 xs[2][32 * 9]; \
+    __shared__ float wsd[2][2 * 64]; \
+    __shared__ float xsd[2][32]; \
+    u32 g = blockIdx.y; \
+    u32 col0 = blockIdx.z * 32u; \
+    u32 cnt = (use_list != 0u) ? list[g] : cols; \
+    if (col0 >= cnt) return; \
+    u32 lid = threadIdx.x; \
+    u32 row0 = blockIdx.x * 64u; \
+    u32 ld_row = lid >> 2; u32 ld_part = lid & 3u; \
+    const u8* wg = w + (u64)g * slice_bytes; \
+    const u8* wr = wg + (u64)min(row0 + ld_row, m - 1u) * row_bytes; \
+    u32 x_col = lid >> 3; u32 x_word = lid & 7u; \
+    u32 kblocks = k >> 5; \
+    u32 c_clamped = min(col0 + x_col, cnt - 1u); \
+    u32 entry_ld = (use_list != 0u) ? list[n_groups + g * cap + c_clamped] : (c_clamped * n_groups + g); \
+    u32 xblk0 = (entry_ld / x_div) * kblocks; \
+    u32 tx = lid & 15u; u32 ty = lid >> 4; \
+    float acc[2][4]; \
+    _Pragma("unroll") \
+    for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
+    /* Two 32-element blocks per barrier pair, both prefetched into registers one iteration ahead; the */ \
+    /* accumulation order (block kb, then kb+1) is unchanged. kblocks is even for this kernel. */ \
+    u32 qa0, qa1, qb0, qb1; float pda, pdb; \
+    u32 xwa, xwb; float xda, xdb; \
+    UNPACK(wr, tbl, ld_part * 8u, qa0, qa1, pda); \
+    UNPACK(wr, tbl, 32u + ld_part * 8u, qb0, qb1, pdb); \
+    xwa = xq[xblk0 * 8u + x_word]; xda = xsc[xblk0].x; \
+    xwb = xq[(xblk0 + 1u) * 8u + x_word]; xdb = xsc[xblk0 + 1u].x; \
+    for (u32 kb = 0u; kb < kblocks; kb += 2u) { \
+        ws[0][(ld_part * 2u) * 68u + ld_row] = qa0; \
+        ws[0][(ld_part * 2u + 1u) * 68u + ld_row] = qa1; \
+        ws[1][(ld_part * 2u) * 68u + ld_row] = qb0; \
+        ws[1][(ld_part * 2u + 1u) * 68u + ld_row] = qb1; \
+        if ((ld_part & 1u) == 0u) { \
+            wsd[0][(ld_part >> 1) * 64u + ld_row] = pda; \
+            wsd[1][(ld_part >> 1) * 64u + ld_row] = pdb; \
+        } \
+        xs[0][x_col * 9u + x_word] = xwa; \
+        xs[1][x_col * 9u + x_word] = xwb; \
+        if (x_word == 0u) { xsd[0][x_col] = xda; xsd[1][x_col] = xdb; } \
+        if (kb + 2u < kblocks) { \
+            UNPACK(wr, tbl, ((kb + 2u) << 5) + ld_part * 8u, qa0, qa1, pda); \
+            UNPACK(wr, tbl, ((kb + 3u) << 5) + ld_part * 8u, qb0, qb1, pdb); \
+            xwa = xq[(xblk0 + kb + 2u) * 8u + x_word]; xda = xsc[xblk0 + kb + 2u].x; \
+            xwb = xq[(xblk0 + kb + 3u) * 8u + x_word]; xdb = xsc[xblk0 + kb + 3u].x; \
+        } \
+        lds_barrier(); \
+        _Pragma("unroll") \
+        for (u32 half_ = 0u; half_ < 2u; half_++) { \
+            u32 wv[4][8]; \
+            _Pragma("unroll") \
+            for (u32 w_ = 0u; w_ < 8u; w_++) { \
+                u32x4 t_ = *(const u32x4*)&ws[half_][w_ * 68u + tx * 4u]; \
+                wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
+            } \
+            _Pragma("unroll") \
+            for (u32 j = 0u; j < 2u; j++) { \
+                const u32* xp = &xs[half_][(ty * 2u + j) * 9u]; \
+                float dx = xsd[half_][ty * 2u + j]; \
+                _Pragma("unroll") \
+                for (u32 i = 0u; i < 4u; i++) { \
+                    const u32* wp = wv[i]; \
+                    i32 s0 = sdot4_zero(wp[0], xp[0]); \
+                    s0 = sdot4(wp[1], xp[1], s0); s0 = sdot4(wp[2], xp[2], s0); s0 = sdot4(wp[3], xp[3], s0); \
+                    i32 s1 = sdot4_zero(wp[4], xp[4]); \
+                    s1 = sdot4(wp[5], xp[5], s1); s1 = sdot4(wp[6], xp[6], s1); s1 = sdot4(wp[7], xp[7], s1); \
+                    float d0 = wsd[half_][tx * 4u + i], d1 = wsd[half_][64u + tx * 4u + i]; \
+                    acc[j][i] = __fmaf_rn(dx, __fmaf_rn(d0, (float)s0, d1 * (float)s1), acc[j][i]); \
+                } \
+            } \
+        } \
+        lds_barrier(); \
+    } \
+    _Pragma("unroll") \
+    for (u32 j = 0u; j < 2u; j++) { \
+        u32 c = col0 + ty * 2u + j; \
+        if (c < cnt) { \
+            u32 entry = (use_list != 0u) ? list[n_groups + g * cap + c] : (c * n_groups + g); \
+            _Pragma("unroll") \
+            for (u32 i = 0u; i < 4u; i++) { \
+                u32 r = row0 + tx * 4u + i; \
+                if (r < m) y[(u64)y_off + (u64)entry * m + r] = acc[j][i]; \
+            } \
+        } \
+    } \
+}
+
 #define DEFINE_QMMG_MIN(NAME, UNPACK) \
 extern "C" __global__ __launch_bounds__(256, 2) \
 void NAME( \
@@ -1062,6 +1160,7 @@ void NAME( \
 }
 
 DEFINE_QMMG_S16(qmmg_nvfp4, dqi8_moe_nvfp4)
+DEFINE_QMMG_S16X2(qmmg_nvfp4_x2, dqi8_moe_nvfp4)
 DEFINE_QMMG_NOMIN(qmmg_iq3_xxs, dqi8_moe_iq3_xxs)
 DEFINE_QMMG_NOMIN(qmmg_iq3_s, dqi8_moe_iq3_s)
 DEFINE_QMMG_NOMIN(qmmg_q8_0, dqi8_moe_q8_0)
@@ -2847,6 +2946,7 @@ pub struct HipMoeOps {
     qmv_id_q8_0: HipFunction,
     qmm_grouped_any: HipFunction,
     qmmg_nvfp4: HipFunction,
+    qmmg_nvfp4_x2: HipFunction,
     qmmg_iq3_xxs: HipFunction,
     qmmg_iq3_s: HipFunction,
     qmmg_q8_0: HipFunction,
@@ -2906,6 +3006,7 @@ impl HipMoeOps {
             qmv_id_q8_0: module.function("qmv_id_q8_0")?,
             qmm_grouped_any: module.function("qmm_grouped_any")?,
             qmmg_nvfp4: module.function("qmmg_nvfp4")?,
+            qmmg_nvfp4_x2: module.function("qmmg_nvfp4_x2")?,
             qmmg_iq3_xxs: module.function("qmmg_iq3_xxs")?,
             qmmg_iq3_s: module.function("qmmg_iq3_s")?,
             qmmg_q8_0: module.function("qmmg_q8_0")?,
@@ -3469,6 +3570,7 @@ impl HipMoeOps {
         cols: u32,
     ) -> Result<bool, HipError> {
         let func = match ty {
+            HipWType::NVFP4 if (k / 32) % 2 == 0 && std::env::var_os("OCAK_HIP_QMMG_X1").is_none() => &self.qmmg_nvfp4_x2,
             HipWType::NVFP4 => &self.qmmg_nvfp4,
             HipWType::IQ3XXS => &self.qmmg_iq3_xxs,
             HipWType::IQ3S => &self.qmmg_iq3_s,
