@@ -10,7 +10,17 @@ use ocak_gguf::{GgmlType, GgufFile, TensorInfo};
 use ocak_hip::{HipBuffer, HipContext, HipDenseOps, HipGraphExec, HipIqKernels, HipKernels, HipMoeOps, HipStream, HipWType};
 use std::sync::Arc;
 
-const INK_HIP_PB: usize = 256;
+/// Prefill chunk (tokens per batched forward). Every chunk re-stages each host-resident expert layer
+/// over PCIe, so larger chunks prefill faster (512: +43% on a 3.2k prompt; 1024 is slower again) but
+/// cost scratch VRAM and ring slots. `OCAK_HIP_INK_PB` overrides the default; when the scratch does not
+/// fit, loading falls back to `INK_HIP_PB_MIN`.
+const INK_HIP_PB_DEFAULT: usize = 512;
+const INK_HIP_PB_MIN: usize = 256;
+static INK_HIP_PB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(INK_HIP_PB_MIN);
+
+fn ink_hip_pb() -> usize {
+    INK_HIP_PB.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 struct HipMat {
     buf: HipBuffer,
@@ -224,6 +234,23 @@ fn proj_total(p: &InkHipPhys) -> usize {
 
 impl InklingHipExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize, n_cpu_moe: usize) -> Result<Self, EngineError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let want = std::env::var("OCAK_HIP_INK_PB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(INK_HIP_PB_DEFAULT, |v| v.clamp(64, 2048) / 64 * 64);
+        INK_HIP_PB.store(want, Relaxed);
+        match Self::new_impl(Arc::clone(&g), max_ctx, n_cpu_moe) {
+            Err(e) if want > INK_HIP_PB_MIN => {
+                eprintln!("ocak: inkling HIP: {want}-token prefill chunks do not fit ({e}); using {INK_HIP_PB_MIN}");
+                INK_HIP_PB.store(INK_HIP_PB_MIN, Relaxed);
+                Self::new_impl(g, max_ctx, n_cpu_moe)
+            }
+            r => r,
+        }
+    }
+
+    fn new_impl(g: Arc<GgufFile>, max_ctx: usize, n_cpu_moe: usize) -> Result<Self, EngineError> {
         let req_u = |s: &str| {
             g.arch_u64(s)
                 .ok_or_else(|| EngineError::Unsupported(format!("missing inkling2_loop.{s}")))
@@ -500,7 +527,7 @@ impl InklingHipExec {
             // A prefill chunk writes INK_HIP_PB keys before attending, so the ring must hold
             // the window plus a full chunk (same as inkling_exec.rs).
             let cap = if phys[ip].is_swa {
-                max_ctx.min(n_swa + 16 + INK_HIP_PB)
+                max_ctx.min(n_swa + 16 + ink_hip_pb())
             } else {
                 max_ctx
             };
@@ -520,7 +547,7 @@ impl InklingHipExec {
         attn_post_hist.zero().map_err(map_e)?;
         ffn_post_hist.zero().map_err(map_e)?;
 
-        let pb = INK_HIP_PB;
+        let pb = ink_hip_pb();
         let max_blk = (n_phys.div_ceil(block_size.max(1)) + (core_end - core_start).div_ceil(block_size.max(1)) + 1).max(1);
         let n_head_max = phys.iter().map(|p| p.n_head).max().unwrap_or(24);
         let proj_max = phys.iter().map(proj_total).max().unwrap_or(1);
@@ -1633,7 +1660,7 @@ impl Executor for InklingHipExec {
         }
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let end = (offset + INK_HIP_PB).min(tokens.len());
+            let end = (offset + ink_hip_pb()).min(tokens.len());
             let is_last = end == tokens.len();
             self.run_chunk(
                 &tokens[offset..end],
