@@ -345,11 +345,11 @@ impl NativeEngine {
         let page_bytes = if cfg.arch == "xing4_0" {
             let x = crate::xing_exec::XingConfig::from_gguf(&g)?;
             let hd = x.kv_rank + x.n_rot;
-            if matches!(opts.backend, BackendKind::Hip) {
+            // Both GPU pipelines keep the MLA latent cache in VRAM as FP16 (the Vulkan host f32 copy is
+            // only built for the CPU fallback), so budget it against free VRAM.
+            if matches!(opts.backend, BackendKind::Hip | BackendKind::Vulkan) {
                 PAGE_TOKENS as u64 * x.n_layer as u64 * hd as u64 * 2
             } else {
-                // Vulkan Xing keeps its KV in host f32 when experts are offloaded, so budget
-                // against available system RAM instead of VRAM.
                 host_budget = true;
                 PAGE_TOKENS as u64 * x.n_layer as u64 * hd as u64 * 4
             }
