@@ -5,6 +5,7 @@
 //   state[1 .. 1+E)               = table: slot + 1 of expert e, 0 when not resident
 //   state[1+E .. 1+E+S)           = owner: expert + 1 held by slot s, 0 when empty
 //   state[1+E+S .. 1+E+2S)        = stamp: clock of the slot's last use
+//   state[1+E+2S], state[1+E+2S+1] = running totals of hits and misses (diagnostics)
 //   misses[0]                     = number of misses, then (expert, slot) pairs to copy in
 // Single workgroup of 128 threads (S <= 128, n_used <= 32). Slots used by this call are never evicted
 // by it, so S must be >= n_used.
@@ -85,5 +86,8 @@ void main() {
     if (tid == 0u) {
         misses[0] = nm;
         state[0] = clk;
+        // Running totals for diagnostics: lookups served from the cache, and misses.
+        state[stp + pc.n_slots] += pc.n_used - nm;
+        state[stp + pc.n_slots + 1u] += nm;
     }
 }

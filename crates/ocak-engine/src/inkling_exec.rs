@@ -807,7 +807,7 @@ impl InklingExec {
                 let _ = (b_gu, b_dn);
                 if ex.gu_stride % 16 == 0 && ex.dn_stride % 16 == 0 {
                     let n = cache_slots;
-                    let st_words = 1 + n_expert + 2 * n;
+                    let st_words = 1 + n_expert + 2 * n + 2;
                     if let (Ok(gu), Ok(dn), Ok(state)) = (
                         c.create_device_buffer((n * ex.gu_stride) as u64),
                         c.create_device_buffer((n * ex.dn_stride) as u64),

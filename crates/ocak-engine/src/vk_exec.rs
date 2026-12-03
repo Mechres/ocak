@@ -203,6 +203,9 @@ impl ExpertTrace {
 pub struct VkExec {
     ctx: Arc<VkContext>,
     expert_trace: Option<ExpertTrace>,
+    /// `OCAK_EXPERT_STATS=N`: print the expert cache's hit/miss totals every N decoded tokens.
+    stats_every: usize,
+    stats_tokens: usize,
     /// Expert-cache scratch: slot per routed id, and the (expert, slot) list of misses.
     cache_slot_ids: Buffer,
     cache_misses: Buffer,
@@ -961,7 +964,10 @@ impl VkExec {
         let cache_misses = ctx
             .create_device_buffer(((1 + 2 * crate::expert_cache::MAX_IDS) * 4) as u64)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let stats_every = std::env::var("OCAK_EXPERT_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         Ok(Self {
+            stats_every,
+            stats_tokens: 0,
             expert_trace,
             cache_slot_ids,
             cache_misses,
@@ -2061,6 +2067,26 @@ impl VkExec {
 }
 
 impl VkExec {
+    fn print_expert_cache_stats(&self) {
+        let Some(m) = self.cfg.moe.as_ref() else { return };
+        let (mut hits, mut misses, mut layers) = (0u64, 0u64, 0usize);
+        let mut per_layer = Vec::new();
+        for (i, l) in self.layers.iter().enumerate() {
+            if let Some(cache) = l.moe.as_ref().and_then(|mo| mo.cache.as_ref()) {
+                let (h, ms) = cache.stats(&self.ctx, m.n_expert);
+                hits += h;
+                misses += ms;
+                layers += 1;
+                per_layer.push(format!("{i}:{:.0}", 100.0 * ms as f64 / (h + ms).max(1) as f64));
+            }
+        }
+        eprintln!(
+            "ocak: expert cache stats: {layers} cached layers, {hits} hits, {misses} misses, miss rate {:.1}% (per-layer miss %: {})",
+            100.0 * misses as f64 / (hits + misses).max(1) as f64,
+            per_layer.join(" ")
+        );
+    }
+
     /// Routed-experts FFN of one layer: `o = sum_i w_i * down_i(swiglu(gate_i(xn), up_i(xn)))` for the `n_used`
     /// experts picked per token by the softmax router. Reads `self.xn`, writes `self.o` (`batch` rows).
     fn record_moe_ffn(&self, rec: &mut ocak_vk::Recorder<'_>, l: &VkLayer, moe: &VkMoe, batch: u32) {
@@ -2952,6 +2978,12 @@ impl VkExec {
             rec.finish_and_read(&mut reads).map_err(|e| EngineError::Backend(e.to_string()))?;
             if let Some(tr) = self.expert_trace.as_mut() {
                 tr.write(&ids, c);
+            }
+            if self.stats_every > 0 {
+                self.stats_tokens += 1;
+                if self.stats_tokens % self.stats_every == 0 {
+                    self.print_expert_cache_stats();
+                }
             }
         }
         if out.logits && gpu_argmax {

@@ -77,7 +77,7 @@ impl ExpertCache {
             .iter()
             .map(|&b| ctx.create_device_buffer(b * slots as u64).ok())
             .collect::<Option<Vec<_>>>()?;
-        let words = 1 + n_expert + 2 * slots;
+        let words = 1 + n_expert + 2 * slots + 2;
         let state = ctx.create_device_buffer((words * 4) as u64).ok()?;
         ctx.upload(&state, 0, &vec![0u8; words * 4]).ok()?;
         Some(Self {
@@ -85,6 +85,14 @@ impl ExpertCache {
             state,
             slots: slots as u32,
         })
+    }
+
+    /// Running (hits, misses) of this layer's lookups (diagnostics; reads the GPU state).
+    pub fn stats(&self, ctx: &Arc<VkContext>, n_expert: usize) -> (u64, u64) {
+        let mut c = [0u32; 2];
+        let off = ((1 + n_expert + 2 * self.slots as usize) * 4) as u64;
+        let _ = ctx.download(&self.state, off, bytemuck::cast_slice_mut(&mut c));
+        (c[0] as u64, c[1] as u64)
     }
 
     /// Records the lookup and copies for `count` routed ids (`ids`): afterwards `slot_ids` holds each id's slot and

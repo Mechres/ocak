@@ -170,7 +170,7 @@ impl<'a> Recorder<'a> {
     }
 
     /// Maps one layer use's routed `ids` to slots of that layer's expert cache (LRU, see moe_cache_resolve.comp
-    /// for the `state` layout, which needs `1 + n_expert + 2 * n_slots` u32s) and lists the misses in `misses`
+    /// for the `state` layout, which needs `1 + n_expert + 2 * n_slots + 2` u32s) and lists the misses in `misses`
     /// (`1 + 2 * n_used` u32s).
     pub fn moe_cache_resolve(
         &mut self,
