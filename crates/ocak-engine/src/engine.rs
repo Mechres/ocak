@@ -1058,8 +1058,10 @@ impl NativeEngine {
             }
         } else if cache_n < prompt_len {
             let snap_points = self.plan_snap_points(&tokens, cache_n);
-            let collect_mtp = use_mtp && cache_n == 0 && prompt_len >= 2;
-            let win_start = prompt_len.saturating_sub(256);
+            // Warm the drafter on the evaluated suffix only: a prefix-cache hit has no hidden rows for the
+            // cached part, but the drafter's window is the last 256 tokens anyway.
+            let collect_mtp = use_mtp && prompt_len >= 2 && prompt_len - cache_n >= 2;
+            let win_start = prompt_len.saturating_sub(256).max(cache_n);
             let mut tail_rows: Vec<Vec<f32>> = Vec::new();
             let mut rows_ok = collect_mtp;
             let mut seg_start = cache_n;
