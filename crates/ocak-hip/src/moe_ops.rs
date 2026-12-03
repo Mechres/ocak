@@ -928,14 +928,24 @@ void NAME( \
     float acc[2][4]; \
     _Pragma("unroll") \
     for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
+    /* Register prefetch (as DEFINE_QMMG_NOMIN): block kb+1 is fetched and dequantized while block kb is */ \
+    /* multiplied; same summation order. */ \
+    u32 q0, q1; float pd; \
+    u32 xw = 0u; float xd = 0.0f; \
+    UNPACK(wr, tbl, ld_part * 8u, q0, q1, pd); \
+    xw = xq[xblk0 * 8u + x_word]; \
+    xd = xsc[xblk0].x; \
     for (u32 kb = 0u; kb < kblocks; kb++) { \
-        u32 q0, q1; float pd; \
-        UNPACK(wr, tbl, (kb << 5) + ld_part * 8u, q0, q1, pd); \
         ws[(ld_part * 2u) * 68u + ld_row] = q0; \
         ws[(ld_part * 2u + 1u) * 68u + ld_row] = q1; \
         if ((ld_part & 1u) == 0u) wsd[(ld_part >> 1) * 64u + ld_row] = pd; \
-        xs[x_col * 9u + x_word] = xq[(xblk0 + kb) * 8u + x_word]; \
-        if (x_word == 0u) xsd[x_col] = xsc[xblk0 + kb].x; \
+        xs[x_col * 9u + x_word] = xw; \
+        if (x_word == 0u) xsd[x_col] = xd; \
+        if (kb + 1u < kblocks) { \
+            UNPACK(wr, tbl, ((kb + 1u) << 5) + ld_part * 8u, q0, q1, pd); \
+            xw = xq[(xblk0 + kb + 1u) * 8u + x_word]; \
+            xd = xsc[xblk0 + kb + 1u].x; \
+        } \
         lds_barrier(); \
         u32 wv[4][8]; \
         _Pragma("unroll") \
