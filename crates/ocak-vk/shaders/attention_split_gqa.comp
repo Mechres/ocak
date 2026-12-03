@@ -13,6 +13,10 @@
 #ifndef NG
 #define NG 4u
 #endif
+// Data words of a head row handled per lane: NJ * 32 words * 4 elements >= head_dim (NJ = 2 covers 256).
+#ifndef NJ
+#define NJ 2u
+#endif
 layout(local_size_x = NG * 32u) in;
 layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
 layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
@@ -34,14 +38,14 @@ layout(push_constant) uniform PC {
 
 shared float sm_m[NG][GMAX];
 shared float sm_l[NG][GMAX];
-shared vec2 sm_acc[NG][128];
+shared vec4 sm_acc[NG][NJ * 32u];
 
-// Q8 pair: 16 pairs / block, 8 int8 data words + 1 f32 scale word.
-vec2 q8_pair(uint base, uint pair) {
-    uint blk = pair >> 4u;
-    vec4 qv = unpackSnorm4x8(kv[base + blk * 9u + ((pair & 15u) >> 1u)]) * 127.0;
-    float d = uintBitsToFloat(kv[base + blk * 9u + 8u]);
-    return ((pair & 1u) == 0u) ? qv.xy * d : qv.zw * d;
+// Q8 quad: the 4 int8 of data word `w` of a head row (8 data words + 1 f32 scale word per block).
+vec4 q8_quad(uint base, uint w) {
+    uint blk = w >> 3u;
+    vec4 qv = unpackSnorm4x8(kv[base + blk * 9u + (w & 7u)]);
+    float d = uintBitsToFloat(kv[base + blk * 9u + 8u]) * 127.0;
+    return qv * d;
 }
 
 void main() {
@@ -61,21 +65,22 @@ void main() {
     uint row_words = pc.n_kv_heads * head_words;
     float scale = inversesqrt(float(pc.head_dim));
 
-    vec2 qreg[GMAX][4];
-    vec2 acc[GMAX][4];
+    uint quads = pc.head_dim >> 2;
+    vec4 qreg[GMAX][NJ];
+    vec4 acc[GMAX][NJ];
     float m[GMAX];
     float l[GMAX];
     for (uint g = 0u; g < GMAX; g++) {
         uint h = h0 + min(g, group - 1u);
-        for (uint j = 0u; j < 4u; j++) {
-            uint d2 = lane + j * 32u;
-            if (d2 < half_hd) {
-                uint qb = pc.q_off + h * pc.head_dim + 2u * d2;
-                qreg[g][j] = vec2(q[qb], q[qb + 1u]);
+        for (uint j = 0u; j < NJ; j++) {
+            uint w = lane + j * 32u;
+            if (w < quads) {
+                uint qb = pc.q_off + h * pc.head_dim + 4u * w;
+                qreg[g][j] = vec4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]);
             } else {
-                qreg[g][j] = vec2(0.0);
+                qreg[g][j] = vec4(0.0);
             }
-            acc[g][j] = vec2(0.0);
+            acc[g][j] = vec4(0.0);
         }
         m[g] = -3.402823466e38;
         l[g] = 0.0;
@@ -97,24 +102,24 @@ void main() {
         uint slot2 = min(t2, c1 - 1u) & 15u;
         uint ko2 = pc.layer_kv_off + ((page2 * 2u + 0u) * 16u + slot2) * row_words + kvh * head_words;
         uint vo2 = pc.layer_kv_off + ((page2 * 2u + 1u) * 16u + slot2) * row_words + kvh * head_words;
-        vec2 kp[4];
-        vec2 vp[4];
-        vec2 kp2[4];
-        vec2 vp2[4];
-        for (uint j = 0u; j < 4u; j++) {
-            uint d2 = lane + j * 32u;
-            kp[j] = (d2 < half_hd) ? q8_pair(ko, d2) : vec2(0.0);
-            vp[j] = (d2 < half_hd) ? q8_pair(vo, d2) : vec2(0.0);
-            kp2[j] = (d2 < half_hd) ? q8_pair(ko2, d2) : vec2(0.0);
-            vp2[j] = (d2 < half_hd) ? q8_pair(vo2, d2) : vec2(0.0);
+        vec4 kp[NJ];
+        vec4 vp[NJ];
+        vec4 kp2[NJ];
+        vec4 vp2[NJ];
+        for (uint j = 0u; j < NJ; j++) {
+            uint w = lane + j * 32u;
+            kp[j] = (w < quads) ? q8_quad(ko, w) : vec4(0.0);
+            vp[j] = (w < quads) ? q8_quad(vo, w) : vec4(0.0);
+            kp2[j] = (w < quads) ? q8_quad(ko2, w) : vec4(0.0);
+            vp2[j] = (w < quads) ? q8_quad(vo2, w) : vec4(0.0);
         }
         for (uint u = 0u; u < 2u; u++) {
             if (u == 1u && !has2) break;
             float part[GMAX];
             for (uint g = 0u; g < GMAX; g++) {
-                part[g] = (u == 0u)
-                    ? dot(qreg[g][0], kp[0]) + dot(qreg[g][1], kp[1]) + dot(qreg[g][2], kp[2]) + dot(qreg[g][3], kp[3])
-                    : dot(qreg[g][0], kp2[0]) + dot(qreg[g][1], kp2[1]) + dot(qreg[g][2], kp2[2]) + dot(qreg[g][3], kp2[3]);
+                float sc = 0.0;
+                for (uint j = 0u; j < NJ; j++) sc += dot(qreg[g][j], (u == 0u) ? kp[j] : kp2[j]);
+                part[g] = sc;
             }
             for (uint g = 0u; g < GMAX; g++) {
                 if (g < group) {
@@ -124,7 +129,7 @@ void main() {
                     float alpha = exp(m[g] - m_new);
                     float p = exp(score - m_new);
                     l[g] = l[g] * alpha + p;
-                    for (uint j = 0u; j < 4u; j++) acc[g][j] = acc[g][j] * alpha + p * ((u == 0u) ? vp[j] : vp2[j]);
+                    for (uint j = 0u; j < NJ; j++) acc[g][j] = acc[g][j] * alpha + p * ((u == 0u) ? vp[j] : vp2[j]);
                     m[g] = m_new;
                 }
             }
@@ -140,9 +145,9 @@ void main() {
     // Combine the NG waves' partial states one query head at a time (sm_acc is reused).
     for (uint g = 0u; g < GMAX; g++) {
         if (g >= group) break;
-        for (uint j = 0u; j < 4u; j++) {
-            uint d2 = lane + j * 32u;
-            if (d2 < half_hd) sm_acc[g_wave][d2] = acc[g][j];
+        for (uint j = 0u; j < NJ; j++) {
+            uint w = lane + j * 32u;
+            if (w < quads) sm_acc[g_wave][w] = acc[g][j];
         }
         barrier();
         float gm = -3.402823466e38;
@@ -159,11 +164,13 @@ void main() {
             scratch[base] = gm;
             scratch[base + 1u] = L;   // L == 0 marks an empty split
         }
-        for (uint d2 = tid; d2 < half_hd; d2 += NG * 32u) {
-            vec2 r = vec2(0.0);
-            for (uint k = 0u; k < NG; k++) r += sm_acc[k][d2] * wk[k];
-            scratch[base + 2u + 2u * d2] = r.x;
-            scratch[base + 3u + 2u * d2] = r.y;
+        for (uint w = tid; w < quads; w += NG * 32u) {
+            vec4 r = vec4(0.0);
+            for (uint k = 0u; k < NG; k++) r += sm_acc[k][w] * wk[k];
+            scratch[base + 2u + 4u * w] = r.x;
+            scratch[base + 3u + 4u * w] = r.y;
+            scratch[base + 4u + 4u * w] = r.z;
+            scratch[base + 5u + 4u * w] = r.w;
         }
         barrier();
     }
