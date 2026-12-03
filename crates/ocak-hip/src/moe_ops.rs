@@ -2520,6 +2520,148 @@ void inkling_attn_merge_f16(
     o[h * 128u + d] = acc / l * gv;
 }
 
+// Prefill attention, one workgroup per (kv head, token): all `group` query heads sharing the KV head
+// read each K/V row once (16 lanes per key, coalesced), online softmax over the token's whole window,
+// sink and gate applied in-kernel. Same parameters as inkling_attn_batch_f16 (hd 128, n_rel <= 16,
+// group <= 4).
+extern "C" __global__ __launch_bounds__(256)
+void inkling_attn_batch2_f16(
+    const float* __restrict__ q,
+    const float* __restrict__ r,
+    const float* __restrict__ sinks,
+    const float* __restrict__ gate,
+    const float* __restrict__ qclip,
+    const float* __restrict__ rclip,
+    const float* __restrict__ rbias,
+    const u32* __restrict__ kcache,
+    const u32* __restrict__ vcache,
+    float* __restrict__ o,
+    u32 q_off, u32 q_stride, u32 r_off, u32 r_stride,
+    u32 s_off, u32 s_stride, u32 g_off, u32 g_stride,
+    u32 n_head, u32 n_head_kv, u32 hd, u32 n_rel, u32 n_extent,
+    u32 n_swa, u32 is_swa, u32 cap, u32 pos, u32 kv_slot_off,
+    float qk_clip, float rel_clip, float log_alpha, float log_floor
+) {
+    __shared__ float sm_m[16 * 4];
+    __shared__ float sm_l[16 * 4];
+    __shared__ float sm_acc[16 * 4 * 128];
+    u32 kvh = blockIdx.x;
+    u32 tk = blockIdx.y;
+    u32 tid = threadIdx.x;
+    u32 grp = tid >> 4;
+    u32 sub = tid & 15u;
+    u32 group = n_head / n_head_kv;
+    u32 half_kv_dim = n_head_kv * 64u;
+    u32 tpos = pos + tk;
+    float tau = 1.0f + log_alpha * logf(fmaxf(((float)tpos + 1.0f) / log_floor, 1.0f));
+    float tau_e = (is_swa == 0u) ? tau : 1.0f;
+    float scale = rsqrtf(128.0f);
+
+    float qv[4][8];
+    float rv[4];
+    float sink[4];
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        u32 h = kvh * group + min(g, group - 1u);
+        float ss = 0.0f;
+        #pragma unroll
+        for (u32 d = 0u; d < 8u; d++) {
+            u32 i = h * 128u + sub * 8u + d;
+            float v = q[q_off + tk * q_stride + i] * qclip[i];
+            qv[g][d] = v;
+            ss += v * v;
+        }
+        ss += __shfl_xor(ss, 8, 16); ss += __shfl_xor(ss, 4, 16); ss += __shfl_xor(ss, 2, 16); ss += __shfl_xor(ss, 1, 16);
+        float qn = sqrtf(ss);
+        float qf = ((qn > qk_clip) ? (qk_clip / qn) : 1.0f) * tau_e * scale;
+        #pragma unroll
+        for (u32 d = 0u; d < 8u; d++) qv[g][d] *= qf;
+        float rr = (sub < n_rel) ? r[r_off + tk * r_stride + h * n_rel + sub] * rclip[h * n_rel + sub] : 0.0f;
+        float rs = rr * rr;
+        rs += __shfl_xor(rs, 8, 16); rs += __shfl_xor(rs, 4, 16); rs += __shfl_xor(rs, 2, 16); rs += __shfl_xor(rs, 1, 16);
+        float rn = sqrtf(rs);
+        rv[g] = rr * ((rn > rel_clip) ? (rel_clip / rn) : 1.0f) * tau_e;
+        sink[g] = sinks[s_off + tk * s_stride + h];
+    }
+
+    float m[4], l[4], acc[4][8];
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        m[g] = -3.0e38f;
+        l[g] = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) acc[g][j] = 0.0f;
+    }
+
+    u32 c0 = (is_swa != 0u && tpos + 1u > n_swa) ? (tpos + 1u - n_swa) : 0u;
+    u32 c1 = tpos + 1u;
+    for (u32 tb = c0; tb < c1; tb += 16u) {
+        u32 t = tb + grp;
+        bool live = t < c1;
+        u32 tt = live ? t : c0;
+        u32 sp = (is_swa != 0u) ? (tt % cap) : tt;
+        u32 kb = kv_slot_off + sp * half_kv_dim + kvh * 64u + sub * 4u;
+        float k8[8], v8[8];
+        #pragma unroll
+        for (u32 j = 0u; j < 4u; j++) {
+            u32 pk = kcache[kb + j];
+            u32 pv = vcache[kb + j];
+            k8[2u * j] = f16_to_f32((u16)(pk & 0xFFFFu));
+            k8[2u * j + 1u] = f16_to_f32((u16)(pk >> 16));
+            v8[2u * j] = f16_to_f32((u16)(pv & 0xFFFFu));
+            v8[2u * j + 1u] = f16_to_f32((u16)(pv >> 16));
+        }
+        u32 dist = tpos - tt;
+        float rb = (sub < n_rel && dist < n_extent) ? rbias[dist * n_rel + sub] : 0.0f;
+        #pragma unroll
+        for (u32 g = 0u; g < 4u; g++) {
+            if (g >= group) break;
+            float ps = rb * rv[g];
+            #pragma unroll
+            for (u32 d = 0u; d < 8u; d++) ps = __fmaf_rn(qv[g][d], k8[d], ps);
+            ps += __shfl_xor(ps, 8, 16); ps += __shfl_xor(ps, 4, 16); ps += __shfl_xor(ps, 2, 16); ps += __shfl_xor(ps, 1, 16);
+            float sc = ps - sink[g];
+            if (live) {
+                float mn = fmaxf(m[g], sc);
+                float a = __expf(m[g] - mn);
+                float p = __expf(sc - mn);
+                l[g] = l[g] * a + p;
+                #pragma unroll
+                for (u32 d = 0u; d < 8u; d++) acc[g][d] = acc[g][d] * a + p * v8[d];
+                m[g] = mn;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        if (sub == 0u) {
+            sm_m[grp * 4u + g] = m[g];
+            sm_l[grp * 4u + g] = l[g];
+        }
+        #pragma unroll
+        for (u32 d = 0u; d < 8u; d++) sm_acc[(grp * 4u + g) * 128u + sub * 8u + d] = acc[g][d];
+    }
+    lds_barrier();
+    for (u32 i = tid; i < group * 128u; i += 256u) {
+        u32 g = i / 128u;
+        u32 d = i % 128u;
+        float M = 0.0f;
+        for (u32 q2 = 0u; q2 < 16u; q2++) M = fmaxf(M, sm_m[q2 * 4u + g]);
+        // The zero-logit sink contributes exp(0 - M) to the denominator.
+        float L = __expf(-M), A = 0.0f;
+        for (u32 q2 = 0u; q2 < 16u; q2++) {
+            float mg = sm_m[q2 * 4u + g];
+            float w = (mg > -1.0e38f) ? __expf(mg - M) : 0.0f;
+            L += sm_l[q2 * 4u + g] * w;
+            A += sm_acc[(q2 * 4u + g) * 128u + d] * w;
+        }
+        u32 h = kvh * group + g;
+        float gv = 1.0f / (1.0f + expf(-gate[g_off + tk * g_stride + h * 128u + d]));
+        o[(tk * n_head + h) * 128u + d] = A / L * gv;
+    }
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void inkling_attn_batch_f16(
     const float* __restrict__ q,
@@ -2728,6 +2870,7 @@ pub struct HipMoeOps {
     inkling_kv_store1_f16: HipFunction,
     inkling_attn_split_f16: HipFunction,
     inkling_attn_merge_f16: HipFunction,
+    inkling_attn_batch2_f16: HipFunction,
 }
 
 impl HipMoeOps {
@@ -2786,6 +2929,7 @@ impl HipMoeOps {
             inkling_kv_store1_f16: module.function("inkling_kv_store1_f16")?,
             inkling_attn_split_f16: module.function("inkling_attn_split_f16")?,
             inkling_attn_merge_f16: module.function("inkling_attn_merge_f16")?,
+            inkling_attn_batch2_f16: module.function("inkling_attn_batch2_f16")?,
             _module: module,
         })
     }
@@ -4406,6 +4550,13 @@ impl HipMoeOps {
             &mut la as *mut _ as *mut c_void,
             &mut lf as *mut _ as *mut c_void,
         ];
+        let group = n_head / n_head_kv;
+        if n_rel <= 16 && (1..=4).contains(&group) && std::env::var_os("OCAK_HIP_INK_ATTN_OLD").is_none() {
+            return unsafe {
+                self.inkling_attn_batch2_f16
+                    .launch(stream, (n_head_kv, n_tok, 1), (256, 1, 1), 0, &mut params)
+            };
+        }
         unsafe {
             self.inkling_attn_batch_f16
                 .launch(stream, (n_head, n_tok, 1), (128, 1, 1), 0, &mut params)
