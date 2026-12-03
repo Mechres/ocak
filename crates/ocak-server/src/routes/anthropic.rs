@@ -86,7 +86,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     } else {
         Vec::new()
     };
-    let dialect = tools::ToolDialect::for_family(fam);
+    let dialect = tools::ToolDialect::for_model(fam, &entry.arch);
     let tool_defs = tools::ToolChoice::parse(req.tool_choice.as_ref()).filter(tools::extract_anthropic_tools(&req.tools));
     let has_tools = !tool_defs.is_empty();
     // `thinking: {"type": "enabled", "budget_tokens": N}` caps the reasoning block.
@@ -110,7 +110,10 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     let think_opened = explicit_think && fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&entry.id);
     let mut prompt = st.render_prompt(fam, &chat_msgs, enable_thinking);
     // A model's own Jinja template may already end the prompt inside an open `<think>` (DeepSeek-R1 distills).
-    let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja && prompt.trim_end().ends_with("<think>");
+    // A template that ends the prompt inside an open reasoning block: `<think>` (DeepSeek-R1 distills) or
+    // Gemma 4's `<|channel>thought` (after a tool result with thinking on).
+    let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja
+        && (prompt.trim_end().ends_with("<think>") || prompt.trim_end().ends_with("<|channel>thought"));
     let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
     if vision_model {
@@ -202,7 +205,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
             }
             let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
             let mut gate = if call_prefix.is_empty() {
-                tools::ToolCallGate::new(has_tools)
+                tools::ToolCallGate::new(has_tools, dialect)
             } else {
                 tools::ToolCallGate::in_call()
             };

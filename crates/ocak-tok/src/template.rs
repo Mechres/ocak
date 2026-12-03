@@ -500,8 +500,24 @@ impl JinjaTemplate {
     }
 
     pub fn render(&self, messages: &[ChatMessage], add_generation_prompt: bool, enable_thinking: bool) -> Result<String, String> {
+        // `tool_declare` messages carry the request's tool definitions (OpenAI shape, as JSON) for the
+        // template's own `tools` variable; free text in them is fenced like message content.
+        let tools: Vec<serde_json::Value> = messages
+            .iter()
+            .filter(|m| m.role == "tool_declare")
+            .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
+            .flat_map(|v| match v {
+                serde_json::Value::Array(a) => a,
+                other => vec![other],
+            })
+            .map(|mut v| {
+                fence_descriptions(&mut v);
+                v
+            })
+            .collect();
         let msgs: Vec<minijinja::Value> = messages
             .iter()
+            .filter(|m| m.role != "tool_declare")
             .map(|m| {
                 let role = safe_role(&m.role);
                 let content = if self.splits_on_think && m.content.contains("</think>") {
@@ -509,9 +525,33 @@ impl JinjaTemplate {
                 } else {
                     sanitize_content(role, &m.content)
                 };
-                minijinja::context! { role => role, content => content }
+                let mut o = serde_json::Map::new();
+                o.insert("role".into(), role.into());
+                o.insert("content".into(), content.into());
+                if !m.tool_calls.is_empty() {
+                    let calls: Vec<serde_json::Value> = m
+                        .tool_calls
+                        .iter()
+                        .map(|tc| {
+                            serde_json::json!({
+                                "type": "function",
+                                "function": { "name": sanitize_content("tool", &tc.name), "arguments": fence_strings(&tc.arguments) }
+                            })
+                        })
+                        .collect();
+                    o.insert("tool_calls".into(), calls.into());
+                }
+                if let Some(n) = &m.tool_name {
+                    o.insert("name".into(), sanitize_content("tool", n).into());
+                }
+                minijinja::Value::from_serialize(serde_json::Value::Object(o))
             })
             .collect();
+        let tools_val = if tools.is_empty() {
+            minijinja::Value::from(())
+        } else {
+            minijinja::Value::from_serialize(&tools)
+        };
         let tpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
         tpl.render(minijinja::context! {
             messages => msgs,
@@ -519,9 +559,43 @@ impl JinjaTemplate {
             enable_thinking => enable_thinking,
             bos_token => self.bos.as_str(),
             eos_token => self.eos.as_str(),
-            tools => minijinja::Value::from(()),
+            tools => tools_val,
         })
         .map_err(|e| format!("{e:#}"))
+    }
+}
+
+/// `v` with every string value and object key fenced as literal text (tool-call arguments echoed back
+/// into the prompt must not be able to write special tokens).
+fn fence_strings(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => sanitize_content("tool", s).into(),
+        serde_json::Value::Array(a) => a.iter().map(fence_strings).collect::<Vec<_>>().into(),
+        serde_json::Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in m {
+                out.insert(sanitize_content("tool", k), fence_strings(val));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Fences the free text of a tool declaration (every `description`, the function name) in place; the
+/// schema keywords the template compares against (`type`, ...) stay as they are.
+fn fence_descriptions(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, val) in m.iter_mut() {
+                match (k.as_str(), &mut *val) {
+                    ("description" | "name", serde_json::Value::String(s)) => *s = sanitize_content("tool", s),
+                    _ => fence_descriptions(val),
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(fence_descriptions),
+        _ => {}
     }
 }
 

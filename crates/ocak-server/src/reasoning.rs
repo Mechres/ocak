@@ -95,6 +95,51 @@ pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, St
         return (r_opt, content.trim_start().to_string());
     }
 
+    // 1b. Gemma 4 thinking channel: `<|channel>thought\n ... <channel|>`.
+    if raw.contains("<|channel>") || raw.contains("<channel|>") {
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut in_think = started_in_think;
+        let mut rest = raw;
+        loop {
+            let open = rest.find("<|channel>");
+            let close = rest.find("<channel|>");
+            let (pos, marker) = match (open, close) {
+                (Some(o), Some(c)) if o < c => (o, "<|channel>"),
+                (_, Some(c)) => (c, "<channel|>"),
+                (Some(o), None) => (o, "<|channel>"),
+                (None, None) => {
+                    if in_think {
+                        reasoning.push_str(rest);
+                    } else {
+                        content.push_str(rest);
+                    }
+                    break;
+                }
+            };
+            let seg = &rest[..pos];
+            if in_think {
+                reasoning.push_str(seg);
+            } else {
+                content.push_str(seg);
+            }
+            rest = &rest[pos + marker.len()..];
+            if marker == "<|channel>" {
+                in_think = true;
+                // The channel's label ("thought") and the newline after it are not reasoning text.
+                rest = rest
+                    .strip_prefix("thought")
+                    .map(|r| r.strip_prefix('\n').unwrap_or(r))
+                    .unwrap_or(rest);
+            } else {
+                in_think = false;
+            }
+        }
+        let r = reasoning.trim();
+        let r_opt = if r.is_empty() { None } else { Some(r.to_string()) };
+        return (r_opt, content.trim_start().to_string());
+    }
+
     // 2. Standard <think> ... </think> (Qwen3.5 & Xing)
     if let Some(end_idx) = raw.find("</think>") {
         let before = &raw[..end_idx];
@@ -131,6 +176,8 @@ const TAGS: &[&str] = &[
     "<|message_model|>",
     "<|end_message|>",
     "<|content_invoke_tool_json|>",
+    "<|channel>",
+    "<channel|>",
 ];
 
 /// Incremental streaming splitter emitting `(reasoning_delta, content_delta)` chunks.
@@ -143,6 +190,9 @@ pub struct StreamReasoningSplitter {
     header_buf: String,
     /// Inkling: inside a tool call's JSON, which is not streamed (the final parse reads it).
     tool_tail: bool,
+    /// Gemma 4: just opened a `<|channel>`; its "thought\n" label is not reasoning text.
+    strip_label: bool,
+    label_buf: String,
 }
 
 impl StreamReasoningSplitter {
@@ -154,6 +204,8 @@ impl StreamReasoningSplitter {
             header: false,
             header_buf: String::new(),
             tool_tail: false,
+            strip_label: false,
+            label_buf: String::new(),
         }
     }
 
@@ -192,6 +244,22 @@ impl StreamReasoningSplitter {
                         self.header = false;
                         self.trim_leading_content_ws = true;
                     }
+                    "<|channel>" => {
+                        self.in_think = true;
+                        self.header = false;
+                        self.strip_label = true;
+                        self.label_buf.clear();
+                    }
+                    "<channel|>" => {
+                        // A label that never completed was reasoning text.
+                        if self.strip_label {
+                            self.strip_label = false;
+                            let pending = std::mem::take(&mut self.label_buf);
+                            out_r.push_str(&pending);
+                        }
+                        self.in_think = false;
+                        self.trim_leading_content_ws = true;
+                    }
                     "<|message_model|>" => {
                         self.header = true;
                         self.header_buf.clear();
@@ -221,6 +289,10 @@ impl StreamReasoningSplitter {
                     let h = std::mem::take(&mut self.header_buf);
                     self.emit_seg(&h, &mut out_r, &mut out_c);
                 }
+                if self.strip_label {
+                    self.strip_label = false;
+                    out_r.push_str(&std::mem::take(&mut self.label_buf));
+                }
                 break;
             }
             // Hold back any suffix that could be a prefix of a tag
@@ -248,6 +320,23 @@ impl StreamReasoningSplitter {
         }
         if self.header {
             self.header_buf.push_str(seg);
+            return;
+        }
+        if self.strip_label && self.in_think {
+            self.label_buf.push_str(seg);
+            const LABEL: &str = "thought\n";
+            let b = self.label_buf.as_str();
+            if let Some(after) = b.strip_prefix(LABEL) {
+                out_r.push_str(after);
+            } else if LABEL.starts_with(b) {
+                return; // still could be the label
+            } else if let Some(after) = b.strip_prefix("thought") {
+                out_r.push_str(after);
+            } else {
+                out_r.push_str(b);
+            }
+            self.strip_label = false;
+            self.label_buf.clear();
             return;
         }
         if self.in_think {
@@ -361,6 +450,35 @@ mod tests {
             c_all.push_str(&c);
             assert_eq!(r_all, want_r, "cut {cut}");
             assert_eq!(c_all, "", "cut {cut}: the call leaked into the content stream");
+        }
+    }
+
+    #[test]
+    fn gemma_thinking_channel_splits_in_both_splitters() {
+        let raw = "<|channel>thought\nUser wants files.<channel|><|channel>thought\n<channel|><|tool_call>call:ls{}<tool_call|>";
+        let (r, c) = split_reasoning(raw, false);
+        assert_eq!(r.as_deref(), Some("User wants files."));
+        assert_eq!(c, "<|tool_call>call:ls{}<tool_call|>");
+        // The prompt itself opened the channel (after a tool result): no marker, no label.
+        let (r, c) = split_reasoning("Still thinking.<channel|>Done.", true);
+        assert_eq!((r.as_deref(), c.as_str()), (Some("Still thinking."), "Done."));
+        // Streaming, split at every position: the label never reaches the reasoning text.
+        for cut in 0..=raw.len() {
+            if !raw.is_char_boundary(cut) {
+                continue;
+            }
+            let mut sp = StreamReasoningSplitter::new(false);
+            let (mut r_all, mut c_all) = (String::new(), String::new());
+            for chunk in [&raw[..cut], &raw[cut..]] {
+                let (r, c) = sp.push(chunk);
+                r_all.push_str(&r);
+                c_all.push_str(&c);
+            }
+            let (r, c) = sp.flush();
+            r_all.push_str(&r);
+            c_all.push_str(&c);
+            assert_eq!(r_all, "User wants files.", "cut {cut}");
+            assert_eq!(c_all, "<|tool_call>call:ls{}<tool_call|>", "cut {cut}");
         }
     }
 }

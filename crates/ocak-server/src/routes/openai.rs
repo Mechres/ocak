@@ -391,7 +391,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
     let tool_defs = tool_choice.filter(tools::extract_openai_tools(&req.tools));
     let has_tools = !tool_defs.is_empty();
-    let dialect = tools::ToolDialect::for_family(fam);
+    let dialect = tools::ToolDialect::for_model(fam, &entry.arch);
     let mut chat_msgs = tools::openai_to_chat(&req.messages, &tool_defs, dialect);
     tool_choice.instruct(&mut chat_msgs);
 
@@ -419,7 +419,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         prompt.push_str("<think>\n");
     }
     // A model's own Jinja template may already end the prompt inside an open `<think>` (DeepSeek-R1 distills).
-    let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja && prompt.trim_end().ends_with("<think>");
+    // A template that ends the prompt inside an open reasoning block: `<think>` (DeepSeek-R1 distills) or
+    // Gemma 4's `<|channel>thought` (after a tool result with thinking on).
+    let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja
+        && (prompt.trim_end().ends_with("<think>") || prompt.trim_end().ends_with("<|channel>thought"));
     let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
@@ -472,7 +475,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             // from the full text at the end.
             let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
             let mut gate = if call_prefix.is_empty() {
-                tools::ToolCallGate::new(has_tools)
+                tools::ToolCallGate::new(has_tools, dialect)
             } else {
                 tools::ToolCallGate::in_call()
             };

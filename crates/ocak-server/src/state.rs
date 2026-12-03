@@ -59,7 +59,9 @@ pub struct AppState {
     active_status_cache: std::sync::Mutex<Option<ActiveEngineStatus>>,
 }
 
-fn resolve_for(tok: &ocak_tok::Tokenizer) -> (ocak_tok::TemplateFamily, Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>) {
+pub(crate) fn resolve_for(
+    tok: &ocak_tok::Tokenizer,
+) -> (ocak_tok::TemplateFamily, Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>) {
     let text = |id: Option<u32>| id.and_then(|i| tok.token_text(i)).unwrap_or("").to_string();
     resolve_template(tok.chat_template(), &text(tok.bos()), &text(tok.eos()), tok.add_bos())
 }

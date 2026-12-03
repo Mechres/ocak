@@ -937,3 +937,43 @@ fn draft_choice_resolution_from_presets() {
     assert!(matches!(resolve(Some("big-27b"), None), DraftChoice::Off));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Gemma 4's own template renders our tool declarations, calls and results (skipped without the model).
+#[test]
+fn gemma4_template_renders_native_tool_turns() {
+    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("models/gemma-4-12b-it-Q4_K_M.gguf");
+    if !path.exists() {
+        eprintln!("skipping: {} not found", path.display());
+        return;
+    }
+    let g = ocak_gguf::GgufFile::open(&path).unwrap();
+    let tok = ocak_tok::Tokenizer::from_gguf(&g).unwrap();
+    let (fam, jinja) = crate::state::resolve_for(&tok);
+    let tools = crate::tools::extract_openai_tools(&[json!({"type": "function", "function": {
+        "name": "bash", "description": "Run a command",
+        "parameters": {"type": "object", "required": ["command"], "properties": {
+            "command": {"type": "string", "description": "What to run"}, "timeout": {"type": "number"}}}}})]);
+    let dialect = crate::tools::ToolDialect::Gemma4;
+    let msgs = crate::tools::openai_to_chat(
+        &[
+            json!({"role": "user", "content": "list files"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "bash", "arguments": "{\"command\":\"ls -la\",\"timeout\":5}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "a.py"}),
+        ],
+        &tools,
+        dialect,
+    );
+    let prompt = ocak_tok::template::render_resolved(fam, jinja.as_deref(), &msgs, true, false);
+    // Strip the literal-text fences: the checks are about the template's own layout.
+    let prompt = prompt.replace(['\u{E000}', '\u{E001}'], "");
+    for want in [
+        "<|tool>declaration:bash{description:<|\"|>Run a command<|\"|>,parameters:{properties:{command:{description:<|\"|>What to run<|\"|>,type:<|\"|>STRING<|\"|>},timeout:{type:<|\"|>NUMBER<|\"|>}},required:[<|\"|>command<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>",
+        "<|tool_call>call:bash{command:<|\"|>ls -la<|\"|>,timeout:5}<tool_call|>",
+        "<|tool_response>response:bash{value:<|\"|>a.py<|\"|>}<tool_response|>",
+    ] {
+        assert!(prompt.contains(want), "missing {want:?} in:\n{prompt}");
+    }
+    // The turn is left open after the tool result so the model continues it.
+    assert!(!prompt.trim_end().ends_with("<turn|>"), "{prompt}");
+}

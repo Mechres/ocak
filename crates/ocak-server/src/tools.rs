@@ -15,6 +15,9 @@ pub enum ToolDialect {
     /// `<|message_model|>NAME<|content_invoke_tool_json|>{"name": .., "args": {..}}<|end_message|>`, with the
     /// tools declared in a `tool_declare` message (Inkling).
     Inkling,
+    /// `<|tool_call>call:NAME{key:<|"|>text<|"|>,..}<tool_call|>`, tools declared and results returned in the
+    /// model's own Jinja template (Gemma 4).
+    Gemma4,
 }
 
 impl ToolDialect {
@@ -23,6 +26,23 @@ impl ToolDialect {
             TemplateFamily::Xing => Self::Xing,
             TemplateFamily::Inkling => Self::Inkling,
             _ => Self::Hermes,
+        }
+    }
+
+    /// The dialect of a loaded model: family first, then architecture for models that only differ there.
+    pub fn for_model(fam: TemplateFamily, arch: &str) -> Self {
+        if arch == "gemma4" {
+            Self::Gemma4
+        } else {
+            Self::for_family(fam)
+        }
+    }
+
+    /// The text a tool call starts with in the model's output (the streamed answer stops before it).
+    fn open_tag(self) -> &'static str {
+        match self {
+            Self::Gemma4 => "<|tool_call>",
+            _ => "<tool_call>",
         }
     }
 
@@ -194,7 +214,7 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
         s.push('\n');
     }
     match dialect {
-        ToolDialect::Hermes | ToolDialect::Inkling => s.push_str(
+        ToolDialect::Hermes | ToolDialect::Inkling | ToolDialect::Gemma4 => s.push_str(
             "</tools>\n\nFor each function call, return a json object with function name and arguments within \
              <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
         ),
@@ -226,6 +246,20 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
             .collect();
         let payload = ocak_tok::template::sorted_json(&Value::Array(specs)).to_string();
         msgs.insert(0, ChatMessage::new("tool_declare", payload));
+        return;
+    }
+    if dialect == ToolDialect::Gemma4 {
+        // The model's own template declares the tools: hand it the OpenAI-shaped definitions.
+        let defs: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": { "name": t.name, "description": t.description, "parameters": t.parameters }
+                })
+            })
+            .collect();
+        msgs.insert(0, ChatMessage::new("tool_declare", Value::Array(defs).to_string()));
         return;
     }
     let block = format_tools_system(tools, dialect);
@@ -456,9 +490,9 @@ pub struct ToolCallGate {
 }
 
 impl ToolCallGate {
-    pub fn new(has_tools: bool) -> Self {
+    pub fn new(has_tools: bool, dialect: ToolDialect) -> Self {
         Self {
-            filter: has_tools.then(|| ocak_engine::stop::StopFilter::new(&["<tool_call>".to_string()])),
+            filter: has_tools.then(|| ocak_engine::stop::StopFilter::new(&[dialect.open_tag().to_string()])),
             streamed: String::new(),
         }
     }
@@ -765,15 +799,135 @@ fn parse_inkling_calls(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolCa
     (clean.trim().to_string(), calls)
 }
 
+/// Parser for Gemma 4's argument syntax: `key:value` pairs where a string is `<|"|>text<|"|>`, keys are bare
+/// (or quoted the same way), and objects / arrays nest with `{}` / `[]`.
+struct GemmaArgs<'a> {
+    s: &'a str,
+    i: usize,
+}
+
+const GEMMA_QUOTE: &str = "<|\"|>";
+
+impl GemmaArgs<'_> {
+    fn ws(&mut self) {
+        self.i += self.s[self.i..].len() - self.s[self.i..].trim_start().len();
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        self.ws();
+        if self.s[self.i..].starts_with(c) {
+            self.i += c.len_utf8();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.ws();
+        let rest = self.s[self.i..].strip_prefix(GEMMA_QUOTE)?;
+        let end = rest.find(GEMMA_QUOTE)?;
+        self.i += GEMMA_QUOTE.len() + end + GEMMA_QUOTE.len();
+        Some(rest[..end].to_string())
+    }
+
+    fn key(&mut self) -> Option<String> {
+        self.ws();
+        if self.s[self.i..].starts_with(GEMMA_QUOTE) {
+            return self.string();
+        }
+        let rest = &self.s[self.i..];
+        let end = rest.find(':')?;
+        let key = rest[..end].trim().to_string();
+        self.i += end;
+        (!key.is_empty()).then_some(key)
+    }
+
+    fn value(&mut self) -> Option<Value> {
+        self.ws();
+        let rest = &self.s[self.i..];
+        if rest.starts_with(GEMMA_QUOTE) {
+            return self.string().map(Value::String);
+        }
+        if rest.starts_with('{') {
+            self.i += 1;
+            let mut map = serde_json::Map::new();
+            if self.eat('}') {
+                return Some(Value::Object(map));
+            }
+            loop {
+                let k = self.key()?;
+                if !self.eat(':') {
+                    return None;
+                }
+                map.insert(k, self.value()?);
+                if self.eat(',') {
+                    continue;
+                }
+                return self.eat('}').then_some(Value::Object(map));
+            }
+        }
+        if rest.starts_with('[') {
+            self.i += 1;
+            let mut items = Vec::new();
+            if self.eat(']') {
+                return Some(Value::Array(items));
+            }
+            loop {
+                items.push(self.value()?);
+                if self.eat(',') {
+                    continue;
+                }
+                return self.eat(']').then_some(Value::Array(items));
+            }
+        }
+        // number / true / false / null
+        let end = rest.find([',', '}', ']']).unwrap_or(rest.len());
+        let lit = rest[..end].trim();
+        if lit.is_empty() {
+            return None;
+        }
+        self.i += end;
+        Some(serde_json::from_str::<Value>(lit).unwrap_or_else(|_| Value::String(lit.to_string())))
+    }
+}
+
+/// `call:NAME{key:value,..}` (the body of a Gemma 4 `<|tool_call>`).
+fn parse_gemma_call(body: &str, id_prefix: &str) -> Option<ParsedToolCall> {
+    let rest = body.trim().strip_prefix("call:")?;
+    let brace = rest.find('{').unwrap_or(rest.len());
+    let name = rest[..brace].trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+        return None;
+    }
+    let arguments = if brace == rest.len() {
+        json!({})
+    } else {
+        let mut p = GemmaArgs { s: &rest[brace..], i: 0 };
+        let v = p.value()?;
+        p.ws();
+        if p.i != p.s.len() || !v.is_object() {
+            return None;
+        }
+        v
+    };
+    let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
+    Some(ParsedToolCall {
+        id,
+        name: name.to_string(),
+        arguments,
+    })
+}
+
 /// Extracts `<tool_call>...</tool_call>` blocks, parsing each body with `parse_body`.
-fn parse_tagged(text: &str, parse_body: &dyn Fn(&str) -> Option<ParsedToolCall>) -> (String, Vec<ParsedToolCall>) {
+fn parse_tagged(text: &str, open: &str, close: &str, parse_body: &dyn Fn(&str) -> Option<ParsedToolCall>) -> (String, Vec<ParsedToolCall>) {
     let mut calls = Vec::new();
     let mut clean = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("<tool_call>") {
+    while let Some(start) = rest.find(open) {
         clean.push_str(&rest[..start]);
-        let after = &rest[start + "<tool_call>".len()..];
-        let Some(end) = after.find("</tool_call>") else {
+        let after = &rest[start + open.len()..];
+        let Some(end) = after.find(close) else {
             // Unclosed tag at the end of the reply: some models stop right after the call's body
             // (seen with a forced tool_choice prefill). Accept it when the rest is a complete
             // call; otherwise leave the text untouched.
@@ -788,22 +942,22 @@ fn parse_tagged(text: &str, parse_body: &dyn Fn(&str) -> Option<ParsedToolCall>)
         // A model that wraps the call twice: skip the repeated open tags and the extra close tag.
         let mut inner = after[..end].trim();
         let mut dup_open = false;
-        while let Some(r) = inner.strip_prefix("<tool_call>") {
+        while let Some(r) = inner.strip_prefix(open) {
             inner = r.trim();
             dup_open = true;
         }
         if let Some(call) = parse_body(inner) {
             calls.push(call);
-            rest = &after[end + "</tool_call>".len()..];
+            rest = &after[end + close.len()..];
             if dup_open {
-                while let Some(r) = rest.trim_start().strip_prefix("</tool_call>") {
+                while let Some(r) = rest.trim_start().strip_prefix(close) {
                     rest = r;
                 }
             }
             continue;
         }
-        clean.push_str(&rest[start..start + "<tool_call>".len() + end + "</tool_call>".len()]);
-        rest = &after[end + "</tool_call>".len()..];
+        clean.push_str(&rest[start..start + open.len() + end + close.len()]);
+        rest = &after[end + close.len()..];
     }
     clean.push_str(rest);
     (clean.trim().to_string(), calls)
@@ -813,9 +967,10 @@ fn parse_tagged(text: &str, parse_body: &dyn Fn(&str) -> Option<ParsedToolCall>)
 /// `tools` are the request's tool definitions (used to type Xing's untyped parameter text).
 pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools: &[ToolDef]) -> (String, Vec<ParsedToolCall>) {
     match dialect {
-        ToolDialect::Hermes => parse_tagged(text, &|b| parse_call_json(b, id_prefix)),
-        ToolDialect::Xing => parse_tagged(text, &|b| parse_xing_call(b, tools, id_prefix)),
+        ToolDialect::Hermes => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_call_json(b, id_prefix)),
+        ToolDialect::Xing => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_xing_call(b, tools, id_prefix)),
         ToolDialect::Inkling => parse_inkling_calls(text, id_prefix),
+        ToolDialect::Gemma4 => parse_tagged(text, "<|tool_call>", "<tool_call|>", &|b| parse_gemma_call(b, id_prefix)),
     }
 }
 
@@ -874,7 +1029,7 @@ mod tests {
 
     #[test]
     fn tool_call_gate_streams_text_before_the_tag_only() {
-        let mut g = ToolCallGate::new(true);
+        let mut g = ToolCallGate::new(true, ToolDialect::Hermes);
         let mut out = String::new();
         for p in ["Let me check.", " <tool", "_call>{\"name\": \"f\"", "}</tool_call>"] {
             out.push_str(&g.push(p));
@@ -1103,5 +1258,36 @@ mod tests {
             prompt.contains("<|message_tool|>\u{E000}bash\u{E001}<|content_text|>\u{E000}a.py\u{E001}<|end_message|>"),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn gemma_calls_parse_the_models_argument_syntax() {
+        let call = "call:edit{path:<|\"|>a.py<|\"|>,edits:[{newText:<|\"|>x = {1}\nreturn 2<|\"|>,oldText:<|\"|>x<|\"|>}],replace_all:true,count:3,note:null}";
+        let raw = format!("Sure.<|tool_call>{call}<tool_call|>");
+        let (clean, calls) = parse_tool_calls(&raw, "call_", ToolDialect::Gemma4, &[]);
+        assert_eq!(clean, "Sure.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "edit");
+        assert_eq!(
+            calls[0].arguments,
+            json!({"path": "a.py", "edits": [{"newText": "x = {1}\nreturn 2", "oldText": "x"}], "replace_all": true, "count": 3, "note": null})
+        );
+        // No arguments, quoted keys, and two calls back to back.
+        let two = "<|tool_call>call:ls{}<tool_call|><|tool_call>call:cat{<|\"|>file<|\"|>:<|\"|>b<|\"|>}<tool_call|>";
+        let (clean, calls) = parse_tool_calls(two, "call_", ToolDialect::Gemma4, &[]);
+        assert_eq!((clean.as_str(), calls.len()), ("", 2));
+        assert_eq!(calls[0].arguments, json!({}));
+        assert_eq!(calls[1].arguments, json!({"file": "b"}));
+        // What the model wrote when it was prompted in the wrong layout stays text.
+        let bad = "<|tool_call>call:tool_call:bash:{\"command\":\"ls\"}<tool_call|>";
+        assert!(parse_tool_calls(bad, "call_", ToolDialect::Gemma4, &[]).1.is_empty());
+        // The stream gate stops at the opening tag and holds back a partial one.
+        let mut g = ToolCallGate::new(true, ToolDialect::Gemma4);
+        let mut out = String::new();
+        for p in ["Let me look. <|tool", "_call>call:ls{}", "<tool_call|>"] {
+            out.push_str(&g.push(p));
+        }
+        out.push_str(&g.flush());
+        assert_eq!(out, "Let me look. ");
     }
 }
