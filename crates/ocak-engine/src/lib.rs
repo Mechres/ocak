@@ -4,7 +4,6 @@ pub mod config;
 pub mod cpu_exec;
 pub mod engine;
 pub mod exec;
-#[cfg(feature = "vulkan")]
 pub mod expert_cache;
 #[cfg(feature = "hip")]
 pub mod hip_exec;

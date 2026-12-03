@@ -36,6 +36,8 @@ enum XingHipFfn {
         gate_sh: HipMat,
         up_sh: HipMat,
         down_sh: HipMat,
+        /// VRAM LRU cache of this layer's experts (gate, up, down) for decoding when they live in host memory.
+        cache: Option<crate::expert_cache::HipExpertCache>,
     },
 }
 
@@ -100,6 +102,9 @@ pub struct XingHipExec {
     moe_tmp: HipBuffer,
     moe_list: HipBuffer,
     moe_stage: Option<[HipBuffer; 3]>,
+    /// Expert-cache scratch: slot per routed id, and the (expert, slot) list of misses.
+    cache_slot_ids: HipBuffer,
+    cache_misses: HipBuffer,
     xq: HipBuffer,
     xsc: HipBuffer,
     split_buf: HipBuffer,
@@ -177,7 +182,25 @@ impl XingHipExec {
                 moe_indices.push(i);
             }
         }
-        let gpu_moe_target = moe_indices.len().saturating_sub(n_cpu_moe);
+        // Host-resident layers get a VRAM expert cache; fewer layers stay fully resident (same total VRAM).
+        let (gpu_moe_target, cache_slots) = crate::expert_cache::plan(
+            true,
+            crate::expert_cache::TARGET_XING,
+            moe_indices.len(),
+            moe_indices.len().saturating_sub(n_cpu_moe),
+            cfg.n_expert,
+            cfg.n_used,
+            None,
+        );
+        if cache_slots > 0 {
+            eprintln!(
+                "ocak: xing HIP expert cache: {} layers with {cache_slots} of {} experts in VRAM, {gpu_moe_target} layers fully resident",
+                moe_indices.len() - gpu_moe_target,
+                cfg.n_expert
+            );
+        }
+        let cache_slot_ids = ctx.alloc_buffer(crate::expert_cache::MAX_IDS * 4).map_err(map_e)?;
+        let cache_misses = ctx.alloc_buffer((1 + 2 * crate::expert_cache::MAX_IDS) * 4).map_err(map_e)?;
 
         // Reserve 3 VRAM staging buffers up front when the model overflows VRAM.
         let moe_stage = if g.file_len() + (3u64 << 29) > ctx.info.total_vram_bytes as u64 && !moe_indices.is_empty() {
@@ -248,6 +271,16 @@ impl XingHipExec {
                 } else {
                     vram_moe += 1;
                 }
+                let cache = if cache_slots > 0 && gate_exps.in_gtt && up_exps.in_gtt && down_exps.in_gtt {
+                    crate::expert_cache::HipExpertCache::new(
+                        &ctx,
+                        &[gate_exps.slice_bytes, up_exps.slice_bytes, down_exps.slice_bytes],
+                        cfg.n_expert,
+                        cache_slots,
+                    )
+                } else {
+                    None
+                };
                 XingHipFfn::Moe {
                     gate_inp,
                     exp_probs_b,
@@ -257,6 +290,7 @@ impl XingHipExec {
                     gate_sh,
                     up_sh,
                     down_sh,
+                    cache,
                 }
             };
 
@@ -331,6 +365,8 @@ impl XingHipExec {
             moe_tmp: mk_f32(pb * cfg.n_used * cfg.n_embd)?,
             moe_list: mk_f32(cfg.n_expert.max(1) * (pb * cfg.n_used + 1))?,
             moe_stage,
+            cache_slot_ids,
+            cache_misses,
             xq: ctx.alloc_buffer(pb * max_k).map_err(map_e)?,
             xsc: ctx.alloc_buffer((pb * max_k / 32) * 16).map_err(map_e)?,
             split_buf: mk_f32(2 * 1024 * 1024)?,
@@ -732,6 +768,7 @@ impl XingHipExec {
                     gate_sh,
                     up_sh,
                     down_sh,
+                    cache,
                 } => {
                     let sh_off = bs * c.n_used * c.n_ff_exp;
                     let sh_bytes = sh_off * 4;
@@ -766,15 +803,34 @@ impl XingHipExec {
                     self.qmm_mat(down_sh, &ba_sh, &self.block_out, batch, false)?;
 
                     if bs == 1 {
+                        // Host-resident experts decode through the VRAM cache.
+                        let cached = cache.as_ref().filter(|ca| n_used <= ca.slots);
+                        if let Some(ca) = cached {
+                            ca.record(
+                                s,
+                                &self.moe,
+                                &self.top_ids,
+                                &self.cache_slot_ids,
+                                &self.cache_misses,
+                                n_used,
+                                c.n_expert as u32,
+                                &[&gate_exps.buf, &up_exps.buf, &down_exps.buf],
+                                &[gate_exps.slice_bytes, up_exps.slice_bytes, down_exps.slice_bytes],
+                            )?;
+                        }
+                        let (ids, gbuf, ubuf, dbuf) = match cached {
+                            Some(ca) => (&self.cache_slot_ids, &ca.bufs[0], &ca.bufs[1], &ca.bufs[2]),
+                            None => (&self.top_ids, &gate_exps.buf, &up_exps.buf, &down_exps.buf),
+                        };
                         self.kernels.quant_q8(s, &self.normed, &self.xq, &self.xsc, (ne / 32) as u32)?;
                         if !self.moe.qmv_id_q8_batch(
                             s,
                             gate_exps.ty,
-                            &gate_exps.buf,
+                            gbuf,
                             &self.xq,
                             &self.xsc,
                             &self.iq_tbl,
-                            &self.top_ids,
+                            ids,
                             0,
                             n_used,
                             &self.ffn_g,
@@ -787,9 +843,9 @@ impl XingHipExec {
                             self.moe.qmv_id_batch(
                                 s,
                                 gate_exps.ty,
-                                &gate_exps.buf,
+                                gbuf,
                                 &self.iq_tbl,
-                                &self.top_ids,
+                                ids,
                                 0,
                                 n_used,
                                 &self.normed,
@@ -805,11 +861,11 @@ impl XingHipExec {
                         if !self.moe.qmv_id_q8_batch(
                             s,
                             up_exps.ty,
-                            &up_exps.buf,
+                            ubuf,
                             &self.xq,
                             &self.xsc,
                             &self.iq_tbl,
-                            &self.top_ids,
+                            ids,
                             0,
                             n_used,
                             &self.ffn_u,
@@ -822,9 +878,9 @@ impl XingHipExec {
                             self.moe.qmv_id_batch(
                                 s,
                                 up_exps.ty,
-                                &up_exps.buf,
+                                ubuf,
                                 &self.iq_tbl,
-                                &self.top_ids,
+                                ids,
                                 0,
                                 n_used,
                                 &self.normed,
@@ -841,11 +897,11 @@ impl XingHipExec {
                         if !self.moe.qmv_id_q8_batch(
                             s,
                             down_exps.ty,
-                            &down_exps.buf,
+                            dbuf,
                             &self.xq,
                             &self.xsc,
                             &self.iq_tbl,
-                            &self.top_ids,
+                            ids,
                             0,
                             n_used,
                             &self.moe_tmp,
@@ -858,9 +914,9 @@ impl XingHipExec {
                             self.moe.qmv_id_batch(
                                 s,
                                 down_exps.ty,
-                                &down_exps.buf,
+                                dbuf,
                                 &self.iq_tbl,
-                                &self.top_ids,
+                                ids,
                                 0,
                                 n_used,
                                 &self.ffn_a,

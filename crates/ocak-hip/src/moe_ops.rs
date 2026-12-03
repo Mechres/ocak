@@ -142,6 +142,113 @@ void moe_group_u32(
     if (tid < n_groups) list[tid] = min(cnt[tid], cap);
 }
 
+
+// Expert cache (see ocak-vk/shaders/moe_cache_resolve.comp): maps routed expert ids to slots of a small VRAM
+// cache holding a subset of a layer's experts, LRU-evicting the rest.
+//   state[0] = use counter, state[1 .. 1+E) = table (slot + 1, 0 = absent), then owner (expert + 1) and stamp per
+//   slot, then running (hits, misses) totals. misses[0] = number of misses, then (expert, slot) pairs.
+extern "C" __global__ __launch_bounds__(128)
+void moe_cache_resolve(
+    const u32* __restrict__ ids,
+    u32* __restrict__ state,
+    u32* __restrict__ slot_ids,
+    u32* __restrict__ misses,
+    u32 n_used,
+    u32 n_expert,
+    u32 n_slots
+) {
+    __shared__ u32 red[128];
+    __shared__ u32 pending[32];
+    u32 tid = threadIdx.x;
+    u32 clk = state[0] + 1u;
+    u32 tbl = 1u;
+    u32 own = 1u + n_expert;
+    u32 stp = own + n_slots;
+    if (tid < 32u) pending[tid] = 0u;
+    lds_barrier();
+    if (tid < n_used) {
+        u32 e = ids[tid];
+        u32 t = state[tbl + e];
+        if (t != 0u) {
+            state[stp + t - 1u] = clk;
+            slot_ids[tid] = t - 1u;
+        } else {
+            pending[tid] = 1u;
+        }
+    }
+    __threadfence_block();
+    lds_barrier();
+    u32 nm = 0u;
+    for (u32 i = 0u; i < n_used; i++) {
+        if (pending[i] == 0u) continue;
+        u32 again = state[tbl + ids[i]];
+        if (again != 0u) {
+            if (tid == 0u) slot_ids[i] = again - 1u;
+            continue;
+        }
+        u32 st = (tid < n_slots) ? state[stp + tid] : 0xFFFFFFFFu;
+        if (st == clk) st = 0xFFFFFFFFu;
+        red[tid] = st;
+        lds_barrier();
+        for (u32 s = 64u; s > 0u; s >>= 1) {
+            if (tid < s) red[tid] = min(red[tid], red[tid + s]);
+            lds_barrier();
+        }
+        u32 mn = red[0];
+        lds_barrier();
+        red[tid] = (tid < n_slots && st == mn) ? tid : 0xFFFFFFFFu;
+        lds_barrier();
+        for (u32 s = 64u; s > 0u; s >>= 1) {
+            if (tid < s) red[tid] = min(red[tid], red[tid + s]);
+            lds_barrier();
+        }
+        if (tid == 0u) {
+            u32 v = red[0];
+            u32 e = ids[i];
+            u32 old = state[own + v];
+            if (old != 0u) state[tbl + old - 1u] = 0u;
+            state[tbl + e] = v + 1u;
+            state[own + v] = e + 1u;
+            state[stp + v] = clk;
+            slot_ids[i] = v;
+            misses[1u + 2u * nm] = e;
+            misses[2u + 2u * nm] = v;
+        }
+        nm++;
+        __threadfence_block();
+        lds_barrier();
+    }
+    if (tid == 0u) {
+        misses[0] = nm;
+        state[0] = clk;
+        state[stp + n_slots] += n_used - nm;
+        state[stp + n_slots + 1u] += nm;
+    }
+}
+
+// Copies the experts moe_cache_resolve found missing from the host-resident tensors into their cache slots.
+// Block (j, c) copies chunk c of miss j (two tensors, sizes in 16-byte units).
+extern "C" __global__ __launch_bounds__(256)
+void moe_cache_fill(
+    const u32* __restrict__ misses,
+    const uint4* __restrict__ src_a,
+    uint4* __restrict__ dst_a,
+    const uint4* __restrict__ src_b,
+    uint4* __restrict__ dst_b,
+    u32 a_vec4,
+    u32 b_vec4,
+    u32 n_chunks
+) {
+    u32 j = blockIdx.x;
+    if (j >= misses[0]) return;
+    u32 e = misses[1u + 2u * j];
+    u32 slot = misses[2u + 2u * j];
+    u32 stride = n_chunks * 256u;
+    u32 first = blockIdx.y * 256u + threadIdx.x;
+    for (u32 i = first; i < a_vec4; i += stride) dst_a[(u64)slot * a_vec4 + i] = src_a[(u64)e * a_vec4 + i];
+    for (u32 i = first; i < b_vec4; i += stride) dst_b[(u64)slot * b_vec4 + i] = src_b[(u64)e * b_vec4 + i];
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void add_scaled_f32(
     float* __restrict__ a,
@@ -2353,6 +2460,8 @@ pub struct HipMoeOps {
     _module: Arc<HipModule>,
     moe_topk_f32: HipFunction,
     moe_group_u32: HipFunction,
+    moe_cache_resolve: HipFunction,
+    moe_cache_fill: HipFunction,
     add_scaled_f32: HipFunction,
     add_scaled_id_f32: HipFunction,
     add_scaled_exp_id_f32: HipFunction,
@@ -2406,6 +2515,8 @@ impl HipMoeOps {
         Ok(Self {
             moe_topk_f32: module.function("moe_topk_f32")?,
             moe_group_u32: module.function("moe_group_u32")?,
+            moe_cache_resolve: module.function("moe_cache_resolve")?,
+            moe_cache_fill: module.function("moe_cache_fill")?,
             add_scaled_f32: module.function("add_scaled_f32")?,
             add_scaled_id_f32: module.function("add_scaled_id_f32")?,
             add_scaled_exp_id_f32: module.function("add_scaled_exp_id_f32")?,
@@ -2544,6 +2655,77 @@ impl HipMoeOps {
             &mut cp as *mut _ as *mut c_void,
         ];
         unsafe { self.moe_group_u32.launch(stream, (1, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Maps the routed `ids` (`n_used` of them) to slots of an expert cache; see `moe_cache_resolve` in the kernel
+    /// source for the `state` layout (`1 + n_expert + 2 * n_slots + 2` u32s). `misses` needs `1 + 2 * n_used` u32s.
+    pub fn moe_cache_resolve(
+        &self,
+        stream: &HipStream,
+        ids: &HipBuffer,
+        state: &HipBuffer,
+        slot_ids: &HipBuffer,
+        misses: &HipBuffer,
+        n_used: u32,
+        n_expert: u32,
+        n_slots: u32,
+    ) -> Result<(), HipError> {
+        if n_used > 32 || n_slots < n_used || n_slots > 128 {
+            return Err(HipError::InvalidArg(format!("moe_cache_resolve n_used={n_used} n_slots={n_slots}")));
+        }
+        let (mut ip, mut sp, mut op, mut mp) = (
+            ids.as_device_ptr(),
+            state.as_device_ptr(),
+            slot_ids.as_device_ptr(),
+            misses.as_device_ptr(),
+        );
+        let (mut nu, mut ne, mut ns) = (n_used, n_expert, n_slots);
+        let mut params: [*mut c_void; 7] = [
+            &mut ip as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut nu as *mut _ as *mut c_void,
+            &mut ne as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+        ];
+        unsafe { self.moe_cache_resolve.launch(stream, (1, 1, 1), (128, 1, 1), 0, &mut params) }
+    }
+
+    /// Copies the experts listed in `misses` from the full tensors (`src_*`, stacked by expert, host-resident) into
+    /// the cache buffers (`dst_*`, stacked by slot). `*_vec4` are per-expert sizes in 16-byte units (`b_vec4` may be 0).
+    pub fn moe_cache_fill(
+        &self,
+        stream: &HipStream,
+        misses: &HipBuffer,
+        src_a: &HipBuffer,
+        dst_a: &HipBuffer,
+        src_b: &HipBuffer,
+        dst_b: &HipBuffer,
+        a_vec4: u32,
+        b_vec4: u32,
+        n_used: u32,
+    ) -> Result<(), HipError> {
+        const CHUNKS: u32 = 32;
+        let (mut mp, mut sa, mut da, mut sb, mut db) = (
+            misses.as_device_ptr(),
+            src_a.as_device_ptr(),
+            dst_a.as_device_ptr(),
+            src_b.as_device_ptr(),
+            dst_b.as_device_ptr(),
+        );
+        let (mut av, mut bv, mut nc) = (a_vec4, b_vec4, CHUNKS);
+        let mut params: [*mut c_void; 8] = [
+            &mut mp as *mut _ as *mut c_void,
+            &mut sa as *mut _ as *mut c_void,
+            &mut da as *mut _ as *mut c_void,
+            &mut sb as *mut _ as *mut c_void,
+            &mut db as *mut _ as *mut c_void,
+            &mut av as *mut _ as *mut c_void,
+            &mut bv as *mut _ as *mut c_void,
+            &mut nc as *mut _ as *mut c_void,
+        ];
+        unsafe { self.moe_cache_fill.launch(stream, (n_used, CHUNKS, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn add_scaled(

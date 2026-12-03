@@ -5,7 +5,9 @@
 //! (evicting least recently used ones) and `moe_cache_fill` copies the missing experts in; the ordinary expert
 //! matmuls then read the cache through the slot ids. Output is identical to reading the host copy.
 
+#[cfg(feature = "vulkan")]
 use ocak_vk::{Buffer, Recorder, VkContext};
+#[cfg(any(feature = "vulkan", feature = "hip"))]
 use std::sync::Arc;
 
 /// Most expert ids one `resolve` call can map (tokens x experts used per token).
@@ -62,6 +64,7 @@ pub fn plan(
     (r, slots)
 }
 
+#[cfg(feature = "vulkan")]
 /// Cache state and slot storage of one layer: one buffer per expert tensor, stacked by slot.
 pub struct ExpertCache {
     pub bufs: Vec<Buffer>,
@@ -69,6 +72,7 @@ pub struct ExpertCache {
     pub slots: u32,
 }
 
+#[cfg(feature = "vulkan")]
 impl ExpertCache {
     /// `slice_bytes[i]` is the per-expert size of tensor `i` (a multiple of 16). None when VRAM runs out.
     pub fn new(ctx: &Arc<VkContext>, slice_bytes: &[u64], n_expert: usize, slots: usize) -> Option<Self> {
@@ -124,6 +128,63 @@ impl ExpertCache {
             rec.moe_cache_fill(misses, srcs[i], &self.bufs[i], s1, b1, v0, v1, count);
         }
         rec.barrier();
+    }
+}
+
+/// The same cache for the HIP executors (Xing, Inkling): buffers and LRU state on the device, lookups and copies
+/// launched on the executor's stream.
+#[cfg(feature = "hip")]
+pub struct HipExpertCache {
+    pub bufs: Vec<ocak_hip::HipBuffer>,
+    pub state: ocak_hip::HipBuffer,
+    pub slots: u32,
+}
+
+#[cfg(feature = "hip")]
+impl HipExpertCache {
+    /// `slice_bytes[i]` is the per-expert size of tensor `i` (a multiple of 16). None when VRAM runs out.
+    pub fn new(ctx: &Arc<ocak_hip::HipContext>, slice_bytes: &[u64], n_expert: usize, slots: usize) -> Option<Self> {
+        if slice_bytes.iter().any(|b| b % 16 != 0) {
+            return None;
+        }
+        let bufs = slice_bytes
+            .iter()
+            .map(|&b| ctx.alloc_buffer(b as usize * slots).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let state = ctx.alloc_buffer((1 + n_expert + 2 * slots + 2) * 4).ok()?;
+        state.zero().ok()?;
+        Some(Self {
+            bufs,
+            state,
+            slots: slots as u32,
+        })
+    }
+
+    /// Records the lookup and copies for `count` routed ids (`ids`) on `stream`: afterwards `slot_ids` holds each
+    /// id's slot and `self.bufs[i]` holds the id's slice of tensor `i` (`srcs[i]` is the full host-resident tensor).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        stream: &ocak_hip::HipStream,
+        moe: &ocak_hip::HipMoeOps,
+        ids: &ocak_hip::HipBuffer,
+        slot_ids: &ocak_hip::HipBuffer,
+        misses: &ocak_hip::HipBuffer,
+        count: u32,
+        n_expert: u32,
+        srcs: &[&ocak_hip::HipBuffer],
+        slice_bytes: &[u64],
+    ) -> Result<(), ocak_hip::HipError> {
+        moe.moe_cache_resolve(stream, ids, &self.state, slot_ids, misses, count, n_expert, self.slots)?;
+        for i in (0..srcs.len()).step_by(2) {
+            let v0 = (slice_bytes[i] / 16) as u32;
+            let (s1, b1, v1) = match srcs.get(i + 1) {
+                Some(&s1) => (s1, &self.bufs[i + 1], (slice_bytes[i + 1] / 16) as u32),
+                None => (srcs[i], &self.bufs[i], 0),
+            };
+            moe.moe_cache_fill(stream, misses, srcs[i], &self.bufs[i], s1, b1, v0, v1, count)?;
+        }
+        Ok(())
     }
 }
 

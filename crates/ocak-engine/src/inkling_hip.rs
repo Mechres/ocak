@@ -60,6 +60,8 @@ struct InkHipPhys {
     exp_probs_b: Option<HipBuffer>,
     gu_exps: HipMat,
     dn_exps: HipMat,
+    /// VRAM LRU cache of this layer's experts (gate-up, down) for decoding when they live in host memory.
+    cache: Option<crate::expert_cache::HipExpertCache>,
     gu_scale: HipBuffer,
     dn_scale: HipBuffer,
 }
@@ -148,6 +150,9 @@ pub struct InklingHipExec {
     moe_tmp: HipBuffer,
     moe_out: HipBuffer,
     moe_stage: Option<(HipBuffer, HipBuffer)>,
+    /// Expert-cache scratch: slot per routed id, and the (expert, slot) list of misses.
+    cache_slot_ids: HipBuffer,
+    cache_misses: HipBuffer,
     xq: HipBuffer,
     xsc: HipBuffer,
     split_buf: HipBuffer,
@@ -315,7 +320,28 @@ impl InklingHipExec {
         let ctrl_rank = loops.first().map_or(128, |l| l.ctrl_down[0].m);
 
         // Priority order for MoE VRAM placement: 3x-looped core FIRST, then prelude/postlude.
-        let vram_moe_limit = n_phys.saturating_sub(n_cpu_moe);
+        // Host-resident layers get a VRAM expert cache; fewer layers stay fully resident (same total VRAM).
+        let (vram_moe_limit, cache_slots) = crate::expert_cache::plan(
+            true,
+            crate::expert_cache::TARGET_INKLING,
+            n_phys,
+            n_phys.saturating_sub(n_cpu_moe),
+            n_expert,
+            n_expert_used,
+            None,
+        );
+        if cache_slots > 0 {
+            eprintln!(
+                "ocak: inkling HIP expert cache: {} layers with {cache_slots} of {n_expert} experts in VRAM, {vram_moe_limit} layers fully resident",
+                n_phys - vram_moe_limit
+            );
+        }
+        let cache_slot_ids = ctx
+            .alloc_buffer(crate::expert_cache::MAX_IDS * 4)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let cache_misses = ctx
+            .alloc_buffer((1 + 2 * crate::expert_cache::MAX_IDS) * 4)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
         let mut in_vram_plan = vec![false; n_phys];
         let mut planned = 0usize;
         for i in (core_start..core_end).chain(0..core_start).chain(core_end..n_phys) {
@@ -412,6 +438,11 @@ impl InklingHipExec {
                 vram_moe += 1;
             }
 
+            let cache = if cache_slots > 0 && gu_exps.in_gtt && dn_exps.in_gtt {
+                crate::expert_cache::HipExpertCache::new(&ctx, &[gu_exps.slice_bytes, dn_exps.slice_bytes], n_expert, cache_slots)
+            } else {
+                None
+            };
             phys.push(InkHipPhys {
                 is_swa,
                 n_head,
@@ -444,6 +475,7 @@ impl InklingHipExec {
                 exp_probs_b,
                 gu_exps,
                 dn_exps,
+                cache,
                 gu_scale: up_f32(&gu_scale_v)?,
                 dn_scale: up_f32(&dn_scale_v)?,
             });
@@ -518,6 +550,8 @@ impl InklingHipExec {
             moe_tmp: mk_f32(pb * n_expert_used * n_embd)?,
             moe_out: mk_f32(pb * n_embd)?,
             moe_stage,
+            cache_slot_ids,
+            cache_misses,
             xq: ctx.alloc_buffer(pb * max_k).map_err(map_e)?,
             xsc: ctx.alloc_buffer((pb * max_k / 32) * 16).map_err(map_e)?,
             split_buf: mk_f32(2 * 1024 * 1024)?,
@@ -1030,17 +1064,36 @@ impl InklingHipExec {
             b,
         )?;
         if bs == 1 {
+            // Host-resident experts decode through the VRAM cache.
+            let cached = p.cache.as_ref().filter(|ca| n_used <= ca.slots);
+            if let Some(ca) = cached {
+                ca.record(
+                    s,
+                    &self.moe,
+                    &self.top_ids,
+                    &self.cache_slot_ids,
+                    &self.cache_misses,
+                    n_used,
+                    self.n_expert as u32,
+                    &[&p.gu_exps.buf, &p.dn_exps.buf],
+                    &[p.gu_exps.slice_bytes, p.dn_exps.slice_bytes],
+                )?;
+            }
+            let (ids, gu_w, dn_w) = match cached {
+                Some(ca) => (&self.cache_slot_ids, &ca.bufs[0], &ca.bufs[1]),
+                None => (&self.top_ids, &p.gu_exps.buf, &p.dn_exps.buf),
+            };
             if !fused_q8 {
                 self.kernels.quant_q8(s, &self.x_moe, &self.xq, &self.xsc, ne / 32)?;
             }
             if !self.moe.qmv_id_q8_batch(
                 s,
                 p.gu_exps.ty,
-                &p.gu_exps.buf,
+                gu_w,
                 &self.xq,
                 &self.xsc,
                 &self.iq_tbl,
-                &self.top_ids,
+                ids,
                 0,
                 n_used,
                 &self.moe_gu,
@@ -1053,9 +1106,9 @@ impl InklingHipExec {
                 self.moe.qmv_id_batch(
                     s,
                     p.gu_exps.ty,
-                    &p.gu_exps.buf,
+                    gu_w,
                     &self.iq_tbl,
-                    &self.top_ids,
+                    ids,
                     0,
                     n_used,
                     &self.x_moe,
@@ -1085,11 +1138,11 @@ impl InklingHipExec {
             if !self.moe.qmv_id_q8_batch(
                 s,
                 p.dn_exps.ty,
-                &p.dn_exps.buf,
+                dn_w,
                 &self.xq,
                 &self.xsc,
                 &self.iq_tbl,
-                &self.top_ids,
+                ids,
                 0,
                 n_used,
                 &self.moe_tmp,
@@ -1102,9 +1155,9 @@ impl InklingHipExec {
                 self.moe.qmv_id_batch(
                     s,
                     p.dn_exps.ty,
-                    &p.dn_exps.buf,
+                    dn_w,
                     &self.iq_tbl,
-                    &self.top_ids,
+                    ids,
                     0,
                     n_used,
                     &self.moe_mid,

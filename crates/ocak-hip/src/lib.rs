@@ -850,6 +850,103 @@ mod tests {
         }
     }
 
+    /// The HIP expert cache (moe_cache_resolve + moe_cache_fill) against a CPU model of the same LRU policy.
+    #[test]
+    fn hip_expert_cache_matches_lru_model() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        for (n_exp, n_used, n_slots, dups) in [(40usize, 8usize, 12usize, false), (40, 16, 20, true), (40, 32, 34, true)] {
+            let (a_v4, b_v4) = (96usize, 40usize);
+            let (aw, bw) = (a_v4 * 4, b_v4 * 4);
+            let src_a_data: Vec<u32> = (0..n_exp * aw).map(|i| (i as u32).wrapping_mul(2654435761)).collect();
+            let src_b_data: Vec<u32> = (0..n_exp * bw).map(|i| (i as u32).wrapping_mul(40503) ^ 0xABCD).collect();
+            let src_a = ctx.host_mapped_buffer_from_slice(&src_a_data).unwrap();
+            let src_b = ctx.host_mapped_buffer_from_slice(&src_b_data).unwrap();
+            let dst_a = ctx.alloc_buffer(n_slots * aw * 4).unwrap();
+            let dst_b = ctx.alloc_buffer(n_slots * bw * 4).unwrap();
+            let state = ctx.alloc_buffer((1 + n_exp + 2 * n_slots + 2) * 4).unwrap();
+            state.zero().unwrap();
+            let bids = ctx.alloc_buffer(n_used * 4).unwrap();
+            let bslots = ctx.alloc_buffer(n_used * 4).unwrap();
+            let bmiss = ctx.alloc_buffer((1 + 2 * n_used) * 4).unwrap();
+            let (mut table, mut owner, mut stamp, mut clock) =
+                (vec![None::<usize>; n_exp], vec![None::<usize>; n_slots], vec![0u32; n_slots], 0u32);
+            let mut seed = 12345u64;
+            let mut next = move || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) as usize
+            };
+            let mut total_miss = 0;
+            for step in 0..200 {
+                let mut ids: Vec<usize> = Vec::new();
+                while ids.len() < n_used {
+                    let e = if next() % 3 == 0 { next() % n_exp } else { next() % 14 };
+                    if dups || !ids.contains(&e) {
+                        ids.push(e);
+                    }
+                }
+                clock += 1;
+                let mut want = vec![0usize; n_used];
+                let mut pending = Vec::new();
+                for (i, &e) in ids.iter().enumerate() {
+                    match table[e] {
+                        Some(s) => {
+                            stamp[s] = clock;
+                            want[i] = s;
+                        }
+                        None => pending.push(i),
+                    }
+                }
+                for &i in &pending {
+                    if let Some(s) = table[ids[i]] {
+                        want[i] = s;
+                        continue;
+                    }
+                    let v = (0..n_slots).filter(|&s| stamp[s] != clock).min_by_key(|&s| (stamp[s], s)).unwrap();
+                    if let Some(old) = owner[v] {
+                        table[old] = None;
+                    }
+                    table[ids[i]] = Some(v);
+                    owner[v] = Some(ids[i]);
+                    stamp[v] = clock;
+                    want[i] = v;
+                    total_miss += 1;
+                }
+                let ids32: Vec<u32> = ids.iter().map(|&e| e as u32).collect();
+                bids.upload(bytemuck::cast_slice(&ids32)).unwrap();
+                moe.moe_cache_resolve(&stream, &bids, &state, &bslots, &bmiss, n_used as u32, n_exp as u32, n_slots as u32)
+                    .unwrap();
+                moe.moe_cache_fill(
+                    &stream,
+                    &bmiss,
+                    &src_a,
+                    &dst_a,
+                    &src_b,
+                    &dst_b,
+                    a_v4 as u32,
+                    b_v4 as u32,
+                    n_used as u32,
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut got = vec![0u32; n_used];
+                bslots.download(bytemuck::cast_slice_mut(&mut got)).unwrap();
+                let mut a = vec![0u32; n_slots * aw];
+                let mut b = vec![0u32; n_slots * bw];
+                dst_a.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+                dst_b.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+                for (i, &e) in ids.iter().enumerate() {
+                    assert_eq!(got[i] as usize, want[i], "n_used {n_used} step {step} id {i}: slot");
+                    let s = got[i] as usize;
+                    assert_eq!(&a[s * aw..(s + 1) * aw], &src_a_data[e * aw..(e + 1) * aw], "step {step} a {e}");
+                    assert_eq!(&b[s * bw..(s + 1) * bw], &src_b_data[e * bw..(e + 1) * bw], "step {step} b {e}");
+                }
+            }
+            assert!(total_miss > 50, "test must exercise eviction ({total_miss} misses)");
+        }
+    }
+
     #[test]
     fn hip_moe_ops_match_cpu() {
         let Some((_g, ctx)) = try_ctx() else { return };
