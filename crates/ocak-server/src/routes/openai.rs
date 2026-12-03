@@ -391,7 +391,8 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
     let tool_defs = tool_choice.filter(tools::extract_openai_tools(&req.tools));
     let has_tools = !tool_defs.is_empty();
-    let mut chat_msgs = tools::openai_to_chat(&req.messages, &tool_defs);
+    let dialect = tools::ToolDialect::for_family(fam);
+    let mut chat_msgs = tools::openai_to_chat(&req.messages, &tool_defs, dialect);
     tool_choice.instruct(&mut chat_msgs);
 
     let enable_thinking = req
@@ -422,7 +423,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
-        tool_choice.prefill().unwrap_or_default()
+        tool_choice.prefill_for(dialect).unwrap_or_default()
     } else {
         String::new()
     };
@@ -552,7 +553,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 });
                 if has_tools {
                     let (_, answer) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
-                    let (clean, calls) = tools::parse_tool_calls(&answer, "call_");
+                    let (clean, calls) = tools::parse_tool_calls(&answer, "call_", dialect, &tool_defs);
                     // Text after the first tool call (or of a malformed one) was not streamed.
                     let rest = gate.unstreamed(&clean);
                     if !rest.is_empty() {
@@ -661,7 +662,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let build_choice = |index: usize, gr: &ocak_engine::GenResult| -> Value {
         let (reasoning_opt, answer_text) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
         let (mut msg_obj, finish_reason) = if has_tools {
-            let (clean, calls) = tools::parse_tool_calls(&answer_text, "call_");
+            let (clean, calls) = tools::parse_tool_calls(&answer_text, "call_", dialect, &tool_defs);
             if !calls.is_empty() {
                 let tc_json: Vec<Value> = calls
                     .iter()

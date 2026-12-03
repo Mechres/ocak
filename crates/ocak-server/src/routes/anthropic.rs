@@ -38,10 +38,10 @@ pub(crate) struct AnthropicReq {
     pub(crate) thinking: Option<Value>,
 }
 
-pub(crate) fn anthropic_to_chat(req: &AnthropicReq) -> Vec<ChatMessage> {
+pub(crate) fn anthropic_to_chat(req: &AnthropicReq, dialect: tools::ToolDialect) -> Vec<ChatMessage> {
     let choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
     let tool_defs = choice.filter(tools::extract_anthropic_tools(&req.tools));
-    let mut msgs = tools::anthropic_messages_to_chat(req.system.as_ref(), &req.messages, &tool_defs);
+    let mut msgs = tools::anthropic_messages_to_chat(req.system.as_ref(), &req.messages, &tool_defs, dialect);
     choice.instruct(&mut msgs);
     msgs
 }
@@ -86,9 +86,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     } else {
         Vec::new()
     };
-    let has_tools = !tools::ToolChoice::parse(req.tool_choice.as_ref())
-        .filter(tools::extract_anthropic_tools(&req.tools))
-        .is_empty();
+    let dialect = tools::ToolDialect::for_family(fam);
+    let tool_defs = tools::ToolChoice::parse(req.tool_choice.as_ref()).filter(tools::extract_anthropic_tools(&req.tools));
+    let has_tools = !tool_defs.is_empty();
     // `thinking: {"type": "enabled", "budget_tokens": N}` caps the reasoning block.
     let think_budget = req
         .thinking
@@ -103,7 +103,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         .and_then(|v| v.as_str())
         .map(|t| t != "disabled")
         .unwrap_or(true);
-    let chat_msgs = anthropic_to_chat(&req);
+    let chat_msgs = anthropic_to_chat(&req, dialect);
     // An explicit `thinking: {"type": "enabled"}` on a template that only thinks when asked (Qwen3.5) opens the
     // reasoning block as the model's own template would (same rule as `enable_thinking: true` on /v1/chat/completions).
     let explicit_think = req.thinking.as_ref().and_then(|v| v.get("type")).and_then(|v| v.as_str()) == Some("enabled");
@@ -121,7 +121,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     }
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
-        tools::ToolChoice::parse(req.tool_choice.as_ref()).prefill().unwrap_or_default()
+        tools::ToolChoice::parse(req.tool_choice.as_ref())
+            .prefill_for(dialect)
+            .unwrap_or_default()
     } else {
         String::new()
     };
@@ -348,7 +350,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                     }
                     if has_tools {
                         let (_, answer) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
-                        let (clean, calls) = tools::parse_tool_calls(&answer, "toolu_");
+                        let (clean, calls) = tools::parse_tool_calls(&answer, "toolu_", dialect, &tool_defs);
                         let mut idx = if cur_block_kind.is_some() { cur_block_idx + 1 } else { 0 };
                         // Text after the calls (or a malformed call kept as text) was not streamed.
                         let rest = gate.unstreamed(&clean);
@@ -433,7 +435,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                 blocks.push(json!({ "type": "thinking", "thinking": r_txt, "signature": signature }));
             }
             let stop_reason = if has_tools {
-                let (clean, calls) = tools::parse_tool_calls(&answer, "toolu_");
+                let (clean, calls) = tools::parse_tool_calls(&answer, "toolu_", dialect, &tool_defs);
                 if !calls.is_empty() {
                     if !clean.is_empty() {
                         blocks.push(json!({ "type": "text", "text": clean }));
@@ -484,7 +486,7 @@ pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json
         )
             .into_response();
     };
-    let chat_msgs = anthropic_to_chat(&req);
+    let chat_msgs = anthropic_to_chat(&req, tools::ToolDialect::Hermes);
     let text: String = chat_msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
     let fallback = text.len() / 4;
     // Opening the GGUF and building the tokenizer is blocking work: off the async workers, and

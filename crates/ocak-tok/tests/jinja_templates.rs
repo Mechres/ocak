@@ -9,12 +9,14 @@ fn conv(system: bool) -> Vec<ChatMessage> {
         v.push(ChatMessage {
             role: "system".into(),
             content: "SYSMSG".into(),
+            ..Default::default()
         });
     }
     for (r, c) in [("user", "FIRSTQ"), ("assistant", "FIRSTA"), ("user", "SECONDQ")] {
         v.push(ChatMessage {
             role: r.into(),
             content: c.into(),
+            ..Default::default()
         });
     }
     v
