@@ -405,6 +405,18 @@ impl NativeEngine {
                 n_pages = n_pages.min(fit_pages).max(min_pages);
             }
         }
+        // A single Vulkan storage buffer cannot be addressed past 4 GiB: a larger KV pool silently reads
+        // garbage for the layers beyond that point (found as incoherent output on Qwen3-4B at 32k context).
+        if matches!(opts.backend, BackendKind::Vulkan) && !host_budget && page_bytes > 0 {
+            let (pages, ctx) = cap_kv_pages_for_vulkan(n_pages, max_ctx, page_bytes);
+            if ctx < max_ctx {
+                eprintln!("ocak: a {max_ctx}-token context needs a KV buffer over Vulkan's 4 GiB limit; using {ctx}");
+            } else if pages < n_pages {
+                eprintln!("ocak: KV pool limited to {pages} pages (Vulkan storage buffers are limited to 4 GiB)");
+            }
+            n_pages = pages;
+            max_ctx = ctx;
+        }
         let kv_format = if matches!(opts.backend, BackendKind::CpuAvx2) && generic {
             "f32"
         } else if kv_gtt {
@@ -3131,6 +3143,24 @@ fn host_kv_budget() -> Option<u64> {
     Some((kb * 1024).saturating_sub(6 * 1024 * 1024 * 1024))
 }
 
+/// Largest KV buffer a Vulkan executor may allocate: storage buffer ranges end at 4 GiB - 1, and the
+/// page size is a whole number of bytes per page across all layers, so keep a little slack.
+const VK_MAX_KV_BYTES: u64 = (1u64 << 32) - 64 * 1024 * 1024;
+
+/// Applies the 4 GiB Vulkan buffer limit to a KV pool of `n_pages` pages of `page_bytes` for a
+/// `max_ctx`-token context: fewer pages, and a shorter context only when a single full context does
+/// not fit. Returns `(n_pages, max_ctx)`.
+fn cap_kv_pages_for_vulkan(n_pages: usize, max_ctx: usize, page_bytes: u64) -> (usize, usize) {
+    let cap = (VK_MAX_KV_BYTES / page_bytes.max(1)) as usize;
+    let mut max_ctx = max_ctx;
+    let min_pages = |ctx: usize| ctx.div_ceil(PAGE_TOKENS) + 16;
+    if cap < min_pages(max_ctx) {
+        let fit_ctx = (cap.saturating_sub(16) * PAGE_TOKENS) / 256 * 256;
+        max_ctx = fit_ctx.max(2048).min(max_ctx);
+    }
+    (n_pages.min(cap).max(min_pages(max_ctx)), max_ctx)
+}
+
 fn vram_kv_budget(weight_bytes: u64) -> Option<u64> {
     const MARGIN: u64 = 768 * 1024 * 1024;
     let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
@@ -3144,6 +3174,27 @@ fn vram_kv_budget(weight_bytes: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::fit_prompt_tokens;
+
+    #[test]
+    fn vulkan_kv_cap_keeps_buffers_under_4_gib() {
+        use super::{cap_kv_pages_for_vulkan, PAGE_TOKENS, VK_MAX_KV_BYTES};
+        // Qwen3-4B Q8 KV: 1,327,104 bytes per 16-token page. A 32k context with twice-the-context pages is
+        // 5 GiB and must be cut down to what fits; one full context (2048 pages) still fits.
+        let pb = 1_327_104u64;
+        let (pages, ctx) = cap_kv_pages_for_vulkan(4096, 32768, pb);
+        assert_eq!(ctx, 32768);
+        assert!(pages as u64 * pb <= VK_MAX_KV_BYTES && pages >= 32768 / PAGE_TOKENS + 16, "{pages}");
+        // Below the limit nothing changes.
+        assert_eq!(cap_kv_pages_for_vulkan(2048, 16384, pb), (2048, 16384));
+        // A model whose pages are so large that one 32k context cannot fit gets a shorter context.
+        let big = 8 * 1024 * 1024u64; // 8 MiB per page
+        let (pages, ctx) = cap_kv_pages_for_vulkan(4096, 32768, big);
+        assert!((2048..32768).contains(&ctx), "{ctx}");
+        assert!(
+            pages as u64 * big <= VK_MAX_KV_BYTES || pages <= ctx / PAGE_TOKENS + 16,
+            "{pages} {ctx}"
+        );
+    }
 
     #[test]
     fn fit_prompt_keeps_head_and_tail() {
