@@ -236,9 +236,46 @@ fn upload_mat_gtt_or_vram(g: &GgufFile, c: &Arc<VkContext>, name: &str) -> Resul
     Ok((buf, wt, t.n_cols() as u32, t.n_rows() as u32))
 }
 
+/// `OCAK_EXPERT_TRACE=<file>`: appends the routed expert ids of every decoded token (one byte each, one
+/// group of `n_used` per logical layer slot) to the file, for measuring routing skew.
+struct ExpertTrace {
+    buf: Buffer,
+    file: std::io::BufWriter<std::fs::File>,
+    announced: bool,
+}
+
+impl ExpertTrace {
+    fn from_env(vk: &Option<Arc<VkContext>>, n_slot: usize, n_used: usize) -> Option<Self> {
+        let path = std::env::var("OCAK_EXPERT_TRACE").ok().filter(|p| !p.is_empty())?;
+        let ctx = vk.as_ref()?;
+        let file = std::fs::File::create(&path).ok()?;
+        let buf = ctx.create_device_buffer((n_slot * n_used * 4) as u64).ok()?;
+        eprintln!("ocak: tracing routed experts of decoded tokens to {path}");
+        Some(Self {
+            buf,
+            file: std::io::BufWriter::new(file),
+            announced: false,
+        })
+    }
+
+    fn write(&mut self, ids: &[u32], n_slot: usize, n_used: usize, loop_info: (usize, usize, usize, usize)) {
+        use std::io::Write;
+        if !self.announced {
+            self.announced = true;
+            let (n_phys, a, b, passes) = loop_info;
+            eprintln!(
+                "ocak: expert trace: {n_slot} layer slots ({n_phys} physical, loop {a}..{b} x{passes}), {n_used} used, 1 byte per id"
+            );
+        }
+        let bytes: Vec<u8> = ids.iter().map(|&i| i as u8).collect();
+        let _ = self.file.write_all(&bytes).and_then(|_| self.file.flush());
+    }
+}
+
 pub struct InklingExec {
     gguf: Arc<GgufFile>,
     vk: Option<Arc<VkContext>>,
+    expert_trace: Option<ExpertTrace>,
     n_phys: usize,
     core_start: usize,
     core_end: usize,
@@ -937,9 +974,11 @@ impl InklingExec {
             }
         }
 
+        let expert_trace = ExpertTrace::from_env(&vk, n_slot, n_expert_used);
         Ok(Self {
             gguf: g,
             vk,
+            expert_trace,
             n_phys,
             core_start,
             core_end,
@@ -1763,6 +1802,15 @@ impl InklingExec {
             true,
             self.exp_w_scale,
         );
+        if let Some(tr) = &self.expert_trace {
+            rec.copy_buf_region(
+                &gp.top_ids,
+                0,
+                &tr.buf,
+                (il * self.n_expert_used * 4) as u64,
+                (self.n_expert_used * 4) as u64,
+            );
+        }
         rec.barrier();
         let (b_gu, wt_gu) = p.exps.gpu_gu.as_ref().unwrap();
         let (b_dn, wt_dn) = p.exps.gpu_dn.as_ref().unwrap();
@@ -2905,8 +2953,21 @@ impl InklingExec {
                 rec.argmax(&gp.logits_buf, 0, &gp.argmax_buf, self.n_vocab_unpadded as u32);
                 rec.barrier();
                 let mut idx = [0u32; 1];
-                rec.finish_and_read(&mut [(&gp.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx))])
-                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                let n_slot = self.n_phys + (self.n_passes - 1) * (self.core_end - self.core_start);
+                let mut ids = vec![0u32; self.expert_trace.as_ref().map_or(0, |_| n_slot * self.n_expert_used)];
+                if let Some(tr) = &self.expert_trace {
+                    rec.finish_and_read(&mut [
+                        (&gp.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx)),
+                        (&tr.buf, 0, bytemuck::cast_slice_mut(&mut ids)),
+                    ])
+                } else {
+                    rec.finish_and_read(&mut [(&gp.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx))])
+                }
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                let info = (self.n_phys, self.core_start, self.core_end, self.n_passes);
+                if let Some(tr) = self.expert_trace.as_mut() {
+                    tr.write(&ids, n_slot, self.n_expert_used, info);
+                }
                 return Ok(Some(idx[0]));
             }
             // Hidden state and logits are read back inside the same submit, straight into the
@@ -2922,7 +2983,16 @@ impl InklingExec {
                     bytemuck::cast_slice_mut(&mut self.logits[..self.n_vocab_unpadded]),
                 ));
             }
+            let n_slot = self.n_phys + (self.n_passes - 1) * (self.core_end - self.core_start);
+            let mut ids = vec![0u32; self.expert_trace.as_ref().map_or(0, |_| n_slot * self.n_expert_used)];
+            if let Some(tr) = &self.expert_trace {
+                reads.push((&tr.buf, 0, bytemuck::cast_slice_mut(&mut ids)));
+            }
             rec.finish_and_read(&mut reads).map_err(|e| EngineError::Backend(e.to_string()))?;
+            let info = (self.n_phys, self.core_start, self.core_end, self.n_passes);
+            if let Some(tr) = self.expert_trace.as_mut() {
+                tr.write(&ids, n_slot, self.n_expert_used, info);
+            }
             if out.logits && self.softcap > 0.0 {
                 let sc = self.softcap;
                 for v in &mut self.logits[..self.n_vocab_unpadded] {

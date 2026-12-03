@@ -329,6 +329,47 @@ struct XingLayer {
     ffn: XingFfn,
 }
 
+/// Routing trace sink (diagnostic, see `XingExec::expert_trace`).
+#[cfg(feature = "vulkan")]
+struct ExpertTrace {
+    buf: Buffer,
+    file: std::io::BufWriter<std::fs::File>,
+    /// MoE layer index -> slot in the trace buffer.
+    slot: Vec<Option<usize>>,
+    announced: bool,
+}
+
+#[cfg(feature = "vulkan")]
+impl ExpertTrace {
+    fn from_env(vk: &Option<Arc<VkContext>>, cfg: &XingConfig) -> Option<Self> {
+        let path = std::env::var("OCAK_EXPERT_TRACE").ok().filter(|p| !p.is_empty())?;
+        let ctx = vk.as_ref()?;
+        let file = std::fs::File::create(&path).ok()?;
+        let buf = ctx.create_device_buffer((cfg.n_layer * cfg.n_used * 4) as u64).ok()?;
+        eprintln!("ocak: tracing routed experts of decoded tokens to {path}");
+        Some(Self {
+            buf,
+            file: std::io::BufWriter::new(file),
+            slot: vec![None; cfg.n_layer],
+            announced: false,
+        })
+    }
+
+    fn write(&mut self, ids: &[u32], n_used: usize, n_expert: usize) {
+        use std::io::Write;
+        let n = self.slot.iter().flatten().count() * n_used;
+        if !self.announced {
+            self.announced = true;
+            eprintln!(
+                "ocak: expert trace: {} MoE layers, {n_used} used of {n_expert} experts, 1 byte per id",
+                n / n_used
+            );
+        }
+        let bytes: Vec<u8> = ids[..n].iter().map(|&i| i as u8).collect();
+        let _ = self.file.write_all(&bytes).and_then(|_| self.file.flush());
+    }
+}
+
 pub struct XingExec {
     g: Arc<GgufFile>,
     pub cfg: XingConfig,
@@ -359,6 +400,10 @@ pub struct XingExec {
     /// per layer instead of having every matmul tile read host memory over PCIe.
     #[cfg(feature = "vulkan")]
     moe_stage: Option<[Buffer; 3]>,
+    /// `OCAK_EXPERT_TRACE=<file>`: appends the routed expert ids of every decoded token (one byte each,
+    /// layer-major over the MoE layers) to the file, for measuring routing skew.
+    #[cfg(feature = "vulkan")]
+    expert_trace: Option<ExpertTrace>,
     /// Compact MLA latent KV cache: [n_layer][max_ctx][kv_rank + n_rot]
     kv_cache: Vec<f32>,
     max_ctx: usize,
@@ -394,6 +439,8 @@ impl XingExec {
         // Reserve the expert staging buffers up front, while VRAM is still free, if the model is
         // unlikely to fit entirely (weights + ~1.5 GiB for KV cache and activations).
         #[cfg(feature = "vulkan")]
+        #[cfg(feature = "vulkan")]
+        let expert_trace = ExpertTrace::from_env(&vk, &cfg);
         let moe_stage: Option<[Buffer; 3]> = match &vk {
             Some(c) if g.file_len() + (3u64 << 29) > c.vram_bytes() && !moe_indices.is_empty() => {
                 let max_bytes = |name: &str| {
@@ -805,6 +852,8 @@ impl XingExec {
             gpu_pipe,
             #[cfg(feature = "vulkan")]
             moe_stage,
+            #[cfg(feature = "vulkan")]
+            expert_trace,
             cfg,
             g,
         })
@@ -1762,6 +1811,11 @@ impl XingExec {
                             c.exp_weights_norm,
                             c.exp_weights_scale,
                         );
+                        if let Some(tr) = self.expert_trace.as_mut() {
+                            let n = tr.slot.iter().flatten().count();
+                            let slot = *tr.slot[li].get_or_insert(n);
+                            rec.copy_buf_region(&gp.top_ids, 0, &tr.buf, (slot * c.n_used * 4) as u64, (c.n_used * 4) as u64);
+                        }
                         rec.swiglu(bg, sh_off, bu, sh_off, ba, sh_off, c.n_ff_exp as u32);
                         rec.barrier();
                         let (vg, vu, vd) = (
@@ -1846,8 +1900,19 @@ impl XingExec {
                 rec.argmax(&gp.logits_buf, 0, &gp.argmax_buf, c.n_vocab as u32);
                 rec.barrier();
                 let mut idx = [0u32; 1];
-                rec.finish_and_read(&mut [(&gp.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx))])
-                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                let mut ids = vec![0u32; self.expert_trace.as_ref().map_or(0, |_| c.n_layer * c.n_used)];
+                if let Some(tr) = &self.expert_trace {
+                    rec.finish_and_read(&mut [
+                        (&gp.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx)),
+                        (&tr.buf, 0, bytemuck::cast_slice_mut(&mut ids)),
+                    ])
+                } else {
+                    rec.finish_and_read(&mut [(&gp.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx))])
+                }
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                if let Some(tr) = self.expert_trace.as_mut() {
+                    tr.write(&ids, c.n_used, c.n_expert);
+                }
                 return Ok(Some(idx[0]));
             }
             // Read back inside the same submit (no separate download submits).
@@ -1858,7 +1923,14 @@ impl XingExec {
             if out.logits {
                 reads.push((&gp.logits_buf, 0, bytemuck::cast_slice_mut(&mut self.logits)));
             }
+            let mut ids = vec![0u32; self.expert_trace.as_ref().map_or(0, |_| c.n_layer * c.n_used)];
+            if let Some(tr) = &self.expert_trace {
+                reads.push((&tr.buf, 0, bytemuck::cast_slice_mut(&mut ids)));
+            }
             rec.finish_and_read(&mut reads).map_err(|e| EngineError::Backend(e.to_string()))?;
+            if let Some(tr) = self.expert_trace.as_mut() {
+                tr.write(&ids, c.n_used, c.n_expert);
+            }
             return Ok(None);
         }
 
