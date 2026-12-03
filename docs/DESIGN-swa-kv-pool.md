@@ -4,6 +4,9 @@ Status: design, not implemented. Decisions: sliding-window prefix reuse via reta
 recompute fallback; Vulkan first, default on, `OCAK_SWA_POOL=0` as the escape hatch; HIP follows with the
 same plumbing.
 
+Amendment (found while implementing): the original "recompute the window tail" fallback is not exact, see
+section 4; the fallback is now a full prefill.
+
 ## Problem
 
 Every layer indexes KV by one shared physical page id (`layer_kv_off + page * per-layer page words`), so
@@ -33,14 +36,18 @@ read. Gemma 4 12B costs about 193 KB/token (about 184 KB of it SWA) and is cappe
 3. **Executors.** `VkExec` / `HipExec` allocate per-layer KV with the smaller page count for SWA layers,
    upload the second table next to the first, and dispatch SWA layers with it. Gemma 4 layers that reuse
    another layer's KV use the source layer's table.
-4. **Prefix reuse.**
-   - *Retained leases.* A finished sequence keeps its lease in a small LRU (2 spare leases beyond the active
-     slots) with its evaluated token list. A new request that shares a prefix `k` with a retained entry
-     adopts the lease when `k` is within `R - W/16 - 1` pages (about 512 tokens) of the entry's end: the ring
-     still holds `[k - W, k)`, so prefill continues from `k`. This is the multi-turn chat case.
-   - *Fallback (recompute).* Otherwise take a fresh lease, resume at `max(0, k - (W + 16))` rounded to a page,
-     give the sequence fresh private global pages for the re-prefilled tail, and re-prefill the window tail.
-     Costs about 1k tokens of prefill per hit and gains nothing for prefixes shorter than the window.
+4. **Prefix reuse (exact only).**
+   - *Retained leases.* A finished sequence keeps its lease (with its evaluated token list); `acquire` takes the
+     oldest retained lease when no free one is left. A new request that shares a prefix `k` with a retained
+     entry adopts the lease when the ring still holds `[k - W, k)` (within `R - W/16 - 1` pages, about 500
+     tokens, of the entry's end): prefill continues from `k`, and the shared global pages come from the radix
+     tree. This is the multi-turn chat / regenerate case, and it is exact because the ring was written during
+     the original full pass.
+   - *No adoptable lease: no reuse.* The sequence takes a fresh lease and prefills from position 0. A
+     "recompute only the last window" fallback was rejected: a sliding-window layer's keys at position `t`
+     depend on earlier positions through every layer below it, so a tail recomputed from a truncated start does
+     not reproduce the original keys (and the project's rule is identical output with and without the cache).
+     The cost is that two prompts sharing only a long system prompt (no continuation) do not reuse it.
    - The radix tree and its page lifecycle are unchanged; shared global pages are never rewritten.
 5. **Out of scope first cut.** Disk KV cache for SWA-pool models (it addresses pages per layer): disabled for
    them, as it already is for mixed-geometry models.

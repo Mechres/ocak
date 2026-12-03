@@ -49,6 +49,8 @@ pub struct SlotStep<'a> {
     pub rec_slot: usize,
     /// RoPE position minus KV slot (M-RoPE models after an image; 0 otherwise).
     pub rope_delta: i64,
+    /// SWA ring lease of this sequence (executors with an SWA pool; 0 otherwise).
+    pub swa_lease: usize,
 }
 
 #[cfg(feature = "hip")]
@@ -241,6 +243,12 @@ pub trait Executor: Send {
     fn import_recurrent(&mut self, _data: &[u8]) -> Result<bool, EngineError> {
         Ok(false)
     }
+    /// The SWA ring pool this executor was built with, if any (see `swa_pool`).
+    fn swa_plan(&self) -> Option<&crate::swa_pool::SwaPlan> {
+        None
+    }
+    /// Selects the ring lease the following single-sequence forwards (`forward*`) use.
+    fn set_swa_lease(&mut self, _lease: usize) {}
     /// Copies the small conv-history state of a linear-KV executor (Inkling) to host memory, so a later
     /// prompt that extends this one can resume from here. `None` when the executor has no such state.
     fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {

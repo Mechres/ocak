@@ -14,6 +14,7 @@ pub mod inkling_hip;
 pub mod mtp;
 pub mod sampler;
 pub mod stop;
+pub mod swa_pool;
 pub mod vision;
 #[cfg(feature = "vulkan")]
 pub mod vision_vk;

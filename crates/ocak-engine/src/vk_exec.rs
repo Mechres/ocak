@@ -47,6 +47,15 @@ enum LastLayer<'a> {
     Add,
 }
 
+/// Executor state of the SWA ring pool: the plan, the lease single-sequence forwards use, and the SWA page
+/// table (same layout as `pt_buf`, so a slot's table offset is the same in both).
+struct VkSwa {
+    plan: crate::swa_pool::SwaPlan,
+    lease: usize,
+    pt: Buffer,
+    last: Vec<u32>,
+}
+
 struct WeightBuf {
     buf: Arc<Buffer>,
     ty: WType,
@@ -256,6 +265,8 @@ pub struct VkExec {
     kv: Buffer,
     /// Start (in u32 words) of each KV layer's region of the KV buffer; layers can differ in row size (Gemma 4).
     kv_layer_off: Vec<u64>,
+    /// SWA ring pool (sliding-window layers use `swa.pt` instead of `pt_buf`).
+    swa: Option<VkSwa>,
     pt_buf: Buffer,
     /// Contents last uploaded to pt_buf: the page table changes once per 16-token page, so the
     /// per-step synchronous upload (a submit + fence wait) is skipped when it is unchanged.
@@ -509,7 +520,13 @@ fn add_pre_norm(
 }
 
 impl VkExec {
-    pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize, moe_gtt_layers: usize) -> Result<Self, EngineError> {
+    pub fn new(
+        g: Arc<GgufFile>,
+        cfg: ModelConfig,
+        n_pages: usize,
+        moe_gtt_layers: usize,
+        swa_plan: Option<crate::swa_pool::SwaPlan>,
+    ) -> Result<Self, EngineError> {
         // Gemma 4's 512-wide global heads go through `attention_wide` (up to 512); everything else is limited to 256.
         if cfg.head_dim > if cfg.arch == "gemma4" { 512 } else { 256 } {
             return Err(EngineError::Unsupported(format!(
@@ -901,9 +918,14 @@ impl VkExec {
         // 1 x 512 global ones), not by the largest layer's.
         let mut kv_layer_off: Vec<u64> = Vec::with_capacity(cfg.n_kv_layers + 1);
         let mut kv_words = 0u64;
-        for (nkv, hd) in cfg.kv_layer_dims() {
+        for (i, (nkv, hd)) in cfg.kv_layer_dims().into_iter().enumerate() {
             kv_layer_off.push(kv_words);
-            kv_words += (n_pages * 2 * 16 * ocak_vk::q8_kv_row_words(nkv, hd)) as u64;
+            // Sliding-window layers hold only a ring of pages per lease, not a page per logical page.
+            let pages = match &swa_plan {
+                Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
+                _ => n_pages,
+            };
+            kv_words += (pages * 2 * 16 * ocak_vk::q8_kv_row_words(nkv, hd)) as u64;
         }
         // OCAK_KV_GTT=1 keeps the whole paged KV cache in host-visible GTT memory. Attention reads
         // it over PCIe, but context is then limited by system RAM instead of VRAM.
@@ -980,6 +1002,15 @@ impl VkExec {
             hidden_tail: None,
             kv,
             kv_layer_off,
+            swa: match swa_plan {
+                Some(plan) => Some(VkSwa {
+                    plan,
+                    lease: 0,
+                    pt: mk((n_pages * 8).max(64))?,
+                    last: Vec::new(),
+                }),
+                None => None,
+            },
             pt_buf: mk((n_pages * 8).max(64))?,
             pt_last: Vec::new(),
             max_pages: (n_pages * 8).max(64),
@@ -1507,6 +1538,16 @@ impl Executor for VkExec {
         want_drafts.min(self.max_verify_drafts())
     }
 
+    fn swa_plan(&self) -> Option<&crate::swa_pool::SwaPlan> {
+        self.swa.as_ref().map(|s| &s.plan)
+    }
+
+    fn set_swa_lease(&mut self, lease: usize) {
+        if let Some(s) = &mut self.swa {
+            s.lease = lease;
+        }
+    }
+
     fn supports_recurrent_export(&self) -> bool {
         true
     }
@@ -1590,7 +1631,15 @@ impl Executor for VkExec {
         if pt_packed.len() > self.max_pages {
             return Err(EngineError::Context("multi-slot page tables exceed GPU capacity".into()));
         }
-        self.upload_pt(&pt_packed)?;
+        if let Some(swa) = &self.swa {
+            // Same packed layout as the global table, each slot's entries from its own ring lease.
+            let mut want = Vec::with_capacity(pt_packed.len());
+            for s in slots {
+                want.extend((0..s.page_table.len()).map(|p| swa.plan.page(s.swa_lease, p)));
+            }
+            self.upload_swa_pt(&want)?;
+        }
+        self.upload_global_pt(&pt_packed)?;
 
         if slots.len() > 2 {
             let need_alloc = self.multi_logits_buf.as_ref().is_none_or(|(cap, _)| *cap < slots.len());
@@ -1830,7 +1879,7 @@ impl Executor for VkExec {
                         (b * kv_dim) as u64,
                         &self.kv,
                         kv_off,
-                        &self.pt_buf,
+                        self.pt_for(*sliding_window),
                         pt_offs[b],
                         s.pos as u32,
                         kv_dim as u32,
@@ -1844,7 +1893,7 @@ impl Executor for VkExec {
                         (b * qd as usize) as u64,
                         &self.kv,
                         kv_off,
-                        &self.pt_buf,
+                        self.pt_for(*sliding_window),
                         pt_offs[b],
                         &self.attn,
                         (b * qd as usize) as u64,
@@ -2854,7 +2903,7 @@ impl VkExec {
                         0,
                         &self.kv,
                         kv_off,
-                        &self.pt_buf,
+                        self.pt_for(*sliding_window),
                         0,
                         pos as u32,
                         *n_head_kv * c.head_dim as u32,
@@ -2866,7 +2915,7 @@ impl VkExec {
                         0,
                         &self.kv,
                         kv_off,
-                        &self.pt_buf,
+                        self.pt_for(*sliding_window),
                         0,
                         &self.attn,
                         0,
@@ -2999,6 +3048,39 @@ impl VkExec {
     /// Upload the page table unless pt_buf already holds exactly these entries (prefix
     /// comparison is not enough: entries are rewritten when sequences fork / reuse pages).
     fn upload_pt(&mut self, page_table: &[u32]) -> Result<(), EngineError> {
+        if let Some(swa) = &self.swa {
+            let mut want = Vec::new();
+            swa.plan.fill_table(swa.lease, page_table.len(), &mut want);
+            self.upload_swa_pt(&want)?;
+        }
+        self.upload_global_pt(page_table)
+    }
+
+    /// Uploads the SWA page table unless `swa.pt` already holds exactly these entries.
+    fn upload_swa_pt(&mut self, want: &[u32]) -> Result<(), EngineError> {
+        let Some(swa) = &mut self.swa else { return Ok(()) };
+        if swa.last.len() >= want.len() && swa.last[..want.len()] == *want {
+            return Ok(());
+        }
+        self.ctx
+            .upload(&swa.pt, 0, bytemuck::cast_slice(want))
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        if swa.last.len() < want.len() {
+            swa.last.resize(want.len(), 0);
+        }
+        swa.last[..want.len()].copy_from_slice(want);
+        Ok(())
+    }
+
+    /// The page table for a layer with sliding window `window` (0 = global attention).
+    fn pt_for(&self, window: u32) -> &Buffer {
+        match &self.swa {
+            Some(s) if window > 0 => &s.pt,
+            _ => &self.pt_buf,
+        }
+    }
+
+    fn upload_global_pt(&mut self, page_table: &[u32]) -> Result<(), EngineError> {
         if self.pt_last.len() >= page_table.len() && self.pt_last[..page_table.len()] == *page_table {
             return Ok(());
         }
@@ -3339,7 +3421,7 @@ impl VkExec {
                             0,
                             &self.kv,
                             kv_off,
-                            &self.pt_buf,
+                            self.pt_for(*sliding_window),
                             0,
                             pos0 as u32,
                             kv_dim as u32,
@@ -3354,7 +3436,7 @@ impl VkExec {
                             0,
                             &self.kv,
                             kv_off,
-                            &self.pt_buf,
+                            self.pt_for(*sliding_window),
                             0,
                             &self.attn,
                             0,
@@ -3371,7 +3453,7 @@ impl VkExec {
                             0,
                             &self.kv,
                             kv_off,
-                            &self.pt_buf,
+                            self.pt_for(*sliding_window),
                             0,
                             &self.attn,
                             0,
@@ -3391,7 +3473,7 @@ impl VkExec {
                                 (b * qd as usize) as u64,
                                 &self.kv,
                                 kv_off,
-                                &self.pt_buf,
+                                self.pt_for(*sliding_window),
                                 0,
                                 &self.attn,
                                 (b * qd as usize) as u64,

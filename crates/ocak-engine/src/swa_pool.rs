@@ -1,0 +1,238 @@
+//! Sliding-window (SWA) KV pool: SWA layers keep a small per-sequence ring of pages instead of one page per
+//! logical page, so their KV memory no longer grows with the context. See docs/DESIGN-swa-kv-pool.md.
+//!
+//! A sequence owns one *lease* (a block of `ring_pages` pages in every SWA layer's pool). Its SWA page table
+//! maps logical page `p` to `lease * ring_pages + p % ring_pages`, so ordinary paged attention / KV-write
+//! kernels read and write a ring. A finished sequence's lease can be retained: a later request that continues
+//! it adopts the lease and finds its window tail still in the ring. Without an adoptable lease there is no prefix
+//! reuse: re-prefilling only the window tail would not reproduce the original keys exactly (each sliding-window
+//! layer's keys depend on earlier positions through the layers below), so such a request prefills from scratch.
+
+use crate::config::{LayerKind, ModelConfig};
+use ocak_kv::PAGE_TOKENS;
+use std::collections::VecDeque;
+
+/// Largest prefill chunk the ring must absorb (a chunk writes its keys before attending).
+pub const SWA_CHUNK: usize = 512;
+/// Default number of leases (active sequences + retained ones); `OCAK_SWA_LEASES` overrides it.
+pub const DEFAULT_LEASES: usize = 5;
+
+#[derive(Clone, Debug)]
+pub struct SwaPlan {
+    pub window: usize,
+    pub ring_pages: usize,
+    pub n_leases: usize,
+    /// Per KV layer: whether it is a sliding-window layer (uses the ring pool).
+    pub layer_swa: Vec<bool>,
+}
+
+impl SwaPlan {
+    /// The plan for `cfg` at context `max_ctx`, or `None` when the model has no SWA layers, the pool would not
+    /// save memory, or it is disabled with `OCAK_SWA_POOL=0`.
+    pub fn for_model(cfg: &ModelConfig, max_ctx: usize) -> Option<Self> {
+        if std::env::var("OCAK_SWA_POOL").is_ok_and(|v| v == "0") || cfg.is_hybrid {
+            return None;
+        }
+        let mut layer_swa = vec![false; cfg.n_kv_layers];
+        let mut window = 0usize;
+        for k in &cfg.layer_kinds {
+            if let LayerKind::FullAttn {
+                writes_kv: true,
+                kv_layer_idx,
+                sliding_window,
+                ..
+            } = *k
+            {
+                if sliding_window > 0 {
+                    if let Some(s) = layer_swa.get_mut(kv_layer_idx) {
+                        *s = true;
+                    }
+                    window = window.max(sliding_window);
+                }
+            }
+        }
+        if window == 0 {
+            return None;
+        }
+        let n_leases = std::env::var("OCAK_SWA_LEASES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_LEASES)
+            .max(2);
+        let plan = Self {
+            window,
+            ring_pages: (window + SWA_CHUNK).div_ceil(PAGE_TOKENS) + 2,
+            n_leases,
+            layer_swa,
+        };
+        // Only worth it when the ring pool is clearly smaller than the pages a full context needs.
+        let full = max_ctx.div_ceil(PAGE_TOKENS) + 16;
+        (plan.pool_pages() * 2 < full).then_some(plan)
+    }
+
+    /// Pages in each SWA layer's pool.
+    pub fn pool_pages(&self) -> usize {
+        self.ring_pages * self.n_leases
+    }
+
+    /// Pages a continuation may start past the end of a retained lease and still find its window in the ring.
+    pub fn slack_pages(&self) -> usize {
+        self.ring_pages.saturating_sub(self.window.div_ceil(PAGE_TOKENS) + 1)
+    }
+
+    /// Physical SWA page of logical page `p` for `lease`.
+    pub fn page(&self, lease: usize, p: usize) -> u32 {
+        (lease * self.ring_pages + p % self.ring_pages) as u32
+    }
+
+    /// Fills `out` with the SWA page table of `n` logical pages for `lease`.
+    pub fn fill_table(&self, lease: usize, n: usize, out: &mut Vec<u32>) {
+        out.clear();
+        out.extend((0..n).map(|p| self.page(lease, p)));
+    }
+}
+
+#[derive(Debug)]
+struct Retained {
+    lease: usize,
+    /// The tokens whose KV the ring holds (positions `0..tokens.len()`).
+    tokens: Vec<u32>,
+}
+
+/// Lease bookkeeping: free leases, plus finished sequences' leases kept for adoption.
+#[derive(Debug)]
+pub struct SwaLeases {
+    free: Vec<usize>,
+    retained: VecDeque<Retained>,
+}
+
+impl SwaLeases {
+    pub fn new(n_leases: usize) -> Self {
+        Self {
+            free: (0..n_leases).rev().collect(),
+            retained: VecDeque::new(),
+        }
+    }
+
+    /// A lease for a new sequence: a free one, else the oldest retained one. `None` when all are in use.
+    pub fn acquire(&mut self) -> Option<usize> {
+        self.free.pop().or_else(|| self.retained.pop_front().map(|r| r.lease))
+    }
+
+    pub fn release(&mut self, lease: usize) {
+        self.free.push(lease);
+    }
+
+    /// Keeps a finished sequence's lease for adoption (`tokens` are the positions its ring holds).
+    pub fn retain(&mut self, lease: usize, tokens: Vec<u32>) {
+        // No cap: `acquire` takes the oldest retained lease whenever no free one is left.
+        self.retained.push_back(Retained { lease, tokens });
+    }
+
+    /// Finds a retained lease whose ring still holds the window before the longest usable common prefix with
+    /// `tokens`. `matched_pages` is how many leading pages of `tokens` the radix tree holds; the resume point is a
+    /// page multiple no longer than that. Returns (lease, resume position) and removes the entry.
+    pub fn adopt(&mut self, plan: &SwaPlan, tokens: &[u32], matched_pages: usize) -> Option<(usize, usize)> {
+        let limit = tokens.len().saturating_sub(1);
+        let mut best: Option<(usize, usize)> = None; // (index, resume)
+        for (i, r) in self.retained.iter().enumerate() {
+            let lcp = r.tokens.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
+            let k = (lcp / PAGE_TOKENS).min(matched_pages) * PAGE_TOKENS;
+            if k == 0 || !ring_holds_window(plan, r.tokens.len(), k) {
+                continue;
+            }
+            if best.is_none_or(|(_, bk)| k > bk) {
+                best = Some((i, k));
+            }
+        }
+        let (i, k) = best?;
+        let r = self.retained.remove(i)?;
+        Some((r.lease, k))
+    }
+
+    pub fn n_retained(&self) -> usize {
+        self.retained.len()
+    }
+}
+
+/// Whether a ring written for positions `0..end` still holds every key of the window before position `k`
+/// (`k <= end`): logical pages `(k - window) / 16 ..= (k - 1) / 16` must not have been overwritten, i.e. lie in
+/// the last `ring_pages` pages written.
+pub fn ring_holds_window(plan: &SwaPlan, end: usize, k: usize) -> bool {
+    if k == 0 || k > end {
+        return false;
+    }
+    let first_needed = k.saturating_sub(plan.window) / PAGE_TOKENS;
+    let last_written = (end - 1) / PAGE_TOKENS;
+    last_written < plan.ring_pages || first_needed + plan.ring_pages > last_written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan() -> SwaPlan {
+        SwaPlan {
+            window: 1024,
+            ring_pages: (1024 + SWA_CHUNK).div_ceil(PAGE_TOKENS) + 2,
+            n_leases: 4,
+            layer_swa: vec![true, false],
+        }
+    }
+
+    #[test]
+    fn ring_table_wraps() {
+        let p = plan();
+        assert_eq!(p.page(1, 0), p.ring_pages as u32);
+        assert_eq!(p.page(1, p.ring_pages), p.ring_pages as u32);
+        assert_eq!(p.page(0, p.ring_pages + 3), 3);
+    }
+
+    #[test]
+    fn window_validity() {
+        let p = plan();
+        // Short sequence: the ring never wrapped.
+        assert!(ring_holds_window(&p, 500, 500));
+        // Long sequence continued at its end: the last window is resident.
+        assert!(ring_holds_window(&p, 20_000, 20_000));
+        // Resuming much earlier than the end needs pages the ring has overwritten.
+        assert!(!ring_holds_window(&p, 20_000, 10_000));
+        // Within the slack it still works.
+        let slack = p.slack_pages() * PAGE_TOKENS;
+        assert!(ring_holds_window(&p, 20_000, 20_000 - slack));
+        assert!(!ring_holds_window(&p, 20_000, 20_000 - slack - 2 * PAGE_TOKENS));
+    }
+
+    #[test]
+    fn adopt_requires_prefix_and_window() {
+        let p = plan();
+        let mut l = SwaLeases::new(2);
+        let a = l.acquire().unwrap();
+        let seq: Vec<u32> = (0..3000).collect();
+        l.retain(a, seq.clone());
+        // A continuation of the whole sequence adopts the lease at the last full page.
+        let mut next = seq.clone();
+        next.extend(5000..5100);
+        assert_eq!(l.adopt(&p, &next, 3000 / PAGE_TOKENS), Some((a, 2992)));
+        // Gone now.
+        assert_eq!(l.adopt(&p, &next, 3000 / PAGE_TOKENS), None);
+        // A diverging prompt (shared prefix 100 tokens) finds nothing usable far from the end.
+        let b = l.acquire().unwrap();
+        l.retain(b, seq.clone());
+        let mut other: Vec<u32> = (0..100).collect();
+        other.extend(9000..9500);
+        assert_eq!(l.adopt(&p, &other, 100 / PAGE_TOKENS), None);
+    }
+
+    #[test]
+    fn acquire_evicts_retained_when_free_is_empty() {
+        let mut l = SwaLeases::new(2);
+        let a = l.acquire().unwrap();
+        let b = l.acquire().unwrap();
+        assert!(l.acquire().is_none());
+        l.retain(a, vec![1, 2, 3]);
+        assert_eq!(l.acquire(), Some(a));
+        l.release(b);
+        assert_eq!(l.acquire(), Some(b));
+    }
+}

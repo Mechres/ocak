@@ -239,6 +239,10 @@ pub struct NativeEngine {
     /// Xing / Inkling keep one linear KV cache (no radix pages): the tokens whose KV (and, for
     /// Inkling, conv state) it holds after the last completed request, for prefix reuse.
     linear_cached: Vec<u32>,
+    /// SWA ring pool plan and lease bookkeeping (Gemma 3/4 on Vulkan); `None` when KV pages cover every layer.
+    swa: Option<(crate::swa_pool::SwaPlan, crate::swa_pool::SwaLeases)>,
+    /// The SWA lease of the single-sequence (`generate`) path while it runs.
+    swa_solo: Option<usize>,
     /// Inkling: the conv-history state right after the last prompt's prefill (tokens, blob), valid while the
     /// generation after it stayed short enough not to wrap the sliding-window KV ring.
     linear_snap: Option<(Vec<u32>, Vec<u8>)>,
@@ -347,7 +351,14 @@ impl NativeEngine {
             && std::env::var("OCAK_HIP_Q8_KV").is_ok();
         let kv_q8 = q8_kv || hip_q8;
         let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
+        // Sliding-window layers keep a small ring per sequence instead of a page per logical page.
+        let swa_plan = if matches!(opts.backend, BackendKind::Vulkan) && generic && !kv_gtt {
+            crate::swa_pool::SwaPlan::for_model(&cfg, max_ctx)
+        } else {
+            None
+        };
         let mut budget_offset = 0u64;
+        let mut swa_pool_bytes = 0u64;
         let clamp = matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip);
         let mut host_budget = false;
         let page_bytes = if cfg.arch == "xing4_0" {
@@ -365,6 +376,17 @@ impl NativeEngine {
             let (growth, swa) = inkling_kv_plan(&g, max_ctx);
             budget_offset = swa;
             growth
+        } else if let Some(plan) = &swa_plan {
+            let (global, swa) = kv_page_bytes_split(&cfg, kv_q8, &plan.layer_swa);
+            swa_pool_bytes = swa * plan.pool_pages() as u64;
+            budget_offset += swa_pool_bytes;
+            eprintln!(
+                "ocak: SWA KV pool: {} leases x {} pages ({} MiB) for the sliding-window layers",
+                plan.n_leases,
+                plan.ring_pages,
+                swa_pool_bytes >> 20
+            );
+            global
         } else {
             kv_page_bytes(&cfg, kv_q8, true)
         };
@@ -416,7 +438,7 @@ impl NativeEngine {
         // A single Vulkan storage buffer cannot be addressed past 4 GiB: a larger KV pool silently reads
         // garbage for the layers beyond that point (found as incoherent output on Qwen3-4B at 32k context).
         if matches!(opts.backend, BackendKind::Vulkan) && !host_budget && page_bytes > 0 {
-            let (pages, ctx) = cap_kv_pages_for_vulkan(n_pages, max_ctx, page_bytes);
+            let (pages, ctx) = cap_kv_pages_for_vulkan_fixed(n_pages, max_ctx, page_bytes, swa_pool_bytes);
             if ctx < max_ctx {
                 eprintln!("ocak: a {max_ctx}-token context needs a KV buffer over Vulkan's 4 GiB limit; using {ctx}");
             } else if pages < n_pages {
@@ -477,7 +499,7 @@ impl NativeEngine {
         } else {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
-                BackendKind::Vulkan => Box::new(VkExec::new(Arc::clone(&g), cfg.clone(), n_pages, n_cpu_moe)?),
+                BackendKind::Vulkan => Box::new(VkExec::new(Arc::clone(&g), cfg.clone(), n_pages, n_cpu_moe, swa_plan.clone())?),
                 #[cfg(not(feature = "vulkan"))]
                 BackendKind::Vulkan => return Err(EngineError::Backend("vulkan feature disabled".into())),
                 #[cfg(feature = "hip")]
@@ -488,6 +510,10 @@ impl NativeEngine {
             }
         };
         let backend_name = exec.name();
+        let swa = exec.swa_plan().cloned().map(|p| {
+            let leases = crate::swa_pool::SwaLeases::new(p.n_leases);
+            (p, leases)
+        });
         let mut mtp = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
             crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx)
                 .ok()
@@ -589,6 +615,8 @@ impl NativeEngine {
             rec_slot_next: 0,
             hybrid_pending: false,
             linear_cached: Vec::new(),
+            swa,
+            swa_solo: None,
             linear_snap: None,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
@@ -712,6 +740,10 @@ impl NativeEngine {
     /// Whether every KV-writing layer has the same `(n_head_kv, head_dim)`. The disk KV cache stores one
     /// uniform row width per layer, so mixed-geometry models (Gemma 4) cannot use it.
     fn kv_geometry_uniform(&self) -> bool {
+        // Sliding-window layers live in a per-sequence ring, not in addressable pages: nothing to persist.
+        if self.swa.is_some() {
+            return false;
+        }
         let mut geom = None;
         for k in &self.cfg.layer_kinds {
             if let crate::config::LayerKind::FullAttn {
@@ -985,7 +1017,19 @@ impl NativeEngine {
     }
 
     /// `prompt_tokens`: a pre-tokenized prompt used instead of `req.prompt` (no BOS is added).
-    fn generate_impl<F>(&mut self, req: &GenRequest, prompt_tokens: Option<&[u32]>, mut on_chunk: F) -> Result<GenResult, EngineError>
+    fn generate_impl<F>(&mut self, req: &GenRequest, prompt_tokens: Option<&[u32]>, on_chunk: F) -> Result<GenResult, EngineError>
+    where
+        F: FnMut(u32, &str) -> bool,
+    {
+        let r = self.generate_impl_inner(req, prompt_tokens, on_chunk);
+        // A lease still held here belongs to a run that did not finish normally: free it.
+        if let Some(l) = self.swa_solo.take() {
+            self.swa_end(Some(l), None);
+        }
+        r
+    }
+
+    fn generate_impl_inner<F>(&mut self, req: &GenRequest, prompt_tokens: Option<&[u32]>, mut on_chunk: F) -> Result<GenResult, EngineError>
     where
         F: FnMut(u32, &str) -> bool,
     {
@@ -1039,6 +1083,11 @@ impl NativeEngine {
         } else {
             self.match_prefix_for_prompt(&tokens)?
         };
+        let (swa_lease, cache_n) = self.swa_begin(&tokens, has_images, cache_n, &mut pages)?;
+        if let Some(l) = swa_lease {
+            self.swa_solo = Some(l);
+            self.exec.set_swa_lease(l);
+        }
 
         let ensure_page = |pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize| -> Result<(), EngineError> {
             let need = pos / PAGE_TOKENS + 1;
@@ -1643,6 +1692,11 @@ impl NativeEngine {
             }
         }
         self.pager.release(&pages);
+        // Keep the ring lease so a continuation of this sequence can adopt it (image prompts cannot).
+        if let Some(l) = self.swa_solo.take() {
+            let keep = (!has_images).then(|| tokens[..eval_len.min(tokens.len())].to_vec());
+            self.swa_end(Some(l), keep);
+        }
 
         let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
         if prof_mtp {
@@ -1925,6 +1979,15 @@ impl NativeEngine {
                 return Err(e);
             }
         };
+        let (swa_lease, cache_n) = match self.swa_begin(&tokens, has_images, cache_n, &mut pages) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(id) = rec_slot {
+                    self.release_rec_slot(id);
+                }
+                return Err(e);
+            }
+        };
 
         let prompt_len = tokens.len();
         let need_pages = (prompt_len - 1) / PAGE_TOKENS + 1;
@@ -1936,6 +1999,7 @@ impl NativeEngine {
                     if let Some(id) = rec_slot {
                         self.release_rec_slot(id);
                     }
+                    self.swa_end(swa_lease, None);
                     return Err(EngineError::KvExhausted);
                 }
             }
@@ -1947,6 +2011,7 @@ impl NativeEngine {
             cache_keys,
             slot_delta,
             rec_slot,
+            swa_lease,
             cache_n,
             pages,
             prompt_len,
@@ -1961,14 +2026,19 @@ impl NativeEngine {
             cache_keys,
             slot_delta,
             rec_slot,
+            swa_lease,
             cache_n,
             pages,
             prompt_len,
         } = self.prepare_slot(&req)?;
+        if let Some(l) = swa_lease {
+            self.exec.set_swa_lease(l);
+        }
         let t_prefill = Instant::now();
         if has_images {
             if let Err(e) = self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n) {
                 self.pager.release(&pages);
+                self.swa_end(swa_lease, None);
                 let _ = self.exec.set_rope_delta(0);
                 return Err(e);
             }
@@ -1988,6 +2058,7 @@ impl NativeEngine {
                     if let Some(id) = rec_slot {
                         self.release_rec_slot(id);
                     }
+                    self.swa_end(swa_lease, None);
                     return Err(e);
                 }
                 if !is_last {
@@ -2005,6 +2076,7 @@ impl NativeEngine {
                 cache_keys,
                 slot_delta,
                 rec_slot,
+                swa_lease,
                 cache_n,
                 pages,
                 prompt_len,
@@ -2076,6 +2148,9 @@ impl NativeEngine {
             logits: is_last,
             hidden: false,
         };
+        if let Some(l) = p.prep.swa_lease {
+            self.exec.set_swa_lease(l);
+        }
         let r = self.exec.forward_batch(&p.prep.tokens[p.next..end], p.next, &p.prep.pages, out);
         p.prefill_ms += t0.elapsed().as_secs_f64() * 1000.0;
         r?;
@@ -2101,6 +2176,7 @@ impl NativeEngine {
         if let Some(id) = p.prep.rec_slot {
             self.release_rec_slot(id);
         }
+        self.swa_end(p.prep.swa_lease, None);
     }
 
     /// Completes `open_slot` after the prompt has been evaluated: saves recurrent state, publishes the
@@ -2112,6 +2188,7 @@ impl NativeEngine {
             cache_keys,
             slot_delta,
             rec_slot,
+            swa_lease,
             cache_n,
             pages,
             prompt_len,
@@ -2121,6 +2198,7 @@ impl NativeEngine {
             if let Err(e) = self.exec.slot_state_save(id) {
                 self.pager.release(&pages);
                 self.release_rec_slot(id);
+                self.swa_end(swa_lease, None);
                 return Err(e);
             }
         }
@@ -2166,6 +2244,7 @@ impl NativeEngine {
             t_dec: Instant::now(),
             done: false,
             rec_slot,
+            swa_lease,
             lp_k: req.logprobs,
             logprobs: Vec::new(),
             rope_delta: slot_delta,
@@ -2267,6 +2346,7 @@ impl NativeEngine {
                         page_table: &s.pages,
                         rec_slot: s.rec_slot.unwrap_or(usize::MAX),
                         rope_delta: s.rope_delta,
+                        swa_lease: s.swa_lease.unwrap_or(0),
                     }
                 })
                 .collect();
@@ -2293,6 +2373,7 @@ impl NativeEngine {
                     page_table: &s.pages,
                     rec_slot: s.rec_slot.unwrap_or(usize::MAX),
                     rope_delta: s.rope_delta,
+                    swa_lease: s.swa_lease.unwrap_or(0),
                 };
                 if let Some(mut l) = self.exec.forward_multi_slot(&[step])? {
                     slots[idx].logits = l.swap_remove(0);
@@ -2314,6 +2395,10 @@ impl NativeEngine {
         if let Some(id) = slot.rec_slot.take() {
             self.release_rec_slot(id);
         }
+        // Keep the ring lease for adoption by a continuation (not for image prompts or after a cache clear).
+        let keep = (slot.cache_keys.is_empty() && slot.pager_epoch == self.pager_epoch)
+            .then(|| slot.tokens[..slot.eval_len.min(slot.tokens.len())].to_vec());
+        self.swa_end(slot.swa_lease.take(), keep);
         if slot.pager_epoch == self.pager_epoch {
             let upto = slot.eval_len.min(slot.tokens.len());
             if !slot.cache_keys.is_empty() {
@@ -2366,6 +2451,7 @@ struct PreparedSlot {
     cache_keys: Vec<u32>,
     slot_delta: i64,
     rec_slot: Option<usize>,
+    swa_lease: Option<usize>,
     cache_n: usize,
     pages: Vec<u32>,
     prompt_len: usize,
@@ -2412,6 +2498,8 @@ pub struct ActiveSlot {
     done: bool,
     /// Recurrent-state slot (hybrid models).
     rec_slot: Option<usize>,
+    /// SWA ring lease (models with an SWA KV pool).
+    swa_lease: Option<usize>,
     lp_k: Option<usize>,
     logprobs: Vec<TokenLogprob>,
     /// RoPE position minus KV slot of this sequence (images shift the text that follows them).
@@ -2664,6 +2752,9 @@ impl NativeEngine {
             self.exec.slot_state_load(id)?;
         }
         self.exec.set_rope_delta(s.rope_delta)?;
+        if let Some(l) = s.swa_lease {
+            self.exec.set_swa_lease(l);
+        }
         self.exec.forward(
             *s.tokens.last().unwrap(),
             s.tokens.len() - 1,
@@ -2948,6 +3039,51 @@ impl NativeEngine {
         self.exec.set_rope_delta(delta_at(n))
     }
 
+    /// Picks the SWA ring lease for a sequence over `tokens` that matched `cache_n` tokens (`pages`) in the radix
+    /// tree, returning (lease, resume position). A retained lease whose ring still holds the window before the
+    /// match is adopted (resuming at its end); otherwise the match is dropped and the sequence prefills from
+    /// scratch with a fresh lease (see `swa_pool`). `Err(SlotsBusy)` when every lease is in use; `pages` is then
+    /// already released. A no-op without an SWA pool.
+    fn swa_begin(
+        &mut self,
+        tokens: &[u32],
+        has_images: bool,
+        cache_n: usize,
+        pages: &mut Vec<u32>,
+    ) -> Result<(Option<usize>, usize), EngineError> {
+        let Some((plan, leases)) = &mut self.swa else {
+            return Ok((None, cache_n));
+        };
+        if cache_n > 0 && !has_images {
+            if let Some((lease, k)) = leases.adopt(plan, tokens, cache_n / PAGE_TOKENS) {
+                let keep = k / PAGE_TOKENS;
+                if keep < pages.len() {
+                    self.pager.release(&pages[keep..]);
+                    pages.truncate(keep);
+                }
+                return Ok((Some(lease), k));
+            }
+        }
+        if cache_n > 0 {
+            self.pager.release(pages);
+            pages.clear();
+        }
+        match leases.acquire() {
+            Some(l) => Ok((Some(l), 0)),
+            None => Err(EngineError::SlotsBusy),
+        }
+    }
+
+    /// Ends a sequence's SWA lease: kept for adoption when `retain` holds the tokens its ring covers, else freed.
+    fn swa_end(&mut self, lease: Option<usize>, retain: Option<Vec<u32>>) {
+        if let (Some(l), Some((_, leases))) = (lease, &mut self.swa) {
+            match retain {
+                Some(t) => leases.retain(l, t),
+                None => leases.release(l),
+            }
+        }
+    }
+
     fn match_prefix_for_prompt(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
         let hybrid = self.cfg.is_hybrid;
         if hybrid && !self.rec_ok {
@@ -3125,6 +3261,25 @@ fn vram_total_free() -> Option<u64> {
 /// `q8` is the packed layout used by Vulkan VkExec (9 u32 words per 32 values).
 /// Bytes of one 16-token KV page across all layers. With `per_layer` (the Vulkan executor) each layer is
 /// sized by its own geometry; otherwise every layer is sized for the model-wide one (HIP's layout).
+/// (bytes of one page across the global layers, across the sliding-window layers) given the per-layer SWA mask.
+fn kv_page_bytes_split(cfg: &ModelConfig, q8: bool, layer_swa: &[bool]) -> (u64, u64) {
+    let page = PAGE_TOKENS as u64;
+    let (mut global, mut swa) = (0u64, 0u64);
+    for (i, (nkv, hd)) in cfg.kv_layer_dims().into_iter().enumerate() {
+        let b = if q8 {
+            2 * page * (nkv * hd.div_ceil(32) * 9) as u64 * 4
+        } else {
+            2 * page * (nkv * hd) as u64 * 2
+        };
+        if layer_swa.get(i).copied().unwrap_or(false) {
+            swa += b;
+        } else {
+            global += b;
+        }
+    }
+    (global, swa)
+}
+
 fn kv_page_bytes(cfg: &ModelConfig, q8: bool, per_layer: bool) -> u64 {
     let page = PAGE_TOKENS as u64;
     let dims: Vec<(usize, usize)> = if per_layer {
@@ -3240,8 +3395,14 @@ const VK_MAX_KV_BYTES: u64 = (1u64 << 32) - 64 * 1024 * 1024;
 /// Applies the 4 GiB Vulkan buffer limit to a KV pool of `n_pages` pages of `page_bytes` for a
 /// `max_ctx`-token context: fewer pages, and a shorter context only when a single full context does
 /// not fit. Returns `(n_pages, max_ctx)`.
+#[cfg(test)]
 fn cap_kv_pages_for_vulkan(n_pages: usize, max_ctx: usize, page_bytes: u64) -> (usize, usize) {
-    let cap = (VK_MAX_KV_BYTES / page_bytes.max(1)) as usize;
+    cap_kv_pages_for_vulkan_fixed(n_pages, max_ctx, page_bytes, 0)
+}
+
+/// As `cap_kv_pages_for_vulkan`, with `fixed_bytes` of the same buffer already taken (the SWA ring pool).
+fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64, fixed_bytes: u64) -> (usize, usize) {
+    let cap = (VK_MAX_KV_BYTES.saturating_sub(fixed_bytes) / page_bytes.max(1)) as usize;
     let mut max_ctx = max_ctx;
     let min_pages = |ctx: usize| ctx.div_ceil(PAGE_TOKENS) + 16;
     if cap < min_pages(max_ctx) {
