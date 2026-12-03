@@ -12,12 +12,16 @@ pub enum ToolDialect {
     Hermes,
     /// `<tool_call>NAME<param_key>k</param_key><param_value>v</param_value>..</tool_call>`.
     Xing,
+    /// `<|message_model|>NAME<|content_invoke_tool_json|>{"name": .., "args": {..}}<|end_message|>`, with the
+    /// tools declared in a `tool_declare` message (Inkling).
+    Inkling,
 }
 
 impl ToolDialect {
     pub fn for_family(fam: TemplateFamily) -> Self {
         match fam {
             TemplateFamily::Xing => Self::Xing,
+            TemplateFamily::Inkling => Self::Inkling,
             _ => Self::Hermes,
         }
     }
@@ -190,7 +194,7 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
         s.push('\n');
     }
     match dialect {
-        ToolDialect::Hermes => s.push_str(
+        ToolDialect::Hermes | ToolDialect::Inkling => s.push_str(
             "</tools>\n\nFor each function call, return a json object with function name and arguments within \
              <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
         ),
@@ -205,6 +209,23 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
 
 pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], dialect: ToolDialect) {
     if tools.is_empty() {
+        return;
+    }
+    if dialect == ToolDialect::Inkling {
+        // Inkling declares its tools in a message of their own (compact JSON, sorted keys).
+        let specs: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "description": t.description,
+                    "name": t.name,
+                    "parameters": t.parameters,
+                    "type": "function",
+                })
+            })
+            .collect();
+        let payload = ocak_tok::template::sorted_json(&Value::Array(specs)).to_string();
+        msgs.insert(0, ChatMessage::new("tool_declare", payload));
         return;
     }
     let block = format_tools_system(tools, dialect);
@@ -657,6 +678,93 @@ fn parse_xing_call(body: &str, tools: &[ToolDef], id_prefix: &str) -> Option<Par
     })
 }
 
+/// The JSON object at the start of `s` (balanced braces, string-aware) and how many bytes it spans;
+/// when the text ends before the object does, the whole remainder.
+fn take_json_object(s: &str) -> Option<(&str, usize)> {
+    let start = s.len() - s.trim_start().len();
+    if !s[start..].starts_with('{') {
+        return None;
+    }
+    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+    for (i, c) in s[start..].char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = start + i + 1;
+                    return Some((&s[start..end], end));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((&s[start..], s.len()))
+}
+
+/// Inkling calls arrive as `\nNAME<|content_invoke_tool_json|>{"name": .., "args": {..}}` (see
+/// `split_reasoning`); each is removed from the text and returned as a call.
+fn parse_inkling_calls(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolCall>) {
+    const MARK: &str = "<|content_invoke_tool_json|>";
+    let mut calls = Vec::new();
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(MARK) {
+        let before = &rest[..pos];
+        let (pre, header) = match before.rfind('\n') {
+            Some(i) => (&before[..i], before[i + 1..].trim()),
+            None => ("", before.trim()),
+        };
+        let after = &rest[pos + MARK.len()..];
+        let Some((json_text, used)) = take_json_object(after) else {
+            clean.push_str(rest);
+            rest = "";
+            break;
+        };
+        let parsed = serde_json::from_str::<Value>(json_text)
+            .ok()
+            .or_else(|| serde_json::from_str::<Value>(&repair_json(json_text)?).ok());
+        let call = parsed.and_then(|v| {
+            let name = v.get("name").and_then(|n| n.as_str()).unwrap_or(header);
+            if name.is_empty() {
+                return None;
+            }
+            let arguments = match v.get("args").or_else(|| v.get("arguments")).or_else(|| v.get("input")) {
+                Some(Value::String(s)) => serde_json::from_str(s).ok()?,
+                Some(obj) => obj.clone(),
+                None => json!({}),
+            };
+            let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
+            Some(ParsedToolCall {
+                id,
+                name: name.to_string(),
+                arguments,
+            })
+        });
+        match call {
+            Some(c) => {
+                clean.push_str(pre);
+                calls.push(c);
+            }
+            None => clean.push_str(&rest[..pos + MARK.len() + used]),
+        }
+        rest = &after[used..];
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}
+
 /// Extracts `<tool_call>...</tool_call>` blocks, parsing each body with `parse_body`.
 fn parse_tagged(text: &str, parse_body: &dyn Fn(&str) -> Option<ParsedToolCall>) -> (String, Vec<ParsedToolCall>) {
     let mut calls = Vec::new();
@@ -707,6 +815,7 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
     match dialect {
         ToolDialect::Hermes => parse_tagged(text, &|b| parse_call_json(b, id_prefix)),
         ToolDialect::Xing => parse_tagged(text, &|b| parse_xing_call(b, tools, id_prefix)),
+        ToolDialect::Inkling => parse_inkling_calls(text, id_prefix),
     }
 }
 
@@ -945,5 +1054,54 @@ mod tests {
         // Two separate calls are not merged.
         let two = "<tool_call>{\"name\": \"a\"}</tool_call><tool_call>{\"name\": \"b\"}</tool_call>";
         assert_eq!(parse_tool_calls(two, "call_", ToolDialect::Hermes, &[]).1.len(), 2);
+    }
+
+    #[test]
+    fn inkling_calls_parse_and_history_renders_natively() {
+        // What the splitter leaves in the content for a call (see reasoning.rs).
+        let content = "Checking.\nbash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls -la\",\"timeout\":10}}";
+        let (clean, calls) = parse_tool_calls(content, "call_", ToolDialect::Inkling, &[]);
+        assert_eq!(clean, "Checking.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments, json!({"command": "ls -la", "timeout": 10}));
+        // A call whose JSON lost its last brace still parses; two calls in a row both do.
+        let two = "\na<|content_invoke_tool_json|>{\"name\":\"a\",\"args\":{\"x\":1}}\nb<|content_invoke_tool_json|>{\"name\":\"b\",\"args\":{\"y\":[1,2]}";
+        let (clean, calls) = parse_tool_calls(two, "call_", ToolDialect::Inkling, &[]);
+        assert_eq!((clean.as_str(), calls.len()), ("", 2));
+        assert_eq!(calls[1].arguments, json!({"y": [1, 2]}));
+        // The name from the header is used when the JSON has none; garbage stays text.
+        let (_, calls) = parse_tool_calls(
+            "\nbash<|content_invoke_tool_json|>{\"args\":{}}",
+            "call_",
+            ToolDialect::Inkling,
+            &[],
+        );
+        assert_eq!(calls[0].name, "bash");
+        let junk = "\nbash<|content_invoke_tool_json|>not json";
+        assert!(parse_tool_calls(junk, "call_", ToolDialect::Inkling, &[]).1.is_empty());
+
+        let oa = extract_openai_tools(&[
+            json!({"type": "function", "function": {"name": "bash", "description": "run", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}),
+        ]);
+        let msgs = openai_to_chat(
+            &[
+                json!({ "role": "user", "content": "list files" }),
+                json!({"role": "assistant", "content": "", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "bash", "arguments": "{\"timeout\":5,\"command\":\"ls\"}" } }]}),
+                json!({ "role": "tool", "tool_call_id": "c1", "content": "a.py" }),
+            ],
+            &oa,
+            ToolDialect::Inkling,
+        );
+        assert_eq!(msgs[0].role, "tool_declare");
+        assert!(msgs[0].content.starts_with(r#"[{"description":"run","name":"bash","parameters":{"properties":{"command":{"type":"string"}},"type":"object"},"type":"function"}]"#), "{}", msgs[0].content);
+        let prompt = ocak_tok::template::render(TemplateFamily::Inkling, &msgs, true, true);
+        assert!(prompt.starts_with("<|message_system|>tool_declare<|content_xml|>"), "{prompt}");
+        // The model's template writes name first and sorts only the argument keys; the call is its own message.
+        assert!(prompt.contains("<|message_model|>\u{E000}bash\u{E001}<|content_invoke_tool_json|>\u{E000}{\"name\":\"bash\",\"args\":{\"command\":\"ls\",\"timeout\":5}}\u{E001}<|end_message|><|content_model_end_sampling|>"), "{prompt}");
+        assert!(
+            prompt.contains("<|message_tool|>\u{E000}bash\u{E001}<|content_text|>\u{E000}a.py\u{E001}<|end_message|>"),
+            "{prompt}"
+        );
     }
 }

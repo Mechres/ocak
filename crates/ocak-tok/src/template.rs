@@ -1,5 +1,23 @@
 use serde::{Deserialize, Serialize};
 
+/// `v` with every object's keys in sorted order (what Jinja's `tojson(sort_keys=true)` / `dictsort`
+/// give), as compact JSON text when serialized.
+pub fn sorted_json(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for k in keys {
+                out.insert(k.clone(), sorted_json(&m[k]));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(sorted_json).collect()),
+        other => other.clone(),
+    }
+}
+
 /// A tool call the assistant made, kept structured so each model family's renderer can write it in
 /// that family's native layout.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -295,7 +313,13 @@ pub fn render(family: TemplateFamily, messages: &[ChatMessage], add_generation_p
         TemplateFamily::Inkling => {
             let effort = if enable_thinking { "0.9" } else { "0" };
             let mut effort_emitted = false;
-            for m in messages {
+            // Tool declarations come first, before any message (the model's own template).
+            for m in messages.iter().filter(|m| m.role == "tool_declare") {
+                out.push_str("<|message_system|>tool_declare<|content_xml|>");
+                out.push_str(&sanitize_content("system", &m.content));
+                out.push_str("<|end_message|>");
+            }
+            for m in messages.iter().filter(|m| m.role != "tool_declare") {
                 if !effort_emitted && m.role != "system" {
                     out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
                     out.push_str(effort);
@@ -315,12 +339,32 @@ pub fn render(family: TemplateFamily, messages: &[ChatMessage], add_generation_p
                         out.push_str("<|end_message|>");
                     }
                     "assistant" => {
-                        out.push_str("<|message_model|><|content_text|>");
-                        out.push_str(&content);
-                        out.push_str("<|end_message|><|content_model_end_sampling|>");
+                        // Text first (omitted when the message is only tool calls), then one message per call.
+                        if !m.content.is_empty() || m.tool_calls.is_empty() {
+                            out.push_str("<|message_model|><|content_text|>");
+                            out.push_str(&content);
+                            out.push_str("<|end_message|>");
+                        }
+                        for tc in &m.tool_calls {
+                            let args = match sorted_json(&tc.arguments) {
+                                serde_json::Value::Object(o) => serde_json::Value::Object(o),
+                                _ => serde_json::Value::Object(serde_json::Map::new()),
+                            };
+                            let call = serde_json::json!({ "name": tc.name, "args": args }).to_string();
+                            out.push_str("<|message_model|>");
+                            out.push_str(&sanitize_content("tool", &tc.name));
+                            out.push_str("<|content_invoke_tool_json|>");
+                            out.push_str(&sanitize_content("tool", &call));
+                            out.push_str("<|end_message|>");
+                        }
+                        out.push_str("<|content_model_end_sampling|>");
                     }
                     "tool" => {
-                        out.push_str("<|message_tool|><|content_text|>");
+                        out.push_str("<|message_tool|>");
+                        if let Some(n) = &m.tool_name {
+                            out.push_str(&sanitize_content("tool", n));
+                        }
+                        out.push_str("<|content_text|>");
                         out.push_str(&content);
                         out.push_str("<|end_message|>");
                     }

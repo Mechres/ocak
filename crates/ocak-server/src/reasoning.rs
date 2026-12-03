@@ -1,58 +1,94 @@
 //! Reasoning vs final-answer splitting for OpenAI (`reasoning_content`) and Anthropic (`thinking` blocks).
 //! Handles `<think>...</think>` (Qwen3.5, Xing) and `<|content_thinking|>...<|content_text|>` (Inkling).
 
+/// Inkling's message-structure markers (tokens the detokenizer keeps visible for it).
+const INKLING_MARKERS: &[&str] = &[
+    "<|message_model|>",
+    "<|content_thinking|>",
+    "<|content_text|>",
+    "<|content_invoke_tool_json|>",
+    "<|end_message|>",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum InklingMode {
+    Think,
+    Content,
+    /// The JSON of a tool call: kept with the content for the tool-call parser.
+    ToolTail,
+}
+
+fn inkling_push(mode: &mut InklingMode, seg: &str, reasoning: &mut String, content: &mut String) {
+    match mode {
+        InklingMode::Think => reasoning.push_str(seg),
+        InklingMode::Content | InklingMode::ToolTail => content.push_str(seg),
+    }
+}
+
 /// Splits a completed model output into `(reasoning, content)`.
 /// `started_in_think` is true when the prompt itself opened `<think>` (e.g. Xing with thinking enabled).
 pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, String) {
-    // 1. Inkling markers: <|content_thinking|> ... <|content_text|> ...
-    if raw.contains("<|content_thinking|>") || raw.contains("<|content_text|>") {
+    // 1. Inkling messages: `<|message_model|>` opens a message whose header is `<|content_thinking|>`,
+    // `<|content_text|>` or `TOOL_NAME<|content_invoke_tool_json|>` (a tool call, kept in the content for
+    // `parse_tool_calls` as "\nNAME<|content_invoke_tool_json|>{json}"), and `<|end_message|>` closes it.
+    if INKLING_MARKERS.iter().any(|m| raw.contains(m)) {
         let mut reasoning = String::new();
         let mut content = String::new();
-        let mut in_think = false;
+        let mut mode = InklingMode::Content;
+        let mut header = String::new();
+        let mut in_header = false;
         let mut rest = raw;
         while !rest.is_empty() {
-            let next_t = rest.find("<|content_thinking|>");
-            let next_c = rest.find("<|content_text|>");
-            match (next_t, next_c) {
-                (Some(ti), Some(ci)) if ti < ci => {
-                    let seg = &rest[..ti];
-                    if in_think {
-                        reasoning.push_str(seg);
-                    } else {
-                        content.push_str(seg);
-                    }
-                    in_think = true;
-                    rest = &rest[ti + "<|content_thinking|>".len()..];
+            let next = INKLING_MARKERS
+                .iter()
+                .filter_map(|m| rest.find(m).map(|p| (p, *m)))
+                .min_by_key(|(p, _)| *p);
+            let Some((pos, marker)) = next else {
+                let seg = rest;
+                if in_header {
+                    header.push_str(seg);
+                } else {
+                    inkling_push(&mut mode, seg, &mut reasoning, &mut content);
                 }
-                (_, Some(ci)) => {
-                    let seg = &rest[..ci];
-                    if in_think {
-                        reasoning.push_str(seg);
-                    } else {
-                        content.push_str(seg);
-                    }
-                    in_think = false;
-                    rest = &rest[ci + "<|content_text|>".len()..];
+                break;
+            };
+            let seg = &rest[..pos];
+            if in_header {
+                header.push_str(seg);
+            } else {
+                inkling_push(&mut mode, seg, &mut reasoning, &mut content);
+            }
+            match marker {
+                "<|message_model|>" => {
+                    in_header = true;
+                    header.clear();
                 }
-                (Some(ti), None) => {
-                    let seg = &rest[..ti];
-                    if in_think {
-                        reasoning.push_str(seg);
-                    } else {
-                        content.push_str(seg);
-                    }
-                    in_think = true;
-                    rest = &rest[ti + "<|content_thinking|>".len()..];
+                "<|content_thinking|>" => {
+                    in_header = false;
+                    mode = InklingMode::Think;
                 }
-                (None, None) => {
-                    if in_think {
-                        reasoning.push_str(rest);
-                    } else {
-                        content.push_str(rest);
-                    }
-                    break;
+                "<|content_text|>" => {
+                    in_header = false;
+                    mode = InklingMode::Content;
+                }
+                "<|content_invoke_tool_json|>" => {
+                    in_header = false;
+                    content.push('\n');
+                    content.push_str(header.trim());
+                    content.push_str("<|content_invoke_tool_json|>");
+                    mode = InklingMode::ToolTail;
+                }
+                _ => {
+                    // `<|end_message|>`
+                    in_header = false;
+                    mode = InklingMode::Content;
                 }
             }
+            rest = &rest[pos + marker.len()..];
+        }
+        if in_header {
+            // A header that never turned into a message: it was plain text.
+            content.push_str(&header);
         }
         let r = reasoning.trim();
         let r_opt = if r.is_empty() { None } else { Some(r.to_string()) };
@@ -87,13 +123,26 @@ pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, St
     (None, raw.to_string())
 }
 
-const TAGS: &[&str] = &["<think>", "</think>", "<|content_thinking|>", "<|content_text|>"];
+const TAGS: &[&str] = &[
+    "<think>",
+    "</think>",
+    "<|content_thinking|>",
+    "<|content_text|>",
+    "<|message_model|>",
+    "<|end_message|>",
+    "<|content_invoke_tool_json|>",
+];
 
 /// Incremental streaming splitter emitting `(reasoning_delta, content_delta)` chunks.
 pub struct StreamReasoningSplitter {
     in_think: bool,
     buf: String,
     trim_leading_content_ws: bool,
+    /// Inkling: inside a message header (after `<|message_model|>`, before its `<|content_*|>` marker).
+    header: bool,
+    header_buf: String,
+    /// Inkling: inside a tool call's JSON, which is not streamed (the final parse reads it).
+    tool_tail: bool,
 }
 
 impl StreamReasoningSplitter {
@@ -102,6 +151,9 @@ impl StreamReasoningSplitter {
             in_think: started_in_think,
             buf: String::new(),
             trim_leading_content_ws: false,
+            header: false,
+            header_buf: String::new(),
+            tool_tail: false,
         }
     }
 
@@ -133,10 +185,27 @@ impl StreamReasoningSplitter {
                 match tag {
                     "<think>" | "<|content_thinking|>" => {
                         self.in_think = true;
+                        self.header = false;
                     }
                     "</think>" | "<|content_text|>" => {
                         self.in_think = false;
+                        self.header = false;
                         self.trim_leading_content_ws = true;
+                    }
+                    "<|message_model|>" => {
+                        self.header = true;
+                        self.header_buf.clear();
+                    }
+                    "<|content_invoke_tool_json|>" => {
+                        // The header was the tool's name; the call itself is parsed from the full text.
+                        self.header = false;
+                        self.header_buf.clear();
+                        self.tool_tail = true;
+                    }
+                    "<|end_message|>" => {
+                        self.header = false;
+                        self.tool_tail = false;
+                        self.in_think = false;
                     }
                     _ => {}
                 }
@@ -146,6 +215,12 @@ impl StreamReasoningSplitter {
             if eof {
                 let rem = std::mem::take(&mut self.buf);
                 self.emit_seg(&rem, &mut out_r, &mut out_c);
+                if self.header {
+                    // A header that never turned into a message was plain text.
+                    self.header = false;
+                    let h = std::mem::take(&mut self.header_buf);
+                    self.emit_seg(&h, &mut out_r, &mut out_c);
+                }
                 break;
             }
             // Hold back any suffix that could be a prefix of a tag
@@ -168,7 +243,11 @@ impl StreamReasoningSplitter {
     }
 
     fn emit_seg(&mut self, seg: &str, out_r: &mut String, out_c: &mut String) {
-        if seg.is_empty() {
+        if seg.is_empty() || self.tool_tail {
+            return;
+        }
+        if self.header {
+            self.header_buf.push_str(seg);
             return;
         }
         if self.in_think {
@@ -237,5 +316,51 @@ mod tests {
         c_all.push_str(&c);
         assert_eq!(r_all, "Step 1");
         assert_eq!(c_all, "Paris");
+    }
+
+    const INKLING_CALL: &str = "<|message_model|><|content_thinking|>Let me look at the directory first.<|end_message|>\
+        <|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls -la\"}}<|end_message|>";
+
+    #[test]
+    fn inkling_tool_call_message_is_not_reasoning() {
+        let (r, c) = split_reasoning(INKLING_CALL, false);
+        assert_eq!(r.as_deref(), Some("Let me look at the directory first."));
+        assert_eq!(
+            c,
+            "bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls -la\"}}"
+                .replace("bash<", "\nbash<")
+                .trim_start()
+        );
+        // Thinking, then a text message.
+        let (r, c) = split_reasoning(
+            "<|message_model|><|content_thinking|>Need a word.<|end_message|><|message_model|><|content_text|>Paris<|end_message|>",
+            false,
+        );
+        assert_eq!((r.as_deref(), c.as_str()), (Some("Need a word."), "Paris"));
+        // Plain text after a header that never became a message is kept.
+        assert_eq!(split_reasoning("<|message_model|>hello", false).1, "hello");
+    }
+
+    #[test]
+    fn inkling_stream_never_leaks_the_tool_call() {
+        // Every possible split of the output into two chunks gives the same streamed text.
+        let want_r = "Let me look at the directory first.";
+        for cut in 0..=INKLING_CALL.len() {
+            if !INKLING_CALL.is_char_boundary(cut) {
+                continue;
+            }
+            let mut sp = StreamReasoningSplitter::new(false);
+            let (mut r_all, mut c_all) = (String::new(), String::new());
+            for chunk in [&INKLING_CALL[..cut], &INKLING_CALL[cut..]] {
+                let (r, c) = sp.push(chunk);
+                r_all.push_str(&r);
+                c_all.push_str(&c);
+            }
+            let (r, c) = sp.flush();
+            r_all.push_str(&r);
+            c_all.push_str(&c);
+            assert_eq!(r_all, want_r, "cut {cut}");
+            assert_eq!(c_all, "", "cut {cut}: the call leaked into the content stream");
+        }
     }
 }

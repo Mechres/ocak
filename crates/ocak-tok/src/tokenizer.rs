@@ -738,7 +738,15 @@ impl Tokenizer {
             // Preserve reasoning-mode and tool-call control markers so reasoning and calls can be separated from answer text
             if matches!(
                 tok.as_str(),
-                "<think>" | "</think>" | "<|content_thinking|>" | "<|content_text|>" | "<tool_call>" | "</tool_call>"
+                "<think>"
+                    | "</think>"
+                    | "<|content_thinking|>"
+                    | "<|content_text|>"
+                    | "<tool_call>"
+                    | "</tool_call>"
+                    | "<|message_model|>"
+                    | "<|end_message|>"
+                    | "<|content_invoke_tool_json|>"
             ) {
                 return tok.as_bytes().to_vec();
             }
