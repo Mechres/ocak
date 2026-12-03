@@ -289,6 +289,9 @@ enum XingFfn {
         vk_up_exps: Option<VkMat>,
         #[cfg(feature = "vulkan")]
         vk_down_exps: Option<VkMat>,
+        /// VRAM LRU cache of this layer's experts (gate, up, down) for decoding when they live in host memory.
+        #[cfg(feature = "vulkan")]
+        vk_cache: Option<crate::expert_cache::ExpertCache>,
         gate_shexp: TensorInfo,
         up_shexp: TensorInfo,
         down_shexp: TensorInfo,
@@ -404,6 +407,11 @@ pub struct XingExec {
     /// layer-major over the MoE layers) to the file, for measuring routing skew.
     #[cfg(feature = "vulkan")]
     expert_trace: Option<ExpertTrace>,
+    /// Expert-cache scratch: slot per routed id, and the (expert, slot) list of misses.
+    #[cfg(feature = "vulkan")]
+    cache_slot_ids: Option<Buffer>,
+    #[cfg(feature = "vulkan")]
+    cache_misses: Option<Buffer>,
     /// Compact MLA latent KV cache: [n_layer][max_ctx][kv_rank + n_rot]
     kv_cache: Vec<f32>,
     max_ctx: usize,
@@ -429,8 +437,25 @@ impl XingExec {
                 moe_indices.push(i);
             }
         }
+        // Host-resident layers get a VRAM expert cache; fewer layers stay fully resident (same total VRAM).
         #[cfg(feature = "vulkan")]
-        let gpu_moe_target = moe_indices.len().saturating_sub(n_cpu_moe);
+        let (gpu_moe_target, cache_slots) = crate::expert_cache::plan(
+            vk.is_some(),
+            crate::expert_cache::TARGET_XING,
+            moe_indices.len(),
+            moe_indices.len().saturating_sub(n_cpu_moe),
+            cfg.n_expert,
+            cfg.n_used,
+            None,
+        );
+        #[cfg(feature = "vulkan")]
+        if cache_slots > 0 {
+            eprintln!(
+                "ocak: xing expert cache: {} layers with {cache_slots} of {} experts in VRAM, {gpu_moe_target} layers fully resident",
+                moe_indices.len() - gpu_moe_target,
+                cfg.n_expert
+            );
+        }
         #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
         let mut gpu_moe_placed = 0usize;
         let mut cpu_moe_placed = 0usize;
@@ -441,6 +466,14 @@ impl XingExec {
         #[cfg(feature = "vulkan")]
         #[cfg(feature = "vulkan")]
         let expert_trace = ExpertTrace::from_env(&vk, &cfg);
+        #[cfg(feature = "vulkan")]
+        let (cache_slot_ids, cache_misses) = match (&vk, cache_slots > 0) {
+            (Some(c), true) => (
+                c.create_device_buffer((crate::expert_cache::MAX_IDS * 4) as u64).ok(),
+                c.create_device_buffer(((1 + 2 * crate::expert_cache::MAX_IDS) * 4) as u64).ok(),
+            ),
+            _ => (None, None),
+        };
         let moe_stage: Option<[Buffer; 3]> = match &vk {
             Some(c) if g.file_len() + (3u64 << 29) > c.vram_bytes() && !moe_indices.is_empty() => {
                 let max_bytes = |name: &str| {
@@ -575,6 +608,13 @@ impl XingExec {
                 {
                     cpu_moe_placed += 1;
                 }
+                #[cfg(feature = "vulkan")]
+                let vk_cache = match (&vk, &vk_gate_exps, &vk_up_exps, &vk_down_exps) {
+                    (Some(c), Some(a), Some(b), Some(d)) if cache_slots > 0 && a.in_gtt && b.in_gtt && d.in_gtt => {
+                        crate::expert_cache::ExpertCache::new(c, &[a.slice_bytes, b.slice_bytes, d.slice_bytes], cfg.n_expert, cache_slots)
+                    }
+                    _ => None,
+                };
                 XingFfn::Moe {
                     gate_inp,
                     exp_probs_b,
@@ -587,6 +627,8 @@ impl XingExec {
                     vk_up_exps,
                     #[cfg(feature = "vulkan")]
                     vk_down_exps,
+                    #[cfg(feature = "vulkan")]
+                    vk_cache,
                     gate_shexp,
                     up_shexp,
                     down_shexp,
@@ -854,6 +896,10 @@ impl XingExec {
             moe_stage,
             #[cfg(feature = "vulkan")]
             expert_trace,
+            #[cfg(feature = "vulkan")]
+            cache_slot_ids,
+            #[cfg(feature = "vulkan")]
+            cache_misses,
             cfg,
             g,
         })
@@ -1778,6 +1824,7 @@ impl XingExec {
                         vk_gate_exps,
                         vk_up_exps,
                         vk_down_exps,
+                        vk_cache,
                         vk_gate_sh,
                         vk_up_sh,
                         vk_down_sh,
@@ -1823,45 +1870,35 @@ impl XingExec {
                             vk_up_exps.as_ref().unwrap(),
                             vk_down_exps.as_ref().unwrap(),
                         );
+                        // Host-resident experts decode through the VRAM cache.
+                        let cached = vk_cache.as_ref().zip(self.cache_slot_ids.as_ref()).zip(self.cache_misses.as_ref());
+                        if let Some(((cache, slot_ids), misses)) = cached {
+                            cache.record(
+                                &mut rec,
+                                &gp.top_ids,
+                                slot_ids,
+                                misses,
+                                n_used,
+                                c.n_expert as u32,
+                                &[&vg.buf, &vu.buf, &vd.buf],
+                                &[vg.slice_bytes, vu.slice_bytes, vd.slice_bytes],
+                            );
+                        }
+                        let (ids, wg, wu, wd) = match cached {
+                            Some(((cache, slot_ids), _)) => (slot_ids, &cache.bufs[0], &cache.bufs[1], &cache.bufs[2]),
+                            None => (&gp.top_ids, &vg.buf, &vu.buf, &vd.buf),
+                        };
                         // Batched 2D routed gate/up + shared down in parallel!
-                        rec.qmv_id_batch(
-                            vg.ty,
-                            &vg.buf,
-                            &gp.top_ids,
-                            0,
-                            n_used,
-                            &gp.normed,
-                            0,
-                            0,
-                            bg,
-                            0,
-                            vg.k,
-                            vg.m,
-                            vg.slice_bytes,
-                        );
-                        rec.qmv_id_batch(
-                            vu.ty,
-                            &vu.buf,
-                            &gp.top_ids,
-                            0,
-                            n_used,
-                            &gp.normed,
-                            0,
-                            0,
-                            bu,
-                            0,
-                            vu.k,
-                            vu.m,
-                            vu.slice_bytes,
-                        );
+                        rec.qmv_id_batch(vg.ty, wg, ids, 0, n_used, &gp.normed, 0, 0, bg, 0, vg.k, vg.m, vg.slice_bytes);
+                        rec.qmv_id_batch(vu.ty, wu, ids, 0, n_used, &gp.normed, 0, 0, bu, 0, vu.k, vu.m, vu.slice_bytes);
                         rec.qmv(vds.ty, &vds.buf, 0, ba, sh_off, &gp.block_out, 0, vds.k, vds.m);
                         rec.barrier();
                         rec.swiglu(bg, 0, bu, 0, ba, 0, (c.n_used * c.n_ff_exp) as u32);
                         rec.barrier();
                         rec.qmv_id_batch(
                             vd.ty,
-                            &vd.buf,
-                            &gp.top_ids,
+                            wd,
+                            ids,
                             0,
                             n_used,
                             ba,
@@ -2240,6 +2277,7 @@ impl XingExec {
                     vk_up_sh,
                     #[cfg(feature = "vulkan")]
                     vk_down_sh,
+                    ..
                 } => {
                     let mut r_logits = vec![0f32; c.n_expert];
                     self.mv_cpu(gate_inp, 0, &normed, &mut r_logits);

@@ -17,6 +17,8 @@ pub const MAX_IDS: usize = 32;
 /// Gemma 4 MoE keep gaining decode speed up to about 32 for little prefill cost.
 pub const TARGET_INKLING: usize = 24;
 pub const TARGET_QWEN3_GEMMA4: usize = 32;
+/// Xing has 64 experts per layer (4 used), so less to gain and a smaller cache: decode 37.6 -> 40.6 tok/s at 16.
+pub const TARGET_XING: usize = 16;
 
 /// Chooses how many layers stay fully resident and how many experts each other layer caches, keeping the total
 /// expert VRAM at `gpu_moe_limit` layers' worth. Returns (resident layers, cache slots per cached layer); no
