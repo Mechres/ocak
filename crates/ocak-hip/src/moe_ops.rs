@@ -2307,6 +2307,220 @@ void inkling_attn_f16(
 }
 
 extern "C" __global__ __launch_bounds__(128)
+void inkling_kv_store1_f16(
+    const float* __restrict__ kc,
+    const float* __restrict__ vc,
+    u32* __restrict__ kcache,
+    u32* __restrict__ vcache,
+    const u32* __restrict__ step_meta,
+    u32 n_head_kv, u32 hd, u32 is_swa, u32 cap, u32 pos, u32 kv_slot_off,
+    float qk_clip, float eps
+) {
+    if (step_meta != nullptr) pos = step_meta[0];
+    __shared__ float sred[128];
+    __shared__ float sk[128];
+    __shared__ float sv[128];
+    u32 kvh = blockIdx.x;
+    u32 tid = threadIdx.x;
+    u32 slot = (is_swa != 0u) ? (pos % cap) : pos;
+    u32 half_hd = hd >> 1;
+    float kv = kc[kvh * hd + tid];
+    sred[tid] = kv * kv;
+    lds_barrier();
+    for (u32 s = 64u; s > 0u; s >>= 1u) { if (tid < s) sred[tid] += sred[tid + s]; lds_barrier(); }
+    float knorm = sqrtf(sred[0]);
+    lds_barrier();
+    sk[tid] = kv * ((knorm > qk_clip) ? (qk_clip / knorm) : 1.0f);
+    float vv = vc[kvh * hd + tid];
+    sred[tid] = vv * vv;
+    lds_barrier();
+    for (u32 s = 64u; s > 0u; s >>= 1u) { if (tid < s) sred[tid] += sred[tid + s]; lds_barrier(); }
+    sv[tid] = vv * rsqrtf(sred[0] / (float)hd + eps);
+    lds_barrier();
+    if (tid < half_hd) {
+        u32 dst = kv_slot_off + slot * (n_head_kv * half_hd) + kvh * half_hd + tid;
+        kcache[dst] = pack_f16x2(sk[2u * tid], sk[2u * tid + 1u]);
+        vcache[dst] = pack_f16x2(sv[2u * tid], sv[2u * tid + 1u]);
+    }
+}
+
+// Decode attention, split-K pass (hd 128, n_rel <= 16, group = n_head / n_head_kv <= 4). Workgroup
+// (kv head, split) covers keys [t_start + split * chunk, +chunk) for every query head of the group, so
+// each K/V row is read once; 16 lanes per key (8 dims each, coalesced), 16 keys in flight. The sink and
+// the output gate are applied by inkling_attn_merge_f16. The split count is fixed (graph capture);
+// splits past the context end write an empty state.
+extern "C" __global__ __launch_bounds__(256)
+void inkling_attn_split_f16(
+    const float* __restrict__ q,
+    const float* __restrict__ r,
+    const float* __restrict__ sinks,
+    const float* __restrict__ qclip,
+    const float* __restrict__ rclip,
+    const float* __restrict__ rbias,
+    const u32* __restrict__ kcache,
+    const u32* __restrict__ vcache,
+    float* __restrict__ part,
+    const u32* __restrict__ step_meta,
+    u32 q_off, u32 r_off, u32 s_off, u32 n_head, u32 n_head_kv, u32 n_rel, u32 n_extent,
+    u32 n_swa, u32 is_swa, u32 cap, u32 pos, u32 kv_slot_off,
+    float qk_clip, float rel_clip, float tau, u32 n_splits
+) {
+    if (step_meta != nullptr) {
+        pos = step_meta[0];
+        tau = __uint_as_float(step_meta[1]);
+    }
+    __shared__ float sm_m[16 * 4];
+    __shared__ float sm_l[16 * 4];
+    __shared__ float sm_acc[16 * 4 * 128];
+    u32 kvh = blockIdx.x;
+    u32 split = blockIdx.y;
+    u32 tid = threadIdx.x;
+    u32 grp = tid >> 4;
+    u32 sub = tid & 15u;
+    u32 group = n_head / n_head_kv;
+    u32 half_kv_dim = n_head_kv * 64u;
+    float tau_e = (is_swa == 0u) ? tau : 1.0f;
+    float scale = rsqrtf(128.0f);
+
+    u32 t_start = (is_swa != 0u && pos + 1u > n_swa) ? (pos + 1u - n_swa) : 0u;
+    u32 t_len = pos + 1u - t_start;
+    u32 chunk = max(64u, (t_len + n_splits - 1u) / n_splits);
+    u32 c0 = t_start + split * chunk;
+    u32 c1 = min(c0 + chunk, pos + 1u);
+    if (c0 > pos) {
+        if (tid < group) part[(split * n_head + kvh * group + tid) * 130u] = -3.0e38f;
+        return;
+    }
+
+    float qv[4][8];
+    float rv[4];
+    float sink[4];
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        u32 h = kvh * group + min(g, group - 1u);
+        float ss = 0.0f;
+        #pragma unroll
+        for (u32 d = 0u; d < 8u; d++) {
+            u32 i = h * 128u + sub * 8u + d;
+            float v = q[q_off + i] * qclip[i];
+            qv[g][d] = v;
+            ss += v * v;
+        }
+        ss += __shfl_xor(ss, 8, 16); ss += __shfl_xor(ss, 4, 16); ss += __shfl_xor(ss, 2, 16); ss += __shfl_xor(ss, 1, 16);
+        float qn = sqrtf(ss);
+        float qf = ((qn > qk_clip) ? (qk_clip / qn) : 1.0f) * tau_e * scale;
+        #pragma unroll
+        for (u32 d = 0u; d < 8u; d++) qv[g][d] *= qf;
+        float rr = (sub < n_rel) ? r[r_off + h * n_rel + sub] * rclip[h * n_rel + sub] : 0.0f;
+        float rs = rr * rr;
+        rs += __shfl_xor(rs, 8, 16); rs += __shfl_xor(rs, 4, 16); rs += __shfl_xor(rs, 2, 16); rs += __shfl_xor(rs, 1, 16);
+        float rn = sqrtf(rs);
+        rv[g] = rr * ((rn > rel_clip) ? (rel_clip / rn) : 1.0f) * tau_e;
+        sink[g] = sinks[s_off + h];
+    }
+
+    float m[4], l[4], acc[4][8];
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        m[g] = -3.0e38f;
+        l[g] = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) acc[g][j] = 0.0f;
+    }
+
+    for (u32 tb = c0; tb < c1; tb += 16u) {
+        u32 t = tb + grp;
+        bool live = t < c1;
+        u32 tt = live ? t : c0;
+        u32 sp = (is_swa != 0u) ? (tt % cap) : tt;
+        u32 kb = kv_slot_off + sp * half_kv_dim + kvh * 64u + sub * 4u;
+        float k8[8], v8[8];
+        #pragma unroll
+        for (u32 j = 0u; j < 4u; j++) {
+            u32 pk = kcache[kb + j];
+            u32 pv = vcache[kb + j];
+            k8[2u * j] = f16_to_f32((u16)(pk & 0xFFFFu));
+            k8[2u * j + 1u] = f16_to_f32((u16)(pk >> 16));
+            v8[2u * j] = f16_to_f32((u16)(pv & 0xFFFFu));
+            v8[2u * j + 1u] = f16_to_f32((u16)(pv >> 16));
+        }
+        u32 dist = pos - tt;
+        float rb = (sub < n_rel && dist < n_extent) ? rbias[dist * n_rel + sub] : 0.0f;
+        #pragma unroll
+        for (u32 g = 0u; g < 4u; g++) {
+            if (g >= group) break;
+            float ps = rb * rv[g];
+            #pragma unroll
+            for (u32 d = 0u; d < 8u; d++) ps = __fmaf_rn(qv[g][d], k8[d], ps);
+            ps += __shfl_xor(ps, 8, 16); ps += __shfl_xor(ps, 4, 16); ps += __shfl_xor(ps, 2, 16); ps += __shfl_xor(ps, 1, 16);
+            float sc = ps - sink[g];
+            if (live) {
+                float mn = fmaxf(m[g], sc);
+                float a = __expf(m[g] - mn);
+                float p = __expf(sc - mn);
+                l[g] = l[g] * a + p;
+                #pragma unroll
+                for (u32 d = 0u; d < 8u; d++) acc[g][d] = acc[g][d] * a + p * v8[d];
+                m[g] = mn;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        if (sub == 0u) {
+            sm_m[grp * 4u + g] = m[g];
+            sm_l[grp * 4u + g] = l[g];
+        }
+        #pragma unroll
+        for (u32 d = 0u; d < 8u; d++) sm_acc[(grp * 4u + g) * 128u + sub * 8u + d] = acc[g][d];
+    }
+    lds_barrier();
+    for (u32 i = tid; i < group * 128u; i += 256u) {
+        u32 g = i / 128u;
+        u32 d = i % 128u;
+        float M = -3.0e38f;
+        for (u32 q2 = 0u; q2 < 16u; q2++) M = fmaxf(M, sm_m[q2 * 4u + g]);
+        float L = 0.0f, A = 0.0f;
+        for (u32 q2 = 0u; q2 < 16u; q2++) {
+            float mg = sm_m[q2 * 4u + g];
+            float w = (mg > -1.0e38f) ? __expf(mg - M) : 0.0f;
+            L += sm_l[q2 * 4u + g] * w;
+            A += sm_acc[(q2 * 4u + g) * 128u + d] * w;
+        }
+        u32 h = kvh * group + g;
+        u32 base = (split * n_head + h) * 130u;
+        part[base + 2u + d] = A;
+        if (d == 0u) { part[base] = M; part[base + 1u] = L; }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void inkling_attn_merge_f16(
+    const float* __restrict__ part,
+    const float* __restrict__ gate,
+    float* __restrict__ o,
+    u32 g_off, u32 n_head, u32 n_splits
+) {
+    u32 h = blockIdx.x;
+    u32 d = threadIdx.x;
+    float m = 0.0f, l = 1.0f, acc = 0.0f;
+    for (u32 s = 0u; s < n_splits; s++) {
+        u32 base = (s * n_head + h) * 130u;
+        float ms = part[base];
+        if (!(ms > -1.0e38f)) continue;
+        float mn = fmaxf(m, ms);
+        float a = __expf(m - mn);
+        float b = __expf(ms - mn);
+        l = l * a + part[base + 1u] * b;
+        acc = acc * a + part[base + 2u + d] * b;
+        m = mn;
+    }
+    float gv = 1.0f / (1.0f + expf(-gate[g_off + h * 128u + d]));
+    o[h * 128u + d] = acc / l * gv;
+}
+
+extern "C" __global__ __launch_bounds__(128)
 void inkling_attn_batch_f16(
     const float* __restrict__ q,
     const float* __restrict__ r,
@@ -2456,6 +2670,11 @@ void inkling_attn_batch_f16(
 const MLA_QPW: u32 = 2;
 
 /// Compiled MoE, Xing4.0 (MLA + Hyper-Connections), and Inkling2 (looped MoE) kernel bundle.
+/// Key-range splits of the decode attention (fixed: the launch is captured into a graph).
+pub const INK_ATTN_SPLITS: u32 = 32;
+/// Floats of split-partial scratch the split-K decode attention needs per query head.
+pub const INK_ATTN_PART_FLOATS_PER_HEAD: usize = INK_ATTN_SPLITS as usize * 130;
+
 pub struct HipMoeOps {
     _module: Arc<HipModule>,
     moe_topk_f32: HipFunction,
@@ -2506,6 +2725,9 @@ pub struct HipMoeOps {
     inkling_kv_store_f16: HipFunction,
     inkling_attn_f16: HipFunction,
     inkling_attn_batch_f16: HipFunction,
+    inkling_kv_store1_f16: HipFunction,
+    inkling_attn_split_f16: HipFunction,
+    inkling_attn_merge_f16: HipFunction,
 }
 
 impl HipMoeOps {
@@ -2561,6 +2783,9 @@ impl HipMoeOps {
             inkling_kv_store_f16: module.function("inkling_kv_store_f16")?,
             inkling_attn_f16: module.function("inkling_attn_f16")?,
             inkling_attn_batch_f16: module.function("inkling_attn_batch_f16")?,
+            inkling_kv_store1_f16: module.function("inkling_kv_store1_f16")?,
+            inkling_attn_split_f16: module.function("inkling_attn_split_f16")?,
+            inkling_attn_merge_f16: module.function("inkling_attn_merge_f16")?,
             _module: module,
         })
     }
@@ -3789,6 +4014,7 @@ impl HipMoeOps {
         kcache: &HipBuffer,
         vcache: &HipBuffer,
         out: &HipBuffer,
+        part: Option<&HipBuffer>,
         step_meta: Option<&HipBuffer>,
         q_off: u32,
         r_off: u32,
@@ -3811,6 +4037,52 @@ impl HipMoeOps {
     ) -> Result<(), HipError> {
         if n_rel > 32 {
             return Err(HipError::InvalidArg(format!("inkling_attn n_rel={n_rel} > 32")));
+        }
+        let group = n_head / n_head_kv.max(1);
+        if let Some(part) = part.filter(|_| {
+            hd == 128
+                && n_rel <= 16
+                && n_head_kv > 0
+                && n_head.is_multiple_of(n_head_kv)
+                && (1..=4).contains(&group)
+                && std::env::var_os("OCAK_HIP_INK_ATTN_OLD").is_none()
+        }) {
+            if (INK_ATTN_SPLITS * n_head * 130 * 4) as usize <= part.size() {
+                return self.inkling_attn_split_decode(
+                    stream,
+                    q,
+                    kc,
+                    vc,
+                    r,
+                    sinks,
+                    gate,
+                    qclip,
+                    rclip,
+                    rbias,
+                    kcache,
+                    vcache,
+                    out,
+                    part,
+                    step_meta,
+                    q_off,
+                    r_off,
+                    s_off,
+                    g_off,
+                    n_head,
+                    n_head_kv,
+                    n_rel,
+                    n_extent,
+                    n_swa,
+                    is_swa,
+                    cap,
+                    pos,
+                    kv_slot_off,
+                    qk_clip,
+                    rel_clip,
+                    tau,
+                    eps,
+                );
+            }
         }
         if hd != 128 {
             return Err(HipError::InvalidArg(format!(
@@ -3885,6 +4157,137 @@ impl HipMoeOps {
             &mut ep as *mut _ as *mut c_void,
         ];
         unsafe { self.inkling_attn_f16.launch(stream, (n_head, 1, 1), (128, 1, 1), 0, &mut params) }
+    }
+
+    /// Split-K decode attention: store the token's K/V, partial attention per (kv head, key range), merge
+    /// with the sink and the output gate. `INK_ATTN_SPLITS` is fixed so the launch is graph-capturable.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_attn_split_decode(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kc: &HipBuffer,
+        vc: &HipBuffer,
+        r: &HipBuffer,
+        sinks: &HipBuffer,
+        gate: &HipBuffer,
+        qclip: &HipBuffer,
+        rclip: &HipBuffer,
+        rbias: &HipBuffer,
+        kcache: &HipBuffer,
+        vcache: &HipBuffer,
+        out: &HipBuffer,
+        part: &HipBuffer,
+        step_meta: Option<&HipBuffer>,
+        q_off: u32,
+        r_off: u32,
+        s_off: u32,
+        g_off: u32,
+        n_head: u32,
+        n_head_kv: u32,
+        n_rel: u32,
+        n_extent: u32,
+        n_swa: u32,
+        is_swa: bool,
+        cap: u32,
+        pos: u32,
+        kv_slot_off: u32,
+        qk_clip: f32,
+        rel_clip: f32,
+        tau: f32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut smp: *mut c_void = step_meta.map_or(std::ptr::null_mut(), |b| b.as_device_ptr());
+        // 1. K/V of the current token into the cache.
+        {
+            let (mut kp, mut vp) = (kc.as_device_ptr(), vc.as_device_ptr());
+            let (mut kcp, mut vcp) = (kcache.as_device_ptr(), vcache.as_device_ptr());
+            let (mut nkv, mut hdm, mut swa, mut cp, mut ps, mut kso) = (n_head_kv, 128u32, is_swa as u32, cap, pos, kv_slot_off);
+            let (mut qc, mut ep) = (qk_clip, eps);
+            let mut params: [*mut c_void; 13] = [
+                &mut kp as *mut _ as *mut c_void,
+                &mut vp as *mut _ as *mut c_void,
+                &mut kcp as *mut _ as *mut c_void,
+                &mut vcp as *mut _ as *mut c_void,
+                &mut smp as *mut _ as *mut c_void,
+                &mut nkv as *mut _ as *mut c_void,
+                &mut hdm as *mut _ as *mut c_void,
+                &mut swa as *mut _ as *mut c_void,
+                &mut cp as *mut _ as *mut c_void,
+                &mut ps as *mut _ as *mut c_void,
+                &mut kso as *mut _ as *mut c_void,
+                &mut qc as *mut _ as *mut c_void,
+                &mut ep as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.inkling_kv_store1_f16
+                    .launch(stream, (n_head_kv, 1, 1), (128, 1, 1), 0, &mut params)?
+            };
+        }
+        // 2. Partial attention per (kv head, split).
+        {
+            let mut qp = q.as_device_ptr();
+            let mut rp = r.as_device_ptr();
+            let mut sp = sinks.as_device_ptr();
+            let mut qcp = qclip.as_device_ptr();
+            let mut rcp = rclip.as_device_ptr();
+            let mut rbp = rbias.as_device_ptr();
+            let mut kcp = kcache.as_device_ptr();
+            let mut vcp = vcache.as_device_ptr();
+            let mut pp = part.as_device_ptr();
+            let (mut qo, mut ro, mut so, mut nh, mut nkv, mut nr, mut nx) = (q_off, r_off, s_off, n_head, n_head_kv, n_rel, n_extent);
+            let (mut nsw, mut isw, mut cp, mut ps, mut kso) = (n_swa, is_swa as u32, cap, pos, kv_slot_off);
+            let (mut qc, mut rc, mut tu, mut ns) = (qk_clip, rel_clip, tau, INK_ATTN_SPLITS);
+            let mut params: [*mut c_void; 26] = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut rp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void,
+                &mut qcp as *mut _ as *mut c_void,
+                &mut rcp as *mut _ as *mut c_void,
+                &mut rbp as *mut _ as *mut c_void,
+                &mut kcp as *mut _ as *mut c_void,
+                &mut vcp as *mut _ as *mut c_void,
+                &mut pp as *mut _ as *mut c_void,
+                &mut smp as *mut _ as *mut c_void,
+                &mut qo as *mut _ as *mut c_void,
+                &mut ro as *mut _ as *mut c_void,
+                &mut so as *mut _ as *mut c_void,
+                &mut nh as *mut _ as *mut c_void,
+                &mut nkv as *mut _ as *mut c_void,
+                &mut nr as *mut _ as *mut c_void,
+                &mut nx as *mut _ as *mut c_void,
+                &mut nsw as *mut _ as *mut c_void,
+                &mut isw as *mut _ as *mut c_void,
+                &mut cp as *mut _ as *mut c_void,
+                &mut ps as *mut _ as *mut c_void,
+                &mut kso as *mut _ as *mut c_void,
+                &mut qc as *mut _ as *mut c_void,
+                &mut rc as *mut _ as *mut c_void,
+                &mut tu as *mut _ as *mut c_void,
+                &mut ns as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.inkling_attn_split_f16
+                    .launch(stream, (n_head_kv, INK_ATTN_SPLITS, 1), (256, 1, 1), 0, &mut params)?
+            };
+        }
+        // 3. Merge the splits, apply the sink and the sigmoid gate.
+        let mut pp = part.as_device_ptr();
+        let mut gp = gate.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let (mut go, mut nh, mut ns) = (g_off, n_head, INK_ATTN_SPLITS);
+        let mut params: [*mut c_void; 6] = [
+            &mut pp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut go as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.inkling_attn_merge_f16
+                .launch(stream, (n_head, 1, 1), (128, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn inkling_attn_batch(

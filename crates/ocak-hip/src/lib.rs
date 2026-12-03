@@ -15,7 +15,7 @@ pub use ffi::{DeviceInfo, HipError, HipStatus, MemcpyKind, HIP_MEMCPY_D2D, HIP_M
 pub use hybrid_ops::HipHybridOps;
 pub use iq_kernels::HipIqKernels;
 pub use kernels::{HipKernels, HipWType};
-pub use moe_ops::HipMoeOps;
+pub use moe_ops::{HipMoeOps, INK_ATTN_PART_FLOATS_PER_HEAD};
 pub use rtc::{fast_math_enabled, Hiprtc};
 pub use runtime::{HipBuffer, HipContext, HipEvent, HipFunction, HipGraphExec, HipModule, HipPinnedBuffer, HipStream};
 
