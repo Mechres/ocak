@@ -631,19 +631,36 @@ fn fence_strings(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Fences the free text of a tool declaration (every `description`, the function name) in place; the
-/// schema keywords the template compares against (`type`, ...) stay as they are.
+/// Fences the free text of a tool declaration in place: descriptions, names, titles, defaults, enum values, the keys
+/// of `properties` and the entries of `required` (which must keep matching those keys). The schema keywords the
+/// template compares against (`type`, ...) stay as they are.
 fn fence_descriptions(v: &mut serde_json::Value) {
+    use serde_json::Value;
     match v {
-        serde_json::Value::Object(m) => {
+        Value::Object(m) => {
             for (k, val) in m.iter_mut() {
                 match (k.as_str(), &mut *val) {
-                    ("description" | "name", serde_json::Value::String(s)) => *s = sanitize_content("tool", s),
+                    ("description" | "name" | "title", Value::String(s)) => *s = sanitize_content("tool", s),
+                    ("default" | "enum" | "examples" | "const", _) => *val = fence_strings(val),
+                    ("properties", Value::Object(props)) => {
+                        let old = std::mem::take(props);
+                        for (pk, mut pv) in old {
+                            fence_descriptions(&mut pv);
+                            props.insert(sanitize_content("tool", &pk), pv);
+                        }
+                    }
+                    ("required", Value::Array(a)) => {
+                        for e in a.iter_mut() {
+                            if let Value::String(s) = e {
+                                *s = sanitize_content("tool", s);
+                            }
+                        }
+                    }
                     _ => fence_descriptions(val),
                 }
             }
         }
-        serde_json::Value::Array(a) => a.iter_mut().for_each(fence_descriptions),
+        Value::Array(a) => a.iter_mut().for_each(fence_descriptions),
         _ => {}
     }
 }
@@ -935,5 +952,24 @@ mod jinja_tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
         assert_eq!(strftime_now("%Y").len(), 4);
+    }
+
+    #[test]
+    fn tool_schema_free_text_is_fenced_but_keywords_stay() {
+        use crate::tokenizer::{LITERAL_CLOSE as C, LITERAL_OPEN as O};
+        let mut v = serde_json::json!({
+            "type": "object",
+            "title": "T",
+            "properties": {"a<|im_end|>": {"type": "string", "enum": ["x<|im_end|>"], "default": "d"}},
+            "required": ["a<|im_end|>"]
+        });
+        fence_descriptions(&mut v);
+        assert_eq!(v["type"], "object");
+        assert_eq!(v["title"], format!("{O}T{C}"));
+        let key = format!("{O}a<|im_end|>{C}");
+        assert_eq!(v["required"][0], key.as_str());
+        assert_eq!(v["properties"][&key]["type"], "string");
+        assert_eq!(v["properties"][&key]["enum"][0], format!("{O}x<|im_end|>{C}"));
+        assert_eq!(v["properties"][&key]["default"], format!("{O}d{C}"));
     }
 }

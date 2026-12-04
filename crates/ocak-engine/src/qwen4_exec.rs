@@ -1273,6 +1273,13 @@ impl Qwen4Exec {
         (self.st.toks.clone(), self.st.ple_hist.iter().flatten().copied().collect())
     }
 
+    /// Drops the last `n` positions of the CPU-side history (rejected speculative tokens).
+    pub(crate) fn cpu_drop_last(&mut self, n: usize) {
+        let keep = self.st.toks.len().saturating_sub(n);
+        self.st.toks.truncate(keep);
+        self.st.rope_pos.truncate(keep);
+    }
+
     pub(crate) fn cpu_restore(&mut self, toks: Vec<u32>, hist: &[f32]) {
         self.st.rope_pos = (0..toks.len() as i32).map(|p| [p; 3]).collect();
         self.st.toks = toks;

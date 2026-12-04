@@ -354,6 +354,12 @@ impl Qwen4VkExec {
         let (kh, vh, sd, k_conv) = cpu.ssm_dims();
         let (idx_heads, idx_dim, idx_top_k, idx_kpool) = cpu.idx_params();
         let _ = (idx_heads, idx_top_k);
+        // attn_sparse.comp is written for head_dim 256 and 8 query heads per KV head.
+        if idx_dim > 0 && (hd != 256 || n_head != 8 * n_kv) {
+            return Err(EngineError::Unsupported(format!(
+                "qwen4exp sparse attention supports head_dim 256 with 8 query heads per KV head (got head_dim {hd}, {n_head} heads, {n_kv} KV heads)"
+            )));
+        }
         let (layers_w, output_w, head_w) = cpu.weights();
         let n_pages = max_ctx.div_ceil(16) + 1;
         let row_words = ocak_vk::q8_kv_row_words(n_kv, hd);
@@ -631,10 +637,14 @@ impl Qwen4VkExec {
         let p = PB;
         let (ple_kern, ple_dil, ple_dim) = cpu.ple_params().unwrap_or((1, 1, 0));
         let ple_hist_rows = (ple_kern - 1) * ple_dil;
+        // Scratch widths follow the model instead of the 35B-A3B constants.
+        let hc_out = layers.iter().flat_map(|l| [l.hc_attn.down.m, l.hc_ffn.down.m]).max().unwrap_or(0) as usize;
+        let n_ff_sh = layers.iter().map(|l| l.gate_sh.m as usize).max().unwrap_or(0);
+        let n_ff_exp = layers_w.iter().map(|l| l.ffn.gate_exps.info.ne[1] as usize).max().unwrap_or(0);
         let b = Bufs {
             res: z(p * hc * n)?,
             xn: z(p * hc * n)?,
-            li: z(p * (hc * n).min(512))?,
+            li: z(p * (hc * n).min(512).max(hc_out))?,
             ple_e: z(p * ple_dim)?,
             ple_key: z(p * hc * n)?,
             ple_keyn: z(p * hc * n)?,
@@ -644,9 +654,9 @@ impl Qwen4VkExec {
             ple_nrm: z(p * hc * n)?,
             ple_hist: z(ple_hist_rows * hc * n)?,
             ple_tmp: z(ple_hist_rows * hc * n)?,
-            lo: z(p * 256)?,
-            inj_a: z(p * 4)?,
-            inj_f: z(p * 4)?,
+            lo: z(p * hc_out.max(256))?,
+            inj_a: z(p * hc.max(4))?,
+            inj_f: z(p * hc.max(4))?,
             gate: z(p * hc * n)?,
             mixed: z(p * n)?,
             block: z(p * n)?,
@@ -665,9 +675,9 @@ impl Qwen4VkExec {
             v: z(p * n_kv * hd)?,
             attn: z(p * q_dim)?,
             router: z(p * n_exp)?,
-            sh_g: z(p * 512)?,
-            sh_u: z(p * 512)?,
-            sh_mid: z(p * 512)?,
+            sh_g: z(p * n_ff_sh.max(512))?,
+            sh_u: z(p * n_ff_sh.max(512))?,
+            sh_mid: z(p * n_ff_sh.max(512))?,
             sh_out: z(p * n)?,
             sg: z(p * 4)?,
             moe_list: z(n_exp * (p + 1))?,
@@ -683,9 +693,9 @@ impl Qwen4VkExec {
             idx_cnt: z(p)?,
             top_ids: z(p * n_used)?,
             top_w: z(p * n_used)?,
-            e_gate: z(p * n_used * 512)?,
-            e_up: z(p * n_used * 512)?,
-            e_act: z(p * n_used * 512)?,
+            e_gate: z(p * n_used * n_ff_exp.max(512))?,
+            e_up: z(p * n_used * n_ff_exp.max(512))?,
+            e_act: z(p * n_used * n_ff_exp.max(512))?,
             e_tmp: z(p * n_used * n)?,
             logits: z(n_vocab)?,
             pt: pt_buf,
@@ -1883,6 +1893,8 @@ impl Executor for Qwen4VkExec {
         let Some(v) = self.ver.as_ref() else {
             return Err(EngineError::Unsupported("no verify state".into()));
         };
+        // The CPU history still holds the rejected verify tokens; an export before the next forward must not see them.
+        self.cpu.cpu_drop_last(bt - k - 1);
         let mut rec = self.ctx.try_begin().map_err(be)?;
         let mut li = 0;
         for l in &self.layers {
