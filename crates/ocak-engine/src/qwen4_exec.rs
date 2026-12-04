@@ -119,6 +119,16 @@ pub(crate) struct Layer {
     pub(crate) ple: Option<Ple>,
 }
 
+/// The MTP head of a Qwen4 model (a separate GGUF): one full-attention block fed by `eh_proj([enorm(e); hnorm(h_s)])`
+/// per hyper-connection stream, and its own head mixer.
+pub(crate) struct MtpW {
+    pub(crate) layer: Layer,
+    pub(crate) eh_proj: Mat,
+    pub(crate) enorm: Vec<f32>,
+    pub(crate) hnorm: Vec<f32>,
+    pub(crate) head: Hc,
+}
+
 struct PleHash {
     ngram: usize,
     per_gram: usize,
@@ -420,6 +430,83 @@ impl Qwen4Exec {
             kpool,
             rope_delta: 0,
             rope_sections,
+        })
+    }
+
+    /// Loads the MTP head from `mg` (the block after the last main layer); None when `mg` is not a matching MTP file.
+    pub(crate) fn load_mtp(&self, mg: &GgufFile) -> Option<MtpW> {
+        let il = mg.arch_u64("block_count")? as usize - 1;
+        if mg.arch_u64("nextn_predict_layers") != Some(1)
+            || il != self.layers.len()
+            || mg.arch_u64("embedding_length")? as usize != self.n_embd
+        {
+            return None;
+        }
+        let p = format!("blk.{il}");
+        let mat = |name: &str| -> Option<Mat> {
+            let info = mg.tensor(name)?.clone();
+            gemv::supported(info.ty).then_some(Mat { info })
+        };
+        let vecf = |name: &str| -> Option<Vec<f32>> { mg.try_tensor_to_f32(mg.tensor(name)?).ok() };
+        let hc = |pfx: &str, with_inject: bool| -> Option<Hc> {
+            Some(Hc {
+                norm: vecf(&format!("{pfx}_norm.weight"))?,
+                down_inject: if with_inject {
+                    Some(mat(&format!("{pfx}_down_inject.weight"))?)
+                } else {
+                    None
+                },
+                down: if with_inject {
+                    None
+                } else {
+                    Some(mat(&format!("{pfx}_down.weight"))?)
+                },
+                up: mat(&format!("{pfx}_up.weight"))?,
+            })
+        };
+        let layer = Layer {
+            hc_attn: hc(&format!("{p}.hc_attn"), true)?,
+            hc_ffn: hc(&format!("{p}.hc_ffn"), true)?,
+            mixer: Mixer::Full {
+                q: mat(&format!("{p}.attn_q.weight"))?,
+                k: mat(&format!("{p}.attn_k.weight"))?,
+                v: mat(&format!("{p}.attn_v.weight"))?,
+                q_norm: vecf(&format!("{p}.attn_q_norm.weight"))?,
+                k_norm: vecf(&format!("{p}.attn_k_norm.weight"))?,
+                o: mat(&format!("{p}.attn_output.weight"))?,
+                idx: if self.kpool > 0 && mg.tensor(&format!("{p}.indexer.q_proj.weight")).is_some() {
+                    Some(IdxW {
+                        q_proj: mat(&format!("{p}.indexer.q_proj.weight"))?,
+                        k_proj: mat(&format!("{p}.indexer.k_proj.weight"))?,
+                        q_norm: vecf(&format!("{p}.indexer.q_norm.weight"))?,
+                        k_norm: vecf(&format!("{p}.indexer.k_norm.weight"))?,
+                    })
+                } else {
+                    None
+                },
+            },
+            ffn: Ffn {
+                router: mat(&format!("{p}.ffn_gate_inp.weight"))?,
+                gate_exps: mat(&format!("{p}.ffn_gate_exps.weight"))?,
+                up_exps: mat(&format!("{p}.ffn_up_exps.weight"))?,
+                down_exps: mat(&format!("{p}.ffn_down_exps.weight"))?,
+                gate_sh: mat(&format!("{p}.ffn_gate_shexp.weight"))?,
+                up_sh: mat(&format!("{p}.ffn_up_shexp.weight"))?,
+                down_sh: mat(&format!("{p}.ffn_down_shexp.weight"))?,
+                gate_sh_inp: vecf(&format!("{p}.ffn_gate_inp_shexp.weight"))?,
+            },
+            ple: None,
+        };
+        let eh_proj = mat(&format!("{p}.nextn.eh_proj.weight"))?;
+        if eh_proj.k() != 2 * self.n_embd || eh_proj.rows() != self.n_embd {
+            return None;
+        }
+        Some(MtpW {
+            layer,
+            eh_proj,
+            enorm: vecf(&format!("{p}.nextn.enorm.weight"))?,
+            hnorm: vecf(&format!("{p}.nextn.hnorm.weight"))?,
+            head: hc(&format!("{p}.nextn.hc_head"), false)?,
         })
     }
 

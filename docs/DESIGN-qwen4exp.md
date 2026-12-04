@@ -119,3 +119,24 @@ greedy text can differ at near-ties ("The capital of France is Paris. The capita
 llama.cpp and Vulkan). Not a bug: Vulkan with `OCAK_QMV_INT8=0` (and `OCAK_QWEN4_NOBATCH=1`) reproduces the CPU
 log-probabilities to within 0.03. `OCAK_QWEN4_TOP=1` prints the top log-probabilities (both executors) and the final hidden
 state; `OCAK_QWEN4_LAYERS=N` stops both after N layers to compare hidden states.
+
+## Speculative decoding
+
+- **Verify and rollback (Vulkan).** `forward_verify_logits/argmax/2` run 2-4 tokens through the batched path with the
+  per-row head (batched matmul, device argmax) and return each row's 4-stream residual. DeltaNet conv/SSM states are
+  snapshotted after every verified token but the last by the existing `*_snap` kernels (`Ver::snaps`, allocated at the
+  first verify); the PLE history is saved at the start of the chunk and rebuilt from the chunk's normalized vectors on
+  rollback (`restore_recurrent_to`). KV and indexer entries of rejected positions are simply overwritten. The ignored test
+  `verify_matches_sequential_and_rolls_back` checks that a verify chunk equals the plain batched forward and that a rollback
+  leaves the exact state of a shorter batch. With this, prompt-lookup drafting (on by default) works for Qwen4: 74 vs 59
+  tok/s on a repetitive list, output identical to plain greedy decoding.
+- **MTP head** (`mtp-<model>.gguf` next to the model, `OCAK_QWEN4_MTP=1`): one extra full-attention block with its own KV
+  and indexer caches, fed by `eh_proj([enorm(e); hnorm(h_s)])` per stream; its experts are in host memory with a 48-slot
+  cache. `h` is the main model's residual before the head mixer. The draft is the argmax of the head's own logits; chained
+  drafts reuse the previous block output. The engine side is the existing MTP loop (the executor provides
+  `native_mtp/mtp_draft/mtp_warm`). Acceptance is high (82% on prose in `mtp_draft_acceptance`, 96-98% on counting).
+- **Why it is off by default.** The model is bound by routed-expert reads: a verify step of 2 tokens costs about 1.8x a
+  decode step (28-30 ms vs 16.4 ms) and 3 tokens about 2.5x, because each extra token brings its own 8 experts (and cache
+  misses) while the dense part is shared. Break-even needs about 95% acceptance with one draft. Measured (tok/s, greedy):
+  counting 64 -> 71, story 58.5 -> 50, repeated list 59 -> 62. Higher expert-cache hit rates or a cheaper expert kernel would
+  move the break-even; until then prompt-lookup (free when nothing repeats) is the better default.

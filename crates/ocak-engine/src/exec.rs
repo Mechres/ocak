@@ -72,6 +72,22 @@ pub struct HipMtpShared {
 /// One-token-at-a-time transformer/hybrid forward pass with paged KV + recurrent states.
 pub trait Executor: Send {
     fn name(&self) -> String;
+    /// The hidden state the MTP drafter conditions on, from the last forward with `Out::hidden` (default: `hidden()`).
+    fn mtp_hidden(&self) -> &[f32] {
+        self.hidden()
+    }
+    /// True when the executor carries its own MTP drafter (see `mtp_draft` / `mtp_warm`).
+    fn native_mtp(&self) -> bool {
+        false
+    }
+    /// Greedy MTP draft for the pair (`h`, `token`) at drafter slot `pos`; `h` None continues from the previous draft.
+    fn mtp_draft(&mut self, _h: Option<&[f32]>, _token: u32, _pos: usize) -> Result<u32, EngineError> {
+        Err(EngineError::Unsupported("no native MTP".into()))
+    }
+    /// Feeds pairs (`hs[i]`, `tokens[i]`) to the drafter at slots `pos0 + i`; returns how many were taken.
+    fn mtp_warm(&mut self, _hs: &[Vec<f32>], _tokens: &[u32], _pos0: usize) -> Result<usize, EngineError> {
+        Err(EngineError::Unsupported("no native MTP".into()))
+    }
     /// Resets any recurrent (ShortConv / DeltaNet) layer states before a fresh sequence.
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
         Ok(())

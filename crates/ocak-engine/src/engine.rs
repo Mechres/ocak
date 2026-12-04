@@ -220,6 +220,8 @@ pub struct NativeEngine {
     pub tokenizer: Tokenizer,
     exec: Box<dyn Executor>,
     mtp: Option<crate::mtp::MtpDrafter>,
+    /// The executor's own MTP drafter (Qwen4) is attached and has verify state.
+    native_mtp: bool,
     /// Small same-vocabulary model that proposes tokens for batched verification (`OCAK_DRAFT_MODEL`).
     draft: Option<Box<NativeEngine>>,
     /// Most drafted tokens per verify step (`LOOKUP_MAX_DRAFTS` without a draft model).
@@ -619,6 +621,19 @@ impl NativeEngine {
             let room = true;
             verify_cap = if room { exec.reserve_verify_state(draft_cap) } else { 0 };
         }
+        let mut native_mtp = mtp.is_none() && exec.native_mtp();
+        if native_mtp {
+            let want = std::env::var("OCAK_MTP_DRAFTS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(2)
+                .clamp(1, 3);
+            verify_cap = exec.reserve_verify_state(want);
+            if verify_cap == 0 {
+                eprintln!("ocak: MTP disabled: no room for its verify state");
+                native_mtp = false;
+            }
+        }
         let cfg_hybrid = cfg.is_hybrid;
         let rec_ok = cfg_hybrid && rec_budget_bytes() > 0 && exec.supports_recurrent_export();
         let rec_budget = rec_budget_bytes();
@@ -627,6 +642,7 @@ impl NativeEngine {
             tokenizer,
             exec,
             mtp,
+            native_mtp,
             pager: RadixPager::new(n_pages),
             pager_epoch: 0,
             rec_ok,
@@ -713,8 +729,41 @@ impl NativeEngine {
     pub fn set_rec_snap_min(&mut self, tokens: usize) {
         self.rec_min = tokens;
     }
+    /// Draft for the pair (`h`, `tok`) at drafter slot `pos` (the drafter's own or the executor's).
+    fn dr_draft(&mut self, h: &[f32], tok: u32, pos: usize) -> Option<u32> {
+        if let Some(m) = self.mtp.as_mut() {
+            m.draft_token(h, tok, pos).ok()
+        } else if self.native_mtp {
+            self.exec.mtp_draft(Some(h), tok, pos).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Next chained draft from the previous draft's own state.
+    fn dr_chain(&mut self, tok: u32, pos: usize) -> Option<u32> {
+        if let Some(m) = self.mtp.as_mut() {
+            m.draft_token_chain(tok, pos).ok()
+        } else if self.native_mtp {
+            self.exec.mtp_draft(None, tok, pos).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Feeds one accepted pair to the drafter's KV; true when it was taken.
+    fn dr_warm(&mut self, h: &[f32], tok: u32, pos: usize) -> bool {
+        if let Some(m) = self.mtp.as_mut() {
+            m.warmup_kv(h, tok, pos).is_ok()
+        } else if self.native_mtp {
+            self.exec.mtp_warm(&[h.to_vec()], &[tok], pos).is_ok_and(|n| n == 1)
+        } else {
+            false
+        }
+    }
+
     pub fn has_mtp(&self) -> bool {
-        self.mtp.is_some()
+        self.mtp.is_some() || self.native_mtp
     }
     /// Overrides `OCAK_KV_CACHE_FILE` (disk-backed prefix cache) for this engine.
     pub fn set_kv_cache_file(&mut self, path: Option<PathBuf>) {
@@ -1122,7 +1171,7 @@ impl NativeEngine {
             Ok(())
         };
 
-        let use_mtp = self.mtp.is_some()
+        let use_mtp = (self.mtp.is_some() || self.native_mtp)
             && !has_images
             && !req.json_mode
             && req.thinking.is_none()
@@ -1217,9 +1266,16 @@ impl NativeEngine {
                 seg_start = seg_end;
             }
             if collect_mtp && rows_ok && tail_rows.len() == prompt_len - win_start {
+                let n_rows = prompt_len - 1 - win_start;
                 if let Some(m) = self.mtp.as_mut() {
-                    let n_rows = prompt_len - 1 - win_start;
                     if let Ok(n) = m.warmup_kv_batch(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos) {
+                        mtp_pos += n;
+                    }
+                } else if self.native_mtp {
+                    if let Ok(n) = self
+                        .exec
+                        .mtp_warm(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos)
+                    {
                         mtp_pos += n;
                     }
                 }
@@ -1282,7 +1338,7 @@ impl NativeEngine {
         let mtp_fill_gaps = std::env::var("OCAK_MTP_NOFILL").is_err();
         // Greedy MTP drafts per step (chained through the drafter's own hidden state).
         let (mut chain_ema, mut mtp_step) = (0.6f32, 0usize);
-        let n_drafts = if self.mtp.as_ref().is_some_and(|m| m.has_gpu()) {
+        let n_drafts = if self.native_mtp || self.mtp.as_ref().is_some_and(|m| m.has_gpu()) {
             std::env::var("OCAK_MTP_DRAFTS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -1306,6 +1362,7 @@ impl NativeEngine {
         let mut lp_out: Vec<TokenLogprob> = Vec::new();
         let use_draft = self.draft.is_some();
         let mut use_lookup = self.mtp.is_none()
+            && !self.native_mtp
             && !req.json_mode
             && req.thinking.is_none()
             && req.logprobs.is_none()
@@ -1396,16 +1453,14 @@ impl NativeEngine {
                         Some(d) => d.draft_tokens(&tokens, k),
                         None => lookup_draft(&tokens, k),
                     };
-                } else if let Some(m) = self.mtp.as_mut() {
-                    if let Ok(d) = m.draft_token(&hidden_buf, next_tok, mtp_pos) {
-                        mtp_pos += 1;
-                        drafts.push(d);
-                        while drafts.len() < nd {
-                            // Speculative drafter KV slot (overwritten by the true pair if accepted).
-                            match m.draft_token_chain(*drafts.last().unwrap(), mtp_pos + drafts.len() - 1) {
-                                Ok(d) => drafts.push(d),
-                                Err(_) => break,
-                            }
+                } else if let Some(d) = self.dr_draft(&hidden_buf, next_tok, mtp_pos) {
+                    mtp_pos += 1;
+                    drafts.push(d);
+                    while drafts.len() < nd {
+                        // Speculative drafter KV slot (overwritten by the true pair if accepted).
+                        match self.dr_chain(*drafts.last().unwrap(), mtp_pos + drafts.len() - 1) {
+                            Some(d) => drafts.push(d),
+                            None => break,
                         }
                     }
                 }
@@ -1476,12 +1531,8 @@ impl NativeEngine {
                                     finish = FinishReason::Cancelled;
                                     break 'gen;
                                 }
-                                if mtp_fill_gaps {
-                                    if let Some(m) = self.mtp.as_mut() {
-                                        if m.warmup_kv(&hs[acc], dt, mtp_pos).is_ok() {
-                                            mtp_pos += 1;
-                                        }
-                                    }
+                                if mtp_fill_gaps && self.dr_warm(&hs[acc], dt, mtp_pos) {
+                                    mtp_pos += 1;
                                 }
                                 acc += 1;
                                 if acc < nd {
@@ -1542,11 +1593,9 @@ impl NativeEngine {
             if use_mtp && gen_tokens.len() + 1 < req.max_tokens && tokens.len() + 1 < self.max_ctx {
                 let t0 = Instant::now();
                 let draft_tok = pre_draft.or_else(|| {
-                    self.mtp.as_mut().and_then(|m| {
-                        let dt = m.draft_token(&hidden_buf, next_tok, mtp_pos).ok()?;
-                        mtp_pos += 1;
-                        Some(dt)
-                    })
+                    let dt = self.dr_draft(&hidden_buf, next_tok, mtp_pos)?;
+                    mtp_pos += 1;
+                    Some(dt)
                 });
                 ms_draft += t0.elapsed().as_secs_f64() * 1000.0;
                 if let Some(dt) = draft_tok {
@@ -1587,12 +1636,8 @@ impl NativeEngine {
                                     forced_tok = Some(v2);
                                     // Feed the accepted pair (hidden after next_tok, draft) to the
                                     // drafter's KV so its context has no gap.
-                                    if mtp_fill_gaps {
-                                        if let Some(m) = self.mtp.as_mut() {
-                                            if m.warmup_kv(&h0, dt, mtp_pos).is_ok() {
-                                                mtp_pos += 1;
-                                            }
-                                        }
+                                    if mtp_fill_gaps && self.dr_warm(&h0, dt, mtp_pos) {
+                                        mtp_pos += 1;
                                     }
                                     hidden_buf = h1;
                                 } else {
@@ -1644,12 +1689,8 @@ impl NativeEngine {
                                     break;
                                 }
                                 logits_buf = l1;
-                                if mtp_fill_gaps {
-                                    if let Some(m) = self.mtp.as_mut() {
-                                        if m.warmup_kv(&h0, dt, mtp_pos).is_ok() {
-                                            mtp_pos += 1;
-                                        }
-                                    }
+                                if mtp_fill_gaps && self.dr_warm(&h0, dt, mtp_pos) {
+                                    mtp_pos += 1;
                                 }
                                 hidden_buf = h1;
                                 continue;
@@ -1704,7 +1745,8 @@ impl NativeEngine {
             eval_len = pos + 1;
             logits_buf.copy_from_slice(self.exec.logits());
             if use_mtp {
-                hidden_buf.copy_from_slice(self.exec.hidden());
+                hidden_buf.clear();
+                hidden_buf.extend_from_slice(self.exec.mtp_hidden());
             }
         }
 
@@ -1746,7 +1788,7 @@ impl NativeEngine {
 
         let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
         if prof_mtp {
-            let gpu_ok = self.mtp.as_ref().map(|m| m.has_gpu()).unwrap_or(false);
+            let gpu_ok = self.native_mtp || self.mtp.as_ref().map(|m| m.has_gpu()).unwrap_or(false);
             eprintln!(
                 "[mtp-profile] lookup_drafted={lk_total_drafted} lookup_accepted={lk_total_accepted} gpu={gpu_ok} drafted={mtp_drafted} accepted={mtp_accepted} draft={ms_draft:.1}ms v2={ms_v2:.1}ms rej={ms_rej:.1}ms total={dec_ms:.1}ms"
             );

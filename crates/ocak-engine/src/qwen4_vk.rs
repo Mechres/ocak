@@ -97,6 +97,38 @@ struct GPle {
     conv: Buffer,
 }
 
+/// Rows of the prompt tail the MTP head can warm its KV with in one submit.
+const MTP_WARM_ROWS: usize = 256;
+
+/// The MTP head on the device: one full-attention block with its own KV / indexer caches, the `eh_proj` fusing the
+/// token embedding with the main model's 4-stream residual, and its head mixer. Its routed experts live in host memory.
+struct GMtp {
+    layer: GLayer,
+    eh: GMat,
+    enorm: Buffer,
+    hnorm: Buffer,
+    head: GHc,
+    kv: Buffer,
+    /// `[stream][enorm(e); hnorm(h_s)]` input rows of `eh_proj`.
+    in4: Buffer,
+    emb: Buffer,
+    /// Warm-up inputs: residual rows and embeddings of up to `MTP_WARM_ROWS` pairs.
+    hrows: Buffer,
+    erows: Buffer,
+    amax: Buffer,
+}
+
+/// Speculative-verify state: DeltaNet rollback snapshots (one slot per verified token but the last), the PLE history
+/// before the chunk, and per-row logits / argmax outputs.
+struct Ver {
+    /// Per linear layer: (conv snapshots, ssm snapshots), `cap` slots each.
+    snaps: Vec<(Buffer, Buffer)>,
+    ple_snap: Buffer,
+    vlogits: Buffer,
+    vargmax: Buffer,
+    cap: usize,
+}
+
 struct GLayer {
     ple: Option<GPle>,
     exp: Option<GExp>,
@@ -195,6 +227,19 @@ pub struct Qwen4VkExec {
     logits: Vec<f32>,
     hidden: Vec<f32>,
     ple_layer: Option<usize>,
+    mtp: Option<GMtp>,
+    ver: Option<Ver>,
+    /// Tokens of the verify chunk being run (0 outside verify).
+    vbt: usize,
+    /// Verify outputs of the last verify: logits rows, argmax per row, and the 4-stream residual rows.
+    vout: (Vec<f32>, Vec<u32>, Vec<f32>),
+    /// Also read back the last token's 4-stream residual (the MTP head's `h`) after a plain forward.
+    want_h: bool,
+    h_last: Vec<f32>,
+    /// Prefill tail collection: first chunk-local row whose residual is wanted, and the rows read back.
+    collect_from: Option<usize>,
+    collected: Vec<f32>,
+    rows_buf: Option<Buffer>,
     /// PLE conv kernel and dilation (1, 1 without PLE).
     ple_conv: (u32, u32),
     n_vocab: usize,
@@ -267,6 +312,38 @@ fn upload_hc(ctx: &Arc<VkContext>, g: &GgufFile, hc: &Hc) -> Result<GHc, EngineE
     })
 }
 
+/// The MTP GGUF that belongs to `g`: `OCAK_MTP_FROM`, or `mtp-<file name>` next to it.
+fn find_mtp_file(g: &GgufFile) -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("OCAK_MTP_FROM") {
+        return Some(p.into());
+    }
+    // Next to the path as given, then next to the file a symlink points at.
+    [Some(g.path.clone()), std::fs::canonicalize(&g.path).ok()]
+        .into_iter()
+        .flatten()
+        .find_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            let p = path.with_file_name(format!("mtp-{name}"));
+            p.is_file().then_some(p)
+        })
+}
+
+/// `(VRAM, host-visible bytes)` the MTP head needs: dense weights, KV and indexer caches, a 48-expert cache and the
+/// verify snapshots in VRAM; its routed experts in host memory.
+fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
+    let (mut dense, mut exps, mut slice) = (0u64, 0u64, 0u64);
+    for t in &m.tensors {
+        if t.name.contains("_exps.") {
+            exps += t.n_bytes;
+            slice += t.n_bytes / t.ne[2].max(1);
+        } else if t.name.starts_with("blk.") {
+            dense += t.n_bytes;
+        }
+    }
+    let kv = max_ctx as u64 * 2048 + max_ctx as u64 * 128 * 4;
+    (dense + kv + 48 * slice + (300 << 20), exps)
+}
+
 impl Qwen4VkExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
         let ctx = VkContext::new().map_err(be)?;
@@ -288,17 +365,33 @@ impl Qwen4VkExec {
             .map(|d| d.telemetry())
             .filter(|t| t.vram_total_bytes > 0);
         let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v << 20);
+        // MTP head: a sibling `mtp-<model>.gguf` (or OCAK_MTP_FROM). Its experts take host-visible memory and its dense
+        // weights, KV, expert cache and the verify snapshots VRAM, so both budgets shrink by that much.
+        // Opt-in (OCAK_QWEN4_MTP=1): a verify step costs 1.8-2.5x a decode step because every extra token needs its own
+        // routed experts, so the head only pays off for very predictable text (see docs/DESIGN-qwen4exp.md).
+        let mtp_file = if std::env::var_os("OCAK_DISABLE_MTP").is_some() || std::env::var_os("OCAK_QWEN4_MTP").is_none() {
+            None
+        } else {
+            find_mtp_file(&g)
+                .and_then(|p| GgufFile::open(p).ok())
+                .map(Arc::new)
+                .filter(|m| cpu.load_mtp(m).is_some())
+        };
+        let (mtp_vram, mtp_gtt) = mtp_file.as_ref().map_or((0, 0), |m| mtp_memory(m, max_ctx));
         let vram_budget = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
             // Free VRAM minus the dense weights, scratch, one staging layer, the KV/indexer caches for `max_ctx` and a margin.
             (Some(p), Some(t)) => {
                 let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
                 let ctx = (max_ctx as u64 / 16 + 1) * p.page_bytes;
-                free.saturating_sub((768 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + ctx)
+                free.saturating_sub((768 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + ctx + mtp_vram)
             }
             _ => 6500 << 20,
         });
         let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match &tel {
-            Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes).saturating_sub(512 << 20),
+            Some(t) if t.gtt_total_bytes > 0 => t
+                .gtt_total_bytes
+                .saturating_sub(t.gtt_used_bytes)
+                .saturating_sub((512 << 20) + mtp_gtt),
             _ => 14500 << 20,
         });
         // Where each layer's routed experts live. Preferred plan: as many layers as host memory can hold keep their experts
@@ -608,7 +701,7 @@ impl Qwen4VkExec {
             )),
             Err(_) => None,
         };
-        Ok(Self {
+        let mut ex = Self {
             cpu,
             ctx,
             layers,
@@ -625,9 +718,285 @@ impl Qwen4VkExec {
             logits: vec![0.0; n_vocab],
             hidden: vec![0.0; n],
             ple_layer,
+            mtp: None,
+            ver: None,
+            vbt: 0,
+            vout: (Vec::new(), Vec::new(), Vec::new()),
+            want_h: false,
+            h_last: Vec::new(),
+            collect_from: None,
+            collected: Vec::new(),
+            rows_buf: None,
             ple_conv: (ple_kern as u32, ple_dil as u32),
             n_vocab,
-        })
+        };
+        if let Some(m) = &mtp_file {
+            match ex.attach_mtp(m) {
+                Ok(()) => eprintln!("ocak: qwen4exp MTP head attached ({})", m.path.display()),
+                Err(e) => eprintln!("ocak: qwen4exp MTP head not usable: {e}"),
+            }
+        }
+        Ok(ex)
+    }
+
+    /// Uploads the MTP head from `mg` (see `Qwen4Exec::load_mtp`); its experts go to host-visible memory.
+    fn attach_mtp(&mut self, mg: &Arc<GgufFile>) -> Result<(), EngineError> {
+        let w = self
+            .cpu
+            .load_mtp(mg)
+            .ok_or_else(|| EngineError::Unsupported("not a matching Qwen4 MTP file".into()))?;
+        let ctx = Arc::clone(&self.ctx);
+        let (n, hc, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, idx_dim, _, idx_kpool) = self.cpu.idx_params();
+        let n_pages = self.max_ctx.div_ceil(16) + 1;
+        let row_words = ocak_vk::q8_kv_row_words(n_kv, hd);
+        let kv = ctx
+            .create_device_buffer(((n_pages * 2 * 16 * row_words) as u64 * 4).max(16))
+            .map_err(be)?;
+        let l = &w.layer;
+        let Mixer::Full {
+            q,
+            k,
+            v,
+            q_norm,
+            k_norm,
+            o,
+            idx,
+        } = &l.mixer
+        else {
+            return Err(EngineError::Unsupported("MTP block is not a full-attention layer".into()));
+        };
+        let mixer = GMixer::Full {
+            q: upload_mat(&ctx, mg, q)?,
+            k: upload_mat(&ctx, mg, k)?,
+            v: upload_mat(&ctx, mg, v)?,
+            o: upload_mat(&ctx, mg, o)?,
+            q_norm: upload_f32(&ctx, q_norm)?,
+            k_norm: upload_f32(&ctx, k_norm)?,
+            kv_off: 0,
+            idx: match idx {
+                Some(w) => Some(GIdx {
+                    q_proj: upload_mat(&ctx, mg, &w.q_proj)?,
+                    k_proj: upload_mat(&ctx, mg, &w.k_proj)?,
+                    q_norm: upload_f32(&ctx, &w.q_norm)?,
+                    k_norm: upload_f32(&ctx, &w.k_norm)?,
+                    raw: zeros(&ctx, (self.max_ctx + PB) * idx_dim)?,
+                    pooled: zeros(&ctx, (self.max_ctx / idx_kpool.max(1) + 8) * idx_dim)?,
+                }),
+                None => None,
+            },
+        };
+        let f = &l.ffn;
+        let gate = upload_experts(&ctx, mg, &f.gate_exps, true)?;
+        let up = upload_experts(&ctx, mg, &f.up_exps, true)?;
+        let down = upload_experts(&ctx, mg, &f.down_exps, true)?;
+        let (g_slice, u_slice, d_slice) = (
+            gate.m as u64 * gate.row_bytes,
+            up.m as u64 * up.row_bytes,
+            down.m as u64 * down.row_bytes,
+        );
+        let n_exp_total = f.router.info.ne[1] as usize;
+        let slots = std::env::var("OCAK_QWEN4_MTP_CACHE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(48usize);
+        let cache = if slots >= 8 {
+            crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots)
+        } else {
+            None
+        };
+        let sg = GMat {
+            buf: upload_f32(&ctx, &f.gate_sh_inp)?,
+            ty: WType::F32,
+            k: f.gate_sh_inp.len() as u32,
+            m: 1,
+            row_bytes: f.gate_sh_inp.len() as u64 * 4,
+        };
+        let layer = GLayer {
+            ple: None,
+            exp: Some(GExp {
+                g_slice,
+                u_slice,
+                d_slice,
+                gate,
+                up,
+                down,
+                in_gtt: true,
+                cache,
+            }),
+            hc_attn: upload_hc(&ctx, mg, &l.hc_attn)?,
+            hc_ffn: upload_hc(&ctx, mg, &l.hc_ffn)?,
+            mixer,
+            router: upload_mat(&ctx, mg, &f.router)?,
+            gate_sh: upload_mat(&ctx, mg, &f.gate_sh)?,
+            up_sh: upload_mat(&ctx, mg, &f.up_sh)?,
+            down_sh: upload_mat(&ctx, mg, &f.down_sh)?,
+            sg,
+        };
+        self.mtp = Some(GMtp {
+            layer,
+            eh: upload_mat(&ctx, mg, &w.eh_proj)?,
+            enorm: upload_f32(&ctx, &w.enorm)?,
+            hnorm: upload_f32(&ctx, &w.hnorm)?,
+            head: upload_hc(&ctx, mg, &w.head)?,
+            kv,
+            in4: zeros(&ctx, hc * 2 * n)?,
+            emb: zeros(&ctx, n)?,
+            hrows: zeros(&ctx, MTP_WARM_ROWS * hc * n)?,
+            erows: zeros(&ctx, MTP_WARM_ROWS * n)?,
+            amax: zeros(&ctx, 4)?,
+        });
+        Ok(())
+    }
+
+    /// Records one MTP block pass for the pair (residual `b.res`, embedding `emb`) at drafter slot `pos`; the block's
+    /// output residual is left in `b.res` (the next chained draft's `h`).
+    fn rec_mtp_block(&self, rec: &mut ocak_vk::Recorder<'_>, m: &GMtp, emb: (&Buffer, u64), pos: usize) {
+        let (n, streams, _, _, _, _) = self.cpu.dims();
+        let (eps, _) = self.cpu.eps_base();
+        let b = &self.b;
+        let (nn, st) = (n as u32, streams as u32);
+        let l = &m.layer;
+        for s in 0..streams {
+            let o = (s * n) as u64;
+            // [enorm(e) ; hnorm(h_s)] for stream s
+            rec.rms_norm_batch_io(emb.0, emb.1, nn, &m.enorm, 0, &m.in4, s as u64 * 2 * n as u64, nn, nn, eps, 1);
+            rec.rms_norm_batch_io(
+                &b.res,
+                o,
+                nn,
+                &m.hnorm,
+                o,
+                &m.in4,
+                s as u64 * 2 * n as u64 + n as u64,
+                nn,
+                nn,
+                eps,
+                1,
+            );
+        }
+        rec.barrier();
+        Self::mm(rec, &m.eh, 0, m.eh.m, &m.in4, &b.res, st);
+        rec.barrier();
+        let rope0 = (pos as i64 + self.delta) as u32;
+        self.rec_hc_mix(rec, &l.hc_attn, &b.inj_a, 1);
+        self.rec_full(rec, l, pos, 1, &m.kv, rope0, false);
+        rec.hc_combine_batch(&b.res, &b.block, &b.inj_a, nn, st, 1);
+        rec.barrier();
+        self.rec_hc_mix(rec, &l.hc_ffn, &b.inj_f, 1);
+        self.rec_ffn_in(rec, l, 1);
+        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l));
+        rec.add(&b.sh_out, 0, &b.moe_up, 0, nn);
+        rec.barrier();
+        rec.hc_combine_batch(&b.res, &b.sh_out, &b.inj_f, nn, st, 1);
+        rec.barrier();
+    }
+
+    /// One MTP draft: greedy next-token prediction for the pair (`h`, `token`) at drafter slot `pos`. `h` is the main
+    /// model's 4-stream residual, or None to chain from the previous draft's output.
+    fn mtp_draft_step(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
+        let ctx = Arc::clone(&self.ctx);
+        let emb = self.cpu.embed_row(token);
+        let m = self.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("no MTP head".into()))?;
+        ctx.upload(&m.emb, 0, bytemuck::cast_slice(&emb)).map_err(be)?;
+        if let Some(h) = h {
+            ctx.upload(&self.b.res, 0, bytemuck::cast_slice(h)).map_err(be)?;
+        }
+        let mut rec = ctx.try_begin().map_err(be)?;
+        self.rec_mtp_block(&mut rec, m, (&m.emb, 0), pos);
+        self.rec_hc_mix(&mut rec, &m.head, &self.b.inj_a, 1);
+        let o = &self.output;
+        rec.qmv(o.ty, &o.buf, 0, &self.b.mixed, 0, &self.b.logits, 0, o.k, o.m);
+        rec.barrier();
+        rec.argmax(&self.b.logits, 0, &m.amax, self.n_vocab as u32);
+        rec.barrier();
+        let mut out = [0u32; 1];
+        rec.finish_and_read(&mut [(&m.amax, 0, bytemuck::cast_slice_mut(&mut out))])
+            .map_err(be)?;
+        Ok(out[0])
+    }
+
+    /// Feeds pairs (`hs[i]`, `tokens[i]`) to the drafter at slots `pos0 + i` (KV only, no prediction), one submit.
+    fn mtp_warm_rows(&mut self, hs: &[Vec<f32>], tokens: &[u32], pos0: usize) -> Result<usize, EngineError> {
+        let (n, streams, _, _, _, _) = self.cpu.dims();
+        let hw = n * streams;
+        let cnt = hs.len().min(tokens.len()).min(MTP_WARM_ROWS);
+        if cnt == 0 {
+            return Ok(0);
+        }
+        let ctx = Arc::clone(&self.ctx);
+        let m = self.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("no MTP head".into()))?;
+        let mut h_all = Vec::with_capacity(cnt * hw);
+        let mut e_all = Vec::with_capacity(cnt * n);
+        for i in 0..cnt {
+            if hs[i].len() != hw {
+                return Ok(0);
+            }
+            h_all.extend_from_slice(&hs[i]);
+            e_all.extend(self.cpu.embed_row(tokens[i]));
+        }
+        ctx.upload(&m.hrows, 0, bytemuck::cast_slice(&h_all)).map_err(be)?;
+        ctx.upload(&m.erows, 0, bytemuck::cast_slice(&e_all)).map_err(be)?;
+        let mut rec = ctx.try_begin().map_err(be)?;
+        for i in 0..cnt {
+            rec.copy(&m.hrows, (i * hw) as u64, &self.b.res, 0, hw as u32);
+            rec.barrier();
+            self.rec_mtp_block(&mut rec, m, (&m.erows, (i * n) as u64), pos0 + i);
+        }
+        rec.finish_and_wait().map_err(be)?;
+        Ok(cnt)
+    }
+
+    /// Allocates the speculative-verify state (rollback snapshots, per-row logits) for up to `cap` drafted tokens.
+    fn ensure_ver(&mut self, cap: usize) -> Result<(), EngineError> {
+        if self.ver.as_ref().is_some_and(|v| v.cap >= cap) {
+            return Ok(());
+        }
+        self.ver = None;
+        let ctx = &self.ctx;
+        let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
+        let mut snaps = Vec::new();
+        for l in &self.layers {
+            if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
+                snaps.push((mk(conv_state.size() * cap as u64)?, mk(ssm_state.size() * cap as u64)?));
+            }
+        }
+        self.ver = Some(Ver {
+            snaps,
+            ple_snap: mk(self.b.ple_hist.size())?,
+            vlogits: mk((cap as u64 + 1) * self.n_vocab as u64 * 4)?,
+            vargmax: mk((cap as u64 + 1) * 4)?,
+            cap,
+        });
+        Ok(())
+    }
+
+    /// Runs a verify chunk (2..=4 tokens); false when verification is unavailable.
+    fn verify(&mut self, tokens: &[u32], pos0: usize) -> Result<bool, EngineError> {
+        if !(2..=4).contains(&tokens.len()) || self.ensure_ver(3).is_err() {
+            return Ok(false);
+        }
+        let inputs: Vec<Inp> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| Inp {
+                emb: self.cpu.embed_row(t),
+                hist_tok: t,
+                rope: [(pos0 as i64 + i as i64 + self.delta) as i32; 3],
+            })
+            .collect();
+        self.vbt = tokens.len();
+        let r = self.run_inputs(&inputs, pos0, true);
+        self.vbt = 0;
+        r.map(|_| true)
+    }
+
+    fn verify_rows(&self) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let hw = self.vout.2.len() / self.vout.1.len().max(1);
+        (
+            self.vout.0.chunks(self.n_vocab).map(<[f32]>::to_vec).collect(),
+            self.vout.2.chunks(hw.max(1)).map(<[f32]>::to_vec).collect(),
+        )
     }
 
     /// Matmul of `bt` token rows: matvec for a single token (bit-identical to the decode path), tiled matmul otherwise.
@@ -668,6 +1037,9 @@ impl Qwen4VkExec {
         let ch = nn * st;
         let (kern, dil) = self.ple_conv;
         let hl = (kern - 1) * dil;
+        if let (Some(v), true) = (&self.ver, self.vbt >= 2) {
+            rec.copy_buf_region(&b.ple_hist, 0, &v.ple_snap, 0, (hl * ch) as u64 * 4);
+        }
         Self::mm(rec, &p.key, 0, p.key.m, &b.ple_e, &b.ple_key, bt);
         Self::mm(rec, &p.value, 0, p.value.m, &b.ple_e, &b.ple_val, bt);
         rec.barrier();
@@ -693,7 +1065,7 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
-    fn rec_linear(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, bt: u32) {
+    fn rec_linear(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, bt: u32, snap: Option<&(Buffer, Buffer)>) {
         let GMixer::Linear {
             qkvz,
             ba,
@@ -717,9 +1089,23 @@ impl Qwen4VkExec {
         Self::mm(rec, ba, 0, vh as u32, &b.mixed, &b.beta, bt);
         Self::mm(rec, ba, ba.rows_off(vh as u32), vh as u32, &b.mixed, &b.alpha, bt);
         rec.barrier();
-        rec.ssm_conv_silu_batch(&b.qkv_raw, conv_w, conv_state, &b.qkv_conv, conv_ch, k_conv as u32, bt);
+        let n_snap = bt.saturating_sub(1);
+        let snap = snap.filter(|_| (2..=9).contains(&bt));
+        match snap {
+            Some((cs, _)) => rec.ssm_conv_silu_batch_snap(
+                &b.qkv_raw,
+                conv_w,
+                conv_state,
+                &b.qkv_conv,
+                conv_ch,
+                k_conv as u32,
+                bt,
+                Some((cs, n_snap)),
+            ),
+            None => rec.ssm_conv_silu_batch(&b.qkv_raw, conv_w, conv_state, &b.qkv_conv, conv_ch, k_conv as u32, bt),
+        }
         rec.barrier();
-        rec.deltanet_step_batch(
+        rec.deltanet_step_batch_snap(
             &b.qkv_conv,
             &b.alpha,
             &b.beta,
@@ -732,6 +1118,7 @@ impl Qwen4VkExec {
             sd as u32,
             eps,
             bt,
+            snap.map(|(_, ss)| (ss, n_snap)),
         );
         rec.barrier();
         rec.gated_rms_norm_sigmoid_batch(&b.dn_out, norm, &b.z, &b.dn_norm, vh as u32, sd as u32, eps, bt);
@@ -740,7 +1127,8 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
-    fn rec_full(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, pos0: usize, bt: u32) {
+    #[allow(clippy::too_many_arguments)]
+    fn rec_full(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, pos0: usize, bt: u32, kvb: &Buffer, rope0: u32, mrope: bool) {
         let GMixer::Full {
             q,
             k,
@@ -768,8 +1156,7 @@ impl Qwen4VkExec {
         rec.rms_norm_heads_batch(&b.k, 0, k_norm, nkv, hdu, eps, bt);
         rec.barrier();
         let secs = self.cpu.rope_sections().map(|v| v as u32);
-        let rope0 = self.chunk_rope0 as u32;
-        if self.chunk_mrope {
+        if mrope {
             rec.rope_imrope_batch(&b.q, 0, &b.k, 0, &b.rope_pos, nh, nkv, hdu, n_rot as u32, secs, base, bt);
         } else if bt == 1 {
             rec.rope(&b.q, 0, &b.k, 0, nh, nkv, hdu, n_rot as u32, rope0, base, 1);
@@ -778,9 +1165,9 @@ impl Qwen4VkExec {
         }
         rec.barrier();
         if bt == 1 {
-            rec.kv_write(&b.k, 0, &b.v, 0, &b.kv, *kv_off, &b.pt, 0, pos0 as u32, nkv * hdu, hdu);
+            rec.kv_write(&b.k, 0, &b.v, 0, kvb, *kv_off, &b.pt, 0, pos0 as u32, nkv * hdu, hdu);
         } else {
-            rec.kv_write_batch(&b.k, 0, &b.v, 0, &b.kv, *kv_off, &b.pt, 0, pos0 as u32, nkv * hdu, hdu, bt);
+            rec.kv_write_batch(&b.k, 0, &b.v, 0, kvb, *kv_off, &b.pt, 0, pos0 as u32, nkv * hdu, hdu, bt);
         }
         rec.barrier();
         // Indexer: keep the raw/pooled key caches current; past ~2050 tokens also pick the blocks to attend.
@@ -802,7 +1189,7 @@ impl Qwen4VkExec {
             rec.barrier();
             if sparse {
                 // idx_k only serves as the (unused) key operand of the shared rope kernel here.
-                if self.chunk_mrope {
+                if mrope {
                     rec.rope_imrope_batch(&b.idx_q, 0, &b.idx_k, 0, &b.rope_pos, ihu, 1, idu, n_rot as u32, secs, base, bt);
                 } else if bt == 1 {
                     rec.rope(&b.idx_q, 0, &b.idx_k, 0, ihu, 1, idu, n_rot as u32, rope0, base, 1);
@@ -868,7 +1255,7 @@ impl Qwen4VkExec {
             let scale = 1.0 / (hd as f32).sqrt();
             rec.attn_sparse(
                 &b.q,
-                &b.kv,
+                kvb,
                 *kv_off,
                 &b.pt,
                 &b.idx_ids,
@@ -884,9 +1271,9 @@ impl Qwen4VkExec {
                 bt,
             );
         } else if bt == 1 {
-            rec.attention_swa(&b.q, 0, &b.kv, *kv_off, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0);
+            rec.attention_swa(&b.q, 0, kvb, *kv_off, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0);
         } else {
-            rec.attention_prefill(&b.q, 0, &b.kv, *kv_off, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
+            rec.attention_prefill(&b.q, 0, kvb, *kv_off, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
         }
         rec.barrier();
         rec.mul_sigmoid(&b.attn, &b.g, bt * nh * hdu);
@@ -1146,6 +1533,7 @@ impl Qwen4VkExec {
         // True while the previous layer's routed experts came from the CPU and still have to be folded in.
         let mut pending_cpu = false;
         let (nn, st) = (n as u32, streams as u32);
+        let mut lin_idx = 0usize;
         for il in 0..n_layers {
             let l = &self.layers[il];
             if pending_cpu {
@@ -1160,12 +1548,16 @@ impl Qwen4VkExec {
             }
             self.rec_hc_mix(&mut rec, &l.hc_attn, &self.b.inj_a, bt);
             match &l.mixer {
-                GMixer::Linear { .. } => self.rec_linear(&mut rec, l, bt),
-                GMixer::Full { .. } => self.rec_full(&mut rec, l, pos0, bt),
+                GMixer::Linear { .. } => {
+                    let snap = self.ver.as_ref().filter(|_| self.vbt >= 2).map(|v| &v.snaps[lin_idx]);
+                    lin_idx += 1;
+                    self.rec_linear(&mut rec, l, bt, snap)
+                }
+                GMixer::Full { .. } => self.rec_full(&mut rec, l, pos0, bt, &self.b.kv, self.chunk_rope0 as u32, self.chunk_mrope),
             }
             rec.hc_combine_batch(&self.b.res, &self.b.block, &self.b.inj_a, nn, st, bt);
             rec.barrier();
-            if il + 1 == n_layers && !want_logits {
+            if il + 1 == n_layers && !want_logits && self.collect_from.is_none() {
                 break; // nothing after the last mixer feeds the state
             }
             self.rec_hc_mix(&mut rec, &l.hc_ffn, &self.b.inj_f, bt);
@@ -1208,6 +1600,43 @@ impl Qwen4VkExec {
             rec.hc_combine_batch(&self.b.res, &self.b.sh_out, &self.b.inj_f, nn, st, bt);
             rec.barrier();
         }
+        let hw = (st * nn) as usize; // floats of one 4-stream residual row
+        if self.vbt >= 2 {
+            // Verify chunk: head and logits for every row (batched), plus the residual rows for the MTP head.
+            let nv = self.n_vocab;
+            let v = self.ver.as_ref().expect("verify state");
+            self.rec_hc_mix(&mut rec, &self.head, &self.b.inj_a, bt);
+            let o = &self.output;
+            Self::mm(&mut rec, o, 0, o.m, &self.b.mixed, &v.vlogits, bt);
+            rec.barrier();
+            for r in 0..bt {
+                rec.argmax_at(&v.vlogits, r as u64 * nv as u64, &v.vargmax, r, nv as u32);
+            }
+            rec.barrier();
+            let mut lg = vec![0f32; bt as usize * nv];
+            let mut am = vec![0u32; bt as usize];
+            let mut rows = vec![0f32; bt as usize * hw];
+            rec.finish_and_read(&mut [
+                (&v.vlogits, 0, bytemuck::cast_slice_mut(&mut lg)),
+                (&v.vargmax, 0, bytemuck::cast_slice_mut(&mut am)),
+                (&self.b.res, 0, bytemuck::cast_slice_mut(&mut rows)),
+            ])
+            .map_err(be)?;
+            self.vout = (lg, am, rows);
+            return Ok(());
+        }
+        let mut collected_rows: Option<(usize, Vec<f32>)> = None;
+        if let Some(from) = self.collect_from.filter(|&f| f < bt as usize) {
+            // Prefill tail for the MTP drafter: the residual rows `from..bt` of this chunk.
+            if self.rows_buf.is_none() {
+                self.rows_buf = Some(self.ctx.create_device_buffer((PB * hw * 4) as u64).map_err(be)?);
+            }
+            let rb = self.rows_buf.as_ref().unwrap();
+            let cnt = bt as usize - from;
+            rec.copy(&self.b.res, (from * hw) as u64, rb, 0, (cnt * hw) as u32);
+            rec.barrier();
+            collected_rows = Some((cnt, vec![0f32; cnt * hw]));
+        }
         if want_logits {
             // Only the last token needs the head: move its residual into slot 0 and mix that single row.
             if bt > 1 {
@@ -1220,18 +1649,26 @@ impl Qwen4VkExec {
             rec.barrier();
             laps[6] = t_start.elapsed().as_secs_f64(); // everything recorded
             let mut tr_ids = [0u32; 64 * 8];
-            match (&self.trace, bt) {
-                (Some((buf, _)), 1) => rec.finish_and_read(&mut [
-                    (&self.b.mixed, 0, bytemuck::cast_slice_mut(&mut self.hidden)),
-                    (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.logits)),
-                    (buf, 0, bytemuck::cast_slice_mut(&mut tr_ids)),
-                ]),
-                _ => rec.finish_and_read(&mut [
-                    (&self.b.mixed, 0, bytemuck::cast_slice_mut(&mut self.hidden)),
-                    (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.logits)),
-                ]),
+            if self.want_h {
+                self.h_last.resize(hw, 0.0);
             }
-            .map_err(be)?;
+            let mut reads: Vec<(&Buffer, u64, &mut [u8])> = vec![
+                (&self.b.mixed, 0, bytemuck::cast_slice_mut(&mut self.hidden)),
+                (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.logits)),
+            ];
+            if let (Some((buf, _)), 1) = (&self.trace, bt) {
+                reads.push((buf, 0, bytemuck::cast_slice_mut(&mut tr_ids)));
+            }
+            if self.want_h {
+                reads.push((&self.b.res, 0, bytemuck::cast_slice_mut(&mut self.h_last)));
+            }
+            if let (Some((_, rows)), Some(rb)) = (&mut collected_rows, &self.rows_buf) {
+                reads.push((rb, 0, bytemuck::cast_slice_mut(rows)));
+            }
+            rec.finish_and_read(&mut reads).map_err(be)?;
+            if let Some((_, rows)) = collected_rows.take() {
+                self.collected = rows;
+            }
             if let (Some((_, f)), 1) = (&mut self.trace, bt) {
                 use std::io::Write;
                 for il in 0..n_layers {
@@ -1290,7 +1727,14 @@ impl Qwen4VkExec {
                 eprintln!("HID l2={:.4} {:?}", h.iter().map(|v| v * v).sum::<f32>().sqrt(), &h[..6]);
             }
         } else {
-            rec.finish_and_wait().map_err(be)?;
+            match (&mut collected_rows, &self.rows_buf) {
+                (Some((_, rows)), Some(rb)) => rec.finish_and_read(&mut [(rb, 0, bytemuck::cast_slice_mut(rows))]),
+                _ => rec.finish_and_wait(),
+            }
+            .map_err(be)?;
+            if let Some((_, rows)) = collected_rows.take() {
+                self.collected = rows;
+            }
         }
         Ok(())
     }
@@ -1318,7 +1762,10 @@ impl Executor for Qwen4VkExec {
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
-        self.run(&[token], pos, out.logits)
+        self.want_h = out.hidden && out.logits;
+        let r = self.run(&[token], pos, out.logits);
+        self.want_h = false;
+        r
     }
 
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
@@ -1332,10 +1779,155 @@ impl Executor for Qwen4VkExec {
         while at < tokens.len() {
             let end = (at + PB).min(tokens.len());
             let last = end == tokens.len();
-            self.run(&tokens[at..end], pos0 + at, last && out.logits)?;
+            self.want_h = last && out.hidden && out.logits;
+            let r = self.run(&tokens[at..end], pos0 + at, last && out.logits);
+            self.want_h = false;
+            r?;
             at = end;
         }
         Ok(())
+    }
+
+    fn forward_verify_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
+        Ok(self.verify(tokens, pos0)?.then(|| self.verify_rows()))
+    }
+
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
+        Ok(self.verify(tokens, pos0)?.then(|| (self.vout.1.clone(), self.verify_rows().1)))
+    }
+
+    fn forward_verify2(
+        &mut self,
+        tokens: [u32; 2],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<([Vec<f32>; 2], [Vec<f32>; 2])>, EngineError> {
+        if !self.verify(&tokens, pos0)? {
+            return Ok(None);
+        }
+        let (mut l, mut h) = self.verify_rows();
+        let (l1, h1) = (l.pop().unwrap(), h.pop().unwrap());
+        Ok(Some(([l.pop().unwrap(), l1], [h.pop().unwrap(), h1])))
+    }
+
+    fn forward_verify2_argmax(
+        &mut self,
+        tokens: [u32; 2],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<([u32; 2], [Vec<f32>; 2])>, EngineError> {
+        if !self.verify(&tokens, pos0)? {
+            return Ok(None);
+        }
+        let mut h = self.verify_rows().1;
+        let h1 = h.pop().unwrap();
+        Ok(Some(([self.vout.1[0], self.vout.1[1]], [h.pop().unwrap(), h1])))
+    }
+
+    fn restore_recurrent(&mut self) -> Result<(), EngineError> {
+        self.restore_recurrent_to(0)
+    }
+
+    /// State after verified token `k` (0-based): DeltaNet conv/SSM from the snapshots, the PLE history rebuilt from the
+    /// chunk's normalized vectors. Nothing to do when `k` is the last verified token.
+    fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+        let bt = self.vout.1.len();
+        if k + 1 >= bt {
+            return Ok(());
+        }
+        let Some(v) = self.ver.as_ref() else {
+            return Err(EngineError::Unsupported("no verify state".into()));
+        };
+        let mut rec = self.ctx.try_begin().map_err(be)?;
+        let mut li = 0;
+        for l in &self.layers {
+            if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
+                let (cs, ss) = (conv_state.size(), ssm_state.size());
+                rec.copy_buf_region(&v.snaps[li].0, k as u64 * cs, conv_state, 0, cs);
+                rec.copy_buf_region(&v.snaps[li].1, k as u64 * ss, ssm_state, 0, ss);
+                li += 1;
+            }
+        }
+        if self.ple_layer.is_some() {
+            let (n, streams, _, _, _, _) = self.cpu.dims();
+            let rb = (n * streams * 4) as u64;
+            let hl = ((self.ple_conv.0 - 1) * self.ple_conv.1) as u64;
+            let m = k as u64 + 1; // chunk rows kept
+            let b = &self.b;
+            if m >= hl {
+                rec.copy_buf_region(&b.ple_nrm, (m - hl) * rb, &b.ple_hist, 0, hl * rb);
+            } else {
+                let keep = (hl - m) * rb;
+                rec.copy_buf_region(&v.ple_snap, m * rb, &b.ple_tmp, 0, keep);
+                rec.copy_buf_region(&b.ple_tmp, 0, &b.ple_hist, 0, keep);
+                rec.copy_buf_region(&b.ple_nrm, 0, &b.ple_hist, keep, m * rb);
+            }
+        }
+        rec.finish_and_wait().map_err(be)
+    }
+
+    fn native_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    fn mtp_draft(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
+        self.mtp_draft_step(h, token, pos)
+    }
+
+    fn mtp_warm(&mut self, hs: &[Vec<f32>], tokens: &[u32], pos0: usize) -> Result<usize, EngineError> {
+        self.mtp_warm_rows(hs, tokens, pos0)
+    }
+
+    fn max_verify_drafts(&self) -> usize {
+        3
+    }
+
+    fn mtp_hidden(&self) -> &[f32] {
+        &self.h_last
+    }
+
+    fn forward_batch_collect_hiddens_tail(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+        tail: usize,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let total = tokens.len();
+        let hw = {
+            let (n, streams, _, _, _, _) = self.cpu.dims();
+            n * streams
+        };
+        let from = total.saturating_sub(tail);
+        let mut rows: Vec<Vec<f32>> = vec![Vec::new(); total];
+        let mut at = 0;
+        while at < total {
+            let end = (at + PB).min(total);
+            let last = end == total;
+            self.collect_from = (end > from).then(|| from.max(at) - at);
+            self.want_h = last;
+            let r = self.run(&tokens[at..end], pos0 + at, last);
+            let f = self.collect_from.take();
+            self.want_h = false;
+            r?;
+            if let Some(f) = f {
+                for (i, row) in self.collected.chunks(hw).enumerate() {
+                    rows[at + f + i] = row.to_vec();
+                }
+            }
+            at = end;
+        }
+        Ok(rows)
     }
 
     fn prefill_chunk_tokens(&self) -> usize {
@@ -1476,5 +2068,141 @@ impl Executor for Qwen4VkExec {
 
     fn hidden(&self) -> &[f32] {
         &self.hidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::{Executor, Out};
+
+    fn model() -> Option<Arc<GgufFile>> {
+        let p = std::env::var("OCAK_QWEN4_TEST_MODEL").ok()?;
+        Some(Arc::new(GgufFile::open(p).ok()?))
+    }
+
+    fn argmax(l: &[f32]) -> usize {
+        (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap()
+    }
+
+    /// Largest difference over the 16 highest logits of `b` (the full-vocabulary maximum is dominated by noise on
+    /// tokens that never matter).
+    fn maxdiff(a: &[f32], b: &[f32]) -> f32 {
+        let mut idx: Vec<usize> = (0..b.len()).collect();
+        idx.sort_by(|&x, &y| b[y].total_cmp(&b[x]));
+        idx[..16].iter().map(|&i| (a[i] - b[i]).abs()).fold(0.0, f32::max)
+    }
+
+    /// Verify chunks reproduce sequential single-token decoding, and restoring to a rollback point leaves the state a
+    /// sequential run would have (needs OCAK_QWEN4_TEST_MODEL, a GPU and several GiB).
+    #[test]
+    #[ignore = "needs a Qwen4 GGUF"]
+    fn verify_matches_sequential_and_rolls_back() {
+        let Some(g) = model() else { return };
+        let mut ex = Qwen4VkExec::new(g, 2048).unwrap();
+        let prompt: Vec<u32> = vec![
+            760, 6511, 314, 9338, 369, 11751, 13, 561, 6511, 314, 9564, 369, 19241, 13, 561, 6511, 314,
+        ];
+        let chunk: [u32; 3] = [9564, 13, 561];
+        let alt: u32 = 11751;
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        let n = prompt.len();
+        let pt: Vec<u32> = Vec::new();
+
+        // Reference: sequential.
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(&prompt, 0, &pt, out).unwrap();
+        let mut seq = Vec::new();
+        for (i, &t) in chunk.iter().enumerate() {
+            ex.forward(t, n + i, &pt, out).unwrap();
+            seq.push(ex.logits().to_vec());
+        }
+        // Reference for the rollback case: after chunk[0], chunk[1], then `alt`.
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(&prompt, 0, &pt, out).unwrap();
+        ex.forward_batch(&chunk[..2], n, &pt, out).unwrap();
+        ex.forward(alt, n + 2, &pt, out).unwrap();
+        let seq_alt = ex.logits().to_vec();
+
+        // Plain batched forward of the same chunk (the prefill path): the noise floor of batching.
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(&prompt, 0, &pt, out).unwrap();
+        ex.forward_batch(&chunk, n, &pt, out).unwrap();
+        eprintln!("plain batch vs sequential, last row: {:.4}", maxdiff(ex.logits(), &seq[2]));
+        let ex_batch_last = ex.logits().to_vec();
+
+        // Verify chunk.
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(&prompt, 0, &pt, out).unwrap();
+        let (ls, _hs) = ex.forward_verify_logits(&chunk, n, &pt).unwrap().expect("verify supported");
+        // The last row is exactly the plain batched forward; earlier rows differ from it only by batch-width noise.
+        for i in 0..3 {
+            let d = maxdiff(&ls[i], &seq[i]);
+            eprintln!("row {i}: max |diff| {d:.4}, argmax {} vs {}", argmax(&ls[i]), argmax(&seq[i]));
+        }
+        for i in 0..3 {
+            assert_eq!(ex.vout.1[i] as usize, argmax(&ls[i]), "device argmax of row {i}");
+        }
+        assert!(
+            maxdiff(&ls[2], ex_batch_last.as_slice()) < 1e-3,
+            "verify differs from the plain batch"
+        );
+        // Roll back to the state after chunk[1], then continue with `alt`.
+        ex.restore_recurrent_to(1).unwrap();
+        ex.forward(alt, n + 2, &pt, out).unwrap();
+        let d = maxdiff(ex.logits(), &seq_alt);
+        eprintln!("after rollback: max |diff| {d:.4}");
+        assert!(d < 0.5, "rollback state diverges: {d}");
+    }
+
+    /// Acceptance of the MTP head on plain prose (needs OCAK_QWEN4_TEST_MODEL with a sibling mtp-*.gguf).
+    #[test]
+    #[ignore = "needs a Qwen4 GGUF and its MTP file"]
+    fn mtp_draft_acceptance() {
+        let Some(g) = model() else { return };
+        std::env::set_var("OCAK_QWEN4_MTP", "1");
+        let mut ex = Qwen4VkExec::new(g, 2048).unwrap();
+        assert!(ex.native_mtp(), "no MTP head attached");
+        let prompt: Vec<u32> = vec![
+            623, 279, 3988, 6353, 279, 2235, 7397, 4600, 14428, 1441, 310, 279, 54517, 11, 1332, 780, 2526, 14882, 28260, 364, 1384, 13,
+            1216, 12689, 1086, 279, 61789, 11, 14943, 974, 494, 279, 26655, 11, 321, 14936, 279, 6797, 9704, 888, 279, 11012, 2919, 1345,
+            500, 346, 68042, 4086, 806, 3294, 13,
+        ];
+        let n = prompt.len();
+        let pt: Vec<u32> = Vec::new();
+        ex.reset_recurrent().unwrap();
+        let rows = ex.forward_batch_collect_hiddens_tail(&prompt, 0, &pt, 256).unwrap();
+        assert_eq!(rows.len(), n);
+        assert_eq!(ex.mtp_warm(&rows[..n - 1], &prompt[1..], 0).unwrap(), n - 1);
+        let mut h = ex.mtp_hidden().to_vec();
+        assert_eq!(h.len(), rows[n - 1].len());
+        let mut tok = argmax(ex.logits()) as u32;
+        let (mut hit, mut total) = (0, 0);
+        let mut text = vec![tok];
+        for step in 0..60 {
+            let pos = n + step; // position of `tok`
+            let d = ex.mtp_draft(Some(&h), tok, pos - 1).unwrap();
+            ex.forward(
+                tok,
+                pos,
+                &pt,
+                Out {
+                    logits: true,
+                    hidden: true,
+                },
+            )
+            .unwrap();
+            let next = argmax(ex.logits()) as u32;
+            h = ex.mtp_hidden().to_vec();
+            total += 1;
+            hit += usize::from(d == next);
+            tok = next;
+            text.push(tok);
+        }
+        eprintln!("MTP draft acceptance: {hit}/{total}; tokens {text:?}");
+        assert!(hit * 10 >= total * 3, "acceptance {hit}/{total} is implausibly low");
     }
 }
