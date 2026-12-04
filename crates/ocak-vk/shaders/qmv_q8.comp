@@ -63,8 +63,17 @@ layout(set = 0, binding = 1) readonly buffer XQ4 { uvec4 xq4[]; };
 layout(set = 0, binding = 2) readonly buffer XS { vec4 xsc[]; };
 layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
 layout(set = 0, binding = 4) readonly buffer T { uint tbl[]; };
+#ifdef ID
+// Routed experts: workgroup y = slot; the weights of expert ids[slot] inside a stacked tensor, one input row per slot
+// (xs != 0) or one shared input row, output row `slot`.
+layout(set = 0, binding = 5) readonly buffer Ids { uint ids[]; };
+#endif
 // q_off2: uvec2 offset of the quantized activations; s_off: vec4 offset of their scales.
+#ifdef ID
+layout(push_constant) uniform PC { uint w_off; uint q_off2; uint s_off; uint y_off; uint k; uint m; uint row_bytes; uint batch; uint slot; uint slice_bytes; uint xs; } pc;
+#else
 layout(push_constant) uniform PC { uint w_off; uint q_off2; uint s_off; uint y_off; uint k; uint m; uint row_bytes; uint batch; } pc;
+#endif
 
 #ifdef TBL_LO
 shared uint stab[TBL_HI - TBL_LO];
@@ -87,7 +96,14 @@ void main() {
     float acc[MAXB];
     for (uint t = 0u; t < MAXB; t++) acc[t] = 0.0;
     if (row < pc.m) {
+#ifdef ID
+        uint slot_i = gl_WorkGroupID.y;
+        uint rb = pc.w_off + ids[pc.slot + slot_i] * pc.slice_bytes + row * pc.row_bytes;
+        uint xt0 = pc.xs != 0u ? slot_i : 0u;
+#else
         uint rb = pc.w_off + row * pc.row_bytes;
+        uint xt0 = 0u;
+#endif
         uint kblocks = pc.k >> 5;
 #ifdef HAS_DQI32
         // Block-level decode: a lane handles one 32-weight block per step (one address / scale
@@ -98,7 +114,7 @@ void main() {
             dqi32(rb, blk, q, dm);
             for (uint t = 0u; t < MAXB; t++) {
                 if (t < pc.batch) {
-                    uint xb = t * kblocks + blk;
+                    uint xb = (t + xt0) * kblocks + blk;
                     uvec4 xa = xq4[pc.q_off2 / 2u + xb * 2u];
                     uvec4 xc = xq4[pc.q_off2 / 2u + xb * 2u + 1u];
                     int i0 = dotPacked4x8EXT(int(q[0]), int(xa.x)) + dotPacked4x8EXT(int(q[1]), int(xa.y))
@@ -123,7 +139,7 @@ void main() {
             uint sub = (k0 & 31u) >> 3;   // 8-value group within the 32-block
             for (uint t = 0u; t < MAXB; t++) {
                 if (t < pc.batch) {
-                    uint xb = t * kblocks + blk;
+                    uint xb = (t + xt0) * kblocks + blk;
                     uvec2 xw = xq2[pc.q_off2 + xb * 4u + sub];
                     int ia = dotPacked4x8EXT(int(q0), int(xw.x)) + dotPacked4x8EXT(int(q1), int(xw.y));
                     float dx = xsc[pc.s_off + xb].x;
@@ -143,6 +159,10 @@ void main() {
     for (uint t = 0u; t < MAXB; t++) {
         if (t >= pc.batch) break;
         float r = subgroupClusteredAdd(acc[t], 32u);
+#ifdef ID
+        if (tid == 0u && row < pc.m) y[pc.y_off + (gl_WorkGroupID.y + t) * pc.m + row] = r;
+#else
         if (tid == 0u && row < pc.m) y[pc.y_off + t * pc.m + row] = r;
+#endif
     }
 }

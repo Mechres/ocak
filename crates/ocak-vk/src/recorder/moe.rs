@@ -114,6 +114,43 @@ impl<'a> Recorder<'a> {
             x_stride,
         ];
         let gx = m.div_ceil(4);
+        // Integer-dot path (Q4_K / Q6_K): one shared activation row (gate/up) or one row per slot (down), quantized once.
+        let qi = match ty {
+            WType::Q4K => Some(0usize),
+            WType::Q6K => Some(1),
+            _ => None,
+        };
+        if let (Some(qi), true) = (qi, qmv_int8_enabled() && count <= 8 && k.is_multiple_of(256)) {
+            let per_slot = x_stride != 0;
+            let rows = if per_slot { count } else { 1 };
+            if let (true, Some(q_off)) = (off_u32(slice_bytes).is_multiple_of(4), self.quantize_q8(x, x_off, k, rows)) {
+                let n = rows as u64 * k as u64;
+                let pc = [
+                    0,
+                    off_u32(q_off / 8),
+                    off_u32((q_off + n) / 16),
+                    off_u32(y_off),
+                    k,
+                    m,
+                    ty.row_bytes(k),
+                    1,
+                    slot_base,
+                    off_u32(slice_bytes),
+                    per_slot as u32,
+                ];
+                let q8 = self.ctx.q8_scratch;
+                self.dispatch_raw(
+                    &self.ctx.pipelines.qmvqi[qi],
+                    &[w.buf, q8, q8, y.buf, self.ctx.iq_buf, ids.buf],
+                    bytemuck::cast_slice(&pc),
+                    gx,
+                    count,
+                    1,
+                );
+                self.q8_cache = Some((x.buf, x_off, k, rows, q_off));
+                return;
+            }
+        }
         // Hand-written id shaders exist for Q4_K and NVFP4, where they beat the generic kernel.
         let classic = matches!(ty, WType::NVFP4 | WType::Q4K);
         if !classic || qmvm_beats_qmv(ty) {
