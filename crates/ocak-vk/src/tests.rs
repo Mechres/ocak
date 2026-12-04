@@ -1698,8 +1698,26 @@ fn vk_qmv_id_matches_classic() {
             m as u32,
             slice as u64,
         );
+        let int8 = matches!(wt, WType::Q4K | WType::Q6K);
         for sl in 0..count {
             let e = ids[2 + sl] as u64;
+            if int8 {
+                // The integer-dot id kernel must equal the dense integer-dot matvec on the same slice and input row.
+                assert!(rec.qmv_int8_dispatch(
+                    wt,
+                    &bw,
+                    e * slice as u64,
+                    &bx,
+                    (sl * k) as u64,
+                    &by_b,
+                    (sl * m) as u64,
+                    k as u32,
+                    m as u32,
+                    1
+                ));
+                rec.barrier();
+                continue;
+            }
             rec.qmv_classic(
                 wt,
                 &bw,
@@ -1717,7 +1735,6 @@ fn vk_qmv_id_matches_classic() {
         let mut yb = vec![0f32; count * m];
         c.download(&by_a, 0, bytemuck::cast_slice_mut(&mut ya)).unwrap();
         c.download(&by_b, 0, bytemuck::cast_slice_mut(&mut yb)).unwrap();
-        // Q4_K / Q6_K take the integer-dot path (int8 activations): about 0.1% off the float reference.
         let (abs, rel) = if matches!(wt, WType::Q4K | WType::Q6K) {
             (1.0, 5e-3)
         } else {
