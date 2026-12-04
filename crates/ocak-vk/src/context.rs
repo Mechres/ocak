@@ -25,6 +25,11 @@ pub(crate) struct ExecState {
     pub(crate) up_fences: [vk::Fence; 2],
     pub(crate) up_pending: [bool; 2],
     pub(crate) up_next: usize,
+    /// `Recorder::split`: the second command buffer / fence a recording alternates with. While `split_pending` the
+    /// previously submitted part is still in flight on `alt_fence`.
+    pub(crate) alt_cmd: vk::CommandBuffer,
+    pub(crate) alt_fence: vk::Fence,
+    pub(crate) split_pending: bool,
 }
 
 unsafe impl Send for ExecState {}
@@ -386,6 +391,13 @@ impl VkContext {
                 None,
             )?;
             let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let alt_cmd = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            let alt_fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
             let up_cmd_vec = device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(cmd_pool)
@@ -492,6 +504,9 @@ impl VkContext {
                     up_fences,
                     up_pending: [false; 2],
                     up_next: 0,
+                    alt_cmd,
+                    alt_fence,
+                    split_pending: false,
                 }),
                 ts_period_ns,
             }))
@@ -575,6 +590,13 @@ impl VkContext {
 
     /// Wait for pipelined uploads still in flight (they use the staging buffer).
     pub(crate) fn drain_async(&self, exec: &mut ExecState) {
+        if exec.split_pending {
+            unsafe {
+                let _ = self.device.wait_for_fences(&[exec.alt_fence], true, u64::MAX);
+                let _ = self.device.reset_fences(&[exec.alt_fence]);
+            }
+            exec.split_pending = false;
+        }
         for i in 0..2 {
             if exec.up_pending[i] {
                 unsafe {
@@ -840,6 +862,7 @@ impl Drop for VkContext {
                 self.device.destroy_buffer(exec.staging_buf, None);
                 self.device.free_memory(exec.staging_mem, None);
                 self.device.destroy_fence(exec.fence, None);
+                self.device.destroy_fence(exec.alt_fence, None);
                 for f in exec.up_fences {
                     self.device.destroy_fence(f, None);
                 }

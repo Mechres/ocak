@@ -155,6 +155,45 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    /// Submits what has been recorded so far without waiting and keeps recording into a second command buffer, so the GPU
+    /// starts on the first part while the CPU records the rest. The new part begins with a full barrier on everything
+    /// submitted before. A no-op when profiling or without push descriptors (the descriptor pool is per command buffer).
+    pub fn split(&mut self) -> Result<(), VkError> {
+        if self.exec.qpool != vk::QueryPool::null() || self.ctx.push_desc.is_none() || self.exec.split_pending {
+            return Ok(());
+        }
+        unsafe {
+            let dev = &self.ctx.device;
+            dev.end_command_buffer(self.exec.cmd_buf)?;
+            dev.reset_fences(&[self.exec.fence])?;
+            let bufs = [self.exec.cmd_buf];
+            dev.queue_submit(self.ctx.queue, &[vk::SubmitInfo::default().command_buffers(&bufs)], self.exec.fence)?;
+            let exec = &mut *self.exec;
+            std::mem::swap(&mut exec.cmd_buf, &mut exec.alt_cmd);
+            std::mem::swap(&mut exec.fence, &mut exec.alt_fence);
+            exec.split_pending = true;
+            dev.reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())?;
+            dev.begin_command_buffer(
+                exec.cmd_buf,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            let bar = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+            dev.cmd_pipeline_barrier(
+                exec.cmd_buf,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &bar,
+                &[],
+                &[],
+            );
+        }
+        self.q8_cache = None;
+        Ok(())
+    }
+
     /// Small host -> device write recorded in this command buffer (vkCmdUpdateBuffer, 64 KB
     /// chunks) instead of a separate upload submit + fence wait. Offsets / sizes multiple of 4.
     pub fn update(&mut self, dst: &Buffer, dst_off: u64, data: &[u8]) {
@@ -199,7 +238,7 @@ impl<'a> Recorder<'a> {
     /// finish_and_wait plus device -> host reads recorded at the end of the same command buffer
     /// (one submit instead of one per `download`). Falls back to separate downloads when the
     /// reads do not fit the staging buffer.
-    pub fn finish_and_read(self, reads: &mut [(&Buffer, u64, &mut [u8])]) -> Result<(), VkError> {
+    pub fn finish_and_read(mut self, reads: &mut [(&Buffer, u64, &mut [u8])]) -> Result<(), VkError> {
         let total: u64 = reads.iter().map(|r| (r.2.len() as u64).next_multiple_of(16)).sum();
         let ctx = self.ctx;
         if total > self.exec.staging_cap {
@@ -256,14 +295,15 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
-    pub fn finish_and_wait(self) -> Result<(), VkError> {
+    pub fn finish_and_wait(mut self) -> Result<(), VkError> {
         self.end_submit()
     }
 
-    pub(crate) fn end_submit(&self) -> Result<(), VkError> {
+    pub(crate) fn end_submit(&mut self) -> Result<(), VkError> {
         unsafe {
             self.ctx.device.end_command_buffer(self.exec.cmd_buf)?;
             self.ctx.submit_wait(&self.exec)?;
+            self.ctx.drain_async(&mut self.exec);
             let n = self.exec.q_names.len();
             if n > 0 {
                 let mut ts = vec![0u64; 2 * n];

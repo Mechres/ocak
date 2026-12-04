@@ -145,3 +145,13 @@ state; `OCAK_QWEN4_LAYERS=N` stops both after N layers to compare hidden states.
   the verify tokens would remove only ~25% of the expert reads (consecutive tokens share ~25% of their experts), a global
   LRU or an LFU policy only ~1 point of miss rate, so those were not built; expert-cache capacity matters most (+800 MiB of
   budget: +6% plain decode, more for verify).
+
+## Submit overlap and the PLE gather
+
+Decode-sized steps put their per-token inputs (residual, PLE embeddings, RoPE triples) into the command buffer with
+`Recorder::update` and call `Recorder::split` after layer 10: the first part is submitted without waiting (a second command
+buffer and fence alternate; the new part starts with a full barrier) while the CPU records the remaining layers. Together:
++8% plain decode, same text. The remaining CPU-serial cost is the n-gram row gather (41 us to 5 ms per token): the 12.8 GB
+table does not fit the page cache next to the model on a 32 GB machine, so unseen n-grams are random disk reads. A row cache
+would not help (about 15% of rows repeat across generations), and the rows depend on the token that was just sampled, so the
+gather cannot start earlier.

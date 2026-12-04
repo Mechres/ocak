@@ -1512,16 +1512,22 @@ impl Qwen4VkExec {
         self.chunk_mrope = tokens.iter().enumerate().any(|(i, t)| t.rope != [(first + i as i64) as i32; 3]);
         let triples: Vec<i32> = tokens.iter().flat_map(|t| t.rope).collect();
         laps[0] = t_start.elapsed().as_secs_f64(); // CPU: PLE gather, embeddings
-        ctx.upload(&self.b.rope_pos, 0, bytemuck::cast_slice(&triples)).map_err(be)?;
-        ctx.upload(&self.b.pos3_all, (pos0 * 12) as u64, bytemuck::cast_slice(&triples))
-            .map_err(be)?;
-        ctx.upload(&self.b.res, 0, bytemuck::cast_slice(&res)).map_err(be)?;
+                                                   // Decode-sized chunks put their small inputs into the same command buffer; prefill chunks upload them first.
+        let small = bt <= 4;
+        let mut pe: Vec<f32> = Vec::new();
         if self.ple_layer.is_some() {
-            let mut pe = Vec::with_capacity(tokens.len() * ple_embs.first().and_then(|e| e.as_ref()).map_or(0, |e| e.len()));
             for e in &ple_embs {
                 pe.extend_from_slice(e.as_deref().unwrap_or(&[]));
             }
-            ctx.upload(&self.b.ple_e, 0, bytemuck::cast_slice(&pe)).map_err(be)?;
+        }
+        if !small {
+            ctx.upload(&self.b.rope_pos, 0, bytemuck::cast_slice(&triples)).map_err(be)?;
+            ctx.upload(&self.b.pos3_all, (pos0 * 12) as u64, bytemuck::cast_slice(&triples))
+                .map_err(be)?;
+            ctx.upload(&self.b.res, 0, bytemuck::cast_slice(&res)).map_err(be)?;
+            if self.ple_layer.is_some() {
+                ctx.upload(&self.b.ple_e, 0, bytemuck::cast_slice(&pe)).map_err(be)?;
+            }
         }
         let lim = std::env::var("OCAK_QWEN4_LAYERS")
             .ok()
@@ -1533,12 +1539,28 @@ impl Qwen4VkExec {
         let mut router = vec![0f32; tokens.len() * n_exp];
         laps[1] = t_start.elapsed().as_secs_f64(); // uploads done
         let mut rec = ctx.try_begin().map_err(be)?;
+        if small {
+            rec.update(&self.b.rope_pos, 0, bytemuck::cast_slice(&triples));
+            rec.update(&self.b.pos3_all, (pos0 * 12) as u64, bytemuck::cast_slice(&triples));
+            rec.update(&self.b.res, 0, bytemuck::cast_slice(&res));
+            if self.ple_layer.is_some() {
+                rec.update(&self.b.ple_e, 0, bytemuck::cast_slice(&pe));
+            }
+        }
+        let split_at = std::env::var("OCAK_QWEN4_SPLIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(10);
         // True while the previous layer's routed experts came from the CPU and still have to be folded in.
         let mut pending_cpu = false;
         let (nn, st) = (n as u32, streams as u32);
         let mut lin_idx = 0usize;
         for il in 0..n_layers {
             let l = &self.layers[il];
+            if small && il == split_at && split_at > 0 {
+                // The GPU starts on the first layers while the rest is still being recorded.
+                rec.split().map_err(be)?;
+            }
             if pending_cpu {
                 rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, bt * nn);
                 rec.barrier();
