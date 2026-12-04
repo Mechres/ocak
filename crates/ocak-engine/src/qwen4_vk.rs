@@ -229,6 +229,8 @@ pub struct Qwen4VkExec {
     ple_layer: Option<usize>,
     mtp: Option<GMtp>,
     ver: Option<Ver>,
+    /// Drafted tokens per verify the snapshots are sized for (set by `reserve_verify_state`).
+    ver_cap: usize,
     /// Tokens of the verify chunk being run (0 outside verify).
     vbt: usize,
     /// Verify outputs of the last verify: logits rows, argmax per row, and the 4-stream residual rows.
@@ -367,9 +369,9 @@ impl Qwen4VkExec {
         let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v << 20);
         // MTP head: a sibling `mtp-<model>.gguf` (or OCAK_MTP_FROM). Its experts take host-visible memory and its dense
         // weights, KV, expert cache and the verify snapshots VRAM, so both budgets shrink by that much.
-        // Opt-in (OCAK_QWEN4_MTP=1): a verify step costs 1.8-2.5x a decode step because every extra token needs its own
-        // routed experts, so the head only pays off for very predictable text (see docs/DESIGN-qwen4exp.md).
-        let mtp_file = if std::env::var_os("OCAK_DISABLE_MTP").is_some() || std::env::var_os("OCAK_QWEN4_MTP").is_none() {
+        // On by default with one draft per step (OCAK_QWEN4_MTP=0 turns it off): every extra verified token needs its own
+        // routed experts, so more drafts cost more than they win (see docs/DESIGN-qwen4exp.md).
+        let mtp_file = if std::env::var_os("OCAK_DISABLE_MTP").is_some() || std::env::var("OCAK_QWEN4_MTP").is_ok_and(|v| v == "0") {
             None
         } else {
             find_mtp_file(&g)
@@ -720,6 +722,7 @@ impl Qwen4VkExec {
             ple_layer,
             mtp: None,
             ver: None,
+            ver_cap: 3,
             vbt: 0,
             vout: (Vec::new(), Vec::new(), Vec::new()),
             want_h: false,
@@ -973,7 +976,7 @@ impl Qwen4VkExec {
 
     /// Runs a verify chunk (2..=4 tokens); false when verification is unavailable.
     fn verify(&mut self, tokens: &[u32], pos0: usize) -> Result<bool, EngineError> {
-        if !(2..=4).contains(&tokens.len()) || self.ensure_ver(3).is_err() {
+        if !(2..=self.ver_cap + 1).contains(&tokens.len()) || self.ensure_ver(self.ver_cap).is_err() {
             return Ok(false);
         }
         let inputs: Vec<Inp> = tokens
@@ -1892,6 +1895,12 @@ impl Executor for Qwen4VkExec {
         3
     }
 
+    fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        // Snapshots are allocated at the first verify, sized for the drafts the engine will use.
+        self.ver_cap = want_drafts.clamp(1, 3);
+        self.ver_cap
+    }
+
     fn mtp_hidden(&self) -> &[f32] {
         &self.h_last
     }
@@ -2163,7 +2172,6 @@ mod tests {
     #[ignore = "needs a Qwen4 GGUF and its MTP file"]
     fn mtp_draft_acceptance() {
         let Some(g) = model() else { return };
-        std::env::set_var("OCAK_QWEN4_MTP", "1");
         let mut ex = Qwen4VkExec::new(g, 2048).unwrap();
         assert!(ex.native_mtp(), "no MTP head attached");
         let prompt: Vec<u32> = vec![

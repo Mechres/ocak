@@ -3,13 +3,14 @@
 // Wide BF16 matvec (single token): one 256-thread workgroup per output row, 128-bit loads of the row and the
 // activation. For matrices with a long k and few rows (Qwen4 hyper-connection `down`, 260 x 8192), where the
 // 4-rows-per-workgroup kernels leave most of the GPU idle.
+// 1..4 tokens (`batch`): the row is read once and applied to every token; y[t * m + row].
 // Requires: 16-byte aligned w_off and row_bytes, x_off % 4 == 0, k % 2048 == 0.
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer W { uvec4 w[]; };
 layout(set = 0, binding = 1) readonly buffer X { vec4 x4[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
-layout(push_constant) uniform PC { uint w_off; uint x_off; uint y_off; uint k; uint m; uint row_bytes; } pc;
-shared float sm[8];
+layout(push_constant) uniform PC { uint w_off; uint x_off; uint y_off; uint k; uint m; uint row_bytes; uint batch; } pc;
+shared float sm[4][8];
 float bf(uint v, bool hi) { return uintBitsToFloat(hi ? (v & 0xffff0000u) : (v << 16)); }
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -17,20 +18,29 @@ void main() {
     uint base = (pc.w_off + row * pc.row_bytes) >> 4;
     uint xb = pc.x_off >> 2;
     uint nv = pc.k >> 3; // uvec4 (8 bf16) per row
-    float acc = 0.0;
+    uint kv4 = pc.k >> 2; // vec4 per token row
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
     for (uint i = tid; i < nv; i += 256u) {
         uvec4 wv = w[base + i];
-        vec4 xa = x4[xb + 2u * i];
-        vec4 xc = x4[xb + 2u * i + 1u];
-        acc += bf(wv.x, false) * xa.x + bf(wv.x, true) * xa.y + bf(wv.y, false) * xa.z + bf(wv.y, true) * xa.w
-             + bf(wv.z, false) * xc.x + bf(wv.z, true) * xc.y + bf(wv.w, false) * xc.z + bf(wv.w, true) * xc.w;
+        float w0 = bf(wv.x, false), w1 = bf(wv.x, true), w2 = bf(wv.y, false), w3 = bf(wv.y, true);
+        float w4 = bf(wv.z, false), w5 = bf(wv.z, true), w6 = bf(wv.w, false), w7 = bf(wv.w, true);
+        for (uint t = 0u; t < 4u; t++) {
+            if (t < pc.batch) {
+                vec4 xa = x4[xb + t * kv4 + 2u * i];
+                vec4 xc = x4[xb + t * kv4 + 2u * i + 1u];
+                acc[t] += w0 * xa.x + w1 * xa.y + w2 * xa.z + w3 * xa.w + w4 * xc.x + w5 * xc.y + w6 * xc.z + w7 * xc.w;
+            }
+        }
     }
-    float s32 = subgroupClusteredAdd(acc, 32u);
-    if ((tid & 31u) == 0u) sm[tid >> 5] = s32;
+    for (uint t = 0u; t < 4u; t++) {
+        if (t >= pc.batch) break;
+        float s32 = subgroupClusteredAdd(acc[t], 32u);
+        if ((tid & 31u) == 0u) sm[t][tid >> 5] = s32;
+    }
     barrier();
-    if (tid == 0u) {
-        float t = 0.0;
-        for (uint j = 0u; j < 8u; j++) t += sm[j];
-        y[pc.y_off + row] = t;
+    if (tid < pc.batch) {
+        float tot = 0.0;
+        for (uint j = 0u; j < 8u; j++) tot += sm[tid][j];
+        y[pc.y_off + tid * pc.m + row] = tot;
     }
 }

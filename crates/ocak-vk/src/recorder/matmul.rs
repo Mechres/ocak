@@ -8,7 +8,7 @@ impl<'a> Recorder<'a> {
         }
         // Wide BF16 matrices with few rows (Qwen4 hyper-connection `down`): one workgroup per row.
         if ty == WType::BF16 && k.is_multiple_of(2048) && w_off.is_multiple_of(16) && x_off.is_multiple_of(4) {
-            let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k)];
+            let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
             self.dispatch_raw(
                 &self.ctx.pipelines.qmv_bf16_wg,
                 &[w.buf, x.buf, y.buf],
@@ -322,6 +322,18 @@ impl<'a> Recorder<'a> {
         }
         let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), batch];
         let gx = m.div_ceil(4);
+        // Wide BF16 matrices (hyper-connection `down`): one workgroup per row, the row read once for up to 4 tokens.
+        if ty == WType::BF16 && batch <= 4 && k.is_multiple_of(2048) && w_off.is_multiple_of(16) && x_off.is_multiple_of(4) {
+            self.dispatch_raw(
+                &self.ctx.pipelines.qmv_bf16_wg,
+                &[w.buf, x.buf, y.buf],
+                bytemuck::cast_slice(&pc),
+                m,
+                1,
+                1,
+            );
+            return;
+        }
         if batch <= 8 && self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
             return;
         }

@@ -626,7 +626,7 @@ impl NativeEngine {
             let want = std::env::var("OCAK_MTP_DRAFTS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(2)
+                .unwrap_or(1)
                 .clamp(1, 3);
             verify_cap = exec.reserve_verify_state(want);
             if verify_cap == 0 {
@@ -1342,7 +1342,7 @@ impl NativeEngine {
             std::env::var("OCAK_MTP_DRAFTS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(2)
+                .unwrap_or(if self.native_mtp { 1 } else { 2 })
                 .clamp(1, 3)
                 .min(self.verify_cap.max(1))
         } else {

@@ -442,7 +442,7 @@ impl Pipelines {
             qmv_f32: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_f32.spv")), "qmv_f32", 3, 24)?,
             qmv_f16: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_f16.spv")), "qmv_f16", 3, 24)?,
             qmv_bf16: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_bf16.spv")), "qmv_bf16", 3, 24)?,
-            qmv_bf16_wg: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_bf16_wg.spv")), "qmv_bf16_wg", 3, 24)?,
+            qmv_bf16_wg: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_bf16_wg.spv")), "qmv_bf16_wg", 3, 28)?,
             qmv_q8_0: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_q8_0.spv")), "qmv_q8_0", 3, 24)?,
             qmv_q4_0: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_q4_0.spv")), "qmv_q4_0", 3, 24)?,
             qmv_q5_0: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_q5_0.spv")), "qmv_q5_0", 3, 24)?,

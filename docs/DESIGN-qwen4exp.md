@@ -135,8 +135,13 @@ state; `OCAK_QWEN4_LAYERS=N` stops both after N layers to compare hidden states.
   cache. `h` is the main model's residual before the head mixer. The draft is the argmax of the head's own logits; chained
   drafts reuse the previous block output. The engine side is the existing MTP loop (the executor provides
   `native_mtp/mtp_draft/mtp_warm`). Acceptance is high (82% on prose in `mtp_draft_acceptance`, 96-98% on counting).
-- **Why it is off by default.** The model is bound by routed-expert reads: a verify step of 2 tokens costs about 1.8x a
-  decode step (28-30 ms vs 16.4 ms) and 3 tokens about 2.5x, because each extra token brings its own 8 experts (and cache
-  misses) while the dense part is shared. Break-even needs about 95% acceptance with one draft. Measured (tok/s, greedy):
-  counting 64 -> 71, story 58.5 -> 50, repeated list 59 -> 62. Higher expert-cache hit rates or a cheaper expert kernel would
-  move the break-even; until then prompt-lookup (free when nothing repeats) is the better default.
+- **Cost model and result.** The model is bound by routed-expert reads: every extra verified token brings its own 8
+  experts and, with only ~40-55 cached experts per layer, more cache misses (a 2-token verify spends ~9 ms in
+  `moe_cache_fill` against ~2 ms for a plain step). A 2-token verify costs about 1.5-1.7x a decode step, a 3-token one about
+  2.5x, so one draft per step is the default (`OCAK_MTP_DRAFTS`). What made one draft pay: the wide BF16 matvec for the
+  hyper-connection `down` for 2-4 tokens (`qmv_bf16_wg` with `batch`, 3.4 ms -> ~1 ms per verify) and integer-dot expert
+  matvecs. Measured greedy / sampled (tok/s, mean of five chat prompts): 56.2 -> 60.1 / 57.6 -> 60.3, counting 66 -> 90,
+  repeated list 60 -> 74, worst prose about -3%. Offline simulation of the routing traces: unique-expert grouping across
+  the verify tokens would remove only ~25% of the expert reads (consecutive tokens share ~25% of their experts), a global
+  LRU or an LFU policy only ~1 point of miss rate, so those were not built; expert-cache capacity matters most (+800 MiB of
+  budget: +6% plain decode, more for verify).
