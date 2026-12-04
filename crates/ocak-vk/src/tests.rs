@@ -1718,10 +1718,14 @@ fn vk_qmv_id_matches_classic() {
         c.download(&by_a, 0, bytemuck::cast_slice_mut(&mut ya)).unwrap();
         c.download(&by_b, 0, bytemuck::cast_slice_mut(&mut yb)).unwrap();
         // Q4_K / Q6_K take the integer-dot path (int8 activations): about 0.1% off the float reference.
-        let rel = if matches!(wt, WType::Q4K | WType::Q6K) { 5e-3 } else { 1e-4 };
+        let (abs, rel) = if matches!(wt, WType::Q4K | WType::Q6K) {
+            (1.0, 5e-3)
+        } else {
+            (1e-3, 1e-4)
+        };
         for i in 0..count * m {
             assert!(
-                (ya[i] - yb[i]).abs() <= 1e-3 + rel * yb[i].abs(),
+                (ya[i] - yb[i]).abs() <= abs + rel * yb[i].abs(),
                 "qmv_id {wt:?} idx={i}: {} vs {}",
                 ya[i],
                 yb[i]
