@@ -20,7 +20,7 @@ prefill by up to ~10-15% compared with an idle GPU; treat differences under ~5% 
 | LFM3-1.7B-AD Q6_K | `lfm3` | 1.48 GiB | 3785 | 181 | |
 | MiniCPM5-2B Q4_K_M | `llama` | 1.45 GiB | 2780 | 160 | |
 | LFM2.5-2.6B Q4_K_M | `lfm2` | 1.56 GiB | 2615 | 163 | |
-| Qwen3.5-4B Q4_K_M | `qwen35` | 2.55 GiB | 1880 | 100 | |
+| Qwen3.5-4B Q4_K_M | `qwen35` | 2.55 GiB | 2030 | 125 | 30% |
 | Qwopus3.5-9B Q4_K_M | `qwen35` | 5.24 GiB | 1033 | 60 | |
 | Ornith-1.5-9B Q4_K_M | `qwen35` | 5.38 GiB | 1001 | 113 | 98% |
 | Ternary-Bonsai-2.5-27B PTQ1_0 | `qwen35` | 5.80 GiB | 342 | 34 | 100% |
@@ -30,6 +30,8 @@ prefill by up to ~10-15% compared with an idle GPU; treat differences under ~5% 
 | Xing4.0-29B-A4B IQ3_XXS | `xing4_0` (MoE) | 10.79 GiB | 985 | 42 | |
 | Xing4.0-29B-A4B IQ3_M | `xing4_0` (MoE) | 12.92 GiB | 905 | 36 | |
 | Inkling-2-Mini Q4_K_XL | `inkling2_loop` (MoE) | 16.42 GiB | 594 | 26 | |
+| Qwen3-30B-A3B Q4_K_M | `qwen3moe` (MoE) | 17.28 GiB | 416 | 75 | |
+| Qwen4-35B-A3B Q4_K_M | `qwen4exp` (MoE) | 33.53 GiB | 456 | 64 | 100% |
 
 Qwen3-ASR-1.7B transcribes a short clip in about 1.5 s end to end.
 

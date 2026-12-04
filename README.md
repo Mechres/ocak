@@ -7,17 +7,17 @@ CPU fallback. It serves OpenAI- and Anthropic-compatible APIs, so tools like the
 Open WebUI or Claude Code can use local models directly.
 
 It is developed on, and tuned for, a consumer AMD desktop (Ryzen 5 5600, Radeon RX 6700 XT
-12 GB, Mesa RADV), and runs models from 1.7B to 29B parameters, including Mixture-of-Experts
+12 GB, Mesa RADV), and runs models from 1.7B to 35B parameters, including Mixture-of-Experts
 models larger than the card's VRAM.
 
 ## Highlights
 
-- **Own GPU kernels.** ~80 GLSL compute shaders (int8 dot-product matmuls, flash attention,
+- **Own GPU kernels.** 100+ GLSL compute shaders (int8 dot-product matmuls, flash attention,
   split-K decode attention, fused norms, MoE dispatch) driven through raw Vulkan (`ash`). One
   GPU submit per generated token.
 - **Wide model support.** Llama / Qwen2, Liquid LFM2 / LFM3, Qwen3.5 / Qwen3.8 hybrids (Gated
-  DeltaNet + attention), Xing4.0 29B MoE (MLA), Inkling-2-Mini 26B looped MoE, Qwen3-ASR speech
-  recognition. 21 weight formats, from `F32` down to 1.58-bit `PTQ1_0`.
+  DeltaNet + attention), Xing4.0 29B MoE (MLA), Inkling-2-Mini 26B looped MoE, Qwen4-35B-A3B MoE
+  (hyper-connections, image input), Qwen3-ASR speech recognition. 23 weight formats on the GPU, from `F32` down to 1.58-bit `PTQ1_0`.
 - **Speculative decoding.** Native NextN MTP draft heads, verified to be lossless (greedy output
   is identical with MTP on and off).
 - **Long contexts on a 12 GB card.** Paged 8-bit KV cache, radix-tree prefix reuse, optional KV
@@ -36,7 +36,7 @@ models larger than the card's VRAM.
 | :--- | :--- | :--- |
 | `gemma4` | Gemma 4 E2B, E4B, 12B, 26B-A4B (MoE), 31B | local/global layers with 256/512-wide heads, shared KV layers, per-layer embeddings, logit soft-cap; text only; Vulkan, HIP and CPU |
 | `gemma3` | Gemma 3 1B / 4B / 27B (12B untested) | sliding-window + global layers, GeGLU, post-norms; text only |
-| `qwen4exp` | Qwen4-35B-A3B (256 experts, 8 + 1 shared) | gated DeltaNet + gated attention, 4-stream hyper-connections, n-gram PLE embeddings; Vulkan (about 65 tok/s decode, up to 90 on predictable text (VRAM expert caches, GPU PLE, MTP speculative decoding) and 300 tok/s prefill on a 12 GB card, experts split between VRAM and host memory, prefix reuse between chat turns) and a CPU reference executor; sparse-attention indexer (exact for any context), `reasoning_effort` levels, image input (put the model's `mmproj-*.gguf` next to it), prefix reuse; no MTP yet |
+| `qwen4exp` | Qwen4-35B-A3B (256 experts, 8 + 1 shared) | gated DeltaNet + gated attention, 4-stream hyper-connections, n-gram PLE embeddings; Vulkan (about 64 tok/s decode, up to 90 on predictable text (VRAM expert caches, GPU PLE, MTP speculative decoding) and about 450 tok/s prefill on a 12 GB card, experts split between VRAM and host memory, prefix reuse between chat turns) and a CPU reference executor; sparse-attention indexer (exact for any context), `reasoning_effort` levels, image input (put the model's `mmproj-*.gguf` next to it), prefix reuse, native MTP head (`mtp-*.gguf` next to the model, on by default) |
 | `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan and CPU |
 | `phi3` | Phi-3 / Phi-3.5 mini | fused QKV and gate/up, LongRoPE |
 | `olmo2` | OLMo 2 0425 1B (and larger) | no pre-norms, whole-vector QK-norm; Vulkan and CPU |
@@ -60,7 +60,7 @@ after the 512-token prompt; full tables, HIP numbers and method in
 | :--- | ---: | ---: | ---: |
 | LFM3-1.7B Q6_K | 1.5 GB | 3785 | 181 |
 | MiniCPM5-2B Q4_K_M | 1.5 GB | 2780 | 160 |
-| Qwen3.5-4B Q4_K_M | 2.6 GB | 1880 | 100 |
+| Qwen3.5-4B Q4_K_M | 2.6 GB | 2030 | 125 |
 | Ornith-1.5-9B Q4_K_M (with MTP) | 5.4 GB | 1001 | 113 |
 | Qwen3.8-27B UD-IQ2_S | 7.8 GB | 306 | 36 |
 | Xing4.0-29B-A4B IQ3_XXS (MoE) | 10.8 GB | 985 | 42 |
