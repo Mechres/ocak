@@ -352,7 +352,7 @@ impl NativeEngine {
         let kv_q8 = q8_kv || hip_q8;
         let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
         // Sliding-window layers keep a small ring per sequence instead of a page per logical page.
-        let swa_plan = if matches!(opts.backend, BackendKind::Vulkan) && generic && !kv_gtt {
+        let swa_plan = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) && generic && !kv_gtt {
             crate::swa_pool::SwaPlan::for_model(&cfg, max_ctx)
         } else {
             None
@@ -503,7 +503,7 @@ impl NativeEngine {
                 #[cfg(not(feature = "vulkan"))]
                 BackendKind::Vulkan => return Err(EngineError::Backend("vulkan feature disabled".into())),
                 #[cfg(feature = "hip")]
-                BackendKind::Hip => Box::new(HipExec::new(Arc::clone(&g), cfg.clone(), n_pages, hip_q8)?),
+                BackendKind::Hip => Box::new(HipExec::new(Arc::clone(&g), cfg.clone(), n_pages, hip_q8, swa_plan.clone())?),
                 #[cfg(not(feature = "hip"))]
                 BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
                 BackendKind::CpuAvx2 => Box::new(CpuExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),

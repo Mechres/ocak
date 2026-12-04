@@ -81,6 +81,15 @@ enum HipMixer {
     },
 }
 
+/// Executor state of the SWA ring pool: the plan, the lease single-sequence forwards use, and the SWA page
+/// table (same layout as `pt_buf`, so a slot's table offset is the same in both).
+struct HipSwa {
+    plan: crate::swa_pool::SwaPlan,
+    lease: usize,
+    pt: HipBuffer,
+    last: Vec<u32>,
+}
+
 struct HipLayer {
     attn_norm: HipBuffer,
     ffn_norm: HipBuffer,
@@ -139,6 +148,8 @@ pub struct HipExec {
     /// Opt-in packed Q8 KV cache for the main model (MTP keeps its own FP16 KV).
     q8_kv: bool,
     pt_buf: HipBuffer,
+    /// SWA ring pool (sliding-window layers use `swa.pt` instead of `pt_buf`).
+    swa: Option<HipSwa>,
     /// Tokens per prefill chunk (see `PREFILL_BATCH_SMALL_MODEL`).
     prefill_batch: usize,
     pt_last: Vec<u32>,
@@ -408,7 +419,13 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
 
 impl HipExec {
     /// `q8_kv` selects the packed Q8 KV layout shared with `ocak-vk`; `false` keeps packed FP16.
-    pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize, q8_kv: bool) -> Result<Self, EngineError> {
+    pub fn new(
+        g: Arc<GgufFile>,
+        cfg: ModelConfig,
+        n_pages: usize,
+        q8_kv: bool,
+        swa_plan: Option<crate::swa_pool::SwaPlan>,
+    ) -> Result<Self, EngineError> {
         if cfg.moe.is_some() {
             return Err(EngineError::Unsupported("routed experts on HIP".into()));
         }
@@ -742,13 +759,17 @@ impl HipExec {
         // Per-layer regions: Q8 row = 9 words per 32 KV values (8 int8 words + 1 f32 scale), K and V planes.
         let mut kv_layer_off = Vec::with_capacity(cfg.n_kv_layers + 1);
         let mut kv_total = 0usize;
-        for (nkv, hd) in cfg.kv_layer_dims() {
+        for (li, (nkv, hd)) in cfg.kv_layer_dims().into_iter().enumerate() {
             kv_layer_off.push(kv_total);
             let dim = nkv * hd;
+            let pages = match &swa_plan {
+                Some(p) if p.layer_swa.get(li).copied().unwrap_or(false) => p.pool_pages(),
+                _ => n_pages,
+            };
             kv_total += if q8_kv {
-                n_pages * 2 * 16 * dim.div_ceil(32) * 9 * 4
+                pages * 2 * 16 * dim.div_ceil(32) * 9 * 4
             } else {
-                n_pages * 2 * 16 * dim * 2
+                pages * 2 * 16 * dim * 2
             };
         }
         let kv = ctx
@@ -858,6 +879,17 @@ impl HipExec {
             kv_layer_off,
             q8_kv,
             pt_buf,
+            swa: match swa_plan {
+                Some(plan) => Some(HipSwa {
+                    plan,
+                    lease: 0,
+                    pt: ctx
+                        .alloc_buffer((n_pages * 8).max(16) * 4)
+                        .map_err(|e| EngineError::Backend(e.to_string()))?,
+                    last: Vec::new(),
+                }),
+                None => None,
+            },
             pt_last: Vec::new(),
             // Slots sharing a prefix repeat its pages, so packed tables can exceed n_pages.
             max_pages: n_pages * 8,
@@ -940,9 +972,38 @@ impl HipExec {
         unsafe { self.step_meta.upload_pinned_async(0, &self.meta_pinned, 12, &self.stream) }
     }
 
+    /// The page table for a layer with sliding window `window` (0 = global attention).
+    fn pt_for(&self, window: u32) -> &HipBuffer {
+        match &self.swa {
+            Some(s) if window > 0 => &s.pt,
+            _ => &self.pt_buf,
+        }
+    }
+
+    /// Uploads the SWA page table unless `swa.pt` already holds exactly these entries.
+    fn upload_swa_pt(&mut self, want: &[u32]) -> Result<(), EngineError> {
+        let Some(swa) = &mut self.swa else { return Ok(()) };
+        if swa.last.len() >= want.len() && swa.last[..want.len()] == *want {
+            return Ok(());
+        }
+        swa.pt
+            .upload(bytemuck::cast_slice(want))
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        if swa.last.len() < want.len() {
+            swa.last.resize(want.len(), 0);
+        }
+        swa.last[..want.len()].copy_from_slice(want);
+        Ok(())
+    }
+
     fn sync_page_table(&mut self, page_table: &[u32]) -> Result<(), EngineError> {
         if page_table.len() > self.max_pages {
             return Err(EngineError::KvExhausted);
+        }
+        if let Some(swa) = &self.swa {
+            let mut want = Vec::new();
+            swa.plan.fill_table(swa.lease, page_table.len(), &mut want);
+            self.upload_swa_pt(&want)?;
         }
         if self.pt_last.as_slice() != page_table {
             self.pt_buf
@@ -1135,7 +1196,7 @@ impl HipExec {
                             &self.rope_factors,
                             &self.kv,
                             kv_off,
-                            &self.pt_buf,
+                            self.pt_for(*sliding_window),
                             &self.step_meta,
                             nh,
                             *n_head_kv,
@@ -1154,7 +1215,7 @@ impl HipExec {
                             &self.v,
                             &self.kv,
                             kv_off,
-                            &self.pt_buf,
+                            self.pt_for(*sliding_window),
                             &self.step_meta,
                             nh,
                             *n_head_kv,
@@ -1172,7 +1233,7 @@ impl HipExec {
                             &self.q,
                             &self.kv,
                             kv_off,
-                            &self.pt_buf,
+                            self.pt_for(*sliding_window),
                             &self.step_meta,
                             &self.attn_part_out,
                             &self.attn_part_ml,
@@ -1197,7 +1258,7 @@ impl HipExec {
                             &self.q,
                             &self.kv,
                             kv_off,
-                            &self.pt_buf,
+                            self.pt_for(*sliding_window),
                             &self.step_meta,
                             &self.attn_part_out,
                             &self.attn_part_ml,
@@ -1226,7 +1287,7 @@ impl HipExec {
                             &self.q,
                             &self.kv,
                             kv_off,
-                            &self.pt_buf,
+                            self.pt_for(*sliding_window),
                             &self.step_meta,
                             &self.attn_part_out,
                             &self.attn_part_ml,
@@ -1664,7 +1725,7 @@ impl HipExec {
                             &self.v,
                             &self.kv,
                             kv_off,
-                            &self.pt_buf,
+                            self.pt_for(*sliding_window),
                             pos0 as u32,
                             meta,
                             kv_dim,
@@ -1685,7 +1746,7 @@ impl HipExec {
                                 &q_t,
                                 &self.kv,
                                 kv_off,
-                                &self.pt_buf,
+                                self.pt_for(*sliding_window),
                                 p_arg,
                                 meta,
                                 &self.attn_part_out,
@@ -1705,7 +1766,7 @@ impl HipExec {
                             &self.q,
                             &self.kv,
                             kv_off,
-                            &self.pt_buf,
+                            self.pt_for(*sliding_window),
                             &self.attn,
                             nh,
                             *n_head_kv,
@@ -2018,6 +2079,16 @@ impl HipExec {
 }
 
 impl Executor for HipExec {
+    fn swa_plan(&self) -> Option<&crate::swa_pool::SwaPlan> {
+        self.swa.as_ref().map(|s| &s.plan)
+    }
+
+    fn set_swa_lease(&mut self, lease: usize) {
+        if let Some(s) = &mut self.swa {
+            s.lease = lease;
+        }
+    }
+
     fn name(&self) -> String {
         format!("HIP ({}, {})", self.ctx.info.name, self.ctx.info.gfx_arch)
     }
@@ -2858,6 +2929,13 @@ impl Executor for HipExec {
         }
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         self.pt_buf.upload_at(0, bytemuck::cast_slice(&pt_packed)).map_err(map_e)?;
+        if let Some(swa) = &self.swa {
+            let mut want = Vec::with_capacity(pt_packed.len());
+            for s in slots {
+                want.extend((0..s.page_table.len()).map(|p| swa.plan.page(s.swa_lease, p)));
+            }
+            self.upload_swa_pt(&want)?;
+        }
         self.slot_meta.upload_at(0, bytemuck::cast_slice(&slot_meta_host)).map_err(map_e)?;
         let deltas: Vec<i32> = slots.iter().map(|s| s.rope_delta as i32).collect();
         self.slot_delta.upload_at(0, bytemuck::cast_slice(&deltas)).map_err(map_e)?;
@@ -3126,7 +3204,7 @@ impl Executor for HipExec {
                         &self.v,
                         &self.kv,
                         kv_off,
-                        &self.pt_buf,
+                        self.pt_for(*sliding_window),
                         &self.slot_meta,
                         *n_head_kv * hd,
                         b,
@@ -3139,7 +3217,7 @@ impl Executor for HipExec {
                         &self.q,
                         &self.kv,
                         kv_off,
-                        &self.pt_buf,
+                        self.pt_for(*sliding_window),
                         &self.slot_meta,
                         &self.attn,
                         nh,
@@ -3279,7 +3357,7 @@ mod tests {
         };
         let g = Arc::new(GgufFile::open(&model_path).unwrap());
         let cfg = ModelConfig::from_gguf(&g).unwrap();
-        let mut exec = match HipExec::new(Arc::clone(&g), cfg.clone(), 16, false) {
+        let mut exec = match HipExec::new(Arc::clone(&g), cfg.clone(), 16, false, None) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("skipping hip_decode_matches_verify_bitwise: {e}");
