@@ -12,6 +12,7 @@ pub mod inkling_exec;
 #[cfg(feature = "hip")]
 pub mod inkling_hip;
 pub mod mtp;
+pub mod qwen4_exec;
 pub mod sampler;
 pub mod stop;
 pub mod swa_pool;

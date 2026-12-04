@@ -291,6 +291,11 @@ impl NativeEngine {
             eprintln!("ocak: {} runs on Vulkan (no HIP path yet)", cfg.arch);
             opts.backend = BackendKind::Vulkan;
         }
+        if cfg.arch == "qwen4exp" && opts.backend != BackendKind::CpuAvx2 {
+            // Only the CPU reference executor exists for Qwen4 so far.
+            eprintln!("ocak: qwen4exp runs on the CPU (reference executor; GPU executors are not implemented yet)");
+            opts.backend = BackendKind::CpuAvx2;
+        }
         if opts.backend == BackendKind::Hip {
             // Routed experts are implemented in the Vulkan and CPU executors only, and the HIP executor keeps every
             // weight in VRAM (the Vulkan one spills the rest to host memory).
@@ -341,7 +346,7 @@ impl NativeEngine {
         let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, vram_total_free());
         let weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
         // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
-        let generic = cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop";
+        let generic = cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop" && cfg.arch != "qwen4exp";
         let q8_kv = matches!(opts.backend, BackendKind::Vulkan) && generic;
         let hip_q8 = matches!(opts.backend, BackendKind::Hip)
             && generic
@@ -372,6 +377,9 @@ impl NativeEngine {
                 host_budget = true;
                 PAGE_TOKENS as u64 * x.n_layer as u64 * hd as u64 * 4
             }
+        } else if cfg.arch == "qwen4exp" {
+            // The CPU executor keeps its own contiguous KV; the pager pages are bookkeeping only.
+            0
         } else if cfg.arch == "inkling2_loop" {
             let (growth, swa) = inkling_kv_plan(&g, max_ctx);
             budget_offset = swa;
@@ -466,7 +474,9 @@ impl NativeEngine {
         };
         let kv_bytes = n_pages as u64 * page_bytes;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
-        let mut exec: Box<dyn Executor> = if cfg.arch == "xing4_0" {
+        let mut exec: Box<dyn Executor> = if cfg.arch == "qwen4exp" {
+            Box::new(crate::qwen4_exec::Qwen4Exec::new(Arc::clone(&g), max_ctx)?)
+        } else if cfg.arch == "xing4_0" {
             match opts.backend {
                 #[cfg(feature = "hip")]
                 BackendKind::Hip => Box::new(crate::xing_hip::XingHipExec::new(Arc::clone(&g), max_ctx, n_cpu_moe)?),

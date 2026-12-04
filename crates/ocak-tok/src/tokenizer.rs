@@ -241,7 +241,7 @@ impl Tokenizer {
             || pre.contains("minicpm")
             || pre.contains("inkling")
             || pre.contains("lfm");
-        let marks_are_letters = pre == "qwen35";
+        let marks_are_letters = pre == "qwen35" || pre == "qwen4";
         let chat_template = g.get_str("tokenizer.chat_template").map(|s| s.to_string());
 
         Ok(Self {

@@ -208,6 +208,7 @@ pub fn is_native_arch(arch: &str) -> bool {
             | "lfm2"
             | "lfm3"
             | "qwen35"
+            | "qwen4exp"
             | "xing4_0"
             | "inkling2_loop"
     )
@@ -262,7 +263,7 @@ impl ModelConfig {
             .to_string();
         if !is_native_arch(&arch) {
             return Err(EngineError::Unsupported(format!(
-                "architecture '{arch}' (native engine supports llama, phi3, olmo2, gemma2, qwen2, qwen3, qwen3moe, gemma3, gemma4, qwen3vl, lfm2, lfm3, qwen35, xing4_0, inkling2_loop)"
+                "architecture '{arch}' (native engine supports llama, phi3, olmo2, gemma2, qwen2, qwen3, qwen3moe, gemma3, gemma4, qwen3vl, lfm2, lfm3, qwen35, qwen4exp, xing4_0, inkling2_loop)"
             )));
         }
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
@@ -336,7 +337,7 @@ impl ModelConfig {
                     n_kv_layers += 1;
                 }
             }
-        } else if arch == "qwen35" {
+        } else if arch == "qwen35" || arch == "qwen4exp" {
             let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
             let k_conv = g.arch_u64("ssm.conv_kernel").unwrap_or(4) as usize;
             let state_dim = g.arch_u64("ssm.state_size").unwrap_or(128) as usize;
@@ -492,7 +493,10 @@ impl ModelConfig {
             n_kv_layers = n_layer;
         }
 
-        let output_norm_name = if g.tensor("output_norm.weight").is_some() {
+        let output_norm_name = if arch == "qwen4exp" {
+            // No output norm: the final hyper-connection mixer (`output_hc_*`) takes its place.
+            String::new()
+        } else if g.tensor("output_norm.weight").is_some() {
             "output_norm.weight".to_string()
         } else if g.tensor("token_embd_norm.weight").is_some() {
             "token_embd_norm.weight".to_string()
@@ -507,7 +511,7 @@ impl ModelConfig {
             "ffn_norm.weight".to_string()
         };
 
-        let moe = if arch == "qwen3moe" || (arch == "gemma4" && g.arch_u64("expert_count").unwrap_or(0) > 0) {
+        let moe = if arch == "qwen3moe" || arch == "qwen4exp" || (arch == "gemma4" && g.arch_u64("expert_count").unwrap_or(0) > 0) {
             let n_expert = req("expert_count")? as usize;
             let n_used = req("expert_used_count")? as usize;
             let n_ff_exp = g

@@ -1,0 +1,977 @@
+//! CPU reference executor for `qwen4exp` (Qwen4-35B-A3B): a direct transcription of llama.cpp's
+//! `qwen4exp` graph, written for correctness rather than speed.
+//!
+//! Per layer: hyper-connection mix (4 residual streams) -> token mixer (gated DeltaNet on 3 of 4
+//! layers, gated full attention on the 4th) -> hyper-connection combine -> hyper-connection mix ->
+//! MoE (256 experts, 8 routed + 1 shared) -> combine. One n-gram "PLE" module (hashed 160M-row
+//! embedding table + dilated depthwise conv) runs before the layer listed in `ple.layers`.
+//!
+//! Attention is dense. The reference attends to the top `indexer.top_k` (2048) tokens chosen by a
+//! pooled-key indexer; that only differs from dense attention beyond 2048 tokens of context, where
+//! this executor logs a warning and stays dense.
+use crate::exec::{EngineError, Executor, Out};
+use ocak_cpu::{gemv, ops};
+use ocak_gguf::quant::dequantize_row;
+use ocak_gguf::{GgufFile, TensorInfo};
+use rayon::prelude::*;
+use std::sync::Arc;
+
+/// Serial matvec (one thread): used inside already-parallel sections (per expert, per head).
+fn gemv_serial(ty: ocak_gguf::quant::GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize) {
+    let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
+    for (r, yv) in y[..m].iter_mut().enumerate() {
+        *yv = gemv::row_dot(ty, &w[r * rb..(r + 1) * rb], &x[..k]);
+    }
+}
+
+fn unsupported(msg: impl Into<String>) -> EngineError {
+    EngineError::Unsupported(msg.into())
+}
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// A weight matrix (or a stack of them, for experts) living in the mmapped GGUF.
+struct Mat {
+    info: TensorInfo,
+}
+
+impl Mat {
+    fn k(&self) -> usize {
+        self.info.ne[0] as usize
+    }
+    fn rows(&self) -> usize {
+        self.info.ne[1] as usize
+    }
+}
+
+struct Hc {
+    norm: Vec<f32>,
+    down_inject: Option<Mat>,
+    down: Option<Mat>,
+    up: Mat,
+}
+
+struct Ple {
+    key: Mat,
+    value: Mat,
+    norm_key: Vec<f32>,
+    norm_query: Vec<f32>,
+    norm_conv: Vec<f32>,
+    /// `[channel][kernel]`.
+    conv: Vec<f32>,
+}
+
+enum Mixer {
+    Linear {
+        qkvz: Mat,
+        conv1d: Vec<f32>,
+        dt_bias: Vec<f32>,
+        a: Vec<f32>,
+        beta_alpha: Mat,
+        norm: Vec<f32>,
+        out: Mat,
+    },
+    Full {
+        q: Mat,
+        k: Mat,
+        v: Mat,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+        o: Mat,
+    },
+}
+
+struct Ffn {
+    router: Mat,
+    gate_exps: Mat,
+    up_exps: Mat,
+    down_exps: Mat,
+    gate_sh: Mat,
+    up_sh: Mat,
+    down_sh: Mat,
+    gate_sh_inp: Vec<f32>,
+}
+
+struct Layer {
+    hc_attn: Hc,
+    hc_ffn: Hc,
+    mixer: Mixer,
+    ffn: Ffn,
+    ple: Option<Ple>,
+}
+
+struct PleHash {
+    ngram: usize,
+    per_gram: usize,
+    conv_kernel: usize,
+    eos: u32,
+    multipliers: Vec<u64>,
+    offsets: Vec<u64>,
+    vocab: Vec<u64>,
+}
+
+#[derive(Default)]
+struct State {
+    conv: Vec<Vec<f32>>,
+    ssm: Vec<Vec<f32>>,
+    kv_k: Vec<Vec<f32>>,
+    kv_v: Vec<Vec<f32>>,
+    toks: Vec<u32>,
+    /// Last `(conv_kernel - 1) * ngram` normalized PLE vectors, oldest first.
+    ple_hist: std::collections::VecDeque<Vec<f32>>,
+}
+
+pub struct Qwen4Exec {
+    prof: [f64; 6],
+    g: Arc<GgufFile>,
+    layers: Vec<Layer>,
+    tok_embd: Mat,
+    output: Mat,
+    ple_table: Option<Mat>,
+    ple_hash: Option<PleHash>,
+    head: Hc,
+    st: State,
+    logits: Vec<f32>,
+    hidden: Vec<f32>,
+    n_embd: usize,
+    hc: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    n_rot: usize,
+    rope_base: f32,
+    eps: f32,
+    // linear attention
+    ssm_k_heads: usize,
+    ssm_v_heads: usize,
+    ssm_dim: usize,
+    ssm_conv: usize,
+    // moe
+    n_expert: usize,
+    n_used: usize,
+    n_ff_sh: usize,
+    max_ctx: usize,
+    warned_dense: bool,
+}
+
+impl Qwen4Exec {
+    pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
+        let req = |s: &str| g.arch_u64(s).ok_or_else(|| unsupported(format!("qwen4exp: missing {s}")));
+        let n_layer = req("block_count")? as usize;
+        let n_embd = req("embedding_length")? as usize;
+        let hc = req("hyper_connection.count")? as usize;
+        let hc_rank = req("hyper_connection.low_rank")? as usize;
+        let n_head = req("attention.head_count")? as usize;
+        let n_head_kv = req("attention.head_count_kv")? as usize;
+        let head_dim = req("attention.key_length")? as usize;
+        let n_rot = req("rope.dimension_count")? as usize;
+        let ssm_dim = req("ssm.state_size")? as usize;
+        let ssm_k_heads = req("ssm.group_count")? as usize;
+        let ssm_v_heads = req("ssm.time_step_rank")? as usize;
+        let ssm_conv = req("ssm.conv_kernel")? as usize;
+        let n_expert = req("expert_count")? as usize;
+        let n_used = req("expert_used_count")? as usize;
+        let n_ff_sh = req("expert_shared_feed_forward_length")? as usize;
+        let eps = g.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32;
+        let rope_base = g.arch_f64("rope.freq_base").unwrap_or(1e7) as f32;
+        let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
+        // Linear attention everywhere except every `full_attention_interval`-th layer (matches the
+        // `attention.recurrent_layers` array the converter writes).
+        let is_recr = |i: usize| !(i + 1).is_multiple_of(interval);
+
+        let mat = |name: &str| -> Result<Mat, EngineError> {
+            let info = g
+                .tensor(name)
+                .ok_or_else(|| unsupported(format!("qwen4exp: missing tensor {name}")))?
+                .clone();
+            if !gemv::supported(info.ty) {
+                return Err(unsupported(format!("qwen4exp: tensor {name} has type {}", info.ty.name())));
+            }
+            Ok(Mat { info })
+        };
+        let vecf = |name: &str| -> Result<Vec<f32>, EngineError> {
+            let t = g
+                .tensor(name)
+                .ok_or_else(|| unsupported(format!("qwen4exp: missing tensor {name}")))?;
+            g.try_tensor_to_f32(t).map_err(|e| unsupported(format!("qwen4exp: {name}: {e}")))
+        };
+        let load_hc = |pfx: &str, with_inject: bool| -> Result<Hc, EngineError> {
+            Ok(Hc {
+                norm: vecf(&format!("{pfx}_norm.weight"))?,
+                down_inject: if with_inject {
+                    Some(mat(&format!("{pfx}_down_inject.weight"))?)
+                } else {
+                    None
+                },
+                down: if with_inject {
+                    None
+                } else {
+                    Some(mat(&format!("{pfx}_down.weight"))?)
+                },
+                up: mat(&format!("{pfx}_up.weight"))?,
+            })
+        };
+
+        let ple_layers: Vec<usize> = g
+            .ints("qwen4exp.ple.layers")
+            .map(|v| v.iter().map(|&x| x as usize).collect())
+            .unwrap_or_default();
+        let ple_hash = if ple_layers.is_empty() {
+            None
+        } else {
+            let ngram = req("ple.ngram_size")? as usize;
+            let per_gram = req("ple.heads_per_ngram")? as usize;
+            let ints = |k: &str| -> Result<Vec<u64>, EngineError> {
+                g.ints(&format!("qwen4exp.{k}"))
+                    .map(|v| v.iter().map(|&x| x as u64).collect())
+                    .ok_or_else(|| unsupported(format!("qwen4exp: missing {k}")))
+            };
+            let h = PleHash {
+                ngram,
+                per_gram,
+                conv_kernel: req("ple.conv_kernel")? as usize,
+                eos: req("ple.eos_token_id")? as u32,
+                multipliers: ints("ple.layer_multipliers")?,
+                offsets: ints("ple.head_offsets")?,
+                vocab: ints("ple.head_vocab_sizes")?,
+            };
+            let n_heads = (ngram - 1) * per_gram;
+            if h.multipliers.len() < ngram || h.offsets.len() < n_heads || h.vocab.len() < n_heads {
+                return Err(unsupported("qwen4exp: PLE hash arrays too short"));
+            }
+            Some(h)
+        };
+
+        let mut layers = Vec::with_capacity(n_layer);
+        for i in 0..n_layer {
+            let p = format!("blk.{i}");
+            let mixer = if is_recr(i) {
+                Mixer::Linear {
+                    qkvz: mat(&format!("{p}.attn_qkv_gate.weight"))?,
+                    conv1d: vecf(&format!("{p}.ssm_conv1d.weight"))?,
+                    dt_bias: vecf(&format!("{p}.ssm_dt.bias"))?,
+                    a: vecf(&format!("{p}.ssm_a"))?,
+                    beta_alpha: mat(&format!("{p}.ssm_beta_alpha.weight"))?,
+                    norm: vecf(&format!("{p}.ssm_norm.weight"))?,
+                    out: mat(&format!("{p}.ssm_out.weight"))?,
+                }
+            } else {
+                Mixer::Full {
+                    q: mat(&format!("{p}.attn_q.weight"))?,
+                    k: mat(&format!("{p}.attn_k.weight"))?,
+                    v: mat(&format!("{p}.attn_v.weight"))?,
+                    q_norm: vecf(&format!("{p}.attn_q_norm.weight"))?,
+                    k_norm: vecf(&format!("{p}.attn_k_norm.weight"))?,
+                    o: mat(&format!("{p}.attn_output.weight"))?,
+                }
+            };
+            let ple = if ple_layers.contains(&i) {
+                Some(Ple {
+                    key: mat(&format!("{p}.ple_key.weight"))?,
+                    value: mat(&format!("{p}.ple_value.weight"))?,
+                    norm_key: vecf(&format!("{p}.ple_norm_key.weight"))?,
+                    norm_query: vecf(&format!("{p}.ple_norm_query.weight"))?,
+                    norm_conv: vecf(&format!("{p}.ple_norm_conv.weight"))?,
+                    conv: vecf(&format!("{p}.ple_conv1d.weight"))?,
+                })
+            } else {
+                None
+            };
+            layers.push(Layer {
+                hc_attn: load_hc(&format!("{p}.hc_attn"), true)?,
+                hc_ffn: load_hc(&format!("{p}.hc_ffn"), true)?,
+                mixer,
+                ffn: Ffn {
+                    router: mat(&format!("{p}.ffn_gate_inp.weight"))?,
+                    gate_exps: mat(&format!("{p}.ffn_gate_exps.weight"))?,
+                    up_exps: mat(&format!("{p}.ffn_up_exps.weight"))?,
+                    down_exps: mat(&format!("{p}.ffn_down_exps.weight"))?,
+                    gate_sh: mat(&format!("{p}.ffn_gate_shexp.weight"))?,
+                    up_sh: mat(&format!("{p}.ffn_up_shexp.weight"))?,
+                    down_sh: mat(&format!("{p}.ffn_down_shexp.weight"))?,
+                    gate_sh_inp: vecf(&format!("{p}.ffn_gate_inp_shexp.weight"))?,
+                },
+                ple,
+            });
+        }
+        let ple_table = if ple_hash.is_some() {
+            Some(mat("per_layer_token_embd.weight")?)
+        } else {
+            None
+        };
+        let head = load_hc("output_hc", false)?;
+        let tok_embd = mat("token_embd.weight")?;
+        let output = mat("output.weight")?;
+        if tok_embd.k() != n_embd || head.up.rows() != hc * n_embd || head.down.as_ref().is_some_and(|d| d.rows() != hc_rank) {
+            return Err(unsupported("qwen4exp: unexpected tensor shapes"));
+        }
+        let n_vocab = output.rows();
+
+        let mut st = State::default();
+        for l in &layers {
+            match &l.mixer {
+                Mixer::Linear { .. } => {
+                    let ch = 2 * ssm_k_heads * ssm_dim + ssm_v_heads * ssm_dim;
+                    st.conv.push(vec![0.0; ch * (ssm_conv - 1)]);
+                    st.ssm.push(vec![0.0; ssm_v_heads * ssm_dim * ssm_dim]);
+                    st.kv_k.push(Vec::new());
+                    st.kv_v.push(Vec::new());
+                }
+                Mixer::Full { .. } => {
+                    st.conv.push(Vec::new());
+                    st.ssm.push(Vec::new());
+                    st.kv_k.push(Vec::new());
+                    st.kv_v.push(Vec::new());
+                }
+            }
+        }
+        Ok(Self {
+            prof: [0.0; 6],
+            g,
+            layers,
+            tok_embd,
+            output,
+            ple_table,
+            ple_hash,
+            head,
+            st,
+            logits: vec![0.0; n_vocab],
+            hidden: vec![0.0; n_embd],
+            n_embd,
+            hc,
+            n_head,
+            n_head_kv,
+            head_dim,
+            n_rot,
+            rope_base,
+            eps,
+            ssm_k_heads,
+            ssm_v_heads,
+            ssm_dim,
+            ssm_conv,
+            n_expert,
+            n_used,
+            n_ff_sh,
+            max_ctx,
+            warned_dense: false,
+        })
+    }
+
+    fn data(&self, m: &Mat) -> &[u8] {
+        self.g.tensor_data(&m.info)
+    }
+
+    fn mv(&self, m: &Mat, x: &[f32], y: &mut [f32]) {
+        gemv::gemv(m.info.ty, self.data(m), x, y, m.k(), m.rows());
+    }
+
+    /// Hyper-connection mixer: grouped RMS norm, low-rank gate, mean over the streams.
+    /// Returns `(mixed [n_embd], inject [hc])`; `inject` is empty for the head mixer.
+    fn hc_mix(&self, hcw: &Hc, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let (n, hc) = (self.n_embd, self.hc);
+        let mut xn = vec![0f32; hc * n];
+        for s in 0..hc {
+            ops::rms_norm(
+                &x[s * n..(s + 1) * n],
+                &hcw.norm[s * n..(s + 1) * n],
+                &mut xn[s * n..(s + 1) * n],
+                self.eps,
+            );
+        }
+        let inv = 1.0 / hc as f32;
+        let (mut lo, inject) = match (&hcw.down_inject, &hcw.down) {
+            (Some(di), _) => {
+                let mut li = vec![0f32; di.rows()];
+                self.mv(di, &xn, &mut li);
+                for v in &mut li {
+                    *v *= inv;
+                }
+                let n_lo = li.len() - hc;
+                let inject = li[n_lo..].to_vec();
+                li.truncate(n_lo);
+                (li, inject)
+            }
+            (None, Some(d)) => {
+                let mut li = vec![0f32; d.rows()];
+                self.mv(d, &xn, &mut li);
+                for v in &mut li {
+                    *v *= inv;
+                }
+                (li, Vec::new())
+            }
+            _ => unreachable!(),
+        };
+        for v in &mut lo {
+            *v = silu(*v);
+        }
+        let mut gate = vec![0f32; hc * n];
+        self.mv(&hcw.up, &lo, &mut gate);
+        let mut mixed = vec![0f32; n];
+        for s in 0..hc {
+            for d in 0..n {
+                mixed[d] += xn[s * n + d] * sigmoid(gate[s * n + d]);
+            }
+        }
+        for v in &mut mixed {
+            *v *= inv;
+        }
+        (mixed, inject)
+    }
+
+    fn hc_combine(&self, res: &mut [f32], block: &[f32], inject: &[f32]) {
+        let n = self.n_embd;
+        for s in 0..self.hc {
+            let w = 2.0 * sigmoid(inject[s]);
+            for d in 0..n {
+                res[s * n + d] += block[d] * w;
+            }
+        }
+    }
+
+    /// Hash rows of the n-gram table for the token at the end of `toks`.
+    fn ple_embedding(&self, toks: &[u32]) -> Vec<f32> {
+        let (h, table) = (self.ple_hash.as_ref().unwrap(), self.ple_table.as_ref().unwrap());
+        let pos = toks.len() - 1;
+        let mut ctx = vec![0u64; h.ngram];
+        ctx[0] = toks[pos] as u64;
+        let mut cut = false;
+        for s in 1..h.ngram {
+            let t = if cut || pos < s { None } else { Some(toks[pos - s]) };
+            cut = cut || t.is_none() || t == Some(h.eos);
+            ctx[s] = if cut { h.eos as u64 } else { t.unwrap() as u64 };
+        }
+        let dim = table.k();
+        let rb = table.info.ty.row_bytes(dim).unwrap_or(0);
+        let data = self.data(table);
+        let mut out = vec![0f32; dim * (h.ngram - 1) * h.per_gram];
+        for n in 2..=h.ngram {
+            let mut mixed = ctx[0].wrapping_mul(h.multipliers[0]);
+            for j in 1..n {
+                mixed ^= ctx[j].wrapping_mul(h.multipliers[j]);
+            }
+            let base = (n - 2) * h.per_gram;
+            for gi in 0..h.per_gram {
+                let hi = base + gi;
+                let row = (mixed % h.vocab[hi] + h.offsets[hi]) as usize;
+                dequantize_row(
+                    table.info.ty,
+                    &data[row * rb..(row + 1) * rb],
+                    &mut out[hi * dim..(hi + 1) * dim],
+                    dim,
+                );
+            }
+        }
+        out
+    }
+
+    fn grouped_norm(&self, x: &[f32], w: &[f32]) -> Vec<f32> {
+        let n = self.n_embd;
+        let mut out = vec![0f32; self.hc * n];
+        for s in 0..self.hc {
+            ops::rms_norm(
+                &x[s * n..(s + 1) * n],
+                &w[s * n..(s + 1) * n],
+                &mut out[s * n..(s + 1) * n],
+                self.eps,
+            );
+        }
+        out
+    }
+
+    fn ple_apply(&mut self, il: usize, res: &mut [f32], emb: &[f32]) {
+        let (n, hc) = (self.n_embd, self.hc);
+        let hash = self.ple_hash.as_ref().unwrap();
+        let (kern, dil) = (hash.conv_kernel, hash.ngram);
+        let hist_len = (kern - 1) * dil;
+        let (gated, normalized, conv_w);
+        {
+            let p = self.layers[il].ple.as_ref().unwrap();
+            let mut key = vec![0f32; hc * n];
+            self.mv(&p.key, emb, &mut key);
+            let mut value = vec![0f32; n];
+            self.mv(&p.value, emb, &mut value);
+            let key = self.grouped_norm(&key, &p.norm_key);
+            let query = self.grouped_norm(res, &p.norm_query);
+            let mut g = vec![0f32; hc * n];
+            for s in 0..hc {
+                let mut dot = 0f32;
+                for d in 0..n {
+                    dot += key[s * n + d] * query[s * n + d];
+                }
+                let sc = dot / (n as f32).sqrt();
+                let mag = sc.abs().max(1e-6).sqrt();
+                let gate = sigmoid(sc.signum() * mag);
+                for d in 0..n {
+                    g[s * n + d] = value[d] * gate;
+                }
+            }
+            normalized = self.grouped_norm(&g, &p.norm_conv);
+            gated = g;
+            conv_w = p.conv.clone();
+        }
+        // History of earlier normalized vectors, oldest first; missing entries are zero.
+        let ch = hc * n;
+        let mut conv_out = vec![0f32; ch];
+        for k in 0..kern {
+            // x[t - (kern-1-k) * dil]
+            let back = (kern - 1 - k) * dil;
+            if back == 0 {
+                for c in 0..ch {
+                    conv_out[c] += conv_w[c * kern + k] * normalized[c];
+                }
+            } else if back <= self.st.ple_hist.len() {
+                let h = &self.st.ple_hist[self.st.ple_hist.len() - back];
+                for c in 0..ch {
+                    conv_out[c] += conv_w[c * kern + k] * h[c];
+                }
+            }
+        }
+        for v in &mut conv_out {
+            *v = silu(*v);
+        }
+        self.st.ple_hist.push_back(normalized);
+        while self.st.ple_hist.len() > hist_len {
+            self.st.ple_hist.pop_front();
+        }
+        for i in 0..ch {
+            res[i] += gated[i] + conv_out[i];
+        }
+    }
+
+    fn linear_attn(&mut self, il: usize, x: &[f32]) -> Vec<f32> {
+        let (kh, vh, dim) = (self.ssm_k_heads, self.ssm_v_heads, self.ssm_dim);
+        let key_dim = kh * dim;
+        let value_dim = vh * dim;
+        let conv_ch = 2 * key_dim + value_dim;
+        let (qkv_raw, z, ba) = {
+            let Mixer::Linear { qkvz, beta_alpha, .. } = &self.layers[il].mixer else {
+                unreachable!()
+            };
+            let mut qkvz_o = vec![0f32; qkvz.rows()];
+            self.mv(qkvz, x, &mut qkvz_o);
+            let mut ba = vec![0f32; beta_alpha.rows()];
+            self.mv(beta_alpha, x, &mut ba);
+            let z = qkvz_o.split_off(conv_ch);
+            (qkvz_o, z, ba)
+        };
+        let Mixer::Linear {
+            conv1d,
+            dt_bias,
+            a,
+            norm,
+            out,
+            ..
+        } = &self.layers[il].mixer
+        else {
+            unreachable!()
+        };
+        let mut qkv = vec![0f32; conv_ch];
+        ops::ssm_conv_silu(&qkv_raw, conv1d, &mut self.st.conv[il], &mut qkv, conv_ch, self.ssm_conv);
+        let (beta, alpha) = ba.split_at(vh);
+        let mut core = vec![0f32; value_dim];
+        delta_net_step(
+            &qkv,
+            alpha,
+            beta,
+            dt_bias,
+            a,
+            &mut self.st.ssm[il],
+            &mut core,
+            kh,
+            vh,
+            dim,
+            self.eps,
+        );
+        // Gated RMS norm per head with a sigmoid output gate (Qwen3.5 uses silu here).
+        let mut normed = vec![0f32; value_dim];
+        for h in 0..vh {
+            let base = h * dim;
+            let ss: f32 = core[base..base + dim].iter().map(|v| v * v).sum::<f32>() / dim as f32;
+            let sc = 1.0 / (ss + self.eps).sqrt();
+            for d in 0..dim {
+                normed[base + d] = core[base + d] * sc * norm[d] * sigmoid(z[base + d]);
+            }
+        }
+        let mut o = vec![0f32; out.rows()];
+        self.mv(out, &normed, &mut o);
+        o
+    }
+
+    fn full_attn(&mut self, il: usize, x: &[f32], pos: usize) -> Vec<f32> {
+        let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
+        let Mixer::Full {
+            q,
+            k,
+            v,
+            q_norm,
+            k_norm,
+            o,
+        } = &self.layers[il].mixer
+        else {
+            unreachable!()
+        };
+        let mut qfull = vec![0f32; q.rows()];
+        self.mv(q, x, &mut qfull);
+        let mut qh = vec![0f32; nh * hd];
+        let mut gate = vec![0f32; nh * hd];
+        for h in 0..nh {
+            qh[h * hd..(h + 1) * hd].copy_from_slice(&qfull[h * 2 * hd..h * 2 * hd + hd]);
+            gate[h * hd..(h + 1) * hd].copy_from_slice(&qfull[h * 2 * hd + hd..(h + 1) * 2 * hd]);
+        }
+        ops::rms_norm_heads(&mut qh, q_norm, nh, hd, self.eps);
+        let mut kc = vec![0f32; nkv * hd];
+        self.mv(k, x, &mut kc);
+        let mut vc = vec![0f32; nkv * hd];
+        self.mv(v, x, &mut vc);
+        ops::rms_norm_heads(&mut kc, k_norm, nkv, hd, self.eps);
+        ops::rope(&mut qh, nh, hd, self.n_rot, pos, self.rope_base, 1);
+        ops::rope(&mut kc, nkv, hd, self.n_rot, pos, self.rope_base, 1);
+        self.st.kv_k[il].truncate(pos * nkv * hd);
+        self.st.kv_v[il].truncate(pos * nkv * hd);
+        self.st.kv_k[il].extend_from_slice(&kc);
+        self.st.kv_v[il].extend_from_slice(&vc);
+        let n_t = pos + 1;
+        let (ck, cv) = (&self.st.kv_k[il], &self.st.kv_v[il]);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let group = nh / nkv;
+        let mut att = vec![0f32; nh * hd];
+        let mut sc = vec![0f32; n_t];
+        for h in 0..nh {
+            let kvh = h / group;
+            let qv = &qh[h * hd..(h + 1) * hd];
+            let mut mx = f32::NEG_INFINITY;
+            for t in 0..n_t {
+                let kv = &ck[(t * nkv + kvh) * hd..(t * nkv + kvh + 1) * hd];
+                let s = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
+                sc[t] = s;
+                mx = mx.max(s);
+            }
+            let mut sum = 0f32;
+            for s in sc.iter_mut() {
+                *s = (*s - mx).exp();
+                sum += *s;
+            }
+            let out = &mut att[h * hd..(h + 1) * hd];
+            for t in 0..n_t {
+                let w = sc[t] / sum;
+                let vv = &cv[(t * nkv + kvh) * hd..(t * nkv + kvh + 1) * hd];
+                for d in 0..hd {
+                    out[d] += w * vv[d];
+                }
+            }
+        }
+        ops::mul_sigmoid_inplace(&mut att, &gate);
+        let mut out = vec![0f32; o.rows()];
+        self.mv(o, &att, &mut out);
+        out
+    }
+
+    fn ffn(&self, il: usize, x: &[f32]) -> Vec<f32> {
+        let f = &self.layers[il].ffn;
+        let mut logits = vec![0f32; self.n_expert];
+        self.mv(&f.router, x, &mut logits);
+        let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs: Vec<f32> = logits.iter().map(|l| (l - mx).exp()).collect();
+        let sum: f32 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= sum;
+        }
+        let mut idx: Vec<usize> = (0..self.n_expert).collect();
+        idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+        idx.truncate(self.n_used);
+        let wsum: f32 = idx.iter().map(|&e| probs[e]).sum();
+        let n = self.n_embd;
+        let mut out = vec![0f32; n];
+        let (rows_gu, rows_d) = (f.gate_exps.rows(), f.down_exps.rows());
+        let (rb_gu, rb_d) = (
+            f.gate_exps.info.ty.row_bytes(f.gate_exps.k()).unwrap_or(0),
+            f.down_exps.info.ty.row_bytes(f.down_exps.k()).unwrap_or(0),
+        );
+        let (gate_all, up_all, down_all) = (self.data(&f.gate_exps), self.data(&f.up_exps), self.data(&f.down_exps));
+        let (ty_g, ty_u, ty_d) = (f.gate_exps.info.ty, f.up_exps.info.ty, f.down_exps.info.ty);
+        let (k_gu, k_d) = (f.gate_exps.k(), f.down_exps.k());
+        let parts: Vec<Vec<f32>> = idx
+            .par_iter()
+            .map(|&e| {
+                let mut gate = vec![0f32; rows_gu];
+                let mut up = vec![0f32; rows_gu];
+                gemv_serial(
+                    ty_g,
+                    &gate_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu],
+                    x,
+                    &mut gate,
+                    k_gu,
+                    rows_gu,
+                );
+                gemv_serial(
+                    ty_u,
+                    &up_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu],
+                    x,
+                    &mut up,
+                    k_gu,
+                    rows_gu,
+                );
+                let mut mid = vec![0f32; rows_gu];
+                ops::swiglu(&gate, &up, &mut mid);
+                let mut down = vec![0f32; rows_d];
+                gemv_serial(
+                    ty_d,
+                    &down_all[e * rows_d * rb_d..(e + 1) * rows_d * rb_d],
+                    &mid,
+                    &mut down,
+                    k_d,
+                    rows_d,
+                );
+                let w = probs[e] / wsum;
+                for v in &mut down {
+                    *v *= w;
+                }
+                down
+            })
+            .collect();
+        for part in &parts {
+            for d in 0..n {
+                out[d] += part[d];
+            }
+        }
+        let mut gs = vec![0f32; self.n_ff_sh];
+        let mut us = vec![0f32; self.n_ff_sh];
+        self.mv(&f.gate_sh, x, &mut gs);
+        self.mv(&f.up_sh, x, &mut us);
+        let mut mids = vec![0f32; self.n_ff_sh];
+        ops::swiglu(&gs, &us, &mut mids);
+        let mut sh = vec![0f32; n];
+        self.mv(&f.down_sh, &mids, &mut sh);
+        let sg = sigmoid(x.iter().zip(&f.gate_sh_inp).map(|(a, b)| a * b).sum::<f32>());
+        for d in 0..n {
+            out[d] += sh[d] * sg;
+        }
+        out
+    }
+
+    fn step(&mut self, token: u32, pos: usize, want_logits: bool) -> Result<(), EngineError> {
+        if token as usize >= self.tok_embd.rows() {
+            return Err(EngineError::Context(format!("token id {token} out of range")));
+        }
+        if pos > self.st.toks.len() {
+            return Err(EngineError::Context("qwen4exp: position gap".into()));
+        }
+        // A rewind is only valid for the KV cache (recurrent state cannot rewind): the engine resets first.
+        self.st.toks.truncate(pos);
+        self.st.toks.push(token);
+        if pos >= 2048 && !self.warned_dense {
+            self.warned_dense = true;
+            eprintln!("ocak: qwen4exp context beyond 2048 tokens: sparse-attention indexer is not implemented, using dense attention");
+        }
+        if pos >= self.max_ctx {
+            return Err(EngineError::Context("qwen4exp: context window exceeded".into()));
+        }
+        let n = self.n_embd;
+        let mut emb = vec![0f32; n];
+        {
+            let rb = self.tok_embd.info.ty.row_bytes(n).unwrap_or(0);
+            let data = self.data(&self.tok_embd);
+            dequantize_row(
+                self.tok_embd.info.ty,
+                &data[token as usize * rb..(token as usize + 1) * rb],
+                &mut emb,
+                n,
+            );
+        }
+        let mut res = Vec::with_capacity(self.hc * n);
+        for _ in 0..self.hc {
+            res.extend_from_slice(&emb);
+        }
+        let ple_emb = if self.ple_hash.is_some() {
+            Some(self.ple_embedding(&self.st.toks))
+        } else {
+            None
+        };
+        for il in 0..self.layers.len() {
+            if self.layers[il].ple.is_some() {
+                let pe = ple_emb.as_ref().unwrap();
+                self.ple_apply(il, &mut res, pe);
+            }
+            let t0 = std::time::Instant::now();
+            let (cur, inject) = self.hc_mix(&self.layers[il].hc_attn, &res);
+            let t1 = std::time::Instant::now();
+            let block = match self.layers[il].mixer {
+                Mixer::Linear { .. } => self.linear_attn(il, &cur),
+                Mixer::Full { .. } => self.full_attn(il, &cur, pos),
+            };
+            let t2 = std::time::Instant::now();
+            self.hc_combine(&mut res, &block, &inject);
+            let (cur, inject) = self.hc_mix(&self.layers[il].hc_ffn, &res);
+            let t3 = std::time::Instant::now();
+            let block = self.ffn(il, &cur);
+            let t4 = std::time::Instant::now();
+            self.prof[0] += (t1 - t0).as_secs_f64();
+            self.prof[1] += (t2 - t1).as_secs_f64();
+            self.prof[2] += (t3 - t2).as_secs_f64();
+            self.prof[3] += (t4 - t3).as_secs_f64();
+            self.hc_combine(&mut res, &block, &inject);
+        }
+        let (cur, _) = self.hc_mix(&self.head, &res);
+        self.hidden.copy_from_slice(&cur);
+        if want_logits {
+            if std::env::var("OCAK_QWEN4_PROF").is_ok() {
+                eprintln!(
+                    "prof hc_attn {:.3} mixer {:.3} hc_ffn {:.3} ffn {:.3}",
+                    self.prof[0], self.prof[1], self.prof[2], self.prof[3]
+                );
+                self.prof = [0.0; 6];
+            }
+            let out = &self.output;
+            gemv::gemv(
+                out.info.ty,
+                self.g.tensor_data(&out.info),
+                &cur,
+                &mut self.logits,
+                out.k(),
+                out.rows(),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Executor for Qwen4Exec {
+    fn name(&self) -> String {
+        "CPU (qwen4exp reference)".into()
+    }
+
+    fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        for c in &mut self.st.conv {
+            c.fill(0.0);
+        }
+        for s in &mut self.st.ssm {
+            s.fill(0.0);
+        }
+        for k in &mut self.st.kv_k {
+            k.clear();
+        }
+        for v in &mut self.st.kv_v {
+            v.clear();
+        }
+        self.st.toks.clear();
+        self.st.ple_hist.clear();
+        Ok(())
+    }
+
+    fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        self.step(token, pos, out.logits)
+    }
+
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+
+    fn hidden(&self) -> &[f32] {
+        &self.hidden
+    }
+}
+
+/// Gated DeltaNet decode step with the value heads processed in parallel (same maths as
+/// `ops::deltanet_step`; `state` is `[v_head][dv][dk]`).
+#[allow(clippy::too_many_arguments)]
+fn delta_net_step(
+    qkv: &[f32],
+    alpha: &[f32],
+    beta: &[f32],
+    dt_bias: &[f32],
+    ssm_a: &[f32],
+    state: &mut [f32],
+    out: &mut [f32],
+    n_k_heads: usize,
+    n_v_heads: usize,
+    dim: usize,
+    eps: f32,
+) {
+    let k_total = n_k_heads * dim;
+    let q_all = &qkv[0..k_total];
+    let k_all = &qkv[k_total..2 * k_total];
+    let v_all = &qkv[2 * k_total..2 * k_total + n_v_heads * dim];
+    let q_scale = 1.0 / (dim as f32).sqrt();
+    state[..n_v_heads * dim * dim]
+        .par_chunks_mut(dim * dim)
+        .zip(out[..n_v_heads * dim].par_chunks_mut(dim))
+        .enumerate()
+        .for_each(|(h, (sh, oh))| {
+            let kh = h % n_k_heads;
+            let qh = &q_all[kh * dim..(kh + 1) * dim];
+            let kv = &k_all[kh * dim..(kh + 1) * dim];
+            let q_inv = 1.0 / (qh.iter().map(|v| v * v).sum::<f32>() + eps).sqrt() * q_scale;
+            let k_inv = 1.0 / (kv.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+            let qn: Vec<f32> = qh.iter().map(|v| v * q_inv).collect();
+            let kn: Vec<f32> = kv.iter().map(|v| v * k_inv).collect();
+            let ab = alpha[h] + dt_bias[h];
+            let sp = if ab > 20.0 { ab } else { (1.0 + ab.exp()).ln() };
+            let g = (sp * ssm_a[h]).exp();
+            let b = 1.0 / (1.0 + (-beta[h]).exp());
+            let vh = &v_all[h * dim..(h + 1) * dim];
+            for j in 0..dim {
+                let row = &mut sh[j * dim..(j + 1) * dim];
+                let mut sk = 0f32;
+                for i in 0..dim {
+                    row[i] *= g;
+                    sk += row[i] * kn[i];
+                }
+                let dj = (vh[j] - sk) * b;
+                let mut o_j = 0f32;
+                for i in 0..dim {
+                    row[i] += kn[i] * dj;
+                    o_j += row[i] * qn[i];
+                }
+                oh[j] = o_j;
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(seed: &mut u64) -> f32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+    }
+
+    #[test]
+    fn parallel_delta_net_matches_reference_step() {
+        let (kh, vh, dim) = (4usize, 8usize, 16usize);
+        let mut seed = 7u64;
+        let mut rnd = |n: usize| (0..n).map(|_| lcg(&mut seed)).collect::<Vec<f32>>();
+        let qkv = rnd(2 * kh * dim + vh * dim);
+        let (alpha, beta, dt) = (rnd(vh), rnd(vh), rnd(vh));
+        let a: Vec<f32> = rnd(vh).iter().map(|v| -v.abs() - 0.1).collect();
+        let mut s1 = rnd(vh * dim * dim);
+        let mut s2 = s1.clone();
+        let (mut o1, mut o2) = (vec![0f32; vh * dim], vec![0f32; vh * dim]);
+        ops::deltanet_step(&qkv, &alpha, &beta, &dt, &a, &mut s1, &mut o1, kh, vh, dim, 1e-6);
+        delta_net_step(&qkv, &alpha, &beta, &dt, &a, &mut s2, &mut o2, kh, vh, dim, 1e-6);
+        assert_eq!(o1, o2);
+        assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn serial_gemv_matches_gemv() {
+        use ocak_gguf::quant::GgmlType;
+        let (k, m) = (64usize, 5usize);
+        let mut seed = 3u64;
+        let wf: Vec<f32> = (0..k * m).map(|_| lcg(&mut seed)).collect();
+        let bytes: Vec<u8> = wf.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x: Vec<f32> = (0..k).map(|_| lcg(&mut seed)).collect();
+        let (mut y1, mut y2) = (vec![0f32; m], vec![0f32; m]);
+        gemv::gemv(GgmlType::F32, &bytes, &x, &mut y1, k, m);
+        gemv_serial(GgmlType::F32, &bytes, &x, &mut y2, k, m);
+        assert_eq!(y1, y2);
+    }
+}

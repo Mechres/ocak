@@ -36,7 +36,7 @@ impl ToolDialect {
     pub fn for_model(fam: TemplateFamily, arch: &str) -> Self {
         if arch == "gemma4" {
             Self::Gemma4
-        } else if arch == "qwen35" {
+        } else if arch == "qwen35" || arch == "qwen4exp" {
             Self::QwenXml
         } else {
             Self::for_family(fam)
