@@ -509,7 +509,9 @@ impl Qwen4Exec {
         let dim = table.k();
         let rb = table.info.ty.row_bytes(dim).unwrap_or(0);
         let data = self.data(table);
-        let mut out = vec![0f32; dim * (h.ngram - 1) * h.per_gram];
+        // The 16 table rows are independent random reads from a table far larger than RAM: fetch them in parallel so
+        // the page faults overlap (sequentially they cost ~16 disk round trips per token).
+        let mut rows = Vec::with_capacity((h.ngram - 1) * h.per_gram);
         for n in 2..=h.ngram {
             let mut mixed = ctx[0].wrapping_mul(h.multipliers[0]);
             for j in 1..n {
@@ -518,15 +520,14 @@ impl Qwen4Exec {
             let base = (n - 2) * h.per_gram;
             for gi in 0..h.per_gram {
                 let hi = base + gi;
-                let row = (mixed % h.vocab[hi] + h.offsets[hi]) as usize;
-                dequantize_row(
-                    table.info.ty,
-                    &data[row * rb..(row + 1) * rb],
-                    &mut out[hi * dim..(hi + 1) * dim],
-                    dim,
-                );
+                rows.push((mixed % h.vocab[hi] + h.offsets[hi]) as usize);
             }
         }
+        let mut out = vec![0f32; dim * rows.len()];
+        let ty = table.info.ty;
+        out.par_chunks_mut(dim).zip(rows.par_iter()).for_each(|(dst, &row)| {
+            dequantize_row(ty, &data[row * rb..(row + 1) * rb], dst, dim);
+        });
         out
     }
 

@@ -82,6 +82,8 @@ struct GExp {
     u_slice: u64,
     d_slice: u64,
     in_gtt: bool,
+    /// VRAM LRU cache of this host-resident layer's experts (decode and short batches).
+    cache: Option<crate::expert_cache::ExpertCache>,
 }
 
 struct GLayer {
@@ -131,6 +133,8 @@ struct Bufs {
     /// (t, h, w) RoPE triple of each token of the chunk, and of every cache position (for the indexer's block keys).
     rope_pos: Buffer,
     pos3_all: Buffer,
+    cache_ids: Buffer,
+    cache_misses: Buffer,
     idx_k: Buffer,
     idx_q: Buffer,
     idx_score: Buffer,
@@ -160,6 +164,10 @@ pub struct Qwen4VkExec {
     /// Text RoPE offset (positions after images) and, for the chunk being recorded, whether it needs the multimodal
     /// rotary kernel (and otherwise at which position its rotation starts).
     delta: i64,
+    /// OCAK_QWEN4_PROF: wall-clock seconds per phase of single-token steps, summed (see `run_inputs`).
+    prof: Option<([f64; 8], usize)>,
+    /// OCAK_QWEN4_TRACE=file: the routed expert ids of every layer for every decoded token (cache studies).
+    trace: Option<(Buffer, std::io::BufWriter<std::fs::File>)>,
     chunk_mrope: bool,
     chunk_rope0: i64,
     logits: Vec<f32>,
@@ -266,11 +274,81 @@ impl Qwen4VkExec {
             _ => 6500 << 20,
         });
         let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match &tel {
-            Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes).saturating_sub(1 << 30),
+            Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes).saturating_sub(512 << 20),
             _ => 14500 << 20,
         });
+        // Where each layer's routed experts live. Preferred plan: as many layers as host memory can hold keep their experts
+        // there with a VRAM LRU cache each (routing is skewed: a 32-slot cache hit 78% and a 96-slot one 95% on a 300-token
+        // story), the rest stay fully resident; the VRAM budget is split between the two. OCAK_EXPERT_CACHE=0 (or too little
+        // VRAM for a useful cache) gives the older plan: resident layers first, then uncached host layers, then CPU.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Place {
+            Resident,
+            Host(usize),
+            Cpu,
+        }
+        let n_exp_total = cpu.n_expert_used().0;
+        let n_l = layers_w.len();
+        let lbytes: Vec<u64> = layers_w
+            .iter()
+            .map(|l| l.ffn.gate_exps.info.n_bytes + l.ffn.up_exps.info.n_bytes + l.ffn.down_exps.info.n_bytes)
+            .collect();
+        let cache_off = std::env::var("OCAK_EXPERT_CACHE").is_ok_and(|v| v == "0");
+        // Host-resident layers: the largest ones that fit the host-visible budget (the smaller rest stays in VRAM).
+        let mut by_size: Vec<usize> = (0..n_l).collect();
+        by_size.sort_by_key(|&i| std::cmp::Reverse(lbytes[i]));
+        let (mut host_set, mut h) = (vec![false; n_l], 0u64);
+        for &i in &by_size {
+            if h + lbytes[i] <= gtt_budget {
+                h += lbytes[i];
+                host_set[i] = true;
+            }
+        }
+        let resident_bytes: u64 = (0..n_l).filter(|&i| !host_set[i]).map(|i| lbytes[i]).sum();
+        let n_host = host_set.iter().filter(|&&x| x).count();
+        let max_expert_bytes = (0..n_l)
+            .filter(|&i| host_set[i])
+            .map(|i| lbytes[i] / n_exp_total.max(1) as u64)
+            .max()
+            .unwrap_or(1);
+        let cached_plan = {
+            let left = vram_budget.saturating_sub(resident_bytes);
+            let slots = if n_host > 0 {
+                (left / (n_host as u64 * max_expert_bytes.max(1))) as usize
+            } else {
+                0
+            };
+            (!cache_off && vram_budget < lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots >= 24).then(|| slots.min(128))
+        };
+        eprintln!(
+            "ocak: qwen4exp expert budgets: VRAM {} MiB, host-visible {} MiB; {n_host} of {n_l} layers fit host memory",
+            vram_budget >> 20,
+            gtt_budget >> 20
+        );
+        let mut place = vec![Place::Cpu; n_l];
+        match cached_plan {
+            Some(slots) => {
+                for il in 0..n_l {
+                    place[il] = if host_set[il] { Place::Host(slots) } else { Place::Resident };
+                }
+            }
+            None => {
+                let (mut v, mut h) = (0u64, 0u64);
+                for il in 0..n_l {
+                    place[il] = if v + lbytes[il] <= vram_budget {
+                        v += lbytes[il];
+                        Place::Resident
+                    } else if h + lbytes[il] <= gtt_budget {
+                        h += lbytes[il];
+                        Place::Host(0)
+                    } else {
+                        Place::Cpu
+                    };
+                }
+            }
+        }
         let (mut vram_used, mut gtt_used) = (0u64, 0u64);
-        let (mut n_vram, mut n_gtt, mut n_cpu) = (0usize, 0usize, 0usize);
+        let (mut n_vram, mut n_gtt, mut n_cpu, mut n_cached) = (0usize, 0usize, 0usize, 0usize);
         for (il, l) in layers_w.iter().enumerate() {
             if l.ple.is_some() {
                 ple_layer = Some(il);
@@ -343,34 +421,47 @@ impl Qwen4VkExec {
                 }
             };
             let bytes = f.gate_exps.info.n_bytes + f.up_exps.info.n_bytes + f.down_exps.info.n_bytes;
-            let exp = if vram_used + bytes <= vram_budget {
-                vram_used += bytes;
-                n_vram += 1;
-                Some(false)
-            } else if gtt_used + bytes <= gtt_budget {
-                gtt_used += bytes;
-                n_gtt += 1;
-                Some(true)
-            } else {
-                n_cpu += 1;
-                None
-            };
-            let exp = match exp {
-                Some(gtt) => {
+            let exp = match place[il] {
+                Place::Cpu => {
+                    n_cpu += 1;
+                    None
+                }
+                pl => {
+                    let gtt = pl != Place::Resident;
+                    if gtt {
+                        gtt_used += bytes;
+                        n_gtt += 1;
+                    } else {
+                        vram_used += bytes;
+                        n_vram += 1;
+                    }
                     let gate = upload_experts(&ctx, &g, &f.gate_exps, gtt)?;
                     let up = upload_experts(&ctx, &g, &f.up_exps, gtt)?;
                     let down = upload_experts(&ctx, &g, &f.down_exps, gtt)?;
+                    let (g_slice, u_slice, d_slice) = (
+                        gate.m as u64 * gate.row_bytes,
+                        up.m as u64 * up.row_bytes,
+                        down.m as u64 * down.row_bytes,
+                    );
+                    let cache = match pl {
+                        Place::Host(slots) if slots > 0 => {
+                            let c = crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots);
+                            n_cached += usize::from(c.is_some());
+                            c
+                        }
+                        _ => None,
+                    };
                     Some(GExp {
-                        g_slice: gate.m as u64 * gate.row_bytes,
-                        u_slice: up.m as u64 * up.row_bytes,
-                        d_slice: down.m as u64 * down.row_bytes,
+                        g_slice,
+                        u_slice,
+                        d_slice,
                         gate,
                         up,
                         down,
                         in_gtt: gtt,
+                        cache,
                     })
                 }
-                None => None,
             };
             layers.push(GLayer {
                 exp,
@@ -385,9 +476,10 @@ impl Qwen4VkExec {
             });
         }
         eprintln!(
-            "ocak: qwen4exp experts: {n_vram} layers in VRAM ({} MiB), {n_gtt} in host memory ({} MiB), {n_cpu} on the CPU",
+            "ocak: qwen4exp experts: {n_vram} layers in VRAM ({} MiB), {n_gtt} in host memory ({} MiB, {n_cached} with a VRAM cache of {} experts), {n_cpu} on the CPU",
             vram_used >> 20,
-            gtt_used >> 20
+            gtt_used >> 20,
+            cached_plan.unwrap_or(0)
         );
         let head = upload_hc(&ctx, &g, head_w)?;
         let output = upload_mat(&ctx, &g, output_w)?;
@@ -435,6 +527,8 @@ impl Qwen4VkExec {
             factors: z(16)?,
             rope_pos: z(p * 3)?,
             pos3_all: z((max_ctx + p) * 3)?,
+            cache_ids: z(32)?,
+            cache_misses: z(1 + 2 * 32)?,
             idx_k: z(p * idx_dim.max(1))?,
             idx_q: z(p * idx_heads.max(1) * idx_dim.max(1))?,
             idx_score: z(p * (max_ctx / idx_kpool.max(1) + 8))?,
@@ -460,6 +554,13 @@ impl Qwen4VkExec {
         } else {
             None
         };
+        let trace = match std::env::var("OCAK_QWEN4_TRACE") {
+            Ok(path) => Some((
+                zeros(&ctx, 64 * 8)?,
+                std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| EngineError::Backend(e.to_string()))?),
+            )),
+            Err(_) => None,
+        };
         Ok(Self {
             cpu,
             ctx,
@@ -470,6 +571,8 @@ impl Qwen4VkExec {
             stage,
             max_ctx,
             delta: 0,
+            prof: std::env::var_os("OCAK_QWEN4_PROF").map(|_| ([0.0; 8], 0)),
+            trace,
             chunk_mrope: false,
             chunk_rope0: 0,
             logits: vec![0.0; n_vocab],
@@ -731,7 +834,7 @@ impl Qwen4VkExec {
 
     /// Routed experts on the GPU: router top-k, gate/up/down, weighted sum into `moe_up`. Prefill-sized batches use
     /// the expert-grouped matmuls (host-resident layers are first copied wholesale into the VRAM staging buffers).
-    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32) {
+    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32, il: usize) {
         let b = &self.b;
         let (n_exp, n_used) = self.cpu.n_expert_used();
         let (n, _, _, _, _, _) = self.cpu.dims();
@@ -739,6 +842,9 @@ impl Qwen4VkExec {
         let n_ffe = e.gate.m;
         rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
         rec.barrier();
+        if let (Some((buf, _)), 1) = (&self.trace, bt) {
+            rec.copy_buf_region(&b.top_ids, 0, buf, (il * 32) as u64, 32);
+        }
         let grouped = bt >= if e.in_gtt { 32 } else { 8 }
             && ocak_vk::has_tiled_qmm(e.gate.ty)
             && ocak_vk::has_tiled_qmm(e.up.ty)
@@ -786,13 +892,34 @@ impl Qwen4VkExec {
                 bt,
             );
         } else {
+            // Host-resident layers with a cache serve short batches (up to 32 routed ids) from VRAM slots.
+            let cached = e
+                .cache
+                .as_ref()
+                .filter(|c| (bt * n_used) as usize <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
+            if let Some(c) = cached {
+                c.record(
+                    rec,
+                    &b.top_ids,
+                    &b.cache_ids,
+                    &b.cache_misses,
+                    bt * n_used,
+                    n_exp,
+                    &[&e.gate.buf, &e.up.buf, &e.down.buf],
+                    &[e.g_slice, e.u_slice, e.d_slice],
+                );
+            }
+            let (ids, wg, wu, wd) = match cached {
+                Some(c) => (&b.cache_ids, &c.bufs[0], &c.bufs[1], &c.bufs[2]),
+                None => (&b.top_ids, &e.gate.buf, &e.up.buf, &e.down.buf),
+            };
             for t in 0..bt {
                 let y_off = (t * n_used * n_ffe) as u64;
                 let x_off = (t * ne) as u64;
                 rec.qmv_id_batch(
                     e.gate.ty,
-                    &e.gate.buf,
-                    &b.top_ids,
+                    wg,
+                    ids,
                     t * n_used,
                     n_used,
                     &b.mixed,
@@ -806,8 +933,8 @@ impl Qwen4VkExec {
                 );
                 rec.qmv_id_batch(
                     e.up.ty,
-                    &e.up.buf,
-                    &b.top_ids,
+                    wu,
+                    ids,
                     t * n_used,
                     n_used,
                     &b.mixed,
@@ -827,8 +954,8 @@ impl Qwen4VkExec {
                 let a_off = (t * n_used * n_ffe) as u64;
                 rec.qmv_id_batch(
                     e.down.ty,
-                    &e.down.buf,
-                    &b.top_ids,
+                    wd,
+                    ids,
                     t * n_used,
                     n_used,
                     &b.e_act,
@@ -868,6 +995,8 @@ impl Qwen4VkExec {
         let tokens = inputs;
         let bt = tokens.len() as u32;
         debug_assert!(!tokens.is_empty() && tokens.len() <= PB);
+        let t_start = std::time::Instant::now();
+        let mut laps = [0f64; 8];
         let (n, streams, _, _, _, _) = self.cpu.dims();
         let ctx = Arc::clone(&self.ctx);
         let mut res = Vec::with_capacity(tokens.len() * streams * n);
@@ -887,6 +1016,7 @@ impl Qwen4VkExec {
         self.chunk_rope0 = first;
         self.chunk_mrope = tokens.iter().enumerate().any(|(i, t)| t.rope != [(first + i as i64) as i32; 3]);
         let triples: Vec<i32> = tokens.iter().flat_map(|t| t.rope).collect();
+        laps[0] = t_start.elapsed().as_secs_f64(); // CPU: PLE gather, embeddings
         ctx.upload(&self.b.rope_pos, 0, bytemuck::cast_slice(&triples)).map_err(be)?;
         ctx.upload(&self.b.pos3_all, (pos0 * 12) as u64, bytemuck::cast_slice(&triples))
             .map_err(be)?;
@@ -895,6 +1025,7 @@ impl Qwen4VkExec {
         let n_exp = self.cpu.n_expert_used().0;
         let mut ffn_in = vec![0f32; tokens.len() * n];
         let mut router = vec![0f32; tokens.len() * n_exp];
+        laps[1] = t_start.elapsed().as_secs_f64(); // uploads done
         let mut rec = ctx.try_begin().map_err(be)?;
         // True while the previous layer's routed experts came from the CPU and still have to be folded in.
         let mut pending_cpu = false;
@@ -910,15 +1041,19 @@ impl Qwen4VkExec {
             }
             if self.ple_layer == Some(il) {
                 let mut host = vec![0f32; tokens.len() * streams * n];
+                laps[2] = t_start.elapsed().as_secs_f64(); // first layers recorded
                 rec.finish_and_read(&mut [(&self.b.res, 0, bytemuck::cast_slice_mut(&mut host))])
                     .map_err(be)?;
+                laps[3] = t_start.elapsed().as_secs_f64(); // GPU ran layers before PLE
                 for (t, pe) in ple_embs.iter().enumerate() {
                     if let Some(pe) = pe {
                         self.cpu.ple_apply_at(il, &mut host[t * streams * n..(t + 1) * streams * n], pe);
                     }
                 }
+                laps[4] = t_start.elapsed().as_secs_f64(); // CPU PLE
                 ctx.upload(&self.b.res, 0, bytemuck::cast_slice(&host)).map_err(be)?;
                 rec = ctx.try_begin().map_err(be)?;
+                laps[5] = t_start.elapsed().as_secs_f64();
             }
             self.rec_hc_mix(&mut rec, &l.hc_attn, &self.b.inj_a, bt);
             match &l.mixer {
@@ -934,7 +1069,7 @@ impl Qwen4VkExec {
             self.rec_ffn_dense(&mut rec, l, bt);
             match &l.exp {
                 Some(e) => {
-                    self.rec_routed(&mut rec, e, bt);
+                    self.rec_routed(&mut rec, e, bt, il);
                     rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, bt * nn);
                     rec.barrier();
                     rec.hc_combine_batch(&self.b.res, &self.b.sh_out, &self.b.inj_f, nn, st, bt);
@@ -975,11 +1110,65 @@ impl Qwen4VkExec {
             let o = &self.output;
             rec.qmv(o.ty, &o.buf, 0, &self.b.mixed, 0, &self.b.logits, 0, o.k, o.m);
             rec.barrier();
-            rec.finish_and_read(&mut [
-                (&self.b.mixed, 0, bytemuck::cast_slice_mut(&mut self.hidden)),
-                (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.logits)),
-            ])
+            laps[6] = t_start.elapsed().as_secs_f64(); // everything recorded
+            let mut tr_ids = [0u32; 64 * 8];
+            match (&self.trace, bt) {
+                (Some((buf, _)), 1) => rec.finish_and_read(&mut [
+                    (&self.b.mixed, 0, bytemuck::cast_slice_mut(&mut self.hidden)),
+                    (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.logits)),
+                    (buf, 0, bytemuck::cast_slice_mut(&mut tr_ids)),
+                ]),
+                _ => rec.finish_and_read(&mut [
+                    (&self.b.mixed, 0, bytemuck::cast_slice_mut(&mut self.hidden)),
+                    (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.logits)),
+                ]),
+            }
             .map_err(be)?;
+            if let (Some((_, f)), 1) = (&mut self.trace, bt) {
+                use std::io::Write;
+                for il in 0..n_layers {
+                    let ids = &tr_ids[il * 8..il * 8 + 8];
+                    let _ = writeln!(f, "{} {}", il, ids.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" "));
+                }
+                let _ = f.flush();
+            }
+            laps[7] = t_start.elapsed().as_secs_f64(); // GPU ran the rest, logits read back
+            if let (Some((acc, cnt)), 1) = (&mut self.prof, bt) {
+                for i in 0..8 {
+                    acc[i] += laps[i];
+                }
+                *cnt += 1;
+                if *cnt % 32 == 0 {
+                    let n_exp_cfg = self.cpu.n_expert_used().0;
+                    let (mut hits, mut misses) = (0u64, 0u64);
+                    for l in &self.layers {
+                        if let Some(c) = l.exp.as_ref().and_then(|e| e.cache.as_ref()) {
+                            let (h, m) = c.stats(&self.ctx, n_exp_cfg);
+                            hits += h;
+                            misses += m;
+                        }
+                    }
+                    if hits + misses > 0 {
+                        eprintln!(
+                            "expert cache: {:.1}% hits ({hits} hits, {misses} misses)",
+                            hits as f64 * 100.0 / (hits + misses) as f64
+                        );
+                    }
+                    let a = |i: usize| acc[i] / *cnt as f64 * 1e3;
+                    eprintln!(
+                        "prof/token ms: cpu-embed {:.2} | upload {:.2} | record-to-ple {:.2} | gpu-to-ple {:.2} | cpu-ple {:.2} | ple-upload {:.2} | record-rest {:.2} | gpu-rest+readback {:.2} | total {:.2}",
+                        a(0),
+                        a(1) - a(0),
+                        a(2) - a(1),
+                        a(3) - a(2),
+                        a(4) - a(3),
+                        a(5) - a(4),
+                        a(6) - a(5),
+                        a(7) - a(6),
+                        a(7)
+                    );
+                }
+            }
             if std::env::var("OCAK_QWEN4_TOP").is_ok() {
                 let l = &self.logits;
                 let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
