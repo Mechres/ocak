@@ -36,7 +36,7 @@ models larger than the card's VRAM.
 | :--- | :--- | :--- |
 | `gemma4` | Gemma 4 E2B, E4B, 12B, 26B-A4B (MoE), 31B | local/global layers with 256/512-wide heads, shared KV layers, per-layer embeddings, logit soft-cap; text only; Vulkan, HIP and CPU |
 | `gemma3` | Gemma 3 1B / 4B / 27B (12B untested) | sliding-window + global layers, GeGLU, post-norms; text only |
-| `qwen4exp` | Qwen4-35B-A3B (256 experts, 8 + 1 shared) | gated DeltaNet + gated attention, 4-stream hyper-connections, n-gram PLE embeddings; Vulkan (about 40 tok/s decode (VRAM expert caches) and 300 tok/s prefill on a 12 GB card, experts split between VRAM and host memory, prefix reuse between chat turns) and a CPU reference executor; sparse-attention indexer (exact for any context), `reasoning_effort` levels, image input (put the model's `mmproj-*.gguf` next to it), prefix reuse; no MTP yet |
+| `qwen4exp` | Qwen4-35B-A3B (256 experts, 8 + 1 shared) | gated DeltaNet + gated attention, 4-stream hyper-connections, n-gram PLE embeddings; Vulkan (about 55 tok/s decode (VRAM expert caches, GPU PLE) and 300 tok/s prefill on a 12 GB card, experts split between VRAM and host memory, prefix reuse between chat turns) and a CPU reference executor; sparse-attention indexer (exact for any context), `reasoning_effort` levels, image input (put the model's `mmproj-*.gguf` next to it), prefix reuse; no MTP yet |
 | `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan and CPU |
 | `phi3` | Phi-3 / Phi-3.5 mini | fused QKV and gate/up, LongRoPE |
 | `olmo2` | OLMo 2 0425 1B (and larger) | no pre-norms, whole-vector QK-norm; Vulkan and CPU |

@@ -31,13 +31,14 @@ the server.
 
 ## Vulkan executor
 
-Everything runs on the GPU in one submit per token (a second at the PLE layer, where the residual is read back for
-the CPU n-gram gather): grouped RMS norm and the hyper-connection gate (new `hc_lo`, `hc_gate_mix`, `hc_combine`
+Everything runs on the GPU in one submit per token (only the n-gram row gather and embedding lookup are on the CPU;
+the PLE layer itself is the `ple_gate`/`ple_conv` shaders plus a GPU history of the conv inputs, which the prefix snapshot
+reads back): grouped RMS norm and the hyper-connection gate (new `hc_lo`, `hc_gate_mix`, `hc_combine`
 shaders), DeltaNet (existing conv/step kernels, sigmoid-gated norm in `gated_rms_norm_sig`), gated attention
 (`split_qg`, partial rotary, paged Q8 KV), router (`moe_topk_softmax`), shared expert and routed experts through the
 indexed matvecs. The Q4_K_M experts are 18.7 GiB: 13 layers fit in VRAM, 27 sit in host-visible (GTT) memory that the
 GPU reads over PCIe, so the whole model is GPU-resident on a 12 GB card with 16 GiB of GTT. Greedy output matches
-llama.cpp ("The capital of France is" -> "Paris. The capital of Germany is Berlin. ..."). Decode is about 40 tok/s with the per-layer VRAM expert caches (27 without them; hit rate about 78%) and the parallel PLE row gather (25-29 before)
+llama.cpp ("The capital of France is" -> "Paris. The capital of Germany is Berlin. ..."). Decode is about 55 tok/s (57 on a short repetitive prompt) with GPU PLE, the fused grouped norms, a faster router top-k and a one-workgroup-per-row BF16 matvec for the hyper-connection `down`, on top of the per-layer VRAM expert caches (27 without them; hit rate about 78%) and the parallel PLE row gather (25-29 before)
 (CPU reference: 2.6); the dense layers take about 35 ms per token, the rest is expert reads.
 
 ## Chat template

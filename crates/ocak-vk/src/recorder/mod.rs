@@ -30,6 +30,10 @@ pub(crate) fn off_u32(v: u64) -> u32 {
     u32::try_from(v).unwrap_or_else(|_| panic!("vulkan buffer offset {v} exceeds u32::MAX (4 GiB)"))
 }
 
+/// Diagnostic counters of recorded compute dispatches and compute barriers (all recorders).
+pub static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl<'a> Recorder<'a> {
     /// Enable / disable the integer-dot prefill matmul for this recording (default: on unless
     /// OCAK_MMQ=0).
@@ -57,6 +61,7 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn barrier(&mut self) {
+        BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             let bar = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -136,6 +141,7 @@ impl<'a> Recorder<'a> {
                     .device
                     .cmd_write_timestamp(self.exec.cmd_buf, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qpool, qi);
             }
+            DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.ctx.device.cmd_dispatch(self.exec.cmd_buf, gx, gy, gz);
             if timed {
                 self.ctx

@@ -13,27 +13,43 @@ layout(push_constant) uniform PC {
     float scale;
     uint use_escale;
 } pc;
-shared float sl[256];
+shared vec4 sl4[64];
+shared float red[256];
 shared float sel_p[256];
 void main() {
     uint b = gl_WorkGroupID.y;
     uint e = gl_LocalInvocationID.x;
     uint lg_off = b * pc.n_exp;
     uint out_off = b * pc.n_used;
-    if (e < pc.n_exp) { float lv = logits[lg_off + e]; sl[e] = isnan(lv) ? -3.402823466e38 : lv; } // NaN ranks last
+    float lv = -3.402823466e38; // padding ranks last
+    if (e < pc.n_exp) { lv = logits[lg_off + e]; lv = isnan(lv) ? -3.402823466e38 : lv; } // NaN ranks last
+    red[e] = lv;
     barrier();
-    float mx = sl[0];
-    for (uint o = 1u; o < pc.n_exp; o++) mx = max(mx, sl[o]);
+    float v = lv;
+    uint nq = (pc.n_exp + 3u) >> 2;
+    // vec4 view of the logits for the rank loop
+    if (e < 64u) sl4[e] = vec4(red[4u * e], red[4u * e + 1u], red[4u * e + 2u], red[4u * e + 3u]);
+    barrier();
+    // max over the experts: tree reduction in place (sl4 holds the values for the rank loop)
+    for (uint st = 128u; st > 0u; st >>= 1) {
+        if (e < st) red[e] = max(red[e], red[e + st]);
+        barrier();
+    }
+    float mx = red[0];
     uint rank = 0xFFFFFFFFu;
     float p = 0.0;
     if (e < pc.n_exp) {
-        float v = sl[e];
         p = exp(v - mx);
-        rank = 0u;
-        for (uint o = 0u; o < pc.n_exp; o++) {
-            float u = sl[o];
-            rank += (u > v || (u == v && o < e)) ? 1u : 0u;
+        uint r = 0u;
+        for (uint q = 0u; q < nq; q++) {
+            vec4 u = sl4[q];
+            uint o = q << 2;
+            r += (u.x > v || (u.x == v && o < e) ? 1u : 0u)
+               + (u.y > v || (u.y == v && o + 1u < e) ? 1u : 0u)
+               + (u.z > v || (u.z == v && o + 2u < e) ? 1u : 0u)
+               + (u.w > v || (u.w == v && o + 3u < e) ? 1u : 0u);
         }
+        rank = r;
         if (rank < pc.n_used) {
             ids[out_off + rank] = e;
             sel_p[rank] = p;

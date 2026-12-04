@@ -1,0 +1,36 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Wide BF16 matvec (single token): one 256-thread workgroup per output row, 128-bit loads of the row and the
+// activation. For matrices with a long k and few rows (Qwen4 hyper-connection `down`, 260 x 8192), where the
+// 4-rows-per-workgroup kernels leave most of the GPU idle.
+// Requires: 16-byte aligned w_off and row_bytes, x_off % 4 == 0, k % 2048 == 0.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint w_off; uint x_off; uint y_off; uint k; uint m; uint row_bytes; } pc;
+shared float sm[8];
+float bf(uint v, bool hi) { return uintBitsToFloat(hi ? (v & 0xffff0000u) : (v << 16)); }
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint base = (pc.w_off + row * pc.row_bytes) >> 4;
+    uint xb = pc.x_off >> 2;
+    uint nv = pc.k >> 3; // uvec4 (8 bf16) per row
+    float acc = 0.0;
+    for (uint i = tid; i < nv; i += 256u) {
+        uvec4 wv = w[base + i];
+        vec4 xa = x4[xb + 2u * i];
+        vec4 xc = x4[xb + 2u * i + 1u];
+        acc += bf(wv.x, false) * xa.x + bf(wv.x, true) * xa.y + bf(wv.y, false) * xa.z + bf(wv.y, true) * xa.w
+             + bf(wv.z, false) * xc.x + bf(wv.z, true) * xc.y + bf(wv.w, false) * xc.z + bf(wv.w, true) * xc.w;
+    }
+    float s32 = subgroupClusteredAdd(acc, 32u);
+    if ((tid & 31u) == 0u) sm[tid >> 5] = s32;
+    barrier();
+    if (tid == 0u) {
+        float t = 0.0;
+        for (uint j = 0u; j < 8u; j++) t += sm[j];
+        y[pc.y_off + row] = t;
+    }
+}

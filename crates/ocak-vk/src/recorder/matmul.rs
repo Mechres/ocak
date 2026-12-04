@@ -6,6 +6,19 @@ impl<'a> Recorder<'a> {
         if self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, 1) {
             return;
         }
+        // Wide BF16 matrices with few rows (Qwen4 hyper-connection `down`): one workgroup per row.
+        if ty == WType::BF16 && k.is_multiple_of(2048) && w_off.is_multiple_of(16) && x_off.is_multiple_of(4) {
+            let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k)];
+            self.dispatch_raw(
+                &self.ctx.pipelines.qmv_bf16_wg,
+                &[w.buf, x.buf, y.buf],
+                bytemuck::cast_slice(&pc),
+                m,
+                1,
+                1,
+            );
+            return;
+        }
         // Same kernel as the 2..8-token path (qmm) so MTP verification reproduces single-token
         // decode bit for bit (speculative decoding stays lossless). Large matrices already take
         // the int8 path above; this only affects small / Q8_0 ones.

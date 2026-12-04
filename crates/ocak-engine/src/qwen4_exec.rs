@@ -1111,6 +1111,12 @@ impl Qwen4Exec {
     pub(crate) fn weights(&self) -> (&[Layer], &Mat, &Hc) {
         (&self.layers, &self.output, &self.head)
     }
+    /// `(conv kernel, dilation, PLE embedding width)` when the model has n-gram PLE embeddings.
+    pub(crate) fn ple_params(&self) -> Option<(usize, usize, usize)> {
+        let h = self.ple_hash.as_ref()?;
+        let dim = self.layers.iter().find_map(|l| l.ple.as_ref()).map_or(0, |p| p.key.k());
+        Some((h.conv_kernel, h.ngram, dim))
+    }
     pub(crate) fn n_expert_used(&self) -> (usize, usize) {
         (self.n_expert, self.n_used)
     }
@@ -1153,10 +1159,6 @@ impl Qwen4Exec {
         } else {
             None
         })
-    }
-
-    pub(crate) fn ple_apply_at(&mut self, il: usize, res: &mut [f32], emb: &[f32]) {
-        self.ple_apply(il, res, emb);
     }
 
     /// Routed-expert half of the MoE for layer `il` given the router logits (CPU).

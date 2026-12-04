@@ -71,12 +71,51 @@ impl<'a> Recorder<'a> {
             eps.to_bits(),
             x_stride,
             out_stride,
+            0,
         ];
         self.dispatch_raw(
             &self.ctx.pipelines.rms_norm,
             &[x.buf, w.buf, out.buf],
             bytemuck::cast_slice(&pc),
             1,
+            batch,
+            1,
+        );
+    }
+
+    /// Like `rms_norm_batch_io` over `groups` consecutive `n`-float groups per row, each with its own `n` weights
+    /// (`w` advances by `n` per group; offsets are those of group 0).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_groups_io(
+        &mut self,
+        x: &Buffer,
+        x_off: u64,
+        x_stride: u32,
+        w: &Buffer,
+        w_off: u64,
+        out: &Buffer,
+        out_off: u64,
+        out_stride: u32,
+        n: u32,
+        eps: f32,
+        batch: u32,
+        groups: u32,
+    ) {
+        let pc = [
+            off_u32(x_off),
+            off_u32(w_off),
+            off_u32(out_off),
+            n,
+            eps.to_bits(),
+            x_stride,
+            out_stride,
+            if groups > 1 { n } else { 0 },
+        ];
+        self.dispatch_raw(
+            &self.ctx.pipelines.rms_norm,
+            &[x.buf, w.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            groups,
             batch,
             1,
         );
@@ -800,6 +839,44 @@ impl<'a> Recorder<'a> {
             &[xn.buf, gate.buf, mixed.buf],
             bytemuck::cast_slice(&pc),
             n.div_ceil(256),
+            batch,
+            1,
+        );
+    }
+
+    /// Qwen4 PLE gate: `g[t][s][:] = value[t][:] * sigmoid(signed-sqrt(dot(keyn, queryn) / sqrt(n)))` for `batch` tokens of `hc` streams.
+    pub fn ple_gate(&mut self, keyn: &Buffer, queryn: &Buffer, value: &Buffer, g: &Buffer, n: u32, hc: u32, batch: u32) {
+        let pc = [n, hc];
+        self.dispatch_raw(
+            &self.ctx.pipelines.ple_gate,
+            &[keyn.buf, queryn.buf, value.buf, g.buf],
+            bytemuck::cast_slice(&pc),
+            hc,
+            batch,
+            1,
+        );
+    }
+
+    /// Qwen4 PLE dilated depthwise conv over `[hist (hl rows); cur (batch rows)]` plus the residual update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_conv(
+        &mut self,
+        hist: &Buffer,
+        cur: &Buffer,
+        w: &Buffer,
+        g: &Buffer,
+        res: &Buffer,
+        ch: u32,
+        kern: u32,
+        dil: u32,
+        batch: u32,
+    ) {
+        let pc = [ch, kern, dil, (kern - 1) * dil];
+        self.dispatch_raw(
+            &self.ctx.pipelines.ple_conv,
+            &[hist.buf, cur.buf, w.buf, g.buf, res.buf],
+            bytemuck::cast_slice(&pc),
+            ch.div_ceil(256),
             batch,
             1,
         );

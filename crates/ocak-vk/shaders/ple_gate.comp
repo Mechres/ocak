@@ -1,0 +1,30 @@
+#version 460
+// Qwen4 PLE gate. One workgroup per (stream s, token t):
+//   sc = dot(keyn[t][s], queryn[t][s]) / sqrt(n); gate = sigmoid(sign(sc) * sqrt(max(|sc|, 1e-6)))
+//   g[t][s][d] = value[t][d] * gate
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer K { float keyn[]; };
+layout(set = 0, binding = 1) readonly buffer Q { float queryn[]; };
+layout(set = 0, binding = 2) readonly buffer V { float value[]; };
+layout(set = 0, binding = 3) writeonly buffer G { float g[]; };
+layout(push_constant) uniform PC { uint n; uint hc; } pc;
+shared float red[256];
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = (t * pc.hc + s) * pc.n;
+    float acc = 0.0;
+    for (uint d = lid; d < pc.n; d += 256u) acc += keyn[base + d] * queryn[base + d];
+    red[lid] = acc;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1) {
+        if (lid < st) red[lid] += red[lid + st];
+        barrier();
+    }
+    float sc = red[0] / sqrt(float(pc.n));
+    float mag = sqrt(max(abs(sc), 1e-6));
+    float sg = sc > 0.0 ? 1.0 : (sc < 0.0 ? -1.0 : 0.0);
+    float gate = 1.0 / (1.0 + exp(-sg * mag));
+    for (uint d = lid; d < pc.n; d += 256u) g[base + d] = value[t * pc.n + d] * gate;
+}

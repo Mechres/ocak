@@ -86,7 +86,19 @@ struct GExp {
     cache: Option<crate::expert_cache::ExpertCache>,
 }
 
+/// Per-token embedding (PLE) layer on the device: low-rank key/value projections of the n-gram embedding gate the
+/// residual streams, plus a dilated depthwise conv over the history of earlier normalized vectors.
+struct GPle {
+    key: GMat,
+    value: GMat,
+    norm_key: Buffer,
+    norm_query: Buffer,
+    norm_conv: Buffer,
+    conv: Buffer,
+}
+
 struct GLayer {
+    ple: Option<GPle>,
     exp: Option<GExp>,
     hc_attn: GHc,
     hc_ffn: GHc,
@@ -99,6 +111,16 @@ struct GLayer {
 }
 
 struct Bufs {
+    ple_e: Buffer,
+    ple_key: Buffer,
+    ple_keyn: Buffer,
+    ple_qn: Buffer,
+    ple_val: Buffer,
+    ple_g: Buffer,
+    ple_nrm: Buffer,
+    /// The last `(kern - 1) * dil` normalized PLE vectors before the current chunk, oldest first (zero when missing).
+    ple_hist: Buffer,
+    ple_tmp: Buffer,
     res: Buffer,
     xn: Buffer,
     li: Buffer,
@@ -173,6 +195,8 @@ pub struct Qwen4VkExec {
     logits: Vec<f32>,
     hidden: Vec<f32>,
     ple_layer: Option<usize>,
+    /// PLE conv kernel and dilation (1, 1 without PLE).
+    ple_conv: (u32, u32),
     n_vocab: usize,
 }
 
@@ -463,7 +487,19 @@ impl Qwen4VkExec {
                     })
                 }
             };
+            let ple = match &l.ple {
+                Some(p) => Some(GPle {
+                    key: upload_mat(&ctx, &g, &p.key)?,
+                    value: upload_mat(&ctx, &g, &p.value)?,
+                    norm_key: upload_f32(&ctx, &p.norm_key)?,
+                    norm_query: upload_f32(&ctx, &p.norm_query)?,
+                    norm_conv: upload_f32(&ctx, &p.norm_conv)?,
+                    conv: upload_f32(&ctx, &p.conv)?,
+                }),
+                None => None,
+            };
             layers.push(GLayer {
+                ple,
                 exp,
                 hc_attn: upload_hc(&ctx, &g, &l.hc_attn)?,
                 hc_ffn: upload_hc(&ctx, &g, &l.hc_ffn)?,
@@ -493,10 +529,21 @@ impl Qwen4VkExec {
         let conv_ch = 2 * kh * sd + vh * sd;
         let (n_exp, n_used) = cpu.n_expert_used();
         let p = PB;
+        let (ple_kern, ple_dil, ple_dim) = cpu.ple_params().unwrap_or((1, 1, 0));
+        let ple_hist_rows = (ple_kern - 1) * ple_dil;
         let b = Bufs {
             res: z(p * hc * n)?,
             xn: z(p * hc * n)?,
             li: z(p * (hc * n).min(512))?,
+            ple_e: z(p * ple_dim)?,
+            ple_key: z(p * hc * n)?,
+            ple_keyn: z(p * hc * n)?,
+            ple_qn: z(p * hc * n)?,
+            ple_val: z(p * n)?,
+            ple_g: z(p * hc * n)?,
+            ple_nrm: z(p * hc * n)?,
+            ple_hist: z(ple_hist_rows * hc * n)?,
+            ple_tmp: z(ple_hist_rows * hc * n)?,
             lo: z(p * 256)?,
             inj_a: z(p * 4)?,
             inj_f: z(p * 4)?,
@@ -578,6 +625,7 @@ impl Qwen4VkExec {
             logits: vec![0.0; n_vocab],
             hidden: vec![0.0; n],
             ple_layer,
+            ple_conv: (ple_kern as u32, ple_dil as u32),
             n_vocab,
         })
     }
@@ -598,10 +646,7 @@ impl Qwen4VkExec {
         let (eps, _) = self.cpu.eps_base();
         let b = &self.b;
         let (nn, st) = (n as u32, streams as u32);
-        for s in 0..streams {
-            let off = (s * n) as u64;
-            rec.rms_norm_batch_io(&b.res, off, st * nn, &hc.norm, off, &b.xn, off, st * nn, nn, eps, bt);
-        }
+        rec.rms_norm_groups_io(&b.res, 0, st * nn, &hc.norm, 0, &b.xn, 0, st * nn, nn, eps, bt, st);
         rec.barrier();
         Self::mm(rec, &hc.down, 0, hc.down.m, &b.xn, &b.li, bt);
         rec.barrier();
@@ -611,6 +656,40 @@ impl Qwen4VkExec {
         Self::mm(rec, &hc.up, 0, hc.up.m, &b.lo, &b.gate, bt);
         rec.barrier();
         rec.hc_gate_mix_batch(&b.xn, &b.gate, &b.mixed, nn, st, bt);
+        rec.barrier();
+    }
+
+    /// PLE layer on the GPU for `bt` tokens (their embeddings are in `b.ple_e`): updates `res` and the conv history.
+    fn rec_ple(&self, rec: &mut ocak_vk::Recorder<'_>, p: &GPle, bt: u32) {
+        let (n, streams, _, _, _, _) = self.cpu.dims();
+        let (eps, _) = self.cpu.eps_base();
+        let b = &self.b;
+        let (nn, st) = (n as u32, streams as u32);
+        let ch = nn * st;
+        let (kern, dil) = self.ple_conv;
+        let hl = (kern - 1) * dil;
+        Self::mm(rec, &p.key, 0, p.key.m, &b.ple_e, &b.ple_key, bt);
+        Self::mm(rec, &p.value, 0, p.value.m, &b.ple_e, &b.ple_val, bt);
+        rec.barrier();
+        rec.rms_norm_groups_io(&b.ple_key, 0, ch, &p.norm_key, 0, &b.ple_keyn, 0, ch, nn, eps, bt, st);
+        rec.rms_norm_groups_io(&b.res, 0, ch, &p.norm_query, 0, &b.ple_qn, 0, ch, nn, eps, bt, st);
+        rec.barrier();
+        rec.ple_gate(&b.ple_keyn, &b.ple_qn, &b.ple_val, &b.ple_g, nn, st, bt);
+        rec.barrier();
+        rec.rms_norm_groups_io(&b.ple_g, 0, ch, &p.norm_conv, 0, &b.ple_nrm, 0, ch, nn, eps, bt, st);
+        rec.barrier();
+        rec.ple_conv(&b.ple_hist, &b.ple_nrm, &p.conv, &b.ple_g, &b.res, ch, kern, dil, bt);
+        rec.barrier();
+        // New history = last `hl` rows of [history; chunk].
+        let rb = ch as u64 * 4;
+        if bt >= hl {
+            rec.copy_buf_region(&b.ple_nrm, (bt - hl) as u64 * rb, &b.ple_hist, 0, hl as u64 * rb);
+        } else {
+            let keep = (hl - bt) as u64 * rb;
+            rec.copy_buf_region(&b.ple_hist, bt as u64 * rb, &b.ple_tmp, 0, keep);
+            rec.copy_buf_region(&b.ple_tmp, 0, &b.ple_hist, 0, keep);
+            rec.copy_buf_region(&b.ple_nrm, 0, &b.ple_hist, keep, bt as u64 * rb);
+        }
         rec.barrier();
     }
 
@@ -1021,6 +1100,13 @@ impl Qwen4VkExec {
         ctx.upload(&self.b.pos3_all, (pos0 * 12) as u64, bytemuck::cast_slice(&triples))
             .map_err(be)?;
         ctx.upload(&self.b.res, 0, bytemuck::cast_slice(&res)).map_err(be)?;
+        if self.ple_layer.is_some() {
+            let mut pe = Vec::with_capacity(tokens.len() * ple_embs.first().and_then(|e| e.as_ref()).map_or(0, |e| e.len()));
+            for e in &ple_embs {
+                pe.extend_from_slice(e.as_deref().unwrap_or(&[]));
+            }
+            ctx.upload(&self.b.ple_e, 0, bytemuck::cast_slice(&pe)).map_err(be)?;
+        }
         let n_layers = self.layers.len();
         let n_exp = self.cpu.n_expert_used().0;
         let mut ffn_in = vec![0f32; tokens.len() * n];
@@ -1039,21 +1125,8 @@ impl Qwen4VkExec {
                 rec.barrier();
                 pending_cpu = false;
             }
-            if self.ple_layer == Some(il) {
-                let mut host = vec![0f32; tokens.len() * streams * n];
-                laps[2] = t_start.elapsed().as_secs_f64(); // first layers recorded
-                rec.finish_and_read(&mut [(&self.b.res, 0, bytemuck::cast_slice_mut(&mut host))])
-                    .map_err(be)?;
-                laps[3] = t_start.elapsed().as_secs_f64(); // GPU ran layers before PLE
-                for (t, pe) in ple_embs.iter().enumerate() {
-                    if let Some(pe) = pe {
-                        self.cpu.ple_apply_at(il, &mut host[t * streams * n..(t + 1) * streams * n], pe);
-                    }
-                }
-                laps[4] = t_start.elapsed().as_secs_f64(); // CPU PLE
-                ctx.upload(&self.b.res, 0, bytemuck::cast_slice(&host)).map_err(be)?;
-                rec = ctx.try_begin().map_err(be)?;
-                laps[5] = t_start.elapsed().as_secs_f64();
+            if let Some(p) = &l.ple {
+                self.rec_ple(&mut rec, p, bt);
             }
             self.rec_hc_mix(&mut rec, &l.hc_attn, &self.b.inj_a, bt);
             match &l.mixer {
@@ -1155,15 +1228,16 @@ impl Qwen4VkExec {
                         );
                     }
                     let a = |i: usize| acc[i] / *cnt as f64 * 1e3;
+                    let (d, bar) = (
+                        ocak_vk::DISPATCHES.swap(0, std::sync::atomic::Ordering::Relaxed),
+                        ocak_vk::BARRIERS.swap(0, std::sync::atomic::Ordering::Relaxed),
+                    );
+                    eprintln!("dispatches/token {:.0}, barriers/token {:.0}", d as f64 / 32.0, bar as f64 / 32.0);
                     eprintln!(
-                        "prof/token ms: cpu-embed {:.2} | upload {:.2} | record-to-ple {:.2} | gpu-to-ple {:.2} | cpu-ple {:.2} | ple-upload {:.2} | record-rest {:.2} | gpu-rest+readback {:.2} | total {:.2}",
+                        "prof/token ms: cpu-embed {:.2} | upload {:.2} | record {:.2} | gpu+readback {:.2} | total {:.2}",
                         a(0),
                         a(1) - a(0),
-                        a(2) - a(1),
-                        a(3) - a(2),
-                        a(4) - a(3),
-                        a(5) - a(4),
-                        a(6) - a(5),
+                        a(6) - a(1),
                         a(7) - a(6),
                         a(7)
                     );
@@ -1192,6 +1266,9 @@ impl Executor for Qwen4VkExec {
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
         self.cpu.reset_state();
+        self.ctx
+            .upload(&self.b.ple_hist, 0, &vec![0u8; self.b.ple_hist.size() as usize])
+            .map_err(be)?;
         for l in &self.layers {
             if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
                 for st in [conv_state, ssm_state] {
@@ -1277,7 +1354,15 @@ impl Executor for Qwen4VkExec {
 
     /// Whole-sequence state for prefix reuse: token history, PLE conv history, DeltaNet conv/SSM states.
     fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
-        let (toks, hist) = self.cpu.cpu_snapshot();
+        let (toks, _) = self.cpu.cpu_snapshot();
+        let (n, streams, _, _, _, _) = self.cpu.dims();
+        let hl = ((self.ple_conv.0 - 1) * self.ple_conv.1) as usize;
+        let mut hist = vec![0f32; if self.ple_layer.is_some() { hl * streams * n } else { 0 }];
+        if !hist.is_empty() {
+            self.ctx
+                .download(&self.b.ple_hist, 0, bytemuck::cast_slice_mut(&mut hist))
+                .map_err(be)?;
+        }
         let mut out = Vec::new();
         out.extend_from_slice(&(toks.len() as u64).to_le_bytes());
         out.extend_from_slice(bytemuck::cast_slice(&toks));
@@ -1341,7 +1426,10 @@ impl Executor for Qwen4VkExec {
                 }
             }
         }
-        self.cpu.cpu_restore(toks, &hist);
+        if !hist.is_empty() {
+            self.ctx.upload(&self.b.ple_hist, 0, bytemuck::cast_slice(&hist)).map_err(be)?;
+        }
+        self.cpu.cpu_restore(toks, &[]);
         Ok(true)
     }
 

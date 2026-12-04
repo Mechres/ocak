@@ -1,0 +1,26 @@
+#version 460
+// Qwen4 PLE dilated depthwise conv + residual update. `hist` holds the H = (kern-1)*dil normalized vectors
+// before this chunk (oldest first), `cur` the chunk's own normalized vectors:
+//   conv[t][c] = silu(sum_k w[c][k] * x(t - (kern-1-k)*dil)[c]);  res[t][c] += g[t][c] + conv[t][c]
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer H { float hist[]; };
+layout(set = 0, binding = 1) readonly buffer C { float cur[]; };
+layout(set = 0, binding = 2) readonly buffer W { float w[]; };
+layout(set = 0, binding = 3) readonly buffer G { float g[]; };
+layout(set = 0, binding = 4) buffer R { float res[]; };
+layout(push_constant) uniform PC { uint ch; uint kern; uint dil; uint hl; } pc;
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    if (c >= pc.ch) return;
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.kern; k++) {
+        uint back = (pc.kern - 1u - k) * pc.dil;
+        uint r = pc.hl + t - back; // row in [history ; chunk]
+        float x = r < pc.hl ? hist[r * pc.ch + c] : cur[(r - pc.hl) * pc.ch + c];
+        acc += w[c * pc.kern + k] * x;
+    }
+    float sil = acc / (1.0 + exp(-acc));
+    uint i = t * pc.ch + c;
+    res[i] += g[i] + sil;
+}
