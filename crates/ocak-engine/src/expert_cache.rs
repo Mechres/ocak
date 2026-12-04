@@ -115,9 +115,27 @@ impl ExpertCache {
         srcs: &[&Buffer],
         slice_bytes: &[u64],
     ) {
+        self.record_with(rec, ids, slot_ids, misses, count, n_expert, srcs, slice_bytes, |_| {});
+    }
+
+    /// `record`, calling `mid` right after the lookup's barrier so independent work can share the copies' phase.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with(
+        &self,
+        rec: &mut Recorder<'_>,
+        ids: &Buffer,
+        slot_ids: &Buffer,
+        misses: &Buffer,
+        count: u32,
+        n_expert: u32,
+        srcs: &[&Buffer],
+        slice_bytes: &[u64],
+        mid: impl FnOnce(&mut Recorder<'_>),
+    ) {
         debug_assert!(count as usize <= MAX_IDS && srcs.len() == self.bufs.len());
         rec.moe_cache_resolve(ids, &self.state, slot_ids, misses, count, n_expert, self.slots);
         rec.barrier();
+        mid(rec);
         // The fill shader copies two tensors per dispatch.
         for i in (0..srcs.len()).step_by(2) {
             let v0 = (slice_bytes[i] / 16) as u32;

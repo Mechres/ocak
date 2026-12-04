@@ -896,13 +896,19 @@ impl Qwen4VkExec {
     }
 
     /// Router logits and the shared expert (gated) for the FFN input in `mixed`.
-    fn rec_ffn_dense(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, bt: u32) {
+    /// Router and shared-expert input projections (one phase).
+    fn rec_ffn_in(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, bt: u32) {
         let b = &self.b;
         Self::mm(rec, &l.router, 0, l.router.m, &b.mixed, &b.router, bt);
         Self::mm(rec, &l.gate_sh, 0, l.gate_sh.m, &b.mixed, &b.sh_g, bt);
         Self::mm(rec, &l.up_sh, 0, l.up_sh.m, &b.mixed, &b.sh_u, bt);
         Self::mm(rec, &l.sg, 0, l.sg.m, &b.mixed, &b.sg, bt);
         rec.barrier();
+    }
+
+    fn rec_ffn_dense(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, bt: u32) {
+        let b = &self.b;
+        self.rec_ffn_in(rec, l, bt);
         rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         rec.barrier();
         Self::mm(rec, &l.down_sh, 0, l.down_sh.m, &b.sh_mid, &b.sh_out, bt);
@@ -913,12 +919,18 @@ impl Qwen4VkExec {
 
     /// Routed experts on the GPU: router top-k, gate/up/down, weighted sum into `moe_up`. Prefill-sized batches use
     /// the expert-grouped matmuls (host-resident layers are first copied wholesale into the VRAM staging buffers).
-    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32, il: usize) {
+    /// With `sh` (decode only, after `rec_ffn_in`) the shared expert's remaining steps are recorded inside the routed
+    /// experts' barrier phases instead of before them, so they overlap the router, lookup and PCIe copies.
+    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32, il: usize, sh: Option<&GLayer>) {
         let b = &self.b;
+        debug_assert!(sh.is_none() || bt == 1);
         let (n_exp, n_used) = self.cpu.n_expert_used();
         let (n, _, _, _, _, _) = self.cpu.dims();
         let (n_exp, n_used, ne) = (n_exp as u32, n_used as u32, n as u32);
         let n_ffe = e.gate.m;
+        if let Some(l) = sh {
+            rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, l.gate_sh.m);
+        }
         rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
         rec.barrier();
         if let (Some((buf, _)), 1) = (&self.trace, bt) {
@@ -976,8 +988,12 @@ impl Qwen4VkExec {
                 .cache
                 .as_ref()
                 .filter(|c| (bt * n_used) as usize <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
+            if let Some(l) = sh {
+                Self::mm(rec, &l.down_sh, 0, l.down_sh.m, &b.sh_mid, &b.sh_out, 1);
+            }
+            let mut sh_done = false;
             if let Some(c) = cached {
-                c.record(
+                c.record_with(
                     rec,
                     &b.top_ids,
                     &b.cache_ids,
@@ -986,7 +1002,13 @@ impl Qwen4VkExec {
                     n_exp,
                     &[&e.gate.buf, &e.up.buf, &e.down.buf],
                     &[e.g_slice, e.u_slice, e.d_slice],
+                    |rec| {
+                        if let Some(l) = sh {
+                            rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, 1);
+                        }
+                    },
                 );
+                sh_done = true;
             }
             let (ids, wg, wu, wd) = match cached {
                 Some(c) => (&b.cache_ids, &c.bufs[0], &c.bufs[1], &c.bufs[2]),
@@ -1027,6 +1049,10 @@ impl Qwen4VkExec {
                 );
             }
             rec.barrier();
+            if let (Some(l), false) = (sh, sh_done) {
+                // Uncached layer: the shared expert's down projection ran with the gate/up matvecs.
+                rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, 1);
+            }
             rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
             rec.barrier();
             for t in 0..bt {
@@ -1143,10 +1169,15 @@ impl Qwen4VkExec {
                 break; // nothing after the last mixer feeds the state
             }
             self.rec_hc_mix(&mut rec, &l.hc_ffn, &self.b.inj_f, bt);
-            self.rec_ffn_dense(&mut rec, l, bt);
+            let fused = bt == 1 && l.exp.is_some();
+            if fused {
+                self.rec_ffn_in(&mut rec, l, bt);
+            } else {
+                self.rec_ffn_dense(&mut rec, l, bt);
+            }
             match &l.exp {
                 Some(e) => {
-                    self.rec_routed(&mut rec, e, bt, il);
+                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l));
                     rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, bt * nn);
                     rec.barrier();
                     rec.hc_combine_batch(&self.b.res, &self.b.sh_out, &self.b.inj_f, nn, st, bt);

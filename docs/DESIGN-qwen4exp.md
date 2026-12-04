@@ -38,7 +38,7 @@ shaders), DeltaNet (existing conv/step kernels, sigmoid-gated norm in `gated_rms
 (`split_qg`, partial rotary, paged Q8 KV), router (`moe_topk_softmax`), shared expert and routed experts through the
 indexed matvecs. The Q4_K_M experts are 18.7 GiB: 13 layers fit in VRAM, 27 sit in host-visible (GTT) memory that the
 GPU reads over PCIe, so the whole model is GPU-resident on a 12 GB card with 16 GiB of GTT. Greedy output matches
-llama.cpp ("The capital of France is" -> "Paris. The capital of Germany is Berlin. ..."). Decode is about 55 tok/s (57 on a short repetitive prompt) with GPU PLE, the fused grouped norms, a faster router top-k and a one-workgroup-per-row BF16 matvec for the hyper-connection `down`, on top of the per-layer VRAM expert caches (27 without them; hit rate about 78%) and the parallel PLE row gather (25-29 before)
+llama.cpp ("The capital of France is" -> "Paris. The capital of Germany is Berlin. ..."). Decode is about 55-59 tok/s with GPU PLE, the fused grouped norms, a faster router top-k and a one-workgroup-per-row BF16 matvec for the hyper-connection `down`, on top of the per-layer VRAM expert caches (27 without them; hit rate about 78%) and the parallel PLE row gather (25-29 before)
 (CPU reference: 2.6); the dense layers take about 35 ms per token, the rest is expert reads.
 
 ## Chat template
