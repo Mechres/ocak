@@ -952,6 +952,8 @@ impl NativeEngine {
         }
         self.pager.clear();
         self.rec.clear();
+        self.linear_cached.clear();
+        self.linear_snap = None;
         self.pager_epoch = self.pager_epoch.wrapping_add(1);
         self.kv_cache_loaded = false;
         self.kv_file = None;

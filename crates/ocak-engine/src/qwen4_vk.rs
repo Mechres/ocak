@@ -468,6 +468,8 @@ impl Qwen4VkExec {
         }
         let (mut vram_used, mut gtt_used) = (0u64, 0u64);
         let (mut n_vram, mut n_gtt, mut n_cpu, mut n_cached) = (0usize, 0usize, 0usize, 0usize);
+        // Staging must fit the largest host-resident layer (mixed-quant GGUFs differ per layer).
+        let mut stage_max = [0u64; 3];
         for (il, l) in layers_w.iter().enumerate() {
             if l.ple.is_some() {
                 ple_layer = Some(il);
@@ -550,6 +552,9 @@ impl Qwen4VkExec {
                     if gtt {
                         gtt_used += bytes;
                         n_gtt += 1;
+                        for (m, t) in stage_max.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
+                            *m = (*m).max(t.info.n_bytes);
+                        }
                     } else {
                         vram_used += bytes;
                         n_vram += 1;
@@ -687,12 +692,8 @@ impl Qwen4VkExec {
             kv,
         };
         let stage = if n_gtt > 0 {
-            let (e0, mk) = (&layers_w[0].ffn, |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be));
-            Some([
-                mk(e0.gate_exps.info.n_bytes)?,
-                mk(e0.up_exps.info.n_bytes)?,
-                mk(e0.down_exps.info.n_bytes)?,
-            ])
+            let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
+            Some([mk(stage_max[0])?, mk(stage_max[1])?, mk(stage_max[2])?])
         } else {
             None
         };
@@ -790,6 +791,15 @@ impl Qwen4VkExec {
             },
         };
         let f = &l.ffn;
+        if let Some(st) = &self.stage {
+            if [&f.gate_exps, &f.up_exps, &f.down_exps]
+                .iter()
+                .zip(st)
+                .any(|(t, b)| t.info.n_bytes > b.size())
+            {
+                return Err(EngineError::Unsupported("MTP block experts larger than the staging buffers".into()));
+            }
+        }
         let gate = upload_experts(&ctx, mg, &f.gate_exps, true)?;
         let up = upload_experts(&ctx, mg, &f.up_exps, true)?;
         let down = upload_experts(&ctx, mg, &f.down_exps, true)?;

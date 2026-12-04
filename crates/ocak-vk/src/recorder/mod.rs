@@ -34,6 +34,16 @@ pub(crate) fn off_u32(v: u64) -> u32 {
 pub static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+impl Drop for Recorder<'_> {
+    fn drop(&mut self) {
+        // A recording abandoned after `split()` (error / panic) leaves the first part in flight; buffers dropped next
+        // must not be freed under it.
+        if self.exec.split_pending {
+            self.ctx.drain_async(&mut self.exec);
+        }
+    }
+}
+
 impl<'a> Recorder<'a> {
     /// Enable / disable the integer-dot prefill matmul for this recording (default: on unless
     /// OCAK_MMQ=0).
