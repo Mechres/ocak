@@ -707,9 +707,22 @@ impl<'a> Recorder<'a> {
             0,
         );
     }
+    /// Whether `attention_prefill` has a flash kernel for this shape above head_dim 256 (the 512-wide build).
+    pub fn prefill_flash_wide(&self, n_heads: u32, n_kv_heads: u32, head_dim: u32) -> bool {
+        let group = n_heads / n_kv_heads.max(1);
+        attn_prefill_512_enabled()
+            && self.attn_softcap <= 0.0
+            && head_dim > 256
+            && head_dim <= 512
+            && head_dim.is_multiple_of(2)
+            && n_heads.is_multiple_of(n_kv_heads.max(1))
+            && group >= 1
+            && group <= 32
+    }
+
     /// Flash-style causal prefill attention (attention_prefill.comp) for queries at pos..pos+batch:
     /// each workgroup stages K/V tiles once for group * (64 / group) query rows of one KV head.
-    /// Falls back to `attention_batch` when head_dim > 256 or the GQA group exceeds 64.
+    /// Falls back to `attention_batch` when head_dim > 512 or the GQA group exceeds the row count (64; 32 above 256).
     pub fn attention_prefill(
         &mut self,
         q: &Buffer,
@@ -748,6 +761,8 @@ impl<'a> Recorder<'a> {
             return;
         }
         let group = n_heads / n_kv_heads.max(1);
+        // Query rows per workgroup: 64, or 32 for the 512-wide build.
+        let rows = if head_dim > 256 { 32 } else { 64 };
         let pipe = match head_dim {
             0..=128 => self
                 .ctx
@@ -761,6 +776,7 @@ impl<'a> Recorder<'a> {
                 .attention_prefill_256_f2
                 .as_ref()
                 .unwrap_or(&self.ctx.pipelines.attention_prefill_256),
+            257..=512 if attn_prefill_512_enabled() => &self.ctx.pipelines.attention_prefill_512,
             _ => {
                 self.attention_batch(
                     q,
@@ -781,7 +797,7 @@ impl<'a> Recorder<'a> {
                 return;
             }
         };
-        if group == 0 || group > 64 || !n_heads.is_multiple_of(n_kv_heads) || !head_dim.is_multiple_of(2) {
+        if group == 0 || group > rows || !n_heads.is_multiple_of(n_kv_heads) || !head_dim.is_multiple_of(2) {
             self.attention_batch(
                 q,
                 q_off,
@@ -817,7 +833,7 @@ impl<'a> Recorder<'a> {
             &[q.buf, kv.buf, page_table.buf, out.buf],
             bytemuck::cast_slice(&pc),
             n_kv_heads,
-            batch.div_ceil(64 / group),
+            batch.div_ceil(rows / group),
             1,
         );
     }

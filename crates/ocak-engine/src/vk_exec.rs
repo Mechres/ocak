@@ -3430,7 +3430,7 @@ impl VkExec {
                         );
                         rec.barrier();
                     }
-                    if hd > 256 && batch >= 16 {
+                    if hd > 256 && batch >= 16 && !rec.prefill_flash_wide(nh, *n_head_kv, hd) {
                         rec.attention_wide(
                             &self.q,
                             0,
@@ -3447,7 +3447,7 @@ impl VkExec {
                             *sliding_window,
                             batch,
                         );
-                    } else if batch >= 16 && hd <= 256 {
+                    } else if batch >= 16 {
                         rec.attention_prefill(
                             &self.q,
                             0,

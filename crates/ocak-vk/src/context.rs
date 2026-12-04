@@ -96,6 +96,12 @@ pub(crate) fn attn_split_min_tokens() -> u32 {
     })
 }
 /// Tokens per split-K chunk.
+/// Flash prefill attention for head_dim 257..=512 (Gemma 4 global layers) is on unless OCAK_ATTN_PREFILL_512=0.
+pub(crate) fn attn_prefill_512_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_ATTN_PREFILL_512").map(|v| v != "0").unwrap_or(true))
+}
+
 /// GQA split-K decode attention (attention_split_gqa.comp) is on unless OCAK_ATTN_GQA=0.
 pub(crate) fn attn_gqa_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

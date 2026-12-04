@@ -113,6 +113,7 @@ pub(crate) struct Pipelines {
     pub(crate) mla_attn_prefill_f2: Option<PipelineBundle>,
     pub(crate) attention_prefill_128: PipelineBundle,
     pub(crate) attention_prefill_256: PipelineBundle,
+    pub(crate) attention_prefill_512: PipelineBundle,
     pub(crate) attention_prefill_128_f2: Option<PipelineBundle>,
     pub(crate) attention_prefill_256_f2: Option<PipelineBundle>,
     pub(crate) argmax: PipelineBundle,
@@ -238,6 +239,7 @@ impl Pipelines {
             &self.inkling_attn_merge,
             &self.attention_prefill_128,
             &self.attention_prefill_256,
+            &self.attention_prefill_512,
             &self.quant_q8,
             &self.quant_q8_256,
             &self.sum_splits,
@@ -748,6 +750,12 @@ impl Pipelines {
             attention_prefill_256: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_prefill_256.spv")),
                 "attention_prefill_256",
+                4,
+                40,
+            )?,
+            attention_prefill_512: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_prefill_512.spv")),
+                "attention_prefill_512",
                 4,
                 40,
             )?,
