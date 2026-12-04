@@ -304,8 +304,11 @@ impl BatchCoordinator {
                                     done_tx,
                                 });
                             }
-                            Err(ocak_engine::EngineError::SlotsBusy) => {
-                                // No device memory for another hybrid sequence: wait for a slot to finish.
+                            Err(e @ (ocak_engine::EngineError::SlotsBusy | ocak_engine::EngineError::KvExhausted))
+                                if matches!(e, ocak_engine::EngineError::SlotsBusy) || !(live.is_empty() && pending.is_empty()) =>
+                            {
+                                // No device memory / KV pages for another sequence: wait for a slot to finish (KV exhaustion only waits
+                                // while other slots can free pages, otherwise it fails like before).
                                 {
                                     // Back to its original queue position so other models' jobs ahead of it keep theirs.
                                     let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -341,8 +344,11 @@ impl BatchCoordinator {
                             lp_sent: 0,
                             done_tx,
                         }),
-                        Err(ocak_engine::EngineError::SlotsBusy) => {
-                            // No device memory for another hybrid sequence: wait for a slot to finish.
+                        Err(e @ (ocak_engine::EngineError::SlotsBusy | ocak_engine::EngineError::KvExhausted))
+                            if matches!(e, ocak_engine::EngineError::SlotsBusy) || !(live.is_empty() && pending.is_empty()) =>
+                        {
+                            // No device memory / KV pages for another sequence: wait for a slot to finish (KV exhaustion only waits
+                            // while other slots can free pages, otherwise it fails like before).
                             {
                                 // Back to its original queue position so other models' jobs ahead of it keep theirs.
                                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());

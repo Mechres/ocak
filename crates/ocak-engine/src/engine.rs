@@ -79,7 +79,7 @@ impl NativeEngine {
     /// Structure-aware trim: keep the system message (or first message) plus the most recent
     /// user turn, dropping whole older turns. Falls back to head+tail when no template markers
     /// are found in the token stream.
-    fn fit_prompt_tokens_smart(&self, tokens: &[u32], reserve: usize) -> (Vec<u32>, usize) {
+    fn fit_prompt_tokens_smart(&self, tokens: &[u32], reserve: usize, ctx: usize) -> (Vec<u32>, usize) {
         const START_MARKERS: &[&str] = &[
             "<|im_start|>",
             "<|start_header_id|>",
@@ -91,10 +91,10 @@ impl NativeEngine {
         // Prompts that fit are left alone; once trimming is unavoidable, also free `reserve` tokens
         // for the reply (trimming to max_ctx-1 left room for a single token, so every later turn
         // of an over-long chat ended after one token with finish=length).
-        if tokens.len() < self.max_ctx {
+        if tokens.len() < ctx {
             return (tokens.to_vec(), 0);
         }
-        let limit = self.max_ctx.saturating_sub(reserve.max(1)).max(1);
+        let limit = ctx.saturating_sub(reserve.max(1)).max(1);
         let mut starts = Vec::new();
         for marker in START_MARKERS {
             let ids = self.tokenizer.encode(marker, false, true);
@@ -103,7 +103,7 @@ impl NativeEngine {
             }
         }
         if starts.is_empty() {
-            return fit_prompt_tokens(tokens, self.max_ctx, reserve);
+            return fit_prompt_tokens(tokens, ctx, reserve);
         }
         let at: Vec<usize> = tokens
             .iter()
@@ -112,7 +112,7 @@ impl NativeEngine {
             .map(|(i, _)| i)
             .collect();
         if at.len() < 3 {
-            return fit_prompt_tokens(tokens, self.max_ctx, reserve);
+            return fit_prompt_tokens(tokens, ctx, reserve);
         }
         // at[0]=system, at[1]=first user, at[last]=generation prompt, so at[last-1] starts the
         // most recent user turn.
@@ -120,7 +120,7 @@ impl NativeEngine {
         let head_end = at[1].min(head_cap);
         let mut tail_start = at[at.len() - 2];
         if tail_start <= head_end {
-            return fit_prompt_tokens(tokens, self.max_ctx, reserve);
+            return fit_prompt_tokens(tokens, ctx, reserve);
         }
         let room = limit - head_end;
         if tokens.len() - tail_start > room {
@@ -1117,13 +1117,17 @@ impl NativeEngine {
                 tokens.push(0);
             }
         }
-        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx));
+        // Each image marker later expands to its patch tokens, so trim against the context left after them (the
+        // markers of dropped turns are not kept, but the expansion check below rejects a prompt that lost one).
+        let image_extra: usize = req.images.iter().map(|i| i.main.len().saturating_sub(1)).sum();
+        let trim_ctx = self.max_ctx.saturating_sub(image_extra).max(1);
+        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx), trim_ctx);
         if dropped > 0 {
             eprintln!(
                 "ocak: prompt trimmed from {} to {} tokens (max_ctx {})",
                 dropped + tokens.len(),
                 tokens.len(),
-                self.max_ctx
+                trim_ctx
             );
         }
         let spans = if req.images.is_empty() {
@@ -2012,7 +2016,7 @@ impl NativeEngine {
                 tokens.push(0);
             }
         }
-        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx));
+        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx), self.max_ctx);
         let spans = if req.images.is_empty() {
             Vec::new()
         } else {
@@ -3641,7 +3645,7 @@ mod tests {
             "filler ".repeat(300)
         );
         let ids = eng.tokenizer.encode(&prompt, true, true);
-        let (kept, _) = eng.fit_prompt_tokens_smart(&ids, 1);
+        let (kept, _) = eng.fit_prompt_tokens_smart(&ids, 1, eng.max_ctx);
         let text = eng.tokenizer.decode(&kept);
         assert!(kept.len() <= 63, "kept {} tokens", kept.len());
         assert!(text.contains("SYS"), "system message lost: {text}");

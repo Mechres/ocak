@@ -100,6 +100,9 @@ fn up_lin(ctx: &Arc<VkContext>, g: &GgufFile, base: &str, pad_rows: bool, pad_co
     let bytes: &[u8] = if (k_pad, m_pad) == (k, m) {
         raw
     } else {
+        if raw.len() < m * k * elem {
+            return Err(EngineError::Unsupported(format!("qwen3vl vision: {base}.weight is truncated")));
+        }
         let mut v = vec![0u8; k_pad * m_pad * elem];
         for r in 0..m {
             v[r * k_pad * elem..r * k_pad * elem + k * elem].copy_from_slice(&raw[r * k * elem..(r + 1) * k * elem]);

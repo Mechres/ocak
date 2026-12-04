@@ -27,7 +27,7 @@ read. Gemma 4 12B costs about 193 KB/token (about 184 KB of it SWA) and is cappe
 ## Design
 
 1. **Two pools per executor.** Global layers keep `n_pages` (radix-managed). SWA layers get
-   `n_leases * R` pages, `R = ceil((W + prefill_chunk) / 16) + 1` (about 97 pages for W = 1024 and 512-token
+   `n_leases * R` pages, `R = ceil((W + prefill_chunk) / 16) + 2` (about 98 pages for W = 1024 and 512-token
    chunks; the chunk must fit because a prefill chunk writes its keys before attending).
 2. **Ring lease per sequence.** A sequence or slot owns one lease (a block of `R` SWA pages). Its SWA page
    table maps logical page `p` to `lease * R + (p mod R)`. The executor synthesizes the table from the lease

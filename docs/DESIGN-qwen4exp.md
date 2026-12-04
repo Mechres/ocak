@@ -106,7 +106,7 @@ kernel. The raw and pooled key caches are kept current in every chunk so a conte
 
 - HIP falls back to Vulkan.
 - Sparse attention (indexer) is implemented on both executors; see the next section.
-- No MTP (the separate `mtp-*.gguf` is not used).
+- MTP (the separate `mtp-*.gguf`, Vulkan only) is on by default with one draft per step; see the MTP head section.
 - Prefix reuse (Vulkan): the engine keeps the DeltaNet conv/SSM states, PLE history and token history taken right before the last `<|im_start|>` turn of a request and resumes the next request from it when its prompt extends that prefix (chat turns re-render the final assistant turn, so the end of the previous prompt itself is not reusable). One snapshot is kept, so a different conversation in between evicts it; KV for the prefix stays in the executor. A request that extends the whole previous sequence continues in place.
 - Output near ties (a token pair within ~0.1 nat) can flip between kernel variants and against llama.cpp: the hyper-connection norm amplifies rounding, and batched, sequential and reference paths differ by up to ~0.5 nat in individual logits.
 - `reasoning_effort` (`xhigh`, `high`, `low`, `off`; written into the template's system line) is accepted on `/v1/chat/completions` (top level or inside `chat_template_kwargs`) and passed to templates that read it; `off` also turns thinking off. Anthropic requests keep `thinking: {type}` only.
@@ -130,7 +130,7 @@ state; `OCAK_QWEN4_LAYERS=N` stops both after N layers to compare hidden states.
   `verify_matches_sequential_and_rolls_back` checks that a verify chunk equals the plain batched forward and that a rollback
   leaves the exact state of a shorter batch. With this, prompt-lookup drafting (on by default) works for Qwen4: 74 vs 59
   tok/s on a repetitive list, output identical to plain greedy decoding.
-- **MTP head** (`mtp-<model>.gguf` next to the model, `OCAK_QWEN4_MTP=1`): one extra full-attention block with its own KV
+- **MTP head** (`mtp-<model>.gguf` next to the model; on by default, `OCAK_QWEN4_MTP=0` or `OCAK_DISABLE_MTP` turns it off): one extra full-attention block with its own KV
   and indexer caches, fed by `eh_proj([enorm(e); hnorm(h_s)])` per stream; its experts are in host memory with a 48-slot
   cache. `h` is the main model's residual before the head mixer. The draft is the argmax of the head's own logits; chained
   drafts reuse the previous block output. The engine side is the existing MTP loop (the executor provides

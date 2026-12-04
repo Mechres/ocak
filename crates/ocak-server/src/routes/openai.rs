@@ -421,15 +421,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     if vision_model {
         prompt = crate::vision::splice_markers(&prompt);
     }
-    // An explicit `enable_thinking: true` on a template that only thinks when asked (Qwen3.5):
-    // open the reasoning block as the model's own template would.
-    let explicit_think = req
-        .chat_template_kwargs
-        .as_ref()
-        .and_then(|v| v.get("enable_thinking"))
-        .and_then(|v| v.as_bool())
-        == Some(true);
-    let think_opened = explicit_think && fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&model_id);
+    // A template that only thinks when asked (Qwen3.5) gets its reasoning block opened whenever thinking is on,
+    // which is the default, as the model's own template would. Structured output (json_mode) answers directly.
+    let think_opened = enable_thinking && !json_mode && fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&model_id);
     if think_opened {
         prompt.push_str("<think>\n");
     }

@@ -104,10 +104,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         .map(|t| t != "disabled")
         .unwrap_or(true);
     let chat_msgs = anthropic_to_chat(&req, dialect);
-    // An explicit `thinking: {"type": "enabled"}` on a template that only thinks when asked (Qwen3.5) opens the
-    // reasoning block as the model's own template would (same rule as `enable_thinking: true` on /v1/chat/completions).
-    let explicit_think = req.thinking.as_ref().and_then(|v| v.get("type")).and_then(|v| v.as_str()) == Some("enabled");
-    let think_opened = explicit_think && fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&entry.id);
+    // A template that only thinks when asked (Qwen3.5) gets its reasoning block opened whenever thinking is on (the
+    // default; same rule as /v1/chat/completions).
+    let think_opened = enable_thinking && fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&entry.id);
     let mut prompt = st.render_prompt(fam, &chat_msgs, enable_thinking);
     // A model's own Jinja template may already end the prompt inside an open `<think>` (DeepSeek-R1 distills).
     // A template that ends the prompt inside an open reasoning block: `<think>` (DeepSeek-R1 distills) or
