@@ -955,7 +955,11 @@ impl Qwen4Exec {
         } else {
             None
         };
-        for il in 0..self.layers.len() {
+        let lim = std::env::var("OCAK_QWEN4_LAYERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(usize::MAX);
+        for il in 0..self.layers.len().min(lim) {
             if self.layers[il].ple.is_some() {
                 let pe = ple_emb.as_ref().unwrap();
                 self.ple_apply(il, &mut res, pe);
@@ -998,6 +1002,17 @@ impl Qwen4Exec {
                 out.k(),
                 out.rows(),
             );
+            if std::env::var("OCAK_QWEN4_TOP").is_ok() {
+                let l = &self.logits;
+                let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let lse = mx + l.iter().map(|v| (v - mx).exp()).sum::<f32>().ln();
+                let mut idx: Vec<usize> = (0..l.len()).collect();
+                idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+                let top: Vec<String> = idx[..6].iter().map(|&i| format!("{i}:{:.3}", l[i] - lse)).collect();
+                eprintln!("TOP pos={pos} {}", top.join(" "));
+                let h = &self.hidden;
+                eprintln!("HID l2={:.4} {:?}", h.iter().map(|v| v * v).sum::<f32>().sqrt(), &h[..6]);
+            }
         }
         Ok(())
     }

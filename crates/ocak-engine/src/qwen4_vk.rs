@@ -1107,7 +1107,11 @@ impl Qwen4VkExec {
             }
             ctx.upload(&self.b.ple_e, 0, bytemuck::cast_slice(&pe)).map_err(be)?;
         }
-        let n_layers = self.layers.len();
+        let lim = std::env::var("OCAK_QWEN4_LAYERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(usize::MAX);
+        let n_layers = self.layers.len().min(lim);
         let n_exp = self.cpu.n_expert_used().0;
         let mut ffn_in = vec![0f32; tokens.len() * n];
         let mut router = vec![0f32; tokens.len() * n_exp];
@@ -1251,6 +1255,8 @@ impl Qwen4VkExec {
                 idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
                 let top: Vec<String> = idx[..6].iter().map(|&i| format!("{i}:{:.3}", l[i] - lse)).collect();
                 eprintln!("TOP pos={} {}", pos0 + tokens.len() - 1, top.join(" "));
+                let h = &self.hidden;
+                eprintln!("HID l2={:.4} {:?}", h.iter().map(|v| v * v).sum::<f32>().sqrt(), &h[..6]);
             }
         } else {
             rec.finish_and_wait().map_err(be)?;

@@ -110,3 +110,12 @@ kernel. The raw and pooled key caches are kept current in every chunk so a conte
 - Prefix reuse (Vulkan): the engine keeps the DeltaNet conv/SSM states, PLE history and token history taken right before the last `<|im_start|>` turn of a request and resumes the next request from it when its prompt extends that prefix (chat turns re-render the final assistant turn, so the end of the previous prompt itself is not reusable). One snapshot is kept, so a different conversation in between evicts it; KV for the prefix stays in the executor. A request that extends the whole previous sequence continues in place.
 - Output near ties (a token pair within ~0.1 nat) can flip between kernel variants and against llama.cpp: the hyper-connection norm amplifies rounding, and batched, sequential and reference paths differ by up to ~0.5 nat in individual logits.
 - `reasoning_effort` (`xhigh`, `high`, `low`, `off`; written into the template's system line) is accepted on `/v1/chat/completions` (top level or inside `chat_template_kwargs`) and passed to templates that read it; `off` also turns thinking off. Anthropic requests keep `thinking: {type}` only.
+
+## CPU reference vs the GPU and llama.cpp
+
+The CPU executor multiplies f32 activations by dequantized weights; llama.cpp and the Vulkan int8 matvecs quantize the
+activations to Q8 first. On flat distributions this shifts log-probabilities by 0.05-0.4 nat (MoE routing amplifies it), so
+greedy text can differ at near-ties ("The capital of France is Paris. The capital of" -> France on the CPU, Germany on
+llama.cpp and Vulkan). Not a bug: Vulkan with `OCAK_QMV_INT8=0` (and `OCAK_QWEN4_NOBATCH=1`) reproduces the CPU
+log-probabilities to within 0.03. `OCAK_QWEN4_TOP=1` prints the top log-probabilities (both executors) and the final hidden
+state; `OCAK_QWEN4_LAYERS=N` stops both after N layers to compare hidden states.
