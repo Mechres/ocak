@@ -258,6 +258,8 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
     };
     let mut reader = resp.body_mut().as_reader();
     let mut buf = vec![0u8; 1 << 20];
+    // A fresh download hashes as it writes, saving a second pass over the file; a resumed one re-reads it.
+    let mut hasher = (have == 0 && sha.is_some()).then(Sha256::new);
     let (mut done, start, mut last) = (have, Instant::now(), Instant::now() - Duration::from_secs(1));
     let stderr_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     loop {
@@ -266,6 +268,9 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
             break;
         }
         out.write_all(&buf[..n])?;
+        if let Some(h) = &mut hasher {
+            h.update(&buf[..n]);
+        }
         done += n as u64;
         if stderr_tty && last.elapsed() > Duration::from_millis(250) {
             last = Instant::now();
@@ -293,7 +298,10 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
     }
     if let Some(want) = sha {
         eprint!("verifying sha256... ");
-        let got = sha256_file(&part)?;
+        let got = match hasher {
+            Some(h) => h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            None => sha256_file(&part)?,
+        };
         if got != want {
             let _ = std::fs::remove_file(&part);
             bail!("sha256 mismatch (got {got}, expected {want}); partial file removed");

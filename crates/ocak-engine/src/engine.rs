@@ -2258,6 +2258,7 @@ impl NativeEngine {
     where
         F: FnMut(usize, u32, &str) -> bool,
     {
+        let n_slots = slots.iter().filter(|s| !s.done).count();
         let mut need_fwd: Vec<usize> = Vec::with_capacity(slots.len());
         for (i, s) in slots.iter_mut().enumerate() {
             if s.done {
@@ -2329,8 +2330,29 @@ impl NativeEngine {
             }
             let pos = s.tokens.len() - 1;
             let need = pos / PAGE_TOKENS + 1;
+            let mut exhausted = false;
             while s.pages.len() < need {
-                s.pages.push(self.pager.alloc_page().ok_or(EngineError::KvExhausted)?);
+                match self.pager.alloc_page() {
+                    Some(pg) => s.pages.push(pg),
+                    None => {
+                        exhausted = true;
+                        break;
+                    }
+                }
+            }
+            if exhausted {
+                // Out of KV pages: with other sequences in flight, end this one at its current length
+                // (its pages return to the pool when it closes) instead of failing the whole batch.
+                if n_slots < 2 {
+                    return Err(EngineError::KvExhausted);
+                }
+                s.finish = FinishReason::Length;
+                s.done = true;
+                let tail = s.drain_tail();
+                if !tail.is_empty() {
+                    let _ = on_token(i, 0, &tail);
+                }
+                continue;
             }
             need_fwd.push(i);
         }

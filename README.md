@@ -21,7 +21,9 @@ models larger than the card's VRAM.
 - **Speculative decoding.** Native NextN MTP draft heads, verified to be lossless (greedy output
   is identical with MTP on and off).
 - **Long contexts on a 12 GB card.** Paged 8-bit KV cache, radix-tree prefix reuse, optional KV
-  in system RAM, and MoE experts spilled to host memory when they do not fit.
+  in system RAM, and MoE experts spilled to host memory when they do not fit. Gemma 3/4
+  sliding-window layers use a small per-sequence ring instead of a full-context pool (Gemma 4 12B
+  runs 31k+ tokens on 12 GB; `OCAK_SWA_POOL=0` disables it).
 - **API server.** OpenAI chat / completions / embeddings / audio, Anthropic Messages, streaming,
   tool calling (incl. forced `tool_choice`), JSON mode, reasoning budgets, continuous batching of
   up to 8 requests, Prometheus metrics, a web dashboard and a terminal monitor.
@@ -32,7 +34,7 @@ models larger than the card's VRAM.
 
 | Architecture | Example models | Notes |
 | :--- | :--- | :--- |
-| `gemma4` | Gemma 4 E2B, E4B, 12B, 26B-A4B (MoE), 31B | local/global layers with 256/512-wide heads, shared KV layers, per-layer embeddings, logit soft-cap; text only; Vulkan and CPU |
+| `gemma4` | Gemma 4 E2B, E4B, 12B, 26B-A4B (MoE), 31B | local/global layers with 256/512-wide heads, shared KV layers, per-layer embeddings, logit soft-cap; text only; Vulkan, HIP and CPU |
 | `gemma3` | Gemma 3 1B / 4B / 27B (12B untested) | sliding-window + global layers, GeGLU, post-norms; text only |
 | `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan and CPU |
 | `phi3` | Phi-3 / Phi-3.5 mini | fused QKV and gate/up, LongRoPE |
