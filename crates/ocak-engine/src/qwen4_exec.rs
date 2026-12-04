@@ -39,8 +39,8 @@ fn silu(x: f32) -> f32 {
 }
 
 /// A weight matrix (or a stack of them, for experts) living in the mmapped GGUF.
-struct Mat {
-    info: TensorInfo,
+pub(crate) struct Mat {
+    pub(crate) info: TensorInfo,
 }
 
 impl Mat {
@@ -52,24 +52,24 @@ impl Mat {
     }
 }
 
-struct Hc {
-    norm: Vec<f32>,
-    down_inject: Option<Mat>,
-    down: Option<Mat>,
-    up: Mat,
+pub(crate) struct Hc {
+    pub(crate) norm: Vec<f32>,
+    pub(crate) down_inject: Option<Mat>,
+    pub(crate) down: Option<Mat>,
+    pub(crate) up: Mat,
 }
 
-struct Ple {
-    key: Mat,
-    value: Mat,
-    norm_key: Vec<f32>,
-    norm_query: Vec<f32>,
-    norm_conv: Vec<f32>,
+pub(crate) struct Ple {
+    pub(crate) key: Mat,
+    pub(crate) value: Mat,
+    pub(crate) norm_key: Vec<f32>,
+    pub(crate) norm_query: Vec<f32>,
+    pub(crate) norm_conv: Vec<f32>,
     /// `[channel][kernel]`.
-    conv: Vec<f32>,
+    pub(crate) conv: Vec<f32>,
 }
 
-enum Mixer {
+pub(crate) enum Mixer {
     Linear {
         qkvz: Mat,
         conv1d: Vec<f32>,
@@ -89,23 +89,23 @@ enum Mixer {
     },
 }
 
-struct Ffn {
-    router: Mat,
-    gate_exps: Mat,
-    up_exps: Mat,
-    down_exps: Mat,
-    gate_sh: Mat,
-    up_sh: Mat,
-    down_sh: Mat,
-    gate_sh_inp: Vec<f32>,
+pub(crate) struct Ffn {
+    pub(crate) router: Mat,
+    pub(crate) gate_exps: Mat,
+    pub(crate) up_exps: Mat,
+    pub(crate) down_exps: Mat,
+    pub(crate) gate_sh: Mat,
+    pub(crate) up_sh: Mat,
+    pub(crate) down_sh: Mat,
+    pub(crate) gate_sh_inp: Vec<f32>,
 }
 
-struct Layer {
-    hc_attn: Hc,
-    hc_ffn: Hc,
-    mixer: Mixer,
-    ffn: Ffn,
-    ple: Option<Ple>,
+pub(crate) struct Layer {
+    pub(crate) hc_attn: Hc,
+    pub(crate) hc_ffn: Hc,
+    pub(crate) mixer: Mixer,
+    pub(crate) ffn: Ffn,
+    pub(crate) ple: Option<Ple>,
 }
 
 struct PleHash {
@@ -119,14 +119,14 @@ struct PleHash {
 }
 
 #[derive(Default)]
-struct State {
-    conv: Vec<Vec<f32>>,
-    ssm: Vec<Vec<f32>>,
-    kv_k: Vec<Vec<f32>>,
-    kv_v: Vec<Vec<f32>>,
-    toks: Vec<u32>,
+pub(crate) struct State {
+    pub(crate) conv: Vec<Vec<f32>>,
+    pub(crate) ssm: Vec<Vec<f32>>,
+    pub(crate) kv_k: Vec<Vec<f32>>,
+    pub(crate) kv_v: Vec<Vec<f32>>,
+    pub(crate) toks: Vec<u32>,
     /// Last `(conv_kernel - 1) * ngram` normalized PLE vectors, oldest first.
-    ple_hist: std::collections::VecDeque<Vec<f32>>,
+    pub(crate) ple_hist: std::collections::VecDeque<Vec<f32>>,
 }
 
 pub struct Qwen4Exec {
@@ -678,6 +678,16 @@ impl Qwen4Exec {
         let f = &self.layers[il].ffn;
         let mut logits = vec![0f32; self.n_expert];
         self.mv(&f.router, x, &mut logits);
+        let mut out = self.routed_experts(il, x, &logits);
+        let sh = self.shared_expert(il, x);
+        for (o, s) in out.iter_mut().zip(&sh) {
+            *o += s;
+        }
+        out
+    }
+
+    fn routed_experts(&self, il: usize, x: &[f32], logits: &[f32]) -> Vec<f32> {
+        let f = &self.layers[il].ffn;
         let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut probs: Vec<f32> = logits.iter().map(|l| (l - mx).exp()).collect();
         let sum: f32 = probs.iter().sum();
@@ -742,6 +752,12 @@ impl Qwen4Exec {
                 out[d] += part[d];
             }
         }
+        out
+    }
+
+    fn shared_expert(&self, il: usize, x: &[f32]) -> Vec<f32> {
+        let f = &self.layers[il].ffn;
+        let n = self.n_embd;
         let mut gs = vec![0f32; self.n_ff_sh];
         let mut us = vec![0f32; self.n_ff_sh];
         self.mv(&f.gate_sh, x, &mut gs);
@@ -752,9 +768,9 @@ impl Qwen4Exec {
         self.mv(&f.down_sh, &mids, &mut sh);
         let sg = sigmoid(x.iter().zip(&f.gate_sh_inp).map(|(a, b)| a * b).sum::<f32>());
         for d in 0..n {
-            out[d] += sh[d] * sg;
+            sh[d] *= sg;
         }
-        out
+        sh
     }
 
     fn step(&mut self, token: u32, pos: usize, want_logits: bool) -> Result<(), EngineError> {
@@ -840,6 +856,73 @@ impl Qwen4Exec {
             );
         }
         Ok(())
+    }
+}
+
+// Accessors used by the Vulkan executor (`qwen4_vk`), which keeps this one as its CPU half.
+impl Qwen4Exec {
+    pub(crate) fn dims(&self) -> (usize, usize, usize, usize, usize, usize) {
+        (self.n_embd, self.hc, self.n_head, self.n_head_kv, self.head_dim, self.n_rot)
+    }
+    pub(crate) fn ssm_dims(&self) -> (usize, usize, usize, usize) {
+        (self.ssm_k_heads, self.ssm_v_heads, self.ssm_dim, self.ssm_conv)
+    }
+    pub(crate) fn eps_base(&self) -> (f32, f32) {
+        (self.eps, self.rope_base)
+    }
+    pub(crate) fn weights(&self) -> (&[Layer], &Mat, &Hc) {
+        (&self.layers, &self.output, &self.head)
+    }
+    pub(crate) fn n_expert_used(&self) -> (usize, usize) {
+        (self.n_expert, self.n_used)
+    }
+
+    /// Dequantised embedding row of `token`.
+    pub(crate) fn embed_row(&self, token: u32) -> Vec<f32> {
+        let n = self.n_embd;
+        let mut emb = vec![0f32; n];
+        let rb = self.tok_embd.info.ty.row_bytes(n).unwrap_or(0);
+        let data = self.data(&self.tok_embd);
+        dequantize_row(
+            self.tok_embd.info.ty,
+            &data[token as usize * rb..(token as usize + 1) * rb],
+            &mut emb,
+            n,
+        );
+        emb
+    }
+
+    /// Records `token` at `pos` in the token history; returns the PLE embedding for it, if the model has one.
+    pub(crate) fn begin_token(&mut self, token: u32, pos: usize) -> Result<Option<Vec<f32>>, EngineError> {
+        if token as usize >= self.tok_embd.rows() {
+            return Err(EngineError::Context(format!("token id {token} out of range")));
+        }
+        if pos > self.st.toks.len() {
+            return Err(EngineError::Context("qwen4exp: position gap".into()));
+        }
+        if pos >= self.max_ctx {
+            return Err(EngineError::Context("qwen4exp: context window exceeded".into()));
+        }
+        self.st.toks.truncate(pos);
+        self.st.toks.push(token);
+        Ok(if self.ple_hash.is_some() {
+            Some(self.ple_embedding(&self.st.toks))
+        } else {
+            None
+        })
+    }
+
+    pub(crate) fn ple_apply_at(&mut self, il: usize, res: &mut [f32], emb: &[f32]) {
+        self.ple_apply(il, res, emb);
+    }
+
+    /// Routed-expert half of the MoE for layer `il` given the router logits (CPU).
+    pub(crate) fn ffn_routed(&self, il: usize, x: &[f32], logits: &[f32]) -> Vec<f32> {
+        self.routed_experts(il, x, logits)
+    }
+
+    pub(crate) fn reset_state(&mut self) {
+        let _ = self.reset_recurrent();
     }
 }
 

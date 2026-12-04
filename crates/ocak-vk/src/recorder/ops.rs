@@ -765,6 +765,58 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Qwen4 hyper-connection gate split: `lo = silu(li[..n_lo] * inv)`, `inj = li[n_lo..n_lo + n_inj] * inv`.
+    pub fn hc_lo(&mut self, li: &Buffer, lo: &Buffer, inj: &Buffer, n_lo: u32, n_inj: u32, inv: f32) {
+        let pc = [n_lo, n_inj, inv.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.hc_lo,
+            &[li.buf, lo.buf, inj.buf],
+            bytemuck::cast_slice(&pc),
+            (n_lo + n_inj).div_ceil(64),
+            1,
+            1,
+        );
+    }
+
+    /// `mixed[d] = mean_s xn[s][d] * sigmoid(gate[s][d])` over `hc` streams of `n` values.
+    pub fn hc_gate_mix(&mut self, xn: &Buffer, gate: &Buffer, mixed: &Buffer, n: u32, hc: u32) {
+        let pc = [n, hc];
+        self.dispatch_raw(
+            &self.ctx.pipelines.hc_gate_mix,
+            &[xn.buf, gate.buf, mixed.buf],
+            bytemuck::cast_slice(&pc),
+            n.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// `res[s][d] += block[d] * 2 * sigmoid(inj[s])`.
+    pub fn hc_combine(&mut self, res: &Buffer, block: &Buffer, inj: &Buffer, n: u32, hc: u32) {
+        let pc = [n, hc];
+        self.dispatch_raw(
+            &self.ctx.pipelines.hc_combine,
+            &[res.buf, block.buf, inj.buf],
+            bytemuck::cast_slice(&pc),
+            (n * hc).div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// Gated per-head RMS norm with a sigmoid output gate (Qwen4); `gated_rms_norm` uses silu.
+    pub fn gated_rms_norm_sigmoid(&mut self, x: &Buffer, w: &Buffer, z: &Buffer, out: &Buffer, n_heads: u32, head_dim: u32, eps: f32) {
+        let pc = [n_heads, head_dim, eps.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.gated_rms_norm_sig,
+            &[x.buf, w.buf, z.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n_heads,
+            1,
+            1,
+        );
+    }
+
     pub fn split_qg(&mut self, qg: &Buffer, q: &Buffer, g: &Buffer, n_heads: u32, head_dim: u32) {
         self.split_qg_batch(qg, q, g, n_heads, head_dim, 1);
     }

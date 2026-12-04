@@ -1,6 +1,6 @@
 # Qwen4 (`qwen4exp`) support
 
-Status: CPU reference executor (`crates/ocak-engine/src/qwen4_exec.rs`). Model: Qwen4-35B-A3B (40 layers,
+Status: Vulkan executor (`qwen4_vk.rs`) and CPU reference executor (`qwen4_exec.rs`). Model: Qwen4-35B-A3B (40 layers,
 2048 wide, 256 experts with 8 routed + 1 shared, 3B active). The GGUF comes from `ggml-org/Qwen4-35B-A3B-GGUF`
 (`ocak pull ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf`, 33.5 GiB; the machine needs the disk and
 RAM or swap for the memory-mapped file, the 160M-row n-gram table is only touched sparsely).
@@ -29,9 +29,22 @@ Against llama.cpp built from source on the same GGUF: layers 0-2 (DeltaNet) matc
 top-1 token at 78 of 79 positions. The chat template, reasoning split and tool dialect (Qwen XML) work through
 the server.
 
+## Vulkan executor
+
+Everything runs on the GPU in one submit per token (a second at the PLE layer, where the residual is read back for
+the CPU n-gram gather): grouped RMS norm and the hyper-connection gate (new `hc_lo`, `hc_gate_mix`, `hc_combine`
+shaders), DeltaNet (existing conv/step kernels, sigmoid-gated norm in `gated_rms_norm_sig`), gated attention
+(`split_qg`, partial rotary, paged Q8 KV), router (`moe_topk_softmax`), shared expert and routed experts through the
+indexed matvecs. The Q4_K_M experts are 18.7 GiB: 13 layers fit in VRAM, 27 sit in host-visible (GTT) memory that the
+GPU reads over PCIe, so the whole model is GPU-resident on a 12 GB card with 16 GiB of GTT. Greedy output matches
+llama.cpp ("The capital of France is" -> "Paris. The capital of Germany is Berlin. ..."). Decode is 25-29 tok/s
+(CPU reference: 2.6); the dense layers take about 35 ms per token, the rest is expert reads.
+
 ## Limits
 
-- CPU only (about 2.5 tok/s decode, sequential prefill); `--backend vk|hip` falls back to CPU.
+- Prefill is token by token (about 30 tok/s on Vulkan, 3 tok/s on CPU): no batched prefill kernels yet.
+
+- HIP falls back to Vulkan.
 - Attention is dense. The model's sparse-attention indexer (top 2048 tokens by pooled-key score) only changes the
   result past 2048 tokens of context; the executor warns there and stays dense.
 - No MTP (the separate `mtp-*.gguf` is not used), no vision, no prefix reuse between requests.

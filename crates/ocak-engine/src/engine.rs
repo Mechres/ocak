@@ -291,10 +291,10 @@ impl NativeEngine {
             eprintln!("ocak: {} runs on Vulkan (no HIP path yet)", cfg.arch);
             opts.backend = BackendKind::Vulkan;
         }
-        if cfg.arch == "qwen4exp" && opts.backend != BackendKind::CpuAvx2 {
-            // Only the CPU reference executor exists for Qwen4 so far.
-            eprintln!("ocak: qwen4exp runs on the CPU (reference executor; GPU executors are not implemented yet)");
-            opts.backend = BackendKind::CpuAvx2;
+        if cfg.arch == "qwen4exp" && opts.backend == BackendKind::Hip {
+            // Qwen4 has a Vulkan executor (dense layers on the GPU, experts on the CPU) and a CPU reference one.
+            eprintln!("ocak: qwen4exp has no HIP executor yet; using Vulkan");
+            opts.backend = BackendKind::Vulkan;
         }
         if opts.backend == BackendKind::Hip {
             // Routed experts are implemented in the Vulkan and CPU executors only, and the HIP executor keeps every
@@ -475,7 +475,11 @@ impl NativeEngine {
         let kv_bytes = n_pages as u64 * page_bytes;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
         let mut exec: Box<dyn Executor> = if cfg.arch == "qwen4exp" {
-            Box::new(crate::qwen4_exec::Qwen4Exec::new(Arc::clone(&g), max_ctx)?)
+            match opts.backend {
+                #[cfg(feature = "vulkan")]
+                BackendKind::Vulkan => Box::new(crate::qwen4_vk::Qwen4VkExec::new(Arc::clone(&g), max_ctx)?),
+                _ => Box::new(crate::qwen4_exec::Qwen4Exec::new(Arc::clone(&g), max_ctx)?),
+            }
         } else if cfg.arch == "xing4_0" {
             match opts.backend {
                 #[cfg(feature = "hip")]

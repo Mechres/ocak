@@ -13,6 +13,8 @@ pub mod inkling_exec;
 pub mod inkling_hip;
 pub mod mtp;
 pub mod qwen4_exec;
+#[cfg(feature = "vulkan")]
+pub mod qwen4_vk;
 pub mod sampler;
 pub mod stop;
 pub mod swa_pool;

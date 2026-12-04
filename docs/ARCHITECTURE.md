@@ -37,7 +37,8 @@ flowchart TD
 | Executor | Models | Backend |
 | :--- | :--- | :--- |
 | `VkExec` | `llama`, `phi3`, `olmo2`, `gemma2`, `qwen2`, `qwen3`, `qwen3moe`, `gemma3`, `gemma4`, `qwen3vl`, `lfm2`, `lfm3`, `qwen35` | Vulkan |
-| `Qwen4Exec` | `qwen4exp` | CPU only (reference) |
+| `Qwen4VkExec` | `qwen4exp` | Vulkan (dense layers and routed experts on the GPU; experts split between VRAM and host-visible memory) |
+| `Qwen4Exec` | `qwen4exp` | CPU (reference, also the PLE gather and the fallback for layers whose experts fit nowhere) |
 | `XingExec` | `xing4_0` | Vulkan (+ CPU for offloaded experts) |
 | `InklingExec` | `inkling2_loop` | Vulkan (+ host memory for experts that do not fit VRAM) |
 | `HipExec`, `XingHipExec`, `InklingHipExec` | as above | HIP |
