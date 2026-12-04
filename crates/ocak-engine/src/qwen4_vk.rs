@@ -343,7 +343,7 @@ fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
         }
     }
     let kv = max_ctx as u64 * 2048 + max_ctx as u64 * 128 * 4;
-    (dense + kv + 48 * slice + (300 << 20), exps)
+    (dense + kv + 48 * slice + (128 << 20), exps)
 }
 
 impl Qwen4VkExec {
@@ -385,7 +385,7 @@ impl Qwen4VkExec {
             (Some(p), Some(t)) => {
                 let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
                 let ctx = (max_ctx as u64 / 16 + 1) * p.page_bytes;
-                free.saturating_sub((768 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + ctx + mtp_vram)
+                free.saturating_sub((512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + ctx + mtp_vram)
             }
             _ => 6500 << 20,
         });
