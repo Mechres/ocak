@@ -139,7 +139,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_HIP_INK_PB=N` | Inkling on HIP: prefill chunk in tokens (default 512; 256 is the fallback when the scratch does not fit). Each chunk re-stages every host-resident expert layer over PCIe, so 512 prefills about 40% faster than 256 on a 3k-token prompt; 1024 was slower again on a 12 GB card. `OCAK_HIP_INK_ATTN_OLD=1` goes back to the previous attention kernels. |
 | `OCAK_QWEN4_VRAM_EXPERTS_MB` | Qwen4 on Vulkan: routed-expert bytes kept in VRAM (default 6500); the rest go to host-visible memory (`OCAK_QWEN4_GTT_EXPERTS_MB`, default 14500, below the amdgpu GTT size), and layers that fit in neither run their experts on the CPU. |
 | `OCAK_QWEN4_NOBATCH` | Qwen4 on Vulkan: prefill one token at a time (diagnostic; the batched path is about 10x faster and agrees to within kernel noise). `OCAK_QWEN4_TOP=1` prints the top-6 log-probabilities after each prefill. |
-| `OCAK_VISION_CPU` | Force the CPU vision encoder (diagnostic; images above ~700 tokens already use it automatically because the Vulkan encoder is only verified up to 2816 patches). |
+| `OCAK_VISION_CPU` | Force the CPU vision encoder (diagnostic: much slower than the Vulkan one, which matches it to within about 2%). |
 | `OCAK_QWEN4_DENSE` | Qwen4 on Vulkan: force dense attention even past ~2050 tokens (diagnostic; the model was trained with the sparse indexer, so this is less faithful). |
 | `OCAK_NO_LINEAR_SNAP` | Qwen4: do not snapshot the linear state before the final assistant turn (disables prefix reuse between chat turns). |
 | `OCAK_SWA_POOL=0` | Vulkan and HIP: turn off the sliding-window KV ring pool for Gemma 3/4 (SWA layers then use the full paged pool). On by default; see `docs/DESIGN-swa-kv-pool.md`. |

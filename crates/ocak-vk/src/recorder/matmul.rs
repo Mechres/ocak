@@ -408,7 +408,15 @@ impl<'a> Recorder<'a> {
             self.dispatch_raw(p, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, gy, 1);
             return;
         }
-        // Only k not a multiple of 32 (float weights) gets here: one matvec per token.
+        // Only k not a multiple of 32 (float weights) gets here: one matvec per token. That is `batch` dispatches per
+        // matmul: thousands of them in one command buffer hung the GPU in the Qwen3-VL 8B vision encoder (4304-wide
+        // FFN), which now pads such widths instead. Say so once if it happens again.
+        if batch > 64 {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!("ocak: matmul with k={k} (not a multiple of 32) over {batch} rows runs one matvec per row; pad the weights");
+            });
+        }
         for b in 0..batch {
             self.qmv(ty, w, w_off, x, x_off + (b * k) as u64, y, y_off + (b * m) as u64, k, m);
         }

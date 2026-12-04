@@ -74,11 +74,18 @@ Memory: the Vulkan encoder allocates about 0.8 GB after the model loads. With le
 squeezed into spill memory and returns garbage embeddings, so the expert placement reserves 1 GB (plus the usual margin)
 whenever a matching projector sits next to the model.
 
-Known limit: the Vulkan encoder matches the CPU one up to 2816 patches (704 merged tokens) and is wrong from 2880 patches
-on (and loses the device far beyond that). The default image cap is 512 tokens, below it; larger images (a higher
-`--vision-max-tokens`) are encoded on the CPU encoder, which is correct but slower (about 1 min for 1000 tokens).
-`OCAK_VISION_CPU=1` forces the CPU encoder; the ignored test `vulkan_encoder_matches_cpu_across_sizes`
-(`OCAK_MMPROJ`, `OCAK_SIZES`) reproduces the comparison. The cause is not found yet.
+Vulkan encoder faults (fixed, root-caused with `RADV_DEBUG=hang` and per-block / per-op bisection):
+- The FFN down projection has k = 4304, not a multiple of 32, so the batched matmul could not be used and `qmm`
+  fell back to one matrix-vector dispatch per token: about 78,000 dispatches in one command buffer for a 2,900-patch image,
+  which hung the GPU (garbage embeddings, then a lost device). Float weights whose width is not a multiple of 32 are now
+  zero-padded at load (`ffn_up` gets zero rows and bias, `ffn_down` zero columns; the extra GELU outputs are exactly 0), and
+  `qmm` warns once if the per-row fallback is ever taken for more than 64 rows.
+- Attention cost grows with the square of the patch count; one submit for all 27 blocks of a 6,900-patch image ran past the
+  driver's job timeout and the GPU was reset mid-flight. Images above 2,048 patches submit block by block.
+The Vulkan encoder now matches the CPU one (worst relative error 1.5-1.7% at 2,880 and 6,912 patches; a 2,592-token image
+encodes in about 5 s). Diagnostics: ignored tests `vulkan_encoder_matches_cpu_across_sizes` and
+`vulkan_encoder_is_deterministic` in `vision.rs` (`OCAK_MMPROJ`, `OCAK_SIZES`, `OCAK_BLOCKS_LIST`, `OCAK_ENC_BLOCKS`) and the
+`vk_vision_*` tests in `ocak-vk`.
 
 ## Sparse attention (indexer)
 

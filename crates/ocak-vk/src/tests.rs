@@ -2246,3 +2246,276 @@ fn submit_roundtrip_latency() {
         );
     }
 }
+
+/// Every operation of the vision encoder at patch counts around where the encoder started to fail (2816 ok, 2880 bad),
+/// each against a CPU reference on sampled rows. Prints the worst error per op and size.
+#[test]
+#[ignore = "diagnostic: run with --ignored --nocapture"]
+fn vk_vision_encoder_ops_at_large_n() {
+    let c = ctx();
+    let mut rng = Lcg(99);
+    let (d, nh, hd, ffn) = (1152usize, 16usize, 72usize, 4304usize);
+    let pad = 256 * 4096;
+    let mk = |elems: usize| c.create_device_buffer(((elems + pad) * 4) as u64).unwrap();
+    let get = |b: &Buffer, n: usize| {
+        let mut v = vec![0f32; n];
+        c.download(b, 0, bytemuck::cast_slice_mut(&mut v)).unwrap();
+        v
+    };
+    let w_bf16 = |rng: &mut Lcg, k: usize, m: usize| -> (Vec<u8>, Vec<f32>) {
+        let vals: Vec<f32> = (0..k * m).map(|_| rng.f() * 0.05).collect();
+        let mut raw = Vec::with_capacity(vals.len() * 2);
+        let mut deq = Vec::with_capacity(vals.len());
+        for v in &vals {
+            let bits = (v.to_bits() >> 16) as u16;
+            raw.extend_from_slice(&bits.to_le_bytes());
+            deq.push(f32::from_bits((bits as u32) << 16));
+        }
+        (raw, deq)
+    };
+    let (raw_w, deq_w) = w_bf16(&mut rng, d, 3 * d);
+    let b_w = c.create_device_buffer(raw_w.len() as u64 + 64).unwrap();
+    c.upload(&b_w, 0, &raw_w).unwrap();
+    let ln_w: Vec<f32> = (0..d).map(|_| 0.5 + rng.f().abs()).collect();
+    let ln_b: Vec<f32> = (0..d).map(|_| rng.f() * 0.1).collect();
+    let (b_lw, b_lb) = (mk(d), mk(d));
+    c.upload(&b_lw, 0, bytemuck::cast_slice(&ln_w)).unwrap();
+    c.upload(&b_lb, 0, bytemuck::cast_slice(&ln_b)).unwrap();
+    let bias: Vec<f32> = (0..ffn).map(|_| rng.f() * 0.2).collect();
+    let b_bias = mk(ffn);
+    c.upload(&b_bias, 0, bytemuck::cast_slice(&bias)).unwrap();
+
+    for n in [2048usize, 2816, 2880, 3072, 4096] {
+        let samples = [0usize, 1, 17, 63, 64, n / 2, n - 65, n - 17, n - 1];
+        let x: Vec<f32> = (0..n * d).map(|_| rng.f()).collect();
+        let b_x = mk(n * d);
+        c.upload(&b_x, 0, bytemuck::cast_slice(&x)).unwrap();
+        // layernorm
+        let b_ln = mk(n * d);
+        let mut rec = c.begin();
+        rec.layernorm_rows(&b_x, 0, &b_lw, &b_lb, &b_ln, 0, d as u32, n as u32, 1e-6);
+        rec.finish_and_wait().unwrap();
+        let ln = get(&b_ln, n * d);
+        let mut e_ln = 0f32;
+        for &r in &samples {
+            let row = &x[r * d..(r + 1) * d];
+            let mean = row.iter().sum::<f32>() / d as f32;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
+            for j in 0..d {
+                let want = (row[j] - mean) / (var + 1e-6).sqrt() * ln_w[j] + ln_b[j];
+                e_ln = e_ln.max((ln[r * d + j] - want).abs());
+            }
+        }
+        // batched BF16 matmul d -> 3d
+        let b_qkv = mk(n * 3 * d);
+        let mut rec = c.begin();
+        rec.qmm(WType::BF16, &b_w, 0, &b_x, 0, &b_qkv, 0, d as u32, (3 * d) as u32, n as u32);
+        rec.finish_and_wait().unwrap();
+        let qkv = get(&b_qkv, n * 3 * d);
+        let mut e_mm = 0f32;
+        for &r in &samples {
+            for j in (0..3 * d).step_by(37) {
+                let want: f32 = (0..d).map(|k| deq_w[j * d + k] * x[r * d + k]).sum();
+                e_mm = e_mm.max((qkv[r * 3 * d + j] - want).abs());
+            }
+        }
+        // bias + GELU over n * ffn elements
+        let big: Vec<f32> = (0..n * ffn).map(|_| rng.f()).collect();
+        let b_big = mk(n * ffn);
+        c.upload(&b_big, 0, bytemuck::cast_slice(&big)).unwrap();
+        let mut rec = c.begin();
+        rec.bias_act(&b_big, 0, &b_bias, (n * ffn) as u32, ffn as u32, true);
+        rec.finish_and_wait().unwrap();
+        let act = get(&b_big, n * ffn);
+        let mut e_ba = 0f32;
+        for &r in &samples {
+            for j in (0..ffn).step_by(41) {
+                let v = big[r * ffn + j] + bias[j];
+                let want = 0.5 * v * (1.0 + (0.797_884_6 * v * (1.0 + 0.044715 * v * v)).tanh());
+                e_ba = e_ba.max((act[r * ffn + j] - want).abs());
+            }
+        }
+        // attention over fused qkv rows (random, scaled down), against a CPU softmax on sampled queries
+        let qkv_in: Vec<f32> = (0..n * 3 * d).map(|_| rng.f() * 0.5).collect();
+        let b_qi = mk(n * 3 * d);
+        let b_ao = mk(n * d);
+        c.upload(&b_qi, 0, bytemuck::cast_slice(&qkv_in)).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut rec = c.begin();
+        rec.attention_bidir(&b_qi, &b_ao, n as u32, nh as u32, hd as u32, d as u32, scale);
+        rec.finish_and_wait().unwrap();
+        let ao = get(&b_ao, n * d);
+        let mut e_at = 0f32;
+        for &r in &[0usize, 5, n / 2, n - 1] {
+            for h in [0usize, 7, 15] {
+                let q = &qkv_in[r * 3 * d + h * hd..][..hd];
+                let mut sc: Vec<f32> = (0..n)
+                    .map(|t| {
+                        let k = &qkv_in[t * 3 * d + d + h * hd..][..hd];
+                        q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale
+                    })
+                    .collect();
+                let mx = sc.iter().cloned().fold(f32::MIN, f32::max);
+                let z: f32 = sc
+                    .iter_mut()
+                    .map(|s| {
+                        *s = (*s - mx).exp();
+                        *s
+                    })
+                    .sum();
+                for j in (0..hd).step_by(9) {
+                    let want: f32 = (0..n).map(|t| sc[t] * qkv_in[t * 3 * d + 2 * d + h * hd + j]).sum::<f32>() / z;
+                    e_at = e_at.max((ao[r * d + h * hd + j] - want).abs());
+                }
+            }
+        }
+        eprintln!("n={n}: layernorm {e_ln:.2e}  qmm {e_mm:.2e}  bias_gelu {e_ba:.2e}  attention {e_at:.2e}");
+    }
+}
+
+/// Each vision-encoder op run many times on identical inputs must give bit-identical outputs (a race or a read of
+/// uninitialised memory shows up as a run that differs from the first).
+#[test]
+#[ignore = "diagnostic: run with --ignored --nocapture"]
+fn vk_vision_encoder_ops_are_deterministic() {
+    let c = ctx();
+    let mut rng = Lcg(4242);
+    let (d, nh, hd, ffn) = (1152usize, 16usize, 72usize, 4304usize);
+    let n = 2880usize;
+    let pad = 256 * 4096;
+    let mk = |elems: usize| c.create_device_buffer(((elems + pad) * 4) as u64).unwrap();
+    let get = |b: &Buffer, len: usize| {
+        let mut v = vec![0u8; len * 4];
+        c.download(b, 0, &mut v).unwrap();
+        v
+    };
+    let bf16 = |rng: &mut Lcg, count: usize| -> Vec<u8> {
+        let mut raw = Vec::with_capacity(count * 2);
+        for _ in 0..count {
+            raw.extend_from_slice(&((rng.f() * 0.05).to_bits() >> 16).to_le_bytes()[..2]);
+        }
+        raw
+    };
+    let reps = 25;
+    let report = |name: &str, outs: Vec<Vec<u8>>| {
+        let bad = outs.iter().filter(|o| **o != outs[0]).count();
+        eprintln!("{name}: {bad} of {reps} runs differ from the first");
+    };
+    let x: Vec<f32> = (0..n * d).map(|_| rng.f()).collect();
+    let b_x = mk(n * d);
+    c.upload(&b_x, 0, bytemuck::cast_slice(&x)).unwrap();
+    let ones: Vec<f32> = (0..ffn.max(d)).map(|_| 1.0 + rng.f() * 0.1).collect();
+    let (b_w, b_b) = (mk(ffn), mk(ffn));
+    c.upload(&b_w, 0, bytemuck::cast_slice(&ones)).unwrap();
+    c.upload(&b_b, 0, bytemuck::cast_slice(&ones)).unwrap();
+
+    // layernorm
+    let b_o = mk(n * d);
+    let mut outs = Vec::new();
+    for _ in 0..reps {
+        let mut rec = c.begin();
+        rec.layernorm_rows(&b_x, 0, &b_w, &b_b, &b_o, 0, d as u32, n as u32, 1e-6);
+        rec.finish_and_wait().unwrap();
+        outs.push(get(&b_o, n * d));
+    }
+    report("layernorm_rows", outs);
+
+    // matmuls: (k, m) pairs of the encoder
+    for (name, k, m) in [
+        ("qmm qkv 1152->3456", d, 3 * d),
+        ("qmm out 1152->1152", d, d),
+        ("qmm up 1152->4304", d, ffn),
+        ("qmm down 4304->1152", ffn, d),
+    ] {
+        let raw = bf16(&mut rng, k * m);
+        let bw = c.create_device_buffer(raw.len() as u64 + 64).unwrap();
+        c.upload(&bw, 0, &raw).unwrap();
+        let xin: Vec<f32> = (0..n * k).map(|_| rng.f()).collect();
+        let bx = mk(n * k);
+        c.upload(&bx, 0, bytemuck::cast_slice(&xin)).unwrap();
+        let by = mk(n * m);
+        let mut outs = Vec::new();
+        for _ in 0..reps {
+            let mut rec = c.begin();
+            rec.set_defer_barriers(true);
+            rec.qmm(WType::BF16, &bw, 0, &bx, 0, &by, 0, k as u32, m as u32, n as u32);
+            rec.finish_and_wait().unwrap();
+            outs.push(get(&by, n * m));
+        }
+        report(name, outs);
+    }
+
+    // bias + GELU
+    let big: Vec<f32> = (0..n * ffn).map(|_| rng.f()).collect();
+    let b_big = mk(n * ffn);
+    let b_src = mk(n * ffn);
+    c.upload(&b_src, 0, bytemuck::cast_slice(&big)).unwrap();
+    let mut outs = Vec::new();
+    for _ in 0..reps {
+        let mut rec = c.begin();
+        rec.set_defer_barriers(true);
+        rec.copy(&b_src, 0, &b_big, 0, (n * ffn) as u32);
+        rec.barrier();
+        rec.bias_act(&b_big, 0, &b_b, (n * ffn) as u32, ffn as u32, true);
+        rec.finish_and_wait().unwrap();
+        outs.push(get(&b_big, n * ffn));
+    }
+    report("copy + bias_act(gelu)", outs);
+
+    // vision rope + attention on fused qkv rows
+    let qkv: Vec<f32> = (0..n * 3 * d).map(|_| rng.f() * 0.5).collect();
+    let b_qkv = mk(n * 3 * d);
+    let b_qsrc = mk(n * 3 * d);
+    c.upload(&b_qsrc, 0, bytemuck::cast_slice(&qkv)).unwrap();
+    let pos: Vec<u32> = (0..n as u32).flat_map(|t| [t / 60, t % 60]).collect();
+    let b_pos = mk(2 * n);
+    c.upload(&b_pos, 0, bytemuck::cast_slice(&pos)).unwrap();
+    let b_att = mk(n * d);
+    let mut outs_rope = Vec::new();
+    let mut outs_att = Vec::new();
+    for _ in 0..reps {
+        let mut rec = c.begin();
+        rec.set_defer_barriers(true);
+        rec.copy(&b_qsrc, 0, &b_qkv, 0, (n * 3 * d) as u32);
+        rec.barrier();
+        rec.rope_vision(&b_qkv, &b_pos, n as u32, nh as u32, hd as u32, d as u32, 10000.0);
+        rec.barrier();
+        rec.attention_bidir(&b_qkv, &b_att, n as u32, nh as u32, hd as u32, d as u32, 1.0 / (hd as f32).sqrt());
+        rec.finish_and_wait().unwrap();
+        outs_rope.push(get(&b_qkv, n * 3 * d));
+        outs_att.push(get(&b_att, n * d));
+    }
+    report("rope_vision", outs_rope);
+    report("attention_bidir (after rope)", outs_att);
+}
+
+/// The vision encoder's last-block FFN down projection (BF16, 4304 -> 1152, 2880 rows) at growing activation
+/// magnitudes: one magnitude per process (a hang loses the device), selected with OCAK_MAG.
+#[test]
+#[ignore = "diagnostic: OCAK_MAG=1000 cargo test ... -- --ignored --nocapture"]
+fn vk_vision_down_matmul_large_activations() {
+    let mag: f32 = std::env::var("OCAK_MAG").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let c = ctx();
+    let mut rng = Lcg(77);
+    let (k, m, n) = (4304usize, 1152usize, 2880usize);
+    let pad = 256 * 4096;
+    let mk = |elems: usize| c.create_device_buffer(((elems + pad) * 4) as u64).unwrap();
+    let mut raw = Vec::with_capacity(k * m * 2);
+    for _ in 0..k * m {
+        raw.extend_from_slice(&((rng.f() * 0.05).to_bits() >> 16).to_le_bytes()[..2]);
+    }
+    let bw = c.create_device_buffer(raw.len() as u64 + 64).unwrap();
+    c.upload(&bw, 0, &raw).unwrap();
+    let xin: Vec<f32> = (0..n * k).map(|_| rng.f() * mag).collect();
+    let bx = mk(n * k);
+    c.upload(&bx, 0, bytemuck::cast_slice(&xin)).unwrap();
+    let by = mk(n * m);
+    let t = std::time::Instant::now();
+    for _ in 0..5 {
+        let mut rec = c.begin();
+        rec.set_defer_barriers(true);
+        rec.qmm(WType::BF16, &bw, 0, &bx, 0, &by, 0, k as u32, m as u32, n as u32);
+        rec.finish_and_wait().unwrap();
+    }
+    eprintln!("magnitude {mag}: 5 runs ok in {:.2} s", t.elapsed().as_secs_f64());
+}

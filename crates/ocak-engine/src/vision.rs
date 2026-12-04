@@ -375,6 +375,8 @@ impl Qwen3VlEncoder {
         let merge_w = self.merge * self.merge * d;
         let mut taps: Vec<Vec<f32>> = Vec::new();
 
+        // Diagnostic: OCAK_ENC_BLOCKS=k returns the hidden state after k blocks instead of the embeddings.
+        let stop_after: Option<usize> = std::env::var("OCAK_ENC_BLOCKS").ok().and_then(|v| v.parse().ok());
         for (bi, b) in self.blocks.iter().enumerate() {
             // attention: qkv rows are [q | k | v], each `d` wide with `n_head` heads of `hd`
             let mut qkv = self.linear(&b.qkv, &self.norm_rows(&hid, d, &b.ln1_w, &b.ln1_b), n);
@@ -423,6 +425,9 @@ impl Qwen3VlEncoder {
             up.par_iter_mut().for_each(|v| *v = gelu_tanh(*v));
             let dn = self.linear(&b.down, &up, n);
             hid.par_iter_mut().zip(dn.par_iter()).for_each(|(a, b)| *a += b);
+            if stop_after == Some(bi + 1) {
+                return Ok(VisionEmbeds::new((ph, pw), hid.chunks(d).map(|c| c.to_vec()).collect(), Vec::new()));
+            }
             if let Some(ds) = self.deepstack.iter().find(|ds| ds.block == bi) {
                 // 2x2 groups are consecutive tokens, so a group is one `merge_w`-wide row of `hid`.
                 let nm = n / (self.merge * self.merge);
@@ -654,10 +659,61 @@ mod tests {
                 }
                 worst = worst.max(rel);
             }
+            let mag = |e: &VisionEmbeds| e.main.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
             eprintln!(
-                "{w}x{h}: {} tokens, worst relative error {worst:.4}, first bad token {first_bad:?}",
-                a.main.len()
+                "{w}x{h}: {} tokens, worst relative error {worst:.4}, first bad token {first_bad:?}, max |cpu| {:.1}, max |vk| {:.1}",
+                a.main.len(),
+                mag(&a),
+                mag(&b)
             );
+        }
+    }
+
+    /// The Vulkan encoder must be deterministic: repeated runs after k blocks (OCAK_ENC_BLOCKS) on one image must be
+    /// bit-identical. Diagnostic for an intermittent corruption (OCAK_MMPROJ, OCAK_SIZES, OCAK_REPS).
+    #[test]
+    #[ignore = "needs a local mmproj (OCAK_MMPROJ) and a Vulkan GPU"]
+    fn vulkan_encoder_is_deterministic() {
+        let Ok(path) = std::env::var("OCAK_MMPROJ") else { return };
+        let vk = VisionEncoder::load(&path, true).unwrap();
+        let reps: usize = std::env::var("OCAK_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+        let (w, h) = std::env::var("OCAK_SIZES")
+            .ok()
+            .and_then(|v| {
+                v.split(',')
+                    .next()
+                    .and_then(|p| p.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())))
+            })
+            .unwrap_or((960usize, 768usize));
+        let mut chw = vec![0f32; 3 * h * w];
+        for c in 0..3 {
+            for y in 0..h {
+                for x in 0..w {
+                    let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                    chw[(c * h + y) * w + x] = ((fx * (3.0 + c as f32) * 6.0).sin() + (fy * (5.0 - c as f32) * 4.0).cos()) * 0.5;
+                }
+            }
+        }
+        let list: Vec<usize> = std::env::var("OCAK_BLOCKS_LIST")
+            .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_else(|_| vec![1, 2, 4, 8, 16, 27]);
+        for blocks in list {
+            // SAFETY: single-threaded test; the variable is read by the encoder on this thread.
+            unsafe { std::env::set_var("OCAK_ENC_BLOCKS", blocks.to_string()) };
+            let runs: Vec<Vec<u32>> = (0..reps)
+                .map(|_| {
+                    let e = vk.encode(&chw, h, w).unwrap();
+                    e.main.iter().flatten().map(|v| v.to_bits()).collect()
+                })
+                .collect();
+            let differ = runs.iter().filter(|r| **r != runs[0]).count();
+            let nan = runs[0].iter().filter(|b| !f32::from_bits(**b).is_finite()).count();
+            let fmax = runs[0]
+                .iter()
+                .map(|b| f32::from_bits(*b))
+                .filter(|v| v.is_finite())
+                .fold(0f32, |m, v| m.max(v.abs()));
+            eprintln!("blocks={blocks}: {differ} of {reps} runs differ from the first, {nan} non-finite values in run 1, max finite |v| {fmax:.1}");
         }
     }
 

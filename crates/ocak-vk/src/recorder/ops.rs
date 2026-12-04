@@ -2,6 +2,17 @@
 use crate::*;
 use ash::vk;
 
+/// Workgroup grid for `n` elements at `wg` per group: one row of `n / wg` groups, or several rows once that exceeds the
+/// 65535 limit per dispatch dimension (the shader linearises with `gid.x + gid.y * numWorkGroups.x * wg`).
+fn groups_1d(n: u32, wg: u32) -> (u32, u32) {
+    let groups = n.div_ceil(wg).max(1);
+    if groups <= 65535 {
+        (groups, 1)
+    } else {
+        (65535, groups.div_ceil(65535))
+    }
+}
+
 impl<'a> Recorder<'a> {
     pub fn rms_norm(&mut self, x: &Buffer, x_off: u64, w: &Buffer, w_off: u64, out: &Buffer, out_off: u64, n: u32, eps: f32) {
         self.rms_norm_batch(x, x_off, w, w_off, out, out_off, n, eps, 1);
@@ -156,14 +167,8 @@ impl<'a> Recorder<'a> {
 
     pub fn add(&mut self, a: &Buffer, a_off: u64, b: &Buffer, b_off: u64, n: u32) {
         let pc = [off_u32(a_off), off_u32(b_off), n];
-        self.dispatch_raw(
-            &self.ctx.pipelines.add,
-            &[a.buf, b.buf],
-            bytemuck::cast_slice(&pc),
-            n.div_ceil(256),
-            1,
-            1,
-        );
+        let (gx, gy) = groups_1d(n, 256);
+        self.dispatch_raw(&self.ctx.pipelines.add, &[a.buf, b.buf], bytemuck::cast_slice(&pc), gx, gy, 1);
     }
 
     pub fn add_scaled(&mut self, a: &Buffer, a_off: u64, b: &Buffer, b_off: u64, n: u32, scale: f32) {
@@ -1057,12 +1062,13 @@ impl<'a> Recorder<'a> {
     /// `y[i] = act(y[i] + bias[i % m])` over `n` elements; `gelu` selects the tanh GELU.
     pub fn bias_act(&mut self, y: &Buffer, y_off: u64, bias: &Buffer, n: u32, m: u32, gelu: bool) {
         let pc = [off_u32(y_off), n, m, gelu as u32];
+        let (gx, gy) = groups_1d(n, 256);
         self.dispatch_raw(
             &self.ctx.pipelines.bias_act,
             &[y.buf, bias.buf],
             bytemuck::cast_slice(&pc),
-            n.div_ceil(256),
-            1,
+            gx,
+            gy,
             1,
         );
     }

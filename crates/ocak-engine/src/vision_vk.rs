@@ -11,9 +11,8 @@ use std::sync::Arc;
 
 /// Longest patch sequence the GPU encoder accepts (the attention streams keys, so this only bounds memory).
 pub const MAX_PATCHES: usize = 16384;
-/// Patch count up to which the GPU encoder matches the CPU one (verified 2816, wrong from 2880 on: garbage embeddings
-/// and, past ~6000, a lost device). Larger images are encoded on the CPU; cause not yet found.
-pub const VERIFIED_PATCHES: usize = 2816;
+/// Above this many patches each transformer block is its own GPU submit.
+const SPLIT_PATCHES: usize = 2048;
 
 fn be(e: impl ToString) -> EngineError {
     EngineError::Backend(e.to_string())
@@ -67,20 +66,57 @@ fn up_f32(ctx: &Arc<VkContext>, g: &GgufFile, name: &str) -> Result<Buffer, Engi
     Ok(buf)
 }
 
-fn up_lin(ctx: &Arc<VkContext>, g: &GgufFile, base: &str) -> Result<GLin, EngineError> {
+/// Uploads a linear layer. Float weights whose input width is not a multiple of 32 (the 8B FFN is 4304 wide) cannot use
+/// the batched matmul and would fall back to one matrix-vector dispatch per token (tens of thousands of dispatches in
+/// one command buffer, which hangs the GPU for large images), so they are zero-padded: `pad_cols` pads every row to the
+/// next multiple of 32 (the producer of the input must write the same padded width), `pad_rows` appends zero rows (and
+/// zero bias entries) so a layer feeding a column-padded one produces the padded width.
+fn up_lin(ctx: &Arc<VkContext>, g: &GgufFile, base: &str, pad_rows: bool, pad_cols: bool) -> Result<GLin, EngineError> {
     let ti: &TensorInfo = g
         .tensor(&format!("{base}.weight"))
         .ok_or_else(|| EngineError::Unsupported(format!("qwen3vl vision: missing {base}.weight")))?;
     let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
     let raw = g.tensor_data(ti);
-    let w = ctx.create_device_buffer(raw.len() as u64).map_err(be)?;
-    ctx.upload(&w, 0, raw).map_err(be)?;
+    let (k, m) = (ti.n_cols(), ti.n_rows());
+    let elem = match ty {
+        WType::F32 => 4,
+        WType::F16 | WType::BF16 => 2,
+        _ => 0,
+    };
+    let (k_pad, m_pad) = if elem > 0 {
+        (
+            if pad_cols { k.next_multiple_of(32) } else { k },
+            if pad_rows { m.next_multiple_of(32) } else { m },
+        )
+    } else {
+        (k, m)
+    };
+    let mut bias = g.tensor_to_f32(
+        g.tensor(&format!("{base}.bias"))
+            .ok_or_else(|| EngineError::Unsupported(format!("qwen3vl vision: missing {base}.bias")))?,
+    );
+    bias.resize(m_pad, 0.0);
+    let padded;
+    let bytes: &[u8] = if (k_pad, m_pad) == (k, m) {
+        raw
+    } else {
+        let mut v = vec![0u8; k_pad * m_pad * elem];
+        for r in 0..m {
+            v[r * k_pad * elem..r * k_pad * elem + k * elem].copy_from_slice(&raw[r * k * elem..(r + 1) * k * elem]);
+        }
+        padded = v;
+        &padded
+    };
+    let w = ctx.create_device_buffer(bytes.len() as u64).map_err(be)?;
+    ctx.upload(&w, 0, bytes).map_err(be)?;
+    let bb = ctx.create_device_buffer((bias.len().max(1) * 4) as u64).map_err(be)?;
+    ctx.upload(&bb, 0, bytemuck::cast_slice(&bias)).map_err(be)?;
     Ok(GLin {
         w,
         ty,
-        k: ti.n_cols() as u32,
-        m: ti.n_rows() as u32,
-        b: up_f32(ctx, g, &format!("{base}.bias"))?,
+        k: k_pad as u32,
+        m: m_pad as u32,
+        b: bb,
     })
 }
 
@@ -105,11 +141,14 @@ impl Qwen3VlVkEncoder {
                 ln1_b: up_f32(&ctx, &g, &p("ln1.bias"))?,
                 ln2_w: up_f32(&ctx, &g, &p("ln2.weight"))?,
                 ln2_b: up_f32(&ctx, &g, &p("ln2.bias"))?,
-                qkv: up_lin(&ctx, &g, &p("attn_qkv"))?,
-                out: up_lin(&ctx, &g, &p("attn_out"))?,
-                up: up_lin(&ctx, &g, &p("ffn_up"))?,
-                down: up_lin(&ctx, &g, &p("ffn_down"))?,
+                qkv: up_lin(&ctx, &g, &p("attn_qkv"), false, false)?,
+                out: up_lin(&ctx, &g, &p("attn_out"), false, false)?,
+                up: up_lin(&ctx, &g, &p("ffn_up"), true, false)?,
+                down: up_lin(&ctx, &g, &p("ffn_down"), false, true)?,
             });
+        }
+        if blocks.iter().any(|b| b.up.m != b.down.k) {
+            return Err(EngineError::Unsupported("vision FFN widths do not line up after padding".into()));
         }
         let mut deep = Vec::new();
         for block in cpu.tap_blocks() {
@@ -118,15 +157,15 @@ impl Qwen3VlVkEncoder {
                 block,
                 norm_w: up_f32(&ctx, &g, &format!("{p}.norm.weight"))?,
                 norm_b: up_f32(&ctx, &g, &format!("{p}.norm.bias"))?,
-                fc1: up_lin(&ctx, &g, &format!("{p}.fc1"))?,
-                fc2: up_lin(&ctx, &g, &format!("{p}.fc2"))?,
+                fc1: up_lin(&ctx, &g, &format!("{p}.fc1"), false, false)?,
+                fc2: up_lin(&ctx, &g, &format!("{p}.fc2"), false, false)?,
             });
         }
         Ok(Self {
             post_w: up_f32(&ctx, &g, "v.post_ln.weight")?,
             post_b: up_f32(&ctx, &g, "v.post_ln.bias")?,
-            mm0: up_lin(&ctx, &g, "mm.0")?,
-            mm2: up_lin(&ctx, &g, "mm.2")?,
+            mm0: up_lin(&ctx, &g, "mm.0", false, false)?,
+            mm2: up_lin(&ctx, &g, "mm.2", false, false)?,
             blocks,
             deep,
             cpu,
@@ -146,13 +185,6 @@ impl Qwen3VlVkEncoder {
     pub fn encode(&self, chw: &[f32], h: usize, w: usize) -> Result<VisionEmbeds, EngineError> {
         let p = self.cpu.embed_patches(chw, h, w)?;
         let n = p.ph * p.pw;
-        if n > VERIFIED_PATCHES {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                eprintln!("ocak: image with {n} patches is above the verified GPU encoder size ({VERIFIED_PATCHES}); encoding on the CPU");
-            });
-            return self.cpu.encode(chw, h, w);
-        }
         if n > MAX_PATCHES {
             return Err(EngineError::Unsupported(format!(
                 "{n} patches exceed the GPU encoder limit {MAX_PATCHES}"
@@ -193,6 +225,9 @@ impl Qwen3VlVkEncoder {
         let (nn, dd) = (n as u32, d as u32);
         let mut rec = ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
+        // Diagnostic: OCAK_ENC_BLOCKS=k returns the hidden state after k blocks instead of the embeddings.
+        let stop_after: Option<usize> = std::env::var("OCAK_ENC_BLOCKS").ok().and_then(|v| v.parse().ok());
+        let n_blocks = self.blocks.len();
         for (bi, b) in self.blocks.iter().enumerate() {
             rec.layernorm_rows(&hid, 0, &b.ln1_w, &b.ln1_b, &xn, 0, dd, nn, eps);
             rec.barrier();
@@ -222,6 +257,23 @@ impl Qwen3VlVkEncoder {
             rec.barrier();
             rec.add(&hid, 0, &o, 0, nn * dd);
             rec.barrier();
+            // Attention cost grows with the square of the patch count; one submit for all blocks of a big image runs past
+            // the driver's job timeout and the GPU is reset mid-flight, so large images submit block by block.
+            if n > SPLIT_PATCHES && bi + 1 < n_blocks {
+                rec.finish_and_wait().map_err(be)?;
+                rec = ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+                rec.set_defer_barriers(true);
+            }
+            if stop_after == Some(bi + 1) {
+                let mut flat = vec![0f32; n * d];
+                rec.finish_and_read(&mut [(&hid, 0, bytemuck::cast_slice_mut(&mut flat))])
+                    .map_err(be)?;
+                return Ok(VisionEmbeds::new(
+                    (p.ph, p.pw),
+                    flat.chunks(d).map(|c| c.to_vec()).collect(),
+                    Vec::new(),
+                ));
+            }
             if let Some(ti) = self.deep.iter().position(|x| x.block == bi) {
                 // Four consecutive tokens (one 2x2 group) form one 4d-wide row of `hid`.
                 let ds = &self.deep[ti];
