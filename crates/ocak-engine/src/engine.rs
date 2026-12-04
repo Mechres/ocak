@@ -344,7 +344,7 @@ impl NativeEngine {
         crate::exec::set_max_verify(if draft.is_some() { draft_cap + 1 } else { 0 });
         let mut max_ctx = opts.max_ctx.min(cfg.n_ctx_train.max(2048));
         let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, vram_total_free());
-        let weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
+        let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
         // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
         let generic = cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop" && cfg.arch != "qwen4exp";
         let q8_kv = matches!(opts.backend, BackendKind::Vulkan) && generic;
@@ -378,8 +378,16 @@ impl NativeEngine {
                 PAGE_TOKENS as u64 * x.n_layer as u64 * hd as u64 * 4
             }
         } else if cfg.arch == "qwen4exp" {
-            // The CPU executor keeps its own contiguous KV; the pager pages are bookkeeping only.
-            0
+            // The CPU executor keeps its own contiguous KV and the pager pages are bookkeeping only; the Vulkan one
+            // holds the KV and indexer caches in VRAM next to the dense weights, so budget them like other models
+            // (the routed experts take whatever VRAM is left, see `Qwen4VkExec::new`).
+            match (opts.backend, crate::qwen4_exec::Qwen4Mem::from_gguf(&g, crate::qwen4_vk_batch())) {
+                (BackendKind::Vulkan, Some(plan)) => {
+                    weight_bytes = plan.min_resident();
+                    plan.page_bytes
+                }
+                _ => 0,
+            }
         } else if cfg.arch == "inkling2_loop" {
             let (growth, swa) = inkling_kv_plan(&g, max_ctx);
             budget_offset = swa;

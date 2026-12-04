@@ -483,8 +483,34 @@ fn strftime_now(fmt: &str) -> String {
     out
 }
 
+/// Rewrites HF's `{% generation %}` / `{% endgeneration %}` assistant-mask markers (Qwen4's template) into no-op
+/// `set` statements: they only delimit the trainable span for `return_assistant_tokens_mask` and render nothing,
+/// but minijinja does not know the tag. Whitespace-control dashes and the rest of the tag are kept.
+fn strip_generation_tags(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(i) = rest.find("{%") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let Some(j) = tail.find("%}") else { break };
+        let tag = &tail[..j + 2];
+        let inner = tag[2..tag.len() - 2].trim_matches(|c: char| c == '-' || c == '+' || c.is_whitespace());
+        if inner == "generation" || inner == "endgeneration" {
+            let l = if tag.as_bytes().get(2) == Some(&b'-') { "{%-" } else { "{%" };
+            let r = if tag[..tag.len() - 2].ends_with('-') { "-%}" } else { "%}" };
+            out.push_str(&format!("{l} set _generation_marker = none {r}"));
+        } else {
+            out.push_str(tag);
+        }
+        rest = &tail[j + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 impl JinjaTemplate {
     pub fn new(source: &str, bos: &str, eos: &str) -> Result<Self, String> {
+        let source = &*strip_generation_tags(source);
         let mut env = minijinja::Environment::new();
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.set_trim_blocks(true);
@@ -633,7 +659,11 @@ pub fn resolve_template(
     tokenizer_adds_bos: bool,
 ) -> (TemplateFamily, Option<std::sync::Arc<JinjaTemplate>>) {
     let fam = detect_family(chat_template);
-    if !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
+    // Qwen4's template is ChatML-shaped but not Qwen3's: it always opens with a `Reasoning effort is set to ...` system
+    // turn, generates after a bare `<think>`, and renders tools and tool turns itself, so only the model's own
+    // template reproduces its prompts.
+    let own_template = chat_template.is_some_and(|t| t.contains("Reasoning effort is set to"));
+    if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
         return (fam, None);
     }
     let Some(src) = chat_template else { return (fam, None) };
@@ -804,6 +834,13 @@ mod jinja_tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn generation_markers_render_nothing() {
+        let t = JinjaTemplate::new("a{%- generation -%} b {% endgeneration %}c{%- if true -%}d{%- endif -%}", "", "").unwrap();
+        assert_eq!(t.render(&[], false, false).unwrap(), "ab cd");
+        assert!(!strip_generation_tags("{% if x %}{%- generation %}y{% endif %}").contains("generation %}"));
     }
 
     #[test]

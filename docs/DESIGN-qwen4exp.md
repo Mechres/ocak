@@ -40,6 +40,23 @@ GPU reads over PCIe, so the whole model is GPU-resident on a 12 GB card with 16 
 llama.cpp ("The capital of France is" -> "Paris. The capital of Germany is Berlin. ..."). Decode is 25-29 tok/s
 (CPU reference: 2.6); the dense layers take about 35 ms per token, the rest is expert reads.
 
+## Chat template
+
+Qwen4's template looks like ChatML (`<|im_start|>`) but is not Qwen3's: every prompt starts with a
+`<|im_start|>system\nReasoning effort is set to <effort>.<|im_end|>` turn (a user system message follows as a second
+system turn), assistant history renders as `<think></think>` + content, generation starts after a bare `<think>`
+(plus `</think>` for `off`), tools are declared by the template and tool results are `tool` turns. The built-in ChatML
+renderer produced none of that, so `resolve_template` now selects the model's own Jinja template whenever it contains
+`Reasoning effort is set to`. minijinja does not know HF's `{% generation %}` assistant-mask tags (they render nothing),
+so they are rewritten to no-op statements before compiling. Rendered prompts were compared against llama.cpp's
+`/apply-template` for 16 conversation/setting combinations (user, system + user, multi-turn, with default, thinking off,
+`low` and `off`) and are identical. The tool dialect `Qwen4` keeps the Qwen XML output format but lets the template
+render declarations, calls and results. A forced `tool_choice` prefill is skipped while the prompt is inside an open
+`<think>` (the default).
+
+Tokenization (pre-tokenizer `qwen4` = llama.cpp's `qwen35` regex with letters-and-marks) was compared against
+`llama-tokenize` on 16 strings (English, Turkish, CJK, emoji, code, whitespace runs, special-token text): identical.
+
 ## Sparse attention (indexer)
 
 Each full-attention layer has an indexer (`blk.N.indexer.*`): a 128-wide key per position (`k_proj`), pooled over
@@ -61,4 +78,4 @@ kernel. The raw and pooled key caches are kept current in every chunk so a conte
 - No MTP (the separate `mtp-*.gguf` is not used) and no vision.
 - Prefix reuse (Vulkan): the engine keeps the DeltaNet conv/SSM states, PLE history and token history taken right before the last `<|im_start|>` turn of a request and resumes the next request from it when its prompt extends that prefix (chat turns re-render the final assistant turn, so the end of the previous prompt itself is not reusable). One snapshot is kept, so a different conversation in between evicts it; KV for the prefix stays in the executor. A request that extends the whole previous sequence continues in place.
 - Output near ties (a token pair within ~0.1 nat) can flip between kernel variants and against llama.cpp: the hyper-connection norm amplifies rounding, and batched, sequential and reference paths differ by up to ~0.5 nat in individual logits.
-- `reasoning_effort` (`xhigh`, `high`, `low`, `off`) is accepted on `/v1/chat/completions` (top level or inside `chat_template_kwargs`) and passed to templates that read it; `off` also turns thinking off. Anthropic requests keep `thinking: {type}` only.
+- `reasoning_effort` (`xhigh`, `high`, `low`, `off`; written into the template's system line) is accepted on `/v1/chat/completions` (top level or inside `chat_template_kwargs`) and passed to templates that read it; `off` also turns thinking off. Anthropic requests keep `thinking: {type}` only.

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 /// Tokens per prefill chunk (batch size of the batched kernels).
 const PB: usize = 1024;
+const _: () = assert!(PB == 1024, "keep crate::qwen4_vk_batch() in step with PB");
 
 fn be(e: ocak_vk::VkError) -> EngineError {
     EngineError::Backend(e.to_string())
@@ -235,16 +236,24 @@ impl Qwen4VkExec {
         let mut ple_layer = None;
         // Expert placement: VRAM first (OCAK_QWEN4_VRAM_EXPERTS_MB, default 6500), then host-visible GTT; layers
         // that fit in neither keep their routed experts on the CPU.
-        let vram_budget = std::env::var("OCAK_QWEN4_VRAM_EXPERTS_MB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(6500)
-            << 20;
-        let gtt_budget = std::env::var("OCAK_QWEN4_GTT_EXPERTS_MB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(14500)
-            << 20;
+        let plan = crate::qwen4_exec::Qwen4Mem::from_gguf(&g, PB);
+        let tel = ocak_sysfs::amdgpu::discover_amd_gpu()
+            .map(|d| d.telemetry())
+            .filter(|t| t.vram_total_bytes > 0);
+        let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v << 20);
+        let vram_budget = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
+            // Free VRAM minus the dense weights, scratch, one staging layer, the KV/indexer caches for `max_ctx` and a margin.
+            (Some(p), Some(t)) => {
+                let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
+                let ctx = (max_ctx as u64 / 16 + 1) * p.page_bytes;
+                free.saturating_sub((768 << 20) + p.min_resident() + ctx)
+            }
+            _ => 6500 << 20,
+        });
+        let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match &tel {
+            Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes).saturating_sub(1 << 30),
+            _ => 14500 << 20,
+        });
         let (mut vram_used, mut gtt_used) = (0u64, 0u64);
         let (mut n_vram, mut n_gtt, mut n_cpu) = (0usize, 0usize, 0usize);
         for (il, l) in layers_w.iter().enumerate() {

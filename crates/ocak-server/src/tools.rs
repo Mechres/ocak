@@ -21,6 +21,9 @@ pub enum ToolDialect {
     /// `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>` (the Qwen3.5
     /// family: RVN, Ternary Bonsai, ...).
     QwenXml,
+    /// Qwen4: the QwenXml call layout, but tools, calls and results go through the model's own Jinja template
+    /// (`tool_declare` + structured messages, results as `tool` turns).
+    Qwen4,
 }
 
 impl ToolDialect {
@@ -36,7 +39,9 @@ impl ToolDialect {
     pub fn for_model(fam: TemplateFamily, arch: &str) -> Self {
         if arch == "gemma4" {
             Self::Gemma4
-        } else if arch == "qwen35" || arch == "qwen4exp" {
+        } else if arch == "qwen4exp" {
+            Self::Qwen4
+        } else if arch == "qwen35" {
             Self::QwenXml
         } else {
             Self::for_family(fam)
@@ -163,7 +168,7 @@ impl ToolChoice {
     pub fn prefill_for(&self, dialect: ToolDialect) -> Option<String> {
         match dialect {
             ToolDialect::Hermes => self.prefill(),
-            ToolDialect::QwenXml => match self {
+            ToolDialect::QwenXml | ToolDialect::Qwen4 => match self {
                 Self::Required => Some("<tool_call>\n<function=".to_string()),
                 Self::Named(n) => Some(format!("<tool_call>\n<function={n}>\n")),
                 _ => None,
@@ -236,7 +241,7 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
              the function call, but NOT after\n- If there is no function call available, answer the question like normal with \
              your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
         ),
-        ToolDialect::Hermes | ToolDialect::Inkling | ToolDialect::Gemma4 => s.push_str(
+        ToolDialect::Hermes | ToolDialect::Inkling | ToolDialect::Gemma4 | ToolDialect::Qwen4 => s.push_str(
             "</tools>\n\nFor each function call, return a json object with function name and arguments within \
              <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
         ),
@@ -270,7 +275,7 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
         msgs.insert(0, ChatMessage::new("tool_declare", payload));
         return;
     }
-    if dialect == ToolDialect::Gemma4 {
+    if matches!(dialect, ToolDialect::Gemma4 | ToolDialect::Qwen4) {
         // The model's own template declares the tools: hand it the OpenAI-shaped definitions.
         let defs: Vec<Value> = tools
             .iter()
@@ -1099,7 +1104,7 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
         ToolDialect::Hermes => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_call_json(b, id_prefix)),
         ToolDialect::Xing => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_xing_call(b, tools, id_prefix)),
         ToolDialect::Inkling => parse_inkling_calls(text, id_prefix),
-        ToolDialect::QwenXml => parse_qwen_xml_text(text, tools, id_prefix),
+        ToolDialect::QwenXml | ToolDialect::Qwen4 => parse_qwen_xml_text(text, tools, id_prefix),
         ToolDialect::Gemma4 => parse_tagged(text, "<|tool_call>", "<tool_call|>", &|b| parse_gemma_call(b, id_prefix)),
     }
 }

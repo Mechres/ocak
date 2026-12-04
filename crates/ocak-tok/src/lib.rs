@@ -400,6 +400,32 @@ mod oracle_cli_tests {
         let tok = super::Tokenizer::from_gguf(&gf).unwrap();
         println!("IDS {:?}", tok.encode(&t, false, false));
     }
+
+    /// Prints the prompt the resolved chat template renders for the OpenAI-style messages in the JSON file
+    /// OCAK_TOK_MSGS (plain role/content strings), with OCAK_TOK_THINK=0 for `enable_thinking: false` and
+    /// OCAK_TOK_EFFORT for `reasoning_effort`, for comparison against llama.cpp's `/apply-template`.
+    #[test]
+    #[ignore = "manual oracle comparison"]
+    fn print_render() {
+        let (Ok(m), Ok(f)) = (std::env::var("OCAK_TOK_MODEL"), std::env::var("OCAK_TOK_MSGS")) else {
+            return;
+        };
+        let gf = ocak_gguf::GgufFile::open(&m).unwrap();
+        let tok = super::Tokenizer::from_gguf(&gf).unwrap();
+        let tpl = tok.chat_template().map(str::to_string);
+        let (fam, jinja) = super::template::resolve_template(tpl.as_deref(), "", "", false);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        let msgs: Vec<super::ChatMessage> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| super::ChatMessage::new(m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+            .collect();
+        let think = std::env::var("OCAK_TOK_THINK").map(|v| v != "0").unwrap_or(true);
+        let effort = std::env::var("OCAK_TOK_EFFORT").ok();
+        let out = super::template::render_resolved_effort(fam, jinja.as_deref(), &msgs, true, think, effort.as_deref());
+        println!("RENDER_BEGIN{out}RENDER_END");
+    }
 }
 
 #[cfg(test)]

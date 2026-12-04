@@ -964,6 +964,73 @@ impl Qwen4Exec {
     }
 }
 
+/// VRAM plan of the Vulkan executor (bytes), derived from the GGUF alone.
+#[derive(Debug, Clone, Copy)]
+pub struct Qwen4Mem {
+    /// Dense weights (attention/DeltaNet, hyper-connections, shared experts, router, indexer, output head).
+    pub dense: u64,
+    /// All routed-expert tensors.
+    pub experts: u64,
+    /// One layer's routed-expert tensors (also the size of the VRAM staging copies used for prefill).
+    pub expert_layer: u64,
+    /// Activation scratch of the batched kernels.
+    pub scratch: u64,
+    /// KV cache plus indexer caches per 16 tokens of context.
+    pub page_bytes: u64,
+}
+
+impl Qwen4Mem {
+    pub fn from_gguf(g: &GgufFile, prefill_batch: usize) -> Option<Self> {
+        let n_layer = g.arch_u64("block_count")? as usize;
+        let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
+        let n_full = (0..n_layer).filter(|i| (i + 1).is_multiple_of(interval)).count() as u64;
+        let (mut dense, mut experts, mut expert_layer) = (0u64, 0u64, 0u64);
+        for t in &g.tensors {
+            match t.name.as_str() {
+                "token_embd.weight" | "per_layer_token_embd.weight" => {}
+                n if n.ends_with("_exps.weight") => {
+                    experts += t.n_bytes;
+                    if n.starts_with("blk.0.") {
+                        expert_layer += t.n_bytes;
+                    }
+                }
+                _ => dense += t.n_bytes,
+            }
+        }
+        let n_kv = g.arch_u64("attention.head_count_kv")? as usize;
+        let hd = g.arch_u64("attention.key_length")? as usize;
+        let idx_dim = g.arch_u64("attention.indexer.key_length").unwrap_or(0);
+        let kpool = g
+            .ints("qwen4exp.attention.compress_ratios")
+            .and_then(|v| v.iter().copied().find(|&r| r > 0))
+            .unwrap_or(0) as u64;
+        let row_words = ocak_vk_row_words(n_kv, hd) as u64;
+        let mut page = n_full * (2 * 16 * row_words * 4);
+        if let Some(blocks) = 16u64.checked_div(kpool) {
+            page += n_full * (16 * idx_dim * 4 + blocks * idx_dim * 4);
+            // The indexer's score scratch: one row of blocks per prefill-batch token.
+            page += prefill_batch as u64 * blocks * 4;
+        }
+        Some(Self {
+            dense,
+            experts,
+            expert_layer,
+            scratch: 600 << 20,
+            page_bytes: page,
+        })
+    }
+
+    /// VRAM held regardless of where the routed experts live: dense weights, scratch and one staging layer.
+    pub fn min_resident(&self) -> u64 {
+        self.dense + self.scratch + self.expert_layer
+    }
+}
+
+/// Words of one Q8 KV row (same formula as `ocak_vk::q8_kv_row_words`, kept here so non-Vulkan builds compile).
+fn ocak_vk_row_words(n_kv_heads: usize, head_dim: usize) -> usize {
+    n_kv_heads * (head_dim / 2).div_ceil(16) * 9
+}
+
 // Accessors used by the Vulkan executor (`qwen4_vk`), which keeps this one as its CPU half.
 impl Qwen4Exec {
     pub(crate) fn dims(&self) -> (usize, usize, usize, usize, usize, usize) {
