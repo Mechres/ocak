@@ -144,11 +144,11 @@ struct GLayer {
 
 struct Bufs {
     ple_e: Buffer,
-    ple_key: Buffer,
-    ple_keyn: Buffer,
-    ple_qn: Buffer,
-    ple_val: Buffer,
-    ple_g: Buffer,
+    ple_key: Arc<Buffer>,
+    ple_keyn: Arc<Buffer>,
+    ple_qn: Arc<Buffer>,
+    ple_val: Arc<Buffer>,
+    ple_g: Arc<Buffer>,
     ple_nrm: Buffer,
     /// The last `(kern - 1) * dil` normalized PLE vectors before the current chunk, oldest first (zero when missing).
     ple_hist: Buffer,
@@ -163,14 +163,14 @@ struct Bufs {
     mixed: Buffer,
     block: Buffer,
     moe_up: Buffer,
-    qkv_raw: Buffer,
-    z: Buffer,
+    qkv_raw: Arc<Buffer>,
+    z: Arc<Buffer>,
     alpha: Buffer,
     beta: Buffer,
-    qkv_conv: Buffer,
-    dn_out: Buffer,
-    dn_norm: Buffer,
-    q_full: Buffer,
+    qkv_conv: Arc<Buffer>,
+    dn_out: Arc<Buffer>,
+    dn_norm: Arc<Buffer>,
+    q_full: Arc<Buffer>,
     q: Buffer,
     g: Buffer,
     k: Buffer,
@@ -196,9 +196,9 @@ struct Bufs {
     idx_cnt: Buffer,
     top_ids: Buffer,
     top_w: Buffer,
-    e_gate: Buffer,
-    e_up: Buffer,
-    e_act: Buffer,
+    e_gate: Arc<Buffer>,
+    e_up: Arc<Buffer>,
+    e_act: Arc<Buffer>,
     e_tmp: Buffer,
     logits: Buffer,
     pt: Buffer,
@@ -641,16 +641,38 @@ impl Qwen4VkExec {
         let hc_out = layers.iter().flat_map(|l| [l.hc_attn.down.m, l.hc_ffn.down.m]).max().unwrap_or(0) as usize;
         let n_ff_sh = layers.iter().map(|l| l.gate_sh.m as usize).max().unwrap_or(0);
         let n_ff_exp = layers_w.iter().map(|l| l.ffn.gate_exps.info.ne[1] as usize).max().unwrap_or(0);
+        // Scratch with disjoint lifetimes shares memory. The PLE temporaries are live only inside `rec_ple`, between
+        // two layers, when the mixer scratch of the previous layer is dead; the routed-expert intermediates are live
+        // only in the FFN half of a layer, when the DeltaNet scratch is dead. A global barrier separates the halves.
+        let own = |n: usize| zeros(&ctx, n).map(Arc::new);
+        let share = |donor: &Arc<Buffer>, n: usize| -> Result<Arc<Buffer>, EngineError> {
+            if donor.size() >= (n * 4) as u64 {
+                Ok(donor.clone())
+            } else {
+                own(n)
+            }
+        };
+        let (qkv_raw, qkv_conv, q_full) = (own(p * conv_ch)?, own(p * conv_ch)?, own(p * 2 * q_dim)?);
+        let (dn_z, dn_out, dn_norm) = (own(p * vh * sd)?, own(p * vh * sd)?, own(p * vh * sd)?);
+        let ple_key = share(&qkv_raw, p * hc * n)?;
+        let ple_keyn = share(&qkv_conv, p * hc * n)?;
+        let ple_qn = share(&q_full, p * hc * n)?;
+        // `ple_key` is dead once its norm is written, before `ple_gate` writes `ple_g` (a barrier sits between).
+        let ple_g = ple_key.clone();
+        let ple_val = share(&dn_norm, p * n)?;
+        let e_gate = share(&dn_z, p * n_used * n_ff_exp.max(512))?;
+        let e_up = share(&dn_out, p * n_used * n_ff_exp.max(512))?;
+        let e_act = share(&dn_norm, p * n_used * n_ff_exp.max(512))?;
         let b = Bufs {
             res: z(p * hc * n)?,
             xn: z(p * hc * n)?,
             li: z(p * (hc * n).min(512).max(hc_out))?,
             ple_e: z(p * ple_dim)?,
-            ple_key: z(p * hc * n)?,
-            ple_keyn: z(p * hc * n)?,
-            ple_qn: z(p * hc * n)?,
-            ple_val: z(p * n)?,
-            ple_g: z(p * hc * n)?,
+            ple_key,
+            ple_keyn,
+            ple_qn,
+            ple_val,
+            ple_g,
             ple_nrm: z(p * hc * n)?,
             ple_hist: z(ple_hist_rows * hc * n)?,
             ple_tmp: z(ple_hist_rows * hc * n)?,
@@ -661,14 +683,14 @@ impl Qwen4VkExec {
             mixed: z(p * n)?,
             block: z(p * n)?,
             moe_up: z(p * n)?,
-            qkv_raw: z(p * conv_ch)?,
-            z: z(p * vh * sd)?,
+            qkv_raw,
+            z: dn_z,
             alpha: z(p * vh)?,
             beta: z(p * vh)?,
-            qkv_conv: z(p * conv_ch)?,
-            dn_out: z(p * vh * sd)?,
-            dn_norm: z(p * vh * sd)?,
-            q_full: z(p * 2 * q_dim)?,
+            qkv_conv,
+            dn_out,
+            dn_norm,
+            q_full,
             q: z(p * q_dim)?,
             g: z(p * q_dim)?,
             k: z(p * n_kv * hd)?,
@@ -693,9 +715,9 @@ impl Qwen4VkExec {
             idx_cnt: z(p)?,
             top_ids: z(p * n_used)?,
             top_w: z(p * n_used)?,
-            e_gate: z(p * n_used * n_ff_exp.max(512))?,
-            e_up: z(p * n_used * n_ff_exp.max(512))?,
-            e_act: z(p * n_used * n_ff_exp.max(512))?,
+            e_gate,
+            e_up,
+            e_act,
             e_tmp: z(p * n_used * n)?,
             logits: z(n_vocab)?,
             pt: pt_buf,
