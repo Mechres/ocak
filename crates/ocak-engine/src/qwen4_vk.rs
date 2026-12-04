@@ -1351,17 +1351,17 @@ impl Qwen4VkExec {
 
     /// Routed experts on the GPU: router top-k, gate/up/down, weighted sum into `moe_up`. Prefill-sized batches use
     /// the expert-grouped matmuls (host-resident layers are first copied wholesale into the VRAM staging buffers).
-    /// With `sh` (decode only, after `rec_ffn_in`) the shared expert's remaining steps are recorded inside the routed
+    /// With `sh` (decode-sized, after `rec_ffn_in`) the shared expert's remaining steps are recorded inside the routed
     /// experts' barrier phases instead of before them, so they overlap the router, lookup and PCIe copies.
     fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32, il: usize, sh: Option<&GLayer>) {
         let b = &self.b;
-        debug_assert!(sh.is_none() || bt == 1);
+        debug_assert!(sh.is_none() || bt <= 4);
         let (n_exp, n_used) = self.cpu.n_expert_used();
         let (n, _, _, _, _, _) = self.cpu.dims();
         let (n_exp, n_used, ne) = (n_exp as u32, n_used as u32, n as u32);
         let n_ffe = e.gate.m;
         if let Some(l) = sh {
-            rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, l.gate_sh.m);
+            rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         }
         rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
         rec.barrier();
@@ -1421,25 +1421,31 @@ impl Qwen4VkExec {
                 .as_ref()
                 .filter(|c| (bt * n_used) as usize <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
             if let Some(l) = sh {
-                Self::mm(rec, &l.down_sh, 0, l.down_sh.m, &b.sh_mid, &b.sh_out, 1);
+                Self::mm(rec, &l.down_sh, 0, l.down_sh.m, &b.sh_mid, &b.sh_out, bt);
             }
             let mut sh_done = false;
             if let Some(c) = cached {
-                c.record_with(
+                let srcs = [&e.gate.buf, &e.up.buf, &e.down.buf];
+                let sizes = [e.g_slice, e.u_slice, e.d_slice];
+                // Gate and up are copied first; the down copy shares the phase of the gate/up matvecs (it is needed
+                // only after the barrier that follows them).
+                c.record_head(
                     rec,
                     &b.top_ids,
                     &b.cache_ids,
                     &b.cache_misses,
                     bt * n_used,
                     n_exp,
-                    &[&e.gate.buf, &e.up.buf, &e.down.buf],
-                    &[e.g_slice, e.u_slice, e.d_slice],
+                    &srcs,
+                    &sizes,
+                    2,
                     |rec| {
                         if let Some(l) = sh {
-                            rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, 1);
+                            rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, bt);
                         }
                     },
                 );
+                c.fill_from(rec, &b.cache_misses, bt * n_used, &srcs, &sizes, 2);
                 sh_done = true;
             }
             let (ids, wg, wu, wd) = match cached {
@@ -1483,7 +1489,7 @@ impl Qwen4VkExec {
             rec.barrier();
             if let (Some(l), false) = (sh, sh_done) {
                 // Uncached layer: the shared expert's down projection ran with the gate/up matvecs.
-                rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, 1);
+                rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, bt);
             }
             rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
             rec.barrier();

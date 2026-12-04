@@ -132,20 +132,60 @@ impl ExpertCache {
         slice_bytes: &[u64],
         mid: impl FnOnce(&mut Recorder<'_>),
     ) {
-        debug_assert!(count as usize <= MAX_IDS && srcs.len() == self.bufs.len());
+        self.record_head(rec, ids, slot_ids, misses, count, n_expert, srcs, slice_bytes, srcs.len(), mid);
+        // (no tail left to overlap)
+    }
+
+    /// Like `record_with`, but only tensors `0..first` are copied before the closing barrier; the caller launches
+    /// `fill_from(.., first)` for the rest in the phase of work that does not need them yet (and must put a barrier
+    /// before their first use).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_head(
+        &self,
+        rec: &mut Recorder<'_>,
+        ids: &Buffer,
+        slot_ids: &Buffer,
+        misses: &Buffer,
+        count: u32,
+        n_expert: u32,
+        srcs: &[&Buffer],
+        slice_bytes: &[u64],
+        first: usize,
+        mid: impl FnOnce(&mut Recorder<'_>),
+    ) {
+        debug_assert!(count as usize <= MAX_IDS && srcs.len() == self.bufs.len() && first <= srcs.len());
         rec.moe_cache_resolve(ids, &self.state, slot_ids, misses, count, n_expert, self.slots);
         rec.barrier();
         mid(rec);
+        self.fill_range(rec, misses, count, srcs, slice_bytes, 0, first);
+        rec.barrier();
+    }
+
+    /// Copies the missing experts of tensors `from..` (no barrier).
+    pub fn fill_from(&self, rec: &mut Recorder<'_>, misses: &Buffer, count: u32, srcs: &[&Buffer], slice_bytes: &[u64], from: usize) {
+        self.fill_range(rec, misses, count, srcs, slice_bytes, from, srcs.len());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_range(
+        &self,
+        rec: &mut Recorder<'_>,
+        misses: &Buffer,
+        count: u32,
+        srcs: &[&Buffer],
+        slice_bytes: &[u64],
+        from: usize,
+        to: usize,
+    ) {
         // The fill shader copies two tensors per dispatch.
-        for i in (0..srcs.len()).step_by(2) {
+        for i in (from..to).step_by(2) {
             let v0 = (slice_bytes[i] / 16) as u32;
-            let (s1, b1, v1) = match srcs.get(i + 1) {
+            let (s1, b1, v1) = match srcs.get(i + 1).filter(|_| i + 1 < to) {
                 Some(&s1) => (s1, &self.bufs[i + 1], (slice_bytes[i + 1] / 16) as u32),
                 None => (srcs[i], &self.bufs[i], 0),
             };
             rec.moe_cache_fill(misses, srcs[i], &self.bufs[i], s1, b1, v0, v1, count);
         }
-        rec.barrier();
     }
 }
 
