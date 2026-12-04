@@ -507,6 +507,18 @@ impl JinjaTemplate {
     }
 
     pub fn render(&self, messages: &[ChatMessage], add_generation_prompt: bool, enable_thinking: bool) -> Result<String, String> {
+        self.render_with(messages, add_generation_prompt, enable_thinking, None)
+    }
+
+    /// Like `render`, additionally exposing `reasoning_effort` to templates that read it (Qwen4: `xhigh`, `high`, `low`,
+    /// `off`). The variable stays undefined when `None`, so templates that default it keep doing so.
+    pub fn render_with(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+        reasoning_effort: Option<&str>,
+    ) -> Result<String, String> {
         // `tool_declare` messages carry the request's tool definitions (OpenAI shape, as JSON) for the
         // template's own `tools` variable; free text in them is fenced like message content.
         let tools: Vec<serde_json::Value> = messages
@@ -560,14 +572,18 @@ impl JinjaTemplate {
             minijinja::Value::from_serialize(&tools)
         };
         let tpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
-        tpl.render(minijinja::context! {
+        let base = minijinja::context! {
             messages => msgs,
             add_generation_prompt => add_generation_prompt,
             enable_thinking => enable_thinking,
             bos_token => self.bos.as_str(),
             eos_token => self.eos.as_str(),
             tools => tools_val,
-        })
+        };
+        match reasoning_effort {
+            Some(effort) => tpl.render(minijinja::context! { reasoning_effort => effort, ..base }),
+            None => tpl.render(base),
+        }
         .map_err(|e| format!("{e:#}"))
     }
 }
@@ -671,8 +687,20 @@ pub fn render_resolved(
     add_generation_prompt: bool,
     enable_thinking: bool,
 ) -> String {
+    render_resolved_effort(fam, jinja, messages, add_generation_prompt, enable_thinking, None)
+}
+
+/// `render_resolved` with a `reasoning_effort` for templates that take one (see `JinjaTemplate::render_with`).
+pub fn render_resolved_effort(
+    fam: TemplateFamily,
+    jinja: Option<&JinjaTemplate>,
+    messages: &[ChatMessage],
+    add_generation_prompt: bool,
+    enable_thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> String {
     if let (TemplateFamily::Jinja, Some(t)) = (fam, jinja) {
-        if let Ok(s) = t.render(messages, add_generation_prompt, enable_thinking) {
+        if let Ok(s) = t.render_with(messages, add_generation_prompt, enable_thinking, reasoning_effort) {
             return s;
         }
         if messages.first().is_some_and(|m| m.role == "system" || m.role == "developer") {
@@ -688,7 +716,7 @@ pub fn render_resolved(
                     },
                 ),
             }
-            if let Ok(s) = t.render(&merged, add_generation_prompt, enable_thinking) {
+            if let Ok(s) = t.render_with(&merged, add_generation_prompt, enable_thinking, reasoning_effort) {
                 return s;
             }
         }
@@ -776,6 +804,24 @@ mod jinja_tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn reasoning_effort_is_only_defined_when_given() {
+        let t = JinjaTemplate::new(
+            "{% if reasoning_effort is defined %}effort={{ reasoning_effort }}{% else %}default{% endif %}|{{ enable_thinking }}",
+            "",
+            "",
+        )
+        .unwrap();
+        let m = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+            ..Default::default()
+        }];
+        assert_eq!(t.render(&m, true, true).unwrap(), "default|True");
+        assert_eq!(t.render_with(&m, true, false, Some("off")).unwrap(), "effort=off|False");
+        assert_eq!(t.render_with(&m, true, true, Some("xhigh")).unwrap(), "effort=xhigh|True");
     }
 
     #[test]

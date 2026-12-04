@@ -1,0 +1,121 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Qwen4 sparse attention over the Q8 paged KV cache (head_dim 256, 8 query heads per KV head). One workgroup per
+// (KV head, token): 8 waves walk the token's positions (the blocks listed in ids[t][..], `cnt[t]` of them, `kpool`
+// consecutive positions each, plus its own incomplete block) with an online softmax, each K/V row loaded once for all
+// 8 query heads; the waves' partial states are merged at the end.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
+layout(set = 0, binding = 2) readonly buffer PT { uint pt[]; };
+layout(set = 0, binding = 3) readonly buffer IDS { uint ids[]; };
+layout(set = 0, binding = 4) readonly buffer CNT { uint cnt[]; };
+layout(set = 0, binding = 5) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint layer_kv_off;
+    uint n_heads;
+    uint n_kv;
+    uint head_dim;     // 256
+    uint pos0;
+    uint kpool;
+    uint top;          // ids stride
+    float scale;
+} pc;
+#define NG 8u
+#define G 8u
+shared float sm_m[NG][G];
+shared float sm_l[NG][G];
+shared vec4 sm_acc[NG][64];
+
+vec4 q8_quad(uint base, uint w) {
+    uint blk = w >> 3u;
+    vec4 qv = unpackSnorm4x8(kv[base + blk * 9u + (w & 7u)]);
+    float d = uintBitsToFloat(kv[base + blk * 9u + 8u]) * 127.0;
+    return qv * d;
+}
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint r = pc.pos0 + t;
+    uint nb = cnt[t];
+    uint nsel_tok = nb * pc.kpool;
+    uint n_tail = (r + 1u) % pc.kpool;
+    uint ntok = nsel_tok + n_tail;
+    uint hd = pc.head_dim;
+    uint head_words = ((hd / 2u + 15u) / 16u) * 9u;
+    uint row_words = pc.n_kv * head_words;
+
+    vec4 qreg[G][2];
+    vec4 acc[G][2];
+    float m[G];
+    float l[G];
+    for (uint g = 0u; g < G; g++) {
+        uint h = kvh * G + g;
+        for (uint j = 0u; j < 2u; j++) {
+            uint w = lane + j * 32u;
+            uint qb = (t * pc.n_heads + h) * hd + 4u * w;
+            qreg[g][j] = vec4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]) * pc.scale;
+            acc[g][j] = vec4(0.0);
+        }
+        m[g] = -3.402823466e38;
+        l[g] = 0.0;
+    }
+    for (uint i = wave; i < ntok; i += NG) {
+        uint p = (i < nsel_tok) ? ids[t * pc.top + i / pc.kpool] * pc.kpool + (i % pc.kpool) : r + 1u - n_tail + (i - nsel_tok);
+        uint page = pt[p >> 4u];
+        uint slot = p & 15u;
+        uint kb = pc.layer_kv_off + ((page * 2u) * 16u + slot) * row_words + kvh * head_words;
+        uint vb = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + kvh * head_words;
+        vec4 kp[2];
+        vec4 vp[2];
+        for (uint j = 0u; j < 2u; j++) {
+            uint w = lane + j * 32u;
+            kp[j] = q8_quad(kb, w);
+            vp[j] = q8_quad(vb, w);
+        }
+        for (uint g = 0u; g < G; g++) {
+            float part = dot(qreg[g][0], kp[0]) + dot(qreg[g][1], kp[1]);
+            float s = subgroupClusteredAdd(part, 32u);
+            float m_new = max(m[g], s);
+            float alpha = exp(m[g] - m_new);
+            float pe = exp(s - m_new);
+            l[g] = l[g] * alpha + pe;
+            for (uint j = 0u; j < 2u; j++) acc[g][j] = acc[g][j] * alpha + pe * vp[j];
+            m[g] = m_new;
+        }
+    }
+    if (lane == 0u) {
+        for (uint g = 0u; g < G; g++) {
+            sm_m[wave][g] = m[g];
+            sm_l[wave][g] = l[g];
+        }
+    }
+    for (uint g = 0u; g < G; g++) {
+        for (uint j = 0u; j < 2u; j++) sm_acc[wave][lane + j * 32u] = acc[g][j];
+        barrier();
+        float gm = -3.402823466e38;
+        for (uint k = 0u; k < NG; k++) if (sm_l[k][g] > 0.0) gm = max(gm, sm_m[k][g]);
+        float wk[NG];
+        float L = 0.0;
+        for (uint k = 0u; k < NG; k++) {
+            wk[k] = (sm_l[k][g] > 0.0) ? exp(sm_m[k][g] - gm) : 0.0;
+            L += sm_l[k][g] * wk[k];
+        }
+        uint h = kvh * G + g;
+        if (tid < 64u) {
+            vec4 rr = vec4(0.0);
+            for (uint k = 0u; k < NG; k++) rr += sm_acc[k][tid] * wk[k];
+            rr /= L;
+            uint ob = (t * pc.n_heads + h) * hd + 4u * tid;
+            o[ob] = rr.x;
+            o[ob + 1u] = rr.y;
+            o[ob + 2u] = rr.z;
+            o[ob + 3u] = rr.w;
+        }
+        barrier();
+    }
+}

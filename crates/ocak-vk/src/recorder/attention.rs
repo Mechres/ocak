@@ -707,6 +707,49 @@ impl<'a> Recorder<'a> {
             0,
         );
     }
+    /// Qwen4 sparse attention over the Q8 paged KV cache for `batch` tokens at `pos0..`: each (head, token) attends the
+    /// blocks listed in `ids`/`cnt` (from `idx_topk`) plus its own incomplete block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_sparse(
+        &mut self,
+        q: &Buffer,
+        kv: &Buffer,
+        layer_kv_off: u64,
+        page_table: &Buffer,
+        ids: &Buffer,
+        cnt: &Buffer,
+        out: &Buffer,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        pos0: u32,
+        kpool: u32,
+        top: u32,
+        scale: f32,
+        batch: u32,
+    ) {
+        assert_eq!(head_dim, 256, "attn_sparse is written for 256-wide heads");
+        assert_eq!(n_heads / n_kv_heads, 8, "attn_sparse is written for 8 query heads per KV head");
+        let pc = [
+            off_u32(layer_kv_off),
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos0,
+            kpool,
+            top,
+            scale.to_bits(),
+        ];
+        self.dispatch_raw(
+            &self.ctx.pipelines.attn_sparse,
+            &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n_kv_heads,
+            batch,
+            1,
+        );
+    }
+
     /// Whether `attention_prefill` has a flash kernel for this shape above head_dim 256 (the 512-wide build).
     pub fn prefill_flash_wide(&self, n_heads: u32, n_kv_heads: u32, head_dim: u32) -> bool {
         let group = n_heads / n_kv_heads.max(1);

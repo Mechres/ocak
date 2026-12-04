@@ -38,6 +38,16 @@ struct GHc {
     inject: bool,
 }
 
+/// Sparse-attention indexer of a full layer on the device, with its caches of raw and pooled keys.
+struct GIdx {
+    q_proj: GMat,
+    k_proj: GMat,
+    q_norm: Buffer,
+    k_norm: Buffer,
+    raw: Buffer,
+    pooled: Buffer,
+}
+
 enum GMixer {
     Linear {
         qkvz: GMat,
@@ -58,6 +68,7 @@ enum GMixer {
         q_norm: Buffer,
         k_norm: Buffer,
         kv_off: u64,
+        idx: Option<GIdx>,
     },
 }
 
@@ -116,6 +127,11 @@ struct Bufs {
     sg: Buffer,
     moe_list: Buffer,
     factors: Buffer,
+    idx_k: Buffer,
+    idx_q: Buffer,
+    idx_score: Buffer,
+    idx_ids: Buffer,
+    idx_cnt: Buffer,
     top_ids: Buffer,
     top_w: Buffer,
     e_gate: Buffer,
@@ -136,6 +152,7 @@ pub struct Qwen4VkExec {
     b: Bufs,
     /// VRAM copies of one layer's experts (gate, up, down) for the grouped matmuls over host-resident layers.
     stage: Option<[Buffer; 3]>,
+    max_ctx: usize,
     logits: Vec<f32>,
     hidden: Vec<f32>,
     ple_layer: Option<usize>,
@@ -208,6 +225,8 @@ impl Qwen4VkExec {
         let cpu = Qwen4Exec::new(Arc::clone(&g), max_ctx)?;
         let (n, hc, n_head, n_kv, hd, _n_rot) = cpu.dims();
         let (kh, vh, sd, k_conv) = cpu.ssm_dims();
+        let (idx_heads, idx_dim, idx_top_k, idx_kpool) = cpu.idx_params();
+        let _ = (idx_heads, idx_top_k);
         let (layers_w, output_w, head_w) = cpu.weights();
         let n_pages = max_ctx.div_ceil(16) + 1;
         let row_words = ocak_vk::q8_kv_row_words(n_kv, hd);
@@ -262,6 +281,7 @@ impl Qwen4VkExec {
                     q_norm,
                     k_norm,
                     o,
+                    idx,
                 } => {
                     let off = kv_words;
                     kv_words += (n_pages * 2 * 16 * row_words) as u64;
@@ -273,6 +293,17 @@ impl Qwen4VkExec {
                         q_norm: upload_f32(&ctx, q_norm)?,
                         k_norm: upload_f32(&ctx, k_norm)?,
                         kv_off: off,
+                        idx: match idx {
+                            Some(w) => Some(GIdx {
+                                q_proj: upload_mat(&ctx, &g, &w.q_proj)?,
+                                k_proj: upload_mat(&ctx, &g, &w.k_proj)?,
+                                q_norm: upload_f32(&ctx, &w.q_norm)?,
+                                k_norm: upload_f32(&ctx, &w.k_norm)?,
+                                raw: zeros(&ctx, (max_ctx + PB) * idx_dim)?,
+                                pooled: zeros(&ctx, (max_ctx / idx_kpool.max(1) + 8) * idx_dim)?,
+                            }),
+                            None => None,
+                        },
                     }
                 }
             };
@@ -378,6 +409,11 @@ impl Qwen4VkExec {
             sg: z(p * 4)?,
             moe_list: z(n_exp * (p + 1))?,
             factors: z(16)?,
+            idx_k: z(p * idx_dim.max(1))?,
+            idx_q: z(p * idx_heads.max(1) * idx_dim.max(1))?,
+            idx_score: z(p * (max_ctx / idx_kpool.max(1) + 8))?,
+            idx_ids: z(p * (idx_top_k / idx_kpool.max(1)).max(1))?,
+            idx_cnt: z(p)?,
             top_ids: z(p * n_used)?,
             top_w: z(p * n_used)?,
             e_gate: z(p * n_used * 512)?,
@@ -406,6 +442,7 @@ impl Qwen4VkExec {
             output,
             b,
             stage,
+            max_ctx,
             logits: vec![0.0; n_vocab],
             hidden: vec![0.0; n],
             ple_layer,
@@ -501,6 +538,7 @@ impl Qwen4VkExec {
             q_norm,
             k_norm,
             kv_off,
+            idx,
         } = &l.mixer
         else {
             unreachable!()
@@ -545,7 +583,103 @@ impl Qwen4VkExec {
             rec.kv_write_batch(&b.k, 0, &b.v, 0, &b.kv, *kv_off, &b.pt, 0, pos0 as u32, nkv * hdu, hdu, bt);
         }
         rec.barrier();
-        if bt == 1 {
+        // Indexer: keep the raw/pooled key caches current; past ~2050 tokens also pick the blocks to attend.
+        let (ih, idim, itop, kpool) = self.cpu.idx_params();
+        let top_pool = (itop / kpool.max(1)) as u32;
+        let sparse =
+            idx.is_some() && pos0 + bt as usize > top_pool as usize * kpool + kpool - 1 && std::env::var("OCAK_QWEN4_DENSE").is_err();
+        if let Some(ix) = idx {
+            let (ihu, idu, kp) = (ih as u32, idim as u32, kpool as u32);
+            Self::mm(rec, &ix.k_proj, 0, ix.k_proj.m, &b.mixed, &b.idx_k, bt);
+            if sparse {
+                Self::mm(rec, &ix.q_proj, 0, ix.q_proj.m, &b.mixed, &b.idx_q, bt);
+            }
+            rec.barrier();
+            rec.copy(&b.idx_k, 0, &ix.raw, (pos0 * idim) as u64, bt * idu);
+            if sparse {
+                rec.rms_norm_heads_batch(&b.idx_q, 0, &ix.q_norm, ihu, idu, eps, bt);
+            }
+            rec.barrier();
+            if sparse {
+                // idx_k only serves as the (unused) key operand of the shared rope kernel here.
+                if bt == 1 {
+                    rec.rope(&b.idx_q, 0, &b.idx_k, 0, ihu, 1, idu, n_rot as u32, pos0 as u32, base, 1);
+                } else {
+                    rec.rope_ext_batch(
+                        &b.idx_q,
+                        0,
+                        &b.idx_k,
+                        0,
+                        &b.factors,
+                        false,
+                        ihu,
+                        1,
+                        idu,
+                        n_rot as u32,
+                        pos0 as u32,
+                        base,
+                        1,
+                        bt,
+                    );
+                }
+            }
+            let (b_lo, b_hi) = (pos0 / kpool, (pos0 + bt as usize) / kpool);
+            if b_hi > b_lo {
+                rec.idx_pool(
+                    &ix.raw,
+                    &ix.k_norm,
+                    &ix.pooled,
+                    b_lo as u32,
+                    (b_hi - b_lo) as u32,
+                    kp,
+                    idu,
+                    n_rot as u32,
+                    base,
+                    eps,
+                );
+            }
+            rec.barrier();
+            if sparse {
+                let stride = (self.max_ctx / kpool + 8) as u32;
+                let wscale = 1.0 / (idim as f32).sqrt();
+                rec.idx_topk(
+                    &b.idx_q,
+                    &ix.pooled,
+                    &b.idx_score,
+                    &b.idx_ids,
+                    &b.idx_cnt,
+                    pos0 as u32,
+                    kp,
+                    top_pool,
+                    ihu,
+                    idu,
+                    stride,
+                    wscale,
+                    bt,
+                );
+                rec.barrier();
+            }
+        }
+        if sparse {
+            let scale = 1.0 / (hd as f32).sqrt();
+            rec.attn_sparse(
+                &b.q,
+                &b.kv,
+                *kv_off,
+                &b.pt,
+                &b.idx_ids,
+                &b.idx_cnt,
+                &b.attn,
+                nh,
+                nkv,
+                hdu,
+                pos0 as u32,
+                kpool as u32,
+                top_pool,
+                scale,
+                bt,
+            );
+        } else if bt == 1 {
             rec.attention_swa(&b.q, 0, &b.kv, *kv_off, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0);
         } else {
             rec.attention_prefill(&b.q, 0, &b.kv, *kv_off, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);

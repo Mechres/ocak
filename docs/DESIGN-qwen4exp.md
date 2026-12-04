@@ -40,14 +40,25 @@ GPU reads over PCIe, so the whole model is GPU-resident on a 12 GB card with 16 
 llama.cpp ("The capital of France is" -> "Paris. The capital of Germany is Berlin. ..."). Decode is 25-29 tok/s
 (CPU reference: 2.6); the dense layers take about 35 ms per token, the rest is expert reads.
 
+## Sparse attention (indexer)
+
+Each full-attention layer has an indexer (`blk.N.indexer.*`): a 128-wide key per position (`k_proj`), pooled over
+blocks of 4 consecutive positions (mean, RMS norm, rotary on the first 64 dims at the block's first position), and a
+4-head query (`q_proj`, RMS norm per head, rotary). A block is scored by `sum_h relu(q_h . k_block) / sqrt(128)`; a
+token at position r sees only the complete blocks that end at or before r, keeps the best 512 of them, and attends
+those 2048 positions plus its own incomplete block (the `(r + 1) % 4` positions ending at r, itself included). While
+at most 512 blocks are visible (r < 2051) that is exactly dense attention, so short contexts are unaffected.
+Vulkan: `idx_pool` pools newly completed blocks, `idx_topk` selects per token (binary search on the score bits, ties to
+the lowest block), `attn_sparse` attends the selection; chunks that end before position 2051 keep the flash prefill
+kernel. The raw and pooled key caches are kept current in every chunk so a context can grow past the threshold.
+
 ## Limits
 
 - Prefill on Vulkan is batched (1024-token chunks, about 300 tok/s warm; host-resident expert layers are copied into VRAM staging once per chunk and run through the grouped matmuls); the CPU executor is token by token (about 3 tok/s).
 
 - HIP falls back to Vulkan.
-- Attention is dense. The model's sparse-attention indexer (top 2048 tokens by pooled-key score) only changes the
-  result past 2048 tokens of context; the executor warns there and stays dense.
+- Sparse attention (indexer) is implemented on both executors; see the next section.
 - No MTP (the separate `mtp-*.gguf` is not used) and no vision.
 - Prefix reuse (Vulkan): the engine keeps the DeltaNet conv/SSM states, PLE history and token history taken right before the last `<|im_start|>` turn of a request and resumes the next request from it when its prompt extends that prefix (chat turns re-render the final assistant turn, so the end of the previous prompt itself is not reusable). One snapshot is kept, so a different conversation in between evicts it; KV for the prefix stays in the executor. A request that extends the whole previous sequence continues in place.
 - Output near ties (a token pair within ~0.1 nat) can flip between kernel variants and against llama.cpp: the hyper-connection norm amplifies rounding, and batched, sequential and reference paths differ by up to ~0.5 nat in individual logits.
-- `reasoning_effort` levels (`low`/`xhigh`) are not plumbed to the template; `enable_thinking` true/false works.
+- `reasoning_effort` (`xhigh`, `high`, `low`, `off`) is accepted on `/v1/chat/completions` (top level or inside `chat_template_kwargs`) and passed to templates that read it; `off` also turns thinking off. Anthropic requests keep `thinking: {type}` only.

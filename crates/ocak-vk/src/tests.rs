@@ -715,6 +715,209 @@ fn vk_moe_topk_softmax_matches_cpu() {
     }
 }
 
+/// Qwen4 indexer: block pooling (mean, RMS norm, partial rotary) and per-token top-k block selection against CPU.
+#[test]
+fn vk_qwen4_indexer_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(2024);
+    let (dim, nih, kpool, top, n_rot) = (128usize, 4usize, 4usize, 16usize, 64usize);
+    let (pos0, batch) = (200usize, 5usize);
+    let n_pos = pos0 + batch;
+    let (base, eps) = (1.0e7f32, 1e-6f32);
+    let raw: Vec<f32> = (0..n_pos * dim).map(|_| rng.f()).collect();
+    let w: Vec<f32> = (0..dim).map(|_| 0.5 + rng.f().abs()).collect();
+    let n_blocks = n_pos / kpool;
+    let b_raw = c.create_device_buffer((raw.len() * 4) as u64).unwrap();
+    let b_w = c.create_device_buffer((dim * 4) as u64).unwrap();
+    let b_pool = c.create_device_buffer((n_blocks * dim * 4) as u64).unwrap();
+    c.upload(&b_raw, 0, bytemuck::cast_slice(&raw)).unwrap();
+    c.upload(&b_w, 0, bytemuck::cast_slice(&w)).unwrap();
+    let mut rec = c.begin();
+    rec.idx_pool(
+        &b_raw,
+        &b_w,
+        &b_pool,
+        0,
+        n_blocks as u32,
+        kpool as u32,
+        dim as u32,
+        n_rot as u32,
+        base,
+        eps,
+    );
+    rec.finish_and_wait().unwrap();
+    let mut pooled = vec![0f32; n_blocks * dim];
+    c.download(&b_pool, 0, bytemuck::cast_slice_mut(&mut pooled)).unwrap();
+    for b in 0..n_blocks {
+        let mut mean = vec![0f32; dim];
+        for m in 0..kpool {
+            for d in 0..dim {
+                mean[d] += raw[(b * kpool + m) * dim + d] / kpool as f32;
+            }
+        }
+        let ss: f32 = mean.iter().map(|v| v * v).sum::<f32>() / dim as f32;
+        let sc = 1.0 / (ss + eps).sqrt();
+        let mut v: Vec<f32> = (0..dim).map(|d| mean[d] * sc * w[d]).collect();
+        let half = n_rot / 2;
+        for i in 0..half {
+            let theta = (b * kpool) as f32 * base.powf(-2.0 * i as f32 / n_rot as f32);
+            let (s, co) = theta.sin_cos();
+            let (x0, x1) = (v[i], v[i + half]);
+            v[i] = x0 * co - x1 * s;
+            v[i + half] = x0 * s + x1 * co;
+        }
+        for d in 0..dim {
+            assert!(
+                (pooled[b * dim + d] - v[d]).abs() < 2e-3,
+                "block {b} dim {d}: {} vs {}",
+                pooled[b * dim + d],
+                v[d]
+            );
+        }
+    }
+
+    // Selection: duplicate some pooled rows so equal scores are chosen by lowest block index.
+    let mut pooled2 = pooled.clone();
+    for (dst, src) in [(40usize, 3usize), (41, 3), (42, 7)] {
+        let row: Vec<f32> = pooled2[src * dim..(src + 1) * dim].to_vec();
+        pooled2[dst * dim..(dst + 1) * dim].copy_from_slice(&row);
+    }
+    let q: Vec<f32> = (0..batch * nih * dim).map(|_| rng.f()).collect();
+    let stride = n_blocks + 8;
+    let b_p2 = c.create_device_buffer((pooled2.len() * 4) as u64).unwrap();
+    let b_q = c.create_device_buffer((q.len() * 4) as u64).unwrap();
+    let b_score = c.create_device_buffer((batch * stride * 4) as u64).unwrap();
+    let b_ids = c.create_device_buffer((batch * top * 4) as u64).unwrap();
+    let b_cnt = c.create_device_buffer((batch * 4) as u64).unwrap();
+    c.upload(&b_p2, 0, bytemuck::cast_slice(&pooled2)).unwrap();
+    c.upload(&b_q, 0, bytemuck::cast_slice(&q)).unwrap();
+    let wscale = 1.0 / (dim as f32).sqrt();
+    let mut rec = c.begin();
+    rec.idx_topk(
+        &b_q,
+        &b_p2,
+        &b_score,
+        &b_ids,
+        &b_cnt,
+        pos0 as u32,
+        kpool as u32,
+        top as u32,
+        nih as u32,
+        dim as u32,
+        stride as u32,
+        wscale,
+        batch as u32,
+    );
+    rec.finish_and_wait().unwrap();
+    let mut ids = vec![0u32; batch * top];
+    let mut cnt = vec![0u32; batch];
+    c.download(&b_ids, 0, bytemuck::cast_slice_mut(&mut ids)).unwrap();
+    c.download(&b_cnt, 0, bytemuck::cast_slice_mut(&mut cnt)).unwrap();
+    for t in 0..batch {
+        let nv = (pos0 + t + 1) / kpool;
+        let mut score: Vec<(f32, usize)> = (0..nv)
+            .map(|b| {
+                let mut s = 0f32;
+                for h in 0..nih {
+                    let d: f32 = (0..dim).map(|k| q[(t * nih + h) * dim + k] * pooled2[b * dim + k]).sum();
+                    s += d.max(0.0) * wscale;
+                }
+                (s, b)
+            })
+            .collect();
+        score.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        score.truncate(top);
+        let mut want: Vec<u32> = score.iter().map(|&(_, b)| b as u32).collect();
+        want.sort_unstable();
+        let n = cnt[t] as usize;
+        let mut got: Vec<u32> = ids[t * top..t * top + n].to_vec();
+        got.sort_unstable();
+        assert_eq!(got, want, "token {t} selection");
+    }
+}
+
+/// Qwen4 sparse attention with every block selected equals dense attention over the same Q8 KV cache.
+#[test]
+fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
+    let c = ctx();
+    let mut rng = Lcg(77);
+    let (nh, nkv, hd, kpool) = (16usize, 2usize, 256usize, 4usize);
+    let (pos0, batch) = (61usize, 6usize);
+    let n_pos = pos0 + batch;
+    let n_pages = n_pos.div_ceil(16) + 1;
+    let kv_dim = nkv * hd;
+    let row_words = q8_kv_row_words(nkv, hd);
+    let k: Vec<f32> = (0..n_pos * kv_dim).map(|_| rng.f()).collect();
+    let v: Vec<f32> = (0..n_pos * kv_dim).map(|_| rng.f()).collect();
+    let q: Vec<f32> = (0..batch * nh * hd).map(|_| rng.f()).collect();
+    let pt: Vec<u32> = (0..n_pages as u32).collect();
+    let mk = |n: usize| c.create_device_buffer((n * 4) as u64).unwrap();
+    let (b_k, b_v, b_q, b_pt) = (mk(k.len()), mk(v.len()), mk(q.len()), mk(pt.len()));
+    let b_kv = mk(n_pages * 2 * 16 * row_words);
+    let (b_dense, b_sparse) = (mk(batch * nh * hd), mk(batch * nh * hd));
+    let top = 64usize;
+    let b_ids = mk(batch * top);
+    let b_cnt = mk(batch);
+    c.upload(&b_k, 0, bytemuck::cast_slice(&k)).unwrap();
+    c.upload(&b_v, 0, bytemuck::cast_slice(&v)).unwrap();
+    c.upload(&b_q, 0, bytemuck::cast_slice(&q)).unwrap();
+    c.upload(&b_pt, 0, bytemuck::cast_slice(&pt)).unwrap();
+    let mut ids = vec![0u32; batch * top];
+    let mut cnt = vec![0u32; batch];
+    for t in 0..batch {
+        let nv = (pos0 + t + 1) / kpool;
+        cnt[t] = nv as u32;
+        for b in 0..nv {
+            ids[t * top + b] = (nv - 1 - b) as u32; // order must not matter
+        }
+    }
+    c.upload(&b_ids, 0, bytemuck::cast_slice(&ids)).unwrap();
+    c.upload(&b_cnt, 0, bytemuck::cast_slice(&cnt)).unwrap();
+    let mut rec = c.begin();
+    rec.kv_write_batch(&b_k, 0, &b_v, 0, &b_kv, 0, &b_pt, 0, 0, kv_dim as u32, hd as u32, n_pos as u32);
+    rec.barrier();
+    rec.attention_batch(
+        &b_q,
+        0,
+        &b_kv,
+        0,
+        &b_pt,
+        0,
+        &b_dense,
+        0,
+        nh as u32,
+        nkv as u32,
+        hd as u32,
+        pos0 as u32,
+        0,
+        batch as u32,
+    );
+    rec.attn_sparse(
+        &b_q,
+        &b_kv,
+        0,
+        &b_pt,
+        &b_ids,
+        &b_cnt,
+        &b_sparse,
+        nh as u32,
+        nkv as u32,
+        hd as u32,
+        pos0 as u32,
+        kpool as u32,
+        top as u32,
+        1.0 / (hd as f32).sqrt(),
+        batch as u32,
+    );
+    rec.finish_and_wait().unwrap();
+    let mut dense = vec![0f32; batch * nh * hd];
+    let mut sparse = vec![0f32; batch * nh * hd];
+    c.download(&b_dense, 0, bytemuck::cast_slice_mut(&mut dense)).unwrap();
+    c.download(&b_sparse, 0, bytemuck::cast_slice_mut(&mut sparse)).unwrap();
+    let err = dense.iter().zip(&sparse).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(err < 2e-3, "max abs difference {err}");
+}
+
 #[test]
 fn vk_inkling_shaders_match_cpu() {
     let c = ctx();

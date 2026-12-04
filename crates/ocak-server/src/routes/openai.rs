@@ -38,6 +38,8 @@ pub(crate) struct ChatReq {
     pub(crate) stream_options: Option<Value>,
     pub(crate) reasoning_max_tokens: Option<usize>,
     pub(crate) chat_template_kwargs: Option<Value>,
+    /// `xhigh` / `high` / `low` / `off` for templates with a reasoning-effort switch (Qwen4); `off` also turns thinking off.
+    pub(crate) reasoning_effort: Option<String>,
     pub(crate) response_format: Option<Value>,
     #[serde(default)]
     pub(crate) tools: Vec<Value>,
@@ -194,6 +196,7 @@ pub(crate) fn upstream_chat_body_with(req: &ChatReq, model: &str, stream: bool) 
     put("tool_choice", json!(req.tool_choice));
     put("response_format", json!(req.response_format));
     put("chat_template_kwargs", json!(req.chat_template_kwargs));
+    put("reasoning_effort", json!(req.reasoning_effort));
     b
 }
 
@@ -395,13 +398,25 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let mut chat_msgs = tools::openai_to_chat(&req.messages, &tool_defs, dialect);
     tool_choice.instruct(&mut chat_msgs);
 
-    let enable_thinking = req
-        .chat_template_kwargs
-        .as_ref()
-        .and_then(|v| v.get("enable_thinking"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let mut prompt = st.render_prompt(fam, &chat_msgs, enable_thinking);
+    let effort = req
+        .reasoning_effort
+        .clone()
+        .or_else(|| {
+            req.chat_template_kwargs
+                .as_ref()
+                .and_then(|v| v.get("reasoning_effort"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .filter(|e| matches!(e.as_str(), "xhigh" | "high" | "low" | "off"));
+    let enable_thinking = effort.as_deref() != Some("off")
+        && req
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|v| v.get("enable_thinking"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+    let mut prompt = st.render_prompt_effort(fam, &chat_msgs, enable_thinking, effort.as_deref());
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
     if vision_model {
         prompt = crate::vision::splice_markers(&prompt);

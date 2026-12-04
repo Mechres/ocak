@@ -1,0 +1,116 @@
+#version 460
+// Qwen4 indexer selection for one token per workgroup (gl_WorkGroupID.x): score every visible pooled block with
+// sum_h relu(q_h . k_block) * wscale, then keep the best `top` blocks (ties: lowest block index). With at most `top`
+// visible blocks all of them are kept. ids[t][..] receives the block ids (unordered), cnt[t] their number.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer POOLED { float pooled[]; };
+layout(set = 0, binding = 2) buffer SC { float score[]; };
+layout(set = 0, binding = 3) writeonly buffer IDS { uint ids[]; };
+layout(set = 0, binding = 4) writeonly buffer CNT { uint cnt[]; };
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint kpool;
+    uint top;
+    uint n_heads;
+    uint dim;
+    uint stride;   // scores per token
+    float wscale;
+} pc;
+shared uint red[256];
+shared uint scan_gt[256];
+shared uint scan_eq[256];
+shared uint s_key;
+shared uint s_ngt;
+
+uint reduce_sum(uint v, uint tid) {
+    red[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    uint r = red[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint r = pc.pos0 + t;
+    uint nv = (r + 1u) / pc.kpool;
+    uint qbase = t * pc.n_heads * pc.dim;
+    if (nv <= pc.top) {
+        for (uint i = tid; i < nv; i += 256u) ids[t * pc.top + i] = i;
+        if (tid == 0u) cnt[t] = nv;
+        return;
+    }
+    for (uint b = tid; b < nv; b += 256u) {
+        float s = 0.0;
+        for (uint h = 0u; h < pc.n_heads; h++) {
+            float d = 0.0;
+            for (uint k = 0u; k < pc.dim; k++) d += q[qbase + h * pc.dim + k] * pooled[b * pc.dim + k];
+            s += max(d, 0.0) * pc.wscale;
+        }
+        score[t * pc.stride + b] = s;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    // Largest key K (score bits; scores are >= 0 so the order matches the float order) with >= top blocks at or above.
+    uint lo = 0u;
+    uint hi = 0x7f800000u;
+    for (int it = 0; it < 32; it++) {
+        uint mid = lo + (hi - lo + 1u) / 2u;
+        uint c = 0u;
+        for (uint b = tid; b < nv; b += 256u) c += (floatBitsToUint(score[t * pc.stride + b]) >= mid) ? 1u : 0u;
+        uint total = reduce_sum(c, tid);
+        if (total >= pc.top) lo = mid; else hi = mid - 1u;
+    }
+    if (tid == 0u) s_key = lo;
+    barrier();
+    uint key = s_key;
+    // Contiguous chunk per thread so the compaction order is deterministic.
+    uint chunk = (nv + 255u) / 256u;
+    uint b0 = min(tid * chunk, nv);
+    uint b1 = min(b0 + chunk, nv);
+    uint ngt = 0u;
+    uint neq = 0u;
+    for (uint b = b0; b < b1; b++) {
+        uint kb = floatBitsToUint(score[t * pc.stride + b]);
+        ngt += (kb > key) ? 1u : 0u;
+        neq += (kb == key) ? 1u : 0u;
+    }
+    scan_gt[tid] = ngt;
+    scan_eq[tid] = neq;
+    barrier();
+    for (uint off = 1u; off < 256u; off <<= 1u) {
+        uint a = (tid >= off) ? scan_gt[tid - off] : 0u;
+        uint e = (tid >= off) ? scan_eq[tid - off] : 0u;
+        barrier();
+        scan_gt[tid] += a;
+        scan_eq[tid] += e;
+        barrier();
+    }
+    uint gt_before = scan_gt[tid] - ngt;
+    uint eq_before = scan_eq[tid] - neq;
+    if (tid == 255u) s_ngt = scan_gt[255];
+    barrier();
+    uint total_gt = s_ngt;
+    uint quota = pc.top - total_gt;
+    uint gslot = gt_before;
+    uint eslot = total_gt + eq_before;
+    uint eq_taken = eq_before;
+    for (uint b = b0; b < b1; b++) {
+        uint kb = floatBitsToUint(score[t * pc.stride + b]);
+        if (kb > key) {
+            ids[t * pc.top + gslot] = b;
+            gslot++;
+        } else if (kb == key && eq_taken < quota) {
+            ids[t * pc.top + eslot] = b;
+            eslot++;
+            eq_taken++;
+        }
+    }
+    if (tid == 0u) cnt[t] = pc.top;
+}

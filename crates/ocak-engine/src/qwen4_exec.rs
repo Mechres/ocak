@@ -69,6 +69,7 @@ pub(crate) struct Ple {
     pub(crate) conv: Vec<f32>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Mixer {
     Linear {
         qkvz: Mat,
@@ -86,7 +87,17 @@ pub(crate) enum Mixer {
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
         o: Mat,
+        idx: Option<IdxW>,
     },
+}
+
+/// Sparse-attention indexer of a full-attention layer (Qwen sparse attention): scores blocks of `kpool` tokens
+/// by pooled indexer keys and keeps the best `top_k / kpool` of them (plus the token's own partial block).
+pub(crate) struct IdxW {
+    pub(crate) q_proj: Mat,
+    pub(crate) k_proj: Mat,
+    pub(crate) q_norm: Vec<f32>,
+    pub(crate) k_norm: Vec<f32>,
 }
 
 pub(crate) struct Ffn {
@@ -124,6 +135,9 @@ pub(crate) struct State {
     pub(crate) ssm: Vec<Vec<f32>>,
     pub(crate) kv_k: Vec<Vec<f32>>,
     pub(crate) kv_v: Vec<Vec<f32>>,
+    /// Raw indexer keys per position and pooled (normed, rotated) keys per complete block, per full layer.
+    pub(crate) idx_k: Vec<Vec<f32>>,
+    pub(crate) idx_p: Vec<Vec<f32>>,
     pub(crate) toks: Vec<u32>,
     /// Last `(conv_kernel - 1) * ngram` normalized PLE vectors, oldest first.
     pub(crate) ple_hist: std::collections::VecDeque<Vec<f32>>,
@@ -159,7 +173,10 @@ pub struct Qwen4Exec {
     n_used: usize,
     n_ff_sh: usize,
     max_ctx: usize,
-    warned_dense: bool,
+    idx_heads: usize,
+    idx_dim: usize,
+    idx_top_k: usize,
+    kpool: usize,
 }
 
 impl Qwen4Exec {
@@ -180,6 +197,13 @@ impl Qwen4Exec {
         let n_expert = req("expert_count")? as usize;
         let n_used = req("expert_used_count")? as usize;
         let n_ff_sh = req("expert_shared_feed_forward_length")? as usize;
+        let idx_heads = g.arch_u64("attention.indexer.head_count").unwrap_or(0) as usize;
+        let idx_dim = g.arch_u64("attention.indexer.key_length").unwrap_or(0) as usize;
+        let idx_top_k = g.arch_u64("attention.indexer.top_k").unwrap_or(0) as usize;
+        let kpool = g
+            .ints("qwen4exp.attention.compress_ratios")
+            .and_then(|v| v.iter().copied().find(|&r| r > 0))
+            .unwrap_or(0) as usize;
         let eps = g.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32;
         let rope_base = g.arch_f64("rope.freq_base").unwrap_or(1e7) as f32;
         let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
@@ -271,6 +295,16 @@ impl Qwen4Exec {
                     q_norm: vecf(&format!("{p}.attn_q_norm.weight"))?,
                     k_norm: vecf(&format!("{p}.attn_k_norm.weight"))?,
                     o: mat(&format!("{p}.attn_output.weight"))?,
+                    idx: if g.tensor(&format!("{p}.indexer.q_proj.weight")).is_some() && kpool > 0 {
+                        Some(IdxW {
+                            q_proj: mat(&format!("{p}.indexer.q_proj.weight"))?,
+                            k_proj: mat(&format!("{p}.indexer.k_proj.weight"))?,
+                            q_norm: vecf(&format!("{p}.indexer.q_norm.weight"))?,
+                            k_norm: vecf(&format!("{p}.indexer.k_norm.weight"))?,
+                        })
+                    } else {
+                        None
+                    },
                 }
             };
             let ple = if ple_layers.contains(&i) {
@@ -324,12 +358,16 @@ impl Qwen4Exec {
                     st.ssm.push(vec![0.0; ssm_v_heads * ssm_dim * ssm_dim]);
                     st.kv_k.push(Vec::new());
                     st.kv_v.push(Vec::new());
+                    st.idx_k.push(Vec::new());
+                    st.idx_p.push(Vec::new());
                 }
                 Mixer::Full { .. } => {
                     st.conv.push(Vec::new());
                     st.ssm.push(Vec::new());
                     st.kv_k.push(Vec::new());
                     st.kv_v.push(Vec::new());
+                    st.idx_k.push(Vec::new());
+                    st.idx_p.push(Vec::new());
                 }
             }
         }
@@ -361,7 +399,10 @@ impl Qwen4Exec {
             n_used,
             n_ff_sh,
             max_ctx,
-            warned_dense: false,
+            idx_heads,
+            idx_dim,
+            idx_top_k,
+            kpool,
         })
     }
 
@@ -607,6 +648,8 @@ impl Qwen4Exec {
 
     fn full_attn(&mut self, il: usize, x: &[f32], pos: usize) -> Vec<f32> {
         let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
+        // Sparse attention: past ~2050 tokens only the blocks the indexer picks (plus the token's own block) are attended.
+        let sel = self.indexer_select(il, x, pos);
         let Mixer::Full {
             q,
             k,
@@ -614,6 +657,7 @@ impl Qwen4Exec {
             q_norm,
             k_norm,
             o,
+            ..
         } = &self.layers[il].mixer
         else {
             unreachable!()
@@ -638,7 +682,8 @@ impl Qwen4Exec {
         self.st.kv_v[il].truncate(pos * nkv * hd);
         self.st.kv_k[il].extend_from_slice(&kc);
         self.st.kv_v[il].extend_from_slice(&vc);
-        let n_t = pos + 1;
+        let ts: Vec<usize> = sel.unwrap_or_else(|| (0..=pos).collect());
+        let n_t = ts.len();
         let (ck, cv) = (&self.st.kv_k[il], &self.st.kv_v[il]);
         let scale = 1.0 / (hd as f32).sqrt();
         let group = nh / nkv;
@@ -648,10 +693,10 @@ impl Qwen4Exec {
             let kvh = h / group;
             let qv = &qh[h * hd..(h + 1) * hd];
             let mut mx = f32::NEG_INFINITY;
-            for t in 0..n_t {
+            for (i, &t) in ts.iter().enumerate() {
                 let kv = &ck[(t * nkv + kvh) * hd..(t * nkv + kvh + 1) * hd];
                 let s = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
-                sc[t] = s;
+                sc[i] = s;
                 mx = mx.max(s);
             }
             let mut sum = 0f32;
@@ -660,8 +705,8 @@ impl Qwen4Exec {
                 sum += *s;
             }
             let out = &mut att[h * hd..(h + 1) * hd];
-            for t in 0..n_t {
-                let w = sc[t] / sum;
+            for (i, &t) in ts.iter().enumerate() {
+                let w = sc[i] / sum;
                 let vv = &cv[(t * nkv + kvh) * hd..(t * nkv + kvh + 1) * hd];
                 for d in 0..hd {
                     out[d] += w * vv[d];
@@ -672,6 +717,70 @@ impl Qwen4Exec {
         let mut out = vec![0f32; o.rows()];
         self.mv(o, &att, &mut out);
         out
+    }
+
+    /// Updates the indexer caches for the token at `pos` and returns the positions to attend to, or `None` while
+    /// every position is kept (at most `top_k / kpool` complete blocks, so contexts up to ~`top_k` tokens).
+    fn indexer_select(&mut self, il: usize, x: &[f32], pos: usize) -> Option<Vec<usize>> {
+        let Mixer::Full { idx: Some(w), .. } = &self.layers[il].mixer else {
+            return None;
+        };
+        let (kpool, idim, nih) = (self.kpool, self.idx_dim, self.idx_heads);
+        let top_pool = self.idx_top_k / kpool;
+        // Raw key of this position; the pooled key of a block is built once its last member arrives.
+        let mut k_raw = vec![0f32; idim];
+        self.mv(&w.k_proj, x, &mut k_raw);
+        self.st.idx_k[il].truncate(pos * idim);
+        self.st.idx_k[il].extend_from_slice(&k_raw);
+        self.st.idx_p[il].truncate((pos / kpool) * idim);
+        let nv = (pos + 1) / kpool;
+        if (pos + 1).is_multiple_of(kpool) {
+            let b = nv - 1;
+            let mut pooled = vec![0f32; idim];
+            for m in 0..kpool {
+                let row = &self.st.idx_k[il][(b * kpool + m) * idim..(b * kpool + m + 1) * idim];
+                for d in 0..idim {
+                    pooled[d] += row[d] / kpool as f32;
+                }
+            }
+            let mut normed = vec![0f32; idim];
+            ops::rms_norm(&pooled, &w.k_norm, &mut normed, self.eps);
+            ops::rope(&mut normed, 1, idim, self.n_rot, b * kpool, self.rope_base, 1);
+            self.st.idx_p[il].extend_from_slice(&normed);
+        }
+        let mut q = vec![0f32; nih * idim];
+        self.mv(&w.q_proj, x, &mut q);
+        ops::rms_norm_heads(&mut q, &w.q_norm, nih, idim, self.eps);
+        ops::rope(&mut q, nih, idim, self.n_rot, pos, self.rope_base, 1);
+        if nv <= top_pool {
+            return None;
+        }
+        let wscale = 1.0 / (idim as f32).sqrt();
+        let pools = &self.st.idx_p[il];
+        let mut score: Vec<(f32, usize)> = (0..nv)
+            .map(|b| {
+                let kp = &pools[b * idim..(b + 1) * idim];
+                let mut s = 0f32;
+                for h in 0..nih {
+                    let qh = &q[h * idim..(h + 1) * idim];
+                    s += qh.iter().zip(kp).map(|(a, b)| a * b).sum::<f32>().max(0.0) * wscale;
+                }
+                (s, b)
+            })
+            .collect();
+        score.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        score.truncate(top_pool);
+        let mut blocks: Vec<usize> = score.iter().map(|&(_, b)| b).collect();
+        blocks.sort_unstable();
+        let mut ts: Vec<usize> = blocks.iter().flat_map(|&b| b * kpool..(b + 1) * kpool).collect();
+        let n_tail = (pos + 1) % kpool;
+        ts.extend(pos + 1 - n_tail..=pos);
+        if n_tail == 0 {
+            // The token's own block is complete: it is only visible if the indexer picked it (matches the reference).
+            ts.sort_unstable();
+            return Some(ts);
+        }
+        Some(ts)
     }
 
     fn ffn(&self, il: usize, x: &[f32]) -> Vec<f32> {
@@ -783,10 +892,6 @@ impl Qwen4Exec {
         // A rewind is only valid for the KV cache (recurrent state cannot rewind): the engine resets first.
         self.st.toks.truncate(pos);
         self.st.toks.push(token);
-        if pos >= 2048 && !self.warned_dense {
-            self.warned_dense = true;
-            eprintln!("ocak: qwen4exp context beyond 2048 tokens: sparse-attention indexer is not implemented, using dense attention");
-        }
         if pos >= self.max_ctx {
             return Err(EngineError::Context("qwen4exp: context window exceeded".into()));
         }
@@ -866,6 +971,10 @@ impl Qwen4Exec {
     }
     pub(crate) fn ssm_dims(&self) -> (usize, usize, usize, usize) {
         (self.ssm_k_heads, self.ssm_v_heads, self.ssm_dim, self.ssm_conv)
+    }
+    /// `(indexer heads, indexer key width, top_k tokens, block size)`; block size 0 when the model has no indexer.
+    pub(crate) fn idx_params(&self) -> (usize, usize, usize, usize) {
+        (self.idx_heads, self.idx_dim, self.idx_top_k, self.kpool)
     }
     pub(crate) fn eps_base(&self) -> (f32, f32) {
         (self.eps, self.rope_base)
@@ -956,6 +1065,9 @@ impl Executor for Qwen4Exec {
             k.clear();
         }
         for v in &mut self.st.kv_v {
+            v.clear();
+        }
+        for v in self.st.idx_k.iter_mut().chain(self.st.idx_p.iter_mut()) {
             v.clear();
         }
         self.st.toks.clear();

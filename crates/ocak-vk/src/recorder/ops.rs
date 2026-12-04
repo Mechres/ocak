@@ -845,6 +845,63 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Qwen4 indexer: pools blocks `b_lo..b_lo + n_blocks` of `kpool` raw indexer keys (mean, RMS norm with `w`,
+    /// rotary on the first `n_rot` dims at the block's first position) into `pooled`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_pool(
+        &mut self,
+        raw: &Buffer,
+        w: &Buffer,
+        pooled: &Buffer,
+        b_lo: u32,
+        n_blocks: u32,
+        kpool: u32,
+        dim: u32,
+        n_rot: u32,
+        base: f32,
+        eps: f32,
+    ) {
+        assert_eq!(dim, 128, "idx_pool is written for 128-wide indexer keys");
+        let pc = [b_lo, kpool, dim, n_rot, base.to_bits(), eps.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.idx_pool,
+            &[raw.buf, w.buf, pooled.buf],
+            bytemuck::cast_slice(&pc),
+            n_blocks,
+            1,
+            1,
+        );
+    }
+
+    /// Qwen4 indexer selection for `batch` tokens at `pos0..`: top `top` pooled blocks per token into `ids`/`cnt`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_topk(
+        &mut self,
+        q: &Buffer,
+        pooled: &Buffer,
+        score: &Buffer,
+        ids: &Buffer,
+        cnt: &Buffer,
+        pos0: u32,
+        kpool: u32,
+        top: u32,
+        n_heads: u32,
+        dim: u32,
+        stride: u32,
+        wscale: f32,
+        batch: u32,
+    ) {
+        let pc = [pos0, kpool, top, n_heads, dim, stride, wscale.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.idx_topk,
+            &[q.buf, pooled.buf, score.buf, ids.buf, cnt.buf],
+            bytemuck::cast_slice(&pc),
+            batch,
+            1,
+            1,
+        );
+    }
+
     pub fn split_qg(&mut self, qg: &Buffer, q: &Buffer, g: &Buffer, n_heads: u32, head_dim: u32) {
         self.split_qg_batch(qg, q, g, n_heads, head_dim, 1);
     }

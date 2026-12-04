@@ -521,8 +521,19 @@ impl AppState {
 
     /// Renders `msgs` with the loaded model's chat template.
     pub(crate) fn render_prompt(&self, fam: ocak_tok::TemplateFamily, msgs: &[ocak_tok::ChatMessage], enable_thinking: bool) -> String {
+        self.render_prompt_effort(fam, msgs, enable_thinking, None)
+    }
+
+    /// `render_prompt` with a `reasoning_effort` (`xhigh`/`high`/`low`/`off`) for templates that read one.
+    pub(crate) fn render_prompt_effort(
+        &self,
+        fam: ocak_tok::TemplateFamily,
+        msgs: &[ocak_tok::ChatMessage],
+        enable_thinking: bool,
+        effort: Option<&str>,
+    ) -> String {
         let jinja = self.active_jinja.read().unwrap().clone();
-        ocak_tok::template::render_resolved(fam, jinja.as_deref(), msgs, true, enable_thinking)
+        ocak_tok::template::render_resolved_effort(fam, jinja.as_deref(), msgs, true, enable_thinking, effort)
     }
 
     pub async fn ensure_native(&self, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {

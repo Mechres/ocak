@@ -1,0 +1,43 @@
+#version 460
+// Qwen4 indexer block pooling: for block b (kpool consecutive raw indexer keys) take the mean, RMS-norm it with the
+// indexer key norm, and rotate its first n_rot dims (neox pairs) at the block's first position.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer RAW { float raw[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer POOLED { float pooled[]; };
+layout(push_constant) uniform PC {
+    uint b_lo;
+    uint kpool;
+    uint dim;
+    uint n_rot;
+    float base;
+    float eps;
+} pc;
+shared float red[128];
+shared float buf[128];
+void main() {
+    uint b = pc.b_lo + gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    for (uint m = 0u; m < pc.kpool; m++) acc += raw[(b * pc.kpool + m) * pc.dim + tid];
+    acc /= float(pc.kpool);
+    red[tid] = acc * acc;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float v = acc * inversesqrt(red[0] / float(pc.dim) + pc.eps) * w[tid];
+    buf[tid] = v;
+    barrier();
+    uint half_rot = pc.n_rot / 2u;
+    float o = v;
+    if (tid < pc.n_rot) {
+        uint i = tid % half_rot;
+        float theta = float(b * pc.kpool) * pow(pc.base, -2.0 * float(i) / float(pc.n_rot));
+        float c = cos(theta);
+        float sn = sin(theta);
+        o = (tid < half_rot) ? buf[tid] * c - buf[tid + half_rot] * sn : buf[tid - half_rot] * sn + buf[tid] * c;
+    }
+    pooled[b * pc.dim + tid] = o;
+}
