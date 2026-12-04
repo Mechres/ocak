@@ -716,8 +716,7 @@ impl<'a> Recorder<'a> {
             && head_dim <= 512
             && head_dim.is_multiple_of(2)
             && n_heads.is_multiple_of(n_kv_heads.max(1))
-            && group >= 1
-            && group <= 32
+            && (1..=32).contains(&group)
     }
 
     /// Flash-style causal prefill attention (attention_prefill.comp) for queries at pos..pos+batch:
