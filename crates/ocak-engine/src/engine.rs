@@ -1130,6 +1130,7 @@ impl NativeEngine {
                 return Err(e);
             }
         }
+        let mut mid_snap: Option<(Vec<u32>, Vec<u8>)> = None;
         let mut mtp_pos = 0usize;
         if has_images {
             if let Err(e) = self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n) {
@@ -1146,6 +1147,14 @@ impl NativeEngine {
             let mut rows_ok = collect_mtp;
             let mut seg_start = cache_n;
             let mut bounds = snap_points.clone();
+            // Linear-state models without recurrent snapshots (Qwen4) keep one state per request, taken just before
+            // the final assistant turn: the next chat turn re-renders that turn, but not the text before it.
+            let linear_snap_at = self.linear_snap_point(&tokens, cache_n, has_images);
+            if let Some(k) = linear_snap_at {
+                bounds.push(k);
+                bounds.sort_unstable();
+                bounds.dedup();
+            }
             bounds.push(prompt_len);
             for &seg_end in &bounds {
                 let is_last = seg_end == prompt_len;
@@ -1183,6 +1192,9 @@ impl NativeEngine {
                 }
                 if !is_last {
                     self.store_snapshot(&tokens, seg_end);
+                    if linear_snap_at == Some(seg_end) {
+                        mid_snap = self.exec.export_linear_state()?.map(|b| (tokens[..seg_end].to_vec(), b));
+                    }
                 }
                 seg_start = seg_end;
             }
@@ -1198,7 +1210,7 @@ impl NativeEngine {
         let pending_snap = if !has_images && !self.rec_ok && self.cfg.arch == "inkling2_loop" && prompt_len > 1 {
             self.exec.export_linear_state()?.map(|b| (tokens[..prompt_len].to_vec(), b))
         } else {
-            None
+            mid_snap
         };
         let mut eval_len = prompt_len;
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
@@ -1697,11 +1709,11 @@ impl NativeEngine {
             }
         } else if !self.cfg.is_hybrid {
             self.pager.insert_prefix(&tokens[..eval_len.min(tokens.len())], &pages);
-        } else if !self.rec_ok && matches!(self.cfg.arch.as_str(), "xing4_0" | "inkling2_loop") {
+        } else if !self.rec_ok && matches!(self.cfg.arch.as_str(), "xing4_0" | "inkling2_loop" | "qwen4exp") {
             self.linear_cached = tokens[..eval_len.min(tokens.len())].to_vec();
             // The sliding-window ring is only intact for the snapshot position while the generation
             // stayed within its slack (n_swa + 16 + chunk; 256 is below every executor's).
-            if eval_len.saturating_sub(prompt_len) <= 256 {
+            if eval_len.saturating_sub(prompt_len) <= 256 || self.cfg.arch == "qwen4exp" {
                 self.linear_snap = pending_snap;
             }
         }
@@ -3120,6 +3132,17 @@ impl NativeEngine {
         }
     }
 
+    /// Position at which a Qwen4 request snapshots its linear state: the start of the last `<|im_start|>` turn
+    /// (the generation prompt), if it lies inside the part still to be evaluated.
+    fn linear_snap_point(&self, tokens: &[u32], cache_n: usize, has_images: bool) -> Option<usize> {
+        if has_images || self.rec_ok || self.cfg.arch != "qwen4exp" || std::env::var("OCAK_NO_LINEAR_SNAP").is_ok() {
+            return None;
+        }
+        let marker = self.tokenizer.token_id("<|im_start|>")?;
+        let k = tokens.iter().rposition(|&t| t == marker)?;
+        (k >= 16 && k > cache_n && k + 1 < tokens.len()).then_some(k)
+    }
+
     fn match_prefix_for_prompt(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
         let hybrid = self.cfg.is_hybrid;
         if hybrid && !self.rec_ok {
@@ -3127,7 +3150,7 @@ impl NativeEngine {
             let snap = self.linear_snap.take();
             let limit = tokens.len().saturating_sub(1);
             let lcp = cached.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
-            if self.cfg.arch == "inkling2_loop" && !(lcp > 0 && lcp == cached.len()) {
+            if matches!(self.cfg.arch.as_str(), "inkling2_loop" | "qwen4exp") && !(lcp > 0 && lcp == cached.len()) {
                 // The next chat turn re-renders the previous reply, so it rarely extends the whole previous
                 // sequence; it does extend the previous prompt, whose end-of-prefill state was kept.
                 if let Some((st, blob)) = snap {
@@ -3141,7 +3164,7 @@ impl NativeEngine {
             // histories and a sliding-window ring that only match the end of the previous sequence.
             let usable = match self.cfg.arch.as_str() {
                 "xing4_0" => lcp,
-                "inkling2_loop" if lcp == cached.len() => lcp,
+                "inkling2_loop" | "qwen4exp" if lcp == cached.len() => lcp,
                 _ => 0,
             };
             if usable > 0 {

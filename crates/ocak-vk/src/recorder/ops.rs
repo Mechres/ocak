@@ -767,52 +767,80 @@ impl<'a> Recorder<'a> {
 
     /// Qwen4 hyper-connection gate split: `lo = silu(li[..n_lo] * inv)`, `inj = li[n_lo..n_lo + n_inj] * inv`.
     pub fn hc_lo(&mut self, li: &Buffer, lo: &Buffer, inj: &Buffer, n_lo: u32, n_inj: u32, inv: f32) {
+        self.hc_lo_batch(li, lo, inj, n_lo, n_inj, inv, 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_lo_batch(&mut self, li: &Buffer, lo: &Buffer, inj: &Buffer, n_lo: u32, n_inj: u32, inv: f32, batch: u32) {
         let pc = [n_lo, n_inj, inv.to_bits()];
         self.dispatch_raw(
             &self.ctx.pipelines.hc_lo,
             &[li.buf, lo.buf, inj.buf],
             bytemuck::cast_slice(&pc),
             (n_lo + n_inj).div_ceil(64),
-            1,
+            batch,
             1,
         );
     }
 
     /// `mixed[d] = mean_s xn[s][d] * sigmoid(gate[s][d])` over `hc` streams of `n` values.
     pub fn hc_gate_mix(&mut self, xn: &Buffer, gate: &Buffer, mixed: &Buffer, n: u32, hc: u32) {
+        self.hc_gate_mix_batch(xn, gate, mixed, n, hc, 1);
+    }
+
+    pub fn hc_gate_mix_batch(&mut self, xn: &Buffer, gate: &Buffer, mixed: &Buffer, n: u32, hc: u32, batch: u32) {
         let pc = [n, hc];
         self.dispatch_raw(
             &self.ctx.pipelines.hc_gate_mix,
             &[xn.buf, gate.buf, mixed.buf],
             bytemuck::cast_slice(&pc),
             n.div_ceil(256),
-            1,
+            batch,
             1,
         );
     }
 
     /// `res[s][d] += block[d] * 2 * sigmoid(inj[s])`.
     pub fn hc_combine(&mut self, res: &Buffer, block: &Buffer, inj: &Buffer, n: u32, hc: u32) {
+        self.hc_combine_batch(res, block, inj, n, hc, 1);
+    }
+
+    pub fn hc_combine_batch(&mut self, res: &Buffer, block: &Buffer, inj: &Buffer, n: u32, hc: u32, batch: u32) {
         let pc = [n, hc];
         self.dispatch_raw(
             &self.ctx.pipelines.hc_combine,
             &[res.buf, block.buf, inj.buf],
             bytemuck::cast_slice(&pc),
             (n * hc).div_ceil(256),
-            1,
+            batch,
             1,
         );
     }
 
     /// Gated per-head RMS norm with a sigmoid output gate (Qwen4); `gated_rms_norm` uses silu.
     pub fn gated_rms_norm_sigmoid(&mut self, x: &Buffer, w: &Buffer, z: &Buffer, out: &Buffer, n_heads: u32, head_dim: u32, eps: f32) {
+        self.gated_rms_norm_sigmoid_batch(x, w, z, out, n_heads, head_dim, eps, 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_rms_norm_sigmoid_batch(
+        &mut self,
+        x: &Buffer,
+        w: &Buffer,
+        z: &Buffer,
+        out: &Buffer,
+        n_heads: u32,
+        head_dim: u32,
+        eps: f32,
+        batch: u32,
+    ) {
         let pc = [n_heads, head_dim, eps.to_bits()];
         self.dispatch_raw(
             &self.ctx.pipelines.gated_rms_norm_sig,
             &[x.buf, w.buf, z.buf, out.buf],
             bytemuck::cast_slice(&pc),
             n_heads,
-            1,
+            batch,
             1,
         );
     }

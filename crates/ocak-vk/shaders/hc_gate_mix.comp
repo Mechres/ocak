@@ -1,5 +1,5 @@
 #version 460
-// mixed[d] = mean over the hc streams of xn[s][d] * sigmoid(gate[s][d]).
+// mixed[t][d] = mean over the hc streams of xn[t][s][d] * sigmoid(gate[t][s][d]).
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer XN { float xn[]; };
 layout(set = 0, binding = 1) readonly buffer G { float gate[]; };
@@ -7,11 +7,13 @@ layout(set = 0, binding = 2) writeonly buffer M { float mixed[]; };
 layout(push_constant) uniform PC { uint n; uint hc; } pc;
 void main() {
     uint d = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
     if (d >= pc.n) return;
     float acc = 0.0;
+    uint base = t * pc.hc * pc.n;
     for (uint s = 0u; s < pc.hc; s++) {
-        uint i = s * pc.n + d;
+        uint i = base + s * pc.n + d;
         acc += xn[i] / (1.0 + exp(-gate[i]));
     }
-    mixed[d] = acc / float(pc.hc);
+    mixed[t * pc.n + d] = acc / float(pc.hc);
 }

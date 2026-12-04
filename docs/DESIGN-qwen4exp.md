@@ -42,10 +42,12 @@ llama.cpp ("The capital of France is" -> "Paris. The capital of Germany is Berli
 
 ## Limits
 
-- Prefill is token by token (about 30 tok/s on Vulkan, 3 tok/s on CPU): no batched prefill kernels yet.
+- Prefill on Vulkan is batched (1024-token chunks, about 300 tok/s warm; host-resident expert layers are copied into VRAM staging once per chunk and run through the grouped matmuls); the CPU executor is token by token (about 3 tok/s).
 
 - HIP falls back to Vulkan.
 - Attention is dense. The model's sparse-attention indexer (top 2048 tokens by pooled-key score) only changes the
   result past 2048 tokens of context; the executor warns there and stays dense.
-- No MTP (the separate `mtp-*.gguf` is not used), no vision, no prefix reuse between requests.
+- No MTP (the separate `mtp-*.gguf` is not used) and no vision.
+- Prefix reuse (Vulkan): the engine keeps the DeltaNet conv/SSM states, PLE history and token history taken right before the last `<|im_start|>` turn of a request and resumes the next request from it when its prompt extends that prefix (chat turns re-render the final assistant turn, so the end of the previous prompt itself is not reusable). One snapshot is kept, so a different conversation in between evicts it; KV for the prefix stays in the executor. A request that extends the whole previous sequence continues in place.
+- Output near ties (a token pair within ~0.1 nat) can flip between kernel variants and against llama.cpp: the hyper-connection norm amplifies rounding, and batched, sequential and reference paths differ by up to ~0.5 nat in individual logits.
 - `reasoning_effort` levels (`low`/`xhigh`) are not plumbed to the template; `enable_thinking` true/false works.

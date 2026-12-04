@@ -9,6 +9,9 @@ use ocak_gguf::GgufFile;
 use ocak_vk::{Buffer, VkContext, WType};
 use std::sync::Arc;
 
+/// Tokens per prefill chunk (batch size of the batched kernels).
+const PB: usize = 1024;
+
 fn be(e: ocak_vk::VkError) -> EngineError {
     EngineError::Backend(e.to_string())
 }
@@ -66,6 +69,7 @@ struct GExp {
     g_slice: u64,
     u_slice: u64,
     d_slice: u64,
+    in_gtt: bool,
 }
 
 struct GLayer {
@@ -110,6 +114,8 @@ struct Bufs {
     sh_mid: Buffer,
     sh_out: Buffer,
     sg: Buffer,
+    moe_list: Buffer,
+    factors: Buffer,
     top_ids: Buffer,
     top_w: Buffer,
     e_gate: Buffer,
@@ -128,6 +134,8 @@ pub struct Qwen4VkExec {
     head: GHc,
     output: GMat,
     b: Bufs,
+    /// VRAM copies of one layer's experts (gate, up, down) for the grouped matmuls over host-resident layers.
+    stage: Option<[Buffer; 3]>,
     logits: Vec<f32>,
     hidden: Vec<f32>,
     ple_layer: Option<usize>,
@@ -304,6 +312,7 @@ impl Qwen4VkExec {
                         gate,
                         up,
                         down,
+                        in_gtt: gtt,
                     })
                 }
                 None => None,
@@ -335,46 +344,59 @@ impl Qwen4VkExec {
         let kv = ctx.create_device_buffer((kv_words * 4).max(16)).map_err(be)?;
         let q_dim = n_head * hd;
         let conv_ch = 2 * kh * sd + vh * sd;
-        let (n_expert, _) = cpu.n_expert_used();
+        let (n_exp, n_used) = cpu.n_expert_used();
+        let p = PB;
         let b = Bufs {
-            res: z(hc * n)?,
-            xn: z(hc * n)?,
-            li: z(hc * n)?,
-            lo: z(1024)?,
-            inj_a: z(16)?,
-            inj_f: z(16)?,
-            gate: z(hc * n)?,
-            mixed: z(n)?,
-            block: z(n)?,
-            moe_up: z(n)?,
-            qkv_raw: z(conv_ch)?,
-            z: z(vh * sd)?,
-            alpha: z(vh)?,
-            beta: z(vh)?,
-            qkv_conv: z(conv_ch)?,
-            dn_out: z(vh * sd)?,
-            dn_norm: z(vh * sd)?,
-            q_full: z(2 * q_dim)?,
-            q: z(q_dim)?,
-            g: z(q_dim)?,
-            k: z(n_kv * hd)?,
-            v: z(n_kv * hd)?,
-            attn: z(q_dim)?,
-            router: z(n_expert)?,
-            sh_g: z(2048)?,
-            sh_u: z(2048)?,
-            sh_mid: z(2048)?,
-            sh_out: z(n)?,
-            sg: z(4)?,
-            top_ids: z(16)?,
-            top_w: z(16)?,
-            e_gate: z(8 * 512)?,
-            e_up: z(8 * 512)?,
-            e_act: z(8 * 512)?,
-            e_tmp: z(8 * n)?,
+            res: z(p * hc * n)?,
+            xn: z(p * hc * n)?,
+            li: z(p * (hc * n).min(512))?,
+            lo: z(p * 256)?,
+            inj_a: z(p * 4)?,
+            inj_f: z(p * 4)?,
+            gate: z(p * hc * n)?,
+            mixed: z(p * n)?,
+            block: z(p * n)?,
+            moe_up: z(p * n)?,
+            qkv_raw: z(p * conv_ch)?,
+            z: z(p * vh * sd)?,
+            alpha: z(p * vh)?,
+            beta: z(p * vh)?,
+            qkv_conv: z(p * conv_ch)?,
+            dn_out: z(p * vh * sd)?,
+            dn_norm: z(p * vh * sd)?,
+            q_full: z(p * 2 * q_dim)?,
+            q: z(p * q_dim)?,
+            g: z(p * q_dim)?,
+            k: z(p * n_kv * hd)?,
+            v: z(p * n_kv * hd)?,
+            attn: z(p * q_dim)?,
+            router: z(p * n_exp)?,
+            sh_g: z(p * 512)?,
+            sh_u: z(p * 512)?,
+            sh_mid: z(p * 512)?,
+            sh_out: z(p * n)?,
+            sg: z(p * 4)?,
+            moe_list: z(n_exp * (p + 1))?,
+            factors: z(16)?,
+            top_ids: z(p * n_used)?,
+            top_w: z(p * n_used)?,
+            e_gate: z(p * n_used * 512)?,
+            e_up: z(p * n_used * 512)?,
+            e_act: z(p * n_used * 512)?,
+            e_tmp: z(p * n_used * n)?,
             logits: z(n_vocab)?,
             pt: pt_buf,
             kv,
+        };
+        let stage = if n_gtt > 0 {
+            let (e0, mk) = (&layers_w[0].ffn, |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be));
+            Some([
+                mk(e0.gate_exps.info.n_bytes)?,
+                mk(e0.up_exps.info.n_bytes)?,
+                mk(e0.down_exps.info.n_bytes)?,
+            ])
+        } else {
+            None
         };
         Ok(Self {
             cpu,
@@ -383,6 +405,7 @@ impl Qwen4VkExec {
             head,
             output,
             b,
+            stage,
             logits: vec![0.0; n_vocab],
             hidden: vec![0.0; n],
             ple_layer,
@@ -390,28 +413,39 @@ impl Qwen4VkExec {
         })
     }
 
-    /// Hyper-connection mixer on the GPU: `res` -> `mixed` (and the inject values into `inj`).
-    fn rec_hc_mix(&self, rec: &mut ocak_vk::Recorder<'_>, hc: &GHc, inj: &Buffer) {
+    /// Matmul of `bt` token rows: matvec for a single token (bit-identical to the decode path), tiled matmul otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn mm(rec: &mut ocak_vk::Recorder<'_>, m: &GMat, w_off: u64, rows: u32, x: &Buffer, y: &Buffer, bt: u32) {
+        if bt == 1 {
+            rec.qmv(m.ty, &m.buf, w_off, x, 0, y, 0, m.k, rows);
+        } else {
+            rec.qmm(m.ty, &m.buf, w_off, x, 0, y, 0, m.k, rows, bt);
+        }
+    }
+
+    /// Hyper-connection mixer on the GPU for `bt` tokens: `res` -> `mixed` (and the inject values into `inj`).
+    fn rec_hc_mix(&self, rec: &mut ocak_vk::Recorder<'_>, hc: &GHc, inj: &Buffer, bt: u32) {
         let (n, streams, _, _, _, _) = self.cpu.dims();
         let (eps, _) = self.cpu.eps_base();
         let b = &self.b;
+        let (nn, st) = (n as u32, streams as u32);
         for s in 0..streams {
             let off = (s * n) as u64;
-            rec.rms_norm(&b.res, off, &hc.norm, off, &b.xn, off, n as u32, eps);
+            rec.rms_norm_batch_io(&b.res, off, st * nn, &hc.norm, off, &b.xn, off, st * nn, nn, eps, bt);
         }
         rec.barrier();
-        rec.qmv(hc.down.ty, &hc.down.buf, 0, &b.xn, 0, &b.li, 0, hc.down.k, hc.down.m);
+        Self::mm(rec, &hc.down, 0, hc.down.m, &b.xn, &b.li, bt);
         rec.barrier();
-        let n_inj = if hc.inject { streams as u32 } else { 0 };
-        rec.hc_lo(&b.li, &b.lo, inj, hc.down.m - n_inj, n_inj, 1.0 / streams as f32);
+        let n_inj = if hc.inject { st } else { 0 };
+        rec.hc_lo_batch(&b.li, &b.lo, inj, hc.down.m - n_inj, n_inj, 1.0 / streams as f32, bt);
         rec.barrier();
-        rec.qmv(hc.up.ty, &hc.up.buf, 0, &b.lo, 0, &b.gate, 0, hc.up.k, hc.up.m);
+        Self::mm(rec, &hc.up, 0, hc.up.m, &b.lo, &b.gate, bt);
         rec.barrier();
-        rec.hc_gate_mix(&b.xn, &b.gate, &b.mixed, n as u32, streams as u32);
+        rec.hc_gate_mix_batch(&b.xn, &b.gate, &b.mixed, nn, st, bt);
         rec.barrier();
     }
 
-    fn rec_linear(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer) {
+    fn rec_linear(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, bt: u32) {
         let GMixer::Linear {
             qkvz,
             ba,
@@ -430,25 +464,14 @@ impl Qwen4VkExec {
         let (kh, vh, sd, k_conv) = self.cpu.ssm_dims();
         let conv_ch = (2 * kh * sd + vh * sd) as u32;
         let b = &self.b;
-        let qkv_rows = conv_ch;
-        rec.qmv(qkvz.ty, &qkvz.buf, 0, &b.mixed, 0, &b.qkv_raw, 0, qkvz.k, qkv_rows);
-        rec.qmv(
-            qkvz.ty,
-            &qkvz.buf,
-            qkvz.rows_off(qkv_rows),
-            &b.mixed,
-            0,
-            &b.z,
-            0,
-            qkvz.k,
-            qkvz.m - qkv_rows,
-        );
-        rec.qmv(ba.ty, &ba.buf, 0, &b.mixed, 0, &b.beta, 0, ba.k, vh as u32);
-        rec.qmv(ba.ty, &ba.buf, ba.rows_off(vh as u32), &b.mixed, 0, &b.alpha, 0, ba.k, vh as u32);
+        Self::mm(rec, qkvz, 0, conv_ch, &b.mixed, &b.qkv_raw, bt);
+        Self::mm(rec, qkvz, qkvz.rows_off(conv_ch), qkvz.m - conv_ch, &b.mixed, &b.z, bt);
+        Self::mm(rec, ba, 0, vh as u32, &b.mixed, &b.beta, bt);
+        Self::mm(rec, ba, ba.rows_off(vh as u32), vh as u32, &b.mixed, &b.alpha, bt);
         rec.barrier();
-        rec.ssm_conv_silu(&b.qkv_raw, conv_w, conv_state, &b.qkv_conv, conv_ch, k_conv as u32);
+        rec.ssm_conv_silu_batch(&b.qkv_raw, conv_w, conv_state, &b.qkv_conv, conv_ch, k_conv as u32, bt);
         rec.barrier();
-        rec.deltanet_step(
+        rec.deltanet_step_batch(
             &b.qkv_conv,
             &b.alpha,
             &b.beta,
@@ -460,15 +483,16 @@ impl Qwen4VkExec {
             vh as u32,
             sd as u32,
             eps,
+            bt,
         );
         rec.barrier();
-        rec.gated_rms_norm_sigmoid(&b.dn_out, norm, &b.z, &b.dn_norm, vh as u32, sd as u32, eps);
+        rec.gated_rms_norm_sigmoid_batch(&b.dn_out, norm, &b.z, &b.dn_norm, vh as u32, sd as u32, eps, bt);
         rec.barrier();
-        rec.qmv(out.ty, &out.buf, 0, &b.dn_norm, 0, &b.block, 0, out.k, out.m);
+        Self::mm(rec, out, 0, out.m, &b.dn_norm, &b.block, bt);
         rec.barrier();
     }
 
-    fn rec_full(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, pos: usize) {
+    fn rec_full(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, pos0: usize, bt: u32) {
         let GMixer::Full {
             q,
             k,
@@ -484,193 +508,253 @@ impl Qwen4VkExec {
         let (_, _, n_head, n_kv, hd, n_rot) = self.cpu.dims();
         let (eps, base) = self.cpu.eps_base();
         let b = &self.b;
-        rec.qmv(q.ty, &q.buf, 0, &b.mixed, 0, &b.q_full, 0, q.k, q.m);
-        rec.qmv(k.ty, &k.buf, 0, &b.mixed, 0, &b.k, 0, k.k, k.m);
-        rec.qmv(v.ty, &v.buf, 0, &b.mixed, 0, &b.v, 0, v.k, v.m);
+        let (nh, nkv, hdu) = (n_head as u32, n_kv as u32, hd as u32);
+        Self::mm(rec, q, 0, q.m, &b.mixed, &b.q_full, bt);
+        Self::mm(rec, k, 0, k.m, &b.mixed, &b.k, bt);
+        Self::mm(rec, v, 0, v.m, &b.mixed, &b.v, bt);
         rec.barrier();
-        rec.split_qg(&b.q_full, &b.q, &b.g, n_head as u32, hd as u32);
+        rec.split_qg_batch(&b.q_full, &b.q, &b.g, nh, hdu, bt);
         rec.barrier();
-        rec.rms_norm_heads(&b.q, 0, q_norm, n_head as u32, hd as u32, eps);
-        rec.rms_norm_heads(&b.k, 0, k_norm, n_kv as u32, hd as u32, eps);
+        rec.rms_norm_heads_batch(&b.q, 0, q_norm, nh, hdu, eps, bt);
+        rec.rms_norm_heads_batch(&b.k, 0, k_norm, nkv, hdu, eps, bt);
         rec.barrier();
-        rec.rope(
-            &b.q,
-            0,
-            &b.k,
-            0,
-            n_head as u32,
-            n_kv as u32,
-            hd as u32,
-            n_rot as u32,
-            pos as u32,
-            base,
-            1,
-        );
+        if bt == 1 {
+            rec.rope(&b.q, 0, &b.k, 0, nh, nkv, hdu, n_rot as u32, pos0 as u32, base, 1);
+        } else {
+            rec.rope_ext_batch(
+                &b.q,
+                0,
+                &b.k,
+                0,
+                &b.factors,
+                false,
+                nh,
+                nkv,
+                hdu,
+                n_rot as u32,
+                pos0 as u32,
+                base,
+                1,
+                bt,
+            );
+        }
         rec.barrier();
-        rec.kv_write(
-            &b.k,
-            0,
-            &b.v,
-            0,
-            &b.kv,
-            *kv_off,
-            &b.pt,
-            0,
-            pos as u32,
-            (n_kv * hd) as u32,
-            hd as u32,
-        );
+        if bt == 1 {
+            rec.kv_write(&b.k, 0, &b.v, 0, &b.kv, *kv_off, &b.pt, 0, pos0 as u32, nkv * hdu, hdu);
+        } else {
+            rec.kv_write_batch(&b.k, 0, &b.v, 0, &b.kv, *kv_off, &b.pt, 0, pos0 as u32, nkv * hdu, hdu, bt);
+        }
         rec.barrier();
-        rec.attention_swa(
-            &b.q,
-            0,
-            &b.kv,
-            *kv_off,
-            &b.pt,
-            0,
-            &b.attn,
-            0,
-            n_head as u32,
-            n_kv as u32,
-            hd as u32,
-            pos as u32,
-            0,
-        );
+        if bt == 1 {
+            rec.attention_swa(&b.q, 0, &b.kv, *kv_off, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0);
+        } else {
+            rec.attention_prefill(&b.q, 0, &b.kv, *kv_off, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
+        }
         rec.barrier();
-        rec.mul_sigmoid(&b.attn, &b.g, (n_head * hd) as u32);
+        rec.mul_sigmoid(&b.attn, &b.g, bt * nh * hdu);
         rec.barrier();
-        rec.qmv(o.ty, &o.buf, 0, &b.attn, 0, &b.block, 0, o.k, o.m);
+        Self::mm(rec, o, 0, o.m, &b.attn, &b.block, bt);
         rec.barrier();
     }
 
     /// Router logits and the shared expert (gated) for the FFN input in `mixed`.
-    fn rec_ffn_dense(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer) {
+    fn rec_ffn_dense(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, bt: u32) {
         let b = &self.b;
-        rec.qmv(l.router.ty, &l.router.buf, 0, &b.mixed, 0, &b.router, 0, l.router.k, l.router.m);
-        rec.qmv(l.gate_sh.ty, &l.gate_sh.buf, 0, &b.mixed, 0, &b.sh_g, 0, l.gate_sh.k, l.gate_sh.m);
-        rec.qmv(l.up_sh.ty, &l.up_sh.buf, 0, &b.mixed, 0, &b.sh_u, 0, l.up_sh.k, l.up_sh.m);
-        rec.qmv(l.sg.ty, &l.sg.buf, 0, &b.mixed, 0, &b.sg, 0, l.sg.k, l.sg.m);
+        Self::mm(rec, &l.router, 0, l.router.m, &b.mixed, &b.router, bt);
+        Self::mm(rec, &l.gate_sh, 0, l.gate_sh.m, &b.mixed, &b.sh_g, bt);
+        Self::mm(rec, &l.up_sh, 0, l.up_sh.m, &b.mixed, &b.sh_u, bt);
+        Self::mm(rec, &l.sg, 0, l.sg.m, &b.mixed, &b.sg, bt);
         rec.barrier();
-        rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, l.gate_sh.m);
+        rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         rec.barrier();
-        rec.qmv(
-            l.down_sh.ty,
-            &l.down_sh.buf,
-            0,
-            &b.sh_mid,
-            0,
-            &b.sh_out,
-            0,
-            l.down_sh.k,
-            l.down_sh.m,
-        );
+        Self::mm(rec, &l.down_sh, 0, l.down_sh.m, &b.sh_mid, &b.sh_out, bt);
         rec.barrier();
-        rec.mul_head_sigmoid(&b.sh_out, &b.sg, 1, l.down_sh.m);
+        rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, bt);
         rec.barrier();
     }
 
-    /// Routed experts on the GPU: router top-k, gate/up/down through the indexed matvecs, weighted sum into `moe_up`.
-    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp) {
+    /// Routed experts on the GPU: router top-k, gate/up/down, weighted sum into `moe_up`. Prefill-sized batches use
+    /// the expert-grouped matmuls (host-resident layers are first copied wholesale into the VRAM staging buffers).
+    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32) {
         let b = &self.b;
         let (n_exp, n_used) = self.cpu.n_expert_used();
         let (n, _, _, _, _, _) = self.cpu.dims();
-        let (n_exp, n_used) = (n_exp as u32, n_used as u32);
+        let (n_exp, n_used, ne) = (n_exp as u32, n_used as u32, n as u32);
         let n_ffe = e.gate.m;
-        rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, 1);
+        rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
         rec.barrier();
-        rec.qmv_id_batch(
-            e.gate.ty,
-            &e.gate.buf,
-            &b.top_ids,
-            0,
-            n_used,
-            &b.mixed,
-            0,
-            0,
-            &b.e_gate,
-            0,
-            e.gate.k,
-            e.gate.m,
-            e.g_slice,
-        );
-        rec.qmv_id_batch(
-            e.up.ty, &e.up.buf, &b.top_ids, 0, n_used, &b.mixed, 0, 0, &b.e_up, 0, e.up.k, e.up.m, e.u_slice,
-        );
+        let grouped = bt >= if e.in_gtt { 32 } else { 8 }
+            && ocak_vk::has_tiled_qmm(e.gate.ty)
+            && ocak_vk::has_tiled_qmm(e.up.ty)
+            && ocak_vk::has_tiled_qmm(e.down.ty)
+            && e.gate.k.is_multiple_of(32)
+            && e.down.k.is_multiple_of(32);
+        if grouped {
+            let (wg, wu, wd) = match (&self.stage, e.in_gtt) {
+                (Some(st), true) => {
+                    rec.copy_buf_bytes(&e.gate.buf, &st[0], e.g_slice * n_exp as u64);
+                    rec.copy_buf_bytes(&e.up.buf, &st[1], e.u_slice * n_exp as u64);
+                    rec.copy_buf_bytes(&e.down.buf, &st[2], e.d_slice * n_exp as u64);
+                    (&st[0], &st[1], &st[2])
+                }
+                _ => (&e.gate.buf, &e.up.buf, &e.down.buf),
+            };
+            rec.moe_group(&b.top_ids, &b.moe_list, bt * n_used, n_exp, bt);
+            rec.barrier();
+            let list = Some(&b.moe_list);
+            rec.qmm_grouped(
+                e.gate.ty, wg, 0, e.g_slice, &b.mixed, 0, ne, n_used, bt, &b.e_gate, 0, e.gate.k, e.gate.m, n_exp, list, bt,
+            );
+            rec.qmm_grouped(
+                e.up.ty, wu, 0, e.u_slice, &b.mixed, 0, ne, n_used, bt, &b.e_up, 0, e.up.k, e.up.m, n_exp, list, bt,
+            );
+            rec.barrier();
+            rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
+            rec.barrier();
+            rec.qmm_grouped(
+                e.down.ty,
+                wd,
+                0,
+                e.d_slice,
+                &b.e_act,
+                0,
+                n_ffe,
+                1,
+                bt * n_used,
+                &b.e_tmp,
+                0,
+                e.down.k,
+                e.down.m,
+                n_exp,
+                list,
+                bt,
+            );
+        } else {
+            for t in 0..bt {
+                let y_off = (t * n_used * n_ffe) as u64;
+                let x_off = (t * ne) as u64;
+                rec.qmv_id_batch(
+                    e.gate.ty,
+                    &e.gate.buf,
+                    &b.top_ids,
+                    t * n_used,
+                    n_used,
+                    &b.mixed,
+                    x_off,
+                    0,
+                    &b.e_gate,
+                    y_off,
+                    e.gate.k,
+                    e.gate.m,
+                    e.g_slice,
+                );
+                rec.qmv_id_batch(
+                    e.up.ty,
+                    &e.up.buf,
+                    &b.top_ids,
+                    t * n_used,
+                    n_used,
+                    &b.mixed,
+                    x_off,
+                    0,
+                    &b.e_up,
+                    y_off,
+                    e.up.k,
+                    e.up.m,
+                    e.u_slice,
+                );
+            }
+            rec.barrier();
+            rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
+            rec.barrier();
+            for t in 0..bt {
+                let a_off = (t * n_used * n_ffe) as u64;
+                rec.qmv_id_batch(
+                    e.down.ty,
+                    &e.down.buf,
+                    &b.top_ids,
+                    t * n_used,
+                    n_used,
+                    &b.e_act,
+                    a_off,
+                    n_ffe,
+                    &b.e_tmp,
+                    (t * n_used * ne) as u64,
+                    e.down.k,
+                    e.down.m,
+                    e.d_slice,
+                );
+            }
+        }
         rec.barrier();
-        rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, n_used * n_ffe);
-        rec.barrier();
-        rec.qmv_id_batch(
-            e.down.ty,
-            &e.down.buf,
-            &b.top_ids,
-            0,
-            n_used,
-            &b.e_act,
-            0,
-            n_ffe,
-            &b.e_tmp,
-            0,
-            e.down.k,
-            e.down.m,
-            e.d_slice,
-        );
-        rec.barrier();
-        rec.add_scaled_id_tokens(&b.moe_up, 0, &b.e_tmp, 0, &b.top_w, n as u32, 0, n_used, true, 1);
+        rec.add_scaled_id_tokens(&b.moe_up, 0, &b.e_tmp, 0, &b.top_w, ne, 0, n_used, true, bt);
         rec.barrier();
     }
 
-    fn step(&mut self, token: u32, pos: usize, want_logits: bool) -> Result<(), EngineError> {
-        let ple_emb = self.cpu.begin_token(token, pos)?;
+    /// Runs `tokens` (at most `PB`) starting at position `pos0` through all layers; the logits and the final hidden
+    /// state of the last token are produced when `want_logits`.
+    fn run(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+        let bt = tokens.len() as u32;
+        debug_assert!(!tokens.is_empty() && tokens.len() <= PB);
         let (n, streams, _, _, _, _) = self.cpu.dims();
         let ctx = Arc::clone(&self.ctx);
-        let emb = self.cpu.embed_row(token);
-        let mut res = Vec::with_capacity(streams * n);
-        for _ in 0..streams {
-            res.extend_from_slice(&emb);
+        let mut res = Vec::with_capacity(tokens.len() * streams * n);
+        let mut ple_embs = Vec::with_capacity(tokens.len());
+        for (i, &tok) in tokens.iter().enumerate() {
+            ple_embs.push(self.cpu.begin_token(tok, pos0 + i)?);
+            let emb = self.cpu.embed_row(tok);
+            for _ in 0..streams {
+                res.extend_from_slice(&emb);
+            }
         }
         ctx.upload(&self.b.res, 0, bytemuck::cast_slice(&res)).map_err(be)?;
         let n_layers = self.layers.len();
         let n_exp = self.cpu.n_expert_used().0;
-        let mut ffn_in = vec![0f32; n];
-        let mut router = vec![0f32; n_exp];
-        let t_start = std::time::Instant::now();
+        let mut ffn_in = vec![0f32; tokens.len() * n];
+        let mut router = vec![0f32; tokens.len() * n_exp];
         let mut rec = ctx.try_begin().map_err(be)?;
         // True while the previous layer's routed experts came from the CPU and still have to be folded in.
         let mut pending_cpu = false;
+        let (nn, st) = (n as u32, streams as u32);
         for il in 0..n_layers {
             let l = &self.layers[il];
             if pending_cpu {
-                rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, n as u32);
+                rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, bt * nn);
                 rec.barrier();
-                rec.hc_combine(&self.b.res, &self.b.sh_out, &self.b.inj_f, n as u32, streams as u32);
+                rec.hc_combine_batch(&self.b.res, &self.b.sh_out, &self.b.inj_f, nn, st, bt);
                 rec.barrier();
                 pending_cpu = false;
             }
             if self.ple_layer == Some(il) {
-                let mut host = vec![0f32; streams * n];
+                let mut host = vec![0f32; tokens.len() * streams * n];
                 rec.finish_and_read(&mut [(&self.b.res, 0, bytemuck::cast_slice_mut(&mut host))])
                     .map_err(be)?;
-                if let Some(pe) = &ple_emb {
-                    self.cpu.ple_apply_at(il, &mut host, pe);
+                for (t, pe) in ple_embs.iter().enumerate() {
+                    if let Some(pe) = pe {
+                        self.cpu.ple_apply_at(il, &mut host[t * streams * n..(t + 1) * streams * n], pe);
+                    }
                 }
                 ctx.upload(&self.b.res, 0, bytemuck::cast_slice(&host)).map_err(be)?;
                 rec = ctx.try_begin().map_err(be)?;
             }
-            self.rec_hc_mix(&mut rec, &l.hc_attn, &self.b.inj_a);
+            self.rec_hc_mix(&mut rec, &l.hc_attn, &self.b.inj_a, bt);
             match &l.mixer {
-                GMixer::Linear { .. } => self.rec_linear(&mut rec, l),
-                GMixer::Full { .. } => self.rec_full(&mut rec, l, pos),
+                GMixer::Linear { .. } => self.rec_linear(&mut rec, l, bt),
+                GMixer::Full { .. } => self.rec_full(&mut rec, l, pos0, bt),
             }
-            rec.hc_combine(&self.b.res, &self.b.block, &self.b.inj_a, n as u32, streams as u32);
+            rec.hc_combine_batch(&self.b.res, &self.b.block, &self.b.inj_a, nn, st, bt);
             rec.barrier();
-            self.rec_hc_mix(&mut rec, &l.hc_ffn, &self.b.inj_f);
-            self.rec_ffn_dense(&mut rec, l);
+            if il + 1 == n_layers && !want_logits {
+                break; // nothing after the last mixer feeds the state
+            }
+            self.rec_hc_mix(&mut rec, &l.hc_ffn, &self.b.inj_f, bt);
+            self.rec_ffn_dense(&mut rec, l, bt);
             match &l.exp {
                 Some(e) => {
-                    self.rec_routed(&mut rec, e);
-                    rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, n as u32);
+                    self.rec_routed(&mut rec, e, bt);
+                    rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, bt * nn);
                     rec.barrier();
-                    rec.hc_combine(&self.b.res, &self.b.sh_out, &self.b.inj_f, n as u32, streams as u32);
+                    rec.hc_combine_batch(&self.b.res, &self.b.sh_out, &self.b.inj_f, nn, st, bt);
                     rec.barrier();
                 }
                 None => {
@@ -679,22 +763,32 @@ impl Qwen4VkExec {
                         (&self.b.router, 0, bytemuck::cast_slice_mut(&mut router)),
                     ])
                     .map_err(be)?;
-                    let moe = self.cpu.ffn_routed(il, &ffn_in, &router);
+                    let mut moe = Vec::with_capacity(tokens.len() * n);
+                    for t in 0..tokens.len() {
+                        moe.extend(
+                            self.cpu
+                                .ffn_routed(il, &ffn_in[t * n..(t + 1) * n], &router[t * n_exp..(t + 1) * n_exp]),
+                        );
+                    }
                     ctx.upload(&self.b.moe_up, 0, bytemuck::cast_slice(&moe)).map_err(be)?;
                     rec = ctx.try_begin().map_err(be)?;
                     pending_cpu = true;
                 }
             }
         }
-        let _ = t_start;
         if pending_cpu {
-            rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, n as u32);
+            rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, bt * nn);
             rec.barrier();
-            rec.hc_combine(&self.b.res, &self.b.sh_out, &self.b.inj_f, n as u32, streams as u32);
+            rec.hc_combine_batch(&self.b.res, &self.b.sh_out, &self.b.inj_f, nn, st, bt);
             rec.barrier();
         }
-        self.rec_hc_mix(&mut rec, &self.head, &self.b.inj_a);
         if want_logits {
+            // Only the last token needs the head: move its residual into slot 0 and mix that single row.
+            if bt > 1 {
+                rec.copy(&self.b.res, ((bt - 1) * st * nn) as u64, &self.b.res, 0, st * nn);
+                rec.barrier();
+            }
+            self.rec_hc_mix(&mut rec, &self.head, &self.b.inj_a, 1);
             let o = &self.output;
             rec.qmv(o.ty, &o.buf, 0, &self.b.mixed, 0, &self.b.logits, 0, o.k, o.m);
             rec.barrier();
@@ -703,6 +797,15 @@ impl Qwen4VkExec {
                 (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.logits)),
             ])
             .map_err(be)?;
+            if std::env::var("OCAK_QWEN4_TOP").is_ok() {
+                let l = &self.logits;
+                let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let lse = mx + l.iter().map(|v| (v - mx).exp()).sum::<f32>().ln();
+                let mut idx: Vec<usize> = (0..l.len()).collect();
+                idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+                let top: Vec<String> = idx[..6].iter().map(|&i| format!("{i}:{:.3}", l[i] - lse)).collect();
+                eprintln!("TOP pos={} {}", pos0 + tokens.len() - 1, top.join(" "));
+            }
         } else {
             rec.finish_and_wait().map_err(be)?;
         }
@@ -729,7 +832,98 @@ impl Executor for Qwen4VkExec {
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
-        self.step(token, pos, out.logits)
+        self.run(&[token], pos, out.logits)
+    }
+
+    fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        if std::env::var("OCAK_QWEN4_NOBATCH").is_ok() {
+            for (i, &t) in tokens.iter().enumerate() {
+                self.run(&[t], pos0 + i, out.logits && i + 1 == tokens.len())?;
+            }
+            return Ok(());
+        }
+        let mut at = 0;
+        while at < tokens.len() {
+            let end = (at + PB).min(tokens.len());
+            let last = end == tokens.len();
+            self.run(&tokens[at..end], pos0 + at, last && out.logits)?;
+            at = end;
+        }
+        Ok(())
+    }
+
+    fn prefill_chunk_tokens(&self) -> usize {
+        PB
+    }
+
+    /// Whole-sequence state for prefix reuse: token history, PLE conv history, DeltaNet conv/SSM states.
+    fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        let (toks, hist) = self.cpu.cpu_snapshot();
+        let mut out = Vec::new();
+        out.extend_from_slice(&(toks.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytemuck::cast_slice(&toks));
+        out.extend_from_slice(&(hist.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytemuck::cast_slice(&hist));
+        for l in &self.layers {
+            if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
+                for st in [conv_state, ssm_state] {
+                    let at = out.len();
+                    out.resize(at + st.size() as usize, 0u8);
+                    self.ctx.download(st, 0, &mut out[at..]).map_err(be)?;
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        let rd = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap()) as usize;
+        if data.len() < 16 {
+            return Ok(false);
+        }
+        let n_toks = rd(0);
+        let mut at = 8;
+        if data.len() < at + n_toks * 4 + 8 {
+            return Ok(false);
+        }
+        let toks: Vec<u32> = data[at..at + n_toks * 4]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        at += n_toks * 4;
+        let n_hist = rd(at);
+        at += 8;
+        if data.len() < at + n_hist * 4 {
+            return Ok(false);
+        }
+        let hist: Vec<f32> = data[at..at + n_hist * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        at += n_hist * 4;
+        // Check the device-state size before touching anything.
+        let need: usize = self
+            .layers
+            .iter()
+            .map(|l| match &l.mixer {
+                GMixer::Linear { conv_state, ssm_state, .. } => (conv_state.size() + ssm_state.size()) as usize,
+                _ => 0,
+            })
+            .sum();
+        if data.len() != at + need {
+            return Ok(false);
+        }
+        for l in &self.layers {
+            if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
+                for st in [conv_state, ssm_state] {
+                    let sz = st.size() as usize;
+                    self.ctx.upload(st, 0, &data[at..at + sz]).map_err(be)?;
+                    at += sz;
+                }
+            }
+        }
+        self.cpu.cpu_restore(toks, &hist);
+        Ok(true)
     }
 
     fn logits(&self) -> &[f32] {

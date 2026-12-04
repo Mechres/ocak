@@ -1,5 +1,5 @@
 #version 460
-// res[s][d] += block[d] * 2 * sigmoid(inject[s])
+// res[t][s][d] += block[t][d] * 2 * sigmoid(inject[t][s])
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) buffer R { float res[]; };
 layout(set = 0, binding = 1) readonly buffer B { float blk[]; };
@@ -7,8 +7,9 @@ layout(set = 0, binding = 2) readonly buffer INJ { float inj[]; };
 layout(push_constant) uniform PC { uint n; uint hc; } pc;
 void main() {
     uint i = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
     if (i >= pc.n * pc.hc) return;
     uint s = i / pc.n;
     uint d = i - s * pc.n;
-    res[i] += blk[d] * (2.0 / (1.0 + exp(-inj[s])));
+    res[t * pc.n * pc.hc + i] += blk[t * pc.n + d] * (2.0 / (1.0 + exp(-inj[t * pc.hc + s])));
 }

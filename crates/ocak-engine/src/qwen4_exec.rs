@@ -921,6 +921,20 @@ impl Qwen4Exec {
         self.routed_experts(il, x, logits)
     }
 
+    /// CPU-side sequence state: the token history (for the PLE n-gram hash) and the PLE conv history, flattened.
+    pub(crate) fn cpu_snapshot(&self) -> (Vec<u32>, Vec<f32>) {
+        (self.st.toks.clone(), self.st.ple_hist.iter().flatten().copied().collect())
+    }
+
+    pub(crate) fn cpu_restore(&mut self, toks: Vec<u32>, hist: &[f32]) {
+        self.st.toks = toks;
+        self.st.ple_hist.clear();
+        let row = self.hc * self.n_embd;
+        for c in hist.chunks_exact(row) {
+            self.st.ple_hist.push_back(c.to_vec());
+        }
+    }
+
     pub(crate) fn reset_state(&mut self) {
         let _ = self.reset_recurrent();
     }
