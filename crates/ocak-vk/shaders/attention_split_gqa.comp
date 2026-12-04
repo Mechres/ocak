@@ -6,7 +6,7 @@
 // loaded and dequantized once and reused by up to GMAX query heads (attention_split.comp
 // re-reads it once per query head). Writes the same UNNORMALIZED partial softmax state per (query head, split)
 // as attention_split.comp, [m, l, acc[head_dim]], so attention_merge.comp combines it unchanged.
-// Requires head_dim <= 256.
+// Requires head_dim <= 32 * 4 * NJ (256 with the default NJ = 2; the _wide build uses NJ = 4 for 512).
 #ifndef GMAX
 #define GMAX 8u
 #endif

@@ -32,6 +32,7 @@ pub(crate) struct Pipelines {
     /// GQA split-K decode attention (one workgroup per KV head), for groups of <= 4 / <= 8.
     pub(crate) attention_split_gqa4: PipelineBundle,
     pub(crate) attention_split_gqa8: PipelineBundle,
+    pub(crate) attention_split_gqa4_wide: PipelineBundle,
     pub(crate) attention_merge: PipelineBundle,
     pub(crate) embed: PipelineBundle,
     pub(crate) qmv_f32: PipelineBundle,
@@ -151,6 +152,7 @@ impl Pipelines {
             &self.attention_split,
             &self.attention_split_gqa4,
             &self.attention_split_gqa8,
+            &self.attention_split_gqa4_wide,
             &self.attention_merge,
             &self.embed,
             &self.qmv_f32,
@@ -396,6 +398,12 @@ impl Pipelines {
             attention_split_gqa8: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_split_gqa8.spv")),
                 "attention_split_gqa8",
+                4,
+                44,
+            )?,
+            attention_split_gqa4_wide: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_split_gqa4_wide.spv")),
+                "attention_split_gqa4_wide",
                 4,
                 44,
             )?,

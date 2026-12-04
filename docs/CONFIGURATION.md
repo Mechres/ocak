@@ -121,7 +121,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_QMMT_MIN` | 32 | Smallest batch that uses tiled matmuls. |
 | `OCAK_ATTN_SPLIT_MIN` | 128 | Context length from which decode attention is split across workgroups. |
 | `OCAK_ATTN_SPLIT_CHUNK` | 64 | Minimum tokens per split (per-head kernel). |
-| `OCAK_ATTN_GQA=0` | on | Disable the grouped-query split attention kernel. |
+| `OCAK_ATTN_GQA=0` | on | Disable the grouped-query split attention kernel (head_dim up to 512; Gemma 4 global layers use a 4-head, 512-wide build). |
 | `OCAK_ATTN_GQA_HPW=8` | 4 | Query heads per workgroup in the grouped kernel. |
 | `OCAK_ATTN_GQA_CHUNK` | 32 | Minimum tokens per split (grouped kernel; grows with context). |
 | `OCAK_NO_FDOT2=1` | off | Do not use `VK_VALVE_shader_mixed_float_dot_product` in attention. |

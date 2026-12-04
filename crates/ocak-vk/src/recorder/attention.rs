@@ -966,9 +966,12 @@ impl<'a> Recorder<'a> {
         let group = n_heads / n_kv_heads.max(1);
         // (pipeline, workgroups per KV head)
         let gqa_pipe =
-            if attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 256 && head_dim.is_multiple_of(2) {
-                let hpw = if group <= 4 { 4 } else { attn_gqa_hpw() };
-                let pipe = if hpw == 4 {
+            if attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 512 && head_dim.is_multiple_of(2) {
+                // head_dim 257..=512 (Gemma 4 global layers): 4 heads per workgroup, 4 words per lane.
+                let hpw = if group <= 4 || head_dim > 256 { 4 } else { attn_gqa_hpw() };
+                let pipe = if head_dim > 256 {
+                    &self.ctx.pipelines.attention_split_gqa4_wide
+                } else if hpw == 4 {
                     &self.ctx.pipelines.attention_split_gqa4
                 } else {
                     &self.ctx.pipelines.attention_split_gqa8
