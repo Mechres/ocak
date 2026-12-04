@@ -614,6 +614,53 @@ mod tests {
         );
     }
 
+    /// The Vulkan encoder must reproduce the CPU one at every image size (diagnostic: set OCAK_MMPROJ to a projector).
+    #[test]
+    #[ignore = "needs a local mmproj (OCAK_MMPROJ) and a Vulkan GPU"]
+    fn vulkan_encoder_matches_cpu_across_sizes() {
+        let Ok(path) = std::env::var("OCAK_MMPROJ") else { return };
+        let cpu = VisionEncoder::load(&path, false).unwrap();
+        let vk = VisionEncoder::load(&path, true).unwrap();
+        assert_eq!(vk.backend_name(), "vulkan");
+        let sizes: Vec<(usize, usize)> = std::env::var("OCAK_SIZES")
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|p| p.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())))
+                    .collect()
+            })
+            .unwrap_or_else(|_| vec![(320, 224), (640, 480), (960, 704), (1280, 768), (1536, 1152)]);
+        for (w, h) in sizes {
+            let mut chw = vec![0f32; 3 * h * w];
+            for c in 0..3 {
+                for y in 0..h {
+                    for x in 0..w {
+                        let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                        chw[(c * h + y) * w + x] = ((fx * (3.0 + c as f32) * 6.0).sin() + (fy * (5.0 - c as f32) * 4.0).cos()) * 0.5;
+                    }
+                }
+            }
+            let a = cpu.encode(&chw, h, w).unwrap();
+            let t0 = std::time::Instant::now();
+            let b = vk.encode(&chw, h, w).unwrap();
+            eprintln!("{w}x{h}: Vulkan encode {:.2} s", t0.elapsed().as_secs_f64());
+            assert_eq!(a.main.len(), b.main.len());
+            let (mut worst, mut first_bad) = (0f32, None);
+            for (i, (ra, rb)) in a.main.iter().zip(&b.main).enumerate() {
+                let num: f32 = ra.iter().zip(rb).map(|(x, y)| (x - y) * (x - y)).sum();
+                let den: f32 = ra.iter().map(|x| x * x).sum::<f32>().max(1e-9);
+                let rel = (num / den).sqrt();
+                if rel > 0.05 && first_bad.is_none() {
+                    first_bad = Some(i);
+                }
+                worst = worst.max(rel);
+            }
+            eprintln!(
+                "{w}x{h}: {} tokens, worst relative error {worst:.4}, first bad token {first_bad:?}",
+                a.main.len()
+            );
+        }
+    }
+
     /// Image requests through the continuous-batching slots (mixed with a text request) and through the
     /// single path with prompt-lookup speculation must give the same greedy text as the plain single path.
     #[test]

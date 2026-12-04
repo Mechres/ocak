@@ -1,10 +1,13 @@
 #version 460
 // Qwen4 indexer block pooling: for block b (kpool consecutive raw indexer keys) take the mean, RMS-norm it with the
-// indexer key norm, and rotate its first n_rot dims (neox pairs) at the block's first position.
+// indexer key norm, and rotate its first n_rot dims (neox pairs) at the block's first position. The position is the
+// multimodal (t, h, w) triple of that cache position: rotation pair i takes h when i % 3 == 1 (below 3 * sec1), w when
+// i % 3 == 2 (below 3 * sec2), t when i % 3 == 0 (below 3 * sec0) and 0 otherwise; for text all three are equal.
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer RAW { float raw[]; };
 layout(set = 0, binding = 1) readonly buffer W { float w[]; };
 layout(set = 0, binding = 2) writeonly buffer POOLED { float pooled[]; };
+layout(set = 0, binding = 3) readonly buffer P3 { int pos3[]; };
 layout(push_constant) uniform PC {
     uint b_lo;
     uint kpool;
@@ -12,6 +15,9 @@ layout(push_constant) uniform PC {
     uint n_rot;
     float base;
     float eps;
+    uint sec0;
+    uint sec1;
+    uint sec2;
 } pc;
 shared float red[128];
 shared float buf[128];
@@ -34,7 +40,12 @@ void main() {
     float o = v;
     if (tid < pc.n_rot) {
         uint i = tid % half_rot;
-        float theta = float(b * pc.kpool) * pow(pc.base, -2.0 * float(i) / float(pc.n_rot));
+        uint comp = 3u;
+        if (i % 3u == 1u && i < 3u * pc.sec1) comp = 1u;
+        else if (i % 3u == 2u && i < 3u * pc.sec2) comp = 2u;
+        else if (i % 3u == 0u && i < 3u * pc.sec0) comp = 0u;
+        float pos = (comp < 3u) ? float(pos3[b * pc.kpool * 3u + comp]) : 0.0;
+        float theta = pos * pow(pc.base, -2.0 * float(i) / float(pc.n_rot));
         float c = cos(theta);
         float sn = sin(theta);
         o = (tid < half_rot) ? buf[tid] * c - buf[tid + half_rot] * sn : buf[tid - half_rot] * sn + buf[tid] * c;

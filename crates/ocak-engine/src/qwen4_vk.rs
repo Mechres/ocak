@@ -128,6 +128,9 @@ struct Bufs {
     sg: Buffer,
     moe_list: Buffer,
     factors: Buffer,
+    /// (t, h, w) RoPE triple of each token of the chunk, and of every cache position (for the indexer's block keys).
+    rope_pos: Buffer,
+    pos3_all: Buffer,
     idx_k: Buffer,
     idx_q: Buffer,
     idx_score: Buffer,
@@ -154,10 +157,22 @@ pub struct Qwen4VkExec {
     /// VRAM copies of one layer's experts (gate, up, down) for the grouped matmuls over host-resident layers.
     stage: Option<[Buffer; 3]>,
     max_ctx: usize,
+    /// Text RoPE offset (positions after images) and, for the chunk being recorded, whether it needs the multimodal
+    /// rotary kernel (and otherwise at which position its rotation starts).
+    delta: i64,
+    chunk_mrope: bool,
+    chunk_rope0: i64,
     logits: Vec<f32>,
     hidden: Vec<f32>,
     ple_layer: Option<usize>,
     n_vocab: usize,
+}
+
+/// One input position: its embedding (token or image), the token the PLE hash sees, and its RoPE triple.
+struct Inp {
+    emb: Vec<f32>,
+    hist_tok: u32,
+    rope: [i32; 3],
 }
 
 fn upload_mat(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat) -> Result<GMat, EngineError> {
@@ -246,7 +261,7 @@ impl Qwen4VkExec {
             (Some(p), Some(t)) => {
                 let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
                 let ctx = (max_ctx as u64 / 16 + 1) * p.page_bytes;
-                free.saturating_sub((768 << 20) + p.min_resident() + ctx)
+                free.saturating_sub((768 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + ctx)
             }
             _ => 6500 << 20,
         });
@@ -418,6 +433,8 @@ impl Qwen4VkExec {
             sg: z(p * 4)?,
             moe_list: z(n_exp * (p + 1))?,
             factors: z(16)?,
+            rope_pos: z(p * 3)?,
+            pos3_all: z((max_ctx + p) * 3)?,
             idx_k: z(p * idx_dim.max(1))?,
             idx_q: z(p * idx_heads.max(1) * idx_dim.max(1))?,
             idx_score: z(p * (max_ctx / idx_kpool.max(1) + 8))?,
@@ -452,6 +469,9 @@ impl Qwen4VkExec {
             b,
             stage,
             max_ctx,
+            delta: 0,
+            chunk_mrope: false,
+            chunk_rope0: 0,
             logits: vec![0.0; n_vocab],
             hidden: vec![0.0; n],
             ple_layer,
@@ -565,25 +585,14 @@ impl Qwen4VkExec {
         rec.rms_norm_heads_batch(&b.q, 0, q_norm, nh, hdu, eps, bt);
         rec.rms_norm_heads_batch(&b.k, 0, k_norm, nkv, hdu, eps, bt);
         rec.barrier();
-        if bt == 1 {
-            rec.rope(&b.q, 0, &b.k, 0, nh, nkv, hdu, n_rot as u32, pos0 as u32, base, 1);
+        let secs = self.cpu.rope_sections().map(|v| v as u32);
+        let rope0 = self.chunk_rope0 as u32;
+        if self.chunk_mrope {
+            rec.rope_imrope_batch(&b.q, 0, &b.k, 0, &b.rope_pos, nh, nkv, hdu, n_rot as u32, secs, base, bt);
+        } else if bt == 1 {
+            rec.rope(&b.q, 0, &b.k, 0, nh, nkv, hdu, n_rot as u32, rope0, base, 1);
         } else {
-            rec.rope_ext_batch(
-                &b.q,
-                0,
-                &b.k,
-                0,
-                &b.factors,
-                false,
-                nh,
-                nkv,
-                hdu,
-                n_rot as u32,
-                pos0 as u32,
-                base,
-                1,
-                bt,
-            );
+            rec.rope_ext_batch(&b.q, 0, &b.k, 0, &b.factors, false, nh, nkv, hdu, n_rot as u32, rope0, base, 1, bt);
         }
         rec.barrier();
         if bt == 1 {
@@ -611,8 +620,10 @@ impl Qwen4VkExec {
             rec.barrier();
             if sparse {
                 // idx_k only serves as the (unused) key operand of the shared rope kernel here.
-                if bt == 1 {
-                    rec.rope(&b.idx_q, 0, &b.idx_k, 0, ihu, 1, idu, n_rot as u32, pos0 as u32, base, 1);
+                if self.chunk_mrope {
+                    rec.rope_imrope_batch(&b.idx_q, 0, &b.idx_k, 0, &b.rope_pos, ihu, 1, idu, n_rot as u32, secs, base, bt);
+                } else if bt == 1 {
+                    rec.rope(&b.idx_q, 0, &b.idx_k, 0, ihu, 1, idu, n_rot as u32, rope0, base, 1);
                 } else {
                     rec.rope_ext_batch(
                         &b.idx_q,
@@ -625,7 +636,7 @@ impl Qwen4VkExec {
                         1,
                         idu,
                         n_rot as u32,
-                        pos0 as u32,
+                        rope0,
                         base,
                         1,
                         bt,
@@ -638,6 +649,7 @@ impl Qwen4VkExec {
                     &ix.raw,
                     &ix.k_norm,
                     &ix.pooled,
+                    &b.pos3_all,
                     b_lo as u32,
                     (b_hi - b_lo) as u32,
                     kp,
@@ -645,6 +657,7 @@ impl Qwen4VkExec {
                     n_rot as u32,
                     base,
                     eps,
+                    [secs[0], secs[1], secs[2]],
                 );
             }
             rec.barrier();
@@ -837,19 +850,46 @@ impl Qwen4VkExec {
     /// Runs `tokens` (at most `PB`) starting at position `pos0` through all layers; the logits and the final hidden
     /// state of the last token are produced when `want_logits`.
     fn run(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+        let inputs: Vec<Inp> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| Inp {
+                emb: self.cpu.embed_row(t),
+                hist_tok: t,
+                rope: [(pos0 as i64 + i as i64 + self.delta) as i32; 3],
+            })
+            .collect();
+        self.run_inputs(&inputs, pos0, want_logits)
+    }
+
+    /// Runs up to `PB` inputs (token embeddings or image embeddings) starting at cache position `pos0` through all
+    /// layers; the logits and final hidden state of the last one are produced when `want_logits`.
+    fn run_inputs(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+        let tokens = inputs;
         let bt = tokens.len() as u32;
         debug_assert!(!tokens.is_empty() && tokens.len() <= PB);
         let (n, streams, _, _, _, _) = self.cpu.dims();
         let ctx = Arc::clone(&self.ctx);
         let mut res = Vec::with_capacity(tokens.len() * streams * n);
         let mut ple_embs = Vec::with_capacity(tokens.len());
-        for (i, &tok) in tokens.iter().enumerate() {
-            ple_embs.push(self.cpu.begin_token(tok, pos0 + i)?);
-            let emb = self.cpu.embed_row(tok);
+        for (i, inp) in tokens.iter().enumerate() {
+            ple_embs.push(self.cpu.begin_input(inp.hist_tok, pos0 + i, inp.rope)?);
+            if inp.emb.len() != n {
+                return Err(EngineError::Unsupported("input embedding width does not match the model".into()));
+            }
             for _ in 0..streams {
-                res.extend_from_slice(&emb);
+                res.extend_from_slice(&inp.emb);
             }
         }
+        // RoPE positions of the chunk: plain split-half rotation while they are one consecutive run of equal
+        // triples (all text), the multimodal kernel otherwise.
+        let first = tokens[0].rope[0] as i64;
+        self.chunk_rope0 = first;
+        self.chunk_mrope = tokens.iter().enumerate().any(|(i, t)| t.rope != [(first + i as i64) as i32; 3]);
+        let triples: Vec<i32> = tokens.iter().flat_map(|t| t.rope).collect();
+        ctx.upload(&self.b.rope_pos, 0, bytemuck::cast_slice(&triples)).map_err(be)?;
+        ctx.upload(&self.b.pos3_all, (pos0 * 12) as u64, bytemuck::cast_slice(&triples))
+            .map_err(be)?;
         ctx.upload(&self.b.res, 0, bytemuck::cast_slice(&res)).map_err(be)?;
         let n_layers = self.layers.len();
         let n_exp = self.cpu.n_expert_used().0;
@@ -997,6 +1037,53 @@ impl Executor for Qwen4VkExec {
 
     fn prefill_chunk_tokens(&self) -> usize {
         PB
+    }
+
+    fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
+        self.delta = delta;
+        self.cpu.set_delta(delta);
+        Ok(())
+    }
+
+    fn forward_image_embd(
+        &mut self,
+        embd: &[f32],
+        deepstack: &[&[f32]],
+        pos: usize,
+        rope: [i32; 3],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        self.forward_image_batch(&[embd], &[deepstack.to_vec()], pos, &[rope], page_table, out)
+    }
+
+    fn forward_image_batch(
+        &mut self,
+        embds: &[&[f32]],
+        _deepstack: &[Vec<&[f32]>],
+        pos0: usize,
+        rope: &[[i32; 3]],
+        _page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        if embds.len() != rope.len() || embds.is_empty() {
+            return Err(EngineError::Unsupported("image batch does not fit this model".into()));
+        }
+        let hist = self.cpu.image_token();
+        let mut at = 0;
+        while at < embds.len() {
+            let end = (at + PB).min(embds.len());
+            let inputs: Vec<Inp> = (at..end)
+                .map(|i| Inp {
+                    emb: embds[i].to_vec(),
+                    hist_tok: hist,
+                    rope: rope[i],
+                })
+                .collect();
+            self.run_inputs(&inputs, pos0 + at, end == embds.len() && out.logits)?;
+            at = end;
+        }
+        Ok(())
     }
 
     /// Whole-sequence state for prefix reuse: token history, PLE conv history, DeltaNet conv/SSM states.

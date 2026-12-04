@@ -135,7 +135,11 @@ impl AppState {
     /// The vision projector of a Qwen3-VL decoder that the native engine serves with image input
     /// (`native_vision` on, a `qwen3vl_merger` mmproj in the same directory, not the ASR model).
     pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
-        if !self.cfg.native_vision || e.arch != "qwen3vl" || e.is_mmproj || e.id.to_lowercase().contains("asr") {
+        if !self.cfg.native_vision
+            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp")
+            || e.is_mmproj
+            || e.id.to_lowercase().contains("asr")
+        {
             return None;
         }
         if let Some(hit) = self.vision_mmproj_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&e.id) {
@@ -151,14 +155,17 @@ impl AppState {
 
     fn probe_vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
         let dir = e.path.parent()?;
+        // The projector must end in this model's embedding width (several Qwen-VL projectors can share a folder).
+        let width = ocak_gguf::GgufFile::open(&e.path).ok().and_then(|g| g.arch_u64("embedding_length"));
         let mut cands: Vec<&CatalogEntry> = self
             .catalog
             .iter()
             .filter(|m| m.is_mmproj && m.path.parent() == Some(dir))
             .filter(|m| {
-                ocak_gguf::GgufFile::open(&m.path)
-                    .ok()
-                    .is_some_and(|g| g.get_str("clip.projector_type") == Some("qwen3vl_merger"))
+                ocak_gguf::GgufFile::open(&m.path).ok().is_some_and(|g| {
+                    g.get_str("clip.projector_type") == Some("qwen3vl_merger")
+                        && width.is_none_or(|w| g.get_u64("clip.vision.projection_dim").is_none_or(|d| d == w))
+                })
             })
             .collect();
         cands.sort_by_key(|m| !m.id.to_lowercase().contains("f16")); // the validated precision first
@@ -199,7 +206,8 @@ impl AppState {
             let _ = tokio::task::spawn_blocking(move || drop(old)).await;
         }
         let path = mmproj.to_path_buf();
-        let gpu = self.cfg.backend != BackendKind::CpuAvx2;
+        // OCAK_VISION_CPU=1 forces the CPU reference encoder (diagnostic: compare against the Vulkan one).
+        let gpu = self.cfg.backend != BackendKind::CpuAvx2 && std::env::var_os("OCAK_VISION_CPU").is_none();
         let enc = tokio::task::spawn_blocking(move || ocak_engine::vision::VisionEncoder::load(&path, gpu))
             .await
             .map_err(|e| e.to_string())?

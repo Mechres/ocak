@@ -481,7 +481,7 @@ impl Pipelines {
             hc_lo: bp(include_bytes!(concat!(env!("OUT_DIR"), "/hc_lo.spv")), "hc_lo", 3, 12)?,
             hc_gate_mix: bp(include_bytes!(concat!(env!("OUT_DIR"), "/hc_gate_mix.spv")), "hc_gate_mix", 3, 8)?,
             hc_combine: bp(include_bytes!(concat!(env!("OUT_DIR"), "/hc_combine.spv")), "hc_combine", 3, 8)?,
-            idx_pool: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_pool.spv")), "idx_pool", 3, 24)?,
+            idx_pool: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_pool.spv")), "idx_pool", 4, 36)?,
             idx_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_topk.spv")), "idx_topk", 5, 28)?,
             attn_sparse: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attn_sparse.spv")), "attn_sparse", 6, 32)?,
             gated_rms_norm: bp(

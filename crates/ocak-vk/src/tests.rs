@@ -732,11 +732,15 @@ fn vk_qwen4_indexer_matches_cpu() {
     let b_pool = c.create_device_buffer((n_blocks * dim * 4) as u64).unwrap();
     c.upload(&b_raw, 0, bytemuck::cast_slice(&raw)).unwrap();
     c.upload(&b_w, 0, bytemuck::cast_slice(&w)).unwrap();
+    let pos3: Vec<i32> = (0..n_pos as i32).flat_map(|p| [p, p, p]).collect();
+    let b_pos3 = c.create_device_buffer((pos3.len() * 4) as u64).unwrap();
+    c.upload(&b_pos3, 0, bytemuck::cast_slice(&pos3)).unwrap();
     let mut rec = c.begin();
     rec.idx_pool(
         &b_raw,
         &b_w,
         &b_pool,
+        &b_pos3,
         0,
         n_blocks as u32,
         kpool as u32,
@@ -744,6 +748,7 @@ fn vk_qwen4_indexer_matches_cpu() {
         n_rot as u32,
         base,
         eps,
+        [11, 11, 10],
     );
     rec.finish_and_wait().unwrap();
     let mut pooled = vec![0f32; n_blocks * dim];
@@ -771,6 +776,65 @@ fn vk_qwen4_indexer_matches_cpu() {
                 (pooled[b * dim + d] - v[d]).abs() < 2e-3,
                 "block {b} dim {d}: {} vs {}",
                 pooled[b * dim + d],
+                v[d]
+            );
+        }
+    }
+
+    // Multimodal rotation: a different (t, h, w) triple per position; each rotation pair picks its component.
+    let pos3m: Vec<i32> = (0..n_pos as i32).flat_map(|p| [p, p + 7, p + 13]).collect();
+    c.upload(&b_pos3, 0, bytemuck::cast_slice(&pos3m)).unwrap();
+    let mut rec = c.begin();
+    rec.idx_pool(
+        &b_raw,
+        &b_w,
+        &b_pool,
+        &b_pos3,
+        0,
+        n_blocks as u32,
+        kpool as u32,
+        dim as u32,
+        n_rot as u32,
+        base,
+        eps,
+        [11, 11, 10],
+    );
+    rec.finish_and_wait().unwrap();
+    let mut pooled_m = vec![0f32; n_blocks * dim];
+    c.download(&b_pool, 0, bytemuck::cast_slice_mut(&mut pooled_m)).unwrap();
+    for b in [0usize, 5, 17, n_blocks - 1] {
+        let mut mean = vec![0f32; dim];
+        for m in 0..kpool {
+            for d in 0..dim {
+                mean[d] += raw[(b * kpool + m) * dim + d] / kpool as f32;
+            }
+        }
+        let ss: f32 = mean.iter().map(|v| v * v).sum::<f32>() / dim as f32;
+        let sc = 1.0 / (ss + eps).sqrt();
+        let mut v: Vec<f32> = (0..dim).map(|d| mean[d] * sc * w[d]).collect();
+        let half = n_rot / 2;
+        let p0 = (b * kpool) as i32;
+        for i in 0..half {
+            let comp = if i % 3 == 1 && i < 33 {
+                Some(p0 + 7)
+            } else if i % 3 == 2 && i < 30 {
+                Some(p0 + 13)
+            } else if i % 3 == 0 && i < 33 {
+                Some(p0)
+            } else {
+                None
+            };
+            let theta = comp.unwrap_or(0) as f32 * base.powf(-2.0 * i as f32 / n_rot as f32);
+            let (s, co) = theta.sin_cos();
+            let (x0, x1) = (v[i], v[i + half]);
+            v[i] = x0 * co - x1 * s;
+            v[i + half] = x0 * s + x1 * co;
+        }
+        for d in 0..dim {
+            assert!(
+                (pooled_m[b * dim + d] - v[d]).abs() < 3e-3,
+                "mrope block {b} dim {d}: {} vs {}",
+                pooled_m[b * dim + d],
                 v[d]
             );
         }

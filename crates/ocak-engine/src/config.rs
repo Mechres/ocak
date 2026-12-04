@@ -626,7 +626,7 @@ impl ModelConfig {
             n_deepstack: g.arch_u64("n_deepstack_layers").unwrap_or(0) as usize,
             rope_sections: g
                 .ints(&format!("{arch}.rope.dimension_sections"))
-                .filter(|v| arch == "qwen3vl" && v.len() == 4 && v.iter().all(|&x| x >= 0))
+                .filter(|v| matches!(arch.as_str(), "qwen3vl" | "qwen4exp") && v.len() == 4 && v.iter().all(|&x| x >= 0))
                 .map(|v| [v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize]),
             arch,
         };

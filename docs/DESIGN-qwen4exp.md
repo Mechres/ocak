@@ -57,6 +57,29 @@ render declarations, calls and results. A forced `tool_choice` prefill is skippe
 Tokenization (pre-tokenizer `qwen4` = llama.cpp's `qwen35` regex with letters-and-marks) was compared against
 `llama-tokenize` on 16 strings (English, Turkish, CJK, emoji, code, whitespace runs, special-token text): identical.
 
+## Vision
+
+The `mmproj-*.gguf` projector next to the model (`clip`, projector `qwen3vl_merger`, 27 blocks, no DeepStack taps,
+2x2 merge to the model's 2048 width) is served by the existing Qwen3-VL encoder. The server picks the projector whose
+`clip.vision.projection_dim` equals the model's embedding width (several Qwen-VL projectors can share a folder).
+Image tokens replace the token embedding at their positions and carry multimodal RoPE triples `(t, h, w)`; text after
+an image continues at `position + rope_delta` (`set_rope_delta`, as for Qwen3-VL). Full attention uses the
+interleaved multimodal rotary (`rope_imrope_batch`) whenever a chunk contains image positions, the indexer rotates its
+queries the same way and rotates each pooled block by the triple of its first member (the `idx_pool` shader reads a
+per-position triple buffer), and the PLE n-gram hash sees the model's image stand-in token (`ple.image_token_id`) at
+image positions. A hybrid executor holds one sequence, so an image prompt resets it, never reuses the page cache and
+invalidates the text prefix snapshot.
+
+Memory: the Vulkan encoder allocates about 0.8 GB after the model loads. With less than about 1.5 GB of VRAM left it is
+squeezed into spill memory and returns garbage embeddings, so the expert placement reserves 1 GB (plus the usual margin)
+whenever a matching projector sits next to the model.
+
+Known limit: the Vulkan encoder matches the CPU one up to 2816 patches (704 merged tokens) and is wrong from 2880 patches
+on (and loses the device far beyond that). The default image cap is 512 tokens, below it; larger images (a higher
+`--vision-max-tokens`) are encoded on the CPU encoder, which is correct but slower (about 1 min for 1000 tokens).
+`OCAK_VISION_CPU=1` forces the CPU encoder; the ignored test `vulkan_encoder_matches_cpu_across_sizes`
+(`OCAK_MMPROJ`, `OCAK_SIZES`) reproduces the comparison. The cause is not found yet.
+
 ## Sparse attention (indexer)
 
 Each full-attention layer has an indexer (`blk.N.indexer.*`): a 128-wide key per position (`k_proj`), pooled over
@@ -75,7 +98,7 @@ kernel. The raw and pooled key caches are kept current in every chunk so a conte
 
 - HIP falls back to Vulkan.
 - Sparse attention (indexer) is implemented on both executors; see the next section.
-- No MTP (the separate `mtp-*.gguf` is not used) and no vision.
+- No MTP (the separate `mtp-*.gguf` is not used).
 - Prefix reuse (Vulkan): the engine keeps the DeltaNet conv/SSM states, PLE history and token history taken right before the last `<|im_start|>` turn of a request and resumes the next request from it when its prompt extends that prefix (chat turns re-render the final assistant turn, so the end of the previous prompt itself is not reusable). One snapshot is kept, so a different conversation in between evicts it; KV for the prefix stays in the executor. A request that extends the whole previous sequence continues in place.
 - Output near ties (a token pair within ~0.1 nat) can flip between kernel variants and against llama.cpp: the hyper-connection norm amplifies rounding, and batched, sequential and reference paths differ by up to ~0.5 nat in individual logits.
 - `reasoning_effort` (`xhigh`, `high`, `low`, `off`; written into the template's system line) is accepted on `/v1/chat/completions` (top level or inside `chat_template_kwargs`) and passed to templates that read it; `off` also turns thinking off. Anthropic requests keep `thinking: {type}` only.

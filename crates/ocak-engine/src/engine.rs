@@ -383,7 +383,7 @@ impl NativeEngine {
             // (the routed experts take whatever VRAM is left, see `Qwen4VkExec::new`).
             match (opts.backend, crate::qwen4_exec::Qwen4Mem::from_gguf(&g, crate::qwen4_vk_batch())) {
                 (BackendKind::Vulkan, Some(plan)) => {
-                    weight_bytes = plan.min_resident();
+                    weight_bytes = plan.min_resident() + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g);
                     plan.page_bytes
                 }
                 _ => 0,
@@ -1099,7 +1099,10 @@ impl NativeEngine {
 
         // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it.
         // Hybrid models can only resume at a page boundary where a recurrent-state snapshot exists.
-        let (cache_n, mut pages) = if has_images {
+        let (cache_n, mut pages) = if has_images && self.cfg.is_hybrid {
+            // Hybrid executors keep one sequence's state: nothing of an earlier prompt is reusable here.
+            (0, Vec::new())
+        } else if has_images {
             let pm = self.pager.match_prefix(&cache_keys[..cache_keys.len().saturating_sub(1)]);
             (pm.matched_tokens, pm.pages)
         } else {
@@ -1139,6 +1142,13 @@ impl NativeEngine {
             }
         }
         let mut mid_snap: Option<(Vec<u32>, Vec<u8>)> = None;
+        if has_images && self.cfg.is_hybrid {
+            // A hybrid executor holds one sequence's state: an image prompt starts from scratch, and whatever
+            // state the cached text prefix described is gone afterwards.
+            self.exec.reset_recurrent()?;
+            self.linear_cached.clear();
+            self.linear_snap = None;
+        }
         let mut mtp_pos = 0usize;
         if has_images {
             if let Err(e) = self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n) {
@@ -1227,7 +1237,9 @@ impl NativeEngine {
         // Register full prompt pages in Radix tree right away. Hybrid models without recurrent-state
         // snapshots never reuse a prefix, so registering would only pin pages until evicted.
         if has_images {
-            self.pager.insert_prefix(&cache_keys, &pages);
+            if !self.cfg.is_hybrid {
+                self.pager.insert_prefix(&cache_keys, &pages);
+            }
         } else if !self.cfg.is_hybrid || self.rec_ok {
             self.pager.insert_prefix(&tokens, &pages);
         }
@@ -1710,7 +1722,7 @@ impl NativeEngine {
         // Only cache tokens whose forward pass actually populated the KV cache!
         if has_images {
             let upto = eval_len.min(tokens.len());
-            if upto > prompt_len {
+            if upto > prompt_len && !self.cfg.is_hybrid {
                 let mut keys = cache_keys.clone();
                 keys.extend_from_slice(&tokens[prompt_len..upto]);
                 self.pager.insert_prefix(&keys, &pages);
@@ -2962,7 +2974,8 @@ impl NativeEngine {
         tokens: &mut Vec<u32>,
         images: &[std::sync::Arc<crate::vision::VisionEmbeds>],
     ) -> Result<Vec<ImageSpan>, EngineError> {
-        if self.cfg.rope_sections.is_none() || self.cfg.is_hybrid {
+        // Hybrid models cannot take images, except Qwen4 (its executors carry multimodal RoPE positions).
+        if self.cfg.rope_sections.is_none() || (self.cfg.is_hybrid && self.cfg.arch != "qwen4exp") {
             return Err(EngineError::Unsupported("this model does not take image input".into()));
         }
         let pad = self

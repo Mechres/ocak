@@ -846,13 +846,15 @@ impl<'a> Recorder<'a> {
     }
 
     /// Qwen4 indexer: pools blocks `b_lo..b_lo + n_blocks` of `kpool` raw indexer keys (mean, RMS norm with `w`,
-    /// rotary on the first `n_rot` dims at the block's first position) into `pooled`.
+    /// rotary on the first `n_rot` dims at the block's first position, taken from `pos3` as a multimodal triple per
+    /// cache position) into `pooled`.
     #[allow(clippy::too_many_arguments)]
     pub fn idx_pool(
         &mut self,
         raw: &Buffer,
         w: &Buffer,
         pooled: &Buffer,
+        pos3: &Buffer,
         b_lo: u32,
         n_blocks: u32,
         kpool: u32,
@@ -860,12 +862,23 @@ impl<'a> Recorder<'a> {
         n_rot: u32,
         base: f32,
         eps: f32,
+        sections: [u32; 3],
     ) {
         assert_eq!(dim, 128, "idx_pool is written for 128-wide indexer keys");
-        let pc = [b_lo, kpool, dim, n_rot, base.to_bits(), eps.to_bits()];
+        let pc = [
+            b_lo,
+            kpool,
+            dim,
+            n_rot,
+            base.to_bits(),
+            eps.to_bits(),
+            sections[0],
+            sections[1],
+            sections[2],
+        ];
         self.dispatch_raw(
             &self.ctx.pipelines.idx_pool,
-            &[raw.buf, w.buf, pooled.buf],
+            &[raw.buf, w.buf, pooled.buf, pos3.buf],
             bytemuck::cast_slice(&pc),
             n_blocks,
             1,

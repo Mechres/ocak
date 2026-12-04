@@ -124,6 +124,8 @@ struct PleHash {
     per_gram: usize,
     conv_kernel: usize,
     eos: u32,
+    /// Token id hashed in place of an image position.
+    image_token: u32,
     multipliers: Vec<u64>,
     offsets: Vec<u64>,
     vocab: Vec<u64>,
@@ -139,6 +141,8 @@ pub(crate) struct State {
     pub(crate) idx_k: Vec<Vec<f32>>,
     pub(crate) idx_p: Vec<Vec<f32>>,
     pub(crate) toks: Vec<u32>,
+    /// Multimodal RoPE position triple (t, h, w) of every cached position.
+    pub(crate) rope_pos: Vec<[i32; 3]>,
     /// Last `(conv_kernel - 1) * ngram` normalized PLE vectors, oldest first.
     pub(crate) ple_hist: std::collections::VecDeque<Vec<f32>>,
 }
@@ -177,6 +181,8 @@ pub struct Qwen4Exec {
     idx_dim: usize,
     idx_top_k: usize,
     kpool: usize,
+    rope_delta: i64,
+    rope_sections: [usize; 4],
 }
 
 impl Qwen4Exec {
@@ -204,6 +210,11 @@ impl Qwen4Exec {
             .ints("qwen4exp.attention.compress_ratios")
             .and_then(|v| v.iter().copied().find(|&r| r > 0))
             .unwrap_or(0) as usize;
+        let rope_sections = g
+            .ints("qwen4exp.rope.dimension_sections")
+            .filter(|v| v.len() == 4)
+            .map(|v| [v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize])
+            .unwrap_or([0, 0, 0, 0]);
         let eps = g.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32;
         let rope_base = g.arch_f64("rope.freq_base").unwrap_or(1e7) as f32;
         let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
@@ -263,6 +274,10 @@ impl Qwen4Exec {
                 per_gram,
                 conv_kernel: req("ple.conv_kernel")? as usize,
                 eos: req("ple.eos_token_id")? as u32,
+                image_token: g
+                    .arch_u64("ple.image_token_id")
+                    .filter(|&v| v != 0)
+                    .unwrap_or(req("ple.eos_token_id")?) as u32,
                 multipliers: ints("ple.layer_multipliers")?,
                 offsets: ints("ple.head_offsets")?,
                 vocab: ints("ple.head_vocab_sizes")?,
@@ -403,6 +418,8 @@ impl Qwen4Exec {
             idx_dim,
             idx_top_k,
             kpool,
+            rope_delta: 0,
+            rope_sections,
         })
     }
 
@@ -646,6 +663,25 @@ impl Qwen4Exec {
         o
     }
 
+    /// Rotary embedding at cache position `pos`: plain split-half rope while the (t, h, w) triple is uniform (all text),
+    /// interleaved multimodal rope for image positions.
+    fn rope_at(&self, v: &mut [f32], n_heads: usize, head_dim: usize, triple: [i32; 3]) {
+        if triple[0] == triple[1] && triple[1] == triple[2] {
+            ops::rope(v, n_heads, head_dim, self.n_rot, triple[0].max(0) as usize, self.rope_base, 1);
+        } else {
+            let sec = self.rope_sections;
+            ops::rope_imrope(
+                v,
+                n_heads,
+                head_dim,
+                self.n_rot,
+                [triple[0], triple[1], triple[2], 0],
+                sec,
+                self.rope_base,
+            );
+        }
+    }
+
     fn full_attn(&mut self, il: usize, x: &[f32], pos: usize) -> Vec<f32> {
         let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
         // Sparse attention: past ~2050 tokens only the blocks the indexer picks (plus the token's own block) are attended.
@@ -676,8 +712,9 @@ impl Qwen4Exec {
         let mut vc = vec![0f32; nkv * hd];
         self.mv(v, x, &mut vc);
         ops::rms_norm_heads(&mut kc, k_norm, nkv, hd, self.eps);
-        ops::rope(&mut qh, nh, hd, self.n_rot, pos, self.rope_base, 1);
-        ops::rope(&mut kc, nkv, hd, self.n_rot, pos, self.rope_base, 1);
+        let triple = self.st.rope_pos[pos];
+        self.rope_at(&mut qh, nh, hd, triple);
+        self.rope_at(&mut kc, nkv, hd, triple);
         self.st.kv_k[il].truncate(pos * nkv * hd);
         self.st.kv_v[il].truncate(pos * nkv * hd);
         self.st.kv_k[il].extend_from_slice(&kc);
@@ -745,13 +782,15 @@ impl Qwen4Exec {
             }
             let mut normed = vec![0f32; idim];
             ops::rms_norm(&pooled, &w.k_norm, &mut normed, self.eps);
-            ops::rope(&mut normed, 1, idim, self.n_rot, b * kpool, self.rope_base, 1);
+            let first = self.st.rope_pos[b * kpool];
+            self.rope_at(&mut normed, 1, idim, first);
             self.st.idx_p[il].extend_from_slice(&normed);
         }
         let mut q = vec![0f32; nih * idim];
         self.mv(&w.q_proj, x, &mut q);
         ops::rms_norm_heads(&mut q, &w.q_norm, nih, idim, self.eps);
-        ops::rope(&mut q, nih, idim, self.n_rot, pos, self.rope_base, 1);
+        let own = self.st.rope_pos[pos];
+        self.rope_at(&mut q, nih, idim, own);
         if nv <= top_pool {
             return None;
         }
@@ -886,27 +925,26 @@ impl Qwen4Exec {
         if token as usize >= self.tok_embd.rows() {
             return Err(EngineError::Context(format!("token id {token} out of range")));
         }
+        let emb = self.embed_row(token);
+        let p = (pos as i64 + self.rope_delta) as i32;
+        self.step_emb(emb, token, pos, [p; 3], want_logits)
+    }
+
+    /// One position from an input embedding. `hist_tok` is the token the PLE n-gram hash sees (the image stand-in token
+    /// for image positions) and `rope` the multimodal RoPE position triple.
+    fn step_emb(&mut self, emb: Vec<f32>, hist_tok: u32, pos: usize, rope: [i32; 3], want_logits: bool) -> Result<(), EngineError> {
         if pos > self.st.toks.len() {
             return Err(EngineError::Context("qwen4exp: position gap".into()));
         }
         // A rewind is only valid for the KV cache (recurrent state cannot rewind): the engine resets first.
         self.st.toks.truncate(pos);
-        self.st.toks.push(token);
+        self.st.toks.push(hist_tok);
+        self.st.rope_pos.truncate(pos);
+        self.st.rope_pos.push(rope);
         if pos >= self.max_ctx {
             return Err(EngineError::Context("qwen4exp: context window exceeded".into()));
         }
         let n = self.n_embd;
-        let mut emb = vec![0f32; n];
-        {
-            let rb = self.tok_embd.info.ty.row_bytes(n).unwrap_or(0);
-            let data = self.data(&self.tok_embd);
-            dequantize_row(
-                self.tok_embd.info.ty,
-                &data[token as usize * rb..(token as usize + 1) * rb],
-                &mut emb,
-                n,
-            );
-        }
         let mut res = Vec::with_capacity(self.hc * n);
         for _ in 0..self.hc {
             res.extend_from_slice(&emb);
@@ -1020,6 +1058,29 @@ impl Qwen4Mem {
         })
     }
 
+    /// VRAM to leave free for the Vulkan vision encoder (about 0.8 GB of weights and activations that load after the
+    /// model) when a projector for this model sits next to it; without room it squeezes into spill memory and produces
+    /// garbage embeddings.
+    pub fn vision_reserve(g: &GgufFile) -> u64 {
+        let Some(dir) = g.path.parent() else { return 0 };
+        let Some(width) = g.arch_u64("embedding_length") else { return 0 };
+        let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+        let found = rd.flatten().any(|e| {
+            let p = e.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.starts_with("mmproj")
+                && name.ends_with(".gguf")
+                && GgufFile::open(&p).ok().is_some_and(|m| {
+                    m.get_str("clip.projector_type") == Some("qwen3vl_merger") && m.get_u64("clip.vision.projection_dim") == Some(width)
+                })
+        });
+        if found {
+            1000 << 20
+        } else {
+            0
+        }
+    }
+
     /// VRAM held regardless of where the routed experts live: dense weights, scratch and one staging layer.
     pub fn min_resident(&self) -> u64 {
         self.dense + self.scratch + self.expert_layer
@@ -1069,7 +1130,10 @@ impl Qwen4Exec {
     }
 
     /// Records `token` at `pos` in the token history; returns the PLE embedding for it, if the model has one.
-    pub(crate) fn begin_token(&mut self, token: u32, pos: usize) -> Result<Option<Vec<f32>>, EngineError> {
+    /// Records an input at `pos` in the token history: `hist_tok` is what the PLE hashes (the image stand-in token for
+    /// image positions) and `rope` is the multimodal position triple; returns the PLE embedding, if the model has one.
+    pub(crate) fn begin_input(&mut self, hist_tok: u32, pos: usize, rope: [i32; 3]) -> Result<Option<Vec<f32>>, EngineError> {
+        let token = hist_tok;
         if token as usize >= self.tok_embd.rows() {
             return Err(EngineError::Context(format!("token id {token} out of range")));
         }
@@ -1081,6 +1145,8 @@ impl Qwen4Exec {
         }
         self.st.toks.truncate(pos);
         self.st.toks.push(token);
+        self.st.rope_pos.truncate(pos);
+        self.st.rope_pos.push(rope);
         Ok(if self.ple_hash.is_some() {
             Some(self.ple_embedding(&self.st.toks))
         } else {
@@ -1103,12 +1169,25 @@ impl Qwen4Exec {
     }
 
     pub(crate) fn cpu_restore(&mut self, toks: Vec<u32>, hist: &[f32]) {
+        self.st.rope_pos = (0..toks.len() as i32).map(|p| [p; 3]).collect();
         self.st.toks = toks;
         self.st.ple_hist.clear();
         let row = self.hc * self.n_embd;
         for c in hist.chunks_exact(row) {
             self.st.ple_hist.push_back(c.to_vec());
         }
+    }
+
+    pub(crate) fn image_token(&self) -> u32 {
+        self.ple_hash.as_ref().map_or(0, |h| h.image_token)
+    }
+
+    pub(crate) fn rope_sections(&self) -> [usize; 4] {
+        self.rope_sections
+    }
+
+    pub(crate) fn set_delta(&mut self, d: i64) {
+        self.rope_delta = d;
     }
 
     pub(crate) fn reset_state(&mut self) {
@@ -1138,12 +1217,34 @@ impl Executor for Qwen4Exec {
             v.clear();
         }
         self.st.toks.clear();
+        self.st.rope_pos.clear();
         self.st.ple_hist.clear();
         Ok(())
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
         self.step(token, pos, out.logits)
+    }
+
+    fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
+        self.rope_delta = delta;
+        Ok(())
+    }
+
+    fn forward_image_embd(
+        &mut self,
+        embd: &[f32],
+        _deepstack: &[&[f32]],
+        pos: usize,
+        rope: [i32; 3],
+        _page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        if embd.len() != self.n_embd {
+            return Err(EngineError::Unsupported("image embedding width does not match the model".into()));
+        }
+        let tok = self.image_token();
+        self.step_emb(embd.to_vec(), tok, pos, rope, out.logits)
     }
 
     fn logits(&self) -> &[f32] {
@@ -1235,6 +1336,31 @@ mod tests {
         delta_net_step(&qkv, &alpha, &beta, &dt, &a, &mut s2, &mut o2, kh, vh, dim, 1e-6);
         assert_eq!(o1, o2);
         assert_eq!(s1, s2);
+    }
+
+    /// Multimodal RoPE with equal (t, h, w) components is plain split-half RoPE, so text positions are unaffected by the
+    /// image-capable path, while a differing triple changes only the pairs that take the h / w component.
+    #[test]
+    fn imrope_with_equal_positions_is_plain_rope() {
+        let (heads, hd, n_rot, base) = (3usize, 32usize, 16usize, 1.0e7f32);
+        let sections = [3usize, 3, 2, 0];
+        let mut seed = 5u64;
+        let v0: Vec<f32> = (0..heads * hd).map(|_| lcg(&mut seed)).collect();
+        for pos in [0i32, 1, 37, 4095] {
+            let (mut a, mut b) = (v0.clone(), v0.clone());
+            ops::rope(&mut a, heads, hd, n_rot, pos as usize, base, 1);
+            ops::rope_imrope(&mut b, heads, hd, n_rot, [pos, pos, pos, 0], sections, base);
+            for (x, y) in a.iter().zip(&b) {
+                assert!((x - y).abs() < 1e-5, "pos {pos}: {x} vs {y}");
+            }
+        }
+        let (mut a, mut b) = (v0.clone(), v0.clone());
+        ops::rope(&mut a, heads, hd, n_rot, 10, base, 1);
+        ops::rope_imrope(&mut b, heads, hd, n_rot, [10, 14, 22, 0], sections, base);
+        assert!(
+            a.iter().zip(&b).any(|(x, y)| (x - y).abs() > 1e-3),
+            "a non-uniform triple must rotate differently"
+        );
     }
 
     #[test]

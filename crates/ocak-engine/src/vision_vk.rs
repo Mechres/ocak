@@ -11,6 +11,9 @@ use std::sync::Arc;
 
 /// Longest patch sequence the GPU encoder accepts (the attention streams keys, so this only bounds memory).
 pub const MAX_PATCHES: usize = 16384;
+/// Patch count up to which the GPU encoder matches the CPU one (verified 2816, wrong from 2880 on: garbage embeddings
+/// and, past ~6000, a lost device). Larger images are encoded on the CPU; cause not yet found.
+pub const VERIFIED_PATCHES: usize = 2816;
 
 fn be(e: impl ToString) -> EngineError {
     EngineError::Backend(e.to_string())
@@ -143,6 +146,13 @@ impl Qwen3VlVkEncoder {
     pub fn encode(&self, chw: &[f32], h: usize, w: usize) -> Result<VisionEmbeds, EngineError> {
         let p = self.cpu.embed_patches(chw, h, w)?;
         let n = p.ph * p.pw;
+        if n > VERIFIED_PATCHES {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!("ocak: image with {n} patches is above the verified GPU encoder size ({VERIFIED_PATCHES}); encoding on the CPU");
+            });
+            return self.cpu.encode(chw, h, w);
+        }
         if n > MAX_PATCHES {
             return Err(EngineError::Unsupported(format!(
                 "{n} patches exceed the GPU encoder limit {MAX_PATCHES}"
