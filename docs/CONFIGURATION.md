@@ -136,6 +136,8 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_HIP_SMALL_BATCH=N` | Prefill chunks of 9..N tokens run their matmuls as groups of 8-row matvecs instead of a 128-token tile (default 31; `0` disables). 11-token prompts prefill 2.2x faster, 15-token ones on a 27B IQ model 3.1x. |
 | `OCAK_EMBD_VRAM=1` | HIP and Vulkan: keep a large untied `token_embd.weight` in VRAM. By default it lives in host-visible memory (it is only gathered, one row per token) and frees 400-550 MiB on 9B-27B Qwen models. |
 | `OCAK_HIP_INK_PB=N` | Inkling on HIP: prefill chunk in tokens (default 512; 256 is the fallback when the scratch does not fit). Each chunk re-stages every host-resident expert layer over PCIe, so 512 prefills about 40% faster than 256 on a 3k-token prompt; 1024 was slower again on a 12 GB card. `OCAK_HIP_INK_ATTN_OLD=1` goes back to the previous attention kernels. |
+| `OCAK_SWA_POOL=0` | Vulkan: turn off the sliding-window KV ring pool for Gemma 3/4 (SWA layers then use the full paged pool). On by default; see `docs/DESIGN-swa-kv-pool.md`. |
+| `OCAK_SWA_LEASES=N` | Number of SWA ring leases, i.e. concurrent sequences plus retained continuations (default 5). Disk KV cache is off for models using the pool. |
 | `OCAK_HIP_TRACE_LAYERS=1` | Debug: no decode graph capture, per-layer hidden-state checksums. |
 
 ### Profiling and debugging
