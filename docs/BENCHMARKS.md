@@ -31,7 +31,10 @@ prefill by up to ~10-15% compared with an idle GPU; treat differences under ~5% 
 | Xing4.0-29B-A4B IQ3_M | `xing4_0` (MoE) | 12.92 GiB | 905 | 36 | |
 | Inkling-2-Mini Q4_K_XL | `inkling2_loop` (MoE) | 16.42 GiB | 594 | 26 | |
 | Qwen3-30B-A3B Q4_K_M | `qwen3moe` (MoE) | 17.28 GiB | 416 | 75 | |
-| Qwen4-35B-A3B Q4_K_M | `qwen4exp` (MoE) | 33.53 GiB | 456 | 64 | 100% |
+| Qwen4-35B-A3B Q4_K_M | `qwen4exp` (MoE) | 33.53 GiB | 548 | 70 | 100% |
+
+The Qwen4 row was re-measured on 2026-12-05 for v0.4.2 (median of three runs). After an 11k-token prompt Qwen4
+decodes at about 58 tok/s.
 
 Qwen3-ASR-1.7B transcribes a short clip in about 1.5 s end to end.
 
