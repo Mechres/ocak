@@ -155,10 +155,11 @@ impl ManagedLlamaBridge {
             if let Ok(Some(st)) = handle.child.try_wait() {
                 return Err(format!("llama-server exited early: {st}"));
             }
-            if let Ok((status, _)) = http_request(&addr, "GET", "/health", "application/json", &[]).await {
-                if status == 200 {
-                    return Ok(handle);
-                }
+            // Each probe is bounded: a server that accepts the connection but stalls `/health` would otherwise hold
+            // one probe for the request idle timeout (300 s), far past the deadline.
+            let probe = http_request(&addr, "GET", "/health", "application/json", &[]);
+            if let Ok(Ok((200, _))) = tokio::time::timeout(Duration::from_secs(2), probe).await {
+                return Ok(handle);
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }

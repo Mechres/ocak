@@ -564,7 +564,7 @@ impl KvFileCache {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_nanos())
         ));
-        {
+        let write = || -> std::io::Result<()> {
             let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
             w.write_all(KV_FILE_MAGIC)?;
             w.write_all(&(self.id.len() as u32).to_le_bytes())?;
@@ -577,9 +577,15 @@ impl KvFileCache {
                 w.write_all(&(e.comp.len() as u32).to_le_bytes())?;
                 w.write_all(&e.comp)?;
             }
-            w.flush()?;
+            // On disk before the rename, so a crash leaves the old file or the complete new one.
+            w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            std::fs::rename(&tmp, &self.path)
+        };
+        if let Err(e) = write() {
+            // A failed write (disk full) must not leave a temp file of up to the cache budget behind.
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(tmp, &self.path)?;
         self.dirty = false;
         Ok(())
     }

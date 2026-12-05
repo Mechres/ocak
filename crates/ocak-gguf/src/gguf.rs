@@ -254,9 +254,15 @@ impl GgufFile {
                 }
             }
             kv_order.push(k.clone());
-            kv.insert(k, v);
+            if kv.insert(k.clone(), v).is_some() {
+                // ggml rejects these too: which value wins would depend on the reader.
+                return Err(GgufError::Bad(format!("duplicate metadata key {k}")));
+            }
         }
-        let alignment = kv.get("general.alignment").and_then(|v| v.as_u64()).unwrap_or(32).max(1);
+        let alignment = kv.get("general.alignment").and_then(|v| v.as_u64()).unwrap_or(32);
+        if !alignment.is_power_of_two() {
+            return Err(GgufError::Bad(format!("general.alignment {alignment} is not a power of two")));
+        }
         let mut tensors = Vec::with_capacity(n_tensors.min(16_384));
         for _ in 0..n_tensors {
             let name = c.string()?;
@@ -321,7 +327,12 @@ impl GgufFile {
                 return Err(GgufError::Bad(format!("tensor {} out of bounds", t.name)));
             }
         }
-        let index = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
+        let mut index = HashMap::with_capacity(tensors.len());
+        for (i, t) in tensors.iter().enumerate() {
+            if index.insert(t.name.clone(), i).is_some() {
+                return Err(GgufError::Bad(format!("duplicate tensor name {}", t.name)));
+            }
+        }
         let mut file = Self {
             path,
             version,

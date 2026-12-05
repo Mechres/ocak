@@ -48,7 +48,9 @@ fn read_hex(p: impl AsRef<Path>) -> Option<u32> {
     read_trim(p).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
 }
 
-/// Finds the first AMD (vendor 0x1002) DRM card. Never hardcodes `card1`.
+/// Finds the AMD (vendor 0x1002) DRM card with the most VRAM. Never hardcodes `card1`. With an AMD integrated GPU next
+/// to a discrete one the integrated card can enumerate first; its small carve-out would then pass for the free VRAM of
+/// the card Vulkan runs on (Vulkan prefers the discrete GPU).
 pub fn discover_amd_gpu() -> Option<GpuDevice> {
     discover_amd_gpu_in(Path::new("/sys/class/drm"))
 }
@@ -60,23 +62,33 @@ pub fn discover_amd_gpu_in(root: &Path) -> Option<GpuDevice> {
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|n| n.starts_with("card") && n.len() > 4 && n[4..].chars().all(|c| c.is_ascii_digit()))
         .collect();
-    cards.sort();
+    // Numeric order (card2 before card10), so ties keep the lowest card.
+    cards.sort_by_key(|n| n[4..].parse::<u64>().unwrap_or(u64::MAX));
+    let mut best: Option<(u64, String)> = None;
     for card in cards {
         let dev = root.join(&card).join("device");
-        if read_hex(dev.join("vendor")) == Some(0x1002) && dev.join("mem_info_vram_total").exists() {
-            let hwmon_path = fs::read_dir(dev.join("hwmon"))
-                .ok()
-                .and_then(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).min());
-            return Some(GpuDevice {
-                device_id: read_hex(dev.join("device")).unwrap_or(0),
-                vendor_id: 0x1002,
-                card,
-                device_path: dev,
-                hwmon_path,
-            });
+        if read_hex(dev.join("vendor")) != Some(0x1002) {
+            continue;
+        }
+        let Some(total) = read_u64(dev.join("mem_info_vram_total")) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(b, _)| total > *b) {
+            best = Some((total, card));
         }
     }
-    None
+    let (_, card) = best?;
+    let dev = root.join(&card).join("device");
+    let hwmon_path = fs::read_dir(dev.join("hwmon"))
+        .ok()
+        .and_then(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).min());
+    Some(GpuDevice {
+        device_id: read_hex(dev.join("device")).unwrap_or(0),
+        vendor_id: 0x1002,
+        card,
+        device_path: dev,
+        hwmon_path,
+    })
 }
 
 impl GpuDevice {
@@ -202,6 +214,20 @@ mod tests {
         assert_eq!(t.vram_total_bytes, 1000);
         assert!((t.power_watts - 29.0).abs() < 1e-9);
         assert!((t.temp_celsius - 45.0).abs() < 1e-9);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// An integrated card that enumerates first (small carve-out) loses to the discrete one.
+    #[test]
+    fn discovery_prefers_the_card_with_most_vram() {
+        let root = std::env::temp_dir().join(format!("ocak-sysfs-test2-{}", std::process::id()));
+        for (card, total) in [("card1", "536870912"), ("card10", "12884901888"), ("card2", "1000")] {
+            let dev = root.join(card).join("device");
+            fs::create_dir_all(&dev).unwrap();
+            fs::write(dev.join("vendor"), "0x1002\n").unwrap();
+            fs::write(dev.join("mem_info_vram_total"), format!("{total}\n")).unwrap();
+        }
+        assert_eq!(discover_amd_gpu_in(&root).unwrap().card, "card10");
         let _ = fs::remove_dir_all(root);
     }
 }

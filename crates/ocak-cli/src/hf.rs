@@ -208,6 +208,7 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
     if !name.to_ascii_lowercase().ends_with(".gguf") {
         bail!("`{name}` is not a .gguf file");
     }
+    check_file_name(&name)?;
     std::fs::create_dir_all(dest_dir).with_context(|| format!("creating {}", dest_dir.display()))?;
     let dest = dest_dir.join(&name);
     if dest.exists() && (size == 0 || dest.metadata()?.len() == size) {
@@ -219,9 +220,17 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
         return Ok(dest);
     }
     let part = dest_dir.join(format!("{name}.part"));
+    // What the partial file is a prefix of: a `.part` left by another URL (or another revision) is not resumed.
+    let src = dest_dir.join(format!("{name}.part.src"));
+    let origin = format!("{url}\n{}\n", sha.as_deref().unwrap_or(""));
     let mut have = part.metadata().map(|m| m.len()).unwrap_or(0);
-    if size > 0 && have > size {
+    if (size > 0 && have > size) || (have > 0 && std::fs::read_to_string(&src).ok().as_deref() != Some(origin.as_str())) {
         have = 0;
+    }
+    // Killed after the last byte but before the check and rename: nothing left to download.
+    if size > 0 && have == size {
+        eprintln!("{} is complete", part.display());
+        return finish(&part, &src, &dest, sha, None);
     }
     eprintln!(
         "Downloading {name}{}",
@@ -241,7 +250,15 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
     let status = resp.status().as_u16();
     match status {
         200 => have = 0, // server ignored the range (or none was sent): start over
-        206 => {}
+        206 => {
+            let range = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).unwrap_or("");
+            if !range.starts_with(&format!("bytes {have}-")) {
+                bail!(
+                    "server resumed at `{range}`, not at byte {have}; delete {} and retry",
+                    part.display()
+                );
+            }
+        }
         401 | 403 => bail!("download refused (HTTP {status}): this model may need HF_TOKEN and accepted licence terms"),
         416 => bail!("partial file {} is stale; delete it and retry", part.display()),
         c => bail!("HTTP {c} downloading {url}"),
@@ -254,6 +271,7 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
     let mut out = if have > 0 {
         std::fs::OpenOptions::new().append(true).open(&part)?
     } else {
+        std::fs::write(&src, &origin)?;
         std::fs::File::create(&part)?
     };
     let mut reader = resp.body_mut().as_reader();
@@ -296,26 +314,59 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
     if total > 0 && done != total {
         bail!("incomplete download ({} of {}); re-run to resume", human(done), human(total));
     }
+    let digest = hasher.map(|h| h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>());
+    finish(&part, &src, &dest, sha, digest)
+}
+
+/// Checks a finished `.part` against the expected sha256 (hashing it unless `digest` came with the download) and moves
+/// it into place.
+fn finish(part: &Path, src: &Path, dest: &Path, sha: Option<String>, digest: Option<String>) -> Result<PathBuf> {
     if let Some(want) = sha {
         eprint!("verifying sha256... ");
-        let got = match hasher {
-            Some(h) => h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            None => sha256_file(&part)?,
+        let got = match digest {
+            Some(d) => d,
+            None => sha256_file(part)?,
         };
         if got != want {
-            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(part);
+            let _ = std::fs::remove_file(src);
             bail!("sha256 mismatch (got {got}, expected {want}); partial file removed");
         }
         eprintln!("ok");
     }
-    std::fs::rename(&part, &dest)?;
+    std::fs::rename(part, dest)?;
+    let _ = std::fs::remove_file(src);
     eprintln!("saved {}", dest.display());
-    Ok(dest)
+    Ok(dest.to_path_buf())
+}
+
+/// A file name from a repository listing or URL must stay a plain name inside the destination directory: no path
+/// separators of any platform, no drive or stream prefix (`C:`, `x:y`), no `..`, no control characters.
+fn check_file_name(name: &str) -> Result<()> {
+    let plain = std::path::Path::new(name).components().count() == 1
+        && matches!(
+            std::path::Path::new(name).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control);
+    if !plain {
+        bail!("refusing to save a download as `{name}`: not a plain file name");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_names_stay_inside_the_directory() {
+        assert!(check_file_name("Qwen3-4B-Q4_K_M.gguf").is_ok());
+        for bad in ["..\\..\\x.gguf", "C:\\Users\\x.gguf", "a/b.gguf", "..", "x:y.gguf", "a\u{1b}b.gguf"] {
+            assert!(check_file_name(bad).is_err(), "{bad:?}");
+        }
+    }
 
     fn f(p: &str) -> RepoFile {
         RepoFile {

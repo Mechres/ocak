@@ -391,6 +391,12 @@ async fn async_main() -> Result<()> {
                     if cos_vk_ref <= min_cos {
                         failures.push(format!("VK vs libllama cosine similarity too low: {cos_vk_ref}"));
                     }
+                    // The CPU executor keeps f32 activations where llama.cpp quantizes them, so it gets twice the slack;
+                    // without this check a CPU regression passed whenever Vulkan matched the reference.
+                    let min_cpu = 1.0 - 2.0 * (1.0 - min_cos);
+                    if cos_cpu_ref <= min_cpu {
+                        failures.push(format!("CPU vs libllama cosine similarity too low: {cos_cpu_ref}"));
+                    }
                 }
                 Err(e) => println!("libllama oracle skipped: {e}"),
             }

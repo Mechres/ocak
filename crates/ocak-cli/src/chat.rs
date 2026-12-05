@@ -54,7 +54,8 @@ fn start_server(opts: &ChatOpts, port: &str) -> Result<Spawned> {
         cmd.arg("--models-dir").arg(d);
     }
     if let Some(k) = &opts.api_key {
-        cmd.arg("--api-key").arg(k);
+        // Through the environment, not argv: other local users can read a process's command line.
+        cmd.env("OCAK_API_KEY", k);
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let child = cmd
@@ -139,7 +140,7 @@ fn stream_reply(agent: &ureq::Agent, base: &str, opts: &ChatOpts, model: &str, m
                 write!(out, "\x1b[2m")?;
                 thinking = true;
             }
-            write!(out, "{r}")?;
+            write!(out, "{}", printable(r))?;
         }
         if let Some(c) = delta["content"].as_str().filter(|c| !c.is_empty()) {
             first.get_or_insert_with(Instant::now);
@@ -147,7 +148,7 @@ fn stream_reply(agent: &ureq::Agent, base: &str, opts: &ChatOpts, model: &str, m
                 writeln!(out, "\x1b[0m")?;
                 thinking = false;
             }
-            write!(out, "{c}")?;
+            write!(out, "{}", printable(c))?;
             text.push_str(c);
         }
         out.flush()?;
@@ -267,4 +268,15 @@ pub fn run(opts: ChatOpts) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Model output without terminal control characters (C0 except newline and tab, DEL, C1): a reply cannot move the
+/// cursor, set the window title or write the clipboard (OSC 52) through escape sequences.
+fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    let bad = |c: char| (c.is_control() && c != '\n' && c != '\t') || ('\u{80}'..='\u{9f}').contains(&c);
+    if s.chars().any(bad) {
+        s.chars().filter(|&c| !bad(c)).collect::<String>().into()
+    } else {
+        s.into()
+    }
 }
