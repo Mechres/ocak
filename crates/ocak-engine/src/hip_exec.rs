@@ -345,6 +345,24 @@ fn embd_in_gtt(g: &GgufFile, cfg: &ModelConfig) -> bool {
         && g.tensor("token_embd.weight").is_some_and(|ti| g.tensor_data(ti).len() >= MIN_BYTES)
 }
 
+/// Gemma 4 layers that read another layer's KV never project K / V (every Gemma 4 step runs the batched layer loop,
+/// which checks `writes_kv`), so those weights are not uploaded.
+fn skips_kv_proj(cfg: &ModelConfig, writes_kv: bool) -> bool {
+    cfg.arch == "gemma4" && !writes_kv
+}
+
+/// Stand-in for a weight that is never read: zero rows, so a stray matvec would be an empty launch.
+fn unused_weight(ctx: &Arc<HipContext>) -> Result<HipWeight, EngineError> {
+    Ok(HipWeight {
+        buf: Arc::new(ctx.alloc_buffer(256).map_err(|e| EngineError::Backend(e.to_string()))?),
+        ty: HipWType::F32,
+        k: 0,
+        m: 0,
+        hadamard: false,
+        gdn_v_perm: false,
+    })
+}
+
 fn req_tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineError> {
     g.tensor(name).ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))
 }
@@ -356,9 +374,16 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
     for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
         let p = |s: &str| format!("blk.{i}.{s}");
         match kind {
-            LayerKind::FullAttn { qk_norm, head_gate, .. } => {
+            LayerKind::FullAttn {
+                qk_norm,
+                head_gate,
+                writes_kv,
+                ..
+            } => {
                 for s in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"] {
-                    total += raw_sz(&p(s));
+                    if !(s != "attn_q.weight" && s != "attn_output.weight" && skips_kv_proj(cfg, writes_kv)) {
+                        total += raw_sz(&p(s));
+                    }
                 }
                 if head_gate {
                     total += raw_sz(&p("attn_gate.weight"));
@@ -518,10 +543,12 @@ impl HipExec {
                         // Layers that read another layer's KV may omit K/V projections; Gemma 4 layers without a V
                         // projection use K as V (the same weights run twice).
                         wk: match g.tensor(&p("attn_k.weight")) {
+                            _ if skips_kv_proj(&cfg, writes_kv) => unused_weight(&ctx)?,
                             Some(ti) => upload_weight(&mut slab, &g, ti, hdmd)?,
                             None => upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
                         },
                         wv: match g.tensor(&p("attn_v.weight")).or_else(|| g.tensor(&p("attn_k.weight"))) {
+                            _ if skips_kv_proj(&cfg, writes_kv) => unused_weight(&ctx)?,
                             Some(ti) => upload_weight(&mut slab, &g, ti, hdmd)?,
                             None => upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
                         },

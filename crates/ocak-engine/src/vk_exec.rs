@@ -357,6 +357,18 @@ fn upload_weight(
     })
 }
 
+/// Stand-in for a weight that is never read: zero rows, so a stray matvec would be an empty dispatch.
+fn unused_weight(ctx: &Arc<VkContext>) -> Result<WeightBuf, EngineError> {
+    Ok(WeightBuf {
+        buf: Arc::new(ctx.create_device_buffer(256).map_err(|e| EngineError::Backend(e.to_string()))?),
+        ty: WType::F32,
+        k: 0,
+        m: 0,
+        hadamard: false,
+        gdn_v_perm: false,
+    })
+}
+
 /// Like `upload_weight`, but into host-visible memory (read by the GPU over PCIe) when `gtt` is set or the device
 /// allocation fails.
 fn upload_weight_p(
@@ -691,11 +703,15 @@ impl VkExec {
                         wq: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
                         // Layers that read another layer's KV may omit K/V projections; Gemma 4 layers without a V
                         // projection use K as V (the same weights run twice).
+                        // Gemma 4 layers that read another layer's KV never project K / V (every Gemma 4 step runs the
+                        // batched layer loop, which checks `writes_kv`): a zero-row stand-in instead of the weights.
                         wk: match g.tensor(&p("attn_k.weight")) {
+                            _ if cfg.arch == "gemma4" && !writes_kv => unused_weight(&ctx)?,
                             Some(ti) => upload_weight_p(&ctx, &g, layer_gtt, ti, hdmd)?,
                             None => upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
                         },
                         wv: match g.tensor(&p("attn_v.weight")).or_else(|| g.tensor(&p("attn_k.weight"))) {
+                            _ if cfg.arch == "gemma4" && !writes_kv => unused_weight(&ctx)?,
                             Some(ti) => upload_weight_p(&ctx, &g, layer_gtt, ti, hdmd)?,
                             None => upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
                         },
