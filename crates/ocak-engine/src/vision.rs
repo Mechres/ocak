@@ -549,6 +549,15 @@ pub fn preprocess(rgb: &[u8], w: usize, h: usize, max_tokens: usize) -> Result<(
         h2 = ceil_f(h as f32 * beta);
         w2 = ceil_f(w as f32 * beta);
     }
+    // The 32-pixel floor on the short side keeps a very thin image's long side out of the budget above (a 1 x 4M
+    // picture would become 32 x 1.4M, ~180k patches): shorten the long side until the token budget holds.
+    while (h2 * w2) as f32 > max_px {
+        if h2 >= w2 {
+            h2 -= ALIGN;
+        } else {
+            w2 -= ALIGN;
+        }
+    }
     let xr = if w2 > 1 { (w - 1) as f32 / (w2 - 1) as f32 } else { 0.0 };
     let yr = if h2 > 1 { (h - 1) as f32 / (h2 - 1) as f32 } else { 0.0 };
     let mut chw = vec![0f32; 3 * h2 * w2];
@@ -575,6 +584,22 @@ pub fn preprocess(rgb: &[u8], w: usize, h: usize, max_tokens: usize) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A very thin image stays within the token budget (the 32-pixel floor on the short side used to let the
+    /// long side grow past it).
+    #[test]
+    fn preprocess_bounds_extreme_aspect_ratios() {
+        for (w, h) in [(1usize, 40_000usize), (40_000, 1), (3, 100_000)] {
+            let rgb = vec![128u8; w * h * 3];
+            let (chw, h2, w2) = preprocess(&rgb, w, h, 512).unwrap();
+            assert!(h2 * w2 <= 512 * 32 * 32, "{w}x{h} -> {w2}x{h2}");
+            assert!(h2 % 32 == 0 && w2 % 32 == 0 && h2 >= 32 && w2 >= 32);
+            assert_eq!(chw.len(), 3 * h2 * w2);
+        }
+        // An ordinary image keeps the size the unclamped rule gives.
+        let (_, h2, w2) = preprocess(&vec![0u8; 1000 * 600 * 3], 1000, 600, 512).unwrap();
+        assert_eq!((w2, h2), (928, 544));
+    }
 
     /// Checksums (sum of the main embeddings and the three DeepStack taps) taken from
     /// `llama-mtmd-debug -p encode` (llama.cpp mtmd, F16 mmproj) on the same synthetic images.

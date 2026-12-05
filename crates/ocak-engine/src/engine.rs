@@ -248,6 +248,8 @@ pub struct NativeEngine {
     /// Inkling: the conv-history state right after the last prompt's prefill (tokens, blob), valid while the
     /// generation after it stayed short enough not to wrap the sliding-window KV ring.
     linear_snap: Option<(Vec<u32>, Vec<u8>)>,
+    /// Rollbacks done by `rollback_verify` (a generation that stopped right after a verify); read by tests.
+    verify_stop_rollbacks: usize,
     prompt_lookup: bool,
     /// Drafted tokens per verify whose state is reserved (speculative decoding limit).
     verify_cap: usize,
@@ -656,6 +658,7 @@ impl NativeEngine {
             swa,
             swa_solo: None,
             linear_snap: None,
+            verify_stop_rollbacks: 0,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
             draft,
@@ -959,7 +962,6 @@ impl NativeEngine {
         self.kv_file = None;
     }
 
-    /// Evaluates `tokens` and returns `(logits, final_hidden)` (used by MTP drafter verification).
     /// Allocates `n` KV pages, releasing the ones already taken if the pool runs out.
     fn alloc_pages(&mut self, n: usize) -> Result<Vec<u32>, EngineError> {
         let mut pages = Vec::with_capacity(n);
@@ -975,7 +977,31 @@ impl NativeEngine {
         Ok(pages)
     }
 
+    /// Runs `f`, a forward pass from position 0 outside any chat sequence (embeddings, parity evaluation), so that it
+    /// cannot corrupt what later requests reuse: it overwrites the recurrent state and, on the linear-KV executors
+    /// (Qwen4, Xing, Inkling), the position-indexed KV, so the in-place and snapshot resume points are dropped; and it
+    /// writes its sliding-window keys into a lease of its own instead of a retained one a continuation would adopt.
+    fn scratch_eval<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, EngineError>) -> Result<T, EngineError> {
+        self.linear_cached.clear();
+        self.linear_snap = None;
+        let lease = match &mut self.swa {
+            Some((_, leases)) => Some(leases.acquire().ok_or(EngineError::SlotsBusy)?),
+            None => None,
+        };
+        if let Some(l) = lease {
+            self.exec.set_swa_lease(l);
+        }
+        let r = f(self);
+        self.swa_end(lease, None);
+        r
+    }
+
+    /// Evaluates `tokens` and returns `(logits, final_hidden)` (used by MTP drafter verification).
     pub fn eval_logits_and_hidden(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
+        self.scratch_eval(|e| e.eval_logits_and_hidden_inner(tokens))
+    }
+
+    fn eval_logits_and_hidden_inner(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
         self.exec.reset_recurrent()?;
         let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
@@ -1006,6 +1032,10 @@ impl NativeEngine {
         if tokens.is_empty() {
             return Err(EngineError::Context("empty token sequence".into()));
         }
+        self.scratch_eval(|e| e.eval_logits_inner(tokens))
+    }
+
+    fn eval_logits_inner(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
         self.exec.reset_recurrent()?;
         let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
@@ -1024,9 +1054,12 @@ impl NativeEngine {
         Ok(logits)
     }
 
-    /// Computes an L2-normalized mean-pooled embedding vector for `text`.
     /// Mean-pooled, L2-normalized hidden state of `text`, plus the number of tokens it ran.
     pub fn embed_text(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
+        self.scratch_eval(|e| e.embed_text_inner(text))
+    }
+
+    fn embed_text_inner(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
         let mut tokens = self.tokenizer.encode(text, true, false);
         if tokens.is_empty() {
             if let Some(b) = self.tokenizer.bos() {
@@ -1325,6 +1358,9 @@ impl NativeEngine {
         let mut full_text = String::new();
         let mut stopf = StopFilter::new(&req.stop);
         let mut finish = FinishReason::Length;
+        // Set when the recurrent state ran past the kept tokens and could not be rolled back (an early exit right
+        // after a verify): the end state then must not be offered for in-place reuse.
+        let mut linear_dirty = false;
         let t_dec = Instant::now();
 
         let mut logits_buf = self.exec.logits().to_vec();
@@ -1518,6 +1554,8 @@ impl NativeEngine {
                                 mtp_accepted += 1;
                                 eval_len = pos + 2 + acc;
                                 if self.tokenizer.is_eog(dt) {
+                                    // The verify ran the EOG (row acc + 1) but it is not kept: back to row acc.
+                                    linear_dirty |= !self.rollback_verify(acc);
                                     finish = FinishReason::Stop;
                                     break 'gen;
                                 }
@@ -1528,13 +1566,20 @@ impl NativeEngine {
                                 tokens.push(dt);
                                 let (emit, stopped) = stopf.push(&p2);
                                 full_text.push_str(&emit);
-                                if stopped {
+                                let early = if stopped {
                                     let _ = on_chunk(dt, &emit);
-                                    finish = FinishReason::Stop;
-                                    break 'gen;
-                                }
-                                if !on_chunk(dt, &emit) {
-                                    finish = FinishReason::Cancelled;
+                                    Some(FinishReason::Stop)
+                                } else if !on_chunk(dt, &emit) {
+                                    Some(FinishReason::Cancelled)
+                                } else {
+                                    None
+                                };
+                                if let Some(f) = early {
+                                    // Rows after this draft (acc + 1) were verified but are not kept.
+                                    if acc + 1 < nd {
+                                        linear_dirty |= !self.rollback_verify(acc + 1);
+                                    }
+                                    finish = f;
                                     break 'gen;
                                 }
                                 if mtp_fill_gaps && self.dr_warm(&hs[acc], dt, mtp_pos) {
@@ -1620,6 +1665,8 @@ impl NativeEngine {
                                     mtp_accepted += 1;
                                     eval_len = pos + 2;
                                     if self.tokenizer.is_eog(dt) {
+                                        // The verify ran the EOG but it is not kept: back to the state after next_tok.
+                                        linear_dirty |= !self.rollback_verify(0);
                                         finish = FinishReason::Stop;
                                         break;
                                     }
@@ -1675,6 +1722,7 @@ impl NativeEngine {
                                 mtp_accepted += 1;
                                 eval_len = pos + 2;
                                 if self.tokenizer.is_eog(dt) {
+                                    linear_dirty |= !self.rollback_verify(0);
                                     finish = FinishReason::Stop;
                                     break;
                                 }
@@ -1778,7 +1826,10 @@ impl NativeEngine {
         } else if !self.cfg.is_hybrid {
             self.pager.insert_prefix(&tokens[..eval_len.min(tokens.len())], &pages);
         } else if !self.rec_ok && matches!(self.cfg.arch.as_str(), "xing4_0" | "inkling2_loop" | "qwen4exp") {
-            self.linear_cached = tokens[..eval_len.min(tokens.len())].to_vec();
+            // A failed rollback leaves the live state past the kept tokens: offer only the prompt snapshot.
+            if !linear_dirty {
+                self.linear_cached = tokens[..eval_len.min(tokens.len())].to_vec();
+            }
             // The sliding-window ring is only intact for the snapshot position while the generation
             // stayed within its slack (n_swa + 16 + chunk; 256 is below every executor's).
             if eval_len.saturating_sub(prompt_len) <= 256 || self.cfg.arch == "qwen4exp" {
@@ -2016,7 +2067,10 @@ impl NativeEngine {
                 tokens.push(0);
             }
         }
-        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx), self.max_ctx);
+        // As in `generate_impl_inner`: image markers expand to their patch tokens, so trim against what is left after them.
+        let image_extra: usize = req.images.iter().map(|i| i.main.len().saturating_sub(1)).sum();
+        let trim_ctx = self.max_ctx.saturating_sub(image_extra).max(1);
+        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx), trim_ctx);
         let spans = if req.images.is_empty() {
             Vec::new()
         } else {
@@ -3191,6 +3245,22 @@ impl NativeEngine {
         }
     }
 
+    /// After a generation stops right after a verify, rolls the recurrent state back to the last kept row `k` (the
+    /// tokens after it were verified but are not part of the sequence). Returns false when the rollback failed; the
+    /// reply is already out, so the caller only stops offering the end state for reuse.
+    fn rollback_verify(&mut self, k: usize) -> bool {
+        match self.exec.restore_recurrent_to(k) {
+            Ok(()) => {
+                self.verify_stop_rollbacks += 1;
+                true
+            }
+            Err(e) => {
+                eprintln!("ocak: rollback after a verified stop failed: {e}");
+                false
+            }
+        }
+    }
+
     /// Ends a sequence's SWA lease: kept for adoption when `retain` holds the tokens its ring covers, else freed.
     fn swa_end(&mut self, lease: Option<usize>, retain: Option<Vec<u32>>) {
         if let (Some(l), Some((_, leases))) = (lease, &mut self.swa) {
@@ -3824,6 +3894,122 @@ mod tests {
         let full = b.generate(&second, |_, _| true).unwrap();
         assert_eq!(full.timings.cache_n, 0);
         assert_eq!(reused.text, full.text, "resumed generation differs from full prefill");
+    }
+
+    /// Qwen4: a follow-up turn that extends the whole previous sequence resumes the live linear state in place. Its
+    /// first-token log-probs must match the run without MTP and prompt lookup, also when turn 1 ended on an accepted MTP
+    /// draft of the end-of-turn token (the verify ran it, so the state has to be rolled back; without the rollback the
+    /// token is fed twice). Text equality is no oracle here: Qwen4's verify matches decoding only to ~1e-3, so greedy
+    /// text can flip at near-ties. An embeddings call between the turns overwrites the state and the position-indexed
+    /// KV, so the follow-up must not resume. Needs OCAK_QWEN4_TEST_MODEL (with its mtp-*.gguf sibling) and a GPU.
+    #[test]
+    #[ignore = "needs OCAK_QWEN4_TEST_MODEL and a GPU"]
+    fn qwen4_follow_up_turn_resumes_like_plain_decoding() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let Ok(model) = std::env::var("OCAK_QWEN4_TEST_MODEL") else {
+            eprintln!("skipping: OCAK_QWEN4_TEST_MODEL not set");
+            return;
+        };
+        let opts = EngineOptions {
+            backend: BackendKind::Vulkan,
+            max_ctx: 2048,
+            kv_pages: 160,
+        };
+        let mk = |prompt: String, max_tokens: usize| GenRequest {
+            prompt: prompt.into(),
+            parse_special: true,
+            max_tokens,
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let turn = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let follow = |p1: &str, r1: &str| format!("{p1}{r1}<|im_end|>\n{}", turn("Now say that in French."));
+        let questions = [
+            "Reply with one word: what colour is the sky on a clear day?",
+            "What is 2 + 2? Answer with the number only.",
+            "Name the capital of France in one word.",
+            "Say hello.",
+            "What is the opposite of cold? One word.",
+        ];
+        // Per question: (turn 1, turn 2's cache hit, turn 2's first-token top log-probs). Turn 2 asks for log-probs,
+        // which turns speculation off for it, so only turn 1's handling of the state differs between the runs.
+        let run = |e: &mut NativeEngine| -> Vec<(String, usize, Vec<(u32, f32)>)> {
+            let mut out = Vec::new();
+            for q in &questions {
+                e.clear_kv();
+                let p1 = turn(q);
+                let r1 = e.generate(&mk(p1.clone(), 48), |_, _| true).unwrap();
+                assert_eq!(
+                    r1.finish_reason,
+                    super::FinishReason::Stop,
+                    "turn 1 should end on its own: {:?}",
+                    r1.text
+                );
+                let mut req = mk(follow(&p1, &r1.text), 1);
+                req.logprobs = Some(8);
+                let r2 = e.generate(&req, |_, _| true).unwrap();
+                let top = r2.logprobs[0].top.iter().map(|(t, _, l)| (*t, *l)).collect();
+                out.push((r1.text, r2.timings.cache_n, top));
+            }
+            out
+        };
+        // int8 decode activations make one-token decoding and the batched verify / prefill paths round differently,
+        // and Qwen4's routing amplifies that (~0.6 nat on these prompts); with f32 activations all paths agree to
+        // ~0.06 nat, so a token fed twice stands out. The switch is read once per process (ocak-vk select.rs).
+        std::env::set_var("OCAK_QMV_INT8", "0");
+        let mut e = NativeEngine::load(&model, opts).unwrap();
+        assert!(e.native_mtp, "the test needs the MTP head next to the model");
+        let with_mtp = run(&mut e);
+        let rollbacks = e.verify_stop_rollbacks;
+
+        // An embeddings call between the turns: the follow-up starts over instead of resuming on its state.
+        e.clear_kv();
+        let p1 = turn(questions[0]);
+        let r1 = e.generate(&mk(p1.clone(), 48), |_, _| true).unwrap();
+        e.embed_text("Completely unrelated text about mountains, rivers and the weather in spring.")
+            .unwrap();
+        let r2 = e.generate(&mk(follow(&p1, &r1.text), 4), |_, _| true).unwrap();
+        assert_eq!(r2.timings.cache_n, 0, "resumed on the state an embeddings call overwrote");
+
+        e.native_mtp = false;
+        e.prompt_lookup = false;
+        let plain = run(&mut e);
+        eprintln!("rollbacks after a verified stop: {rollbacks}");
+        let mut worst = 0f32;
+        for ((m1, mc, mt), (p1, pc, pt)) in with_mtp.iter().zip(&plain) {
+            assert_eq!(m1, p1, "turn 1 differs with MTP on");
+            assert!(*mc > 0 && mc == pc, "follow-up should resume in place in both runs ({mc} vs {pc})");
+            // Largest log-prob gap over the plain run's two most likely tokens (a token missing from the MTP run's
+            // list counts with that list's smallest log-prob). The tail of the list is noisier than the head.
+            let floor = mt.last().map_or(f32::NEG_INFINITY, |x| x.1);
+            let d = pt
+                .iter()
+                .take(2)
+                .map(|(t, l)| (mt.iter().find(|x| x.0 == *t).map_or(floor, |x| x.1) - l).abs())
+                .fold(0f32, f32::max);
+            eprintln!(
+                "{m1:?} (cache_n {mc}): max |d logprob| {d:.4}; top {:?} vs {:?}",
+                &mt[..2],
+                &pt[..2]
+            );
+            worst = worst.max(d);
+        }
+        eprintln!("largest first-token log-prob gap: {worst:.4}");
+        assert!(worst < 0.3, "a resumed follow-up after an MTP turn is off by {worst:.3} nat");
+        assert!(
+            rollbacks > 0,
+            "no reply ended on an accepted MTP draft: the rollback path was not exercised"
+        );
     }
 
     #[test]
