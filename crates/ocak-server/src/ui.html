@@ -96,6 +96,15 @@
   #composer .box:focus-within { border-color:var(--acc); }
   #input { border:0; background:transparent; resize:none; max-height:220px; font-size:15px; line-height:1.5; padding:6px 8px; }
   #composer .hint { max-width:820px; margin:6px auto 0; font-size:11px; color:var(--mut); display:flex; justify-content:space-between; gap:8px; }
+  #composer .icon { font-size:17px; padding:4px 6px; line-height:1; flex:none; }
+  #micBtn.rec { color:var(--err); font-size:13px; font-family:var(--mono); }
+  #attachRow { max-width:820px; margin:0 auto 6px; display:flex; flex-wrap:wrap; gap:6px; }
+  #attachRow:empty { display:none; }
+  .chip { display:inline-flex; align-items:center; gap:4px; padding:2px 4px 2px 10px; border:1px solid var(--border); border-radius:99px; font-size:12px; background:var(--card); color:var(--fg); }
+  .chip .ghost { padding:1px 5px; }
+  .clip { display:flex; flex-direction:column; align-items:flex-end; gap:2px; max-width:85%; }
+  .clip audio { height:34px; max-width:100%; }
+  .clip span { font-size:11px; color:var(--mut); font-family:var(--mono); }
 
   /* ---- dashboard ---- */
   #dashView { overflow-y:auto; padding:18px; display:none; flex-direction:column; }
@@ -162,11 +171,15 @@
     <div id="chatMain">
       <div id="messages"><div class="thread" id="thread"></div></div>
       <div id="composer">
+        <div id="attachRow"></div>
         <div class="box">
+          <button id="attachBtn" class="ghost icon" title="Attach audio (WAV, MP3, FLAC, OGG, or anything the browser can play)">📎</button>
+          <button id="micBtn" class="ghost icon" title="Record from the microphone (click again to stop)">🎤</button>
+          <input id="fileInput" type="file" accept="audio/*" multiple hidden/>
           <textarea id="input" rows="1" placeholder="Message Ocak…"></textarea>
           <button id="sendBtn" class="primary">Send</button>
         </div>
-        <div class="hint"><span>Enter to send · Shift+Enter for a new line</span><span id="status"></span></div>
+        <div class="hint"><span>Enter to send · Shift+Enter for a new line · 📎 / 🎤 audio (Gemma 4 E2B / E4B / 12B)</span><span id="status"></span></div>
       </div>
     </div>
   </section>
@@ -306,7 +319,12 @@ function fillModelSelect() {
 // ---------------- conversations ----------------
 let chats = store.get('ocak_chats', []);
 let currentId = store.get('ocak_current_chat', null);
-function saveChats() { store.set('ocak_chats', chats.slice(0, 200)); store.set('ocak_current_chat', currentId); }
+// Audio clips stay in memory only (localStorage is a few MB): the saved copy keeps their names and lengths.
+function saveChats() {
+  const strip = m => m.audio ? { ...m, audio: m.audio.map(a => ({ name: a.name, seconds: a.seconds })) } : m;
+  store.set('ocak_chats', chats.slice(0, 200).map(c => ({ ...c, messages: c.messages.map(strip) })));
+  store.set('ocak_current_chat', currentId);
+}
 function current() { return chats.find(c => c.id === currentId) || null; }
 function newChat() {
   const c = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), title: 'New chat', messages: [], updated: Date.now() };
@@ -442,7 +460,8 @@ function statsText(m) {
 function messageView(m, idx, isLast) {
   const wrap = el('div', 'msg ' + (m.error ? 'assistant error' : m.role));
   if (m.role === 'user') {
-    wrap.append(el('div', 'bubble', m.content));
+    for (const a of m.audio || []) wrap.append(clipView(a));
+    if (m.content || !(m.audio || []).length) wrap.append(el('div', 'bubble', m.content));
     return wrap;
   }
   if (m.reasoning && m.reasoning.trim()) {
@@ -485,6 +504,113 @@ function renderThread() {
 function nearBottom() { const s = $('messages'); return s.scrollHeight - s.scrollTop - s.clientHeight < 120; }
 function scrollBottom() { const s = $('messages'); s.scrollTop = s.scrollHeight; }
 
+// ---------------- audio attachments ----------------
+// Every clip is decoded by the browser (any format it can play, recordings included), mixed to mono at 16 kHz and
+// sent as 16-bit WAV: the rate the Gemma 4 audio encoder works at, and 32 KB per second on the wire.
+const RATE = 16000, MAX_CLIP_S = 300;
+let pending = [];   // { name, seconds, b64 }
+let rec = null;     // live microphone recording
+function wavB64(pcm) {
+  const n = pcm.length, buf = new ArrayBuffer(44 + 2 * n), v = new DataView(buf);
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + 2 * n, true); str(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, RATE, true); v.setUint32(28, 2 * RATE, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, 2 * n, true);
+  for (let i = 0; i < n; i++) { const x = Math.max(-1, Math.min(1, pcm[i])); v.setInt16(44 + 2 * i, x < 0 ? x * 0x8000 : x * 0x7fff, true); }
+  const bytes = new Uint8Array(buf); let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+// Mono mix of a decoded buffer that is already at 16 kHz.
+function mono(b) {
+  const out = new Float32Array(b.length);
+  for (let c = 0; c < b.numberOfChannels; c++) { const d = b.getChannelData(c); for (let i = 0; i < out.length; i++) out[i] += d[i] / b.numberOfChannels; }
+  return out;
+}
+function addClip(name, pcm) {
+  const seconds = pcm.length / RATE;
+  if (seconds > MAX_CLIP_S) { $('status').textContent = name + ': longer than ' + MAX_CLIP_S + ' s'; return; }
+  if (pcm.length < RATE / 10) { $('status').textContent = name + ': too short'; return; }
+  pending.push({ name, seconds, b64: wavB64(pcm) });
+  renderAttach();
+}
+async function addFiles(files) {
+  for (const f of files) {
+    try {
+      // decodeAudioData resamples to the context's rate.
+      const b = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await f.arrayBuffer());
+      addClip(f.name, mono(b));
+    } catch (e) { $('status').textContent = f.name + ': not playable audio'; }
+  }
+}
+function fmtTime(s) { return Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
+function renderAttach() {
+  $('attachRow').replaceChildren(...pending.map((a, i) => {
+    const chip = el('span', 'chip', '🎵 ' + a.name + ' · ' + a.seconds.toFixed(1) + ' s');
+    const x = el('button', 'ghost', '✕'); x.title = 'Remove';
+    x.onclick = () => { pending.splice(i, 1); renderAttach(); };
+    chip.append(x);
+    return chip;
+  }));
+}
+// A sent clip: a player while its data is in memory (the element is reused across re-renders so playback survives
+// streaming updates), its name after a reload.
+function clipView(a) {
+  if (!a.b64) return el('div', 'chip', '🎵 ' + a.name + ' · ' + (a.seconds || 0).toFixed(1) + ' s (not kept after reload)');
+  if (!a._el) {
+    const box = el('div', 'clip');
+    const au = el('audio'); au.controls = true; au.preload = 'metadata'; au.src = 'data:audio/wav;base64,' + a.b64;
+    box.append(au, el('span', null, a.name + ' · ' + a.seconds.toFixed(1) + ' s'));
+    Object.defineProperty(a, '_el', { value: box, enumerable: false });
+  }
+  return a._el;
+}
+async function startRec() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { $('status').textContent = 'Microphone needs https or localhost'; return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
+  catch (e) { $('status').textContent = 'Microphone unavailable: ' + (e.message || e.name); return; }
+  const ctx = new AudioContext();
+  const src = ctx.createMediaStreamSource(stream);
+  // ScriptProcessor: no module to load, and its output stays silent (nothing is written to it).
+  const proc = ctx.createScriptProcessor(4096, 1, 1);
+  const r = { ctx, stream, proc, chunks: [], n: 0, t0: performance.now() };
+  proc.onaudioprocess = e => {
+    r.chunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); r.n += e.inputBuffer.length;
+    if (r.n / ctx.sampleRate >= MAX_CLIP_S && rec === r) stopRec();
+  };
+  src.connect(proc); proc.connect(ctx.destination);
+  rec = r;
+  const tick = () => { if (rec === r) { $('micBtn').textContent = '■ ' + fmtTime((performance.now() - r.t0) / 1000); r.timer = setTimeout(tick, 250); } };
+  $('micBtn').classList.add('rec'); $('micBtn').title = 'Stop recording'; tick();
+}
+async function stopRec() {
+  const r = rec; if (!r) return;
+  rec = null; clearTimeout(r.timer);
+  $('micBtn').classList.remove('rec'); $('micBtn').textContent = '🎤'; $('micBtn').title = 'Record from the microphone (click again to stop)';
+  r.proc.disconnect(); r.stream.getTracks().forEach(t => t.stop());
+  const rate = r.ctx.sampleRate; await r.ctx.close();
+  if (!r.n) return;
+  const all = new Float32Array(r.n); let o = 0;
+  for (const ch of r.chunks) { all.set(ch, o); o += ch.length; }
+  // Resample to 16 kHz with the browser's resampler.
+  const off = new OfflineAudioContext(1, Math.max(1, Math.round(r.n * RATE / rate)), RATE);
+  const b = off.createBuffer(1, r.n, rate); b.copyToChannel(all, 0);
+  const s = off.createBufferSource(); s.buffer = b; s.connect(off.destination); s.start();
+  const out = await off.startRendering();
+  addClip('Recording ' + new Date().toLocaleTimeString(), out.getChannelData(0).slice());
+}
+$('attachBtn').onclick = () => $('fileInput').click();
+$('fileInput').onchange = () => { addFiles([...$('fileInput').files]); $('fileInput').value = ''; };
+$('micBtn').onclick = () => (rec ? stopRec() : startRec());
+// Audio files dropped on the composer are attached too.
+$('composer').addEventListener('dragover', e => { if ([...e.dataTransfer.items].some(i => i.kind === 'file')) e.preventDefault(); });
+$('composer').addEventListener('drop', e => {
+  const files = [...e.dataTransfer.files].filter(f => f.type.startsWith('audio/') || /\.(wav|mp3|flac|ogg|oga|opus|m4a|aac|webm)$/i.test(f.name));
+  if (files.length) { e.preventDefault(); addFiles(files); }
+});
+
 // ---------------- sending ----------------
 let busy = false, abortCtl = null, renderQueued = false;
 function setBusy(b) {
@@ -498,14 +624,24 @@ function queueRender(stick) {
   renderQueued = true;
   requestAnimationFrame(() => { renderQueued = false; renderThread(); if (stick) scrollBottom(); });
 }
-async function send(text) {
+async function send(text, clips) {
   let c = current() || newChat();
   if (!settings.model) { $('status').textContent = 'No model selected'; return; }
   if (text != null) {
-    c.messages.push({ role: 'user', content: text });
-    if (c.title === 'New chat') c.title = text.replace(/\s+/g, ' ').slice(0, 60);
+    const m = { role: 'user', content: text };
+    if (clips && clips.length) m.audio = clips;
+    c.messages.push(m);
+    if (c.title === 'New chat') c.title = (text || (clips && clips[0] ? '🎵 ' + clips[0].name : '')).replace(/\s+/g, ' ').slice(0, 60) || 'New chat';
   }
-  const history = c.messages.filter(m => !m.error).map(m => ({ role: m.role, content: m.content || '' }));
+  // A message with audio becomes OpenAI content parts: the clips (in memory since this page load) then the text.
+  const toApi = m => {
+    const clipsIn = (m.audio || []).filter(a => a.b64);
+    if (!clipsIn.length) return { role: m.role, content: m.content || '' };
+    const parts = clipsIn.map(a => ({ type: 'input_audio', input_audio: { data: a.b64, format: 'wav' } }));
+    if (m.content) parts.push({ type: 'text', text: m.content });
+    return { role: m.role, content: parts };
+  };
+  const history = c.messages.filter(m => !m.error).map(toApi);
   if (settings.system.trim()) history.unshift({ role: 'system', content: settings.system.trim() });
   const reply = { role: 'assistant', content: '', reasoning: '', streaming: true, thinkingOpen: true, model: settings.model };
   c.messages.push(reply);
@@ -581,10 +717,12 @@ function regenerate() {
 }
 function submit() {
   if (busy) { if (abortCtl) abortCtl.abort(); return; }
+  if (rec) { $('status').textContent = 'Stop the recording first'; return; }
   const text = $('input').value.trim();
-  if (!text) return;
+  if (!text && !pending.length) return;
+  const clips = pending; pending = []; renderAttach();
   $('input').value = ''; autosize();
-  send(text);
+  send(text, clips);
 }
 function autosize() { const t = $('input'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 220) + 'px'; }
 $('input').addEventListener('input', autosize);
