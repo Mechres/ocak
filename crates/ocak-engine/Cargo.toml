@@ -18,6 +18,7 @@ ocak-vk = { path = "../ocak-vk", optional = true }
 ocak-hip = { path = "../ocak-hip", optional = true }
 half.workspace = true
 rayon.workspace = true
+libc.workspace = true
 thiserror.workspace = true
 bytemuck.workspace = true
 serde_json.workspace = true

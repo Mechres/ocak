@@ -366,6 +366,18 @@ impl Qwen4Exec {
         } else {
             None
         };
+        // The n-gram table (14 GB) is read one 88-byte row at a time at random. With the default read-ahead every such
+        // fault pulls in a large window of neighbours that is never used; random access mode reads just the page.
+        #[cfg(unix)]
+        if let Some(t) = &ple_table {
+            if std::env::var_os("OCAK_PLE_READAHEAD").is_none() {
+                let d = g.tensor_data(&t.info);
+                let start = d.as_ptr() as usize & !4095;
+                let len = d.as_ptr() as usize + d.len() - start;
+                // SAFETY: the range is inside the model's read-only file mapping; MADV_RANDOM only changes read-ahead.
+                unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_RANDOM) };
+            }
+        }
         let head = load_hc("output_hc", false)?;
         let tok_embd = mat("token_embd.weight")?;
         let output = mat("output.weight")?;
