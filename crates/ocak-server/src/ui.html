@@ -61,6 +61,31 @@
   .gpu-pill .dot { width:7px; height:7px; border-radius:50%; background:var(--ok); box-shadow:0 0 0 3px rgba(74,222,128,.15); }
   .gpu-pill .mini { width:42px; height:5px; border-radius:3px; background:var(--border); overflow:hidden; }
   .gpu-pill .mini i { display:block; height:100%; background:var(--grad); }
+  .model-wrap { position:relative; }
+  .model-btn { display:flex; align-items:center; gap:7px; max-width:300px; padding:6px 10px 6px 12px; border-radius:10px; background:transparent; border-color:transparent; font-weight:600; font-size:13.5px; }
+  .model-btn:hover:not(:disabled), .model-btn[aria-expanded=true] { background:var(--hover); border-color:var(--border); }
+  .model-btn .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:var(--mono); font-size:12.5px; }
+  .model-btn .dot, .mi .dot { width:7px; height:7px; border-radius:50%; background:var(--faint); flex:none; }
+  .dot.active_gpu { background:var(--ok); box-shadow:0 0 0 3px rgba(74,222,128,.15); }
+  .dot.warm_sleep { background:var(--warn); }
+  .menu { position:absolute; top:calc(100% + 6px); left:0; z-index:20; width:360px; max-height:min(70vh,520px); overflow-y:auto; background:var(--elev); border:1px solid var(--border2); border-radius:14px; box-shadow:var(--shadow); padding:6px; animation:pop .14s ease-out; }
+  .menu[hidden] { display:none; }
+  @keyframes pop { from { opacity:0; transform:translateY(-4px) scale(.98); } to { opacity:1; transform:none; } }
+  .menu .mh { font-size:11px; font-weight:600; color:var(--faint); text-transform:uppercase; letter-spacing:.07em; padding:8px 10px 6px; }
+  .mi { display:grid; grid-template-columns:12px 1fr auto; column-gap:10px; row-gap:5px; align-items:center; width:100%; text-align:left; padding:9px 10px; border:0; border-radius:10px; background:transparent; }
+  .mi:hover:not(:disabled), .mi:focus-visible { background:var(--hover); outline:none; }
+  .mi.on { background:var(--acc-soft); }
+  .mi .nm { font-family:var(--mono); font-size:12.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--fg); }
+  .mi .sz { font-size:11.5px; color:var(--faint); font-family:var(--mono); display:flex; align-items:center; gap:6px; }
+  .mi .sz svg { color:var(--acc); }
+  .mi .caps { grid-column:2 / span 2; display:flex; flex-wrap:wrap; gap:5px; align-items:center; }
+  .cap { font-size:10.5px; font-weight:600; padding:2px 7px; border-radius:99px; background:var(--card); border:1px solid var(--border); color:var(--mut); }
+  .cap.image { color:#60a5fa; border-color:rgba(96,165,250,.35); }
+  .cap.audio { color:var(--acc); border-color:rgba(255,138,61,.35); }
+  .mi .st { font-size:11px; color:var(--faint); margin-left:2px; }
+  .menu .mf { border-top:1px solid var(--border); margin-top:6px; padding:6px 4px 2px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11.5px; color:var(--faint); }
+  .menu .mf button { padding:4px 9px; font-size:12px; white-space:nowrap; flex:none; }
+  .menu .none { padding:14px 10px; color:var(--faint); font-size:13px; }
   .keybox { display:flex; gap:6px; }
   .keybox input { width:160px; padding:6px 9px; font-size:12px; }
   .keybox button { padding:6px 11px; font-size:12px; }
@@ -178,9 +203,6 @@
   #input { border:0; background:transparent; resize:none; max-height:220px; font-size:15px; line-height:1.55; padding:6px 6px 4px; }
   #input:focus { outline:none; }
   .composer-bar { display:flex; align-items:center; gap:2px; }
-  .model-chip { margin-left:auto; margin-right:6px; max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; color:var(--mut); font-family:var(--mono); padding:4px 9px; border-radius:99px; border:1px solid var(--border); background:var(--card); cursor:pointer; }
-  .model-chip:hover { color:var(--fg); border-color:var(--border2); }
-  .model-chip:empty { display:none; }
   .send-btn { width:36px; height:36px; padding:0; border-radius:50%; border:0; display:inline-flex; align-items:center; justify-content:center; background:var(--grad); color:#1c0f04; box-shadow:0 3px 10px rgba(255,110,50,.3); }
   .send-btn:hover:not(:disabled) { background:var(--grad); filter:brightness(1.07); }
   .send-btn.stop { background:var(--fg); color:var(--bg); box-shadow:none; }
@@ -243,7 +265,9 @@
     #sidebar.open { transform:none; }
     #sidebar.open ~ #scrim { display:block; position:fixed; inset:56px 0 0 0; background:rgba(0,0,0,.45); z-index:5; }
     .suggest { grid-template-columns:1fr; }
-    .model-chip { max-width:130px; }
+    .brand > span:last-child { display:none; }
+    .model-btn { max-width:150px; padding:6px 8px; }
+    .menu { position:fixed; top:62px; left:10px; right:10px; width:auto; }
     .meta .stat.model { display:none; }
     .hint span:first-child { display:none; }
     #messages { padding:20px 12px 10px; }
@@ -258,6 +282,10 @@
 <header>
   <button id="menuBtn" class="icon-btn" title="Chats and settings" data-icon="menu"></button>
   <div class="brand"><span data-icon="flame24"></span><span>Ocak</span></div>
+  <div class="model-wrap" id="modelWrap">
+    <button id="modelBtn" class="model-btn" aria-haspopup="listbox" aria-expanded="false" title="Choose the model"><span class="dot" id="modelDot"></span><span class="nm" id="modelName">Choose a model</span><span data-icon="chev"></span></button>
+    <div id="modelMenu" class="menu" role="listbox" hidden></div>
+  </div>
   <nav class="tabs">
     <button id="tabChat" class="on">Chat</button>
     <button id="tabDash">Dashboard</button>
@@ -276,8 +304,6 @@
       <div class="side-top"><button id="newChatBtn" class="btn-new"><span data-icon="plus"></span>New chat</button></div>
       <div id="chatList"></div>
       <div class="side-bottom">
-        <label class="field-label" for="selModel">Model</label>
-        <select id="selModel"></select>
         <details class="settings" id="settingsBox">
           <summary><span data-icon="sliders"></span>Settings<span class="chev" data-icon="chev"></span></summary>
           <div class="inner">
@@ -307,7 +333,7 @@
             <button id="attachBtn" class="icon-btn" title="Attach audio (WAV, MP3, FLAC, OGG, or anything the browser can play)" data-icon="clip"></button>
             <button id="micBtn" class="icon-btn" title="Record from the microphone (click again to stop)" data-icon="mic"></button>
             <input id="fileInput" type="file" accept="audio/*" multiple hidden/>
-            <span id="modelChip" class="model-chip" title="Change the model in the sidebar"></span>
+            <span style="margin-left:auto"></span>
             <button id="sendBtn" class="send-btn" title="Send" data-icon="send"></button>
           </div>
         </div>
@@ -394,6 +420,8 @@ function showTab(chat) {
   $('tabChat').classList.toggle('on', chat); $('tabDash').classList.toggle('on', !chat);
   $('chatView').classList.toggle('on', chat); $('dashView').classList.toggle('on', !chat);
   $('menuBtn').style.visibility = chat ? '' : 'hidden';
+  $('modelWrap').style.visibility = chat ? '' : 'hidden';
+  closeModelMenu();
 }
 $('tabChat').onclick = () => showTab(true);
 $('tabDash').onclick = () => showTab(false);
@@ -436,7 +464,7 @@ function renderStatus(s) {
   }));
   const seen = new Set();
   const chatModels = list.filter(m => !m.is_mmproj && !/asr/i.test(m.id) && !seen.has(m.id) && seen.add(m.id));
-  const sig = chatModels.map(m => m.id + ':' + m.residency).join('|');
+  const sig = chatModels.map(m => m.id + ':' + m.residency + ':' + (m.modalities || []).join(',')).join('|');
   if (sig !== models.sig) { models = chatModels; models.sig = sig; fillModelSelect(); }
 }
 async function modelAction(id, op) {
@@ -481,23 +509,74 @@ $('sysPrompt').oninput = () => { settings.system = $('sysPrompt').value; saveSet
 $('temp').oninput = () => { settings.temperature = Number($('temp').value); $('tempVal').textContent = settings.temperature.toFixed(2); saveSettings(); };
 $('maxTok').onchange = () => { settings.max_tokens = Math.max(1, Math.min(32768, parseInt($('maxTok').value, 10) || 1024)); $('maxTok').value = settings.max_tokens; saveSettings(); };
 $('think').onchange = () => { settings.thinking = $('think').checked; saveSettings(); };
-$('selModel').onchange = () => { settings.model = $('selModel').value; saveSettings(); showModel(); };
+// ---------------- model menu (header) ----------------
+const CAPS = { text: 'Text', image: 'Image', audio: 'Audio' };
+const resClass = r => String(r || '').replace(/[^A-Za-z0-9_-]/g, '');
+function modelInfo() { return models.find(m => m.id === settings.model) || null; }
 function showModel() {
-  $('modelChip').textContent = settings.model || '';
+  const info = modelInfo();
+  $('modelName').textContent = settings.model || 'Choose a model';
+  $('modelDot').className = 'dot ' + resClass(info && info.residency);
   const sub = document.querySelector('.empty .sub b');
   if (sub) sub.textContent = settings.model || 'no model yet';
+  // Audio buttons only for models that take audio (unknown capabilities: leave them on).
+  const audioOk = !info || !Array.isArray(info.modalities) || info.modalities.includes('audio');
+  for (const id of ['attachBtn', 'micBtn']) {
+    const b = $(id);
+    if (b.classList.contains('rec')) continue;
+    b.disabled = !audioOk;
+    b.title = audioOk ? (id === 'micBtn' ? 'Record from the microphone (click again to stop)' : 'Attach audio (WAV, MP3, FLAC, OGG, or anything the browser can play)')
+      : settings.model + ' takes no audio input';
+  }
 }
-$('modelChip').onclick = () => { $('sidebar').classList.add('open'); $('selModel').focus(); };
+function pickModel(id) { settings.model = id; saveSettings(); showModel(); closeModelMenu(); $('input').focus(); }
+function renderModelMenu() {
+  const menu = $('modelMenu');
+  const items = [el('div', 'mh', 'Models')];
+  if (!models.length) items.push(el('div', 'none', 'No chat models found in the models folder.'));
+  for (const m of models) {
+    const b = el('button', 'mi' + (m.id === settings.model ? ' on' : ''));
+    b.setAttribute('role', 'option'); b.setAttribute('aria-selected', String(m.id === settings.model));
+    const right = el('span', 'sz', gi(m.size_bytes).replace(' GiB', ' GB'));
+    if (m.id === settings.model) right.append(icon('check'));
+    b.append(el('span', 'dot ' + resClass(m.residency)), el('span', 'nm', m.id), right);
+    const caps = el('span', 'caps');
+    for (const c of (Array.isArray(m.modalities) ? m.modalities : ['text'])) caps.append(el('span', 'cap ' + c, CAPS[c] || c));
+    caps.append(el('span', 'st', RESIDENCY[m.residency] || m.residency || ''));
+    b.append(caps);
+    b.onclick = () => pickModel(m.id);
+    items.push(b);
+  }
+  const foot = el('div', 'mf');
+  foot.append(el('span', null, 'Switching loads the model on the next message'));
+  const manage = el('button', null, 'Manage models'); manage.onclick = () => showTab(false);
+  foot.append(manage);
+  items.push(foot);
+  menu.replaceChildren(...items);
+}
+function openModelMenu() {
+  renderModelMenu();
+  $('modelMenu').hidden = false; $('modelBtn').setAttribute('aria-expanded', 'true');
+  const sel = $('modelMenu').querySelector('.mi.on') || $('modelMenu').querySelector('.mi');
+  if (sel) sel.focus();
+}
+function closeModelMenu() { $('modelMenu').hidden = true; $('modelBtn').setAttribute('aria-expanded', 'false'); }
+$('modelBtn').onclick = e => { e.stopPropagation(); if ($('modelMenu').hidden) openModelMenu(); else closeModelMenu(); };
+document.addEventListener('click', e => { if (!$('modelWrap').contains(e.target)) closeModelMenu(); });
+$('modelMenu').addEventListener('keydown', e => {
+  const opts = [...$('modelMenu').querySelectorAll('.mi')];
+  const i = opts.indexOf(document.activeElement);
+  if (e.key === 'Escape') { closeModelMenu(); $('modelBtn').focus(); }
+  else if (e.key === 'ArrowDown' && opts.length) { e.preventDefault(); opts[(i + 1) % opts.length].focus(); }
+  else if (e.key === 'ArrowUp' && opts.length) { e.preventDefault(); opts[(i - 1 + opts.length) % opts.length].focus(); }
+});
 function fillModelSelect() {
-  const sel = $('selModel');
-  const keep = settings.model;
-  sel.replaceChildren(...models.map(m => {
-    const o = el('option', null, m.id + (m.residency === 'active_gpu' ? '  ●' : ''));
-    o.value = m.id; return o;
-  }));
-  if (models.some(m => m.id === keep)) sel.value = keep;
-  else if (models.length) { const a = models.find(m => m.residency === 'active_gpu') || models[0]; sel.value = a.id; settings.model = a.id; saveSettings(); }
+  if (!models.some(m => m.id === settings.model) && models.length) {
+    const a = models.find(m => m.residency === 'active_gpu') || models[0];
+    settings.model = a.id; saveSettings();
+  }
   showModel();
+  if (!$('modelMenu').hidden) renderModelMenu();
 }
 
 // ---------------- conversations ----------------
@@ -793,7 +872,7 @@ function clipView(a) {
   }
   return a._el;
 }
-function micIdle() { const b = $('micBtn'); b.classList.remove('rec'); b.replaceChildren(icon('mic')); b.title = 'Record from the microphone (click again to stop)'; }
+function micIdle() { const b = $('micBtn'); b.classList.remove('rec'); b.replaceChildren(icon('mic')); showModel(); }
 async function startRec() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { $('status').textContent = 'Microphone needs https or localhost'; return; }
   let stream;

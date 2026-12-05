@@ -56,6 +56,8 @@ pub struct AppState {
     pub requests_total: AtomicU64,
     /// Memoized `vision_mmproj` results per model id (the catalog is fixed after startup; probing opens GGUFs).
     vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
+    /// Memoized "the projector has an audio encoder" per model id (see `modalities`).
+    audio_cache: std::sync::Mutex<std::collections::HashMap<String, bool>>,
     telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>>,
     /// Last engine status read while the engine was idle, served while a generation holds it.
     active_status_cache: std::sync::Mutex<Option<ActiveEngineStatus>>,
@@ -178,6 +180,30 @@ impl AppState {
             .collect();
         cands.sort_by_key(|m| !m.id.to_lowercase().contains("f16")); // the validated precision first
         cands.first().map(|m| m.path.clone())
+    }
+
+    /// What a chat model accepts: text, plus images when it has a vision projector and audio when that projector
+    /// carries an audio encoder (Gemma 4 E2B / E4B / 12B).
+    pub(crate) fn modalities(&self, e: &CatalogEntry) -> Vec<&'static str> {
+        if e.is_mmproj {
+            return Vec::new();
+        }
+        let mut out = vec!["text"];
+        if let Some(mmproj) = self.vision_mmproj(e) {
+            out.push("image");
+            let cached = self.audio_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&e.id).copied();
+            let audio = cached.unwrap_or_else(|| {
+                let has = ocak_gguf::GgufFile::open(&mmproj)
+                    .ok()
+                    .is_some_and(|g| ocak_engine::audio_gemma::GemmaAudioEncoder::kind_of(&g).is_some());
+                self.audio_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(e.id.clone(), has);
+                has
+            });
+            if audio {
+                out.push("audio");
+            }
+        }
+        out
     }
 
     pub(crate) fn engine_kind(&self, e: &CatalogEntry) -> &'static str {
@@ -418,6 +444,7 @@ impl AppState {
             kv_radix_hits_total: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             vision_mmproj_cache: std::sync::Mutex::new(Default::default()),
+            audio_cache: std::sync::Mutex::new(Default::default()),
             telemetry_cache: std::sync::Mutex::new(None),
             active_status_cache: std::sync::Mutex::new(None),
         })
@@ -791,11 +818,13 @@ impl AppState {
     pub async fn status_snapshot(&self) -> StatusSnapshot {
         let models = {
             let kinds: Vec<&'static str> = self.catalog.iter().map(|e| self.engine_kind(e)).collect();
+            let mods: Vec<Vec<&'static str>> = self.catalog.iter().map(|e| self.modalities(e)).collect();
             let g = self.governor.lock().await;
             self.catalog
                 .iter()
                 .zip(kinds)
-                .map(|(e, kind)| ModelStatus {
+                .zip(mods)
+                .map(|((e, kind), modalities)| ModelStatus {
                     id: e.id.clone(),
                     arch: e.arch.clone(),
                     quant: e.quant_summary.clone(),
@@ -804,6 +833,7 @@ impl AppState {
                     engine: kind.into(),
                     residency: g.state_of(&e.id),
                     is_mmproj: e.is_mmproj,
+                    modalities,
                 })
                 .collect()
         };
@@ -868,6 +898,8 @@ pub struct ModelStatus {
     pub engine: String,
     pub residency: ModelResidencyState,
     pub is_mmproj: bool,
+    /// Inputs a chat model accepts (`text`, `image`, `audio`); empty for projector files.
+    pub modalities: Vec<&'static str>,
 }
 
 /// Status of a loaded engine (taken while its lock is held).

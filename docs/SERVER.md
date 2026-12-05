@@ -14,7 +14,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/v1/models` | Models found in the models directory; `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others |
+| `GET` | `/v1/models` | Models found in the models directory; `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`) |
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
 | `POST` | `/v1/embeddings` | L2-normalised mean-pooled embeddings |
@@ -186,7 +186,8 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
 - `GET /metrics`: Prometheus counters (requests, generated tokens, prefix-cache hits) and GPU
   gauges.
 - `/ui`: a chat and dashboard page (dark and light themes follow the system setting; chats grouped by day, starter
-  prompts, live GPU state, model load / sleep). Audio for Gemma 4: 📎 attaches audio files (anything the browser can
+  prompts, live GPU state, model load / sleep). The model is picked from the menu in the header, which shows each
+  model's state, size and inputs; the audio buttons are disabled for models without audio input. Audio for Gemma 4: 📎 attaches audio files (anything the browser can
   decode, including Opus / WebM / M4A, or drop them on the input) and 🎤 records from the microphone (needs localhost or
   https); clips are converted in the browser to 16 kHz mono WAV and sent as `input_audio` parts. They stay in memory for
   the page's lifetime and are resent with later turns; the saved chat history keeps only their names.

@@ -102,6 +102,7 @@ pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> 
                     "sha256": m.sha256,
                     "engine": m.engine,
                     "residency": m.residency,
+                    "modalities": m.modalities,
                     "max_ctx": served,
                 }
             })
