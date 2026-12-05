@@ -416,6 +416,11 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             .and_then(|v| v.get("enable_thinking"))
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+    // A forced call is enforced by prefilling the reply with the open call, which only works when the reply starts
+    // with the answer: a template that opens `<think>` on request (Qwen3.5) renders in non-thinking mode instead.
+    let think_on_request = fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&model_id);
+    let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
+    let enable_thinking = enable_thinking && !(forced_call && think_on_request);
     let mut prompt = st.render_prompt_effort(fam, &chat_msgs, enable_thinking, effort.as_deref());
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
     if vision_model {
@@ -423,7 +428,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     }
     // A template that only thinks when asked (Qwen3.5) gets its reasoning block opened whenever thinking is on,
     // which is the default, as the model's own template would. Structured output (json_mode) answers directly.
-    let think_opened = enable_thinking && !json_mode && fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&model_id);
+    let think_opened = enable_thinking && !json_mode && think_on_request;
     if think_opened {
         prompt.push_str("<think>\n");
     }

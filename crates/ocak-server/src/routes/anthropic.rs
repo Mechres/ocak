@@ -104,9 +104,13 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         .map(|t| t != "disabled")
         .unwrap_or(true);
     let chat_msgs = anthropic_to_chat(&req, dialect);
+    let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
     // A template that only thinks when asked (Qwen3.5) gets its reasoning block opened whenever thinking is on (the
-    // default; same rule as /v1/chat/completions).
-    let think_opened = enable_thinking && fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&entry.id);
+    // default; same rule as /v1/chat/completions), except when a forced call must be prefilled at the reply's start.
+    let think_on_request = fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&entry.id);
+    let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
+    let enable_thinking = enable_thinking && !(forced_call && think_on_request);
+    let think_opened = enable_thinking && think_on_request;
     let mut prompt = st.render_prompt(fam, &chat_msgs, enable_thinking);
     // A model's own Jinja template may already end the prompt inside an open `<think>` (DeepSeek-R1 distills).
     // A template that ends the prompt inside an open reasoning block: `<think>` (DeepSeek-R1 distills) or
@@ -123,9 +127,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     }
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
-        tools::ToolChoice::parse(req.tool_choice.as_ref())
-            .prefill_for(dialect)
-            .unwrap_or_default()
+        tool_choice.prefill_for(dialect).unwrap_or_default()
     } else {
         String::new()
     };

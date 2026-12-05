@@ -65,14 +65,46 @@ pub enum TemplateFamily {
 /// `if enable_thinking is defined and enable_thinking is true` -> `<think>\n`, otherwise an empty
 /// think block). Such models skip reasoning unless the prompt opens the block.
 pub fn opens_think_on_request(chat_template: Option<&str>) -> bool {
-    chat_template.is_some_and(|t| {
-        if t.contains("enable_thinking is true") && t.contains("'<think>\\n'") {
+    let Some(t) = chat_template else {
+        return false;
+    };
+    // Matched on the template without whitespace, so `{%- if enable_thinking is true %}` reads `{%-ifenable_thinkingistrue%}`.
+    let c: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    // The block right after a tag opens a reasoning block: raw `<think>` or an expression printing `'<think>\n'`.
+    let opens_here = |s: &str| -> bool {
+        if s.starts_with("<think>") && !s.starts_with("<think></think>") {
             return true;
         }
-        // Qwen3.8-style: `enable_thinking is false` -> empty think block, `else` -> open `<think>\n`.
-        let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-        compact.contains("enable_thinkingisfalse") && compact.contains("{%-else%}<think>{%-endif%}")
-    })
+        let Some(e) = s.strip_prefix("{{-").or_else(|| s.strip_prefix("{{")) else {
+            return false;
+        };
+        let e = e.strip_prefix('\'').or_else(|| e.strip_prefix('"')).unwrap_or("");
+        e.starts_with("<think>\\n") && !e.starts_with("<think>\\n\\n</think>")
+    };
+    let after_tag = |s: &str| -> Option<usize> { s.find("%}").map(|i| i + 2) };
+    // Qwen3.5 / MiniCPM: `enable_thinking is true` -> open `<think>\n` (otherwise an empty block or nothing).
+    for (i, _) in c.match_indices("enable_thinkingistrue") {
+        if let Some(j) = after_tag(&c[i..]) {
+            if opens_here(&c[i + j..]) {
+                return true;
+            }
+        }
+    }
+    // Qwen3.8 / Ornith / Qwopus: `enable_thinking is false` -> empty block, `else` -> open `<think>\n`. Qwen3 has the
+    // `false` branch with no `else` and does not count.
+    for (i, _) in c.match_indices("enable_thinkingisfalse") {
+        let rest = &c[i..];
+        let end = rest.find("endif").unwrap_or(rest.len());
+        let Some(k) = rest[..end].find("else") else {
+            continue;
+        };
+        if let Some(j) = after_tag(&rest[k..]) {
+            if opens_here(&rest[k + j..]) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn detect_family(chat_template: Option<&str>) -> TemplateFamily {
@@ -787,6 +819,23 @@ mod think_tests {
             "{%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{%- else %}<think>\n{%- endif %}";
         assert!(opens_think_on_request(Some(qwen38)));
         assert!(!opens_think_on_request(None));
+    }
+
+    /// Generation-prompt blocks as written in the shipped GGUF templates (whitespace as in the files).
+    #[test]
+    fn detects_think_in_real_generation_prompts() {
+        // Ornith-1.5-9B, Qwopus3.5-9B, Qwen3.8-27B, RVN, Bonsai: the `else` branch is an expression.
+        let ornith = "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is defined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- else %}\n        {{- '<think>\\n' }}\n    {%- endif %}\n{%- endif %}";
+        assert!(opens_think_on_request(Some(ornith)));
+        // MiniCPM 5: open only for an explicit true.
+        let minicpm = "    {%- if enable_thinking is defined %}\n        {%- if enable_thinking is false %}\n            {{- '<think>\\n\\n</think>\\n\\n' }}\n        {%- elif enable_thinking is true %}\n            {{- '<think>\\n' }}\n        {%- endif %}\n    {%- endif %}";
+        assert!(opens_think_on_request(Some(minicpm)));
+        // An unrelated `enable_thinking is true` test (Qwen3.8's history rendering) does not count on its own.
+        let history_only = "{%- if enable_thinking is undefined or enable_thinking is true %}\n    {%- set keep = true %}\n{%- endif %}\n{{- '<think>\\n' + reasoning }}";
+        assert!(!opens_think_on_request(Some(history_only)));
+        // Qwen3: an empty block when thinking is off and nothing otherwise (the model opens it itself).
+        let qwen3 = "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is defined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- endif %}\n{%- endif %}";
+        assert!(!opens_think_on_request(Some(qwen3)));
     }
 
     #[test]
