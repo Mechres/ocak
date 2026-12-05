@@ -97,6 +97,9 @@ struct Retained {
     lease: usize,
     /// The tokens whose KV the ring holds (positions `0..tokens.len()`).
     tokens: Vec<u32>,
+    /// One past the last position written to the ring: past `tokens.len()` when a speculative verify wrote drafts
+    /// that were rejected (their keys overwrote ring slots all the same).
+    written: usize,
 }
 
 /// Lease bookkeeping: free leases, plus finished sequences' leases kept for adoption.
@@ -125,20 +128,33 @@ impl SwaLeases {
 
     /// Keeps a finished sequence's lease for adoption (`tokens` are the positions its ring holds).
     pub fn retain(&mut self, lease: usize, tokens: Vec<u32>) {
+        let written = tokens.len();
+        self.retain_written(lease, tokens, written);
+    }
+
+    /// `retain` for a ring written up to position `written` (at least `tokens.len()`).
+    pub fn retain_written(&mut self, lease: usize, tokens: Vec<u32>, written: usize) {
+        let written = written.max(tokens.len());
         // No cap: `acquire` takes the oldest retained lease whenever no free one is left.
-        self.retained.push_back(Retained { lease, tokens });
+        self.retained.push_back(Retained { lease, tokens, written });
     }
 
     /// Finds a retained lease whose ring still holds the window before the longest usable common prefix with
     /// `tokens`. `matched_pages` is how many leading pages of `tokens` the radix tree holds; the resume point is a
     /// page multiple no longer than that. Returns (lease, resume position) and removes the entry.
     pub fn adopt(&mut self, plan: &SwaPlan, tokens: &[u32], matched_pages: usize) -> Option<(usize, usize)> {
+        self.adopt_keeping(plan, tokens, matched_pages).map(|(l, k, _)| (l, k))
+    }
+
+    /// `adopt`, also returning the tokens the ring holds, so a caller that fails before writing to it can `retain` it
+    /// again unchanged.
+    pub fn adopt_keeping(&mut self, plan: &SwaPlan, tokens: &[u32], matched_pages: usize) -> Option<(usize, usize, Vec<u32>)> {
         let limit = tokens.len().saturating_sub(1);
         let mut best: Option<(usize, usize)> = None; // (index, resume)
         for (i, r) in self.retained.iter().enumerate() {
             let lcp = r.tokens.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
             let k = (lcp / PAGE_TOKENS).min(matched_pages) * PAGE_TOKENS;
-            if k == 0 || !ring_holds_window(plan, r.tokens.len(), k) {
+            if k == 0 || !ring_holds_window(plan, r.written, k) {
                 continue;
             }
             if best.is_none_or(|(_, bk)| k > bk) {
@@ -147,7 +163,7 @@ impl SwaLeases {
         }
         let (i, k) = best?;
         let r = self.retained.remove(i)?;
-        Some((r.lease, k))
+        Some((r.lease, k, r.tokens))
     }
 
     pub fn n_retained(&self) -> usize {
@@ -222,6 +238,27 @@ mod tests {
         let mut other: Vec<u32> = (0..100).collect();
         other.extend(9000..9500);
         assert_eq!(l.adopt(&p, &other, 100 / PAGE_TOKENS), None);
+    }
+
+    /// Rejected draft positions written past the kept tokens count when checking whether the window is intact.
+    #[test]
+    fn adopt_accounts_for_positions_written_past_the_kept_tokens() {
+        let p = plan();
+        // A continuation that diverges at `k` (a page multiple), with the ring at the edge of its slack.
+        let (end, k) = (2000..6000)
+            .flat_map(|e| (1..e / PAGE_TOKENS).map(move |pg| (e, pg * PAGE_TOKENS)))
+            .find(|&(e, k)| ring_holds_window(&p, e, k) && !ring_holds_window(&p, e + 4, k))
+            .expect("a case where 4 extra written positions overwrite the window");
+        let seq: Vec<u32> = (0..end as u32).collect();
+        let mut next = seq[..k].to_vec();
+        next.extend(90_000..90_050);
+        let mut l = SwaLeases::new(2);
+        let a = l.acquire().unwrap();
+        l.retain(a, seq.clone());
+        assert_eq!(l.adopt(&p, &next, k / PAGE_TOKENS), Some((a, k)));
+        let b = l.acquire().unwrap();
+        l.retain_written(b, seq, end + 4);
+        assert_eq!(l.adopt(&p, &next, k / PAGE_TOKENS), None);
     }
 
     #[test]

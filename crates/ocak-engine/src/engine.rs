@@ -489,6 +489,15 @@ impl NativeEngine {
         };
         let kv_bytes = n_pages as u64 * page_bytes;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
+        // Phi-3 LongRoPE: the factor set follows the context actually used (the clamps above may have shrunk the
+        // requested one below the original training context).
+        let mut g = g;
+        if let Some(orig) = g.arch_u64("rope.scaling.original_context_length") {
+            match Arc::get_mut(&mut g) {
+                Some(gm) => gm.set_longrope(max_ctx as u64 > orig),
+                None => eprintln!("ocak: LongRoPE factors kept for the requested context (model file shared)"),
+            }
+        }
         let mut exec: Box<dyn Executor> = if cfg.arch == "qwen4exp" {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
@@ -1864,10 +1873,17 @@ impl NativeEngine {
             }
         }
         self.pager.release(&pages);
-        // Keep the ring lease so a continuation of this sequence can adopt it (image prompts cannot).
+        // Keep the ring lease so a continuation of this sequence can adopt it (image prompts cannot). A verify may
+        // have written up to `MAX_VERIFY_SPAN` rejected positions past the kept tokens.
         if let Some(l) = self.swa_solo.take() {
-            let keep = (!has_images).then(|| tokens[..eval_len.min(tokens.len())].to_vec());
-            self.swa_end(Some(l), keep);
+            match (&mut self.swa, has_images) {
+                (Some((_, leases)), false) => {
+                    let keep = tokens[..eval_len.min(tokens.len())].to_vec();
+                    let written = keep.len() + if mtp_drafted > 0 { MAX_VERIFY_SPAN } else { 0 };
+                    leases.retain_written(l, keep, written);
+                }
+                _ => self.swa_end(Some(l), None),
+            }
         }
 
         let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
@@ -2154,7 +2170,7 @@ impl NativeEngine {
                 return Err(e);
             }
         };
-        let (swa_lease, cache_n) = match self.swa_begin(&tokens, has_images, cache_n, &mut pages) {
+        let (swa_lease, cache_n, swa_held) = match self.swa_begin_keeping(&tokens, has_images, cache_n, &mut pages) {
             Ok(v) => v,
             Err(e) => {
                 if let Some(id) = rec_slot {
@@ -2174,7 +2190,8 @@ impl NativeEngine {
                     if let Some(id) = rec_slot {
                         self.release_rec_slot(id);
                     }
-                    self.swa_end(swa_lease, None);
+                    // Nothing was written to an adopted ring yet: keep it for the retry (the request is requeued).
+                    self.swa_end(swa_lease, swa_held);
                     return Err(EngineError::KvExhausted);
                 }
             }
@@ -3249,17 +3266,28 @@ impl NativeEngine {
         cache_n: usize,
         pages: &mut Vec<u32>,
     ) -> Result<(Option<usize>, usize), EngineError> {
+        self.swa_begin_keeping(tokens, has_images, cache_n, pages).map(|(l, k, _)| (l, k))
+    }
+
+    /// `swa_begin`, also returning the tokens of an adopted ring (see `SwaLeases::adopt_keeping`).
+    fn swa_begin_keeping(
+        &mut self,
+        tokens: &[u32],
+        has_images: bool,
+        cache_n: usize,
+        pages: &mut Vec<u32>,
+    ) -> Result<(Option<usize>, usize, Option<Vec<u32>>), EngineError> {
         let Some((plan, leases)) = &mut self.swa else {
-            return Ok((None, cache_n));
+            return Ok((None, cache_n, None));
         };
         if cache_n > 0 && !has_images {
-            if let Some((lease, k)) = leases.adopt(plan, tokens, cache_n / PAGE_TOKENS) {
+            if let Some((lease, k, held)) = leases.adopt_keeping(plan, tokens, cache_n / PAGE_TOKENS) {
                 let keep = k / PAGE_TOKENS;
                 if keep < pages.len() {
                     self.pager.release(&pages[keep..]);
                     pages.truncate(keep);
                 }
-                return Ok((Some(lease), k));
+                return Ok((Some(lease), k, Some(held)));
             }
         }
         if cache_n > 0 {
@@ -3267,7 +3295,7 @@ impl NativeEngine {
             pages.clear();
         }
         match leases.acquire() {
-            Some(l) => Ok((Some(l), 0)),
+            Some(l) => Ok((Some(l), 0, None)),
             None => Err(EngineError::SlotsBusy),
         }
     }
@@ -3411,6 +3439,9 @@ fn load_foreign_mtp(path: &str, cfg: &ModelConfig, max_ctx: usize) -> Result<cra
     crate::mtp::MtpDrafter::try_load(g, cfg.clone(), max_ctx)?
         .ok_or_else(|| EngineError::Unsupported("no NextN MTP layer in that file".into()))
 }
+
+/// Most positions a speculative verify writes past the tokens it keeps (1 + up to 3 drafts).
+const MAX_VERIFY_SPAN: usize = 4;
 
 /// Headroom left free after attaching the HIP MTP head (driver and runtime allocations).
 #[cfg(feature = "hip")]

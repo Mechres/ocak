@@ -427,14 +427,28 @@ impl GgufFile {
     /// Phi-3 LongRoPE: use the long factor set (contexts beyond `original_context_length`) as
     /// `rope_freqs.weight`. A no-op for other architectures or files without both sets.
     pub fn select_longrope(&mut self) {
-        if self.architecture() != Some("phi3") || !self.index.contains_key("rope_factors_long.weight") {
+        self.set_longrope(true);
+    }
+
+    /// Phi-3 LongRoPE: publish the long (`true`) or short factor set as `rope_freqs.weight`; the other set keeps its
+    /// own name. Reversible, so the choice can follow the context size actually used.
+    pub fn set_longrope(&mut self, long: bool) {
+        if self.architecture() != Some("phi3") {
             return;
         }
+        let (want, other) = if long {
+            ("rope_factors_long.weight", "rope_factors_short.weight")
+        } else {
+            ("rope_factors_short.weight", "rope_factors_long.weight")
+        };
+        if !self.index.contains_key(want) {
+            return; // that set is already published (or the file has no LongRoPE sets)
+        }
         for t in &mut self.tensors {
-            match t.name.as_str() {
-                "rope_freqs.weight" => t.name = "rope_factors_short.weight".into(),
-                "rope_factors_long.weight" => t.name = "rope_freqs.weight".into(),
-                _ => {}
+            if t.name == "rope_freqs.weight" {
+                t.name = other.into();
+            } else if t.name == want {
+                t.name = "rope_freqs.weight".into();
             }
         }
         self.rebuild_index();
