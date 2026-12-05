@@ -1242,7 +1242,10 @@ impl NativeEngine {
         if has_images && self.cfg.is_hybrid {
             // A hybrid executor holds one sequence's state: an image prompt starts from scratch, and whatever
             // state the cached text prefix described is gone afterwards.
-            self.exec.reset_recurrent()?;
+            if let Err(e) = self.exec.reset_recurrent() {
+                self.pager.release(&pages);
+                return Err(e);
+            }
             self.linear_cached.clear();
             self.linear_snap = None;
         }
@@ -1306,9 +1309,18 @@ impl NativeEngine {
                     return Err(e);
                 }
                 if !is_last {
-                    self.store_snapshot(&tokens, seg_end);
+                    // Recurrent snapshots are keyed by page; the Qwen4 linear-state point need not be page-aligned.
+                    if snap_points.contains(&seg_end) {
+                        self.store_snapshot(&tokens, seg_end);
+                    }
                     if linear_snap_at == Some(seg_end) {
-                        mid_snap = self.exec.export_linear_state()?.map(|b| (tokens[..seg_end].to_vec(), b));
+                        match self.exec.export_linear_state() {
+                            Ok(b) => mid_snap = b.map(|b| (tokens[..seg_end].to_vec(), b)),
+                            Err(e) => {
+                                self.pager.release(&pages);
+                                return Err(e);
+                            }
+                        }
                     }
                 }
                 seg_start = seg_end;
@@ -1330,7 +1342,13 @@ impl NativeEngine {
             }
         }
         let pending_snap = if !has_images && !self.rec_ok && self.cfg.arch == "inkling2_loop" && prompt_len > 1 {
-            self.exec.export_linear_state()?.map(|b| (tokens[..prompt_len].to_vec(), b))
+            match self.exec.export_linear_state() {
+                Ok(b) => b.map(|b| (tokens[..prompt_len].to_vec(), b)),
+                Err(e) => {
+                    self.pager.release(&pages);
+                    return Err(e);
+                }
+            }
         } else {
             mid_snap
         };
@@ -3369,6 +3387,9 @@ impl NativeEngine {
 
     /// Captures the executor's recurrent state, which must be positioned after `tokens[..len]`.
     fn store_snapshot(&mut self, tokens: &[u32], len: usize) {
+        if len == 0 || !len.is_multiple_of(PAGE_TOKENS) {
+            return; // snapshots are keyed by the page that ends at `len`
+        }
         let keys = prefix_page_keys(&tokens[..len]);
         match self.exec.export_recurrent() {
             Ok(Some(state)) => self.rec.insert(keys[len / PAGE_TOKENS - 1], state),

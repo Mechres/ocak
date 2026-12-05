@@ -738,6 +738,11 @@ impl Qwen4VkExec {
             None
         };
         let trace = match std::env::var("OCAK_QWEN4_TRACE") {
+            // The trace buffer holds 8 expert ids for each of up to 64 layers (the MTP block included).
+            Ok(_) if n_used != 8 || layers.len() + 1 > 64 => {
+                eprintln!("ocak: OCAK_QWEN4_TRACE needs 8 experts per token and at most 63 layers; ignored");
+                None
+            }
             Ok(path) => Some((
                 zeros(&ctx, 64 * 8)?,
                 std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| EngineError::Backend(e.to_string()))?),
@@ -830,16 +835,9 @@ impl Qwen4VkExec {
                 None => None,
             },
         };
+        // The MTP block runs one token at a time, so its experts never take the grouped path that copies a layer
+        // into the staging buffers: their size does not matter here.
         let f = &l.ffn;
-        if let Some(st) = &self.stage {
-            if [&f.gate_exps, &f.up_exps, &f.down_exps]
-                .iter()
-                .zip(st)
-                .any(|(t, b)| t.info.n_bytes > b.size())
-            {
-                return Err(EngineError::Unsupported("MTP block experts larger than the staging buffers".into()));
-            }
-        }
         let gate = upload_experts(&ctx, mg, &f.gate_exps, true)?;
         let up = upload_experts(&ctx, mg, &f.up_exps, true)?;
         let down = upload_experts(&ctx, mg, &f.down_exps, true)?;
