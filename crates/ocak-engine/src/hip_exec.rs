@@ -2545,7 +2545,10 @@ impl Executor for HipExec {
         // ShortConv layers keep a single rollback snapshot, and only the Vulkan 2-token verify takes it.
         // Models with post-norms (Gemma, LFM3) decode through a fused post-norm + residual + norm + Q8 kernel
         // that the batched verify pass does not reproduce bit for bit, so drafts would not be lossless.
-        if self.cfg.has_post_norms
+        // OCAK_HIP_FAST_MATH builds the verify path's activation quantizer with fast math while decode keeps the strict
+        // fused kernels, so decode and verify can round differently (the engine turns MTP off for the same reason).
+        if ocak_hip::fast_math_enabled()
+            || self.cfg.has_post_norms
             || self
                 .cfg
                 .layer_kinds
