@@ -682,7 +682,24 @@ impl HipExec {
         let ple_total = cfg.per_layer_dim * cfg.n_layer;
         let (ple_tok, ple_proj, ple_proj_norm) = if cfg.per_layer_dim > 0 {
             let d = cfg.per_layer_dim;
-            let tok = upload_weight(&mut slab, &g, req_tensor(&g, "per_layer_token_embd.weight")?, None)?;
+            // Only gathered (~7 KB per token) but 1.5-1.8 GiB on E2B / E4B: host-mapped like an untied token_embd
+            // (`OCAK_EMBD_VRAM=1` keeps it in VRAM).
+            let ti = req_tensor(&g, "per_layer_token_embd.weight")?;
+            let tok = if std::env::var("OCAK_EMBD_VRAM").is_err() && ti.n_bytes >= (64 << 20) {
+                HipWeight {
+                    buf: Arc::new(
+                        ctx.host_mapped_buffer_from_slice(g.tensor_data(ti))
+                            .map_err(|e| EngineError::Backend(e.to_string()))?,
+                    ),
+                    ty: hip_wtype(ti.ty)?,
+                    k: ti.n_cols() as u32,
+                    m: ti.n_rows() as u32,
+                    hadamard: false,
+                    gdn_v_perm: false,
+                }
+            } else {
+                upload_weight(&mut slab, &g, ti, None)?
+            };
             let mp = req_tensor(&g, "per_layer_model_proj.weight")?;
             let whole = upload_weight(&mut slab, &g, mp, None)?;
             let rb = mp.row_bytes();

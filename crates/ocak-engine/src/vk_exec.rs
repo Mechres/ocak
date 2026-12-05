@@ -612,6 +612,13 @@ impl VkExec {
 
         // Weights that do not fit in free VRAM (minus room for KV cache, activations and the tables below) stay in
         // host-visible memory from some layer on: slower (read over PCIe every token) but it runs.
+        // An untied token_embd is only gathered (one row per token), so a large one stays in host-visible
+        // memory instead of taking 400-550 MiB of VRAM; so does Gemma 4's per-layer token table (1.5-1.8 GiB on
+        // E2B / E4B, ~7 KB read per token). `OCAK_EMBD_VRAM=1` keeps both on the device.
+        let embd_ti = req_tensor(&g, "token_embd.weight")?;
+        let host_table = |ti: &TensorInfo| std::env::var("OCAK_EMBD_VRAM").is_err() && ti.n_bytes >= (64 << 20);
+        let embd_gtt = !cfg.tied_output && host_table(embd_ti);
+        let ple_gtt = g.tensor("per_layer_token_embd.weight").is_some_and(host_table);
         let first_gtt_layer = if cfg.moe.is_some() {
             cfg.n_layer
         } else {
@@ -627,7 +634,14 @@ impl VkExec {
                     .map(|t| t.n_bytes)
                     .sum()
             };
-            let fixed: u64 = g.tensors.iter().filter(|t| !t.name.starts_with("blk.")).map(|t| t.n_bytes).sum();
+            // Gathered-only tables placed in host memory (below) take no VRAM.
+            let fixed: u64 = g
+                .tensors
+                .iter()
+                .filter(|t| !t.name.starts_with("blk."))
+                .filter(|t| !(t.name == "token_embd.weight" && embd_gtt) && !(t.name == "per_layer_token_embd.weight" && ple_gtt))
+                .map(|t| t.n_bytes)
+                .sum();
             let free = ocak_sysfs::amdgpu::discover_amd_gpu()
                 .map(|d| d.telemetry())
                 .filter(|t| t.vram_total_bytes > 0)
@@ -889,10 +903,6 @@ impl VkExec {
                 out_scale: cfg.layer_out_scale.get(i).copied().unwrap_or(1.0),
             });
         }
-        // An untied token_embd is only gathered (one row per token), so a large one stays in host-visible
-        // memory instead of taking 400-550 MiB of VRAM. `OCAK_EMBD_VRAM=1` keeps it on the device.
-        let embd_ti = req_tensor(&g, "token_embd.weight")?;
-        let embd_gtt = !cfg.tied_output && std::env::var("OCAK_EMBD_VRAM").is_err() && g.tensor_data(embd_ti).len() >= (64 << 20);
         let embd = upload_weight_p(&ctx, &g, embd_gtt, embd_ti, hdmd)?;
         let out_norm = upload_f32(&ctx, &g, &cfg.output_norm_name)?;
         let rope_factors = if let Some(f) = cfg.rope_factor_table(&g) {
@@ -945,7 +955,7 @@ impl VkExec {
         // `[tok][256]` slice comes out of its own matmul.
         let (ple_tok, ple_proj, ple_proj_norm) = if cfg.per_layer_dim > 0 {
             let d = cfg.per_layer_dim;
-            let tok = upload_weight(&ctx, &g, req_tensor(&g, "per_layer_token_embd.weight")?, None)?;
+            let tok = upload_weight_p(&ctx, &g, ple_gtt, req_tensor(&g, "per_layer_token_embd.weight")?, None)?;
             let mp = req_tensor(&g, "per_layer_model_proj.weight")?;
             let ty = WType::from_ggml(mp.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
             let rb = mp.row_bytes();
