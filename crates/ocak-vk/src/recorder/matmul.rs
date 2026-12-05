@@ -251,9 +251,9 @@ impl<'a> Recorder<'a> {
             1
         };
         let part = batch as u64 * m as u64 * 4;
-        if splits >= 2 && part * splits as u64 <= ATTN_SCRATCH_BYTES {
+        if splits >= 2 && part * splits as u64 <= self.ctx.attn_scratch_bytes {
             let bytes = part * splits as u64;
-            if self.scratch_cursor + bytes > ATTN_SCRATCH_BYTES {
+            if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
                 self.barrier();
                 self.scratch_cursor = 0;
             }
@@ -386,9 +386,9 @@ impl<'a> Recorder<'a> {
             // few workgroups: split K across workgroup z and sum the partials.
             let splits = if gx * gy < 40 { (160 / (gx * gy)).min(k / 512).min(32) } else { 1 };
             let part = batch as u64 * m as u64 * 4;
-            if splits >= 2 && self.scratch_cursor.is_multiple_of(4) && part * splits as u64 <= ATTN_SCRATCH_BYTES {
+            if splits >= 2 && self.scratch_cursor.is_multiple_of(4) && part * splits as u64 <= self.ctx.attn_scratch_bytes {
                 let bytes = part * splits as u64;
-                if self.scratch_cursor + bytes > ATTN_SCRATCH_BYTES {
+                if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
                     self.barrier();
                     self.scratch_cursor = 0;
                 }

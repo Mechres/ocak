@@ -134,7 +134,7 @@ impl Qwen3VlVkEncoder {
                 "GPU encoder supports head_dim 64 and 72, got {hd}"
             )));
         }
-        let ctx = VkContext::new().map_err(be)?;
+        let ctx = VkContext::new_light().map_err(be)?;
         let g = Arc::clone(cpu.gguf());
         let mut blocks = Vec::new();
         for i in 0..cpu.n_blocks() {

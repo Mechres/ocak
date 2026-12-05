@@ -176,7 +176,7 @@ impl<'a> Recorder<'a> {
         // workgroup reduces them (a single workgroup scanning a 200k+ vocabulary took ~250 us).
         let parts = n.div_ceil(2048).clamp(1, 128);
         let bytes = parts as u64 * 8;
-        if self.scratch_cursor + bytes > ATTN_SCRATCH_BYTES {
+        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
             self.barrier();
             self.scratch_cursor = 0;
         }

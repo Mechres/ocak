@@ -93,7 +93,7 @@ impl<'a> Recorder<'a> {
         // Split-K over context chunks (each workgroup: 8 heads x one chunk), then merge per (token, head).
         let per_split = nh as u64 * batch as u64 * (latent as u64 + 2) * 4;
         let mut n_splits = max_nt.div_ceil(mla_chunk);
-        while n_splits > 1 && per_split * n_splits as u64 > ATTN_SCRATCH_BYTES {
+        while n_splits > 1 && per_split * n_splits as u64 > self.ctx.attn_scratch_bytes {
             n_splits = n_splits.div_ceil(2);
         }
         if n_splits <= 1 {
@@ -112,7 +112,7 @@ impl<'a> Recorder<'a> {
         }
         let chunk = max_nt.div_ceil(n_splits);
         let bytes = per_split * n_splits as u64;
-        if self.scratch_cursor + bytes > ATTN_SCRATCH_BYTES {
+        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
             self.barrier();
             self.scratch_cursor = 0;
         }
@@ -492,9 +492,9 @@ impl<'a> Recorder<'a> {
             let chunk = t_len.div_ceil(splits);
             let splits = t_len.div_ceil(chunk);
             let part_floats = (splits * n_head * (hd + 2)) as u64;
-            if part_floats * 4 <= ATTN_SCRATCH_BYTES {
+            if part_floats * 4 <= self.ctx.attn_scratch_bytes {
                 let bytes = part_floats * 4;
-                if self.scratch_cursor + bytes > ATTN_SCRATCH_BYTES {
+                if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
                     self.barrier();
                     self.scratch_cursor = 0;
                 }
@@ -738,7 +738,7 @@ impl<'a> Recorder<'a> {
         let mut scratch_off = 0u32;
         if n_splits > 1 {
             let bytes = batch as u64 * n_heads as u64 * n_splits as u64 * stride as u64 * 4;
-            if self.scratch_cursor + bytes > ATTN_SCRATCH_BYTES {
+            if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
                 self.barrier();
                 self.scratch_cursor = 0;
             }
@@ -1081,8 +1081,11 @@ impl<'a> Recorder<'a> {
         };
         let n_splits = n_t.div_ceil(chunk);
         let bytes = n_heads as u64 * n_splits as u64 * (head_dim as u64 + 2) * 4;
-        assert!(bytes <= ATTN_SCRATCH_BYTES, "attention scratch too small: need {bytes} bytes");
-        if self.scratch_cursor + bytes > ATTN_SCRATCH_BYTES {
+        assert!(
+            bytes <= self.ctx.attn_scratch_bytes,
+            "attention scratch too small: need {bytes} bytes"
+        );
+        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
             // Reusing scratch: make sure every earlier split/merge in this recording has finished.
             self.barrier();
             self.scratch_cursor = 0;

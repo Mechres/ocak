@@ -50,6 +50,8 @@ pub struct VkContext {
     pub(crate) iq_mem: vk::DeviceMemory,
     /// Device-local scratch for split-K attention partials (bump-allocated per recording).
     pub(crate) attn_scratch: vk::Buffer,
+    /// Size of `attn_scratch` (differs between `new` and `new_light`).
+    pub(crate) attn_scratch_bytes: u64,
     pub(crate) attn_scratch_mem: vk::DeviceMemory,
     pub(crate) q8_scratch: vk::Buffer,
     pub(crate) q8_scratch_mem: vk::DeviceMemory,
@@ -172,6 +174,20 @@ pub(crate) const MAX_DESC_SETS: u32 = 65536;
 
 impl VkContext {
     pub fn new() -> Result<Arc<Self>, VkError> {
+        Self::create(false)
+    }
+
+    /// A context for work that needs neither the large staging buffer nor the attention scratch (the vision encoder,
+    /// which lives next to a decoder's own context): 8 MiB of staging (transfers are chunked) and an 8 MiB
+    /// split-K scratch (the recorder sizes its partial buffers from `attn_scratch_bytes`, so big splits just fall back
+    /// to the unsplit kernels). Saves ~90 MiB of device memory over `new`.
+    pub fn new_light() -> Result<Arc<Self>, VkError> {
+        Self::create(true)
+    }
+
+    fn create(light: bool) -> Result<Arc<Self>, VkError> {
+        let staging_size = if light { 8 << 20 } else { STAGING_SIZE };
+        let attn_scratch_bytes = if light { 8 << 20 } else { ATTN_SCRATCH_BYTES };
         unsafe {
             let entry = Entry::load().map_err(|e| VkError::Load(e.to_string()))?;
             let app_name = CString::new("ocak").unwrap();
@@ -417,12 +433,12 @@ impl VkContext {
             let (staging_buf, staging_mem) = alloc_raw_buffer(
                 &device,
                 &mem_props,
-                STAGING_SIZE,
+                staging_size,
                 staging_usage,
                 host_cc | vk::MemoryPropertyFlags::HOST_CACHED,
             )
-            .or_else(|_| alloc_raw_buffer(&device, &mem_props, STAGING_SIZE, staging_usage, host_cc))?;
-            let staging_ptr = device.map_memory(staging_mem, 0, STAGING_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
+            .or_else(|_| alloc_raw_buffer(&device, &mem_props, staging_size, staging_usage, host_cc))?;
+            let staging_ptr = device.map_memory(staging_mem, 0, staging_size, vk::MemoryMapFlags::empty())? as *mut u8;
             let iq_data = ocak_gguf::iq_tables::packed_gpu_table();
             let iq_bytes = bytemuck::cast_slice::<u32, u8>(&iq_data);
             let (iq_buf, iq_mem) = alloc_raw_buffer(
@@ -447,7 +463,7 @@ impl VkContext {
             let (attn_scratch, attn_scratch_mem) = alloc_raw_buffer(
                 &device,
                 &mem_props,
-                ATTN_SCRATCH_BYTES,
+                attn_scratch_bytes,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )?;
@@ -485,6 +501,7 @@ impl VkContext {
                 iq_buf,
                 iq_mem,
                 attn_scratch,
+                attn_scratch_bytes,
                 attn_scratch_mem,
                 q8_scratch,
                 q8_scratch_mem,
@@ -497,7 +514,7 @@ impl VkContext {
                     staging_buf,
                     staging_mem,
                     staging_ptr,
-                    staging_cap: STAGING_SIZE,
+                    staging_cap: staging_size,
                     qpool,
                     q_names: Vec::new(),
                     up_cmds,
