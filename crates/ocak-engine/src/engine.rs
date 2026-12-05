@@ -2125,13 +2125,18 @@ impl NativeEngine {
         } else {
             Vec::new()
         };
-        let slot_delta: i64 = spans
-            .iter()
-            .map(|sp| {
-                let img = &req.images[sp.image];
-                img.grid.0.max(img.grid.1) as i64 - img.main.len() as i64
-            })
-            .sum();
+        // Qwen-VL: the RoPE position falls behind the KV slot after every image; Gemma image tokens keep plain positions.
+        let slot_delta: i64 = if self.cfg.image_linear_positions() {
+            0
+        } else {
+            spans
+                .iter()
+                .map(|sp| {
+                    let img = &req.images[sp.image];
+                    img.grid.0.max(img.grid.1) as i64 - img.main.len() as i64
+                })
+                .sum()
+        };
         if dropped > 0 {
             eprintln!(
                 "ocak: slot prompt trimmed from {} to {} tokens (max_ctx {})",
@@ -3111,6 +3116,17 @@ impl RecSnapCache {
     }
 }
 
+/// The token that stands for one image in a prompt (expanded to one token per image embedding): Gemma 4
+/// `<|image|>` (between `<|image>` and `<image|>`), Gemma 3 `<image_soft_token>` (between `<start_of_image>` and
+/// `<end_of_image>`), Qwen-VL `<|image_pad|>` (between `<|vision_start|>` and `<|vision_end|>`).
+pub fn image_pad_token(arch: &str) -> &'static str {
+    match arch {
+        "gemma4" => "<|image|>",
+        "gemma3" => "<image_soft_token>",
+        _ => "<|image_pad|>",
+    }
+}
+
 impl NativeEngine {
     /// Finds the reusable cached prefix for `tokens`: returns `(cached_tokens, pages)` with the
     /// executor's recurrent state already positioned after `cached_tokens` tokens.
@@ -3121,13 +3137,15 @@ impl NativeEngine {
         images: &[std::sync::Arc<crate::vision::VisionEmbeds>],
     ) -> Result<Vec<ImageSpan>, EngineError> {
         // Hybrid models cannot take images, except Qwen4 (its executors carry multimodal RoPE positions).
-        if self.cfg.rope_sections.is_none() || (self.cfg.is_hybrid && self.cfg.arch != "qwen4exp") {
+        let linear = self.cfg.image_linear_positions();
+        if (self.cfg.rope_sections.is_none() && !linear) || (self.cfg.is_hybrid && self.cfg.arch != "qwen4exp") {
             return Err(EngineError::Unsupported("this model does not take image input".into()));
         }
+        let pad_name = image_pad_token(&self.cfg.arch);
         let pad = self
             .tokenizer
-            .token_id("<|image_pad|>")
-            .ok_or_else(|| EngineError::Unsupported("model has no <|image_pad|> token".into()))?;
+            .token_id(pad_name)
+            .ok_or_else(|| EngineError::Unsupported(format!("model has no {pad_name} token")))?;
         let n_markers = tokens.iter().filter(|&&t| t == pad).count();
         if n_markers != images.len() {
             return Err(EngineError::Context(format!(
@@ -3200,8 +3218,13 @@ impl NativeEngine {
     ) -> Result<(), EngineError> {
         let n = tokens.len();
         let len_of = |sp: &ImageSpan| images[sp.image].main.len();
+        // Gemma: every image token takes its own plain RoPE position, so there is no offset.
+        let linear = self.cfg.image_linear_positions();
         // RoPE offset in effect at a position: images that end at or before it.
         let delta_at = |p: usize| -> i64 {
+            if linear {
+                return 0;
+            }
             spans
                 .iter()
                 .filter(|sp| sp.start + len_of(sp) <= p)
@@ -3221,7 +3244,14 @@ impl NativeEngine {
                     .map(|i| img.deepstack.iter().map(|t| t[i].as_slice()).collect())
                     .collect();
                 let rope: Vec<[i32; 3]> = range
-                    .map(|i| [start as i32, (start + (i / cols) as i64) as i32, (start + (i % cols) as i64) as i32])
+                    .map(|i| {
+                        if linear {
+                            let p = (sp.start + i) as i32;
+                            [p, p, p]
+                        } else {
+                            [start as i32, (start + (i / cols) as i64) as i32, (start + (i % cols) as i64) as i32]
+                        }
+                    })
                     .collect();
                 let last = sp.start + img.main.len() == n;
                 self.exec.forward_image_batch(

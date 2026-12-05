@@ -235,6 +235,8 @@ pub struct VkExec {
     /// Batched image prefill: DeepStack features as `[layer][token][n_embd]` and (t, h, w) ids per token.
     ds_batch_buf: Buffer,
     img_pos_buf: Buffer,
+    /// End position of a bidirectional image block being prefilled (see `ModelConfig::image_bidirectional`); 0 otherwise.
+    image_vis_end: u32,
     /// Set while an image batch is recorded: `x` already holds the embeddings, RoPE uses `img_pos_buf`.
     image_batch: Option<usize>,
     /// KV slot -> RoPE position offset (see `Executor::set_rope_delta`).
@@ -1096,6 +1098,7 @@ impl VkExec {
             ds_batch_buf: mk(cfg.n_deepstack.max(1) * pb * cfg.n_embd)?,
             img_pos_buf: mk(pb * 3)?,
             image_batch: None,
+            image_vis_end: 0,
             rope_delta: 0,
             pending_image: None,
             head_gate_buf,
@@ -1296,6 +1299,7 @@ impl Executor for VkExec {
         let ne = c.n_embd as u32;
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
+        rec.set_attn_vis_end(self.image_vis_end);
         rec.set_defer_barriers(true);
         self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All);
         for t in 0..n as u64 {
@@ -1345,6 +1349,7 @@ impl Executor for VkExec {
         let ne = c.n_embd as u32;
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
+        rec.set_attn_vis_end(self.image_vis_end);
         rec.set_defer_barriers(true);
         self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All);
         for t in 0..n as u64 {
@@ -1393,6 +1398,7 @@ impl Executor for VkExec {
         }
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
+        rec.set_attn_vis_end(self.image_vis_end);
         let mut idx = 0usize;
         for l in &self.layers {
             match &l.mixer {
@@ -1425,6 +1431,7 @@ impl Executor for VkExec {
         }
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
+        rec.set_attn_vis_end(self.image_vis_end);
         let mut idx = 0usize;
         for l in &self.layers {
             match &l.mixer {
@@ -1686,6 +1693,7 @@ impl Executor for VkExec {
 
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
+        rec.set_attn_vis_end(self.image_vis_end);
         rec.set_defer_barriers(true);
         for (b, s) in slots.iter().enumerate() {
             rec.embed(self.embd.ty, &self.embd.buf, s.token, &self.x, (b * c.n_embd) as u64, ne);
@@ -1973,7 +1981,8 @@ impl Executor for VkExec {
     ) -> Result<(), EngineError> {
         let ne = self.cfg.n_embd;
         let n_ds = self.cfg.n_deepstack;
-        if self.cfg.rope_sections.is_none()
+        let linear = self.cfg.image_linear_positions();
+        if (self.cfg.rope_sections.is_none() && !linear)
             || embds.len() != rope.len()
             || embds.len() != deepstack.len()
             || embds.iter().any(|e| e.len() != ne)
@@ -1981,7 +1990,8 @@ impl Executor for VkExec {
         {
             return Err(EngineError::Unsupported("image batch does not fit this model".into()));
         }
-        if embds.len() <= 1 || self.cfg.is_hybrid {
+        // Gemma has no single-token image path: a batch of one goes through the batched layer loop.
+        if !linear && (embds.len() <= 1 || self.cfg.is_hybrid) {
             for i in 0..embds.len() {
                 let last = i + 1 == embds.len();
                 self.forward_image_embd(
@@ -2002,7 +2012,20 @@ impl Executor for VkExec {
             return Err(EngineError::Context("page table exceeds GPU capacity".into()));
         }
         self.upload_pt(page_table)?;
-        let chunk_max = self.prefill_chunk.min(self.prefill_max).max(1);
+        // A bidirectional image block must be one batch: every token attends to keys written by the same pass.
+        let bidir = self.cfg.image_bidirectional();
+        if bidir && embds.len() > self.prefill_max {
+            return Err(EngineError::Context(format!(
+                "image of {} tokens exceeds this model's image limit of {} tokens",
+                embds.len(),
+                self.prefill_max
+            )));
+        }
+        let chunk_max = if bidir {
+            self.prefill_max
+        } else {
+            self.prefill_chunk.min(self.prefill_max).max(1)
+        };
         let mut offset = 0usize;
         while offset < embds.len() {
             let n = (embds.len() - offset).min(chunk_max);
@@ -2026,6 +2049,9 @@ impl Executor for VkExec {
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
             let last = offset + n == embds.len();
             self.image_batch = Some(n_ds);
+            if bidir {
+                self.image_vis_end = (pos0 + offset + n) as u32;
+            }
             let dummy = vec![0u32; n];
             let r = self.forward_batch_chunk(
                 &dummy,
@@ -2037,6 +2063,7 @@ impl Executor for VkExec {
                 None,
             );
             self.image_batch = None;
+            self.image_vis_end = 0;
             r?;
             offset += n;
         }
@@ -2119,6 +2146,7 @@ impl VkExec {
         };
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
+        rec.set_attn_vis_end(self.image_vis_end);
         let mut idx = 0usize;
         for l in &self.layers {
             let mut cp = |work: &Buffer, held: &Buffer| {
@@ -2816,6 +2844,7 @@ impl VkExec {
         let ne = c.n_embd as u32;
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
+        rec.set_attn_vis_end(self.image_vis_end);
         rec.set_defer_barriers(true);
         if let Some(tok) = token {
             rec.embed(self.embd.ty, &self.embd.buf, tok, &self.x, 0, ne);
@@ -3172,6 +3201,7 @@ impl VkExec {
             for li in 0..n_layer {
                 let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                 rec.set_attn_softcap(self.cfg.attn_softcap);
+                rec.set_attn_vis_end(self.image_vis_end);
                 rec.set_defer_barriers(true);
                 rec.set_attn_split(false);
                 self.record_batch_layers(&mut rec, chunk, pos0, false, li..li + 1, LastFfn::All);
@@ -3193,6 +3223,7 @@ impl VkExec {
         while split && n_layer - l0 > LAYERS_PER_SUBMIT {
             let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_attn_softcap(self.cfg.attn_softcap);
+            rec.set_attn_vis_end(self.image_vis_end);
             rec.set_defer_barriers(true);
             rec.set_attn_split(false);
             self.record_batch_layers(&mut rec, chunk, pos0, false, l0..l0 + LAYERS_PER_SUBMIT, LastFfn::All);
@@ -3201,6 +3232,7 @@ impl VkExec {
         }
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
+        rec.set_attn_vis_end(self.image_vis_end);
         rec.set_defer_barriers(true);
         // Gemma 4 decodes through this path with a batch of one: keep split-K attention for long contexts.
         rec.set_attn_split(chunk.len() == 1 && self.cfg.arch == "gemma4");
@@ -3290,6 +3322,10 @@ impl VkExec {
             }
             rec.barrier();
             self.maybe_inv_hadamard_embd(rec, batch);
+        }
+        if layers.start == 0 {
+            // Image rows (`x` uploaded, unscaled) take the per-layer token row of token 0, as llama.cpp does:
+            // `forward_image_batch` passes zeros as the chunk.
             if let Some(ple_tok) = &self.ple_tok {
                 // Gemma 4 per-layer inputs for every layer at once (see `ple_combine.comp`).
                 let d = c.per_layer_dim as u32;
@@ -3475,6 +3511,24 @@ impl VkExec {
                         );
                     } else if batch >= 16 {
                         rec.attention_prefill(
+                            &self.q,
+                            0,
+                            &self.kv,
+                            kv_off,
+                            self.pt_for(*sliding_window),
+                            0,
+                            &self.attn,
+                            0,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            pos0 as u32,
+                            *sliding_window,
+                            batch,
+                        );
+                    } else if self.image_vis_end > 0 {
+                        // A small bidirectional image block: the split-K decode kernels are causal only.
+                        rec.attention_batch(
                             &self.q,
                             0,
                             &self.kv,

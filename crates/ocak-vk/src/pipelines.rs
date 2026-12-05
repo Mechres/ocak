@@ -74,6 +74,8 @@ pub(crate) struct Pipelines {
     pub(crate) layernorm_rows: PipelineBundle,
     pub(crate) bias_act: PipelineBundle,
     pub(crate) rope_vision: PipelineBundle,
+    pub(crate) rope_vision_g4: PipelineBundle,
+    pub(crate) clamp: PipelineBundle,
     pub(crate) attention_bidir_64: PipelineBundle,
     pub(crate) attention_bidir_72: PipelineBundle,
     pub(crate) qmv_iq2_xxs: PipelineBundle,
@@ -209,6 +211,8 @@ impl Pipelines {
             &self.layernorm_rows,
             &self.bias_act,
             &self.rope_vision,
+            &self.rope_vision_g4,
+            &self.clamp,
             &self.attention_bidir_64,
             &self.attention_bidir_72,
             &self.qmv_iq2_xxs,
@@ -406,12 +410,12 @@ impl Pipelines {
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_wide.spv")),
                 "attention_wide",
                 4,
-                40,
+                44,
             )?,
             situ: bp(include_bytes!(concat!(env!("OUT_DIR"), "/situ.spv")), "situ", 2, 24)?,
             rope: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rope.spv")), "rope", 2, 36)?,
             kv_write: bp(include_bytes!(concat!(env!("OUT_DIR"), "/kv_write.spv")), "kv_write", 4, 28)?,
-            attention: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv")), "attention", 4, 40)?,
+            attention: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv")), "attention", 4, 44)?,
             attention_split: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_split.spv")),
                 "attention_split",
@@ -537,17 +541,24 @@ impl Pipelines {
             )?,
             bias_act: bp(include_bytes!(concat!(env!("OUT_DIR"), "/bias_act.spv")), "bias_act", 2, 16)?,
             rope_vision: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rope_vision.spv")), "rope_vision", 2, 16)?,
+            rope_vision_g4: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/rope_vision_g4.spv")),
+                "rope_vision_g4",
+                2,
+                20,
+            )?,
+            clamp: bp(include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")), "clamp", 1, 16)?,
             attention_bidir_64: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_bidir_64.spv")),
                 "attention_bidir_64",
                 2,
-                20,
+                32,
             )?,
             attention_bidir_72: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_bidir_72.spv")),
                 "attention_bidir_72",
                 2,
-                20,
+                32,
             )?,
             qmv_iq2_xxs: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_iq2_xxs.spv")), "qmv_iq2_xxs", 4, 24)?,
             qmv_iq2_xs: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_iq2_xs.spv")), "qmv_iq2_xs", 4, 24)?,
@@ -774,14 +785,14 @@ impl Pipelines {
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_prefill_128.spv")),
                 "attention_prefill_128",
                 4,
-                40,
+                44,
             )?,
             attention_prefill_128_f2: if has_mixed_dot {
                 Some(bp(
                     include_bytes!(concat!(env!("OUT_DIR"), "/attention_prefill_128_f2.spv")),
                     "attention_prefill_128_f2",
                     4,
-                    40,
+                    44,
                 )?)
             } else {
                 None
@@ -791,7 +802,7 @@ impl Pipelines {
                     include_bytes!(concat!(env!("OUT_DIR"), "/attention_prefill_256_f2.spv")),
                     "attention_prefill_256_f2",
                     4,
-                    40,
+                    44,
                 )?)
             } else {
                 None
@@ -800,13 +811,13 @@ impl Pipelines {
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_prefill_256.spv")),
                 "attention_prefill_256",
                 4,
-                40,
+                44,
             )?,
             attention_prefill_512: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_prefill_512.spv")),
                 "attention_prefill_512",
                 4,
-                40,
+                44,
             )?,
             argmax: bp(include_bytes!(concat!(env!("OUT_DIR"), "/argmax.spv")), "argmax", 3, 24)?,
             sum_splits: bp(include_bytes!(concat!(env!("OUT_DIR"), "/sum_splits.spv")), "sum_splits", 2, 16)?,

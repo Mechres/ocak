@@ -676,6 +676,14 @@ impl<'a> Recorder<'a> {
         self.attn_softcap = cap;
     }
 
+    /// Keys at positions below `end` become visible to every query of the attention dispatches recorded from now
+    /// on, also ahead of the query (a bidirectional image block ending at `end`); 0 restores causal attention.
+    /// Implemented by the plain and flash-prefill kernels; the split-K decode path ignores it (an image block is
+    /// always prefilled as one batch of at least 16 tokens).
+    pub fn set_attn_vis_end(&mut self, end: u32) {
+        self.attn_vis_end = end;
+    }
+
     pub fn attention(
         &mut self,
         q: &Buffer,
@@ -911,6 +919,7 @@ impl<'a> Recorder<'a> {
             pos,
             sliding_window,
             batch,
+            self.attn_vis_end,
         ];
         self.dispatch_raw(
             pipe,
@@ -952,6 +961,7 @@ impl<'a> Recorder<'a> {
             pos,
             sliding_window,
             self.attn_softcap.to_bits(),
+            self.attn_vis_end,
         ];
         assert!(head_dim <= 512, "attention_batch supports head_dim <= 512");
         let pipeline = if head_dim > 256 {
@@ -1000,6 +1010,7 @@ impl<'a> Recorder<'a> {
             pos0,
             sliding_window,
             self.attn_softcap.to_bits(),
+            self.attn_vis_end,
         ];
         self.dispatch_raw(
             &self.ctx.pipelines.attention_wide,
@@ -1051,6 +1062,7 @@ impl<'a> Recorder<'a> {
                 pos,
                 sliding_window,
                 self.attn_softcap.to_bits(),
+                self.attn_vis_end,
             ];
             let pipe = if head_dim > 256 {
                 &self.ctx.pipelines.attention_wide

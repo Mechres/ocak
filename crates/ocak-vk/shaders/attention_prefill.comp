@@ -51,6 +51,9 @@ layout(push_constant) uniform PC {
     uint pos0;
     uint sliding_window;
     uint n_tok;
+    // Keys at positions < vis_end are visible to every query, also ahead of it (the tokens of one image
+    // attend to each other in both directions: Gemma 3 / Gemma 4); 0 = plain causal.
+    uint vis_end;
 } pc;
 
 shared uint qs[R * HS];
@@ -99,6 +102,7 @@ void main() {
     uint qpos_b = pc.pos0 + tok_b;
     uint ntq = min(bq, pc.n_tok - q0);
     uint max_qpos = pc.pos0 + q0 + ntq - 1u;
+    uint max_kv = max(max_qpos, pc.vis_end > 0u ? pc.vis_end - 1u : 0u);
     uint min_qpos = pc.pos0 + q0;
     uint t_lo = (pc.sliding_window > 0u && min_qpos + 1u > pc.sliding_window) ? (min_qpos + 1u - pc.sliding_window) : 0u;
     t_lo = (t_lo / BK) * BK;
@@ -134,7 +138,7 @@ void main() {
     #define KV_ROW(t) (pc.layer_kv_off + ((pt[pc.pt_off + ((t) >> 4)] * 2u) * 16u + ((t) & 15u)) * row_words)
     #define LOAD_KV(T0, u) { \
         uint t_ = (T0) + s_key[u]; \
-        bool ok_ = s_ok[u] && t_ <= max_qpos; \
+        bool ok_ = s_ok[u] && t_ <= max_kv; \
         uint base_ = ok_ ? KV_ROW(t_) : 0u; \
         uint w_ = s_word[u] & 0x7FFFFFFFu; \
         bool hi_ = (s_word[u] >> 31) != 0u; \
@@ -147,7 +151,7 @@ void main() {
     uint pk[LPT];
     uint pv[LPT];
     for (uint u = 0u; u < LPT; u++) LOAD_KV(t_lo, u);
-    for (uint t0 = t_lo; t0 <= max_qpos; t0 += BK) {
+    for (uint t0 = t_lo; t0 <= max_kv; t0 += BK) {
         for (uint u = 0u; u < LPT; u++) {
             if (s_ok[u]) {
                 uint si = s_key[u] * HS + (tid + NT * u - s_key[u] * hhd);
@@ -157,7 +161,7 @@ void main() {
         }
         barrier();
         uint t1 = t0 + BK;
-        if (t1 <= max_qpos) {
+        if (t1 <= max_kv) {
             for (uint u = 0u; u < LPT; u++) LOAD_KV(t1, u);
         }
 
@@ -186,8 +190,8 @@ void main() {
         float tma = -1e30, tmb = -1e30;
         for (uint j = 0u; j < KP2; j++) {
             uint t = t0 + sub + 8u * j;
-            bool oka = valid_a && t <= qpos_a && (pc.sliding_window == 0u || qpos_a - t < pc.sliding_window);
-            bool okb = valid_b && t <= qpos_b && (pc.sliding_window == 0u || qpos_b - t < pc.sliding_window);
+            bool oka = valid_a && (t <= qpos_a ? (pc.sliding_window == 0u || qpos_a - t < pc.sliding_window) : t < pc.vis_end);
+            bool okb = valid_b && (t <= qpos_b ? (pc.sliding_window == 0u || qpos_b - t < pc.sliding_window) : t < pc.vis_end);
             sa[j] = oka ? sa[j] : -3.0e38;
             sb[j] = okb ? sb[j] : -3.0e38;
             tma = max(tma, sa[j]);

@@ -1192,9 +1192,56 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
+    /// Gemma 4 vision 2D RoPE on planar q rows (`[n][d]` at 0) and k rows (at `k_off`); `pos` holds (row, column).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_vision_g4(
+        &mut self,
+        qk: &Buffer,
+        pos: &Buffer,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+        d: u32,
+        freq_base: f32,
+        k_off: u32,
+    ) {
+        let pc = [n_heads, head_dim, d, freq_base.to_bits(), k_off];
+        self.dispatch_raw(
+            &self.ctx.pipelines.rope_vision_g4,
+            &[qk.buf, pos.buf],
+            bytemuck::cast_slice(&pc),
+            2 * n_heads,
+            n_tokens,
+            1,
+        );
+    }
+    /// In-place `y = clamp(y, lo, hi)` over `n` elements from `off`.
+    pub fn clamp(&mut self, y: &Buffer, off: u64, n: u32, lo: f32, hi: f32) {
+        let pc = [off_u32(off), n, lo.to_bits(), hi.to_bits()];
+        let (gx, gy) = groups_1d(n, 256);
+        self.dispatch_raw(&self.ctx.pipelines.clamp, &[y.buf], bytemuck::cast_slice(&pc), gx, gy, 1);
+    }
     /// Bidirectional flash attention over fused qkv rows (`head_dim` 64 or 72).
     pub fn attention_bidir(&mut self, qkv: &Buffer, out: &Buffer, n: u32, n_heads: u32, head_dim: u32, d: u32, scale: f32) {
-        let pc = [n, n_heads, head_dim, d, scale.to_bits()];
+        self.attention_bidir_strided(qkv, out, n, n_heads, head_dim, d, scale, 3 * d, d, 2 * d);
+    }
+    /// `attention_bidir` with explicit addressing: row `s` of q / k / v starts at `s * rs` (+ `k_off` / `v_off`),
+    /// e.g. planar `[3][n][d]` blocks: `rs = d`, `k_off = n * d`, `v_off = 2 * n * d`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_bidir_strided(
+        &mut self,
+        qkv: &Buffer,
+        out: &Buffer,
+        n: u32,
+        n_heads: u32,
+        head_dim: u32,
+        d: u32,
+        scale: f32,
+        rs: u32,
+        k_off: u32,
+        v_off: u32,
+    ) {
+        let pc = [n, n_heads, head_dim, d, scale.to_bits(), rs, k_off, v_off];
         let pipe = match head_dim {
             64 => &self.ctx.pipelines.attention_bidir_64,
             72 => &self.ctx.pipelines.attention_bidir_72,

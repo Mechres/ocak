@@ -33,8 +33,8 @@ pub struct ServerConfig {
     pub kv_pages: Option<usize>,
     pub api_key: Option<String>,
     pub allow_remote_host: bool,
-    /// Serve Qwen3-VL models (a decoder with a vision `mmproj` next to it) with the native engine, with image
-    /// input. Off (`OCAK_NATIVE_VISION=0`): they stay on the llama-server bridge.
+    /// Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4: a decoder with a vision `mmproj` next to it) with the
+    /// native engine, with image input. Off (`OCAK_NATIVE_VISION=0`): they stay on the llama-server bridge.
     pub native_vision: bool,
     /// Upper bound on the decoder tokens one image may take (larger images are scaled down).
     pub vision_max_tokens: usize,

@@ -132,11 +132,12 @@ pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
 }
 
 impl AppState {
-    /// The vision projector of a Qwen3-VL decoder that the native engine serves with image input
-    /// (`native_vision` on, a `qwen3vl_merger` mmproj in the same directory, not the ASR model).
+    /// The vision projector of a decoder that the native engine serves with image input (`native_vision` on, a
+    /// projector of the model's family in the same directory: `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
+    /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3; not the ASR model).
     pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
         if !self.cfg.native_vision
-            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp")
+            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp" | "gemma3" | "gemma4")
             || e.is_mmproj
             || e.id.to_lowercase().contains("asr")
         {
@@ -163,8 +164,13 @@ impl AppState {
             .filter(|m| m.is_mmproj && m.path.parent() == Some(dir))
             .filter(|m| {
                 ocak_gguf::GgufFile::open(&m.path).ok().is_some_and(|g| {
-                    g.get_str("clip.projector_type") == Some("qwen3vl_merger")
-                        && width.is_none_or(|w| g.get_u64("clip.vision.projection_dim").is_none_or(|d| d == w))
+                    let ty = g.get_str("clip.vision.projector_type").or_else(|| g.get_str("clip.projector_type"));
+                    let family = match e.arch.as_str() {
+                        "gemma4" => matches!(ty, Some("gemma4v" | "gemma4uv")),
+                        "gemma3" => ty == Some("gemma3"),
+                        _ => ty == Some("qwen3vl_merger"),
+                    };
+                    family && width.is_none_or(|w| g.get_u64("clip.vision.projection_dim").is_none_or(|d| d == w))
                 })
             })
             .collect();
@@ -251,7 +257,8 @@ impl AppState {
                     todo.iter()
                         .map(|(i, bytes)| {
                             let (rgb, w, h) = crate::vision::decode_rgb(bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                            let (chw, ph, pw) = ocak_engine::vision::preprocess(&rgb, w, h, max_tokens)
+                            let (chw, ph, pw) = enc
+                                .preprocess(&rgb, w, h, max_tokens)
                                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
                             enc.encode(&chw, ph, pw).map(|e| (*i, Arc::new(e))).map_err(|e| {
                                 if e.is_device_lost() {

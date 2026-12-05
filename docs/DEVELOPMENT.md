@@ -131,6 +131,13 @@ Decided against, or not possible here, with the reason:
   benchmarks' tuning. Not done.
 - **Vision (Qwen3-VL)**: image requests skip MTP drafting (prompt-lookup speculation and slot batching work), and the GPU vision encoder is built for
   64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See docs/VISION-PLAN.md.
+- **Vision (Gemma 3 / Gemma 4)**: `vision_gemma.rs` (CPU reference for the `gemma4v`, `gemma4uv` and `gemma3`
+  projectors, checked against llama.cpp `llama-mtmd-debug` to 0.005-0.03 % of the checksum) and `vision_gemma_vk.rs`
+  (the transformer blocks on Vulkan; patch embedding, pooling and projection stay on the CPU). Image tokens take plain
+  RoPE positions; on Gemma 3 and Gemma 4 12B+ they attend to each other in both directions (`vis_end` in the
+  prefill attention kernels on Vulkan and HIP, llama.cpp `mtmd_decode_use_non_causal`), so one image must be a
+  single prefill batch and is capped at 256 tokens. Gemma 4 image rows take the per-layer token row of token 0, as
+  llama.cpp does. Not done: the CPU executor (image requests fail there), the Gemma 4 audio tower.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are
@@ -146,7 +153,7 @@ Decided against, or not possible here, with the reason:
   global heads use `attention_wide.comp` (the plain attention kernel with 8 register slots per lane, one workgroup
   per head and token). The attention scale 1.0 is folded into the query-norm weights at load. Verified against
   llama.cpp (logit cosine > 0.9987, greedy text, tokenizer incl. the new `gemma4` BPE, sliding window past 512
-  tokens). Image/audio towers are not wired.
+  tokens). Image input works (see the Gemma vision entry below); the audio tower is not wired.
   26B-A4B (MoE: a dense MLP next to 128 fused gate|up experts, scaled-norm router, per-expert output scales) uses
   the Qwen3-MoE expert machinery (experts of the last N layers in host memory, grouped matmuls with VRAM staging):
   ~33 tok/s decode on the 12 GB card, same greedy text as llama.cpp up to near-ties; it needs Q5_1 (added to the
@@ -155,7 +162,7 @@ Decided against, or not possible here, with the reason:
   model): ~2.6 tok/s here, output identical to llama.cpp.
 - **Gemma 3**: 1B and 4B are verified against llama.cpp (greedy text, logits, sliding window past 1024 tokens,
   tokenizer, chat template). 27B is supported too (its query scale `1/sqrt(n_embd/n_head)` is folded into the
-  query-norm weights at load; ~3.5 tok/s here with half the weights in host memory); the vision tower of the 4B+ models is not wired. On HIP prompt-lookup drafts are off for
+  query-norm weights at load; ~3.5 tok/s here with half the weights in host memory); the 4B+ models take images (see below). On HIP prompt-lookup drafts are off for
   models with post-norms (Gemma, LFM3): the decode path fuses post-norm + residual + norm + Q8 quantize and the
   batched verify pass does not reproduce it bit for bit, so drafts would not be lossless. Vulkan has no such gap.
 - **Intel and NVIDIA GPUs**: never run (no hardware here). The Vulkan path pins subgroup sizes, which is

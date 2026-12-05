@@ -4,8 +4,15 @@
 use base64::Engine as _;
 use serde_json::Value;
 
-/// What the model's chat template puts where an image goes; the engine expands the pad token.
-pub(crate) const IMAGE_MARKER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+/// What goes where an image is (the layout of llama.cpp `mtmd`); the engine expands the pad token
+/// (`ocak_engine::engine::image_pad_token`) to one token per image embedding.
+pub(crate) fn image_marker(arch: &str) -> &'static str {
+    match arch {
+        "gemma4" => "<|image><|image|><image|>",
+        "gemma3" => "<start_of_image><image_soft_token><end_of_image>",
+        _ => "<|vision_start|><|image_pad|><|vision_end|>",
+    }
+}
 /// Stands for an image in message text until the prompt is rendered. Message text is fenced against special
 /// tokens (`LITERAL_OPEN`..`LITERAL_CLOSE`), so the real marker has to be spliced in outside the fence; this
 /// private-use character survives the fencing, and is stripped from client text so it cannot be forged.
@@ -13,9 +20,9 @@ pub(crate) const IMAGE_PLACEHOLDER: char = '\u{E002}';
 
 /// Replaces the placeholders of a rendered prompt by the real image markers (closing and reopening the
 /// literal fence around them).
-pub(crate) fn splice_markers(prompt: &str) -> String {
+pub(crate) fn splice_markers(prompt: &str, arch: &str) -> String {
     use ocak_tok::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
-    prompt.replace(IMAGE_PLACEHOLDER, &format!("{LITERAL_CLOSE}{IMAGE_MARKER}{LITERAL_OPEN}"))
+    prompt.replace(IMAGE_PLACEHOLDER, &format!("{LITERAL_CLOSE}{}{LITERAL_OPEN}", image_marker(arch)))
 }
 
 /// Placeholders for the tool tags the server writes into messages (Hermes / Qwen XML dialects). Message text is

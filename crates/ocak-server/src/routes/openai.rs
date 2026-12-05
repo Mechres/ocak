@@ -438,7 +438,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
     let n_image_markers = prompt.chars().filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER).count();
     if vision_model {
-        prompt = crate::vision::splice_markers(&prompt);
+        prompt = crate::vision::splice_markers(&prompt, &entry.arch);
     }
     // A template that only thinks when asked (Qwen3.5) gets its reasoning block opened whenever thinking is on,
     // which is the default, as the model's own template would. Structured output (json_mode) answers directly.

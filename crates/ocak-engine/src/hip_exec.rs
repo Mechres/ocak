@@ -204,6 +204,8 @@ pub struct HipExec {
     img_pos_buf: HipBuffer,
     /// Set while an image batch runs: number of DeepStack layers to add.
     image_n_ds: Option<usize>,
+    /// End position of a bidirectional image block being prefilled (see `ModelConfig::image_bidirectional`); 0 otherwise.
+    image_vis_end: u32,
     graph_argmax: Option<HipGraphExec>,
     graph_logits: Option<HipGraphExec>,
     graph_embd: Option<HipGraphExec>,
@@ -984,6 +986,7 @@ impl HipExec {
             },
             img_pos_buf: ctx.alloc_buffer(pb * 12).map_err(|e| EngineError::Backend(e.to_string()))?,
             image_n_ds: None,
+            image_vis_end: 0,
             graph_argmax: None,
             graph_logits: None,
             graph_embd: None,
@@ -1126,7 +1129,12 @@ impl HipExec {
 
     /// Applies the input-embedding scale (Gemma) and the inverse Hadamard (Prism) after an embedding lookup.
     fn maybe_inv_hadamard_embd(&self, s: &HipStream, batch: u32) -> Result<(), ocak_hip::HipError> {
-        if self.cfg.embd_scale != 1.0 {
+        self.embd_post(s, batch, true)
+    }
+
+    /// `maybe_inv_hadamard_embd`; `scale`: false for image embeddings, which the model takes unscaled.
+    fn embd_post(&self, s: &HipStream, batch: u32, scale: bool) -> Result<(), ocak_hip::HipError> {
+        if scale && self.cfg.embd_scale != 1.0 {
             self.ops.scale(s, &self.x, self.cfg.embd_scale, batch * self.cfg.n_embd as u32)?;
         }
         if self.embd_inv_hadamard {
@@ -1777,7 +1785,7 @@ impl HipExec {
                             self.q8_kv,
                         )?;
                     }
-                    if (snap_after || self.cfg.arch == "gemma4") && batch <= MAX_VERIFY {
+                    if (snap_after || self.cfg.arch == "gemma4") && batch <= MAX_VERIFY && self.image_vis_end == 0 {
                         // Use the exact same 8-way split-K attention + merge as 1-token decode
                         // so MTP verify is bitwise-identical to single-token decode.
                         let row_bytes = (nh as usize) * (hd as usize) * 4;
@@ -1805,7 +1813,7 @@ impl HipExec {
                             )?;
                         }
                     } else {
-                        ops.attention_prefill_or_meta(
+                        ops.attention_prefill_vis(
                             s,
                             &self.q,
                             &self.kv,
@@ -1820,6 +1828,7 @@ impl HipExec {
                             *sliding_window,
                             b,
                             self.q8_kv,
+                            self.image_vis_end,
                         )?;
                     }
 
@@ -2891,7 +2900,8 @@ impl Executor for HipExec {
     ) -> Result<(), EngineError> {
         let ne = self.cfg.n_embd;
         let n_ds = self.cfg.n_deepstack;
-        if self.cfg.rope_sections.is_none()
+        let linear = self.cfg.image_linear_positions();
+        if (self.cfg.rope_sections.is_none() && !linear)
             || self.cfg.is_hybrid
             || self.ds_bufs.len() != n_ds
             || embds.len() != rope.len()
@@ -2901,9 +2911,17 @@ impl Executor for HipExec {
         {
             return Err(EngineError::Unsupported("image batch does not fit this model".into()));
         }
+        let n = embds.len();
+        // A bidirectional image block must be one batch: every token attends to keys written by the same pass.
+        let bidir = self.cfg.image_bidirectional();
+        if bidir && n > self.prefill_batch {
+            return Err(EngineError::Context(format!(
+                "image of {n} tokens exceeds this model's image limit of {} tokens",
+                self.prefill_batch
+            )));
+        }
         self.sync_page_table(page_table)?;
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
-        let n = embds.len();
         let mut offset = 0usize;
         while offset < n {
             let end = (offset + self.prefill_batch).min(n);
@@ -2924,10 +2942,18 @@ impl Executor for HipExec {
             self.img_pos_buf
                 .upload_at(0, bytemuck::cast_slice(&rope[offset..end]))
                 .map_err(map_e)?;
-            self.maybe_inv_hadamard_embd(&self.stream, cnt as u32).map_err(map_e)?;
+            self.embd_post(&self.stream, cnt as u32, false).map_err(map_e)?;
+            if self.ple_tok.is_some() {
+                // Gemma 4: image rows take the per-layer token row of token 0, as llama.cpp does.
+                self.toks_buf.upload_at(0, bytemuck::cast_slice(&vec![0u32; cnt])).map_err(map_e)?;
+            }
             self.image_n_ds = Some(n_ds);
+            if bidir {
+                self.image_vis_end = (pos0 + end) as u32;
+            }
             let r = self.run_layers_prefill(&self.stream, pos0 + offset, false, cnt, false);
             self.image_n_ds = None;
+            self.image_vis_end = 0;
             r.map_err(map_e)?;
             if is_last && (out.logits || out.hidden) {
                 let last_off = (cnt - 1) * ne * 4;

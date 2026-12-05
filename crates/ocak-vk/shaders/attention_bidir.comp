@@ -4,7 +4,9 @@
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer QKV { float qkv[]; };
 layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
-layout(push_constant) uniform PC { uint n; uint n_heads; uint head_dim; uint d; float scale; } pc;
+// Row s of q / k / v starts at s * rs (+ k_off / v_off): fused [t][q | k | v] rows have rs = 3d, k_off = d,
+// v_off = 2d; planar [3][n][d] blocks have rs = d, k_off = n * d, v_off = 2 * n * d.
+layout(push_constant) uniform PC { uint n; uint n_heads; uint head_dim; uint d; float scale; uint rs; uint k_off; uint v_off; } pc;
 // HD (head width, a multiple of 8) is a compile-time constant: the per-thread accumulators stay in registers.
 #ifndef HD
 #define HD 64
@@ -17,7 +19,7 @@ void main() {
     uint head = gl_WorkGroupID.x;
     uint q0 = gl_WorkGroupID.y * 16u;
     uint t = gl_LocalInvocationID.x;
-    uint stride = 3u * pc.d;
+    uint stride = pc.rs;
     const uint hd = HD;
     for (uint idx = t; idx < 16u * hd; idx += 128u) {
         uint qi = idx / hd;
@@ -40,7 +42,7 @@ void main() {
             uint kj = idx / hd;
             uint di = idx % hd;
             uint s = kt * 64u + kj;
-            KV[kj][di] = s < pc.n ? qkv[s * stride + pc.d + head * hd + di] : 0.0;
+            KV[kj][di] = s < pc.n ? qkv[s * stride + pc.k_off + head * hd + di] : 0.0;
         }
         barrier();
         float sc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -62,7 +64,7 @@ void main() {
             uint kj = idx / hd;
             uint di = idx % hd;
             uint s = kt * 64u + kj;
-            KV[kj][di] = s < pc.n ? qkv[s * stride + 2u * pc.d + head * hd + di] : 0.0;
+            KV[kj][di] = s < pc.n ? qkv[s * stride + pc.v_off + head * hd + di] : 0.0;
         }
         barrier();
         for (uint j = 0u; j < 64u; ++j) {

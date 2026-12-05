@@ -1,0 +1,11 @@
+#version 460
+// y[off + i] = clamp(y[off + i], lo, hi) over n elements (Gemma 4 vision `Gemma4ClippableLinear` bounds).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint off; uint n; float lo; float hi; } pc;
+void main() {
+    // 2-D grid when n / 256 workgroups exceed the 65535 per-dimension limit (see `Recorder::groups_1d`).
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u);
+    if (i >= pc.n) return;
+    y[pc.off + i] = clamp(y[pc.off + i], pc.lo, pc.hi);
+}

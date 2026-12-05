@@ -219,6 +219,18 @@ impl ModelConfig {
         self.n_head_kv * self.head_dim
     }
 
+    /// Image tokens of this decoder take plain RoPE positions (one per token) instead of Qwen-VL's
+    /// multimodal (t, h, w) ids: the Gemma families.
+    pub fn image_linear_positions(&self) -> bool {
+        matches!(self.arch.as_str(), "gemma3" | "gemma4")
+    }
+
+    /// The tokens of one image attend to each other in both directions (llama.cpp `mtmd_decode_use_non_causal`):
+    /// Gemma 3, and Gemma 4 except E2B / E4B (widths 1536 / 2560), which keep causal attention.
+    pub fn image_bidirectional(&self) -> bool {
+        self.arch == "gemma3" || (self.arch == "gemma4" && !matches!(self.n_embd, 1536 | 2560))
+    }
+
     /// `(n_head_kv, head_dim)` of every KV-writing attention layer, indexed by `kv_layer_idx`. Gemma 4 mixes
     /// 8 x 256 sliding-window layers with 1 x 512 global ones; every other model has one geometry throughout.
     pub fn kv_layer_dims(&self) -> Vec<(usize, usize)> {

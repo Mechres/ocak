@@ -133,7 +133,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
     let n_image_markers = prompt.chars().filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER).count();
     if vision_model {
-        prompt = crate::vision::splice_markers(&prompt);
+        prompt = crate::vision::splice_markers(&prompt, &entry.arch);
     }
     if think_opened {
         prompt.push_str("<think>\n");

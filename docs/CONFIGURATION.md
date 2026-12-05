@@ -12,8 +12,8 @@
 | `--presets FILE` | `<models-dir>/models-preset.ini` | Per-model presets (below). |
 | `--sleep-idle-seconds N` | `120` | Unload an idle model and release the GPU after N seconds (`0`: use `sleep-idle-seconds` from the preset file's `[*]` section, else 120). |
 | `--max-ctx N` | `16384` | Context window per request. Clamped per model to its training context and to the VRAM free at load time. |
-| `--native-vision BOOL` | true | Serve Qwen3-VL models (decoder + `mmproj` in the same directory) with the native engine, with image input; `false` keeps them on the llama-server bridge. See SERVER.md. Also `OCAK_NATIVE_VISION`. |
-| `--vision-max-tokens N` | 512 | Most decoder tokens one image may take. Also `OCAK_VISION_MAX_TOKENS`. |
+| `--native-vision BOOL` | true | Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4: decoder + `mmproj` in the same directory) with the native engine, with image input; `false` keeps them on the llama-server bridge. See SERVER.md. Also `OCAK_NATIVE_VISION`. |
+| `--vision-max-tokens N` | 512 | Most decoder tokens one image may take (Gemma 4: at least 70; Gemma 3 and Gemma 4 12B+ at most 256). Also `OCAK_VISION_MAX_TOKENS`. |
 | `--kv-pages N` | twice the context | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On Vulkan the pool is capped so that one KV buffer stays under 4 GiB (a larger buffer cannot be addressed and silently produces garbage), so the default of twice the context is reduced for large contexts on models with big KV per token (Qwen3-4B at 32k: 3185 pages instead of 4096). Also `OCAK_KV_PAGES`. |
 | `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |
 | `--api-key KEY` | — | Require this key on `/v1/*` and `/metrics`. Also `OCAK_API_KEY`. |

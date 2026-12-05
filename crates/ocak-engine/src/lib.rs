@@ -19,6 +19,9 @@ pub mod sampler;
 pub mod stop;
 pub mod swa_pool;
 pub mod vision;
+pub mod vision_gemma;
+#[cfg(feature = "vulkan")]
+pub mod vision_gemma_vk;
 #[cfg(feature = "vulkan")]
 pub mod vision_vk;
 #[cfg(feature = "vulkan")]

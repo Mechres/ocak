@@ -26,6 +26,8 @@ layout(push_constant) uniform PC {
     uint pos;
     uint sliding_window;
     float softcap;
+    // Keys at positions < vis_end are visible also ahead of the query (bidirectional image tokens); 0 = causal.
+    uint vis_end;
 } pc;
 
 shared float sm_m[NG];
@@ -75,7 +77,8 @@ void main() {
     float l = 0.0;
 
     uint t_start = (pc.sliding_window > 0u && pos >= pc.sliding_window) ? (pos + 1u - pc.sliding_window) : 0u;
-    for (uint t = t_start + g; t <= pos; t += NG) {
+    uint t_end = (pc.vis_end > pos + 1u) ? pc.vis_end - 1u : pos;
+    for (uint t = t_start + g; t <= t_end; t += NG) {
         uint page = pt[pc.pt_off + (t >> 4)];
         uint slot = t & 15u;
         uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + kvh * head_words;

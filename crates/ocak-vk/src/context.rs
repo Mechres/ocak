@@ -862,6 +862,7 @@ impl VkContext {
             mmq: mmq_enabled(),
             flash_attn: true,
             attn_softcap: 0.0,
+            attn_vis_end: 0,
         })
     }
 }

@@ -64,6 +64,8 @@ fn main() {
         "layernorm_rows",
         "bias_act",
         "rope_vision",
+        "rope_vision_g4",
+        "clamp",
         "qmv_iq2_xxs",
         "qmv_iq2_xs",
         "qmv_iq2_s",

@@ -23,6 +23,8 @@ pub struct Recorder<'a> {
     /// Gemma 2 attention-logit soft-cap (`cap * tanh(score / cap)`); 0 disables it. Pushed to the plain and split
     /// attention shaders; the flash-style prefill kernel does not implement it, so prefill falls back to the plain one.
     pub(crate) attn_softcap: f32,
+    /// See `set_attn_vis_end` (0 = causal).
+    pub(crate) attn_vis_end: u32,
 }
 
 #[inline]

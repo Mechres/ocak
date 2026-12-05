@@ -1,0 +1,28 @@
+#version 460
+// Gemma 4 vision 2D RoPE on planar q / k rows ([t][d], k at k_off): each head's first half rotates NeoX-style
+// (pairs (i, i + head_dim/4)) with the patch column, its second half with the patch row; theta_i = p * base^(-i / (head_dim/4)).
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer QK { float x[]; };
+layout(set = 0, binding = 1) readonly buffer P { uint pos[]; };   // [t][2] = row, column
+layout(push_constant) uniform PC { uint n_heads; uint head_dim; uint d; float freq_base; uint k_off; } pc;
+void main() {
+    uint slot = gl_WorkGroupID.x;      // 0..n_heads-1: q heads, n_heads..2*n_heads-1: k heads
+    uint tok = gl_WorkGroupID.y;
+    uint half_hd = pc.head_dim / 2u;
+    uint quarter = pc.head_dim / 4u;
+    uint head = slot < pc.n_heads ? slot : slot - pc.n_heads;
+    uint base = (slot < pc.n_heads ? 0u : pc.k_off) + tok * pc.d + head * pc.head_dim;
+    for (uint p = gl_LocalInvocationID.x; p < half_hd; p += 64u) {
+        uint hf = p / quarter;
+        uint i = p - hf * quarter;
+        uint pp = hf == 0u ? pos[2u * tok + 1u] : pos[2u * tok];
+        float theta = float(pp) * pow(pc.freq_base, -float(i) / float(quarter));
+        float c = cos(theta);
+        float s = sin(theta);
+        uint a = base + hf * half_hd + i;
+        float x0 = x[a];
+        float x1 = x[a + quarter];
+        x[a] = x0 * c - x1 * s;
+        x[a + quarter] = x0 * s + x1 * c;
+    }
+}

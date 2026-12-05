@@ -78,11 +78,11 @@ request.
 **Seed, `n`, images.** `seed` (chat and completions) makes sampled replies reproducible. `n` (1-16,
 non-streaming only) returns several choices, run as concurrent requests with seeds `seed`, `seed + 1`,
 ...; `n > 1` with `stream` is rejected. Image parts in messages (`image_url`, `input_image`, Anthropic
-`image`) get a 400 on native models instead of being dropped silently, except Qwen3-VL (below); bridged models
+`image`) get a 400 on native models instead of being dropped silently, except vision models (below); bridged models
 still receive them.
 
-**Images (Qwen3-VL, native).** A Qwen3-VL decoder that has its vision `mmproj-*.gguf` in the same directory is
-served by the native engine with image input (on by default; `--native-vision false` / `OCAK_NATIVE_VISION=0`
+**Images (Qwen3-VL, Qwen4, Gemma 3, Gemma 4; native).** A decoder that has its vision `mmproj-*.gguf` in the same
+directory is served by the native engine with image input (on by default; `--native-vision false` / `OCAK_NATIVE_VISION=0`
 keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP or the CPU (`--backend`); the vision encoder runs
 on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up) and
 its output is cached per image; the KV pages of a prompt with an image are cached as well (keyed by the picture's
@@ -90,8 +90,16 @@ content), so a conversation that keeps sending the same picture pays once. Image
 `base64` source; remote URLs are refused (400) rather than fetched. PNG and JPEG, up to 8 images per request.
 Each image is scaled (aspect ratio kept, sides multiples of 32) to at most `--vision-max-tokens` decoder tokens
 (default 512), so latency is bounded; streaming, `n`, sampling and stop sequences work as for text. Image
-requests skip speculation and slot batching. Output matches `llama-mtmd-cli` for greedy
-decoding on the same image.
+requests skip MTP drafting. Output matches `llama-mtmd-cli` for greedy decoding on the same image.
+
+The projector has to belong to the model's family (`qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` / `gemma4uv`
+for Gemma 4, `gemma3` for Gemma 3) and end in its embedding width, so several projectors can share a folder.
+Gemma 4 images keep their aspect ratio in 48-pixel blocks, between 70 tokens and `--vision-max-tokens`; Gemma 3
+always uses 896 x 896 (256 tokens, stretched like the transformers processor; llama.cpp letterboxes instead).
+On Gemma 3 and on Gemma 4 12B and larger the tokens of one image attend to each other in both directions, so an
+image is prefilled as one batch and is capped at 256 tokens there. The Gemma 4 E2B / E4B and Gemma 3 encoders
+run on Vulkan (Gemma 3: about 2 s per image, 55 s on the CPU); the Gemma 4 12B+ embedder has no transformer and runs
+on the CPU in well under 0.1 s.
 
 **Length.** Without `max_tokens`, generation runs until the model stops or the context is full.
 A conversation longer than the context window is trimmed on the OpenAI routes: the system

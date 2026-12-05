@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 const PATCH_TAPS: usize = 3 * 16 * 16;
 
-fn gelu_tanh(x: f32) -> f32 {
+pub(crate) fn gelu_tanh(x: f32) -> f32 {
     const C: f32 = 0.797_884_6; // sqrt(2/pi)
     0.5 * x * (1.0 + (C * x * (1.0 + 0.044_715 * x * x)).tanh())
 }
@@ -231,33 +231,7 @@ impl Qwen3VlEncoder {
     /// `y = x W^T + b` for `n` rows of `x` (`[n][k]` flat) -> `[n][m]` flat. Every weight row is dequantised once
     /// and used for all `n` inputs, so the weights are read from memory once per call instead of once per token.
     fn linear(&self, l: &Linear, x: &[f32], n: usize) -> Vec<f32> {
-        let (k, m) = (l.w.n_cols(), l.w.n_rows());
-        debug_assert_eq!(x.len(), n * k);
-        let data = self.g.tensor_data(&l.w);
-        let rb = l.w.row_bytes();
-        const RB: usize = 4; // weight rows per task
-        let mut out_t = vec![0f32; m * n]; // [m][n], transposed afterwards
-        out_t.par_chunks_mut(RB * n).enumerate().for_each(|(ci, chunk)| {
-            let r0 = ci * RB;
-            let rows = chunk.len() / n;
-            let mut buf = vec![0f32; rows * k];
-            for j in 0..rows {
-                dequantize_row(l.w.ty, &data[(r0 + j) * rb..(r0 + j + 1) * rb], &mut buf[j * k..(j + 1) * k], k);
-            }
-            for t in 0..n {
-                let xt = &x[t * k..(t + 1) * k];
-                for j in 0..rows {
-                    chunk[j * n + t] = dot(&buf[j * k..(j + 1) * k], xt);
-                }
-            }
-        });
-        let mut y = vec![0f32; n * m];
-        y.par_chunks_mut(m).enumerate().for_each(|(t, row)| {
-            for (r, v) in row.iter_mut().enumerate() {
-                *v = out_t[r * n + t] + l.b[r];
-            }
-        });
-        y
+        linear_rows(&self.g, &l.w, Some(&l.b), x, n)
     }
 
     fn norm_rows(&self, x: &[f32], width: usize, w: &[f32], b: &[f32]) -> Vec<f32> {
@@ -451,6 +425,39 @@ impl Qwen3VlEncoder {
     }
 }
 
+/// `y = x W^T (+ b)` for `n` rows of `x` (`[n][k]` flat) -> `[n][m]` flat, `W` a GGUF tensor of `m` rows of `k`.
+/// Every weight row is dequantised once and used for all `n` inputs, so the weights are read from memory once
+/// per call instead of once per token.
+pub(crate) fn linear_rows(g: &GgufFile, w: &TensorInfo, b: Option<&[f32]>, x: &[f32], n: usize) -> Vec<f32> {
+    let (k, m) = (w.n_cols(), w.n_rows());
+    debug_assert_eq!(x.len(), n * k);
+    let data = g.tensor_data(w);
+    let rb = w.row_bytes();
+    const RB: usize = 4; // weight rows per task
+    let mut out_t = vec![0f32; m * n]; // [m][n], transposed afterwards
+    out_t.par_chunks_mut(RB * n).enumerate().for_each(|(ci, chunk)| {
+        let r0 = ci * RB;
+        let rows = chunk.len() / n;
+        let mut buf = vec![0f32; rows * k];
+        for j in 0..rows {
+            dequantize_row(w.ty, &data[(r0 + j) * rb..(r0 + j + 1) * rb], &mut buf[j * k..(j + 1) * k], k);
+        }
+        for t in 0..n {
+            let xt = &x[t * k..(t + 1) * k];
+            for j in 0..rows {
+                chunk[j * n + t] = dot(&buf[j * k..(j + 1) * k], xt);
+            }
+        }
+    });
+    let mut y = vec![0f32; n * m];
+    y.par_chunks_mut(m).enumerate().for_each(|(t, row)| {
+        for (r, v) in row.iter_mut().enumerate() {
+            *v = out_t[r * n + t] + b.map_or(0.0, |b| b[r]);
+        }
+    });
+    y
+}
+
 /// Dot product, AVX2 + FMA when the CPU has them.
 #[inline]
 pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -492,11 +499,32 @@ pub enum VisionEncoder {
     Cpu(Box<Qwen3VlEncoder>),
     #[cfg(feature = "vulkan")]
     Vk(Box<crate::vision_vk::Qwen3VlVkEncoder>),
+    GemmaCpu(Box<crate::vision_gemma::GemmaVisionEncoder>),
+    #[cfg(feature = "vulkan")]
+    GemmaVk(Box<crate::vision_gemma_vk::GemmaVkEncoder>),
 }
 
 impl VisionEncoder {
     /// `gpu`: try the Vulkan encoder first (any failure to set it up falls back to the CPU one).
     pub fn load(mmproj_path: impl AsRef<Path>, gpu: bool) -> Result<Self, EngineError> {
+        let is_gemma = GgufFile::open(mmproj_path.as_ref())
+            .ok()
+            .is_some_and(|g| crate::vision_gemma::GemmaVisionEncoder::kind_of(&g).is_some());
+        if is_gemma {
+            #[cfg(feature = "vulkan")]
+            if gpu {
+                match crate::vision_gemma_vk::GemmaVkEncoder::load(mmproj_path.as_ref()) {
+                    Ok(e) => return Ok(Self::GemmaVk(Box::new(e))),
+                    // The Gemma 4 12B+ embedder has no transformer: it always runs on the CPU.
+                    Err(EngineError::Unsupported(m)) if m.contains("gemma4uv") => {}
+                    Err(e) => eprintln!("ocak: Vulkan vision encoder unavailable ({e}); using the CPU encoder"),
+                }
+            }
+            let _ = gpu;
+            return Ok(Self::GemmaCpu(Box::new(crate::vision_gemma::GemmaVisionEncoder::load(
+                mmproj_path,
+            )?)));
+        }
         #[cfg(feature = "vulkan")]
         if gpu {
             match crate::vision_vk::Qwen3VlVkEncoder::load(mmproj_path.as_ref()) {
@@ -513,14 +541,28 @@ impl VisionEncoder {
             Self::Cpu(e) => e.encode(chw, h, w),
             #[cfg(feature = "vulkan")]
             Self::Vk(e) => e.encode(chw, h, w),
+            Self::GemmaCpu(e) => e.encode(chw, h, w),
+            #[cfg(feature = "vulkan")]
+            Self::GemmaVk(e) => e.encode(chw, h, w),
+        }
+    }
+
+    /// Resizes and normalises interleaved RGB bytes the way this encoder's model expects (see `preprocess` and
+    /// `vision_gemma::preprocess_gemma`); `max_tokens` caps the embeddings per image.
+    pub fn preprocess(&self, rgb: &[u8], w: usize, h: usize, max_tokens: usize) -> Result<(Vec<f32>, usize, usize), EngineError> {
+        match self {
+            Self::GemmaCpu(e) => crate::vision_gemma::preprocess_gemma(e, rgb, w, h, max_tokens),
+            #[cfg(feature = "vulkan")]
+            Self::GemmaVk(e) => crate::vision_gemma::preprocess_gemma(e.cpu(), rgb, w, h, max_tokens),
+            _ => preprocess(rgb, w, h, max_tokens),
         }
     }
 
     pub fn backend_name(&self) -> &'static str {
         match self {
-            Self::Cpu(_) => "cpu",
+            Self::Cpu(_) | Self::GemmaCpu(_) => "cpu",
             #[cfg(feature = "vulkan")]
-            Self::Vk(_) => "vulkan",
+            Self::Vk(_) | Self::GemmaVk(_) => "vulkan",
         }
     }
 }

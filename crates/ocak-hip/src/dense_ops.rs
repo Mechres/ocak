@@ -1033,8 +1033,11 @@ void attention_prefill_f16(
     const u32* __restrict__ step_meta,
     u32 sliding_window,
     u32 batch,
-    u32 q8
+    u32 q8,
+    u32 vis_end
 ) {
+    // vis_end > 0: keys at positions < vis_end are visible to every query, also ahead of it (the tokens of one
+    // image attend to each other in both directions: Gemma 3 / Gemma 4).
     // Max head_dim = 256 -> half_hd = 128 u32s -> 16 * 128 = 2048 u32s = 8 KB for K + 8 KB for V = 16 KB LDS.
     __shared__ u32 sk[16 * HD_HALF];
     __shared__ u32 sv[16 * HD_HALF];
@@ -1058,7 +1061,8 @@ void attention_prefill_f16(
     float scale = rsqrtf((float)head_dim);
 
     u32 pos = pos0 + t;
-    u32 max_pos = pos0 + min(t0 + 7u, batch - 1u);
+    u32 max_pos = max(pos0 + min(t0 + 7u, batch - 1u), vis_end > 0u ? vis_end - 1u : 0u);
+    u32 vis_hi = max(pos + 1u, vis_end); // exclusive end of this query's visible keys
     u32 min_k_start = (sliding_window > 0u && (pos0 + t0 + 1u) > sliding_window)
         ? (pos0 + t0 + 1u - sliding_window) : 0u;
     u32 my_k_start = (sliding_window > 0u && (pos + 1u) > sliding_window)
@@ -1104,7 +1108,7 @@ void attention_prefill_f16(
         if (live) {
             u32 kt0 = pg_idx << 4;
             u32 s_beg = (kt0 < my_k_start) ? (my_k_start - kt0) : 0u;
-            u32 s_end = (kt0 + 16u <= pos + 1u) ? 16u : ((pos + 1u > kt0) ? (pos + 1u - kt0) : 0u);
+            u32 s_end = (kt0 + 16u <= vis_hi) ? 16u : ((vis_hi > kt0) ? (vis_hi - kt0) : 0u);
             for (u32 slot = s_beg; slot < s_end; slot++) {
                 u32 base = slot * half_hd;
                 float dot = 0.0f;
@@ -2842,6 +2846,46 @@ impl HipDenseOps {
         batch: u32,
         q8: bool,
     ) -> Result<(), HipError> {
+        self.attention_prefill_vis(
+            stream,
+            q,
+            kv,
+            kv_byte_offset,
+            page_table,
+            out,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos0,
+            step_meta,
+            sliding_window,
+            batch,
+            q8,
+            0,
+        )
+    }
+
+    /// `attention_prefill_or_meta` where keys below `vis_end` are visible to every query, also ahead of it
+    /// (a bidirectional image block ending at `vis_end`; 0 = causal).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_prefill_vis(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kv: &HipBuffer,
+        kv_byte_offset: usize,
+        page_table: &HipBuffer,
+        out: &HipBuffer,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        pos0: u32,
+        step_meta: Option<&HipBuffer>,
+        sliding_window: u32,
+        batch: u32,
+        q8: bool,
+        vis_end: u32,
+    ) -> Result<(), HipError> {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
         }
@@ -2862,7 +2906,8 @@ impl HipDenseOps {
         let mut sw = sliding_window;
         let mut b = batch;
         let mut qkv8 = u32::from(q8);
-        let mut params: [*mut c_void; 12] = [
+        let mut ve = vis_end;
+        let mut params: [*mut c_void; 13] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -2875,6 +2920,7 @@ impl HipDenseOps {
             &mut sw as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
+            &mut ve as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_prefill_f16

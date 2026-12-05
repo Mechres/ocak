@@ -137,6 +137,29 @@ in the batching slots and with prompt-lookup speculation).
   `image_slots_match_single_path` (2 images + a text request in slots vs the single path with lookup drafting,
   Vulkan and HIP) passes.
 
+## Gemma 3 / Gemma 4 (added 2026-12-05)
+
+- **Projectors** (`vision_gemma.rs`, CPU reference, mirroring llama.cpp `models/{gemma4v,gemma4uv,siglip}.cpp`):
+  `gemma4v` (Gemma 4 E2B / E4B: 16-block ViT, RMS norms, per-head Q/K norms, weightless V norm, NeoX 2D RoPE with
+  theta 100 on each half of a head, attention scale 1, GELU-gated FFN, clamped linears, 3x3 average pool, scale
+  sqrt(width)); `gemma4uv` (Gemma 4 12B: no transformer, 48x48 patches LayerNorm'd / projected / LayerNorm'd, x and
+  y position rows, LayerNorm); `gemma3` (SigLIP at 896x896, 4x4 pool to 256 tokens, RMS norm times `soft_emb_norm`,
+  transposed input projection). Checksums match the current upstream `llama-mtmd-debug` (CPU) to 0.005-0.03 %;
+  the older `~/llama.cpp` build still used GELU-quick and bilinear resizing for Gemma 4 and is not a valid reference.
+- **GPU encoder** (`vision_gemma_vk.rs`): the transformer blocks on Vulkan with the existing ViT kernels plus
+  `clamp.comp`, `rope_vision_g4.comp` and planar Q/K/V addressing in `attention_bidir.comp`; cosine 0.999999 against
+  the CPU encoder. Gemma 3: 2.1 s per image (CPU 55 s); Gemma 4 E4B: 0.05 s for 42 tokens.
+- **Decoder**: image tokens take plain RoPE positions (`ModelConfig::image_linear_positions`, no offset after an
+  image, also in the slot path). On Gemma 3 and Gemma 4 except E2B / E4B (`image_bidirectional`) the tokens of one
+  image see each other in both directions: `vis_end` in `attention_prefill.comp` / `attention.comp` (Vulkan) and
+  `attention_prefill_f16` (HIP); the image is one prefill batch, capped at 256 tokens. Embeddings are not scaled by
+  sqrt(n_embd) (text tokens are); Gemma 4 per-layer inputs of image rows use token 0's row. Markers follow llama.cpp:
+  `<|image>` + pads (`<|image|>`) + `<image|>`, `<start_of_image>` + pads (`<image_soft_token>`) + `<end_of_image>`.
+- **Verified** against upstream `llama-server` (same image, greedy, first-token log-probs): Gemma 4 E4B within 0.04
+  nat; Gemma 4 12B within 0.01-0.2 nat with float activations (`OCAK_MMQ=0 OCAK_QMV_INT8=0`; int8 activations move
+  it by up to ~0.5), Gemma 3 4B within 0.6 nat on square pictures. Without the bidirectional mask the 12B describes
+  shapes in the wrong place. Vulkan and HIP, single and slot paths give the same text.
+
 ## Risks / open questions
 
 - Largest cost is step 3-4: touching the RoPE and layer-loop kernels in three backends and both benchmarks'
