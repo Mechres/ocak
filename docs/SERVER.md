@@ -104,7 +104,8 @@ Anthropic route rejects it instead (see above).
 
 **Stop sequences.** `stop` (OpenAI) and `stop_sequences` (Anthropic) are matched anywhere in the
 output, even inside a token, and are never included in the reply or the stream. Anthropic
-responses report `stop_reason: "stop_sequence"` with the matched string.
+responses report `stop_reason: "stop_sequence"` with the matched string. At most 16 stop sequences
+of up to 256 bytes each (they are checked at every token); more is a 400.
 
 **Reasoning models.** Thinking output is returned separately: `reasoning_content` on OpenAI
 routes, `thinking` blocks on `/v1/messages`.
