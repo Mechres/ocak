@@ -178,9 +178,9 @@ impl VkContext {
     }
 
     /// A context for work that needs neither the large staging buffer nor the attention scratch (the vision encoder,
-    /// which lives next to a decoder's own context): 8 MiB of staging (transfers are chunked) and an 8 MiB
-    /// split-K scratch (the recorder sizes its partial buffers from `attn_scratch_bytes`, so big splits just fall back
-    /// to the unsplit kernels). Saves ~90 MiB of device memory over `new`.
+    /// which lives next to a decoder's own context): 8 MiB of staging (transfers are chunked; staging is host memory)
+    /// and an 8 MiB split-K scratch (every split-K site checks its partials against `attn_scratch_bytes` and runs
+    /// unsplit when they do not fit). Saves 24 MiB of VRAM over `new`; the 64 MiB int8 activation scratch stays.
     pub fn new_light() -> Result<Arc<Self>, VkError> {
         Self::create(true)
     }
@@ -634,7 +634,7 @@ impl VkContext {
             return Ok(());
         }
         assert!(dst_off.saturating_add(data.len() as u64) <= dst.size, "vk upload out of bounds");
-        let mut exec = self.exec.lock().unwrap();
+        let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
         let half = (exec.staging_cap / 2) as usize;
         let mut off = 0usize;
         while off < data.len() {
@@ -685,7 +685,7 @@ impl VkContext {
 
     /// Wait for all `upload_async` copies.
     pub fn upload_flush(&self) {
-        let mut exec = self.exec.lock().unwrap();
+        let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_async(&mut exec);
     }
 
@@ -694,7 +694,7 @@ impl VkContext {
             return Ok(());
         }
         assert!(dst_off.saturating_add(data.len() as u64) <= dst.size, "vk upload out of bounds");
-        let mut exec = self.exec.lock().unwrap();
+        let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_async(&mut exec);
         let mut off = 0usize;
         while off < data.len() {
@@ -737,7 +737,7 @@ impl VkContext {
             return Ok(());
         }
         assert!(src_off.saturating_add(out.len() as u64) <= src.size, "vk download out of bounds");
-        let mut exec = self.exec.lock().unwrap();
+        let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_async(&mut exec);
         let mut off = 0usize;
         while off < out.len() {
@@ -797,7 +797,7 @@ impl VkContext {
     }
 
     pub fn zero_buffer(&self, dst: &Buffer) -> Result<(), VkError> {
-        let mut exec = self.exec.lock().unwrap();
+        let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_async(&mut exec);
         unsafe {
             self.device

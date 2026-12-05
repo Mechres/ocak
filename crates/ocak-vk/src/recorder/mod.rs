@@ -168,6 +168,8 @@ impl<'a> Recorder<'a> {
     /// Submits what has been recorded so far without waiting and keeps recording into a second command buffer, so the GPU
     /// starts on the first part while the CPU records the rest. The new part begins with a full barrier on everything
     /// submitted before. A no-op when profiling or without push descriptors (the descriptor pool is per command buffer).
+    /// Every buffer the recording uses must outlive the whole recording (until `finish*` or the recorder's drop): the
+    /// first part is already running, and `Buffer::drop` only waits for async uploads, not for a split recording.
     pub fn split(&mut self) -> Result<(), VkError> {
         if self.exec.qpool != vk::QueryPool::null() || self.ctx.push_desc.is_none() || self.exec.split_pending {
             return Ok(());

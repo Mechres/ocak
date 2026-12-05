@@ -732,8 +732,14 @@ impl<'a> Recorder<'a> {
         assert_eq!(n_heads / n_kv_heads, 8, "attn_sparse is written for 8 query heads per KV head");
         // Decode-sized batches would run only `n_kv_heads * batch` workgroups, each walking the whole context:
         // split the positions over several workgroups and merge their partial softmax states.
-        let n_splits: u32 = if batch <= 4 { 16 } else { 1 };
         let stride = head_dim + 2;
+        // 16 splits for decode-sized batches, unless their partials would not fit the context's scratch.
+        let split_bytes = batch as u64 * n_heads as u64 * 16 * stride as u64 * 4;
+        let n_splits: u32 = if batch <= 4 && split_bytes <= self.ctx.attn_scratch_bytes {
+            16
+        } else {
+            1
+        };
         let scratch = self.ctx.attn_scratch;
         let mut scratch_off = 0u32;
         if n_splits > 1 {
@@ -1027,7 +1033,13 @@ impl<'a> Recorder<'a> {
             0
         };
         let n_t = pos + 1 - t_start;
-        if !self.attn_split || n_t <= attn_split_min_tokens() {
+        // Split-K partials must fit the context's scratch (8 MiB on a light context): otherwise run unsplit. The chunk
+        // is the one the split below uses (GQA grows it with the context).
+        let group = n_heads / n_kv_heads.max(1);
+        let gqa = attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 512 && head_dim.is_multiple_of(2);
+        let chunk = if gqa { attn_gqa_chunk(n_t) } else { attn_split_chunk(n_t) };
+        let max_split_bytes = n_heads as u64 * n_t.div_ceil(chunk) as u64 * (head_dim as u64 + 2) * 4;
+        if !self.attn_split || n_t <= attn_split_min_tokens() || max_split_bytes > self.ctx.attn_scratch_bytes {
             let pc = [
                 off_u32(q_off),
                 off_u32(layer_kv_off),
@@ -1057,7 +1069,6 @@ impl<'a> Recorder<'a> {
         }
         // Split-K: partial passes per (query head, split) -- or per (KV head, split) for all of its
         // query heads at once (GQA) -- then a per-head merge.
-        let group = n_heads / n_kv_heads.max(1);
         // (pipeline, workgroups per KV head)
         let gqa_pipe =
             if attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 512 && head_dim.is_multiple_of(2) {
