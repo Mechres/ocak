@@ -185,7 +185,8 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
   `"generating": true`.
 - `GET /metrics`: Prometheus counters (requests, generated tokens, prefix-cache hits) and GPU
   gauges.
-- `/ui`: a dark-mode dashboard with a chat panel. Audio for Gemma 4: 📎 attaches audio files (anything the browser can
+- `/ui`: a chat and dashboard page (dark and light themes follow the system setting; chats grouped by day, starter
+  prompts, live GPU state, model load / sleep). Audio for Gemma 4: 📎 attaches audio files (anything the browser can
   decode, including Opus / WebM / M4A, or drop them on the input) and 🎤 records from the microphone (needs localhost or
   https); clips are converted in the browser to 16 kHz mono WAV and sent as `input_audio` parts. They stay in memory for
   the page's lifetime and are resent with later turns; the saved chat history keeps only their names.
