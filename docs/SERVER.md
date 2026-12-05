@@ -102,9 +102,10 @@ run on Vulkan (Gemma 3: about 2 s per image, 55 s on the CPU); the Gemma 4 12B+ 
 on the CPU in well under 0.1 s.
 
 **Audio (Gemma 4 E2B, E4B, 12B; native).** The same `mmproj` carries an audio encoder: send OpenAI `input_audio`
-parts (`{"type": "input_audio", "input_audio": {"data": <base64 WAV>, "format": "wav"}}`) in chat messages, in any
-order with text and images. WAV only (16-bit PCM or 32-bit float, any rate from 8 to 192 kHz, mono or multi-channel,
-resampled to 16 kHz with a band-limited sinc filter), up to 300 s per clip; other formats are a 400. Each 40 ms of
+parts (`{"type": "input_audio", "input_audio": {"data": <base64 file>, "format": "wav"}}`) in chat messages, in any
+order with text and images. WAV (16-bit PCM or 32-bit float), MP3, FLAC and Ogg Vorbis (`format` `wav`, `mp3`, `flac`,
+`ogg`; the container is recognised from the content), any rate from 8 to 192 kHz, mono or multi-channel, resampled to
+16 kHz with a band-limited sinc filter; up to 300 s per clip. Other formats (AAC / M4A, Opus) are a 400. Each 40 ms of
 audio becomes one decoder token (11 s = 275 tokens), attending causally. E2B / E4B run a 12-block conformer on Vulkan
 (about 0.3 s per 30 s of audio, 3.3 s on the CPU encoder, which is the fallback and what `--backend cpu` uses; clips
 past 30 s are encoded in independent 30 s segments, as llama.cpp does); the 12B projects raw 40 ms frames on the CPU

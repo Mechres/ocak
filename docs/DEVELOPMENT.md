@@ -143,8 +143,9 @@ Decided against, or not possible here, with the reason:
   12 blocks of half-step FFN, chunked local attention with relative positions and a 50 soft cap, depthwise causal
   convolution) and the `gemma4ua` raw-frame embedder (12B), checked against libmtmd `mtmd_encode_chunk` embeddings
   (worst token cosine 0.99993 on an 11 s speech clip, also across the 30 s segment boundary). Audio rows are causal
-  (`Executor::set_media_audio`), plain RoPE positions, `<|audio|>` expanded like the image placeholder. WAV only (no
-  MP3 / FLAC decoder in the tree). Encoding: ~0.3 s per 30 s on Vulkan, ~3.3 s on the CPU.
+  (`Executor::set_media_audio`), plain RoPE positions, `<|audio|>` expanded like the image placeholder. WAV through the
+  built-in parser, MP3 / FLAC / Ogg Vorbis through `symphonia` (`asr::decode_audio_mono_16k`; the Qwen3-ASR
+  `/v1/audio/transcriptions` route still finds a WAV in the raw multipart body, so it stays WAV-only). Encoding: ~0.3 s per 30 s on Vulkan, ~3.3 s on the CPU.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are

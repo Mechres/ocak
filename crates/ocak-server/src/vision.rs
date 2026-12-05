@@ -1,5 +1,5 @@
 //! Image and audio input for chat requests: finds the image parts of OpenAI / Anthropic messages and the OpenAI
-//! `input_audio` parts, decodes them (base64 `data:` URLs / Anthropic base64 sources / base64 WAV only: the server
+//! `input_audio` parts, decodes them (base64 `data:` URLs / Anthropic base64 sources / base64 audio files: the server
 //! never fetches URLs on a client's behalf) and marks their place in the rendered prompt.
 use base64::Engine as _;
 use serde_json::Value;
@@ -103,7 +103,7 @@ pub(crate) fn is_image_part(p: &Value) -> bool {
     matches!(p.get("type").and_then(|t| t.as_str()), Some("image_url" | "image" | "input_image"))
 }
 
-/// OpenAI `{"type": "input_audio", "input_audio": {"data": <base64>, "format": "wav"}}`.
+/// OpenAI `{"type": "input_audio", "input_audio": {"data": <base64>, "format": "wav" | "mp3" | "flac" | "ogg"}}`.
 pub(crate) fn is_audio_part(p: &Value) -> bool {
     p.get("type").and_then(|t| t.as_str()) == Some("input_audio")
 }
@@ -117,7 +117,7 @@ const MAX_AUDIO_SECONDS: usize = 300;
 /// One image or audio clip of a request, still encoded.
 pub(crate) enum Media {
     Image(Vec<u8>),
-    /// A WAV file.
+    /// A WAV, MP3, FLAC or Ogg Vorbis file.
     Audio(Vec<u8>),
 }
 
@@ -129,28 +129,23 @@ impl Media {
     }
 }
 
-/// The WAV bytes of an `input_audio` part.
+/// The file bytes of an `input_audio` part (the container is recognised from the content; `format` is only checked
+/// against the supported names).
 fn audio_part_bytes(p: &Value) -> Result<Vec<u8>, String> {
     let data = p
         .pointer("/input_audio/data")
         .and_then(|d| d.as_str())
         .ok_or("input_audio part without data")?;
     let format = p.pointer("/input_audio/format").and_then(|f| f.as_str()).unwrap_or("wav");
-    if !format.eq_ignore_ascii_case("wav") {
-        return Err(format!(
-            "unsupported audio format {format:?}: send WAV (PCM 16-bit or float 32-bit)"
-        ));
+    if !["wav", "mp3", "flac", "ogg"].iter().any(|f| format.eq_ignore_ascii_case(f)) {
+        return Err(format!("unsupported audio format {format:?}: send WAV, MP3, FLAC or Ogg Vorbis"));
     }
-    let bytes = decode_b64(&base64::engine::general_purpose::STANDARD, data)?;
-    if !bytes.starts_with(b"RIFF") {
-        return Err("audio data is not a WAV file".into());
-    }
-    Ok(bytes)
+    decode_b64(&base64::engine::general_purpose::STANDARD, data)
 }
 
-/// Decodes a WAV file to 16 kHz mono samples, at most `MAX_AUDIO_SECONDS` long.
+/// Decodes an audio file (WAV, MP3, FLAC, Ogg Vorbis) to 16 kHz mono samples, at most `MAX_AUDIO_SECONDS` long.
 pub(crate) fn decode_audio(bytes: &[u8]) -> Result<Vec<f32>, String> {
-    let pcm = ocak_engine::asr::parse_wav_mono_16k(bytes).map_err(|e| e.to_string())?;
+    let pcm = ocak_engine::asr::decode_audio_mono_16k(bytes).map_err(|e| e.to_string())?;
     if pcm.is_empty() {
         return Err("empty audio clip".into());
     }
@@ -354,16 +349,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_wav_audio() {
+    fn rejects_unknown_and_unreadable_audio() {
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
         let part = |data: String, format: &str| {
             vec![json!({"role": "user", "content": [
             {"type": "input_audio", "input_audio": {"data": data, "format": format}}]})]
         };
-        let mp3 = extract_media(&part(b64(b"ID3\x03rest"), "mp3"), false).err().unwrap();
-        assert!(mp3.contains("unsupported audio format"), "{mp3}");
-        let fake = extract_media(&part(b64(b"not a wav file"), "wav"), false).err().unwrap();
-        assert!(fake.contains("not a WAV"), "{fake}");
+        let aac = extract_media(&part(b64(b"rest"), "aac"), false).err().unwrap();
+        assert!(aac.contains("unsupported audio format"), "{aac}");
+        let mut media = extract_media(&part(b64(b"not an audio file at all"), "mp3"), false).unwrap();
+        let Media::Audio(fake) = media.remove(0) else {
+            panic!("audio part")
+        };
+        let e = decode_audio(&fake).unwrap_err();
+        assert!(e.contains("unreadable audio"), "{e}");
         let long = decode_audio(&wav(16000, 301 * 16000)).unwrap_err();
         assert!(long.contains("300 s"), "{long}");
     }

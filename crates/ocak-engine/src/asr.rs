@@ -100,7 +100,14 @@ pub fn parse_wav_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
             "unsupported WAV format={audio_fmt} bits={bits_per_sample} (expected 16-bit PCM or 32-bit float)"
         )));
     }
-    const MAX_OUT_SAMPLES: usize = 16000 * 600; // 10 min max audio
+    to_16k(mono, sample_rate)
+}
+
+/// Longest audio any decoder returns (10 minutes at 16 kHz).
+const MAX_OUT_SAMPLES: usize = 16000 * 600;
+
+/// Mono samples at `sample_rate` to 16 kHz (non-finite samples zeroed), refusing more than `MAX_OUT_SAMPLES`.
+fn to_16k(mut mono: Vec<f32>, sample_rate: u32) -> Result<Vec<f32>, EngineError> {
     for v in mono.iter_mut() {
         if !v.is_finite() {
             *v = 0.0;
@@ -109,7 +116,7 @@ pub fn parse_wav_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
     if sample_rate == 16000 || mono.is_empty() {
         if mono.len() > MAX_OUT_SAMPLES {
             return Err(EngineError::Unsupported(format!(
-                "WAV audio too long ({} samples > {MAX_OUT_SAMPLES})",
+                "audio too long ({} samples > {MAX_OUT_SAMPLES})",
                 mono.len()
             )));
         }
@@ -119,10 +126,80 @@ pub fn parse_wav_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
     let out_len = ((mono.len() as f64) / ratio).round() as usize;
     if out_len > MAX_OUT_SAMPLES {
         return Err(EngineError::Unsupported(format!(
-            "WAV audio too long ({out_len} samples > {MAX_OUT_SAMPLES})"
+            "audio too long ({out_len} samples > {MAX_OUT_SAMPLES})"
         )));
     }
     Ok(resample(&mono, ratio, out_len))
+}
+
+/// Decodes an audio file to 16 kHz mono samples in [-1, 1], the format taken from the content: WAV (16-bit PCM or
+/// 32-bit float) with the built-in parser, MP3, FLAC and Ogg Vorbis with symphonia.
+pub fn decode_audio_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
+    if data.starts_with(b"RIFF") {
+        return parse_wav_mono_16k(data);
+    }
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
+    use symphonia::core::errors::Error as SymError;
+    use symphonia::core::formats::probe::Hint;
+    use symphonia::core::formats::{FormatOptions, TrackType};
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    let bad = |e: String| EngineError::Unsupported(format!("unreadable audio (expected WAV, MP3, FLAC or Ogg Vorbis): {e}"));
+    let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(data.to_vec())), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default())
+        .map_err(|e| bad(e.to_string()))?;
+    let track = format.default_track(TrackType::Audio).ok_or_else(|| bad("no audio track".into()))?;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or_else(|| bad("no audio codec parameters".into()))?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(params, &AudioDecoderOptions::default())
+        .map_err(|e| bad(e.to_string()))?;
+    let track_id = track.id;
+    let (mut mono, mut rate, mut buf) = (Vec::new(), 0u32, Vec::<f32>::new());
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
+            Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(bad(e.to_string())),
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let audio = match decoder.decode(&packet) {
+            Ok(a) => a,
+            // A corrupt frame: skip it, as players do.
+            Err(SymError::DecodeError(_)) => continue,
+            Err(e) => return Err(bad(e.to_string())),
+        };
+        let (r, ch) = (audio.spec().rate(), audio.spec().channels().count().max(1));
+        if rate == 0 {
+            rate = r;
+            if !(8000..=192000).contains(&rate) {
+                return Err(bad(format!("sample rate {rate}")));
+            }
+        } else if r != rate {
+            return Err(bad("the sample rate changes inside the stream".into()));
+        }
+        buf.resize(audio.samples_interleaved(), 0.0);
+        audio.copy_to_slice_interleaved(&mut buf);
+        mono.extend(buf.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
+        // Bound the decoded size before resampling (a small file can expand a lot).
+        if mono.len() as u64 * 16000 > MAX_OUT_SAMPLES as u64 * rate as u64 + rate as u64 {
+            return Err(EngineError::Unsupported(format!(
+                "audio too long (over {} s)",
+                MAX_OUT_SAMPLES / 16000
+            )));
+        }
+    }
+    if mono.is_empty() {
+        return Err(bad("no samples decoded".into()));
+    }
+    to_16k(mono, rate)
 }
 
 /// Band-limited resampling: each output sample is a Kaiser-windowed sinc sum of the input (32 zero crossings per
@@ -701,6 +778,45 @@ mod tests {
 
 #[cfg(test)]
 mod resample_tests {
+    /// Compressed files decode to the WAV original (`OCAK_DECODE_CHECK=reference.wav,file1,file2,...`): SNR per file.
+    #[test]
+    #[ignore = "needs OCAK_DECODE_CHECK"]
+    fn compressed_audio_decodes_like_the_wav() {
+        let Ok(spec) = std::env::var("OCAK_DECODE_CHECK") else { return };
+        let mut it = spec.split(',');
+        let y = super::decode_audio_mono_16k(&std::fs::read(it.next().unwrap()).unwrap()).unwrap();
+        for f in it {
+            let x = super::decode_audio_mono_16k(&std::fs::read(f).unwrap()).unwrap();
+            // Encoders add a delay (MP3: up to ~1100 samples): take the best lag.
+            let best = (-2000i64..=2000)
+                .step_by(1)
+                .map(|lag| {
+                    let (mut sig, mut err) = (0f64, 0f64);
+                    for i in 2000..y.len().min(x.len()) - 2000 {
+                        let j = (i as i64 + lag) as usize;
+                        sig += (y[i] as f64).powi(2);
+                        err += (x[j] as f64 - y[i] as f64).powi(2);
+                    }
+                    (10.0 * (sig / err.max(1e-30)).log10(), lag)
+                })
+                .fold((f64::MIN, 0), |a, b| if b.0 > a.0 { b } else { a });
+            eprintln!(
+                "{f}: {} samples (wav {}), best SNR {:.1} dB at lag {}",
+                x.len(),
+                y.len(),
+                best.0,
+                best.1
+            );
+            assert!(best.0 > 15.0, "{f}: SNR {:.1}", best.0);
+        }
+    }
+
+    #[test]
+    fn garbage_audio_is_an_error() {
+        let e = super::decode_audio_mono_16k(b"definitely not an audio file, just text").unwrap_err();
+        assert!(e.to_string().contains("unreadable audio"), "{e}");
+    }
+
     /// A 1 kHz sine at 44.1 kHz resampled to 16 kHz matches the 16 kHz sine; a 12 kHz tone is filtered out.
     #[test]
     fn sinc_resampler_keeps_speech_band_and_stops_aliases() {

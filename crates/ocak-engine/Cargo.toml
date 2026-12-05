@@ -23,3 +23,5 @@ thiserror.workspace = true
 bytemuck.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+# Compressed audio for Gemma 4 / Qwen3-ASR input (pure Rust; MP3, FLAC, Ogg Vorbis).
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "id3v2"] }
