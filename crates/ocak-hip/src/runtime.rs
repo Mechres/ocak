@@ -233,7 +233,14 @@ impl HipContext {
             source
         };
         let hsaco = rtc.compile_cached(source, unit_name, &self.info.gfx_arch, extra_opts)?;
-        self.load_module(&hsaco)
+        match self.load_module(&hsaco) {
+            Ok(m) => Ok(m),
+            // A cached binary the runtime rejects (built by another ROCm, damaged): compile once more and retry.
+            Err(first) => {
+                let fresh = rtc.compile_fresh(source, unit_name, &self.info.gfx_arch, extra_opts)?;
+                self.load_module(&fresh).map_err(|_| first)
+            }
+        }
     }
 
     fn rtc(&self) -> Result<&Hiprtc, HipError> {

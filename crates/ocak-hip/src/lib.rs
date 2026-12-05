@@ -1152,13 +1152,14 @@ mod tests {
         assert!(rtc::validate_gfx_arch("gfx1031:xnack-").is_err());
 
         // cache_key distinguishes version, arch, unit_name, opts, source
-        let k1 = rtc::cache_key((6, 2), "gfx1031", "a.hip", &["-O3"], "src");
-        let k2 = rtc::cache_key((6, 3), "gfx1031", "a.hip", &["-O3"], "src");
-        let k3 = rtc::cache_key((6, 2), "gfx1100", "a.hip", &["-O3"], "src");
-        let k4 = rtc::cache_key((6, 2), "gfx1031", "b.hip", &["-O3"], "src");
-        let k5 = rtc::cache_key((6, 2), "gfx1031", "a.hip", &["-O2"], "src");
-        let k6 = rtc::cache_key((6, 2), "gfx1031", "a.hip", &["-O3"], "src2");
-        for other in [&k2, &k3, &k4, &k5, &k6] {
+        let k1 = rtc::cache_key((6, 2), "", "gfx1031", "a.hip", &["-O3"], "src");
+        let k2 = rtc::cache_key((6, 3), "", "gfx1031", "a.hip", &["-O3"], "src");
+        let k3 = rtc::cache_key((6, 2), "", "gfx1100", "a.hip", &["-O3"], "src");
+        let k4 = rtc::cache_key((6, 2), "", "gfx1031", "b.hip", &["-O3"], "src");
+        let k5 = rtc::cache_key((6, 2), "", "gfx1031", "a.hip", &["-O2"], "src");
+        let k6 = rtc::cache_key((6, 2), "", "gfx1031", "a.hip", &["-O3"], "src2");
+        let k7 = rtc::cache_key((6, 2), "/opt/rocm/lib/libamd_comgr.so.3:1:2;", "gfx1031", "a.hip", &["-O3"], "src");
+        for other in [&k2, &k3, &k4, &k5, &k6, &k7] {
             assert_ne!(&k1, other);
         }
 

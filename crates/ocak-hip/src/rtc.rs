@@ -55,6 +55,9 @@ type HiprtcGetCodeFn = unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int;
 pub struct Hiprtc {
     _lib: Library,
     pub version: (i32, i32),
+    /// The ROCm libraries the compiler came from (path, size, mtime): hiprtc reports only major.minor, so a patch
+    /// update with a changed compiler would otherwise reuse binaries built by the old one.
+    build_id: String,
     create_program: HiprtcCreateProgramFn,
     destroy_program: HiprtcDestroyProgramFn,
     compile_program: HiprtcCompileProgramFn,
@@ -105,6 +108,7 @@ impl Hiprtc {
 
         Ok(Self {
             version: (maj, min),
+            build_id: rocm_build_id(),
             create_program: sym(&lib, b"hiprtcCreateProgram\0")?,
             destroy_program: sym(&lib, b"hiprtcDestroyProgram\0")?,
             compile_program: sym(&lib, b"hiprtcCompileProgram\0")?,
@@ -189,12 +193,23 @@ impl Hiprtc {
     }
 
     /// Compiles to HSACO with an on-disk cache keyed by `(hiprtc_version, gfx_arch, unit_name, opts, source)`.
+    /// Compiles without looking at the cache and replaces the cached binary (used when the runtime rejected a cached
+    /// one).
+    pub fn compile_fresh(&self, source: &str, unit_name: &str, gfx_arch: &str, extra_opts: &[&str]) -> Result<Vec<u8>, HipError> {
+        validate_gfx_arch(gfx_arch)?;
+        let key = cache_key(self.version, &self.build_id, gfx_arch, unit_name, extra_opts, source);
+        let path = cache_dir().join(format!("{gfx_arch}_{key}.hsaco"));
+        let hsaco = self.compile_to_hsaco(source, unit_name, gfx_arch, extra_opts)?;
+        let _ = write_cache_file(&path, &hsaco);
+        Ok(hsaco)
+    }
+
     pub fn compile_cached(&self, source: &str, unit_name: &str, gfx_arch: &str, extra_opts: &[&str]) -> Result<Vec<u8>, HipError> {
         validate_gfx_arch(gfx_arch)?;
         let cache_disabled = std::env::var("OCAK_HIP_CACHE_DISABLE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let key = cache_key(self.version, gfx_arch, unit_name, extra_opts, source);
+        let key = cache_key(self.version, &self.build_id, gfx_arch, unit_name, extra_opts, source);
         let path = cache_dir().join(format!("{gfx_arch}_{key}.hsaco"));
 
         if !cache_disabled {
@@ -265,10 +280,37 @@ pub(crate) fn write_cache_file(path: &Path, hsaco: &[u8]) -> std::io::Result<()>
     Ok(())
 }
 
-pub(crate) fn cache_key(ver: (i32, i32), gfx_arch: &str, unit_name: &str, opts: &[&str], source: &str) -> String {
+/// Path, size and mtime of the ROCm compiler/runtime libraries mapped into this process (Linux; empty elsewhere).
+fn rocm_build_id() -> String {
+    let Ok(maps) = fs::read_to_string("/proc/self/maps") else {
+        return String::new();
+    };
+    let mut libs: Vec<&str> = maps
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(5))
+        .filter(|p| ["libhiprtc", "libamd_comgr", "libamdhip64"].iter().any(|n| p.contains(n)))
+        .collect();
+    libs.sort_unstable();
+    libs.dedup();
+    libs.iter()
+        .map(|p| {
+            let m = fs::metadata(p).ok();
+            let mtime = m
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            format!("{p}:{}:{mtime};", m.map_or(0, |m| m.len()))
+        })
+        .collect()
+}
+
+pub(crate) fn cache_key(ver: (i32, i32), build_id: &str, gfx_arch: &str, unit_name: &str, opts: &[&str], source: &str) -> String {
     let mut h = Sha256::new();
     h.update(b"ocak-hip-v2-strict:");
     h.update(format!("{}.{}:{}:{}:", ver.0, ver.1, gfx_arch, unit_name).as_bytes());
+    h.update(build_id.as_bytes());
+    h.update(b"\0");
     for o in opts {
         h.update(o.as_bytes());
         h.update(b"\0");

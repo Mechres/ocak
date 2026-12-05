@@ -2795,14 +2795,19 @@ impl Executor for HipExec {
         self.x.upload_at(0, bytemuck::cast_slice(embd)).map_err(map_e)?;
         let meta = [0u32, pos as u32];
         self.set_step_meta(meta).map_err(map_e)?;
-        if self.graph_embd.is_none() {
-            let g = self
-                .stream
-                .capture_graph(|s| self.record_decode_step_inner(s, false, false))
-                .map_err(map_e)?;
-            self.graph_embd = Some(g);
+        // OCAK_HIP_PROFILE synchronizes after every launch, which a stream capture does not allow: run eagerly then.
+        if std::env::var_os("OCAK_HIP_PROFILE").is_some() {
+            self.record_decode_step_inner(&self.stream, false, false).map_err(map_e)?;
+        } else {
+            if self.graph_embd.is_none() {
+                let g = self
+                    .stream
+                    .capture_graph(|s| self.record_decode_step_inner(s, false, false))
+                    .map_err(map_e)?;
+                self.graph_embd = Some(g);
+            }
+            self.graph_embd.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
         }
-        self.graph_embd.as_ref().unwrap().launch(&self.stream).map_err(map_e)?;
         self.stream.synchronize().map_err(map_e)?;
         if out.hidden {
             self.xn.download_at(0, bytemuck::cast_slice_mut(&mut self.hidden)).map_err(map_e)?;
