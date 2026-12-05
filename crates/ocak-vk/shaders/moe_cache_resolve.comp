@@ -11,7 +11,8 @@
 // by it, so S must be >= n_used.
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer Ids { uint ids[]; };
-layout(set = 0, binding = 1) buffer State { uint state[]; };
+// coherent: invocations read entries another invocation of the workgroup wrote (after memoryBarrierBuffer + barrier).
+layout(set = 0, binding = 1) coherent buffer State { uint state[]; };
 layout(set = 0, binding = 2) writeonly buffer SlotIds { uint slot_ids[]; };
 layout(set = 0, binding = 3) writeonly buffer Misses { uint misses[]; };
 layout(push_constant) uniform PC { uint n_used; uint n_expert; uint n_slots; } pc;

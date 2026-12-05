@@ -67,9 +67,14 @@ enum Cmd {
         prompt: String,
         #[arg(long, default_value_t = 16)]
         steps: usize,
-        /// Minimum logit cosine similarity (raise/lower for prompts far from the training distribution).
+        /// Minimum logit cosine similarity between Ocak's Vulkan and CPU paths (raise/lower for prompts far from the
+        /// training distribution).
         #[arg(long, default_value_t = 0.999)]
         min_cos: f64,
+        /// Minimum logit cosine similarity of either Ocak path against libllama. Looser: llama.cpp quantizes
+        /// activations its own way (healthy builds score 0.995-0.9997, Qwen3-4B lowest).
+        #[arg(long, default_value_t = 0.99)]
+        min_cos_ref: f64,
     },
     /// Print the token ids of a text with a GGUF model's tokenizer (BOS added, special tokens parsed)
     Tokenize {
@@ -350,6 +355,7 @@ async fn async_main() -> Result<()> {
             prompt,
             steps,
             min_cos,
+            min_cos_ref,
         } => {
             let mut eng_vk = NativeEngine::load(
                 &model,
@@ -388,13 +394,11 @@ async fn async_main() -> Result<()> {
                     println!("Vulkan vs libllama.so cosine_sim = {cos_vk_ref:.6}");
                     println!("CPU    vs libllama.so cosine_sim = {cos_cpu_ref:.6}");
                     println!("  REF top-3: {}", top_k_str(&l_ref, &eng_vk.tokenizer, 3));
-                    if cos_vk_ref <= min_cos {
+                    if cos_vk_ref <= min_cos_ref {
                         failures.push(format!("VK vs libllama cosine similarity too low: {cos_vk_ref}"));
                     }
-                    // The CPU executor keeps f32 activations where llama.cpp quantizes them, so it gets twice the slack;
-                    // without this check a CPU regression passed whenever Vulkan matched the reference.
-                    let min_cpu = 1.0 - 2.0 * (1.0 - min_cos);
-                    if cos_cpu_ref <= min_cpu {
+                    // Without this check a CPU regression passed whenever Vulkan matched the reference.
+                    if cos_cpu_ref <= min_cos_ref {
                         failures.push(format!("CPU vs libllama cosine similarity too low: {cos_cpu_ref}"));
                     }
                 }
@@ -544,6 +548,13 @@ async fn async_main() -> Result<()> {
             };
             println!("{:<36} {:<16} {:<16}", "MODEL", "N=20 (exp 21)", "N=120 (exp 121)");
             let mut failed = 0usize;
+            let mut fell_back = 0usize;
+            let vram_free = || {
+                ocak_sysfs::amdgpu::discover_amd_gpu()
+                    .map(|d| d.telemetry())
+                    .map_or(0, |t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes))
+            };
+            let free_at_start = vram_free();
             for path in targets {
                 let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("?").to_string();
                 if !path.exists() {
@@ -558,6 +569,11 @@ async fn async_main() -> Result<()> {
                         kv_pages: 128,
                     },
                 )?;
+                // A HIP request loads on Vulkan when free VRAM is short: such a row tests Vulkan, so say so.
+                let fallback = bk == BackendKind::Hip && !eng.backend_name().starts_with("HIP");
+                if fallback {
+                    fell_back += 1;
+                }
                 let mut row = Vec::new();
                 for n in [20usize, 120usize] {
                     let prompt = make_prompt(n);
@@ -588,8 +604,24 @@ async fn async_main() -> Result<()> {
                     let preview: String = got.replace('\n', "\\n").chars().take(10).collect();
                     row.push(format!("{} ({preview:?})", if ok { "PASS" } else { "FAIL" }));
                 }
-                println!("{:<36} {:<16} {:<16}", name, row[0], row[1]);
+                let note = if fallback {
+                    "  (ran on Vulkan: not enough free VRAM for HIP)"
+                } else {
+                    ""
+                };
+                println!("{:<36} {:<16} {:<16}{note}", name, row[0], row[1]);
                 drop(eng);
+                if bk == BackendKind::Hip {
+                    // The driver frees VRAM with a delay (sometimes seconds, then all at once) and the next model's HIP
+                    // placement checks free VRAM: wait until it is back near what was free before the first model.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while vram_free() + (256 << 20) < free_at_start && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+            }
+            if fell_back > 0 {
+                eprintln!("count-test: {fell_back} model(s) ran on Vulkan instead of HIP (free VRAM): HIP was not checked for them");
             }
             if failed > 0 {
                 anyhow::bail!("{failed} counting parity check(s) failed");
