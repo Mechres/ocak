@@ -5,6 +5,9 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -12,7 +15,7 @@ jobs:
   check-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install Vulkan headers & glslc shader compiler
         run: |
@@ -22,7 +25,7 @@ jobs:
       - name: Install Rust toolchain
         # Pinned to the toolchain used for local development: floating `stable` pulls in
         # new clippy lints (e.g. 1.100's chunks_exact_to_as_chunks) that fail -D warnings.
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
         with:
           toolchain: 1.97.0
           components: clippy, rustfmt
@@ -47,13 +50,13 @@ jobs:
     # Vulkan + CPU only: the HIP backend dlopens Linux ROCm libraries and falls back to Vulkan here.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: humbletim/setup-vulkan-sdk@v1.2.1
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: humbletim/setup-vulkan-sdk@c25f41106918cde0bf347e6f201277392b3a9e9d # v1.2.1
         with:
           vulkan-query-version: 1.4.309.0
           vulkan-components: Vulkan-Headers, SPIRV-Headers, SPIRV-Tools, Glslang
           vulkan-use-cache: true
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
         with:
           toolchain: 1.97.0
       - name: Build
