@@ -982,6 +982,7 @@ impl Qwen4VkExec {
         }
         ctx.upload(&m.hrows, 0, bytemuck::cast_slice(&h_all)).map_err(be)?;
         ctx.upload(&m.erows, 0, bytemuck::cast_slice(&e_all)).map_err(be)?;
+        let t0 = std::time::Instant::now();
         let mut rec = ctx.try_begin().map_err(be)?;
         for i in 0..cnt {
             rec.copy(&m.hrows, (i * hw) as u64, &self.b.res, 0, hw as u32);
@@ -989,6 +990,9 @@ impl Qwen4VkExec {
             self.rec_mtp_block(&mut rec, m, (&m.erows, (i * n) as u64), pos0 + i);
         }
         rec.finish_and_wait().map_err(be)?;
+        if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
+            eprintln!("ocak: mtp warm {cnt} rows in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
         Ok(cnt)
     }
 

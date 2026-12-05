@@ -986,6 +986,10 @@ impl<'a> Recorder<'a> {
         wscale: f32,
         batch: u32,
     ) {
+        assert!(
+            n_heads * dim <= 1024 && n_heads <= 8,
+            "idx_topk keeps q in 1024 floats of shared memory and at most 8 heads"
+        );
         let pc = [pos0, kpool, top, n_heads, dim, stride, wscale.to_bits()];
         self.dispatch_raw(
             &self.ctx.pipelines.idx_topk,

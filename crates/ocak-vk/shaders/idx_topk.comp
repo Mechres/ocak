@@ -1,4 +1,6 @@
 #version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 // Qwen4 indexer selection for one token per workgroup (gl_WorkGroupID.x): score every visible pooled block with
 // sum_h relu(q_h . k_block) * wscale, then keep the best `top` blocks (ties: lowest block index). With at most `top`
 // visible blocks all of them are kept. ids[t][..] receives the block ids (unordered), cnt[t] their number.
@@ -17,23 +19,14 @@ layout(push_constant) uniform PC {
     uint stride;   // scores per token
     float wscale;
 } pc;
-shared uint red[256];
+shared uint hist[256];
 shared uint scan_gt[256];
 shared uint scan_eq[256];
 shared uint s_key;
 shared uint s_ngt;
-
-uint reduce_sum(uint v, uint tid) {
-    red[tid] = v;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) red[tid] += red[tid + s];
-        barrier();
-    }
-    uint r = red[0];
-    barrier();
-    return r;
-}
+shared uint s_prefix;
+shared uint s_need;
+shared float sq[1024];   // this token's q (n_heads * dim <= 1024, checked on the host)
 
 void main() {
     uint t = gl_WorkGroupID.x;
@@ -46,28 +39,54 @@ void main() {
         if (tid == 0u) cnt[t] = nv;
         return;
     }
-    for (uint b = tid; b < nv; b += 256u) {
-        float s = 0.0;
-        for (uint h = 0u; h < pc.n_heads; h++) {
-            float d = 0.0;
-            for (uint k = 0u; k < pc.dim; k++) d += q[qbase + h * pc.dim + k] * pooled[b * pc.dim + k];
-            s += max(d, 0.0) * pc.wscale;
+    for (uint i = tid; i < pc.n_heads * pc.dim; i += 256u) sq[i] = q[qbase + i];
+    barrier();
+    // One subgroup per block: the lanes read the block's pooled key coalesced and the per-head dot products are
+    // subgroup sums (this stage was latency bound as one thread per block).
+    uint lane = gl_SubgroupInvocationID;
+    for (uint b = gl_SubgroupID; b < nv; b += gl_NumSubgroups) {
+        float part[8];
+        for (uint h = 0u; h < 8u; h++) part[h] = 0.0;
+        for (uint k = lane; k < pc.dim; k += gl_SubgroupSize) {
+            float p = pooled[b * pc.dim + k];
+            for (uint h = 0u; h < 8u; h++)
+                if (h < pc.n_heads) part[h] += sq[h * pc.dim + k] * p;
         }
-        score[t * pc.stride + b] = s;
+        float s = 0.0;
+        for (uint h = 0u; h < 8u; h++)
+            if (h < pc.n_heads) s += max(subgroupAdd(part[h]), 0.0) * pc.wscale;
+        if (lane == 0u) score[t * pc.stride + b] = s;
     }
     memoryBarrierBuffer();
     barrier();
-    // Largest key K (score bits; scores are >= 0 so the order matches the float order) with >= top blocks at or above.
-    uint lo = 0u;
-    uint hi = 0x7f800000u;
-    for (int it = 0; it < 32; it++) {
-        uint mid = lo + (hi - lo + 1u) / 2u;
-        uint c = 0u;
-        for (uint b = tid; b < nv; b += 256u) c += (floatBitsToUint(score[t * pc.stride + b]) >= mid) ? 1u : 0u;
-        uint total = reduce_sum(c, tid);
-        if (total >= pc.top) lo = mid; else hi = mid - 1u;
+    // The `top`-th largest score (bits; scores are >= 0 so the order matches the float order) by an 8-bit radix select:
+    // the same value a search for the largest K with >= top blocks at or above gives.
+    uint need = pc.top;
+    uint prefix = 0u;
+    for (uint pass = 0u; pass < 4u; pass++) {
+        uint shift = 24u - 8u * pass;
+        hist[tid] = 0u;
+        barrier();
+        for (uint b = tid; b < nv; b += 256u) {
+            uint kb = floatBitsToUint(score[t * pc.stride + b]);
+            if (pass == 0u || (kb >> (shift + 8u)) == prefix) atomicAdd(hist[(kb >> shift) & 255u], 1u);
+        }
+        barrier();
+        if (tid == 0u) {
+            uint cum = 0u;
+            uint d = 255u;
+            while (d > 0u && cum + hist[d] < need) {
+                cum += hist[d];
+                d--;
+            }
+            s_need = need - cum;
+            s_prefix = (prefix << 8u) | d;
+        }
+        barrier();
+        need = s_need;
+        prefix = s_prefix;
     }
-    if (tid == 0u) s_key = lo;
+    if (tid == 0u) s_key = prefix;
     barrier();
     uint key = s_key;
     // Contiguous chunk per thread so the compaction order is deterministic.
