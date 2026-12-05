@@ -1005,6 +1005,19 @@ impl<'a> Recorder<'a> {
             "idx_topk keeps q in 1024 floats of shared memory and at most 8 heads"
         );
         let pc = [pos0, kpool, top, n_heads, dim, stride, wscale.to_bits()];
+        // Scores first, spread over (64-block tiles, tokens); the last token sees the most blocks.
+        let nv_max = (pos0 + batch) / kpool;
+        if nv_max > top {
+            self.dispatch_raw(
+                &self.ctx.pipelines.idx_score,
+                &[q.buf, pooled.buf, score.buf, ids.buf, cnt.buf],
+                bytemuck::cast_slice(&pc),
+                nv_max.div_ceil(64),
+                batch,
+                1,
+            );
+            self.dep_barrier();
+        }
         self.dispatch_raw(
             &self.ctx.pipelines.idx_topk,
             &[q.buf, pooled.buf, score.buf, ids.buf, cnt.buf],

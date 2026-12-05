@@ -1,9 +1,12 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
-// Qwen4 indexer selection for one token per workgroup (gl_WorkGroupID.x): score every visible pooled block with
-// sum_h relu(q_h . k_block) * wscale, then keep the best `top` blocks (ties: lowest block index). With at most `top`
-// visible blocks all of them are kept. ids[t][..] receives the block ids (unordered), cnt[t] their number.
+// Qwen4 indexer selection, two dispatches over the same bindings:
+//  -DSCORE (idx_score): score[t][b] = sum_h relu(q_h . k_block) * wscale for every visible pooled block b of token t
+//    (gl_WorkGroupID.y), SCORE_BLOCKS blocks per workgroup (gl_WorkGroupID.x), so a decode-sized batch spreads over the
+//    whole GPU instead of one workgroup per token.
+//  default (idx_topk): one workgroup per token keeps the best `top` blocks (ties: lowest block index). With at most `top`
+//    visible blocks all of them are kept. ids[t][..] receives the block ids (unordered), cnt[t] their number.
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
 layout(set = 0, binding = 1) readonly buffer POOLED { float pooled[]; };
@@ -28,23 +31,22 @@ shared uint s_prefix;
 shared uint s_need;
 shared float sq[1024];   // this token's q (n_heads * dim <= 1024, checked on the host)
 
+#ifdef SCORE
+#define SCORE_BLOCKS 64u
 void main() {
-    uint t = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
-    uint r = pc.pos0 + t;
-    uint nv = (r + 1u) / pc.kpool;
+    uint nv = (pc.pos0 + t + 1u) / pc.kpool;
+    uint b0 = gl_WorkGroupID.x * SCORE_BLOCKS;
+    if (nv <= pc.top || b0 >= nv) return;
+    uint b1 = min(b0 + SCORE_BLOCKS, nv);
     uint qbase = t * pc.n_heads * pc.dim;
-    if (nv <= pc.top) {
-        for (uint i = tid; i < nv; i += 256u) ids[t * pc.top + i] = i;
-        if (tid == 0u) cnt[t] = nv;
-        return;
-    }
     for (uint i = tid; i < pc.n_heads * pc.dim; i += 256u) sq[i] = q[qbase + i];
     barrier();
     // One subgroup per block: the lanes read the block's pooled key coalesced and the per-head dot products are
-    // subgroup sums (this stage was latency bound as one thread per block).
+    // subgroup sums.
     uint lane = gl_SubgroupInvocationID;
-    for (uint b = gl_SubgroupID; b < nv; b += gl_NumSubgroups) {
+    for (uint b = b0 + gl_SubgroupID; b < b1; b += gl_NumSubgroups) {
         float part[8];
         for (uint h = 0u; h < 8u; h++) part[h] = 0.0;
         for (uint k = lane; k < pc.dim; k += gl_SubgroupSize) {
@@ -57,8 +59,18 @@ void main() {
             if (h < pc.n_heads) s += max(subgroupAdd(part[h]), 0.0) * pc.wscale;
         if (lane == 0u) score[t * pc.stride + b] = s;
     }
-    memoryBarrierBuffer();
-    barrier();
+}
+#else
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint r = pc.pos0 + t;
+    uint nv = (r + 1u) / pc.kpool;
+    if (nv <= pc.top) {
+        for (uint i = tid; i < nv; i += 256u) ids[t * pc.top + i] = i;
+        if (tid == 0u) cnt[t] = nv;
+        return;
+    }
     // The `top`-th largest score (bits; scores are >= 0 so the order matches the float order) by an 8-bit radix select:
     // the same value a search for the largest K with >= top blocks at or above gives.
     uint need = pc.top;
@@ -133,3 +145,4 @@ void main() {
     }
     if (tid == 0u) cnt[t] = pc.top;
 }
+#endif

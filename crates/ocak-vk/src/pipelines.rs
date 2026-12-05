@@ -63,6 +63,7 @@ pub(crate) struct Pipelines {
     pub(crate) hc_combine_add: PipelineBundle,
     pub(crate) idx_pool: PipelineBundle,
     pub(crate) idx_topk: PipelineBundle,
+    pub(crate) idx_score: PipelineBundle,
     pub(crate) attn_sparse: PipelineBundle,
     pub(crate) split_qg: PipelineBundle,
     pub(crate) mul_sigmoid: PipelineBundle,
@@ -197,6 +198,7 @@ impl Pipelines {
             &self.hc_combine_add,
             &self.idx_pool,
             &self.idx_topk,
+            &self.idx_score,
             &self.attn_sparse,
             &self.split_qg,
             &self.mul_sigmoid,
@@ -503,6 +505,7 @@ impl Pipelines {
             )?,
             idx_pool: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_pool.spv")), "idx_pool", 4, 36)?,
             idx_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_topk.spv")), "idx_topk", 5, 28)?,
+            idx_score: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score.spv")), "idx_score", 5, 28)?,
             attn_sparse: bp(include_bytes!(concat!(env!("OUT_DIR"), "/attn_sparse.spv")), "attn_sparse", 7, 40)?,
             gated_rms_norm: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/gated_rms_norm.spv")),
