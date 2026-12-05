@@ -3236,23 +3236,39 @@ impl Executor for HipExec {
                         self.q8_kv,
                     )
                     .map_err(map_e)?;
-                self.ops
-                    .attention_slots(
-                        s,
-                        &self.q,
-                        &self.kv,
-                        kv_off,
-                        self.pt_for(*sliding_window),
-                        &self.slot_meta,
-                        &self.attn,
-                        nh,
-                        *n_head_kv,
-                        hd,
-                        *sliding_window,
-                        b,
-                        self.q8_kv,
-                    )
-                    .map_err(map_e)?;
+                // Each slot runs the single-sequence decode attention (GQA-grouped, 32-way split-K) on its own query
+                // rows, page-table slice and position. The one-wave-per-(head, slot) `attention_slots` kernel walked
+                // the whole context serially: two requests at 7k tokens decoded at 2-3 tok/s.
+                let row_bytes = qd as usize * 4;
+                for (bi, slot) in slots.iter().enumerate() {
+                    let q_b = self.q.sub_buffer(bi * row_bytes, row_bytes).map_err(map_e)?;
+                    let out_b = self.attn.sub_buffer(bi * row_bytes, row_bytes).map_err(map_e)?;
+                    let pt_off = slot_meta_host[bi * 2 + 1] as usize;
+                    let pt_b = self
+                        .pt_for(*sliding_window)
+                        .sub_buffer(pt_off * 4, slot.page_table.len().max(1) * 4)
+                        .map_err(map_e)?;
+                    self.ops
+                        .attention_decode_split_or_meta(
+                            s,
+                            &q_b,
+                            &self.kv,
+                            kv_off,
+                            &pt_b,
+                            slot.pos as u32,
+                            None,
+                            &self.attn_part_out,
+                            &self.attn_part_ml,
+                            &out_b,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            *sliding_window,
+                            if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS },
+                            self.q8_kv,
+                        )
+                        .map_err(map_e)?;
+                }
 
                 if *gated_q {
                     self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, b * qd).map_err(map_e)?;
