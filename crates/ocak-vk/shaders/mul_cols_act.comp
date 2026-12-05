@@ -1,0 +1,16 @@
+#version 460
+// y[i] = act(y[i] * s * (has_w ? w[i % m] : 1)) over n elements; act 0 = none, 1 = SiLU.
+// (Gemma 4 audio conformer: per-dimension query scale, SiLU activations.)
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Y { float y[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(push_constant) uniform PC { uint y_off; uint n; uint m; float s; uint act; uint has_w; } pc;
+void main() {
+    // 2-D grid when n / 256 workgroups exceed the 65535 per-dimension limit (see `Recorder::groups_1d`).
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u);
+    if (i >= pc.n) return;
+    float v = y[pc.y_off + i] * pc.s;
+    if (pc.has_w != 0u) v *= w[i % pc.m];
+    if (pc.act == 1u) v = v / (1.0 + exp(-v));
+    y[pc.y_off + i] = v;
+}

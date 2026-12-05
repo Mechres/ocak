@@ -1,0 +1,40 @@
+#version 460
+// Gemma 4 audio conformer attention (llama.cpp `gemma4a`): query row t, head h sees the keys t - j for j < n_keys (none
+// before row 0). score_j = softcap * tanh((q . k[t - j] + q . p[j]) / softcap), p = projected relative-position rows (row
+// j = distance j); softmax over the visible keys; out = sum_j w_j v[t - j]. One workgroup per (row, head); head_dim <= 128.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k[]; };
+layout(set = 0, binding = 2) readonly buffer V { float v[]; };
+layout(set = 0, binding = 3) readonly buffer P { float p[]; };
+layout(set = 0, binding = 4) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint d; uint hd; uint n_keys; float softcap; } pc;
+shared float red[128];
+shared float sc[32];
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint base = gl_WorkGroupID.y * pc.hd;
+    uint i = gl_LocalInvocationID.x;
+    bool live = i < pc.hd;
+    float qi = live ? q[t * pc.d + base + i] : 0.0;
+    uint nk = min(pc.n_keys, t + 1u);
+    for (uint j = 0u; j < nk; j++) {
+        red[i] = live ? qi * (k[(t - j) * pc.d + base + i] + p[j * pc.d + base + i]) : 0.0;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1) {
+            if (i < s) red[i] += red[i + s];
+            barrier();
+        }
+        if (i == 0u) sc[j] = tanh(red[0] / pc.softcap) * pc.softcap;
+        barrier();
+    }
+    float mx = -1e30;
+    for (uint j = 0u; j < nk; j++) mx = max(mx, sc[j]);
+    float sum = 0.0;
+    for (uint j = 0u; j < nk; j++) sum += exp(sc[j] - mx);
+    if (live) {
+        float acc = 0.0;
+        for (uint j = 0u; j < nk; j++) acc += exp(sc[j] - mx) * v[(t - j) * pc.d + base + i];
+        o[t * pc.d + base + i] = acc / sum;
+    }
+}

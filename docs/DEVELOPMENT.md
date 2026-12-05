@@ -138,12 +138,13 @@ Decided against, or not possible here, with the reason:
   prefill attention kernels on Vulkan and HIP, llama.cpp `mtmd_decode_use_non_causal`), so one image must be a
   single prefill batch and is capped at 256 tokens. Gemma 4 image rows take the per-layer token row of token 0, as
   llama.cpp does. Not done: the CPU executor (image requests fail there).
-- **Audio (Gemma 4)**: `audio_gemma.rs`, CPU only: the `gemma4a` conformer (E2B / E4B: log-mel, two stride-2 convolutions,
+- **Audio (Gemma 4)**: `audio_gemma.rs` (CPU reference) and `audio_gemma_vk.rs` (the conformer blocks on Vulkan, cosine
+  0.9998+ against the CPU; the log-mel, subsampling convolutions and output projections stay on the CPU): the `gemma4a` conformer (E2B / E4B: log-mel, two stride-2 convolutions,
   12 blocks of half-step FFN, chunked local attention with relative positions and a 50 soft cap, depthwise causal
   convolution) and the `gemma4ua` raw-frame embedder (12B), checked against libmtmd `mtmd_encode_chunk` embeddings
   (worst token cosine 0.99993 on an 11 s speech clip, also across the 30 s segment boundary). Audio rows are causal
   (`Executor::set_media_audio`), plain RoPE positions, `<|audio|>` expanded like the image placeholder. WAV only (no
-  MP3 / FLAC decoder in the tree). Not done: a GPU conformer (CPU: ~1.2 s per 11 s of audio, ~35 s for the 300 s cap).
+  MP3 / FLAC decoder in the tree). Encoding: ~0.3 s per 30 s on Vulkan, ~3.3 s on the CPU.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are

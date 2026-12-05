@@ -1,0 +1,24 @@
+#version 460
+// Gemma 4 audio conformer convolution: out[t][c] = sum_{j < taps} u(t + j - (taps - 1), c) * w[c * taps + j], where
+// u(t', c) = gl[t'][c] * sigmoid(gl[t'][d + c]) (GLU over the pointwise projection) and u = 0 before row 0 (causal).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer G { float gl[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; uint d; uint taps; } pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u);
+    if (idx >= pc.n * pc.d) return;
+    uint t = idx / pc.d;
+    uint c = idx % pc.d;
+    float s = 0.0;
+    for (uint j = 0u; j < pc.taps; j++) {
+        int ti = int(t) + int(j) - int(pc.taps - 1u);
+        if (ti >= 0) {
+            uint r = uint(ti) * 2u * pc.d;
+            float g = gl[r + pc.d + c];
+            s += gl[r + c] / (1.0 + exp(-g)) * w[c * pc.taps + j];
+        }
+    }
+    o[idx] = s;
+}

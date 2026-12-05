@@ -1168,6 +1168,64 @@ impl<'a> Recorder<'a> {
         );
     }
     /// `y[i] = act(y[i] + bias[i % m])` over `n` elements; `gelu` selects the tanh GELU.
+    /// `y[i] = act(y[i] * s * w[i % m])` over `n` elements from `y_off` (no `w`: no column scale); `silu`: SiLU after.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mul_cols_act(&mut self, y: &Buffer, y_off: u64, w: Option<&Buffer>, n: u32, m: u32, s: f32, silu: bool) {
+        let pc = [off_u32(y_off), n, m.max(1), s.to_bits(), silu as u32, w.is_some() as u32];
+        let (gx, gy) = groups_1d(n, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.mul_cols_act,
+            &[y.buf, w.unwrap_or(y).buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
+            1,
+        );
+    }
+
+    /// Gemma 4 audio conformer attention (see `audio_local_attn.comp`): `n` rows of width `d`, heads of `head_dim`
+    /// (at most 128), each row sees itself and the `n_keys - 1` rows before it; `p` holds `n_keys` relative-position rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn audio_local_attn(
+        &mut self,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        p: &Buffer,
+        out: &Buffer,
+        n: u32,
+        d: u32,
+        head_dim: u32,
+        n_keys: u32,
+        softcap: f32,
+    ) {
+        assert!(head_dim <= 128 && n_keys <= 32 && d.is_multiple_of(head_dim));
+        let pc = [d, head_dim, n_keys, softcap.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.audio_local_attn,
+            &[q.buf, k.buf, v.buf, p.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n,
+            d / head_dim,
+            1,
+        );
+    }
+
+    /// GLU over `gl` (`n` rows of `2 * d`) followed by a causal depthwise convolution with `taps` taps per channel
+    /// (`w`: `[d][taps]`), see `glu_dwconv.comp`.
+    pub fn glu_dwconv(&mut self, gl: &Buffer, w: &Buffer, out: &Buffer, n: u32, d: u32, taps: u32) {
+        let pc = [n, d, taps];
+        let (gx, gy) = groups_1d(n * d, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.glu_dwconv,
+            &[gl.buf, w.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
+            1,
+        );
+    }
+
     pub fn bias_act(&mut self, y: &Buffer, y_off: u64, bias: &Buffer, n: u32, m: u32, gelu: bool) {
         let pc = [off_u32(y_off), n, m, gelu as u32];
         let (gx, gy) = groups_1d(n, 256);

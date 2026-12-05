@@ -36,8 +36,8 @@ pub struct AppState {
     pub(crate) asr: Mutex<Option<(String, ocak_engine::asr::Qwen3AsrEngine)>>,
     /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
     pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::VisionEncoder>)>>,
-    /// Gemma 4 audio encoder of the model last asked for audio (CPU; reads the memory-mapped mmproj).
-    pub(crate) audio: Mutex<Option<(String, Arc<ocak_engine::audio_gemma::GemmaAudioEncoder>)>>,
+    /// Gemma 4 audio encoder of the model last asked for audio (Vulkan conformer on E2B / E4B, else CPU).
+    pub(crate) audio: Mutex<Option<(String, Arc<ocak_engine::audio_gemma::AudioEncoder>)>>,
     /// Recent encoder outputs by image content, so a multi-turn chat does not re-encode the same picture.
     pub(crate) vision_cache: std::sync::Mutex<Vec<(String, Arc<ocak_engine::vision::VisionEmbeds>)>>,
     /// Loaded native model: (id, template family, multi-slot, template opens `<think>` only on
@@ -230,22 +230,31 @@ impl AppState {
         &self,
         entry: &CatalogEntry,
         mmproj: &std::path::Path,
-    ) -> Result<Option<Arc<ocak_engine::audio_gemma::GemmaAudioEncoder>>, String> {
+    ) -> Result<Option<Arc<ocak_engine::audio_gemma::AudioEncoder>>, String> {
+        {
+            let slot = self.audio.lock().await;
+            if let Some((id, enc)) = slot.as_ref() {
+                if *id == entry.id {
+                    return Ok(Some(Arc::clone(enc)));
+                }
+            }
+        }
+        // Loading the GPU encoder allocates device memory: serialize with model loads and sleeps.
+        let _load_guard = self.load_lock.lock().await;
         let mut slot = self.audio.lock().await;
         if let Some((id, enc)) = slot.as_ref() {
             if *id == entry.id {
                 return Ok(Some(Arc::clone(enc)));
             }
         }
+        if let Some(old) = slot.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+        }
         let path = mmproj.to_path_buf();
+        // OCAK_VISION_CPU=1 forces the CPU reference encoders (diagnostic).
+        let gpu = self.cfg.backend != BackendKind::CpuAvx2 && std::env::var_os("OCAK_VISION_CPU").is_none();
         let enc = tokio::task::spawn_blocking(move || {
-            let g = Arc::new(ocak_gguf::GgufFile::open(&path).map_err(|e| e.to_string())?);
-            if ocak_engine::audio_gemma::GemmaAudioEncoder::kind_of(&g).is_none() {
-                return Ok(None);
-            }
-            ocak_engine::audio_gemma::GemmaAudioEncoder::from_gguf(g)
-                .map(Some)
-                .map_err(|e| format!("audio encoder load failed: {e}"))
+            ocak_engine::audio_gemma::AudioEncoder::load(&path, gpu).map_err(|e| format!("audio encoder load failed: {e}"))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -493,7 +502,9 @@ impl AppState {
         {
             let mut aud = self.audio.lock().await;
             if aud.as_ref().map(|(aid, _)| aid.as_str()) == Some(id) {
-                aud.take();
+                if let Some(old) = aud.take() {
+                    let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                }
             }
         }
         {

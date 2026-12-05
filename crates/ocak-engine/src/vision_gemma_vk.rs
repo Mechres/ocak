@@ -16,23 +16,23 @@ pub const MAX_PATCHES: usize = 16384;
 /// Above this many patches each transformer block is its own GPU submit (the driver's job timeout).
 const SPLIT_PATCHES: usize = 2048;
 /// Elementwise kernels with a 1-D grid cover at most 65535 workgroups of 256.
-const MAX_1D: usize = 65535 * 256;
+pub(crate) const MAX_1D: usize = 65535 * 256;
 
-fn be(e: impl ToString) -> EngineError {
+pub(crate) fn be(e: impl ToString) -> EngineError {
     EngineError::Backend(e.to_string())
 }
 
-fn up_vec(ctx: &Arc<VkContext>, data: &[f32]) -> Result<Buffer, EngineError> {
+pub(crate) fn up_vec(ctx: &Arc<VkContext>, data: &[f32]) -> Result<Buffer, EngineError> {
     let buf = ctx.create_device_buffer((data.len().max(1) * 4) as u64).map_err(be)?;
     ctx.upload(&buf, 0, bytemuck::cast_slice(data)).map_err(be)?;
     Ok(buf)
 }
 
-struct VLin {
+pub(crate) struct VLin {
     w: Buffer,
     ty: WType,
     k: u32,
-    m: u32,
+    pub(crate) m: u32,
     b: Option<Buffer>,
     /// (input min, input max, output min, output max)
     clamp: Option<[f32; 4]>,
@@ -40,7 +40,7 @@ struct VLin {
 
 /// Uploads the raw rows of one or more GGUF matrices stacked (same type and width). Float weights are zero-padded
 /// to a multiple of 32 columns (`pad_cols`) / rows (`pad_rows`) so the batched matmul can tile them.
-fn up_lin(ctx: &Arc<VkContext>, g: &GgufFile, parts: &[&Lin], pad_rows: bool, pad_cols: bool) -> Result<VLin, EngineError> {
+pub(crate) fn up_lin(ctx: &Arc<VkContext>, g: &GgufFile, parts: &[&Lin], pad_rows: bool, pad_cols: bool) -> Result<VLin, EngineError> {
     let infos: Vec<_> = parts
         .iter()
         .map(|l| match &l.w {
@@ -235,7 +235,7 @@ impl GemmaVkEncoder {
 
     /// Linear layer on the GPU with optional bias and clamps (`tmp` holds the clamped input).
     #[allow(clippy::too_many_arguments)]
-    fn lin(rec: &mut ocak_vk::Recorder<'_>, l: &VLin, x: &Buffer, x_off: u64, tmp: &Buffer, out: &Buffer, out_off: u64, n: u32) {
+    pub(crate) fn lin(rec: &mut ocak_vk::Recorder<'_>, l: &VLin, x: &Buffer, x_off: u64, tmp: &Buffer, out: &Buffer, out_off: u64, n: u32) {
         let (src, soff) = match l.clamp {
             Some([lo, hi, _, _]) if lo > f32::MIN || hi < f32::MAX => {
                 let total = n as usize * l.k as usize;

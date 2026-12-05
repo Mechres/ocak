@@ -21,15 +21,15 @@ use std::sync::Arc;
 
 pub const SAMPLE_RATE: usize = 16000;
 /// Samples per segment encoded on its own (llama.cpp `mtmd_audio_preprocessor_gemma4a::segment_seconds`).
-const SEGMENT_SAMPLES: usize = 30 * SAMPLE_RATE;
+pub(crate) const SEGMENT_SAMPLES: usize = 30 * SAMPLE_RATE;
 const N_FFT: usize = 512;
 const WINDOW: usize = 320;
 const HOP: usize = 160;
-const EPS: f32 = 1e-6;
+pub(crate) const EPS: f32 = 1e-6;
 /// Chunked local attention: a query sees itself and the `MAX_PAST - 1` keys before it (llama.cpp `max_past`; its
 /// 12-query blocks are only a batching layout).
-const MAX_PAST: usize = 12;
-const SOFTCAP: f32 = 50.0;
+pub(crate) const MAX_PAST: usize = 12;
+pub(crate) const SOFTCAP: f32 = 50.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GemmaAudioKind {
@@ -75,7 +75,8 @@ pub struct GemmaAudioEncoder {
     pub(crate) n_embd: usize,
     pub(crate) n_head: usize,
     pub(crate) n_mel: usize,
-    /// Subsampling convolutions: `[c_out][c_in][3][3]` kernels (time, frequency) and the channel LayerNorm weights.
+    /// Subsampling convolutions: `[c_out][3][3][c_in]` kernels (time, frequency, input channel; the file's
+    /// `[c_out][c_in][3][3]` reordered at load so the inner loop is contiguous) and the channel LayerNorm weights.
     pub(crate) conv_w: [Vec<f32>; 2],
     pub(crate) conv_ch: [usize; 2],
     pub(crate) conv_norm: [Vec<f32>; 2],
@@ -149,6 +150,18 @@ impl GemmaAudioEncoder {
                 return Err(EngineError::Unsupported(format!("gemma4a: conv {i} shape")));
             }
             conv_ch[i] = w.len() / (9 * c_in);
+            let w = {
+                let co_n = conv_ch[i];
+                let mut r = vec![0f32; w.len()];
+                for co in 0..co_n {
+                    for ci in 0..c_in {
+                        for tap in 0..9 {
+                            r[(co * 9 + tap) * c_in + ci] = w[(co * c_in + ci) * 9 + tap];
+                        }
+                    }
+                }
+                r
+            };
             conv_norm[i] = req_f32(&g, &format!("a.conv1d.{i}.norm.weight"))?;
             if conv_norm[i].len() != conv_ch[i] || g.tensor(&format!("a.conv1d.{i}.bias")).is_some() {
                 return Err(EngineError::Unsupported(format!("gemma4a: conv {i} norm / bias")));
@@ -336,9 +349,7 @@ impl GemmaAudioEncoder {
                                     continue;
                                 }
                                 let src = &x[(ti as usize * f_len + fi as usize) * c_in..][..c_in];
-                                for (ci, &xv) in src.iter().enumerate() {
-                                    s += xv * w[((co * c_in + ci) * 3 + kt) * 3 + kf];
-                                }
+                                s += dot(src, &w[((co * 3 + kt) * 3 + kf) * c_in..][..c_in]);
                             }
                         }
                         *v = s;
@@ -476,6 +487,53 @@ impl GemmaAudioEncoder {
     }
 }
 
+/// The audio encoder of a Gemma 4 mmproj: the Vulkan conformer when asked for and available (E2B / E4B), else the CPU
+/// reference (the 12B raw-frame embedder always runs on the CPU, in well under 0.1 s).
+pub enum AudioEncoder {
+    Cpu(GemmaAudioEncoder),
+    #[cfg(feature = "vulkan")]
+    Vk(crate::audio_gemma_vk::GemmaAudioVk),
+}
+
+impl AudioEncoder {
+    /// None when the mmproj has no Gemma 4 audio encoder.
+    pub fn load(path: impl AsRef<Path>, gpu: bool) -> Result<Option<Self>, EngineError> {
+        let g = Arc::new(GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?);
+        let Some(kind) = GemmaAudioEncoder::kind_of(&g) else {
+            return Ok(None);
+        };
+        let cpu = GemmaAudioEncoder::from_gguf(Arc::clone(&g))?;
+        #[cfg(feature = "vulkan")]
+        if gpu && kind == GemmaAudioKind::Conformer {
+            match crate::audio_gemma_vk::GemmaAudioVk::from_cpu(cpu) {
+                Ok(v) => return Ok(Some(Self::Vk(v))),
+                Err(e) => {
+                    eprintln!("ocak: Vulkan audio encoder unavailable ({e}); using the CPU encoder");
+                    return Ok(Some(Self::Cpu(GemmaAudioEncoder::from_gguf(g)?)));
+                }
+            }
+        }
+        let _ = (gpu, kind);
+        Ok(Some(Self::Cpu(cpu)))
+    }
+
+    pub fn encode(&self, samples: &[f32]) -> Result<VisionEmbeds, EngineError> {
+        match self {
+            Self::Cpu(e) => e.encode(samples),
+            #[cfg(feature = "vulkan")]
+            Self::Vk(e) => e.encode(samples),
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Cpu(_) => "cpu",
+            #[cfg(feature = "vulkan")]
+            Self::Vk(_) => "vulkan",
+        }
+    }
+}
+
 /// Mel frames of a segment of `n` samples (PyTorch `unfold(size=321, step=160)` over the left-padded waveform).
 fn mel_frames(n: usize) -> usize {
     let with_left = (n + WINDOW / 2) as i64;
@@ -522,7 +580,7 @@ fn mel_tables(n_mel: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
 }
 
 /// `[MAX_PAST + 1][d]` sinusoidal table: row r encodes relative distance r (sin half, then cos half).
-fn rel_pos_table(d: usize) -> Vec<f32> {
+pub(crate) fn rel_pos_table(d: usize) -> Vec<f32> {
     let half = d / 2;
     let inc = (10000f32).ln() / (half.max(2) - 1) as f32;
     let mut t = vec![0f32; (MAX_PAST + 1) * d];
