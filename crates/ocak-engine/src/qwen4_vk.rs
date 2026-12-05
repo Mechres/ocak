@@ -13,6 +13,14 @@ use std::sync::Arc;
 const PB: usize = 1024;
 const _: () = assert!(PB == 1024, "keep crate::qwen4_vk_batch() in step with PB");
 
+/// Records with deferred barriers (OCAK_QWEN4_DEFER=0 turns them off): a dispatch is followed by a barrier only where
+/// the recording asks for one, so independent work in one phase (the down experts' cache fill next to the gate/up
+/// matvecs, the shared expert next to the routed ones, q/k/v and the router) can overlap on the GPU.
+fn defer_barriers() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_QWEN4_DEFER").map_or(true, |v| v != "0"))
+}
+
 fn be(e: ocak_vk::VkError) -> EngineError {
     EngineError::Backend(e.to_string())
 }
@@ -946,6 +954,7 @@ impl Qwen4VkExec {
             ctx.upload(&self.b.res, 0, bytemuck::cast_slice(h)).map_err(be)?;
         }
         let mut rec = ctx.try_begin().map_err(be)?;
+        rec.set_defer_barriers(defer_barriers());
         self.rec_mtp_block(&mut rec, m, (&m.emb, 0), pos);
         self.rec_hc_mix(&mut rec, &m.head, &self.b.inj_a, 1);
         let o = &self.output;
@@ -982,6 +991,7 @@ impl Qwen4VkExec {
         ctx.upload(&m.erows, 0, bytemuck::cast_slice(&e_all)).map_err(be)?;
         let t0 = std::time::Instant::now();
         let mut rec = ctx.try_begin().map_err(be)?;
+        rec.set_defer_barriers(defer_barriers());
         for i in 0..cnt {
             rec.copy(&m.hrows, (i * hw) as u64, &self.b.res, 0, hw as u32);
             rec.barrier();
@@ -1589,6 +1599,7 @@ impl Qwen4VkExec {
         let mut router = vec![0f32; tokens.len() * n_exp];
         laps[1] = t_start.elapsed().as_secs_f64(); // uploads done
         let mut rec = ctx.try_begin().map_err(be)?;
+        rec.set_defer_barriers(defer_barriers());
         if small {
             rec.update(&self.b.rope_pos, 0, bytemuck::cast_slice(&triples));
             rec.update(&self.b.pos3_all, (pos0 * 12) as u64, bytemuck::cast_slice(&triples));
@@ -1661,6 +1672,7 @@ impl Qwen4VkExec {
                     }
                     ctx.upload(&self.b.moe_up, 0, bytemuck::cast_slice(&moe)).map_err(be)?;
                     rec = ctx.try_begin().map_err(be)?;
+                    rec.set_defer_barriers(defer_barriers());
                     pending_cpu = true;
                 }
             }
