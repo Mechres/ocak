@@ -33,13 +33,13 @@ pub enum GemmaVisionKind {
 fn missing(name: &str) -> EngineError {
     EngineError::Unsupported(format!("gemma vision: missing {name}"))
 }
-fn req_t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
+pub(crate) fn req_t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
     g.tensor(name).cloned().ok_or_else(|| missing(name))
 }
-fn req_f32(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
+pub(crate) fn req_f32(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
     g.try_tensor_to_f32(&req_t(g, name)?).map_err(|e| EngineError::Gguf(e.to_string()))
 }
-fn opt_f32(g: &GgufFile, name: &str) -> Result<Option<Vec<f32>>, EngineError> {
+pub(crate) fn opt_f32(g: &GgufFile, name: &str) -> Result<Option<Vec<f32>>, EngineError> {
     g.tensor(name)
         .map(|t| g.try_tensor_to_f32(t).map_err(|e| EngineError::Gguf(e.to_string())))
         .transpose()
@@ -66,7 +66,7 @@ pub(crate) struct Lin {
 }
 
 impl Lin {
-    fn load(g: &GgufFile, base: &str, clamped: bool) -> Result<Self, EngineError> {
+    pub(crate) fn load(g: &GgufFile, base: &str, clamped: bool) -> Result<Self, EngineError> {
         let clamp = if clamped {
             let c = [
                 scalar(g, &format!("{base}.input_min"), f32::MIN)?,
@@ -92,7 +92,7 @@ impl Lin {
         }
     }
 
-    fn apply(&self, g: &GgufFile, x: &[f32], n: usize) -> Vec<f32> {
+    pub(crate) fn apply(&self, g: &GgufFile, x: &[f32], n: usize) -> Vec<f32> {
         let clamped;
         let x = match self.clamp {
             Some([lo, hi, _, _]) => {

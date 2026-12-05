@@ -574,6 +574,9 @@ fn image_parts_and_seed_helpers() {
     assert!(has_image_parts(&img));
     let anth = vec![json!({ "role": "user", "content": [ { "type": "image", "source": { "type": "base64", "data": "AAAA" } } ] })];
     assert!(has_image_parts(&anth));
+    let audio =
+        vec![json!({ "role": "user", "content": [ { "type": "input_audio", "input_audio": { "data": "AAAA", "format": "wav" } } ] })];
+    assert!(has_image_parts(&audio));
     let text = vec![
         json!({ "role": "user", "content": [ { "type": "text", "text": "hi" } ] }),
         json!({ "role": "user", "content": "plain" }),

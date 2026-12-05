@@ -59,20 +59,21 @@ pub(crate) fn sampler_seed(seed: Option<i64>) -> u64 {
     seed.map(|s| (s as u64).max(1)).unwrap_or(0)
 }
 
-/// True when any message carries an image part (OpenAI `image_url` / `input_image`, Anthropic `image`).
+/// True when any message carries an image or audio part (OpenAI `image_url` / `input_image` / `input_audio`,
+/// Anthropic `image`).
 pub(crate) fn has_image_parts(messages: &[Value]) -> bool {
     fn any_image(content: &Value) -> bool {
         content.as_array().is_some_and(|parts| {
             parts
                 .iter()
-                .any(|p| crate::vision::is_image_part(p) || p.get("content").is_some_and(any_image))
+                .any(|p| crate::vision::is_image_part(p) || crate::vision::is_audio_part(p) || p.get("content").is_some_and(any_image))
         })
     }
     messages.iter().any(|m| m.get("content").is_some_and(any_image))
 }
 
 pub(crate) const IMAGE_UNSUPPORTED: &str =
-    "image inputs are not supported by native models (vision models are not implemented); remove the image parts or use a bridged model";
+    "this model takes no image or audio input: images need Qwen3-VL, Qwen4, Gemma 3 or Gemma 4 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B); remove those parts or use a bridged model";
 
 pub(crate) fn def_max_tok() -> usize {
     256
@@ -436,7 +437,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
     // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
     // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
-    let n_image_markers = prompt.chars().filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER).count();
+    let n_image_markers = prompt
+        .chars()
+        .filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER || c == crate::vision::AUDIO_PLACEHOLDER)
+        .count();
     if vision_model {
         prompt = crate::vision::splice_markers(&prompt, &entry.arch);
     }
@@ -465,7 +469,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     if vision_model && n_image_markers != images.len() {
         return oai_error(
             StatusCode::BAD_REQUEST,
-            "the number of <|image_pad|> markers does not match the number of images",
+            "the number of media markers does not match the number of images and audio clips",
         );
     }
     let greq = GenRequest {

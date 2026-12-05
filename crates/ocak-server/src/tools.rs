@@ -406,8 +406,12 @@ fn parts_to_string(parts: &[Value]) -> String {
     let mut out = String::new();
     let mut prev_text = false;
     for p in parts {
-        if crate::vision::is_image_part(p) {
-            out.push(crate::vision::IMAGE_PLACEHOLDER);
+        if crate::vision::is_image_part(p) || crate::vision::is_audio_part(p) {
+            out.push(if crate::vision::is_audio_part(p) {
+                crate::vision::AUDIO_PLACEHOLDER
+            } else {
+                crate::vision::IMAGE_PLACEHOLDER
+            });
             prev_text = false;
             continue;
         }

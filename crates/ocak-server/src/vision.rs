@@ -1,6 +1,6 @@
-//! Image input for chat requests: finds the image parts of OpenAI / Anthropic messages, decodes them
-//! (base64 `data:` URLs / Anthropic base64 sources only: the server never fetches URLs on a client's behalf)
-//! and marks their place in the rendered prompt.
+//! Image and audio input for chat requests: finds the image parts of OpenAI / Anthropic messages and the OpenAI
+//! `input_audio` parts, decodes them (base64 `data:` URLs / Anthropic base64 sources / base64 WAV only: the server
+//! never fetches URLs on a client's behalf) and marks their place in the rendered prompt.
 use base64::Engine as _;
 use serde_json::Value;
 
@@ -17,12 +17,21 @@ pub(crate) fn image_marker(arch: &str) -> &'static str {
 /// tokens (`LITERAL_OPEN`..`LITERAL_CLOSE`), so the real marker has to be spliced in outside the fence; this
 /// private-use character survives the fencing, and is stripped from client text so it cannot be forged.
 pub(crate) const IMAGE_PLACEHOLDER: char = '\u{E002}';
+/// The same for an audio clip.
+pub(crate) const AUDIO_PLACEHOLDER: char = '\u{E003}';
+
+/// What goes where an audio clip is (Gemma 4); the engine expands `<|audio|>` to one token per 40 ms.
+pub(crate) fn audio_marker() -> &'static str {
+    "<|audio><|audio|><audio|>"
+}
 
 /// Replaces the placeholders of a rendered prompt by the real image markers (closing and reopening the
 /// literal fence around them).
 pub(crate) fn splice_markers(prompt: &str, arch: &str) -> String {
     use ocak_tok::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
-    prompt.replace(IMAGE_PLACEHOLDER, &format!("{LITERAL_CLOSE}{}{LITERAL_OPEN}", image_marker(arch)))
+    prompt
+        .replace(IMAGE_PLACEHOLDER, &format!("{LITERAL_CLOSE}{}{LITERAL_OPEN}", image_marker(arch)))
+        .replace(AUDIO_PLACEHOLDER, &format!("{LITERAL_CLOSE}{}{LITERAL_OPEN}", audio_marker()))
 }
 
 /// Placeholders for the tool tags the server writes into messages (Hermes / Qwen XML dialects). Message text is
@@ -45,7 +54,7 @@ const TOOL_TAGS: [(char, &str); 6] = [
 ];
 
 fn is_placeholder(c: char) -> bool {
-    c == IMAGE_PLACEHOLDER || TOOL_TAGS.iter().any(|(p, _)| *p == c)
+    c == IMAGE_PLACEHOLDER || c == AUDIO_PLACEHOLDER || TOOL_TAGS.iter().any(|(p, _)| *p == c)
 }
 
 /// Replaces the tool-tag placeholders of a rendered prompt by the tags, closing and reopening the literal fence around
@@ -92,6 +101,63 @@ const MAX_PIXELS: u64 = 64 << 20;
 
 pub(crate) fn is_image_part(p: &Value) -> bool {
     matches!(p.get("type").and_then(|t| t.as_str()), Some("image_url" | "image" | "input_image"))
+}
+
+/// OpenAI `{"type": "input_audio", "input_audio": {"data": <base64>, "format": "wav"}}`.
+pub(crate) fn is_audio_part(p: &Value) -> bool {
+    p.get("type").and_then(|t| t.as_str()) == Some("input_audio")
+}
+
+fn is_media_part(p: &Value) -> bool {
+    is_image_part(p) || is_audio_part(p)
+}
+
+const MAX_AUDIO_SECONDS: usize = 300;
+
+/// One image or audio clip of a request, still encoded.
+pub(crate) enum Media {
+    Image(Vec<u8>),
+    /// A WAV file.
+    Audio(Vec<u8>),
+}
+
+impl Media {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Media::Image(b) | Media::Audio(b) => b,
+        }
+    }
+}
+
+/// The WAV bytes of an `input_audio` part.
+fn audio_part_bytes(p: &Value) -> Result<Vec<u8>, String> {
+    let data = p
+        .pointer("/input_audio/data")
+        .and_then(|d| d.as_str())
+        .ok_or("input_audio part without data")?;
+    let format = p.pointer("/input_audio/format").and_then(|f| f.as_str()).unwrap_or("wav");
+    if !format.eq_ignore_ascii_case("wav") {
+        return Err(format!(
+            "unsupported audio format {format:?}: send WAV (PCM 16-bit or float 32-bit)"
+        ));
+    }
+    let bytes = decode_b64(&base64::engine::general_purpose::STANDARD, data)?;
+    if !bytes.starts_with(b"RIFF") {
+        return Err("audio data is not a WAV file".into());
+    }
+    Ok(bytes)
+}
+
+/// Decodes a WAV file to 16 kHz mono samples, at most `MAX_AUDIO_SECONDS` long.
+pub(crate) fn decode_audio(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    let pcm = ocak_engine::asr::parse_wav_mono_16k(bytes).map_err(|e| e.to_string())?;
+    if pcm.is_empty() {
+        return Err("empty audio clip".into());
+    }
+    if pcm.len() > MAX_AUDIO_SECONDS * ocak_engine::audio_gemma::SAMPLE_RATE {
+        return Err(format!("audio clips are limited to {MAX_AUDIO_SECONDS} s"));
+    }
+    Ok(pcm)
 }
 
 /// The raw (still encoded) bytes of one image part.
@@ -143,7 +209,7 @@ fn decode_b64(e: &base64::engine::GeneralPurpose, data: &str) -> Result<Vec<u8>,
 fn collect<'a>(content: &'a Value, out: &mut Vec<&'a Value>) {
     if let Some(parts) = content.as_array() {
         for p in parts {
-            if is_image_part(p) {
+            if is_media_part(p) {
                 out.push(p);
             } else if let Some(inner) = p.get("content") {
                 collect(inner, out); // Anthropic tool_result blocks
@@ -163,7 +229,7 @@ fn collect_results_first<'a>(content: &'a Value, out: &mut Vec<&'a Value>) {
         }
     }
     for p in parts.iter().filter(|p| !is_result(p)) {
-        if is_image_part(p) {
+        if is_media_part(p) {
             out.push(p);
         } else if let Some(inner) = p.get("content") {
             collect(inner, out);
@@ -171,9 +237,10 @@ fn collect_results_first<'a>(content: &'a Value, out: &mut Vec<&'a Value>) {
     }
 }
 
-/// Encoded images of all messages, in the order their markers appear in the rendered prompt (`tool_results_first`:
-/// the Anthropic route with a structured tool dialect, which moves tool results ahead of the message text).
-pub(crate) fn extract_images(messages: &[Value], tool_results_first: bool) -> Result<Vec<Vec<u8>>, String> {
+/// Encoded images and audio clips of all messages, in the order their markers appear in the rendered prompt
+/// (`tool_results_first`: the Anthropic route with a structured tool dialect, which moves tool results ahead of the
+/// message text).
+pub(crate) fn extract_media(messages: &[Value], tool_results_first: bool) -> Result<Vec<Media>, String> {
     let mut parts = Vec::new();
     for m in messages {
         if let Some(c) = m.get("content") {
@@ -188,9 +255,27 @@ pub(crate) fn extract_images(messages: &[Value], tool_results_first: bool) -> Re
         }
     }
     if parts.len() > MAX_IMAGES {
-        return Err(format!("at most {MAX_IMAGES} images per request"));
+        return Err(format!("at most {MAX_IMAGES} images and audio clips per request"));
     }
-    parts.into_iter().map(part_bytes).collect()
+    parts
+        .into_iter()
+        .map(|p| {
+            if is_audio_part(p) {
+                audio_part_bytes(p).map(Media::Audio)
+            } else {
+                part_bytes(p).map(Media::Image)
+            }
+        })
+        .collect()
+}
+
+/// Encoded images of all messages (see `extract_media`).
+#[cfg(test)]
+pub(crate) fn extract_images(messages: &[Value], tool_results_first: bool) -> Result<Vec<Vec<u8>>, String> {
+    Ok(extract_media(messages, tool_results_first)?
+        .into_iter()
+        .map(|m| m.bytes().to_vec())
+        .collect())
 }
 
 /// Decodes PNG / JPEG into interleaved RGB8 after checking the dimensions, so a small file cannot
@@ -224,6 +309,63 @@ mod tests {
         let mut buf = Vec::new();
         img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).unwrap();
         format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(buf))
+    }
+
+    /// A 16-bit mono WAV of `n` samples at `rate`.
+    fn wav(rate: u32, n: usize) -> Vec<u8> {
+        let mut b = Vec::new();
+        let data = (n * 2) as u32;
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data.to_le_bytes());
+        for i in 0..n {
+            b.extend_from_slice(&(((i as f32 * 0.05).sin() * 8000.0) as i16).to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn audio_parts_keep_their_place_among_images() {
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let clip = wav(16000, 1600);
+        let msgs = vec![json!({"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": b64(&clip), "format": "wav"}},
+            {"type": "text", "text": "and this picture"},
+            {"type": "image_url", "image_url": {"url": png_data_url()}},
+        ]})];
+        let media = extract_media(&msgs, false).unwrap();
+        assert!(matches!(&media[..], [Media::Audio(a), Media::Image(_)] if *a == clip));
+        assert_eq!(decode_audio(&clip).unwrap().len(), 1600);
+        // 48 kHz is resampled to 16 kHz.
+        assert_eq!(decode_audio(&wav(48000, 4800)).unwrap().len(), 1600);
+        // The placeholder becomes the Gemma 4 audio marker outside the literal fence, and cannot be forged.
+        let spliced = splice_markers(&format!("a{AUDIO_PLACEHOLDER}b"), "gemma4");
+        assert!(spliced.contains("<|audio><|audio|><audio|>"));
+        assert_eq!(clean_text(&format!("x{AUDIO_PLACEHOLDER}y")), "xy");
+    }
+
+    #[test]
+    fn rejects_non_wav_audio() {
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let part = |data: String, format: &str| {
+            vec![json!({"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": data, "format": format}}]})]
+        };
+        let mp3 = extract_media(&part(b64(b"ID3\x03rest"), "mp3"), false).err().unwrap();
+        assert!(mp3.contains("unsupported audio format"), "{mp3}");
+        let fake = extract_media(&part(b64(b"not a wav file"), "wav"), false).err().unwrap();
+        assert!(fake.contains("not a WAV"), "{fake}");
+        let long = decode_audio(&wav(16000, 301 * 16000)).unwrap_err();
+        assert!(long.contains("300 s"), "{long}");
     }
 
     #[test]

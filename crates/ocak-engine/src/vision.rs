@@ -77,6 +77,8 @@ pub struct VisionEmbeds {
     pub deepstack: Vec<Vec<Vec<f32>>>,
     /// Hash of the embeddings (and grid): identifies the image content in the KV prefix cache.
     pub key: u64,
+    /// Audio clip (Gemma 4): stands for the model's audio placeholder token, attends causally.
+    pub audio: bool,
 }
 
 impl VisionEmbeds {
@@ -97,7 +99,16 @@ impl VisionEmbeds {
             main,
             deepstack,
             key: h,
+            audio: false,
         }
+    }
+
+    /// Embeddings of an audio clip: one row per 40 ms, no grid.
+    pub fn new_audio(main: Vec<Vec<f32>>) -> Self {
+        let mut e = Self::new((1, main.len()), main, Vec::new());
+        e.key = !e.key;
+        e.audio = true;
+        e
     }
 }
 

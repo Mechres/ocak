@@ -246,6 +246,8 @@ pub struct VkExec {
     img_pos_buf: Buffer,
     /// End position of a bidirectional image block being prefilled (see `ModelConfig::image_bidirectional`); 0 otherwise.
     image_vis_end: u32,
+    /// The image batches being prefilled are audio (causal; see `Executor::set_media_audio`).
+    media_audio: bool,
     /// Set while an image batch is recorded: `x` already holds the embeddings, RoPE uses `img_pos_buf`.
     image_batch: Option<usize>,
     /// Set while several sequences' decode steps are recorded as one batch: row `b` takes the
@@ -1113,6 +1115,7 @@ impl VkExec {
             image_batch: None,
             slot_rows: Vec::new(),
             image_vis_end: 0,
+            media_audio: false,
             rope_delta: 0,
             pending_image: None,
             head_gate_buf,
@@ -1987,6 +1990,10 @@ impl Executor for VkExec {
         Ok(())
     }
 
+    fn set_media_audio(&mut self, audio: bool) {
+        self.media_audio = audio;
+    }
+
     fn forward_image_batch(
         &mut self,
         embds: &[&[f32]],
@@ -2030,7 +2037,7 @@ impl Executor for VkExec {
         }
         self.upload_pt(page_table)?;
         // A bidirectional image block must be one batch: every token attends to keys written by the same pass.
-        let bidir = self.cfg.image_bidirectional();
+        let bidir = self.cfg.image_bidirectional() && !self.media_audio;
         if bidir && embds.len() > self.prefill_max {
             return Err(EngineError::Context(format!(
                 "image of {} tokens exceeds this model's image limit of {} tokens",

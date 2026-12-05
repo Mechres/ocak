@@ -131,7 +131,10 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
     // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
     // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
-    let n_image_markers = prompt.chars().filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER).count();
+    let n_image_markers = prompt
+        .chars()
+        .filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER || c == crate::vision::AUDIO_PLACEHOLDER)
+        .count();
     if vision_model {
         prompt = crate::vision::splice_markers(&prompt, &entry.arch);
     }
@@ -155,7 +158,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     if vision_model && n_image_markers != images.len() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "the number of <|image_pad|> markers does not match the number of images" } })),
+            Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "the number of media markers does not match the number of images and audio clips" } })),
         )
             .into_response();
     }

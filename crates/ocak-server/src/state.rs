@@ -36,6 +36,8 @@ pub struct AppState {
     pub(crate) asr: Mutex<Option<(String, ocak_engine::asr::Qwen3AsrEngine)>>,
     /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
     pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::VisionEncoder>)>>,
+    /// Gemma 4 audio encoder of the model last asked for audio (CPU; reads the memory-mapped mmproj).
+    pub(crate) audio: Mutex<Option<(String, Arc<ocak_engine::audio_gemma::GemmaAudioEncoder>)>>,
     /// Recent encoder outputs by image content, so a multi-turn chat does not re-encode the same picture.
     pub(crate) vision_cache: std::sync::Mutex<Vec<(String, Arc<ocak_engine::vision::VisionEmbeds>)>>,
     /// Loaded native model: (id, template family, multi-slot, template opens `<think>` only on
@@ -223,7 +225,37 @@ impl AppState {
         Ok(enc)
     }
 
-    /// Decodes the images of a chat request and runs the vision encoder on each. The error carries the HTTP
+    /// The audio encoder in `mmproj` (Gemma 4 E2B / E4B / 12B), None when the projector has none.
+    async fn ensure_audio(
+        &self,
+        entry: &CatalogEntry,
+        mmproj: &std::path::Path,
+    ) -> Result<Option<Arc<ocak_engine::audio_gemma::GemmaAudioEncoder>>, String> {
+        let mut slot = self.audio.lock().await;
+        if let Some((id, enc)) = slot.as_ref() {
+            if *id == entry.id {
+                return Ok(Some(Arc::clone(enc)));
+            }
+        }
+        let path = mmproj.to_path_buf();
+        let enc = tokio::task::spawn_blocking(move || {
+            let g = Arc::new(ocak_gguf::GgufFile::open(&path).map_err(|e| e.to_string())?);
+            if ocak_engine::audio_gemma::GemmaAudioEncoder::kind_of(&g).is_none() {
+                return Ok(None);
+            }
+            ocak_engine::audio_gemma::GemmaAudioEncoder::from_gguf(g)
+                .map(Some)
+                .map_err(|e| format!("audio encoder load failed: {e}"))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let Some(enc) = enc else { return Ok(None) };
+        let enc = Arc::new(enc);
+        *slot = Some((entry.id.clone(), Arc::clone(&enc)));
+        Ok(Some(enc))
+    }
+
+    /// Decodes the images and audio clips of a chat request and runs the vision / audio encoder on each. The error carries the HTTP
     /// status: 400 for something the client sent, 500 for a failing model.
     pub(crate) async fn prepare_images(
         &self,
@@ -235,27 +267,54 @@ impl AppState {
         let Some(mmproj) = self.vision_mmproj(entry) else {
             return Err((StatusCode::BAD_REQUEST, crate::routes::IMAGE_UNSUPPORTED.to_string()));
         };
-        let sources = crate::vision::extract_images(messages, tool_results_first).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        let enc = self
-            .ensure_vision(entry, &mmproj)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let sources = crate::vision::extract_media(messages, tool_results_first).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        use crate::vision::Media;
+        let enc = if sources.iter().any(|m| matches!(m, Media::Image(_))) {
+            Some(
+                self.ensure_vision(entry, &mmproj)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?,
+            )
+        } else {
+            None
+        };
+        let audio_enc = if sources.iter().any(|m| matches!(m, Media::Audio(_))) {
+            match self.ensure_audio(entry, &mmproj).await {
+                Ok(Some(a)) => Some(a),
+                Ok(None) => return Err((StatusCode::BAD_REQUEST, "this model takes no audio input".to_string())),
+                Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
+            }
+        } else {
+            None
+        };
         let max_tokens = self.cfg.vision_max_tokens;
-        let keys: Vec<String> = sources.iter().map(|b| image_key(&entry.id, max_tokens, b)).collect();
+        let keys: Vec<String> = sources.iter().map(|m| image_key(&entry.id, max_tokens, m.bytes())).collect();
         let mut found: Vec<Option<Arc<ocak_engine::vision::VisionEmbeds>>> = {
             let c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
             keys.iter()
                 .map(|k| c.iter().find(|(ck, _)| ck == k).map(|(_, v)| Arc::clone(v)))
                 .collect()
         };
-        let todo: Vec<(usize, Vec<u8>)> = sources.into_iter().enumerate().filter(|(i, _)| found[*i].is_none()).collect();
+        let todo: Vec<(usize, Media)> = sources.into_iter().enumerate().filter(|(i, _)| found[*i].is_none()).collect();
         if !todo.is_empty() {
             let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let lost_in = Arc::clone(&lost);
             let encoded: Result<Vec<(usize, Arc<ocak_engine::vision::VisionEmbeds>)>, (StatusCode, String)> =
                 tokio::task::spawn_blocking(move || {
                     todo.iter()
-                        .map(|(i, bytes)| {
+                        .map(|(i, media)| {
+                            let bytes = match media {
+                                Media::Image(b) => b,
+                                Media::Audio(b) => {
+                                    let pcm = crate::vision::decode_audio(b).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                                    let a = audio_enc.as_ref().expect("audio encoder");
+                                    return a
+                                        .encode(&pcm)
+                                        .map(|e| (*i, Arc::new(e)))
+                                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                                }
+                            };
+                            let enc = enc.as_ref().expect("vision encoder");
                             let (rgb, w, h) = crate::vision::decode_rgb(bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
                             let (chw, ph, pw) = enc
                                 .preprocess(&rgb, w, h, max_tokens)
@@ -338,6 +397,7 @@ impl AppState {
             native: Mutex::new(None),
             asr: Mutex::new(None),
             vision: Mutex::new(None),
+            audio: Mutex::new(None),
             vision_cache: std::sync::Mutex::new(Vec::new()),
             active_meta: std::sync::RwLock::new(None),
             active_jinja: std::sync::RwLock::new(None),
@@ -428,6 +488,12 @@ impl AppState {
                 if let Some(old) = asr.take() {
                     let _ = tokio::task::spawn_blocking(move || drop(old)).await;
                 }
+            }
+        }
+        {
+            let mut aud = self.audio.lock().await;
+            if aud.as_ref().map(|(aid, _)| aid.as_str()) == Some(id) {
+                aud.take();
             }
         }
         {

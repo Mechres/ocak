@@ -18,7 +18,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
 | `POST` | `/v1/embeddings` | L2-normalised mean-pooled embeddings |
-| `POST` | `/v1/audio/transcriptions` | Speech to text with Qwen3-ASR (WAV upload) |
+| `POST` | `/v1/audio/transcriptions` | Speech to text with Qwen3-ASR (WAV upload); Gemma 4 takes audio in chat messages instead |
 | `POST` | `/v1/messages` | Anthropic Messages API (streaming, tools, thinking) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
 | `GET` | `/v1/ocak/status` | Loaded model, context size, KV format and pages, GPU / host telemetry |
@@ -100,6 +100,17 @@ On Gemma 3 and on Gemma 4 12B and larger the tokens of one image attend to each 
 image is prefilled as one batch and is capped at 256 tokens there. The Gemma 4 E2B / E4B and Gemma 3 encoders
 run on Vulkan (Gemma 3: about 2 s per image, 55 s on the CPU); the Gemma 4 12B+ embedder has no transformer and runs
 on the CPU in well under 0.1 s.
+
+**Audio (Gemma 4 E2B, E4B, 12B; native).** The same `mmproj` carries an audio encoder: send OpenAI `input_audio`
+parts (`{"type": "input_audio", "input_audio": {"data": <base64 WAV>, "format": "wav"}}`) in chat messages, in any
+order with text and images. WAV only (16-bit PCM or 32-bit float, any rate from 8 to 192 kHz, mono or multi-channel,
+resampled to 16 kHz with a band-limited sinc filter), up to 300 s per clip; other formats are a 400. Each 40 ms of
+audio becomes one decoder token (11 s = 275 tokens), attending causally. E2B / E4B run a 12-block conformer on the CPU
+(about 1.2 s per 11 s of audio; clips past 30 s are encoded in independent 30 s segments, as llama.cpp does); the
+12B projects raw 40 ms frames (well under 0.1 s). Embeddings match llama.cpp (worst token cosine 0.9999 on a speech
+clip) and greedy replies match llama-server. E4B transcribes speech word for word with a prompt like "Transcribe
+this audio."; the 12B tends to comment on what it hears instead (llama-server does the same). The 26B-A4B and 31B
+have no audio encoder (400).
 
 **Length.** Without `max_tokens`, generation runs until the model stops or the context is full.
 A conversation longer than the context window is trimmed on the OpenAI routes: the system

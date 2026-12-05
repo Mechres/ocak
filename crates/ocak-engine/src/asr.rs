@@ -122,16 +122,55 @@ pub fn parse_wav_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
             "WAV audio too long ({out_len} samples > {MAX_OUT_SAMPLES})"
         )));
     }
-    let mut resampled = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src = i as f64 * ratio;
-        let idx = (src.floor() as usize).min(mono.len() - 1);
-        let frac = (src - idx as f64) as f32;
-        let s0 = mono[idx];
-        let s1 = mono[(idx + 1).min(mono.len() - 1)];
-        resampled.push(s0 + frac * (s1 - s0));
-    }
-    Ok(resampled)
+    Ok(resample(&mono, ratio, out_len))
+}
+
+/// Band-limited resampling: each output sample is a Kaiser-windowed sinc sum of the input (32 zero crossings per
+/// side), low-passed at 99% of the lower Nyquist frequency so content above 8 kHz cannot alias into speech.
+/// `ratio` is input samples per output sample. Measured on a 16 kHz clip taken to 44.1 kHz (float) and back, Gemma 4
+/// E4B audio embeddings against the original: linear interpolation (the old method) and a 95% cutoff left 86-87 of
+/// 275 tokens below cosine 0.99 (the encoder reads the 7.6-8 kHz band of quiet passages), this 8 (llama.cpp's
+/// miniaudio resampler: 11).
+pub(crate) fn resample(x: &[f32], ratio: f64, out_len: usize) -> Vec<f32> {
+    const ZERO_CROSSINGS: f64 = 32.0;
+    const BETA: f64 = 8.0;
+    // Cutoff in cycles per input sample.
+    let fc = 0.5 * (1.0f64).min(1.0 / ratio) * 0.99;
+    let half = ZERO_CROSSINGS / (2.0 * fc);
+    let i0 = |v: f64| {
+        // Modified Bessel function of the first kind, order 0 (power series).
+        let (mut sum, mut term, mut k) = (1.0f64, 1.0f64, 1.0f64);
+        while term > 1e-12 * sum {
+            term *= (v / (2.0 * k)).powi(2);
+            sum += term;
+            k += 1.0;
+        }
+        sum
+    };
+    let norm = i0(BETA);
+    let n = x.len() as isize;
+    (0..out_len)
+        .into_par_iter()
+        .map(|i| {
+            let t = i as f64 * ratio;
+            let lo = (t - half).ceil() as isize;
+            let hi = (t + half).floor() as isize;
+            let mut acc = 0f64;
+            for k in lo.max(0)..=hi.min(n - 1) {
+                let d = t - k as f64;
+                let a = 2.0 * fc * d;
+                let sinc = if a.abs() < 1e-9 {
+                    1.0
+                } else {
+                    (std::f64::consts::PI * a).sin() / (std::f64::consts::PI * a)
+                };
+                let r = d / half;
+                let w = i0(BETA * (1.0 - r * r).max(0.0).sqrt()) / norm;
+                acc += x[k as usize] as f64 * 2.0 * fc * sinc * w;
+            }
+            acc as f32
+        })
+        .collect()
 }
 
 fn hz_to_mel_slaney(hz: f64) -> f64 {
@@ -657,5 +696,58 @@ mod tests {
         assert_eq!(wins.len(), 1);
         assert_eq!(wins[0].1, 100); // padded to 1 chunk of 100 frames
         assert_eq!(wins[0].0.len(), 128 * 100);
+    }
+}
+
+#[cfg(test)]
+mod resample_tests {
+    /// A 1 kHz sine at 44.1 kHz resampled to 16 kHz matches the 16 kHz sine; a 12 kHz tone is filtered out.
+    #[test]
+    fn sinc_resampler_keeps_speech_band_and_stops_aliases() {
+        let fin = 44100.0;
+        let tone = |f: f64, rate: f64, n: usize| {
+            (0..n)
+                .map(|i| (2.0 * std::f64::consts::PI * f * i as f64 / rate).sin() as f32)
+                .collect::<Vec<f32>>()
+        };
+        let x = tone(1000.0, fin, 44100);
+        let ratio = fin / 16000.0;
+        let out_len = (x.len() as f64 / ratio).round() as usize;
+        let y = super::resample(&x, ratio, out_len);
+        let want = tone(1000.0, 16000.0, out_len);
+        let err = y[200..out_len - 200]
+            .iter()
+            .zip(&want[200..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(err < 1e-3, "1 kHz error {err}");
+        let hf = super::resample(&tone(12000.0, fin, 44100), ratio, out_len);
+        let peak = hf[200..out_len - 200].iter().map(|v| v.abs()).fold(0f32, f32::max);
+        assert!(peak < 1e-3, "12 kHz leaks {peak}");
+    }
+
+    /// SNR of a resampled clip against a reference at 16 kHz (`OCAK_RESAMPLE_CHECK=resampled.wav,reference.wav`).
+    #[test]
+    #[ignore = "needs OCAK_RESAMPLE_CHECK"]
+    fn resampled_matches_reference() {
+        let Ok(spec) = std::env::var("OCAK_RESAMPLE_CHECK") else { return };
+        let (a, b) = spec.split_once(',').unwrap();
+        let x = super::parse_wav_mono_16k(&std::fs::read(a).unwrap()).unwrap();
+        let y = super::parse_wav_mono_16k(&std::fs::read(b).unwrap()).unwrap();
+        let n = x.len().min(y.len());
+        for lag in -3i64..=3 {
+            let (mut sig, mut err) = (0f64, 0f64);
+            for i in 100..n - 100 {
+                let j = (i as i64 + lag) as usize;
+                sig += (y[i] as f64).powi(2);
+                err += (x[j] as f64 - y[i] as f64).powi(2);
+            }
+            eprintln!(
+                "len {} vs {}, lag {lag}: SNR {:.2} dB",
+                x.len(),
+                y.len(),
+                10.0 * (sig / err).log10()
+            );
+        }
     }
 }

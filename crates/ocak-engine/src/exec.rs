@@ -336,6 +336,9 @@ pub trait Executor: Send {
             "image embeddings are not implemented for this executor".into(),
         ))
     }
+    /// Whether the next `forward_image_batch` calls carry audio embeddings: they attend causally even on models
+    /// whose image tokens see each other in both directions (`ModelConfig::image_bidirectional`).
+    fn set_media_audio(&mut self, _audio: bool) {}
     /// A run of consecutive image patches (KV slots `pos0..`): `embds[i]`, its DeepStack features
     /// `deepstack[i][k]` and RoPE ids `rope[i]`. The default feeds them one by one.
     fn forward_image_batch(

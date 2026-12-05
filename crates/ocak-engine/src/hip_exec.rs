@@ -216,6 +216,8 @@ pub struct HipExec {
     image_n_ds: Option<usize>,
     /// End position of a bidirectional image block being prefilled (see `ModelConfig::image_bidirectional`); 0 otherwise.
     image_vis_end: u32,
+    /// The image batches being prefilled are audio (causal; see `Executor::set_media_audio`).
+    media_audio: bool,
     /// Set while several sequences' decode steps run as one batch (Gemma 4 slots): row `b` takes the position and
     /// page-table slice of `slot_rows[b]` (empty: rows are consecutive tokens of one sequence).
     slot_rows: Vec<SlotRow>,
@@ -1000,6 +1002,7 @@ impl HipExec {
             img_pos_buf: ctx.alloc_buffer(pb * 12).map_err(|e| EngineError::Backend(e.to_string()))?,
             image_n_ds: None,
             image_vis_end: 0,
+            media_audio: false,
             slot_rows: Vec::new(),
             graph_argmax: None,
             graph_logits: None,
@@ -2965,6 +2968,10 @@ impl Executor for HipExec {
         self.forward_image_batch(&[embd], &[deepstack.to_vec()], pos, &[rope], page_table, out)
     }
 
+    fn set_media_audio(&mut self, audio: bool) {
+        self.media_audio = audio;
+    }
+
     fn forward_image_batch(
         &mut self,
         embds: &[&[f32]],
@@ -2989,7 +2996,7 @@ impl Executor for HipExec {
         }
         let n = embds.len();
         // A bidirectional image block must be one batch: every token attends to keys written by the same pass.
-        let bidir = self.cfg.image_bidirectional();
+        let bidir = self.cfg.image_bidirectional() && !self.media_audio;
         if bidir && n > self.prefill_batch {
             return Err(EngineError::Context(format!(
                 "image of {n} tokens exceeds this model's image limit of {} tokens",

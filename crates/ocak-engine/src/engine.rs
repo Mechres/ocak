@@ -3119,6 +3119,12 @@ impl RecSnapCache {
 /// The token that stands for one image in a prompt (expanded to one token per image embedding): Gemma 4
 /// `<|image|>` (between `<|image>` and `<image|>`), Gemma 3 `<image_soft_token>` (between `<start_of_image>` and
 /// `<end_of_image>`), Qwen-VL `<|image_pad|>` (between `<|vision_start|>` and `<|vision_end|>`).
+/// The audio placeholder token (expanded to one token per 40 ms of audio): Gemma 4 `<|audio|>` (between `<|audio>`
+/// and `<audio|>`). None for models without audio input.
+pub fn audio_pad_token(arch: &str) -> Option<&'static str> {
+    (arch == "gemma4").then_some("<|audio|>")
+}
+
 pub fn image_pad_token(arch: &str) -> &'static str {
     match arch {
         "gemma4" => "<|image|>",
@@ -3146,10 +3152,16 @@ impl NativeEngine {
             .tokenizer
             .token_id(pad_name)
             .ok_or_else(|| EngineError::Unsupported(format!("model has no {pad_name} token")))?;
-        let n_markers = tokens.iter().filter(|&&t| t == pad).count();
+        // Audio clips stand for the audio placeholder (Gemma 4), in prompt order with the images.
+        let audio_pad = audio_pad_token(&self.cfg.arch).and_then(|n| self.tokenizer.token_id(n));
+        if images.iter().any(|i| i.audio) && audio_pad.is_none() {
+            return Err(EngineError::Unsupported("this model does not take audio input".into()));
+        }
+        let is_marker = |t: u32| t == pad || Some(t) == audio_pad;
+        let n_markers = tokens.iter().filter(|&&t| is_marker(t)).count();
         if n_markers != images.len() {
             return Err(EngineError::Context(format!(
-                "{n_markers} image markers in the prompt for {} images",
+                "{n_markers} media markers in the prompt for {} images / audio clips",
                 images.len()
             )));
         }
@@ -3164,12 +3176,15 @@ impl NativeEngine {
         let mut spans = Vec::new();
         let mut k = 0;
         for &t in tokens.iter() {
-            if t == pad {
+            if is_marker(t) {
+                if images[k].audio != (t != pad) {
+                    return Err(EngineError::Context("images and audio clips are not in prompt order".into()));
+                }
                 spans.push(ImageSpan {
                     start: out.len(),
                     image: k,
                 });
-                out.extend(std::iter::repeat_n(pad, images[k].main.len()));
+                out.extend(std::iter::repeat_n(t, images[k].main.len()));
                 k += 1;
             } else {
                 out.push(t);
@@ -3254,7 +3269,8 @@ impl NativeEngine {
                     })
                     .collect();
                 let last = sp.start + img.main.len() == n;
-                self.exec.forward_image_batch(
+                self.exec.set_media_audio(img.audio);
+                let r = self.exec.forward_image_batch(
                     &embds,
                     &ds,
                     pos,
@@ -3264,7 +3280,9 @@ impl NativeEngine {
                         logits: last,
                         hidden: false,
                     },
-                )?;
+                );
+                self.exec.set_media_audio(false);
+                r?;
                 pos = sp.start + img.main.len();
             } else {
                 let end = spans.iter().map(|sp| sp.start).find(|&s| s > pos).unwrap_or(n);

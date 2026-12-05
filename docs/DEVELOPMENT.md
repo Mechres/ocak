@@ -137,7 +137,13 @@ Decided against, or not possible here, with the reason:
   RoPE positions; on Gemma 3 and Gemma 4 12B+ they attend to each other in both directions (`vis_end` in the
   prefill attention kernels on Vulkan and HIP, llama.cpp `mtmd_decode_use_non_causal`), so one image must be a
   single prefill batch and is capped at 256 tokens. Gemma 4 image rows take the per-layer token row of token 0, as
-  llama.cpp does. Not done: the CPU executor (image requests fail there), the Gemma 4 audio tower.
+  llama.cpp does. Not done: the CPU executor (image requests fail there).
+- **Audio (Gemma 4)**: `audio_gemma.rs`, CPU only: the `gemma4a` conformer (E2B / E4B: log-mel, two stride-2 convolutions,
+  12 blocks of half-step FFN, chunked local attention with relative positions and a 50 soft cap, depthwise causal
+  convolution) and the `gemma4ua` raw-frame embedder (12B), checked against libmtmd `mtmd_encode_chunk` embeddings
+  (worst token cosine 0.99993 on an 11 s speech clip, also across the 30 s segment boundary). Audio rows are causal
+  (`Executor::set_media_audio`), plain RoPE positions, `<|audio|>` expanded like the image placeholder. WAV only (no
+  MP3 / FLAC decoder in the tree). Not done: a GPU conformer (CPU: ~1.2 s per 11 s of audio, ~35 s for the 300 s cap).
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are
@@ -153,7 +159,7 @@ Decided against, or not possible here, with the reason:
   global heads use `attention_wide.comp` (the plain attention kernel with 8 register slots per lane, one workgroup
   per head and token). The attention scale 1.0 is folded into the query-norm weights at load. Verified against
   llama.cpp (logit cosine > 0.9987, greedy text, tokenizer incl. the new `gemma4` BPE, sliding window past 512
-  tokens). Image input works (see the Gemma vision entry below); the audio tower is not wired.
+  tokens). Image and audio input work (see the Gemma vision and audio entries below).
   26B-A4B (MoE: a dense MLP next to 128 fused gate|up experts, scaled-norm router, per-expert output scales) uses
   the Qwen3-MoE expert machinery (experts of the last N layers in host memory, grouped matmuls with VRAM staging):
   ~33 tok/s decode on the 12 GB card, same greedy text as llama.cpp up to near-ties; it needs Q5_1 (added to the
