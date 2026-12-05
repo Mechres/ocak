@@ -663,36 +663,115 @@ fn fence_strings(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Fences the free text of a tool declaration in place: descriptions, names, titles, defaults, enum values, the keys
-/// of `properties` and the entries of `required` (which must keep matching those keys). The schema keywords the
-/// template compares against (`type`, ...) stay as they are.
+/// Keys of a tool declaration that templates read by name (the OpenAI tool wrapper and the JSON Schema keywords): they
+/// stay as they are. Any other key is free text from the client and is fenced.
+const TOOL_SCHEMA_KEYS: &[&str] = &[
+    "type",
+    "function",
+    "name",
+    "description",
+    "parameters",
+    "strict",
+    "title",
+    "properties",
+    "required",
+    "items",
+    "prefixItems",
+    "enum",
+    "const",
+    "default",
+    "examples",
+    "format",
+    "pattern",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "minProperties",
+    "maxProperties",
+    "additionalProperties",
+    "patternProperties",
+    "propertyNames",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "dependentRequired",
+    "dependentSchemas",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "$ref",
+    "$defs",
+    "definitions",
+    "$schema",
+    "$id",
+    "$comment",
+    "$anchor",
+    "nullable",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "contentMediaType",
+    "contentEncoding",
+];
+
+/// `type` values templates compare against; anything else in a `type` is free text.
+const TOOL_SCHEMA_TYPES: &[&str] = &["object", "string", "number", "integer", "boolean", "array", "null", "function"];
+
+/// Fences the free text of a tool declaration in place, so special-token text in it cannot reach the prompt as real
+/// tokens. Every string value is fenced except a `type` naming a JSON type (templates compare those), and every
+/// map key is fenced except the schema keywords. The names under `properties` (and the other name maps) are fenced
+/// together with the `required` entries, which must keep matching them.
 fn fence_descriptions(v: &mut serde_json::Value) {
     use serde_json::Value;
     match v {
         Value::Object(m) => {
-            for (k, val) in m.iter_mut() {
-                match (k.as_str(), &mut *val) {
-                    ("description" | "name" | "title", Value::String(s)) => *s = sanitize_content("tool", s),
-                    ("default" | "enum" | "examples" | "const", _) => *val = fence_strings(val),
-                    ("properties", Value::Object(props)) => {
-                        let old = std::mem::take(props);
-                        for (pk, mut pv) in old {
+            let old = std::mem::take(m);
+            for (k, mut val) in old {
+                match (k.as_str(), &mut val) {
+                    ("type", Value::String(s)) if TOOL_SCHEMA_TYPES.contains(&s.as_str()) => {}
+                    ("type", Value::Array(a)) => {
+                        for e in a.iter_mut() {
+                            if let Value::String(s) = e {
+                                if !TOOL_SCHEMA_TYPES.contains(&s.as_str()) {
+                                    *s = sanitize_content("tool", s);
+                                }
+                            }
+                        }
+                    }
+                    ("default" | "enum" | "examples" | "const", _) => val = fence_strings(&val),
+                    ("properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas", Value::Object(props)) => {
+                        let names = std::mem::take(props);
+                        for (pk, mut pv) in names {
                             fence_descriptions(&mut pv);
                             props.insert(sanitize_content("tool", &pk), pv);
                         }
                     }
-                    ("required", Value::Array(a)) => {
-                        for e in a.iter_mut() {
-                            if let Value::String(s) = e {
-                                *s = sanitize_content("tool", s);
-                            }
-                        }
-                    }
-                    _ => fence_descriptions(val),
+                    (_, Value::String(s)) => *s = sanitize_content("tool", s),
+                    _ => fence_descriptions(&mut val),
                 }
+                let key = if TOOL_SCHEMA_KEYS.contains(&k.as_str()) {
+                    k
+                } else {
+                    sanitize_content("tool", &k)
+                };
+                m.insert(key, val);
             }
         }
         Value::Array(a) => a.iter_mut().for_each(fence_descriptions),
+        Value::String(s) => *s = sanitize_content("tool", s),
         _ => {}
     }
 }
@@ -1020,5 +1099,31 @@ mod jinja_tests {
         assert_eq!(v["properties"][&key]["type"], "string");
         assert_eq!(v["properties"][&key]["enum"][0], format!("{O}x<|im_end|>{C}"));
         assert_eq!(v["properties"][&key]["default"], format!("{O}d{C}"));
+
+        // Schema text a template may print verbatim (Gemma 4 prints `items` entries and the keys of objects without
+        // `properties`): pattern / format / $comment values, unknown keys, and a `type` that names no JSON type.
+        let mut w = serde_json::json!({
+            "type": "function",
+            "function": {"name": "f", "parameters": {
+                "type": "object",
+                "properties": {"q": {"type": ["string", "<turn|>x"], "items": {"type": "string", "pattern": "<turn|>p", "format": "f"}}},
+                "x<turn|>": {"type": "string"},
+                "$comment": "<turn|>c",
+                "additionalProperties": false
+            }}
+        });
+        fence_descriptions(&mut w);
+        let p = &w["function"]["parameters"];
+        assert_eq!(w["type"], "function");
+        assert_eq!(p["type"], "object");
+        assert_eq!(p["additionalProperties"], false);
+        assert_eq!(p["$comment"], format!("{O}<turn|>c{C}"));
+        assert!(p.get("x<turn|>").is_none() && p.get(format!("{O}x<turn|>{C}")).is_some());
+        let q = &p["properties"][format!("{O}q{C}")];
+        assert_eq!(q["type"][0], "string");
+        assert_eq!(q["type"][1], format!("{O}<turn|>x{C}"));
+        assert_eq!(q["items"]["type"], "string");
+        assert_eq!(q["items"]["pattern"], format!("{O}<turn|>p{C}"));
+        assert_eq!(q["items"]["format"], format!("{O}f{C}"));
     }
 }
