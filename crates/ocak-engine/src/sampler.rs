@@ -174,11 +174,24 @@ impl Sampler {
         }
         let mut cand = std::mem::take(&mut self.cand_buf);
         cand.clear();
+        // Without top-k, tokens more than 30 temperatures below the best weigh less than e^-30 each (all of them
+        // together < 1e-8 of the total): leave them out of the candidates instead of exponentiating and sorting
+        // the whole vocabulary (1.2-1.4 ms per token at 248k entries).
+        let floor = if p.top_k == 0 {
+            // Plain max first (vectorizes; NaN is skipped by f32::max); an infinite logit needs the filtered one.
+            let mut mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if !mx.is_finite() {
+                mx = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+            }
+            mx - 30.0 * p.temperature.max(1e-6)
+        } else {
+            f32::NEG_INFINITY
+        };
         cand.extend(
             logits
                 .iter()
                 .enumerate()
-                .filter(|(_, v)| v.is_finite())
+                .filter(|(_, v)| v.is_finite() && **v >= floor)
                 .map(|(i, &v)| (i as u32, v)),
         );
         if cand.is_empty() {
@@ -302,6 +315,9 @@ impl Sampler {
 
 /// The k largest finite logits as (id, logit), unordered, in one pass over the vocabulary.
 fn top_k_scan(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
+    if k > 64 {
+        return top_k_heap(logits, k);
+    }
     let mut top: Vec<(u32, f32)> = Vec::with_capacity(k);
     let (mut min_i, mut min_v) = (0usize, f32::INFINITY);
     let refresh = |top: &[(u32, f32)]| {
@@ -324,6 +340,40 @@ fn top_k_scan(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
         }
     }
     top
+}
+
+/// `top_k_scan` for larger k: a min-heap of the k best, O(n log k) instead of an O(k) minimum search per
+/// replacement (2.2 ms at k = 1000 over 248k logits).
+fn top_k_heap(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
+    use std::cmp::{Ordering, Reverse};
+    use std::collections::BinaryHeap;
+    #[derive(PartialEq)]
+    struct Item(f32, u32);
+    impl Eq for Item {}
+    impl PartialOrd for Item {
+        fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+            Some(self.cmp(o))
+        }
+    }
+    impl Ord for Item {
+        fn cmp(&self, o: &Self) -> Ordering {
+            // Ties: the lower id ranks higher, so it is kept (as the linear scan's first-come order does).
+            self.0.total_cmp(&o.0).then(o.1.cmp(&self.1))
+        }
+    }
+    let mut heap: BinaryHeap<Reverse<Item>> = BinaryHeap::with_capacity(k + 1);
+    for (i, &v) in logits.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
+        if heap.len() < k {
+            heap.push(Reverse(Item(v, i as u32)));
+        } else if heap.peek().is_some_and(|Reverse(m)| v > m.0) {
+            heap.pop();
+            heap.push(Reverse(Item(v, i as u32)));
+        }
+    }
+    heap.into_iter().map(|Reverse(Item(v, i))| (i, v)).collect()
 }
 
 #[cfg(test)]
@@ -430,6 +480,26 @@ mod tests {
     }
 
     #[test]
+    fn top_k_heap_keeps_the_same_set_as_the_scan() {
+        let mut s = 7u64;
+        let logits: Vec<f32> = (0..20_000)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((s >> 40) % 1000) as f32 / 10.0 // many ties
+            })
+            .collect();
+        for k in [65usize, 200, 1000] {
+            let mut a: Vec<(u32, f32)> = top_k_heap(&logits, k);
+            let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
+            idx.sort_by(|&x, &y| logits[y as usize].total_cmp(&logits[x as usize]).then(x.cmp(&y)));
+            let mut b: Vec<(u32, f32)> = idx[..k].iter().map(|&i| (i, logits[i as usize])).collect();
+            a.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+            b.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+            assert_eq!(a, b, "k={k}");
+        }
+    }
+
+    #[test]
     fn greedy_picks_max() {
         let mut s = Sampler::new(SamplerParams::greedy());
         assert_eq!(s.sample(&mut [0.1, 3.0, -1.0, f32::NEG_INFINITY]), 1);
@@ -495,19 +565,33 @@ mod speed {
                 ((s >> 40) as f32 / 16777216.0) * 20.0 - 10.0
             })
             .collect();
-        for (k, p) in [(40usize, 0.95f32), (0, 0.95), (0, 1.0)] {
-            let mut sm = Sampler::new(SamplerParams {
-                temperature: 0.7,
-                top_k: k,
-                top_p: p,
-                ..Default::default()
-            });
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                let mut l = base.clone();
-                std::hint::black_box(sm.sample(&mut l));
+        // A model-like distribution: most logits far below a few dozen plausible tokens.
+        let peaked: Vec<f32> = base
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| if i % 5000 == 0 { 12.0 + v / 4.0 } else { v - 8.0 })
+            .collect();
+        // Typical LLM logits: a handful of candidates some 20-30 above a bulk spread around zero.
+        let model: Vec<f32> = base
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| if i % 5000 == 0 { 24.0 + v / 4.0 } else { v / 3.0 })
+            .collect();
+        for (name, logits) in [("uniform", &base), ("peaked", &peaked), ("model-like", &model)] {
+            for (k, p) in [(40usize, 0.95f32), (200, 0.95), (1000, 0.95), (0, 0.95), (0, 1.0)] {
+                let mut sm = Sampler::new(SamplerParams {
+                    temperature: 0.7,
+                    top_k: k,
+                    top_p: p,
+                    ..Default::default()
+                });
+                let t = std::time::Instant::now();
+                for _ in 0..20 {
+                    let mut l = logits.clone();
+                    std::hint::black_box(sm.sample(&mut l));
+                }
+                eprintln!("{name} top_k={k} top_p={p}: {:.3} ms", t.elapsed().as_secs_f64() * 1e3 / 20.0);
             }
-            eprintln!("top_k={k} top_p={p}: {:.3} ms", t.elapsed().as_secs_f64() * 1e3 / 20.0);
         }
     }
 }

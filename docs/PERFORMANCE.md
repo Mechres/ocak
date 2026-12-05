@@ -7,6 +7,9 @@ experiments are not repeated. Keep it up to date when you try something new: add
 
 ## How to measure
 
+- **HIP runs: check the backend.** A `--backend hip` request loads on Vulkan when the file plus 1.5 GiB does not
+  fit in free VRAM, and a finished process's VRAM is returned with a delay, so back-to-back runs of a large model
+  can alternate HIP / Vulkan. Check the `Loaded ... on HIP` line (`ci/mtp_lossless.sh` and `count-test` do).
 - **Per-kernel GPU time:** `OCAK_GPU_PROFILE=1 ocak run ...` or `... ocak bench ...` prints a
   table of pipelines by total GPU time (dispatches are serialized for timing, so per-call numbers
   are exact but the total can exceed wall time when work normally overlaps).
@@ -130,6 +133,8 @@ experiments are not repeated. Keep it up to date when you try something new: add
 | Qwen4 indexer: block scoring moved out of `idx_topk` into its own dispatch over (64-block tiles, tokens) (`idx_score`); `idx_topk` keeps the per-token radix select. Before, a decode step scored every visible block inside one workgroup per token, i.e. on one CU | Decode `idx_topk` at 16k context ~1030 us -> ~60 us per call (x10 indexer layers); decode after an 11k-token prompt 45.9 -> 57.7 tok/s (+26%, 3 interleaved pairs); prefill unchanged; output byte-identical (same per-block arithmetic) |
 | Gemma 4 `per_layer_token_embd` (1.5-1.8 GiB, ~7 KB gathered per token) in host-visible memory like an untied `token_embd`, on Vulkan and HIP; the dense layer-placement budget no longer counts host-placed tables as VRAM | E4B: -1.8 GiB VRAM on both backends, decode 81.9 vs 81.8 (Vulkan) / 61.3 vs 61.4 (HIP), prefill at 512 tokens 1637 vs 1637, text identical, load +0.27 s; Qwen3.8-27B Q2_K keeps 55 instead of 52 of 64 layers in VRAM: decode 14.7 -> 17.2 tok/s, no eviction at 16k context |
 | HIP multi-slot decode: each slot runs the single-sequence GQA split-K decode attention (its query rows, page-table slice and position) instead of `attention_slots_f16` (one wave per head and slot walking the whole context) | Qwen3-4B, 2 concurrent requests: 7k-token context 2.1-3.0 -> 28.8-30.0 tok/s each, short context 51-53 -> 77-79; short-context replies identical to solo |
+| Sampler: without top-k, logits more than 30 temperatures below the best (weight < e^-30) are left out before the softmax / nucleus pass; top-k above 64 keeps a heap instead of an O(k) minimum search | 248k vocab, model-like logits: top-p 1.29 -> 0.17 ms, plain temperature 1.11 -> 0.17 ms per token; top-k 1000 2.18 -> 0.50 ms (`sampler_speed`); a flat distribution costs up to +0.4 ms (nothing filtered) |
+| Qwen4 greedy verify reads back only the per-row argmax, not `bt x n_vocab` logits (~1 MB per row) | ~1% of a verify step (estimate); output identical |
 
 Decode matvec bandwidth at Qwen3.8's FFN shape (5120 x 17408, batch 1, from VRAM): IQ2_XXS 321,
 IQ2_S 324, IQ2_XS 330, IQ3_XXS 349, IQ3_S 351, IQ1_S 308, Q2_K 351, Q3_K 347, Q4_K 336, Q6_K 368,
@@ -148,6 +153,7 @@ on HIP needs ~250 MiB of HIP overhead cut.
 | Idea | Result | Why (as far as known) |
 |---|---|---|
 | Register prefetch in the **fp16** tiled matmul | slower (1.41 -> 1.49 ms) | fp16 kernel is compute-bound, prefetch only adds registers |
+| Qwen4 expert down (Q6_K, k = 512) with 16 lanes per row instead of 32 (half the lanes idle today) | not built: measured first | `OCAK_GPU_PROFILE=grid` decode: `qmvqi_q6_k [512x8]` moves 6.9 MB in 21.0 us (~328 GB/s), the Q4_K gate/up kernel 4.7 MB in 14.8 us (~319 GB/s), both near the 384 GB/s peak, so the idle lanes cost nothing |
 | int8 matmul with **TM = 8** (128-row tiles) | slower (Q4_K 0.73 -> 0.96 ms) | VGPR pressure / occupancy |
 | int8 matmul **TN = 8 (128-col) grouped tiles** | slower than 64-col | too many empty columns per expert |
 | Grouped int8 for per-16-scale formats *before* the scalar-scale change | slower than fp16 | fix-up cost; fine after the scale rework |
