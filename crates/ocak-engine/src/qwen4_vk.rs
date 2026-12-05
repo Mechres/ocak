@@ -241,6 +241,9 @@ pub struct Qwen4VkExec {
     ver_cap: usize,
     /// Tokens of the verify chunk being run (0 outside verify).
     vbt: usize,
+    /// Whether the running verify chunk reads its per-row logits back (sampled verify); greedy verify needs only the
+    /// device argmax of each row (~1 MB of logits per row saved).
+    vlogits_out: bool,
     /// Verify outputs of the last verify: logits rows, argmax per row, and the 4-stream residual rows.
     vout: (Vec<f32>, Vec<u32>, Vec<f32>),
     /// Also read back the last token's 4-stream residual (the MTP head's `h`) after a plain forward.
@@ -770,6 +773,7 @@ impl Qwen4VkExec {
             ver: None,
             ver_cap: 3,
             vbt: 0,
+            vlogits_out: false,
             vout: (Vec::new(), Vec::new(), Vec::new()),
             want_h: false,
             h_last: Vec::new(),
@@ -1027,7 +1031,7 @@ impl Qwen4VkExec {
     }
 
     /// Runs a verify chunk (2..=4 tokens); false when verification is unavailable.
-    fn verify(&mut self, tokens: &[u32], pos0: usize) -> Result<bool, EngineError> {
+    fn verify(&mut self, tokens: &[u32], pos0: usize, logits: bool) -> Result<bool, EngineError> {
         if !(2..=self.ver_cap + 1).contains(&tokens.len()) || self.ensure_ver(self.ver_cap).is_err() {
             return Ok(false);
         }
@@ -1041,6 +1045,7 @@ impl Qwen4VkExec {
             })
             .collect();
         self.vbt = tokens.len();
+        self.vlogits_out = logits;
         let r = self.run_inputs(&inputs, pos0, true);
         self.vbt = 0;
         r.map(|_| true)
@@ -1692,15 +1697,17 @@ impl Qwen4VkExec {
                 rec.argmax_at(&v.vlogits, r as u64 * nv as u64, &v.vargmax, r, nv as u32);
             }
             rec.barrier();
-            let mut lg = vec![0f32; bt as usize * nv];
+            let mut lg = vec![0f32; if self.vlogits_out { bt as usize * nv } else { 0 }];
             let mut am = vec![0u32; bt as usize];
             let mut rows = vec![0f32; bt as usize * hw];
-            rec.finish_and_read(&mut [
-                (&v.vlogits, 0, bytemuck::cast_slice_mut(&mut lg)),
+            let mut reads: Vec<(&Buffer, u64, &mut [u8])> = vec![
                 (&v.vargmax, 0, bytemuck::cast_slice_mut(&mut am)),
                 (&self.b.res, 0, bytemuck::cast_slice_mut(&mut rows)),
-            ])
-            .map_err(be)?;
+            ];
+            if self.vlogits_out {
+                reads.push((&v.vlogits, 0, bytemuck::cast_slice_mut(&mut lg)));
+            }
+            rec.finish_and_read(&mut reads).map_err(be)?;
             self.vout = (lg, am, rows);
             return Ok(());
         }
@@ -1873,7 +1880,7 @@ impl Executor for Qwen4VkExec {
         pos0: usize,
         _page_table: &[u32],
     ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
-        Ok(self.verify(tokens, pos0)?.then(|| self.verify_rows()))
+        Ok(self.verify(tokens, pos0, true)?.then(|| self.verify_rows()))
     }
 
     fn forward_verify_argmax(
@@ -1882,7 +1889,9 @@ impl Executor for Qwen4VkExec {
         pos0: usize,
         _page_table: &[u32],
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
-        Ok(self.verify(tokens, pos0)?.then(|| (self.vout.1.clone(), self.verify_rows().1)))
+        Ok(self
+            .verify(tokens, pos0, false)?
+            .then(|| (self.vout.1.clone(), self.verify_rows().1)))
     }
 
     fn forward_verify2(
@@ -1891,7 +1900,7 @@ impl Executor for Qwen4VkExec {
         pos0: usize,
         _page_table: &[u32],
     ) -> Result<Option<([Vec<f32>; 2], [Vec<f32>; 2])>, EngineError> {
-        if !self.verify(&tokens, pos0)? {
+        if !self.verify(&tokens, pos0, true)? {
             return Ok(None);
         }
         let (mut l, mut h) = self.verify_rows();
@@ -1905,7 +1914,7 @@ impl Executor for Qwen4VkExec {
         pos0: usize,
         _page_table: &[u32],
     ) -> Result<Option<([u32; 2], [Vec<f32>; 2])>, EngineError> {
-        if !self.verify(&tokens, pos0)? {
+        if !self.verify(&tokens, pos0, false)? {
             return Ok(None);
         }
         let mut h = self.verify_rows().1;
@@ -1974,8 +1983,13 @@ impl Executor for Qwen4VkExec {
     }
 
     fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
-        // Snapshots are allocated at the first verify, sized for the drafts the engine will use.
+        // Allocated now, sized for the drafts the engine will use, so a shortage turns speculation off at load
+        // instead of pushing buffers out of VRAM at the first verify.
         self.ver_cap = want_drafts.clamp(1, 3);
+        if let Err(e) = self.ensure_ver(self.ver_cap) {
+            eprintln!("ocak: qwen4exp verify state not allocated ({e}); speculation off");
+            self.ver_cap = 0;
+        }
         self.ver_cap
     }
 
