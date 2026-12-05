@@ -31,6 +31,33 @@ pub(crate) fn is_loopback_origin(origin: &str) -> bool {
     is_loopback_host(host_port)
 }
 
+/// Port of a `host[:port]` (or `[::1][:port]`), with `default` when none is written.
+fn port_of(host_port: &str, default: u16) -> Option<u16> {
+    let after_host = match host_port.strip_prefix('[') {
+        Some(r) => r.split_once(']').map(|x| x.1)?,
+        None => host_port.find(':').map_or("", |i| &host_port[i..]),
+    };
+    match after_host.strip_prefix(':') {
+        Some(p) => p.parse().ok(),
+        None if after_host.is_empty() => Some(default),
+        None => None,
+    }
+}
+
+/// A browser origin may only reach the server from a page the server itself serves: loopback and the same port as
+/// the request's Host. A page on another local port (any dev server, any local app) could otherwise send simple
+/// cross-origin POSTs, which need no preflight, to the model load / sleep endpoints.
+pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let s = origin.trim();
+    let (rest, default) = match (s.strip_prefix("http://"), s.strip_prefix("https://")) {
+        (Some(r), _) => (r, 80),
+        (_, Some(r)) => (r, 443),
+        _ => return false,
+    };
+    let origin_hp = rest.split('/').next().unwrap_or("");
+    is_loopback_origin(s) && port_of(origin_hp, default).is_some() && port_of(origin_hp, default) == port_of(host.trim(), 80)
+}
+
 pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
     if ab.len() != bb.len() {
@@ -55,7 +82,8 @@ pub(crate) async fn security_middleware(State(st): State<Arc<AppState>>, req: Ax
             return oai_error(StatusCode::FORBIDDEN, "invalid Host header");
         }
         if let Some(origin) = req.headers().get("origin") {
-            if !origin.to_str().is_ok_and(is_loopback_origin) {
+            let host = req.headers().get("host").and_then(|h| h.to_str().ok()).unwrap_or("");
+            if !origin.to_str().is_ok_and(|o| origin_matches_host(o, host)) {
                 return oai_error(StatusCode::FORBIDDEN, "cross-origin request blocked");
             }
         }

@@ -32,6 +32,14 @@ fn loopback_host_and_origin_are_strict() {
     assert!(crate::is_loopback_origin("http://localhost:3000"));
     assert!(!crate::is_loopback_origin("http://localhost:80@evil.example"));
     assert!(!crate::is_loopback_origin("null"));
+    // Same port as the Host only: a page on another local port is cross-origin.
+    assert!(crate::origin_matches_host("http://127.0.0.1:8090", "127.0.0.1:8090"));
+    assert!(crate::origin_matches_host("http://localhost:8090", "127.0.0.1:8090"));
+    assert!(crate::origin_matches_host("http://localhost", "localhost"));
+    assert!(crate::origin_matches_host("http://[::1]:8090", "[::1]:8090"));
+    assert!(!crate::origin_matches_host("http://localhost:3000", "127.0.0.1:8090"));
+    assert!(!crate::origin_matches_host("https://localhost", "localhost"));
+    assert!(!crate::origin_matches_host("http://evil.example:8090", "127.0.0.1:8090"));
 }
 
 #[tokio::test]
@@ -878,10 +886,12 @@ async fn image_chat_roundtrip(backend: BackendKind) {
     bad["messages"][0]["content"][0]["image_url"]["url"] = json!("https://example.com/x.png");
     let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(bad)).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{b}");
-    let mut bad = body(false);
-    bad["messages"][0]["content"][1]["text"] = json!("<|image_pad|> what is this");
-    let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(bad)).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{b}");
+    // Marker text typed by the client is fenced text, not an image marker: the one real image still matches its one
+    // placeholder, so the request is answered (it used to be refused as a marker-count mismatch).
+    let mut literal = body(false);
+    literal["messages"][0]["content"][1]["text"] = json!("<|image_pad|> what is this");
+    let (st, b) = call(&app, "POST", "/v1/chat/completions", Some(literal)).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
 }
 
 fn catalog_entry(id: &str, path: std::path::PathBuf) -> ocak_gguf::catalog::CatalogEntry {

@@ -18,6 +18,69 @@ pub fn sorted_json(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// JSON text as Python's `json.dumps(v, ensure_ascii=False, indent=indent)` writes it (what HF chat templates get from
+/// `tojson`): `", "` and `": "` separators on one line, or one item per line with `indent` spaces per level.
+fn py_json(v: &serde_json::Value, indent: Option<usize>, level: usize, out: &mut String) {
+    use serde_json::Value;
+    let newline = |out: &mut String, level: usize| {
+        if let Some(n) = indent {
+            out.push('\n');
+            out.extend(std::iter::repeat_n(' ', n * level));
+        }
+    };
+    let item_sep = if indent.is_some() { "," } else { ", " };
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            out.push('"');
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{8}' => out.push_str("\\b"),
+                    '\u{c}' => out.push_str("\\f"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+        }
+        Value::Array(a) if a.is_empty() => out.push_str("[]"),
+        Value::Object(m) if m.is_empty() => out.push_str("{}"),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(item_sep);
+                }
+                newline(out, level + 1);
+                py_json(x, indent, level + 1, out);
+            }
+            newline(out, level);
+            out.push(']');
+        }
+        Value::Object(m) => {
+            out.push('{');
+            for (i, (k, x)) in m.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(item_sep);
+                }
+                newline(out, level + 1);
+                py_json(&Value::String(k.clone()), None, 0, out);
+                out.push_str(": ");
+                py_json(x, indent, level + 1, out);
+            }
+            newline(out, level);
+            out.push('}');
+        }
+    }
+}
+
 /// A tool call the assistant made, kept structured so each model family's renderer can write it in
 /// that family's native layout.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -555,6 +618,24 @@ impl JinjaTemplate {
         // `| trim` must see through the literal fence around message content (Gemma and others trim it).
         env.add_filter("trim", |v: String| -> String { trim_fenced(&v) });
         env.add_function("strftime_now", |fmt: String| strftime_now(&fmt));
+        // HF renders templates with `tojson` = `json.dumps(x, ensure_ascii=False, indent=..)`: `", "` / `": "`
+        // separators and no HTML escaping. minijinja's own filter escapes `<>&'` and prints compact JSON, so tool
+        // definitions reached Qwen4 with every apostrophe as `\u0027`.
+        env.add_filter(
+            "tojson",
+            |v: minijinja::Value, kwargs: minijinja::value::Kwargs| -> Result<String, minijinja::Error> {
+                let indent: Option<usize> = kwargs.get("indent")?;
+                let _: Option<bool> = kwargs.get("ensure_ascii")?;
+                let sort: Option<bool> = kwargs.get("sort_keys")?;
+                kwargs.assert_all_used()?;
+                let j =
+                    serde_json::to_value(&v).map_err(|e| minijinja::Error::new(minijinja::ErrorKind::BadSerialization, e.to_string()))?;
+                let j = if sort == Some(true) { sorted_json(&j) } else { j };
+                let mut out = String::new();
+                py_json(&j, indent, 0, &mut out);
+                Ok(out)
+            },
+        );
         env.add_template_owned("chat", source.to_string()).map_err(|e| e.to_string())?;
         Ok(Self {
             env,
@@ -1080,6 +1161,25 @@ mod jinja_tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
         assert_eq!(strftime_now("%Y").len(), 4);
+    }
+
+    #[test]
+    fn tojson_matches_python_json_dumps() {
+        let t = JinjaTemplate::new("{{ x | tojson }}|{{ x | tojson(indent=2) }}|{{ e | tojson }}", "", "").unwrap();
+        let env = &t.env;
+        let tmpl = env.get_template("chat").unwrap();
+        let x = serde_json::json!({"a": "it's <b> & \"q\" \u{e9}\n", "n": [1, 2.5, true, null], "o": {}});
+        let out = tmpl.render(minijinja::context! { x => x, e => serde_json::json!([]) }).unwrap();
+        let parts: Vec<&str> = out.split('|').collect();
+        assert_eq!(
+            parts[0],
+            "{\"a\": \"it's <b> & \\\"q\\\" \u{e9}\\n\", \"n\": [1, 2.5, true, null], \"o\": {}}"
+        );
+        assert_eq!(
+            parts[1],
+            "{\n  \"a\": \"it's <b> & \\\"q\\\" \u{e9}\\n\",\n  \"n\": [\n    1,\n    2.5,\n    true,\n    null\n  ],\n  \"o\": {}\n}"
+        );
+        assert_eq!(parts[2], "[]");
     }
 
     #[test]

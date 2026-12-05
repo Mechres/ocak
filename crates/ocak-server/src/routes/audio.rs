@@ -82,6 +82,11 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
     let Some(entry) = entry else {
         return oai_error(StatusCode::NOT_FOUND, "no ASR model found in the model catalog");
     };
+    // `find_model` falls back to a substring match (`model=qwen` finds a chat model): refuse anything that is not a
+    // speech model before loading it would evict the active model.
+    if !entry.id.to_ascii_lowercase().contains("asr") {
+        return oai_error(StatusCode::BAD_REQUEST, format!("`{}` is not a speech-recognition model", entry.id));
+    }
     // Native path: if a RIFF/WAVE payload is present (raw or inside multipart) and mmproj exists alongside the model, transcribe natively on Vulkan
     if let Some(riff_pos) = body.windows(12).position(|w| &w[0..4] == b"RIFF" && &w[8..12] == b"WAVE") {
         // The RIFF size field bounds the file: inside multipart, the closing boundary follows it.

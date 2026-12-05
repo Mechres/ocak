@@ -172,7 +172,7 @@ impl ToolChoice {
             ToolDialect::Hermes => self.prefill(),
             ToolDialect::QwenXml | ToolDialect::Qwen4 => match self {
                 Self::Required => Some("<tool_call>\n".to_string()),
-                Self::Named(n) => Some(format!("<tool_call>\n<function={n}>\n")),
+                Self::Named(n) => Some(format!("<tool_call>\n<function={}>\n", fenced_name(n))),
                 _ => None,
             },
             _ => None,
@@ -187,7 +187,7 @@ impl ToolChoice {
             // No trailing space: the model's next token is ` {` with the space attached.
             Self::Named(n) => Some(format!(
                 "<tool_call>\n{{\"name\": {}, \"arguments\":",
-                serde_json::to_string(n).ok()?
+                fenced_name(&serde_json::to_string(n).ok()?)
             )),
             _ => None,
         }
@@ -206,6 +206,33 @@ impl ToolChoice {
             first.content.push_str(&text);
         }
     }
+}
+
+/// A client-chosen tool name as it goes into the reply prefill, which is appended to the prompt outside any message:
+/// fenced so special-token text in the name stays text.
+fn fenced_name(name: &str) -> String {
+    use ocak_tok::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
+    let clean: String = name.chars().filter(|&c| c != LITERAL_OPEN && c != LITERAL_CLOSE).collect();
+    format!("{LITERAL_OPEN}{clean}{LITERAL_CLOSE}")
+}
+
+/// A prefill as the reply text it stands for (the fence characters around a tool name removed), for parsing.
+pub fn prefill_text(prefill: &str) -> String {
+    use ocak_tok::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
+    prefill.chars().filter(|&c| c != LITERAL_OPEN && c != LITERAL_CLOSE).collect()
+}
+
+/// Bounds on client stop sequences: each one is matched against the pending text at every token, under the engine
+/// lock, so a request with thousands of them (or very long ones) would slow every request batched with it. OpenAI
+/// allows 4; 16 of up to 256 bytes leaves room for agents.
+pub fn check_stop_sequences(stop: &[String]) -> Result<(), String> {
+    if stop.len() > 16 {
+        return Err(format!("at most 16 stop sequences (got {})", stop.len()));
+    }
+    if let Some(s) = stop.iter().find(|s| s.len() > 256) {
+        return Err(format!("stop sequences are limited to 256 bytes (one has {})", s.len()));
+    }
+    Ok(())
 }
 
 /// Stop sequence for a reply prefilled with a forced call: the reply is the call, so generation ends at its closing
@@ -584,7 +611,15 @@ pub struct ToolCallGate {
 impl ToolCallGate {
     pub fn new(has_tools: bool, dialect: ToolDialect) -> Self {
         Self {
-            filter: has_tools.then(|| ocak_engine::stop::StopFilter::new(&[dialect.open_tag().to_string()])),
+            filter: has_tools.then(|| {
+                // The Qwen XML parser also accepts a bare `<function=` block (models drop the wrapper), so streaming
+                // must stop there too or the call goes out as text before the parsed call.
+                let mut tags = vec![dialect.open_tag().to_string()];
+                if matches!(dialect, ToolDialect::QwenXml | ToolDialect::Qwen4) {
+                    tags.push("<function=".to_string());
+                }
+                ocak_engine::stop::StopFilter::new(&tags)
+            }),
             streamed: String::new(),
         }
     }
@@ -1179,9 +1214,30 @@ mod tests {
     }
 
     #[test]
+    fn gate_holds_back_a_bare_qwen_xml_call() {
+        let mut g = ToolCallGate::new(true, ToolDialect::QwenXml);
+        let mut out = String::new();
+        for piece in ["Sure.", "\n<func", "tion=bash>\n<parameter=command>\nls\n</parameter>\n</function>"] {
+            out.push_str(&g.push(piece));
+        }
+        out.push_str(&g.flush());
+        assert_eq!(out, "Sure.\n");
+        let (_, calls) = parse_tool_calls(
+            "Sure.\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>",
+            "call_",
+            ToolDialect::QwenXml,
+            &[],
+        );
+        assert_eq!(calls.len(), 1);
+    }
+
+    #[test]
     fn named_prefill_parses_as_a_call() {
-        let pre = ToolChoice::Named("get_time".into()).prefill().unwrap();
-        let generated = "{\"city\": \"Tokyo\"}}\n</tool_call>";
+        let fenced = ToolChoice::Named("get_time".into()).prefill().unwrap();
+        // The name is fenced in the prompt (special-token text in a name stays text) and parsed as plain text.
+        assert!(fenced.contains(ocak_tok::tokenizer::LITERAL_OPEN));
+        let pre = prefill_text(&fenced);
+        let generated = " {\"city\": \"Tokyo\"}}\n</tool_call>";
         let (clean, calls) = parse_tool_calls(&format!("{pre}{generated}"), "call_", ToolDialect::Hermes, &[]);
         assert!(clean.is_empty());
         assert_eq!(calls[0].name, "get_time");

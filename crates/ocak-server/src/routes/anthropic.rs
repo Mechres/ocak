@@ -62,6 +62,13 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         )
             .into_response();
     }
+    if let Err(e) = tools::check_stop_sequences(&req.stop_sequences) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": e } })),
+        )
+            .into_response();
+    }
     let (fam, _multi_slot) = match st.ensure_native(&entry).await {
         Ok(m) => m,
         Err(e) => {
@@ -120,6 +127,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         && (prompt.trim_end().ends_with("<think>") || prompt.trim_end().ends_with("<|channel>thought"));
     let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
+    // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
+    // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
+    let n_image_markers = prompt.chars().filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER).count();
     if vision_model {
         prompt = crate::vision::splice_markers(&prompt);
     }
@@ -134,11 +144,13 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     };
     prompt.push_str(&call_prefix);
     let internal_stop = tools::forced_call_stop(dialect, &call_prefix, &req.stop_sequences);
+    // From here on the prefill is reply text: it is prepended to the generated text before parsing.
+    let call_prefix = tools::prefill_text(&call_prefix);
     // Count the prompt up front: `message_start` must carry the real input size (Claude Code uses
     // it to decide when to compact), and a prompt that does not fit must be rejected with the
     // standard "prompt is too long" error rather than silently trimmed (which would drop the
     // system prompt / tool definitions).
-    if vision_model && prompt.matches(crate::vision::IMAGE_PAD).count() != images.len() {
+    if vision_model && n_image_markers != images.len() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "the number of <|image_pad|> markers does not match the number of images" } })),

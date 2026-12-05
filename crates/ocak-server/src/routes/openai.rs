@@ -324,19 +324,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         };
     }
 
-    let (fam, multi_slot) = match st.ensure_native(&entry).await {
-        Ok(m) => m,
-        Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-
-    let images = if has_image_parts(&req.messages) {
-        match st.prepare_images(&entry, &req.messages).await {
-            Ok(v) => v,
-            Err((code, msg)) => return oai_error(code, msg),
-        }
-    } else {
-        Vec::new()
-    };
+    // Request checks first: an invalid request must not load (and so swap out) a model before its 400.
     let n_choices = req.n.unwrap_or(1);
     if n_choices == 0 || n_choices > 16 {
         return oai_error(StatusCode::BAD_REQUEST, "n must be between 1 and 16");
@@ -350,6 +338,22 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         return oai_error(StatusCode::BAD_REQUEST, "top_logprobs must be at most 20");
     }
     let logprobs = req.logprobs.then_some(top_lp);
+    if let Err(e) = crate::tools::check_stop_sequences(&req.stop) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
+    let (fam, multi_slot) = match st.ensure_native(&entry).await {
+        Ok(m) => m,
+        Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let images = if has_image_parts(&req.messages) {
+        match st.prepare_images(&entry, &req.messages).await {
+            Ok(v) => v,
+            Err((code, msg)) => return oai_error(code, msg),
+        }
+    } else {
+        Vec::new()
+    };
 
     let json_mode = req
         .response_format
@@ -424,6 +428,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let mut prompt = st.render_prompt_effort(fam, &chat_msgs, enable_thinking, effort.as_deref());
     prompt = crate::vision::splice_tool_tags(&prompt);
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
+    // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
+    // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
+    let n_image_markers = prompt.chars().filter(|&c| c == crate::vision::IMAGE_PLACEHOLDER).count();
     if vision_model {
         prompt = crate::vision::splice_markers(&prompt);
     }
@@ -447,7 +454,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     };
     prompt.push_str(&call_prefix);
     let internal_stop = tools::forced_call_stop(dialect, &call_prefix, &req.stop);
-    if vision_model && prompt.matches(crate::vision::IMAGE_PAD).count() != images.len() {
+    // From here on the prefill is reply text: it is prepended to the generated text before parsing.
+    let call_prefix = tools::prefill_text(&call_prefix);
+    if vision_model && n_image_markers != images.len() {
         return oai_error(
             StatusCode::BAD_REQUEST,
             "the number of <|image_pad|> markers does not match the number of images",

@@ -73,7 +73,6 @@ pub(crate) fn plain_tool_tags(text: &str) -> String {
 pub(crate) fn clean_text(s: &str) -> String {
     s.chars().filter(|&c| !is_placeholder(c)).collect()
 }
-pub(crate) const IMAGE_PAD: &str = "<|image_pad|>";
 
 const MAX_IMAGES: usize = 8;
 const MAX_ENCODED_BYTES: usize = 32 << 20;
