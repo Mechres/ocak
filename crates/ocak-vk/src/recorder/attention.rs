@@ -730,6 +730,21 @@ impl<'a> Recorder<'a> {
     ) {
         assert_eq!(head_dim, 256, "attn_sparse is written for 256-wide heads");
         assert_eq!(n_heads / n_kv_heads, 8, "attn_sparse is written for 8 query heads per KV head");
+        // Decode-sized batches would run only `n_kv_heads * batch` workgroups, each walking the whole context:
+        // split the positions over several workgroups and merge their partial softmax states.
+        let n_splits: u32 = if batch <= 4 { 16 } else { 1 };
+        let stride = head_dim + 2;
+        let scratch = self.ctx.attn_scratch;
+        let mut scratch_off = 0u32;
+        if n_splits > 1 {
+            let bytes = batch as u64 * n_heads as u64 * n_splits as u64 * stride as u64 * 4;
+            if self.scratch_cursor + bytes > ATTN_SCRATCH_BYTES {
+                self.barrier();
+                self.scratch_cursor = 0;
+            }
+            scratch_off = off_u32(self.scratch_cursor / 4);
+            self.scratch_cursor += bytes;
+        }
         let pc = [
             off_u32(layer_kv_off),
             n_heads,
@@ -739,15 +754,36 @@ impl<'a> Recorder<'a> {
             kpool,
             top,
             scale.to_bits(),
+            n_splits,
+            scratch_off,
         ];
         self.dispatch_raw(
             &self.ctx.pipelines.attn_sparse,
-            &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf],
+            &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf, scratch],
             bytemuck::cast_slice(&pc),
             n_kv_heads,
             batch,
-            1,
+            n_splits,
         );
+        if n_splits > 1 {
+            self.dep_barrier();
+            for t in 0..batch {
+                let pc2 = [
+                    scratch_off + t * n_heads * n_splits * stride,
+                    t * n_heads * head_dim,
+                    head_dim,
+                    n_splits,
+                ];
+                self.dispatch_raw(
+                    &self.ctx.pipelines.attention_merge,
+                    &[scratch, out.buf],
+                    bytemuck::cast_slice(&pc2),
+                    n_heads,
+                    head_dim.div_ceil(128),
+                    1,
+                );
+            }
+        }
     }
 
     /// Whether `attention_prefill` has a flash kernel for this shape above head_dim 256 (the 512-wide build).

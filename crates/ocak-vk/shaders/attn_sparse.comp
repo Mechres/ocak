@@ -11,6 +11,7 @@ layout(set = 0, binding = 2) readonly buffer PT { uint pt[]; };
 layout(set = 0, binding = 3) readonly buffer IDS { uint ids[]; };
 layout(set = 0, binding = 4) readonly buffer CNT { uint cnt[]; };
 layout(set = 0, binding = 5) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 6) writeonly buffer PART { float part[]; };
 layout(push_constant) uniform PC {
     uint layer_kv_off;
     uint n_heads;
@@ -20,6 +21,8 @@ layout(push_constant) uniform PC {
     uint kpool;
     uint top;          // ids stride
     float scale;
+    uint n_splits;     // 1: write the normalized output; > 1: split-K, one partial state per (token, head, split)
+    uint scratch_off;  // float offset of the partials (merged afterwards by attention_merge)
 } pc;
 #define NG 8u
 #define G 8u
@@ -64,7 +67,10 @@ void main() {
         m[g] = -3.402823466e38;
         l[g] = 0.0;
     }
-    for (uint i = wave; i < ntok; i += NG) {
+    uint per = (ntok + pc.n_splits - 1u) / pc.n_splits;
+    uint lo = gl_WorkGroupID.z * per;
+    uint hi = min(ntok, lo + per);
+    for (uint i = lo + wave; i < hi; i += NG) {
         uint p = (i < nsel_tok) ? ids[t * pc.top + i / pc.kpool] * pc.kpool + (i % pc.kpool) : r + 1u - n_tail + (i - nsel_tok);
         uint page = pt[p >> 4u];
         uint slot = p & 15u;
@@ -106,7 +112,22 @@ void main() {
             L += sm_l[k][g] * wk[k];
         }
         uint h = kvh * G + g;
-        if (tid < 64u) {
+        if (pc.n_splits > 1u) {
+            // Unnormalized partial: [m, l, acc[head_dim]] for attention_merge (l == 0 marks an empty split).
+            uint pb = pc.scratch_off + ((t * pc.n_heads + h) * pc.n_splits + gl_WorkGroupID.z) * (hd + 2u);
+            if (tid == 0u) {
+                part[pb] = gm;
+                part[pb + 1u] = L;
+            }
+            if (tid < 64u) {
+                vec4 rr = vec4(0.0);
+                for (uint k = 0u; k < NG; k++) rr += sm_acc[k][tid] * wk[k];
+                part[pb + 2u + 4u * tid] = rr.x;
+                part[pb + 3u + 4u * tid] = rr.y;
+                part[pb + 4u + 4u * tid] = rr.z;
+                part[pb + 5u + 4u * tid] = rr.w;
+            }
+        } else if (tid < 64u) {
             vec4 rr = vec4(0.0);
             for (uint k = 0u; k < NG; k++) rr += sm_acc[k][tid] * wk[k];
             rr /= L;
