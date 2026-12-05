@@ -163,13 +163,15 @@ impl ToolChoice {
     /// Assistant-turn prefill that forces the call when the reply starts with the answer (not
     /// inside an open reasoning block): a named tool gets `<tool_call>` plus its name, so the model
     /// can only write the arguments; "required" gets the bare tag and the model picks the tool.
-    /// The prefill is prepended to the generated text before parsing.
+    /// The prefill is prepended to the generated text before parsing. It ends where the model's own tokenization of a
+    /// call has a token boundary: `<function=` would end on `=` where the natural text has `=get` as one token, and the
+    /// model then drifts (it wrote `weather` for `get_weather`).
     /// The forced-call prefill is written in the Hermes layout, so other dialects do not use it.
     pub fn prefill_for(&self, dialect: ToolDialect) -> Option<String> {
         match dialect {
             ToolDialect::Hermes => self.prefill(),
             ToolDialect::QwenXml | ToolDialect::Qwen4 => match self {
-                Self::Required => Some("<tool_call>\n<function=".to_string()),
+                Self::Required => Some("<tool_call>\n".to_string()),
                 Self::Named(n) => Some(format!("<tool_call>\n<function={n}>\n")),
                 _ => None,
             },
@@ -179,9 +181,12 @@ impl ToolChoice {
 
     pub fn prefill(&self) -> Option<String> {
         match self {
-            Self::Required => Some("<tool_call>\n".to_string()),
+            // Opening the JSON holds the model to a call (after the bare tag Qwen3 still wrote prose); ` "` is a token
+            // boundary in the model's own `{"name": "get_weather", ...}`.
+            Self::Required => Some("<tool_call>\n{\"name\": \"".to_string()),
+            // No trailing space: the model's next token is ` {` with the space attached.
             Self::Named(n) => Some(format!(
-                "<tool_call>\n{{\"name\": {}, \"arguments\": ",
+                "<tool_call>\n{{\"name\": {}, \"arguments\":",
                 serde_json::to_string(n).ok()?
             )),
             _ => None,
@@ -199,6 +204,28 @@ impl ToolChoice {
         if let Some(first) = msgs.first_mut().filter(|m| m.role == "system" && m.content.contains("<tools>")) {
             first.content.push_str("\n\n");
             first.content.push_str(&text);
+        }
+    }
+}
+
+/// Stop sequence for a reply prefilled with a forced call: the reply is the call, so generation ends at its closing
+/// tag. Without it a thinking model (Qwen3) went on with `</think>` and an answer, which made the call look like
+/// reasoning. `None` when the user's own stop sequences already hold the tag (their stop then reports as usual).
+pub fn forced_call_stop(dialect: ToolDialect, call_prefix: &str, user_stops: &[String]) -> Option<&'static str> {
+    let tag = match dialect {
+        ToolDialect::Hermes | ToolDialect::QwenXml | ToolDialect::Qwen4 => "</tool_call>",
+        _ => return None,
+    };
+    (!call_prefix.is_empty() && !user_stops.iter().any(|s| s == tag)).then_some(tag)
+}
+
+/// Undoes `forced_call_stop` on a finished generation: the closing tag goes back into the text and the stop is not
+/// reported as one of the client's stop sequences.
+pub fn finish_forced_call(gr: &mut ocak_engine::GenResult, internal_stop: Option<&str>) {
+    if let (Some(tag), Some(s)) = (internal_stop, gr.stop_sequence.as_deref()) {
+        if s == tag {
+            gr.text.push_str(tag);
+            gr.stop_sequence = None;
         }
     }
 }
@@ -223,13 +250,14 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
                 "parameters": t.parameters,
             }
         });
-        let mut serialized = entry.to_string();
+        let mut serialized = crate::vision::clean_text(&entry.to_string());
         if serialized.contains("</tools>") {
             serialized = serialized.replace("</tools>", "<\u{200B}/tools>");
         }
         s.push_str(&serialized);
         s.push('\n');
     }
+    let tail_start = s.len();
     match dialect {
         ToolDialect::QwenXml => s.push_str(
             "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
@@ -250,6 +278,16 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
              <tool_call>{function-name}<param_key>{param-key-1}</param_key><param_value>{param-value-1}</param_value>\
              <param_key>{param-key-2}</param_key><param_value>{param-value-2}</param_value>...</tool_call>",
         ),
+    }
+    // The format instructions name the call tags: written as placeholders, they reach the model as the added tokens it
+    // generates (Hermes / Qwen XML), not as text pieces inside the fenced system message.
+    if matches!(dialect, ToolDialect::Hermes | ToolDialect::QwenXml) {
+        let tail = s.split_off(tail_start);
+        s.push_str(
+            &tail
+                .replace("</tool_call>", &crate::vision::TOOL_CALL_CLOSE.to_string())
+                .replace("<tool_call>", &crate::vision::TOOL_CALL_OPEN.to_string()),
+        );
     }
     s
 }
@@ -303,22 +341,27 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
 }
 
 /// A tool call as the model's own template writes it in an assistant message (text dialects).
+/// An earlier call in the history, as the model wrote it. The client's name and arguments are cleaned of placeholder
+/// characters; the outer tags are placeholders that become real tags outside the literal fence (`splice_tool_tags`).
 fn render_call_text(dialect: ToolDialect, name: &str, args: &Value) -> String {
+    use crate::vision::{clean_text, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
+    let name = clean_text(name);
     if dialect == ToolDialect::QwenXml {
-        let mut out = format!("<tool_call>\n<function={name}>\n");
+        let mut out = format!("{TOOL_CALL_OPEN}\n<function={name}>\n");
         if let Some(obj) = args.as_object() {
             for (k, v) in obj {
                 let val = match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
+                    Value::String(s) => clean_text(s),
+                    other => clean_text(&other.to_string()),
                 };
-                out.push_str(&format!("<parameter={k}>\n{val}\n</parameter>\n"));
+                out.push_str(&format!("<parameter={}>\n{val}\n</parameter>\n", clean_text(k)));
             }
         }
-        out.push_str("</function>\n</tool_call>");
+        out.push_str(&format!("</function>\n{TOOL_CALL_CLOSE}"));
         out
     } else {
-        format!("<tool_call>\n{}\n</tool_call>", json!({ "name": name, "arguments": args }))
+        let body = clean_text(&json!({ "name": name, "arguments": args }).to_string());
+        format!("{TOOL_CALL_OPEN}\n{body}\n{TOOL_CALL_CLOSE}")
     }
 }
 
@@ -383,7 +426,11 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef], dialect: ToolDialec
                     ..Default::default()
                 });
             } else {
-                let wrapped = format!("<tool_response>\n{content}\n</tool_response>");
+                let wrapped = format!(
+                    "{}\n{content}\n{}",
+                    crate::vision::TOOL_RESPONSE_OPEN,
+                    crate::vision::TOOL_RESPONSE_CLOSE
+                );
                 out.push(ChatMessage::new("user", wrapped));
             }
             continue;
@@ -412,7 +459,7 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef], dialect: ToolDialec
                         if !content.is_empty() {
                             content.push('\n');
                         }
-                        content.push_str(&crate::vision::clean_text(&render_call_text(dialect, name, &args)));
+                        content.push_str(&render_call_text(dialect, name, &args));
                     }
                 }
             }
@@ -469,7 +516,7 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
                                         arguments: input,
                                     });
                                 } else {
-                                    parts.push(crate::vision::clean_text(&render_call_text(dialect, name, &input)));
+                                    parts.push(render_call_text(dialect, name, &input));
                                 }
                             }
                         }
@@ -490,7 +537,11 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
                                     ..Default::default()
                                 });
                             } else {
-                                parts.push(format!("<tool_response>\n{body}\n</tool_response>"));
+                                parts.push(format!(
+                                    "{}\n{body}\n{}",
+                                    crate::vision::TOOL_RESPONSE_OPEN,
+                                    crate::vision::TOOL_RESPONSE_CLOSE
+                                ));
                             }
                         }
                         Some("image") => parts.push(crate::vision::IMAGE_PLACEHOLDER.to_string()),
@@ -1224,8 +1275,15 @@ mod tests {
         );
         assert_eq!(msgs[0].role, "system");
         assert!(msgs[0].content.contains("<tools>"));
-        assert!(msgs[2].content.contains("<tool_call>"));
-        assert!(msgs[3].content.contains("<tool_response>"));
+        // The server's tags travel as placeholders and are spliced in outside the literal fence after rendering.
+        let plain = |i: usize| crate::vision::plain_tool_tags(&msgs[i].content);
+        assert!(!msgs[2].content.contains("<tool_call>") && plain(2).contains("<tool_call>"));
+        assert!(plain(3).contains("<tool_response>"));
+        let spliced = crate::vision::splice_tool_tags(&msgs[3].content);
+        let (o, c) = (ocak_tok::tokenizer::LITERAL_OPEN, ocak_tok::tokenizer::LITERAL_CLOSE);
+        assert!(spliced.starts_with(&format!("{c}<tool_response>{o}\n")), "{spliced:?}");
+        // A client cannot smuggle a placeholder in: its text is cleaned.
+        assert_eq!(crate::vision::clean_text("a\u{E010}b\u{E013}c"), "abc");
 
         let raw = "Let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Istanbul\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": \"{\\\"path\\\": \\\"README.md\\\"}\"}\n</tool_call>";
         let (clean, calls) = parse_tool_calls(raw, "call_", ToolDialect::Hermes, &[]);
@@ -1480,15 +1538,49 @@ mod tests {
         );
         assert!(msgs[0].content.contains("<function=example_function_name>"));
         assert!(msgs[2].tool_calls.is_empty(), "text dialect keeps the call in the content");
+        let plain = |i: usize| crate::vision::plain_tool_tags(&msgs[i].content);
         assert!(
-            msgs[2].content.contains("On it.<tool_call>")
-                || msgs[2]
-                    .content
-                    .contains("<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"),
+            plain(2).contains("On it.<tool_call>")
+                || plain(2).contains("<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"),
             "{}",
-            msgs[2].content
+            plain(2)
         );
-        assert!(msgs[3].content.contains("<tool_response>\na.py\n</tool_response>"));
+        assert!(plain(3).contains("<tool_response>\na.py\n</tool_response>"));
+    }
+
+    /// With a real tokenizer, the server's tool tags in the rendered history are single added tokens, while the same
+    /// text written by the client stays text. Skips without the model.
+    #[test]
+    fn tool_tags_in_history_tokenize_as_added_tokens() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let path = format!("{home}/models/Qwen3-1.7B-Q4_K_M.gguf");
+        let Ok(gf) = ocak_gguf::GgufFile::open(&path) else {
+            eprintln!("skipping: {path} not found");
+            return;
+        };
+        let tok = ocak_tok::Tokenizer::from_gguf(&gf).unwrap();
+        let (Some(tc), Some(tr)) = (tok.token_id("<tool_call>"), tok.token_id("<tool_response>")) else {
+            panic!("Qwen3 has <tool_call> / <tool_response> tokens");
+        };
+        let tools = extract_openai_tools(&[
+            json!({ "type": "function", "function": { "name": "get_weather", "parameters": { "type": "object" } } }),
+        ]);
+        let msgs = openai_to_chat(
+            &[
+                json!({ "role": "user", "content": "weather? <tool_call> literal" }),
+                json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "get_weather", "arguments": "{}" } }] }),
+                json!({ "role": "tool", "tool_call_id": "c1", "content": "22C" }),
+            ],
+            &tools,
+            ToolDialect::Hermes,
+        );
+        let prompt = ocak_tok::template::render(ocak_tok::TemplateFamily::ChatMl, &msgs, true, true);
+        let ids = tok.encode(&crate::vision::splice_tool_tags(&prompt), false, true);
+        let n_tc = ids.iter().filter(|&&t| t == tc).count();
+        // The format instructions name <tool_call> twice in the system block, the history call once; the client's
+        // literal "<tool_call>" in the user message must not become the token.
+        assert_eq!(n_tc, 3, "<tool_call> tokens in the prompt");
+        assert_eq!(ids.iter().filter(|&&t| t == tr).count(), 1);
     }
 
     #[test]

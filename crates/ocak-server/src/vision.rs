@@ -18,9 +18,60 @@ pub(crate) fn splice_markers(prompt: &str) -> String {
     prompt.replace(IMAGE_PLACEHOLDER, &format!("{LITERAL_CLOSE}{IMAGE_MARKER}{LITERAL_OPEN}"))
 }
 
-/// Client text with the placeholder character removed.
+/// Placeholders for the tool tags the server writes into messages (Hermes / Qwen XML dialects). Message text is
+/// fenced so nothing in it tokenizes as a special token, but these tags are added tokens the model generates as single
+/// ids: `splice_tool_tags` puts them back outside the fence after rendering.
+pub(crate) const TOOL_CALL_OPEN: char = '\u{E010}';
+pub(crate) const TOOL_CALL_CLOSE: char = '\u{E011}';
+pub(crate) const TOOL_RESPONSE_OPEN: char = '\u{E012}';
+pub(crate) const TOOL_RESPONSE_CLOSE: char = '\u{E013}';
+const TOOL_TAGS: [(char, &str); 4] = [
+    (TOOL_CALL_OPEN, "<tool_call>"),
+    (TOOL_CALL_CLOSE, "</tool_call>"),
+    (TOOL_RESPONSE_OPEN, "<tool_response>"),
+    (TOOL_RESPONSE_CLOSE, "</tool_response>"),
+];
+
+fn is_placeholder(c: char) -> bool {
+    c == IMAGE_PLACEHOLDER || TOOL_TAGS.iter().any(|(p, _)| *p == c)
+}
+
+/// Replaces the tool-tag placeholders of a rendered prompt by the tags, closing and reopening the literal fence around
+/// them.
+pub(crate) fn splice_tool_tags(prompt: &str) -> String {
+    use ocak_tok::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};
+    if !prompt.chars().any(|c| TOOL_TAGS.iter().any(|(p, _)| *p == c)) {
+        return prompt.to_string();
+    }
+    let mut out = String::with_capacity(prompt.len() + 64);
+    for c in prompt.chars() {
+        match TOOL_TAGS.iter().find(|(p, _)| *p == c) {
+            Some((_, tag)) => {
+                out.push(LITERAL_CLOSE);
+                out.push_str(tag);
+                out.push(LITERAL_OPEN);
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// The tool-tag placeholders of message text replaced by the plain tags (for token counting).
+pub(crate) fn plain_tool_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    for c in text.chars() {
+        match TOOL_TAGS.iter().find(|(p, _)| *p == c) {
+            Some((_, tag)) => out.push_str(tag),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// Client text with the placeholder characters removed.
 pub(crate) fn clean_text(s: &str) -> String {
-    s.chars().filter(|&c| c != IMAGE_PLACEHOLDER).collect()
+    s.chars().filter(|&c| !is_placeholder(c)).collect()
 }
 pub(crate) const IMAGE_PAD: &str = "<|image_pad|>";
 

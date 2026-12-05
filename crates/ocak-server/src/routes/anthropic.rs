@@ -112,6 +112,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     let enable_thinking = enable_thinking && !(forced_call && think_on_request);
     let think_opened = enable_thinking && think_on_request;
     let mut prompt = st.render_prompt(fam, &chat_msgs, enable_thinking);
+    prompt = crate::vision::splice_tool_tags(&prompt);
     // A model's own Jinja template may already end the prompt inside an open `<think>` (DeepSeek-R1 distills).
     // A template that ends the prompt inside an open reasoning block: `<think>` (DeepSeek-R1 distills) or
     // Gemma 4's `<|channel>thought` (after a tool result with thinking on).
@@ -132,6 +133,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         String::new()
     };
     prompt.push_str(&call_prefix);
+    let internal_stop = tools::forced_call_stop(dialect, &call_prefix, &req.stop_sequences);
     // Count the prompt up front: `message_start` must carry the real input size (Claude Code uses
     // it to decide when to compact), and a prompt that does not fit must be rejected with the
     // standard "prompt is too long" error rather than silently trimmed (which would drop the
@@ -165,7 +167,12 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         parse_special: true,
         max_tokens: req.max_tokens,
         sampler: preset_sampler(&st, &entry.id, req.temperature, req.top_p, req.top_k),
-        stop: req.stop_sequences.clone(),
+        stop: req
+            .stop_sequences
+            .iter()
+            .cloned()
+            .chain(internal_stop.map(str::to_string))
+            .collect(),
         json_mode: false,
         json_schema: None,
         logprobs: None,
@@ -294,7 +301,8 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
                     let err = json!({ "type": "error", "error": { "type": "api_error", "message": "generation was cancelled before it finished" } });
                     let _ = tx.send(Ok(Event::default().event("error").data(err.to_string()))).await;
                 }
-                Ok(Ok(gr)) => {
+                Ok(Ok(mut gr)) => {
+                    tools::finish_forced_call(&mut gr, internal_stop);
                     let mut stop_reason = match gr.finish_reason {
                         FinishReason::Length => "max_tokens",
                         _ if gr.stop_sequence.is_some() => "stop_sequence",
@@ -427,7 +435,8 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         },
     );
     match done_rx.await {
-        Ok(Ok(gr)) => {
+        Ok(Ok(mut gr)) => {
+            tools::finish_forced_call(&mut gr, internal_stop);
             let default_stop = match gr.finish_reason {
                 FinishReason::Length => "max_tokens",
                 _ if gr.stop_sequence.is_some() => "stop_sequence",
@@ -491,7 +500,11 @@ pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json
             .into_response();
     };
     let chat_msgs = anthropic_to_chat(&req, tools::ToolDialect::Hermes);
-    let text: String = chat_msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    let text: String = chat_msgs
+        .iter()
+        .map(|m| crate::vision::plain_tool_tags(&m.content))
+        .collect::<Vec<_>>()
+        .join("\n");
     let fallback = text.len() / 4;
     // Opening the GGUF and building the tokenizer is blocking work: off the async workers, and
     // cached per model file.

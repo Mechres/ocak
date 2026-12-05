@@ -422,6 +422,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
     let enable_thinking = enable_thinking && !(forced_call && think_on_request);
     let mut prompt = st.render_prompt_effort(fam, &chat_msgs, enable_thinking, effort.as_deref());
+    prompt = crate::vision::splice_tool_tags(&prompt);
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
     if vision_model {
         prompt = crate::vision::splice_markers(&prompt);
@@ -445,6 +446,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         String::new()
     };
     prompt.push_str(&call_prefix);
+    let internal_stop = tools::forced_call_stop(dialect, &call_prefix, &req.stop);
     if vision_model && prompt.matches(crate::vision::IMAGE_PAD).count() != images.len() {
         return oai_error(
             StatusCode::BAD_REQUEST,
@@ -459,7 +461,11 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         // it all on reasoning and returned empty content.
         max_tokens: req.max_completion_tokens.or(req.max_tokens).unwrap_or(usize::MAX),
         sampler,
-        stop: req.stop,
+        stop: {
+            let mut stop = req.stop;
+            stop.extend(internal_stop.map(str::to_string));
+            stop
+        },
         json_mode,
         json_schema,
         logprobs,
@@ -559,7 +565,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 }
             }
             let done = match done {
-                Ok(Ok(gr)) => Ok(gr),
+                Ok(Ok(mut gr)) => {
+                    tools::finish_forced_call(&mut gr, internal_stop);
+                    Ok(gr)
+                }
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err("generation failed or model swapped".to_string()),
             };
@@ -671,7 +680,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let mut results = Vec::with_capacity(n_choices);
     for rx in receivers {
         match rx.await {
-            Ok(Ok(r)) => results.push(r),
+            Ok(Ok(mut r)) => {
+                tools::finish_forced_call(&mut r, internal_stop);
+                results.push(r)
+            }
             Ok(Err(e)) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
             Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }

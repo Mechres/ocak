@@ -123,7 +123,11 @@ generated; tool calls follow when the model emits them. `tool_choice`:
 
 Forcing works by pre-filling the start of the reply, so it applies when the reply begins with the
 answer; when the template opens a reasoning block first, a "must call" instruction is used
-instead.
+instead. Templates that open `<think>` only on request (Qwen3.5 family) are rendered in
+non-thinking mode for a forced call so the pre-fill applies, and a forced reply ends after its
+first call (`</tool_call>`), which keeps thinking models from continuing into an answer. The
+pre-fill stops at a token boundary of the model's own call text (for example `<tool_call>\n`, not
+`<tool_call>\n<function=`), since cutting a token in half made models misspell the tool name.
 
 **JSON mode.** `response_format: {"type": "json_object"}` (or `json_schema`) constrains decoding to
 a valid JSON *object*; with `json_schema` the reply is constrained to the schema (see Structured output). With reasoning models the constraint
