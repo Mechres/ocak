@@ -57,7 +57,7 @@ impl ToolDialect {
     }
 
     /// Dialects whose history is kept as structured messages for the model's own renderer.
-    fn structured(self) -> bool {
+    pub(crate) fn structured(self) -> bool {
         !matches!(self, Self::Hermes | Self::QwenXml)
     }
 }
@@ -436,9 +436,18 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef], dialect: ToolDialec
     let mut out = Vec::with_capacity(messages.len() + 1);
     // tool_call id -> function name, to label tool results for dialects that name them.
     let mut call_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // Reasoning the client sent back with earlier assistant turns, by index in `out` (Qwen3.5 history layout).
+    let mut reasoning: Vec<(usize, String)> = Vec::new();
+    let mut prev_tool_result = false;
     for m in messages {
         let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
         let mut content = value_content_to_string(m.get("content"));
+        let was_tool_result = std::mem::replace(&mut prev_tool_result, role == "tool");
+        if role == "assistant" && dialect == ToolDialect::QwenXml {
+            if let Some(r) = m.get("reasoning_content").or_else(|| m.get("reasoning")).and_then(|v| v.as_str()) {
+                reasoning.push((out.len(), r.to_string()));
+            }
+        }
         if role == "tool" {
             if dialect.structured() {
                 let name = m.get("name").and_then(|v| v.as_str()).map(str::to_string).or_else(|| {
@@ -458,7 +467,14 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef], dialect: ToolDialec
                     crate::vision::TOOL_RESPONSE_OPEN,
                     crate::vision::TOOL_RESPONSE_CLOSE
                 );
-                out.push(ChatMessage::new("user", wrapped));
+                // Consecutive tool results share one user turn (as the Qwen3.5 template renders them).
+                match out.last_mut() {
+                    Some(last) if was_tool_result && dialect == ToolDialect::QwenXml && last.role == "user" => {
+                        last.content.push('\n');
+                        last.content.push_str(&wrapped);
+                    }
+                    _ => out.push(ChatMessage::new("user", wrapped)),
+                }
             }
             continue;
         }
@@ -484,7 +500,13 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef], dialect: ToolDialec
                             continue;
                         }
                         if !content.is_empty() {
-                            content.push('\n');
+                            // Qwen3.5: a blank line between the text and the first call, one newline between calls.
+                            let first_call = !content.contains(crate::vision::TOOL_CALL_OPEN);
+                            content.push_str(if dialect == ToolDialect::QwenXml && first_call {
+                                "\n\n"
+                            } else {
+                                "\n"
+                            });
                         }
                         content.push_str(&render_call_text(dialect, name, &args));
                     }
@@ -497,6 +519,9 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef], dialect: ToolDialec
             tool_calls: structured_calls,
             ..Default::default()
         });
+    }
+    if dialect == ToolDialect::QwenXml {
+        qwen35_history_layout(&mut out, &reasoning);
     }
     inject_tools_system(&mut out, tools, dialect);
     out
@@ -521,10 +546,12 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
     }
     // tool_use id -> tool name, to label tool results for dialects that name them.
     let mut call_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut reasoning: Vec<(usize, String)> = Vec::new();
     for m in messages {
         let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
         let mut structured_calls = Vec::new();
         let mut tool_results: Vec<ChatMessage> = Vec::new();
+        let mut thinking = String::new();
         let content = match m.get("content") {
             Some(Value::String(s)) => crate::vision::clean_text(s),
             Some(Value::Array(arr)) => {
@@ -572,6 +599,12 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
                             }
                         }
                         Some("image") => parts.push(crate::vision::IMAGE_PLACEHOLDER.to_string()),
+                        Some("thinking") => {
+                            if let Some(t) = b.get("thinking").and_then(|t| t.as_str()) {
+                                thinking.push_str(t);
+                            }
+                        }
+                        Some("redacted_thinking") => {}
                         _ => {
                             if let Some(t) = b.get("text").or_else(|| b.get("content")).and_then(|t| t.as_str()) {
                                 parts.push(crate::vision::clean_text(t));
@@ -579,13 +612,30 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
                         }
                     }
                 }
-                parts.join("\n")
+                // Qwen3.5: a blank line between the text and the first call.
+                let mut joined = String::new();
+                for p in &parts {
+                    if !joined.is_empty() {
+                        let call = p.starts_with(crate::vision::TOOL_CALL_OPEN);
+                        let first_call = call && !joined.contains(crate::vision::TOOL_CALL_OPEN);
+                        joined.push_str(if dialect == ToolDialect::QwenXml && first_call {
+                            "\n\n"
+                        } else {
+                            "\n"
+                        });
+                    }
+                    joined.push_str(p);
+                }
+                joined
             }
             _ => String::new(),
         };
         // Tool results lead the message that carried them; any text that came with them follows.
         let had_results = !tool_results.is_empty();
         out.extend(tool_results);
+        if role == "assistant" && dialect == ToolDialect::QwenXml && !thinking.is_empty() {
+            reasoning.push((out.len(), crate::vision::clean_text(&thinking)));
+        }
         if !had_results || !content.is_empty() || !structured_calls.is_empty() {
             out.push(ChatMessage {
                 role,
@@ -595,8 +645,34 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
             });
         }
     }
+    if dialect == ToolDialect::QwenXml {
+        qwen35_history_layout(&mut out, &reasoning);
+    }
     inject_tools_system(&mut out, tools, dialect);
     out
+}
+
+/// The Qwen3.5 template's history layout: assistant turns after the last real user query (one that is not only tool
+/// results) keep a reasoning block, `<think>\n{reasoning}\n</think>\n\n{content}`, empty when the client sent none;
+/// earlier turns are content only. In an agent loop every tool step after the question is rendered as the model
+/// wrote it, instead of with its reasoning block dropped.
+fn qwen35_history_layout(out: &mut [ChatMessage], reasoning: &[(usize, String)]) {
+    use crate::vision::{THINK_CLOSE, THINK_OPEN, TOOL_RESPONSE_CLOSE, TOOL_RESPONSE_OPEN};
+    let only_results = |c: &str| {
+        let t = c.trim();
+        t.starts_with(TOOL_RESPONSE_OPEN) && t.ends_with(TOOL_RESPONSE_CLOSE)
+    };
+    let Some(last_query) = out.iter().rposition(|m| m.role == "user" && !only_results(&m.content)) else {
+        return;
+    };
+    for (i, m) in out.iter_mut().enumerate().skip(last_query + 1) {
+        if m.role != "assistant" {
+            continue;
+        }
+        let r = reasoning.iter().find(|(k, _)| *k == i).map_or("", |(_, r)| r.trim());
+        let r = crate::vision::clean_text(r);
+        m.content = format!("{THINK_OPEN}\n{r}\n{THINK_CLOSE}\n\n{}", m.content.trim());
+    }
 }
 
 /// Parses `<tool_call>...</tool_call>` blocks from model output, returning `(remaining_text, tool_calls)`.
@@ -1637,6 +1713,57 @@ mod tests {
         // literal "<tool_call>" in the user message must not become the token.
         assert_eq!(n_tc, 3, "<tool_call> tokens in the prompt");
         assert_eq!(ids.iter().filter(|&&t| t == tr).count(), 1);
+    }
+
+    /// The Qwen3.5 history (agent loop: question, call, two results, call, result) renders exactly as the model's own
+    /// template renders it. Skips without the model.
+    #[test]
+    fn qwen35_history_matches_the_models_template() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let path = format!("{home}/models/Qwen3.5-4B-Q4_K_M.gguf");
+        let Ok(gf) = ocak_gguf::GgufFile::open(&path) else {
+            eprintln!("skipping: {path} not found");
+            return;
+        };
+        let tok = ocak_tok::Tokenizer::from_gguf(&gf).unwrap();
+        let src = tok.chat_template().unwrap().to_string();
+        let calls =
+            |id: &str, name: &str, args: &str| json!([{ "id": id, "type": "function", "function": { "name": name, "arguments": args } }]);
+        let msgs = vec![
+            json!({ "role": "system", "content": "You are helpful." }),
+            json!({ "role": "user", "content": "Earlier question." }),
+            json!({ "role": "assistant", "content": "Earlier answer." }),
+            json!({ "role": "user", "content": "What is in the repo and the weather?" }),
+            json!({ "role": "assistant", "content": "Let me look.", "tool_calls": [
+                { "id": "a", "type": "function", "function": { "name": "bash", "arguments": "{\"command\": \"ls\"}" } },
+                { "id": "b", "type": "function", "function": { "name": "weather", "arguments": "{\"city\": \"Istanbul\"}" } }
+            ] }),
+            json!({ "role": "tool", "tool_call_id": "a", "content": "a.py" }),
+            json!({ "role": "tool", "tool_call_id": "b", "content": "17C" }),
+            json!({ "role": "assistant", "content": "", "tool_calls": calls("c", "bash", "{\"command\": \"cat a.py\"}") }),
+            json!({ "role": "tool", "tool_call_id": "c", "content": "print(1)" }),
+        ];
+        let strip = |s: String| -> String {
+            s.chars()
+                .filter(|&c| c != ocak_tok::tokenizer::LITERAL_OPEN && c != ocak_tok::tokenizer::LITERAL_CLOSE)
+                .collect()
+        };
+        let ours = openai_to_chat(&msgs, &[], ToolDialect::QwenXml);
+        let ours = strip(crate::vision::splice_tool_tags(&ocak_tok::template::render(
+            ocak_tok::TemplateFamily::ChatMl,
+            &ours,
+            false,
+            true,
+        )));
+        // The model's template with structured messages (role "tool", tool_calls).
+        let structured = openai_to_chat(&msgs, &[], ToolDialect::Qwen4);
+        let theirs = strip(
+            ocak_tok::template::JinjaTemplate::new(&src, "", "")
+                .unwrap()
+                .render(&structured, false, true)
+                .unwrap(),
+        );
+        assert_eq!(ours, theirs);
     }
 
     #[test]

@@ -1153,6 +1153,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "unicode-general-category",
 ]

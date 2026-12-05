@@ -93,6 +93,9 @@ struct MaskCache {
     bits: Vec<u64>,
 }
 
+/// Deepest bracket nesting `json_object` mode accepts (stack frames; an object level briefly holds two).
+const MAX_STACK: usize = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Frame {
     ObjectKeyOrEnd,
@@ -376,6 +379,9 @@ impl JsonGrammar {
                     *self.stack.last_mut().unwrap() = Frame::ArrayCommaOrEnd;
                 }
                 match b {
+                    // Nesting is capped: every step's token mask is keyed on (and rebuilt with copies of) the stack, so
+                    // a reply that keeps opening brackets would make each step slower, under the engine lock.
+                    b'{' | b'[' if self.stack.len() >= MAX_STACK => false,
                     b'{' => {
                         self.stack.push(Frame::ObjectKeyOrEnd);
                         self.state = State::AfterValue;
@@ -664,6 +670,13 @@ mod tests {
     fn accepts(doc: &[u8]) -> bool {
         let mut g = JsonGrammar::new();
         doc.iter().all(|&b| g.feed_byte(b)) && g.is_complete()
+    }
+
+    #[test]
+    fn nesting_is_capped() {
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(accepts(deep(100).as_bytes()));
+        assert!(!accepts(deep(200).as_bytes()));
     }
 
     #[test]

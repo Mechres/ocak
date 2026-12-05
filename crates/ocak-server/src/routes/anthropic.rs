@@ -80,7 +80,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
         }
     };
     let images = if super::openai::has_image_parts(&req.messages) {
-        match st.prepare_images(&entry, &req.messages).await {
+        // Structured tool dialects render a message's tool results before its text; images follow that order.
+        let results_first = tools::ToolDialect::for_model(fam, &entry.arch).structured();
+        match st.prepare_images(&entry, &req.messages, results_first).await {
             Ok(v) => v,
             Err((code, msg)) => {
                 return (

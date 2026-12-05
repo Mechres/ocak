@@ -223,12 +223,13 @@ impl AppState {
         &self,
         entry: &CatalogEntry,
         messages: &[serde_json::Value],
+        tool_results_first: bool,
     ) -> Result<Vec<Arc<ocak_engine::vision::VisionEmbeds>>, (axum::http::StatusCode, String)> {
         use axum::http::StatusCode;
         let Some(mmproj) = self.vision_mmproj(entry) else {
             return Err((StatusCode::BAD_REQUEST, crate::routes::IMAGE_UNSUPPORTED.to_string()));
         };
-        let sources = crate::vision::extract_images(messages).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let sources = crate::vision::extract_images(messages, tool_results_first).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         let enc = self
             .ensure_vision(entry, &mmproj)
             .await

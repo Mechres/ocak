@@ -25,11 +25,16 @@ pub(crate) const TOOL_CALL_OPEN: char = '\u{E010}';
 pub(crate) const TOOL_CALL_CLOSE: char = '\u{E011}';
 pub(crate) const TOOL_RESPONSE_OPEN: char = '\u{E012}';
 pub(crate) const TOOL_RESPONSE_CLOSE: char = '\u{E013}';
-const TOOL_TAGS: [(char, &str); 4] = [
+/// Reasoning tags of earlier assistant turns (Qwen3.5 history layout), also added tokens.
+pub(crate) const THINK_OPEN: char = '\u{E014}';
+pub(crate) const THINK_CLOSE: char = '\u{E015}';
+const TOOL_TAGS: [(char, &str); 6] = [
     (TOOL_CALL_OPEN, "<tool_call>"),
     (TOOL_CALL_CLOSE, "</tool_call>"),
     (TOOL_RESPONSE_OPEN, "<tool_response>"),
     (TOOL_RESPONSE_CLOSE, "</tool_response>"),
+    (THINK_OPEN, "<think>"),
+    (THINK_CLOSE, "</think>"),
 ];
 
 fn is_placeholder(c: char) -> bool {
@@ -140,12 +145,36 @@ fn collect<'a>(content: &'a Value, out: &mut Vec<&'a Value>) {
     }
 }
 
-/// Encoded images of all messages, in the order their markers appear in the rendered prompt.
-pub(crate) fn extract_images(messages: &[Value]) -> Result<Vec<Vec<u8>>, String> {
+/// Like `collect`, but the images inside `tool_result` blocks first: structured tool dialects render a message's
+/// tool results ahead of its own text (see `anthropic_messages_to_chat`), and the image order must follow the markers.
+fn collect_results_first<'a>(content: &'a Value, out: &mut Vec<&'a Value>) {
+    let Some(parts) = content.as_array() else { return };
+    let is_result = |p: &Value| p.get("type").and_then(|t| t.as_str()) == Some("tool_result");
+    for p in parts.iter().filter(|p| is_result(p)) {
+        if let Some(inner) = p.get("content") {
+            collect(inner, out);
+        }
+    }
+    for p in parts.iter().filter(|p| !is_result(p)) {
+        if is_image_part(p) {
+            out.push(p);
+        } else if let Some(inner) = p.get("content") {
+            collect(inner, out);
+        }
+    }
+}
+
+/// Encoded images of all messages, in the order their markers appear in the rendered prompt (`tool_results_first`:
+/// the Anthropic route with a structured tool dialect, which moves tool results ahead of the message text).
+pub(crate) fn extract_images(messages: &[Value], tool_results_first: bool) -> Result<Vec<Vec<u8>>, String> {
     let mut parts = Vec::new();
     for m in messages {
         if let Some(c) = m.get("content") {
-            collect(c, &mut parts);
+            if tool_results_first {
+                collect_results_first(c, &mut parts);
+            } else {
+                collect(c, &mut parts);
+            }
             if parts.len() > MAX_IMAGES {
                 break; // already over the cap: stop before walking the rest of a hostile request
             }
@@ -203,19 +232,33 @@ mod tests {
                 {"type": "tool_result", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}]},
             ]}),
         ];
-        let imgs = extract_images(&msgs).unwrap();
+        let imgs = extract_images(&msgs, false).unwrap();
         assert_eq!(imgs.len(), 2);
         let (rgb, w, h) = decode_rgb(&imgs[0]).unwrap();
         assert_eq!((w, h, rgb.len()), (40, 24, 40 * 24 * 3));
         assert_eq!(&rgb[..3], &[0, 0, 7]);
     }
 
+    /// Structured tool dialects move a message's tool results ahead of its text: the images follow that order.
+    #[test]
+    fn tool_result_images_come_first_when_results_lead() {
+        let a = base64::engine::general_purpose::STANDARD.encode(b"AAAA");
+        let b = base64::engine::general_purpose::STANDARD.encode(b"BBBB");
+        let img = |d: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": d}});
+        let msgs = vec![json!({"role": "user", "content": [
+            img(&a),
+            {"type": "tool_result", "tool_use_id": "t1", "content": [img(&b)]},
+        ]})];
+        assert_eq!(extract_images(&msgs, false).unwrap(), vec![b"AAAA".to_vec(), b"BBBB".to_vec()]);
+        assert_eq!(extract_images(&msgs, true).unwrap(), vec![b"BBBB".to_vec(), b"AAAA".to_vec()]);
+    }
+
     #[test]
     fn rejects_remote_urls_bad_data_and_garbage() {
         let remote = vec![json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://127.0.0.1/x.png"}}]})];
-        assert!(extract_images(&remote).unwrap_err().contains("data: URLs"));
+        assert!(extract_images(&remote, false).unwrap_err().contains("data: URLs"));
         let bad = vec![json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,@@@"}}]})];
-        assert!(extract_images(&bad).is_err());
+        assert!(extract_images(&bad, false).is_err());
         assert!(decode_rgb(b"not an image").is_err());
     }
 }

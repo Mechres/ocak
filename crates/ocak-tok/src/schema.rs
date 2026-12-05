@@ -629,8 +629,8 @@ fn vocab_fingerprint(tok: &Tokenizer) -> u64 {
     h.finish()
 }
 
-fn cache() -> &'static Mutex<Vec<(String, Arc<Mutex<Dfa>>)>> {
-    static C: OnceLock<Mutex<Vec<(String, Arc<Mutex<Dfa>>)>>> = OnceLock::new();
+fn cache() -> &'static Mutex<Vec<([u8; 32], Arc<Mutex<Dfa>>)>> {
+    static C: OnceLock<Mutex<Vec<([u8; 32], Arc<Mutex<Dfa>>)>>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
 
@@ -645,7 +645,11 @@ pub struct SchemaGrammar {
 impl SchemaGrammar {
     /// Compiles `schema` (a JSON Schema object). Errors name the unsupported construct.
     pub fn new(schema: &Value) -> Result<Self, String> {
-        let key = schema.to_string();
+        // Keyed by a digest: a schema can be megabytes of text (descriptions), and 16 of them stay cached.
+        let key: [u8; 32] = {
+            use sha2::Digest;
+            sha2::Sha256::digest(schema.to_string().as_bytes()).into()
+        };
         {
             let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = c.iter().position(|(k, _)| *k == key) {

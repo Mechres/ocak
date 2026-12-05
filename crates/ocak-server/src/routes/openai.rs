@@ -347,7 +347,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     };
 
     let images = if has_image_parts(&req.messages) {
-        match st.prepare_images(&entry, &req.messages).await {
+        match st.prepare_images(&entry, &req.messages, false).await {
             Ok(v) => v,
             Err((code, msg)) => return oai_error(code, msg),
         }
@@ -371,10 +371,16 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     {
         Some(rf) => match rf.pointer("/json_schema/schema") {
             Some(schema) => {
-                if let Err(e) = ocak_tok::SchemaGrammar::new(schema) {
-                    return oai_error(StatusCode::BAD_REQUEST, format!("unsupported json_schema: {e}"));
+                // Compiling a schema (NFA -> DFA) is CPU work: off the async workers. The compiled DFA is cached, so
+                // the engine's own compile for this request is a lookup.
+                let schema = Arc::new(schema.clone());
+                let s2 = Arc::clone(&schema);
+                match tokio::task::spawn_blocking(move || ocak_tok::SchemaGrammar::new(&s2).map(|_| ())).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return oai_error(StatusCode::BAD_REQUEST, format!("unsupported json_schema: {e}")),
+                    Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
                 }
-                Some(Arc::new(schema.clone()))
+                Some(schema)
             }
             None => {
                 return oai_error(
