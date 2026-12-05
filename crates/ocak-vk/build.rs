@@ -49,6 +49,7 @@ fn main() {
         "hc_lo",
         "hc_gate_mix",
         "hc_combine",
+        "hc_combine_add",
         "ple_gate",
         "ple_conv",
         "idx_pool",

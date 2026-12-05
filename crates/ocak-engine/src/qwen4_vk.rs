@@ -931,9 +931,7 @@ impl Qwen4VkExec {
         self.rec_hc_mix(rec, &l.hc_ffn, &b.inj_f, 1);
         self.rec_ffn_in(rec, l, 1);
         self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l));
-        rec.add(&b.sh_out, 0, &b.moe_up, 0, nn);
-        rec.barrier();
-        rec.hc_combine_batch(&b.res, &b.sh_out, &b.inj_f, nn, st, 1);
+        rec.hc_combine_add_batch(&b.res, &b.sh_out, &b.moe_up, &b.inj_f, nn, st, 1);
         rec.barrier();
     }
 
@@ -1614,9 +1612,7 @@ impl Qwen4VkExec {
                 rec.split().map_err(be)?;
             }
             if pending_cpu {
-                rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, bt * nn);
-                rec.barrier();
-                rec.hc_combine_batch(&self.b.res, &self.b.sh_out, &self.b.inj_f, nn, st, bt);
+                rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
                 rec.barrier();
                 pending_cpu = false;
             }
@@ -1647,9 +1643,7 @@ impl Qwen4VkExec {
             match &l.exp {
                 Some(e) => {
                     self.rec_routed(&mut rec, e, bt, il, fused.then_some(l));
-                    rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, bt * nn);
-                    rec.barrier();
-                    rec.hc_combine_batch(&self.b.res, &self.b.sh_out, &self.b.inj_f, nn, st, bt);
+                    rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
                     rec.barrier();
                 }
                 None => {
@@ -1672,9 +1666,7 @@ impl Qwen4VkExec {
             }
         }
         if pending_cpu {
-            rec.add(&self.b.sh_out, 0, &self.b.moe_up, 0, bt * nn);
-            rec.barrier();
-            rec.hc_combine_batch(&self.b.res, &self.b.sh_out, &self.b.inj_f, nn, st, bt);
+            rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
             rec.barrier();
         }
         let hw = (st * nn) as usize; // floats of one 4-stream residual row

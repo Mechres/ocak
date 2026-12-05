@@ -1,0 +1,17 @@
+#version 460
+// res[t][s][d] += (a[t][d] + b[t][d]) * 2 * sigmoid(inject[t][s])   (hc_combine with the shared + routed expert sum fused in)
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer R { float res[]; };
+layout(set = 0, binding = 1) readonly buffer A { float a[]; };
+layout(set = 0, binding = 2) readonly buffer B { float b[]; };
+layout(set = 0, binding = 3) readonly buffer INJ { float inj[]; };
+layout(push_constant) uniform PC { uint n; uint hc; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    if (i >= pc.n * pc.hc) return;
+    uint s = i / pc.n;
+    uint d = i - s * pc.n;
+    uint k = t * pc.n + d;
+    res[t * pc.n * pc.hc + i] += (a[k] + b[k]) * (2.0 / (1.0 + exp(-inj[t * pc.hc + s])));
+}
