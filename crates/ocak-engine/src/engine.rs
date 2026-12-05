@@ -4438,12 +4438,42 @@ mod tests {
     /// the others are mid-decode, must each produce the tokens of their solo `generate` run.
     #[test]
     fn hybrid_multi_slot_matches_solo_generate() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let model = std::env::var("OCAK_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+        let prompts = [
+            "Write the first five prime numbers separated by commas:".to_string(),
+            "The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is".to_string(),
+            "Once upon a time ".repeat(30) + "there was a",
+        ];
+        multi_slot_matches_solo(&model, &prompts, 2048, 256);
+    }
+
+    /// Gemma 4 decodes several slots as one batch through its batched layer loop: prompts past the
+    /// sliding window (512 on E2B/E4B) and long enough for split-K attention must still match solo runs.
+    #[test]
+    fn gemma4_multi_slot_matches_solo_generate() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let model = std::env::var("OCAK_TEST_GEMMA4_MODEL").unwrap_or_else(|_| format!("{home}/models/gemma-4-E4B-it-Q4_K_M.gguf"));
+        let facts: String = (1..=120).map(|i| format!("Item {i} costs {} coins. ", i * 7 % 50 + 3)).collect();
+        // Six slots: the 26B-A4B's 8 experts per token exceed one expert-cache lookup (32 ids) past four.
+        let prompts = [
+            "Write the first five prime numbers separated by commas:".to_string(),
+            format!("{facts}\nQuestion: how much does item 17 cost? Answer:"),
+            "List three colors of the rainbow:".to_string(),
+            "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n".to_string(),
+            "The three largest planets of the solar system are".to_string(),
+            "Once upon a time ".repeat(150) + "there was a",
+        ];
+        multi_slot_matches_solo(&model, &prompts, 4096, 1024);
+    }
+
+    /// Sequences of different lengths, the last opened while the others are mid-decode, stepped
+    /// together with `step_slots`: each must produce the tokens of its solo `generate` run.
+    fn multi_slot_matches_solo(model: &str, prompts: &[String], max_ctx: usize, kv_pages: usize) {
         let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
         use crate::sampler::SamplerParams;
-        let home = std::env::var("HOME").unwrap_or_default();
-        let model = std::env::var("OCAK_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
-        if !std::path::Path::new(&model).exists() {
+        if !std::path::Path::new(model).exists() {
             return;
         }
         let backend = if std::env::var("OCAK_TEST_HIP").is_ok() {
@@ -4453,8 +4483,8 @@ mod tests {
         };
         let opts = EngineOptions {
             backend,
-            max_ctx: 2048,
-            kv_pages: 256,
+            max_ctx,
+            kv_pages,
         };
         let mk = |p: &str| GenRequest {
             prompt: p.to_string().into(),
@@ -4471,12 +4501,7 @@ mod tests {
             thinking: None,
             images: Vec::new(),
         };
-        let prompts = [
-            "Write the first five prime numbers separated by commas:".to_string(),
-            "The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is".to_string(),
-            "Once upon a time ".repeat(30) + "there was a",
-        ];
-        let mut solo = NativeEngine::load(&model, opts.clone()).unwrap();
+        let mut solo = NativeEngine::load(model, opts.clone()).unwrap();
         solo.set_prompt_lookup(false);
         let want: Vec<Vec<u32>> = prompts
             .iter()
@@ -4485,18 +4510,32 @@ mod tests {
                 solo.generate(&mk(p), |_, _| true).unwrap().tokens
             })
             .collect();
-        let mut eng = NativeEngine::load(&model, opts).unwrap();
-        assert!(eng.supports_multi_slot(), "hybrid multi-slot should be supported");
-        let mut slots = vec![eng.open_slot(mk(&prompts[0])).unwrap(), eng.open_slot(mk(&prompts[1])).unwrap()];
-        let mut order = vec![0usize, 1];
-        let mut done: Vec<Option<Vec<u32>>> = vec![None, None, None];
+        let solo_backend = solo.backend_name().to_string();
+        drop(solo);
+        // Freed VRAM shows up late: a HIP load right after the solo engine may fall back to Vulkan, whose
+        // greedy text can differ from HIP's. Reload until both runs use the same backend.
+        let mut eng = NativeEngine::load(model, opts.clone()).unwrap();
+        for _ in 0..5 {
+            if eng.backend_name() == solo_backend {
+                break;
+            }
+            drop(eng);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            eng = NativeEngine::load(model, opts.clone()).unwrap();
+        }
+        assert_eq!(eng.backend_name(), solo_backend, "slot engine loaded on another backend");
+        assert!(eng.supports_multi_slot(), "multi-slot should be supported");
+        let last = prompts.len() - 1;
+        let mut slots: Vec<_> = prompts[..last].iter().map(|p| eng.open_slot(mk(p)).unwrap()).collect();
+        let mut order: Vec<usize> = (0..last).collect();
+        let mut done: Vec<Option<Vec<u32>>> = vec![None; prompts.len()];
         let mut steps = 0;
         while !slots.is_empty() {
             let fin = eng.step_slots(&mut slots, |_, _, _| true).unwrap();
             steps += 1;
             if steps == 6 {
-                slots.push(eng.open_slot(mk(&prompts[2])).unwrap());
-                order.push(2);
+                slots.push(eng.open_slot(mk(&prompts[last])).unwrap());
+                order.push(last);
                 continue;
             }
             for i in (0..fin.len()).rev() {

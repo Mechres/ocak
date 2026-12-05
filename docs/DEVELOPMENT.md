@@ -149,7 +149,7 @@ Decided against, or not possible here, with the reason:
   512-wide layers; E4B ~57 tok/s short / 44 tok/s at 8k tokens vs 78 / 71 on Vulkan, same text as llama.cpp).
   `--backend hip` loads the 26B-A4B and 31B on Vulkan: HIP keeps every weight in VRAM, so those 17-18 GB files
   cannot load on a 12 GB card anyway, and the routed-experts path exists only in the Vulkan and CPU executors. Every step, including single-token decode, goes through the batched layer loop (batch of
-  one): prompt-lookup drafts work (3x on repetitive text) but multi-slot decode runs the slots one after another (split-K attention is on: 8k-token decode 24 -> 71 tok/s on E4B). The 512-wide
+  one): prompt-lookup drafts work (3x on repetitive text) and concurrent requests decode as one batch, one row per slot with its own position and page table (split-K attention is on: 8k-token decode 24 -> 71 tok/s on E4B). The 512-wide
   global heads use `attention_wide.comp` (the plain attention kernel with 8 register slots per lane, one workgroup
   per head and token). The attention scale 1.0 is folded into the query-norm weights at load. Verified against
   llama.cpp (logit cosine > 0.9987, greedy text, tokenizer incl. the new `gemma4` BPE, sliding window past 512

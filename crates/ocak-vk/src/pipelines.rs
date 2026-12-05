@@ -717,7 +717,7 @@ impl Pipelines {
                 include_bytes!(concat!(env!("OUT_DIR"), "/moe_cache_resolve.spv")),
                 "moe_cache_resolve",
                 4,
-                12,
+                16,
             )?,
             moe_cache_fill: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/moe_cache_fill.spv")),

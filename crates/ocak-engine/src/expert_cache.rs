@@ -161,6 +161,34 @@ impl ExpertCache {
         rec.barrier();
     }
 
+    /// `record` for the `count` ids at `ids[id_off..]`: their slots go to the same indices of `slot_ids`. Lets a
+    /// batch whose ids exceed one lookup (or the cache) run in groups, each group's experts used before the next
+    /// lookup may evict them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_at(
+        &self,
+        rec: &mut Recorder<'_>,
+        ids: &Buffer,
+        id_off: u32,
+        slot_ids: &Buffer,
+        misses: &Buffer,
+        count: u32,
+        n_expert: u32,
+        srcs: &[&Buffer],
+        slice_bytes: &[u64],
+    ) {
+        debug_assert!(count as usize <= MAX_IDS && srcs.len() == self.bufs.len());
+        rec.moe_cache_resolve_at(ids, id_off, &self.state, slot_ids, misses, count, n_expert, self.slots);
+        rec.barrier();
+        self.fill_range(rec, misses, count, srcs, slice_bytes, 0, srcs.len());
+        rec.barrier();
+    }
+
+    /// Tokens per lookup group for a batch of `n_used` ids per token (at least 1: `slots >= n_used` always holds).
+    pub fn group_tokens(&self, n_used: u32) -> u32 {
+        (MAX_IDS as u32).min(self.slots) / n_used.max(1)
+    }
+
     /// Copies the missing experts of tensors `from..` (no barrier).
     pub fn fill_from(&self, rec: &mut Recorder<'_>, misses: &Buffer, count: u32, srcs: &[&Buffer], slice_bytes: &[u64], from: usize) {
         self.fill_range(rec, misses, count, srcs, slice_bytes, from, srcs.len());

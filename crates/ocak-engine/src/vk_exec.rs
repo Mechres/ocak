@@ -18,6 +18,15 @@ enum LastFfn {
     Skip,
 }
 
+/// One row of a batched forward that holds a decode step of several sequences (Gemma 4 slots):
+/// the row's KV position, its page table's offset in the packed tables, and its RoPE position.
+#[derive(Clone, Copy)]
+struct SlotRow {
+    pos: u32,
+    pt_off: u64,
+    rope_pos: u32,
+}
+
 /// Largest prefill chunk (tokens per batched forward). 512 halves the dispatch count of a long
 /// prompt and keeps small matrices (k/v projections: m = 256-1024) from leaving most of the GPU
 /// idle (+3-8% prefill on 2-9B models), but its activation buffers cost ~0.3-0.6 MB per token,
@@ -239,6 +248,9 @@ pub struct VkExec {
     image_vis_end: u32,
     /// Set while an image batch is recorded: `x` already holds the embeddings, RoPE uses `img_pos_buf`.
     image_batch: Option<usize>,
+    /// Set while several sequences' decode steps are recorded as one batch: row `b` takes the
+    /// position and page table of `slot_rows[b]` (empty: rows are consecutive tokens of one sequence).
+    slot_rows: Vec<SlotRow>,
     /// KV slot -> RoPE position offset (see `Executor::set_rope_delta`).
     rope_delta: i64,
     pending_image: Option<([i32; 3], Vec<f32>)>,
@@ -1012,8 +1024,9 @@ impl VkExec {
             .all(|t| WType::from_ggml(t.ty).map(ocak_vk::has_tiled_qmm).unwrap_or(false));
         let prefill_chunk = if all_tiled { pb } else { SLOW_PREFILL_CHUNK };
         let expert_trace = ExpertTrace::from_env(&ctx, &cfg);
+        // Slot ids of a whole cached batch (fewer than 32 tokens, see `record_moe_ffn`), looked up in groups.
         let cache_slot_ids = ctx
-            .create_device_buffer((crate::expert_cache::MAX_IDS * 4) as u64)
+            .create_device_buffer((32 * crate::expert_cache::MAX_IDS * 4) as u64)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let cache_misses = ctx
             .create_device_buffer(((1 + 2 * crate::expert_cache::MAX_IDS) * 4) as u64)
@@ -1098,6 +1111,7 @@ impl VkExec {
             ds_batch_buf: mk(cfg.n_deepstack.max(1) * pb * cfg.n_embd)?,
             img_pos_buf: mk(pb * 3)?,
             image_batch: None,
+            slot_rows: Vec::new(),
             image_vis_end: 0,
             rope_delta: 0,
             pending_image: None,
@@ -1645,7 +1659,7 @@ impl Executor for VkExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if slots.is_empty() || slots.len() > self.prefill_max || self.cfg.arch == "gemma4" {
+        if slots.is_empty() || slots.len() > self.prefill_max {
             return Ok(None);
         }
         if self.cfg.is_hybrid {
@@ -1684,6 +1698,9 @@ impl Executor for VkExec {
                     .map_err(|e| EngineError::Backend(e.to_string()))?;
                 self.multi_logits_buf = Some((cap, buf));
             }
+        }
+        if self.cfg.arch == "gemma4" {
+            return self.forward_multi_slot_batched(slots, &pt_offs).map(Some);
         }
 
         let c = &self.cfg;
@@ -2257,11 +2274,89 @@ impl VkExec {
             Some(st) => (&st[0], &st[1], &st[2]),
             None => (&*vg.buf, &*vu.buf, &*vd.buf),
         };
-        // Host-resident experts decode through the VRAM cache when this many ids fit one lookup.
+        // Host-resident experts decode through the VRAM cache (`cache_slot_ids` holds 32 tokens' ids).
         let cached = moe
             .cache
             .as_ref()
-            .filter(|c| !grouped && ((batch * n_used) as usize) <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
+            .filter(|c| !grouped && batch <= 32 && (n_used as usize) <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
+        if let Some(cache) = cached.filter(|c| batch > c.group_tokens(n_used)) {
+            // More ids than one lookup maps (several slots decoding): run the expert FFN in token groups, each group's
+            // experts read before the next lookup may evict them.
+            let gt = cache.group_tokens(n_used);
+            for t0 in (0..batch).step_by(gt as usize) {
+                let t1 = (t0 + gt).min(batch);
+                cache.record_at(
+                    rec,
+                    &self.top_ids,
+                    t0 * n_used,
+                    &self.cache_slot_ids,
+                    &self.cache_misses,
+                    (t1 - t0) * n_used,
+                    n_exp,
+                    &[&vg.buf, &vu.buf, &vd.buf],
+                    &[moe.g_slice, moe.u_slice, moe.d_slice],
+                );
+                for t in t0..t1 {
+                    let (x_off, y_off) = ((t * ne) as u64, (t * n_used * n_ffe) as u64);
+                    rec.qmv_id_batch(
+                        vg.ty,
+                        &cache.bufs[0],
+                        &self.cache_slot_ids,
+                        t * n_used,
+                        n_used,
+                        &self.xn,
+                        x_off,
+                        0,
+                        &self.gate,
+                        y_off,
+                        vg.k,
+                        vg.m,
+                        moe.g_slice,
+                    );
+                    rec.qmv_id_batch(
+                        vu.ty,
+                        &cache.bufs[1],
+                        &self.cache_slot_ids,
+                        t * n_used,
+                        n_used,
+                        &self.xn,
+                        x_off,
+                        0,
+                        &self.up,
+                        y_off,
+                        vu.k,
+                        vu.m,
+                        moe.u_slice,
+                    );
+                }
+                rec.barrier();
+                let a_off = (t0 * n_used * n_ffe) as u64;
+                rec.swiglu(&self.gate, a_off, &self.up, a_off, &self.act, a_off, (t1 - t0) * n_used * n_ffe);
+                rec.barrier();
+                for t in t0..t1 {
+                    let (a_off, tmp_off) = ((t * n_used * n_ffe) as u64, (t * n_used * ne) as u64);
+                    rec.qmv_id_batch(
+                        vd.ty,
+                        &cache.bufs[2],
+                        &self.cache_slot_ids,
+                        t * n_used,
+                        n_used,
+                        &self.act,
+                        a_off,
+                        n_ffe,
+                        &self.moe_tmp,
+                        tmp_off,
+                        vd.k,
+                        vd.m,
+                        moe.d_slice,
+                    );
+                }
+                rec.barrier();
+            }
+            rec.add_scaled_id_tokens(&self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
+            rec.barrier();
+            return;
+        }
         if grouped {
             rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
             rec.barrier();
@@ -2491,105 +2586,166 @@ impl VkExec {
             Some(st) => (&st[0], &st[1]),
             None => (&*vgu.buf, &*vd.buf),
         };
-        // Host-resident experts decode through the VRAM cache when this many ids fit one lookup.
+        // Host-resident experts decode through the VRAM cache (`cache_slot_ids` holds 32 tokens' ids).
         let cached = moe
             .cache
             .as_ref()
-            .filter(|c| !grouped && ((batch * n_used) as usize) <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
-        if let Some(cache) = cached {
-            cache.record(
-                rec,
-                &self.top_ids,
-                &self.cache_slot_ids,
-                &self.cache_misses,
-                batch * n_used,
-                n_exp,
-                &[&vgu.buf, &vd.buf],
-                &[g4.gu_slice, g4.d_slice],
-            );
-        }
-        if grouped {
-            rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
-            rec.barrier();
-            rec.qmm_grouped(
-                vgu.ty,
-                wgu,
-                0,
-                g4.gu_slice,
-                &self.xn,
-                0,
-                ne,
-                n_used,
-                batch,
-                &self.gate,
-                0,
-                vgu.k,
-                vgu.m,
-                n_exp,
-                Some(&self.moe_list),
-                batch,
-            );
+            .filter(|c| !grouped && batch <= 32 && (n_used as usize) <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
+        if let Some(cache) = cached.filter(|c| batch > c.group_tokens(n_used)) {
+            // More ids than one lookup maps (several slots decoding): token groups, each group's experts read
+            // before the next lookup may evict them.
+            let gt = cache.group_tokens(n_used);
+            for t0 in (0..batch).step_by(gt as usize) {
+                let t1 = (t0 + gt).min(batch);
+                cache.record_at(
+                    rec,
+                    &self.top_ids,
+                    t0 * n_used,
+                    &self.cache_slot_ids,
+                    &self.cache_misses,
+                    (t1 - t0) * n_used,
+                    n_exp,
+                    &[&vgu.buf, &vd.buf],
+                    &[g4.gu_slice, g4.d_slice],
+                );
+                for t in t0..t1 {
+                    let (x_off, y_off) = ((t * ne) as u64, (t * n_used * 2 * n_ffe) as u64);
+                    rec.qmv_id_batch(
+                        vgu.ty,
+                        &cache.bufs[0],
+                        &self.cache_slot_ids,
+                        t * n_used,
+                        n_used,
+                        &self.xn,
+                        x_off,
+                        0,
+                        &self.gate,
+                        y_off,
+                        vgu.k,
+                        vgu.m,
+                        g4.gu_slice,
+                    );
+                }
+                rec.barrier();
+                // Rows of earlier groups are recomputed from unchanged inputs (same values).
+                rec.geglu_split(&self.gate, &self.act, t1 * n_used, n_ffe);
+                rec.barrier();
+                for t in t0..t1 {
+                    let (a_off, tmp_off) = ((t * n_used * n_ffe) as u64, (t * n_used * ne) as u64);
+                    rec.qmv_id_batch(
+                        vd.ty,
+                        &cache.bufs[1],
+                        &self.cache_slot_ids,
+                        t * n_used,
+                        n_used,
+                        &self.act,
+                        a_off,
+                        n_ffe,
+                        &self.moe_tmp,
+                        tmp_off,
+                        vd.k,
+                        vd.m,
+                        g4.d_slice,
+                    );
+                }
+                rec.barrier();
+            }
         } else {
-            for t in 0..batch {
-                rec.qmv_id_batch(
+            if let Some(cache) = cached {
+                cache.record(
+                    rec,
+                    &self.top_ids,
+                    &self.cache_slot_ids,
+                    &self.cache_misses,
+                    batch * n_used,
+                    n_exp,
+                    &[&vgu.buf, &vd.buf],
+                    &[g4.gu_slice, g4.d_slice],
+                );
+            }
+            if grouped {
+                rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
+                rec.barrier();
+                rec.qmm_grouped(
                     vgu.ty,
-                    cached.map_or(&*vgu.buf, |c| &c.bufs[0]),
-                    cached.map_or(&self.top_ids, |_| &self.cache_slot_ids),
-                    t * n_used,
-                    n_used,
-                    &self.xn,
-                    (t * ne) as u64,
+                    wgu,
                     0,
+                    g4.gu_slice,
+                    &self.xn,
+                    0,
+                    ne,
+                    n_used,
+                    batch,
                     &self.gate,
-                    (t * n_used * 2 * n_ffe) as u64,
+                    0,
                     vgu.k,
                     vgu.m,
-                    g4.gu_slice,
+                    n_exp,
+                    Some(&self.moe_list),
+                    batch,
                 );
+            } else {
+                for t in 0..batch {
+                    rec.qmv_id_batch(
+                        vgu.ty,
+                        cached.map_or(&*vgu.buf, |c| &c.bufs[0]),
+                        cached.map_or(&self.top_ids, |_| &self.cache_slot_ids),
+                        t * n_used,
+                        n_used,
+                        &self.xn,
+                        (t * ne) as u64,
+                        0,
+                        &self.gate,
+                        (t * n_used * 2 * n_ffe) as u64,
+                        vgu.k,
+                        vgu.m,
+                        g4.gu_slice,
+                    );
+                }
             }
-        }
-        rec.barrier();
-        rec.geglu_split(&self.gate, &self.act, batch * n_used, n_ffe);
-        rec.barrier();
-        if grouped {
-            rec.qmm_grouped(
-                vd.ty,
-                wd,
-                0,
-                g4.d_slice,
-                &self.act,
-                0,
-                n_ffe,
-                1,
-                batch * n_used,
-                &self.moe_tmp,
-                0,
-                vd.k,
-                vd.m,
-                n_exp,
-                Some(&self.moe_list),
-                batch,
-            );
-        } else {
-            for t in 0..batch {
-                rec.qmv_id_batch(
+            rec.barrier();
+            rec.geglu_split(&self.gate, &self.act, batch * n_used, n_ffe);
+            rec.barrier();
+            if grouped {
+                rec.qmm_grouped(
                     vd.ty,
-                    cached.map_or(&*vd.buf, |c| &c.bufs[1]),
-                    cached.map_or(&self.top_ids, |_| &self.cache_slot_ids),
-                    t * n_used,
-                    n_used,
+                    wd,
+                    0,
+                    g4.d_slice,
                     &self.act,
-                    (t * n_used * n_ffe) as u64,
+                    0,
                     n_ffe,
+                    1,
+                    batch * n_used,
                     &self.moe_tmp,
-                    (t * n_used * ne) as u64,
+                    0,
                     vd.k,
                     vd.m,
-                    g4.d_slice,
+                    n_exp,
+                    Some(&self.moe_list),
+                    batch,
                 );
+            } else {
+                for t in 0..batch {
+                    rec.qmv_id_batch(
+                        vd.ty,
+                        cached.map_or(&*vd.buf, |c| &c.bufs[1]),
+                        cached.map_or(&self.top_ids, |_| &self.cache_slot_ids),
+                        t * n_used,
+                        n_used,
+                        &self.act,
+                        (t * n_used * n_ffe) as u64,
+                        n_ffe,
+                        &self.moe_tmp,
+                        (t * n_used * ne) as u64,
+                        vd.k,
+                        vd.m,
+                        g4.d_slice,
+                    );
+                }
             }
+            rec.barrier();
         }
-        rec.barrier();
         rec.add_scaled_id_tokens(&self.attn, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
         rec.barrier();
         rec.rms_norm_batch(&self.attn, 0, &g4.post2, 0, &self.attn, 0, ne, c.eps, batch);
@@ -3182,6 +3338,50 @@ impl VkExec {
         Ok(())
     }
 
+    /// One decode step of several sequences through the batched layer loop (the path Gemma 4 decodes
+    /// with): row `b` is slot `b`'s token, and RoPE, the KV write and attention use that slot's
+    /// position and page table (already uploaded, packed at `pt_offs`).
+    fn forward_multi_slot_batched(&mut self, slots: &[SlotStep<'_>], pt_offs: &[u64]) -> Result<Vec<Vec<f32>>, EngineError> {
+        let toks: Vec<u32> = slots.iter().map(|s| s.token).collect();
+        self.slot_rows = slots
+            .iter()
+            .zip(pt_offs)
+            .map(|(s, &pt_off)| SlotRow {
+                pos: s.pos as u32,
+                pt_off,
+                rope_pos: (s.pos as i64 + s.rope_delta) as u32,
+            })
+            .collect();
+        let r = self.record_slot_rows(&toks);
+        self.slot_rows.clear();
+        r
+    }
+
+    fn record_slot_rows(&self, toks: &[u32]) -> Result<Vec<Vec<f32>>, EngineError> {
+        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+        let c = &self.cfg;
+        let batch = toks.len() as u32;
+        let lbuf = if toks.len() > 2 {
+            &self.multi_logits_buf.as_ref().unwrap().1
+        } else {
+            &self.logits_buf2
+        };
+        let mut rec = self.ctx.try_begin().map_err(be)?;
+        rec.set_attn_softcap(c.attn_softcap);
+        rec.set_attn_vis_end(0);
+        rec.set_defer_barriers(true);
+        // Every row is a single-token decode: split-K attention keeps long contexts fast.
+        rec.set_attn_split(true);
+        self.record_batch_layers(&mut rec, toks, 0, false, 0..self.layers.len(), LastFfn::All);
+        rec.rms_norm_batch(&self.x, 0, &self.out_norm, 0, &self.xn, 0, c.n_embd as u32, c.eps, batch);
+        rec.barrier();
+        self.record_lm_head(&mut rec, &self.xn, 0, lbuf, batch, true);
+        rec.finish_and_wait().map_err(be)?;
+        let mut all = vec![0f32; toks.len() * c.n_vocab];
+        self.ctx.download(lbuf, 0, bytemuck::cast_slice_mut(&mut all)).map_err(be)?;
+        Ok(all.chunks_exact(c.n_vocab).map(|ch| ch.to_vec()).collect())
+    }
+
     fn forward_batch_chunk(
         &mut self,
         chunk: &[u32],
@@ -3310,6 +3510,8 @@ impl VkExec {
         let ne = c.n_embd as u32;
         let l_start = layers.start;
         let image_n_ds = self.image_batch;
+        let slot_rows = &self.slot_rows;
+        debug_assert!(slot_rows.is_empty() || (slot_rows.len() == chunk.len() && image_n_ds.is_none()));
         // Recurrent-state snapshot slots are numbered over the non-attention layers.
         let mut rec_snap_idx = self.layers[..layers.start]
             .iter()
@@ -3440,129 +3642,189 @@ impl VkExec {
                         }
                         rec.barrier();
                     }
-                    if let (Some(_), Some(sec)) = (image_n_ds, c.rope_sections) {
-                        rec.rope_imrope_batch(
-                            &self.q,
-                            0,
-                            &self.k,
-                            0,
-                            &self.img_pos_buf,
-                            c.n_head as u32,
-                            *n_head_kv,
-                            c.head_dim as u32,
-                            c.n_rot as u32,
-                            [sec[0] as u32, sec[1] as u32, sec[2] as u32, sec[3] as u32],
-                            *rope_base,
-                            batch,
-                        );
-                    } else {
-                        rec.rope_ext_batch(
-                            &self.q,
-                            0,
-                            &self.k,
-                            0,
-                            &self.rope_factors,
-                            *use_rope_factors,
-                            nh,
-                            if *writes_kv { *n_head_kv } else { 0 },
-                            hd,
-                            nr,
-                            (pos0 as i64 + self.rope_delta) as u32,
-                            *rope_base,
-                            c.rope_mode,
-                            batch,
-                        );
-                    }
-                    rec.barrier();
-                    let kv_off = self.kv_layer_off[*kv_layer_idx];
-                    if *writes_kv {
-                        rec.kv_write_batch(
-                            &self.k,
-                            0,
-                            &self.v,
-                            0,
-                            &self.kv,
-                            kv_off,
-                            self.pt_for(*sliding_window),
-                            0,
-                            pos0 as u32,
-                            kv_dim as u32,
-                            hd,
-                            batch,
-                        );
+                    if !slot_rows.is_empty() {
+                        // One decode step per sequence: each row has its own position and page table.
+                        let nkv = if *writes_kv { *n_head_kv } else { 0 };
+                        for (b, r) in slot_rows.iter().enumerate() {
+                            rec.rope_ext(
+                                &self.q,
+                                (b * qd as usize) as u64,
+                                &self.k,
+                                (b * kv_dim) as u64,
+                                &self.rope_factors,
+                                *use_rope_factors,
+                                nh,
+                                nkv,
+                                hd,
+                                nr,
+                                r.rope_pos,
+                                *rope_base,
+                                c.rope_mode,
+                            );
+                        }
                         rec.barrier();
-                    }
-                    if hd > 256 && batch >= 16 && !rec.prefill_flash_wide(nh, *n_head_kv, hd) {
-                        rec.attention_wide(
-                            &self.q,
-                            0,
-                            &self.kv,
-                            kv_off,
-                            self.pt_for(*sliding_window),
-                            0,
-                            &self.attn,
-                            0,
-                            nh,
-                            *n_head_kv,
-                            hd,
-                            pos0 as u32,
-                            *sliding_window,
-                            batch,
-                        );
-                    } else if batch >= 16 {
-                        rec.attention_prefill(
-                            &self.q,
-                            0,
-                            &self.kv,
-                            kv_off,
-                            self.pt_for(*sliding_window),
-                            0,
-                            &self.attn,
-                            0,
-                            nh,
-                            *n_head_kv,
-                            hd,
-                            pos0 as u32,
-                            *sliding_window,
-                            batch,
-                        );
-                    } else if self.image_vis_end > 0 {
-                        // A small bidirectional image block: the split-K decode kernels are causal only.
-                        rec.attention_batch(
-                            &self.q,
-                            0,
-                            &self.kv,
-                            kv_off,
-                            self.pt_for(*sliding_window),
-                            0,
-                            &self.attn,
-                            0,
-                            nh,
-                            *n_head_kv,
-                            hd,
-                            pos0 as u32,
-                            *sliding_window,
-                            batch,
-                        );
-                    } else {
-                        // Small batches (speculative verify): per-token decode attention keeps
-                        // split-K parallelism over long contexts.
-                        for b in 0..chunk.len() {
+                        let kv_off = self.kv_layer_off[*kv_layer_idx];
+                        let pt = self.pt_for(*sliding_window);
+                        if *writes_kv {
+                            for (b, r) in slot_rows.iter().enumerate() {
+                                rec.kv_write(
+                                    &self.k,
+                                    (b * kv_dim) as u64,
+                                    &self.v,
+                                    (b * kv_dim) as u64,
+                                    &self.kv,
+                                    kv_off,
+                                    pt,
+                                    r.pt_off,
+                                    r.pos,
+                                    kv_dim as u32,
+                                    hd,
+                                );
+                            }
+                            rec.barrier();
+                        }
+                        for (b, r) in slot_rows.iter().enumerate() {
                             rec.attention_swa(
                                 &self.q,
                                 (b * qd as usize) as u64,
                                 &self.kv,
                                 kv_off,
-                                self.pt_for(*sliding_window),
-                                0,
+                                pt,
+                                r.pt_off,
                                 &self.attn,
                                 (b * qd as usize) as u64,
                                 nh,
                                 *n_head_kv,
                                 hd,
-                                (pos0 + b) as u32,
+                                r.pos,
                                 *sliding_window,
                             );
+                        }
+                    } else {
+                        if let (Some(_), Some(sec)) = (image_n_ds, c.rope_sections) {
+                            rec.rope_imrope_batch(
+                                &self.q,
+                                0,
+                                &self.k,
+                                0,
+                                &self.img_pos_buf,
+                                c.n_head as u32,
+                                *n_head_kv,
+                                c.head_dim as u32,
+                                c.n_rot as u32,
+                                [sec[0] as u32, sec[1] as u32, sec[2] as u32, sec[3] as u32],
+                                *rope_base,
+                                batch,
+                            );
+                        } else {
+                            rec.rope_ext_batch(
+                                &self.q,
+                                0,
+                                &self.k,
+                                0,
+                                &self.rope_factors,
+                                *use_rope_factors,
+                                nh,
+                                if *writes_kv { *n_head_kv } else { 0 },
+                                hd,
+                                nr,
+                                (pos0 as i64 + self.rope_delta) as u32,
+                                *rope_base,
+                                c.rope_mode,
+                                batch,
+                            );
+                        }
+                        rec.barrier();
+                        let kv_off = self.kv_layer_off[*kv_layer_idx];
+                        if *writes_kv {
+                            rec.kv_write_batch(
+                                &self.k,
+                                0,
+                                &self.v,
+                                0,
+                                &self.kv,
+                                kv_off,
+                                self.pt_for(*sliding_window),
+                                0,
+                                pos0 as u32,
+                                kv_dim as u32,
+                                hd,
+                                batch,
+                            );
+                            rec.barrier();
+                        }
+                        if hd > 256 && batch >= 16 && !rec.prefill_flash_wide(nh, *n_head_kv, hd) {
+                            rec.attention_wide(
+                                &self.q,
+                                0,
+                                &self.kv,
+                                kv_off,
+                                self.pt_for(*sliding_window),
+                                0,
+                                &self.attn,
+                                0,
+                                nh,
+                                *n_head_kv,
+                                hd,
+                                pos0 as u32,
+                                *sliding_window,
+                                batch,
+                            );
+                        } else if batch >= 16 {
+                            rec.attention_prefill(
+                                &self.q,
+                                0,
+                                &self.kv,
+                                kv_off,
+                                self.pt_for(*sliding_window),
+                                0,
+                                &self.attn,
+                                0,
+                                nh,
+                                *n_head_kv,
+                                hd,
+                                pos0 as u32,
+                                *sliding_window,
+                                batch,
+                            );
+                        } else if self.image_vis_end > 0 {
+                            // A small bidirectional image block: the split-K decode kernels are causal only.
+                            rec.attention_batch(
+                                &self.q,
+                                0,
+                                &self.kv,
+                                kv_off,
+                                self.pt_for(*sliding_window),
+                                0,
+                                &self.attn,
+                                0,
+                                nh,
+                                *n_head_kv,
+                                hd,
+                                pos0 as u32,
+                                *sliding_window,
+                                batch,
+                            );
+                        } else {
+                            // Small batches (speculative verify): per-token decode attention keeps
+                            // split-K parallelism over long contexts.
+                            for b in 0..chunk.len() {
+                                rec.attention_swa(
+                                    &self.q,
+                                    (b * qd as usize) as u64,
+                                    &self.kv,
+                                    kv_off,
+                                    self.pt_for(*sliding_window),
+                                    0,
+                                    &self.attn,
+                                    (b * qd as usize) as u64,
+                                    nh,
+                                    *n_head_kv,
+                                    hd,
+                                    (pos0 + b) as u32,
+                                    *sliding_window,
+                                );
+                            }
                         }
                     }
                     rec.barrier();

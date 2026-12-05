@@ -15,7 +15,8 @@ layout(set = 0, binding = 0) readonly buffer Ids { uint ids[]; };
 layout(set = 0, binding = 1) coherent buffer State { uint state[]; };
 layout(set = 0, binding = 2) writeonly buffer SlotIds { uint slot_ids[]; };
 layout(set = 0, binding = 3) writeonly buffer Misses { uint misses[]; };
-layout(push_constant) uniform PC { uint n_used; uint n_expert; uint n_slots; } pc;
+// id_off: the call maps ids[id_off ..< id_off + n_used] and writes slot_ids at the same indices.
+layout(push_constant) uniform PC { uint n_used; uint n_expert; uint n_slots; uint id_off; } pc;
 shared uint red[128];
 shared uint pending[32];
 shared uint victim;
@@ -29,11 +30,11 @@ void main() {
     barrier();
     // Hits first, so a miss can never evict a slot that another id of this call needs.
     if (tid < pc.n_used) {
-        uint e = ids[tid];
+        uint e = ids[pc.id_off + tid];
         uint t = state[tbl + e];
         if (t != 0u) {
             state[stp + t - 1u] = clk;
-            slot_ids[tid] = t - 1u;
+            slot_ids[pc.id_off + tid] = t - 1u;
         } else {
             pending[tid] = 1u;
         }
@@ -46,9 +47,9 @@ void main() {
         if (pending[i] == 0u) continue;
         // The same expert may appear twice in one call (several tokens): a miss already served earlier in this
         // loop is a hit now.
-        uint again = state[tbl + ids[i]];
+        uint again = state[tbl + ids[pc.id_off + i]];
         if (again != 0u) {
-            if (tid == 0u) slot_ids[i] = again - 1u;
+            if (tid == 0u) slot_ids[pc.id_off + i] = again - 1u;
             continue;
         }
         // Least recently used slot not touched by this call (lowest index on ties).
@@ -70,13 +71,13 @@ void main() {
         }
         if (tid == 0u) {
             uint v = red[0];
-            uint e = ids[i];
+            uint e = ids[pc.id_off + i];
             uint old = state[own + v];
             if (old != 0u) state[tbl + old - 1u] = 0u;
             state[tbl + e] = v + 1u;
             state[own + v] = e + 1u;
             state[stp + v] = clk;
-            slot_ids[i] = v;
+            slot_ids[pc.id_off + i] = v;
             misses[1u + 2u * nm] = e;
             misses[2u + 2u * nm] = v;
         }

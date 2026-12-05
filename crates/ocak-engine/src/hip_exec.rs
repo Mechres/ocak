@@ -111,6 +111,16 @@ struct HipPle {
     post_norm: HipBuffer,
 }
 
+/// One row of a batched forward holding a decode step of one of several sequences: its KV position, RoPE
+/// position, and its page table's slice (`pt_off`, `pt_len` entries) in the packed tables.
+#[derive(Clone, Copy)]
+struct SlotRow {
+    pos: u32,
+    rope_pos: u32,
+    pt_off: usize,
+    pt_len: usize,
+}
+
 pub struct HipExec {
     ctx: Arc<HipContext>,
     stream: HipStream,
@@ -206,6 +216,9 @@ pub struct HipExec {
     image_n_ds: Option<usize>,
     /// End position of a bidirectional image block being prefilled (see `ModelConfig::image_bidirectional`); 0 otherwise.
     image_vis_end: u32,
+    /// Set while several sequences' decode steps run as one batch (Gemma 4 slots): row `b` takes the position and
+    /// page-table slice of `slot_rows[b]` (empty: rows are consecutive tokens of one sequence).
+    slot_rows: Vec<SlotRow>,
     graph_argmax: Option<HipGraphExec>,
     graph_logits: Option<HipGraphExec>,
     graph_embd: Option<HipGraphExec>,
@@ -987,6 +1000,7 @@ impl HipExec {
             img_pos_buf: ctx.alloc_buffer(pb * 12).map_err(|e| EngineError::Backend(e.to_string()))?,
             image_n_ds: None,
             image_vis_end: 0,
+            slot_rows: Vec::new(),
             graph_argmax: None,
             graph_logits: None,
             graph_embd: None,
@@ -1730,80 +1744,59 @@ impl HipExec {
                         }
                     }
 
-                    if let (Some(_), Some(sec)) = (self.image_n_ds, self.cfg.rope_sections) {
-                        self.ops.rope_imrope_batch(
-                            s,
-                            &self.q,
-                            &self.k,
-                            &self.img_pos_buf,
-                            nh,
-                            *n_head_kv,
-                            hd,
-                            nr,
-                            *rope_base,
-                            [sec[0] as u32, sec[1] as u32, sec[2] as u32, sec[3] as u32],
-                            b,
-                        )?;
-                    } else if *use_rope_factors {
-                        self.hops.rope_ext_or_meta(
-                            s,
-                            &self.q,
-                            &self.k,
-                            &self.rope_factors,
-                            nh,
-                            if *writes_kv { *n_head_kv } else { 0 },
-                            hd,
-                            nr,
-                            pos0 as u32,
-                            meta,
-                            mode,
-                            *rope_base,
-                            true,
-                            b,
-                        )?;
-                    } else {
-                        ops.rope_or_meta(s, &self.q, nh, hd, nr, rpos0, meta, *rope_base, mode, b)?;
-                        if *writes_kv {
-                            ops.rope_or_meta(s, &self.k, *n_head_kv, hd, nr, rpos0, meta, *rope_base, mode, b)?;
+                    if !self.slot_rows.is_empty() {
+                        // One decode step per sequence: each row has its own position and page table.
+                        let (q_row, k_row) = ((nh * hd) as usize * 4, (*n_head_kv * hd) as usize * 4);
+                        let kv_off = self.kv_layer_off[*kv_layer_idx];
+                        let pt = self.pt_for(*sliding_window);
+                        for (bi, r) in self.slot_rows.iter().enumerate() {
+                            let q_b = self.q.sub_buffer(bi * q_row, q_row)?;
+                            let k_b = self.k.sub_buffer(bi * k_row, k_row)?;
+                            if *use_rope_factors {
+                                let nkv = if *writes_kv { *n_head_kv } else { 0 };
+                                self.hops.rope_ext_or_meta(
+                                    s,
+                                    &q_b,
+                                    &k_b,
+                                    &self.rope_factors,
+                                    nh,
+                                    nkv,
+                                    hd,
+                                    nr,
+                                    r.rope_pos,
+                                    None,
+                                    mode,
+                                    *rope_base,
+                                    true,
+                                    1,
+                                )?;
+                            } else {
+                                ops.rope_or_meta(s, &q_b, nh, hd, nr, r.rope_pos, None, *rope_base, mode, 1)?;
+                                if *writes_kv {
+                                    ops.rope_or_meta(s, &k_b, *n_head_kv, hd, nr, r.rope_pos, None, *rope_base, mode, 1)?;
+                                }
+                            }
+                            if *writes_kv {
+                                let v_b = self.v.sub_buffer(bi * k_row, k_row)?;
+                                let pt_b = pt.sub_buffer(r.pt_off * 4, r.pt_len.max(1) * 4)?;
+                                ops.kv_write_or_meta(s, &k_b, &v_b, &self.kv, kv_off, &pt_b, r.pos, None, *n_head_kv * hd, 1, self.q8_kv)?;
+                            }
                         }
-                    }
-
-                    let kv_off = self.kv_layer_off[*kv_layer_idx];
-                    let kv_dim = *n_head_kv * hd;
-                    if *writes_kv {
-                        ops.kv_write_or_meta(
-                            s,
-                            &self.k,
-                            &self.v,
-                            &self.kv,
-                            kv_off,
-                            self.pt_for(*sliding_window),
-                            pos0 as u32,
-                            meta,
-                            kv_dim,
-                            b,
-                            self.q8_kv,
-                        )?;
-                    }
-                    if (snap_after || self.cfg.arch == "gemma4") && batch <= MAX_VERIFY && self.image_vis_end == 0 {
-                        // Use the exact same 8-way split-K attention + merge as 1-token decode
-                        // so MTP verify is bitwise-identical to single-token decode.
-                        let row_bytes = (nh as usize) * (hd as usize) * 4;
-                        for t in 0..batch {
-                            let q_t = self.q.sub_buffer(t * row_bytes, row_bytes)?;
-                            let out_t = self.attn.sub_buffer(t * row_bytes, row_bytes)?;
-                            let p_arg = if use_meta { t as u32 } else { (pos0 + t) as u32 };
+                        for (bi, r) in self.slot_rows.iter().enumerate() {
+                            let q_b = self.q.sub_buffer(bi * q_row, q_row)?;
+                            let out_b = self.attn.sub_buffer(bi * q_row, q_row)?;
+                            let pt_b = pt.sub_buffer(r.pt_off * 4, r.pt_len.max(1) * 4)?;
                             ops.attention_decode_split_or_meta(
                                 s,
-                                &q_t,
+                                &q_b,
                                 &self.kv,
                                 kv_off,
-                                self.pt_for(*sliding_window),
-                                p_arg,
-                                meta,
+                                &pt_b,
+                                r.pos,
+                                None,
                                 &self.attn_part_out,
                                 &self.attn_part_ml,
-                                &out_t,
+                                &out_b,
                                 nh,
                                 *n_head_kv,
                                 hd,
@@ -1813,25 +1806,108 @@ impl HipExec {
                             )?;
                         }
                     } else {
-                        ops.attention_prefill_vis(
-                            s,
-                            &self.q,
-                            &self.kv,
-                            kv_off,
-                            self.pt_for(*sliding_window),
-                            &self.attn,
-                            nh,
-                            *n_head_kv,
-                            hd,
-                            pos0 as u32,
-                            meta,
-                            *sliding_window,
-                            b,
-                            self.q8_kv,
-                            self.image_vis_end,
-                        )?;
-                    }
+                        if let (Some(_), Some(sec)) = (self.image_n_ds, self.cfg.rope_sections) {
+                            self.ops.rope_imrope_batch(
+                                s,
+                                &self.q,
+                                &self.k,
+                                &self.img_pos_buf,
+                                nh,
+                                *n_head_kv,
+                                hd,
+                                nr,
+                                *rope_base,
+                                [sec[0] as u32, sec[1] as u32, sec[2] as u32, sec[3] as u32],
+                                b,
+                            )?;
+                        } else if *use_rope_factors {
+                            self.hops.rope_ext_or_meta(
+                                s,
+                                &self.q,
+                                &self.k,
+                                &self.rope_factors,
+                                nh,
+                                if *writes_kv { *n_head_kv } else { 0 },
+                                hd,
+                                nr,
+                                pos0 as u32,
+                                meta,
+                                mode,
+                                *rope_base,
+                                true,
+                                b,
+                            )?;
+                        } else {
+                            ops.rope_or_meta(s, &self.q, nh, hd, nr, rpos0, meta, *rope_base, mode, b)?;
+                            if *writes_kv {
+                                ops.rope_or_meta(s, &self.k, *n_head_kv, hd, nr, rpos0, meta, *rope_base, mode, b)?;
+                            }
+                        }
 
+                        let kv_off = self.kv_layer_off[*kv_layer_idx];
+                        let kv_dim = *n_head_kv * hd;
+                        if *writes_kv {
+                            ops.kv_write_or_meta(
+                                s,
+                                &self.k,
+                                &self.v,
+                                &self.kv,
+                                kv_off,
+                                self.pt_for(*sliding_window),
+                                pos0 as u32,
+                                meta,
+                                kv_dim,
+                                b,
+                                self.q8_kv,
+                            )?;
+                        }
+                        if (snap_after || self.cfg.arch == "gemma4") && batch <= MAX_VERIFY && self.image_vis_end == 0 {
+                            // Use the exact same 8-way split-K attention + merge as 1-token decode
+                            // so MTP verify is bitwise-identical to single-token decode.
+                            let row_bytes = (nh as usize) * (hd as usize) * 4;
+                            for t in 0..batch {
+                                let q_t = self.q.sub_buffer(t * row_bytes, row_bytes)?;
+                                let out_t = self.attn.sub_buffer(t * row_bytes, row_bytes)?;
+                                let p_arg = if use_meta { t as u32 } else { (pos0 + t) as u32 };
+                                ops.attention_decode_split_or_meta(
+                                    s,
+                                    &q_t,
+                                    &self.kv,
+                                    kv_off,
+                                    self.pt_for(*sliding_window),
+                                    p_arg,
+                                    meta,
+                                    &self.attn_part_out,
+                                    &self.attn_part_ml,
+                                    &out_t,
+                                    nh,
+                                    *n_head_kv,
+                                    hd,
+                                    *sliding_window,
+                                    if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS },
+                                    self.q8_kv,
+                                )?;
+                            }
+                        } else {
+                            ops.attention_prefill_vis(
+                                s,
+                                &self.q,
+                                &self.kv,
+                                kv_off,
+                                self.pt_for(*sliding_window),
+                                &self.attn,
+                                nh,
+                                *n_head_kv,
+                                hd,
+                                pos0 as u32,
+                                meta,
+                                *sliding_window,
+                                b,
+                                self.q8_kv,
+                                self.image_vis_end,
+                            )?;
+                        }
+                    }
                     if *gated_q {
                         self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, b * nh * hd)?;
                     }
@@ -2981,7 +3057,7 @@ impl Executor for HipExec {
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
-        if slots.is_empty() || slots.len() > self.prefill_batch || self.cfg.arch == "gemma4" {
+        if slots.is_empty() || slots.len() > self.prefill_batch {
             return Ok(None);
         }
         if self.cfg.is_hybrid && !slots.iter().all(|s| matches!(self.slot_states.get(s.rec_slot), Some(Some(_)))) {
@@ -3040,6 +3116,30 @@ impl Executor for HipExec {
 
         let toks: Vec<u32> = slots.iter().map(|s| s.token).collect();
         self.toks_buf.upload_at(0, bytemuck::cast_slice(&toks)).map_err(map_e)?;
+        if self.cfg.arch == "gemma4" {
+            // Gemma 4 decodes through the batched layer loop: one row per slot.
+            self.slot_rows = slots
+                .iter()
+                .enumerate()
+                .map(|(bi, sl)| SlotRow {
+                    pos: sl.pos as u32,
+                    rope_pos: (sl.pos as i64 + sl.rope_delta) as u32,
+                    pt_off: slot_meta_host[bi * 2 + 1] as usize,
+                    pt_len: sl.page_table.len(),
+                })
+                .collect();
+            let r = self.run_slot_rows(b);
+            self.slot_rows.clear();
+            r.map_err(map_e)?;
+            let lbuf = if batch > 1 {
+                &self.multi_logits.as_ref().unwrap().1
+            } else {
+                &self.logits_buf
+            };
+            let mut all = vec![0f32; batch * self.cfg.n_vocab];
+            lbuf.download_at(0, bytemuck::cast_slice_mut(&mut all)).map_err(map_e)?;
+            return Ok(Some(all.chunks_exact(self.cfg.n_vocab).map(|ch| ch.to_vec()).collect()));
+        }
 
         let s = &self.stream;
         self.ops
@@ -3380,6 +3480,30 @@ impl Executor for HipExec {
 }
 
 impl HipExec {
+    /// The layers and LM head for `b` slot rows (`slot_rows` set, tokens in `toks_buf`), logits to the multi-slot buffer.
+    fn run_slot_rows(&self, b: u32) -> Result<(), ocak_hip::HipError> {
+        let s = &self.stream;
+        self.ops.embed_tokens_batch(
+            s,
+            &self.embd.buf,
+            self.embd.ty,
+            self.iq_tbl.as_deref(),
+            &self.toks_buf,
+            &self.x,
+            self.cfg.n_embd as u32,
+            b,
+        )?;
+        self.maybe_inv_hadamard_embd(s, b)?;
+        self.run_layers_prefill(s, 0, false, b as usize, false)?;
+        let lbuf = if b > 1 {
+            &self.multi_logits.as_ref().expect("multi-slot logits").1
+        } else {
+            &self.logits_buf
+        };
+        self.run_lm_head_batch(s, &self.xn, lbuf, b, true)?;
+        s.synchronize()
+    }
+
     /// Copies the working recurrent state to (`to_slot`) or from slot `id`'s state buffers.
     fn copy_slot_state(&self, id: usize, to_slot: bool) -> Result<(), EngineError> {
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());

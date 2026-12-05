@@ -219,8 +219,24 @@ impl<'a> Recorder<'a> {
         n_expert: u32,
         n_slots: u32,
     ) {
+        self.moe_cache_resolve_at(ids, 0, state, slot_ids, misses, n_used, n_expert, n_slots);
+    }
+
+    /// `moe_cache_resolve` for the ids at `ids[id_off..id_off + n_used]`; their slots go to the same indices of `slot_ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_cache_resolve_at(
+        &mut self,
+        ids: &Buffer,
+        id_off: u32,
+        state: &Buffer,
+        slot_ids: &Buffer,
+        misses: &Buffer,
+        n_used: u32,
+        n_expert: u32,
+        n_slots: u32,
+    ) {
         assert!((n_used as usize..=128).contains(&(n_slots as usize)) && n_used <= 32);
-        let pc = [n_used, n_expert, n_slots];
+        let pc = [n_used, n_expert, n_slots, id_off];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_cache_resolve,
             &[ids.buf, state.buf, slot_ids.buf, misses.buf],
