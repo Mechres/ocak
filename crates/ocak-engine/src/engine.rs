@@ -263,6 +263,9 @@ pub struct NativeEngine {
     kv_file: Option<KvFileCache>,
     model_path: PathBuf,
     model_len: u64,
+    /// Which RoPE frequency-factor tensor the model runs with (its data offset; Phi-3 LongRoPE picks the short or the
+    /// long set from the context size), so cached K rotated with one set is never restored under the other.
+    rope_factors: Option<u64>,
 }
 
 impl NativeEngine {
@@ -674,6 +677,7 @@ impl NativeEngine {
             kv_cache_loaded: false,
             kv_file: None,
             model_len: g.file_len(),
+            rope_factors: g.tensor("rope_freqs.weight").map(|t| t.offset),
             model_path,
         })
     }
@@ -870,10 +874,10 @@ impl NativeEngine {
         last_open.is_some() && last_open > last_close
     }
 
-    /// Identity stamped into the disk KV cache: pages are only valid for the same model file
-    /// and KV layout (format, layer count, row width).
+    /// Identity stamped into the disk KV cache: pages are only valid for the same model file, KV layout (format, layer
+    /// count, row width) and RoPE frequency factors.
     fn kv_cache_id(&self) -> String {
-        format!(
+        let mut id = format!(
             "{}|{}|{}|{}|{}|{}",
             self.model_path.display(),
             self.model_len,
@@ -881,7 +885,12 @@ impl NativeEngine {
             self.kv_format,
             self.cfg.n_kv_layers,
             self.cfg.kv_dim()
-        )
+        );
+        // Only models with frequency factors get the extra field, so existing cache files of other models stay valid.
+        if let Some(off) = self.rope_factors {
+            id.push_str(&format!("|rope@{off}"));
+        }
+        id
     }
 
     /// Restores cached prefix pages beyond what the radix tree already holds for `tokens` (the cache keys of the
