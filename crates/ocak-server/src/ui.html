@@ -86,11 +86,30 @@
   .menu .mf { border-top:1px solid var(--border); margin-top:6px; padding:6px 4px 2px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11.5px; color:var(--faint); }
   .menu .mf button { padding:4px 9px; font-size:12px; white-space:nowrap; flex:none; }
   .menu .none { padding:14px 10px; color:var(--faint); font-size:13px; }
-  .keybox { display:flex; gap:6px; }
-  .keybox input { width:160px; padding:6px 9px; font-size:12px; }
-  .keybox button { padding:6px 11px; font-size:12px; }
+  .msearch { position:sticky; top:-6px; z-index:1; background:var(--elev); padding:4px 4px 6px; margin:-6px -6px 0; }
+  .msearch input { padding:7px 10px; font-size:13px; background:var(--bg); }
+  .menu .mg { font-size:11px; font-weight:600; color:var(--faint); padding:10px 10px 4px; letter-spacing:.03em; }
+  .menu .mf .btns { display:flex; gap:6px; }
+
+  /* ---- settings drawer ---- */
+  .drawer { position:fixed; top:0; right:0; bottom:0; width:380px; max-width:100vw; z-index:30; background:var(--panel); border-left:1px solid var(--border); box-shadow:var(--shadow); display:flex; flex-direction:column; transform:translateX(105%); transition:transform .22s ease; }
+  .drawer.open { transform:none; }
+  #drawerScrim { display:none; }
+  .drawer.open + #drawerScrim { display:block; position:fixed; inset:0; z-index:29; background:rgba(0,0,0,.35); }
+  .drawer .dh { display:flex; align-items:center; justify-content:space-between; height:56px; padding:0 10px 0 18px; border-bottom:1px solid var(--border); font-weight:650; font-size:15px; flex:none; }
+  .drawer .db { flex:1; overflow-y:auto; padding:6px 18px 24px; }
+  .drawer section { padding:14px 0 18px; border-bottom:1px solid var(--border); }
+  .drawer section:last-child { border-bottom:0; }
+  .drawer h3 { margin:0 0 4px; font-size:13px; font-weight:650; display:flex; align-items:baseline; gap:8px; }
+  .drawer h3 .for { font-family:var(--mono); font-weight:500; font-size:11.5px; color:var(--acc); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .drawer .note2 { font-size:12px; color:var(--faint); margin:2px 0 6px; line-height:1.45; }
+  .fields { display:grid; grid-template-columns:1fr 1fr; gap:4px 12px; }
+  .fld .field-label { margin:12px 0 5px; display:flex; justify-content:space-between; }
+  .fld .field-label .set { color:var(--acc); text-transform:none; letter-spacing:0; font-weight:600; }
+  .fld input::placeholder { color:var(--faint); }
+  .fld .hint3 { font-size:11px; color:var(--faint); margin-top:4px; line-height:1.35; }
+  .drawer .actions { display:flex; justify-content:flex-end; margin-top:14px; }
   #menuBtn { display:none; }
-  #sideKeyWrap { display:none; }
 
   main { flex:1; min-height:0; display:flex; }
   .view { flex:1; min-height:0; display:none; }
@@ -111,15 +130,6 @@
   .chatItem .icon-btn { opacity:0; }
   .chatItem:hover .icon-btn, .chatItem.on .icon-btn { opacity:1; }
   .side-empty { color:var(--faint); font-size:13px; padding:16px 10px; line-height:1.5; }
-  .side-bottom { border-top:1px solid var(--border); padding:4px 12px 14px; overflow-y:auto; max-height:60%; }
-  details.settings { margin-top:10px; border:1px solid var(--border); border-radius:10px; background:var(--card); }
-  details.settings summary { list-style:none; cursor:pointer; display:flex; align-items:center; gap:8px; padding:9px 11px; font-size:13px; color:var(--mut); user-select:none; }
-  details.settings summary::-webkit-details-marker { display:none; }
-  details.settings summary .chev { margin-left:auto; transition:transform .2s; }
-  details.settings[open] summary .chev { transform:rotate(180deg); }
-  details.settings summary:hover { color:var(--fg); }
-  details.settings .inner { padding:0 11px 12px; }
-  details.settings .field-label:first-child { margin-top:2px; }
   .row { display:flex; gap:10px; }
   .row > div { flex:1; min-width:0; }
   .toggle { display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:13px; margin-top:14px; color:var(--fg); cursor:pointer; }
@@ -258,15 +268,17 @@
   @media (max-width: 860px) {
     #menuBtn { display:inline-flex; }
     .gpu-pill { display:none; }
-    .keybox { display:none; }
-    #sideKeyWrap { display:block; }
-    header { gap:10px; }
+    .drawer { width:100vw; }
     #sidebar { position:fixed; top:56px; bottom:0; left:0; z-index:6; transform:translateX(-100%); transition:transform .22s ease; box-shadow:var(--shadow); }
     #sidebar.open { transform:none; }
     #sidebar.open ~ #scrim { display:block; position:fixed; inset:56px 0 0 0; background:rgba(0,0,0,.45); z-index:5; }
     .suggest { grid-template-columns:1fr; }
-    .brand > span:last-child { display:none; }
-    .model-btn { max-width:150px; padding:6px 8px; }
+    .brand { display:none; }
+    header { gap:6px; padding:0 10px; }
+    .model-wrap { min-width:0; }
+    .model-btn { max-width:118px; padding:6px 7px; gap:5px; }
+    .tabs button { padding:5px 10px; }
+    header .right { gap:4px; }
     .menu { position:fixed; top:62px; left:10px; right:10px; width:auto; }
     .meta .stat.model { display:none; }
     .hint span:first-child { display:none; }
@@ -292,10 +304,7 @@
   </nav>
   <div class="right">
     <span id="gpuLine" class="gpu-pill"></span>
-    <div class="keybox">
-      <input id="apiKey" type="password" placeholder="API key (optional)"/>
-      <button id="saveKeyBtn">Set key</button>
-    </div>
+    <button id="settingsBtn" class="icon-btn" title="Settings" aria-label="Settings" data-icon="sliders"></button>
   </div>
 </header>
 <main>
@@ -303,24 +312,6 @@
     <aside id="sidebar">
       <div class="side-top"><button id="newChatBtn" class="btn-new"><span data-icon="plus"></span>New chat</button></div>
       <div id="chatList"></div>
-      <div class="side-bottom">
-        <details class="settings" id="settingsBox">
-          <summary><span data-icon="sliders"></span>Settings<span class="chev" data-icon="chev"></span></summary>
-          <div class="inner">
-            <label class="field-label" for="sysPrompt">System prompt</label>
-            <textarea id="sysPrompt" rows="3" placeholder="Optional instructions for the assistant"></textarea>
-            <div class="row">
-              <div><label class="field-label" for="temp">Temperature <span id="tempVal"></span></label><input id="temp" type="range" min="0" max="2" step="0.05"/></div>
-              <div><label class="field-label" for="maxTok">Max tokens</label><input id="maxTok" type="number" min="1" max="32768" step="1"/></div>
-            </div>
-            <label class="toggle" for="think"><span>Thinking <span style="color:var(--faint)">(reasoning models)</span></span><input id="think" class="switch" type="checkbox"/></label>
-            <div id="sideKeyWrap">
-              <label class="field-label" for="sideKey">API key</label>
-              <div class="row"><div><input id="sideKey" type="password" placeholder="optional"/></div><button id="sideKeyBtn">Set</button></div>
-            </div>
-          </div>
-        </details>
-      </div>
     </aside>
     <div id="scrim"></div>
     <div id="chatMain">
@@ -358,6 +349,33 @@
     </div>
   </section>
 </main>
+<aside id="drawer" class="drawer" aria-label="Settings">
+  <div class="dh"><span>Settings</span><button id="drawerClose" class="icon-btn" title="Close" aria-label="Close" data-icon="x"></button></div>
+  <div class="db">
+    <section>
+      <h3>Chat</h3>
+      <label class="field-label" for="sysPrompt">System prompt</label>
+      <textarea id="sysPrompt" rows="4" placeholder="Optional instructions for the assistant"></textarea>
+      <div class="row">
+        <div><label class="field-label" for="maxTok">Max reply tokens</label><input id="maxTok" type="number" min="1" max="32768" step="1"/></div>
+        <div></div>
+      </div>
+      <label class="toggle" for="think"><span>Thinking <span style="color:var(--faint)">(reasoning models)</span></span><input id="think" class="switch" type="checkbox"/></label>
+    </section>
+    <section>
+      <h3>Sampling <span class="for" id="sampFor"></span></h3>
+      <p class="note2">Saved per model. Blank fields use the model's defaults (its server preset when it has one).</p>
+      <div class="fields" id="sampFields"></div>
+      <div class="actions"><button id="sampReset">Reset to model defaults</button></div>
+    </section>
+    <section>
+      <h3>API key</h3>
+      <p class="note2">Only needed when the server runs with an API key. Kept in this browser.</p>
+      <div class="row"><div><input id="apiKey" type="password" placeholder="optional"/></div><button id="saveKeyBtn">Save</button></div>
+    </section>
+  </div>
+</aside>
+<div id="drawerScrim"></div>
 <script>
 'use strict';
 // Everything model- or user-provided is inserted as text (DOM nodes / textContent), never as HTML. The only markup
@@ -405,15 +423,14 @@ for (const n of document.querySelectorAll('[data-icon]')) n.prepend(icon(n.datas
 // ---------------- auth ----------------
 function apiKey() { try { return localStorage.getItem('ocak_api_key') || ''; } catch { return ''; } }
 function authHeaders(extra = {}) { const k = apiKey(); return k ? { ...extra, 'Authorization': 'Bearer ' + k } : extra; }
-$('apiKey').value = $('sideKey').value = apiKey();
+$('apiKey').value = apiKey();
 function saveKey(k) {
   k = k.trim();
   try { if (k) localStorage.setItem('ocak_api_key', k); else localStorage.removeItem('ocak_api_key'); } catch {}
-  $('apiKey').value = $('sideKey').value = k;
+  $('apiKey').value = k;
   connectEvents();
 }
 $('saveKeyBtn').onclick = () => saveKey($('apiKey').value);
-$('sideKeyBtn').onclick = () => saveKey($('sideKey').value);
 
 // ---------------- tabs / layout ----------------
 function showTab(chat) {
@@ -430,7 +447,19 @@ $('scrim').onclick = () => $('sidebar').classList.remove('open');
 
 // ---------------- dashboard (live status over SSE) ----------------
 let models = [];
-const RESIDENCY = { active_gpu: 'Loaded', warm_sleep: 'Sleeping', cold_catalog: 'On disk' };
+const RESIDENCY = { active_gpu: 'Loaded', warm_sleep: 'Unloaded', cold_catalog: 'On disk' };
+// Model families for sorting and the menu's groups (by architecture).
+const FAMILY = [[/^gemma4/, 'Gemma 4'], [/^gemma3/, 'Gemma 3'], [/^gemma2/, 'Gemma 2'], [/^gemma/, 'Gemma'], [/^qwen4/, 'Qwen4'],
+  [/^qwen3vl/, 'Qwen3-VL'], [/^qwen3moe/, 'Qwen3 MoE'], [/^qwen35|^qwen3next/, 'Qwen3.5'], [/^qwen/, 'Qwen'], [/^llama/, 'Llama'],
+  [/^lfm/, 'LFM'], [/^phi/, 'Phi'], [/^olmo/, 'OLMo'], [/^minicpm/, 'MiniCPM'], [/^inkling/, 'Inkling'], [/^xing/, 'Xing'],
+  [/^mistral/, 'Mistral'], [/^deepseek/, 'DeepSeek'], [/^clip/, 'Projectors']];
+function family(m) {
+  const a = String(m.arch || '').toLowerCase();
+  for (const [re, n] of FAMILY) if (re.test(a)) return n;
+  return a ? a[0].toUpperCase() + a.slice(1) : 'Other';
+}
+// Family A-Z, then smallest first.
+const sortModels = list => [...list].sort((a, b) => family(a).localeCompare(family(b)) || a.size_bytes - b.size_bytes || a.id.localeCompare(b.id));
 function renderStatus(s) {
   if (s.gpu) {
     const vp = s.gpu.vram_total_bytes ? 100 * s.gpu.vram_used_bytes / s.gpu.vram_total_bytes : 0;
@@ -449,7 +478,8 @@ function renderStatus(s) {
   $('kv').textContent = 'Radix KV prefix hits: ' + s.kv_radix_hits_total;
   const td = (t, cls) => el('td', cls, t);
   const btn = (label, id, op) => { const b = el('button', null, label); b.onclick = () => modelAction(id, op); return b; };
-  const list = s.models || [];
+  const raw = s.models || [];
+  const list = [...sortModels(raw.filter(m => !m.is_mmproj)), ...raw.filter(m => m.is_mmproj).sort((a, b) => a.id.localeCompare(b.id))];
   $('modelCount').textContent = list.filter(m => !m.is_mmproj).length + ' models · ' + list.filter(m => m.is_mmproj).length + ' projectors';
   $('models').replaceChildren(...list.map(m => {
     const tr = el('tr', m.is_mmproj ? 'proj' : null);
@@ -458,12 +488,14 @@ function renderStatus(s) {
     if (m.is_mmproj) c1.append(el('span', 'tag', 'projector'));
     else c1.append(el('span', 'pill ' + String(m.residency).replace(/[^A-Za-z0-9_-]/g, ''), RESIDENCY[m.residency] || m.residency));
     const c2 = el('td');
-    if (!m.is_mmproj) { const a = el('div', 'acts'); a.append(btn('Load', m.id, 'load'), btn('Sleep', m.id, 'sleep')); c2.append(a); }
+    if (!m.is_mmproj) { const a = el('div', 'acts'); const ld = btn('Load', m.id, 'load'), ul = btn('Unload', m.id, 'sleep');
+      ld.disabled = m.residency === 'active_gpu'; ul.disabled = m.residency !== 'active_gpu';
+      a.append(ld, ul); c2.append(a); }
     tr.append(c1, c2);
     return tr;
   }));
   const seen = new Set();
-  const chatModels = list.filter(m => !m.is_mmproj && !/asr/i.test(m.id) && !seen.has(m.id) && seen.add(m.id));
+  const chatModels = sortModels(raw.filter(m => !m.is_mmproj && !/asr/i.test(m.id) && !seen.has(m.id) && seen.add(m.id)));
   const sig = chatModels.map(m => m.id + ':' + m.residency + ':' + (m.modalities || []).join(',')).join('|');
   if (sig !== models.sig) { models = chatModels; models.sig = sig; fillModelSelect(); }
 }
@@ -499,16 +531,59 @@ async function connectEvents() {
 }
 
 // ---------------- settings ----------------
-const settings = Object.assign({ model: '', system: '', temperature: 0.7, max_tokens: 1024, thinking: false }, store.get('ocak_chat_settings', {}));
+const settings = Object.assign({ model: '', system: '', max_tokens: 1024, thinking: false, sampling: {} }, store.get('ocak_chat_settings', {}));
+// The old single temperature (always sent, 0.7 by default) overrode every model's preset: dropped.
+delete settings.temperature;
 function saveSettings() { store.set('ocak_chat_settings', settings); }
 $('sysPrompt').value = settings.system;
-$('temp').value = settings.temperature; $('tempVal').textContent = Number(settings.temperature).toFixed(2);
 $('maxTok').value = settings.max_tokens;
 $('think').checked = settings.thinking;
 $('sysPrompt').oninput = () => { settings.system = $('sysPrompt').value; saveSettings(); };
-$('temp').oninput = () => { settings.temperature = Number($('temp').value); $('tempVal').textContent = settings.temperature.toFixed(2); saveSettings(); };
 $('maxTok').onchange = () => { settings.max_tokens = Math.max(1, Math.min(32768, parseInt($('maxTok').value, 10) || 1024)); $('maxTok').value = settings.max_tokens; saveSettings(); };
 $('think').onchange = () => { settings.thinking = $('think').checked; saveSettings(); };
+// Per-model sampling overrides (OpenAI / llama.cpp request fields); absent = the server's default for the model.
+const SAMPLING = [
+  { k: 'temperature', label: 'Temperature', min: 0, max: 2, step: 0.05, hint: 'Randomness. 0 always takes the most likely token.' },
+  { k: 'top_p', label: 'Top P', min: 0, max: 1, step: 0.01, hint: 'Sample from the most likely tokens covering this much probability.' },
+  { k: 'top_k', label: 'Top K', min: 0, max: 1000, step: 1, int: true, hint: 'Sample from the K most likely tokens (0 = no limit).' },
+  { k: 'min_p', label: 'Min P', min: 0, max: 1, step: 0.01, hint: "Drop tokens below this share of the best token's probability." },
+  { k: 'repeat_penalty', label: 'Repeat penalty', min: 0.5, max: 2, step: 0.01, hint: 'Above 1 discourages repeating recent tokens.' },
+  { k: 'presence_penalty', label: 'Presence penalty', min: -2, max: 2, step: 0.05, hint: 'Penalizes tokens that already appeared.' },
+  { k: 'frequency_penalty', label: 'Frequency penalty', min: -2, max: 2, step: 0.05, hint: 'Penalizes tokens by how often they appeared.' },
+  { k: 'seed', label: 'Seed', min: 0, max: 2147483647, step: 1, int: true, hint: 'Same seed, same reply. Blank = random.' },
+];
+function sampling() { return settings.sampling[settings.model] || {}; }
+function renderSampling() {
+  $('sampFor').textContent = settings.model || '';
+  const cur = sampling();
+  $('sampFields').replaceChildren(...SAMPLING.map(f => {
+    const box = el('div', 'fld');
+    const lab = el('label', 'field-label'); lab.htmlFor = 'samp_' + f.k;
+    lab.append(el('span', null, f.label));
+    if (cur[f.k] != null) lab.append(el('span', 'set', 'set'));
+    const inp = el('input'); inp.type = 'number'; inp.id = 'samp_' + f.k; inp.min = f.min; inp.max = f.max; inp.step = f.step;
+    inp.placeholder = 'default'; inp.value = cur[f.k] != null ? cur[f.k] : '';
+    inp.onchange = () => {
+      const all = (settings.sampling[settings.model] ||= {});
+      let v = inp.value.trim() === '' ? null : Number(inp.value);
+      if (v != null && !Number.isFinite(v)) v = null;
+      if (v != null) { v = Math.min(f.max, Math.max(f.min, f.int ? Math.round(v) : v)); all[f.k] = v; inp.value = v; }
+      else delete all[f.k];
+      if (!Object.keys(all).length) delete settings.sampling[settings.model];
+      saveSettings(); renderSampling();
+    };
+    box.append(lab, inp, el('div', 'hint3', f.hint));
+    return box;
+  }));
+  $('sampReset').disabled = !Object.keys(cur).length;
+}
+$('sampReset').onclick = () => { delete settings.sampling[settings.model]; saveSettings(); renderSampling(); };
+function openDrawer() { renderSampling(); $('drawer').classList.add('open'); $('drawerClose').focus(); }
+function closeDrawer() { $('drawer').classList.remove('open'); }
+$('settingsBtn').onclick = openDrawer;
+$('drawerClose').onclick = closeDrawer;
+$('drawerScrim').onclick = closeDrawer;
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('drawer').classList.contains('open')) closeDrawer(); });
 // ---------------- model menu (header) ----------------
 const CAPS = { text: 'Text', image: 'Image', audio: 'Audio' };
 const resClass = r => String(r || '').replace(/[^A-Za-z0-9_-]/g, '');
@@ -519,6 +594,7 @@ function showModel() {
   $('modelDot').className = 'dot ' + resClass(info && info.residency);
   const sub = document.querySelector('.empty .sub b');
   if (sub) sub.textContent = settings.model || 'no model yet';
+  if ($('drawer').classList.contains('open')) renderSampling();
   // Audio buttons only for models that take audio (unknown capabilities: leave them on).
   const audioOk = !info || !Array.isArray(info.modalities) || info.modalities.includes('audio');
   for (const id of ['attachBtn', 'micBtn']) {
@@ -530,11 +606,8 @@ function showModel() {
   }
 }
 function pickModel(id) { settings.model = id; saveSettings(); showModel(); closeModelMenu(); $('input').focus(); }
-function renderModelMenu() {
-  const menu = $('modelMenu');
-  const items = [el('div', 'mh', 'Models')];
-  if (!models.length) items.push(el('div', 'none', 'No chat models found in the models folder.'));
-  for (const m of models) {
+let menuQuery = '';
+function modelItem(m) {
     const b = el('button', 'mi' + (m.id === settings.model ? ' on' : ''));
     b.setAttribute('role', 'option'); b.setAttribute('aria-selected', String(m.id === settings.model));
     const right = el('span', 'sz', gi(m.size_bytes).replace(' GiB', ' GB'));
@@ -545,19 +618,53 @@ function renderModelMenu() {
     caps.append(el('span', 'st', RESIDENCY[m.residency] || m.residency || ''));
     b.append(caps);
     b.onclick = () => pickModel(m.id);
-    items.push(b);
+    return b;
+}
+// The loaded model first, then the families (sorted as in `sortModels`); a search box once the list gets long.
+function renderMenuList() {
+  const q = menuQuery.trim().toLowerCase();
+  const shown = models.filter(m => !q || m.id.toLowerCase().includes(q) || family(m).toLowerCase().includes(q));
+  const out = [];
+  const loaded = shown.filter(m => m.residency === 'active_gpu');
+  if (loaded.length) { out.push(el('div', 'mg', 'Loaded')); loaded.forEach(m => out.push(modelItem(m))); }
+  let fam = null;
+  for (const m of shown.filter(m => m.residency !== 'active_gpu')) {
+    if (family(m) !== fam) { fam = family(m); out.push(el('div', 'mg', fam)); }
+    out.push(modelItem(m));
   }
+  if (!out.length) out.push(el('div', 'none', models.length ? 'No model matches.' : 'No chat models found in the models folder.'));
+  $('menuList').replaceChildren(...out);
+}
+function renderModelMenu() {
+  const items = [];
+  if (models.length > 6) {
+    const sb = el('div', 'msearch');
+    const inp = el('input'); inp.id = 'menuSearch'; inp.type = 'search'; inp.placeholder = 'Search ' + models.length + ' models'; inp.value = menuQuery;
+    inp.oninput = () => { menuQuery = inp.value; renderMenuList(); };
+    inp.onkeydown = e => { if (e.key === 'ArrowDown') { e.preventDefault(); const f = $('menuList').querySelector('.mi'); if (f) f.focus(); } else if (e.key === 'Enter') { const f = $('menuList').querySelector('.mi'); if (f) f.click(); } };
+    sb.append(inp); items.push(sb);
+  } else items.push(el('div', 'mh', 'Models'));
+  const list = el('div'); list.id = 'menuList'; items.push(list);
   const foot = el('div', 'mf');
-  foot.append(el('span', null, 'Switching loads the model on the next message'));
-  const manage = el('button', null, 'Manage models'); manage.onclick = () => showTab(false);
-  foot.append(manage);
+  foot.append(el('span', null, 'A new pick loads on the next message'));
+  const btns = el('div', 'btns');
+  const active = models.find(m => m.residency === 'active_gpu');
+  if (active) {
+    const un = el('button', null, 'Unload'); un.title = 'Unload ' + active.id + ' and free the GPU';
+    un.onclick = async () => { un.disabled = true; await modelAction(active.id, 'sleep'); };
+    btns.append(un);
+  }
+  const manage = el('button', null, 'Manage'); manage.title = 'Open the dashboard'; manage.onclick = () => showTab(false);
+  btns.append(manage);
+  foot.append(btns);
   items.push(foot);
-  menu.replaceChildren(...items);
+  $('modelMenu').replaceChildren(...items);
+  renderMenuList();
 }
 function openModelMenu() {
   renderModelMenu();
   $('modelMenu').hidden = false; $('modelBtn').setAttribute('aria-expanded', 'true');
-  const sel = $('modelMenu').querySelector('.mi.on') || $('modelMenu').querySelector('.mi');
+  const sel = $('menuSearch') || $('modelMenu').querySelector('.mi.on') || $('modelMenu').querySelector('.mi');
   if (sel) sel.focus();
 }
 function closeModelMenu() { $('modelMenu').hidden = true; $('modelBtn').setAttribute('aria-expanded', 'false'); }
@@ -567,8 +674,9 @@ $('modelMenu').addEventListener('keydown', e => {
   const opts = [...$('modelMenu').querySelectorAll('.mi')];
   const i = opts.indexOf(document.activeElement);
   if (e.key === 'Escape') { closeModelMenu(); $('modelBtn').focus(); }
+  else if (i < 0) return; // keys typed in the search box
   else if (e.key === 'ArrowDown' && opts.length) { e.preventDefault(); opts[(i + 1) % opts.length].focus(); }
-  else if (e.key === 'ArrowUp' && opts.length) { e.preventDefault(); opts[(i - 1 + opts.length) % opts.length].focus(); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); if (i === 0 && $('menuSearch')) $('menuSearch').focus(); else opts[(i - 1 + opts.length) % opts.length].focus(); }
 });
 function fillModelSelect() {
   if (!models.some(m => m.id === settings.model) && models.length) {
@@ -576,11 +684,12 @@ function fillModelSelect() {
     settings.model = a.id; saveSettings();
   }
   showModel();
-  if (!$('modelMenu').hidden) renderModelMenu();
+  if (!$('modelMenu').hidden) renderMenuList();
 }
 
 // ---------------- conversations ----------------
-let chats = store.get('ocak_chats', []);
+// Empty chats from earlier sessions (before New chat reused them) are dropped.
+let chats = store.get('ocak_chats', []).filter(c => c.messages && c.messages.length);
 let currentId = store.get('ocak_current_chat', null);
 // Audio clips stay in memory only (localStorage is a few MB): the saved copy keeps their names and lengths.
 function saveChats() {
@@ -590,6 +699,15 @@ function saveChats() {
 }
 function current() { return chats.find(c => c.id === currentId) || null; }
 function newChat() {
+  // At most one empty chat: reuse it instead of piling up "New chat" entries.
+  const empty = chats.find(c => !c.messages.length);
+  if (empty) {
+    currentId = empty.id; empty.updated = Date.now();
+    chats = [empty, ...chats.filter(c => c !== empty)];
+    saveChats(); renderList(); renderThread();
+    $('sidebar').classList.remove('open'); $('input').focus();
+    return empty;
+  }
   const c = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), title: 'New chat', messages: [], updated: Date.now() };
   chats.unshift(c); currentId = c.id; saveChats(); renderList(); renderThread();
   $('sidebar').classList.remove('open'); $('input').focus();
@@ -962,7 +1080,7 @@ async function send(text, clips) {
   abortCtl = new AbortController();
   const body = {
     model: settings.model, stream: true, messages: history,
-    temperature: settings.temperature, max_tokens: settings.max_tokens,
+    ...sampling(), max_tokens: settings.max_tokens,
     stream_options: { include_usage: true },
     chat_template_kwargs: { enable_thinking: settings.thinking },
   };
