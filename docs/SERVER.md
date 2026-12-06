@@ -222,6 +222,10 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
   decode, including Opus / WebM / M4A, or drop them on the input) and 🎤 records from the microphone (needs localhost or
   https); clips are converted in the browser to 16 kHz mono WAV and sent as `input_audio` parts. They stay in memory for
   the page's lifetime and are resent with later turns; the saved chat history keeps only their names.
+  Images for vision models: 📎, drop, or paste (screenshots) attaches PNG / JPEG / WebP / GIF / BMP / AVIF; the browser
+  scales each to at most 1568 px on the long side and sends it as a JPEG `image_url` part (transparency becomes
+  white). Like audio they live in memory only; the saved history keeps names and sizes. Models without image input
+  refuse them.
 - `ocak top --addr 127.0.0.1:8090`: the same telemetry in the terminal.
 
 ## Power management
