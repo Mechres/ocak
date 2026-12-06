@@ -121,8 +121,11 @@ have no audio encoder (400).
 (`{"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,..."}}`), Responses-style
 `input_file` parts, and Anthropic `document` blocks (`base64` or `text` sources). The server extracts their text and puts
 it in the message as `<document name="...">...</document>`, so native and bridged models read it like typed text. PDF
-(the text layer, with `[page N]` markers; scanned PDFs have none and are a 400), DOCX, and UTF-8 / UTF-16 text files
-(plain text, Markdown, CSV, JSON, source code...). Up to 32 MiB and 2 million characters per document, 16 per request;
+(the text layer, with `[page N]` markers; scanned PDFs have none and are a 400); Word / Excel / PowerPoint (DOCX with
+tables, XLSX as `[sheet NAME]` blocks of tab-separated rows with stored values, PPTX as `[slide N]` blocks with speaker
+notes) and the OpenDocument equivalents (ODT, ODS, ODP); EPUB (chapters in reading order); RTF (code pages, Unicode);
+HTML (converted to readable text); UTF-8 / UTF-16 text files (plain text, Markdown, CSV, JSON, source code...). Legacy
+binary `.doc` / `.xls` / `.ppt` files are a 400 asking for the current format. Up to 32 MiB and 2 million characters per document, 16 per request;
 uploaded file ids and URLs are refused. A 250-page PDF extracts in under a second; extracted text is cached per file, so
 a conversation that resends it pays once. The document still has to fit the context window.
 

@@ -3,8 +3,17 @@
 //! every model, native or bridged, reads them like typed text:
 //!
 //! - PDF: the text layer, page by page (`[page N]` markers). Scanned PDFs have none and are refused with a hint.
-//! - DOCX: the paragraphs of `word/document.xml` (a small zip reader, inflate through flate2).
-//! - Text: UTF-8 (BOM or not) or UTF-16 with a BOM: plain text, Markdown, CSV, JSON, source code, HTML as written.
+//! - Office Open XML: DOCX (paragraphs, tables), XLSX (`[sheet NAME]` blocks of tab-separated rows), PPTX (`[slide N]`
+//!   blocks with speaker notes); OpenDocument ODT / ODS / ODP the same way; EPUB chapters in reading order.
+//! - RTF (code pages and Unicode escapes), HTML (to readable text).
+//! - Text: UTF-8 (BOM or not) or UTF-16 with a BOM: plain text, Markdown, CSV, JSON, source code.
+//! - Legacy binary Office files (`.doc` / `.xls` / `.ppt`) are refused with a hint to save them in the current format.
+mod html;
+mod office;
+mod rtf;
+mod xml;
+mod zip;
+
 use base64::Engine as _;
 use serde_json::Value;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,8 +21,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Largest document accepted (encoded size), and the most characters one document may add to a prompt.
 const MAX_DOC_BYTES: usize = 32 << 20;
 const MAX_DOC_CHARS: usize = 2_000_000;
-/// Largest uncompressed `word/document.xml` read from a DOCX (zip bombs).
-const MAX_DOCX_XML: u64 = 64 << 20;
 
 pub(crate) fn is_document_part(p: &Value) -> bool {
     matches!(p.get("type").and_then(|t| t.as_str()), Some("file" | "input_file" | "document"))
@@ -81,13 +88,30 @@ fn part_bytes(p: &Value) -> Result<(String, Vec<u8>), String> {
 
 /// The text of a document, formatted for the prompt.
 pub(crate) fn extract(name: &str, bytes: &[u8]) -> Result<String, String> {
+    let lower = name.to_ascii_lowercase();
     let text = if bytes.starts_with(b"%PDF") {
         pdf_text(name, bytes)?
     } else if bytes.starts_with(b"PK\x03\x04") {
-        docx_text(bytes).map_err(|e| format!("{name}: {e}"))?
+        zipped_text(bytes).map_err(|e| format!("{name}: {e}"))?
+    } else if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+        return Err(format!(
+            "{name}: legacy binary Office format (.doc / .xls / .ppt): save it as .docx / .xlsx / .pptx (or PDF) and attach that"
+        ));
+    } else if bytes.starts_with(b"{\\rtf") {
+        rtf::to_text(bytes)
     } else {
-        plain_text(bytes)
-            .ok_or_else(|| format!("{name}: unsupported document (PDF, DOCX and UTF-8 / UTF-16 text files are read; this looks binary)"))?
+        let t = plain_text(bytes).ok_or_else(|| {
+            format!("{name}: unsupported document (PDF, Office / OpenDocument, EPUB, RTF, HTML and text files are read; this looks binary)")
+        })?;
+        let head: String = t.trim_start().chars().take(64).collect::<String>().to_ascii_lowercase();
+        let is_html = [".html", ".htm", ".xhtml"].iter().any(|e| lower.ends_with(e))
+            || head.starts_with("<!doctype html")
+            || head.starts_with("<html");
+        if is_html {
+            html::to_text(&t)
+        } else {
+            t
+        }
     };
     let text = normalize(&text);
     if text.trim().is_empty() {
@@ -178,126 +202,30 @@ fn normalize(s: &str) -> String {
     out.trim_matches('\n').to_string()
 }
 
-fn u16_at(b: &[u8], o: usize) -> Option<usize> {
-    b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize)
-}
-fn u32_at(b: &[u8], o: usize) -> Option<usize> {
-    b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
-}
-
-/// The paragraphs of a DOCX (`word/document.xml`; other zip files are refused).
-fn docx_text(zip: &[u8]) -> Result<String, String> {
-    use std::io::Read;
-    // End of central directory: the last `PK\x05\x06` within 64 KiB of the end.
-    let tail = zip.len().saturating_sub(65_557);
-    let eocd = (tail..zip.len().saturating_sub(21))
-        .rev()
-        .find(|&i| zip[i..i + 4] == *b"PK\x05\x06")
-        .ok_or("not a zip file")?;
-    let n = u16_at(zip, eocd + 10).ok_or("bad zip")?;
-    let mut at = u32_at(zip, eocd + 16).ok_or("bad zip")?;
-    for _ in 0..n {
-        if zip.get(at..at + 4) != Some(b"PK\x01\x02") {
-            return Err("bad zip directory".into());
-        }
-        let method = u16_at(zip, at + 10).ok_or("bad zip")?;
-        let csize = u32_at(zip, at + 20).ok_or("bad zip")?;
-        let (nl, el, cl) = (
-            u16_at(zip, at + 28).ok_or("bad zip")?,
-            u16_at(zip, at + 30).ok_or("bad zip")?,
-            u16_at(zip, at + 32).ok_or("bad zip")?,
-        );
-        let local = u32_at(zip, at + 42).ok_or("bad zip")?;
-        let name = zip.get(at + 46..at + 46 + nl).ok_or("bad zip")?;
-        at += 46 + nl + el + cl;
-        if name != b"word/document.xml" {
-            continue;
-        }
-        if zip.get(local..local + 4) != Some(b"PK\x03\x04") {
-            return Err("bad zip entry".into());
-        }
-        let start = local + 30 + u16_at(zip, local + 26).ok_or("bad zip")? + u16_at(zip, local + 28).ok_or("bad zip")?;
-        let data = zip.get(start..start + csize).ok_or("truncated zip")?;
-        let mut xml = Vec::new();
-        match method {
-            0 => xml.extend_from_slice(data),
-            8 => {
-                flate2::read::DeflateDecoder::new(data)
-                    .take(MAX_DOCX_XML + 1)
-                    .read_to_end(&mut xml)
-                    .map_err(|_| "corrupt DOCX")?;
-                if xml.len() as u64 > MAX_DOCX_XML {
-                    return Err("DOCX text too large".into());
-                }
+/// The text of a zip-based document, by the parts it contains.
+fn zipped_text(bytes: &[u8]) -> Result<String, String> {
+    let z = zip::Zip::open(bytes)?;
+    if z.has("word/document.xml") {
+        return office::docx(&z);
+    }
+    if z.has("xl/workbook.xml") {
+        return office::xlsx(&z);
+    }
+    if z.has("ppt/presentation.xml") {
+        return office::pptx(&z);
+    }
+    let mime = z.text("mimetype")?.unwrap_or_default();
+    match mime.trim() {
+        "application/epub+zip" => office::epub(&z),
+        m if m.starts_with("application/vnd.oasis.opendocument.") => {
+            let kind = m.trim_start_matches("application/vnd.oasis.opendocument.");
+            match kind {
+                "text" | "spreadsheet" | "presentation" => office::odf(&z, kind),
+                other => Err(format!("unsupported OpenDocument type `{other}`")),
             }
-            _ => return Err("unsupported zip compression".into()),
         }
-        return Ok(docx_xml_text(&String::from_utf8_lossy(&xml)));
+        _ => Err("unsupported zip-based document (DOCX, XLSX, PPTX, ODT, ODS, ODP and EPUB are read)".into()),
     }
-    Err("unsupported document: only DOCX among zip-based formats (no word/document.xml)".into())
-}
-
-/// Text runs (`<w:t>`) of WordprocessingML, a line per paragraph, tabs and breaks kept.
-fn docx_xml_text(xml: &str) -> String {
-    let mut out = String::new();
-    let mut rest = xml;
-    while let Some(lt) = rest.find('<') {
-        let Some(gt) = rest[lt..].find('>') else { break };
-        let tag = &rest[lt + 1..lt + gt];
-        let after = &rest[lt + gt + 1..];
-        let name = tag.trim_start_matches('/').split([' ', '/']).next().unwrap_or("");
-        match (name, tag.starts_with('/')) {
-            ("w:t", false) if !tag.ends_with('/') => {
-                let end = after.find("</w:t>").unwrap_or(after.len());
-                out.push_str(&unescape_xml(&after[..end]));
-                rest = &after[end..];
-                continue;
-            }
-            ("w:p", true) => out.push('\n'),
-            ("w:tab", false) => out.push('\t'),
-            ("w:br", false) | ("w:cr", false) => out.push('\n'),
-            _ => {}
-        }
-        rest = after;
-    }
-    out
-}
-
-fn unescape_xml(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        let Some(semi) = tail.find(';').filter(|&j| j <= 10) else {
-            out.push('&');
-            rest = &tail[1..];
-            continue;
-        };
-        let ent = &tail[1..semi];
-        let ch = match ent {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => ent
-                .strip_prefix("#x")
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
-        };
-        match ch {
-            Some(c) => out.push(c),
-            None => out.push_str(&tail[..=semi]),
-        }
-        rest = &tail[semi + 1..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// `expand_documents` off the async workers (PDF parsing is CPU work); a no-op without document parts.

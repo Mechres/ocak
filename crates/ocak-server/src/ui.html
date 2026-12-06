@@ -329,14 +329,14 @@
           <div id="attachRow"></div>
           <textarea id="input" rows="1" placeholder="Message Ocak…"></textarea>
           <div class="composer-bar">
-            <button id="attachBtn" class="icon-btn" title="Attach documents (PDF, DOCX, text, code) or audio" data-icon="clip"></button>
+            <button id="attachBtn" class="icon-btn" title="Attach documents (PDF, Word, Excel, PowerPoint, OpenDocument, EPUB, RTF, HTML, text, code) or audio" data-icon="clip"></button>
             <button id="micBtn" class="icon-btn" title="Record from the microphone (click again to stop)" data-icon="mic"></button>
-            <input id="fileInput" type="file" accept="audio/*,.pdf,.docx,.txt,.md,.markdown,.rst,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.cfg,.log,.html,.htm,.css,.js,.mjs,.ts,.tsx,.jsx,.py,.rs,.go,.c,.h,.cc,.cpp,.hpp,.java,.kt,.cs,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.lua,.swift,.tex,.srt,.vtt,text/*,application/pdf" multiple hidden/>
+            <input id="fileInput" type="file" accept="audio/*,.pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp,.rtf,.epub,.doc,.xls,.ppt,.xhtml,.txt,.md,.markdown,.rst,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.cfg,.log,.html,.htm,.css,.js,.mjs,.ts,.tsx,.jsx,.py,.rs,.go,.c,.h,.cc,.cpp,.hpp,.java,.kt,.cs,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.lua,.swift,.tex,.srt,.vtt,text/*,application/pdf" multiple hidden/>
             <span style="margin-left:auto"></span>
             <button id="sendBtn" class="send-btn" title="Send" data-icon="send"></button>
           </div>
         </div>
-        <div class="hint"><span>Enter to send · Shift+Enter for a new line · 📎 documents (PDF, DOCX, text) · audio: Gemma 4 E2B / E4B / 12B</span><span id="status"></span></div>
+        <div class="hint"><span>Enter to send · Shift+Enter for a new line · 📎 documents (PDF, Office, EPUB, text) · audio: Gemma 4 E2B / E4B / 12B</span><span id="status"></span></div>
       </div>
     </div>
   </section>
@@ -949,7 +949,7 @@ function messageView(m, idx, isLast) {
 const SUGGESTIONS = [
   { ic: 'bulb', t: 'Explain a concept', d: 'How does attention work in a transformer?', p: 'Explain how attention works in a transformer, in plain words with a small example.' },
   { ic: 'code', t: 'Write some code', d: 'A Rust function that parses a CSV line', p: 'Write a Rust function that splits one CSV line into fields, handling quoted commas. Add a short test.' },
-  { ic: 'doc', t: 'Summarize a document', d: 'Attach a PDF, Word or text file', p: 'Summarize this document in five bullet points.', file: true },
+  { ic: 'doc', t: 'Summarize a document', d: 'Attach a PDF, Office, EPUB or text file', p: 'Summarize this document in five bullet points.', file: true },
   { ic: 'wave', t: 'Transcribe audio', d: 'Attach a clip or record one (Gemma 4)', p: 'Transcribe this audio.', audio: true },
 ];
 function emptyView() {

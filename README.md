@@ -24,8 +24,8 @@ models larger than the card's VRAM.
   in system RAM, and MoE experts spilled to host memory when they do not fit. Gemma 3/4
   sliding-window layers use a small per-sequence ring instead of a full-context pool (Gemma 4 12B
   runs 31k+ tokens on 12 GB; `OCAK_SWA_POOL=0` disables it).
-- **API server.** OpenAI chat / completions / embeddings / audio, Anthropic Messages, streaming, PDF / DOCX / text
-  attachments, tool calling (incl. forced `tool_choice`), JSON mode, reasoning budgets, continuous batching of
+- **API server.** OpenAI chat / completions / embeddings / audio, Anthropic Messages, streaming, document attachments
+  (PDF, Office, OpenDocument, EPUB, RTF, HTML, text), tool calling (incl. forced `tool_choice`), JSON mode, reasoning budgets, continuous batching of
   up to 8 requests, Prometheus metrics, a web dashboard and a terminal monitor.
 - **Power aware.** Unloads idle models and releases the GPU (RX 6700 XT back to ~29 W idle),
   reloading in a few hundred milliseconds on the next request.

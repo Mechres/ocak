@@ -7,6 +7,8 @@ edition.workspace = true
 # Text from documents attached to chat messages (PDF; DOCX through flate2).
 pdf-extract = "0.12.1"
 flate2 = "1"
+# Code pages of RTF documents (\ansicpg).
+encoding_rs = "0.8"
 axum.workspace = true
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
