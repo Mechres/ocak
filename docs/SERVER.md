@@ -4,6 +4,10 @@
 OpenAI- and Anthropic-compatible APIs. One native model is resident at a time; requests for
 another model unload the current one (or, if it is idle, the power governor already did).
 
+Split models (`name-00001-of-0000N.gguf`, as `llama-gguf-split` and many Hugging Face repositories make them) are
+loaded like any other: keep all parts in one folder; the catalog lists the model once, under `name`, and reads the
+parts as one file. Opening a later part, or a model with a part missing, is refused naming the part.
+
 ```bash
 ./target/release/ocakd --models-dir ~/models --port 8090
 ```
@@ -25,7 +29,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `GET` | `/v1/ocak/events` | The same status as a server-sent event stream |
 | `POST` | `/v1/ocak/models/{id}/load` | Load a model now |
 | `POST` | `/v1/ocak/models/{id}/sleep` | Unload a model and release the GPU |
-| `DELETE` | `/v1/ocak/models/{id}` | Delete the model's `.gguf` file from disk (exact id only; unloads it first; a projector or MTP head is a separate file). Only files inside a models folder |
+| `DELETE` | `/v1/ocak/models/{id}` | Delete the model's `.gguf` file from disk (every part of a split model; exact id only; unloads it first; a projector or MTP head is a separate file). Only files inside a models folder |
 | `POST` | `/v1/ocak/documents/estimate` | `{"model", "filename", "file_data"}`: the tokens an attached document adds, counted with the model's tokenizer (`tokens` is the text; a scanned PDF's page images are `images`, and `image_tokens` bounds what they cost from above), and the context it has to fit in (loaded model: the served context; otherwise an upper bound) |
 | `GET` | `/metrics` | Prometheus metrics |
 | `GET` | `/health` | Liveness check |
@@ -145,7 +149,7 @@ page marks what fits the GPU and recommends Q4_K_M) and download it, with the re
 one. Files go to `<first models dir>/<owner>_<repo>/` (projectors renamed `mmproj-<model>-<quant>.gguf`), one download at
 a time, resumable (`.part` files: Cancel then Resume continues where it stopped), checked against the SHA-256 Hugging
 Face publishes, after a free-space check. A finished download rescans the models folders, so the model is in the menu
-without a restart. Split GGUFs (`-00001-of-0000N`) are listed but not supported yet. The server contacts huggingface.co
+without a restart. A split GGUF (`-00001-of-0000N`) is one entry, and all its parts are downloaded. The server contacts huggingface.co
 only for these requests; gated or private repositories need `HF_TOKEN` (or `~/.cache/huggingface/token`).
 
 **Length.** Without `max_tokens`, generation runs until the model stops or the context is full.

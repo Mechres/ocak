@@ -5,5 +5,5 @@ pub mod gguf;
 pub mod iq_tables;
 pub mod preset;
 pub mod quant;
-pub use gguf::{ArrayValue, GgufError, GgufFile, TensorInfo, Value};
+pub use gguf::{model_files, split_name, ArrayValue, GgufError, GgufFile, TensorInfo, Value};
 pub use quant::GgmlType;

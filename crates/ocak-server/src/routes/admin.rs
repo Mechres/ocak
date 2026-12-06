@@ -73,36 +73,48 @@ pub(crate) async fn ocak_delete(State(st): State<Arc<AppState>>, AxPath(id): AxP
     let Some(entry) = st.catalog().iter().find(|e| e.id == clean).cloned() else {
         return err(StatusCode::NOT_FOUND, format!("unknown model '{id}'"));
     };
-    let inside = entry.path.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
-        && std::fs::canonicalize(entry.path.parent().unwrap_or(&entry.path)).is_ok_and(|parent| {
-            st.cfg
-                .models_dirs
-                .iter()
-                .filter_map(|d| std::fs::canonicalize(d).ok())
-                .any(|d| parent.starts_with(d))
-        });
+    // A split model is deleted whole, part by part.
+    let files = ocak_gguf::model_files(&entry.path);
+    let inside = files.iter().all(|f| {
+        f.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
+            && std::fs::canonicalize(f.parent().unwrap_or(f)).is_ok_and(|parent| {
+                st.cfg
+                    .models_dirs
+                    .iter()
+                    .filter_map(|d| std::fs::canonicalize(d).ok())
+                    .any(|d| parent.starts_with(d))
+            })
+    });
     if !inside {
         return err(StatusCode::FORBIDDEN, "the file is outside the models directories".into());
     }
     st.sleep_model(&entry.id).await;
-    // A symlink is removed itself, never its target.
-    match std::fs::remove_file(&entry.path) {
-        Ok(()) => {
-            // A model that sat alone in its own subfolder takes the folder with it (never a models directory itself,
-            // never a folder that still holds files: remove_dir fails on those).
-            if let Some(parent) = entry.path.parent() {
-                if !st.cfg.models_dirs.iter().any(|d| d == parent) {
-                    let _ = std::fs::remove_dir(parent);
-                }
+    // A symlink is removed itself, never its target. A part already gone does not stop the others going.
+    let mut failed = None;
+    for f in &files {
+        match std::fs::remove_file(f) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                failed = Some(format!("could not delete {}: {e}", f.display()));
+                break;
             }
-            st.rescan();
-            tracing::info!(model = %entry.id, path = %entry.path.display(), "model file deleted");
+        }
+    }
+    // A model that sat alone in its own subfolder takes the folder with it (never a models directory itself,
+    // never a folder that still holds files: remove_dir fails on those).
+    if let Some(parent) = entry.path.parent() {
+        if !st.cfg.models_dirs.iter().any(|d| d == parent) {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+    st.rescan();
+    match failed {
+        None => {
+            tracing::info!(model = %entry.id, path = %entry.path.display(), parts = files.len(), "model deleted");
             Json(json!({ "status": "deleted", "model": entry.id, "freed_bytes": entry.size_bytes })).into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("could not delete {}: {e}", entry.path.display()),
-        ),
+        Some(msg) => err(StatusCode::INTERNAL_SERVER_ERROR, msg),
     }
 }
 

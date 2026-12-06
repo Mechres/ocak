@@ -1434,13 +1434,15 @@ async function showRepo(repo) {
     for (const f of models) {
       const tr = el('tr');
       const q = el('td', 'name'); q.append(f.quant || f.name);
+      if (f.parts) { q.append(' '); q.append(el('span', 'badge', f.parts + ' parts')); }
       if (RECOMMENDED.includes(f.quant)) { q.append(' '); q.append(el('span', 'badge rec', 'Recommended')); }
       const sz = el('td', 'dim', fmtGB(f.size));
       const fit = el('td'); const fb = fitBadge(f.size); if (fb) fit.append(fb);
       const act = el('td'); const acts = el('div', 'acts');
-      if (f.kind === 'split') acts.append(el('span', 'tag', 'split file: not supported yet'));
+      // A split model is one row (its first part's path); `kind: 'split'` is a split model with parts missing.
+      if (f.kind === 'split') acts.append(el('span', 'tag', 'parts missing'));
       else if (f.downloaded) acts.append(el('span', 'badge ok', 'Downloaded'));
-      else if (busy.has(f.name)) acts.append(el('span', 'tag', 'downloading'));
+      else if (busy.has(String(f.path).split('/').pop())) acts.append(el('span', 'tag', 'downloading'));
       else {
         const b = el('button', 'primary', 'Download');
         b.onclick = async () => {

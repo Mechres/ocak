@@ -1137,3 +1137,71 @@ async fn attachments_round_trip_by_content_hash() {
     assert_eq!(send("GET", format!("/v1/ocak/attachments/{id}"), "").await.0, StatusCode::NOT_FOUND);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One part of a split model: part `no` (1-based) of `count`, with architecture metadata only in the first.
+fn tiny_split_part(path: &std::path::Path, no: u16, count: u16) {
+    let mut b = b"GGUF".to_vec();
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes()); // tensors
+    let kvs = if no == 1 { 3u64 } else { 2 };
+    b.extend_from_slice(&kvs.to_le_bytes());
+    let key = |b: &mut Vec<u8>, k: &str, ty: u32| {
+        b.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        b.extend_from_slice(k.as_bytes());
+        b.extend_from_slice(&ty.to_le_bytes());
+    };
+    if no == 1 {
+        key(&mut b, "general.architecture", 8);
+        b.extend_from_slice(&5u64.to_le_bytes());
+        b.extend_from_slice(b"llama");
+    }
+    key(&mut b, "split.no", 2);
+    b.extend_from_slice(&(no - 1).to_le_bytes());
+    key(&mut b, "split.count", 2);
+    b.extend_from_slice(&count.to_le_bytes());
+    std::fs::write(path, b).unwrap();
+}
+
+#[tokio::test]
+async fn a_split_model_is_one_catalog_entry_and_is_deleted_whole() {
+    let dir = std::env::temp_dir().join(format!("ocak-split-model-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = |n: u16| dir.join(format!("big-Q4-{n:05}-of-00003.gguf"));
+    for n in 1..=3 {
+        tiny_split_part(&part(n), n, 3);
+    }
+    tiny_gguf(&dir.join("other.gguf"));
+    let cfg = ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    };
+    let state = AppState::new(cfg);
+    let ids: Vec<String> = state.catalog().iter().map(|e| e.id.clone()).collect();
+    assert_eq!(ids, ["big-Q4", "other"], "{ids:?}");
+    let entry = state.find_model("big-Q4").unwrap();
+    assert_eq!(
+        entry.size_bytes,
+        (1..=3).map(|n| std::fs::metadata(part(n)).unwrap().len()).sum::<u64>()
+    );
+    let app = build_router(state);
+    let (st, _) = call(&app, "DELETE", "/v1/ocak/models/big-Q4", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!((1..=3).all(|n| !part(n).exists()));
+    assert!(dir.join("other.gguf").exists());
+    // A model missing a part is not listed at all.
+    for n in 1..=3 {
+        tiny_split_part(&part(n), n, 3);
+    }
+    std::fs::remove_file(part(2)).unwrap();
+    assert_eq!(
+        AppState::new(ServerConfig {
+            models_dirs: vec![dir.clone()],
+            ..Default::default()
+        })
+        .catalog()
+        .len(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

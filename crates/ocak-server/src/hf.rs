@@ -177,21 +177,30 @@ pub(crate) fn files(st: &AppState, repo: &str) -> Result<Value, String> {
     let tree = tree(repo)?;
     let dir = repo_dir(st, repo);
     let mut out = Vec::new();
-    let mut splits: Vec<(String, u32, u64, Vec<String>)> = Vec::new(); // (prefix, total parts, bytes, paths)
+    let mut seen_groups: Vec<(String, String, u32)> = Vec::new();
     for (path, size, _) in &tree {
         let name = path.rsplit('/').next().unwrap_or(path);
-        if let Some((_, total)) = split_part(name) {
-            let prefix = name
-                .rsplit_once("-of-")
-                .map_or(name, |(r, _)| r.rsplit_once('-').map_or(r, |(a, _)| a))
-                .to_string();
-            match splits.iter_mut().find(|s| s.0 == prefix) {
-                Some(s) => {
-                    s.2 += size;
-                    s.3.push(path.clone());
-                }
-                None => splits.push((prefix, total, *size, vec![path.clone()])),
+        if let Some((prefix, _, count)) = ocak_gguf::split_name(Path::new(name)) {
+            // A split model is one entry, offered through its first part; the download takes every part.
+            let key = (path.rsplit_once('/').map_or("", |(d, _)| d).to_string(), prefix.clone(), count);
+            if seen_groups.contains(&key) {
+                continue;
             }
+            seen_groups.push(key);
+            let Some(parts) = split_group(&tree, path) else {
+                // Parts missing from the listing: nothing to download.
+                out.push(json!({ "path": null, "name": format!("{prefix} (incomplete: {count} parts expected)"), "size": size, "quant": quant_of(name), "kind": "split", "downloaded": false }));
+                continue;
+            };
+            let on_disk = dir.as_ref().is_some_and(|d| {
+                parts
+                    .iter()
+                    .all(|(p, sz, _)| std::fs::metadata(d.join(dest_name(repo, p))).ok().is_some_and(|m| m.len() == *sz))
+            });
+            out.push(json!({
+                "path": parts[0].0, "name": format!("{prefix} ({count} parts)"), "size": parts.iter().map(|p| p.1).sum::<u64>(),
+                "quant": quant_of(name), "kind": "model", "parts": count, "downloaded": on_disk,
+            }));
             continue;
         }
         let kind = if name.to_lowercase().starts_with("mmproj") {
@@ -206,10 +215,21 @@ pub(crate) fn files(st: &AppState, repo: &str) -> Result<Value, String> {
             .is_some_and(|m| m.len() == *size);
         out.push(json!({ "path": path, "name": name, "size": size, "quant": quant_of(name), "kind": kind, "downloaded": on_disk }));
     }
-    for (prefix, total, bytes, _) in splits {
-        out.push(json!({ "path": null, "name": format!("{prefix} ({total} parts)"), "size": bytes, "quant": quant_of(&format!("{prefix}.gguf")), "kind": "split", "downloaded": false }));
-    }
     Ok(json!({ "repo": repo, "files": out, "dir": dir.map(|d| d.display().to_string()) }))
+}
+
+/// The parts (path, size, sha256), in order, of the split model that `path` is a part of: `None` when the listing
+/// lacks one of them.
+fn split_group(tree: &[(String, u64, Option<String>)], path: &str) -> Option<Vec<(String, u64, Option<String>)>> {
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    let (prefix, _, count) = ocak_gguf::split_name(Path::new(path.rsplit('/').next()?))?;
+    let name = |i: u32| format!("{prefix}-{i:05}-of-{count:05}.gguf");
+    (1..=count)
+        .map(|i| {
+            let full = if dir.is_empty() { name(i) } else { format!("{dir}/{}", name(i)) };
+            tree.iter().find(|t| t.0 == full).cloned()
+        })
+        .collect()
 }
 
 /// (path, size, sha256) of every GGUF file of a repository.
@@ -317,16 +337,27 @@ pub(crate) fn start(st: &Arc<AppState>, repo: &str, paths: &[String]) -> Result<
             .iter()
             .find(|(tp, ..)| tp == p)
             .ok_or_else(|| format!("{p}: not a GGUF file of {repo}"))?;
-        if split_part(path).is_some() {
-            return Err("split GGUF files (-00001-of-0000N) are not supported yet".into());
+        // A split model downloads as all its parts, whichever part was chosen.
+        let parts = if ocak_gguf::split_name(Path::new(path.rsplit('/').next().unwrap_or(path))).is_some_and(|s| s.2 > 1) {
+            split_group(&tree, path).ok_or_else(|| format!("{p}: some parts of this split model are missing from the repository"))?
+        } else {
+            vec![(path.clone(), *size, sha.clone())]
+        };
+        for (path, size, sha) in parts {
+            if files.iter().any(|f: &JobFile| f.path == path) {
+                continue;
+            }
+            files.push(JobFile {
+                name: dest_name(repo, &path),
+                dest: dir.join(dest_name(repo, &path)),
+                path,
+                size,
+                sha256: sha,
+            });
         }
-        files.push(JobFile {
-            path: path.clone(),
-            name: dest_name(repo, path),
-            size: *size,
-            sha256: sha.clone(),
-            dest: dir.join(dest_name(repo, path)),
-        });
+    }
+    if files.len() > 64 {
+        return Err("more than 64 files in one download".into());
     }
     launch(st, repo, files)
 }
@@ -391,6 +422,15 @@ fn launch(st: &Arc<AppState>, repo: &str, files: Vec<JobFile>) -> Result<Value, 
         .spawn(move || run(&st2, &j2))
         .map_err(|e| e.to_string())?;
     Ok(job_json(&job))
+}
+
+/// The catalog id a downloaded file will have: its name without `.gguf`, and for a part of a split model the name
+/// without the `-00001-of-0000N` suffix.
+fn model_id(name: &str) -> String {
+    match ocak_gguf::split_name(Path::new(name)) {
+        Some((prefix, _, count)) if count > 1 => prefix,
+        _ => name.trim_end_matches(".gguf").to_string(),
+    }
 }
 
 fn part_path(dest: &Path) -> PathBuf {
@@ -547,7 +587,7 @@ fn job_json(j: &Job) -> Value {
     json!({
         "id": j.id,
         "repo": j.repo,
-        "files": j.files.iter().map(|f| json!({ "name": f.name, "size": f.size, "model": f.name.trim_end_matches(".gguf") })).collect::<Vec<_>>(),
+        "files": j.files.iter().map(|f| json!({ "name": f.name, "size": f.size, "model": model_id(&f.name) })).collect::<Vec<_>>(),
         "current": *j.current.lock().unwrap_or_else(|e| e.into_inner()),
         "total": j.total,
         "done": j.done.load(Ordering::Relaxed),
@@ -816,5 +856,27 @@ mod tests {
             "stopped jobs are cleared, running ones are not"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_models_are_grouped_by_directory_prefix_and_count() {
+        let t = |p: &str| (p.to_string(), 10u64, None);
+        let tree = vec![
+            t("Q4/m-Q4-00001-of-00002.gguf"),
+            t("Q4/m-Q4-00002-of-00002.gguf"),
+            t("Q8/m-Q8-00001-of-00003.gguf"),
+            t("Q8/m-Q8-00003-of-00003.gguf"),
+            t("m-F16.gguf"),
+        ];
+        let g = split_group(&tree, "Q4/m-Q4-00002-of-00002.gguf").unwrap();
+        assert_eq!(
+            g.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+            ["Q4/m-Q4-00001-of-00002.gguf", "Q4/m-Q4-00002-of-00002.gguf"]
+        );
+        // The 8-bit model lacks its second part.
+        assert!(split_group(&tree, "Q8/m-Q8-00001-of-00003.gguf").is_none());
+        assert!(split_group(&tree, "m-F16.gguf").is_none());
+        assert_eq!(model_id("m-Q4-00001-of-00002.gguf"), "m-Q4");
+        assert_eq!(model_id("m-F16.gguf"), "m-F16");
     }
 }

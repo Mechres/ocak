@@ -123,7 +123,86 @@ pub struct GgufFile {
     pub kv_order: Vec<String>,
     pub tensors: Vec<TensorInfo>,
     index: HashMap<String, usize>,
+    /// The file, or the parts of a split model (`name-00001-of-00003.gguf`, ...): tensor offsets run through all
+    /// parts' data sections as one space, each part starting at an aligned `base`.
+    shards: Vec<Shard>,
+}
+
+struct Shard {
+    path: PathBuf,
     mmap: Mmap,
+    /// Where this part's data section starts in the file.
+    data_offset: u64,
+    /// Where it starts in the virtual data space of the whole model.
+    base: u64,
+}
+
+/// One file's header, parsed.
+struct Parsed {
+    mmap: Mmap,
+    version: u32,
+    alignment: u64,
+    data_offset: u64,
+    kv: HashMap<String, Value>,
+    kv_order: Vec<String>,
+    tensors: Vec<TensorInfo>,
+}
+
+/// `(prefix, part number, part count)` of a split model's file name (`prefix-00002-of-00004.gguf`, parts numbered
+/// from 1), `None` for an ordinary file.
+pub fn split_name(path: &Path) -> Option<(String, u32, u32)> {
+    let stem = path.file_name()?.to_str()?.strip_suffix(".gguf")?;
+    let (head, count) = stem.rsplit_once("-of-")?;
+    let (prefix, no) = head.rsplit_once('-')?;
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(no) || !digits(count) || prefix.is_empty() {
+        return None;
+    }
+    let (no, count) = (no.parse().ok()?, count.parse().ok()?);
+    (no >= 1 && count >= 1 && no <= count).then(|| (prefix.to_string(), no, count))
+}
+
+/// All the files of the model at `path`: the parts of a split model when `path` is its first part, else just `path`.
+pub fn model_files(path: &Path) -> Vec<PathBuf> {
+    match split_name(path) {
+        Some((prefix, 1, count)) if count > 1 => (1..=count)
+            .map(|i| path.with_file_name(format!("{prefix}-{i:05}-of-{count:05}.gguf")))
+            .collect(),
+        _ => vec![path.to_path_buf()],
+    }
+}
+
+/// Fraction of a mapping resident in the page cache, sampled (see `GgufFile::resident_fraction`).
+fn mapped_fraction(mmap: &Mmap) -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: sysconf has no preconditions.
+        let page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+            p if p > 0 => p as usize,
+            _ => 4096,
+        };
+        let pages = mmap.len() / page;
+        if pages == 0 {
+            return 0.0;
+        }
+        let samples = pages.min(256);
+        let mut hit = 0usize;
+        for i in 0..samples {
+            let off = (i * pages / samples) * page;
+            let mut v = 0u8;
+            // SAFETY: page-aligned address inside the live mapping, one page, one result byte.
+            let r = unsafe { libc::mincore(mmap.as_ptr().add(off) as *mut libc::c_void, page, &mut v) };
+            if r == 0 && v & 1 != 0 {
+                hit += 1;
+            }
+        }
+        hit as f64 / samples as f64
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = mmap;
+        0.0
+    }
 }
 
 struct Cur<'a> {
@@ -209,8 +288,103 @@ impl<'a> Cur<'a> {
 }
 
 impl GgufFile {
+    /// Opens a model file, or a split model through its first part (the other parts are found next to it).
     pub fn open(path: impl AsRef<Path>) -> R<Self> {
         let path = path.as_ref().to_path_buf();
+        let first = read_one(&path)?;
+        let files = model_files(&path);
+        if let Some((prefix, no, count)) = split_name(&path) {
+            if no > 1 {
+                return Err(GgufError::Bad(format!(
+                    "this is part {no} of {count} of a split model: open the first part ({prefix}-00001-of-{count:05}.gguf)"
+                )));
+            }
+        }
+        let alignment = first.alignment;
+        let mut shards = vec![Shard {
+            path: path.clone(),
+            data_offset: first.data_offset,
+            base: 0,
+            mmap: first.mmap,
+        }];
+        let (version, data_offset) = (first.version, first.data_offset);
+        let (kv, kv_order) = (first.kv, first.kv_order);
+        let mut tensors = first.tensors;
+        if files.len() > 1 {
+            // llama.cpp numbers the parts from 0 in `split.no`; the first part also says how many tensors the whole has.
+            let expect_count = kv.get("split.count").and_then(|v| v.as_u64());
+            if expect_count != Some(files.len() as u64) {
+                return Err(GgufError::Bad(format!(
+                    "{}: split.count is {:?}, the file name says {}",
+                    path.display(),
+                    expect_count,
+                    files.len()
+                )));
+            }
+            for (i, f) in files.iter().enumerate().skip(1) {
+                let part = read_one(f).map_err(|e| match e {
+                    GgufError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                        GgufError::Bad(format!("part {} of the split model is missing: {}", i + 1, f.display()))
+                    }
+                    other => other,
+                })?;
+                if part.kv.get("split.no").and_then(|v| v.as_u64()) != Some(i as u64)
+                    || part.kv.get("split.count").and_then(|v| v.as_u64()) != Some(files.len() as u64)
+                {
+                    return Err(GgufError::Bad(format!("{}: not part {} of {}", f.display(), i + 1, files.len())));
+                }
+                if part.version != version || part.alignment != alignment {
+                    return Err(GgufError::Bad(format!("{}: format differs from the first part", f.display())));
+                }
+                let prev = shards.last().unwrap();
+                let prev_len = (prev.mmap.len() as u64).saturating_sub(prev.data_offset);
+                let base = (prev.base + prev_len).div_ceil(alignment) * alignment;
+                tensors.extend(part.tensors.into_iter().map(|mut t| {
+                    t.offset += base;
+                    t
+                }));
+                shards.push(Shard {
+                    path: f.clone(),
+                    mmap: part.mmap,
+                    data_offset: part.data_offset,
+                    base,
+                });
+            }
+            if let Some(n) = kv.get("split.tensors.count").and_then(|v| v.as_u64()) {
+                if n != tensors.len() as u64 {
+                    return Err(GgufError::Bad(format!(
+                        "the split model has {} tensors, the first part says {n}",
+                        tensors.len()
+                    )));
+                }
+            }
+        }
+        let mut index = HashMap::with_capacity(tensors.len());
+        for (i, t) in tensors.iter().enumerate() {
+            if index.insert(t.name.clone(), i).is_some() {
+                return Err(GgufError::Bad(format!("duplicate tensor name {}", t.name)));
+            }
+        }
+        let mut file = Self {
+            path,
+            version,
+            alignment,
+            data_offset,
+            kv,
+            kv_order,
+            tensors,
+            index,
+            shards,
+        };
+        file.apply_arch_views();
+        Ok(file)
+    }
+}
+
+/// Parses one GGUF file's header and checks every tensor lies inside it.
+fn read_one(path: &Path) -> R<Parsed> {
+    {
+        let path = path.to_path_buf();
         // Model paths can come from API callers: refuse FIFOs / devices (open would block or the
         // mapping would be meaningless) before opening.
         let file = File::open(&path)?;
@@ -327,27 +501,19 @@ impl GgufFile {
                 return Err(GgufError::Bad(format!("tensor {} out of bounds", t.name)));
             }
         }
-        let mut index = HashMap::with_capacity(tensors.len());
-        for (i, t) in tensors.iter().enumerate() {
-            if index.insert(t.name.clone(), i).is_some() {
-                return Err(GgufError::Bad(format!("duplicate tensor name {}", t.name)));
-            }
-        }
-        let mut file = Self {
-            path,
+        Ok(Parsed {
+            mmap,
             version,
             alignment,
             data_offset,
             kv,
             kv_order,
             tensors,
-            index,
-            mmap,
-        };
-        file.apply_arch_views();
-        Ok(file)
+        })
     }
+}
 
+impl GgufFile {
     fn rebuild_index(&mut self) {
         self.index = self.tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
     }
@@ -459,45 +625,30 @@ impl GgufFile {
     }
 
     pub fn tensor_data(&self, t: &TensorInfo) -> &[u8] {
-        let s = (self.data_offset + t.offset) as usize;
-        &self.mmap[s..s + t.n_bytes as usize]
+        // The part holding the tensor: the last one starting at or before its offset.
+        let sh = &self.shards[self.shards.partition_point(|sh| sh.base <= t.offset).saturating_sub(1)];
+        let s = (sh.data_offset + t.offset - sh.base) as usize;
+        &sh.mmap[s..s + t.n_bytes as usize]
     }
 
+    /// Size of the model on disk: all the parts of a split model.
     pub fn file_len(&self) -> u64 {
-        self.mmap.len() as u64
+        self.shards.iter().map(|sh| sh.mmap.len() as u64).sum()
     }
 
     /// Estimated fraction of the mapped file resident in the page cache (mincore on 256 evenly
-    /// spaced pages; a full scan of a 10 GB mapping costs tens of ms). 0 when unknown.
+    /// spaced pages; a full scan of a 10 GB mapping costs tens of ms). 0 when unknown. For a split model, the
+    /// parts' fractions weighted by their sizes.
     pub fn resident_fraction(&self) -> f64 {
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: sysconf has no preconditions.
-            let page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
-                p if p > 0 => p as usize,
-                _ => 4096,
-            };
-            let pages = self.mmap.len() / page;
-            if pages == 0 {
-                return 0.0;
-            }
-            let samples = pages.min(256);
-            let mut hit = 0usize;
-            for i in 0..samples {
-                let off = (i * pages / samples) * page;
-                let mut v = 0u8;
-                // SAFETY: page-aligned address inside the live mapping, one page, one result byte.
-                let r = unsafe { libc::mincore(self.mmap.as_ptr().add(off) as *mut libc::c_void, page, &mut v) };
-                if r == 0 && v & 1 != 0 {
-                    hit += 1;
-                }
-            }
-            hit as f64 / samples as f64
+        let total: u64 = self.shards.iter().map(|sh| sh.mmap.len() as u64).sum();
+        if total == 0 {
+            return 0.0;
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            0.0
-        }
+        self.shards
+            .iter()
+            .map(|sh| mapped_fraction(&sh.mmap) * sh.mmap.len() as f64)
+            .sum::<f64>()
+            / total as f64
     }
 
     /// Pull the tensor data into the page cache on a background thread with large sequential
@@ -507,20 +658,26 @@ impl GgufFile {
         if self.resident_fraction() > 0.9 {
             return; // already cached: reading it again only competes for memory bandwidth (~110 ms)
         }
-        let (path, start, end) = (self.path.clone(), self.data_offset, self.mmap.len() as u64);
+        let parts: Vec<(PathBuf, u64, u64)> = self
+            .shards
+            .iter()
+            .map(|sh| (sh.path.clone(), sh.data_offset, sh.mmap.len() as u64))
+            .collect();
         std::thread::spawn(move || {
             use std::io::{Read, Seek, SeekFrom};
-            let Ok(mut f) = File::open(&path) else { return };
-            if f.seek(SeekFrom::Start(start)).is_err() {
-                return;
-            }
             let mut buf = vec![0u8; 16 << 20];
-            let mut left = end.saturating_sub(start);
-            while left > 0 {
-                let n = (left as usize).min(buf.len());
-                match f.read(&mut buf[..n]) {
-                    Ok(0) | Err(_) => return,
-                    Ok(r) => left -= r as u64,
+            for (path, start, end) in parts {
+                let Ok(mut f) = File::open(&path) else { return };
+                if f.seek(SeekFrom::Start(start)).is_err() {
+                    return;
+                }
+                let mut left = end.saturating_sub(start);
+                while left > 0 {
+                    let n = (left as usize).min(buf.len());
+                    match f.read(&mut buf[..n]) {
+                        Ok(0) | Err(_) => return,
+                        Ok(r) => left -= r as u64,
+                    }
                 }
             }
         });
@@ -749,5 +906,135 @@ mod hardening_tests {
         let t = g.tensor("t").unwrap().clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.tensor_to_f32(&t)));
         assert!(r.is_err(), "must refuse, not allocate 4 TiB");
+    }
+
+    fn push_str(b: &mut Vec<u8>, s: &str) {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    }
+
+    /// A GGUF with the given u16 / string metadata and F32 tensors (name, values), data aligned to 32.
+    fn gguf_with(strs: &[(&str, &str)], u16s: &[(&str, u16)], tensors: &[(&str, Vec<f32>)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"GGUF");
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        b.extend_from_slice(&((strs.len() + u16s.len()) as u64).to_le_bytes());
+        for (k, v) in strs {
+            push_str(&mut b, k);
+            b.extend_from_slice(&8u32.to_le_bytes());
+            push_str(&mut b, v);
+        }
+        for (k, v) in u16s {
+            push_str(&mut b, k);
+            b.extend_from_slice(&2u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut off = 0u64;
+        for (name, vals) in tensors {
+            push_str(&mut b, name);
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // F32
+            b.extend_from_slice(&off.to_le_bytes());
+            off += (vals.len() as u64 * 4).div_ceil(32) * 32;
+        }
+        while b.len() % 32 != 0 {
+            b.push(0);
+        }
+        for (_, vals) in tensors {
+            let start = b.len();
+            for v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            while (b.len() - start) % 32 != 0 {
+                b.push(0);
+            }
+        }
+        b
+    }
+
+    fn floats(g: &GgufFile, name: &str) -> Vec<f32> {
+        g.tensor_to_f32(g.tensor(name).unwrap())
+    }
+
+    #[test]
+    fn split_model_reads_through_all_parts() {
+        let dir = std::env::temp_dir().join(format!("ocak-gguf-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = |n: u32| dir.join(format!("m-{n:05}-of-00003.gguf"));
+        std::fs::write(
+            part(1),
+            gguf_with(
+                &[("general.architecture", "llama")],
+                &[("split.no", 0), ("split.count", 3)],
+                &[("a", vec![1.0; 8])],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            part(2),
+            gguf_with(
+                &[],
+                &[("split.no", 1), ("split.count", 3)],
+                &[("b", (0..40).map(|i| i as f32).collect()), ("c", vec![7.0; 3])],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            part(3),
+            gguf_with(&[], &[("split.no", 2), ("split.count", 3)], &[("d", vec![-2.0; 5])]),
+        )
+        .unwrap();
+
+        let g = GgufFile::open(part(1)).unwrap();
+        assert_eq!(g.tensors.len(), 4);
+        assert_eq!(floats(&g, "a"), vec![1.0; 8]);
+        assert_eq!(floats(&g, "b"), (0..40).map(|i| i as f32).collect::<Vec<_>>());
+        assert_eq!(floats(&g, "c"), vec![7.0; 3]);
+        assert_eq!(floats(&g, "d"), vec![-2.0; 5]);
+        assert_eq!(
+            g.file_len(),
+            (1..=3).map(|n| std::fs::metadata(part(n)).unwrap().len()).sum::<u64>()
+        );
+        assert_eq!(g.architecture(), Some("llama"));
+        assert_eq!(model_files(&part(1)), vec![part(1), part(2), part(3)]);
+        assert_eq!(model_files(&part(2)), vec![part(2)]);
+        assert_eq!(split_name(&part(2)), Some(("m".into(), 2, 3)));
+        assert_eq!(split_name(Path::new("model-Q4_K_M.gguf")), None);
+        assert_eq!(split_name(Path::new("x-1-of-3.gguf")), None);
+
+        // Part 2 alone is no model; a missing or mismatched part is named.
+        let e = GgufFile::open(part(2)).err().unwrap().to_string();
+        assert!(e.contains("part 2 of 3") && e.contains("m-00001-of-00003.gguf"), "{e}");
+        std::fs::rename(part(3), dir.join("away.gguf")).unwrap();
+        let e = GgufFile::open(part(1)).err().unwrap().to_string();
+        assert!(e.contains("part 3") && e.contains("missing"), "{e}");
+        std::fs::write(
+            part(3),
+            gguf_with(&[], &[("split.no", 0), ("split.count", 3)], &[("d", vec![0.0; 2])]),
+        )
+        .unwrap();
+        let e = GgufFile::open(part(1)).err().unwrap().to_string();
+        assert!(e.contains("not part 3 of 3"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A real split (`OCAK_SPLIT_CHECK=whole.gguf,first-part.gguf`) has the original's tensors, byte for byte.
+    #[test]
+    #[ignore = "needs OCAK_SPLIT_CHECK"]
+    fn real_split_matches_the_whole_file() {
+        let Ok(spec) = std::env::var("OCAK_SPLIT_CHECK") else { return };
+        let (whole, first) = spec.split_once(',').unwrap();
+        let (a, b) = (GgufFile::open(whole).unwrap(), GgufFile::open(first).unwrap());
+        assert_eq!(a.tensors.len(), b.tensors.len());
+        for t in &a.tensors {
+            let u = b.tensor(&t.name).unwrap_or_else(|| panic!("{} missing", t.name));
+            assert_eq!((t.ne, t.n_bytes), (u.ne, u.n_bytes), "{}", t.name);
+            assert!(a.tensor_data(t) == b.tensor_data(u), "{} differs", t.name);
+        }
+        assert_eq!(a.get_str("general.architecture"), b.get_str("general.architecture"));
+        eprintln!("{} tensors identical across {} bytes", a.tensors.len(), b.file_len());
     }
 }

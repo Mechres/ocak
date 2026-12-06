@@ -37,8 +37,14 @@ fn quant_summary(g: &GgufFile) -> String {
 }
 
 pub fn describe(path: &Path) -> Option<CatalogEntry> {
+    // A split model is one entry: its first part, named without the `-00001-of-0000N` suffix; the other parts are not
+    // models of their own. Without all its parts it is not listed.
+    let id = match crate::gguf::split_name(path) {
+        Some((_, no, _)) if no > 1 => return None,
+        Some((prefix, 1, count)) if count > 1 => prefix,
+        _ => path.file_stem()?.to_string_lossy().to_string(),
+    };
     let g = GgufFile::open(path).ok()?;
-    let id = path.file_stem()?.to_string_lossy().to_string();
     let is_mmproj = id.starts_with("mmproj") || id.starts_with("mtp-") || g.architecture() == Some("clip");
     Some(CatalogEntry {
         id,
