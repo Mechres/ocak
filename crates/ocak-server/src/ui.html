@@ -225,6 +225,8 @@
   .chip { display:inline-flex; align-items:center; gap:6px; padding:4px 4px 4px 10px; border:1px solid var(--border); border-radius:10px; font-size:12.5px; background:var(--card); color:var(--fg); }
   .chip .ic { color:var(--acc); }
   .chip .len { color:var(--faint); font-family:var(--mono); font-size:11.5px; }
+  .msg.user .chip { padding-right:10px; max-width:82%; }
+  .msg.user .chip > span:nth-child(2) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .hint { max-width:800px; margin:7px auto 0; font-size:11.5px; color:var(--faint); display:flex; justify-content:space-between; gap:8px; padding:0 6px; }
   #status { color:var(--mut); }
 
@@ -327,14 +329,14 @@
           <div id="attachRow"></div>
           <textarea id="input" rows="1" placeholder="Message Ocak…"></textarea>
           <div class="composer-bar">
-            <button id="attachBtn" class="icon-btn" title="Attach audio (WAV, MP3, FLAC, OGG, or anything the browser can play)" data-icon="clip"></button>
+            <button id="attachBtn" class="icon-btn" title="Attach documents (PDF, DOCX, text, code) or audio" data-icon="clip"></button>
             <button id="micBtn" class="icon-btn" title="Record from the microphone (click again to stop)" data-icon="mic"></button>
-            <input id="fileInput" type="file" accept="audio/*" multiple hidden/>
+            <input id="fileInput" type="file" accept="audio/*,.pdf,.docx,.txt,.md,.markdown,.rst,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.cfg,.log,.html,.htm,.css,.js,.mjs,.ts,.tsx,.jsx,.py,.rs,.go,.c,.h,.cc,.cpp,.hpp,.java,.kt,.cs,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.lua,.swift,.tex,.srt,.vtt,text/*,application/pdf" multiple hidden/>
             <span style="margin-left:auto"></span>
             <button id="sendBtn" class="send-btn" title="Send" data-icon="send"></button>
           </div>
         </div>
-        <div class="hint"><span>Enter to send · Shift+Enter for a new line · audio input: Gemma 4 E2B / E4B / 12B</span><span id="status"></span></div>
+        <div class="hint"><span>Enter to send · Shift+Enter for a new line · 📎 documents (PDF, DOCX, text) · audio: Gemma 4 E2B / E4B / 12B</span><span id="status"></span></div>
       </div>
     </div>
   </section>
@@ -638,16 +640,14 @@ function showModel() {
   const sub = document.querySelector('.empty .sub b');
   if (sub) sub.textContent = settings.model || 'no model yet';
   if ($('drawer').classList.contains('open')) renderSampling();
-  // Audio buttons only for models that take audio (unknown capabilities: leave them on).
-  const audioOk = !info || !Array.isArray(info.modalities) || info.modalities.includes('audio');
-  for (const id of ['attachBtn', 'micBtn']) {
-    const b = $(id);
-    if (b.classList.contains('rec')) continue;
-    b.disabled = !audioOk;
-    b.title = audioOk ? (id === 'micBtn' ? 'Record from the microphone (click again to stop)' : 'Attach audio (WAV, MP3, FLAC, OGG, or anything the browser can play)')
-      : settings.model + ' takes no audio input';
+  // The microphone only for models that take audio (unknown capabilities: leave it on); documents work everywhere.
+  const mic = $('micBtn');
+  if (!mic.classList.contains('rec')) {
+    mic.disabled = !audioOk();
+    mic.title = audioOk() ? 'Record from the microphone (click again to stop)' : settings.model + ' takes no audio input';
   }
 }
+function audioOk() { const info = modelInfo(); return !info || !Array.isArray(info.modalities) || info.modalities.includes('audio'); }
 function pickModel(id) { settings.model = id; saveSettings(); showModel(); closeModelMenu(); $('input').focus(); }
 let menuQuery = '';
 function modelItem(m) {
@@ -736,7 +736,13 @@ let chats = store.get('ocak_chats', []).filter(c => c.messages && c.messages.len
 let currentId = store.get('ocak_current_chat', null);
 // Audio clips stay in memory only (localStorage is a few MB): the saved copy keeps their names and lengths.
 function saveChats() {
-  const strip = m => m.audio ? { ...m, audio: m.audio.map(a => ({ name: a.name, seconds: a.seconds })) } : m;
+  const strip = m => {
+    if (!m.audio && !m.docs) return m;
+    const o = { ...m };
+    if (m.audio) o.audio = m.audio.map(a => ({ name: a.name, seconds: a.seconds }));
+    if (m.docs) o.docs = m.docs.map(d => ({ name: d.name, size: d.size }));
+    return o;
+  };
   store.set('ocak_chats', chats.slice(0, 200).map(c => ({ ...c, messages: c.messages.map(strip) })));
   store.set('ocak_current_chat', currentId);
 }
@@ -904,8 +910,9 @@ function statsText(m) {
 function messageView(m, idx, isLast) {
   const wrap = el('div', 'msg ' + (m.error ? 'assistant error' : m.role) + (isLast ? ' last' : ''));
   if (m.role === 'user') {
+    for (const d of m.docs || []) wrap.append(docChip(d, d.dataUrl ? null : ' (not kept after reload)'));
     for (const a of m.audio || []) wrap.append(clipView(a));
-    if (m.content || !(m.audio || []).length) wrap.append(el('div', 'bubble', m.content));
+    if (m.content || !((m.audio || []).length + (m.docs || []).length)) wrap.append(el('div', 'bubble', m.content));
     return wrap;
   }
   const av = el('div', 'avatar'); av.append(icon('flame18')); wrap.append(av);
@@ -942,7 +949,7 @@ function messageView(m, idx, isLast) {
 const SUGGESTIONS = [
   { ic: 'bulb', t: 'Explain a concept', d: 'How does attention work in a transformer?', p: 'Explain how attention works in a transformer, in plain words with a small example.' },
   { ic: 'code', t: 'Write some code', d: 'A Rust function that parses a CSV line', p: 'Write a Rust function that splits one CSV line into fields, handling quoted commas. Add a short test.' },
-  { ic: 'doc', t: 'Summarize', d: 'Paste a text and get the key points', p: 'Summarize the following text in five bullet points:\n\n' },
+  { ic: 'doc', t: 'Summarize a document', d: 'Attach a PDF, Word or text file', p: 'Summarize this document in five bullet points.', file: true },
   { ic: 'wave', t: 'Transcribe audio', d: 'Attach a clip or record one (Gemma 4)', p: 'Transcribe this audio.', audio: true },
 ];
 function emptyView() {
@@ -955,7 +962,7 @@ function emptyView() {
     const ic = el('span', 'ic'); ic.append(icon(s.ic));
     const tx = el('span'); tx.append(el('div', 'tt', s.t), el('div', 'ds', s.d));
     b.append(ic, tx);
-    b.onclick = () => { $('input').value = s.p; autosize(); $('input').focus(); if (s.audio) $('fileInput').click(); };
+    b.onclick = () => { $('input').value = s.p; autosize(); $('input').focus(); if (s.audio || s.file) $('fileInput').click(); };
     grid.append(b);
   }
   e.append(logo, el('h1', null, 'What can I help with?'), sub, grid);
@@ -998,24 +1005,48 @@ function addClip(name, pcm) {
   const seconds = pcm.length / RATE;
   if (seconds > MAX_CLIP_S) { $('status').textContent = name + ': longer than ' + MAX_CLIP_S + ' s'; return; }
   if (pcm.length < RATE / 10) { $('status').textContent = name + ': too short'; return; }
-  pending.push({ name, seconds, b64: wavB64(pcm) });
+  pending.push({ kind: 'audio', name, seconds, b64: wavB64(pcm) });
   renderAttach();
 }
+const AUDIO_EXT = /\.(wav|mp3|flac|ogg|oga|opus|m4a|aac|webm|weba)$/i;
+const isAudioFile = f => f.type.startsWith('audio/') || AUDIO_EXT.test(f.name);
+const MAX_DOC_BYTES = 32 << 20;
+function fmtBytes(n) { return n < 1024 ? n + ' B' : n < 1 << 20 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
+// Documents go to the server as they are (it extracts PDF / DOCX / text); audio is decoded here (see above).
 async function addFiles(files) {
   for (const f of files) {
-    try {
-      // decodeAudioData resamples to the context's rate.
-      const b = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await f.arrayBuffer());
-      addClip(f.name, mono(b));
-    } catch (e) { $('status').textContent = f.name + ': not playable audio'; }
+    if (isAudioFile(f)) {
+      if (!audioOk()) { $('status').textContent = settings.model + ' takes no audio input'; continue; }
+      try {
+        // decodeAudioData resamples to the context's rate.
+        const b = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await f.arrayBuffer());
+        addClip(f.name, mono(b));
+      } catch (e) { $('status').textContent = f.name + ': not playable audio'; }
+      continue;
+    }
+    if (f.size > MAX_DOC_BYTES) { $('status').textContent = f.name + ': larger than 32 MB'; continue; }
+    const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); }).catch(() => null);
+    if (!dataUrl) { $('status').textContent = f.name + ': could not be read'; continue; }
+    pending.push({ kind: 'doc', name: f.name, size: f.size, dataUrl });
+    renderAttach();
   }
+}
+function docChip(d, note) {
+  const chip = el('span', 'chip doc');
+  const ic = el('span', 'ic'); ic.append(icon('doc'));
+  chip.append(ic, el('span', null, d.name), el('span', 'len', fmtBytes(d.size || 0) + (note || '')));
+  return chip;
 }
 function fmtTime(s) { return Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
 function renderAttach() {
   $('attachRow').replaceChildren(...pending.map((a, i) => {
-    const chip = el('span', 'chip');
-    const ic = el('span', 'ic'); ic.append(icon('wave'));
-    chip.append(ic, el('span', null, a.name), el('span', 'len', a.seconds.toFixed(1) + ' s'));
+    let chip;
+    if (a.kind === 'doc') chip = docChip(a);
+    else {
+      chip = el('span', 'chip');
+      const ic = el('span', 'ic'); ic.append(icon('wave'));
+      chip.append(ic, el('span', null, a.name), el('span', 'len', a.seconds.toFixed(1) + ' s'));
+    }
     const x = iconButton('x', 'Remove'); x.onclick = () => { pending.splice(i, 1); renderAttach(); };
     chip.append(x);
     return chip;
@@ -1075,7 +1106,7 @@ $('micBtn').onclick = () => (rec ? stopRec() : startRec());
 // Audio files dropped on the composer are attached too.
 $('composer').addEventListener('dragover', e => { if ([...e.dataTransfer.items].some(i => i.kind === 'file')) e.preventDefault(); });
 $('composer').addEventListener('drop', e => {
-  const files = [...e.dataTransfer.files].filter(f => f.type.startsWith('audio/') || /\.(wav|mp3|flac|ogg|oga|opus|m4a|aac|webm)$/i.test(f.name));
+  const files = [...e.dataTransfer.files];
   if (files.length) { e.preventDefault(); addFiles(files); }
 });
 
@@ -1099,15 +1130,20 @@ async function send(text, clips) {
   if (!settings.model) { $('status').textContent = 'No model selected'; return; }
   if (text != null) {
     const m = { role: 'user', content: text };
-    if (clips && clips.length) m.audio = clips;
+    const audio = (clips || []).filter(a => a.kind !== 'doc'), docs = (clips || []).filter(a => a.kind === 'doc');
+    if (audio.length) m.audio = audio;
+    if (docs.length) m.docs = docs;
     c.messages.push(m);
-    if (c.title === 'New chat') c.title = (text || (clips && clips[0] ? '♪ ' + clips[0].name : '')).replace(/\s+/g, ' ').slice(0, 60) || 'New chat';
+    const first = docs[0] ? '📄 ' + docs[0].name : audio[0] ? '♪ ' + audio[0].name : '';
+    if (c.title === 'New chat') c.title = (text || first).replace(/\s+/g, ' ').slice(0, 60) || 'New chat';
   }
-  // A message with audio becomes OpenAI content parts: the clips (in memory since this page load) then the text.
+  // A message with attachments becomes OpenAI content parts: documents (`file`, extracted by the server), audio clips
+  // (in memory since this page load), then the text.
   const toApi = m => {
-    const clipsIn = (m.audio || []).filter(a => a.b64);
-    if (!clipsIn.length) return { role: m.role, content: m.content || '' };
-    const parts = clipsIn.map(a => ({ type: 'input_audio', input_audio: { data: a.b64, format: 'wav' } }));
+    const clipsIn = (m.audio || []).filter(a => a.b64), docsIn = (m.docs || []).filter(d => d.dataUrl);
+    if (!clipsIn.length && !docsIn.length) return { role: m.role, content: m.content || '' };
+    const parts = docsIn.map(d => ({ type: 'file', file: { filename: d.name, file_data: d.dataUrl } }));
+    parts.push(...clipsIn.map(a => ({ type: 'input_audio', input_audio: { data: a.b64, format: 'wav' } })));
     if (m.content) parts.push({ type: 'text', text: m.content });
     return { role: m.role, content: parts };
   };

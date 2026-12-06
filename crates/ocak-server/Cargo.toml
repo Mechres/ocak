@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+# Text from documents attached to chat messages (PDF; DOCX through flate2).
+pdf-extract = "0.12.1"
+flate2 = "1"
 axum.workspace = true
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

@@ -267,8 +267,12 @@ pub(crate) fn upstream_chat_response(code: u16, body: Vec<u8>, stream: bool, inc
     Sse::new(stream).into_response()
 }
 
-pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<ChatReq>) -> Response {
+pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(mut req): Json<ChatReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
+    // Attached documents (PDF, DOCX, text) become text parts, for every model and route.
+    if let Err(e) = crate::documents::expand_documents_async(&mut req.messages).await {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
     if headers.get("x-ocak-tier").and_then(|v| v.to_str().ok()) == Some("fleet") || req.model.starts_with("fleet:") {
         let Ok(body) = serde_json::to_vec(&upstream_chat_body(&req, req.model.trim_start_matches("fleet:"))) else {
             return oai_error(StatusCode::BAD_REQUEST, "failed to serialize request");

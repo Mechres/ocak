@@ -46,8 +46,15 @@ pub(crate) fn anthropic_to_chat(req: &AnthropicReq, dialect: tools::ToolDialect)
     msgs
 }
 
-pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req): Json<AnthropicReq>) -> Response {
+pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut req): Json<AnthropicReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
+    if let Err(e) = crate::documents::expand_documents_async(&mut req.messages).await {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": e } })),
+        )
+            .into_response();
+    }
     let Some(entry) = st.find_model(&req.model).cloned() else {
         return (
             StatusCode::NOT_FOUND,
@@ -508,7 +515,14 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(req
     }
 }
 
-pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json(req): Json<AnthropicReq>) -> Response {
+pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json(mut req): Json<AnthropicReq>) -> Response {
+    if let Err(e) = crate::documents::expand_documents_async(&mut req.messages).await {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": e } })),
+        )
+            .into_response();
+    }
     let Some(entry) = st.find_model(&req.model).cloned() else {
         return (
             StatusCode::NOT_FOUND,

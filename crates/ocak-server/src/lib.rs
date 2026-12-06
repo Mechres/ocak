@@ -1,6 +1,7 @@
 //! Multi-protocol HTTP/SSE server: OpenAI, Anthropic `/v1/messages`, Embeddings, Audio/ASR,
 //! Prometheus `/metrics`, Admin SSE, embedded `/ui`, and RX 6700 XT WarmSleep watchdog.
 pub mod batch;
+mod documents;
 pub mod reasoning;
 mod routes;
 mod security;

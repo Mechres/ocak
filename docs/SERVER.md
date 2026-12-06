@@ -117,6 +117,15 @@ clip) and greedy replies match llama-server. E4B transcribes speech word for wor
 this audio."; the 12B tends to comment on what it hears instead (llama-server does the same). The 26B-A4B and 31B
 have no audio encoder (400).
 
+**Documents (every model).** Chat messages can carry documents: OpenAI `file` parts
+(`{"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,..."}}`), Responses-style
+`input_file` parts, and Anthropic `document` blocks (`base64` or `text` sources). The server extracts their text and puts
+it in the message as `<document name="...">...</document>`, so native and bridged models read it like typed text. PDF
+(the text layer, with `[page N]` markers; scanned PDFs have none and are a 400), DOCX, and UTF-8 / UTF-16 text files
+(plain text, Markdown, CSV, JSON, source code...). Up to 32 MiB and 2 million characters per document, 16 per request;
+uploaded file ids and URLs are refused. A 250-page PDF extracts in under a second; extracted text is cached per file, so
+a conversation that resends it pays once. The document still has to fit the context window.
+
 **Length.** Without `max_tokens`, generation runs until the model stops or the context is full.
 A conversation longer than the context window is trimmed on the OpenAI routes: the system
 message and as many recent whole turns as fit are kept, and room is left for the reply. The
