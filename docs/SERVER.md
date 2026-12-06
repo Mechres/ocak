@@ -26,7 +26,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/ocak/models/{id}/load` | Load a model now |
 | `POST` | `/v1/ocak/models/{id}/sleep` | Unload a model and release the GPU |
 | `DELETE` | `/v1/ocak/models/{id}` | Delete the model's `.gguf` file from disk (exact id only; unloads it first; a projector or MTP head is a separate file). Only files inside a models folder |
-| `POST` | `/v1/ocak/documents/estimate` | `{"model", "filename", "file_data"}`: the tokens an attached document adds, counted with the model's tokenizer, and the context it has to fit in (loaded model: the served context; otherwise an upper bound) |
+| `POST` | `/v1/ocak/documents/estimate` | `{"model", "filename", "file_data"}`: the tokens an attached document adds, counted with the model's tokenizer (a scanned PDF's page images count `images` times the vision token limit, an upper bound), and the context it has to fit in (loaded model: the served context; otherwise an upper bound) |
 | `GET` | `/metrics` | Prometheus metrics |
 | `GET` | `/health` | Liveness check |
 | `GET` | `/ui` | Web dashboard |
@@ -130,7 +130,7 @@ have no audio encoder (400).
 (`{"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,..."}}`), Responses-style
 `input_file` parts, and Anthropic `document` blocks (`base64` or `text` sources). The server extracts their text and puts
 it in the message as `<document name="...">...</document>`, so native and bridged models read it like typed text. PDF
-(the text layer, with `[page N]` markers; scanned PDFs have none and are a 400); Word / Excel / PowerPoint (DOCX with
+(the text layer, with `[page N]` markers; a scanned PDF, which has none, is sent to a vision model as the image of each page, the first 8: JPEG scans pass through, Flate / LZW pixel data in gray, RGB, CMYK or indexed colour is re-encoded as PNG; CCITT fax, JBIG2 and JPEG 2000 scans are a 400 naming the format, and a model without image input is a 400 saying so); Word / Excel / PowerPoint (DOCX with
 tables, XLSX as `[sheet NAME]` blocks of tab-separated rows with stored values, PPTX as `[slide N]` blocks with speaker
 notes) and the OpenDocument equivalents (ODT, ODS, ODP); EPUB (chapters in reading order); RTF (code pages, Unicode);
 HTML (converted to readable text); UTF-8 / UTF-16 text files (plain text, Markdown, CSV, JSON, source code...). Legacy

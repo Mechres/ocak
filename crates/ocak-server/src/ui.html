@@ -1255,7 +1255,7 @@ function docChip(d, note) {
   const ic = el('span', 'ic'); ic.append(icon('doc'));
   let info = fmtBytes(d.size || 0);
   if (d.est) {
-    info += ' · ' + (d.est.exact ? '' : '~') + fmtTok(d.est.tokens) + ' tok';
+    info += ' · ' + (d.est.images ? d.est.images + ' page image' + (d.est.images > 1 ? 's' : '') + ', ' : '') + (d.est.exact ? '' : '~') + fmtTok(d.est.tokens) + ' tok';
     if (d.est.tokens >= d.est.context * 0.9) {
       chip.classList.add('warn');
       chip.title = d.est.tokens >= d.est.context

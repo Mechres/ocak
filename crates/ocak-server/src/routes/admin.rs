@@ -119,10 +119,14 @@ pub(crate) async fn ocak_doc_estimate(State(st): State<Arc<AppState>>, Json(req)
         "type": "file",
         "file": { "filename": req.get("filename").cloned().unwrap_or(json!("document")), "file_data": req.get("file_data").cloned().unwrap_or(Value::Null) }
     } ] })];
-    if let Err(e) = crate::documents::expand_documents_async(&mut messages).await {
+    let images_ok = crate::documents::takes_images(&st, &entry.id);
+    if let Err(e) = crate::documents::expand_documents_async(&mut messages, images_ok).await {
         return err(StatusCode::BAD_REQUEST, e);
     }
-    let text = messages[0]["content"][0]["text"].as_str().unwrap_or("").to_string();
+    // A scanned PDF becomes text markers and page images: the images cost at most `vision_max_tokens` each.
+    let parts = messages[0]["content"].as_array().cloned().unwrap_or_default();
+    let images = parts.iter().filter(|p| crate::vision::is_image_part(p)).count();
+    let text: String = parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n");
     let chars = text.chars().count();
     let tokens = cached_token_count(entry.path.clone(), text, false).await;
     let active = st.active_max_ctx.load(std::sync::atomic::Ordering::Relaxed) as usize;
@@ -137,8 +141,9 @@ pub(crate) async fn ocak_doc_estimate(State(st): State<Arc<AppState>>, Json(req)
     };
     Json(json!({
         "chars": chars,
-        "tokens": tokens.unwrap_or(chars / 4),
-        "exact": tokens.is_some(),
+        "tokens": tokens.unwrap_or(chars / 4) + images * st.cfg.vision_max_tokens,
+        "images": images,
+        "exact": tokens.is_some() && images == 0,
         "context": context,
         "context_is_loaded": loaded,
     }))

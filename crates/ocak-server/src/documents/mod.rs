@@ -2,7 +2,8 @@
 //! (inline data only; the server never fetches URLs or stored file ids). Their text replaces them as a text part, so
 //! every model, native or bridged, reads them like typed text:
 //!
-//! - PDF: the text layer, page by page (`[page N]` markers). Scanned PDFs have none and are refused with a hint.
+//! - PDF: the text layer, page by page (`[page N]` markers). A scanned PDF has none: for a model with image input its
+//!   page images are sent instead (`pdfimg`), otherwise it is refused with a hint.
 //! - Office Open XML: DOCX (paragraphs, tables), XLSX (`[sheet NAME]` blocks of tab-separated rows), PPTX (`[slide N]`
 //!   blocks with speaker notes); OpenDocument ODT / ODS / ODP the same way; EPUB chapters in reading order.
 //! - RTF (code pages and Unicode escapes), HTML (to readable text).
@@ -12,6 +13,7 @@
 mod html;
 mod legacy;
 mod office;
+mod pdfimg;
 mod rtf;
 mod xml;
 mod zip;
@@ -88,11 +90,57 @@ fn part_bytes(p: &Value) -> Result<(String, Vec<u8>), String> {
     }
 }
 
-/// The text of a document, formatted for the prompt.
+/// The text of a document, formatted for the prompt. A scanned PDF has none: see `extract_doc`.
+#[cfg(test)]
 pub(crate) fn extract(name: &str, bytes: &[u8]) -> Result<String, String> {
+    match raw_text(name, bytes)? {
+        Some(text) => wrap(name, &text),
+        None => Err(scan_hint(name)),
+    }
+}
+
+fn scan_hint(name: &str) -> String {
+    format!("{name}: this PDF is a scan (it has no text layer): attach it to a model with image input, or run OCR on it first")
+}
+
+/// What a document gives the prompt: its text, or for a scanned PDF the images of its pages.
+pub(crate) enum Extracted {
+    Text(String),
+    Scanned(Scanned),
+}
+
+pub(crate) struct Scanned {
+    name: String,
+    pages: Vec<pdfimg::PageImage>,
+    total: usize,
+}
+
+/// Page images taken from a scanned PDF (the most one request can carry anyway).
+const SCAN_PAGES: usize = crate::vision::MAX_IMAGES;
+
+fn extract_doc(name: &str, bytes: &[u8]) -> Result<Extracted, String> {
+    match raw_text(name, bytes)? {
+        Some(text) => Ok(Extracted::Text(wrap(name, &text)?)),
+        None => {
+            let scan = pdfimg::scan(bytes, SCAN_PAGES)
+                .map_err(|e| format!("{name}: this PDF is a scan and its pages could not be read as images: {e}"))?;
+            Ok(Extracted::Scanned(Scanned {
+                name: name.to_string(),
+                pages: scan.pages,
+                total: scan.total,
+            }))
+        }
+    }
+}
+
+/// The text of a document, `None` for a PDF without one.
+fn raw_text(name: &str, bytes: &[u8]) -> Result<Option<String>, String> {
     let lower = name.to_ascii_lowercase();
     let text = if bytes.starts_with(b"%PDF") {
-        pdf_text(name, bytes)?
+        match pdf_text(name, bytes)? {
+            Some(t) => t,
+            None => return Ok(None),
+        }
     } else if bytes.starts_with(b"PK\x03\x04") {
         zipped_text(bytes).map_err(|e| format!("{name}: {e}"))?
     } else if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
@@ -116,31 +164,38 @@ pub(crate) fn extract(name: &str, bytes: &[u8]) -> Result<String, String> {
             t
         }
     };
-    let text = normalize(&text);
+    Ok(Some(text))
+}
+
+fn safe_name(name: &str) -> String {
+    // The name goes into an attribute: no quotes, angle brackets or line breaks.
+    name.chars()
+        .filter(|c| !matches!(c, '"' | '<' | '>' | '\n' | '\r'))
+        .take(120)
+        .collect()
+}
+
+/// Normalizes `text`, checks its size and puts it in the `<document>` wrapper.
+fn wrap(name: &str, text: &str) -> Result<String, String> {
+    let text = normalize(text);
     if text.trim().is_empty() {
         return Err(format!("{name}: no text in this document"));
     }
     if text.chars().count() > MAX_DOC_CHARS {
         return Err(format!("{name}: more than {MAX_DOC_CHARS} characters of text"));
     }
-    // The name goes into an attribute: no quotes, angle brackets or line breaks.
-    let safe: String = name
-        .chars()
-        .filter(|c| !matches!(c, '"' | '<' | '>' | '\n' | '\r'))
-        .take(120)
-        .collect();
-    Ok(format!("<document name=\"{safe}\">\n{text}\n</document>"))
+    Ok(format!("<document name=\"{}\">\n{text}\n</document>", safe_name(name)))
 }
 
-fn pdf_text(name: &str, bytes: &[u8]) -> Result<String, String> {
+/// The text layer by pages, `None` when there is next to none (a scan: at most a page number per page).
+fn pdf_text(name: &str, bytes: &[u8]) -> Result<Option<String>, String> {
     // The parser panics on some malformed files: contain it.
     let pages = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem_by_pages(bytes))
         .map_err(|_| format!("{name}: the PDF could not be parsed"))?
         .map_err(|e| format!("{name}: the PDF could not be read ({e})"))?;
-    if pages.iter().all(|p| p.trim().is_empty()) {
-        return Err(format!(
-            "{name}: this PDF has no text layer (a scan?): attach page images to a vision model instead"
-        ));
+    let chars: usize = pages.iter().map(|p| p.chars().filter(|c| !c.is_whitespace()).count()).sum();
+    if chars == 0 || (chars < 400 && chars < 16 * pages.len()) {
+        return Ok(None);
     }
     let mut out = String::new();
     for (i, p) in pages.iter().enumerate() {
@@ -150,7 +205,7 @@ fn pdf_text(name: &str, bytes: &[u8]) -> Result<String, String> {
         out.push_str(p.trim());
         out.push_str("\n\n");
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn plain_text(bytes: &[u8]) -> Option<String> {
@@ -232,13 +287,13 @@ fn zipped_text(bytes: &[u8]) -> Result<String, String> {
 }
 
 /// `expand_documents` off the async workers (PDF parsing is CPU work); a no-op without document parts.
-pub(crate) async fn expand_documents_async(messages: &mut Vec<Value>) -> Result<(), String> {
+pub(crate) async fn expand_documents_async(messages: &mut Vec<Value>, images_ok: bool) -> Result<(), String> {
     if !has_document_parts(messages) {
         return Ok(());
     }
     let mut owned = std::mem::take(messages);
     let (owned, r) = tokio::task::spawn_blocking(move || {
-        let r = expand_documents(&mut owned);
+        let r = expand_documents(&mut owned, images_ok);
         (owned, r)
     })
     .await
@@ -248,12 +303,12 @@ pub(crate) async fn expand_documents_async(messages: &mut Vec<Value>) -> Result<
 }
 
 /// Recently extracted documents by content hash (conversations resend the same file every turn).
-fn cache() -> &'static Mutex<Vec<([u8; 32], Arc<String>)>> {
-    static C: OnceLock<Mutex<Vec<([u8; 32], Arc<String>)>>> = OnceLock::new();
+fn cache() -> &'static Mutex<Vec<([u8; 32], Arc<Extracted>)>> {
+    static C: OnceLock<Mutex<Vec<([u8; 32], Arc<Extracted>)>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn extract_cached(name: &str, bytes: &[u8]) -> Result<Arc<String>, String> {
+fn extract_cached(name: &str, bytes: &[u8]) -> Result<Arc<Extracted>, String> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(name.as_bytes());
@@ -263,7 +318,7 @@ fn extract_cached(name: &str, bytes: &[u8]) -> Result<Arc<String>, String> {
     if let Some((_, t)) = cache().lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
         return Ok(Arc::clone(t));
     }
-    let text = Arc::new(extract(name, bytes)?);
+    let text = Arc::new(extract_doc(name, bytes)?);
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     c.push((key, Arc::clone(&text)));
     if c.len() > 8 {
@@ -272,27 +327,84 @@ fn extract_cached(name: &str, bytes: &[u8]) -> Result<Arc<String>, String> {
     Ok(text)
 }
 
+/// The parts that stand for a scanned PDF: its page images, each after a `[page N]` marker, inside the document wrapper.
+/// `anthropic`: the request is an Anthropic one, whose image blocks differ from the OpenAI `image_url` parts.
+fn scanned_parts(s: &Scanned, anthropic: bool, images_ok: bool, budget: &mut usize) -> Result<Vec<Value>, String> {
+    use serde_json::json;
+    if !images_ok {
+        return Err(scan_hint(&s.name));
+    }
+    if *budget == 0 {
+        return Err(format!(
+            "{}: a request carries at most {} images and audio clips, and there is no room left for this scanned PDF",
+            s.name,
+            crate::vision::MAX_IMAGES
+        ));
+    }
+    let take = s.pages.len().min(*budget);
+    *budget -= take;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut parts = Vec::new();
+    for (i, p) in s.pages.iter().take(take).enumerate() {
+        let mut label = String::new();
+        if i == 0 {
+            label.push_str(&format!(
+                "<document name=\"{}\">\n[scanned PDF, {} pages",
+                safe_name(&s.name),
+                s.total
+            ));
+            if take < s.total {
+                label.push_str(&format!("; the first {take} with an image are attached as images"));
+            } else {
+                label.push_str("; attached as images");
+            }
+            label.push_str("]\n");
+        }
+        label.push_str(&format!("[page {}]", p.page));
+        parts.push(json!({ "type": "text", "text": label }));
+        let data = b64.encode(&p.bytes);
+        parts.push(if anthropic {
+            json!({ "type": "image", "source": { "type": "base64", "media_type": p.mime, "data": data } })
+        } else {
+            json!({ "type": "image_url", "image_url": { "url": format!("data:{};base64,{data}", p.mime) } })
+        });
+    }
+    parts.push(json!({ "type": "text", "text": "</document>" }));
+    Ok(parts)
+}
+
 /// Replaces every document part of `messages` (top level and inside `tool_result` blocks) by a text part with its
-/// extracted text. Returns how many were replaced; the error is a message for a 400.
-pub(crate) fn expand_documents(messages: &mut [Value]) -> Result<usize, String> {
-    fn walk(content: &mut Value, n: &mut usize) -> Result<(), String> {
+/// extracted text; a scanned PDF becomes its page images when the model takes images (`images_ok`). Returns how many
+/// were replaced; the error is a message for a 400.
+pub(crate) fn expand_documents(messages: &mut [Value], images_ok: bool) -> Result<usize, String> {
+    fn walk(content: &mut Value, n: &mut usize, budget: &mut usize, images_ok: bool) -> Result<(), String> {
         let Some(parts) = content.as_array_mut() else { return Ok(()) };
-        for p in parts.iter_mut() {
-            if is_document_part(p) {
-                let (name, bytes) = part_bytes(p)?;
-                let text = extract_cached(&name, &bytes)?;
-                *p = serde_json::json!({ "type": "text", "text": text.as_str() });
+        let mut out = Vec::with_capacity(parts.len());
+        for mut p in std::mem::take(parts) {
+            if is_document_part(&p) {
+                let anthropic = p.get("type").and_then(|t| t.as_str()) == Some("document");
+                let (name, bytes) = part_bytes(&p)?;
+                match &*extract_cached(&name, &bytes)? {
+                    Extracted::Text(t) => out.push(serde_json::json!({ "type": "text", "text": t })),
+                    Extracted::Scanned(s) => out.extend(scanned_parts(s, anthropic, images_ok, budget)?),
+                }
                 *n += 1;
-            } else if let Some(inner) = p.get_mut("content") {
-                walk(inner, n)?;
+            } else {
+                if let Some(inner) = p.get_mut("content") {
+                    walk(inner, n, budget, images_ok)?;
+                }
+                out.push(p);
             }
         }
+        *parts = out;
         Ok(())
     }
+    // Images and audio clips already in the request count against the per-request limit.
+    let mut budget = crate::vision::MAX_IMAGES.saturating_sub(crate::vision::count_media(messages));
     let mut n = 0;
     for m in messages.iter_mut() {
         if let Some(c) = m.get_mut("content") {
-            walk(c, &mut n)?;
+            walk(c, &mut n, &mut budget, images_ok)?;
         }
         if n > 16 {
             return Err("at most 16 documents per request".into());
@@ -301,10 +413,106 @@ pub(crate) fn expand_documents(messages: &mut [Value]) -> Result<usize, String> 
     Ok(n)
 }
 
+/// Whether the model `id` takes image input (a vision projector is next to it).
+pub(crate) fn takes_images(st: &crate::AppState, model: &str) -> bool {
+    st.find_model(model).is_some_and(|e| st.modalities(&e).contains(&"image"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn pdf_fixture(name: &str) -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/pdf")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    fn file_part(name: &str, bytes: &[u8]) -> Value {
+        json!({ "type": "file", "file": { "filename": name, "file_data": format!("data:application/pdf;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)) } })
+    }
+
+    #[test]
+    fn a_pdf_with_a_text_layer_is_not_a_scan() {
+        let Extracted::Text(t) = extract_doc("t.pdf", &pdf_fixture("text-layer.pdf")).unwrap() else {
+            panic!("read as a scan")
+        };
+        assert!(t.contains("Quarterly report"), "{t}");
+    }
+
+    #[test]
+    fn scanned_pdf_becomes_page_images_for_a_vision_model() {
+        let scan = pdf_fixture("scan-jpeg.pdf");
+        let mut msgs =
+            vec![json!({ "role": "user", "content": [ { "type": "text", "text": "read this" }, file_part("scan.pdf", &scan) ] })];
+        assert_eq!(expand_documents(&mut msgs, true).unwrap(), 1);
+        let parts = msgs[0]["content"].as_array().unwrap();
+        let kinds: Vec<&str> = parts.iter().map(|p| p["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            ["text", "text", "image_url", "text", "image_url", "text", "image_url", "text"]
+        );
+        assert!(parts[1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("<document name=\"scan.pdf\">\n[scanned PDF, 3 pages; attached as images]\n[page 1]"));
+        assert_eq!(parts[3]["text"], "[page 2]");
+        assert_eq!(parts[7]["text"], "</document>");
+        assert!(parts[2]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,/9j/"));
+        // The server's own media extraction picks them up, in order.
+        assert_eq!(crate::vision::extract_media(&msgs, false).unwrap().len(), 3);
+        // A model without image input gets the reason, not an empty prompt.
+        let mut again = vec![json!({ "role": "user", "content": [ file_part("scan.pdf", &scan) ] })];
+        let e = expand_documents(&mut again, false).unwrap_err();
+        assert!(e.contains("scan") && e.contains("image input"), "{e}");
+    }
+
+    #[test]
+    fn scanned_pdf_pages_share_the_image_limit_with_the_request() {
+        let png = |n: usize| {
+            (0..n)
+                .map(|_| json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }))
+                .collect::<Vec<_>>()
+        };
+        let scan = pdf_fixture("scan-jpeg.pdf");
+        // Seven images already: one page fits, and the label says so.
+        let mut content = png(7);
+        content.push(file_part("scan.pdf", &scan));
+        let mut msgs = vec![json!({ "role": "user", "content": content })];
+        expand_documents(&mut msgs, true).unwrap();
+        let parts = msgs[0]["content"].as_array().unwrap();
+        assert_eq!(parts.iter().filter(|p| p["type"] == "image_url").count(), 8);
+        assert!(parts[7]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[scanned PDF, 3 pages; the first 1 with an image are attached as images]"));
+        // Eight already: no room at all.
+        let mut full = png(8);
+        full.push(file_part("scan.pdf", &scan));
+        let mut msgs = vec![json!({ "role": "user", "content": full })];
+        assert!(expand_documents(&mut msgs, true).unwrap_err().contains("no room"));
+    }
+
+    #[test]
+    fn scanned_pdf_in_an_anthropic_document_block_gives_anthropic_image_blocks() {
+        let scan = pdf_fixture("scan-jpeg.pdf");
+        let block = json!({ "type": "document", "title": "scan", "source": { "type": "base64", "media_type": "application/pdf", "data": base64::engine::general_purpose::STANDARD.encode(&scan) } });
+        let mut msgs = vec![json!({ "role": "user", "content": [ block ] })];
+        expand_documents(&mut msgs, true).unwrap();
+        let img = &msgs[0]["content"][1];
+        assert_eq!(
+            (img["type"].as_str(), img["source"]["media_type"].as_str()),
+            (Some("image"), Some("image/jpeg"))
+        );
+        assert_eq!(crate::vision::extract_media(&msgs, false).unwrap().len(), 3);
+    }
 
     #[test]
     fn legacy_office_files_are_read_through_extract() {
@@ -398,7 +606,7 @@ mod tests {
                 {"type": "document", "title": "anth.txt", "source": {"type": "text", "media_type": "text/plain", "data": "anthropic body"}}]}),
         ];
         assert!(has_document_parts(&msgs));
-        assert_eq!(expand_documents(&mut msgs).unwrap(), 2);
+        assert_eq!(expand_documents(&mut msgs, false).unwrap(), 2);
         assert!(!has_document_parts(&msgs));
         assert_eq!(
             msgs[0]["content"][0]["text"],
@@ -409,7 +617,7 @@ mod tests {
             "<document name=\"anth.txt\">\nanthropic body\n</document>"
         );
         let mut ids = vec![json!({"role": "user", "content": [{"type": "file", "file": {"file_id": "file-123"}}]})];
-        assert!(expand_documents(&mut ids).unwrap_err().contains("file ids"));
+        assert!(expand_documents(&mut ids, false).unwrap_err().contains("file ids"));
     }
 }
 

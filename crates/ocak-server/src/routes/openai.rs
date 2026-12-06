@@ -270,7 +270,8 @@ pub(crate) fn upstream_chat_response(code: u16, body: Vec<u8>, stream: bool, inc
 pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: HeaderMap, Json(mut req): Json<ChatReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     // Attached documents (PDF, DOCX, text) become text parts, for every model and route.
-    if let Err(e) = crate::documents::expand_documents_async(&mut req.messages).await {
+    let images_ok = crate::documents::takes_images(&st, &req.model);
+    if let Err(e) = crate::documents::expand_documents_async(&mut req.messages, images_ok).await {
         return oai_error(StatusCode::BAD_REQUEST, e);
     }
     if headers.get("x-ocak-tier").and_then(|v| v.to_str().ok()) == Some("fleet") || req.model.starts_with("fleet:") {

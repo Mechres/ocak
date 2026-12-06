@@ -1329,6 +1329,7 @@ dependencies = [
  "http-body-util",
  "image",
  "libc",
+ "lopdf",
  "ocak-engine",
  "ocak-federation",
  "ocak-gguf",

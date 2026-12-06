@@ -95,7 +95,7 @@ pub(crate) fn clean_text(s: &str) -> String {
     s.chars().filter(|&c| !is_placeholder(c)).collect()
 }
 
-const MAX_IMAGES: usize = 8;
+pub(crate) const MAX_IMAGES: usize = 8;
 const MAX_ENCODED_BYTES: usize = 32 << 20;
 const MAX_PIXELS: u64 = 64 << 20;
 
@@ -237,6 +237,17 @@ fn collect_results_first<'a>(content: &'a Value, out: &mut Vec<&'a Value>) {
             collect(inner, out);
         }
     }
+}
+
+/// How many images and audio clips the messages carry (they share the per-request limit).
+pub(crate) fn count_media(messages: &[Value]) -> usize {
+    let mut parts = Vec::new();
+    for m in messages {
+        if let Some(c) = m.get("content") {
+            collect(c, &mut parts);
+        }
+    }
+    parts.len()
 }
 
 /// Encoded images and audio clips of all messages, in the order their markers appear in the rendered prompt

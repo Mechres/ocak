@@ -48,7 +48,8 @@ pub(crate) fn anthropic_to_chat(req: &AnthropicReq, dialect: tools::ToolDialect)
 
 pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut req): Json<AnthropicReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
-    if let Err(e) = crate::documents::expand_documents_async(&mut req.messages).await {
+    let images_ok = crate::documents::takes_images(&st, &req.model);
+    if let Err(e) = crate::documents::expand_documents_async(&mut req.messages, images_ok).await {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": e } })),
@@ -516,7 +517,8 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
 }
 
 pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json(mut req): Json<AnthropicReq>) -> Response {
-    if let Err(e) = crate::documents::expand_documents_async(&mut req.messages).await {
+    let images_ok = crate::documents::takes_images(&st, &req.model);
+    if let Err(e) = crate::documents::expand_documents_async(&mut req.messages, images_ok).await {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": e } })),

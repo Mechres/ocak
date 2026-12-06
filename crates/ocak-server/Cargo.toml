@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 # Text from documents attached to chat messages (PDF; DOCX through flate2).
 pdf-extract = "0.12.1"
+# Page images of scanned PDFs (the parser pdf-extract is built on).
+lopdf = { version = "0.42", default-features = false }
 flate2 = "1"
 # Code pages of RTF documents (\ansicpg).
 encoding_rs = "0.8"
