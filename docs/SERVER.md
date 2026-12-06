@@ -18,7 +18,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
 | `POST` | `/v1/embeddings` | L2-normalised mean-pooled embeddings |
-| `POST` | `/v1/audio/transcriptions` | Speech to text with Qwen3-ASR (WAV upload); Gemma 4 takes audio in chat messages instead |
+| `POST` | `/v1/audio/transcriptions` | Speech to text with Qwen3-ASR (multipart `file` or a raw body; WAV, MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM); Gemma 4 takes audio in chat messages instead |
 | `POST` | `/v1/messages` | Anthropic Messages API (streaming, tools, thinking) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
 | `GET` | `/v1/ocak/status` | Loaded model, context size, KV format and pages, GPU / host telemetry |
@@ -113,9 +113,11 @@ on the CPU in well under 0.1 s.
 
 **Audio (Gemma 4 E2B, E4B, 12B; native).** The same `mmproj` carries an audio encoder: send OpenAI `input_audio`
 parts (`{"type": "input_audio", "input_audio": {"data": <base64 file>, "format": "wav"}}`) in chat messages, in any
-order with text and images. WAV (16-bit PCM or 32-bit float), MP3, FLAC and Ogg Vorbis (`format` `wav`, `mp3`, `flac`,
-`ogg`; the container is recognised from the content), any rate from 8 to 192 kHz, mono or multi-channel, resampled to
-16 kHz with a band-limited sinc filter; up to 300 s per clip. Other formats (AAC / M4A, Opus) are a 400. Each 40 ms of
+order with text and images. WAV (16-bit PCM or 32-bit float), MP3, FLAC, Ogg Vorbis, Opus (Ogg `.opus` or WebM:
+voice notes, browser recordings; mono or stereo), AAC-LC (M4A / MP4 or raw ADTS), ALAC and WebM / MKV with Vorbis
+(`format` `wav`, `mp3`, `flac`, `ogg`, `opus`, `aac`, `m4a`, `alac`, `webm`, ...; the container is recognised from the
+content), any rate from 8 to 192 kHz, mono or multi-channel, resampled to 16 kHz with a band-limited sinc filter; up
+to 300 s per clip. HE-AAC (SBR), multichannel Opus and other formats are a 400. Each 40 ms of
 audio becomes one decoder token (11 s = 275 tokens), attending causally. E2B / E4B run a 12-block conformer on Vulkan
 (about 0.3 s per 30 s of audio, 3.3 s on the CPU encoder, which is the fallback and what `--backend cpu` uses; clips
 past 30 s are encoded in independent 30 s segments, as llama.cpp does); the 12B projects raw 40 ms frames on the CPU

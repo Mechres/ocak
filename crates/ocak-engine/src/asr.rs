@@ -133,21 +133,38 @@ fn to_16k(mut mono: Vec<f32>, sample_rate: u32) -> Result<Vec<f32>, EngineError>
 }
 
 /// Decodes an audio file to 16 kHz mono samples in [-1, 1], the format taken from the content: WAV (16-bit PCM or
-/// 32-bit float) with the built-in parser, MP3, FLAC and Ogg Vorbis with symphonia.
+/// 32-bit float) with the built-in parser; MP3, FLAC, Ogg Vorbis, AAC-LC (MP4 / M4A or raw ADTS), ALAC and WebM / MKV
+/// with symphonia; Opus (Ogg `.opus`, WebM) with the pure-Rust `opus-decoder` on symphonia's packets. HE-AAC and
+/// multichannel Opus are refused. `ext_hint` is the file extension when the caller knows it (the content is probed
+/// either way).
 pub fn decode_audio_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
+    decode_audio_mono_16k_hinted(data, None)
+}
+
+/// `decode_audio_mono_16k` with the file extension as a probe hint (raw AAC and MP3 have weak signatures).
+pub fn decode_audio_mono_16k_hinted(data: &[u8], ext_hint: Option<&str>) -> Result<Vec<f32>, EngineError> {
     if data.starts_with(b"RIFF") {
         return parse_wav_mono_16k(data);
     }
+    use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
     use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::errors::Error as SymError;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::{FormatOptions, TrackType};
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
-    let bad = |e: String| EngineError::Unsupported(format!("unreadable audio (expected WAV, MP3, FLAC or Ogg Vorbis): {e}"));
+    let bad = |e: String| {
+        EngineError::Unsupported(format!(
+            "unreadable audio (expected WAV, MP3, FLAC, Ogg Vorbis / Opus, AAC-LC / M4A, ALAC or WebM): {e}"
+        ))
+    };
     let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(data.to_vec())), Default::default());
+    let mut hint = Hint::new();
+    if let Some(e) = ext_hint.filter(|e| !e.is_empty() && e.len() <= 8) {
+        hint.with_extension(e);
+    }
     let mut format = symphonia::default::get_probe()
-        .probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default())
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
         .map_err(|e| bad(e.to_string()))?;
     let track = format.default_track(TrackType::Audio).ok_or_else(|| bad("no audio track".into()))?;
     let params = track
@@ -155,6 +172,21 @@ pub fn decode_audio_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
         .as_ref()
         .and_then(|p| p.audio())
         .ok_or_else(|| bad("no audio codec parameters".into()))?;
+    if params.codec == CODEC_ID_OPUS {
+        let (channels, pre_skip) = opus_head(params.extra_data.as_deref()).map_err(bad)?;
+        let track_id = track.id;
+        let mut packets = Vec::new();
+        loop {
+            match format.next_packet() {
+                Ok(Some(p)) if p.track_id == track_id => packets.push(p.data),
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(bad(e.to_string())),
+            }
+        }
+        return decode_opus(packets.iter().map(|p| &p[..]), channels, pre_skip).and_then(|m| to_16k(m, 48000));
+    }
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
         .map_err(|e| bad(e.to_string()))?;
@@ -200,6 +232,53 @@ pub fn decode_audio_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
         return Err(bad("no samples decoded".into()));
     }
     to_16k(mono, rate)
+}
+
+/// Channel count and pre-skip (48 kHz samples) of an `OpusHead` (RFC 7845); only mono and stereo (mapping family 0).
+fn opus_head(extra: Option<&[u8]>) -> Result<(usize, usize), String> {
+    let h = extra
+        .filter(|e| e.len() >= 19 && &e[..8] == b"OpusHead")
+        .ok_or("Opus stream without an OpusHead")?;
+    let (channels, pre_skip, family) = (h[9] as usize, u16::from_le_bytes([h[10], h[11]]) as usize, h[18]);
+    if family != 0 || !(1..=2).contains(&channels) {
+        return Err(format!(
+            "Opus with {channels} channels (mapping family {family}): only mono and stereo are read"
+        ));
+    }
+    Ok((channels, pre_skip))
+}
+
+/// Decodes Opus packets (48 kHz), drops the encoder delay (`pre_skip`) and mixes to mono. A corrupt packet is skipped.
+fn decode_opus<'a>(packets: impl Iterator<Item = &'a [u8]>, channels: usize, pre_skip: usize) -> Result<Vec<f32>, EngineError> {
+    const MAX_FRAME: usize = 5760; // 120 ms at 48 kHz, per channel
+    let bad = |e: String| EngineError::Unsupported(format!("unreadable audio (Opus): {e}"));
+    let mut dec = opus_decoder::OpusDecoder::new(48000, channels).map_err(|e| bad(e.to_string()))?;
+    let mut buf = vec![0f32; MAX_FRAME * channels];
+    let mut mono: Vec<f32> = Vec::new();
+    for p in packets {
+        // The decoder is safe code, but a malformed stream must not take the request down with a panic.
+        let n = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dec.decode_float(p, &mut buf, false))) {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => continue,
+            Err(_) => return Err(bad("the decoder failed on this stream".into())),
+        };
+        mono.extend(
+            buf[..n * channels]
+                .chunks_exact(channels)
+                .map(|f| f.iter().sum::<f32>() / channels as f32),
+        );
+        if mono.len() > MAX_OUT_SAMPLES * 3 + 48000 {
+            return Err(EngineError::Unsupported(format!(
+                "audio too long (over {} s)",
+                MAX_OUT_SAMPLES / 16000
+            )));
+        }
+    }
+    mono.drain(..pre_skip.min(mono.len()));
+    if mono.is_empty() {
+        return Err(bad("no samples decoded".into()));
+    }
+    Ok(mono)
 }
 
 /// Band-limited resampling: each output sample is a Kaiser-windowed sinc sum of the input (32 zero crossings per
@@ -730,7 +809,18 @@ impl Qwen3AsrEngine {
 
     pub fn transcribe_wav(&mut self, wav_bytes: &[u8], max_tokens: usize) -> Result<String, EngineError> {
         let samples = parse_wav_mono_16k(wav_bytes)?;
-        let audio_embds = self.encoder.encode_samples(&samples);
+        self.transcribe_samples(&samples, max_tokens)
+    }
+
+    /// Transcribes an audio file of any format `decode_audio_mono_16k` reads (`ext_hint`: the file extension, if known).
+    pub fn transcribe_audio(&mut self, data: &[u8], ext_hint: Option<&str>, max_tokens: usize) -> Result<String, EngineError> {
+        let samples = decode_audio_mono_16k_hinted(data, ext_hint)?;
+        self.transcribe_samples(&samples, max_tokens)
+    }
+
+    /// Transcribes 16 kHz mono samples in [-1, 1].
+    pub fn transcribe_samples(&mut self, samples: &[f32], max_tokens: usize) -> Result<String, EngineError> {
+        let audio_embds = self.encoder.encode_samples(samples);
         let prefix = self.decoder.tokenizer.encode("<|im_start|>user\n<|audio_start|>", false, true);
         let suffix = self
             .decoder
@@ -809,6 +899,57 @@ mod resample_tests {
             );
             assert!(best.0 > 15.0, "{f}: SNR {:.1}", best.0);
         }
+    }
+
+    /// Every container / codec the decoder reads gives back the 440 Hz tone (amplitude 0.5) the fixtures were made from.
+    #[test]
+    fn decodes_aac_alac_opus_and_webm_fixtures() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for name in [
+            "tone-aac.m4a",
+            "tone-aac.aac",
+            "tone-alac.m4a",
+            "tone-opus.opus",
+            "tone-opus.webm",
+            "tone-vorbis.webm",
+        ] {
+            let x = super::decode_audio_mono_16k(&std::fs::read(dir.join(name)).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            // 0.5 s, plus or minus codec delay / padding (AAC frames are 1024 samples).
+            assert!((7000..9500).contains(&x.len()), "{name}: {} samples", x.len());
+            // Least-squares fit of a sine + cosine at 440 Hz over the middle of the clip.
+            let w = 2.0 * std::f64::consts::PI * 440.0 / 16000.0;
+            let range = 1500..x.len() - 1500;
+            let (mut ss, mut cc, mut sc, mut sx, mut cx, mut xx) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+            for i in range.clone() {
+                let (s, c, v) = ((w * i as f64).sin(), (w * i as f64).cos(), x[i] as f64);
+                (ss, cc, sc, sx, cx, xx) = (ss + s * s, cc + c * c, sc + s * c, sx + s * v, cx + c * v, xx + v * v);
+            }
+            let det = ss * cc - sc * sc;
+            let (a, b) = ((sx * cc - cx * sc) / det, (cx * ss - sx * sc) / det);
+            let amp = (a * a + b * b).sqrt();
+            let resid = xx - (a * sx + b * cx);
+            assert!((0.45..0.55).contains(&amp), "{name}: amplitude {amp}");
+            assert!(
+                resid / xx < 0.02,
+                "{name}: {:.1}% of the energy is not the tone",
+                100.0 * resid / xx
+            );
+        }
+    }
+
+    /// A damaged Opus stream is an error or a shorter clip, never a panic.
+    #[test]
+    fn damaged_opus_does_not_panic() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        let good = std::fs::read(dir.join("tone-opus.opus")).unwrap();
+        for step in [7usize, 13, 31] {
+            let mut bad = good.clone();
+            for i in (60..bad.len()).step_by(step) {
+                bad[i] ^= 0xA5;
+            }
+            let _ = super::decode_audio_mono_16k(&bad);
+        }
+        let _ = super::decode_audio_mono_16k(&good[..good.len() / 2]);
     }
 
     #[test]

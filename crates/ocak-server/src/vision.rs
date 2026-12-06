@@ -117,7 +117,7 @@ const MAX_AUDIO_SECONDS: usize = 300;
 /// One image or audio clip of a request, still encoded.
 pub(crate) enum Media {
     Image(Vec<u8>),
-    /// A WAV, MP3, FLAC or Ogg Vorbis file.
+    /// A WAV, MP3, FLAC, Ogg Vorbis / Opus, AAC-LC / M4A, ALAC or WebM file.
     Audio(Vec<u8>),
 }
 
@@ -131,19 +131,26 @@ impl Media {
 
 /// The file bytes of an `input_audio` part (the container is recognised from the content; `format` is only checked
 /// against the supported names).
+/// Names accepted for `input_audio.format`. Only a guard: the container is recognised from the content.
+const AUDIO_FORMATS: &[&str] = &[
+    "wav", "mp3", "flac", "ogg", "oga", "opus", "aac", "m4a", "mp4", "alac", "webm", "weba", "mka",
+];
+
 fn audio_part_bytes(p: &Value) -> Result<Vec<u8>, String> {
     let data = p
         .pointer("/input_audio/data")
         .and_then(|d| d.as_str())
         .ok_or("input_audio part without data")?;
     let format = p.pointer("/input_audio/format").and_then(|f| f.as_str()).unwrap_or("wav");
-    if !["wav", "mp3", "flac", "ogg"].iter().any(|f| format.eq_ignore_ascii_case(f)) {
-        return Err(format!("unsupported audio format {format:?}: send WAV, MP3, FLAC or Ogg Vorbis"));
+    if !AUDIO_FORMATS.iter().any(|f| format.eq_ignore_ascii_case(f)) {
+        return Err(format!(
+            "unsupported audio format {format:?}: send WAV, MP3, FLAC, Ogg (Vorbis / Opus), AAC-LC (aac, m4a), ALAC or WebM"
+        ));
     }
     decode_b64(&base64::engine::general_purpose::STANDARD, data)
 }
 
-/// Decodes an audio file (WAV, MP3, FLAC, Ogg Vorbis) to 16 kHz mono samples, at most `MAX_AUDIO_SECONDS` long.
+/// Decodes an audio file (WAV, MP3, FLAC, Ogg Vorbis / Opus, AAC-LC, ALAC, WebM) to 16 kHz mono samples, at most `MAX_AUDIO_SECONDS` long.
 pub(crate) fn decode_audio(bytes: &[u8]) -> Result<Vec<f32>, String> {
     let pcm = ocak_engine::asr::decode_audio_mono_16k(bytes).map_err(|e| e.to_string())?;
     if pcm.is_empty() {
@@ -355,8 +362,11 @@ mod tests {
             vec![json!({"role": "user", "content": [
             {"type": "input_audio", "input_audio": {"data": data, "format": format}}]})]
         };
-        let aac = extract_media(&part(b64(b"rest"), "aac"), false).err().unwrap();
-        assert!(aac.contains("unsupported audio format"), "{aac}");
+        let unknown = extract_media(&part(b64(b"rest"), "wma"), false).err().unwrap();
+        assert!(unknown.contains("unsupported audio format"), "{unknown}");
+        for f in ["aac", "m4a", "opus", "webm", "AAC"] {
+            assert!(extract_media(&part(b64(b"rest"), f), false).is_ok(), "{f}");
+        }
         let mut media = extract_media(&part(b64(b"not an audio file at all"), "mp3"), false).unwrap();
         let Media::Audio(fake) = media.remove(0) else {
             panic!("audio part")

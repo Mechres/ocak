@@ -144,8 +144,14 @@ Decided against, or not possible here, with the reason:
   convolution) and the `gemma4ua` raw-frame embedder (12B), checked against libmtmd `mtmd_encode_chunk` embeddings
   (worst token cosine 0.99993 on an 11 s speech clip, also across the 30 s segment boundary). Audio rows are causal
   (`Executor::set_media_audio`), plain RoPE positions, `<|audio|>` expanded like the image placeholder. WAV through the
-  built-in parser, MP3 / FLAC / Ogg Vorbis through `symphonia` (`asr::decode_audio_mono_16k`; the Qwen3-ASR
-  `/v1/audio/transcriptions` route still finds a WAV in the raw multipart body, so it stays WAV-only). Encoding: ~0.3 s per 30 s on Vulkan, ~3.3 s on the CPU.
+  built-in parser; MP3 / FLAC / Ogg Vorbis / AAC-LC / ALAC (MP4, raw ADTS) / WebM through `symphonia` and Opus (Ogg,
+  WebM) through the pure-Rust `opus-decoder` on symphonia's packets, honouring the OpusHead pre-skip
+  (`asr::decode_audio_mono_16k`; checked against ffmpeg's libopus decode: 78 dB SNR, SILK bit-exact, and against
+  ffmpeg's AAC / Vorbis decodes at 44 dB; fixtures in `crates/ocak-engine/tests/fixtures/audio`). Known limits: MP4
+  edit lists are not applied (M4A keeps its ~23 ms encoder delay), HE-AAC with implicit (in-band) SBR decodes at the
+  core rate without a warning, and `opus-decoder` panics in debug builds on some 60 ms CELT frames (an overflowing
+  shift in the collapse mask; harmless in release, and caught either way). The Qwen3-ASR
+  `/v1/audio/transcriptions` route reads the multipart `file` part (or a raw body) with any of these. Encoding: ~0.3 s per 30 s on Vulkan, ~3.3 s on the CPU.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are

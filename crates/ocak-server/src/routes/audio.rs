@@ -65,6 +65,48 @@ pub(crate) fn multipart_field(body: &[u8], name: &str) -> Option<String> {
     }
 }
 
+/// The uploaded file of a multipart body: its byte range and the extension of its `filename`. The part named `file` is
+/// preferred; otherwise the first part that has a `filename`.
+fn multipart_file(body: &[u8]) -> Option<(std::ops::Range<usize>, Option<String>)> {
+    let delim = multipart_delimiter(body)?;
+    let mut sep = b"\r\n".to_vec();
+    sep.extend_from_slice(delim);
+    let mut pos = delim.len();
+    let mut first_file = None;
+    loop {
+        let rest = body.get(pos..)?;
+        if !rest.starts_with(b"\r\n") {
+            break;
+        }
+        let part = &rest[2..];
+        let Some(hdr_end) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
+            break;
+        };
+        let headers = String::from_utf8_lossy(&part[..hdr_end]).into_owned();
+        let data_start = pos + 2 + hdr_end + 4;
+        let Some(len) = body[data_start..].windows(sep.len()).position(|w| w == sep.as_slice()) else {
+            break;
+        };
+        let disp = headers.lines().find(|l| l.to_ascii_lowercase().starts_with("content-disposition:"));
+        if let Some(d) = disp.filter(|d| d.to_ascii_lowercase().contains("filename=")) {
+            let low = d.to_ascii_lowercase();
+            let ext = low
+                .split("filename=")
+                .nth(1)
+                .map(|f| f.trim_start_matches('"').split(['"', ';']).next().unwrap_or(""))
+                .and_then(|f| f.rsplit_once('.').map(|(_, e)| e.trim().to_string()))
+                .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+            let found = (data_start..data_start + len, ext);
+            if low.split(';').any(|p| p.trim() == "name=\"file\"") {
+                return Some(found);
+            }
+            first_file.get_or_insert(found);
+        }
+        pos = data_start + len + sep.len();
+    }
+    first_file
+}
+
 pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     // The multipart `model` field picks the model; otherwise any ASR model in the catalog.
@@ -87,8 +129,11 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
     if !entry.id.to_ascii_lowercase().contains("asr") {
         return oai_error(StatusCode::BAD_REQUEST, format!("`{}` is not a speech-recognition model", entry.id));
     }
-    // Native path: if a RIFF/WAVE payload is present (raw or inside multipart) and mmproj exists alongside the model, transcribe natively on Vulkan
-    if let Some(riff_pos) = body.windows(12).position(|w| &w[0..4] == b"RIFF" && &w[8..12] == b"WAVE") {
+    // Native path: the audio file, then the projector alongside the model. A WAV is found by its RIFF header (also
+    // streamed ones whose size field is 0); anything else (MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM) is the
+    // multipart `file` part, or the whole body when the request is not multipart.
+    let riff_pos = body.windows(12).position(|w| &w[0..4] == b"RIFF" && &w[8..12] == b"WAVE");
+    let audio: Option<(Vec<u8>, Option<String>)> = if let Some(riff_pos) = riff_pos {
         // The RIFF size field bounds the file: inside multipart, the closing boundary follows it.
         let riff_size = body
             .get(riff_pos + 4..riff_pos + 8)
@@ -101,7 +146,13 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
         } else {
             riff_pos.saturating_add(riff_size).saturating_add(8).min(body.len())
         };
-        let wav_slice = &body[riff_pos..wav_end];
+        Some((body[riff_pos..wav_end].to_vec(), Some("wav".into())))
+    } else if multipart_delimiter(&body).is_some() {
+        multipart_file(&body).map(|(r, ext)| (body[r].to_vec(), ext))
+    } else {
+        (!body.is_empty()).then(|| (body.to_vec(), None))
+    };
+    if let Some((audio_bytes, ext_hint)) = audio {
         let mmproj_path = entry.path.parent().and_then(|dir| {
             std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
                 let p = e.path();
@@ -115,7 +166,6 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
             } else {
                 let st_c = Arc::clone(&st);
                 let model_id = entry.id.clone();
-                let wav_owned = wav_slice.to_vec();
                 let res = tokio::task::spawn_blocking(move || {
                     let mut guard = st_c.asr.blocking_lock();
                     let Some((aid, eng)) = guard.as_mut() else {
@@ -124,7 +174,7 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
                     if aid != &model_id {
                         return Err("ASR model swapped".to_string());
                     }
-                    let out = eng.transcribe_wav(&wav_owned, 256);
+                    let out = eng.transcribe_audio(&audio_bytes, ext_hint.as_deref(), 256);
                     match out {
                         Ok(text) => {
                             st_c.governor.blocking_lock().touch(&model_id, Instant::now());
@@ -207,6 +257,26 @@ mod tests {
         assert_eq!(multipart_field(&body(true), "model").as_deref(), Some("asr-1"));
         assert_eq!(multipart_field(&body(false), "language"), None);
         assert_eq!(multipart_field(b"no multipart here", "model"), None);
+    }
+
+    #[test]
+    fn multipart_file_finds_the_upload_and_its_extension() {
+        let (r, ext) = multipart_file(&body(false)).unwrap();
+        let b = body(false);
+        assert!(b[r.clone()].starts_with(b"RIFF") && b[r].ends_with(b"evil"));
+        assert_eq!(ext.as_deref(), Some("wav"));
+        // The model field after the file, and a binary file with a dotted name and a second, unnamed-`file` part first.
+        assert!(multipart_file(&body(true)).is_some());
+        let mut m = Vec::new();
+        m.extend_from_slice(b"--B\r\nContent-Disposition: form-data; name=\"other\"; filename=\"x.txt\"\r\n\r\nno\r\n");
+        m.extend_from_slice(b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"Voice Note.v2.M4A\"\r\n\r\n");
+        m.extend_from_slice(&[0, 0, 0, 0x20, b'f', b't', b'y', b'p', 0xFF, 0xFE]);
+        m.extend_from_slice(b"\r\n--B--\r\n");
+        let (r, ext) = multipart_file(&m).unwrap();
+        assert_eq!(&m[r], &[0, 0, 0, 0x20, b'f', b't', b'y', b'p', 0xFF, 0xFE]);
+        assert_eq!(ext.as_deref(), Some("m4a"));
+        assert!(multipart_file(b"not multipart").is_none());
+        assert!(multipart_file(b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nx\r\n--B--\r\n").is_none());
     }
 
     #[test]
