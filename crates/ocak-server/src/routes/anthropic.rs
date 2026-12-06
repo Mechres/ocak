@@ -175,7 +175,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     let input_tokens = cached_token_count(entry.path.clone(), prompt.clone(), true)
         .await
         .map(|n| n + image_extra);
-    let max_ctx = st.active_max_ctx.load(Ordering::Relaxed) as usize;
+    let max_ctx = st.max_ctx_of(&entry.id);
     if let Some(n) = input_tokens {
         if max_ctx > 0 && n >= max_ctx {
             let msg = format!("prompt is too long: {n} tokens > {} maximum", max_ctx - 1);

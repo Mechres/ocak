@@ -1224,6 +1224,7 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
             crate::state::ModelTemplate {
                 jinja: Some(tpl("A")),
                 opens_think: false,
+                max_ctx: 4096,
             },
         );
         t.insert(
@@ -1231,6 +1232,7 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
             crate::state::ModelTemplate {
                 jinja: Some(tpl("B")),
                 opens_think: true,
+                max_ctx: 131072,
             },
         );
     }
@@ -1245,4 +1247,9 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
     }
     assert!(!state.template_opens_think("model-a") && state.template_opens_think("model-b"));
     assert!(!state.template_opens_think("model-never-loaded"));
+    // The context limit is per model too (the Anthropic route used the last-loaded model's).
+    assert_eq!(
+        (state.max_ctx_of("model-a"), state.max_ctx_of("model-b"), state.max_ctx_of("nope")),
+        (4096, 131072, 0)
+    );
 }

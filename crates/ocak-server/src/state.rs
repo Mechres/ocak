@@ -75,6 +75,8 @@ pub struct AppState {
 pub(crate) struct ModelTemplate {
     pub(crate) jinja: Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>,
     pub(crate) opens_think: bool,
+    /// The context length the model was last loaded with (the engine clamps it to the free VRAM).
+    pub(crate) max_ctx: usize,
 }
 
 pub(crate) fn resolve_for(
@@ -679,6 +681,12 @@ impl AppState {
 
     /// The GPU device was lost (driver reset): drop the loaded engine so the next request reloads
     /// the model on a fresh device instead of failing forever. Called from the batcher thread.
+    /// The context length `id` was last loaded with, or 0 when it never was. Per model, unlike `active_max_ctx`, which
+    /// a request for another model can change between this model's load and its use.
+    pub(crate) fn max_ctx_of(&self, id: &str) -> usize {
+        self.templates.read().unwrap().get(id).map_or(0, |t| t.max_ctx)
+    }
+
     pub(crate) fn forget_native_after_device_loss(&self, guard: &mut Option<ActiveNative>, id: &str) {
         tracing::error!(model = %id, "GPU device lost; unloading the model, it reloads on the next request");
         *guard = None;
@@ -740,10 +748,14 @@ impl AppState {
                     let (fam, jinja) = resolve_for(&a.engine.tokenizer);
                     let multi = a.engine.supports_multi_slot();
                     let opens = ocak_tok::template::opens_think_on_request(a.engine.tokenizer.chat_template());
-                    self.templates
-                        .write()
-                        .unwrap()
-                        .insert(entry.id.clone(), ModelTemplate { jinja, opens_think: opens });
+                    self.templates.write().unwrap().insert(
+                        entry.id.clone(),
+                        ModelTemplate {
+                            jinja,
+                            opens_think: opens,
+                            max_ctx: a.engine.max_ctx(),
+                        },
+                    );
                     self.active_max_ctx.store(a.engine.max_ctx() as u64, Ordering::Relaxed);
                     *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
                     self.governor.lock().await.touch(&entry.id, Instant::now());
@@ -814,10 +826,14 @@ impl AppState {
         let vram = eng.estimated_vram_bytes();
         let (fam, jinja) = resolve_for(&eng.tokenizer);
         let opens = ocak_tok::template::opens_think_on_request(eng.tokenizer.chat_template());
-        self.templates
-            .write()
-            .unwrap()
-            .insert(entry.id.clone(), ModelTemplate { jinja, opens_think: opens });
+        self.templates.write().unwrap().insert(
+            entry.id.clone(),
+            ModelTemplate {
+                jinja,
+                opens_think: opens,
+                max_ctx: eng.max_ctx(),
+            },
+        );
         let multi = eng.supports_multi_slot();
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
         self.cache_engine_status(&entry.id, &eng);
