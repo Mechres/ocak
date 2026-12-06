@@ -865,7 +865,7 @@ pub fn preprocess_gemma(
     h: usize,
     max_tokens: usize,
 ) -> Result<(Vec<f32>, usize, usize), EngineError> {
-    if w == 0 || h == 0 || rgb.len() != w * h * 3 {
+    if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
         return Err(EngineError::Unsupported("empty or malformed image".into()));
     }
     // The resize's horizontal pass holds target_width x source_height x 3 bytes (and a filter table of
@@ -902,8 +902,13 @@ pub fn preprocess_gemma(
             }
         }
         // The position tables bound each side.
-        let lim = enc.n_pos * enc.patch;
-        (w2.min(lim / a * a), h2.min(lim / a * a), true, false)
+        let lim = enc.n_pos * enc.patch / a * a;
+        if lim == 0 {
+            return Err(EngineError::Unsupported(
+                "gemma vision: the position table is smaller than one pooled patch".into(),
+            ));
+        }
+        (w2.min(lim), h2.min(lim), true, false)
     };
     let resized = if (w2, h2) == (w, h) {
         rgb.to_vec()

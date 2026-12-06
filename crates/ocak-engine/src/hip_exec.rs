@@ -3407,7 +3407,8 @@ impl Executor for HipExec {
                                 *n_head_kv,
                                 hd,
                                 nr,
-                                slot.pos as u32,
+                                // M-RoPE models shift the text positions after an image: same as the other paths.
+                                (slot.pos as i64 + slot.rope_delta) as u32,
                                 None,
                                 mode,
                                 *rope_base,

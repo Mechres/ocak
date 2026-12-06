@@ -82,7 +82,9 @@ pub(crate) fn docx(z: &Zip) -> Result<String, String> {
 /// Column index of a cell reference (`C7` -> 2).
 fn col_of(r: &str) -> Option<usize> {
     let letters: Vec<u8> = r.bytes().take_while(|b| b.is_ascii_alphabetic()).collect();
-    if letters.is_empty() {
+    // Excel's last column is XFD: a longer run of letters is no cell reference (and would overflow, or pad a row with
+    // trillions of tabs).
+    if letters.is_empty() || letters.len() > 3 {
         return None;
     }
     Some(
@@ -426,4 +428,21 @@ pub(crate) fn epub(z: &Zip) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::col_of;
+
+    #[test]
+    fn cell_references_stay_within_excels_columns() {
+        assert_eq!(col_of("A1"), Some(0));
+        assert_eq!(col_of("C7"), Some(2));
+        assert_eq!(col_of("AA3"), Some(26));
+        assert_eq!(col_of("XFD1"), Some(16383));
+        // Not a cell reference: no panic (overflow), no trillion-column row.
+        assert_eq!(col_of("ABCD1"), None);
+        assert_eq!(col_of(&format!("{}1", "Z".repeat(40))), None);
+        assert_eq!(col_of("7"), None);
+    }
 }
