@@ -259,6 +259,10 @@ the scheduler, which the old MoE module did not use. The MoE module now compiles
 decode unchanged. The same switch on the dense / IQ matmuls did not help (minicpm5, Qwen3.5-4B, LFM2.5
 within noise), so they keep the asm form. `-ffast-math` on the MoE module was worth only 0.5%.
 
+### Greedy text of a spill-to-host MoE depends on free VRAM (Dec 2026)
+
+Qwen3-30B-A3B on the 12 GB card gave several different greedy continuations over repeated runs. Not a kernel race: with `OCAK_N_CPU_MOE` pinned the text is identical on every run (N = 26 three times, 25 twice, 27 twice) and each N gives its own text (first difference at char ~140-150 of ~520 between N = 0, 12 and 26). The default N is derived from the free VRAM at load (`choose_n_cpu_moe`), which varies when the previous process's VRAM is still being released; layers whose experts run on the host round differently from the device kernels. `OCAK_EXPERT_CACHE=0` and the early-submit split are not involved (checked). Pin `OCAK_N_CPU_MOE` when comparing outputs.
+
 ## Open ideas (not tried yet)
 
 - MTP prompt warmup still downloads all prompt hidden states (one ~10 MB read) before the
