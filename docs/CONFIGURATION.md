@@ -144,6 +144,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_QWEN4_LAYERS` | Qwen4 (CPU and Vulkan): run only the first N layers (diagnostic, to compare hidden states with `OCAK_QWEN4_TOP=1`). |
 | `OCAK_QWEN4_MTP` | Qwen4 on Vulkan: the MTP head from `mtp-<model>.gguf` (next to the model, or `OCAK_MTP_FROM`) drives self-speculative decoding, on by default when the file exists; `0` turns it off. `OCAK_MTP_DRAFTS` (1-3, default 1 for Qwen4) sets the drafts per step: more drafts lose to their extra routed-expert reads. `OCAK_QWEN4_MTP_CACHE` is the head's VRAM expert cache (default 48 experts). Costs about 0.7 GiB of VRAM (fewer expert-cache slots). Measured against plain decoding: +5-7% on mixed chat prompts, up to +35% on predictable text, about -3% on the worst prose. |
 | `OCAK_QWEN4_SPLIT` | Qwen4 on Vulkan: decode-sized steps (1-4 tokens) submit the command buffer after this many layers (default 10; `0` = one submit at the end) and keep recording the rest, so the GPU starts while the CPU is still recording (about +4% decode). Their small inputs are recorded into the command buffer instead of separate upload submits. |
+| `OCAK_VK_SPLIT` | Vulkan decode (one token per step, every model except Qwen4 and the batched Gemma 4 path): submit the command buffer after this layer and keep recording the rest, so the GPU starts while the CPU is still recording. Default 4 for models of at least 8 layers (+4-9% decode on 1.7B-4B dense models); `0` = one submit at the end. |
 | `OCAK_QWEN4_DEFER` | Qwen4 on Vulkan: `0` puts a barrier after every dispatch instead of only where the recording needs one (the default lets independent work in a phase overlap: about +4-6% decode). For debugging suspected races. |
 | `OCAK_QWEN4_NOBATCH` | Qwen4 on Vulkan: prefill one token at a time (diagnostic; the batched path is about 10x faster and agrees to within kernel noise). `OCAK_QWEN4_TOP=1` prints the top-6 log-probabilities after each prefill. |
 | `OCAK_VISION_CPU` | Force the CPU vision encoder (diagnostic: much slower than the Vulkan one, which matches it to within about 2%). |
@@ -158,6 +159,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | Variable | Meaning |
 | :--- | :--- |
 | `OCAK_GPU_PROFILE=1` | After `ocak run` / `ocak bench`, print GPU time per kernel (dispatches are serialized while profiling). `=grid` splits it per dispatch shape. |
+| `OCAK_VK_PROF_RECORD=1` | Vulkan decode: every 64 tokens print the CPU time spent recording the command buffer versus submit + GPU + read-back, per token (with the split on, the first part is already running while recording continues). |
 | `OCAK_MTP_PROFILE=1` | Print speculative decoding statistics and timings. |
 | `OCAK_MTP_NOFILL=1` | Experiment: skip refilling the draft head's KV for accepted tokens. |
 | `OCAK_VK_VALIDATION=1` | Enable the Vulkan validation layer (needs it installed). |

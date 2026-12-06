@@ -3054,7 +3054,8 @@ impl VkExec {
         // Submit the first layers while the CPU records the rest, so the GPU starts earlier: decode +5-9% on the 1.7B-4B
         // dense models (recording is 5-9% of a token, and the early submit also hides some submit latency). Layer 4 by
         // default, `OCAK_VK_SPLIT=<layer>` picks another, `OCAK_VK_SPLIT=0` switches it off.
-        let split_at = match std::env::var("OCAK_VK_SPLIT").ok().and_then(|v| v.parse::<usize>().ok()) {
+        static SPLIT_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let split_at = match *SPLIT_ENV.get_or_init(|| std::env::var("OCAK_VK_SPLIT").ok().and_then(|v| v.parse::<usize>().ok())) {
             Some(0) => None,
             Some(l) => Some(l),
             None => (self.layers.len() >= 8).then_some(4),
