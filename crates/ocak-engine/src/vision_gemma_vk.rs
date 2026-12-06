@@ -142,6 +142,9 @@ pub struct GemmaVkEncoder {
     ctx: Arc<VkContext>,
     blocks: Vec<VBlock>,
     ones: Buffer,
+    /// Zero bias for a plain-GELU FFN whose `ffn_up` has none: uploading inside a recording would re-lock the
+    /// context's exec mutex the recorder already holds, so it is made once at load.
+    zeros: Buffer,
 }
 
 impl GemmaVkEncoder {
@@ -198,7 +201,15 @@ impl GemmaVkEncoder {
             return Err(EngineError::Unsupported("vision FFN widths do not line up after padding".into()));
         }
         let ones = up_vec(&ctx, &vec![1.0f32; hd.max(cpu.n_embd)])?;
-        Ok(Self { cpu, ctx, blocks, ones })
+        let max_f = blocks.iter().map(|b| b.up.m as usize).max().unwrap_or(1);
+        let zeros = up_vec(&ctx, &vec![0f32; max_f])?;
+        Ok(Self {
+            cpu,
+            ctx,
+            blocks,
+            ones,
+            zeros,
+        })
     }
 
     pub fn cpu(&self) -> &GemmaVisionEncoder {
@@ -357,14 +368,7 @@ impl GemmaVkEncoder {
                 // Plain GELU MLP (Gemma 3, no clamps): the bias and the activation in one pass.
                 rec.qmm(b.up.ty, &b.up.w, 0, &xn, 0, &act, 0, b.up.k, b.up.m, nn);
                 rec.barrier();
-                let zeros;
-                let bias = match &b.up.b {
-                    Some(bb) => bb,
-                    None => {
-                        zeros = up_vec(ctx, &vec![0f32; f])?;
-                        &zeros
-                    }
-                };
+                let bias = b.up.b.as_ref().unwrap_or(&self.zeros);
                 rec.bias_act(&act, 0, bias, (n * f) as u32, f as u32, true);
                 rec.barrier();
             }

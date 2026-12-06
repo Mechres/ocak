@@ -4,10 +4,15 @@ pub(crate) struct Zip<'a> {
     data: &'a [u8],
     /// (name, compression method, compressed size, local header offset)
     entries: Vec<(String, usize, usize, usize)>,
+    /// Bytes handed out by `read` so far, against `MAX_TOTAL`.
+    read_total: std::cell::Cell<u64>,
 }
 
 /// Most bytes one entry may inflate to.
 const MAX_ENTRY: u64 = 64 << 20;
+/// Most bytes all the entries read from one archive may add up to (many sheets / chapters of 64 MiB each would otherwise
+/// be held one after the other).
+const MAX_TOTAL: u64 = 256 << 20;
 
 fn u16_at(b: &[u8], o: usize) -> Result<usize, String> {
     b.get(o..o + 2)
@@ -43,7 +48,11 @@ impl<'a> Zip<'a> {
             entries.push((String::from_utf8_lossy(name).into_owned(), method, csize, local));
             at += 46 + nl + el + cl;
         }
-        Ok(Self { data, entries })
+        Ok(Self {
+            data,
+            entries,
+            read_total: std::cell::Cell::new(0),
+        })
     }
 
     pub(crate) fn has(&self, name: &str) -> bool {
@@ -61,8 +70,16 @@ impl<'a> Zip<'a> {
         }
         let start = local + 30 + u16_at(self.data, local + 26)? + u16_at(self.data, local + 28)?;
         let raw = self.data.get(start..start + csize).ok_or("truncated zip")?;
+        let take = |out: Vec<u8>| -> Result<Option<Vec<u8>>, String> {
+            let total = self.read_total.get() + out.len() as u64;
+            if total > MAX_TOTAL {
+                return Err(format!("the document's parts add up to more than {} MiB", MAX_TOTAL >> 20));
+            }
+            self.read_total.set(total);
+            Ok(Some(out))
+        };
         match method {
-            0 => Ok(Some(raw.to_vec())),
+            0 => take(raw.to_vec()),
             8 => {
                 let mut out = Vec::new();
                 flate2::read::DeflateDecoder::new(raw)
@@ -72,7 +89,7 @@ impl<'a> Zip<'a> {
                 if out.len() as u64 > MAX_ENTRY {
                     return Err("zip entry too large".into());
                 }
-                Ok(Some(out))
+                take(out)
             }
             _ => Err("unsupported zip compression".into()),
         }
@@ -140,5 +157,67 @@ mod tests {
         );
         assert_eq!(super::resolve("x/y.xml", "/xl/a.xml"), "xl/a.xml");
         assert_eq!(super::resolve("OEBPS/content.opf", "Text/ch%201.xhtml"), "OEBPS/Text/ch 1.xhtml");
+    }
+
+    /// A zip of `n` deflated entries, each `size` zero bytes (a few KB apiece when packed).
+    fn zero_zip(n: usize, size: usize) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        let zeros = vec![0u8; 1 << 20];
+        for _ in 0..size >> 20 {
+            enc.write_all(&zeros).unwrap();
+        }
+        let packed = enc.finish().unwrap();
+        let (mut out, mut dir) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            let name = format!("part{i}.xml");
+            let off = out.len() as u32;
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(size as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&packed);
+            dir.extend_from_slice(b"PK\x01\x02");
+            dir.extend_from_slice(&[20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            dir.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+            dir.extend_from_slice(&(size as u32).to_le_bytes());
+            dir.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            dir.extend_from_slice(&[0; 12]);
+            dir.extend_from_slice(&off.to_le_bytes());
+            dir.extend_from_slice(name.as_bytes());
+        }
+        let dir_at = out.len() as u32;
+        out.extend_from_slice(&dir);
+        out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+        out.extend_from_slice(&(dir.len() as u32).to_le_bytes());
+        out.extend_from_slice(&dir_at.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    #[test]
+    fn the_entries_of_one_archive_share_an_inflate_budget() {
+        let z = zero_zip(6, 60 << 20); // 360 MiB in all, every entry under the per-entry cap
+        assert!(z.len() < 8 << 20, "{} bytes", z.len());
+        let zip = super::Zip::open(&z).unwrap();
+        let mut ok = 0;
+        let mut err = None;
+        for i in 0..6 {
+            match zip.read(&format!("part{i}.xml")) {
+                Ok(Some(_)) => ok += 1,
+                Ok(None) => panic!("missing entry {i}"),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(ok, 4, "256 MiB fit four 60 MiB entries");
+        assert!(err.unwrap().contains("add up"));
     }
 }

@@ -78,7 +78,7 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<CatalogEntry> {
                 files.push(p);
             }
             for f in files {
-                if f.extension().is_some_and(|e| e == "gguf") {
+                if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
                     if let Some(e) = describe(&f) {
                         out.push(e);
                     }

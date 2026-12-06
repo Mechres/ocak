@@ -11,6 +11,77 @@ const MIN_AREA: i64 = 160_000;
 const MAX_PIXELS: i64 = 40 << 20;
 /// How many pages are looked at to find `max` page images (pages without one are skipped).
 const MAX_SCAN_PAGES: usize = 64;
+/// Largest decoded content stream / form XObject, and the sum over a document's streams (`check_streams`).
+const MAX_STREAM: u64 = 128 << 20;
+const MAX_TOTAL_STREAMS: u64 = 1 << 30;
+/// Most bytes of page images one document may hand to the model (they are cached, and base64 doubles them in the
+/// request): real scans are a few MB a page.
+const MAX_SCAN_BYTES: usize = 64 << 20;
+
+/// Decoded size of a Flate stream without keeping it: stops one byte past `limit`.
+fn flate_len(st: &Stream, limit: u64) -> u64 {
+    use std::io::Read;
+    let mut n = 0u64;
+    let mut buf = [0u8; 64 << 10];
+    let mut dec = flate2::read::ZlibDecoder::new(st.content.as_slice()).take(limit + 1);
+    while let Ok(k) = dec.read(&mut buf) {
+        if k == 0 {
+            break;
+        }
+        n += k as u64;
+    }
+    n
+}
+
+/// `Stream::decompressed_content` (which has no output limit: a few KB of Flate can inflate to gigabytes) after a
+/// bounded dry run. Only unfiltered and single-FlateDecode streams are decoded; chains are refused, since their
+/// inflated size cannot be checked without decoding the first stage.
+fn decoded(st: &Stream, limit: u64) -> Result<Vec<u8>, String> {
+    match st.filters() {
+        Err(_) => Ok(st.content.clone()),
+        Ok(f) if f.len() == 1 && f[0] == b"FlateDecode" => {
+            if flate_len(st, limit) > limit {
+                return Err(format!("a stream inflates to more than {} MiB", limit >> 20));
+            }
+            st.decompressed_content().map_err(|e| e.to_string())
+        }
+        Ok(_) => Err("the stream uses a filter chain that is not supported".into()),
+    }
+}
+
+/// Rejects a PDF with a stream (or streams in all) that inflates to an absurd size, before the text extractor, which
+/// inflates through lopdf without a limit, sees it.
+pub(super) fn check_streams(bytes: &[u8]) -> Result<(), String> {
+    let doc = std::panic::catch_unwind(|| Document::load_mem(bytes))
+        .map_err(|_| "the PDF could not be parsed".to_string())?
+        .map_err(|e| format!("the PDF could not be read ({e})"))?;
+    check_doc(&doc)
+}
+
+fn check_doc(doc: &Document) -> Result<(), String> {
+    let mut total = 0u64;
+    for obj in doc.objects.values() {
+        if let Object::Stream(st) = obj {
+            // Images are inflated only by `decoded`, under a limit from their declared size.
+            if st.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"Image") {
+                continue;
+            }
+            if let Ok(f) = st.filters() {
+                if f.len() == 1 && f[0] == b"FlateDecode" {
+                    let n = flate_len(st, MAX_STREAM);
+                    if n > MAX_STREAM {
+                        return Err(format!("a stream inflates to more than {} MiB", MAX_STREAM >> 20));
+                    }
+                    total += n;
+                    if total > MAX_TOTAL_STREAMS {
+                        return Err("the PDF inflates to more than 1 GiB of stream data".into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(super) struct PageImage {
     pub page: u32,
@@ -33,6 +104,7 @@ pub(super) fn scan(bytes: &[u8], max: usize) -> Result<Scan, String> {
     if doc.is_encrypted() {
         return Err("the PDF is encrypted".into());
     }
+    check_doc(&doc)?;
     let pages = doc.get_pages();
     let mut out = Vec::new();
     let mut first_err: Option<String> = None;
@@ -53,6 +125,9 @@ pub(super) fn scan(bytes: &[u8], max: usize) -> Result<Scan, String> {
     }
     if out.is_empty() {
         return Err(first_err.unwrap_or_else(|| "it has no text layer and no page images".into()));
+    }
+    if out.iter().map(|p| p.bytes.len()).sum::<usize>() > MAX_SCAN_BYTES {
+        return Err(format!("its page images add up to more than {} MiB", MAX_SCAN_BYTES >> 20));
     }
     Ok(Scan {
         pages: out,
@@ -117,7 +192,7 @@ fn painted<'a>(doc: &'a Document, resources: &[&'a Dictionary], content: &[u8], 
                     inner.push(r);
                 }
                 inner.extend(resources.iter().copied());
-                if let Ok(body) = st.decompressed_content() {
+                if let Ok(body) = decoded(st, MAX_STREAM) {
                     painted(doc, &inner, &body, depth + 1, out);
                 }
             }
@@ -212,8 +287,8 @@ fn image_file(doc: &Document, st: &Stream, w: i64, h: i64) -> Result<(Vec<u8>, &
     if w <= 0 || h <= 0 || w * h > MAX_PIXELS {
         return Err(format!("image of {w}x{h} pixels is out of range"));
     }
-    let data = st
-        .decompressed_content()
+    // Raw pixels: at most 4 components of 16 bits per pixel, plus slack for predictor rows.
+    let data = decoded(st, (w as u64 * h as u64 * 8 + (64 << 10)).min(MAX_STREAM * 2))
         .map_err(|e| format!("the pixel data could not be decoded ({e})"))?;
     Ok((raw_to_png(doc, st, w as usize, h as usize, &data)?, "image/png"))
 }
@@ -308,7 +383,7 @@ fn color_space(doc: &Document, o: &Object, depth: usize) -> Result<Cs, String> {
                         .ok_or_else(bad)? as usize;
                     let table = match a.get(3).and_then(|l| doc.dereference(l).ok()).map(|(_, o)| o) {
                         Some(Object::String(s, _)) => s.clone(),
-                        Some(Object::Stream(st)) => st.decompressed_content().map_err(|_| bad())?,
+                        Some(Object::Stream(st)) => decoded(st, 1 << 20).map_err(|_| bad())?,
                         _ => return Err(bad()),
                     };
                     Ok(Cs::Indexed(Box::new(base), table, hival))
@@ -521,5 +596,39 @@ mod tests {
             }
             let _ = scan(&good[..good.len() / 2], 8);
         }
+    }
+
+    /// A one-page-less PDF whose only stream is a Flate bomb of `n` zero bytes (a few hundred KB encoded).
+    fn pdf_with_inflating_stream(n: usize) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let zeros = vec![0u8; 1 << 20];
+        for _ in 0..n >> 20 {
+            enc.write_all(&zeros).unwrap();
+        }
+        let packed = enc.finish().unwrap();
+        let mut doc = Document::with_version("1.5");
+        let mut dict = Dictionary::new();
+        dict.set("Filter", "FlateDecode");
+        let id = doc.add_object(Stream::new(dict, packed));
+        let mut cat = Dictionary::new();
+        cat.set("Type", "Catalog");
+        cat.set("Bomb", Object::Reference(id));
+        let cat = doc.add_object(cat);
+        doc.trailer.set("Root", Object::Reference(cat));
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn inflating_streams_are_refused_before_they_are_expanded() {
+        let bomb = pdf_with_inflating_stream((MAX_STREAM as usize) + (8 << 20));
+        assert!(bomb.len() < 1 << 20, "the bomb itself is small: {} bytes", bomb.len());
+        let err = check_streams(&bomb).unwrap_err();
+        assert!(err.contains("inflates"), "{err}");
+        assert!(scan(&bomb, 8).is_err());
+        // The same shape under the limit is fine.
+        assert!(check_streams(&pdf_with_inflating_stream(8 << 20)).is_ok());
     }
 }

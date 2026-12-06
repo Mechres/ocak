@@ -14,10 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const HF: &str = "https://huggingface.co";
+/// A download that receives nothing for this long is given up (it resumes from the `.part` file).
+const STALL: Duration = Duration::from_secs(60);
 
 fn agent(timeout: Option<Duration>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_global(timeout)
         .user_agent("ocak")
         .build()
@@ -167,6 +170,24 @@ fn dest_name(repo: &str, path: &str) -> String {
         Some(rest) if !base.to_lowercase().contains(&model.to_lowercase()) => format!("mmproj-{model}{rest}"),
         _ => base,
     }
+}
+
+/// A file name that is safe to create in the models directory on every platform: no separators or drive prefixes
+/// (`\evil.gguf`, `C:\evil.gguf`), no control characters, not `.` / `..` or hidden, and not a Windows device name.
+fn safe_file_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 200
+        || name.starts_with('.')
+        || name.ends_with([' ', '.'])
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
 }
 
 /// The GGUF files of a repository: name, size, quant, kind (`model`, `mmproj`, `split`), already on disk or not.
@@ -347,9 +368,17 @@ pub(crate) fn start(st: &Arc<AppState>, repo: &str, paths: &[String]) -> Result<
             if files.iter().any(|f: &JobFile| f.path == path) {
                 continue;
             }
+            let name = dest_name(repo, &path);
+            if !safe_file_name(&name) {
+                return Err(format!("{path}: this file name cannot be saved safely"));
+            }
+            // Two files of different folders (`Q4/model.gguf`, `Q8/model.gguf`) would overwrite each other.
+            if files.iter().any(|f: &JobFile| f.name == name) {
+                return Err(format!("{path}: another chosen file would be saved under the same name ({name})"));
+            }
             files.push(JobFile {
-                name: dest_name(repo, &path),
-                dest: dir.join(dest_name(repo, &path)),
+                name: name.clone(),
+                dest: dir.join(&name),
                 path,
                 size,
                 sha256: sha,
@@ -469,11 +498,33 @@ fn run(st: &Arc<AppState>, job: &Arc<Job>) {
     tracing::info!(repo = %job.repo, models = n, "download finished, catalog rescanned");
 }
 
+fn file_sha256(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut r = std::fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = r.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(format!("{:x}", h.finalize()))
+}
+
 /// Downloads one file to `<dest>.part` (resuming a partial one), checks size and SHA-256, renames it into place.
 fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     if std::fs::metadata(&f.dest).ok().is_some_and(|m| m.len() == f.size) {
-        return Ok(()); // already downloaded
+        // Same size is not proof: a corrupt or different file of that size would never be fetched again. Hugging Face
+        // publishes the digest of GGUF files, so check it.
+        match &f.sha256 {
+            Some(want) if file_sha256(&f.dest).as_deref() != Some(want.as_str()) => {
+                let _ = std::fs::remove_file(&f.dest);
+            }
+            _ => return Ok(()), // already downloaded
+        }
     }
     if let Some(d) = f.dest.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -515,6 +566,20 @@ fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
             e => format!("download failed: {e}"),
         })?;
         let resumed = resp.status().as_u16() == 206;
+        if resumed {
+            // `bytes START-END/TOTAL`: appending anywhere but at `have` would corrupt the file.
+            let start = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes "))
+                .and_then(|v| v.split(['-', '/']).next())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            if start != Some(have) {
+                let _ = std::fs::remove_file(&part);
+                return Err("the server resumed at a different offset: start the download again".into());
+            }
+        }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -527,17 +592,45 @@ fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
             have = 0;
             hasher = Sha256::new();
         }
-        let mut body = resp.into_body().into_reader();
-        let mut buf = vec![0u8; 1 << 20];
+        // The body is read on a worker thread so a stalled connection fails after `STALL` instead of hanging this
+        // thread (and the single download slot) in a read that cannot be interrupted.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(2);
+        let mut reader = resp.into_body().into_reader();
+        std::thread::spawn(move || loop {
+            let mut buf = vec![0u8; 1 << 20];
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.truncate(n);
+                    if tx.send(Ok(buf)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        });
+        let mut stalled = 0u64;
         let mut tick = (Instant::now(), have);
         loop {
             if job.cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
-            let n = body.read(&mut buf).map_err(|e| format!("download interrupted: {e}"))?;
-            if n == 0 {
-                break;
-            }
+            let buf = match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(chunk) => chunk.map_err(|e| format!("download interrupted: {e}"))?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    stalled += 2;
+                    if stalled >= STALL.as_secs() {
+                        return Err("the connection stalled: start the download again to resume".into());
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            stalled = 0;
+            let n = buf.len();
             file.write_all(&buf[..n]).map_err(|e| format!("write failed: {e}"))?;
             hasher.update(&buf[..n]);
             have += n as u64;
@@ -708,7 +801,7 @@ pub(crate) fn restore(st: &AppState) {
             let (Some(name), Some(size)) = (f["name"].as_str(), f["size"].as_u64()) else {
                 continue;
             };
-            if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+            if !safe_file_name(name) {
                 continue;
             }
             files.push(JobFile {
@@ -759,6 +852,35 @@ pub(crate) fn restore(st: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names_cannot_leave_the_models_directory() {
+        for ok in ["model-Q4_K_M.gguf", "mmproj-F16.gguf", "gemma-3-4b-it-UD-Q4_K_XL.gguf", "a b.gguf"] {
+            assert!(safe_file_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden.gguf",
+            "\\evil.gguf",
+            "C:\\evil.gguf",
+            "C:evil.gguf",
+            "a/b.gguf",
+            "x\u{0}y.gguf",
+            "nul.gguf",
+            "COM1.gguf",
+            "lpt9.txt",
+            "trailing.",
+            "bad|name.gguf",
+            "q?.gguf",
+        ] {
+            assert!(!safe_file_name(bad), "{bad:?}");
+        }
+        // A remote path's last segment is what is checked: `dir/..` and backslash names are refused.
+        assert!(!safe_file_name(&dest_name("o/r", "dir/..")));
+        assert!(!safe_file_name(&dest_name("o/r", "dir/\\evil.gguf")));
+    }
 
     #[test]
     fn names_quants_and_repos() {

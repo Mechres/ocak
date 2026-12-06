@@ -98,6 +98,8 @@ pub(crate) fn clean_text(s: &str) -> String {
 pub(crate) const MAX_IMAGES: usize = 8;
 const MAX_ENCODED_BYTES: usize = 32 << 20;
 const MAX_PIXELS: u64 = 64 << 20;
+/// Longest side. A 1 x 20,000,000 image is within the pixel cap but its resize intermediates are gigabytes.
+const MAX_SIDE: u32 = 16384;
 
 pub(crate) fn is_image_part(p: &Value) -> bool {
     matches!(p.get("type").and_then(|t| t.as_str()), Some("image_url" | "image" | "input_image"))
@@ -298,8 +300,8 @@ pub(crate) fn decode_rgb(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let (w, h) = reader.into_dimensions().map_err(|e| format!("unsupported or corrupt image: {e}"))?;
-    if w == 0 || h == 0 || w as u64 * h as u64 > MAX_PIXELS {
-        return Err(format!("image of {w}x{h} pixels is out of range"));
+    if w == 0 || h == 0 || w as u64 * h as u64 > MAX_PIXELS || w.max(h) > MAX_SIDE {
+        return Err(format!("image of {w}x{h} pixels is out of range (at most {MAX_SIDE} on a side)"));
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -429,5 +431,18 @@ mod tests {
         let bad = vec![json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,@@@"}}]})];
         assert!(extract_images(&bad, false).is_err());
         assert!(decode_rgb(b"not an image").is_err());
+        // A needle of an image is within the pixel cap but its resize intermediates are huge: refused by side length.
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(1, MAX_SIDE + 1)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(png.len() < 1 << 20);
+        let e = decode_rgb(&png).unwrap_err();
+        assert!(e.contains("on a side"), "{e}");
+        let mut ok = Vec::new();
+        image::DynamicImage::new_rgb8(1, MAX_SIDE)
+            .write_to(&mut std::io::Cursor::new(&mut ok), image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_rgb(&ok).is_ok());
     }
 }

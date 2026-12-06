@@ -89,11 +89,11 @@ pub(crate) fn to_text(html: &str) -> String {
         }
         if !closing && SKIP.contains(&name.as_str()) && !tag.ends_with('/') {
             // Raw content up to the matching close tag (scripts may contain '<'); keep the title.
-            let lower = rest.to_ascii_lowercase();
-            let end = lower.find(&format!("</{name}")).unwrap_or(rest.len());
+            let end = find_ci(rest, &format!("</{name}")).unwrap_or(rest.len());
             if name == "head" {
-                if let (Some(a), Some(b)) = (lower.find("<title"), lower.find("</title")) {
-                    if let Some(gt) = rest[a..b].find('>') {
+                let head = &rest[..end];
+                if let (Some(a), Some(b)) = (find_ci(head, "<title"), find_ci(head, "</title")) {
+                    if let Some(gt) = rest.get(a..b).and_then(|t| t.find('>')) {
                         let t = unescape(rest[a + gt + 1..b].trim());
                         if !t.is_empty() {
                             title = Some(t);
@@ -130,6 +130,16 @@ pub(crate) fn to_text(html: &str) -> String {
     }
 }
 
+/// Byte offset of the first ASCII-case-insensitive match of `needle` (lowercase ASCII) in `hay`, without copying `hay`.
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    let first = n[0];
+    (0..=h.len() - n.len()).find(|&i| h[i].to_ascii_lowercase() == first && h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
 fn trim_line_end(out: &mut String) {
     while out.ends_with(' ') {
         out.pop();
@@ -148,5 +158,17 @@ mod tests {
             super::super::normalize(&t),
             "T & co\n\nHead\n\nOne bold word.\n\n- a\n- b\n\n1\t2\n\nx  y\n z"
         );
+    }
+
+    #[test]
+    fn many_skipped_tags_take_linear_time_and_uppercase_tags_work() {
+        let t = super::to_text("<HEAD><TITLE>Upper</TITLE><STYLE>x{}</STYLE></HEAD><BODY>kept</BODY>");
+        assert!(t.contains("Upper") && t.contains("kept") && !t.contains("x{}"), "{t:?}");
+        // 8 MB of back-to-back scripts: each skipped tag used to lowercase a copy of all the text after it.
+        let doc = format!("<body>{}end</body>", "<script>a<b</script>".repeat(400_000));
+        let start = std::time::Instant::now();
+        let t = super::to_text(&doc);
+        assert!(t.contains("end"));
+        assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     }
 }

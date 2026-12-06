@@ -774,6 +774,11 @@ pub fn preprocess_gemma(
     if w == 0 || h == 0 || rgb.len() != w * h * 3 {
         return Err(EngineError::Unsupported("empty or malformed image".into()));
     }
+    // The resize's horizontal pass holds target_width x source_height x 3 bytes (and a filter table of
+    // target x kernel size): bound the source so one request cannot ask for gigabytes.
+    if w.max(h) > 32768 || w as u64 * h as u64 > (256 << 20) {
+        return Err(EngineError::Unsupported(format!("image of {w}x{h} pixels is too large")));
+    }
     let (w2, h2, bicubic, centered) = if enc.kind == GemmaVisionKind::G3 {
         (enc.image_size, enc.image_size, false, true)
     } else {

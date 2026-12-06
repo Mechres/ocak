@@ -88,7 +88,10 @@ pub(crate) async fn ocak_delete(State(st): State<Arc<AppState>>, AxPath(id): AxP
     if !inside {
         return err(StatusCode::FORBIDDEN, "the file is outside the models directories".into());
     }
-    st.sleep_model(&entry.id).await;
+    // Hold the load lock from the unload to the end: a request that reloads the model in between would map files
+    // that are about to be unlinked.
+    let _load_guard = st.load_lock.lock().await;
+    st.sleep_model_locked(&entry.id).await;
     // A symlink is removed itself, never its target. A part already gone does not stop the others going.
     let mut failed = None;
     for f in &files {

@@ -15,6 +15,10 @@ use std::sync::Arc;
 /// Total size of the store; past it the least recently used attachments go.
 const STORE_CAP_BYTES: u64 = 4 << 30;
 
+/// Serializes stores (write + eviction): concurrent PUTs share the `.tmp` name of identical content, and one PUT's
+/// eviction must not remove the file another has just stored.
+static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn store_dir(st: &AppState) -> Option<PathBuf> {
     st.cfg.models_dirs.first().map(|d| d.join(".ocak-attachments"))
 }
@@ -27,6 +31,12 @@ fn valid_id(id: &str) -> bool {
 /// `keep` is never removed.
 fn evict(dir: &Path, cap: u64, keep: &str) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
+    // Stores are serialized, so a `.tmp` file here is what a crash or a failed write left behind.
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".tmp") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
         .filter_map(|e| e.ok())
         .filter(|e| valid_id(&e.file_name().to_string_lossy()))
@@ -63,6 +73,7 @@ pub(crate) async fn attachment_put(State(st): State<Arc<AppState>>, body: Bytes)
     }
     let r = tokio::task::spawn_blocking(move || -> std::io::Result<(String, usize)> {
         let id = format!("{:x}", Sha256::digest(&body));
+        let _store = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(&id);
         if path.is_file() {
@@ -72,8 +83,11 @@ pub(crate) async fn attachment_put(State(st): State<Arc<AppState>>, body: Bytes)
             }
         } else {
             let tmp = dir.join(format!("{id}.tmp"));
-            std::fs::write(&tmp, &body)?;
-            std::fs::rename(&tmp, &path)?;
+            let stored = std::fs::write(&tmp, &body).and_then(|_| std::fs::rename(&tmp, &path));
+            if let Err(e) = stored {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
         evict(&dir, STORE_CAP_BYTES, &id);
         Ok((id, body.len()))

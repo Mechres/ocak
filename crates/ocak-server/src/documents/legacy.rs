@@ -149,19 +149,30 @@ fn word_text(units: &[u16]) -> String {
     let mut out: Vec<u16> = Vec::with_capacity(units.len());
     // One entry per open field: true once its result part (after 0x14) has started.
     let mut fields: Vec<bool> = Vec::new();
+    // How many open fields are still in their code part: text is dropped while there is one (a count, not a scan of
+    // `fields` per character, which is quadratic on deeply nested fields).
+    let mut in_code = 0usize;
     let mut prev = 0u16;
     for &u in units {
         match u {
-            0x13 => fields.push(false),
+            0x13 => {
+                fields.push(false);
+                in_code += 1;
+            }
             0x14 => {
                 if let Some(r) = fields.last_mut() {
+                    if !*r {
+                        in_code -= 1;
+                    }
                     *r = true;
                 }
             }
             0x15 => {
-                fields.pop();
+                if fields.pop() == Some(false) {
+                    in_code -= 1;
+                }
             }
-            _ if fields.iter().any(|&in_result| !in_result) => {}
+            _ if in_code > 0 => {}
             0x0B..=0x0D => out.push(b'\n' as u16),
             0x07 if prev == 0x07 => {
                 if out.last() == Some(&(b'\t' as u16)) {
@@ -838,5 +849,25 @@ mod tests {
                 let _ = text(&bad);
             }
         }
+    }
+
+    #[test]
+    fn deeply_nested_fields_are_linear_and_keep_their_results() {
+        // field(code) result -> "code" dropped, "result" kept
+        let u: Vec<u16> = [0x13u16]
+            .iter()
+            .copied()
+            .chain("HYPERLINK".encode_utf16())
+            .chain([0x14])
+            .chain("shown".encode_utf16())
+            .chain([0x15])
+            .collect();
+        assert_eq!(word_text(&u), "shown");
+        // 2M unclosed nested fields followed by text: dropped, in time
+        let mut v = vec![0x13u16; 2_000_000];
+        v.extend("x".repeat(500_000).encode_utf16());
+        let start = std::time::Instant::now();
+        assert_eq!(word_text(&v), "");
+        assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     }
 }
