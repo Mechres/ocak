@@ -279,7 +279,15 @@ pub(crate) struct Downloads {
     slot: Mutex<()>,
 }
 
+/// Free bytes on the file system holding `dir` (an existing ancestor). Unix only; elsewhere the space check is skipped
+/// (a full disk still fails the download with a write error).
+#[cfg(not(unix))]
+fn free_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
 /// Free bytes on the file system holding `dir` (an existing ancestor).
+#[cfg(unix)]
 fn free_bytes(dir: &Path) -> Option<u64> {
     let mut p = dir;
     while !p.exists() {
