@@ -134,7 +134,9 @@ it in the message as `<document name="...">...</document>`, so native and bridge
 tables, XLSX as `[sheet NAME]` blocks of tab-separated rows with stored values, PPTX as `[slide N]` blocks with speaker
 notes) and the OpenDocument equivalents (ODT, ODS, ODP); EPUB (chapters in reading order); RTF (code pages, Unicode);
 HTML (converted to readable text); UTF-8 / UTF-16 text files (plain text, Markdown, CSV, JSON, source code...). Legacy
-binary `.doc` / `.xls` / `.ppt` files are a 400 asking for the current format. Up to 32 MiB and 2 million characters per document, 16 per request;
+binary Office files (Word / Excel / PowerPoint 97-2003: `.doc` text with fields resolved and tables as tab-separated
+rows, `.xls` as `[sheet NAME]` blocks, `.ppt` as `[slide N]` blocks with notes) are read too; Word 6 / Excel 5 files
+and password-protected ones are a 400 saying so. Up to 32 MiB and 2 million characters per document, 16 per request;
 uploaded file ids and URLs are refused. A 250-page PDF extracts in under a second; extracted text is cached per file, so
 a conversation that resends it pays once. The document still has to fit the context window.
 

@@ -7,8 +7,10 @@
 //!   blocks with speaker notes); OpenDocument ODT / ODS / ODP the same way; EPUB chapters in reading order.
 //! - RTF (code pages and Unicode escapes), HTML (to readable text).
 //! - Text: UTF-8 (BOM or not) or UTF-16 with a BOM: plain text, Markdown, CSV, JSON, source code.
-//! - Legacy binary Office files (`.doc` / `.xls` / `.ppt`) are refused with a hint to save them in the current format.
+//! - Legacy binary Office files: Word 97-2003 `.doc`, Excel 97-2003 `.xls` (`[sheet NAME]` blocks), PowerPoint
+//!   97-2003 `.ppt` (`[slide N]` blocks with notes). Older (Word 6 / Excel 5) and encrypted ones are refused with a hint.
 mod html;
+mod legacy;
 mod office;
 mod rtf;
 mod xml;
@@ -94,9 +96,10 @@ pub(crate) fn extract(name: &str, bytes: &[u8]) -> Result<String, String> {
     } else if bytes.starts_with(b"PK\x03\x04") {
         zipped_text(bytes).map_err(|e| format!("{name}: {e}"))?
     } else if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
-        return Err(format!(
-            "{name}: legacy binary Office format (.doc / .xls / .ppt): save it as .docx / .xlsx / .pptx (or PDF) and attach that"
-        ));
+        // Like the PDF parser, the readers index into untrusted records: contain a panic as an error.
+        std::panic::catch_unwind(|| legacy::text(bytes))
+            .map_err(|_| format!("{name}: the file could not be parsed"))?
+            .map_err(|e| format!("{name}: {e}"))?
     } else if bytes.starts_with(b"{\\rtf") {
         rtf::to_text(bytes)
     } else {
@@ -302,6 +305,20 @@ pub(crate) fn expand_documents(messages: &mut [Value]) -> Result<usize, String> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn legacy_office_files_are_read_through_extract() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/office");
+        let doc = extract("old report.doc", &std::fs::read(dir.join("sample.doc")).unwrap()).unwrap();
+        assert!(doc.starts_with("<document name=\"old report.doc\">\nQuarterly report\n"), "{doc}");
+        let xls = extract("data.xls", &std::fs::read(dir.join("sample.xls")).unwrap()).unwrap();
+        assert!(xls.contains("[sheet Sales]\nRegion\tUnits"), "{xls}");
+        let ppt = extract("deck.ppt", &std::fs::read(dir.join("sample.ppt")).unwrap()).unwrap();
+        assert!(ppt.contains("[slide 2]\nSecond slide"), "{ppt}");
+        // A compound file that is none of the three (and a truncated one) is an error naming the file.
+        let e = extract("x.doc", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 truncated").unwrap_err();
+        assert!(e.starts_with("x.doc: "), "{e}");
+    }
 
     /// A DOCX holding `document.xml` (stored or deflated).
     fn docx(xml: &str, deflate: bool) -> Vec<u8> {

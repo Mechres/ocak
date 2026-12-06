@@ -93,7 +93,7 @@ fn col_of(r: &str) -> Option<usize> {
     )
 }
 
-fn push_row(out: &mut String, cells: &mut Vec<(usize, String)>) {
+pub(super) fn push_row(out: &mut String, cells: &mut Vec<(usize, String)>) {
     while cells.last().is_some_and(|(_, v)| v.trim().is_empty()) {
         cells.pop();
     }
