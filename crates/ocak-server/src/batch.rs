@@ -169,14 +169,23 @@ impl BatchCoordinator {
                 continue; // the client gave up while the job was queued
             }
             let target_model = first_job.model_id.clone();
+            // `ensure_native` releases the load lock before this thread takes the engine lock again, so
+            // a request for another model (or the idle watchdog) can swap or unload the model in
+            // between. Load again instead of failing the request: each round either finds the model
+            // resident or loads it, and a swap that outpaces us several times in a row is reported.
             let mut guard = st.native.blocking_lock();
-            if guard.as_ref().map(|a| a.id.as_str()) != Some(target_model.as_str()) {
+            let mut attempts = 0;
+            while guard.as_ref().map(|a| a.id.as_str()) != Some(target_model.as_str()) && attempts < 5 {
+                attempts += 1;
                 drop(guard);
                 if let Some(entry) = st.find_model(&target_model) {
                     if let Err(e) = tokio::runtime::Handle::current().block_on(st.ensure_native(&entry)) {
                         let _ = first_job.done_tx.send(Err(e));
-                        continue;
+                        continue 'serve;
                     }
+                } else {
+                    guard = st.native.blocking_lock();
+                    break;
                 }
                 guard = st.native.blocking_lock();
             }
