@@ -111,6 +111,8 @@ impl GemmaAudioEncoder {
         let kind = Self::kind_of(&g).ok_or_else(|| EngineError::Unsupported("mmproj has no Gemma 4 audio encoder".into()))?;
         let proj = Lin::load(&g, "mm.a.input_projection", true)?;
         if kind == GemmaAudioKind::Raw {
+            // One embedding per 640-sample frame.
+            proj.check("the audio input projection", 640, None)?;
             return Ok(Self {
                 g,
                 kind,
@@ -170,9 +172,9 @@ impl GemmaAudioEncoder {
             c_in = conv_ch[i];
         }
         let in_proj = Lin::load(&g, "a.input_projection", true)?;
-        if in_proj.out_width() != n_embd {
-            return Err(EngineError::Unsupported("gemma4a: input projection width".into()));
-        }
+        // The two stride-2 convolutions leave `f_len` mel positions of `conv_ch[1]` channels per frame.
+        let f_len = (((n_mel - 1) / 2 + 1) - 1) / 2 + 1;
+        in_proj.check("the input projection", conv_ch[1] * f_len, Some(n_embd))?;
         let hd = n_embd / n_head;
         let mut blocks = Vec::with_capacity(n_blk);
         for i in 0..n_blk {
@@ -222,6 +224,57 @@ impl GemmaAudioEncoder {
             None
         };
         let soft_emb_norm = opt_f32(&g, "mm.a.soft_emb_norm.weight")?;
+        // Every tensor must have the width the metadata promises: a mismatched or damaged projector would otherwise
+        // slice out of bounds (CPU) or read past a buffer (GPU) when it encodes.
+        let d = n_embd;
+        let want = |what: &str, v: &[f32], n: usize| -> Result<(), EngineError> {
+            if v.len() == n {
+                Ok(())
+            } else {
+                Err(EngineError::Unsupported(format!(
+                    "gemma4a: {what} has {} values, expected {n}",
+                    v.len()
+                )))
+            }
+        };
+        for (i, b) in blocks.iter().enumerate() {
+            for (what, v) in [
+                ("ffn_norm", &b.ffn_norm),
+                ("ffn_post_norm", &b.ffn_post),
+                ("attn_pre_norm", &b.attn_pre),
+                ("attn_post_norm", &b.attn_post),
+                ("conv_norm", &b.conv_pre),
+                ("norm_conv", &b.conv_post),
+                ("ffn_norm_1", &b.ffn_norm1),
+                ("ffn_post_norm_1", &b.ffn_post1),
+                ("ln2", &b.out_norm),
+            ] {
+                want(&format!("block {i} {what}"), v, d)?;
+            }
+            for (what, l) in [
+                ("attn_q", &b.q),
+                ("attn_k", &b.k),
+                ("attn_v", &b.v),
+                ("attn_out", &b.o),
+                ("attn_k_rel", &b.k_rel),
+                ("conv_pw2", &b.pw2),
+            ] {
+                l.check(&format!("block {i} {what}"), d, Some(d))?;
+            }
+            b.pw1.check(&format!("block {i} conv_pw1"), d, Some(2 * d))?;
+            let f = b.ffn_up.check(&format!("block {i} ffn_up"), d, None)?;
+            b.ffn_down.check(&format!("block {i} ffn_down"), f, Some(d))?;
+            let f1 = b.ffn_up1.check(&format!("block {i} ffn_up_1"), d, None)?;
+            b.ffn_down1.check(&format!("block {i} ffn_down_1"), f1, Some(d))?;
+        }
+        let out_w = match &out_proj {
+            Some(l) => l.check("the output projection", d, None)?,
+            None => d,
+        };
+        if let Some(v) = &soft_emb_norm {
+            want("soft_emb_norm", v, out_w)?;
+        }
+        proj.check("the audio input projection", out_w, None)?;
         let (mel_filters, window, cos, sin) = mel_tables(n_mel);
         Ok(Self {
             g,

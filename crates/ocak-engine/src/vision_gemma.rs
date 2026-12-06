@@ -85,6 +85,27 @@ impl Lin {
         })
     }
 
+    /// (input width, output width).
+    pub(crate) fn dims(&self) -> (usize, usize) {
+        match &self.w {
+            LinW::Gguf(t) => (t.n_cols(), t.n_rows()),
+            LinW::Dense { k, m, .. } => (*k, *m),
+        }
+    }
+
+    /// Checks the input width (and the output width when given) and the bias length; returns the output width. A
+    /// projector file whose tensors do not match its metadata would otherwise slice out of bounds while encoding.
+    pub(crate) fn check(&self, what: &str, k: usize, m: Option<usize>) -> Result<usize, EngineError> {
+        let (ck, cm) = self.dims();
+        if ck != k || cm == 0 || m.is_some_and(|m| m != cm) || self.b.as_ref().is_some_and(|b| b.len() != cm) {
+            return Err(EngineError::Unsupported(format!(
+                "gemma projector: {what} is {ck}x{cm}, expected {k}x{}",
+                m.map_or("?".to_string(), |m| m.to_string())
+            )));
+        }
+        Ok(cm)
+    }
+
     pub fn out_width(&self) -> usize {
         match &self.w {
             LinW::Gguf(t) => t.n_rows(),
@@ -266,6 +287,54 @@ impl GemmaVisionEncoder {
         {
             return Err(EngineError::Unsupported("gemma vision: Q/K norms are not per head".into()));
         }
+        // Every tensor must have the width the metadata promises: a mismatched or damaged projector would otherwise
+        // slice out of bounds (CPU) or read past a buffer (GPU) when it encodes.
+        let want = |what: String, v: &[f32], n: usize| -> Result<(), EngineError> {
+            if v.len() == n {
+                Ok(())
+            } else {
+                Err(EngineError::Unsupported(format!(
+                    "gemma vision: {what} has {} values, expected {n}",
+                    v.len()
+                )))
+            }
+        };
+        let per_pos = if kind == GemmaVisionKind::G3 { n_embd } else { 2 * n_embd };
+        if n_pos == 0 || pos.len() != n_pos * per_pos {
+            return Err(EngineError::Unsupported(
+                "gemma vision: position table does not match the width".into(),
+            ));
+        }
+        if let Some(b) = &patch_b {
+            want("patch bias".into(), b, n_embd)?;
+        }
+        let mut ffn = None;
+        for (i, b) in blocks.iter().enumerate() {
+            want(format!("block {i} ln1"), &b.ln1_w, n_embd)?;
+            want(format!("block {i} ln2"), &b.ln2_w, n_embd)?;
+            for (what, v) in [
+                ("ln1 bias", &b.ln1_b),
+                ("ln2 bias", &b.ln2_b),
+                ("attn post norm", &b.attn_post),
+                ("ffn post norm", &b.ffn_post),
+            ] {
+                if let Some(v) = v {
+                    want(format!("block {i} {what}"), v, n_embd)?;
+                }
+            }
+            for (what, l) in [("attn_q", &b.q), ("attn_k", &b.k), ("attn_v", &b.v), ("attn_out", &b.o)] {
+                l.check(&format!("block {i} {what}"), n_embd, Some(n_embd))?;
+            }
+            let f = b.up.check(&format!("block {i} ffn_up"), n_embd, None)?;
+            if let Some(gate) = &b.gate {
+                gate.check(&format!("block {i} ffn_gate"), n_embd, Some(f))?;
+            }
+            b.down.check(&format!("block {i} ffn_down"), f, Some(n_embd))?;
+            // The GPU encoder sizes its FFN buffers from one block.
+            if *ffn.get_or_insert(f) != f {
+                return Err(EngineError::Unsupported("gemma vision: blocks have different FFN widths".into()));
+            }
+        }
         let post_ln = match (opt_f32(&g, "v.post_ln.weight")?, opt_f32(&g, "v.post_ln.bias")?) {
             (Some(w), Some(b)) => Some((w, b)),
             _ => None,
@@ -301,6 +370,31 @@ impl GemmaVisionEncoder {
         } else {
             Lin::load(&g, "mm.input_projection", clamped)?
         };
+        if let Some((w, b)) = &post_ln {
+            want("post_ln weight".into(), w, n_embd)?;
+            want("post_ln bias".into(), b, n_embd)?;
+        }
+        // The first norm runs over the raw patch pixels, the other two over the embedding.
+        for (i, (w, b)) in patch_norms.iter().enumerate() {
+            let n = if i == 0 { taps } else { n_embd };
+            want(format!("patch norm {i} weight"), w, n)?;
+            want(format!("patch norm {i} bias"), b, n)?;
+        }
+        let (soft_emb_norm, std_bias, std_scale) = (
+            opt_f32(&g, "mm.soft_emb_norm.weight")?,
+            opt_f32(&g, "v.std_bias")?,
+            opt_f32(&g, "v.std_scale")?,
+        );
+        for (what, v) in [
+            ("soft_emb_norm", &soft_emb_norm),
+            ("std_bias", &std_bias),
+            ("std_scale", &std_scale),
+        ] {
+            if let Some(v) = v {
+                want(what.into(), v, n_embd)?;
+            }
+        }
+        proj.check("the input projection", n_embd, None)?;
         Ok(Self {
             kind,
             n_embd,
@@ -316,9 +410,9 @@ impl GemmaVisionEncoder {
             blocks,
             post_ln,
             patch_norms,
-            soft_emb_norm: opt_f32(&g, "mm.soft_emb_norm.weight")?,
-            std_bias: opt_f32(&g, "v.std_bias")?,
-            std_scale: opt_f32(&g, "v.std_scale")?,
+            soft_emb_norm,
+            std_bias,
+            std_scale,
             proj,
             image_size,
             g,
@@ -870,6 +964,48 @@ mod tests {
         // A square image of the target size passes through unchanged.
         let sq = (0..16 * 16 * 3).map(|i| (i % 251) as u8).collect::<Vec<_>>();
         assert_eq!(pad_to_square(&sq, 16, 16, 16), sq);
+    }
+
+    /// Every real projector passes the load-time shape checks (skips without the files), and a mismatched layer is
+    /// refused by name.
+    #[test]
+    fn projectors_pass_shape_validation_and_mismatches_are_refused() {
+        let l = Lin {
+            w: LinW::Dense {
+                w: vec![0.0; 6],
+                k: 3,
+                m: 2,
+            },
+            b: Some(vec![0.0; 2]),
+            clamp: None,
+        };
+        assert_eq!(l.check("x", 3, None).unwrap(), 2);
+        assert_eq!(l.check("x", 3, Some(2)).unwrap(), 2);
+        assert!(l.check("x", 4, None).unwrap_err().to_string().contains("expected 4x?"));
+        assert!(l.check("x", 3, Some(5)).is_err());
+        let bad_bias = Lin {
+            b: Some(vec![0.0; 3]),
+            ..l
+        };
+        assert!(bad_bias.check("x", 3, Some(2)).is_err());
+
+        let home = std::env::var("HOME").unwrap_or_default();
+        let dir = std::path::PathBuf::from(home).join("models/gemma-mmproj");
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut seen = 0;
+        for e in rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "gguf")) {
+            let g = Arc::new(GgufFile::open(e.path()).unwrap());
+            if GemmaVisionEncoder::kind_of(&g).is_some() {
+                GemmaVisionEncoder::load(e.path()).unwrap_or_else(|er| panic!("{}: {er}", e.path().display()));
+                seen += 1;
+            }
+            if crate::audio_gemma::GemmaAudioEncoder::kind_of(&g).is_some() {
+                crate::audio_gemma::GemmaAudioEncoder::from_gguf(Arc::clone(&g))
+                    .unwrap_or_else(|er| panic!("{}: {er}", e.path().display()));
+                seen += 1;
+            }
+        }
+        eprintln!("validated {seen} projector encoders");
     }
 
     /// Gemma 4 sizes keep the aspect ratio within [70, cap] tokens of 48x48 pixels; the Pillow resize keeps a
