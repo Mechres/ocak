@@ -992,3 +992,96 @@ fn gemma4_template_renders_native_tool_turns() {
     // The turn is left open after the tool result so the model continues it.
     assert!(!prompt.trim_end().ends_with("<turn|>"), "{prompt}");
 }
+
+fn tiny_gguf(path: &std::path::Path) {
+    let mut b = b"GGUF".to_vec();
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes()); // tensors
+    b.extend_from_slice(&1u64.to_le_bytes()); // kv
+    b.extend_from_slice(&20u64.to_le_bytes());
+    b.extend_from_slice(b"general.architecture");
+    b.extend_from_slice(&8u32.to_le_bytes());
+    b.extend_from_slice(&5u64.to_le_bytes());
+    b.extend_from_slice(b"llama");
+    std::fs::write(path, b).unwrap();
+}
+
+#[tokio::test]
+async fn delete_model_removes_only_the_exact_file() {
+    let dir = std::env::temp_dir().join(format!("ocak-delete-model-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("solo")).unwrap();
+    tiny_gguf(&dir.join("alpha-7b.gguf"));
+    tiny_gguf(&dir.join("solo").join("beta.gguf"));
+    std::fs::write(dir.join("notes.txt"), "keep").unwrap();
+    let cfg = ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    };
+    let app = build_router(AppState::new(cfg));
+    // A prefix or substring is not an id.
+    let (st, _) = call(&app, "DELETE", "/v1/ocak/models/alpha", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(dir.join("alpha-7b.gguf").exists());
+    let (st, body) = call(&app, "DELETE", "/v1/ocak/models/alpha-7b", None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(!dir.join("alpha-7b.gguf").exists());
+    assert!(dir.join("notes.txt").exists());
+    let (st, _) = call(&app, "DELETE", "/v1/ocak/models/alpha-7b", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // A model alone in a subfolder takes the folder along; the models directory stays.
+    let (st, _) = call(&app, "DELETE", "/v1/ocak/models/beta.gguf", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!dir.join("solo").exists() && dir.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn document_estimate_counts_without_loading_the_model() {
+    use base64::Engine as _;
+    let dir = std::env::temp_dir().join(format!("ocak-doc-estimate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf")); // no vocabulary: the estimate falls back to chars / 4
+    let cfg = ServerConfig {
+        models_dirs: vec![dir.clone()],
+        max_ctx: 4096,
+        ..Default::default()
+    };
+    let app = build_router(AppState::new(cfg));
+    let data = format!(
+        "data:text/plain;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode("x".repeat(400))
+    );
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/ocak/documents/estimate",
+        Some(json!({ "model": "tiny", "filename": "a.txt", "file_data": data })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    // The extracted text carries a short filename header on top of the 400 characters.
+    let chars = v["chars"].as_u64().unwrap();
+    assert!((400..460).contains(&chars), "{chars}");
+    assert_eq!((v["tokens"].as_u64(), v["context"].as_u64()), (Some(chars / 4), Some(4096)));
+    assert_eq!((v["exact"].as_bool(), v["context_is_loaded"].as_bool()), (Some(false), Some(false)));
+    let (st, _) = call(
+        &app,
+        "POST",
+        "/v1/ocak/documents/estimate",
+        Some(json!({ "model": "nope", "filename": "a.txt", "file_data": data })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = call(
+        &app,
+        "POST",
+        "/v1/ocak/documents/estimate",
+        Some(json!({ "model": "tiny", "filename": "a.txt", "file_data": "data:text/plain;base64,@@@" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&dir);
+}

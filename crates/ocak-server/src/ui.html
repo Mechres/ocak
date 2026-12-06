@@ -228,9 +228,12 @@
   #attachRow:empty { display:none; }
   .chip { display:inline-flex; align-items:center; gap:6px; padding:4px 4px 4px 10px; border:1px solid var(--border); border-radius:10px; font-size:12.5px; background:var(--card); color:var(--fg); }
   .chip .ic { color:var(--acc); }
+  .chip.warn { border-color:var(--warn); }
+  .chip.warn .len { color:var(--warn); }
   .chip .len { color:var(--faint); font-family:var(--mono); font-size:11.5px; }
   .msg.user .chip { padding-right:10px; max-width:82%; }
   .msg.user .chip > span:nth-child(2) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .acts button.del.armed { color:var(--err); border-color:var(--err); }
   .hint { max-width:800px; margin:7px auto 0; font-size:11.5px; color:var(--faint); display:flex; justify-content:space-between; gap:8px; padding:0 6px; }
   #status { color:var(--mut); }
 
@@ -623,14 +626,41 @@ function renderModelTable() {
     if (m.is_mmproj) c1.append(el('span', 'tag', companion(m)));
     else c1.append(el('span', 'pill ' + String(m.residency).replace(/[^A-Za-z0-9_-]/g, ''), RESIDENCY[m.residency] || m.residency));
     const c2 = el('td');
-    if (!m.is_mmproj) { const a = el('div', 'acts'); const ld = btn('Load', m.id, 'load'), ul = btn('Unload', m.id, 'sleep');
+    const a = el('div', 'acts');
+    if (!m.is_mmproj) {
+      const ld = btn('Load', m.id, 'load'), ul = btn('Unload', m.id, 'sleep');
       ld.disabled = m.residency === 'active_gpu'; ul.disabled = m.residency !== 'active_gpu';
-      a.append(ld, ul); c2.append(a); }
+      a.append(ld, ul);
+    }
+    a.append(deleteButton(m));
+    c2.append(a);
     tr.append(c1, c2);
     return tr;
   }));
 }
 $('sortReset').onclick = () => { dashSort.k = null; dashSort.dir = 1; tableSig = ''; renderModelTable(); };
+// Two clicks (the second within 4 s) delete the file from disk; a loaded model has to be unloaded first.
+function deleteButton(m) {
+  const b = el('button', 'del', 'Delete');
+  b.title = 'Delete ' + m.id + '.gguf (' + gi(m.size_bytes) + ') from disk';
+  b.disabled = m.residency === 'active_gpu';
+  if (b.disabled) b.title = 'Unload the model before deleting it';
+  let armed = null;
+  b.onclick = async () => {
+    if (!armed) {
+      b.textContent = 'Delete ' + gi(m.size_bytes) + '?'; b.classList.add('armed');
+      armed = setTimeout(() => { armed = null; b.textContent = 'Delete'; b.classList.remove('armed'); }, 4000);
+      return;
+    }
+    clearTimeout(armed); armed = null; b.disabled = true; b.textContent = 'Deleting…';
+    try {
+      const r = await fetch('/v1/ocak/models/' + encodeURIComponent(m.id), { method: 'DELETE', headers: authHeaders() });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error((j.error && j.error.message) || 'HTTP ' + r.status); }
+      $('status').textContent = m.id + ' deleted';
+    } catch (e) { $('status').textContent = 'Could not delete ' + m.id + ': ' + e.message; b.disabled = false; b.textContent = 'Delete'; b.classList.remove('armed'); }
+  };
+  return b;
+}
 async function modelAction(id, op) {
   await fetch('/v1/ocak/models/' + encodeURIComponent(id) + '/' + op, { method: 'POST', headers: authHeaders() });
 }
@@ -736,7 +766,7 @@ function showModel() {
 }
 function imageOk() { const info = modelInfo(); return !info || !Array.isArray(info.modalities) || info.modalities.includes('image'); }
 function audioOk() { const info = modelInfo(); return !info || !Array.isArray(info.modalities) || info.modalities.includes('audio'); }
-function pickModel(id) { settings.model = id; saveSettings(); showModel(); closeModelMenu(); $('input').focus(); }
+function pickModel(id) { settings.model = id; saveSettings(); showModel(); closeModelMenu(); estimateAll(); $('input').focus(); }
 let menuQuery = '';
 function modelItem(m) {
     const b = el('button', 'mi' + (m.id === settings.model ? ' on' : ''));
@@ -1143,14 +1173,50 @@ async function addFiles(files) {
     if (f.size > MAX_DOC_BYTES) { $('status').textContent = f.name + ': larger than 32 MB'; continue; }
     const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); }).catch(() => null);
     if (!dataUrl) { $('status').textContent = f.name + ': could not be read'; continue; }
-    pending.push({ kind: 'doc', name: f.name, size: f.size, dataUrl });
+    const d = { kind: 'doc', name: f.name, size: f.size, dataUrl };
+    pending.push(d);
     renderAttach();
+    estimateDoc(d);
   }
+}
+// The server extracts the document and counts its tokens with the model's tokenizer (the text is cached there, so the
+// send that follows does not extract twice). Asked again when the model changes: tokenizers and contexts differ.
+const fmtTok = n => n >= 10000 ? (n / 1000).toFixed(0) + 'k' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
+async function estimateDoc(d) {
+  const model = settings.model;
+  if (!model) return;
+  d.est = null; d.estError = null;
+  try {
+    const r = await fetch('/v1/ocak/documents/estimate', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ model, filename: d.name, file_data: d.dataUrl }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((j.error && j.error.message) || 'HTTP ' + r.status);
+    if (model === settings.model) d.est = j;
+  } catch (e) { d.estError = e.message; }
+  renderAttach();
+}
+function estimateAll() { for (const d of pending) if (d.kind === 'doc') estimateDoc(d); }
+// Tokens the attached documents add against the context (documents together; earlier turns are not counted).
+function docBudget() {
+  const ests = pending.filter(d => d.kind === 'doc' && d.est).map(d => d.est);
+  if (!ests.length) return null;
+  const tokens = ests.reduce((n, e) => n + e.tokens, 0), context = Math.min(...ests.map(e => e.context));
+  return { tokens, context, loaded: ests.every(e => e.context_is_loaded) };
 }
 function docChip(d, note) {
   const chip = el('span', 'chip doc');
   const ic = el('span', 'ic'); ic.append(icon('doc'));
-  chip.append(ic, el('span', null, d.name), el('span', 'len', fmtBytes(d.size || 0) + (note || '')));
+  let info = fmtBytes(d.size || 0);
+  if (d.est) {
+    info += ' · ' + (d.est.exact ? '' : '~') + fmtTok(d.est.tokens) + ' tok';
+    if (d.est.tokens >= d.est.context * 0.9) {
+      chip.classList.add('warn');
+      chip.title = d.est.tokens >= d.est.context
+        ? 'Too long: about ' + d.est.tokens + ' tokens, the context is ' + d.est.context + (d.est.context_is_loaded ? '' : ' at most')
+        : 'Nearly fills the ' + d.est.context + ' token context';
+    }
+  } else if (d.estError) { chip.title = 'Could not read the document: ' + d.estError; chip.classList.add('warn'); }
+  chip.append(ic, el('span', null, d.name), el('span', 'len', info + (note || '')));
   return chip;
 }
 function fmtTime(s) { return Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
@@ -1531,6 +1597,11 @@ function submit() {
   if (rec) { $('status').textContent = 'Stop the recording first'; return; }
   const text = $('input').value.trim();
   if (!text && !pending.length) return;
+  const b = docBudget();
+  if (b && b.tokens >= b.context) {
+    $('status').textContent = 'The attached documents are about ' + b.tokens + ' tokens; ' + settings.model + (b.loaded ? ' has a context of ' : ' takes at most ') + b.context + '. Remove or shorten one.';
+    return;
+  }
   const clips = pending; pending = []; renderAttach();
   $('input').value = ''; autosize();
   send(text, clips);

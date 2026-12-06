@@ -64,6 +64,87 @@ pub(crate) async fn ocak_sleep(State(st): State<Arc<AppState>>, AxPath(id): AxPa
     Json(json!({ "status": "warm_sleep", "model": entry.id })).into_response()
 }
 
+/// Deletes a model file from disk (`DELETE /v1/ocak/models/{id}`). The id must match exactly (no substring
+/// lookup, which could pick another file), the model is unloaded first, and only `.gguf` files inside a
+/// configured models directory are removed. Projectors and MTP heads are separate files and stay.
+pub(crate) async fn ocak_delete(State(st): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
+    let err = |code: StatusCode, msg: String| (code, Json(json!({ "error": { "message": msg } }))).into_response();
+    let clean = id.trim_end_matches(".gguf");
+    let Some(entry) = st.catalog().iter().find(|e| e.id == clean).cloned() else {
+        return err(StatusCode::NOT_FOUND, format!("unknown model '{id}'"));
+    };
+    let inside = entry.path.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
+        && std::fs::canonicalize(entry.path.parent().unwrap_or(&entry.path)).is_ok_and(|parent| {
+            st.cfg
+                .models_dirs
+                .iter()
+                .filter_map(|d| std::fs::canonicalize(d).ok())
+                .any(|d| parent.starts_with(d))
+        });
+    if !inside {
+        return err(StatusCode::FORBIDDEN, "the file is outside the models directories".into());
+    }
+    st.sleep_model(&entry.id).await;
+    // A symlink is removed itself, never its target.
+    match std::fs::remove_file(&entry.path) {
+        Ok(()) => {
+            // A model that sat alone in its own subfolder takes the folder with it (never a models directory itself,
+            // never a folder that still holds files: remove_dir fails on those).
+            if let Some(parent) = entry.path.parent() {
+                if !st.cfg.models_dirs.iter().any(|d| d == parent) {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+            st.rescan();
+            tracing::info!(model = %entry.id, path = %entry.path.display(), "model file deleted");
+            Json(json!({ "status": "deleted", "model": entry.id, "freed_bytes": entry.size_bytes })).into_response()
+        }
+        Err(e) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not delete {}: {e}", entry.path.display()),
+        ),
+    }
+}
+
+/// `POST /v1/ocak/documents/estimate` `{ model, filename, file_data }`: extracts the document the way a chat request
+/// would and counts its tokens with the model's tokenizer, so the web UI can warn before a send that cannot fit.
+/// `context` is the loaded model's served context, or for a model on disk the configured limit capped by its training
+/// context (the real one is clamped to the free VRAM when it loads).
+pub(crate) async fn ocak_doc_estimate(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Response {
+    let err = |code: StatusCode, msg: String| (code, Json(json!({ "error": { "message": msg } }))).into_response();
+    let Some(entry) = req.get("model").and_then(|m| m.as_str()).and_then(|m| st.find_model(m)) else {
+        return err(StatusCode::NOT_FOUND, "unknown model".into());
+    };
+    let mut messages = vec![json!({ "role": "user", "content": [ {
+        "type": "file",
+        "file": { "filename": req.get("filename").cloned().unwrap_or(json!("document")), "file_data": req.get("file_data").cloned().unwrap_or(Value::Null) }
+    } ] })];
+    if let Err(e) = crate::documents::expand_documents_async(&mut messages).await {
+        return err(StatusCode::BAD_REQUEST, e);
+    }
+    let text = messages[0]["content"][0]["text"].as_str().unwrap_or("").to_string();
+    let chars = text.chars().count();
+    let tokens = cached_token_count(entry.path.clone(), text, false).await;
+    let active = st.active_max_ctx.load(std::sync::atomic::Ordering::Relaxed) as usize;
+    let loaded = active > 0 && st.status_snapshot().await.active.is_some_and(|a| a.id == entry.id);
+    let context = if loaded {
+        active
+    } else {
+        match entry.n_ctx_train as usize {
+            0 => st.cfg.max_ctx,
+            t => t.min(st.cfg.max_ctx),
+        }
+    };
+    Json(json!({
+        "chars": chars,
+        "tokens": tokens.unwrap_or(chars / 4),
+        "exact": tokens.is_some(),
+        "context": context,
+        "context_is_loaded": loaded,
+    }))
+    .into_response()
+}
+
 pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> String {
     let snap = st.status_snapshot().await;
     let mut s = String::new();

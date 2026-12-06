@@ -101,6 +101,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/ocak/events", get(ocak_events))
         .route("/v1/ocak/models/{id}/load", post(ocak_load))
         .route("/v1/ocak/models/{id}/sleep", post(ocak_sleep))
+        .route("/v1/ocak/models/{id}", axum::routing::delete(ocak_delete))
+        .route("/v1/ocak/documents/estimate", post(ocak_doc_estimate))
         .route("/v1/ocak/hf/search", get(hf_search))
         .route("/v1/ocak/hf/files", get(hf_files))
         .route("/v1/ocak/hf/download", post(hf_download))
