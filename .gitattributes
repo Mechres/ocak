@@ -3,3 +3,14 @@
 *.png binary
 *.jpg binary
 *.bin binary
+
+# Fixtures and attachments are bytes, never text (no end-of-line conversion, whatever the content looks like).
+*.pdf binary
+*.doc binary
+*.xls binary
+*.ppt binary
+*.m4a binary
+*.aac binary
+*.opus binary
+*.webm binary
+*.oga binary

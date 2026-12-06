@@ -94,8 +94,9 @@ fn part_bytes(p: &Value) -> Result<(String, Vec<u8>), String> {
 #[cfg(test)]
 pub(crate) fn extract(name: &str, bytes: &[u8]) -> Result<String, String> {
     match raw_text(name, bytes)? {
-        Some(text) => wrap(name, &text),
-        None => Err(scan_hint(name)),
+        Raw::Text(text) => wrap(name, &text),
+        // The few characters a scan carries (page numbers) are no document.
+        Raw::Scan(_) => Err(scan_hint(name)),
     }
 }
 
@@ -120,26 +121,33 @@ const SCAN_PAGES: usize = crate::vision::MAX_IMAGES;
 
 fn extract_doc(name: &str, bytes: &[u8]) -> Result<Extracted, String> {
     match raw_text(name, bytes)? {
-        Some(text) => Ok(Extracted::Text(wrap(name, &text)?)),
-        None => {
-            let scan = pdfimg::scan(bytes, SCAN_PAGES)
-                .map_err(|e| format!("{name}: this PDF is a scan and its pages could not be read as images: {e}"))?;
-            Ok(Extracted::Scanned(Scanned {
+        Raw::Text(text) => Ok(Extracted::Text(wrap(name, &text)?)),
+        Raw::Scan(weak) => match pdfimg::scan(bytes, SCAN_PAGES) {
+            Ok(scan) => Ok(Extracted::Scanned(Scanned {
                 name: name.to_string(),
                 pages: scan.pages,
                 total: scan.total,
-            }))
-        }
+            })),
+            // A short text PDF (a note, a receipt, slides with only titles) has little text and no scanned pages:
+            // its text is the document.
+            Err(_) if !weak.trim().is_empty() => Ok(Extracted::Text(wrap(name, &weak)?)),
+            Err(e) => Err(format!("{name}: this PDF is a scan and its pages could not be read as images: {e}")),
+        },
     }
 }
 
-/// The text of a document, `None` for a PDF without one.
-fn raw_text(name: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+/// A document's text, or for a PDF with next to none (page numbers at most) what little there is.
+enum Raw {
+    Text(String),
+    Scan(String),
+}
+
+fn raw_text(name: &str, bytes: &[u8]) -> Result<Raw, String> {
     let lower = name.to_ascii_lowercase();
     let text = if bytes.starts_with(b"%PDF") {
         match pdf_text(name, bytes)? {
-            Some(t) => t,
-            None => return Ok(None),
+            (t, false) => t,
+            (t, true) => return Ok(Raw::Scan(t)),
         }
     } else if bytes.starts_with(b"PK\x03\x04") {
         zipped_text(bytes).map_err(|e| format!("{name}: {e}"))?
@@ -164,7 +172,7 @@ fn raw_text(name: &str, bytes: &[u8]) -> Result<Option<String>, String> {
             t
         }
     };
-    Ok(Some(text))
+    Ok(Raw::Text(text))
 }
 
 fn safe_name(name: &str) -> String {
@@ -187,16 +195,15 @@ fn wrap(name: &str, text: &str) -> Result<String, String> {
     Ok(format!("<document name=\"{}\">\n{text}\n</document>", safe_name(name)))
 }
 
-/// The text layer by pages, `None` when there is next to none (a scan: at most a page number per page).
-fn pdf_text(name: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+/// The text layer by pages, and whether there is next to none of it (a scan carries at most a page number per page:
+/// four characters or fewer on average, and under 400 in all).
+fn pdf_text(name: &str, bytes: &[u8]) -> Result<(String, bool), String> {
     // The parser panics on some malformed files: contain it.
     let pages = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem_by_pages(bytes))
         .map_err(|_| format!("{name}: the PDF could not be parsed"))?
         .map_err(|e| format!("{name}: the PDF could not be read ({e})"))?;
     let chars: usize = pages.iter().map(|p| p.chars().filter(|c| !c.is_whitespace()).count()).sum();
-    if chars == 0 || (chars < 400 && chars < 16 * pages.len()) {
-        return Ok(None);
-    }
+    let scan_like = chars < 400 && chars <= 4 * pages.len();
     let mut out = String::new();
     for (i, p) in pages.iter().enumerate() {
         if pages.len() > 1 {
@@ -205,7 +212,7 @@ fn pdf_text(name: &str, bytes: &[u8]) -> Result<Option<String>, String> {
         out.push_str(p.trim());
         out.push_str("\n\n");
     }
-    Ok(Some(out))
+    Ok((out, scan_like))
 }
 
 fn plain_text(bytes: &[u8]) -> Option<String> {
@@ -442,6 +449,29 @@ mod tests {
             panic!("read as a scan")
         };
         assert!(t.contains("Quarterly report"), "{t}");
+    }
+
+    /// A one-line note and slides with only titles carry little text and no page images: their text is the document, for
+    /// any model (they are not scans).
+    #[test]
+    fn short_text_pdfs_are_not_mistaken_for_scans() {
+        for (f, want) in [("short-note.pdf", "Short note: pay 40 EUR."), ("short-titles.pdf", "Slide 5")] {
+            let bytes = pdf_fixture(f);
+            let Extracted::Text(t) = extract_doc(f, &bytes).unwrap() else {
+                panic!("{f}: read as a scan")
+            };
+            assert!(t.contains(want), "{f}: {t}");
+            for images_ok in [false, true] {
+                let mut msgs = vec![json!({ "role": "user", "content": [ file_part(f, &bytes) ] })];
+                expand_documents(&mut msgs, images_ok).unwrap_or_else(|e| panic!("{f} ({images_ok}): {e}"));
+                assert_eq!(msgs[0]["content"][0]["type"], "text");
+                assert!(msgs[0]["content"][0]["text"].as_str().unwrap().contains(want));
+            }
+        }
+        // And what a scan-like file with no images and no text at all says.
+        assert!(extract("short-note.pdf", &pdf_fixture("short-note.pdf"))
+            .unwrap()
+            .contains("pay 40 EUR"));
     }
 
     #[test]

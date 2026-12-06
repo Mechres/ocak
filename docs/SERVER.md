@@ -26,7 +26,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/ocak/models/{id}/load` | Load a model now |
 | `POST` | `/v1/ocak/models/{id}/sleep` | Unload a model and release the GPU |
 | `DELETE` | `/v1/ocak/models/{id}` | Delete the model's `.gguf` file from disk (exact id only; unloads it first; a projector or MTP head is a separate file). Only files inside a models folder |
-| `POST` | `/v1/ocak/documents/estimate` | `{"model", "filename", "file_data"}`: the tokens an attached document adds, counted with the model's tokenizer (a scanned PDF's page images count `images` times the vision token limit, an upper bound), and the context it has to fit in (loaded model: the served context; otherwise an upper bound) |
+| `POST` | `/v1/ocak/documents/estimate` | `{"model", "filename", "file_data"}`: the tokens an attached document adds, counted with the model's tokenizer (`tokens` is the text; a scanned PDF's page images are `images`, and `image_tokens` bounds what they cost from above), and the context it has to fit in (loaded model: the served context; otherwise an upper bound) |
 | `GET` | `/metrics` | Prometheus metrics |
 | `GET` | `/health` | Liveness check |
 | `GET` | `/ui` | Web dashboard |

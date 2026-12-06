@@ -1255,12 +1255,15 @@ function docChip(d, note) {
   const ic = el('span', 'ic'); ic.append(icon('doc'));
   let info = fmtBytes(d.size || 0);
   if (d.est) {
-    info += ' · ' + (d.est.images ? d.est.images + ' page image' + (d.est.images > 1 ? 's' : '') + ', ' : '') + (d.est.exact ? '' : '~') + fmtTok(d.est.tokens) + ' tok';
-    if (d.est.tokens >= d.est.context * 0.9) {
+    const total = d.est.tokens + (d.est.image_tokens || 0);
+    info += ' · ' + (d.est.images ? d.est.images + ' page image' + (d.est.images > 1 ? 's' : '') + ', ' : '') + (d.est.exact ? '' : '~') + fmtTok(total) + ' tok';
+    if (total >= d.est.context * 0.9) {
       chip.classList.add('warn');
       chip.title = d.est.tokens >= d.est.context
         ? 'Too long: about ' + d.est.tokens + ' tokens, the context is ' + d.est.context + (d.est.context_is_loaded ? '' : ' at most')
-        : 'Nearly fills the ' + d.est.context + ' token context';
+        : d.est.images
+          ? 'The page images may fill the ' + d.est.context + ' token context (counted at up to ' + Math.round(d.est.image_tokens / d.est.images) + ' tokens each)'
+          : 'Nearly fills the ' + d.est.context + ' token context';
     }
   } else if (d.estError) { chip.title = 'Could not read the document: ' + d.estError; chip.classList.add('warn'); }
   chip.append(ic, el('span', null, d.name), el('span', 'len', info + (note || '')));

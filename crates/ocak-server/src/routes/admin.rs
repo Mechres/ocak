@@ -123,7 +123,8 @@ pub(crate) async fn ocak_doc_estimate(State(st): State<Arc<AppState>>, Json(req)
     if let Err(e) = crate::documents::expand_documents_async(&mut messages, images_ok).await {
         return err(StatusCode::BAD_REQUEST, e);
     }
-    // A scanned PDF becomes text markers and page images: the images cost at most `vision_max_tokens` each.
+    // A scanned PDF becomes text markers and page images: `tokens` is the text, the images cost at most
+    // `vision_max_tokens` each (`image_tokens`, an upper bound: the UI warns about it but does not block on it).
     let parts = messages[0]["content"].as_array().cloned().unwrap_or_default();
     let images = parts.iter().filter(|p| crate::vision::is_image_part(p)).count();
     let text: String = parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n");
@@ -141,8 +142,9 @@ pub(crate) async fn ocak_doc_estimate(State(st): State<Arc<AppState>>, Json(req)
     };
     Json(json!({
         "chars": chars,
-        "tokens": tokens.unwrap_or(chars / 4) + images * st.cfg.vision_max_tokens,
+        "tokens": tokens.unwrap_or(chars / 4),
         "images": images,
+        "image_tokens": images * st.cfg.vision_max_tokens,
         "exact": tokens.is_some() && images == 0,
         "context": context,
         "context_is_loaded": loaded,
