@@ -62,6 +62,11 @@ pub(crate) async fn hf_cancel(State(st): State<Arc<AppState>>, AxPath(id): AxPat
     }
 }
 
+pub(crate) async fn hf_resume(State(st): State<Arc<AppState>>, AxPath(id): AxPath<u64>) -> Response {
+    let st2 = Arc::clone(&st);
+    blocking(move || crate::hf::resume(&st2, id)).await
+}
+
 pub(crate) async fn hf_clear(State(st): State<Arc<AppState>>) -> Response {
     crate::hf::clear(&st);
     Json(serde_json::json!({ "cleared": true })).into_response()

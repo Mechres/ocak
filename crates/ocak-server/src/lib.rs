@@ -103,12 +103,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/ocak/models/{id}/sleep", post(ocak_sleep))
         .route("/v1/ocak/models/{id}", axum::routing::delete(ocak_delete))
         .route("/v1/ocak/documents/estimate", post(ocak_doc_estimate))
+        .route("/v1/ocak/attachments", axum::routing::put(attachment_put))
+        .route("/v1/ocak/attachments/{id}", get(attachment_get).delete(attachment_delete))
         .route("/v1/ocak/hf/search", get(hf_search))
         .route("/v1/ocak/hf/files", get(hf_files))
         .route("/v1/ocak/hf/download", post(hf_download))
         .route("/v1/ocak/hf/downloads", get(hf_downloads))
         .route("/v1/ocak/hf/downloads/clear", post(hf_clear))
         .route("/v1/ocak/hf/downloads/{id}/cancel", post(hf_cancel))
+        .route("/v1/ocak/hf/downloads/{id}/resume", post(hf_resume))
         .layer(middleware::from_fn_with_state(state.clone(), security_middleware))
         // axum's extractors (Json, Bytes) apply their own 2 MB default unless told otherwise,
         // which made long audio uploads and very large prompts fail with 413 despite the 64 MB

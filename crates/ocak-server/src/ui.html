@@ -852,14 +852,15 @@ function fillModelSelect() {
 // Empty chats from earlier sessions (before New chat reused them) are dropped.
 let chats = store.get('ocak_chats', []).filter(c => c.messages && c.messages.length);
 let currentId = store.get('ocak_current_chat', null);
-// Audio clips and images stay in memory only (localStorage is a few MB): the saved copy keeps their names and sizes.
+// localStorage is a few MB, so the saved copy of a message keeps only its attachments' names, sizes and server ids; the
+// bytes live on the server (see "attachments on the server") and come back when the chat is opened.
 function saveChats() {
   const strip = m => {
     if (!m.audio && !m.docs && !m.images) return m;
     const o = { ...m };
-    if (m.audio) o.audio = m.audio.map(a => ({ name: a.name, seconds: a.seconds }));
-    if (m.docs) o.docs = m.docs.map(d => ({ name: d.name, size: d.size }));
-    if (m.images) o.images = m.images.map(i => ({ name: i.name, w: i.w, h: i.h }));
+    if (m.audio) o.audio = m.audio.map(a => ({ name: a.name, seconds: a.seconds, att: a.att }));
+    if (m.docs) o.docs = m.docs.map(d => ({ name: d.name, size: d.size, att: d.att }));
+    if (m.images) o.images = m.images.map(i => ({ name: i.name, w: i.w, h: i.h, att: i.att }));
     return o;
   };
   store.set('ocak_chats', chats.slice(0, 200).map(c => ({ ...c, messages: c.messages.map(strip) })));
@@ -902,6 +903,7 @@ function renderList() {
       ev.stopPropagation();
       if (busy && c.id === currentId) return;
       chats = chats.filter(x => x.id !== c.id);
+      releaseAttachments(c);
       if (currentId === c.id) currentId = chats[0] ? chats[0].id : null;
       saveChats(); renderList(); renderThread();
     };
@@ -1033,11 +1035,11 @@ function messageView(m, idx, isLast) {
       const box = el('div', 'pics');
       for (const i of m.images) {
         if (i.dataUrl) { const im = el('img'); im.src = i.dataUrl; im.alt = i.name; im.title = i.name; box.append(im); }
-        else box.append(el('div', 'clip-note', '🖼 ' + i.name + ' (not kept after reload)'));
+        else box.append(el('div', 'clip-note', '🖼 ' + i.name + attNote(i)));
       }
       wrap.append(box);
     }
-    for (const d of m.docs || []) wrap.append(docChip(d, d.dataUrl ? null : ' (not kept after reload)'));
+    for (const d of m.docs || []) wrap.append(docChip(d, d.dataUrl ? null : attNote(d)));
     for (const a of m.audio || []) wrap.append(clipView(a));
     if (m.content || !((m.audio || []).length + (m.docs || []).length + (m.images || []).length)) wrap.append(el('div', 'bubble', m.content));
     return wrap;
@@ -1100,7 +1102,49 @@ function renderThread() {
   const th = $('thread');
   if (!c || !c.messages.length) { th.replaceChildren(emptyView()); return; }
   th.replaceChildren(...c.messages.map((m, i) => messageView(m, i, i === c.messages.length - 1)));
+  hydrateChat(c).then(n => { if (n && current() === c) queueRender(false); });
 }
+
+// ---------------- attachments on the server ----------------
+// Each attachment is stored as its data URL text, under the SHA-256 of that text (the same file twice is one file).
+// Uploads happen when the file is attached; a chat reloaded from localStorage fetches its attachments again when it is
+// opened or sent. An attachment the server no longer has (evicted, or the server's folder changed) is marked lost.
+const attBytes = x => x.b64 ? 'data:audio/wav;base64,' + x.b64 : x.dataUrl;
+async function uploadAttachment(x) {
+  try {
+    const r = await fetch('/v1/ocak/attachments', { method: 'PUT', headers: authHeaders({ 'Content-Type': 'text/plain' }), body: attBytes(x) });
+    if (!r.ok) return;
+    x.att = (await r.json()).id;
+    saveChats();
+  } catch {}
+}
+const attTried = new WeakSet();
+function attItems(c) { return c.messages.flatMap(m => [...(m.audio || []), ...(m.docs || []), ...(m.images || [])]); }
+// Fetches the attachments of `c` that are known only by id; resolves to how many arrived.
+async function hydrateChat(c) {
+  const todo = attItems(c).filter(x => x.att && !x.b64 && !x.dataUrl && !x.lost && !attTried.has(x));
+  todo.forEach(x => attTried.add(x));
+  let n = 0;
+  await Promise.all(todo.map(async x => {
+    try {
+      const r = await fetch('/v1/ocak/attachments/' + x.att, { headers: authHeaders() });
+      if (r.status === 404) { x.lost = true; n++; return; }
+      if (!r.ok) { attTried.delete(x); return; }
+      const t = await r.text();
+      if (x.seconds != null) x.b64 = t.slice(t.indexOf(',') + 1); else x.dataUrl = t;
+      n++;
+    } catch { attTried.delete(x); }
+  }));
+  return n;
+}
+// Deletes what `gone` (a removed chat) stored, unless another chat still uses it.
+function releaseAttachments(gone) {
+  const used = new Set(chats.flatMap(attItems).map(x => x.att).filter(Boolean));
+  for (const id of new Set(attItems(gone).map(x => x.att).filter(Boolean))) {
+    if (!used.has(id)) fetch('/v1/ocak/attachments/' + id, { method: 'DELETE', headers: authHeaders() }).catch(() => {});
+  }
+}
+const attNote = x => x.att && !x.lost ? ' (loading…)' : x.lost ? ' (no longer on the server)' : ' (not kept after reload)';
 function nearBottom() { const s = $('messages'); return s.scrollHeight - s.scrollTop - s.clientHeight < 120; }
 function scrollBottom() { const s = $('messages'); s.scrollTop = s.scrollHeight; }
 
@@ -1132,8 +1176,10 @@ function addClip(name, pcm) {
   const seconds = pcm.length / RATE;
   if (seconds > MAX_CLIP_S) { $('status').textContent = name + ': longer than ' + MAX_CLIP_S + ' s'; return; }
   if (pcm.length < RATE / 10) { $('status').textContent = name + ': too short'; return; }
-  pending.push({ kind: 'audio', name, seconds, b64: wavB64(pcm) });
+  const clip = { kind: 'audio', name, seconds, b64: wavB64(pcm) };
+  pending.push(clip);
   renderAttach();
+  uploadAttachment(clip);
 }
 const AUDIO_EXT = /\.(wav|mp3|flac|ogg|oga|opus|m4a|aac|webm|weba)$/i;
 const isAudioFile = f => f.type.startsWith('audio/') || AUDIO_EXT.test(f.name);
@@ -1157,7 +1203,7 @@ async function addFiles(files) {
   for (const f of files) {
     if (isImageFile(f)) {
       if (!imageOk()) { $('status').textContent = settings.model + ' takes no image input'; continue; }
-      try { pending.push(await imageAttachment(f)); renderAttach(); }
+      try { const img = await imageAttachment(f); pending.push(img); renderAttach(); uploadAttachment(img); }
       catch (e) { $('status').textContent = f.name + ': not a readable image'; }
       continue;
     }
@@ -1177,6 +1223,7 @@ async function addFiles(files) {
     pending.push(d);
     renderAttach();
     estimateDoc(d);
+    uploadAttachment(d);
   }
 }
 // The server extracts the document and counts its tokens with the model's tokenizer (the text is cached there, so the
@@ -1233,7 +1280,7 @@ function renderAttach() {
       const ic = el('span', 'ic'); ic.append(icon('wave'));
       chip.append(ic, el('span', null, a.name), el('span', 'len', a.seconds.toFixed(1) + ' s'));
     }
-    const x = iconButton('x', 'Remove'); x.onclick = () => { pending.splice(i, 1); renderAttach(); };
+    const x = iconButton('x', 'Remove'); x.onclick = () => { pending.splice(i, 1); renderAttach(); releaseAttachments({ messages: [{ docs: [a] }] }); };
     chip.append(x);
     return chip;
   }));
@@ -1241,7 +1288,7 @@ function renderAttach() {
 // A sent clip: a player while its data is in memory (the element is reused across re-renders so playback survives
 // streaming updates), its name after a reload.
 function clipView(a) {
-  if (!a.b64) return el('div', 'clip-note', '♪ ' + a.name + ' · ' + (a.seconds || 0).toFixed(1) + ' s (not kept after reload)');
+  if (!a.b64) return el('div', 'clip-note', '♪ ' + a.name + ' · ' + (a.seconds || 0).toFixed(1) + ' s' + attNote(a));
   if (!a._el) {
     const box = el('div', 'clip');
     const au = el('audio'); au.controls = true; au.preload = 'metadata'; au.src = 'data:audio/wav;base64,' + a.b64;
@@ -1425,7 +1472,7 @@ function renderJobs(r) {
     r.free_bytes != null ? ' (' + fmtGB(r.free_bytes) + ' free).' : '.', r.token ? ' Hugging Face token: set.' : '');
   if (!dlJobsCache.length) { $('dlJobs').replaceChildren(); return; }
   const head = el('div', 'jh'); head.append(el('span', null, 'Downloads'));
-  if (dlJobsCache.some(j => ['done', 'failed', 'cancelled'].includes(j.state))) {
+  if (dlJobsCache.some(j => ['done', 'failed', 'cancelled', 'interrupted'].includes(j.state))) {
     const c = el('button', null, 'Clear finished');
     c.onclick = async () => { await api('/v1/ocak/hf/downloads/clear', { method: 'POST' }).catch(() => {}); refreshJobs(); };
     head.append(c);
@@ -1438,7 +1485,7 @@ function renderJobs(r) {
     const bar = el('div', 'barline'); const fill = el('div', 'fill'); fill.style.width = pct.toFixed(1) + '%'; bar.append(fill);
     let line = fmtGB(j.done) + ' / ' + fmtGB(j.total);
     if (j.state === 'running' && j.speed) line += ' · ' + (j.speed / 1e6).toFixed(1) + ' MB/s · ' + Math.max(1, Math.round((j.total - j.done) / j.speed)) + ' s left';
-    else line += ' · ' + ({ queued: 'waiting', verifying: 'checking SHA-256', done: 'done', cancelled: 'cancelled', failed: 'failed', running: 'downloading' }[j.state] || j.state);
+    else line += ' · ' + ({ queued: 'waiting', verifying: 'checking SHA-256', done: 'done', cancelled: 'cancelled', interrupted: 'interrupted by a server restart', failed: 'failed', running: 'downloading' }[j.state] || j.state);
     p.append(bar, el('span', null, line));
     if (j.error) p.append(el('span', 'err', j.error));
     const btns = el('div', 'jb');
@@ -1448,15 +1495,11 @@ function renderJobs(r) {
       const model = j.files.map(f => f.model).find(m => !/^mmproj/i.test(m));
       if (model) { const u = el('button', 'primary', 'Use in chat'); u.onclick = () => { pickModel(model); showTab('chat'); }; btns.append(u); }
     } else {
-      const again = el('button', null, j.state === 'cancelled' ? 'Resume' : 'Retry');
+      // The server keeps the file list and the partial files: resuming needs no search, only the download itself.
+      const again = el('button', null, j.state === 'failed' ? 'Retry' : 'Resume');
       again.onclick = async () => {
-        const files = j.files.map(f => f.name);
-        try {
-          const r2 = await api('/v1/ocak/hf/files?repo=' + encodeURIComponent(j.repo));
-          const paths = r2.files.filter(f => f.path && files.some(n => n === f.name || n.endsWith(f.name.replace(/^mmproj/, '')))).map(f => f.path);
-          await api('/v1/ocak/hf/download', { method: 'POST', body: JSON.stringify({ repo: j.repo, files: paths }) });
-          refreshJobs();
-        } catch (e) { alert2(e.message); }
+        try { await api('/v1/ocak/hf/downloads/' + j.id + '/resume', { method: 'POST' }); refreshJobs(); }
+        catch (e) { alert2(e.message); }
       };
       btns.append(again);
     }
@@ -1508,6 +1551,7 @@ async function send(text, clips) {
   }
   // A message with attachments becomes OpenAI content parts: images, documents (`file`, extracted by the server), audio clips
   // (in memory since this page load), then the text.
+  await hydrateChat(c);
   const toApi = m => {
     const clipsIn = (m.audio || []).filter(a => a.b64), docsIn = (m.docs || []).filter(d => d.dataUrl);
     const imgsIn = (m.images || []).filter(i => i.dataUrl);

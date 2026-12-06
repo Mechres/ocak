@@ -257,6 +257,8 @@ enum JobState {
     Done,
     Failed(String),
     Cancelled,
+    /// Was queued or running when the server stopped; resuming continues from the partial files.
+    Interrupted,
 }
 
 pub(crate) struct Job {
@@ -326,6 +328,12 @@ pub(crate) fn start(st: &Arc<AppState>, repo: &str, paths: &[String]) -> Result<
             dest: dir.join(dest_name(repo, path)),
         });
     }
+    launch(st, repo, files)
+}
+
+/// Queues a job for `files` (checked for free space and for a running download of the same file).
+fn launch(st: &Arc<AppState>, repo: &str, files: Vec<JobFile>) -> Result<Value, String> {
+    let dir = repo_dir(st, repo).ok_or("no models directory configured")?;
     let dl = &st.downloads;
     // Bytes still to fetch (finished files and partial downloads count as done), against free space, with a margin.
     let have = |f: &JobFile| {
@@ -375,6 +383,7 @@ pub(crate) fn start(st: &Arc<AppState>, repo: &str, paths: &[String]) -> Result<
         current: Mutex::new(String::new()),
     });
     dl.jobs.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&job));
+    persist(st);
     let st2 = Arc::clone(st);
     let j2 = Arc::clone(&job);
     std::thread::Builder::new()
@@ -394,6 +403,7 @@ fn run(st: &Arc<AppState>, job: &Arc<Job>) {
     let _slot = st.downloads.slot.lock().unwrap_or_else(|e| e.into_inner());
     if job.cancel.load(Ordering::Relaxed) {
         *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Cancelled;
+        persist(st);
         return;
     }
     *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Running;
@@ -408,11 +418,13 @@ fn run(st: &Arc<AppState>, job: &Arc<Job>) {
         if let Err(e) = r {
             let cancelled = job.cancel.load(Ordering::Relaxed);
             *job.state.lock().unwrap_or_else(|e| e.into_inner()) = if cancelled { JobState::Cancelled } else { JobState::Failed(e) };
+            persist(st);
             st.rescan();
             return;
         }
     }
     *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Done;
+    persist(st);
     let n = st.rescan();
     tracing::info!(repo = %job.repo, models = n, "download finished, catalog rescanned");
 }
@@ -530,6 +542,7 @@ fn job_json(j: &Job) -> Value {
         JobState::Done => ("done", None),
         JobState::Failed(e) => ("failed", Some(e)),
         JobState::Cancelled => ("cancelled", None),
+        JobState::Interrupted => ("interrupted", None),
     };
     json!({
         "id": j.id,
@@ -566,7 +579,7 @@ pub(crate) fn cancel(st: &AppState, id: u64) -> bool {
     }
 }
 
-/// Forgets finished, failed and cancelled jobs.
+/// Forgets finished, failed, cancelled and interrupted jobs.
 pub(crate) fn clear(st: &AppState) {
     st.downloads.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| {
         matches!(
@@ -574,6 +587,133 @@ pub(crate) fn clear(st: &AppState) {
             JobState::Queued | JobState::Running | JobState::Verifying
         )
     });
+    persist(st);
+}
+
+/// Starts a new job for the files of a stopped one (failed, cancelled or interrupted), from the partial files on disk.
+/// The old job is replaced by the new one.
+pub(crate) fn resume(st: &Arc<AppState>, id: u64) -> Result<Value, String> {
+    let (repo, files) = {
+        let jobs = st.downloads.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let j = jobs.iter().find(|j| j.id == id).ok_or("unknown download")?;
+        let stopped = matches!(
+            *j.state.lock().unwrap_or_else(|e| e.into_inner()),
+            JobState::Failed(_) | JobState::Cancelled | JobState::Interrupted
+        );
+        if !stopped {
+            return Err("the download is not stopped".into());
+        }
+        (j.repo.clone(), j.files.clone())
+    };
+    let r = launch(st, &repo, files)?;
+    st.downloads.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != id);
+    persist(st);
+    Ok(r)
+}
+
+const JOBS_FILE: &str = ".ocak-downloads.json";
+
+fn jobs_file(st: &AppState) -> Option<PathBuf> {
+    st.cfg.models_dirs.first().map(|d| d.join(JOBS_FILE))
+}
+
+/// Writes the job list next to the models (atomically), so a restart does not forget what was downloading.
+fn persist(st: &AppState) {
+    let Some(path) = jobs_file(st) else { return };
+    let jobs: Vec<Value> = st
+        .downloads
+        .jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|j| {
+            let mut v = job_json(j);
+            v["files"] = j
+                .files
+                .iter()
+                .map(|f| json!({ "path": f.path, "name": f.name, "size": f.size, "sha256": f.sha256 }))
+                .collect();
+            v
+        })
+        .collect();
+    let body = json!({ "jobs": jobs }).to_string();
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).is_ok()
+        && std::fs::write(&tmp, body).is_ok()
+        && std::fs::rename(&tmp, &path).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Loads the jobs a previous run left behind. Jobs that were still going are marked interrupted: nothing resumes by
+/// itself, the Downloads page offers Resume. Destination paths are rebuilt from the repo and file name, never read from
+/// the file.
+pub(crate) fn restore(st: &AppState) {
+    let Some(path) = jobs_file(st) else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return };
+    let mut jobs = st.downloads.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    let mut newest = 0;
+    // Stored newest first (the list endpoint reverses); push oldest first.
+    for jv in v["jobs"].as_array().into_iter().flatten().rev().take(100) {
+        let (Some(id), Some(repo)) = (jv["id"].as_u64(), jv["repo"].as_str()) else {
+            continue;
+        };
+        let Some(dir) = valid_repo(repo).then(|| repo_dir(st, repo)).flatten() else {
+            continue;
+        };
+        let mut files = Vec::new();
+        for f in jv["files"].as_array().into_iter().flatten() {
+            let (Some(name), Some(size)) = (f["name"].as_str(), f["size"].as_u64()) else {
+                continue;
+            };
+            if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+                continue;
+            }
+            files.push(JobFile {
+                path: f["path"].as_str().unwrap_or(name).to_string(),
+                name: name.to_string(),
+                size,
+                sha256: f["sha256"].as_str().filter(|h| h.len() == 64).map(str::to_string),
+                dest: dir.join(name),
+            });
+        }
+        if files.is_empty() {
+            continue;
+        }
+        let state = match jv["state"].as_str() {
+            Some("done") => JobState::Done,
+            Some("failed") => JobState::Failed(jv["error"].as_str().unwrap_or("failed").to_string()),
+            Some("cancelled") => JobState::Cancelled,
+            _ => JobState::Interrupted,
+        };
+        // Bytes on disk: finished files and the partial one.
+        let on_disk: u64 = files
+            .iter()
+            .map(|f| match std::fs::metadata(&f.dest) {
+                Ok(m) if m.len() == f.size => f.size,
+                _ => std::fs::metadata(part_path(&f.dest)).map(|m| m.len().min(f.size)).unwrap_or(0),
+            })
+            .sum();
+        newest = newest.max(id);
+        jobs.push(Arc::new(Job {
+            id,
+            repo: repo.to_string(),
+            total: files.iter().map(|f| f.size).sum(),
+            done: AtomicU64::new(if state == JobState::Done {
+                files.iter().map(|f| f.size).sum()
+            } else {
+                on_disk
+            }),
+            files,
+            speed: AtomicU64::new(0),
+            state: Mutex::new(state),
+            cancel: AtomicBool::new(false),
+            current: Mutex::new(String::new()),
+        }));
+    }
+    st.downloads.next.store(newest, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -604,5 +744,77 @@ mod tests {
         );
         assert_eq!(dest_name("x/Foo-GGUF", "mmproj-Foo-f16.gguf"), "mmproj-Foo-f16.gguf");
         assert_eq!(enc("a b/ç"), "a%20b%2F%C3%A7");
+    }
+
+    fn state_in(dir: &Path) -> Arc<AppState> {
+        AppState::new(crate::ServerConfig {
+            models_dirs: vec![dir.to_path_buf()],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn jobs_survive_a_restart_as_interrupted() {
+        let dir = std::env::temp_dir().join(format!("ocak-hf-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("o_r")).unwrap();
+        // A partial download on disk: 3 of 10 bytes.
+        std::fs::write(dir.join("o_r").join("m-Q4.gguf.part"), b"abc").unwrap();
+        let file = |name: &str| JobFile {
+            path: name.into(),
+            name: name.into(),
+            size: 10,
+            sha256: Some("a".repeat(64)),
+            dest: dir.join("o_r").join(name),
+        };
+        let job = |id: u64, state: JobState, files: Vec<JobFile>| {
+            Arc::new(Job {
+                id,
+                repo: "o/r".into(),
+                total: files.iter().map(|f| f.size).sum(),
+                files,
+                done: AtomicU64::new(0),
+                speed: AtomicU64::new(0),
+                state: Mutex::new(state),
+                cancel: AtomicBool::new(false),
+                current: Mutex::new(String::new()),
+            })
+        };
+        let st = state_in(&dir);
+        {
+            let mut jobs = st.downloads.jobs.lock().unwrap();
+            jobs.push(job(4, JobState::Running, vec![file("m-Q4.gguf")]));
+            jobs.push(job(5, JobState::Failed("boom".into()), vec![file("n.gguf")]));
+        }
+        persist(&st);
+        // A hand-edited entry with a path in its file name is dropped.
+        let path = dir.join(JOBS_FILE);
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["jobs"].as_array_mut().unwrap().push(json!({
+            "id": 9, "repo": "o/r", "state": "running", "files": [ { "name": "../../evil.gguf", "size": 1 } ]
+        }));
+        std::fs::write(&path, v.to_string()).unwrap();
+
+        let st2 = state_in(&dir);
+        let l = list(&st2);
+        let jobs = l["downloads"].as_array().unwrap();
+        assert_eq!(jobs.len(), 2, "{l}");
+        let by_id = |id: u64| jobs.iter().find(|j| j["id"] == id).unwrap();
+        assert_eq!(by_id(4)["state"], "interrupted");
+        assert_eq!(by_id(4)["done"], 3);
+        assert_eq!(by_id(4)["files"][0]["name"], "m-Q4.gguf");
+        assert_eq!(
+            (by_id(5)["state"].as_str(), by_id(5)["error"].as_str()),
+            (Some("failed"), Some("boom"))
+        );
+        assert_eq!(st2.downloads.next.load(Ordering::Relaxed), 5);
+        // Only stopped jobs can be resumed.
+        assert!(resume(&st2, 99).is_err());
+        clear(&st2);
+        assert!(
+            list(&st2)["downloads"].as_array().unwrap().is_empty(),
+            "stopped jobs are cleared, running ones are not"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

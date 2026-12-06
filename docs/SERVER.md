@@ -33,7 +33,8 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `GET` | `/v1/ocak/hf/search?q=&sort=` | Hugging Face GGUF repositories (`sort`: `downloads`, `likes`, `trendingScore`, `lastModified`) |
 | `GET` | `/v1/ocak/hf/files?repo=owner/name` | A repository's GGUF files: size, quantization, kind (`model`, `mmproj`, `split`), already downloaded |
 | `POST` | `/v1/ocak/hf/download` | `{"repo", "files": [paths]}`: queue a download into the models folder |
-| `GET` | `/v1/ocak/hf/downloads` | Download jobs with progress; `POST .../downloads/{id}/cancel`, `POST .../downloads/clear` |
+| `GET` | `/v1/ocak/hf/downloads` | Download jobs with progress; `POST .../downloads/{id}/cancel`, `POST .../downloads/{id}/resume` (a failed, cancelled or interrupted job again, from its partial files), `POST .../downloads/clear`. The list is kept in `.ocak-downloads.json` in the models folder: after a restart, jobs that were going show as `interrupted` and wait for Resume |
+| `PUT` | `/v1/ocak/attachments` | Store the request body; returns `{"id", "size"}` with the SHA-256 of the body as id. `GET` / `DELETE /v1/ocak/attachments/{id}` read and remove it. Used by the web UI to keep chat attachments |
 
 `--compat-port N` serves the same routes on a second port (handy for clients that expect a fixed
 port; Ocak does not implement Ollama's `/api/*` endpoints).
@@ -223,11 +224,14 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
   so the model's preset applies. Audio for Gemma 4: 📎 attaches audio files (anything the browser can
   decode, including Opus / WebM / M4A, or drop them on the input) and 🎤 records from the microphone (needs localhost or
   https); clips are converted in the browser to 16 kHz mono WAV and sent as `input_audio` parts. They stay in memory for
-  the page's lifetime and are resent with later turns; the saved chat history keeps only their names.
+  the page's lifetime and are resent with later turns.
   Images for vision models: 📎, drop, or paste (screenshots) attaches PNG / JPEG / WebP / GIF / BMP / AVIF; the browser
   scales each to at most 1568 px on the long side and sends it as a JPEG `image_url` part (transparency becomes
-  white). Like audio they live in memory only; the saved history keeps names and sizes. Models without image input
-  refuse them.
+  white). Models without image input refuse them. Attachments (documents, audio, images) are also uploaded to the
+  server, into `.ocak-attachments/` next to the models, so a chat keeps them across page reloads: the browser saves
+  only names, sizes and ids, and fetches the files again when the chat is opened or sent. Deleting a chat deletes
+  its attachments; the store keeps at most 4 GiB (least recently used go first, and a missing one shows as "no longer
+  on the server").
 - `ocak top --addr 127.0.0.1:8090`: the same telemetry in the terminal.
 
 ## Power management

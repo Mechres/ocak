@@ -439,7 +439,7 @@ impl AppState {
             compositor_headroom_bytes: 900 * 1024 * 1024,
             sleep_idle_seconds: sleep_secs,
         });
-        Arc::new(Self {
+        let st = Arc::new(Self {
             cfg,
             catalog: std::sync::RwLock::new(Arc::new(catalog)),
             presets,
@@ -469,7 +469,9 @@ impl AppState {
             audio_cache: std::sync::Mutex::new(Default::default()),
             telemetry_cache: std::sync::Mutex::new(None),
             active_status_cache: std::sync::Mutex::new(None),
-        })
+        });
+        crate::hf::restore(&st);
+        st
     }
 
     pub fn spawn_watchdog(self: &Arc<Self>) {

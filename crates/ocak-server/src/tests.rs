@@ -1085,3 +1085,55 @@ async fn document_estimate_counts_without_loading_the_model() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn attachments_round_trip_by_content_hash() {
+    let dir = std::env::temp_dir().join(format!("ocak-att-http-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    };
+    let app = build_router(AppState::new(cfg));
+    let send = |method: &str, uri: String, body: &'static str| {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1")
+            .body(Body::from(body))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let resp = app.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (
+                st,
+                String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned(),
+            )
+        }
+    };
+    let (st, body) = send("PUT", "/v1/ocak/attachments".into(), "data:text/plain;base64,aGk=").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(id.len(), 64);
+    // The same content is the same attachment.
+    let (_, again) = send("PUT", "/v1/ocak/attachments".into(), "data:text/plain;base64,aGk=").await;
+    assert_eq!(serde_json::from_str::<Value>(&again).unwrap()["id"], id.as_str());
+    let (st, got) = send("GET", format!("/v1/ocak/attachments/{id}"), "").await;
+    assert_eq!((st, got.as_str()), (StatusCode::OK, "data:text/plain;base64,aGk="));
+    assert_eq!(send("PUT", "/v1/ocak/attachments".into(), "").await.0, StatusCode::BAD_REQUEST);
+    // Only hex ids reach the file system.
+    assert_eq!(
+        send("GET", "/v1/ocak/attachments/..%2F..%2Fetc%2Fpasswd".into(), "").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send("GET", format!("/v1/ocak/attachments/{}", "0".repeat(64)), "").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(send("DELETE", format!("/v1/ocak/attachments/{id}"), "").await.0, StatusCode::OK);
+    assert_eq!(send("GET", format!("/v1/ocak/attachments/{id}"), "").await.0, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+}
