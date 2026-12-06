@@ -49,7 +49,7 @@ It runs several workers over chats (streaming or not), images, audio, documents 
 attachments, estimates, admin calls and clients that hang up mid-stream, across four models so the server swaps models
 constantly, and checks every answer for a keyword. It samples the server's memory, file descriptors, threads and VRAM and
 probes decode speed every few minutes. It fails on wrong answers, errors, a dead server, or memory / fd / thread growth
-or a decode slowdown over the run. Logs go to `~/.local/state/ocak/soak-<date>.log`. (It found a race where a request
+or a decode slowdown over the run. It also logs GPU board power (sampled every 2 s) and reports average, peak and kWh at the end (GPU only, not CPU / RAM / fans). Logs go to `~/.local/state/ocak/soak-<date>.log`. (It found a race where a request
 was rendered with another model's chat template when a model swap came between loading and rendering.)
 
 The checks:

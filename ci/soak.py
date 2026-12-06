@@ -9,7 +9,7 @@ What it does (standard library only):
     audio, documents (text PDF, scanned PDF), speech-to-text, attachments, estimates, admin endpoints, and clients that
     hang up mid-stream. The scenarios use several models, so the server swaps models all the time.
   * Answers are checked for a keyword that any correct answer contains (exact text can differ between batch sizes).
-  * Every `--sample` seconds: server RSS, open file descriptors, threads, VRAM / GTT used, GPU temperature.
+  * Every `--sample` seconds: server RSS, open file descriptors, threads, VRAM / GTT used, GPU temperature; a 2 s thread integrates GPU board power into energy.
   * Every `--probe` seconds: a fixed decode-speed probe (tokens per second must not drift down over hours).
   * At the end (or Ctrl-C): counts, latency percentiles, and the memory / fd / speed trends. Exit status 1 if there
     were failures, a server restart or a leak-looking trend.
@@ -252,6 +252,59 @@ def gpu_info():
     return out
 
 
+def gpu_power_path():
+    """hwmon power1_average (microwatts) of the first GPU with memory counters, or None."""
+    for card in sorted(os.listdir("/sys/class/drm")):
+        d = f"/sys/class/drm/{card}/device"
+        if not os.path.exists(d + "/mem_info_vram_used") or not os.path.isdir(d + "/hwmon"):
+            continue
+        for h in sorted(os.listdir(d + "/hwmon")):
+            p = f"{d}/hwmon/{h}/power1_average"
+            if os.path.exists(p):
+                return p
+    return None
+
+
+class PowerMeter:
+    """Integrates GPU board power (every `period` s) into energy. Covers the GPU only, not CPU / RAM / fans."""
+
+    def __init__(self, path, period=2.0):
+        self.path, self.period = path, period
+        self.joules = 0.0
+        self.seconds = 0.0
+        self.peak = 0.0
+        self.last = 0.0
+        self._win = []  # (time, watts) of the last minute, for the status line
+        self.lock = threading.Lock()
+
+    def run(self, stop):
+        prev = time.time()
+        while not stop.wait(self.period):
+            now = time.time()
+            try:
+                w = int(open(self.path).read()) / 1e6
+            except (OSError, ValueError):
+                continue
+            with self.lock:
+                self.joules += w * (now - prev)
+                self.seconds += now - prev
+                self.peak = max(self.peak, w)
+                self.last = w
+                self._win = [(t, v) for t, v in self._win if now - t < 60] + [(now, w)]
+            prev = now
+
+    def recent_avg(self):
+        with self.lock:
+            return statistics.fmean(v for _, v in self._win) if self._win else 0.0
+
+    def summary(self):
+        with self.lock:
+            if self.seconds <= 0:
+                return None
+            return {"avg_w": self.joules / self.seconds, "peak_w": self.peak, "kwh": self.joules / 3.6e6,
+                    "seconds": self.seconds}
+
+
 def slope_per_hour(points):
     """Least-squares slope of (seconds, value) points, per hour."""
     if len(points) < 4:
@@ -321,6 +374,12 @@ def main():
     series = {"rss_mb": [], "fds": [], "threads": [], "vram_mb": [], "gtt_mb": [], "temp_c": [], "probe_tps": []}
     server_gone = []
 
+    power = None
+    pw_path = gpu_power_path()
+    if pw_path:
+        power = PowerMeter(pw_path)
+        threading.Thread(target=power.run, args=(stop,), daemon=True).start()
+
     def sampler():
         next_probe = time.time() + 20
         while not stop.is_set() and time.time() < deadline:
@@ -342,6 +401,8 @@ def main():
                     series[k].append((now, g[k]))
             if g:
                 line.append(f"vram {g.get('vram_mb', 0):.0f} MB, gtt {g.get('gtt_mb', 0):.0f} MB, {g.get('temp_c', 0):.0f} C")
+            if power:
+                line.append(f"gpu {power.recent_avg():.0f} W (1 min avg)")
             with st.lock:
                 n_ok, n_fail = sum(st.ok.values()), sum(st.fail.values())
             log(f"ok {n_ok} fail {n_fail} | " + " | ".join(line))
@@ -405,9 +466,13 @@ def main():
         log(f"decode probe: first third {first:.1f} tok/s, last third {last:.1f} tok/s")
         if last < 0.85 * first:
             problems.append(f"decode speed fell {100 * (1 - last / first):.0f}%")
+    energy = power.summary() if power else None
+    if energy:
+        log(f"GPU power: avg {energy['avg_w']:.0f} W, peak {energy['peak_w']:.0f} W, {energy['kwh']:.3f} kWh over "
+            f"{energy['seconds'] / 60:.0f} min (GPU board only; CPU, RAM and fans are extra)")
     if a.json:
         with open(a.json, "w") as f:
-            json.dump({"ok": total_ok, "failed": total_fail, "problems": problems, "trends": trends,
+            json.dump({"ok": total_ok, "failed": total_fail, "problems": problems, "trends": trends, "gpu_power": energy,
                        "failures": st.failures[:100]}, f, indent=1)
     log("RESULT: " + ("FAIL: " + "; ".join(problems) if problems else "PASS"))
     sys.exit(1 if problems else 0)
