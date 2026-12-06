@@ -229,6 +229,9 @@ impl<'a> Recorder<'a> {
     /// Transfer-queue copy of `bytes` from src[src_off..] to dst[dst_off..] (byte offsets), with
     /// compute <-> transfer barriers around it.
     pub fn copy_buf_region(&mut self, src: &Buffer, src_off: u64, dst: &Buffer, dst_off: u64, bytes: u64) {
+        if bytes == 0 {
+            return; // a zero-size vkCmdCopyBuffer region is invalid (VUID-VkBufferCopy-size-01988)
+        }
         self.q8_cache = None;
         unsafe {
             let pre = [vk::MemoryBarrier::default()

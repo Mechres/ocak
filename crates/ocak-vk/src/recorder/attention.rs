@@ -1050,7 +1050,7 @@ impl<'a> Recorder<'a> {
         let gqa = attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 512 && head_dim.is_multiple_of(2);
         let chunk = if gqa { attn_gqa_chunk(n_t) } else { attn_split_chunk(n_t) };
         let max_split_bytes = n_heads as u64 * n_t.div_ceil(chunk) as u64 * (head_dim as u64 + 2) * 4;
-        if !self.attn_split || n_t <= attn_split_min_tokens() || max_split_bytes > self.ctx.attn_scratch_bytes {
+        if !self.attn_split || n_t <= attn_split_min_tokens() || max_split_bytes > self.ctx.attn_scratch_bytes || pos < self.attn_vis_end {
             let pc = [
                 off_u32(q_off),
                 off_u32(layer_kv_off),
