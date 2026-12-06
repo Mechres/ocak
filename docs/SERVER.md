@@ -109,7 +109,8 @@ the model's own folder wins; otherwise a matching projector anywhere in the mode
 `gemma-mmproj/`), the one with the closest file name first. `mtp-<model>.gguf` heads are companion files too: they
 are not listed as models.
 Gemma 4 images keep their aspect ratio in 48-pixel blocks, between 70 tokens and `--vision-max-tokens`; Gemma 3
-always uses 896 x 896 (256 tokens, stretched like the transformers processor; llama.cpp letterboxes instead).
+always uses 896 x 896 (256 tokens): a non-square image is scaled to fit and centred on a black canvas, as llama.cpp does
+(the transformers processor stretches it instead).
 On Gemma 3 and on Gemma 4 12B and larger the tokens of one image attend to each other in both directions, so an
 image is prefilled as one batch and is capped at 256 tokens there. The Gemma 4 E2B / E4B and Gemma 3 encoders
 run on Vulkan (Gemma 3: about 2 s per image, 55 s on the CPU); the Gemma 4 12B+ embedder has no transformer and runs

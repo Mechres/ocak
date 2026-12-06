@@ -739,10 +739,31 @@ pub fn resize_pillow(src: &[u8], w: usize, h: usize, tw: usize, th: usize, bicub
     cur
 }
 
+/// `rgb` (w x h) scaled by `min(side / w, side / h)` (sides rounded up, bilinear) and centred on a black `side` x
+/// `side` canvas (offsets rounded down), llama.cpp's `img_tool::resize` with `PAD_CEIL` and a black pad colour.
+fn pad_to_square(rgb: &[u8], w: usize, h: usize, side: usize) -> Vec<u8> {
+    let scale = (side as f32 / w as f32).min(side as f32 / h as f32);
+    let nw = ((w as f32 * scale).ceil() as usize).clamp(1, side);
+    let nh = ((h as f32 * scale).ceil() as usize).clamp(1, side);
+    let inner = if (nw, nh) == (w, h) {
+        rgb.to_vec()
+    } else {
+        resize_pillow(rgb, w, h, nw, nh, false)
+    };
+    let (ox, oy) = ((side - nw) / 2, (side - nh) / 2);
+    let mut out = vec![0u8; side * side * 3];
+    for y in 0..nh {
+        let dst = ((oy + y) * side + ox) * 3;
+        out[dst..dst + nw * 3].copy_from_slice(&inner[y * nw * 3..(y + 1) * nw * 3]);
+    }
+    out
+}
+
 /// Preprocessing of llama.cpp / transformers for the Gemma projectors. Gemma 4: the size keeps the aspect ratio,
 /// rounded to multiples of `align` (48) within [70, `max_tokens`] output tokens (capped by `max_image_tokens`),
-/// bicubic resize, pixels in [0, 1]. Gemma 3: stretched to `image_size` square (as the transformers processor does),
-/// bilinear, `(x - 0.5) / 0.5`. Returns planar `[3][h'][w']` floats and `(h', w')`.
+/// bicubic resize, pixels in [0, 1]. Gemma 3: scaled to fit the `image_size` square keeping the aspect ratio (sides
+/// rounded up) and centred on a black canvas, as llama.cpp does (`PAD_CEIL`; the transformers processor stretches
+/// instead), bilinear, `(x - 0.5) / 0.5`. Returns planar `[3][h'][w']` floats and `(h', w')`.
 pub fn preprocess_gemma(
     enc: &GemmaVisionEncoder,
     rgb: &[u8],
@@ -787,6 +808,8 @@ pub fn preprocess_gemma(
     };
     let resized = if (w2, h2) == (w, h) {
         rgb.to_vec()
+    } else if enc.kind == GemmaVisionKind::G3 {
+        pad_to_square(rgb, w, h, w2)
     } else {
         resize_pillow(rgb, w, h, w2, h2, bicubic)
     };
@@ -820,6 +843,28 @@ mod tests {
 
     fn total(e: &VisionEmbeds) -> f64 {
         e.main.iter().flatten().map(|&x| x as f64).sum()
+    }
+
+    /// Gemma 3 keeps the aspect ratio: a wide image is centred between black bars, a square one is just resized.
+    #[test]
+    fn gemma3_pads_instead_of_stretching() {
+        // 40 x 20 white: scale 896/40 for a side of 896 -> 896 x 448, bars of 224 rows above and below.
+        let wide = vec![255u8; 40 * 20 * 3];
+        let out = pad_to_square(&wide, 40, 20, 896);
+        let px = |x: usize, y: usize| out[(y * 896 + x) * 3];
+        assert_eq!(
+            (px(0, 0), px(450, 223), px(0, 224), px(895, 671), px(450, 672), px(0, 895)),
+            (0, 0, 255, 255, 0, 0)
+        );
+        // Odd leftovers: 7 x 3 into 10: scale 10/7, 10 x ceil(4.29) = 5 rows; (10 - 5) / 2 = 2 rows of bar above.
+        let small = vec![200u8; 7 * 3 * 3];
+        let out = pad_to_square(&small, 7, 3, 10);
+        let rows: Vec<u8> = (0..10).map(|y| out[(y * 10 + 5) * 3]).collect();
+        assert_eq!(rows.iter().filter(|&&v| v == 0).count(), 5, "{rows:?}");
+        assert_eq!((rows[1], rows[2], rows[6], rows[7]), (0, 200, 200, 0), "{rows:?}");
+        // A square image of the target size passes through unchanged.
+        let sq = (0..16 * 16 * 3).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        assert_eq!(pad_to_square(&sq, 16, 16, 16), sq);
     }
 
     /// Gemma 4 sizes keep the aspect ratio within [70, cap] tokens of 48x48 pixels; the Pillow resize keeps a
