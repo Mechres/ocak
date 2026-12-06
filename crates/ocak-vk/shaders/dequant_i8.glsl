@@ -47,17 +47,25 @@ void dqi8(uint rb, uint k0, out uint q0, out uint q1, out float d, out float m) 
 #endif
     uint j = (k0 >> 5) & 7u;
     uint l = k0 & 31u;
-    uint sb = b + 4u;
     uint sc, mn;
+    // 144- and 176-byte blocks are 4-byte aligned: d/dmin and the 12 packed scale bytes are four word loads.
+    uint wb = b >> 2;
+    uint dm = w32[wb];
+    uint s03 = w32[wb + 1u];   // scales of sub-blocks 0..3
+    uint s47 = w32[wb + 2u];   // mins of sub-blocks 0..3
+    uint s811 = w32[wb + 3u];  // low nibbles: scales / mins of sub-blocks 4..7
     if (j < 4u) {
-        sc = uint(w[sb + j]) & 63u;
-        mn = uint(w[sb + j + 4u]) & 63u;
+        sc = (s03 >> (j * 8u)) & 63u;
+        mn = (s47 >> (j * 8u)) & 63u;
     } else {
-        sc = (uint(w[sb + j + 4u]) & 0xFu) | ((uint(w[sb + j - 4u]) >> 6) << 4);
-        mn = (uint(w[sb + j + 4u]) >> 4) | ((uint(w[sb + j]) >> 6) << 4);
+        uint jj = (j - 4u) * 8u;
+        uint lo = (s811 >> jj) & 0xFFu;
+        sc = (lo & 0xFu) | (((s03 >> jj) >> 6) & 3u) << 4;
+        mn = (lo >> 4) | (((s47 >> jj) >> 6) & 3u) << 4;
     }
-    d = f16at(b) * float(sc);
-    m = f16at(b + 2u) * float(mn);
+    vec2 dmv = unpackHalf2x16(dm);
+    d = dmv.x * float(sc);
+    m = dmv.y * float(mn);
     uint sh = (j & 1u) * 4u;
 #if defined(Q4_K)
     uint qo = (b + 16u + (j >> 1) * 32u + l) >> 2;   // 4-byte aligned: 144-byte blocks
