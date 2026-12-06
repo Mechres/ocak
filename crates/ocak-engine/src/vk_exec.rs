@@ -71,6 +71,16 @@ fn rec_prof_report(record: std::time::Duration, gpu: std::time::Duration) {
     }
 }
 
+/// The layer after which a one-token decode step submits what it has recorded so far (see `OCAK_VK_SPLIT`).
+fn vk_split_layer(n_layers: usize) -> Option<usize> {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    match *ENV.get_or_init(|| std::env::var("OCAK_VK_SPLIT").ok().and_then(|v| v.parse::<usize>().ok())) {
+        Some(0) => None,
+        Some(l) => Some(l),
+        None => (n_layers >= 8).then_some(4),
+    }
+}
+
 fn max_verify() -> usize {
     crate::exec::max_verify_override()
         .unwrap_or(DEFAULT_MAX_VERIFY)
@@ -3054,12 +3064,7 @@ impl VkExec {
         // Submit the first layers while the CPU records the rest, so the GPU starts earlier: decode +5-9% on the 1.7B-4B
         // dense models (recording is 5-9% of a token, and the early submit also hides some submit latency). Layer 4 by
         // default, `OCAK_VK_SPLIT=<layer>` picks another, `OCAK_VK_SPLIT=0` switches it off.
-        static SPLIT_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-        let split_at = match *SPLIT_ENV.get_or_init(|| std::env::var("OCAK_VK_SPLIT").ok().and_then(|v| v.parse::<usize>().ok())) {
-            Some(0) => None,
-            Some(l) => Some(l),
-            None => (self.layers.len() >= 8).then_some(4),
-        };
+        let split_at = vk_split_layer(self.layers.len());
         for (li, l) in self.layers.iter().enumerate() {
             if split_at == Some(li) && li > 0 {
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -3497,7 +3502,15 @@ impl VkExec {
         } else {
             LastFfn::Skip
         };
-        self.record_batch_layers(&mut rec, chunk, pos0, false, l0..n_layer, last_ffn);
+        // A one-token step (Gemma 4's decode) submits the first layers early, like `forward_inner`.
+        match vk_split_layer(n_layer).filter(|&sp| chunk.len() == 1 && c.arch == "gemma4" && sp > l0 && sp < n_layer) {
+            Some(sp) => {
+                self.record_batch_layers(&mut rec, chunk, pos0, false, l0..sp, last_ffn);
+                rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
+                self.record_batch_layers(&mut rec, chunk, pos0, false, sp..n_layer, last_ffn);
+            }
+            None => self.record_batch_layers(&mut rec, chunk, pos0, false, l0..n_layer, last_ffn),
+        }
 
         let last_off = ((chunk.len() - 1) * c.n_embd) as u64;
         if collect_hiddens.is_some() {
