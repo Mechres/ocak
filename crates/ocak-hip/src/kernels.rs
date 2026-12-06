@@ -672,6 +672,23 @@ DEFINE_QMV_FLOAT_EXACT(qmv3_f16, u16, f16_bits_to_f32, 3u)
 DEFINE_QMV_FLOAT_EXACT(qmv1_bf16, u16, bf16_bits_to_f32, 1u)
 DEFINE_QMV_FLOAT_EXACT(qmv2_bf16, u16, bf16_bits_to_f32, 2u)
 DEFINE_QMV_FLOAT_EXACT(qmv3_bf16, u16, bf16_bits_to_f32, 3u)
+// 4 to 8 rows: the same per-lane FMA order as the generic qmv_* kernels (bit-identical results), eight weight loads
+// in flight per lane and the batch loop unrolled (the generic kernels loop over a runtime batch one load at a time).
+DEFINE_QMV_FLOAT_EXACT(qmv4_f32, float, CVT_F32, 4u)
+DEFINE_QMV_FLOAT_EXACT(qmv5_f32, float, CVT_F32, 5u)
+DEFINE_QMV_FLOAT_EXACT(qmv6_f32, float, CVT_F32, 6u)
+DEFINE_QMV_FLOAT_EXACT(qmv7_f32, float, CVT_F32, 7u)
+DEFINE_QMV_FLOAT_EXACT(qmv8_f32, float, CVT_F32, 8u)
+DEFINE_QMV_FLOAT_EXACT(qmv4_f16, u16, f16_bits_to_f32, 4u)
+DEFINE_QMV_FLOAT_EXACT(qmv5_f16, u16, f16_bits_to_f32, 5u)
+DEFINE_QMV_FLOAT_EXACT(qmv6_f16, u16, f16_bits_to_f32, 6u)
+DEFINE_QMV_FLOAT_EXACT(qmv7_f16, u16, f16_bits_to_f32, 7u)
+DEFINE_QMV_FLOAT_EXACT(qmv8_f16, u16, f16_bits_to_f32, 8u)
+DEFINE_QMV_FLOAT_EXACT(qmv4_bf16, u16, bf16_bits_to_f32, 4u)
+DEFINE_QMV_FLOAT_EXACT(qmv5_bf16, u16, bf16_bits_to_f32, 5u)
+DEFINE_QMV_FLOAT_EXACT(qmv6_bf16, u16, bf16_bits_to_f32, 6u)
+DEFINE_QMV_FLOAT_EXACT(qmv7_bf16, u16, bf16_bits_to_f32, 7u)
+DEFINE_QMV_FLOAT_EXACT(qmv8_bf16, u16, bf16_bits_to_f32, 8u)
 #undef CVT_F32
 
 #define DEFINE_QMV_NOMIN(NAME, UNPACK) \
@@ -2358,6 +2375,8 @@ pub struct HipKernels {
     qmv1_bf16: HipFunction,
     qmv2_bf16: HipFunction,
     qmv3_bf16: HipFunction,
+    /// `qmvB_{f32,f16,bf16}` for B = 4..=8, indexed `type * 5 + (B - 4)` (type 0 = f32, 1 = f16, 2 = bf16).
+    qmv_float_wide: Vec<HipFunction>,
     qmv_q4_0: HipFunction,
     qmv_q4_1: HipFunction,
     qmv_q5_0: HipFunction,
@@ -2446,6 +2465,15 @@ impl HipKernels {
             qmv1_bf16: module.function("qmv1_bf16")?,
             qmv2_bf16: module.function("qmv2_bf16")?,
             qmv3_bf16: module.function("qmv3_bf16")?,
+            qmv_float_wide: {
+                let mut v = Vec::with_capacity(15);
+                for ty in ["f32", "f16", "bf16"] {
+                    for b in 4..=8 {
+                        v.push(module.function(&format!("qmv{b}_{ty}"))?);
+                    }
+                }
+                v
+            },
             qmv_q4_0: module.function("qmv_q4_0")?,
             qmv_q4_1: module.function("qmv_q4_1")?,
             qmv_q5_0: module.function("qmv_q5_0")?,
@@ -2654,9 +2682,9 @@ impl HipKernels {
             };
         }
         match ty {
-            HipWType::F32 => self.launch_qmv_float(&self.qmv_f32, stream, w, x_f32, y, k, m, batch),
-            HipWType::F16 => self.launch_qmv_float(&self.qmv_f16, stream, w, x_f32, y, k, m, batch),
-            HipWType::BF16 => self.launch_qmv_float(&self.qmv_bf16, stream, w, x_f32, y, k, m, batch),
+            HipWType::F32 => self.launch_qmv_float_exact(&self.qmv_float_wide[(batch - 4) as usize], stream, w, x_f32, y, k, m),
+            HipWType::F16 => self.launch_qmv_float_exact(&self.qmv_float_wide[5 + (batch - 4) as usize], stream, w, x_f32, y, k, m),
+            HipWType::BF16 => self.launch_qmv_float_exact(&self.qmv_float_wide[10 + (batch - 4) as usize], stream, w, x_f32, y, k, m),
             HipWType::Q4_0 => self.launch_qmv(&self.qmv_q4_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
             HipWType::Q4_1 => self.launch_qmv(&self.qmv_q4_1, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
             HipWType::Q5_0 => self.launch_qmv(&self.qmv_q5_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k), batch),
@@ -2873,6 +2901,30 @@ impl HipKernels {
             &mut m as *mut _ as *mut c_void,
         ];
         unsafe { func.launch(stream, (m.div_ceil(4), 1, 1), (32, 4, 1), 0, &mut params) }
+    }
+
+    /// The generic float matvec (runtime batch loop): what `qmv` used for 4 to 8 rows before the unrolled kernels, kept
+    /// as the reference those are tested against (bit-identical results).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmv_float_reference(
+        &self,
+        ty: HipWType,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let f = match ty {
+            HipWType::F32 => &self.qmv_f32,
+            HipWType::F16 => &self.qmv_f16,
+            HipWType::BF16 => &self.qmv_bf16,
+            _ => return Err(HipError::InvalidArg(format!("{ty:?} is not a float type"))),
+        };
+        self.launch_qmv_float(f, stream, w, x, y, k, m, batch)
     }
 
     fn launch_qmv_float(

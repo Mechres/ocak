@@ -389,6 +389,33 @@ mod tests {
             let mean = sum_err / y_dec.len() as f64;
             assert!(mean <= 3e-3 * scale as f64, "qmv {ty:?}: mean err {mean} (scale {scale})");
 
+            // 1c) Float weights, 4..=8 rows: the unrolled kernels give the generic kernel's bits.
+            if matches!(hty, HipWType::F32 | HipWType::F16 | HipWType::BF16) {
+                for b in 4..=8u32 {
+                    let (ya, yb) = (
+                        ctx.alloc_buffer(b as usize * m * 4).unwrap(),
+                        ctx.alloc_buffer(b as usize * m * 4).unwrap(),
+                    );
+                    kernels
+                        .qmv(hty, &stream, &bw, &bx, &bxq, &bxsc, &ya, k as u32, m as u32, b)
+                        .unwrap();
+                    kernels
+                        .qmv_float_reference(hty, &stream, &bw, &bx, &yb, k as u32, m as u32, b)
+                        .unwrap();
+                    stream.synchronize().unwrap();
+                    let (mut va, mut vb) = (vec![0f32; b as usize * m], vec![0f32; b as usize * m]);
+                    ya.download_at(0, bytemuck::cast_slice_mut(&mut va)).unwrap();
+                    yb.download_at(0, bytemuck::cast_slice_mut(&mut vb)).unwrap();
+                    assert!(
+                        va.iter().zip(&vb).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{ty:?} batch {b}: differs from the generic kernel"
+                    );
+                    for i in 0..va.len() {
+                        assert!((y_cpu[i] - va[i]).abs() <= 2e-2 * scale, "{ty:?} batch {b}[{i}]");
+                    }
+                }
+            }
+
             // 2) Prefill qmm (with Split-K) for full batch = 37
             if hty.is_iq() {
                 iq_kernels

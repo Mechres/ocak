@@ -791,13 +791,12 @@ void kv_write_f16_meta(
 //     Reads pos from step_meta[1] (HIP Graph compatible).
 //     Grid: (n_kv_heads, n_splits, 1), Block: (32, group_size, 1) (group_size <= 16).
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(512)
-void attention_split_f16_meta(
+__device__ __forceinline__
+void attention_split_body(
     const float* __restrict__ q,
     const u32* __restrict__ kv_layer,
     const u32* __restrict__ page_table,
-    u32 pos0,
-    const u32* __restrict__ step_meta,
+    u32 pos,                       // position of the query (last key index)
     float* __restrict__ part_out,  // [n_heads, n_splits, head_dim]
     float* __restrict__ part_ml,   // [n_heads, n_splits, 2] (max, sum)
     u32 n_heads,
@@ -820,7 +819,6 @@ void attention_split_f16_meta(
     u32 lid = gy * 32u + lane;
     u32 nthreads = blockDim.y * 32u;
 
-    u32 pos = (step_meta != nullptr) ? (step_meta[1] + pos0) : pos0;
     u32 k_start = (sliding_window > 0u && pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u;
     u32 n_keys = pos + 1u - k_start;
     u32 chunk = (n_keys + n_splits - 1u) / n_splits;
@@ -932,8 +930,55 @@ void attention_split_f16_meta(
     }
 }
 
-extern "C" __global__ __launch_bounds__(64)
-void attention_merge_f16(
+extern "C" __global__ __launch_bounds__(512)
+void attention_split_f16_meta(
+    const float* __restrict__ q,
+    const u32* __restrict__ kv_layer,
+    const u32* __restrict__ page_table,
+    u32 pos0,
+    const u32* __restrict__ step_meta,
+    float* __restrict__ part_out,
+    float* __restrict__ part_ml,
+    u32 n_heads,
+    u32 n_kv_heads,
+    u32 head_dim,
+    u32 sliding_window,
+    u32 n_splits,
+    u32 q8
+) {
+    u32 pos = (step_meta != nullptr) ? (step_meta[1] + pos0) : pos0;
+    attention_split_body(q, kv_layer, page_table, pos, part_out, part_ml, n_heads, n_kv_heads, head_dim,
+                         sliding_window, n_splits, q8);
+}
+
+// All decode slots in one launch: grid (n_kv_heads, n_splits, slots). Slot z reads its position and its page-table
+// offset from slot_meta[2 * z], slot_meta[2 * z + 1]; its query row, partial results and output row sit at the
+// z-th stride of the shared buffers (part buffers hold n_heads * n_splits entries per slot).
+extern "C" __global__ __launch_bounds__(512)
+void attention_split_f16_slots(
+    const float* __restrict__ q,
+    const u32* __restrict__ kv_layer,
+    const u32* __restrict__ page_table,
+    const u32* __restrict__ slot_meta,
+    float* __restrict__ part_out,
+    float* __restrict__ part_ml,
+    u32 n_heads,
+    u32 n_kv_heads,
+    u32 head_dim,
+    u32 sliding_window,
+    u32 n_splits,
+    u32 q8
+) {
+    u32 z = blockIdx.z;
+    u32 pos = slot_meta[2u * z];
+    const u32* pt = page_table + slot_meta[2u * z + 1u];
+    u64 parts = (u64)n_heads * n_splits;
+    attention_split_body(q + (u64)z * n_heads * head_dim, kv_layer, pt, pos, part_out + z * parts * head_dim,
+                         part_ml + z * parts * 2u, n_heads, n_kv_heads, head_dim, sliding_window, n_splits, q8);
+}
+
+__device__ __forceinline__
+void attention_merge_body(
     const float* __restrict__ part_out,
     const float* __restrict__ part_ml,
     float* __restrict__ out,
@@ -967,6 +1012,33 @@ void attention_merge_f16(
         }
         orow[d] = acc * inv_l;
     }
+}
+
+extern "C" __global__ __launch_bounds__(64)
+void attention_merge_f16(
+    const float* __restrict__ part_out,
+    const float* __restrict__ part_ml,
+    float* __restrict__ out,
+    u32 head_dim,
+    u32 n_splits
+) {
+    attention_merge_body(part_out, part_ml, out, head_dim, n_splits);
+}
+
+// The merge for all decode slots: grid (n_heads, slots), the layout of `attention_split_f16_slots`.
+extern "C" __global__ __launch_bounds__(64)
+void attention_merge_f16_slots(
+    const float* __restrict__ part_out,
+    const float* __restrict__ part_ml,
+    float* __restrict__ out,
+    u32 head_dim,
+    u32 n_splits,
+    u32 n_heads
+) {
+    u32 z = blockIdx.y;
+    u64 parts = (u64)n_heads * n_splits;
+    attention_merge_body(part_out + z * parts * head_dim, part_ml + z * parts * 2u,
+                         out + (u64)z * n_heads * head_dim, head_dim, n_splits);
 }
 
 // Fused Split-K attention merge + Q8 quantize (head_dim % 32 == 0, 1 WG of 64 threads = 2 warps per head).
@@ -1735,6 +1807,8 @@ pub struct HipDenseOps {
     kv_write_f16_meta: HipFunction,
     attention_f16: HipFunction,
     attention_split_f16_meta: HipFunction,
+    attention_split_f16_slots: HipFunction,
+    attention_merge_f16_slots: HipFunction,
     attention_merge_f16: HipFunction,
     attention_merge_q8_f16: HipFunction,
     attention_prefill_f16: HipFunction,
@@ -1800,6 +1874,8 @@ impl HipDenseOps {
             kv_write_f16_meta: module.function("kv_write_f16_meta")?,
             attention_f16: module.function("attention_f16")?,
             attention_split_f16_meta: module.function("attention_split_f16_meta")?,
+            attention_split_f16_slots: module.function("attention_split_f16_slots")?,
+            attention_merge_f16_slots: module.function("attention_merge_f16_slots")?,
             attention_merge_f16: module.function("attention_merge_f16")?,
             attention_merge_q8_f16: module.function("attention_merge_q8_f16")?,
             attention_prefill_f16: module.function("attention_prefill_f16")?,
@@ -2509,6 +2585,90 @@ impl HipDenseOps {
             &mut ns2 as *mut _ as *mut c_void,
         ];
         unsafe { self.attention_merge_f16.launch(stream, (n_heads, 1, 1), (64, 1, 1), 0, &mut p2) }
+    }
+
+    /// Split-K decode attention for `n_slots` sequences in two launches: slot `z` has its query row at `q[z]`, its
+    /// position and page-table offset in `slot_meta[2 z .. 2 z + 2]`, and writes `out[z]`. `part_out` / `part_ml`
+    /// must hold `n_slots * n_heads * n_splits` partial results (`head_dim` floats and 2 floats each).
+    pub fn attention_decode_split_slots(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kv: &HipBuffer,
+        kv_byte_offset: usize,
+        page_table: &HipBuffer,
+        slot_meta: &HipBuffer,
+        part_out: &HipBuffer,
+        part_ml: &HipBuffer,
+        out: &HipBuffer,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        sliding_window: u32,
+        n_splits: u32,
+        q8: bool,
+        n_slots: u32,
+    ) -> Result<(), HipError> {
+        if n_slots == 0 {
+            return Ok(());
+        }
+        if n_splits == 0 || n_splits > 32 {
+            return Err(HipError::InvalidArg(format!(
+                "attention_decode_split_slots n_splits={n_splits} out of 1..=32"
+            )));
+        }
+        if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) || n_heads / n_kv_heads > 16 {
+            return Err(HipError::InvalidArg(format!(
+                "attention_decode_split_slots invalid heads {n_heads}/{n_kv_heads}"
+            )));
+        }
+        if head_dim == 0 || head_dim > self.max_head_dim() || !head_dim.is_multiple_of(2) {
+            return Err(HipError::InvalidArg(format!(
+                "attention_decode_split_slots invalid head_dim={head_dim} (must be even 2..=256)"
+            )));
+        }
+        let group_size = n_heads / n_kv_heads;
+        let mut qp = q.as_device_ptr();
+        let mut kvp = kv.device_ptr_at(kv_byte_offset)?;
+        let mut ptp = page_table.as_device_ptr();
+        let mut mp = slot_meta.as_device_ptr();
+        let mut pop = part_out.as_device_ptr();
+        let mut pmlp = part_ml.as_device_ptr();
+        let (mut nh, mut nkv, mut hd, mut sw, mut ns, mut qkv8) = (n_heads, n_kv_heads, head_dim, sliding_window, n_splits, u32::from(q8));
+        let mut p1: [*mut c_void; 12] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kvp as *mut _ as *mut c_void,
+            &mut ptp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut pop as *mut _ as *mut c_void,
+            &mut pmlp as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nkv as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut sw as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+            &mut qkv8 as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.attention_split_f16_slots
+                .launch(stream, (n_kv_heads, n_splits, n_slots), (32, group_size, 1), 0, &mut p1)
+        }?;
+        let mut pop2 = part_out.as_device_ptr();
+        let mut pmlp2 = part_ml.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let (mut hd2, mut ns2, mut nh2) = (head_dim, n_splits, n_heads);
+        let mut p2: [*mut c_void; 6] = [
+            &mut pop2 as *mut _ as *mut c_void,
+            &mut pmlp2 as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut hd2 as *mut _ as *mut c_void,
+            &mut ns2 as *mut _ as *mut c_void,
+            &mut nh2 as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.attention_merge_f16_slots
+                .launch(stream, (n_heads, n_slots, 1), (64, 1, 1), 0, &mut p2)
+        }
     }
 
     pub fn rms_norm_q8(

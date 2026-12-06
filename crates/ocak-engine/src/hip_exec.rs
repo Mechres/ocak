@@ -17,6 +17,9 @@ const PREFILL_BATCH_DEFAULT: usize = 256;
 const SMALL_MODEL_BYTES: u64 = 6 << 30;
 const MAX_VERIFY: usize = 4;
 /// Split-K parts for decode attention. 32 beats 8 by 25-45% at 4k context and is neutral at 128 (empty splits exit early).
+/// Most decode slots whose attention runs in one batched launch (`attention_decode_split_slots`); more fall back to one
+/// launch pair per slot. Sizes the per-slot partial-result buffers.
+const MAX_SLOT_ATTN: usize = 16;
 const DECODE_ATTN_SPLITS: u32 = 32;
 /// Split-K parts for the 512-wide attention layers (Gemma 4): few KV heads, so more parts keep the GPU busy.
 const WIDE_ATTN_SPLITS: u32 = 32;
@@ -199,6 +202,9 @@ pub struct HipExec {
     split_buf: HipBuffer,
     attn_part_out: HipBuffer,
     attn_part_ml: HipBuffer,
+    /// The same per slot (`MAX_SLOT_ATTN` of them) for the batched multi-slot attention.
+    slots_part_out: HipBuffer,
+    slots_part_ml: HipBuffer,
     // Device-resident [token, pos] metadata for static HIP Graph decode & verify
     step_meta: HipBuffer,
     /// Pinned host staging for `step_meta` (async H2D copy instead of a blocking hipMemcpy).
@@ -987,6 +993,8 @@ impl HipExec {
             split_buf: mk_f32(2 * 1024 * 1024)?,
             attn_part_out: mk_f32(cfg.n_head * WIDE_ATTN_SPLITS as usize * cfg.head_dim)?,
             attn_part_ml: mk_f32(cfg.n_head * WIDE_ATTN_SPLITS as usize * 2)?,
+            slots_part_out: mk_f32(MAX_SLOT_ATTN * cfg.n_head * WIDE_ATTN_SPLITS as usize * cfg.head_dim)?,
+            slots_part_ml: mk_f32(MAX_SLOT_ATTN * cfg.n_head * WIDE_ATTN_SPLITS as usize * 2)?,
             step_meta: ctx.alloc_buffer(16).map_err(|e| EngineError::Backend(e.to_string()))?,
             meta_pinned: ctx.alloc_pinned(16).map_err(|e| EngineError::Backend(e.to_string()))?,
             slot_meta: ctx.alloc_buffer(pb * 8).map_err(|e| EngineError::Backend(e.to_string()))?,
@@ -1748,14 +1756,17 @@ impl HipExec {
                     }
 
                     if !self.slot_rows.is_empty() {
-                        // One decode step per sequence: each row has its own position and page table.
+                        // One decode step per sequence: each row has its own position and page table (device-side in
+                        // `slot_meta`, rope offsets in `slot_delta`), so RoPE, the KV write and the attention each
+                        // take one launch for all rows, not one per row.
                         let (q_row, k_row) = ((nh * hd) as usize * 4, (*n_head_kv * hd) as usize * 4);
                         let kv_off = self.kv_layer_off[*kv_layer_idx];
                         let pt = self.pt_for(*sliding_window);
-                        for (bi, r) in self.slot_rows.iter().enumerate() {
-                            let q_b = self.q.sub_buffer(bi * q_row, q_row)?;
-                            let k_b = self.k.sub_buffer(bi * k_row, k_row)?;
-                            if *use_rope_factors {
+                        let n_rows = self.slot_rows.len() as u32;
+                        if *use_rope_factors {
+                            for (bi, r) in self.slot_rows.iter().enumerate() {
+                                let q_b = self.q.sub_buffer(bi * q_row, q_row)?;
+                                let k_b = self.k.sub_buffer(bi * k_row, k_row)?;
                                 let nkv = if *writes_kv { *n_head_kv } else { 0 };
                                 self.hops.rope_ext_or_meta(
                                     s,
@@ -1773,40 +1784,82 @@ impl HipExec {
                                     true,
                                     1,
                                 )?;
-                            } else {
-                                ops.rope_or_meta(s, &q_b, nh, hd, nr, r.rope_pos, None, *rope_base, mode, 1)?;
-                                if *writes_kv {
-                                    ops.rope_or_meta(s, &k_b, *n_head_kv, hd, nr, r.rope_pos, None, *rope_base, mode, 1)?;
-                                }
                             }
+                        } else {
+                            ops.rope_slots(s, &self.q, &self.slot_meta, &self.slot_delta, nh, hd, nr, *rope_base, mode, n_rows)?;
                             if *writes_kv {
-                                let v_b = self.v.sub_buffer(bi * k_row, k_row)?;
-                                let pt_b = pt.sub_buffer(r.pt_off * 4, r.pt_len.max(1) * 4)?;
-                                ops.kv_write_or_meta(s, &k_b, &v_b, &self.kv, kv_off, &pt_b, r.pos, None, *n_head_kv * hd, 1, self.q8_kv)?;
+                                ops.rope_slots(
+                                    s,
+                                    &self.k,
+                                    &self.slot_meta,
+                                    &self.slot_delta,
+                                    *n_head_kv,
+                                    hd,
+                                    nr,
+                                    *rope_base,
+                                    mode,
+                                    n_rows,
+                                )?;
                             }
                         }
-                        for (bi, r) in self.slot_rows.iter().enumerate() {
-                            let q_b = self.q.sub_buffer(bi * q_row, q_row)?;
-                            let out_b = self.attn.sub_buffer(bi * q_row, q_row)?;
-                            let pt_b = pt.sub_buffer(r.pt_off * 4, r.pt_len.max(1) * 4)?;
-                            ops.attention_decode_split_or_meta(
+                        if *writes_kv {
+                            ops.kv_write_slots(
                                 s,
-                                &q_b,
+                                &self.k,
+                                &self.v,
                                 &self.kv,
                                 kv_off,
-                                &pt_b,
-                                r.pos,
-                                None,
-                                &self.attn_part_out,
-                                &self.attn_part_ml,
-                                &out_b,
+                                pt,
+                                &self.slot_meta,
+                                *n_head_kv * hd,
+                                n_rows,
+                                self.q8_kv,
+                            )?;
+                        }
+                        let splits = if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS };
+                        if self.slot_rows.len() <= MAX_SLOT_ATTN {
+                            ops.attention_decode_split_slots(
+                                s,
+                                &self.q,
+                                &self.kv,
+                                kv_off,
+                                pt,
+                                &self.slot_meta,
+                                &self.slots_part_out,
+                                &self.slots_part_ml,
+                                &self.attn,
                                 nh,
                                 *n_head_kv,
                                 hd,
                                 *sliding_window,
-                                if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS },
+                                splits,
                                 self.q8_kv,
+                                n_rows,
                             )?;
+                        } else {
+                            for (bi, r) in self.slot_rows.iter().enumerate() {
+                                let q_b = self.q.sub_buffer(bi * q_row, q_row)?;
+                                let out_b = self.attn.sub_buffer(bi * q_row, q_row)?;
+                                let pt_b = pt.sub_buffer(r.pt_off * 4, r.pt_len.max(1) * 4)?;
+                                ops.attention_decode_split_or_meta(
+                                    s,
+                                    &q_b,
+                                    &self.kv,
+                                    kv_off,
+                                    &pt_b,
+                                    r.pos,
+                                    None,
+                                    &self.attn_part_out,
+                                    &self.attn_part_ml,
+                                    &out_b,
+                                    nh,
+                                    *n_head_kv,
+                                    hd,
+                                    *sliding_window,
+                                    splits,
+                                    self.q8_kv,
+                                )?;
+                            }
                         }
                     } else {
                         if let (Some(_), Some(sec)) = (self.image_n_ds, self.cfg.rope_sections) {
@@ -3396,38 +3449,63 @@ impl Executor for HipExec {
                         self.q8_kv,
                     )
                     .map_err(map_e)?;
-                // Each slot runs the single-sequence decode attention (GQA-grouped, 32-way split-K) on its own query
-                // rows, page-table slice and position. The one-wave-per-(head, slot) `attention_slots` kernel walked
-                // the whole context serially: two requests at 7k tokens decoded at 2-3 tok/s.
-                let row_bytes = qd as usize * 4;
-                for (bi, slot) in slots.iter().enumerate() {
-                    let q_b = self.q.sub_buffer(bi * row_bytes, row_bytes).map_err(map_e)?;
-                    let out_b = self.attn.sub_buffer(bi * row_bytes, row_bytes).map_err(map_e)?;
-                    let pt_off = slot_meta_host[bi * 2 + 1] as usize;
-                    let pt_b = self
-                        .pt_for(*sliding_window)
-                        .sub_buffer(pt_off * 4, slot.page_table.len().max(1) * 4)
-                        .map_err(map_e)?;
+                // Every slot runs the single-sequence decode attention (GQA-grouped, 32-way split-K) on its own query
+                // row, page-table slice and position, all slots in one launch pair (grid z = slot). The one-wave-per-
+                // (head, slot) `attention_slots` kernel walked the whole context serially: two requests at 7k tokens
+                // decoded at 2-3 tok/s. Past `MAX_SLOT_ATTN` slots, one launch pair per slot.
+                let splits = if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS };
+                if slots.len() <= MAX_SLOT_ATTN {
                     self.ops
-                        .attention_decode_split_or_meta(
+                        .attention_decode_split_slots(
                             s,
-                            &q_b,
+                            &self.q,
                             &self.kv,
                             kv_off,
-                            &pt_b,
-                            slot.pos as u32,
-                            None,
-                            &self.attn_part_out,
-                            &self.attn_part_ml,
-                            &out_b,
+                            self.pt_for(*sliding_window),
+                            &self.slot_meta,
+                            &self.slots_part_out,
+                            &self.slots_part_ml,
+                            &self.attn,
                             nh,
                             *n_head_kv,
                             hd,
                             *sliding_window,
-                            if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS },
+                            splits,
                             self.q8_kv,
+                            b,
                         )
                         .map_err(map_e)?;
+                } else {
+                    let row_bytes = qd as usize * 4;
+                    for (bi, slot) in slots.iter().enumerate() {
+                        let q_b = self.q.sub_buffer(bi * row_bytes, row_bytes).map_err(map_e)?;
+                        let out_b = self.attn.sub_buffer(bi * row_bytes, row_bytes).map_err(map_e)?;
+                        let pt_off = slot_meta_host[bi * 2 + 1] as usize;
+                        let pt_b = self
+                            .pt_for(*sliding_window)
+                            .sub_buffer(pt_off * 4, slot.page_table.len().max(1) * 4)
+                            .map_err(map_e)?;
+                        self.ops
+                            .attention_decode_split_or_meta(
+                                s,
+                                &q_b,
+                                &self.kv,
+                                kv_off,
+                                &pt_b,
+                                slot.pos as u32,
+                                None,
+                                &self.attn_part_out,
+                                &self.attn_part_ml,
+                                &out_b,
+                                nh,
+                                *n_head_kv,
+                                hd,
+                                *sliding_window,
+                                splits,
+                                self.q8_kv,
+                            )
+                            .map_err(map_e)?;
+                    }
                 }
 
                 if *gated_q {

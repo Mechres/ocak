@@ -4592,7 +4592,12 @@ mod tests {
             },
         )
         .unwrap();
-        for n in [1usize, 2, 4, 8] {
+        // OCAK_TEST_SLOTS=4 (or 1,4,8) picks the slot counts; default 1, 2, 4, 8.
+        let counts: Vec<usize> = std::env::var("OCAK_TEST_SLOTS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![1, 2, 4, 8]);
+        for n in counts {
             let mut slots: Vec<_> = (0..n)
                 .map(|i| {
                     eng.open_slot(GenRequest {
