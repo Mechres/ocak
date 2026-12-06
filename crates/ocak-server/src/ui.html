@@ -251,6 +251,12 @@
   tr:last-child td { border-bottom:0; }
   tbody tr:hover td { background:var(--hover); }
   th { color:var(--faint); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:.06em; }
+  th button { all:unset; cursor:pointer; display:inline-flex; align-items:center; gap:4px; }
+  th button:hover, th button.on { color:var(--fg); }
+  th button:focus-visible { outline:2px solid var(--acc); outline-offset:2px; border-radius:3px; }
+  th .ar { color:var(--acc); font-size:10px; }
+  .card-head .right2 { display:flex; align-items:center; gap:10px; }
+  .card-head .right2 button { padding:3px 9px; font-size:11.5px; }
   td.name { font-family:var(--mono); font-size:12.5px; }
   td.dim { color:var(--mut); }
   tr.proj td { color:var(--faint); }
@@ -343,8 +349,8 @@
         <div class="card"><div class="label"><span class="ic" data-icon="pulse"></span>Inference</div><div class="val" id="stats">--</div><div class="sub" id="kv">--</div></div>
       </div>
       <div class="card">
-        <div class="card-head"><span class="title">Models</span><span class="count" id="modelCount"></span></div>
-        <div class="tablewrap"><table><thead><tr><th>Model</th><th>Arch</th><th>Size</th><th>Engine</th><th>State</th><th></th></tr></thead><tbody id="models"></tbody></table></div>
+        <div class="card-head"><span class="title">Models</span><span class="right2"><span class="count" id="modelCount"></span><button id="sortReset" hidden>Default order</button></span></div>
+        <div class="tablewrap"><table><thead><tr id="modelHead"><th data-k="id">Model</th><th data-k="arch">Arch</th><th data-k="size">Size</th><th data-k="engine">Engine</th><th data-k="state">State</th><th></th></tr></thead><tbody id="models"></tbody></table></div>
       </div>
     </div>
   </section>
@@ -476,16 +482,56 @@ function renderStatus(s) {
   $('hip').textContent = s.hip ? s.hip.detail : '';
   $('stats').textContent = s.tokens_generated_total + ' tok · ' + s.requests_total + ' req';
   $('kv').textContent = 'Radix KV prefix hits: ' + s.kv_radix_hits_total;
+  const raw = s.models || [];
+  lastModels = raw;
+  renderModelTable();
+  const seen = new Set();
+  const chatModels = sortModels(raw.filter(m => !m.is_mmproj && !/asr/i.test(m.id) && !seen.has(m.id) && seen.add(m.id)));
+  const sig = chatModels.map(m => m.id + ':' + m.residency + ':' + (m.modalities || []).join(',')).join('|');
+  if (sig !== models.sig) { models = chatModels; models.sig = sig; fillModelSelect(); }
+}
+// Dashboard table: click a column to sort by it (again to reverse); companion files (projectors, MTP heads) stay last.
+let lastModels = [], tableSig = '';
+const dashSort = { k: null, dir: 1 };
+const RES_RANK = { active_gpu: 0, warm_sleep: 1, cold_catalog: 2 };
+const SORT_KEYS = {
+  id: m => m.id.toLowerCase(), arch: m => family(m) + ' ' + m.arch, size: m => m.size_bytes, engine: m => m.engine,
+  state: m => (RES_RANK[m.residency] ?? 9),
+};
+function companion(m) { return m.arch === 'clip' ? 'projector' : 'MTP head'; }
+function renderModelTable() {
+  const by = (list, fallback) => {
+    if (!dashSort.k) return fallback(list);
+    const key = SORT_KEYS[dashSort.k];
+    return [...list].sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : a.id.localeCompare(b.id)) * dashSort.dir; });
+  };
+  const raw = lastModels;
+  const list = [...by(raw.filter(m => !m.is_mmproj), sortModels), ...by(raw.filter(m => m.is_mmproj), l => [...l].sort((a, b) => a.id.localeCompare(b.id)))];
+  for (const th of document.querySelectorAll('#modelHead th[data-k]')) {
+    const k = th.dataset.k;
+    if (!th.firstChild || th.firstChild.nodeName !== 'BUTTON') {
+      const b = el('button', null, th.textContent); th.replaceChildren(b);
+      b.onclick = () => { if (dashSort.k === k) dashSort.dir = -dashSort.dir; else { dashSort.k = k; dashSort.dir = k === 'size' ? -1 : 1; } tableSig = ''; renderModelTable(); };
+    }
+    const b = th.firstChild;
+    b.classList.toggle('on', dashSort.k === k);
+    b.replaceChildren(b.firstChild.nodeType === 3 ? b.firstChild : document.createTextNode(b.textContent));
+    if (dashSort.k === k) b.append(el('span', 'ar', dashSort.dir > 0 ? '▲' : '▼'));
+  }
+  $('sortReset').hidden = !dashSort.k;
+  // Rebuild only when something changed (the status stream ticks every second; rebuilding would steal clicks).
+  const sig = (dashSort.k || '') + dashSort.dir + list.map(m => m.id + m.residency).join('|');
+  if (sig === tableSig) return;
+  tableSig = sig;
   const td = (t, cls) => el('td', cls, t);
   const btn = (label, id, op) => { const b = el('button', null, label); b.onclick = () => modelAction(id, op); return b; };
-  const raw = s.models || [];
-  const list = [...sortModels(raw.filter(m => !m.is_mmproj)), ...raw.filter(m => m.is_mmproj).sort((a, b) => a.id.localeCompare(b.id))];
-  $('modelCount').textContent = list.filter(m => !m.is_mmproj).length + ' models · ' + list.filter(m => m.is_mmproj).length + ' projectors';
+  const nComp = list.filter(m => m.is_mmproj).length;
+  $('modelCount').textContent = (list.length - nComp) + ' models · ' + nComp + ' companion files';
   $('models').replaceChildren(...list.map(m => {
     const tr = el('tr', m.is_mmproj ? 'proj' : null);
     tr.append(td(m.id, 'name'), td(m.arch, 'dim'), td(gi(m.size_bytes), 'dim'), td(m.engine, 'dim'));
     const c1 = el('td');
-    if (m.is_mmproj) c1.append(el('span', 'tag', 'projector'));
+    if (m.is_mmproj) c1.append(el('span', 'tag', companion(m)));
     else c1.append(el('span', 'pill ' + String(m.residency).replace(/[^A-Za-z0-9_-]/g, ''), RESIDENCY[m.residency] || m.residency));
     const c2 = el('td');
     if (!m.is_mmproj) { const a = el('div', 'acts'); const ld = btn('Load', m.id, 'load'), ul = btn('Unload', m.id, 'sleep');
@@ -494,11 +540,8 @@ function renderStatus(s) {
     tr.append(c1, c2);
     return tr;
   }));
-  const seen = new Set();
-  const chatModels = sortModels(raw.filter(m => !m.is_mmproj && !/asr/i.test(m.id) && !seen.has(m.id) && seen.add(m.id)));
-  const sig = chatModels.map(m => m.id + ':' + m.residency + ':' + (m.modalities || []).join(',')).join('|');
-  if (sig !== models.sig) { models = chatModels; models.sig = sig; fillModelSelect(); }
 }
+$('sortReset').onclick = () => { dashSort.k = null; dashSort.dir = 1; tableSig = ''; renderModelTable(); };
 async function modelAction(id, op) {
   await fetch('/v1/ocak/models/' + encodeURIComponent(id) + '/' + op, { method: 'POST', headers: authHeaders() });
 }

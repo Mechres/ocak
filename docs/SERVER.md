@@ -93,7 +93,10 @@ Each image is scaled (aspect ratio kept, sides multiples of 32) to at most `--vi
 requests skip MTP drafting. Output matches `llama-mtmd-cli` for greedy decoding on the same image.
 
 The projector has to belong to the model's family (`qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` / `gemma4uv`
-for Gemma 4, `gemma3` for Gemma 3) and end in its embedding width, so several projectors can share a folder.
+for Gemma 4, `gemma3` for Gemma 3) and end in its embedding width, so several projectors can share a folder. One in
+the model's own folder wins; otherwise a matching projector anywhere in the models folders is used (e.g. a shared
+`gemma-mmproj/`), the one with the closest file name first. `mtp-<model>.gguf` heads are companion files too: they
+are not listed as models.
 Gemma 4 images keep their aspect ratio in 48-pixel blocks, between 70 tokens and `--vision-max-tokens`; Gemma 3
 always uses 896 x 896 (256 tokens, stretched like the transformers processor; llama.cpp letterboxes instead).
 On Gemma 3 and on Gemma 4 12B and larger the tokens of one image attend to each other in both directions, so an

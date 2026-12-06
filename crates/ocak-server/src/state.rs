@@ -137,7 +137,7 @@ pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
 
 impl AppState {
     /// The vision projector of a decoder that the native engine serves with image input (`native_vision` on, a
-    /// projector of the model's family in the same directory: `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
+    /// projector of the model's family, see `probe_vision_mmproj`: `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
     /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3; not the ASR model).
     pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
         if !self.cfg.native_vision
@@ -158,6 +158,8 @@ impl AppState {
         found
     }
 
+    /// The projector for `e`: one of its family that ends in its embedding width, from the model's own folder, else from
+    /// any models folder (e.g. a shared `gemma-mmproj/`), the closest file name first.
     fn probe_vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
         let dir = e.path.parent()?;
         // The projector must end in this model's embedding width (several Qwen-VL projectors can share a folder).
@@ -165,7 +167,7 @@ impl AppState {
         let mut cands: Vec<&CatalogEntry> = self
             .catalog
             .iter()
-            .filter(|m| m.is_mmproj && m.path.parent() == Some(dir))
+            .filter(|m| m.is_mmproj && m.arch == "clip")
             .filter(|m| {
                 ocak_gguf::GgufFile::open(&m.path).ok().is_some_and(|g| {
                     let ty = g.get_str("clip.vision.projector_type").or_else(|| g.get_str("clip.projector_type"));
@@ -178,7 +180,23 @@ impl AppState {
                 })
             })
             .collect();
-        cands.sort_by_key(|m| !m.id.to_lowercase().contains("f16")); // the validated precision first
+        // Same folder first, then the most file-name words in common with the model, then the validated F16.
+        let words = |s: &str| -> Vec<String> {
+            s.to_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty() && *w != "mmproj")
+                .map(str::to_string)
+                .collect()
+        };
+        let model_words = words(&e.id);
+        let common = |m: &CatalogEntry| words(&m.id).iter().filter(|w| model_words.contains(w)).count();
+        cands.sort_by_key(|m| {
+            (
+                m.path.parent() != Some(dir),
+                std::cmp::Reverse(common(m)),
+                !m.id.to_lowercase().contains("f16"),
+            )
+        });
         cands.first().map(|m| m.path.clone())
     }
 
@@ -798,7 +816,7 @@ impl AppState {
         let mmproj = entry.path.parent().and_then(|dir| {
             self.catalog
                 .iter()
-                .find(|c| c.is_mmproj && c.path.parent() == Some(dir))
+                .find(|c| c.is_mmproj && c.arch == "clip" && c.path.parent() == Some(dir))
                 .map(|c| c.path.as_path())
         });
         let port = self.next_bridge_port.fetch_add(1, Ordering::Relaxed) as u16;

@@ -14,6 +14,9 @@ pub struct CatalogEntry {
     pub n_layers: u64,
     pub n_ctx_train: u64,
     pub sha256: Option<String>,
+    /// A companion file, not a model to load or chat with: a vision / audio projector (`mmproj-*`, arch `clip`) or a
+    /// speculative-decoding head (`mtp-*.gguf`, loaded next to its model). Only files whose name starts with `mtp-`
+    /// count as heads: models with "mtp" elsewhere in the name carry their own NextN layer and are full models.
     pub is_mmproj: bool,
 }
 
@@ -36,7 +39,7 @@ fn quant_summary(g: &GgufFile) -> String {
 pub fn describe(path: &Path) -> Option<CatalogEntry> {
     let g = GgufFile::open(path).ok()?;
     let id = path.file_stem()?.to_string_lossy().to_string();
-    let is_mmproj = id.starts_with("mmproj") || g.architecture() == Some("clip");
+    let is_mmproj = id.starts_with("mmproj") || id.starts_with("mtp-") || g.architecture() == Some("clip");
     Some(CatalogEntry {
         id,
         path: path.to_path_buf(),
