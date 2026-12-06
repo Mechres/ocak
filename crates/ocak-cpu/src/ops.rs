@@ -239,6 +239,39 @@ pub fn attention_swa_cap(
     sliding_window: usize,
     softcap: f32,
 ) {
+    attention_swa_cap_vis(
+        q,
+        kv,
+        layer_off,
+        page_table,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        pos,
+        0,
+        sliding_window,
+        softcap,
+    );
+}
+
+/// `attention_swa_cap` for the query at `pos` when the keys up to `vis_end - 1` are visible even ahead of it (the
+/// tokens of one image on Gemma 3 and Gemma 4 12B+ attend to each other in both directions); `vis_end <= pos + 1`
+/// is plain causal attention.
+pub fn attention_swa_cap_vis(
+    q: &[f32],
+    kv: &[f32],
+    layer_off: usize,
+    page_table: &[u32],
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    vis_end: usize,
+    sliding_window: usize,
+    softcap: f32,
+) {
     let kv_dim = n_kv_heads * head_dim;
     let group = n_heads / n_kv_heads;
     let scale = 1.0 / (head_dim as f32).sqrt();
@@ -247,12 +280,14 @@ pub fn attention_swa_cap(
     } else {
         0
     };
-    let mut scores = vec![0f32; pos + 1];
+    // Keys ahead of the query (bidirectional image tokens) are visible below `vis_end`, whatever the window.
+    let t_last = pos.max(vis_end.saturating_sub(1));
+    let mut scores = vec![0f32; t_last + 1];
     for h in 0..n_heads {
         let kvh = h / group;
         let qh = &q[h * head_dim..(h + 1) * head_dim];
         let mut mx = f32::NEG_INFINITY;
-        for t in t_start..=pos {
+        for t in t_start..=t_last {
             let page = page_table[t / PAGE] as usize;
             let o = layer_off + kv_index(page, 0, t % PAGE, kv_dim) + kvh * head_dim;
             let kk = &kv[o..o + head_dim];
@@ -264,13 +299,13 @@ pub fn attention_swa_cap(
             mx = mx.max(s);
         }
         let mut sum = 0f32;
-        for s in scores[t_start..=pos].iter_mut() {
+        for s in scores[t_start..=t_last].iter_mut() {
             *s = (*s - mx).exp();
             sum += *s;
         }
         let oh = &mut out[h * head_dim..(h + 1) * head_dim];
         oh.fill(0.0);
-        for t in t_start..=pos {
+        for t in t_start..=t_last {
             let page = page_table[t / PAGE] as usize;
             let o = layer_off + kv_index(page, 1, t % PAGE, kv_dim) + kvh * head_dim;
             let w = scores[t] / sum;

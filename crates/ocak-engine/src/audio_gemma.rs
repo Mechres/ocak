@@ -633,7 +633,7 @@ mod tests {
     }
 
     /// End to end: a Gemma 4 model transcribes a WAV file (`OCAK_GEMMA_AUDIO=model,mmproj,wav[,expected words]`,
-    /// `OCAK_GEMMA_BACKEND=hip|vulkan`); the slot path (the server's) must give the same greedy text.
+    /// `OCAK_GEMMA_BACKEND=hip|vulkan|cpu`); the slot path (the server's) must give the same greedy text.
     #[test]
     #[ignore = "needs OCAK_GEMMA_AUDIO and a GPU"]
     fn gemma_transcribes_audio() {
@@ -642,6 +642,7 @@ mod tests {
         let parts: Vec<&str> = spec.split(',').collect();
         let backend = match std::env::var("OCAK_GEMMA_BACKEND").as_deref() {
             Ok("hip") => BackendKind::Hip,
+            Ok("cpu") => BackendKind::CpuAvx2,
             _ => BackendKind::Vulkan,
         };
         let _g = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

@@ -137,7 +137,10 @@ Decided against, or not possible here, with the reason:
   RoPE positions; on Gemma 3 and Gemma 4 12B+ they attend to each other in both directions (`vis_end` in the
   prefill attention kernels on Vulkan and HIP, llama.cpp `mtmd_decode_use_non_causal`), so one image must be a
   single prefill batch and is capped at 256 tokens. Gemma 4 image rows take the per-layer token row of token 0, as
-  llama.cpp does. Not done: the CPU executor (image requests fail there).
+  llama.cpp does. The CPU executor takes images too (`CpuExec::forward_image_batch`): a bidirectional block runs layer
+  by layer (every token's key and value first, then every token attends to the whole block, `attention_swa_cap_vis`),
+  causal blocks and audio go token by token; checked with Gemma 3 4B and Gemma 4 E2B (pictures, JFK clip), not with
+  the 12B+ models, which are too slow there.
 - **Audio (Gemma 4)**: `audio_gemma.rs` (CPU reference) and `audio_gemma_vk.rs` (the conformer blocks on Vulkan, cosine
   0.9998+ against the CPU; the log-mel, subsampling convolutions and output projections stay on the CPU): the `gemma4a` conformer (E2B / E4B: log-mel, two stride-2 convolutions,
   12 blocks of half-step FFN, chunked local attention with relative positions and a 50 soft cap, depthwise causal

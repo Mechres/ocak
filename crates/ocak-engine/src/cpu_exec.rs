@@ -98,6 +98,8 @@ pub struct CpuExec {
     /// Set by `forward_image_embd`: (t, h, w) rope ids and the DeepStack features for the next forward.
     pending_image: Option<([i32; 3], Vec<Vec<f32>>)>,
     rope_delta: i64,
+    /// The image batches being prefilled are audio (causal; see `Executor::set_media_audio`).
+    media_audio: bool,
 }
 
 fn t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
@@ -280,6 +282,7 @@ impl CpuExec {
             pending_embd: None,
             pending_image: None,
             rope_delta: 0,
+            media_audio: false,
             layers,
             embd,
             output,
@@ -324,134 +327,26 @@ impl CpuExec {
     }
 }
 
-impl Executor for CpuExec {
-    fn name(&self) -> String {
-        "cpu-avx2".into()
-    }
-
-    fn reset_recurrent(&mut self) -> Result<(), EngineError> {
-        self.pending_embd = None;
-        self.pending_image = None;
-        self.rope_delta = 0;
-        for l in &mut self.layers {
-            match &mut l.mixer {
-                CpuMixer::ShortConv { state, .. } => state.fill(0.0),
-                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => {
-                    conv_state.fill(0.0);
-                    ssm_state.fill(0.0);
-                }
-                CpuMixer::FullAttn { .. } => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn supports_recurrent_export(&self) -> bool {
-        true
-    }
-
-    fn export_recurrent(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
-        let mut out = Vec::new();
-        for l in &self.layers {
-            match &l.mixer {
-                CpuMixer::ShortConv { state, .. } => out.extend_from_slice(bytemuck::cast_slice(state)),
-                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => {
-                    out.extend_from_slice(bytemuck::cast_slice(conv_state));
-                    out.extend_from_slice(bytemuck::cast_slice(ssm_state));
-                }
-                CpuMixer::FullAttn { .. } => {}
-            }
-        }
-        Ok(Some(out))
-    }
-
-    fn import_recurrent(&mut self, data: &[u8]) -> Result<bool, EngineError> {
-        let mut total = 0usize;
-        for l in &self.layers {
-            match &l.mixer {
-                CpuMixer::ShortConv { state, .. } => total += state.len() * 4,
-                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => total += (conv_state.len() + ssm_state.len()) * 4,
-                CpuMixer::FullAttn { .. } => {}
-            }
-        }
-        if total != data.len() {
-            return Ok(false);
-        }
-        let mut at = 0usize;
-        let mut take = |dst: &mut Vec<f32>| {
-            let n = dst.len() * 4;
-            for (d, c) in dst.iter_mut().zip(data[at..at + n].chunks_exact(4)) {
-                *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            }
-            at += n;
-        };
-        for l in &mut self.layers {
-            match &mut l.mixer {
-                CpuMixer::ShortConv { state, .. } => take(state),
-                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => {
-                    take(conv_state);
-                    take(ssm_state);
-                }
-                CpuMixer::FullAttn { .. } => {}
-            }
-        }
-        Ok(true)
-    }
-
-    fn forward(&mut self, token: u32, pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+impl CpuExec {
+    /// Runs `layers` over the hidden state `x` of the token at KV slot `pos`. `vis_end`: keys below it are visible
+    /// even ahead of `pos` (see `ops::attention_swa_cap_vis`); `kv_only` stops each attention layer after writing
+    /// its key and value (the first pass over a bidirectional image block).
+    #[allow(clippy::too_many_arguments)]
+    fn run_layers(
+        &mut self,
+        x_io: &mut Vec<f32>,
+        ple_in: &[f32],
+        pos: usize,
+        rope_pos: i32,
+        rope4: [i32; 4],
+        image: Option<&([i32; 3], Vec<Vec<f32>>)>,
+        page_table: &[u32],
+        layers: std::ops::Range<usize>,
+        vis_end: usize,
+        kv_only: bool,
+    ) -> Result<(), EngineError> {
         let c = &self.cfg;
-        let image = self.pending_image.take();
-        let rope_pos = (pos as i64 + self.rope_delta) as i32;
-        let rope4 = match &image {
-            Some((r, _)) => [r[0], r[1], r[2], 0],
-            None => [rope_pos; 4],
-        };
-        let mut x = vec![0f32; c.n_embd];
-        let from_embd = self.pending_embd.is_some();
-        if let Some(e) = self.pending_embd.take() {
-            let n = e.len().min(c.n_embd);
-            x[..n].copy_from_slice(&e[..n]);
-        } else {
-            let rb = self.embd.row_bytes();
-            let data = self.g.tensor_data(&self.embd);
-            let r = token as usize;
-            if r >= self.embd.n_rows() {
-                return Err(EngineError::Backend(format!("token {token} out of range")));
-            }
-            dequantize_row(self.embd.ty, &data[r * rb..(r + 1) * rb], &mut x, c.n_embd);
-            if c.embd_scale != 1.0 {
-                x.iter_mut().for_each(|v| *v *= c.embd_scale);
-            }
-        }
-        // Gemma 4 per-layer inputs: (token embedding * sqrt(d) + norm(model_proj(x) / sqrt(n_embd))) / sqrt(2).
-        let ple_in: Vec<f32> = match (&self.ple_tok, &self.ple_model_proj) {
-            (Some(tok), Some(mp)) if c.per_layer_dim > 0 => {
-                let (d, nl) = (c.per_layer_dim, c.n_layer);
-                let mut proj = vec![0f32; d * nl];
-                gemv(mp.ty, self.g.tensor_data(mp), &x, &mut proj, mp.n_cols(), mp.n_rows());
-                let ps = 1.0 / (c.n_embd as f32).sqrt();
-                proj.iter_mut().for_each(|v| *v *= ps);
-                for l in 0..nl {
-                    let seg = proj[l * d..(l + 1) * d].to_vec();
-                    ops::rms_norm(&seg, &self.ple_proj_norm, &mut proj[l * d..(l + 1) * d], c.eps);
-                }
-                if from_embd {
-                    // Image/audio embeddings carry no token id: only the projected part contributes.
-                    proj.iter_mut().for_each(|v| *v *= std::f32::consts::FRAC_1_SQRT_2);
-                } else {
-                    let rb = tok.row_bytes();
-                    let r = token as usize;
-                    let mut e = vec![0f32; d * nl];
-                    dequantize_row(tok.ty, &self.g.tensor_data(tok)[r * rb..(r + 1) * rb], &mut e, d * nl);
-                    let es = (d as f32).sqrt();
-                    for (pv, ev) in proj.iter_mut().zip(&e) {
-                        *pv = (*pv + ev * es) * std::f32::consts::FRAC_1_SQRT_2;
-                    }
-                }
-                proj
-            }
-            _ => Vec::new(),
-        };
+        let mut x = std::mem::take(x_io);
         let trace = std::env::var_os("OCAK_CPU_TRACE_LAYERS").is_some();
         let mut xn = vec![0f32; c.n_embd];
         let mut o = vec![0f32; c.n_embd];
@@ -459,7 +354,7 @@ impl Executor for CpuExec {
         let mut up_ff = vec![0f32; c.n_ff];
         let mut act_ff = vec![0f32; c.n_ff];
 
-        for li in 0..c.n_layer {
+        for li in layers {
             if c.pre_norms {
                 ops::rms_norm(&x, &self.layers[li].attn_norm, &mut xn, c.eps);
             } else {
@@ -556,8 +451,12 @@ impl Executor for CpuExec {
                     if *writes_kv {
                         ops::kv_write(&k, &v, &mut self.kv, off, page_table, pos, kv_dim);
                     }
+                    if kv_only {
+                        // The image block's keys and values of this layer are in; its attention comes in a second pass.
+                        continue;
+                    }
                     let mut attn = vec![0f32; n_h * hd];
-                    ops::attention_swa_cap(
+                    ops::attention_swa_cap_vis(
                         &q,
                         &self.kv,
                         off,
@@ -567,6 +466,7 @@ impl Executor for CpuExec {
                         n_kv,
                         hd,
                         pos,
+                        vis_end,
                         *sliding_window,
                         c.attn_softcap,
                     );
@@ -689,7 +589,7 @@ impl Executor for CpuExec {
                 ops::rms_norm(&tmp, pfn, &mut o, c.eps);
             }
             ops::add(&mut x, &o);
-            if let Some(ds) = image.as_ref().and_then(|(_, d)| d.get(li)) {
+            if let Some(ds) = image.and_then(|(_, d)| d.get(li)) {
                 ops::add(&mut x, ds);
             }
             if let (Some(ple), false) = (&self.layers[li].ple, ple_in.is_empty()) {
@@ -717,8 +617,46 @@ impl Executor for CpuExec {
                 eprintln!("[cpu-trace] L{li:02} max|x|={amax:.3} rms={rms:.3}");
             }
         }
+        *x_io = x;
+        Ok(())
+    }
+
+    /// Gemma 4 per-layer inputs of the token `token` with hidden state `x`:
+    /// (token row * sqrt(d) + norm(model_proj(x) / sqrt(n_embd))) / sqrt(2); empty without the branch.
+    fn ple_inputs(&self, x: &[f32], token: u32) -> Vec<f32> {
+        // Gemma 4 per-layer inputs: (token embedding * sqrt(d) + norm(model_proj(x) / sqrt(n_embd))) / sqrt(2).
+        let c = &self.cfg;
+        match (&self.ple_tok, &self.ple_model_proj) {
+            (Some(tok), Some(mp)) if c.per_layer_dim > 0 => {
+                let (d, nl) = (c.per_layer_dim, c.n_layer);
+                let mut proj = vec![0f32; d * nl];
+                gemv(mp.ty, self.g.tensor_data(mp), x, &mut proj, mp.n_cols(), mp.n_rows());
+                let ps = 1.0 / (c.n_embd as f32).sqrt();
+                proj.iter_mut().for_each(|v| *v *= ps);
+                for l in 0..nl {
+                    let seg = proj[l * d..(l + 1) * d].to_vec();
+                    ops::rms_norm(&seg, &self.ple_proj_norm, &mut proj[l * d..(l + 1) * d], c.eps);
+                }
+                // A supplied embedding (image, audio) has token id 0: its token row is added too, as llama.cpp does.
+                let rb = tok.row_bytes();
+                let r = token as usize;
+                let mut e = vec![0f32; d * nl];
+                dequantize_row(tok.ty, &self.g.tensor_data(tok)[r * rb..(r + 1) * rb], &mut e, d * nl);
+                let es = (d as f32).sqrt();
+                for (pv, ev) in proj.iter_mut().zip(&e) {
+                    *pv = (*pv + ev * es) * std::f32::consts::FRAC_1_SQRT_2;
+                }
+                proj
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Final norm and logits of the last hidden state `x`.
+    fn finish(&mut self, x: &[f32], out: Out) {
+        let c = &self.cfg;
         if out.logits || out.hidden {
-            ops::rms_norm(&x, &self.out_norm, &mut self.hidden, c.eps);
+            ops::rms_norm(x, &self.out_norm, &mut self.hidden, c.eps);
         }
         if out.logits {
             let h = self.hidden.clone();
@@ -731,6 +669,121 @@ impl Executor for CpuExec {
             }
             self.logits = lg;
         }
+    }
+}
+
+impl Executor for CpuExec {
+    fn name(&self) -> String {
+        "cpu-avx2".into()
+    }
+
+    fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        self.pending_embd = None;
+        self.pending_image = None;
+        self.rope_delta = 0;
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                CpuMixer::ShortConv { state, .. } => state.fill(0.0),
+                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    conv_state.fill(0.0);
+                    ssm_state.fill(0.0);
+                }
+                CpuMixer::FullAttn { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn supports_recurrent_export(&self) -> bool {
+        true
+    }
+
+    fn export_recurrent(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            match &l.mixer {
+                CpuMixer::ShortConv { state, .. } => out.extend_from_slice(bytemuck::cast_slice(state)),
+                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    out.extend_from_slice(bytemuck::cast_slice(conv_state));
+                    out.extend_from_slice(bytemuck::cast_slice(ssm_state));
+                }
+                CpuMixer::FullAttn { .. } => {}
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn import_recurrent(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        let mut total = 0usize;
+        for l in &self.layers {
+            match &l.mixer {
+                CpuMixer::ShortConv { state, .. } => total += state.len() * 4,
+                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => total += (conv_state.len() + ssm_state.len()) * 4,
+                CpuMixer::FullAttn { .. } => {}
+            }
+        }
+        if total != data.len() {
+            return Ok(false);
+        }
+        let mut at = 0usize;
+        let mut take = |dst: &mut Vec<f32>| {
+            let n = dst.len() * 4;
+            for (d, c) in dst.iter_mut().zip(data[at..at + n].chunks_exact(4)) {
+                *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            at += n;
+        };
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                CpuMixer::ShortConv { state, .. } => take(state),
+                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    take(conv_state);
+                    take(ssm_state);
+                }
+                CpuMixer::FullAttn { .. } => {}
+            }
+        }
+        Ok(true)
+    }
+
+    fn forward(&mut self, token: u32, pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        let c = &self.cfg;
+        let image = self.pending_image.take();
+        let rope_pos = (pos as i64 + self.rope_delta) as i32;
+        let rope4 = match &image {
+            Some((r, _)) => [r[0], r[1], r[2], 0],
+            None => [rope_pos; 4],
+        };
+        let mut x = vec![0f32; c.n_embd];
+        if let Some(e) = self.pending_embd.take() {
+            let n = e.len().min(c.n_embd);
+            x[..n].copy_from_slice(&e[..n]);
+        } else {
+            let rb = self.embd.row_bytes();
+            let data = self.g.tensor_data(&self.embd);
+            let r = token as usize;
+            if r >= self.embd.n_rows() {
+                return Err(EngineError::Backend(format!("token {token} out of range")));
+            }
+            dequantize_row(self.embd.ty, &data[r * rb..(r + 1) * rb], &mut x, c.n_embd);
+            if c.embd_scale != 1.0 {
+                x.iter_mut().for_each(|v| *v *= c.embd_scale);
+            }
+        }
+        let ple_in = self.ple_inputs(&x, token);
+        self.run_layers(
+            &mut x,
+            &ple_in,
+            pos,
+            rope_pos,
+            rope4,
+            image.as_ref(),
+            page_table,
+            0..c.n_layer,
+            0,
+            false,
+        )?;
+        self.finish(&x, out);
         Ok(())
     }
 
@@ -749,11 +802,84 @@ impl Executor for CpuExec {
         out: Out,
     ) -> Result<(), EngineError> {
         if self.cfg.rope_sections.is_none() {
-            return Err(EngineError::Unsupported("model has no M-RoPE sections".into()));
+            if !self.cfg.image_linear_positions() {
+                return Err(EngineError::Unsupported("model has no M-RoPE sections".into()));
+            }
+            // Gemma: a plain RoPE position, no DeepStack features.
+            self.pending_embd = Some(embd.to_vec());
+            return self.forward(0, pos, page_table, out);
         }
         self.pending_embd = Some(embd.to_vec());
         self.pending_image = Some((rope, deepstack.iter().map(|d| d.to_vec()).collect()));
         self.forward(0, pos, page_table, out)
+    }
+
+    fn set_media_audio(&mut self, audio: bool) {
+        self.media_audio = audio;
+    }
+
+    /// A run of image patches. Gemma 3 and Gemma 4 12B+ let the tokens of one image attend to each other in both
+    /// directions, so those go through the layers together: per layer, every token's key and value are written
+    /// first, then every token attends to the whole block (what the GPU executors do in one batch). Everything else
+    /// (Qwen3-VL, Gemma audio and the causal Gemma 4 E2B / E4B images) goes token by token.
+    fn forward_image_batch(
+        &mut self,
+        embds: &[&[f32]],
+        deepstack: &[Vec<&[f32]>],
+        pos0: usize,
+        rope: &[[i32; 3]],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        let c = &self.cfg;
+        let bidir = c.image_linear_positions() && c.image_bidirectional() && !self.media_audio && embds.len() > 1;
+        if !bidir {
+            for i in 0..embds.len() {
+                let last = i + 1 == embds.len();
+                self.forward_image_embd(
+                    embds[i],
+                    &deepstack[i],
+                    pos0 + i,
+                    rope[i],
+                    page_table,
+                    Out {
+                        logits: last && out.logits,
+                        hidden: last && out.hidden,
+                    },
+                )?;
+            }
+            return Ok(());
+        }
+        let (n, n_layer, n_embd) = (embds.len(), c.n_layer, c.n_embd);
+        if embds.iter().any(|e| e.len() != n_embd) || !self.layers.iter().all(|l| matches!(l.mixer, CpuMixer::FullAttn { .. })) {
+            return Err(EngineError::Unsupported("image batch does not fit this model".into()));
+        }
+        let vis_end = pos0 + n;
+        let mut xs: Vec<Vec<f32>> = embds.iter().map(|e| e.to_vec()).collect();
+        // Token id 0's per-layer row plus the projection of the image embedding, like the GPU executors.
+        let ples: Vec<Vec<f32>> = xs.iter().map(|x| self.ple_inputs(x, 0)).collect();
+        let delta = self.rope_delta;
+        for li in 0..n_layer {
+            for pass_kv in [true, false] {
+                for t in 0..n {
+                    let rp = ((pos0 + t) as i64 + delta) as i32;
+                    self.run_layers(
+                        &mut xs[t],
+                        &ples[t],
+                        pos0 + t,
+                        rp,
+                        [rp; 4],
+                        None,
+                        page_table,
+                        li..li + 1,
+                        vis_end,
+                        pass_kv,
+                    )?;
+                }
+            }
+        }
+        self.finish(&xs[n - 1], out);
+        Ok(())
     }
 
     fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
