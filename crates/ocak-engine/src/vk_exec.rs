@@ -41,6 +41,36 @@ const LAYERS_PER_SUBMIT: usize = 8;
 const DEFAULT_MAX_VERIFY: usize = 4;
 
 /// Speculative-verify batch capacity (drafted tokens + 1).
+/// `OCAK_VK_PROF_RECORD=1`: per decode token, CPU time spent recording the command buffer versus time in the
+/// submit + GPU + read-back, summed over `REC_WINDOW` tokens and printed to stderr.
+static REC_NS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+const REC_WINDOW: u64 = 64;
+
+fn rec_prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCAK_VK_PROF_RECORD").is_some())
+}
+
+fn rec_prof_report(record: std::time::Duration, gpu: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    REC_NS[0].fetch_add(record.as_nanos() as u64, Relaxed);
+    REC_NS[1].fetch_add(gpu.as_nanos() as u64, Relaxed);
+    if REC_NS[2].fetch_add(1, Relaxed) + 1 == REC_WINDOW {
+        let (r, g) = (REC_NS[0].swap(0, Relaxed), REC_NS[1].swap(0, Relaxed));
+        REC_NS[2].store(0, Relaxed);
+        let (r, g) = (r as f64 / REC_WINDOW as f64 / 1e6, g as f64 / REC_WINDOW as f64 / 1e6);
+        eprintln!(
+            "vk decode ms/token: record {r:.2} | submit+gpu+read {g:.2} | record is {:.0}% of {:.2}",
+            100.0 * r / (r + g),
+            r + g
+        );
+    }
+}
+
 fn max_verify() -> usize {
     crate::exec::max_verify_override()
         .unwrap_or(DEFAULT_MAX_VERIFY)
@@ -3005,6 +3035,7 @@ impl VkExec {
 
         let c = &self.cfg;
         let ne = c.n_embd as u32;
+        let t_rec = std::time::Instant::now();
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
         rec.set_attn_vis_end(self.image_vis_end);
@@ -3020,7 +3051,18 @@ impl VkExec {
             rec.barrier();
         }
 
+        // Submit the first layers while the CPU records the rest, so the GPU starts earlier: decode +5-9% on the 1.7B-4B
+        // dense models (recording is 5-9% of a token, and the early submit also hides some submit latency). Layer 4 by
+        // default, `OCAK_VK_SPLIT=<layer>` picks another, `OCAK_VK_SPLIT=0` switches it off.
+        let split_at = match std::env::var("OCAK_VK_SPLIT").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(0) => None,
+            Some(l) => Some(l),
+            None => (self.layers.len() >= 8).then_some(4),
+        };
         for (li, l) in self.layers.iter().enumerate() {
+            if split_at == Some(li) && li > 0 {
+                rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
+            }
             match &l.mixer {
                 VkMixer::FullAttn {
                     wq,
@@ -3246,7 +3288,11 @@ impl VkExec {
             if let Some(tr) = &self.expert_trace {
                 reads.push((&tr.buf, 0, bytemuck::cast_slice_mut(&mut ids)));
             }
+            let t_sub = std::time::Instant::now();
             rec.finish_and_read(&mut reads).map_err(|e| EngineError::Backend(e.to_string()))?;
+            if rec_prof_on() {
+                rec_prof_report(t_sub.duration_since(t_rec), t_sub.elapsed());
+            }
             if let Some(tr) = self.expert_trace.as_mut() {
                 tr.write(&ids, c);
             }
