@@ -1309,6 +1309,7 @@ dependencies = [
  "futures",
  "http-body-util",
  "image",
+ "libc",
  "ocak-engine",
  "ocak-federation",
  "ocak-gguf",
@@ -1323,6 +1324,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "ureq",
  "uuid",
 ]
 

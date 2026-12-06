@@ -283,7 +283,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         };
     }
 
-    let Some(entry) = st.find_model(&req.model).cloned() else {
+    let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, format!("unknown model {}", req.model));
     };
 
@@ -799,7 +799,7 @@ pub(crate) struct CompReq {
 
 pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json<CompReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
-    let Some(entry) = st.find_model(&req.model).cloned() else {
+    let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, "model not found");
     };
     let prompt = match &req.prompt {
@@ -932,7 +932,7 @@ pub(crate) struct EmbReq {
 
 pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<EmbReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
-    let Some(entry) = st.find_model(&req.model).cloned() else {
+    let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, "model not found");
     };
     if st.engine_kind(&entry) != "native-vulkan" {

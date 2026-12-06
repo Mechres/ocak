@@ -44,7 +44,7 @@ jobs:
         # runner after every push), but its pure unit tests run here.
         run: |
           cargo test --workspace --exclude ocak-vk --exclude ocak-server
-          cargo test -p ocak-server --lib -- loopback reasoning:: tools:: vision:: documents:: image_parts_and_seed_helpers
+          cargo test -p ocak-server --lib -- loopback reasoning:: tools:: vision:: documents:: hf:: image_parts_and_seed_helpers
 
   windows-build:
     # Vulkan + CPU only: the HIP backend dlopens Linux ROCm libraries and falls back to Vulkan here.
@@ -64,4 +64,4 @@ jobs:
       - name: Unit tests (non-GPU crates)
         run: |
           cargo test --workspace --exclude ocak-vk --exclude ocak-server --exclude ocak-engine
-          cargo test -p ocak-server --lib -- loopback reasoning:: tools:: vision:: documents:: image_parts_and_seed_helpers
+          cargo test -p ocak-server --lib -- loopback reasoning:: tools:: vision:: documents:: hf:: image_parts_and_seed_helpers

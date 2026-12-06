@@ -392,7 +392,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
         }
     }
     let state = AppState::new(cfg);
-    let entry_tiny = state.find_model("tinyllama-1.1b-chat-v1.0.Q4_K_M").unwrap().clone();
+    let entry_tiny = state.find_model("tinyllama-1.1b-chat-v1.0.Q4_K_M").unwrap();
     state.ensure_native(&entry_tiny).await.unwrap();
 
     // 1. Slow SSE client (capacity 1, never read) + healthy batched client
@@ -456,7 +456,7 @@ async fn slow_sse_does_not_stall_batch_and_swap_queues_cleanly() {
     let _ = slow_done_rx.await;
 
     // 2. Graceful model swap when queued job targets a different model
-    if let Some(lfm) = state.find_model("LFM3-1.7B").cloned() {
+    if let Some(lfm) = state.find_model("LFM3-1.7B") {
         let (swap_done_tx, swap_done_rx) = tokio::sync::oneshot::channel();
         state.batcher.submit(
             Arc::clone(&state),

@@ -9,6 +9,9 @@ pdf-extract = "0.12.1"
 flate2 = "1"
 # Code pages of RTF documents (\ansicpg).
 encoding_rs = "0.8"
+# Hugging Face downloads (web UI).
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+libc.workspace = true
 axum.workspace = true
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

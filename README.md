@@ -27,6 +27,8 @@ models larger than the card's VRAM.
 - **API server.** OpenAI chat / completions / embeddings / audio, Anthropic Messages, streaming, document attachments
   (PDF, Office, OpenDocument, EPUB, RTF, HTML, text), tool calling (incl. forced `tool_choice`), JSON mode, reasoning budgets, continuous batching of
   up to 8 requests, Prometheus metrics, a web dashboard and a terminal monitor.
+- **Web UI.** Chat with streaming, image / audio / document attachments and a microphone, a model menu, per-model
+  sampling settings, a live GPU dashboard, and a Download page for GGUF models from Hugging Face.
 - **Power aware.** Unloads idle models and releases the GPU (RX 6700 XT back to ~29 W idle),
   reloading in a few hundred milliseconds on the next request.
 

@@ -55,7 +55,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
         )
             .into_response();
     }
-    let Some(entry) = st.find_model(&req.model).cloned() else {
+    let Some(entry) = st.find_model(&req.model) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "type": "error", "error": { "type": "not_found_error", "message": "model not found" } })),
@@ -523,7 +523,7 @@ pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json
         )
             .into_response();
     }
-    let Some(entry) = st.find_model(&req.model).cloned() else {
+    let Some(entry) = st.find_model(&req.model) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "type": "error", "error": { "type": "not_found_error", "message": "model not found" } })),

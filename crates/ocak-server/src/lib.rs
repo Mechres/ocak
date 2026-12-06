@@ -2,6 +2,7 @@
 //! Prometheus `/metrics`, Admin SSE, embedded `/ui`, and RX 6700 XT WarmSleep watchdog.
 pub mod batch;
 mod documents;
+mod hf;
 pub mod reasoning;
 mod routes;
 mod security;
@@ -100,6 +101,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/ocak/events", get(ocak_events))
         .route("/v1/ocak/models/{id}/load", post(ocak_load))
         .route("/v1/ocak/models/{id}/sleep", post(ocak_sleep))
+        .route("/v1/ocak/hf/search", get(hf_search))
+        .route("/v1/ocak/hf/files", get(hf_files))
+        .route("/v1/ocak/hf/download", post(hf_download))
+        .route("/v1/ocak/hf/downloads", get(hf_downloads))
+        .route("/v1/ocak/hf/downloads/clear", post(hf_clear))
+        .route("/v1/ocak/hf/downloads/{id}/cancel", post(hf_cancel))
         .layer(middleware::from_fn_with_state(state.clone(), security_middleware))
         // axum's extractors (Json, Bytes) apply their own 2 MB default unless told otherwise,
         // which made long audio uploads and very large prompts fail with 413 despite the 64 MB

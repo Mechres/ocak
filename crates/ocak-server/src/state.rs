@@ -23,7 +23,8 @@ pub(crate) struct ActiveNative {
 
 pub struct AppState {
     pub cfg: ServerConfig,
-    pub catalog: Vec<CatalogEntry>,
+    /// The models found in the models directories (replaced by `rescan` after a download).
+    catalog: std::sync::RwLock<Arc<Vec<CatalogEntry>>>,
     pub presets: Presets,
     pub gpu: Option<GpuDevice>,
     pub hip: HipProbe,
@@ -36,6 +37,8 @@ pub struct AppState {
     pub(crate) asr: Mutex<Option<(String, ocak_engine::asr::Qwen3AsrEngine)>>,
     /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
     pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::VisionEncoder>)>>,
+    /// Hugging Face downloads started from the web UI.
+    pub(crate) downloads: crate::hf::Downloads,
     /// Gemma 4 audio encoder of the model last asked for audio (Vulkan conformer on E2B / E4B, else CPU).
     pub(crate) audio: Mutex<Option<(String, Arc<ocak_engine::audio_gemma::AudioEncoder>)>>,
     /// Recent encoder outputs by image content, so a multi-turn chat does not re-encode the same picture.
@@ -54,7 +57,7 @@ pub struct AppState {
     pub tokens_generated_total: AtomicU64,
     pub kv_radix_hits_total: AtomicU64,
     pub requests_total: AtomicU64,
-    /// Memoized `vision_mmproj` results per model id (the catalog is fixed after startup; probing opens GGUFs).
+    /// Memoized `vision_mmproj` results per model id (probing opens GGUFs; cleared by `rescan`).
     vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
     /// Memoized "the projector has an audio encoder" per model id (see `modalities`).
     audio_cache: std::sync::Mutex<std::collections::HashMap<String, bool>>,
@@ -164,8 +167,8 @@ impl AppState {
         let dir = e.path.parent()?;
         // The projector must end in this model's embedding width (several Qwen-VL projectors can share a folder).
         let width = ocak_gguf::GgufFile::open(&e.path).ok().and_then(|g| g.arch_u64("embedding_length"));
-        let mut cands: Vec<&CatalogEntry> = self
-            .catalog
+        let catalog = self.catalog();
+        let mut cands: Vec<&CatalogEntry> = catalog
             .iter()
             .filter(|m| m.is_mmproj && m.arch == "clip")
             .filter(|m| {
@@ -438,7 +441,7 @@ impl AppState {
         });
         Arc::new(Self {
             cfg,
-            catalog,
+            catalog: std::sync::RwLock::new(Arc::new(catalog)),
             presets,
             gpu,
             hip: hip_probe(),
@@ -451,6 +454,7 @@ impl AppState {
             asr: Mutex::new(None),
             vision: Mutex::new(None),
             audio: Mutex::new(None),
+            downloads: Default::default(),
             vision_cache: std::sync::Mutex::new(Vec::new()),
             active_meta: std::sync::RwLock::new(None),
             active_jinja: std::sync::RwLock::new(None),
@@ -496,16 +500,33 @@ impl AppState {
         });
     }
 
-    pub fn find_model(&self, id: &str) -> Option<&CatalogEntry> {
+    /// A snapshot of the model catalog.
+    pub fn catalog(&self) -> Arc<Vec<CatalogEntry>> {
+        Arc::clone(&self.catalog.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Scans the models directories again (after a download) and forgets the per-model projector lookups.
+    pub fn rescan(&self) -> usize {
+        let fresh = scan(&self.cfg.models_dirs);
+        let n = fresh.len();
+        *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
+        self.vision_mmproj_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.audio_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        n
+    }
+
+    pub fn find_model(&self, id: &str) -> Option<CatalogEntry> {
         let clean = id.trim_end_matches(".gguf");
-        self.catalog
+        let catalog = self.catalog();
+        catalog
             .iter()
             .find(|e| e.id == clean || e.id.eq_ignore_ascii_case(clean) || e.path.as_os_str() == id)
             .or_else(|| {
                 // Substring fallback: lowercase the query once, not per catalog entry.
                 let q = clean.to_lowercase();
-                self.catalog.iter().find(|e| !e.is_mmproj && e.id.to_lowercase().contains(&q))
+                catalog.iter().find(|e| !e.is_mmproj && e.id.to_lowercase().contains(&q))
             })
+            .cloned()
     }
 
     /// Puts `id` to warm sleep. Serialized with model loads; callers already holding `load_lock`
@@ -713,7 +734,7 @@ impl AppState {
             self.presets.get(&entry.id, "draft-model"),
             self.presets.get(&entry.id, "draft-tokens"),
             entry,
-            &self.catalog,
+            &self.catalog(),
             &self.cfg.models_dirs,
         );
         // A draft model takes VRAM of its own: count it when planning evictions.
@@ -813,8 +834,9 @@ impl AppState {
         for old in evict {
             self.sleep_model_locked(&old).await;
         }
+        let catalog = self.catalog();
         let mmproj = entry.path.parent().and_then(|dir| {
-            self.catalog
+            catalog
                 .iter()
                 .find(|c| c.is_mmproj && c.arch == "clip" && c.path.parent() == Some(dir))
                 .map(|c| c.path.as_path())
@@ -835,10 +857,11 @@ impl AppState {
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {
         let models = {
-            let kinds: Vec<&'static str> = self.catalog.iter().map(|e| self.engine_kind(e)).collect();
-            let mods: Vec<Vec<&'static str>> = self.catalog.iter().map(|e| self.modalities(e)).collect();
+            let catalog = self.catalog();
+            let kinds: Vec<&'static str> = catalog.iter().map(|e| self.engine_kind(e)).collect();
+            let mods: Vec<Vec<&'static str>> = catalog.iter().map(|e| self.modalities(e)).collect();
             let g = self.governor.lock().await;
-            self.catalog
+            catalog
                 .iter()
                 .zip(kinds)
                 .zip(mods)

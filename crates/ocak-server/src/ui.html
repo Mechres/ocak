@@ -52,7 +52,7 @@
   .brand { display:flex; align-items:center; gap:9px; font-weight:700; font-size:16px; letter-spacing:.01em; }
   .brand svg { filter:drop-shadow(0 0 8px rgba(255,120,50,.35)); }
   .tabs { display:flex; gap:2px; padding:3px; background:var(--bg); border:1px solid var(--border); border-radius:10px; }
-  .tabs button { border:0; background:transparent; color:var(--mut); padding:5px 14px; border-radius:7px; font-weight:500; }
+  .tabs button { border:0; background:transparent; color:var(--mut); padding:5px 13px; border-radius:7px; font-weight:500; display:inline-flex; align-items:center; gap:6px; }
   .tabs button:hover:not(:disabled) { background:transparent; color:var(--fg); }
   .tabs button.on { color:var(--fg); background:var(--card); box-shadow:0 1px 3px rgba(0,0,0,.18); }
   header .right { margin-left:auto; display:flex; gap:10px; align-items:center; font-size:12px; color:var(--mut); }
@@ -230,6 +230,52 @@
   .hint { max-width:800px; margin:7px auto 0; font-size:11.5px; color:var(--faint); display:flex; justify-content:space-between; gap:8px; padding:0 6px; }
   #status { color:var(--mut); }
 
+  /* ---- download page ---- */
+  #dlView { overflow-y:auto; padding:24px; display:none; }
+  #dlView.on { display:block; }
+  .dl { max-width:1200px; margin:0 auto; }
+  .dl h2 { font-size:20px; margin:0 0 4px; font-weight:700; }
+  .dl .lead { color:var(--mut); margin:0 0 18px; font-size:13.5px; }
+  .dl .lead code { font-family:var(--mono); font-size:12px; color:var(--fg); background:var(--card); border:1px solid var(--border); padding:1px 6px; border-radius:6px; overflow-wrap:anywhere; }
+  .dl-search { display:flex; gap:8px; margin-bottom:14px; }
+  .dl-search input { flex:1; font-size:14px; padding:9px 12px; }
+  .dl-search select { width:auto; min-width:160px; }
+  .dl-search button { padding:8px 16px; }
+  .dl-grid { display:grid; grid-template-columns:minmax(260px, 380px) 1fr; gap:14px; align-items:start; }
+  .dl-results { display:flex; flex-direction:column; gap:6px; max-height:calc(100vh - 260px); overflow-y:auto; padding-right:2px; }
+  .rc { display:block; width:100%; text-align:left; padding:10px 12px; border-radius:11px; background:var(--card); border:1px solid var(--border); }
+  .rc:hover:not(:disabled) { border-color:var(--border2); background:var(--card); }
+  .rc.on { border-color:var(--acc); box-shadow:0 0 0 3px var(--acc-soft); }
+  .rc .own { font-size:11.5px; color:var(--faint); font-family:var(--mono); }
+  .rc .nm { font-weight:650; font-size:13.5px; overflow-wrap:anywhere; margin:1px 0 6px; }
+  .rc .meta2 { display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:11.5px; color:var(--mut); }
+  .badge { font-size:10.5px; font-weight:600; padding:1px 7px; border-radius:99px; border:1px solid var(--border); color:var(--mut); }
+  .badge.vision { color:#60a5fa; border-color:rgba(96,165,250,.35); }
+  .badge.audio { color:var(--acc); border-color:rgba(255,138,61,.35); }
+  .badge.gated { color:var(--warn); border-color:rgba(251,191,36,.35); }
+  .badge.ok { color:var(--ok); border-color:rgba(74,222,128,.35); }
+  .badge.rec { color:var(--acc); border-color:rgba(255,138,61,.35); background:var(--acc-soft); }
+  .dl-repo { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px; min-height:200px; }
+  .dl-repo .rh { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:10px; }
+  .dl-repo .rh .t { font-weight:700; font-size:15px; overflow-wrap:anywhere; }
+  .dl-repo .rh a { font-size:12px; color:var(--acc); white-space:nowrap; text-decoration:none; }
+  .dl-repo .proj { display:flex; gap:8px; align-items:center; font-size:12.5px; color:var(--mut); margin:4px 0 12px; padding:9px 11px; border:1px dashed var(--border2); border-radius:10px; }
+  .dl-repo .proj input { width:auto; }
+  .dl-repo td .acts button { padding:4px 11px; }
+  .dl-repo .hint4, .dl-empty { color:var(--faint); font-size:13px; padding:18px 4px; line-height:1.5; }
+  .jobs { display:flex; flex-direction:column; gap:8px; margin-bottom:18px; }
+  .jobs:empty { display:none; }
+  .jobs .jh { display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--faint); font-weight:600; text-transform:uppercase; letter-spacing:.06em; }
+  .jobs .jh button { padding:3px 9px; font-size:11.5px; text-transform:none; letter-spacing:0; font-weight:500; }
+  .job { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:11px 13px; display:grid; grid-template-columns:1fr auto; gap:6px 12px; align-items:center; }
+  .job .jn { font-weight:600; font-size:13px; overflow-wrap:anywhere; }
+  .job .jn span { color:var(--faint); font-weight:400; font-family:var(--mono); font-size:11.5px; }
+  .job .jb { display:flex; gap:6px; grid-row:1 / span 2; grid-column:2; }
+  .job .jb button { padding:4px 11px; font-size:12px; }
+  .job .jp { grid-column:1; font-size:11.5px; color:var(--mut); font-family:var(--mono); display:flex; flex-direction:column; gap:5px; }
+  .job .jp .err { color:var(--err); font-family:var(--sans); }
+  .job.done .barline .fill { background:var(--ok); }
+
   /* ---- dashboard ---- */
   #dashView { overflow-y:auto; padding:24px; display:none; }
   #dashView.on { display:block; }
@@ -285,7 +331,14 @@
     header { gap:6px; padding:0 10px; }
     .model-wrap { min-width:0; }
     .model-btn { max-width:118px; padding:6px 7px; gap:5px; }
-    .tabs button { padding:5px 10px; }
+    .tabs button { padding:5px 9px; }
+    .tabs button .lbl { display:none; }
+    .dl-grid { grid-template-columns:1fr; }
+    .dl-results { max-height:none; }
+    .dl-search { flex-wrap:wrap; }
+    .dl-search input { flex-basis:100%; }
+    .dl-search select { flex:1; }
+    #dlView { padding:16px 12px; }
     header .right { gap:4px; }
     .menu { position:fixed; top:62px; left:10px; right:10px; width:auto; }
     .meta .stat.model { display:none; }
@@ -307,8 +360,9 @@
     <div id="modelMenu" class="menu" role="listbox" hidden></div>
   </div>
   <nav class="tabs">
-    <button id="tabChat" class="on">Chat</button>
-    <button id="tabDash">Dashboard</button>
+    <button id="tabChat" class="on" title="Chat" data-icon="chat"><span class="lbl">Chat</span></button>
+    <button id="tabDash" title="Dashboard" data-icon="gauge"><span class="lbl">Dashboard</span></button>
+    <button id="tabDl" title="Download models" data-icon="download"><span class="lbl">Download</span></button>
   </nav>
   <div class="right">
     <span id="gpuLine" class="gpu-pill"></span>
@@ -337,6 +391,22 @@
           </div>
         </div>
         <div class="hint"><span>Enter to send · Shift+Enter for a new line · 📎 documents (PDF, Office, EPUB, text) · audio: Gemma 4 E2B / E4B / 12B</span><span id="status"></span></div>
+      </div>
+    </div>
+  </section>
+  <section id="dlView" class="view">
+    <div class="dl">
+      <h2>Download models</h2>
+      <p class="lead" id="dlLead">GGUF models from Hugging Face.</p>
+      <div class="jobs" id="dlJobs"></div>
+      <div class="dl-search">
+        <input id="dlQuery" type="search" placeholder="Search Hugging Face (e.g. gemma 3, qwen3 vl, llama 3.2)"/>
+        <select id="dlSort"><option value="downloads">Most downloaded</option><option value="trendingScore">Trending</option><option value="likes">Most liked</option><option value="lastModified">Recently updated</option></select>
+        <button id="dlGo" class="primary">Search</button>
+      </div>
+      <div class="dl-grid">
+        <div class="dl-results" id="dlResults"></div>
+        <div class="dl-repo" id="dlRepo"><div class="dl-empty">Pick a repository to see its files. Each quantization is one download; Q4_K_M is a good default.</div></div>
       </div>
     </div>
   </section>
@@ -423,6 +493,11 @@ const ICONS = {
   layers: P('<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>', 15),
   bolt: P('<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>', 15),
   pulse: P('<path d="M3 12h4l3-8 4 16 3-8h4"/>', 15),
+  chat: P('<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>', 16),
+  gauge: P('<path d="M12 14l4-4"/><path d="M3.3 17a9 9 0 1 1 17.4 0"/>', 16),
+  download: P('<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>', 16),
+  heart: P('<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/>', 12),
+  ext: P('<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>', 13),
 };
 function icon(name) { const t = document.createElement('template'); t.innerHTML = ICONS[name]; return t.content.firstChild; }
 function iconButton(name, title, cls = 'icon-btn sm') { const b = el('button', cls); b.title = title; b.setAttribute('aria-label', title); b.append(icon(name)); return b; }
@@ -441,15 +516,21 @@ function saveKey(k) {
 $('saveKeyBtn').onclick = () => saveKey($('apiKey').value);
 
 // ---------------- tabs / layout ----------------
-function showTab(chat) {
-  $('tabChat').classList.toggle('on', chat); $('tabDash').classList.toggle('on', !chat);
-  $('chatView').classList.toggle('on', chat); $('dashView').classList.toggle('on', !chat);
+// `t`: 'chat', 'dash' or 'dl' (true / false: chat / dashboard).
+function showTab(t) {
+  if (t === true) t = 'chat'; else if (t === false) t = 'dash';
+  for (const [k, tab, view] of [['chat', 'tabChat', 'chatView'], ['dash', 'tabDash', 'dashView'], ['dl', 'tabDl', 'dlView']]) {
+    $(tab).classList.toggle('on', k === t); $(view).classList.toggle('on', k === t);
+  }
+  const chat = t === 'chat';
   $('menuBtn').style.visibility = chat ? '' : 'hidden';
   $('modelWrap').style.visibility = chat ? '' : 'hidden';
   closeModelMenu();
+  if (t === 'dl') openDownloads();
 }
-$('tabChat').onclick = () => showTab(true);
-$('tabDash').onclick = () => showTab(false);
+$('tabChat').onclick = () => showTab('chat');
+$('tabDash').onclick = () => showTab('dash');
+$('tabDl').onclick = () => showTab('dl');
 $('menuBtn').onclick = () => $('sidebar').classList.toggle('open');
 $('scrim').onclick = () => $('sidebar').classList.remove('open');
 
@@ -468,7 +549,9 @@ function family(m) {
 }
 // Family A-Z, then smallest first.
 const sortModels = list => [...list].sort((a, b) => family(a).localeCompare(family(b)) || a.size_bytes - b.size_bytes || a.id.localeCompare(b.id));
+let lastGpu = null;
 function renderStatus(s) {
+  if (s.gpu) lastGpu = s.gpu;
   if (s.gpu) {
     const vp = s.gpu.vram_total_bytes ? 100 * s.gpu.vram_used_bytes / s.gpu.vram_total_bytes : 0;
     const gp = s.gpu.gtt_total_bytes ? 100 * s.gpu.gtt_used_bytes / s.gpu.gtt_total_bytes : 0;
@@ -1110,6 +1193,182 @@ $('composer').addEventListener('drop', e => {
   if (files.length) { e.preventDefault(); addFiles(files); }
 });
 
+// ---------------- Hugging Face downloads ----------------
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: authHeaders(opts.body ? { 'Content-Type': 'application/json' } : {}) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((j.error && j.error.message) || 'HTTP ' + r.status);
+  return j;
+}
+const fmtNum = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n || 0);
+const fmtGB = n => n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : (n / 1e6).toFixed(0) + ' MB';
+let dlOpened = false, dlRepoName = null, dlPoll = null, dlJobsCache = [];
+function openDownloads() {
+  refreshJobs();
+  if (!dlOpened) { dlOpened = true; dlSearch(); }
+}
+async function dlSearch() {
+  const box = $('dlResults');
+  box.replaceChildren(el('div', 'dl-empty', 'Searching…'));
+  try {
+    const q = encodeURIComponent($('dlQuery').value.trim()), sort = encodeURIComponent($('dlSort').value);
+    const r = await api('/v1/ocak/hf/search?q=' + q + '&sort=' + sort);
+    if (!r.models.length) { box.replaceChildren(el('div', 'dl-empty', 'No GGUF repositories found.')); return; }
+    box.replaceChildren(...r.models.map(m => {
+      const b = el('button', 'rc' + (m.id === dlRepoName ? ' on' : ''));
+      const [own, nm] = String(m.id).split('/');
+      const meta = el('div', 'meta2');
+      const dls = el('span'); dls.append(icon('download'), ' ' + fmtNum(m.downloads)); dls.style.display = 'inline-flex'; dls.style.gap = '3px'; dls.style.alignItems = 'center';
+      const lk = el('span'); lk.append(icon('heart'), ' ' + fmtNum(m.likes)); lk.style.display = 'inline-flex'; lk.style.gap = '3px'; lk.style.alignItems = 'center';
+      meta.append(dls, lk);
+      if (m.vision) meta.append(el('span', 'badge vision', 'Vision'));
+      if (m.audio) meta.append(el('span', 'badge audio', 'Audio'));
+      if (m.gated) meta.append(el('span', 'badge gated', 'Gated'));
+      b.append(el('div', 'own', own), el('div', 'nm', nm || m.id), meta);
+      b.onclick = () => { for (const x of box.querySelectorAll('.rc')) x.classList.remove('on'); b.classList.add('on'); showRepo(m.id); };
+      return b;
+    }));
+  } catch (e) { box.replaceChildren(el('div', 'dl-empty', 'Search failed: ' + e.message)); }
+}
+$('dlGo').onclick = dlSearch;
+$('dlQuery').addEventListener('keydown', e => { if (e.key === 'Enter') dlSearch(); });
+$('dlSort').onchange = dlSearch;
+const RECOMMENDED = ['Q4_K_M', 'UD-Q4_K_XL'];
+function fitBadge(size) {
+  const vram = lastGpu && lastGpu.vram_total_bytes;
+  if (!vram) return null;
+  if (size < vram * 0.8) return el('span', 'badge ok', 'Fits in GPU');
+  return el('span', 'badge gated', 'Partly in RAM');
+}
+async function showRepo(repo) {
+  dlRepoName = repo;
+  const panel = $('dlRepo');
+  panel.replaceChildren(el('div', 'dl-empty', 'Loading files…'));
+  if (window.innerWidth < 860) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  let r;
+  try { r = await api('/v1/ocak/hf/files?repo=' + encodeURIComponent(repo)); }
+  catch (e) { panel.replaceChildren(el('div', 'dl-empty', e.message)); return; }
+  if (dlRepoName !== repo) return;
+  const head = el('div', 'rh');
+  const a = el('a'); a.href = 'https://huggingface.co/' + repo; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  a.append('Hugging Face ', icon('ext')); a.style.display = 'inline-flex'; a.style.gap = '4px'; a.style.alignItems = 'center';
+  head.append(el('div', 't', repo), a);
+  const models = r.files.filter(f => f.kind !== 'mmproj').sort((x, y) => x.size - y.size);
+  const projs = r.files.filter(f => f.kind === 'mmproj');
+  const pick = ['F16', 'BF16', 'Q8_0', 'F32'].map(q => projs.find(p => p.quant === q)).find(Boolean) || projs[0];
+  const out = [head];
+  let projBox = null;
+  if (pick) {
+    const lab = el('label', 'proj');
+    projBox = el('input'); projBox.type = 'checkbox'; projBox.checked = !pick.downloaded; projBox.disabled = pick.downloaded;
+    lab.append(projBox, el('span', null, pick.downloaded
+      ? 'Vision projector ' + pick.name + ' already downloaded.'
+      : 'Also download the vision projector (' + pick.name + ', ' + fmtGB(pick.size) + '): needed for images, and audio on Gemma 4.'));
+    out.push(lab);
+  }
+  if (!models.length) out.push(el('div', 'hint4', 'This repository has no GGUF model files.'));
+  else {
+    const t = el('table'); const th = el('thead'); const hr = el('tr');
+    for (const h of ['Quant', 'Size', '', '']) hr.append(el('th', null, h));
+    th.append(hr); t.append(th);
+    const tb = el('tbody');
+    const busy = new Set(dlJobsCache.filter(j => ['queued', 'running', 'verifying'].includes(j.state)).flatMap(j => j.files.map(f => f.name)));
+    for (const f of models) {
+      const tr = el('tr');
+      const q = el('td', 'name'); q.append(f.quant || f.name);
+      if (RECOMMENDED.includes(f.quant)) { q.append(' '); q.append(el('span', 'badge rec', 'Recommended')); }
+      const sz = el('td', 'dim', fmtGB(f.size));
+      const fit = el('td'); const fb = fitBadge(f.size); if (fb) fit.append(fb);
+      const act = el('td'); const acts = el('div', 'acts');
+      if (f.kind === 'split') acts.append(el('span', 'tag', 'split file: not supported yet'));
+      else if (f.downloaded) acts.append(el('span', 'badge ok', 'Downloaded'));
+      else if (busy.has(f.name)) acts.append(el('span', 'tag', 'downloading'));
+      else {
+        const b = el('button', 'primary', 'Download');
+        b.onclick = async () => {
+          b.disabled = true;
+          const files = [f.path];
+          if (pick && projBox && projBox.checked && !pick.downloaded) files.push(pick.path);
+          try { await api('/v1/ocak/hf/download', { method: 'POST', body: JSON.stringify({ repo, files }) }); $('status').textContent = ''; refreshJobs(); showRepo(repo); }
+          catch (e) { b.disabled = false; alert2(e.message); }
+        };
+        acts.append(b);
+      }
+      act.append(acts);
+      tr.title = f.name;
+      tr.append(q, sz, fit, act);
+      tb.append(tr);
+    }
+    t.append(tb);
+    const wrap = el('div', 'tablewrap'); wrap.append(t); out.push(wrap);
+  }
+  out.push(el('div', 'hint4', 'Saved to ' + (r.dir || 'the models folder') + '. Downloads resume where they stopped and are checked against the published SHA-256.'));
+  panel.replaceChildren(...out);
+}
+function alert2(msg) {
+  // A message at the top of the downloads list (no browser dialogs).
+  const n = el('div', 'job'); const p = el('div', 'jp'); p.append(el('span', 'err', msg)); n.append(p);
+  $('dlJobs').prepend(n); setTimeout(() => n.remove(), 8000);
+}
+function renderJobs(r) {
+  dlJobsCache = r.downloads || [];
+  const lead = $('dlLead');
+  lead.replaceChildren('GGUF models from Hugging Face, saved to ', el('code', null, r.models_dir || '?'),
+    r.free_bytes != null ? ' (' + fmtGB(r.free_bytes) + ' free).' : '.', r.token ? ' Hugging Face token: set.' : '');
+  if (!dlJobsCache.length) { $('dlJobs').replaceChildren(); return; }
+  const head = el('div', 'jh'); head.append(el('span', null, 'Downloads'));
+  if (dlJobsCache.some(j => ['done', 'failed', 'cancelled'].includes(j.state))) {
+    const c = el('button', null, 'Clear finished');
+    c.onclick = async () => { await api('/v1/ocak/hf/downloads/clear', { method: 'POST' }).catch(() => {}); refreshJobs(); };
+    head.append(c);
+  }
+  $('dlJobs').replaceChildren(head, ...dlJobsCache.map(j => {
+    const card = el('div', 'job' + (j.state === 'done' ? ' done' : ''));
+    const nm = el('div', 'jn'); nm.append(j.files.map(f => f.name).join(' + ') + ' ', el('span', null, j.repo));
+    const p = el('div', 'jp');
+    const pct = j.total ? 100 * j.done / j.total : 0;
+    const bar = el('div', 'barline'); const fill = el('div', 'fill'); fill.style.width = pct.toFixed(1) + '%'; bar.append(fill);
+    let line = fmtGB(j.done) + ' / ' + fmtGB(j.total);
+    if (j.state === 'running' && j.speed) line += ' · ' + (j.speed / 1e6).toFixed(1) + ' MB/s · ' + Math.max(1, Math.round((j.total - j.done) / j.speed)) + ' s left';
+    else line += ' · ' + ({ queued: 'waiting', verifying: 'checking SHA-256', done: 'done', cancelled: 'cancelled', failed: 'failed', running: 'downloading' }[j.state] || j.state);
+    p.append(bar, el('span', null, line));
+    if (j.error) p.append(el('span', 'err', j.error));
+    const btns = el('div', 'jb');
+    if (['queued', 'running', 'verifying'].includes(j.state)) {
+      const c = el('button', null, 'Cancel'); c.onclick = () => api('/v1/ocak/hf/downloads/' + j.id + '/cancel', { method: 'POST' }).then(refreshJobs).catch(() => {}); btns.append(c);
+    } else if (j.state === 'done') {
+      const model = j.files.map(f => f.model).find(m => !/^mmproj/i.test(m));
+      if (model) { const u = el('button', 'primary', 'Use in chat'); u.onclick = () => { pickModel(model); showTab('chat'); }; btns.append(u); }
+    } else {
+      const again = el('button', null, j.state === 'cancelled' ? 'Resume' : 'Retry');
+      again.onclick = async () => {
+        const files = j.files.map(f => f.name);
+        try {
+          const r2 = await api('/v1/ocak/hf/files?repo=' + encodeURIComponent(j.repo));
+          const paths = r2.files.filter(f => f.path && files.some(n => n === f.name || n.endsWith(f.name.replace(/^mmproj/, '')))).map(f => f.path);
+          await api('/v1/ocak/hf/download', { method: 'POST', body: JSON.stringify({ repo: j.repo, files: paths }) });
+          refreshJobs();
+        } catch (e) { alert2(e.message); }
+      };
+      btns.append(again);
+    }
+    card.append(nm, btns, p);
+    return card;
+  }));
+}
+async function refreshJobs() {
+  let r;
+  try { r = await api('/v1/ocak/hf/downloads'); } catch { return; }
+  const wasActive = dlJobsCache.some(j => ['queued', 'running', 'verifying'].includes(j.state));
+  renderJobs(r);
+  const active = dlJobsCache.some(j => ['queued', 'running', 'verifying'].includes(j.state));
+  // A download just finished: the repository's "Downloaded" marks change.
+  if (wasActive && !active && dlRepoName) showRepo(dlRepoName);
+  const visible = $('dlView').classList.contains('on');
+  if ((active || visible) && !dlPoll) dlPoll = setInterval(refreshJobs, 1000);
+  if (!active && !visible && dlPoll) { clearInterval(dlPoll); dlPoll = null; }
+}
+
 // ---------------- sending ----------------
 let busy = false, abortCtl = null, renderQueued = false;
 function setBusy(b) {
@@ -1243,6 +1502,7 @@ if (!current() && chats.length) currentId = chats[0].id;
 showModel();
 renderList(); renderThread(); scrollBottom();
 connectEvents();
+refreshJobs();
 $('input').focus();
 </script>
 </body>

@@ -172,7 +172,7 @@ impl BatchCoordinator {
             let mut guard = st.native.blocking_lock();
             if guard.as_ref().map(|a| a.id.as_str()) != Some(target_model.as_str()) {
                 drop(guard);
-                if let Some(entry) = st.find_model(&target_model).cloned() {
+                if let Some(entry) = st.find_model(&target_model) {
                     if let Err(e) = tokio::runtime::Handle::current().block_on(st.ensure_native(&entry)) {
                         let _ = first_job.done_tx.send(Err(e));
                         continue;

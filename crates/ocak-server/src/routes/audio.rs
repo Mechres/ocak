@@ -74,11 +74,11 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
         .and_then(|m| st.find_model(m))
         .or_else(|| st.find_model("Qwen3-ASR-1.7B"))
         .or_else(|| {
-            st.catalog
+            st.catalog()
                 .iter()
                 .find(|e| !e.is_mmproj && e.id.to_ascii_lowercase().contains("asr"))
-        })
-        .cloned();
+                .cloned()
+        });
     let Some(entry) = entry else {
         return oai_error(StatusCode::NOT_FOUND, "no ASR model found in the model catalog");
     };

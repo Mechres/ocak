@@ -1,0 +1,600 @@
+//! Hugging Face model downloads for the web UI's Download page: search GGUF repositories, list a repository's GGUF
+//! files, and download them into the first models directory (one folder per repository, so a vision projector sits
+//! next to its model) with resume (`.part` files), a SHA-256 check against the published LFS digest, progress and
+//! cancel. A finished download rescans the catalog, so the model shows up without a restart.
+//!
+//! The server talks to huggingface.co only for these requests. Gated or private repositories need a token:
+//! `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`), else `~/.cache/huggingface/token` (what `huggingface-cli login` writes).
+use crate::state::AppState;
+use serde_json::{json, Value};
+use std::io::{Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const HF: &str = "https://huggingface.co";
+
+fn agent(timeout: Option<Duration>) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(timeout)
+        .user_agent("ocak")
+        .build()
+        .new_agent()
+}
+
+fn token() -> Option<String> {
+    for k in ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"] {
+        if let Ok(t) = std::env::var(k) {
+            if !t.trim().is_empty() {
+                return Some(t.trim().to_string());
+            }
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    let t = std::fs::read_to_string(Path::new(&home).join(".cache/huggingface/token")).ok()?;
+    let t = t.trim();
+    (!t.is_empty() && t.len() < 512).then(|| t.to_string())
+}
+
+fn get(url: &str, timeout: Option<Duration>) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let mut r = agent(timeout).get(url);
+    if let Some(t) = token() {
+        r = r.header("Authorization", &format!("Bearer {t}"));
+    }
+    r.call().map_err(|e| match e {
+        ureq::Error::StatusCode(401 | 403) => {
+            "this repository is gated or private: accept its terms on huggingface.co and start ocakd with HF_TOKEN set".into()
+        }
+        ureq::Error::StatusCode(404) => "not found on Hugging Face".into(),
+        ureq::Error::StatusCode(429) => "Hugging Face rate limit reached: wait a minute and try again".into(),
+        e => format!("Hugging Face request failed: {e}"),
+    })
+}
+
+/// `owner/name` with the characters Hugging Face allows.
+pub(crate) fn valid_repo(repo: &str) -> bool {
+    let ok = |s: &str| {
+        !s.is_empty() && s.len() <= 96 && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !s.starts_with('.')
+    };
+    matches!(repo.split_once('/'), Some((o, n)) if ok(o) && ok(n))
+}
+
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// GGUF repositories matching `q` (all GGUF repositories when empty), most downloaded first by default.
+pub(crate) fn search(q: &str, sort: &str) -> Result<Value, String> {
+    let sort = match sort {
+        "likes" | "lastModified" | "trendingScore" | "createdAt" => sort,
+        _ => "downloads",
+    };
+    let url = format!(
+        "{HF}/api/models?filter=gguf&sort={sort}&direction=-1&limit=40&search={}",
+        enc(q.trim())
+    );
+    let mut resp = get(&url, Some(Duration::from_secs(20)))?;
+    let v: Value = resp.body_mut().read_json().map_err(|e| e.to_string())?;
+    let items: Vec<Value> = v
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|m| m.get("private").and_then(|p| p.as_bool()) != Some(true))
+        .map(|m| {
+            let tags: Vec<&str> = m
+                .get("tags")
+                .and_then(|t| t.as_array())
+                .map_or(Vec::new(), |t| t.iter().filter_map(|x| x.as_str()).collect());
+            let vision = tags.iter().any(|t| matches!(*t, "image-text-to-text" | "vision" | "multimodal"));
+            let audio = tags
+                .iter()
+                .any(|t| matches!(*t, "audio-text-to-text" | "automatic-speech-recognition" | "any-to-any"));
+            json!({
+                "id": m.get("id"),
+                "downloads": m.get("downloads"),
+                "likes": m.get("likes"),
+                "created": m.get("createdAt"),
+                "gated": m.get("gated").is_some_and(|g| g != &Value::Bool(false)),
+                "vision": vision,
+                "audio": audio,
+            })
+        })
+        .collect();
+    Ok(json!({ "models": items }))
+}
+
+/// `split` index and count of a `name-00001-of-00003.gguf` part.
+fn split_part(name: &str) -> Option<(u32, u32)> {
+    let stem = name.strip_suffix(".gguf")?;
+    let (rest, total) = stem.rsplit_once("-of-")?;
+    let (_, idx) = rest.rsplit_once('-')?;
+    Some((idx.parse().ok()?, total.parse().ok()?))
+}
+
+/// The quantization named in a GGUF file name (`Q4_K_M`, `IQ2_XXS`, `UD-Q4_K_XL`, `BF16`...).
+fn quant_of(name: &str) -> String {
+    let stem = name.trim_end_matches(".gguf");
+    let stem = match split_part(name) {
+        Some(_) => stem
+            .rsplit_once("-of-")
+            .map_or(stem, |(r, _)| r.rsplit_once('-').map_or(r, |(a, _)| a)),
+        None => stem,
+    };
+    let up = stem.to_ascii_uppercase();
+    // Find the token that starts a quant name, then take it with its suffixes (Q4_K_M -> "Q4", "K", "M").
+    let parts: Vec<&str> = up.split(['-', '.']).collect();
+    for (i, p) in parts.iter().enumerate().rev() {
+        let first = p.split('_').next().unwrap_or("");
+        let is_q = (first.starts_with('Q') || first.starts_with("IQ") || first.starts_with("TQ"))
+            && first
+                .trim_start_matches(['I', 'T', 'Q'])
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit());
+        if is_q || matches!(first, "F16" | "BF16" | "F32" | "FP16" | "MXFP4") {
+            let ud = i > 0 && parts[i - 1] == "UD";
+            return if ud { format!("UD-{p}") } else { p.to_string() };
+        }
+    }
+    String::new()
+}
+
+/// Where a repository's files go: `<first models dir>/<owner>_<name>`.
+fn repo_dir(st: &AppState, repo: &str) -> Option<PathBuf> {
+    let base = st.cfg.models_dirs.first()?;
+    Some(base.join(repo.replace('/', "_")))
+}
+
+/// Projectors are saved with the model's name in theirs (`mmproj-F16.gguf` -> `mmproj-<repo name>-F16.gguf`), so the
+/// catalog does not fill with identical `mmproj-F16` entries.
+fn dest_name(repo: &str, path: &str) -> String {
+    let base = path.rsplit('/').next().unwrap_or(path).to_string();
+    let model = repo
+        .split('/')
+        .nth(1)
+        .unwrap_or(repo)
+        .trim_end_matches("-GGUF")
+        .trim_end_matches("-gguf");
+    match base.strip_prefix("mmproj") {
+        Some(rest) if !base.to_lowercase().contains(&model.to_lowercase()) => format!("mmproj-{model}{rest}"),
+        _ => base,
+    }
+}
+
+/// The GGUF files of a repository: name, size, quant, kind (`model`, `mmproj`, `split`), already on disk or not.
+pub(crate) fn files(st: &AppState, repo: &str) -> Result<Value, String> {
+    if !valid_repo(repo) {
+        return Err("invalid repository name".into());
+    }
+    let tree = tree(repo)?;
+    let dir = repo_dir(st, repo);
+    let mut out = Vec::new();
+    let mut splits: Vec<(String, u32, u64, Vec<String>)> = Vec::new(); // (prefix, total parts, bytes, paths)
+    for (path, size, _) in &tree {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if let Some((_, total)) = split_part(name) {
+            let prefix = name
+                .rsplit_once("-of-")
+                .map_or(name, |(r, _)| r.rsplit_once('-').map_or(r, |(a, _)| a))
+                .to_string();
+            match splits.iter_mut().find(|s| s.0 == prefix) {
+                Some(s) => {
+                    s.2 += size;
+                    s.3.push(path.clone());
+                }
+                None => splits.push((prefix, total, *size, vec![path.clone()])),
+            }
+            continue;
+        }
+        let kind = if name.to_lowercase().starts_with("mmproj") {
+            "mmproj"
+        } else {
+            "model"
+        };
+        let dest = dir.as_ref().map(|d| d.join(dest_name(repo, path)));
+        let on_disk = dest
+            .as_ref()
+            .and_then(|d| std::fs::metadata(d).ok())
+            .is_some_and(|m| m.len() == *size);
+        out.push(json!({ "path": path, "name": name, "size": size, "quant": quant_of(name), "kind": kind, "downloaded": on_disk }));
+    }
+    for (prefix, total, bytes, _) in splits {
+        out.push(json!({ "path": null, "name": format!("{prefix} ({total} parts)"), "size": bytes, "quant": quant_of(&format!("{prefix}.gguf")), "kind": "split", "downloaded": false }));
+    }
+    Ok(json!({ "repo": repo, "files": out, "dir": dir.map(|d| d.display().to_string()) }))
+}
+
+/// (path, size, sha256) of every GGUF file of a repository.
+fn tree(repo: &str) -> Result<Vec<(String, u64, Option<String>)>, String> {
+    let mut resp = get(
+        &format!("{HF}/api/models/{repo}/tree/main?recursive=true"),
+        Some(Duration::from_secs(30)),
+    )?;
+    let v: Value = resp.body_mut().read_json().map_err(|e| e.to_string())?;
+    Ok(v.as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|f| f.get("type").and_then(|t| t.as_str()) == Some("file"))
+        .filter_map(|f| {
+            let path = f.get("path")?.as_str()?.to_string();
+            if !path.to_lowercase().ends_with(".gguf") || path.contains("..") || path.starts_with('/') {
+                return None;
+            }
+            let size = f.pointer("/lfs/size").or_else(|| f.get("size"))?.as_u64()?;
+            let sha = f
+                .pointer("/lfs/oid")
+                .and_then(|o| o.as_str())
+                .filter(|o| o.len() == 64)
+                .map(str::to_string);
+            Some((path, size, sha))
+        })
+        .collect())
+}
+
+#[derive(Clone)]
+struct JobFile {
+    path: String,
+    name: String,
+    size: u64,
+    sha256: Option<String>,
+    dest: PathBuf,
+}
+
+#[derive(Clone, PartialEq)]
+enum JobState {
+    Queued,
+    Running,
+    Verifying,
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
+pub(crate) struct Job {
+    id: u64,
+    repo: String,
+    files: Vec<JobFile>,
+    total: u64,
+    done: AtomicU64,
+    speed: AtomicU64,
+    state: Mutex<JobState>,
+    cancel: AtomicBool,
+    current: Mutex<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Downloads {
+    jobs: Mutex<Vec<Arc<Job>>>,
+    next: AtomicU64,
+    /// One download at a time: the others wait here.
+    slot: Mutex<()>,
+}
+
+/// Free bytes on the file system holding `dir` (an existing ancestor).
+fn free_bytes(dir: &Path) -> Option<u64> {
+    let mut p = dir;
+    while !p.exists() {
+        p = p.parent()?;
+    }
+    let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `s` a properly sized out-parameter.
+    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+}
+
+/// Queues the download of `paths` (GGUF files of `repo`; sizes and digests come from Hugging Face, not the client).
+pub(crate) fn start(st: &Arc<AppState>, repo: &str, paths: &[String]) -> Result<Value, String> {
+    if !valid_repo(repo) {
+        return Err("invalid repository name".into());
+    }
+    if paths.is_empty() || paths.len() > 8 {
+        return Err("choose between 1 and 8 files".into());
+    }
+    let dir = repo_dir(st, repo).ok_or("no models directory configured")?;
+    let tree = tree(repo)?;
+    let mut files = Vec::new();
+    for p in paths {
+        let (path, size, sha) = tree
+            .iter()
+            .find(|(tp, ..)| tp == p)
+            .ok_or_else(|| format!("{p}: not a GGUF file of {repo}"))?;
+        if split_part(path).is_some() {
+            return Err("split GGUF files (-00001-of-0000N) are not supported yet".into());
+        }
+        files.push(JobFile {
+            path: path.clone(),
+            name: dest_name(repo, path),
+            size: *size,
+            sha256: sha.clone(),
+            dest: dir.join(dest_name(repo, path)),
+        });
+    }
+    let dl = &st.downloads;
+    // Bytes still to fetch (finished files and partial downloads count as done), against free space, with a margin.
+    let have = |f: &JobFile| {
+        if std::fs::metadata(&f.dest).ok().is_some_and(|m| m.len() == f.size) {
+            f.size
+        } else {
+            std::fs::metadata(part_path(&f.dest)).map(|m| m.len().min(f.size)).unwrap_or(0)
+        }
+    };
+    let need: u64 = files.iter().map(|f| f.size - have(f)).sum();
+    if let Some(free) = free_bytes(&dir) {
+        if need + (1 << 30) > free {
+            return Err(format!(
+                "not enough disk space: {:.1} GB needed, {:.1} GB free",
+                need as f64 / 1e9,
+                free as f64 / 1e9
+            ));
+        }
+    }
+    {
+        let jobs = dl.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        // A cancelled job still winding down does not count: the new one waits for the download slot it holds.
+        let busy = |j: &Job| {
+            !j.cancel.load(Ordering::Relaxed)
+                && matches!(
+                    *j.state.lock().unwrap_or_else(|e| e.into_inner()),
+                    JobState::Queued | JobState::Running | JobState::Verifying
+                )
+        };
+        if jobs
+            .iter()
+            .any(|j| busy(j) && j.files.iter().any(|f| files.iter().any(|n| n.dest == f.dest)))
+        {
+            return Err("already downloading".into());
+        }
+    }
+    let total = files.iter().map(|f| f.size).sum();
+    let job = Arc::new(Job {
+        id: dl.next.fetch_add(1, Ordering::Relaxed) + 1,
+        repo: repo.to_string(),
+        files,
+        total,
+        done: AtomicU64::new(0),
+        speed: AtomicU64::new(0),
+        state: Mutex::new(JobState::Queued),
+        cancel: AtomicBool::new(false),
+        current: Mutex::new(String::new()),
+    });
+    dl.jobs.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&job));
+    let st2 = Arc::clone(st);
+    let j2 = Arc::clone(&job);
+    std::thread::Builder::new()
+        .name("hf-download".into())
+        .spawn(move || run(&st2, &j2))
+        .map_err(|e| e.to_string())?;
+    Ok(job_json(&job))
+}
+
+fn part_path(dest: &Path) -> PathBuf {
+    let mut p = dest.as_os_str().to_owned();
+    p.push(".part");
+    PathBuf::from(p)
+}
+
+fn run(st: &Arc<AppState>, job: &Arc<Job>) {
+    let _slot = st.downloads.slot.lock().unwrap_or_else(|e| e.into_inner());
+    if job.cancel.load(Ordering::Relaxed) {
+        *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Cancelled;
+        return;
+    }
+    *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Running;
+    let mut base = 0u64;
+    for f in &job.files {
+        *job.current.lock().unwrap_or_else(|e| e.into_inner()) = f.name.clone();
+        let r = fetch(job, f, base);
+        if r.is_ok() {
+            base += f.size;
+            job.done.store(base, Ordering::Relaxed);
+        }
+        if let Err(e) = r {
+            let cancelled = job.cancel.load(Ordering::Relaxed);
+            *job.state.lock().unwrap_or_else(|e| e.into_inner()) = if cancelled { JobState::Cancelled } else { JobState::Failed(e) };
+            st.rescan();
+            return;
+        }
+    }
+    *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Done;
+    let n = st.rescan();
+    tracing::info!(repo = %job.repo, models = n, "download finished, catalog rescanned");
+}
+
+/// Downloads one file to `<dest>.part` (resuming a partial one), checks size and SHA-256, renames it into place.
+fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    if std::fs::metadata(&f.dest).ok().is_some_and(|m| m.len() == f.size) {
+        return Ok(()); // already downloaded
+    }
+    if let Some(d) = f.dest.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let part = part_path(&f.dest);
+    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if have > f.size {
+        have = 0;
+    }
+    let mut hasher = Sha256::new();
+    if have > 0 {
+        // Resume: the digest covers the whole file, so hash what is already there.
+        let mut r = std::fs::File::open(&part).map_err(|e| e.to_string())?.take(have);
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = r.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    }
+    job.done.store(base + have, Ordering::Relaxed);
+    let url = format!(
+        "{HF}/{}/resolve/main/{}",
+        job.repo,
+        f.path.split('/').map(enc).collect::<Vec<_>>().join("/")
+    );
+    if have < f.size {
+        let mut req = agent(None).get(&url);
+        if let Some(t) = token() {
+            req = req.header("Authorization", &format!("Bearer {t}"));
+        }
+        if have > 0 {
+            req = req.header("Range", &format!("bytes={have}-"));
+        }
+        let resp = req.call().map_err(|e| match e {
+            ureq::Error::StatusCode(401 | 403) => "gated or private repository: set HF_TOKEN".to_string(),
+            e => format!("download failed: {e}"),
+        })?;
+        let resumed = resp.status().as_u16() == 206;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(!resumed)
+            .open(&part)
+            .map_err(|e| format!("{}: {e}", part.display()))?;
+        if resumed {
+            file.seek(std::io::SeekFrom::Start(have)).map_err(|e| e.to_string())?;
+        } else {
+            have = 0;
+            hasher = Sha256::new();
+        }
+        let mut body = resp.into_body().into_reader();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut tick = (Instant::now(), have);
+        loop {
+            if job.cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            let n = body.read(&mut buf).map_err(|e| format!("download interrupted: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| format!("write failed: {e}"))?;
+            hasher.update(&buf[..n]);
+            have += n as u64;
+            if have > f.size {
+                return Err("the server sent more data than the file size".into());
+            }
+            job.done.store(base + have, Ordering::Relaxed);
+            let dt = tick.0.elapsed();
+            if dt >= Duration::from_millis(800) {
+                job.speed
+                    .store(((have - tick.1) as f64 / dt.as_secs_f64()) as u64, Ordering::Relaxed);
+                tick = (Instant::now(), have);
+            }
+        }
+        file.flush().map_err(|e| e.to_string())?;
+    }
+    if have != f.size {
+        return Err(format!(
+            "incomplete download ({have} of {} bytes): start it again to resume",
+            f.size
+        ));
+    }
+    *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Verifying;
+    if let Some(want) = &f.sha256 {
+        let got = format!("{:x}", hasher.finalize());
+        if &got != want {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("{}: checksum mismatch, the file was discarded", f.name));
+        }
+    }
+    *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Running;
+    std::fs::rename(&part, &f.dest).map_err(|e| format!("rename failed: {e}"))?;
+    Ok(())
+}
+
+fn job_json(j: &Job) -> Value {
+    let state = j.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (state, error) = match state {
+        JobState::Queued => ("queued", None),
+        JobState::Running => ("running", None),
+        JobState::Verifying => ("verifying", None),
+        JobState::Done => ("done", None),
+        JobState::Failed(e) => ("failed", Some(e)),
+        JobState::Cancelled => ("cancelled", None),
+    };
+    json!({
+        "id": j.id,
+        "repo": j.repo,
+        "files": j.files.iter().map(|f| json!({ "name": f.name, "size": f.size, "model": f.name.trim_end_matches(".gguf") })).collect::<Vec<_>>(),
+        "current": *j.current.lock().unwrap_or_else(|e| e.into_inner()),
+        "total": j.total,
+        "done": j.done.load(Ordering::Relaxed),
+        "speed": if state == "running" { j.speed.load(Ordering::Relaxed) } else { 0 },
+        "state": state,
+        "error": error,
+    })
+}
+
+pub(crate) fn list(st: &AppState) -> Value {
+    let jobs = st.downloads.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = st.cfg.models_dirs.first();
+    json!({
+        "downloads": jobs.iter().rev().map(|j| job_json(j)).collect::<Vec<_>>(),
+        "models_dir": dir.map(|d| d.display().to_string()),
+        "free_bytes": dir.and_then(|d| free_bytes(d)),
+        "token": token().is_some(),
+    })
+}
+
+pub(crate) fn cancel(st: &AppState, id: u64) -> bool {
+    let jobs = st.downloads.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    match jobs.iter().find(|j| j.id == id) {
+        Some(j) => {
+            j.cancel.store(true, Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Forgets finished, failed and cancelled jobs.
+pub(crate) fn clear(st: &AppState) {
+    st.downloads.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| {
+        matches!(
+            *j.state.lock().unwrap_or_else(|e| e.into_inner()),
+            JobState::Queued | JobState::Running | JobState::Verifying
+        )
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_quants_and_repos() {
+        assert_eq!(quant_of("gemma-3-4b-it-Q4_K_M.gguf"), "Q4_K_M");
+        assert_eq!(quant_of("gemma-3-4b-it-UD-Q4_K_XL.gguf"), "UD-Q4_K_XL");
+        assert_eq!(quant_of("Qwen3-8B-IQ2_XXS.gguf"), "IQ2_XXS");
+        assert_eq!(quant_of("gemma-3-4b-it-BF16.gguf"), "BF16");
+        assert_eq!(quant_of("mmproj-F16.gguf"), "F16");
+        assert_eq!(quant_of("big-model-Q4_K_M-00001-of-00003.gguf"), "Q4_K_M");
+        assert_eq!(split_part("big-model-Q4_K_M-00002-of-00003.gguf"), Some((2, 3)));
+        assert_eq!(split_part("gemma-3-4b-it-Q4_K_M.gguf"), None);
+        assert!(valid_repo("unsloth/gemma-3-4b-it-GGUF"));
+        assert!(!valid_repo("../etc"));
+        assert!(!valid_repo("a/b/c"));
+        assert!(!valid_repo("owner/.hidden"));
+        assert_eq!(
+            dest_name("unsloth/gemma-3-4b-it-GGUF", "mmproj-F16.gguf"),
+            "mmproj-gemma-3-4b-it-F16.gguf"
+        );
+        assert_eq!(
+            dest_name("unsloth/gemma-3-4b-it-GGUF", "sub/gemma-3-4b-it-Q4_K_M.gguf"),
+            "gemma-3-4b-it-Q4_K_M.gguf"
+        );
+        assert_eq!(dest_name("x/Foo-GGUF", "mmproj-Foo-f16.gguf"), "mmproj-Foo-f16.gguf");
+        assert_eq!(enc("a b/ç"), "a%20b%2F%C3%A7");
+    }
+}

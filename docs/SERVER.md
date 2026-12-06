@@ -28,6 +28,10 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `GET` | `/metrics` | Prometheus metrics |
 | `GET` | `/health` | Liveness check |
 | `GET` | `/ui` | Web dashboard |
+| `GET` | `/v1/ocak/hf/search?q=&sort=` | Hugging Face GGUF repositories (`sort`: `downloads`, `likes`, `trendingScore`, `lastModified`) |
+| `GET` | `/v1/ocak/hf/files?repo=owner/name` | A repository's GGUF files: size, quantization, kind (`model`, `mmproj`, `split`), already downloaded |
+| `POST` | `/v1/ocak/hf/download` | `{"repo", "files": [paths]}`: queue a download into the models folder |
+| `GET` | `/v1/ocak/hf/downloads` | Download jobs with progress; `POST .../downloads/{id}/cancel`, `POST .../downloads/clear` |
 
 `--compat-port N` serves the same routes on a second port (handy for clients that expect a fixed
 port; Ocak does not implement Ollama's `/api/*` endpoints).
@@ -128,6 +132,14 @@ HTML (converted to readable text); UTF-8 / UTF-16 text files (plain text, Markdo
 binary `.doc` / `.xls` / `.ppt` files are a 400 asking for the current format. Up to 32 MiB and 2 million characters per document, 16 per request;
 uploaded file ids and URLs are refused. A 250-page PDF extracts in under a second; extracted text is cached per file, so
 a conversation that resends it pays once. The document still has to fit the context window.
+
+**Downloading models (web UI Download page).** Search GGUF repositories on Hugging Face, pick a quantization (the
+page marks what fits the GPU and recommends Q4_K_M) and download it, with the repository's vision projector when it has
+one. Files go to `<first models dir>/<owner>_<repo>/` (projectors renamed `mmproj-<model>-<quant>.gguf`), one download at
+a time, resumable (`.part` files: Cancel then Resume continues where it stopped), checked against the SHA-256 Hugging
+Face publishes, after a free-space check. A finished download rescans the models folders, so the model is in the menu
+without a restart. Split GGUFs (`-00001-of-0000N`) are listed but not supported yet. The server contacts huggingface.co
+only for these requests; gated or private repositories need `HF_TOKEN` (or `~/.cache/huggingface/token`).
 
 **Length.** Without `max_tokens`, generation runs until the model stops or the context is full.
 A conversation longer than the context window is trimmed on the OpenAI routes: the system

@@ -97,7 +97,7 @@ async fn async_main() -> anyhow::Result<()> {
     let state = AppState::new(cfg);
     state.spawn_watchdog();
     tracing::info!(
-        models = state.catalog.len(),
+        models = state.catalog().len(),
         sleep_idle_seconds = args.sleep_idle_seconds,
         "ocakd catalog ready"
     );
