@@ -128,7 +128,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
     let enable_thinking = enable_thinking && !(forced_call && think_on_request);
     let think_opened = enable_thinking && think_on_request;
-    let mut prompt = st.render_prompt(fam, &chat_msgs, enable_thinking);
+    let mut prompt = st.render_prompt(&entry.id, fam, &chat_msgs, enable_thinking);
     prompt = crate::vision::splice_tool_tags(&prompt);
     // A model's own Jinja template may already end the prompt inside an open `<think>` (DeepSeek-R1 distills).
     // A template that ends the prompt inside an open reasoning block: `<think>` (DeepSeek-R1 distills) or

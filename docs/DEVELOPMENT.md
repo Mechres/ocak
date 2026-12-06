@@ -38,6 +38,20 @@ ci/gpu_check.sh            # build, all tests, count-test and MTP losslessness o
 ci/gpu_check.sh --bench    # also benchmark every model against ci/bench-baseline*.md
 ```
 
+Before a release (or after changing the server, model swapping or the multimodal paths), also soak the server:
+
+```bash
+ci/soak.sh 1                 # one hour of mixed load against its own ocakd (port 18110); ci/soak.sh 8 for overnight
+ci/soak.sh 0.1 --only image-gemma4,audio-chat-gemma4 --workers 2    # a subset
+```
+
+It runs several workers over chats (streaming or not), images, audio, documents (text and scanned PDFs), speech to text,
+attachments, estimates, admin calls and clients that hang up mid-stream, across four models so the server swaps models
+constantly, and checks every answer for a keyword. It samples the server's memory, file descriptors, threads and VRAM and
+probes decode speed every few minutes. It fails on wrong answers, errors, a dead server, or memory / fd / thread growth
+or a decode slowdown over the run. Logs go to `~/.local/state/ocak/soak-<date>.log`. (It found a race where a request
+was rendered with another model's chat template when a model swap came between loading and rendering.)
+
 The checks:
 
 - **`ocak count-test`**: every native model must continue "Counting: 1, 2, …, N," correctly at

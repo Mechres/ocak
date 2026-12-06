@@ -1205,3 +1205,44 @@ async fn a_split_model_is_one_catalog_entry_and_is_deleted_whole() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A request renders its prompt with the chat template of the model it asked for, whichever model is resident (an
+/// earlier version read one global "active template", so a request racing a model swap was rendered with the wrong
+/// model's markers: Gemma 4 image requests came back empty).
+#[tokio::test]
+async fn prompts_render_with_the_template_of_the_requested_model() {
+    use ocak_tok::template::JinjaTemplate;
+    let state = AppState::new(ServerConfig::default());
+    let tpl = |marker: &str| {
+        let src = format!("{{% for m in messages %}}{marker}[{{{{ m['content'] }}}}]{{% endfor %}}");
+        std::sync::Arc::new(JinjaTemplate::new(&src, "", "").unwrap())
+    };
+    {
+        let mut t = state.templates.write().unwrap();
+        t.insert(
+            "model-a".into(),
+            crate::state::ModelTemplate {
+                jinja: Some(tpl("A")),
+                opens_think: false,
+            },
+        );
+        t.insert(
+            "model-b".into(),
+            crate::state::ModelTemplate {
+                jinja: Some(tpl("B")),
+                opens_think: true,
+            },
+        );
+    }
+    let msgs = [ocak_tok::ChatMessage::new("user", "hi")];
+    let fam = ocak_tok::TemplateFamily::Jinja;
+    // Interleaved, as concurrent requests for different models would be.
+    for _ in 0..3 {
+        // (User text is fenced with private-use markers in the rendered prompt.)
+        let plain = |s: String| s.replace(['\u{e000}', '\u{e001}'], "");
+        assert_eq!(plain(state.render_prompt("model-a", fam, &msgs, false)), "A[hi]");
+        assert_eq!(plain(state.render_prompt("model-b", fam, &msgs, false)), "B[hi]");
+    }
+    assert!(!state.template_opens_think("model-a") && state.template_opens_think("model-b"));
+    assert!(!state.template_opens_think("model-never-loaded"));
+}

@@ -49,7 +49,10 @@ pub struct AppState {
     /// Effective context window of the loaded native model (0 = none), readable without waiting
     /// for the engine lock that the batcher holds during generation.
     /// The loaded model's own Jinja chat template when its family is `TemplateFamily::Jinja`.
-    pub(crate) active_jinja: std::sync::RwLock<Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>>,
+    /// Chat template data of every model that was loaded, by model id, kept after the model is unloaded. A request
+    /// renders its prompt from the template of the model it asked for, not of whichever model is resident when it
+    /// gets to render (another request can swap models in between).
+    pub(crate) templates: std::sync::RwLock<HashMap<String, ModelTemplate>>,
     pub(crate) active_max_ctx: AtomicU64,
     pub(crate) batcher: Arc<batch::BatchCoordinator>,
     pub(crate) bridges: Mutex<HashMap<String, LlamaBridgeHandle>>,
@@ -64,6 +67,14 @@ pub struct AppState {
     telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>>,
     /// Last engine status read while the engine was idle, served while a generation holds it.
     active_status_cache: std::sync::Mutex<Option<ActiveEngineStatus>>,
+}
+
+/// What a request needs from a model's chat template: the family, the Jinja template (when the family is Jinja), and
+/// whether the template opens a `<think>` block on request.
+#[derive(Clone)]
+pub(crate) struct ModelTemplate {
+    pub(crate) jinja: Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>,
+    pub(crate) opens_think: bool,
 }
 
 pub(crate) fn resolve_for(
@@ -457,7 +468,7 @@ impl AppState {
             downloads: Default::default(),
             vision_cache: std::sync::Mutex::new(Vec::new()),
             active_meta: std::sync::RwLock::new(None),
-            active_jinja: std::sync::RwLock::new(None),
+            templates: std::sync::RwLock::new(HashMap::new()),
             active_max_ctx: AtomicU64::new(0),
             batcher: Arc::new(batch::BatchCoordinator::new()),
             bridges: Mutex::new(HashMap::new()),
@@ -554,7 +565,6 @@ impl AppState {
                     .await;
                 }
                 *self.active_meta.write().unwrap() = None;
-                *self.active_jinja.write().unwrap() = None;
                 self.active_max_ctx.store(0, Ordering::Relaxed);
                 *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
@@ -664,7 +674,7 @@ impl AppState {
     /// Whether the loaded model `id`'s chat template opens a `<think>` block only when thinking
     /// is explicitly requested (Qwen3.5 style), so the prompt must do it for `enable_thinking: true`.
     pub(crate) fn template_opens_think(&self, id: &str) -> bool {
-        matches!(&*self.active_meta.read().unwrap(), Some((mid, _, _, true)) if mid == id)
+        self.templates.read().unwrap().get(id).is_some_and(|t| t.opens_think)
     }
 
     /// The GPU device was lost (driver reset): drop the loaded engine so the next request reloads
@@ -673,7 +683,6 @@ impl AppState {
         tracing::error!(model = %id, "GPU device lost; unloading the model, it reloads on the next request");
         *guard = None;
         *self.active_meta.write().unwrap() = None;
-        *self.active_jinja.write().unwrap() = None;
         self.active_max_ctx.store(0, Ordering::Relaxed);
         self.governor
             .blocking_lock()
@@ -681,19 +690,26 @@ impl AppState {
     }
 
     /// Renders `msgs` with the loaded model's chat template.
-    pub(crate) fn render_prompt(&self, fam: ocak_tok::TemplateFamily, msgs: &[ocak_tok::ChatMessage], enable_thinking: bool) -> String {
-        self.render_prompt_effort(fam, msgs, enable_thinking, None)
+    pub(crate) fn render_prompt(
+        &self,
+        model_id: &str,
+        fam: ocak_tok::TemplateFamily,
+        msgs: &[ocak_tok::ChatMessage],
+        enable_thinking: bool,
+    ) -> String {
+        self.render_prompt_effort(model_id, fam, msgs, enable_thinking, None)
     }
 
     /// `render_prompt` with a `reasoning_effort` (`xhigh`/`high`/`low`/`off`) for templates that read one.
     pub(crate) fn render_prompt_effort(
         &self,
+        model_id: &str,
         fam: ocak_tok::TemplateFamily,
         msgs: &[ocak_tok::ChatMessage],
         enable_thinking: bool,
         effort: Option<&str>,
     ) -> String {
-        let jinja = self.active_jinja.read().unwrap().clone();
+        let jinja = self.templates.read().unwrap().get(model_id).and_then(|t| t.jinja.clone());
         ocak_tok::template::render_resolved_effort(fam, jinja.as_deref(), msgs, true, enable_thinking, effort)
     }
 
@@ -722,9 +738,12 @@ impl AppState {
             if let Some(a) = nat.as_ref() {
                 if a.id == entry.id {
                     let (fam, jinja) = resolve_for(&a.engine.tokenizer);
-                    *self.active_jinja.write().unwrap() = jinja;
                     let multi = a.engine.supports_multi_slot();
                     let opens = ocak_tok::template::opens_think_on_request(a.engine.tokenizer.chat_template());
+                    self.templates
+                        .write()
+                        .unwrap()
+                        .insert(entry.id.clone(), ModelTemplate { jinja, opens_think: opens });
                     self.active_max_ctx.store(a.engine.max_ctx() as u64, Ordering::Relaxed);
                     *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
                     self.governor.lock().await.touch(&entry.id, Instant::now());
@@ -763,7 +782,6 @@ impl AppState {
             self.sleep_model_locked(&old).await;
         }
         *self.active_meta.write().unwrap() = None;
-        *self.active_jinja.write().unwrap() = None;
         self.governor
             .lock()
             .await
@@ -795,8 +813,11 @@ impl AppState {
         };
         let vram = eng.estimated_vram_bytes();
         let (fam, jinja) = resolve_for(&eng.tokenizer);
-        *self.active_jinja.write().unwrap() = jinja;
         let opens = ocak_tok::template::opens_think_on_request(eng.tokenizer.chat_template());
+        self.templates
+            .write()
+            .unwrap()
+            .insert(entry.id.clone(), ModelTemplate { jinja, opens_think: opens });
         let multi = eng.supports_multi_slot();
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
         self.cache_engine_status(&entry.id, &eng);

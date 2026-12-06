@@ -437,7 +437,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let think_on_request = fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&model_id);
     let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
     let enable_thinking = enable_thinking && !(forced_call && think_on_request);
-    let mut prompt = st.render_prompt_effort(fam, &chat_msgs, enable_thinking, effort.as_deref());
+    let mut prompt = st.render_prompt_effort(&entry.id, fam, &chat_msgs, enable_thinking, effort.as_deref());
     prompt = crate::vision::splice_tool_tags(&prompt);
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
     // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
