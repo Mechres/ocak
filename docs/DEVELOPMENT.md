@@ -129,7 +129,7 @@ Decided against, or not possible here, with the reason:
 - **Vulkan / HIP executor duplication**: both backends implement the same layer loop against different
   kernel APIs; a shared layer-graph description would remove it but touches every hot path and both
   benchmarks' tuning. Not done.
-- **Vision (Qwen3-VL)**: image requests skip MTP drafting (prompt-lookup speculation and slot batching work), and the GPU vision encoder is built for
+- **Vision (Qwen3-VL)**: image requests draft with the executor's own MTP head (Qwen4: the drafter is warmed from the text after the last image, 82% of drafts accepted on a chart question against 87% on text; the separate `MtpDrafter` path still skips images), prompt-lookup speculation and slot batching work, and the GPU vision encoder is built for
   64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See docs/VISION-PLAN.md.
 - **Vision (Gemma 3 / Gemma 4)**: `vision_gemma.rs` (CPU reference for the `gemma4v`, `gemma4uv` and `gemma3`
   projectors, checked against llama.cpp `llama-mtmd-debug` to 0.005-0.03 % of the checksum) and `vision_gemma_vk.rs`

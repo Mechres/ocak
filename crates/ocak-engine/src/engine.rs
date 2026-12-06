@@ -1228,8 +1228,9 @@ impl NativeEngine {
             Ok(())
         };
 
-        let use_mtp = (self.mtp.is_some() || self.native_mtp)
-            && !has_images
+        // Image prompts draft with the executor's own MTP head (Qwen4; the drafter is warmed from the text after the
+        // last image). The separate `MtpDrafter` path has not been checked with images, so it still skips them.
+        let use_mtp = ((self.mtp.is_some() && !has_images) || self.native_mtp)
             && !req.json_mode
             && req.thinking.is_none()
             && req.logprobs.is_none()
@@ -1260,9 +1261,27 @@ impl NativeEngine {
         }
         let mut mtp_pos = 0usize;
         if has_images {
-            if let Err(e) = self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n) {
-                self.pager.release(&pages);
-                return Err(e);
+            // The drafter is warmed from the text after the last image (the image rows have no token ids to pair
+            // with), so a question about the picture, the usual shape of such a prompt, still drafts from context.
+            match self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n, use_mtp) {
+                Ok(Some((seg_start, rows))) if rows.len() == prompt_len - seg_start && prompt_len - seg_start >= 2 => {
+                    let win_start = prompt_len.saturating_sub(256).max(seg_start);
+                    let tail_rows = &rows[win_start - seg_start..];
+                    let n_rows = prompt_len - 1 - win_start;
+                    if self.native_mtp {
+                        if let Ok(n) = self
+                            .exec
+                            .mtp_warm(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos)
+                        {
+                            mtp_pos += n;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.pager.release(&pages);
+                    return Err(e);
+                }
             }
         } else if cache_n < prompt_len {
             let snap_points = self.plan_snap_points(&tokens, cache_n);
@@ -2233,7 +2252,7 @@ impl NativeEngine {
         }
         let t_prefill = Instant::now();
         if has_images {
-            if let Err(e) = self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n) {
+            if let Err(e) = self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n, false) {
                 self.pager.release(&pages);
                 self.swa_end(swa_lease, None);
                 let _ = self.exec.set_rope_delta(0);
@@ -3230,8 +3249,10 @@ impl NativeEngine {
         images: &[std::sync::Arc<crate::vision::VisionEmbeds>],
         pages: &[u32],
         from: usize,
-    ) -> Result<(), EngineError> {
+        want_hidden: bool,
+    ) -> Result<Option<(usize, Vec<Vec<f32>>)>, EngineError> {
         let n = tokens.len();
+        let mut tail: Option<(usize, Vec<Vec<f32>>)> = None;
         let len_of = |sp: &ImageSpan| images[sp.image].main.len();
         // Gemma: every image token takes its own plain RoPE position, so there is no offset.
         let linear = self.cfg.image_linear_positions();
@@ -3278,7 +3299,7 @@ impl NativeEngine {
                     pages,
                     Out {
                         logits: last,
-                        hidden: false,
+                        hidden: last && want_hidden,
                     },
                 );
                 self.exec.set_media_audio(false);
@@ -3287,19 +3308,26 @@ impl NativeEngine {
             } else {
                 let end = spans.iter().map(|sp| sp.start).find(|&s| s > pos).unwrap_or(n);
                 self.exec.set_rope_delta(delta_at(pos))?;
-                self.exec.forward_batch(
-                    &tokens[pos..end],
-                    pos,
-                    pages,
-                    Out {
-                        logits: end == n,
-                        hidden: false,
-                    },
-                )?;
+                if want_hidden && end == n && end - pos >= 2 {
+                    // The last text run: its hidden states warm the MTP drafter (and the last one is the drafter's input).
+                    let rows = self.exec.forward_batch_collect_hiddens_tail(&tokens[pos..end], pos, pages, 256)?;
+                    tail = Some((pos, rows));
+                } else {
+                    self.exec.forward_batch(
+                        &tokens[pos..end],
+                        pos,
+                        pages,
+                        Out {
+                            logits: end == n,
+                            hidden: want_hidden && end == n,
+                        },
+                    )?;
+                }
                 pos = end;
             }
         }
-        self.exec.set_rope_delta(delta_at(n))
+        self.exec.set_rope_delta(delta_at(n))?;
+        Ok(tail)
     }
 
     /// Picks the SWA ring lease for a sequence over `tokens` that matched `cache_n` tokens (`pages`) in the radix
