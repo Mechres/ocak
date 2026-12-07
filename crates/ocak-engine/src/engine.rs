@@ -3536,7 +3536,7 @@ const HIP_MTP_MARGIN: u64 = 128 * 1024 * 1024;
 #[cfg(feature = "hip")]
 fn vram_free_bytes() -> Option<u64> {
     let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
-    (tel.vram_total_bytes > 0).then(|| tel.vram_total_bytes.saturating_sub(tel.vram_used_bytes))
+    (tel.vram_total_bytes > 0).then(|| tel.effective_free_bytes())
 }
 
 /// MoE layers whose experts live in host memory (GTT) instead of VRAM, so the rest of the model plus
@@ -3596,10 +3596,11 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
     n
 }
 
-/// Free VRAM (bytes) on the AMD GPU, if telemetry is available.
+/// Free GPU-usable memory (bytes) on the AMD GPU (VRAM on discrete cards, VRAM + GTT clamped by
+/// available host RAM on APUs), if telemetry is available.
 fn vram_total_free() -> Option<u64> {
     let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
-    (tel.vram_total_bytes > 0).then(|| tel.vram_total_bytes.saturating_sub(tel.vram_used_bytes))
+    (tel.vram_total_bytes > 0).then(|| tel.effective_free_bytes())
 }
 
 /// u32 words of one K block plus one V block (32 values each) in Vulkan's KV layout: 18 (`q8`), 14 (`k8v4`), 10 (`q4`).
@@ -3769,13 +3770,13 @@ fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64
 }
 
 fn vram_kv_budget(weight_bytes: u64) -> Option<u64> {
-    const MARGIN: u64 = 768 * 1024 * 1024;
     let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
     if tel.vram_total_bytes == 0 {
         return None;
     }
-    let free = tel.vram_total_bytes.saturating_sub(tel.vram_used_bytes);
-    Some(free.saturating_sub(weight_bytes).saturating_sub(MARGIN))
+    let margin = if tel.is_apu() { 512 << 20 } else { 768 << 20 };
+    let free = tel.effective_free_bytes();
+    Some(free.saturating_sub(weight_bytes).saturating_sub(margin))
 }
 
 #[cfg(test)]

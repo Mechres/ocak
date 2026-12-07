@@ -437,7 +437,7 @@ impl AppState {
         let catalog = scan(&cfg.models_dirs);
         let presets = Presets::load(&cfg.presets_path);
         let gpu = discover_amd_gpu();
-        let vram_total = gpu.as_ref().map(|g| g.telemetry().vram_total_bytes).unwrap_or(12 << 30);
+        let vram_total = gpu.as_ref().map(|g| g.telemetry().effective_total_bytes()).unwrap_or(12 << 30);
         let sleep_secs = if cfg.sleep_idle_seconds > 0 {
             cfg.sleep_idle_seconds
         } else {

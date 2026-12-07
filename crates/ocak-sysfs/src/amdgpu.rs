@@ -22,6 +22,61 @@ pub struct GpuTelemetry {
     pub temp_celsius: f64,
 }
 
+impl GpuTelemetry {
+    /// True when this AMD GPU is an integrated APU with a small BIOS UMA carve-out (<= 2 GiB)
+    /// backed by a larger unified GTT pool in system RAM. Discrete Vulkan 1.3 AMD GPUs have at
+    /// least 4 GiB of dedicated VRAM, so they return false.
+    pub fn is_apu(&self) -> bool {
+        const APU_CARVEOUT_MAX: u64 = 2 << 30;
+        self.vram_total_bytes > 0 && self.vram_total_bytes <= APU_CARVEOUT_MAX && self.gtt_total_bytes > self.vram_total_bytes
+    }
+
+    /// Total GPU-usable memory: dedicated VRAM on discrete cards, or VRAM + GTT on an APU.
+    pub fn effective_total_bytes(&self) -> u64 {
+        if self.is_apu() {
+            self.vram_total_bytes.saturating_add(self.gtt_total_bytes)
+        } else {
+            self.vram_total_bytes
+        }
+    }
+
+    /// Currently used GPU memory matching [`Self::effective_total_bytes`].
+    pub fn effective_used_bytes(&self) -> u64 {
+        if self.is_apu() {
+            self.vram_used_bytes.saturating_add(self.gtt_used_bytes)
+        } else {
+            self.vram_used_bytes
+        }
+    }
+
+    /// Free GPU-usable memory, clamped on APUs by available host RAM (`host_available_bytes`) so
+    /// raising `ttm.pages_limit` cannot overcommit memory already held by other processes.
+    pub fn effective_free_bytes_with_host(&self, host_available_bytes: u64) -> u64 {
+        if self.is_apu() {
+            let vram_free = self.vram_total_bytes.saturating_sub(self.vram_used_bytes);
+            let gtt_free = self.gtt_total_bytes.saturating_sub(self.gtt_used_bytes);
+            let unified_free = vram_free.saturating_add(gtt_free);
+            if host_available_bytes > 0 {
+                unified_free.min(host_available_bytes)
+            } else {
+                unified_free
+            }
+        } else {
+            self.vram_total_bytes.saturating_sub(self.vram_used_bytes)
+        }
+    }
+
+    /// Free GPU-usable memory, reading `/proc/meminfo` when on an APU to clamp against available
+    /// system RAM.
+    pub fn effective_free_bytes(&self) -> u64 {
+        if self.is_apu() {
+            self.effective_free_bytes_with_host(host_memory().available_bytes)
+        } else {
+            self.vram_total_bytes.saturating_sub(self.vram_used_bytes)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct HostMemory {
     pub total_bytes: u64,
@@ -229,5 +284,51 @@ mod tests {
         }
         assert_eq!(discover_amd_gpu_in(&root).unwrap().card, "card10");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn apu_and_discrete_effective_memory() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        // Discrete 12 GiB card (e.g. RX 6700 XT) with 16 GiB GTT must NOT be treated as an APU.
+        let discrete = GpuTelemetry {
+            vram_total_bytes: 12 * GIB,
+            vram_used_bytes: GIB,
+            gtt_total_bytes: 16 * GIB,
+            gtt_used_bytes: 200 * MIB,
+            ..Default::default()
+        };
+        assert!(!discrete.is_apu());
+        assert_eq!(discrete.effective_total_bytes(), 12 * GIB);
+        assert_eq!(discrete.effective_used_bytes(), GIB);
+        assert_eq!(discrete.effective_free_bytes_with_host(24 * GIB), 11 * GIB);
+
+        // 4 GiB discrete card on a 32 GiB desktop must NOT be treated as an APU.
+        let small_discrete = GpuTelemetry {
+            vram_total_bytes: 4 * GIB,
+            vram_used_bytes: 512 * MIB,
+            gtt_total_bytes: 16 * GIB,
+            gtt_used_bytes: 0,
+            ..Default::default()
+        };
+        assert!(!small_discrete.is_apu());
+        assert_eq!(small_discrete.effective_total_bytes(), 4 * GIB);
+
+        // AMD APU (512 MiB UMA carve-out + 5.5 GiB GTT).
+        let apu = GpuTelemetry {
+            vram_total_bytes: 512 * MIB,
+            vram_used_bytes: 384 * MIB,
+            gtt_total_bytes: 5632 * MIB,
+            gtt_used_bytes: 256 * MIB,
+            ..Default::default()
+        };
+        assert!(apu.is_apu());
+        assert_eq!(apu.effective_total_bytes(), 6144 * MIB);
+        assert_eq!(apu.effective_used_bytes(), 640 * MIB);
+        // Plenty of host RAM -> full VRAM + GTT free (128 + 5376 = 5504 MiB).
+        assert_eq!(apu.effective_free_bytes_with_host(7 * GIB), 5504 * MIB);
+        // Tight host RAM -> clamped to available host RAM.
+        assert_eq!(apu.effective_free_bytes_with_host(4 * GIB), 4 * GIB);
     }
 }
