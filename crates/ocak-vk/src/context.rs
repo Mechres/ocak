@@ -160,39 +160,62 @@ pub(crate) fn attn_split_chunk(n_t: u32) -> u32 {
     min.max(n_t.div_ceil(256))
 }
 
-/// Whether the paged KV cache uses 4-bit blocks (`OCAK_KV_QUANT=q4`) instead of 8-bit ones (the default, `q8`). Read once;
-/// it picks the KV shaders at context creation and sizes every KV buffer, so it cannot change within a process.
-pub fn kv_q4() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("OCAK_KV_QUANT").ok().as_deref() {
-        None | Some("") | Some("q8") | Some("Q8") => false,
-        Some("q4") | Some("Q4") => true,
-        Some(other) => {
-            eprintln!("ocak: OCAK_KV_QUANT={other} is not q8 or q4; using q8");
-            false
-        }
-    })
+/// Layout of the paged KV cache (`OCAK_KV_QUANT`): `q8` (default) stores K and V as 8-bit blocks, `k8v4` keeps K 8-bit
+/// and stores V as 4-bit blocks, `q4` stores both 4-bit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KvMode {
+    Q8,
+    K8V4,
+    Q4,
 }
 
-/// u32 words per 32-value KV block: 8 int8 data words + 1 f32 scale (Q8), or 4 words of 8 nibbles + 1 scale (Q4).
-pub fn kv_block_words() -> u32 {
-    if kv_q4() {
+/// The KV layout. Read once; it picks the KV shaders at context creation and sizes every KV buffer, so it cannot
+/// change within a process.
+pub fn kv_mode() -> KvMode {
+    static V: std::sync::OnceLock<KvMode> = std::sync::OnceLock::new();
+    *V.get_or_init(
+        || match std::env::var("OCAK_KV_QUANT").ok().map(|v| v.to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("q8") => KvMode::Q8,
+            Some("q4") => KvMode::Q4,
+            Some("k8v4") => KvMode::K8V4,
+            Some(other) => {
+                eprintln!("ocak: OCAK_KV_QUANT={other} is not q8, k8v4 or q4; using q8");
+                KvMode::Q8
+            }
+        },
+    )
+}
+
+/// u32 words per 32-value block of the K plane / the V plane: 8 int8 data words + 1 f32 scale (Q8), or 4 words of 8
+/// nibbles + 1 scale (Q4).
+pub fn kv_k_words() -> u32 {
+    if kv_mode() == KvMode::Q4 {
         5
     } else {
         9
     }
 }
-
-/// u32 words one KV head of `head_dim` values occupies in the packed KV layout: 32-value blocks (see
-/// `kv_block_words`), zero-padded so blocks never span two heads.
-pub fn q8_head_words(head_dim: u32) -> u32 {
-    head_dim.div_ceil(32) * kv_block_words()
+pub fn kv_v_words() -> u32 {
+    if kv_mode() == KvMode::Q8 {
+        9
+    } else {
+        5
+    }
 }
 
-/// u32 words per K (or V) row of `n_kv_heads` heads in the packed KV layout.
-pub fn q8_kv_row_words(n_kv_heads: usize, head_dim: usize) -> usize {
-    n_kv_heads * head_dim.div_ceil(32) * kv_block_words() as usize
+/// u32 words of one K row and one V row of `n_kv_heads` heads of `head_dim` values: 32-value blocks, zero-padded so
+/// blocks never span two heads.
+pub fn kv_row_words(n_kv_heads: usize, head_dim: usize) -> (usize, usize) {
+    let blocks = n_kv_heads * head_dim.div_ceil(32);
+    (blocks * kv_k_words() as usize, blocks * kv_v_words() as usize)
 }
+
+/// u32 words of one 16-token page of one layer: 16 K rows then 16 V rows.
+pub fn kv_page_words(n_kv_heads: usize, head_dim: usize) -> usize {
+    let (k, v) = kv_row_words(n_kv_heads, head_dim);
+    16 * (k + v)
+}
+
 pub(crate) const MAX_DESC_SETS: u32 = 65536;
 
 impl VkContext {

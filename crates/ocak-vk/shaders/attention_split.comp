@@ -31,24 +31,32 @@ shared float sm_m[NG];
 shared float sm_l[NG];
 shared vec2 sm_acc[NG][NJ * 32];
 
-#ifdef KV_Q4
-// Q4 pair (OCAK_KV_QUANT=q4): 16 pairs / block, 4 data words of 8 nibbles (stored q + 8) + 1 f32 scale word.
-#define KV_BW 5u
-vec2 q8_pair(uint base, uint pair) {
+// 16 pairs per block. Q8: 8 int8 data words + f32 scale; Q4: 4 nibble words (stored q + 8) + f32 scale.
+vec2 q4_pair(uint base, uint pair) {
     uint blk = pair >> 4u;
     uint b = (kv[base + blk * 5u + ((pair & 15u) >> 2u)] >> (8u * (pair & 3u))) & 0xFFu;
     float d = uintBitsToFloat(kv[base + blk * 5u + 4u]);
     return vec2(float(int(b & 15u) - 8), float(int(b >> 4u) - 8)) * d;
 }
-#else
-#define KV_BW 9u
-// Q8 pair: 16 pairs / block, 8 int8 data words + 1 f32 scale word.
 vec2 q8_pair(uint base, uint pair) {
     uint blk = pair >> 4u;
     vec4 q = unpackSnorm4x8(kv[base + blk * 9u + ((pair & 15u) >> 1u)]) * 127.0;
     float d = uintBitsToFloat(kv[base + blk * 9u + 8u]);
     return ((pair & 1u) == 0u) ? q.xy * d : q.zw * d;
 }
+#ifdef KV_K4
+#define KV_KW 5u
+#define DEC_K q4_pair
+#else
+#define KV_KW 9u
+#define DEC_K q8_pair
+#endif
+#ifdef KV_V4
+#define KV_VW 5u
+#define DEC_V q4_pair
+#else
+#define KV_VW 9u
+#define DEC_V q8_pair
 #endif
 
 void main() {
@@ -61,8 +69,11 @@ void main() {
     uint group = pc.n_heads / pc.n_kv_heads;
     uint kvh = h / group;
     uint half_hd = pc.head_dim >> 1;
-    uint head_words = ((half_hd + 15u) / 16u) * KV_BW;
-    uint row_words = pc.n_kv_heads * head_words;
+    uint nbk = (half_hd + 15u) / 16u;
+    uint hwk = nbk * KV_KW;
+    uint hwv = nbk * KV_VW;
+    uint rowk = pc.n_kv_heads * hwk;
+    uint rowv = pc.n_kv_heads * hwv;
     float scale = inversesqrt(float(pc.head_dim));
 
     vec2 qreg[NJ];
@@ -85,12 +96,12 @@ void main() {
     for (uint t = c0 + g; t < c1; t += NG) {
         uint page = pt[pc.pt_off + (t >> 4)];
         uint slot = t & 15u;
-        uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + kvh * head_words;
-        uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + kvh * head_words;
+        uint ko = pc.layer_kv_off + page * 16u * (rowk + rowv) + slot * rowk + kvh * hwk;
+        uint vo = pc.layer_kv_off + page * 16u * (rowk + rowv) + 16u * rowk + slot * rowv + kvh * hwv;
         float part = 0.0;
         for (uint j = 0u; j < NJ; j++) {
             uint d2 = lane + j * 32u;
-            if (d2 < half_hd) part += dot(qreg[j], q8_pair(ko, d2));
+            if (d2 < half_hd) part += dot(qreg[j], DEC_K(ko, d2));
         }
         float score = subgroupClusteredAdd(part, 32u) * scale;
         if (pc.softcap > 0.0) score = pc.softcap * tanh(score / pc.softcap);
@@ -100,7 +111,7 @@ void main() {
         l = l * alpha + p;
         for (uint j = 0u; j < NJ; j++) {
             uint d2 = lane + j * 32u;
-            if (d2 < half_hd) acc[j] = acc[j] * alpha + p * q8_pair(vo, d2);
+            if (d2 < half_hd) acc[j] = acc[j] * alpha + p * DEC_V(vo, d2);
         }
         m = m_new;
     }

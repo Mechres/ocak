@@ -233,7 +233,7 @@ fn main() {
         println!("cargo:rerun-if-changed={src}");
         jobs.push((name.to_string(), src.to_string(), defs.iter().map(|d| d.to_string()).collect()));
     }
-    // 4-bit KV cache (OCAK_KV_QUANT=q4): a `_q4` twin of every module that reads or writes the paged KV cache; the
+    // 4-bit KV cache (OCAK_KV_QUANT=q4 / k8v4): a `_q4` (K and V 4-bit) and a `_v4` (V only) twin of every module that reads or writes the paged KV cache; the
     // pipeline table picks one set at startup (see `kv_spv!` in pipelines.rs).
     let kv_modules = [
         "kv_write",
@@ -256,11 +256,23 @@ fn main() {
         .filter(|(n, _, _)| kv_modules.contains(&n.as_str()))
         .map(|(n, src, defs)| {
             let mut d = defs.clone();
-            d.push("-DKV_Q4".to_string());
+            d.push("-DKV_K4".to_string());
+            d.push("-DKV_V4".to_string());
             (format!("{n}_q4"), src.clone(), d)
         })
         .collect();
     assert_eq!(twins.len(), kv_modules.len(), "every KV module needs a 4-bit twin");
+    // K8+V4 (OCAK_KV_QUANT=k8v4): K stays 8-bit, V is 4-bit.
+    let v4_twins: Vec<(String, String, Vec<String>)> = jobs
+        .iter()
+        .filter(|(n, _, _)| kv_modules.contains(&n.as_str()))
+        .map(|(n, src, defs)| {
+            let mut d = defs.clone();
+            d.push("-DKV_V4".to_string());
+            (format!("{n}_v4"), src.clone(), d)
+        })
+        .collect();
+    jobs.extend(v4_twins);
     jobs.extend(twins);
     // One tiled-prefill matmul source, specialised per weight format.
     let tiled = [

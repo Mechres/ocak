@@ -38,11 +38,12 @@ ci/gpu_check.sh            # build, all tests, count-test and MTP losslessness o
 ci/gpu_check.sh --bench    # also benchmark every model against ci/bench-baseline*.md
 ```
 
-After changing the KV layout, attention or `kv_write` shaders, also run the layout test on the 4-bit cache
-(`OCAK_KV_QUANT=q4`, a process-wide switch, so a separate run); the default run covers the 8-bit one:
+After changing the KV layout, attention or `kv_write` shaders, also run the layout test on the 4-bit caches
+(`OCAK_KV_QUANT=q4` and `k8v4`, a process-wide switch, so a separate run each); the default run covers the 8-bit one:
 
 ```bash
 cargo test --release -p ocak-vk vk_kv_layout_attention                      # Q8
+OCAK_KV_QUANT=k8v4 cargo test --release -p ocak-vk vk_kv_layout_attention   # K 8-bit, V 4-bit
 OCAK_KV_QUANT=q4 cargo test --release -p ocak-vk vk_kv_layout_attention     # Q4
 ```
 

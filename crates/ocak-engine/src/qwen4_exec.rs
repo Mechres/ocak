@@ -1188,8 +1188,7 @@ impl Qwen4Mem {
             .ints("qwen4exp.attention.compress_ratios")
             .and_then(|v| v.iter().copied().find(|&r| r > 0))
             .unwrap_or(0) as u64;
-        let row_words = ocak_vk_row_words(n_kv, hd) as u64;
-        let mut page = n_full * (2 * 16 * row_words * 4);
+        let mut page = n_full * (ocak_vk_page_words(n_kv, hd) as u64 * 4);
         if let Some(blocks) = 16u64.checked_div(kpool) {
             page += n_full * (16 * idx_dim * 4 + blocks * idx_dim * 4);
             // The indexer's score scratch: one row of blocks per prefill-batch token.
@@ -1233,13 +1232,16 @@ impl Qwen4Mem {
     }
 }
 
-/// Words of one Q8 KV row (same formula as `ocak_vk::q8_kv_row_words`, kept here so non-Vulkan builds compile).
-fn ocak_vk_row_words(n_kv_heads: usize, head_dim: usize) -> usize {
+/// Words of one 16-token KV page (same formula as `ocak_vk::kv_page_words`, kept here so non-Vulkan builds compile).
+fn ocak_vk_page_words(n_kv_heads: usize, head_dim: usize) -> usize {
     #[cfg(feature = "vulkan")]
-    let block_words = ocak_vk::kv_block_words() as usize;
+    {
+        ocak_vk::kv_page_words(n_kv_heads, head_dim)
+    }
     #[cfg(not(feature = "vulkan"))]
-    let block_words = 9;
-    n_kv_heads * (head_dim / 2).div_ceil(16) * block_words
+    {
+        16 * 2 * n_kv_heads * head_dim.div_ceil(32) * 9
+    }
 }
 
 // Accessors used by the Vulkan executor (`qwen4_vk`), which keeps this one as its CPU half.

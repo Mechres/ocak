@@ -373,7 +373,7 @@ impl Qwen4VkExec {
         }
         let (layers_w, output_w, head_w) = cpu.weights();
         let n_pages = max_ctx.div_ceil(16) + 1;
-        let row_words = ocak_vk::q8_kv_row_words(n_kv, hd);
+        let page_words = ocak_vk::kv_page_words(n_kv, hd);
         let mut kv_words = 0u64;
         let mut layers = Vec::with_capacity(layers_w.len());
         let mut ple_layer = None;
@@ -524,7 +524,7 @@ impl Qwen4VkExec {
                     idx,
                 } => {
                     let off = kv_words;
-                    kv_words += (n_pages * 2 * 16 * row_words) as u64;
+                    kv_words += (n_pages * page_words) as u64;
                     GMixer::Full {
                         q: upload_mat(&ctx, &g, q)?,
                         k: upload_mat(&ctx, &g, k)?,
@@ -802,10 +802,8 @@ impl Qwen4VkExec {
         let (n, hc, _, n_kv, hd, _) = self.cpu.dims();
         let (_, idx_dim, _, idx_kpool) = self.cpu.idx_params();
         let n_pages = self.max_ctx.div_ceil(16) + 1;
-        let row_words = ocak_vk::q8_kv_row_words(n_kv, hd);
-        let kv = ctx
-            .create_device_buffer(((n_pages * 2 * 16 * row_words) as u64 * 4).max(16))
-            .map_err(be)?;
+        let page_words = ocak_vk::kv_page_words(n_kv, hd);
+        let kv = ctx.create_device_buffer(((n_pages * page_words) as u64 * 4).max(16)).map_err(be)?;
         let l = &w.layer;
         let Mixer::Full {
             q,

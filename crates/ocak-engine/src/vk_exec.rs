@@ -483,10 +483,11 @@ fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool
     ))
 }
 
-fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, out: &mut [f32]) {
+/// `four`: the plane uses 4-bit blocks (5 words) instead of 8-bit ones (9 words).
+fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, four: bool, out: &mut [f32]) {
     let pairs = head_dim / 2;
     let blocks = pairs.div_ceil(16);
-    if ocak_vk::kv_q4() {
+    if four {
         // 4-bit blocks: 4 data words of 8 nibbles (stored q + 8) and the f32 scale word, 5 words per block.
         let head_words = blocks * 5;
         for h in 0..n_kv_heads {
@@ -526,10 +527,10 @@ fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, out: &mut
     }
 }
 
-fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, out: &mut [u32]) {
+fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, four: bool, out: &mut [u32]) {
     let pairs = head_dim / 2;
     let blocks = pairs.div_ceil(16);
-    if ocak_vk::kv_q4() {
+    if four {
         let head_words = blocks * 5;
         for h in 0..n_kv_heads {
             for blk in 0..blocks {
@@ -1060,7 +1061,7 @@ impl VkExec {
                 Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
                 _ => n_pages,
             };
-            kv_words += (pages * 2 * 16 * ocak_vk::q8_kv_row_words(nkv, hd)) as u64;
+            kv_words += (pages * ocak_vk::kv_page_words(nkv, hd)) as u64;
         }
         // OCAK_KV_GTT=1 keeps the whole paged KV cache in host-visible GTT memory. Attention reads
         // it over PCIe, but context is then limited by system RAM instead of VRAM.
@@ -2207,8 +2208,9 @@ impl Executor for VkExec {
     }
 
     fn export_kv_page(&self, layer: usize, page: u32, kv_dim: usize, out: &mut [f32]) -> Result<(), EngineError> {
-        let row_words = ocak_vk::q8_kv_row_words(kv_dim / self.cfg.head_dim, self.cfg.head_dim);
-        let words_per_page = 2 * 16 * row_words;
+        let nkv = kv_dim / self.cfg.head_dim;
+        let (rowk, rowv) = ocak_vk::kv_row_words(nkv, self.cfg.head_dim);
+        let words_per_page = ocak_vk::kv_page_words(nkv, self.cfg.head_dim);
         let off_words = self.kv_layer_off[layer] + page as u64 * words_per_page as u64;
         let mut words = vec![0u32; words_per_page];
         self.ctx
@@ -2217,29 +2219,42 @@ impl Executor for VkExec {
         let hd = self.cfg.head_dim;
         let nkv = self.cfg.n_head_kv;
         let per_plane = 16 * kv_dim;
+        let mode = ocak_vk::kv_mode();
         for plane in 0..2 {
+            let (row, base, four) = if plane == 0 {
+                (rowk, 0, mode == ocak_vk::KvMode::Q4)
+            } else {
+                (rowv, 16 * rowk, mode != ocak_vk::KvMode::Q8)
+            };
             for slot in 0..16 {
-                let src = &words[(plane * 16 + slot) * row_words..(plane * 16 + slot + 1) * row_words];
+                let src = &words[base + slot * row..base + (slot + 1) * row];
                 let dst = &mut out[plane * per_plane + slot * kv_dim..plane * per_plane + (slot + 1) * kv_dim];
-                dequant_q8_words(src, hd, nkv, dst);
+                dequant_q8_words(src, hd, nkv, four, dst);
             }
         }
         Ok(())
     }
 
     fn import_kv_page(&mut self, layer: usize, page: u32, kv_dim: usize, data: &[f32]) -> Result<(), EngineError> {
-        let row_words = ocak_vk::q8_kv_row_words(kv_dim / self.cfg.head_dim, self.cfg.head_dim);
-        let words_per_page = 2 * 16 * row_words;
+        let nkv = kv_dim / self.cfg.head_dim;
+        let (rowk, rowv) = ocak_vk::kv_row_words(nkv, self.cfg.head_dim);
+        let words_per_page = ocak_vk::kv_page_words(nkv, self.cfg.head_dim);
         let off_words = self.kv_layer_off[layer] + page as u64 * words_per_page as u64;
         let mut words = vec![0u32; words_per_page];
         let hd = self.cfg.head_dim;
         let nkv = self.cfg.n_head_kv;
         let per_plane = 16 * kv_dim;
+        let mode = ocak_vk::kv_mode();
         for plane in 0..2 {
+            let (row, base, four) = if plane == 0 {
+                (rowk, 0, mode == ocak_vk::KvMode::Q4)
+            } else {
+                (rowv, 16 * rowk, mode != ocak_vk::KvMode::Q8)
+            };
             for slot in 0..16 {
                 let src = &data[plane * per_plane + slot * kv_dim..plane * per_plane + (slot + 1) * kv_dim];
-                let dst = &mut words[(plane * 16 + slot) * row_words..(plane * 16 + slot + 1) * row_words];
-                quant_q8_words(src, hd, nkv, dst);
+                let dst = &mut words[base + slot * row..base + (slot + 1) * row];
+                quant_q8_words(src, hd, nkv, four, dst);
             }
         }
         self.ctx

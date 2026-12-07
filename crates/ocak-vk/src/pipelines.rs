@@ -3,13 +3,13 @@ use crate::*;
 use ash::{vk, Device};
 use std::ffi::CString;
 
-/// The SPIR-V of a module that reads or writes the paged KV cache: its `_q4` twin when the 4-bit KV layout is on.
+/// The SPIR-V of a module that reads or writes the paged KV cache: its `_q4` / `_v4` twin when a 4-bit KV layout is on.
 macro_rules! kv_spv {
     ($n:literal) => {
-        if crate::kv_q4() {
-            &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, "_q4.spv"))[..]
-        } else {
-            &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, ".spv"))[..]
+        match crate::kv_mode() {
+            crate::KvMode::Q8 => &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, ".spv"))[..],
+            crate::KvMode::K8V4 => &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, "_v4.spv"))[..],
+            crate::KvMode::Q4 => &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, "_q4.spv"))[..],
         }
     };
 }

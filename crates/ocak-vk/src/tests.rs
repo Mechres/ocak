@@ -910,14 +910,14 @@ fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
     let n_pos = pos0 + batch;
     let n_pages = n_pos.div_ceil(16) + 1;
     let kv_dim = nkv * hd;
-    let row_words = q8_kv_row_words(nkv, hd);
+    let page_words = kv_page_words(nkv, hd);
     let k: Vec<f32> = (0..n_pos * kv_dim).map(|_| rng.f()).collect();
     let v: Vec<f32> = (0..n_pos * kv_dim).map(|_| rng.f()).collect();
     let q: Vec<f32> = (0..batch * nh * hd).map(|_| rng.f()).collect();
     let pt: Vec<u32> = (0..n_pages as u32).collect();
     let mk = |n: usize| c.create_device_buffer((n * 4) as u64).unwrap();
     let (b_k, b_v, b_q, b_pt) = (mk(k.len()), mk(v.len()), mk(q.len()), mk(pt.len()));
-    let b_kv = mk(n_pages * 2 * 16 * row_words);
+    let b_kv = mk(n_pages * page_words);
     let (b_dense, b_sparse) = (mk(batch * nh * hd), mk(batch * nh * hd));
     let top = 64usize;
     let b_ids = mk(batch * top);
@@ -2106,9 +2106,7 @@ fn vk_split_decode_attention_matches_cpu() {
                 kv_dim,
             );
         }
-        let bkv = c
-            .create_device_buffer((n_pages * 2 * 16 * q8_kv_row_words(nkv, hd) * 4) as u64)
-            .unwrap();
+        let bkv = c.create_device_buffer((n_pages * kv_page_words(nkv, hd) * 4) as u64).unwrap();
         let bpt = c.create_device_buffer((pt.len() * 4) as u64).unwrap();
         let bk = c.create_device_buffer((k.len() * 4) as u64).unwrap();
         let bv = c.create_device_buffer((v.len() * 4) as u64).unwrap();
@@ -2543,10 +2541,10 @@ fn vk_vision_down_matmul_large_activations() {
     eprintln!("magnitude {mag}: 5 runs ok in {:.2} s", t.elapsed().as_secs_f64());
 }
 
-/// Round `v` the way the KV cache stores it: blocks of 32 values of a head, scale = absmax / qmax, qmax = 7 (4-bit,
-/// `OCAK_KV_QUANT=q4`) or 127.
-fn kv_rounded(v: &[f32], head_dim: usize) -> Vec<f32> {
-    let qmax = if kv_q4() { 7.0f32 } else { 127.0 };
+/// Round `v` the way the KV cache stores it: blocks of 32 values of a head, scale = absmax / qmax, qmax = 7 for a
+/// 4-bit plane or 127 for an 8-bit one.
+fn kv_rounded(v: &[f32], head_dim: usize, four: bool) -> Vec<f32> {
+    let qmax = if four { 7.0f32 } else { 127.0 };
     let mut out = v.to_vec();
     for head in out.chunks_mut(head_dim) {
         for blk in head.chunks_mut(32) {
@@ -2561,7 +2559,7 @@ fn kv_rounded(v: &[f32], head_dim: usize) -> Vec<f32> {
 }
 
 /// kv_write + decode / split-K / prefill attention against an f32 reference over the stored (rounded) values. Runs on
-/// whichever KV layout is active: `OCAK_KV_QUANT=q4 cargo test -p ocak-vk vk_kv_layout_attention` covers the 4-bit one.
+/// whichever KV layout is active: `OCAK_KV_QUANT=q4` / `k8v4` with `cargo test -p ocak-vk vk_kv_layout_attention` covers the 4-bit ones.
 #[test]
 fn vk_kv_layout_attention_matches_rounded_reference() {
     let c = ctx();
@@ -2572,7 +2570,7 @@ fn vk_kv_layout_attention_matches_rounded_reference() {
         for &(pos0, batch) in &[(37usize, 1usize), (777, 1), (50, 9)] {
             let n_pos = pos0 + batch;
             let n_pages = n_pos.div_ceil(16) + 1;
-            let row_words = q8_kv_row_words(nkv, hd);
+            let page_words = kv_page_words(nkv, hd);
             let k: Vec<f32> = (0..n_pos * kv_dim).map(|_| rng.f() * 2.0).collect();
             let v: Vec<f32> = (0..n_pos * kv_dim).map(|_| rng.f() * 2.0).collect();
             let q: Vec<f32> = (0..batch * nh * hd).map(|_| rng.f()).collect();
@@ -2581,7 +2579,7 @@ fn vk_kv_layout_attention_matches_rounded_reference() {
             pt.reverse();
             let mk = |n: usize| c.create_device_buffer((n * 4) as u64).unwrap();
             let (b_k, b_v, b_q, b_pt) = (mk(k.len()), mk(v.len()), mk(q.len()), mk(pt.len()));
-            let b_kv = mk(n_pages * 2 * 16 * row_words);
+            let b_kv = mk(n_pages * page_words);
             let b_out = mk(batch * nh * hd);
             c.upload(&b_k, 0, bytemuck::cast_slice(&k)).unwrap();
             c.upload(&b_v, 0, bytemuck::cast_slice(&v)).unwrap();
@@ -2609,7 +2607,10 @@ fn vk_kv_layout_attention_matches_rounded_reference() {
             rec.finish_and_wait().unwrap();
             let mut got = vec![0f32; batch * nh * hd];
             c.download(&b_out, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
-            let (kr, vr) = (kv_rounded(&k, hd), kv_rounded(&v, hd));
+            let (kr, vr) = (
+                kv_rounded(&k, hd, kv_mode() == KvMode::Q4),
+                kv_rounded(&v, hd, kv_mode() != KvMode::Q8),
+            );
             let group = nh / nkv;
             let mut worst = 0f32;
             for t in 0..batch {
@@ -2634,8 +2635,8 @@ fn vk_kv_layout_attention_matches_rounded_reference() {
             }
             assert!(
                 worst < 3e-3,
-                "nh {nh} nkv {nkv} hd {hd} pos0 {pos0} batch {batch}: max abs error {worst} (q4: {})",
-                kv_q4()
+                "nh {nh} nkv {nkv} hd {hd} pos0 {pos0} batch {batch}: max abs error {worst} (layout {:?})",
+                kv_mode()
             );
         }
     }

@@ -337,7 +337,7 @@ impl MtpDrafter {
         ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt))
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         // Vulkan MTP shares the Q8 kv_write / attention pipelines with VkExec.
-        let kv = mk(n_pages * 2 * 16 * ocak_vk::q8_kv_row_words(c.n_head_kv, c.head_dim))?;
+        let kv = mk(n_pages * ocak_vk::kv_page_words(c.n_head_kv, c.head_dim))?;
         let head_hadamard = if let Some(h) = &c.hadamard {
             if h.needs_forward(&self.head_w.name) {
                 let signs = match h.signs.get(&(head_k as usize)) {

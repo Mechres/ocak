@@ -659,8 +659,8 @@ impl<'a> Recorder<'a> {
             kv_dim,
             head_dim,
         ];
-        // 9 words per 32 values in the Q8 layout (8 int8 data words + 1 f32 scale), 5 in the Q4 one; padded per head.
-        let n_blocks = (kv_dim / head_dim) * q8_head_words(head_dim) / kv_block_words();
+        // One invocation per 32-value block (K and V both), padded per head.
+        let n_blocks = (kv_dim / head_dim) * head_dim.div_ceil(32);
         self.dispatch_raw(
             &self.ctx.pipelines.kv_write,
             &[k.buf, v.buf, kv.buf, page_table.buf],

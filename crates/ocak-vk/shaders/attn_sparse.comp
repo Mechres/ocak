@@ -30,23 +30,32 @@ shared float sm_m[NG][G];
 shared float sm_l[NG][G];
 shared vec4 sm_acc[NG][64];
 
-#ifdef KV_Q4
-// Q4 quad (OCAK_KV_QUANT=q4): 8 quads / block, 4 data words of 8 nibbles (stored q + 8) + 1 f32 scale word.
-#define KV_BW 5u
-vec4 q8_quad(uint base, uint w) {
+// 8 quads per block. Q8: 8 int8 data words + f32 scale; Q4: 4 nibble words (stored q + 8) + f32 scale.
+vec4 q4_quad(uint base, uint w) {
     uint blk = w >> 3u;
     uint h = (kv[base + blk * 5u + ((w & 7u) >> 1u)] >> (16u * (w & 1u))) & 0xFFFFu;
     float d = uintBitsToFloat(kv[base + blk * 5u + 4u]);
     return vec4(float(int(h & 15u) - 8), float(int((h >> 4u) & 15u) - 8), float(int((h >> 8u) & 15u) - 8), float(int(h >> 12u) - 8)) * d;
 }
-#else
-#define KV_BW 9u
 vec4 q8_quad(uint base, uint w) {
     uint blk = w >> 3u;
     vec4 qv = unpackSnorm4x8(kv[base + blk * 9u + (w & 7u)]);
     float d = uintBitsToFloat(kv[base + blk * 9u + 8u]) * 127.0;
     return qv * d;
 }
+#ifdef KV_K4
+#define KV_KW 5u
+#define DEC_K q4_quad
+#else
+#define KV_KW 9u
+#define DEC_K q8_quad
+#endif
+#ifdef KV_V4
+#define KV_VW 5u
+#define DEC_V q4_quad
+#else
+#define KV_VW 9u
+#define DEC_V q8_quad
 #endif
 
 void main() {
@@ -61,8 +70,11 @@ void main() {
     uint n_tail = (r + 1u) % pc.kpool;
     uint ntok = nsel_tok + n_tail;
     uint hd = pc.head_dim;
-    uint head_words = ((hd / 2u + 15u) / 16u) * KV_BW;
-    uint row_words = pc.n_kv * head_words;
+    uint nbk = (hd / 2u + 15u) / 16u;
+    uint hwk = nbk * KV_KW;
+    uint hwv = nbk * KV_VW;
+    uint rowk = pc.n_kv * hwk;
+    uint rowv = pc.n_kv * hwv;
 
     vec4 qreg[G][2];
     vec4 acc[G][2];
@@ -86,14 +98,14 @@ void main() {
         uint p = (i < nsel_tok) ? ids[t * pc.top + i / pc.kpool] * pc.kpool + (i % pc.kpool) : r + 1u - n_tail + (i - nsel_tok);
         uint page = pt[p >> 4u];
         uint slot = p & 15u;
-        uint kb = pc.layer_kv_off + ((page * 2u) * 16u + slot) * row_words + kvh * head_words;
-        uint vb = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + kvh * head_words;
+        uint kb = pc.layer_kv_off + page * 16u * (rowk + rowv) + slot * rowk + kvh * hwk;
+        uint vb = pc.layer_kv_off + page * 16u * (rowk + rowv) + 16u * rowk + slot * rowv + kvh * hwv;
         vec4 kp[2];
         vec4 vp[2];
         for (uint j = 0u; j < 2u; j++) {
             uint w = lane + j * 32u;
-            kp[j] = q8_quad(kb, w);
-            vp[j] = q8_quad(vb, w);
+            kp[j] = DEC_K(kb, w);
+            vp[j] = DEC_V(vb, w);
         }
         for (uint g = 0u; g < G; g++) {
             float part = dot(qreg[g][0], kp[0]) + dot(qreg[g][1], kp[1]);
