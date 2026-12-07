@@ -398,6 +398,9 @@ impl Qwen4VkExec {
         };
         let (mtp_vram, mtp_gtt) = mtp_file.as_ref().map_or((0, 0), |m| mtp_memory(m, max_ctx));
         let vram_budget = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
+            // On an APU, VRAM and GTT are the same physical RAM: skip a separate VRAM expert cache
+            // so GTT isn't double-counted and place GPU-accessible experts via `gtt_budget` below.
+            (_, Some(t)) if t.is_apu() => 0,
             // Free VRAM minus the dense weights, scratch, one staging layer, the KV/indexer caches for `max_ctx` and a margin.
             (Some(p), Some(t)) => {
                 let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
@@ -406,8 +409,14 @@ impl Qwen4VkExec {
             }
             _ => 6500 << 20,
         });
-        let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match &tel {
-            Some(t) if t.gtt_total_bytes > 0 => t
+        let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
+            (Some(p), Some(t)) if t.is_apu() => {
+                let ctx = (max_ctx as u64 / 16 + 1) * p.page_bytes;
+                t.effective_free_bytes().saturating_sub(
+                    (512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + ctx + mtp_vram + mtp_gtt,
+                )
+            }
+            (_, Some(t)) if t.gtt_total_bytes > 0 => t
                 .gtt_total_bytes
                 .saturating_sub(t.gtt_used_bytes)
                 .saturating_sub((512 << 20) + mtp_gtt),

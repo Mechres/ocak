@@ -2013,17 +2013,13 @@ fn expert_stage_bytes(g: &GgufFile, phys: &[PhysLayer]) -> u64 {
     gu_max + dn_max
 }
 
-/// VRAM currently free, minus the safety margin (None without amdgpu telemetry).
+/// GPU-usable memory currently free, minus the safety margin (None without amdgpu telemetry).
 fn vram_free_after_margin() -> Option<u64> {
     let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
     if tel.vram_total_bytes == 0 {
         return None;
     }
-    Some(
-        tel.vram_total_bytes
-            .saturating_sub(tel.vram_used_bytes)
-            .saturating_sub(INK_PB_VRAM_MARGIN),
-    )
+    Some(tel.effective_free_bytes().saturating_sub(INK_PB_VRAM_MARGIN))
 }
 
 /// Largest batched-prefill chunk for which the KV cache (SWA rings grow with the chunk) and the

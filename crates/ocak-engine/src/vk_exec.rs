@@ -710,12 +710,22 @@ impl VkExec {
                 .filter(|t| !(t.name == "token_embd.weight" && embd_gtt) && !(t.name == "per_layer_token_embd.weight" && ple_gtt))
                 .map(|t| t.n_bytes)
                 .sum();
-            let free = ocak_sysfs::amdgpu::discover_amd_gpu()
+            let (free, reserve) = ocak_sysfs::amdgpu::discover_amd_gpu()
                 .map(|d| d.telemetry())
                 .filter(|t| t.vram_total_bytes > 0)
-                .map(|t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes))
-                .unwrap_or(u64::MAX);
-            let mut left = free.saturating_sub(fixed).saturating_sub(2560 << 20);
+                .map(|t| {
+                    if t.is_apu() {
+                        // On an APU, RADV splits unified memory into a DEVICE_LOCAL heap (ctx.vram_bytes())
+                        // and a smaller non-device-local heap. Cap device-local weight placement by both
+                        // the Vulkan DEVICE_LOCAL heap (minus already-used carve-out) and effective free RAM.
+                        let dev_cap = ctx.vram_bytes().saturating_sub(t.vram_used_bytes).min(t.effective_free_bytes());
+                        (dev_cap, 768u64 << 20)
+                    } else {
+                        (t.vram_total_bytes.saturating_sub(t.vram_used_bytes), 2560u64 << 20)
+                    }
+                })
+                .unwrap_or((u64::MAX, 2560u64 << 20));
+            let mut left = free.saturating_sub(fixed).saturating_sub(reserve);
             let mut first = cfg.n_layer;
             for i in 0..cfg.n_layer {
                 let lb = layer_bytes(i);

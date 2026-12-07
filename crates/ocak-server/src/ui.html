@@ -1395,7 +1395,9 @@ const RECOMMENDED = ['Q4_K_M', 'UD-Q4_K_XL'];
 function fitBadge(size) {
   const vram = lastGpu && lastGpu.vram_total_bytes;
   if (!vram) return null;
-  if (size < vram * 0.8) return el('span', 'badge ok', 'Fits in GPU');
+  const gtt = lastGpu.gtt_total_bytes || 0;
+  const effective = (vram <= 2 * 1024 * 1024 * 1024 && gtt > vram) ? vram + gtt : vram;
+  if (size < effective * 0.8) return el('span', 'badge ok', 'Fits in GPU');
   return el('span', 'badge gated', 'Partly in RAM');
 }
 async function showRepo(repo) {

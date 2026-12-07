@@ -217,6 +217,14 @@ async fn async_main() -> Result<()> {
                     t.gtt_used_bytes as f64 / (1u64 << 30) as f64,
                     t.gtt_total_bytes as f64 / (1u64 << 30) as f64
                 );
+                if t.is_apu() {
+                    println!(
+                        "  APU : {:.2} / {:.2} GiB unified ({:.2} GiB free)",
+                        t.effective_used_bytes() as f64 / (1u64 << 30) as f64,
+                        t.effective_total_bytes() as f64 / (1u64 << 30) as f64,
+                        t.effective_free_bytes() as f64 / (1u64 << 30) as f64
+                    );
+                }
                 println!(
                     "  Power: {:.1} W | Temp: {:.1} °C | Busy: {}%",
                     t.power_watts, t.temp_celsius, t.gpu_busy_percent
@@ -552,7 +560,7 @@ async fn async_main() -> Result<()> {
             let vram_free = || {
                 ocak_sysfs::amdgpu::discover_amd_gpu()
                     .map(|d| d.telemetry())
-                    .map_or(0, |t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes))
+                    .map_or(0, |t| t.effective_free_bytes())
             };
             let free_at_start = vram_free();
             for path in targets {
