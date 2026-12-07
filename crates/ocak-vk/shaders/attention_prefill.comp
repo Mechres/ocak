@@ -57,6 +57,11 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared uint qs[R * HS];
+#ifdef KV_Q4
+#define KV_BW 5u
+#else
+#define KV_BW 9u
+#endif
 shared uint ks[BK * HS];
 shared uint vs[BK * HS];
 shared float ps[R * PS];
@@ -69,7 +74,7 @@ void main() {
     uint rows = bq * group;   // rows in use (group need not divide 64)
     uint q0 = gl_WorkGroupID.y * bq;
     uint hhd = pc.head_dim >> 1;
-    uint head_words = ((hhd + 15u) / 16u) * 9u;
+    uint head_words = ((hhd + 15u) / 16u) * KV_BW;
     uint row_words = pc.n_kv_heads * head_words;
     float scale = inversesqrt(float(pc.head_dim));
 
@@ -116,10 +121,16 @@ void main() {
 
     // K/V tile staging with a register prefetch of the next tile (loads in flight during compute).
     #define LPT ((BK * HHD) / NT)
+#ifdef KV_Q4
+    // 4-bit blocks (OCAK_KV_QUANT=q4): a data word holds 4 pairs; the pair within the word goes to bits 30-31 of s_word.
+    #define KV_Q8_WORD(p) (((p) / 16u) * 5u + (((p) & 15u) >> 2u))
+    #define KV_Q8_SCALE(p) (((p) / 16u) * 5u + 4u)
+#else
     #define KV_Q8_WORD(p) (((p) / 16u) * 9u + (((p) & 15u) >> 1u))
     #define KV_Q8_SCALE(p) (((p) / 16u) * 9u + 8u)
+#endif
     // Per-thread staging slots are the same for every tile: the (key, packed dim) of word u and
-    // its Q8 word / scale offsets are computed once here (integer division by the runtime head
+    // its word / scale offsets are computed once here (integer division by the runtime head
     // size inside the tile loop cost ~28% of the kernel).
     uint s_key[LPT];
     uint s_word[LPT];
@@ -132,10 +143,28 @@ void main() {
         s_ok[u] = idx_ < BK * hhd;
         s_word[u] = kvh * head_words + KV_Q8_WORD(e_) ;
         s_scale[u] = kvh * head_words + KV_Q8_SCALE(e_);
+#ifdef KV_Q4
+        s_word[u] |= (e_ & 3u) << 30;
+#else
         // Low or high pair of the unpacked word, folded into bit 31 of s_word.
         s_word[u] |= (e_ & 1u) << 31;
+#endif
     }
     #define KV_ROW(t) (pc.layer_kv_off + ((pt[pc.pt_off + ((t) >> 4)] * 2u) * 16u + ((t) & 15u)) * row_words)
+#ifdef KV_Q4
+    #define LOAD_KV(T0, u) { \
+        uint t_ = (T0) + s_key[u]; \
+        bool ok_ = s_ok[u] && t_ <= max_kv; \
+        uint base_ = ok_ ? KV_ROW(t_) : 0u; \
+        uint w_ = s_word[u] & 0x3FFFFFFFu; \
+        uint sh_ = 8u * (s_word[u] >> 30); \
+        uint bk_ = ok_ ? ((kv[base_ + w_] >> sh_) & 0xFFu) : 8u; \
+        float dk = ok_ ? uintBitsToFloat(kv[base_ + s_scale[u]]) : 0.0; \
+        pk[u] = packHalf2x16(vec2(float(int(bk_ & 15u) - 8), float(int(bk_ >> 4u) - 8)) * dk); \
+        uint bv_ = ok_ ? ((kv[base_ + w_ + 16u * row_words] >> sh_) & 0xFFu) : 8u; \
+        float dv = ok_ ? uintBitsToFloat(kv[base_ + s_scale[u] + 16u * row_words]) : 0.0; \
+        pv[u] = packHalf2x16(vec2(float(int(bv_ & 15u) - 8), float(int(bv_ >> 4u) - 8)) * dv); }
+#else
     #define LOAD_KV(T0, u) { \
         uint t_ = (T0) + s_key[u]; \
         bool ok_ = s_ok[u] && t_ <= max_kv; \
@@ -148,6 +177,7 @@ void main() {
         vec4 qv = ok_ ? unpackSnorm4x8(kv[base_ + w_ + 16u * row_words]) * 127.0 : vec4(0.0); \
         float dv = ok_ ? uintBitsToFloat(kv[base_ + s_scale[u] + 16u * row_words]) : 0.0; \
         pv[u] = packHalf2x16(hi_ ? qv.zw * dv : qv.xy * dv); }
+#endif
     uint pk[LPT];
     uint pv[LPT];
     for (uint u = 0u; u < LPT; u++) LOAD_KV(t_lo, u);

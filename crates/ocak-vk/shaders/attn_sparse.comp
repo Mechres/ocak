@@ -30,12 +30,24 @@ shared float sm_m[NG][G];
 shared float sm_l[NG][G];
 shared vec4 sm_acc[NG][64];
 
+#ifdef KV_Q4
+// Q4 quad (OCAK_KV_QUANT=q4): 8 quads / block, 4 data words of 8 nibbles (stored q + 8) + 1 f32 scale word.
+#define KV_BW 5u
+vec4 q8_quad(uint base, uint w) {
+    uint blk = w >> 3u;
+    uint h = (kv[base + blk * 5u + ((w & 7u) >> 1u)] >> (16u * (w & 1u))) & 0xFFFFu;
+    float d = uintBitsToFloat(kv[base + blk * 5u + 4u]);
+    return vec4(float(int(h & 15u) - 8), float(int((h >> 4u) & 15u) - 8), float(int((h >> 8u) & 15u) - 8), float(int(h >> 12u) - 8)) * d;
+}
+#else
+#define KV_BW 9u
 vec4 q8_quad(uint base, uint w) {
     uint blk = w >> 3u;
     vec4 qv = unpackSnorm4x8(kv[base + blk * 9u + (w & 7u)]);
     float d = uintBitsToFloat(kv[base + blk * 9u + 8u]) * 127.0;
     return qv * d;
 }
+#endif
 
 void main() {
     uint kvh = gl_WorkGroupID.x;
@@ -49,7 +61,7 @@ void main() {
     uint n_tail = (r + 1u) % pc.kpool;
     uint ntok = nsel_tok + n_tail;
     uint hd = pc.head_dim;
-    uint head_words = ((hd / 2u + 15u) / 16u) * 9u;
+    uint head_words = ((hd / 2u + 15u) / 16u) * KV_BW;
     uint row_words = pc.n_kv * head_words;
 
     vec4 qreg[G][2];

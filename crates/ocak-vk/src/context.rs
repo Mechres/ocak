@@ -160,15 +160,38 @@ pub(crate) fn attn_split_chunk(n_t: u32) -> u32 {
     min.max(n_t.div_ceil(256))
 }
 
-/// u32 words one KV head of `head_dim` values occupies in the packed Q8 KV layout: 32-value
-/// blocks of 8 int8 data words + 1 f32 scale, zero-padded so blocks never span two heads.
-pub const fn q8_head_words(head_dim: u32) -> u32 {
-    head_dim.div_ceil(32) * 9
+/// Whether the paged KV cache uses 4-bit blocks (`OCAK_KV_QUANT=q4`) instead of 8-bit ones (the default, `q8`). Read once;
+/// it picks the KV shaders at context creation and sizes every KV buffer, so it cannot change within a process.
+pub fn kv_q4() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("OCAK_KV_QUANT").ok().as_deref() {
+        None | Some("") | Some("q8") | Some("Q8") => false,
+        Some("q4") | Some("Q4") => true,
+        Some(other) => {
+            eprintln!("ocak: OCAK_KV_QUANT={other} is not q8 or q4; using q8");
+            false
+        }
+    })
 }
 
-/// u32 words per K (or V) row of `n_kv_heads` heads in the packed Q8 KV layout.
-pub const fn q8_kv_row_words(n_kv_heads: usize, head_dim: usize) -> usize {
-    n_kv_heads * head_dim.div_ceil(32) * 9
+/// u32 words per 32-value KV block: 8 int8 data words + 1 f32 scale (Q8), or 4 words of 8 nibbles + 1 scale (Q4).
+pub fn kv_block_words() -> u32 {
+    if kv_q4() {
+        5
+    } else {
+        9
+    }
+}
+
+/// u32 words one KV head of `head_dim` values occupies in the packed KV layout: 32-value blocks (see
+/// `kv_block_words`), zero-padded so blocks never span two heads.
+pub fn q8_head_words(head_dim: u32) -> u32 {
+    head_dim.div_ceil(32) * kv_block_words()
+}
+
+/// u32 words per K (or V) row of `n_kv_heads` heads in the packed KV layout.
+pub fn q8_kv_row_words(n_kv_heads: usize, head_dim: usize) -> usize {
+    n_kv_heads * head_dim.div_ceil(32) * kv_block_words() as usize
 }
 pub(crate) const MAX_DESC_SETS: u32 = 65536;
 

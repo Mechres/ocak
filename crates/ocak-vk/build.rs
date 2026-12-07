@@ -233,6 +233,35 @@ fn main() {
         println!("cargo:rerun-if-changed={src}");
         jobs.push((name.to_string(), src.to_string(), defs.iter().map(|d| d.to_string()).collect()));
     }
+    // 4-bit KV cache (OCAK_KV_QUANT=q4): a `_q4` twin of every module that reads or writes the paged KV cache; the
+    // pipeline table picks one set at startup (see `kv_spv!` in pipelines.rs).
+    let kv_modules = [
+        "kv_write",
+        "attention",
+        "attention_wide",
+        "attention_split",
+        "attention_split_wide",
+        "attention_split_gqa4",
+        "attention_split_gqa8",
+        "attention_split_gqa4_wide",
+        "attn_sparse",
+        "attention_prefill_128",
+        "attention_prefill_256",
+        "attention_prefill_512",
+        "attention_prefill_128_f2",
+        "attention_prefill_256_f2",
+    ];
+    let twins: Vec<(String, String, Vec<String>)> = jobs
+        .iter()
+        .filter(|(n, _, _)| kv_modules.contains(&n.as_str()))
+        .map(|(n, src, defs)| {
+            let mut d = defs.clone();
+            d.push("-DKV_Q4".to_string());
+            (format!("{n}_q4"), src.clone(), d)
+        })
+        .collect();
+    assert_eq!(twins.len(), kv_modules.len(), "every KV module needs a 4-bit twin");
+    jobs.extend(twins);
     // One tiled-prefill matmul source, specialised per weight format.
     let tiled = [
         ("q4_k", "Q4_K"),

@@ -2542,3 +2542,101 @@ fn vk_vision_down_matmul_large_activations() {
     }
     eprintln!("magnitude {mag}: 5 runs ok in {:.2} s", t.elapsed().as_secs_f64());
 }
+
+/// Round `v` the way the KV cache stores it: blocks of 32 values of a head, scale = absmax / qmax, qmax = 7 (4-bit,
+/// `OCAK_KV_QUANT=q4`) or 127.
+fn kv_rounded(v: &[f32], head_dim: usize) -> Vec<f32> {
+    let qmax = if kv_q4() { 7.0f32 } else { 127.0 };
+    let mut out = v.to_vec();
+    for head in out.chunks_mut(head_dim) {
+        for blk in head.chunks_mut(32) {
+            let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
+            let d = (amax / qmax).max(1e-20);
+            for x in blk.iter_mut() {
+                *x = (*x / d).round().clamp(-qmax, qmax) * d;
+            }
+        }
+    }
+    out
+}
+
+/// kv_write + decode / split-K / prefill attention against an f32 reference over the stored (rounded) values. Runs on
+/// whichever KV layout is active: `OCAK_KV_QUANT=q4 cargo test -p ocak-vk vk_kv_layout_attention` covers the 4-bit one.
+#[test]
+fn vk_kv_layout_attention_matches_rounded_reference() {
+    let c = ctx();
+    for &(nh, nkv, hd) in &[(8usize, 2usize, 128usize), (6, 2, 80), (4, 1, 64), (16, 2, 256)] {
+        let mut rng = Lcg(4242 + hd as u64);
+        let kv_dim = nkv * hd;
+        // (first query position, tokens in the call): single-token decode, a long one that takes the split-K path, and a prefill batch.
+        for &(pos0, batch) in &[(37usize, 1usize), (777, 1), (50, 9)] {
+            let n_pos = pos0 + batch;
+            let n_pages = n_pos.div_ceil(16) + 1;
+            let row_words = q8_kv_row_words(nkv, hd);
+            let k: Vec<f32> = (0..n_pos * kv_dim).map(|_| rng.f() * 2.0).collect();
+            let v: Vec<f32> = (0..n_pos * kv_dim).map(|_| rng.f() * 2.0).collect();
+            let q: Vec<f32> = (0..batch * nh * hd).map(|_| rng.f()).collect();
+            // A shuffled page table: the pages of a sequence need not be contiguous.
+            let mut pt: Vec<u32> = (0..n_pages as u32).collect();
+            pt.reverse();
+            let mk = |n: usize| c.create_device_buffer((n * 4) as u64).unwrap();
+            let (b_k, b_v, b_q, b_pt) = (mk(k.len()), mk(v.len()), mk(q.len()), mk(pt.len()));
+            let b_kv = mk(n_pages * 2 * 16 * row_words);
+            let b_out = mk(batch * nh * hd);
+            c.upload(&b_k, 0, bytemuck::cast_slice(&k)).unwrap();
+            c.upload(&b_v, 0, bytemuck::cast_slice(&v)).unwrap();
+            c.upload(&b_q, 0, bytemuck::cast_slice(&q)).unwrap();
+            c.upload(&b_pt, 0, bytemuck::cast_slice(&pt)).unwrap();
+            let mut rec = c.begin();
+            rec.kv_write_batch(&b_k, 0, &b_v, 0, &b_kv, 0, &b_pt, 0, 0, kv_dim as u32, hd as u32, n_pos as u32);
+            rec.barrier();
+            rec.attention_batch(
+                &b_q,
+                0,
+                &b_kv,
+                0,
+                &b_pt,
+                0,
+                &b_out,
+                0,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0 as u32,
+                0,
+                batch as u32,
+            );
+            rec.finish_and_wait().unwrap();
+            let mut got = vec![0f32; batch * nh * hd];
+            c.download(&b_out, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
+            let (kr, vr) = (kv_rounded(&k, hd), kv_rounded(&v, hd));
+            let group = nh / nkv;
+            let mut worst = 0f32;
+            for t in 0..batch {
+                for h in 0..nh {
+                    let kvh = h / group;
+                    let qh = &q[(t * nh + h) * hd..(t * nh + h + 1) * hd];
+                    let last = pos0 + t;
+                    let scores: Vec<f32> = (0..=last)
+                        .map(|p| {
+                            let kk = &kr[p * kv_dim + kvh * hd..p * kv_dim + (kvh + 1) * hd];
+                            qh.iter().zip(kk).map(|(a, b)| a * b).sum::<f32>() / (hd as f32).sqrt()
+                        })
+                        .collect();
+                    let m = scores.iter().cloned().fold(f32::MIN, f32::max);
+                    let w: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+                    let z: f32 = w.iter().sum();
+                    for d in 0..hd {
+                        let r: f32 = (0..=last).map(|p| w[p] * vr[p * kv_dim + kvh * hd + d]).sum::<f32>() / z;
+                        worst = worst.max((r - got[(t * nh + h) * hd + d]).abs());
+                    }
+                }
+            }
+            assert!(
+                worst < 3e-3,
+                "nh {nh} nkv {nkv} hd {hd} pos0 {pos0} batch {batch}: max abs error {worst} (q4: {})",
+                kv_q4()
+            );
+        }
+    }
+}

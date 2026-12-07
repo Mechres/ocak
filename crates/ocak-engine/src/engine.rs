@@ -362,6 +362,8 @@ impl NativeEngine {
             && cfg.head_dim.is_multiple_of(32)
             && std::env::var("OCAK_HIP_Q8_KV").is_ok();
         let kv_q8 = q8_kv || hip_q8;
+        // 32-value block width of the KV layout in u32 words: 9 for Q8 (also HIP's), 5 for Vulkan's 4-bit layout.
+        let kv_block_words: u64 = if q8_kv && vk_kv_q4() { 5 } else { 9 };
         let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
         // Sliding-window layers keep a small ring per sequence instead of a page per logical page.
         let swa_plan = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) && generic && !kv_gtt {
@@ -400,7 +402,7 @@ impl NativeEngine {
             budget_offset = swa;
             growth
         } else if let Some(plan) = &swa_plan {
-            let (global, swa) = kv_page_bytes_split(&cfg, kv_q8, &plan.layer_swa);
+            let (global, swa) = kv_page_bytes_split(&cfg, kv_q8, kv_block_words, &plan.layer_swa);
             swa_pool_bytes = swa * plan.pool_pages() as u64;
             budget_offset += swa_pool_bytes;
             eprintln!(
@@ -411,7 +413,7 @@ impl NativeEngine {
             );
             global
         } else {
-            kv_page_bytes(&cfg, kv_q8, true)
+            kv_page_bytes(&cfg, kv_q8, kv_block_words, true)
         };
         let mut n_pages = opts.kv_pages.max(max_ctx.div_ceil(PAGE_TOKENS) + 16);
         // Shrink the context rather than overcommitting VRAM.
@@ -473,9 +475,17 @@ impl NativeEngine {
         let kv_format = if matches!(opts.backend, BackendKind::CpuAvx2) && generic {
             "f32"
         } else if kv_gtt {
-            "q8-gtt"
+            if kv_block_words == 5 {
+                "q4-gtt"
+            } else {
+                "q8-gtt"
+            }
         } else if kv_q8 {
-            "q8"
+            if kv_block_words == 5 {
+                "q4"
+            } else {
+                "q8"
+            }
         } else if cfg.arch == "xing4_0" {
             if host_budget {
                 "mla-f32-host"
@@ -3593,16 +3603,28 @@ fn vram_total_free() -> Option<u64> {
 }
 
 /// Bytes per 16-token KV page across all KV layers.
-/// `q8` is the packed layout used by Vulkan VkExec (9 u32 words per 32 values).
+/// `q8` is the packed layout used by Vulkan VkExec (`block_words` u32 words per 32 values: 9, or 5 with OCAK_KV_QUANT=q4).
 /// Bytes of one 16-token KV page across all layers. With `per_layer` (the Vulkan executor) each layer is
 /// sized by its own geometry; otherwise every layer is sized for the model-wide one (HIP's layout).
 /// (bytes of one page across the global layers, across the sliding-window layers) given the per-layer SWA mask.
-fn kv_page_bytes_split(cfg: &ModelConfig, q8: bool, layer_swa: &[bool]) -> (u64, u64) {
+/// Whether Vulkan's KV cache uses the 4-bit layout (`OCAK_KV_QUANT=q4`).
+fn vk_kv_q4() -> bool {
+    #[cfg(feature = "vulkan")]
+    {
+        ocak_vk::kv_q4()
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        false
+    }
+}
+
+fn kv_page_bytes_split(cfg: &ModelConfig, q8: bool, block_words: u64, layer_swa: &[bool]) -> (u64, u64) {
     let page = PAGE_TOKENS as u64;
     let (mut global, mut swa) = (0u64, 0u64);
     for (i, (nkv, hd)) in cfg.kv_layer_dims().into_iter().enumerate() {
         let b = if q8 {
-            2 * page * (nkv * hd.div_ceil(32) * 9) as u64 * 4
+            2 * page * (nkv * hd.div_ceil(32)) as u64 * block_words * 4
         } else {
             2 * page * (nkv * hd) as u64 * 2
         };
@@ -3615,7 +3637,7 @@ fn kv_page_bytes_split(cfg: &ModelConfig, q8: bool, layer_swa: &[bool]) -> (u64,
     (global, swa)
 }
 
-fn kv_page_bytes(cfg: &ModelConfig, q8: bool, per_layer: bool) -> u64 {
+fn kv_page_bytes(cfg: &ModelConfig, q8: bool, block_words: u64, per_layer: bool) -> u64 {
     let page = PAGE_TOKENS as u64;
     let dims: Vec<(usize, usize)> = if per_layer {
         cfg.kv_layer_dims()
@@ -3626,7 +3648,7 @@ fn kv_page_bytes(cfg: &ModelConfig, q8: bool, per_layer: bool) -> u64 {
         .map(|&(nkv, hd)| {
             if q8 {
                 // Same layout as ocak_vk::q8_kv_row_words: 32-value blocks padded per head.
-                2 * page * (nkv * hd.div_ceil(32) * 9) as u64 * 4
+                2 * page * (nkv * hd.div_ceil(32)) as u64 * block_words * 4
             } else {
                 2 * page * (nkv * hd) as u64 * 2
             }
@@ -3775,7 +3797,7 @@ mod tests {
             let g = ocak_gguf::GgufFile::open(&path).unwrap();
             let cfg = crate::config::ModelConfig::from_gguf(&g).unwrap();
             for q8 in [true, false] {
-                let (uniform, exact) = (kv_page_bytes(&cfg, q8, false), kv_page_bytes(&cfg, q8, true));
+                let (uniform, exact) = (kv_page_bytes(&cfg, q8, 9, false), kv_page_bytes(&cfg, q8, 9, true));
                 if shrinks {
                     // 40 sliding-window layers of 8 x 256 and 8 global ones of 1 x 512, against 48 x (8 x 512).
                     assert!(exact * 2 < uniform, "{file} q8={q8}: {exact} vs {uniform}");

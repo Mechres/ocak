@@ -14,6 +14,15 @@ layout(push_constant) uniform PC {
     uint head_dim;
 } pc;
 
+// KV_Q4 (OCAK_KV_QUANT=q4): 4-bit blocks instead: 4 data words of 8 nibbles (value i of the block in bits 4*(i%8) of
+// word i/8, stored as q + 8 with q in [-7, 7]) plus the f32 scale word (absmax / 7), 5 words per block. Everything
+// else (page layout, per-head padding, plane order) is the same, with 5 words per block in place of 9.
+#ifdef KV_Q4
+#define KV_BW 5u
+#else
+#define KV_BW 9u
+#endif
+
 // Q8 KV cache: one invocation per 32-value block. Reads the block once, then writes 8 data words
 // (4 signed int8 each) plus one f32 scale word. Blocks never span heads: each head of `head_dim`
 // values occupies ceil(head_dim/32)*9 words (the tail block zero-padded), which is the layout every
@@ -30,15 +39,31 @@ void write_full_blocks(uint blk) {
     uint voff = pc.v_off + tok * pc.kv_dim + blk * 32u;
     uint page = pt[pc.pt_off + (pos >> 4)];
     uint slot = pos & 15u;
-    uint row_words = nblk * 9u;
-    uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + blk * 9u;
-    uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + blk * 9u;
+    uint row_words = nblk * KV_BW;
+    uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + blk * KV_BW;
+    uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + blk * KV_BW;
 
     float ak = 0.0, av = 0.0;
     for (uint j = 0u; j < 32u; j++) {
         ak = max(ak, abs(k[koff + j]));
         av = max(av, abs(v[voff + j]));
     }
+#ifdef KV_Q4
+    float dk = max(ak / 7.0, 1e-20);
+    float dv = max(av / 7.0, 1e-20);
+    kv[ko + 4u] = floatBitsToUint(dk);
+    kv[vo + 4u] = floatBitsToUint(dv);
+    for (uint w = 0u; w < 4u; w++) {
+        uint wk = 0u, wv = 0u;
+        for (uint j = 0u; j < 8u; j++) {
+            uint i = w * 8u + j;
+            wk |= (uint(int(clamp(round(k[koff + i] / dk), -7.0, 7.0)) + 8) & 15u) << (4u * j);
+            wv |= (uint(int(clamp(round(v[voff + i] / dv), -7.0, 7.0)) + 8) & 15u) << (4u * j);
+        }
+        kv[ko + w] = wk;
+        kv[vo + w] = wv;
+    }
+#else
     float dk = max(ak / 127.0, 1e-20);
     float dv = max(av / 127.0, 1e-20);
     kv[ko + 8u] = floatBitsToUint(dk);
@@ -53,6 +78,7 @@ void write_full_blocks(uint blk) {
         kv[ko + w] = qk.x | (qk.y << 8u) | (qk.z << 16u) | (qk.w << 24u);
         kv[vo + w] = qv.x | (qv.y << 8u) | (qv.z << 16u) | (qv.w << 24u);
     }
+#endif
 }
 
 // Heads that are not whole blocks: each head's tail block is zero-padded and never reads into
@@ -70,15 +96,37 @@ void write_padded_blocks(uint blk) {
     uint voff = pc.v_off + tok * pc.kv_dim + head * pc.head_dim + e0;
     uint page = pt[pc.pt_off + (pos >> 4)];
     uint slot = pos & 15u;
-    uint row_words = nblk * 9u;
-    uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + blk * 9u;
-    uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + blk * 9u;
+    uint row_words = nblk * KV_BW;
+    uint ko = pc.layer_kv_off + ((page * 2u + 0u) * 16u + slot) * row_words + blk * KV_BW;
+    uint vo = pc.layer_kv_off + ((page * 2u + 1u) * 16u + slot) * row_words + blk * KV_BW;
 
     float ak = 0.0, av = 0.0;
     for (uint j = 0u; j < nvals; j++) {
         ak = max(ak, abs(k[koff + j]));
         av = max(av, abs(v[voff + j]));
     }
+#ifdef KV_Q4
+    float dk = max(ak / 7.0, 1e-20);
+    float dv = max(av / 7.0, 1e-20);
+    kv[ko + 4u] = floatBitsToUint(dk);
+    kv[vo + 4u] = floatBitsToUint(dv);
+    for (uint w = 0u; w < 4u; w++) {
+        uint wk = 0u, wv = 0u;
+        for (uint j = 0u; j < 8u; j++) {
+            uint i = w * 8u + j;
+            // Padding nibbles hold q = 0 (stored 8), like the zero-padded Q8 tail.
+            uint nk = 8u, nv = 8u;
+            if (i < nvals) {
+                nk = uint(int(clamp(round(k[koff + i] / dk), -7.0, 7.0)) + 8) & 15u;
+                nv = uint(int(clamp(round(v[voff + i] / dv), -7.0, 7.0)) + 8) & 15u;
+            }
+            wk |= nk << (4u * j);
+            wv |= nv << (4u * j);
+        }
+        kv[ko + w] = wk;
+        kv[vo + w] = wv;
+    }
+#else
     float dk = max(ak / 127.0, 1e-20);
     float dv = max(av / 127.0, 1e-20);
     kv[ko + 8u] = floatBitsToUint(dk);
@@ -95,6 +143,7 @@ void write_padded_blocks(uint blk) {
         kv[ko + w] = qk.x | (qk.y << 8u) | (qk.z << 16u) | (qk.w << 24u);
         kv[vo + w] = qv.x | (qv.y << 8u) | (qv.z << 16u) | (qv.w << 24u);
     }
+#endif
 }
 
 void main() {

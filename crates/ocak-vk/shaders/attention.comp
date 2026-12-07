@@ -34,6 +34,17 @@ shared float sm_m[NG];
 shared float sm_l[NG];
 shared vec2 sm_acc[NG][NJ * 32];
 
+#ifdef KV_Q4
+// Q4 pair (OCAK_KV_QUANT=q4): 16 pairs / block, 4 data words of 8 nibbles (stored q + 8) + 1 f32 scale word.
+#define KV_BW 5u
+vec2 q8_pair(uint base, uint pair) {
+    uint blk = pair >> 4u;
+    uint b = (kv[base + blk * 5u + ((pair & 15u) >> 2u)] >> (8u * (pair & 3u))) & 0xFFu;
+    float d = uintBitsToFloat(kv[base + blk * 5u + 4u]);
+    return vec2(float(int(b & 15u) - 8), float(int(b >> 4u) - 8)) * d;
+}
+#else
+#define KV_BW 9u
 // Q8 pair: 16 pairs / block, 8 int8 data words + 1 f32 scale word.
 vec2 q8_pair(uint base, uint pair) {
     uint blk = pair >> 4u;
@@ -41,6 +52,7 @@ vec2 q8_pair(uint base, uint pair) {
     float d = uintBitsToFloat(kv[base + blk * 9u + 8u]);
     return ((pair & 1u) == 0u) ? q.xy * d : q.zw * d;
 }
+#endif
 
 void main() {
     uint h = gl_WorkGroupID.x;
@@ -56,7 +68,7 @@ void main() {
     uint group = pc.n_heads / pc.n_kv_heads;
     uint kvh = h / group;
     uint half_hd = pc.head_dim >> 1;
-    uint head_words = ((half_hd + 15u) / 16u) * 9u;
+    uint head_words = ((half_hd + 15u) / 16u) * KV_BW;
     uint row_words = pc.n_kv_heads * head_words;
     float scale = inversesqrt(float(pc.head_dim));
 

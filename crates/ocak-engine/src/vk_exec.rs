@@ -486,6 +486,27 @@ fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool
 fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, out: &mut [f32]) {
     let pairs = head_dim / 2;
     let blocks = pairs.div_ceil(16);
+    if ocak_vk::kv_q4() {
+        // 4-bit blocks: 4 data words of 8 nibbles (stored q + 8) and the f32 scale word, 5 words per block.
+        let head_words = blocks * 5;
+        for h in 0..n_kv_heads {
+            for blk in 0..blocks {
+                let base = h * head_words + blk * 5;
+                let d = f32::from_bits(words[base + 4]);
+                for wi in 0..4 {
+                    let packed = words[base + wi];
+                    for j in 0..8 {
+                        let e = blk * 32 + wi * 8 + j;
+                        let idx = h * head_dim + e;
+                        if e < head_dim && idx < out.len() {
+                            out[idx] = (((packed >> (4 * j)) & 15) as i32 - 8) as f32 * d;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     let head_words = blocks * 9;
     for h in 0..n_kv_heads {
         for blk in 0..blocks {
@@ -508,6 +529,38 @@ fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, out: &mut
 fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, out: &mut [u32]) {
     let pairs = head_dim / 2;
     let blocks = pairs.div_ceil(16);
+    if ocak_vk::kv_q4() {
+        let head_words = blocks * 5;
+        for h in 0..n_kv_heads {
+            for blk in 0..blocks {
+                let base = h * head_words + blk * 5;
+                let mut amax = 0f32;
+                for j in 0..32 {
+                    let i = h * head_dim + blk * 32 + j;
+                    if blk * 32 + j < head_dim && i < vals.len() {
+                        amax = amax.max(vals[i].abs());
+                    }
+                }
+                let d = (amax / 7.0).max(1e-20);
+                out[base + 4] = d.to_bits();
+                for wi in 0..4 {
+                    let mut packed = 0u32;
+                    for j in 0..8 {
+                        let e = blk * 32 + wi * 8 + j;
+                        let i = h * head_dim + e;
+                        let q = if e < head_dim && i < vals.len() {
+                            (vals[i] / d).round().clamp(-7.0, 7.0) as i32
+                        } else {
+                            0
+                        };
+                        packed |= ((q + 8) as u32) << (4 * j);
+                    }
+                    out[base + wi] = packed;
+                }
+            }
+        }
+        return;
+    }
     let head_words = blocks * 9;
     for h in 0..n_kv_heads {
         for blk in 0..blocks {

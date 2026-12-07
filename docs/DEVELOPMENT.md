@@ -38,6 +38,17 @@ ci/gpu_check.sh            # build, all tests, count-test and MTP losslessness o
 ci/gpu_check.sh --bench    # also benchmark every model against ci/bench-baseline*.md
 ```
 
+After changing the KV layout, attention or `kv_write` shaders, also run the layout test on the 4-bit cache
+(`OCAK_KV_QUANT=q4`, a process-wide switch, so a separate run); the default run covers the 8-bit one:
+
+```bash
+cargo test --release -p ocak-vk vk_kv_layout_attention                      # Q8
+OCAK_KV_QUANT=q4 cargo test --release -p ocak-vk vk_kv_layout_attention     # Q4
+```
+
+`ocak kv-probe --model M --prompt-file F --out X.bin` dumps the logits after prefilling 25 / 50 / 75 / 100% of a text, so two
+KV variants (or any numerics change) can be compared by cosine and KL; `OCAK_PARITY_CTX` enlarges the parity test's context.
+
 Before a release (or after changing the server, model swapping or the multimodal paths), also soak the server:
 
 ```bash

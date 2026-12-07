@@ -1235,7 +1235,11 @@ impl Qwen4Mem {
 
 /// Words of one Q8 KV row (same formula as `ocak_vk::q8_kv_row_words`, kept here so non-Vulkan builds compile).
 fn ocak_vk_row_words(n_kv_heads: usize, head_dim: usize) -> usize {
-    n_kv_heads * (head_dim / 2).div_ceil(16) * 9
+    #[cfg(feature = "vulkan")]
+    let block_words = ocak_vk::kv_block_words() as usize;
+    #[cfg(not(feature = "vulkan"))]
+    let block_words = 9;
+    n_kv_heads * (head_dim / 2).div_ceil(16) * block_words
 }
 
 // Accessors used by the Vulkan executor (`qwen4_vk`), which keeps this one as its CPU half.

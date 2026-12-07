@@ -59,6 +59,18 @@ enum Cmd {
         #[arg(long, default_value_t = 2048)]
         max_ctx: usize,
     },
+    /// Dump the Vulkan logits after prefilling prefixes (25/50/75/100%) of a text file, for comparing KV cache variants
+    KvProbe {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        prompt_file: PathBuf,
+        /// Output file: f32 logits, 4 prefixes in a row
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 4096)]
+        max_ctx: usize,
+    },
     /// Compare native Vulkan & CPU AVX2 logits against libllama.so C oracle
     ParityTest {
         #[arg(long)]
@@ -357,20 +369,22 @@ async fn async_main() -> Result<()> {
             min_cos,
             min_cos_ref,
         } => {
+            // OCAK_PARITY_CTX: context (and KV size) of both engines, for long-prompt comparisons (default 512).
+            let parity_ctx: usize = std::env::var("OCAK_PARITY_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
             let mut eng_vk = NativeEngine::load(
                 &model,
                 EngineOptions {
                     backend: BackendKind::Vulkan,
-                    max_ctx: 512,
-                    kv_pages: 64,
+                    max_ctx: parity_ctx,
+                    kv_pages: parity_ctx / 8,
                 },
             )?;
             let mut eng_cpu = NativeEngine::load(
                 &model,
                 EngineOptions {
                     backend: BackendKind::CpuAvx2,
-                    max_ctx: 512,
-                    kv_pages: 64,
+                    max_ctx: parity_ctx,
+                    kv_pages: parity_ctx / 8,
                 },
             )?;
             let tokens = eng_vk.tokenizer.encode(&prompt, true, true);
@@ -430,6 +444,31 @@ async fn async_main() -> Result<()> {
                 res.timings.prompt_per_second,
                 res.timings.predicted_per_second
             );
+        }
+        Cmd::KvProbe {
+            model,
+            prompt_file,
+            out,
+            max_ctx,
+        } => {
+            let text = std::fs::read_to_string(&prompt_file)?;
+            let mut eng = NativeEngine::load(
+                &model,
+                EngineOptions {
+                    backend: BackendKind::Vulkan,
+                    max_ctx,
+                    kv_pages: max_ctx / 8,
+                },
+            )?;
+            let tokens = eng.tokenizer.encode(&text, true, true);
+            let tokens = &tokens[..tokens.len().min(max_ctx - 8)];
+            let mut bytes: Vec<u8> = Vec::new();
+            for k in [tokens.len() / 4, tokens.len() / 2, tokens.len() * 3 / 4, tokens.len()] {
+                let l = eng.eval_logits(&tokens[..k])?;
+                bytes.extend(l.iter().flat_map(|v| v.to_le_bytes()));
+                println!("prefix {k} tokens: top-3 {}", top_k_str(&l, &eng.tokenizer, 3));
+            }
+            std::fs::write(&out, bytes)?;
         }
         Cmd::MtpTest { model, prompt } => {
             let gf = std::sync::Arc::new(ocak_gguf::GgufFile::open(&model)?);
