@@ -294,14 +294,14 @@ mod tests {
         // Discrete 12 GiB card (e.g. RX 6700 XT) with 16 GiB GTT must NOT be treated as an APU.
         let discrete = GpuTelemetry {
             vram_total_bytes: 12 * GIB,
-            vram_used_bytes: 1 * GIB,
+            vram_used_bytes: GIB,
             gtt_total_bytes: 16 * GIB,
             gtt_used_bytes: 200 * MIB,
             ..Default::default()
         };
         assert!(!discrete.is_apu());
         assert_eq!(discrete.effective_total_bytes(), 12 * GIB);
-        assert_eq!(discrete.effective_used_bytes(), 1 * GIB);
+        assert_eq!(discrete.effective_used_bytes(), GIB);
         assert_eq!(discrete.effective_free_bytes_with_host(24 * GIB), 11 * GIB);
 
         // 4 GiB discrete card on a 32 GiB desktop must NOT be treated as an APU.
