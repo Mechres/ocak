@@ -60,7 +60,10 @@ The checks:
   and off. The decode and verify paths must stay bit-identical: same kernels, same reduction
   order (changing a norm kernel's thread count has broken this before).
 - **Benchmarks** (`--bench`): fails when a model is more than 25% below its baseline. Run it with
-  the GPU otherwise idle.
+  the GPU otherwise idle. Models that spill to host memory (Qwen3.8-27B, Xing, Inkling) depend on
+  the VRAM free at load (desktop, browser): their baseline rows were re-measured with a desktop
+  session running (2026-12-07), so a run with more free VRAM beats them and one with less can fall
+  below them (Qwen3.8-27B Q2_K: 55.7 tok/s with all 64 layers resident, 30 with 53).
 
 For kernel changes, also compare greedy output against the previous build on a few models
 (numerics changes, e.g. a different summation order, may legitimately change the text; check it
