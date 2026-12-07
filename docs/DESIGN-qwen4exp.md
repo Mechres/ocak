@@ -122,6 +122,12 @@ state; `OCAK_QWEN4_LAYERS=N` stops both after N layers to compare hidden states.
 
 ## Speculative decoding
 
+MTP is not byte-lossless on Qwen4: the verify step is a batched forward, which agrees with the one-token decode kernels only to
+within kernel noise, so greedy text with MTP on can leave the MTP-off text at a near-tie (checked 2026-12-07 with
+`OCAK_QMV_INT8=0` and the expert placement pinned: MTP off is byte-identical run to run; MTP on differed in 3 of 4 requests, a
+poem and two image descriptions diverging after 80-170 characters, both readings coherent). Image requests behave like text
+ones. `ci/mtp_lossless.sh` covers only the Qwen3.5-family RVN head, where verify and decode share kernels.
+
 - **Verify and rollback (Vulkan).** `forward_verify_logits/argmax/2` run 2-4 tokens through the batched path with the
   per-row head (batched matmul, device argmax) and return each row's 4-stream residual. DeltaNet conv/SSM states are
   snapshotted after every verified token but the last by the existing `*_snap` kernels (`Ver::snaps`, allocated at the
