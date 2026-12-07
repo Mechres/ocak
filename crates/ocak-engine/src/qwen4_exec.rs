@@ -1058,10 +1058,17 @@ impl Qwen4Exec {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(usize::MAX);
+        // Research hook (OCAK_QWEN4_PRED=file): how well does layer `il`'s router, run on the residual stream k layers
+        // earlier (k = 0, 1, 2: the entry of layer il, il-1, il-2), predict the experts layer `il` really picks?
+        let pred_path = std::env::var("OCAK_QWEN4_PRED").ok();
+        let mut entries: Vec<Vec<f32>> = Vec::new();
         for il in 0..self.layers.len().min(lim) {
             if self.layers[il].ple.is_some() {
                 let pe = ple_emb.as_ref().unwrap();
                 self.ple_apply(il, &mut res, pe);
+            }
+            if pred_path.is_some() {
+                entries.push(res.clone());
             }
             let t0 = std::time::Instant::now();
             let (cur, inject) = self.hc_mix(&self.layers[il].hc_attn, &res);
@@ -1074,6 +1081,30 @@ impl Qwen4Exec {
             self.hc_combine(&mut res, &block, &inject);
             let (cur, inject) = self.hc_mix(&self.layers[il].hc_ffn, &res);
             let t3 = std::time::Instant::now();
+            if let Some(path) = &pred_path {
+                let top = |x: &[f32], n: usize| -> Vec<usize> {
+                    let mut lg = vec![0f32; self.n_expert];
+                    self.mv(&self.layers[il].ffn.router, x, &mut lg);
+                    let mut idx: Vec<usize> = (0..lg.len()).collect();
+                    idx.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]));
+                    idx.truncate(n);
+                    idx
+                };
+                let join = |v: Vec<usize>| v.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(" ");
+                let mut line = format!("{il} {}", join(top(&cur, 8)));
+                for k in 0..3usize {
+                    if il >= k {
+                        let (mix, _) = self.hc_mix(&self.layers[il].hc_ffn, &entries[il - k]);
+                        line.push_str(&format!(" ; {}", join(top(&mix, 24))));
+                    } else {
+                        line.push_str(" ;");
+                    }
+                }
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
             let block = self.ffn(il, &cur);
             let t4 = std::time::Instant::now();
             self.prof[0] += (t1 - t0).as_secs_f64();
