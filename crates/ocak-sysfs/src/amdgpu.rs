@@ -22,13 +22,36 @@ pub struct GpuTelemetry {
     pub temp_celsius: f64,
 }
 
+/// `OCAK_GPU_KIND=apu|discrete` (read once): forces the APU / discrete decision of [`GpuTelemetry::is_apu`].
+fn gpu_kind_override() -> Option<bool> {
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *V.get_or_init(
+        || match std::env::var("OCAK_GPU_KIND").ok().map(|v| v.to_ascii_lowercase()).as_deref() {
+            Some("apu") | Some("integrated") => Some(true),
+            Some("discrete") | Some("dgpu") => Some(false),
+            _ => None,
+        },
+    )
+}
+
 impl GpuTelemetry {
     /// True when this AMD GPU is an integrated APU with a small BIOS UMA carve-out (<= 2 GiB)
     /// backed by a larger unified GTT pool in system RAM. Discrete Vulkan 1.3 AMD GPUs have at
     /// least 4 GiB of dedicated VRAM, so they return false.
+    ///
+    /// sysfs has no integrated-GPU flag, so this is a size heuristic; a discrete card with 2 GiB of VRAM or less (and a
+    /// bigger GTT) would be taken for an APU. `OCAK_GPU_KIND=apu|discrete` overrides it either way.
     pub fn is_apu(&self) -> bool {
+        self.is_apu_with(gpu_kind_override())
+    }
+
+    /// [`Self::is_apu`] with the override passed in (`Some(true)` forces an APU, `Some(false)` a discrete card).
+    pub fn is_apu_with(&self, forced: Option<bool>) -> bool {
         const APU_CARVEOUT_MAX: u64 = 2 << 30;
-        self.vram_total_bytes > 0 && self.vram_total_bytes <= APU_CARVEOUT_MAX && self.gtt_total_bytes > self.vram_total_bytes
+        if self.vram_total_bytes == 0 {
+            return false;
+        }
+        forced.unwrap_or(self.vram_total_bytes <= APU_CARVEOUT_MAX && self.gtt_total_bytes > self.vram_total_bytes)
     }
 
     /// Total GPU-usable memory: dedicated VRAM on discrete cards, or VRAM + GTT on an APU.
@@ -314,6 +337,20 @@ mod tests {
         };
         assert!(!small_discrete.is_apu());
         assert_eq!(small_discrete.effective_total_bytes(), 4 * GIB);
+
+        // The override wins over the size heuristic in both directions.
+        assert!(discrete.is_apu_with(Some(true)));
+        assert!(!discrete.is_apu_with(Some(false)));
+        // A 2 GiB discrete card looks like an APU to the heuristic; `discrete` corrects it.
+        let tiny_discrete = GpuTelemetry {
+            vram_total_bytes: 2 * GIB,
+            gtt_total_bytes: 16 * GIB,
+            ..Default::default()
+        };
+        assert!(tiny_discrete.is_apu_with(None));
+        assert!(!tiny_discrete.is_apu_with(Some(false)));
+        // No GPU memory reported: never an APU.
+        assert!(!GpuTelemetry::default().is_apu_with(Some(true)));
 
         // AMD APU (512 MiB UMA carve-out + 5.5 GiB GTT).
         let apu = GpuTelemetry {

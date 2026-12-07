@@ -38,13 +38,13 @@ ci/gpu_check.sh            # build, all tests, count-test and MTP losslessness o
 ci/gpu_check.sh --bench    # also benchmark every model against ci/bench-baseline*.md
 ```
 
-After changing the KV layout, attention or `kv_write` shaders, also run the layout test on the 4-bit caches
+After changing the KV layout, attention or `kv_write` shaders, also run the Vulkan kernel tests on the 4-bit caches
 (`OCAK_KV_QUANT=q4` and `k8v4`, a process-wide switch, so a separate run each); the default run covers the 8-bit one:
 
 ```bash
-cargo test --release -p ocak-vk vk_kv_layout_attention                      # Q8
-OCAK_KV_QUANT=k8v4 cargo test --release -p ocak-vk vk_kv_layout_attention   # K 8-bit, V 4-bit
-OCAK_KV_QUANT=q4 cargo test --release -p ocak-vk vk_kv_layout_attention     # Q4
+cargo test --release -p ocak-vk                                             # Q8
+OCAK_KV_QUANT=k8v4 cargo test --release -p ocak-vk                          # K 8-bit, V 4-bit
+OCAK_KV_QUANT=q4 cargo test --release -p ocak-vk                            # Q4
 ```
 
 `ocak kv-probe --model M --prompt-file F --out X.bin` dumps the logits after prefilling 25 / 50 / 75 / 100% of a text, so two

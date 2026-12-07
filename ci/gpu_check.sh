@@ -19,9 +19,9 @@ cargo build --release --workspace
 step "Tests (GPU kernels included)"
 cargo test --release --workspace
 
-step "KV layout test on the 4-bit caches (OCAK_KV_QUANT=q4, k8v4)"
-OCAK_KV_QUANT=q4 cargo test --release -p ocak-vk vk_kv_layout_attention
-OCAK_KV_QUANT=k8v4 cargo test --release -p ocak-vk vk_kv_layout_attention
+step "Vulkan kernel tests on the 4-bit KV caches (OCAK_KV_QUANT=q4, k8v4)"
+OCAK_KV_QUANT=q4 cargo test --release -p ocak-vk
+OCAK_KV_QUANT=k8v4 cargo test --release -p ocak-vk
 
 step "Long-context counting test (Vulkan)"
 cargo run --release --bin ocak -- count-test

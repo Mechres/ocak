@@ -193,7 +193,13 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
         for t in 0..=pos {
             let k: Vec<f32> = (0..kv_dim).map(|_| rng.f()).collect();
             let v: Vec<f32> = (0..kv_dim).map(|_| rng.f()).collect();
-            ocak_cpu::ops::kv_write(&k, &v, &mut kv_cpu, 0, &pt, t, kv_dim);
+            // The CPU reference attends over the values the GPU cache stores (rounded to the active KV layout), so the
+            // comparison measures kernel error only, whichever layout is on.
+            let (kr, vr) = (
+                kv_rounded(&k, hd, kv_mode() == KvMode::Q4),
+                kv_rounded(&v, hd, kv_mode() != KvMode::Q8),
+            );
+            ocak_cpu::ops::kv_write(&kr, &vr, &mut kv_cpu, 0, &pt, t, kv_dim);
             c.upload(&bk, 0, bytemuck::cast_slice(&k)).unwrap();
             c.upload(&bv, 0, bytemuck::cast_slice(&v)).unwrap();
             let mut rec = c.begin();
@@ -1240,31 +1246,19 @@ fn vk_attention_prefill_matches_batch() {
     ] {
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);
-        // Paged Q8 KV cache with a shuffled page table: 8 int8 data words + 1 f32 scale per 32 values.
-        let row_words = (nkv as usize * hd as usize).div_ceil(32) * 9;
-        let kv_row: Vec<u32> = {
-            let mut row = vec![0u32; row_words];
-            for blk in 0..(nkv as usize * hd as usize / 32) {
-                let vals: Vec<f32> = (0..32).map(|_| rnd()).collect();
-                let amax = vals.iter().fold(0f32, |a, v| a.max(v.abs()));
-                let d = (amax / 127.0).max(1e-20);
-                row[blk * 9 + 8] = d.to_bits();
-                for w in 0..8 {
-                    let mut packed = 0u32;
-                    for j in 0..4 {
-                        let q = (vals[w * 4 + j] / d).round().clamp(-127.0, 127.0) as i8;
-                        packed |= ((q as u8) as u32) << (8 * j);
-                    }
-                    row[blk * 9 + w] = packed;
-                }
-            }
-            row
-        };
-        let kvd: Vec<u32> = (0..n_pages * 2 * 16).flat_map(|_| kv_row.iter().copied()).collect();
+        // Paged KV cache (whichever layout is active) with a shuffled page table, filled through kv_write.
+        let kv_dim = (nkv * hd) as usize;
         let pt: Vec<u32> = (0..n_pages as u32).rev().collect();
+        let kf: Vec<f32> = (0..n_ctx * kv_dim).map(|_| rnd()).collect();
+        let vf: Vec<f32> = (0..n_ctx * kv_dim).map(|_| rnd()).collect();
+        let bk = c.create_device_buffer((kf.len() * 4) as u64).unwrap();
+        let bv = c.create_device_buffer((vf.len() * 4) as u64).unwrap();
+        c.upload(&bk, 0, bytemuck::cast_slice(&kf)).unwrap();
+        c.upload(&bv, 0, bytemuck::cast_slice(&vf)).unwrap();
         let qv: Vec<f32> = (0..(ntok * nh * hd) as usize).map(|_| rnd() * 2.0).collect();
-        let bkv = c.create_device_buffer((kvd.len() * 4) as u64).unwrap();
-        c.upload(&bkv, 0, bytemuck::cast_slice(&kvd)).unwrap();
+        let bkv = c
+            .create_device_buffer((n_pages * kv_page_words(nkv as usize, hd as usize) * 4) as u64)
+            .unwrap();
         let bpt = c.create_device_buffer((pt.len() * 4).max(16) as u64).unwrap();
         c.upload(&bpt, 0, bytemuck::cast_slice(&pt)).unwrap();
         let bq = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
@@ -1272,6 +1266,8 @@ fn vk_attention_prefill_matches_batch() {
         let bo1 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         let bo2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         let mut rec = c.begin();
+        rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd, n_ctx as u32);
+        rec.barrier();
         rec.attention_prefill(&bq, 0, &bkv, 0, &bpt, 0, &bo1, 0, nh, nkv, hd, pos0, sw, ntok);
         rec.attention_batch(&bq, 0, &bkv, 0, &bpt, 0, &bo2, 0, nh, nkv, hd, pos0, sw, ntok);
         rec.finish_and_wait().unwrap();
@@ -1325,8 +1321,9 @@ fn vk_attention_prefill_bench() {
         }
         let pt: Vec<u32> = (0..n_pages as u32).collect();
         let qv: Vec<f32> = (0..(ntok * nh * hd) as usize).map(|_| rnd() * 4.0).collect();
-        let bkv = c.create_device_buffer((kvd.len() * 4) as u64).unwrap();
-        c.upload(&bkv, 0, bytemuck::cast_slice(&kvd)).unwrap();
+        let bkv = c
+            .create_device_buffer((n_pages * kv_page_words(nkv as usize, hd as usize) * 4) as u64)
+            .unwrap();
         let bpt = c.create_device_buffer((pt.len() * 4).max(16) as u64).unwrap();
         c.upload(&bpt, 0, bytemuck::cast_slice(&pt)).unwrap();
         let bq = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
@@ -2095,10 +2092,15 @@ fn vk_split_decode_attention_matches_cpu() {
         let k: Vec<f32> = (0..n_tok * kv_dim).map(|_| rng.f()).collect();
         let v: Vec<f32> = (0..n_tok * kv_dim).map(|_| rng.f()).collect();
         let mut kv_cpu = vec![0f32; n_pages * 2 * 16 * kv_dim];
+        // The CPU reference attends over the values the GPU cache stores (rounded to the active KV layout).
+        let (kr, vr) = (
+            kv_rounded(&k, hd, kv_mode() == KvMode::Q4),
+            kv_rounded(&v, hd, kv_mode() != KvMode::Q8),
+        );
         for t in 0..n_tok {
             ocak_cpu::ops::kv_write(
-                &k[t * kv_dim..(t + 1) * kv_dim],
-                &v[t * kv_dim..(t + 1) * kv_dim],
+                &kr[t * kv_dim..(t + 1) * kv_dim],
+                &vr[t * kv_dim..(t + 1) * kv_dim],
                 &mut kv_cpu,
                 0,
                 &pt,
