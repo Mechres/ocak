@@ -550,7 +550,7 @@ mod tests {
             ocak_cpu::ops::kv_write(&k, &v, &mut kv_cpu, 0, &pt, t, kv_dim);
             let bk = ctx.buffer_from_slice(&k).unwrap();
             let bv = ctx.buffer_from_slice(&v).unwrap();
-            ops.kv_write(&stream, &bk, &bv, &bkv, 0, &bpt, t as u32, kv_dim as u32, 1, false)
+            ops.kv_write(&stream, &bk, &bv, &bkv, 0, &bpt, t as u32, kv_dim as u32, 1, 0)
                 .unwrap();
             stream.synchronize().unwrap();
         }
@@ -560,7 +560,7 @@ mod tests {
         let bq = ctx.buffer_from_slice(&q).unwrap();
         let bo = ctx.alloc_buffer(nh * hd * 4).unwrap();
         ops.attention(
-            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, false,
+            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, 0,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -576,7 +576,7 @@ mod tests {
         let bpout = ctx.alloc_buffer(nh * 8 * hd * 4).unwrap();
         let bpml = ctx.alloc_buffer(nh * 8 * 2 * 4).unwrap();
         ops.attention_decode_split_meta(
-            &stream, &bq, &bkv, 0, &bpt, &bmeta, &bpout, &bpml, &bo, nh as u32, nkv as u32, hd as u32, 0, 8, false,
+            &stream, &bq, &bkv, 0, &bpt, &bmeta, &bpout, &bpml, &bo, nh as u32, nkv as u32, hd as u32, 0, 8, 0,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -609,7 +609,7 @@ mod tests {
             (pos + 1 - b_pf) as u32,
             0,
             b_pf as u32,
-            false,
+            0,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -1236,8 +1236,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn hip_q8_kv_layout_and_attention() {
+    /// Round `v` as a KV plane stores it: blocks of 32 values, scale = absmax / qmax (7 at 4 bits, else 127).
+    fn kv_round(v: &[f32], four: bool) -> Vec<f32> {
+        let qmax = if four { 7.0f32 } else { 127.0 };
+        let mut out = v.to_vec();
+        for blk in out.chunks_mut(32) {
+            let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
+            let d = (amax / qmax).max(1e-20);
+            for x in blk.iter_mut() {
+                *x = (*x / d).round().clamp(-qmax, qmax) * d;
+            }
+        }
+        out
+    }
+
+    /// The quantized KV layouts (`mode` 1 Q8, 2 K8+V4, 3 Q4): kv_write bytes, then decode / split-K / prefill / slots
+    /// attention against a CPU reference over the rounded values.
+    fn hip_kv_layout_case(mode: u32) {
         let Some((_g, ctx)) = try_ctx() else { return };
         let ops = HipDenseOps::compile(&ctx).unwrap();
         let stream = ctx.create_stream().unwrap();
@@ -1246,9 +1261,11 @@ mod tests {
         let kv_dim = nkv * hd;
         let n_pages = 4usize;
         let pt = vec![3u32, 1u32, 2u32, 0u32];
-        let row_words = kv_dim.div_ceil(32) * 9;
-        let head_words = (hd / 2).div_ceil(16) * 9;
-        let bkv = ctx.alloc_buffer(n_pages * 2 * 16 * row_words * 4).unwrap();
+        let (kfour, vfour) = (mode == 3, mode >= 2);
+        let (kw, vw) = (if kfour { 5 } else { 9 }, if vfour { 5 } else { 9 });
+        let (rowk, rowv) = (kv_dim.div_ceil(32) * kw, kv_dim.div_ceil(32) * vw);
+        let page_words = 16 * (rowk + rowv);
+        let bkv = ctx.alloc_buffer(n_pages * page_words * 4).unwrap();
         let bpt = ctx.buffer_from_slice(&pt).unwrap();
 
         let mut kvs_k = Vec::new();
@@ -1259,9 +1276,9 @@ mod tests {
             let v: Vec<f32> = (0..kv_dim).map(|_| rng.f()).collect();
             let bk = ctx.buffer_from_slice(&k).unwrap();
             let bv = ctx.buffer_from_slice(&v).unwrap();
-            ops.kv_write(&stream, &bk, &bv, &bkv, 0, &bpt, t as u32, kv_dim as u32, 1, true)
+            ops.kv_write(&stream, &bk, &bv, &bkv, 0, &bpt, t as u32, kv_dim as u32, 1, mode)
                 .unwrap();
-            ocak_cpu::ops::kv_write(&k, &v, &mut kv_cpu, 0, &pt, t, kv_dim);
+            ocak_cpu::ops::kv_write(&kv_round(&k, kfour), &kv_round(&v, vfour), &mut kv_cpu, 0, &pt, t, kv_dim);
             kvs_k.push(k);
             kvs_v.push(v);
         }
@@ -1269,36 +1286,54 @@ mod tests {
         let bq = ctx.buffer_from_slice(&q).unwrap();
         let bo = ctx.alloc_buffer(nh * hd * 4).unwrap();
         ops.attention(
-            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, true,
+            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, mode,
         )
         .unwrap();
         stream.synchronize().unwrap();
 
-        // Raw Q8 words must match ocak-vk kv_write.comp byte-for-byte.
-        let mut words = vec![0u32; n_pages * 2 * 16 * row_words];
+        // Raw words must match ocak-vk kv_write.comp byte-for-byte.
+        let mut words = vec![0u32; n_pages * page_words];
         bkv.download(bytemuck::cast_slice_mut(&mut words)).unwrap();
         for t in 0..=pos {
             let page = pt[t / 16] as usize;
             let slot = t % 16;
             for (plane, src) in [(0usize, kvs_k[t].as_slice()), (1usize, kvs_v[t].as_slice())] {
-                let row = (page * 32 + plane * 16 + slot) * row_words;
+                let (four, bw, row) = if plane == 0 { (kfour, kw, rowk) } else { (vfour, vw, rowv) };
+                let head_words = (hd / 2).div_ceil(16) * bw;
+                let plane_base = page * page_words + if plane == 0 { 0 } else { 16 * rowk };
+                let row_base = plane_base + slot * row;
                 for kvh in 0..nkv {
-                    let base = row + kvh * head_words;
+                    let base = row_base + kvh * head_words;
                     for blk in 0..(hd / 32) {
                         let s = kvh * hd + blk * 32;
                         let amax = src[s..s + 32].iter().map(|x| x.abs()).fold(0f32, f32::max);
-                        let d = (amax / 127.0f32).max(1e-20);
+                        let qmax = if four { 7.0f32 } else { 127.0 };
+                        let d = (amax / qmax).max(1e-20);
                         assert_eq!(
-                            f32::from_bits(words[base + blk * 9 + 8]),
+                            f32::from_bits(words[base + blk * bw + bw - 1]),
                             d,
-                            "Q8 scale t={t} plane={plane} kvh={kvh} blk={blk}"
+                            "mode {mode} scale t={t} plane={plane} kvh={kvh} blk={blk}"
                         );
-                        for wi in 0..8 {
-                            let w = words[base + blk * 9 + wi];
-                            for j in 0..4 {
-                                let got = ((w >> (8 * j)) & 0xFF) as u8 as i8 as f32;
-                                let want = (src[s + wi * 4 + j] / d).round().clamp(-127.0, 127.0);
-                                assert_eq!(got, want, "Q8 byte t={t} plane={plane} kvh={kvh} blk={blk} wi={wi} j={j}");
+                        if four {
+                            for wi in 0..4 {
+                                let w = words[base + blk * bw + wi];
+                                for j in 0..8 {
+                                    let got = ((w >> (4 * j)) & 15) as i32;
+                                    let want = (src[s + wi * 8 + j] / d).round().clamp(-7.0, 7.0) as i32 + 8;
+                                    assert_eq!(
+                                        got, want,
+                                        "mode {mode} nibble t={t} plane={plane} kvh={kvh} blk={blk} wi={wi} j={j}"
+                                    );
+                                }
+                            }
+                        } else {
+                            for wi in 0..8 {
+                                let w = words[base + blk * bw + wi];
+                                for j in 0..4 {
+                                    let got = ((w >> (8 * j)) & 0xFF) as u8 as i8 as f32;
+                                    let want = (src[s + wi * 4 + j] / d).round().clamp(-127.0, 127.0);
+                                    assert_eq!(got, want, "mode {mode} byte t={t} plane={plane} kvh={kvh} blk={blk} wi={wi} j={j}");
+                                }
                             }
                         }
                     }
@@ -1312,7 +1347,7 @@ mod tests {
         bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
         for i in 0..a_cpu.len() {
             assert!(
-                (a_cpu[i] - a_gpu[i]).abs() < 5e-2,
+                (a_cpu[i] - a_gpu[i]).abs() < 1e-2,
                 "q8 attn[{i}]: cpu={} gpu={}",
                 a_cpu[i],
                 a_gpu[i]
@@ -1339,14 +1374,14 @@ mod tests {
             hd as u32,
             0,
             8,
-            true,
+            mode,
         )
         .unwrap();
         stream.synchronize().unwrap();
         bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
         for i in 0..a_cpu.len() {
             assert!(
-                (a_cpu[i] - a_gpu[i]).abs() < 5e-2,
+                (a_cpu[i] - a_gpu[i]).abs() < 1e-2,
                 "q8 split attn[{i}]: cpu={} gpu={}",
                 a_cpu[i],
                 a_gpu[i]
@@ -1354,14 +1389,14 @@ mod tests {
         }
 
         ops.attention_prefill(
-            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, true,
+            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, mode,
         )
         .unwrap();
         stream.synchronize().unwrap();
         bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
         for i in 0..a_cpu.len() {
             assert!(
-                (a_cpu[i] - a_gpu[i]).abs() < 5e-2,
+                (a_cpu[i] - a_gpu[i]).abs() < 1e-2,
                 "q8 prefill attn[{i}]: cpu={} gpu={}",
                 a_cpu[i],
                 a_gpu[i]
@@ -1371,21 +1406,28 @@ mod tests {
         let bk_last = ctx.buffer_from_slice(&kvs_k[pos]).unwrap();
         let bv_last = ctx.buffer_from_slice(&kvs_v[pos]).unwrap();
         let bslot = ctx.buffer_from_slice(&[pos as u32, 0u32]).unwrap();
-        ops.kv_write_slots(&stream, &bk_last, &bv_last, &bkv, 0, &bpt, &bslot, kv_dim as u32, 1, true)
+        ops.kv_write_slots(&stream, &bk_last, &bv_last, &bkv, 0, &bpt, &bslot, kv_dim as u32, 1, mode)
             .unwrap();
         ops.attention_slots(
-            &stream, &bq, &bkv, 0, &bpt, &bslot, &bo, nh as u32, nkv as u32, hd as u32, 0, 1, true,
+            &stream, &bq, &bkv, 0, &bpt, &bslot, &bo, nh as u32, nkv as u32, hd as u32, 0, 1, mode,
         )
         .unwrap();
         stream.synchronize().unwrap();
         bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
         for i in 0..a_cpu.len() {
             assert!(
-                (a_cpu[i] - a_gpu[i]).abs() < 5e-2,
+                (a_cpu[i] - a_gpu[i]).abs() < 1e-2,
                 "q8 slots attn[{i}]: cpu={} gpu={}",
                 a_cpu[i],
                 a_gpu[i]
             );
+        }
+    }
+
+    #[test]
+    fn hip_kv_layout_and_attention() {
+        for mode in 1u32..=3 {
+            hip_kv_layout_case(mode);
         }
     }
 
@@ -1482,10 +1524,10 @@ mod tests {
         // 3. Geometry validation rejects invalid arguments
         let dummy = ctx.alloc_buffer(256).unwrap();
         assert!(ops
-            .attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 3, 64, 0, 0, 1, false)
+            .attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 3, 64, 0, 0, 1, 0)
             .is_err());
         assert!(ops
-            .attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 2, 512, 0, 0, 1, false)
+            .attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 2, 512, 0, 0, 1, 0)
             .is_err());
         assert!(hops.shortconv_step(&stream, &dummy, &dummy, &dummy, &dummy, 32, 10, 1).is_err());
         assert!(hops

@@ -69,7 +69,7 @@ measured faster at wave32 while the matvecs are faster at RADV's default.
 
 The KV cache is divided into 16-token pages. Dense and hybrid models on Vulkan store K/V as
 8-bit blocks (32 values + one scale), which fits about 1.8× the context of FP16; MLA (Xing) and
-Inkling keep FP16, and the HIP backend uses FP16 unless `OCAK_HIP_Q8_KV=1`. With `OCAK_KV_GTT=1`
+Inkling keep FP16, and the HIP backend uses FP16 unless `OCAK_HIP_Q8_KV=1` or `OCAK_KV_QUANT` selects a quantized layout (q8, k8v4, q4). With `OCAK_KV_GTT=1`
 the cache lives in system RAM.
 
 A radix tree over 16-token chunks maps prompt prefixes to pages, so a new request that starts

@@ -47,7 +47,9 @@ OCAK_KV_QUANT=k8v4 cargo test --release -p ocak-vk                          # K 
 OCAK_KV_QUANT=q4 cargo test --release -p ocak-vk                            # Q4
 ```
 
-`ocak kv-probe --model M --prompt-file F --out X.bin` dumps the logits after prefilling 25 / 50 / 75 / 100% of a text, so two
+The HIP layouts have their own test (`cargo test --release -p ocak-hip hip_kv_layout`, which covers Q8, K8+V4 and Q4 in one run: kv_write bytes against the Vulkan layout, then decode, split-K, prefill and multi-slot attention).
+
+`ocak kv-probe [--backend vk|hip] --model M --prompt-file F --out X.bin` dumps the logits after prefilling 25 / 50 / 75 / 100% of a text, so two
 KV variants (or any numerics change) can be compared by cosine and KL; `OCAK_PARITY_CTX` enlarges the parity test's context.
 
 Before a release (or after changing the server, model swapping or the multimodal paths), also soak the server:

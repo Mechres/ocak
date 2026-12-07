@@ -703,7 +703,7 @@ impl MtpDrafter {
                 .map_err(map_e)?;
             hp.shared
                 .ops
-                .kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1, false)
+                .kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1, 0)
                 .map_err(map_e)?;
             s.synchronize().map_err(map_e)?;
             return Ok(());
@@ -944,7 +944,7 @@ impl MtpDrafter {
                     .map_err(map_e)?;
                 hp.shared
                     .ops
-                    .kv_write(s, &w_k, &w_v, &hp.kv, 0, &hp.pt_buf, pos, kv_dim as u32, nb, false)
+                    .kv_write(s, &w_k, &w_v, &hp.kv, 0, &hp.pt_buf, pos, kv_dim as u32, nb, 0)
                     .map_err(map_e)?;
                 s.synchronize().map_err(map_e)?;
                 done += n;
@@ -1196,19 +1196,9 @@ impl MtpDrafter {
                         1,
                         1,
                     )?;
-                    hp.shared.ops.kv_write_or_meta(
-                        s,
-                        &hp.k,
-                        &hp.v,
-                        &hp.kv,
-                        0,
-                        &hp.pt_buf,
-                        0,
-                        Some(&hp.step_meta),
-                        kv_dim as u32,
-                        1,
-                        false,
-                    )?;
+                    hp.shared
+                        .ops
+                        .kv_write_or_meta(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, 0, Some(&hp.step_meta), kv_dim as u32, 1, 0)?;
                     hp.shared.ops.attention_prefill_or_meta(
                         s,
                         &hp.q,
@@ -1223,7 +1213,7 @@ impl MtpDrafter {
                         Some(&hp.step_meta),
                         0,
                         1,
-                        false,
+                        0,
                     )?;
                     hp.shared.hops.mul_sigmoid(s, &hp.attn, &hp.q_gate, (nh * hd) as u32)?;
                     qmv_s(&hp.wo.buf, hp.wo.ty, hp.wo.k, hp.wo.m, &hp.attn, &hp.o, true)?;
@@ -1503,12 +1493,12 @@ impl MtpDrafter {
                 .map_err(map_e)?;
             hp.shared
                 .ops
-                .kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1, false)
+                .kv_write(s, &hp.k, &hp.v, &hp.kv, 0, &hp.pt_buf, pos as u32, kv_dim as u32, 1, 0)
                 .map_err(map_e)?;
             hp.shared
                 .ops
                 .attention_prefill(
-                    s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, false,
+                    s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, 0,
                 )
                 .map_err(map_e)?;
             hp.shared

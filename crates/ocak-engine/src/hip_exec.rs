@@ -159,7 +159,7 @@ pub struct HipExec {
     /// Byte offset of each KV layer's region (layers differ in geometry on Gemma 4).
     kv_layer_off: Vec<usize>,
     /// Opt-in packed Q8 KV cache for the main model (MTP keeps its own FP16 KV).
-    q8_kv: bool,
+    kv_mode: u32,
     pt_buf: HipBuffer,
     /// SWA ring pool (sliding-window layers use `swa.pt` instead of `pt_buf`).
     swa: Option<HipSwa>,
@@ -466,12 +466,12 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
 }
 
 impl HipExec {
-    /// `q8_kv` selects the packed Q8 KV layout shared with `ocak-vk`; `false` keeps packed FP16.
+    /// `kv_mode` selects the KV layout: 0 packed FP16, 1 Q8 (the layout shared with `ocak-vk`), 2 K8+V4, 3 Q4.
     pub fn new(
         g: Arc<GgufFile>,
         cfg: ModelConfig,
         n_pages: usize,
-        q8_kv: bool,
+        kv_mode: u32,
         swa_plan: Option<crate::swa_pool::SwaPlan>,
     ) -> Result<Self, EngineError> {
         if cfg.moe.is_some() {
@@ -823,7 +823,7 @@ impl HipExec {
 
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.kv_dim();
-        // Per-layer regions: Q8 row = 9 words per 32 KV values (8 int8 words + 1 f32 scale), K and V planes.
+        // Per-layer regions: 32 KV values are 9 words at 8 bits (8 int8 words + the f32 scale) or 5 at 4 bits, K and V planes.
         let mut kv_layer_off = Vec::with_capacity(cfg.n_kv_layers + 1);
         let mut kv_total = 0usize;
         for (li, (nkv, hd)) in cfg.kv_layer_dims().into_iter().enumerate() {
@@ -833,8 +833,15 @@ impl HipExec {
                 Some(p) if p.layer_swa.get(li).copied().unwrap_or(false) => p.pool_pages(),
                 _ => n_pages,
             };
-            kv_total += if q8_kv {
-                pages * 2 * 16 * dim.div_ceil(32) * 9 * 4
+            // Words of one K block plus one V block per 32 values: 18 (Q8), 14 (K8+V4), 10 (Q4).
+            let pair_words = match kv_mode {
+                1 => 18,
+                2 => 14,
+                3 => 10,
+                _ => 0,
+            };
+            kv_total += if kv_mode != 0 {
+                pages * 16 * dim.div_ceil(32) * pair_words * 4
             } else {
                 pages * 2 * 16 * dim * 2
             };
@@ -944,7 +951,7 @@ impl HipExec {
             output,
             kv,
             kv_layer_off,
-            q8_kv,
+            kv_mode,
             pt_buf,
             swa: match swa_plan {
                 Some(plan) => Some(HipSwa {
@@ -1282,7 +1289,7 @@ impl HipExec {
                             *rope_base,
                             mode,
                             true,
-                            self.q8_kv,
+                            self.kv_mode,
                         )?;
                     } else {
                         self.ops.rope_qk_kv_write_meta(
@@ -1300,7 +1307,7 @@ impl HipExec {
                             nr,
                             *rope_base,
                             mode,
-                            self.q8_kv,
+                            self.kv_mode,
                         )?;
                     }
 
@@ -1320,7 +1327,7 @@ impl HipExec {
                             hd,
                             *sliding_window,
                             DECODE_ATTN_SPLITS,
-                            self.q8_kv,
+                            self.kv_mode,
                         )?;
                         if *gated_q {
                             self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, nh * hd)?;
@@ -1345,7 +1352,7 @@ impl HipExec {
                             hd,
                             *sliding_window,
                             DECODE_ATTN_SPLITS,
-                            self.q8_kv,
+                            self.kv_mode,
                         )?;
                         if *gated_q && head_gate_w.is_none() {
                             self.hops
@@ -1376,7 +1383,7 @@ impl HipExec {
                             hd,
                             *sliding_window,
                             DECODE_ATTN_SPLITS,
-                            self.q8_kv,
+                            self.kv_mode,
                         )?;
                     }
                     self.qmv(wo, s, &self.attn, &self.o)?;
@@ -1813,7 +1820,7 @@ impl HipExec {
                                 &self.slot_meta,
                                 *n_head_kv * hd,
                                 n_rows,
-                                self.q8_kv,
+                                self.kv_mode,
                             )?;
                         }
                         let splits = if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS };
@@ -1833,7 +1840,7 @@ impl HipExec {
                                 hd,
                                 *sliding_window,
                                 splits,
-                                self.q8_kv,
+                                self.kv_mode,
                                 n_rows,
                             )?;
                         } else {
@@ -1857,7 +1864,7 @@ impl HipExec {
                                     hd,
                                     *sliding_window,
                                     splits,
-                                    self.q8_kv,
+                                    self.kv_mode,
                                 )?;
                             }
                         }
@@ -1914,7 +1921,7 @@ impl HipExec {
                                 meta,
                                 kv_dim,
                                 b,
-                                self.q8_kv,
+                                self.kv_mode,
                             )?;
                         }
                         if (snap_after || self.cfg.arch == "gemma4") && batch <= MAX_VERIFY && self.image_vis_end == 0 {
@@ -1941,7 +1948,7 @@ impl HipExec {
                                     hd,
                                     *sliding_window,
                                     if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS },
-                                    self.q8_kv,
+                                    self.kv_mode,
                                 )?;
                             }
                         } else {
@@ -1959,7 +1966,7 @@ impl HipExec {
                                 meta,
                                 *sliding_window,
                                 b,
-                                self.q8_kv,
+                                self.kv_mode,
                                 self.image_vis_end,
                             )?;
                         }
@@ -3447,7 +3454,7 @@ impl Executor for HipExec {
                         &self.slot_meta,
                         *n_head_kv * hd,
                         b,
-                        self.q8_kv,
+                        self.kv_mode,
                     )
                     .map_err(map_e)?;
                 // Every slot runs the single-sequence decode attention (GQA-grouped, 32-way split-K) on its own query
@@ -3472,7 +3479,7 @@ impl Executor for HipExec {
                             hd,
                             *sliding_window,
                             splits,
-                            self.q8_kv,
+                            self.kv_mode,
                             b,
                         )
                         .map_err(map_e)?;
@@ -3503,7 +3510,7 @@ impl Executor for HipExec {
                                 hd,
                                 *sliding_window,
                                 splits,
-                                self.q8_kv,
+                                self.kv_mode,
                             )
                             .map_err(map_e)?;
                     }
@@ -3661,7 +3668,7 @@ mod tests {
         };
         let g = Arc::new(GgufFile::open(&model_path).unwrap());
         let cfg = ModelConfig::from_gguf(&g).unwrap();
-        let mut exec = match HipExec::new(Arc::clone(&g), cfg.clone(), 16, false, None) {
+        let mut exec = match HipExec::new(Arc::clone(&g), cfg.clone(), 16, 0, None) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("skipping hip_decode_matches_verify_bitwise: {e}");

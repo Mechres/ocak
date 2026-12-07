@@ -24,24 +24,46 @@ pub const DENSE_OPS_SRC: &str = r#"
 // [8 u32 data words (4 int8 each)][1 u32 word holding the f32 scale bits].
 // `q8 == 0` keeps the legacy packed FP16 layout (1 u32 = 2 f16 halves per pair).
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ u32 kv_q8_head_words(u32 pairs) {
-    return ((pairs + 15u) / 16u) * 9u;
+// KV modes (the `q8` kernel argument): 0 packed FP16, 1 Q8 (9-word blocks), 2 K8+V4 (K 9 words, V 5 words),
+// 3 Q4 (5 and 5). A 4-bit block is 4 data words of 8 nibbles (value i of the block in bits 4*(i%8) of word i/8, stored
+// q + 8, q in [-7, 7]) plus the f32 scale (absmax / 7), identical to ocak-vk's layout. A page holds 16 K rows then 16 V
+// rows, which differ in width when only V is 4-bit.
+__device__ __forceinline__ u32 kv_k_four(u32 mode) { return mode == 3u; }
+__device__ __forceinline__ u32 kv_v_four(u32 mode) { return mode >= 2u; }
+struct KvGeo {
+    u32 hwk;  // words per KV head in the K plane
+    u32 hwv;  // words per KV head in the V plane
+    u64 rsk;  // words per K row (all KV heads)
+    u64 rsv;  // words per V row
+};
+__device__ __forceinline__ KvGeo kv_geo(u32 pairs, u32 nkv, u32 mode) {
+    KvGeo g;
+    u32 blocks = (pairs + 15u) / 16u;
+    g.hwk = (mode == 0u) ? pairs : blocks * (kv_k_four(mode) ? 5u : 9u);
+    g.hwv = (mode == 0u) ? pairs : blocks * (kv_v_four(mode) ? 5u : 9u);
+    g.rsk = (u64)nkv * g.hwk;
+    g.rsv = (u64)nkv * g.hwv;
+    return g;
 }
-__device__ __forceinline__ u32 kv_q8_row_words(u32 pairs, u32 nkv) {
-    return kv_q8_head_words(pairs) * nkv;
+__device__ __forceinline__ u64 kv_k_base(KvGeo g, u32 page, u32 slot, u32 kvh) {
+    return (u64)page * 16u * (g.rsk + g.rsv) + (u64)slot * g.rsk + (u64)kvh * g.hwk;
 }
-__device__ __forceinline__ u64 kv_q8_pair_word(u64 base, u32 pair) {
-    return base + ((u64)(pair >> 4u) * 9u) + ((u64)((pair & 15u) >> 1u));
-}
-__device__ __forceinline__ u64 kv_q8_scale_word(u64 base, u32 pair) {
-    return base + ((u64)(pair >> 4u) * 9u) + 8u;
+__device__ __forceinline__ u64 kv_v_base(KvGeo g, u32 page, u32 slot, u32 kvh) {
+    return (u64)page * 16u * (g.rsk + g.rsv) + 16u * g.rsk + (u64)slot * g.rsv + (u64)kvh * g.hwv;
 }
 
-// Returns a packed f16x2 word for one (decoded) K/V pair.
-__device__ __forceinline__ u32 kv_load_f16x2(const u32* __restrict__ kv, u64 base, u32 pair, u32 q8) {
+// Returns a packed f16x2 word for one (decoded) K/V pair; `four` selects the plane's 4-bit block format.
+__device__ __forceinline__ u32 kv_load_f16x2(const u32* __restrict__ kv, u64 base, u32 pair, u32 q8, u32 four) {
     if (q8 == 0u) return kv[base + pair];
-    u32 w = kv[kv_q8_pair_word(base, pair)];
-    float d = __uint_as_float(kv[kv_q8_scale_word(base, pair)]);
+    if (four != 0u) {
+        u64 blk = base + (u64)(pair >> 4u) * 5u;
+        u32 b = (kv[blk + ((pair & 15u) >> 2u)] >> (8u * (pair & 3u))) & 0xFFu;
+        float d = __uint_as_float(kv[blk + 4u]);
+        return pack_f16x2((float)((i32)(b & 15u) - 8) * d, (float)((i32)(b >> 4u) - 8) * d);
+    }
+    u64 blk = base + (u64)(pair >> 4u) * 9u;
+    u32 w = kv[blk + ((pair & 15u) >> 1u)];
+    float d = __uint_as_float(kv[blk + 8u]);
     float q0 = (float)(i8)(u8)(w & 0xFFu) * d;
     float q1 = (float)(i8)(u8)((w >> 8) & 0xFFu) * d;
     float q2 = (float)(i8)(u8)((w >> 16) & 0xFFu) * d;
@@ -93,7 +115,7 @@ __device__ __forceinline__ void kv_store_word(
 // Byte order and scale bits are identical to `kv_store_word` / ocak-vk kv_write.comp.
 __device__ __forceinline__ void kv_store_block(
     u32* __restrict__ kv, u64 base, u32 blk,
-    const float* __restrict__ row, u32 nvals
+    const float* __restrict__ row, u32 nvals, u32 four
 ) {
     float v[32];
     #pragma unroll
@@ -105,6 +127,23 @@ __device__ __forceinline__ void kv_store_block(
     #pragma unroll
     for (u32 j = 0u; j < 32u; j++) {
         amax = fmaxf(amax, fabsf(v[j]));
+    }
+    if (four != 0u) {
+        float d4 = fmaxf(amax / 7.0f, 1e-20f);
+        u64 dst4 = base + (u64)blk * 5u;
+        kv[dst4 + 4u] = (u32)__float_as_int(d4);
+        #pragma unroll
+        for (u32 w = 0u; w < 4u; w++) {
+            u32 word = 0u;
+            #pragma unroll
+            for (u32 k = 0u; k < 8u; k++) {
+                i32 q = __float2int_rn(v[w * 8u + k] / d4);
+                q = min(7, max(-7, q));
+                word |= (u32)(q + 8) << (4u * k);
+            }
+            kv[dst4 + w] = word;
+        }
+        return;
     }
     float d = fmaxf(amax / 127.0f, 1e-20f);
     u64 dst = base + (u64)blk * 9u;
@@ -548,18 +587,15 @@ void rope_qk_kv_write_meta(
         __syncthreads();
         u32 page = page_table[pos >> 4];
         u32 slot = pos & 15u;
-        u32 head_words = kv_q8_head_words(half_hd);
-        u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
-        u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
-        u64 head_off = (u64)kvh * (q8 ? head_words : half_hd);
-        u64 k_off = ((u64)page * 32u + slot) * row_stride + head_off;
-        u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride + head_off;
+        KvGeo g = kv_geo(half_hd, n_kv_heads, q8);
+        u64 k_off = kv_k_base(g, page, slot, kvh);
+        u64 v_off = kv_v_base(g, page, slot, kvh);
         const float* vbase = v + (u64)kvh * head_dim;
         if (q8 != 0u) {
             u32 nblk = (head_dim + 31u) >> 5;
             for (u32 blk = lid; blk < nblk; blk += blockDim.x) {
-                kv_store_block(kv_layer, k_off, blk, kbase, head_dim);
-                kv_store_block(kv_layer, v_off, blk, vbase, head_dim);
+                kv_store_block(kv_layer, k_off, blk, kbase, head_dim, kv_k_four(q8));
+                kv_store_block(kv_layer, v_off, blk, vbase, head_dim, kv_v_four(q8));
             }
         } else if (lid < half_hd) {
             kv_store_word(kv_layer, k_off, lid, kbase, head_dim, 0u);
@@ -712,7 +748,7 @@ void rope_imrope_batch_f32(
 // ---------------------------------------------------------------------------
 // 4. Paged KV write (16 tokens/page). FP16: packed u16 pairs in u32; Q8: exact
 //    ocak-vk kv_write.comp layout (16 pairs/block, 8 int8 words + f32 scale).
-//    Layout: kv[layer_off + (page * 2 + is_v) * 16 * row_words + slot * row_words + w]
+//    Layout: kv[layer_off + page * 16 * (rowk + rowv) + (is_v ? 16 * rowk : 0) + slot * (is_v ? rowv : rowk) + w]
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void kv_write_f16(
@@ -727,7 +763,6 @@ void kv_write_f16(
     u32 q8
 ) {
     u32 half_kv = kv_dim >> 1;
-    u32 row_words = kv_q8_head_words(half_kv); // whole-row word count (matches ocak-vk)
     u32 nblk = (kv_dim + 31u) >> 5;
     u32 i = blockIdx.x * 256u + threadIdx.x;
     u32 t = blockIdx.y;
@@ -738,15 +773,15 @@ void kv_write_f16(
     u32 pos = p0 + t;
     u32 page = page_table[pos >> 4];
     u32 slot = pos & 15u;
-    u64 row_stride = q8 ? row_words : half_kv;
-    u64 k_off = ((u64)page * 32u + slot) * row_stride;
-    u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride;
+    KvGeo g = kv_geo(half_kv, 1u, q8);
+    u64 k_off = kv_k_base(g, page, slot, 0u);
+    u64 v_off = kv_v_base(g, page, slot, 0u);
 
     const float* kt = k + (u64)t * kv_dim;
     const float* vt = v + (u64)t * kv_dim;
     if (q8 != 0u) {
-        kv_store_block(kv_layer, k_off, i, kt, kv_dim);
-        kv_store_block(kv_layer, v_off, i, vt, kv_dim);
+        kv_store_block(kv_layer, k_off, i, kt, kv_dim, kv_k_four(q8));
+        kv_store_block(kv_layer, v_off, i, vt, kv_dim, kv_v_four(q8));
     } else {
         kv_store_word(kv_layer, k_off, i, kt, kv_dim, 0u);
         kv_store_word(kv_layer, v_off, i, vt, kv_dim, 0u);
@@ -764,7 +799,6 @@ void kv_write_f16_meta(
     u32 q8
 ) {
     u32 half_kv = kv_dim >> 1;
-    u32 row_words = kv_q8_head_words(half_kv);
     u32 nblk = (kv_dim + 31u) >> 5;
     u32 i = blockIdx.x * 256u + threadIdx.x;
     if (i >= (q8 ? nblk : half_kv)) return;
@@ -772,13 +806,13 @@ void kv_write_f16_meta(
     u32 pos = step_meta[1];
     u32 page = page_table[pos >> 4];
     u32 slot = pos & 15u;
-    u64 row_stride = q8 ? row_words : half_kv;
-    u64 k_off = ((u64)page * 32u + slot) * row_stride;
-    u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride;
+    KvGeo g = kv_geo(half_kv, 1u, q8);
+    u64 k_off = kv_k_base(g, page, slot, 0u);
+    u64 v_off = kv_v_base(g, page, slot, 0u);
 
     if (q8 != 0u) {
-        kv_store_block(kv_layer, k_off, i, k, kv_dim);
-        kv_store_block(kv_layer, v_off, i, v, kv_dim);
+        kv_store_block(kv_layer, k_off, i, k, kv_dim, kv_k_four(q8));
+        kv_store_block(kv_layer, v_off, i, v, kv_dim, kv_v_four(q8));
     } else {
         kv_store_word(kv_layer, k_off, i, k, kv_dim, 0u);
         kv_store_word(kv_layer, v_off, i, v, kv_dim, 0u);
@@ -835,10 +869,7 @@ void attention_split_body(
     }
 
     u32 half_hd = head_dim >> 1;
-    u32 head_words = kv_q8_head_words(half_hd);
-    u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
-    u32 kv_head_words = q8 ? head_words : half_hd; // KV words per (token, KV head)
-    u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
+    KvGeo g = kv_geo(half_hd, n_kv_heads, q8);
     u32 n_pairs = (half_hd + 31u) >> 5;
     float scale = rsqrtf((float)head_dim);
     const float* qr = q + (u64)h * head_dim;
@@ -873,14 +904,14 @@ void attention_split_body(
         u32 tile_words = n_slots * half_hd;
 
         u32 page = page_table[pg_idx];
-        u64 k_pg_base = ((u64)page * 32u + s_beg) * row_stride + (u64)kvh * kv_head_words;
-        u64 v_pg_base = ((u64)page * 32u + 16u + s_beg) * row_stride + (u64)kvh * kv_head_words;
+        u64 k_pg_base = kv_k_base(g, page, s_beg, kvh);
+        u64 v_pg_base = kv_v_base(g, page, s_beg, kvh);
 
         for (u32 w = lid; w < tile_words; w += nthreads) {
             u32 slot = w / half_hd;
             u32 col = w - slot * half_hd;
-            sk[w] = kv_load_f16x2(kv_layer, k_pg_base + (u64)slot * row_stride, col, q8);
-            sv[w] = kv_load_f16x2(kv_layer, v_pg_base + (u64)slot * row_stride, col, q8);
+            sk[w] = kv_load_f16x2(kv_layer, k_pg_base + (u64)slot * g.rsk, col, q8, kv_k_four(q8));
+            sv[w] = kv_load_f16x2(kv_layer, v_pg_base + (u64)slot * g.rsv, col, q8, kv_v_four(q8));
         }
         lds_barrier();
 
@@ -1125,10 +1156,7 @@ void attention_prefill_f16(
 
     u32 kvh = (h * n_kv_heads) / n_heads;
     u32 half_hd = head_dim >> 1;
-    u32 head_words = kv_q8_head_words(half_hd);
-    u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
-    u32 kv_head_words = q8 ? head_words : half_hd;
-    u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
+    KvGeo g = kv_geo(half_hd, n_kv_heads, q8);
     u32 n_pairs = (half_hd + 31u) >> 5;
     float scale = rsqrtf((float)head_dim);
 
@@ -1165,15 +1193,15 @@ void attention_prefill_f16(
 
     for (u32 pg_idx = pg_beg; pg_idx < pg_end; pg_idx++) {
         u32 page = page_table[pg_idx];
-        u64 k_pg_base = ((u64)page * 32u) * row_stride + (u64)kvh * kv_head_words;
-        u64 v_pg_base = ((u64)page * 32u + 16u) * row_stride + (u64)kvh * kv_head_words;
+        u64 k_pg_base = kv_k_base(g, page, 0u, kvh);
+        u64 v_pg_base = kv_v_base(g, page, 0u, kvh);
 
         // Cooperative coalesced load of this 16-token KV page into LDS
         for (u32 w = lid; w < tile_words; w += 256u) {
             u32 slot = w / half_hd;
             u32 col = w - slot * half_hd;
-            sk[w] = kv_load_f16x2(kv_layer, k_pg_base + (u64)slot * row_stride, col, q8);
-            sv[w] = kv_load_f16x2(kv_layer, v_pg_base + (u64)slot * row_stride, col, q8);
+            sk[w] = kv_load_f16x2(kv_layer, k_pg_base + (u64)slot * g.rsk, col, q8, kv_k_four(q8));
+            sv[w] = kv_load_f16x2(kv_layer, v_pg_base + (u64)slot * g.rsv, col, q8, kv_v_four(q8));
         }
         lds_barrier();
 
@@ -1263,10 +1291,7 @@ void attention_f16(
     u32 k_start = (sliding_window > 0u && pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u;
     u32 kvh = (h * n_kv_heads) / n_heads;
     u32 half_hd = head_dim >> 1;
-    u32 head_words = kv_q8_head_words(half_hd);
-    u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
-    u32 plane_words = q8 ? head_words : half_hd;
-    u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
+    KvGeo g = kv_geo(half_hd, n_kv_heads, q8);
     float scale = rsqrtf((float)head_dim);
 
     const float* qr = q + ((u64)t * n_heads + h) * head_dim;
@@ -1294,15 +1319,15 @@ void attention_f16(
     for (u32 kt = k_start + warp; kt <= pos; kt += 8u) {
         u32 page = page_table[kt >> 4];
         u32 slot = kt & 15u;
-        u64 k_base = ((u64)page * 32u + slot) * row_stride + (u64)kvh * plane_words;
-        u64 v_base = ((u64)page * 32u + 16u + slot) * row_stride + (u64)kvh * plane_words;
+        u64 k_base = kv_k_base(g, page, slot, kvh);
+        u64 v_base = kv_v_base(g, page, slot, kvh);
 
         float dot = 0.0f;
         #pragma unroll
         for (u32 p = 0; p < 4u; p++) {
             u32 idx = lane + p * 32u;
             if (idx < half_hd) {
-                u32 pk = kv_load_f16x2(kv_layer, k_base, idx, q8);
+                u32 pk = kv_load_f16x2(kv_layer, k_base, idx, q8, kv_k_four(q8));
                 float k0 = f16_to_f32((u16)(pk & 0xFFFFu));
                 float k1 = f16_to_f32((u16)(pk >> 16));
                 dot = __fmaf_rn(q0[p], k0, dot);
@@ -1322,7 +1347,7 @@ void attention_f16(
         for (u32 p = 0; p < 4u; p++) {
             u32 idx = lane + p * 32u;
             if (idx < half_hd) {
-                u32 pv = kv_load_f16x2(kv_layer, v_base, idx, q8);
+                u32 pv = kv_load_f16x2(kv_layer, v_base, idx, q8, kv_v_four(q8));
                 float v0 = f16_to_f32((u16)(pv & 0xFFFFu));
                 float v1 = f16_to_f32((u16)(pv >> 16));
                 acc0[p] = __fmaf_rn(w_k, v0, acc0[p] * alpha);
@@ -1531,7 +1556,6 @@ void kv_write_slots_f16(
     u32 q8
 ) {
     u32 half_kv = kv_dim >> 1;
-    u32 row_words = kv_q8_head_words(half_kv);
     u32 nblk = (kv_dim + 31u) >> 5;
     u32 i = blockIdx.x * 256u + threadIdx.x;
     u32 t = blockIdx.y;
@@ -1542,14 +1566,14 @@ void kv_write_slots_f16(
     u32 pt_off = slot_meta[2u * t + 1u];
     u32 page = page_table[pt_off + (pos >> 4)];
     u32 slot = pos & 15u;
-    u64 row_stride = q8 ? row_words : half_kv;
-    u64 k_off = ((u64)page * 32u + slot) * row_stride;
-    u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride;
+    KvGeo g = kv_geo(half_kv, 1u, q8);
+    u64 k_off = kv_k_base(g, page, slot, 0u);
+    u64 v_off = kv_v_base(g, page, slot, 0u);
     const float* kt = k + (u64)t * kv_dim;
     const float* vt = v + (u64)t * kv_dim;
     if (q8 != 0u) {
-        kv_store_block(kv_layer, k_off, i, kt, kv_dim);
-        kv_store_block(kv_layer, v_off, i, vt, kv_dim);
+        kv_store_block(kv_layer, k_off, i, kt, kv_dim, kv_k_four(q8));
+        kv_store_block(kv_layer, v_off, i, vt, kv_dim, kv_v_four(q8));
     } else {
         kv_store_word(kv_layer, k_off, i, kt, kv_dim, 0u);
         kv_store_word(kv_layer, v_off, i, vt, kv_dim, 0u);
@@ -1579,10 +1603,7 @@ void attention_slots_f16(
     const u32* pt = page_table + slot_meta[2u * t + 1u];
     u32 kvh = (h * n_kv_heads) / n_heads;
     u32 half_hd = head_dim >> 1;
-    u32 head_words = kv_q8_head_words(half_hd);
-    u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
-    u32 plane_words = q8 ? head_words : half_hd;
-    u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
+    KvGeo g = kv_geo(half_hd, n_kv_heads, q8);
     u32 n_pairs = (half_hd + 31u) >> 5;
     float scale = rsqrtf((float)head_dim);
 
@@ -1609,14 +1630,14 @@ void attention_slots_f16(
     for (u32 kp = k_start; kp <= pos; kp++) {
         u32 page = pt[kp >> 4];
         u32 slot = kp & 15u;
-        u64 k_base = ((u64)page * 32u + slot) * row_stride + (u64)kvh * plane_words;
-        u64 v_base = ((u64)page * 32u + 16u + slot) * row_stride + (u64)kvh * plane_words;
+        u64 k_base = kv_k_base(g, page, slot, kvh);
+        u64 v_base = kv_v_base(g, page, slot, kvh);
 
         float dot = 0.0f;
         for (u32 p = 0; p < n_pairs; p++) {
             u32 idx = lane + p * 32u;
             if (idx < half_hd) {
-                u32 pk = kv_load_f16x2(kv_layer, k_base, idx, q8);
+                u32 pk = kv_load_f16x2(kv_layer, k_base, idx, q8, kv_k_four(q8));
                 dot = __fmaf_rn(q0[p], f16_to_f32((u16)(pk & 0xFFFFu)), dot);
                 dot = __fmaf_rn(q1[p], f16_to_f32((u16)(pk >> 16)), dot);
             }
@@ -1631,7 +1652,7 @@ void attention_slots_f16(
         for (u32 p = 0; p < n_pairs; p++) {
             u32 idx = lane + p * 32u;
             if (idx < half_hd) {
-                u32 pv = kv_load_f16x2(kv_layer, v_base, idx, q8);
+                u32 pv = kv_load_f16x2(kv_layer, v_base, idx, q8, kv_v_four(q8));
                 acc0[p] = __fmaf_rn(acc0[p], alpha, beta * f16_to_f32((u16)(pv & 0xFFFFu)));
                 acc1[p] = __fmaf_rn(acc1[p], alpha, beta * f16_to_f32((u16)(pv >> 16)));
             }
@@ -2235,7 +2256,7 @@ impl HipDenseOps {
         pos0: u32,
         kv_dim: u32,
         batch: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         self.kv_write_or_meta(stream, k, v, kv, kv_byte_offset, page_table, pos0, None, kv_dim, batch, q8)
     }
@@ -2252,7 +2273,7 @@ impl HipDenseOps {
         step_meta: Option<&HipBuffer>,
         kv_dim: u32,
         batch: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         let mut kp = k.as_device_ptr();
         let mut vp = v.as_device_ptr();
@@ -2262,7 +2283,7 @@ impl HipDenseOps {
         let mut mp = step_meta.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
         let mut kd = kv_dim;
         let mut b = batch;
-        let mut qkv8 = u32::from(q8);
+        let mut qkv8 = q8;
         let mut params: [*mut c_void; 9] = [
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
@@ -2274,7 +2295,7 @@ impl HipDenseOps {
             &mut b as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
         ];
-        let gx = if q8 {
+        let gx = if q8 != 0 {
             kv_dim.div_ceil(32).div_ceil(256)
         } else {
             (kv_dim / 2).div_ceil(256)
@@ -2296,7 +2317,7 @@ impl HipDenseOps {
         pos0: u32,
         sliding_window: u32,
         batch: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
@@ -2316,7 +2337,7 @@ impl HipDenseOps {
         let mut p0 = pos0;
         let mut sw = sliding_window;
         let mut b = batch;
-        let mut qkv8 = u32::from(q8);
+        let mut qkv8 = q8;
         let mut params: [*mut c_void; 11] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
@@ -2435,7 +2456,7 @@ impl HipDenseOps {
         page_table: &HipBuffer,
         step_meta: &HipBuffer,
         kv_dim: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         let mut kp = k.as_device_ptr();
         let mut vp = v.as_device_ptr();
@@ -2443,7 +2464,7 @@ impl HipDenseOps {
         let mut ptp = page_table.as_device_ptr();
         let mut mp = step_meta.as_device_ptr();
         let mut kd = kv_dim;
-        let mut qkv8 = u32::from(q8);
+        let mut qkv8 = q8;
         let mut params: [*mut c_void; 7] = [
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
@@ -2453,7 +2474,7 @@ impl HipDenseOps {
             &mut kd as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
         ];
-        let gx = if q8 {
+        let gx = if q8 != 0 {
             kv_dim.div_ceil(32).div_ceil(256)
         } else {
             (kv_dim / 2).div_ceil(256)
@@ -2477,7 +2498,7 @@ impl HipDenseOps {
         head_dim: u32,
         sliding_window: u32,
         n_splits: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         self.attention_decode_split_or_meta(
             stream,
@@ -2516,7 +2537,7 @@ impl HipDenseOps {
         head_dim: u32,
         sliding_window: u32,
         n_splits: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         if n_splits == 0 || n_splits > 32 {
             return Err(HipError::InvalidArg(format!(
@@ -2551,7 +2572,7 @@ impl HipDenseOps {
         let mut hd = head_dim;
         let mut sw = sliding_window;
         let mut ns = n_splits;
-        let mut qkv8 = u32::from(q8);
+        let mut qkv8 = q8;
         let mut p1: [*mut c_void; 13] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
@@ -2606,7 +2627,7 @@ impl HipDenseOps {
         head_dim: u32,
         sliding_window: u32,
         n_splits: u32,
-        q8: bool,
+        q8: u32,
         n_slots: u32,
     ) -> Result<(), HipError> {
         if n_slots == 0 {
@@ -2634,7 +2655,7 @@ impl HipDenseOps {
         let mut mp = slot_meta.as_device_ptr();
         let mut pop = part_out.as_device_ptr();
         let mut pmlp = part_ml.as_device_ptr();
-        let (mut nh, mut nkv, mut hd, mut sw, mut ns, mut qkv8) = (n_heads, n_kv_heads, head_dim, sliding_window, n_splits, u32::from(q8));
+        let (mut nh, mut nkv, mut hd, mut sw, mut ns, mut qkv8) = (n_heads, n_kv_heads, head_dim, sliding_window, n_splits, q8);
         let mut p1: [*mut c_void; 12] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
@@ -2818,7 +2839,7 @@ impl HipDenseOps {
         n_rot: u32,
         rope_base: f32,
         mode: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(HipError::InvalidArg(format!("rope_qk_kv_write_meta invalid head_dim={head_dim}")));
@@ -2840,7 +2861,7 @@ impl HipDenseOps {
         let mut nr = n_rot;
         let mut rb = rope_base;
         let mut md = mode;
-        let mut qkv8 = u32::from(q8);
+        let mut qkv8 = q8;
         let mut params: [*mut c_void; 13] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kp as *mut _ as *mut c_void,
@@ -2880,7 +2901,7 @@ impl HipDenseOps {
         head_dim: u32,
         sliding_window: u32,
         n_splits: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         if n_splits == 0 || n_splits > 32 {
             return Err(HipError::InvalidArg(format!(
@@ -2915,7 +2936,7 @@ impl HipDenseOps {
         let mut hd = head_dim;
         let mut sw = sliding_window;
         let mut ns = n_splits;
-        let mut qkv8 = u32::from(q8);
+        let mut qkv8 = q8;
         let mut p1: [*mut c_void; 13] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
@@ -2969,7 +2990,7 @@ impl HipDenseOps {
         pos0: u32,
         sliding_window: u32,
         batch: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         self.attention_prefill_or_meta(
             stream,
@@ -3004,7 +3025,7 @@ impl HipDenseOps {
         step_meta: Option<&HipBuffer>,
         sliding_window: u32,
         batch: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         self.attention_prefill_vis(
             stream,
@@ -3043,7 +3064,7 @@ impl HipDenseOps {
         step_meta: Option<&HipBuffer>,
         sliding_window: u32,
         batch: u32,
-        q8: bool,
+        q8: u32,
         vis_end: u32,
     ) -> Result<(), HipError> {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
@@ -3065,7 +3086,7 @@ impl HipDenseOps {
         let mut mp = step_meta.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
         let mut sw = sliding_window;
         let mut b = batch;
-        let mut qkv8 = u32::from(q8);
+        let mut qkv8 = q8;
         let mut ve = vis_end;
         let mut params: [*mut c_void; 13] = [
             &mut qp as *mut _ as *mut c_void,
@@ -3193,7 +3214,7 @@ impl HipDenseOps {
         slot_meta: &HipBuffer,
         kv_dim: u32,
         batch: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         let mut kp = k.as_device_ptr();
         let mut vp = v.as_device_ptr();
@@ -3202,7 +3223,7 @@ impl HipDenseOps {
         let mut mp = slot_meta.as_device_ptr();
         let mut kd = kv_dim;
         let mut b = batch;
-        let mut qkv8 = u32::from(q8);
+        let mut qkv8 = q8;
         let mut params: [*mut c_void; 8] = [
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
@@ -3213,7 +3234,7 @@ impl HipDenseOps {
             &mut b as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
         ];
-        let gx = if q8 {
+        let gx = if q8 != 0 {
             kv_dim.div_ceil(32).div_ceil(256)
         } else {
             (kv_dim / 2).div_ceil(256)
@@ -3235,7 +3256,7 @@ impl HipDenseOps {
         head_dim: u32,
         sliding_window: u32,
         batch: u32,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
@@ -3255,7 +3276,7 @@ impl HipDenseOps {
         let mut hd = head_dim;
         let mut sw = sliding_window;
         let mut b = batch;
-        let mut qkv8 = u32::from(q8);
+        let mut qkv8 = q8;
         let mut params: [*mut c_void; 11] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,

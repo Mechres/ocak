@@ -12,28 +12,53 @@ pub const HYBRID_OPS_SRC: &str = r#"
 // Packed Q8 KV cache helpers, identical to ocak-hip dense_ops (and ocak-vk):
 // 16 pairs (32 values) per block = 8 int8 data u32 words + 1 f32 scale word.
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ u32 kv_q8_head_words(u32 pairs) {
-    return ((pairs + 15u) / 16u) * 9u;
+// KV modes (the `q8` kernel argument): 0 packed FP16, 1 Q8 (9-word blocks), 2 K8+V4 (K 9 words, V 5 words),
+// 3 Q4 (5 and 5). A 4-bit block is 4 data words of 8 nibbles (value i of the block in bits 4*(i%8) of word i/8, stored
+// q + 8, q in [-7, 7]) plus the f32 scale (absmax / 7), identical to ocak-vk's layout. A page holds 16 K rows then 16 V
+// rows, which differ in width when only V is 4-bit.
+__device__ __forceinline__ u32 kv_k_four(u32 mode) { return mode == 3u; }
+__device__ __forceinline__ u32 kv_v_four(u32 mode) { return mode >= 2u; }
+struct KvGeo {
+    u32 hwk;  // words per KV head in the K plane
+    u32 hwv;  // words per KV head in the V plane
+    u64 rsk;  // words per K row (all KV heads)
+    u64 rsv;  // words per V row
+};
+__device__ __forceinline__ KvGeo kv_geo(u32 pairs, u32 nkv, u32 mode) {
+    KvGeo g;
+    u32 blocks = (pairs + 15u) / 16u;
+    g.hwk = (mode == 0u) ? pairs : blocks * (kv_k_four(mode) ? 5u : 9u);
+    g.hwv = (mode == 0u) ? pairs : blocks * (kv_v_four(mode) ? 5u : 9u);
+    g.rsk = (u64)nkv * g.hwk;
+    g.rsv = (u64)nkv * g.hwv;
+    return g;
 }
-__device__ __forceinline__ u32 kv_q8_row_words(u32 pairs, u32 nkv) {
-    return kv_q8_head_words(pairs) * nkv;
+__device__ __forceinline__ u64 kv_k_base(KvGeo g, u32 page, u32 slot, u32 kvh) {
+    return (u64)page * 16u * (g.rsk + g.rsv) + (u64)slot * g.rsk + (u64)kvh * g.hwk;
 }
-__device__ __forceinline__ u64 kv_q8_pair_word(u64 base, u32 pair) {
-    return base + ((u64)(pair >> 4u) * 9u) + ((u64)((pair & 15u) >> 1u));
+__device__ __forceinline__ u64 kv_v_base(KvGeo g, u32 page, u32 slot, u32 kvh) {
+    return (u64)page * 16u * (g.rsk + g.rsv) + 16u * g.rsk + (u64)slot * g.rsv + (u64)kvh * g.hwv;
 }
-__device__ __forceinline__ u64 kv_q8_scale_word(u64 base, u32 pair) {
-    return base + ((u64)(pair >> 4u) * 9u) + 8u;
-}
-__device__ __forceinline__ u32 kv_load_f16x2(const u32* __restrict__ kv, u64 base, u32 pair, u32 q8) {
+
+// Returns a packed f16x2 word for one (decoded) K/V pair; `four` selects the plane's 4-bit block format.
+__device__ __forceinline__ u32 kv_load_f16x2(const u32* __restrict__ kv, u64 base, u32 pair, u32 q8, u32 four) {
     if (q8 == 0u) return kv[base + pair];
-    u32 w = kv[kv_q8_pair_word(base, pair)];
-    float d = __uint_as_float(kv[kv_q8_scale_word(base, pair)]);
+    if (four != 0u) {
+        u64 blk = base + (u64)(pair >> 4u) * 5u;
+        u32 b = (kv[blk + ((pair & 15u) >> 2u)] >> (8u * (pair & 3u))) & 0xFFu;
+        float d = __uint_as_float(kv[blk + 4u]);
+        return pack_f16x2((float)((i32)(b & 15u) - 8) * d, (float)((i32)(b >> 4u) - 8) * d);
+    }
+    u64 blk = base + (u64)(pair >> 4u) * 9u;
+    u32 w = kv[blk + ((pair & 15u) >> 1u)];
+    float d = __uint_as_float(kv[blk + 8u]);
     float q0 = (float)(i8)(u8)(w & 0xFFu) * d;
     float q1 = (float)(i8)(u8)((w >> 8) & 0xFFu) * d;
     float q2 = (float)(i8)(u8)((w >> 16) & 0xFFu) * d;
     float q3 = (float)(i8)(u8)(w >> 24) * d;
     return ((pair & 1u) == 0u) ? pack_f16x2(q0, q1) : pack_f16x2(q2, q3);
 }
+
 __device__ __forceinline__ void kv_store_word(
     u32* __restrict__ kv, u64 base, u32 widx,
     const float* __restrict__ row, u32 nvals, u32 q8
@@ -74,7 +99,7 @@ __device__ __forceinline__ void kv_store_word(
 // Same byte order / scale bits as kv_store_word and ocak-vk kv_write.comp.
 __device__ __forceinline__ void kv_store_block(
     u32* __restrict__ kv, u64 base, u32 blk,
-    const float* __restrict__ row, u32 nvals
+    const float* __restrict__ row, u32 nvals, u32 four
 ) {
     float v[32];
     #pragma unroll
@@ -86,6 +111,23 @@ __device__ __forceinline__ void kv_store_block(
     #pragma unroll
     for (u32 j = 0u; j < 32u; j++) {
         amax = fmaxf(amax, fabsf(v[j]));
+    }
+    if (four != 0u) {
+        float d4 = fmaxf(amax / 7.0f, 1e-20f);
+        u64 dst4 = base + (u64)blk * 5u;
+        kv[dst4 + 4u] = (u32)__float_as_int(d4);
+        #pragma unroll
+        for (u32 w = 0u; w < 4u; w++) {
+            u32 word = 0u;
+            #pragma unroll
+            for (u32 k = 0u; k < 8u; k++) {
+                i32 q = __float2int_rn(v[w * 8u + k] / d4);
+                q = min(7, max(-7, q));
+                word |= (u32)(q + 8) << (4u * k);
+            }
+            kv[dst4 + w] = word;
+        }
+        return;
     }
     float d = fmaxf(amax / 127.0f, 1e-20f);
     u64 dst = base + (u64)blk * 9u;
@@ -951,18 +993,15 @@ void rope_ext_kv_write_meta(
         __syncthreads();
         u32 page = page_table[pos >> 4];
         u32 slot = pos & 15u;
-        u32 head_words = kv_q8_head_words(half_hd);
-        u32 row_words = kv_q8_row_words(half_hd, n_kv_heads);
-        u64 row_stride = q8 ? row_words : (u64)(n_kv_heads * half_hd);
-        u64 head_off = (u64)kvh * (q8 ? head_words : half_hd);
-        u64 k_off = ((u64)page * 32u + slot) * row_stride + head_off;
-        u64 v_off = ((u64)page * 32u + 16u + slot) * row_stride + head_off;
+        KvGeo g = kv_geo(half_hd, n_kv_heads, q8);
+        u64 k_off = kv_k_base(g, page, slot, kvh);
+        u64 v_off = kv_v_base(g, page, slot, kvh);
         const float* vbase = v + (u64)kvh * head_dim;
         if (q8 != 0u) {
             u32 nblk = (head_dim + 31u) >> 5;
             for (u32 blk = lid; blk < nblk; blk += blockDim.x) {
-                kv_store_block(kv_layer, k_off, blk, kbase, head_dim);
-                kv_store_block(kv_layer, v_off, blk, vbase, head_dim);
+                kv_store_block(kv_layer, k_off, blk, kbase, head_dim, kv_k_four(q8));
+                kv_store_block(kv_layer, v_off, blk, vbase, head_dim, kv_v_four(q8));
             }
         } else if (lid < half_hd) {
             kv_store_word(kv_layer, k_off, lid, kbase, head_dim, 0u);
@@ -1654,7 +1693,7 @@ impl HipHybridOps {
         freq_base: f32,
         mode: u32,
         use_factors: bool,
-        q8: bool,
+        q8: u32,
     ) -> Result<(), HipError> {
         let mut qp = q.as_device_ptr();
         let mut kp = k.as_device_ptr();
@@ -1670,7 +1709,7 @@ impl HipHybridOps {
         let mut fb = freq_base;
         let mut md = mode;
         let mut uf = u32::from(use_factors);
-        let mut qkv8 = u32::from(q8);
+        let mut qkv8 = q8;
         let mut params: [*mut c_void; 15] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kp as *mut _ as *mut c_void,

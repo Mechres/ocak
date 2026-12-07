@@ -59,8 +59,11 @@ enum Cmd {
         #[arg(long, default_value_t = 2048)]
         max_ctx: usize,
     },
-    /// Dump the Vulkan logits after prefilling prefixes (25/50/75/100%) of a text file, for comparing KV cache variants
+    /// Dump the logits after prefilling prefixes (25/50/75/100%) of a text file, for comparing KV cache variants
     KvProbe {
+        /// vk (default) or hip
+        #[arg(long, default_value = "vk")]
+        backend: String,
         #[arg(long)]
         model: PathBuf,
         #[arg(long)]
@@ -454,16 +457,22 @@ async fn async_main() -> Result<()> {
             );
         }
         Cmd::KvProbe {
+            backend,
             model,
             prompt_file,
             out,
             max_ctx,
         } => {
             let text = std::fs::read_to_string(&prompt_file)?;
+            let bk = match backend.as_str() {
+                "hip" => BackendKind::Hip,
+                "vk" | "vulkan" => BackendKind::Vulkan,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk or hip)"),
+            };
             let mut eng = NativeEngine::load(
                 &model,
                 EngineOptions {
-                    backend: BackendKind::Vulkan,
+                    backend: bk,
                     max_ctx,
                     kv_pages: max_ctx / 8,
                 },

@@ -355,15 +355,25 @@ impl NativeEngine {
         // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
         let generic = cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop" && cfg.arch != "qwen4exp";
         let q8_kv = matches!(opts.backend, BackendKind::Vulkan) && generic;
-        let hip_q8 = matches!(opts.backend, BackendKind::Hip)
-            && generic
-            // HIP's batch Q8 KV writers pack blocks across the whole row, which matches the
-            // per-head readers only when heads are whole 32-value blocks; use FP16 otherwise.
-            && cfg.head_dim.is_multiple_of(32)
-            && std::env::var("OCAK_HIP_Q8_KV").is_ok();
+        // HIP's batch quantized-KV writers pack blocks across the whole row, which matches the per-head readers only
+        // when heads are whole 32-value blocks; use FP16 otherwise.
+        let hip_kv_mode = if matches!(opts.backend, BackendKind::Hip) && generic && cfg.head_dim.is_multiple_of(32) {
+            hip_kv_mode_from_env()
+        } else {
+            0
+        };
+        let hip_q8 = hip_kv_mode != 0;
         let kv_q8 = q8_kv || hip_q8;
-        // u32 words of one 32-value K block plus one V block: 18 for Q8 (also HIP's), 14 for K8+V4, 10 for Q4.
-        let kv_pair_words: u64 = if q8_kv { vk_kv_pair_words() } else { 18 };
+        // u32 words of one 32-value K block plus one V block: 18 for Q8, 14 for K8+V4, 10 for Q4.
+        let kv_pair_words: u64 = if q8_kv {
+            vk_kv_pair_words()
+        } else {
+            match hip_kv_mode {
+                2 => 14,
+                3 => 10,
+                _ => 18,
+            }
+        };
         let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
         // Sliding-window layers keep a small ring per sequence instead of a page per logical page.
         let swa_plan = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) && generic && !kv_gtt {
@@ -551,7 +561,7 @@ impl NativeEngine {
                 #[cfg(not(feature = "vulkan"))]
                 BackendKind::Vulkan => return Err(EngineError::Backend("vulkan feature disabled".into())),
                 #[cfg(feature = "hip")]
-                BackendKind::Hip => Box::new(HipExec::new(Arc::clone(&g), cfg.clone(), n_pages, hip_q8, swa_plan.clone())?),
+                BackendKind::Hip => Box::new(HipExec::new(Arc::clone(&g), cfg.clone(), n_pages, hip_kv_mode, swa_plan.clone())?),
                 #[cfg(not(feature = "hip"))]
                 BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
                 BackendKind::CpuAvx2 => Box::new(CpuExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),
@@ -3601,6 +3611,17 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
 fn vram_total_free() -> Option<u64> {
     let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
     (tel.vram_total_bytes > 0).then(|| tel.effective_free_bytes())
+}
+
+/// KV layout of the HIP backend: 0 packed FP16 (the default), 1 Q8, 2 K8+V4, 3 Q4. `OCAK_KV_QUANT=q8|k8v4|q4` selects a
+/// quantized layout (the same switch as on Vulkan); `OCAK_HIP_Q8_KV` alone means Q8.
+fn hip_kv_mode_from_env() -> u32 {
+    match std::env::var("OCAK_KV_QUANT").ok().map(|v| v.to_ascii_lowercase()).as_deref() {
+        Some("q8") => 1,
+        Some("k8v4") => 2,
+        Some("q4") => 3,
+        _ => u32::from(std::env::var("OCAK_HIP_Q8_KV").is_ok()),
+    }
 }
 
 /// u32 words of one K block plus one V block (32 values each) in Vulkan's KV layout: 18 (`q8`), 14 (`k8v4`), 10 (`q4`).
