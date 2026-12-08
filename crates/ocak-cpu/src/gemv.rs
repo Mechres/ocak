@@ -439,7 +439,74 @@ pub fn row_dot(ty: GgmlType, w: &[u8], x: &[f32]) -> f32 {
 }
 
 /// y[r] = dot(W row r, x) for r in 0..m. `w` holds m rows of `row_bytes(k)` bytes.
+/// Q4_0/Q8_0/Q4_K/Q6_K use integer dots against a Q8-quantised `x` (AVX2; `OCAK_CPU_Q8=0` turns it off).
 pub fn gemv(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize) {
+    if crate::q8::enabled() && crate::q8::supported(ty) && k % 32 == 0 {
+        let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
+        assert!(w.len() >= rb * m && y.len() >= m && x.len() >= k);
+        crate::q8::with_quantized(&x[..k], |a| {
+            let dot_row = |r: usize| crate::q8::row_dot_q8(ty, &w[r * rb..(r + 1) * rb], a);
+            if m <= 64 {
+                for (r, yv) in y[..m].iter_mut().enumerate() {
+                    *yv = dot_row(r);
+                }
+            } else {
+                y[..m].par_chunks_mut(8).enumerate().for_each(|(ci, ys)| {
+                    for (i, yv) in ys.iter_mut().enumerate() {
+                        *yv = dot_row(ci * 8 + i);
+                    }
+                });
+            }
+        });
+        return;
+    }
+    gemv_f32(ty, w, x, y, k, m)
+}
+
+/// Batched `gemv`: `ys[t*m + r] = dot(W row r, xs[t*k..])` for `n` activation vectors. Each weight row is read from
+/// memory once and reused for all `n` tokens (it stays in L1), so prefill stops re-streaming the weights per token.
+pub fn gemm(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usize, n: usize) {
+    if n == 1 {
+        return gemv(ty, w, xs, ys, k, m);
+    }
+    let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
+    assert!(w.len() >= rb * m && ys.len() >= n * m && xs.len() >= n * k);
+    let mut rt = vec![0f32; m * n]; // [row][token], so a chunk of rows is contiguous
+    let q8 = crate::q8::enabled() && crate::q8::supported(ty) && k % 32 == 0;
+    let acts: Vec<crate::q8::Q8Act> = if q8 {
+        (0..n)
+            .map(|t| {
+                let mut a = crate::q8::Q8Act::default();
+                a.quantize(&xs[t * k..(t + 1) * k]);
+                a
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let rows = |r0: usize, out: &mut [f32]| {
+        for (i, o) in out.chunks_exact_mut(n).enumerate() {
+            let row = &w[(r0 + i) * rb..(r0 + i + 1) * rb];
+            for (t, ov) in o.iter_mut().enumerate() {
+                *ov = if q8 {
+                    crate::q8::row_dot_q8(ty, row, &acts[t])
+                } else {
+                    row_dot(ty, row, &xs[t * k..(t + 1) * k])
+                };
+            }
+        }
+    };
+    const RC: usize = 4;
+    rt.par_chunks_mut(RC * n).enumerate().for_each(|(ci, out)| rows(ci * RC, out));
+    for r in 0..m {
+        for t in 0..n {
+            ys[t * m + r] = rt[r * n + t];
+        }
+    }
+}
+
+/// Same as `gemv` but always with f32 activations (the reference path).
+pub fn gemv_f32(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize) {
     let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
     assert!(w.len() >= rb * m && y.len() >= m && x.len() >= k);
     let x = &x[..k];
@@ -578,7 +645,7 @@ mod tests {
             let w = random_rows(ty, k, m, &mut rng);
             let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
             let mut y = vec![0f32; m];
-            gemv(ty, &w, &x, &mut y, k, m);
+            gemv_f32(ty, &w, &x, &mut y, k, m);
             let rb = ty.row_bytes(k).unwrap();
             for r in 0..m {
                 let mut row = vec![0f32; k];
@@ -590,6 +657,45 @@ mod tests {
             let scalar: Vec<f32> = (0..m).map(|r| row_dot_scalar(ty, &w[r * rb..(r + 1) * rb], &x)).collect();
             for r in 0..m {
                 assert!((scalar[r] - y[r]).abs() < 1e-2 * (1.0 + y[r].abs()), "{:?} scalar vs avx2", ty);
+            }
+        }
+    }
+
+    #[test]
+    fn q8_path_close_to_f32_path() {
+        let mut rng = Lcg(7);
+        for ty in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q6K] {
+            let (k, m) = (1024usize, 41usize);
+            let w = random_rows(ty, k, m, &mut rng);
+            let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
+            let (mut y, mut yr) = (vec![0f32; m], vec![0f32; m]);
+            gemv(ty, &w, &x, &mut y, k, m);
+            gemv_f32(ty, &w, &x, &mut yr, k, m);
+            let rb = ty.row_bytes(k).unwrap();
+            for r in 0..m {
+                let mut row = vec![0f32; k];
+                dequantize_row(ty, &w[r * rb..(r + 1) * rb], &mut row, k);
+                let tol = 8e-3 * (1.0 + row.iter().zip(&x).map(|(a, b)| (a * b).abs()).sum::<f32>());
+                assert!((yr[r] - y[r]).abs() < tol, "{:?} row {r}: f32 {} q8 {}", ty, yr[r], y[r]);
+            }
+        }
+    }
+
+    #[test]
+    fn gemm_matches_gemv() {
+        let mut rng = Lcg(99);
+        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q5K, GgmlType::F16] {
+            let (k, m, n) = (512usize, 70usize, 5usize);
+            let w = random_rows(ty, k, m, &mut rng);
+            let xs: Vec<f32> = (0..k * n).map(|_| rng.f()).collect();
+            let mut y = vec![0f32; m * n];
+            gemm(ty, &w, &xs, &mut y, k, m, n);
+            for t in 0..n {
+                let mut yr = vec![0f32; m];
+                gemv(ty, &w, &xs[t * k..(t + 1) * k], &mut yr, k, m);
+                for r in 0..m {
+                    assert!((y[t * m + r] - yr[r]).abs() < 1e-3 * (1.0 + yr[r].abs()), "{:?} t{t} r{r}", ty);
+                }
             }
         }
     }

@@ -1,6 +1,6 @@
 use crate::config::{LayerKind, ModelConfig};
 use crate::exec::{EngineError, Executor, Out};
-use ocak_cpu::{gemv, ops};
+use ocak_cpu::{gemm, gemv, ops};
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
 use std::sync::Arc;
@@ -652,6 +652,211 @@ impl CpuExec {
         }
     }
 
+    /// True when `forward_batch` can use the batched dense path: every layer is plain full attention with a dense FFN,
+    /// no per-layer embeddings, no multi-section rope, no pending image / embedding.
+    fn batchable(&self) -> bool {
+        let c = &self.cfg;
+        self.pending_embd.is_none()
+            && self.pending_image.is_none()
+            && c.rope_sections.is_none()
+            && c.moe.is_none()
+            && self.ple_tok.is_none()
+            && !self.layers.is_empty()
+            && self.layers.iter().all(|l| {
+                l.ple.is_none()
+                    && l.router.is_none()
+                    && matches!(
+                        &l.mixer,
+                        CpuMixer::FullAttn {
+                            writes_kv: true,
+                            gated_q: false,
+                            head_gate_w: None,
+                            ..
+                        }
+                    )
+            })
+    }
+
+    fn mm(&self, ti: &TensorInfo, xs: &[f32], ys: &mut [f32], n: usize) {
+        gemm(ti.ty, self.g.tensor_data(ti), xs, ys, ti.n_cols(), ti.n_rows(), n);
+    }
+
+    /// Runs `tokens` (at most a few dozen) through all layers together: each weight matrix is read once for the whole
+    /// batch (`gemm`) instead of once per token. Norms, rope, KV writes and attention stay per token. Returns the
+    /// hidden state of the last token.
+    fn run_layers_batched(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32]) -> Result<Vec<f32>, EngineError> {
+        use rayon::prelude::*;
+        let n = tokens.len();
+        let e = self.cfg.n_embd;
+        let mut x = vec![0f32; n * e];
+        {
+            let rb = self.embd.row_bytes();
+            let data = self.g.tensor_data(&self.embd);
+            for (t, &tok) in tokens.iter().enumerate() {
+                let r = tok as usize;
+                if r >= self.embd.n_rows() {
+                    return Err(EngineError::Backend(format!("token {tok} out of range")));
+                }
+                let xt = &mut x[t * e..(t + 1) * e];
+                dequantize_row(self.embd.ty, &data[r * rb..(r + 1) * rb], xt, e);
+                if self.cfg.embd_scale != 1.0 {
+                    let sc = self.cfg.embd_scale;
+                    xt.iter_mut().for_each(|v| *v *= sc);
+                }
+            }
+        }
+        let c = self.cfg.clone();
+        let ff = c.n_ff;
+        let mut xn = vec![0f32; n * e];
+        let mut o = vec![0f32; n * e];
+        let mut gate_ff = vec![0f32; n * ff];
+        let mut up_ff = vec![0f32; n * ff];
+        let mut act_ff = vec![0f32; n * ff];
+        for li in 0..c.n_layer {
+            for t in 0..n {
+                let (xt, nt) = (&x[t * e..(t + 1) * e], &mut xn[t * e..(t + 1) * e]);
+                if c.pre_norms {
+                    ops::rms_norm(xt, &self.layers[li].attn_norm, nt, c.eps);
+                } else {
+                    nt.copy_from_slice(xt);
+                }
+            }
+            let CpuMixer::FullAttn {
+                wq,
+                wk,
+                wv,
+                wo,
+                bq,
+                bk,
+                bv,
+                q_norm,
+                k_norm,
+                n_head_kv,
+                head_dim,
+                n_head,
+                n_rot,
+                kv_layer_idx,
+                sliding_window,
+                rope_base,
+                use_rope_factors,
+                ..
+            } = &self.layers[li].mixer
+            else {
+                unreachable!("checked by batchable()")
+            };
+            let (hd, n_h, n_kv) = (*head_dim, *n_head, *n_head_kv);
+            let (q_dim, kv_dim) = (n_h * hd, n_kv * hd);
+            let mut q = vec![0f32; n * q_dim];
+            let mut k = vec![0f32; n * kv_dim];
+            let mut v = vec![0f32; n * kv_dim];
+            self.mm(wq, &xn, &mut q, n);
+            self.mm(wk, &xn, &mut k, n);
+            self.mm(wv, &xn, &mut v, n);
+            let rf = if *use_rope_factors { self.rope_factors.as_deref() } else { None };
+            let off = *kv_layer_idx * self.layer_stride;
+            for t in 0..n {
+                let (qt, kt, vt) = (
+                    &mut q[t * q_dim..(t + 1) * q_dim],
+                    &mut k[t * kv_dim..(t + 1) * kv_dim],
+                    &mut v[t * kv_dim..(t + 1) * kv_dim],
+                );
+                if let Some(b) = bq {
+                    ops::add(qt, b);
+                }
+                if let Some(b) = bk {
+                    ops::add(kt, b);
+                }
+                if let Some(b) = bv {
+                    ops::add(vt, b);
+                }
+                if let Some(qn) = q_norm {
+                    if qn.len() == qt.len() && n_h > 1 {
+                        let l = qt.len();
+                        ops::rms_norm_heads(qt, qn, 1, l, c.eps);
+                    } else {
+                        ops::rms_norm_heads(qt, qn, n_h, hd, c.eps);
+                    }
+                }
+                if let Some(kn) = k_norm {
+                    if kn.len() == kt.len() && n_kv > 1 {
+                        let l = kt.len();
+                        ops::rms_norm_heads(kt, kn, 1, l, c.eps);
+                    } else {
+                        ops::rms_norm_heads(kt, kn, n_kv, hd, c.eps);
+                    }
+                }
+                if c.arch == "gemma4" {
+                    ops::rms_norm_heads(vt, &vec![1.0; hd], n_kv, hd, c.eps);
+                }
+                let rope_pos = (pos0 + t) as i64 + self.rope_delta;
+                ops::rope_ext(qt, rf, n_h, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
+                ops::rope_ext(kt, rf, n_kv, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
+                ops::kv_write(kt, vt, &mut self.kv, off, page_table, pos0 + t, kv_dim);
+            }
+            // Every key / value of the batch is in the cache; token t attends to positions <= pos0 + t.
+            let mut attn = vec![0f32; n * q_dim];
+            let kv = &self.kv;
+            attn.par_chunks_mut(q_dim).enumerate().for_each(|(t, at)| {
+                ops::attention_swa_cap_vis(
+                    &q[t * q_dim..(t + 1) * q_dim],
+                    kv,
+                    off,
+                    page_table,
+                    at,
+                    n_h,
+                    n_kv,
+                    hd,
+                    pos0 + t,
+                    0,
+                    *sliding_window,
+                    c.attn_softcap,
+                );
+            });
+            self.mm(wo, &attn, &mut o, n);
+            let layer = &self.layers[li];
+            for t in 0..n {
+                let ot = &mut o[t * e..(t + 1) * e];
+                if let Some(pan) = &layer.post_attn_norm {
+                    let tmp = ot.to_vec();
+                    ops::rms_norm(&tmp, pan, ot, c.eps);
+                }
+                let xt = &mut x[t * e..(t + 1) * e];
+                ops::add(xt, ot);
+                let nt = &mut xn[t * e..(t + 1) * e];
+                if c.pre_norms {
+                    ops::rms_norm(xt, &layer.ffn_norm, nt, c.eps);
+                } else {
+                    nt.copy_from_slice(xt);
+                }
+            }
+            self.mm(&layer.gate, &xn, &mut gate_ff, n);
+            self.mm(&layer.up, &xn, &mut up_ff, n);
+            for t in 0..n {
+                let r = t * ff..(t + 1) * ff;
+                if c.act_gelu {
+                    ops::geglu(&gate_ff[r.clone()], &up_ff[r.clone()], &mut act_ff[r]);
+                } else {
+                    ops::swiglu(&gate_ff[r.clone()], &up_ff[r.clone()], &mut act_ff[r]);
+                }
+            }
+            self.mm(&layer.down, &act_ff, &mut o, n);
+            let sc = c.layer_out_scale.get(li).copied().unwrap_or(1.0);
+            for t in 0..n {
+                let ot = &mut o[t * e..(t + 1) * e];
+                if let Some(pfn) = &layer.post_ffw_norm {
+                    let tmp = ot.to_vec();
+                    ops::rms_norm(&tmp, pfn, ot, c.eps);
+                }
+                let xt = &mut x[t * e..(t + 1) * e];
+                ops::add(xt, ot);
+                if sc != 1.0 {
+                    xt.iter_mut().for_each(|v| *v *= sc);
+                }
+            }
+        }
+        Ok(x[(n - 1) * e..].to_vec())
+    }
+
     /// Final norm and logits of the last hidden state `x`.
     fn finish(&mut self, x: &[f32], out: Out) {
         let c = &self.cfg;
@@ -784,6 +989,31 @@ impl Executor for CpuExec {
             false,
         )?;
         self.finish(&x, out);
+        Ok(())
+    }
+
+    fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        const CHUNK: usize = 32;
+        if tokens.len() < 2 || std::env::var_os("OCAK_CPU_NO_BATCH").is_some() || !self.batchable() {
+            for (i, &tok) in tokens.iter().enumerate() {
+                let is_last = i + 1 == tokens.len();
+                self.forward(
+                    tok,
+                    pos0 + i,
+                    page_table,
+                    Out {
+                        logits: is_last && out.logits,
+                        hidden: is_last && out.hidden,
+                    },
+                )?;
+            }
+            return Ok(());
+        }
+        let mut last = Vec::new();
+        for (ci, chunk) in tokens.chunks(CHUNK).enumerate() {
+            last = self.run_layers_batched(chunk, pos0 + ci * CHUNK, page_table)?;
+        }
+        self.finish(&last, out);
         Ok(())
     }
 
