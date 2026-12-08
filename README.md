@@ -54,22 +54,25 @@ Other architectures can be served through a managed `llama-server` bridge.
 
 ## Performance
 
-RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` (decode measured
-after the 512-token prompt; full tables, HIP numbers and method in
+RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` with the defaults
+(MTP and prompt lookup on; decode measured after the 512-token prompt; full tables, HIP numbers and method in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 
 | Model | Size | Prefill (tok/s) | Decode (tok/s) |
 | :--- | ---: | ---: | ---: |
-| LFM3-1.7B Q6_K | 1.5 GB | 3785 | 181 |
-| MiniCPM5-2B Q4_K_M | 1.5 GB | 2780 | 160 |
-| Qwen3.5-4B Q4_K_M | 2.6 GB | 2030 | 125 |
-| Ornith-1.5-9B Q4_K_M (with MTP) | 5.4 GB | 1001 | 113 |
-| Qwen3.8-27B UD-IQ2_S | 7.8 GB | 306 | 36 |
-| Xing4.0-29B-A4B IQ3_XXS (MoE) | 10.8 GB | 985 | 42 |
+| LFM3-1.7B Q6_K | 1.5 GB | 4646 | 191 |
+| MiniCPM5-2B Q4_K_M | 1.5 GB | 3268 | 180 |
+| Qwen3.5-4B Q4_K_M | 2.6 GB | 2066 | 128 |
+| Ornith-1.5-9B Q4_K_M (with MTP) | 5.4 GB | 1075 | 120 |
+| Qwen3.8-27B UD-IQ2_S | 7.8 GB | 311 | 42 |
+| Xing4.0-29B-A4B IQ3_XXS (MoE) | 10.8 GB | 963 | 49 |
 
-Against llama.cpp's Vulkan backend on the same card, Ocak is 5-27% faster on the Qwen3.5-family
-hybrid models (Qwen3.8-27B: 306 vs 243 tok/s prefill, 36 vs 29 tok/s decode), about level on
-small-model decode, and 10-18% behind on small dense models' prefill.
+Against llama.cpp's Vulkan backend on the same card (same-session numbers, speculative decoding off; see
+[docs/COMPARISON.md](docs/COMPARISON.md)), Ocak's prefill is 6-18% faster on the Qwen3.5-family hybrid
+models that fit in VRAM (Qwen3.8-27B IQ2_S: 309 vs 261 tok/s prefill, 37 vs 30 tok/s decode), decode is
+within about 7% either way on small models, and prefill is 3-15% behind on small dense models. Models that nearly fill a
+12 GB card (Qwen3.8-27B Q2_K always, RVN when the desktop uses more VRAM) keep some layers in host
+memory and can decode slower than llama.cpp there; the comparison page explains why.
 
 ## Quickstart
 
