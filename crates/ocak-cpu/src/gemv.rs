@@ -439,9 +439,9 @@ pub fn row_dot(ty: GgmlType, w: &[u8], x: &[f32]) -> f32 {
 }
 
 /// y[r] = dot(W row r, x) for r in 0..m. `w` holds m rows of `row_bytes(k)` bytes.
-/// Q2_K/Q3_K/Q4_0/Q5_0/Q8_0/Q4_K/Q5_K/Q6_K use integer dots against a Q8-quantised `x` (AVX2; `OCAK_CPU_Q8=0` turns it off).
+/// Every quantised type (all but F32/F16/BF16) uses integer dots against a Q8-quantised `x` (AVX2; `OCAK_CPU_Q8=0` turns it off).
 pub fn gemv(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize) {
-    if crate::q8::enabled() && crate::q8::supported(ty) && k % 32 == 0 {
+    if crate::q8::enabled() && crate::q8::supported(ty) && k.is_multiple_of(32) {
         let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
         assert!(w.len() >= rb * m && y.len() >= m && x.len() >= k);
         crate::q8::with_quantized(&x[..k], |a| {
@@ -472,7 +472,7 @@ pub fn gemm(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usi
     let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
     assert!(w.len() >= rb * m && ys.len() >= n * m && xs.len() >= n * k);
     let mut rt = vec![0f32; m * n]; // [row][token], so a chunk of rows is contiguous
-    let q8 = crate::q8::enabled() && crate::q8::supported(ty) && k % 32 == 0;
+    let q8 = crate::q8::enabled() && crate::q8::supported(ty) && k.is_multiple_of(32);
     let acts: Vec<crate::q8::Q8Act> = if q8 {
         (0..n)
             .map(|t| {
