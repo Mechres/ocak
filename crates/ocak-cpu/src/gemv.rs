@@ -439,7 +439,7 @@ pub fn row_dot(ty: GgmlType, w: &[u8], x: &[f32]) -> f32 {
 }
 
 /// y[r] = dot(W row r, x) for r in 0..m. `w` holds m rows of `row_bytes(k)` bytes.
-/// Q4_0/Q8_0/Q4_K/Q6_K use integer dots against a Q8-quantised `x` (AVX2; `OCAK_CPU_Q8=0` turns it off).
+/// Q4_0/Q5_0/Q8_0/Q4_K/Q5_K/Q6_K use integer dots against a Q8-quantised `x` (AVX2; `OCAK_CPU_Q8=0` turns it off).
 pub fn gemv(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize) {
     if crate::q8::enabled() && crate::q8::supported(ty) && k % 32 == 0 {
         let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
@@ -664,7 +664,14 @@ mod tests {
     #[test]
     fn q8_path_close_to_f32_path() {
         let mut rng = Lcg(7);
-        for ty in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q6K] {
+        for ty in [
+            GgmlType::Q4_0,
+            GgmlType::Q5_0,
+            GgmlType::Q8_0,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+        ] {
             let (k, m) = (1024usize, 41usize);
             let w = random_rows(ty, k, m, &mut rng);
             let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();

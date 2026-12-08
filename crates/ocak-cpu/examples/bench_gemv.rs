@@ -10,6 +10,8 @@ fn main() {
         (GgmlType::Q6K, vec![208]),
         (GgmlType::Q8_0, vec![0]),
         (GgmlType::Q4_0, vec![0]),
+        (GgmlType::Q5_0, vec![0]),
+        (GgmlType::Q5K, vec![0usize, 2]),
     ] {
         for m in [4096usize, 32768] {
             let (_, bb) = ty.block().unwrap();

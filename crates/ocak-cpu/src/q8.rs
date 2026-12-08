@@ -55,7 +55,11 @@ pub fn with_quantized<R>(x: &[f32], f: impl FnOnce(&Q8Act) -> R) -> R {
 
 /// Types with an integer kernel (row length must be a multiple of 32; K-quants already need 256).
 pub fn supported(ty: GgmlType) -> bool {
-    cfg!(target_arch = "x86_64") && matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4K | GgmlType::Q6K)
+    cfg!(target_arch = "x86_64")
+        && matches!(
+            ty,
+            GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+        )
 }
 
 #[inline]
@@ -168,6 +172,63 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_q5_0(w: &[u8], a: &Q8Act) -> f32 {
+        let mask = _mm_set1_epi8(0x0F);
+        let sixteen = _mm256_set1_epi8(16);
+        let bits = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+        let sel = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+        );
+        let mut acc = _mm256_setzero_ps();
+        for (b, blk) in w.chunks_exact(22).enumerate() {
+            let dw = h(blk, 0);
+            let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+            let q = _mm_loadu_si128(blk.as_ptr().add(6) as *const __m128i);
+            let lo = _mm_and_si128(q, mask);
+            let hi = _mm_and_si128(_mm_srli_epi16::<4>(q), mask);
+            let nib = _mm256_set_m128i(hi, lo);
+            let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(qh as i32), sel);
+            let set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bits), bits);
+            let wv = _mm256_sub_epi8(_mm256_or_si256(nib, _mm256_and_si256(set, sixteen)), sixteen);
+            let xv = ld(a.qs.as_ptr().add(b * 32) as *const u8);
+            let p = _mm256_cvtepi32_ps(dot_i8_i8(wv, xv));
+            acc = _mm256_fmadd_ps(p, _mm256_set1_ps(dw * a.d[b]), acc);
+        }
+        hsum_ps(acc)
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_q5k(w: &[u8], a: &Q8Act) -> f32 {
+        let mask = _mm256_set1_epi8(0x0F);
+        let sixteen = _mm256_set1_epi8(16);
+        let mut acc = _mm256_setzero_ps();
+        let mut minacc = 0f32;
+        for (sb, blk) in w.chunks_exact(176).enumerate() {
+            let (d, dmin) = (h(blk, 0), h(blk, 2));
+            let scales = &blk[4..16];
+            let qh = ld(blk.as_ptr().add(16));
+            for g in 0..4 {
+                let q = ld(blk.as_ptr().add(48 + g * 32));
+                let m1b = _mm256_set1_epi8((1u8 << (2 * g)) as i8);
+                let m2b = _mm256_set1_epi8((2u8 << (2 * g)) as i8);
+                let h1 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, m1b), m1b), sixteen);
+                let h2 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, m2b), m2b), sixteen);
+                let lo = _mm256_or_si256(_mm256_and_si256(q, mask), h1);
+                let hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(q), mask), h2);
+                let b0 = sb * 8 + 2 * g;
+                let (sc1, m1) = get_scale_min_k4(2 * g, scales);
+                let (sc2, m2) = get_scale_min_k4(2 * g + 1, scales);
+                let p0 = _mm256_cvtepi32_ps(dot_u8_i8(lo, ld(a.qs.as_ptr().add(b0 * 32) as *const u8)));
+                let p1 = _mm256_cvtepi32_ps(dot_u8_i8(hi, ld(a.qs.as_ptr().add((b0 + 1) * 32) as *const u8)));
+                acc = _mm256_fmadd_ps(p0, _mm256_set1_ps(d * sc1 as f32 * a.d[b0]), acc);
+                acc = _mm256_fmadd_ps(p1, _mm256_set1_ps(d * sc2 as f32 * a.d[b0 + 1]), acc);
+                minacc += dmin * (m1 as f32 * a.d[b0] * a.sum[b0] as f32 + m2 as f32 * a.d[b0 + 1] * a.sum[b0 + 1] as f32);
+            }
+        }
+        hsum_ps(acc) - minacc
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_q6k(w: &[u8], a: &Q8Act) -> f32 {
         let m4 = _mm256_set1_epi8(0x0F);
         let m3 = _mm256_set1_epi8(0x03);
@@ -225,7 +286,9 @@ pub fn row_dot_q8(ty: GgmlType, w: &[u8], a: &Q8Act) -> f32 {
         match ty {
             GgmlType::Q8_0 => avx2::dot_q8_0(w, a),
             GgmlType::Q4_0 => avx2::dot_q4_0(w, a),
+            GgmlType::Q5_0 => avx2::dot_q5_0(w, a),
             GgmlType::Q4K => avx2::dot_q4k(w, a),
+            GgmlType::Q5K => avx2::dot_q5k(w, a),
             GgmlType::Q6K => avx2::dot_q6k(w, a),
             _ => unreachable!(),
         }
