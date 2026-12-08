@@ -560,6 +560,7 @@ mod tests {
             GgmlType::Q2K => &[80, 82],
             GgmlType::Q3K => &[108],
             GgmlType::Q6K => &[208],
+            GgmlType::PTQ1_0 => &[26],
             GgmlType::IQ2XXS
             | GgmlType::IQ2XS
             | GgmlType::IQ2S
@@ -680,6 +681,12 @@ mod tests {
             GgmlType::IQ2S,
             GgmlType::IQ3XXS,
             GgmlType::IQ3S,
+            GgmlType::Q4_1,
+            GgmlType::Q5_1,
+            GgmlType::NVFP4,
+            GgmlType::PTQ1_0,
+            GgmlType::IQ1S,
+            GgmlType::IQ1M,
         ] {
             let (k, m) = (1024usize, 41usize);
             let w = random_rows(ty, k, m, &mut rng);
