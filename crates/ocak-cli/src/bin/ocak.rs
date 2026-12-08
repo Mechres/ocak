@@ -61,7 +61,7 @@ enum Cmd {
     },
     /// Dump the logits after prefilling prefixes (25/50/75/100%) of a text file, for comparing KV cache variants
     KvProbe {
-        /// vk (default) or hip
+        /// vk (default), hip or cpu
         #[arg(long, default_value = "vk")]
         backend: String,
         #[arg(long)]
@@ -467,7 +467,8 @@ async fn async_main() -> Result<()> {
             let bk = match backend.as_str() {
                 "hip" => BackendKind::Hip,
                 "vk" | "vulkan" => BackendKind::Vulkan,
-                other => anyhow::bail!("unknown backend {other:?} (expected vk or hip)"),
+                "cpu" => BackendKind::CpuAvx2,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
             };
             let mut eng = NativeEngine::load(
                 &model,
