@@ -66,6 +66,13 @@ pub fn supported(ty: GgmlType) -> bool {
                 | GgmlType::Q6K
                 | GgmlType::Q2K
                 | GgmlType::Q3K
+                | GgmlType::IQ4NL
+                | GgmlType::IQ4XS
+                | GgmlType::IQ2XXS
+                | GgmlType::IQ2XS
+                | GgmlType::IQ2S
+                | GgmlType::IQ3XXS
+                | GgmlType::IQ3S
         )
 }
 
@@ -318,6 +325,202 @@ mod avx2 {
         hsum_ps(acc)
     }
 
+    /// 32 sign bits (bit e = element e) -> 32 bytes of +1 / -1.
+    #[inline(always)]
+    unsafe fn signs_pm1(bits: u32) -> __m256i {
+        let bitmask = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+        let sel = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+        );
+        let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(bits as i32), sel);
+        let neg = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bitmask), bitmask);
+        _mm256_or_si256(neg, _mm256_set1_epi8(1))
+    }
+
+    /// One 32-element sub-block of a grid type: unsigned grid bytes `g`, sign bits, integer scales for the two 16-element
+    /// halves, quantised activation block `bi`. Returns 8 f32 partial sums already multiplied by `k * a.d[bi]`.
+    #[inline(always)]
+    unsafe fn grid_block(g: __m256i, sign_bits: u32, sc: __m256i, k: f32, a: &Q8Act, bi: usize) -> __m256 {
+        let xv = ld(a.qs.as_ptr().add(bi * 32) as *const u8);
+        let xs = _mm256_sign_epi8(xv, signs_pm1(sign_bits));
+        let p = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(g, xs), sc));
+        _mm256_mul_ps(p, _mm256_set1_ps(k * a.d[bi]))
+    }
+
+    #[inline(always)]
+    unsafe fn ld_u64x4(v: &[u64; 4]) -> __m256i {
+        _mm256_loadu_si256(v.as_ptr() as *const __m256i)
+    }
+
+    #[inline(always)]
+    unsafe fn ld_u32x8(v: &[u32; 8]) -> __m256i {
+        _mm256_loadu_si256(v.as_ptr() as *const __m256i)
+    }
+
+    #[inline(always)]
+    fn sign_u32(t: &[u8; 128], i: [u32; 4]) -> u32 {
+        t[i[0] as usize] as u32 | (t[i[1] as usize] as u32) << 8 | (t[i[2] as usize] as u32) << 16 | (t[i[3] as usize] as u32) << 24
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq2xxs(w: &[u8], a: &Q8Act) -> f32 {
+        use ocak_gguf::iq_tables::{IQ2XXS_GRID, KSIGNS_IQ2XS};
+        let grid: &[u64; 256] = &IQ2XXS_GRID;
+        let ks: &[u8; 128] = &KSIGNS_IQ2XS;
+        let mut acc = _mm256_setzero_ps();
+        for (sb, blk) in w.chunks_exact(66).enumerate() {
+            let d = h(blk, 0);
+            for ib in 0..8 {
+                let a0 = u32::from_le_bytes(blk[2 + ib * 8..6 + ib * 8].try_into().unwrap());
+                let a1 = u32::from_le_bytes(blk[6 + ib * 8..10 + ib * 8].try_into().unwrap());
+                let g = [
+                    grid[(a0 & 0xFF) as usize],
+                    grid[((a0 >> 8) & 0xFF) as usize],
+                    grid[((a0 >> 16) & 0xFF) as usize],
+                    grid[(a0 >> 24) as usize],
+                ];
+                let sg = sign_u32(ks, [a1 & 127, (a1 >> 7) & 127, (a1 >> 14) & 127, (a1 >> 21) & 127]);
+                let s = (1 + 2 * (a1 >> 28)) as i16;
+                acc = _mm256_add_ps(acc, grid_block(ld_u64x4(&g), sg, scale_pair(s, s), d * 0.125, a, sb * 8 + ib));
+            }
+        }
+        hsum_ps(acc)
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq2xs(w: &[u8], a: &Q8Act) -> f32 {
+        use ocak_gguf::iq_tables::{IQ2XS_GRID, KSIGNS_IQ2XS};
+        let grid: &[u64; 512] = &IQ2XS_GRID;
+        let ks: &[u8; 128] = &KSIGNS_IQ2XS;
+        let mut acc = _mm256_setzero_ps();
+        for (sb, blk) in w.chunks_exact(74).enumerate() {
+            let d = h(blk, 0);
+            let scales = &blk[66..74];
+            for ib in 0..8 {
+                let q = |l: usize| u16::from_le_bytes([blk[2 + 2 * (4 * ib + l)], blk[3 + 2 * (4 * ib + l)]]) as u32;
+                let g = [
+                    grid[(q(0) & 511) as usize],
+                    grid[(q(1) & 511) as usize],
+                    grid[(q(2) & 511) as usize],
+                    grid[(q(3) & 511) as usize],
+                ];
+                let sg = sign_u32(ks, [q(0) >> 9, q(1) >> 9, q(2) >> 9, q(3) >> 9]);
+                let sc = scale_pair((1 + 2 * (scales[ib] & 0xF)) as i16, (1 + 2 * (scales[ib] >> 4)) as i16);
+                acc = _mm256_add_ps(acc, grid_block(ld_u64x4(&g), sg, sc, d * 0.125, a, sb * 8 + ib));
+            }
+        }
+        hsum_ps(acc)
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq2s(w: &[u8], a: &Q8Act) -> f32 {
+        use ocak_gguf::iq_tables::IQ2S_GRID;
+        let grid: &[u64; 1024] = &IQ2S_GRID;
+        let mut acc = _mm256_setzero_ps();
+        for (sb, blk) in w.chunks_exact(82).enumerate() {
+            let d = h(blk, 0);
+            let (qs, signs, qh, scales) = (&blk[2..34], &blk[34..66], &blk[66..74], &blk[74..82]);
+            for ib in 0..8 {
+                let gi = |l: usize| (qs[ib * 4 + l] as usize) | (((qh[ib] as usize) << (8 - 2 * l)) & 0x300);
+                let g = [grid[gi(0)], grid[gi(1)], grid[gi(2)], grid[gi(3)]];
+                let sg = u32::from_le_bytes(signs[ib * 4..ib * 4 + 4].try_into().unwrap());
+                let sc = scale_pair((1 + 2 * (scales[ib] & 0xF)) as i16, (1 + 2 * (scales[ib] >> 4)) as i16);
+                acc = _mm256_add_ps(acc, grid_block(ld_u64x4(&g), sg, sc, d * 0.125, a, sb * 8 + ib));
+            }
+        }
+        hsum_ps(acc)
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq3xxs(w: &[u8], a: &Q8Act) -> f32 {
+        use ocak_gguf::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
+        let grid: &[u32; 256] = &IQ3XXS_GRID;
+        let ks: &[u8; 128] = &KSIGNS_IQ2XS;
+        let mut acc = _mm256_setzero_ps();
+        for (sb, blk) in w.chunks_exact(98).enumerate() {
+            let d = h(blk, 0);
+            for ib in 0..8 {
+                let aux = u32::from_le_bytes(blk[66 + ib * 4..70 + ib * 4].try_into().unwrap());
+                let qs = &blk[2 + ib * 8..10 + ib * 8];
+                let mut g = [0u32; 8];
+                for i in 0..8 {
+                    g[i] = grid[qs[i] as usize];
+                }
+                let sg = sign_u32(ks, [aux & 127, (aux >> 7) & 127, (aux >> 14) & 127, (aux >> 21) & 127]);
+                let s = (1 + 2 * (aux >> 28)) as i16;
+                acc = _mm256_add_ps(acc, grid_block(ld_u32x8(&g), sg, scale_pair(s, s), d * 0.25, a, sb * 8 + ib));
+            }
+        }
+        hsum_ps(acc)
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq3s(w: &[u8], a: &Q8Act) -> f32 {
+        use ocak_gguf::iq_tables::IQ3S_GRID;
+        let grid: &[u32; 512] = &IQ3S_GRID;
+        let mut acc = _mm256_setzero_ps();
+        for (sb, blk) in w.chunks_exact(110).enumerate() {
+            let d = h(blk, 0);
+            for ib in 0..8 {
+                let qs = &blk[2 + ib * 8..10 + ib * 8];
+                let qh = blk[66 + ib] as usize;
+                let mut g = [0u32; 8];
+                for l in 0..4 {
+                    g[2 * l] = grid[(qs[2 * l] as usize) | ((qh << (8 - 2 * l)) & 256)];
+                    g[2 * l + 1] = grid[(qs[2 * l + 1] as usize) | ((qh << (7 - 2 * l)) & 256)];
+                }
+                let sg = u32::from_le_bytes(blk[74 + ib * 4..78 + ib * 4].try_into().unwrap());
+                let nib = if ib % 2 == 0 {
+                    blk[106 + ib / 2] & 0xF
+                } else {
+                    blk[106 + ib / 2] >> 4
+                };
+                let s = (1 + 2 * nib) as i16;
+                acc = _mm256_add_ps(acc, grid_block(ld_u32x8(&g), sg, scale_pair(s, s), d, a, sb * 8 + ib));
+            }
+        }
+        hsum_ps(acc)
+    }
+
+    #[inline(always)]
+    unsafe fn iq4_values(q: __m128i) -> __m256i {
+        let lut = _mm_loadu_si128(ocak_gguf::iq_tables::KVALUES_IQ4NL.as_ptr() as *const __m128i);
+        let mask = _mm_set1_epi8(0x0F);
+        let lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, mask));
+        let hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(q), mask));
+        _mm256_set_m128i(hi, lo)
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq4nl(w: &[u8], a: &Q8Act) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        for (b, blk) in w.chunks_exact(18).enumerate() {
+            let wv = iq4_values(_mm_loadu_si128(blk.as_ptr().add(2) as *const __m128i));
+            let xv = ld(a.qs.as_ptr().add(b * 32) as *const u8);
+            let p = _mm256_cvtepi32_ps(dot_i8_i8(wv, xv));
+            acc = _mm256_fmadd_ps(p, _mm256_set1_ps(h(blk, 0) * a.d[b]), acc);
+        }
+        hsum_ps(acc)
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq4xs(w: &[u8], a: &Q8Act) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        for (sb, blk) in w.chunks_exact(136).enumerate() {
+            let d = h(blk, 0);
+            let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+            for ib in 0..8 {
+                let ls = (((blk[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) as i32) | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+                let wv = iq4_values(_mm_loadu_si128(blk.as_ptr().add(8 + ib * 16) as *const __m128i));
+                let bi = sb * 8 + ib;
+                let xv = ld(a.qs.as_ptr().add(bi * 32) as *const u8);
+                let p = _mm256_cvtepi32_ps(dot_i8_i8(wv, xv));
+                acc = _mm256_fmadd_ps(p, _mm256_set1_ps(d * (ls - 32) as f32 * a.d[bi]), acc);
+            }
+        }
+        hsum_ps(acc)
+    }
+
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_q6k(w: &[u8], a: &Q8Act) -> f32 {
         let m4 = _mm256_set1_epi8(0x0F);
@@ -382,6 +585,13 @@ pub fn row_dot_q8(ty: GgmlType, w: &[u8], a: &Q8Act) -> f32 {
             GgmlType::Q6K => avx2::dot_q6k(w, a),
             GgmlType::Q2K => avx2::dot_q2k(w, a),
             GgmlType::Q3K => avx2::dot_q3k(w, a),
+            GgmlType::IQ4NL => avx2::dot_iq4nl(w, a),
+            GgmlType::IQ4XS => avx2::dot_iq4xs(w, a),
+            GgmlType::IQ2XXS => avx2::dot_iq2xxs(w, a),
+            GgmlType::IQ2XS => avx2::dot_iq2xs(w, a),
+            GgmlType::IQ2S => avx2::dot_iq2s(w, a),
+            GgmlType::IQ3XXS => avx2::dot_iq3xxs(w, a),
+            GgmlType::IQ3S => avx2::dot_iq3s(w, a),
             _ => unreachable!(),
         }
     }
