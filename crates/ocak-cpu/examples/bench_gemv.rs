@@ -11,6 +11,8 @@ fn main() {
         (GgmlType::Q8_0, vec![0]),
         (GgmlType::Q4_0, vec![0]),
         (GgmlType::Q5_0, vec![0]),
+        (GgmlType::Q2K, vec![80usize, 82]),
+        (GgmlType::Q3K, vec![108usize]),
         (GgmlType::Q5K, vec![0usize, 2]),
     ] {
         for m in [4096usize, 32768] {
