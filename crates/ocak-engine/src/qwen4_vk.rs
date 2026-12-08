@@ -462,6 +462,14 @@ impl Qwen4VkExec {
             .map(|i| lbytes[i] / n_exp_total.max(1) as u64)
             .max()
             .unwrap_or(1);
+        // Smallest per-layer cache worth having. Decode with the VRAM budget set just above each size (9 layers resident,
+        // 31 cached, 12 GB RX 6700 XT, greedy, 120 tokens): no cache 34.5 tok/s, 8 slots 36.2, 13 slots 46.9, 18 slots
+        // 49.2, 25 slots 46.9-53.9 (31 slots 53.9). The knee is near 12; it used to be 24, which dropped the cache entirely
+        // for any `max_ctx` above about 20k. OCAK_QWEN4_MIN_SLOTS overrides it.
+        let min_slots = std::env::var("OCAK_QWEN4_MIN_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(12);
         let cached_plan = {
             let left = vram_budget.saturating_sub(resident_bytes);
             let slots = if n_host > 0 {
@@ -469,7 +477,8 @@ impl Qwen4VkExec {
             } else {
                 0
             };
-            (!cache_off && vram_budget < lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots >= 24).then(|| slots.min(128))
+            (!cache_off && vram_budget < lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots >= min_slots)
+                .then(|| slots.min(128))
         };
         eprintln!(
             "ocak: qwen4exp expert budgets: VRAM {} MiB, host-visible {} MiB; {n_host} of {n_l} layers fit host memory",
