@@ -736,6 +736,224 @@ mod avx2 {
         [hsum_ps(acc[0]), hsum_ps(acc[1]), hsum_ps(acc[2]), hsum_ps(acc[3])]
     }
 
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot4_q5_0(w: &[u8], a: [&Q8Act; 4]) -> [f32; 4] {
+        let mask = _mm_set1_epi8(0x0F);
+        let sixteen = _mm256_set1_epi8(16);
+        let bits = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+        let sel = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+        );
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for (b, blk) in w.chunks_exact(22).enumerate() {
+            let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+            let q = _mm_loadu_si128(blk.as_ptr().add(6) as *const __m128i);
+            let lo = _mm_and_si128(q, mask);
+            let hi = _mm_and_si128(_mm_srli_epi16::<4>(q), mask);
+            let nib = _mm256_set_m128i(hi, lo);
+            let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(qh as i32), sel);
+            let set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bits), bits);
+            let wv = _mm256_sub_epi8(_mm256_or_si256(nib, _mm256_and_si256(set, sixteen)), sixteen);
+            acc4_i8(&mut acc, wv, _mm256_sign_epi8(wv, wv), &a, b, h(blk, 0));
+        }
+        [hsum_ps(acc[0]), hsum_ps(acc[1]), hsum_ps(acc[2]), hsum_ps(acc[3])]
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot4_iq4nl(w: &[u8], a: [&Q8Act; 4]) -> [f32; 4] {
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for (b, blk) in w.chunks_exact(18).enumerate() {
+            let wv = iq4_values(_mm_loadu_si128(blk.as_ptr().add(2) as *const __m128i));
+            acc4_i8(&mut acc, wv, _mm256_sign_epi8(wv, wv), &a, b, h(blk, 0));
+        }
+        [hsum_ps(acc[0]), hsum_ps(acc[1]), hsum_ps(acc[2]), hsum_ps(acc[3])]
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot4_iq4xs(w: &[u8], a: [&Q8Act; 4]) -> [f32; 4] {
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for (sb, blk) in w.chunks_exact(136).enumerate() {
+            let d = h(blk, 0);
+            let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+            for ib in 0..8 {
+                let ls = (((blk[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) as i32) | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+                let wv = iq4_values(_mm_loadu_si128(blk.as_ptr().add(8 + ib * 16) as *const __m128i));
+                acc4_i8(&mut acc, wv, _mm256_sign_epi8(wv, wv), &a, sb * 8 + ib, d * (ls - 32) as f32);
+            }
+        }
+        [hsum_ps(acc[0]), hsum_ps(acc[1]), hsum_ps(acc[2]), hsum_ps(acc[3])]
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot4_q5k(w: &[u8], a: [&Q8Act; 4]) -> [f32; 4] {
+        let mask = _mm256_set1_epi8(0x0F);
+        let sixteen = _mm256_set1_epi8(16);
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut minacc = [0f32; 4];
+        for (sb, blk) in w.chunks_exact(176).enumerate() {
+            let (d, dmin) = (h(blk, 0), h(blk, 2));
+            let scales = &blk[4..16];
+            let qh = ld(blk.as_ptr().add(16));
+            for g in 0..4 {
+                let q = ld(blk.as_ptr().add(48 + g * 32));
+                let m1b = _mm256_set1_epi8((1u8 << (2 * g)) as i8);
+                let m2b = _mm256_set1_epi8((2u8 << (2 * g)) as i8);
+                let h1 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, m1b), m1b), sixteen);
+                let h2 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, m2b), m2b), sixteen);
+                let lo = _mm256_or_si256(_mm256_and_si256(q, mask), h1);
+                let hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(q), mask), h2);
+                let b0 = sb * 8 + 2 * g;
+                let (sc1, m1) = get_scale_min_k4(2 * g, scales);
+                let (sc2, m2) = get_scale_min_k4(2 * g + 1, scales);
+                for t in 0..4 {
+                    let at = a[t];
+                    let p0 = _mm256_cvtepi32_ps(dot_u8_i8(lo, ld(at.qs.as_ptr().add(b0 * 32) as *const u8)));
+                    let p1 = _mm256_cvtepi32_ps(dot_u8_i8(hi, ld(at.qs.as_ptr().add((b0 + 1) * 32) as *const u8)));
+                    acc[t] = _mm256_fmadd_ps(p0, _mm256_set1_ps(d * sc1 as f32 * at.d[b0]), acc[t]);
+                    acc[t] = _mm256_fmadd_ps(p1, _mm256_set1_ps(d * sc2 as f32 * at.d[b0 + 1]), acc[t]);
+                    minacc[t] += dmin * (m1 as f32 * at.d[b0] * at.sum[b0] as f32 + m2 as f32 * at.d[b0 + 1] * at.sum[b0 + 1] as f32);
+                }
+            }
+        }
+        [
+            hsum_ps(acc[0]) - minacc[0],
+            hsum_ps(acc[1]) - minacc[1],
+            hsum_ps(acc[2]) - minacc[2],
+            hsum_ps(acc[3]) - minacc[3],
+        ]
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot4_q2k(w: &[u8], a: [&Q8Act; 4]) -> [f32; 4] {
+        let m3 = _mm256_set1_epi8(3);
+        let ones = _mm256_set1_epi8(1);
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut macc = [_mm256_setzero_ps(); 4];
+        for (sb, blk) in w.chunks_exact(84).enumerate() {
+            let scales = &blk[0..16];
+            let (d, dmin) = (h(blk, 80), h(blk, 82));
+            for half in 0..2 {
+                let q = ld(blk.as_ptr().add(16 + half * 32));
+                for j in 0..4 {
+                    let it = half * 4 + j;
+                    let qv = _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128(2 * j as i32)), m3);
+                    let bi = sb * 8 + it;
+                    let (s0, s1) = (scales[2 * it], scales[2 * it + 1]);
+                    let dsc = scale_pair((s0 & 0xF) as i16, (s1 & 0xF) as i16);
+                    let msc = scale_pair((s0 >> 4) as i16, (s1 >> 4) as i16);
+                    for t in 0..4 {
+                        let xv = ld(a[t].qs.as_ptr().add(bi * 32) as *const u8);
+                        let dot = _mm256_madd_epi16(_mm256_maddubs_epi16(qv, xv), dsc);
+                        let sx = _mm256_madd_epi16(_mm256_maddubs_epi16(ones, xv), msc);
+                        acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(d * a[t].d[bi]), acc[t]);
+                        macc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sx), _mm256_set1_ps(dmin * a[t].d[bi]), macc[t]);
+                    }
+                }
+            }
+        }
+        [
+            hsum_ps(acc[0]) - hsum_ps(macc[0]),
+            hsum_ps(acc[1]) - hsum_ps(macc[1]),
+            hsum_ps(acc[2]) - hsum_ps(macc[2]),
+            hsum_ps(acc[3]) - hsum_ps(macc[3]),
+        ]
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot4_q3k(w: &[u8], a: [&Q8Act; 4]) -> [f32; 4] {
+        const KM1: u32 = 0x03030303;
+        const KM2: u32 = 0x0f0f0f0f;
+        let m3 = _mm256_set1_epi8(3);
+        let four = _mm256_set1_epi8(4);
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for (sb, blk) in w.chunks_exact(110).enumerate() {
+            let hm = ld(blk.as_ptr());
+            let mut aux = [
+                u32::from_le_bytes(blk[96..100].try_into().unwrap()),
+                u32::from_le_bytes(blk[100..104].try_into().unwrap()),
+                u32::from_le_bytes(blk[104..108].try_into().unwrap()),
+                0u32,
+            ];
+            let tmp = aux[2];
+            aux[2] = ((aux[0] >> 4) & KM2) | (((tmp >> 4) & KM1) << 4);
+            aux[3] = ((aux[1] >> 4) & KM2) | (((tmp >> 6) & KM1) << 4);
+            aux[0] = (aux[0] & KM2) | ((tmp & KM1) << 4);
+            aux[1] = (aux[1] & KM2) | (((tmp >> 2) & KM1) << 4);
+            let mut scales = [0i16; 16];
+            for k in 0..4 {
+                let bytes = aux[k].to_le_bytes();
+                for j in 0..4 {
+                    scales[k * 4 + j] = bytes[j] as i8 as i16 - 32;
+                }
+            }
+            let d = h(blk, 108);
+            for half in 0..2 {
+                let q = ld(blk.as_ptr().add(32 + half * 32));
+                for j in 0..4 {
+                    let it = half * 4 + j;
+                    let bit = _mm256_set1_epi8((1u8 << it) as i8);
+                    let hset = _mm256_cmpeq_epi8(_mm256_and_si256(hm, bit), bit);
+                    let q2 = _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128(2 * j as i32)), m3);
+                    let wv = _mm256_sub_epi8(q2, _mm256_andnot_si256(hset, four));
+                    let wa = _mm256_sign_epi8(wv, wv);
+                    let bi = sb * 8 + it;
+                    let sv = scale_pair(scales[2 * it], scales[2 * it + 1]);
+                    for t in 0..4 {
+                        let xv = ld(a[t].qs.as_ptr().add(bi * 32) as *const u8);
+                        let p16 = _mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv));
+                        let p = _mm256_cvtepi32_ps(_mm256_madd_epi16(p16, sv));
+                        acc[t] = _mm256_fmadd_ps(p, _mm256_set1_ps(d * a[t].d[bi]), acc[t]);
+                    }
+                }
+            }
+        }
+        [hsum_ps(acc[0]), hsum_ps(acc[1]), hsum_ps(acc[2]), hsum_ps(acc[3])]
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot4_ptq1_0(w: &[u8], a: [&Q8Act; 4]) -> [f32; 4] {
+        let mut acc0 = [_mm256_setzero_ps(); 4];
+        let mut acc1 = [_mm256_setzero_ps(); 4];
+        for (sb, blk) in w.chunks_exact(28).enumerate() {
+            let d = h(blk, 26);
+            let q16 = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+            let q8 = _mm_loadl_epi64(blk.as_ptr().add(16) as *const __m128i);
+            let (h0, h1) = (blk[24] as i16, blk[25] as i16);
+            let qrep = _mm_setr_epi16(h0, h1, h0, h1, h0, h1, h0, h1);
+            let qm = _mm_mullo_epi16(qrep, _mm_setr_epi16(1, 1, 3, 3, 9, 9, 27, 27));
+            let qh = _mm_packus_epi16(_mm_and_si128(qm, _mm_set1_epi16(0xFF)), _mm_setzero_si128());
+            let g0 = _mm256_set_m128i(mul3_128(q16), q16);
+            let g1 = mul3_256(mul3_256(g0));
+            let q16_81 = mul3_128(mul3_128(_mm256_castsi256_si128(g1)));
+            let q8_3 = mul3_128(q8);
+            let q8_9 = mul3_128(q8_3);
+            let q8_27 = mul3_128(q8_9);
+            let q8_81 = mul3_128(q8_27);
+            let g2 = _mm256_set_m128i(_mm_unpacklo_epi64(q8, q8_3), q16_81);
+            let g3 = _mm256_set_m128i(_mm_unpacklo_epi64(q8_81, qh), _mm_unpacklo_epi64(q8_9, q8_27));
+            let ws = [trit_vals(g0), trit_vals(g1), trit_vals(g2), trit_vals(g3)];
+            for t in 0..4 {
+                let xq = a[t].qs.as_ptr().add(sb * 128) as *const u8;
+                let dot = |g: usize| {
+                    let s = _mm256_sign_epi8(ld(xq.add(32 * g)), ws[g]);
+                    let t16 = _mm256_maddubs_epi16(_mm256_set1_epi8(1), s);
+                    _mm256_cvtepi32_ps(_mm256_madd_epi16(t16, _mm256_set1_epi16(1)))
+                };
+                let sc = |g: usize| _mm256_set1_ps(d * a[t].d[sb * 4 + g]);
+                acc0[t] = _mm256_fmadd_ps(dot(0), sc(0), acc0[t]);
+                acc1[t] = _mm256_fmadd_ps(dot(1), sc(1), acc1[t]);
+                acc0[t] = _mm256_fmadd_ps(dot(2), sc(2), acc0[t]);
+                acc1[t] = _mm256_fmadd_ps(dot(3), sc(3), acc1[t]);
+            }
+        }
+        [
+            hsum_ps(_mm256_add_ps(acc0[0], acc1[0])),
+            hsum_ps(_mm256_add_ps(acc0[1], acc1[1])),
+            hsum_ps(_mm256_add_ps(acc0[2], acc1[2])),
+            hsum_ps(_mm256_add_ps(acc0[3], acc1[3])),
+        ]
+    }
+
     #[inline(always)]
     unsafe fn mul3_128(q: __m128i) -> __m128i {
         _mm_add_epi8(q, _mm_add_epi8(q, q))
@@ -936,7 +1154,21 @@ mod avx2 {
 
 /// True when `row_dot4_q8` has a four-token kernel for `ty`.
 pub fn has_dot4(ty: GgmlType) -> bool {
-    cfg!(target_arch = "x86_64") && matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4K | GgmlType::Q6K)
+    cfg!(target_arch = "x86_64")
+        && matches!(
+            ty,
+            GgmlType::Q8_0
+                | GgmlType::Q4_0
+                | GgmlType::Q5_0
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::Q2K
+                | GgmlType::Q3K
+                | GgmlType::IQ4NL
+                | GgmlType::IQ4XS
+                | GgmlType::PTQ1_0
+        )
 }
 
 /// Dot products of one weight row with four quantised activations (only for types where `has_dot4`).
@@ -948,6 +1180,13 @@ pub fn row_dot4_q8(ty: GgmlType, w: &[u8], a: [&Q8Act; 4]) -> [f32; 4] {
             GgmlType::Q4_0 => avx2::dot4_q4_0(w, a),
             GgmlType::Q4K => avx2::dot4_q4k(w, a),
             GgmlType::Q6K => avx2::dot4_q6k(w, a),
+            GgmlType::Q5_0 => avx2::dot4_q5_0(w, a),
+            GgmlType::Q5K => avx2::dot4_q5k(w, a),
+            GgmlType::Q2K => avx2::dot4_q2k(w, a),
+            GgmlType::Q3K => avx2::dot4_q3k(w, a),
+            GgmlType::IQ4NL => avx2::dot4_iq4nl(w, a),
+            GgmlType::IQ4XS => avx2::dot4_iq4xs(w, a),
+            GgmlType::PTQ1_0 => avx2::dot4_ptq1_0(w, a),
             _ => unreachable!(),
         }
     }

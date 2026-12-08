@@ -712,6 +712,40 @@ mod tests {
         }
     }
 
+    /// The four-token kernels keep each token's operation order, so `gemm` must equal `gemv` exactly.
+    #[test]
+    fn gemm_four_token_kernels_are_bit_identical_to_gemv() {
+        if !crate::q8::enabled() {
+            return;
+        }
+        let mut rng = Lcg(7);
+        for ty in [
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::Q5_0,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::IQ4NL,
+            GgmlType::IQ4XS,
+            GgmlType::PTQ1_0,
+        ] {
+            assert!(crate::q8::has_dot4(ty), "{ty:?}");
+            let (k, m, n) = (1024usize, 37usize, 8usize);
+            let w = random_rows(ty, k, m, &mut rng);
+            let xs: Vec<f32> = (0..k * n).map(|_| rng.f()).collect();
+            let mut y = vec![0f32; m * n];
+            gemm(ty, &w, &xs, &mut y, k, m, n);
+            for t in 0..n {
+                let mut yr = vec![0f32; m];
+                gemv(ty, &w, &xs[t * k..(t + 1) * k], &mut yr, k, m);
+                assert_eq!(&y[t * m..(t + 1) * m], &yr[..], "{ty:?} token {t}");
+            }
+        }
+    }
+
     #[test]
     fn gemm_matches_gemv() {
         let mut rng = Lcg(99);
@@ -721,6 +755,12 @@ mod tests {
             GgmlType::Q5K,
             GgmlType::Q8_0,
             GgmlType::Q4_0,
+            GgmlType::Q5_0,
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::IQ4NL,
+            GgmlType::IQ4XS,
+            GgmlType::PTQ1_0,
             GgmlType::F16,
         ] {
             let (k, m, n) = (512usize, 70usize, 9usize); // two four-token groups and a remainder
