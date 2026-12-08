@@ -1,4 +1,4 @@
-use crate::config::{LayerKind, ModelConfig};
+use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out};
 use ocak_cpu::{gemm, gemv, ops};
 use ocak_gguf::quant::dequantize_row;
@@ -102,9 +102,39 @@ pub struct CpuExec {
     media_audio: bool,
 }
 
+/// Input rotation of a PrismML Hadamard-rotated weight: `H * (signs * x)` over blocks of `block_size`, for every
+/// matrix listed in `prism.hadamard.weight_names` (the sign vector is keyed by the input width).
+fn rotate_input(hd: Option<&PrismHadamardConfig>, ti: &TensorInfo, x: &mut [f32]) {
+    if let Some(h) = hd.filter(|h| h.needs_forward(&ti.name)) {
+        let k = x.len();
+        ops::hadamard_forward(x, h.signs.get(&k).map(|v| v.as_slice()), h.block_size);
+    }
+}
+
+/// `y = W x` for one activation vector (rotated first when the model ships Hadamard-rotated weights).
+fn mvh(g: &GgufFile, hd: Option<&PrismHadamardConfig>, ti: &TensorInfo, x: &[f32], y: &mut [f32]) {
+    let k = ti.n_cols();
+    if hd.is_some_and(|h| h.needs_forward(&ti.name)) {
+        let mut xr = x[..k].to_vec();
+        rotate_input(hd, ti, &mut xr);
+        gemv(ti.ty, g.tensor_data(ti), &xr, y, k, ti.n_rows());
+    } else {
+        gemv(ti.ty, g.tensor_data(ti), x, y, k, ti.n_rows());
+    }
+}
+
 /// Batched matrix product `ys[t] = W xs[t]` for `n` activation vectors.
-fn gm(g: &GgufFile, ti: &TensorInfo, xs: &[f32], ys: &mut [f32], n: usize) {
-    gemm(ti.ty, g.tensor_data(ti), xs, ys, ti.n_cols(), ti.n_rows(), n);
+fn gm(g: &GgufFile, hd: Option<&PrismHadamardConfig>, ti: &TensorInfo, xs: &[f32], ys: &mut [f32], n: usize) {
+    let k = ti.n_cols();
+    if hd.is_some_and(|h| h.needs_forward(&ti.name)) {
+        let mut xr = xs[..n * k].to_vec();
+        for row in xr.chunks_exact_mut(k) {
+            rotate_input(hd, ti, row);
+        }
+        gemm(ti.ty, g.tensor_data(ti), &xr, ys, k, ti.n_rows(), n);
+    } else {
+        gemm(ti.ty, g.tensor_data(ti), xs, ys, k, ti.n_rows(), n);
+    }
 }
 
 fn t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
@@ -297,7 +327,7 @@ impl CpuExec {
     }
 
     fn mv(&self, ti: &TensorInfo, x: &[f32], y: &mut [f32]) {
-        gemv(ti.ty, self.g.tensor_data(ti), x, y, ti.n_cols(), ti.n_rows());
+        mvh(&self.g, self.cfg.hadamard.as_ref(), ti, x, y);
     }
 
     /// Routed-experts FFN: softmax router, top-`n_used` experts with renormalized weights, SwiGLU experts.
@@ -394,19 +424,19 @@ impl CpuExec {
                     let mut q_gate = if *gated_q { vec![0f32; n_h * hd] } else { Vec::new() };
                     if *gated_q {
                         let mut qg = vec![0f32; 2 * n_h * hd];
-                        gemv(wq.ty, self.g.tensor_data(wq), &xn, &mut qg, wq.n_cols(), wq.n_rows());
+                        mvh(&self.g, self.cfg.hadamard.as_ref(), wq, &xn, &mut qg);
                         for h in 0..n_h {
                             q[h * hd..(h + 1) * hd].copy_from_slice(&qg[h * 2 * hd..h * 2 * hd + hd]);
                             q_gate[h * hd..(h + 1) * hd].copy_from_slice(&qg[(h * 2 + 1) * hd..(h * 2 + 2) * hd]);
                         }
                     } else {
-                        gemv(wq.ty, self.g.tensor_data(wq), &xn, &mut q, wq.n_cols(), wq.n_rows());
+                        mvh(&self.g, self.cfg.hadamard.as_ref(), wq, &xn, &mut q);
                     }
                     let mut k = vec![0f32; kv_dim];
                     let mut v = vec![0f32; kv_dim];
                     if *writes_kv {
-                        gemv(wk.ty, self.g.tensor_data(wk), &xn, &mut k, wk.n_cols(), wk.n_rows());
-                        gemv(wv.ty, self.g.tensor_data(wv), &xn, &mut v, wv.n_cols(), wv.n_rows());
+                        mvh(&self.g, self.cfg.hadamard.as_ref(), wk, &xn, &mut k);
+                        mvh(&self.g, self.cfg.hadamard.as_ref(), wv, &xn, &mut v);
                     }
                     if let Some(b) = bq {
                         ops::add(&mut q, b);
@@ -480,10 +510,10 @@ impl CpuExec {
                     }
                     if let Some(hg) = head_gate_w {
                         let mut hgv = vec![0f32; n_h];
-                        gemv(hg.ty, self.g.tensor_data(hg), &xn, &mut hgv, hg.n_cols(), hg.n_rows());
+                        mvh(&self.g, self.cfg.hadamard.as_ref(), hg, &xn, &mut hgv);
                         ops::mul_head_sigmoid_inplace(&mut attn, &hgv, n_h, hd);
                     }
-                    gemv(wo.ty, self.g.tensor_data(wo), &attn, &mut o, wo.n_cols(), wo.n_rows());
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), wo, &attn, &mut o);
                 }
                 CpuMixer::ShortConv {
                     in_proj,
@@ -493,24 +523,10 @@ impl CpuExec {
                     state,
                 } => {
                     let mut bcx = vec![0f32; 3 * c.n_embd];
-                    gemv(
-                        in_proj.ty,
-                        self.g.tensor_data(in_proj),
-                        &xn,
-                        &mut bcx,
-                        in_proj.n_cols(),
-                        in_proj.n_rows(),
-                    );
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), in_proj, &xn, &mut bcx);
                     let mut sc = vec![0f32; c.n_embd];
                     ops::shortconv_step(&bcx, conv_w, state, &mut sc, c.n_embd, *l_cache);
-                    gemv(
-                        out_proj.ty,
-                        self.g.tensor_data(out_proj),
-                        &sc,
-                        &mut o,
-                        out_proj.n_cols(),
-                        out_proj.n_rows(),
-                    );
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), out_proj, &sc, &mut o);
                 }
                 CpuMixer::DeltaNet {
                     wqkv,
@@ -535,17 +551,10 @@ impl CpuExec {
                     let mut z = vec![0f32; v_dim];
                     let mut alpha = vec![0f32; *n_v_heads];
                     let mut beta = vec![0f32; *n_v_heads];
-                    gemv(wqkv.ty, self.g.tensor_data(wqkv), &xn, &mut qkv_raw, wqkv.n_cols(), wqkv.n_rows());
-                    gemv(wgate.ty, self.g.tensor_data(wgate), &xn, &mut z, wgate.n_cols(), wgate.n_rows());
-                    gemv(
-                        walpha.ty,
-                        self.g.tensor_data(walpha),
-                        &xn,
-                        &mut alpha,
-                        walpha.n_cols(),
-                        walpha.n_rows(),
-                    );
-                    gemv(wbeta.ty, self.g.tensor_data(wbeta), &xn, &mut beta, wbeta.n_cols(), wbeta.n_rows());
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), wqkv, &xn, &mut qkv_raw);
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), wgate, &xn, &mut z);
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), walpha, &xn, &mut alpha);
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), wbeta, &xn, &mut beta);
                     let mut qkv_conv = vec![0f32; conv_ch];
                     ops::ssm_conv_silu(&qkv_raw, conv_w, conv_state, &mut qkv_conv, conv_ch, *k_conv);
                     let mut dn_out = vec![0f32; v_dim];
@@ -564,7 +573,22 @@ impl CpuExec {
                     );
                     let mut dn_norm = vec![0f32; v_dim];
                     ops::gated_rms_norm_heads(&dn_out, ssm_norm, &z, &mut dn_norm, *n_v_heads, *state_dim, c.eps);
-                    gemv(wout.ty, self.g.tensor_data(wout), &dn_norm, &mut o, wout.n_cols(), wout.n_rows());
+                    let mut dn_perm = Vec::new();
+                    let wout_in: &[f32] = if self
+                        .cfg
+                        .hadamard
+                        .as_ref()
+                        .is_some_and(|h| h.gdn_v_grouped && h.needs_forward(&wout.name))
+                        && wout.name.contains(".ssm_out.")
+                    {
+                        // Value heads of a Hadamard-rotated model are stored grouped [n_k, rep, hd], not tiled.
+                        dn_perm.resize(v_dim, 0f32);
+                        ops::gdn_v_tiled_to_grouped(&dn_norm, &mut dn_perm, *n_k_heads, *n_v_heads, *state_dim);
+                        &dn_perm
+                    } else {
+                        &dn_norm
+                    };
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), wout, wout_in, &mut o);
                 }
             }
             if let Some(pan) = &self.layers[li].post_attn_norm {
@@ -635,7 +659,7 @@ impl CpuExec {
             (Some(tok), Some(mp)) if c.per_layer_dim > 0 => {
                 let (d, nl) = (c.per_layer_dim, c.n_layer);
                 let mut proj = vec![0f32; d * nl];
-                gemv(mp.ty, self.g.tensor_data(mp), x, &mut proj, mp.n_cols(), mp.n_rows());
+                mvh(&self.g, self.cfg.hadamard.as_ref(), mp, x, &mut proj);
                 let ps = 1.0 / (c.n_embd as f32).sqrt();
                 proj.iter_mut().for_each(|v| *v *= ps);
                 for l in 0..nl {
@@ -669,7 +693,7 @@ impl CpuExec {
     }
 
     fn mm(&self, ti: &TensorInfo, xs: &[f32], ys: &mut [f32], n: usize) {
-        gm(&self.g, ti, xs, ys, n);
+        gm(&self.g, self.cfg.hadamard.as_ref(), ti, xs, ys, n);
     }
 
     /// Routed-experts FFN for `n` tokens at once: route every token, group the (token, slot) pairs by expert and run
@@ -759,6 +783,9 @@ impl CpuExec {
                 }
                 let xt = &mut x[t * e..(t + 1) * e];
                 dequantize_row(self.embd.ty, &data[r * rb..(r + 1) * rb], xt, e);
+                if let Some(h) = self.cfg.hadamard.as_ref().filter(|h| h.needs_inverse(&self.embd.name)) {
+                    ops::hadamard_inverse(xt, h.signs.get(&e).map(|v| v.as_slice()), h.block_size);
+                }
                 if self.cfg.embd_scale != 1.0 {
                     let sc = self.cfg.embd_scale;
                     xt.iter_mut().for_each(|v| *v *= sc);
@@ -811,7 +838,7 @@ impl CpuExec {
                     let mut q_gate = if *gated_q { vec![0f32; n * q_dim] } else { Vec::new() };
                     if *gated_q {
                         let mut qg = vec![0f32; n * 2 * q_dim];
-                        gm(g, wq, &xn, &mut qg, n);
+                        gm(g, self.cfg.hadamard.as_ref(), wq, &xn, &mut qg, n);
                         for t in 0..n {
                             for h in 0..n_h {
                                 let src = t * 2 * q_dim + h * 2 * hd;
@@ -821,13 +848,13 @@ impl CpuExec {
                             }
                         }
                     } else {
-                        gm(g, wq, &xn, &mut q, n);
+                        gm(g, self.cfg.hadamard.as_ref(), wq, &xn, &mut q, n);
                     }
                     let mut k = vec![0f32; n * kv_dim];
                     let mut v = vec![0f32; n * kv_dim];
                     if *writes_kv {
-                        gm(g, wk, &xn, &mut k, n);
-                        gm(g, wv, &xn, &mut v, n);
+                        gm(g, self.cfg.hadamard.as_ref(), wk, &xn, &mut k, n);
+                        gm(g, self.cfg.hadamard.as_ref(), wv, &xn, &mut v, n);
                     }
                     let rf = if *use_rope_factors { self.rope_factors.as_deref() } else { None };
                     let off = *kv_layer_idx * self.layer_stride;
@@ -896,12 +923,12 @@ impl CpuExec {
                     }
                     if let Some(hg) = head_gate_w {
                         let mut hgv = vec![0f32; n * n_h];
-                        gm(g, hg, &xn, &mut hgv, n);
+                        gm(g, self.cfg.hadamard.as_ref(), hg, &xn, &mut hgv, n);
                         for t in 0..n {
                             ops::mul_head_sigmoid_inplace(&mut attn[t * q_dim..(t + 1) * q_dim], &hgv[t * n_h..(t + 1) * n_h], n_h, hd);
                         }
                     }
-                    gm(g, wo, &attn, &mut o, n);
+                    gm(g, self.cfg.hadamard.as_ref(), wo, &attn, &mut o, n);
                 }
                 CpuMixer::ShortConv {
                     in_proj,
@@ -911,7 +938,7 @@ impl CpuExec {
                     state,
                 } => {
                     let mut bcx = vec![0f32; n * 3 * e];
-                    gm(g, in_proj, &xn, &mut bcx, n);
+                    gm(g, self.cfg.hadamard.as_ref(), in_proj, &xn, &mut bcx, n);
                     let mut sc = vec![0f32; n * e];
                     for t in 0..n {
                         ops::shortconv_step(
@@ -923,7 +950,7 @@ impl CpuExec {
                             *l_cache,
                         );
                     }
-                    gm(g, out_proj, &sc, &mut o, n);
+                    gm(g, self.cfg.hadamard.as_ref(), out_proj, &sc, &mut o, n);
                 }
                 CpuMixer::DeltaNet {
                     wqkv,
@@ -949,10 +976,10 @@ impl CpuExec {
                     let mut z = vec![0f32; n * v_dim];
                     let mut alpha = vec![0f32; n * nv];
                     let mut beta = vec![0f32; n * nv];
-                    gm(g, wqkv, &xn, &mut qkv_raw, n);
-                    gm(g, wgate, &xn, &mut z, n);
-                    gm(g, walpha, &xn, &mut alpha, n);
-                    gm(g, wbeta, &xn, &mut beta, n);
+                    gm(g, self.cfg.hadamard.as_ref(), wqkv, &xn, &mut qkv_raw, n);
+                    gm(g, self.cfg.hadamard.as_ref(), wgate, &xn, &mut z, n);
+                    gm(g, self.cfg.hadamard.as_ref(), walpha, &xn, &mut alpha, n);
+                    gm(g, self.cfg.hadamard.as_ref(), wbeta, &xn, &mut beta, n);
                     let mut qkv_conv = vec![0f32; conv_ch];
                     let mut dn_out = vec![0f32; v_dim];
                     let mut dn_norm = vec![0f32; n * v_dim];
@@ -988,7 +1015,26 @@ impl CpuExec {
                             c.eps,
                         );
                     }
-                    gm(g, wout, &dn_norm, &mut o, n);
+                    if self
+                        .cfg
+                        .hadamard
+                        .as_ref()
+                        .is_some_and(|h| h.gdn_v_grouped && h.needs_forward(&wout.name))
+                        && wout.name.contains(".ssm_out.")
+                    {
+                        let mut perm = vec![0f32; n * v_dim];
+                        for t in 0..n {
+                            ops::gdn_v_tiled_to_grouped(
+                                &dn_norm[t * v_dim..(t + 1) * v_dim],
+                                &mut perm[t * v_dim..(t + 1) * v_dim],
+                                *n_k_heads,
+                                nv,
+                                *state_dim,
+                            );
+                        }
+                        dn_norm = perm;
+                    }
+                    gm(g, self.cfg.hadamard.as_ref(), wout, &dn_norm, &mut o, n);
                 }
             }
             let layer = &self.layers[li];
@@ -1153,6 +1199,9 @@ impl Executor for CpuExec {
                 return Err(EngineError::Backend(format!("token {token} out of range")));
             }
             dequantize_row(self.embd.ty, &data[r * rb..(r + 1) * rb], &mut x, c.n_embd);
+            if let Some(h) = c.hadamard.as_ref().filter(|h| h.needs_inverse(&self.embd.name)) {
+                ops::hadamard_inverse(&mut x, h.signs.get(&c.n_embd).map(|v| v.as_slice()), h.block_size);
+            }
             if c.embd_scale != 1.0 {
                 x.iter_mut().for_each(|v| *v *= c.embd_scale);
             }
