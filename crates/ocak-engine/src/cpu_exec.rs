@@ -349,10 +349,26 @@ impl CpuExec {
         let mut u = vec![0f32; m.n_ff_exp];
         let mut a = vec![0f32; m.n_ff_exp];
         let mut d = vec![0f32; self.cfg.n_embd];
+        let hd = self.cfg.hadamard.as_ref();
+        let (rg, ru, rd) = (
+            hd.is_some_and(|h| h.needs_forward(&l.gate.name)),
+            hd.is_some_and(|h| h.needs_forward(&l.up.name)),
+            hd.is_some_and(|h| h.needs_forward(&l.down.name)),
+        );
+        let (mut xg, mut xu) = (xn.to_vec(), xn.to_vec());
+        if rg {
+            rotate_input(hd, &l.gate, &mut xg);
+        }
+        if ru {
+            rotate_input(hd, &l.up, &mut xu);
+        }
         for (&e, &p) in sel.iter().zip(&ps) {
-            gemv(l.gate.ty, &gd[e * gs..(e + 1) * gs], xn, &mut g, l.gate.n_cols(), m.n_ff_exp);
-            gemv(l.up.ty, &ud[e * us..(e + 1) * us], xn, &mut u, l.up.n_cols(), m.n_ff_exp);
+            gemv(l.gate.ty, &gd[e * gs..(e + 1) * gs], &xg, &mut g, l.gate.n_cols(), m.n_ff_exp);
+            gemv(l.up.ty, &ud[e * us..(e + 1) * us], &xu, &mut u, l.up.n_cols(), m.n_ff_exp);
             ops::swiglu(&g, &u, &mut a);
+            if rd {
+                rotate_input(hd, &l.down, &mut a);
+            }
             gemv(l.down.ty, &dd[e * ds..(e + 1) * ds], &a, &mut d, l.down.n_cols(), self.cfg.n_embd);
             let w = p / sum * m.scale;
             for (o, v) in out.iter_mut().zip(&d) {
@@ -671,6 +687,9 @@ impl CpuExec {
                 let r = token as usize;
                 let mut e = vec![0f32; d * nl];
                 dequantize_row(tok.ty, &self.g.tensor_data(tok)[r * rb..(r + 1) * rb], &mut e, d * nl);
+                if let Some(h) = c.hadamard.as_ref().filter(|h| h.needs_inverse(&tok.name)) {
+                    ops::hadamard_inverse(&mut e, h.signs.get(&(d * nl)).map(|v| v.as_slice()), h.block_size);
+                }
                 let es = (d as f32).sqrt();
                 for (pv, ev) in proj.iter_mut().zip(&e) {
                     *pv = (*pv + ev * es) * std::f32::consts::FRAC_1_SQRT_2;
@@ -739,11 +758,22 @@ impl CpuExec {
             let mut g = vec![0f32; cnt * ffe];
             let mut u = vec![0f32; cnt * ffe];
             let mut a = vec![0f32; cnt * ffe];
-            gemm(l.gate.ty, &gd[ex * gs..(ex + 1) * gs], &xs, &mut g, kin, ffe, cnt);
-            gemm(l.up.ty, &ud[ex * us..(ex + 1) * us], &xs, &mut u, l.up.n_cols(), ffe, cnt);
+            let hd = self.cfg.hadamard.as_ref();
+            let (mut xg, mut xu) = (xs.clone(), xs);
+            for row in xg.chunks_exact_mut(kin) {
+                rotate_input(hd, &l.gate, row);
+            }
+            for row in xu.chunks_exact_mut(kin) {
+                rotate_input(hd, &l.up, row);
+            }
+            gemm(l.gate.ty, &gd[ex * gs..(ex + 1) * gs], &xg, &mut g, kin, ffe, cnt);
+            gemm(l.up.ty, &ud[ex * us..(ex + 1) * us], &xu, &mut u, l.up.n_cols(), ffe, cnt);
             for i in 0..cnt {
                 let r = i * ffe..(i + 1) * ffe;
                 ops::swiglu(&g[r.clone()], &u[r.clone()], &mut a[r]);
+            }
+            for row in a.chunks_exact_mut(ffe) {
+                rotate_input(hd, &l.down, row);
             }
             let mut d = vec![0f32; cnt * e];
             gemm(l.down.ty, &dd[ex * ds..(ex + 1) * ds], &a, &mut d, l.down.n_cols(), e, cnt);
