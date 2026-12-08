@@ -764,6 +764,29 @@ impl VkExec {
                 .filter(|t| !(t.name == "token_embd.weight" && embd_gtt) && !(t.name == "per_layer_token_embd.weight" && ple_gtt))
                 .map(|t| t.n_bytes)
                 .sum();
+            // VRAM kept free for the KV cache (sized exactly, as it is allocated below), activations and driver
+            // overhead: the KV pool plus 1 GiB (a fixed 2.5 GiB pushed a 10.1 GiB model off a 12 GB card even with
+            // a small context, where the real need beyond the weights was about 0.55 GiB in total).
+            // `OCAK_VRAM_RESERVE_MB` overrides the whole reserve.
+            let kv_estimate: u64 = if std::env::var("OCAK_KV_GTT").is_ok() {
+                0
+            } else {
+                cfg.kv_layer_dims()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (nkv, hd))| {
+                        let pages = match &swa_plan {
+                            Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
+                            _ => n_pages,
+                        };
+                        (pages * ocak_vk::kv_page_words(nkv, hd)) as u64 * 4
+                    })
+                    .sum()
+            };
+            let discrete_reserve = std::env::var("OCAK_VRAM_RESERVE_MB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or(kv_estimate + (1024u64 << 20), |mb| mb << 20);
             let (free, reserve) = ocak_sysfs::amdgpu::discover_amd_gpu()
                 .map(|d| d.telemetry())
                 .filter(|t| t.vram_total_bytes > 0)
@@ -775,10 +798,10 @@ impl VkExec {
                         let dev_cap = ctx.vram_bytes().saturating_sub(t.vram_used_bytes).min(t.effective_free_bytes());
                         (dev_cap, 768u64 << 20)
                     } else {
-                        (t.vram_total_bytes.saturating_sub(t.vram_used_bytes), 2560u64 << 20)
+                        (t.vram_total_bytes.saturating_sub(t.vram_used_bytes), discrete_reserve)
                     }
                 })
-                .unwrap_or((u64::MAX, 2560u64 << 20));
+                .unwrap_or((u64::MAX, discrete_reserve));
             let mut left = free.saturating_sub(fixed).saturating_sub(reserve);
             let mut first = cfg.n_layer;
             for i in 0..cfg.n_layer {
