@@ -385,6 +385,8 @@ impl NativeEngine {
         let mut swa_pool_bytes = 0u64;
         let clamp = matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip);
         let mut host_budget = false;
+        // Bytes per page of the largest single Vulkan buffer, when that is only part of `page_bytes`.
+        let mut vk_buffer_page_bytes: Option<u64> = None;
         let page_bytes = if cfg.arch == "xing4_0" {
             let x = crate::xing_exec::XingConfig::from_gguf(&g)?;
             let hd = x.kv_rank + x.n_rot;
@@ -403,6 +405,7 @@ impl NativeEngine {
             match (opts.backend, crate::qwen4_exec::Qwen4Mem::from_gguf(&g, crate::qwen4_vk_batch())) {
                 (BackendKind::Vulkan, Some(plan)) => {
                     weight_bytes = plan.min_resident() + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g);
+                    vk_buffer_page_bytes = Some(plan.kv_buffer_page_bytes);
                     plan.page_bytes
                 }
                 _ => 0,
@@ -473,7 +476,7 @@ impl NativeEngine {
         // A single Vulkan storage buffer cannot be addressed past 4 GiB: a larger KV pool silently reads
         // garbage for the layers beyond that point (found as incoherent output on Qwen3-4B at 32k context).
         if matches!(opts.backend, BackendKind::Vulkan) && !host_budget && page_bytes > 0 {
-            let (pages, ctx) = cap_kv_pages_for_vulkan_fixed(n_pages, max_ctx, page_bytes, swa_pool_bytes);
+            let (pages, ctx) = cap_kv_pages_for_vulkan_fixed(n_pages, max_ctx, vk_buffer_page_bytes.unwrap_or(page_bytes), swa_pool_bytes);
             if ctx < max_ctx {
                 eprintln!("ocak: a {max_ctx}-token context needs a KV buffer over Vulkan's 4 GiB limit; using {ctx}");
             } else if pages < n_pages {
