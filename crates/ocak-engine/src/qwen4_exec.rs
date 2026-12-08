@@ -198,7 +198,7 @@ pub struct Qwen4Exec {
 impl Qwen4Exec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| unsupported(format!("qwen4exp: missing {s}")));
-        let n_layer = req("block_count")? as usize;
+        let n_layer = main_layers(&g).ok_or_else(|| unsupported("qwen4exp: missing block_count"))?;
         let n_embd = req("embedding_length")? as usize;
         let hc = req("hyper_connection.count")? as usize;
         let hc_rank = req("hyper_connection.low_rank")? as usize;
@@ -1163,15 +1163,37 @@ pub struct Qwen4Mem {
     pub page_bytes: u64,
 }
 
+/// True when the file carries its own MTP block after the main layers (the layout llama.cpp converters write:
+/// `block_count` counts it and `nextn_predict_layers` is 1), not in a separate `mtp-*.gguf`.
+pub(crate) fn has_embedded_mtp(g: &GgufFile) -> bool {
+    let (Some(bc), Some(nextn)) = (g.arch_u64("block_count"), g.arch_u64("nextn_predict_layers")) else {
+        return false;
+    };
+    nextn == 1 && bc > 0 && g.tensor(&format!("blk.{}.nextn.eh_proj.weight", bc - 1)).is_some()
+}
+
+/// Number of main layers: `block_count` without an embedded MTP block.
+pub(crate) fn main_layers(g: &GgufFile) -> Option<usize> {
+    let bc = g.arch_u64("block_count")? as usize;
+    Some(if has_embedded_mtp(g) { bc - 1 } else { bc })
+}
+
 impl Qwen4Mem {
     pub fn from_gguf(g: &GgufFile, prefill_batch: usize) -> Option<Self> {
-        let n_layer = g.arch_u64("block_count")? as usize;
+        let n_layer = main_layers(g)?;
         let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
         let n_full = (0..n_layer).filter(|i| (i + 1).is_multiple_of(interval)).count() as u64;
         let (mut dense, mut experts, mut expert_layer) = (0u64, 0u64, 0u64);
+        let mtp_pfx = if has_embedded_mtp(g) {
+            format!("blk.{n_layer}.")
+        } else {
+            String::from("\0")
+        };
         for t in &g.tensors {
             match t.name.as_str() {
                 "token_embd.weight" | "per_layer_token_embd.weight" => {}
+                // The MTP block a combined file carries after the main layers is sized by `mtp_memory`, not here.
+                n if n.starts_with(&mtp_pfx) => {}
                 n if n.ends_with("_exps.weight") => {
                     experts += t.n_bytes;
                     if n.starts_with("blk.0.") {

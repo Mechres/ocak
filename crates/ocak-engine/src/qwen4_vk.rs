@@ -330,6 +330,10 @@ fn find_mtp_file(g: &GgufFile) -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("OCAK_MTP_FROM") {
         return Some(p.into());
     }
+    // A combined file carries its own MTP block.
+    if crate::qwen4_exec::has_embedded_mtp(g) {
+        return Some(g.path.clone());
+    }
     // Next to the path as given, then next to the file a symlink points at.
     [Some(g.path.clone()), std::fs::canonicalize(&g.path).ok()]
         .into_iter()
@@ -345,11 +349,13 @@ fn find_mtp_file(g: &GgufFile) -> Option<std::path::PathBuf> {
 /// verify snapshots in VRAM; its routed experts in host memory.
 fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
     let (mut dense, mut exps, mut slice) = (0u64, 0u64, 0u64);
-    for t in &m.tensors {
+    // Only the MTP block: a combined file also holds the main layers.
+    let pfx = format!("blk.{}.", m.arch_u64("block_count").unwrap_or(1).saturating_sub(1));
+    for t in m.tensors.iter().filter(|t| t.name.starts_with(&pfx)) {
         if t.name.contains("_exps.") {
             exps += t.n_bytes;
             slice += t.n_bytes / t.ne[2].max(1);
-        } else if t.name.starts_with("blk.") {
+        } else {
             dense += t.n_bytes;
         }
     }
