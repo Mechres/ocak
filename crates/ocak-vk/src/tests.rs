@@ -133,7 +133,7 @@ fn vk_qmv_all_types_match_cpu() {
         let w = rand_weights(ty, k, m, &mut rng);
         let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
         let mut y_cpu = vec![0f32; m];
-        ocak_cpu::gemv(ty.ggml(), &w, &x, &mut y_cpu, k, m);
+        ocak_cpu::gemv_f32(ty.ggml(), &w, &x, &mut y_cpu, k, m);
 
         let bw = c.create_device_buffer(w.len() as u64).unwrap();
         let bx = c.create_device_buffer((k * 4) as u64).unwrap();
