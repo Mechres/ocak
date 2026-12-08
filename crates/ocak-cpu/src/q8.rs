@@ -618,58 +618,64 @@ mod avx2 {
         hsum_ps(acc)
     }
 
-    /// 16 base-3 digits (-1/0/1 as i16) of the bytes `qb * p3 (mod 256)`.
     #[inline(always)]
-    unsafe fn trits16(qb: __m128i, p3: i16) -> __m256i {
-        let v = _mm256_and_si256(
-            _mm256_mullo_epi16(_mm256_cvtepu8_epi16(qb), _mm256_set1_epi16(p3)),
-            _mm256_set1_epi16(0xFF),
-        );
-        let v = _mm256_srli_epi16::<8>(_mm256_mullo_epi16(v, _mm256_set1_epi16(3)));
-        _mm256_sub_epi16(v, _mm256_set1_epi16(1))
+    unsafe fn mul3_128(q: __m128i) -> __m128i {
+        _mm_add_epi8(q, _mm_add_epi8(q, q))
     }
 
     #[inline(always)]
-    unsafe fn trits8(q: __m128i) -> __m128i {
-        // `q` holds 8 u16 lanes already multiplied by their power of three
-        let v = _mm_and_si128(q, _mm_set1_epi16(0xFF));
-        let v = _mm_srli_epi16::<8>(_mm_mullo_epi16(v, _mm_set1_epi16(3)));
-        _mm_sub_epi16(v, _mm_set1_epi16(1))
+    unsafe fn mul3_256(q: __m256i) -> __m256i {
+        _mm256_add_epi8(q, _mm256_add_epi8(q, q))
+    }
+
+    /// 32 ternary weights as i8 (-1/0/1) from bytes `q = code * 3^p (mod 256)`: digit = floor(3q / 256), i.e.
+    /// 0 for q <= 85, 2 for q >= 171, else 1; the weight is digit - 1.
+    #[inline(always)]
+    unsafe fn trit_vals(q: __m256i) -> __m256i {
+        let qs = _mm256_xor_si256(q, _mm256_set1_epi8(-128));
+        let lo = _mm256_cmpgt_epi8(_mm256_set1_epi8(-42), qs); // q < 86 -> -1
+        let hi = _mm256_cmpgt_epi8(qs, _mm256_set1_epi8(42)); // q >= 171 -> -1, subtracted -> +1
+        _mm256_sub_epi8(lo, hi)
+    }
+
+    /// `sum(trit * x)` of 32 elements, as 8 i32 lanes in f32.
+    #[inline(always)]
+    unsafe fn trit_dot32(q: __m256i, xv: __m256i) -> __m256 {
+        let s = _mm256_sign_epi8(xv, trit_vals(q)); // x * sign(w), 0 where w = 0
+        let t = _mm256_maddubs_epi16(_mm256_set1_epi8(1), s);
+        _mm256_cvtepi32_ps(_mm256_madd_epi16(t, _mm256_set1_epi16(1)))
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_ptq1_0(w: &[u8], a: &Q8Act) -> f32 {
-        const POW3: [i16; 5] = [1, 3, 9, 27, 81];
-        let mut acc = _mm256_setzero_ps();
-        let mut acc4 = _mm_setzero_ps();
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
         for (sb, blk) in w.chunks_exact(28).enumerate() {
             let d = h(blk, 26);
-            let eb = sb * 128;
-            let qs = blk.as_ptr();
-            let q16 = _mm_loadu_si128(qs as *const __m128i);
-            for (p, &p3) in POW3.iter().enumerate() {
-                let e = eb + p * 16;
-                let xs = _mm256_cvtepi8_epi16(_mm_loadu_si128(a.qs.as_ptr().add(e) as *const __m128i));
-                let dot = _mm256_madd_epi16(trits16(q16, p3), xs);
-                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(d * a.d[e / 32]), acc);
-            }
-            let q8 = _mm_loadl_epi64(qs.add(16) as *const __m128i);
-            for (p, &p3) in POW3.iter().enumerate() {
-                let e = eb + 80 + p * 8;
-                let q = _mm_mullo_epi16(_mm_cvtepu8_epi16(q8), _mm_set1_epi16(p3));
-                let xs = _mm_cvtepi8_epi16(_mm_loadl_epi64(a.qs.as_ptr().add(e) as *const __m128i));
-                let dot = _mm_madd_epi16(trits8(q), xs);
-                acc4 = _mm_add_ps(acc4, _mm_mul_ps(_mm_cvtepi32_ps(dot), _mm_set1_ps(d * a.d[e / 32])));
-            }
+            let xq = a.qs.as_ptr().add(sb * 128) as *const u8;
+            let q16 = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+            let q8 = _mm_loadl_epi64(blk.as_ptr().add(16) as *const __m128i);
             let (h0, h1) = (blk[24] as i16, blk[25] as i16);
             let qrep = _mm_setr_epi16(h0, h1, h0, h1, h0, h1, h0, h1);
-            let q = _mm_mullo_epi16(qrep, _mm_setr_epi16(1, 1, 3, 3, 9, 9, 27, 27));
-            let e = eb + 120;
-            let xs = _mm_cvtepi8_epi16(_mm_loadl_epi64(a.qs.as_ptr().add(e) as *const __m128i));
-            let dot = _mm_madd_epi16(trits8(q), xs);
-            acc4 = _mm_add_ps(acc4, _mm_mul_ps(_mm_cvtepi32_ps(dot), _mm_set1_ps(d * a.d[e / 32])));
+            let qm = _mm_mullo_epi16(qrep, _mm_setr_epi16(1, 1, 3, 3, 9, 9, 27, 27));
+            let qh = _mm_packus_epi16(_mm_and_si128(qm, _mm_set1_epi16(0xFF)), _mm_setzero_si128());
+            // group 0: digits 0 (low lane) and 1 (high lane) of the 16 bytes
+            let g0 = _mm256_set_m128i(mul3_128(q16), q16);
+            let g1 = mul3_256(mul3_256(g0));
+            let q16_81 = mul3_128(mul3_128(_mm256_castsi256_si128(g1)));
+            let q8_3 = mul3_128(q8);
+            let q8_9 = mul3_128(q8_3);
+            let q8_27 = mul3_128(q8_9);
+            let q8_81 = mul3_128(q8_27);
+            let g2 = _mm256_set_m128i(_mm_unpacklo_epi64(q8, q8_3), q16_81);
+            let g3 = _mm256_set_m128i(_mm_unpacklo_epi64(q8_81, qh), _mm_unpacklo_epi64(q8_9, q8_27));
+            let sc = |g: usize| _mm256_set1_ps(d * a.d[sb * 4 + g]);
+            acc0 = _mm256_fmadd_ps(trit_dot32(g0, ld(xq)), sc(0), acc0);
+            acc1 = _mm256_fmadd_ps(trit_dot32(g1, ld(xq.add(32))), sc(1), acc1);
+            acc0 = _mm256_fmadd_ps(trit_dot32(g2, ld(xq.add(64))), sc(2), acc0);
+            acc1 = _mm256_fmadd_ps(trit_dot32(g3, ld(xq.add(96))), sc(3), acc1);
         }
-        hsum_ps(_mm256_add_ps(acc, _mm256_insertf128_ps::<0>(_mm256_setzero_ps(), acc4)))
+        hsum_ps(_mm256_add_ps(acc0, acc1))
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
