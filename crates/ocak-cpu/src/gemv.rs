@@ -487,7 +487,15 @@ pub fn gemm(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usi
     let rows = |r0: usize, out: &mut [f32]| {
         for (i, o) in out.chunks_exact_mut(n).enumerate() {
             let row = &w[(r0 + i) * rb..(r0 + i + 1) * rb];
-            for (t, ov) in o.iter_mut().enumerate() {
+            let mut t0 = 0;
+            if q8 && crate::q8::has_dot4(ty) {
+                while t0 + 4 <= n {
+                    let r = crate::q8::row_dot4_q8(ty, row, [&acts[t0], &acts[t0 + 1], &acts[t0 + 2], &acts[t0 + 3]]);
+                    o[t0..t0 + 4].copy_from_slice(&r);
+                    t0 += 4;
+                }
+            }
+            for (t, ov) in o.iter_mut().enumerate().skip(t0) {
                 *ov = if q8 {
                     crate::q8::row_dot_q8(ty, row, &acts[t])
                 } else {
@@ -707,8 +715,15 @@ mod tests {
     #[test]
     fn gemm_matches_gemv() {
         let mut rng = Lcg(99);
-        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q5K, GgmlType::F16] {
-            let (k, m, n) = (512usize, 70usize, 5usize);
+        for ty in [
+            GgmlType::Q4K,
+            GgmlType::Q6K,
+            GgmlType::Q5K,
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::F16,
+        ] {
+            let (k, m, n) = (512usize, 70usize, 9usize); // two four-token groups and a remainder
             let w = random_rows(ty, k, m, &mut rng);
             let xs: Vec<f32> = (0..k * n).map(|_| rng.f()).collect();
             let mut y = vec![0f32; m * n];
