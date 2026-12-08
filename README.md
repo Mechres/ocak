@@ -69,10 +69,8 @@ RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` 
 
 Against llama.cpp's Vulkan backend on the same card (same-session numbers, speculative decoding off; see
 [docs/COMPARISON.md](docs/COMPARISON.md)), Ocak's prefill is 6-18% faster on the Qwen3.5-family hybrid
-models that fit in VRAM (Qwen3.8-27B IQ2_S: 309 vs 261 tok/s prefill, 37 vs 30 tok/s decode), decode is
-within about 7% either way on small models, and prefill is 3-15% behind on small dense models. Models that nearly fill a
-12 GB card (Qwen3.8-27B Q2_K always, RVN when the desktop uses more VRAM) keep some layers in host
-memory and can decode slower than llama.cpp there; the comparison page explains why.
+models (67% on Qwen3.8-27B Q2_K; Qwen3.8-27B IQ2_S: 309 vs 261 tok/s prefill, 37 vs 30 tok/s decode), decode is
+within about 7% either way on small models, and prefill is 3-15% behind on small dense models.
 
 ## Quickstart
 

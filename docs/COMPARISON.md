@@ -5,7 +5,7 @@ same session. Reproduce with `ci/compare_llamacpp.sh` (one model per invocation)
 
 | | |
 |---|---|
-| **ocak** | commit `bc227e2` (v0.6.1, 2026-12-08), `cargo build --release`, Vulkan backend (`ocak bench`) |
+| **ocak** | commit `bc227e2` (v0.6.1, 2026-12-08), `cargo build --release`, Vulkan backend (`ocak bench`); the Qwen3.8-27B Q2_K and RVN rows were re-measured on 2026-12-09 at `479472c`, which only changes the VRAM headroom rule (see below) |
 | **llama.cpp** | commit `5a09582d` (build 686, 2026-11-26, upstream master), `-DGGML_VULKAN=ON`, Release, `GGML_NATIVE=ON`, `llama-bench` |
 | GPU / driver | AMD Radeon RX 6700 XT 12 GB (RADV NAVI22), Mesa 26.3.1, Vulkan 1.4.363 |
 | Host | Linux 7.3.6 (CachyOS), 12 threads, 32 GB RAM, desktop session running (about 1.3 GB VRAM in use) |
@@ -35,26 +35,27 @@ same session. Reproduce with `ci/compare_llamacpp.sh` (one model per invocation)
 | Qwopus3.5-9B-coder-Exp-Q4_K_M | 5.24 GiB | 1012 | 1072 (+6%) | 60.5 | 62.1 (+3%) |
 | Ornith-1.5-9B-Q4_K_M | 5.38 GiB | 1013 | 1074 (+6%) | 60.5 | 62.0 (+2%) |
 | Qwen3.8-27B-UD-IQ2_S | 7.80 GiB | 261 | 309 (+18%) | 30.3 | 37.1 (+23%) |
-| Qwen3.8-27B.i1-Q2_K | 10.12 GiB | 199 | 310 (+55%) | 28.8 | 11.0 (-62%) |
-| RVN-IQ2_S-mtp | 9.14 GiB | 268 | 296 (+11%) | 28.3 | 34.6 (+22%) |
+| Qwen3.8-27B.i1-Q2_K | 10.12 GiB | 199 | 331 (+67%) | 28.8 | 30.7 (+7%) |
+| RVN-IQ2_S-mtp | 9.14 GiB | 272 | 298 (+10%) | 28.7 | 34.7 (+21%) |
 
-Percentages are ocak relative to llama.cpp. Prefill: ocak is ahead on 6 of 9 models (+6% to +55%), level
+Percentages are ocak relative to llama.cpp. Prefill: ocak is ahead on 6 of 9 models (+6% to +67%), level
 on LFM3 (-3%), and behind on the two small dense models with Q4_K weights, minicpm5 (-15%, the Q4_K prefill
 matmul tiling gap described in [PERFORMANCE.md](PERFORMANCE.md)) and LFM2.5 (-11%). Decode: ahead or level
-(within 5%) on 7 of 9 models; behind on minicpm5 (-7%) and, for the reason below, on Qwen3.8-27B Q2_K. The hybrid DeltaNet models (Qwen3.x) and the 2-bit
-quantizations are where ocak is furthest ahead.
+(within 5%) on 8 of 9 models; the one loss is minicpm5 (-7%). The hybrid DeltaNet models (Qwen3.x) and the
+2-bit quantizations are where ocak is furthest ahead.
 
-**The Qwen3.8-27B Q2_K decode figure (-62%) is not a kernel result.** With the desktop holding about 1.3 GB of
-VRAM, this 10.1 GiB model plus the 2.5 GiB of headroom the loader reserves for the KV cache and activations
-does not fit in 12 GB, so ocak keeps the last layers in host memory (`ocak: weights exceed free VRAM: layers
-53.. stay in host memory`, from layer 57 in another run) and reads them over PCIe for every token. This
-model cannot fit in 12 GB with that headroom even on an idle desktop. RVN (9.1 GiB) sits right at the edge:
-the desktop's VRAM use varied between about 0.9 and 2.0 GB during this session, and a first RVN run (with
-the desktop at about 1.3 GB, stderr not captured) decoded at 27.0 tok/s, consistent with a partial spill; the
-figures here are from three consecutive runs in which it fit (34.5-34.7). The host-memory overflow was added after the 2026-11-30 measurement; the `0f0238d`
-binary, run today on the same desktop, kept every layer on the GPU and decoded this model at 30.2 tok/s
-(30.0 in the previous version of this page). The 2560 MiB headroom is a fixed constant; whether a smaller one
-would recover the speed on this card without out-of-memory failures has not been tested.
+**VRAM headroom on a 12 GB card.** In v0.6.1 the Qwen3.8-27B Q2_K row read 11.0 tok/s decode (-62%) and was
+not a kernel result: the loader reserved a fixed 2.5 GiB for the KV cache and activations, which a 10.1 GiB
+model cannot leave free on 12 GB, so the last layers stayed in host memory (`ocak: weights exceed free VRAM:
+layers 53.. stay in host memory`) and were read over PCIe for every token; RVN (9.1 GiB) sat at the edge of
+the same rule and dropped to 27 tok/s whenever the desktop took about 0.3 GB more VRAM. The 2026-11-30 version
+of this page predates that overflow (30.0 tok/s for Q2_K). Commit `479472c` replaces the constant with the
+size of the KV pool plus 1 GiB (`OCAK_VRAM_RESERVE_MB` overrides it): with the desktop idle (0.5 GB of VRAM
+in use) the 27B Q2_K stays fully on the GPU at a peak of 11.4 GB of 12.3 GB and decodes at 30.7 tok/s, and
+requests for large contexts (8k and 32k tokens) still load. Models far bigger than VRAM keep more layers
+resident under the new rule (gemma-3-27b: layers up to 36 instead of 32; Gemma 4 31B up to 30 instead of 29)
+with about 1 GB of VRAM still free at the peak. A desktop that holds more VRAM still pushes the largest models
+over the line, so these two rows depend on how much VRAM the desktop is using.
 
 ## Speculative decoding (ocak defaults)
 
@@ -63,12 +64,9 @@ NextN head. Same prompts as above, Vulkan, `tg128`:
 
 | Model | llama.cpp | ocak, MTP off | ocak, MTP on | MTP acceptance |
 |---|---:|---:|---:|---:|
-| RVN-IQ2_S-mtp | 28.3 | 34.6 | 67.1 | 84/84 (100%) |
+| RVN-IQ2_S-mtp | 28.7 | 34.7 | 67.1 | 84/84 (100%) |
 | Ornith-1.5-9B-Q4_K_M | 60.5 | 62.0 | 122.1 | 84/86 (98%) |
-| Qwen3.8-27B.i1-Q2_K | 28.8 | 11.0 | 36.8 | 84/84 (100%) |
-
-Qwen3.8-27B Q2_K runs with some layers in host memory (see above), which is why its MTP-off and MTP-on speeds
-are far below the 2026-11-30 figures (30.0 / 62.6). RVN fit on the card and matches the earlier ones (33.9 / 67.0).
+| Qwen3.8-27B.i1-Q2_K | 28.8 | 30.7 | 62.9 | 84/84 (100%) |
 
 Speculative decoding is lossless in ocak (greedy output identical with it on or off, checked by
 `ci/mtp_lossless.sh`). llama.cpp has its own speculative-decoding modes that were not used here.
