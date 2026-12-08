@@ -88,6 +88,62 @@ default (`auto`) used in the main table is not holding it back. The minicpm5 gap
 (-15% at 512 tokens, -2% against flash attention off and level with it on at 2048). On LFM3 ocak goes from
 -3% at 512 tokens to +18-19% at 2048, and on Qwen3.5-4B its lead shrinks from +6% to +3%.
 
+## Qwen4-35B-A3B (MoE, experts split between VRAM and host memory)
+
+The newest and largest model ocak supports: `Qwen4-35B-A3B-Q4_K_M.gguf` is 33.5 GiB (256 routed experts, 8 + 1
+shared, gated DeltaNet + gated attention, 14 GB n-gram embedding table), so on a 12 GB card, with 31 GB of RAM,
+both programs must keep most experts in host memory. Measured on 2026-12-09 at ocak `479472c`, with the
+desktop idle (0.5 GB of VRAM in use), `pp512` / `tg128` as above.
+
+**llama.cpp setup.** The pinned build (`5a09582d`) knows the `qwen4exp` architecture but rejects this GGUF
+(`unknown pre-tokenizer type: 'qwen4'`), so a copy of the same commit was built with one added line that maps
+`qwen4` to the `qwen35` pre-tokenizer (the same regex, see
+[DESIGN-qwen4exp.md](DESIGN-qwen4exp.md)); speed does not depend on the tokenizer.
+
+```diff
+-                    tokenizer_pre == "qwen35") {
++                    tokenizer_pre == "qwen35" ||
++                    tokenizer_pre == "qwen4") {
+```
+
+It was run as `llama-bench -m Qwen4-35B-A3B-Q4_K_M.gguf -ngl 99 -ncmoe N -p 512 -n 128` (2 repetitions, default
+6 threads, flash attention `auto`); `-ncmoe N` keeps the experts of the first N layers on the CPU, and N has to be
+tuned for the card, so a sweep is shown:
+
+| `-ncmoe` (of 40 layers) | pp512 | tg128 |
+|---:|---:|---:|
+| 40 | 222 | 17.4 |
+| 32 | 312 | 19.8 |
+| 28 | 348 | 21.7 |
+| 24 | 333 | 23.2 |
+| 20 | 423 (322 on a 3-repetition re-run) | 29.9 (26.1) |
+| 19 | 129 | 25.7 |
+| 18 | 297 | 15.9 |
+| 17 | 137 | 24.0 |
+| 16 | 134 (131) | 35.5 (33.3) |
+| 13 | 122 | 26.2 |
+| 11 | 137 | 24.6 |
+| 9 | 128 | 24.7 |
+| 7 | 149 | 16.0 |
+
+Below about `-ncmoe 20` llama.cpp's numbers become erratic (the card is nearly full and the 36 GB file does not fit
+in RAM, so the page cache is under pressure too): prefill falls to 120-150 tok/s while decode keeps its best value
+at `-ncmoe 16`. Its best prefill therefore comes from one setting and its best decode from another.
+
+| | pp512 | tg128 |
+|---|---:|---:|
+| llama.cpp, best prefill (`-ncmoe 20`) | 423 (322-423 over two runs) | 29.9 |
+| llama.cpp, best decode (`-ncmoe 16`) | 134 | 35.5 (33.3-35.5) |
+| ocak, speculation off (`OCAK_QWEN4_MTP=0`, `OCAK_PROMPT_LOOKUP=0`), median of 3 | 564 | 75.0 |
+| ocak, defaults (MTP head on, accepted 63/63 on the bench prompt) | 567 | 75.8 |
+
+ocak places 9-10 layers' experts in VRAM, the rest in host-visible memory behind per-layer VRAM caches (see
+[DESIGN-qwen4exp.md](DESIGN-qwen4exp.md)), and needs no tuning. Against llama.cpp's best observed number for each
+metric, ocak is at least +33% on prefill and +111% on decode, and it does both at once with a single setting.
+Three runs of ocak agreed within 2% on decode (74.8-76.6) and 5% on prefill (561-587) after a warm-up run; the
+warm-up matters because the model has to come from the page cache. Not compared: long contexts (see
+[PERFORMANCE.md](PERFORMANCE.md) for ocak's own numbers), image input, and llama.cpp with more threads.
+
 ## Not compared
 
 - **Xing and Inkling (MoE with experts in host memory)**: the llama.cpp build available for Xing

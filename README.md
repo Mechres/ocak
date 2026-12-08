@@ -38,7 +38,7 @@ models larger than the card's VRAM.
 | :--- | :--- | :--- |
 | `gemma4` | Gemma 4 E2B, E4B, 12B, 26B-A4B (MoE), 31B | local/global layers with 256/512-wide heads, shared KV layers, per-layer embeddings, logit soft-cap; image input with the model's `mmproj` (Vulkan and HIP), audio input on E2B / E4B / 12B; Vulkan, HIP and CPU |
 | `gemma3` | Gemma 3 1B / 4B / 27B (12B untested) | sliding-window + global layers, GeGLU, post-norms; image input on 4B+ with the model's `mmproj` (Vulkan and HIP) |
-| `qwen4exp` | Qwen4-35B-A3B (256 experts, 8 + 1 shared) | gated DeltaNet + gated attention, 4-stream hyper-connections, n-gram PLE embeddings; Vulkan (about 70 tok/s decode, about 58 after an 11k-token prompt, up to 90 on predictable text (VRAM expert caches, GPU PLE, MTP speculative decoding) and about 550 tok/s prefill on a 12 GB card, experts split between VRAM and host memory, prefix reuse between chat turns) and a CPU reference executor; sparse-attention indexer (exact for any context), `reasoning_effort` levels, image input (put the model's `mmproj-*.gguf` next to it), prefix reuse, native MTP head (`mtp-*.gguf` next to the model, on by default) |
+| `qwen4exp` | Qwen4-35B-A3B (256 experts, 8 + 1 shared) | gated DeltaNet + gated attention, 4-stream hyper-connections, n-gram PLE embeddings; Vulkan (about 75 tok/s decode, about 58 after an 11k-token prompt, up to 90 on predictable text (VRAM expert caches, GPU PLE, MTP speculative decoding) and about 565 tok/s prefill on a 12 GB card, experts split between VRAM and host memory, prefix reuse between chat turns) and a CPU reference executor; sparse-attention indexer (exact for any context), `reasoning_effort` levels, image input (put the model's `mmproj-*.gguf` next to it), prefix reuse, native MTP head (`mtp-*.gguf` next to the model, on by default) |
 | `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan and CPU |
 | `phi3` | Phi-3 / Phi-3.5 mini | fused QKV and gate/up, LongRoPE |
 | `olmo2` | OLMo 2 0425 1B (and larger) | no pre-norms, whole-vector QK-norm; Vulkan and CPU |
@@ -66,11 +66,14 @@ RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` 
 | Ornith-1.5-9B Q4_K_M (with MTP) | 5.4 GB | 1075 | 120 |
 | Qwen3.8-27B UD-IQ2_S | 7.8 GB | 311 | 42 |
 | Xing4.0-29B-A4B IQ3_XXS (MoE) | 10.8 GB | 963 | 49 |
+| Qwen4-35B-A3B Q4_K_M (MoE, experts in host memory) | 33.5 GB | 567 | 76 |
 
 Against llama.cpp's Vulkan backend on the same card (same-session numbers, speculative decoding off; see
 [docs/COMPARISON.md](docs/COMPARISON.md)), Ocak's prefill is 6-18% faster on the Qwen3.5-family hybrid
 models (67% on Qwen3.8-27B Q2_K; Qwen3.8-27B IQ2_S: 309 vs 261 tok/s prefill, 37 vs 30 tok/s decode), decode is
-within about 7% either way on small models, and prefill is 3-15% behind on small dense models.
+within about 7% either way on small models, and prefill is 3-15% behind on small dense models. On Qwen4-35B-A3B (33.5 GiB, experts
+split between VRAM and host memory) llama.cpp's best `--n-cpu-moe` settings reach 423 tok/s prefill and 36 tok/s decode, each at a
+different setting, against Ocak's 567 and 76 with no tuning.
 
 ## Quickstart
 
