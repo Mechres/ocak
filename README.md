@@ -75,6 +75,8 @@ within about 7% either way on small models, and prefill is 3-15% behind on small
 split between VRAM and host memory) llama.cpp's best `--n-cpu-moe` settings reach 423 tok/s prefill and 36 tok/s decode, each at a
 different setting, against Ocak's 567 and 76 with no tuning.
 
+Smaller Qwen4 quantizations are faster on a 12 GB card (Unsloth's UD-IQ4_XS decodes about 25% faster than Q4_K_M, UD-IQ3_XXS 30% and 2-3x on a smaller VRAM budget); see the table in [docs/COMPARISON.md](docs/COMPARISON.md).
+
 ## Quickstart
 
 Requirements: Rust (stable), a Vulkan 1.3 driver, and `glslc` or `glslangValidator` (see

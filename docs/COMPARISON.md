@@ -144,6 +144,31 @@ Three runs of ocak agreed within 2% on decode (74.8-76.6) and 5% on prefill (561
 warm-up matters because the model has to come from the page cache. Not compared: long contexts (see
 [PERFORMANCE.md](PERFORMANCE.md) for ocak's own numbers), image input, and llama.cpp with more threads.
 
+### Smaller quantizations of Qwen4 (ocak only)
+
+Qwen4's expert traffic over PCIe is what limits decode, so a file with smaller experts helps twice: more cache slots
+and resident layers for the same VRAM, and fewer bytes per cache miss. Unsloth publishes the model in many
+quantizations (`unsloth/Qwen4-35B-A3B-GGUF`, Apache-2.0, two-part GGUFs; ocak loads them from the first part). Measured
+on 2026-12-09 at ocak `v0.6.4` on the 12 GB RX 6700 XT with the desktop holding about 1.5 GB of VRAM; decode is the
+average of three 100-token greedy chats (after a warm-up chat) and prefill is a 2.2k-token prompt, MTP off (`OCAK_QWEN4_MTP=0`), one session.
+The `OCAK_QWEN4_VRAM_EXPERTS_MB` rows pin the VRAM given to experts to emulate a smaller card (the dense weights and
+KV are not scaled down, so they are a best case for such a card).
+
+| Experts in VRAM | Q4_K_M (33.5 GiB) | UD-IQ4_XS (29.8 GiB) | UD-IQ3_XXS (26.8 GiB) |
+|---|---:|---:|---:|
+| default budget (decode / prefill, tok/s) | 54 / 612 | 68 / 630 | 71 / 675 |
+| pinned to 3000 MB | 26 / 499 | 47 / 641 | 61 / 703 |
+| pinned to 1500 MB | 17 / 351 | 24 / 548 | 51 / 683 |
+
+With the MTP head on, IQ4_XS decoded at 63-80 tok/s and IQ3_XXS at 79-86 (65-72 at the 3000 MB pin); decode drifted by
+about 10% between sessions on the same configuration (IQ4_XS, MTP off: 68, later 64), so compare rows only within
+one session. At the 3000 MB pin MTP made IQ4_XS slower (33-36 against 47 with MTP off). IQ3_XXS puts all 40
+layers in host memory behind 103-expert caches at the default budget. Quality was only spot-checked, not
+benchmarked: a 36k-token needle was found with both files, five short questions were answered correctly, and an agent
+task (fix a planted bug, add a function with tests) passed with IQ3_XXS; IQ3_XXS reasons longer on some code prompts.
+UD-IQ4_XS is the better default for a 12 GB card (about 25% faster than Q4_K_M at almost the same speed as IQ3_XXS),
+UD-IQ3_XXS for 8 GB and below.
+
 ## Not compared
 
 - **Xing and Inkling (MoE with experts in host memory)**: the llama.cpp build available for Xing

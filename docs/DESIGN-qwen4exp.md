@@ -4,6 +4,10 @@ Status: Vulkan executor (`qwen4_vk.rs`) and CPU reference executor (`qwen4_exec.
 2048 wide, 256 experts with 8 routed + 1 shared, 3B active). The GGUF comes from `ggml-org/Qwen4-35B-A3B-GGUF`
 (`ocak pull ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf`, 33.5 GiB; the machine needs the disk and
 RAM or swap for the memory-mapped file, the 160M-row n-gram table is only touched sparsely).
+Smaller files run faster on a 12 GB card: Unsloth's `unsloth/Qwen4-35B-A3B-GGUF` `UD-IQ4_XS/` (29.8 GiB, recommended) and
+`UD-IQ3_XXS/` (26.8 GiB, for 8 GB cards) are two-part GGUFs that load from their first part, with no change to the
+executor (measurements in [COMPARISON.md](COMPARISON.md)). The MTP head of a split model is looked up as
+`mtp-<first part's file name>` (for example `mtp-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`), or set `OCAK_MTP_FROM`.
 
 ## Architecture (transcribed from llama.cpp `src/models/qwen4exp.cpp`)
 
