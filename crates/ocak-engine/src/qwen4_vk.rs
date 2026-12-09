@@ -2014,13 +2014,7 @@ impl Qwen4VkExec {
                         (&self.b.router, 0, bytemuck::cast_slice_mut(&mut router)),
                     ])
                     .map_err(be)?;
-                    let mut moe = Vec::with_capacity(tokens.len() * n);
-                    for t in 0..tokens.len() {
-                        moe.extend(
-                            self.cpu
-                                .ffn_routed(il, &ffn_in[t * n..(t + 1) * n], &router[t * n_exp..(t + 1) * n_exp]),
-                        );
-                    }
+                    let moe = self.cpu.ffn_routed_batch(il, &ffn_in, &router, tokens.len());
                     ctx.upload(&self.b.moe_up, 0, bytemuck::cast_slice(&moe)).map_err(be)?;
                     rec = ctx.try_begin().map_err(be)?;
                     rec.set_defer_barriers(defer_barriers());

@@ -1003,6 +1003,112 @@ impl Qwen4Exec {
         out
     }
 
+    /// Routed experts for `n` tokens at once: route every token, group the (token, slot) pairs by expert and run each
+    /// expert's three matrices once over its tokens (`gemm`), so the weights are read once per chunk instead of once
+    /// per token. `xs` holds `n` rows of `n_embd`, `logits` `n` rows of `n_expert`; each token's output is the same
+    /// rank-ordered, weight-scaled sum `routed_experts` produces.
+    fn routed_experts_batch(&self, il: usize, xs: &[f32], logits: &[f32], n: usize) -> Vec<f32> {
+        let f = &self.layers[il].ffn;
+        let (ne, nu, e) = (self.n_expert, self.n_used, self.n_embd);
+        let mut wts = vec![0f32; n * nu];
+        let mut lists: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
+        for t in 0..n {
+            let lg = &logits[t * ne..(t + 1) * ne];
+            let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut probs: Vec<f32> = lg.iter().map(|l| (l - mx).exp()).collect();
+            let sum: f32 = probs.iter().sum();
+            for p in &mut probs {
+                *p /= sum;
+            }
+            let mut idx: Vec<usize> = (0..ne).collect();
+            idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+            idx.truncate(nu);
+            let wsum: f32 = idx.iter().map(|&x| probs[x]).sum();
+            for (slot, &ex) in idx.iter().enumerate() {
+                wts[t * nu + slot] = probs[ex] / wsum;
+                lists[ex].push((t, slot));
+            }
+        }
+        let (rows_gu, rows_d) = (f.gate_exps.rows(), f.down_exps.rows());
+        let (rb_gu, rb_d) = (
+            f.gate_exps.info.ty.row_bytes(f.gate_exps.k()).unwrap_or(0),
+            f.down_exps.info.ty.row_bytes(f.down_exps.k()).unwrap_or(0),
+        );
+        let (gate_all, up_all, down_all) = (self.data(&f.gate_exps), self.data(&f.up_exps), self.data(&f.down_exps));
+        let (ty_g, ty_u, ty_d) = (f.gate_exps.info.ty, f.up_exps.info.ty, f.down_exps.info.ty);
+        let (k_gu, k_d) = (f.gate_exps.k(), f.down_exps.k());
+        // One expert per task: each runs its three matrices serially over its tokens, so the weights are read once.
+        let done: Vec<(usize, Vec<f32>)> = lists
+            .par_iter()
+            .enumerate()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(ex, list)| {
+                let cnt = list.len();
+                let mut x = vec![0f32; cnt * k_gu];
+                for (i, &(t, _)) in list.iter().enumerate() {
+                    x[i * k_gu..(i + 1) * k_gu].copy_from_slice(&xs[t * k_gu..(t + 1) * k_gu]);
+                }
+                let mut g = vec![0f32; cnt * rows_gu];
+                let mut u = vec![0f32; cnt * rows_gu];
+                gemv::gemm_serial(
+                    ty_g,
+                    &gate_all[ex * rows_gu * rb_gu..(ex + 1) * rows_gu * rb_gu],
+                    &x,
+                    &mut g,
+                    k_gu,
+                    rows_gu,
+                    cnt,
+                );
+                gemv::gemm_serial(
+                    ty_u,
+                    &up_all[ex * rows_gu * rb_gu..(ex + 1) * rows_gu * rb_gu],
+                    &x,
+                    &mut u,
+                    k_gu,
+                    rows_gu,
+                    cnt,
+                );
+                let mut mid = vec![0f32; cnt * rows_gu];
+                for i in 0..cnt {
+                    let r = i * rows_gu..(i + 1) * rows_gu;
+                    ops::swiglu(&g[r.clone()], &u[r.clone()], &mut mid[r]);
+                }
+                let mut d = vec![0f32; cnt * rows_d];
+                gemv::gemm_serial(
+                    ty_d,
+                    &down_all[ex * rows_d * rb_d..(ex + 1) * rows_d * rb_d],
+                    &mid,
+                    &mut d,
+                    k_d,
+                    rows_d,
+                    cnt,
+                );
+                (ex, d)
+            })
+            .collect();
+        let mut slot_out = vec![0f32; n * nu * e];
+        for (ex, d) in &done {
+            for (i, &(t, slot)) in lists[*ex].iter().enumerate() {
+                let w = wts[t * nu + slot];
+                let dst = (t * nu + slot) * e;
+                for (o, v) in slot_out[dst..dst + e].iter_mut().zip(&d[i * rows_d..i * rows_d + e]) {
+                    *o = v * w;
+                }
+            }
+        }
+        let mut out = vec![0f32; n * e];
+        for t in 0..n {
+            let o = &mut out[t * e..(t + 1) * e];
+            for slot in 0..nu {
+                let so = &slot_out[(t * nu + slot) * e..(t * nu + slot + 1) * e];
+                for (ov, v) in o.iter_mut().zip(so) {
+                    *ov += v;
+                }
+            }
+        }
+        out
+    }
+
     fn shared_expert(&self, il: usize, x: &[f32]) -> Vec<f32> {
         let f = &self.layers[il].ffn;
         let n = self.n_embd;
@@ -1339,9 +1445,12 @@ impl Qwen4Exec {
         })
     }
 
-    /// Routed-expert half of the MoE for layer `il` given the router logits (CPU).
-    pub(crate) fn ffn_routed(&self, il: usize, x: &[f32], logits: &[f32]) -> Vec<f32> {
-        self.routed_experts(il, x, logits)
+    /// `ffn_routed` for a chunk of `n` tokens (rows of `x` / `logits`), batched by expert.
+    pub(crate) fn ffn_routed_batch(&self, il: usize, x: &[f32], logits: &[f32], n: usize) -> Vec<f32> {
+        if n == 1 {
+            return self.routed_experts(il, x, logits);
+        }
+        self.routed_experts_batch(il, x, logits, n)
     }
 
     /// CPU-side sequence state: the token history (for the PLE n-gram hash) and the PLE conv history, flattened.

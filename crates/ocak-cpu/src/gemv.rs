@@ -513,6 +513,44 @@ pub fn gemm(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usi
     }
 }
 
+/// `gemm` on the calling thread only, for callers that are already parallel (one expert per task).
+pub fn gemm_serial(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usize, n: usize) {
+    let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
+    assert!(w.len() >= rb * m && ys.len() >= n * m && xs.len() >= n * k);
+    let q8 = crate::q8::enabled() && crate::q8::supported(ty) && k.is_multiple_of(32);
+    let acts: Vec<crate::q8::Q8Act> = if q8 {
+        (0..n)
+            .map(|t| {
+                let mut a = crate::q8::Q8Act::default();
+                a.quantize(&xs[t * k..(t + 1) * k]);
+                a
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for r in 0..m {
+        let row = &w[r * rb..(r + 1) * rb];
+        let mut t0 = 0;
+        if q8 && crate::q8::has_dot4(ty) {
+            while t0 + 4 <= n {
+                let v = crate::q8::row_dot4_q8(ty, row, [&acts[t0], &acts[t0 + 1], &acts[t0 + 2], &acts[t0 + 3]]);
+                for (j, x) in v.iter().enumerate() {
+                    ys[(t0 + j) * m + r] = *x;
+                }
+                t0 += 4;
+            }
+        }
+        for t in t0..n {
+            ys[t * m + r] = if q8 {
+                crate::q8::row_dot_q8(ty, row, &acts[t])
+            } else {
+                row_dot(ty, row, &xs[t * k..(t + 1) * k])
+            };
+        }
+    }
+}
+
 /// Same as `gemv` but always with f32 activations (the reference path).
 pub fn gemv_f32(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize) {
     let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
@@ -775,6 +813,27 @@ mod tests {
                     assert!((y[t * m + r] - yr[r]).abs() < 1e-3 * (1.0 + yr[r].abs()), "{:?} t{t} r{r}", ty);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn gemm_serial_is_bit_identical_to_gemm() {
+        let mut rng = Lcg(5);
+        for ty in [
+            GgmlType::Q4K,
+            GgmlType::Q6K,
+            GgmlType::Q8_0,
+            GgmlType::Q2K,
+            GgmlType::IQ4XS,
+            GgmlType::F16,
+        ] {
+            let (k, m, n) = (512usize, 70usize, 9usize); // two four-token groups and a remainder
+            let w = random_rows(ty, k, m, &mut rng);
+            let xs: Vec<f32> = (0..k * n).map(|_| rng.f()).collect();
+            let (mut a, mut b) = (vec![0f32; m * n], vec![0f32; m * n]);
+            gemm(ty, &w, &xs, &mut a, k, m, n);
+            gemm_serial(ty, &w, &xs, &mut b, k, m, n);
+            assert_eq!(a, b, "{ty:?}");
         }
     }
 }
