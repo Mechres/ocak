@@ -63,6 +63,7 @@ Replace the single shared `kv` with one buffer per full-attention layer (`kv_off
   transient overhead is one layer (at most about 0.4 GB at 336k) rather than a second copy of the whole cache.
 
 This step can ship alone and is testable by itself (greedy output must be byte-identical).
+**Done** (greedy output at 16k byte-identical to before; needle at the start of a 36.6k-token prompt found; the engine's 4 GiB check now uses one layer's KV).
 
 ### 3. `grow(new_cap)` in the executor
 

@@ -1161,8 +1161,8 @@ pub struct Qwen4Mem {
     pub scratch: u64,
     /// KV cache plus indexer caches per 16 tokens of context.
     pub page_bytes: u64,
-    /// The part of `page_bytes` that lives in the one shared KV buffer (the indexer caches are separate per-layer
-    /// buffers), which is what Vulkan's 4 GiB storage-buffer limit applies to.
+    /// Bytes per 16-token page of the largest single Vulkan buffer: one attention layer's KV (every layer has its own
+    /// buffer, as do its indexer caches), which is what Vulkan's 4 GiB storage-buffer limit applies to.
     pub kv_buffer_page_bytes: u64,
 }
 
@@ -1213,8 +1213,8 @@ impl Qwen4Mem {
             .ints("qwen4exp.attention.compress_ratios")
             .and_then(|v| v.iter().copied().find(|&r| r > 0))
             .unwrap_or(0) as u64;
-        let mut page = n_full * (ocak_vk_page_words(n_kv, hd) as u64 * 4);
-        let kv_buffer_page_bytes = page;
+        let kv_buffer_page_bytes = ocak_vk_page_words(n_kv, hd) as u64 * 4;
+        let mut page = n_full * kv_buffer_page_bytes;
         if let Some(blocks) = 16u64.checked_div(kpool) {
             page += n_full * (16 * idx_dim * 4 + blocks * idx_dim * 4);
             // The indexer's score scratch: one row of blocks per prefill-batch token.

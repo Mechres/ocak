@@ -76,7 +76,9 @@ enum GMixer {
         o: GMat,
         q_norm: Buffer,
         k_norm: Buffer,
-        kv_off: u64,
+        /// This layer's own KV buffer (one per attention layer: no shared 4 GiB-limited buffer, and a layer can be
+        /// replaced by a bigger one without touching the others).
+        kv: Buffer,
         idx: Option<GIdx>,
     },
 }
@@ -116,7 +118,6 @@ struct GMtp {
     enorm: Buffer,
     hnorm: Buffer,
     head: GHc,
-    kv: Buffer,
     /// `[stream][enorm(e); hnorm(h_s)]` input rows of `eh_proj`.
     in4: Buffer,
     emb: Buffer,
@@ -210,7 +211,6 @@ struct Bufs {
     e_tmp: Buffer,
     logits: Buffer,
     pt: Buffer,
-    kv: Buffer,
 }
 
 pub struct Qwen4VkExec {
@@ -380,7 +380,6 @@ impl Qwen4VkExec {
         let (layers_w, output_w, head_w) = cpu.weights();
         let n_pages = max_ctx.div_ceil(16) + 1;
         let page_words = ocak_vk::kv_page_words(n_kv, hd);
-        let mut kv_words = 0u64;
         let mut layers = Vec::with_capacity(layers_w.len());
         let mut ple_layer = None;
         // Expert placement: VRAM first (OCAK_QWEN4_VRAM_EXPERTS_MB, default 6500), then host-visible GTT; layers
@@ -546,30 +545,26 @@ impl Qwen4VkExec {
                     k_norm,
                     o,
                     idx,
-                } => {
-                    let off = kv_words;
-                    kv_words += (n_pages * page_words) as u64;
-                    GMixer::Full {
-                        q: upload_mat(&ctx, &g, q)?,
-                        k: upload_mat(&ctx, &g, k)?,
-                        v: upload_mat(&ctx, &g, v)?,
-                        o: upload_mat(&ctx, &g, o)?,
-                        q_norm: upload_f32(&ctx, q_norm)?,
-                        k_norm: upload_f32(&ctx, k_norm)?,
-                        kv_off: off,
-                        idx: match idx {
-                            Some(w) => Some(GIdx {
-                                q_proj: upload_mat(&ctx, &g, &w.q_proj)?,
-                                k_proj: upload_mat(&ctx, &g, &w.k_proj)?,
-                                q_norm: upload_f32(&ctx, &w.q_norm)?,
-                                k_norm: upload_f32(&ctx, &w.k_norm)?,
-                                raw: zeros(&ctx, (max_ctx + PB) * idx_dim)?,
-                                pooled: zeros(&ctx, (max_ctx / idx_kpool.max(1) + 8) * idx_dim)?,
-                            }),
-                            None => None,
-                        },
-                    }
-                }
+                } => GMixer::Full {
+                    q: upload_mat(&ctx, &g, q)?,
+                    k: upload_mat(&ctx, &g, k)?,
+                    v: upload_mat(&ctx, &g, v)?,
+                    o: upload_mat(&ctx, &g, o)?,
+                    q_norm: upload_f32(&ctx, q_norm)?,
+                    k_norm: upload_f32(&ctx, k_norm)?,
+                    kv: ctx.create_device_buffer(((n_pages * page_words) as u64 * 4).max(16)).map_err(be)?,
+                    idx: match idx {
+                        Some(w) => Some(GIdx {
+                            q_proj: upload_mat(&ctx, &g, &w.q_proj)?,
+                            k_proj: upload_mat(&ctx, &g, &w.k_proj)?,
+                            q_norm: upload_f32(&ctx, &w.q_norm)?,
+                            k_norm: upload_f32(&ctx, &w.k_norm)?,
+                            raw: zeros(&ctx, (max_ctx + PB) * idx_dim)?,
+                            pooled: zeros(&ctx, (max_ctx / idx_kpool.max(1) + 8) * idx_dim)?,
+                        }),
+                        None => None,
+                    },
+                },
             };
             let f = &l.ffn;
             let sg = {
@@ -665,7 +660,6 @@ impl Qwen4VkExec {
         let pt: Vec<u32> = (0..n_pages as u32).collect();
         let pt_buf = ctx.create_device_buffer((n_pages * 4).max(16) as u64).map_err(be)?;
         ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt)).map_err(be)?;
-        let kv = ctx.create_device_buffer((kv_words * 4).max(16)).map_err(be)?;
         let q_dim = n_head * hd;
         let conv_ch = 2 * kh * sd + vh * sd;
         let (n_exp, n_used) = cpu.n_expert_used();
@@ -756,7 +750,6 @@ impl Qwen4VkExec {
             e_tmp: z(p * n_used * n)?,
             logits: z(n_vocab)?,
             pt: pt_buf,
-            kv,
         };
         let stage = if n_gtt > 0 {
             let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
@@ -827,7 +820,6 @@ impl Qwen4VkExec {
         let (_, idx_dim, _, idx_kpool) = self.cpu.idx_params();
         let n_pages = self.max_ctx.div_ceil(16) + 1;
         let page_words = ocak_vk::kv_page_words(n_kv, hd);
-        let kv = ctx.create_device_buffer(((n_pages * page_words) as u64 * 4).max(16)).map_err(be)?;
         let l = &w.layer;
         let Mixer::Full {
             q,
@@ -848,7 +840,7 @@ impl Qwen4VkExec {
             o: upload_mat(&ctx, mg, o)?,
             q_norm: upload_f32(&ctx, q_norm)?,
             k_norm: upload_f32(&ctx, k_norm)?,
-            kv_off: 0,
+            kv: ctx.create_device_buffer(((n_pages * page_words) as u64 * 4).max(16)).map_err(be)?,
             idx: match idx {
                 Some(w) => Some(GIdx {
                     q_proj: upload_mat(&ctx, mg, &w.q_proj)?,
@@ -916,7 +908,6 @@ impl Qwen4VkExec {
             enorm: upload_f32(&ctx, &w.enorm)?,
             hnorm: upload_f32(&ctx, &w.hnorm)?,
             head: upload_hc(&ctx, mg, &w.head)?,
-            kv,
             in4: zeros(&ctx, hc * 2 * n)?,
             emb: zeros(&ctx, n)?,
             hrows: zeros(&ctx, MTP_WARM_ROWS * hc * n)?,
@@ -957,7 +948,7 @@ impl Qwen4VkExec {
         rec.barrier();
         let rope0 = (pos as i64 + self.delta) as u32;
         self.rec_hc_mix(rec, &l.hc_attn, &b.inj_a, 1);
-        self.rec_full(rec, l, pos, 1, &m.kv, rope0, false);
+        self.rec_full(rec, l, pos, 1, rope0, false);
         rec.hc_combine_batch(&b.res, &b.block, &b.inj_a, nn, st, 1);
         rec.barrier();
         self.rec_hc_mix(rec, &l.hc_ffn, &b.inj_f, 1);
@@ -1210,7 +1201,7 @@ impl Qwen4VkExec {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn rec_full(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, pos0: usize, bt: u32, kvb: &Buffer, rope0: u32, mrope: bool) {
+    fn rec_full(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, pos0: usize, bt: u32, rope0: u32, mrope: bool) {
         let GMixer::Full {
             q,
             k,
@@ -1218,7 +1209,7 @@ impl Qwen4VkExec {
             o,
             q_norm,
             k_norm,
-            kv_off,
+            kv,
             idx,
         } = &l.mixer
         else {
@@ -1247,9 +1238,9 @@ impl Qwen4VkExec {
         }
         rec.barrier();
         if bt == 1 {
-            rec.kv_write(&b.k, 0, &b.v, 0, kvb, *kv_off, &b.pt, 0, pos0 as u32, nkv * hdu, hdu);
+            rec.kv_write(&b.k, 0, &b.v, 0, kv, 0, &b.pt, 0, pos0 as u32, nkv * hdu, hdu);
         } else {
-            rec.kv_write_batch(&b.k, 0, &b.v, 0, kvb, *kv_off, &b.pt, 0, pos0 as u32, nkv * hdu, hdu, bt);
+            rec.kv_write_batch(&b.k, 0, &b.v, 0, kv, 0, &b.pt, 0, pos0 as u32, nkv * hdu, hdu, bt);
         }
         rec.barrier();
         // Indexer: keep the raw/pooled key caches current; past ~2050 tokens also pick the blocks to attend.
@@ -1337,8 +1328,8 @@ impl Qwen4VkExec {
             let scale = 1.0 / (hd as f32).sqrt();
             rec.attn_sparse(
                 &b.q,
-                kvb,
-                *kv_off,
+                kv,
+                0,
                 &b.pt,
                 &b.idx_ids,
                 &b.idx_cnt,
@@ -1353,9 +1344,9 @@ impl Qwen4VkExec {
                 bt,
             );
         } else if bt == 1 {
-            rec.attention_swa(&b.q, 0, kvb, *kv_off, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0);
+            rec.attention_swa(&b.q, 0, kv, 0, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0);
         } else {
-            rec.attention_prefill(&b.q, 0, kvb, *kv_off, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
+            rec.attention_prefill(&b.q, 0, kv, 0, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
         }
         rec.barrier();
         rec.mul_sigmoid(&b.attn, &b.g, bt * nh * hdu);
@@ -1662,7 +1653,7 @@ impl Qwen4VkExec {
                     lin_idx += 1;
                     self.rec_linear(&mut rec, l, bt, snap)
                 }
-                GMixer::Full { .. } => self.rec_full(&mut rec, l, pos0, bt, &self.b.kv, self.chunk_rope0 as u32, self.chunk_mrope),
+                GMixer::Full { .. } => self.rec_full(&mut rec, l, pos0, bt, self.chunk_rope0 as u32, self.chunk_mrope),
             }
             rec.hc_combine_batch(&self.b.res, &self.b.block, &self.b.inj_a, nn, st, bt);
             rec.barrier();
