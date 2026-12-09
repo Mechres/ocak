@@ -72,6 +72,15 @@ pub struct HipMtpShared {
 /// One-token-at-a-time transformer/hybrid forward pass with paged KV + recurrent states.
 pub trait Executor: Send {
     fn name(&self) -> String;
+    /// Tokens the executor's KV caches are allocated for right now, when that is less than the context limit (they grow on demand).
+    fn kv_capacity(&self) -> Option<usize> {
+        None
+    }
+    /// A request is about to run `tokens` positions (prompt plus a first stretch of output): grow the caches to fit, and
+    /// when `fresh` (nothing cached is reused) shrink them back if they are larger than that needs. Default: no-op.
+    fn reserve_context(&mut self, _tokens: usize, _fresh: bool) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// The hidden state the MTP drafter conditions on, from the last forward with `Out::hidden` (default: `hidden()`).
     fn mtp_hidden(&self) -> &[f32] {
         self.hidden()

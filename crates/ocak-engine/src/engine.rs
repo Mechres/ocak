@@ -837,6 +837,10 @@ impl NativeEngine {
     pub fn max_ctx(&self) -> usize {
         self.max_ctx
     }
+    /// Tokens the executor's caches hold room for now (`max_ctx` unless they grow on demand).
+    pub fn kv_capacity(&self) -> usize {
+        self.exec.kv_capacity().unwrap_or(self.max_ctx)
+    }
     pub fn kv_pages(&self) -> usize {
         self.pager.capacity()
     }
@@ -1243,6 +1247,11 @@ impl NativeEngine {
             self.exec.set_swa_lease(l);
         }
 
+        // Qwen4 on Vulkan sizes its caches to the context in use: grow for this prompt, or shrink back after a long one.
+        if let Err(e) = self.exec.reserve_context(tokens.len() + req.max_tokens.min(256), cache_n == 0) {
+            self.pager.release(&pages);
+            return Err(e);
+        }
         let ensure_page = |pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize| -> Result<(), EngineError> {
             let need = pos / PAGE_TOKENS + 1;
             while pages.len() < need {

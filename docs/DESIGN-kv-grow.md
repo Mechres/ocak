@@ -155,5 +155,12 @@ conversation cache is empty; it needs the same code run in reverse plus promotio
 - **Engine.** The load-time clamp already budgets only the dense weights and the KV for the whole context (no expert
   cache), which is the minimum-configuration bound this design asked for, so it is unchanged. It does not count the
   MTP head's KV (about 2.5 KB per token); the physical check above covers that case at growth time.
-- **Not done:** shrinking after a long request (section 5), a request-start reservation, reporting the current
-  capacity in `/v1/ocak/status`.
+- **Request-start reservation and shrinking.** `Executor::reserve_context(prompt + min(max_tokens, 256), fresh)` is called
+  by the engine once the prefix match is known. It grows to the tier the prompt needs (so a 200k prefill grows once, not
+  per chunk) and, when nothing cached is reused (`cache_n == 0`), shrinks back to the smallest tier that fits: the KV and
+  indexer buffers are recreated (contents are dead), and the expert placement is set to exactly what a fresh load at that
+  capacity would choose (layers are promoted again; the budget is also capped by the VRAM free right now, in case another
+  program took some). `OCAK_QWEN4_SHRINK=0` keeps the capacity after a long request.
+- **Status.** `/v1/ocak/status` active engine has `kv_capacity` next to `max_ctx`.
+- **Measured** (12 GB RX 6700 XT, `--max-ctx 336384`, server, MTP on): short chat 68-79 tok/s; 36.6k-token needle found
+  (grew 16k -> 64k in 82 ms); the next short chats ran at 68-79 tok/s again after shrinking back (44 ms).

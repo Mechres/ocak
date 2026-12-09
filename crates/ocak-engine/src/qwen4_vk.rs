@@ -225,6 +225,9 @@ pub struct Qwen4VkExec {
     /// Context limit, and the token capacity the KV, indexer and MTP caches are allocated for now (`grow`).
     max_ctx: usize,
     cap: usize,
+    /// First capacity: the tiers are this doubled.
+    cap_base: usize,
+    shrink_on: bool,
     gguf: Arc<GgufFile>,
     gs: GrowState,
     /// Text RoPE offset (positions after images) and, for the chunk being recorded, whether it needs the multimodal
@@ -315,9 +318,9 @@ fn zeros(ctx: &Arc<VkContext>, n: usize) -> Result<Buffer, EngineError> {
     upload_f32(ctx, &vec![0f32; n.max(4)])
 }
 
-/// Replaces `buf` with a `new_bytes` one (zeroed when `zero`) holding its old contents.
+/// Replaces `buf` with a `new_bytes` one (zeroed when `zero`); growing copies the old contents over.
 fn regrow(ctx: &Arc<VkContext>, buf: &mut Buffer, new_bytes: u64, zero: bool) -> Result<(), EngineError> {
-    if new_bytes <= buf.size() {
+    if new_bytes == buf.size() {
         return Ok(());
     }
     let nb = if zero {
@@ -325,9 +328,12 @@ fn regrow(ctx: &Arc<VkContext>, buf: &mut Buffer, new_bytes: u64, zero: bool) ->
     } else {
         ctx.create_device_buffer(new_bytes).map_err(be)?
     };
-    let mut rec = ctx.try_begin().map_err(be)?;
-    rec.copy_buf_region(buf, 0, &nb, 0, buf.size());
-    rec.finish_and_wait().map_err(be)?;
+    // Growing keeps the contents; shrinking is only done when they are dead (a request with no reusable prefix).
+    if new_bytes > buf.size() {
+        let mut rec = ctx.try_begin().map_err(be)?;
+        rec.copy_buf_region(buf, 0, &nb, 0, buf.size());
+        rec.finish_and_wait().map_err(be)?;
+    }
     *buf = nb;
     Ok(())
 }
@@ -899,6 +905,8 @@ impl Qwen4VkExec {
             stage,
             max_ctx,
             cap,
+            cap_base: cap,
+            shrink_on: !grow_off && !std::env::var("OCAK_QWEN4_SHRINK").is_ok_and(|v| v == "0"),
             gguf: Arc::clone(&g),
             gs: GrowState {
                 budget: budget_for,
@@ -936,16 +944,54 @@ impl Qwen4VkExec {
         Ok(ex)
     }
 
+    /// The capacity tier that holds `need` tokens: the first capacity doubled until it fits, at most `max_ctx`.
+    fn tier_for(&self, need: usize) -> usize {
+        let mut c = self.cap_base.max(256);
+        while c < need {
+            c *= 2;
+        }
+        c.min(self.max_ctx)
+    }
+
     /// Makes room for `need` tokens (a request reached past the capacity): `grow` to the next tier.
     fn ensure_cap(&mut self, need: usize) -> Result<(), EngineError> {
         if need <= self.cap || self.cap >= self.max_ctx {
             return Ok(());
         }
-        let mut c = self.cap.max(256);
-        while c < need {
-            c *= 2;
+        self.grow(self.tier_for(need))
+    }
+
+    /// Gives VRAM back after a long request: moves to the smaller capacity `new_cap` and the expert placement a fresh load
+    /// with that context would choose. Only for a request that reuses nothing in the caches (their contents are dropped).
+    fn shrink(&mut self, new_cap: usize) -> Result<(), EngineError> {
+        let t0 = std::time::Instant::now();
+        let old_cap = self.cap;
+        // Reset first: if anything below fails, the next `ensure_cap` rebuilds every buffer for the tier it needs.
+        self.cap = 256;
+        self.resize_buffers(new_cap)?;
+        self.cap = new_cap;
+        // Other programs may have taken VRAM since load: never plan past what is free now.
+        let mut budget = (self.gs.budget)(new_cap);
+        if let Some(t) = ocak_sysfs::amdgpu::discover_amd_gpu()
+            .map(|d| d.telemetry())
+            .filter(|t| t.vram_total_bytes > 0 && !t.is_apu())
+        {
+            let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+            let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
+            budget = budget.min((held + free).saturating_sub(512 << 20));
         }
-        self.grow(c.min(self.max_ctx))
+        self.replan(budget, true)?;
+        self.log_capacity(old_cap, t0);
+        Ok(())
+    }
+
+    fn held_vram(&self, p: Place, il: usize) -> u64 {
+        let n_exp = self.cpu.n_expert_used().0.max(1) as u64;
+        match p {
+            Place::Resident => self.gs.pi.lbytes[il],
+            Place::Host(s) => s as u64 * self.gs.pi.lbytes[il] / n_exp,
+            Place::Cpu => 0,
+        }
     }
 
     /// Raises the token capacity of the KV, indexer and MTP caches to `new_cap`. The expert placement is first re-planned
@@ -955,7 +1001,6 @@ impl Qwen4VkExec {
     fn grow(&mut self, new_cap: usize) -> Result<(), EngineError> {
         let t0 = std::time::Instant::now();
         let old_cap = self.cap;
-        let ctx = Arc::clone(&self.ctx);
         // Physical check (the plan's budget keeps a margin; this stops an over-large limit from losing the device).
         if let (Some(p), Some(t)) = (
             crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, PB),
@@ -976,7 +1021,15 @@ impl Qwen4VkExec {
                 )));
             }
         }
-        self.replan((self.gs.budget)(new_cap))?;
+        self.replan((self.gs.budget)(new_cap), false)?;
+        self.resize_buffers(new_cap)?;
+        self.cap = new_cap;
+        self.log_capacity(old_cap, t0);
+        Ok(())
+    }
+
+    fn resize_buffers(&mut self, new_cap: usize) -> Result<(), EngineError> {
+        let ctx = Arc::clone(&self.ctx);
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
         let (_, idx_dim, _, kpool) = self.cpu.idx_params();
         let kpool = kpool.max(1);
@@ -1006,7 +1059,11 @@ impl Qwen4VkExec {
         let pt_buf = ctx.create_device_buffer((new_pages * 4).max(16)).map_err(be)?;
         ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt)).map_err(be)?;
         self.b.pt = pt_buf;
-        self.cap = new_cap;
+        Ok(())
+    }
+
+    fn log_capacity(&self, old_cap: usize, t0: std::time::Instant) {
+        let new_cap = self.cap;
         let (mut nres, mut nhost, mut ncpu) = (0, 0, 0);
         for p in &self.gs.place {
             match p {
@@ -1019,7 +1076,6 @@ impl Qwen4VkExec {
             "ocak: qwen4exp context capacity {old_cap} -> {new_cap} tokens in {:.0} ms (experts: {nres} resident, {nhost} host, {ncpu} CPU)",
             t0.elapsed().as_secs_f64() * 1e3
         );
-        Ok(())
     }
 
     /// The placement that results from moving to `want` (never promoting) and the VRAM bytes it would release.
@@ -1048,46 +1104,51 @@ impl Qwen4VkExec {
 
     fn replan_gain(&self, budget: u64) -> u64 {
         let target = self.replan_target(&self.gs.pi.plan(budget).0);
-        let n_exp = self.cpu.n_expert_used().0.max(1) as u64;
-        let held = |p: Place, il: usize| match p {
-            Place::Resident => self.gs.pi.lbytes[il],
-            Place::Host(s) => s as u64 * self.gs.pi.lbytes[il] / n_exp,
-            Place::Cpu => 0,
-        };
         (0..target.len())
-            .map(|il| held(self.gs.place[il], il).saturating_sub(held(target[il], il)))
+            .map(|il| self.held_vram(self.gs.place[il], il).saturating_sub(self.held_vram(target[il], il)))
             .sum()
     }
 
-    /// Moves the expert placement to the plan for `budget` bytes of VRAM (see `replan_target`).
-    fn replan(&mut self, budget: u64) -> Result<(), EngineError> {
+    /// Moves the expert placement to the plan for `budget` bytes of VRAM: towards it without promoting any layer (growth,
+    /// see `replan_target`) or exactly onto it (`promote`, shrinking back to a smaller capacity).
+    fn replan(&mut self, budget: u64, promote: bool) -> Result<(), EngineError> {
         let (want, _) = self.gs.pi.plan(budget);
-        let target = self.replan_target(&want);
+        let target = if promote { want } else { self.replan_target(&want) };
         let ctx = Arc::clone(&self.ctx);
         let g = Arc::clone(&self.gguf);
         let n_exp_total = self.cpu.n_expert_used().0;
         let (lw, _, _) = self.cpu.weights();
+        let before = self.gs.place.clone();
+        // Release first, then allocate: what a layer gives up pays for what another takes. A layer whose build fails
+        // stays on the CPU, which is always valid.
         for il in 0..target.len() {
-            let (cur, eff) = (self.gs.place[il], target[il]);
+            let (cur, eff) = (before[il], target[il]);
+            if cur == eff {
+                continue;
+            }
+            if matches!((cur, eff), (Place::Host(_), Place::Host(_))) {
+                if let Some(e) = self.layers[il].exp.as_mut() {
+                    e.cache = None;
+                }
+            } else {
+                self.layers[il].exp = None;
+                self.gs.place[il] = Place::Cpu;
+            }
+        }
+        for il in 0..target.len() {
+            let (cur, eff) = (before[il], target[il]);
             if cur == eff {
                 continue;
             }
             let f = &lw[il].ffn;
-            match (cur, eff) {
-                (_, Place::Cpu) => self.layers[il].exp = None,
-                (Place::Host(_), Place::Host(b)) => {
-                    if let Some(e) = self.layers[il].exp.as_mut() {
-                        e.cache = None;
-                        if b > 0 {
-                            e.cache = crate::expert_cache::ExpertCache::new(&ctx, &[e.g_slice, e.u_slice, e.d_slice], n_exp_total, b);
-                        }
+            if matches!((cur, eff), (Place::Host(_), Place::Host(_))) {
+                if let (Some(e), Place::Host(b)) = (self.layers[il].exp.as_mut(), eff) {
+                    if b > 0 {
+                        e.cache = crate::expert_cache::ExpertCache::new(&ctx, &[e.g_slice, e.u_slice, e.d_slice], n_exp_total, b);
                     }
                 }
-                _ => {
-                    // Resident -> host: free the VRAM copy first, then upload to host memory with a smaller cache.
-                    self.layers[il].exp = None;
-                    self.layers[il].exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], eff, n_exp_total)?;
-                }
+            } else if eff != Place::Cpu {
+                self.layers[il].exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], eff, n_exp_total)?;
             }
             self.gs.place[il] = eff;
         }
@@ -2149,6 +2210,19 @@ impl Qwen4VkExec {
 }
 
 impl Executor for Qwen4VkExec {
+    fn kv_capacity(&self) -> Option<usize> {
+        Some(self.cap)
+    }
+    fn reserve_context(&mut self, tokens: usize, fresh: bool) -> Result<(), EngineError> {
+        let want = self.tier_for(tokens + 8);
+        if want > self.cap {
+            self.grow(want)
+        } else if fresh && self.shrink_on && want < self.cap {
+            self.shrink(want)
+        } else {
+            Ok(())
+        }
+    }
     fn name(&self) -> String {
         "Vulkan (qwen4exp)".into()
     }

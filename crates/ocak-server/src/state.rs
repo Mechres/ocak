@@ -990,6 +990,7 @@ pub(crate) fn engine_status(id: &str, e: &NativeEngine) -> ActiveEngineStatus {
         backend: e.backend_name().to_string(),
         kv_format: e.kv_format().to_string(),
         max_ctx: e.max_ctx(),
+        kv_capacity: e.kv_capacity(),
         kv_pages: e.kv_pages(),
         estimated_vram_bytes: e.estimated_vram_bytes(),
         pager_hits: st.hits,
@@ -1013,6 +1014,8 @@ pub struct ActiveEngineStatus {
     pub backend: String,
     pub kv_format: String,
     pub max_ctx: usize,
+    /// Tokens the KV caches are allocated for now (they grow on demand up to `max_ctx`).
+    pub kv_capacity: usize,
     pub kv_pages: usize,
     pub estimated_vram_bytes: u64,
     pub pager_hits: u64,
