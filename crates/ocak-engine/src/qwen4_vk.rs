@@ -222,7 +222,11 @@ pub struct Qwen4VkExec {
     b: Bufs,
     /// VRAM copies of one layer's experts (gate, up, down) for the grouped matmuls over host-resident layers.
     stage: Option<[Buffer; 3]>,
+    /// Context limit, and the token capacity the KV, indexer and MTP caches are allocated for now (`grow`).
     max_ctx: usize,
+    cap: usize,
+    gguf: Arc<GgufFile>,
+    gs: GrowState,
     /// Text RoPE offset (positions after images) and, for the chunk being recorded, whether it needs the multimodal
     /// rotary kernel (and otherwise at which position its rotation starts).
     delta: i64,
@@ -311,6 +315,23 @@ fn zeros(ctx: &Arc<VkContext>, n: usize) -> Result<Buffer, EngineError> {
     upload_f32(ctx, &vec![0f32; n.max(4)])
 }
 
+/// Replaces `buf` with a `new_bytes` one (zeroed when `zero`) holding its old contents.
+fn regrow(ctx: &Arc<VkContext>, buf: &mut Buffer, new_bytes: u64, zero: bool) -> Result<(), EngineError> {
+    if new_bytes <= buf.size() {
+        return Ok(());
+    }
+    let nb = if zero {
+        zeros(ctx, (new_bytes / 4) as usize)?
+    } else {
+        ctx.create_device_buffer(new_bytes).map_err(be)?
+    };
+    let mut rec = ctx.try_begin().map_err(be)?;
+    rec.copy_buf_region(buf, 0, &nb, 0, buf.size());
+    rec.finish_and_wait().map_err(be)?;
+    *buf = nb;
+    Ok(())
+}
+
 fn upload_hc(ctx: &Arc<VkContext>, g: &GgufFile, hc: &Hc) -> Result<GHc, EngineError> {
     let (down, inject) = match (&hc.down_inject, &hc.down) {
         (Some(d), _) => (upload_mat(ctx, g, d)?, true),
@@ -345,6 +366,171 @@ fn find_mtp_file(g: &GgufFile) -> Option<std::path::PathBuf> {
         })
 }
 
+/// VRAM per cached token of the MTP head: its KV (2 KB) and indexer keys (128 floats).
+const MTP_KV_PER_TOK: u64 = 2048 + 128 * 4;
+
+/// Where a layer's routed experts live.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Place {
+    /// All experts in VRAM.
+    Resident,
+    /// In host-visible memory, with a VRAM LRU cache of this many experts (0: none).
+    Host(usize),
+    /// Computed on the CPU from the mmap'd weights.
+    Cpu,
+}
+
+impl Place {
+    /// Order by VRAM held (and speed): resident, cached host, uncached host, CPU.
+    fn rank(self) -> u8 {
+        match self {
+            Place::Resident => 3,
+            Place::Host(s) if s > 0 => 2,
+            Place::Host(_) => 1,
+            Place::Cpu => 0,
+        }
+    }
+
+    /// The placement after moving from `self` towards `new`, never promoting (growth only gives VRAM back).
+    fn degrade(self, new: Place) -> Place {
+        match (self, new) {
+            (Place::Host(a), Place::Host(b)) => Place::Host(a.min(b)),
+            _ if new.rank() < self.rank() => new,
+            _ => self,
+        }
+    }
+}
+
+/// Uploads one layer's routed experts for `pl` (`None` for the CPU): VRAM when resident, host-visible memory with an
+/// optional VRAM cache otherwise.
+fn build_exp(ctx: &Arc<VkContext>, g: &GgufFile, w: [&Mat; 3], pl: Place, n_exp_total: usize) -> Result<Option<GExp>, EngineError> {
+    if pl == Place::Cpu {
+        return Ok(None);
+    }
+    let gtt = pl != Place::Resident;
+    let gate = upload_experts(ctx, g, w[0], gtt)?;
+    let up = upload_experts(ctx, g, w[1], gtt)?;
+    let down = upload_experts(ctx, g, w[2], gtt)?;
+    let (g_slice, u_slice, d_slice) = (
+        gate.m as u64 * gate.row_bytes,
+        up.m as u64 * up.row_bytes,
+        down.m as u64 * down.row_bytes,
+    );
+    let cache = match pl {
+        Place::Host(slots) if slots > 0 => crate::expert_cache::ExpertCache::new(ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots),
+        _ => None,
+    };
+    Ok(Some(GExp {
+        g_slice,
+        u_slice,
+        d_slice,
+        gate,
+        up,
+        down,
+        in_gtt: gtt,
+        cache,
+    }))
+}
+
+/// State `grow` needs: the VRAM expert budget for a capacity, what the placement depends on, and the placement now.
+struct GrowState {
+    budget: Box<dyn Fn(usize) -> u64 + Send + Sync>,
+    pi: PlanInputs,
+    place: Vec<Place>,
+}
+
+/// What the expert placement depends on besides the VRAM budget.
+struct PlanInputs {
+    lbytes: Vec<u64>,
+    /// Layers that live in host memory (the largest ones that fit the host-visible budget).
+    host_set: Vec<bool>,
+    max_expert_bytes: u64,
+    gtt_budget: u64,
+    cache_off: bool,
+    min_slots: usize,
+}
+
+impl PlanInputs {
+    fn new(lbytes: Vec<u64>, n_exp_total: usize, gtt_budget: u64) -> Self {
+        let n_l = lbytes.len();
+        // Host-resident layers: the largest ones that fit the host-visible budget (the smaller rest stays in VRAM).
+        let mut by_size: Vec<usize> = (0..n_l).collect();
+        by_size.sort_by_key(|&i| std::cmp::Reverse(lbytes[i]));
+        let (mut host_set, mut h) = (vec![false; n_l], 0u64);
+        for &i in &by_size {
+            if h + lbytes[i] <= gtt_budget {
+                h += lbytes[i];
+                host_set[i] = true;
+            }
+        }
+        let max_expert_bytes = (0..n_l)
+            .filter(|&i| host_set[i])
+            .map(|i| lbytes[i] / n_exp_total.max(1) as u64)
+            .max()
+            .unwrap_or(1);
+        // Smallest per-layer cache worth having. Decode with the VRAM budget set just above each size (9 layers resident,
+        // 31 cached, 12 GB RX 6700 XT, greedy, 120 tokens): no cache 34.5 tok/s, 8 slots 36.2, 13 slots 46.9, 18 slots
+        // 49.2, 25 slots 46.9-53.9 (31 slots 53.9). The knee is near 12; it used to be 24, which dropped the cache entirely
+        // for any `max_ctx` above about 20k. OCAK_QWEN4_MIN_SLOTS overrides it.
+        let min_slots = std::env::var("OCAK_QWEN4_MIN_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(12);
+        Self {
+            lbytes,
+            host_set,
+            max_expert_bytes,
+            gtt_budget,
+            cache_off: std::env::var("OCAK_EXPERT_CACHE").is_ok_and(|v| v == "0"),
+            min_slots,
+        }
+    }
+
+    /// Where each layer's routed experts live for `vram_budget` bytes of VRAM, and the cache slots per host layer of
+    /// the cached plan. Preferred plan: as many layers as host memory can hold keep their experts there with a VRAM
+    /// LRU cache each (routing is skewed: a 32-slot cache hit 78% and a 96-slot one 95% on a 300-token story), the
+    /// rest stay fully resident; the VRAM budget is split between the two. OCAK_EXPERT_CACHE=0 (or too little VRAM for
+    /// a useful cache) gives the older plan: resident layers first, then uncached host layers, then CPU.
+    fn plan(&self, vram_budget: u64) -> (Vec<Place>, Option<usize>) {
+        let n_l = self.lbytes.len();
+        let n_host = self.host_set.iter().filter(|&&x| x).count();
+        let resident_bytes: u64 = (0..n_l).filter(|&i| !self.host_set[i]).map(|i| self.lbytes[i]).sum();
+        let cached_plan = {
+            let left = vram_budget.saturating_sub(resident_bytes);
+            let slots = if n_host > 0 {
+                (left / (n_host as u64 * self.max_expert_bytes.max(1))) as usize
+            } else {
+                0
+            };
+            (!self.cache_off && vram_budget < self.lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots >= self.min_slots)
+                .then(|| slots.min(128))
+        };
+        let mut place = vec![Place::Cpu; n_l];
+        match cached_plan {
+            Some(slots) => {
+                for il in 0..n_l {
+                    place[il] = if self.host_set[il] { Place::Host(slots) } else { Place::Resident };
+                }
+            }
+            None => {
+                let (mut v, mut h) = (0u64, 0u64);
+                for il in 0..n_l {
+                    place[il] = if v + self.lbytes[il] <= vram_budget {
+                        v += self.lbytes[il];
+                        Place::Resident
+                    } else if h + self.lbytes[il] <= self.gtt_budget {
+                        h += self.lbytes[il];
+                        Place::Host(0)
+                    } else {
+                        Place::Cpu
+                    };
+                }
+            }
+        }
+        (place, cached_plan)
+    }
+}
+
 /// `(VRAM, host-visible bytes)` the MTP head needs: dense weights, KV and indexer caches, a 48-expert cache and the
 /// verify snapshots in VRAM; its routed experts in host memory.
 fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
@@ -359,7 +545,7 @@ fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
             dense += t.n_bytes;
         }
     }
-    let kv = max_ctx as u64 * 2048 + max_ctx as u64 * 128 * 4;
+    let kv = max_ctx as u64 * MTP_KV_PER_TOK;
     (dense + kv + 48 * slice + (128 << 20), exps)
 }
 
@@ -378,7 +564,6 @@ impl Qwen4VkExec {
             )));
         }
         let (layers_w, output_w, head_w) = cpu.weights();
-        let n_pages = max_ctx.div_ceil(16) + 1;
         let page_words = ocak_vk::kv_page_words(n_kv, hd);
         let mut layers = Vec::with_capacity(layers_w.len());
         let mut ple_layer = None;
@@ -401,22 +586,45 @@ impl Qwen4VkExec {
                 .map(Arc::new)
                 .filter(|m| cpu.load_mtp(m).is_some())
         };
-        let (mtp_vram, mtp_gtt) = mtp_file.as_ref().map_or((0, 0), |m| mtp_memory(m, max_ctx));
-        let vram_budget = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
-            // On an APU, VRAM and GTT are the same physical RAM: skip a separate VRAM expert cache
-            // so GTT isn't double-counted and place GPU-accessible experts via `gtt_budget` below.
-            (_, Some(t)) if t.is_apu() => 0,
-            // Free VRAM minus the dense weights, scratch, one staging layer, the KV/indexer caches for `max_ctx` and a margin.
-            (Some(p), Some(t)) => {
-                let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
-                let ctx = (max_ctx as u64 / 16 + 1) * p.page_bytes;
-                free.saturating_sub((512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + ctx + mtp_vram)
-            }
-            _ => 6500 << 20,
-        });
+        // Growth: the KV and indexer caches start at `cap` tokens (not `max_ctx`) and are reallocated when a request reaches
+        // further (`grow`); see docs/DESIGN-kv-grow.md. OCAK_QWEN4_GROW=0 allocates `max_ctx` up front as before,
+        // OCAK_QWEN4_CAP0 sets the first capacity (tests use a small one to force tier crossings).
+        let grow_off = std::env::var("OCAK_QWEN4_GROW").is_ok_and(|v| v == "0") || tel.as_ref().is_some_and(|t| t.is_apu());
+        let cap = if grow_off {
+            max_ctx
+        } else {
+            std::env::var("OCAK_QWEN4_CAP0")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(16384)
+                .clamp(256, max_ctx.max(256))
+                .min(max_ctx)
+        };
+        let n_pages = cap.div_ceil(16) + 1;
+        let (mtp_base_vram, mtp_gtt) = mtp_file.as_ref().map_or((0, 0), |m| mtp_memory(m, 0));
+        let mtp_per_tok = if mtp_file.is_some() { MTP_KV_PER_TOK } else { 0 };
+        let mtp_vram = mtp_base_vram + cap as u64 * mtp_per_tok;
+        // VRAM left for routed experts when the caches hold `cap` tokens: free VRAM at load minus the dense weights,
+        // scratch, one staging layer, the KV/indexer caches for `cap` and a margin.
+        let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB") {
+            Some(v) => Box::new(move |_| v),
+            None => match (&plan, &tel) {
+                // On an APU, VRAM and GTT are the same physical RAM: skip a separate VRAM expert cache
+                // so GTT isn't double-counted and place GPU-accessible experts via `gtt_budget` below.
+                (_, Some(t)) if t.is_apu() => Box::new(|_| 0),
+                (Some(p), Some(t)) => {
+                    let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
+                    let fixed = (512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + mtp_base_vram;
+                    let page = p.page_bytes;
+                    Box::new(move |c| free.saturating_sub(fixed + (c as u64 / 16 + 1) * page + c as u64 * mtp_per_tok))
+                }
+                _ => Box::new(|_| 6500 << 20),
+            },
+        };
+        let vram_budget = budget_for(cap);
         let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
             (Some(p), Some(t)) if t.is_apu() => {
-                let ctx = (max_ctx as u64 / 16 + 1) * p.page_bytes;
+                let ctx = (cap as u64 / 16 + 1) * p.page_bytes;
                 t.effective_free_bytes().saturating_sub(
                     (512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + ctx + mtp_vram + mtp_gtt,
                 )
@@ -427,84 +635,25 @@ impl Qwen4VkExec {
                 .saturating_sub((512 << 20) + mtp_gtt),
             _ => 14500 << 20,
         });
-        // Where each layer's routed experts live. Preferred plan: as many layers as host memory can hold keep their experts
-        // there with a VRAM LRU cache each (routing is skewed: a 32-slot cache hit 78% and a 96-slot one 95% on a 300-token
-        // story), the rest stay fully resident; the VRAM budget is split between the two. OCAK_EXPERT_CACHE=0 (or too little
-        // VRAM for a useful cache) gives the older plan: resident layers first, then uncached host layers, then CPU.
-        #[derive(Clone, Copy, PartialEq)]
-        enum Place {
-            Resident,
-            Host(usize),
-            Cpu,
-        }
         let n_exp_total = cpu.n_expert_used().0;
         let n_l = layers_w.len();
-        let lbytes: Vec<u64> = layers_w
-            .iter()
-            .map(|l| l.ffn.gate_exps.info.n_bytes + l.ffn.up_exps.info.n_bytes + l.ffn.down_exps.info.n_bytes)
-            .collect();
-        let cache_off = std::env::var("OCAK_EXPERT_CACHE").is_ok_and(|v| v == "0");
-        // Host-resident layers: the largest ones that fit the host-visible budget (the smaller rest stays in VRAM).
-        let mut by_size: Vec<usize> = (0..n_l).collect();
-        by_size.sort_by_key(|&i| std::cmp::Reverse(lbytes[i]));
-        let (mut host_set, mut h) = (vec![false; n_l], 0u64);
-        for &i in &by_size {
-            if h + lbytes[i] <= gtt_budget {
-                h += lbytes[i];
-                host_set[i] = true;
-            }
-        }
-        let resident_bytes: u64 = (0..n_l).filter(|&i| !host_set[i]).map(|i| lbytes[i]).sum();
-        let n_host = host_set.iter().filter(|&&x| x).count();
-        let max_expert_bytes = (0..n_l)
-            .filter(|&i| host_set[i])
-            .map(|i| lbytes[i] / n_exp_total.max(1) as u64)
-            .max()
-            .unwrap_or(1);
-        // Smallest per-layer cache worth having. Decode with the VRAM budget set just above each size (9 layers resident,
-        // 31 cached, 12 GB RX 6700 XT, greedy, 120 tokens): no cache 34.5 tok/s, 8 slots 36.2, 13 slots 46.9, 18 slots
-        // 49.2, 25 slots 46.9-53.9 (31 slots 53.9). The knee is near 12; it used to be 24, which dropped the cache entirely
-        // for any `max_ctx` above about 20k. OCAK_QWEN4_MIN_SLOTS overrides it.
-        let min_slots = std::env::var("OCAK_QWEN4_MIN_SLOTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(12);
-        let cached_plan = {
-            let left = vram_budget.saturating_sub(resident_bytes);
-            let slots = if n_host > 0 {
-                (left / (n_host as u64 * max_expert_bytes.max(1))) as usize
-            } else {
-                0
-            };
-            (!cache_off && vram_budget < lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots >= min_slots)
-                .then(|| slots.min(128))
-        };
+        let pi = PlanInputs::new(
+            layers_w
+                .iter()
+                .map(|l| l.ffn.gate_exps.info.n_bytes + l.ffn.up_exps.info.n_bytes + l.ffn.down_exps.info.n_bytes)
+                .collect(),
+            n_exp_total,
+            gtt_budget,
+        );
+        let n_host = pi.host_set.iter().filter(|&&x| x).count();
+        let (place, cached_plan) = pi.plan(vram_budget);
         eprintln!(
             "ocak: qwen4exp expert budgets: VRAM {} MiB, host-visible {} MiB; {n_host} of {n_l} layers fit host memory",
             vram_budget >> 20,
             gtt_budget >> 20
         );
-        let mut place = vec![Place::Cpu; n_l];
-        match cached_plan {
-            Some(slots) => {
-                for il in 0..n_l {
-                    place[il] = if host_set[il] { Place::Host(slots) } else { Place::Resident };
-                }
-            }
-            None => {
-                let (mut v, mut h) = (0u64, 0u64);
-                for il in 0..n_l {
-                    place[il] = if v + lbytes[il] <= vram_budget {
-                        v += lbytes[il];
-                        Place::Resident
-                    } else if h + lbytes[il] <= gtt_budget {
-                        h += lbytes[il];
-                        Place::Host(0)
-                    } else {
-                        Place::Cpu
-                    };
-                }
-            }
+        if cap < max_ctx {
+            eprintln!("ocak: qwen4exp KV capacity {cap} of {max_ctx} tokens (grows on demand)");
         }
         let (mut vram_used, mut gtt_used) = (0u64, 0u64);
         let (mut n_vram, mut n_gtt, mut n_cpu, mut n_cached) = (0usize, 0usize, 0usize, 0usize);
@@ -559,8 +708,8 @@ impl Qwen4VkExec {
                             k_proj: upload_mat(&ctx, &g, &w.k_proj)?,
                             q_norm: upload_f32(&ctx, &w.q_norm)?,
                             k_norm: upload_f32(&ctx, &w.k_norm)?,
-                            raw: zeros(&ctx, (max_ctx + PB) * idx_dim)?,
-                            pooled: zeros(&ctx, (max_ctx / idx_kpool.max(1) + 8) * idx_dim)?,
+                            raw: zeros(&ctx, (cap + PB) * idx_dim)?,
+                            pooled: zeros(&ctx, (cap / idx_kpool.max(1) + 8) * idx_dim)?,
                         }),
                         None => None,
                     },
@@ -578,51 +727,22 @@ impl Qwen4VkExec {
                 }
             };
             let bytes = f.gate_exps.info.n_bytes + f.up_exps.info.n_bytes + f.down_exps.info.n_bytes;
-            let exp = match place[il] {
-                Place::Cpu => {
-                    n_cpu += 1;
-                    None
-                }
-                pl => {
-                    let gtt = pl != Place::Resident;
-                    if gtt {
-                        gtt_used += bytes;
-                        n_gtt += 1;
-                        for (m, t) in stage_max.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
-                            *m = (*m).max(t.info.n_bytes);
-                        }
-                    } else {
-                        vram_used += bytes;
-                        n_vram += 1;
+            let exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], place[il], n_exp_total)?;
+            match &exp {
+                None => n_cpu += 1,
+                Some(e) if e.in_gtt => {
+                    gtt_used += bytes;
+                    n_gtt += 1;
+                    n_cached += usize::from(e.cache.is_some());
+                    for (m, t) in stage_max.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
+                        *m = (*m).max(t.info.n_bytes);
                     }
-                    let gate = upload_experts(&ctx, &g, &f.gate_exps, gtt)?;
-                    let up = upload_experts(&ctx, &g, &f.up_exps, gtt)?;
-                    let down = upload_experts(&ctx, &g, &f.down_exps, gtt)?;
-                    let (g_slice, u_slice, d_slice) = (
-                        gate.m as u64 * gate.row_bytes,
-                        up.m as u64 * up.row_bytes,
-                        down.m as u64 * down.row_bytes,
-                    );
-                    let cache = match pl {
-                        Place::Host(slots) if slots > 0 => {
-                            let c = crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots);
-                            n_cached += usize::from(c.is_some());
-                            c
-                        }
-                        _ => None,
-                    };
-                    Some(GExp {
-                        g_slice,
-                        u_slice,
-                        d_slice,
-                        gate,
-                        up,
-                        down,
-                        in_gtt: gtt,
-                        cache,
-                    })
                 }
-            };
+                Some(_) => {
+                    vram_used += bytes;
+                    n_vram += 1;
+                }
+            }
             let ple = match &l.ple {
                 Some(p) => Some(GPle {
                     key: upload_mat(&ctx, &g, &p.key)?,
@@ -734,12 +854,12 @@ impl Qwen4VkExec {
             moe_list: z(n_exp * (p + 1))?,
             factors: z(16)?,
             rope_pos: z(p * 3)?,
-            pos3_all: z((max_ctx + p) * 3)?,
+            pos3_all: z((cap + p) * 3)?,
             cache_ids: z(32)?,
             cache_misses: z(1 + 2 * 32)?,
             idx_k: z(p * idx_dim.max(1))?,
             idx_q: z(p * idx_heads.max(1) * idx_dim.max(1))?,
-            idx_score: z(p * (max_ctx / idx_kpool.max(1) + 8))?,
+            idx_score: z(p * (cap / idx_kpool.max(1) + 8))?,
             idx_ids: z(p * (idx_top_k / idx_kpool.max(1)).max(1))?,
             idx_cnt: z(p)?,
             top_ids: z(p * n_used)?,
@@ -778,6 +898,13 @@ impl Qwen4VkExec {
             b,
             stage,
             max_ctx,
+            cap,
+            gguf: Arc::clone(&g),
+            gs: GrowState {
+                budget: budget_for,
+                pi,
+                place: place.clone(),
+            },
             delta: 0,
             prof: std::env::var_os("OCAK_QWEN4_PROF").map(|_| ([0.0; 8], 0)),
             trace,
@@ -809,6 +936,184 @@ impl Qwen4VkExec {
         Ok(ex)
     }
 
+    /// Makes room for `need` tokens (a request reached past the capacity): `grow` to the next tier.
+    fn ensure_cap(&mut self, need: usize) -> Result<(), EngineError> {
+        if need <= self.cap || self.cap >= self.max_ctx {
+            return Ok(());
+        }
+        let mut c = self.cap.max(256);
+        while c < need {
+            c *= 2;
+        }
+        self.grow(c.min(self.max_ctx))
+    }
+
+    /// Raises the token capacity of the KV, indexer and MTP caches to `new_cap`. The expert placement is first re-planned
+    /// for the VRAM the caches will take (caches shrink, resident layers move to host memory or the CPU, never the other
+    /// way), then each buffer is reallocated and copied one at a time so a layer's old and new copy never coexist with
+    /// another's. A failure leaves `cap` unchanged and every buffer valid.
+    fn grow(&mut self, new_cap: usize) -> Result<(), EngineError> {
+        let t0 = std::time::Instant::now();
+        let old_cap = self.cap;
+        let ctx = Arc::clone(&self.ctx);
+        // Physical check (the plan's budget keeps a margin; this stops an over-large limit from losing the device).
+        if let (Some(p), Some(t)) = (
+            crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, PB),
+            ocak_sysfs::amdgpu::discover_amd_gpu()
+                .map(|d| d.telemetry())
+                .filter(|t| t.vram_total_bytes > 0),
+        ) {
+            let delta_pages = (new_cap.div_ceil(16) - old_cap.div_ceil(16)) as u64;
+            let mtp = if self.mtp.is_some() { MTP_KV_PER_TOK } else { 0 };
+            let delta = delta_pages * p.page_bytes + (new_cap - old_cap) as u64 * (mtp + 12);
+            let freed = self.replan_gain((self.gs.budget)(new_cap));
+            let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes) + freed;
+            if free < delta + (96 << 20) {
+                return Err(EngineError::Backend(format!(
+                    "a {new_cap}-token context needs {} MiB more VRAM than is free ({} MiB, with every expert cache given up)",
+                    delta >> 20,
+                    free >> 20
+                )));
+            }
+        }
+        self.replan((self.gs.budget)(new_cap))?;
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
+        let kpool = kpool.max(1);
+        let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
+        let new_pages = (new_cap.div_ceil(16) + 1) as u64;
+        let raw_bytes = ((new_cap + PB) * idx_dim * 4) as u64;
+        let pooled_bytes = ((new_cap / kpool + 8) * idx_dim * 4) as u64;
+        let regrow_mixer = |m: &mut GMixer| -> Result<(), EngineError> {
+            if let GMixer::Full { kv, idx, .. } = m {
+                regrow(&ctx, kv, new_pages * page_bytes, false)?;
+                if let Some(ix) = idx {
+                    regrow(&ctx, &mut ix.raw, raw_bytes, true)?;
+                    regrow(&ctx, &mut ix.pooled, pooled_bytes, true)?;
+                }
+            }
+            Ok(())
+        };
+        for l in &mut self.layers {
+            regrow_mixer(&mut l.mixer)?;
+        }
+        if let Some(m) = &mut self.mtp {
+            regrow_mixer(&mut m.layer.mixer)?;
+        }
+        regrow(&ctx, &mut self.b.pos3_all, ((new_cap + PB) * 12) as u64, true)?;
+        self.b.idx_score = zeros(&ctx, PB * (new_cap / kpool + 8))?;
+        let pt: Vec<u32> = (0..new_pages as u32).collect();
+        let pt_buf = ctx.create_device_buffer((new_pages * 4).max(16)).map_err(be)?;
+        ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt)).map_err(be)?;
+        self.b.pt = pt_buf;
+        self.cap = new_cap;
+        let (mut nres, mut nhost, mut ncpu) = (0, 0, 0);
+        for p in &self.gs.place {
+            match p {
+                Place::Resident => nres += 1,
+                Place::Host(_) => nhost += 1,
+                Place::Cpu => ncpu += 1,
+            }
+        }
+        eprintln!(
+            "ocak: qwen4exp context capacity {old_cap} -> {new_cap} tokens in {:.0} ms (experts: {nres} resident, {nhost} host, {ncpu} CPU)",
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(())
+    }
+
+    /// The placement that results from moving to `want` (never promoting) and the VRAM bytes it would release.
+    fn replan_target(&self, want: &[Place]) -> Vec<Place> {
+        let pi = &self.gs.pi;
+        let mut gtt_used: u64 = (0..want.len())
+            .filter(|&i| matches!(self.gs.place[i], Place::Host(_)))
+            .map(|i| pi.lbytes[i])
+            .sum();
+        let mut out = self.gs.place.clone();
+        for il in 0..want.len() {
+            let cur = out[il];
+            let mut eff = cur.degrade(want[il]);
+            if cur == Place::Resident && matches!(eff, Place::Host(_)) {
+                // Host memory is budgeted for the layers already there; a resident layer only moves in if it still fits.
+                if gtt_used + pi.lbytes[il] <= pi.gtt_budget {
+                    gtt_used += pi.lbytes[il];
+                } else {
+                    eff = Place::Cpu;
+                }
+            }
+            out[il] = eff;
+        }
+        out
+    }
+
+    fn replan_gain(&self, budget: u64) -> u64 {
+        let target = self.replan_target(&self.gs.pi.plan(budget).0);
+        let n_exp = self.cpu.n_expert_used().0.max(1) as u64;
+        let held = |p: Place, il: usize| match p {
+            Place::Resident => self.gs.pi.lbytes[il],
+            Place::Host(s) => s as u64 * self.gs.pi.lbytes[il] / n_exp,
+            Place::Cpu => 0,
+        };
+        (0..target.len())
+            .map(|il| held(self.gs.place[il], il).saturating_sub(held(target[il], il)))
+            .sum()
+    }
+
+    /// Moves the expert placement to the plan for `budget` bytes of VRAM (see `replan_target`).
+    fn replan(&mut self, budget: u64) -> Result<(), EngineError> {
+        let (want, _) = self.gs.pi.plan(budget);
+        let target = self.replan_target(&want);
+        let ctx = Arc::clone(&self.ctx);
+        let g = Arc::clone(&self.gguf);
+        let n_exp_total = self.cpu.n_expert_used().0;
+        let (lw, _, _) = self.cpu.weights();
+        for il in 0..target.len() {
+            let (cur, eff) = (self.gs.place[il], target[il]);
+            if cur == eff {
+                continue;
+            }
+            let f = &lw[il].ffn;
+            match (cur, eff) {
+                (_, Place::Cpu) => self.layers[il].exp = None,
+                (Place::Host(_), Place::Host(b)) => {
+                    if let Some(e) = self.layers[il].exp.as_mut() {
+                        e.cache = None;
+                        if b > 0 {
+                            e.cache = crate::expert_cache::ExpertCache::new(&ctx, &[e.g_slice, e.u_slice, e.d_slice], n_exp_total, b);
+                        }
+                    }
+                }
+                _ => {
+                    // Resident -> host: free the VRAM copy first, then upload to host memory with a smaller cache.
+                    self.layers[il].exp = None;
+                    self.layers[il].exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], eff, n_exp_total)?;
+                }
+            }
+            self.gs.place[il] = eff;
+        }
+        // The staging buffers hold one host layer; a resident layer that moved to host memory may be larger.
+        let mut need = [0u64; 3];
+        for (il, l) in self.layers.iter().enumerate() {
+            if l.exp.as_ref().is_some_and(|e| e.in_gtt) {
+                let f = &lw[il].ffn;
+                for (m, t) in need.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
+                    *m = (*m).max(t.info.n_bytes);
+                }
+            }
+        }
+        let fits = need.iter().all(|&n| n == 0)
+            || self
+                .stage
+                .as_ref()
+                .is_some_and(|s| s.iter().zip(need).all(|(b, n)| b.size() >= n.max(16)));
+        if !fits {
+            self.stage = None;
+            let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
+            self.stage = Some([mk(need[0])?, mk(need[1])?, mk(need[2])?]);
+        }
+        Ok(())
+    }
+
     /// Uploads the MTP head from `mg` (see `Qwen4Exec::load_mtp`); its experts go to host-visible memory.
     fn attach_mtp(&mut self, mg: &Arc<GgufFile>) -> Result<(), EngineError> {
         let w = self
@@ -818,7 +1123,7 @@ impl Qwen4VkExec {
         let ctx = Arc::clone(&self.ctx);
         let (n, hc, _, n_kv, hd, _) = self.cpu.dims();
         let (_, idx_dim, _, idx_kpool) = self.cpu.idx_params();
-        let n_pages = self.max_ctx.div_ceil(16) + 1;
+        let n_pages = self.cap.div_ceil(16) + 1;
         let page_words = ocak_vk::kv_page_words(n_kv, hd);
         let l = &w.layer;
         let Mixer::Full {
@@ -847,8 +1152,8 @@ impl Qwen4VkExec {
                     k_proj: upload_mat(&ctx, mg, &w.k_proj)?,
                     q_norm: upload_f32(&ctx, &w.q_norm)?,
                     k_norm: upload_f32(&ctx, &w.k_norm)?,
-                    raw: zeros(&ctx, (self.max_ctx + PB) * idx_dim)?,
-                    pooled: zeros(&ctx, (self.max_ctx / idx_kpool.max(1) + 8) * idx_dim)?,
+                    raw: zeros(&ctx, (self.cap + PB) * idx_dim)?,
+                    pooled: zeros(&ctx, (self.cap / idx_kpool.max(1) + 8) * idx_dim)?,
                 }),
                 None => None,
             },
@@ -961,6 +1266,7 @@ impl Qwen4VkExec {
     /// One MTP draft: greedy next-token prediction for the pair (`h`, `token`) at drafter slot `pos`. `h` is the main
     /// model's 4-stream residual, or None to chain from the previous draft's output.
     fn mtp_draft_step(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
+        self.ensure_cap(pos + 8)?;
         let ctx = Arc::clone(&self.ctx);
         let emb = self.cpu.embed_row(token);
         let m = self.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("no MTP head".into()))?;
@@ -985,6 +1291,7 @@ impl Qwen4VkExec {
 
     /// Feeds pairs (`hs[i]`, `tokens[i]`) to the drafter at slots `pos0 + i` (KV only, no prediction), one submit.
     fn mtp_warm_rows(&mut self, hs: &[Vec<f32>], tokens: &[u32], pos0: usize) -> Result<usize, EngineError> {
+        self.ensure_cap(pos0 + MTP_WARM_ROWS + 8)?;
         let (n, streams, _, _, _, _) = self.cpu.dims();
         let hw = n * streams;
         let cnt = hs.len().min(tokens.len()).min(MTP_WARM_ROWS);
@@ -1304,7 +1611,7 @@ impl Qwen4VkExec {
             }
             rec.barrier();
             if sparse {
-                let stride = (self.max_ctx / kpool + 8) as u32;
+                let stride = (self.cap / kpool + 8) as u32;
                 let wscale = 1.0 / (idim as f32).sqrt();
                 rec.idx_topk(
                     &b.idx_q,
@@ -1563,6 +1870,8 @@ impl Qwen4VkExec {
     /// Runs up to `PB` inputs (token embeddings or image embeddings) starting at cache position `pos0` through all
     /// layers; the logits and final hidden state of the last one are produced when `want_logits`.
     fn run_inputs(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+        // Positions up to a few drafted tokens past the chunk may be written (verify, MTP slots).
+        self.ensure_cap(pos0 + inputs.len() + 8)?;
         let tokens = inputs;
         let bt = tokens.len() as u32;
         debug_assert!(!tokens.is_empty() && tokens.len() <= PB);

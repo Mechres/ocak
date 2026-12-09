@@ -1,6 +1,6 @@
 # Design: growing KV for Qwen4 (`qwen4exp`, Vulkan)
 
-Status: design only, nothing built. Idea taken from Strata's `--kv-grow` (KV takes VRAM only for the positions requests
+Status: implemented in `qwen4_vk.rs` (`Qwen4VkExec::grow`); see "As built" at the end. Idea taken from Strata's `--kv-grow` (KV takes VRAM only for the positions requests
 reach; the expert cache gives slots back as the context grows).
 
 ## Problem
@@ -128,3 +128,32 @@ conversation cache is empty; it needs the same code run in reverse plus promotio
 - **Prefill batches.** `PB = 1024` and `idx_score` scale with the capacity; confirm no kernel assumes
   `stride == max_ctx / kpool + 8` beyond what is recorded.
 - **HIP.** `qwen4exp` has no HIP executor; nothing here applies to it.
+
+## As built
+
+- **Capacity.** `Qwen4VkExec::cap` is the allocated token capacity; `max_ctx` stays the limit. The first capacity is
+  `min(max_ctx, 16384)` (`OCAK_QWEN4_CAP0` overrides it; tests use 256 to cross tiers in a short run). Tiers double
+  (`ensure_cap`), clamped to `max_ctx`. `OCAK_QWEN4_GROW=0` allocates `max_ctx` up front as before; APUs do too (VRAM
+  and GTT are one pool there).
+- **Entry points.** `ensure_cap(pos0 + len + 8)` runs at the top of `run_inputs`, `mtp_draft_step` and `mtp_warm_rows`;
+  there is no request-start reservation (a 200k prefill crosses 16k -> 32k -> 64k -> 128k -> 256k, each copy a few ms
+  to a few hundred ms).
+- **Planner.** `PlanInputs::plan(vram_budget)` is the old placement code, hoisted. `budget_for(cap)` is the VRAM
+  budget as a function of the capacity (free VRAM at load, minus the fixed costs, the KV/indexer pages and the MTP
+  caches for `cap`), so the initial placement is exactly today's placement for `--max-ctx = cap`.
+- **Re-plan on growth** (`replan`). Per layer the placement only degrades (`Place::degrade`): resident -> host memory
+  (if the host-visible budget still has room, else CPU) or CPU, cache slots down, never up. VRAM is released before any
+  KV buffer is allocated. This differs from a fresh load at the larger context in one way: layers are never promoted, so
+  after a growth the placement can be a little worse than a fresh load, never better. It always fits the new budget
+  layer by layer.
+- **Buffers** (`grow`): per-layer KV, indexer `raw` / `pooled`, `pos3_all` are reallocated and copied one at a time;
+  `idx_score` (scratch) and the identity page table are recreated; the MTP head's buffers likewise. `cap` is updated
+  only after all of that succeeded, and a failed grow leaves valid buffers.
+- **Physical check.** Before growing, free VRAM from the amdgpu telemetry (plus what the re-plan releases) must cover
+  the added KV plus 96 MiB, otherwise the request fails with an error that names the context size instead of risking
+  the driver losing the device.
+- **Engine.** The load-time clamp already budgets only the dense weights and the KV for the whole context (no expert
+  cache), which is the minimum-configuration bound this design asked for, so it is unchanged. It does not count the
+  MTP head's KV (about 2.5 KB per token); the physical check above covers that case at growth time.
+- **Not done:** shrinking after a long request (section 5), a request-start reservation, reporting the current
+  capacity in `/v1/ocak/status`.
