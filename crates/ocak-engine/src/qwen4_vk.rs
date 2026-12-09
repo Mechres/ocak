@@ -386,27 +386,6 @@ enum Place {
     Cpu,
 }
 
-impl Place {
-    /// Order by VRAM held (and speed): resident, cached host, uncached host, CPU.
-    fn rank(self) -> u8 {
-        match self {
-            Place::Resident => 3,
-            Place::Host(s) if s > 0 => 2,
-            Place::Host(_) => 1,
-            Place::Cpu => 0,
-        }
-    }
-
-    /// The placement after moving from `self` towards `new`, never promoting (growth only gives VRAM back).
-    fn degrade(self, new: Place) -> Place {
-        match (self, new) {
-            (Place::Host(a), Place::Host(b)) => Place::Host(a.min(b)),
-            _ if new.rank() < self.rank() => new,
-            _ => self,
-        }
-    }
-}
-
 /// Uploads one layer's routed experts for `pl` (`None` for the CPU): VRAM when resident, host-visible memory with an
 /// optional VRAM cache otherwise.
 fn build_exp(ctx: &Arc<VkContext>, g: &GgufFile, w: [&Mat; 3], pl: Place, n_exp_total: usize) -> Result<Option<GExp>, EngineError> {
@@ -970,17 +949,27 @@ impl Qwen4VkExec {
         self.cap = 256;
         self.resize_buffers(new_cap)?;
         self.cap = new_cap;
-        // Other programs may have taken VRAM since load: never plan past what is free now.
-        let mut budget = (self.gs.budget)(new_cap);
-        if let Some(t) = ocak_sysfs::amdgpu::discover_amd_gpu()
-            .map(|d| d.telemetry())
-            .filter(|t| t.vram_total_bytes > 0 && !t.is_apu())
-        {
-            let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+        // Other programs may have taken VRAM since load: never plan past what is free now. The driver releases freed
+        // buffers lazily, so wait (up to 3 s) for the telemetry to show the memory just given back.
+        let plan_budget = (self.gs.budget)(new_cap);
+        let mut budget = plan_budget;
+        let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+        for _ in 0..30 {
+            let Some(t) = ocak_sysfs::amdgpu::discover_amd_gpu()
+                .map(|d| d.telemetry())
+                .filter(|t| t.vram_total_bytes > 0 && !t.is_apu())
+            else {
+                break;
+            };
             let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
-            budget = budget.min((held + free).saturating_sub(512 << 20));
+            let live = (held + free).saturating_sub(512 << 20);
+            budget = plan_budget.min(live);
+            if live >= plan_budget {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        self.replan(budget, true)?;
+        self.replan(budget)?;
         self.log_capacity(old_cap, t0);
         Ok(())
     }
@@ -1021,7 +1010,7 @@ impl Qwen4VkExec {
                 )));
             }
         }
-        self.replan((self.gs.budget)(new_cap), false)?;
+        self.replan((self.gs.budget)(new_cap))?;
         self.resize_buffers(new_cap)?;
         self.cap = new_cap;
         self.log_capacity(old_cap, t0);
@@ -1078,42 +1067,18 @@ impl Qwen4VkExec {
         );
     }
 
-    /// The placement that results from moving to `want` (never promoting) and the VRAM bytes it would release.
-    fn replan_target(&self, want: &[Place]) -> Vec<Place> {
-        let pi = &self.gs.pi;
-        let mut gtt_used: u64 = (0..want.len())
-            .filter(|&i| matches!(self.gs.place[i], Place::Host(_)))
-            .map(|i| pi.lbytes[i])
-            .sum();
-        let mut out = self.gs.place.clone();
-        for il in 0..want.len() {
-            let cur = out[il];
-            let mut eff = cur.degrade(want[il]);
-            if cur == Place::Resident && matches!(eff, Place::Host(_)) {
-                // Host memory is budgeted for the layers already there; a resident layer only moves in if it still fits.
-                if gtt_used + pi.lbytes[il] <= pi.gtt_budget {
-                    gtt_used += pi.lbytes[il];
-                } else {
-                    eff = Place::Cpu;
-                }
-            }
-            out[il] = eff;
-        }
-        out
-    }
-
     fn replan_gain(&self, budget: u64) -> u64 {
-        let target = self.replan_target(&self.gs.pi.plan(budget).0);
+        let target = self.gs.pi.plan(budget).0;
         (0..target.len())
             .map(|il| self.held_vram(self.gs.place[il], il).saturating_sub(self.held_vram(target[il], il)))
             .sum()
     }
 
-    /// Moves the expert placement to the plan for `budget` bytes of VRAM: towards it without promoting any layer (growth,
-    /// see `replan_target`) or exactly onto it (`promote`, shrinking back to a smaller capacity).
-    fn replan(&mut self, budget: u64, promote: bool) -> Result<(), EngineError> {
-        let (want, _) = self.gs.pi.plan(budget);
-        let target = if promote { want } else { self.replan_target(&want) };
+    /// Moves the expert placement exactly onto the plan for `budget` bytes of VRAM, the one a fresh load with that context
+    /// would choose. Experts are not state (their weights are the mmap'd GGUF), so layers may move in either direction;
+    /// everything that changes is released before anything is allocated.
+    fn replan(&mut self, budget: u64) -> Result<(), EngineError> {
+        let (target, _) = self.gs.pi.plan(budget);
         let ctx = Arc::clone(&self.ctx);
         let g = Arc::clone(&self.gguf);
         let n_exp_total = self.cpu.n_expert_used().0;

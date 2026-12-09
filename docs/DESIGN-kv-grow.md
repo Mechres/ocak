@@ -83,7 +83,7 @@ Steps, in order:
    - rebuild each host layer's `ExpertCache` with the new slot count (cold cache; a short burst of misses afterwards);
    - drop the VRAM expert buffers of resident layers that the plan demotes to the CPU (their weights are the mmap'd GGUF
      the CPU path already reads, so nothing is copied back);
-   - never promote back: capacity only grows within a session (see below).
+   - (as built, placement is set exactly to the plan, see "As built".)
 3. Grow per-layer KV buffers (copy with `rec.copy` on the transfer queue or a one-off recorder), then `raw` / `pooled`,
    `idx_score` (new row stride, taken from `cap_tokens` where it is recorded), `pos3_all`, `pt` (re-upload the identity),
    and the MTP head's buffers the same way.
@@ -141,11 +141,11 @@ conversation cache is empty; it needs the same code run in reverse plus promotio
 - **Planner.** `PlanInputs::plan(vram_budget)` is the old placement code, hoisted. `budget_for(cap)` is the VRAM
   budget as a function of the capacity (free VRAM at load, minus the fixed costs, the KV/indexer pages and the MTP
   caches for `cap`), so the initial placement is exactly today's placement for `--max-ctx = cap`.
-- **Re-plan on growth** (`replan`). Per layer the placement only degrades (`Place::degrade`): resident -> host memory
-  (if the host-visible budget still has room, else CPU) or CPU, cache slots down, never up. VRAM is released before any
-  KV buffer is allocated. This differs from a fresh load at the larger context in one way: layers are never promoted, so
-  after a growth the placement can be a little worse than a fresh load, never better. It always fits the new budget
-  layer by layer.
+- **Re-plan on growth** (`replan`). The placement is set exactly to `plan(budget_for(new_cap))`, what a fresh load with
+  that context would choose; layers move in either direction (experts are not state, their weights are the mmap'd GGUF).
+  Everything that changes is released before anything is allocated, and VRAM is released before any KV buffer is
+  allocated. (A first version only degraded layers and never promoted them; at 131k that left 10 layers on the CPU
+  instead of a fresh load's 0, and a 114k prefill took over 30 minutes.)
 - **Buffers** (`grow`): per-layer KV, indexer `raw` / `pooled`, `pos3_all` are reallocated and copied one at a time;
   `idx_score` (scratch) and the identity page table are recreated; the MTP head's buffers likewise. `cap` is updated
   only after all of that succeeded, and a failed grow leaves valid buffers.
@@ -164,3 +164,8 @@ conversation cache is empty; it needs the same code run in reverse plus promotio
 - **Status.** `/v1/ocak/status` active engine has `kv_capacity` next to `max_ctx`.
 - **Measured** (12 GB RX 6700 XT, `--max-ctx 336384`, server, MTP on): short chat 68-79 tok/s; 36.6k-token needle found
   (grew 16k -> 64k in 82 ms); the next short chats ran at 68-79 tok/s again after shrinking back (44 ms).
+  At `--max-ctx 336384` a 114k-token needle was found (prefill 655 tok/s; growth 16k -> 131k took 6.8 s because 17 layers'
+  experts are rebuilt, shrinking back 5.1 s) and short chats afterwards ran at 66-70 tok/s. A 300k prompt is slow by
+  construction: at that context a fresh load keeps 16 layers on the CPU, and so does growth.
+  The shrink waits up to 3 s for amdgpu telemetry to show the memory just freed (it is released lazily; without the wait the
+  planner saw 1.4 GB too little and gave back a smaller expert cache, 36 tok/s instead of 66).
