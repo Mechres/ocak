@@ -260,6 +260,8 @@ pub struct Qwen4VkExec {
     collect_from: Option<usize>,
     collected: Vec<f32>,
     rows_buf: Option<Buffer>,
+    /// Single-row MTP KV gap-fills deferred from `mtp_warm` and folded into the next `mtp_draft_step` submit.
+    pending_mtp_warm: Vec<(Vec<f32>, u32, usize)>,
     /// PLE conv kernel and dilation (1, 1 without PLE).
     ple_conv: (u32, u32),
     n_vocab: usize,
@@ -911,6 +913,7 @@ impl Qwen4VkExec {
             collect_from: None,
             collected: Vec::new(),
             rows_buf: None,
+            pending_mtp_warm: Vec::new(),
             ple_conv: (ple_kern as u32, ple_dil as u32),
             n_vocab,
         };
@@ -1256,10 +1259,10 @@ impl Qwen4VkExec {
         let b = &self.b;
         let (nn, st) = (n as u32, streams as u32);
         let l = &m.layer;
+        // Compute enorm(e) once and copy to the other streams, in parallel with per-stream hnorm(h_s).
+        rec.rms_norm_batch_io(emb.0, emb.1, nn, &m.enorm, 0, &m.in4, 0, nn, nn, eps, 1);
         for s in 0..streams {
             let o = (s * n) as u64;
-            // [enorm(e) ; hnorm(h_s)] for stream s
-            rec.rms_norm_batch_io(emb.0, emb.1, nn, &m.enorm, 0, &m.in4, s as u64 * 2 * n as u64, nn, nn, eps, 1);
             rec.rms_norm_batch_io(
                 &b.res,
                 o,
@@ -1273,6 +1276,10 @@ impl Qwen4VkExec {
                 eps,
                 1,
             );
+        }
+        rec.barrier();
+        for s in 1..streams {
+            rec.copy(&m.in4, 0, &m.in4, s as u64 * 2 * n as u64, nn);
         }
         rec.barrier();
         Self::mm(rec, &m.eh, 0, m.eh.m, &m.in4, &b.res, st);
@@ -1290,18 +1297,29 @@ impl Qwen4VkExec {
     }
 
     /// One MTP draft: greedy next-token prediction for the pair (`h`, `token`) at drafter slot `pos`. `h` is the main
-    /// model's 4-stream residual, or None to chain from the previous draft's output.
+    /// model's 4-stream residual, or None to chain from the previous draft's output. Any deferred 1-row gap-fill warms
+    /// from `mtp_warm_rows` are folded into this submit so they pay no extra fence wait.
     fn mtp_draft_step(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
-        self.ensure_cap(pos + 8)?;
+        let max_pos = self.pending_mtp_warm.iter().map(|w| w.2).fold(pos, usize::max);
+        self.ensure_cap(max_pos + 8)?;
         let ctx = Arc::clone(&self.ctx);
+        let pending = std::mem::take(&mut self.pending_mtp_warm);
+        let pending_embs: Vec<Vec<f32>> = pending.iter().map(|w| self.cpu.embed_row(w.1)).collect();
         let emb = self.cpu.embed_row(token);
         let m = self.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("no MTP head".into()))?;
-        ctx.upload(&m.emb, 0, bytemuck::cast_slice(&emb)).map_err(be)?;
-        if let Some(h) = h {
-            ctx.upload(&self.b.res, 0, bytemuck::cast_slice(h)).map_err(be)?;
-        }
         let mut rec = ctx.try_begin().map_err(be)?;
         rec.set_defer_barriers(defer_barriers());
+        for ((wh, _, wpos), wemb) in pending.iter().zip(&pending_embs) {
+            rec.update(&self.b.res, 0, bytemuck::cast_slice(wh));
+            rec.update(&m.emb, 0, bytemuck::cast_slice(wemb));
+            rec.barrier();
+            self.rec_mtp_block(&mut rec, m, (&m.emb, 0), *wpos);
+        }
+        rec.update(&m.emb, 0, bytemuck::cast_slice(&emb));
+        if let Some(h) = h {
+            rec.update(&self.b.res, 0, bytemuck::cast_slice(h));
+        }
+        rec.barrier();
         self.rec_mtp_block(&mut rec, m, (&m.emb, 0), pos);
         self.rec_hc_mix(&mut rec, &m.head, &self.b.inj_a, 1);
         let o = &self.output;
@@ -1316,14 +1334,27 @@ impl Qwen4VkExec {
     }
 
     /// Feeds pairs (`hs[i]`, `tokens[i]`) to the drafter at slots `pos0 + i` (KV only, no prediction), one submit.
+    /// Single-row gap-fills during decode are deferred and folded into the next `mtp_draft_step` submit.
     fn mtp_warm_rows(&mut self, hs: &[Vec<f32>], tokens: &[u32], pos0: usize) -> Result<usize, EngineError> {
-        self.ensure_cap(pos0 + MTP_WARM_ROWS + 8)?;
         let (n, streams, _, _, _, _) = self.cpu.dims();
         let hw = n * streams;
         let cnt = hs.len().min(tokens.len()).min(MTP_WARM_ROWS);
         if cnt == 0 {
             return Ok(0);
         }
+        if self.mtp.is_none() {
+            return Err(EngineError::Unsupported("no MTP head".into()));
+        }
+        if cnt == 1 && self.pending_mtp_warm.len() < 4 {
+            if hs[0].len() != hw {
+                return Ok(0);
+            }
+            self.ensure_cap(pos0 + 8)?;
+            self.pending_mtp_warm.push((hs[0].clone(), tokens[0], pos0));
+            return Ok(1);
+        }
+        self.pending_mtp_warm.clear();
+        self.ensure_cap(pos0 + MTP_WARM_ROWS + 8)?;
         let ctx = Arc::clone(&self.ctx);
         let m = self.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("no MTP head".into()))?;
         let mut h_all = Vec::with_capacity(cnt * hw);
@@ -1740,7 +1771,6 @@ impl Qwen4VkExec {
                 (Some(st), true) => {
                     rec.copy_buf_bytes(&e.gate.buf, &st[0], e.g_slice * n_exp as u64);
                     rec.copy_buf_bytes(&e.up.buf, &st[1], e.u_slice * n_exp as u64);
-                    rec.copy_buf_bytes(&e.down.buf, &st[2], e.d_slice * n_exp as u64);
                     (&st[0], &st[1], &st[2])
                 }
                 _ => (&e.gate.buf, &e.up.buf, &e.down.buf),
@@ -1748,6 +1778,10 @@ impl Qwen4VkExec {
             rec.moe_group(&b.top_ids, &b.moe_list, bt * n_used, n_exp, bt);
             rec.barrier();
             let list = Some(&b.moe_list);
+            // Stage the down experts alongside the gate/up matmuls; the barrier after gate/up synchronises it.
+            if let (Some(st), true) = (&self.stage, e.in_gtt) {
+                rec.copy_buf_bytes(&e.down.buf, &st[2], e.d_slice * n_exp as u64);
+            }
             rec.qmm_grouped(
                 e.gate.ty, wg, 0, e.g_slice, &b.mixed, 0, ne, n_used, bt, &b.e_gate, 0, e.gate.k, e.gate.m, n_exp, list, bt,
             );
@@ -2187,6 +2221,7 @@ impl Executor for Qwen4VkExec {
     }
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        self.pending_mtp_warm.clear();
         self.cpu.reset_state();
         self.ctx
             .upload(&self.b.ple_hist, 0, &vec![0u8; self.b.ple_hist.size() as usize])
@@ -2466,6 +2501,7 @@ impl Executor for Qwen4VkExec {
     }
 
     fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        self.pending_mtp_warm.clear();
         let rd = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap()) as usize;
         if data.len() < 16 {
             return Ok(false);
