@@ -120,6 +120,44 @@ impl<'a> Recorder<'a> {
         Some(q_off)
     }
 
+    /// Pre-quantizes `rows` activation rows of `k` floats at `x_off` into the Q8 scratch and caches
+    /// the entry so a subsequent `qmv_int8` / `qmv_id_batch` hits the cache without emitting a barrier.
+    /// Does NOT emit a trailing barrier: the caller must synchronize before reading the quantized rows.
+    pub fn prequantize_q8_deferred(&mut self, x: &Buffer, x_off: u64, k: u32, rows: u32) {
+        if !qmv_int8_enabled() || !self.mmq || !x_off.is_multiple_of(4) || !k.is_multiple_of(32) {
+            return;
+        }
+        let n = rows as u64 * k as u64;
+        let bytes = (n + n / 2).next_multiple_of(256);
+        if bytes > Q8_SCRATCH_BYTES {
+            return;
+        }
+        let key = (x.buf, x_off, k, rows);
+        if let Some((b, o, kk, rr, _)) = self.q8_cache {
+            if (b, o, kk, rr) == key {
+                return;
+            }
+        }
+        if self.q8_cursor + bytes > Q8_SCRATCH_BYTES {
+            self.barrier();
+            self.q8_cursor = 0;
+        }
+        let q_off = self.q8_cursor;
+        self.q8_cursor += bytes;
+        let n_blocks = off_u32(n / 32);
+        let pc = [off_u32(x_off / 4), off_u32(q_off / 4), off_u32((q_off + n) / 16), n_blocks];
+        let q8 = self.ctx.q8_scratch;
+        self.dispatch_raw(
+            &self.ctx.pipelines.quant_q8,
+            &[x.buf, q8, q8],
+            bytemuck::cast_slice(&pc),
+            n_blocks.div_ceil(32),
+            1,
+            1,
+        );
+        self.q8_cache = Some((x.buf, x_off, k, rows, q_off));
+    }
+
     /// Integer-dot matvec for 1..8 tokens (decode / MTP verify): activations quantized to int8
     /// blocks (shared with other matvecs on the same input), weights unpacked to int8.
     pub(crate) fn qmv_int8(

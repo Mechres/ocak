@@ -1838,6 +1838,13 @@ impl Qwen4VkExec {
                         if let Some(l) = sh {
                             rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, bt);
                         }
+                        // Pre-quantize row 0 of `mixed` in this phase so `qmv_id_batch` hits `q8_cache`
+                        // after `fill_from(down)` without inserting a barrier that stalls the down copy.
+                        if matches!(e.gate.ty, WType::Q4K | WType::Q6K | WType::IQ4XS)
+                            || matches!(e.up.ty, WType::Q4K | WType::Q6K | WType::IQ4XS)
+                        {
+                            rec.prequantize_q8_deferred(&b.mixed, 0, ne, 1);
+                        }
                     },
                 );
                 c.fill_from(rec, &b.cache_misses, bt * n_used, &srcs, &sizes, 2);

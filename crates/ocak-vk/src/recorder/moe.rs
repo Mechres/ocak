@@ -114,13 +114,14 @@ impl<'a> Recorder<'a> {
             x_stride,
         ];
         let gx = m.div_ceil(4);
-        // Integer-dot path (Q4_K / Q6_K): one shared activation row (gate/up) or one row per slot (down), quantized once.
+        // Integer-dot path (Q4_K / Q6_K / IQ4_XS): one shared activation row (gate/up) or one row per slot (down), quantized once.
         let qi = match ty {
-            WType::Q4K => Some(0usize),
-            WType::Q6K => Some(1),
+            WType::Q4K => Some((0usize, m.div_ceil(4))),
+            WType::Q6K => Some((1, m.div_ceil(4))),
+            WType::IQ4XS => Some((2, m.div_ceil(16))),
             _ => None,
         };
-        if let (Some(qi), true) = (qi, qmv_int8_enabled() && count <= 8 && k.is_multiple_of(256)) {
+        if let (Some((qi, gx_qi)), true) = (qi, qmv_int8_enabled() && count <= 8 && k.is_multiple_of(256)) {
             let per_slot = x_stride != 0;
             let rows = if per_slot { count } else { 1 };
             if let (true, Some(q_off)) = (off_u32(slice_bytes).is_multiple_of(4), self.quantize_q8(x, x_off, k, rows)) {
@@ -143,7 +144,7 @@ impl<'a> Recorder<'a> {
                     &self.ctx.pipelines.qmvqi[qi],
                     &[w.buf, q8, q8, y.buf, self.ctx.iq_buf, ids.buf],
                     bytemuck::cast_slice(&pc),
-                    gx,
+                    gx_qi,
                     count,
                     1,
                 );
