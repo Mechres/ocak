@@ -89,7 +89,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     };
     let images = if super::openai::has_image_parts(&req.messages) {
         // Structured tool dialects render a message's tool results before its text; images follow that order.
-        let results_first = tools::ToolDialect::for_model(fam, &entry.arch).structured();
+        let results_first = st.tool_dialect_for(&entry.id, fam, &entry.arch).structured();
         match st.prepare_images(&entry, &req.messages, results_first).await {
             Ok(v) => v,
             Err((code, msg)) => {
@@ -103,7 +103,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     } else {
         Vec::new()
     };
-    let dialect = tools::ToolDialect::for_model(fam, &entry.arch);
+    let dialect = st.tool_dialect_for(&entry.id, fam, &entry.arch);
     let tool_defs = tools::ToolChoice::parse(req.tool_choice.as_ref()).filter(tools::extract_anthropic_tools(&req.tools));
     let has_tools = !tool_defs.is_empty();
     // `thinking: {"type": "enabled", "budget_tokens": N}` caps the reasoning block.

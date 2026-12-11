@@ -290,27 +290,14 @@ impl NativeEngine {
         let g = Arc::new(gf);
         let cfg = ModelConfig::from_gguf(&g)?;
         let mut opts = opts;
-        // These architectures are implemented in the CPU executor only so far (OLMo 2 skips the pre-norms,
-        // Gemma 2 caps attention logits inside the attention kernel); the GPU kernels do not support either yet.
-        // OLMo 2 (no pre-norms) and Gemma 2 (attention soft-cap) have Vulkan paths; HIP does not have them yet.
-        let vk_only = matches!(cfg.arch.as_str(), "olmo2" | "gemma2");
-        if vk_only && opts.backend == BackendKind::Hip {
+        let spec = cfg.spec();
+        if !spec.hip_supported && opts.backend == BackendKind::Hip {
             eprintln!("ocak: {} runs on Vulkan (no HIP path yet)", cfg.arch);
             opts.backend = BackendKind::Vulkan;
         }
-        if cfg.arch == "qwen4exp" && opts.backend == BackendKind::Hip {
-            // Qwen4 has a Vulkan executor (dense layers on the GPU, experts on the CPU) and a CPU reference one.
-            eprintln!("ocak: qwen4exp has no HIP executor yet; using Vulkan");
-            opts.backend = BackendKind::Vulkan;
-        }
         if opts.backend == BackendKind::Hip {
-            // Routed experts are implemented in the Vulkan and CPU executors only, and the HIP executor keeps every
-            // weight in VRAM (the Vulkan one spills the rest to host memory).
-            // Xing and Inkling have their own HIP executors that spill routed experts to host memory, so file
-            // size alone must not push them to Vulkan.
-            let spills_experts = matches!(cfg.arch.as_str(), "xing4_0" | "inkling2_loop" | "minicpm5_moe" | "qwen3moe");
-            let too_big = !spills_experts && vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free);
-            let no_hip_moe = cfg.moe.is_some_and(|m| m.gemma4) || cfg.arch == "qwen4exp";
+            let too_big = !spec.hip_spills_experts && vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free);
+            let no_hip_moe = cfg.moe.is_some_and(|m| m.gemma4);
             if no_hip_moe || too_big {
                 eprintln!(
                     "ocak: {} runs on Vulkan ({})",
@@ -354,7 +341,7 @@ impl NativeEngine {
         let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, vram_total_free());
         let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
         // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
-        let generic = cfg.arch != "xing4_0" && cfg.arch != "inkling2_loop" && cfg.arch != "qwen4exp";
+        let generic = !spec.custom_exec;
         let q8_kv = matches!(opts.backend, BackendKind::Vulkan) && generic;
         // HIP's batch quantized-KV writers pack blocks across the whole row, which matches the per-head readers only
         // when heads are whole 32-value blocks; use FP16 otherwise.
@@ -3584,39 +3571,27 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
     if let Some(n) = std::env::var("OCAK_N_CPU_MOE").ok().and_then(|v| v.parse::<usize>().ok()) {
         return n;
     }
-    let gemma4_moe = arch == "gemma4" && g.tensor("blk.0.ffn_gate_up_exps.weight").is_some();
-    let fixed = if matches!(arch, "qwen3moe" | "minicpm5_moe") || gemma4_moe {
-        0
-    } else if arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) {
+    let Some(spec) = crate::arch::arch_spec(arch) else {
+        return 0;
+    };
+    let fixed = if arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) {
         8
     } else {
-        12
+        spec.default_cpu_moe
     };
-    let (reserve, n_layers) = match arch {
-        "xing4_0" => (
-            1536u64 << 20,
-            (0..512)
-                .filter(|i| g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some())
-                .count(),
-        ),
-        "inkling2_loop" => (2560u64 << 20, g.arch_u64("block_count").unwrap_or(0) as usize),
-        // Weights + KV + activations + the expert staging buffers (~0.4 GiB).
-        "minicpm5_moe" => (
-            1024u64 << 20,
-            (0..512)
-                .filter(|i| g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some())
-                .count(),
-        ),
-        "qwen3moe" | "gemma4" if gemma4_moe || arch == "qwen3moe" => (
-            2048u64 << 20,
-            (0..512)
-                .filter(|i| {
-                    g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some()
-                        || g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight")).is_some()
-                })
-                .count(),
-        ),
-        _ => return fixed,
+    if spec.moe_vram_reserve_mb == 0 {
+        return fixed;
+    }
+    let reserve = spec.moe_vram_reserve_mb << 20;
+    let n_layers = if arch == "inkling2_loop" {
+        g.arch_u64("block_count").unwrap_or(0) as usize
+    } else {
+        (0..512)
+            .filter(|i| {
+                g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some()
+                    || g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight")).is_some()
+            })
+            .count()
     };
     // Only HIP and Vulkan place experts on the device.
     if n_layers == 0 || matches!(backend, BackendKind::CpuAvx2) {
@@ -3712,8 +3687,8 @@ fn kv_page_bytes(cfg: &ModelConfig, q8: bool, pair_words: u64, per_layer: bool) 
 /// GGUF file size before budgeting KV cache space.
 fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
     let mut sum = 0u64;
-    if matches!(arch, "xing4_0" | "qwen3moe" | "minicpm5_moe") || (arch == "gemma4" && g.tensor("blk.0.ffn_gate_up_exps.weight").is_some())
-    {
+    let is_stacked_moe = crate::arch::arch_spec(arch).is_some_and(|s| s.moe_vram_reserve_mb > 0 && arch != "inkling2_loop");
+    if is_stacked_moe {
         let mut layers = Vec::new();
         for i in 0..512 {
             if g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some()

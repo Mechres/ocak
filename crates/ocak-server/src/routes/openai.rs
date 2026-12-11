@@ -410,7 +410,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
     let tool_defs = tool_choice.filter(tools::extract_openai_tools(&req.tools));
     let has_tools = !tool_defs.is_empty();
-    let dialect = tools::ToolDialect::for_model(fam, &entry.arch);
+    let dialect = st.tool_dialect_for(&entry.id, fam, &entry.arch);
     let mut chat_msgs = tools::openai_to_chat(&req.messages, &tool_defs, dialect);
     tool_choice.instruct(&mut chat_msgs);
 

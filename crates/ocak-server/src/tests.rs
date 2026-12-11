@@ -1224,6 +1224,7 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
             crate::state::ModelTemplate {
                 jinja: Some(tpl("A")),
                 opens_think: false,
+                tool_dialect: None,
                 max_ctx: 4096,
             },
         );
@@ -1232,6 +1233,7 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
             crate::state::ModelTemplate {
                 jinja: Some(tpl("B")),
                 opens_think: true,
+                tool_dialect: None,
                 max_ctx: 131072,
             },
         );

@@ -75,6 +75,7 @@ pub struct AppState {
 pub(crate) struct ModelTemplate {
     pub(crate) jinja: Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>,
     pub(crate) opens_think: bool,
+    pub(crate) tool_dialect: Option<crate::tools::ToolDialect>,
     /// The context length the model was last loaded with (the engine clamps it to the free VRAM).
     pub(crate) max_ctx: usize,
 }
@@ -679,6 +680,16 @@ impl AppState {
         self.templates.read().unwrap().get(id).is_some_and(|t| t.opens_think)
     }
 
+    /// Tool-calling dialect of model `id`: template-detected dialect first, then architecture/family fallback.
+    pub(crate) fn tool_dialect_for(&self, id: &str, fam: ocak_tok::TemplateFamily, arch: &str) -> crate::tools::ToolDialect {
+        self.templates
+            .read()
+            .unwrap()
+            .get(id)
+            .and_then(|t| t.tool_dialect)
+            .unwrap_or_else(|| crate::tools::ToolDialect::for_model(fam, arch))
+    }
+
     /// The GPU device was lost (driver reset): drop the loaded engine so the next request reloads
     /// the model on a fresh device instead of failing forever. Called from the batcher thread.
     /// The context length `id` was last loaded with, or 0 when it never was. Per model, unlike `active_max_ctx`, which
@@ -748,11 +759,13 @@ impl AppState {
                     let (fam, jinja) = resolve_for(&a.engine.tokenizer);
                     let multi = a.engine.supports_multi_slot();
                     let opens = ocak_tok::template::opens_think_on_request(a.engine.tokenizer.chat_template());
+                    let tool_dialect = crate::tools::ToolDialect::from_template(a.engine.tokenizer.chat_template());
                     self.templates.write().unwrap().insert(
                         entry.id.clone(),
                         ModelTemplate {
                             jinja,
                             opens_think: opens,
+                            tool_dialect,
                             max_ctx: a.engine.max_ctx(),
                         },
                     );
@@ -826,11 +839,13 @@ impl AppState {
         let vram = eng.estimated_vram_bytes();
         let (fam, jinja) = resolve_for(&eng.tokenizer);
         let opens = ocak_tok::template::opens_think_on_request(eng.tokenizer.chat_template());
+        let tool_dialect = crate::tools::ToolDialect::from_template(eng.tokenizer.chat_template());
         self.templates.write().unwrap().insert(
             entry.id.clone(),
             ModelTemplate {
                 jinja,
                 opens_think: opens,
+                tool_dialect,
                 max_ctx: eng.max_ctx(),
             },
         );

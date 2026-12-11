@@ -1,3 +1,4 @@
+use crate::arch::{arch_spec, supported_arch_list, ArchSpec, AttnGateStyle, LayerLayout, MoeStyle};
 use crate::exec::EngineError;
 use ocak_gguf::GgufFile;
 use std::collections::{HashMap, HashSet};
@@ -208,30 +209,15 @@ pub struct ModelConfig {
 
 /// Architectures (GGUF `general.architecture`) the native engine runs; everything else goes to the bridge.
 pub fn is_native_arch(arch: &str) -> bool {
-    matches!(
-        arch,
-        "llama"
-            | "phi3"
-            | "olmo2"
-            | "gemma2"
-            | "qwen2"
-            | "qwen3"
-            | "qwen3moe"
-            | "gemma3"
-            | "gemma4"
-            | "qwen3vl"
-            | "lfm2"
-            | "lfm3"
-            | "qwen35"
-            | "qwen4exp"
-            | "xing4_0"
-            | "inkling2_loop"
-            | "nanbeige"
-            | "minicpm5_moe"
-    )
+    arch_spec(arch).is_some()
 }
 
 impl ModelConfig {
+    /// Static architecture specification from `arch::ARCH_SPECS`.
+    #[inline]
+    pub fn spec(&self) -> &'static ArchSpec {
+        arch_spec(&self.arch).expect("ModelConfig constructed for known native arch")
+    }
     /// Whether an inter-loop RMSNorm with `output_norm` runs after logical layer `il` (`nanbeige`).
     #[inline]
     pub fn loop_norm_after(&self, il: usize) -> bool {
@@ -298,22 +284,23 @@ impl ModelConfig {
             .architecture()
             .ok_or_else(|| EngineError::Unsupported("no architecture".into()))?
             .to_string();
-        if !is_native_arch(&arch) {
+        let Some(spec) = arch_spec(&arch) else {
             return Err(EngineError::Unsupported(format!(
-                "architecture '{arch}' (native engine supports llama, phi3, olmo2, gemma2, qwen2, qwen3, qwen3moe, gemma3, gemma4, qwen3vl, lfm2, lfm3, qwen35, qwen4exp, xing4_0, inkling2_loop, nanbeige, minicpm5_moe)"
+                "architecture '{arch}' (native engine supports {})",
+                supported_arch_list()
             )));
-        }
+        };
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
         let block_count = req("block_count")? as usize;
         let nextn = g.arch_u64("nextn_predict_layers").unwrap_or(0) as usize;
         let n_layer_phys = block_count.saturating_sub(nextn);
-        let num_loops = if arch == "nanbeige" {
+        let num_loops = if spec.looped {
             g.arch_u64("num_loops").unwrap_or(1).max(1) as usize
         } else {
             1
         };
         let n_layer = n_layer_phys.saturating_mul(num_loops);
-        let skip_loop_final_norm = arch == "nanbeige" && g.get_bool("nanbeige.skip_loop_final_norm").unwrap_or(false);
+        let skip_loop_final_norm = spec.looped && g.get_bool(&format!("{arch}.skip_loop_final_norm")).unwrap_or(false);
         let n_head = g
             .arch_u64("attention.head_count")
             .or_else(|| {
@@ -344,8 +331,7 @@ impl ModelConfig {
         let swa_win = g.arch_u64("attention.sliding_window").unwrap_or(0) as usize;
         let swa_pat = g.ints(&format!("{arch}.attention.sliding_window_pattern"));
         let has_rope_factors = g.tensor("rope_freqs.weight").is_some();
-        let has_post_norms = matches!(arch.as_str(), "lfm3" | "gemma2" | "gemma3" | "gemma4" | "olmo2")
-            && g.tensor("blk.0.post_attention_norm.weight").is_some();
+        let has_post_norms = spec.may_have_post_norms && g.tensor("blk.0.post_attention_norm.weight").is_some();
         let rope_linear_factor = if arch == "gemma3" && g.arch_str("rope.scaling.type") == Some("linear") {
             g.arch_f64("rope.scaling.factor")
                 .map(|f| f as f32)
@@ -354,193 +340,200 @@ impl ModelConfig {
         } else {
             1.0
         };
-        if arch == "lfm2" || arch == "lfm3" {
-            let l_cache = g.arch_u64("shortconv.l_cache").unwrap_or(3) as usize;
-            for i in 0..n_layer {
-                let hkv = kv_arr.and_then(|a| a.get(i)).map(|&v| v as usize).unwrap_or(0);
-                if hkv == 0 {
-                    is_hybrid = true;
-                    layer_kinds.push(LayerKind::ShortConv { l_cache });
-                } else {
-                    n_head_kv_max = n_head_kv_max.max(hkv);
-                    let is_swa = swa_pat.and_then(|a| a.get(i)).map(|&v| v != 0).unwrap_or(false);
-                    layer_kinds.push(LayerKind::FullAttn {
-                        n_head_kv: hkv,
-                        head_dim,
-                        n_head,
-                        n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
-                        writes_kv: true,
-                        gated_q: false,
-                        qk_norm: g.tensor(&format!("blk.{i}.attn_q_norm.weight")).is_some(),
-                        kv_layer_idx: n_kv_layers,
-                        sliding_window: if is_swa { swa_win } else { 0 },
-                        rope_base: if is_swa { rope_base_swa } else { rope_base_main },
-                        use_rope_factors: !is_swa && has_rope_factors,
-                        head_gate: g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
-                        attn_gate: false,
-                    });
-                    n_kv_layers += 1;
+        match spec.layout {
+            LayerLayout::ShortConvHybrid => {
+                let l_cache = g.arch_u64("shortconv.l_cache").unwrap_or(3) as usize;
+                for i in 0..n_layer {
+                    let hkv = kv_arr.and_then(|a| a.get(i)).map(|&v| v as usize).unwrap_or(0);
+                    if hkv == 0 {
+                        is_hybrid = true;
+                        layer_kinds.push(LayerKind::ShortConv { l_cache });
+                    } else {
+                        n_head_kv_max = n_head_kv_max.max(hkv);
+                        let is_swa = swa_pat.and_then(|a| a.get(i)).map(|&v| v != 0).unwrap_or(false);
+                        layer_kinds.push(LayerKind::FullAttn {
+                            n_head_kv: hkv,
+                            head_dim,
+                            n_head,
+                            n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+                            writes_kv: true,
+                            gated_q: false,
+                            qk_norm: g.tensor(&format!("blk.{i}.attn_q_norm.weight")).is_some(),
+                            kv_layer_idx: n_kv_layers,
+                            sliding_window: if is_swa { swa_win } else { 0 },
+                            rope_base: if is_swa { rope_base_swa } else { rope_base_main },
+                            use_rope_factors: !is_swa && spec.use_rope_factors && has_rope_factors,
+                            head_gate: spec.attn_gate == AttnGateStyle::HeadScalar
+                                && g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
+                            attn_gate: false,
+                        });
+                        n_kv_layers += 1;
+                    }
                 }
             }
-        } else if arch == "qwen35" || arch == "qwen4exp" {
-            let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
-            let k_conv = g.arch_u64("ssm.conv_kernel").unwrap_or(4) as usize;
-            let state_dim = g.arch_u64("ssm.state_size").unwrap_or(128) as usize;
-            let n_k_heads = g.arch_u64("ssm.group_count").unwrap_or(16) as usize;
-            let n_v_heads = g.arch_u64("ssm.time_step_rank").unwrap_or(32) as usize;
-            for i in 0..n_layer {
-                let is_full = (i + 1) % interval == 0;
-                if is_full {
-                    n_head_kv_max = n_head_kv_max.max(kv_scalar);
+            LayerLayout::DeltaNetHybrid => {
+                let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
+                let k_conv = g.arch_u64("ssm.conv_kernel").unwrap_or(4) as usize;
+                let state_dim = g.arch_u64("ssm.state_size").unwrap_or(128) as usize;
+                let n_k_heads = g.arch_u64("ssm.group_count").unwrap_or(16) as usize;
+                let n_v_heads = g.arch_u64("ssm.time_step_rank").unwrap_or(32) as usize;
+                for i in 0..n_layer {
+                    let is_full = (i + 1) % interval == 0;
+                    if is_full {
+                        n_head_kv_max = n_head_kv_max.max(kv_scalar);
+                        layer_kinds.push(LayerKind::FullAttn {
+                            n_head_kv: kv_scalar,
+                            head_dim,
+                            n_head,
+                            n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+                            writes_kv: true,
+                            gated_q: spec.attn_gate == AttnGateStyle::InterleavedQ,
+                            qk_norm: true,
+                            kv_layer_idx: n_kv_layers,
+                            sliding_window: 0,
+                            rope_base: rope_base_main,
+                            use_rope_factors: false,
+                            head_gate: false,
+                            attn_gate: false,
+                        });
+                        n_kv_layers += 1;
+                    } else {
+                        is_hybrid = true;
+                        layer_kinds.push(LayerKind::DeltaNet {
+                            n_k_heads,
+                            n_v_heads,
+                            state_dim,
+                            k_conv,
+                        });
+                    }
+                }
+            }
+            LayerLayout::Gemma4 => {
+                // Local (sliding-window) and global layers differ in head width, rope and KV heads; the last
+                // `shared_kv_layers` layers read the KV cache of the last earlier layer of the same kind.
+                let pat = g
+                    .ints("gemma4.attention.sliding_window_pattern")
+                    .ok_or_else(|| EngineError::Unsupported("gemma4 without sliding_window_pattern".into()))?;
+                let hd_swa = req("attention.key_length_swa")? as usize;
+                let n_rot_full = g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
+                let n_rot_swa = g.arch_u64("rope.dimension_count_swa").map(|v| v as usize).unwrap_or(hd_swa);
+                let base_swa = g.arch_f64("rope.freq_base_swa").unwrap_or(10000.0) as f32;
+                let n_shared = g.arch_u64("attention.shared_kv_layers").unwrap_or(0) as usize;
+                let kv_from_start = n_layer.saturating_sub(n_shared);
+                if pat.len() < n_layer || swa_win == 0 || kv_from_start < 2 {
+                    return Err(EngineError::Unsupported("gemma4 attention layout".into()));
+                }
+                let mut kv_idx_of = vec![0usize; n_layer];
+                // Shared-KV layers read the last KV-writing layer of their own kind (sliding / global).
+                let last_swa_src = (0..kv_from_start).rev().find(|&i| pat[i] != 0);
+                let last_full_src = (0..kv_from_start).rev().find(|&i| pat[i] == 0);
+                for i in 0..n_layer {
+                    let is_swa = pat[i] != 0;
+                    let hd = if is_swa { hd_swa } else { head_dim };
+                    let writes_kv = i < kv_from_start;
+                    let src = if writes_kv {
+                        i
+                    } else {
+                        match if is_swa { last_swa_src } else { last_full_src } {
+                            Some(src) => src,
+                            None => return Err(EngineError::Unsupported("gemma4 shared-KV layout".into())),
+                        }
+                    };
+                    if writes_kv {
+                        kv_idx_of[i] = n_kv_layers;
+                        n_kv_layers += 1;
+                    } else {
+                        kv_idx_of[i] = kv_idx_of[src];
+                    }
+                    // Head counts follow from the projection shapes (the metadata only gives model-wide values).
+                    let rows = |name: &str| g.tensor(&format!("blk.{src}.{name}.weight")).map(|t| t.ne[1] as usize);
+                    let wq_rows = g
+                        .tensor(&format!("blk.{i}.attn_q.weight"))
+                        .map(|t| t.ne[1] as usize)
+                        .ok_or_else(|| EngineError::Unsupported(format!("missing blk.{i}.attn_q.weight")))?;
+                    let n_head_l = wq_rows / hd;
+                    let n_kv_l = rows("attn_k").map(|r| r / hd).unwrap_or(kv_scalar);
+                    n_head_kv_max = n_head_kv_max.max(n_kv_l);
+                    layer_kinds.push(LayerKind::FullAttn {
+                        n_head_kv: n_kv_l,
+                        head_dim: hd,
+                        n_head: n_head_l,
+                        n_rot: if is_swa { n_rot_swa } else { n_rot_full },
+                        writes_kv,
+                        gated_q: false,
+                        qk_norm: true,
+                        kv_layer_idx: kv_idx_of[i],
+                        sliding_window: if is_swa { swa_win } else { 0 },
+                        rope_base: if is_swa { base_swa } else { rope_base_main },
+                        use_rope_factors: !is_swa && spec.use_rope_factors && has_rope_factors,
+                        head_gate: false,
+                        attn_gate: false,
+                    });
+                }
+            }
+            LayerLayout::PeriodicSwa => {
+                // Gemma 3: 5 local (sliding-window, base 10k) layers then 1 global layer (base 1M, linear scaling).
+                // Gemma 2: local and global layers alternate (local first) with the same base and no QK-norm.
+                if arch == "gemma2" && n_layer == 46 {
+                    return Err(EngineError::Unsupported(
+                        "gemma2 27B (query_pre_attn_scalar needs a folded attention scale, not supported)".into(),
+                    ));
+                }
+                let period = if arch == "gemma2" {
+                    2
+                } else {
+                    g.arch_u64("attention.sliding_window_pattern").unwrap_or(6) as usize
+                };
+                let base_swa = g.arch_f64("rope.freq_base_swa").unwrap_or(10000.0) as f32;
+                if swa_win == 0 || period == 0 {
+                    return Err(EngineError::Unsupported("gemma3 without a sliding window".into()));
+                }
+                n_head_kv_max = kv_scalar;
+                for i in 0..n_layer {
+                    let is_swa = i % period < period - 1;
                     layer_kinds.push(LayerKind::FullAttn {
                         n_head_kv: kv_scalar,
                         head_dim,
                         n_head,
                         n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
                         writes_kv: true,
-                        gated_q: true,
-                        qk_norm: true,
-                        kv_layer_idx: n_kv_layers,
-                        sliding_window: 0,
-                        rope_base: rope_base_main,
-                        use_rope_factors: false,
+                        gated_q: false,
+                        qk_norm: arch == "gemma3",
+                        kv_layer_idx: i,
+                        sliding_window: if is_swa { swa_win } else { 0 },
+                        rope_base: if is_swa { base_swa } else { rope_base_main },
+                        use_rope_factors: !is_swa && rope_linear_factor != 1.0,
                         head_gate: false,
                         attn_gate: false,
                     });
-                    n_kv_layers += 1;
-                } else {
+                }
+                n_kv_layers = n_layer;
+            }
+            LayerLayout::UniformAttn => {
+                if spec.custom_exec {
                     is_hybrid = true;
-                    layer_kinds.push(LayerKind::DeltaNet {
-                        n_k_heads,
-                        n_v_heads,
-                        state_dim,
-                        k_conv,
+                }
+                n_head_kv_max = kv_scalar;
+                for i in 0..n_layer {
+                    let phys = i % n_layer_phys.max(1);
+                    layer_kinds.push(LayerKind::FullAttn {
+                        n_head_kv: kv_scalar,
+                        head_dim,
+                        n_head,
+                        n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+                        writes_kv: true,
+                        gated_q: false,
+                        qk_norm: g.tensor(&format!("blk.{phys}.attn_q_norm.weight")).is_some(),
+                        kv_layer_idx: i,
+                        sliding_window: 0,
+                        rope_base: rope_base_main,
+                        use_rope_factors: spec.use_rope_factors && has_rope_factors,
+                        head_gate: false,
+                        attn_gate: spec.attn_gate == AttnGateStyle::ElemProj && g.tensor(&format!("blk.{phys}.attn_gate.weight")).is_some(),
                     });
                 }
+                n_kv_layers = n_layer;
             }
-        } else if arch == "gemma4" {
-            // Local (sliding-window) and global layers differ in head width, rope and KV heads; the last
-            // `shared_kv_layers` layers read the KV cache of the last earlier layer of the same kind.
-            let pat = g
-                .ints("gemma4.attention.sliding_window_pattern")
-                .ok_or_else(|| EngineError::Unsupported("gemma4 without sliding_window_pattern".into()))?;
-            let hd_swa = req("attention.key_length_swa")? as usize;
-            let n_rot_full = g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
-            let n_rot_swa = g.arch_u64("rope.dimension_count_swa").map(|v| v as usize).unwrap_or(hd_swa);
-            let base_swa = g.arch_f64("rope.freq_base_swa").unwrap_or(10000.0) as f32;
-            let n_shared = g.arch_u64("attention.shared_kv_layers").unwrap_or(0) as usize;
-            let kv_from_start = n_layer.saturating_sub(n_shared);
-            if pat.len() < n_layer || swa_win == 0 || kv_from_start < 2 {
-                return Err(EngineError::Unsupported("gemma4 attention layout".into()));
-            }
-            let mut kv_idx_of = vec![0usize; n_layer];
-            // Shared-KV layers read the last KV-writing layer of their own kind (sliding / global).
-            let last_swa_src = (0..kv_from_start).rev().find(|&i| pat[i] != 0);
-            let last_full_src = (0..kv_from_start).rev().find(|&i| pat[i] == 0);
-            for i in 0..n_layer {
-                let is_swa = pat[i] != 0;
-                let hd = if is_swa { hd_swa } else { head_dim };
-                let writes_kv = i < kv_from_start;
-                let src = if writes_kv {
-                    i
-                } else {
-                    match if is_swa { last_swa_src } else { last_full_src } {
-                        Some(src) => src,
-                        None => return Err(EngineError::Unsupported("gemma4 shared-KV layout".into())),
-                    }
-                };
-                if writes_kv {
-                    kv_idx_of[i] = n_kv_layers;
-                    n_kv_layers += 1;
-                } else {
-                    kv_idx_of[i] = kv_idx_of[src];
-                }
-                // Head counts follow from the projection shapes (the metadata only gives model-wide values).
-                let rows = |name: &str| g.tensor(&format!("blk.{src}.{name}.weight")).map(|t| t.ne[1] as usize);
-                let wq_rows = g
-                    .tensor(&format!("blk.{i}.attn_q.weight"))
-                    .map(|t| t.ne[1] as usize)
-                    .ok_or_else(|| EngineError::Unsupported(format!("missing blk.{i}.attn_q.weight")))?;
-                let n_head_l = wq_rows / hd;
-                let n_kv_l = rows("attn_k").map(|r| r / hd).unwrap_or(kv_scalar);
-                n_head_kv_max = n_head_kv_max.max(n_kv_l);
-                layer_kinds.push(LayerKind::FullAttn {
-                    n_head_kv: n_kv_l,
-                    head_dim: hd,
-                    n_head: n_head_l,
-                    n_rot: if is_swa { n_rot_swa } else { n_rot_full },
-                    writes_kv,
-                    gated_q: false,
-                    qk_norm: true,
-                    kv_layer_idx: kv_idx_of[i],
-                    sliding_window: if is_swa { swa_win } else { 0 },
-                    rope_base: if is_swa { base_swa } else { rope_base_main },
-                    use_rope_factors: !is_swa && has_rope_factors,
-                    head_gate: false,
-                    attn_gate: false,
-                });
-            }
-        } else if arch == "gemma3" || arch == "gemma2" {
-            // Gemma 3: 5 local (sliding-window, base 10k) layers then 1 global layer (base 1M, linear scaling).
-            // Gemma 2: local and global layers alternate (local first) with the same base and no QK-norm.
-            if arch == "gemma2" && n_layer == 46 {
-                return Err(EngineError::Unsupported(
-                    "gemma2 27B (query_pre_attn_scalar needs a folded attention scale, not supported)".into(),
-                ));
-            }
-            let period = if arch == "gemma2" {
-                2
-            } else {
-                g.arch_u64("attention.sliding_window_pattern").unwrap_or(6) as usize
-            };
-            let base_swa = g.arch_f64("rope.freq_base_swa").unwrap_or(10000.0) as f32;
-            if swa_win == 0 || period == 0 {
-                return Err(EngineError::Unsupported("gemma3 without a sliding window".into()));
-            }
-            n_head_kv_max = kv_scalar;
-            for i in 0..n_layer {
-                let is_swa = i % period < period - 1;
-                layer_kinds.push(LayerKind::FullAttn {
-                    n_head_kv: kv_scalar,
-                    head_dim,
-                    n_head,
-                    n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
-                    writes_kv: true,
-                    gated_q: false,
-                    qk_norm: arch == "gemma3",
-                    kv_layer_idx: i,
-                    sliding_window: if is_swa { swa_win } else { 0 },
-                    rope_base: if is_swa { base_swa } else { rope_base_main },
-                    use_rope_factors: !is_swa && rope_linear_factor != 1.0,
-                    head_gate: false,
-                    attn_gate: false,
-                });
-            }
-            n_kv_layers = n_layer;
-        } else {
-            if arch == "inkling2_loop" || arch == "xing4_0" {
-                is_hybrid = true;
-            }
-            n_head_kv_max = kv_scalar;
-            for i in 0..n_layer {
-                let phys = i % n_layer_phys.max(1);
-                layer_kinds.push(LayerKind::FullAttn {
-                    n_head_kv: kv_scalar,
-                    head_dim,
-                    n_head,
-                    n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
-                    writes_kv: true,
-                    gated_q: false,
-                    qk_norm: g.tensor(&format!("blk.{phys}.attn_q_norm.weight")).is_some(),
-                    kv_layer_idx: i,
-                    sliding_window: 0,
-                    rope_base: rope_base_main,
-                    use_rope_factors: matches!(arch.as_str(), "phi3" | "nanbeige") && has_rope_factors,
-                    head_gate: false,
-                    attn_gate: arch == "minicpm5_moe" && g.tensor(&format!("blk.{phys}.attn_gate.weight")).is_some(),
-                });
-            }
-            n_kv_layers = n_layer;
         }
 
         let output_norm_name = if arch == "qwen4exp" {
@@ -553,17 +546,15 @@ impl ModelConfig {
         } else {
             return Err(EngineError::Unsupported("missing output_norm/token_embd_norm".into()));
         };
-        // OLMo 2 has no pre-attention / pre-FFN norm: the sub-layers read the raw residual stream.
-        let pre_norms = arch != "olmo2";
-        let ffn_norm_suffix = if arch == "qwen35" {
-            "post_attention_norm.weight".to_string()
-        } else {
-            "ffn_norm.weight".to_string()
-        };
+        let pre_norms = spec.pre_norms;
+        let ffn_norm_suffix = spec.ffn_norm_suffix.to_string();
 
-        let moe = if matches!(arch.as_str(), "qwen3moe" | "qwen4exp" | "minicpm5_moe")
-            || (arch == "gemma4" && g.arch_u64("expert_count").unwrap_or(0) > 0)
-        {
+        let moe = match spec.moe {
+            MoeStyle::Softmax | MoeStyle::SigmoidShared => true,
+            MoeStyle::Gemma4Optional => g.arch_u64("expert_count").unwrap_or(0) > 0,
+            MoeStyle::None | MoeStyle::Custom => false,
+        };
+        let moe = if moe {
             let n_expert = req("expert_count")? as usize;
             let n_used = req("expert_used_count")? as usize;
             let n_ff_exp = g
@@ -579,29 +570,29 @@ impl ModelConfig {
                     "{arch} with {n_expert} experts / {n_used} used / ffn {n_ff_exp}"
                 )));
             }
-            let gemma4 = arch == "gemma4";
-            let minicpm5 = arch == "minicpm5_moe";
-            let leading_dense = if minicpm5 {
+            let gemma4 = spec.moe == MoeStyle::Gemma4Optional;
+            let sigmoid_shared = spec.moe == MoeStyle::SigmoidShared;
+            let leading_dense = if sigmoid_shared {
                 g.arch_u64("leading_dense_block_count").unwrap_or(0) as usize
             } else {
                 0
             };
-            let n_ff_shexp = if minicpm5 {
+            let n_ff_shexp = if sigmoid_shared {
                 g.arch_u64("expert_shared_count").unwrap_or(0) as usize * n_ff_exp
             } else {
                 0
             };
-            let scale = if minicpm5 {
+            let scale = if sigmoid_shared {
                 g.arch_f64("expert_weights_scale").map(|v| v as f32).unwrap_or(1.0)
             } else {
                 1.0
             };
-            let norm_weights = if minicpm5 {
-                g.get_bool("minicpm5_moe.expert_weights_norm").unwrap_or(true)
+            let norm_weights = if sigmoid_shared {
+                g.get_bool(&format!("{arch}.expert_weights_norm")).unwrap_or(true)
             } else {
                 true
             };
-            let sigmoid = if minicpm5 {
+            let sigmoid = if sigmoid_shared {
                 // llama.cpp: 0 = NONE (defaults to SIGMOID), 1 = SOFTMAX, 2 = SIGMOID
                 g.arch_u64("expert_gating_func").unwrap_or(0) != 1
             } else {
@@ -663,7 +654,7 @@ impl ModelConfig {
             eps: g.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32,
             n_ctx_train: g.arch_u64("context_length").unwrap_or(2048) as usize,
             n_vocab: embd.n_rows(),
-            rope_mode: if matches!(arch.as_str(), "llama" | "nanbeige") { 0 } else { 1 },
+            rope_mode: spec.rope_mode,
             qkv_bias: g.tensor("blk.0.attn_q.bias").is_some(),
             tied_output: g.tensor("output.weight").is_none(),
             output_norm_name,
@@ -673,21 +664,21 @@ impl ModelConfig {
             has_post_norms,
             hadamard,
             moe,
-            per_layer_dim: if arch == "gemma4" {
+            per_layer_dim: if spec.layout == LayerLayout::Gemma4 {
                 g.arch_u64("embedding_length_per_layer_input").unwrap_or(0) as usize
             } else {
                 0
             },
             logit_softcap: g.arch_f64("final_logit_softcapping").map(|v| v as f32).unwrap_or(0.0),
             // Gemma 3 27B (62 layers) scales scores by 1/sqrt(n_embd / n_head) instead of 1/sqrt(head_dim).
-            attn_scale: if arch == "gemma4" {
+            attn_scale: if spec.layout == LayerLayout::Gemma4 {
                 Some(1.0)
             } else if arch == "gemma3" && n_layer == 62 {
                 Some(1.0 / ((n_embd / n_head) as f32).sqrt())
             } else {
                 None
             },
-            layer_out_scale: if arch == "gemma4" {
+            layer_out_scale: if spec.layout == LayerLayout::Gemma4 {
                 (0..n_layer)
                     .map(|i| {
                         g.tensor(&format!("blk.{i}.layer_output_scale.weight"))
@@ -698,16 +689,12 @@ impl ModelConfig {
             } else {
                 Vec::new()
             },
-            act_gelu: matches!(arch.as_str(), "gemma2" | "gemma3" | "gemma4"),
-            embd_scale: if matches!(arch.as_str(), "gemma2" | "gemma3" | "gemma4") {
-                (n_embd as f32).sqrt()
-            } else {
-                1.0
-            },
+            act_gelu: spec.act_gelu,
+            embd_scale: if spec.scale_embd_sqrt { (n_embd as f32).sqrt() } else { 1.0 },
             rope_linear_factor,
             attn_softcap: g.arch_f64("attn_logit_softcapping").map(|v| v as f32).unwrap_or(0.0),
             pre_norms,
-            rope_mscale: if arch == "phi3" {
+            rope_mscale: if spec.use_rope_mscale {
                 g.arch_f64("rope.scaling.attn_factor")
                     .map(|v| v as f32)
                     .filter(|v| *v > 0.0)
@@ -718,13 +705,12 @@ impl ModelConfig {
             n_deepstack: g.arch_u64("n_deepstack_layers").unwrap_or(0) as usize,
             rope_sections: g
                 .ints(&format!("{arch}.rope.dimension_sections"))
-                .filter(|v| matches!(arch.as_str(), "qwen3vl" | "qwen4exp") && v.len() == 4 && v.iter().all(|&x| x >= 0))
+                .filter(|v| spec.use_rope_sections && v.len() == 4 && v.iter().all(|&x| x >= 0))
                 .map(|v| [v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize]),
             arch,
         };
 
-        if cfg.arch != "xing4_0"
-            && cfg.arch != "inkling2_loop"
+        if !spec.allows_custom_rope_scaling
             && cfg.rope_linear_factor == 1.0
             && g.arch_f64("rope.scaling.factor").is_some_and(|f| (f - 1.0).abs() > 1e-6)
         {

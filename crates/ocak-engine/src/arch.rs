@@ -1,0 +1,240 @@
+//! Declarative registry of native model architectures (`ArchSpec`).
+//!
+//! Adding a new model that combines existing building blocks (attention geometry, norms, activation,
+//! RoPE mode, MoE router/shared-expert, looped layers, VRAM/HIP routing) only requires adding one
+//! `ArchSpec` entry to `ARCH_SPECS` below.
+
+/// How a model's layers are arranged across depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerLayout {
+    /// Uniform full-attention layers across all blocks.
+    UniformAttn,
+    /// Per-layer `head_count_kv` (0 = ShortConv, >0 = FullAttn with optional SWA pattern): `lfm2`, `lfm3`.
+    ShortConvHybrid,
+    /// Periodic full attention (`full_attention_interval`) + Gated DeltaNet: `qwen35`, `qwen4exp`.
+    DeltaNetHybrid,
+    /// Alternating/periodic sliding-window + global full attention: `gemma2`, `gemma3`.
+    PeriodicSwa,
+    /// Gemma 4: mixed head widths + shared KV layers + SWA pattern.
+    Gemma4,
+}
+
+/// Mixture-of-experts configuration style for an architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeStyle {
+    /// Dense model (no routed experts).
+    None,
+    /// Softmax router with stacked `ffn_{gate,up,down}_exps.weight` (`qwen3moe`, `qwen4exp`).
+    Softmax,
+    /// Sigmoid router with optional `exp_probs_b.bias`, leading dense blocks, and shared experts (`minicpm5_moe`).
+    SigmoidShared,
+    /// Gemma 4 optional MoE (dual dense + fused `ffn_gate_up_exps.weight` when `expert_count > 0`).
+    Gemma4Optional,
+    /// Dedicated executor manages its own MoE layout (`xing4_0`, `inkling2_loop`).
+    Custom,
+}
+
+/// Attention output gating style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttnGateStyle {
+    None,
+    /// Interleaved query + gate inside `attn_q.weight` (`qwen35`, `qwen4exp`).
+    InterleavedQ,
+    /// Per-head scalar gate `blk.{i}.attn_gate.weight` (`lfm3`).
+    HeadScalar,
+    /// Elementwise `[n_embd, n_head * head_dim]` gate `blk.{i}.attn_gate.weight` (`minicpm5_moe`).
+    ElemProj,
+}
+
+/// Static specification of one native GGUF architecture (`general.architecture`).
+#[derive(Debug, Clone, Copy)]
+pub struct ArchSpec {
+    pub name: &'static str,
+    pub layout: LayerLayout,
+    pub moe: MoeStyle,
+    pub attn_gate: AttnGateStyle,
+    /// 0 = adjacent pairs (`LLAMA_ROPE_TYPE_NORM`), 1 = split halves (`LLAMA_ROPE_TYPE_NEOX`).
+    pub rope_mode: u32,
+    /// False for post-norm-only models (`olmo2`).
+    pub pre_norms: bool,
+    /// Probe `blk.0.post_attention_norm.weight` for post-attention / post-FFN norms.
+    pub may_have_post_norms: bool,
+    /// Tensor suffix of the FFN pre-norm (`"ffn_norm.weight"`, or `"post_attention_norm.weight"` for `qwen35`).
+    pub ffn_norm_suffix: &'static str,
+    /// Gated GELU (tanh) instead of SwiGLU.
+    pub act_gelu: bool,
+    /// Multiply token embeddings by `sqrt(n_embd)`.
+    pub scale_embd_sqrt: bool,
+    /// Apply `rope_freqs.weight` on full-attention layers when present.
+    pub use_rope_factors: bool,
+    /// Read `rope.scaling.attn_factor` as `rope_mscale`.
+    pub use_rope_mscale: bool,
+    /// Read 4-element `rope.dimension_sections` (M-RoPE).
+    pub use_rope_sections: bool,
+    /// Looped transformer (`num_loops` / `skip_loop_final_norm`).
+    pub looped: bool,
+    /// Uses a dedicated executor rather than generic `VkExec`/`HipExec`/`CpuExec`.
+    pub custom_exec: bool,
+    /// Supported on HIP (`false` falls back to Vulkan).
+    pub hip_supported: bool,
+    /// HIP executor can spill routed experts to host memory.
+    pub hip_spills_experts: bool,
+    /// Default number of MoE layers kept in host memory when VRAM is plentiful.
+    pub default_cpu_moe: usize,
+    /// VRAM reserve (MiB) used by `choose_n_cpu_moe` when sizing expert offloading (0 = N/A).
+    pub moe_vram_reserve_mb: u64,
+    /// Allow non-1.0 `rope.scaling.factor` without linear RoPE scaling (handled by custom executor).
+    pub allows_custom_rope_scaling: bool,
+}
+
+impl ArchSpec {
+    /// Standard NeoX-RoPE, pre-norm, SwiGLU, dense uniform-attention defaults.
+    const fn base(name: &'static str) -> Self {
+        Self {
+            name,
+            layout: LayerLayout::UniformAttn,
+            moe: MoeStyle::None,
+            attn_gate: AttnGateStyle::None,
+            rope_mode: 1,
+            pre_norms: true,
+            may_have_post_norms: false,
+            ffn_norm_suffix: "ffn_norm.weight",
+            act_gelu: false,
+            scale_embd_sqrt: false,
+            use_rope_factors: false,
+            use_rope_mscale: false,
+            use_rope_sections: false,
+            looped: false,
+            custom_exec: false,
+            hip_supported: true,
+            hip_spills_experts: false,
+            default_cpu_moe: 0,
+            moe_vram_reserve_mb: 0,
+            allows_custom_rope_scaling: false,
+        }
+    }
+}
+
+/// All natively supported GGUF architectures.
+pub const ARCH_SPECS: &[ArchSpec] = &[
+    ArchSpec {
+        rope_mode: 0,
+        ..ArchSpec::base("llama")
+    },
+    ArchSpec {
+        use_rope_factors: true,
+        use_rope_mscale: true,
+        ..ArchSpec::base("phi3")
+    },
+    ArchSpec {
+        pre_norms: false,
+        may_have_post_norms: true,
+        hip_supported: false,
+        ..ArchSpec::base("olmo2")
+    },
+    ArchSpec {
+        layout: LayerLayout::PeriodicSwa,
+        may_have_post_norms: true,
+        act_gelu: true,
+        scale_embd_sqrt: true,
+        hip_supported: false,
+        ..ArchSpec::base("gemma2")
+    },
+    ArchSpec::base("qwen2"),
+    ArchSpec::base("qwen3"),
+    ArchSpec {
+        moe: MoeStyle::Softmax,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 2048,
+        ..ArchSpec::base("qwen3moe")
+    },
+    ArchSpec {
+        layout: LayerLayout::PeriodicSwa,
+        may_have_post_norms: true,
+        act_gelu: true,
+        scale_embd_sqrt: true,
+        ..ArchSpec::base("gemma3")
+    },
+    ArchSpec {
+        layout: LayerLayout::Gemma4,
+        moe: MoeStyle::Gemma4Optional,
+        may_have_post_norms: true,
+        act_gelu: true,
+        scale_embd_sqrt: true,
+        use_rope_factors: true,
+        moe_vram_reserve_mb: 2048,
+        ..ArchSpec::base("gemma4")
+    },
+    ArchSpec {
+        use_rope_sections: true,
+        ..ArchSpec::base("qwen3vl")
+    },
+    ArchSpec {
+        layout: LayerLayout::ShortConvHybrid,
+        use_rope_factors: true,
+        ..ArchSpec::base("lfm2")
+    },
+    ArchSpec {
+        layout: LayerLayout::ShortConvHybrid,
+        attn_gate: AttnGateStyle::HeadScalar,
+        may_have_post_norms: true,
+        use_rope_factors: true,
+        ..ArchSpec::base("lfm3")
+    },
+    ArchSpec {
+        layout: LayerLayout::DeltaNetHybrid,
+        attn_gate: AttnGateStyle::InterleavedQ,
+        ffn_norm_suffix: "post_attention_norm.weight",
+        ..ArchSpec::base("qwen35")
+    },
+    ArchSpec {
+        layout: LayerLayout::DeltaNetHybrid,
+        moe: MoeStyle::Softmax,
+        attn_gate: AttnGateStyle::InterleavedQ,
+        use_rope_sections: true,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("qwen4exp")
+    },
+    ArchSpec {
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_spills_experts: true,
+        default_cpu_moe: 12,
+        moe_vram_reserve_mb: 1536,
+        allows_custom_rope_scaling: true,
+        ..ArchSpec::base("xing4_0")
+    },
+    ArchSpec {
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_spills_experts: true,
+        default_cpu_moe: 12,
+        moe_vram_reserve_mb: 2560,
+        allows_custom_rope_scaling: true,
+        ..ArchSpec::base("inkling2_loop")
+    },
+    ArchSpec {
+        rope_mode: 0,
+        use_rope_factors: true,
+        looped: true,
+        ..ArchSpec::base("nanbeige")
+    },
+    ArchSpec {
+        moe: MoeStyle::SigmoidShared,
+        attn_gate: AttnGateStyle::ElemProj,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 1024,
+        ..ArchSpec::base("minicpm5_moe")
+    },
+];
+
+/// Look up the static `ArchSpec` for a GGUF `general.architecture` string.
+pub fn arch_spec(arch: &str) -> Option<&'static ArchSpec> {
+    ARCH_SPECS.iter().find(|s| s.name == arch)
+}
+
+/// Comma-separated list of all natively supported architecture names (for error messages).
+pub fn supported_arch_list() -> String {
+    ARCH_SPECS.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
+}

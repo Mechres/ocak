@@ -38,7 +38,24 @@ impl ToolDialect {
         }
     }
 
-    /// The dialect of a loaded model: family first, then architecture for models that only differ there.
+    /// Auto-detects a non-Hermes tool dialect from the model's GGUF `tokenizer.chat_template` so new
+    /// architectures reusing an existing tool format work without editing `ocak-server`.
+    pub fn from_template(chat_template: Option<&str>) -> Option<Self> {
+        let t = chat_template?;
+        if t.contains("<|tool_call>call:") {
+            Some(Self::Gemma4)
+        } else if t.contains("<|content_invoke_tool_json|>") {
+            Some(Self::Inkling)
+        } else if t.contains("<param_key>") {
+            Some(Self::Xing)
+        } else if t.contains("<function name=") && t.contains("<param name=") {
+            Some(Self::MiniCpm5)
+        } else {
+            None
+        }
+    }
+
+    /// The dialect of a loaded model: template detection first, then architecture / family fallback.
     pub fn for_model(fam: TemplateFamily, arch: &str) -> Self {
         if arch == "gemma4" {
             Self::Gemma4
