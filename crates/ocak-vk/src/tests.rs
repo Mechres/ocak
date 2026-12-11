@@ -1695,7 +1695,7 @@ fn vk_qmv_id_matches_classic() {
             m as u32,
             slice as u64,
         );
-        let int8 = matches!(wt, WType::Q4K | WType::Q6K);
+        let int8 = matches!(wt, WType::Q4K | WType::Q6K | WType::IQ4XS | WType::IQ3S | WType::IQ3XXS);
         for sl in 0..count {
             let e = ids[2 + sl] as u64;
             if int8 {
@@ -1732,11 +1732,7 @@ fn vk_qmv_id_matches_classic() {
         let mut yb = vec![0f32; count * m];
         c.download(&by_a, 0, bytemuck::cast_slice_mut(&mut ya)).unwrap();
         c.download(&by_b, 0, bytemuck::cast_slice_mut(&mut yb)).unwrap();
-        let (abs, rel) = if matches!(wt, WType::Q4K | WType::Q6K) {
-            (1.0, 5e-3)
-        } else {
-            (1e-3, 1e-4)
-        };
+        let (abs, rel) = if int8 { (1.0, 5e-3) } else { (1e-3, 1e-4) };
         for i in 0..count * m {
             assert!(
                 (ya[i] - yb[i]).abs() <= abs + rel * yb[i].abs(),

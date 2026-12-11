@@ -114,11 +114,13 @@ impl<'a> Recorder<'a> {
             x_stride,
         ];
         let gx = m.div_ceil(4);
-        // Integer-dot path (Q4_K / Q6_K / IQ4_XS): one shared activation row (gate/up) or one row per slot (down), quantized once.
+        // Integer-dot path (Q4_K / Q6_K / IQ4_XS / IQ3_S / IQ3_XXS): one shared activation row (gate/up) or one row per slot (down), quantized once.
         let qi = match ty {
             WType::Q4K => Some((0usize, m.div_ceil(4))),
             WType::Q6K => Some((1, m.div_ceil(4))),
             WType::IQ4XS => Some((2, m.div_ceil(16))),
+            WType::IQ3S => Some((3, m.div_ceil(16))),
+            WType::IQ3XXS => Some((4, m.div_ceil(16))),
             _ => None,
         };
         if let (Some((qi, gx_qi)), true) = (qi, qmv_int8_enabled() && count <= 8 && k.is_multiple_of(256)) {
