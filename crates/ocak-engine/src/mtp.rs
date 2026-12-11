@@ -232,7 +232,7 @@ fn f32v(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
 impl MtpDrafter {
     pub fn try_load(g: Arc<GgufFile>, cfg: ModelConfig, max_ctx: usize) -> Result<Option<Self>, EngineError> {
         let nextn = g.arch_u64("nextn_predict_layers").unwrap_or(0);
-        if nextn == 0 || cfg.arch != "qwen35" {
+        if nextn == 0 || !cfg.spec().supports_mtp_drafter {
             return Ok(None);
         }
         let il = cfg.n_layer;
@@ -1214,6 +1214,7 @@ impl MtpDrafter {
                         0,
                         1,
                         0,
+                        0.0,
                     )?;
                     hp.shared.hops.mul_sigmoid(s, &hp.attn, &hp.q_gate, (nh * hd) as u32)?;
                     qmv_s(&hp.wo.buf, hp.wo.ty, hp.wo.k, hp.wo.m, &hp.attn, &hp.o, true)?;
@@ -1498,7 +1499,7 @@ impl MtpDrafter {
             hp.shared
                 .ops
                 .attention_prefill(
-                    s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, 0,
+                    s, &hp.q, &hp.kv, 0, &hp.pt_buf, &hp.attn, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, 0, 0.0,
                 )
                 .map_err(map_e)?;
             hp.shared

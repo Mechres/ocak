@@ -838,7 +838,8 @@ void attention_split_body(
     u32 head_dim,
     u32 sliding_window,
     u32 n_splits,
-    u32 q8
+    u32 q8,
+    float attn_softcap
 ) {
     // 16-key KV page staged once per workgroup (max head_dim=256 -> half_hd=128 -> 16 KB LDS).
     __shared__ u32 sk[16 * HD_HALF];
@@ -928,6 +929,7 @@ void attention_split_body(
             }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+            if (attn_softcap > 0.0f) dot = attn_softcap * tanhf(dot / attn_softcap);
 
             float m_new = fmaxf(m_val, dot);
             float alpha = __expf(m_val - m_new);
@@ -975,11 +977,12 @@ void attention_split_f16_meta(
     u32 head_dim,
     u32 sliding_window,
     u32 n_splits,
-    u32 q8
+    u32 q8,
+    float attn_softcap
 ) {
     u32 pos = (step_meta != nullptr) ? (step_meta[1] + pos0) : pos0;
     attention_split_body(q, kv_layer, page_table, pos, part_out, part_ml, n_heads, n_kv_heads, head_dim,
-                         sliding_window, n_splits, q8);
+                         sliding_window, n_splits, q8, attn_softcap);
 }
 
 // All decode slots in one launch: grid (n_kv_heads, n_splits, slots). Slot z reads its position and its page-table
@@ -998,14 +1001,16 @@ void attention_split_f16_slots(
     u32 head_dim,
     u32 sliding_window,
     u32 n_splits,
-    u32 q8
+    u32 q8,
+    float attn_softcap
 ) {
     u32 z = blockIdx.z;
     u32 pos = slot_meta[2u * z];
     const u32* pt = page_table + slot_meta[2u * z + 1u];
     u64 parts = (u64)n_heads * n_splits;
     attention_split_body(q + (u64)z * n_heads * head_dim, kv_layer, pt, pos, part_out + z * parts * head_dim,
-                         part_ml + z * parts * 2u, n_heads, n_kv_heads, head_dim, sliding_window, n_splits, q8);
+                         part_ml + z * parts * 2u, n_heads, n_kv_heads, head_dim, sliding_window, n_splits, q8,
+                         attn_softcap);
 }
 
 __device__ __forceinline__
@@ -1137,7 +1142,8 @@ void attention_prefill_f16(
     u32 sliding_window,
     u32 batch,
     u32 q8,
-    u32 vis_end
+    u32 vis_end,
+    float attn_softcap
 ) {
     // vis_end > 0: keys at positions < vis_end are visible to every query, also ahead of it (the tokens of one
     // image attend to each other in both directions: Gemma 3 / Gemma 4).
@@ -1222,6 +1228,7 @@ void attention_prefill_f16(
                 }
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+                if (attn_softcap > 0.0f) dot = attn_softcap * tanhf(dot / attn_softcap);
 
                 float m_new = fmaxf(m_val, dot);
                 float alpha = __expf(m_val - m_new);
@@ -1273,7 +1280,8 @@ void attention_f16(
     u32 pos0,
     u32 sliding_window,
     u32 batch,
-    u32 q8
+    u32 q8,
+    float attn_softcap
 ) {
     __shared__ float s_max[8];
     __shared__ float s_sum[8];
@@ -1336,6 +1344,7 @@ void attention_f16(
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+        if (attn_softcap > 0.0f) dot = attn_softcap * tanhf(dot / attn_softcap);
 
         float m_new = fmaxf(m_val, dot);
         float alpha = __expf(m_val - m_new);
@@ -1592,7 +1601,8 @@ void attention_slots_f16(
     u32 head_dim,
     u32 sliding_window,
     u32 batch,
-    u32 q8
+    u32 q8,
+    float attn_softcap
 ) {
     u32 h = blockIdx.x;
     u32 t = blockIdx.y;
@@ -1643,6 +1653,7 @@ void attention_slots_f16(
             }
         }
         for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+        if (attn_softcap > 0.0f) dot = attn_softcap * tanhf(dot / attn_softcap);
 
         float m_new = fmaxf(m_val, dot);
         float alpha = __expf(m_val - m_new);
@@ -2318,6 +2329,7 @@ impl HipDenseOps {
         sliding_window: u32,
         batch: u32,
         q8: u32,
+        attn_softcap: f32,
     ) -> Result<(), HipError> {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
@@ -2338,7 +2350,8 @@ impl HipDenseOps {
         let mut sw = sliding_window;
         let mut b = batch;
         let mut qkv8 = q8;
-        let mut params: [*mut c_void; 11] = [
+        let mut cap = attn_softcap;
+        let mut params: [*mut c_void; 12] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -2350,6 +2363,7 @@ impl HipDenseOps {
             &mut sw as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
+            &mut cap as *mut _ as *mut c_void,
         ];
         unsafe { self.attention_f16.launch(stream, (n_heads, batch, 1), (256, 1, 1), 0, &mut params) }
     }
@@ -2499,6 +2513,7 @@ impl HipDenseOps {
         sliding_window: u32,
         n_splits: u32,
         q8: u32,
+        attn_softcap: f32,
     ) -> Result<(), HipError> {
         self.attention_decode_split_or_meta(
             stream,
@@ -2517,6 +2532,7 @@ impl HipDenseOps {
             sliding_window,
             n_splits,
             q8,
+            attn_softcap,
         )
     }
 
@@ -2538,6 +2554,7 @@ impl HipDenseOps {
         sliding_window: u32,
         n_splits: u32,
         q8: u32,
+        attn_softcap: f32,
     ) -> Result<(), HipError> {
         if n_splits == 0 || n_splits > 32 {
             return Err(HipError::InvalidArg(format!(
@@ -2573,7 +2590,8 @@ impl HipDenseOps {
         let mut sw = sliding_window;
         let mut ns = n_splits;
         let mut qkv8 = q8;
-        let mut p1: [*mut c_void; 13] = [
+        let mut cap = attn_softcap;
+        let mut p1: [*mut c_void; 14] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -2587,6 +2605,7 @@ impl HipDenseOps {
             &mut sw as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
+            &mut cap as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_split_f16_meta
@@ -2629,6 +2648,7 @@ impl HipDenseOps {
         n_splits: u32,
         q8: u32,
         n_slots: u32,
+        attn_softcap: f32,
     ) -> Result<(), HipError> {
         if n_slots == 0 {
             return Ok(());
@@ -2655,8 +2675,9 @@ impl HipDenseOps {
         let mut mp = slot_meta.as_device_ptr();
         let mut pop = part_out.as_device_ptr();
         let mut pmlp = part_ml.as_device_ptr();
-        let (mut nh, mut nkv, mut hd, mut sw, mut ns, mut qkv8) = (n_heads, n_kv_heads, head_dim, sliding_window, n_splits, q8);
-        let mut p1: [*mut c_void; 12] = [
+        let (mut nh, mut nkv, mut hd, mut sw, mut ns, mut qkv8, mut cap) =
+            (n_heads, n_kv_heads, head_dim, sliding_window, n_splits, q8, attn_softcap);
+        let mut p1: [*mut c_void; 13] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -2669,6 +2690,7 @@ impl HipDenseOps {
             &mut sw as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
+            &mut cap as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_split_f16_slots
@@ -2902,6 +2924,7 @@ impl HipDenseOps {
         sliding_window: u32,
         n_splits: u32,
         q8: u32,
+        attn_softcap: f32,
     ) -> Result<(), HipError> {
         if n_splits == 0 || n_splits > 32 {
             return Err(HipError::InvalidArg(format!(
@@ -2937,7 +2960,8 @@ impl HipDenseOps {
         let mut sw = sliding_window;
         let mut ns = n_splits;
         let mut qkv8 = q8;
-        let mut p1: [*mut c_void; 13] = [
+        let mut cap = attn_softcap;
+        let mut p1: [*mut c_void; 14] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -2951,6 +2975,7 @@ impl HipDenseOps {
             &mut sw as *mut _ as *mut c_void,
             &mut ns as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
+            &mut cap as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_split_f16_meta
@@ -2991,6 +3016,7 @@ impl HipDenseOps {
         sliding_window: u32,
         batch: u32,
         q8: u32,
+        attn_softcap: f32,
     ) -> Result<(), HipError> {
         self.attention_prefill_or_meta(
             stream,
@@ -3007,6 +3033,7 @@ impl HipDenseOps {
             sliding_window,
             batch,
             q8,
+            attn_softcap,
         )
     }
 
@@ -3026,6 +3053,7 @@ impl HipDenseOps {
         sliding_window: u32,
         batch: u32,
         q8: u32,
+        attn_softcap: f32,
     ) -> Result<(), HipError> {
         self.attention_prefill_vis(
             stream,
@@ -3043,6 +3071,7 @@ impl HipDenseOps {
             batch,
             q8,
             0,
+            attn_softcap,
         )
     }
 
@@ -3066,6 +3095,7 @@ impl HipDenseOps {
         batch: u32,
         q8: u32,
         vis_end: u32,
+        attn_softcap: f32,
     ) -> Result<(), HipError> {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
@@ -3088,7 +3118,8 @@ impl HipDenseOps {
         let mut b = batch;
         let mut qkv8 = q8;
         let mut ve = vis_end;
-        let mut params: [*mut c_void; 13] = [
+        let mut cap = attn_softcap;
+        let mut params: [*mut c_void; 14] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -3102,6 +3133,7 @@ impl HipDenseOps {
             &mut b as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
             &mut ve as *mut _ as *mut c_void,
+            &mut cap as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_prefill_f16
@@ -3257,6 +3289,7 @@ impl HipDenseOps {
         sliding_window: u32,
         batch: u32,
         q8: u32,
+        attn_softcap: f32,
     ) -> Result<(), HipError> {
         if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(HipError::InvalidArg(format!("attention invalid heads {n_heads}/{n_kv_heads}")));
@@ -3277,7 +3310,8 @@ impl HipDenseOps {
         let mut sw = sliding_window;
         let mut b = batch;
         let mut qkv8 = q8;
-        let mut params: [*mut c_void; 11] = [
+        let mut cap = attn_softcap;
+        let mut params: [*mut c_void; 12] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -3289,6 +3323,7 @@ impl HipDenseOps {
             &mut sw as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
+            &mut cap as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_slots_f16

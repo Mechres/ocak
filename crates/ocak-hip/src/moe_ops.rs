@@ -133,13 +133,16 @@ void moe_topk_softmax_f32(
     float* __restrict__ weights,
     u32 n_exp,
     u32 n_used,
-    float scale
+    float scale,
+    const float* __restrict__ escale,
+    u32 has_escale
 ) {
     __shared__ float sl[256];
     __shared__ float wv[8];
     __shared__ u32   wi[8];
     __shared__ u32   wk[8];
     __shared__ u32   best_idx;
+    __shared__ u32   sel_id[256];
     __shared__ float sel_lg[256];
     u32 b = blockIdx.y;
     u32 e = threadIdx.x;
@@ -205,6 +208,7 @@ void moe_topk_softmax_f32(
             }
             best_idx = mi;
             ids[out_off + k] = mi;
+            sel_id[k] = mi;
             sel_lg[k] = sl[mi];
         }
         lds_barrier();
@@ -215,8 +219,29 @@ void moe_topk_softmax_f32(
         float mx = sel_lg[0];
         float wsum = 0.0f;
         for (u32 k = 0u; k < n_used; k++) wsum += expf(sel_lg[k] - mx);
-        weights[out_off + e] = expf(sel_lg[e] - mx) / wsum * scale;
+        float es = (has_escale != 0u) ? escale[sel_id[e]] : 1.0f;
+        weights[out_off + e] = expf(sel_lg[e] - mx) / wsum * scale * es;
     }
+}
+
+// Gated GELU over fused gate|up rows: row r holds ff gate values followed by ff up values.
+extern "C" __global__ __launch_bounds__(256)
+void geglu_split_f32(
+    const float* __restrict__ gu,
+    float* __restrict__ out,
+    u32 rows,
+    u32 ff
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    u32 total = rows * ff;
+    if (i >= total) return;
+    u32 r = i / ff;
+    u32 c = i - r * ff;
+    float g = gu[(u64)r * (2u * ff) + c];
+    float u = gu[(u64)r * (2u * ff) + ff + c];
+    float t = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+    t = fminf(fmaxf(t, -20.0f), 20.0f);
+    out[i] = 0.5f * g * (1.0f + tanhf(t)) * u;
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -3294,6 +3319,7 @@ pub struct HipMoeOps {
     _module: Arc<HipModule>,
     moe_topk_f32: HipFunction,
     moe_topk_softmax_f32: HipFunction,
+    geglu_split_f32: HipFunction,
     moe_group_u32: HipFunction,
     moe_cache_resolve: HipFunction,
     moe_cache_fill: HipFunction,
@@ -3360,6 +3386,7 @@ impl HipMoeOps {
         Ok(Self {
             moe_topk_f32: module.function("moe_topk_f32")?,
             moe_topk_softmax_f32: module.function("moe_topk_softmax_f32")?,
+            geglu_split_f32: module.function("geglu_split_f32")?,
             moe_group_u32: module.function("moe_group_u32")?,
             moe_cache_resolve: module.function("moe_cache_resolve")?,
             moe_cache_fill: module.function("moe_cache_fill")?,
@@ -3472,6 +3499,7 @@ impl HipMoeOps {
         n_exp: u32,
         n_used: u32,
         scale: f32,
+        escale: Option<&HipBuffer>,
         batch: u32,
     ) -> Result<(), HipError> {
         if n_exp == 0 || n_exp > 256 || n_used > n_exp {
@@ -3485,15 +3513,41 @@ impl HipMoeOps {
         let mut ne = n_exp;
         let mut nu = n_used;
         let mut sc = scale;
-        let mut params: [*mut c_void; 6] = [
+        let mut ep = escale.map_or(logits.as_device_ptr(), HipBuffer::as_device_ptr);
+        let mut he = escale.is_some() as u32;
+        let mut params: [*mut c_void; 8] = [
             &mut lp as *mut _ as *mut c_void,
             &mut ip as *mut _ as *mut c_void,
             &mut wp as *mut _ as *mut c_void,
             &mut ne as *mut _ as *mut c_void,
             &mut nu as *mut _ as *mut c_void,
             &mut sc as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+            &mut he as *mut _ as *mut c_void,
         ];
         unsafe { self.moe_topk_softmax_f32.launch(stream, (1, batch, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Gated GELU over fused `[rows, 2 * ff]` gate|up rows into `[rows, ff]`.
+    pub fn geglu_split(&self, stream: &HipStream, gu: &HipBuffer, out: &HipBuffer, rows: u32, ff: u32) -> Result<(), HipError> {
+        let total = rows.saturating_mul(ff);
+        if total == 0 {
+            return Ok(());
+        }
+        let mut gp = gu.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut r = rows;
+        let mut f = ff;
+        let mut params: [*mut c_void; 4] = [
+            &mut gp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut f as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.geglu_split_f32
+                .launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     pub fn moe_group(

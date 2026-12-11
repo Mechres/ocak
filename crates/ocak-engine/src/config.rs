@@ -233,7 +233,7 @@ impl ModelConfig {
     /// Image tokens of this decoder take plain RoPE positions (one per token) instead of Qwen-VL's
     /// multimodal (t, h, w) ids: the Gemma families.
     pub fn image_linear_positions(&self) -> bool {
-        matches!(self.arch.as_str(), "gemma3" | "gemma4")
+        self.spec().image_linear_positions
     }
 
     /// The tokens of one image attend to each other in both directions (llama.cpp `mtmd_decode_use_non_causal`):

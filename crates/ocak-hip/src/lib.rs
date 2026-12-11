@@ -560,7 +560,7 @@ mod tests {
         let bq = ctx.buffer_from_slice(&q).unwrap();
         let bo = ctx.alloc_buffer(nh * hd * 4).unwrap();
         ops.attention(
-            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, 0,
+            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, 0, 0.0,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -576,7 +576,7 @@ mod tests {
         let bpout = ctx.alloc_buffer(nh * 8 * hd * 4).unwrap();
         let bpml = ctx.alloc_buffer(nh * 8 * 2 * 4).unwrap();
         ops.attention_decode_split_meta(
-            &stream, &bq, &bkv, 0, &bpt, &bmeta, &bpout, &bpml, &bo, nh as u32, nkv as u32, hd as u32, 0, 8, 0,
+            &stream, &bq, &bkv, 0, &bpt, &bmeta, &bpout, &bpml, &bo, nh as u32, nkv as u32, hd as u32, 0, 8, 0, 0.0,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -610,6 +610,7 @@ mod tests {
             0,
             b_pf as u32,
             0,
+            0.0,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -620,6 +621,82 @@ mod tests {
             assert!(
                 (a_cpu[i] - a_gpu[i]).abs() < 2e-3,
                 "attn_prefill[{i}]: cpu={} gpu={}",
+                a_cpu[i],
+                a_gpu[i]
+            );
+        }
+
+        // 2d) Attention logit soft-capping across attention, split-K, prefill, slots
+        let cap = 30.0f32;
+        ocak_cpu::ops::attention_swa_cap(&q, &kv_cpu, 0, &pt, &mut a_cpu, nh, nkv, hd, pos, 0, cap);
+        ops.attention(
+            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, 0, cap,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
+        for i in 0..a_cpu.len() {
+            assert!(
+                (a_cpu[i] - a_gpu[i]).abs() < 2e-3,
+                "softcap attn[{i}]: cpu={} gpu={}",
+                a_cpu[i],
+                a_gpu[i]
+            );
+        }
+        ops.attention_decode_split_meta(
+            &stream, &bq, &bkv, 0, &bpt, &bmeta, &bpout, &bpml, &bo, nh as u32, nkv as u32, hd as u32, 0, 8, 0, cap,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
+        for i in 0..a_cpu.len() {
+            assert!(
+                (a_cpu[i] - a_gpu[i]).abs() < 2e-3,
+                "softcap split[{i}]: cpu={} gpu={}",
+                a_cpu[i],
+                a_gpu[i]
+            );
+        }
+        ops.attention_prefill(
+            &stream,
+            &bq_pf,
+            &bkv,
+            0,
+            &bpt,
+            &bo_pf,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            (pos + 1 - b_pf) as u32,
+            0,
+            b_pf as u32,
+            0,
+            cap,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        bo_pf
+            .download_at((b_pf - 1) * nh * hd * 4, bytemuck::cast_slice_mut(&mut a_gpu))
+            .unwrap();
+        for i in 0..a_cpu.len() {
+            assert!(
+                (a_cpu[i] - a_gpu[i]).abs() < 2e-3,
+                "softcap prefill[{i}]: cpu={} gpu={}",
+                a_cpu[i],
+                a_gpu[i]
+            );
+        }
+        let bslot = ctx.buffer_from_slice(&[pos as u32, 0u32]).unwrap();
+        ops.attention_slots(
+            &stream, &bq, &bkv, 0, &bpt, &bslot, &bo, nh as u32, nkv as u32, hd as u32, 0, 1, 0, cap,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        bo.download(bytemuck::cast_slice_mut(&mut a_gpu)).unwrap();
+        for i in 0..a_cpu.len() {
+            assert!(
+                (a_cpu[i] - a_gpu[i]).abs() < 2e-3,
+                "softcap slots[{i}]: cpu={} gpu={}",
                 a_cpu[i],
                 a_gpu[i]
             );
@@ -1039,7 +1116,7 @@ mod tests {
         let bbias_e = ctx.buffer_from_slice(&vec![0.0f32; ne_edge]).unwrap();
         let bids_e = ctx.alloc_buffer(nu_edge * 4).unwrap();
         let bwts_e = ctx.alloc_buffer(nu_edge * 4).unwrap();
-        moe.moe_topk_softmax(&stream, &blog_e, &bids_e, &bwts_e, ne_edge as u32, nu_edge as u32, 1.0, 1)
+        moe.moe_topk_softmax(&stream, &blog_e, &bids_e, &bwts_e, ne_edge as u32, nu_edge as u32, 1.0, None, 1)
             .unwrap();
         stream.synchronize().unwrap();
         let mut got_ids_e = vec![0u32; nu_edge];
@@ -1082,7 +1159,7 @@ mod tests {
         let bbias_nan = ctx.buffer_from_slice(&vec![0.0f32; 64]).unwrap();
         let bids_nan = ctx.alloc_buffer(4 * 4).unwrap();
         let bwts_nan = ctx.alloc_buffer(4 * 4).unwrap();
-        moe.moe_topk_softmax(&stream, &blog_nan, &bids_nan, &bwts_nan, 64, 4, 1.0, 1)
+        moe.moe_topk_softmax(&stream, &blog_nan, &bids_nan, &bwts_nan, 64, 4, 1.0, None, 1)
             .unwrap();
         stream.synchronize().unwrap();
         let mut got_nan = [0u32; 4];
@@ -1100,8 +1177,18 @@ mod tests {
         let blog_sm = ctx.buffer_from_slice(&lg_sm).unwrap();
         let bids_sm = ctx.alloc_buffer(b_sm * nu_sm * 4).unwrap();
         let bwts_sm = ctx.alloc_buffer(b_sm * nu_sm * 4).unwrap();
-        moe.moe_topk_softmax(&stream, &blog_sm, &bids_sm, &bwts_sm, ne_sm as u32, nu_sm as u32, 2.0, b_sm as u32)
-            .unwrap();
+        moe.moe_topk_softmax(
+            &stream,
+            &blog_sm,
+            &bids_sm,
+            &bwts_sm,
+            ne_sm as u32,
+            nu_sm as u32,
+            2.0,
+            None,
+            b_sm as u32,
+        )
+        .unwrap();
         stream.synchronize().unwrap();
         let mut sm_ids = vec![0u32; b_sm * nu_sm];
         let mut sm_wts = vec![0f32; b_sm * nu_sm];
@@ -1114,6 +1201,60 @@ mod tests {
             assert_eq!(sm_ids[b * nu_sm..(b + 1) * nu_sm], exp_ids);
             let sum: f32 = sm_wts[b * nu_sm..(b + 1) * nu_sm].iter().sum();
             assert!((sum - 2.0).abs() < 1e-4, "moe_topk_softmax sum {sum} != 2.0");
+        }
+
+        // Softmax top-k with per-expert output scale (`escale`, Gemma 4 MoE) + `geglu_split`
+        let esc: Vec<f32> = (0..ne_sm).map(|i| 0.5 + ((i * 13) % 7) as f32 * 0.1).collect();
+        let besc = ctx.buffer_from_slice(&esc).unwrap();
+        moe.moe_topk_softmax(
+            &stream,
+            &blog_sm,
+            &bids_sm,
+            &bwts_sm,
+            ne_sm as u32,
+            nu_sm as u32,
+            1.5,
+            Some(&besc),
+            b_sm as u32,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        bids_sm.download(bytemuck::cast_slice_mut(&mut sm_ids)).unwrap();
+        bwts_sm.download(bytemuck::cast_slice_mut(&mut sm_wts)).unwrap();
+        for b in 0..b_sm {
+            let mut scored: Vec<(usize, f32)> = (0..ne_sm).map(|e| (e, lg_sm[b * ne_sm + e])).collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mx = scored[0].1;
+            let exps: Vec<f32> = scored[..nu_sm].iter().map(|&(_, l)| (l - mx).exp()).collect();
+            let wsum: f32 = exps.iter().sum();
+            for k in 0..nu_sm {
+                let id = scored[k].0;
+                assert_eq!(sm_ids[b * nu_sm + k], id as u32);
+                let want = (exps[k] / wsum) * 1.5 * esc[id];
+                assert!(
+                    (sm_wts[b * nu_sm + k] - want).abs() < 1e-5,
+                    "escale[{b},{k}]: got={} want={want}",
+                    sm_wts[b * nu_sm + k]
+                );
+            }
+        }
+
+        let (gs_rows, gs_ff) = (5usize, 96usize);
+        let gu: Vec<f32> = (0..gs_rows * 2 * gs_ff).map(|_| rng.f() * 2.0).collect();
+        let bgu = ctx.buffer_from_slice(&gu).unwrap();
+        let bgo = ctx.alloc_buffer(gs_rows * gs_ff * 4).unwrap();
+        moe.geglu_split(&stream, &bgu, &bgo, gs_rows as u32, gs_ff as u32).unwrap();
+        stream.synchronize().unwrap();
+        let mut go = vec![0f32; gs_rows * gs_ff];
+        bgo.download(bytemuck::cast_slice_mut(&mut go)).unwrap();
+        for r in 0..gs_rows {
+            for c in 0..gs_ff {
+                let g = gu[r * 2 * gs_ff + c];
+                let u = gu[r * 2 * gs_ff + gs_ff + c];
+                let t = (0.797_884_6_f32 * (g + 0.044715 * g * g * g)).clamp(-20.0, 20.0);
+                let want = 0.5 * g * (1.0 + t.tanh()) * u;
+                assert!((go[r * gs_ff + c] - want).abs() < 1e-5, "geglu_split[{r},{c}]");
+            }
         }
 
         // qmv_f32_wg parity (batch 1 and batch 3)
@@ -1414,7 +1555,7 @@ mod tests {
         let bq = ctx.buffer_from_slice(&q).unwrap();
         let bo = ctx.alloc_buffer(nh * hd * 4).unwrap();
         ops.attention(
-            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, mode,
+            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, mode, 0.0,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -1503,6 +1644,7 @@ mod tests {
             0,
             8,
             mode,
+            0.0,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -1517,7 +1659,7 @@ mod tests {
         }
 
         ops.attention_prefill(
-            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, mode,
+            &stream, &bq, &bkv, 0, &bpt, &bo, nh as u32, nkv as u32, hd as u32, pos as u32, 0, 1, mode, 0.0,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -1537,7 +1679,7 @@ mod tests {
         ops.kv_write_slots(&stream, &bk_last, &bv_last, &bkv, 0, &bpt, &bslot, kv_dim as u32, 1, mode)
             .unwrap();
         ops.attention_slots(
-            &stream, &bq, &bkv, 0, &bpt, &bslot, &bo, nh as u32, nkv as u32, hd as u32, 0, 1, mode,
+            &stream, &bq, &bkv, 0, &bpt, &bslot, &bo, nh as u32, nkv as u32, hd as u32, 0, 1, mode, 0.0,
         )
         .unwrap();
         stream.synchronize().unwrap();
@@ -1652,10 +1794,10 @@ mod tests {
         // 3. Geometry validation rejects invalid arguments
         let dummy = ctx.alloc_buffer(256).unwrap();
         assert!(ops
-            .attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 3, 64, 0, 0, 1, 0)
+            .attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 3, 64, 0, 0, 1, 0, 0.0)
             .is_err());
         assert!(ops
-            .attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 2, 512, 0, 0, 1, 0)
+            .attention(&stream, &dummy, &dummy, 0, &dummy, &dummy, 8, 2, 512, 0, 0, 1, 0, 0.0)
             .is_err());
         assert!(hops.shortconv_step(&stream, &dummy, &dummy, &dummy, &dummy, 32, 10, 1).is_err());
         assert!(hops

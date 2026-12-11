@@ -42,7 +42,7 @@ pub fn plan(
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(default_target);
-    if !vulkan || resident_now >= n_layers || target == 0 {
+    if !vulkan || resident_now >= n_layers || target == 0 || n_expert * 3 / 8 < n_used {
         return (resident_now, 0);
     }
     let target = target.clamp(n_used, n_expert * 3 / 8);
@@ -271,6 +271,34 @@ impl HipExpertCache {
             moe.moe_cache_fill(stream, misses, srcs[i], &self.bufs[i], s1, b1, v0, v1, count)?;
         }
         Ok(())
+    }
+
+    /// Tokens per lookup group for a batch of `n_used` ids per token (at least 1: `slots >= n_used` always holds).
+    pub fn group_tokens(&self, n_used: u32) -> u32 {
+        (MAX_IDS as u32).min(self.slots) / n_used.max(1)
+    }
+
+    /// Like `record`, reading/writing ids from element offset `id_off` (when a multi-token batch needs more
+    /// than `MAX_IDS` slot assignments and runs in smaller token groups).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_at(
+        &self,
+        stream: &ocak_hip::HipStream,
+        moe: &ocak_hip::HipMoeOps,
+        ids: &ocak_hip::HipBuffer,
+        id_off: u32,
+        slot_ids: &ocak_hip::HipBuffer,
+        misses: &ocak_hip::HipBuffer,
+        count: u32,
+        n_expert: u32,
+        srcs: &[&ocak_hip::HipBuffer],
+        slice_bytes: &[u64],
+    ) -> Result<(), ocak_hip::HipError> {
+        let off_bytes = id_off as usize * 4;
+        let len_bytes = count as usize * 4;
+        let ids_sub = ids.sub_buffer(off_bytes, len_bytes)?;
+        let slots_sub = slot_ids.sub_buffer(off_bytes, len_bytes)?;
+        self.record(stream, moe, &ids_sub, &slots_sub, misses, count, n_expert, srcs, slice_bytes)
     }
 }
 

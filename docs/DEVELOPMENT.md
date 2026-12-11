@@ -192,20 +192,19 @@ Decided against, or not possible here, with the reason:
   read over PCIe by the small-batch matvecs; prefill (batches of 32+) DMA-copies a layer's experts into a VRAM
   staging buffer and runs the expert-grouped tiled matmuls. Qwen3-30B-A3B Q4_K_M with 24 of 48 layers host-resident:
   ~34 tok/s decode, ~480 tok/s prefill. Dense layers among the routed ones (`mlp_only_layers`) are rejected at load.
-- **Gemma 4 (`gemma4`)**: E2B, E4B, 12B (and the models that fit in VRAM) run on Vulkan, on the HIP executor and on
+- **Gemma 4 (`gemma4`)**: E2B, E4B, 12B, 26B-A4B (MoE), and 31B run on Vulkan, on the HIP executor (26B-A4B spills routed experts with the VRAM expert cache when needed; 31B dense falls back to Vulkan when it exceeds free VRAM) and on
   the CPU (HIP: wide-head kernels in a second `HipDenseOps` module compiled with `-DHD_WIDE`, 32-way split-K for the
   512-wide layers; E4B ~57 tok/s short / 44 tok/s at 8k tokens vs 78 / 71 on Vulkan, same text as llama.cpp).
-  `--backend hip` loads the 26B-A4B and 31B on Vulkan: HIP keeps every weight in VRAM, so those 17-18 GB files
-  cannot load on a 12 GB card anyway, and the routed-experts path exists only in the Vulkan and CPU executors. Every step, including single-token decode, goes through the batched layer loop (batch of
+  Every step, including single-token decode, goes through the batched layer loop (batch of
   one): prompt-lookup drafts work (3x on repetitive text) and concurrent requests decode as one batch, one row per slot with its own position and page table (split-K attention is on: 8k-token decode 24 -> 71 tok/s on E4B). The 512-wide
   global heads use `attention_wide.comp` (the plain attention kernel with 8 register slots per lane, one workgroup
   per head and token). The attention scale 1.0 is folded into the query-norm weights at load. Verified against
   llama.cpp (logit cosine > 0.9987, greedy text, tokenizer incl. the new `gemma4` BPE, sliding window past 512
   tokens). Image and audio input work (see the Gemma vision and audio entries below).
   26B-A4B (MoE: a dense MLP next to 128 fused gate|up experts, scaled-norm router, per-expert output scales) uses
-  the Qwen3-MoE expert machinery (experts of the last N layers in host memory, grouped matmuls with VRAM staging):
-  ~33 tok/s decode on the 12 GB card, same greedy text as llama.cpp up to near-ties; it needs Q5_1 (added to the
-  CPU and Vulkan kernels) and is not available on the CPU executor. 31B (18 GB dense) runs with the layers that do
+  the Qwen3-MoE expert machinery on Vulkan and HIP (experts of the last N layers in host memory, grouped matmuls / expert caches):
+  ~33 tok/s decode on Vulkan on the 12 GB card, same greedy text as llama.cpp up to near-ties; it needs Q5_1 (added to the
+  CPU and Vulkan kernels) and runs on the CPU reference executor as well. 31B (18 GB dense) runs with the layers that do
   not fit in free VRAM kept in host-visible memory (`ocak: weights exceed free VRAM`, generic for every dense
   model): ~2.6 tok/s here, output identical to llama.cpp.
 - **Gemma 3**: 1B and 4B are verified against llama.cpp (greedy text, logits, sliding window past 1024 tokens,
@@ -215,10 +214,9 @@ Decided against, or not possible here, with the reason:
   batched verify pass does not reproduce it bit for bit, so drafts would not be lossless. Vulkan has no such gap.
 - **Intel and NVIDIA GPUs**: never run (no hardware here). The Vulkan path pins subgroup sizes, which is
   the part most likely to need work there; HIP is AMD-only.
-- **Phi-3, OLMo 2, Gemma 2 (added 2026-12-02, see docs/COMPATIBILITY.md)**: Phi-3 runs on Vulkan, HIP and CPU. OLMo 2
-  and Gemma 2 run on Vulkan and CPU; a HIP request loads them on Vulkan (no HIP path for the no-pre-norm layer or the
-  soft-cap attention variant). Gemma 2 prefill uses the plain attention kernel because the flash-style prefill
-  kernel has no soft-cap variant. Gemma 2 27B is rejected (its query scale cannot be folded into QK-norm weights
+- **Phi-3, OLMo 2, Gemma 2 (added 2026-12-02, see docs/COMPATIBILITY.md)**: Phi-3, OLMo 2,
+  and Gemma 2 all run on Vulkan, HIP and CPU. On Vulkan, Gemma 2 prefill uses the plain attention kernel because the flash-style prefill
+  kernel has no soft-cap variant; on HIP, attention logit soft-capping runs in all attention kernels (split-K, flash prefill, plain, and slots). Gemma 2 27B is rejected (its query scale cannot be folded into QK-norm weights
   because Gemma 2 has no QK-norm).
 - **HIP on RDNA3 / RDNA4**: all kernel modules compile for gfx1100 and gfx1201 through a source rewrite applied only
   on those targets (`prelude::portable_for_rdna3`); never run on that hardware.

@@ -97,19 +97,34 @@ struct HipSwa {
     last: Vec<u32>,
 }
 
+/// Gemma 4 routed-expert branch on HIP: dense MLP (`gate`/`up`/`down` on `HipLayer`) + routed fused experts.
+struct HipG4Moe {
+    exp_gu: HipWeight,
+    exp_down: HipWeight,
+    gu_slice: u64,
+    d_slice: u64,
+    escale: HipBuffer,
+    router_w: HipBuffer,
+    pre2: HipBuffer,
+    post1: HipBuffer,
+    post2: HipBuffer,
+}
+
 struct HipMoe {
+    g4: Option<HipG4Moe>,
     router: HipWeight,
     exp_probs_b: Option<HipBuffer>,
     shexp: Option<[HipWeight; 3]>,
     g_slice: u64,
     u_slice: u64,
     d_slice: u64,
+    in_gtt: bool,
     cache: Option<crate::expert_cache::HipExpertCache>,
 }
 
 struct HipLayer {
-    attn_norm: HipBuffer,
-    ffn_norm: HipBuffer,
+    attn_norm: Option<HipBuffer>,
+    ffn_norm: Option<HipBuffer>,
     post_attn_norm: Option<HipBuffer>,
     post_ffw_norm: Option<HipBuffer>,
     mixer: HipMixer,
@@ -396,7 +411,16 @@ fn embd_in_gtt(g: &GgufFile, cfg: &ModelConfig) -> bool {
 /// Gemma 4 layers that read another layer's KV never project K / V (every Gemma 4 step runs the batched layer loop,
 /// which checks `writes_kv`), so those weights are not uploaded.
 fn skips_kv_proj(cfg: &ModelConfig, writes_kv: bool) -> bool {
-    cfg.arch == "gemma4" && !writes_kv
+    cfg.spec().batched_decode && !writes_kv
+}
+
+/// (n_heads, head_dim) a QK-norm dispatch runs over: per head normally, or across the whole projection for OLMo 2.
+fn qk_norm_dims(c: &ModelConfig, n_heads: u32, head_dim: u32) -> (u32, u32) {
+    if c.spec().qk_norm_full_proj {
+        (1, n_heads * head_dim)
+    } else {
+        (n_heads, head_dim)
+    }
 }
 
 /// Stand-in for a weight that is never read: zero rows, so a stray matvec would be an empty launch.
@@ -467,14 +491,30 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
                 }
             }
         }
-        total += f32_sz(&p("attn_norm.weight"));
-        total += f32_sz(&p(&cfg.ffn_norm_suffix));
+        if cfg.pre_norms {
+            total += f32_sz(&p("attn_norm.weight"));
+            total += f32_sz(&p(&cfg.ffn_norm_suffix));
+        }
         if cfg.has_post_norms {
             total += f32_sz(&p("post_attention_norm.weight"));
             total += f32_sz(&p("post_ffw_norm.weight"));
         }
         if let Some(m) = cfg.moe.filter(|m| i >= m.leading_dense) {
             total += raw_sz(&p("ffn_gate_inp.weight"));
+            if m.gemma4 {
+                for s in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+                    total += raw_sz(&p(s));
+                }
+                for s in [
+                    "ffn_down_exps.scale",
+                    "ffn_gate_inp.scale",
+                    "pre_ffw_norm_2.weight",
+                    "post_ffw_norm_1.weight",
+                    "post_ffw_norm_2.weight",
+                ] {
+                    total += f32_sz(&p(s));
+                }
+            }
             if m.sigmoid {
                 total += f32_sz(&p("exp_probs_b.bias"));
             }
@@ -513,12 +553,10 @@ impl HipExec {
         swa_plan: Option<crate::swa_pool::SwaPlan>,
         moe_gtt_layers: usize,
     ) -> Result<Self, EngineError> {
-        if cfg.moe.is_some_and(|m| m.gemma4) {
-            return Err(EngineError::Unsupported("gemma4 routed experts on HIP".into()));
-        }
-        if cfg.head_dim > 256 && cfg.arch != "gemma4" {
+        let max_hd = cfg.spec().max_head_dim;
+        if cfg.head_dim > max_hd {
             return Err(EngineError::Unsupported(format!(
-                "HIP attention supports head_dim <= 256 (got {})",
+                "HIP attention supports head_dim <= {max_hd} (got {})",
                 cfg.head_dim
             )));
         }
@@ -624,8 +662,8 @@ impl HipExec {
                     return Err(EngineError::Unsupported("looped non-attention mixer".into()));
                 };
                 layers.push(HipLayer {
-                    attn_norm: view(&phys.attn_norm)?,
-                    ffn_norm: view(&phys.ffn_norm)?,
+                    attn_norm: opt_view(&phys.attn_norm)?,
+                    ffn_norm: opt_view(&phys.ffn_norm)?,
                     post_attn_norm: opt_view(&phys.post_attn_norm)?,
                     post_ffw_norm: opt_view(&phys.post_ffw_norm)?,
                     mixer: HipMixer::FullAttn {
@@ -833,42 +871,88 @@ impl HipExec {
                         slice,
                     ))
                 };
-                let (gate, g_slice) = up_exp(req_tensor(&g, &p("ffn_gate_exps.weight"))?)?;
-                let (up, u_slice) = up_exp(req_tensor(&g, &p("ffn_up_exps.weight"))?)?;
-                let (down, d_slice) = up_exp(req_tensor(&g, &p("ffn_down_exps.weight"))?)?;
-                let router = upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
-                let exp_probs_b = if m.sigmoid && g.tensor(&p("exp_probs_b.bias")).is_some() {
-                    Some(upload_f32(&mut slab, &g, &p("exp_probs_b.bias"))?)
+                if m.gemma4 {
+                    let (exp_gu, gu_slice) = up_exp(req_tensor(&g, &p("ffn_gate_up_exps.weight"))?)?;
+                    let (exp_down, d_slice) = up_exp(req_tensor(&g, &p("ffn_down_exps.weight"))?)?;
+                    let rs = g.tensor_to_f32(req_tensor(&g, &p("ffn_gate_inp.scale"))?);
+                    let inv = 1.0 / (cfg.n_embd as f32).sqrt();
+                    let router_scaled: Vec<f32> = rs.iter().map(|v| v * inv).collect();
+                    let router_w = slab.alloc_and_upload(bytemuck::cast_slice(&router_scaled))?;
+                    let escale = upload_f32(&mut slab, &g, &p("ffn_down_exps.scale"))?;
+                    let pre2 = upload_f32(&mut slab, &g, &p("pre_ffw_norm_2.weight"))?;
+                    let post1 = upload_f32(&mut slab, &g, &p("post_ffw_norm_1.weight"))?;
+                    let post2 = upload_f32(&mut slab, &g, &p("post_ffw_norm_2.weight"))?;
+                    let router = upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
+                    (
+                        upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
+                        upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
+                        upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
+                        Some(HipMoe {
+                            g4: Some(HipG4Moe {
+                                exp_gu,
+                                exp_down,
+                                gu_slice,
+                                d_slice,
+                                escale,
+                                router_w,
+                                pre2,
+                                post1,
+                                post2,
+                            }),
+                            router,
+                            exp_probs_b: None,
+                            shexp: None,
+                            g_slice: 0,
+                            u_slice: 0,
+                            d_slice: 0,
+                            in_gtt: gtt,
+                            cache: if gtt && cache_slots > 0 {
+                                crate::expert_cache::HipExpertCache::new(&ctx, &[gu_slice, d_slice], m.n_expert, cache_slots)
+                            } else {
+                                None
+                            },
+                        }),
+                    )
                 } else {
-                    None
-                };
-                let shexp = if m.n_ff_shexp > 0 {
-                    Some([
-                        upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate_shexp.weight"))?, hdmd)?,
-                        upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_up_shexp.weight"))?, hdmd)?,
-                        upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_down_shexp.weight"))?, hdmd)?,
-                    ])
-                } else {
-                    None
-                };
-                (
-                    gate,
-                    up,
-                    down,
-                    Some(HipMoe {
-                        router,
-                        exp_probs_b,
-                        shexp,
-                        g_slice,
-                        u_slice,
-                        d_slice,
-                        cache: if gtt && cache_slots > 0 {
-                            crate::expert_cache::HipExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], m.n_expert, cache_slots)
-                        } else {
-                            None
-                        },
-                    }),
-                )
+                    let (gate, g_slice) = up_exp(req_tensor(&g, &p("ffn_gate_exps.weight"))?)?;
+                    let (up, u_slice) = up_exp(req_tensor(&g, &p("ffn_up_exps.weight"))?)?;
+                    let (down, d_slice) = up_exp(req_tensor(&g, &p("ffn_down_exps.weight"))?)?;
+                    let router = upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
+                    let exp_probs_b = if m.sigmoid && g.tensor(&p("exp_probs_b.bias")).is_some() {
+                        Some(upload_f32(&mut slab, &g, &p("exp_probs_b.bias"))?)
+                    } else {
+                        None
+                    };
+                    let shexp = if m.n_ff_shexp > 0 {
+                        Some([
+                            upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate_shexp.weight"))?, hdmd)?,
+                            upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_up_shexp.weight"))?, hdmd)?,
+                            upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_down_shexp.weight"))?, hdmd)?,
+                        ])
+                    } else {
+                        None
+                    };
+                    (
+                        gate,
+                        up,
+                        down,
+                        Some(HipMoe {
+                            g4: None,
+                            router,
+                            exp_probs_b,
+                            shexp,
+                            g_slice,
+                            u_slice,
+                            d_slice,
+                            in_gtt: gtt,
+                            cache: if gtt && cache_slots > 0 {
+                                crate::expert_cache::HipExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], m.n_expert, cache_slots)
+                            } else {
+                                None
+                            },
+                        }),
+                    )
+                }
             } else {
                 (
                     upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
@@ -878,8 +962,16 @@ impl HipExec {
                 )
             };
             layers.push(HipLayer {
-                attn_norm: upload_f32(&mut slab, &g, &p("attn_norm.weight"))?,
-                ffn_norm: upload_f32(&mut slab, &g, &p(&cfg.ffn_norm_suffix))?,
+                attn_norm: if cfg.pre_norms {
+                    Some(upload_f32(&mut slab, &g, &p("attn_norm.weight"))?)
+                } else {
+                    None
+                },
+                ffn_norm: if cfg.pre_norms {
+                    Some(upload_f32(&mut slab, &g, &p(&cfg.ffn_norm_suffix))?)
+                } else {
+                    None
+                },
                 post_attn_norm: if cfg.has_post_norms {
                     Some(upload_f32(&mut slab, &g, &p("post_attention_norm.weight"))?)
                 } else {
@@ -1168,7 +1260,7 @@ impl HipExec {
             top_w: mk_f32(cfg.moe.map_or(4, |m| pb * m.n_used))?,
             moe_list: mk_f32(cfg.moe.map_or(4, |m| m.n_expert * (pb * m.n_used + 1)))?,
             moe_tmp: mk_f32(cfg.moe.map_or(4, |m| pb * m.n_used * cfg.n_embd))?,
-            cache_slot_ids: mk_f32(crate::expert_cache::MAX_IDS)?,
+            cache_slot_ids: mk_f32(32 * crate::expert_cache::MAX_IDS)?,
             cache_misses: mk_f32(1 + 2 * crate::expert_cache::MAX_IDS)?,
             shexp_gate: mk_f32(cfg.moe.map_or(4, |m| m.n_ff_shexp))?,
             shexp_up: mk_f32(cfg.moe.map_or(4, |m| m.n_ff_shexp))?,
@@ -1406,6 +1498,57 @@ impl HipExec {
         Ok(())
     }
 
+    fn pre_norm(&self, s: &HipStream, norm: Option<&HipBuffer>, ne: u32, batch: u32, with_q8: bool) -> Result<(), ocak_hip::HipError> {
+        match norm {
+            Some(w) if with_q8 => self.ops.rms_norm_q8(s, &self.x, w, &self.xn, &self.xq, &self.xsc, ne, self.cfg.eps),
+            Some(w) => self.kernels.rms_norm(s, &self.x, w, &self.xn, ne, batch, self.cfg.eps),
+            None => {
+                self.xn.copy_from_at_async(0, &self.x, 0, (ne * batch) as usize * 4, s)?;
+                if with_q8 {
+                    self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, ne * batch / 32)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn add_post_and_next_norm_q8(
+        &self,
+        s: &HipStream,
+        post_norm: Option<&HipBuffer>,
+        next_norm: Option<&HipBuffer>,
+        ne: u32,
+        eps: f32,
+    ) -> Result<(), ocak_hip::HipError> {
+        match (post_norm, next_norm) {
+            (Some(pn), Some(nn)) => self
+                .hops
+                .post_rms_add_rms_norm_q8(s, &self.x, &self.o, pn, nn, &self.xn, &self.xq, &self.xsc, ne, eps),
+            (None, Some(nn)) => self
+                .ops
+                .add_rms_norm_q8(s, &self.x, &self.o, nn, &self.xn, &self.xq, &self.xsc, ne, eps),
+            (Some(pn), None) => {
+                self.kernels.rms_norm(s, &self.o, pn, &self.o, ne, 1, eps)?;
+                self.ops.add(s, &self.x, &self.o, &self.x, ne)?;
+                self.pre_norm(s, None, ne, 1, true)
+            }
+            (None, None) => {
+                self.ops.add(s, &self.x, &self.o, &self.x, ne)?;
+                self.pre_norm(s, None, ne, 1, true)
+            }
+        }
+    }
+
+    fn add_next_norm_batch(&self, s: &HipStream, next_norm: Option<&HipBuffer>, ne: u32, batch: u32) -> Result<(), ocak_hip::HipError> {
+        match next_norm {
+            Some(nn) => self.ops.add_rms_norm(s, &self.x, &self.o, nn, &self.xn, ne, batch, self.cfg.eps),
+            None => {
+                self.ops.add(s, &self.x, &self.o, &self.x, ne * batch)?;
+                self.pre_norm(s, None, ne, batch, false)
+            }
+        }
+    }
+
     /// Records the 1-token decode pass onto `s` using fused Q8 norms/swiglu/rope+kv/attn-merge
     /// and a 3-stream HIP Graph DAG (`wq/wk/wv`, `DeltaNet` projections, and `gate/up` concurrent).
     fn record_decode_step(&self, s: &HipStream, with_argmax: bool) -> Result<(), ocak_hip::HipError> {
@@ -1434,8 +1577,7 @@ impl HipExec {
             )?;
             self.maybe_inv_hadamard_embd(s, 1)?;
         }
-        self.ops
-            .rms_norm_q8(s, &self.x, &self.layers[0].attn_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
+        self.pre_norm(s, self.layers[0].attn_norm.as_ref(), ne, 1, true)?;
 
         let trace = std::env::var_os("OCAK_HIP_TRACE_LAYERS").is_some();
         for (li, l) in self.layers.iter().enumerate() {
@@ -1491,10 +1633,12 @@ impl HipExec {
                         self.ops.add_bias(sc, &self.v, bv, *n_head_kv * hd, 1)?;
                     }
                     if let Some(qn) = q_norm {
-                        self.ops.rms_norm_heads(s, &self.q, qn, hd, nh, eps)?;
+                        let (qh, qhd) = qk_norm_dims(&self.cfg, nh, hd);
+                        self.ops.rms_norm_heads(s, &self.q, qn, qhd, qh, eps)?;
                     }
                     if let Some(kn) = k_norm {
-                        self.ops.rms_norm_heads(sb, &self.k, kn, hd, *n_head_kv, eps)?;
+                        let (kh, khd) = qk_norm_dims(&self.cfg, *n_head_kv, hd);
+                        self.ops.rms_norm_heads(sb, &self.k, kn, khd, kh, eps)?;
                     }
 
                     self.ev_join_b.record(sb)?;
@@ -1561,6 +1705,7 @@ impl HipExec {
                             *sliding_window,
                             DECODE_ATTN_SPLITS,
                             self.kv_mode,
+                            self.cfg.attn_softcap,
                         )?;
                         if elem_gate {
                             self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, nh * hd)?;
@@ -1586,6 +1731,7 @@ impl HipExec {
                             *sliding_window,
                             DECODE_ATTN_SPLITS,
                             self.kv_mode,
+                            self.cfg.attn_softcap,
                         )?;
                         if elem_gate && head_gate_w.is_none() {
                             self.hops
@@ -1597,6 +1743,28 @@ impl HipExec {
                             self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, nh * hd)?;
                             self.hops
                                 .mul_head_sigmoid_q8(s, &self.attn, &self.head_gate_buf, &self.xq, &self.xsc, nh, hd)?;
+                        }
+                    } else if !hd.is_multiple_of(32) {
+                        self.ops.attention_decode_split_meta(
+                            s,
+                            &self.q,
+                            &self.kv,
+                            kv_off,
+                            self.pt_for(*sliding_window),
+                            &self.step_meta,
+                            &self.attn_part_out,
+                            &self.attn_part_ml,
+                            &self.attn,
+                            nh,
+                            *n_head_kv,
+                            hd,
+                            *sliding_window,
+                            DECODE_ATTN_SPLITS,
+                            self.kv_mode,
+                            self.cfg.attn_softcap,
+                        )?;
+                        if wo.ty.uses_q8_act() {
+                            self.kernels.quant_q8(s, &self.attn, &self.xq, &self.xsc, wo.k / 32)?;
                         }
                     } else {
                         self.ops.attention_decode_split_q8_meta(
@@ -1617,6 +1785,7 @@ impl HipExec {
                             *sliding_window,
                             DECODE_ATTN_SPLITS,
                             self.kv_mode,
+                            self.cfg.attn_softcap,
                         )?;
                     }
                     self.qmv(wo, s, &self.attn, &self.o)?;
@@ -1726,13 +1895,7 @@ impl HipExec {
                 }
             }
 
-            if let Some(pan) = &l.post_attn_norm {
-                self.hops
-                    .post_rms_add_rms_norm_q8(s, &self.x, &self.o, pan, &l.ffn_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
-            } else {
-                self.ops
-                    .add_rms_norm_q8(s, &self.x, &self.o, &l.ffn_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
-            }
+            self.add_post_and_next_norm_q8(s, l.post_attn_norm.as_ref(), l.ffn_norm.as_ref(), ne, eps)?;
 
             if let Some(moe) = &l.moe {
                 self.record_moe_decode(s, sb, sc, l, moe)?;
@@ -1761,21 +1924,19 @@ impl HipExec {
             }
 
             let next_norm = if li + 1 < self.layers.len() {
-                &self.layers[li + 1].attn_norm
+                self.layers[li + 1].attn_norm.as_ref()
             } else {
-                &self.out_norm
+                Some(&self.out_norm)
             };
-            if let Some(pfn) = &l.post_ffw_norm {
-                self.hops
-                    .post_rms_add_rms_norm_q8(s, &self.x, &self.o, pfn, next_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
-            } else if self.cfg.loop_norm_after(li) {
+            if self.cfg.loop_norm_after(li) {
+                if let Some(pfn) = &l.post_ffw_norm {
+                    self.kernels.rms_norm(s, &self.o, pfn, &self.o, ne, 1, eps)?;
+                }
                 self.ops.add(s, &self.x, &self.o, &self.x, ne)?;
                 self.kernels.rms_norm(s, &self.x, &self.out_norm, &self.x, ne, 1, eps)?;
-                self.kernels.rms_norm(s, &self.x, next_norm, &self.xn, ne, 1, eps)?;
-                self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, ne / 32)?;
+                self.pre_norm(s, next_norm, ne, 1, true)?;
             } else {
-                self.ops
-                    .add_rms_norm_q8(s, &self.x, &self.o, next_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
+                self.add_post_and_next_norm_q8(s, l.post_ffw_norm.as_ref(), next_norm, ne, eps)?;
             }
             if trace {
                 s.synchronize()?;
@@ -1906,7 +2067,9 @@ impl HipExec {
                 1.0 / (self.cfg.n_embd as f32).sqrt(),
             )?;
         }
-        self.kernels.rms_norm(s, &self.x, &self.layers[0].attn_norm, &self.xn, ne, b, eps)?;
+        if let Some(first) = self.layers.first() {
+            self.pre_norm(s, first.attn_norm.as_ref(), ne, b, false)?;
+        }
 
         let trace = std::env::var_os("OCAK_HIP_TRACE_LAYERS").is_some();
         for (li, l) in self.layers.iter().enumerate() {
@@ -2000,14 +2163,16 @@ impl HipExec {
                         self.ops.add_bias(s, &self.v, bv, *n_head_kv * hd, b)?;
                     }
                     if let Some(qn) = q_norm {
-                        self.ops.rms_norm_heads(s, &self.q, qn, hd, nh * b, eps)?;
+                        let (qh, qhd) = qk_norm_dims(&self.cfg, nh, hd);
+                        self.ops.rms_norm_heads(s, &self.q, qn, qhd, qh * b, eps)?;
                     }
                     if *writes_kv {
                         if let Some(kn) = k_norm {
-                            self.ops.rms_norm_heads(s, &self.k, kn, hd, *n_head_kv * b, eps)?;
+                            let (kh, khd) = qk_norm_dims(&self.cfg, *n_head_kv, hd);
+                            self.ops.rms_norm_heads(s, &self.k, kn, khd, kh * b, eps)?;
                         }
-                        if self.cfg.arch == "gemma4" {
-                            // Gemma 4 normalizes V per head without a weight.
+                        if self.cfg.spec().v_norm_unweighted {
+                            // Unweighted per-head V normalization (e.g. Gemma 4).
                             self.ops.rms_norm_heads(s, &self.v, &self.ones, hd, *n_head_kv * b, eps)?;
                         }
                     }
@@ -2092,6 +2257,7 @@ impl HipExec {
                                 splits,
                                 self.kv_mode,
                                 n_rows,
+                                self.cfg.attn_softcap,
                             )?;
                         } else {
                             for (bi, r) in self.slot_rows.iter().enumerate() {
@@ -2115,6 +2281,7 @@ impl HipExec {
                                     *sliding_window,
                                     splits,
                                     self.kv_mode,
+                                    self.cfg.attn_softcap,
                                 )?;
                             }
                         }
@@ -2174,7 +2341,7 @@ impl HipExec {
                                 self.kv_mode,
                             )?;
                         }
-                        if (snap_after || self.cfg.arch == "gemma4") && batch <= MAX_VERIFY && self.image_vis_end == 0 {
+                        if (snap_after || self.cfg.spec().batched_decode) && batch <= MAX_VERIFY && self.image_vis_end == 0 {
                             // Use the exact same 8-way split-K attention + merge as 1-token decode
                             // so MTP verify is bitwise-identical to single-token decode.
                             let row_bytes = (nh as usize) * (hd as usize) * 4;
@@ -2199,6 +2366,7 @@ impl HipExec {
                                     *sliding_window,
                                     if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS },
                                     self.kv_mode,
+                                    self.cfg.attn_softcap,
                                 )?;
                             }
                         } else {
@@ -2218,6 +2386,7 @@ impl HipExec {
                                 b,
                                 self.kv_mode,
                                 self.image_vis_end,
+                                self.cfg.attn_softcap,
                             )?;
                         }
                     }
@@ -2376,7 +2545,7 @@ impl HipExec {
             if let Some(pan) = &l.post_attn_norm {
                 self.kernels.rms_norm(s, &self.o, pan, &self.o, ne, b, eps)?;
             }
-            self.ops.add_rms_norm(s, &self.x, &self.o, &l.ffn_norm, &self.xn, ne, b, eps)?;
+            self.add_next_norm_batch(s, l.ffn_norm.as_ref(), ne, b)?;
 
             self.record_ffn_batch(s, l, b, use_meta)?;
 
@@ -2390,12 +2559,12 @@ impl HipExec {
                 }
             }
             let next_norm = if li + 1 < self.layers.len() {
-                &self.layers[li + 1].attn_norm
+                self.layers[li + 1].attn_norm.as_ref()
             } else {
-                &self.out_norm
+                Some(&self.out_norm)
             };
-            if self.cfg.arch == "gemma4" {
-                // Gemma 4: x += ffn; [x += post_norm(proj(gelu(inp_gate(x)) * ple[layer]))]; x *= layer scale.
+            if l.ple.is_some() || l.out_scale != 1.0 {
+                // Per-layer embedding branch / layer output scale epilogue.
                 let n = (batch * self.cfg.n_embd) as u32;
                 self.ops.add(s, &self.x, &self.o, &self.x, n)?;
                 if let Some(ple) = &l.ple {
@@ -2417,14 +2586,14 @@ impl HipExec {
                 if l.out_scale != 1.0 {
                     self.ops.scale(s, &self.x, l.out_scale, n)?;
                 }
-                self.kernels.rms_norm(s, &self.x, next_norm, &self.xn, ne, b, eps)?;
+                self.pre_norm(s, next_norm, ne, b, false)?;
             } else if self.cfg.loop_norm_after(li) {
                 let n = (batch * self.cfg.n_embd) as u32;
                 self.ops.add(s, &self.x, &self.o, &self.x, n)?;
                 self.kernels.rms_norm(s, &self.x, &self.out_norm, &self.x, ne, b, eps)?;
-                self.kernels.rms_norm(s, &self.x, next_norm, &self.xn, ne, b, eps)?;
+                self.pre_norm(s, next_norm, ne, b, false)?;
             } else {
-                self.ops.add_rms_norm(s, &self.x, &self.o, next_norm, &self.xn, ne, b, eps)?;
+                self.add_next_norm_batch(s, next_norm, ne, b)?;
             }
             if trace && !use_meta {
                 s.synchronize()?;
@@ -2453,11 +2622,18 @@ impl HipExec {
     }
 
     /// MoE router projection: uses wide 256-thread/row F32 matvec for long-K few-row routers (`<= 4` tokens).
-    fn router_proj(&self, s: &HipStream, moe_ops: &ocak_hip::HipMoeOps, router: &HipWeight, rows: u32) -> Result<(), ocak_hip::HipError> {
+    fn router_proj(
+        &self,
+        s: &HipStream,
+        moe_ops: &ocak_hip::HipMoeOps,
+        router: &HipWeight,
+        src: &HipBuffer,
+        rows: u32,
+    ) -> Result<(), ocak_hip::HipError> {
         if rows <= 4 && router.ty == HipWType::F32 && router.k >= 2048 && router.k.is_multiple_of(4) && router.m <= 512 {
-            moe_ops.qmv_f32_wg(s, &router.buf, &self.xn, &self.router_logits, router.k, router.m, rows)
+            moe_ops.qmv_f32_wg(s, &router.buf, src, &self.router_logits, router.k, router.m, rows)
         } else {
-            self.qmm(router, s, &self.xn, &self.router_logits, rows)
+            self.qmm(router, s, src, &self.router_logits, rows)
         }
     }
 
@@ -2491,7 +2667,7 @@ impl HipExec {
             self.ev_join_c.record(sc)?;
         }
 
-        self.router_proj(s, moe_ops, &moe.router, 1)?;
+        self.router_proj(s, moe_ops, &moe.router, &self.xn, 1)?;
         if m.sigmoid {
             let (bias, has_bias) = match &moe.exp_probs_b {
                 Some(b) => (b, true),
@@ -2511,7 +2687,7 @@ impl HipExec {
                 1,
             )?;
         } else {
-            moe_ops.moe_topk_softmax(s, &self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, 1)?;
+            moe_ops.moe_topk_softmax(s, &self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, None, 1)?;
         }
 
         let cached = moe
@@ -2664,8 +2840,11 @@ impl HipExec {
         Ok(())
     }
 
-    /// Batched MoE FFN (`minicpm5_moe`, `qwen3moe`) over `rows` rows of `self.xn`, result in `self.o`.
+    /// Batched MoE FFN (`minicpm5_moe`, `qwen3moe`, `gemma4`) over `rows` rows of `self.xn`, result in `self.o`.
     fn record_moe_batch(&self, s: &HipStream, l: &HipLayer, moe: &HipMoe, rows: u32) -> Result<(), ocak_hip::HipError> {
+        if let Some(g4) = &moe.g4 {
+            return self.record_gemma4_moe_batch(s, l, moe, g4, rows);
+        }
         let m = self.cfg.moe.as_ref().expect("moe config");
         let moe_ops = self.moe_ops.as_ref().expect("moe_ops");
         let tbl = self.iq_tbl.as_ref().expect("iq_tbl");
@@ -2674,7 +2853,7 @@ impl HipExec {
         if moe.router.ty.uses_q8_act() || l.gate.ty.uses_q8_act() || l.up.ty.uses_q8_act() {
             self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, rows * ne / 32)?;
         }
-        self.router_proj(s, moe_ops, &moe.router, rows)?;
+        self.router_proj(s, moe_ops, &moe.router, &self.xn, rows)?;
         if m.sigmoid {
             let (bias, has_bias) = match &moe.exp_probs_b {
                 Some(b) => (b, true),
@@ -2694,7 +2873,17 @@ impl HipExec {
                 rows,
             )?;
         } else {
-            moe_ops.moe_topk_softmax(s, &self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, rows)?;
+            moe_ops.moe_topk_softmax(
+                s,
+                &self.router_logits,
+                &self.top_ids,
+                &self.top_w,
+                n_exp,
+                n_used,
+                m.scale,
+                None,
+                rows,
+            )?;
         }
 
         if rows >= 8 {
@@ -2891,6 +3080,335 @@ impl HipExec {
         Ok(())
     }
 
+    /// Executes Gemma 4 routed experts (`exp_gu` -> `geglu_split` -> `exp_down`) over token range `t0..t1`.
+    /// Note arena aliasing: `self.act` aliases `self.gate` in-place, so `geglu_split` writes `&self.up`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_g4_expert_range(
+        &self,
+        s: &HipStream,
+        moe_ops: &ocak_hip::HipMoeOps,
+        tbl: &HipBuffer,
+        g4: &HipG4Moe,
+        w_gu: &HipBuffer,
+        w_d: &HipBuffer,
+        ids_buf: &HipBuffer,
+        t0: u32,
+        t1: u32,
+        ne: u32,
+        n_used: u32,
+        n_ffe: u32,
+    ) -> Result<(), ocak_hip::HipError> {
+        let gt_toks = t1 - t0;
+        let gt_exps = gt_toks * n_used;
+        let vgu = &g4.exp_gu;
+        let vd = &g4.exp_down;
+
+        if vgu.ty.uses_q8_act() {
+            let xn_g = self.xn.sub_buffer((t0 * ne) as usize * 4, (gt_toks * ne) as usize * 4)?;
+            self.kernels.quant_q8(s, &xn_g, &self.xq, &self.xsc, gt_toks * ne / 32)?;
+        }
+        for t in t0..t1 {
+            let y_off = t * n_used * 2 * n_ffe;
+            let dispatched = if vgu.ty.uses_q8_act() {
+                let lt = t - t0;
+                let xq_t = self.xq.sub_buffer((lt * ne) as usize, ne as usize)?;
+                let xsc_t = self.xsc.sub_buffer((lt * ne / 32) as usize * 16, (ne / 32) as usize * 16)?;
+                moe_ops.qmv_id_q8_batch(
+                    s,
+                    vgu.ty,
+                    w_gu,
+                    &xq_t,
+                    &xsc_t,
+                    tbl,
+                    ids_buf,
+                    t * n_used,
+                    n_used,
+                    &self.gate,
+                    y_off,
+                    vgu.k,
+                    vgu.m,
+                    g4.gu_slice,
+                    0,
+                )?
+            } else {
+                false
+            };
+            if !dispatched {
+                moe_ops.qmv_id_batch(
+                    s,
+                    vgu.ty,
+                    w_gu,
+                    tbl,
+                    ids_buf,
+                    t * n_used,
+                    n_used,
+                    &self.xn,
+                    t * ne,
+                    0,
+                    &self.gate,
+                    y_off,
+                    vgu.k,
+                    vgu.m,
+                    g4.gu_slice,
+                )?;
+            }
+        }
+        let gate_g = self
+            .gate
+            .sub_buffer((t0 * n_used * 2 * n_ffe) as usize * 4, (gt_exps * 2 * n_ffe) as usize * 4)?;
+        let up_g = self
+            .up
+            .sub_buffer((t0 * n_used * n_ffe) as usize * 4, (gt_exps * n_ffe) as usize * 4)?;
+        moe_ops.geglu_split(s, &gate_g, &up_g, gt_exps, n_ffe)?;
+
+        if vd.ty.uses_q8_act() {
+            self.kernels.quant_q8(s, &up_g, &self.xq, &self.xsc, gt_exps * n_ffe / 32)?;
+        }
+        let xq_row = (n_used * n_ffe) as usize;
+        let xsc_row = (n_used * n_ffe / 32) as usize * 16;
+        for t in t0..t1 {
+            let tmp_off = t * n_used * ne;
+            let dispatched = if vd.ty.uses_q8_act() {
+                let lt = t - t0;
+                let xq_t = self.xq.sub_buffer(lt as usize * xq_row, xq_row)?;
+                let xsc_t = self.xsc.sub_buffer(lt as usize * xsc_row, xsc_row)?;
+                moe_ops.qmv_id_q8_batch(
+                    s,
+                    vd.ty,
+                    w_d,
+                    &xq_t,
+                    &xsc_t,
+                    tbl,
+                    ids_buf,
+                    t * n_used,
+                    n_used,
+                    &self.moe_tmp,
+                    tmp_off,
+                    vd.k,
+                    vd.m,
+                    g4.d_slice,
+                    n_ffe / 32,
+                )?
+            } else {
+                false
+            };
+            if !dispatched {
+                moe_ops.qmv_id_batch(
+                    s,
+                    vd.ty,
+                    w_d,
+                    tbl,
+                    ids_buf,
+                    t * n_used,
+                    n_used,
+                    &self.up,
+                    t * n_used * n_ffe,
+                    n_ffe,
+                    &self.moe_tmp,
+                    tmp_off,
+                    vd.k,
+                    vd.m,
+                    g4.d_slice,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gemma 4 routed layer on HIP: `o = post1(dense_mlp(xn)) + post2(sum_i w_i * down_i(geglu(gate_up_i(pre2(x)))))`.
+    /// Reads `&self.x` and `&self.xn` (`ffn_norm(x)`), writes `&self.o`. Respects arena aliasing (`self.attn`
+    /// overlaps `self.gate`/`up`, so router norm uses `&self.moe_tmp`; `self.act` aliases `self.gate`).
+    fn record_gemma4_moe_batch(
+        &self,
+        s: &HipStream,
+        l: &HipLayer,
+        moe: &HipMoe,
+        g4: &HipG4Moe,
+        rows: u32,
+    ) -> Result<(), ocak_hip::HipError> {
+        let m = self.cfg.moe.as_ref().expect("moe config");
+        let moe_ops = self.moe_ops.as_ref().expect("moe_ops");
+        let tbl = self.iq_tbl.as_ref().expect("iq_tbl");
+        let eps = self.cfg.eps;
+        let (ne, n_exp, n_used, n_ffe) = (self.cfg.n_embd as u32, m.n_expert as u32, m.n_used as u32, m.n_ff_exp as u32);
+
+        // 1) Dense MLP branch -> self.o (via self.gate/up/act).
+        if l.gate.hadamard || l.up.hadamard {
+            self.hadamard_q8(s, &self.xn, ne, rows, None)?;
+        } else if l.gate.ty.uses_q8_act() || l.up.ty.uses_q8_act() {
+            self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, rows * ne / 32)?;
+        }
+        self.qmm(&l.gate, s, &self.xn, &self.gate, rows)?;
+        self.qmm(&l.up, s, &self.xn, &self.up, rows)?;
+        self.ops.geglu(s, &self.gate, &self.up, &self.act, rows * l.gate.m)?;
+        self.prep_act(s, &l.down, &self.act, l.down.k, rows)?;
+        self.qmm(&l.down, s, &self.act, &self.o, rows)?;
+        self.kernels.rms_norm(s, &self.o, &g4.post1, &self.o, ne, rows, eps)?;
+
+        // 2) Router input (-> self.moe_tmp) and expert input (-> self.xn), both from self.x.
+        self.kernels.rms_norm(s, &self.x, &g4.router_w, &self.moe_tmp, ne, rows, eps)?;
+        self.kernels.rms_norm(s, &self.x, &g4.pre2, &self.xn, ne, rows, eps)?;
+        self.prep_act(s, &moe.router, &self.moe_tmp, ne, rows)?;
+        self.router_proj(s, moe_ops, &moe.router, &self.moe_tmp, rows)?;
+        moe_ops.moe_topk_softmax(
+            s,
+            &self.router_logits,
+            &self.top_ids,
+            &self.top_w,
+            n_exp,
+            n_used,
+            m.scale,
+            Some(&g4.escale),
+            rows,
+        )?;
+
+        // 3) Routed experts -> self.moe_tmp (per-expert uncombined outputs).
+        let (vgu, vd) = (&g4.exp_gu, &g4.exp_down);
+        let grouped = rows >= if moe.in_gtt { 32 } else { 8 };
+        let cached = moe
+            .cache
+            .as_ref()
+            .filter(|c| !grouped && rows <= 32 && (n_used as usize) <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
+        if let Some(cache) = cached.filter(|c| rows > c.group_tokens(n_used)) {
+            let gt = cache.group_tokens(n_used);
+            for t0 in (0..rows).step_by(gt as usize) {
+                let t1 = (t0 + gt).min(rows);
+                cache.record_at(
+                    s,
+                    moe_ops,
+                    &self.top_ids,
+                    t0 * n_used,
+                    &self.cache_slot_ids,
+                    &self.cache_misses,
+                    (t1 - t0) * n_used,
+                    n_exp,
+                    &[&vgu.buf, &vd.buf],
+                    &[g4.gu_slice, g4.d_slice],
+                )?;
+                self.run_g4_expert_range(
+                    s,
+                    moe_ops,
+                    tbl,
+                    g4,
+                    &cache.bufs[0],
+                    &cache.bufs[1],
+                    &self.cache_slot_ids,
+                    t0,
+                    t1,
+                    ne,
+                    n_used,
+                    n_ffe,
+                )?;
+            }
+        } else if grouped {
+            moe_ops.moe_group(s, &self.top_ids, &self.moe_list, rows * n_used, n_exp, rows)?;
+            if vgu.ty.uses_q8_act() {
+                self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, rows * ne / 32)?;
+            }
+            if !moe_ops.qmm_grouped_q8(
+                s,
+                vgu.ty,
+                &vgu.buf,
+                &self.xq,
+                &self.xsc,
+                tbl,
+                g4.gu_slice,
+                n_used,
+                &self.gate,
+                0,
+                vgu.k,
+                vgu.m,
+                n_exp,
+                Some(&self.moe_list),
+                rows,
+            )? {
+                moe_ops.qmm_grouped(
+                    s,
+                    vgu.ty,
+                    &vgu.buf,
+                    tbl,
+                    g4.gu_slice,
+                    &self.xn,
+                    0,
+                    ne,
+                    n_used,
+                    &self.gate,
+                    0,
+                    vgu.k,
+                    vgu.m,
+                    n_exp,
+                    Some(&self.moe_list),
+                    rows,
+                )?;
+            }
+            moe_ops.geglu_split(s, &self.gate, &self.up, rows * n_used, n_ffe)?;
+            if vd.ty.uses_q8_act() {
+                self.kernels
+                    .quant_q8(s, &self.up, &self.xq, &self.xsc, rows * n_used * n_ffe / 32)?;
+            }
+            if !moe_ops.qmm_grouped_q8(
+                s,
+                vd.ty,
+                &vd.buf,
+                &self.xq,
+                &self.xsc,
+                tbl,
+                g4.d_slice,
+                1,
+                &self.moe_tmp,
+                0,
+                vd.k,
+                vd.m,
+                n_exp,
+                Some(&self.moe_list),
+                rows,
+            )? {
+                moe_ops.qmm_grouped(
+                    s,
+                    vd.ty,
+                    &vd.buf,
+                    tbl,
+                    g4.d_slice,
+                    &self.up,
+                    0,
+                    n_ffe,
+                    1,
+                    &self.moe_tmp,
+                    0,
+                    vd.k,
+                    vd.m,
+                    n_exp,
+                    Some(&self.moe_list),
+                    rows,
+                )?;
+            }
+        } else {
+            if let Some(cache) = cached {
+                cache.record(
+                    s,
+                    moe_ops,
+                    &self.top_ids,
+                    &self.cache_slot_ids,
+                    &self.cache_misses,
+                    rows * n_used,
+                    n_exp,
+                    &[&vgu.buf, &vd.buf],
+                    &[g4.gu_slice, g4.d_slice],
+                )?;
+            }
+            let (wgu, wd, ids_buf) = match cached {
+                Some(c) => (&c.bufs[0], &c.bufs[1], &self.cache_slot_ids),
+                None => (&*vgu.buf, &*vd.buf, &self.top_ids),
+            };
+            self.run_g4_expert_range(s, moe_ops, tbl, g4, wgu, wd, ids_buf, 0, rows, ne, n_used, n_ffe)?;
+        }
+
+        // 4) Combine routed outputs (self.xn is free now), apply post2, and add to dense branch in self.o.
+        moe_ops.add_scaled_id(s, &self.xn, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, rows)?;
+        self.kernels.rms_norm(s, &self.xn, &g4.post2, &self.xn, ne, rows, eps)?;
+        self.ops.add(s, &self.o, &self.xn, &self.o, rows * ne)
+    }
+
     /// Dense or MoE FFN of layer `l` over `rows` rows of `self.xn`, result in `self.o`. `forked` runs the gate
     /// and up projections on two streams (graph-captured verify paths).
     fn record_ffn_batch(&self, s: &HipStream, l: &HipLayer, rows: u32, forked: bool) -> Result<(), ocak_hip::HipError> {
@@ -2994,8 +3512,8 @@ impl Executor for HipExec {
     }
 
     fn forward(&mut self, token: u32, pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
-        if self.cfg.arch == "gemma4" {
-            // Gemma 4 runs every step through the batched layer loop (batch of one), not the decode graph.
+        if self.cfg.spec().batched_decode {
+            // Steps run through the batched layer loop (batch of one), not the decode graph.
             return self.forward_batch(&[token], pos, page_table, out);
         }
         if token as usize >= self.cfg.n_vocab {
@@ -3031,7 +3549,7 @@ impl Executor for HipExec {
     }
 
     fn forward_argmax(&mut self, token: u32, pos: usize, page_table: &[u32]) -> Result<Option<u32>, EngineError> {
-        if self.cfg.arch == "gemma4" {
+        if self.cfg.spec().batched_decode {
             self.forward_batch(
                 &[token],
                 pos,
@@ -3077,7 +3595,7 @@ impl Executor for HipExec {
         if tokens.is_empty() {
             return Ok(());
         }
-        if tokens.len() == 1 && self.cfg.arch != "gemma4" {
+        if tokens.len() == 1 && !self.cfg.spec().batched_decode {
             return self.forward(tokens[0], pos0, page_table, out);
         }
         for &tok in tokens {
@@ -3646,8 +4164,8 @@ impl Executor for HipExec {
     }
 
     fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
-        if self.cfg.arch == "gemma4" {
-            return Err(EngineError::Unsupported("gemma4: embedding input".into()));
+        if self.cfg.spec().batched_decode {
+            return Err(EngineError::Unsupported(format!("{}: embedding input", self.cfg.arch)));
         }
         if embd.len() != self.cfg.n_embd {
             return Err(EngineError::Context(format!(
@@ -3874,8 +4392,8 @@ impl Executor for HipExec {
 
         let toks: Vec<u32> = slots.iter().map(|s| s.token).collect();
         self.toks_buf.upload_at(0, bytemuck::cast_slice(&toks)).map_err(map_e)?;
-        if self.cfg.arch == "gemma4" {
-            // Gemma 4 decodes through the batched layer loop: one row per slot.
+        if self.cfg.spec().batched_decode {
+            // Batched-decode architectures decode through the batched layer loop: one row per slot.
             self.slot_rows = slots
                 .iter()
                 .enumerate()
@@ -3913,10 +4431,8 @@ impl Executor for HipExec {
             )
             .map_err(map_e)?;
         self.maybe_inv_hadamard_embd(s, b).map_err(map_e)?;
-        if !self.layers.is_empty() {
-            self.kernels
-                .rms_norm(s, &self.x, &self.layers[0].attn_norm, &self.xn, ne, b, eps)
-                .map_err(map_e)?;
+        if let Some(first) = self.layers.first() {
+            self.pre_norm(s, first.attn_norm.as_ref(), ne, b, false).map_err(map_e)?;
         }
 
         let mut rec_idx = 0usize;
@@ -4087,10 +4603,12 @@ impl Executor for HipExec {
                     self.ops.add_bias(s, &self.v, bv, *n_head_kv * hd, b).map_err(map_e)?;
                 }
                 if let Some(qn) = q_norm {
-                    self.ops.rms_norm_heads(s, &self.q, qn, hd, b * nh, eps).map_err(map_e)?;
+                    let (qh, qhd) = qk_norm_dims(&self.cfg, nh, hd);
+                    self.ops.rms_norm_heads(s, &self.q, qn, qhd, b * qh, eps).map_err(map_e)?;
                 }
                 if let Some(kn) = k_norm {
-                    self.ops.rms_norm_heads(s, &self.k, kn, hd, b * *n_head_kv, eps).map_err(map_e)?;
+                    let (kh, khd) = qk_norm_dims(&self.cfg, *n_head_kv, hd);
+                    self.ops.rms_norm_heads(s, &self.k, kn, khd, b * kh, eps).map_err(map_e)?;
                 }
 
                 let kv_off = self.kv_layer_off[*kv_layer_idx];
@@ -4177,6 +4695,7 @@ impl Executor for HipExec {
                             splits,
                             self.kv_mode,
                             b,
+                            self.cfg.attn_softcap,
                         )
                         .map_err(map_e)?;
                 } else {
@@ -4207,6 +4726,7 @@ impl Executor for HipExec {
                                 *sliding_window,
                                 splits,
                                 self.kv_mode,
+                                self.cfg.attn_softcap,
                             )
                             .map_err(map_e)?;
                     }
@@ -4226,9 +4746,7 @@ impl Executor for HipExec {
             if let Some(pan) = &l.post_attn_norm {
                 self.kernels.rms_norm(s, &self.o, pan, &self.o, ne, b, eps).map_err(map_e)?;
             }
-            self.ops
-                .add_rms_norm(s, &self.x, &self.o, &l.ffn_norm, &self.xn, ne, b, eps)
-                .map_err(map_e)?;
+            self.add_next_norm_batch(s, l.ffn_norm.as_ref(), ne, b).map_err(map_e)?;
 
             self.record_ffn_batch(s, l, b, false).map_err(map_e)?;
 
@@ -4236,20 +4754,18 @@ impl Executor for HipExec {
                 self.kernels.rms_norm(s, &self.o, pfn, &self.o, ne, b, eps).map_err(map_e)?;
             }
             let next_norm = if li + 1 < self.layers.len() {
-                &self.layers[li + 1].attn_norm
+                self.layers[li + 1].attn_norm.as_ref()
             } else {
-                &self.out_norm
+                Some(&self.out_norm)
             };
             if self.cfg.loop_norm_after(li) {
                 self.ops.add(s, &self.x, &self.o, &self.x, ne * b).map_err(map_e)?;
                 self.kernels
                     .rms_norm(s, &self.x, &self.out_norm, &self.x, ne, b, eps)
                     .map_err(map_e)?;
-                self.kernels.rms_norm(s, &self.x, next_norm, &self.xn, ne, b, eps).map_err(map_e)?;
+                self.pre_norm(s, next_norm, ne, b, false).map_err(map_e)?;
             } else {
-                self.ops
-                    .add_rms_norm(s, &self.x, &self.o, next_norm, &self.xn, ne, b, eps)
-                    .map_err(map_e)?;
+                self.add_next_norm_batch(s, next_norm, ne, b).map_err(map_e)?;
             }
         }
 

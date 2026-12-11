@@ -55,6 +55,17 @@ enum CpuMixer {
     },
 }
 
+/// Gemma 4 routed-experts branch: dense MLP (`gate`/`up`/`down` on `Layer`) + routed fused `gate_up` / `down` experts.
+struct CpuG4Moe {
+    exp_gu: TensorInfo,
+    exp_down: TensorInfo,
+    escale: Vec<f32>,
+    router_w: Vec<f32>,
+    pre2: Vec<f32>,
+    post1: Vec<f32>,
+    post2: Vec<f32>,
+}
+
 struct Layer {
     attn_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
@@ -71,6 +82,8 @@ struct Layer {
     exp_probs_b: Option<Vec<f32>>,
     /// Optional shared expert `[gate, up, down]` (`ffn_{gate,up,down}_shexp.weight`, MiniCPM5 MoE).
     shexp: Option<[TensorInfo; 3]>,
+    /// Gemma 4 routed-experts metadata and weights.
+    g4: Option<CpuG4Moe>,
     /// Gemma 4 per-layer input embedding branch.
     ple: Option<Ple>,
 }
@@ -155,9 +168,6 @@ fn f32t(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
 
 impl CpuExec {
     pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize) -> Result<Self, EngineError> {
-        if cfg.moe.is_some_and(|m| m.gemma4) {
-            return Err(EngineError::Unsupported("gemma4 routed experts on the CPU executor".into()));
-        }
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
             let phys = i % cfg.n_layer_phys.max(1);
@@ -245,6 +255,8 @@ impl CpuExec {
                     }
                 }
             };
+            let routed_std = cfg.moe.is_some_and(|m| !m.gemma4 && i >= m.leading_dense);
+            let routed_g4 = cfg.moe.is_some_and(|m| m.gemma4 && i >= m.leading_dense);
             layers.push(Layer {
                 attn_norm: if cfg.pre_norms {
                     f32t(&g, &p("attn_norm.weight"))?
@@ -267,30 +279,9 @@ impl CpuExec {
                     None
                 },
                 mixer,
-                gate: t(
-                    &g,
-                    &p(if cfg.moe.is_some_and(|m| i >= m.leading_dense) {
-                        "ffn_gate_exps.weight"
-                    } else {
-                        "ffn_gate.weight"
-                    }),
-                )?,
-                up: t(
-                    &g,
-                    &p(if cfg.moe.is_some_and(|m| i >= m.leading_dense) {
-                        "ffn_up_exps.weight"
-                    } else {
-                        "ffn_up.weight"
-                    }),
-                )?,
-                down: t(
-                    &g,
-                    &p(if cfg.moe.is_some_and(|m| i >= m.leading_dense) {
-                        "ffn_down_exps.weight"
-                    } else {
-                        "ffn_down.weight"
-                    }),
-                )?,
+                gate: t(&g, &p(if routed_std { "ffn_gate_exps.weight" } else { "ffn_gate.weight" }))?,
+                up: t(&g, &p(if routed_std { "ffn_up_exps.weight" } else { "ffn_up.weight" }))?,
+                down: t(&g, &p(if routed_std { "ffn_down_exps.weight" } else { "ffn_down.weight" }))?,
                 router: if cfg.moe.is_some_and(|m| i >= m.leading_dense) {
                     Some(t(&g, &p("ffn_gate_inp.weight"))?)
                 } else {
@@ -301,12 +292,28 @@ impl CpuExec {
                 } else {
                     None
                 },
-                shexp: if cfg.moe.is_some_and(|m| m.n_ff_shexp > 0 && i >= m.leading_dense) {
+                shexp: if cfg.moe.is_some_and(|m| !m.gemma4 && m.n_ff_shexp > 0 && i >= m.leading_dense) {
                     Some([
                         t(&g, &p("ffn_gate_shexp.weight"))?,
                         t(&g, &p("ffn_up_shexp.weight"))?,
                         t(&g, &p("ffn_down_shexp.weight"))?,
                     ])
+                } else {
+                    None
+                },
+                g4: if routed_g4 {
+                    Some(CpuG4Moe {
+                        exp_gu: t(&g, &p("ffn_gate_up_exps.weight"))?,
+                        exp_down: t(&g, &p("ffn_down_exps.weight"))?,
+                        escale: f32t(&g, &p("ffn_down_exps.scale"))?,
+                        router_w: f32t(&g, &p("ffn_gate_inp.scale"))?
+                            .into_iter()
+                            .map(|v| v / (cfg.n_embd as f32).sqrt())
+                            .collect(),
+                        pre2: f32t(&g, &p("pre_ffw_norm_2.weight"))?,
+                        post1: f32t(&g, &p("post_ffw_norm_1.weight"))?,
+                        post2: f32t(&g, &p("post_ffw_norm_2.weight"))?,
+                    })
                 } else {
                     None
                 },
@@ -435,6 +442,81 @@ impl CpuExec {
             ops::add(out, &d_sh);
         }
     }
+
+    /// Gemma 4 routed layer: `post1(dense_mlp(xn)) + post2(sum_i w_i * down_i(geglu(gate_up_i(pre2(x)))))`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemma4_moe_ffn(
+        &self,
+        li: usize,
+        router: &TensorInfo,
+        m: &crate::config::MoeConfig,
+        g4: &CpuG4Moe,
+        x: &[f32],
+        xn: &[f32],
+        out: &mut [f32],
+    ) {
+        let l = &self.layers[li];
+        let (ne, eps) = (self.cfg.n_embd, self.cfg.eps);
+        let ff = l.gate.n_rows();
+        let mut gf = vec![0f32; ff];
+        let mut uf = vec![0f32; ff];
+        let mut af = vec![0f32; ff];
+        let mut dense = vec![0f32; ne];
+        self.mv(&l.gate, xn, &mut gf);
+        self.mv(&l.up, xn, &mut uf);
+        ops::geglu(&gf, &uf, &mut af);
+        self.mv(&l.down, &af, &mut dense);
+        ops::rms_norm(&dense, &g4.post1, out, eps);
+
+        let mut r_in = vec![0f32; ne];
+        let mut e_in = vec![0f32; ne];
+        ops::rms_norm(x, &g4.router_w, &mut r_in, eps);
+        ops::rms_norm(x, &g4.pre2, &mut e_in, eps);
+        let mut logits = vec![0f32; m.n_expert];
+        self.mv(router, &r_in, &mut logits);
+        let mut order: Vec<usize> = (0..m.n_expert).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        let sel = &order[..m.n_used];
+        let mx = logits[sel[0]];
+        let ps: Vec<f32> = sel.iter().map(|&e| (logits[e] - mx).exp()).collect();
+        let sum: f32 = ps.iter().sum();
+
+        let gu_data = self.g.tensor_data(&g4.exp_gu);
+        let dn_data = self.g.tensor_data(&g4.exp_down);
+        let slice = |ti: &TensorInfo| ti.row_bytes() * ti.ne[1] as usize;
+        let (gu_slice, dn_slice) = (slice(&g4.exp_gu), slice(&g4.exp_down));
+        let ffe = m.n_ff_exp;
+        let mut gu = vec![0f32; 2 * ffe];
+        let mut act = vec![0f32; ffe];
+        let mut d = vec![0f32; ne];
+        let mut routed = vec![0f32; ne];
+        for (k, &e) in sel.iter().enumerate() {
+            let w = (ps[k] / sum) * m.scale * g4.escale[e];
+            gemv(
+                g4.exp_gu.ty,
+                &gu_data[e * gu_slice..(e + 1) * gu_slice],
+                &e_in,
+                &mut gu,
+                g4.exp_gu.n_cols(),
+                2 * ffe,
+            );
+            ops::geglu(&gu[..ffe], &gu[ffe..], &mut act);
+            gemv(
+                g4.exp_down.ty,
+                &dn_data[e * dn_slice..(e + 1) * dn_slice],
+                &act,
+                &mut d,
+                g4.exp_down.n_cols(),
+                ne,
+            );
+            for (o, v) in routed.iter_mut().zip(&d) {
+                *o += w * v;
+            }
+        }
+        let mut routed_n = vec![0f32; ne];
+        ops::rms_norm(&routed, &g4.post2, &mut routed_n, eps);
+        ops::add(out, &routed_n);
+    }
 }
 
 impl CpuExec {
@@ -541,8 +623,8 @@ impl CpuExec {
                                 ops::rms_norm_heads(&mut k, kn, n_kv, hd, c.eps);
                             }
                         }
-                        if c.arch == "gemma4" {
-                            // Gemma 4 normalizes V per head without a weight.
+                        if c.spec().v_norm_unweighted {
+                            // Unweighted per-head V normalization (e.g. Gemma 4).
                             ops::rms_norm_heads(&mut v, &vec![1.0; hd], n_kv, hd, c.eps);
                         }
                     }
@@ -683,7 +765,11 @@ impl CpuExec {
                 xn.copy_from_slice(&x);
             }
             if let (Some(m), Some(router)) = (c.moe, &self.layers[li].router) {
-                self.moe_ffn(li, router, &m, &xn, &mut o);
+                if let Some(g4) = &self.layers[li].g4 {
+                    self.gemma4_moe_ffn(li, router, &m, g4, &x, &xn, &mut o);
+                } else {
+                    self.moe_ffn(li, router, &m, &xn, &mut o);
+                }
             } else {
                 self.mv(&self.layers[li].gate, &xn, &mut gate_ff);
                 self.mv(&self.layers[li].up, &xn, &mut up_ff);
@@ -1027,7 +1113,7 @@ impl CpuExec {
                                     ops::rms_norm_heads(kt, kn, n_kv, hd, c.eps);
                                 }
                             }
-                            if c.arch == "gemma4" {
+                            if c.spec().v_norm_unweighted {
                                 ops::rms_norm_heads(vt, &vec![1.0; hd], n_kv, hd, c.eps);
                             }
                             ops::rope_ext(kt, rf, n_kv, hd, *n_rot, rope_pos, *rope_base, c.rope_mode);
@@ -1198,7 +1284,21 @@ impl CpuExec {
                 }
             }
             if let (Some(m), Some(router)) = (c.moe, &layer.router) {
-                self.moe_ffn_batched(li, router, &m, &xn, &mut o, n);
+                if let Some(g4) = &layer.g4 {
+                    for t in 0..n {
+                        self.gemma4_moe_ffn(
+                            li,
+                            router,
+                            &m,
+                            g4,
+                            &x[t * e..(t + 1) * e],
+                            &xn[t * e..(t + 1) * e],
+                            &mut o[t * e..(t + 1) * e],
+                        );
+                    }
+                } else {
+                    self.moe_ffn_batched(li, router, &m, &xn, &mut o, n);
+                }
             } else {
                 self.mm(&layer.gate, &xn, &mut gate_ff, n);
                 self.mm(&layer.up, &xn, &mut up_ff, n);

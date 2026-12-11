@@ -75,6 +75,22 @@ pub struct ArchSpec {
     pub looped: bool,
     /// Uses a dedicated executor rather than generic `VkExec`/`HipExec`/`CpuExec`.
     pub custom_exec: bool,
+    /// Maximum attention `head_dim` supported by generic GPU executors.
+    pub max_head_dim: usize,
+    /// QK-norm normalizes across the full Q/K projection (`n_heads * head_dim`) rather than per-head.
+    pub qk_norm_full_proj: bool,
+    /// V tensor is RMS-normalized per head with unit weights before attention.
+    pub v_norm_unweighted: bool,
+    /// Run single-token and multi-slot decode through the batched layer loop rather than the 1-token decode path.
+    pub batched_decode: bool,
+    /// Multi-token prediction (`nextn_predict_layers`) drafter supported.
+    pub supports_mtp_drafter: bool,
+    /// Image tokens take 1D sequential positions (rather than 2D/3D M-RoPE positions).
+    pub image_linear_positions: bool,
+    /// Tokenizer symbol marking each image placeholder before expansion.
+    pub image_pad_token: &'static str,
+    /// Tokenizer symbol marking each audio placeholder before expansion, if supported.
+    pub audio_pad_token: Option<&'static str>,
     /// Supported on HIP (`false` falls back to Vulkan).
     pub hip_supported: bool,
     /// HIP executor can spill routed experts to host memory.
@@ -106,6 +122,14 @@ impl ArchSpec {
             use_rope_sections: false,
             looped: false,
             custom_exec: false,
+            max_head_dim: 256,
+            qk_norm_full_proj: false,
+            v_norm_unweighted: false,
+            batched_decode: false,
+            supports_mtp_drafter: false,
+            image_linear_positions: false,
+            image_pad_token: "<|image_pad|>",
+            audio_pad_token: None,
             hip_supported: true,
             hip_spills_experts: false,
             default_cpu_moe: 0,
@@ -129,7 +153,7 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
     ArchSpec {
         pre_norms: false,
         may_have_post_norms: true,
-        hip_supported: false,
+        qk_norm_full_proj: true,
         ..ArchSpec::base("olmo2")
     },
     ArchSpec {
@@ -137,7 +161,6 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         may_have_post_norms: true,
         act_gelu: true,
         scale_embd_sqrt: true,
-        hip_supported: false,
         ..ArchSpec::base("gemma2")
     },
     ArchSpec::base("qwen2"),
@@ -153,6 +176,8 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         may_have_post_norms: true,
         act_gelu: true,
         scale_embd_sqrt: true,
+        image_linear_positions: true,
+        image_pad_token: "<image_soft_token>",
         ..ArchSpec::base("gemma3")
     },
     ArchSpec {
@@ -162,6 +187,12 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         act_gelu: true,
         scale_embd_sqrt: true,
         use_rope_factors: true,
+        max_head_dim: 512,
+        v_norm_unweighted: true,
+        batched_decode: true,
+        image_linear_positions: true,
+        image_pad_token: "<|image|>",
+        audio_pad_token: Some("<|audio|>"),
         moe_vram_reserve_mb: 2048,
         ..ArchSpec::base("gemma4")
     },
@@ -185,6 +216,7 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         layout: LayerLayout::DeltaNetHybrid,
         attn_gate: AttnGateStyle::InterleavedQ,
         ffn_norm_suffix: "post_attention_norm.weight",
+        supports_mtp_drafter: true,
         ..ArchSpec::base("qwen35")
     },
     ArchSpec {

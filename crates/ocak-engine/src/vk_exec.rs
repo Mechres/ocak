@@ -606,7 +606,7 @@ fn req_tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineE
 /// (n_heads, head_dim) a QK-norm dispatch runs over: per head normally; OLMo 2 normalises the whole projection, which
 /// is one "head" as wide as all heads together (its norm weights are `n_head * head_dim` long).
 fn qk_norm_dims(c: &ModelConfig, n_heads: u32, head_dim: u32) -> (u32, u32) {
-    if c.arch == "olmo2" {
+    if c.spec().qk_norm_full_proj {
         (1, n_heads * head_dim)
     } else {
         (n_heads, head_dim)
@@ -655,10 +655,11 @@ impl VkExec {
         moe_gtt_layers: usize,
         swa_plan: Option<crate::swa_pool::SwaPlan>,
     ) -> Result<Self, EngineError> {
-        // Gemma 4's 512-wide global heads go through `attention_wide` (up to 512); everything else is limited to 256.
-        if cfg.head_dim > if cfg.arch == "gemma4" { 512 } else { 256 } {
+        // Heads above 256 go through `attention_wide` (up to `max_head_dim`).
+        let max_hd = cfg.spec().max_head_dim;
+        if cfg.head_dim > max_hd {
             return Err(EngineError::Unsupported(format!(
-                "attention.comp shader supports head_dim <= 256 (got {})",
+                "attention.comp shader supports head_dim <= {max_hd} (got {})",
                 cfg.head_dim
             )));
         }
@@ -963,12 +964,12 @@ impl VkExec {
                         // Gemma 4 layers that read another layer's KV never project K / V (every Gemma 4 step runs the
                         // batched layer loop, which checks `writes_kv`): a zero-row stand-in instead of the weights.
                         wk: match g.tensor(&p("attn_k.weight")) {
-                            _ if cfg.arch == "gemma4" && !writes_kv => unused_weight(&ctx)?,
+                            _ if cfg.spec().batched_decode && !writes_kv => unused_weight(&ctx)?,
                             Some(ti) => upload_weight_p(&ctx, &g, layer_gtt, ti, hdmd)?,
                             None => upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
                         },
                         wv: match g.tensor(&p("attn_v.weight")).or_else(|| g.tensor(&p("attn_k.weight"))) {
-                            _ if cfg.arch == "gemma4" && !writes_kv => unused_weight(&ctx)?,
+                            _ if cfg.spec().batched_decode && !writes_kv => unused_weight(&ctx)?,
                             Some(ti) => upload_weight_p(&ctx, &g, layer_gtt, ti, hdmd)?,
                             None => upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
                         },
@@ -1965,7 +1966,7 @@ impl Executor for VkExec {
                 self.multi_logits_buf = Some((cap, buf));
             }
         }
-        if self.cfg.arch == "gemma4" {
+        if self.cfg.spec().batched_decode {
             return self.forward_multi_slot_batched(slots, &pt_offs).map(Some);
         }
 
@@ -3313,10 +3314,10 @@ impl VkExec {
             return Err(EngineError::Context("page table exceeds GPU capacity".into()));
         }
         self.upload_pt(page_table)?;
-        if self.cfg.arch == "gemma4" {
-            // Gemma 4 runs every step through the batched layer loop (batch of one).
+        if self.cfg.spec().batched_decode {
+            // Steps run through the batched layer loop (batch of one).
             let Some(tok) = token else {
-                return Err(EngineError::Unsupported("gemma4: embedding input".into()));
+                return Err(EngineError::Unsupported(format!("{}: embedding input", self.cfg.arch)));
             };
             self.forward_batch_chunk(&[tok], pos, out, None)?;
             if gpu_argmax {
@@ -3801,17 +3802,17 @@ impl VkExec {
         rec.set_attn_softcap(self.cfg.attn_softcap);
         rec.set_attn_vis_end(self.image_vis_end);
         rec.set_defer_barriers(true);
-        // Gemma 4 decodes through this path with a batch of one: keep split-K attention for long contexts.
-        rec.set_attn_split(chunk.len() == 1 && self.cfg.arch == "gemma4");
-        let last_ffn = if collect_hiddens.is_some() || chunk.len() < 2 || c.arch == "gemma4" {
+        // Batched-decode architectures decode through this path with batch 1: keep split-K attention for long contexts.
+        rec.set_attn_split(chunk.len() == 1 && self.cfg.spec().batched_decode);
+        let last_ffn = if collect_hiddens.is_some() || chunk.len() < 2 || c.spec().batched_decode {
             LastFfn::All
         } else if out.logits || out.hidden {
             LastFfn::LastRow
         } else {
             LastFfn::Skip
         };
-        // A one-token step (Gemma 4's decode) submits the first layers early, like `forward_inner`.
-        match vk_split_layer(n_layer).filter(|&sp| chunk.len() == 1 && c.arch == "gemma4" && sp > l0 && sp < n_layer) {
+        // A one-token batched decode step submits the first layers early, like `forward_inner`.
+        match vk_split_layer(n_layer).filter(|&sp| chunk.len() == 1 && c.spec().batched_decode && sp > l0 && sp < n_layer) {
             Some(sp) => {
                 self.record_batch_layers(&mut rec, chunk, pos0, false, l0..sp, last_ffn);
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -4015,8 +4016,8 @@ impl VkExec {
                                 let (kh, kd) = qk_norm_dims(c, *n_head_kv, hd);
                                 rec.rms_norm_heads_batch(&self.k, 0, kn, kh, kd, c.eps, batch);
                             }
-                            if c.arch == "gemma4" {
-                                // Gemma 4 normalizes V per head without a weight.
+                            if c.spec().v_norm_unweighted {
+                                // Unweighted per-head V normalization (e.g. Gemma 4).
                                 rec.rms_norm_heads_batch(&self.v, 0, &self.ones, *n_head_kv, hd, c.eps, batch);
                             }
                         }
@@ -4362,7 +4363,11 @@ impl VkExec {
             }
             let model_last = ends_model && li + 1 == layer_list.len();
             // The per-layer embedding branch needs the full residual stream of every row.
-            let last_ffn = if model_last && c.arch != "gemma4" { last_ffn } else { LastFfn::All };
+            let last_ffn = if model_last && !c.spec().batched_decode {
+                last_ffn
+            } else {
+                LastFfn::All
+            };
             if last_ffn == LastFfn::Skip {
                 // Nothing reads this chunk's output past the last layer's attention block.
                 continue;
@@ -4410,8 +4415,8 @@ impl VkExec {
                     rec.barrier();
                 }
             }
-            if c.arch == "gemma4" {
-                // Gemma 4: x += ffn; [x += post_norm(proj(gelu(inp_gate(x)) * ple[layer]))]; x *= layer scale.
+            if l.ple.is_some() || l.out_scale != 1.0 {
+                // Per-layer embedding branch / layer output scale epilogue.
                 rec.add(&self.x, 0, &self.o, 0, batch * ne);
                 rec.barrier();
                 if let Some(ple) = &l.ple {

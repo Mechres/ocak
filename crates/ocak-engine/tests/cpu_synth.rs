@@ -222,6 +222,9 @@ fn exec(tag: &str, rotated: bool) -> CpuExec {
 
 const PT: [u32; 4] = [0, 1, 2, 3];
 
+#[cfg(any(feature = "vulkan", feature = "hip"))]
+static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn tokens() -> Vec<u32> {
     (0..21).map(|i| (i * 11 + 3) % V as u32).collect() // crosses a KV page boundary
 }
@@ -550,5 +553,458 @@ fn minicpm5_moe_cpu_and_vk_match() {
         assert_eq!(argmax(&a), argmax(&vb), "minicpm5_moe VK batched argmax != CPU");
     }
 
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(any(feature = "vulkan", feature = "hip"))]
+fn assert_logits_match(tag: &str, cpu: &[f32], got: &[f32]) {
+    assert_eq!(got.len(), cpu.len(), "{tag}: length mismatch");
+    let scale = cpu.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
+    let err = cpu.iter().zip(got).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(err < 0.05 * scale, "{tag}: max err {err} >= 0.05 * {scale}");
+    let argmax = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+    assert_eq!(argmax(cpu), argmax(got), "{tag}: argmax mismatch");
+}
+
+#[cfg(any(feature = "vulkan", feature = "hip"))]
+fn cpu_logits_for(g: &Arc<GgufFile>, cfg: &ModelConfig, toks: &[u32]) -> Vec<f32> {
+    let pt = [0u32, 1, 2, 3];
+    let mut cpu = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    cpu.forward_batch(
+        toks,
+        0,
+        &pt,
+        Out {
+            logits: true,
+            hidden: false,
+        },
+    )
+    .unwrap();
+    cpu.logits().to_vec()
+}
+
+#[cfg(feature = "hip")]
+fn verify_hip_multi_slot(g: &Arc<GgufFile>, cfg: &ModelConfig, hip: &mut ocak_engine::hip_exec::HipExec, tag: &str) {
+    let toks_a = tokens();
+    let toks_b: Vec<u32> = (0..6).map(|i| (i * 7 + 5) % V as u32).collect();
+    let pt_a = [0u32, 1, 2];
+    let pt_b = [3u32, 4, 5];
+    let want_a = cpu_logits_for(g, cfg, &toks_a[..8]);
+    let want_b = cpu_logits_for(g, cfg, &toks_b);
+    hip.forward_batch(
+        &toks_a[..7],
+        0,
+        &pt_a,
+        Out {
+            logits: false,
+            hidden: false,
+        },
+    )
+    .unwrap();
+    hip.forward_batch(
+        &toks_b[..5],
+        0,
+        &pt_b,
+        Out {
+            logits: false,
+            hidden: false,
+        },
+    )
+    .unwrap();
+    let res = hip
+        .forward_multi_slot(&[
+            ocak_engine::exec::SlotStep {
+                token: toks_a[7],
+                pos: 7,
+                page_table: &pt_a,
+                rec_slot: 0,
+                rope_delta: 0,
+                swa_lease: 0,
+            },
+            ocak_engine::exec::SlotStep {
+                token: toks_b[5],
+                pos: 5,
+                page_table: &pt_b,
+                rec_slot: 0,
+                rope_delta: 0,
+                swa_lease: 0,
+            },
+        ])
+        .unwrap()
+        .expect("multi_slot logits");
+    assert_eq!(res.len(), 2);
+    assert_logits_match(&format!("{tag} HIP multi_slot[0]"), &want_a, &res[0]);
+    assert_logits_match(&format!("{tag} HIP multi_slot[1]"), &want_b, &res[1]);
+}
+
+#[cfg(any(feature = "vulkan", feature = "hip"))]
+fn verify_vk_and_hip(tag: &str, g: &Arc<GgufFile>, cfg: &ModelConfig, cpu_ref: &[f32], #[allow(unused_variables)] moe_gtt_layers: usize) {
+    let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let toks = tokens();
+    #[cfg(feature = "vulkan")]
+    if let Ok(mut vk_pt) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+        for (i, &t) in toks.iter().enumerate() {
+            vk_pt
+                .forward(
+                    t,
+                    i,
+                    &PT,
+                    Out {
+                        logits: i + 1 == toks.len(),
+                        hidden: false,
+                    },
+                )
+                .unwrap();
+        }
+        assert_logits_match(&format!("{tag} VK per-token vs CPU"), cpu_ref, vk_pt.logits());
+        let mut vk_bt = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None).unwrap();
+        vk_bt
+            .forward_batch(
+                &toks,
+                0,
+                &PT,
+                Out {
+                    logits: true,
+                    hidden: false,
+                },
+            )
+            .unwrap();
+        assert_logits_match(&format!("{tag} VK batched vs CPU"), cpu_ref, vk_bt.logits());
+    }
+    #[cfg(feature = "hip")]
+    if ocak_hip::HipContext::new(0).is_ok() {
+        let mut hip_pt = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, moe_gtt_layers).unwrap();
+        for (i, &t) in toks.iter().enumerate() {
+            hip_pt
+                .forward(
+                    t,
+                    i,
+                    &PT,
+                    Out {
+                        logits: i + 1 == toks.len(),
+                        hidden: false,
+                    },
+                )
+                .unwrap();
+        }
+        assert_logits_match(&format!("{tag} HIP per-token vs CPU"), cpu_ref, hip_pt.logits());
+        let mut hip_bt = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, moe_gtt_layers).unwrap();
+        hip_bt
+            .forward_batch(
+                &toks,
+                0,
+                &PT,
+                Out {
+                    logits: true,
+                    hidden: false,
+                },
+            )
+            .unwrap();
+        assert_logits_match(&format!("{tag} HIP batched vs CPU"), cpu_ref, hip_bt.logits());
+        let mut hip_ms = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, moe_gtt_layers).unwrap();
+        verify_hip_multi_slot(g, cfg, &mut hip_ms, tag);
+    }
+}
+
+fn build_olmo2(path: &std::path::Path) {
+    let mut r = Rng(0x0102030405060708);
+    let mut mat = |name: String, dims: &[u64]| {
+        let n: u64 = dims.iter().product();
+        T {
+            name,
+            dims: dims.to_vec(),
+            data: (0..n).map(|_| r.next()).collect(),
+            rotate: false,
+        }
+    };
+    let norm = |name: String, n: usize, bias: f32| T {
+        name,
+        dims: vec![n as u64],
+        data: (0..n).map(|i| 1.0 + bias * ((i % 7) as f32 - 3.0) * 0.05).collect(),
+        rotate: false,
+    };
+    let (e, hd) = (E as u64, HD as u64);
+    let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
+    for l in 0..NL {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        ts.push(mat(p("attn_q.weight"), &[e, hd * NH as u64]));
+        ts.push(mat(p("attn_k.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_v.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_output.weight"), &[hd * NH as u64, e]));
+        // OLMo 2 applies QK RMSNorm across the full projection width (`n_heads * head_dim`).
+        ts.push(norm(p("attn_q_norm.weight"), NH * HD, 1.5));
+        ts.push(norm(p("attn_k_norm.weight"), NKV * HD, 1.5));
+        ts.push(norm(p("post_attention_norm.weight"), E, 1.0));
+        ts.push(mat(p("ffn_gate.weight"), &[e, FF as u64]));
+        ts.push(mat(p("ffn_up.weight"), &[e, FF as u64]));
+        ts.push(mat(p("ffn_down.weight"), &[FF as u64, e]));
+        ts.push(norm(p("post_ffw_norm.weight"), E, 1.0));
+    }
+    ts.push(norm("output_norm.weight".into(), E, 2.0));
+    ts.push(mat("output.weight".into(), &[e, V as u64]));
+    let kvs = vec![
+        Kv::Str("general.architecture", "olmo2".into()),
+        Kv::U32("olmo2.block_count", NL as u32),
+        Kv::U32("olmo2.embedding_length", E as u32),
+        Kv::U32("olmo2.attention.head_count", NH as u32),
+        Kv::U32("olmo2.attention.head_count_kv", NKV as u32),
+        Kv::U32("olmo2.attention.key_length", HD as u32),
+        Kv::U32("olmo2.feed_forward_length", FF as u32),
+        Kv::U32("olmo2.context_length", 256),
+        Kv::F32("olmo2.rope.freq_base", 10000.0),
+        Kv::F32("olmo2.attention.layer_norm_rms_epsilon", 1e-6),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn olmo2_cpu_vk_and_hip_match() {
+    let path = std::env::temp_dir().join(format!("ocak-olmo2-synth-{}.gguf", std::process::id()));
+    build_olmo2(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert!(!cfg.pre_norms && cfg.has_post_norms && cfg.spec().qk_norm_full_proj && cfg.spec().hip_supported);
+
+    let mut cpu_pt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let mut cpu_bt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let a = logits_per_token(&mut cpu_pt);
+    let b = logits_batched(&mut cpu_bt);
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err_cpu = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+    assert!(err_cpu < 1e-5, "olmo2 CPU batched != per-token (err={err_cpu})");
+
+    verify_vk_and_hip("olmo2", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+fn build_gemma2(path: &std::path::Path) {
+    let mut r = Rng(0x2233445566778899);
+    let mut mat = |name: String, dims: &[u64], scale: f32| {
+        let n: u64 = dims.iter().product();
+        T {
+            name,
+            dims: dims.to_vec(),
+            data: (0..n).map(|_| r.next() * scale).collect(),
+            rotate: false,
+        }
+    };
+    let norm = |name: String, n: usize, bias: f32| T {
+        name,
+        dims: vec![n as u64],
+        data: (0..n).map(|i| 1.0 + bias * ((i % 7) as f32 - 3.0) * 0.05).collect(),
+        rotate: false,
+    };
+    let (e, hd) = (E as u64, HD as u64);
+    let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64], 1.0)];
+    for l in 0..NL {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        ts.push(norm(p("attn_norm.weight"), E, 1.0));
+        // Scale Q/K so pre-softmax logits exceed the 5.0 attention softcap.
+        ts.push(mat(p("attn_q.weight"), &[e, hd * NH as u64], 2.0));
+        ts.push(mat(p("attn_k.weight"), &[e, hd * NKV as u64], 2.0));
+        ts.push(mat(p("attn_v.weight"), &[e, hd * NKV as u64], 1.0));
+        ts.push(mat(p("attn_output.weight"), &[hd * NH as u64, e], 1.0));
+        ts.push(norm(p("post_attention_norm.weight"), E, 1.0));
+        ts.push(norm(p("ffn_norm.weight"), E, 1.0));
+        ts.push(mat(p("ffn_gate.weight"), &[e, FF as u64], 1.0));
+        ts.push(mat(p("ffn_up.weight"), &[e, FF as u64], 1.0));
+        ts.push(mat(p("ffn_down.weight"), &[FF as u64, e], 1.0));
+        ts.push(norm(p("post_ffw_norm.weight"), E, 1.0));
+    }
+    ts.push(norm("output_norm.weight".into(), E, 1.5));
+    ts.push(mat("output.weight".into(), &[e, V as u64], 1.0));
+    let kvs = vec![
+        Kv::Str("general.architecture", "gemma2".into()),
+        Kv::U32("gemma2.block_count", NL as u32),
+        Kv::U32("gemma2.embedding_length", E as u32),
+        Kv::U32("gemma2.attention.head_count", NH as u32),
+        Kv::U32("gemma2.attention.head_count_kv", NKV as u32),
+        Kv::U32("gemma2.attention.key_length", HD as u32),
+        Kv::U32("gemma2.feed_forward_length", FF as u32),
+        Kv::U32("gemma2.attention.sliding_window", 4),
+        Kv::F32("gemma2.attn_logit_softcapping", 5.0),
+        Kv::F32("gemma2.final_logit_softcapping", 30.0),
+        Kv::U32("gemma2.context_length", 256),
+        Kv::F32("gemma2.rope.freq_base", 10000.0),
+        Kv::F32("gemma2.attention.layer_norm_rms_epsilon", 1e-6),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn gemma2_cpu_vk_and_hip_match() {
+    let path = std::env::temp_dir().join(format!("ocak-gemma2-synth-{}.gguf", std::process::id()));
+    build_gemma2(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert!(cfg.pre_norms && cfg.has_post_norms && cfg.act_gelu);
+    assert_eq!((cfg.attn_softcap, cfg.logit_softcap), (5.0, 30.0));
+    assert!(cfg.spec().hip_supported);
+
+    let mut cpu_pt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let mut cpu_bt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let a = logits_per_token(&mut cpu_pt);
+    let b = logits_batched(&mut cpu_bt);
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err_cpu = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+    assert!(err_cpu < 1e-5, "gemma2 CPU batched != per-token (err={err_cpu})");
+
+    verify_vk_and_hip("gemma2", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+fn build_gemma4_moe(path: &std::path::Path) {
+    let mut r = Rng(0x445566778899AABB);
+    let mut mat = |name: String, dims: &[u64]| {
+        let n: u64 = dims.iter().product();
+        T {
+            name,
+            dims: dims.to_vec(),
+            data: (0..n).map(|_| r.next()).collect(),
+            rotate: false,
+        }
+    };
+    let norm = |name: String, n: usize, bias: f32| T {
+        name,
+        dims: vec![n as u64],
+        data: (0..n).map(|i| 1.0 + bias * ((i % 7) as f32 - 3.0) * 0.05).collect(),
+        rotate: false,
+    };
+    let n_layer = 4usize;
+    let hd_swa = 16usize;
+    let hd_full = 32usize;
+    let n_exp = 8usize;
+    let ff_exp = 32usize;
+    let pat = [1i32, 0, 1, 0];
+    let e = E as u64;
+    let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
+    for (l, &is_swa) in pat.iter().enumerate() {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        let hd = if is_swa != 0 { hd_swa } else { hd_full };
+        ts.push(norm(p("attn_norm.weight"), E, 1.0));
+        ts.push(mat(p("attn_q.weight"), &[e, (hd * NH) as u64]));
+        ts.push(mat(p("attn_k.weight"), &[e, (hd * NKV) as u64]));
+        ts.push(mat(p("attn_v.weight"), &[e, (hd * NKV) as u64]));
+        ts.push(mat(p("attn_output.weight"), &[(hd * NH) as u64, e]));
+        ts.push(norm(p("attn_q_norm.weight"), hd, 1.0));
+        ts.push(norm(p("attn_k_norm.weight"), hd, 1.0));
+        ts.push(norm(p("post_attention_norm.weight"), E, 1.0));
+        ts.push(norm(p("ffn_norm.weight"), E, 1.0));
+        ts.push(mat(p("ffn_gate.weight"), &[e, FF as u64]));
+        ts.push(mat(p("ffn_up.weight"), &[e, FF as u64]));
+        ts.push(mat(p("ffn_down.weight"), &[FF as u64, e]));
+        let mut router_t = mat(p("ffn_gate_inp.weight"), &[e, n_exp as u64]);
+        // Give expert router rows distinct amplitude so small Q8-KV rounding does not flip near-tie top-2 selection.
+        for ex in 0..n_exp {
+            let mult = 1.0 + ex as f32 * 0.6;
+            for c in 0..E {
+                router_t.data[ex * E + c] *= mult;
+            }
+        }
+        ts.push(router_t);
+        ts.push(norm(p("ffn_gate_inp.scale"), E, 1.2));
+        ts.push(mat(p("ffn_gate_up_exps.weight"), &[e, (2 * ff_exp) as u64, n_exp as u64]));
+        ts.push(mat(p("ffn_down_exps.weight"), &[ff_exp as u64, e, n_exp as u64]));
+        ts.push(T {
+            name: p("ffn_down_exps.scale"),
+            dims: vec![n_exp as u64],
+            data: (0..n_exp).map(|i| 0.7 + 0.1 * i as f32).collect(),
+            rotate: false,
+        });
+        ts.push(norm(p("pre_ffw_norm_2.weight"), E, 1.0));
+        ts.push(norm(p("post_ffw_norm_1.weight"), E, 1.0));
+        ts.push(norm(p("post_ffw_norm_2.weight"), E, 1.0));
+        ts.push(norm(p("post_ffw_norm.weight"), E, 1.0));
+        ts.push(T {
+            name: p("layer_output_scale.weight"),
+            dims: vec![1],
+            data: vec![0.85],
+            rotate: false,
+        });
+    }
+    ts.push(norm("output_norm.weight".into(), E, 1.5));
+    ts.push(mat("output.weight".into(), &[e, V as u64]));
+    let kvs = vec![
+        Kv::Str("general.architecture", "gemma4".into()),
+        Kv::U32("gemma4.block_count", n_layer as u32),
+        Kv::U32("gemma4.embedding_length", E as u32),
+        Kv::U32("gemma4.attention.head_count", NH as u32),
+        Kv::U32("gemma4.attention.head_count_kv", NKV as u32),
+        Kv::U32("gemma4.attention.key_length", hd_full as u32),
+        Kv::U32("gemma4.attention.key_length_swa", hd_swa as u32),
+        Kv::U32("gemma4.attention.sliding_window", 4),
+        Kv::Ints("gemma4.attention.sliding_window_pattern", pat.to_vec()),
+        Kv::U32("gemma4.attention.shared_kv_layers", 0),
+        Kv::U32("gemma4.feed_forward_length", FF as u32),
+        Kv::U32("gemma4.expert_count", n_exp as u32),
+        Kv::U32("gemma4.expert_used_count", 2),
+        Kv::U32("gemma4.expert_feed_forward_length", ff_exp as u32),
+        Kv::F32("gemma4.final_logit_softcapping", 30.0),
+        Kv::U32("gemma4.context_length", 256),
+        Kv::F32("gemma4.rope.freq_base", 1_000_000.0),
+        Kv::F32("gemma4.rope.freq_base_swa", 10_000.0),
+        Kv::F32("gemma4.attention.layer_norm_rms_epsilon", 1e-6),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn gemma4_moe_cpu_vk_and_hip_match() {
+    let path = std::env::temp_dir().join(format!("ocak-gemma4-moe-synth-{}.gguf", std::process::id()));
+    build_gemma4_moe(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    let m = cfg.moe.unwrap();
+    assert!(m.gemma4);
+    assert_eq!((m.n_expert, m.n_used, m.n_ff_exp), (8, 2, 32));
+    assert!(cfg.spec().batched_decode && cfg.spec().v_norm_unweighted && cfg.spec().hip_supported);
+
+    let mut cpu_pt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let mut cpu_bt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let a = logits_per_token(&mut cpu_pt);
+    let b = logits_batched(&mut cpu_bt);
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err_cpu = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+    assert!(err_cpu < 1e-5, "gemma4_moe CPU batched != per-token (err={err_cpu})");
+
+    // Test both resident (`moe_gtt_layers = 0`) and cached host-mapped (`moe_gtt_layers = 2`) HIP paths.
+    verify_vk_and_hip("gemma4_moe_resident", &g, &cfg, &a, 0);
+    #[cfg(feature = "hip")]
+    {
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if ocak_hip::HipContext::new(0).is_ok() {
+            let mut hip_pt = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, 2).unwrap();
+            let toks = tokens();
+            for (i, &t) in toks.iter().enumerate() {
+                hip_pt
+                    .forward(
+                        t,
+                        i,
+                        &PT,
+                        Out {
+                            logits: i + 1 == toks.len(),
+                            hidden: false,
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_logits_match("gemma4_moe_cached HIP per-token vs CPU", &a, hip_pt.logits());
+            let mut hip_bt = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, 2).unwrap();
+            hip_bt
+                .forward_batch(
+                    &toks,
+                    0,
+                    &PT,
+                    Out {
+                        logits: true,
+                        hidden: false,
+                    },
+                )
+                .unwrap();
+            assert_logits_match("gemma4_moe_cached HIP batched vs CPU", &a, hip_bt.logits());
+            let mut hip_ms = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, 2).unwrap();
+            verify_hip_multi_slot(&g, &cfg, &mut hip_ms, "gemma4_moe_cached");
+        }
+    }
     let _ = std::fs::remove_file(&path);
 }

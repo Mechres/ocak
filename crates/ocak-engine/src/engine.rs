@@ -296,18 +296,10 @@ impl NativeEngine {
             opts.backend = BackendKind::Vulkan;
         }
         if opts.backend == BackendKind::Hip {
-            let too_big = !spec.hip_spills_experts && vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free);
-            let no_hip_moe = cfg.moe.is_some_and(|m| m.gemma4);
-            if no_hip_moe || too_big {
-                eprintln!(
-                    "ocak: {} runs on Vulkan ({})",
-                    cfg.arch,
-                    if no_hip_moe {
-                        "no HIP routed-experts path"
-                    } else {
-                        "weights exceed free VRAM"
-                    }
-                );
+            let spills = spec.hip_spills_experts || cfg.moe.is_some_and(|m| m.gemma4);
+            let too_big = !spills && vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free);
+            if too_big {
+                eprintln!("ocak: {} runs on Vulkan (weights exceed free VRAM)", cfg.arch);
                 opts.backend = BackendKind::Vulkan;
             }
         }
@@ -3173,15 +3165,11 @@ impl RecSnapCache {
 /// The audio placeholder token (expanded to one token per 40 ms of audio): Gemma 4 `<|audio|>` (between `<|audio>`
 /// and `<audio|>`). None for models without audio input.
 pub fn audio_pad_token(arch: &str) -> Option<&'static str> {
-    (arch == "gemma4").then_some("<|audio|>")
+    crate::arch::arch_spec(arch).and_then(|s| s.audio_pad_token)
 }
 
 pub fn image_pad_token(arch: &str) -> &'static str {
-    match arch {
-        "gemma4" => "<|image|>",
-        "gemma3" => "<image_soft_token>",
-        _ => "<|image_pad|>",
-    }
+    crate::arch::arch_spec(arch).map_or("<|image_pad|>", |s| s.image_pad_token)
 }
 
 impl NativeEngine {
