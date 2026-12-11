@@ -93,10 +93,8 @@ impl<'a> Recorder<'a> {
             return None;
         }
         let key = (x.buf, x_off, k | ((g256 as u32) << 31), rows);
-        if let Some((b, o, kk, rr, q_off)) = self.q8_cache {
-            if (b, o, kk, rr) == key {
-                return Some(q_off);
-            }
+        if let Some(q_off) = self.q8_cache_get(key) {
+            return Some(q_off);
         }
         if self.q8_cursor + bytes > Q8_SCRATCH_BYTES {
             // Earlier matmuls may still read the region being reused.
@@ -133,14 +131,14 @@ impl<'a> Recorder<'a> {
             return;
         }
         let key = (x.buf, x_off, k, rows);
-        if let Some((b, o, kk, rr, _)) = self.q8_cache {
-            if (b, o, kk, rr) == key {
-                return;
-            }
+        if self.q8_cache_get(key).is_some() {
+            return;
         }
+        let mut saved = std::mem::take(&mut self.q8_cache);
         if self.q8_cursor + bytes > Q8_SCRATCH_BYTES {
             self.barrier();
             self.q8_cursor = 0;
+            saved.clear();
         }
         let q_off = self.q8_cursor;
         self.q8_cursor += bytes;
@@ -155,7 +153,8 @@ impl<'a> Recorder<'a> {
             1,
             1,
         );
-        self.q8_cache = Some((x.buf, x_off, k, rows, q_off));
+        self.q8_cache = saved;
+        self.q8_cache_put((x.buf, x_off, k, rows, q_off));
     }
 
     /// Integer-dot matvec for 1..8 tokens (decode / MTP verify): activations quantized to int8
@@ -175,9 +174,13 @@ impl<'a> Recorder<'a> {
     ) -> bool {
         // Tiny matvecs (e.g. Xing's per-head absorbed projections, ~1500 per token) would pay an
         // activation-quantize dispatch and barrier each, serializing work that otherwise overlaps.
-        // Q8_0 weights gain little from int8 activations (the float kernel is already cheap per
-        // weight), so they skip the extra quantize dispatch.
-        if !qmv_int8_enabled() || (k as u64) * (m as u64) < (1 << 20) || ty == WType::Q8_0 {
+        // For Q8_0, narrow matrices (k < 4096, e.g. Inkling's dense layers) stay on the float
+        // kernel; wide large Q8_0 matrices (k >= 4096 and >= 2M weights, e.g. Qwen4 hc_down
+        // 260x8192) use int8 dot4 for both batch=1 and batch=2..8 (keeping decode/verify identical).
+        if !qmv_int8_enabled() || (k as u64) * (m as u64) < (1 << 20) {
+            return false;
+        }
+        if ty == WType::Q8_0 && ((k as u64) * (m as u64) < (2 << 20) || k < 4096) {
             return false;
         }
         self.qmv_int8_dispatch(ty, w, w_off, x, x_off, y, y_off, k, m, batch)
@@ -244,7 +247,7 @@ impl<'a> Recorder<'a> {
             1,
             1,
         );
-        self.q8_cache = Some((x.buf, x_off, k, batch, q_off));
+        self.q8_cache_put((x.buf, x_off, k, batch, q_off));
         true
     }
 
@@ -346,7 +349,7 @@ impl<'a> Recorder<'a> {
             ];
             self.dispatch_raw(pipe, &[w.buf, q8, q8, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, gy, 1);
         }
-        self.q8_cache = Some((x.buf, x_off, k | ((g256 as u32) << 31), batch, q_off));
+        self.q8_cache_put((x.buf, x_off, k | ((g256 as u32) << 31), batch, q_off));
         true
     }
 

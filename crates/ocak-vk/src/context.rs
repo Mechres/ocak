@@ -904,7 +904,7 @@ impl VkContext {
             scratch_cursor: 0,
             attn_split: true,
             q8_cursor: 0,
-            q8_cache: None,
+            q8_cache: Vec::new(),
             mmq: mmq_enabled(),
             flash_attn: true,
             attn_softcap: 0.0,

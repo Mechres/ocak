@@ -259,7 +259,6 @@ pub struct Qwen4VkExec {
     /// Prefill tail collection: first chunk-local row whose residual is wanted, and the rows read back.
     collect_from: Option<usize>,
     collected: Vec<f32>,
-    rows_buf: Option<Buffer>,
     /// Single-row MTP KV gap-fills deferred from `mtp_warm` and folded into the next `mtp_draft_step` submit.
     pending_mtp_warm: Vec<(Vec<f32>, u32, usize)>,
     /// PLE conv kernel and dilation (1, 1 without PLE).
@@ -854,7 +853,7 @@ impl Qwen4VkExec {
             e_gate,
             e_up,
             e_act,
-            e_tmp: z(p * n_used * n)?,
+            e_tmp: z(p * n_used.max(hc) * n)?,
             logits: z(n_vocab)?,
             pt: pt_buf,
         };
@@ -912,7 +911,6 @@ impl Qwen4VkExec {
             h_last: Vec::new(),
             collect_from: None,
             collected: Vec::new(),
-            rows_buf: None,
             pending_mtp_warm: Vec::new(),
             ple_conv: (ple_kern as u32, ple_dil as u32),
             n_vocab,
@@ -1299,15 +1297,7 @@ impl Qwen4VkExec {
     /// Records only the KV and indexer cache writes of the MTP block for `bt` pairs (`h_in`, `e_in`) starting at
     /// drafter slot `pos0`. Skips Q projection, attention, output projection, and the FFN/MoE block, none of which
     /// affect persistent state when warming the drafter's KV cache.
-    fn rec_mtp_kv_only(
-        &self,
-        rec: &mut ocak_vk::Recorder<'_>,
-        m: &GMtp,
-        h_in: (&Buffer, u64),
-        e_in: (&Buffer, u64),
-        pos0: usize,
-        bt: u32,
-    ) {
+    fn rec_mtp_kv_only(&self, rec: &mut ocak_vk::Recorder<'_>, m: &GMtp, h_in: (&Buffer, u64), e_in: (&Buffer, u64), pos0: usize, bt: u32) {
         let (n, streams, _, _, _, _) = self.cpu.dims();
         let (eps, _) = self.cpu.eps_base();
         let b = &self.b;
@@ -1658,15 +1648,7 @@ impl Qwen4VkExec {
     /// Records only the KV and indexer key writes of a full-attention layer (used for MTP prompt warmup and
     /// 1-row gap-fills, where the layer's attention output and FFN are discarded).
     fn rec_full_kv_only(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, pos0: usize, bt: u32, rope0: u32) {
-        let GMixer::Full {
-            k,
-            v,
-            k_norm,
-            kv,
-            idx,
-            ..
-        } = &l.mixer
-        else {
+        let GMixer::Full { k, v, k_norm, kv, idx, .. } = &l.mixer else {
             unreachable!()
         };
         let (_, _, _, n_kv, hd, n_rot) = self.cpu.dims();
@@ -1993,12 +1975,14 @@ impl Qwen4VkExec {
                         if let Some(l) = sh {
                             rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, bt);
                         }
-                        // Pre-quantize row 0 of `mixed` in this phase so `qmv_id_batch` hits `q8_cache`
+                        // Pre-quantize all `bt` rows of `mixed` in this phase so `qmv_id_batch` hits `q8_cache`
                         // after `fill_from(down)` without inserting a barrier that stalls the down copy.
                         if matches!(e.gate.ty, WType::Q4K | WType::Q6K | WType::IQ4XS)
                             || matches!(e.up.ty, WType::Q4K | WType::Q6K | WType::IQ4XS)
                         {
-                            rec.prequantize_q8_deferred(&b.mixed, 0, ne, 1);
+                            for t in 0..bt {
+                                rec.prequantize_q8_deferred(&b.mixed, (t * ne) as u64, ne, 1);
+                            }
                         }
                     },
                 );
@@ -2251,13 +2235,10 @@ impl Qwen4VkExec {
         }
         let mut collected_rows: Option<(usize, Vec<f32>)> = None;
         if let Some(from) = self.collect_from.filter(|&f| f < bt as usize) {
-            // Prefill tail for the MTP drafter: the residual rows `from..bt` of this chunk.
-            if self.rows_buf.is_none() {
-                self.rows_buf = Some(self.ctx.create_device_buffer((PB * hw * 4) as u64).map_err(be)?);
-            }
-            let rb = self.rows_buf.as_ref().unwrap();
+            // Prefill tail for the MTP drafter: copy the residual rows `from..bt` into `e_tmp` (dead after the
+            // layer loop), saving the 32 MiB a dedicated `rows_buf` would keep allocated.
             let cnt = bt as usize - from;
-            rec.copy(&self.b.res, (from * hw) as u64, rb, 0, (cnt * hw) as u32);
+            rec.copy(&self.b.res, (from * hw) as u64, &self.b.e_tmp, 0, (cnt * hw) as u32);
             rec.barrier();
             collected_rows = Some((cnt, vec![0f32; cnt * hw]));
         }
@@ -2286,8 +2267,8 @@ impl Qwen4VkExec {
             if self.want_h {
                 reads.push((&self.b.res, 0, bytemuck::cast_slice_mut(&mut self.h_last)));
             }
-            if let (Some((_, rows)), Some(rb)) = (&mut collected_rows, &self.rows_buf) {
-                reads.push((rb, 0, bytemuck::cast_slice_mut(rows)));
+            if let Some((_, rows)) = &mut collected_rows {
+                reads.push((&self.b.e_tmp, 0, bytemuck::cast_slice_mut(rows)));
             }
             rec.finish_and_read(&mut reads).map_err(be)?;
             if let Some((_, rows)) = collected_rows.take() {
@@ -2351,9 +2332,9 @@ impl Qwen4VkExec {
                 eprintln!("HID l2={:.4} {:?}", h.iter().map(|v| v * v).sum::<f32>().sqrt(), &h[..6]);
             }
         } else {
-            match (&mut collected_rows, &self.rows_buf) {
-                (Some((_, rows)), Some(rb)) => rec.finish_and_read(&mut [(rb, 0, bytemuck::cast_slice_mut(rows))]),
-                _ => rec.finish_and_wait(),
+            match &mut collected_rows {
+                Some((_, rows)) => rec.finish_and_read(&mut [(&self.b.e_tmp, 0, bytemuck::cast_slice_mut(rows))]),
+                None => rec.finish_and_wait(),
             }
             .map_err(be)?;
             if let Some((_, rows)) = collected_rows.take() {

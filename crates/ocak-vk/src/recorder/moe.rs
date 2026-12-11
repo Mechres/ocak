@@ -139,6 +139,8 @@ impl<'a> Recorder<'a> {
                     off_u32(slice_bytes),
                     per_slot as u32,
                 ];
+                let mut saved = std::mem::take(&mut self.q8_cache);
+                saved.retain(|e| e.0 != y.buf);
                 let q8 = self.ctx.q8_scratch;
                 self.dispatch_raw(
                     &self.ctx.pipelines.qmvqi[qi],
@@ -148,7 +150,8 @@ impl<'a> Recorder<'a> {
                     count,
                     1,
                 );
-                self.q8_cache = Some((x.buf, x_off, k, rows, q_off));
+                self.q8_cache = saved;
+                self.q8_cache_put((x.buf, x_off, k, rows, q_off));
                 return;
             }
         }
@@ -263,6 +266,8 @@ impl<'a> Recorder<'a> {
     ) {
         const CHUNKS: u32 = 32;
         let pc = [gu_vec4, dn_vec4, CHUNKS];
+        let mut saved = std::mem::take(&mut self.q8_cache);
+        saved.retain(|e| e.0 != dst_gu.buf && e.0 != dst_dn.buf);
         self.dispatch_raw(
             &self.ctx.pipelines.moe_cache_fill,
             &[misses.buf, src_gu.buf, dst_gu.buf, src_dn.buf, dst_dn.buf],
@@ -271,6 +276,7 @@ impl<'a> Recorder<'a> {
             CHUNKS,
             1,
         );
+        self.q8_cache = saved;
     }
 
     /// Grouped tiled matmul. For each group g (expert or head), multiplies weight slice
@@ -335,7 +341,7 @@ impl<'a> Recorder<'a> {
                         n_groups,
                         cols.div_ceil(QMMQG_BN),
                     );
-                    self.q8_cache = Some((x.buf, x_off, k, x_rows, q_off));
+                    self.q8_cache_put((x.buf, x_off, k, x_rows, q_off));
                     return true;
                 }
             }

@@ -1878,7 +1878,7 @@ fn vk_qmm_int8_matches_qmv() {
             rec.set_defer_barriers(true);
             assert!(rec.qmm_int8(wt, &bw, 0, &bx, 0, &by_a, 0, k as u32, m as u32, batch as u32));
             // A second matmul on the same X reuses the quantized activations.
-            assert!(rec.q8_cache.is_some());
+            assert!(!rec.q8_cache.is_empty());
             assert!(rec.qmm_int8(wt, &bw, 0, &bx, 0, &by_b, 0, k as u32, m as u32, batch as u32));
             rec.barrier();
             for b in 0..batch {

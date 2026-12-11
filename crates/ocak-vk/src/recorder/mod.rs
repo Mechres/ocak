@@ -14,10 +14,10 @@ pub struct Recorder<'a> {
     pub(crate) scratch_cursor: u64,
     pub(crate) attn_split: bool,
     pub(crate) q8_cursor: u64,
-    /// Last int8-quantized activation block, reusable by back-to-back integer-dot matmuls on the
-    /// same input: (x buffer, x_off, k, batch, q8 scratch byte offset). Any dispatch other than
-    /// such a matmul (or any copy / fill) clears it, since it might rewrite x.
-    pub(crate) q8_cache: Option<(vk::Buffer, u64, u32, u32, u64)>,
+    /// Recently int8-quantized activation blocks (up to 4 entries), reusable by back-to-back
+    /// integer-dot matmuls on the same input: (x buffer, x_off, k, batch, q8 scratch byte offset).
+    /// Any dispatch other than such a matmul (or any copy / fill) clears it, since it might rewrite x.
+    pub(crate) q8_cache: Vec<(vk::Buffer, u64, u32, u32, u64)>,
     pub(crate) mmq: bool,
     pub(crate) flash_attn: bool,
     /// Gemma 2 attention-logit soft-cap (`cap * tanh(score / cap)`); 0 disables it. Pushed to the plain and split
@@ -90,9 +90,30 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    #[inline]
+    pub(crate) fn q8_cache_get(&self, key: (vk::Buffer, u64, u32, u32)) -> Option<u64> {
+        self.q8_cache
+            .iter()
+            .find(|&&(b, o, kk, rr, _)| (b, o, kk, rr) == key)
+            .map(|&(_, _, _, _, q_off)| q_off)
+    }
+
+    #[inline]
+    pub(crate) fn q8_cache_put(&mut self, entry: (vk::Buffer, u64, u32, u32, u64)) {
+        let key = (entry.0, entry.1, entry.2, entry.3);
+        if let Some(slot) = self.q8_cache.iter_mut().find(|e| (e.0, e.1, e.2, e.3) == key) {
+            *slot = entry;
+            return;
+        }
+        if self.q8_cache.len() >= 4 {
+            self.q8_cache.remove(0);
+        }
+        self.q8_cache.push(entry);
+    }
+
     pub(crate) fn dispatch_raw(&mut self, pipe: &PipelineBundle, bufs: &[vk::Buffer], pc: &[u8], gx: u32, gy: u32, gz: u32) {
         debug_assert!(bufs.len() <= 16);
-        self.q8_cache = None;
+        self.q8_cache.clear();
         unsafe {
             let mut infos = [vk::DescriptorBufferInfo::default(); 16];
             for (i, &b) in bufs.iter().enumerate() {
@@ -204,7 +225,7 @@ impl<'a> Recorder<'a> {
                 &[],
             );
         }
-        self.q8_cache = None;
+        self.q8_cache.clear();
         Ok(())
     }
 
@@ -215,7 +236,7 @@ impl<'a> Recorder<'a> {
             return;
         }
         assert!(dst_off.is_multiple_of(4) && data.len().is_multiple_of(4) && dst_off + data.len() as u64 <= dst.size);
-        self.q8_cache = None;
+        self.q8_cache.clear();
         unsafe {
             let pre = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)

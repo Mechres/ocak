@@ -232,7 +232,7 @@ impl<'a> Recorder<'a> {
         if bytes == 0 {
             return; // a zero-size vkCmdCopyBuffer region is invalid (VUID-VkBufferCopy-size-01988)
         }
-        self.q8_cache = None;
+        self.q8_cache.clear();
         unsafe {
             let pre = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
@@ -264,7 +264,7 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn zero_buf(&mut self, dst: &Buffer) {
-        self.q8_cache = None;
+        self.q8_cache.clear();
         unsafe {
             let pre = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
