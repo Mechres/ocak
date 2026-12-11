@@ -169,6 +169,20 @@ task (fix a planted bug, add a function with tests) passed with IQ3_XXS; IQ3_XXS
 UD-IQ4_XS is the better default for a 12 GB card (about 25% faster than Q4_K_M at almost the same speed as IQ3_XXS),
 UD-IQ3_XXS for 8 GB and below.
 
+## Nanbeige4.3-3B and MiniCPM5-15B-A2.5B (Vulkan, Dec 2026)
+
+Measured on 2026-12-11 at ocak `d0b2e94` against upstream llama.cpp `7bc9394` (`-DGGML_VULKAN=ON`, `GGML_NATIVE=ON`),
+same RX 6700 XT and method (`pp512` / `tg128`, 3 repetitions, speculation off):
+
+| Model (file) | Size | pp512 llama.cpp | pp512 ocak | tg128 llama.cpp | tg128 ocak |
+|---|---:|---:|---:|---:|---:|
+| Nanbeige4.3-3B-Q4_K_M (`nanbeige`, 22x2 looped) | 2.60 GiB | 1107 | 1179 (+6.5%) | 76.5 | 69.2 (-9.5%) |
+| MiniCPM5-15B-A2.5B-Q4_K_M (`minicpm5_moe`, 160x16+1) | 8.49 GiB | 1932 | 1698 (-12.1%) | 166.7 | 133.6 (-19.9%) |
+
+Note that `llama-bench -p 512 -n 128` times `tg128` from depth 0, while `ocak bench` times `tg128` right after the
+512-token prompt. On MiniCPM5-15B-A2.5B, ocak's remaining decode gap is largely Q4_K `qmv_id_batch` (float-dequant
+indexed matvec across 16 small `n_ff_exp = 512` experts) versus llama.cpp's int8-dot MoE decode path.
+
 ## Not compared
 
 - **Xing and Inkling (MoE with experts in host memory)**: the llama.cpp build available for Xing
