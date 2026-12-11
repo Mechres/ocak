@@ -53,7 +53,7 @@ Qwen3-ASR-1.7B transcribes a short clip in about 1.5 s end to end.
 | Ornith-1.5-9B Q4_K_M | 977 | 75 | 98% |
 | Ternary-Bonsai-2.5-27B PTQ1_0 | 297 | 25 | 100% |
 | Qwen3.8-27B UD-IQ2_S | 303 | 30 | |
-| MiniCPM5-15B-A2.5B Q4_K_M | 1169 | 101 | |
+| MiniCPM5-15B-A2.5B Q4_K_M | 1176 | 106 | |
 | RVN IQ2_S | 275 | 50 | 100% |
 | Qwen3.8-27B i1-Q2_K | 287 | 27 (43 with MTP) | see note |
 | Xing4.0-29B-A4B IQ3_XXS | 158 | 23 | |

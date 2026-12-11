@@ -104,6 +104,7 @@ struct HipMoe {
     g_slice: u64,
     u_slice: u64,
     d_slice: u64,
+    cache: Option<crate::expert_cache::HipExpertCache>,
 }
 
 struct HipLayer {
@@ -159,6 +160,10 @@ pub struct HipExec {
     top_w: HipBuffer,
     moe_list: HipBuffer,
     moe_tmp: HipBuffer,
+    cache_slot_ids: HipBuffer,
+    cache_misses: HipBuffer,
+    shexp_gate: HipBuffer,
+    shexp_up: HipBuffer,
     /// Gemma 4 per-layer embeddings: token table, per-layer slices of the model projection, its norm, scratch
     /// (`raw` `[tok][n_layer * d]`, `tmp` / `buf` `[layer][PREFILL_BATCH][d]`), and an all-ones weight for the
     /// unweighted V norm; dummies otherwise.
@@ -541,7 +546,25 @@ impl HipExec {
         } else {
             None
         };
-        let resident_layers = cfg.n_layer.saturating_sub(moe_gtt_layers);
+        let (resident_layers, cache_slots) = match &cfg.moe {
+            Some(m) if moe_gtt_layers > 0 => crate::expert_cache::plan(
+                true,
+                crate::expert_cache::TARGET_QWEN3_GEMMA4,
+                cfg.n_layer,
+                cfg.n_layer.saturating_sub(moe_gtt_layers),
+                m.n_expert,
+                m.n_used,
+                None,
+            ),
+            _ => (cfg.n_layer.saturating_sub(moe_gtt_layers), 0),
+        };
+        if cache_slots > 0 {
+            eprintln!(
+                "ocak: HIP expert cache: {} layers with {cache_slots} of {} experts in VRAM, {resident_layers} layers fully resident",
+                cfg.n_layer - resident_layers,
+                cfg.moe.as_ref().map_or(0, |m| m.n_expert)
+            );
+        }
 
         let mk_f32 = |elems: usize| -> Result<HipBuffer, EngineError> {
             ctx.alloc_buffer(elems.max(4) * 4).map_err(|e| EngineError::Backend(e.to_string()))
@@ -839,6 +862,11 @@ impl HipExec {
                         g_slice,
                         u_slice,
                         d_slice,
+                        cache: if gtt && cache_slots > 0 {
+                            crate::expert_cache::HipExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], m.n_expert, cache_slots)
+                        } else {
+                            None
+                        },
                     }),
                 )
             } else {
@@ -1140,6 +1168,10 @@ impl HipExec {
             top_w: mk_f32(cfg.moe.map_or(4, |m| pb * m.n_used))?,
             moe_list: mk_f32(cfg.moe.map_or(4, |m| m.n_expert * (pb * m.n_used + 1)))?,
             moe_tmp: mk_f32(cfg.moe.map_or(4, |m| pb * m.n_used * cfg.n_embd))?,
+            cache_slot_ids: mk_f32(crate::expert_cache::MAX_IDS)?,
+            cache_misses: mk_f32(1 + 2 * crate::expert_cache::MAX_IDS)?,
+            shexp_gate: mk_f32(cfg.moe.map_or(4, |m| m.n_ff_shexp))?,
+            shexp_up: mk_f32(cfg.moe.map_or(4, |m| m.n_ff_shexp))?,
             layers,
             embd,
             out_norm,
@@ -1703,7 +1735,7 @@ impl HipExec {
             }
 
             if let Some(moe) = &l.moe {
-                self.record_moe_decode(s, sb, l, moe)?;
+                self.record_moe_decode(s, sb, sc, l, moe)?;
             } else {
                 if l.gate.hadamard || l.up.hadamard {
                     self.hadamard_q8(s, &self.xn, ne, 1, None)?;
@@ -2428,11 +2460,27 @@ impl HipExec {
 
     /// Single-token MoE FFN (`minicpm5_moe`, `qwen3moe`): router + top-k + `sdot4` indexed expert matvecs + optional shared expert.
     /// Expects `self.xn` and its Q8 quantization (`self.xq`/`self.xsc`) to hold the FFN-normed hidden state; writes `self.o`.
-    fn record_moe_decode(&self, s: &HipStream, sb: &HipStream, l: &HipLayer, moe: &HipMoe) -> Result<(), ocak_hip::HipError> {
+    fn record_moe_decode(
+        &self,
+        s: &HipStream,
+        sb: &HipStream,
+        sc: &HipStream,
+        l: &HipLayer,
+        moe: &HipMoe,
+    ) -> Result<(), ocak_hip::HipError> {
         let m = self.cfg.moe.as_ref().expect("moe config");
         let moe_ops = self.moe_ops.as_ref().expect("moe_ops");
         let tbl = self.iq_tbl.as_ref().expect("iq_tbl");
         let (ne, n_exp, n_used, n_ffe) = (self.cfg.n_embd as u32, m.n_expert as u32, m.n_used as u32, m.n_ff_exp as u32);
+
+        // Overlap shared-expert gate/up on stream_c while router + routed experts run on s/sb (all read self.xq/xsc).
+        if let Some([sg, su, _]) = &moe.shexp {
+            self.ev_fork.record(s)?;
+            sc.wait_event(&self.ev_fork)?;
+            self.qmv(sg, sc, &self.xn, &self.shexp_gate)?;
+            self.qmv(su, sc, &self.xn, &self.shexp_up)?;
+            self.ev_join_c.record(sc)?;
+        }
 
         self.qmv(&moe.router, s, &self.xn, &self.router_logits)?;
         if m.sigmoid {
@@ -2457,16 +2505,38 @@ impl HipExec {
             moe_ops.moe_topk_softmax(s, &self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, 1)?;
         }
 
+        let cached = moe
+            .cache
+            .as_ref()
+            .filter(|c| n_used <= c.slots && (n_used as usize) <= crate::expert_cache::MAX_IDS);
+        if let Some(cache) = cached {
+            cache.record(
+                s,
+                moe_ops,
+                &self.top_ids,
+                &self.cache_slot_ids,
+                &self.cache_misses,
+                n_used,
+                n_exp,
+                &[&l.gate.buf, &l.up.buf, &l.down.buf],
+                &[moe.g_slice, moe.u_slice, moe.d_slice],
+            )?;
+        }
+        let (ids_buf, g_buf, u_buf, d_buf) = match cached {
+            Some(c) => (&self.cache_slot_ids, &c.bufs[0], &c.bufs[1], &c.bufs[2]),
+            None => (&self.top_ids, &*l.gate.buf, &*l.up.buf, &*l.down.buf),
+        };
+
         self.ev_fork.record(s)?;
         sb.wait_event(&self.ev_fork)?;
         if !moe_ops.qmv_id_q8_batch(
             s,
             l.gate.ty,
-            &l.gate.buf,
+            g_buf,
             &self.xq,
             &self.xsc,
             tbl,
-            &self.top_ids,
+            ids_buf,
             0,
             n_used,
             &self.gate,
@@ -2479,9 +2549,9 @@ impl HipExec {
             moe_ops.qmv_id_batch(
                 s,
                 l.gate.ty,
-                &l.gate.buf,
+                g_buf,
                 tbl,
-                &self.top_ids,
+                ids_buf,
                 0,
                 n_used,
                 &self.xn,
@@ -2497,11 +2567,11 @@ impl HipExec {
         if !moe_ops.qmv_id_q8_batch(
             sb,
             l.up.ty,
-            &l.up.buf,
+            u_buf,
             &self.xq,
             &self.xsc,
             tbl,
-            &self.top_ids,
+            ids_buf,
             0,
             n_used,
             &self.up,
@@ -2514,9 +2584,9 @@ impl HipExec {
             moe_ops.qmv_id_batch(
                 sb,
                 l.up.ty,
-                &l.up.buf,
+                u_buf,
                 tbl,
-                &self.top_ids,
+                ids_buf,
                 0,
                 n_used,
                 &self.xn,
@@ -2532,16 +2602,21 @@ impl HipExec {
         self.ev_join_b.record(sb)?;
         s.wait_event(&self.ev_join_b)?;
 
+        if moe.shexp.is_some() {
+            // Ensure stream_c finished reading self.xq/self.xsc before swiglu_q8 overwrites them.
+            s.wait_event(&self.ev_join_c)?;
+        }
+
         self.ops
             .swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, n_used * n_ffe)?;
         if !moe_ops.qmv_id_q8_batch(
             s,
             l.down.ty,
-            &l.down.buf,
+            d_buf,
             &self.xq,
             &self.xsc,
             tbl,
-            &self.top_ids,
+            ids_buf,
             0,
             n_used,
             &self.moe_tmp,
@@ -2554,9 +2629,9 @@ impl HipExec {
             moe_ops.qmv_id_batch(
                 s,
                 l.down.ty,
-                &l.down.buf,
+                d_buf,
                 tbl,
-                &self.top_ids,
+                ids_buf,
                 0,
                 n_used,
                 &self.act,
@@ -2571,17 +2646,9 @@ impl HipExec {
         }
         moe_ops.add_scaled_id(s, &self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, 1)?;
 
-        if let Some([sg, su, sd]) = &moe.shexp {
-            if sg.ty.uses_q8_act() || su.ty.uses_q8_act() {
-                self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, ne / 32)?;
-            }
-            self.ev_fork.record(s)?;
-            sb.wait_event(&self.ev_fork)?;
-            self.qmv(sg, s, &self.xn, &self.gate)?;
-            self.qmv(su, sb, &self.xn, &self.up)?;
-            self.ev_join_b.record(sb)?;
-            s.wait_event(&self.ev_join_b)?;
-            self.ops.swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, sg.m)?;
+        if let Some([sg, _, sd]) = &moe.shexp {
+            self.ops
+                .swiglu_q8(s, &self.shexp_gate, &self.shexp_up, &self.act, &self.xq, &self.xsc, sg.m)?;
             self.qmv(sd, s, &self.act, &self.moe_tmp)?;
             self.ops.add(s, &self.o, &self.moe_tmp, &self.o, ne)?;
         }

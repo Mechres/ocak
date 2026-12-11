@@ -424,6 +424,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
         })
+        .map(|e| if e == "none" { "off".to_string() } else { e })
         .filter(|e| matches!(e.as_str(), "xhigh" | "high" | "low" | "off"));
     let enable_thinking = effort.as_deref() != Some("off")
         && req
