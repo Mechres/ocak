@@ -594,8 +594,6 @@ async fn async_main() -> Result<()> {
                     "Inkling-2-Mini-UD-Q4_K_XL.gguf",
                 ]
                 .iter()
-                // Xing and Inkling have no HIP executor (they run on Vulkan).
-                .filter(|f| bk != BackendKind::Hip || !(f.starts_with("Xing") || f.starts_with("Inkling")))
                 .map(|f| models_dir.join(f))
                 .collect()
             };

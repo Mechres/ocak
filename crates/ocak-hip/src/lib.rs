@@ -982,7 +982,7 @@ mod tests {
         let stream = ctx.create_stream().unwrap();
         let mut rng = Lcg(4242);
 
-        // 1. moe_topk + moe_group
+        // 1. moe_topk + moe_group + moe_topk_softmax + edge cases (ties, NaN, -inf) + qmv_f32_wg
         let (n_exp, n_used, batch) = (16usize, 4usize, 6usize);
         let logits: Vec<f32> = (0..batch * n_exp).map(|_| rng.f() * 2.0).collect();
         let bias: Vec<f32> = (0..n_exp).map(|_| rng.f() * 0.2).collect();
@@ -1015,6 +1015,134 @@ mod tests {
         for b in 0..batch {
             let sum: f32 = wts[b * n_used..(b + 1) * n_used].iter().sum();
             assert!((sum - 1.5).abs() < 1e-4, "moe_topk weight sum {sum} != 1.5");
+            // Verify CPU exact top-k ids against GPU ballot topk.
+            let mut scored: Vec<(usize, f32)> = (0..n_exp)
+                .map(|e| {
+                    let p = 1.0f32 / (1.0f32 + (-logits[b * n_exp + e]).exp());
+                    (e, p + bias[e])
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let expected_ids: Vec<u32> = scored[..n_used].iter().map(|&(e, _)| e as u32).collect();
+            assert_eq!(ids[b * n_used..(b + 1) * n_used], expected_ids, "moe_topk ids mismatch batch {b}");
+        }
+
+        // Edge cases for moe_topk and moe_topk_softmax: ties, NaN, -inf, > 32 experts (160).
+        let (ne_edge, nu_edge) = (160usize, 16usize);
+        let mut lg_edge = vec![f32::NEG_INFINITY; ne_edge];
+        lg_edge[5] = f32::NAN;
+        lg_edge[40] = 2.5;
+        lg_edge[41] = 2.5; // tie: 40 must beat 41
+        lg_edge[100] = 3.0;
+        lg_edge[159] = 1.0;
+        let blog_e = ctx.buffer_from_slice(&lg_edge).unwrap();
+        let bbias_e = ctx.buffer_from_slice(&vec![0.0f32; ne_edge]).unwrap();
+        let bids_e = ctx.alloc_buffer(nu_edge * 4).unwrap();
+        let bwts_e = ctx.alloc_buffer(nu_edge * 4).unwrap();
+        moe.moe_topk_softmax(&stream, &blog_e, &bids_e, &bwts_e, ne_edge as u32, nu_edge as u32, 1.0, 1)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut got_ids_e = vec![0u32; nu_edge];
+        bids_e.download(bytemuck::cast_slice_mut(&mut got_ids_e)).unwrap();
+        // 100 (3.0), 40 (2.5), 41 (2.5), 159 (1.0) come first; remaining -inf entries beat NaN (5), excluding 5 from top 16.
+        assert_eq!(
+            &got_ids_e[..4],
+            &[100, 40, 41, 159],
+            "softmax topk ties/order mismatch: {got_ids_e:?}"
+        );
+        assert!(!got_ids_e.contains(&5), "NaN expert must rank after -inf: {got_ids_e:?}");
+
+        moe.moe_topk(
+            &stream,
+            &blog_e,
+            &bbias_e,
+            &bids_e,
+            &bwts_e,
+            ne_edge as u32,
+            nu_edge as u32,
+            true,
+            true,
+            1.0,
+            1,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        bids_e.download(bytemuck::cast_slice_mut(&mut got_ids_e)).unwrap();
+        assert_eq!(
+            &got_ids_e[..4],
+            &[100, 40, 41, 159],
+            "sigmoid topk ties/order mismatch: {got_ids_e:?}"
+        );
+        assert!(!got_ids_e.contains(&5), "sigmoid NaN expert must rank after -inf: {got_ids_e:?}");
+
+        // Cross-warp NaN-vs--inf and NaN-vs-NaN tiebreak (64 experts, top 4, only expert 45 is finite/-inf).
+        let mut lg_nan = vec![f32::NAN; 64];
+        lg_nan[45] = f32::NEG_INFINITY;
+        let blog_nan = ctx.buffer_from_slice(&lg_nan).unwrap();
+        let bbias_nan = ctx.buffer_from_slice(&vec![0.0f32; 64]).unwrap();
+        let bids_nan = ctx.alloc_buffer(4 * 4).unwrap();
+        let bwts_nan = ctx.alloc_buffer(4 * 4).unwrap();
+        moe.moe_topk_softmax(&stream, &blog_nan, &bids_nan, &bwts_nan, 64, 4, 1.0, 1)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut got_nan = [0u32; 4];
+        bids_nan.download(bytemuck::cast_slice_mut(&mut got_nan)).unwrap();
+        assert_eq!(got_nan, [45, 0, 1, 2], "softmax -inf must beat cross-warp NaNs: {got_nan:?}");
+        moe.moe_topk(&stream, &blog_nan, &bbias_nan, &bids_nan, &bwts_nan, 64, 4, true, true, 1.0, 1)
+            .unwrap();
+        stream.synchronize().unwrap();
+        bids_nan.download(bytemuck::cast_slice_mut(&mut got_nan)).unwrap();
+        assert_eq!(got_nan, [45, 0, 1, 2], "sigmoid -inf must beat cross-warp NaNs: {got_nan:?}");
+
+        // Softmax weight check on clean random logits (160 experts, 16 used).
+        let (ne_sm, nu_sm, b_sm) = (160usize, 16usize, 4usize);
+        let lg_sm: Vec<f32> = (0..b_sm * ne_sm).map(|_| rng.f() * 3.0).collect();
+        let blog_sm = ctx.buffer_from_slice(&lg_sm).unwrap();
+        let bids_sm = ctx.alloc_buffer(b_sm * nu_sm * 4).unwrap();
+        let bwts_sm = ctx.alloc_buffer(b_sm * nu_sm * 4).unwrap();
+        moe.moe_topk_softmax(&stream, &blog_sm, &bids_sm, &bwts_sm, ne_sm as u32, nu_sm as u32, 2.0, b_sm as u32)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut sm_ids = vec![0u32; b_sm * nu_sm];
+        let mut sm_wts = vec![0f32; b_sm * nu_sm];
+        bids_sm.download(bytemuck::cast_slice_mut(&mut sm_ids)).unwrap();
+        bwts_sm.download(bytemuck::cast_slice_mut(&mut sm_wts)).unwrap();
+        for b in 0..b_sm {
+            let mut scored: Vec<(usize, f32)> = (0..ne_sm).map(|e| (e, lg_sm[b * ne_sm + e])).collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let exp_ids: Vec<u32> = scored[..nu_sm].iter().map(|&(e, _)| e as u32).collect();
+            assert_eq!(sm_ids[b * nu_sm..(b + 1) * nu_sm], exp_ids);
+            let sum: f32 = sm_wts[b * nu_sm..(b + 1) * nu_sm].iter().sum();
+            assert!((sum - 2.0).abs() < 1e-4, "moe_topk_softmax sum {sum} != 2.0");
+        }
+
+        // qmv_f32_wg parity (batch 1 and batch 3)
+        let (wk, wm) = (2048usize, 64usize);
+        let rw: Vec<f32> = (0..wm * wk).map(|_| rng.f()).collect();
+        let b_rw = ctx.buffer_from_slice(&rw).unwrap();
+        for wbatch in [1usize, 3usize] {
+            let rx: Vec<f32> = (0..wbatch * wk).map(|_| rng.f()).collect();
+            let b_rx = ctx.buffer_from_slice(&rx).unwrap();
+            let b_ry = ctx.alloc_buffer(wbatch * wm * 4).unwrap();
+            moe.qmv_f32_wg(&stream, &b_rw, &b_rx, &b_ry, wk as u32, wm as u32, wbatch as u32)
+                .unwrap();
+            stream.synchronize().unwrap();
+            let mut y_got = vec![0f32; wbatch * wm];
+            b_ry.download(bytemuck::cast_slice_mut(&mut y_got)).unwrap();
+            for t in 0..wbatch {
+                for r in 0..wm {
+                    let ref_v: f32 = rw[r * wk..(r + 1) * wk]
+                        .iter()
+                        .zip(&rx[t * wk..(t + 1) * wk])
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    assert!(
+                        (y_got[t * wm + r] - ref_v).abs() < 1e-2,
+                        "qmv_f32_wg batch={wbatch} t={t} r={r}: got={} ref={ref_v}",
+                        y_got[t * wm + r]
+                    );
+                }
+            }
         }
 
         // 2. qmv_id_batch + qmm_grouped + sdot4 q8 variants (IQ3_XXS, IQ3_S, NVFP4, Q4_K, Q6_K, Q8_0)

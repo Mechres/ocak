@@ -39,78 +39,83 @@ void moe_topk_f32(
     u32 norm_w,
     float scale
 ) {
-    __shared__ float sb[256];
     __shared__ float sp[256];
-    __shared__ u32   used[256];
     __shared__ float wv[8];
     __shared__ u32   wi[8];
-    __shared__ u32   wok[8];
+    __shared__ u32   wk[8];
+    __shared__ u32   best_idx;
     __shared__ float sel_p[256];
     u32 b = blockIdx.y;
     u32 e = threadIdx.x;
-    u32 warp = e >> 5;
-    u32 lane = e & 31u;
+    u32 ws = (u32)warpSize;
+    u32 warp = e / ws;
+    u32 lane = e & (ws - 1u);
+    u32 nwarps = 256u / ws;
     u32 lg_off = b * n_exp;
     u32 out_off = b * n_used;
-    if (e < n_exp) {
+    bool alive = e < n_exp;
+    float v = 0.0f;
+    if (alive) {
         float p = 1.0f / (1.0f + expf(-logits[lg_off + e]));
+        v = p + ((has_bias != 0u) ? bias[e] : 0.0f);
         sp[e] = p;
-        sb[e] = p + ((has_bias != 0u) ? bias[e] : 0.0f);
-        used[e] = 0u;
-    } else {
-        used[e] = 1u;
     }
-    lds_barrier();
 
-    // Iterative O(n_used * log2(256)) parallel selection preserving exact tie & NaN semantics:
-    // finite values always beat NaN; ties and NaN-vs-NaN break to the lowest index.
-    auto topk_better = [](float av, u32 ai, bool a_ok, bool a_nan, float bv, u32 bi, bool b_ok, bool b_nan) -> bool {
-        if (!a_ok) return false;
-        if (!b_ok) return true;
-        if (!a_nan && b_nan) return true;
-        if (a_nan && !b_nan) return false;
-        if (a_nan && b_nan) return ai < bi;
-        return (av > bv) || (av == bv && ai < bi);
-    };
-
+    // Iterative wave-max + __ballot selection preserving exact tie & NaN semantics:
+    // finite/-inf values always beat NaN; ties and NaN-vs-NaN break to the lowest index.
     for (u32 k = 0u; k < n_used; k++) {
-        bool ok = (e < n_exp) && (used[e] == 0u);
-        float v = ok ? sb[e] : 0.0f;
-        bool vn = ok ? (((__float_as_uint(v) & 0x7FFFFFFFu) > 0x7F800000u)) : true;
-        u32 idx = e;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor(v, off, 32);
-            u32 oi = __shfl_xor(idx, off, 32);
-            bool ook = __shfl_xor((int)ok, off, 32) != 0;
-            bool ovn = __shfl_xor((int)vn, off, 32) != 0;
-            if (topk_better(ov, oi, ook, ovn, v, idx, ok, vn)) {
-                v = ov; idx = oi; ok = ook; vn = ovn;
+        unsigned long long any_alive = __ballot(alive);
+        u32 widx = 0xFFFFFFFFu;
+        float smax = 0.0f;
+        u32 wkind = 0u;
+        if (any_alive != 0ULL) {
+            bool is_num = alive && !is_nan_f32(v);
+            unsigned long long any_num = __ballot(is_num);
+            if (any_num != 0ULL) {
+                u32 first_lane = (u32)(__ffsll((unsigned long long int)any_num) - 1);
+                float fallback = __shfl(v, (int)first_lane, (int)ws);
+                float cur = is_num ? v : fallback;
+                smax = cur;
+                for (int off = (int)(ws >> 1); off > 0; off >>= 1) {
+                    smax = fmaxf(smax, __shfl_xor(smax, off, (int)ws));
+                }
+                unsigned long long eq = __ballot(is_num && cur == smax);
+                widx = warp * ws + (u32)(__ffsll((unsigned long long int)eq) - 1);
+                wkind = 2u;
+            } else {
+                widx = warp * ws + (u32)(__ffsll((unsigned long long int)any_alive) - 1);
+                wkind = 1u;
             }
         }
         if (lane == 0u) {
-            wv[warp] = v;
-            wi[warp] = idx;
-            wok[warp] = (ok ? 1u : 0u) | (vn ? 2u : 0u);
+            wv[warp] = smax;
+            wi[warp] = widx;
+            wk[warp] = wkind;
         }
         lds_barrier();
         if (e == 0u) {
-            float mv = wv[0];
-            u32 mi = wi[0];
-            bool mok = (wok[0] & 1u) != 0u;
-            bool mnan = (wok[0] & 2u) != 0u;
-            for (u32 w = 1u; w < 8u; w++) {
-                bool cok = (wok[w] & 1u) != 0u;
-                bool cnan = (wok[w] & 2u) != 0u;
-                if (topk_better(wv[w], wi[w], cok, cnan, mv, mi, mok, mnan)) {
-                    mv = wv[w]; mi = wi[w]; mok = cok; mnan = cnan;
+            float mv = 0.0f;
+            u32 mi = 0xFFFFFFFFu;
+            u32 mk = 0u;
+            for (u32 w = 0u; w < nwarps; w++) {
+                u32 ck = wk[w];
+                if (ck == 0u) continue;
+                u32 ci = wi[w];
+                float cv = wv[w];
+                bool better = (ck > mk)
+                    || (ck == mk && ((ck == 2u) ? ((cv > mv) || (cv == mv && ci < mi)) : (ci < mi)));
+                if (better) {
+                    mk = ck;
+                    mv = cv;
+                    mi = ci;
                 }
             }
-            used[mi] = 1u;
+            best_idx = mi;
             ids[out_off + k] = mi;
             sel_p[k] = sp[mi];
         }
         lds_barrier();
+        if (e == best_idx) alive = false;
     }
 
     if (e < n_used) {
@@ -130,73 +135,80 @@ void moe_topk_softmax_f32(
     u32 n_used,
     float scale
 ) {
-    __shared__ float sb[256];
-    __shared__ u32   used[256];
+    __shared__ float sl[256];
     __shared__ float wv[8];
     __shared__ u32   wi[8];
-    __shared__ u32   wok[8];
+    __shared__ u32   wk[8];
+    __shared__ u32   best_idx;
     __shared__ float sel_lg[256];
     u32 b = blockIdx.y;
     u32 e = threadIdx.x;
-    u32 warp = e >> 5;
-    u32 lane = e & 31u;
+    u32 ws = (u32)warpSize;
+    u32 warp = e / ws;
+    u32 lane = e & (ws - 1u);
+    u32 nwarps = 256u / ws;
     u32 lg_off = b * n_exp;
     u32 out_off = b * n_used;
-    if (e < n_exp) {
-        sb[e] = logits[lg_off + e];
-        used[e] = 0u;
-    } else {
-        used[e] = 1u;
+    bool alive = e < n_exp;
+    float v = 0.0f;
+    if (alive) {
+        v = logits[lg_off + e];
+        sl[e] = v;
     }
-    lds_barrier();
-
-    auto topk_better = [](float av, u32 ai, bool a_ok, bool a_nan, float bv, u32 bi, bool b_ok, bool b_nan) -> bool {
-        if (!a_ok) return false;
-        if (!b_ok) return true;
-        if (!a_nan && b_nan) return true;
-        if (a_nan && !b_nan) return false;
-        if (a_nan && b_nan) return ai < bi;
-        return (av > bv) || (av == bv && ai < bi);
-    };
 
     for (u32 k = 0u; k < n_used; k++) {
-        bool ok = (e < n_exp) && (used[e] == 0u);
-        float v = ok ? sb[e] : 0.0f;
-        bool vn = ok ? (((__float_as_uint(v) & 0x7FFFFFFFu) > 0x7F800000u)) : true;
-        u32 idx = e;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor(v, off, 32);
-            u32 oi = __shfl_xor(idx, off, 32);
-            bool ook = __shfl_xor((int)ok, off, 32) != 0;
-            bool ovn = __shfl_xor((int)vn, off, 32) != 0;
-            if (topk_better(ov, oi, ook, ovn, v, idx, ok, vn)) {
-                v = ov; idx = oi; ok = ook; vn = ovn;
+        unsigned long long any_alive = __ballot(alive);
+        u32 widx = 0xFFFFFFFFu;
+        float smax = 0.0f;
+        u32 wkind = 0u;
+        if (any_alive != 0ULL) {
+            bool is_num = alive && !is_nan_f32(v);
+            unsigned long long any_num = __ballot(is_num);
+            if (any_num != 0ULL) {
+                u32 first_lane = (u32)(__ffsll((unsigned long long int)any_num) - 1);
+                float fallback = __shfl(v, (int)first_lane, (int)ws);
+                float cur = is_num ? v : fallback;
+                smax = cur;
+                for (int off = (int)(ws >> 1); off > 0; off >>= 1) {
+                    smax = fmaxf(smax, __shfl_xor(smax, off, (int)ws));
+                }
+                unsigned long long eq = __ballot(is_num && cur == smax);
+                widx = warp * ws + (u32)(__ffsll((unsigned long long int)eq) - 1);
+                wkind = 2u;
+            } else {
+                widx = warp * ws + (u32)(__ffsll((unsigned long long int)any_alive) - 1);
+                wkind = 1u;
             }
         }
         if (lane == 0u) {
-            wv[warp] = v;
-            wi[warp] = idx;
-            wok[warp] = (ok ? 1u : 0u) | (vn ? 2u : 0u);
+            wv[warp] = smax;
+            wi[warp] = widx;
+            wk[warp] = wkind;
         }
         lds_barrier();
         if (e == 0u) {
-            float mv = wv[0];
-            u32 mi = wi[0];
-            bool mok = (wok[0] & 1u) != 0u;
-            bool mnan = (wok[0] & 2u) != 0u;
-            for (u32 w = 1u; w < 8u; w++) {
-                bool cok = (wok[w] & 1u) != 0u;
-                bool cnan = (wok[w] & 2u) != 0u;
-                if (topk_better(wv[w], wi[w], cok, cnan, mv, mi, mok, mnan)) {
-                    mv = wv[w]; mi = wi[w]; mok = cok; mnan = cnan;
+            float mv = 0.0f;
+            u32 mi = 0xFFFFFFFFu;
+            u32 mk = 0u;
+            for (u32 w = 0u; w < nwarps; w++) {
+                u32 ck = wk[w];
+                if (ck == 0u) continue;
+                u32 ci = wi[w];
+                float cv = wv[w];
+                bool better = (ck > mk)
+                    || (ck == mk && ((ck == 2u) ? ((cv > mv) || (cv == mv && ci < mi)) : (ci < mi)));
+                if (better) {
+                    mk = ck;
+                    mv = cv;
+                    mi = ci;
                 }
             }
-            used[mi] = 1u;
+            best_idx = mi;
             ids[out_off + k] = mi;
-            sel_lg[k] = sb[mi];
+            sel_lg[k] = sl[mi];
         }
         lds_barrier();
+        if (e == best_idx) alive = false;
     }
 
     if (e < n_used) {
@@ -759,6 +771,51 @@ void qmv_f16_wg(
                 acc[t] = __fmaf_rn(w5, xc.y, acc[t]);
                 acc[t] = __fmaf_rn(w6, xc.z, acc[t]);
                 acc[t] = __fmaf_rn(w7, xc.w, acc[t]);
+            }
+        }
+    }
+    __shared__ float sm[4][8];
+    u32 lane = tid & 31u;
+    u32 sg = tid >> 5;
+    for (u32 t = 0u; t < batch; t++) {
+        float v = acc[t];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (lane == 0u) sm[t][sg] = v;
+    }
+    lds_barrier();
+    if (tid < batch) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) tot += sm[tid][j];
+        y[(u64)tid * m + row] = tot;
+    }
+}
+
+// Wide F32 matvec (1..4 tokens): one 256-thread block per output row, 128-bit float4 loads.
+// For F32 MoE router matrices with long k and few rows (e.g. 160 x 2048).
+extern "C" __global__ __launch_bounds__(256)
+void qmv_f32_wg(
+    const float4* __restrict__ w4,
+    const float4* __restrict__ x4,
+    float* __restrict__ y,
+    u32 k, u32 m, u32 batch
+) {
+    u32 tid = threadIdx.x;
+    u32 row = blockIdx.x;
+    u32 nv = k >> 2; // float4 (4 f32) per row
+    const float4* wr = w4 + (u64)row * nv;
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (u32 i = tid; i < nv; i += 256u) {
+        float4 wv = wr[i];
+        #pragma unroll
+        for (u32 t = 0u; t < 4u; t++) {
+            if (t < batch) {
+                float4 xv = x4[(u64)t * nv + i];
+                acc[t] = __fmaf_rn(wv.x, xv.x, acc[t]);
+                acc[t] = __fmaf_rn(wv.y, xv.y, acc[t]);
+                acc[t] = __fmaf_rn(wv.z, xv.z, acc[t]);
+                acc[t] = __fmaf_rn(wv.w, xv.w, acc[t]);
             }
         }
     }
@@ -1631,6 +1688,130 @@ void qmvid_q8_nvfp4_b32(
         for (u32 blk = tid; blk < kblocks; blk += 32u) {
             u32 q[8]; float d0, d1;
             dqi32_moe_nvfp4(w32, rb, blk, q, d0, d1);
+            u32x4 xa = xq4[(xb0 + blk) * 2u];
+            u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+            i32 i0 = sdot4_zero(q[0], xa.x);
+            i0 = sdot4(q[1], xa.y, i0); i0 = sdot4(q[2], xa.z, i0); i0 = sdot4(q[3], xa.w, i0);
+            i32 i1 = sdot4_zero(q[4], xc.x);
+            i1 = sdot4(q[5], xc.y, i1); i1 = sdot4(q[6], xc.z, i1); i1 = sdot4(q[7], xc.w, i1);
+            acc = __fmaf_rn(xsc[xb0 + blk].x, __fmaf_rn(d0, (float)i0, d1 * (float)i1), acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+}
+
+__device__ __forceinline__ void dqi32_moe_q4_k(
+    const u32* __restrict__ w32, u32 rb, u32 blk, u32 q[8], float& d, float& mn
+) {
+    u32 b = rb + (blk >> 3) * 144u;
+    u32 j = blk & 7u;
+    u32 dd = w32[b >> 2];
+    float d0 = f16_bits_to_f32((u16)(dd & 0xFFFFu));
+    float dm = f16_bits_to_f32((u16)(dd >> 16));
+    u32 s0 = w32[(b >> 2) + 1u];
+    u32 s1 = w32[(b >> 2) + 2u];
+    u32 s2 = w32[(b >> 2) + 3u];
+    u32 sc, m;
+    if (j < 4u) {
+        u32 sh = j * 8u;
+        sc = (s0 >> sh) & 63u;
+        m  = (s1 >> sh) & 63u;
+    } else {
+        u32 sh = (j - 4u) * 8u;
+        u32 b2 = (s2 >> sh) & 0xFFu;
+        sc = (b2 & 0xFu) | (((s0 >> (sh + 6u)) & 3u) << 4);
+        m  = (b2 >> 4)   | (((s1 >> (sh + 6u)) & 3u) << 4);
+    }
+    d = d0 * (float)sc;
+    mn = dm * (float)m;
+    u32 sh = (j & 1u) * 4u;
+    u32 qo = (b + 16u + (j >> 1) * 32u) >> 2;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        q[i] = (w32[qo + i] >> sh) & 0x0F0F0F0Fu;
+    }
+}
+
+__device__ __forceinline__ void dqi32_moe_q6_k(
+    const u32* __restrict__ w32, u32 rb, u32 blk, u32 q[8], float& d0_out, float& d1_out
+) {
+    u32 b = rb + (blk >> 3) * 210u;
+    u32 j = blk & 7u;
+    u32 half_ = j >> 2;
+    u32 g = j & 3u;
+    u32 qlo = b + half_ * 64u + (g & 1u) * 32u;
+    u32 qho = b + 128u + half_ * 32u;
+    u32 sl = (g >> 1) * 4u;
+    u32 sh = g * 2u;
+    float dbase = f16at(w32, b + 208u);
+    u32 sc_off = b + 192u + half_ * 8u + 2u * g;
+    u32 sc2 = (w32[sc_off >> 2] >> ((sc_off & 2u) << 3)) & 0xFFFFu;
+    d0_out = dbase * (float)(i8)(sc2 & 0xFFu);
+    d1_out = dbase * (float)(i8)(sc2 >> 8);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        u32 lo = bytes4(w32, qlo + i * 4u);
+        u32 hi = bytes4(w32, qho + i * 4u);
+        u32 u = ((lo >> sl) & 0x0F0F0F0Fu) | (((hi >> sh) & 0x03030303u) << 4);
+        q[i] = sub_bytes(u, 0x20202020u);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void qmvid_q8_q4_k_b32(
+    const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
+    float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ ids,
+    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk
+) {
+    (void)tbl;
+    u32 tid = threadIdx.x;
+    u32 row = blockIdx.x * 4u + threadIdx.y;
+    u32 s = blockIdx.y;
+    float acc = 0.0f;
+    if (row < m) {
+        const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+        u32 rb = row * row_bytes;
+        u32 kblocks = k >> 5;
+        u32 xb0 = s * x_stride_blk;
+        for (u32 blk = tid; blk < kblocks; blk += 32u) {
+            u32 q[8]; float d, mn;
+            dqi32_moe_q4_k(w32, rb, blk, q, d, mn);
+            u32x4 xa = xq4[(xb0 + blk) * 2u];
+            u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+            i32 sd = sdot4_zero(q[0], xa.x);
+            sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+            sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+            f32x4 xs = xsc[xb0 + blk];
+            acc = __fmaf_rn(d * xs.x, (float)sd, acc);
+            acc = __fmaf_rn(-mn, xs.y + xs.z, acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void qmvid_q8_q6_k_b32(
+    const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
+    float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ ids,
+    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk
+) {
+    (void)tbl;
+    u32 tid = threadIdx.x;
+    u32 row = blockIdx.x * 4u + threadIdx.y;
+    u32 s = blockIdx.y;
+    float acc = 0.0f;
+    if (row < m) {
+        const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+        u32 rb = row * row_bytes;
+        u32 kblocks = k >> 5;
+        u32 xb0 = s * x_stride_blk;
+        for (u32 blk = tid; blk < kblocks; blk += 32u) {
+            u32 q[8]; float d0, d1;
+            dqi32_moe_q6_k(w32, rb, blk, q, d0, d1);
             u32x4 xa = xq4[(xb0 + blk) * 2u];
             u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
             i32 i0 = sdot4_zero(q[0], xa.x);
@@ -3130,6 +3311,7 @@ pub struct HipMoeOps {
     qmv_id_q8_0: HipFunction,
     qmv_id_iq4_nl: HipFunction,
     qmv_f16_wg: HipFunction,
+    qmv_f32_wg: HipFunction,
     qmm_grouped_any: HipFunction,
     qmmg_nvfp4: HipFunction,
     qmmg_nvfp4_x2: HipFunction,
@@ -3147,7 +3329,9 @@ pub struct HipMoeOps {
     qmvid_q8_iq3_s: HipFunction,
     qmvid_q8_q8_0: HipFunction,
     qmvid_q8_q6_k: HipFunction,
+    qmvid_q8_q6_k_b32: HipFunction,
     qmvid_q8_q4_k: HipFunction,
+    qmvid_q8_q4_k_b32: HipFunction,
     hc_sinkhorn_f32: HipFunction,
     hc_mix_f32: HipFunction,
     rope_yarn_mla_f32: HipFunction,
@@ -3193,6 +3377,7 @@ impl HipMoeOps {
             qmv_id_q8_0: module.function("qmv_id_q8_0")?,
             qmv_id_iq4_nl: module.function("qmv_id_iq4_nl")?,
             qmv_f16_wg: module.function("qmv_f16_wg")?,
+            qmv_f32_wg: module.function("qmv_f32_wg")?,
             qmm_grouped_any: module.function("qmm_grouped_any")?,
             qmmg_nvfp4: module.function("qmmg_nvfp4")?,
             qmmg_nvfp4_x2: module.function("qmmg_nvfp4_x2")?,
@@ -3210,7 +3395,9 @@ impl HipMoeOps {
             qmvid_q8_iq3_s: module.function("qmvid_q8_iq3_s")?,
             qmvid_q8_q8_0: module.function("qmvid_q8_q8_0")?,
             qmvid_q8_q6_k: module.function("qmvid_q8_q6_k")?,
+            qmvid_q8_q6_k_b32: module.function("qmvid_q8_q6_k_b32")?,
             qmvid_q8_q4_k: module.function("qmvid_q8_q4_k")?,
+            qmvid_q8_q4_k_b32: module.function("qmvid_q8_q4_k_b32")?,
             hc_sinkhorn_f32: module.function("hc_sinkhorn_f32")?,
             hc_mix_f32: module.function("hc_mix_f32")?,
             rope_yarn_mla_f32: module.function("rope_yarn_mla_f32")?,
@@ -3736,6 +3923,40 @@ impl HipMoeOps {
         unsafe { self.qmv_f16_wg.launch(stream, (m, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
+    /// Wide F32 matvec (1..4 tokens): one 256-thread block per output row, 128-bit `float4` loads.
+    pub fn qmv_f32_wg(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        if !k.is_multiple_of(4) {
+            return Err(HipError::InvalidArg(format!("qmv_f32_wg requires k % 4 == 0 (got {k})")));
+        }
+        if batch == 0 || batch > 4 {
+            return Err(HipError::InvalidArg(format!("qmv_f32_wg batch={batch} out of 1..=4")));
+        }
+        let mut wp = w.as_device_ptr();
+        let mut xp = x.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut km = k;
+        let mut mm = m;
+        let mut bt = batch;
+        let mut params: [*mut c_void; 6] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut km as *mut _ as *mut c_void,
+            &mut mm as *mut _ as *mut c_void,
+            &mut bt as *mut _ as *mut c_void,
+        ];
+        unsafe { self.qmv_f32_wg.launch(stream, (m, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
     pub fn qmm_grouped(
         &self,
         stream: &HipStream,
@@ -3946,6 +4167,20 @@ impl HipMoeOps {
             return unsafe {
                 self.qmvid_q8_iq3_xxs_b32
                     .launch(stream, (m.div_ceil(16), count, 1), (32, 16, 1), 0, &mut params)
+            }
+            .map(|_| true);
+        }
+        if ty == HipWType::Q4K && k.is_multiple_of(256) && slice_bytes.is_multiple_of(4) {
+            return unsafe {
+                self.qmvid_q8_q4_k_b32
+                    .launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params)
+            }
+            .map(|_| true);
+        }
+        if ty == HipWType::Q6K && k.is_multiple_of(256) && slice_bytes.is_multiple_of(4) {
+            return unsafe {
+                self.qmvid_q8_q6_k_b32
+                    .launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params)
             }
             .map(|_| true);
         }

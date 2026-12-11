@@ -799,6 +799,7 @@ mod tests {
     /// single path with prompt-lookup speculation must give the same greedy text as the plain single path.
     #[test]
     fn image_slots_match_single_path() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::{BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerParams};
         let home = std::env::var("HOME").unwrap_or_default();
         let dir = std::path::PathBuf::from(home).join("models/qwen3-vl-2b");

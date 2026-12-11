@@ -491,6 +491,37 @@ fn vk_matvec_batch_matches_single_bitwise() {
             );
         }
     }
+
+    // Wide float matrices with few rows (m <= 512, k >= 2048) use 1-WG-per-row kernels in chunks of 4;
+    // verify 6-slot decode matches 6x single-token decode bit for bit (Gemma 4 multi-slot parity).
+    let (wk, wm, wnb) = (2048usize, 256usize, 6usize);
+    let ya_w = c.create_device_buffer((wnb * wm * 4) as u64).unwrap();
+    let yb_w = c.create_device_buffer((wnb * wm * 4) as u64).unwrap();
+    for wt in [WType::F32, WType::F16, WType::BF16] {
+        let raw = rand_weights(wt, wk, wm, &mut rng);
+        let bw = c.create_device_buffer(raw.len() as u64).unwrap();
+        c.upload(&bw, 0, &raw).unwrap();
+        let mut rec = c.begin();
+        rec.qmm(wt, &bw, 0, &bx, 0, &ya_w, 0, wk as u32, wm as u32, wnb as u32);
+        rec.finish_and_wait().unwrap();
+        for t in 0..wnb {
+            let mut rec = c.begin();
+            rec.qmv(wt, &bw, 0, &bx, (t * wk) as u64, &yb_w, (t * wm) as u64, wk as u32, wm as u32);
+            rec.finish_and_wait().unwrap();
+        }
+        let mut a = vec![0f32; wnb * wm];
+        let mut b = vec![0f32; wnb * wm];
+        c.download(&ya_w, 0, bytemuck::cast_slice_mut(&mut a)).unwrap();
+        c.download(&yb_w, 0, bytemuck::cast_slice_mut(&mut b)).unwrap();
+        for i in 0..wnb * wm {
+            assert!(
+                a[i].to_bits() == b[i].to_bits(),
+                "wide {wt:?} batch {wnb} idx {i}: batch {} vs single {}",
+                a[i],
+                b[i]
+            );
+        }
+    }
 }
 
 #[test]

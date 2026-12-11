@@ -2452,6 +2452,15 @@ impl HipExec {
         }
     }
 
+    /// MoE router projection: uses wide 256-thread/row F32 matvec for long-K few-row routers (`<= 4` tokens).
+    fn router_proj(&self, s: &HipStream, moe_ops: &ocak_hip::HipMoeOps, router: &HipWeight, rows: u32) -> Result<(), ocak_hip::HipError> {
+        if rows <= 4 && router.ty == HipWType::F32 && router.k >= 2048 && router.k.is_multiple_of(4) && router.m <= 512 {
+            moe_ops.qmv_f32_wg(s, &router.buf, &self.xn, &self.router_logits, router.k, router.m, rows)
+        } else {
+            self.qmm(router, s, &self.xn, &self.router_logits, rows)
+        }
+    }
+
     /// Attention output projection (`wo`) of `rows` rows of `self.attn` into `self.o`.
     fn record_wo_batch(&self, s: &HipStream, wo: &HipWeight, rows: u32) -> Result<(), ocak_hip::HipError> {
         self.prep_act(s, wo, &self.attn, wo.k, rows)?;
@@ -2482,7 +2491,7 @@ impl HipExec {
             self.ev_join_c.record(sc)?;
         }
 
-        self.qmv(&moe.router, s, &self.xn, &self.router_logits)?;
+        self.router_proj(s, moe_ops, &moe.router, 1)?;
         if m.sigmoid {
             let (bias, has_bias) = match &moe.exp_probs_b {
                 Some(b) => (b, true),
@@ -2665,7 +2674,7 @@ impl HipExec {
         if moe.router.ty.uses_q8_act() || l.gate.ty.uses_q8_act() || l.up.ty.uses_q8_act() {
             self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, rows * ne / 32)?;
         }
-        self.qmm(&moe.router, s, &self.xn, &self.router_logits, rows)?;
+        self.router_proj(s, moe_ops, &moe.router, rows)?;
         if m.sigmoid {
             let (bias, has_bias) = match &moe.exp_probs_b {
                 Some(b) => (b, true),

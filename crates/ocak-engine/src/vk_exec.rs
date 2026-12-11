@@ -664,7 +664,8 @@ impl VkExec {
         }
         g.prefetch_background();
         let ctx = VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?;
-        let pb = if g.file_len() <= ctx.vram_bytes() / 2 {
+        let moe_fits_512 = cfg.moe.is_some() && moe_gtt_layers == 0 && g.file_len().saturating_add(2048 << 20) <= ctx.vram_bytes();
+        let pb = if g.file_len() <= ctx.vram_bytes() / 2 || moe_fits_512 {
             PREFILL_BATCH
         } else {
             PREFILL_BATCH_TIGHT

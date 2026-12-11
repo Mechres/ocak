@@ -171,18 +171,19 @@ UD-IQ3_XXS for 8 GB and below.
 
 ## Nanbeige4.3-3B and MiniCPM5-15B-A2.5B (Vulkan, Dec 2026)
 
-Measured on 2026-12-11 at ocak `d0b2e94` against upstream llama.cpp `7bc9394` (`-DGGML_VULKAN=ON`, `GGML_NATIVE=ON`),
-same RX 6700 XT and method (`pp512` / `tg128`, 3 repetitions, speculation off):
+Measured on 2026-12-11 against upstream llama.cpp `7bc9394` (`-DGGML_VULKAN=ON`, `GGML_NATIVE=ON`), same RX 6700 XT
+and method (`pp512` / `tg128`, 3-run median, speculation off; `MiniCPM5-15B-A2.5B` re-measured after `PREFILL_BATCH = 512` for VRAM-resident MoE):
 
 | Model (file) | Size | pp512 llama.cpp | pp512 ocak | tg128 llama.cpp | tg128 ocak |
 |---|---:|---:|---:|---:|---:|
 | Nanbeige4.3-3B-Q4_K_M (`nanbeige`, 22x2 looped) | 2.60 GiB | 1107 | 1179 (+6.5%) | 76.5 | 69.2 (-9.5%) |
-| MiniCPM5-15B-A2.5B-Q4_K_M (`minicpm5_moe`, 160x16+1) | 8.49 GiB | 1932 | 1705 (-11.7%) | 166.7 | 155.6 (-6.7%) |
+| MiniCPM5-15B-A2.5B-Q4_K_M (`minicpm5_moe`, 160x16+1) | 8.49 GiB | 1932 | 2102 (+8.8%) | 166.7 | 156.2 (-6.3%) |
 
-Note that `llama-bench -p 512 -n 128` times `tg128` from depth 0, while `ocak bench` times `tg128` right after the
+Note that `llama-bench -p 512 -n 128` times `tg128` from depth 0 (on `Nanbeige4.3-3B`, `ocak bench --prompt-tokens 1 --decode-tokens 128` measures **72.4 tok/s**), while `ocak bench` above times `tg128` right after the
 512-token prompt. Raising `qmvqi` to `count <= 32` (enabling `sdot4` `qmvqi_q4_k` / `qmvqi_q6_k` for 16 active
 experts) and rewriting `moe_topk.comp` with subgroup-max + ballot selection lifted MiniCPM5-15B-A2.5B decode from
-133.6 to 155.6 tok/s (+16.5%, peak 156.3).
+133.6 to 156.2 tok/s (+16.9%, peak 156.3), and allowing `PREFILL_BATCH = 512` for VRAM-resident MoE models lifted its
+`pp512` prefill from 1705 to 2101.8 tok/s (+23.3%, from −11.7% to +8.8% vs `llama.cpp`).
 
 ## Not compared
 

@@ -2,47 +2,52 @@
 use crate::*;
 
 impl<'a> Recorder<'a> {
+    fn try_qmv_wg(
+        &mut self,
+        ty: WType,
+        w: &Buffer,
+        w_off: u64,
+        x: &Buffer,
+        x_off: u64,
+        y: &Buffer,
+        y_off: u64,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> bool {
+        let pipe = match ty {
+            WType::F32 if k.is_multiple_of(4) => &self.ctx.pipelines.qmv_f32_wg,
+            WType::F16 if k.is_multiple_of(8) => &self.ctx.pipelines.qmv_f16_wg,
+            WType::BF16 if k.is_multiple_of(8) => &self.ctx.pipelines.qmv_bf16_wg,
+            _ => return false,
+        };
+        if k < 2048 || m > 512 || !w_off.is_multiple_of(16) || !x_off.is_multiple_of(4) {
+            return false;
+        }
+        let mut t = 0u32;
+        while t < batch {
+            let nb = (batch - t).min(4);
+            let pc = [
+                off_u32(w_off),
+                off_u32(x_off + t as u64 * k as u64),
+                off_u32(y_off + t as u64 * m as u64),
+                k,
+                m,
+                ty.row_bytes(k),
+                nb,
+            ];
+            self.dispatch_raw(pipe, &[w.buf, x.buf, y.buf], bytemuck::cast_slice(&pc), m, 1, 1);
+            t += nb;
+        }
+        true
+    }
+
     pub fn qmv(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32) {
         if self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, 1) {
             return;
         }
-        // Wide F32 matrices with few rows (Gemma 4 per_layer_model_proj, Inkling/Xing/Qwen4): one workgroup per row.
-        if ty == WType::F32 && k >= 2048 && k.is_multiple_of(4) && m <= 512 && w_off.is_multiple_of(16) && x_off.is_multiple_of(4) {
-            let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
-            self.dispatch_raw(
-                &self.ctx.pipelines.qmv_f32_wg,
-                &[w.buf, x.buf, y.buf],
-                bytemuck::cast_slice(&pc),
-                m,
-                1,
-                1,
-            );
-            return;
-        }
-        // Wide F16 matrices with few rows (Xing hyper-connection `hc_*_fn`, 24 x 14336): one workgroup per row.
-        if ty == WType::F16 && k >= 2048 && k.is_multiple_of(8) && m <= 512 && w_off.is_multiple_of(16) && x_off.is_multiple_of(4) {
-            let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
-            self.dispatch_raw(
-                &self.ctx.pipelines.qmv_f16_wg,
-                &[w.buf, x.buf, y.buf],
-                bytemuck::cast_slice(&pc),
-                m,
-                1,
-                1,
-            );
-            return;
-        }
-        // Wide BF16 matrices with few rows (Qwen4 hyper-connection `down`, Gemma 4 per_layer_model_proj): one workgroup per row.
-        if ty == WType::BF16 && k >= 2048 && k.is_multiple_of(8) && m <= 512 && w_off.is_multiple_of(16) && x_off.is_multiple_of(4) {
-            let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
-            self.dispatch_raw(
-                &self.ctx.pipelines.qmv_bf16_wg,
-                &[w.buf, x.buf, y.buf],
-                bytemuck::cast_slice(&pc),
-                m,
-                1,
-                1,
-            );
+        // Wide float matrices with few rows (Gemma 4 per_layer_model_proj, Inkling/Xing/Qwen4): one workgroup per row.
+        if self.try_qmv_wg(ty, w, w_off, x, x_off, y, y_off, k, m, 1) {
             return;
         }
         // Same kernel as the 2..8-token path (qmm) so MTP verification reproduces single-token
@@ -389,61 +394,8 @@ impl<'a> Recorder<'a> {
         }
         let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), batch];
         let gx = m.div_ceil(4);
-        // Wide F32 matrices with few rows (Gemma 4, Inkling, Xing, Qwen4): one workgroup per row, 1..4 tokens.
-        if ty == WType::F32
-            && batch <= 4
-            && k >= 2048
-            && k.is_multiple_of(4)
-            && m <= 512
-            && w_off.is_multiple_of(16)
-            && x_off.is_multiple_of(4)
-        {
-            self.dispatch_raw(
-                &self.ctx.pipelines.qmv_f32_wg,
-                &[w.buf, x.buf, y.buf],
-                bytemuck::cast_slice(&pc),
-                m,
-                1,
-                1,
-            );
-            return;
-        }
-        // Wide F16 matrices with few rows (Xing hyper-connection `hc_*_fn`): one workgroup per row, 1..4 tokens.
-        if ty == WType::F16
-            && batch <= 4
-            && k >= 2048
-            && k.is_multiple_of(8)
-            && m <= 512
-            && w_off.is_multiple_of(16)
-            && x_off.is_multiple_of(4)
-        {
-            self.dispatch_raw(
-                &self.ctx.pipelines.qmv_f16_wg,
-                &[w.buf, x.buf, y.buf],
-                bytemuck::cast_slice(&pc),
-                m,
-                1,
-                1,
-            );
-            return;
-        }
-        // Wide BF16 matrices (hyper-connection `down`, Gemma 4 per_layer_model_proj): one workgroup per row, 1..4 tokens.
-        if ty == WType::BF16
-            && batch <= 4
-            && k >= 2048
-            && k.is_multiple_of(8)
-            && m <= 512
-            && w_off.is_multiple_of(16)
-            && x_off.is_multiple_of(4)
-        {
-            self.dispatch_raw(
-                &self.ctx.pipelines.qmv_bf16_wg,
-                &[w.buf, x.buf, y.buf],
-                bytemuck::cast_slice(&pc),
-                m,
-                1,
-                1,
-            );
+        // Wide float matrices with few rows (Gemma 4 per_layer_model_proj, Inkling/Xing/Qwen4): one workgroup per row in chunks of 4.
+        if batch < qmmt_min_batch() && self.try_qmv_wg(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
             return;
         }
         if batch <= 8 && self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
