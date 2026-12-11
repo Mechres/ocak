@@ -39,14 +39,14 @@ models larger than the card's VRAM.
 | `gemma4` | Gemma 4 E2B, E4B, 12B, 26B-A4B (MoE), 31B | local/global layers with 256/512-wide heads, shared KV layers, per-layer embeddings, logit soft-cap; image input with the model's `mmproj` (Vulkan and HIP), audio input on E2B / E4B / 12B; Vulkan, HIP and CPU |
 | `gemma3` | Gemma 3 1B / 4B / 27B (12B untested) | sliding-window + global layers, GeGLU, post-norms; image input on 4B+ with the model's `mmproj` (Vulkan and HIP) |
 | `qwen4exp` | Qwen4-35B-A3B (256 experts, 8 + 1 shared) | gated DeltaNet + gated attention, 4-stream hyper-connections, n-gram PLE embeddings; Vulkan (about 79-84 tok/s decode on UD-IQ4_XS, about 58 after an 11k-token prompt, up to 109 on predictable text (VRAM expert caches, GPU PLE, adaptive 1-2 draft MTP speculative decoding) and about 565-630 tok/s prefill on a 12 GB card, experts split between VRAM and host memory, prefix reuse between chat turns) and a CPU reference executor; sparse-attention indexer (exact for any context), `reasoning_effort` levels, image input (put the model's `mmproj-*.gguf` next to it), prefix reuse, native MTP head (`mtp-*.gguf` next to the model, on by default) |
-| `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan and CPU |
+| `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan, HIP and CPU |
 | `phi3` | Phi-3 / Phi-3.5 mini | fused QKV and gate/up, LongRoPE |
 | `olmo2` | OLMo 2 0425 1B (and larger) | no pre-norms, whole-vector QK-norm; Vulkan and CPU |
 | `gemma2` | Gemma 2 2B / 9B (27B not supported) | attention and final logit soft-caps, local/global alternation; Vulkan and CPU |
 | `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm |
 | `lfm2`, `lfm3` | LFM2.5-2.6B, LFM3-1.7B | short convolutions + attention |
 | `qwen35` | Qwen3.5-4B, Qwen3.8-27B, Ornith, RVN, Ternary-Bonsai | Gated DeltaNet hybrid, NextN MTP |
-| `minicpm5_moe` | MiniCPM5-15B-A2.5B (160 experts, 16 + 1 shared) | leading dense layer, gated GQA, sigmoid router with selection bias + shared expert; Vulkan and CPU |
+| `minicpm5_moe` | MiniCPM5-15B-A2.5B (160 experts, 16 + 1 shared) | leading dense layer, gated GQA, sigmoid router with selection bias + shared expert, native XML tool calling; Vulkan, HIP and CPU |
 | `nanbeige` | Nanbeige4.3-3B (22x2 looped layers) | looped dense GQA with inter-loop RMSNorm and per-logical-layer KV cache; Vulkan, HIP and CPU |
 | `xing4_0` | Xing4.0-29B-A4B | 64-expert MoE, MLA attention, hyper-connections |
 | `inkling2_loop` | Inkling-2-Mini (26.4B) | looped 128-expert MoE, NVFP4 |

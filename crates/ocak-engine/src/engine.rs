@@ -308,13 +308,14 @@ impl NativeEngine {
             // weight in VRAM (the Vulkan one spills the rest to host memory).
             // Xing and Inkling have their own HIP executors that spill routed experts to host memory, so file
             // size alone must not push them to Vulkan.
-            let spills_experts = matches!(cfg.arch.as_str(), "xing4_0" | "inkling2_loop");
+            let spills_experts = matches!(cfg.arch.as_str(), "xing4_0" | "inkling2_loop" | "minicpm5_moe" | "qwen3moe");
             let too_big = !spills_experts && vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free);
-            if cfg.moe.is_some() || too_big {
+            let no_hip_moe = cfg.moe.is_some_and(|m| m.gemma4) || cfg.arch == "qwen4exp";
+            if no_hip_moe || too_big {
                 eprintln!(
                     "ocak: {} runs on Vulkan ({})",
                     cfg.arch,
-                    if cfg.moe.is_some() {
+                    if no_hip_moe {
                         "no HIP routed-experts path"
                     } else {
                         "weights exceed free VRAM"
@@ -564,7 +565,14 @@ impl NativeEngine {
                 #[cfg(not(feature = "vulkan"))]
                 BackendKind::Vulkan => return Err(EngineError::Backend("vulkan feature disabled".into())),
                 #[cfg(feature = "hip")]
-                BackendKind::Hip => Box::new(HipExec::new(Arc::clone(&g), cfg.clone(), n_pages, hip_kv_mode, swa_plan.clone())?),
+                BackendKind::Hip => Box::new(HipExec::new(
+                    Arc::clone(&g),
+                    cfg.clone(),
+                    n_pages,
+                    hip_kv_mode,
+                    swa_plan.clone(),
+                    n_cpu_moe,
+                )?),
                 #[cfg(not(feature = "hip"))]
                 BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
                 BackendKind::CpuAvx2 => Box::new(CpuExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),
@@ -3577,7 +3585,7 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
         return n;
     }
     let gemma4_moe = arch == "gemma4" && g.tensor("blk.0.ffn_gate_up_exps.weight").is_some();
-    let fixed = if arch == "qwen3moe" || gemma4_moe {
+    let fixed = if matches!(arch, "qwen3moe" | "minicpm5_moe") || gemma4_moe {
         0
     } else if arch == "xing4_0" && g.file_len() <= 11 * (1u64 << 30) {
         8

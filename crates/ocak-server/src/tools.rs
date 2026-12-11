@@ -24,6 +24,9 @@ pub enum ToolDialect {
     /// Qwen4: the QwenXml call layout, but tools, calls and results go through the model's own Jinja template
     /// (`tool_declare` + structured messages, results as `tool` turns).
     Qwen4,
+    /// MiniCPM5 MoE: `<function name="NAME"><param name="KEY">VALUE</param></function>` (with optional CDATA),
+    /// tools declared and results returned through the model's own Jinja template.
+    MiniCpm5,
 }
 
 impl ToolDialect {
@@ -43,6 +46,8 @@ impl ToolDialect {
             Self::Qwen4
         } else if arch == "qwen35" {
             Self::QwenXml
+        } else if arch == "minicpm5_moe" {
+            Self::MiniCpm5
         } else {
             Self::for_family(fam)
         }
@@ -52,6 +57,7 @@ impl ToolDialect {
     fn open_tag(self) -> &'static str {
         match self {
             Self::Gemma4 => "<|tool_call>",
+            Self::MiniCpm5 => "<function",
             _ => "<tool_call>",
         }
     }
@@ -175,6 +181,11 @@ impl ToolChoice {
                 Self::Named(n) => Some(format!("<tool_call>\n<function={}>\n", fenced_name(n))),
                 _ => None,
             },
+            ToolDialect::MiniCpm5 => match self {
+                Self::Required => Some("<function name=\"".to_string()),
+                Self::Named(n) => Some(format!("<function name=\"{}\">", fenced_name(n))),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -241,6 +252,7 @@ pub fn check_stop_sequences(stop: &[String]) -> Result<(), String> {
 pub fn forced_call_stop(dialect: ToolDialect, call_prefix: &str, user_stops: &[String]) -> Option<&'static str> {
     let tag = match dialect {
         ToolDialect::Hermes | ToolDialect::QwenXml | ToolDialect::Qwen4 => "</tool_call>",
+        ToolDialect::MiniCpm5 => "</function>",
         _ => return None,
     };
     (!call_prefix.is_empty() && !user_stops.iter().any(|s| s == tag)).then_some(tag)
@@ -296,7 +308,7 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
              the function call, but NOT after\n- If there is no function call available, answer the question like normal with \
              your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
         ),
-        ToolDialect::Hermes | ToolDialect::Inkling | ToolDialect::Gemma4 | ToolDialect::Qwen4 => s.push_str(
+        ToolDialect::Hermes | ToolDialect::Inkling | ToolDialect::Gemma4 | ToolDialect::Qwen4 | ToolDialect::MiniCpm5 => s.push_str(
             "</tools>\n\nFor each function call, return a json object with function name and arguments within \
              <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
         ),
@@ -340,7 +352,7 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
         msgs.insert(0, ChatMessage::new("tool_declare", payload));
         return;
     }
-    if matches!(dialect, ToolDialect::Gemma4 | ToolDialect::Qwen4) {
+    if matches!(dialect, ToolDialect::Gemma4 | ToolDialect::Qwen4 | ToolDialect::MiniCpm5) {
         // The model's own template declares the tools: hand it the OpenAI-shaped definitions.
         let defs: Vec<Value> = tools
             .iter()
@@ -1263,6 +1275,97 @@ fn parse_tagged(text: &str, open: &str, close: &str, parse_body: &dyn Fn(&str) -
     (clean.trim().to_string(), calls)
 }
 
+/// MiniCPM5 MoE XML tool call: `<function name="NAME"><param name="KEY">VAL</param></function>` (with optional
+/// `<![CDATA[...]]>` around parameter values).
+fn parse_minicpm5_xml_call(body: &str, tools: &[ToolDef], id_prefix: &str) -> Option<ParsedToolCall> {
+    let body = body.trim();
+    if body.starts_with('{') {
+        return parse_call_json(body, id_prefix);
+    }
+    let after = &body[body.find("<function")? + "<function".len()..];
+    let gt = after.find('>')?;
+    let header = &after[..gt];
+    let name_pos = header.find("name=")?;
+    let name_rest = header[name_pos + "name=".len()..].trim_start();
+    let quote = name_rest.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let name_inner = &name_rest[1..];
+    let name = name_inner[..name_inner.find(quote)?].trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+        return None;
+    }
+    let rest = &after[gt + 1..];
+    let params = &rest[..rest.rfind("</function>").unwrap_or(rest.len())];
+    let mut args = serde_json::Map::new();
+    let mut cur = params;
+    while let Some(pos) = cur.find("<param") {
+        let tag_rest = &cur[pos + "<param".len()..];
+        let Some(gt) = tag_rest.find('>') else { break };
+        let attr = &tag_rest[..gt];
+        let Some(kp) = attr.find("name=") else {
+            cur = &tag_rest[gt + 1..];
+            continue;
+        };
+        let k_rest = attr[kp + "name=".len()..].trim_start();
+        let Some(q) = k_rest.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            cur = &tag_rest[gt + 1..];
+            continue;
+        };
+        let k_inner = &k_rest[1..];
+        let Some(ke) = k_inner.find(q) else { break };
+        let key = k_inner[..ke].trim().to_string();
+        let value_start = &tag_rest[gt + 1..];
+        let Some(end) = value_start.find("</param>") else { break };
+        let mut raw = &value_start[..end];
+        let trimmed = raw.trim();
+        if let Some(cd) = trimmed.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>")) {
+            raw = cd;
+        }
+        let types = param_types(tools, name, &key);
+        args.insert(key, coerce_param(raw, types.as_deref()));
+        cur = &value_start[end + "</param>".len()..];
+    }
+    let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
+    Some(ParsedToolCall {
+        id,
+        name: name.to_string(),
+        arguments: Value::Object(args),
+    })
+}
+
+fn parse_minicpm5_xml_text(text: &str, tools: &[ToolDef], id_prefix: &str) -> (String, Vec<ParsedToolCall>) {
+    if !text.contains("<function") {
+        return parse_tagged(text, "<tool_call>", "</tool_call>", &|b| {
+            parse_minicpm5_xml_call(b, tools, id_prefix)
+        });
+    }
+    let mut calls = Vec::new();
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("<function") {
+        let mut before = &rest[..pos];
+        if let Some(b) = before.trim_end().strip_suffix("<tool_call>") {
+            before = b;
+        }
+        clean.push_str(before);
+        let after = &rest[pos..];
+        let (block, remain) = match after.find("</function>") {
+            Some(e) => after.split_at(e + "</function>".len()),
+            None => (after, ""),
+        };
+        match parse_minicpm5_xml_call(block, tools, id_prefix) {
+            Some(c) => calls.push(c),
+            None => clean.push_str(block),
+        }
+        let mut r = remain;
+        while let Some(x) = r.trim_start().strip_prefix("</tool_call>") {
+            r = x;
+        }
+        rest = r;
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}
+
 /// Parses the tool calls of a model reply written in `dialect`, returning `(remaining_text, calls)`.
 /// `tools` are the request's tool definitions (used to type Xing's untyped parameter text).
 pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools: &[ToolDef]) -> (String, Vec<ParsedToolCall>) {
@@ -1271,6 +1374,7 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
         ToolDialect::Xing => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_xing_call(b, tools, id_prefix)),
         ToolDialect::Inkling => parse_inkling_calls(text, id_prefix),
         ToolDialect::QwenXml | ToolDialect::Qwen4 => parse_qwen_xml_text(text, tools, id_prefix),
+        ToolDialect::MiniCpm5 => parse_minicpm5_xml_text(text, tools, id_prefix),
         ToolDialect::Gemma4 => parse_tagged(text, "<|tool_call>", "<tool_call|>", &|b| parse_gemma_call(b, id_prefix)),
     }
 }
@@ -1309,6 +1413,17 @@ mod tests {
             &[],
         );
         assert_eq!(calls.len(), 1);
+    }
+
+    #[test]
+    fn minicpm5_xml_tool_call_and_cdata_parse() {
+        let raw = "Checking now.\n<function name=\"get_weather\"><param name=\"city\">Istanbul</param><param name=\"note\"><![CDATA[line1\n<tag>&2]]></param></function>";
+        let (clean, calls) = parse_tool_calls(raw, "call_", ToolDialect::MiniCpm5, &[]);
+        assert_eq!(clean, "Checking now.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments["city"], "Istanbul");
+        assert_eq!(calls[0].arguments["note"], "line1\n<tag>&2");
     }
 
     #[test]

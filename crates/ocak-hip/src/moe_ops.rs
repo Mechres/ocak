@@ -122,6 +122,92 @@ void moe_topk_f32(
 }
 
 extern "C" __global__ __launch_bounds__(256)
+void moe_topk_softmax_f32(
+    const float* __restrict__ logits,
+    u32* __restrict__ ids,
+    float* __restrict__ weights,
+    u32 n_exp,
+    u32 n_used,
+    float scale
+) {
+    __shared__ float sb[256];
+    __shared__ u32   used[256];
+    __shared__ float wv[8];
+    __shared__ u32   wi[8];
+    __shared__ u32   wok[8];
+    __shared__ float sel_lg[256];
+    u32 b = blockIdx.y;
+    u32 e = threadIdx.x;
+    u32 warp = e >> 5;
+    u32 lane = e & 31u;
+    u32 lg_off = b * n_exp;
+    u32 out_off = b * n_used;
+    if (e < n_exp) {
+        sb[e] = logits[lg_off + e];
+        used[e] = 0u;
+    } else {
+        used[e] = 1u;
+    }
+    lds_barrier();
+
+    auto topk_better = [](float av, u32 ai, bool a_ok, bool a_nan, float bv, u32 bi, bool b_ok, bool b_nan) -> bool {
+        if (!a_ok) return false;
+        if (!b_ok) return true;
+        if (!a_nan && b_nan) return true;
+        if (a_nan && !b_nan) return false;
+        if (a_nan && b_nan) return ai < bi;
+        return (av > bv) || (av == bv && ai < bi);
+    };
+
+    for (u32 k = 0u; k < n_used; k++) {
+        bool ok = (e < n_exp) && (used[e] == 0u);
+        float v = ok ? sb[e] : 0.0f;
+        bool vn = ok ? (((__float_as_uint(v) & 0x7FFFFFFFu) > 0x7F800000u)) : true;
+        u32 idx = e;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(v, off, 32);
+            u32 oi = __shfl_xor(idx, off, 32);
+            bool ook = __shfl_xor((int)ok, off, 32) != 0;
+            bool ovn = __shfl_xor((int)vn, off, 32) != 0;
+            if (topk_better(ov, oi, ook, ovn, v, idx, ok, vn)) {
+                v = ov; idx = oi; ok = ook; vn = ovn;
+            }
+        }
+        if (lane == 0u) {
+            wv[warp] = v;
+            wi[warp] = idx;
+            wok[warp] = (ok ? 1u : 0u) | (vn ? 2u : 0u);
+        }
+        lds_barrier();
+        if (e == 0u) {
+            float mv = wv[0];
+            u32 mi = wi[0];
+            bool mok = (wok[0] & 1u) != 0u;
+            bool mnan = (wok[0] & 2u) != 0u;
+            for (u32 w = 1u; w < 8u; w++) {
+                bool cok = (wok[w] & 1u) != 0u;
+                bool cnan = (wok[w] & 2u) != 0u;
+                if (topk_better(wv[w], wi[w], cok, cnan, mv, mi, mok, mnan)) {
+                    mv = wv[w]; mi = wi[w]; mok = cok; mnan = cnan;
+                }
+            }
+            used[mi] = 1u;
+            ids[out_off + k] = mi;
+            sel_lg[k] = sb[mi];
+        }
+        lds_barrier();
+    }
+
+    if (e < n_used) {
+        float mx = sel_lg[0];
+        float wsum = 0.0f;
+        for (u32 k = 0u; k < n_used; k++) wsum += expf(sel_lg[k] - mx);
+        weights[out_off + e] = expf(sel_lg[e] - mx) / wsum * scale;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
 void moe_group_u32(
     const u32* __restrict__ ids,
     u32* __restrict__ list,
@@ -3026,6 +3112,7 @@ pub const INK_ATTN_PART_FLOATS_PER_HEAD: usize = INK_ATTN_SPLITS as usize * 130;
 pub struct HipMoeOps {
     _module: Arc<HipModule>,
     moe_topk_f32: HipFunction,
+    moe_topk_softmax_f32: HipFunction,
     moe_group_u32: HipFunction,
     moe_cache_resolve: HipFunction,
     moe_cache_fill: HipFunction,
@@ -3088,6 +3175,7 @@ impl HipMoeOps {
         let module = Arc::new(ctx.compile_module(&src, "ocak_hip_moe_ops.hip", &["-DOCAK_SDOT4_ZERO_BUILTIN"])?);
         Ok(Self {
             moe_topk_f32: module.function("moe_topk_f32")?,
+            moe_topk_softmax_f32: module.function("moe_topk_softmax_f32")?,
             moe_group_u32: module.function("moe_group_u32")?,
             moe_cache_resolve: module.function("moe_cache_resolve")?,
             moe_cache_fill: module.function("moe_cache_fill")?,
@@ -3186,6 +3274,39 @@ impl HipMoeOps {
             &mut sc as *mut _ as *mut c_void,
         ];
         unsafe { self.moe_topk_f32.launch(stream, (1, batch, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    pub fn moe_topk_softmax(
+        &self,
+        stream: &HipStream,
+        logits: &HipBuffer,
+        ids: &HipBuffer,
+        weights: &HipBuffer,
+        n_exp: u32,
+        n_used: u32,
+        scale: f32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        if n_exp == 0 || n_exp > 256 || n_used > n_exp {
+            return Err(HipError::InvalidArg(format!(
+                "moe_topk_softmax invalid n_exp={n_exp}, n_used={n_used} (max 256)"
+            )));
+        }
+        let mut lp = logits.as_device_ptr();
+        let mut ip = ids.as_device_ptr();
+        let mut wp = weights.as_device_ptr();
+        let mut ne = n_exp;
+        let mut nu = n_used;
+        let mut sc = scale;
+        let mut params: [*mut c_void; 6] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut ne as *mut _ as *mut c_void,
+            &mut nu as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        unsafe { self.moe_topk_softmax_f32.launch(stream, (1, batch, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn moe_group(

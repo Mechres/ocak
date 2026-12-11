@@ -6,7 +6,9 @@
 use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, HipMtpShared, Out, SlotStep};
 use ocak_gguf::{GgmlType, GgufFile, TensorInfo};
-use ocak_hip::{HipBuffer, HipContext, HipDenseOps, HipEvent, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipStream, HipWType};
+use ocak_hip::{
+    HipBuffer, HipContext, HipDenseOps, HipEvent, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipMoeOps, HipStream, HipWType,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -57,6 +59,7 @@ enum HipMixer {
         rope_base: f32,
         use_rope_factors: bool,
         head_gate_w: Option<HipWeight>,
+        attn_gate_w: Option<HipWeight>,
     },
     ShortConv {
         in_proj: HipWeight,
@@ -94,6 +97,15 @@ struct HipSwa {
     last: Vec<u32>,
 }
 
+struct HipMoe {
+    router: HipWeight,
+    exp_probs_b: Option<HipBuffer>,
+    shexp: Option<[HipWeight; 3]>,
+    g_slice: u64,
+    u_slice: u64,
+    d_slice: u64,
+}
+
 struct HipLayer {
     attn_norm: HipBuffer,
     ffn_norm: HipBuffer,
@@ -103,6 +115,7 @@ struct HipLayer {
     gate: HipWeight,
     up: HipWeight,
     down: HipWeight,
+    moe: Option<HipMoe>,
     /// Gemma 4 per-layer embedding branch and the layer output multiplier (1.0 elsewhere).
     ple: Option<HipPle>,
     out_scale: f32,
@@ -140,6 +153,12 @@ pub struct HipExec {
     /// Kernel bundle for head widths up to 512 (Gemma 4 global layers); None for other models.
     ops_wide: Option<Arc<HipDenseOps>>,
     hops: Arc<HipHybridOps>,
+    moe_ops: Option<Arc<HipMoeOps>>,
+    router_logits: HipBuffer,
+    top_ids: HipBuffer,
+    top_w: HipBuffer,
+    moe_list: HipBuffer,
+    moe_tmp: HipBuffer,
     /// Gemma 4 per-layer embeddings: token table, per-layer slices of the model projection, its norm, scratch
     /// (`raw` `[tok][n_layer * d]`, `tmp` / `buf` `[layer][PREFILL_BATCH][d]`), and an all-ones weight for the
     /// unweighted V norm; dummies otherwise.
@@ -401,6 +420,7 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
             LayerKind::FullAttn {
                 qk_norm,
                 head_gate,
+                attn_gate,
                 writes_kv,
                 ..
             } => {
@@ -409,7 +429,7 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
                         total += raw_sz(&p(s));
                     }
                 }
-                if head_gate {
+                if head_gate || attn_gate {
                     total += raw_sz(&p("attn_gate.weight"));
                 }
                 if cfg.qkv_bias {
@@ -448,8 +468,20 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
             total += f32_sz(&p("post_attention_norm.weight"));
             total += f32_sz(&p("post_ffw_norm.weight"));
         }
-        for s in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
-            total += raw_sz(&p(s));
+        if let Some(m) = cfg.moe.filter(|m| i >= m.leading_dense) {
+            total += raw_sz(&p("ffn_gate_inp.weight"));
+            if m.sigmoid {
+                total += f32_sz(&p("exp_probs_b.bias"));
+            }
+            if m.n_ff_shexp > 0 {
+                for s in ["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"] {
+                    total += raw_sz(&p(s));
+                }
+            }
+        } else {
+            for s in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+                total += raw_sz(&p(s));
+            }
         }
     }
     if !embd_in_gtt(g, cfg) {
@@ -474,9 +506,10 @@ impl HipExec {
         n_pages: usize,
         kv_mode: u32,
         swa_plan: Option<crate::swa_pool::SwaPlan>,
+        moe_gtt_layers: usize,
     ) -> Result<Self, EngineError> {
-        if cfg.moe.is_some() {
-            return Err(EngineError::Unsupported("routed experts on HIP".into()));
+        if cfg.moe.is_some_and(|m| m.gemma4) {
+            return Err(EngineError::Unsupported("gemma4 routed experts on HIP".into()));
         }
         if cfg.head_dim > 256 && cfg.arch != "gemma4" {
             return Err(EngineError::Unsupported(format!(
@@ -503,6 +536,12 @@ impl HipExec {
             None
         };
         let hops = Arc::new(HipHybridOps::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?);
+        let moe_ops = if cfg.moe.is_some() {
+            Some(Arc::new(HipMoeOps::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?))
+        } else {
+            None
+        };
+        let resident_layers = cfg.n_layer.saturating_sub(moe_gtt_layers);
 
         let mk_f32 = |elems: usize| -> Result<HipBuffer, EngineError> {
             ctx.alloc_buffer(elems.max(4) * 4).map_err(|e| EngineError::Backend(e.to_string()))
@@ -524,6 +563,7 @@ impl HipExec {
         let mut max_v_dim = 4usize;
         let mut max_v_heads = 4usize;
         let mut has_gated_q = false;
+        let mut has_attn_gate = false;
         let mut has_shortconv = false;
 
         let mut layers: Vec<HipLayer> = Vec::with_capacity(cfg.n_layer);
@@ -586,10 +626,12 @@ impl HipExec {
                         rope_base: *rope_base,
                         use_rope_factors: *use_rope_factors,
                         head_gate_w: head_gate_w.clone(),
+                        attn_gate_w: None,
                     },
                     gate: phys.gate.clone(),
                     up: phys.up.clone(),
                     down: phys.down.clone(),
+                    moe: None,
                     ple: None,
                     out_scale: cfg.layer_out_scale.get(i).copied().unwrap_or(1.0),
                 });
@@ -610,10 +652,13 @@ impl HipExec {
                     rope_base,
                     use_rope_factors,
                     head_gate,
-                    ..
+                    attn_gate,
                 } => {
                     if gated_q {
                         has_gated_q = true;
+                    }
+                    if attn_gate {
+                        has_attn_gate = true;
                     }
                     let bq = if cfg.qkv_bias && g.tensor(&p("attn_q.bias")).is_some() {
                         Some(upload_f32(&mut slab, &g, &p("attn_q.bias"))?)
@@ -681,6 +726,11 @@ impl HipExec {
                         } else {
                             None
                         },
+                        attn_gate_w: if attn_gate {
+                            Some(upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_gate.weight"))?, hdmd)?)
+                        } else {
+                            None
+                        },
                     }
                 }
                 LayerKind::ShortConv { l_cache } => {
@@ -736,6 +786,69 @@ impl HipExec {
                 }
             };
 
+            let (gate, up, down, moe) = if let Some(m) = cfg.moe.filter(|m| i >= m.leading_dense) {
+                let gtt = i >= resident_layers;
+                let up_exp = |ti: &TensorInfo| -> Result<(HipWeight, u64), EngineError> {
+                    let ty = hip_wtype(ti.ty)?;
+                    let slice = (ti.row_bytes() * ti.ne[1] as usize) as u64;
+                    let raw = g.tensor_data(ti);
+                    let buf = if gtt {
+                        ctx.host_mapped_buffer_from_slice(raw)
+                    } else {
+                        ctx.buffer_from_slice(raw)
+                    }
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                    Ok((
+                        HipWeight {
+                            buf: Arc::new(buf),
+                            ty,
+                            k: ti.ne[0] as u32,
+                            m: ti.ne[1] as u32,
+                            hadamard: false,
+                            gdn_v_perm: false,
+                        },
+                        slice,
+                    ))
+                };
+                let (gate, g_slice) = up_exp(req_tensor(&g, &p("ffn_gate_exps.weight"))?)?;
+                let (up, u_slice) = up_exp(req_tensor(&g, &p("ffn_up_exps.weight"))?)?;
+                let (down, d_slice) = up_exp(req_tensor(&g, &p("ffn_down_exps.weight"))?)?;
+                let router = upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
+                let exp_probs_b = if m.sigmoid && g.tensor(&p("exp_probs_b.bias")).is_some() {
+                    Some(upload_f32(&mut slab, &g, &p("exp_probs_b.bias"))?)
+                } else {
+                    None
+                };
+                let shexp = if m.n_ff_shexp > 0 {
+                    Some([
+                        upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate_shexp.weight"))?, hdmd)?,
+                        upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_up_shexp.weight"))?, hdmd)?,
+                        upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_down_shexp.weight"))?, hdmd)?,
+                    ])
+                } else {
+                    None
+                };
+                (
+                    gate,
+                    up,
+                    down,
+                    Some(HipMoe {
+                        router,
+                        exp_probs_b,
+                        shexp,
+                        g_slice,
+                        u_slice,
+                        d_slice,
+                    }),
+                )
+            } else {
+                (
+                    upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
+                    upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
+                    upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
+                    None,
+                )
+            };
             layers.push(HipLayer {
                 attn_norm: upload_f32(&mut slab, &g, &p("attn_norm.weight"))?,
                 ffn_norm: upload_f32(&mut slab, &g, &p(&cfg.ffn_norm_suffix))?,
@@ -750,9 +863,10 @@ impl HipExec {
                     None
                 },
                 mixer,
-                gate: upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
-                up: upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
-                down: upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
+                gate,
+                up,
+                down,
+                moe,
                 ple: if cfg.per_layer_dim > 0 {
                     Some(HipPle {
                         inp_gate: upload_weight(&mut slab, &g, req_tensor(&g, &p("inp_gate.weight"))?, hdmd)?,
@@ -881,11 +995,17 @@ impl HipExec {
                         } => wqkv.ty.is_iq() || wgate.ty.is_iq() || walpha.ty.is_iq() || wbeta.ty.is_iq() || wout.ty.is_iq(),
                     }
             });
-        let (iq_kernels, iq_tbl) = if has_iq {
+        let (iq_kernels, iq_tbl) = if has_iq || cfg.moe.is_some() {
             let tbl_data = ocak_gguf::iq_tables::packed_gpu_table();
             let tbl = Arc::new(ctx.buffer_from_slice(&tbl_data).map_err(|e| EngineError::Backend(e.to_string()))?);
-            let iqk = Arc::new(HipIqKernels::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?);
-            (Some(iqk), Some(tbl))
+            let iqk = if has_iq {
+                Some(Arc::new(
+                    HipIqKernels::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?,
+                ))
+            } else {
+                None
+            };
+            (iqk, Some(tbl))
         } else {
             (None, None)
         };
@@ -922,7 +1042,8 @@ impl HipExec {
             .alloc_buffer((n_pages * 8).max(16) * 4)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
 
-        let max_k = cfg.n_embd.max(cfg.n_ff).max(q_dim).max(max_v_dim);
+        let scratch_ff = cfg.moe.map_or(cfg.n_ff, |m| m.scratch_ff(cfg.n_ff));
+        let max_k = cfg.n_embd.max(scratch_ff).max(q_dim).max(max_v_dim);
         let pb = if g.file_len() <= SMALL_MODEL_BYTES {
             PREFILL_BATCH_SMALL_MODEL
         } else {
@@ -938,7 +1059,7 @@ impl HipExec {
         let f32_b = |elems: usize| align256(elems.max(4) * 4);
         let qg_b = f32_b(if has_gated_q { 2 * q_dim * pb } else { 4 });
         let q_b = f32_b(q_dim * pb);
-        let q_gate_b = f32_b(if has_gated_q { q_dim * pb } else { 4 });
+        let q_gate_b = f32_b(if has_gated_q || has_attn_gate { q_dim * pb } else { 4 });
         let hg_b = f32_b(cfg.n_head * pb);
         let kv_b = f32_b(kv_dim * pb);
         let g_attn = qg_b + q_b + q_gate_b + hg_b + kv_b * 2 + q_b;
@@ -952,7 +1073,7 @@ impl HipExec {
         let vhd_b = f32_b(max_v_heads * pb);
         let g_dn = conv_b * 2 + vdim_b * 3 + vhd_b * 2;
 
-        let ff_b = f32_b(cfg.n_ff * pb);
+        let ff_b = f32_b(scratch_ff * pb);
         // swiglu is elementwise (act[i] = silu(gate[i]) * up[i]), so act aliases gate in-place.
         let g_ffn = ff_b * 2;
 
@@ -1013,6 +1134,12 @@ impl HipExec {
             ple_buf: mk_f32(pb * ple_total)?,
             ones,
             hops,
+            moe_ops,
+            router_logits: mk_f32(cfg.moe.map_or(4, |m| pb * m.n_expert))?,
+            top_ids: mk_f32(cfg.moe.map_or(4, |m| pb * m.n_used))?,
+            top_w: mk_f32(cfg.moe.map_or(4, |m| pb * m.n_used))?,
+            moe_list: mk_f32(cfg.moe.map_or(4, |m| m.n_expert * (pb * m.n_used + 1)))?,
+            moe_tmp: mk_f32(cfg.moe.map_or(4, |m| pb * m.n_used * cfg.n_embd))?,
             layers,
             embd,
             out_norm,
@@ -1298,6 +1425,7 @@ impl HipExec {
                     rope_base,
                     use_rope_factors,
                     head_gate_w,
+                    attn_gate_w,
                     ..
                 } => {
                     if wq.hadamard || wk.hadamard || wv.hadamard {
@@ -1313,6 +1441,9 @@ impl HipExec {
                     self.qmv(wv, sc, &self.xn, &self.v)?;
                     if let Some(hgw) = head_gate_w {
                         self.qmv(hgw, sc, &self.xn, &self.head_gate_buf)?;
+                    }
+                    if let Some(agw) = attn_gate_w {
+                        self.qmv(agw, sb, &self.xn, &self.q_gate)?;
                     }
 
                     if *gated_q {
@@ -1380,6 +1511,7 @@ impl HipExec {
                         )?;
                     }
 
+                    let elem_gate = *gated_q || attn_gate_w.is_some();
                     if wo.hadamard {
                         self.ops.attention_decode_split_meta(
                             s,
@@ -1398,14 +1530,14 @@ impl HipExec {
                             DECODE_ATTN_SPLITS,
                             self.kv_mode,
                         )?;
-                        if *gated_q {
+                        if elem_gate {
                             self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, nh * hd)?;
                         }
                         if head_gate_w.is_some() {
                             self.hops.mul_head_sigmoid(s, &self.attn, &self.head_gate_buf, nh, hd, 1)?;
                         }
                         self.hadamard_q8(s, &self.attn, wo.k, 1, None)?;
-                    } else if *gated_q || head_gate_w.is_some() {
+                    } else if elem_gate || head_gate_w.is_some() {
                         self.ops.attention_decode_split_meta(
                             s,
                             &self.q,
@@ -1423,10 +1555,10 @@ impl HipExec {
                             DECODE_ATTN_SPLITS,
                             self.kv_mode,
                         )?;
-                        if *gated_q && head_gate_w.is_none() {
+                        if elem_gate && head_gate_w.is_none() {
                             self.hops
                                 .mul_sigmoid_q8(s, &self.attn, &self.q_gate, &self.xq, &self.xsc, nh * hd)?;
-                        } else if !*gated_q && head_gate_w.is_some() {
+                        } else if !elem_gate && head_gate_w.is_some() {
                             self.hops
                                 .mul_head_sigmoid_q8(s, &self.attn, &self.head_gate_buf, &self.xq, &self.xsc, nh, hd)?;
                         } else {
@@ -1570,27 +1702,31 @@ impl HipExec {
                     .add_rms_norm_q8(s, &self.x, &self.o, &l.ffn_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
             }
 
-            if l.gate.hadamard || l.up.hadamard {
-                self.hadamard_q8(s, &self.xn, ne, 1, None)?;
-            }
-            self.ev_fork.record(s)?;
-            sb.wait_event(&self.ev_fork)?;
-            self.qmv(&l.gate, s, &self.xn, &self.gate)?;
-            self.qmv(&l.up, sb, &self.xn, &self.up)?;
-            self.ev_join_b.record(sb)?;
-            s.wait_event(&self.ev_join_b)?;
-
-            if l.down.hadamard {
-                self.act_gate(s, self.cfg.n_ff as u32)?;
-                self.hadamard_q8(s, &self.act, l.down.k, 1, None)?;
-            } else if self.cfg.act_gelu {
-                self.ops
-                    .geglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, self.cfg.n_ff as u32)?;
+            if let Some(moe) = &l.moe {
+                self.record_moe_decode(s, sb, l, moe)?;
             } else {
-                self.ops
-                    .swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, self.cfg.n_ff as u32)?;
+                if l.gate.hadamard || l.up.hadamard {
+                    self.hadamard_q8(s, &self.xn, ne, 1, None)?;
+                }
+                self.ev_fork.record(s)?;
+                sb.wait_event(&self.ev_fork)?;
+                self.qmv(&l.gate, s, &self.xn, &self.gate)?;
+                self.qmv(&l.up, sb, &self.xn, &self.up)?;
+                self.ev_join_b.record(sb)?;
+                s.wait_event(&self.ev_join_b)?;
+
+                if l.down.hadamard {
+                    self.act_gate(s, self.cfg.n_ff as u32)?;
+                    self.hadamard_q8(s, &self.act, l.down.k, 1, None)?;
+                } else if self.cfg.act_gelu {
+                    self.ops
+                        .geglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, self.cfg.n_ff as u32)?;
+                } else {
+                    self.ops
+                        .swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, self.cfg.n_ff as u32)?;
+                }
+                self.qmv(&l.down, s, &self.act, &self.o)?;
             }
-            self.qmv(&l.down, s, &self.act, &self.o)?;
 
             let next_norm = if li + 1 < self.layers.len() {
                 &self.layers[li + 1].attn_norm
@@ -1764,6 +1900,7 @@ impl HipExec {
                     rope_base,
                     use_rope_factors,
                     head_gate_w,
+                    attn_gate_w,
                 } => {
                     // Per-layer geometry (equals the model-wide values except for Gemma 4) and the kernel bundle
                     // that handles this head width.
@@ -1779,6 +1916,7 @@ impl HipExec {
                         || wk.ty.uses_q8_act()
                         || wv.ty.uses_q8_act()
                         || head_gate_w.as_ref().is_some_and(|w| w.ty.uses_q8_act())
+                        || attn_gate_w.as_ref().is_some_and(|w| w.ty.uses_q8_act())
                     {
                         self.kernels
                             .quant_q8(s, &self.xn, &self.xq, &self.xsc, (batch * self.cfg.n_embd / 32) as u32)?;
@@ -1796,6 +1934,9 @@ impl HipExec {
                         if let Some(hgw) = head_gate_w {
                             self.qmm(hgw, sc, &self.xn, &self.head_gate_buf, b)?;
                         }
+                        if let Some(agw) = attn_gate_w {
+                            self.qmm(agw, sb, &self.xn, &self.q_gate, b)?;
+                        }
                         self.ev_join_b.record(sb)?;
                         self.ev_join_c.record(sc)?;
                         s.wait_event(&self.ev_join_b)?;
@@ -1808,6 +1949,9 @@ impl HipExec {
                         }
                         if let Some(hgw) = head_gate_w {
                             self.qmm(hgw, s, &self.xn, &self.head_gate_buf, b)?;
+                        }
+                        if let Some(agw) = attn_gate_w {
+                            self.qmm(agw, s, &self.xn, &self.q_gate, b)?;
                         }
                     }
 
@@ -2045,7 +2189,7 @@ impl HipExec {
                             )?;
                         }
                     }
-                    if *gated_q {
+                    if *gated_q || attn_gate_w.is_some() {
                         self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, b * nh * hd)?;
                     }
                     if head_gate_w.is_some() {
@@ -2282,9 +2426,401 @@ impl HipExec {
         self.qmm(wo, s, &self.attn, &self.o, rows)
     }
 
-    /// Dense FFN of layer `l` over `rows` rows of `self.xn`, result in `self.o`. `forked` runs the gate
+    /// Single-token MoE FFN (`minicpm5_moe`, `qwen3moe`): router + top-k + `sdot4` indexed expert matvecs + optional shared expert.
+    /// Expects `self.xn` and its Q8 quantization (`self.xq`/`self.xsc`) to hold the FFN-normed hidden state; writes `self.o`.
+    fn record_moe_decode(&self, s: &HipStream, sb: &HipStream, l: &HipLayer, moe: &HipMoe) -> Result<(), ocak_hip::HipError> {
+        let m = self.cfg.moe.as_ref().expect("moe config");
+        let moe_ops = self.moe_ops.as_ref().expect("moe_ops");
+        let tbl = self.iq_tbl.as_ref().expect("iq_tbl");
+        let (ne, n_exp, n_used, n_ffe) = (self.cfg.n_embd as u32, m.n_expert as u32, m.n_used as u32, m.n_ff_exp as u32);
+
+        self.qmv(&moe.router, s, &self.xn, &self.router_logits)?;
+        if m.sigmoid {
+            let (bias, has_bias) = match &moe.exp_probs_b {
+                Some(b) => (b, true),
+                None => (&self.router_logits, false),
+            };
+            moe_ops.moe_topk(
+                s,
+                &self.router_logits,
+                bias,
+                &self.top_ids,
+                &self.top_w,
+                n_exp,
+                n_used,
+                has_bias,
+                m.norm_weights,
+                m.scale,
+                1,
+            )?;
+        } else {
+            moe_ops.moe_topk_softmax(s, &self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, 1)?;
+        }
+
+        self.ev_fork.record(s)?;
+        sb.wait_event(&self.ev_fork)?;
+        if !moe_ops.qmv_id_q8_batch(
+            s,
+            l.gate.ty,
+            &l.gate.buf,
+            &self.xq,
+            &self.xsc,
+            tbl,
+            &self.top_ids,
+            0,
+            n_used,
+            &self.gate,
+            0,
+            l.gate.k,
+            l.gate.m,
+            moe.g_slice,
+            0,
+        )? {
+            moe_ops.qmv_id_batch(
+                s,
+                l.gate.ty,
+                &l.gate.buf,
+                tbl,
+                &self.top_ids,
+                0,
+                n_used,
+                &self.xn,
+                0,
+                0,
+                &self.gate,
+                0,
+                l.gate.k,
+                l.gate.m,
+                moe.g_slice,
+            )?;
+        }
+        if !moe_ops.qmv_id_q8_batch(
+            sb,
+            l.up.ty,
+            &l.up.buf,
+            &self.xq,
+            &self.xsc,
+            tbl,
+            &self.top_ids,
+            0,
+            n_used,
+            &self.up,
+            0,
+            l.up.k,
+            l.up.m,
+            moe.u_slice,
+            0,
+        )? {
+            moe_ops.qmv_id_batch(
+                sb,
+                l.up.ty,
+                &l.up.buf,
+                tbl,
+                &self.top_ids,
+                0,
+                n_used,
+                &self.xn,
+                0,
+                0,
+                &self.up,
+                0,
+                l.up.k,
+                l.up.m,
+                moe.u_slice,
+            )?;
+        }
+        self.ev_join_b.record(sb)?;
+        s.wait_event(&self.ev_join_b)?;
+
+        self.ops
+            .swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, n_used * n_ffe)?;
+        if !moe_ops.qmv_id_q8_batch(
+            s,
+            l.down.ty,
+            &l.down.buf,
+            &self.xq,
+            &self.xsc,
+            tbl,
+            &self.top_ids,
+            0,
+            n_used,
+            &self.moe_tmp,
+            0,
+            l.down.k,
+            l.down.m,
+            moe.d_slice,
+            n_ffe / 32,
+        )? {
+            moe_ops.qmv_id_batch(
+                s,
+                l.down.ty,
+                &l.down.buf,
+                tbl,
+                &self.top_ids,
+                0,
+                n_used,
+                &self.act,
+                0,
+                n_ffe,
+                &self.moe_tmp,
+                0,
+                l.down.k,
+                l.down.m,
+                moe.d_slice,
+            )?;
+        }
+        moe_ops.add_scaled_id(s, &self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, 1)?;
+
+        if let Some([sg, su, sd]) = &moe.shexp {
+            if sg.ty.uses_q8_act() || su.ty.uses_q8_act() {
+                self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, ne / 32)?;
+            }
+            self.ev_fork.record(s)?;
+            sb.wait_event(&self.ev_fork)?;
+            self.qmv(sg, s, &self.xn, &self.gate)?;
+            self.qmv(su, sb, &self.xn, &self.up)?;
+            self.ev_join_b.record(sb)?;
+            s.wait_event(&self.ev_join_b)?;
+            self.ops.swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, sg.m)?;
+            self.qmv(sd, s, &self.act, &self.moe_tmp)?;
+            self.ops.add(s, &self.o, &self.moe_tmp, &self.o, ne)?;
+        }
+        Ok(())
+    }
+
+    /// Batched MoE FFN (`minicpm5_moe`, `qwen3moe`) over `rows` rows of `self.xn`, result in `self.o`.
+    fn record_moe_batch(&self, s: &HipStream, l: &HipLayer, moe: &HipMoe, rows: u32) -> Result<(), ocak_hip::HipError> {
+        let m = self.cfg.moe.as_ref().expect("moe config");
+        let moe_ops = self.moe_ops.as_ref().expect("moe_ops");
+        let tbl = self.iq_tbl.as_ref().expect("iq_tbl");
+        let (ne, n_exp, n_used, n_ffe) = (self.cfg.n_embd as u32, m.n_expert as u32, m.n_used as u32, m.n_ff_exp as u32);
+
+        if moe.router.ty.uses_q8_act() || l.gate.ty.uses_q8_act() || l.up.ty.uses_q8_act() {
+            self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, rows * ne / 32)?;
+        }
+        self.qmm(&moe.router, s, &self.xn, &self.router_logits, rows)?;
+        if m.sigmoid {
+            let (bias, has_bias) = match &moe.exp_probs_b {
+                Some(b) => (b, true),
+                None => (&self.router_logits, false),
+            };
+            moe_ops.moe_topk(
+                s,
+                &self.router_logits,
+                bias,
+                &self.top_ids,
+                &self.top_w,
+                n_exp,
+                n_used,
+                has_bias,
+                m.norm_weights,
+                m.scale,
+                rows,
+            )?;
+        } else {
+            moe_ops.moe_topk_softmax(s, &self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, rows)?;
+        }
+
+        if rows >= 8 {
+            moe_ops.moe_group(s, &self.top_ids, &self.moe_list, rows * n_used, n_exp, rows)?;
+            if !moe_ops.qmm_grouped_q8(
+                s,
+                l.gate.ty,
+                &l.gate.buf,
+                &self.xq,
+                &self.xsc,
+                tbl,
+                moe.g_slice,
+                n_used,
+                &self.gate,
+                0,
+                l.gate.k,
+                l.gate.m,
+                n_exp,
+                Some(&self.moe_list),
+                rows,
+            )? {
+                moe_ops.qmm_grouped(
+                    s,
+                    l.gate.ty,
+                    &l.gate.buf,
+                    tbl,
+                    moe.g_slice,
+                    &self.xn,
+                    0,
+                    ne,
+                    n_used,
+                    &self.gate,
+                    0,
+                    l.gate.k,
+                    l.gate.m,
+                    n_exp,
+                    Some(&self.moe_list),
+                    rows,
+                )?;
+            }
+            if !moe_ops.qmm_grouped_q8(
+                s,
+                l.up.ty,
+                &l.up.buf,
+                &self.xq,
+                &self.xsc,
+                tbl,
+                moe.u_slice,
+                n_used,
+                &self.up,
+                0,
+                l.up.k,
+                l.up.m,
+                n_exp,
+                Some(&self.moe_list),
+                rows,
+            )? {
+                moe_ops.qmm_grouped(
+                    s,
+                    l.up.ty,
+                    &l.up.buf,
+                    tbl,
+                    moe.u_slice,
+                    &self.xn,
+                    0,
+                    ne,
+                    n_used,
+                    &self.up,
+                    0,
+                    l.up.k,
+                    l.up.m,
+                    n_exp,
+                    Some(&self.moe_list),
+                    rows,
+                )?;
+            }
+            self.ops.swiglu(s, &self.gate, &self.up, &self.act, rows * n_used * n_ffe)?;
+            self.kernels
+                .quant_q8(s, &self.act, &self.xq, &self.xsc, rows * n_used * n_ffe / 32)?;
+            if !moe_ops.qmm_grouped_q8(
+                s,
+                l.down.ty,
+                &l.down.buf,
+                &self.xq,
+                &self.xsc,
+                tbl,
+                moe.d_slice,
+                1,
+                &self.moe_tmp,
+                0,
+                l.down.k,
+                l.down.m,
+                n_exp,
+                Some(&self.moe_list),
+                rows,
+            )? {
+                moe_ops.qmm_grouped(
+                    s,
+                    l.down.ty,
+                    &l.down.buf,
+                    tbl,
+                    moe.d_slice,
+                    &self.act,
+                    0,
+                    n_ffe,
+                    1,
+                    &self.moe_tmp,
+                    0,
+                    l.down.k,
+                    l.down.m,
+                    n_exp,
+                    Some(&self.moe_list),
+                    rows,
+                )?;
+            }
+        } else {
+            for t in 0..rows {
+                let slot_base = t * n_used;
+                let y_off = t * n_used * n_ffe;
+                moe_ops.qmv_id_batch(
+                    s,
+                    l.gate.ty,
+                    &l.gate.buf,
+                    tbl,
+                    &self.top_ids,
+                    slot_base,
+                    n_used,
+                    &self.xn,
+                    t * ne,
+                    0,
+                    &self.gate,
+                    y_off,
+                    l.gate.k,
+                    l.gate.m,
+                    moe.g_slice,
+                )?;
+                moe_ops.qmv_id_batch(
+                    s,
+                    l.up.ty,
+                    &l.up.buf,
+                    tbl,
+                    &self.top_ids,
+                    slot_base,
+                    n_used,
+                    &self.xn,
+                    t * ne,
+                    0,
+                    &self.up,
+                    y_off,
+                    l.up.k,
+                    l.up.m,
+                    moe.u_slice,
+                )?;
+            }
+            self.ops.swiglu(s, &self.gate, &self.up, &self.act, rows * n_used * n_ffe)?;
+            for t in 0..rows {
+                let slot_base = t * n_used;
+                let a_off = t * n_used * n_ffe;
+                let tmp_off = t * n_used * ne;
+                moe_ops.qmv_id_batch(
+                    s,
+                    l.down.ty,
+                    &l.down.buf,
+                    tbl,
+                    &self.top_ids,
+                    slot_base,
+                    n_used,
+                    &self.act,
+                    a_off,
+                    n_ffe,
+                    &self.moe_tmp,
+                    tmp_off,
+                    l.down.k,
+                    l.down.m,
+                    moe.d_slice,
+                )?;
+            }
+        }
+        moe_ops.add_scaled_id(s, &self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, rows)?;
+
+        if let Some([sg, su, sd]) = &moe.shexp {
+            if sg.ty.uses_q8_act() || su.ty.uses_q8_act() {
+                self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, rows * ne / 32)?;
+            }
+            self.qmm(sg, s, &self.xn, &self.gate, rows)?;
+            self.qmm(su, s, &self.xn, &self.up, rows)?;
+            self.ops.swiglu(s, &self.gate, &self.up, &self.act, rows * sg.m)?;
+            if sd.ty.uses_q8_act() {
+                self.kernels.quant_q8(s, &self.act, &self.xq, &self.xsc, rows * sd.k / 32)?;
+            }
+            self.qmm(sd, s, &self.act, &self.moe_tmp, rows)?;
+            self.ops.add(s, &self.o, &self.moe_tmp, &self.o, rows * ne)?;
+        }
+        Ok(())
+    }
+
+    /// Dense or MoE FFN of layer `l` over `rows` rows of `self.xn`, result in `self.o`. `forked` runs the gate
     /// and up projections on two streams (graph-captured verify paths).
     fn record_ffn_batch(&self, s: &HipStream, l: &HipLayer, rows: u32, forked: bool) -> Result<(), ocak_hip::HipError> {
+        if let Some(moe) = &l.moe {
+            return self.record_moe_batch(s, l, moe, rows);
+        }
         let ne = self.cfg.n_embd as u32;
         if l.gate.hadamard || l.up.hadamard {
             self.hadamard_q8(s, &self.xn, ne, rows, None)?;
@@ -3435,6 +3971,7 @@ impl Executor for HipExec {
                 rope_base,
                 use_rope_factors,
                 head_gate_w,
+                attn_gate_w,
                 ..
             } = &l.mixer
             {
@@ -3442,7 +3979,8 @@ impl Executor for HipExec {
                 let need_q8 = wq.ty.uses_q8_act()
                     || wk.ty.uses_q8_act()
                     || wv.ty.uses_q8_act()
-                    || head_gate_w.as_ref().is_some_and(|w| w.ty.uses_q8_act());
+                    || head_gate_w.as_ref().is_some_and(|w| w.ty.uses_q8_act())
+                    || attn_gate_w.as_ref().is_some_and(|w| w.ty.uses_q8_act());
                 if wq.hadamard || wk.hadamard || wv.hadamard {
                     self.hadamard_q8(s, &self.xn, ne, b, None).map_err(map_e)?;
                 } else if need_q8 {
@@ -3456,6 +3994,9 @@ impl Executor for HipExec {
                 self.qmm(wv, s, &self.xn, &self.v, b).map_err(map_e)?;
                 if let Some(hgw) = head_gate_w {
                     self.qmm(hgw, s, &self.xn, &self.head_gate_buf, b).map_err(map_e)?;
+                }
+                if let Some(agw) = attn_gate_w {
+                    self.qmm(agw, s, &self.xn, &self.q_gate, b).map_err(map_e)?;
                 }
                 if *gated_q {
                     self.hops.split_qg(s, &self.qg, &self.q, &self.q_gate, nh, hd, b).map_err(map_e)?;
@@ -3595,7 +4136,7 @@ impl Executor for HipExec {
                     }
                 }
 
-                if *gated_q {
+                if *gated_q || attn_gate_w.is_some() {
                     self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, b * qd).map_err(map_e)?;
                 }
                 if head_gate_w.is_some() {
@@ -3755,7 +4296,7 @@ mod tests {
         };
         let g = Arc::new(GgufFile::open(&model_path).unwrap());
         let cfg = ModelConfig::from_gguf(&g).unwrap();
-        let mut exec = match HipExec::new(Arc::clone(&g), cfg.clone(), 16, 0, None) {
+        let mut exec = match HipExec::new(Arc::clone(&g), cfg.clone(), 16, 0, None, 0) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("skipping hip_decode_matches_verify_bitwise: {e}");
