@@ -663,7 +663,7 @@ impl NativeEngine {
             let want = std::env::var("OCAK_MTP_DRAFTS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(1)
+                .unwrap_or(2)
                 .clamp(1, 3);
             verify_cap = exec.reserve_verify_state(want);
             if verify_cap == 0 {
@@ -1471,7 +1471,7 @@ impl NativeEngine {
             std::env::var("OCAK_MTP_DRAFTS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(if self.native_mtp { 1 } else { 2 })
+                .unwrap_or(2)
                 .clamp(1, 3)
                 .min(self.verify_cap.max(1))
         } else {
@@ -1555,7 +1555,12 @@ impl NativeEngine {
             // while later drafts are being accepted often enough (EMA of P(draft k+1 | draft k)),
             // with a periodic probe to notice when acceptance recovers.
             mtp_step += 1;
-            let want = if chain_ema >= 0.5 || mtp_step % 16 == 0 { n_drafts } else { 1 };
+            let ema_thresh = if self.native_mtp { 0.65 } else { 0.5 };
+            let want = if chain_ema >= ema_thresh || mtp_step % 16 == 0 {
+                n_drafts
+            } else {
+                1
+            };
             let nd = want
                 .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
                 .min(self.max_ctx.saturating_sub(tokens.len() + 1));

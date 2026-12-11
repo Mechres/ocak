@@ -160,7 +160,7 @@ KV are not scaled down, so they are a best case for such a card).
 | pinned to 3000 MB | 26 / 499 | 47 / 641 | 61 / 703 |
 | pinned to 1500 MB | 17 / 351 | 24 / 548 | 51 / 683 |
 
-With the MTP head on, IQ4_XS decoded at 63-80 tok/s and IQ3_XXS at 79-86 (65-72 at the 3000 MB pin); decode drifted by
+With the MTP head on, IQ4_XS decoded at 63-80 tok/s at `v0.6.4` (73-84 tok/s on story/prose/code and 109 tok/s on counting after the Dec 2026 Qwen4 Vulkan MTP, `qmvqi_iq4_xs`, and wide `qmvq_q8_0` optimizations with adaptive 1-vs-2 drafting) and IQ3_XXS at 79-86 (65-72 at the 3000 MB pin); decode drifted by
 about 10% between sessions on the same configuration (IQ4_XS, MTP off: 68, later 64), so compare rows only within
 one session. At the 3000 MB pin MTP made IQ4_XS slower (33-36 against 47 with MTP off). IQ3_XXS puts all 40
 layers in host memory behind 103-expert caches at the default budget. Quality was only spot-checked, not
