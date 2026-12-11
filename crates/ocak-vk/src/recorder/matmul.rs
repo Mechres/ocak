@@ -6,6 +6,19 @@ impl<'a> Recorder<'a> {
         if self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, 1) {
             return;
         }
+        // Wide F32 matrices with few rows (Gemma 4 per_layer_model_proj, Inkling/Xing/Qwen4): one workgroup per row.
+        if ty == WType::F32 && k >= 2048 && k.is_multiple_of(4) && m <= 512 && w_off.is_multiple_of(16) && x_off.is_multiple_of(4) {
+            let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
+            self.dispatch_raw(
+                &self.ctx.pipelines.qmv_f32_wg,
+                &[w.buf, x.buf, y.buf],
+                bytemuck::cast_slice(&pc),
+                m,
+                1,
+                1,
+            );
+            return;
+        }
         // Wide F16 matrices with few rows (Xing hyper-connection `hc_*_fn`, 24 x 14336): one workgroup per row.
         if ty == WType::F16 && k >= 2048 && k.is_multiple_of(8) && m <= 512 && w_off.is_multiple_of(16) && x_off.is_multiple_of(4) {
             let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
@@ -19,8 +32,8 @@ impl<'a> Recorder<'a> {
             );
             return;
         }
-        // Wide BF16 matrices with few rows (Qwen4 hyper-connection `down`): one workgroup per row.
-        if ty == WType::BF16 && k.is_multiple_of(2048) && w_off.is_multiple_of(16) && x_off.is_multiple_of(4) {
+        // Wide BF16 matrices with few rows (Qwen4 hyper-connection `down`, Gemma 4 per_layer_model_proj): one workgroup per row.
+        if ty == WType::BF16 && k >= 2048 && k.is_multiple_of(8) && m <= 512 && w_off.is_multiple_of(16) && x_off.is_multiple_of(4) {
             let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
             self.dispatch_raw(
                 &self.ctx.pipelines.qmv_bf16_wg,
@@ -376,6 +389,25 @@ impl<'a> Recorder<'a> {
         }
         let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), batch];
         let gx = m.div_ceil(4);
+        // Wide F32 matrices with few rows (Gemma 4, Inkling, Xing, Qwen4): one workgroup per row, 1..4 tokens.
+        if ty == WType::F32
+            && batch <= 4
+            && k >= 2048
+            && k.is_multiple_of(4)
+            && m <= 512
+            && w_off.is_multiple_of(16)
+            && x_off.is_multiple_of(4)
+        {
+            self.dispatch_raw(
+                &self.ctx.pipelines.qmv_f32_wg,
+                &[w.buf, x.buf, y.buf],
+                bytemuck::cast_slice(&pc),
+                m,
+                1,
+                1,
+            );
+            return;
+        }
         // Wide F16 matrices with few rows (Xing hyper-connection `hc_*_fn`): one workgroup per row, 1..4 tokens.
         if ty == WType::F16
             && batch <= 4
@@ -395,8 +427,15 @@ impl<'a> Recorder<'a> {
             );
             return;
         }
-        // Wide BF16 matrices (hyper-connection `down`): one workgroup per row, the row read once for up to 4 tokens.
-        if ty == WType::BF16 && batch <= 4 && k.is_multiple_of(2048) && w_off.is_multiple_of(16) && x_off.is_multiple_of(4) {
+        // Wide BF16 matrices (hyper-connection `down`, Gemma 4 per_layer_model_proj): one workgroup per row, 1..4 tokens.
+        if ty == WType::BF16
+            && batch <= 4
+            && k >= 2048
+            && k.is_multiple_of(8)
+            && m <= 512
+            && w_off.is_multiple_of(16)
+            && x_off.is_multiple_of(4)
+        {
             self.dispatch_raw(
                 &self.ctx.pipelines.qmv_bf16_wg,
                 &[w.buf, x.buf, y.buf],

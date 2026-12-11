@@ -1,0 +1,39 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Wide F32 matvec (1..4 tokens): one 256-thread workgroup per output row, 128-bit vec4 loads of the
+// row and the activation. For matrices with a long k and few rows (e.g. Gemma 4 per_layer_model_proj
+// 256 x 2560, Inkling/Xing/Qwen4 router/control projections), where 4-rows-per-workgroup leaves CUs idle.
+// Requires: 16-byte aligned w_off and row_bytes, x_off % 4 == 0, k % 4 == 0.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { vec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint w_off; uint x_off; uint y_off; uint k; uint m; uint row_bytes; uint batch; } pc;
+shared float sm[4][8];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint base = (pc.w_off + row * pc.row_bytes) >> 4;
+    uint xb = pc.x_off >> 2;
+    uint nv = pc.k >> 2; // vec4 (4 f32) per row
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    for (uint i = tid; i < nv; i += 256u) {
+        vec4 wv = w4[base + i];
+        for (uint t = 0u; t < 4u; t++) {
+            if (t < pc.batch) {
+                acc[t] += dot(wv, x4[xb + t * nv + i]);
+            }
+        }
+    }
+    for (uint t = 0u; t < 4u; t++) {
+        if (t >= pc.batch) break;
+        float s32 = subgroupClusteredAdd(acc[t], 32u);
+        if ((tid & 31u) == 0u) sm[t][tid >> 5] = s32;
+    }
+    barrier();
+    if (tid < pc.batch) {
+        float tot = 0.0;
+        for (uint j = 0u; j < 8u; j++) tot += sm[tid][j];
+        y[pc.y_off + tid * pc.m + row] = tot;
+    }
+}

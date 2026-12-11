@@ -27,6 +27,7 @@ fn main() {
         "attention_merge",
         "embed",
         "qmv_f32",
+        "qmv_f32_wg",
         "qmv_f16",
         "qmv_f16_wg",
         "qmv_bf16",
