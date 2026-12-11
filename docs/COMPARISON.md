@@ -177,11 +177,12 @@ same RX 6700 XT and method (`pp512` / `tg128`, 3 repetitions, speculation off):
 | Model (file) | Size | pp512 llama.cpp | pp512 ocak | tg128 llama.cpp | tg128 ocak |
 |---|---:|---:|---:|---:|---:|
 | Nanbeige4.3-3B-Q4_K_M (`nanbeige`, 22x2 looped) | 2.60 GiB | 1107 | 1179 (+6.5%) | 76.5 | 69.2 (-9.5%) |
-| MiniCPM5-15B-A2.5B-Q4_K_M (`minicpm5_moe`, 160x16+1) | 8.49 GiB | 1932 | 1698 (-12.1%) | 166.7 | 133.6 (-19.9%) |
+| MiniCPM5-15B-A2.5B-Q4_K_M (`minicpm5_moe`, 160x16+1) | 8.49 GiB | 1932 | 1705 (-11.7%) | 166.7 | 155.6 (-6.7%) |
 
 Note that `llama-bench -p 512 -n 128` times `tg128` from depth 0, while `ocak bench` times `tg128` right after the
-512-token prompt. On MiniCPM5-15B-A2.5B, ocak's remaining decode gap is largely Q4_K `qmv_id_batch` (float-dequant
-indexed matvec across 16 small `n_ff_exp = 512` experts) versus llama.cpp's int8-dot MoE decode path.
+512-token prompt. Raising `qmvqi` to `count <= 32` (enabling `sdot4` `qmvqi_q4_k` / `qmvqi_q6_k` for 16 active
+experts) and rewriting `moe_topk.comp` with subgroup-max + ballot selection lifted MiniCPM5-15B-A2.5B decode from
+133.6 to 155.6 tok/s (+16.5%, peak 156.3).
 
 ## Not compared
 

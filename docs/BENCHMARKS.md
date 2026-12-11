@@ -26,7 +26,7 @@ prefill by up to ~10-15% compared with an idle GPU; treat differences under ~5% 
 | Ornith-1.5-9B Q4_K_M | `qwen35` | 5.38 GiB | 1001 | 113 | 98% |
 | Ternary-Bonsai-2.5-27B PTQ1_0 | `qwen35` | 5.80 GiB | 342 | 34 | 100% |
 | Qwen3.8-27B UD-IQ2_S | `qwen35` | 7.80 GiB | 306 | 36 | |
-| MiniCPM5-15B-A2.5B Q4_K_M | `minicpm5_moe` (MoE) | 8.49 GiB | 1693 | 134 | |
+| MiniCPM5-15B-A2.5B Q4_K_M | `minicpm5_moe` (MoE) | 8.49 GiB | 1705 | 156 | |
 | RVN IQ2_S | `qwen35` | 9.14 GiB | 284 | 66 | 100% |
 | Qwen3.8-27B i1-Q2_K | `qwen35` | 10.12 GiB | 321 | 56 | 100% |
 | Xing4.0-29B-A4B IQ3_XXS | `xing4_0` (MoE) | 10.79 GiB | 985 | 42 | |
