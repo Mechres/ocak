@@ -1296,9 +1296,91 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
+    /// Records only the KV and indexer cache writes of the MTP block for `bt` pairs (`h_in`, `e_in`) starting at
+    /// drafter slot `pos0`. Skips Q projection, attention, output projection, and the FFN/MoE block, none of which
+    /// affect persistent state when warming the drafter's KV cache.
+    fn rec_mtp_kv_only(
+        &self,
+        rec: &mut ocak_vk::Recorder<'_>,
+        m: &GMtp,
+        h_in: (&Buffer, u64),
+        e_in: (&Buffer, u64),
+        pos0: usize,
+        bt: u32,
+    ) {
+        let (n, streams, _, _, _, _) = self.cpu.dims();
+        let (eps, _) = self.cpu.eps_base();
+        let b = &self.b;
+        let (nn, st) = (n as u32, streams as u32);
+        let l = &m.layer;
+        let in_buf = if bt == 1 { &m.in4 } else { &b.e_tmp };
+        let h_stride = st * nn;
+        let in_stride = st * 2 * nn;
+        if bt == 1 {
+            rec.rms_norm_batch_io(e_in.0, e_in.1, nn, &m.enorm, 0, in_buf, 0, nn, nn, eps, 1);
+            for s in 0..streams {
+                let o = (s * n) as u64;
+                rec.rms_norm_batch_io(
+                    h_in.0,
+                    h_in.1 + o,
+                    h_stride,
+                    &m.hnorm,
+                    o,
+                    in_buf,
+                    s as u64 * 2 * n as u64 + n as u64,
+                    in_stride,
+                    nn,
+                    eps,
+                    1,
+                );
+            }
+            rec.barrier();
+            for s in 1..streams {
+                rec.copy(in_buf, 0, in_buf, s as u64 * 2 * n as u64, nn);
+            }
+            rec.barrier();
+        } else {
+            for s in 0..streams {
+                let o = (s * n) as u64;
+                rec.rms_norm_batch_io(
+                    e_in.0,
+                    e_in.1,
+                    nn,
+                    &m.enorm,
+                    0,
+                    in_buf,
+                    s as u64 * 2 * n as u64,
+                    in_stride,
+                    nn,
+                    eps,
+                    bt,
+                );
+                rec.rms_norm_batch_io(
+                    h_in.0,
+                    h_in.1 + o,
+                    h_stride,
+                    &m.hnorm,
+                    o,
+                    in_buf,
+                    s as u64 * 2 * n as u64 + n as u64,
+                    in_stride,
+                    nn,
+                    eps,
+                    bt,
+                );
+            }
+            rec.barrier();
+        }
+        Self::mm(rec, &m.eh, 0, m.eh.m, in_buf, &b.res, bt * st);
+        rec.barrier();
+        let rope0 = (pos0 as i64 + self.delta) as u32;
+        self.rec_hc_mix(rec, &l.hc_attn, &b.inj_a, bt);
+        self.rec_full_kv_only(rec, l, pos0, bt, rope0);
+    }
+
     /// One MTP draft: greedy next-token prediction for the pair (`h`, `token`) at drafter slot `pos`. `h` is the main
     /// model's 4-stream residual, or None to chain from the previous draft's output. Any deferred 1-row gap-fill warms
-    /// from `mtp_warm_rows` are folded into this submit so they pay no extra fence wait.
+    /// from `mtp_warm_rows` are folded into this submit (KV/indexer only) so they pay no extra fence wait or FFN work.
     fn mtp_draft_step(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
         let max_pos = self.pending_mtp_warm.iter().map(|w| w.2).fold(pos, usize::max);
         self.ensure_cap(max_pos + 8)?;
@@ -1313,7 +1395,7 @@ impl Qwen4VkExec {
             rec.update(&self.b.res, 0, bytemuck::cast_slice(wh));
             rec.update(&m.emb, 0, bytemuck::cast_slice(wemb));
             rec.barrier();
-            self.rec_mtp_block(&mut rec, m, (&m.emb, 0), *wpos);
+            self.rec_mtp_kv_only(&mut rec, m, (&self.b.res, 0), (&m.emb, 0), *wpos, 1);
         }
         rec.update(&m.emb, 0, bytemuck::cast_slice(&emb));
         if let Some(h) = h {
@@ -1371,10 +1453,19 @@ impl Qwen4VkExec {
         let t0 = std::time::Instant::now();
         let mut rec = ctx.try_begin().map_err(be)?;
         rec.set_defer_barriers(defer_barriers());
-        for i in 0..cnt {
-            rec.copy(&m.hrows, (i * hw) as u64, &self.b.res, 0, hw as u32);
-            rec.barrier();
-            self.rec_mtp_block(&mut rec, m, (&m.erows, (i * n) as u64), pos0 + i);
+        let max_bt = ((self.b.e_tmp.size() as usize / 4) / (streams * 2 * n)).max(1);
+        let mut off = 0usize;
+        while off < cnt {
+            let bt = (cnt - off).min(max_bt);
+            self.rec_mtp_kv_only(
+                &mut rec,
+                m,
+                (&m.hrows, (off * hw) as u64),
+                (&m.erows, (off * n) as u64),
+                pos0 + off,
+                bt as u32,
+            );
+            off += bt;
         }
         rec.finish_and_wait().map_err(be)?;
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
@@ -1561,6 +1652,70 @@ impl Qwen4VkExec {
         rec.gated_rms_norm_sigmoid_batch(&b.dn_out, norm, &b.z, &b.dn_norm, vh as u32, sd as u32, eps, bt);
         rec.barrier();
         Self::mm(rec, out, 0, out.m, &b.dn_norm, &b.block, bt);
+        rec.barrier();
+    }
+
+    /// Records only the KV and indexer key writes of a full-attention layer (used for MTP prompt warmup and
+    /// 1-row gap-fills, where the layer's attention output and FFN are discarded).
+    fn rec_full_kv_only(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, pos0: usize, bt: u32, rope0: u32) {
+        let GMixer::Full {
+            k,
+            v,
+            k_norm,
+            kv,
+            idx,
+            ..
+        } = &l.mixer
+        else {
+            unreachable!()
+        };
+        let (_, _, _, n_kv, hd, n_rot) = self.cpu.dims();
+        let (eps, base) = self.cpu.eps_base();
+        let b = &self.b;
+        let (nkv, hdu) = (n_kv as u32, hd as u32);
+        let (_, idim, _, kpool) = self.cpu.idx_params();
+        Self::mm(rec, k, 0, k.m, &b.mixed, &b.k, bt);
+        Self::mm(rec, v, 0, v.m, &b.mixed, &b.v, bt);
+        if let Some(ix) = idx {
+            Self::mm(rec, &ix.k_proj, 0, ix.k_proj.m, &b.mixed, &b.idx_k, bt);
+        }
+        rec.barrier();
+        rec.rms_norm_heads_batch(&b.k, 0, k_norm, nkv, hdu, eps, bt);
+        if let Some(ix) = idx {
+            rec.copy(&b.idx_k, 0, &ix.raw, (pos0 * idim) as u64, bt * idim as u32);
+        }
+        rec.barrier();
+        if bt == 1 {
+            rec.rope(&b.q, 0, &b.k, 0, 0, nkv, hdu, n_rot as u32, rope0, base, 1);
+        } else {
+            rec.rope_ext_batch(&b.q, 0, &b.k, 0, &b.factors, false, 0, nkv, hdu, n_rot as u32, rope0, base, 1, bt);
+        }
+        rec.barrier();
+        if bt == 1 {
+            rec.kv_write(&b.k, 0, &b.v, 0, kv, 0, &b.pt, 0, pos0 as u32, nkv * hdu, hdu);
+        } else {
+            rec.kv_write_batch(&b.k, 0, &b.v, 0, kv, 0, &b.pt, 0, pos0 as u32, nkv * hdu, hdu, bt);
+        }
+        if let Some(ix) = idx {
+            let (b_lo, b_hi) = (pos0 / kpool, (pos0 + bt as usize) / kpool);
+            if b_hi > b_lo {
+                let secs = self.cpu.rope_sections().map(|v| v as u32);
+                rec.idx_pool(
+                    &ix.raw,
+                    &ix.k_norm,
+                    &ix.pooled,
+                    &b.pos3_all,
+                    b_lo as u32,
+                    (b_hi - b_lo) as u32,
+                    kpool as u32,
+                    idim as u32,
+                    n_rot as u32,
+                    base,
+                    eps,
+                    [secs[0], secs[1], secs[2]],
+                );
+            }
+        }
         rec.barrier();
     }
 
