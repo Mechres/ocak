@@ -105,6 +105,7 @@ struct VkSwa {
     last: Vec<u32>,
 }
 
+#[derive(Clone)]
 struct WeightBuf {
     buf: Arc<Buffer>,
     ty: WType,
@@ -137,6 +138,7 @@ enum VkMixer {
         rope_base: f32,
         use_rope_factors: bool,
         head_gate_w: Option<WeightBuf>,
+        attn_gate_w: Option<WeightBuf>,
     },
     ShortConv {
         in_proj: WeightBuf,
@@ -168,9 +170,13 @@ enum VkMixer {
 /// Routed-experts FFN of a layer (Qwen3-MoE): the layer's `gate`/`up`/`down` are the stacked expert tensors
 /// (`m` rows per expert), `router` is the `[n_expert, n_embd]` gate.
 struct VkMoe {
-    /// Gemma 4's extra pieces (fused gate/up experts, norms, scales); None for Qwen3-MoE.
+    /// Gemma 4's extra pieces (fused gate/up experts, norms, scales); None for Qwen3-MoE / MiniCPM5 MoE.
     g4: Option<VkG4Moe>,
     router: WeightBuf,
+    /// Optional sigmoid router selection bias (`blk.{i}.exp_probs_b.bias`, MiniCPM5 MoE).
+    exp_probs_b: Option<Buffer>,
+    /// Optional shared expert `[gate, up, down]` (`ffn_{gate,up,down}_shexp.weight`, MiniCPM5 MoE).
+    shexp: Option<[WeightBuf; 3]>,
     g_slice: u64,
     u_slice: u64,
     d_slice: u64,
@@ -713,7 +719,7 @@ impl VkExec {
         } else {
             None
         };
-        let mut layers = Vec::with_capacity(cfg.n_layer);
+        let mut layers: Vec<VkLayer> = Vec::with_capacity(cfg.n_layer);
         let mut max_conv_ch = 4usize;
         let mut max_v_dim = 4usize;
         let mut max_v_heads = 4usize;
@@ -804,7 +810,7 @@ impl VkExec {
                 .unwrap_or((u64::MAX, discrete_reserve));
             let mut left = free.saturating_sub(fixed).saturating_sub(reserve);
             let mut first = cfg.n_layer;
-            for i in 0..cfg.n_layer {
+            for i in 0..cfg.n_layer_phys {
                 let lb = layer_bytes(i);
                 if lb > left {
                     first = i;
@@ -818,6 +824,112 @@ impl VkExec {
             first
         };
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
+            if i >= cfg.n_layer_phys {
+                let phys_i = i % cfg.n_layer_phys;
+                let phys = &layers[phys_i];
+                let p = |s: &str| format!("blk.{phys_i}.{s}");
+                let LayerKind::FullAttn { kv_layer_idx, .. } = kind else {
+                    return Err(EngineError::Unsupported("looped non-attention layer".into()));
+                };
+                let VkMixer::FullAttn {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    bq,
+                    bk,
+                    bv,
+                    q_norm,
+                    k_norm,
+                    gated_q,
+                    n_head_kv,
+                    head_dim,
+                    n_head,
+                    n_rot,
+                    writes_kv,
+                    sliding_window,
+                    rope_base,
+                    use_rope_factors,
+                    head_gate_w,
+                    attn_gate_w,
+                    ..
+                } = &phys.mixer
+                else {
+                    return Err(EngineError::Unsupported("looped non-attention mixer".into()));
+                };
+                layers.push(VkLayer {
+                    attn_norm: if cfg.pre_norms {
+                        upload_f32(&ctx, &g, &p("attn_norm.weight"))?
+                    } else {
+                        mk(1)?
+                    },
+                    ffn_norm: if cfg.pre_norms {
+                        upload_f32(&ctx, &g, &p(&cfg.ffn_norm_suffix))?
+                    } else {
+                        mk(1)?
+                    },
+                    post_attn_norm: if cfg.has_post_norms {
+                        Some(upload_f32(&ctx, &g, &p("post_attention_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                    post_ffw_norm: if cfg.has_post_norms {
+                        Some(upload_f32(&ctx, &g, &p("post_ffw_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                    mixer: VkMixer::FullAttn {
+                        wq: wq.clone(),
+                        wk: wk.clone(),
+                        wv: wv.clone(),
+                        wo: wo.clone(),
+                        bq: if bq.is_some() {
+                            Some(upload_f32(&ctx, &g, &p("attn_q.bias"))?)
+                        } else {
+                            None
+                        },
+                        bk: if bk.is_some() {
+                            Some(upload_f32(&ctx, &g, &p("attn_k.bias"))?)
+                        } else {
+                            None
+                        },
+                        bv: if bv.is_some() {
+                            Some(upload_f32(&ctx, &g, &p("attn_v.bias"))?)
+                        } else {
+                            None
+                        },
+                        q_norm: if q_norm.is_some() {
+                            Some(upload_f32(&ctx, &g, &p("attn_q_norm.weight"))?)
+                        } else {
+                            None
+                        },
+                        k_norm: if k_norm.is_some() {
+                            Some(upload_f32(&ctx, &g, &p("attn_k_norm.weight"))?)
+                        } else {
+                            None
+                        },
+                        gated_q: *gated_q,
+                        n_head_kv: *n_head_kv,
+                        head_dim: *head_dim,
+                        n_head: *n_head,
+                        n_rot: *n_rot,
+                        writes_kv: *writes_kv,
+                        kv_layer_idx,
+                        sliding_window: *sliding_window,
+                        rope_base: *rope_base,
+                        use_rope_factors: *use_rope_factors,
+                        head_gate_w: head_gate_w.clone(),
+                        attn_gate_w: attn_gate_w.clone(),
+                    },
+                    gate: phys.gate.clone(),
+                    up: phys.up.clone(),
+                    down: phys.down.clone(),
+                    moe: None,
+                    ple: None,
+                    out_scale: cfg.layer_out_scale.get(i).copied().unwrap_or(1.0),
+                });
+                continue;
+            }
             let p = |s: &str| format!("blk.{i}.{s}");
             let layer_gtt = i >= first_gtt_layer;
             let mixer = match kind {
@@ -834,6 +946,7 @@ impl VkExec {
                     rope_base,
                     use_rope_factors,
                     head_gate,
+                    attn_gate,
                 } => {
                     let b = |s: &str| -> Result<Option<Buffer>, EngineError> {
                         if cfg.qkv_bias {
@@ -892,6 +1005,11 @@ impl VkExec {
                         rope_base,
                         use_rope_factors,
                         head_gate_w: if head_gate {
+                            Some(upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_gate.weight"))?, hdmd)?)
+                        } else {
+                            None
+                        },
+                        attn_gate_w: if attn_gate {
                             Some(upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("attn_gate.weight"))?, hdmd)?)
                         } else {
                             None
@@ -977,6 +1095,8 @@ impl VkExec {
                             post2: upload_f32(&ctx, &g, &p("post_ffw_norm_2.weight"))?,
                         }),
                         router: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?,
+                        exp_probs_b: None,
+                        shexp: None,
                         g_slice: 0,
                         u_slice: 0,
                         d_slice: 0,
@@ -989,13 +1109,27 @@ impl VkExec {
                         },
                     }),
                 )
-            } else if cfg.moe.is_some() {
+            } else if let Some(m) = cfg.moe.filter(|m| i >= m.leading_dense) {
                 // The last `moe_gtt_layers` layers keep their experts in host-visible memory.
                 let gtt = i >= resident_layers;
                 let (gate, g_slice, g_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_gate_exps.weight"))?, gtt)?;
                 let (up, u_slice, u_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_up_exps.weight"))?, gtt)?;
                 let (down, d_slice, d_gtt) = upload_experts(&ctx, &g, req_tensor(&g, &p("ffn_down_exps.weight"))?, gtt)?;
                 let router = upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
+                let exp_probs_b = if m.sigmoid && g.tensor(&p("exp_probs_b.bias")).is_some() {
+                    Some(upload_f32(&ctx, &g, &p("exp_probs_b.bias"))?)
+                } else {
+                    None
+                };
+                let shexp = if m.n_ff_shexp > 0 {
+                    Some([
+                        upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate_shexp.weight"))?, hdmd)?,
+                        upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_up_shexp.weight"))?, hdmd)?,
+                        upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_down_shexp.weight"))?, hdmd)?,
+                    ])
+                } else {
+                    None
+                };
                 (
                     gate,
                     up,
@@ -1003,13 +1137,14 @@ impl VkExec {
                     Some(VkMoe {
                         g4: None,
                         router,
+                        exp_probs_b,
+                        shexp,
                         g_slice,
                         u_slice,
                         d_slice,
                         in_gtt: g_gtt || u_gtt || d_gtt,
                         cache: if gtt && cache_slots > 0 && g_gtt && u_gtt && d_gtt {
-                            let n = cfg.moe.as_ref().map_or(0, |m| m.n_expert);
-                            crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], n, cache_slots)
+                            crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], m.n_expert, cache_slots)
                         } else {
                             None
                         },
@@ -1985,6 +2120,7 @@ impl Executor for VkExec {
                 rope_base,
                 use_rope_factors,
                 head_gate_w,
+                attn_gate_w,
                 ..
             } = &l.mixer
             {
@@ -2000,6 +2136,10 @@ impl Executor for VkExec {
                 if let Some(hg) = head_gate_w {
                     let (hin, hoff) = if hg.hadamard { (xin, xoff) } else { (&self.xn, 0) };
                     rec.qmm(hg.ty, &hg.buf, 0, hin, hoff, &self.head_gate_buf, 0, hg.k, hg.m, batch);
+                }
+                if let Some(ag) = attn_gate_w {
+                    let (ain, aoff) = if ag.hadamard { (xin, xoff) } else { (&self.xn, 0) };
+                    rec.qmm(ag.ty, &ag.buf, 0, ain, aoff, &self.q_gate, 0, ag.k, ag.m, batch);
                 }
                 rec.barrier();
                 if *gated_q {
@@ -2086,7 +2226,7 @@ impl Executor for VkExec {
                     );
                 }
                 rec.barrier();
-                self.record_attn_out(&mut rec, wo, *gated_q, head_gate_w.is_some(), batch, true);
+                self.record_attn_out(&mut rec, wo, *gated_q || attn_gate_w.is_some(), head_gate_w.is_some(), batch, true);
             }
             self.record_layer_tail(&mut rec, li, slots.len(), true, None, LastLayer::Norm(&self.xn));
         }
@@ -2397,7 +2537,26 @@ impl VkExec {
             );
         }
         rec.barrier();
-        rec.moe_topk_softmax_batch(&self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, None, batch);
+        if m.sigmoid {
+            let (bias_buf, has_bias) = match &moe.exp_probs_b {
+                Some(b) => (b, true),
+                None => (&self.router_logits, false),
+            };
+            rec.moe_topk_batch(
+                &self.router_logits,
+                bias_buf,
+                &self.top_ids,
+                &self.top_w,
+                n_exp,
+                n_used,
+                has_bias,
+                m.norm_weights,
+                m.scale,
+                batch,
+            );
+        } else {
+            rec.moe_topk_softmax_batch(&self.router_logits, &self.top_ids, &self.top_w, n_exp, n_used, m.scale, None, batch);
+        }
         rec.barrier();
         // Grouped (expert-sorted) matmuls pay off for prefill-sized batches; small batches (decode, speculative
         // verify, a few slots) read just the selected experts per token. Host-resident experts must first be copied
@@ -2503,6 +2662,9 @@ impl VkExec {
             }
             rec.add_scaled_id_tokens(&self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
             rec.barrier();
+            if let Some(shexp) = &moe.shexp {
+                self.record_shexp_add(rec, shexp, batch);
+            }
             return;
         }
         if grouped {
@@ -2646,6 +2808,33 @@ impl VkExec {
         }
         rec.barrier();
         rec.add_scaled_id_tokens(&self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
+        rec.barrier();
+        if let Some(shexp) = &moe.shexp {
+            self.record_shexp_add(rec, shexp, batch);
+        }
+    }
+
+    /// Shared expert SwiGLU FFN (`o += down(swiglu(gate(xn), up(xn)))`), used by `minicpm5_moe`.
+    fn record_shexp_add(&self, rec: &mut ocak_vk::Recorder<'_>, shexp: &[WeightBuf; 3], batch: u32) {
+        let [sg, su, sd] = shexp;
+        let ne = self.cfg.n_embd as u32;
+        if batch == 1 {
+            rec.qmv(sg.ty, &sg.buf, 0, &self.xn, 0, &self.gate, 0, sg.k, sg.m);
+            rec.qmv(su.ty, &su.buf, 0, &self.xn, 0, &self.up, 0, su.k, su.m);
+        } else {
+            rec.qmm(sg.ty, &sg.buf, 0, &self.xn, 0, &self.gate, 0, sg.k, sg.m, batch);
+            rec.qmm(su.ty, &su.buf, 0, &self.xn, 0, &self.up, 0, su.k, su.m, batch);
+        }
+        rec.barrier();
+        rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * sg.m);
+        rec.barrier();
+        if batch == 1 {
+            rec.qmv(sd.ty, &sd.buf, 0, &self.act, 0, &self.moe_tmp, 0, sd.k, sd.m);
+        } else {
+            rec.qmm(sd.ty, &sd.buf, 0, &self.act, 0, &self.moe_tmp, 0, sd.k, sd.m, batch);
+        }
+        rec.barrier();
+        rec.add(&self.o, 0, &self.moe_tmp, 0, batch * ne);
         rec.barrier();
     }
 
@@ -3015,7 +3204,19 @@ impl VkExec {
             rec.add(&self.o, 0, &self.ds_buf, off, ne);
             rec.barrier();
         }
-        if li + 1 < self.layers.len() {
+        if c.loop_norm_after(li) {
+            for b in 0..rows {
+                rec.add(&self.x, row(b), &self.o, row(b), ne);
+            }
+            rec.barrier();
+            for b in 0..rows {
+                rec.rms_norm(&self.x, row(b), &self.out_norm, 0, &self.x, row(b), ne, c.eps);
+            }
+            rec.barrier();
+            for b in 0..rows {
+                pre_norm(rec, c, &self.x, row(b), &self.layers[li + 1].attn_norm, &self.xn, row(b), ne, 1);
+            }
+        } else if li + 1 < self.layers.len() {
             for b in 0..rows {
                 add_pre_norm(
                     rec,
@@ -3188,6 +3389,7 @@ impl VkExec {
                     rope_base,
                     use_rope_factors,
                     head_gate_w,
+                    attn_gate_w,
                     ..
                 } => {
                     let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, 1, wq.hadamard || wk.hadamard || wv.hadamard, None);
@@ -3201,6 +3403,10 @@ impl VkExec {
                     if let Some(hg) = head_gate_w {
                         let (hin, hoff) = if hg.hadamard { (xin, xoff) } else { (&self.xn, 0) };
                         rec.qmv(hg.ty, &hg.buf, 0, hin, hoff, &self.head_gate_buf, 0, hg.k, hg.m);
+                    }
+                    if let Some(ag) = attn_gate_w {
+                        let (ain, aoff) = if ag.hadamard { (xin, xoff) } else { (&self.xn, 0) };
+                        rec.qmv(ag.ty, &ag.buf, 0, ain, aoff, &self.q_gate, 0, ag.k, ag.m);
                     }
                     rec.barrier();
                     if *gated_q {
@@ -3293,7 +3499,7 @@ impl VkExec {
                         *sliding_window,
                     );
                     rec.barrier();
-                    self.record_attn_out(&mut rec, wo, *gated_q, head_gate_w.is_some(), 1, false);
+                    self.record_attn_out(&mut rec, wo, *gated_q || attn_gate_w.is_some(), head_gate_w.is_some(), 1, false);
                 }
                 VkMixer::ShortConv {
                     in_proj,
@@ -3755,6 +3961,7 @@ impl VkExec {
                     rope_base,
                     use_rope_factors,
                     head_gate_w,
+                    attn_gate_w,
                 } => {
                     // Per-layer geometry (equals the model-wide values except for Gemma 4).
                     let (hd, nh, nr) = (*layer_hd, *layer_nh, *layer_nr);
@@ -3773,6 +3980,10 @@ impl VkExec {
                     if let Some(hg) = head_gate_w {
                         let (hin, hoff) = if hg.hadamard { (xin, xoff) } else { (&self.xn, 0) };
                         rec.qmm(hg.ty, &hg.buf, 0, hin, hoff, &self.head_gate_buf, 0, hg.k, hg.m, batch);
+                    }
+                    if let Some(ag) = attn_gate_w {
+                        let (ain, aoff) = if ag.hadamard { (xin, xoff) } else { (&self.xn, 0) };
+                        rec.qmm(ag.ty, &ag.buf, 0, ain, aoff, &self.q_gate, 0, ag.k, ag.m, batch);
                     }
                     rec.barrier();
                     if *gated_q {
@@ -3996,7 +4207,7 @@ impl VkExec {
                         }
                     }
                     rec.barrier();
-                    if *gated_q {
+                    if *gated_q || attn_gate_w.is_some() {
                         rec.mul_sigmoid(&self.attn, &self.q_gate, batch * qd);
                         rec.barrier();
                     }
@@ -4242,6 +4453,28 @@ impl VkExec {
                     rec.scale(&self.x, 0, batch * ne, l.out_scale);
                     rec.barrier();
                 }
+                if c.loop_norm_after(l_start + li) {
+                    rec.add(&self.x, x_last, &self.o, 0, batch * ne);
+                    rec.barrier();
+                    rec.rms_norm_batch(&self.x, x_last, &self.out_norm, 0, &self.x, x_last, ne, c.eps, batch);
+                    rec.barrier();
+                    if let Some(next) = layer_list.get(li + 1) {
+                        pre_norm(rec, c, &self.x, 0, &next.attn_norm, &self.xn, 0, ne, batch);
+                        rec.barrier();
+                    }
+                    continue;
+                }
+                if let Some(next) = layer_list.get(li + 1) {
+                    pre_norm(rec, c, &self.x, 0, &next.attn_norm, &self.xn, 0, ne, batch);
+                    rec.barrier();
+                }
+                continue;
+            }
+            if c.loop_norm_after(l_start + li) {
+                rec.add(&self.x, x_last, &self.o, 0, batch * ne);
+                rec.barrier();
+                rec.rms_norm_batch(&self.x, x_last, &self.out_norm, 0, &self.x, x_last, ne, c.eps, batch);
+                rec.barrier();
                 if let Some(next) = layer_list.get(li + 1) {
                     pre_norm(rec, c, &self.x, 0, &next.attn_norm, &self.xn, 0, ne, batch);
                     rec.barrier();

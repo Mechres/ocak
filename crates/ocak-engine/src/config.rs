@@ -103,6 +103,8 @@ pub enum LayerKind {
         rope_base: f32,
         use_rope_factors: bool,
         head_gate: bool,
+        /// Elementwise output gate (`blk.{i}.attn_gate.weight` of shape `[n_embd, n_head * head_dim]`, MiniCPM5 MoE).
+        attn_gate: bool,
     },
     ShortConv {
         l_cache: usize,
@@ -115,7 +117,7 @@ pub enum LayerKind {
     },
 }
 
-/// Mixture-of-experts FFN of the generic executors (Qwen3-MoE): softmax router, top-k experts, renormalized weights.
+/// Mixture-of-experts FFN of the generic executors (Qwen3-MoE, Gemma 4 MoE, MiniCPM5 MoE).
 #[derive(Debug, Clone, Copy)]
 pub struct MoeConfig {
     pub n_expert: usize,
@@ -127,12 +129,21 @@ pub struct MoeConfig {
     /// `ffn_gate_up_exps` tensor, the router sees a scaled norm of the residual and the expert outputs carry a
     /// per-expert scale. False for Qwen3-MoE, where `ffn_gate` / `ffn_up` / `ffn_down` of a layer are the experts.
     pub gemma4: bool,
+    /// Sigmoid router with optional `exp_probs_b.bias` (MiniCPM5 MoE) instead of softmax (Qwen3-MoE / Gemma 4).
+    pub sigmoid: bool,
+    /// Renormalize the selected experts' routing weights to sum 1 before multiplying by `scale`.
+    pub norm_weights: bool,
+    /// Number of leading dense FFN layers (`blk.0..leading_dense`) before routed-expert layers begin.
+    pub leading_dense: usize,
+    /// Width of the shared expert FFN (`ffn_{gate,up,down}_shexp.weight`); 0 when absent.
+    pub n_ff_shexp: usize,
 }
 
 impl MoeConfig {
     /// Activation width the FFN scratch buffers must hold per token.
     pub fn scratch_ff(&self, n_ff: usize) -> usize {
-        n_ff.max(self.n_used * self.n_ff_exp * if self.gemma4 { 2 } else { 1 })
+        n_ff.max(self.n_ff_shexp)
+            .max(self.n_used * self.n_ff_exp * if self.gemma4 { 2 } else { 1 })
     }
 }
 
@@ -140,6 +151,10 @@ impl MoeConfig {
 pub struct ModelConfig {
     pub arch: String,
     pub n_layer: usize,
+    /// Number of distinct physical layer blocks in the GGUF (equals `n_layer` except for looped transformers like `nanbeige`).
+    pub n_layer_phys: usize,
+    /// Nanbeige looped transformer: skip the inter-loop `output_norm` between loop passes when true.
+    pub skip_loop_final_norm: bool,
     pub n_kv_layers: usize,
     pub n_embd: usize,
     pub n_ff: usize,
@@ -211,10 +226,20 @@ pub fn is_native_arch(arch: &str) -> bool {
             | "qwen4exp"
             | "xing4_0"
             | "inkling2_loop"
+            | "nanbeige"
+            | "minicpm5_moe"
     )
 }
 
 impl ModelConfig {
+    /// Whether an inter-loop RMSNorm with `output_norm` runs after logical layer `il` (`nanbeige`).
+    #[inline]
+    pub fn loop_norm_after(&self, il: usize) -> bool {
+        self.n_layer_phys < self.n_layer
+            && !self.skip_loop_final_norm
+            && (il + 1).is_multiple_of(self.n_layer_phys)
+            && il + 1 < self.n_layer
+    }
     pub fn kv_dim(&self) -> usize {
         self.n_head_kv * self.head_dim
     }
@@ -275,13 +300,20 @@ impl ModelConfig {
             .to_string();
         if !is_native_arch(&arch) {
             return Err(EngineError::Unsupported(format!(
-                "architecture '{arch}' (native engine supports llama, phi3, olmo2, gemma2, qwen2, qwen3, qwen3moe, gemma3, gemma4, qwen3vl, lfm2, lfm3, qwen35, qwen4exp, xing4_0, inkling2_loop)"
+                "architecture '{arch}' (native engine supports llama, phi3, olmo2, gemma2, qwen2, qwen3, qwen3moe, gemma3, gemma4, qwen3vl, lfm2, lfm3, qwen35, qwen4exp, xing4_0, inkling2_loop, nanbeige, minicpm5_moe)"
             )));
         }
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
         let block_count = req("block_count")? as usize;
         let nextn = g.arch_u64("nextn_predict_layers").unwrap_or(0) as usize;
-        let n_layer = block_count.saturating_sub(nextn);
+        let n_layer_phys = block_count.saturating_sub(nextn);
+        let num_loops = if arch == "nanbeige" {
+            g.arch_u64("num_loops").unwrap_or(1).max(1) as usize
+        } else {
+            1
+        };
+        let n_layer = n_layer_phys.saturating_mul(num_loops);
+        let skip_loop_final_norm = arch == "nanbeige" && g.get_bool("nanbeige.skip_loop_final_norm").unwrap_or(false);
         let n_head = g
             .arch_u64("attention.head_count")
             .or_else(|| {
@@ -345,6 +377,7 @@ impl ModelConfig {
                         rope_base: if is_swa { rope_base_swa } else { rope_base_main },
                         use_rope_factors: !is_swa && has_rope_factors,
                         head_gate: g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
+                        attn_gate: false,
                     });
                     n_kv_layers += 1;
                 }
@@ -372,6 +405,7 @@ impl ModelConfig {
                         rope_base: rope_base_main,
                         use_rope_factors: false,
                         head_gate: false,
+                        attn_gate: false,
                     });
                     n_kv_layers += 1;
                 } else {
@@ -443,6 +477,7 @@ impl ModelConfig {
                     rope_base: if is_swa { base_swa } else { rope_base_main },
                     use_rope_factors: !is_swa && has_rope_factors,
                     head_gate: false,
+                    attn_gate: false,
                 });
             }
         } else if arch == "gemma3" || arch == "gemma2" {
@@ -478,6 +513,7 @@ impl ModelConfig {
                     rope_base: if is_swa { base_swa } else { rope_base_main },
                     use_rope_factors: !is_swa && rope_linear_factor != 1.0,
                     head_gate: false,
+                    attn_gate: false,
                 });
             }
             n_kv_layers = n_layer;
@@ -487,6 +523,7 @@ impl ModelConfig {
             }
             n_head_kv_max = kv_scalar;
             for i in 0..n_layer {
+                let phys = i % n_layer_phys.max(1);
                 layer_kinds.push(LayerKind::FullAttn {
                     n_head_kv: kv_scalar,
                     head_dim,
@@ -494,12 +531,13 @@ impl ModelConfig {
                     n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
                     writes_kv: true,
                     gated_q: false,
-                    qk_norm: g.tensor(&format!("blk.{i}.attn_q_norm.weight")).is_some(),
+                    qk_norm: g.tensor(&format!("blk.{phys}.attn_q_norm.weight")).is_some(),
                     kv_layer_idx: i,
                     sliding_window: 0,
                     rope_base: rope_base_main,
-                    use_rope_factors: arch == "phi3" && has_rope_factors,
+                    use_rope_factors: matches!(arch.as_str(), "phi3" | "nanbeige") && has_rope_factors,
                     head_gate: false,
+                    attn_gate: arch == "minicpm5_moe" && g.tensor(&format!("blk.{phys}.attn_gate.weight")).is_some(),
                 });
             }
             n_kv_layers = n_layer;
@@ -523,37 +561,77 @@ impl ModelConfig {
             "ffn_norm.weight".to_string()
         };
 
-        let moe = if arch == "qwen3moe" || arch == "qwen4exp" || (arch == "gemma4" && g.arch_u64("expert_count").unwrap_or(0) > 0) {
+        let moe = if matches!(arch.as_str(), "qwen3moe" | "qwen4exp" | "minicpm5_moe")
+            || (arch == "gemma4" && g.arch_u64("expert_count").unwrap_or(0) > 0)
+        {
             let n_expert = req("expert_count")? as usize;
             let n_used = req("expert_used_count")? as usize;
             let n_ff_exp = g
                 .arch_u64("expert_feed_forward_length")
+                .or_else(|| {
+                    g.ints(&format!("{arch}.expert_feed_forward_length"))
+                        .and_then(|a| a.first().map(|&v| v as u64))
+                })
                 .map(|v| v as usize)
                 .unwrap_or_else(|| req("feed_forward_length").map(|v| v as usize / n_used.max(1)).unwrap_or(0));
             if n_expert == 0 || n_used == 0 || n_used > n_expert || n_expert > 256 || n_ff_exp == 0 {
                 return Err(EngineError::Unsupported(format!(
-                    "qwen3moe with {n_expert} experts / {n_used} used / ffn {n_ff_exp}"
+                    "{arch} with {n_expert} experts / {n_used} used / ffn {n_ff_exp}"
                 )));
             }
             let gemma4 = arch == "gemma4";
+            let minicpm5 = arch == "minicpm5_moe";
+            let leading_dense = if minicpm5 {
+                g.arch_u64("leading_dense_block_count").unwrap_or(0) as usize
+            } else {
+                0
+            };
+            let n_ff_shexp = if minicpm5 {
+                g.arch_u64("expert_shared_count").unwrap_or(0) as usize * n_ff_exp
+            } else {
+                0
+            };
+            let scale = if minicpm5 {
+                g.arch_f64("expert_weights_scale").map(|v| v as f32).unwrap_or(1.0)
+            } else {
+                1.0
+            };
+            let norm_weights = if minicpm5 {
+                g.get_bool("minicpm5_moe.expert_weights_norm").unwrap_or(true)
+            } else {
+                true
+            };
+            let sigmoid = if minicpm5 {
+                // llama.cpp: 0 = NONE (defaults to SIGMOID), 1 = SOFTMAX, 2 = SIGMOID
+                g.arch_u64("expert_gating_func").unwrap_or(0) != 1
+            } else {
+                false
+            };
             let gate_name = if gemma4 {
                 "ffn_gate_up_exps.weight"
             } else {
                 "ffn_gate_exps.weight"
             };
-            if g.tensor(&format!("blk.0.{gate_name}")).is_none() || g.tensor("blk.0.ffn_gate_inp.weight").is_none() {
+            if leading_dense < n_layer
+                && (g.tensor(&format!("blk.{leading_dense}.{gate_name}")).is_none()
+                    || g.tensor(&format!("blk.{leading_dense}.ffn_gate_inp.weight")).is_none())
+            {
                 return Err(EngineError::Unsupported(format!("{arch} without stacked expert tensors")));
             }
-            // A dense layer among the routed ones (mlp_only_layers) is not handled.
-            if (0..n_layer).any(|i| g.tensor(&format!("blk.{i}.{gate_name}")).is_none()) {
+            // A dense layer among the routed ones (mlp_only_layers after leading_dense) is not handled.
+            if (leading_dense..n_layer).any(|i| g.tensor(&format!("blk.{i}.{gate_name}")).is_none()) {
                 return Err(EngineError::Unsupported(format!("{arch} with dense layers")));
             }
             Some(MoeConfig {
                 n_expert,
                 n_used,
                 n_ff_exp,
-                scale: 1.0,
+                scale,
                 gemma4,
+                sigmoid,
+                norm_weights,
+                leading_dense,
+                n_ff_shexp,
             })
         } else {
             None
@@ -561,14 +639,16 @@ impl ModelConfig {
         let hadamard = PrismHadamardConfig::from_gguf(g)?;
         let cfg = ModelConfig {
             n_layer,
+            n_layer_phys,
+            skip_loop_final_norm,
             n_kv_layers: n_kv_layers.max(1),
             n_embd,
             n_ff: match &moe {
-                Some(m) if !m.gemma4 => m.n_used * m.n_ff_exp,
+                Some(m) if !m.gemma4 && m.leading_dense == 0 => m.n_used * m.n_ff_exp,
                 _ => match req("feed_forward_length") {
                     Ok(v) => v as usize,
                     // Per-layer widths (Gemma 4 E-models): the widest FFN sizes the scratch buffers.
-                    Err(e) => (0..n_layer)
+                    Err(e) => (0..n_layer_phys)
                         .filter_map(|i| g.tensor(&format!("blk.{i}.ffn_gate.weight")))
                         .map(|t| t.ne[1] as usize)
                         .max()
@@ -583,7 +663,7 @@ impl ModelConfig {
             eps: g.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32,
             n_ctx_train: g.arch_u64("context_length").unwrap_or(2048) as usize,
             n_vocab: embd.n_rows(),
-            rope_mode: if arch == "llama" { 0 } else { 1 },
+            rope_mode: if matches!(arch.as_str(), "llama" | "nanbeige") { 0 } else { 1 },
             qkv_bias: g.tensor("blk.0.attn_q.bias").is_some(),
             tied_output: g.tensor("output.weight").is_none(),
             output_norm_name,
@@ -654,10 +734,10 @@ impl ModelConfig {
         // Check all trunk 2D weight tensor types are supported by our kernels
         for t in &g.tensors {
             if t.n_dims == 2 {
-                // Skip MTP extra layers (blk.{n_layer}..)
+                // Skip MTP extra layers (blk.{n_layer_phys}..)
                 if let Some(rest) = t.name.strip_prefix("blk.") {
                     if let Some((num, _)) = rest.split_once('.') {
-                        if num.parse::<usize>().is_ok_and(|idx| idx >= n_layer) {
+                        if num.parse::<usize>().is_ok_and(|idx| idx >= n_layer_phys) {
                             continue;
                         }
                     }

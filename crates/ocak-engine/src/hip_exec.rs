@@ -24,6 +24,7 @@ const DECODE_ATTN_SPLITS: u32 = 32;
 /// Split-K parts for the 512-wide attention layers (Gemma 4): few KV heads, so more parts keep the GPU busy.
 const WIDE_ATTN_SPLITS: u32 = 32;
 
+#[derive(Clone)]
 struct HipWeight {
     buf: Arc<HipBuffer>,
     ty: HipWType,
@@ -394,7 +395,7 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
     let raw_sz = |name: &str| -> usize { g.tensor(name).map_or(0, |ti| align256(g.tensor_data(ti).len())) };
     let f32_sz = |name: &str| -> usize { g.tensor(name).map_or(0, |ti| align256(ti.n_elems() as usize * 4)) };
     let mut total = 0usize;
-    for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
+    for (i, &kind) in cfg.layer_kinds.iter().take(cfg.n_layer_phys).enumerate() {
         let p = |s: &str| format!("blk.{i}.{s}");
         match kind {
             LayerKind::FullAttn {
@@ -525,8 +526,75 @@ impl HipExec {
         let mut has_gated_q = false;
         let mut has_shortconv = false;
 
-        let mut layers = Vec::with_capacity(cfg.n_layer);
+        let mut layers: Vec<HipLayer> = Vec::with_capacity(cfg.n_layer);
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
+            if i >= cfg.n_layer_phys {
+                let phys = &layers[i % cfg.n_layer_phys];
+                let view = |b: &HipBuffer| b.sub_buffer(0, b.size()).map_err(|e| EngineError::Backend(e.to_string()));
+                let opt_view = |o: &Option<HipBuffer>| o.as_ref().map(view).transpose();
+                let LayerKind::FullAttn { kv_layer_idx, .. } = kind else {
+                    return Err(EngineError::Unsupported("looped non-attention layer".into()));
+                };
+                let HipMixer::FullAttn {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    bq,
+                    bk,
+                    bv,
+                    q_norm,
+                    k_norm,
+                    gated_q,
+                    n_head_kv,
+                    head_dim,
+                    n_head,
+                    n_rot,
+                    writes_kv,
+                    sliding_window,
+                    rope_base,
+                    use_rope_factors,
+                    head_gate_w,
+                    ..
+                } = &phys.mixer
+                else {
+                    return Err(EngineError::Unsupported("looped non-attention mixer".into()));
+                };
+                layers.push(HipLayer {
+                    attn_norm: view(&phys.attn_norm)?,
+                    ffn_norm: view(&phys.ffn_norm)?,
+                    post_attn_norm: opt_view(&phys.post_attn_norm)?,
+                    post_ffw_norm: opt_view(&phys.post_ffw_norm)?,
+                    mixer: HipMixer::FullAttn {
+                        wq: wq.clone(),
+                        wk: wk.clone(),
+                        wv: wv.clone(),
+                        wo: wo.clone(),
+                        bq: opt_view(bq)?,
+                        bk: opt_view(bk)?,
+                        bv: opt_view(bv)?,
+                        q_norm: opt_view(q_norm)?,
+                        k_norm: opt_view(k_norm)?,
+                        gated_q: *gated_q,
+                        n_head_kv: *n_head_kv,
+                        head_dim: *head_dim,
+                        n_head: *n_head,
+                        n_rot: *n_rot,
+                        writes_kv: *writes_kv,
+                        kv_layer_idx,
+                        sliding_window: *sliding_window,
+                        rope_base: *rope_base,
+                        use_rope_factors: *use_rope_factors,
+                        head_gate_w: head_gate_w.clone(),
+                    },
+                    gate: phys.gate.clone(),
+                    up: phys.up.clone(),
+                    down: phys.down.clone(),
+                    ple: None,
+                    out_scale: cfg.layer_out_scale.get(i).copied().unwrap_or(1.0),
+                });
+                continue;
+            }
             let p = |s: &str| format!("blk.{i}.{s}");
             let mixer = match kind {
                 LayerKind::FullAttn {
@@ -542,6 +610,7 @@ impl HipExec {
                     rope_base,
                     use_rope_factors,
                     head_gate,
+                    ..
                 } => {
                     if gated_q {
                         has_gated_q = true;
@@ -1531,6 +1600,11 @@ impl HipExec {
             if let Some(pfn) = &l.post_ffw_norm {
                 self.hops
                     .post_rms_add_rms_norm_q8(s, &self.x, &self.o, pfn, next_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
+            } else if self.cfg.loop_norm_after(li) {
+                self.ops.add(s, &self.x, &self.o, &self.x, ne)?;
+                self.kernels.rms_norm(s, &self.x, &self.out_norm, &self.x, ne, 1, eps)?;
+                self.kernels.rms_norm(s, &self.x, next_norm, &self.xn, ne, 1, eps)?;
+                self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, ne / 32)?;
             } else {
                 self.ops
                     .add_rms_norm_q8(s, &self.x, &self.o, next_norm, &self.xn, &self.xq, &self.xsc, ne, eps)?;
@@ -2167,6 +2241,11 @@ impl HipExec {
                 if l.out_scale != 1.0 {
                     self.ops.scale(s, &self.x, l.out_scale, n)?;
                 }
+                self.kernels.rms_norm(s, &self.x, next_norm, &self.xn, ne, b, eps)?;
+            } else if self.cfg.loop_norm_after(li) {
+                let n = (batch * self.cfg.n_embd) as u32;
+                self.ops.add(s, &self.x, &self.o, &self.x, n)?;
+                self.kernels.rms_norm(s, &self.x, &self.out_norm, &self.x, ne, b, eps)?;
                 self.kernels.rms_norm(s, &self.x, next_norm, &self.xn, ne, b, eps)?;
             } else {
                 self.ops.add_rms_norm(s, &self.x, &self.o, next_norm, &self.xn, ne, b, eps)?;
@@ -3544,9 +3623,17 @@ impl Executor for HipExec {
             } else {
                 &self.out_norm
             };
-            self.ops
-                .add_rms_norm(s, &self.x, &self.o, next_norm, &self.xn, ne, b, eps)
-                .map_err(map_e)?;
+            if self.cfg.loop_norm_after(li) {
+                self.ops.add(s, &self.x, &self.o, &self.x, ne * b).map_err(map_e)?;
+                self.kernels
+                    .rms_norm(s, &self.x, &self.out_norm, &self.x, ne, b, eps)
+                    .map_err(map_e)?;
+                self.kernels.rms_norm(s, &self.x, next_norm, &self.xn, ne, b, eps).map_err(map_e)?;
+            } else {
+                self.ops
+                    .add_rms_norm(s, &self.x, &self.o, next_norm, &self.xn, ne, b, eps)
+                    .map_err(map_e)?;
+            }
         }
 
         let lbuf = if batch > 1 {

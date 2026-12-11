@@ -27,6 +27,7 @@ enum CpuMixer {
         rope_base: f32,
         use_rope_factors: bool,
         head_gate_w: Option<TensorInfo>,
+        attn_gate_w: Option<TensorInfo>,
     },
     ShortConv {
         in_proj: TensorInfo,
@@ -66,6 +67,10 @@ struct Layer {
     down: TensorInfo,
     /// Router `[n_expert, n_embd]` of a routed-experts layer.
     router: Option<TensorInfo>,
+    /// Optional sigmoid router selection bias (`blk.{i}.exp_probs_b.bias`, MiniCPM5 MoE).
+    exp_probs_b: Option<Vec<f32>>,
+    /// Optional shared expert `[gate, up, down]` (`ffn_{gate,up,down}_shexp.weight`, MiniCPM5 MoE).
+    shexp: Option<[TensorInfo; 3]>,
     /// Gemma 4 per-layer input embedding branch.
     ple: Option<Ple>,
 }
@@ -155,7 +160,8 @@ impl CpuExec {
         }
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
-            let p = |s: &str| format!("blk.{i}.{s}");
+            let phys = i % cfg.n_layer_phys.max(1);
+            let p = |s: &str| format!("blk.{phys}.{s}");
             let mixer = match kind {
                 LayerKind::FullAttn {
                     n_head_kv,
@@ -170,6 +176,7 @@ impl CpuExec {
                     rope_base,
                     use_rope_factors,
                     head_gate,
+                    attn_gate,
                 } => {
                     let bias = |s: &str| if cfg.qkv_bias { f32t(&g, &p(s)).map(Some) } else { Ok(None) };
                     CpuMixer::FullAttn {
@@ -202,6 +209,7 @@ impl CpuExec {
                         rope_base,
                         use_rope_factors,
                         head_gate_w: if head_gate { Some(t(&g, &p("attn_gate.weight"))?) } else { None },
+                        attn_gate_w: if attn_gate { Some(t(&g, &p("attn_gate.weight"))?) } else { None },
                     }
                 }
                 LayerKind::ShortConv { l_cache } => CpuMixer::ShortConv {
@@ -261,23 +269,44 @@ impl CpuExec {
                 mixer,
                 gate: t(
                     &g,
-                    &p(if cfg.moe.is_some() {
+                    &p(if cfg.moe.is_some_and(|m| i >= m.leading_dense) {
                         "ffn_gate_exps.weight"
                     } else {
                         "ffn_gate.weight"
                     }),
                 )?,
-                up: t(&g, &p(if cfg.moe.is_some() { "ffn_up_exps.weight" } else { "ffn_up.weight" }))?,
+                up: t(
+                    &g,
+                    &p(if cfg.moe.is_some_and(|m| i >= m.leading_dense) {
+                        "ffn_up_exps.weight"
+                    } else {
+                        "ffn_up.weight"
+                    }),
+                )?,
                 down: t(
                     &g,
-                    &p(if cfg.moe.is_some() {
+                    &p(if cfg.moe.is_some_and(|m| i >= m.leading_dense) {
                         "ffn_down_exps.weight"
                     } else {
                         "ffn_down.weight"
                     }),
                 )?,
-                router: if cfg.moe.is_some() {
+                router: if cfg.moe.is_some_and(|m| i >= m.leading_dense) {
                     Some(t(&g, &p("ffn_gate_inp.weight"))?)
+                } else {
+                    None
+                },
+                exp_probs_b: if cfg.moe.is_some_and(|m| m.sigmoid && i >= m.leading_dense) {
+                    g.tensor(&p("exp_probs_b.bias")).map(|ti| g.tensor_to_f32(ti))
+                } else {
+                    None
+                },
+                shexp: if cfg.moe.is_some_and(|m| m.n_ff_shexp > 0 && i >= m.leading_dense) {
+                    Some([
+                        t(&g, &p("ffn_gate_shexp.weight"))?,
+                        t(&g, &p("ffn_up_shexp.weight"))?,
+                        t(&g, &p("ffn_down_shexp.weight"))?,
+                    ])
                 } else {
                     None
                 },
@@ -330,17 +359,36 @@ impl CpuExec {
         mvh(&self.g, self.cfg.hadamard.as_ref(), ti, x, y);
     }
 
-    /// Routed-experts FFN: softmax router, top-`n_used` experts with renormalized weights, SwiGLU experts.
+    /// Routed-experts FFN: softmax or sigmoid (+ optional bias) router, top-`n_used` experts, SwiGLU experts + optional shared expert.
     fn moe_ffn(&self, li: usize, router: &TensorInfo, m: &crate::config::MoeConfig, xn: &[f32], out: &mut [f32]) {
         let l = &self.layers[li];
         let mut logits = vec![0f32; m.n_expert];
         self.mv(router, xn, &mut logits);
-        let mut order: Vec<usize> = (0..m.n_expert).collect();
-        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
-        let sel = &order[..m.n_used];
-        let mx = logits[sel[0]];
-        let ps: Vec<f32> = sel.iter().map(|&e| (logits[e] - mx).exp()).collect();
-        let sum: f32 = ps.iter().sum();
+        let (sel, weights): (Vec<usize>, Vec<f32>) = if m.sigmoid {
+            let probs: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+            let biased: Vec<f32> = match &l.exp_probs_b {
+                Some(b) => probs.iter().zip(b).map(|(&p, &bi)| p + bi).collect(),
+                None => probs.clone(),
+            };
+            let mut order: Vec<usize> = (0..m.n_expert).collect();
+            order.sort_by(|&a, &b| biased[b].total_cmp(&biased[a]).then(a.cmp(&b)));
+            let sel: Vec<usize> = order[..m.n_used].to_vec();
+            let ps: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
+            let mult = if m.norm_weights {
+                m.scale / (ps.iter().sum::<f32>() + 1e-20)
+            } else {
+                m.scale
+            };
+            (sel, ps.into_iter().map(|p| p * mult).collect())
+        } else {
+            let mut order: Vec<usize> = (0..m.n_expert).collect();
+            order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+            let sel: Vec<usize> = order[..m.n_used].to_vec();
+            let mx = logits[sel[0]];
+            let ps: Vec<f32> = sel.iter().map(|&e| (logits[e] - mx).exp()).collect();
+            let sum: f32 = ps.iter().sum();
+            (sel, ps.into_iter().map(|p| p / sum * m.scale).collect())
+        };
         out.fill(0.0);
         let (gd, ud, dd) = (self.g.tensor_data(&l.gate), self.g.tensor_data(&l.up), self.g.tensor_data(&l.down));
         let slice = |ti: &TensorInfo| ti.row_bytes() * ti.ne[1] as usize;
@@ -362,7 +410,7 @@ impl CpuExec {
         if ru {
             rotate_input(hd, &l.up, &mut xu);
         }
-        for (&e, &p) in sel.iter().zip(&ps) {
+        for (&e, &w) in sel.iter().zip(&weights) {
             gemv(l.gate.ty, &gd[e * gs..(e + 1) * gs], &xg, &mut g, l.gate.n_cols(), m.n_ff_exp);
             gemv(l.up.ty, &ud[e * us..(e + 1) * us], &xu, &mut u, l.up.n_cols(), m.n_ff_exp);
             ops::swiglu(&g, &u, &mut a);
@@ -370,10 +418,21 @@ impl CpuExec {
                 rotate_input(hd, &l.down, &mut a);
             }
             gemv(l.down.ty, &dd[e * ds..(e + 1) * ds], &a, &mut d, l.down.n_cols(), self.cfg.n_embd);
-            let w = p / sum * m.scale;
             for (o, v) in out.iter_mut().zip(&d) {
                 *o += w * v;
             }
+        }
+        if let Some([sg, su, sd]) = &l.shexp {
+            let ff_sh = sg.n_rows();
+            let mut g_sh = vec![0f32; ff_sh];
+            let mut u_sh = vec![0f32; ff_sh];
+            let mut a_sh = vec![0f32; ff_sh];
+            let mut d_sh = vec![0f32; self.cfg.n_embd];
+            self.mv(sg, xn, &mut g_sh);
+            self.mv(su, xn, &mut u_sh);
+            ops::swiglu(&g_sh, &u_sh, &mut a_sh);
+            self.mv(sd, &a_sh, &mut d_sh);
+            ops::add(out, &d_sh);
         }
     }
 }
@@ -433,6 +492,7 @@ impl CpuExec {
                     rope_base,
                     use_rope_factors,
                     head_gate_w,
+                    attn_gate_w,
                 } => {
                     let (hd, n_h, n_kv) = (*head_dim, *n_head, *n_head_kv);
                     let kv_dim = n_kv * hd;
@@ -528,6 +588,11 @@ impl CpuExec {
                         let mut hgv = vec![0f32; n_h];
                         mvh(&self.g, self.cfg.hadamard.as_ref(), hg, &xn, &mut hgv);
                         ops::mul_head_sigmoid_inplace(&mut attn, &hgv, n_h, hd);
+                    }
+                    if let Some(ag) = attn_gate_w {
+                        let mut agv = vec![0f32; n_h * hd];
+                        mvh(&self.g, self.cfg.hadamard.as_ref(), ag, &xn, &mut agv);
+                        ops::mul_sigmoid_inplace(&mut attn, &agv);
                     }
                     mvh(&self.g, self.cfg.hadamard.as_ref(), wo, &attn, &mut o);
                 }
@@ -656,6 +721,10 @@ impl CpuExec {
                     x.iter_mut().for_each(|v| *v *= sc);
                 }
             }
+            if c.loop_norm_after(li) {
+                let tmp = x.clone();
+                ops::rms_norm(&tmp, &self.out_norm, &mut x, c.eps);
+            }
             if trace {
                 let amax = x.iter().fold(0f32, |a, v| a.max(v.abs()));
                 let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
@@ -728,16 +797,38 @@ impl CpuExec {
         let mut lists: Vec<Vec<(usize, usize)>> = vec![Vec::new(); m.n_expert];
         for t in 0..n {
             let lg = &logits[t * m.n_expert..(t + 1) * m.n_expert];
-            let mut order: Vec<usize> = (0..m.n_expert).collect();
-            order.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]).then(a.cmp(&b)));
-            let top = &order[..m.n_used];
-            let mx = lg[top[0]];
-            let ps: Vec<f32> = top.iter().map(|&x| (lg[x] - mx).exp()).collect();
-            let sum: f32 = ps.iter().sum();
-            for (slot, (&ex, &p)) in top.iter().zip(&ps).enumerate() {
-                sel[t * m.n_used + slot] = ex;
-                wts[t * m.n_used + slot] = p / sum * m.scale;
-                lists[ex].push((t, slot));
+            if m.sigmoid {
+                let probs: Vec<f32> = lg.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+                let biased: Vec<f32> = match &l.exp_probs_b {
+                    Some(b) => probs.iter().zip(b).map(|(&p, &bi)| p + bi).collect(),
+                    None => probs.clone(),
+                };
+                let mut order: Vec<usize> = (0..m.n_expert).collect();
+                order.sort_by(|&a, &b| biased[b].total_cmp(&biased[a]).then(a.cmp(&b)));
+                let top = &order[..m.n_used];
+                let ps: Vec<f32> = top.iter().map(|&ex| probs[ex]).collect();
+                let mult = if m.norm_weights {
+                    m.scale / (ps.iter().sum::<f32>() + 1e-20)
+                } else {
+                    m.scale
+                };
+                for (slot, (&ex, &p)) in top.iter().zip(&ps).enumerate() {
+                    sel[t * m.n_used + slot] = ex;
+                    wts[t * m.n_used + slot] = p * mult;
+                    lists[ex].push((t, slot));
+                }
+            } else {
+                let mut order: Vec<usize> = (0..m.n_expert).collect();
+                order.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]).then(a.cmp(&b)));
+                let top = &order[..m.n_used];
+                let mx = lg[top[0]];
+                let ps: Vec<f32> = top.iter().map(|&x| (lg[x] - mx).exp()).collect();
+                let sum: f32 = ps.iter().sum();
+                for (slot, (&ex, &p)) in top.iter().zip(&ps).enumerate() {
+                    sel[t * m.n_used + slot] = ex;
+                    wts[t * m.n_used + slot] = p / sum * m.scale;
+                    lists[ex].push((t, slot));
+                }
             }
         }
         let (gd, ud, dd) = (self.g.tensor_data(&l.gate), self.g.tensor_data(&l.up), self.g.tensor_data(&l.down));
@@ -792,6 +883,21 @@ impl CpuExec {
                     *ov += w * v;
                 }
             }
+        }
+        if let Some([sg, su, sd]) = &l.shexp {
+            let ff_sh = sg.n_rows();
+            let mut g_sh = vec![0f32; n * ff_sh];
+            let mut u_sh = vec![0f32; n * ff_sh];
+            let mut a_sh = vec![0f32; n * ff_sh];
+            let mut d_sh = vec![0f32; n * e];
+            self.mm(sg, xn, &mut g_sh, n);
+            self.mm(su, xn, &mut u_sh, n);
+            for t in 0..n {
+                let r = t * ff_sh..(t + 1) * ff_sh;
+                ops::swiglu(&g_sh[r.clone()], &u_sh[r.clone()], &mut a_sh[r]);
+            }
+            self.mm(sd, &a_sh, &mut d_sh, n);
+            ops::add(out, &d_sh);
         }
     }
 
@@ -861,6 +967,7 @@ impl CpuExec {
                     rope_base,
                     use_rope_factors,
                     head_gate_w,
+                    attn_gate_w,
                 } => {
                     let (hd, n_h, n_kv) = (*head_dim, *n_head, *n_head_kv);
                     let (q_dim, kv_dim) = (n_h * hd, n_kv * hd);
@@ -956,6 +1063,13 @@ impl CpuExec {
                         gm(g, self.cfg.hadamard.as_ref(), hg, &xn, &mut hgv, n);
                         for t in 0..n {
                             ops::mul_head_sigmoid_inplace(&mut attn[t * q_dim..(t + 1) * q_dim], &hgv[t * n_h..(t + 1) * n_h], n_h, hd);
+                        }
+                    }
+                    if let Some(ag) = attn_gate_w {
+                        let mut agv = vec![0f32; n * q_dim];
+                        gm(g, self.cfg.hadamard.as_ref(), ag, &xn, &mut agv, n);
+                        for t in 0..n {
+                            ops::mul_sigmoid_inplace(&mut attn[t * q_dim..(t + 1) * q_dim], &agv[t * q_dim..(t + 1) * q_dim]);
                         }
                     }
                     gm(g, self.cfg.hadamard.as_ref(), wo, &attn, &mut o, n);
@@ -1109,6 +1223,10 @@ impl CpuExec {
                 ops::add(xt, ot);
                 if sc != 1.0 {
                     xt.iter_mut().for_each(|v| *v *= sc);
+                }
+                if c.loop_norm_after(li) {
+                    let tmp = xt.to_vec();
+                    ops::rms_norm(&tmp, &self.out_norm, xt, c.eps);
                 }
             }
         }

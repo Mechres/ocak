@@ -49,6 +49,7 @@ enum Kv {
     Str(&'static str, String),
     U32(&'static str, u32),
     F32(&'static str, f32),
+    Bool(&'static str, bool),
     Ints(&'static str, Vec<i32>),
     Strs(&'static str, Vec<String>),
 }
@@ -75,6 +76,11 @@ fn write_gguf(path: &std::path::Path, kvs: &[Kv], tensors: &[T]) {
                 push_str(&mut b, k);
                 b.extend_from_slice(&6u32.to_le_bytes());
                 b.extend_from_slice(&v.to_le_bytes());
+            }
+            Kv::Bool(k, v) => {
+                push_str(&mut b, k);
+                b.extend_from_slice(&7u32.to_le_bytes());
+                b.push(u8::from(*v));
             }
             Kv::Ints(k, v) => {
                 push_str(&mut b, k);
@@ -278,4 +284,271 @@ fn hadamard_rotated_weights_match_the_unrotated_model() {
             "{name}: rotated model deviates by {err} (scale {scale})"
         );
     }
+}
+
+fn build_nanbeige(path: &std::path::Path, skip_loop_norm: bool) {
+    let mut r = Rng(0xA1B2C3D4E5F60718);
+    let mut mat = |name: String, dims: &[u64]| {
+        let n: u64 = dims.iter().product();
+        T {
+            name,
+            dims: dims.to_vec(),
+            data: (0..n).map(|_| r.next()).collect(),
+            rotate: false,
+        }
+    };
+    let norm = |name: String, n: usize, bias: f32| T {
+        name,
+        dims: vec![n as u64],
+        data: (0..n).map(|i| 1.0 + bias * ((i % 7) as f32 - 3.0) * 0.05).collect(),
+        rotate: false,
+    };
+    let (e, hd) = (E as u64, HD as u64);
+    let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
+    for l in 0..NL {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        ts.push(norm(p("attn_norm.weight"), E, 1.0));
+        ts.push(mat(p("attn_q.weight"), &[e, hd * NH as u64]));
+        ts.push(mat(p("attn_k.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_v.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_output.weight"), &[hd * NH as u64, e]));
+        ts.push(norm(p("ffn_norm.weight"), E, 1.0));
+        ts.push(mat(p("ffn_gate.weight"), &[e, (FF * 2) as u64]));
+        ts.push(mat(p("ffn_up.weight"), &[e, (FF * 2) as u64]));
+        ts.push(mat(p("ffn_down.weight"), &[(FF * 2) as u64, e]));
+    }
+    ts.push(norm("output_norm.weight".into(), E, 2.0));
+    ts.push(mat("output.weight".into(), &[e, V as u64]));
+    let kvs = vec![
+        Kv::Str("general.architecture", "nanbeige".into()),
+        Kv::U32("nanbeige.block_count", NL as u32),
+        Kv::U32("nanbeige.num_loops", 2),
+        Kv::Bool("nanbeige.skip_loop_final_norm", skip_loop_norm),
+        Kv::U32("nanbeige.embedding_length", E as u32),
+        Kv::U32("nanbeige.attention.head_count", NH as u32),
+        Kv::U32("nanbeige.attention.head_count_kv", NKV as u32),
+        Kv::U32("nanbeige.attention.key_length", HD as u32),
+        Kv::U32("nanbeige.feed_forward_length", (FF * 2) as u32),
+        Kv::U32("nanbeige.context_length", 256),
+        Kv::F32("nanbeige.rope.freq_base", 10000.0),
+        Kv::F32("nanbeige.attention.layer_norm_rms_epsilon", 1e-6),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+fn build_minicpm5_moe(path: &std::path::Path) {
+    let mut r = Rng(0x123456789ABCDEF0);
+    let mut mat = |name: String, dims: &[u64]| {
+        let n: u64 = dims.iter().product();
+        T {
+            name,
+            dims: dims.to_vec(),
+            data: (0..n).map(|_| r.next()).collect(),
+            rotate: false,
+        }
+    };
+    let ones = |name: String, n: usize| T {
+        name,
+        dims: vec![n as u64],
+        data: vec![1.0; n],
+        rotate: false,
+    };
+    let (e, hd) = (E as u64, HD as u64);
+    let n_layer = 3usize;
+    let n_exp = 8usize;
+    let n_used = 4usize;
+    let ff_dense = 64usize;
+    let ff_exp = 32usize;
+    let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        ts.push(ones(p("attn_norm.weight"), E));
+        ts.push(mat(p("attn_q.weight"), &[e, hd * NH as u64]));
+        ts.push(mat(p("attn_k.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_v.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_gate.weight"), &[e, hd * NH as u64]));
+        ts.push(mat(p("attn_output.weight"), &[hd * NH as u64, e]));
+        ts.push(ones(p("ffn_norm.weight"), E));
+        if l == 0 {
+            ts.push(mat(p("ffn_gate.weight"), &[e, ff_dense as u64]));
+            ts.push(mat(p("ffn_up.weight"), &[e, ff_dense as u64]));
+            ts.push(mat(p("ffn_down.weight"), &[ff_dense as u64, e]));
+        } else {
+            ts.push(mat(p("ffn_gate_inp.weight"), &[e, n_exp as u64]));
+            ts.push(mat(p("exp_probs_b.bias"), &[n_exp as u64]));
+            ts.push(mat(p("ffn_gate_exps.weight"), &[e, ff_exp as u64, n_exp as u64]));
+            ts.push(mat(p("ffn_up_exps.weight"), &[e, ff_exp as u64, n_exp as u64]));
+            ts.push(mat(p("ffn_down_exps.weight"), &[ff_exp as u64, e, n_exp as u64]));
+            ts.push(mat(p("ffn_gate_shexp.weight"), &[e, ff_exp as u64]));
+            ts.push(mat(p("ffn_up_shexp.weight"), &[e, ff_exp as u64]));
+            ts.push(mat(p("ffn_down_shexp.weight"), &[ff_exp as u64, e]));
+        }
+    }
+    ts.push(ones("output_norm.weight".into(), E));
+    ts.push(mat("output.weight".into(), &[e, V as u64]));
+    let kvs = vec![
+        Kv::Str("general.architecture", "minicpm5_moe".into()),
+        Kv::U32("minicpm5_moe.block_count", n_layer as u32),
+        Kv::U32("minicpm5_moe.leading_dense_block_count", 1),
+        Kv::U32("minicpm5_moe.embedding_length", E as u32),
+        Kv::U32("minicpm5_moe.attention.head_count", NH as u32),
+        Kv::U32("minicpm5_moe.attention.head_count_kv", NKV as u32),
+        Kv::U32("minicpm5_moe.attention.key_length", HD as u32),
+        Kv::U32("minicpm5_moe.feed_forward_length", ff_dense as u32),
+        Kv::U32("minicpm5_moe.expert_count", n_exp as u32),
+        Kv::U32("minicpm5_moe.expert_used_count", n_used as u32),
+        Kv::U32("minicpm5_moe.expert_feed_forward_length", ff_exp as u32),
+        Kv::U32("minicpm5_moe.expert_shared_count", 1),
+        Kv::F32("minicpm5_moe.expert_weights_scale", 3.66),
+        Kv::Bool("minicpm5_moe.expert_weights_norm", true),
+        Kv::U32("minicpm5_moe.context_length", 256),
+        Kv::F32("minicpm5_moe.rope.freq_base", 10000.0),
+        Kv::F32("minicpm5_moe.attention.layer_norm_rms_epsilon", 1e-6),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn nanbeige_looped_cpu_and_vk_match() {
+    let mut results = Vec::new();
+    for skip in [false, true] {
+        let path = std::env::temp_dir().join(format!("ocak-nanbeige-synth-{skip}-{}.gguf", std::process::id()));
+        build_nanbeige(&path, skip);
+        let g = Arc::new(GgufFile::open(&path).unwrap());
+        let cfg = ModelConfig::from_gguf(&g).unwrap();
+        assert_eq!(cfg.n_layer_phys, NL);
+        assert_eq!(cfg.n_layer, NL * 2);
+        assert_eq!(cfg.n_kv_layers, NL * 2);
+        assert_eq!(cfg.rope_mode, 0);
+        assert_eq!(cfg.skip_loop_final_norm, skip);
+
+        let mut cpu_pt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+        let mut cpu_bt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+        let a = logits_per_token(&mut cpu_pt);
+        let b = logits_batched(&mut cpu_bt);
+        assert!(a.iter().all(|v| v.is_finite()));
+        assert_eq!(a, b, "nanbeige CPU batched != per-token (skip={skip})");
+
+        #[cfg(feature = "vulkan")]
+        if let Ok(mut vk_pt) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+            let toks = tokens();
+            for (i, &t) in toks.iter().enumerate() {
+                vk_pt
+                    .forward(
+                        t,
+                        i,
+                        &PT,
+                        Out {
+                            logits: i + 1 == toks.len(),
+                            hidden: false,
+                        },
+                    )
+                    .unwrap();
+            }
+            let va = vk_pt.logits().to_vec();
+            let scale = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
+            let err_pt = a.iter().zip(&va).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            assert!(
+                err_pt < 0.05 * scale,
+                "nanbeige VK per-token vs CPU err={err_pt} scale={scale} (skip={skip})"
+            );
+
+            let mut vk_bt = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None).unwrap();
+            vk_bt
+                .forward_batch(
+                    &toks,
+                    0,
+                    &PT,
+                    Out {
+                        logits: true,
+                        hidden: false,
+                    },
+                )
+                .unwrap();
+            let vb = vk_bt.logits().to_vec();
+            let err_bt = a.iter().zip(&vb).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            let err_vk = va.iter().zip(&vb).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            assert!(
+                err_bt < 0.05 * scale,
+                "nanbeige VK batched vs CPU err={err_bt} scale={scale} (skip={skip})"
+            );
+            assert!(err_vk < 0.01 * scale, "nanbeige VK batched != per-token err={err_vk} (skip={skip})");
+            let argmax = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+            assert_eq!(argmax(&a), argmax(&va), "nanbeige VK per-token argmax != CPU (skip={skip})");
+            assert_eq!(argmax(&a), argmax(&vb), "nanbeige VK batched argmax != CPU (skip={skip})");
+        }
+
+        let _ = std::fs::remove_file(&path);
+        results.push(a);
+    }
+    let diff = results[0].iter().zip(&results[1]).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+    assert!(diff > 1e-3, "inter-loop norm had no effect (diff={diff})");
+}
+
+#[test]
+fn minicpm5_moe_cpu_and_vk_match() {
+    let path = std::env::temp_dir().join(format!("ocak-minicpm5-synth-{}.gguf", std::process::id()));
+    build_minicpm5_moe(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    let m = cfg.moe.unwrap();
+    assert!(m.sigmoid);
+    assert!(m.norm_weights);
+    assert_eq!(m.leading_dense, 1);
+    assert_eq!(m.n_ff_shexp, 32);
+    assert!((m.scale - 3.66).abs() < 1e-5);
+    assert_eq!(cfg.rope_mode, 1);
+
+    let mut cpu_pt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let mut cpu_bt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let a = logits_per_token(&mut cpu_pt);
+    let b = logits_batched(&mut cpu_bt);
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err_cpu = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+    assert!(err_cpu < 1e-5, "minicpm5_moe CPU batched != per-token (err={err_cpu})");
+
+    #[cfg(feature = "vulkan")]
+    if let Ok(mut vk_pt) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+        let toks = tokens();
+        for (i, &t) in toks.iter().enumerate() {
+            vk_pt
+                .forward(
+                    t,
+                    i,
+                    &PT,
+                    Out {
+                        logits: i + 1 == toks.len(),
+                        hidden: false,
+                    },
+                )
+                .unwrap();
+        }
+        let va = vk_pt.logits().to_vec();
+        let scale = a.iter().fold(0f32, |mx, v| mx.max(v.abs())).max(1.0);
+        let err_pt = a.iter().zip(&va).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+        assert!(err_pt < 0.05 * scale, "minicpm5_moe VK per-token vs CPU err={err_pt} scale={scale}");
+
+        let mut vk_bt = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None).unwrap();
+        vk_bt
+            .forward_batch(
+                &toks,
+                0,
+                &PT,
+                Out {
+                    logits: true,
+                    hidden: false,
+                },
+            )
+            .unwrap();
+        let vb = vk_bt.logits().to_vec();
+        let err_bt = a.iter().zip(&vb).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+        let err_vk = va.iter().zip(&vb).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+        assert!(err_bt < 0.05 * scale, "minicpm5_moe VK batched vs CPU err={err_bt} scale={scale}");
+        assert!(err_vk < 0.01 * scale, "minicpm5_moe VK batched != per-token err={err_vk}");
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+        assert_eq!(argmax(&a), argmax(&va), "minicpm5_moe VK per-token argmax != CPU");
+        assert_eq!(argmax(&a), argmax(&vb), "minicpm5_moe VK batched argmax != CPU");
+    }
+
+    let _ = std::fs::remove_file(&path);
 }
