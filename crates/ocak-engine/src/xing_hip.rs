@@ -432,6 +432,9 @@ impl XingHipExec {
 
     fn qmm_mat(&self, w: &HipMat, x_f32: &HipBuffer, y: &HipBuffer, batch: u32, quantize: bool) -> Result<(), ocak_hip::HipError> {
         let s = &self.stream;
+        if w.ty == HipWType::F16 && batch <= 4 && w.k >= 2048 && w.k.is_multiple_of(8) && w.m <= 512 {
+            return self.moe.qmv_f16_wg(s, &w.buf, x_f32, y, w.k, w.m, batch);
+        }
         if quantize && w.ty.uses_q8_act() {
             self.kernels.quant_q8(s, x_f32, &self.xq, &self.xsc, (batch * w.k) / 32)?;
         }
