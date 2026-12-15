@@ -255,26 +255,158 @@ pub fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "f16c")]
+unsafe fn dequant_f16_avx2(src: &[u8], dst: &mut [f32], n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    while i + 16 <= n {
+        let h0 = _mm_loadu_si128(sp.add(2 * i) as *const __m128i);
+        let h1 = _mm_loadu_si128(sp.add(2 * i + 16) as *const __m128i);
+        _mm256_storeu_ps(dp.add(i), _mm256_cvtph_ps(h0));
+        _mm256_storeu_ps(dp.add(i + 8), _mm256_cvtph_ps(h1));
+        i += 16;
+    }
+    while i + 8 <= n {
+        let h0 = _mm_loadu_si128(sp.add(2 * i) as *const __m128i);
+        _mm256_storeu_ps(dp.add(i), _mm256_cvtph_ps(h0));
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = f16_at(src, 2 * i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dequant_bf16_avx2(src: &[u8], dst: &mut [f32], n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    while i + 16 <= n {
+        let b0 = _mm_loadu_si128(sp.add(2 * i) as *const __m128i);
+        let b1 = _mm_loadu_si128(sp.add(2 * i + 16) as *const __m128i);
+        let f0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
+        let f1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b1), 16));
+        _mm256_storeu_ps(dp.add(i), f0);
+        _mm256_storeu_ps(dp.add(i + 8), f1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let b0 = _mm_loadu_si128(sp.add(2 * i) as *const __m128i);
+        let f0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
+        _mm256_storeu_ps(dp.add(i), f0);
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = half::bf16::from_le_bytes([*sp.add(2 * i), *sp.add(2 * i + 1)]).to_f32();
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dequant_q8_0_avx2(src: &[u8], dst: &mut [f32], n: usize) {
+    use std::arch::x86_64::*;
+    let nb = n / 32;
+    for bi in 0..nb {
+        let b = src.as_ptr().add(bi * 34);
+        let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+        let vd = _mm256_set1_ps(d);
+        let qp = b.add(2);
+        let dp = dst.as_mut_ptr().add(bi * 32);
+        for k in 0..4 {
+            let q8 = _mm_loadl_epi64(qp.add(k * 8) as *const __m128i);
+            let q32 = _mm256_cvtepi8_epi32(q8);
+            let qf = _mm256_cvtepi32_ps(q32);
+            _mm256_storeu_ps(dp.add(k * 8), _mm256_mul_ps(qf, vd));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dequant_q4_0_avx2(src: &[u8], dst: &mut [f32], n: usize) {
+    use std::arch::x86_64::*;
+    let nb = n / 32;
+    let mask = _mm_set1_epi8(0x0F);
+    let eight = _mm256_set1_epi32(8);
+    for bi in 0..nb {
+        let b = src.as_ptr().add(bi * 18);
+        let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+        let vd = _mm256_set1_ps(d);
+        let raw = _mm_loadu_si128(b.add(2) as *const __m128i);
+        let lo = _mm_and_si128(raw, mask);
+        let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+        let dp = dst.as_mut_ptr().add(bi * 32);
+
+        let lo0 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(lo), eight);
+        let lo1 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8)), eight);
+        let hi0 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(hi), eight);
+        let hi1 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8)), eight);
+
+        _mm256_storeu_ps(dp, _mm256_mul_ps(_mm256_cvtepi32_ps(lo0), vd));
+        _mm256_storeu_ps(dp.add(8), _mm256_mul_ps(_mm256_cvtepi32_ps(lo1), vd));
+        _mm256_storeu_ps(dp.add(16), _mm256_mul_ps(_mm256_cvtepi32_ps(hi0), vd));
+        _mm256_storeu_ps(dp.add(24), _mm256_mul_ps(_mm256_cvtepi32_ps(hi1), vd));
+    }
+}
+
 /// Dequantizes `n` elements (a whole number of blocks) from `src` into `dst[..n]`.
 pub fn dequantize_row(t: GgmlType, src: &[u8], dst: &mut [f32], n: usize) {
     use GgmlType::*;
     match t {
         F32 => {
+            #[cfg(target_endian = "little")]
+            {
+                assert!(src.len() >= n * 4 && dst.len() >= n);
+                // SAFETY: `f32` is 4 bytes little-endian, non-overlapping slices verified by borrow checker.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr() as *mut u8, n * 4);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
             for i in 0..n {
                 dst[i] = f32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap());
             }
         }
         F16 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
+                assert!(src.len() >= n * 2 && dst.len() >= n);
+                // SAFETY: feature-detected avx2+f16c and lengths checked above.
+                unsafe { dequant_f16_avx2(src, dst, n) };
+                return;
+            }
             for i in 0..n {
                 dst[i] = f16_at(src, 2 * i);
             }
         }
         BF16 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                assert!(src.len() >= n * 2 && dst.len() >= n);
+                // SAFETY: feature-detected avx2 and lengths checked above.
+                unsafe { dequant_bf16_avx2(src, dst, n) };
+                return;
+            }
             for i in 0..n {
                 dst[i] = bf16::from_le_bytes([src[2 * i], src[2 * i + 1]]).to_f32();
             }
         }
         Q4_0 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                let nb = n / 32;
+                assert!(src.len() >= nb * 18 && dst.len() >= nb * 32);
+                // SAFETY: feature-detected avx2 and lengths checked above.
+                unsafe { dequant_q4_0_avx2(src, dst, n) };
+                return;
+            }
             for (bi, b) in src.chunks_exact(18).take(n / 32).enumerate() {
                 let d = f16_at(b, 0);
                 for j in 0..16 {
@@ -317,6 +449,14 @@ pub fn dequantize_row(t: GgmlType, src: &[u8], dst: &mut [f32], n: usize) {
             }
         }
         Q8_0 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                let nb = n / 32;
+                assert!(src.len() >= nb * 34 && dst.len() >= nb * 32);
+                // SAFETY: feature-detected avx2 and lengths checked above.
+                unsafe { dequant_q8_0_avx2(src, dst, n) };
+                return;
+            }
             for (bi, b) in src.chunks_exact(34).take(n / 32).enumerate() {
                 let d = f16_at(b, 0);
                 for j in 0..32 {
@@ -846,5 +986,61 @@ mod tests {
         let (sc, m) = get_scale_min_k4(4, &s);
         assert_eq!(sc, (s[8] & 0xF) | ((s[0] >> 6) << 4));
         assert_eq!(m, (s[8] >> 4) | ((s[4] >> 6) << 4));
+    }
+
+    #[test]
+    fn avx2_dequant_matches_scalar_exact() {
+        let n = 1024 + 13; // includes non-multiple-of-16 tail for F16/BF16
+        let f16_bytes: Vec<u8> = (0..n)
+            .flat_map(|i| f16::from_f32(((i as f32) * 0.13).sin() * 3.5).to_le_bytes())
+            .collect();
+        let mut out = vec![0f32; n];
+        dequantize_row(GgmlType::F16, &f16_bytes, &mut out, n);
+        for i in 0..n {
+            assert_eq!(out[i].to_bits(), f16_at(&f16_bytes, 2 * i).to_bits());
+        }
+
+        let bf16_bytes: Vec<u8> = (0..n)
+            .flat_map(|i| bf16::from_f32(((i as f32) * 0.19).cos() * 7.25).to_le_bytes())
+            .collect();
+        dequantize_row(GgmlType::BF16, &bf16_bytes, &mut out, n);
+        for i in 0..n {
+            let want = bf16::from_le_bytes([bf16_bytes[2 * i], bf16_bytes[2 * i + 1]]).to_f32();
+            assert_eq!(out[i].to_bits(), want.to_bits());
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn dequant_row_bench() {
+        let n = 1_048_576usize; // 1M elements (4 MiB f32 output)
+        let mut dst = vec![0f32; n];
+        let f16_src: Vec<u8> = (0..n).flat_map(|i| f16::from_f32((i & 255) as f32 * 0.01).to_le_bytes()).collect();
+        let bf16_src: Vec<u8> = (0..n).flat_map(|i| bf16::from_f32((i & 255) as f32 * 0.01).to_le_bytes()).collect();
+        let mut q8_src = Vec::with_capacity((n / 32) * 34);
+        for b in 0..n / 32 {
+            q8_src.extend_from_slice(&f16::from_f32(0.05).to_le_bytes());
+            for j in 0..32 {
+                q8_src.push(((b + j) as i8).wrapping_sub(64) as u8);
+            }
+        }
+        let q4_src = vec![0x5Au8; (n / 32) * 18];
+
+        let iters = 100usize;
+        for (name, ty, src) in [
+            ("F16", GgmlType::F16, &f16_src[..]),
+            ("BF16", GgmlType::BF16, &bf16_src[..]),
+            ("Q8_0", GgmlType::Q8_0, &q8_src[..]),
+            ("Q4_0", GgmlType::Q4_0, &q4_src[..]),
+        ] {
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                dequantize_row(ty, src, &mut dst, n);
+                std::hint::black_box(&dst);
+            }
+            let dt = t0.elapsed().as_secs_f64() / iters as f64;
+            let gb_s = (n * 4) as f64 / dt / 1e9;
+            println!("{name:4}: {:.3} ms ({gb_s:.1} GB/s f32 out)", dt * 1e3);
+        }
     }
 }
