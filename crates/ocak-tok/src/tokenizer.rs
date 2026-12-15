@@ -77,19 +77,19 @@ fn gpt2_byte_to_char() -> [char; 256] {
     map
 }
 
-/// Cached reverse of `gpt2_byte_to_char` (was rebuilt on every `token_bytes` call).
-fn gpt2_char_to_byte_cached() -> &'static FxHashMap<char, u8> {
-    static M: std::sync::OnceLock<FxHashMap<char, u8>> = std::sync::OnceLock::new();
-    M.get_or_init(gpt2_char_to_byte)
-}
-
-fn gpt2_char_to_byte() -> FxHashMap<char, u8> {
-    let m = gpt2_byte_to_char();
-    let mut rev = FxHashMap::default();
-    for (b, c) in m.iter().enumerate() {
-        rev.insert(*c, b as u8);
-    }
-    rev
+/// Cached reverse of `gpt2_byte_to_char` as a flat 324-entry LUT (all GPT-2 mapped codepoints are <= 0x143).
+fn gpt2_char_to_byte_lut() -> &'static [u16; 324] {
+    static LUT: std::sync::OnceLock<[u16; 324]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [u16::MAX; 324];
+        for (b, &c) in gpt2_byte_to_char_cached().iter().enumerate() {
+            let cp = c as usize;
+            if cp < t.len() {
+                t[cp] = b as u16;
+            }
+        }
+        t
+    })
 }
 
 /// Opens a literal span in text passed to `Tokenizer::encode` (Unicode private use).
@@ -395,10 +395,11 @@ impl Tokenizer {
         #[derive(Clone, Copy)]
         struct SpmCand {
             score: f32,
-            left: usize,
-            right: usize,
+            left: u32,
+            right: u32,
             gen_l: u32,
             gen_r: u32,
+            id: u32,
         }
         impl PartialEq for SpmCand {
             fn eq(&self, other: &Self) -> bool {
@@ -417,24 +418,26 @@ impl Tokenizer {
             }
         }
         struct Node {
-            start: usize,
-            end: usize,
-            prev: usize,
-            next: usize,
-            alive: bool,
+            start: u32,
+            end: u32,
+            prev: u32,
+            next: u32,
             gen: u32,
+            id: u32,
+            alive: bool,
         }
-        const NONE: usize = usize::MAX;
+        const NONE: u32 = u32::MAX;
         let mut nodes: Vec<Node> = norm
             .char_indices()
             .enumerate()
             .map(|(i, (s, c))| Node {
-                start: s,
-                end: s + c.len_utf8(),
-                prev: if i == 0 { NONE } else { i - 1 },
-                next: i + 1,
-                alive: true,
+                start: s as u32,
+                end: (s + c.len_utf8()) as u32,
+                prev: if i == 0 { NONE } else { (i - 1) as u32 },
+                next: (i + 1) as u32,
                 gen: 0,
+                id: NONE,
+                alive: true,
             })
             .collect();
         if let Some(last) = nodes.last_mut() {
@@ -442,55 +445,66 @@ impl Tokenizer {
         }
         if nodes.len() >= 2 {
             let mut heap: BinaryHeap<SpmCand> = BinaryHeap::with_capacity(nodes.len());
-            let try_push = |l: usize, r: usize, nodes: &[Node], heap: &mut BinaryHeap<SpmCand>| {
-                if l == NONE || r == NONE || !nodes[l].alive || !nodes[r].alive {
+            let try_push = |l: u32, r: u32, nodes: &[Node], heap: &mut BinaryHeap<SpmCand>| {
+                if l == NONE || r == NONE {
                     return;
                 }
-                let merged = &norm[nodes[l].start..nodes[r].end];
+                let (nl, nr) = (&nodes[l as usize], &nodes[r as usize]);
+                if !nl.alive || !nr.alive {
+                    return;
+                }
+                let merged = &norm[nl.start as usize..nr.end as usize];
                 if let Some(&id) = self.tok_to_id.get(merged) {
                     let score = self.scores.get(id as usize).copied().unwrap_or(0.0);
                     heap.push(SpmCand {
                         score,
                         left: l,
                         right: r,
-                        gen_l: nodes[l].gen,
-                        gen_r: nodes[r].gen,
+                        gen_l: nl.gen,
+                        gen_r: nr.gen,
+                        id,
                     });
                 }
             };
             for i in 0..nodes.len() - 1 {
-                try_push(i, i + 1, &nodes, &mut heap);
+                try_push(i as u32, (i + 1) as u32, &nodes, &mut heap);
             }
             while let Some(c) = heap.pop() {
-                let (l, r) = (c.left, c.right);
-                if !nodes[l].alive || !nodes[r].alive || nodes[l].next != r || nodes[l].gen != c.gen_l || nodes[r].gen != c.gen_r {
+                let (l, r) = (c.left as usize, c.right as usize);
+                if !nodes[l].alive || !nodes[r].alive || nodes[l].next != c.right || nodes[l].gen != c.gen_l || nodes[r].gen != c.gen_r {
                     continue;
                 }
                 nodes[l].end = nodes[r].end;
                 nodes[l].gen += 1;
+                nodes[l].id = c.id;
                 nodes[r].alive = false;
                 let rn = nodes[r].next;
                 nodes[l].next = rn;
                 if rn != NONE {
-                    nodes[rn].prev = l;
+                    nodes[rn as usize].prev = c.left;
                 }
-                try_push(nodes[l].prev, l, &nodes, &mut heap);
-                try_push(l, rn, &nodes, &mut heap);
+                try_push(nodes[l].prev, c.left, &nodes, &mut heap);
+                try_push(c.left, rn, &nodes, &mut heap);
             }
         }
         let mut cur = if nodes.is_empty() { NONE } else { 0 };
         while cur != NONE {
-            let p = &norm[nodes[cur].start..nodes[cur].end];
-            if let Some(&id) = self.tok_to_id.get(p) {
-                out.push(id);
+            let n = &nodes[cur as usize];
+            if n.id != NONE {
+                out.push(n.id);
             } else {
-                for b in p.as_bytes() {
-                    if let Some(id) = self.byte_tokens[*b as usize] {
-                        out.push(id);
+                let p = &norm[n.start as usize..n.end as usize];
+                if let Some(&id) = self.tok_to_id.get(p) {
+                    out.push(id);
+                } else {
+                    for b in p.as_bytes() {
+                        if let Some(id) = self.byte_tokens[*b as usize] {
+                            out.push(id);
+                        }
                     }
                 }
             }
-            cur = nodes[cur].next;
+            cur = n.next;
         }
     }
 
@@ -734,11 +748,11 @@ impl Tokenizer {
     pub fn token_bytes_ref(&self, id: u32) -> &[u8] {
         // One contiguous byte array + offsets (a scan over the vocabulary stays sequential).
         let (data, offs) = self.bytes_table.get_or_init(|| {
-            let mut data = Vec::new();
+            let mut data = Vec::with_capacity(self.tokens.len() * 6);
             let mut offs = Vec::with_capacity(self.tokens.len() + 1);
             offs.push(0u32);
             for i in 0..self.tokens.len() as u32 {
-                data.extend_from_slice(&self.decode_token_bytes(i));
+                self.append_token_bytes(i, &mut data);
                 offs.push(u32::try_from(data.len()).unwrap_or(u32::MAX));
             }
             (data, offs)
@@ -750,9 +764,9 @@ impl Tokenizer {
         &data[offs[i] as usize..offs[i + 1] as usize]
     }
 
-    fn decode_token_bytes(&self, id: u32) -> Vec<u8> {
+    fn append_token_bytes(&self, id: u32, out: &mut Vec<u8>) {
         let Some(tok) = self.tokens.get(id as usize) else {
-            return Vec::new();
+            return;
         };
         let tt = self.token_types.get(id as usize).copied().unwrap_or(1);
         if tt == 3 {
@@ -773,38 +787,47 @@ impl Tokenizer {
                     | "<|end_message|>"
                     | "<|content_invoke_tool_json|>"
             ) {
-                return tok.as_bytes().to_vec();
+                out.extend_from_slice(tok.as_bytes());
             }
             // Control token (e.g. <s>, </s>, <|im_end|>)
-            return Vec::new();
+            return;
         }
         if tt == 6 && tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
             if let Ok(b) = u8::from_str_radix(&tok[3..5], 16) {
-                return vec![b];
+                out.push(b);
+                return;
             }
         }
         match self.kind {
-            VocabKind::Spm | VocabKind::Gemma4 => tok.replace('\u{2581}', " ").into_bytes(),
-            VocabKind::Bpe => {
-                let rev = gpt2_char_to_byte_cached();
-                let mut bytes = Vec::with_capacity(tok.len());
+            VocabKind::Spm | VocabKind::Gemma4 => {
                 for ch in tok.chars() {
-                    if let Some(&b) = rev.get(&ch) {
-                        bytes.push(b);
+                    if ch == '\u{2581}' {
+                        out.push(b' ');
                     } else {
                         let mut buf = [0u8; 4];
-                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                     }
                 }
-                bytes
+            }
+            VocabKind::Bpe => {
+                let lut = gpt2_char_to_byte_lut();
+                for ch in tok.chars() {
+                    let cp = ch as usize;
+                    if cp < lut.len() && lut[cp] != u16::MAX {
+                        out.push(lut[cp] as u8);
+                    } else {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
             }
         }
     }
 
     pub fn decode(&self, ids: &[u32]) -> String {
-        let mut raw = Vec::new();
+        let mut raw = Vec::with_capacity(ids.len() * 4);
         for (i, &id) in ids.iter().enumerate() {
-            let b = self.token_bytes(id);
+            let b = self.token_bytes_ref(id);
             let strip_lead = self.kind == VocabKind::Spm
                 && self.add_space_prefix
                 && b.starts_with(b" ")
@@ -812,10 +835,10 @@ impl Tokenizer {
             if strip_lead {
                 raw.extend_from_slice(&b[1..]);
             } else {
-                raw.extend_from_slice(&b);
+                raw.extend_from_slice(b);
             }
         }
-        String::from_utf8_lossy(&raw).into_owned()
+        String::from_utf8(raw).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 }
 
