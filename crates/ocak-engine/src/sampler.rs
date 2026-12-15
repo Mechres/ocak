@@ -141,11 +141,7 @@ impl Sampler {
             }
         }
         if p.temperature <= 0.0 {
-            return logits
-                .iter()
-                .enumerate()
-                .fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b })
-                .0 as u32;
+            return argmax_f32(logits);
         }
         let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1);
         if p.top_k > 0 && p.top_k <= 1024 {
@@ -167,20 +163,13 @@ impl Sampler {
             // i.e. v >= mx + T * ln(min_p). Find the maximum, then collect only the survivors (a handful of
             // tokens) instead of building a candidate for every vocabulary entry; the survivors are
             // renormalized among themselves, so the full-vocabulary softmax sum is not needed.
-            let mx = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+            let mx = max_finite_f32(logits);
             if !mx.is_finite() {
                 return 0;
             }
             let thr = mx + p.temperature.max(1e-6) * p.min_p.ln();
             let mut cand = std::mem::take(&mut self.cand_buf);
-            cand.clear();
-            cand.extend(
-                logits
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.is_finite() && **v >= thr)
-                    .map(|(i, &v)| (i as u32, v)),
-            );
+            collect_ge_finite(logits, thr, &mut cand);
             cand.sort_by(cmp);
             let q = SamplerParams { min_p: 0.0, ..p.clone() };
             let picked = self.sample_sorted(&cand, &q);
@@ -188,27 +177,27 @@ impl Sampler {
             return picked;
         }
         let mut cand = std::mem::take(&mut self.cand_buf);
-        cand.clear();
         // Without top-k, tokens more than 30 temperatures below the best weigh less than e^-30 each (all of them
         // together < 1e-8 of the total): leave them out of the candidates instead of exponentiating and sorting
         // the whole vocabulary (1.2-1.4 ms per token at 248k entries).
-        let floor = if p.top_k == 0 {
-            // Plain max first (vectorizes; NaN is skipped by f32::max); an infinite logit needs the filtered one.
-            let mut mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if p.top_k == 0 {
+            let mx = max_finite_f32(logits);
             if !mx.is_finite() {
-                mx = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+                self.cand_buf = cand;
+                return 0;
             }
-            mx - 30.0 * p.temperature.max(1e-6)
+            let floor = mx - 30.0 * p.temperature.max(1e-6);
+            collect_ge_finite(logits, floor, &mut cand);
         } else {
-            f32::NEG_INFINITY
-        };
-        cand.extend(
-            logits
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v.is_finite() && **v >= floor)
-                .map(|(i, &v)| (i as u32, v)),
-        );
+            cand.clear();
+            cand.extend(
+                logits
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.is_finite())
+                    .map(|(i, &v)| (i as u32, v)),
+            );
+        }
         if cand.is_empty() {
             self.cand_buf = cand;
             return 0;
@@ -332,6 +321,149 @@ impl Sampler {
         }
         self.w_buf = probs;
         picked
+    }
+}
+
+/// Maximum finite value in `logits` (or `-inf` when none is finite). Uses AVX2 when available.
+fn max_finite_f32(logits: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        let mx = unsafe { max_raw_avx2(logits) };
+        if mx.is_finite() {
+            return mx;
+        }
+        return logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+    }
+    let mut mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !mx.is_finite() {
+        mx = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+    }
+    mx
+}
+
+/// First index attaining the maximum non-NaN value (or 0 when all values are `-inf`/NaN).
+fn argmax_f32(logits: &[f32]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && logits.len() >= 32 {
+        let mx = unsafe { max_raw_avx2(logits) };
+        if mx > f32::NEG_INFINITY {
+            return unsafe { first_eq_avx2(logits, mx) };
+        }
+        return 0;
+    }
+    logits
+        .iter()
+        .enumerate()
+        .fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b })
+        .0 as u32
+}
+
+/// Collects `(idx, val)` for all finite elements `>= thr` into `out` (reusing its allocation).
+fn collect_ge_finite(logits: &[f32], thr: f32, out: &mut Vec<(u32, f32)>) {
+    out.clear();
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { collect_ge_finite_avx2(logits, thr, out) };
+        return;
+    }
+    out.extend(
+        logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v >= thr && v.is_finite())
+            .map(|(i, &v)| (i as u32, v)),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn max_raw_avx2(logits: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = logits.len();
+    let p = logits.as_ptr();
+    let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
+    let (mut m0, mut m1, mut m2, mut m3) = (neg_inf, neg_inf, neg_inf, neg_inf);
+    let mut i = 0usize;
+    // `_mm256_max_ps(v, acc)` returns `acc` when `v` is NaN (x86 MAXPS keeps second operand on NaN).
+    while i + 32 <= n {
+        m0 = _mm256_max_ps(_mm256_loadu_ps(p.add(i)), m0);
+        m1 = _mm256_max_ps(_mm256_loadu_ps(p.add(i + 8)), m1);
+        m2 = _mm256_max_ps(_mm256_loadu_ps(p.add(i + 16)), m2);
+        m3 = _mm256_max_ps(_mm256_loadu_ps(p.add(i + 24)), m3);
+        i += 32;
+    }
+    let m01 = _mm256_max_ps(m0, m1);
+    let m23 = _mm256_max_ps(m2, m3);
+    let mut m = _mm256_max_ps(m01, m23);
+    while i + 8 <= n {
+        m = _mm256_max_ps(_mm256_loadu_ps(p.add(i)), m);
+        i += 8;
+    }
+    let m128 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+    let m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    let mut mx = _mm_cvtss_f32(_mm_max_ss(m128, _mm_shuffle_ps::<1>(m128, m128)));
+    while i < n {
+        let v = *p.add(i);
+        if v > mx {
+            mx = v;
+        }
+        i += 1;
+    }
+    mx
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn first_eq_avx2(logits: &[f32], target: f32) -> u32 {
+    use std::arch::x86_64::*;
+    let n = logits.len();
+    let p = logits.as_ptr();
+    let vt = _mm256_set1_ps(target);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(_mm256_loadu_ps(p.add(i)), vt));
+        if mask != 0 {
+            return (i + mask.trailing_zeros() as usize) as u32;
+        }
+        i += 8;
+    }
+    while i < n {
+        if *p.add(i) == target {
+            return i as u32;
+        }
+        i += 1;
+    }
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn collect_ge_finite_avx2(logits: &[f32], thr: f32, out: &mut Vec<(u32, f32)>) {
+    use std::arch::x86_64::*;
+    let n = logits.len();
+    let p = logits.as_ptr();
+    let vthr = _mm256_set1_ps(thr);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v = _mm256_loadu_ps(p.add(i));
+        let mut mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(v, vthr)) as u32;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            let idx = i + bit;
+            let val = *p.add(idx);
+            if val.is_finite() {
+                out.push((idx as u32, val));
+            }
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    while i < n {
+        let val = *p.add(i);
+        if val >= thr && val.is_finite() {
+            out.push((i as u32, val));
+        }
+        i += 1;
     }
 }
 
