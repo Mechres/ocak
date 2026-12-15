@@ -161,6 +161,7 @@ fn main() {
             &["-DHDMAX=256", "-DFDOT2"],
         ),
         ("quant_q8", "shaders/quant_q8.comp", &[]),
+        ("quant_swiglu_q8", "shaders/quant_swiglu_q8.comp", &[]),
         ("mla_attn_prefill_f2", "shaders/mla_attn_prefill_f2.comp", &["-DFDOT2"]),
         ("inkling_attn_prefill_f2", "shaders/inkling_attn_prefill.comp", &["-DFDOT2"]),
         ("quant_q8_256", "shaders/quant_q8.comp", &["-DGROUP256"]),

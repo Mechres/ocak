@@ -163,6 +163,8 @@ pub(crate) struct Pipelines {
     /// qmm_q8 -DACT256 (same order as qmmq) and its 256-group quantizer (OCAK_PREFILL_Q256).
     pub(crate) qmmq256: Vec<PipelineBundle>,
     pub(crate) quant_q8_256: PipelineBundle,
+    /// Fused swiglu+quantize for the grouped down projection (OCAK_SWIGLU_FUSE=1).
+    pub(crate) quant_swiglu_q8: PipelineBundle,
     /// Integer-dot small-batch matvecs, indexed by qmmq_index.
     pub(crate) qmvq: Vec<PipelineBundle>,
     /// Routed-expert integer-dot matvecs (`-DID`): Q4_K, Q6_K, IQ4_XS, IQ3_S and IQ3_XXS.
@@ -297,6 +299,7 @@ impl Pipelines {
         .chain(self.inkling_attn_prefill_f2.iter())
         .chain(self.attention_prefill_256_f2.iter())
         .chain(self.qmmqg.iter())
+        .chain(std::iter::once(&self.quant_swiglu_q8))
         .chain([
             &self.moe_group,
             &self.moe_cache_resolve,
@@ -873,6 +876,7 @@ impl Pipelines {
             sum_splits: bp(include_bytes!(concat!(env!("OUT_DIR"), "/sum_splits.spv")), "sum_splits", 2, 16)?,
             quant_q8: bp(include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8.spv")), "quant_q8", 3, 16)?,
             quant_q8_256: bp(include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8_256.spv")), "quant_q8_256", 3, 16)?,
+            quant_swiglu_q8: bp(include_bytes!(concat!(env!("OUT_DIR"), "/quant_swiglu_q8.spv")), "quant_swiglu_q8", 4, 20)?,
             qmmq256: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq256_q4_k.spv")), "qmmq256_q4_k", 5, 40)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq256_q5_k.spv")), "qmmq256_q5_k", 5, 40)?,

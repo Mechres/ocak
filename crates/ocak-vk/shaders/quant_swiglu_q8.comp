@@ -1,0 +1,32 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Fused swiglu + int8 quantization for the grouped down projection: out = quantize(silu(gate) * up)
+// with the exact same arithmetic as swiglu.comp followed by quant_q8.comp (blocks of 32, per-block
+// scales in sc as (dx, dx*sum0, dx*sum1, 0)). 8 lanes per block (4 values each), 32 blocks per workgroup.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer G { vec4 g4[]; };
+layout(set = 0, binding = 1) readonly buffer U { vec4 u4[]; };
+layout(set = 0, binding = 2) writeonly buffer Q { uint q[]; };
+layout(set = 0, binding = 3) writeonly buffer S { vec4 sc[]; };
+layout(push_constant) uniform PC { uint g_off4; uint u_off4; uint q_off; uint s_off; uint n_blocks; } pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint blk = gid >> 3;
+    uint lane = gid & 7u;
+    if (blk >= pc.n_blocks) return;
+    vec4 gv = g4[pc.g_off4 + gid];
+    vec4 uv = u4[pc.u_off4 + gid];
+    vec4 v = (gv / (1.0 + exp(-gv))) * uv;
+    float amax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    amax = subgroupClusteredMax(amax, 8u);
+    float dx = amax / 127.0;
+    float inv = (amax > 0.0) ? 127.0 / amax : 0.0;
+    ivec4 qi = clamp(ivec4(round(v * inv)), ivec4(-127), ivec4(127));
+    q[pc.q_off + gid] = uint(qi.x & 0xFF) | (uint(qi.y & 0xFF) << 8) | (uint(qi.z & 0xFF) << 16) | (uint(qi.w & 0xFF) << 24);
+    int s = qi.x + qi.y + qi.z + qi.w;
+    float tot = subgroupClusteredAdd(s, 8u);
+    float s0 = subgroupClusteredAdd(lane < 4u ? s : 0.0, 8u);
+    float s1 = tot - s0;
+    if (lane == 0u) sc[pc.s_off + blk] = vec4(dx, dx * float(s0), dx * float(s1), 0.0);
+}

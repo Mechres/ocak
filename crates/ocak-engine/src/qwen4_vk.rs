@@ -2056,8 +2056,13 @@ impl Qwen4VkExec {
                 e.up.ty, wu, 0, e.u_slice, &b.mixed, 0, ne, n_used, bt, &b.e_up, 0, e.up.k, e.up.m, n_exp, list, bt,
             );
             rec.barrier();
-            rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
-            rec.barrier();
+            if rec
+                .quantize_swiglu_q8(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, n_ffe, bt * n_used, e.down.ty, false)
+                .is_none()
+            {
+                rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
+                rec.barrier();
+            }
             rec.qmm_grouped(
                 e.down.ty,
                 wd,

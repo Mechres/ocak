@@ -55,6 +55,14 @@ pub(crate) fn qmmq_index(ty: WType) -> Option<usize> {
 }
 
 /// Integer-dot prefill matmuls are on unless OCAK_MMQ=0.
+/// Fused swiglu+quantize for the grouped down projection (env `OCAK_SWIGLU_FUSE=0` disables).
+/// Measured (daemon, 64K-token prefill, adjacent pairs): on 945.1/944.3 vs off
+/// 933.8/940.5 tok/s, output bit-identical, so on by default.
+pub(crate) fn swiglu_fuse_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_SWIGLU_FUSE").map_or(true, |v| v != "0"))
+}
+
 pub(crate) fn mmq_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("OCAK_MMQ").map_or(true, |v| v != "0"))
@@ -120,10 +128,13 @@ pub fn idx_score_slice() -> u32 {
 
 /// Chunkwise-parallel DeltaNet for large prefill batches (deltanet_chunk_128;
 /// env OCAK_DELTANET_CHUNK=1 enables). Reassociates the recurrence within a chunk.
-/// Measured: +1.3% prefill at 8K CLI but -0.6% pure daemon @64K, so off by default.
+/// Measured (daemon, 64K-token prefill, adjacent pairs): on 939.6/944.4 vs off
+/// 896.6/921.2 tok/s (+2.5..4.8%), but at 185K tokens the chunkwise recurrence
+/// degenerates (512 tok of `!` in reasoning) while sequential stays coherent -
+/// float drift in the recurrent state over extreme lengths. Off by default.
 pub(crate) fn deltanet_chunk() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_DELTANET_CHUNK").is_ok_and(|v| v != "0"))
+    *V.get_or_init(|| std::env::var("OCAK_DELTANET_CHUNK").map_or(false, |v| v != "0"))
 }
 
 /// Split-K target workgroup count for small-m tiled matmuls (env OCAK_QMM_SPLITK, default 160).

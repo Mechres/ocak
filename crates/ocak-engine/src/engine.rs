@@ -1140,6 +1140,11 @@ impl NativeEngine {
 
     /// Generates completion tokens with Radix KV prefix reuse and calls `on_chunk` for each decoded UTF-8 piece.
     /// Returning `false` from `on_chunk` cancels generation cleanly.
+fn live_stats_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_LIVE_STATS").map_or(true, |v| v != "0"))
+}
+
     pub fn generate<F>(&mut self, req: &GenRequest, on_chunk: F) -> Result<GenResult, EngineError>
     where
         F: FnMut(u32, &str) -> bool,
@@ -1402,6 +1407,24 @@ impl NativeEngine {
         let mut eval_len = prompt_len;
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
+        let live_stats = Self::live_stats_enabled();
+        let mut stat_t0 = Instant::now();
+        let mut stat_n = 0usize;
+        let mut stat_total = 0usize;
+        let mut stat_drafted0 = 0usize;
+        let mut stat_accepted0 = 0usize;
+        let mut stat_lookup_d0 = 0usize;
+        let mut stat_lookup_a0 = 0usize;
+        if live_stats {
+            let secs = prompt_ms / 1000.0;
+            eprintln!(
+                "[speed] prefill: {} tok in {:.2}s = {:.1} tok/s{}",
+                prefill_eval_n,
+                secs,
+                if secs > 0.0 { prefill_eval_n as f64 / secs } else { 0.0 },
+                if cache_n > 0 { format!(" (cache {} tok)", cache_n) } else { String::new() }
+            );
+        }
 
         // Register full prompt pages in Radix tree right away. Hybrid models without recurrent-state
         // snapshots never reuse a prefix, so registering would only pin pages until evicted.
@@ -1519,6 +1542,29 @@ impl NativeEngine {
             }
             let piece = detok.push(bytes);
             gen_tokens.push(next_tok);
+            stat_n += 1;
+            stat_total += 1;
+            if live_stats && stat_n >= 32 {
+                let el = stat_t0.elapsed().as_secs_f64();
+                let dd = mtp_drafted.saturating_sub(stat_drafted0);
+                let da = mtp_accepted.saturating_sub(stat_accepted0);
+                stat_drafted0 = mtp_drafted;
+                stat_accepted0 = mtp_accepted;
+                let mut suf = String::new();
+                if dd > 0 {
+                    suf += &format!(" draft {}/{} ({:.0}%)", da, dd, 100.0 * da as f64 / dd as f64);
+                }
+                let ld = lk_total_drafted.saturating_sub(stat_lookup_d0);
+                let la = lk_total_accepted.saturating_sub(stat_lookup_a0);
+                stat_lookup_d0 = lk_total_drafted;
+                stat_lookup_a0 = lk_total_accepted;
+                if ld > 0 {
+                    suf += &format!(" lookup {}/{} ({:.0}%)", la, ld, 100.0 * la as f64 / ld as f64);
+                }
+                eprintln!("[speed] decode: {:.1} tok/s (avg over last {} tok, {} total){}", stat_n as f64 / el, stat_n, stat_total, suf);
+                stat_t0 = Instant::now();
+                stat_n = 0;
+            }
             tokens.push(next_tok);
             let (emit, stopped) = stopf.push(&piece);
             full_text.push_str(&emit);
@@ -1642,6 +1688,29 @@ impl NativeEngine {
                                 let b2 = self.tokenizer.token_bytes_ref(dt);
                                 let p2 = detok.push(b2);
                                 gen_tokens.push(dt);
+            stat_n += 1;
+            stat_total += 1;
+            if live_stats && stat_n >= 32 {
+                let el = stat_t0.elapsed().as_secs_f64();
+                let dd = mtp_drafted.saturating_sub(stat_drafted0);
+                let da = mtp_accepted.saturating_sub(stat_accepted0);
+                stat_drafted0 = mtp_drafted;
+                stat_accepted0 = mtp_accepted;
+                let mut suf = String::new();
+                if dd > 0 {
+                    suf += &format!(" draft {}/{} ({:.0}%)", da, dd, 100.0 * da as f64 / dd as f64);
+                }
+                let ld = lk_total_drafted.saturating_sub(stat_lookup_d0);
+                let la = lk_total_accepted.saturating_sub(stat_lookup_a0);
+                stat_lookup_d0 = lk_total_drafted;
+                stat_lookup_a0 = lk_total_accepted;
+                if ld > 0 {
+                    suf += &format!(" lookup {}/{} ({:.0}%)", la, ld, 100.0 * la as f64 / ld as f64);
+                }
+                eprintln!("[speed] decode: {:.1} tok/s (avg over last {} tok, {} total){}", stat_n as f64 / el, stat_n, stat_total, suf);
+                stat_t0 = Instant::now();
+                stat_n = 0;
+            }
                                 tokens.push(dt);
                                 let (emit, stopped) = stopf.push(&p2);
                                 full_text.push_str(&emit);
@@ -1753,6 +1822,29 @@ impl NativeEngine {
                                     let b2 = self.tokenizer.token_bytes_ref(dt);
                                     let p2 = detok.push(b2);
                                     gen_tokens.push(dt);
+            stat_n += 1;
+            stat_total += 1;
+            if live_stats && stat_n >= 32 {
+                let el = stat_t0.elapsed().as_secs_f64();
+                let dd = mtp_drafted.saturating_sub(stat_drafted0);
+                let da = mtp_accepted.saturating_sub(stat_accepted0);
+                stat_drafted0 = mtp_drafted;
+                stat_accepted0 = mtp_accepted;
+                let mut suf = String::new();
+                if dd > 0 {
+                    suf += &format!(" draft {}/{} ({:.0}%)", da, dd, 100.0 * da as f64 / dd as f64);
+                }
+                let ld = lk_total_drafted.saturating_sub(stat_lookup_d0);
+                let la = lk_total_accepted.saturating_sub(stat_lookup_a0);
+                stat_lookup_d0 = lk_total_drafted;
+                stat_lookup_a0 = lk_total_accepted;
+                if ld > 0 {
+                    suf += &format!(" lookup {}/{} ({:.0}%)", la, ld, 100.0 * la as f64 / ld as f64);
+                }
+                eprintln!("[speed] decode: {:.1} tok/s (avg over last {} tok, {} total){}", stat_n as f64 / el, stat_n, stat_total, suf);
+                stat_t0 = Instant::now();
+                stat_n = 0;
+            }
                                     tokens.push(dt);
                                     let (emit, stopped) = stopf.push(&p2);
                                     full_text.push_str(&emit);
@@ -1809,6 +1901,29 @@ impl NativeEngine {
                                 let b2 = self.tokenizer.token_bytes_ref(dt);
                                 let p2 = detok.push(b2);
                                 gen_tokens.push(dt);
+            stat_n += 1;
+            stat_total += 1;
+            if live_stats && stat_n >= 32 {
+                let el = stat_t0.elapsed().as_secs_f64();
+                let dd = mtp_drafted.saturating_sub(stat_drafted0);
+                let da = mtp_accepted.saturating_sub(stat_accepted0);
+                stat_drafted0 = mtp_drafted;
+                stat_accepted0 = mtp_accepted;
+                let mut suf = String::new();
+                if dd > 0 {
+                    suf += &format!(" draft {}/{} ({:.0}%)", da, dd, 100.0 * da as f64 / dd as f64);
+                }
+                let ld = lk_total_drafted.saturating_sub(stat_lookup_d0);
+                let la = lk_total_accepted.saturating_sub(stat_lookup_a0);
+                stat_lookup_d0 = lk_total_drafted;
+                stat_lookup_a0 = lk_total_accepted;
+                if ld > 0 {
+                    suf += &format!(" lookup {}/{} ({:.0}%)", la, ld, 100.0 * la as f64 / ld as f64);
+                }
+                eprintln!("[speed] decode: {:.1} tok/s (avg over last {} tok, {} total){}", stat_n as f64 / el, stat_n, stat_total, suf);
+                stat_t0 = Instant::now();
+                stat_n = 0;
+            }
                                 tokens.push(dt);
                                 let (emit, stopped) = stopf.push(&p2);
                                 full_text.push_str(&emit);

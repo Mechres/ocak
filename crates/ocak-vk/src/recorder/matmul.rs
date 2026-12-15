@@ -149,6 +149,74 @@ impl<'a> Recorder<'a> {
         Some(q_off)
     }
 
+    /// Fused swiglu + int8 quantization of gate/up rows into the Q8 scratch. Output layout and
+    /// cache key match `quantize_q8` on the swiglu output, registered under `act`'s key so a
+    /// following `quantize_q8(act, ...)` hits the cache and skips re-quantizing. Returns None
+    /// (nothing recorded) when fused quantization is off or the shapes do not fit.
+    pub fn quantize_swiglu_q8(
+        &mut self,
+        gate: &Buffer,
+        gate_off: u64,
+        up: &Buffer,
+        up_off: u64,
+        act: &Buffer,
+        act_off: u64,
+        k: u32,
+        rows: u32,
+        down_ty: WType,
+        require_min_batch: bool,
+    ) -> Option<u64> {
+        if !swiglu_fuse_enabled()
+            || !self.mmq
+            || !gate_off.is_multiple_of(4)
+            || !up_off.is_multiple_of(4)
+            || !act_off.is_multiple_of(4)
+            || !k.is_multiple_of(32)
+            || qmmq_index(down_ty).is_none()
+            || (require_min_batch && rows < qmmt_min_batch())
+            || (prefill_q256() && k.is_multiple_of(256))
+        {
+            return None;
+        }
+        let n = rows as u64 * k as u64;
+        let bytes = (n + n / 2).next_multiple_of(256);
+        if bytes > Q8_SCRATCH_BYTES {
+            return None;
+        }
+        let key = (act.buf, act_off, k, rows);
+        if let Some(q_off) = self.q8_cache_get(key) {
+            return Some(q_off);
+        }
+        if self.q8_cursor + bytes > Q8_SCRATCH_BYTES {
+            self.barrier();
+            self.q8_cursor = 0;
+        }
+        let q_off = self.q8_cursor;
+        self.q8_cursor += bytes;
+        let n_blocks = off_u32(n / 32);
+        let pc = [
+            off_u32(gate_off / 4),
+            off_u32(up_off / 4),
+            off_u32(q_off / 4),
+            off_u32((q_off + n) / 16),
+            n_blocks,
+        ];
+        let q8 = self.ctx.q8_scratch;
+        self.dispatch_raw(
+            &self.ctx.pipelines.quant_swiglu_q8,
+            &[gate.buf, up.buf, q8, q8],
+            bytemuck::cast_slice(&pc),
+            n_blocks.div_ceil(32),
+            1,
+            1,
+        );
+        if self.defer_barriers {
+            self.barrier();
+        }
+        self.q8_cache_put((act.buf, act_off, k, rows, q_off));
+        Some(q_off)
+    }
+
     /// Pre-quantizes `rows` activation rows of `k` floats at `x_off` into the Q8 scratch and caches
     /// the entry so a subsequent `qmv_int8` / `qmv_id_batch` hits the cache without emitting a barrier.
     /// Does NOT emit a trailing barrier: the caller must synchronize before reading the quantized rows.
