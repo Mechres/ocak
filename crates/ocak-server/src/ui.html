@@ -1195,6 +1195,15 @@ function texToMathML(tex, display) {
         const base = parseAtom() || mel('mrow');
         const un = mel('munder'); un.append(base, mel('mo', '_')); return un;
       }
+      if (cmd === 'boxed') {
+        const inner = parseAtom() || mel('mrow');
+        const box = mel('mrow');
+        box.style.border = '1px solid var(--border2)';
+        box.style.padding = '3px 8px';
+        box.style.borderRadius = '6px';
+        box.append(inner);
+        return box;
+      }
       if (cmd === 'left' || cmd === 'right') {
         skipWs();
         if (i >= n) return null;
@@ -1276,8 +1285,8 @@ function inline(text, parent) {
     if (m[1]) parent.append(el('code', null, m[1].slice(1, -1)));
     else if (m[2]) parent.append(texToMathML(m[3].trim(), false));
     else if (m[4]) parent.append(texToMathML(m[5].trim(), false));
-    else if (m[6]) parent.append(el('strong', null, m[6].slice(2, -2)));
-    else if (m[7]) parent.append(el('em', null, m[7].slice(1, -1)));
+    else if (m[6]) { const s = el('strong'); inline(m[6].slice(2, -2), s); parent.append(s); }
+    else if (m[7]) { const e = el('em'); inline(m[7].slice(1, -1), e); parent.append(e); }
     else if (m[8]) {
       const a = el('a', null, m[8].slice(1, m[8].indexOf('](')));
       a.href = m[9]; a.target = '_blank'; a.rel = 'noopener noreferrer';
