@@ -85,8 +85,9 @@ pub struct GemmaAudioEncoder {
     pub(crate) out_proj: Option<Lin>,
     pub(crate) soft_emb_norm: Option<Vec<f32>>,
     pub(crate) proj: Lin,
-    /// Mel filterbank `[n_mel][N_FFT / 2 + 1]`, Hann window `[N_FFT]` and DFT tables `[N_FFT]`.
+    /// Mel filterbank `[n_mel][N_FFT / 2 + 1]`, per-bin non-zero spans `[lo, hi)`, Hann window `[N_FFT]` and FFT tables `[N_FFT]`.
     mel_filters: Vec<f32>,
+    mel_spans: Vec<(usize, usize)>,
     window: Vec<f32>,
     cos: Vec<f32>,
     sin: Vec<f32>,
@@ -128,6 +129,7 @@ impl GemmaAudioEncoder {
                 soft_emb_norm: None,
                 proj,
                 mel_filters: Vec::new(),
+                mel_spans: Vec::new(),
                 window: Vec::new(),
                 cos: Vec::new(),
                 sin: Vec::new(),
@@ -275,7 +277,7 @@ impl GemmaAudioEncoder {
             want("soft_emb_norm", v, out_w)?;
         }
         proj.check("the audio input projection", out_w, None)?;
-        let (mel_filters, window, cos, sin) = mel_tables(n_mel);
+        let (mel_filters, mel_spans, window, cos, sin) = mel_tables(n_mel);
         Ok(Self {
             g,
             kind,
@@ -291,6 +293,7 @@ impl GemmaAudioEncoder {
             soft_emb_norm,
             proj,
             mel_filters,
+            mel_spans,
             window,
             cos,
             sin,
@@ -359,7 +362,17 @@ impl GemmaAudioEncoder {
             let mut mag = [0f32; N_FFT / 2 + 1];
             fft_mag_512(&padded[t * HOP..t * HOP + WINDOW], &self.window, &self.cos, &self.sin, &mut mag);
             for (i, o) in out.iter_mut().enumerate() {
-                let s = dot(&self.mel_filters[i * n_bins..(i + 1) * n_bins], &mag);
+                let (lo, hi) = self.mel_spans[i];
+                let row = &self.mel_filters[i * n_bins + lo..i * n_bins + hi];
+                let s = if hi - lo >= 8 {
+                    dot(row, &mag[lo..hi])
+                } else {
+                    let mut acc = 0f32;
+                    for (w, m) in row.iter().zip(&mag[lo..hi]) {
+                        acc += *w * *m;
+                    }
+                    acc
+                };
                 *o = s.max(1e-3).ln();
             }
         });
@@ -584,9 +597,9 @@ fn mel_frames(n: usize) -> usize {
     (((with_left - (WINDOW as i64 + 1)) / HOP as i64) + 1).max(1) as usize
 }
 
-/// HTK mel filterbank (no area normalisation) over 0..8 kHz, the periodic 320-sample Hann window zero-padded to
-/// 512, and cos / sin tables of the 512-point DFT.
-fn mel_tables(n_mel: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+/// HTK mel filterbank (no area normalisation) over 0..8 kHz, per-bin non-zero spans, the periodic 320-sample
+/// Hann window zero-padded to 512, and cos / sin tables of the 512-point FFT.
+fn mel_tables(n_mel: usize) -> (Vec<f32>, Vec<(usize, usize)>, Vec<f32>, Vec<f32>, Vec<f32>) {
     let n_bins = N_FFT / 2 + 1;
     let hz_to_mel = |f: f64| 2595.0 * (1.0 + f / 700.0).log10();
     let mel_to_hz = |m: f64| 700.0 * (10f64.powf(m / 2595.0) - 1.0);
@@ -596,8 +609,10 @@ fn mel_tables(n_mel: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
         .collect();
     let step = SAMPLE_RATE as f64 / N_FFT as f64;
     let mut filt = vec![0f32; n_mel * n_bins];
+    let mut spans = Vec::with_capacity(n_mel);
     for m in 0..n_mel {
         let (l, c, r) = (hz[m], hz[m + 1], hz[m + 2]);
+        let (mut first, mut last) = (n_bins, 0usize);
         for k in 0..n_bins {
             let f = k as f64 * step;
             let w = if f >= l && f <= c {
@@ -607,8 +622,14 @@ fn mel_tables(n_mel: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
             } else {
                 0.0
             };
-            filt[m * n_bins + k] = w as f32;
+            let wf = w as f32;
+            filt[m * n_bins + k] = wf;
+            if wf != 0.0 {
+                first = first.min(k);
+                last = last.max(k + 1);
+            }
         }
+        spans.push(if first < last { (first, last) } else { (0, 0) });
     }
     let mut window = vec![0f32; N_FFT];
     for (i, w) in window.iter_mut().enumerate().take(WINDOW) {
@@ -620,7 +641,7 @@ fn mel_tables(n_mel: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
     let sin = (0..N_FFT)
         .map(|q| (2.0 * std::f64::consts::PI * q as f64 / N_FFT as f64).sin() as f32)
         .collect();
-    (filt, window, cos, sin)
+    (filt, spans, window, cos, sin)
 }
 
 /// Iterative 512-point radix-2 Cooley-Tukey FFT magnitude for a real `WINDOW`-sample frame
@@ -823,7 +844,7 @@ mod tests {
 
     #[test]
     fn fft_mag_512_matches_dft() {
-        let (_, window, cos, sin) = mel_tables(128);
+        let (_, _, window, cos, sin) = mel_tables(128);
         let seg: Vec<f32> = (0..WINDOW)
             .map(|j| ((j as f32) * 0.19).sin() + 0.3 * ((j as f32) * 0.73).cos())
             .collect();
@@ -847,7 +868,7 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn fft_mag_512_bench() {
-        let (_, window, cos, sin) = mel_tables(128);
+        let (_, _, window, cos, sin) = mel_tables(128);
         let seg: Vec<f32> = (0..WINDOW).map(|j| ((j as f32) * 0.19).sin()).collect();
         let frames = 3000usize; // 30s audio segment
         let mut mag = [0.0f32; N_FFT / 2 + 1];
@@ -879,6 +900,67 @@ mod tests {
             dt_dft.as_secs_f64() * 1e3,
             dt_fft.as_secs_f64() * 1e3,
             dt_dft.as_secs_f64() / dt_fft.as_secs_f64()
+        );
+    }
+
+    #[test]
+    fn mel_sparse_matches_dense() {
+        let n_mel = 128usize;
+        let n_bins = N_FFT / 2 + 1;
+        let (filt, spans, _, _, _) = mel_tables(n_mel);
+        let mag: Vec<f32> = (0..n_bins).map(|k| ((k as f32) * 0.23).sin().abs() + 0.05).collect();
+        for i in 0..n_mel {
+            let dense = dot(&filt[i * n_bins..(i + 1) * n_bins], &mag);
+            let (lo, hi) = spans[i];
+            let row = &filt[i * n_bins + lo..i * n_bins + hi];
+            let sparse = if hi - lo >= 8 {
+                dot(row, &mag[lo..hi])
+            } else {
+                row.iter().zip(&mag[lo..hi]).map(|(w, m)| *w * *m).sum()
+            };
+            assert!((dense - sparse).abs() < 1e-6, "bin {i}: dense={dense} sparse={sparse}");
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn mel_filterbank_bench() {
+        let n_mel = 128usize;
+        let n_bins = N_FFT / 2 + 1;
+        let (filt, spans, _, _, _) = mel_tables(n_mel);
+        let mag: Vec<f32> = (0..n_bins).map(|k| ((k as f32) * 0.23).sin().abs() + 0.05).collect();
+        let frames = 3000usize;
+        let mut out = [0f32; 128];
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..frames {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = dot(&filt[i * n_bins..(i + 1) * n_bins], &mag).max(1e-3).ln();
+            }
+            std::hint::black_box(&out);
+        }
+        let dt_dense = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..frames {
+            for (i, o) in out.iter_mut().enumerate() {
+                let (lo, hi) = spans[i];
+                let row = &filt[i * n_bins + lo..i * n_bins + hi];
+                let s = if hi - lo >= 8 {
+                    dot(row, &mag[lo..hi])
+                } else {
+                    row.iter().zip(&mag[lo..hi]).map(|(w, m)| *w * *m).sum()
+                };
+                *o = s.max(1e-3).ln();
+            }
+            std::hint::black_box(&out);
+        }
+        let dt_sparse = t1.elapsed();
+        println!(
+            "audio_gemma 30s (3000 frames) mel filterbank: dense={:.2} ms, sparse={:.2} ms ({:.1}x)",
+            dt_dense.as_secs_f64() * 1e3,
+            dt_sparse.as_secs_f64() * 1e3,
+            dt_dense.as_secs_f64() / dt_sparse.as_secs_f64()
         );
     }
 }
