@@ -8,7 +8,9 @@
 // word store) so the quantized bytes are bit-identical to the unfused path.
 layout(local_size_x = 512) in;
 layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 0) readonly buffer X4 { vec4 x4[]; };
 layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer W4 { vec4 w4[]; };
 layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
 layout(set = 0, binding = 2) writeonly buffer O4 { vec4 o4[]; };
 layout(set = 0, binding = 3) writeonly buffer QD { uint qd[]; };
@@ -31,12 +33,18 @@ void main() {
     float tot = 0.0;
     for (uint j = 0u; j < 16u; j++) tot += sm[j];
     float scale = inversesqrt(tot / float(pc.n) + pc.eps);
+    uint wo = pc.w_off + go;
     uint xo4 = xo >> 2;
     uint oo4 = oo >> 2;
-    uint wo4 = (pc.w_off + go) >> 2;
+    uint wo4 = wo >> 2;
+    bool aligned4 = ((xo | wo) & 3u) == 0u;
     for (uint i4 = tid; i4 < (pc.n >> 2); i4 += 512u) {
-        vec4 xv = vec4(x[xo + 4u * i4], x[xo + 4u * i4 + 1u], x[xo + 4u * i4 + 2u], x[xo + 4u * i4 + 3u]);
-        vec4 wv = vec4(w[pc.w_off + go + 4u * i4], w[pc.w_off + go + 4u * i4 + 1u], w[pc.w_off + go + 4u * i4 + 2u], w[pc.w_off + go + 4u * i4 + 3u]);
+        vec4 xv = aligned4
+            ? x4[xo4 + i4]
+            : vec4(x[xo + 4u * i4], x[xo + 4u * i4 + 1u], x[xo + 4u * i4 + 2u], x[xo + 4u * i4 + 3u]);
+        vec4 wv = aligned4
+            ? w4[wo4 + i4]
+            : vec4(w[wo + 4u * i4], w[wo + 4u * i4 + 1u], w[wo + 4u * i4 + 2u], w[wo + 4u * i4 + 3u]);
         vec4 v = xv * scale * wv;
         o4[oo4 + i4] = v;
         float amax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
