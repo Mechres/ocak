@@ -11,6 +11,12 @@ It is developed on, and tuned for, a consumer AMD desktop (Ryzen 5 5600, Radeon 
 NVIDIA (RTX 3080 Ti) on Windows 11. It runs models from 1.7B to 35B parameters, including
 Mixture-of-Experts models larger than the card's VRAM.
 
+## Demo
+
+*`Qwen4-35B-A3B` (`UD-IQ4_XS`, 29.8 GiB) running live in Ocak's built-in Web UI on a 12 GB RX 6700 XT (~71 tok/s with lossless native MTP, Markdown tables, offline MathML LaTeX, and live GPU telemetry):*
+
+https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
+
 ## Highlights
 
 - **Qwen4-35B-A3B on a 12 GB GPU.** Runs the 30–33 GiB MoE model out of the box with zero manual
