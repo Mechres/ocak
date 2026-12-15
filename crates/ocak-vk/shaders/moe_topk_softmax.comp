@@ -1,7 +1,11 @@
 #version 460
-// MoE router with softmax gating and renormalized top-k weights (Qwen3-MoE): weights are
-// exp(l_i - max) / sum over the selected experts of exp(l_j - max), which equals softmax over all experts
-// followed by renormalizing the chosen ones. Selection order and ties as in moe_topk.comp.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+// MoE router with softmax gating and renormalized top-k weights (Qwen3-MoE / Qwen4 / Gemma 4):
+// weights are exp(l_i - max) / sum over the selected experts of exp(l_j - max).
+// One workgroup per token, one thread per expert (n_exp <= 256): O(n_used) subgroup-max selection
+// with exact tie-breaking (lowest index wins, NaN ranks last); iteration 0 yields global max.
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
 layout(set = 0, binding = 1) writeonly buffer Ids { uint ids[]; };
@@ -13,53 +17,64 @@ layout(push_constant) uniform PC {
     float scale;
     uint use_escale;
 } pc;
-shared vec4 sl4[64];
-shared float red[256];
+shared float wv[16];
+shared uint wi[16];
+shared uint best_idx;
+shared uint sel_id[256];
+shared float sel_v[256];
 shared float sel_p[256];
 void main() {
     uint b = gl_WorkGroupID.y;
     uint e = gl_LocalInvocationID.x;
     uint lg_off = b * pc.n_exp;
     uint out_off = b * pc.n_used;
-    float lv = -3.402823466e38; // padding ranks last
-    if (e < pc.n_exp) { lv = logits[lg_off + e]; lv = isnan(lv) ? -3.402823466e38 : lv; } // NaN ranks last
-    red[e] = lv;
-    barrier();
-    float v = lv;
-    uint nq = (pc.n_exp + 3u) >> 2;
-    // vec4 view of the logits for the rank loop
-    if (e < 64u) sl4[e] = vec4(red[4u * e], red[4u * e + 1u], red[4u * e + 2u], red[4u * e + 3u]);
-    barrier();
-    // max over the experts: tree reduction in place (sl4 holds the values for the rank loop)
-    for (uint st = 128u; st > 0u; st >>= 1) {
-        if (e < st) red[e] = max(red[e], red[e + st]);
+    bool alive = e < pc.n_exp;
+    float v = -3.402823466e38;
+    if (alive) {
+        float lv = logits[lg_off + e];
+        v = isnan(lv) ? -3.402823466e38 : lv;
+    }
+    for (uint k = 0u; k < pc.n_used; k++) {
+        float cur = alive ? v : -3.402823466e38;
+        float smax = subgroupMax(cur);
+        uvec4 eq = subgroupBallot(alive && cur == smax);
+        uint lane = subgroupBallotFindLSB(eq);
+        uint widx = (eq != uvec4(0u)) ? subgroupBroadcast(e, lane) : 0xFFFFFFFFu;
+        if (subgroupElect()) {
+            wv[gl_SubgroupID] = smax;
+            wi[gl_SubgroupID] = widx;
+        }
         barrier();
+        if (e == 0u) {
+            float mv = -3.402823466e38;
+            uint mi = 0xFFFFFFFFu;
+            for (uint w = 0u; w < gl_NumSubgroups; w++) {
+                uint ci = wi[w];
+                float cv = wv[w];
+                if (ci != 0xFFFFFFFFu && (mi == 0xFFFFFFFFu || cv > mv || (cv == mv && ci < mi))) {
+                    mv = cv;
+                    mi = ci;
+                }
+            }
+            best_idx = mi;
+            ids[out_off + k] = mi;
+            sel_id[k] = mi;
+            sel_v[k] = mv;
+        }
+        barrier();
+        if (e == best_idx) {
+            alive = false;
+        }
     }
-    float mx = red[0];
-    uint rank = 0xFFFFFFFFu;
-    float p = 0.0;
-    if (e < pc.n_exp) {
-        p = exp(v - mx);
-        uint r = 0u;
-        for (uint q = 0u; q < nq; q++) {
-            vec4 u = sl4[q];
-            uint o = q << 2;
-            r += (u.x > v || (u.x == v && o < e) ? 1u : 0u)
-               + (u.y > v || (u.y == v && o + 1u < e) ? 1u : 0u)
-               + (u.z > v || (u.z == v && o + 2u < e) ? 1u : 0u)
-               + (u.w > v || (u.w == v && o + 3u < e) ? 1u : 0u);
-        }
-        rank = r;
-        if (rank < pc.n_used) {
-            ids[out_off + rank] = e;
-            sel_p[rank] = p;
-        }
+    if (e < pc.n_used) {
+        sel_p[e] = exp(sel_v[e] - sel_v[0]);
     }
     barrier();
-    if (rank < pc.n_used) {
+    if (e < pc.n_used) {
         float wsum = 0.0;
         for (uint k = 0u; k < pc.n_used; k++) wsum += sel_p[k];
-        float es = (pc.use_escale != 0u) ? escale[e] : 1.0;
-        weights[out_off + rank] = p * (pc.scale / (wsum + 1e-20)) * es;
+        uint id = sel_id[e];
+        float es = (pc.use_escale != 0u && id < pc.n_exp) ? escale[id] : 1.0;
+        weights[out_off + e] = sel_p[e] * (pc.scale / (wsum + 1e-20)) * es;
     }
 }
