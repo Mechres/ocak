@@ -876,7 +876,12 @@ impl Pipelines {
             sum_splits: bp(include_bytes!(concat!(env!("OUT_DIR"), "/sum_splits.spv")), "sum_splits", 2, 16)?,
             quant_q8: bp(include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8.spv")), "quant_q8", 3, 16)?,
             quant_q8_256: bp(include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8_256.spv")), "quant_q8_256", 3, 16)?,
-            quant_swiglu_q8: bp(include_bytes!(concat!(env!("OUT_DIR"), "/quant_swiglu_q8.spv")), "quant_swiglu_q8", 4, 20)?,
+            quant_swiglu_q8: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/quant_swiglu_q8.spv")),
+                "quant_swiglu_q8",
+                4,
+                20,
+            )?,
             qmmq256: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq256_q4_k.spv")), "qmmq256_q4_k", 5, 40)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq256_q5_k.spv")), "qmmq256_q5_k", 5, 40)?,

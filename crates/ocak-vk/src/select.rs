@@ -134,7 +134,7 @@ pub fn idx_score_slice() -> u32 {
 /// float drift in the recurrent state over extreme lengths. Off by default.
 pub(crate) fn deltanet_chunk() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_DELTANET_CHUNK").map_or(false, |v| v != "0"))
+    *V.get_or_init(|| std::env::var("OCAK_DELTANET_CHUNK").is_ok_and(|v| v != "0"))
 }
 
 /// Split-K target workgroup count for small-m tiled matmuls (env OCAK_QMM_SPLITK, default 160).
