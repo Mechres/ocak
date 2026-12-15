@@ -492,6 +492,8 @@ struct Dfa {
     trans: Vec<[u32; 256]>,
     masks: HashMap<u32, Arc<Vec<u64>>>,
     tok_fp: u64,
+    /// Fast identity `(data_ptr, data_len, offs_ptr, offs_len)` to avoid re-hashing the vocab on every call.
+    tok_fast: (usize, usize, usize, usize),
 }
 
 const UNKNOWN: u32 = u32::MAX - 1;
@@ -563,10 +565,15 @@ impl Dfa {
 
     fn mask(&mut self, sid: u32, tok: &Tokenizer, n: usize) -> Arc<Vec<u64>> {
         // The DFA is shared between models; masks are only valid for the vocabulary they were built with.
-        let fp = vocab_fingerprint(tok);
-        if self.tok_fp != fp {
-            self.masks.clear();
-            self.tok_fp = fp;
+        let (data, offs) = tok.token_bytes_table();
+        let fast_id = (data.as_ptr() as usize, data.len(), offs.as_ptr() as usize, offs.len());
+        if self.tok_fast != fast_id {
+            let fp = vocab_fingerprint(tok);
+            if self.tok_fp != fp {
+                self.masks.clear();
+                self.tok_fp = fp;
+            }
+            self.tok_fast = fast_id;
         }
         if let Some(m) = self.masks.get(&sid) {
             if m.len() == n.div_ceil(64) {
@@ -574,22 +581,62 @@ impl Dfa {
             }
         }
         let mut bits = vec![0u64; n.div_ceil(64)];
-        let (data, offs) = tok.token_bytes_table();
         let n_tab = n.min(offs.len().saturating_sub(1));
-        for i in 0..n_tab {
-            let bytes = &data[offs[i] as usize..offs[i + 1] as usize];
-            if bytes.is_empty() {
-                continue;
-            }
-            let mut s = sid;
-            for &b in bytes {
-                s = self.step(s, b);
-                if s == DEAD {
-                    break;
+        if sid != DEAD {
+            // Materialize all 256 first-byte transitions from `sid` once so the 248k-token loop
+            // rejects disallowed first bytes in O(1) and fast-scans self-looping states (strings,
+            // digits, whitespace) without touching `self.step`.
+            for b in 0..=255u8 {
+                if self.trans[sid as usize][b as usize] == UNKNOWN {
+                    let _ = self.step(sid, b);
                 }
             }
-            if s != DEAD {
-                bits[i >> 6] |= 1u64 << (i & 63);
+            let first = self.trans[sid as usize];
+            let mut self_loop = [false; 256];
+            let mut has_self_loop = false;
+            for b in 0..256 {
+                if first[b] == sid {
+                    self_loop[b] = true;
+                    has_self_loop = true;
+                }
+            }
+            for i in 0..n_tab {
+                let bytes = &data[offs[i] as usize..offs[i + 1] as usize];
+                if bytes.is_empty() {
+                    continue;
+                }
+                let mut s = first[bytes[0] as usize];
+                if s == DEAD {
+                    continue;
+                }
+                if bytes.len() == 1 {
+                    bits[i >> 6] |= 1u64 << (i & 63);
+                    continue;
+                }
+                let mut idx = 1usize;
+                if has_self_loop && s == sid {
+                    while idx < bytes.len() && self_loop[bytes[idx] as usize] {
+                        idx += 1;
+                    }
+                    if idx == bytes.len() {
+                        bits[i >> 6] |= 1u64 << (i & 63);
+                        continue;
+                    }
+                    s = first[bytes[idx] as usize];
+                    if s == DEAD {
+                        continue;
+                    }
+                    idx += 1;
+                }
+                for &b in &bytes[idx..] {
+                    s = self.step(s, b);
+                    if s == DEAD {
+                        break;
+                    }
+                }
+                if s != DEAD {
+                    bits[i >> 6] |= 1u64 << (i & 63);
+                }
             }
         }
         let complete = self.is_accepting(sid);
@@ -676,6 +723,7 @@ impl SchemaGrammar {
             trans: Vec::new(),
             masks: HashMap::new(),
             tok_fp: 0,
+            tok_fast: (0, 0, 0, 0),
         };
         let c0 = dfa.closure(&[start_ws]);
         let s0 = dfa.intern(c0);
@@ -713,6 +761,10 @@ impl SchemaGrammar {
             let end = (base + 64).min(n);
             if base >= end {
                 break;
+            }
+            if word == 0 {
+                logits[base..end].fill(f32::NEG_INFINITY);
+                continue;
             }
             let mut inv = !word;
             while inv != 0 {
