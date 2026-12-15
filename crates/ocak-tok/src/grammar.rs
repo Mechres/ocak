@@ -600,68 +600,125 @@ impl JsonGrammar {
                 ..
             }
         );
-        // JSON whitespace that leaves the state unchanged here (between values): skip a token's
-        // leading whitespace and test its first other byte (~40% of BPE tokens start with ' ').
+        // JSON whitespace that leaves the state unchanged here (between values), OR transitions
+        // `InNumber { need_digit: false, .. }` into `AfterValue`: either way, leading whitespace
+        // can be skipped and the first non-whitespace byte tested in O(1) (~40% of BPE tokens
+        // start with ' ').
         let mut ws_noop = [false; 256];
+        let mut has_ws_noop = false;
         for b in *b" \t\n\r" {
             reset(&mut g);
-            ws_noop[b as usize] = g.step(b) && g.state == self.state && g.stack == self.stack;
+            if g.step(b) && g.state == self.state && g.stack == self.stack {
+                ws_noop[b as usize] = true;
+                has_ws_noop = true;
+            }
+        }
+        let mut ws_to_after_ok = [false; 256];
+        let mut has_ws_to_after = false;
+        if !has_ws_noop && matches!(self.state, State::InNumber { need_digit: false, .. }) {
+            has_ws_to_after = true;
+            for (b, ok) in ws_to_after_ok.iter_mut().enumerate() {
+                reset(&mut g);
+                *ok = g.step(b' ') && g.step(b as u8);
+            }
         }
         let (data, offs) = tok.token_bytes_table();
         let n_tab = n.min(offs.len().saturating_sub(1));
         if plain_string {
+            // 0 = plain ASCII (>=0x20, not '"' or '\\'), 1 = non-ASCII (>=0x80), 2 = control/'"'/'\\'
+            const PLAIN_CLASS: [u8; 256] = {
+                let mut t = [0u8; 256];
+                let mut b = 0usize;
+                while b < 256 {
+                    t[b] = if b < 0x20 || b == b'"' as usize || b == b'\\' as usize {
+                        2
+                    } else if b >= 0x80 {
+                        1
+                    } else {
+                        0
+                    };
+                    b += 1;
+                }
+                t
+            };
             // Inside a plain string (no pending escape / hex / UTF-8 continuation), any valid UTF-8
             // token without control chars (< 0x20), '"' or '\\' is accepted and leaves the state
             // unchanged — avoiding per-byte state-machine stepping on ~120k+ non-ASCII BPE tokens.
-            for i in 0..n_tab {
-                let full = &data[offs[i] as usize..offs[i + 1] as usize];
-                let ok = if full.is_empty() || !first_ok[full[0] as usize] {
-                    false
-                } else {
-                    let mut simple = true;
-                    let mut non_ascii = false;
-                    for &b in full {
-                        if b < 0x20 || b == b'"' || b == b'\\' {
-                            simple = false;
-                            break;
+            for wi in 0..n_tab.div_ceil(64) {
+                let base = wi << 6;
+                let end = (base + 64).min(n_tab);
+                let mut w = 0u64;
+                for i in base..end {
+                    let full = &data[offs[i] as usize..offs[i + 1] as usize];
+                    let ok = if full.is_empty() || !first_ok[full[0] as usize] {
+                        false
+                    } else {
+                        let mut cls = 0u8;
+                        for &b in full {
+                            cls |= PLAIN_CLASS[b as usize];
                         }
-                        if b >= 0x80 {
-                            non_ascii = true;
+                        if cls == 0 || (cls == 1 && std::str::from_utf8(full).is_ok()) {
+                            true
+                        } else {
+                            reset(&mut g);
+                            full.iter().all(|&b| g.step(b))
                         }
+                    };
+                    if ok {
+                        w |= 1u64 << (i & 63);
                     }
-                    if simple && (!non_ascii || std::str::from_utf8(full).is_ok()) {
-                        true
+                }
+                bits[wi] = w;
+            }
+        } else {
+            for wi in 0..n_tab.div_ceil(64) {
+                let base = wi << 6;
+                let end = (base + 64).min(n_tab);
+                let mut w = 0u64;
+                for i in base..end {
+                    let full = &data[offs[i] as usize..offs[i + 1] as usize];
+                    if full.is_empty() {
+                        continue;
+                    }
+                    let ok = if has_ws_noop {
+                        let mut lead = 0usize;
+                        while lead < full.len() && ws_noop[full[lead] as usize] {
+                            lead += 1;
+                        }
+                        let bytes = &full[lead..];
+                        if bytes.is_empty() {
+                            true
+                        } else if !first_ok[bytes[0] as usize] {
+                            false
+                        } else {
+                            reset(&mut g);
+                            bytes.iter().all(|&b| g.step(b))
+                        }
+                    } else if has_ws_to_after && matches!(full[0], b' ' | b'\t' | b'\n' | b'\r') {
+                        let mut lead = 1usize;
+                        while lead < full.len() && matches!(full[lead], b' ' | b'\t' | b'\n' | b'\r') {
+                            lead += 1;
+                        }
+                        let bytes = &full[lead..];
+                        if bytes.is_empty() {
+                            true
+                        } else if !ws_to_after_ok[bytes[0] as usize] {
+                            false
+                        } else {
+                            reset(&mut g);
+                            full.iter().all(|&b| g.step(b))
+                        }
+                    } else if !first_ok[full[0] as usize] {
+                        false
                     } else {
                         reset(&mut g);
                         full.iter().all(|&b| g.step(b))
+                    };
+                    if ok {
+                        w |= 1u64 << (i & 63);
                     }
-                };
-                if ok {
-                    bits[i >> 6] |= 1u64 << (i & 63);
                 }
-            }
-        } else {
-            for i in 0..n_tab {
-                let ok = {
-                    let full = &data[offs[i] as usize..offs[i + 1] as usize];
-                    let lead = full.iter().take_while(|&&b| ws_noop[b as usize]).count();
-                    let bytes = &full[lead..];
-                    if full.is_empty() {
-                        false
-                    } else if bytes.is_empty() {
-                        true // whitespace only, all no-ops here
-                    } else if !first_ok[bytes[0] as usize] {
-                        false
-                    } else {
-                        // One reset of a scratch copy per token (no allocation); `step` mutates it in
-                        // place (a rejected token's state is dropped, so no per-byte rollback).
-                        reset(&mut g);
-                        bytes.iter().all(|&b| g.step(b))
-                    }
-                };
-                if ok {
-                    bits[i >> 6] |= 1u64 << (i & 63);
-                }
+                bits[wi] = w;
             }
         }
         // End-of-generation tokens: allowed exactly when the document is complete (set once here
