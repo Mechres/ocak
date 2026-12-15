@@ -168,6 +168,12 @@
   .bubble blockquote { margin:0 0 .8em; padding:2px 0 2px 14px; border-left:3px solid var(--acc); color:var(--mut); }
   .bubble code { font-family:var(--mono); font-size:.86em; background:var(--acc-soft); color:var(--fg); padding:2px 6px; border-radius:6px; }
   .bubble a { color:var(--acc); text-underline-offset:2px; }
+  .math-display { margin:.85em 0; padding:6px 4px; overflow-x:auto; text-align:center; }
+  .math-display math { font-size:1.12em; }
+  .bubble math { font-family:"Cambria Math","STIX Two Math","Latin Modern Math","DejaVu Math TeX Gyre",serif; }
+  .tok-presets { display:flex; flex-wrap:wrap; gap:5px; margin-top:6px; }
+  .tok-presets button { padding:3px 8px; font-size:11.5px; font-family:var(--mono); }
+  .tok-presets button.on { border-color:var(--acc); color:var(--acc); background:var(--acc-soft); }
   .md-table { margin:0 0 .9em; overflow-x:auto; border:1px solid var(--border); border-radius:var(--r); background:var(--card); }
   .md-table table { width:100%; border-collapse:collapse; font-size:13.5px; }
   .md-table th, .md-table td { padding:8px 12px; border-bottom:1px solid var(--border); white-space:normal; text-align:left; vertical-align:top; }
@@ -463,8 +469,11 @@
       <label class="field-label" for="sysPrompt">System prompt</label>
       <textarea id="sysPrompt" rows="4" placeholder="Optional instructions for the assistant"></textarea>
       <div class="row">
-        <div><label class="field-label" for="maxTok">Max reply tokens</label><input id="maxTok" type="number" min="1" max="65536" step="1"/></div>
-        <div></div>
+        <div>
+          <label class="field-label" for="maxTok">Max reply tokens</label>
+          <input id="maxTok" type="number" min="0" max="65536" step="1" placeholder="auto (no limit)"/>
+          <div class="tok-presets" id="tokPresets"></div>
+        </div>
       </div>
       <label class="toggle" for="think"><span>Thinking <span style="color:var(--faint)">(reasoning models)</span></span><input id="think" class="switch" type="checkbox"/></label>
     </section>
@@ -740,15 +749,30 @@ async function connectEvents() {
 }
 
 // ---------------- settings ----------------
-const settings = Object.assign({ model: '', system: '', max_tokens: 4096, thinking: false, sampling: {} }, store.get('ocak_chat_settings', {}));
+const settings = Object.assign({ model: '', system: '', max_tokens: 0, thinking: false, sampling: {} }, store.get('ocak_chat_settings', {}));
 // The old single temperature (always sent, 0.7 by default) overrode every model's preset: dropped.
 delete settings.temperature;
 function saveSettings() { store.set('ocak_chat_settings', settings); }
+const TOK_PRESETS = [[0, 'Auto'], [2048, '2k'], [4096, '4k'], [8192, '8k'], [16384, '16k']];
+function renderTokPresets() {
+  $('maxTok').value = settings.max_tokens ? String(settings.max_tokens) : '';
+  $('tokPresets').replaceChildren(...TOK_PRESETS.map(([v, lbl]) => {
+    const b = el('button', (settings.max_tokens || 0) === v ? 'on' : null, lbl);
+    b.type = 'button';
+    b.onclick = () => { settings.max_tokens = v; saveSettings(); renderTokPresets(); };
+    return b;
+  }));
+}
 $('sysPrompt').value = settings.system;
-$('maxTok').value = settings.max_tokens;
+renderTokPresets();
 $('think').checked = settings.thinking;
 $('sysPrompt').oninput = () => { settings.system = $('sysPrompt').value; saveSettings(); };
-$('maxTok').onchange = () => { settings.max_tokens = Math.max(1, Math.min(65536, parseInt($('maxTok').value, 10) || 4096)); $('maxTok').value = settings.max_tokens; saveSettings(); };
+$('maxTok').onchange = () => {
+  const raw = $('maxTok').value.trim();
+  const n = raw === '' ? 0 : parseInt(raw, 10);
+  settings.max_tokens = (!n || n <= 0) ? 0 : Math.min(65536, n);
+  saveSettings(); renderTokPresets();
+};
 $('think').onchange = () => { settings.thinking = $('think').checked; saveSettings(); };
 // Per-model sampling overrides (OpenAI / llama.cpp request fields); absent = the server's default for the model.
 const SAMPLING = [
@@ -1032,18 +1056,231 @@ function renderList() {
 }
 $('newChatBtn').onclick = () => { if (!busy) newChat(); };
 
+// ---------------- native MathML LaTeX renderer (zero external deps, XSS-safe DOM) ----------------
+const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
+const mel = (tag, text) => { const e = document.createElementNS(MATH_NS, tag); if (text != null) e.textContent = text; return e; };
+const MATH_SYM = {
+  alpha:'α', beta:'β', gamma:'γ', delta:'δ', epsilon:'ϵ', varepsilon:'ε', zeta:'ζ', eta:'η', theta:'θ', vartheta:'ϑ',
+  iota:'ι', kappa:'κ', lambda:'λ', mu:'μ', nu:'ν', xi:'ξ', pi:'π', varpi:'ϖ', rho:'ρ', varrho:'ϱ', sigma:'σ', varsigma:'ς',
+  tau:'τ', upsilon:'υ', phi:'ϕ', varphi:'φ', chi:'χ', psi:'ψ', omega:'ω',
+  Gamma:'Γ', Delta:'Δ', Theta:'Θ', Lambda:'Λ', Xi:'Ξ', Pi:'Π', Sigma:'Σ', Upsilon:'Υ', Phi:'Φ', Psi:'Ψ', Omega:'Ω',
+  infty:'∞', partial:'∂', nabla:'∇', hbar:'ℏ', ell:'ℓ', wp:'℘', Re:'ℜ', Im:'ℑ', aleph:'ℵ', emptyset:'∅', varnothing:'∅',
+  forall:'∀', exists:'∃', nexists:'∄', neg:'¬', lnot:'¬', land:'∧', wedge:'∧', lor:'∨', vee:'∨',
+  in:'∈', notin:'∉', ni:'∋', subset:'⊂', subseteq:'⊆', supset:'⊃', supseteq:'⊇', cup:'∪', cap:'∩', setminus:'∖',
+  times:'×', div:'÷', cdot:'·', pm:'±', mp:'∓', ast:'∗', star:'⋆', circ:'∘', bullet:'•', oplus:'⊕', otimes:'⊗', odot:'⊙',
+  approx:'≈', sim:'∼', simeq:'≃', cong:'≅', equiv:'≡', propto:'∝', neq:'≠', ne:'≠', le:'≤', leq:'≤', ge:'≥', geq:'≥',
+  ll:'≪', gg:'≫', prec:'≺', succ:'≻', preceq:'≼', succeq:'≽', perp:'⊥', parallel:'∥', mid:'∣',
+  to:'→', rightarrow:'→', leftarrow:'←', leftrightarrow:'↔', mapsto:'↦', Rightarrow:'⇒', Leftarrow:'⇐', Leftrightarrow:'⇔',
+  iff:'⇔', implies:'⇒', ldots:'…', cdots:'⋯', dots:'…', vdots:'⋮', ddots:'⋱', prime:'′',
+  sum:'∑', prod:'∏', coprod:'∐', int:'∫', iint:'∬', iiint:'∭', oint:'∮', bigcup:'⋃', bigcap:'⋂', bigoplus:'⨁', bigotimes:'⨂',
+  langle:'⟨', rangle:'⟩', lceil:'⌈', rceil:'⌉', lfloor:'⌊', rfloor:'⌋',
+  quad:' ', qquad:'  ', ',':' ', ';':' ', ':':' ', '!':'', ' ':' ', '%':'%', '{':'{', '}':'}', '_':'_', '$':'$', '#':'#', '&':'&',
+};
+const BIG_OPS = new Set(['sum','prod','coprod','bigcup','bigcap','bigoplus','bigotimes','lim','max','min','sup','inf','argmax','argmin']);
+const MATH_FUNCS = new Set(['sin','cos','tan','cot','sec','csc','arcsin','arccos','arctan','sinh','cosh','tanh','log','ln','exp','lim','max','min','sup','inf','arg','det','dim','ker','deg','gcd','lcm','Pr','mod','argmax','argmin']);
+const ACCENTS = { hat:'^', bar:'¯', tilde:'~', vec:'→', dot:'˙', ddot:'¨', overline:'¯' };
+const BLACKBOARD = { R:'ℝ', N:'ℕ', Z:'ℤ', Q:'ℚ', C:'ℂ', E:'𝔼', P:'ℙ', F:'𝔽', H:'ℍ' };
+
+function texToMathML(tex, display) {
+  let i = 0;
+  const n = tex.length;
+  const skipWs = () => { while (i < n && /\s/.test(tex[i])) i++; };
+  const readCmd = () => {
+    i++; // skip '\'
+    if (i >= n) return '';
+    if (!/[a-zA-Z]/.test(tex[i])) return tex[i++];
+    const s = i;
+    while (i < n && /[a-zA-Z*]/.test(tex[i])) i++;
+    return tex.slice(s, i);
+  };
+  const readRawGroup = () => {
+    skipWs();
+    if (i >= n) return '';
+    if (tex[i] !== '{') return tex[i++];
+    i++;
+    let depth = 1, s = i;
+    while (i < n && depth > 0) {
+      if (tex[i] === '\\') { i += 2; continue; }
+      if (tex[i] === '{') depth++;
+      else if (tex[i] === '}') depth--;
+      if (depth > 0) i++;
+    }
+    const out = tex.slice(s, i);
+    if (i < n && tex[i] === '}') i++;
+    return out;
+  };
+  const readOptBracket = () => {
+    skipWs();
+    if (i >= n || tex[i] !== '[') return null;
+    i++;
+    let depth = 1, s = i;
+    while (i < n && depth > 0) {
+      if (tex[i] === '\\') { i += 2; continue; }
+      if (tex[i] === '[') depth++;
+      else if (tex[i] === ']') depth--;
+      if (depth > 0) i++;
+    }
+    const out = tex.slice(s, i);
+    if (i < n && tex[i] === ']') i++;
+    return out;
+  };
+  const parseEnv = env => {
+    const endTok = '\\end{' + env + '}';
+    const endAt = tex.indexOf(endTok, i);
+    const body = endAt >= 0 ? tex.slice(i, endAt) : tex.slice(i);
+    i = endAt >= 0 ? endAt + endTok.length : n;
+    const tbl = mel('mtable');
+    const rows = body.split(/\\\\/);
+    for (const r of rows) {
+      if (!r.trim()) continue;
+      const tr = mel('mtr');
+      for (const cell of r.split('&')) {
+        const td = mel('mtd');
+        td.append(texToMathRow(cell.trim()));
+        tr.append(td);
+      }
+      tbl.append(tr);
+    }
+    const wrap = (l, r) => { const row = mel('mrow'); if (l) row.append(mel('mo', l)); row.append(tbl); if (r) row.append(mel('mo', r)); return row; };
+    if (env === 'pmatrix') return wrap('(', ')');
+    if (env === 'bmatrix') return wrap('[', ']');
+    if (env === 'Bmatrix') return wrap('{', '}');
+    if (env === 'vmatrix') return wrap('|', '|');
+    if (env === 'Vmatrix') return wrap('‖', '‖');
+    if (env === 'cases') return wrap('{', '');
+    return tbl;
+  };
+  const parseAtom = () => {
+    skipWs();
+    if (i >= n) return null;
+    const ch = tex[i];
+    if (ch === '{') {
+      i++;
+      const row = parseSeq('}');
+      if (i < n && tex[i] === '}') i++;
+      return row;
+    }
+    if (ch === '\\') {
+      const cmd = readCmd();
+      if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac') {
+        const num = parseAtom() || mel('mrow');
+        const den = parseAtom() || mel('mrow');
+        const f = mel('mfrac'); f.append(num, den); return f;
+      }
+      if (cmd === 'sqrt') {
+        const opt = readOptBracket();
+        const body = parseAtom() || mel('mrow');
+        if (opt != null) { const mr = mel('mroot'); mr.append(body, texToMathRow(opt)); return mr; }
+        const ms = mel('msqrt'); ms.append(body); return ms;
+      }
+      if (cmd === 'text' || cmd === 'textrm' || cmd === 'mbox' || cmd === 'operatorname') {
+        return mel('mtext', readRawGroup());
+      }
+      if (cmd === 'mathrm' || cmd === 'mathbf' || cmd === 'boldsymbol' || cmd === 'mathcal') {
+        const t = readRawGroup();
+        const e = mel('mi', t);
+        if (cmd === 'mathrm') e.setAttribute('mathvariant', 'normal');
+        else if (cmd === 'mathbf' || cmd === 'boldsymbol') e.setAttribute('mathvariant', 'bold');
+        return e;
+      }
+      if (cmd === 'mathbb') {
+        const t = readRawGroup().trim();
+        return mel('mi', [...t].map(c => BLACKBOARD[c] || c).join(''));
+      }
+      if (ACCENTS[cmd]) {
+        const base = parseAtom() || mel('mrow');
+        const ov = mel('mover'); ov.setAttribute('accent', 'true'); ov.append(base, mel('mo', ACCENTS[cmd])); return ov;
+      }
+      if (cmd === 'underline') {
+        const base = parseAtom() || mel('mrow');
+        const un = mel('munder'); un.append(base, mel('mo', '_')); return un;
+      }
+      if (cmd === 'left' || cmd === 'right') {
+        skipWs();
+        if (i >= n) return null;
+        if (tex[i] === '.') { i++; return null; }
+        if (tex[i] === '\\') { const c2 = readCmd(); return mel('mo', MATH_SYM[c2] || c2); }
+        return mel('mo', tex[i++]);
+      }
+      if (cmd === 'begin') {
+        return parseEnv(readRawGroup().trim());
+      }
+      if (cmd === 'limits' || cmd === 'nolimits' || cmd === 'displaystyle' || cmd === 'textstyle') return null;
+      if (MATH_FUNCS.has(cmd)) { const e = mel('mo', cmd); e.dataset.bigop = BIG_OPS.has(cmd) ? '1' : ''; return e; }
+      if (MATH_SYM[cmd] !== undefined) {
+        const sym = MATH_SYM[cmd];
+        const isIdent = /^[α-ωϵεϑϖϱςϕφΓΔΘΛΞΠΣΥΦΨΩℏℓ℘ℜℑℵ]$/.test(sym);
+        const e = mel(isIdent ? 'mi' : 'mo', sym);
+        if (BIG_OPS.has(cmd)) e.dataset.bigop = '1';
+        return e;
+      }
+      return mel('mi', cmd);
+    }
+    if (/[0-9]/.test(ch)) {
+      const s = i;
+      while (i < n && /[0-9.]/.test(tex[i])) i++;
+      return mel('mn', tex.slice(s, i));
+    }
+    if (/[a-zA-Z]/.test(ch)) {
+      i++;
+      return mel('mi', ch);
+    }
+    i++;
+    return mel('mo', ch === '-' ? '−' : ch);
+  };
+  const parseSeq = stopChar => {
+    const row = mel('mrow');
+    while (i < n) {
+      skipWs();
+      if (i >= n || (stopChar && tex[i] === stopChar)) break;
+      let base = parseAtom();
+      if (!base) continue;
+      let sub = null, sup = null;
+      for (;;) {
+        skipWs();
+        if (i < n && tex[i] === '_' && !sub) { i++; sub = parseAtom(); }
+        else if (i < n && tex[i] === '^' && !sup) { i++; sup = parseAtom(); }
+        else if (i < n && tex[i] === "'") { i++; sup = sup ? (() => { const r = mel('mrow'); r.append(sup, mel('mo', '′')); return r; })() : mel('mo', '′'); }
+        else break;
+      }
+      const underOver = display && base.dataset && base.dataset.bigop === '1';
+      if (sub && sup) {
+        const e = mel(underOver ? 'munderover' : 'msubsup'); e.append(base, sub, sup); base = e;
+      } else if (sub) {
+        const e = mel(underOver ? 'munder' : 'msub'); e.append(base, sub); base = e;
+      } else if (sup) {
+        const e = mel(underOver ? 'mover' : 'msup'); e.append(base, sup); base = e;
+      }
+      row.append(base);
+    }
+    return row.childNodes.length === 1 ? row.firstChild : row;
+  };
+  const m = mel('math');
+  if (display) m.setAttribute('display', 'block');
+  m.append(parseSeq(null));
+  return m;
+}
+function texToMathRow(tex) {
+  const m = texToMathML(tex, false);
+  const r = mel('mrow');
+  while (m.firstChild) r.append(m.firstChild);
+  return r.childNodes.length === 1 ? r.firstChild : r;
+}
+
 // ---------------- markdown (safe: builds DOM nodes, no HTML parsing) ----------------
 function inline(text, parent) {
-  const re = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\s\n][^*\n]*\*)|(\[[^\]\n]+\]\((https?:\/\/[^)\s]+)\))/g;
+  const re = /(`[^`\n]+`)|(\\\((.+?)\\\))|(\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d))|(\*\*[^*\n]+\*\*)|(\*[^*\s\n][^*\n]*\*)|(\[[^\]\n]+\]\((https?:\/\/[^)\s]+)\))/g;
   let last = 0, m;
   while ((m = re.exec(text))) {
     if (m.index > last) parent.append(text.slice(last, m.index));
     if (m[1]) parent.append(el('code', null, m[1].slice(1, -1)));
-    else if (m[2]) parent.append(el('strong', null, m[2].slice(2, -2)));
-    else if (m[3]) parent.append(el('em', null, m[3].slice(1, -1)));
-    else if (m[4]) {
-      const a = el('a', null, m[4].slice(1, m[4].indexOf('](')));
-      a.href = m[5]; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    else if (m[2]) parent.append(texToMathML(m[3].trim(), false));
+    else if (m[4]) parent.append(texToMathML(m[5].trim(), false));
+    else if (m[6]) parent.append(el('strong', null, m[6].slice(2, -2)));
+    else if (m[7]) parent.append(el('em', null, m[7].slice(1, -1)));
+    else if (m[8]) {
+      const a = el('a', null, m[8].slice(1, m[8].indexOf('](')));
+      a.href = m[9]; a.target = '_blank'; a.rel = 'noopener noreferrer';
       parent.append(a);
     }
     last = re.lastIndex;
@@ -1091,6 +1328,38 @@ function blocks(text, out) {
     const line = raw.replace(/\s+$/, '');
     let m;
     if (!line.trim()) { flushPara(); if (stack.length) gap = true; continue; }
+    // Display math block: $$...$$ or \[...\] (single-line or multi-line).
+    const trimmed = line.trim();
+    if (trimmed.startsWith('$$') || trimmed.startsWith('\\[')) {
+      const isDollar = trimmed.startsWith('$$');
+      const closeTok = isDollar ? '$$' : '\\]';
+      const afterOpen = trimmed.slice(2);
+      const sameLineClose = afterOpen.indexOf(closeTok);
+      let texBody = null;
+      if (sameLineClose >= 0) {
+        texBody = afterOpen.slice(0, sameLineClose).trim();
+      } else {
+        const parts = afterOpen ? [afterOpen] : [];
+        let j = liIdx + 1, found = false;
+        while (j < lines.length) {
+          const at = lines[j].indexOf(closeTok);
+          if (at >= 0) {
+            if (at > 0) parts.push(lines[j].slice(0, at));
+            found = true; break;
+          }
+          parts.push(lines[j]);
+          j++;
+        }
+        if (found) { texBody = parts.join('\n').trim(); liIdx = j; }
+      }
+      if (texBody !== null) {
+        flushPara(); closeLists();
+        const box = el('div', 'math-display');
+        box.append(texToMathML(texBody, true));
+        out.append(box);
+        continue;
+      }
+    }
     // GFM pipe table: header row + separator row (| --- | :---: | ---: |) + 0..N body rows.
     if (line.includes('|') && liIdx + 1 < lines.length && isTableSep(lines[liIdx + 1])) {
       flushPara(); closeLists();
@@ -1864,7 +2133,8 @@ async function send(text, clips) {
   abortCtl = new AbortController();
   const body = {
     model: settings.model, stream: true, messages: history,
-    ...sampling(), max_tokens: settings.max_tokens,
+    ...sampling(),
+    ...(settings.max_tokens > 0 ? { max_tokens: settings.max_tokens } : {}),
     stream_options: { include_usage: true },
     chat_template_kwargs: { enable_thinking: settings.thinking },
   };
