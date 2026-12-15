@@ -142,7 +142,8 @@
   #chatMain { flex:1; min-width:0; display:flex; flex-direction:column; position:relative; }
   #messages { flex:1; overflow-y:auto; padding:28px 18px 12px; }
   .thread { max-width:800px; margin:0 auto; display:flex; flex-direction:column; gap:26px; }
-  .msg { display:flex; flex-direction:column; gap:7px; animation:rise .25s ease-out; }
+  .msg { display:flex; flex-direction:column; gap:7px; }
+  .msg.appear { animation:rise .22s ease-out; }
   @keyframes rise { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
   .msg.user { align-items:flex-end; }
   .msg.assistant { display:grid; grid-template-columns:30px 1fr; column-gap:14px; row-gap:7px; }
@@ -1097,12 +1098,67 @@ function emptyView() {
   e.append(logo, el('h1', null, 'What can I help with?'), sub, grid);
   return e;
 }
+function syncAssistantBody(wrap, m) {
+  const hasThink = !!(m.reasoning && m.reasoning.trim());
+  let d = wrap.querySelector(':scope > details.think');
+  const bubble = wrap.querySelector(':scope > .bubble');
+  if (hasThink) {
+    if (!d) {
+      d = el('details', 'think');
+      d.open = !!m.thinkingOpen;
+      d.ontoggle = () => { m.thinkingOpen = d.open; };
+      const sum = el('summary');
+      sum.append(icon('brain'), el('span'), el('span', 'chev'));
+      sum.lastChild.append(icon('chev'));
+      d.append(sum, el('div', 'body'));
+      wrap.insertBefore(d, bubble);
+    } else if (!m.thinkingOpen && d.open && m.content) {
+      d.open = false;
+    }
+    const lbl = d.querySelector('summary > span');
+    const thinkingNow = !!(m.streaming && !m.content);
+    lbl.className = thinkingNow ? 'shimmer' : '';
+    lbl.textContent = thinkingNow ? 'Thinking…' : 'Thought process';
+    const body = d.querySelector(':scope > .body');
+    const txt = m.reasoning.trim();
+    if (body.textContent !== txt) body.textContent = txt;
+  } else if (d) {
+    d.remove();
+  }
+  if (m.error) {
+    bubble.textContent = m.content;
+  } else if (m.streaming && !m.content && !hasThink) {
+    if (!bubble.querySelector(':scope > .typing')) {
+      const t = el('div', 'typing'); t.append(el('i'), el('i'), el('i'));
+      bubble.replaceChildren(t);
+    }
+  } else {
+    bubble.replaceChildren();
+    renderMarkdown(m.content || '', bubble);
+  }
+  bubble.classList.toggle('cursor', !!(m.streaming && m.content));
+}
+function updateStreamingMessage() {
+  const c = current();
+  const th = $('thread');
+  if (!c || !c.messages.length || th.children.length !== c.messages.length) {
+    renderThread();
+    return;
+  }
+  const last = c.messages[c.messages.length - 1];
+  const wrap = th.lastElementChild;
+  if (!last || last.role !== 'assistant' || !wrap || !wrap.classList.contains('assistant')) {
+    renderThread();
+    return;
+  }
+  syncAssistantBody(wrap, last);
+}
 function renderThread() {
   const c = current();
   const th = $('thread');
   if (!c || !c.messages.length) { th.replaceChildren(emptyView()); return; }
   th.replaceChildren(...c.messages.map((m, i) => messageView(m, i, i === c.messages.length - 1)));
-  hydrateChat(c).then(n => { if (n && current() === c) queueRender(false); });
+  hydrateChat(c).then(n => { if (n && current() === c) renderThread(); });
 }
 
 // ---------------- attachments on the server ----------------
@@ -1540,7 +1596,7 @@ function setBusy(b) {
 function queueRender(stick) {
   if (renderQueued) return;
   renderQueued = true;
-  requestAnimationFrame(() => { renderQueued = false; renderThread(); if (stick) scrollBottom(); });
+  requestAnimationFrame(() => { renderQueued = false; updateStreamingMessage(); if (stick) scrollBottom(); });
 }
 async function send(text, clips) {
   let c = current() || newChat();
