@@ -331,6 +331,8 @@ pub fn attention_swa_cap_vis(
     // Keys ahead of the query (bidirectional image tokens) are visible below `vis_end`, whatever the window.
     let t_last = pos.max(vis_end.saturating_sub(1));
     let mut scores = vec![0f32; t_last + 1];
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
     for h in 0..n_heads {
         let kvh = h / group;
         let qh = &q[h * head_dim..(h + 1) * head_dim];
@@ -339,7 +341,15 @@ pub fn attention_swa_cap_vis(
             let page = page_table[t / PAGE] as usize;
             let o = layer_off + kv_index(page, 0, t % PAGE, kv_dim) + kvh * head_dim;
             let kk = &kv[o..o + head_dim];
-            let mut s: f32 = qh.iter().zip(kk).map(|(a, b)| a * b).sum::<f32>() * scale;
+            #[cfg(target_arch = "x86_64")]
+            let dot = if use_avx2 {
+                unsafe { dot_f32_avx2(qh, kk) }
+            } else {
+                dot_f32_scalar(qh, kk)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let dot = dot_f32_scalar(qh, kk);
+            let mut s = dot * scale;
             if softcap > 0.0 {
                 s = softcap * (s / softcap).tanh();
             }
@@ -351,16 +361,90 @@ pub fn attention_swa_cap_vis(
             *s = (*s - mx).exp();
             sum += *s;
         }
+        let inv_sum = 1.0 / sum;
         let oh = &mut out[h * head_dim..(h + 1) * head_dim];
         oh.fill(0.0);
         for t in t_start..=t_last {
             let page = page_table[t / PAGE] as usize;
             let o = layer_off + kv_index(page, 1, t % PAGE, kv_dim) + kvh * head_dim;
-            let w = scores[t] / sum;
-            for d in 0..head_dim {
-                oh[d] += w * kv[o + d];
+            let w = scores[t] * inv_sum;
+            let vv = &kv[o..o + head_dim];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe { axpy_f32_avx2(oh, vv, w) };
+                continue;
             }
+            axpy_f32_scalar(oh, vv, w);
         }
+    }
+}
+
+#[inline]
+fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[inline]
+fn axpy_f32_scalar(dst: &mut [f32], src: &[f32], w: f32) {
+    for (o, &v) in dst.iter_mut().zip(src) {
+        *o += w * v;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 8)), _mm256_loadu_ps(bp.add(i + 8)), acc1);
+        i += 16;
+    }
+    if i + 8 <= n {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
+        i += 8;
+    }
+    let acc = _mm256_add_ps(acc0, acc1);
+    let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    let mut total = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)));
+    while i < n {
+        total += *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_f32_avx2(dst: &mut [f32], src: &[f32], w: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let vw = _mm256_set1_ps(w);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let d0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(sp.add(i)), _mm256_loadu_ps(dp.add(i)));
+        let d1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(sp.add(i + 8)), _mm256_loadu_ps(dp.add(i + 8)));
+        _mm256_storeu_ps(dp.add(i), d0);
+        _mm256_storeu_ps(dp.add(i + 8), d1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let d0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(sp.add(i)), _mm256_loadu_ps(dp.add(i)));
+        _mm256_storeu_ps(dp.add(i), d0);
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) += w * *sp.add(i);
+        i += 1;
     }
 }
 
@@ -588,5 +672,27 @@ mod tests {
             "rope_ext (32x128, {iters} iters): {:.3} us/call",
             dt.as_secs_f64() * 1e6 / iters as f64
         );
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn attention_cpu_bench() {
+        let (nh, nkv, hd, pos) = (32usize, 8usize, 128usize, 1023usize);
+        let kv_dim = nkv * hd;
+        let n_pages = (pos + 1).div_ceil(PAGE);
+        let kv: Vec<f32> = (0..n_pages * 2 * PAGE * kv_dim)
+            .map(|i| ((i.wrapping_mul(2654435761) >> 20) as f32 - 2048.0) * 1e-4)
+            .collect();
+        let pt: Vec<u32> = (0..n_pages as u32).collect();
+        let q: Vec<f32> = (0..nh * hd).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+        let mut out = vec![0.0f32; nh * hd];
+        let iters = 200;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            attention(&q, &kv, 0, &pt, &mut out, nh, nkv, hd, pos);
+            std::hint::black_box(&out);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        println!("cpu attention (32q/8kv, hd=128, pos=1023): {ms:.3} ms/call");
     }
 }
