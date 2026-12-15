@@ -736,6 +736,36 @@ pub(crate) fn attention_bidir(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head:
     out
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn resize_vert_accum_avx2(acc: &mut [i32], srow: &[u8], wv: i32) {
+    use std::arch::x86_64::*;
+    let n = acc.len().min(srow.len());
+    let vw = _mm256_set1_epi32(wv);
+    let mut i = 0usize;
+    let ap = acc.as_mut_ptr();
+    let sp = srow.as_ptr();
+    while i + 16 <= n {
+        let s0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(sp.add(i) as *const __m128i));
+        let s1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(sp.add(i + 8) as *const __m128i));
+        let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+        let a1 = _mm256_loadu_si256(ap.add(i + 8) as *const __m256i);
+        _mm256_storeu_si256(ap.add(i) as *mut __m256i, _mm256_add_epi32(a0, _mm256_mullo_epi32(s0, vw)));
+        _mm256_storeu_si256(ap.add(i + 8) as *mut __m256i, _mm256_add_epi32(a1, _mm256_mullo_epi32(s1, vw)));
+        i += 16;
+    }
+    while i + 8 <= n {
+        let s0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(sp.add(i) as *const __m128i));
+        let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+        _mm256_storeu_si256(ap.add(i) as *mut __m256i, _mm256_add_epi32(a0, _mm256_mullo_epi32(s0, vw)));
+        i += 8;
+    }
+    while i < n {
+        *ap.add(i) += *sp.add(i) as i32 * wv;
+        i += 1;
+    }
+}
+
 /// Pillow-compatible separable resampling of interleaved RGB bytes (llama.cpp `img_tool::resize_pillow`):
 /// fixed-point weights with 22 fractional bits, bilinear (support 1) or bicubic (a = -0.5, support 2).
 pub fn resize_pillow(src: &[u8], w: usize, h: usize, tw: usize, th: usize, bicubic: bool) -> Vec<u8> {
@@ -763,13 +793,13 @@ pub fn resize_pillow(src: &[u8], w: usize, h: usize, tw: usize, th: usize, bicub
         let ksize = support.ceil() as usize * 2 + 1;
         let mut bounds = Vec::with_capacity(out_size);
         let mut kk = vec![0i32; out_size * ksize];
+        let mut pre = vec![0f64; ksize];
         for xx in 0..out_size {
             let center = (xx as f64 + 0.5) * scale;
             let ss = 1.0 / fscale;
             let xmin = ((center - support + 0.5) as i64).max(0) as usize;
             let xmax = ((center + support + 0.5) as i64).min(in_size as i64) as usize;
             let cnt = xmax.saturating_sub(xmin);
-            let mut pre = vec![0f64; ksize];
             let mut ww = 0.0;
             for x in 0..cnt {
                 let wv = filter((x as f64 + xmin as f64 - center + 0.5) * ss);
@@ -786,51 +816,73 @@ pub fn resize_pillow(src: &[u8], w: usize, h: usize, tw: usize, th: usize, bicub
         (bounds, kk, ksize)
     };
     let clip8 = |v: i32| -> u8 { (v >> PREC).clamp(0, 255) as u8 };
-    let mut cur: Vec<u8> = src.to_vec();
-    let mut cw = w;
-    if tw != w {
+    if tw == w && th == h {
+        return src.to_vec();
+    }
+    let horiz_buf: Vec<u8>;
+    let (cur, cw): (&[u8], usize) = if tw != w {
         let (b, k, ks) = weights(w, tw);
         let mut out = vec![0u8; tw * h * 3];
         out.par_chunks_mut(tw * 3).enumerate().for_each(|(y, row)| {
-            let srow = &cur[y * cw * 3..(y + 1) * cw * 3];
-            for xx in 0..tw {
+            let srow = &src[y * w * 3..(y + 1) * w * 3];
+            for (xx, dst_px) in row.chunks_exact_mut(3).enumerate() {
                 let (xmin, cnt) = b[xx];
-                let mut acc = [1i32 << (PREC - 1); 3];
-                for x in 0..cnt {
-                    let wv = k[xx * ks + x];
-                    for c in 0..3 {
-                        acc[c] += srow[(xmin + x) * 3 + c] as i32 * wv;
-                    }
+                let mut r = 1i32 << (PREC - 1);
+                let mut g = 1i32 << (PREC - 1);
+                let mut bl = 1i32 << (PREC - 1);
+                let wslice = &k[xx * ks..xx * ks + cnt];
+                let sslice = &srow[xmin * 3..(xmin + cnt) * 3];
+                for (&wv, px) in wslice.iter().zip(sslice.chunks_exact(3)) {
+                    r += px[0] as i32 * wv;
+                    g += px[1] as i32 * wv;
+                    bl += px[2] as i32 * wv;
                 }
-                for c in 0..3 {
-                    row[xx * 3 + c] = clip8(acc[c]);
-                }
+                dst_px[0] = clip8(r);
+                dst_px[1] = clip8(g);
+                dst_px[2] = clip8(bl);
             }
         });
-        cur = out;
-        cw = tw;
-    }
+        horiz_buf = out;
+        (&horiz_buf, tw)
+    } else {
+        (src, w)
+    };
     if th != h {
         let (b, k, ks) = weights(h, th);
         let re = cw * 3;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
         let mut out = vec![0u8; th * re];
-        out.par_chunks_mut(re).enumerate().for_each(|(yy, row)| {
-            let (ymin, cnt) = b[yy];
-            let mut acc = vec![1i32 << (PREC - 1); re];
-            for y in 0..cnt {
-                let wv = k[yy * ks + y];
-                let srow = &cur[(ymin + y) * re..][..re];
-                for i in 0..re {
-                    acc[i] += srow[i] as i32 * wv;
+        out.par_chunks_mut(re).enumerate().for_each_init(
+            || vec![0i32; re],
+            |acc, (yy, row)| {
+                let (ymin, cnt) = b[yy];
+                acc.fill(1i32 << (PREC - 1));
+                for y in 0..cnt {
+                    let wv = k[yy * ks + y];
+                    let srow = &cur[(ymin + y) * re..][..re];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        // SAFETY: feature-detected avx2.
+                        unsafe { resize_vert_accum_avx2(acc, srow, wv) };
+                        continue;
+                    }
+                    let _ = use_avx2;
+                    for i in 0..re {
+                        acc[i] += srow[i] as i32 * wv;
+                    }
                 }
-            }
-            for i in 0..re {
-                row[i] = clip8(acc[i]);
-            }
-        });
-        cur = out;
+                for (dst, &v) in row.iter_mut().zip(acc.iter()) {
+                    *dst = clip8(v);
+                }
+            },
+        );
+        out
+    } else {
+        cur.to_vec()
     }
-    cur
 }
 
 /// `rgb` (w x h) scaled by `min(side / w, side / h)` (sides rounded up, bilinear) and centred on a black `side` x
