@@ -9,8 +9,120 @@ fn h(b: &[u8], o: usize) -> f32 {
     f16::from_le_bytes([b[o], b[o + 1]]).to_f32()
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, s2);
+    _mm_cvtss_f32(_mm_add_ss(s2, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_f32_avx2(w: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let wp = w.as_ptr() as *const f32;
+    let xp = x.as_ptr();
+    let mut i = 0usize;
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    while i + 16 <= n {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wp.add(i)), _mm256_loadu_ps(xp.add(i)), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(wp.add(i + 8)), _mm256_loadu_ps(xp.add(i + 8)), a1);
+        i += 16;
+    }
+    a0 = _mm256_add_ps(a0, a1);
+    if i + 8 <= n {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wp.add(i)), _mm256_loadu_ps(xp.add(i)), a0);
+        i += 8;
+    }
+    let mut sum = hsum256_ps(a0);
+    while i < n {
+        sum += *wp.add(i) * *xp.add(i);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+unsafe fn dot_f16_avx2(w: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let wp = w.as_ptr();
+    let xp = x.as_ptr();
+    let mut i = 0usize;
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    while i + 16 <= n {
+        let w0 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(2 * i) as *const __m128i));
+        let w1 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(2 * i + 16) as *const __m128i));
+        a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(i)), a0);
+        a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp.add(i + 8)), a1);
+        i += 16;
+    }
+    a0 = _mm256_add_ps(a0, a1);
+    if i + 8 <= n {
+        let w0 = _mm256_cvtph_ps(_mm_loadu_si128(wp.add(2 * i) as *const __m128i));
+        a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(i)), a0);
+        i += 8;
+    }
+    let mut sum = hsum256_ps(a0);
+    while i < n {
+        sum += f16::from_le_bytes([*wp.add(2 * i), *wp.add(2 * i + 1)]).to_f32() * *xp.add(i);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_bf16_avx2(w: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let wp = w.as_ptr();
+    let xp = x.as_ptr();
+    let mut i = 0usize;
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    while i + 16 <= n {
+        let b0 = _mm_loadu_si128(wp.add(2 * i) as *const __m128i);
+        let b1 = _mm_loadu_si128(wp.add(2 * i + 16) as *const __m128i);
+        let w0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
+        let w1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b1), 16));
+        a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(i)), a0);
+        a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp.add(i + 8)), a1);
+        i += 16;
+    }
+    a0 = _mm256_add_ps(a0, a1);
+    if i + 8 <= n {
+        let b0 = _mm_loadu_si128(wp.add(2 * i) as *const __m128i);
+        let w0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
+        a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(i)), a0);
+        i += 8;
+    }
+    let mut sum = hsum256_ps(a0);
+    while i < n {
+        sum += half::bf16::from_le_bytes([*wp.add(2 * i), *wp.add(2 * i + 1)]).to_f32() * *xp.add(i);
+        i += 1;
+    }
+    sum
+}
+
 #[inline(always)]
 fn dot_f32(w: &[u8], x: &[f32]) -> f32 {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        debug_assert!(w.len() >= x.len() * 4);
+        // SAFETY: feature-detected avx2+fma and `w` has `x.len() * 4` bytes.
+        return unsafe { dot_f32_avx2(w, x) };
+    }
     let mut a = [0f32; 8];
     for (c, xc) in w.chunks_exact(32).zip(x.chunks_exact(8)) {
         for i in 0..8 {
@@ -30,6 +142,12 @@ fn dot_f32(w: &[u8], x: &[f32]) -> f32 {
 
 #[inline(always)]
 fn dot_f16(w: &[u8], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") {
+        debug_assert!(w.len() >= x.len() * 2);
+        // SAFETY: feature-detected avx2+fma+f16c and `w` has `x.len() * 2` bytes.
+        return unsafe { dot_f16_avx2(w, x) };
+    }
     let mut a = [0f32; 8];
     for (c, xc) in w.chunks_exact(16).zip(x.chunks_exact(8)) {
         for i in 0..8 {
@@ -49,6 +167,12 @@ fn dot_f16(w: &[u8], x: &[f32]) -> f32 {
 
 #[inline(always)]
 fn dot_bf16(w: &[u8], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        debug_assert!(w.len() >= x.len() * 2);
+        // SAFETY: feature-detected avx2+fma and `w` has `x.len() * 2` bytes.
+        return unsafe { dot_bf16_avx2(w, x) };
+    }
     let mut a = [0f32; 8];
     for (c, xc) in w.chunks_exact(16).zip(x.chunks_exact(8)) {
         for i in 0..8 {
@@ -834,6 +958,27 @@ mod tests {
             gemm(ty, &w, &xs, &mut a, k, m, n);
             gemm_serial(ty, &w, &xs, &mut b, k, m, n);
             assert_eq!(a, b, "{ty:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn gemv_float_bench() {
+        let mut rng = Lcg(42);
+        let (k, m) = (2048usize, 4096usize);
+        let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
+        let mut y = vec![0f32; m];
+        for (name, ty) in [("F32", GgmlType::F32), ("F16", GgmlType::F16), ("BF16", GgmlType::BF16)] {
+            let w = random_rows(ty, k, m, &mut rng);
+            let iters = 30usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                gemv(ty, &w, &x, &mut y, k, m);
+                std::hint::black_box(&y);
+            }
+            let dt = t0.elapsed().as_secs_f64() / iters as f64;
+            let gflops = (2.0 * k as f64 * m as f64) / dt / 1e9;
+            println!("{name:4} ({m}x{k}): {:.3} ms ({gflops:.1} GFLOPS)", dt * 1e3);
         }
     }
 }
