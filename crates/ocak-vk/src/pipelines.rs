@@ -24,6 +24,7 @@ pub(crate) struct PipelineBundle {
 pub(crate) struct Pipelines {
     pub(crate) rms_norm: PipelineBundle,
     pub(crate) rms_norm_quant: PipelineBundle,
+    pub(crate) add_rms_norm_quant: PipelineBundle,
     pub(crate) add_rms_norm: PipelineBundle,
     pub(crate) add: PipelineBundle,
     pub(crate) add_scaled: PipelineBundle,
@@ -178,6 +179,7 @@ impl Pipelines {
         for p in [
             &self.rms_norm,
             &self.rms_norm_quant,
+            &self.add_rms_norm_quant,
             &self.add_rms_norm,
             &self.add,
             &self.add_scaled,
@@ -451,6 +453,12 @@ impl Pipelines {
                 40,
             )?,
             add_rms_norm: bp(include_bytes!(concat!(env!("OUT_DIR"), "/add_rms_norm.spv")), "add_rms_norm", 4, 24)?,
+            add_rms_norm_quant: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/add_rms_norm_quant.spv")),
+                "add_rms_norm_quant",
+                6,
+                32,
+            )?,
             add: bp(include_bytes!(concat!(env!("OUT_DIR"), "/add.spv")), "add", 2, 12)?,
             add_scaled: bp(include_bytes!(concat!(env!("OUT_DIR"), "/add_scaled.spv")), "add_scaled", 2, 16)?,
             copy: bp(include_bytes!(concat!(env!("OUT_DIR"), "/copy.spv")), "copy", 2, 12)?,
@@ -476,7 +484,7 @@ impl Pipelines {
                 2,
                 16,
             )?,
-            embed: bp(include_bytes!(concat!(env!("OUT_DIR"), "/embed.spv")), "embed", 3, 20)?,
+            embed: bp(include_bytes!(concat!(env!("OUT_DIR"), "/embed.spv")), "embed", 4, 24)?,
             qmv_f32: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_f32.spv")), "qmv_f32", 3, 24)?,
             qmv_f32_wg: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_f32_wg.spv")), "qmv_f32_wg", 3, 28)?,
             qmv_f16: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_f16.spv")), "qmv_f16", 3, 24)?,

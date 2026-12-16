@@ -138,9 +138,12 @@ pub(crate) fn deltanet_chunk() -> bool {
 }
 
 /// Split-K target workgroup count for small-m tiled matmuls (env OCAK_QMM_SPLITK, default 160).
-pub(crate) fn qmm_splitk_target() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_QMM_SPLITK").ok().and_then(|s| s.parse().ok()).unwrap_or(160))
+pub(crate) fn qmm_splitk_target(kblocks: u32) -> u32 {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let env = *V.get_or_init(|| std::env::var("OCAK_QMM_SPLITK").ok().and_then(|s| s.parse().ok()));
+    // Large-K down projections (k >= 4096) amortize sum_splits easily and avoid tail-wave stalls
+    // on small-m (e.g. 2048-row) dense layers.
+    env.unwrap_or(if kblocks >= 128 { 384 } else { 160 })
 }
 
 /// Whether to use the wider TN=16 (BN=256) dense int8 GEMM variant for non-`HAS_MIN` formats.

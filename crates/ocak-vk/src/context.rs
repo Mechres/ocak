@@ -513,7 +513,7 @@ impl VkContext {
                 &device,
                 &mem_props,
                 attn_scratch_bytes,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )?;
 

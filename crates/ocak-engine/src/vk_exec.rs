@@ -2848,11 +2848,18 @@ impl VkExec {
             rec.qmm(su.ty, &su.buf, 0, &self.xn, 0, &self.up, 0, su.k, su.m, batch);
         }
         rec.barrier();
-        rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * sg.m);
-        rec.barrier();
         if batch == 1 {
+            rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * sg.m);
+            rec.barrier();
             rec.qmv(sd.ty, &sd.buf, 0, &self.act, 0, &self.moe_tmp, 0, sd.k, sd.m);
+        } else if rec
+            .quantize_swiglu_q8(&self.gate, 0, &self.up, 0, &self.act, 0, sg.m, batch, sd.ty, true)
+            .is_some()
+        {
+            rec.qmm(sd.ty, &sd.buf, 0, &self.act, 0, &self.moe_tmp, 0, sd.k, sd.m, batch);
         } else {
+            rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * sg.m);
+            rec.barrier();
             rec.qmm(sd.ty, &sd.buf, 0, &self.act, 0, &self.moe_tmp, 0, sd.k, sd.m, batch);
         }
         rec.barrier();
@@ -3915,9 +3922,7 @@ impl VkExec {
             .count();
 
         if layers.start == 0 && image_n_ds.is_none() {
-            for (b, &tok) in chunk.iter().enumerate() {
-                rec.embed(self.embd.ty, &self.embd.buf, tok, &self.x, (b * c.n_embd) as u64, ne);
-            }
+            rec.embed_batch(self.embd.ty, &self.embd.buf, chunk, &self.x, 0, ne);
             rec.barrier();
             self.maybe_inv_hadamard_embd(rec, batch);
         }
@@ -3928,9 +3933,7 @@ impl VkExec {
                 // Gemma 4 per-layer inputs for every layer at once (see `ple_combine.comp`).
                 let d = c.per_layer_dim as u32;
                 let total = (c.per_layer_dim * c.n_layer) as u32;
-                for (b, &tok) in chunk.iter().enumerate() {
-                    rec.embed(ple_tok.ty, &ple_tok.buf, tok, &self.ple_raw, (b as u64) * total as u64, total);
-                }
+                rec.embed_batch(ple_tok.ty, &ple_tok.buf, chunk, &self.ple_raw, 0, total);
                 for (l, w) in self.ple_proj.iter().enumerate() {
                     let off = (l * self.prefill_max * c.per_layer_dim) as u64;
                     rec.qmm(w.ty, &w.buf, 0, &self.x, 0, &self.ple_tmp, off, w.k, w.m, batch);
@@ -4414,12 +4417,21 @@ impl VkExec {
                 rec.barrier();
                 if c.act_gelu {
                     rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m);
+                    rec.barrier();
+                    let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
+                    rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
+                } else if !l.down.hadamard
+                    && rec
+                        .quantize_swiglu_q8(&self.gate, 0, &self.up, 0, &self.act, 0, l.gate.m, batch, l.down.ty, true)
+                        .is_some()
+                {
+                    rec.qmm(l.down.ty, &l.down.buf, 0, &self.act, 0, &self.o, 0, l.down.k, l.down.m, batch);
                 } else {
                     rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m);
+                    rec.barrier();
+                    let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
+                    rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
                 }
-                rec.barrier();
-                let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
-                rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
                 rec.barrier();
             }
             if let Some(pfn) = &l.post_ffw_norm {

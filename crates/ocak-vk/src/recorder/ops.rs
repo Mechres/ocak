@@ -230,6 +230,8 @@ impl<'a> Recorder<'a> {
 
     /// `batch` rows of `n` floats (back to back in x, r and out): x += r, out = rms_norm(x) * w,
     /// bit-identical per row to `add_rms_norm` (one workgroup per row, same reduction).
+    /// For prefill batches (`batch >= 32`) on int8-matmul-capable devices, also quantizes `out`
+    /// into the Q8 scratch in the same pass so the following `qmm` projections hit `q8_cache`.
     #[allow(clippy::too_many_arguments)]
     pub fn add_rms_norm_batch(
         &mut self,
@@ -245,6 +247,46 @@ impl<'a> Recorder<'a> {
         eps: f32,
         batch: u32,
     ) {
+        let total = batch as u64 * n as u64;
+        let bytes = (total + total / 2).next_multiple_of(256);
+        if !crate::select::prefill_q256()
+            && self.mmq
+            && batch >= 32
+            && x_off.is_multiple_of(4)
+            && r_off.is_multiple_of(4)
+            && w_off.is_multiple_of(4)
+            && out_off.is_multiple_of(4)
+            && n.is_multiple_of(512)
+            && bytes <= crate::select::Q8_SCRATCH_BYTES
+        {
+            if self.q8_cursor + bytes > crate::select::Q8_SCRATCH_BYTES {
+                self.barrier();
+                self.q8_cursor = 0;
+            }
+            let q_off = self.q8_cursor;
+            self.q8_cursor += bytes;
+            let pc = [
+                off_u32(x_off),
+                off_u32(r_off),
+                off_u32(w_off),
+                off_u32(out_off),
+                n,
+                eps.to_bits(),
+                (q_off / 4) as u32,
+                ((q_off + total) / 16) as u32,
+            ];
+            let q8 = self.ctx.q8_scratch;
+            self.dispatch_raw(
+                &self.ctx.pipelines.add_rms_norm_quant,
+                &[x.buf, r.buf, w.buf, out.buf, q8, q8],
+                bytemuck::cast_slice(&pc),
+                1,
+                batch,
+                1,
+            );
+            self.q8_cache_put((out.buf, out_off, n, batch, q_off));
+            return;
+        }
         let pc = [off_u32(x_off), off_u32(r_off), off_u32(w_off), off_u32(out_off), n, eps.to_bits()];
         self.dispatch_raw(
             &self.ctx.pipelines.add_rms_norm,
@@ -666,13 +708,87 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn embed(&mut self, ty: WType, table: &Buffer, token: u32, out: &Buffer, out_off: u64, k: u32) {
-        let pc = [ty.ggml().id(), token, off_u32(out_off), k, ty.row_bytes(k)];
+        let pc = [ty.ggml().id(), token, off_u32(out_off), k, ty.row_bytes(k), 0];
         self.dispatch_raw(
             &self.ctx.pipelines.embed,
-            &[table.buf, out.buf, self.ctx.iq_buf],
+            &[table.buf, out.buf, self.ctx.iq_buf, self.ctx.attn_scratch],
             bytemuck::cast_slice(&pc),
             k.div_ceil(256),
             1,
+            1,
+        );
+    }
+
+    /// Batched embedding lookup: writes `tokens.len()` rows of `k` floats to `out[out_off ..]`
+    /// in a single dispatch, bit-identical per row to calling `embed` in a loop.
+    pub fn embed_batch(&mut self, ty: WType, table: &Buffer, tokens: &[u32], out: &Buffer, out_off: u64, k: u32) {
+        if tokens.is_empty() {
+            return;
+        }
+        if tokens.len() == 1 {
+            self.embed(ty, table, tokens[0], out, out_off, k);
+            return;
+        }
+        let bytes = (tokens.len() as u64 * 4).next_multiple_of(256);
+        if bytes > self.ctx.attn_scratch_bytes {
+            for (b, &tok) in tokens.iter().enumerate() {
+                self.embed(ty, table, tok, out, out_off + b as u64 * k as u64, k);
+            }
+            return;
+        }
+        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
+            self.barrier();
+            self.scratch_cursor = 0;
+        }
+        let t_off = self.scratch_cursor;
+        self.scratch_cursor += bytes;
+        let scratch = self.ctx.attn_scratch;
+        let data: &[u8] = bytemuck::cast_slice(tokens);
+        unsafe {
+            let pre = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+            self.ctx.device.cmd_pipeline_barrier(
+                self.exec.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &pre,
+                &[],
+                &[],
+            );
+            for (i, ch) in data.chunks(65536).enumerate() {
+                self.ctx
+                    .device
+                    .cmd_update_buffer(self.exec.cmd_buf, scratch, t_off + (i * 65536) as u64, ch);
+            }
+            let post = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+            self.ctx.device.cmd_pipeline_barrier(
+                self.exec.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &post,
+                &[],
+                &[],
+            );
+        }
+        let pc = [
+            ty.ggml().id(),
+            off_u32(t_off / 4),
+            off_u32(out_off),
+            k,
+            ty.row_bytes(k),
+            tokens.len() as u32,
+        ];
+        self.dispatch_raw(
+            &self.ctx.pipelines.embed,
+            &[table.buf, out.buf, self.ctx.iq_buf, scratch],
+            bytemuck::cast_slice(&pc),
+            k.div_ceil(256),
+            tokens.len() as u32,
             1,
         );
     }

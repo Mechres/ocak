@@ -43,6 +43,7 @@ fn main() {
         "qmv_q3_k",
         "rms_norm_heads",
         "rms_norm_quant",
+        "add_rms_norm_quant",
         "shortconv_step",
         "ssm_conv_silu",
         "deltanet_step",

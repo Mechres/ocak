@@ -2910,3 +2910,119 @@ fn vk_rms_norm_quant_matches_plain() {
         }
     }
 }
+
+#[test]
+fn vk_add_rms_norm_quant_matches_plain() {
+    let c = VkContext::new().expect("vulkan init");
+    for (n, batch) in [(512u32, 32u32), (2048u32, 35u32), (2048u32, 40u32)] {
+        let mut s = 0x55AA_1234u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223845093).wrapping_add(1442695040888963407);
+            (((s >> 33) as u32) as f32) / 4294967295.0 * 4.0 - 2.0
+        };
+        let x: Vec<f32> = (0..batch * n).map(|i| if i % 89 == 0 { 0.0 } else { next() }).collect();
+        let r: Vec<f32> = (0..batch * n).map(|_| next() * 0.5).collect();
+        let w: Vec<f32> = (0..n).map(|_| next() * 0.5 + 0.5).collect();
+
+        let bx1 = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+        let bx2 = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+        c.upload(&bx1, 0, bytemuck::cast_slice(&x)).unwrap();
+        c.upload(&bx2, 0, bytemuck::cast_slice(&x)).unwrap();
+        let br = c.create_device_buffer((r.len() * 4) as u64).unwrap();
+        c.upload(&br, 0, bytemuck::cast_slice(&r)).unwrap();
+        let bw = c.create_device_buffer((w.len() * 4) as u64).unwrap();
+        c.upload(&bw, 0, bytemuck::cast_slice(&w)).unwrap();
+        let bo1 = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+        let bo2 = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+
+        let q8wrap = std::mem::ManuallyDrop::new(crate::buffer::Buffer {
+            ctx: c.clone(),
+            buf: c.q8_scratch,
+            mem: ash::vk::DeviceMemory::null(),
+            size: crate::select::Q8_SCRATCH_BYTES,
+        });
+        let total = (batch * n) as u64;
+        let qbytes = (total + total / 2).next_multiple_of(256);
+
+        // Unfused reference: row-by-row add_rms_norm (batch=1) + quantize_q8_mode.
+        let (x1, o1, q1, s1) = {
+            let mut rec = c.begin();
+            rec.set_defer_barriers(true);
+            for b in 0..batch {
+                let off = (b * n) as u64;
+                rec.add_rms_norm(&bx1, off, &br, off, &bw, 0, &bo1, off, n, 1e-5);
+            }
+            rec.barrier();
+            let q = rec.quantize_q8_mode(&bo1, 0, n, batch, false).expect("quantize plain");
+            rec.barrier();
+            rec.finish_and_wait().unwrap();
+            let mut x1 = vec![0f32; x.len()];
+            let mut o1 = vec![0f32; x.len()];
+            c.download(&bx1, 0, bytemuck::cast_slice_mut(&mut x1)).unwrap();
+            c.download(&bo1, 0, bytemuck::cast_slice_mut(&mut o1)).unwrap();
+            let mut q1 = vec![0u8; qbytes as usize];
+            c.download(&q8wrap, q, &mut q1).unwrap();
+            let nblocks = (total / 32) as usize;
+            let mut s1 = vec![0f32; nblocks * 4];
+            c.download(&q8wrap, q + total, bytemuck::cast_slice_mut(&mut s1)).unwrap();
+            (x1, o1, q1, s1)
+        };
+
+        // Fused path: add_rms_norm_batch (batch >= 32 -> add_rms_norm_quant + q8_cache_put).
+        let mut rec = c.begin();
+        rec.set_defer_barriers(true);
+        rec.add_rms_norm_batch(&bx2, 0, &br, 0, &bw, 0, &bo2, 0, n, 1e-5, batch);
+        rec.barrier();
+        assert_eq!(rec.q8_cache_get((bo2.buf, 0, n, batch)), Some(0));
+        rec.finish_and_wait().unwrap();
+
+        let mut x2 = vec![0f32; x.len()];
+        let mut o2 = vec![0f32; x.len()];
+        c.download(&bx2, 0, bytemuck::cast_slice_mut(&mut x2)).unwrap();
+        c.download(&bo2, 0, bytemuck::cast_slice_mut(&mut o2)).unwrap();
+        let mut q2 = vec![0u8; qbytes as usize];
+        c.download(&q8wrap, 0, &mut q2).unwrap();
+        let nblocks = (total / 32) as usize;
+        let mut s2 = vec![0f32; nblocks * 4];
+        c.download(&q8wrap, total, bytemuck::cast_slice_mut(&mut s2)).unwrap();
+
+        for (i, (a, b)) in x1.iter().zip(&x2).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "x residual differs at {i}: plain={a} fused={b}");
+        }
+        for (i, (a, b)) in o1.iter().zip(&o2).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "float out differs at {i}: plain={a} fused={b}");
+        }
+        for (i, (a, b)) in q1.iter().zip(&q2).enumerate() {
+            assert_eq!(a, b, "quant byte differs at {i}: plain={a} fused={b}");
+        }
+        for (i, (a, b)) in s1.iter().zip(&s2).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "scale differs at {i}: plain={a} fused={b}");
+        }
+    }
+}
+
+#[test]
+fn vk_embed_batch_matches_single() {
+    let c = VkContext::new().expect("vulkan init");
+    let vocab = 64u32;
+    let k = 512u32;
+    let table: Vec<f32> = (0..vocab * k).map(|i| ((i.wrapping_mul(2654435761) >> 16) as f32) * 1e-4).collect();
+    let btab = c.create_device_buffer((table.len() * 4) as u64).unwrap();
+    c.upload(&btab, 0, bytemuck::cast_slice(&table)).unwrap();
+    let tokens: Vec<u32> = vec![0, 17, 63, 5, 42, 17, 1, 31, 62, 0, 12, 9];
+    let bo_single = c.create_device_buffer((tokens.len() * k as usize * 4) as u64).unwrap();
+    let bo_batch = c.create_device_buffer((tokens.len() * k as usize * 4) as u64).unwrap();
+
+    let mut rec = c.begin();
+    for (b, &tok) in tokens.iter().enumerate() {
+        rec.embed(WType::F32, &btab, tok, &bo_single, (b as u64) * k as u64, k);
+    }
+    rec.embed_batch(WType::F32, &btab, &tokens, &bo_batch, 0, k);
+    rec.finish_and_wait().unwrap();
+
+    let mut out_s = vec![0f32; tokens.len() * k as usize];
+    let mut out_b = vec![0f32; tokens.len() * k as usize];
+    c.download(&bo_single, 0, bytemuck::cast_slice_mut(&mut out_s)).unwrap();
+    c.download(&bo_batch, 0, bytemuck::cast_slice_mut(&mut out_b)).unwrap();
+    assert_eq!(out_s, out_b);
+}

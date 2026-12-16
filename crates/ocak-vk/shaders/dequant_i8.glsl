@@ -526,8 +526,9 @@ void dqi32(uint rb, uint blk, out uint q[8], out vec4 dm) {
         mn = (b2 >> 4) | ((b1 >> 6) << 4);
     }
     uint dd = w32[b >> 2];
-    float d = unpackHalf2x16(dd).x * float(sc);
-    float m = unpackHalf2x16(dd >> 16).x * float(mn);
+    vec2 dmv = unpackHalf2x16(dd);
+    float d = dmv.x * float(sc);
+    float m = dmv.y * float(mn);
     uint sh = (j & 1u) * 4u;
 #if defined(Q4_K)
     uint qo = (b + 16u + (j >> 1) * 32u) >> 2;
@@ -569,7 +570,8 @@ void dqi32(uint rb, uint blk, out uint q[8], out vec4 dm) {
     uint qo = (b + 16u + half_ * 32u) >> 2;
     for (uint wv = 0u; wv < 8u; wv++) q[wv] = ((w32[qo + wv] >> (2u * g)) & 0x03030303u) * ((wv < 4u) ? (s0 & 0xFu) : (s1 & 0xFu));
     uint dd = w32[(b + 80u) >> 2];
-    float d = unpackHalf2x16(dd).x, dmin = unpackHalf2x16(dd >> 16).x;
+    vec2 dmv = unpackHalf2x16(dd);
+    float d = dmv.x, dmin = dmv.y;
     dm = vec4(d, d, dmin * float(s0 >> 4), dmin * float(s1 >> 4));
 #elif defined(Q3_K)
     uint b = rb + (blk >> 3) * 110u;

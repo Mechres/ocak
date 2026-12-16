@@ -1,0 +1,68 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+// Fused residual add + RMS norm + Q8 quantization of the normalized output into the recorder
+// q8 scratch. Phase 1 matches add_rms_norm.comp bit-for-bit; Phase 2 mirrors rms_norm_quant.comp
+// so both float `o` and quantized `(qd, qs)` are bit-identical to the unfused path.
+layout(local_size_x = 512) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 0) readonly buffer X4 { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly buffer R { float r[]; };
+layout(set = 0, binding = 2) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) readonly buffer W4 { vec4 w4[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 3) writeonly buffer O4 { vec4 o4[]; };
+layout(set = 0, binding = 4) writeonly buffer QD { uint qd[]; };
+layout(set = 0, binding = 5) writeonly buffer QS { vec4 qs[]; };
+layout(push_constant) uniform PC {
+    uint x_off;
+    uint r_off;
+    uint w_off;
+    uint out_off;
+    uint n;
+    float eps;
+    uint q_off;
+    uint s_off;
+} pc;
+shared float sm[16];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y * pc.n;
+    uint xo = pc.x_off + row, ro = pc.r_off + row, oo = pc.out_off + row;
+    float acc = 0.0;
+    for (uint i = tid; i < pc.n; i += 512u) {
+        float v = x[xo + i] + r[ro + i];
+        x[xo + i] = v;
+        acc += v * v;
+    }
+    float s32 = subgroupClusteredAdd(acc, 32u);
+    if ((tid & 31u) == 0u) sm[tid >> 5] = s32;
+    memoryBarrierBuffer();
+    barrier();
+    float tot = 0.0;
+    for (uint j = 0u; j < 16u; j++) tot += sm[j];
+    float scale = inversesqrt(tot / float(pc.n) + pc.eps);
+    uint xo4 = xo >> 2;
+    uint oo4 = oo >> 2;
+    uint wo4 = pc.w_off >> 2;
+    for (uint i4 = tid; i4 < (pc.n >> 2); i4 += 512u) {
+        vec4 v = x4[xo4 + i4] * scale * w4[wo4 + i4];
+        o4[oo4 + i4] = v;
+        float amax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+        amax = subgroupClusteredMax(amax, 8u);
+        float dx = amax / 127.0;
+        float inv = (amax > 0.0) ? 127.0 / amax : 0.0;
+        ivec4 qi = clamp(ivec4(round(v * inv)), ivec4(-127), ivec4(127));
+        qd[pc.q_off + gl_WorkGroupID.y * (pc.n >> 2) + i4] =
+            uint(qi.x & 0xFF) | (uint(qi.y & 0xFF) << 8) | (uint(qi.z & 0xFF) << 16) | (uint(qi.w & 0xFF) << 24);
+        int s = qi.x + qi.y + qi.z + qi.w;
+        float totq = subgroupClusteredAdd(float(s), 8u);
+        float s0q = subgroupClusteredAdd((tid & 7u) < 4u ? float(s) : 0.0, 8u);
+        if ((tid & 7u) == 0u) {
+            float s1q = totq - s0q;
+            uint blk = gl_WorkGroupID.y * (pc.n >> 5) + (i4 >> 3);
+            qs[pc.s_off + blk] = vec4(dx, dx * s0q, dx * s1q, 0.0);
+        }
+    }
+}
