@@ -174,6 +174,14 @@
   .tok-presets { display:flex; flex-wrap:wrap; gap:5px; margin-top:6px; }
   .tok-presets button { padding:3px 8px; font-size:11.5px; font-family:var(--mono); }
   .tok-presets button.on { border-color:var(--acc); color:var(--acc); background:var(--acc-soft); }
+  .ctx-meter { display:none; align-items:center; gap:7px; margin-left:6px; padding:3px 9px; border:1px solid var(--border); border-radius:99px; background:var(--card); font-family:var(--mono); font-size:11px; color:var(--mut); white-space:nowrap; }
+  .ctx-meter.on { display:inline-flex; }
+  .ctx-meter .cm-bar { width:44px; height:4px; border-radius:3px; background:var(--border); overflow:hidden; }
+  .ctx-meter .cm-bar i { display:block; height:100%; background:var(--grad); transition:width .25s; }
+  .ctx-meter.warn { border-color:rgba(251,191,36,.45); color:var(--warn); }
+  .ctx-meter.warn .cm-bar i { background:var(--warn); }
+  .ctx-meter.hot { border-color:rgba(248,113,113,.5); color:var(--err); }
+  .ctx-meter.hot .cm-bar i { background:var(--err); }
   .md-table { margin:0 0 .9em; overflow-x:auto; border:1px solid var(--border); border-radius:var(--r); background:var(--card); }
   .md-table table { width:100%; border-collapse:collapse; font-size:13.5px; }
   .md-table th, .md-table td { padding:8px 12px; border-bottom:1px solid var(--border); white-space:normal; text-align:left; vertical-align:top; }
@@ -420,6 +428,7 @@
             <button id="attachBtn" class="icon-btn" title="Attach images, documents (PDF, Word, Excel, PowerPoint, OpenDocument, EPUB, RTF, HTML, text, code) or audio" data-icon="clip"></button>
             <button id="micBtn" class="icon-btn" title="Record from the microphone (click again to stop)" data-icon="mic"></button>
             <input id="fileInput" type="file" accept="image/*,audio/*,.pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp,.rtf,.epub,.doc,.xls,.ppt,.xhtml,.txt,.md,.markdown,.rst,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.cfg,.log,.html,.htm,.css,.js,.mjs,.ts,.tsx,.jsx,.py,.rs,.go,.c,.h,.cc,.cpp,.hpp,.java,.kt,.cs,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.lua,.swift,.tex,.srt,.vtt,text/*,application/pdf" multiple hidden/>
+            <span id="ctxMeter" class="ctx-meter" title="Estimated conversation context usage"></span>
             <span style="margin-left:auto"></span>
             <button id="sendBtn" class="send-btn" title="Send" data-icon="send"></button>
           </div>
@@ -482,6 +491,13 @@
       <p class="note2">Saved per model. Blank fields use the model's defaults (its server preset when it has one).</p>
       <div class="fields" id="sampFields"></div>
       <div class="actions"><button id="sampReset">Reset to model defaults</button></div>
+    </section>
+    <section>
+      <h3>Server</h3>
+      <label class="field-label" for="idleSleepIn">Idle GPU unload (seconds)</label>
+      <p class="note2">Unloads the model to free VRAM after inactivity. 0 = never unload automatically.</p>
+      <div class="row"><div><input id="idleSleepIn" type="number" min="0" max="86400" step="30" placeholder="120"/></div><button id="saveIdleBtn">Apply</button></div>
+      <div class="tok-presets" id="idlePresets"></div>
     </section>
     <section>
       <h3>API key</h3>
@@ -591,9 +607,78 @@ function family(m) {
 }
 // Family A-Z, then smallest first.
 const sortModels = list => [...list].sort((a, b) => family(a).localeCompare(family(b)) || a.size_bytes - b.size_bytes || a.id.localeCompare(b.id));
-let lastGpu = null;
+let lastGpu = null, lastActive = null, serverIdleSecs = null;
+const IDLE_PRESETS = [[120, '2m'], [300, '5m'], [600, '10m'], [1800, '30m'], [0, 'Never']];
+function renderIdlePresets() {
+  if (serverIdleSecs != null && document.activeElement !== $('idleSleepIn')) {
+    $('idleSleepIn').value = String(serverIdleSecs);
+  }
+  $('idlePresets').replaceChildren(...IDLE_PRESETS.map(([v, lbl]) => {
+    const b = el('button', serverIdleSecs === v ? 'on' : null, lbl);
+    b.type = 'button';
+    b.onclick = () => setIdleSleep(v);
+    return b;
+  }));
+}
+async function setIdleSleep(secs) {
+  secs = Math.max(0, Math.min(86400, Math.round(Number(secs) || 0)));
+  try {
+    const r = await fetch('/v1/ocak/settings', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ sleep_idle_seconds: secs }),
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    serverIdleSecs = j.sleep_idle_seconds;
+    $('idleSleepIn').value = String(serverIdleSecs);
+    renderIdlePresets();
+    toast(serverIdleSecs === 0 ? 'Auto idle unload disabled' : 'Idle unload set to ' + serverIdleSecs + ' s');
+  } catch (e) {
+    toast('Could not update server setting: ' + e.message, true);
+  }
+}
+$('saveIdleBtn').onclick = () => setIdleSleep($('idleSleepIn').value);
+function renderContextMeter() {
+  const m = $('ctxMeter');
+  if (!m) return;
+  const c = current();
+  let used = 0;
+  if (c && c.messages.length) {
+    for (let i = c.messages.length - 1; i >= 0; i--) {
+      const t = c.messages[i].timings;
+      if (t && (t.prompt_n != null || t.predicted_n != null)) {
+        used = (t.prompt_n || 0) + (t.predicted_n || 0);
+        break;
+      }
+    }
+    if (!used) {
+      const chars = c.messages.reduce((n, x) => n + (x.content || '').length + (x.reasoning || '').length, 0);
+      used = Math.ceil(chars / 4);
+    }
+  }
+  const b = docBudget();
+  if (b && b.tokens) used += b.tokens;
+  const activeMatches = lastActive && lastActive.id === settings.model;
+  const maxCtx = activeMatches ? lastActive.max_ctx : (b && b.context ? b.context : 0);
+  if (!used && !maxCtx) { m.className = 'ctx-meter'; m.replaceChildren(); return; }
+  const pct = maxCtx > 0 ? Math.min(100, (100 * used) / maxCtx) : 0;
+  m.className = 'ctx-meter on' + (pct >= 90 ? ' hot' : pct >= 75 ? ' warn' : '');
+  const txt = maxCtx > 0 ? (fmtTok(used) + ' / ' + fmtTok(maxCtx) + ' ctx') : (fmtTok(used) + ' tok');
+  const bar = el('span', 'cm-bar'); const fill = el('i'); fill.style.width = pct.toFixed(1) + '%'; bar.append(fill);
+  m.replaceChildren(el('span', null, txt), ...(maxCtx > 0 ? [bar] : []));
+  m.title = maxCtx > 0
+    ? ('Context: ' + used.toLocaleString() + ' / ' + maxCtx.toLocaleString() + ' tokens (' + pct.toFixed(1) + '%)')
+    : ('Estimated conversation tokens: ' + used.toLocaleString());
+}
 function renderStatus(s) {
   if (s.gpu) lastGpu = s.gpu;
+  if (s.active !== undefined) lastActive = s.active;
+  if (typeof s.sleep_idle_seconds === 'number' && s.sleep_idle_seconds !== serverIdleSecs) {
+    serverIdleSecs = s.sleep_idle_seconds;
+    renderIdlePresets();
+  }
+  renderContextMeter();
   if (s.gpu) {
     const vp = s.gpu.vram_total_bytes ? 100 * s.gpu.vram_used_bytes / s.gpu.vram_total_bytes : 0;
     const gp = s.gpu.gtt_total_bytes ? 100 * s.gpu.gtt_used_bytes / s.gpu.gtt_total_bytes : 0;
@@ -941,7 +1026,7 @@ let chats = store.get('ocak_chats', []).filter(c => c.messages && c.messages.len
 let currentId = store.get('ocak_current_chat', null);
 // localStorage is a few MB, so the saved copy of a message keeps only its attachments' names, sizes and server ids; the
 // bytes live on the server (see "attachments on the server") and come back when the chat is opened.
-function saveChats() {
+function stripChatForStore(c) {
   const strip = m => {
     if (!m.audio && !m.docs && !m.images) return m;
     const o = { ...m };
@@ -950,8 +1035,55 @@ function saveChats() {
     if (m.images) o.images = m.images.map(i => ({ name: i.name, w: i.w, h: i.h, att: i.att }));
     return o;
   };
-  store.set('ocak_chats', chats.slice(0, 200).map(c => ({ ...c, messages: c.messages.map(strip) })));
+  return { ...c, messages: (c.messages || []).map(strip) };
+}
+function syncChatToServer(c) {
+  if (!c || !c.id || !c.messages || !c.messages.length) return;
+  fetch('/v1/ocak/chats/' + encodeURIComponent(c.id), {
+    method: 'PUT',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(stripChatForStore(c)),
+  }).catch(() => {});
+}
+function deleteChatOnServer(id) {
+  if (!id) return;
+  fetch('/v1/ocak/chats/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeaders() }).catch(() => {});
+}
+async function loadServerChats() {
+  try {
+    const r = await fetch('/v1/ocak/chats', { headers: authHeaders() });
+    if (!r.ok) return;
+    const remote = await r.json();
+    if (!Array.isArray(remote)) return;
+    const byId = new Map();
+    for (const c of chats) if (c && c.id) byId.set(c.id, c);
+    const toPush = [];
+    for (const rc of remote) {
+      if (!rc || !rc.id || !Array.isArray(rc.messages) || !rc.messages.length) continue;
+      for (const m of rc.messages) if (m.streaming) { m.streaming = false; m.finish = m.finish || 'cancelled'; }
+      const local = byId.get(rc.id);
+      if (!local || (rc.updated || 0) > (local.updated || 0)) {
+        byId.set(rc.id, rc);
+      } else if ((local.updated || 0) > (rc.updated || 0)) {
+        toPush.push(local);
+      }
+    }
+    const remoteIds = new Set(remote.map(x => x && x.id).filter(Boolean));
+    for (const c of chats) if (c && c.id && c.messages && c.messages.length && !remoteIds.has(c.id)) toPush.push(c);
+    chats = [...byId.values()].sort((a, b) => (b.updated || 0) - (a.updated || 0)).slice(0, 200);
+    if (!current() && chats.length) currentId = chats[0].id;
+    saveChats(false);
+    renderList(); renderThread(); renderContextMeter();
+    for (const c of toPush.slice(0, 25)) syncChatToServer(c);
+  } catch {}
+}
+function saveChats(syncCurrent = true) {
+  store.set('ocak_chats', chats.slice(0, 200).map(stripChatForStore));
   store.set('ocak_current_chat', currentId);
+  if (syncCurrent) {
+    const c = current();
+    if (c && c.messages && c.messages.length) syncChatToServer(c);
+  }
 }
 function current() { return chats.find(c => c.id === currentId) || null; }
 function newChat() {
@@ -1007,7 +1139,7 @@ function startRenameChat(c, item, titleEl) {
     done = true;
     if (commit) {
       const v = inp.value.trim();
-      if (v) { c.title = v.slice(0, 120); saveChats(); }
+      if (v) { c.title = v.slice(0, 120); c.updated = Date.now(); saveChats(false); syncChatToServer(c); }
     }
     renderList();
   };
@@ -1043,15 +1175,16 @@ function renderList() {
       if (busy && c.id === currentId) return;
       chats = chats.filter(x => x.id !== c.id);
       releaseAttachments(c);
+      deleteChatOnServer(c.id);
       if (currentId === c.id) currentId = chats[0] ? chats[0].id : null;
-      saveChats(); renderList(); renderThread();
+      saveChats(false); renderList(); renderThread(); renderContextMeter();
     };
     acts.append(ren, exp, del);
     item.append(acts);
     item.onclick = () => { if (busy) return; currentId = c.id; saveChats(); renderList(); renderThread(); $('sidebar').classList.remove('open'); };
     out.push(item);
   }
-  if (!out.length) out.push(el('div', 'side-empty', q ? 'No matching chats.' : 'No conversations yet. They are kept in this browser.'));
+  if (!out.length) out.push(el('div', 'side-empty', q ? 'No matching chats.' : 'No conversations yet. Saved on the server across devices.'));
   $('chatList').replaceChildren(...out);
 }
 $('newChatBtn').onclick = () => { if (!busy) newChat(); };
@@ -1646,8 +1779,9 @@ function editUserMessage(idx, wrap, m) {
 function renderThread() {
   const c = current();
   const th = $('thread');
-  if (!c || !c.messages.length) { th.replaceChildren(emptyView()); return; }
+  if (!c || !c.messages.length) { th.replaceChildren(emptyView()); renderContextMeter(); return; }
   th.replaceChildren(...c.messages.map((m, i) => messageView(m, i, i === c.messages.length - 1)));
+  renderContextMeter();
   hydrateChat(c).then(n => { if (n && current() === c) renderThread(); });
 }
 
@@ -2242,8 +2376,10 @@ $('sendBtn').onclick = submit;
 for (const c of chats) for (const m of c.messages) if (m.streaming) { m.streaming = false; m.finish = m.finish || 'cancelled'; }
 if (!current() && chats.length) currentId = chats[0].id;
 showModel();
+renderIdlePresets();
 renderList(); renderThread(); scrollBottom();
 connectEvents();
+loadServerChats();
 refreshJobs();
 $('input').focus();
 </script>

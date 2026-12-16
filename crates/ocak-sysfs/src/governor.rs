@@ -130,8 +130,11 @@ impl VramGovernor {
         self.models.get(id).map(|m| m.state).unwrap_or(ModelResidencyState::ColdCatalog)
     }
 
-    /// Models whose idle time exceeded the sleep threshold.
+    /// Models whose idle time exceeded the sleep threshold (`sleep_idle_seconds == 0` disables idle sleep).
     pub fn idle_candidates(&self, now: Instant) -> Vec<String> {
+        if self.cfg.sleep_idle_seconds == 0 {
+            return Vec::new();
+        }
         let limit = Duration::from_secs(self.cfg.sleep_idle_seconds);
         self.models
             .values()

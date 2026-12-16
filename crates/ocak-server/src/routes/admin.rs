@@ -64,6 +64,22 @@ pub(crate) async fn ocak_sleep(State(st): State<Arc<AppState>>, AxPath(id): AxPa
     Json(json!({ "status": "warm_sleep", "model": entry.id })).into_response()
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct SettingsUpdate {
+    sleep_idle_seconds: Option<u64>,
+}
+
+/// Updates runtime server settings (`POST /v1/ocak/settings`), such as `sleep_idle_seconds`.
+pub(crate) async fn ocak_settings(State(st): State<Arc<AppState>>, Json(req): Json<SettingsUpdate>) -> Response {
+    if let Some(secs) = req.sleep_idle_seconds {
+        let clamped = secs.min(86_400);
+        st.set_sleep_idle_seconds(clamped).await;
+        tracing::info!(sleep_idle_seconds = clamped, "updated runtime idle-sleep timeout");
+    }
+    let cur = st.governor.lock().await.cfg.sleep_idle_seconds;
+    Json(json!({ "sleep_idle_seconds": cur })).into_response()
+}
+
 /// Deletes a model file from disk (`DELETE /v1/ocak/models/{id}`). The id must match exactly (no substring
 /// lookup, which could pick another file), the model is unloaded first, and only `.gguf` files inside a
 /// configured models directory are removed. Projectors and MTP heads are separate files and stay.

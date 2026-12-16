@@ -979,6 +979,7 @@ impl AppState {
                     .map(|c| ActiveEngineStatus { generating: true, ..c })
             }
         };
+        let sleep_idle_seconds = self.governor.lock().await.cfg.sleep_idle_seconds;
         StatusSnapshot {
             gpu,
             host_memory,
@@ -987,6 +988,7 @@ impl AppState {
             tokens_generated_total: self.tokens_generated_total.load(Ordering::Relaxed),
             kv_radix_hits_total: self.kv_radix_hits_total.load(Ordering::Relaxed),
             requests_total: self.requests_total.load(Ordering::Relaxed),
+            sleep_idle_seconds,
             models,
             active,
         }
@@ -1031,6 +1033,17 @@ impl AppState {
     pub(crate) fn cache_engine_status(&self, id: &str, e: &NativeEngine) {
         *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine_status(id, e));
     }
+
+    /// Updates the runtime idle-sleep timeout (`0` disables automatic idle sleep).
+    pub(crate) async fn set_sleep_idle_seconds(&self, secs: u64) {
+        let mut g = self.governor.lock().await;
+        g.cfg.sleep_idle_seconds = secs;
+        let now = Instant::now();
+        let active_ids: Vec<String> = g.snapshot().into_iter().map(|m| m.id).collect();
+        for id in active_ids {
+            g.touch(&id, now);
+        }
+    }
 }
 
 async fn trim_glibc_heap() {
@@ -1068,6 +1081,8 @@ pub struct StatusSnapshot {
     pub tokens_generated_total: u64,
     pub kv_radix_hits_total: u64,
     pub requests_total: u64,
+    /// Current automatic idle-sleep timeout in seconds (`0` = disabled).
+    pub sleep_idle_seconds: u64,
     pub models: Vec<ModelStatus>,
     /// Effective settings of the currently resident native model (after VRAM/RAM clamping).
     pub active: Option<ActiveEngineStatus>,
