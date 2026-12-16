@@ -8,7 +8,7 @@ Open WebUI or Claude Code can use local models directly.
 
 It is developed on, and tuned for, a consumer AMD desktop (Ryzen 5 5600, Radeon RX 6700 XT
 12 GB, Linux / Mesa RADV), and has also been verified on AMD RDNA3 (RX 7600 XT 16 GB) and
-NVIDIA (RTX 3080 Ti) on Windows 11. It runs models from 1.7B to 35B parameters, including
+NVIDIA (RTX 3080 Ti, RTX 5060) on Windows 11. It runs models from 1.7B to 35B parameters, including
 Mixture-of-Experts models larger than the card's VRAM.
 
 ## Demo
