@@ -80,8 +80,10 @@ struct Layer {
     router: Option<TensorInfo>,
     /// Optional sigmoid router selection bias (`blk.{i}.exp_probs_b.bias`, MiniCPM5 MoE).
     exp_probs_b: Option<Vec<f32>>,
-    /// Optional shared expert `[gate, up, down]` (`ffn_{gate,up,down}_shexp.weight`, MiniCPM5 MoE).
+    /// Optional shared expert `[gate, up, down]` (`ffn_{gate,up,down}_shexp.weight`, MiniCPM5 / GLM-4 MoE / Qwen3.5 MoE).
     shexp: Option<[TensorInfo; 3]>,
+    /// Optional scalar sigmoid gate for the shared expert (`ffn_gate_inp_shexp.weight`, Qwen3.5 MoE).
+    shexp_gate_inp: Option<Vec<f32>>,
     /// Gemma 4 routed-experts metadata and weights.
     g4: Option<CpuG4Moe>,
     /// Gemma 4 per-layer input embedding branch.
@@ -257,6 +259,30 @@ impl CpuExec {
             };
             let routed_std = cfg.moe.is_some_and(|m| !m.gemma4 && i >= m.leading_dense);
             let routed_g4 = cfg.moe.is_some_and(|m| m.gemma4 && i >= m.leading_dense);
+            let (gate, up) = if routed_std {
+                (t(&g, &p("ffn_gate_exps.weight"))?, t(&g, &p("ffn_up_exps.weight"))?)
+            } else if let Some(gt) = g.tensor(&p("ffn_gate.weight")) {
+                (gt.clone(), t(&g, &p("ffn_up.weight"))?)
+            } else {
+                // Fused gate|up tensor (`glm4`, `phi3`): first n_ff rows are gate, second n_ff rows are up.
+                let ut = t(&g, &p("ffn_up.weight"))?;
+                if ut.n_rows() != 2 * cfg.n_ff {
+                    return Err(EngineError::Unsupported(format!(
+                        "missing {} and {} has {} rows (expected {})",
+                        p("ffn_gate.weight"),
+                        p("ffn_up.weight"),
+                        ut.n_rows(),
+                        2 * cfg.n_ff
+                    )));
+                }
+                let half = ut.n_bytes / 2;
+                let mut g_half = ut.clone();
+                g_half.ne[1] = cfg.n_ff as u64;
+                g_half.n_bytes = half;
+                let mut u_half = g_half.clone();
+                u_half.offset += half;
+                (g_half, u_half)
+            };
             layers.push(Layer {
                 attn_norm: if cfg.pre_norms {
                     f32t(&g, &p("attn_norm.weight"))?
@@ -279,8 +305,8 @@ impl CpuExec {
                     None
                 },
                 mixer,
-                gate: t(&g, &p(if routed_std { "ffn_gate_exps.weight" } else { "ffn_gate.weight" }))?,
-                up: t(&g, &p(if routed_std { "ffn_up_exps.weight" } else { "ffn_up.weight" }))?,
+                gate,
+                up,
                 down: t(&g, &p(if routed_std { "ffn_down_exps.weight" } else { "ffn_down.weight" }))?,
                 router: if cfg.moe.is_some_and(|m| i >= m.leading_dense) {
                     Some(t(&g, &p("ffn_gate_inp.weight"))?)
@@ -298,6 +324,11 @@ impl CpuExec {
                         t(&g, &p("ffn_up_shexp.weight"))?,
                         t(&g, &p("ffn_down_shexp.weight"))?,
                     ])
+                } else {
+                    None
+                },
+                shexp_gate_inp: if cfg.moe.is_some_and(|m| !m.gemma4 && m.n_ff_shexp > 0 && i >= m.leading_dense) {
+                    g.tensor(&p("ffn_gate_inp_shexp.weight")).map(|ti| g.tensor_to_f32(ti))
                 } else {
                     None
                 },
@@ -439,7 +470,15 @@ impl CpuExec {
             self.mv(su, xn, &mut u_sh);
             ops::swiglu(&g_sh, &u_sh, &mut a_sh);
             self.mv(sd, &a_sh, &mut d_sh);
-            ops::add(out, &d_sh);
+            if let Some(gw) = &l.shexp_gate_inp {
+                let dot: f32 = gw.iter().zip(xn).map(|(a, b)| a * b).sum();
+                let s = 1.0 / (1.0 + (-dot).exp());
+                for (o, v) in out.iter_mut().zip(&d_sh) {
+                    *o += s * v;
+                }
+            } else {
+                ops::add(out, &d_sh);
+            }
         }
     }
 
@@ -983,7 +1022,18 @@ impl CpuExec {
                 ops::swiglu(&g_sh[r.clone()], &u_sh[r.clone()], &mut a_sh[r]);
             }
             self.mm(sd, &a_sh, &mut d_sh, n);
-            ops::add(out, &d_sh);
+            if let Some(gw) = &l.shexp_gate_inp {
+                for t in 0..n {
+                    let xr = &xn[t * e..(t + 1) * e];
+                    let dot: f32 = gw.iter().zip(xr).map(|(a, b)| a * b).sum();
+                    let s = 1.0 / (1.0 + (-dot).exp());
+                    for (o, v) in out[t * e..(t + 1) * e].iter_mut().zip(&d_sh[t * e..(t + 1) * e]) {
+                        *o += s * v;
+                    }
+                }
+            } else {
+                ops::add(out, &d_sh);
+            }
         }
     }
 

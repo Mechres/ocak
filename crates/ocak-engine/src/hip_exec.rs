@@ -115,6 +115,7 @@ struct HipMoe {
     router: HipWeight,
     exp_probs_b: Option<HipBuffer>,
     shexp: Option<[HipWeight; 3]>,
+    shexp_gate_inp: Option<HipWeight>,
     g_slice: u64,
     u_slice: u64,
     d_slice: u64,
@@ -399,6 +400,42 @@ fn upload_weight(
     })
 }
 
+/// Uploads a fused `[k, 2 * n_ff]` gate|up tensor (`glm4`, `phi3`) as two separate `[k, n_ff]` weights.
+fn upload_weight_split_gate_up(
+    slab: &mut WeightSlab,
+    g: &GgufFile,
+    ti: &TensorInfo,
+    n_ff: usize,
+    hdmd: Option<&PrismHadamardConfig>,
+) -> Result<(HipWeight, HipWeight), EngineError> {
+    if ti.n_rows() != 2 * n_ff {
+        return Err(EngineError::Unsupported(format!(
+            "fused {} has {} rows (expected {})",
+            ti.name,
+            ti.n_rows(),
+            2 * n_ff
+        )));
+    }
+    let ty = hip_wtype(ti.ty)?;
+    let raw = g.tensor_data(ti);
+    let half = raw.len() / 2;
+    let hadamard = hdmd.is_some_and(|h| h.needs_forward(&ti.name));
+    let mk_part = |slab: &mut WeightSlab, bytes: &[u8]| -> Result<HipWeight, EngineError> {
+        let buf = Arc::new(slab.alloc_and_upload(bytes)?);
+        Ok(HipWeight {
+            buf,
+            ty,
+            k: ti.n_cols() as u32,
+            m: n_ff as u32,
+            hadamard,
+            gdn_v_perm: false,
+        })
+    };
+    let gw = mk_part(slab, &raw[..half])?;
+    let uw = mk_part(slab, &raw[half..])?;
+    Ok((gw, uw))
+}
+
 /// An untied `token_embd.weight` is only gathered (one row per token), never multiplied, so a large one
 /// lives in host-mapped GTT instead of taking 400-550 MiB of VRAM.
 fn embd_in_gtt(g: &GgufFile, cfg: &ModelConfig) -> bool {
@@ -519,7 +556,12 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
                 total += f32_sz(&p("exp_probs_b.bias"));
             }
             if m.n_ff_shexp > 0 {
-                for s in ["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"] {
+                for s in [
+                    "ffn_gate_shexp.weight",
+                    "ffn_up_shexp.weight",
+                    "ffn_down_shexp.weight",
+                    "ffn_gate_inp_shexp.weight",
+                ] {
                     total += raw_sz(&p(s));
                 }
             }
@@ -533,7 +575,7 @@ fn estimate_weight_slab_bytes(g: &GgufFile, cfg: &ModelConfig) -> usize {
         total += raw_sz("token_embd.weight");
     }
     total += f32_sz(&cfg.output_norm_name);
-    total += f32_sz("rope_freqs.weight") + 256; // + the trailing magnitude-scale element
+    total += f32_sz("rope_freqs.weight") + 1024; // + synthesized YaRN factors / trailing magnitude-scale element
     if cfg.rope_linear_factor != 1.0 {
         total += align256(cfg.n_rot * 2);
     }
@@ -902,6 +944,7 @@ impl HipExec {
                             router,
                             exp_probs_b: None,
                             shexp: None,
+                            shexp_gate_inp: None,
                             g_slice: 0,
                             u_slice: 0,
                             d_slice: 0,
@@ -932,6 +975,13 @@ impl HipExec {
                     } else {
                         None
                     };
+                    let shexp_gate_inp = if shexp.is_some() {
+                        g.tensor(&p("ffn_gate_inp_shexp.weight"))
+                            .map(|ti| upload_weight(&mut slab, &g, ti, hdmd))
+                            .transpose()?
+                    } else {
+                        None
+                    };
                     (
                         gate,
                         up,
@@ -941,6 +991,7 @@ impl HipExec {
                             router,
                             exp_probs_b,
                             shexp,
+                            shexp_gate_inp,
                             g_slice,
                             u_slice,
                             d_slice,
@@ -953,10 +1004,18 @@ impl HipExec {
                         }),
                     )
                 }
-            } else {
+            } else if let Some(gt) = g.tensor(&p("ffn_gate.weight")) {
                 (
-                    upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
+                    upload_weight(&mut slab, &g, gt, hdmd)?,
                     upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
+                    upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
+                    None,
+                )
+            } else {
+                let (gw, uw) = upload_weight_split_gate_up(&mut slab, &g, req_tensor(&g, &p("ffn_up.weight"))?, cfg.n_ff, hdmd)?;
+                (
+                    gw,
+                    uw,
                     upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
                     None,
                 )
@@ -2835,6 +2894,13 @@ impl HipExec {
             self.ops
                 .swiglu_q8(s, &self.shexp_gate, &self.shexp_up, &self.act, &self.xq, &self.xsc, sg.m)?;
             self.qmv(sd, s, &self.act, &self.moe_tmp)?;
+            if let Some(gi) = &moe.shexp_gate_inp {
+                if gi.ty.uses_q8_act() {
+                    self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, ne / 32)?;
+                }
+                self.qmv(gi, s, &self.xn, &self.router_logits)?;
+                self.hops.mul_head_sigmoid(s, &self.moe_tmp, &self.router_logits, 1, ne, 1)?;
+            }
             self.ops.add(s, &self.o, &self.moe_tmp, &self.o, ne)?;
         }
         Ok(())
@@ -3065,16 +3131,22 @@ impl HipExec {
         moe_ops.add_scaled_id(s, &self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, rows)?;
 
         if let Some([sg, su, sd]) = &moe.shexp {
-            if sg.ty.uses_q8_act() || su.ty.uses_q8_act() {
+            if sg.ty.uses_q8_act() || su.ty.uses_q8_act() || moe.shexp_gate_inp.as_ref().is_some_and(|gi| gi.ty.uses_q8_act()) {
                 self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, rows * ne / 32)?;
             }
             self.qmm(sg, s, &self.xn, &self.gate, rows)?;
             self.qmm(su, s, &self.xn, &self.up, rows)?;
+            if let Some(gi) = &moe.shexp_gate_inp {
+                self.qmm(gi, s, &self.xn, &self.router_logits, rows)?;
+            }
             self.ops.swiglu(s, &self.gate, &self.up, &self.act, rows * sg.m)?;
             if sd.ty.uses_q8_act() {
                 self.kernels.quant_q8(s, &self.act, &self.xq, &self.xsc, rows * sd.k / 32)?;
             }
             self.qmm(sd, s, &self.act, &self.moe_tmp, rows)?;
+            if moe.shexp_gate_inp.is_some() {
+                self.hops.mul_head_sigmoid(s, &self.moe_tmp, &self.router_logits, 1, ne, rows)?;
+            }
             self.ops.add(s, &self.o, &self.moe_tmp, &self.o, rows * ne)?;
         }
         Ok(())

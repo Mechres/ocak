@@ -59,6 +59,9 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 | `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm |
 | `lfm2`, `lfm3` | LFM2.5-2.6B, LFM3-1.7B | short convolutions + attention |
 | `qwen35` | Qwen3.5-4B, Qwen3.8-27B, Ornith, RVN, Ternary-Bonsai | Gated DeltaNet hybrid, NextN MTP |
+| `qwen35moe` | Qwen3.5-35B-A3B, Qwen3.5-122B-A10B | Gated DeltaNet hybrid, softmax MoE + sigmoid-gated shared expert; Vulkan, HIP and CPU |
+| `glm4`, `glm4moe` | GLM-4-9B / 32B, GLM-4.5-Air / 4.5 / 4.6 / 4.7 | dense fused gate/up + post-norms (`glm4`), sigmoid MoE with selection bias + shared experts (`glm4moe`); Vulkan, HIP and CPU |
+| `mistral3` | Ministral 3 (3B / 8B / 14B), Mistral Small 3.1 / 3.2, Devstral | dense/MoE GQA, sliding-window attention, native YaRN RoPE scaling; Vulkan, HIP and CPU |
 | `minicpm5_moe` | MiniCPM5-15B-A2.5B (160 experts, 16 + 1 shared) | leading dense layer, gated GQA, sigmoid router with selection bias + shared expert, native XML tool calling; Vulkan, HIP and CPU |
 | `nanbeige` | Nanbeige4.3-3B (22x2 looped layers) | looped dense GQA with inter-loop RMSNorm and per-logical-layer KV cache; Vulkan, HIP and CPU |
 | `xing4_0` | Xing4.0-29B-A4B | 64-expert MoE, MLA attention, hyper-connections |

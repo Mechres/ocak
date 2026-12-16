@@ -194,8 +194,10 @@ pub struct ModelConfig {
     pub attn_softcap: f32,
     /// False for OLMo 2, whose attention and FFN read the un-normalised residual stream.
     pub pre_norms: bool,
-    /// cos/sin magnitude scale of RoPE (Phi-3 LongRoPE attention factor); 1.0 elsewhere.
+    /// cos/sin magnitude scale of RoPE (Phi-3 LongRoPE attention factor or YaRN mscale); 1.0 elsewhere.
     pub rope_mscale: f32,
+    /// Per-frequency divisors synthesized for YaRN RoPE scaling (`rope.scaling.type == "yarn"`).
+    pub rope_yarn_factors: Option<Vec<f32>>,
     /// Per-layer output multiplier (`layer_output_scale`, Gemma 4); empty when absent.
     pub layer_out_scale: Vec<f32>,
     /// Gated GELU (tanh) instead of SwiGLU in the FFN (Gemma).
@@ -263,13 +265,22 @@ impl ModelConfig {
         dims
     }
 
-    /// RoPE factor table for executors: per-frequency divisors (`rope_freqs.weight`, or a constant linear
-    /// factor) followed by one extra element, the cos/sin magnitude scale. `None` when the model has neither.
+    /// RoPE factor table for executors: per-frequency divisors (`rope_freqs.weight`, YaRN synthesized
+    /// factors, or a constant linear factor) followed by one extra element, the cos/sin magnitude scale.
+    /// `None` when the model has none of these.
     pub fn rope_factor_table(&self, g: &GgufFile) -> Option<Vec<f32>> {
-        let mut v = match g.tensor("rope_freqs.weight") {
-            Some(t) => g.try_tensor_to_f32(t).ok()?,
-            None if self.rope_linear_factor != 1.0 => vec![self.rope_linear_factor; (self.n_rot / 2).max(1)],
-            None => return None,
+        let mut v = match (g.tensor("rope_freqs.weight"), &self.rope_yarn_factors) {
+            (Some(t), Some(yf)) => {
+                let mut base = g.try_tensor_to_f32(t).ok()?;
+                for (a, &b) in base.iter_mut().zip(yf) {
+                    *a *= b;
+                }
+                base
+            }
+            (Some(t), None) => g.try_tensor_to_f32(t).ok()?,
+            (None, Some(yf)) => yf.clone(),
+            (None, None) if self.rope_linear_factor != 1.0 => vec![self.rope_linear_factor; (self.n_rot / 2).max(1)],
+            (None, None) => return None,
         };
         v.push(self.rope_mscale);
         Some(v)
@@ -330,9 +341,9 @@ impl ModelConfig {
         let rope_base_swa = g.arch_f64("rope.freq_base_swa").map(|v| v as f32).unwrap_or(rope_base_main);
         let swa_win = g.arch_u64("attention.sliding_window").unwrap_or(0) as usize;
         let swa_pat = g.ints(&format!("{arch}.attention.sliding_window_pattern"));
-        let has_rope_factors = g.tensor("rope_freqs.weight").is_some();
         let has_post_norms = spec.may_have_post_norms && g.tensor("blk.0.post_attention_norm.weight").is_some();
-        let rope_linear_factor = if arch == "gemma3" && g.arch_str("rope.scaling.type") == Some("linear") {
+        let rope_scaling_type = g.arch_str("rope.scaling.type");
+        let rope_linear_factor = if arch == "gemma3" && rope_scaling_type == Some("linear") {
             g.arch_f64("rope.scaling.factor")
                 .map(|f| f as f32)
                 .filter(|f| *f > 0.0)
@@ -340,6 +351,51 @@ impl ModelConfig {
         } else {
             1.0
         };
+        let (rope_yarn_factors, rope_yarn_mscale) = if rope_scaling_type == Some("yarn") && !spec.allows_custom_rope_scaling {
+            let factor = g.arch_f64("rope.scaling.factor").map(|v| v as f32).unwrap_or(1.0);
+            if (factor - 1.0).abs() > 1e-6 && factor > 0.0 {
+                let n_rot_y = g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
+                let n_ctx_orig = g
+                    .arch_u64("rope.scaling.original_context_length")
+                    .or_else(|| g.arch_u64("context_length"))
+                    .unwrap_or(4096) as f32;
+                let beta_fast = g.arch_f64("rope.scaling.yarn_beta_fast").unwrap_or(32.0) as f32;
+                let beta_slow = g.arch_f64("rope.scaling.yarn_beta_slow").unwrap_or(1.0) as f32;
+                let log_mul = g.arch_f64("rope.scaling.yarn_log_multiplier").unwrap_or(0.0) as f32;
+                let attn_factor = g
+                    .arch_f64("rope.scaling.attn_factor")
+                    .map(|v| v as f32)
+                    .filter(|&v| v > 0.0)
+                    .unwrap_or(1.0);
+                let get_mscale = |s: f32, m: f32| if s <= 1.0 { 1.0 } else { 0.1 * m * s.ln() + 1.0 };
+                let yarn_mscale = attn_factor
+                    * if log_mul != 0.0 {
+                        get_mscale(factor, 1.0) / get_mscale(factor, log_mul)
+                    } else {
+                        get_mscale(factor, 1.0)
+                    };
+                let corr_dim =
+                    |rot: f32| (n_rot_y as f32) * (n_ctx_orig / (rot * 2.0 * std::f32::consts::PI)).ln() / (2.0 * rope_base_main.ln());
+                let low = corr_dim(beta_fast).floor().max(0.0);
+                let high = corr_dim(beta_slow).ceil().min((n_rot_y.saturating_sub(1)) as f32);
+                let inv_range = 1.0 / (high - low).max(0.001);
+                let freq_scale = 1.0 / factor;
+                let factors: Vec<f32> = (0..(n_rot_y / 2).max(1))
+                    .map(|i| {
+                        let y = (i as f32 - low) * inv_range;
+                        let ramp = 1.0 - y.clamp(0.0, 1.0);
+                        let eff_scale = freq_scale * (1.0 - ramp) + ramp;
+                        1.0 / eff_scale
+                    })
+                    .collect();
+                (Some(factors), Some(yarn_mscale))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let has_rope_factors = g.tensor("rope_freqs.weight").is_some() || rope_yarn_factors.is_some();
         match spec.layout {
             LayerLayout::ShortConvHybrid => {
                 let l_cache = g.arch_u64("shortconv.l_cache").unwrap_or(3) as usize;
@@ -525,9 +581,9 @@ impl ModelConfig {
                         gated_q: false,
                         qk_norm: g.tensor(&format!("blk.{phys}.attn_q_norm.weight")).is_some(),
                         kv_layer_idx: i,
-                        sliding_window: 0,
+                        sliding_window: swa_win,
                         rope_base: rope_base_main,
-                        use_rope_factors: spec.use_rope_factors && has_rope_factors,
+                        use_rope_factors: (spec.use_rope_factors || rope_yarn_factors.is_some()) && has_rope_factors,
                         head_gate: false,
                         attn_gate: spec.attn_gate == AttnGateStyle::ElemProj && g.tensor(&format!("blk.{phys}.attn_gate.weight")).is_some(),
                     });
@@ -551,7 +607,7 @@ impl ModelConfig {
 
         let moe = match spec.moe {
             MoeStyle::Softmax | MoeStyle::SigmoidShared => true,
-            MoeStyle::Gemma4Optional => g.arch_u64("expert_count").unwrap_or(0) > 0,
+            MoeStyle::SoftmaxOptional | MoeStyle::Gemma4Optional => g.arch_u64("expert_count").unwrap_or(0) > 0,
             MoeStyle::None | MoeStyle::Custom => false,
         };
         let moe = if moe {
@@ -577,13 +633,30 @@ impl ModelConfig {
             } else {
                 0
             };
-            let n_ff_shexp = if sigmoid_shared {
-                g.arch_u64("expert_shared_count").unwrap_or(0) as usize * n_ff_exp
+            let n_ff_shexp = if !gemma4 {
+                let raw = g
+                    .arch_u64("expert_shared_feed_forward_length")
+                    .map(|v| v as usize)
+                    .unwrap_or_else(|| {
+                        if sigmoid_shared {
+                            g.arch_u64("expert_shared_count").unwrap_or(0) as usize * n_ff_exp
+                        } else {
+                            0
+                        }
+                    });
+                if raw > 0 && leading_dense < n_layer && g.tensor(&format!("blk.{leading_dense}.ffn_gate_shexp.weight")).is_some() {
+                    raw
+                } else {
+                    0
+                }
             } else {
                 0
             };
-            let scale = if sigmoid_shared {
-                g.arch_f64("expert_weights_scale").map(|v| v as f32).unwrap_or(1.0)
+            let scale = if !gemma4 {
+                g.arch_f64("expert_weights_scale")
+                    .map(|v| v as f32)
+                    .filter(|&v| v != 0.0)
+                    .unwrap_or(1.0)
             } else {
                 1.0
             };
@@ -673,6 +746,8 @@ impl ModelConfig {
             // Gemma 3 27B (62 layers) scales scores by 1/sqrt(n_embd / n_head) instead of 1/sqrt(head_dim).
             attn_scale: if spec.layout == LayerLayout::Gemma4 {
                 Some(1.0)
+            } else if let Some(s) = g.arch_f64("attention.scale").map(|v| v as f32).filter(|&v| v > 0.0) {
+                Some(s)
             } else if arch == "gemma3" && n_layer == 62 {
                 Some(1.0 / ((n_embd / n_head) as f32).sqrt())
             } else {
@@ -694,7 +769,9 @@ impl ModelConfig {
             rope_linear_factor,
             attn_softcap: g.arch_f64("attn_logit_softcapping").map(|v| v as f32).unwrap_or(0.0),
             pre_norms,
-            rope_mscale: if spec.use_rope_mscale {
+            rope_mscale: if let Some(ym) = rope_yarn_mscale {
+                ym
+            } else if spec.use_rope_mscale {
                 g.arch_f64("rope.scaling.attn_factor")
                     .map(|v| v as f32)
                     .filter(|v| *v > 0.0)
@@ -702,6 +779,7 @@ impl ModelConfig {
             } else {
                 1.0
             },
+            rope_yarn_factors,
             n_deepstack: g.arch_u64("n_deepstack_layers").unwrap_or(0) as usize,
             rope_sections: g
                 .ints(&format!("{arch}.rope.dimension_sections"))
@@ -712,6 +790,7 @@ impl ModelConfig {
 
         if !spec.allows_custom_rope_scaling
             && cfg.rope_linear_factor == 1.0
+            && cfg.rope_yarn_factors.is_none()
             && g.arch_f64("rope.scaling.factor").is_some_and(|f| (f - 1.0).abs() > 1e-6)
         {
             return Err(EngineError::Unsupported("rope scaling".into()));

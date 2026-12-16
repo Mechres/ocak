@@ -175,8 +175,10 @@ struct VkMoe {
     router: WeightBuf,
     /// Optional sigmoid router selection bias (`blk.{i}.exp_probs_b.bias`, MiniCPM5 MoE).
     exp_probs_b: Option<Buffer>,
-    /// Optional shared expert `[gate, up, down]` (`ffn_{gate,up,down}_shexp.weight`, MiniCPM5 MoE).
+    /// Optional shared expert `[gate, up, down]` (`ffn_{gate,up,down}_shexp.weight`, MiniCPM5 / GLM-4 MoE / Qwen3.5 MoE).
     shexp: Option<[WeightBuf; 3]>,
+    /// Optional scalar sigmoid gate for the shared expert (`ffn_gate_inp_shexp.weight`, Qwen3.5 MoE).
+    shexp_gate_inp: Option<WeightBuf>,
     g_slice: u64,
     u_slice: u64,
     d_slice: u64,
@@ -455,6 +457,50 @@ fn upload_weight_p(
         hadamard: hdmd.is_some_and(|h| h.needs_forward(&ti.name)),
         gdn_v_perm: false,
     })
+}
+
+/// Uploads a fused `[k, 2 * n_ff]` gate|up tensor (`glm4`, `phi3`) as two separate `[k, n_ff]` weights.
+fn upload_weight_split_gate_up(
+    ctx: &Arc<VkContext>,
+    g: &GgufFile,
+    gtt: bool,
+    ti: &TensorInfo,
+    n_ff: usize,
+    hdmd: Option<&PrismHadamardConfig>,
+) -> Result<(WeightBuf, WeightBuf), EngineError> {
+    if ti.n_rows() != 2 * n_ff {
+        return Err(EngineError::Unsupported(format!(
+            "fused {} has {} rows (expected {})",
+            ti.name,
+            ti.n_rows(),
+            2 * n_ff
+        )));
+    }
+    let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+    let raw = g.tensor_data(ti);
+    let half = raw.len() / 2;
+    let hadamard = hdmd.is_some_and(|h| h.needs_forward(&ti.name));
+    let mk_part = |bytes: &[u8]| -> Result<WeightBuf, EngineError> {
+        let buf = if gtt {
+            ctx.create_gtt_buffer_from_slice(bytes)
+                .map_err(|e| EngineError::Backend(e.to_string()))?
+        } else {
+            let b = ctx
+                .create_device_buffer(bytes.len() as u64)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            ctx.upload(&b, 0, bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
+            b
+        };
+        Ok(WeightBuf {
+            buf: Arc::new(buf),
+            ty,
+            k: ti.n_cols() as u32,
+            m: n_ff as u32,
+            hadamard,
+            gdn_v_perm: false,
+        })
+    };
+    Ok((mk_part(&raw[..half])?, mk_part(&raw[half..])?))
 }
 
 /// Uploads a stacked expert tensor (`[k, m, n_expert]`): `m` is the per-expert row count. In host-visible
@@ -1099,6 +1145,7 @@ impl VkExec {
                         router: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?,
                         exp_probs_b: None,
                         shexp: None,
+                        shexp_gate_inp: None,
                         g_slice: 0,
                         u_slice: 0,
                         d_slice: 0,
@@ -1132,6 +1179,13 @@ impl VkExec {
                 } else {
                     None
                 };
+                let shexp_gate_inp = if shexp.is_some() {
+                    g.tensor(&p("ffn_gate_inp_shexp.weight"))
+                        .map(|ti| upload_weight_p(&ctx, &g, layer_gtt, ti, hdmd))
+                        .transpose()?
+                } else {
+                    None
+                };
                 (
                     gate,
                     up,
@@ -1141,6 +1195,7 @@ impl VkExec {
                         router,
                         exp_probs_b,
                         shexp,
+                        shexp_gate_inp,
                         g_slice,
                         u_slice,
                         d_slice,
@@ -1152,10 +1207,18 @@ impl VkExec {
                         },
                     }),
                 )
-            } else {
+            } else if let Some(gt) = g.tensor(&p("ffn_gate.weight")) {
                 (
-                    upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate.weight"))?, hdmd)?,
+                    upload_weight_p(&ctx, &g, layer_gtt, gt, hdmd)?,
                     upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_up.weight"))?, hdmd)?,
+                    upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
+                    None,
+                )
+            } else {
+                let (gw, uw) = upload_weight_split_gate_up(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_up.weight"))?, cfg.n_ff, hdmd)?;
+                (
+                    gw,
+                    uw,
                     upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_down.weight"))?, hdmd)?,
                     None,
                 )
@@ -2685,7 +2748,7 @@ impl VkExec {
             rec.add_scaled_id_tokens(&self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
             rec.barrier();
             if let Some(shexp) = &moe.shexp {
-                self.record_shexp_add(rec, shexp, batch);
+                self.record_shexp_add(rec, shexp, moe.shexp_gate_inp.as_ref(), batch);
             }
             return;
         }
@@ -2832,20 +2895,26 @@ impl VkExec {
         rec.add_scaled_id_tokens(&self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
         rec.barrier();
         if let Some(shexp) = &moe.shexp {
-            self.record_shexp_add(rec, shexp, batch);
+            self.record_shexp_add(rec, shexp, moe.shexp_gate_inp.as_ref(), batch);
         }
     }
 
-    /// Shared expert SwiGLU FFN (`o += down(swiglu(gate(xn), up(xn)))`), used by `minicpm5_moe`.
-    fn record_shexp_add(&self, rec: &mut ocak_vk::Recorder<'_>, shexp: &[WeightBuf; 3], batch: u32) {
+    /// Shared expert SwiGLU FFN (`o += [sigmoid(gate_inp . xn) *] down(swiglu(gate(xn), up(xn)))`).
+    fn record_shexp_add(&self, rec: &mut ocak_vk::Recorder<'_>, shexp: &[WeightBuf; 3], shexp_gate_inp: Option<&WeightBuf>, batch: u32) {
         let [sg, su, sd] = shexp;
         let ne = self.cfg.n_embd as u32;
         if batch == 1 {
             rec.qmv(sg.ty, &sg.buf, 0, &self.xn, 0, &self.gate, 0, sg.k, sg.m);
             rec.qmv(su.ty, &su.buf, 0, &self.xn, 0, &self.up, 0, su.k, su.m);
+            if let Some(gi) = shexp_gate_inp {
+                rec.qmv(gi.ty, &gi.buf, 0, &self.xn, 0, &self.router_logits, 0, gi.k, gi.m);
+            }
         } else {
             rec.qmm(sg.ty, &sg.buf, 0, &self.xn, 0, &self.gate, 0, sg.k, sg.m, batch);
             rec.qmm(su.ty, &su.buf, 0, &self.xn, 0, &self.up, 0, su.k, su.m, batch);
+            if let Some(gi) = shexp_gate_inp {
+                rec.qmm(gi.ty, &gi.buf, 0, &self.xn, 0, &self.router_logits, 0, gi.k, gi.m, batch);
+            }
         }
         rec.barrier();
         if batch == 1 {
@@ -2863,6 +2932,10 @@ impl VkExec {
             rec.qmm(sd.ty, &sd.buf, 0, &self.act, 0, &self.moe_tmp, 0, sd.k, sd.m, batch);
         }
         rec.barrier();
+        if shexp_gate_inp.is_some() {
+            rec.mul_head_sigmoid_batch(&self.moe_tmp, &self.router_logits, 1, ne, batch);
+            rec.barrier();
+        }
         rec.add(&self.o, 0, &self.moe_tmp, 0, batch * ne);
         rec.barrier();
     }

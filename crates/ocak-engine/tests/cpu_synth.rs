@@ -1008,3 +1008,369 @@ fn gemma4_moe_cpu_vk_and_hip_match() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+fn build_glm4(path: &std::path::Path) {
+    let mut r = Rng(0x4004_1122_3344_5566);
+    let mut mat = |name: String, dims: &[u64]| {
+        let n: u64 = dims.iter().product();
+        T {
+            name,
+            dims: dims.to_vec(),
+            data: (0..n).map(|_| r.next()).collect(),
+            rotate: false,
+        }
+    };
+    let ones = |name: String, n: usize| T {
+        name,
+        dims: vec![n as u64],
+        data: vec![1.0; n],
+        rotate: false,
+    };
+    let (e, hd) = (E as u64, HD as u64);
+    let n_layer = 2usize;
+    let ff = 64usize;
+    let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        ts.push(ones(p("attn_norm.weight"), E));
+        ts.push(mat(p("attn_q.weight"), &[e, hd * NH as u64]));
+        ts.push(mat(p("attn_q.bias"), &[hd * NH as u64]));
+        ts.push(mat(p("attn_k.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_k.bias"), &[hd * NKV as u64]));
+        ts.push(mat(p("attn_v.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_v.bias"), &[hd * NKV as u64]));
+        ts.push(mat(p("attn_output.weight"), &[hd * NH as u64, e]));
+        ts.push(ones(p("post_attention_norm.weight"), E));
+        ts.push(ones(p("ffn_norm.weight"), E));
+        // GLM-4 packs gate|up into a single [n_embd, 2 * n_ff] ffn_up.weight tensor.
+        ts.push(mat(p("ffn_up.weight"), &[e, (2 * ff) as u64]));
+        ts.push(mat(p("ffn_down.weight"), &[ff as u64, e]));
+        ts.push(ones(p("post_ffw_norm.weight"), E));
+    }
+    ts.push(ones("output_norm.weight".into(), E));
+    ts.push(mat("output.weight".into(), &[e, V as u64]));
+    let kvs = vec![
+        Kv::Str("general.architecture", "glm4".into()),
+        Kv::U32("glm4.block_count", n_layer as u32),
+        Kv::U32("glm4.embedding_length", E as u32),
+        Kv::U32("glm4.attention.head_count", NH as u32),
+        Kv::U32("glm4.attention.head_count_kv", NKV as u32),
+        Kv::U32("glm4.attention.key_length", HD as u32),
+        Kv::U32("glm4.rope.dimension_count", (HD / 2) as u32),
+        Kv::U32("glm4.feed_forward_length", ff as u32),
+        Kv::U32("glm4.context_length", 256),
+        Kv::F32("glm4.rope.freq_base", 10000.0),
+        Kv::F32("glm4.attention.layer_norm_rms_epsilon", 1e-5),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn glm4_cpu_vk_and_hip_match() {
+    let path = std::env::temp_dir().join(format!("ocak-glm4-synth-{}.gguf", std::process::id()));
+    build_glm4(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert!(cfg.pre_norms && cfg.has_post_norms && cfg.rope_mode == 0);
+
+    let mut cpu_pt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let mut cpu_bt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let a = logits_per_token(&mut cpu_pt);
+    let b = logits_batched(&mut cpu_bt);
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err_cpu = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+    assert!(err_cpu < 1e-5, "glm4 CPU batched != per-token (err={err_cpu})");
+
+    verify_vk_and_hip("glm4", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+fn build_glm4moe(path: &std::path::Path) {
+    let mut r = Rng(0x404E_5566_7788_99AA);
+    let mut mat = |name: String, dims: &[u64]| {
+        let n: u64 = dims.iter().product();
+        T {
+            name,
+            dims: dims.to_vec(),
+            data: (0..n).map(|_| r.next()).collect(),
+            rotate: false,
+        }
+    };
+    let ones = |name: String, n: usize| T {
+        name,
+        dims: vec![n as u64],
+        data: vec![1.0; n],
+        rotate: false,
+    };
+    let (e, hd) = (E as u64, HD as u64);
+    let n_layer = 3usize;
+    let n_exp = 8usize;
+    let n_used = 4usize;
+    let ff_dense = 64usize;
+    let ff_exp = 32usize;
+    let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        ts.push(ones(p("attn_norm.weight"), E));
+        ts.push(mat(p("attn_q.weight"), &[e, hd * NH as u64]));
+        ts.push(mat(p("attn_q.bias"), &[hd * NH as u64]));
+        ts.push(mat(p("attn_k.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_k.bias"), &[hd * NKV as u64]));
+        ts.push(mat(p("attn_v.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_v.bias"), &[hd * NKV as u64]));
+        ts.push(ones(p("attn_q_norm.weight"), HD));
+        ts.push(ones(p("attn_k_norm.weight"), HD));
+        ts.push(mat(p("attn_output.weight"), &[hd * NH as u64, e]));
+        // In glm4moe, post_attention_norm is the FFN pre-norm.
+        ts.push(ones(p("post_attention_norm.weight"), E));
+        if l == 0 {
+            ts.push(mat(p("ffn_gate.weight"), &[e, ff_dense as u64]));
+            ts.push(mat(p("ffn_up.weight"), &[e, ff_dense as u64]));
+            ts.push(mat(p("ffn_down.weight"), &[ff_dense as u64, e]));
+        } else {
+            ts.push(mat(p("ffn_gate_inp.weight"), &[e, n_exp as u64]));
+            ts.push(mat(p("exp_probs_b.bias"), &[n_exp as u64]));
+            ts.push(mat(p("ffn_gate_exps.weight"), &[e, ff_exp as u64, n_exp as u64]));
+            ts.push(mat(p("ffn_up_exps.weight"), &[e, ff_exp as u64, n_exp as u64]));
+            ts.push(mat(p("ffn_down_exps.weight"), &[ff_exp as u64, e, n_exp as u64]));
+            ts.push(mat(p("ffn_gate_shexp.weight"), &[e, ff_exp as u64]));
+            ts.push(mat(p("ffn_up_shexp.weight"), &[e, ff_exp as u64]));
+            ts.push(mat(p("ffn_down_shexp.weight"), &[ff_exp as u64, e]));
+        }
+    }
+    ts.push(ones("output_norm.weight".into(), E));
+    ts.push(mat("output.weight".into(), &[e, V as u64]));
+    let kvs = vec![
+        Kv::Str("general.architecture", "glm4moe".into()),
+        Kv::U32("glm4moe.block_count", n_layer as u32),
+        Kv::U32("glm4moe.leading_dense_block_count", 1),
+        Kv::U32("glm4moe.embedding_length", E as u32),
+        Kv::U32("glm4moe.attention.head_count", NH as u32),
+        Kv::U32("glm4moe.attention.head_count_kv", NKV as u32),
+        Kv::U32("glm4moe.attention.key_length", HD as u32),
+        Kv::U32("glm4moe.rope.dimension_count", (HD / 2) as u32),
+        Kv::U32("glm4moe.feed_forward_length", ff_dense as u32),
+        Kv::U32("glm4moe.expert_count", n_exp as u32),
+        Kv::U32("glm4moe.expert_used_count", n_used as u32),
+        Kv::U32("glm4moe.expert_feed_forward_length", ff_exp as u32),
+        Kv::U32("glm4moe.expert_shared_count", 1),
+        Kv::F32("glm4moe.expert_weights_scale", 2.5),
+        Kv::Bool("glm4moe.expert_weights_norm", true),
+        Kv::U32("glm4moe.context_length", 256),
+        Kv::F32("glm4moe.rope.freq_base", 1000000.0),
+        Kv::F32("glm4moe.attention.layer_norm_rms_epsilon", 1e-5),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn glm4moe_cpu_vk_and_hip_match() {
+    let path = std::env::temp_dir().join(format!("ocak-glm4moe-synth-{}.gguf", std::process::id()));
+    build_glm4moe(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    let m = cfg.moe.unwrap();
+    assert!(m.sigmoid && m.leading_dense == 1 && m.n_ff_shexp == 32 && cfg.rope_mode == 1 && !cfg.has_post_norms);
+
+    let mut cpu_pt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let mut cpu_bt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let a = logits_per_token(&mut cpu_pt);
+    let b = logits_batched(&mut cpu_bt);
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err_cpu = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+    assert!(err_cpu < 1e-5, "glm4moe CPU batched != per-token (err={err_cpu})");
+
+    verify_vk_and_hip("glm4moe", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+fn build_mistral3(path: &std::path::Path) {
+    let mut r = Rng(0x3333_7788_99AA_BBCC);
+    let mut mat = |name: String, dims: &[u64]| {
+        let n: u64 = dims.iter().product();
+        T {
+            name,
+            dims: dims.to_vec(),
+            data: (0..n).map(|_| r.next()).collect(),
+            rotate: false,
+        }
+    };
+    let ones = |name: String, n: usize| T {
+        name,
+        dims: vec![n as u64],
+        data: vec![1.0; n],
+        rotate: false,
+    };
+    let (e, hd) = (E as u64, HD as u64);
+    let n_layer = 2usize;
+    let ff = 64usize;
+    let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        ts.push(ones(p("attn_norm.weight"), E));
+        ts.push(mat(p("attn_q.weight"), &[e, hd * NH as u64]));
+        ts.push(mat(p("attn_k.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_v.weight"), &[e, hd * NKV as u64]));
+        ts.push(mat(p("attn_output.weight"), &[hd * NH as u64, e]));
+        ts.push(ones(p("ffn_norm.weight"), E));
+        ts.push(mat(p("ffn_gate.weight"), &[e, ff as u64]));
+        ts.push(mat(p("ffn_up.weight"), &[e, ff as u64]));
+        ts.push(mat(p("ffn_down.weight"), &[ff as u64, e]));
+    }
+    ts.push(ones("output_norm.weight".into(), E));
+    ts.push(mat("output.weight".into(), &[e, V as u64]));
+    let kvs = vec![
+        Kv::Str("general.architecture", "mistral3".into()),
+        Kv::U32("mistral3.block_count", n_layer as u32),
+        Kv::U32("mistral3.embedding_length", E as u32),
+        Kv::U32("mistral3.attention.head_count", NH as u32),
+        Kv::U32("mistral3.attention.head_count_kv", NKV as u32),
+        Kv::U32("mistral3.attention.key_length", HD as u32),
+        Kv::U32("mistral3.attention.sliding_window", 4),
+        Kv::F32("mistral3.attention.scale", 0.2),
+        Kv::U32("mistral3.feed_forward_length", ff as u32),
+        Kv::U32("mistral3.context_length", 256),
+        Kv::F32("mistral3.rope.freq_base", 1000000.0),
+        Kv::F32("mistral3.attention.layer_norm_rms_epsilon", 1e-5),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn mistral3_cpu_vk_and_hip_match() {
+    let path = std::env::temp_dir().join(format!("ocak-mistral3-synth-{}.gguf", std::process::id()));
+    build_mistral3(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert!(cfg.rope_mode == 0 && cfg.moe.is_none() && cfg.attn_scale == Some(0.2));
+
+    let mut cpu_pt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let mut cpu_bt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let a = logits_per_token(&mut cpu_pt);
+    let b = logits_batched(&mut cpu_bt);
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err_cpu = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+    assert!(err_cpu < 1e-5, "mistral3 CPU batched != per-token (err={err_cpu})");
+
+    verify_vk_and_hip("mistral3", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+fn build_qwen35moe(path: &std::path::Path) {
+    let mut r = Rng(0x3535_AABB_CCDD_EEFF);
+    let mut mat = |name: String, dims: &[u64]| {
+        let n: u64 = dims.iter().product();
+        T {
+            name,
+            dims: dims.to_vec(),
+            data: (0..n).map(|_| r.next()).collect(),
+            rotate: false,
+        }
+    };
+    let ones = |name: String, n: usize| T {
+        name,
+        dims: vec![n as u64],
+        data: vec![1.0; n],
+        rotate: false,
+    };
+    let (e, hd) = (E as u64, HD as u64);
+    let n_layer = 2usize; // layer 0 = DeltaNet, layer 1 = FullAttn (full_attention_interval = 2)
+    let n_exp = 8usize;
+    let n_used = 2usize;
+    let ff_exp = 32usize;
+    let ff_sh = 32usize;
+    let ssm_k = 2usize;
+    let ssm_v = 4usize;
+    let ssm_d = 16usize;
+    let ssm_conv = 4usize;
+    let key_dim = ssm_k * ssm_d;
+    let val_dim = ssm_v * ssm_d;
+    let conv_dim = 2 * key_dim + val_dim;
+
+    let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        ts.push(ones(p("attn_norm.weight"), E));
+        if l == 0 {
+            // Gated DeltaNet layer
+            ts.push(mat(p("attn_qkv.weight"), &[e, conv_dim as u64]));
+            ts.push(mat(p("attn_gate.weight"), &[e, val_dim as u64]));
+            ts.push(mat(p("ssm_conv1d.weight"), &[ssm_conv as u64, conv_dim as u64]));
+            ts.push(mat(p("ssm_dt.bias"), &[ssm_v as u64]));
+            ts.push(T {
+                name: p("ssm_a"),
+                dims: vec![ssm_v as u64],
+                data: vec![-0.5; ssm_v],
+                rotate: false,
+            });
+            ts.push(mat(p("ssm_beta.weight"), &[e, ssm_v as u64]));
+            ts.push(mat(p("ssm_alpha.weight"), &[e, ssm_v as u64]));
+            ts.push(ones(p("ssm_norm.weight"), ssm_d));
+            ts.push(mat(p("ssm_out.weight"), &[val_dim as u64, e]));
+        } else {
+            // FullAttn with interleaved Q+gate
+            ts.push(mat(p("attn_q.weight"), &[e, (hd * NH as u64) * 2]));
+            ts.push(mat(p("attn_k.weight"), &[e, hd * NKV as u64]));
+            ts.push(mat(p("attn_v.weight"), &[e, hd * NKV as u64]));
+            ts.push(ones(p("attn_q_norm.weight"), HD));
+            ts.push(ones(p("attn_k_norm.weight"), HD));
+            ts.push(mat(p("attn_output.weight"), &[hd * NH as u64, e]));
+        }
+        ts.push(ones(p("post_attention_norm.weight"), E));
+        // Softmax MoE + sigmoid-gated shared expert
+        ts.push(mat(p("ffn_gate_inp.weight"), &[e, n_exp as u64]));
+        ts.push(mat(p("ffn_gate_exps.weight"), &[e, ff_exp as u64, n_exp as u64]));
+        ts.push(mat(p("ffn_up_exps.weight"), &[e, ff_exp as u64, n_exp as u64]));
+        ts.push(mat(p("ffn_down_exps.weight"), &[ff_exp as u64, e, n_exp as u64]));
+        ts.push(mat(p("ffn_gate_inp_shexp.weight"), &[e]));
+        ts.push(mat(p("ffn_gate_shexp.weight"), &[e, ff_sh as u64]));
+        ts.push(mat(p("ffn_up_shexp.weight"), &[e, ff_sh as u64]));
+        ts.push(mat(p("ffn_down_shexp.weight"), &[ff_sh as u64, e]));
+    }
+    ts.push(ones("output_norm.weight".into(), E));
+    ts.push(mat("output.weight".into(), &[e, V as u64]));
+    let kvs = vec![
+        Kv::Str("general.architecture", "qwen35moe".into()),
+        Kv::U32("qwen35moe.block_count", n_layer as u32),
+        Kv::U32("qwen35moe.embedding_length", E as u32),
+        Kv::U32("qwen35moe.attention.head_count", NH as u32),
+        Kv::U32("qwen35moe.attention.head_count_kv", NKV as u32),
+        Kv::U32("qwen35moe.attention.key_length", HD as u32),
+        Kv::U32("qwen35moe.full_attention_interval", 2),
+        Kv::U32("qwen35moe.ssm.conv_kernel", ssm_conv as u32),
+        Kv::U32("qwen35moe.ssm.state_size", ssm_d as u32),
+        Kv::U32("qwen35moe.ssm.group_count", ssm_k as u32),
+        Kv::U32("qwen35moe.ssm.time_step_rank", ssm_v as u32),
+        Kv::U32("qwen35moe.ssm.inner_size", val_dim as u32),
+        Kv::U32("qwen35moe.feed_forward_length", ff_exp as u32),
+        Kv::U32("qwen35moe.expert_count", n_exp as u32),
+        Kv::U32("qwen35moe.expert_used_count", n_used as u32),
+        Kv::U32("qwen35moe.expert_feed_forward_length", ff_exp as u32),
+        Kv::U32("qwen35moe.expert_shared_feed_forward_length", ff_sh as u32),
+        Kv::U32("qwen35moe.context_length", 256),
+        Kv::F32("qwen35moe.rope.freq_base", 10000000.0),
+        Kv::F32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn qwen35moe_cpu_vk_and_hip_match() {
+    let path = std::env::temp_dir().join(format!("ocak-qwen35moe-synth-{}.gguf", std::process::id()));
+    build_qwen35moe(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    let m = cfg.moe.unwrap();
+    assert!(!m.sigmoid && m.n_ff_shexp == 32 && cfg.is_hybrid);
+
+    let mut cpu_pt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let mut cpu_bt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let a = logits_per_token(&mut cpu_pt);
+    let b = logits_batched(&mut cpu_bt);
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err_cpu = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+    assert!(err_cpu < 1e-5, "qwen35moe CPU batched != per-token (err={err_cpu})");
+
+    verify_vk_and_hip("qwen35moe", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}

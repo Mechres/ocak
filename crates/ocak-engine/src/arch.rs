@@ -26,6 +26,8 @@ pub enum MoeStyle {
     None,
     /// Softmax router with stacked `ffn_{gate,up,down}_exps.weight` (`qwen3moe`, `qwen4exp`).
     Softmax,
+    /// Optional softmax router when `expert_count > 0`, otherwise dense (`mistral3`).
+    SoftmaxOptional,
     /// Sigmoid router with optional `exp_probs_b.bias`, leading dense blocks, and shared experts (`minicpm5_moe`).
     SigmoidShared,
     /// Gemma 4 optional MoE (dual dense + fused `ffn_gate_up_exps.weight` when `expert_count > 0`).
@@ -223,6 +225,17 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         layout: LayerLayout::DeltaNetHybrid,
         moe: MoeStyle::Softmax,
         attn_gate: AttnGateStyle::InterleavedQ,
+        ffn_norm_suffix: "post_attention_norm.weight",
+        use_rope_sections: true,
+        supports_mtp_drafter: true,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 2048,
+        ..ArchSpec::base("qwen35moe")
+    },
+    ArchSpec {
+        layout: LayerLayout::DeltaNetHybrid,
+        moe: MoeStyle::Softmax,
+        attn_gate: AttnGateStyle::InterleavedQ,
         use_rope_sections: true,
         custom_exec: true,
         hip_supported: false,
@@ -258,6 +271,28 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         hip_spills_experts: true,
         moe_vram_reserve_mb: 1024,
         ..ArchSpec::base("minicpm5_moe")
+    },
+    ArchSpec {
+        rope_mode: 0,
+        may_have_post_norms: true,
+        use_rope_sections: true,
+        ..ArchSpec::base("glm4")
+    },
+    ArchSpec {
+        moe: MoeStyle::SigmoidShared,
+        ffn_norm_suffix: "post_attention_norm.weight",
+        use_rope_sections: true,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 1536,
+        ..ArchSpec::base("glm4moe")
+    },
+    ArchSpec {
+        rope_mode: 0,
+        moe: MoeStyle::SoftmaxOptional,
+        use_rope_factors: true,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 2048,
+        ..ArchSpec::base("mistral3")
     },
 ];
 
