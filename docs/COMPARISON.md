@@ -38,11 +38,18 @@ same session. Reproduce with `ci/compare_llamacpp.sh` (one model per invocation)
 | Qwen3.8-27B.i1-Q2_K | 10.12 GiB | 199 | 331 (+67%) | 28.8 | 30.7 (+7%) |
 | RVN-IQ2_S-mtp | 9.14 GiB | 272 | 298 (+10%) | 28.7 | 34.7 (+21%) |
 
-Percentages are ocak relative to llama.cpp. Prefill: ocak is ahead on 6 of 9 models (+6% to +67%), level
-on LFM3 (-3%), and behind on the two small dense models with Q4_K weights, minicpm5 (-15%, the Q4_K prefill
-matmul tiling gap described in [PERFORMANCE.md](PERFORMANCE.md)) and LFM2.5 (-11%). Decode: ahead or level
-(within 5%) on 8 of 9 models; the one loss is minicpm5 (-7%). The hybrid DeltaNet models (Qwen3.x) and the
-2-bit quantizations are where ocak is furthest ahead.
+Percentages are ocak relative to llama.cpp. Prefill: in the v0.6.1 baseline above, ocak was ahead on 6 of 9
+models (+6% to +67%), level on LFM3 (-3%), and behind on the two small dense models with Q4_K weights,
+minicpm5 (-15%) and LFM2.5 (-11%). Decode: ahead or level (within 5%) on 8 of 9 models; the one loss was
+minicpm5 (-7%). The hybrid DeltaNet models (Qwen3.x) and the 2-bit quantizations are where ocak is furthest ahead.
+
+> **Update (2026-12-16, post-`v0.7.5`):** Subsequent Vulkan prefill optimizations (batched `embed_batch`, fused
+> `quant_swiglu_q8` and `add_rms_norm_quant`, `qmm_q8` micro-opts, and large-K split-K tuning) closed the small
+> dense prefill gap on the same RX 6700 XT: `LFM3-1.7B` `pp512` rose from 3886 to **4657–4746 tok/s** (+16–18%
+> vs llama.cpp's 4019, decode 194 vs 184), `LFM2.5-2.6B` from 2723 to **3126–3167 tok/s** (+2.5–3.8% vs 3051,
+> decode 182–184 vs 177), `minicpm5-2b` from 2885 to **3252–3273 tok/s** (~-4% vs 3398, decode 182 vs 191), and
+> `Qwen3.5-4B` from 1948 to **2130–2240 tok/s** (+16–21% vs 1843, decode 106 vs 100). See
+> [BENCHMARKS.md](BENCHMARKS.md) for the full current Vulkan + HIP table.
 
 **VRAM headroom on a 12 GB card.** In v0.6.1 the Qwen3.8-27B Q2_K row read 11.0 tok/s decode (-62%) and was
 not a kernel result: the loader reserved a fixed 2.5 GiB for the KV cache and activations, which a 10.1 GiB

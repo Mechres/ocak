@@ -89,12 +89,13 @@ RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` 
 | Inkling-2-Mini Q4_K_XL (MoE) | 16.4 GiB | 477 | 44 |
 | Qwen3-30B-A3B Q4_K_M (MoE) | 17.3 GiB | 427 | 84 |
 
-Against llama.cpp's Vulkan backend on the same card (same-session numbers, speculative decoding off; see
-[docs/COMPARISON.md](docs/COMPARISON.md)), Ocak's prefill is 6-18% faster on the Qwen3.5-family hybrid
-models (67% on Qwen3.8-27B Q2_K; Qwen3.8-27B IQ2_S: 309 vs 261 tok/s prefill, 37 vs 30 tok/s decode), decode is
-within about 7% either way on small models, and prefill is 3-15% behind on small dense models. On Qwen4-35B-A3B (33.5 GiB, experts
+Against llama.cpp's Vulkan backend on the same card (speculative decoding off; full tables and method in
+[docs/COMPARISON.md](docs/COMPARISON.md)), Ocak's prefill is 16-21% faster on Qwen3.5-family hybrid models
+(67% on Qwen3.8-27B Q2_K; Qwen3.8-27B IQ2_S: 358 vs 261 tok/s prefill, 36 vs 30 tok/s decode) and
+ahead on LFM3 (+16-18%) and LFM2.5 (+2-4%), while MiniCPM5-2B Q4_K_M is within ~4% (3252-3273 vs 3398 tok/s);
+small-model decode is within ±5% (ahead on LFM3, LFM2.5, Qwen3.5-4B; -5% on MiniCPM5-2B). On Qwen4-35B-A3B (33.5 GiB, experts
 split between VRAM and host memory) llama.cpp's best `--n-cpu-moe` settings reach 423 tok/s prefill and 36 tok/s decode, each at a
-different setting, against Ocak's 567 and 76 with no tuning.
+different setting, against Ocak's 567-582 and 76-79 with no tuning.
 
 Smaller Qwen4 quantizations are faster on a 12 GB card (Unsloth's UD-IQ4_XS decodes about 25% faster than Q4_K_M, UD-IQ3_XXS 30% and 2-3x on a smaller VRAM budget); see the table in [docs/COMPARISON.md](docs/COMPARISON.md).
 
