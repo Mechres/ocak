@@ -420,6 +420,33 @@ mod tests {
         assert_eq!(c_all, "Paris");
     }
 
+    #[test]
+    fn mistral_think_brackets_split_in_both_splitters() {
+        // NemoChonk / Mistral [THINK]...[/THINK]
+        assert_eq!(
+            split_reasoning("[THINK]France -> Paris[/THINK]Paris", false),
+            (Some("France -> Paris".into()), "Paris".into())
+        );
+        assert_eq!(split_reasoning("[THINK][/THINK]\nParis", false), (None, "Paris".into()));
+        assert_eq!(
+            split_reasoning("[THINK]still going", false),
+            (Some("still going".into()), String::new())
+        );
+
+        let mut sp = StreamReasoningSplitter::new(false);
+        let (mut r_all, mut c_all) = (String::new(), String::new());
+        for ch in ["[TH", "INK]Step", " 1[/TH", "INK]\nPar", "is"] {
+            let (r, c) = sp.push(ch);
+            r_all.push_str(&r);
+            c_all.push_str(&c);
+        }
+        let (r, c) = sp.flush();
+        r_all.push_str(&r);
+        c_all.push_str(&c);
+        assert_eq!(r_all.trim(), "Step 1");
+        assert_eq!(c_all, "Paris");
+    }
+
     const INKLING_CALL: &str = "<|message_model|><|content_thinking|>Let me look at the directory first.<|end_message|>\
         <|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls -la\"}}<|end_message|>";
 
