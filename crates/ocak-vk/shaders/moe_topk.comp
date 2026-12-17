@@ -4,9 +4,10 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 // MoE router: sigmoid probabilities, top-n_used experts by (probability + optional bias), output
 // in descending order with weights = probability * scale (optionally normalized to sum 1 first).
-// One workgroup per token, one thread per expert (n_exp <= 256): O(n_used) subgroup-max selection
+// One workgroup per token, one thread per expert (n_exp <= 512): O(n_used) subgroup-max selection
 // with exact tie-breaking (lowest index wins, NaN ranks last).
-layout(local_size_x = 256) in;
+// has_bias: 0 = none, 1 = add bias to sigmoid prob ("score"), 2 = add bias to raw logit ("logit").
+layout(local_size_x = 512) in;
 layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
 layout(set = 0, binding = 1) readonly buffer Bias { float bias[]; };
 layout(set = 0, binding = 2) writeonly buffer Ids { uint ids[]; };
@@ -18,11 +19,11 @@ layout(push_constant) uniform PC {
     uint norm_w;
     float scale;
 } pc;
-shared float sp[256];
-shared float wv[16];
-shared uint wi[16];
+shared float sp[512];
+shared float wv[32];
+shared uint wi[32];
 shared uint best_idx;
-shared float sel_p[256];
+shared float sel_p[512];
 void main() {
     uint b = gl_WorkGroupID.y;
     uint e = gl_LocalInvocationID.x;
@@ -32,8 +33,9 @@ void main() {
     float p = 0.0;
     float v = -3.402823466e38;
     if (alive) {
-        p = 1.0 / (1.0 + exp(-logits[lg_off + e]));
-        float bval = p + ((pc.has_bias != 0u) ? bias[e] : 0.0);
+        float lv = logits[lg_off + e];
+        p = 1.0 / (1.0 + exp(-lv));
+        float bval = (pc.has_bias == 2u) ? (lv + bias[e]) : (p + ((pc.has_bias == 1u) ? bias[e] : 0.0));
         v = isnan(bval) ? -3.402823466e38 : bval;
         sp[e] = p;
     }

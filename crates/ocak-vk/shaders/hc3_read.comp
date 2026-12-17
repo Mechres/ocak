@@ -1,0 +1,23 @@
+#version 460
+// Static 3-stream hyper-connection read (NemoChonk):
+// out[tok, i] = w0 * S[tok, 0, i] + w1 * S[tok, 1, i] + w2 * S[tok, 2, i].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer S { float streams[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float out_buf[]; };
+layout(push_constant) uniform PC {
+    uint ne;
+    uint batch;
+    float w0;
+    float w1;
+    float w2;
+} pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (i >= pc.ne || tok >= pc.batch) return;
+    uint sb = tok * 3u * pc.ne + i;
+    out_buf[tok * pc.ne + i] =
+        pc.w0 * streams[sb] +
+        pc.w1 * streams[sb + pc.ne] +
+        pc.w2 * streams[sb + 2u * pc.ne];
+}

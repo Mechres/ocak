@@ -1,0 +1,1173 @@
+//! Vulkan executor for Mistral 5 (`nemochonk`, e.g. NemoChonk-Nano-95B-A7B-Preview).
+//!
+//! Shares `NemoChonkCfg` with `nemochonk_exec.rs` (CPU reference) and reuses `ocak-vk`'s
+//! int8 matmul/matvec, `ssm_conv_silu`, `gdp_step`, `hc3_read`/`hc3_write`, `relu2_clamp`,
+//! `moe_topk` (up to 512 experts), `moe_group`, `qmm_grouped`/`qmv_id_batch`, and `ExpertCache`
+//! for automatic VRAM + host-memory MoE splitting on consumer GPUs (e.g. 12 GB RX 6700 XT).
+
+use std::sync::Arc;
+
+use ocak_cpu::gemv::gemm_serial;
+use ocak_gguf::{GgufFile, TensorInfo};
+use ocak_vk::{Buffer, VkContext, WType};
+use rayon::prelude::*;
+
+use crate::exec::{EngineError, Executor, Out};
+use crate::expert_cache::ExpertCache;
+use crate::nemochonk_exec::{relu2_clamp_scalar, NemoChonkCfg};
+
+const PAGE_TOKENS: usize = 16;
+
+struct WeightBuf {
+    buf: Buffer,
+    ty: WType,
+    k: u32,
+    m: u32,
+}
+
+fn req_t<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineError> {
+    g.tensor(name)
+        .ok_or_else(|| EngineError::Unsupported(format!("nemochonk: missing tensor {name}")))
+}
+
+fn req_f32_vec(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
+    let t = req_t(g, name)?;
+    Ok(g.tensor_to_f32(t))
+}
+
+fn req_arr3(g: &GgufFile, name: &str) -> Result<[f32; 3], EngineError> {
+    let v = req_f32_vec(g, name)?;
+    if v.len() != 3 {
+        return Err(EngineError::Unsupported(format!("{name}: expected 3 floats, got {}", v.len())));
+    }
+    Ok([v[0], v[1], v[2]])
+}
+
+fn req_arr9(g: &GgufFile, name: &str) -> Result<[f32; 9], EngineError> {
+    let v = req_f32_vec(g, name)?;
+    if v.len() != 9 {
+        return Err(EngineError::Unsupported(format!("{name}: expected 9 floats, got {}", v.len())));
+    }
+    Ok([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]])
+}
+
+fn upload_f32(ctx: &Arc<VkContext>, v: &[f32]) -> Result<Buffer, EngineError> {
+    let bytes: &[u8] = bytemuck::cast_slice(v);
+    let buf = ctx
+        .create_device_buffer(bytes.len().max(4) as u64)
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    ctx.upload(&buf, 0, bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
+    Ok(buf)
+}
+
+fn upload_weight(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool) -> Result<WeightBuf, EngineError> {
+    let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+    let raw = g.tensor_data(ti);
+    let buf = if gtt {
+        ctx.create_gtt_buffer_from_slice(raw)
+    } else {
+        match ctx.create_device_buffer(raw.len().max(4) as u64) {
+            Ok(b) => {
+                ctx.upload(&b, 0, raw).map_err(|e| EngineError::Backend(e.to_string()))?;
+                Ok(b)
+            }
+            Err(_) => ctx.create_gtt_buffer_from_slice(raw),
+        }
+    }
+    .map_err(|e| EngineError::Backend(e.to_string()))?;
+    Ok(WeightBuf {
+        buf,
+        ty,
+        k: ti.n_cols() as u32,
+        m: ti.n_rows() as u32,
+    })
+}
+
+fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool) -> Result<(WeightBuf, u64, bool), EngineError> {
+    let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+    let raw = g.tensor_data(ti);
+    let n_exp = ti.ne[2].max(1);
+    let slice_bytes = raw.len() as u64 / n_exp;
+    let (buf, in_gtt) = if gtt {
+        (
+            ctx.create_gtt_buffer_from_slice(raw)
+                .map_err(|e| EngineError::Backend(e.to_string()))?,
+            true,
+        )
+    } else {
+        match ctx.create_device_buffer(raw.len() as u64) {
+            Ok(b) => {
+                ctx.upload(&b, 0, raw).map_err(|e| EngineError::Backend(e.to_string()))?;
+                (b, false)
+            }
+            Err(_) => (
+                ctx.create_gtt_buffer_from_slice(raw)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?,
+                true,
+            ),
+        }
+    };
+    Ok((
+        WeightBuf {
+            buf,
+            ty,
+            k: ti.ne[0] as u32,
+            m: ti.ne[1] as u32,
+        },
+        slice_bytes,
+        in_gtt,
+    ))
+}
+
+#[allow(clippy::large_enum_variant)]
+enum VkMixer {
+    Gdp {
+        wq: WeightBuf,
+        wk: WeightBuf,
+        wv: WeightBuf,
+        wo: WeightBuf,
+        wg: WeightBuf,
+        ssm_conv1d: Buffer,
+        ssm_alpha: WeightBuf,
+        ssm_beta: WeightBuf,
+        ssm_a: Buffer,
+        ssm_dt_b: Buffer,
+        ssm_norm: Buffer,
+        gdp_idx: usize,
+    },
+    Mqa {
+        wq: WeightBuf,
+        wk: WeightBuf,
+        wv: WeightBuf,
+        wo: WeightBuf,
+        mqa_idx: usize,
+    },
+}
+
+enum MoeStorage {
+    Gpu {
+        up_exps: WeightBuf,
+        down_exps: WeightBuf,
+        u_slice: u64,
+        d_slice: u64,
+        in_gtt: bool,
+        cache: Option<ExpertCache>,
+    },
+    /// Overflow layers that exceed VRAM + AMDGPU GTT cap run their 10 active latent experts
+    /// directly from the mmap'd GGUF on CPU (only 3 KiB/token PCIe transfer for 768-dim latent!).
+    Cpu { up_ti: TensorInfo, down_ti: TensorInfo },
+}
+
+#[allow(clippy::large_enum_variant)]
+enum VkFfn {
+    None,
+    Dense {
+        ffn_norm: Buffer,
+        hc_read: [f32; 3],
+        hc_write: [f32; 3],
+        hc_mix: [f32; 9],
+        up: WeightBuf,
+        down: WeightBuf,
+    },
+    Moe {
+        ffn_norm: Buffer,
+        hc_read: [f32; 3],
+        hc_write: [f32; 3],
+        hc_mix: [f32; 9],
+        hc_moe_read: [f32; 3],
+        pre_exp_norm: Buffer,
+        gate_inp: WeightBuf,
+        exp_probs_b: Buffer,
+        latent_down: WeightBuf,
+        latent_up: WeightBuf,
+        routed_norm: Buffer,
+        storage: MoeStorage,
+        up_shexp: WeightBuf,
+        down_shexp: WeightBuf,
+        n_ff_exp: u32,
+    },
+}
+
+struct VkLayer {
+    attn_norm: Buffer,
+    hc_attn_read: [f32; 3],
+    hc_attn_write: [f32; 3],
+    hc_attn_mix: [f32; 9],
+    mixer: VkMixer,
+    ffn: VkFfn,
+}
+
+struct VkScratch {
+    streams: Buffer,
+    tmp: Buffer,
+    cur: Buffer,
+    shortcut: Buffer,
+    upd: Buffer,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    qkv_raw: Buffer,
+    qkv_conv: Buffer,
+    alpha: Buffer,
+    beta: Buffer,
+    gdp_out: Buffer,
+    gdp_gate: Buffer,
+    attn_out: Buffer,
+    ffn_mid: Buffer,
+    r_logits: Buffer,
+    top_ids: Buffer,
+    top_w: Buffer,
+    moe_list: Buffer,
+    cache_ids: Buffer,
+    cache_misses: Buffer,
+    lat_in: Buffer,
+    lat_out: Buffer,
+    e_up: Buffer,
+    e_tmp: Buffer,
+    sh_mid: Buffer,
+    sh_out: Buffer,
+    logits: Buffer,
+    argmax_out: Buffer,
+    pt: Buffer,
+}
+
+pub struct NemoChonkVkExec {
+    g: Arc<GgufFile>,
+    ctx: Arc<VkContext>,
+    cfg: NemoChonkCfg,
+    max_ctx: usize,
+    pb: usize,
+    tok_embd: WeightBuf,
+    output_norm: Buffer,
+    hc_head_read: [f32; 3],
+    output: WeightBuf,
+    layers: Vec<VkLayer>,
+    conv_states: Vec<Buffer>,
+    gdp_states: Vec<Buffer>,
+    kv_caches: Vec<Buffer>,
+    b: VkScratch,
+    last_logits: Vec<f32>,
+    last_hidden: Vec<f32>,
+}
+
+impl NemoChonkVkExec {
+    pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
+        let cfg = NemoChonkCfg::from_gguf(&g)?;
+        let ctx = VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?;
+        let max_ctx = max_ctx.min(cfg.n_ctx).max(1);
+        let pb = std::env::var("OCAK_NEMOCHONK_PB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(256)
+            .clamp(32, 1024);
+
+        // Large untied embedding table goes to GTT (only row-gathered, never multiplied).
+        let embd_ti = req_t(&g, "token_embd.weight")?;
+        let tok_embd = upload_weight(&ctx, &g, embd_ti, embd_ti.n_bytes > (64 << 20))?;
+        let output_norm = upload_f32(&ctx, &req_f32_vec(&g, "output_norm.weight")?)?;
+        let hc_head_read = req_arr3(&g, "hc_head_read.weight")?;
+        let output = upload_weight(&ctx, &g, req_t(&g, "output.weight")?, false)?;
+
+        // Allocate KV caches (8 MQA layers x 1 KV head x 256 dim -> very small) and GDP states first.
+        // 4 * head_dim bytes/pos safely covers both F16 (2*2*hd) and Q8/Q4 KV layouts.
+        let n_pages = max_ctx.div_ceil(PAGE_TOKENS);
+        let kv_per_pos = (4 * cfg.head_dim) as u64;
+        let kv_bytes = (n_pages * PAGE_TOKENS) as u64 * kv_per_pos;
+        let mut kv_caches = Vec::with_capacity(cfg.n_mqa_layers());
+        for _ in 0..cfg.n_mqa_layers() {
+            kv_caches.push(
+                ctx.create_device_buffer(kv_bytes.max(64))
+                    .map_err(|e| EngineError::Backend(e.to_string()))?,
+            );
+        }
+
+        let conv_ch = cfg.gdp_conv_channels();
+        let conv_bytes = ((cfg.ssm_d_conv - 1) * conv_ch * 4) as u64;
+        let state_bytes = (cfg.ssm_n_group * cfg.ssm_v_dim * cfg.ssm_d_state * 4) as u64;
+        let mut conv_states = Vec::with_capacity(cfg.n_gdp_layers());
+        let mut gdp_states = Vec::with_capacity(cfg.n_gdp_layers());
+        for _ in 0..cfg.n_gdp_layers() {
+            conv_states.push(
+                ctx.create_device_buffer(conv_bytes.max(64))
+                    .map_err(|e| EngineError::Backend(e.to_string()))?,
+            );
+            gdp_states.push(
+                ctx.create_device_buffer(state_bytes.max(64))
+                    .map_err(|e| EngineError::Backend(e.to_string()))?,
+            );
+        }
+
+        // Scratch buffers
+        let mk = |n_f32: usize| -> Result<Buffer, EngineError> {
+            ctx.create_device_buffer((n_f32.max(1) * 4) as u64)
+                .map_err(|e| EngineError::Backend(e.to_string()))
+        };
+        let ne = cfg.n_embd;
+        let hd_tot = cfg.ssm_n_group * cfg.ssm_d_state;
+        let hv_tot = cfg.ssm_d_inner;
+        let max_ff = cfg.n_ff.iter().copied().max().unwrap_or(0).max(1);
+        let max_ff_exp = cfg.n_ff_exp.iter().copied().max().unwrap_or(0).max(1);
+        let q_max = (cfg.n_head * cfg.head_dim).max(hd_tot);
+        let k_max = cfg.head_dim.max(hd_tot * cfg.ssm_r);
+        let v_max = cfg.head_dim.max(hv_tot * cfg.ssm_r);
+
+        let pt_vec: Vec<u32> = (0..n_pages as u32).collect();
+        let pt_bytes: &[u8] = bytemuck::cast_slice(&pt_vec);
+        let pt = ctx
+            .create_device_buffer(pt_bytes.len().max(4) as u64)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        ctx.upload(&pt, 0, pt_bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
+
+        let b = VkScratch {
+            streams: mk(pb * 3 * ne)?,
+            tmp: mk(pb * ne)?,
+            cur: mk(pb * ne)?,
+            shortcut: mk(pb * ne)?,
+            upd: mk(pb * ne)?,
+            q: mk(pb * q_max)?,
+            k: mk(pb * k_max)?,
+            v: mk(pb * v_max)?,
+            qkv_raw: mk(pb * conv_ch)?,
+            qkv_conv: mk(pb * conv_ch)?,
+            alpha: mk(pb * cfg.ssm_n_group)?,
+            beta: mk(pb * cfg.ssm_n_group * cfg.ssm_r)?,
+            gdp_out: mk(pb * hv_tot)?,
+            gdp_gate: mk(pb * hv_tot)?,
+            attn_out: mk(pb * cfg.n_head * cfg.head_dim)?,
+            ffn_mid: mk(pb * max_ff)?,
+            r_logits: mk(pb * cfg.n_expert)?,
+            top_ids: mk(pb * cfg.n_used)?,
+            top_w: mk(pb * cfg.n_used)?,
+            moe_list: mk(cfg.n_expert + cfg.n_expert * pb)?,
+            cache_ids: mk(pb * cfg.n_used)?,
+            cache_misses: mk(pb * cfg.n_used * 2)?,
+            lat_in: mk(pb * cfg.moe_latent)?,
+            lat_out: mk(pb * cfg.moe_latent)?,
+            e_up: mk(pb * cfg.n_used * max_ff_exp)?,
+            e_tmp: mk(pb * cfg.n_used * cfg.moe_latent)?,
+            sh_mid: mk(pb * max_ff_exp)?,
+            sh_out: mk(pb * ne)?,
+            logits: mk(cfg.n_vocab)?,
+            argmax_out: mk(4)?,
+            pt,
+        };
+
+        // Upload non-expert layer weights first so we know exact remaining VRAM for MoE experts & caches.
+        let mut moe_layer_indices = Vec::new();
+        for i in 0..cfg.n_layer {
+            if cfg.n_ff_exp[i] > 0 {
+                moe_layer_indices.push(i);
+            }
+        }
+        let exp_bytes_per_layer: u64 = moe_layer_indices
+            .first()
+            .and_then(|&i| {
+                let u = g.tensor(&format!("blk.{i}.ffn_up_exps.weight"))?.n_bytes;
+                let d = g.tensor(&format!("blk.{i}.ffn_down_exps.weight"))?.n_bytes;
+                Some(u + d)
+            })
+            .unwrap_or(0);
+
+        // Read real available VRAM & GTT from sysfs on Linux (so desktop usage and AMDGPU's 16 GiB GTT cap
+        // are respected automatically); fall back to Vulkan device heap size on other platforms.
+        let read_sysfs_u64 = |name: &str| -> Option<u64> {
+            for card in 0..8 {
+                let p = format!("/sys/class/drm/card{card}/device/{name}");
+                if let Ok(s) = std::fs::read_to_string(&p) {
+                    if let Ok(v) = s.trim().parse::<u64>() {
+                        return Some(v);
+                    }
+                }
+            }
+            None
+        };
+        let free_vram = match (read_sysfs_u64("mem_info_vram_total"), read_sysfs_u64("mem_info_vram_used")) {
+            (Some(tot), Some(used)) => tot.saturating_sub(used),
+            _ => ctx.vram_bytes(),
+        };
+        let free_gtt = match (read_sysfs_u64("mem_info_gtt_total"), read_sysfs_u64("mem_info_gtt_used")) {
+            (Some(tot), Some(used)) => tot.saturating_sub(used),
+            _ => 16u64 << 30,
+        };
+        let reserve: u64 = std::env::var("OCAK_VRAM_RESERVE_MB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 20;
+        let gtt_reserve: u64 = 1536u64 << 20; // keep 1.5 GiB GTT headroom for command submission & staging
+        let mut trunk_non_exp: u64 = 0;
+        for i in 0..cfg.n_layer {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            for s in [
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_output.weight",
+                "attn_gate.weight",
+                "ssm_alpha.weight",
+                "ssm_beta.weight",
+                "ffn_up.weight",
+                "ffn_down.weight",
+                "ffn_gate_inp.weight",
+                "ffn_latent_down.weight",
+                "ffn_latent_up.weight",
+                "ffn_up_shexp.weight",
+                "ffn_down_shexp.weight",
+            ] {
+                if let Some(t) = g.tensor(&p(s)) {
+                    trunk_non_exp += t.n_bytes;
+                }
+            }
+        }
+        let exp_budget = free_vram.saturating_sub(reserve).saturating_sub(trunk_non_exp);
+        let gtt_budget = free_gtt.saturating_sub(gtt_reserve);
+        let n_moe = moe_layer_indices.len();
+        let resident_moe = exp_budget
+            .checked_div(exp_bytes_per_layer)
+            .map_or(n_moe, |v| (v as usize).min(n_moe));
+        let max_gtt_moe = gtt_budget.checked_div(exp_bytes_per_layer).map_or(n_moe, |v| v as usize);
+        let gtt_moe = n_moe.saturating_sub(resident_moe).min(max_gtt_moe);
+        let cpu_moe = n_moe.saturating_sub(resident_moe + gtt_moe);
+        // Spend leftover VRAM budget on per-layer ExpertCache LRU slots for GTT MoE layers.
+        let leftover = exp_budget.saturating_sub(resident_moe as u64 * exp_bytes_per_layer);
+        let per_exp_bytes = if cfg.n_expert > 0 {
+            exp_bytes_per_layer / cfg.n_expert as u64
+        } else {
+            0
+        };
+        let cache_slots: usize = if gtt_moe > 0 && per_exp_bytes > 0 {
+            ((leftover / gtt_moe as u64 / per_exp_bytes) as usize).min(cfg.n_expert)
+        } else {
+            0
+        };
+        eprintln!(
+            "ocak: nemochonk vk: {} layers ({} GDP, {} MQA, {} MoE: {} VRAM + {} GTT [{} LRU slots/layer] + {} CPU-mmap), max_ctx={}, pb={}",
+            cfg.n_layer,
+            cfg.n_gdp_layers(),
+            cfg.n_mqa_layers(),
+            n_moe,
+            resident_moe,
+            gtt_moe,
+            cache_slots,
+            cpu_moe,
+            max_ctx,
+            pb
+        );
+
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        let mut gdp_idx = 0usize;
+        let mut mqa_idx = 0usize;
+        let mut moe_seen = 0usize;
+
+        for i in 0..cfg.n_layer {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let attn_norm = upload_f32(&ctx, &req_f32_vec(&g, &p("attn_norm.weight"))?)?;
+            let hc_attn_read = req_arr3(&g, &p("hc_attn_read.weight"))?;
+            let hc_attn_write = req_arr3(&g, &p("hc_attn_write.weight"))?;
+            let hc_attn_mix = req_arr9(&g, &p("hc_attn_mix.weight"))?;
+
+            let mixer = if cfg.is_recr(i) {
+                let ssm_a_vec = g
+                    .tensor(&p("ssm_a.weight"))
+                    .or_else(|| g.tensor(&p("ssm_a")))
+                    .map(|ti| g.tensor_to_f32(ti))
+                    .ok_or_else(|| EngineError::Unsupported(format!("missing {}", p("ssm_a"))))?;
+                let m = VkMixer::Gdp {
+                    wq: upload_weight(&ctx, &g, req_t(&g, &p("attn_q.weight"))?, false)?,
+                    wk: upload_weight(&ctx, &g, req_t(&g, &p("attn_k.weight"))?, false)?,
+                    wv: upload_weight(&ctx, &g, req_t(&g, &p("attn_v.weight"))?, false)?,
+                    wo: upload_weight(&ctx, &g, req_t(&g, &p("attn_output.weight"))?, false)?,
+                    wg: upload_weight(&ctx, &g, req_t(&g, &p("attn_gate.weight"))?, false)?,
+                    ssm_conv1d: upload_f32(&ctx, &req_f32_vec(&g, &p("ssm_conv1d.weight"))?)?,
+                    ssm_alpha: upload_weight(&ctx, &g, req_t(&g, &p("ssm_alpha.weight"))?, false)?,
+                    ssm_beta: upload_weight(&ctx, &g, req_t(&g, &p("ssm_beta.weight"))?, false)?,
+                    ssm_a: upload_f32(&ctx, &ssm_a_vec)?,
+                    ssm_dt_b: upload_f32(&ctx, &req_f32_vec(&g, &p("ssm_dt.bias"))?)?,
+                    ssm_norm: upload_f32(&ctx, &req_f32_vec(&g, &p("ssm_norm.weight"))?)?,
+                    gdp_idx,
+                };
+                gdp_idx += 1;
+                m
+            } else {
+                let m = VkMixer::Mqa {
+                    wq: upload_weight(&ctx, &g, req_t(&g, &p("attn_q.weight"))?, false)?,
+                    wk: upload_weight(&ctx, &g, req_t(&g, &p("attn_k.weight"))?, false)?,
+                    wv: upload_weight(&ctx, &g, req_t(&g, &p("attn_v.weight"))?, false)?,
+                    wo: upload_weight(&ctx, &g, req_t(&g, &p("attn_output.weight"))?, false)?,
+                    mqa_idx,
+                };
+                mqa_idx += 1;
+                m
+            };
+
+            let ffn = if cfg.n_ff[i] == 0 && cfg.n_ff_exp[i] == 0 {
+                VkFfn::None
+            } else if cfg.n_ff_exp[i] == 0 {
+                VkFfn::Dense {
+                    ffn_norm: upload_f32(&ctx, &req_f32_vec(&g, &p("ffn_norm.weight"))?)?,
+                    hc_read: req_arr3(&g, &p("hc_ffn_read.weight"))?,
+                    hc_write: req_arr3(&g, &p("hc_ffn_write.weight"))?,
+                    hc_mix: req_arr9(&g, &p("hc_ffn_mix.weight"))?,
+                    up: upload_weight(&ctx, &g, req_t(&g, &p("ffn_up.weight"))?, false)?,
+                    down: upload_weight(&ctx, &g, req_t(&g, &p("ffn_down.weight"))?, false)?,
+                }
+            } else {
+                let idx_moe = moe_seen;
+                moe_seen += 1;
+                let storage = if idx_moe >= resident_moe + gtt_moe {
+                    MoeStorage::Cpu {
+                        up_ti: req_t(&g, &p("ffn_up_exps.weight"))?.clone(),
+                        down_ti: req_t(&g, &p("ffn_down_exps.weight"))?.clone(),
+                    }
+                } else {
+                    let gtt = idx_moe >= resident_moe;
+                    let (up_exps, u_slice, u_gtt) = upload_experts(&ctx, &g, req_t(&g, &p("ffn_up_exps.weight"))?, gtt)?;
+                    let (down_exps, d_slice, d_gtt) = upload_experts(&ctx, &g, req_t(&g, &p("ffn_down_exps.weight"))?, gtt)?;
+                    let in_gtt = u_gtt || d_gtt;
+                    let cache = if in_gtt && cache_slots >= cfg.n_used {
+                        ExpertCache::new(&ctx, &[u_slice, d_slice], cfg.n_expert, cache_slots)
+                    } else {
+                        None
+                    };
+                    MoeStorage::Gpu {
+                        up_exps,
+                        down_exps,
+                        u_slice,
+                        d_slice,
+                        in_gtt,
+                        cache,
+                    }
+                };
+                VkFfn::Moe {
+                    ffn_norm: upload_f32(&ctx, &req_f32_vec(&g, &p("ffn_norm.weight"))?)?,
+                    hc_read: req_arr3(&g, &p("hc_ffn_read.weight"))?,
+                    hc_write: req_arr3(&g, &p("hc_ffn_write.weight"))?,
+                    hc_mix: req_arr9(&g, &p("hc_ffn_mix.weight"))?,
+                    hc_moe_read: req_arr3(&g, &p("hc_moe_read.weight"))?,
+                    pre_exp_norm: upload_f32(&ctx, &req_f32_vec(&g, &p("ffn_pre_exp_norm.weight"))?)?,
+                    gate_inp: upload_weight(&ctx, &g, req_t(&g, &p("ffn_gate_inp.weight"))?, false)?,
+                    exp_probs_b: upload_f32(&ctx, &req_f32_vec(&g, &p("exp_probs_b.bias"))?)?,
+                    latent_down: upload_weight(&ctx, &g, req_t(&g, &p("ffn_latent_down.weight"))?, false)?,
+                    latent_up: upload_weight(&ctx, &g, req_t(&g, &p("ffn_latent_up.weight"))?, false)?,
+                    routed_norm: upload_f32(&ctx, &req_f32_vec(&g, &p("ffn_routed_norm.weight"))?)?,
+                    storage,
+                    up_shexp: upload_weight(&ctx, &g, req_t(&g, &p("ffn_up_shexp.weight"))?, false)?,
+                    down_shexp: upload_weight(&ctx, &g, req_t(&g, &p("ffn_down_shexp.weight"))?, false)?,
+                    n_ff_exp: cfg.n_ff_exp[i] as u32,
+                }
+            };
+
+            layers.push(VkLayer {
+                attn_norm,
+                hc_attn_read,
+                hc_attn_write,
+                hc_attn_mix,
+                mixer,
+                ffn,
+            });
+        }
+
+        let mut exec = Self {
+            g,
+            ctx,
+            last_logits: vec![0.0; cfg.n_vocab],
+            last_hidden: vec![0.0; cfg.n_embd],
+            cfg,
+            max_ctx,
+            pb,
+            tok_embd,
+            output_norm,
+            hc_head_read,
+            output,
+            layers,
+            conv_states,
+            gdp_states,
+            kv_caches,
+            b,
+        };
+        exec.reset_recurrent()?;
+        Ok(exec)
+    }
+
+    fn record_proj(rec: &mut ocak_vk::Recorder<'_>, w: &WeightBuf, x: &Buffer, y: &Buffer, y_off: u64, bt: u32) {
+        if bt == 1 {
+            rec.qmv(w.ty, &w.buf, 0, x, 0, y, y_off, w.k, w.m);
+        } else {
+            rec.qmm(w.ty, &w.buf, 0, x, 0, y, y_off, w.k, w.m, bt);
+        }
+    }
+
+    fn run_chunk(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        want_logits: bool,
+        want_hidden: bool,
+        argmax: bool,
+    ) -> Result<Option<u32>, EngineError> {
+        let bt = tokens.len() as u32;
+        if bt == 0 {
+            return Ok(None);
+        }
+        if pos0 + tokens.len() > self.max_ctx {
+            return Err(EngineError::Context(format!(
+                "pos {} >= max_ctx {}",
+                pos0 + tokens.len() - 1,
+                self.max_ctx
+            )));
+        }
+
+        let ne = self.cfg.n_embd as u32;
+        let eps = self.cfg.eps;
+        let hd_tot = (self.cfg.ssm_n_group * self.cfg.ssm_d_state) as u32;
+        let hv_tot = self.cfg.ssm_d_inner as u32;
+        let r_steps = self.cfg.ssm_r as u32;
+        let conv_ch = self.cfg.gdp_conv_channels() as u32;
+        let k_conv = self.cfg.ssm_d_conv as u32;
+        let n_exp = self.cfg.n_expert as u32;
+        let n_used = self.cfg.n_used as u32;
+        let ld = self.cfg.moe_latent as u32;
+        let bias_mode = if self.cfg.router_bias_on_logits { 2u32 } else { 1u32 };
+
+        let mut rec = self.ctx.begin();
+        rec.set_defer_barriers(true);
+
+        // 1. Embed tokens into `cur` and replicate across the 3 streams.
+        rec.embed_batch(self.tok_embd.ty, &self.tok_embd.buf, tokens, &self.b.cur, 0, ne);
+        rec.barrier();
+        for t in 0..bt {
+            let src_off = (t * ne) as u64;
+            for s in 0..3u32 {
+                rec.copy(&self.b.cur, src_off, &self.b.streams, ((t * 3 + s) * ne) as u64, ne);
+            }
+        }
+        rec.barrier();
+
+        for li in 0..self.cfg.n_layer {
+            let l = &self.layers[li];
+            rec.hc3_read(&self.b.streams, &self.b.tmp, ne, bt, l.hc_attn_read);
+            rec.barrier();
+            rec.rms_norm_batch(&self.b.tmp, 0, &l.attn_norm, 0, &self.b.cur, 0, ne, eps, bt);
+            rec.barrier();
+
+            if let VkFfn::Moe {
+                hc_moe_read, pre_exp_norm, ..
+            } = &l.ffn
+            {
+                rec.hc3_read(&self.b.streams, &self.b.tmp, ne, bt, *hc_moe_read);
+                rec.barrier();
+                rec.rms_norm_batch(&self.b.tmp, 0, pre_exp_norm, 0, &self.b.shortcut, 0, ne, eps, bt);
+                rec.barrier();
+            }
+
+            match &l.mixer {
+                VkMixer::Gdp {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    wg,
+                    ssm_conv1d,
+                    ssm_alpha,
+                    ssm_beta,
+                    ssm_a,
+                    ssm_dt_b,
+                    ssm_norm,
+                    gdp_idx,
+                } => {
+                    if bt == 1 {
+                        rec.qmv(wq.ty, &wq.buf, 0, &self.b.cur, 0, &self.b.qkv_raw, 0, wq.k, wq.m);
+                        rec.qmv(wk.ty, &wk.buf, 0, &self.b.cur, 0, &self.b.qkv_raw, hd_tot as u64, wk.k, wk.m);
+                        rec.qmv(
+                            wv.ty,
+                            &wv.buf,
+                            0,
+                            &self.b.cur,
+                            0,
+                            &self.b.qkv_raw,
+                            (hd_tot * (1 + r_steps)) as u64,
+                            wv.k,
+                            wv.m,
+                        );
+                    } else {
+                        rec.qmm(wq.ty, &wq.buf, 0, &self.b.cur, 0, &self.b.q, 0, wq.k, wq.m, bt);
+                        rec.qmm(wk.ty, &wk.buf, 0, &self.b.cur, 0, &self.b.k, 0, wk.k, wk.m, bt);
+                        rec.qmm(wv.ty, &wv.buf, 0, &self.b.cur, 0, &self.b.v, 0, wv.k, wv.m, bt);
+                    }
+                    Self::record_proj(&mut rec, ssm_alpha, &self.b.cur, &self.b.alpha, 0, bt);
+                    Self::record_proj(&mut rec, ssm_beta, &self.b.cur, &self.b.beta, 0, bt);
+                    Self::record_proj(&mut rec, wg, &self.b.cur, &self.b.gdp_gate, 0, bt);
+                    rec.barrier();
+
+                    if bt > 1 {
+                        for t in 0..bt {
+                            let dst = (t * conv_ch) as u64;
+                            rec.copy(&self.b.q, (t * hd_tot) as u64, &self.b.qkv_raw, dst, hd_tot);
+                            rec.copy(
+                                &self.b.k,
+                                (t * hd_tot * r_steps) as u64,
+                                &self.b.qkv_raw,
+                                dst + hd_tot as u64,
+                                hd_tot * r_steps,
+                            );
+                            rec.copy(
+                                &self.b.v,
+                                (t * hv_tot * r_steps) as u64,
+                                &self.b.qkv_raw,
+                                dst + (hd_tot * (1 + r_steps)) as u64,
+                                hv_tot * r_steps,
+                            );
+                        }
+                        rec.barrier();
+                    }
+
+                    rec.ssm_conv_silu_batch(
+                        &self.b.qkv_raw,
+                        ssm_conv1d,
+                        &self.conv_states[*gdp_idx],
+                        &self.b.qkv_conv,
+                        conv_ch,
+                        k_conv,
+                        bt,
+                    );
+                    rec.barrier();
+                    rec.gdp_step(
+                        &self.b.qkv_conv,
+                        &self.b.alpha,
+                        &self.b.beta,
+                        ssm_dt_b,
+                        ssm_a,
+                        &self.gdp_states[*gdp_idx],
+                        &self.b.gdp_out,
+                        self.cfg.ssm_n_group as u32,
+                        self.cfg.ssm_d_state as u32,
+                        self.cfg.ssm_v_dim as u32,
+                        r_steps,
+                        1e-6,
+                        self.cfg.ssm_decay_min,
+                        bt,
+                    );
+                    rec.barrier();
+                    // out = rms_norm_per_head(out * silu(gate)) * ssm_norm
+                    rec.swiglu(&self.b.gdp_gate, 0, &self.b.gdp_out, 0, &self.b.gdp_out, 0, bt * hv_tot);
+                    rec.barrier();
+                    rec.rms_norm_groups_io(
+                        &self.b.gdp_out,
+                        0,
+                        hv_tot,
+                        ssm_norm,
+                        0,
+                        &self.b.gdp_gate,
+                        0,
+                        hv_tot,
+                        self.cfg.ssm_v_dim as u32,
+                        eps,
+                        bt,
+                        self.cfg.ssm_n_group as u32,
+                    );
+                    rec.barrier();
+                    Self::record_proj(&mut rec, wo, &self.b.gdp_gate, &self.b.upd, 0, bt);
+                    rec.barrier();
+                }
+                VkMixer::Mqa { wq, wk, wv, wo, mqa_idx } => {
+                    Self::record_proj(&mut rec, wq, &self.b.cur, &self.b.q, 0, bt);
+                    Self::record_proj(&mut rec, wk, &self.b.cur, &self.b.k, 0, bt);
+                    Self::record_proj(&mut rec, wv, &self.b.cur, &self.b.v, 0, bt);
+                    rec.barrier();
+                    let kv = &self.kv_caches[*mqa_idx];
+                    let hd = self.cfg.head_dim as u32;
+                    let nh = self.cfg.n_head as u32;
+                    if bt == 1 {
+                        rec.kv_write(&self.b.k, 0, &self.b.v, 0, kv, 0, &self.b.pt, 0, pos0 as u32, hd, hd);
+                    } else {
+                        rec.kv_write_batch(&self.b.k, 0, &self.b.v, 0, kv, 0, &self.b.pt, 0, pos0 as u32, hd, hd, bt);
+                    }
+                    rec.barrier();
+                    if bt == 1 {
+                        rec.attention_swa(&self.b.q, 0, kv, 0, &self.b.pt, 0, &self.b.attn_out, 0, nh, 1, hd, pos0 as u32, 0);
+                    } else {
+                        rec.attention_prefill(
+                            &self.b.q,
+                            0,
+                            kv,
+                            0,
+                            &self.b.pt,
+                            0,
+                            &self.b.attn_out,
+                            0,
+                            nh,
+                            1,
+                            hd,
+                            pos0 as u32,
+                            0,
+                            bt,
+                        );
+                    }
+                    rec.barrier();
+                    Self::record_proj(&mut rec, wo, &self.b.attn_out, &self.b.upd, 0, bt);
+                    rec.barrier();
+                }
+            }
+
+            rec.hc3_write(&self.b.streams, &self.b.upd, ne, bt, l.hc_attn_mix, l.hc_attn_write);
+            rec.barrier();
+
+            match &l.ffn {
+                VkFfn::None => {}
+                VkFfn::Dense {
+                    ffn_norm,
+                    hc_read,
+                    hc_write,
+                    hc_mix,
+                    up,
+                    down,
+                } => {
+                    rec.hc3_read(&self.b.streams, &self.b.tmp, ne, bt, *hc_read);
+                    rec.barrier();
+                    rec.rms_norm_batch(&self.b.tmp, 0, ffn_norm, 0, &self.b.cur, 0, ne, eps, bt);
+                    rec.barrier();
+                    Self::record_proj(&mut rec, up, &self.b.cur, &self.b.ffn_mid, 0, bt);
+                    rec.barrier();
+                    rec.relu2_clamp(&self.b.ffn_mid, 0, &self.b.ffn_mid, 0, bt * up.m, self.cfg.relu_clamp);
+                    rec.barrier();
+                    Self::record_proj(&mut rec, down, &self.b.ffn_mid, &self.b.upd, 0, bt);
+                    rec.barrier();
+                    rec.hc3_write(&self.b.streams, &self.b.upd, ne, bt, *hc_mix, *hc_write);
+                    rec.barrier();
+                }
+                VkFfn::Moe {
+                    ffn_norm,
+                    hc_read,
+                    hc_write,
+                    hc_mix,
+                    gate_inp,
+                    exp_probs_b,
+                    latent_down,
+                    latent_up,
+                    routed_norm,
+                    storage,
+                    up_shexp,
+                    down_shexp,
+                    n_ff_exp,
+                    ..
+                } => {
+                    rec.hc3_read(&self.b.streams, &self.b.tmp, ne, bt, *hc_read);
+                    rec.barrier();
+                    rec.rms_norm_batch(&self.b.tmp, 0, ffn_norm, 0, &self.b.cur, 0, ne, eps, bt);
+                    rec.barrier();
+
+                    // Router + latent down on shortcut, shared expert up on cur
+                    Self::record_proj(&mut rec, gate_inp, &self.b.shortcut, &self.b.r_logits, 0, bt);
+                    Self::record_proj(&mut rec, latent_down, &self.b.shortcut, &self.b.lat_in, 0, bt);
+                    Self::record_proj(&mut rec, up_shexp, &self.b.cur, &self.b.sh_mid, 0, bt);
+                    rec.barrier();
+
+                    rec.moe_topk_batch_mode(
+                        &self.b.r_logits,
+                        exp_probs_b,
+                        &self.b.top_ids,
+                        &self.b.top_w,
+                        n_exp,
+                        n_used,
+                        bias_mode,
+                        self.cfg.exp_norm,
+                        self.cfg.exp_scale,
+                        bt,
+                    );
+                    rec.relu2_clamp(&self.b.sh_mid, 0, &self.b.sh_mid, 0, bt * up_shexp.m, self.cfg.relu_clamp);
+                    rec.barrier();
+                    Self::record_proj(&mut rec, down_shexp, &self.b.sh_mid, &self.b.sh_out, 0, bt);
+
+                    match storage {
+                        MoeStorage::Gpu {
+                            up_exps,
+                            down_exps,
+                            u_slice,
+                            d_slice,
+                            in_gtt,
+                            cache,
+                        } => {
+                            let use_grouped = bt >= 8;
+                            if use_grouped {
+                                rec.moe_group(&self.b.top_ids, &self.b.moe_list, bt * n_used, n_exp, bt);
+                                rec.barrier();
+                                let list = Some(&self.b.moe_list);
+                                rec.qmm_grouped(
+                                    up_exps.ty,
+                                    &up_exps.buf,
+                                    0,
+                                    *u_slice,
+                                    &self.b.lat_in,
+                                    0,
+                                    ld,
+                                    n_used,
+                                    bt,
+                                    &self.b.e_up,
+                                    0,
+                                    up_exps.k,
+                                    up_exps.m,
+                                    n_exp,
+                                    list,
+                                    bt,
+                                );
+                                rec.barrier();
+                                rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * *n_ff_exp, self.cfg.relu_clamp);
+                                rec.barrier();
+                                rec.qmm_grouped(
+                                    down_exps.ty,
+                                    &down_exps.buf,
+                                    0,
+                                    *d_slice,
+                                    &self.b.e_up,
+                                    0,
+                                    *n_ff_exp,
+                                    1,
+                                    bt * n_used,
+                                    &self.b.e_tmp,
+                                    0,
+                                    down_exps.k,
+                                    down_exps.m,
+                                    n_exp,
+                                    list,
+                                    bt,
+                                );
+                            } else {
+                                let cached = cache.as_ref().filter(|_| *in_gtt && (bt * n_used) <= 32);
+                                let (ids, wu, wd) = if let Some(c) = cached {
+                                    let srcs = [&up_exps.buf, &down_exps.buf];
+                                    let sizes = [*u_slice, *d_slice];
+                                    c.record(
+                                        &mut rec,
+                                        &self.b.top_ids,
+                                        &self.b.cache_ids,
+                                        &self.b.cache_misses,
+                                        bt * n_used,
+                                        n_exp,
+                                        &srcs,
+                                        &sizes,
+                                    );
+                                    (&self.b.cache_ids, &c.bufs[0], &c.bufs[1])
+                                } else {
+                                    (&self.b.top_ids, &up_exps.buf, &down_exps.buf)
+                                };
+                                for t in 0..bt {
+                                    rec.qmv_id_batch(
+                                        up_exps.ty,
+                                        wu,
+                                        ids,
+                                        t * n_used,
+                                        n_used,
+                                        &self.b.lat_in,
+                                        (t * ld) as u64,
+                                        0,
+                                        &self.b.e_up,
+                                        (t * n_used * *n_ff_exp) as u64,
+                                        up_exps.k,
+                                        up_exps.m,
+                                        *u_slice,
+                                    );
+                                }
+                                rec.barrier();
+                                rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * *n_ff_exp, self.cfg.relu_clamp);
+                                rec.barrier();
+                                for t in 0..bt {
+                                    rec.qmv_id_batch(
+                                        down_exps.ty,
+                                        wd,
+                                        ids,
+                                        t * n_used,
+                                        n_used,
+                                        &self.b.e_up,
+                                        (t * n_used * *n_ff_exp) as u64,
+                                        *n_ff_exp,
+                                        &self.b.e_tmp,
+                                        (t * n_used * ld) as u64,
+                                        down_exps.k,
+                                        down_exps.m,
+                                        *d_slice,
+                                    );
+                                }
+                            }
+                            rec.barrier();
+                            rec.add_scaled_id_tokens(&self.b.lat_out, 0, &self.b.e_tmp, 0, &self.b.top_w, ld, 0, n_used, true, bt);
+                            rec.barrier();
+                        }
+                        MoeStorage::Cpu { up_ti, down_ti } => {
+                            rec.barrier();
+                            rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+                            let n_tok = bt as usize;
+                            let nu = n_used as usize;
+                            let ld_u = ld as usize;
+                            let ffe = *n_ff_exp as usize;
+                            let mut ids = vec![0u32; n_tok * nu];
+                            let mut ws = vec![0.0f32; n_tok * nu];
+                            let mut lat_in = vec![0.0f32; n_tok * ld_u];
+                            self.ctx
+                                .download(&self.b.top_ids, 0, bytemuck::cast_slice_mut(&mut ids))
+                                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                            self.ctx
+                                .download(&self.b.top_w, 0, bytemuck::cast_slice_mut(&mut ws))
+                                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                            self.ctx
+                                .download(&self.b.lat_in, 0, bytemuck::cast_slice_mut(&mut lat_in))
+                                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                            let ud = self.g.tensor_data(up_ti);
+                            let dd = self.g.tensor_data(down_ti);
+                            let u_sl = ud.len() / self.cfg.n_expert;
+                            let d_sl = dd.len() / self.cfg.n_expert;
+                            let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); self.cfg.n_expert];
+                            for t in 0..n_tok {
+                                for k in 0..nu {
+                                    let e = ids[t * nu + k] as usize;
+                                    if e < self.cfg.n_expert {
+                                        groups[e].push((t, ws[t * nu + k]));
+                                    }
+                                }
+                            }
+                            let relu_clamp = self.cfg.relu_clamp;
+                            let active: Vec<(usize, Vec<(usize, f32)>)> =
+                                groups.into_iter().enumerate().filter(|(_, p)| !p.is_empty()).collect();
+                            let partials: Vec<(Vec<(usize, f32)>, Vec<f32>)> = active
+                                .into_par_iter()
+                                .map(|(e, pairs)| {
+                                    let n_e = pairs.len();
+                                    let mut xs = Vec::with_capacity(n_e * ld_u);
+                                    for &(t, _) in &pairs {
+                                        xs.extend_from_slice(&lat_in[t * ld_u..(t + 1) * ld_u]);
+                                    }
+                                    let mut eu = vec![0.0f32; n_e * ffe];
+                                    let mut ed = vec![0.0f32; n_e * ld_u];
+                                    gemm_serial(up_ti.ty, &ud[e * u_sl..(e + 1) * u_sl], &xs, &mut eu, ld_u, ffe, n_e);
+                                    for v in &mut eu {
+                                        *v = relu2_clamp_scalar(*v, relu_clamp);
+                                    }
+                                    gemm_serial(down_ti.ty, &dd[e * d_sl..(e + 1) * d_sl], &eu, &mut ed, ffe, ld_u, n_e);
+                                    (pairs, ed)
+                                })
+                                .collect();
+                            let mut lat_out = vec![0.0f32; n_tok * ld_u];
+                            for (pairs, ed) in partials {
+                                for (j, &(t, w)) in pairs.iter().enumerate() {
+                                    let o_row = &mut lat_out[t * ld_u..(t + 1) * ld_u];
+                                    let e_row = &ed[j * ld_u..(j + 1) * ld_u];
+                                    for i in 0..ld_u {
+                                        o_row[i] += w * e_row[i];
+                                    }
+                                }
+                            }
+                            self.ctx
+                                .upload(&self.b.lat_out, 0, bytemuck::cast_slice(&lat_out))
+                                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                            rec = self.ctx.begin();
+                            rec.set_defer_barriers(true);
+                        }
+                    }
+                    rec.rms_norm_batch(&self.b.lat_out, 0, routed_norm, 0, &self.b.lat_in, 0, ld, eps, bt);
+                    rec.barrier();
+                    Self::record_proj(&mut rec, latent_up, &self.b.lat_in, &self.b.upd, 0, bt);
+                    rec.barrier();
+                    rec.add(&self.b.upd, 0, &self.b.sh_out, 0, bt * ne);
+                    rec.barrier();
+                    rec.hc3_write(&self.b.streams, &self.b.upd, ne, bt, *hc_mix, *hc_write);
+                    rec.barrier();
+                }
+            }
+        }
+
+        // Final readout for the last token in the chunk.
+        let last_off = ((bt - 1) * ne) as u64;
+        if want_logits || want_hidden || argmax {
+            rec.hc3_read(&self.b.streams, &self.b.tmp, ne, bt, self.hc_head_read);
+            rec.barrier();
+            rec.rms_norm(&self.b.tmp, last_off, &self.output_norm, 0, &self.b.cur, 0, ne, eps);
+            rec.barrier();
+            if want_logits || argmax {
+                rec.qmv(
+                    self.output.ty,
+                    &self.output.buf,
+                    0,
+                    &self.b.cur,
+                    0,
+                    &self.b.logits,
+                    0,
+                    ne,
+                    self.cfg.n_vocab as u32,
+                );
+                rec.barrier();
+            }
+            if argmax {
+                rec.argmax(&self.b.logits, 0, &self.b.argmax_out, self.cfg.n_vocab as u32);
+                rec.barrier();
+            }
+        }
+
+        rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+
+        if want_hidden {
+            self.ctx
+                .download(&self.b.cur, 0, bytemuck::cast_slice_mut(&mut self.last_hidden))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
+        if want_logits {
+            self.ctx
+                .download(&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.last_logits))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
+        if argmax {
+            let mut id = [0u32; 1];
+            self.ctx
+                .download(&self.b.argmax_out, 0, bytemuck::cast_slice_mut(&mut id))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            return Ok(Some(id[0]));
+        }
+        Ok(None)
+    }
+}
+
+impl Executor for NemoChonkVkExec {
+    fn name(&self) -> String {
+        format!("vulkan (nemochonk, {})", self.ctx.device_name())
+    }
+
+    fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        let conv_zero = vec![0u8; (self.cfg.ssm_d_conv - 1) * self.cfg.gdp_conv_channels() * 4];
+        let state_zero = vec![0u8; self.cfg.ssm_n_group * self.cfg.ssm_v_dim * self.cfg.ssm_d_state * 4];
+        for b in &self.conv_states {
+            self.ctx.upload(b, 0, &conv_zero).map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
+        for b in &self.gdp_states {
+            self.ctx
+                .upload(b, 0, &state_zero)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        self.run_chunk(&[token], pos, out.logits, out.hidden, false)?;
+        Ok(())
+    }
+
+    fn forward_argmax(&mut self, token: u32, pos: usize, _page_table: &[u32]) -> Result<Option<u32>, EngineError> {
+        self.run_chunk(&[token], pos, false, false, true)
+    }
+
+    fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let end = (off + self.pb).min(tokens.len());
+            let is_last = end == tokens.len();
+            self.run_chunk(&tokens[off..end], pos0 + off, is_last && out.logits, is_last && out.hidden, false)?;
+            off = end;
+        }
+        Ok(())
+    }
+
+    fn logits(&self) -> &[f32] {
+        &self.last_logits
+    }
+
+    fn hidden(&self) -> &[f32] {
+        &self.last_hidden
+    }
+}

@@ -711,11 +711,17 @@ impl ModelConfig {
                 Some(m) if !m.gemma4 && m.leading_dense == 0 => m.n_used * m.n_ff_exp,
                 _ => match req("feed_forward_length") {
                     Ok(v) => v as usize,
-                    // Per-layer widths (Gemma 4 E-models): the widest FFN sizes the scratch buffers.
-                    Err(e) => (0..n_layer_phys)
-                        .filter_map(|i| g.tensor(&format!("blk.{i}.ffn_gate.weight")))
-                        .map(|t| t.ne[1] as usize)
-                        .max()
+                    // Per-layer widths (Gemma 4 E-models, NemoChonk): the widest FFN sizes the scratch buffers.
+                    Err(e) => g
+                        .ints(&format!("{arch}.feed_forward_length"))
+                        .and_then(|a| a.iter().copied().max())
+                        .map(|v| v.max(0) as usize)
+                        .or_else(|| {
+                            (0..n_layer_phys)
+                                .filter_map(|i| g.tensor(&format!("blk.{i}.ffn_gate.weight")))
+                                .map(|t| t.ne[1] as usize)
+                                .max()
+                        })
                         .ok_or(e)?,
                 },
             },

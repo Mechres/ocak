@@ -294,6 +294,13 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         moe_vram_reserve_mb: 2048,
         ..ArchSpec::base("mistral3")
     },
+    ArchSpec {
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        allows_custom_rope_scaling: true,
+        ..ArchSpec::base("nemochonk")
+    },
 ];
 
 /// Look up the static `ArchSpec` for a GGUF `general.architecture` string.

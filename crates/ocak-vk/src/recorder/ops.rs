@@ -1643,4 +1643,93 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
+
+    /// Soft-capped squared ReLU (NemoChonk): `y = max(0, limit * tanh(x / limit))^2`.
+    pub fn relu2_clamp(&mut self, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, n: u32, limit: f32) {
+        if n == 0 {
+            return;
+        }
+        let pc = [off_u32(x_off), off_u32(y_off), n, limit.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.relu2_clamp,
+            &[x.buf, y.buf],
+            bytemuck::cast_slice(&pc),
+            n.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// Static 3-stream hyper-connection read (NemoChonk): `out[t] = sum_s w[s] * streams[t, s]`.
+    pub fn hc3_read(&mut self, streams: &Buffer, out: &Buffer, ne: u32, batch: u32, w: [f32; 3]) {
+        let pc = [ne, batch, w[0].to_bits(), w[1].to_bits(), w[2].to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.hc3_read,
+            &[streams.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            ne.div_ceil(256),
+            batch,
+            1,
+        );
+    }
+
+    /// Static 3-stream hyper-connection write + mix (NemoChonk):
+    /// `streams_new[t, s] = sum_k mix[s*3 + k] * streams[t, k] + w[s] * upd[t]`.
+    pub fn hc3_write(&mut self, streams: &Buffer, upd: &Buffer, ne: u32, batch: u32, mix: [f32; 9], w: [f32; 3]) {
+        let pc = [
+            ne,
+            batch,
+            mix[0].to_bits(),
+            mix[1].to_bits(),
+            mix[2].to_bits(),
+            mix[3].to_bits(),
+            mix[4].to_bits(),
+            mix[5].to_bits(),
+            mix[6].to_bits(),
+            mix[7].to_bits(),
+            mix[8].to_bits(),
+            w[0].to_bits(),
+            w[1].to_bits(),
+            w[2].to_bits(),
+        ];
+        self.dispatch_raw(
+            &self.ctx.pipelines.hc3_write,
+            &[streams.buf, upd.buf],
+            bytemuck::cast_slice(&pc),
+            ne.div_ceil(256),
+            batch,
+            1,
+        );
+    }
+
+    /// Gated Delta Product (NemoChonk) recurrence over `batch` tokens (`r_steps` Householder updates per token).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_step(
+        &mut self,
+        qkv: &Buffer,
+        alpha: &Buffer,
+        beta: &Buffer,
+        dt_bias: &Buffer,
+        ssm_a: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        n_heads: u32,
+        d_state: u32,
+        v_dim: u32,
+        r_steps: u32,
+        eps: f32,
+        decay_min: f32,
+        batch: u32,
+    ) {
+        let pc = [n_heads, d_state, v_dim, r_steps, eps.to_bits(), decay_min.to_bits(), batch];
+        let total_rows = n_heads * v_dim;
+        self.dispatch_raw(
+            &self.ctx.pipelines.gdp_step,
+            &[qkv.buf, alpha.buf, beta.buf, dt_bias.buf, ssm_a.buf, state.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            total_rows.div_ceil(32),
+            1,
+            1,
+        );
+    }
 }

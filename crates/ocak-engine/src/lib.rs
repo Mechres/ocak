@@ -16,6 +16,9 @@ pub mod inkling_exec;
 #[cfg(feature = "hip")]
 pub mod inkling_hip;
 pub mod mtp;
+pub mod nemochonk_exec;
+#[cfg(feature = "vulkan")]
+pub mod nemochonk_vk;
 pub mod qwen4_exec;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_vk;

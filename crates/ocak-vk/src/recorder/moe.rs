@@ -57,8 +57,26 @@ impl<'a> Recorder<'a> {
         scale: f32,
         batch: u32,
     ) {
-        assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
-        let pc = [n_exp, n_used, has_bias as u32, norm_w as u32, scale.to_bits()];
+        self.moe_topk_batch_mode(logits, bias, ids, weights, n_exp, n_used, has_bias as u32, norm_w, scale, batch);
+    }
+
+    /// `bias_mode`: 0 = none, 1 = add bias to sigmoid prob ("score"), 2 = add bias to raw logit ("logit").
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_batch_mode(
+        &mut self,
+        logits: &Buffer,
+        bias: &Buffer,
+        ids: &Buffer,
+        weights: &Buffer,
+        n_exp: u32,
+        n_used: u32,
+        bias_mode: u32,
+        norm_w: bool,
+        scale: f32,
+        batch: u32,
+    ) {
+        assert!(n_exp <= 512 && n_used <= n_exp, "moe_topk supports up to 512 experts");
+        let pc = [n_exp, n_used, bias_mode, norm_w as u32, scale.to_bits()];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_topk,
             &[logits.buf, bias.buf, ids.buf, weights.buf],
@@ -200,7 +218,7 @@ impl<'a> Recorder<'a> {
     /// Bucket `n_entries` MoE routing entries (ids[i] = expert of entry i) by expert into `list`
     /// (layout documented in moe_group.comp). `list` needs n_groups * (cap + 1) u32s.
     pub fn moe_group(&mut self, ids: &Buffer, list: &Buffer, n_entries: u32, n_groups: u32, cap: u32) {
-        assert!(n_groups <= 256, "moe_group supports <= 256 experts");
+        assert!(n_groups <= 512, "moe_group supports <= 512 experts");
         let pc = [n_entries, n_groups, cap];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_group,

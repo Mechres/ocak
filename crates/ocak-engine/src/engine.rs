@@ -390,6 +390,9 @@ impl NativeEngine {
                 }
                 _ => 0,
             }
+        } else if cfg.arch == "nemochonk" {
+            // 8 MQA layers (1 KV head x 256) with tiny KV footprint; NemoChonkVkExec budgets VRAM + GTT MoE directly.
+            0
         } else if cfg.arch == "inkling2_loop" {
             let (growth, swa) = inkling_kv_plan(&g, max_ctx);
             budget_offset = swa;
@@ -485,6 +488,8 @@ impl NativeEngine {
             } else {
                 "mla-f16"
             }
+        } else if cfg.arch == "nemochonk" {
+            "nemochonk-kv"
         } else if cfg.arch == "inkling2_loop" {
             "inkling-f16"
         } else {
@@ -501,7 +506,13 @@ impl NativeEngine {
                 None => eprintln!("ocak: LongRoPE factors kept for the requested context (model file shared)"),
             }
         }
-        let mut exec: Box<dyn Executor> = if cfg.arch == "qwen4exp" {
+        let mut exec: Box<dyn Executor> = if cfg.arch == "nemochonk" {
+            match opts.backend {
+                #[cfg(feature = "vulkan")]
+                BackendKind::Vulkan => Box::new(crate::nemochonk_vk::NemoChonkVkExec::new(Arc::clone(&g), max_ctx)?),
+                _ => Box::new(crate::nemochonk_exec::NemoChonkCpuExec::new(Arc::clone(&g), max_ctx)?),
+            }
+        } else if cfg.arch == "qwen4exp" {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
                 BackendKind::Vulkan => Box::new(crate::qwen4_vk::Qwen4VkExec::new(Arc::clone(&g), max_ctx)?),

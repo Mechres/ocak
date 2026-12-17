@@ -8,7 +8,7 @@ Open WebUI or Claude Code can use local models directly.
 
 It is developed on, and tuned for, a consumer AMD desktop (Ryzen 5 5600, Radeon RX 6700 XT
 12 GB, Linux / Mesa RADV), and has also been verified on AMD RDNA3 (RX 7600 XT 16 GB) and
-NVIDIA (RTX 3080 Ti, RTX 5060) on Windows 11. It runs models from 1.7B to 35B parameters, including
+NVIDIA (RTX 3080 Ti, RTX 5060) on Windows 11. It runs models from 1.7B to 95B parameters, including
 Mixture-of-Experts models larger than the card's VRAM.
 
 ## Demo
@@ -52,6 +52,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 | `gemma4` | Gemma 4 E2B, E4B, 12B, 26B-A4B (MoE), 31B | local/global layers with 256/512-wide heads, shared KV layers, per-layer embeddings, logit soft-cap; image input with the model's `mmproj` (Vulkan and HIP), audio input on E2B / E4B / 12B; Vulkan, HIP and CPU |
 | `gemma3` | Gemma 3 1B / 4B / 27B (12B untested) | sliding-window + global layers, GeGLU, post-norms; image input on 4B+ with the model's `mmproj` (Vulkan and HIP) |
 | `qwen4exp` | Qwen4-35B-A3B (256 experts, 8 + 1 shared) | gated DeltaNet + gated attention, 4-stream hyper-connections, n-gram PLE embeddings; Vulkan (about 79-84 tok/s decode on UD-IQ4_XS, about 58 after an 11k-token prompt, up to 109 on predictable text (VRAM expert caches, GPU PLE, adaptive 1-2 draft MTP speculative decoding) and about 565-630 tok/s prefill on a 12 GB card, experts split between VRAM and host memory, prefix reuse between chat turns) and a CPU reference executor; sparse-attention indexer (exact for any context), `reasoning_effort` levels, image input (put the model's `mmproj-*.gguf` next to it), prefix reuse, native MTP head (`mtp-*.gguf` next to the model, on by default) |
+| `nemochonk` | Mistral 5 / NemoChonk-Nano-95B-A7B-Preview (512 experts, 10 + 1 shared) | Gated Delta Product (`r=3`) + no-RoPE MQA, 3-stream hyper-connections, Latent MoE (`768`-dim) with soft-capped `ReLU²`; automatic 3-tier VRAM + GTT (LRU cache) + parallel CPU-mmap expert placement (runs 95B `IQ2_S` at ~15.5 tok/s warm decode / 56 tok/s prefill on 12 GB RX 6700 XT + 32 GB RAM); Vulkan and CPU reference |
 | `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan, HIP and CPU |
 | `phi3` | Phi-3 / Phi-3.5 mini | fused QKV and gate/up, LongRoPE |
 | `olmo2` | OLMo 2 0425 1B (and larger) | no pre-norms, whole-vector QK-norm; Vulkan, HIP and CPU |
@@ -88,6 +89,7 @@ RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` 
 | Xing4.0-29B-A4B IQ3_M (MoE) | 12.9 GiB | 884 | 54 |
 | Inkling-2-Mini Q4_K_XL (MoE) | 16.4 GiB | 477 | 44 |
 | Qwen3-30B-A3B Q4_K_M (MoE) | 17.3 GiB | 427 | 84 |
+| NemoChonk-Nano-95B-A7B IQ2_S (MoE, 3-tier VRAM+GTT+CPU-mmap) | 26.8 GiB | 56 | 15.5 |
 
 Against llama.cpp's Vulkan backend on the same card (speculative decoding off; full tables and method in
 [docs/COMPARISON.md](docs/COMPARISON.md)), Ocak's prefill is 16-21% faster on Qwen3.5-family hybrid models

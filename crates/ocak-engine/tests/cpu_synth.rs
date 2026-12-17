@@ -1374,3 +1374,218 @@ fn qwen35moe_cpu_vk_and_hip_match() {
     verify_vk_and_hip("qwen35moe", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
 }
+
+fn build_nemochonk(path: &std::path::Path) {
+    let mut r = Rng(0x5E0C_404C_1122_3344);
+    let mut mat = |name: String, dims: &[u64]| {
+        let n: u64 = dims.iter().product();
+        T {
+            name,
+            dims: dims.to_vec(),
+            data: (0..n).map(|_| r.next()).collect(),
+            rotate: false,
+        }
+    };
+    let ones = |name: String, n: usize| T {
+        name,
+        dims: vec![n as u64],
+        data: vec![1.0; n],
+        rotate: false,
+    };
+    let zeros = |name: String, n: usize| T {
+        name,
+        dims: vec![n as u64],
+        data: vec![0.0; n],
+        rotate: false,
+    };
+    let hc_read_w = |name: String| T {
+        name,
+        dims: vec![3],
+        data: vec![0.5, 0.3, 0.2],
+        rotate: false,
+    };
+    let hc_mix_w = |name: String| T {
+        name,
+        dims: vec![3, 3],
+        data: vec![0.8, 0.1, 0.1, 0.1, 0.8, 0.1, 0.1, 0.1, 0.8],
+        rotate: false,
+    };
+
+    let e = E as u64; // 64
+    let hd = HD as u64; // 32
+    let nh = NH as u64; // 4
+    let n_layer = 3usize; // 0 = GDP+Dense, 1 = GDP+MoE, 2 = MQA+MoE
+    let ff_dense = 64usize;
+    let ff_exp = 32usize;
+    let n_exp = 16usize;
+    let n_used = 4usize;
+    let lat = 32usize;
+    let ssm_h = 2usize;
+    let ssm_d = 32usize;
+    let ssm_v = 32usize; // 32 so v_dim % 32 == 0 for RPW=32 in gdp_step
+    let ssm_r = 3usize;
+    let ssm_k = 4usize;
+    let hd_tot = ssm_h * ssm_d;
+    let hv_tot = ssm_h * ssm_v;
+    let conv_ch = hd_tot + ssm_r * (hd_tot + hv_tot);
+    let idx_h = 2usize;
+    let idx_d = 16usize;
+
+    let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        ts.push(ones(p("attn_norm.weight"), E));
+        ts.push(hc_read_w(p("hc_attn_read.weight")));
+        ts.push(hc_read_w(p("hc_attn_write.weight")));
+        ts.push(hc_mix_w(p("hc_attn_mix.weight")));
+
+        if l < 2 {
+            // GDP layer
+            ts.push(mat(p("attn_q.weight"), &[e, hd_tot as u64]));
+            ts.push(mat(p("attn_k.weight"), &[e, (hd_tot * ssm_r) as u64]));
+            ts.push(mat(p("attn_v.weight"), &[e, (hv_tot * ssm_r) as u64]));
+            ts.push(mat(p("attn_output.weight"), &[hv_tot as u64, e]));
+            ts.push(mat(p("attn_gate.weight"), &[e, hv_tot as u64]));
+            ts.push(mat(p("ssm_conv1d.weight"), &[ssm_k as u64, conv_ch as u64]));
+            ts.push(mat(p("ssm_alpha.weight"), &[e, ssm_h as u64]));
+            ts.push(mat(p("ssm_beta.weight"), &[e, (ssm_h * ssm_r) as u64]));
+            ts.push(T {
+                name: p("ssm_a.weight"),
+                dims: vec![ssm_h as u64],
+                data: vec![-0.5; ssm_h],
+                rotate: false,
+            });
+            ts.push(zeros(p("ssm_dt.bias"), ssm_h));
+            ts.push(ones(p("ssm_norm.weight"), hv_tot));
+        } else {
+            // MQA layer (head_count_kv = 1)
+            ts.push(mat(p("attn_q.weight"), &[e, hd * nh]));
+            ts.push(mat(p("attn_k.weight"), &[e, hd]));
+            ts.push(mat(p("attn_v.weight"), &[e, hd]));
+            ts.push(mat(p("attn_output.weight"), &[hd * nh, e]));
+            ts.push(ones(p("indexer.q_norm.weight"), E));
+            ts.push(zeros(p("indexer.q_norm.bias"), E));
+            ts.push(ones(p("indexer.k_norm.weight"), idx_d));
+            ts.push(zeros(p("indexer.k_norm.bias"), idx_d));
+            ts.push(mat(p("indexer.attn_q_b.weight"), &[e, (idx_d * idx_h) as u64]));
+            ts.push(mat(p("indexer.attn_k.weight"), &[e, idx_d as u64]));
+            ts.push(mat(p("indexer.proj.weight"), &[e, idx_h as u64]));
+        }
+
+        ts.push(ones(p("ffn_norm.weight"), E));
+        ts.push(hc_read_w(p("hc_ffn_read.weight")));
+        ts.push(hc_read_w(p("hc_ffn_write.weight")));
+        ts.push(hc_mix_w(p("hc_ffn_mix.weight")));
+        if l == 0 {
+            ts.push(mat(p("ffn_up.weight"), &[e, ff_dense as u64]));
+            ts.push(mat(p("ffn_down.weight"), &[ff_dense as u64, e]));
+        } else {
+            ts.push(hc_read_w(p("hc_moe_read.weight")));
+            ts.push(ones(p("ffn_pre_exp_norm.weight"), E));
+            ts.push(mat(p("ffn_gate_inp.weight"), &[e, n_exp as u64]));
+            ts.push(mat(p("exp_probs_b.bias"), &[n_exp as u64]));
+            ts.push(mat(p("ffn_latent_down.weight"), &[e, lat as u64]));
+            ts.push(mat(p("ffn_latent_up.weight"), &[lat as u64, e]));
+            ts.push(ones(p("ffn_routed_norm.weight"), lat));
+            ts.push(mat(p("ffn_up_exps.weight"), &[lat as u64, ff_exp as u64, n_exp as u64]));
+            ts.push(mat(p("ffn_down_exps.weight"), &[ff_exp as u64, lat as u64, n_exp as u64]));
+            ts.push(mat(p("ffn_up_shexp.weight"), &[e, ff_exp as u64]));
+            ts.push(mat(p("ffn_down_shexp.weight"), &[ff_exp as u64, e]));
+        }
+    }
+    ts.push(ones("output_norm.weight".into(), E));
+    ts.push(hc_read_w("hc_head_read.weight".into()));
+    ts.push(mat("output.weight".into(), &[e, V as u64]));
+
+    let kvs = vec![
+        Kv::Str("general.architecture", "nemochonk".into()),
+        Kv::U32("nemochonk.block_count", n_layer as u32),
+        Kv::U32("nemochonk.embedding_length", E as u32),
+        Kv::U32("nemochonk.attention.head_count", NH as u32),
+        Kv::Ints("nemochonk.attention.head_count_kv", vec![0, 0, 1]),
+        Kv::U32("nemochonk.attention.key_length", HD as u32),
+        Kv::U32("nemochonk.attention.value_length", HD as u32),
+        Kv::Ints("nemochonk.feed_forward_length", vec![ff_dense as i32, 0, 0]),
+        Kv::Ints("nemochonk.expert_feed_forward_length", vec![0, ff_exp as i32, ff_exp as i32]),
+        Kv::U32("nemochonk.expert_count", n_exp as u32),
+        Kv::U32("nemochonk.expert_used_count", n_used as u32),
+        Kv::U32("nemochonk.expert_shared_count", 1),
+        Kv::U32("nemochonk.moe_latent_size", lat as u32),
+        Kv::F32("nemochonk.expert_weights_scale", 3.16),
+        Kv::Bool("nemochonk.expert_weights_norm", true),
+        Kv::U32("nemochonk.expert_gating_func", 2),
+        Kv::Str("nemochonk.router_bias_space", "score".into()),
+        Kv::U32("nemochonk.hyper_connection.count", 3),
+        Kv::U32("nemochonk.ssm.conv_kernel", ssm_k as u32),
+        Kv::U32("nemochonk.ssm.group_count", ssm_h as u32),
+        Kv::U32("nemochonk.ssm.state_size", ssm_d as u32),
+        Kv::U32("nemochonk.ssm.time_step_rank", ssm_h as u32),
+        Kv::U32("nemochonk.ssm.inner_size", hv_tot as u32),
+        Kv::U32("nemochonk.attention.indexer.head_count", idx_h as u32),
+        Kv::U32("nemochonk.attention.indexer.key_length", idx_d as u32),
+        Kv::U32("nemochonk.attention.indexer.top_k", 2048),
+        Kv::U32("nemochonk.context_length", 256),
+        Kv::F32("nemochonk.rope.freq_base", 10000.0),
+        Kv::F32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5),
+        Kv::F32("nemochonk.attention.layer_norm_epsilon", 1e-6),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn nemochonk_cpu_and_vk_match() {
+    let path = std::env::temp_dir().join(format!("ocak-nemochonk-synth-{}.gguf", std::process::id()));
+    build_nemochonk(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let toks = tokens();
+
+    let mut cpu = ocak_engine::nemochonk_exec::NemoChonkCpuExec::new(g.clone(), 64).unwrap();
+    for (i, &t) in toks.iter().enumerate() {
+        cpu.forward(
+            t,
+            i,
+            &PT,
+            Out {
+                logits: i + 1 == toks.len(),
+                hidden: false,
+            },
+        )
+        .unwrap();
+    }
+    let cpu_ref = cpu.logits().to_vec();
+    assert!(cpu_ref.iter().all(|v| v.is_finite()));
+
+    #[cfg(feature = "vulkan")]
+    if ocak_vk::VkContext::new().is_ok() {
+        let mut vk_pt = ocak_engine::nemochonk_vk::NemoChonkVkExec::new(g.clone(), 64).unwrap();
+        for (i, &t) in toks.iter().enumerate() {
+            vk_pt
+                .forward(
+                    t,
+                    i,
+                    &PT,
+                    Out {
+                        logits: i + 1 == toks.len(),
+                        hidden: false,
+                    },
+                )
+                .unwrap();
+        }
+        assert_logits_match("nemochonk VK per-token vs CPU", &cpu_ref, vk_pt.logits());
+
+        let mut vk_bt = ocak_engine::nemochonk_vk::NemoChonkVkExec::new(g.clone(), 64).unwrap();
+        vk_bt
+            .forward_batch(
+                &toks,
+                0,
+                &PT,
+                Out {
+                    logits: true,
+                    hidden: false,
+                },
+            )
+            .unwrap();
+        assert_logits_match("nemochonk VK batched vs CPU", &cpu_ref, vk_bt.logits());
+    }
+    let _ = std::fs::remove_file(&path);
+}

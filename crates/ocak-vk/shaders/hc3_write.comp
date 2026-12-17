@@ -1,0 +1,27 @@
+#version 460
+// Static 3-stream hyper-connection write + mix (NemoChonk):
+// S_new[tok, s, i] = m[s,0]*S[0] + m[s,1]*S[1] + m[s,2]*S[2] + w[s] * upd[tok, i].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer S { float streams[]; };
+layout(set = 0, binding = 1) readonly buffer U { float upd[]; };
+layout(push_constant) uniform PC {
+    uint ne;
+    uint batch;
+    float m00, m01, m02;
+    float m10, m11, m12;
+    float m20, m21, m22;
+    float w0, w1, w2;
+} pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (i >= pc.ne || tok >= pc.batch) return;
+    uint sb = tok * 3u * pc.ne + i;
+    float s0 = streams[sb];
+    float s1 = streams[sb + pc.ne];
+    float s2 = streams[sb + 2u * pc.ne];
+    float u = upd[tok * pc.ne + i];
+    streams[sb]             = pc.m00 * s0 + pc.m01 * s1 + pc.m02 * s2 + pc.w0 * u;
+    streams[sb + pc.ne]     = pc.m10 * s0 + pc.m11 * s1 + pc.m12 * s2 + pc.w1 * u;
+    streams[sb + 2u * pc.ne] = pc.m20 * s0 + pc.m21 * s1 + pc.m22 * s2 + pc.w2 * u;
+}
