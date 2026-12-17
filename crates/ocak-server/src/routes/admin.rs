@@ -67,17 +67,37 @@ pub(crate) async fn ocak_sleep(State(st): State<Arc<AppState>>, AxPath(id): AxPa
 #[derive(serde::Deserialize)]
 pub(crate) struct SettingsUpdate {
     sleep_idle_seconds: Option<u64>,
+    gpu: Option<String>,
 }
 
-/// Updates runtime server settings (`POST /v1/ocak/settings`), such as `sleep_idle_seconds`.
+/// Updates runtime server settings (`POST /v1/ocak/settings`), such as `sleep_idle_seconds` and `gpu`.
 pub(crate) async fn ocak_settings(State(st): State<Arc<AppState>>, Json(req): Json<SettingsUpdate>) -> Response {
     if let Some(secs) = req.sleep_idle_seconds {
         let clamped = secs.min(86_400);
         st.set_sleep_idle_seconds(clamped).await;
         tracing::info!(sleep_idle_seconds = clamped, "updated runtime idle-sleep timeout");
     }
+    let mut unloaded = false;
+    if let Some(gpu_sel) = req.gpu {
+        match st.set_gpu(Some(gpu_sel)).await {
+            Ok(u) => {
+                unloaded = u;
+                tracing::info!(gpu = ?ocak_engine::preferred_gpu(), unloaded, "updated runtime GPU selection");
+            }
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            }
+        }
+    }
     let cur = st.governor.lock().await.cfg.sleep_idle_seconds;
-    Json(json!({ "sleep_idle_seconds": cur })).into_response()
+    let (selected_gpu, gpu_devices) = st.gpu_devices_status();
+    Json(json!({
+        "sleep_idle_seconds": cur,
+        "selected_gpu": selected_gpu,
+        "gpu_devices": gpu_devices,
+        "unloaded": unloaded,
+    }))
+    .into_response()
 }
 
 /// Deletes a model file from disk (`DELETE /v1/ocak/models/{id}`). The id must match exactly (no substring

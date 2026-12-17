@@ -12,6 +12,32 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr;
 use std::sync::{Arc, OnceLock, RwLock};
 
+/// Runtime GPU preference override (`None` = defer to `OCAK_GPU`, `Some(None)` = explicit auto,
+/// `Some(Some(s))` = explicit index or name substring).
+static PREFERRED_GPU: RwLock<Option<Option<String>>> = RwLock::new(None);
+
+/// Sets or clears the process-wide preferred HIP GPU used by subsequent [`HipContext::new_default`] calls.
+pub fn set_preferred_gpu(selector: Option<String>) {
+    let clean = selector
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    if let Ok(mut g) = PREFERRED_GPU.write() {
+        *g = Some(clean);
+    }
+}
+
+fn preferred_gpu() -> Option<String> {
+    if let Ok(g) = PREFERRED_GPU.read() {
+        if let Some(over) = g.as_ref() {
+            return over.clone();
+        }
+    }
+    std::env::var("OCAK_GPU")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+}
+
 /// Process-wide lock separating synchronous HIP memory operations (`hipMemcpy`, `hipMemset`)
 /// from `hipStreamBeginCapture..hipStreamEndCapture` so concurrent threads cannot hit
 /// `hipErrorStreamCaptureImplicit (906)`.
@@ -60,12 +86,11 @@ impl HipContext {
         }))
     }
 
-    /// Initializes HIP on the device selected by `OCAK_GPU` (0-based index or case-insensitive name
-    /// substring), defaulting to device `0` when `OCAK_GPU` is unset or empty.
+    /// Initializes HIP on the device selected by [`set_preferred_gpu`] / `OCAK_GPU` (0-based index or
+    /// case-insensitive name substring), defaulting to device `0` when unset.
     pub fn new_default() -> Result<Arc<Self>, HipError> {
-        let sel = std::env::var("OCAK_GPU").ok();
-        let sel = sel.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let Some(sel) = sel else {
+        let sel = preferred_gpu();
+        let Some(sel) = sel.as_deref() else {
             return Self::new(0);
         };
         let api = HipApi::load()?;

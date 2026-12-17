@@ -219,6 +219,34 @@ pub fn kv_page_words(n_kv_heads: usize, head_dim: usize) -> usize {
 
 pub(crate) const MAX_DESC_SETS: u32 = 65536;
 
+/// Runtime GPU preference override (`None` = defer to `OCAK_GPU` env var, `Some(None)` = explicit auto,
+/// `Some(Some(s))` = explicit index or name substring).
+static PREFERRED_GPU: std::sync::RwLock<Option<Option<String>>> = std::sync::RwLock::new(None);
+
+/// Sets or clears the process-wide preferred GPU used by subsequent [`VkContext`] creations.
+/// Pass `None` (or empty string) to reset to automatic selection.
+pub fn set_preferred_gpu(selector: Option<String>) {
+    let clean = selector
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    if let Ok(mut g) = PREFERRED_GPU.write() {
+        *g = Some(clean);
+    }
+}
+
+/// Returns the active GPU selector (runtime override if set, otherwise `OCAK_GPU` env var).
+pub fn preferred_gpu() -> Option<String> {
+    if let Ok(g) = PREFERRED_GPU.read() {
+        if let Some(over) = g.as_ref() {
+            return over.clone();
+        }
+    }
+    std::env::var("OCAK_GPU")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+}
+
 /// Summary of a Vulkan 1.3+ compute-capable device returned by [`VkContext::list_devices`].
 #[derive(Debug, Clone)]
 pub struct VkDeviceInfo {
@@ -373,10 +401,15 @@ impl VkContext {
         }
     }
 
-    /// Returns the index in `devices` that [`VkContext::new`] would pick under the current `OCAK_GPU` setting.
+    /// Returns the index in `devices` that [`VkContext::new`] would pick under the current GPU preference.
     pub fn selected_device_index(devices: &[VkDeviceInfo]) -> Result<usize, VkError> {
-        let sel = std::env::var("OCAK_GPU").ok();
+        let sel = preferred_gpu();
         select_device_index(devices, sel.as_deref())
+    }
+
+    /// Validates `selector` (`None` = auto) against `devices` and returns the matching index.
+    pub fn resolve_device_index(devices: &[VkDeviceInfo], selector: Option<&str>) -> Result<usize, VkError> {
+        select_device_index(devices, selector)
     }
 }
 
@@ -418,7 +451,7 @@ impl VkContext {
                 return Err(VkError::NoDevice(rejected.join("; ")));
             }
             let infos: Vec<VkDeviceInfo> = eligible.iter().map(|e| e.info.clone()).collect();
-            let sel_env = std::env::var("OCAK_GPU").ok();
+            let sel_env = preferred_gpu();
             let chosen_idx = match select_device_index(&infos, sel_env.as_deref()) {
                 Ok(i) => i,
                 Err(e) => {

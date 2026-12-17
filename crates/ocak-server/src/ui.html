@@ -458,7 +458,7 @@
       <h2>Dashboard</h2>
       <p class="lead">Live GPU state and the local model catalog.</p>
       <div class="grid">
-        <div class="card"><div class="label"><span class="ic" data-icon="chip"></span>GPU VRAM</div><div class="val" id="vram">--</div><div class="barline"><div class="fill" id="vramBar" style="width:0%"></div></div></div>
+        <div class="card"><div class="label"><span class="ic" data-icon="chip"></span>GPU VRAM</div><div class="val" id="vram">--</div><div class="barline"><div class="fill" id="vramBar" style="width:0%"></div></div><div class="sub" id="gpuName"></div></div>
         <div class="card"><div class="label"><span class="ic" data-icon="layers"></span>GPU GTT</div><div class="val" id="gtt">--</div><div class="barline"><div class="fill" id="gttBar" style="width:0%"></div></div></div>
         <div class="card"><div class="label"><span class="ic" data-icon="bolt"></span>Power · Temp · Busy</div><div class="val" id="pwr">--</div><div class="sub" id="hip">--</div></div>
         <div class="card"><div class="label"><span class="ic" data-icon="pulse"></span>Inference</div><div class="val" id="stats">--</div><div class="sub" id="kv">--</div></div>
@@ -498,6 +498,11 @@
       <p class="note2">Unloads the model to free VRAM after inactivity. 0 = never unload automatically.</p>
       <div class="row"><div><input id="idleSleepIn" type="number" min="0" max="86400" step="30" placeholder="120"/></div><button id="saveIdleBtn">Apply</button></div>
       <div class="tok-presets" id="idlePresets"></div>
+      <div id="gpuRow" style="margin-top:14px" hidden>
+        <label class="field-label" for="gpuSelect">GPU device</label>
+        <p class="note2">Choose which GPU to run models on. Switching unloads any currently loaded model.</p>
+        <select id="gpuSelect" style="width:100%"></select>
+      </div>
     </section>
     <section>
       <h3>API key</h3>
@@ -639,6 +644,66 @@ async function setIdleSleep(secs) {
   }
 }
 $('saveIdleBtn').onclick = () => setIdleSleep($('idleSleepIn').value);
+let lastGpuDevSig = '';
+function renderGpuDevices(devs, selectedOverride) {
+  const row = $('gpuRow');
+  const sel = $('gpuSelect');
+  const nameEl = $('gpuName');
+  const activeDev = devs.find(d => d.selected) || devs[0] || null;
+  if (nameEl) {
+    nameEl.textContent = activeDev ? ('[' + activeDev.index + '] ' + activeDev.name) : '';
+  }
+  if (!row || !sel) return;
+  if (!devs.length) {
+    row.hidden = true;
+    return;
+  }
+  row.hidden = false;
+  const curVal = selectedOverride == null ? 'auto' : String(activeDev ? activeDev.index : selectedOverride);
+  const sig = curVal + '|' + devs.map(d => d.index + ':' + d.name + ':' + d.vram_bytes + ':' + (d.selected ? 1 : 0)).join('|');
+  if (sig === lastGpuDevSig) return;
+  lastGpuDevSig = sig;
+  const opts = [(() => {
+    const o = document.createElement('option');
+    o.value = 'auto';
+    o.textContent = 'Auto (best available)';
+    return o;
+  })()];
+  for (const d of devs) {
+    const o = document.createElement('option');
+    o.value = String(d.index);
+    const kind = d.discrete ? '' : ' · integrated';
+    o.textContent = '[' + d.index + '] ' + d.name + ' (' + gi(d.vram_bytes) + kind + ')';
+    opts.push(o);
+  }
+  sel.replaceChildren(...opts);
+  sel.value = curVal;
+}
+async function setGpuDevice(val) {
+  const sel = $('gpuSelect');
+  if (sel) sel.disabled = true;
+  try {
+    const r = await fetch('/v1/ocak/settings', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ gpu: val }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    renderGpuDevices(j.gpu_devices || [], j.selected_gpu ?? null);
+    const picked = (j.gpu_devices || []).find(d => d.selected);
+    const label = val === 'auto'
+      ? ('Auto' + (picked ? ' ([' + picked.index + '] ' + picked.name + ')' : ''))
+      : (picked ? ('[' + picked.index + '] ' + picked.name) : val);
+    toast('GPU set to ' + label + (j.unloaded ? ' (active model unloaded)' : ''));
+  } catch (e) {
+    toast('Could not switch GPU: ' + e.message, true);
+    lastGpuDevSig = '';
+  } finally {
+    if (sel) sel.disabled = false;
+  }
+}
+$('gpuSelect').onchange = e => setGpuDevice(e.target.value);
 function renderContextMeter() {
   const m = $('ctxMeter');
   if (!m) return;
@@ -679,6 +744,8 @@ function renderStatus(s) {
     renderIdlePresets();
   }
   renderContextMeter();
+  const gpuDevs = s.gpu_devices || [];
+  renderGpuDevices(gpuDevs, s.selected_gpu ?? null);
   if (s.gpu) {
     const vp = s.gpu.vram_total_bytes ? 100 * s.gpu.vram_used_bytes / s.gpu.vram_total_bytes : 0;
     const gp = s.gpu.gtt_total_bytes ? 100 * s.gpu.gtt_used_bytes / s.gpu.gtt_total_bytes : 0;
@@ -690,6 +757,10 @@ function renderStatus(s) {
     const mini = el('span', 'mini'); const fill = el('i'); fill.style.width = vp.toFixed(0) + '%'; mini.append(fill);
     $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, 'VRAM ' + vp.toFixed(0) + '%'), mini,
       el('span', null, s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.gpu_busy_percent + '% busy'));
+  } else if (gpuDevs.length) {
+    const d = gpuDevs.find(x => x.selected) || gpuDevs[0];
+    $('vram').textContent = gi(d.vram_bytes) + ' total';
+    $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, '[' + d.index + '] ' + d.name));
   }
   $('hip').textContent = s.hip ? s.hip.detail : '';
   $('stats').textContent = s.tokens_generated_total + ' tok · ' + s.requests_total + ' req';

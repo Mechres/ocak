@@ -27,6 +27,7 @@ pub struct AppState {
     catalog: std::sync::RwLock<Arc<Vec<CatalogEntry>>>,
     pub presets: Presets,
     pub gpu: Option<GpuDevice>,
+    pub vk_devices: Vec<ocak_engine::GpuDeviceInfo>,
     pub hip: HipProbe,
     pub strata: StrataBridge,
     pub mergen: MergenBridge,
@@ -458,6 +459,7 @@ impl AppState {
             catalog: std::sync::RwLock::new(Arc::new(catalog)),
             presets,
             gpu,
+            vk_devices: ocak_engine::list_gpu_devices(),
             hip: hip_probe(),
             strata: StrataBridge::probe(),
             mergen: MergenBridge::default(),
@@ -980,8 +982,11 @@ impl AppState {
             }
         };
         let sleep_idle_seconds = self.governor.lock().await.cfg.sleep_idle_seconds;
+        let (selected_gpu, gpu_devices) = self.gpu_devices_status();
         StatusSnapshot {
             gpu,
+            gpu_devices,
+            selected_gpu,
             host_memory,
             cpu,
             hip: self.hip.clone(),
@@ -1044,6 +1049,58 @@ impl AppState {
             g.touch(&id, now);
         }
     }
+
+    /// Returns `(selected_gpu_override, gpu_devices)` for status/settings responses.
+    pub(crate) fn gpu_devices_status(&self) -> (Option<String>, Vec<GpuDeviceStatus>) {
+        let sel = ocak_engine::preferred_gpu();
+        let chosen = ocak_engine::resolve_gpu_index(&self.vk_devices, sel.as_deref()).ok();
+        let devs = self
+            .vk_devices
+            .iter()
+            .map(|d| GpuDeviceStatus {
+                index: d.index,
+                name: d.name.clone(),
+                vram_bytes: d.vram_bytes,
+                discrete: d.discrete,
+                selected: chosen == Some(d.index),
+            })
+            .collect();
+        (sel, devs)
+    }
+
+    /// Updates the preferred GPU (`None` / `"auto"` = automatic). If a model is currently resident,
+    /// unloads it so the next load initializes on the newly selected GPU. Returns `Ok(true)` if an
+    /// active model was unloaded.
+    pub(crate) async fn set_gpu(&self, selector: Option<String>) -> Result<bool, String> {
+        let clean = selector
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+        if !self.vk_devices.is_empty() {
+            ocak_engine::resolve_gpu_index(&self.vk_devices, clean.as_deref())?;
+        }
+        let prev = ocak_engine::preferred_gpu();
+        if prev == clean {
+            return Ok(false);
+        }
+        let _load_guard = self.load_lock.lock().await;
+        let mut unloaded = false;
+        let active_id = self.active_meta.read().unwrap().as_ref().map(|m| m.0.clone());
+        if let Some(id) = active_id {
+            self.sleep_model_locked(&id).await;
+            unloaded = true;
+        }
+        if self.vision.lock().await.take().is_some() {
+            unloaded = true;
+        }
+        if self.audio.lock().await.take().is_some() {
+            unloaded = true;
+        }
+        if self.asr.lock().await.take().is_some() {
+            unloaded = true;
+        }
+        ocak_engine::set_preferred_gpu(clean);
+        Ok(unloaded)
+    }
 }
 
 async fn trim_glibc_heap() {
@@ -1073,8 +1130,21 @@ pub struct ActiveEngineStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct GpuDeviceStatus {
+    pub index: usize,
+    pub name: String,
+    pub vram_bytes: u64,
+    pub discrete: bool,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusSnapshot {
     pub gpu: Option<GpuTelemetry>,
+    /// Eligible Vulkan 1.3+ compute devices detected at startup.
+    pub gpu_devices: Vec<GpuDeviceStatus>,
+    /// Active GPU selector override (`None` = auto).
+    pub selected_gpu: Option<String>,
     pub host_memory: HostMemory,
     pub cpu: CpuInfo,
     pub hip: HipProbe,

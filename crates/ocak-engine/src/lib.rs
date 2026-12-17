@@ -45,6 +45,89 @@ pub use engine::{
 pub use exec::{EngineError, Executor, Out, SlotStep};
 pub use sampler::{Sampler, SamplerParams};
 
+/// Eligible GPU device summary (for `ocak hw` and the Web UI device switcher).
+#[derive(Debug, Clone)]
+pub struct GpuDeviceInfo {
+    pub index: usize,
+    pub name: String,
+    pub vendor_id: u32,
+    pub subgroup_size: u32,
+    pub vram_bytes: u64,
+    pub discrete: bool,
+}
+
+/// Lists eligible Vulkan 1.3+ compute GPUs in 0-based selection order.
+pub fn list_gpu_devices() -> Vec<GpuDeviceInfo> {
+    #[cfg(feature = "vulkan")]
+    {
+        ocak_vk::VkContext::list_devices()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| GpuDeviceInfo {
+                index: d.index,
+                name: d.name,
+                vendor_id: d.vendor_id,
+                subgroup_size: d.subgroup_size,
+                vram_bytes: d.vram_bytes,
+                discrete: d.discrete,
+            })
+            .collect()
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Returns the active GPU selector (`None` = automatic).
+pub fn preferred_gpu() -> Option<String> {
+    #[cfg(feature = "vulkan")]
+    {
+        ocak_vk::preferred_gpu()
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        std::env::var("OCAK_GPU")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    }
+}
+
+/// Sets the process-wide preferred GPU for subsequent Vulkan and HIP context creations.
+pub fn set_preferred_gpu(selector: Option<String>) {
+    #[cfg(feature = "vulkan")]
+    ocak_vk::set_preferred_gpu(selector.clone());
+    #[cfg(feature = "hip")]
+    ocak_hip::set_preferred_gpu(selector);
+    #[cfg(not(any(feature = "vulkan", feature = "hip")))]
+    let _ = selector;
+}
+
+/// Validates `selector` (`None` = auto) against `devices` and returns the matching index.
+pub fn resolve_gpu_index(devices: &[GpuDeviceInfo], selector: Option<&str>) -> Result<usize, String> {
+    #[cfg(feature = "vulkan")]
+    {
+        let vk_devs: Vec<ocak_vk::VkDeviceInfo> = devices
+            .iter()
+            .map(|d| ocak_vk::VkDeviceInfo {
+                index: d.index,
+                name: d.name.clone(),
+                vendor_id: d.vendor_id,
+                subgroup_size: d.subgroup_size,
+                vram_bytes: d.vram_bytes,
+                discrete: d.discrete,
+            })
+            .collect();
+        ocak_vk::VkContext::resolve_device_index(&vk_devs, selector).map_err(|e| e.to_string())
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (devices, selector);
+        Err("Vulkan backend not enabled".into())
+    }
+}
+
 /// GPU tests load whole models; run concurrently on one card they thrash VRAM and can wedge the
 /// amdgpu driver (threads stuck on buffer-object locks), so they take this lock.
 #[cfg(test)]
