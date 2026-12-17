@@ -240,7 +240,8 @@ impl Tokenizer {
             || pre == "dbrx"
             || pre.contains("minicpm")
             || pre.contains("inkling")
-            || pre.contains("lfm");
+            || pre.contains("lfm")
+            || pre.starts_with("tekken");
         let marks_are_letters = pre == "qwen35" || pre == "qwen4";
         let chat_template = g.get_str("tokenizer.chat_template").map(|s| s.to_string());
 
@@ -775,6 +776,8 @@ impl Tokenizer {
                 tok.as_str(),
                 "<think>"
                     | "</think>"
+                    | "[THINK]"
+                    | "[/THINK]"
                     | "<|content_thinking|>"
                     | "<|content_text|>"
                     | "<tool_call>"

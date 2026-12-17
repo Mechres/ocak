@@ -140,26 +140,37 @@ pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, St
         return (r_opt, content.trim_start().to_string());
     }
 
-    // 2. Standard <think> ... </think> (Qwen3.5 & Xing)
-    if let Some(end_idx) = raw.find("</think>") {
-        let before = &raw[..end_idx];
-        let after = &raw[end_idx + "</think>".len()..];
-        let before_clean = before.trim_start().strip_prefix("<think>").unwrap_or(before).trim();
-        let r_opt = if before_clean.is_empty() {
-            None
-        } else {
-            Some(before_clean.to_string())
-        };
-        return (r_opt, after.trim_start().to_string());
+    // 2. Standard <think> ... </think> (Qwen3.5 & Xing) and [THINK] ... [/THINK] (Mistral / NemoChonk)
+    for (open_tag, close_tag) in [("<think>", "</think>"), ("[THINK]", "[/THINK]")] {
+        if let Some(end_idx) = raw.find(close_tag) {
+            let before = &raw[..end_idx];
+            let after = &raw[end_idx + close_tag.len()..];
+            let before_clean = before.trim_start().strip_prefix(open_tag).unwrap_or(before).trim();
+            let r_opt = if before_clean.is_empty() {
+                None
+            } else {
+                Some(before_clean.to_string())
+            };
+            return (r_opt, after.trim_start().to_string());
+        }
     }
 
     if started_in_think {
-        let r = raw.trim_start().strip_prefix("<think>").unwrap_or(raw).trim();
+        let trimmed = raw.trim_start();
+        let r = trimmed
+            .strip_prefix("<think>")
+            .or_else(|| trimmed.strip_prefix("[THINK]"))
+            .unwrap_or(raw)
+            .trim();
         let r_opt = if r.is_empty() { None } else { Some(r.to_string()) };
         return (r_opt, String::new());
     }
 
-    if let Some(after_open) = raw.trim_start().strip_prefix("<think>") {
+    if let Some(after_open) = raw
+        .trim_start()
+        .strip_prefix("<think>")
+        .or_else(|| raw.trim_start().strip_prefix("[THINK]"))
+    {
         let r = after_open.trim();
         let r_opt = if r.is_empty() { None } else { Some(r.to_string()) };
         return (r_opt, String::new());
@@ -171,6 +182,8 @@ pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, St
 const TAGS: &[&str] = &[
     "<think>",
     "</think>",
+    "[THINK]",
+    "[/THINK]",
     "<|content_thinking|>",
     "<|content_text|>",
     "<|message_model|>",
@@ -235,11 +248,11 @@ impl StreamReasoningSplitter {
                 let seg: String = self.buf.drain(..pos).collect();
                 self.emit_seg(&seg, &mut out_r, &mut out_c);
                 match tag {
-                    "<think>" | "<|content_thinking|>" => {
+                    "<think>" | "[THINK]" | "<|content_thinking|>" => {
                         self.in_think = true;
                         self.header = false;
                     }
-                    "</think>" | "<|content_text|>" => {
+                    "</think>" | "[/THINK]" | "<|content_text|>" => {
                         self.in_think = false;
                         self.header = false;
                         self.trim_leading_content_ws = true;
