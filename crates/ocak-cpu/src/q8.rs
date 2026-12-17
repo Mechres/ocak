@@ -57,6 +57,51 @@ thread_local! {
 }
 
 /// Runs `f` with `x` quantised (scratch buffer reused across calls on this thread).
+/// Activations quantized to int8 with one scale per 256 values (llama.cpp's Q8_K layout without block sums), for IQ
+/// grid formats whose 256-weight superblocks can then accumulate in integers.
+#[derive(Default)]
+pub struct Q8KAct {
+    pub qs: Vec<i8>,
+    pub d: Vec<f32>,
+}
+
+impl Q8KAct {
+    pub fn quantize(&mut self, x: &[f32]) {
+        let nb = x.len() / 256;
+        self.qs.resize(nb * 256, 0);
+        self.d.resize(nb, 0.0);
+        for b in 0..nb {
+            let xs = &x[b * 256..(b + 1) * 256];
+            let amax = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+            self.d[b] = d;
+            for (q, &v) in self.qs[b * 256..(b + 1) * 256].iter_mut().zip(xs) {
+                *q = (v * id).round() as i8;
+            }
+        }
+    }
+}
+
+/// KSIGNS_IQ2XS expanded to 8 sign bytes (+1 / -1) per 7-bit index.
+pub(crate) static KSIGNS_PM1: [u64; 128] = {
+    let mut t = [0u64; 128];
+    let mut i = 0;
+    while i < 128 {
+        let s = ocak_gguf::iq_tables::KSIGNS_IQ2XS[i];
+        let mut v = 0u64;
+        let mut b = 0;
+        while b < 8 {
+            let byte: u64 = if (s >> b) & 1 == 1 { 0xFF } else { 0x01 };
+            v |= byte << (8 * b);
+            b += 1;
+        }
+        t[i] = v;
+        i += 1;
+    }
+    t
+};
+
 pub fn with_quantized<R>(x: &[f32], f: impl FnOnce(&Q8Act) -> R) -> R {
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
@@ -409,14 +454,25 @@ mod avx2 {
         _mm256_mul_ps(p, _mm256_set1_ps(k * a.d[bi]))
     }
 
+    /// Builds the vector in registers: storing the looked-up words to a stack array and reloading them as one
+    /// 256-bit load stalls on store-to-load forwarding (~2x slower IQ2/IQ3 dot products).
     #[inline(always)]
     unsafe fn ld_u64x4(v: &[u64; 4]) -> __m256i {
-        _mm256_loadu_si256(v.as_ptr() as *const __m256i)
+        _mm256_set_epi64x(v[3] as i64, v[2] as i64, v[1] as i64, v[0] as i64)
     }
 
     #[inline(always)]
     unsafe fn ld_u32x8(v: &[u32; 8]) -> __m256i {
-        _mm256_loadu_si256(v.as_ptr() as *const __m256i)
+        _mm256_set_epi32(
+            v[7] as i32,
+            v[6] as i32,
+            v[5] as i32,
+            v[4] as i32,
+            v[3] as i32,
+            v[2] as i32,
+            v[1] as i32,
+            v[0] as i32,
+        )
     }
 
     #[inline(always)]
@@ -470,6 +526,47 @@ mod avx2 {
                 let sc = scale_pair((1 + 2 * (scales[ib] & 0xF)) as i16, (1 + 2 * (scales[ib] >> 4)) as i16);
                 acc = _mm256_add_ps(acc, grid_block(ld_u64x4(&g), sg, sc, d * 0.125, a, sb * 8 + ib));
             }
+        }
+        hsum_ps(acc)
+    }
+
+    /// IQ2_XS row . activations quantized with one scale per 256 (`Q8KAct`): integer accumulation over the whole
+    /// superblock (one float conversion per 256 weights) and sign patterns from a +-1 byte table.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq2xs_q8k(w: &[u8], a: &Q8KAct) -> f32 {
+        use ocak_gguf::iq_tables::IQ2XS_GRID;
+        let grid: &[u64; 512] = &IQ2XS_GRID;
+        let ks: &[u64; 128] = &super::KSIGNS_PM1;
+        let mut acc = _mm256_setzero_ps();
+        for (sb, blk) in w.chunks_exact(74).enumerate() {
+            let d = h(blk, 0) * a.d[sb] * 0.125;
+            let qp = blk.as_ptr().add(2);
+            let xq = a.qs.as_ptr().add(sb * 256) as *const u8;
+            let mut sumi = _mm256_setzero_si256();
+            for ib in 0..8 {
+                let q = std::ptr::read_unaligned(qp.add(ib * 8) as *const u64);
+                let (q0, q1, q2, q3) = (
+                    (q & 0xFFFF) as usize,
+                    ((q >> 16) & 0xFFFF) as usize,
+                    ((q >> 32) & 0xFFFF) as usize,
+                    (q >> 48) as usize,
+                );
+                let g = _mm256_set_epi64x(
+                    grid[q3 & 511] as i64,
+                    grid[q2 & 511] as i64,
+                    grid[q1 & 511] as i64,
+                    grid[q0 & 511] as i64,
+                );
+                let sg = _mm256_set_epi64x(ks[q3 >> 9] as i64, ks[q2 >> 9] as i64, ks[q1 >> 9] as i64, ks[q0 >> 9] as i64);
+                let xs = _mm256_sign_epi8(ld(xq.add(ib * 32)), sg);
+                let sc = blk[66 + ib];
+                let p = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(g, xs),
+                    scale_pair((1 + 2 * (sc & 0xF)) as i16, (1 + 2 * (sc >> 4)) as i16),
+                );
+                sumi = _mm256_add_epi32(sumi, p);
+            }
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sumi), _mm256_set1_ps(d), acc);
         }
         hsum_ps(acc)
     }
@@ -1289,6 +1386,27 @@ pub fn row_dot_q8(_ty: GgmlType, _w: &[u8], _a: &Q8Act) -> f32 {
     unreachable!()
 }
 
+/// Formats with a `Q8KAct` (one activation scale per 256) kernel.
+pub fn q8k_supported(ty: GgmlType) -> bool {
+    cfg!(target_arch = "x86_64") && matches!(ty, GgmlType::IQ2XS)
+}
+
+/// Dot of one quantised row with `Q8KAct` activations. Caller checks `q8k_supported` and `enabled`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn row_dot_q8k(ty: GgmlType, w: &[u8], a: &Q8KAct) -> f32 {
+    unsafe {
+        match ty {
+            GgmlType::IQ2XS => avx2::dot_iq2xs_q8k(w, a),
+            _ => unreachable!(),
+        }
+    }
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn row_dot_q8k(_ty: GgmlType, _w: &[u8], _a: &Q8KAct) -> f32 {
+    unreachable!()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1355,5 +1473,130 @@ mod tests {
             dt_fast.as_secs_f64() * 1e6 / iters as f64,
             dt_scalar.as_secs_f64() / dt_fast.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn iq2xs_q8k_matches_f32_reference() {
+        if !enabled() {
+            return;
+        }
+        let (k, m) = (768usize, 64usize);
+        let rb = GgmlType::IQ2XS.row_bytes(k).unwrap();
+        let mut w: Vec<u8> = (0..rb * m).map(|i| (i.wrapping_mul(2654435761) >> 9) as u8).collect();
+        for sb in 0..w.len() / 74 {
+            // d = 0.01 (f16) per superblock
+            let d = half::f16::from_f32(0.01).to_le_bytes();
+            w[sb * 74] = d[0];
+            w[sb * 74 + 1] = d[1];
+        }
+        let x: Vec<f32> = (0..k).map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02).collect();
+        let mut a = Q8KAct::default();
+        a.quantize(&x);
+        let mut a32 = Q8Act::default();
+        a32.quantize(&x);
+        // Error relative to the row's |w| . |x| (the scale int8 rounding errors grow with), against the per-32 kernel's.
+        let (mut err_k, mut err_32) = (0f32, 0f32);
+        let mut wf = vec![0f32; k];
+        for r in 0..m {
+            let row = &w[r * rb..(r + 1) * rb];
+            ocak_gguf::quant::dequantize_row(GgmlType::IQ2XS, row, &mut wf, k);
+            let mag: f32 = wf.iter().zip(&x).map(|(a, b)| (a * b).abs()).sum::<f32>().max(1e-6);
+            let want = crate::gemv::row_dot(GgmlType::IQ2XS, row, &x);
+            err_k = err_k.max((row_dot_q8k(GgmlType::IQ2XS, row, &a) - want).abs() / mag);
+            err_32 = err_32.max((row_dot_q8(GgmlType::IQ2XS, row, &a32) - want).abs() / mag);
+        }
+        assert!(err_k < 1e-2, "q8k err {err_k} (per-32 kernel {err_32})");
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn iq_expert_par_bench() {
+        // 10 IQ2_XS experts (768 -> 4096) over all threads in 512-row tasks, weights spread over 400 MB.
+        use rayon::prelude::*;
+        let (k, m, ne) = (768usize, 4096usize, 512usize);
+        let rb = GgmlType::IQ2XS.row_bytes(k).unwrap();
+        let raw: Vec<u8> = (0..rb * m * ne).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+        let x: Vec<f32> = (0..k).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
+        let mut a = Q8KAct::default();
+        a.quantize(&x);
+        for chunk in [128usize, 256, 512, 1024, 4096] {
+            let mut best = f64::MAX;
+            for it in 0..30 {
+                let experts: Vec<usize> = (0..10).map(|j| (it * 131 + j * 47) % ne).collect();
+                let tasks: Vec<(usize, usize)> = experts.iter().flat_map(|&e| (0..m).step_by(chunk).map(move |r| (e, r))).collect();
+                let t = std::time::Instant::now();
+                let s: f32 = tasks
+                    .par_iter()
+                    .map(|&(e, r0)| {
+                        let mut acc = 0f32;
+                        for r in r0..r0 + chunk {
+                            let off = (e * m + r) * rb;
+                            acc += row_dot_q8k(GgmlType::IQ2XS, &raw[off..off + rb], &a);
+                        }
+                        acc
+                    })
+                    .sum();
+                std::hint::black_box(s);
+                if it > 2 {
+                    best = best.min(t.elapsed().as_secs_f64());
+                }
+            }
+            println!(
+                "par chunk {chunk}: {:.0} us for 10 experts ({:.1} GB/s)",
+                best * 1e6,
+                (10 * m * rb) as f64 / best / 1e9
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn iq_expert_gemv_bench() {
+        // NemoChonk latent expert shapes (up 768 -> 4096, down 4096 -> 768): single-thread rows/s on cache-resident
+        // weights (pure compute) and on 64 MB of weights (memory included).
+        use crate::gemv::gemm_serial;
+        for (ty, k, m) in [
+            (GgmlType::IQ2XS, 768usize, 4096usize),
+            (GgmlType::IQ2XS, 4096, 768),
+            (GgmlType::IQ3S, 4096, 768),
+        ] {
+            let rb = ty.row_bytes(k).unwrap();
+            let copies = (64usize << 20) / (rb * m) + 1;
+            let raw: Vec<u8> = (0..rb * m * copies).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+            // valid f16 scales: zero the d field of every superblock (keeps timing representative)
+            let x: Vec<f32> = (0..k).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
+            let mut y = vec![0f32; m];
+            for (label, n_copies) in [("hot", 1usize), ("cold", copies)] {
+                let iters = 40;
+                let t = std::time::Instant::now();
+                for it in 0..iters {
+                    let c = it % n_copies;
+                    gemm_serial(ty, &raw[c * rb * m..(c + 1) * rb * m], &x, &mut y, k, m, 1);
+                    std::hint::black_box(&y);
+                }
+                let dt = t.elapsed().as_secs_f64() / iters as f64;
+                if ty == GgmlType::IQ2XS {
+                    let mut a = Q8KAct::default();
+                    let t2 = std::time::Instant::now();
+                    for it in 0..iters {
+                        let c = it % n_copies;
+                        a.quantize(&x);
+                        let w = &raw[c * rb * m..(c + 1) * rb * m];
+                        for r in 0..m {
+                            y[r] = unsafe { avx2::dot_iq2xs_q8k(&w[r * rb..(r + 1) * rb], &a) };
+                        }
+                        std::hint::black_box(&y);
+                    }
+                    let dt2 = t2.elapsed().as_secs_f64() / iters as f64;
+                    println!("   q8k variant: {:.1} us ({:.2}x)", dt2 * 1e6, dt / dt2);
+                }
+                println!(
+                    "{ty:?} k={k} m={m} {label}: {:.1} us/expert-matrix, {:.2} GB/s, {:.1} ns/superblock",
+                    dt * 1e6,
+                    (rb * m) as f64 / dt / 1e9,
+                    dt * 1e9 / (m * k / 256) as f64
+                );
+            }
+        }
     }
 }

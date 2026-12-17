@@ -1590,6 +1590,102 @@ fn vk_small_batch_bench() {
 }
 
 #[test]
+#[ignore = "benchmark"]
+fn vk_decode_shapes_bench() {
+    // Decode matvecs at NemoChonk (Mistral 5) shapes: dense IQ2_XS / IQ3_S / Q5_K with small k, and 10-of-512
+    // routed IQ2_XS experts (latent 768). Weights rotate over copies larger than the 96 MB Infinity Cache.
+    let c = VkContext::new().expect("vulkan init");
+    let kmax = 4096usize;
+    let x: Vec<f32> = (0..kmax).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+    let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+    c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+    let by = c.create_device_buffer((262144 * 4) as u64).unwrap();
+    let mk = |wt: WType, k: usize, m: usize, copies: usize| {
+        let rb = wt.row_bytes(k as u32) as usize;
+        let raw: Vec<u8> = (0..m * rb).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8 & 0x3F).collect();
+        let bufs: Vec<_> = (0..copies)
+            .map(|_| {
+                let b = c.create_device_buffer(raw.len() as u64).unwrap();
+                c.upload(&b, 0, &raw).unwrap();
+                b
+            })
+            .collect();
+        (bufs, raw.len())
+    };
+    let time = |f: &dyn Fn(&mut crate::Recorder<'_>, usize), n: usize| {
+        let run = |n: usize| {
+            let mut rec = c.begin();
+            for i in 0..n {
+                f(&mut rec, i);
+            }
+            rec.finish_and_wait().unwrap();
+        };
+        run(n / 2);
+        let mut dt = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            run(n);
+            dt = dt.min(t.elapsed().as_secs_f64() / n as f64);
+        }
+        dt
+    };
+    for (wt, k, m) in [
+        (WType::IQ2XS, 3072usize, 9216usize),
+        (WType::IQ2XS, 3072, 3072),
+        (WType::IQ2XS, 3072, 4096),
+        (WType::IQ2XS, 3072, 768),
+        (WType::IQ3S, 1536, 3072),
+        (WType::IQ3S, 4096, 3072),
+        (WType::Q4K, 3072, 4608),
+        (WType::Q5K, 3072, 262144),
+    ] {
+        let copies = (200usize << 20).div_ceil(wt.row_bytes(k as u32) as usize * m).max(2);
+        let (bufs, bytes) = mk(wt, k, m, copies);
+        let dt = time(&|rec, i| rec.qmv(wt, &bufs[i % copies], 0, &bx, 0, &by, 0, k as u32, m as u32), 60);
+        eprintln!("dense {wt:?} k={k} m={m}: {:.1} us ({:.0} GB/s)", dt * 1e6, bytes as f64 / dt / 1e9);
+    }
+    // Routed experts: 512 stacked experts, 10 used per call with rotating ids.
+    let (n_exp, n_used) = (512usize, 10u32);
+    let ids: Vec<u32> = (0..64 * n_used as usize).map(|i| ((i * 97 + 13) % n_exp) as u32).collect();
+    let bids = c.create_device_buffer((ids.len() * 4) as u64).unwrap();
+    c.upload(&bids, 0, bytemuck::cast_slice(&ids)).unwrap();
+    let be = c.create_device_buffer((n_used as usize * kmax * 4) as u64).unwrap();
+    c.upload(&be, 0, bytemuck::cast_slice(&vec![0.01f32; n_used as usize * kmax]))
+        .unwrap();
+    for (wt, k, m, per_slot) in [(WType::IQ2XS, 768usize, 4096usize, false), (WType::IQ2XS, 4096, 768, true)] {
+        let (bufs, bytes) = mk(wt, k, m * n_exp, 1);
+        let slice = (bytes / n_exp) as u64;
+        let (xb, stride) = if per_slot { (&be, k as u32) } else { (&bx, 0) };
+        let dt = time(
+            &|rec, i| {
+                rec.qmv_id_batch(
+                    wt,
+                    &bufs[0],
+                    &bids,
+                    (i % 64) as u32 * n_used,
+                    n_used,
+                    xb,
+                    0,
+                    stride,
+                    &by,
+                    0,
+                    k as u32,
+                    m as u32,
+                    slice,
+                )
+            },
+            60,
+        );
+        let moved = slice as f64 * n_used as f64;
+        eprintln!(
+            "experts {wt:?} k={k} m={m} x{n_used}: {:.1} us ({:.0} GB/s)",
+            dt * 1e6,
+            moved / dt / 1e9
+        );
+    }
+}
+
+#[test]
 fn vk_qmm_grouped_matches_qmv() {
     let c = VkContext::new().expect("vulkan init");
     let (k, m, n_exp, n_used, batch) = (512usize, 70usize, 6usize, 2usize, 45usize);
@@ -1872,7 +1968,10 @@ fn vk_qmv_id_matches_classic() {
             m as u32,
             slice as u64,
         );
-        let int8 = matches!(wt, WType::Q4K | WType::Q6K | WType::IQ4XS | WType::IQ3S | WType::IQ3XXS);
+        let int8 = matches!(
+            wt,
+            WType::Q4K | WType::Q6K | WType::IQ4XS | WType::IQ3S | WType::IQ3XXS | WType::IQ2XS
+        );
         for sl in 0..count {
             let e = ids[2 + sl] as u64;
             if int8 {
