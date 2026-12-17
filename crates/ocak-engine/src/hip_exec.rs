@@ -604,7 +604,7 @@ impl HipExec {
         }
 
         g.prefetch_background();
-        let ctx = HipContext::new(0).map_err(|e| EngineError::Backend(e.to_string()))?;
+        let ctx = HipContext::new_default().map_err(|e| EngineError::Backend(e.to_string()))?;
         let stream = ctx.create_stream().map_err(|e| EngineError::Backend(e.to_string()))?;
         let stream_b = ctx.create_stream().map_err(|e| EngineError::Backend(e.to_string()))?;
         let stream_c = ctx.create_stream().map_err(|e| EngineError::Backend(e.to_string()))?;

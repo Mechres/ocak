@@ -30,6 +30,9 @@ struct Args {
     kv_pages: Option<usize>,
     #[arg(long, default_value = "vk")]
     backend: String,
+    /// Select GPU by 0-based index (from `ocak hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
+    #[arg(long, env = "OCAK_GPU")]
+    gpu: Option<String>,
     #[arg(long, env = "OCAK_API_KEY")]
     api_key: Option<String>,
     /// Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4: decoder + vision mmproj) with the native engine and image input; `false` keeps them on the llama-server bridge
@@ -49,17 +52,20 @@ fn main() -> anyhow::Result<()> {
             std::env::set_var("HOME", p);
         }
     }
+    let args = Args::parse();
+    if let Some(gpu) = args.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        std::env::set_var("OCAK_GPU", gpu);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(async_main())
+        .block_on(async_main(args))
 }
 
-async fn async_main() -> anyhow::Result<()> {
+async fn async_main(args: Args) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    let args = Args::parse();
     let backend = match args.backend.as_str() {
         "cpu" => BackendKind::CpuAvx2,
         "hip" => BackendKind::Hip,

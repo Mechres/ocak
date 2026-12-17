@@ -219,6 +219,167 @@ pub fn kv_page_words(n_kv_heads: usize, head_dim: usize) -> usize {
 
 pub(crate) const MAX_DESC_SETS: u32 = 65536;
 
+/// Summary of a Vulkan 1.3+ compute-capable device returned by [`VkContext::list_devices`].
+#[derive(Debug, Clone)]
+pub struct VkDeviceInfo {
+    /// Zero-based index among eligible Vulkan compute devices (pass to `--gpu <index>` or `OCAK_GPU`).
+    pub index: usize,
+    pub name: String,
+    pub vendor_id: u32,
+    pub subgroup_size: u32,
+    pub vram_bytes: u64,
+    pub discrete: bool,
+}
+
+fn select_device_index(devices: &[VkDeviceInfo], selector: Option<&str>) -> Result<usize, VkError> {
+    if devices.is_empty() {
+        return Err(VkError::NoDevice(String::new()));
+    }
+    let sel = selector.map(str::trim).filter(|s| !s.is_empty());
+    let Some(sel) = sel else {
+        let mut best_idx = 0usize;
+        let mut best_score = i32::MIN;
+        for (i, d) in devices.iter().enumerate() {
+            let mut score = 0i32;
+            if d.discrete {
+                score += 100;
+            }
+            if d.vendor_id == 0x1002 {
+                score += 50;
+            }
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        return Ok(best_idx);
+    };
+    let avail = || {
+        devices
+            .iter()
+            .map(|d| format!("[{}] {}", d.index, d.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if let Ok(idx) = sel.parse::<usize>() {
+        if idx < devices.len() {
+            return Ok(idx);
+        }
+        // Allow 3+ digit GPU model substrings like `--gpu 9070` or `--gpu 5060` before reporting out-of-range.
+        if sel.len() >= 3 {
+            if let Some(pos) = devices.iter().position(|d| d.name.contains(sel)) {
+                return Ok(pos);
+            }
+        }
+        return Err(VkError::NoDevice(format!("OCAK_GPU={sel} out of range (available: {})", avail())));
+    }
+    let needle = sel.to_ascii_lowercase();
+    if let Some(pos) = devices.iter().position(|d| d.name.to_ascii_lowercase().contains(&needle)) {
+        return Ok(pos);
+    }
+    Err(VkError::NoDevice(format!(
+        "OCAK_GPU={sel:?} matched no device (available: {})",
+        avail()
+    )))
+}
+
+struct EligibleDev {
+    pd: vk::PhysicalDevice,
+    qf: u32,
+    info: VkDeviceInfo,
+}
+
+unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<EligibleDev>, Vec<String>), VkError> {
+    let devs = instance.enumerate_physical_devices()?;
+    let mut eligible = Vec::new();
+    let mut rejected = Vec::new();
+    for pd in devs {
+        let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
+        instance.get_physical_device_properties2(pd, &mut props2);
+        let props = props2.properties;
+        let dev_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+        if props.api_version < vk::make_api_version(0, 1, 3, 0) {
+            let v = props.api_version;
+            rejected.push(format!(
+                "{dev_name}: Vulkan {}.{}.{} < 1.3 (update the GPU driver)",
+                vk::api_version_major(v),
+                vk::api_version_minor(v),
+                vk::api_version_patch(v)
+            ));
+            continue;
+        }
+        if sg.subgroup_size < 32 {
+            rejected.push(format!("{dev_name}: subgroup size {} < 32", sg.subgroup_size));
+            continue;
+        }
+        let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
+        instance.get_physical_device_features2(pd, &mut avail2);
+        if avail12.storage_buffer8_bit_access == 0 || avail12.shader_int8 == 0 || avail12.shader_float16 == 0 {
+            rejected.push(format!(
+                "{dev_name}: missing features storageBuffer8BitAccess={} shaderInt8={} shaderFloat16={}",
+                avail12.storage_buffer8_bit_access, avail12.shader_int8, avail12.shader_float16
+            ));
+            continue;
+        }
+        let qfs = instance.get_physical_device_queue_family_properties(pd);
+        let qf = match qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)) {
+            Some(i) => i as u32,
+            None => {
+                rejected.push(format!("{dev_name}: no compute queue"));
+                continue;
+            }
+        };
+        let mp = instance.get_physical_device_memory_properties(pd);
+        let vram: u64 = mp.memory_heaps[..mp.memory_heap_count as usize]
+            .iter()
+            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|h| h.size)
+            .max()
+            .unwrap_or(0);
+        let index = eligible.len();
+        eligible.push(EligibleDev {
+            pd,
+            qf,
+            info: VkDeviceInfo {
+                index,
+                name: dev_name,
+                vendor_id: props.vendor_id,
+                subgroup_size: sg.subgroup_size,
+                vram_bytes: vram,
+                discrete: props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
+            },
+        });
+    }
+    Ok((eligible, rejected))
+}
+
+impl VkContext {
+    /// Lists all eligible Vulkan 1.3+ compute devices in selection-index order (`0, 1, ...`).
+    pub fn list_devices() -> Result<Vec<VkDeviceInfo>, VkError> {
+        unsafe {
+            let entry = Entry::load().map_err(|e| VkError::Load(e.to_string()))?;
+            let app_name = CString::new("ocak").unwrap();
+            let app_info = vk::ApplicationInfo::default()
+                .application_name(&app_name)
+                .api_version(vk::make_api_version(0, 1, 3, 0));
+            let inst_ci = vk::InstanceCreateInfo::default().application_info(&app_info);
+            let instance = entry.create_instance(&inst_ci, None)?;
+            let res = enumerate_eligible_devices(&instance);
+            instance.destroy_instance(None);
+            let (eligible, _) = res?;
+            Ok(eligible.into_iter().map(|e| e.info).collect())
+        }
+    }
+
+    /// Returns the index in `devices` that [`VkContext::new`] would pick under the current `OCAK_GPU` setting.
+    pub fn selected_device_index(devices: &[VkDeviceInfo]) -> Result<usize, VkError> {
+        let sel = std::env::var("OCAK_GPU").ok();
+        select_device_index(devices, sel.as_deref())
+    }
+}
+
 impl VkContext {
     pub fn new() -> Result<Arc<Self>, VkError> {
         Self::create(false)
@@ -251,68 +412,29 @@ impl VkContext {
                 .enabled_layer_names(&layers);
             let instance = entry.create_instance(&inst_ci, None)?;
 
-            let devs = instance.enumerate_physical_devices()?;
-            let mut best: Option<(vk::PhysicalDevice, u32, String, u32, u32, u64, i32)> = None;
-            let mut rejected: Vec<String> = Vec::new();
-            for pd in devs {
-                let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
-                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
-                instance.get_physical_device_properties2(pd, &mut props2);
-                let props = props2.properties;
-                let dev_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
-                if props.api_version < vk::make_api_version(0, 1, 3, 0) {
-                    let v = props.api_version;
-                    rejected.push(format!(
-                        "{dev_name}: Vulkan {}.{}.{} < 1.3 (update the GPU driver)",
-                        vk::api_version_major(v),
-                        vk::api_version_minor(v),
-                        vk::api_version_patch(v)
-                    ));
-                    continue;
-                }
-                if sg.subgroup_size < 32 {
-                    rejected.push(format!("{dev_name}: subgroup size {} < 32", sg.subgroup_size));
-                    continue;
-                }
-                let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
-                let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
-                instance.get_physical_device_features2(pd, &mut avail2);
-                if avail12.storage_buffer8_bit_access == 0 || avail12.shader_int8 == 0 || avail12.shader_float16 == 0 {
-                    rejected.push(format!(
-                        "{dev_name}: missing features storageBuffer8BitAccess={} shaderInt8={} shaderFloat16={}",
-                        avail12.storage_buffer8_bit_access, avail12.shader_int8, avail12.shader_float16
-                    ));
-                    continue;
-                }
-                let qfs = instance.get_physical_device_queue_family_properties(pd);
-                let qf = match qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)) {
-                    Some(i) => i as u32,
-                    None => {
-                        rejected.push(format!("{dev_name}: no compute queue"));
-                        continue;
-                    }
-                };
-                let name = dev_name;
-                let mp = instance.get_physical_device_memory_properties(pd);
-                let vram: u64 = mp.memory_heaps[..mp.memory_heap_count as usize]
-                    .iter()
-                    .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-                    .map(|h| h.size)
-                    .max()
-                    .unwrap_or(0);
-                let mut score = 0i32;
-                if props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
-                    score += 100;
-                }
-                if props.vendor_id == 0x1002 {
-                    score += 50;
-                }
-                if best.as_ref().is_none_or(|b| score > b.6) {
-                    best = Some((pd, qf, name, props.vendor_id, sg.subgroup_size, vram, score));
-                }
+            let (eligible, rejected) = enumerate_eligible_devices(&instance)?;
+            if eligible.is_empty() {
+                instance.destroy_instance(None);
+                return Err(VkError::NoDevice(rejected.join("; ")));
             }
-            let (phys, qf, device_name, vendor_id, subgroup_size, vram_bytes, _) =
-                best.ok_or_else(|| VkError::NoDevice(rejected.join("; ")))?;
+            let infos: Vec<VkDeviceInfo> = eligible.iter().map(|e| e.info.clone()).collect();
+            let sel_env = std::env::var("OCAK_GPU").ok();
+            let chosen_idx = match select_device_index(&infos, sel_env.as_deref()) {
+                Ok(i) => i,
+                Err(e) => {
+                    instance.destroy_instance(None);
+                    return Err(e);
+                }
+            };
+            let chosen = &eligible[chosen_idx];
+            let (phys, qf, device_name, vendor_id, subgroup_size, vram_bytes) = (
+                chosen.pd,
+                chosen.qf,
+                chosen.info.name.clone(),
+                chosen.info.vendor_id,
+                chosen.info.subgroup_size,
+                chosen.info.vram_bytes,
+            );
             let use_tn16 = crate::select::use_qmm_tn16(vendor_id, &device_name);
             let mem_props = instance.get_physical_device_memory_properties(phys);
 
@@ -968,4 +1090,62 @@ fn pipeline_cache_path(instance: &ash::Instance, phys: vk::PhysicalDevice) -> Op
     let props = unsafe { instance.get_physical_device_properties(phys) };
     let uuid: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
     Some(base.join("ocak").join("vk").join(format!("pipeline-cache-{uuid}.bin")))
+}
+
+#[cfg(test)]
+mod device_select_tests {
+    use super::*;
+
+    fn sample_devices() -> Vec<VkDeviceInfo> {
+        vec![
+            VkDeviceInfo {
+                index: 0,
+                name: "Intel(R) UHD Graphics".into(),
+                vendor_id: 0x8086,
+                subgroup_size: 32,
+                vram_bytes: 4 << 30,
+                discrete: false,
+            },
+            VkDeviceInfo {
+                index: 1,
+                name: "NVIDIA GeForce RTX 5060".into(),
+                vendor_id: 0x10de,
+                subgroup_size: 32,
+                vram_bytes: 8 << 30,
+                discrete: true,
+            },
+            VkDeviceInfo {
+                index: 2,
+                name: "AMD Radeon RX 9070".into(),
+                vendor_id: 0x1002,
+                subgroup_size: 64,
+                vram_bytes: 16 << 30,
+                discrete: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn select_default_prefers_discrete_amd() {
+        let devs = sample_devices();
+        assert_eq!(select_device_index(&devs, None).unwrap(), 2);
+        assert_eq!(select_device_index(&devs, Some("  ")).unwrap(), 2);
+    }
+
+    #[test]
+    fn select_by_index_and_substring() {
+        let devs = sample_devices();
+        assert_eq!(select_device_index(&devs, Some("0")).unwrap(), 0);
+        assert_eq!(select_device_index(&devs, Some("1")).unwrap(), 1);
+        assert_eq!(select_device_index(&devs, Some("rtx 5060")).unwrap(), 1);
+        assert_eq!(select_device_index(&devs, Some("9070")).unwrap(), 2);
+        assert_eq!(select_device_index(&devs, Some("intel")).unwrap(), 0);
+    }
+
+    #[test]
+    fn select_rejects_bad_index_or_name() {
+        let devs = sample_devices();
+        assert!(select_device_index(&devs, Some("9")).is_err());
+        assert!(select_device_index(&devs, Some("no-such-gpu")).is_err());
+    }
 }

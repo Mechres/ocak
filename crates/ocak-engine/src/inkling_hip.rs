@@ -303,7 +303,7 @@ impl InklingHipExec {
             .map(|s| s.to_vec())
             .unwrap_or_else(|| vec![1; n_phys]);
 
-        let ctx = HipContext::new(0).map_err(|e| EngineError::Backend(e.to_string()))?;
+        let ctx = HipContext::new_default().map_err(|e| EngineError::Backend(e.to_string()))?;
         let stream = ctx.create_stream().map_err(|e| EngineError::Backend(e.to_string()))?;
         let kernels = HipKernels::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?;
         let iq_kernels = HipIqKernels::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?;

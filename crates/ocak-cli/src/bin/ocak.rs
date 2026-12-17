@@ -12,6 +12,9 @@ use std::time::Instant;
 #[derive(Parser)]
 #[command(name = "ocak", about = "Ocak ground-up LLM CLI & TUI")]
 struct Cli {
+    /// Select GPU by 0-based index (from `ocak hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
+    #[arg(long, global = true, env = "OCAK_GPU")]
+    gpu: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -213,14 +216,17 @@ fn main() -> Result<()> {
             std::env::set_var("HOME", p);
         }
     }
+    let cli = Cli::parse();
+    if let Some(gpu) = cli.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        std::env::set_var("OCAK_GPU", gpu);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(async_main())
+        .block_on(async_main(cli))
 }
 
-async fn async_main() -> Result<()> {
-    let cli = Cli::parse();
+async fn async_main(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Hw => {
             let cpu = cpu_info();
@@ -260,13 +266,26 @@ async fn async_main() -> Result<()> {
                     t.power_watts, t.temp_celsius, t.gpu_busy_percent
                 );
             }
-            match ocak_vk::VkContext::new() {
-                Ok(vk) => println!(
-                    "Vulkan 1.3+: {} (subgroup={}, vram={:.2} GiB)",
-                    vk.device_name(),
-                    vk.subgroup_size(),
-                    vk.vram_bytes() as f64 / (1u64 << 30) as f64
-                ),
+            match ocak_vk::VkContext::list_devices() {
+                Ok(devs) if !devs.is_empty() => {
+                    let sel = ocak_vk::VkContext::selected_device_index(&devs);
+                    println!("Vulkan 1.3+ devices (select with --gpu <index|name> or OCAK_GPU):");
+                    for d in &devs {
+                        let kind = if d.discrete { "discrete" } else { "integrated" };
+                        let mark = if sel.as_ref().ok() == Some(&d.index) { " *" } else { "" };
+                        println!(
+                            "  [{}] {} ({kind}, subgroup={}, vram={:.2} GiB){mark}",
+                            d.index,
+                            d.name,
+                            d.subgroup_size,
+                            d.vram_bytes as f64 / (1u64 << 30) as f64
+                        );
+                    }
+                    if let Err(e) = sel {
+                        println!("  Selection error: {e}");
+                    }
+                }
+                Ok(_) => println!("Vulkan: no eligible 1.3+ compute devices found"),
                 Err(e) => println!("Vulkan: unavailable ({e})"),
             }
             let hip = hip_probe();

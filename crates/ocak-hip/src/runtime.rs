@@ -60,6 +60,43 @@ impl HipContext {
         }))
     }
 
+    /// Initializes HIP on the device selected by `OCAK_GPU` (0-based index or case-insensitive name
+    /// substring), defaulting to device `0` when `OCAK_GPU` is unset or empty.
+    pub fn new_default() -> Result<Arc<Self>, HipError> {
+        let sel = std::env::var("OCAK_GPU").ok();
+        let sel = sel.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let Some(sel) = sel else {
+            return Self::new(0);
+        };
+        let api = HipApi::load()?;
+        let mut count: c_int = 0;
+        api.check(unsafe { (api.get_device_count)(&mut count) })?;
+        if let Ok(idx) = sel.parse::<i32>() {
+            if idx >= 0 && idx < count {
+                return Self::new(idx);
+            }
+            if sel.len() < 3 {
+                return Err(HipError::InvalidArg(format!(
+                    "OCAK_GPU={sel} out of range (found {count} HIP devices)"
+                )));
+            }
+        }
+        let needle = sel.to_ascii_lowercase();
+        let mut names = Vec::with_capacity(count.max(0) as usize);
+        for i in 0..count {
+            if let Ok(info) = query_device_info(&api, i) {
+                if info.name.to_ascii_lowercase().contains(&needle) {
+                    return Self::new(i);
+                }
+                names.push(format!("[{i}] {}", info.name));
+            }
+        }
+        Err(HipError::InvalidArg(format!(
+            "OCAK_GPU={sel:?} matched no HIP device (available: {})",
+            names.join(", ")
+        )))
+    }
+
     pub fn library_name(&self) -> &str {
         &self.api.library_name
     }

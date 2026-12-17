@@ -162,7 +162,7 @@ fn upload_mat_vram_or_gtt(ctx: &Arc<HipContext>, g: &GgufFile, ti: &TensorInfo, 
 impl XingHipExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize, n_cpu_moe: usize) -> Result<Self, EngineError> {
         let cfg = XingConfig::from_gguf(&g)?;
-        let ctx = HipContext::new(0).map_err(|e| EngineError::Backend(e.to_string()))?;
+        let ctx = HipContext::new_default().map_err(|e| EngineError::Backend(e.to_string()))?;
         let stream = ctx.create_stream().map_err(|e| EngineError::Backend(e.to_string()))?;
         let kernels = HipKernels::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?;
         let iq_kernels = HipIqKernels::compile(&ctx).map_err(|e| EngineError::Backend(e.to_string()))?;
