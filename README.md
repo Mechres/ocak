@@ -131,7 +131,8 @@ The binaries are written to `./target/release/ocak` and `./target/release/ocakd`
 ### First steps
 
 ```bash
-# Get a model from Hugging Face into ~/models (owner/repo[:QUANT], default Q4_K_M)
+# Get a model from Hugging Face into ~/models (owner/repo[:QUANT], default Q4_K_M;
+# a split GGUF, -00001-of-0000N, comes with all its parts)
 ./ocak pull unsloth/Qwen3-4B-GGUF
 
 # Chat in the terminal (starts a private ocakd if none is running)

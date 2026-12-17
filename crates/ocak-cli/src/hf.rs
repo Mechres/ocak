@@ -77,14 +77,28 @@ pub struct RepoFile {
     pub sha256: Option<String>,
 }
 
-fn is_split(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.contains("-of-0") && n.ends_with(".gguf")
+fn base_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Chooses the GGUF to download from a repo listing.
-pub fn pick_file<'a>(files: &'a [RepoFile], quant: Option<&str>) -> Result<&'a RepoFile> {
-    let base = |f: &RepoFile| f.path.rsplit('/').next().unwrap_or(&f.path).to_ascii_lowercase();
+/// Every part of the split model `f` belongs to, in order, from the same repository directory; `None` when `f` is an
+/// ordinary file, or when the listing lacks a part.
+fn split_group<'a>(files: &'a [RepoFile], f: &RepoFile) -> Option<Vec<&'a RepoFile>> {
+    let (prefix, _, count) = ocak_gguf::split_name(Path::new(base_name(&f.path)))?;
+    let dir = f.path.rsplit_once('/').map_or("", |(d, _)| d);
+    (1..=count)
+        .map(|i| {
+            let want = format!("{prefix}-{i:05}-of-{count:05}.gguf");
+            files
+                .iter()
+                .find(|g| g.path.rsplit_once('/').map_or("", |(d, _)| d) == dir && base_name(&g.path) == want)
+        })
+        .collect()
+}
+
+/// Chooses the model to download from a repo listing: one file, or every part of a split model (first part first).
+pub fn pick_file<'a>(files: &'a [RepoFile], quant: Option<&str>) -> Result<Vec<&'a RepoFile>> {
+    let base = |f: &RepoFile| base_name(&f.path).to_ascii_lowercase();
     let ggufs: Vec<&RepoFile> = files
         .iter()
         .filter(|f| base(f).ends_with(".gguf") && !base(f).contains("mmproj"))
@@ -93,35 +107,45 @@ pub fn pick_file<'a>(files: &'a [RepoFile], quant: Option<&str>) -> Result<&'a R
         bail!("no .gguf files in this repository");
     }
     let list = || ggufs.iter().map(|f| format!("  {}", f.path)).collect::<Vec<_>>().join("\n");
-    let whole: Vec<&RepoFile> = ggufs.iter().copied().filter(|f| !is_split(&f.path)).collect();
-    let matches = |q: &str| -> Vec<&RepoFile> {
+    // The models on offer, each named like the file Ocak lists it as (a split model without its `-0000N-of-0000M`).
+    let mut models: Vec<(String, Vec<&'a RepoFile>)> = Vec::new();
+    let mut incomplete: Vec<String> = Vec::new();
+    for f in &ggufs {
+        match ocak_gguf::split_name(Path::new(base_name(&f.path))) {
+            None => models.push((base(f), vec![*f])),
+            Some((prefix, no, _)) => match split_group(files, f) {
+                Some(parts) if no == 1 => models.push((format!("{}.gguf", prefix.to_ascii_lowercase()), parts)),
+                Some(_) => {}
+                None => incomplete.push(prefix.to_ascii_lowercase()),
+            },
+        }
+    }
+    // Shortest name first (`Q4_K_M` over `Q4_K_M_XL`...), a single file before a split model of the same name.
+    let best = |q: &str| -> Option<Vec<&'a RepoFile>> {
         let q = q.to_ascii_lowercase();
-        whole.iter().copied().filter(|f| base(f).contains(&q)).collect()
+        models
+            .iter()
+            .filter(|(n, _)| n.contains(&q))
+            .min_by_key(|(n, parts)| (n.len(), parts.len()))
+            .map(|(_, parts)| parts.clone())
     };
-    let chosen = match quant {
-        Some(q) => {
-            let m = matches(q);
-            // Prefer an exact quant token (`Q4_K_M` over `Q4_K_M_XL`...), then the shortest name.
-            m.iter().copied().min_by_key(|f| base(f).len()).ok_or_else(|| {
-                if ggufs.iter().any(|f| base(f).contains(&q.to_ascii_lowercase())) {
-                    anyhow!("`{q}` is a split GGUF, which Ocak cannot load; pick another quant:\n{}", list())
-                } else {
-                    anyhow!("no GGUF matching `{q}`; available:\n{}", list())
-                }
-            })?
-        }
-        None => {
-            if whole.len() == 1 {
-                whole[0]
+    match quant {
+        Some(q) => best(q).ok_or_else(|| {
+            if incomplete.iter().any(|n| n.contains(&q.to_ascii_lowercase())) {
+                anyhow!(
+                    "`{q}` is a split GGUF with parts missing from the repository; available:\n{}",
+                    list()
+                )
             } else {
-                QUANT_PREFERENCE
-                    .iter()
-                    .find_map(|q| matches(q).into_iter().min_by_key(|f| base(f).len()))
-                    .ok_or_else(|| anyhow!("several GGUFs, name one with owner/repo:QUANT; available:\n{}", list()))?
+                anyhow!("no GGUF matching `{q}`; available:\n{}", list())
             }
-        }
-    };
-    Ok(chosen)
+        }),
+        None if models.len() == 1 => Ok(models[0].1.clone()),
+        None => QUANT_PREFERENCE
+            .iter()
+            .find_map(|q| best(q))
+            .ok_or_else(|| anyhow!("several GGUFs, name one with owner/repo:QUANT; available:\n{}", list())),
+    }
 }
 
 fn list_repo(agent: &ureq::Agent, repo: &str, token: Option<&str>) -> Result<Vec<RepoFile>> {
@@ -171,11 +195,20 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Resolves `spec`, downloads it into `dest_dir` (resuming a partial `.part` file) and returns the final path.
+/// One file to fetch: where from, the name to save it as, its size (0 if unknown) and sha256 (if listed).
+struct Download {
+    url: String,
+    name: String,
+    size: u64,
+    sha: Option<String>,
+}
+
+/// Resolves `spec`, downloads it into `dest_dir` (resuming partial `.part` files) and returns the path to load: the
+/// file, or the first part of a split model, all of whose parts are downloaded.
 pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBuf> {
     let agent = agent();
     let token = token.filter(|t| !t.is_empty());
-    let (url, name, size, sha) = match parse_spec(spec)? {
+    let downloads = match parse_spec(spec)? {
         Spec::Url(u) => {
             let name = u
                 .split(['?', '#'])
@@ -185,26 +218,57 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
                 .next()
                 .unwrap_or("model.gguf")
                 .to_string();
-            (u, name, 0, None)
+            vec![Download {
+                url: u,
+                name,
+                size: 0,
+                sha: None,
+            }]
         }
         Spec::Repo { repo, file, quant } => {
             let files = list_repo(&agent, &repo, token.as_deref())?;
-            let f = match &file {
-                Some(p) => files
-                    .iter()
-                    .find(|f| f.path == *p)
-                    .ok_or_else(|| anyhow!("{p} not found in {repo}"))?,
+            let chosen = match &file {
+                Some(p) => {
+                    let f = files
+                        .iter()
+                        .find(|f| f.path == *p)
+                        .ok_or_else(|| anyhow!("{p} not found in {repo}"))?;
+                    // Naming any part of a split model fetches the whole model.
+                    if ocak_gguf::split_name(Path::new(base_name(&f.path))).is_some() {
+                        split_group(&files, f)
+                            .ok_or_else(|| anyhow!("{p} is part of a split GGUF whose other parts are missing from {repo}"))?
+                    } else {
+                        vec![f]
+                    }
+                }
                 None => pick_file(&files, quant.as_deref())?,
             };
-            let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
-            (
-                format!("https://huggingface.co/{repo}/resolve/main/{}", f.path),
-                name,
-                f.size,
-                f.sha256.clone(),
-            )
+            chosen
+                .iter()
+                .map(|f| Download {
+                    url: format!("https://huggingface.co/{repo}/resolve/main/{}", f.path),
+                    name: base_name(&f.path).to_string(),
+                    size: f.size,
+                    sha: f.sha256.clone(),
+                })
+                .collect()
         }
     };
+    if downloads.len() > 1 {
+        let total: u64 = downloads.iter().map(|d| d.size).sum();
+        eprintln!("Split model: {} parts, {} in all", downloads.len(), human(total));
+    }
+    let mut first = None;
+    for d in downloads {
+        let path = download(&agent, token.as_deref(), dest_dir, d)?;
+        first.get_or_insert(path);
+    }
+    first.ok_or_else(|| anyhow!("nothing to download"))
+}
+
+/// Downloads one file into `dest_dir`, resuming a partial `.part` file, and returns its final path.
+fn download(agent: &ureq::Agent, token: Option<&str>, dest_dir: &Path, d: Download) -> Result<PathBuf> {
+    let Download { url, name, size, sha } = d;
     if !name.to_ascii_lowercase().ends_with(".gguf") {
         bail!("`{name}` is not a .gguf file");
     }
@@ -239,7 +303,7 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
     let mut req = agent.get(&url);
     // Only send the token to Hugging Face over https (never to arbitrary or plaintext hosts).
     let hf_host = url.starts_with("https://huggingface.co/") || url.starts_with("https://hf.co/");
-    if let (Some(t), true) = (&token, hf_host) {
+    if let (Some(t), true) = (token, hf_host) {
         req = req.header("Authorization", &format!("Bearer {t}"));
     }
     if have > 0 {
@@ -410,16 +474,32 @@ mod tests {
             f("m-Q4_K_S.gguf"),
             f("mmproj-F16.gguf"),
         ];
-        assert_eq!(pick_file(&files, None).unwrap().path, "m-Q4_K_M.gguf");
-        assert_eq!(pick_file(&files, Some("q8_0")).unwrap().path, "m-Q8_0.gguf");
+        let paths = |v: Vec<&RepoFile>| v.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(pick_file(&files, None).unwrap()), ["m-Q4_K_M.gguf"]);
+        assert_eq!(paths(pick_file(&files, Some("q8_0")).unwrap()), ["m-Q8_0.gguf"]);
         assert!(pick_file(&files, Some("Q2_K")).is_err());
-        // Split GGUFs are never picked by default.
+        // A split model comes with every part, first part first, even when the listing has them out of order.
         let split = [
-            f("m-Q4_K_M-00001-of-00002.gguf"),
-            f("m-Q4_K_M-00002-of-00002.gguf"),
+            f("Q4_K_M/m-Q4_K_M-00002-of-00002.gguf"),
+            f("Q4_K_M/m-Q4_K_M-00001-of-00002.gguf"),
             f("m-Q8_0.gguf"),
         ];
-        assert_eq!(pick_file(&split, None).unwrap().path, "m-Q8_0.gguf");
-        assert!(pick_file(&split, Some("Q4_K_M")).is_err());
+        let both = ["Q4_K_M/m-Q4_K_M-00001-of-00002.gguf", "Q4_K_M/m-Q4_K_M-00002-of-00002.gguf"];
+        assert_eq!(paths(pick_file(&split, Some("Q4_K_M")).unwrap()), both);
+        assert_eq!(paths(pick_file(&split, None).unwrap()), both);
+        // A single file wins over a split model of the same quant; a split model with a missing part is not offered.
+        let mixed = [
+            f("m-Q4_K_M-00001-of-00002.gguf"),
+            f("m-Q4_K_M-00002-of-00002.gguf"),
+            f("m-Q4_K_M.gguf"),
+        ];
+        assert_eq!(paths(pick_file(&mixed, Some("Q4_K_M")).unwrap()), ["m-Q4_K_M.gguf"]);
+        let gap = [f("m-Q6_K-00001-of-00003.gguf"), f("m-Q6_K-00003-of-00003.gguf"), f("m-Q8_0.gguf")];
+        let e = pick_file(&gap, Some("Q6_K")).unwrap_err().to_string();
+        assert!(e.contains("parts missing"), "{e}");
+        assert_eq!(paths(pick_file(&gap, None).unwrap()), ["m-Q8_0.gguf"]);
+        // Parts of another directory do not complete a group.
+        let dirs = [f("a/m-Q4_K_M-00001-of-00002.gguf"), f("b/m-Q4_K_M-00002-of-00002.gguf")];
+        assert!(split_group(&dirs, &dirs[0]).is_none());
     }
 }
