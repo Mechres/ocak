@@ -177,7 +177,7 @@ pub(crate) struct Pipelines {
     pub(crate) quant_swiglu_q8: PipelineBundle,
     /// Integer-dot small-batch matvecs, indexed by qmvq_index.
     pub(crate) qmvq: Vec<PipelineBundle>,
-    /// Routed-expert integer-dot matvecs (`-DID`): Q4_K, Q6_K, IQ4_XS, IQ3_S and IQ3_XXS.
+    /// Routed-expert integer-dot matvecs (`-DID`): Q4_K, Q6_K, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_XS and Q8_0.
     pub(crate) qmvqi: Vec<PipelineBundle>,
     /// Grouped (MoE) integer-dot matmuls, indexed by qmmq_index.
     pub(crate) qmmqg: Vec<PipelineBundle>,
@@ -981,6 +981,7 @@ impl Pipelines {
                     44,
                 )?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_iq2_xs.spv")), "qmvqi_iq2_xs", 6, 44)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q8_0.spv")), "qmvqi_q8_0", 6, 44)?,
             ],
             qmvq: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q4_k.spv")), "qmvq_q4_k", 5, 32)?,
