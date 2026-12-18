@@ -90,6 +90,36 @@ impl Default for MixedDotFeatures {
 }
 
 pub(crate) const STAGING_SIZE: u64 = 64 * 1024 * 1024;
+
+/// `copy_nonoverlapping` of `n` bytes, split over a few threads when large. Loading weights is copy-bound: one core
+/// copies a fresh mmap into the staging buffer at ~5 GB/s, and into a new GTT mapping at ~1 GB/s (every first write
+/// to a page of the mapping faults it in), so several cores load faster.
+///
+/// # Safety
+/// As for `copy_nonoverlapping`.
+unsafe fn par_copy(src: *const u8, dst: *mut u8, n: usize) {
+    const MIN_PART: usize = 4 << 20;
+    let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).clamp(1, 6);
+    let parts = (n / MIN_PART).clamp(1, threads);
+    if parts == 1 {
+        std::ptr::copy_nonoverlapping(src, dst, n);
+        return;
+    }
+    let part = n.div_ceil(parts).next_multiple_of(4096);
+    let (src, dst) = (src as usize, dst as usize);
+    std::thread::scope(|sc| {
+        for i in 1..parts {
+            let off = (i * part).min(n);
+            let len = ((i + 1) * part).min(n) - off;
+            if len > 0 {
+                // SAFETY: disjoint sub-ranges of the caller's valid, non-overlapping regions.
+                sc.spawn(move || unsafe { std::ptr::copy_nonoverlapping((src + off) as *const u8, (dst + off) as *mut u8, len) });
+            }
+        }
+        // SAFETY: as above, the first sub-range.
+        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, part.min(n)) };
+    });
+}
 /// Split-K attention scratch (partial softmax states); wraps with a barrier when exhausted.
 pub(crate) const ATTN_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
 /// Contexts at or below this many attended tokens use the single-pass attention kernel
@@ -804,7 +834,7 @@ impl VkContext {
                 size,
             };
             let ptr = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            par_copy(data.as_ptr(), ptr, data.len());
             self.device.unmap_memory(mem);
             Ok(buffer)
         }
@@ -852,7 +882,7 @@ impl VkContext {
                     self.device.reset_fences(&[exec.up_fences[slot]])?;
                     exec.up_pending[slot] = false;
                 }
-                std::ptr::copy_nonoverlapping(data.as_ptr().add(off), exec.staging_ptr.add(slot * half), chunk);
+                par_copy(data.as_ptr().add(off), exec.staging_ptr.add(slot * half), chunk);
                 let cb = exec.up_cmds[slot];
                 self.device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
                 self.device.begin_command_buffer(
@@ -899,13 +929,24 @@ impl VkContext {
             return Ok(());
         }
         assert!(dst_off.saturating_add(data.len() as u64) <= dst.size, "vk upload out of bounds");
+        // Larger than half the staging buffer: double-buffer it, the CPU copy of one half overlapping the DMA of the
+        // other, then wait for the last copies.
+        if data.len() as u64 > STAGING_SIZE / 2 {
+            {
+                let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
+                self.drain_async(&mut exec);
+            }
+            self.upload_async(dst, dst_off, data)?;
+            self.upload_flush();
+            return Ok(());
+        }
         let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_async(&mut exec);
         let mut off = 0usize;
         while off < data.len() {
             let chunk = (data.len() - off).min(exec.staging_cap as usize);
             unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr().add(off), exec.staging_ptr, chunk);
+                par_copy(data.as_ptr().add(off), exec.staging_ptr, chunk);
                 self.device
                     .reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())?;
                 self.device.begin_command_buffer(
