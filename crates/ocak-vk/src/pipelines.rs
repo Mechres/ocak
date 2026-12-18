@@ -986,6 +986,7 @@ impl Pipelines {
                 )?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_iq2_xs.spv")), "qmvqi_iq2_xs", 6, 44)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q8_0.spv")), "qmvqi_q8_0", 6, 44)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q5_k.spv")), "qmvqi_q5_k", 6, 44)?,
             ],
             qmvq: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q4_k.spv")), "qmvq_q4_k", 5, 32)?,
