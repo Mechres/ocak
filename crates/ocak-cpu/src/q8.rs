@@ -641,6 +641,46 @@ mod avx2 {
         hsum_ps(acc)
     }
 
+    /// IQ3_S row . activations quantized with one scale per 256 (`Q8KAct`): integer accumulation over the whole
+    /// superblock (one float conversion per 256 weights instead of 8).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq3s_q8k(w: &[u8], a: &Q8KAct) -> f32 {
+        use ocak_gguf::iq_tables::IQ3S_GRID;
+        let grid: &[u32; 512] = &IQ3S_GRID;
+        let mut acc = _mm256_setzero_ps();
+        for (sb, blk) in w.chunks_exact(110).enumerate() {
+            let d = h(blk, 0) * a.d[sb];
+            let xq = a.qs.as_ptr().add(sb * 256) as *const u8;
+            let mut sumi = _mm256_setzero_si256();
+            for ib in 0..8 {
+                let qs = &blk[2 + ib * 8..10 + ib * 8];
+                let qh = blk[66 + ib] as usize;
+                let g = _mm256_set_epi32(
+                    grid[(qs[7] as usize) | ((qh << 1) & 256)] as i32,
+                    grid[(qs[6] as usize) | ((qh << 2) & 256)] as i32,
+                    grid[(qs[5] as usize) | ((qh << 3) & 256)] as i32,
+                    grid[(qs[4] as usize) | ((qh << 4) & 256)] as i32,
+                    grid[(qs[3] as usize) | ((qh << 5) & 256)] as i32,
+                    grid[(qs[2] as usize) | ((qh << 6) & 256)] as i32,
+                    grid[(qs[1] as usize) | ((qh << 7) & 256)] as i32,
+                    grid[(qs[0] as usize) | ((qh << 8) & 256)] as i32,
+                );
+                let sg = std::ptr::read_unaligned(blk.as_ptr().add(74 + ib * 4) as *const u32);
+                let xs = _mm256_sign_epi8(ld(xq.add(ib * 32)), signs_pm1(sg));
+                let nib = if ib % 2 == 0 {
+                    blk[106 + ib / 2] & 0xF
+                } else {
+                    blk[106 + ib / 2] >> 4
+                };
+                let s = (1 + 2 * nib) as i16;
+                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(g, xs), _mm256_set1_epi16(s));
+                sumi = _mm256_add_epi32(sumi, p);
+            }
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sumi), _mm256_set1_ps(d), acc);
+        }
+        hsum_ps(acc)
+    }
+
     #[inline(always)]
     unsafe fn iq4_values(q: __m128i) -> __m256i {
         let lut = _mm_loadu_si128(ocak_gguf::iq_tables::KVALUES_IQ4NL.as_ptr() as *const __m128i);
@@ -1388,7 +1428,7 @@ pub fn row_dot_q8(_ty: GgmlType, _w: &[u8], _a: &Q8Act) -> f32 {
 
 /// Formats with a `Q8KAct` (one activation scale per 256) kernel.
 pub fn q8k_supported(ty: GgmlType) -> bool {
-    cfg!(target_arch = "x86_64") && matches!(ty, GgmlType::IQ2XS)
+    cfg!(target_arch = "x86_64") && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ3S)
 }
 
 /// Dot of one quantised row with `Q8KAct` activations. Caller checks `q8k_supported` and `enabled`.
@@ -1398,6 +1438,7 @@ pub fn row_dot_q8k(ty: GgmlType, w: &[u8], a: &Q8KAct) -> f32 {
     unsafe {
         match ty {
             GgmlType::IQ2XS => avx2::dot_iq2xs_q8k(w, a),
+            GgmlType::IQ3S => avx2::dot_iq3s_q8k(w, a),
             _ => unreachable!(),
         }
     }
@@ -1509,6 +1550,37 @@ mod tests {
     }
 
     #[test]
+    fn iq3s_q8k_matches_f32_reference() {
+        if !enabled() {
+            return;
+        }
+        let (k, m) = (768usize, 64usize);
+        let rb = GgmlType::IQ3S.row_bytes(k).unwrap();
+        let mut w: Vec<u8> = (0..rb * m).map(|i| (i.wrapping_mul(2654435761) >> 9) as u8).collect();
+        for sb in 0..w.len() / 110 {
+            let d = half::f16::from_f32(0.01).to_le_bytes();
+            w[sb * 110] = d[0];
+            w[sb * 110 + 1] = d[1];
+        }
+        let x: Vec<f32> = (0..k).map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02).collect();
+        let mut a = Q8KAct::default();
+        a.quantize(&x);
+        let mut a32 = Q8Act::default();
+        a32.quantize(&x);
+        let (mut err_k, mut err_32) = (0f32, 0f32);
+        let mut wf = vec![0f32; k];
+        for r in 0..m {
+            let row = &w[r * rb..(r + 1) * rb];
+            ocak_gguf::quant::dequantize_row(GgmlType::IQ3S, row, &mut wf, k);
+            let mag: f32 = wf.iter().zip(&x).map(|(a, b)| (a * b).abs()).sum::<f32>().max(1e-6);
+            let want = crate::gemv::row_dot(GgmlType::IQ3S, row, &x);
+            err_k = err_k.max((row_dot_q8k(GgmlType::IQ3S, row, &a) - want).abs() / mag);
+            err_32 = err_32.max((row_dot_q8(GgmlType::IQ3S, row, &a32) - want).abs() / mag);
+        }
+        assert!(err_k < 1e-2, "q8k iq3s err {err_k} (per-32 kernel {err_32})");
+    }
+
+    #[test]
     #[ignore = "benchmark"]
     fn iq_expert_par_bench() {
         // 10 IQ2_XS experts (768 -> 4096) over all threads in 512-row tasks, weights spread over 400 MB.
@@ -1575,7 +1647,7 @@ mod tests {
                     std::hint::black_box(&y);
                 }
                 let dt = t.elapsed().as_secs_f64() / iters as f64;
-                if ty == GgmlType::IQ2XS {
+                if q8k_supported(ty) {
                     let mut a = Q8KAct::default();
                     let t2 = std::time::Instant::now();
                     for it in 0..iters {
@@ -1583,7 +1655,7 @@ mod tests {
                         a.quantize(&x);
                         let w = &raw[c * rb * m..(c + 1) * rb * m];
                         for r in 0..m {
-                            y[r] = unsafe { avx2::dot_iq2xs_q8k(&w[r * rb..(r + 1) * rb], &a) };
+                            y[r] = row_dot_q8k(ty, &w[r * rb..(r + 1) * rb], &a);
                         }
                         std::hint::black_box(&y);
                     }
