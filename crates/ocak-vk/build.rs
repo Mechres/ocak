@@ -187,7 +187,9 @@ fn main() {
         (
             "attention_prefill_256q_f2",
             "shaders/attention_prefill.comp",
-            &["-DHDMAX=256", "-DFDOT2", "-DQREG"],
+            // 128 query rows and 4-key tiles: 17.5 -> 11.3 ms per call at 16k tokens (Qwen3.5-4B, RX 6700 XT). R = 256
+            // spills; HD128's QREG build gains nothing from R = 128 (kept at 64 x 16).
+            &["-DHDMAX=256", "-DFDOT2", "-DQREG", "-DR=128u", "-DBK=4u"],
         ),
         ("quant_q8", "shaders/quant_q8.comp", &[]),
         ("quant_swiglu_q8", "shaders/quant_swiglu_q8.comp", &[]),
