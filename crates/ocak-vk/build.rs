@@ -266,6 +266,7 @@ fn main() {
         ("qmvqi_iq3_xxs", "shaders/qmv_q8.comp", &["-DIQ3_XXS", "-DID"]),
         ("qmvqi_iq2_xs", "shaders/qmv_q8.comp", &["-DIQ2_XS", "-DID"]),
         ("qmvqi_q8_0", "shaders/qmv_q8.comp", &["-DQ8_0", "-DID"]),
+        ("qmvqi_q5_k", "shaders/qmv_q8.comp", &["-DQ5_K", "-DID"]),
         ("qmvq_q5_k", "shaders/qmv_q8.comp", &["-DQ5_K"]),
         ("qmvq_q6_k", "shaders/qmv_q8.comp", &["-DQ6_K"]),
         ("qmvq_q8_0", "shaders/qmv_q8.comp", &["-DQ8_0"]),
