@@ -250,7 +250,16 @@ pub struct NemoChonkVkExec {
     last_hidden: Vec<f32>,
     /// `OCAK_NEMOCHONK_PROF=1`: per-token decode phase times, printed every 32 tokens.
     prof: Option<[f64; 5]>,
+    /// VRAM buffer that CPU-tier expert tensors stream through, a range of experts at a time, so a prefill chunk of
+    /// at least `STREAM_MIN_BT` tokens runs those layers' routed experts on the GPU (grouped matmul) instead of the CPU.
+    stream: Option<Buffer>,
+    /// The `moe_list` counts and entries of one streamed range of experts.
+    moe_list_chunk: Buffer,
 }
+
+/// Smallest prefill chunk whose CPU-tier experts stream through VRAM: moving a layer's experts (~0.9 GiB) costs about
+/// as much as ~60 tokens of CPU expert work, and nearly every expert is in use from a few dozen tokens on.
+const STREAM_MIN_BT: u32 = 64;
 
 impl NemoChonkVkExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
@@ -445,6 +454,35 @@ impl NemoChonkVkExec {
         }
         let count = |t: u8| tier.iter().filter(|&&x| x == t).count();
         let (resident_moe, gtt_moe, cpu_moe) = (count(0), count(1), count(2));
+        // Leftover VRAM goes first to the prefill stream buffer when some layers run on the CPU: up to the largest
+        // CPU-tier expert tensor, in whole experts of the largest slice, and only if it holds a useful range (32).
+        let stream_bytes: u64 = if cpu_moe > 0 && std::env::var("OCAK_NEMOCHONK_STREAM").map_or(true, |v| v != "0") {
+            let (mut tensor_max, mut slice_max) = (0u64, 0u64);
+            for (j, &i) in moe_layer_indices.iter().enumerate() {
+                if tier[j] != 2 {
+                    continue;
+                }
+                for s in ["ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                    if let Some(t) = g.tensor(&format!("blk.{i}.{s}")) {
+                        tensor_max = tensor_max.max(t.n_bytes);
+                        slice_max = slice_max.max(t.n_bytes / t.ne[2].max(1));
+                    }
+                }
+            }
+            // `OCAK_NEMOCHONK_STREAM_MB` caps it (less VRAM, more ranges per tensor).
+            let cap = std::env::var("OCAK_NEMOCHONK_STREAM_MB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or(u64::MAX, |mb| mb << 20);
+            let want = tensor_max.min(vram_left).min(cap);
+            match want.checked_div(slice_max) {
+                Some(n) if n >= 32 => n * slice_max,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        vram_left -= stream_bytes;
         // Spend leftover VRAM budget on per-layer ExpertCache LRU slots for GTT MoE layers (only when every routed
         // expert of a token fits: ExpertCache needs at least n_used slots).
         let per_exp_bytes = (0..n_moe)
@@ -459,7 +497,7 @@ impl NemoChonkVkExec {
         };
         let cache_slots = if cache_slots >= cfg.n_used { cache_slots } else { 0 };
         eprintln!(
-            "ocak: nemochonk vk: {} layers ({} GDP, {} MQA, {} MoE: {} VRAM + {} GTT [{} LRU slots/layer] + {} CPU-mmap), max_ctx={}, pb={}",
+            "ocak: nemochonk vk: {} layers ({} GDP, {} MQA, {} MoE: {} VRAM + {} GTT [{} LRU slots/layer] + {} CPU-mmap{}), max_ctx={}, pb={}",
             cfg.n_layer,
             cfg.n_gdp_layers(),
             cfg.n_mqa_layers(),
@@ -468,6 +506,11 @@ impl NemoChonkVkExec {
             gtt_moe,
             cache_slots,
             cpu_moe,
+            if stream_bytes > 0 {
+                format!(", {} MiB prefill stream", stream_bytes >> 20)
+            } else {
+                String::new()
+            },
             max_ctx,
             pb
         );
@@ -585,12 +628,25 @@ impl NemoChonkVkExec {
             });
         }
 
+        let stream = if stream_bytes > 0 {
+            Some(
+                ctx.create_device_buffer(stream_bytes)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let moe_list_chunk = ctx
+            .create_device_buffer(((cfg.n_expert + cfg.n_expert * pb) * 4) as u64)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
         let mut exec = Self {
             g,
             ctx,
             last_logits: vec![0.0; cfg.n_vocab],
             last_hidden: vec![0.0; cfg.n_embd],
             prof: std::env::var("OCAK_NEMOCHONK_PROF").is_ok_and(|v| v != "0").then_some([0.0; 5]),
+            stream,
+            moe_list_chunk,
             cfg,
             max_ctx,
             pb,
@@ -952,7 +1008,8 @@ impl NemoChonkVkExec {
                                     bt,
                                 );
                             } else {
-                                let cached = cache.as_ref().filter(|_| *in_gtt && (bt * n_used) <= 32);
+                                // One resolve maps every routed entry of the chunk to a distinct slot: they must all fit (at most 32 per call).
+                                let cached = cache.as_ref().filter(|c| *in_gtt && bt * n_used <= c.slots.min(32));
                                 let (ids, wu, wd) = if let Some(c) = cached {
                                     let srcs = [&up_exps.buf, &down_exps.buf];
                                     let sizes = [*u_slice, *d_slice];
@@ -1009,6 +1066,75 @@ impl NemoChonkVkExec {
                                 }
                             }
                             rec.barrier();
+                            rec.add_scaled_id_tokens(&self.b.lat_out, 0, &self.b.e_tmp, 0, &self.b.top_w, ld, 0, n_used, true, bt);
+                            rec.barrier();
+                        }
+                        MoeStorage::Cpu { up_ti, down_ti } if bt >= STREAM_MIN_BT && self.stream.is_some() => {
+                            // Prefill: stream this layer's expert tensors through VRAM, a range of experts at a time,
+                            // and run the same grouped matmul as a VRAM layer. Each range's slice of the moe_group
+                            // list (counts, then entries) is copied to `moe_list_chunk` as a list of its own.
+                            let stream = self.stream.as_ref().expect("checked by the guard");
+                            rec.moe_group(&self.b.top_ids, &self.b.moe_list, bt * n_used, n_exp, bt);
+                            rec.barrier();
+                            for (pass, ti) in [up_ti, down_ti].into_iter().enumerate() {
+                                let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+                                let raw = self.g.tensor_data(ti);
+                                let slice = raw.len() as u64 / n_exp as u64;
+                                let per = ((stream.size() / slice) as u32).clamp(1, n_exp);
+                                let (x, x_stride, x_div, x_rows, y) = if pass == 0 {
+                                    (&self.b.lat_in, ld, n_used, bt, &self.b.e_up)
+                                } else {
+                                    rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * *n_ff_exp, self.cfg.relu_clamp);
+                                    rec.barrier();
+                                    (&self.b.e_up, *n_ff_exp, 1, bt * n_used, &self.b.e_tmp)
+                                };
+                                let mut e0 = 0u32;
+                                while e0 < n_exp {
+                                    let e1 = (e0 + per).min(n_exp);
+                                    // The GPU must be done with the previous range before the buffer is overwritten.
+                                    rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+                                    self.ctx
+                                        .upload_async(stream, 0, &raw[(e0 as u64 * slice) as usize..(e1 as u64 * slice) as usize])
+                                        .map_err(|e| EngineError::Backend(e.to_string()))?;
+                                    rec = self.ctx.begin();
+                                    rec.set_defer_barriers(true);
+                                    let n = e1 - e0;
+                                    let list = if n == n_exp {
+                                        &self.b.moe_list
+                                    } else {
+                                        let lc = &self.moe_list_chunk;
+                                        rec.copy_buf_region(&self.b.moe_list, e0 as u64 * 4, lc, 0, n as u64 * 4);
+                                        rec.copy_buf_region(
+                                            &self.b.moe_list,
+                                            (n_exp + e0 * bt) as u64 * 4,
+                                            lc,
+                                            n as u64 * 4,
+                                            (n * bt) as u64 * 4,
+                                        );
+                                        lc
+                                    };
+                                    rec.qmm_grouped(
+                                        ty,
+                                        stream,
+                                        0,
+                                        slice,
+                                        x,
+                                        0,
+                                        x_stride,
+                                        x_div,
+                                        x_rows,
+                                        y,
+                                        0,
+                                        ti.ne[0] as u32,
+                                        ti.ne[1] as u32,
+                                        n,
+                                        Some(list),
+                                        bt,
+                                    );
+                                    rec.barrier();
+                                    e0 = e1;
+                                }
+                            }
                             rec.add_scaled_id_tokens(&self.b.lat_out, 0, &self.b.e_tmp, 0, &self.b.top_w, ld, 0, n_used, true, bt);
                             rec.barrier();
                         }
