@@ -2112,8 +2112,8 @@ impl Qwen4VkExec {
                         }
                         // Pre-quantize all `bt` rows of `mixed` in this phase so `qmv_id_batch` hits `q8_cache`
                         // after `fill_from(down)` without inserting a barrier that stalls the down copy.
-                        if matches!(e.gate.ty, WType::Q4K | WType::Q6K | WType::IQ4XS)
-                            || matches!(e.up.ty, WType::Q4K | WType::Q6K | WType::IQ4XS)
+                        if matches!(e.gate.ty, WType::Q4K | WType::Q6K | WType::IQ4XS | WType::Q8_0)
+                            || matches!(e.up.ty, WType::Q4K | WType::Q6K | WType::IQ4XS | WType::Q8_0)
                         {
                             for t in 0..bt {
                                 rec.prequantize_q8_deferred(&b.mixed, (t * ne) as u64, ne, 1);

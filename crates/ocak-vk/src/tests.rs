@@ -1650,15 +1650,20 @@ fn vk_decode_shapes_bench() {
         let dt = time(&|rec, i| rec.qmv(wt, &bufs[i % copies], 0, &bx, 0, &by, 0, k as u32, m as u32), 60);
         eprintln!("dense {wt:?} k={k} m={m}: {:.1} us ({:.0} GB/s)", dt * 1e6, bytes as f64 / dt / 1e9);
     }
-    // Routed experts: 512 stacked experts, 10 used per call with rotating ids.
-    let (n_exp, n_used) = (512usize, 10u32);
-    let ids: Vec<u32> = (0..64 * n_used as usize).map(|i| ((i * 97 + 13) % n_exp) as u32).collect();
-    let bids = c.create_device_buffer((ids.len() * 4) as u64).unwrap();
-    c.upload(&bids, 0, bytemuck::cast_slice(&ids)).unwrap();
-    let be = c.create_device_buffer((n_used as usize * kmax * 4) as u64).unwrap();
-    c.upload(&be, 0, bytemuck::cast_slice(&vec![0.01f32; n_used as usize * kmax]))
-        .unwrap();
-    for (wt, k, m, per_slot) in [(WType::IQ2XS, 768usize, 4096usize, false), (WType::IQ2XS, 4096, 768, true)] {
+    // Routed experts: 512 stacked experts, 10 used per call with rotating ids (NemoChonk IQ2_XS), then
+    // Qwen4-35B-A3B gate/up and down shapes in Q8_0 (`OCAK_QMV_INT8=0` for the float kernel).
+    for (wt, k, m, per_slot, n_exp, n_used) in [
+        (WType::IQ2XS, 768usize, 4096usize, false, 512usize, 10u32),
+        (WType::IQ2XS, 4096, 768, true, 512, 10),
+        (WType::Q8_0, 2048, 512, false, 256, 8),
+        (WType::Q8_0, 512, 2048, true, 256, 8),
+    ] {
+        let ids: Vec<u32> = (0..64 * n_used as usize).map(|i| ((i * 97 + 13) % n_exp) as u32).collect();
+        let bids = c.create_device_buffer((ids.len() * 4) as u64).unwrap();
+        c.upload(&bids, 0, bytemuck::cast_slice(&ids)).unwrap();
+        let be = c.create_device_buffer((n_used as usize * kmax * 4) as u64).unwrap();
+        c.upload(&be, 0, bytemuck::cast_slice(&vec![0.01f32; n_used as usize * kmax]))
+            .unwrap();
         let (bufs, bytes) = mk(wt, k, m * n_exp, 1);
         let slice = (bytes / n_exp) as u64;
         let (xb, stride) = if per_slot { (&be, k as u32) } else { (&bx, 0) };
@@ -1976,7 +1981,7 @@ fn vk_qmv_id_matches_classic() {
         );
         let int8 = matches!(
             wt,
-            WType::Q4K | WType::Q6K | WType::IQ4XS | WType::IQ3S | WType::IQ3XXS | WType::IQ2XS
+            WType::Q4K | WType::Q6K | WType::IQ4XS | WType::IQ3S | WType::IQ3XXS | WType::IQ2XS | WType::Q8_0
         );
         for sl in 0..count {
             let e = ids[2 + sl] as u64;
