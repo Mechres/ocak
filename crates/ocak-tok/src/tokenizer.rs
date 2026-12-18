@@ -42,10 +42,18 @@ pub struct Tokenizer {
     add_bos: bool,
     add_space_prefix: bool,
     llama3_pre: bool,
-    /// Mistral's tekken pre-tokenizer (`tekken`, `pixtral`, `tekken-num3`): 0 = not tekken, 1 = one token per digit,
-    /// 3 = digits in right-aligned groups of three (`tekken-num3`). Tekken also skips merges for pre-tokens that are
-    /// whole vocabulary tokens (llama.cpp `ignore_merges`).
-    tekken: u8,
+    /// Case-splitting pre-tokenizer (`pre_tokenize_cased`) of Mistral's tekken and of GPT-4o, when the vocabulary
+    /// uses one.
+    cased: Option<Cased>,
+    /// A pre-token that is a whole vocabulary token is that token, whatever the merges say (llama.cpp
+    /// `ignore_merges`, set for the same `tokenizer.ggml.pre` values as there).
+    ignore_merges: bool,
+    /// SentencePiece `metaspace.prepend_scheme = first`: the space prefix goes only on the first piece of text, and
+    /// not when that already starts with a space.
+    spm_prepend_first: bool,
+    /// MiniCPM5 splits digit groups off first and runs the word regex on what lies between, so whitespace right
+    /// before a digit ends its piece and `\s+(?!\S)` keeps all of it.
+    digits_first: bool,
     /// Pre-tokenizer letter class is `[\p{L}\p{M}]` (llama.cpp's `qwen35`), else `\p{L}`.
     marks_are_letters: bool,
     chat_template: Option<String>,
@@ -245,11 +253,43 @@ impl Tokenizer {
             || pre.contains("minicpm")
             || pre.contains("inkling")
             || pre.contains("lfm");
-        let tekken = match pre {
-            "tekken-num3" => 3,
-            "tekken" | "pixtral" => 1,
-            _ => 0,
+        let cased = match pre {
+            "tekken" | "pixtral" => Some(Cased {
+                digits: Digits::One,
+                contractions: false,
+            }),
+            "tekken-num3" => Some(Cased {
+                digits: Digits::Right3,
+                contractions: false,
+            }),
+            "inkling2" | "gpt-4o" | "llama4" | "kanana2" | "talkie" => Some(Cased {
+                digits: Digits::Left3,
+                contractions: true,
+            }),
+            _ => None,
         };
+        let ignore_merges = matches!(
+            pre,
+            "minicpm5"
+                | "llama3"
+                | "llama-v3"
+                | "llama-bpe"
+                | "falcon3"
+                | "falcon-h1"
+                | "midm-2.0"
+                | "jina-v5-nano"
+                | "lfm2"
+                | "youtu"
+                | "qwen4"
+                | "glm4"
+                | "glm5"
+                | "tekken"
+                | "pixtral"
+                | "tekken-num3"
+                | "inkling2"
+        );
+        let spm_prepend_first = g.get_str("tokenizer.ggml.metaspace.prepend_scheme") == Some("first");
+        let digits_first = pre == "minicpm5";
         let marks_are_letters = pre == "qwen35" || pre == "qwen4";
         let chat_template = g.get_str("tokenizer.chat_template").map(|s| s.to_string());
 
@@ -270,7 +310,10 @@ impl Tokenizer {
             add_bos,
             add_space_prefix,
             llama3_pre,
-            tekken,
+            cased,
+            ignore_merges,
+            spm_prepend_first,
+            digits_first,
             marks_are_letters,
             chat_template,
             bytes_table: std::sync::OnceLock::new(),
@@ -392,7 +435,7 @@ impl Tokenizer {
 
     fn encode_spm(&self, text: &str, is_first: bool, out: &mut Vec<u32>) {
         let mut norm = String::with_capacity(text.len() + 3);
-        if is_first && self.add_space_prefix {
+        if is_first && self.add_space_prefix && !(self.spm_prepend_first && text.starts_with(' ')) {
             norm.push('\u{2581}');
         }
         for c in text.chars() {
@@ -647,16 +690,15 @@ impl Tokenizer {
         let has_merges = !self.merge_ranks.is_empty();
         let mut nodes: Vec<Node> = Vec::new();
         let mut heap: BinaryHeap<Cand> = BinaryHeap::new();
-        let pre = if self.tekken > 0 {
-            pre_tokenize_tekken(text, self.tekken == 3)
+        let pre = if let Some(c) = self.cased {
+            pre_tokenize_cased(text, c)
         } else {
-            pre_tokenize_bpe(text, self.llama3_pre, self.marks_are_letters)
+            pre_tokenize_bpe(text, self.llama3_pre, self.marks_are_letters, self.digits_first)
         };
         let mut mapped = String::new();
         for (s, e) in pre {
             let bytes = &text.as_bytes()[s..e];
-            if self.tekken > 0 && bytes.len() > 2 {
-                // ignore_merges: a pre-token that is a whole vocabulary token is that token, whatever the merges say.
+            if self.ignore_merges && bytes.len() >= 2 {
                 mapped.clear();
                 let b2c = gpt2_byte_to_char_cached();
                 mapped.extend(bytes.iter().map(|&b| b2c[b as usize]));
@@ -886,12 +928,30 @@ fn is_letter(c: char, marks: bool) -> bool {
     }
 }
 
-/// Hand-written pre-tokenizer matching llama.cpp's adaptation of Mistral's tekken regex:
+#[derive(Clone, Copy, Debug)]
+enum Digits {
+    /// `\p{N}`
+    One,
+    /// `\p{N}{1,3}`
+    Left3,
+    /// `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`
+    Right3,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cased {
+    digits: Digits,
+    /// GPT-4o: a word may end in `(?i:'s|'t|'re|'ve|'m|'ll|'d)`.
+    contractions: bool,
+}
+
+/// Hand-written pre-tokenizer matching llama.cpp's adaptation of Mistral's tekken and of GPT-4o's regex:
 /// `[^\r\n\p{L}\p{N}]?U*L+ | [^\r\n\p{L}\p{N}]?U+L* | \p{N} | ' '?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+`,
 /// where U is a letter or mark that is not `a-z` and L one that is not `A-Z` (llama.cpp approximates `\p{Lu}` and
-/// `\p{Ll}` that way, so non-ASCII letters are both). With `num3` a run of digits splits into right-aligned groups
-/// of three (`tekken-num3`), otherwise into single digits. No English contractions.
-fn pre_tokenize_tekken(text: &str, num3: bool) -> Vec<(usize, usize)> {
+/// `\p{Ll}` that way, so non-ASCII letters are both). Digits as `cfg.digits` says (tekken: one by one,
+/// `tekken-num3`: right-aligned groups of three, GPT-4o: left-aligned); GPT-4o words also take an English
+/// contraction suffix, tekken has none.
+fn pre_tokenize_cased(text: &str, cfg: Cased) -> Vec<(usize, usize)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let byte_end = |idx: usize| if idx < n { chars[idx].0 } else { text.len() };
@@ -949,6 +1009,14 @@ fn pre_tokenize_tekken(text: &str, num3: bool) -> Vec<(usize, usize)> {
         });
         if let Some(e) = word {
             i = e;
+            if cfg.contractions && i + 1 < n && chars[i].1 == '\'' {
+                let c = |k: usize| if i + k < n { chars[i + k].1.to_ascii_lowercase() } else { '\0' };
+                if matches!(c(1), 's' | 't' | 'm' | 'd') {
+                    i += 2;
+                } else if matches!((c(1), c(2)), ('r', 'e') | ('v', 'e') | ('l', 'l')) {
+                    i += 3;
+                }
+            }
             out.push((byte_end(start), byte_end(i)));
             continue;
         }
@@ -957,12 +1025,11 @@ fn pre_tokenize_tekken(text: &str, num3: bool) -> Vec<(usize, usize)> {
             while is_n(i + r) {
                 r += 1;
             }
-            i += if !num3 {
-                1
-            } else if r % 3 == 0 {
-                3
-            } else {
-                r % 3
+            i += match cfg.digits {
+                Digits::One => 1,
+                Digits::Left3 => r.min(3),
+                Digits::Right3 if r % 3 == 0 => 3,
+                Digits::Right3 => r % 3,
             };
             out.push((byte_end(start), byte_end(i)));
             continue;
@@ -1008,7 +1075,7 @@ fn pre_tokenize_tekken(text: &str, num3: bool) -> Vec<(usize, usize)> {
 }
 
 /// Hand-written pre-tokenizer matching the Qwen2 / Qwen3.5 / Llama-3 byte-level BPE regexes.
-fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool) -> Vec<(usize, usize)> {
+fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool, digits_first: bool) -> Vec<(usize, usize)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let byte_end = |idx: usize| if idx < n { chars[idx].0 } else { text.len() };
@@ -1095,7 +1162,7 @@ fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool) -> Vec<(u
             }
             if let Some(nl) = last_nl {
                 i = nl + 1;
-            } else if j < n && j - start > 1 {
+            } else if j < n && j - start > 1 && !(digits_first && is_n(j)) {
                 // \s+(?!\S): leave last space for the next token
                 i = j - 1;
             } else {
@@ -1158,10 +1225,20 @@ impl IncrementalDetokenizer {
 
 #[cfg(test)]
 mod tekken_tests {
-    use super::pre_tokenize_tekken;
+    use super::{pre_tokenize_cased, Cased, Digits};
 
     fn split(text: &str, num3: bool) -> Vec<&str> {
-        pre_tokenize_tekken(text, num3).into_iter().map(|(s, e)| &text[s..e]).collect()
+        let digits = if num3 { Digits::Right3 } else { Digits::One };
+        pre_tokenize_cased(
+            text,
+            Cased {
+                digits,
+                contractions: false,
+            },
+        )
+        .into_iter()
+        .map(|(s, e)| &text[s..e])
+        .collect()
     }
 
     // Splits as llama.cpp's tekken / tekken-num3 regexes make them (checked against libllama on NemoChonk's vocab).
@@ -1174,5 +1251,33 @@ mod tekken_tests {
         assert_eq!(split("getHTTPResponse HTTP", true), ["get", "HTTPResponse", " HTTP"]);
         assert_eq!(split("ÇALIŞMA şöyle Größe", true), ["ÇALIŞ", "MA", " şöyle", " Größe"]);
         assert_eq!(split("a  b\r\n\r\nc", true), ["a", " ", " b", "\r\n\r\n", "c"]);
+    }
+
+    // GPT-4o (inkling2): English contraction suffix on words, digits in left-aligned groups of three.
+    #[test]
+    fn gpt4o_splits_like_llama_cpp() {
+        let text = "It's 1234567 we'LL";
+        let pieces: Vec<&str> = pre_tokenize_cased(
+            text,
+            Cased {
+                digits: Digits::Left3,
+                contractions: true,
+            },
+        )
+        .into_iter()
+        .map(|(s, e)| &text[s..e])
+        .collect();
+        assert_eq!(pieces, ["It's", " ", "123", "456", "7", " we'LL"]);
+    }
+
+    // MiniCPM5 splits digits off first, so the whitespace before a digit stays one piece.
+    #[test]
+    fn minicpm5_keeps_whitespace_before_digits() {
+        let text = "a  1 b  c";
+        let pieces: Vec<&str> = super::pre_tokenize_bpe(text, true, false, true)
+            .into_iter()
+            .map(|(s, e)| &text[s..e])
+            .collect();
+        assert_eq!(pieces, ["a", "  ", "1", " b", " ", " c"]);
     }
 }
