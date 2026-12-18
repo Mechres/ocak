@@ -266,10 +266,13 @@ impl NemoChonkVkExec {
         let cfg = NemoChonkCfg::from_gguf(&g)?;
         let ctx = VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?;
         let max_ctx = max_ctx.min(cfg.n_ctx).max(1);
+        // Prefill chunk: every chunk re-reads the GTT experts over PCIe (~12.5 GiB on a 12 GB card) and streams the
+        // CPU-tier ones through VRAM, a fixed cost per chunk, so a large chunk amortizes it (IQ2_S, 1024-token prompt:
+        // 256 -> 117, 512 -> 148, 1024 -> 169 tok/s; decode unchanged).
         let pb = std::env::var("OCAK_NEMOCHONK_PB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(256)
+            .unwrap_or(1024)
             .clamp(32, 1024);
 
         // Large untied embedding table goes to GTT (only row-gathered, never multiplied).
@@ -1449,6 +1452,10 @@ impl Executor for NemoChonkVkExec {
             off = end;
         }
         Ok(())
+    }
+
+    fn prefill_chunk_tokens(&self) -> usize {
+        self.pb
     }
 
     fn logits(&self) -> &[f32] {
