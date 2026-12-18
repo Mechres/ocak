@@ -161,7 +161,17 @@ fn main() {
             &["-DHDMAX=128", "-DFDOT2"],
         ),
         (
+            "attention_prefill_128q_f2",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=128", "-DFDOT2", "-DQREG"],
+        ),
+        (
             "attention_prefill_256_f2",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DFDOT2"],
+        ),
+        (
+            "attention_prefill_256q_f2",
             "shaders/attention_prefill.comp",
             &["-DHDMAX=256", "-DFDOT2", "-DQREG"],
         ),
@@ -299,6 +309,8 @@ fn main() {
         "attention_prefill_512",
         "attention_prefill_128_f2",
         "attention_prefill_256_f2",
+        "attention_prefill_128q_f2",
+        "attention_prefill_256q_f2",
     ];
     let twins: Vec<(String, String, Vec<String>)> = jobs
         .iter()

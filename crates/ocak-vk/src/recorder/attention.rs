@@ -835,20 +835,23 @@ impl<'a> Recorder<'a> {
         // Query rows per workgroup: 64, or 32 for the 512-wide build.
         let rows = if head_dim > 256 { 32 } else { 64 };
         let pipe = match head_dim {
+            // The register-resident (`QREG`) builds are compiled for head_dim 128 / 256 exactly.
             0..=128 => self
                 .ctx
                 .pipelines
-                .attention_prefill_128_f2
+                .attention_prefill_128q_f2
                 .as_ref()
+                .filter(|_| head_dim == 128)
+                .or(self.ctx.pipelines.attention_prefill_128_f2.as_ref())
                 .unwrap_or(&self.ctx.pipelines.attention_prefill_128),
-            // The fp16-dot build keeps the query rows in registers and is compiled for head_dim 256 exactly.
-            256 => self
+            129..=256 => self
                 .ctx
                 .pipelines
-                .attention_prefill_256_f2
+                .attention_prefill_256q_f2
                 .as_ref()
+                .filter(|_| head_dim == 256)
+                .or(self.ctx.pipelines.attention_prefill_256_f2.as_ref())
                 .unwrap_or(&self.ctx.pipelines.attention_prefill_256),
-            129..=255 => &self.ctx.pipelines.attention_prefill_256,
             257..=512 if attn_prefill_512_enabled() => &self.ctx.pipelines.attention_prefill_512,
             _ => {
                 self.attention_batch(

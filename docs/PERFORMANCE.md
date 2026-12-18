@@ -66,7 +66,8 @@ experiments are not repeated. Keep it up to date when you try something new: add
   output dim (one dot per two keys instead of an unpack and two FMAs per key: +6-8% kernel, Qwen3-4B 16k-token
   prefill +4.7%). head_dim 256 keeps the query rows in registers (8 lanes per row pair, partial dots summed
   across them) and softmax / P too: the Q tile and P rows were 37 of 54 KB of shared memory; 3.2 -> 4.1 TFLOPS,
-  Qwen3.5-4B 16k-token prefill +14%.
+  Qwen3.5-4B 16k-token prefill +14%. head_dim 128 uses the same build (+3%: 5.7 -> 5.9 TFLOPS, Qwen3-4B
+  16k-token prefill +3.6%); other head sizes keep the shared-memory Q tile. BK = 8 or 32 is slower in both.
 - Recurrent / conv layers: conv history in registers; Inkling conv token-parallel; DeltaNet
   stages q/k/v + per-token scalars in shared memory with 8-lane rows and two reductions per step
   (decode keeps the old 32-lane kernel, faster for 1-4 tokens).

@@ -160,6 +160,9 @@ pub(crate) struct Pipelines {
     pub(crate) attention_prefill_512: PipelineBundle,
     pub(crate) attention_prefill_128_f2: Option<PipelineBundle>,
     pub(crate) attention_prefill_256_f2: Option<PipelineBundle>,
+    /// Query rows, softmax and P in registers (`QREG`), for head_dim 128 / 256 exactly.
+    pub(crate) attention_prefill_128q_f2: Option<PipelineBundle>,
+    pub(crate) attention_prefill_256q_f2: Option<PipelineBundle>,
     pub(crate) argmax: PipelineBundle,
     pub(crate) sum_splits: PipelineBundle,
     pub(crate) quant_q8: PipelineBundle,
@@ -308,6 +311,8 @@ impl Pipelines {
         .chain(self.mla_attn_prefill_f2.iter())
         .chain(self.inkling_attn_prefill_f2.iter())
         .chain(self.attention_prefill_256_f2.iter())
+        .chain(self.attention_prefill_128q_f2.iter())
+        .chain(self.attention_prefill_256q_f2.iter())
         .chain(self.qmmqg.iter())
         .chain(std::iter::once(&self.quant_swiglu_q8))
         .chain([
@@ -887,6 +892,16 @@ impl Pipelines {
             },
             attention_prefill_256_f2: if has_mixed_dot {
                 Some(bp(kv_spv!("attention_prefill_256_f2"), "attention_prefill_256_f2", 4, 48)?)
+            } else {
+                None
+            },
+            attention_prefill_128q_f2: if has_mixed_dot {
+                Some(bp(kv_spv!("attention_prefill_128q_f2"), "attention_prefill_128q_f2", 4, 48)?)
+            } else {
+                None
+            },
+            attention_prefill_256q_f2: if has_mixed_dot {
+                Some(bp(kv_spv!("attention_prefill_256q_f2"), "attention_prefill_256q_f2", 4, 48)?)
             } else {
                 None
             },
