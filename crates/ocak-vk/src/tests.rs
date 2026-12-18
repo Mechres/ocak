@@ -1659,6 +1659,16 @@ fn vk_decode_shapes_bench() {
         (WType::Q8_0, 512, 2048, true, 256, 8),
         (WType::Q5K, 2048, 512, false, 256, 8),
         (WType::Q5K, 512, 2048, true, 256, 8),
+        (WType::Q2K, 2048, 512, false, 256, 8),
+        (WType::Q2K, 512, 2048, true, 256, 8),
+        (WType::Q3K, 2048, 512, false, 256, 8),
+        (WType::Q3K, 512, 2048, true, 256, 8),
+        (WType::IQ2XXS, 2048, 512, false, 256, 8),
+        (WType::IQ2XXS, 512, 2048, true, 256, 8),
+        (WType::IQ2S, 2048, 512, false, 256, 8),
+        (WType::IQ2S, 512, 2048, true, 256, 8),
+        (WType::IQ1M, 2048, 512, false, 256, 8),
+        (WType::IQ4NL, 2048, 512, false, 256, 8),
     ] {
         let ids: Vec<u32> = (0..64 * n_used as usize).map(|i| ((i * 97 + 13) % n_exp) as u32).collect();
         let bids = c.create_device_buffer((ids.len() * 4) as u64).unwrap();
@@ -1963,6 +1973,9 @@ fn vk_qmv_id_matches_classic() {
         WType::IQ2XXS,
         WType::IQ2S,
         WType::IQ1M,
+        WType::Q3K,
+        WType::IQ4NL,
+        WType::PTQ1_0,
     ] {
         let slice = m * wt.row_bytes(k as u32) as usize;
         let raw: Vec<u8> = (0..n_exp * slice).map(|_| next_u8() & 0x3F).collect();
@@ -1986,7 +1999,21 @@ fn vk_qmv_id_matches_classic() {
         );
         let int8 = matches!(
             wt,
-            WType::Q4K | WType::Q5K | WType::Q6K | WType::IQ4XS | WType::IQ3S | WType::IQ3XXS | WType::IQ2XS | WType::Q8_0
+            WType::Q4K
+                | WType::Q5K
+                | WType::Q6K
+                | WType::IQ4XS
+                | WType::IQ3S
+                | WType::IQ3XXS
+                | WType::IQ2XS
+                | WType::Q8_0
+                | WType::Q2K
+                | WType::IQ2XXS
+                | WType::IQ2S
+                | WType::IQ1S
+                | WType::IQ1M
+                | WType::Q3K
+                | WType::IQ4NL
         );
         for sl in 0..count {
             let e = ids[2 + sl] as u64;
