@@ -126,12 +126,7 @@ pub(crate) const ATTN_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
 /// (override with `OCAK_ATTN_SPLIT_MIN` for tuning / A-B testing).
 pub(crate) fn attn_split_min_tokens() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("OCAK_ATTN_SPLIT_MIN")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(128)
-    })
+    *V.get_or_init(|| std::env::var("OCAK_ATTN_SPLIT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
 }
 /// Tokens per split-K chunk.
 /// Flash prefill attention for head_dim 257..=512 (Gemma 4 global layers) is on unless OCAK_ATTN_PREFILL_512=0.
