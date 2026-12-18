@@ -2218,6 +2218,8 @@ fn vk_qmv_int8_matches_classic() {
         WType::IQ1S,
         WType::IQ1M,
         WType::NVFP4,
+        WType::Q5_0,
+        WType::Q4_0,
     ] {
         let rb = wt.row_bytes(k as u32) as usize;
         let raw: Vec<u8> = (0..m * rb).map(|_| next_u8() & 0x3F).collect();

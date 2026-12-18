@@ -170,7 +170,7 @@ pub(crate) struct Pipelines {
     pub(crate) quant_q8_256: PipelineBundle,
     /// Fused swiglu+quantize for the grouped down projection (OCAK_SWIGLU_FUSE=1).
     pub(crate) quant_swiglu_q8: PipelineBundle,
-    /// Integer-dot small-batch matvecs, indexed by qmmq_index.
+    /// Integer-dot small-batch matvecs, indexed by qmvq_index.
     pub(crate) qmvq: Vec<PipelineBundle>,
     /// Routed-expert integer-dot matvecs (`-DID`): Q4_K, Q6_K, IQ4_XS, IQ3_S and IQ3_XXS.
     pub(crate) qmvqi: Vec<PipelineBundle>,
@@ -981,6 +981,8 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_iq1_m.spv")), "qmvq_iq1_m", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_nvfp4.spv")), "qmvq_nvfp4", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_ptq1_0.spv")), "qmvq_ptq1_0", 5, 32)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q5_0.spv")), "qmvq_q5_0", 5, 32)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q4_0.spv")), "qmvq_q4_0", 5, 32)?,
             ],
             qmmqg: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q4_k.spv")), "qmmqg_q4_k", 6, 52)?,
