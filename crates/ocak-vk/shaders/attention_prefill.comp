@@ -35,6 +35,11 @@ float fdot2mix(f16vec2 a, f16vec2 b, float c);
 #define KP2 (BK / 8u)      // keys per lane (8 lanes per row pair)
 #define DP2 (HHD / 8u)     // packed output dims per lane
 #define PS (BK + 1u)       // padded P row stride
+// QREG (head_dim == HDMAX only, with FDOT2): no Q tile in shared memory. The 8 lanes of a row pair hold the
+// pair's query rows in registers, packed dims sub + 8 i each, and every key's partial dots are summed across
+// the 8 lanes, so all of them hold every score of the tile: softmax and P stay in registers too. That frees
+// the 33 KB Q tile and the P rows of HDMAX 256 (54 KB of shared memory and 256 VGPRs before: 4 waves per SIMD).
+#define QPL (HHD / 8u)     // packed query words per lane and row
 layout(local_size_x = (R * 4)) in;
 layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
 layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
@@ -58,7 +63,9 @@ layout(push_constant) uniform PC {
     float softcap;
 } pc;
 
+#ifndef QREG
 shared uint qs[R * HS];
+#endif
 // KV layouts: K and V planes are 8-bit (9-word blocks) unless KV_K4 / KV_V4 (5-word nibble blocks).
 #ifdef KV_K4
 #define KV_KW 5u
@@ -82,7 +89,9 @@ shared f16vec2 vt[(BK / 2u) * uint(HDMAX)];
 #else
 shared uint vs[BK * HS];
 #endif
+#ifndef QREG
 shared float ps[R * PS];
+#endif
 
 void main() {
     uint kvh = gl_WorkGroupID.x;
@@ -91,13 +100,18 @@ void main() {
     uint bq = R / group;
     uint rows = bq * group;   // rows in use (group need not divide 64)
     uint q0 = gl_WorkGroupID.y * bq;
+#ifdef QREG
+    const uint hhd = HHD;   // the dispatch picks this build only for head_dim == HDMAX
+#else
     uint hhd = pc.head_dim >> 1;
+#endif
     uint hwk = ((hhd + 15u) / 16u) * KV_KW;
     uint hwv = ((hhd + 15u) / 16u) * KV_VW;
     uint rowk = pc.n_kv_heads * hwk;
     uint rowv = pc.n_kv_heads * hwv;
     float scale = inversesqrt(float(pc.head_dim));
 
+#ifndef QREG
     // Stage the 64 query rows (pre-scaled) as packed f16.
     for (uint idx = tid; idx < R * hhd; idx += NT) {
         uint r = idx / hhd;
@@ -111,6 +125,7 @@ void main() {
         }
         qs[r * HS + e] = packHalf2x16(v);
     }
+#endif
 
     // Thread = (row pair rp, sub): rows 2 rp and 2 rp + 1; the 8 lanes of a row pair split the
     // keys (scores, key = sub + 8 j) and the packed output dims (dim = sub + 8 j), so each K / V
@@ -123,6 +138,21 @@ void main() {
     uint tok_b = q0 + rb / group;
     bool valid_a = ra < rows && tok_a < pc.n_tok;
     bool valid_b = rb < rows && tok_b < pc.n_tok;
+#ifdef QREG
+    uint qa[QPL];
+    uint qb[QPL];
+    {
+        uint ha = kvh * group + ra % group;
+        uint hb = kvh * group + rb % group;
+        uint ba = pc.q_off + (tok_a * pc.n_heads + ha) * pc.head_dim;
+        uint bb = pc.q_off + (tok_b * pc.n_heads + hb) * pc.head_dim;
+        for (uint i = 0u; i < QPL; i++) {
+            uint e = 2u * (sub + 8u * i);
+            qa[i] = valid_a ? packHalf2x16(vec2(q[ba + e], q[ba + e + 1u]) * scale) : 0u;
+            qb[i] = valid_b ? packHalf2x16(vec2(q[bb + e], q[bb + e + 1u]) * scale) : 0u;
+        }
+    }
+#endif
     uint qpos_a = pc.pos0 + tok_a;
     uint qpos_b = pc.pos0 + tok_b;
     uint ntq = min(bq, pc.n_tok - q0);
@@ -180,6 +210,23 @@ void main() {
     // Per-thread staging slots are the same for every tile: the (key, packed dim) of word u and
     // its word / scale offsets are computed once here (integer division by the runtime head
     // size inside the tile loop cost ~28% of the kernel).
+#ifdef QREG
+    // Compile-time head size: the slots are a shift and a mask away, no registers to keep them in.
+    #define SKEY(u) ((tid + NT * (u)) / HHD)
+    #define SE(u) ((tid + NT * (u)) % HHD)
+    #define SOK(u) true
+    #define SWK(u) ((kvh * hwk + WK(SE(u))) | SHK(SE(u)))
+    #define SSK(u) (kvh * hwk + SK(SE(u)))
+    #define SWV(u) ((kvh * hwv + WV(SE(u))) | SHV(SE(u)))
+    #define SSV(u) (kvh * hwv + SV(SE(u)))
+#else
+    #define SKEY(u) s_key[u]
+    #define SE(u) (tid + NT * (u) - s_key[u] * hhd)
+    #define SOK(u) s_ok[u]
+    #define SWK(u) s_wk[u]
+    #define SSK(u) s_sk[u]
+    #define SWV(u) s_wv[u]
+    #define SSV(u) s_sv[u]
     uint s_key[LPT];
     uint s_wk[LPT];
     uint s_sk[LPT];
@@ -196,29 +243,30 @@ void main() {
         s_wv[u] = (kvh * hwv + WV(e_)) | SHV(e_);
         s_sv[u] = kvh * hwv + SV(e_);
     }
+#endif
     // A page is 16 K rows then 16 V rows (the rows differ in width when only V is 4-bit).
     #define KV_PAGE(t) (pc.layer_kv_off + pt[pc.pt_off + ((t) >> 4)] * 16u * (rowk + rowv))
     #define LOAD_KV(T0, u) { \
-        uint t_ = (T0) + s_key[u]; \
-        bool ok_ = s_ok[u] && t_ <= max_kv; \
+        uint t_ = (T0) + SKEY(u); \
+        bool ok_ = SOK(u) && t_ <= max_kv; \
         uint pb_ = ok_ ? KV_PAGE(t_) : 0u; \
         uint bk_ = pb_ + (t_ & 15u) * rowk; \
         uint bv_ = pb_ + 16u * rowk + (t_ & 15u) * rowv; \
-        DEC_K(pk[u], bk_, s_wk[u], s_sk[u], ok_); \
-        DEC_V(pv[u], bv_, s_wv[u], s_sv[u], ok_); }
+        DEC_K(pk[u], bk_, SWK(u), SSK(u), ok_); \
+        DEC_V(pv[u], bv_, SWV(u), SSV(u), ok_); }
     uint pk[LPT];
     uint pv[LPT];
     for (uint u = 0u; u < LPT; u++) LOAD_KV(t_lo, u);
     for (uint t0 = t_lo; t0 <= max_kv; t0 += BK) {
         for (uint u = 0u; u < LPT; u++) {
-            if (s_ok[u]) {
-                uint e_ = tid + NT * u - s_key[u] * hhd;
-                uint si = s_key[u] * HS + e_;
+            if (SOK(u)) {
+                uint e_ = SE(u);
+                uint si = SKEY(u) * HS + e_;
                 ks[si] = pk[u];
 #ifdef FDOT2
                 f16vec2 v_ = unpackFloat2x16(pv[u]);
-                uint ti_ = (s_key[u] >> 1) * uint(HDMAX) + 2u * e_;
-                if ((s_key[u] & 1u) == 0u) {
+                uint ti_ = (SKEY(u) >> 1) * uint(HDMAX) + 2u * e_;
+                if ((SKEY(u) & 1u) == 0u) {
                     vt[ti_].x = v_.x;
                     vt[ti_ + 1u].x = v_.y;
                 } else {
@@ -236,6 +284,65 @@ void main() {
             for (uint u = 0u; u < LPT; u++) LOAD_KV(t1, u);
         }
 
+#ifdef QREG
+        // Scores of all BK keys for rows a and b, in every lane of the row pair.
+        float sa[BK];
+        float sb[BK];
+        for (uint kk = 0u; kk < BK; kk++) {
+            float pa_ = 0.0, pb_ = 0.0;
+            for (uint i = 0u; i < QPL; i++) {
+                f16vec2 k2 = unpackFloat2x16(ks[kk * HS + sub + 8u * i]);
+                pa_ = fdot2mix(unpackFloat2x16(qa[i]), k2, pa_);
+                pb_ = fdot2mix(unpackFloat2x16(qb[i]), k2, pb_);
+            }
+            sa[kk] = subgroupClusteredAdd(pa_, 8u);
+            sb[kk] = subgroupClusteredAdd(pb_, 8u);
+        }
+        if (pc.softcap > 0.0) {
+            float inv_cap = 1.0 / pc.softcap;
+            for (uint kk = 0u; kk < BK; kk++) {
+                sa[kk] = pc.softcap * tanh(sa[kk] * inv_cap);
+                sb[kk] = pc.softcap * tanh(sb[kk] * inv_cap);
+            }
+        }
+        float tma = -1e30, tmb = -1e30;
+        for (uint kk = 0u; kk < BK; kk++) {
+            uint t = t0 + kk;
+            bool oka = valid_a && (t <= qpos_a ? (pc.sliding_window == 0u || qpos_a - t < pc.sliding_window) : t < pc.vis_end);
+            bool okb = valid_b && (t <= qpos_b ? (pc.sliding_window == 0u || qpos_b - t < pc.sliding_window) : t < pc.vis_end);
+            sa[kk] = oka ? sa[kk] : -3.0e38;
+            sb[kk] = okb ? sb[kk] : -3.0e38;
+            tma = max(tma, sa[kk]);
+            tmb = max(tmb, sb[kk]);
+        }
+        float mna = max(ma, tma), mnb = max(mb, tmb);
+        float ala = exp(ma - mna), alb = exp(mb - mnb);
+        float psa = 0.0, psb = 0.0;
+        for (uint kk = 0u; kk < BK; kk++) {
+            sa[kk] = (sa[kk] > -1.0e38) ? exp(sa[kk] - mna) : 0.0;
+            sb[kk] = (sb[kk] > -1.0e38) ? exp(sb[kk] - mnb) : 0.0;
+            psa += sa[kk];
+            psb += sb[kk];
+        }
+        la = la * ala + psa;
+        lb = lb * alb + psb;
+        ma = mna;
+        mb = mnb;
+        for (uint j = 0u; j < DP2; j++) { acca[j] *= ala; accb[j] *= alb; }
+        for (uint kp = 0u; kp < BK / 2u; kp++) {
+            f16vec2 pa2 = f16vec2(sa[2u * kp], sa[2u * kp + 1u]);
+            f16vec2 pb2 = f16vec2(sb[2u * kp], sb[2u * kp + 1u]);
+            for (uint j = 0u; j < DP2; j++) {
+                uint d_ = kp * uint(HDMAX) + 2u * (sub + 8u * j);
+                f16vec2 v0 = vt[d_];
+                f16vec2 v1 = vt[d_ + 1u];
+                acca[j].x = fdot2mix(pa2, v0, acca[j].x);
+                acca[j].y = fdot2mix(pa2, v1, acca[j].y);
+                accb[j].x = fdot2mix(pb2, v0, accb[j].x);
+                accb[j].y = fdot2mix(pb2, v1, accb[j].y);
+            }
+        }
+#else
         float sa[KP2];
         float sb[KP2];
         for (uint j = 0u; j < KP2; j++) { sa[j] = 0.0; sb[j] = 0.0; }
@@ -322,6 +429,7 @@ void main() {
             }
         }
 #endif
+#endif // QREG
         barrier();
     }
 

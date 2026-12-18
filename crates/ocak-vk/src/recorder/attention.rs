@@ -841,12 +841,14 @@ impl<'a> Recorder<'a> {
                 .attention_prefill_128_f2
                 .as_ref()
                 .unwrap_or(&self.ctx.pipelines.attention_prefill_128),
-            129..=256 => self
+            // The fp16-dot build keeps the query rows in registers and is compiled for head_dim 256 exactly.
+            256 => self
                 .ctx
                 .pipelines
                 .attention_prefill_256_f2
                 .as_ref()
                 .unwrap_or(&self.ctx.pipelines.attention_prefill_256),
+            129..=255 => &self.ctx.pipelines.attention_prefill_256,
             257..=512 if attn_prefill_512_enabled() => &self.ctx.pipelines.attention_prefill_512,
             _ => {
                 self.attention_batch(

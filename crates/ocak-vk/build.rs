@@ -163,7 +163,7 @@ fn main() {
         (
             "attention_prefill_256_f2",
             "shaders/attention_prefill.comp",
-            &["-DHDMAX=256", "-DFDOT2"],
+            &["-DHDMAX=256", "-DFDOT2", "-DQREG"],
         ),
         ("quant_q8", "shaders/quant_q8.comp", &[]),
         ("quant_swiglu_q8", "shaders/quant_swiglu_q8.comp", &[]),

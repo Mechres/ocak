@@ -64,7 +64,9 @@ experiments are not repeated. Keep it up to date when you try something new: add
   tile, 2 query rows per thread; QK uses `OpFDot2MixAcc32VALVE` (fp16 dot, fp32 accumulate) when
   `VK_VALVE_shader_mixed_float_dot_product` is available, and so does P x V, with V staged as key pairs per
   output dim (one dot per two keys instead of an unpack and two FMAs per key: +6-8% kernel, Qwen3-4B 16k-token
-  prefill +4.7%).
+  prefill +4.7%). head_dim 256 keeps the query rows in registers (8 lanes per row pair, partial dots summed
+  across them) and softmax / P too: the Q tile and P rows were 37 of 54 KB of shared memory; 3.2 -> 4.1 TFLOPS,
+  Qwen3.5-4B 16k-token prefill +14%.
 - Recurrent / conv layers: conv history in registers; Inkling conv token-parallel; DeltaNet
   stages q/k/v + per-token scalars in shared memory with 8-lane rows and two reductions per step
   (decode keeps the old 32-lane kernel, faster for 1-4 tokens).
