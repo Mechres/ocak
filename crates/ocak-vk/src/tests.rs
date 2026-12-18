@@ -1398,17 +1398,20 @@ fn vk_attention_prefill_matches_batch() {
         s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
     };
-    // (n_heads, n_kv_heads, head_dim, pos0, n_tok, sliding_window, softcap)
-    for &(nh, nkv, hd, pos0, ntok, sw, softcap) in &[
-        (16u32, 4u32, 128u32, 37u32, 75u32, 0u32, 0.0f32),
-        (8, 8, 64, 0, 40, 0, 0.0),
-        (16, 2, 256, 300, 50, 0, 0.0),
-        (12, 4, 128, 500, 70, 64, 0.0),
-        (24, 4, 256, 100, 70, 0, 0.0),
+    // (n_heads, n_kv_heads, head_dim, pos0, n_tok, sliding_window, softcap, vis_end)
+    for &(nh, nkv, hd, pos0, ntok, sw, softcap, vis) in &[
+        (16u32, 4u32, 128u32, 37u32, 75u32, 0u32, 0.0f32, 0u32),
+        (8, 8, 64, 0, 40, 0, 0.0, 0),
+        (16, 2, 256, 300, 50, 0, 0.0, 0),
+        (12, 4, 128, 500, 70, 64, 0.0, 0),
+        (24, 4, 256, 100, 70, 0, 0.0, 0),
         // Gemma 2 soft-capped attention (hd 256 global & local sliding-window, plus hd 128)
-        (8, 4, 256, 120, 65, 0, 50.0),
-        (16, 8, 256, 500, 70, 128, 50.0),
-        (16, 4, 128, 37, 75, 0, 50.0),
+        (8, 4, 256, 120, 65, 0, 50.0, 0),
+        (16, 8, 256, 500, 70, 128, 50.0, 0),
+        (16, 4, 128, 37, 75, 0, 50.0, 0),
+        // Image tokens attending each other in both directions (Gemma 3 / 4: keys below vis_end visible to all)
+        (8, 4, 256, 0, 70, 0, 0.0, 40),
+        (16, 8, 256, 20, 70, 128, 0.0, 60),
     ] {
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);
@@ -1433,6 +1436,7 @@ fn vk_attention_prefill_matches_batch() {
         let bo2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         let mut rec = c.begin();
         rec.set_attn_softcap(softcap);
+        rec.set_attn_vis_end(vis);
         rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd, n_ctx as u32);
         rec.barrier();
         rec.attention_prefill(&bq, 0, &bkv, 0, &bpt, 0, &bo1, 0, nh, nkv, hd, pos0, sw, ntok);
@@ -1465,6 +1469,8 @@ fn vk_attention_prefill_bench() {
         (32u32, 8u32, 128u32, 0u32, 512u32),
         (32, 8, 128, 12000, 512),
         (32, 8, 128, 24000, 512),
+        // Qwen3.5 / Qwen4 full-attention layers (16 heads, 4 KV heads, head_dim 256).
+        (16, 4, 256, 12000, 512),
     ] {
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);
