@@ -765,14 +765,18 @@ async fn async_main(cli: Cli) -> Result<()> {
             println!("|---|---|---:|---:|---:|---:|---|");
             let _ = std::io::stdout().flush();
 
+            // A context that holds the requested prompt (the engine trims a longer one from the front): 2048 was fixed
+            // before, so `--prompt-tokens 8192` silently measured a 2040-token prefill.
+            let max_ctx = (prompt_tokens + decode_tokens + 64).max(2048);
             for e in entries {
                 let t0 = Instant::now();
                 let kv_pages = if e.size_bytes > 8 * 1024 * 1024 * 1024 { 128 } else { 256 };
+                let kv_pages = kv_pages.max(max_ctx.div_ceil(16));
                 let eng_res = NativeEngine::load(
                     &e.path,
                     EngineOptions {
                         backend: bk,
-                        max_ctx: 2048,
+                        max_ctx,
                         kv_pages,
                     },
                 );

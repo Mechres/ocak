@@ -75,7 +75,13 @@ shared uint qs[R * HS];
 #define DEC_V DEC8
 #endif
 shared uint ks[BK * HS];
+#ifdef FDOT2
+// V staged as key pairs: vt[kp * HDMAX + d] = (v[2 kp][d], v[2 kp + 1][d]), so P x V is one fp16 dot (fp32
+// accumulate) per two keys and output dim instead of an unpack and two fp32 FMAs per key and dim pair.
+shared f16vec2 vt[(BK / 2u) * uint(HDMAX)];
+#else
 shared uint vs[BK * HS];
+#endif
 shared float ps[R * PS];
 
 void main() {
@@ -206,9 +212,22 @@ void main() {
     for (uint t0 = t_lo; t0 <= max_kv; t0 += BK) {
         for (uint u = 0u; u < LPT; u++) {
             if (s_ok[u]) {
-                uint si = s_key[u] * HS + (tid + NT * u - s_key[u] * hhd);
+                uint e_ = tid + NT * u - s_key[u] * hhd;
+                uint si = s_key[u] * HS + e_;
                 ks[si] = pk[u];
+#ifdef FDOT2
+                f16vec2 v_ = unpackFloat2x16(pv[u]);
+                uint ti_ = (s_key[u] >> 1) * uint(HDMAX) + 2u * e_;
+                if ((s_key[u] & 1u) == 0u) {
+                    vt[ti_].x = v_.x;
+                    vt[ti_ + 1u].x = v_.y;
+                } else {
+                    vt[ti_].y = v_.x;
+                    vt[ti_ + 1u].y = v_.y;
+                }
+#else
                 vs[si] = pv[u];
+#endif
             }
         }
         barrier();
@@ -278,6 +297,21 @@ void main() {
         for (uint j = 0u; j < DP2; j++) { acca[j] *= ala; accb[j] *= alb; }
         barrier();
 
+#ifdef FDOT2
+        for (uint kp = 0u; kp < BK / 2u; kp++) {
+            f16vec2 pa2 = f16vec2(ps[ra * PS + 2u * kp], ps[ra * PS + 2u * kp + 1u]);
+            f16vec2 pb2 = f16vec2(ps[rb * PS + 2u * kp], ps[rb * PS + 2u * kp + 1u]);
+            for (uint j = 0u; j < DP2; j++) {
+                uint d_ = kp * uint(HDMAX) + 2u * (sub + 8u * j);
+                f16vec2 v0 = vt[d_];
+                f16vec2 v1 = vt[d_ + 1u];
+                acca[j].x = fdot2mix(pa2, v0, acca[j].x);
+                acca[j].y = fdot2mix(pa2, v1, acca[j].y);
+                accb[j].x = fdot2mix(pb2, v0, accb[j].x);
+                accb[j].y = fdot2mix(pb2, v1, accb[j].y);
+            }
+        }
+#else
         for (uint kk = 0u; kk < BK; kk++) {
             float pa = ps[ra * PS + kk];
             float pb = ps[rb * PS + kk];
@@ -287,6 +321,7 @@ void main() {
                 accb[j] += pb * v;
             }
         }
+#endif
         barrier();
     }
 

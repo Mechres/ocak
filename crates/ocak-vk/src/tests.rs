@@ -1465,6 +1465,8 @@ fn vk_attention_prefill_bench() {
         (32u32, 8u32, 128u32, 0u32, 512u32),
         (32, 8, 128, 12000, 512),
         (32, 8, 128, 24000, 512),
+        // Qwen3.5 / Qwen4 full-attention layers (16 heads, 4 KV heads, head_dim 256).
+        (16, 4, 256, 12000, 512),
     ] {
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);

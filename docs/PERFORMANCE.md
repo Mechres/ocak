@@ -62,7 +62,9 @@ experiments are not repeated. Keep it up to date when you try something new: add
   `mla_attn_prefill.comp`): K/V tiles staged once per workgroup for many query rows,
   **padded shared rows** (64-word rows put every lane on one bank), register prefetch of the next
   tile, 2 query rows per thread; QK uses `OpFDot2MixAcc32VALVE` (fp16 dot, fp32 accumulate) when
-  `VK_VALVE_shader_mixed_float_dot_product` is available.
+  `VK_VALVE_shader_mixed_float_dot_product` is available, and so does P x V, with V staged as key pairs per
+  output dim (one dot per two keys instead of an unpack and two FMAs per key: +6-8% kernel, Qwen3-4B 16k-token
+  prefill +4.7%).
 - Recurrent / conv layers: conv history in registers; Inkling conv token-parallel; DeltaNet
   stages q/k/v + per-token scalars in shared memory with 8-lane rows and two reductions per step
   (decode keeps the old 32-lane kernel, faster for 1-4 tokens).
