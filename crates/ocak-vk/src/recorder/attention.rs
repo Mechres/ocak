@@ -1073,6 +1073,8 @@ impl<'a> Recorder<'a> {
                 let hpw = if group <= 4 || head_dim > 256 { 4 } else { attn_gqa_hpw() };
                 let pipe = if head_dim > 256 {
                     &self.ctx.pipelines.attention_split_gqa4_wide
+                } else if hpw == 4 && head_dim <= 128 {
+                    &self.ctx.pipelines.attention_split_gqa4_n1
                 } else if hpw == 4 {
                     &self.ctx.pipelines.attention_split_gqa4
                 } else {
