@@ -302,7 +302,7 @@ impl<'a> Recorder<'a> {
         if m == 0 || batch == 0 {
             return true; // nothing to compute
         }
-        let Some(qi) = qmvq_index(ty) else { return false };
+        let Some(qi) = qmmq_index(ty) else { return false };
         if batch == 0 || batch > 8 || !w_off.is_multiple_of(4) {
             return false;
         }

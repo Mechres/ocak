@@ -50,18 +50,10 @@ pub(crate) fn qmmq_index(ty: WType) -> Option<usize> {
         WType::IQ1M => Some(14),
         WType::NVFP4 => Some(15),
         WType::PTQ1_0 => Some(16),
-        _ => None,
-    }
-}
-
-/// Formats with an integer-dot small-batch matvec (`Pipelines::qmvq`): every `qmmq_index`
-/// format, then Q5_0 and Q4_0 (decode only; their prefill stays on the tiled float kernel).
-pub(crate) fn qmvq_index(ty: WType) -> Option<usize> {
-    qmmq_index(ty).or(match ty {
         WType::Q5_0 => Some(17),
         WType::Q4_0 => Some(18),
         _ => None,
-    })
+    }
 }
 
 /// Integer-dot prefill matmuls are on unless OCAK_MMQ=0.
