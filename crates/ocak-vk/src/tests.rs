@@ -1412,6 +1412,10 @@ fn vk_attention_prefill_matches_batch() {
         // Image tokens attending each other in both directions (Gemma 3 / 4: keys below vis_end visible to all)
         (8, 4, 256, 0, 70, 0, 0.0, 40),
         (16, 8, 256, 20, 70, 128, 0.0, 60),
+        // Gemma 4 global layers: head_dim 512, group 4 (E4B) and 16 (12B), with image tokens
+        (8, 2, 512, 300, 70, 0, 0.0, 0),
+        (16, 1, 512, 100, 50, 0, 0.0, 0),
+        (8, 2, 512, 0, 70, 0, 0.0, 40),
     ] {
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);

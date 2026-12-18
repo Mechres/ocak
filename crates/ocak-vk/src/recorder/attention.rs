@@ -813,7 +813,8 @@ impl<'a> Recorder<'a> {
 
     /// Flash-style causal prefill attention (attention_prefill.comp) for queries at pos..pos+batch:
     /// each workgroup stages K/V tiles once for group * (64 / group) query rows of one KV head.
-    /// Falls back to `attention_batch` when head_dim > 512 or the GQA group exceeds the row count (64; 32 above 256).
+    /// Falls back to `attention_batch` when head_dim > 512 or the GQA group exceeds the row count (64; 32 for
+    /// head_dim 257..=511 and when the head_dim-512 register build is missing).
     pub fn attention_prefill(
         &mut self,
         q: &Buffer,
@@ -832,8 +833,9 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         let group = n_heads / n_kv_heads.max(1);
-        // Query rows per workgroup: 64, or 32 for the 512-wide build.
-        let rows = if head_dim > 256 { 32 } else { 64 };
+        // Query rows per workgroup: 64, or 32 for the 512-wide shared-memory build.
+        let q512 = head_dim == 512 && self.ctx.pipelines.attention_prefill_512q_f2.is_some();
+        let rows = if head_dim > 256 && !q512 { 32 } else { 64 };
         let pipe = match head_dim {
             // The register-resident (`QREG`) builds are compiled for head_dim 128 / 256 exactly.
             0..=128 => self
@@ -852,7 +854,13 @@ impl<'a> Recorder<'a> {
                 .filter(|_| head_dim == 256)
                 .or(self.ctx.pipelines.attention_prefill_256_f2.as_ref())
                 .unwrap_or(&self.ctx.pipelines.attention_prefill_256),
-            257..=512 if attn_prefill_512_enabled() => &self.ctx.pipelines.attention_prefill_512,
+            257..=512 if attn_prefill_512_enabled() => self
+                .ctx
+                .pipelines
+                .attention_prefill_512q_f2
+                .as_ref()
+                .filter(|_| q512)
+                .unwrap_or(&self.ctx.pipelines.attention_prefill_512),
             _ => {
                 self.attention_batch(
                     q,

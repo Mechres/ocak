@@ -162,6 +162,14 @@ fn main() {
             &["-DHDMAX=512", "-DR=32u", "-DBK=8u"],
         ),
         (
+            // Gemma 4 global layers: query rows in registers with 16 lanes per row pair (the per-lane registers of
+            // the 256 build), 64 rows x 4 keys: 79.8 -> 14.4 ms per call at 16k tokens (E4B, RX 6700 XT). R = 32
+            // 23.6 ms, BK 8 / 2 15.0 / 15.7 ms, R = 128 spills; FDOT2 alone on the shared-memory build: -2.4%.
+            "attention_prefill_512q_f2",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=512", "-DFDOT2", "-DQREG", "-DLR=16u", "-DR=64u", "-DBK=4u"],
+        ),
+        (
             "attention_prefill_128_f2",
             "shaders/attention_prefill.comp",
             &["-DHDMAX=128", "-DFDOT2"],
@@ -328,6 +336,7 @@ fn main() {
         "attention_prefill_128",
         "attention_prefill_256",
         "attention_prefill_512",
+        "attention_prefill_512q_f2",
         "attention_prefill_128_f2",
         "attention_prefill_256_f2",
         "attention_prefill_128q_f2",
