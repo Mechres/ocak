@@ -1,0 +1,52 @@
+name: Performance report
+description: Slower than expected, slower than another engine, or numbers from a GPU we have not tested
+labels: [performance]
+body:
+  - type: markdown
+    attributes:
+      value: Numbers from GPUs we do not own (Intel Arc, NVIDIA, RDNA3/4, Apple) are welcome even when nothing is wrong.
+  - type: input
+    id: version
+    attributes:
+      label: Ocak version
+      description: Release (e.g. v0.8.3) or commit hash.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      description: Exact GGUF file name and quantization.
+    validations:
+      required: true
+  - type: textarea
+    id: hw
+    attributes:
+      label: "`ocak hw` output"
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: bench
+    attributes:
+      label: "`ocak bench` output"
+      description: "e.g. `ocak bench --models-dir <dir> --filter <model> --prompt-tokens 512 --decode-tokens 64`. Add `--prompt-tokens 16384` too if long context is the problem."
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: placement
+    attributes:
+      label: Load log (MoE models)
+      description: "The `ocak:` lines printed at load, e.g. `ocak: qwen4exp experts: N layers in VRAM ..., M in host memory ..., K on the CPU`. They show where the experts ended up."
+      render: text
+  - type: textarea
+    id: compare
+    attributes:
+      label: Comparison (optional)
+      description: The other engine, its version and exact settings (e.g. llama.cpp `--n-cpu-moe`, context size), and its numbers on the same model and machine.
+  - type: textarea
+    id: setup
+    attributes:
+      label: Context size and settings
+      description: Context length, `OCAK_*` variables, KV cache type, and whether MTP / prompt lookup was on.

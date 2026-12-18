@@ -1,0 +1,55 @@
+name: Bug report
+description: A crash, wrong output, a model that fails to load, or an API problem
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for the report. The `ocak hw` output and the exact model file make most problems reproducible.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Ocak version
+      description: Release (e.g. v0.8.3) or commit hash if built from source.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      description: Exact GGUF file name and where it came from (e.g. `unsloth/Qwen4-35B-A3B-GGUF`, `UD-IQ4_XS`).
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      options: [Vulkan (default), HIP, CPU]
+    validations:
+      required: true
+  - type: textarea
+    id: hw
+    attributes:
+      label: "`ocak hw` output"
+      description: GPU, driver, VRAM and RAM.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and settings
+      description: The `ocak` / `ocakd` command line and any `OCAK_*` environment variables you set.
+      render: shell
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The `ocak:` lines printed while loading (placement, KV capacity) and any error or panic message.
+      render: text
