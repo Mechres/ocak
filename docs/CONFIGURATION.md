@@ -129,7 +129,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_DELTANET_CHUNK=1` | off | Enable chunkwise-parallel DeltaNet (`deltanet_chunk_128`) for large prefill batches (`batch >= 256`, `head_dim == 128`, no snapshots; off by default due to float drift at 185k+ context). |
 | `OCAK_SWIGLU_FUSE=0` | on | Disable fused `swiglu` + Q8 quantization (`quant_swiglu_q8`) on grouped MoE down projections. |
 | `OCAK_LIVE_STATS=0` | on | Silence live `[speed]` prefill and rolling 32-token decode/draft lines on stderr. |
-| `OCAK_ATTN_SPLIT_MIN` | 128 | Context length from which decode attention is split across workgroups. |
+| `OCAK_ATTN_SPLIT_MIN` | 32 | Context length from which decode attention is split across workgroups. |
 | `OCAK_ATTN_SPLIT_CHUNK` | 64 | Minimum tokens per split (per-head kernel). |
 | `OCAK_ATTN_GQA=0` | on | Disable the grouped-query split attention kernel (head_dim up to 512; Gemma 4 global layers use a 4-head, 512-wide build). |
 | `OCAK_ATTN_PREFILL_512=0` | on | Vulkan: disable the flash prefill attention kernel for head_dim 257-512 (Gemma 4 global layers; falls back to the single-pass wide kernel). |
