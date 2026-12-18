@@ -1738,6 +1738,8 @@ fn vk_qmm_grouped_matches_qmv() {
         WType::IQ3XXS,
         WType::IQ1S,
         WType::IQ1M,
+        WType::Q5_0,
+        WType::Q4_0,
     ]
     .into_iter()
     .flat_map(|wt| [(wt, false), (wt, true)])
@@ -2152,6 +2154,8 @@ fn vk_qmm_int8_matches_qmv() {
             WType::IQ1M,
             WType::NVFP4,
             WType::PTQ1_0,
+            WType::Q5_0,
+            WType::Q4_0,
         ] {
             let rb = wt.row_bytes(k as u32) as usize;
             let raw: Vec<u8> = (0..m * rb).map(|_| next_u8() & 0x3F).collect();

@@ -175,7 +175,7 @@ pub(crate) struct Pipelines {
     pub(crate) quant_q8_256: PipelineBundle,
     /// Fused swiglu+quantize for the grouped down projection (OCAK_SWIGLU_FUSE=1).
     pub(crate) quant_swiglu_q8: PipelineBundle,
-    /// Integer-dot small-batch matvecs, indexed by qmvq_index.
+    /// Integer-dot small-batch matvecs, indexed by qmmq_index.
     pub(crate) qmvq: Vec<PipelineBundle>,
     /// Routed-expert integer-dot matvecs (`-DID`): Q4_K, Q6_K, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_XS and Q8_0.
     pub(crate) qmvqi: Vec<PipelineBundle>,
@@ -949,6 +949,8 @@ impl Pipelines {
                 bp(qmm_spv!("/qmmq256_iq1_m.spv", "/qmmq256_16_iq1_m.spv"), "qmmq256_iq1_m", 5, 40)?,
                 bp(qmm_spv!("/qmmq256_nvfp4.spv", "/qmmq256_16_nvfp4.spv"), "qmmq256_nvfp4", 5, 40)?,
                 bp(qmm_spv!("/qmmq256_ptq1_0.spv", "/qmmq256_16_ptq1_0.spv"), "qmmq256_ptq1_0", 5, 40)?,
+                bp(qmm_spv!("/qmmq256_q5_0.spv", "/qmmq256_16_q5_0.spv"), "qmmq256_q5_0", 5, 40)?,
+                bp(qmm_spv!("/qmmq256_q4_0.spv", "/qmmq256_16_q4_0.spv"), "qmmq256_q4_0", 5, 40)?,
             ],
             qmmq: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_q4_k.spv")), "qmmq_q4_k", 5, 40)?,
@@ -968,6 +970,8 @@ impl Pipelines {
                 bp(qmm_spv!("/qmmq_iq1_m.spv", "/qmmq16_iq1_m.spv"), "qmmq_iq1_m", 5, 40)?,
                 bp(qmm_spv!("/qmmq_nvfp4.spv", "/qmmq16_nvfp4.spv"), "qmmq_nvfp4", 5, 40)?,
                 bp(qmm_spv!("/qmmq_ptq1_0.spv", "/qmmq16_ptq1_0.spv"), "qmmq_ptq1_0", 5, 40)?,
+                bp(qmm_spv!("/qmmq_q5_0.spv", "/qmmq16_q5_0.spv"), "qmmq_q5_0", 5, 40)?,
+                bp(qmm_spv!("/qmmq_q4_0.spv", "/qmmq16_q4_0.spv"), "qmmq_q4_0", 5, 40)?,
             ],
             qmvqi: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q4_k.spv")), "qmvqi_q4_k", 6, 44)?,
@@ -1032,6 +1036,8 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_iq1_m.spv")), "qmmqg_iq1_m", 6, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_nvfp4.spv")), "qmmqg_nvfp4", 6, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_ptq1_0.spv")), "qmmqg_ptq1_0", 6, 52)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q5_0.spv")), "qmmqg_q5_0", 6, 52)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q4_0.spv")), "qmmqg_q4_0", 6, 52)?,
             ],
         })
     }
