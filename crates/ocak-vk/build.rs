@@ -273,6 +273,8 @@ fn main() {
         ("qmvq_iq1_m", "shaders/qmv_q8.comp", &["-DIQ1_M"]),
         ("qmvq_nvfp4", "shaders/qmv_q8.comp", &["-DNVFP4"]),
         ("qmvq_ptq1_0", "shaders/qmv_q8.comp", &["-DPTQ1_0"]),
+        ("qmvq_q5_0", "shaders/qmv_q8.comp", &["-DQ5_0"]),
+        ("qmvq_q4_0", "shaders/qmv_q8.comp", &["-DQ4_0"]),
         ("qmmqg_q4_k", "shaders/qmm_q8.comp", &["-DQ4_K", "-DGROUPED"]),
         ("qmmqg_q5_k", "shaders/qmm_q8.comp", &["-DQ5_K", "-DGROUPED"]),
         ("qmmqg_q6_k", "shaders/qmm_q8.comp", &["-DQ6_K", "-DGROUPED"]),

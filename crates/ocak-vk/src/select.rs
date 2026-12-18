@@ -54,6 +54,16 @@ pub(crate) fn qmmq_index(ty: WType) -> Option<usize> {
     }
 }
 
+/// Formats with an integer-dot small-batch matvec (`Pipelines::qmvq`): every `qmmq_index`
+/// format, then Q5_0 and Q4_0 (decode only; their prefill stays on the tiled float kernel).
+pub(crate) fn qmvq_index(ty: WType) -> Option<usize> {
+    qmmq_index(ty).or(match ty {
+        WType::Q5_0 => Some(17),
+        WType::Q4_0 => Some(18),
+        _ => None,
+    })
+}
+
 /// Integer-dot prefill matmuls are on unless OCAK_MMQ=0.
 /// Fused swiglu+quantize for the grouped down projection (env `OCAK_SWIGLU_FUSE=0` disables).
 /// Measured (daemon, 64K-token prefill, adjacent pairs): on 945.1/944.3 vs off
