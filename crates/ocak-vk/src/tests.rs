@@ -129,27 +129,35 @@ fn vk_qmv_all_types_match_cpu() {
         WType::NVFP4,
         WType::PTQ1_0,
     ] {
-        let (k, m) = (512usize, 37usize);
-        let w = rand_weights(ty, k, m, &mut rng);
-        let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
-        let mut y_cpu = vec![0f32; m];
-        ocak_cpu::gemv_f32(ty.ggml(), &w, &x, &mut y_cpu, k, m);
+        // K = 192 (6 blocks of 32, not a whole 256 superblock) is Bienenelfe's expert down projection.
+        let ks: &[usize] = if ty.ggml().block().is_none_or(|(b, _)| b == 32) {
+            &[512, 192]
+        } else {
+            &[512]
+        };
+        for &k in ks {
+            let m = 37usize;
+            let w = rand_weights(ty, k, m, &mut rng);
+            let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
+            let mut y_cpu = vec![0f32; m];
+            ocak_cpu::gemv_f32(ty.ggml(), &w, &x, &mut y_cpu, k, m);
 
-        let bw = c.create_device_buffer(w.len() as u64).unwrap();
-        let bx = c.create_device_buffer((k * 4) as u64).unwrap();
-        let by = c.create_device_buffer((m * 4) as u64).unwrap();
-        c.upload(&bw, 0, &w).unwrap();
-        c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
-        let mut rec = c.begin();
-        rec.set_mmq(false);
-        rec.qmv(ty, &bw, 0, &bx, 0, &by, 0, k as u32, m as u32);
-        rec.finish_and_wait().unwrap();
-        let mut y_gpu = vec![0f32; m];
-        c.download(&by, 0, bytemuck::cast_slice_mut(&mut y_gpu)).unwrap();
-        for r in 0..m {
-            let err = (y_cpu[r] - y_gpu[r]).abs();
-            let tol = 2e-3 * (1.0 + y_cpu[r].abs());
-            assert!(err < tol, "{ty:?} row {r}: cpu={} gpu={} err={err}", y_cpu[r], y_gpu[r]);
+            let bw = c.create_device_buffer(w.len() as u64).unwrap();
+            let bx = c.create_device_buffer((k * 4) as u64).unwrap();
+            let by = c.create_device_buffer((m * 4) as u64).unwrap();
+            c.upload(&bw, 0, &w).unwrap();
+            c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+            let mut rec = c.begin();
+            rec.set_mmq(false);
+            rec.qmv(ty, &bw, 0, &bx, 0, &by, 0, k as u32, m as u32);
+            rec.finish_and_wait().unwrap();
+            let mut y_gpu = vec![0f32; m];
+            c.download(&by, 0, bytemuck::cast_slice_mut(&mut y_gpu)).unwrap();
+            for r in 0..m {
+                let err = (y_cpu[r] - y_gpu[r]).abs();
+                let tol = 2e-3 * (1.0 + y_cpu[r].abs());
+                assert!(err < tol, "{ty:?} k {k} row {r}: cpu={} gpu={} err={err}", y_cpu[r], y_gpu[r]);
+            }
         }
     }
 }

@@ -405,6 +405,7 @@ impl CpuExec {
         let (sel, weights): (Vec<usize>, Vec<f32>) = if m.sigmoid {
             let probs: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
             let biased: Vec<f32> = match &l.exp_probs_b {
+                Some(b) if m.bias_on_logit => logits.iter().zip(b).map(|(&v, &bi)| v + bi).collect(),
                 Some(b) => probs.iter().zip(b).map(|(&p, &bi)| p + bi).collect(),
                 None => probs.clone(),
             };
@@ -925,6 +926,7 @@ impl CpuExec {
             if m.sigmoid {
                 let probs: Vec<f32> = lg.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
                 let biased: Vec<f32> = match &l.exp_probs_b {
+                    Some(b) if m.bias_on_logit => lg.iter().zip(b).map(|(&v, &bi)| v + bi).collect(),
                     Some(b) => probs.iter().zip(b).map(|(&p, &bi)| p + bi).collect(),
                     None => probs.clone(),
                 };

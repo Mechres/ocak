@@ -2206,6 +2206,7 @@ impl Executor for VkExec {
                 use_rope_factors,
                 head_gate_w,
                 attn_gate_w,
+                n_rot,
                 ..
             } = &l.mixer
             {
@@ -2269,7 +2270,7 @@ impl Executor for VkExec {
                         c.n_head as u32,
                         *n_head_kv,
                         c.head_dim as u32,
-                        c.n_rot as u32,
+                        *n_rot,
                         (s.pos as i64 + s.rope_delta) as u32,
                         *rope_base,
                         c.rope_mode,
@@ -2627,14 +2628,20 @@ impl VkExec {
                 Some(b) => (b, true),
                 None => (&self.router_logits, false),
             };
-            rec.moe_topk_batch(
+            // Bias mode: 0 none, 1 added to the sigmoid probability, 2 added to the raw logit.
+            let bias_mode = match (has_bias, m.bias_on_logit) {
+                (false, _) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+            };
+            rec.moe_topk_batch_mode(
                 &self.router_logits,
                 bias_buf,
                 &self.top_ids,
                 &self.top_w,
                 n_exp,
                 n_used,
-                has_bias,
+                bias_mode,
                 m.norm_weights,
                 m.scale,
                 batch,
@@ -3492,6 +3499,7 @@ impl VkExec {
                     use_rope_factors,
                     head_gate_w,
                     attn_gate_w,
+                    n_rot,
                     ..
                 } => {
                     let (xin, xoff) = self.prepare_hadamard(&mut rec, &self.xn, 0, ne, 1, wq.hadamard || wk.hadamard || wv.hadamard, None);
@@ -3563,7 +3571,7 @@ impl VkExec {
                             c.n_head as u32,
                             *n_head_kv,
                             c.head_dim as u32,
-                            c.n_rot as u32,
+                            *n_rot,
                             rope_pos,
                             *rope_base,
                             c.rope_mode,

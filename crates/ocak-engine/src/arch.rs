@@ -103,6 +103,11 @@ pub struct ArchSpec {
     pub moe_vram_reserve_mb: u64,
     /// Allow non-1.0 `rope.scaling.factor` without linear RoPE scaling (handled by custom executor).
     pub allows_custom_rope_scaling: bool,
+    /// Global (non-sliding) attention layers use no positional encoding (NoPE): `bienenelfe1`.
+    pub nope_global: bool,
+    /// The sigmoid router adds `exp_probs_b` to the raw logit for the selection (`bienenelfe1`) instead of to the
+    /// sigmoid probability (MiniCPM5 / GLM-4 MoE).
+    pub router_bias_on_logit: bool,
 }
 
 impl ArchSpec {
@@ -137,6 +142,8 @@ impl ArchSpec {
             default_cpu_moe: 0,
             moe_vram_reserve_mb: 0,
             allows_custom_rope_scaling: false,
+            nope_global: false,
+            router_bias_on_logit: false,
         }
     }
 }
@@ -300,6 +307,18 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         hip_supported: false,
         allows_custom_rope_scaling: true,
         ..ArchSpec::base("nemochonk")
+    },
+    ArchSpec {
+        // Aleph Alpha Bienenelfe (Mini / 1.1): sliding-window layers with RoPE, NoPE global layers, sandwich norms,
+        // QK-norm, 384 sigmoid-routed experts (logit bias for the selection) plus one shared expert.
+        layout: LayerLayout::PeriodicSwa,
+        moe: MoeStyle::SigmoidShared,
+        may_have_post_norms: true,
+        nope_global: true,
+        router_bias_on_logit: true,
+        hip_supported: false,
+        moe_vram_reserve_mb: 1024,
+        ..ArchSpec::base("bienenelfe1")
     },
 ];
 

@@ -1623,6 +1623,9 @@ impl<'a> Recorder<'a> {
         mode: u32,
         batch: u32,
     ) {
+        if n_rot == 0 {
+            return; // NoPE layer
+        }
         let pc = [
             off_u32(q_off),
             off_u32(k_off),

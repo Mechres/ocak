@@ -64,6 +64,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 | `glm4`, `glm4moe` | GLM-4-9B / 32B, GLM-4.5-Air / 4.5 / 4.6 / 4.7 | dense fused gate/up + post-norms (`glm4`), sigmoid MoE with selection bias + shared experts (`glm4moe`); Vulkan, HIP and CPU |
 | `mistral3` | Ministral 3 (3B / 8B / 14B), Mistral Small 3.1 / 3.2, Devstral | dense/MoE GQA, sliding-window attention, native YaRN RoPE scaling; Vulkan, HIP and CPU |
 | `minicpm5_moe` | MiniCPM5-15B-A2.5B (160 experts, 16 + 1 shared) | leading dense layer, gated GQA, sigmoid router with selection bias + shared expert, native XML tool calling; Vulkan, HIP and CPU |
+| `bienenelfe1` | Bienenelfe-Mini (12B, 384 experts, 6 + 1 shared), Bienenelfe-1.1 (78B-A3.5B, untested) | 513-token sliding-window layers with RoPE + NoPE global layers, sandwich norms, QK-norm, sigmoid router with logit selection bias; Vulkan and CPU (HIP falls back to Vulkan) |
 | `nanbeige` | Nanbeige4.3-3B (22x2 looped layers) | looped dense GQA with inter-loop RMSNorm and per-logical-layer KV cache; Vulkan, HIP and CPU |
 | `xing4_0` | Xing4.0-29B-A4B | 64-expert MoE, MLA attention, hyper-connections |
 | `inkling2_loop` | Inkling-2-Mini (26.4B) | looped 128-expert MoE, NVFP4 |

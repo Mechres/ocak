@@ -207,6 +207,17 @@ Decided against, or not possible here, with the reason:
   CPU and Vulkan kernels) and runs on the CPU reference executor as well. 31B (18 GB dense) runs with the layers that do
   not fit in free VRAM kept in host-visible memory (`ocak: weights exceed free VRAM`, generic for every dense
   model): ~2.6 tok/s here, output identical to llama.cpp.
+- **Bienenelfe (`bienenelfe1`, added 2026-12-19)**: Aleph Alpha's Bienenelfe-Mini (12B, 384 experts of width 192,
+  6 routed + 1 shared) runs on Vulkan and the CPU executor (HIP falls back to Vulkan: its router kernel stops at 256
+  experts). It reuses the `PeriodicSwa` layout with the per-layer `sliding_window_pattern` array: 513-token
+  sliding-window layers with RoPE, global layers without positional encoding (`nope_global`: `n_rot = 0`, the rope
+  dispatch is skipped), Gemma-style sandwich norms, QK-norm, and a sigmoid router whose selection bias is added to the
+  raw logit (`router_bias_on_logit`, `moe_topk` mode 2) with unnormalized sigmoid weights. Verified against llama.cpp
+  (logit cosine 0.9994-0.99995 Vulkan, 0.9996-0.9999 CPU over six prompts, one prompt at 0.998 Vulkan; CPU greedy text identical to
+  llama.cpp's CPU run, greedy text unchanged with 20 layers' experts in host memory (expert cache on and off), needle 3.5k tokens back and counting to 1500 correct on
+  both backends, chat template with reasoning and tool calls). Q4_K_M on the 12 GB card: 4.6k tok/s prefill at 512
+  tokens, 4.1k at 4096 (llama.cpp 4.9k / 4.0k), ~198 tok/s decode (llama.cpp 263: the gap is launch-bound small
+  matvecs, about 40 dispatches per layer). Bienenelfe-1.1 has the same architecture but was not run here.
 - **Gemma 3**: 1B and 4B are verified against llama.cpp (greedy text, logits, sliding window past 1024 tokens,
   tokenizer, chat template). 27B is supported too (its query scale `1/sqrt(n_embd/n_head)` is folded into the
   query-norm weights at load; ~3.5 tok/s here with half the weights in host memory); the 4B+ models take images (see below). On HIP prompt-lookup drafts are off for

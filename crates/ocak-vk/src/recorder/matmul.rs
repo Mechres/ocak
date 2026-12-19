@@ -21,7 +21,7 @@ impl<'a> Recorder<'a> {
             WType::BF16 if k.is_multiple_of(8) => &self.ctx.pipelines.qmv_bf16_wg,
             _ => return false,
         };
-        if k < 2048 || m > 512 || !w_off.is_multiple_of(16) || !x_off.is_multiple_of(4) {
+        if k < 1024 || m > 512 || !w_off.is_multiple_of(16) || !x_off.is_multiple_of(4) {
             return false;
         }
         let mut t = 0u32;

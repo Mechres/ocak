@@ -138,6 +138,8 @@ pub struct MoeConfig {
     pub leading_dense: usize,
     /// Width of the shared expert FFN (`ffn_{gate,up,down}_shexp.weight`); 0 when absent.
     pub n_ff_shexp: usize,
+    /// Sigmoid router: the selection bias is added to the raw logit (`bienenelfe1`), not to the probability.
+    pub bias_on_logit: bool,
 }
 
 impl MoeConfig {
@@ -540,21 +542,32 @@ impl ModelConfig {
                 } else {
                     g.arch_u64("attention.sliding_window_pattern").unwrap_or(6) as usize
                 };
-                let base_swa = g.arch_f64("rope.freq_base_swa").unwrap_or(10000.0) as f32;
+                // A per-layer pattern array (`bienenelfe1`) wins over the period.
+                let pat = swa_pat.filter(|a| a.len() >= n_layer);
+                // Gemma GGUFs may omit the sliding layers' base (10k); elsewhere it defaults to the main base.
+                let base_swa = if arch.starts_with("gemma") {
+                    g.arch_f64("rope.freq_base_swa").unwrap_or(10000.0) as f32
+                } else {
+                    rope_base_swa
+                };
                 if swa_win == 0 || period == 0 {
-                    return Err(EngineError::Unsupported("gemma3 without a sliding window".into()));
+                    return Err(EngineError::Unsupported(format!("{arch} without a sliding window")));
                 }
                 n_head_kv_max = kv_scalar;
+                let n_rot_main = g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
                 for i in 0..n_layer {
-                    let is_swa = i % period < period - 1;
+                    let is_swa = match pat {
+                        Some(a) => a[i] != 0,
+                        None => i % period < period - 1,
+                    };
                     layer_kinds.push(LayerKind::FullAttn {
                         n_head_kv: kv_scalar,
                         head_dim,
                         n_head,
-                        n_rot: g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+                        n_rot: if !is_swa && spec.nope_global { 0 } else { n_rot_main },
                         writes_kv: true,
                         gated_q: false,
-                        qk_norm: arch == "gemma3",
+                        qk_norm: g.tensor(&format!("blk.{i}.attn_q_norm.weight")).is_some(),
                         kv_layer_idx: i,
                         sliding_window: if is_swa { swa_win } else { 0 },
                         rope_base: if is_swa { base_swa } else { rope_base_main },
@@ -621,7 +634,9 @@ impl ModelConfig {
                 })
                 .map(|v| v as usize)
                 .unwrap_or_else(|| req("feed_forward_length").map(|v| v as usize / n_used.max(1)).unwrap_or(0));
-            if n_expert == 0 || n_used == 0 || n_used > n_expert || n_expert > 256 || n_ff_exp == 0 {
+            // The sigmoid router (`moe_topk`) takes up to 512 experts, the softmax one (`moe_topk_softmax`) 256.
+            let max_expert = if spec.moe == MoeStyle::SigmoidShared { 512 } else { 256 };
+            if n_expert == 0 || n_used == 0 || n_used > n_expert || n_expert > max_expert || n_ff_exp == 0 {
                 return Err(EngineError::Unsupported(format!(
                     "{arch} with {n_expert} experts / {n_used} used / ffn {n_ff_exp}"
                 )));
@@ -696,6 +711,7 @@ impl ModelConfig {
                 norm_weights,
                 leading_dense,
                 n_ff_shexp,
+                bias_on_logit: sigmoid_shared && spec.router_bias_on_logit,
             })
         } else {
             None
