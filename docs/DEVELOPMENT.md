@@ -192,6 +192,18 @@ Decided against, or not possible here, with the reason:
   read over PCIe by the small-batch matvecs; prefill (batches of 32+) DMA-copies a layer's experts into a VRAM
   staging buffer and runs the expert-grouped tiled matmuls. Qwen3-30B-A3B Q4_K_M with 24 of 48 layers host-resident:
   ~34 tok/s decode, ~480 tok/s prefill. Dense layers among the routed ones (`mlp_only_layers`) are rejected at load.
+- **Nemotron-H (`nemotron_h_moe`, `nemotron_h`)**: `nemotron_h_exec.rs` (CPU reference) and `nemotron_h_vk.rs`
+  (Vulkan): Mamba2 layers with `mamba2_conv` (strided xBC input, conv bias) and `mamba2_scan` (one workgroup per head,
+  the state in registers, the `D` skip and `silu(z)` gate fused; head_dim <= 64, d_state <= 128), no-RoPE GQA on the
+  paged KV kernels, `ReLU²` experts placed VRAM -> GTT -> CPU like NemoChonk. Nemotron 3 Nano 30B-A3B Q4_K_M against
+  llama.cpp (oracle `parity-test`): logit cosine 0.997-0.9999 on four prompts for Vulkan and for the CPU (Vulkan vs CPU
+  0.9988-0.9997; the three disagree by about the same amount, also with `OCAK_QMV_INT8=0 OCAK_MMQ=0`), same top-1
+  everywhere; count-test, counting to 1500 (7.9k tokens) and a 5.4k-token needle pass. Chat renders the model's own
+  template (`<think>\n` opened by the prompt, the system turn always present, tools declared in its XML layout) and
+  tool calls use the Qwen4 dialect; that template needed `none is iterable` to be false, as in Python Jinja. No HIP
+  path (`--backend hip` loads Vulkan), no slots or MTP; prefill submissions split every 8 layers
+  (`OCAK_NEMOTRON_PREFILL_SPLIT`), chunk `OCAK_NEMOTRON_PB` (512). Decode (~32 tok/s with 14 of 23 MoE layers in
+  GTT) is bound by expert reads over PCIe.
 - **Gemma 4 (`gemma4`)**: E2B, E4B, 12B, 26B-A4B (MoE), and 31B run on Vulkan, on the HIP executor (26B-A4B spills routed experts with the VRAM expert cache when needed; 31B dense falls back to Vulkan when it exceeds free VRAM) and on
   the CPU (HIP: wide-head kernels in a second `HipDenseOps` module compiled with `-DHD_WIDE`, 32-way split-K for the
   512-wide layers; E4B ~57 tok/s short / 44 tok/s at 8k tokens vs 78 / 71 on Vulkan, same text as llama.cpp).

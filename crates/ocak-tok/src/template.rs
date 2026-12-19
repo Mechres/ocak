@@ -618,6 +618,11 @@ impl JinjaTemplate {
         // `| trim` must see through the literal fence around message content (Gemma and others trim it).
         env.add_filter("trim", |v: String| -> String { trim_fenced(&v) });
         env.add_function("strftime_now", |fmt: String| strftime_now(&fmt));
+        // Python Jinja: `none is iterable` is false (minijinja iterates none as empty), so a template's
+        // `tools is iterable and tools | length > 0` (Nemotron 3) does not reach `length` on none.
+        env.add_test("iterable", |v: minijinja::Value| {
+            !v.is_none() && !v.is_undefined() && v.try_iter().is_ok()
+        });
         // HF renders templates with `tojson` = `json.dumps(x, ensure_ascii=False, indent=..)`: `", "` / `": "`
         // separators and no HTML escaping. minijinja's own filter escapes `<>&'` and prints compact JSON, so tool
         // definitions reached Qwen4 with every apostrophe as `\u0027`.
@@ -871,7 +876,9 @@ pub fn resolve_template(
     // Qwen4's template is ChatML-shaped but not Qwen3's: it always opens with a `Reasoning effort is set to ...` system
     // turn, generates after a bare `<think>`, and renders tools and tool turns itself, so only the model's own
     // template reproduces its prompts.
-    let own_template = chat_template.is_some_and(|t| t.contains("Reasoning effort is set to"));
+    // Nemotron 3 (`truncate_history_thinking`): ChatML-shaped too, but its generation prompt opens `<think>\n` (or an
+    // empty `<think></think>` without thinking), it always renders a system turn, and tools use its own XML layout.
+    let own_template = chat_template.is_some_and(|t| t.contains("Reasoning effort is set to") || t.contains("truncate_history_thinking"));
     if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
         return (fam, None);
     }
@@ -1060,6 +1067,18 @@ mod jinja_tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn none_is_not_iterable() {
+        // Nemotron 3: `tools is iterable and tools | length > 0` must not reach `length` when no tools are given.
+        let t = JinjaTemplate::new(
+            "{%- if tools is iterable and tools | length > 0 %}T{% endif %}{{ 'x' is iterable }}{{ [] is iterable }}",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(t.render(&[], false, false).unwrap(), "TrueTrue");
     }
 
     #[test]

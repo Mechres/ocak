@@ -512,10 +512,11 @@ impl NativeEngine {
             }
         }
         let mut exec: Box<dyn Executor> = if cfg.arch.starts_with("nemotron_h") {
-            if opts.backend != BackendKind::CpuAvx2 {
-                eprintln!("ocak: {} runs on the CPU (no GPU path yet)", cfg.arch);
+            match opts.backend {
+                #[cfg(feature = "vulkan")]
+                BackendKind::Vulkan => Box::new(crate::nemotron_h_vk::NemotronHVkExec::new(Arc::clone(&g), max_ctx)?),
+                _ => Box::new(crate::nemotron_h_exec::NemotronHCpuExec::new(Arc::clone(&g), max_ctx)?),
             }
-            Box::new(crate::nemotron_h_exec::NemotronHCpuExec::new(Arc::clone(&g), max_ctx)?)
         } else if cfg.arch == "nemochonk" {
             match opts.backend {
                 #[cfg(feature = "vulkan")]

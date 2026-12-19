@@ -46,6 +46,8 @@ fn main() {
         "add_rms_norm_quant",
         "shortconv_step",
         "ssm_conv_silu",
+        "mamba2_conv",
+        "mamba2_scan",
         "deltanet_step",
         "deltanet_step_tok",
         "gdp_step",

@@ -21,8 +21,8 @@ pub enum ToolDialect {
     /// `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>` (the Qwen3.5
     /// family: RVN, Ternary Bonsai, ...).
     QwenXml,
-    /// Qwen4: the QwenXml call layout, but tools, calls and results go through the model's own Jinja template
-    /// (`tool_declare` + structured messages, results as `tool` turns).
+    /// Qwen4 and Nemotron 3: the QwenXml call layout, but tools, calls and results go through the model's own Jinja
+    /// template (`tool_declare` + structured messages, results as `tool` turns).
     Qwen4,
     /// MiniCPM5 MoE: `<function name="NAME"><param name="KEY">VALUE</param></function>` (with optional CDATA),
     /// tools declared and results returned through the model's own Jinja template.
@@ -59,7 +59,8 @@ impl ToolDialect {
     pub fn for_model(fam: TemplateFamily, arch: &str) -> Self {
         if arch == "gemma4" {
             Self::Gemma4
-        } else if arch == "qwen4exp" {
+        } else if arch == "qwen4exp" || arch.starts_with("nemotron_h") {
+            // Nemotron 3 uses the same XML calls and declares tools in its own template.
             Self::Qwen4
         } else if arch == "qwen35" {
             Self::QwenXml
