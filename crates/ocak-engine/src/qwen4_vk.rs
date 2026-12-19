@@ -3,7 +3,7 @@
 //! is reached). The routed experts live in VRAM for as many layers as fit, the rest in host-visible GTT memory that
 //! the GPU reads over PCIe; layers that fit in neither fall back to the CPU (`Qwen4Exec`, which is also the
 //! numerical reference and does the PLE n-gram gather).
-use crate::exec::{EngineError, Executor, Out};
+use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::qwen4_exec::{Hc, Mat, Mixer, Qwen4Exec};
 use ocak_gguf::GgufFile;
 use ocak_vk::{Buffer, VkContext, WType};
@@ -212,6 +212,55 @@ struct Bufs {
     pt: Buffer,
 }
 
+/// Everything one sequence leaves behind on the device and the CPU: full-attention KV and indexer key caches, DeltaNet
+/// conv/SSM states, the RoPE triples of its positions, the PLE conv history and the token history. The working
+/// sequence's set lives in the layers and `Bufs`; each multi-slot sequence owns one, exchanged with the working one by
+/// handle (`swap_seq`), so loading or saving a slot copies nothing.
+struct SeqSet {
+    cap: usize,
+    /// First capacity of this set's growth tiers.
+    base: usize,
+    /// Whether this set's buffers are in host-visible GTT memory (VRAM was full when it was made).
+    gtt: bool,
+    /// Per full-attention layer: KV, and the indexer's (raw, pooled) key caches.
+    full: Vec<(Buffer, Option<(Buffer, Buffer)>)>,
+    /// Per linear layer: (conv state, SSM state).
+    lin: Vec<(Buffer, Buffer)>,
+    pos3_all: Buffer,
+    ple_hist: Buffer,
+    cpu: crate::qwen4_exec::State,
+}
+
+/// One row of a multi-slot decode step: the sequence's slot, its cache position and its RoPE position.
+#[derive(Clone, Copy)]
+struct RowSeq {
+    slot: usize,
+    pos: usize,
+    rope: i32,
+}
+
+/// Most sequences one multi-slot submit carries (more are run in groups).
+const MAX_ROWS: usize = 8;
+
+/// Per-row scratch of a multi-slot step: the sequence-state kernels read and write rows at offset 0, so each row's
+/// slice is copied here, stepped against its own sequence's state, and copied back.
+struct RowScratch {
+    qkv_raw: Buffer,
+    alpha: Buffer,
+    beta: Buffer,
+    qkv_conv: Buffer,
+    dn_out: Buffer,
+    q: Buffer,
+    attn: Buffer,
+    idx_q: Buffer,
+    idx_ids: Buffer,
+    idx_cnt: Buffer,
+    ple_nrm: Buffer,
+    ple_g: Buffer,
+    ple_res: Buffer,
+    ple_tmp: Buffer,
+}
+
 pub struct Qwen4VkExec {
     cpu: Qwen4Exec,
     ctx: Arc<VkContext>,
@@ -265,6 +314,19 @@ pub struct Qwen4VkExec {
     /// PLE conv kernel and dilation (1, 1 without PLE).
     ple_conv: (u32, u32),
     n_vocab: usize,
+    /// Multi-slot sequence states by slot id (`slot_state_alloc`).
+    slots: Vec<Option<SeqSet>>,
+    /// Whether the working sequence's buffers are in GTT (a slot's set swapped in).
+    seq_gtt: bool,
+    /// Rows of the multi-slot step being recorded (empty: the chunk is consecutive tokens of the working sequence).
+    rows: Vec<RowSeq>,
+    row_scratch: Vec<RowScratch>,
+    /// Logits of every row of a multi-slot step (`MAX_ROWS` x vocabulary), and the last step's rows read back.
+    row_logits_buf: Option<Buffer>,
+    row_logits: Vec<f32>,
+    /// Token capacity the capacity-sized scratch (`idx_score`, the identity page table) is allocated for: the largest
+    /// capacity of the working set and every slot set.
+    scratch_cap: usize,
 }
 
 /// One input position: its embedding (token or image), the token the PLE hash sees, and its RoPE triple.
@@ -357,6 +419,18 @@ fn regrow_in(ctx: &Arc<VkContext>, buf: &mut Buffer, new_bytes: u64, zero: bool,
     }
     *buf = nb;
     Ok(())
+}
+
+/// First capacity of a multi-slot sequence's caches (`OCAK_QWEN4_SLOT_CAP0`, default 2048 tokens).
+fn slot_cap0() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OCAK_QWEN4_SLOT_CAP0")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2048)
+            .max(256)
+    })
 }
 
 fn regrow(ctx: &Arc<VkContext>, buf: &mut Buffer, new_bytes: u64, zero: bool) -> Result<(), EngineError> {
@@ -972,6 +1046,13 @@ impl Qwen4VkExec {
             pending_mtp_warm: Vec::new(),
             ple_conv: (ple_kern as u32, ple_dil as u32),
             n_vocab,
+            slots: Vec::new(),
+            seq_gtt: false,
+            rows: Vec::new(),
+            row_scratch: Vec::new(),
+            row_logits_buf: None,
+            row_logits: Vec::new(),
+            scratch_cap: cap,
         };
         if let Some(m) = &mtp_file {
             match ex.attach_mtp(m) {
@@ -984,11 +1065,26 @@ impl Qwen4VkExec {
 
     /// The capacity tier that holds `need` tokens: the first capacity doubled until it fits, at most `max_ctx`.
     fn tier_for(&self, need: usize) -> usize {
-        let mut c = self.cap_base.max(256);
+        let mut c = self.tier_base().max(256);
         while c < need {
             c *= 2;
         }
         c.min(self.max_ctx)
+    }
+
+    /// First capacity of the working set's tiers: while slots hold sequences, sets grow from the small slot base
+    /// (each sequence pays only for its own length) instead of the solo `cap_base`.
+    fn tier_base(&self) -> usize {
+        if self.slot_mode() {
+            slot_cap0().min(self.cap_base)
+        } else {
+            self.cap_base
+        }
+    }
+
+    /// True while any multi-slot sequence state is allocated.
+    fn slot_mode(&self) -> bool {
+        self.slots.iter().any(Option::is_some)
     }
 
     /// Makes room for `need` tokens (a request reached past the capacity): `grow` to the next tier.
@@ -1049,6 +1145,23 @@ impl Qwen4VkExec {
     fn grow(&mut self, new_cap: usize) -> Result<(), EngineError> {
         let t0 = std::time::Instant::now();
         let old_cap = self.cap;
+        if self.slot_mode() {
+            // Other sequences' caches hold VRAM the expert plan does not know about: never re-plan the experts here
+            // (a smaller capacity's plan would move experts into VRAM), only resize this sequence's own caches, in
+            // GTT when VRAM is full.
+            if let Err(e) = self.resize_buffers(new_cap) {
+                if self.seq_gtt {
+                    return Err(e);
+                }
+                self.seq_gtt = true;
+                self.resize_buffers(new_cap)?;
+            }
+            self.cap = new_cap;
+            if new_cap > slot_cap0() * 4 {
+                self.log_capacity(old_cap, t0);
+            }
+            return Ok(());
+        }
         // Physical check (the plan's budget keeps a margin; this stops an over-large limit from losing the device).
         if let (Some(p), Some(t)) = (
             crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, self.pb),
@@ -1121,12 +1234,13 @@ impl Qwen4VkExec {
         let new_pages = (new_cap.div_ceil(16) + 1) as u64;
         let raw_bytes = ((new_cap + self.pb) * idx_dim * 4) as u64;
         let pooled_bytes = ((new_cap / kpool + 8) * idx_dim * 4) as u64;
+        let gtt = self.seq_gtt;
         let regrow_mixer = |m: &mut GMixer| -> Result<(), EngineError> {
             if let GMixer::Full { kv, idx, .. } = m {
-                regrow(&ctx, kv, new_pages * page_bytes, false)?;
+                regrow_in(&ctx, kv, new_pages * page_bytes, false, gtt)?;
                 if let Some(ix) = idx {
-                    regrow_in(&ctx, &mut ix.raw, raw_bytes, true, crate::qwen4_exec::qwen4_raw_in_gtt())?;
-                    regrow(&ctx, &mut ix.pooled, pooled_bytes, true)?;
+                    regrow_in(&ctx, &mut ix.raw, raw_bytes, true, gtt || crate::qwen4_exec::qwen4_raw_in_gtt())?;
+                    regrow_in(&ctx, &mut ix.pooled, pooled_bytes, true, gtt)?;
                 }
             }
             Ok(())
@@ -1134,12 +1248,179 @@ impl Qwen4VkExec {
         for l in &mut self.layers {
             regrow_mixer(&mut l.mixer)?;
         }
-        regrow(&ctx, &mut self.b.pos3_all, ((new_cap + self.pb) * 12) as u64, true)?;
-        self.b.idx_score = zeros(&ctx, (ocak_vk::idx_score_slice() as usize).min(self.pb) * (new_cap / kpool + 8))?;
-        let pt: Vec<u32> = (0..new_pages as u32).collect();
-        let pt_buf = ctx.create_device_buffer((new_pages * 4).max(16)).map_err(be)?;
+        regrow_in(&ctx, &mut self.b.pos3_all, ((new_cap + self.pb) * 12) as u64, true, gtt)?;
+        let scratch = self.slots.iter().flatten().map(|s| s.cap).fold(new_cap, usize::max);
+        self.fit_scratch(scratch)
+    }
+
+    /// Exchanges the working sequence's state with `s` (buffer handles only).
+    fn swap_seq(&mut self, s: &mut SeqSet) {
+        use std::mem::swap;
+        let (mut fi, mut li) = (0, 0);
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                GMixer::Full { kv, idx, .. } => {
+                    let f = &mut s.full[fi];
+                    fi += 1;
+                    swap(kv, &mut f.0);
+                    if let (Some(ix), Some((raw, pooled))) = (idx.as_mut(), f.1.as_mut()) {
+                        swap(&mut ix.raw, raw);
+                        swap(&mut ix.pooled, pooled);
+                    }
+                }
+                GMixer::Linear { conv_state, ssm_state, .. } => {
+                    let x = &mut s.lin[li];
+                    li += 1;
+                    swap(conv_state, &mut x.0);
+                    swap(ssm_state, &mut x.1);
+                }
+            }
+        }
+        swap(&mut self.b.pos3_all, &mut s.pos3_all);
+        swap(&mut self.b.ple_hist, &mut s.ple_hist);
+        swap(&mut self.cap, &mut s.cap);
+        swap(&mut self.cap_base, &mut s.base);
+        swap(&mut self.seq_gtt, &mut s.gtt);
+        self.cpu.swap_state(&mut s.cpu);
+        self.pending_mtp_warm.clear();
+    }
+
+    /// A fresh (zeroed) sequence state for `cap` tokens, in VRAM or else in GTT.
+    fn new_seq(&self, cap: usize) -> Result<SeqSet, EngineError> {
+        // OCAK_QWEN4_SLOT_GTT=1 puts every slot state in GTT (tests the fallback).
+        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") {
+            return self.new_seq_in(cap, true);
+        }
+        match self.new_seq_in(cap, false) {
+            Ok(s) => Ok(s),
+            Err(_) => self.new_seq_in(cap, true),
+        }
+    }
+
+    fn new_seq_in(&self, cap: usize, gtt: bool) -> Result<SeqSet, EngineError> {
+        let ctx = &self.ctx;
+        let z = |n: usize| if gtt { zeros_gtt(ctx, n) } else { zeros(ctx, n) };
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
+        let kpool = kpool.max(1);
+        let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
+        let kv_bytes = (cap.div_ceil(16) + 1) as u64 * page_bytes;
+        let mut full = Vec::new();
+        let mut lin = Vec::new();
+        for l in &self.layers {
+            match &l.mixer {
+                GMixer::Full { idx, .. } => {
+                    let kv = if gtt {
+                        ctx.create_gtt_buffer(kv_bytes)
+                    } else {
+                        ctx.create_device_buffer(kv_bytes)
+                    }
+                    .map_err(be)?;
+                    let ix = match idx {
+                        Some(_) => {
+                            let raw = if gtt || crate::qwen4_exec::qwen4_raw_in_gtt() {
+                                zeros_gtt(ctx, (cap + self.pb) * idx_dim)?
+                            } else {
+                                zeros(ctx, (cap + self.pb) * idx_dim)?
+                            };
+                            Some((raw, z((cap / kpool + 8) * idx_dim)?))
+                        }
+                        None => None,
+                    };
+                    full.push((kv, ix));
+                }
+                GMixer::Linear { conv_state, ssm_state, .. } => {
+                    lin.push((z(conv_state.size() as usize / 4)?, z(ssm_state.size() as usize / 4)?));
+                }
+            }
+        }
+        Ok(SeqSet {
+            cap,
+            base: slot_cap0().min(self.cap_base),
+            gtt,
+            full,
+            lin,
+            pos3_all: z((cap + self.pb) * 3)?,
+            ple_hist: z(self.b.ple_hist.size() as usize / 4)?,
+            cpu: Default::default(),
+        })
+    }
+
+    /// Makes room for `need` tokens in slot `id`'s caches (grown in place through the working set).
+    fn ensure_slot_cap(&mut self, id: usize, need: usize) -> Result<(), EngineError> {
+        let Some(mut set) = self.slots.get_mut(id).and_then(Option::take) else {
+            return Err(EngineError::Backend(format!("qwen4exp slot {id} not allocated")));
+        };
+        let r = if need > set.cap && set.cap < self.max_ctx {
+            self.swap_seq(&mut set);
+            let want = self.tier_for(need);
+            let r = self.grow(want);
+            self.swap_seq(&mut set);
+            r
+        } else {
+            Ok(())
+        };
+        self.slots[id] = Some(set);
+        r?;
+        let m = self.slots.iter().flatten().map(|s| s.cap).fold(self.cap, usize::max);
+        if m > self.scratch_cap {
+            self.fit_scratch(m)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_row_scratch(&mut self) -> Result<(), EngineError> {
+        if self.row_scratch.len() >= MAX_ROWS && self.row_logits_buf.is_some() {
+            return Ok(());
+        }
+        let ctx = &self.ctx;
+        let z = |n: usize| zeros(ctx, n);
+        let (n, streams, n_head, _, hd, _) = self.cpu.dims();
+        let (kh, vh, sd, _) = self.cpu.ssm_dims();
+        let (ih, idim, itop, kpool) = self.cpu.idx_params();
+        let conv_ch = 2 * kh * sd + vh * sd;
+        let ch = n * streams;
+        let hl = ((self.ple_conv.0 - 1) * self.ple_conv.1) as usize;
+        let mut v = Vec::with_capacity(MAX_ROWS);
+        for _ in 0..MAX_ROWS {
+            v.push(RowScratch {
+                qkv_raw: z(conv_ch)?,
+                alpha: z(vh)?,
+                beta: z(vh)?,
+                qkv_conv: z(conv_ch)?,
+                dn_out: z(vh * sd)?,
+                q: z(n_head * hd)?,
+                attn: z(n_head * hd)?,
+                idx_q: z(ih.max(1) * idim.max(1))?,
+                idx_ids: z((itop / kpool.max(1)).max(1))?,
+                idx_cnt: z(1)?,
+                ple_nrm: z(ch)?,
+                ple_g: z(ch)?,
+                ple_res: z(ch)?,
+                ple_tmp: z(hl.max(1) * ch)?,
+            });
+        }
+        let lb = ctx.create_device_buffer((MAX_ROWS * self.n_vocab * 4) as u64).map_err(be)?;
+        self.row_scratch = v;
+        self.row_logits_buf = Some(lb);
+        Ok(())
+    }
+
+    /// Sizes the capacity-dependent scratch (`idx_score`, the identity page table) for `cap` tokens.
+    fn fit_scratch(&mut self, cap: usize) -> Result<(), EngineError> {
+        if cap == self.scratch_cap {
+            return Ok(());
+        }
+        let ctx = Arc::clone(&self.ctx);
+        let kpool = self.cpu.idx_params().3.max(1);
+        let pages = (cap.div_ceil(16) + 1) as u64;
+        let score = zeros(&ctx, (ocak_vk::idx_score_slice() as usize).min(self.pb) * (cap / kpool + 8))?;
+        let pt: Vec<u32> = (0..pages as u32).collect();
+        let pt_buf = ctx.create_device_buffer((pages * 4).max(16)).map_err(be)?;
         ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt)).map_err(be)?;
+        self.b.idx_score = score;
         self.b.pt = pt_buf;
+        self.scratch_cap = cap;
         Ok(())
     }
 
@@ -1986,6 +2267,327 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
+    fn row_set(&self, r: &RowSeq) -> &SeqSet {
+        self.slots[r.slot].as_ref().expect("multi-slot row without a sequence state")
+    }
+
+    /// `rec_ple` for the rows of a multi-slot step: the projections and norms run batched, the conv and the history
+    /// update per row against that row's sequence.
+    fn rec_ple_rows(&self, rec: &mut ocak_vk::Recorder<'_>, p: &GPle) {
+        let (n, streams, _, _, _, _) = self.cpu.dims();
+        let (eps, _) = self.cpu.eps_base();
+        let b = &self.b;
+        let rows = &self.rows;
+        let bt = rows.len() as u32;
+        let (nn, st) = (n as u32, streams as u32);
+        let ch = nn * st;
+        let (kern, dil) = self.ple_conv;
+        let hl = (kern - 1) * dil;
+        Self::mm(rec, &p.key, 0, p.key.m, &b.ple_e, &b.ple_key, bt);
+        Self::mm(rec, &p.value, 0, p.value.m, &b.ple_e, &b.ple_val, bt);
+        rec.barrier();
+        rec.rms_norm_groups_io(&b.ple_key, 0, ch, &p.norm_key, 0, &b.ple_keyn, 0, ch, nn, eps, bt, st);
+        rec.rms_norm_groups_io(&b.res, 0, ch, &p.norm_query, 0, &b.ple_qn, 0, ch, nn, eps, bt, st);
+        rec.barrier();
+        rec.ple_gate(&b.ple_keyn, &b.ple_qn, &b.ple_val, &b.ple_g, nn, st, bt);
+        rec.barrier();
+        rec.rms_norm_groups_io(&b.ple_g, 0, ch, &p.norm_conv, 0, &b.ple_nrm, 0, ch, nn, eps, bt, st);
+        rec.barrier();
+        let off = |r: usize| (r * ch as usize) as u64;
+        for (r, rs) in self.row_scratch.iter().enumerate().take(rows.len()) {
+            rec.copy(&b.ple_nrm, off(r), &rs.ple_nrm, 0, ch);
+            rec.copy(&b.ple_g, off(r), &rs.ple_g, 0, ch);
+            rec.copy(&b.res, off(r), &rs.ple_res, 0, ch);
+        }
+        rec.barrier();
+        for (row, rs) in rows.iter().zip(&self.row_scratch) {
+            let hist = &self.row_set(row).ple_hist;
+            rec.ple_conv(hist, &rs.ple_nrm, &p.conv, &rs.ple_g, &rs.ple_res, ch, kern, dil, 1);
+        }
+        rec.barrier();
+        // Each sequence's history moves on by its one row: drop the oldest, append the new one.
+        for (r, (row, rs)) in rows.iter().zip(&self.row_scratch).enumerate() {
+            rec.copy(&rs.ple_res, 0, &b.res, off(r), ch);
+            if hl > 1 {
+                rec.copy(&self.row_set(row).ple_hist, ch as u64, &rs.ple_tmp, 0, (hl - 1) * ch);
+            }
+        }
+        rec.barrier();
+        for (row, rs) in rows.iter().zip(&self.row_scratch) {
+            let hist = &self.row_set(row).ple_hist;
+            if hl > 1 {
+                rec.copy(&rs.ple_tmp, 0, hist, 0, (hl - 1) * ch);
+            }
+            if hl > 0 {
+                rec.copy(&rs.ple_nrm, 0, hist, ((hl - 1) * ch) as u64, ch);
+            }
+        }
+        rec.barrier();
+    }
+
+    /// `rec_linear` for the rows of a multi-slot step: projections batched, the conv and DeltaNet step of each row on
+    /// its own sequence's states (linear layer `li`).
+    fn rec_linear_rows(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, li: usize) {
+        let GMixer::Linear {
+            qkvz,
+            ba,
+            out,
+            conv_w,
+            dt_bias,
+            a,
+            norm,
+            ..
+        } = &l.mixer
+        else {
+            unreachable!()
+        };
+        let rows = &self.rows;
+        let bt = rows.len() as u32;
+        let (eps, _) = self.cpu.eps_base();
+        let (kh, vh, sd, k_conv) = self.cpu.ssm_dims();
+        let conv_ch = (2 * kh * sd + vh * sd) as u32;
+        let (vhu, dn) = (vh as u32, (vh * sd) as u32);
+        let b = &self.b;
+        Self::mm(rec, qkvz, 0, conv_ch, &b.mixed, &b.qkv_raw, bt);
+        Self::mm(rec, qkvz, qkvz.rows_off(conv_ch), qkvz.m - conv_ch, &b.mixed, &b.z, bt);
+        Self::mm(rec, ba, 0, vhu, &b.mixed, &b.beta, bt);
+        Self::mm(rec, ba, ba.rows_off(vhu), vhu, &b.mixed, &b.alpha, bt);
+        rec.barrier();
+        for (r, rs) in self.row_scratch.iter().enumerate().take(rows.len()) {
+            let r = r as u64;
+            rec.copy(&b.qkv_raw, r * conv_ch as u64, &rs.qkv_raw, 0, conv_ch);
+            rec.copy(&b.alpha, r * vhu as u64, &rs.alpha, 0, vhu);
+            rec.copy(&b.beta, r * vhu as u64, &rs.beta, 0, vhu);
+        }
+        rec.barrier();
+        for (row, rs) in rows.iter().zip(&self.row_scratch) {
+            let (cs, _) = &self.row_set(row).lin[li];
+            rec.ssm_conv_silu_batch(&rs.qkv_raw, conv_w, cs, &rs.qkv_conv, conv_ch, k_conv as u32, 1);
+        }
+        rec.barrier();
+        for (row, rs) in rows.iter().zip(&self.row_scratch) {
+            let (_, ss) = &self.row_set(row).lin[li];
+            rec.deltanet_step_batch_snap(
+                &rs.qkv_conv,
+                &rs.alpha,
+                &rs.beta,
+                dt_bias,
+                a,
+                ss,
+                &rs.dn_out,
+                kh as u32,
+                vhu,
+                sd as u32,
+                eps,
+                1,
+                None,
+            );
+        }
+        rec.barrier();
+        for (r, rs) in self.row_scratch.iter().enumerate().take(rows.len()) {
+            rec.copy(&rs.dn_out, 0, &b.dn_out, r as u64 * dn as u64, dn);
+        }
+        rec.barrier();
+        rec.gated_rms_norm_sigmoid_batch(&b.dn_out, norm, &b.z, &b.dn_norm, vhu, sd as u32, eps, bt);
+        rec.barrier();
+        Self::mm(rec, out, 0, out.m, &b.dn_norm, &b.block, bt);
+        rec.barrier();
+    }
+
+    /// `rec_full` for the rows of a multi-slot step: projections batched; RoPE, the KV and indexer-key writes, the
+    /// block selection and attention per row, each at its own position in its own sequence's caches (full layer `fi`).
+    fn rec_full_rows(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, fi: usize) {
+        let GMixer::Full {
+            q,
+            k,
+            v,
+            o,
+            q_norm,
+            k_norm,
+            idx,
+            ..
+        } = &l.mixer
+        else {
+            unreachable!()
+        };
+        let rows = &self.rows;
+        let bt = rows.len() as u32;
+        let (_, _, n_head, n_kv, hd, n_rot) = self.cpu.dims();
+        let (eps, base) = self.cpu.eps_base();
+        let b = &self.b;
+        let (nh, nkv, hdu) = (n_head as u32, n_kv as u32, hd as u32);
+        let (qd, kvd) = (nh * hdu, nkv * hdu);
+        Self::mm(rec, q, 0, q.m, &b.mixed, &b.q_full, bt);
+        Self::mm(rec, k, 0, k.m, &b.mixed, &b.k, bt);
+        Self::mm(rec, v, 0, v.m, &b.mixed, &b.v, bt);
+        rec.barrier();
+        rec.split_qg_batch(&b.q_full, &b.q, &b.g, nh, hdu, bt);
+        rec.barrier();
+        rec.rms_norm_heads_batch(&b.q, 0, q_norm, nh, hdu, eps, bt);
+        rec.rms_norm_heads_batch(&b.k, 0, k_norm, nkv, hdu, eps, bt);
+        rec.barrier();
+        for (r, row) in rows.iter().enumerate() {
+            let r = r as u64;
+            rec.rope(
+                &b.q,
+                r * qd as u64,
+                &b.k,
+                r * kvd as u64,
+                nh,
+                nkv,
+                hdu,
+                n_rot as u32,
+                row.rope as u32,
+                base,
+                1,
+            );
+        }
+        rec.barrier();
+        for (r, row) in rows.iter().enumerate() {
+            let r = r as u64;
+            let kv = &self.row_set(row).full[fi].0;
+            rec.kv_write(
+                &b.k,
+                r * kvd as u64,
+                &b.v,
+                r * kvd as u64,
+                kv,
+                0,
+                &b.pt,
+                0,
+                row.pos as u32,
+                kvd,
+                hdu,
+            );
+        }
+        rec.barrier();
+        let (ih, idim, itop, kpool) = self.cpu.idx_params();
+        let top_pool = (itop / kpool.max(1)) as u32;
+        let dense_env = std::env::var("OCAK_QWEN4_DENSE").is_ok();
+        let sparse: Vec<bool> = rows
+            .iter()
+            .map(|r| idx.is_some() && r.pos + 1 > top_pool as usize * kpool + kpool - 1 && !dense_env)
+            .collect();
+        let any_sparse = sparse.iter().any(|&x| x);
+        if let Some(ix) = idx {
+            let (ihu, idu, kp) = (ih as u32, idim as u32, kpool as u32);
+            let secs = self.cpu.rope_sections().map(|v| v as u32);
+            Self::mm(rec, &ix.k_proj, 0, ix.k_proj.m, &b.mixed, &b.idx_k, bt);
+            if any_sparse {
+                Self::mm(rec, &ix.q_proj, 0, ix.q_proj.m, &b.mixed, &b.idx_q, bt);
+            }
+            rec.barrier();
+            for (r, row) in rows.iter().enumerate() {
+                let (raw, _) = self.row_set(row).full[fi].1.as_ref().expect("indexer caches");
+                rec.copy(&b.idx_k, (r * idim) as u64, raw, (row.pos * idim) as u64, idu);
+            }
+            if any_sparse {
+                rec.rms_norm_heads_batch(&b.idx_q, 0, &ix.q_norm, ihu, idu, eps, bt);
+            }
+            rec.barrier();
+            for (r, row) in rows.iter().enumerate() {
+                if sparse[r] {
+                    // idx_k only serves as the (unused) key operand of the shared rope kernel here.
+                    let (qo, ko) = ((r * ih * idim) as u64, (r * idim) as u64);
+                    rec.rope(&b.idx_q, qo, &b.idx_k, ko, ihu, 1, idu, n_rot as u32, row.rope as u32, base, 1);
+                }
+                if (row.pos + 1).is_multiple_of(kpool) {
+                    let set = self.row_set(row);
+                    let (raw, pooled) = set.full[fi].1.as_ref().expect("indexer caches");
+                    rec.idx_pool(
+                        raw,
+                        &ix.k_norm,
+                        pooled,
+                        &set.pos3_all,
+                        (row.pos / kpool) as u32,
+                        1,
+                        kp,
+                        idu,
+                        n_rot as u32,
+                        base,
+                        eps,
+                        [secs[0], secs[1], secs[2]],
+                    );
+                }
+            }
+            rec.barrier();
+            if any_sparse {
+                for (r, rs) in self.row_scratch.iter().enumerate().take(rows.len()) {
+                    if sparse[r] {
+                        rec.copy(&b.idx_q, (r * ih * idim) as u64, &rs.idx_q, 0, ihu * idu);
+                        rec.copy(&b.q, r as u64 * qd as u64, &rs.q, 0, qd);
+                    }
+                }
+                rec.barrier();
+                let wscale = 1.0 / (idim as f32).sqrt();
+                // The rows share the score scratch: one selection at a time.
+                for (r, (row, rs)) in rows.iter().zip(&self.row_scratch).enumerate() {
+                    if !sparse[r] {
+                        continue;
+                    }
+                    let set = self.row_set(row);
+                    let pooled = &set.full[fi].1.as_ref().expect("indexer caches").1;
+                    let stride = (set.cap / kpool + 8) as u32;
+                    rec.idx_topk(
+                        &rs.idx_q,
+                        pooled,
+                        &b.idx_score,
+                        &rs.idx_ids,
+                        &rs.idx_cnt,
+                        row.pos as u32,
+                        kp,
+                        top_pool,
+                        ihu,
+                        idu,
+                        stride,
+                        wscale,
+                        1,
+                    );
+                    rec.barrier();
+                }
+            }
+        }
+        let scale = 1.0 / (hd as f32).sqrt();
+        for (r, (row, rs)) in rows.iter().zip(&self.row_scratch).enumerate() {
+            let kv = &self.row_set(row).full[fi].0;
+            if sparse[r] {
+                rec.attn_sparse(
+                    &rs.q,
+                    kv,
+                    0,
+                    &b.pt,
+                    &rs.idx_ids,
+                    &rs.idx_cnt,
+                    &rs.attn,
+                    nh,
+                    nkv,
+                    hdu,
+                    row.pos as u32,
+                    kpool as u32,
+                    top_pool,
+                    scale,
+                    1,
+                );
+            } else {
+                let off = r as u64 * qd as u64;
+                rec.attention_swa(&b.q, off, kv, 0, &b.pt, 0, &b.attn, off, nh, nkv, hdu, row.pos as u32, 0);
+            }
+        }
+        rec.barrier();
+        if any_sparse {
+            for (r, rs) in self.row_scratch.iter().enumerate().take(rows.len()) {
+                if sparse[r] {
+                    rec.copy(&rs.attn, 0, &b.attn, r as u64 * qd as u64, qd);
+                }
+            }
+            rec.barrier();
+        }
+        rec.mul_sigmoid(&b.attn, &b.g, bt * qd);
+        rec.barrier();
+        Self::mm(rec, o, 0, o.m, &b.attn, &b.block, bt);
+        rec.barrier();
+    }
+
     /// Router logits and the shared expert (gated) for the FFN input in `mixed`.
     /// Router and shared-expert input projections (one phase).
     fn rec_ffn_in(&self, rec: &mut ocak_vk::Recorder<'_>, l: &GLayer, bt: u32) {
@@ -2211,8 +2813,13 @@ impl Qwen4VkExec {
     /// Runs up to `PB` inputs (token embeddings or image embeddings) starting at cache position `pos0` through all
     /// layers; the logits and final hidden state of the last one are produced when `want_logits`.
     fn run_inputs(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
-        // Positions up to a few drafted tokens past the chunk may be written (verify, MTP slots).
-        self.ensure_cap(pos0 + inputs.len() + 8)?;
+        // Positions up to a few drafted tokens past the chunk may be written (verify, MTP slots). Multi-slot rows
+        // live in their own sequences' caches (`forward_multi_slot` sizes those).
+        let multi = !self.rows.is_empty();
+        debug_assert!(!multi || (self.rows.len() == inputs.len() && want_logits && self.vbt == 0));
+        if !multi {
+            self.ensure_cap(pos0 + inputs.len() + 8)?;
+        }
         let tokens = inputs;
         let bt = tokens.len() as u32;
         debug_assert!(!tokens.is_empty() && tokens.len() <= self.pb);
@@ -2223,7 +2830,17 @@ impl Qwen4VkExec {
         let mut res = Vec::with_capacity(tokens.len() * streams * n);
         let mut ple_embs = Vec::with_capacity(tokens.len());
         for (i, inp) in tokens.iter().enumerate() {
-            ple_embs.push(self.cpu.begin_input(inp.hist_tok, pos0 + i, inp.rope)?);
+            if multi {
+                // Each row extends its own sequence's token history (the PLE n-gram hash reads it).
+                let row = self.rows[i];
+                let set = self.slots[row.slot].as_mut().expect("multi-slot row without a sequence state");
+                self.cpu.swap_state(&mut set.cpu);
+                let e = self.cpu.begin_input(inp.hist_tok, row.pos, inp.rope);
+                self.cpu.swap_state(&mut set.cpu);
+                ple_embs.push(e?);
+            } else {
+                ple_embs.push(self.cpu.begin_input(inp.hist_tok, pos0 + i, inp.rope)?);
+            }
             if inp.emb.len() != n {
                 return Err(EngineError::Unsupported("input embedding width does not match the model".into()));
             }
@@ -2248,8 +2865,10 @@ impl Qwen4VkExec {
         }
         if !small {
             ctx.upload(&self.b.rope_pos, 0, bytemuck::cast_slice(&triples)).map_err(be)?;
-            ctx.upload(&self.b.pos3_all, (pos0 * 12) as u64, bytemuck::cast_slice(&triples))
-                .map_err(be)?;
+            if !multi {
+                ctx.upload(&self.b.pos3_all, (pos0 * 12) as u64, bytemuck::cast_slice(&triples))
+                    .map_err(be)?;
+            }
             ctx.upload(&self.b.res, 0, bytemuck::cast_slice(&res)).map_err(be)?;
             if self.ple_layer.is_some() {
                 ctx.upload(&self.b.ple_e, 0, bytemuck::cast_slice(&pe)).map_err(be)?;
@@ -2266,9 +2885,17 @@ impl Qwen4VkExec {
         laps[1] = t_start.elapsed().as_secs_f64(); // uploads done
         let mut rec = ctx.try_begin().map_err(be)?;
         rec.set_defer_barriers(defer_barriers());
+        if multi {
+            for (row, t) in self.rows.iter().zip(triples.chunks_exact(3)) {
+                let set = self.slots[row.slot].as_ref().expect("multi-slot row without a sequence state");
+                rec.update(&set.pos3_all, (row.pos * 12) as u64, bytemuck::cast_slice(t));
+            }
+        }
         if small {
             rec.update(&self.b.rope_pos, 0, bytemuck::cast_slice(&triples));
-            rec.update(&self.b.pos3_all, (pos0 * 12) as u64, bytemuck::cast_slice(&triples));
+            if !multi {
+                rec.update(&self.b.pos3_all, (pos0 * 12) as u64, bytemuck::cast_slice(&triples));
+            }
             rec.update(&self.b.res, 0, bytemuck::cast_slice(&res));
             if self.ple_layer.is_some() {
                 rec.update(&self.b.ple_e, 0, bytemuck::cast_slice(&pe));
@@ -2287,6 +2914,7 @@ impl Qwen4VkExec {
         let mut pending_cpu = false;
         let (nn, st) = (n as u32, streams as u32);
         let mut lin_idx = 0usize;
+        let mut full_idx = 0usize;
         for il in 0..n_layers {
             let l = &self.layers[il];
             if small && il == split_at && split_at > 0 {
@@ -2303,16 +2931,25 @@ impl Qwen4VkExec {
                 pending_cpu = false;
             }
             if let Some(p) = &l.ple {
-                self.rec_ple(&mut rec, p, bt);
+                if multi {
+                    self.rec_ple_rows(&mut rec, p);
+                } else {
+                    self.rec_ple(&mut rec, p, bt);
+                }
             }
             self.rec_hc_mix(&mut rec, &l.hc_attn, &self.b.inj_a, bt);
             match &l.mixer {
+                GMixer::Linear { .. } if multi => self.rec_linear_rows(&mut rec, l, lin_idx),
                 GMixer::Linear { .. } => {
                     let snap = self.ver.as_ref().filter(|_| self.vbt >= 2).map(|v| &v.snaps[lin_idx]);
-                    lin_idx += 1;
                     self.rec_linear(&mut rec, l, bt, snap)
                 }
+                GMixer::Full { .. } if multi => self.rec_full_rows(&mut rec, l, full_idx),
                 GMixer::Full { .. } => self.rec_full(&mut rec, l, pos0, bt, self.chunk_rope0 as u32, self.chunk_mrope),
+            }
+            match &l.mixer {
+                GMixer::Linear { .. } => lin_idx += 1,
+                GMixer::Full { .. } => full_idx += 1,
             }
             rec.hc_combine_batch(&self.b.res, &self.b.block, &self.b.inj_a, nn, st, bt);
             rec.barrier();
@@ -2351,6 +2988,19 @@ impl Qwen4VkExec {
             rec.barrier();
         }
         let hw = (st * nn) as usize; // floats of one 4-stream residual row
+        if multi {
+            // Multi-slot step: head and logits for every row.
+            let nv = self.n_vocab;
+            let lb = self.row_logits_buf.as_ref().expect("multi-slot scratch");
+            self.rec_hc_mix(&mut rec, &self.head, &self.b.inj_a, bt);
+            Self::mm(&mut rec, &self.output, 0, self.output.m, &self.b.mixed, lb, bt);
+            rec.barrier();
+            let mut lg = std::mem::take(&mut self.row_logits);
+            lg.resize(bt as usize * nv, 0.0);
+            rec.finish_and_read(&mut [(lb, 0, bytemuck::cast_slice_mut(&mut lg))]).map_err(be)?;
+            self.row_logits = lg;
+            return Ok(());
+        }
         if self.vbt >= 2 {
             // Verify chunk: head and logits for every row (batched), plus the residual rows for the MTP head.
             let nv = self.n_vocab;
@@ -2497,7 +3147,7 @@ impl Executor for Qwen4VkExec {
         let want = self.tier_for(tokens + 8);
         if want > self.cap {
             self.grow(want)
-        } else if fresh && self.shrink_on && want < self.cap {
+        } else if fresh && self.shrink_on && want < self.cap && !self.slot_mode() {
             self.shrink(want)
         } else {
             Ok(())
@@ -2505,6 +3155,96 @@ impl Executor for Qwen4VkExec {
     }
     fn name(&self) -> String {
         "Vulkan (qwen4exp)".into()
+    }
+
+    fn supports_hybrid_slots(&self) -> bool {
+        true
+    }
+
+    fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+        if self.slots.len() <= id {
+            self.slots.resize_with(id + 1, || None);
+        }
+        if self.slots[id].is_some() {
+            return Ok(true);
+        }
+        match self.new_seq(slot_cap0().min(self.max_ctx)) {
+            Ok(set) => {
+                if set.gtt {
+                    eprintln!("ocak: qwen4exp slot {id} state is in GTT (VRAM full): its attention will be slower");
+                }
+                self.slots[id] = Some(set);
+                Ok(true)
+            }
+            Err(e) => {
+                eprintln!("ocak: qwen4exp slot {id} state not allocated: {e}");
+                Ok(false)
+            }
+        }
+    }
+
+    // Saving and loading exchange buffer handles: `save` after a slot's prefill hands it the working set (and the
+    // fresh set it was allocated with becomes the working one), `load` / `save` around a single-slot step swap its
+    // set in and back out.
+    fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+        let mut set = self
+            .slots
+            .get_mut(id)
+            .and_then(Option::take)
+            .ok_or_else(|| EngineError::Backend(format!("qwen4exp slot {id} not allocated")))?;
+        self.swap_seq(&mut set);
+        self.slots[id] = Some(set);
+        Ok(())
+    }
+
+    fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+        self.slot_state_save(id)
+    }
+
+    fn slot_state_free(&mut self, id: usize) {
+        if let Some(s) = self.slots.get_mut(id) {
+            *s = None;
+        }
+    }
+
+    fn forward_multi_slot(&mut self, steps: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+        if steps.is_empty() || steps.iter().any(|s| !matches!(self.slots.get(s.rec_slot), Some(Some(_)))) {
+            return Ok(None);
+        }
+        for s in steps {
+            self.ensure_slot_cap(s.rec_slot, s.pos + 8)?;
+        }
+        self.ensure_row_scratch()?;
+        let nv = self.n_vocab;
+        let mut out = Vec::with_capacity(steps.len());
+        // The VRAM expert caches of host-resident layers serve at most `MAX_IDS` routed ids per step; a wider group
+        // would read those layers' experts over PCIe (8 rows: ~7x slower per step than two groups of 4).
+        let n_used = self.cpu.n_expert_used().1.max(1);
+        let group_rows = (crate::expert_cache::MAX_IDS / n_used).clamp(1, MAX_ROWS.min(self.pb));
+        for group in steps.chunks(group_rows) {
+            self.rows = group
+                .iter()
+                .map(|s| RowSeq {
+                    slot: s.rec_slot,
+                    pos: s.pos,
+                    rope: (s.pos as i64 + s.rope_delta) as i32,
+                })
+                .collect();
+            let inputs: Vec<Inp> = group
+                .iter()
+                .zip(&self.rows)
+                .map(|(s, r)| Inp {
+                    emb: self.cpu.embed_row(s.token),
+                    hist_tok: s.token,
+                    rope: [r.rope; 3],
+                })
+                .collect();
+            let r = self.run_inputs(&inputs, 0, true);
+            self.rows.clear();
+            r?;
+            out.extend(self.row_logits.chunks_exact(nv).take(group.len()).map(<[f32]>::to_vec));
+        }
+        Ok(Some(out))
     }
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
@@ -2935,6 +3675,139 @@ mod tests {
         let d = maxdiff(ex.logits(), &seq_alt);
         eprintln!("after rollback: max |diff| {d:.4}");
         assert!(d < 0.5, "rollback state diverges: {d}");
+    }
+
+    /// Multi-slot decode reproduces solo decode: four sequences prefilled into slots, then stepped together with
+    /// teacher-forced tokens, plus single-slot load/forward/save steps. Bit-identical while every routed-expert layer
+    /// runs on the GPU (CPU-placed layers batch the rows and differ by rounding).
+    #[test]
+    #[ignore = "needs a Qwen4 GGUF"]
+    fn multi_slot_matches_solo() {
+        let Some(g) = model() else { return };
+        let mut ex = Qwen4VkExec::new(g, 4096).unwrap();
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        let pt: Vec<u32> = Vec::new();
+        let mk = |n: usize, seed: u32| -> Vec<u32> { (0..n as u32).map(|i| 1000 + (i * 7919 + seed * 104729) % 60000).collect() };
+        // The 2036-token one crosses its slot's first capacity (2048) while decoding; the 2300-token one decodes with
+        // sparse attention.
+        let prompts = [mk(40, 1), mk(2300, 2), mk(17, 3), mk(2036, 4)];
+        let steps = 8;
+        let teach = |p: usize, t: usize| 3000 + (p as u32 * 977 + t as u32 * 131) % 30000;
+        // Solo reference.
+        let mut solo: Vec<Vec<Vec<f32>>> = Vec::new();
+        for (pi, p) in prompts.iter().enumerate() {
+            ex.reset_recurrent().unwrap();
+            ex.forward_batch(p, 0, &pt, out).unwrap();
+            let mut ls = vec![ex.logits().to_vec()];
+            for t in 0..steps {
+                ex.forward(teach(pi, t), p.len() + t, &pt, out).unwrap();
+                ls.push(ex.logits().to_vec());
+            }
+            solo.push(ls);
+        }
+        // Slots: prefill each through the working state, as the engine does.
+        for (pi, p) in prompts.iter().enumerate() {
+            assert!(ex.slot_state_alloc(pi).unwrap());
+            ex.reset_recurrent().unwrap();
+            ex.forward_batch(p, 0, &pt, out).unwrap();
+            let d = maxdiff(ex.logits(), &solo[pi][0]);
+            eprintln!("slot {pi} prefill: max |diff| {d:.4}");
+            assert!(d < 1e-3, "prefill differs");
+            ex.slot_state_save(pi).unwrap();
+        }
+        let mut worst = 0f32;
+        for t in 0..steps {
+            if t == 3 {
+                // One single-slot step per sequence through load / forward / save.
+                for (pi, p) in prompts.iter().enumerate() {
+                    ex.slot_state_load(pi).unwrap();
+                    ex.forward(teach(pi, t), p.len() + t, &pt, out).unwrap();
+                    ex.slot_state_save(pi).unwrap();
+                    let d = maxdiff(ex.logits(), &solo[pi][t + 1]);
+                    eprintln!("t={t} slot {pi} (single): max |diff| {d:.4}");
+                    assert!(d < 1e-3, "single-slot step differs");
+                }
+                continue;
+            }
+            let st: Vec<SlotStep<'_>> = prompts
+                .iter()
+                .enumerate()
+                .map(|(pi, p)| SlotStep {
+                    token: teach(pi, t),
+                    pos: p.len() + t,
+                    page_table: &pt,
+                    rec_slot: pi,
+                    rope_delta: 0,
+                    swa_lease: 0,
+                })
+                .collect();
+            let ls = ex.forward_multi_slot(&st).unwrap().expect("multi-slot supported");
+            for (pi, l) in ls.iter().enumerate() {
+                let d = maxdiff(l, &solo[pi][t + 1]);
+                worst = worst.max(d);
+                eprintln!(
+                    "t={t} slot {pi}: max |diff| {d:.4}, argmax {} vs {}",
+                    argmax(l),
+                    argmax(&solo[pi][t + 1])
+                );
+                assert_eq!(argmax(l), argmax(&solo[pi][t + 1]), "argmax differs at t={t} slot {pi}");
+            }
+        }
+        assert!(worst < 0.5, "multi-slot logits diverge: {worst}");
+    }
+
+    /// Decode throughput of 1, 2, 4 and 8 sequences stepped together through `forward_multi_slot`.
+    #[test]
+    #[ignore = "needs a Qwen4 GGUF"]
+    fn multi_slot_throughput() {
+        let Some(g) = model() else { return };
+        let mut ex = Qwen4VkExec::new(g, 4096).unwrap();
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        let pt: Vec<u32> = Vec::new();
+        let n0 = 300;
+        for id in 0..8 {
+            let p: Vec<u32> = (0..n0 as u32).map(|i| 1000 + (i * 7919 + id * 104729) % 60000).collect();
+            assert!(ex.slot_state_alloc(id as usize).unwrap());
+            ex.reset_recurrent().unwrap();
+            ex.forward_batch(&p, 0, &pt, out).unwrap();
+            ex.slot_state_save(id as usize).unwrap();
+        }
+        let set = ex.slots[1].as_ref().unwrap();
+        let bytes: u64 = set
+            .full
+            .iter()
+            .map(|(kv, ix)| kv.size() + ix.as_ref().map_or(0, |(r, p)| r.size() + p.size()))
+            .sum::<u64>()
+            + set.lin.iter().map(|(c, s)| c.size() + s.size()).sum::<u64>()
+            + set.pos3_all.size()
+            + set.ple_hist.size();
+        eprintln!("slot state at {} tokens: {} MiB", set.cap, bytes >> 20);
+        // Every step rewrites position `n0` (the timing only needs the work, not a coherent sequence).
+        for n in [1usize, 2, 4, 8, 1, 2, 4, 8] {
+            let reps = 30;
+            let t0 = std::time::Instant::now();
+            for r in 0..reps {
+                let st: Vec<SlotStep<'_>> = (0..n)
+                    .map(|i| SlotStep {
+                        token: 2000 + (r as u32 * 31 + i as u32 * 977) % 40000,
+                        pos: n0,
+                        page_table: &pt,
+                        rec_slot: i,
+                        rope_delta: 0,
+                        swa_lease: 0,
+                    })
+                    .collect();
+                ex.forward_multi_slot(&st).unwrap().unwrap();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            eprintln!("slots={n}: {ms:.2} ms/step, {:.1} tok/s aggregate", n as f64 * 1e3 / ms);
+        }
     }
 
     /// Acceptance of the MTP head on plain prose (needs OCAK_QWEN4_TEST_MODEL with a sibling mtp-*.gguf).

@@ -109,7 +109,10 @@ step itself (conv + DeltaNet / ShortConv, which are inherently per sequence) run
 that slot's state. A lone request still takes the single-request path (MTP, prompt lookup, prefix
 snapshots); slots are used when another request for the model is already waiting, so a request
 that arrives mid-generation waits for that generation to finish. If the GPU has no memory for
-another sequence state, the request waits for a running one to finish. Xing and Inkling (MoE) still
+another sequence state, the request waits for a running one to finish. Qwen4 (`qwen4exp`, Vulkan) batches the
+same way, but its KV and sparse-indexer caches are per-layer contiguous buffers rather than engine pages, so each
+sequence owns a whole cache set (KV, indexer keys, DeltaNet states, PLE history, token history) that grows on its own
+from 2k tokens; loading and saving a slot swaps buffer handles instead of copying. Xing and Inkling (MoE) still
 process one request at a time.
 
 ## Memory planning for large models

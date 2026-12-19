@@ -1495,6 +1495,11 @@ impl Qwen4Exec {
         self.st.rope_pos.truncate(keep);
     }
 
+    /// Exchanges the CPU-side sequence state with `other` (multi-slot decode keeps one per sequence).
+    pub(crate) fn swap_state(&mut self, other: &mut State) {
+        std::mem::swap(&mut self.st, other);
+    }
+
     pub(crate) fn cpu_restore(&mut self, toks: Vec<u32>, hist: &[f32]) {
         self.st.rope_pos = (0..toks.len() as i32).map(|p| [p; 3]).collect();
         self.st.toks = toks;

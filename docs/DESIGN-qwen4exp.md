@@ -115,6 +115,35 @@ kernel. The raw and pooled key caches are kept current in every chunk so a conte
 - Output near ties (a token pair within ~0.1 nat) can flip between kernel variants and against llama.cpp: the hyper-connection norm amplifies rounding, and batched, sequential and reference paths differ by up to ~0.5 nat in individual logits.
 - `reasoning_effort` (`xhigh`, `high`, `low`, `off`; written into the template's system line) is accepted on `/v1/chat/completions` (top level or inside `chat_template_kwargs`) and passed to templates that read it; `off` also turns thinking off. Anthropic requests keep `thinking: {type}` only.
 
+## Concurrent requests (multi-slot)
+
+Concurrent requests decode as one batch (`supports_hybrid_slots`, `forward_multi_slot`), as on the other hybrid
+models. What differs is the storage: Qwen4's KV and indexer caches are per-layer contiguous buffers sized by the
+capacity tier, not pages of the engine's pool, so a sequence's state is a whole `SeqSet`: the KV, raw and pooled
+indexer keys of every full-attention layer, the DeltaNet conv/SSM states, the RoPE triples of its positions, the PLE
+conv history and the CPU token history (the n-gram hash reads it). The working sequence's set lives in the layers;
+each slot owns one, and `slot_state_save` / `slot_state_load` exchange buffer handles, so nothing is copied:
+
+- A slot's prompt is evaluated through the working set as before; saving hands that set to the slot, and the fresh
+  set the slot was allocated with becomes the working one. The request already running when slots start keeps the
+  solo caches; the others start at `OCAK_QWEN4_SLOT_CAP0` (2048) tokens, about 100 MiB each, and grow in doublings
+  as that sequence needs, without re-planning the experts (other sequences hold VRAM the plan does not know about),
+  in GTT when VRAM is full. Shrinking waits until no slot holds a sequence.
+- A multi-slot step records the layers once for all rows: projections, hyper-connection mixes, router, shared
+  expert and routed experts run batched; the conv and DeltaNet step, PLE conv, RoPE, KV and indexer-key writes,
+  block selection and attention run per row, at the row's position on its own set (rows are copied to per-row
+  scratch where a kernel has no offset). Steps are bit-identical to solo decoding while every routed-expert layer
+  is on the GPU (CPU-placed layers batch the rows and differ by rounding).
+- Rows go in groups of 4: the VRAM expert caches serve at most 32 routed ids per step, and a group of 8 read the
+  host-resident layers uncached (170 ms per step instead of 2 x 22 ms).
+
+On the 12 GB RX 6700 XT (UD-IQ4_XS, 5 expert layers in VRAM), a decode step of 1 / 2 / 4 / 8 sequences takes 12.1 /
+15.2 / 21.7 / 44 ms: 82 / 132 / 184 / 181 tok/s aggregate. Through the server with four 200-token chats at once,
+104 tok/s aggregate against 62 one after the other (prompt evaluation and sampling included).
+
+Limits: the slot path has no MTP or prompt lookup, and no prefix reuse (the linear-state snapshot belongs to the
+working sequence), so a lone request still runs solo (see `OCAK_HYBRID_SOLO`).
+
 ## CPU reference vs the GPU and llama.cpp
 
 The CPU executor multiplies f32 activations by dequantized weights; llama.cpp and the Vulkan int8 matvecs quantize the
