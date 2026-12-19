@@ -163,6 +163,13 @@ fn t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
         .ok_or_else(|| EngineError::Unsupported(format!("missing tensor {name}")))
 }
 
+/// Unweighted RMS norm of an input embedding (Muse Glimmer).
+fn embd_rms_norm(x: &mut [f32], eps: f32) {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let r = 1.0 / (ms + eps).sqrt();
+    x.iter_mut().for_each(|v| *v *= r);
+}
+
 fn f32t(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
     let ti = t(g, name)?;
     Ok(g.tensor_to_f32(&ti))
@@ -375,7 +382,8 @@ impl CpuExec {
             ple_tok,
             ple_model_proj,
             ple_proj_norm,
-            out_norm: f32t(&g, &cfg.output_norm_name)?,
+            // Logit multiplier (Muse Glimmer) folded into the final norm: the head is linear.
+            out_norm: f32t(&g, &cfg.output_norm_name)?.into_iter().map(|v| v * cfg.logit_scale).collect(),
             rope_factors: cfg.rope_factor_table(&g),
             kv: vec![0f32; layer_stride * cfg.n_kv_layers],
             layer_stride,
@@ -796,7 +804,7 @@ impl CpuExec {
             }
             if let Some(pan) = &self.layers[li].post_attn_norm {
                 let tmp = o.clone();
-                ops::rms_norm(&tmp, pan, &mut o, c.eps);
+                ops::rms_norm(&tmp, pan, &mut o, c.post_eps);
             }
             ops::add(&mut x, &o);
             if c.pre_norms {
@@ -822,7 +830,7 @@ impl CpuExec {
             }
             if let Some(pfn) = &self.layers[li].post_ffw_norm {
                 let tmp = o.clone();
-                ops::rms_norm(&tmp, pfn, &mut o, c.eps);
+                ops::rms_norm(&tmp, pfn, &mut o, c.post_eps);
             }
             ops::add(&mut x, &o);
             if let Some(ds) = image.and_then(|(_, d)| d.get(li)) {
@@ -1063,6 +1071,9 @@ impl CpuExec {
                 if self.cfg.embd_scale != 1.0 {
                     let sc = self.cfg.embd_scale;
                     xt.iter_mut().for_each(|v| *v *= sc);
+                }
+                if self.cfg.embd_norm {
+                    embd_rms_norm(xt, self.cfg.eps);
                 }
             }
         }
@@ -1324,7 +1335,7 @@ impl CpuExec {
                 let ot = &mut o[t * e..(t + 1) * e];
                 if let Some(pan) = &layer.post_attn_norm {
                     let tmp = ot.to_vec();
-                    ops::rms_norm(&tmp, pan, ot, c.eps);
+                    ops::rms_norm(&tmp, pan, ot, c.post_eps);
                 }
                 let xt = &mut x[t * e..(t + 1) * e];
                 ops::add(xt, ot);
@@ -1369,7 +1380,7 @@ impl CpuExec {
                 let ot = &mut o[t * e..(t + 1) * e];
                 if let Some(pfn) = &layer.post_ffw_norm {
                     let tmp = ot.to_vec();
-                    ops::rms_norm(&tmp, pfn, ot, c.eps);
+                    ops::rms_norm(&tmp, pfn, ot, c.post_eps);
                 }
                 let xt = &mut x[t * e..(t + 1) * e];
                 ops::add(xt, ot);
@@ -1504,6 +1515,9 @@ impl Executor for CpuExec {
             }
             if c.embd_scale != 1.0 {
                 x.iter_mut().for_each(|v| *v *= c.embd_scale);
+            }
+            if c.embd_norm {
+                embd_rms_norm(&mut x, c.eps);
             }
         }
         let ple_in = self.ple_inputs(&x, token);

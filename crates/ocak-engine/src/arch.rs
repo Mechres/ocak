@@ -108,6 +108,13 @@ pub struct ArchSpec {
     /// The sigmoid router adds `exp_probs_b` to the raw logit for the selection (`bienenelfe1`) instead of to the
     /// sigmoid probability (MiniCPM5 / GLM-4 MoE).
     pub router_bias_on_logit: bool,
+    /// Unweighted RMS norm on the input embeddings (`muse-glimmer`).
+    pub embd_rms_norm: bool,
+    /// Epsilon of the post-attention / post-FFN norms when it differs from the pre-norms' (`muse-glimmer`: 1e-8);
+    /// 0 = the model's `layer_norm_rms_epsilon`.
+    pub post_norm_eps: f32,
+    /// Logits are multiplied by `{arch}.logit_scale` before the soft-cap (`muse-glimmer`; folded into the final norm).
+    pub logit_scale: bool,
 }
 
 impl ArchSpec {
@@ -144,6 +151,9 @@ impl ArchSpec {
             allows_custom_rope_scaling: false,
             nope_global: false,
             router_bias_on_logit: false,
+            embd_rms_norm: false,
+            post_norm_eps: 0.0,
+            logit_scale: false,
         }
     }
 }
@@ -319,6 +329,21 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         hip_supported: false,
         moe_vram_reserve_mb: 1024,
         ..ArchSpec::base("bienenelfe1")
+    },
+    ArchSpec {
+        // Meta Muse Glimmer (30B, 1.5): dense; 3 sliding-window layers with interleaved RoPE per NoPE global layer,
+        // sandwich norms (post-norm eps 1e-8), QK-norm (query norm carries `qk_scale_factor`), elementwise sigmoid
+        // output gate, RMS-normed input embeddings, logit multiplier then soft-cap.
+        layout: LayerLayout::PeriodicSwa,
+        attn_gate: AttnGateStyle::ElemProj,
+        rope_mode: 0,
+        may_have_post_norms: true,
+        nope_global: true,
+        embd_rms_norm: true,
+        post_norm_eps: 1e-8,
+        logit_scale: true,
+        hip_supported: false,
+        ..ArchSpec::base("muse-glimmer")
     },
     ArchSpec {
         // NVIDIA Nemotron-H (dense) and Nemotron 3 (MoE): Mamba2 + GQA without positional encoding + squared-ReLU FFN

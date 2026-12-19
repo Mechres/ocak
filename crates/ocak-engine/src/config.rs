@@ -206,6 +206,13 @@ pub struct ModelConfig {
     pub act_gelu: bool,
     /// Input embeddings are multiplied by this (Gemma: sqrt(n_embd)); 1.0 elsewhere. Not applied to the tied head.
     pub embd_scale: f32,
+    /// Unweighted RMS norm (eps `eps`) on the input embeddings, after `embd_scale` (Muse Glimmer).
+    pub embd_norm: bool,
+    /// Epsilon of the post-attention / post-FFN norms (`eps` unless the architecture says otherwise).
+    pub post_eps: f32,
+    /// Multiplier on the logits before the soft-cap (Muse Glimmer `logit_scale`); executors fold it into the final
+    /// norm weight. 1.0 elsewhere.
+    pub logit_scale: f32,
     /// Linear RoPE scaling divisor of the global-attention layers (Gemma 3 4B and up: 8); 1.0 when absent.
     /// Applied through a synthesized `rope_freqs` factor vector.
     pub rope_linear_factor: f32,
@@ -573,7 +580,7 @@ impl ModelConfig {
                         rope_base: if is_swa { base_swa } else { rope_base_main },
                         use_rope_factors: !is_swa && rope_linear_factor != 1.0,
                         head_gate: false,
-                        attn_gate: false,
+                        attn_gate: spec.attn_gate == AttnGateStyle::ElemProj && g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
                     });
                 }
                 n_kv_layers = n_layer;
@@ -788,6 +795,17 @@ impl ModelConfig {
             },
             act_gelu: spec.act_gelu,
             embd_scale: if spec.scale_embd_sqrt { (n_embd as f32).sqrt() } else { 1.0 },
+            embd_norm: spec.embd_rms_norm,
+            post_eps: if spec.post_norm_eps > 0.0 {
+                spec.post_norm_eps
+            } else {
+                g.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32
+            },
+            logit_scale: if spec.logit_scale {
+                g.arch_f64("logit_scale").map(|v| v as f32).filter(|v| *v > 0.0).unwrap_or(1.0)
+            } else {
+                1.0
+            },
             rope_linear_factor,
             attn_softcap: g.arch_f64("attn_logit_softcapping").map(|v| v as f32).unwrap_or(0.0),
             pre_norms,

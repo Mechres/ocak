@@ -1263,7 +1263,21 @@ impl VkExec {
             });
         }
         let embd = upload_weight_p(&ctx, &g, embd_gtt, embd_ti, hdmd)?;
-        let out_norm = upload_f32(&ctx, &g, &cfg.output_norm_name)?;
+        let out_norm = if cfg.logit_scale != 1.0 {
+            // Logit multiplier (Muse Glimmer) folded into the final norm: the head is linear.
+            let ti = g
+                .tensor(&cfg.output_norm_name)
+                .ok_or_else(|| EngineError::Unsupported(format!("missing {}", cfg.output_norm_name)))?;
+            let data: Vec<f32> = g.tensor_to_f32(ti).iter().map(|v| v * cfg.logit_scale).collect();
+            let buf = ctx
+                .create_device_buffer((data.len() * 4) as u64)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            ctx.upload(&buf, 0, bytemuck::cast_slice(&data))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            buf
+        } else {
+            upload_f32(&ctx, &g, &cfg.output_norm_name)?
+        };
         let rope_factors = if let Some(f) = cfg.rope_factor_table(&g) {
             let buf = ctx
                 .create_device_buffer((f.len() * 4) as u64)
@@ -1341,8 +1355,10 @@ impl VkExec {
         };
         let ple_total = cfg.per_layer_dim * cfg.n_layer;
         let ones = {
-            let b = mk(512)?;
-            ctx.upload(&b, 0, bytemuck::cast_slice(&vec![1.0f32; 512]))
+            // Unit norm weights: per-head norms (<= 512) and the embedding norm (Muse Glimmer).
+            let n1 = cfg.n_embd.max(512);
+            let b = mk(n1)?;
+            ctx.upload(&b, 0, bytemuck::cast_slice(&vec![1.0f32; n1]))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
             b
         };
@@ -3213,6 +3229,12 @@ impl VkExec {
             rec.hadamard(&self.x, 0, signs, &self.x, 0, ne, self.hdmd_block_size, batch, true, None);
             rec.barrier();
         }
+        if self.cfg.embd_norm {
+            rec.barrier();
+            let ne = self.cfg.n_embd as u32;
+            rec.rms_norm_batch(&self.x, 0, &self.ones, 0, &self.x, 0, ne, self.cfg.eps, batch);
+            rec.barrier();
+        }
     }
 
     /// One projection `out = W * src` for `batch` rows: the single-row `qmv` when `multi` is false,
@@ -3285,7 +3307,7 @@ impl VkExec {
         let row = |b: usize| (b * c.n_embd) as u64;
         if let Some(pan) = &l.post_attn_norm {
             for b in 0..rows {
-                rec.rms_norm(&self.o, row(b), pan, 0, &self.o, row(b), ne, c.eps);
+                rec.rms_norm(&self.o, row(b), pan, 0, &self.o, row(b), ne, c.post_eps);
             }
             rec.barrier();
         }
@@ -3304,7 +3326,7 @@ impl VkExec {
         }
         if let Some(pfn) = &l.post_ffw_norm {
             for b in 0..rows {
-                rec.rms_norm(&self.o, row(b), pfn, 0, &self.o, row(b), ne, c.eps);
+                rec.rms_norm(&self.o, row(b), pfn, 0, &self.o, row(b), ne, c.post_eps);
             }
             rec.barrier();
         }
@@ -4483,7 +4505,7 @@ impl VkExec {
                 (batch, 0)
             };
             if let Some(pan) = &l.post_attn_norm {
-                rec.rms_norm_batch(&self.o, x_last, pan, 0, &self.o, x_last, ne, c.eps, rows);
+                rec.rms_norm_batch(&self.o, x_last, pan, 0, &self.o, x_last, ne, c.post_eps, rows);
                 rec.barrier();
             }
             add_pre_norm(rec, c, &self.x, x_last, &self.o, x_last, &l.ffn_norm, &self.xn, 0, ne, rows);
@@ -4516,7 +4538,7 @@ impl VkExec {
                 rec.barrier();
             }
             if let Some(pfn) = &l.post_ffw_norm {
-                rec.rms_norm_batch(&self.o, 0, pfn, 0, &self.o, 0, ne, c.eps, batch);
+                rec.rms_norm_batch(&self.o, 0, pfn, 0, &self.o, 0, ne, c.post_eps, batch);
                 rec.barrier();
             }
             if let Some(n_ds) = image_n_ds {
