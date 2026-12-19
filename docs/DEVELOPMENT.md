@@ -198,12 +198,17 @@ Decided against, or not possible here, with the reason:
   paged KV kernels, `ReLU²` experts placed VRAM -> GTT -> CPU like NemoChonk. Nemotron 3 Nano 30B-A3B Q4_K_M against
   llama.cpp (oracle `parity-test`): logit cosine 0.997-0.9999 on four prompts for Vulkan and for the CPU (Vulkan vs CPU
   0.9988-0.9997; the three disagree by about the same amount, also with `OCAK_QMV_INT8=0 OCAK_MMQ=0`), same top-1
-  everywhere; count-test, counting to 1500 (7.9k tokens) and a 5.4k-token needle pass. Chat renders the model's own
+  except one near-tie on the CPU (0.1 logit gap; Vulkan and llama.cpp agree there); count-test, counting to 1500
+  (7.9k tokens) and a 5.4k-token needle pass; greedy text is identical with every expert placement (LRU slots on
+  and off, 7 layers on the CPU) and across server requests (the recurrent state is reset per request). Chat renders the model's own
   template (`<think>\n` opened by the prompt, the system turn always present, tools declared in its XML layout) and
   tool calls use the Qwen4 dialect; that template needed `none is iterable` to be false, as in Python Jinja. No HIP
   path (`--backend hip` loads Vulkan), no slots or MTP; prefill submissions split every 8 layers
-  (`OCAK_NEMOTRON_PREFILL_SPLIT`), chunk `OCAK_NEMOTRON_PB` (512). Decode (~32 tok/s with 14 of 23 MoE layers in
-  GTT) is bound by expert reads over PCIe.
+  (`OCAK_NEMOTRON_PREFILL_SPLIT`), chunk `OCAK_NEMOTRON_PB` (512). Decode is bound by expert reads over PCIe, so VRAM
+  layers are demoted to GTT until each GTT layer has `OCAK_NEMOTRON_CACHE_SLOTS` (24) LRU slots: 7 VRAM + 16 GTT with
+  30 slots decodes 51 tok/s on generated text against 42 with 10 + 13 and 7 slots, for ~10% of prefill. Dense
+  `nemotron_h` is untested (no model here); Mamba2 shapes beyond the kernels (head_dim > 64 or d_state > 128)
+  fall back to the CPU executor.
 - **Gemma 4 (`gemma4`)**: E2B, E4B, 12B, 26B-A4B (MoE), and 31B run on Vulkan, on the HIP executor (26B-A4B spills routed experts with the VRAM expert cache when needed; 31B dense falls back to Vulkan when it exceeds free VRAM) and on
   the CPU (HIP: wide-head kernels in a second `HipDenseOps` module compiled with `-DHD_WIDE`, 32-way split-K for the
   512-wide layers; E4B ~57 tok/s short / 44 tok/s at 8k tokens vs 78 / 71 on Vulkan, same text as llama.cpp).

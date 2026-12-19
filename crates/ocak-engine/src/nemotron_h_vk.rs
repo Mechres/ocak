@@ -271,17 +271,36 @@ impl NemotronHVkExec {
                 gtt_left -= bytes;
             }
         }
+        let slots_for = |tier: &[u8], vram_left: u64| -> usize {
+            let gtt = tier.iter().filter(|&&x| x == 1).count() as u64;
+            let per_exp = (0..tier.len())
+                .filter(|&j| tier[j] == 1)
+                .map(|j| moe_bytes[j] / n_exp as u64)
+                .max()
+                .unwrap_or(0);
+            if gtt == 0 || per_exp == 0 {
+                0
+            } else {
+                ((vram_left / gtt / per_exp) as usize).min(n_exp)
+            }
+        };
+        // Demote VRAM layers to GTT (last first) until the GTT layers get `OCAK_NEMOTRON_CACHE_SLOTS` (24) LRU slots
+        // each: the routed experts of a token repeat a lot, so slots beat resident layers for decode (Nemotron 3 Nano
+        // Q4_K_M, 12 GB: 10 VRAM + 13 GTT with 7 slots 42 tok/s, 7 + 16 with 30 slots 51 tok/s on the same text,
+        // `ocak bench` 39 -> 62-66) at about 10% of prefill (741 -> 664 tok/s at 512 tokens).
+        let slot_target = env_usize("OCAK_NEMOTRON_CACHE_SLOTS").unwrap_or(24).min(n_exp);
+        while tier.contains(&1) && slots_for(&tier, vram_left) < slot_target {
+            let Some(j) = tier.iter().rposition(|&t| t == 0) else { break };
+            if moe_bytes[j] > gtt_left {
+                break;
+            }
+            tier[j] = 1;
+            vram_left += moe_bytes[j];
+            gtt_left -= moe_bytes[j];
+        }
         let count = |t: u8| tier.iter().filter(|&&x| x == t).count();
         let gtt_moe = count(1);
-        let per_exp = (0..moe_layers.len())
-            .filter(|&j| tier[j] == 1)
-            .map(|j| moe_bytes[j] / n_exp as u64)
-            .max()
-            .unwrap_or(0);
-        let cache_slots = match (gtt_moe, per_exp) {
-            (0, _) | (_, 0) => 0,
-            _ => ((vram_left / gtt_moe as u64 / per_exp) as usize).min(n_exp),
-        };
+        let cache_slots = slots_for(&tier, vram_left);
         let cache_slots = if cache_slots >= n_used { cache_slots } else { 0 };
         eprintln!(
             "ocak: {} vk: {} layers ({} Mamba2, {} attention, {} MoE: {} VRAM + {} GTT [{} LRU slots/layer] + {} CPU), max_ctx={}, pb={}",

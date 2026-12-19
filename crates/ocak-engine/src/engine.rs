@@ -514,7 +514,15 @@ impl NativeEngine {
         let mut exec: Box<dyn Executor> = if cfg.arch.starts_with("nemotron_h") {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
-                BackendKind::Vulkan => Box::new(crate::nemotron_h_vk::NemotronHVkExec::new(Arc::clone(&g), max_ctx)?),
+                BackendKind::Vulkan => match crate::nemotron_h_vk::NemotronHVkExec::new(Arc::clone(&g), max_ctx) {
+                    Ok(e) => Box::new(e),
+                    // Mamba2 shapes beyond the Vulkan kernels (head_dim > 64, d_state > 128) run on the CPU.
+                    Err(EngineError::Unsupported(why)) => {
+                        eprintln!("ocak: {why}; using the CPU executor");
+                        Box::new(crate::nemotron_h_exec::NemotronHCpuExec::new(Arc::clone(&g), max_ctx)?)
+                    }
+                    Err(e) => return Err(e),
+                },
                 _ => Box::new(crate::nemotron_h_exec::NemotronHCpuExec::new(Arc::clone(&g), max_ctx)?),
             }
         } else if cfg.arch == "nemochonk" {
