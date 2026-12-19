@@ -177,7 +177,9 @@ fn main() {
         (
             "attention_prefill_128q_f2",
             "shaders/attention_prefill.comp",
-            &["-DHDMAX=128", "-DFDOT2", "-DQREG"],
+            // 4 lanes per row pair (the per-lane query / accumulator registers of the 256 build at 8 lanes), 256 rows x
+            // 8 keys: 11.7 -> 9.4 ms per call at 16k tokens (Qwen3-4B). 16 lanes lose (16-18 ms), R = 512 spills.
+            &["-DHDMAX=128", "-DFDOT2", "-DQREG", "-DLR=4u", "-DR=256u", "-DBK=8u"],
         ),
         (
             "attention_prefill_256_f2",
