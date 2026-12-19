@@ -13,6 +13,7 @@ fn main() {
         "add",
         "add_scaled",
         "copy",
+        "copy_v4",
         "swiglu",
         "geglu",
         "scale",

@@ -1,0 +1,11 @@
+#version 460
+// 16-byte-word copy for the copy queue (`VkContext::copy_async`): offsets and count in uvec4 units. A few workgroups
+// stride over the whole range, so the copy takes little of the GPU from the work it overlaps.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer S { uvec4 s[]; };
+layout(set = 0, binding = 1) writeonly buffer D { uvec4 d[]; };
+layout(push_constant) uniform PC { uint s_off; uint d_off; uint n; } pc;
+void main() {
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) d[pc.d_off + i] = s[pc.s_off + i];
+}

@@ -2,6 +2,7 @@
 
 mod buffer;
 mod context;
+mod copyq;
 mod pipelines;
 mod profile;
 mod recorder;

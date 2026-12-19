@@ -149,6 +149,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_HIP_INK_PB=N` | Inkling on HIP: prefill chunk in tokens (default 512; 256 is the fallback when the scratch does not fit). Each chunk re-stages every host-resident expert layer over PCIe, so 512 prefills about 40% faster than 256 on a 3k-token prompt; 1024 was slower again on a 12 GB card. `OCAK_HIP_INK_ATTN_OLD=1` goes back to the previous attention kernels. |
 | `OCAK_QWEN4_VRAM_EXPERTS_MB` | Qwen4 on Vulkan: routed-expert bytes kept in VRAM (auto-sized from free `amdgpu` VRAM on Linux, or Vulkan `DEVICE_LOCAL` VRAM minus a 768 MiB desktop + 256 MiB fixed reserve on Windows / non-sysfs GPUs; fallback 6500); the rest go to host-visible memory (`OCAK_QWEN4_GTT_EXPERTS_MB`, default 14500, below the amdgpu GTT size), and layers that fit in neither run their experts on the CPU. |
 | `OCAK_QWEN4_PB` | Qwen4 on Vulkan: prefill batch size in tokens (auto-sized: `2048` on 14+ GiB GPUs, `1024` on ≤12 GiB GPUs; override clamped to `256..=3072`). |
+| `OCAK_QWEN4_STAGE_OVERLAP` | Qwen4 on Vulkan: prefill copies the next host-resident layer's experts into a second VRAM staging set on the copy queue while the current layer computes (default on when the GPU has a second compute queue family and some experts live in host memory; about +30-38% prefill on a 12 GB card, bit-identical output; costs one layer of experts, ~416 MiB on UD-IQ4_XS, from the expert cache). `0` copies each layer just before use, as before. |
 | `OCAK_QWEN4_RAW_GTT` | `1` | `qwen4exp` on Vulkan: keeps unpooled raw indexer keys (`ix.raw`, 5.12 KB/token, written once per token and pooled every 16 tokens) in host-visible GTT instead of VRAM (+639 MiB VRAM at 131k context, raising 12 GB max_ctx from 336k to 531k); `0` keeps them in VRAM. |
 | `OCAK_QWEN4_GROW` | `1` | `qwen4exp` on Vulkan: `0` allocates the KV/indexer caches for the whole `--max-ctx` at load (the old behaviour); by default they start at 16k tokens and grow on demand, so a large `--max-ctx` costs nothing for short chats (docs/DESIGN-kv-grow.md). |
 | `OCAK_QWEN4_CAP0` | `16384` | First KV capacity in tokens when growing (tests use a small value to force tier crossings). |
@@ -180,6 +181,8 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 
 | Variable | Meaning |
 | :--- | :--- |
+| `OCAK_VK_COPY_QUEUE=0` | Vulkan: do not open the second (async compute) queue used for bulk copies alongside the main queue (`OCAK_QWEN4_STAGE_OVERLAP`). With it, every buffer is shared by both queue families. |
+| `OCAK_COPYQ_GROUPS` | Vulkan copy queue: workgroups of the strided copy shader (default `3`, about 14 GB/s on an RX 6700 XT; `0` uses the driver's copy). At full PCIe speed (8+ workgroups or the driver copy, ~28 GB/s) the host reads slow the main queue's kernels about as much as the overlap saves. |
 | `OCAK_GPU_PROFILE=1` | After `ocak run` / `ocak bench`, print GPU time per kernel (dispatches are serialized while profiling). `=grid` splits it per dispatch shape. |
 | `OCAK_VK_PROF_RECORD=1` | Vulkan decode: every 64 tokens print the CPU time spent recording the command buffer versus submit + GPU + read-back, per token (with the split on, the first part is already running while recording continues). |
 | `OCAK_MTP_PROFILE=1` | Print speculative decoding statistics and timings. |

@@ -17,6 +17,18 @@ fn defer_barriers() -> bool {
     *V.get_or_init(|| std::env::var("OCAK_QWEN4_DEFER").map_or(true, |v| v != "0"))
 }
 
+/// Main-queue sync points reserved for one prefill chunk (`run_inputs`): on drop, the ones never submitted (early
+/// exit, error) are signaled from the host so no copy waits on them forever.
+struct MainPoints<'a>(&'a Arc<VkContext>, u64, bool);
+
+impl Drop for MainPoints<'_> {
+    fn drop(&mut self) {
+        if self.2 {
+            self.0.release_main_points(self.1);
+        }
+    }
+}
+
 fn be(e: ocak_vk::VkError) -> EngineError {
     EngineError::Backend(e.to_string())
 }
@@ -268,6 +280,9 @@ pub struct Qwen4VkExec {
     b: Bufs,
     /// VRAM copies of one layer's experts (gate, up, down) for the grouped matmuls over host-resident layers.
     stage: Option<[Buffer; 3]>,
+    /// Second staging set (`stage_overlap`): prefill copies the next host layer's experts into one set while the
+    /// current layer's matmuls read the other.
+    stage2: Option<[Buffer; 3]>,
     /// Context limit, and the token capacity the KV, indexer and MTP caches are allocated for now (`grow`).
     max_ctx: usize,
     cap: usize,
@@ -733,6 +748,26 @@ impl Qwen4VkExec {
                 _ => Box::new(|_| 6500 << 20),
             },
         };
+        // The second staging set (prefill copy overlap) comes out of the expert budget, needed only when some experts
+        // end up in host memory.
+        let stage2_bytes = match &plan {
+            Some(p) if crate::qwen4_exec::qwen4_stage_overlap() && ctx.has_copy_queue() => p.expert_layer,
+            _ => 0,
+        };
+        let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match (&plan, stage2_bytes) {
+            (Some(p), s2) if s2 > 0 => {
+                let all = p.experts;
+                Box::new(move |c| {
+                    let b = budget_for(c);
+                    if b >= all {
+                        b
+                    } else {
+                        b.saturating_sub(s2)
+                    }
+                })
+            }
+            _ => budget_for,
+        };
         let vram_budget = budget_for(cap);
         let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
             (Some(p), Some(t)) if t.is_apu() => {
@@ -1004,6 +1039,12 @@ impl Qwen4VkExec {
         } else {
             None
         };
+        let stage2 = if n_gtt > 0 && n_cpu == 0 && crate::qwen4_exec::qwen4_stage_overlap() && ctx.has_copy_queue() {
+            let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
+            Some([mk(stage_max[0])?, mk(stage_max[1])?, mk(stage_max[2])?])
+        } else {
+            None
+        };
         let trace = match std::env::var("OCAK_QWEN4_TRACE") {
             // The trace buffer holds 8 expert ids for each of up to 64 layers (the MTP block included).
             Ok(_) if n_used != 8 || layers.len() + 1 > 64 => {
@@ -1024,6 +1065,7 @@ impl Qwen4VkExec {
             output,
             b,
             stage,
+            stage2,
             max_ctx,
             cap,
             pb,
@@ -1550,6 +1592,22 @@ impl Qwen4VkExec {
             let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
             self.stage = Some([mk(need[0])?, mk(need[1])?, mk(need[2])?]);
         }
+        // The second set follows the first (dropped while no layer is host-resident or some run on the CPU).
+        let want2 = crate::qwen4_exec::qwen4_stage_overlap()
+            && ctx.has_copy_queue()
+            && need.iter().any(|&n| n > 0)
+            && self.layers.iter().all(|l| l.exp.is_some());
+        let fits2 = self
+            .stage2
+            .as_ref()
+            .is_some_and(|s| s.iter().zip(need).all(|(b, n)| b.size() >= n.max(16)));
+        if !want2 {
+            self.stage2 = None;
+        } else if !fits2 {
+            self.stage2 = None;
+            let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
+            self.stage2 = Some([mk(need[0])?, mk(need[1])?, mk(need[2])?]);
+        }
         Ok(())
     }
 
@@ -1703,7 +1761,7 @@ impl Qwen4VkExec {
         rec.barrier();
         self.rec_hc_mix(rec, &l.hc_ffn, &b.inj_f, 1);
         self.rec_ffn_in(rec, l, 1);
-        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l));
+        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l), None);
         rec.hc_combine_add_batch(&b.res, &b.sh_out, &b.moe_up, &b.inj_f, nn, st, 1);
         rec.barrier();
     }
@@ -2650,11 +2708,22 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
+    /// Whether `rec_routed` runs `bt` tokens through the expert-grouped matmuls (host-resident layers then read a
+    /// VRAM staging copy of all their experts).
+    fn grouped_for(e: &GExp, bt: u32) -> bool {
+        bt >= if e.in_gtt { 32 } else { 8 }
+            && ocak_vk::has_tiled_qmm(e.gate.ty)
+            && ocak_vk::has_tiled_qmm(e.up.ty)
+            && ocak_vk::has_tiled_qmm(e.down.ty)
+            && e.gate.k.is_multiple_of(32)
+            && e.down.k.is_multiple_of(32)
+    }
+
     /// Routed experts on the GPU: router top-k, gate/up/down, weighted sum into `moe_up`. Prefill-sized batches use
     /// the expert-grouped matmuls (host-resident layers are first copied wholesale into the VRAM staging buffers).
     /// With `sh` (decode-sized, after `rec_ffn_in`) the shared expert's remaining steps are recorded inside the routed
     /// experts' barrier phases instead of before them, so they overlap the router, lookup and PCIe copies.
-    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32, il: usize, sh: Option<&GLayer>) {
+    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32, il: usize, sh: Option<&GLayer>, pre: Option<&[Buffer; 3]>) {
         let b = &self.b;
         debug_assert!(sh.is_none() || bt <= 4);
         let (n_exp, n_used) = self.cpu.n_expert_used();
@@ -2669,14 +2738,10 @@ impl Qwen4VkExec {
         if let (Some((buf, _)), 1) = (&self.trace, bt) {
             rec.copy_buf_region(&b.top_ids, 0, buf, (il * 32) as u64, 32);
         }
-        let grouped = bt >= if e.in_gtt { 32 } else { 8 }
-            && ocak_vk::has_tiled_qmm(e.gate.ty)
-            && ocak_vk::has_tiled_qmm(e.up.ty)
-            && ocak_vk::has_tiled_qmm(e.down.ty)
-            && e.gate.k.is_multiple_of(32)
-            && e.down.k.is_multiple_of(32);
+        let grouped = Self::grouped_for(e, bt);
         if grouped {
-            let (wg, wu, wd) = match (&self.stage, e.in_gtt) {
+            let (wg, wu, wd) = match (pre.or(self.stage.as_ref()), e.in_gtt) {
+                (Some(st), true) if pre.is_some() => (&st[0], &st[1], &st[2]),
                 (Some(st), true) => {
                     rec.copy_buf_bytes(&e.gate.buf, &st[0], e.g_slice * n_exp as u64);
                     rec.copy_buf_bytes(&e.up.buf, &st[1], e.u_slice * n_exp as u64);
@@ -2688,7 +2753,7 @@ impl Qwen4VkExec {
             rec.barrier();
             let list = Some(&b.moe_list);
             // Stage the down experts alongside the gate/up matmuls; the barrier after gate/up synchronises it.
-            if let (Some(st), true) = (&self.stage, e.in_gtt) {
+            if let (Some(st), true, None) = (&self.stage, e.in_gtt, pre) {
                 rec.copy_buf_bytes(&e.down.buf, &st[2], e.d_slice * n_exp as u64);
             }
             rec.qmm_grouped(
@@ -2950,6 +3015,46 @@ impl Qwen4VkExec {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(8);
+        // Prefill chunks over host-resident layers: the copy queue stages the experts of host layer k into set k % 2,
+        // two layers ahead, so the PCIe copy runs alongside the compute instead of stalling it (`qwen4_stage_overlap`).
+        // Main sync point `base + k + 1` marks host layer k's matmuls done (its set free again); copy point `cvals[k]`
+        // marks its experts staged.
+        let host: Vec<usize> = match (&self.stage, &self.stage2) {
+            (Some(_), Some(_))
+                if !small && !multi && ctx.has_copy_queue() && rec.can_split() && self.layers.iter().all(|l| l.exp.is_some()) =>
+            {
+                (0..n_layers)
+                    .filter(|&il| self.layers[il].exp.as_ref().is_some_and(|e| e.in_gtt && Self::grouped_for(e, bt)))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let stage_sets: [Option<&[Buffer; 3]>; 2] = [self.stage.as_ref(), self.stage2.as_ref()];
+        let base = if host.is_empty() {
+            0
+        } else {
+            ctx.reserve_main_points(host.len() as u64)
+        };
+        let _points = MainPoints(&ctx, base + host.len() as u64, !host.is_empty());
+        let issue = |k: usize, wait_main: u64| -> Result<u64, EngineError> {
+            let e = self.layers[host[k]].exp.as_ref().expect("host layer");
+            let st = stage_sets[k % 2].expect("staging set");
+            let ne = n_exp as u64;
+            ctx.copy_async(
+                &[
+                    (&e.gate.buf, &st[0], e.g_slice * ne),
+                    (&e.up.buf, &st[1], e.u_slice * ne),
+                    (&e.down.buf, &st[2], e.d_slice * ne),
+                ],
+                wait_main,
+            )
+            .map_err(be)
+        };
+        let mut cvals: Vec<u64> = Vec::with_capacity(host.len());
+        for k in 0..host.len().min(2) {
+            cvals.push(issue(k, 0)?);
+        }
+        let mut host_k = 0usize;
         // True while the previous layer's routed experts came from the CPU and still have to be folded in.
         let mut pending_cpu = false;
         let (nn, st) = (n as u32, streams as u32);
@@ -3005,7 +3110,21 @@ impl Qwen4VkExec {
             }
             match &l.exp {
                 Some(e) => {
-                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l));
+                    let pre = if host.get(host_k) == Some(&il) {
+                        // The part from here waits for this layer's copy and, once done, frees its set.
+                        rec.split().map_err(be)?;
+                        rec.set_submit_sync(cvals[host_k], base + host_k as u64 + 1);
+                        Some(stage_sets[host_k % 2].expect("staging set"))
+                    } else {
+                        None
+                    };
+                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre);
+                    if pre.is_some() {
+                        if host_k + 2 < host.len() {
+                            cvals.push(issue(host_k + 2, base + host_k as u64 + 1)?);
+                        }
+                        host_k += 1;
+                    }
                     rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
                     rec.barrier();
                 }

@@ -1280,6 +1280,14 @@ pub(crate) fn qwen4_raw_in_gtt() -> bool {
     !std::env::var("OCAK_QWEN4_RAW_GTT").is_ok_and(|v| v == "0")
 }
 
+/// True when prefill overlaps the staging copy of the next host-resident layer's experts with the current layer's
+/// compute on the copy queue (a second VRAM staging set, one more layer of experts, taken from the expert budget only
+/// while some experts live in host memory). `OCAK_QWEN4_STAGE_OVERLAP=0` turns it off.
+pub(crate) fn qwen4_stage_overlap() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("OCAK_QWEN4_STAGE_OVERLAP").is_ok_and(|v| v == "0"))
+}
+
 /// True when the file carries its own MTP block after the main layers (the layout llama.cpp converters write:
 /// `block_count` counts it and `nextn_predict_layers` is 1), not in a separate `mtp-*.gguf`.
 pub(crate) fn has_embedded_mtp(g: &GgufFile) -> bool {

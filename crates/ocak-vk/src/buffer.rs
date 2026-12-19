@@ -22,17 +22,19 @@ pub(crate) unsafe fn alloc_raw_buffer(
     size: u64,
     usage: vk::BufferUsageFlags,
     flags: vk::MemoryPropertyFlags,
+    families: &[u32],
 ) -> Result<(vk::Buffer, vk::DeviceMemory), VkError> {
     // 16 bytes of tail padding: shaders read packed bytes as 32-bit words and may touch the word
     // after the last byte they use (e.g. `bytes4` in dequant_i8.glsl at the end of a tensor).
     // Descriptors bind WHOLE_SIZE, so the padding is in range.
-    let buf = dev.create_buffer(
-        &vk::BufferCreateInfo::default()
-            .size(size.saturating_add(16))
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE),
-        None,
-    )?;
+    // Buffers the copy queue may touch are shared by both queue families (no ownership transfers).
+    let ci = vk::BufferCreateInfo::default().size(size.saturating_add(16)).usage(usage);
+    let ci = if families.len() >= 2 {
+        ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(families)
+    } else {
+        ci.sharing_mode(vk::SharingMode::EXCLUSIVE)
+    };
+    let buf = dev.create_buffer(&ci, None)?;
     let req = dev.get_buffer_memory_requirements(buf);
     let Some(mem_type) = find_mem_type(mp, req.memory_type_bits, flags) else {
         dev.destroy_buffer(buf, None);

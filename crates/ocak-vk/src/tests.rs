@@ -3292,3 +3292,26 @@ fn vk_mamba2_conv_scan_match_cpu() {
         assert!((y_ref[i] - y_gpu[i]).abs() < tol, "mamba2[{i}]: cpu={} gpu={}", y_ref[i], y_gpu[i]);
     }
 }
+
+#[test]
+#[ignore]
+fn vk_copy_queue_bench() {
+    // Throughput of `copy_async` (host-visible -> VRAM, 416 MiB like one Qwen4 expert layer) for the shader copy's
+    // workgroup count, set through OCAK_COPYQ_GROUPS (read once per process: run once per value).
+    let c = VkContext::new().expect("vulkan init");
+    if !c.has_copy_queue() {
+        eprintln!("no copy queue");
+        return;
+    }
+    let bytes = 416u64 << 20;
+    let src = c.create_gtt_buffer(bytes).unwrap();
+    let dst = c.create_device_buffer(bytes).unwrap();
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let t = std::time::Instant::now();
+        let v = c.copy_async(&[(&src, &dst, bytes)], 0).unwrap();
+        c.wait_copy(v).unwrap();
+        best = best.min(t.elapsed().as_secs_f64());
+    }
+    eprintln!("copy queue: {:.1} GB/s", bytes as f64 / best / 1e9);
+}

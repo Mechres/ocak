@@ -106,7 +106,7 @@ kernel. The raw and pooled key caches are kept current in every chunk so a conte
 
 ## Limits
 
-- Prefill on Vulkan is batched (1024-token chunks, about 300 tok/s warm; host-resident expert layers are copied into VRAM staging once per chunk and run through the grouped matmuls); the CPU executor is token by token (about 3 tok/s).
+- Prefill on Vulkan is batched (1024-token chunks; host-resident expert layers are copied into VRAM staging once per chunk and run through the grouped matmuls); the CPU executor is token by token (about 3 tok/s). The staging copies are about 45% of a 2K-token prefill when they run in line (each chunk moves all ~14 GiB of host experts over PCIe), so with a second compute queue they run on it, two layers ahead, into two alternating staging sets (`OCAK_QWEN4_STAGE_OVERLAP`): a submission boundary before each host layer's grouped matmuls waits for its copy (timeline semaphores), and the copy into a set waits for the matmuls two host layers back. The copy is a strided shader on 3 workgroups: at full PCIe rate the host reads slowed the main kernels as much as the overlap saved. RX 6700 XT, UD-IQ4_XS: 2K/8K/16K-token prefill 653/740/762 -> 841/990/1050 tok/s, output bit-identical.
 
 - HIP falls back to Vulkan.
 - Sparse attention (indexer) is implemented on both executors; see the next section.

@@ -98,6 +98,8 @@ experiments are not repeated. Keep it up to date when you try something new: add
 | Q2_K sub-scale folded into int8 weights (q*sc <= 45) | Q2_K matmul -6% |
 | Split-K (fp and int8) | Xing 24-row F16 matmul 1437 -> 149 us; Qwen3.8 48-row projections |
 | Flash attention + padded rows + prefetch | attention per call 2-2.3x faster |
+| Grouped int8 matmul: threads whose columns are all past the tile's last entry skip the dot products (Dec 2026) | MoE experts with 1-2 tokens no longer pay a 64-column tile; MiniCPM5-15B 24-token prefill 462 -> 615 tok/s, 512 tokens +9%, dense unchanged, bit-identical |
+| Qwen4 prefill: host-expert staging on the async compute queue, 3-workgroup copy shader, two staging sets (Dec 2026) | UD-IQ4_XS on 12 GB, 2K/8K/16K prompts 653/740/762 -> 841/990/1050 tok/s, bit-identical; see DESIGN-qwen4exp.md Limits |
 | VALVE mixed fp16 dot for QK | attention -5-10% |
 | MoE chunk size (Inkling VRAM-sized, Xing 1024) + 64-col grouped tiles | Inkling prefill ~2-3x on long prompts |
 | int8 decode matvec + block-level unpack | Qwen3.8 IQ2_S decode 15 -> 35 tok/s |
@@ -213,6 +215,9 @@ on HIP needs ~250 MiB of HIP overhead cut.
 | DeltaNet: 5 independent reductions per step | slower (688 -> 842 us) | it was not latency-bound; more reduction work costs more |
 | DeltaNet new kernel for decode | 2x slower per call than old kernel | staging only pays off over many tokens -> kept old kernel for < 16 tokens |
 | Larger dense prefill chunks (512/1024) | no change | dense matmuls already efficient at 256 |
+| Qwen4 prefill: staging copy spread over the main queue (one slice per barrier phase, or before each matmul) | +0-8% | every compute->compute barrier waits for the slice too, so a phase lasts max(compute, slice); most phases are short |
+| Qwen4 prefill: driver copy (or 8+ workgroups) on the async compute queue | no gain (650 vs 655 tok/s at 2K) | host reads at full PCIe rate (~28 GB/s) slow the main queue's kernels about as much as the overlap saves; 3 workgroups (~14 GB/s) is the sweet spot |
+| Qwen4 bigger prefill chunks instead (`OCAK_QWEN4_PB` 2048 / 3072 on 12 GB) | +20-29% / +29-46% prefill, decode -1-3% | fewer staging copies, but +416 / +830 MiB scratch from the expert cache and longer GPU jobs (amdgpu 2 s hang timeout, issue #8); with the copy-queue overlap, PB 2048 is slower than 1024 (the throttled copy becomes the bottleneck) |
 | Decode matvec: unroll 4 steps with all loads first | slower | not memory-latency bound (instruction-bound) |
 | Decode matvec: stage activations in shared memory | ~25% slower | per-workgroup copy + LDS size cost more than the saved loads |
 | Decode matvec: 32 weights per lane via 4x the 8-weight unpack (relying on CSE) | no gain / Q4_K worse | needed a real block-level decoder (`dqi32`), which did work |

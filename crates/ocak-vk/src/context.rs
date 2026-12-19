@@ -61,6 +61,10 @@ pub struct VkContext {
     /// them (cleared by `drain_async`). Never set while a `Recorder` holds `exec`.
     pub(crate) async_pending: AtomicBool,
     pub(crate) ts_period_ns: f64,
+    /// Async copy queue (`copy_async`), when the device has a second compute queue family.
+    pub(crate) copyq: Option<crate::copyq::CopyQueue>,
+    /// Queue families sharing every user buffer (main + copy queue), empty without a copy queue.
+    pub(crate) share_families: Vec<u32>,
 }
 
 pub(crate) const MIXED_DOT_EXT: &CStr = c"VK_VALVE_shader_mixed_float_dot_product";
@@ -558,11 +562,26 @@ impl VkContext {
                 (false, false) => Sg32Policy::None,
             };
             let prio = [1.0f32];
-            let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+            let has_timeline = {
+                let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
+                instance.get_physical_device_features2(phys, &mut f2);
+                f12.timeline_semaphore != 0
+            };
+            let copy_family = if has_timeline {
+                crate::copyq::pick_copy_family(&instance.get_physical_device_queue_family_properties(phys), qf)
+            } else {
+                None
+            };
+            let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+            if let Some(cf) = copy_family {
+                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(cf).queue_priorities(&prio));
+            }
             let mut feat12 = vk::PhysicalDeviceVulkan12Features::default()
                 .storage_buffer8_bit_access(true)
                 .shader_int8(true)
-                .shader_float16(true);
+                .shader_float16(true)
+                .timeline_semaphore(copy_family.is_some());
             // shaderIntegerDotProduct is a required Vulkan 1.3 feature (int8 dot matmul).
             let mut feat13 = vk::PhysicalDeviceVulkan13Features::default()
                 .shader_integer_dot_product(true)
@@ -587,6 +606,14 @@ impl VkContext {
                 None
             };
             let queue = device.get_device_queue(qf, 0);
+            let copyq = match copy_family {
+                Some(cf) => Some(crate::copyq::CopyQueue::new(&device, cf)?),
+                None => None,
+            };
+            let share_families = match &copyq {
+                Some(c) => vec![qf, c.family],
+                None => Vec::new(),
+            };
 
             // Persistent pipeline cache (keyed by the driver's cache UUID): skips shader recompilation on
             // drivers without their own disk cache. The driver validates the blob header, so stale or
@@ -665,8 +692,9 @@ impl VkContext {
                 staging_size,
                 staging_usage,
                 host_cc | vk::MemoryPropertyFlags::HOST_CACHED,
+                &[],
             )
-            .or_else(|_| alloc_raw_buffer(&device, &mem_props, staging_size, staging_usage, host_cc))?;
+            .or_else(|_| alloc_raw_buffer(&device, &mem_props, staging_size, staging_usage, host_cc, &[]))?;
             let staging_ptr = device.map_memory(staging_mem, 0, staging_size, vk::MemoryMapFlags::empty())? as *mut u8;
             let iq_data = ocak_gguf::iq_tables::packed_gpu_table();
             let iq_bytes = bytemuck::cast_slice::<u32, u8>(&iq_data);
@@ -676,6 +704,7 @@ impl VkContext {
                 iq_bytes.len() as u64,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                &[],
             )?;
             std::ptr::copy_nonoverlapping(iq_bytes.as_ptr(), staging_ptr, iq_bytes.len());
             device.begin_command_buffer(
@@ -695,6 +724,7 @@ impl VkContext {
                 attn_scratch_bytes,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                &[],
             )?;
 
             let (q8_scratch, q8_scratch_mem) = alloc_raw_buffer(
@@ -703,6 +733,7 @@ impl VkContext {
                 Q8_SCRATCH_BYTES,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                &[],
             )?;
             let ts_period_ns = instance.get_physical_device_properties(phys).limits.timestamp_period as f64;
             let qpool = if gpu_profile() {
@@ -756,6 +787,8 @@ impl VkContext {
                     split_pending: false,
                 }),
                 ts_period_ns,
+                copyq,
+                share_families,
             }))
         }
     }
@@ -779,6 +812,7 @@ impl VkContext {
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                &self.share_families,
             )?
         };
         Ok(Buffer {
@@ -799,6 +833,7 @@ impl VkContext {
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                &self.share_families,
             )?
         };
         Ok(Buffer {
@@ -820,6 +855,7 @@ impl VkContext {
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                &self.share_families,
             )?;
             // Own the allocation first so a failing map frees it (Buffer's Drop) instead of leaking.
             let buffer = Buffer {
@@ -1104,6 +1140,8 @@ impl VkContext {
             flash_attn: true,
             attn_softcap: 0.0,
             attn_vis_end: 0,
+            sync_wait: 0,
+            sync_signal: 0,
         })
     }
 }
@@ -1135,6 +1173,9 @@ impl Drop for VkContext {
             self.device.destroy_buffer(self.q8_scratch, None);
             self.device.free_memory(self.q8_scratch_mem, None);
             self.pipelines.destroy(&self.device);
+            if let Some(c) = &self.copyq {
+                c.destroy(&self.device);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
