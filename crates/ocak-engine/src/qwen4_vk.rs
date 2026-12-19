@@ -218,8 +218,6 @@ struct Bufs {
 /// handle (`swap_seq`), so loading or saving a slot copies nothing.
 struct SeqSet {
     cap: usize,
-    /// First capacity of this set's growth tiers.
-    base: usize,
     /// Whether this set's buffers are in host-visible GTT memory (VRAM was full when it was made).
     gtt: bool,
     /// Per full-attention layer: KV, and the indexer's (raw, pooled) key caches.
@@ -419,6 +417,18 @@ fn regrow_in(ctx: &Arc<VkContext>, buf: &mut Buffer, new_bytes: u64, zero: bool,
     }
     *buf = nb;
     Ok(())
+}
+
+/// Whether `bytes` more fit in VRAM with 256 MiB left free, by the amdgpu telemetry (true without it: there only a
+/// failed allocation tells).
+fn vram_fits(bytes: u64) -> bool {
+    match ocak_sysfs::amdgpu::discover_amd_gpu()
+        .map(|d| d.telemetry())
+        .filter(|t| t.vram_total_bytes > 0 && !t.is_apu())
+    {
+        Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes) >= bytes + (256 << 20),
+        None => true,
+    }
 }
 
 /// First capacity of a multi-slot sequence's caches (`OCAK_QWEN4_SLOT_CAP0`, default 2048 tokens).
@@ -1148,7 +1158,12 @@ impl Qwen4VkExec {
         if self.slot_mode() {
             // Other sequences' caches hold VRAM the expert plan does not know about: never re-plan the experts here
             // (a smaller capacity's plan would move experts into VRAM), only resize this sequence's own caches, in
-            // GTT when VRAM is full.
+            // GTT when VRAM is full. amdgpu often grants a VRAM allocation past what is free by evicting other buffers
+            // (the experts), so check the telemetry first rather than waiting for an allocation to fail.
+            if !self.seq_gtt && !vram_fits(self.seq_vram_bytes(new_cap).saturating_sub(self.seq_vram_bytes(old_cap))) {
+                eprintln!("ocak: qwen4exp request caches move to GTT at {new_cap} tokens (VRAM full): attention will be slower");
+                self.seq_gtt = true;
+            }
             if let Err(e) = self.resize_buffers(new_cap) {
                 if self.seq_gtt {
                     return Err(e);
@@ -1279,7 +1294,6 @@ impl Qwen4VkExec {
         swap(&mut self.b.pos3_all, &mut s.pos3_all);
         swap(&mut self.b.ple_hist, &mut s.ple_hist);
         swap(&mut self.cap, &mut s.cap);
-        swap(&mut self.cap_base, &mut s.base);
         swap(&mut self.seq_gtt, &mut s.gtt);
         self.cpu.swap_state(&mut s.cpu);
         self.pending_mtp_warm.clear();
@@ -1288,13 +1302,40 @@ impl Qwen4VkExec {
     /// A fresh (zeroed) sequence state for `cap` tokens, in VRAM or else in GTT.
     fn new_seq(&self, cap: usize) -> Result<SeqSet, EngineError> {
         // OCAK_QWEN4_SLOT_GTT=1 puts every slot state in GTT (tests the fallback).
-        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") {
+        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") || !vram_fits(self.seq_vram_bytes(cap)) {
             return self.new_seq_in(cap, true);
         }
         match self.new_seq_in(cap, false) {
             Ok(s) => Ok(s),
             Err(_) => self.new_seq_in(cap, true),
         }
+    }
+
+    /// VRAM one sequence's caches take at `cap` tokens when they are not in GTT.
+    fn seq_vram_bytes(&self, cap: usize) -> u64 {
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
+        let kpool = kpool.max(1);
+        let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
+        let raw_gtt = crate::qwen4_exec::qwen4_raw_in_gtt();
+        let mut bytes = ((cap + self.pb) * 12) as u64 + self.b.ple_hist.size();
+        for l in &self.layers {
+            bytes += match &l.mixer {
+                GMixer::Full { idx, .. } => {
+                    let kv = (cap.div_ceil(16) + 1) as u64 * page_bytes;
+                    let ix = match idx {
+                        Some(_) => {
+                            let raw = if raw_gtt { 0 } else { (cap + self.pb) * idx_dim * 4 };
+                            (raw + (cap / kpool + 8) * idx_dim * 4) as u64
+                        }
+                        None => 0,
+                    };
+                    kv + ix
+                }
+                GMixer::Linear { conv_state, ssm_state, .. } => conv_state.size() + ssm_state.size(),
+            };
+        }
+        bytes
     }
 
     fn new_seq_in(&self, cap: usize, gtt: bool) -> Result<SeqSet, EngineError> {
@@ -1336,7 +1377,6 @@ impl Qwen4VkExec {
         }
         Ok(SeqSet {
             cap,
-            base: slot_cap0().min(self.cap_base),
             gtt,
             full,
             lin,

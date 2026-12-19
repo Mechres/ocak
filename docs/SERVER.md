@@ -200,7 +200,8 @@ starts after the reasoning block.
 batched into one forward pass per step (continuous batching). The same holds for the hybrid
 models (LFM, Qwen3.5 / 3.8, Qwen4), each sequence needing extra VRAM for its
 recurrent state (~150 MiB on a 27B model; on Qwen4 its own KV and indexer caches too, about 100 MiB at 2k tokens); a lone request keeps speculative decoding and prefix
-reuse, and requests that queue up behind a running one are then decoded together. Xing and Inkling
+reuse, and requests that queue up behind a running one are then decoded together (image requests on these models
+always run alone, after the running batch). Xing and Inkling
 run one request at a time; further requests queue.
 
 **Errors.** OpenAI routes return `{"error": {"message", "type", "code"}}`, the Anthropic route

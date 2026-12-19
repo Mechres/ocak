@@ -138,11 +138,19 @@ each slot owns one, and `slot_state_save` / `slot_state_load` exchange buffer ha
   host-resident layers uncached (170 ms per step instead of 2 x 22 ms).
 
 On the 12 GB RX 6700 XT (UD-IQ4_XS, 5 expert layers in VRAM), a decode step of 1 / 2 / 4 / 8 sequences takes 12.1 /
-15.2 / 21.7 / 44 ms: 82 / 132 / 184 / 181 tok/s aggregate. Through the server with four 200-token chats at once,
-104 tok/s aggregate against 62 one after the other (prompt evaluation and sampling included).
+15.2 / 21.7 / 44 ms in the executor: 82 / 132 / 184 / 181 tok/s aggregate. Through the server (four 200-token chats,
+prompt evaluation and sampling included), with the default `OCAK_HYBRID_SOLO`: 93-100 tok/s aggregate when they
+arrive together, against 68 when they run one after another on the single-request path with MTP (before this, that
+was also what concurrent requests got: they queued). With `OCAK_HYBRID_SOLO=0`: 104 tok/s together, 62 one after
+another, i.e. a lone request on slots is about 10% slower than solo here. With long prompts the gain shrinks to what
+the decode share is worth: four 9.5k-token prompts took 56 s together and 58 s one after another (prompt evaluation
+is most of it), and the caches of the later requests went to GTT once VRAM was down to 256 MiB free.
 
 Limits: the slot path has no MTP or prompt lookup, and no prefix reuse (the linear-state snapshot belongs to the
-working sequence), so a lone request still runs solo (see `OCAK_HYBRID_SOLO`).
+working sequence), so a lone request still runs solo (see `OCAK_HYBRID_SOLO`). Requests are still admitted against
+the engine's KV page pool (`--kv-pages`, twice the context by default) although Qwen4 keeps its own caches, so
+several long requests at once can end early with `length` when that pool runs out. Image requests always run solo:
+one that arrives while slots run waits for them to finish.
 
 ## CPU reference vs the GPU and llama.cpp
 

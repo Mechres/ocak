@@ -210,7 +210,7 @@ impl BatchCoordinator {
                     .unwrap_or_else(|e| e.into_inner())
                     .iter()
                     .any(|j| j.model_id == target_model);
-            if !active.engine.supports_multi_slot() || alone {
+            if !active.engine.supports_multi_slot() || alone || active.engine.needs_solo(&first_job.greq) {
                 let mut token_tx = first_job.token_tx;
                 let res = active.engine.generate(&first_job.greq, |_, piece| {
                     if piece.is_empty() {
@@ -289,6 +289,9 @@ impl BatchCoordinator {
                         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                         q.iter()
                             .position(|j| j.model_id == target_model)
+                            // A request that must run solo (an image on a hybrid model) waits at the head of the
+                            // queue until the running slots finish, then runs on the single-request path.
+                            .filter(|&pos| !active.engine.needs_solo(&q[pos].greq))
                             .and_then(|pos| q.remove(pos).map(|j| (pos, j)))
                     };
                     let Some((qpos, job)) = next_opt else { break };

@@ -2503,6 +2503,12 @@ impl NativeEngine {
     /// A non-hybrid half-evaluated prompt lives only in its own KV pages. A hybrid one also owns the executor's
     /// working recurrent state (multi-slot decode uses the per-slot state buffers instead), so at most one may be
     /// pending at a time: see `chunked_prefill_exclusive`.
+    /// Whether `req` has to run on the single-request path (`generate`): image requests on hybrid models, whose slot
+    /// path is text-only.
+    pub fn needs_solo(&self, req: &GenRequest) -> bool {
+        self.cfg.is_hybrid && !req.images.is_empty()
+    }
+
     pub fn can_chunk_prefill(&self, req: &GenRequest) -> bool {
         req.images.is_empty() && self.supports_multi_slot() && !self.hybrid_pending
     }
