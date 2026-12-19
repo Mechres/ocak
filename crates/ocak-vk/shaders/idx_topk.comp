@@ -44,20 +44,32 @@ void main() {
     uint qbase = (pc.tok_off + t) * pc.n_heads * pc.dim;
     uint lane = gl_SubgroupInvocationID;
 #ifdef NH4
-    // n_heads==4, dim==128 and 64-wide subgroups guaranteed by dispatch. This lane's q slice
-    // (k = lane+64j) stays in registers across all blocks instead of re-reading shared memory per
-    // block; the per-lane k order and subgroup reductions are unchanged, so scores are bit-identical.
-    float qreg[4][2];
+    // n_heads==4, dim==128 (guaranteed by dispatch). This lane's q slice (k = lane + SG*j) stays in registers across
+    // all blocks instead of re-reading shared memory per block. The driver may pick 32- or 64-wide subgroups when
+    // the pipeline does not pin a size (RDNA can run either), so both are handled; the 64-wide path keeps the
+    // per-lane k order of the shared-memory variant, so its scores are bit-identical.
+    float qreg[4][4];
+    const uint sg = gl_SubgroupSize;
     for (uint h = 0u; h < 4u; h++)
-        for (uint j = 0u; j < 2u; j++)
-            qreg[h][j] = q[qbase + h * 128u + lane + 64u * j];
+        for (uint j = 0u; j < 4u; j++)
+            qreg[h][j] = (j * sg < 128u) ? q[qbase + h * 128u + lane + sg * j] : 0.0;
     for (uint b = b0 + gl_SubgroupID; b < b1; b += gl_NumSubgroups) {
-        float p0 = pooled[b * 128u + lane];
-        float p1 = pooled[b * 128u + lane + 64u];
         float s = 0.0;
-        for (uint h = 0u; h < 4u; h++) {
-            float part = qreg[h][0] * p0 + qreg[h][1] * p1;
-            s += max(subgroupAdd(part), 0.0) * pc.wscale;
+        if (sg == 64u) {
+            float p0 = pooled[b * 128u + lane];
+            float p1 = pooled[b * 128u + lane + 64u];
+            for (uint h = 0u; h < 4u; h++) {
+                float part = qreg[h][0] * p0 + qreg[h][1] * p1;
+                s += max(subgroupAdd(part), 0.0) * pc.wscale;
+            }
+        } else {
+            float p[4];
+            for (uint j = 0u; j < 4u; j++) p[j] = (j * sg < 128u) ? pooled[b * 128u + lane + sg * j] : 0.0;
+            for (uint h = 0u; h < 4u; h++) {
+                float part = 0.0;
+                for (uint j = 0u; j < 4u; j++) part += qreg[h][j] * p[j];
+                s += max(subgroupAdd(part), 0.0) * pc.wscale;
+            }
         }
         if (lane == 0u) score[t * pc.stride + b] = s;
     }
