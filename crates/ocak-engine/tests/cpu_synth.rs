@@ -1589,3 +1589,45 @@ fn nemochonk_cpu_and_vk_match() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+/// The linear state NemoChonk exports for prefix reuse resumes a sequence exactly: prefill a prefix, export, run
+/// unrelated tokens over the same positions, import, and the rest of the prompt gives bit-identical logits to an
+/// uninterrupted run with the same split.
+#[cfg(feature = "vulkan")]
+#[test]
+fn nemochonk_vk_linear_state_round_trip() {
+    if ocak_vk::VkContext::new().is_err() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("ocak-nemochonk-state-{}.gguf", std::process::id()));
+    build_nemochonk(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let toks = tokens();
+    let k = 9;
+    let (no, last) = (
+        Out {
+            logits: false,
+            hidden: false,
+        },
+        Out {
+            logits: true,
+            hidden: false,
+        },
+    );
+
+    let mut plain = ocak_engine::nemochonk_vk::NemoChonkVkExec::new(g.clone(), 64).unwrap();
+    plain.forward_batch(&toks[..k], 0, &PT, no).unwrap();
+    plain.forward_batch(&toks[k..], k, &PT, last).unwrap();
+    let want = plain.logits().to_vec();
+
+    let mut ex = ocak_engine::nemochonk_vk::NemoChonkVkExec::new(g.clone(), 64).unwrap();
+    ex.forward_batch(&toks[..k], 0, &PT, no).unwrap();
+    let blob = ex.export_linear_state().unwrap().expect("nemochonk exports its linear state");
+    let other: Vec<u32> = toks.iter().rev().copied().collect();
+    ex.forward_batch(&other[..k], k, &PT, last).unwrap();
+    assert!(!ex.import_linear_state(&blob[1..]).unwrap(), "a blob of the wrong size is refused");
+    assert!(ex.import_linear_state(&blob).unwrap());
+    ex.forward_batch(&toks[k..], k, &PT, last).unwrap();
+    assert_eq!(ex.logits(), &want[..], "resumed logits differ from the uninterrupted run");
+    let _ = std::fs::remove_file(&path);
+}

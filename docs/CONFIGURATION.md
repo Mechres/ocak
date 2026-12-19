@@ -172,7 +172,8 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_QWEN4_NOBATCH` | Qwen4 on Vulkan: prefill one token at a time (diagnostic; the batched path is about 10x faster and agrees to within kernel noise). `OCAK_QWEN4_TOP=1` prints the top-6 log-probabilities after each prefill. |
 | `OCAK_VISION_CPU` | Force the CPU vision encoder (diagnostic: much slower than the Vulkan one, which matches it to within about 2%). |
 | `OCAK_QWEN4_DENSE` | Qwen4 on Vulkan: force dense attention even past ~2050 tokens (diagnostic; the model was trained with the sparse indexer, so this is less faithful). |
-| `OCAK_NO_LINEAR_SNAP` | Qwen4: do not snapshot the linear state before the final assistant turn (disables prefix reuse between chat turns). |
+| `OCAK_NO_LINEAR_SNAP` | Qwen4 and Nemotron-H: do not snapshot the linear state before the final assistant turn (disables prefix reuse between chat turns). |
+| `OCAK_LINEAR_SNAP_MIN=N` | Qwen4 and Nemotron-H: shortest prefix (tokens before the final turn) that gets that snapshot (default 256). Taking it splits the prefill, an extra pass over the weights (~0.15-0.2 s on a 12 GB card with host-resident experts) that only a later, longer turn pays back. |
 | `OCAK_SWA_POOL=0` | Vulkan and HIP: turn off the sliding-window KV ring pool for Gemma 3/4 (SWA layers then use the full paged pool). On by default; see `docs/DESIGN-swa-kv-pool.md`. |
 | `OCAK_SWA_LEASES=N` | Number of SWA ring leases, i.e. concurrent sequences plus retained continuations (default 5). Disk KV cache is off for models using the pool. |
 | `OCAK_HIP_TRACE_LAYERS=1` | Debug: no decode graph capture, per-layer hidden-state checksums. |

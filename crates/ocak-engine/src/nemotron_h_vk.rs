@@ -898,6 +898,36 @@ impl NemotronHVkExec {
     }
 }
 
+/// Copies whole state buffers (Mamba conv / SSM states) to one host blob, in order. The KV caches of these executors
+/// are indexed by position, so the recurrent states are all a later prompt needs to resume at the same position.
+pub(crate) fn export_state_bufs<'a>(ctx: &VkContext, bufs: impl Iterator<Item = &'a Buffer>) -> Result<Vec<u8>, EngineError> {
+    let mut out = Vec::new();
+    for b in bufs {
+        let at = out.len();
+        out.resize(at + b.size() as usize, 0u8);
+        ctx.download(b, 0, &mut out[at..]).map_err(be)?;
+    }
+    Ok(out)
+}
+
+/// Loads a blob from `export_state_bufs` back into the same buffers; false (nothing changed) when the sizes differ.
+pub(crate) fn import_state_bufs<'a>(
+    ctx: &VkContext,
+    bufs: impl Iterator<Item = &'a Buffer> + Clone,
+    data: &[u8],
+) -> Result<bool, EngineError> {
+    if bufs.clone().map(|b| b.size() as usize).sum::<usize>() != data.len() {
+        return Ok(false);
+    }
+    let mut at = 0usize;
+    for b in bufs {
+        let n = b.size() as usize;
+        ctx.upload(b, 0, &data[at..at + n]).map_err(be)?;
+        at += n;
+    }
+    Ok(true)
+}
+
 impl Executor for NemotronHVkExec {
     fn name(&self) -> String {
         format!("vulkan ({}, {})", self.cfg.arch, self.ctx.device_name())
@@ -932,6 +962,14 @@ impl Executor for NemotronHVkExec {
 
     fn prefill_chunk_tokens(&self) -> usize {
         self.pb
+    }
+
+    fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        export_state_bufs(&self.ctx, self.conv_states.iter().chain(&self.ssm_states)).map(Some)
+    }
+
+    fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        import_state_bufs(&self.ctx, self.conv_states.iter().chain(&self.ssm_states), data)
     }
 
     fn logits(&self) -> &[f32] {

@@ -1463,6 +1463,14 @@ impl Executor for NemoChonkVkExec {
         self.pb
     }
 
+    fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        crate::nemotron_h_vk::export_state_bufs(&self.ctx, self.conv_states.iter().chain(&self.gdp_states)).map(Some)
+    }
+
+    fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        crate::nemotron_h_vk::import_state_bufs(&self.ctx, self.conv_states.iter().chain(&self.gdp_states), data)
+    }
+
     fn logits(&self) -> &[f32] {
         &self.last_logits
     }

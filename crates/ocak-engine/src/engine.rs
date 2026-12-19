@@ -248,6 +248,8 @@ pub struct NativeEngine {
     /// Inkling: the conv-history state right after the last prompt's prefill (tokens, blob), valid while the
     /// generation after it stayed short enough not to wrap the sliding-window KV ring.
     linear_snap: Option<(Vec<u32>, Vec<u8>)>,
+    /// The executor exports its linear state (`export_linear_state`), so snapshots can be taken; probed at load.
+    linear_export: bool,
     /// Rollbacks done by `rollback_verify` (a generation that stopped right after a verify); read by tests.
     verify_stop_rollbacks: usize,
     prompt_lookup: bool,
@@ -699,6 +701,9 @@ impl NativeEngine {
         }
         let cfg_hybrid = cfg.is_hybrid;
         let rec_ok = cfg_hybrid && rec_budget_bytes() > 0 && exec.supports_recurrent_export();
+        // CPU fallbacks of these executors keep no exportable state: no snapshots (and no prefill split for one).
+        let linear_export =
+            cfg_hybrid && !rec_ok && (turn_snap_arch(&cfg.arch) || cfg.arch == "nemochonk") && exec.export_linear_state()?.is_some();
         let rec_budget = rec_budget_bytes();
         Ok(Self {
             cfg,
@@ -719,6 +724,7 @@ impl NativeEngine {
             swa,
             swa_solo: None,
             linear_snap: None,
+            linear_export,
             verify_stop_rollbacks: 0,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
@@ -1432,7 +1438,7 @@ impl NativeEngine {
                 }
             }
         }
-        let pending_snap = if !has_images && !self.rec_ok && self.cfg.arch == "inkling2_loop" && prompt_len > 1 {
+        let pending_snap = if !has_images && !self.rec_ok && end_snap_arch(&self.cfg.arch) && prompt_len > 1 {
             match self.exec.export_linear_state() {
                 Ok(b) => b.map(|b| (tokens[..prompt_len].to_vec(), b)),
                 Err(e) => {
@@ -2086,15 +2092,22 @@ impl NativeEngine {
             }
         } else if !self.cfg.is_hybrid {
             self.pager.insert_prefix(&tokens[..eval_len.min(tokens.len())], &pages);
-        } else if !self.rec_ok && matches!(self.cfg.arch.as_str(), "xing4_0" | "inkling2_loop" | "qwen4exp") {
+        } else if !self.rec_ok && self.linear_reuse() {
             // A failed rollback leaves the live state past the kept tokens: offer only the prompt snapshot.
             if !linear_dirty {
                 self.linear_cached = tokens[..eval_len.min(tokens.len())].to_vec();
             }
             // The sliding-window ring is only intact for the snapshot position while the generation
             // stayed within its slack (n_swa + 16 + chunk; 256 is below every executor's).
-            if eval_len.saturating_sub(prompt_len) <= 256 || self.cfg.arch == "qwen4exp" {
-                self.linear_snap = pending_snap;
+            // A request that resumed at (or rewrote) the previous turn-start snapshot's prefix, but took no snapshot
+            // of its own, keeps that one: the position-indexed KV below it holds the same tokens again. Regenerating
+            // a reply sends the same prompt, which resumes at the snapshot and so has no later point to take.
+            let keep = self
+                .linear_snap
+                .take()
+                .filter(|(st, _)| turn_snap_arch(&self.cfg.arch) && tokens.len() >= st.len() && tokens[..st.len()] == st[..]);
+            if eval_len.saturating_sub(prompt_len) <= 256 || self.cfg.arch != "inkling2_loop" {
+                self.linear_snap = pending_snap.or(keep);
             }
         }
         self.pager.release(&pages);
@@ -3241,6 +3254,30 @@ impl NativeEngine {
 
 type SnapKey = (u64, u64);
 
+/// Shortest prefix (tokens before the final turn) worth a turn-start snapshot (`linear_snap_point`).
+fn linear_snap_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OCAK_LINEAR_SNAP_MIN")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(256)
+            .max(16)
+    })
+}
+
+/// Linear-state executors (ChatML templates) that keep the state taken at the start of the prompt's final
+/// `<|im_start|>` turn (`linear_snap_point`): the next chat turn re-renders the generation header, not the text before.
+fn turn_snap_arch(arch: &str) -> bool {
+    arch == "qwen4exp" || arch.starts_with("nemotron_h")
+}
+
+/// Linear-state executors that keep the state at the end of the prompt: Inkling, and NemoChonk, whose `[INST] .. [/INST]`
+/// prompt is a prefix of the next turn's.
+fn end_snap_arch(arch: &str) -> bool {
+    arch == "inkling2_loop" || arch == "nemochonk"
+}
+
 fn rec_budget_bytes() -> usize {
     let mb = std::env::var("OCAK_REC_SNAP_MB")
         .ok()
@@ -3613,15 +3650,31 @@ impl NativeEngine {
         }
     }
 
-    /// Position at which a Qwen4 request snapshots its linear state: the start of the last `<|im_start|>` turn
-    /// (the generation prompt), if it lies inside the part still to be evaluated.
+    /// Hybrid executors without paged recurrent snapshots that keep their live state (and one snapshot) for the next
+    /// request to resume from. Nemotron-H and NemoChonk only on executors that export their state (the Vulkan ones).
+    fn linear_reuse(&self) -> bool {
+        match self.cfg.arch.as_str() {
+            "xing4_0" | "inkling2_loop" | "qwen4exp" => true,
+            a => (turn_snap_arch(a) || end_snap_arch(a)) && self.linear_export,
+        }
+    }
+
+    /// Position at which a Qwen4 / Nemotron-H request snapshots its linear state: the start of the last
+    /// `<|im_start|>` turn (the generation prompt), if it lies inside the part still to be evaluated.
     fn linear_snap_point(&self, tokens: &[u32], cache_n: usize, has_images: bool) -> Option<usize> {
-        if has_images || self.rec_ok || self.cfg.arch != "qwen4exp" || std::env::var("OCAK_NO_LINEAR_SNAP").is_ok() {
+        if has_images
+            || self.rec_ok
+            || !self.linear_export
+            || !turn_snap_arch(&self.cfg.arch)
+            || std::env::var("OCAK_NO_LINEAR_SNAP").is_ok()
+        {
             return None;
         }
         let marker = self.tokenizer.token_id("<|im_start|>")?;
         let k = tokens.iter().rposition(|&t| t == marker)?;
-        (k >= 16 && k > cache_n && k + 1 < tokens.len()).then_some(k)
+        // Taking the state there splits the prefill, an extra pass over the weights (~0.15-0.2 s on a 12 GB card
+        // with host-resident experts), which only a later turn with a longer shared prefix pays back.
+        (k >= linear_snap_min() && k > cache_n && k + 1 < tokens.len()).then_some(k)
     }
 
     fn match_prefix_for_prompt(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
@@ -3631,21 +3684,30 @@ impl NativeEngine {
             let snap = self.linear_snap.take();
             let limit = tokens.len().saturating_sub(1);
             let lcp = cached.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
-            if matches!(self.cfg.arch.as_str(), "inkling2_loop" | "qwen4exp") && !(lcp > 0 && lcp == cached.len()) {
+            if (end_snap_arch(&self.cfg.arch) || turn_snap_arch(&self.cfg.arch)) && !(lcp > 0 && lcp == cached.len()) {
                 // The next chat turn re-renders the previous reply, so it rarely extends the whole previous
                 // sequence; it does extend the previous prompt, whose end-of-prefill state was kept.
-                if let Some((st, blob)) = snap {
+                if let Some((st, blob)) = &snap {
                     let n = st.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
-                    if n > 0 && n == st.len() && self.exec.import_linear_state(&blob)? {
+                    if n > 0 && n == st.len() && self.exec.import_linear_state(blob)? {
+                        if turn_snap_arch(&self.cfg.arch) {
+                            self.linear_snap = snap;
+                        }
                         return Ok((n, Vec::new()));
                     }
                 }
+            }
+            // A turn-start snapshot stays valid while this request's tokens start with its own: the position-indexed
+            // KV below it is rewritten with the same tokens (offered again at the end of `generate`). Anything else
+            // overwrites that KV, also when the request fails halfway.
+            if turn_snap_arch(&self.cfg.arch) {
+                self.linear_snap = snap.filter(|(st, _)| tokens.len() >= st.len() && tokens[..st.len()] == st[..]);
             }
             // Xing's cache is pure per-position KV, so any common prefix resumes. Inkling also carries conv
             // histories and a sliding-window ring that only match the end of the previous sequence.
             let usable = match self.cfg.arch.as_str() {
                 "xing4_0" => lcp,
-                "inkling2_loop" | "qwen4exp" if lcp == cached.len() => lcp,
+                a if lcp == cached.len() && (end_snap_arch(a) || turn_snap_arch(a)) && self.linear_reuse() => lcp,
                 _ => 0,
             };
             if usable > 0 {
