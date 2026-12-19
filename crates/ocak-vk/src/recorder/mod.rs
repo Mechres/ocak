@@ -191,14 +191,22 @@ impl<'a> Recorder<'a> {
     /// Submits what has been recorded so far without waiting and keeps recording into a second command buffer, so the GPU
     /// starts on the first part while the CPU records the rest. The new part begins with a full barrier on everything
     /// submitted before. A no-op when profiling or without push descriptors (the descriptor pool is per command buffer).
+    /// Can be called again: the part submitted by the previous split is waited for first (its command buffer is reused),
+    /// so a long recording can be cut into several submissions (each one is a separate GPU job for the kernel's hang
+    /// timeout, 2 s by default on recent amdgpu).
     /// Every buffer the recording uses must outlive the whole recording (until `finish*` or the recorder's drop): the
     /// first part is already running, and `Buffer::drop` only waits for async uploads, not for a split recording.
     pub fn split(&mut self) -> Result<(), VkError> {
-        if self.exec.qpool != vk::QueryPool::null() || self.ctx.push_desc.is_none() || self.exec.split_pending {
+        if self.exec.qpool != vk::QueryPool::null() || self.ctx.push_desc.is_none() {
             return Ok(());
         }
         unsafe {
             let dev = &self.ctx.device;
+            if self.exec.split_pending {
+                dev.wait_for_fences(&[self.exec.alt_fence], true, u64::MAX)?;
+                dev.reset_fences(&[self.exec.alt_fence])?;
+                self.exec.split_pending = false;
+            }
             dev.end_command_buffer(self.exec.cmd_buf)?;
             dev.reset_fences(&[self.exec.fence])?;
             let bufs = [self.exec.cmd_buf];

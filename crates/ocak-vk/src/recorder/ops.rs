@@ -1253,7 +1253,8 @@ impl<'a> Recorder<'a> {
             let pc = [pos0 + base, kpool, top, n_heads, dim, stride, wscale.to_bits(), base];
             let nv_max = (pos0 + base + len) / kpool;
             if nv_max > top {
-                // Register-q variant for the Qwen4 indexer shape (4 heads x 128 dims); same scores.
+                // Register-q variant for the Qwen4 indexer shape (4 heads x 128 dims); same scores. Picked where the
+                // driver reports 64-wide subgroups (RADV); the shader still handles a 32-wide launch.
                 let score_pipe = if n_heads == 4 && dim == 128 && self.ctx.subgroup_size == 64 {
                     &self.ctx.pipelines.idx_score4
                 } else {

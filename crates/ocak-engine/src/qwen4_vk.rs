@@ -2278,6 +2278,11 @@ impl Qwen4VkExec {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(10);
+        let split_every = std::env::var("OCAK_QWEN4_PREFILL_SPLIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(8);
         // True while the previous layer's routed experts came from the CPU and still have to be folded in.
         let mut pending_cpu = false;
         let (nn, st) = (n as u32, streams as u32);
@@ -2286,6 +2291,10 @@ impl Qwen4VkExec {
             let l = &self.layers[il];
             if small && il == split_at && split_at > 0 {
                 // The GPU starts on the first layers while the rest is still being recorded.
+                rec.split().map_err(be)?;
+            } else if !small && il > 0 && il % split_every == 0 {
+                // A full prefill chunk is one long GPU job; amdgpu kills jobs that run past its hang timeout (2 s by
+                // default), which a 2048-token chunk deep into a long prompt can reach on mid-range cards (issue #8).
                 rec.split().map_err(be)?;
             }
             if pending_cpu {
