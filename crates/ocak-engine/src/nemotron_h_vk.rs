@@ -13,7 +13,7 @@ use ocak_vk::{Buffer, VkContext};
 use crate::exec::{EngineError, Executor, Out};
 use crate::expert_cache::ExpertCache;
 use crate::nemochonk_vk::{cpu_latent_experts, upload_experts, upload_f32, upload_weight, WeightBuf};
-use crate::nemotron_h_exec::{NemotronHCfg, NhKind};
+use crate::nemotron_h_exec::{weight_scales, NemotronHCfg, NhKind};
 
 const PAGE_TOKENS: usize = 16;
 
@@ -28,6 +28,19 @@ fn req_t<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineError>
 
 fn req_f32(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
     Ok(g.tensor_to_f32(req_t(g, name)?))
+}
+
+/// A projection weight with its per-tensor output scale (`X.scale`, 1.0 when absent).
+struct Wt {
+    w: WeightBuf,
+    s: f32,
+}
+
+impl std::ops::Deref for Wt {
+    type Target = WeightBuf;
+    fn deref(&self) -> &WeightBuf {
+        &self.w
+    }
 }
 
 enum MoeStorage {
@@ -46,34 +59,37 @@ enum MoeStorage {
 #[allow(clippy::large_enum_variant)]
 enum VkOp {
     Mamba {
-        ssm_in: WeightBuf,
+        ssm_in: Wt,
         conv_w: Buffer,
         conv_b: Buffer,
         dt_b: Buffer,
         a: Buffer,
         d: Buffer,
         norm: Buffer,
-        ssm_out: WeightBuf,
+        ssm_out: Wt,
         idx: usize,
     },
     Attn {
-        wq: WeightBuf,
-        wk: WeightBuf,
-        wv: WeightBuf,
-        wo: WeightBuf,
+        wq: Wt,
+        wk: Wt,
+        wv: Wt,
+        wo: Wt,
         n_kv: u32,
         idx: usize,
     },
     Dense {
-        up: WeightBuf,
-        down: WeightBuf,
+        up: Wt,
+        down: Wt,
     },
     Moe {
-        gate_inp: WeightBuf,
+        gate_inp: Wt,
         exp_probs_b: Option<Buffer>,
+        latent_down: Option<Wt>,
+        latent_up: Option<Wt>,
+        n_exp: u32,
         storage: MoeStorage,
-        up_shexp: Option<WeightBuf>,
-        down_shexp: Option<WeightBuf>,
+        up_shexp: Option<Wt>,
+        down_shexp: Option<Wt>,
     },
 }
 
@@ -103,6 +119,8 @@ struct VkScratch {
     cache_misses: Buffer,
     e_up: Buffer,
     e_tmp: Buffer,
+    lat_in: Buffer,
+    lat_out: Buffer,
     sh_mid: Buffer,
     sh_out: Buffer,
     no_bias: Buffer,
@@ -121,7 +139,7 @@ pub struct NemotronHVkExec {
     split_layers: usize,
     tok_embd: WeightBuf,
     output_norm: Buffer,
-    output: WeightBuf,
+    output: Wt,
     layers: Vec<VkLayer>,
     conv_states: Vec<Buffer>,
     ssm_states: Vec<Buffer>,
@@ -158,7 +176,12 @@ impl NemotronHVkExec {
         let embd_ti = req_t(&g, "token_embd.weight")?;
         let tok_embd = upload_weight(&ctx, &g, embd_ti, embd_ti.n_bytes > (64 << 20))?;
         let output_norm = upload_f32(&ctx, &req_f32(&g, "output_norm.weight")?)?;
-        let output = upload_weight(&ctx, &g, g.tensor("output.weight").unwrap_or(embd_ti), false)?;
+        let scales = weight_scales(&g)?;
+        let out_ti = g.tensor("output.weight").unwrap_or(embd_ti);
+        let output = Wt {
+            w: upload_weight(&ctx, &g, out_ti, false)?,
+            s: scales.get(&out_ti.name).copied().unwrap_or(1.0),
+        };
 
         // Recurrent state and KV caches.
         let ch = cfg.conv_channels();
@@ -196,6 +219,20 @@ impl NemotronHVkExec {
             .map(|(_, &f)| f)
             .max()
             .unwrap_or(1);
+        // Routed-expert widths from the tensors: per-layer FFN width, and the latent width of a latent MoE (Bolt).
+        let (mut max_ffe, mut max_eout, mut max_lat) = (1usize, 1usize, 1usize);
+        for i in 0..cfg.n_layer {
+            if let (Some(u), Some(d)) = (
+                g.tensor(&format!("blk.{i}.ffn_up_exps.weight")),
+                g.tensor(&format!("blk.{i}.ffn_down_exps.weight")),
+            ) {
+                max_ffe = max_ffe.max(u.ne[1] as usize);
+                max_eout = max_eout.max(d.ne[1] as usize);
+            }
+            if let Some(l) = g.tensor(&format!("blk.{i}.ffn_latent_down.weight")) {
+                max_lat = max_lat.max(l.n_rows());
+            }
+        }
         let pt_vec: Vec<u32> = (0..n_pages as u32).collect();
         let pt = mk(pt_vec.len())?;
         ctx.upload(&pt, 0, bytemuck::cast_slice(&pt_vec)).map_err(be)?;
@@ -220,8 +257,10 @@ impl NemotronHVkExec {
             moe_list: mk(n_exp + n_exp * pb)?,
             cache_ids: mk(pb * n_used)?,
             cache_misses: mk(pb * n_used * 2)?,
-            e_up: mk(pb * n_used * cfg.n_ff_exp.max(1))?,
-            e_tmp: mk(pb * n_used * ne)?,
+            e_up: mk(pb * n_used * max_ffe)?,
+            e_tmp: mk(pb * n_used * max_eout)?,
+            lat_in: mk(pb * max_lat)?,
+            lat_out: mk(pb * max_lat)?,
             sh_mid: mk(pb * cfg.n_ff_shexp.max(1))?,
             sh_out: mk(pb * ne)?,
             no_bias,
@@ -241,6 +280,11 @@ impl NemotronHVkExec {
                 .sum()
         };
         let moe_bytes: Vec<u64> = moe_layers.iter().map(|&i| exp_bytes(i)).collect();
+        // Experts per layer (Nemotron 3.5 Bolt varies them; `expert_count` is the maximum).
+        let moe_nexp: Vec<u64> = moe_layers
+            .iter()
+            .map(|&i| g.tensor(&format!("blk.{i}.ffn_up_exps.weight")).map_or(1, |t| t.ne[2].max(1)))
+            .collect();
         let trunk: u64 = g
             .tensors
             .iter()
@@ -275,13 +319,14 @@ impl NemotronHVkExec {
             let gtt = tier.iter().filter(|&&x| x == 1).count() as u64;
             let per_exp = (0..tier.len())
                 .filter(|&j| tier[j] == 1)
-                .map(|j| moe_bytes[j] / n_exp as u64)
+                .map(|j| moe_bytes[j] / moe_nexp[j])
                 .max()
                 .unwrap_or(0);
             if gtt == 0 || per_exp == 0 {
                 0
             } else {
-                ((vram_left / gtt / per_exp) as usize).min(n_exp)
+                let fewest = (0..tier.len()).filter(|&j| tier[j] == 1).map(|j| moe_nexp[j]).min().unwrap_or(1);
+                ((vram_left / gtt / per_exp) as usize).min(fewest as usize)
             }
         };
         // Demote VRAM layers to GTT (last first) until the GTT layers get `OCAK_NEMOTRON_CACHE_SLOTS` (24) LRU slots
@@ -321,7 +366,13 @@ impl NemotronHVkExec {
         let (mut n_mamba, mut n_attn, mut n_moe) = (0usize, 0usize, 0usize);
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
-            let w = |s: &str| upload_weight(&ctx, &g, req_t(&g, &p(s))?, false);
+            let w = |s: &str| -> Result<Wt, EngineError> {
+                let t = req_t(&g, &p(s))?;
+                Ok(Wt {
+                    w: upload_weight(&ctx, &g, t, false)?,
+                    s: scales.get(&t.name).copied().unwrap_or(1.0),
+                })
+            };
             let f = |s: &str| upload_f32(&ctx, &req_f32(&g, &p(s))?);
             let op = match cfg.kinds[i] {
                 NhKind::Mamba => {
@@ -354,9 +405,6 @@ impl NemotronHVkExec {
                     }
                 }
                 NhKind::Ffn if g.tensor(&p("ffn_gate_inp.weight")).is_some() => {
-                    if g.tensor(&p("ffn_latent_down.weight")).is_some() {
-                        return Err(EngineError::Unsupported("nemotron_h: latent MoE".into()));
-                    }
                     let j = n_moe;
                     n_moe += 1;
                     let (up_ti, down_ti) = (req_t(&g, &p("ffn_up_exps.weight"))?, req_t(&g, &p("ffn_down_exps.weight"))?);
@@ -371,7 +419,7 @@ impl NemotronHVkExec {
                         let (down_exps, d_slice, d_gtt) = upload_experts(&ctx, &g, down_ti, gtt)?;
                         let in_gtt = u_gtt || d_gtt;
                         let cache = if in_gtt && cache_slots > 0 {
-                            ExpertCache::new(&ctx, &[u_slice, d_slice], n_exp, cache_slots)
+                            ExpertCache::new(&ctx, &[u_slice, d_slice], up_ti.ne[2] as usize, cache_slots)
                         } else {
                             None
                         };
@@ -384,11 +432,19 @@ impl NemotronHVkExec {
                             cache,
                         }
                     };
-                    let opt_w = |s: &str| -> Result<Option<WeightBuf>, EngineError> {
-                        g.tensor(&p(s)).map(|t| upload_weight(&ctx, &g, t, false)).transpose()
+                    let opt_w = |s: &str| -> Result<Option<Wt>, EngineError> {
+                        if g.tensor(&p(s)).is_some() {
+                            w(s).map(Some)
+                        } else {
+                            Ok(None)
+                        }
                     };
+                    let n_exp_l = up_ti.ne[2] as u32;
                     VkOp::Moe {
                         gate_inp: w("ffn_gate_inp.weight")?,
+                        latent_down: opt_w("ffn_latent_down.weight")?,
+                        latent_up: opt_w("ffn_latent_up.weight")?,
+                        n_exp: n_exp_l,
                         exp_probs_b: g
                             .tensor(&p("exp_probs_b.bias"))
                             .map(|t| upload_f32(&ctx, &g.tensor_to_f32(t)))
@@ -431,11 +487,15 @@ impl NemotronHVkExec {
         Ok(exec)
     }
 
-    fn proj(rec: &mut ocak_vk::Recorder<'_>, w: &WeightBuf, x: &Buffer, y: &Buffer, bt: u32) {
+    fn proj(rec: &mut ocak_vk::Recorder<'_>, w: &Wt, x: &Buffer, y: &Buffer, bt: u32) {
         if bt == 1 {
             rec.qmv(w.ty, &w.buf, 0, x, 0, y, 0, w.k, w.m);
         } else {
             rec.qmm(w.ty, &w.buf, 0, x, 0, y, 0, w.k, w.m, bt);
+        }
+        if w.s != 1.0 {
+            rec.barrier();
+            rec.scale(y, 0, bt * w.m, w.s);
         }
     }
 
@@ -465,9 +525,7 @@ impl NemotronHVkExec {
         let ch = c.conv_channels() as u32;
         let in_w = c.in_proj_width() as u32;
         let ng = c.ssm_n_group as u32;
-        let n_exp = c.n_expert as u32;
         let n_used = c.n_used as u32;
-        let ffe = c.n_ff_exp as u32;
         let hd = c.head_dim as u32;
         let nh = c.n_head as u32;
 
@@ -584,11 +642,24 @@ impl NemotronHVkExec {
                 VkOp::Moe {
                     gate_inp,
                     exp_probs_b,
+                    latent_down,
+                    latent_up,
+                    n_exp,
                     storage,
                     up_shexp,
                     down_shexp,
                 } => {
+                    let n_exp = *n_exp;
                     Self::proj(&mut rec, gate_inp, &self.b.cur, &self.b.r_logits, bt);
+                    // Latent MoE (Bolt): routed experts read `latent_down(cur)` and write a latent sum for `latent_up`.
+                    if let Some(ld) = latent_down {
+                        Self::proj(&mut rec, ld, &self.b.cur, &self.b.lat_in, bt);
+                    }
+                    let (x_e, routed) = if latent_down.is_some() {
+                        (&self.b.lat_in, &self.b.lat_out)
+                    } else {
+                        (&self.b.cur, &self.b.upd)
+                    };
                     if let Some(u) = up_shexp {
                         Self::proj(&mut rec, u, &self.b.cur, &self.b.sh_mid, bt);
                     }
@@ -626,6 +697,7 @@ impl NemotronHVkExec {
                             in_gtt,
                             cache,
                         } => {
+                            let (din, ffe, dout) = (up_exps.k, up_exps.m, down_exps.m);
                             if bt >= 8 {
                                 rec.moe_group(&self.b.top_ids, &self.b.moe_list, bt * n_used, n_exp, bt);
                                 rec.barrier();
@@ -635,9 +707,9 @@ impl NemotronHVkExec {
                                     &up_exps.buf,
                                     0,
                                     *u_slice,
-                                    &self.b.cur,
+                                    x_e,
                                     0,
-                                    ne,
+                                    din,
                                     n_used,
                                     bt,
                                     &self.b.e_up,
@@ -694,8 +766,8 @@ impl NemotronHVkExec {
                                         ids,
                                         t * n_used,
                                         n_used,
-                                        &self.b.cur,
-                                        (t * ne) as u64,
+                                        x_e,
+                                        (t * din) as u64,
                                         0,
                                         &self.b.e_up,
                                         (t * n_used * ffe) as u64,
@@ -718,7 +790,7 @@ impl NemotronHVkExec {
                                         (t * n_used * ffe) as u64,
                                         ffe,
                                         &self.b.e_tmp,
-                                        (t * n_used * ne) as u64,
+                                        (t * n_used * dout) as u64,
                                         down_exps.k,
                                         down_exps.m,
                                         *d_slice,
@@ -726,7 +798,7 @@ impl NemotronHVkExec {
                                 }
                             }
                             rec.barrier();
-                            rec.add_scaled_id_tokens(&self.b.upd, 0, &self.b.e_tmp, 0, &self.b.top_w, ne, 0, n_used, true, bt);
+                            rec.add_scaled_id_tokens(routed, 0, &self.b.e_tmp, 0, &self.b.top_w, dout, 0, n_used, true, bt);
                         }
                         MoeStorage::Cpu { up_ti, down_ti } => {
                             // Routed experts on the CPU: read back routing + input, compute, upload the sum.
@@ -735,39 +807,32 @@ impl NemotronHVkExec {
                             let nu = n_used as usize;
                             let mut ids = vec![0u32; n_tok * nu];
                             let mut ws = vec![0.0f32; n_tok * nu];
-                            let mut xin = vec![0.0f32; n_tok * ne as usize];
+                            let (din, ffe) = (up_ti.ne[0] as usize, up_ti.ne[1] as usize);
+                            let mut xin = vec![0.0f32; n_tok * din];
                             {
                                 let mut reads: [(&Buffer, u64, &mut [u8]); 3] = [
                                     (&self.b.top_ids, 0, bytemuck::cast_slice_mut(&mut ids)),
                                     (&self.b.top_w, 0, bytemuck::cast_slice_mut(&mut ws)),
-                                    (&self.b.cur, 0, bytemuck::cast_slice_mut(&mut xin)),
+                                    (x_e, 0, bytemuck::cast_slice_mut(&mut xin)),
                                 ];
                                 rec.finish_and_read(&mut reads).map_err(be)?;
                             }
-                            let out = cpu_latent_experts(
-                                &self.g,
-                                up_ti,
-                                down_ti,
-                                c.n_expert,
-                                &ids,
-                                &ws,
-                                &xin,
-                                n_tok,
-                                nu,
-                                ne as usize,
-                                ffe as usize,
-                                0.0,
-                            );
+                            let out =
+                                cpu_latent_experts(&self.g, up_ti, down_ti, n_exp as usize, &ids, &ws, &xin, n_tok, nu, din, ffe, 0.0);
                             let bytes: &[u8] = bytemuck::cast_slice(&out);
                             if bytes.len() > 65536 {
-                                self.ctx.upload(&self.b.upd, 0, bytes).map_err(be)?;
+                                self.ctx.upload(routed, 0, bytes).map_err(be)?;
                             }
                             rec = self.ctx.begin();
                             rec.set_defer_barriers(true);
                             if bytes.len() <= 65536 {
-                                rec.update(&self.b.upd, 0, bytes);
+                                rec.update(routed, 0, bytes);
                             }
                         }
+                    }
+                    if let Some(lu) = latent_up {
+                        rec.barrier();
+                        Self::proj(&mut rec, lu, &self.b.lat_out, &self.b.upd, bt);
                     }
                     if shared.is_some() {
                         rec.barrier();
@@ -799,6 +864,10 @@ impl NemotronHVkExec {
                     ne,
                     c.n_vocab as u32,
                 );
+                if self.output.s != 1.0 {
+                    rec.barrier();
+                    rec.scale(&self.b.logits, 0, c.n_vocab as u32, self.output.s);
+                }
                 rec.barrier();
             }
             if argmax {

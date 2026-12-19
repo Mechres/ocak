@@ -10,6 +10,7 @@
 //! - otherwise Mamba2: `ssm_in` -> `z | xBC | dt`, causal conv (+ bias, SiLU) on `xBC`, a selective scan with one scalar
 //!   decay per head, `y = (scan + D x) * silu(z)`, RMS norm per group of `d_inner / n_group`, `ssm_out`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ocak_cpu::{gemv, ops};
@@ -101,7 +102,17 @@ impl NemotronHCfg {
             })
             .collect();
         let n_expert = g.arch_u64("expert_count").unwrap_or(0) as usize;
-        let n_used = g.arch_u64("expert_used_count").unwrap_or(0) as usize;
+        // Scalar, or one count per layer (Nemotron 3.5 Bolt: 9 on MoE layers, 0 elsewhere); every MoE layer must agree.
+        let n_used = match g.ints(&format!("{arch}.expert_used_count")) {
+            Some(a) => {
+                let used: Vec<usize> = a.iter().filter(|&&v| v > 0).map(|&v| v as usize).collect();
+                if used.windows(2).any(|w| w[0] != w[1]) {
+                    return Err(EngineError::Unsupported(format!("{arch}: per-layer expert_used_count differs")));
+                }
+                used.first().copied().unwrap_or(0)
+            }
+            None => g.arch_u64("expert_used_count").unwrap_or(0) as usize,
+        };
         if n_expert > 512 || n_used > n_expert {
             return Err(EngineError::Unsupported(format!("{arch}: {n_expert} experts / {n_used} used")));
         }
@@ -113,7 +124,9 @@ impl NemotronHCfg {
             .filter(|&v| v != 0.0)
             .unwrap_or(1.0);
         let exp_norm = g.get_bool(&format!("{arch}.expert_weights_norm")).unwrap_or(false);
-        if g.ints(&format!("{arch}.expert_group_used_count")).is_some() || g.arch_u64("expert_group_count").is_some_and(|v| v > 1) {
+        let grouped =
+            |k: &str| g.ints(&format!("{arch}.{k}")).is_some_and(|a| a.iter().any(|&v| v > 1)) || g.arch_u64(k).is_some_and(|v| v > 1);
+        if grouped("expert_group_count") || grouped("expert_group_used_count") {
             return Err(EngineError::Unsupported(format!("{arch}: grouped expert routing")));
         }
         let ssm_d_conv = req("ssm.conv_kernel")? as usize;
@@ -200,6 +213,25 @@ fn relu2(x: f32) -> f32 {
     r * r
 }
 
+/// Scalar output scales of matmul weights: `X.scale` (one float) next to `X.weight`, keyed by the weight's name.
+/// Per-expert scales are not supported.
+pub(crate) fn weight_scales(g: &GgufFile) -> Result<HashMap<String, f32>, EngineError> {
+    let mut m = HashMap::new();
+    for t in &g.tensors {
+        let Some(base) = t.name.strip_suffix(".scale") else { continue };
+        let w = format!("{base}.weight");
+        if g.tensor(&w).is_none() {
+            continue;
+        }
+        let v = g.tensor_to_f32(t);
+        if v.len() != 1 {
+            return Err(EngineError::Unsupported(format!("nemotron_h: {} has {} scales", t.name, v.len())));
+        }
+        m.insert(w, v[0]);
+    }
+    Ok(m)
+}
+
 fn req_t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
     g.tensor(name)
         .cloned()
@@ -211,6 +243,7 @@ fn req_f32(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
     Ok(g.tensor_to_f32(&t))
 }
 
+#[allow(clippy::large_enum_variant)]
 enum CpuOp {
     Mamba {
         ssm_in: TensorInfo,
@@ -238,6 +271,8 @@ enum CpuOp {
     Moe {
         gate_inp: TensorInfo,
         exp_probs_b: Option<Vec<f32>>,
+        latent_down: Option<TensorInfo>,
+        latent_up: Option<TensorInfo>,
         up_exps: TensorInfo,
         down_exps: TensorInfo,
         up_shexp: Option<TensorInfo>,
@@ -272,6 +307,8 @@ pub struct NemotronHCpuExec {
     layers: Vec<CpuLayer>,
     mamba: Vec<MambaState>,
     kv: Vec<KvCache>,
+    /// Per-tensor output scales (`X.scale` next to `X.weight`, e.g. NVFP4 projections of Nemotron 3.5 Bolt).
+    scales: HashMap<String, f32>,
     last_logits: Vec<f32>,
     last_hidden: Vec<f32>,
 }
@@ -321,12 +358,11 @@ impl NemotronHCpuExec {
                 }
                 NhKind::Ffn => {
                     if g.tensor(&p("ffn_gate_inp.weight")).is_some() {
-                        if g.tensor(&p("ffn_latent_down.weight")).is_some() {
-                            return Err(EngineError::Unsupported("nemotron_h: latent MoE".into()));
-                        }
                         CpuOp::Moe {
                             gate_inp: req_t(&g, &p("ffn_gate_inp.weight"))?,
                             exp_probs_b: g.tensor(&p("exp_probs_b.bias")).map(|t| g.tensor_to_f32(t)),
+                            latent_down: g.tensor(&p("ffn_latent_down.weight")).cloned(),
+                            latent_up: g.tensor(&p("ffn_latent_up.weight")).cloned(),
                             up_exps: req_t(&g, &p("ffn_up_exps.weight"))?,
                             down_exps: req_t(&g, &p("ffn_down_exps.weight"))?,
                             up_shexp: g.tensor(&p("ffn_up_shexp.weight")).cloned(),
@@ -362,8 +398,10 @@ impl NemotronHCpuExec {
                 v: vec![0.0; max_ctx * nkv * cfg.head_dim],
             })
             .collect();
+        let scales = weight_scales(&g)?;
         Ok(Self {
             g,
+            scales,
             last_logits: vec![0.0; cfg.n_vocab],
             last_hidden: vec![0.0; cfg.n_embd],
             cfg,
@@ -379,6 +417,9 @@ impl NemotronHCpuExec {
 
     fn mv(&self, ti: &TensorInfo, x: &[f32], y: &mut [f32]) {
         gemv(ti.ty, self.g.tensor_data(ti), x, y, ti.n_cols(), ti.n_rows());
+        if let Some(&s) = self.scales.get(&ti.name) {
+            y.iter_mut().for_each(|v| *v *= s);
+        }
     }
 
     /// One Mamba2 step for a single token; `cur` is the normed input, `out` receives `ssm_out`'s result.
@@ -549,36 +590,54 @@ impl Executor for NemotronHCpuExec {
                 CpuOp::Moe {
                     gate_inp,
                     exp_probs_b,
+                    latent_down,
+                    latent_up,
                     up_exps,
                     down_exps,
                     up_shexp,
                     down_shexp,
                 } => {
                     let c = &self.cfg;
-                    let mut logits = vec![0.0f32; c.n_expert];
+                    let n_exp = gate_inp.n_rows();
+                    let mut logits = vec![0.0f32; n_exp];
                     self.mv(gate_inp, &cur, &mut logits);
                     let probs: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
-                    let mut order: Vec<(usize, f32)> = (0..c.n_expert)
+                    let mut order: Vec<(usize, f32)> = (0..n_exp)
                         .map(|e| (e, probs[e] + exp_probs_b.as_ref().map_or(0.0, |b| b[e])))
                         .collect();
                     order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
                     order.truncate(c.n_used);
                     let wsum: f32 = order.iter().map(|&(e, _)| probs[e]).sum();
                     let mult = if c.exp_norm { c.exp_scale / (wsum + 1e-20) } else { c.exp_scale };
+                    // Latent MoE (Bolt): the routed experts work in `moe_latent_size` dims between two projections.
+                    let xin = match latent_down {
+                        Some(ld) => {
+                            let mut l = vec![0.0f32; ld.n_rows()];
+                            self.mv(ld, &cur, &mut l);
+                            l
+                        }
+                        None => cur.clone(),
+                    };
+                    let (din, nf) = (up_exps.ne[0] as usize, up_exps.ne[1] as usize);
+                    let dout = down_exps.ne[1] as usize;
                     let ud = self.g.tensor_data(up_exps);
                     let dd = self.g.tensor_data(down_exps);
-                    let (us, dsl) = (ud.len() / c.n_expert, dd.len() / c.n_expert);
-                    let nf = c.n_ff_exp;
+                    let (us, dsl) = (ud.len() / n_exp, dd.len() / n_exp);
                     let mut eu = vec![0.0f32; nf];
-                    let mut ed = vec![0.0f32; ne];
+                    let mut ed = vec![0.0f32; dout];
+                    let mut acc = vec![0.0f32; dout];
                     for &(e, _) in &order {
-                        gemv(up_exps.ty, &ud[e * us..(e + 1) * us], &cur, &mut eu, ne, nf);
+                        gemv(up_exps.ty, &ud[e * us..(e + 1) * us], &xin, &mut eu, din, nf);
                         eu.iter_mut().for_each(|v| *v = relu2(*v));
-                        gemv(down_exps.ty, &dd[e * dsl..(e + 1) * dsl], &eu, &mut ed, nf, ne);
+                        gemv(down_exps.ty, &dd[e * dsl..(e + 1) * dsl], &eu, &mut ed, nf, dout);
                         let w = probs[e] * mult;
-                        for i in 0..ne {
-                            upd[i] += w * ed[i];
+                        for i in 0..dout {
+                            acc[i] += w * ed[i];
                         }
+                    }
+                    match latent_up {
+                        Some(lu) => self.mv(lu, &acc, &mut upd),
+                        None => upd.copy_from_slice(&acc),
                     }
                     if let (Some(us), Some(ds)) = (up_shexp, down_shexp) {
                         let mut su = vec![0.0f32; us.n_rows()];

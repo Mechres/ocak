@@ -208,7 +208,11 @@ Decided against, or not possible here, with the reason:
   layers are demoted to GTT until each GTT layer has `OCAK_NEMOTRON_CACHE_SLOTS` (24) LRU slots: 7 VRAM + 16 GTT with
   30 slots decodes 51 tok/s on generated text against 42 with 10 + 13 and 7 slots, for ~10% of prefill. Dense
   `nemotron_h` is untested (no model here); Mamba2 shapes beyond the kernels (head_dim > 64 or d_state > 128)
-  fall back to the CPU executor.
+  fall back to the CPU executor. Nemotron 3.5 Bolt 74B-A9B (NVIDIA's 24GB GGUF: NVFP4 `ssm_in` / `ssm_out` with
+  scalar `.scale` tensors, IQ2_XXS latent experts, 240-496 experts and 1536-2560 FFN widths per layer, 9 used per
+  layer given as an array) runs on the same executors: logit cosine 0.999998-0.999999 against llama.cpp on three
+  prompts for Vulkan and the CPU, same top-3; count-test, counting to 1500 and the 5.4k needle pass; chat (391) and the
+  full tool cycle work. Per-expert `.scale` tensors and differing per-layer `expert_used_count` are rejected at load.
 - **Gemma 4 (`gemma4`)**: E2B, E4B, 12B, 26B-A4B (MoE), and 31B run on Vulkan, on the HIP executor (26B-A4B spills routed experts with the VRAM expert cache when needed; 31B dense falls back to Vulkan when it exceeds free VRAM) and on
   the CPU (HIP: wide-head kernels in a second `HipDenseOps` module compiled with `-DHD_WIDE`, 32-way split-K for the
   512-wide layers; E4B ~57 tok/s short / 44 tok/s at 8k tokens vs 78 / 71 on Vulkan, same text as llama.cpp).
