@@ -132,7 +132,7 @@ impl<'a> Recorder<'a> {
             x_stride,
         ];
         let gx = m.div_ceil(4);
-        // Integer-dot path (Q4_K / Q5_K / Q6_K / IQ4_XS / IQ3_S / IQ3_XXS / IQ2_XS / Q8_0): one shared activation row (gate/up) or one row per slot (down), quantized once.
+        // Integer-dot path (K-quants, IQ formats, Q8_0; NVFP4 keeps its hand-written id shader, faster for `down`): one shared activation row (gate/up) or one row per slot (down), quantized once.
         let qi = match ty {
             WType::Q4K => Some((0usize, m.div_ceil(4))),
             WType::Q6K => Some((1, m.div_ceil(4))),
@@ -142,6 +142,13 @@ impl<'a> Recorder<'a> {
             WType::IQ2XS => Some((5, m.div_ceil(16))),
             WType::Q8_0 => Some((6, m.div_ceil(4))),
             WType::Q5K => Some((7, m.div_ceil(4))),
+            WType::Q2K => Some((8, m.div_ceil(4))),
+            WType::Q3K => Some((9, m.div_ceil(4))),
+            WType::IQ2XXS => Some((10, m.div_ceil(16))),
+            WType::IQ2S => Some((11, m.div_ceil(16))),
+            WType::IQ1S => Some((12, m.div_ceil(16))),
+            WType::IQ1M => Some((13, m.div_ceil(16))),
+            WType::IQ4NL => Some((14, m.div_ceil(16))),
             _ => None,
         };
         if let (Some((qi, gx_qi)), true) = (qi, qmv_int8_enabled() && count <= 32 && k.is_multiple_of(256)) {
