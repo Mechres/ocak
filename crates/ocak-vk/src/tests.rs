@@ -3184,3 +3184,111 @@ fn vk_embed_batch_matches_single() {
     c.download(&bo_batch, 0, bytemuck::cast_slice_mut(&mut out_b)).unwrap();
     assert_eq!(out_s, out_b);
 }
+
+#[test]
+fn vk_mamba2_conv_scan_match_cpu() {
+    // Nemotron-H Mamba2 mixer core (conv + bias + SiLU, selective scan, D skip, silu(z) gate) vs a scalar reference,
+    // over two chunks (3 + 2 tokens) so the conv history and scan state carry across submits.
+    let c = ctx();
+    let mut rng = Lcg(5150);
+    let (nh, hd, ng, ds, kc) = (8usize, 64usize, 2usize, 128usize, 4usize);
+    let di = nh * hd;
+    let ch = di + 2 * ng * ds;
+    let in_w = di + ch + nh;
+    let nt = 5usize;
+    let zxd: Vec<f32> = (0..nt * in_w).map(|_| rng.f()).collect();
+    let cw: Vec<f32> = (0..ch * kc).map(|_| rng.f() * 0.5).collect();
+    let cb: Vec<f32> = (0..ch).map(|_| rng.f() * 0.1).collect();
+    let dt_b: Vec<f32> = (0..nh).map(|_| rng.f()).collect();
+    let a: Vec<f32> = (0..nh).map(|_| -rng.f().abs() * 4.0).collect();
+    let d: Vec<f32> = (0..nh).map(|_| rng.f()).collect();
+
+    // CPU reference.
+    let mut hist = vec![0f32; ch * (kc - 1)]; // [ch][tap]
+    let mut st = vec![0f32; di * ds];
+    let mut y_ref = vec![0f32; nt * di];
+    for t in 0..nt {
+        let row = &zxd[t * in_w..(t + 1) * in_w];
+        let mut xbc = vec![0f32; ch];
+        for ci in 0..ch {
+            let xv = row[di + ci];
+            let mut acc = cb[ci] + xv * cw[ci * kc + kc - 1];
+            for tap in 0..kc - 1 {
+                acc += hist[ci * (kc - 1) + tap] * cw[ci * kc + tap];
+            }
+            hist.copy_within(ci * (kc - 1) + 1..(ci + 1) * (kc - 1), ci * (kc - 1));
+            hist[(ci + 1) * (kc - 1) - 1] = xv;
+            xbc[ci] = acc / (1.0 + (-acc).exp());
+        }
+        for h in 0..nh {
+            let dtv = row[di + ch + h] + dt_b[h];
+            let dts = if dtv > 20.0 { dtv } else { dtv.exp().ln_1p() };
+            let da = (dts * a[h]).exp();
+            let g = h / (nh / ng);
+            for p in 0..hd {
+                let r = h * hd + p;
+                let xv = xbc[r];
+                let mut acc = 0f32;
+                for n in 0..ds {
+                    let v = st[r * ds + n] * da + xbc[di + g * ds + n] * xv * dts;
+                    st[r * ds + n] = v;
+                    acc += v * xbc[di + (ng + g) * ds + n];
+                }
+                let z = row[r];
+                y_ref[t * di + r] = (acc + d[h] * xv) * (z / (1.0 + (-z).exp()));
+            }
+        }
+    }
+
+    let up = |v: &[f32]| {
+        let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let (b_cw, b_cb, b_dtb, b_a, b_d) = (up(&cw), up(&cb), up(&dt_b), up(&a), up(&d));
+    let b_hist = up(&vec![0f32; ch * (kc - 1)]);
+    let b_st = up(&vec![0f32; di * ds]);
+    let b_xbc = c.create_device_buffer((nt * ch * 4) as u64).unwrap();
+    let b_y = c.create_device_buffer((nt * di * 4) as u64).unwrap();
+    let mut y_gpu = vec![0f32; nt * di];
+    for (t0, n) in [(0usize, 3usize), (3, 2)] {
+        let b_in = up(&zxd[t0 * in_w..(t0 + n) * in_w]);
+        let mut rec = c.begin();
+        rec.mamba2_conv(
+            &b_in,
+            di as u32,
+            in_w as u32,
+            &b_cw,
+            &b_cb,
+            &b_hist,
+            &b_xbc,
+            ch as u32,
+            kc as u32,
+            n as u32,
+        );
+        rec.barrier();
+        rec.mamba2_scan(
+            &b_xbc,
+            &b_in,
+            &b_dtb,
+            &b_a,
+            &b_d,
+            &b_st,
+            &b_y,
+            di as u32,
+            ch as u32,
+            in_w as u32,
+            nh as u32,
+            ng as u32,
+            ds as u32,
+            n as u32,
+        );
+        rec.finish_and_wait().unwrap();
+        c.download(&b_y, 0, bytemuck::cast_slice_mut(&mut y_gpu[t0 * di..(t0 + n) * di]))
+            .unwrap();
+    }
+    for i in 0..y_ref.len() {
+        let tol = 1e-3 * (1.0 + y_ref[i].abs());
+        assert!((y_ref[i] - y_gpu[i]).abs() < tol, "mamba2[{i}]: cpu={} gpu={}", y_ref[i], y_gpu[i]);
+    }
+}

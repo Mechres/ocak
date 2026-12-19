@@ -390,6 +390,9 @@ impl NativeEngine {
                 }
                 _ => 0,
             }
+        } else if cfg.arch.starts_with("nemotron_h") {
+            // The executor keeps its own KV for the few attention layers.
+            0
         } else if cfg.arch == "nemochonk" {
             // 8 MQA layers (1 KV head x 256) with tiny KV footprint; NemoChonkVkExec budgets VRAM + GTT MoE directly.
             0
@@ -490,6 +493,8 @@ impl NativeEngine {
             }
         } else if cfg.arch == "nemochonk" {
             "nemochonk-kv"
+        } else if cfg.arch.starts_with("nemotron_h") {
+            "nemotron-h-kv"
         } else if cfg.arch == "inkling2_loop" {
             "inkling-f16"
         } else {
@@ -506,7 +511,21 @@ impl NativeEngine {
                 None => eprintln!("ocak: LongRoPE factors kept for the requested context (model file shared)"),
             }
         }
-        let mut exec: Box<dyn Executor> = if cfg.arch == "nemochonk" {
+        let mut exec: Box<dyn Executor> = if cfg.arch.starts_with("nemotron_h") {
+            match opts.backend {
+                #[cfg(feature = "vulkan")]
+                BackendKind::Vulkan => match crate::nemotron_h_vk::NemotronHVkExec::new(Arc::clone(&g), max_ctx) {
+                    Ok(e) => Box::new(e),
+                    // Mamba2 shapes beyond the Vulkan kernels (head_dim > 64, d_state > 128) run on the CPU.
+                    Err(EngineError::Unsupported(why)) => {
+                        eprintln!("ocak: {why}; using the CPU executor");
+                        Box::new(crate::nemotron_h_exec::NemotronHCpuExec::new(Arc::clone(&g), max_ctx)?)
+                    }
+                    Err(e) => return Err(e),
+                },
+                _ => Box::new(crate::nemotron_h_exec::NemotronHCpuExec::new(Arc::clone(&g), max_ctx)?),
+            }
+        } else if cfg.arch == "nemochonk" {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
                 BackendKind::Vulkan => Box::new(crate::nemochonk_vk::NemoChonkVkExec::new(Arc::clone(&g), max_ctx)?),

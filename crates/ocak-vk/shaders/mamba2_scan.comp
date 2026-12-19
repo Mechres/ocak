@@ -1,0 +1,78 @@
+#version 460
+// Mamba2 selective scan over `batch` tokens, gated output (Nemotron-H), one workgroup per head:
+//   dt' = softplus(dt[h] + dt_b[h]), dA = exp(dt' * A[h])
+//   s[p, n] = s[p, n] * dA + B[g, n] * x[h, p] * dt'
+//   y[h, p] = (sum_n s[p, n] * C[g, n] + D[h] * x[h, p]) * silu(z[h, p])
+// Thread (p, q) owns state columns n = q * NPT .. q * NPT + NPT - 1 of row p in registers (4 threads per row), so
+// head_dim <= 64 and d_state <= 4 * MAXN. xbc rows are the conv output `x | B | C` (stride conv_ch); z and dt are
+// read from the fused in_proj output (stride in_w: z at 0, dt at d_inner + conv_ch).
+#define SPLIT 4u
+#define MAXN 32u
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer XBC { float xbc[]; };
+layout(set = 0, binding = 1) readonly buffer ZXD { float zxd[]; };
+layout(set = 0, binding = 2) readonly buffer DTB { float dt_b[]; };
+layout(set = 0, binding = 3) readonly buffer AA { float a[]; };
+layout(set = 0, binding = 4) readonly buffer DD { float d[]; };
+layout(set = 0, binding = 5) buffer ST { float st[]; };
+layout(set = 0, binding = 6) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint d_inner;
+    uint conv_ch;
+    uint in_w;
+    uint n_head;
+    uint n_group;
+    uint d_state;
+    uint head_dim;
+    uint batch;
+} pc;
+shared float sB[SPLIT * MAXN];
+shared float sC[SPLIT * MAXN];
+shared float red[256];
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint p = tid / SPLIT;
+    uint q = tid % SPLIT;
+    bool live = p < pc.head_dim;
+    uint npt = pc.d_state / SPLIT;
+    uint g = h / (pc.n_head / pc.n_group);
+    uint row = h * pc.head_dim + p;
+    uint sbase = row * pc.d_state + q * npt;
+    float s[MAXN];
+    for (uint i = 0u; i < MAXN; i++) s[i] = (live && i < npt) ? st[sbase + i] : 0.0;
+    float A = a[h];
+    float Dh = d[h];
+    float dtb = dt_b[h];
+    for (uint t = 0u; t < pc.batch; t++) {
+        uint xb = t * pc.conv_ch;
+        if (tid < pc.d_state) {
+            sB[tid] = xbc[xb + pc.d_inner + g * pc.d_state + tid];
+            sC[tid] = xbc[xb + pc.d_inner + (pc.n_group + g) * pc.d_state + tid];
+        }
+        barrier();
+        float dtv = zxd[t * pc.in_w + pc.d_inner + pc.conv_ch + h] + dtb;
+        float dts = dtv > 20.0 ? dtv : log(1.0 + exp(dtv));
+        float dA = exp(dts * A);
+        float xv = live ? xbc[xb + row] : 0.0;
+        float coef = xv * dts;
+        float acc = 0.0;
+        for (uint i = 0u; i < MAXN; i++) {
+            if (i < npt) {
+                uint n = q * npt + i;
+                s[i] = s[i] * dA + sB[n] * coef;
+                acc += s[i] * sC[n];
+            }
+        }
+        red[tid] = acc;
+        barrier();
+        if (live && q == 0u) {
+            float v = red[tid] + red[tid + 1u] + red[tid + 2u] + red[tid + 3u] + Dh * xv;
+            float z = zxd[t * pc.in_w + row];
+            y[t * pc.d_inner + row] = v * (z / (1.0 + exp(-z)));
+        }
+        barrier();
+    }
+    if (live)
+        for (uint i = 0u; i < MAXN; i++) if (i < npt) st[sbase + i] = s[i];
+}

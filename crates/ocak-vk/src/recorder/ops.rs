@@ -909,6 +909,74 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Mamba2 causal conv + bias + SiLU (Nemotron-H): input rows `x[t * x_stride + x_off ..][..channels]` (the xBC
+    /// slice of the fused in_proj output), contiguous output rows of `channels`; `state` is `[channels][k_conv - 1]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mamba2_conv(
+        &mut self,
+        x: &Buffer,
+        x_off: u32,
+        x_stride: u32,
+        cw: &Buffer,
+        cb: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        channels: u32,
+        k_conv: u32,
+        batch: u32,
+    ) {
+        assert!(
+            (2..=9).contains(&k_conv),
+            "mamba2_conv keeps at most 8 history taps (k_conv = {k_conv})"
+        );
+        let pc = [channels, k_conv, batch, x_stride, x_off];
+        self.dispatch_raw(
+            &self.ctx.pipelines.mamba2_conv,
+            &[x.buf, cw.buf, cb.buf, state.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            channels.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// Mamba2 selective scan with the `D` skip and the `silu(z)` gate (Nemotron-H), one workgroup per head over
+    /// `batch` tokens. `xbc`: conv output rows `x | B | C` (stride `conv_ch`); `zxd`: fused in_proj rows (stride
+    /// `in_w`, z at 0, dt at `d_inner + conv_ch`); `state`: `[n_head][head_dim][d_state]`; `y`: rows of `d_inner`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mamba2_scan(
+        &mut self,
+        xbc: &Buffer,
+        zxd: &Buffer,
+        dt_b: &Buffer,
+        a: &Buffer,
+        d: &Buffer,
+        state: &Buffer,
+        y: &Buffer,
+        d_inner: u32,
+        conv_ch: u32,
+        in_w: u32,
+        n_head: u32,
+        n_group: u32,
+        d_state: u32,
+        batch: u32,
+    ) {
+        let head_dim = d_inner / n_head;
+        assert!(
+            head_dim <= 64 && d_state <= 128 && d_state.is_multiple_of(4) && n_head.is_multiple_of(n_group),
+            "mamba2_scan: head_dim {head_dim} > 64 or d_state {d_state} unsupported"
+        );
+        let pc = [d_inner, conv_ch, in_w, n_head, n_group, d_state, head_dim, batch];
+        self.dispatch_raw(
+            &self.ctx.pipelines.mamba2_scan,
+            &[xbc.buf, zxd.buf, dt_b.buf, a.buf, d.buf, state.buf, y.buf],
+            bytemuck::cast_slice(&pc),
+            n_head,
+            1,
+            1,
+        );
+    }
+
     pub fn deltanet_step(
         &mut self,
         qkv: &Buffer,

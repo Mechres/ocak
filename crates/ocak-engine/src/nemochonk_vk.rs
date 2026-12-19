@@ -18,11 +18,11 @@ use crate::nemochonk_exec::{relu2_clamp_scalar, NemoChonkCfg};
 
 const PAGE_TOKENS: usize = 16;
 
-struct WeightBuf {
-    buf: Buffer,
-    ty: WType,
-    k: u32,
-    m: u32,
+pub(crate) struct WeightBuf {
+    pub(crate) buf: Buffer,
+    pub(crate) ty: WType,
+    pub(crate) k: u32,
+    pub(crate) m: u32,
 }
 
 fn req_t<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineError> {
@@ -51,7 +51,7 @@ fn req_arr9(g: &GgufFile, name: &str) -> Result<[f32; 9], EngineError> {
     Ok([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]])
 }
 
-fn upload_f32(ctx: &Arc<VkContext>, v: &[f32]) -> Result<Buffer, EngineError> {
+pub(crate) fn upload_f32(ctx: &Arc<VkContext>, v: &[f32]) -> Result<Buffer, EngineError> {
     let bytes: &[u8] = bytemuck::cast_slice(v);
     let buf = ctx
         .create_device_buffer(bytes.len().max(4) as u64)
@@ -60,7 +60,7 @@ fn upload_f32(ctx: &Arc<VkContext>, v: &[f32]) -> Result<Buffer, EngineError> {
     Ok(buf)
 }
 
-fn upload_weight(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool) -> Result<WeightBuf, EngineError> {
+pub(crate) fn upload_weight(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool) -> Result<WeightBuf, EngineError> {
     let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
     let raw = g.tensor_data(ti);
     let buf = if gtt {
@@ -83,7 +83,12 @@ fn upload_weight(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool)
     })
 }
 
-fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool) -> Result<(WeightBuf, u64, bool), EngineError> {
+pub(crate) fn upload_experts(
+    ctx: &Arc<VkContext>,
+    g: &GgufFile,
+    ti: &TensorInfo,
+    gtt: bool,
+) -> Result<(WeightBuf, u64, bool), EngineError> {
     let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
     let raw = g.tensor_data(ti);
     let n_exp = ti.ne[2].max(1);
@@ -1300,7 +1305,7 @@ const CPU_DOWN_ROWS: usize = 128;
 /// Routed latent experts on the CPU: `lat_out[t] = sum_k w[t,k] * down_e(relu2(up_e(lat_in[t])))` with the weights read
 /// from the mmap'd GGUF. Work is split into (expert, row-chunk) tasks; summation order matches a per-expert loop.
 #[allow(clippy::too_many_arguments)]
-fn cpu_latent_experts(
+pub(crate) fn cpu_latent_experts(
     g: &GgufFile,
     up_ti: &TensorInfo,
     down_ti: &TensorInfo,

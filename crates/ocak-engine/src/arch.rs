@@ -320,6 +320,20 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         moe_vram_reserve_mb: 1024,
         ..ArchSpec::base("bienenelfe1")
     },
+    ArchSpec {
+        // NVIDIA Nemotron-H (dense) and Nemotron 3 (MoE): Mamba2 + GQA without positional encoding + squared-ReLU FFN
+        // or routed experts, one op per block (`nemotron_h_exec.rs`).
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("nemotron_h")
+    },
+    ArchSpec {
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("nemotron_h_moe")
+    },
 ];
 
 /// Look up the static `ArchSpec` for a GGUF `general.architecture` string.
