@@ -334,6 +334,15 @@ impl NativeEngine {
         let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
         // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
         let generic = !spec.custom_exec;
+        // A dense model too big for VRAM keeps its last layers in host memory anyway, and `VkExec` reserves the
+        // exact KV before placing layers: let the KV push a few more layers out instead of clamping the context
+        // to 2048 (KV capped at a quarter of free VRAM).
+        if matches!(opts.backend, BackendKind::Vulkan) && generic && cfg.moe.is_none() {
+            // Only for weights that spill anyway (with `VkExec`'s 1 GiB reserve): a model that fits keeps its clamp.
+            if let Some(free) = vram_total_free().filter(|&f| weight_bytes + (1 << 30) > f) {
+                weight_bytes = weight_bytes.min(free - free / 4);
+            }
+        }
         let q8_kv = matches!(opts.backend, BackendKind::Vulkan) && generic;
         // HIP's batch quantized-KV writers pack blocks across the whole row, which matches the per-head readers only
         // when heads are whole 32-value blocks; use FP16 otherwise.
