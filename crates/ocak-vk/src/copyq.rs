@@ -17,6 +17,8 @@ pub(crate) struct CopyQueue {
     pub(crate) main_sem: vk::Semaphore,
     copy_val: AtomicU64,
     main_val: AtomicU64,
+    /// Highest main point handed to a main-queue submission (what the queue itself will still signal).
+    pub(crate) main_submitted: AtomicU64,
 }
 
 /// Queue family for the copy queue: a compute-capable family other than the main one, unless
@@ -67,6 +69,7 @@ impl CopyQueue {
             main_sem,
             copy_val: AtomicU64::new(0),
             main_val: AtomicU64::new(0),
+            main_submitted: AtomicU64::new(0),
         })
     }
 
@@ -93,19 +96,24 @@ impl VkContext {
         self.copyq.as_ref().expect("copy queue").main_val.fetch_add(n, Ordering::Relaxed)
     }
 
-    /// Lets every copy waiting on a main point up to `value` run: waits for the main queue to go idle (no submitted
-    /// signal is still pending, so the timeline stays monotonic), then signals `value` from the host if the queue did
-    /// not reach it (points reserved for submissions that never happened, e.g. after an error).
+    /// Ends an overlapped run: waits for every main point a submission will signal (so the timeline stays
+    /// monotonic), signals `value` from the host if the queue did not reach it (points reserved for submissions that
+    /// never happened, e.g. after an error or an early exit), then waits for every issued copy so no staging set is
+    /// still being written when the caller reuses or frees it.
     pub fn release_main_points(&self, value: u64) {
         if let Some(q) = &self.copyq {
+            let dev = &self.device;
             unsafe {
-                let _ = self.device.queue_wait_idle(self.queue);
-                let cur = self.device.get_semaphore_counter_value(q.main_sem).unwrap_or(0);
+                let sub = q.main_submitted.load(Ordering::Acquire);
+                let sems = [q.main_sem];
+                let _ = dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&[sub]), u64::MAX);
+                let cur = dev.get_semaphore_counter_value(q.main_sem).unwrap_or(0);
                 if cur < value {
-                    let _ = self
-                        .device
-                        .signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(q.main_sem).value(value));
+                    let _ = dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(q.main_sem).value(value));
                 }
+                let csems = [q.copy_sem];
+                let cv = [q.copy_val.load(Ordering::Acquire)];
+                let _ = dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&csems).values(&cv), u64::MAX);
             }
         }
     }
@@ -206,7 +214,11 @@ impl VkContext {
                 .command_buffers(&bufs)
                 .signal_semaphores(&sigs)
                 .push_next(&mut ts);
-            dev.queue_submit(q.queue, &[si], fence)?;
+            if let Err(e) = dev.queue_submit(q.queue, &[si], fence) {
+                // Nothing will signal `val`: give it back (the ring lock serializes this with other copies).
+                q.copy_val.fetch_sub(1, Ordering::Relaxed);
+                return Err(e.into());
+            }
             Ok(val)
         }
     }

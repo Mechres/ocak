@@ -548,6 +548,10 @@ fn build_exp(ctx: &Arc<VkContext>, g: &GgufFile, w: [&Mat; 3], pl: Place, n_exp_
 /// State `grow` needs: the VRAM expert budget for a capacity, what the placement depends on, and the placement now.
 struct GrowState {
     budget: Box<dyn Fn(usize) -> u64 + Send + Sync>,
+    /// Whether the budget for a capacity leaves room for the second staging set (prefill copy overlap).
+    stage2_room: Box<dyn Fn(usize) -> bool + Send + Sync>,
+    /// `stage2_room` for the capacity planned last.
+    room2: bool,
     pi: PlanInputs,
     place: Vec<Place>,
 }
@@ -754,20 +758,31 @@ impl Qwen4VkExec {
             Some(p) if crate::qwen4_exec::qwen4_stage_overlap() && ctx.has_copy_queue() => p.expert_layer,
             _ => 0,
         };
-        let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match (&plan, stage2_bytes) {
+        // Near max context the budget can be smaller than the set: then there is none and the experts keep what is left.
+        let raw: Arc<dyn Fn(usize) -> u64 + Send + Sync> = Arc::from(budget_for);
+        type Room = Box<dyn Fn(usize) -> bool + Send + Sync>;
+        let (budget_for, stage2_room): (Box<dyn Fn(usize) -> u64 + Send + Sync>, Room) = match (&plan, stage2_bytes) {
             (Some(p), s2) if s2 > 0 => {
                 let all = p.experts;
-                Box::new(move |c| {
-                    let b = budget_for(c);
-                    if b >= all {
-                        b
-                    } else {
-                        b.saturating_sub(s2)
-                    }
-                })
+                let (r1, r2) = (Arc::clone(&raw), raw);
+                (
+                    Box::new(move |c| {
+                        let b = r1(c);
+                        if b >= all || b < s2 {
+                            b
+                        } else {
+                            b - s2
+                        }
+                    }),
+                    Box::new(move |c| {
+                        let b = r2(c);
+                        b < all && b >= s2
+                    }),
+                )
             }
-            _ => budget_for,
+            _ => (Box::new(move |c| raw(c)), Box::new(|_| false)),
         };
+        let room2 = stage2_room(cap);
         let vram_budget = budget_for(cap);
         let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
             (Some(p), Some(t)) if t.is_apu() => {
@@ -1039,7 +1054,7 @@ impl Qwen4VkExec {
         } else {
             None
         };
-        let stage2 = if n_gtt > 0 && n_cpu == 0 && crate::qwen4_exec::qwen4_stage_overlap() && ctx.has_copy_queue() {
+        let stage2 = if room2 && n_gtt > 0 && n_cpu == 0 {
             let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
             Some([mk(stage_max[0])?, mk(stage_max[1])?, mk(stage_max[2])?])
         } else {
@@ -1074,6 +1089,8 @@ impl Qwen4VkExec {
             gguf: Arc::clone(&g),
             gs: GrowState {
                 budget: budget_for,
+                stage2_room,
+                room2,
                 pi,
                 place: place.clone(),
             },
@@ -1159,6 +1176,7 @@ impl Qwen4VkExec {
         // Other programs may have taken VRAM since load: never plan past what is free now. The driver releases freed
         // buffers lazily, so wait (up to 3 s) for the telemetry to show the memory just given back.
         let plan_budget = (self.gs.budget)(new_cap);
+        self.gs.room2 = (self.gs.stage2_room)(new_cap);
         let mut budget = plan_budget;
         let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
         for _ in 0..30 {
@@ -1246,6 +1264,7 @@ impl Qwen4VkExec {
         // zero resident. Budget steps down 256MiB from just under the expert total.
         // regrow() is idempotent at equal sizes, so retries after a partial resize converge.
         let mut budget = (self.gs.budget)(new_cap);
+        self.gs.room2 = (self.gs.stage2_room)(new_cap);
         let total_experts: u64 = self.gs.pi.lbytes.iter().sum();
         let saved_cache_off = self.gs.pi.cache_off;
         let mut attempt = 0;
@@ -1593,10 +1612,7 @@ impl Qwen4VkExec {
             self.stage = Some([mk(need[0])?, mk(need[1])?, mk(need[2])?]);
         }
         // The second set follows the first (dropped while no layer is host-resident or some run on the CPU).
-        let want2 = crate::qwen4_exec::qwen4_stage_overlap()
-            && ctx.has_copy_queue()
-            && need.iter().any(|&n| n > 0)
-            && self.layers.iter().all(|l| l.exp.is_some());
+        let want2 = self.gs.room2 && need.iter().any(|&n| n > 0) && self.layers.iter().all(|l| l.exp.is_some());
         let fits2 = self
             .stage2
             .as_ref()
@@ -3023,7 +3039,13 @@ impl Qwen4VkExec {
             (Some(_), Some(_))
                 if !small && !multi && ctx.has_copy_queue() && rec.can_split() && self.layers.iter().all(|l| l.exp.is_some()) =>
             {
-                (0..n_layers)
+                // A chunk that stops after the last mixer never runs that layer's experts: no copy for it.
+                let ffn_layers = if !want_logits && self.collect_from.is_none() {
+                    n_layers - 1
+                } else {
+                    n_layers
+                };
+                (0..ffn_layers)
                     .filter(|&il| self.layers[il].exp.as_ref().is_some_and(|e| e.in_gtt && Self::grouped_for(e, bt)))
                     .collect()
             }

@@ -273,6 +273,9 @@ impl<'a> Recorder<'a> {
                     .signal_semaphores(&sigs[..ns])
                     .push_next(&mut ts);
                 self.ctx.device.queue_submit(self.ctx.queue, &[si], fence)?;
+                if sg > 0 {
+                    q.main_submitted.fetch_max(sg, std::sync::atomic::Ordering::Release);
+                }
             }
             _ => self
                 .ctx

@@ -568,7 +568,8 @@ impl VkContext {
                 instance.get_physical_device_features2(phys, &mut f2);
                 f12.timeline_semaphore != 0
             };
-            let copy_family = if has_timeline {
+            // Integrated GPUs stage from RAM into RAM: a second staging set there only costs shared memory.
+            let copy_family = if has_timeline && chosen.info.discrete {
                 crate::copyq::pick_copy_family(&instance.get_physical_device_queue_family_properties(phys), qf)
             } else {
                 None
