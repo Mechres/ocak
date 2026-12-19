@@ -125,6 +125,7 @@ void main() {
 
     uint tx = lid & 15u;   // rows tx*4 .. +3
     uint ty = lid >> 4;    // cols ty*TN .. +TN-1
+    bool live = tok0 + ty * TN < ncols;
     float acc[TN][TM];
     for (uint j = 0u; j < TN; j++)
         for (uint i = 0u; i < TM; i++) acc[j][i] = 0.0;
@@ -226,6 +227,9 @@ void main() {
             for (uint c = 0u; c < WPT; c++) pxv[c] = xq[pc.q_off4 * 4u + (xblk0 + kb + 1u) * 8u + x_part * WPT + c];
             pxs = xsc[pc.s_off + xblk0 + kb + 1u];
         }
+        // Threads whose columns are all past this tile's last entry have nothing to compute (a grouped
+        // tile for an expert with a few tokens is mostly such threads); they still load and hit barriers.
+        if (live) {
 #ifdef ACT256
         if ((kb & 7u) == 0u || kb == kb_beg) {
             // New 256-group: move acc to the units of its scale (all-zero groups keep the old).
@@ -368,6 +372,7 @@ void main() {
             }
         }
 #endif
+        }
         barrier();
     }
 
