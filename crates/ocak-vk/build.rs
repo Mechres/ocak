@@ -162,6 +162,14 @@ fn main() {
             &["-DHDMAX=512", "-DR=32u", "-DBK=8u"],
         ),
         (
+            // Gemma 4 global layers: query rows in registers with 16 lanes per row pair (the per-lane registers of
+            // the 256 build), 64 rows x 4 keys: 79.8 -> 14.4 ms per call at 16k tokens (E4B, RX 6700 XT). R = 32
+            // 23.6 ms, BK 8 / 2 15.0 / 15.7 ms, R = 128 spills; FDOT2 alone on the shared-memory build: -2.4%.
+            "attention_prefill_512q_f2",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=512", "-DFDOT2", "-DQREG", "-DLR=16u", "-DR=64u", "-DBK=4u"],
+        ),
+        (
             "attention_prefill_128_f2",
             "shaders/attention_prefill.comp",
             &["-DHDMAX=128", "-DFDOT2"],
@@ -169,7 +177,9 @@ fn main() {
         (
             "attention_prefill_128q_f2",
             "shaders/attention_prefill.comp",
-            &["-DHDMAX=128", "-DFDOT2", "-DQREG"],
+            // 4 lanes per row pair (the per-lane query / accumulator registers of the 256 build at 8 lanes), 256 rows x
+            // 8 keys: 11.7 -> 9.4 ms per call at 16k tokens (Qwen3-4B). 16 lanes lose (16-18 ms), R = 512 spills.
+            &["-DHDMAX=128", "-DFDOT2", "-DQREG", "-DLR=4u", "-DR=256u", "-DBK=8u"],
         ),
         (
             "attention_prefill_256_f2",
@@ -179,7 +189,9 @@ fn main() {
         (
             "attention_prefill_256q_f2",
             "shaders/attention_prefill.comp",
-            &["-DHDMAX=256", "-DFDOT2", "-DQREG"],
+            // 128 query rows and 4-key tiles: 17.5 -> 11.3 ms per call at 16k tokens (Qwen3.5-4B, RX 6700 XT). R = 256
+            // spills; HD128's QREG build gains nothing from R = 128 (kept at 64 x 16).
+            &["-DHDMAX=256", "-DFDOT2", "-DQREG", "-DR=128u", "-DBK=4u"],
         ),
         ("quant_q8", "shaders/quant_q8.comp", &[]),
         ("quant_swiglu_q8", "shaders/quant_swiglu_q8.comp", &[]),
@@ -335,6 +347,7 @@ fn main() {
         "attention_prefill_128",
         "attention_prefill_256",
         "attention_prefill_512",
+        "attention_prefill_512q_f2",
         "attention_prefill_128_f2",
         "attention_prefill_256_f2",
         "attention_prefill_128q_f2",

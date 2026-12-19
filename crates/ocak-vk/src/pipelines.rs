@@ -165,6 +165,8 @@ pub(crate) struct Pipelines {
     /// Query rows, softmax and P in registers (`QREG`), for head_dim 128 / 256 exactly.
     pub(crate) attention_prefill_128q_f2: Option<PipelineBundle>,
     pub(crate) attention_prefill_256q_f2: Option<PipelineBundle>,
+    /// head_dim 512 exactly, 16 lanes per row pair.
+    pub(crate) attention_prefill_512q_f2: Option<PipelineBundle>,
     pub(crate) argmax: PipelineBundle,
     pub(crate) sum_splits: PipelineBundle,
     pub(crate) quant_q8: PipelineBundle,
@@ -314,6 +316,7 @@ impl Pipelines {
         .chain(self.mla_attn_prefill_f2.iter())
         .chain(self.inkling_attn_prefill_f2.iter())
         .chain(self.attention_prefill_256_f2.iter())
+        .chain(self.attention_prefill_512q_f2.iter())
         .chain(self.attention_prefill_128q_f2.iter())
         .chain(self.attention_prefill_256q_f2.iter())
         .chain(self.qmmqg.iter())
@@ -896,6 +899,11 @@ impl Pipelines {
             },
             attention_prefill_256_f2: if has_mixed_dot {
                 Some(bp(kv_spv!("attention_prefill_256_f2"), "attention_prefill_256_f2", 4, 48)?)
+            } else {
+                None
+            },
+            attention_prefill_512q_f2: if has_mixed_dot {
+                Some(bp(kv_spv!("attention_prefill_512q_f2"), "attention_prefill_512q_f2", 4, 48)?)
             } else {
                 None
             },
