@@ -505,6 +505,9 @@ pub struct JinjaTemplate {
     /// The template splits message content on `</think>` (DeepSeek-R1 distills): fence each side of
     /// the split separately so the part it keeps (`[-1]`) is still a complete literal span.
     splits_on_think: bool,
+    /// Muse Glimmer: `reasoning_effort` must be one of low / medium / high / xhigh (anything else raises), and the
+    /// reply is a series of addressed messages (`<|start|>assistant to=self|user<|message|>`).
+    muse: bool,
     bos: String,
     eos: String,
 }
@@ -645,6 +648,7 @@ impl JinjaTemplate {
         Ok(Self {
             env,
             splits_on_think: source.contains("split('</think>')") || source.contains("split(\"</think>\")"),
+            muse: source.contains("reasoning_effort_map") && source.contains("<|start|>assistant to="),
             bos: bos.to_string(),
             eos: eos.to_string(),
         })
@@ -724,11 +728,23 @@ impl JinjaTemplate {
             eos_token => self.eos.as_str(),
             tools => tools_val,
         };
-        match reasoning_effort {
+        // Muse Glimmer has no "off": reasoning is a `to=self` message, skipped by opening the answer message right away
+        // (at the lowest strength, so the system prompt stays one the model was trained on).
+        let (reasoning_effort, open_answer) = match (self.muse, reasoning_effort) {
+            (true, Some("off")) => (Some("low"), true),
+            (true, None) if !enable_thinking => (Some("low"), true),
+            (true, Some(e)) if !matches!(e, "low" | "medium" | "high" | "xhigh") => (None, false),
+            (_, e) => (e, false),
+        };
+        let mut out = match reasoning_effort {
             Some(effort) => tpl.render(minijinja::context! { reasoning_effort => effort, ..base }),
             None => tpl.render(base),
         }
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"))?;
+        if open_answer && add_generation_prompt {
+            out.push_str(" to=user<|message|>");
+        }
+        Ok(out)
     }
 }
 

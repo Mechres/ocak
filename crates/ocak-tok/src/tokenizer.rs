@@ -856,6 +856,9 @@ impl Tokenizer {
                     | "<|message_model|>"
                     | "<|end_message|>"
                     | "<|content_invoke_tool_json|>"
+                    | "<|start|>"
+                    | "<|message|>"
+                    | "<|eom|>"
             ) {
                 out.extend_from_slice(tok.as_bytes());
             }

@@ -1,5 +1,6 @@
 //! Reasoning vs final-answer splitting for OpenAI (`reasoning_content`) and Anthropic (`thinking` blocks).
-//! Handles `<think>...</think>` (Qwen3.5, Xing) and `<|content_thinking|>...<|content_text|>` (Inkling).
+//! Handles `<think>...</think>` (Qwen3.5, Xing), `<|content_thinking|>...<|content_text|>` (Inkling) and Muse
+//! Glimmer's `<|start|>assistant to=RECIPIENT<|message|>...<|eom|>` messages.
 
 /// Inkling's message-structure markers (tokens the detokenizer keeps visible for it).
 const INKLING_MARKERS: &[&str] = &[
@@ -25,12 +26,99 @@ fn inkling_push(mode: &mut InklingMode, seg: &str, reasoning: &mut String, conte
     }
 }
 
+/// Muse Glimmer's message markers (kept visible by the detokenizer).
+const MUSE_MARKERS: &[&str] = &["<|start|>", "<|message|>", "<|eom|>"];
+
+/// What a Muse Glimmer message header (`assistant to=RECIPIENT`, or ` to=RECIPIENT` for the first message, whose
+/// `<|start|>assistant` is the prompt's) makes of the message that follows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MuseKind {
+    Reasoning,
+    Content,
+    /// A message to a tool: its `<atem:function_calls>` body is kept for the tool-call parser.
+    Tool,
+}
+
+fn muse_kind(header: &str) -> MuseKind {
+    let h = header.trim();
+    let recipient = h.rsplit_once("to=").map_or("", |(_, r)| r.trim());
+    match recipient {
+        "self" => MuseKind::Reasoning,
+        "user" | "commentary" | "" => MuseKind::Content,
+        _ => MuseKind::Tool,
+    }
+}
+
+/// Muse Glimmer: splits `<|start|>assistant to=R<|message|>BODY<|eom|>` messages. `to=self` is reasoning, `to=user`
+/// and `to=commentary` are the answer, a message to a tool keeps its call markup in the content.
+fn split_muse(raw: &str) -> (Option<String>, String) {
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    // The prompt ends with `<|start|>assistant`: the reply opens with the first header (` to=self<|message|>`), unless
+    // the prompt also opened the message (reasoning off: `... to=user<|message|>`).
+    let mut in_header = raw.trim_start().starts_with("to=");
+    let mut header = String::new();
+    let mut kind = MuseKind::Content;
+    let mut rest = raw;
+    loop {
+        let next = MUSE_MARKERS
+            .iter()
+            .filter_map(|m| rest.find(m).map(|p| (p, *m)))
+            .min_by_key(|(p, _)| *p);
+        let (seg, marker) = match next {
+            Some((pos, m)) => (&rest[..pos], Some(m)),
+            None => (rest, None),
+        };
+        if in_header {
+            header.push_str(seg);
+        } else {
+            match kind {
+                MuseKind::Reasoning => reasoning.push_str(seg),
+                MuseKind::Content | MuseKind::Tool => content.push_str(seg),
+            }
+        }
+        let Some(marker) = marker else { break };
+        rest = &rest[seg.len() + marker.len()..];
+        match marker {
+            "<|start|>" => {
+                in_header = true;
+                header.clear();
+            }
+            "<|message|>" => {
+                kind = if in_header { muse_kind(&header) } else { MuseKind::Content };
+                in_header = false;
+                if kind == MuseKind::Tool && !content.is_empty() && !content.ends_with('\n') {
+                    content.push('\n');
+                }
+            }
+            _ => {
+                // `<|eom|>`: the message ended; anything up to the next header is answer text.
+                in_header = false;
+                if kind == MuseKind::Reasoning && !reasoning.ends_with('\n') && !reasoning.is_empty() {
+                    reasoning.push('\n');
+                }
+                kind = MuseKind::Content;
+            }
+        }
+    }
+    if in_header && !header.trim_start().starts_with("to=") && !header.trim_start().starts_with("assistant") {
+        // A header that never turned into a message: it was plain text.
+        content.push_str(&header);
+    }
+    let r = reasoning.trim();
+    let r_opt = if r.is_empty() { None } else { Some(r.to_string()) };
+    (r_opt, content.trim().to_string())
+}
+
 /// Splits a completed model output into `(reasoning, content)`.
 /// `started_in_think` is true when the prompt itself opened `<think>` (e.g. Xing with thinking enabled).
 pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, String) {
     // 1. Inkling messages: `<|message_model|>` opens a message whose header is `<|content_thinking|>`,
     // `<|content_text|>` or `TOOL_NAME<|content_invoke_tool_json|>` (a tool call, kept in the content for
     // `parse_tool_calls` as "\nNAME<|content_invoke_tool_json|>{json}"), and `<|end_message|>` closes it.
+    if raw.contains("<|message|>") || raw.trim_start().starts_with("to=self") {
+        return split_muse(raw);
+    }
     if INKLING_MARKERS.iter().any(|m| raw.contains(m)) {
         let mut reasoning = String::new();
         let mut content = String::new();
@@ -191,6 +279,9 @@ const TAGS: &[&str] = &[
     "<|content_invoke_tool_json|>",
     "<|channel>",
     "<channel|>",
+    "<|start|>",
+    "<|message|>",
+    "<|eom|>",
 ];
 
 /// Incremental streaming splitter emitting `(reasoning_delta, content_delta)` chunks.
@@ -206,6 +297,8 @@ pub struct StreamReasoningSplitter {
     /// Gemma 4: just opened a `<|channel>`; its "thought\n" label is not reasoning text.
     strip_label: bool,
     label_buf: String,
+    /// Muse Glimmer: the header in `header_buf` ends at `<|message|>`, which picks the message's kind.
+    muse: bool,
 }
 
 impl StreamReasoningSplitter {
@@ -219,7 +312,18 @@ impl StreamReasoningSplitter {
             tool_tail: false,
             strip_label: false,
             label_buf: String::new(),
+            muse: false,
         }
+    }
+
+    /// Muse Glimmer: the reply opens inside the first message header (` to=self<|message|>`) unless the prompt already
+    /// opened a message (`reasoning_open`: false when the prompt ends with `<|start|>assistant`).
+    pub fn new_muse(prompt_opened_message: bool) -> Self {
+        let mut s = Self::new(false);
+        s.muse = true;
+        s.header = !prompt_opened_message;
+        s.trim_leading_content_ws = true;
+        s
     }
 
     pub fn push(&mut self, piece: &str) -> (String, String) {
@@ -284,6 +388,31 @@ impl StreamReasoningSplitter {
                         self.tool_tail = true;
                     }
                     "<|end_message|>" => {
+                        self.header = false;
+                        self.tool_tail = false;
+                        self.in_think = false;
+                    }
+                    "<|start|>" => {
+                        self.muse = true;
+                        self.header = true;
+                        self.header_buf.clear();
+                    }
+                    "<|message|>" => {
+                        let kind = if self.header {
+                            muse_kind(&self.header_buf)
+                        } else {
+                            MuseKind::Content
+                        };
+                        self.header = false;
+                        self.header_buf.clear();
+                        self.in_think = kind == MuseKind::Reasoning;
+                        // A tool's message is the call; the final parse reads it from the full text.
+                        self.tool_tail = kind == MuseKind::Tool;
+                        if kind == MuseKind::Content {
+                            self.trim_leading_content_ws = true;
+                        }
+                    }
+                    "<|eom|>" => {
                         self.header = false;
                         self.tool_tail = false;
                         self.in_think = false;
@@ -520,5 +649,47 @@ mod tests {
             assert_eq!(r_all, "User wants files.", "cut {cut}");
             assert_eq!(c_all, "<|tool_call>call:ls{}<tool_call|>", "cut {cut}");
         }
+    }
+
+    #[test]
+    fn splits_muse_messages() {
+        let raw = " to=self<|message|>The user wants the capital.<|eom|><|start|>assistant to=user<|message|>Paris.";
+        assert_eq!(
+            split_reasoning(raw, false),
+            (Some("The user wants the capital.".into()), "Paris.".into())
+        );
+        // Reasoning off: the prompt opened the answer message.
+        assert_eq!(split_reasoning("Paris.", false), (None, "Paris.".into()));
+        // A tool message keeps its call markup for the parser; commentary is answer text.
+        let call = " to=self<|message|>Need weather.<|eom|><|start|>assistant to=commentary<|message|>Checking.<|eom|>\
+                    <|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n\
+                    <atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let (r, c) = split_reasoning(call, false);
+        assert_eq!(r.as_deref(), Some("Need weather."));
+        assert!(c.starts_with("Checking.\n<atem:function_calls>"), "{c}");
+    }
+
+    #[test]
+    fn streams_muse_messages() {
+        let raw = " to=self<|message|>Think a bit.<|eom|><|start|>assistant to=user<|message|>Paris.";
+        for step in [1usize, 3, 7] {
+            let mut sp = StreamReasoningSplitter::new_muse(false);
+            let (mut r, mut c) = (String::new(), String::new());
+            let chars: Vec<char> = raw.chars().collect();
+            for ch in chars.chunks(step) {
+                let (a, b) = sp.push(&ch.iter().collect::<String>());
+                r.push_str(&a);
+                c.push_str(&b);
+            }
+            let (a, b) = sp.flush();
+            r.push_str(&a);
+            c.push_str(&b);
+            assert_eq!((r.as_str(), c.as_str()), ("Think a bit.", "Paris."), "step {step}");
+        }
+        // A tool call is never streamed as text.
+        let mut sp = StreamReasoningSplitter::new_muse(true);
+        let (_, mut c) = sp.push("Sure.<|eom|><|start|>assistant to=f<|message|><atem:function_calls><atem:invoke name=\"f\">");
+        c.push_str(&sp.flush().1);
+        assert_eq!(c, "Sure.");
     }
 }

@@ -462,6 +462,8 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja
         && (prompt.trim_end().ends_with("<think>") || prompt.trim_end().ends_with("<|channel>thought"));
     let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
+    // Muse Glimmer: the reply is a series of addressed messages; a prompt ending in `<|message|>` already opened one.
+    let muse_opened = (dialect == tools::ToolDialect::Atem).then(|| prompt.trim_end().ends_with("<|message|>"));
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
         tool_choice.prefill_for(dialect).unwrap_or_default()
@@ -518,7 +520,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             // Reasoning and text stream live. With tools, text stops streaming where a
             // `<tool_call>` tag starts (a possible tag start is held back); the calls are parsed
             // from the full text at the end.
-            let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
+            let mut splitter = match muse_opened {
+                Some(opened) => reasoning::StreamReasoningSplitter::new_muse(opened),
+                None => reasoning::StreamReasoningSplitter::new(started_in_think),
+            };
             let mut gate = if call_prefix.is_empty() {
                 tools::ToolCallGate::new(has_tools, dialect)
             } else {

@@ -27,6 +27,10 @@ pub enum ToolDialect {
     /// MiniCPM5 MoE: `<function name="NAME"><param name="KEY">VALUE</param></function>` (with optional CDATA),
     /// tools declared and results returned through the model's own Jinja template.
     MiniCpm5,
+    /// Muse Glimmer: a message to the tool (`<|start|>assistant to=NAME<|message|>`) holding
+    /// `<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="KEY">VALUE</atem:parameter>..`, tools
+    /// declared and results returned through the model's own Jinja template.
+    Atem,
 }
 
 impl ToolDialect {
@@ -44,6 +48,8 @@ impl ToolDialect {
         let t = chat_template?;
         if t.contains("<|tool_call>call:") {
             Some(Self::Gemma4)
+        } else if t.contains("<atem:function_calls>") {
+            Some(Self::Atem)
         } else if t.contains("<|content_invoke_tool_json|>") {
             Some(Self::Inkling)
         } else if t.contains("<param_key>") {
@@ -66,6 +72,8 @@ impl ToolDialect {
             Self::QwenXml
         } else if arch == "minicpm5_moe" {
             Self::MiniCpm5
+        } else if arch == "muse-glimmer" {
+            Self::Atem
         } else {
             Self::for_family(fam)
         }
@@ -76,6 +84,7 @@ impl ToolDialect {
         match self {
             Self::Gemma4 => "<|tool_call>",
             Self::MiniCpm5 => "<function",
+            Self::Atem => "<atem:function_calls>",
             _ => "<tool_call>",
         }
     }
@@ -326,7 +335,12 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
              the function call, but NOT after\n- If there is no function call available, answer the question like normal with \
              your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
         ),
-        ToolDialect::Hermes | ToolDialect::Inkling | ToolDialect::Gemma4 | ToolDialect::Qwen4 | ToolDialect::MiniCpm5 => s.push_str(
+        ToolDialect::Hermes
+        | ToolDialect::Inkling
+        | ToolDialect::Gemma4
+        | ToolDialect::Qwen4
+        | ToolDialect::MiniCpm5
+        | ToolDialect::Atem => s.push_str(
             "</tools>\n\nFor each function call, return a json object with function name and arguments within \
              <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
         ),
@@ -370,7 +384,10 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
         msgs.insert(0, ChatMessage::new("tool_declare", payload));
         return;
     }
-    if matches!(dialect, ToolDialect::Gemma4 | ToolDialect::Qwen4 | ToolDialect::MiniCpm5) {
+    if matches!(
+        dialect,
+        ToolDialect::Gemma4 | ToolDialect::Qwen4 | ToolDialect::MiniCpm5 | ToolDialect::Atem
+    ) {
         // The model's own template declares the tools: hand it the OpenAI-shaped definitions.
         let defs: Vec<Value> = tools
             .iter()
@@ -1384,6 +1401,86 @@ fn parse_minicpm5_xml_text(text: &str, tools: &[ToolDef], id_prefix: &str) -> (S
     (clean.trim().to_string(), calls)
 }
 
+/// The value of the `name="..."` attribute in a tag's attribute text.
+fn attr_name(attr: &str) -> Option<&str> {
+    let rest = attr[attr.find("name=")? + "name=".len()..].trim_start();
+    let quote = rest.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let inner = &rest[1..];
+    Some(&inner[..inner.find(quote)?])
+}
+
+/// Undoes the template's attribute escaping (`esc_attr`).
+fn unescape_attr(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Muse Glimmer: every `<atem:invoke name="NAME">` with its `<atem:parameter name="KEY">VALUE</atem:parameter>`s.
+/// Values are written as-is for strings and scalars and as JSON for lists and objects; the tool's schema types them.
+fn parse_atem_text(text: &str, tools: &[ToolDef], id_prefix: &str) -> (String, Vec<ParsedToolCall>) {
+    const INVOKE: &str = "<atem:invoke";
+    const PARAM: &str = "<atem:parameter";
+    let mut calls = Vec::new();
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(INVOKE) {
+        let mut before = &rest[..pos];
+        if let Some(b) = before.trim_end().strip_suffix("<atem:function_calls>") {
+            before = b;
+        }
+        clean.push_str(before);
+        let after = &rest[pos..];
+        let (block, remain) = match after.find("</atem:invoke>") {
+            Some(e) => after.split_at(e + "</atem:invoke>".len()),
+            // An invoke the model never closed is not a call.
+            None => (after, ""),
+        };
+        let call = (|| {
+            if !block.ends_with("</atem:invoke>") {
+                return None;
+            }
+            let head = &block[INVOKE.len()..];
+            let gt = head.find('>')?;
+            let name = unescape_attr(attr_name(&head[..gt])?.trim());
+            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+                return None;
+            }
+            let mut args = serde_json::Map::new();
+            let mut cur = &head[gt + 1..];
+            while let Some(p) = cur.find(PARAM) {
+                let tag_rest = &cur[p + PARAM.len()..];
+                let gt = tag_rest.find('>')?;
+                let key = unescape_attr(attr_name(&tag_rest[..gt])?.trim());
+                let value_start = &tag_rest[gt + 1..];
+                let end = value_start.find("</atem:parameter>")?;
+                let types = param_types(tools, &name, &key);
+                args.insert(key, coerce_param(&value_start[..end], types.as_deref()));
+                cur = &value_start[end + "</atem:parameter>".len()..];
+            }
+            let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
+            Some(ParsedToolCall {
+                id,
+                name,
+                arguments: Value::Object(args),
+            })
+        })();
+        match call {
+            Some(c) => calls.push(c),
+            None => clean.push_str(block),
+        }
+        let mut r = remain;
+        while let Some(x) = r.trim_start().strip_prefix("</atem:function_calls>") {
+            r = x;
+        }
+        rest = r;
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}
+
 /// Parses the tool calls of a model reply written in `dialect`, returning `(remaining_text, calls)`.
 /// `tools` are the request's tool definitions (used to type Xing's untyped parameter text).
 pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools: &[ToolDef]) -> (String, Vec<ParsedToolCall>) {
@@ -1393,6 +1490,7 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
         ToolDialect::Inkling => parse_inkling_calls(text, id_prefix),
         ToolDialect::QwenXml | ToolDialect::Qwen4 => parse_qwen_xml_text(text, tools, id_prefix),
         ToolDialect::MiniCpm5 => parse_minicpm5_xml_text(text, tools, id_prefix),
+        ToolDialect::Atem => parse_atem_text(text, tools, id_prefix),
         ToolDialect::Gemma4 => parse_tagged(text, "<|tool_call>", "<tool_call|>", &|b| parse_gemma_call(b, id_prefix)),
     }
 }
@@ -1919,5 +2017,35 @@ mod tests {
         // An unfinished block at the end of the reply is still parsed when its parameters are complete.
         let cut = "<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n";
         assert_eq!(parse_tool_calls(cut, "call_", ToolDialect::QwenXml, &[]).1.len(), 1);
+    }
+
+    #[test]
+    fn atem_calls_parse_with_schema_types() {
+        let tools = vec![ToolDef {
+            name: "get_weather".into(),
+            description: String::new(),
+            parameters: json!({"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}, "units": {"type": "object"}}}),
+        }];
+        let text =
+            "Checking.\n<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">42</atem:parameter>\n\
+                    <atem:parameter name=\"days\">3</atem:parameter>\n<atem:parameter name=\"units\">{\"t\": \"c\"}</atem:parameter>\n\
+                    </atem:invoke>\n</atem:function_calls>";
+        let (clean, calls) = parse_tool_calls(text, "call_", ToolDialect::Atem, &tools);
+        assert_eq!(clean, "Checking.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments, json!({"city": "42", "days": 3, "units": {"t": "c"}}));
+        // An invoke that was cut off is text, not a call.
+        let (_, calls) = parse_tool_calls(
+            "<atem:function_calls><atem:invoke name=\"f\"><atem:parameter name=\"a\">1",
+            "call_",
+            ToolDialect::Atem,
+            &[],
+        );
+        assert!(calls.is_empty());
+        assert_eq!(
+            ToolDialect::from_template(Some("x <atem:function_calls> y")),
+            Some(ToolDialect::Atem)
+        );
     }
 }

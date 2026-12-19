@@ -136,6 +136,8 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja
         && (prompt.trim_end().ends_with("<think>") || prompt.trim_end().ends_with("<|channel>thought"));
     let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
+    // Muse Glimmer: the reply is a series of addressed messages; a prompt ending in `<|message|>` already opened one.
+    let muse_opened = (dialect == tools::ToolDialect::Atem).then(|| prompt.trim_end().ends_with("<|message|>"));
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
     // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
     // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
@@ -236,7 +238,10 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
             {
                 return;
             }
-            let mut splitter = reasoning::StreamReasoningSplitter::new(started_in_think);
+            let mut splitter = match muse_opened {
+                Some(opened) => reasoning::StreamReasoningSplitter::new_muse(opened),
+                None => reasoning::StreamReasoningSplitter::new(started_in_think),
+            };
             let mut gate = if call_prefix.is_empty() {
                 tools::ToolCallGate::new(has_tools, dialect)
             } else {
