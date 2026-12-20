@@ -331,6 +331,7 @@ fn main() {
         ("qmmqg_q4_0", "shaders/qmm_q8.comp", &["-DQ4_0", "-DGROUPED"]),
         ("deltanet_step_128", "shaders/deltanet_step.comp", &["-DHD128"]),
         ("deltanet_chunk_128", "shaders/deltanet_chunk.comp", &["-DHD128"]),
+        ("deltanet_step_tok16", "shaders/deltanet_step_tok.comp", &["-DCL=16u"]),
         ("ssm_conv_silu_d3", "shaders/ssm_conv_silu.comp", &["-DDCONV3"]),
     ];
     for (name, src, defs) in variants {

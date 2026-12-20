@@ -566,7 +566,7 @@ impl VkContext {
             // default reports 32) get every pipeline pinned to 32. Where 32 is merely allowed,
             // only the int8 prefill matmuls are pinned: wave32 measured faster for them
             // (+3-10% prefill) and slower for the decode matvecs (-10-19% per kernel).
-            let (sg_min_below_32, sg32_allowed) = {
+            let (sg_min_below_32, sg32_allowed, sg16_allowed) = {
                 let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
                 instance.get_physical_device_properties2(phys, &mut props2);
@@ -577,7 +577,11 @@ impl VkContext {
                     && p13.min_subgroup_size <= 32
                     && p13.max_subgroup_size >= 32
                     && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
-                (p13.min_subgroup_size < 32, allowed)
+                let allowed16 = f13.subgroup_size_control != 0
+                    && p13.min_subgroup_size <= 16
+                    && p13.max_subgroup_size >= 16
+                    && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+                (p13.min_subgroup_size < 32, allowed, allowed16)
             };
             let sg_policy = match (sg_min_below_32, sg32_allowed) {
                 (true, true) => Sg32Policy::All,
@@ -588,6 +592,20 @@ impl VkContext {
                 }
                 (false, false) => Sg32Policy::None,
             };
+            // `OCAK_VK_DELTANET_SG16=1`: DeltaNet kernels with 16-lane clusters, pinned to 16-lane subgroups where the
+            // driver allows it (an idea for Intel Xe, where SIMD32 runs out of registers in them; untested there).
+            let dn16 = !light && std::env::var("OCAK_VK_DELTANET_SG16").is_ok_and(|v| v == "1");
+            let dn16_pin = dn16 && sg16_allowed;
+            if dn16 {
+                eprintln!(
+                    "ocak: DeltaNet kernels use 16-lane clusters{}",
+                    if dn16_pin {
+                        ", pinned to 16-lane subgroups"
+                    } else {
+                        " (this device cannot pin subgroups to 16 lanes; they run at its native width)"
+                    }
+                );
+            }
             let prio = [1.0f32];
             let has_timeline = {
                 let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -613,7 +631,7 @@ impl VkContext {
             // shaderIntegerDotProduct is a required Vulkan 1.3 feature (int8 dot matmul).
             let mut feat13 = vk::PhysicalDeviceVulkan13Features::default()
                 .shader_integer_dot_product(true)
-                .subgroup_size_control(sg_policy != Sg32Policy::None);
+                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin);
             let mut feat2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat12).push_next(&mut feat13);
             let mut mixed = MixedDotFeatures {
                 f16_acc32: 1,
@@ -652,7 +670,7 @@ impl VkContext {
                 .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), None)
                 .or_else(|_| device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))
                 .unwrap_or(vk::PipelineCache::null());
-            let pipelines = Pipelines::create(&device, use_push_desc, has_mixed_dot, sg_policy, use_tn16, cache);
+            let pipelines = Pipelines::create(&device, use_push_desc, has_mixed_dot, sg_policy, use_tn16, dn16, dn16_pin, cache);
             if cache != vk::PipelineCache::null() {
                 if let (Ok(data), Some(path)) = (device.get_pipeline_cache_data(cache), cache_path.as_ref()) {
                     if !data.is_empty() && data.len() != initial.len() {

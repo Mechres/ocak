@@ -77,6 +77,8 @@ pub(crate) struct Pipelines {
     pub(crate) deltanet_step_128: PipelineBundle,
     pub(crate) deltanet_chunk_128: PipelineBundle,
     pub(crate) deltanet_step_tok: PipelineBundle,
+    /// State rows per `deltanet_step_tok` workgroup: 8 (32-lane clusters), 16 with `OCAK_VK_DELTANET_SG16`.
+    pub(crate) deltanet_tok_rows: u32,
     pub(crate) gdp_step: PipelineBundle,
     pub(crate) relu2_clamp: PipelineBundle,
     pub(crate) hc3_read: PipelineBundle,
@@ -372,7 +374,7 @@ pub(crate) fn build_pipeline(
     n_bindings: u32,
     push_size: u32,
     use_push_desc: bool,
-    require_sg32: bool,
+    required_sg: u32,
     cache: vk::PipelineCache,
 ) -> Result<PipelineBundle, VkError> {
     assert_eq!(spv_bytes.len() % 4, 0);
@@ -419,13 +421,13 @@ pub(crate) fn build_pipeline(
                 dev.destroy_shader_module(sm, None);
             })?;
         let entry = CString::new("main").unwrap();
-        let mut sg32 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+        let mut sg_req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(required_sg);
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(sm)
             .name(&entry);
-        if require_sg32 {
-            stage = stage.push_next(&mut sg32);
+        if required_sg != 0 {
+            stage = stage.push_next(&mut sg_req);
         }
         let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let pipeline = dev.create_compute_pipelines(cache, &ci, None).map_err(|(_, e)| {
@@ -452,6 +454,8 @@ impl Pipelines {
         has_mixed_dot: bool,
         sg: Sg32Policy,
         use_tn16: bool,
+        dn16: bool,
+        dn16_pin: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
         macro_rules! qmm_spv {
@@ -473,7 +477,19 @@ impl Pipelines {
                 Sg32Policy::PrefillMatmuls => false,
                 Sg32Policy::None => false,
             };
-            build_pipeline(device, spv, name, nb, pc, use_push_desc, sg32, cache)
+            build_pipeline(device, spv, name, nb, pc, use_push_desc, if sg32 { 32 } else { 0 }, cache)
+        };
+        // DeltaNet kernels with `OCAK_VK_DELTANET_SG16`: pinned to 16-lane subgroups where the driver allows it (Intel
+        // Xe runs out of registers in them at SIMD32); all their reductions are 8- or 16-lane clusters then.
+        let bp_dn = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
+            let req = if dn16_pin {
+                16
+            } else if sg == Sg32Policy::All {
+                32
+            } else {
+                0
+            };
+            build_pipeline(device, spv, name, nb, pc, use_push_desc, req, cache)
         };
         Ok(Pipelines {
             rms_norm: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm.spv")), "rms_norm", 3, 32)?,
@@ -565,30 +581,35 @@ impl Pipelines {
                 7,
                 32,
             )?,
-            deltanet_step: bp(
+            deltanet_step: bp_dn(
                 include_bytes!(concat!(env!("OUT_DIR"), "/deltanet_step.spv")),
                 "deltanet_step",
                 7,
                 20,
             )?,
-            deltanet_step_128: bp(
+            deltanet_step_128: bp_dn(
                 include_bytes!(concat!(env!("OUT_DIR"), "/deltanet_step_128.spv")),
                 "deltanet_step_128",
                 7,
                 20,
             )?,
-            deltanet_chunk_128: bp(
+            deltanet_chunk_128: bp_dn(
                 include_bytes!(concat!(env!("OUT_DIR"), "/deltanet_chunk_128.spv")),
                 "deltanet_chunk_128",
                 7,
                 20,
             )?,
-            deltanet_step_tok: bp(
-                include_bytes!(concat!(env!("OUT_DIR"), "/deltanet_step_tok.spv")),
+            deltanet_step_tok: bp_dn(
+                if dn16 {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/deltanet_step_tok16.spv"))
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/deltanet_step_tok.spv"))
+                },
                 "deltanet_step_tok",
                 8,
                 24,
             )?,
+            deltanet_tok_rows: if dn16 { 16 } else { 8 },
             gdp_step: bp(include_bytes!(concat!(env!("OUT_DIR"), "/gdp_step.spv")), "gdp_step", 7, 28)?,
             relu2_clamp: bp(include_bytes!(concat!(env!("OUT_DIR"), "/relu2_clamp.spv")), "relu2_clamp", 2, 16)?,
             hc3_read: bp(include_bytes!(concat!(env!("OUT_DIR"), "/hc3_read.spv")), "hc3_read", 2, 20)?,

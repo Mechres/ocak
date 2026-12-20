@@ -1043,7 +1043,8 @@ impl<'a> Recorder<'a> {
     ) {
         assert!(head_dim <= 128, "deltanet_step supports head_dim <= 128 (got {head_dim})");
         if batch < 16 || !head_dim.is_multiple_of(32) {
-            // Decode / MTP verify: 8 rows (32-lane clusters) per workgroup, no token staging.
+            // Decode / MTP verify: 8 rows (32-lane clusters) per workgroup, 16 with `OCAK_VK_DELTANET_SG16`; no token
+            // staging.
             let (sb, sn) = snap.map_or((out.buf, 0), |(b, n)| (b.buf, n));
             let pc = [n_k_heads, n_v_heads, head_dim, eps.to_bits(), batch, sn];
             let bufs = [qkv.buf, alpha.buf, beta.buf, dt_bias.buf, ssm_a.buf, state.buf, out.buf, sb];
@@ -1051,7 +1052,7 @@ impl<'a> Recorder<'a> {
                 &self.ctx.pipelines.deltanet_step_tok,
                 &bufs,
                 bytemuck::cast_slice(&pc),
-                (n_v_heads * head_dim).div_ceil(8),
+                (n_v_heads * head_dim).div_ceil(self.ctx.pipelines.deltanet_tok_rows),
                 1,
                 1,
             );
