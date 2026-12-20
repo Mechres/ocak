@@ -40,6 +40,9 @@ fn prefill_chunk(native: usize) -> usize {
 pub struct BatchCoordinator {
     queue: Mutex<VecDeque<BatchJob>>,
     running: AtomicBool,
+    /// The batcher is working on a request (from taking it off the queue until its answer is sent). A request that arrives
+    /// while `running` but not `job_active` came after the previous one finished: a client sending turns back to back.
+    job_active: AtomicBool,
     /// When a request last arrived while the batcher was already busy (ms since `epoch`, plus one;
     /// 0 = never). Hybrid models use it to decide between the single-request path and slots.
     last_overlap_ms: AtomicU64,
@@ -57,6 +60,7 @@ impl BatchCoordinator {
         Self {
             queue: Mutex::new(VecDeque::new()),
             running: AtomicBool::new(false),
+            job_active: AtomicBool::new(false),
             last_overlap_ms: AtomicU64::new(0),
             epoch: Instant::now(),
         }
@@ -85,6 +89,8 @@ impl BatchCoordinator {
     const MAX_QUEUE_DEPTH: usize = 128;
 
     pub fn submit(self: &Arc<Self>, st: Arc<AppState>, job: BatchJob) {
+        // Read before queueing: the loop may take this job and set the flag again before the check below.
+        let busy = self.job_active.load(Ordering::Acquire);
         {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if q.len() >= Self::MAX_QUEUE_DEPTH {
@@ -100,8 +106,9 @@ impl BatchCoordinator {
         {
             let coord = Arc::clone(self);
             tokio::task::spawn_blocking(move || coord.run_loop(st));
-        } else {
-            // The batcher was already busy: this request overlaps with another one.
+        } else if busy {
+            // The batcher was already working on a request: this one overlaps with it. (Between requests the loop
+            // still runs for a moment after sending an answer; a client's next turn arriving then is not an overlap.)
             self.mark_overlap();
         }
     }
@@ -150,6 +157,7 @@ impl BatchCoordinator {
                 q.pop_front()
             };
             let Some(first_job) = first else {
+                self.job_active.store(false, Ordering::Release);
                 self.running.store(false, Ordering::Release);
                 // Double-check against a race between pop_front and store(false)
                 if self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
@@ -165,6 +173,7 @@ impl BatchCoordinator {
                 continue;
             };
 
+            self.job_active.store(true, Ordering::Release);
             if first_job.done_tx.is_closed() {
                 continue; // the client gave up while the job was queued
             }
@@ -240,6 +249,7 @@ impl BatchCoordinator {
                         let _ = tx.send(l.clone());
                     }
                 }
+                self.job_active.store(false, Ordering::Release);
                 let _ = first_job.done_tx.send(res.map_err(|e| e.to_string()));
                 if lost {
                     st.forget_native_after_device_loss(&mut guard, &target_model);
