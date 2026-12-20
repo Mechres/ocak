@@ -1471,6 +1471,17 @@ impl VkExec {
 }
 
 impl Executor for VkExec {
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        let m = self.cfg.moe.as_ref()?;
+        let mut t = crate::expert_cache::CacheTotals::default();
+        let mut any = false;
+        for c in self.layers.iter().filter_map(|l| l.moe.as_ref().and_then(|mo| mo.cache.as_ref())) {
+            c.add_to(&mut t, &self.ctx, m.n_expert);
+            any = true;
+        }
+        any.then_some(t)
+    }
+
     fn name(&self) -> String {
         format!("vulkan ({})", self.ctx.device_name())
     }

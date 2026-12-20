@@ -1039,6 +1039,23 @@ pub(crate) fn import_state_bufs<'a>(
 }
 
 impl Executor for NemotronHVkExec {
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        let mut t = crate::expert_cache::CacheTotals::default();
+        let mut any = false;
+        for l in &self.layers {
+            if let VkOp::Moe {
+                n_exp,
+                storage: MoeStorage::Gpu { cache: Some(c), .. },
+                ..
+            } = &l.op
+            {
+                c.add_to(&mut t, &self.ctx, *n_exp as usize);
+                any = true;
+            }
+        }
+        any.then_some(t)
+    }
+
     fn name(&self) -> String {
         format!("vulkan ({}, {})", self.cfg.arch, self.ctx.device_name())
     }

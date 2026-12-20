@@ -1228,6 +1228,18 @@ impl XingHipExec {
 }
 
 impl Executor for XingHipExec {
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        let mut t = crate::expert_cache::CacheTotals::default();
+        let mut any = false;
+        for l in &self.layers {
+            if let XingHipFfn::Moe { cache: Some(ca), .. } = &l.ffn {
+                ca.add_to(&mut t, self.cfg.n_expert);
+                any = true;
+            }
+        }
+        any.then_some(t)
+    }
+
     fn name(&self) -> String {
         format!("HIP ({}, {}, xing4_0)", self.ctx.info.name, self.ctx.info.gfx_arch)
     }

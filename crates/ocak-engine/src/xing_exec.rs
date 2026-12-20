@@ -1048,6 +1048,20 @@ impl XingExec {
 }
 
 impl Executor for XingExec {
+    #[cfg(feature = "vulkan")]
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        let c = self.vk.as_ref()?;
+        let mut t = crate::expert_cache::CacheTotals::default();
+        let mut any = false;
+        for l in &self.layers {
+            if let XingFfn::Moe { vk_cache: Some(ca), .. } = &l.ffn {
+                ca.add_to(&mut t, c, self.cfg.n_expert);
+                any = true;
+            }
+        }
+        any.then_some(t)
+    }
+
     fn name(&self) -> String {
         format!("xing4-hybrid (gpu_moe={}, cpu_moe={})", self.gpu_moe_layers, self.cpu_moe_layers)
     }

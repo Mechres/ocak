@@ -871,6 +871,11 @@ impl NativeEngine {
         self.max_ctx
     }
     /// Tokens the executor's caches hold room for now (`max_ctx` unless they grow on demand).
+    /// Running totals of the routed-expert VRAM caches since load (None without one).
+    pub fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        self.exec.expert_cache_totals()
+    }
+
     pub fn kv_capacity(&self) -> usize {
         self.exec.kv_capacity().unwrap_or(self.max_ctx)
     }

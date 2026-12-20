@@ -3323,6 +3323,17 @@ impl Qwen4VkExec {
 }
 
 impl Executor for Qwen4VkExec {
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        let n = self.cpu.n_expert_used().0;
+        let mut t = crate::expert_cache::CacheTotals::default();
+        let mut any = false;
+        for c in self.layers.iter().filter_map(|l| l.exp.as_ref().and_then(|e| e.cache.as_ref())) {
+            c.add_to(&mut t, &self.ctx, n);
+            any = true;
+        }
+        any.then_some(t)
+    }
+
     fn kv_capacity(&self) -> Option<usize> {
         Some(self.cap)
     }

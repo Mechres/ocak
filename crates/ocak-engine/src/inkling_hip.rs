@@ -1598,6 +1598,16 @@ impl InklingHipExec {
 }
 
 impl Executor for InklingHipExec {
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        let mut t = crate::expert_cache::CacheTotals::default();
+        let mut any = false;
+        for ca in self.phys.iter().filter_map(|p| p.cache.as_ref()) {
+            ca.add_to(&mut t, self.n_expert);
+            any = true;
+        }
+        any.then_some(t)
+    }
+
     fn name(&self) -> String {
         format!("HIP ({}, {}, inkling2_loop)", self.ctx.info.name, self.ctx.info.gfx_arch)
     }

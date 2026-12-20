@@ -72,6 +72,10 @@ pub struct HipMtpShared {
 /// One-token-at-a-time transformer/hybrid forward pass with paged KV + recurrent states.
 pub trait Executor: Send {
     fn name(&self) -> String;
+    /// Running totals of the routed-expert VRAM caches (None without one); reads a few words of GPU state per layer.
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        None
+    }
     /// Tokens the executor's KV caches are allocated for right now, when that is less than the context limit (they grow on demand).
     fn kv_capacity(&self) -> Option<usize> {
         None

@@ -2893,6 +2893,18 @@ impl InklingExec {
 }
 
 impl Executor for InklingExec {
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        let c = self.vk.as_ref()?;
+        let mut t = crate::expert_cache::CacheTotals::default();
+        let mut any = false;
+        for ca in self.phys.iter().filter_map(|p| p.exps.cache.as_ref()) {
+            let bytes = (ca.gu.size() + ca.dn.size()) / ca.slots.max(1) as u64;
+            t.add(crate::expert_cache::read_counters(c, &ca.state, self.n_expert, ca.slots), bytes);
+            any = true;
+        }
+        any.then_some(t)
+    }
+
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         if tokens.len() > 1 && self.gpu_pipe.is_some() && self.ensure_batch() {
             if pos0 + tokens.len() > self.max_ctx {

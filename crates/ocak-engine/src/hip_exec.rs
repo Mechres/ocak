@@ -3663,6 +3663,17 @@ fn tail_chunk_window(total: usize, offset: usize, chunk_len: usize, tail: Option
 }
 
 impl Executor for HipExec {
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        let n = self.cfg.moe.as_ref()?.n_expert;
+        let mut t = crate::expert_cache::CacheTotals::default();
+        let mut any = false;
+        for ca in self.layers.iter().filter_map(|l| l.moe.as_ref().and_then(|m| m.cache.as_ref())) {
+            ca.add_to(&mut t, n);
+            any = true;
+        }
+        any.then_some(t)
+    }
+
     fn swa_plan(&self) -> Option<&crate::swa_pool::SwaPlan> {
         self.swa.as_ref().map(|s| &s.plan)
     }

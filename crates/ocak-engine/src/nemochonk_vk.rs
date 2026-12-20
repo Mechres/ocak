@@ -1411,6 +1411,22 @@ pub(crate) fn cpu_latent_experts(
 }
 
 impl Executor for NemoChonkVkExec {
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        let mut t = crate::expert_cache::CacheTotals::default();
+        let mut any = false;
+        for l in &self.layers {
+            if let VkFfn::Moe {
+                storage: MoeStorage::Gpu { cache: Some(c), .. },
+                ..
+            } = &l.ffn
+            {
+                c.add_to(&mut t, &self.ctx, self.cfg.n_expert);
+                any = true;
+            }
+        }
+        any.then_some(t)
+    }
+
     fn name(&self) -> String {
         format!("vulkan (nemochonk, {})", self.ctx.device_name())
     }

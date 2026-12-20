@@ -1029,6 +1029,11 @@ pub(crate) fn engine_status(id: &str, e: &NativeEngine) -> ActiveEngineStatus {
         pager_misses: st.misses,
         pager_evictions: st.evictions,
         pager_allocs: st.allocs,
+        expert_cache: e.expert_cache_totals().map(|t| ExpertCacheStatus {
+            hits: t.hits,
+            misses: t.misses,
+            fill_bytes: t.fill_bytes,
+        }),
         generating: false,
     }
 }
@@ -1125,8 +1130,20 @@ pub struct ActiveEngineStatus {
     pub pager_misses: u64,
     pub pager_evictions: u64,
     pub pager_allocs: u64,
+    /// Routed-expert VRAM caches since load (MoE layers whose experts live in host memory); None without one.
+    pub expert_cache: Option<ExpertCacheStatus>,
     /// The engine was busy generating; the other fields are the last idle snapshot.
     pub generating: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ExpertCacheStatus {
+    /// Expert lookups served from the VRAM cache.
+    pub hits: u64,
+    /// Lookups that copied the expert in from host memory.
+    pub misses: u64,
+    /// Bytes those copies moved (over PCIe on a discrete GPU).
+    pub fill_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
