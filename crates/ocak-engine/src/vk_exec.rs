@@ -841,21 +841,22 @@ impl VkExec {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .map_or(kv_estimate + (1024u64 << 20), |mb| mb << 20);
-            let (free, reserve) = ocak_sysfs::amdgpu::discover_amd_gpu()
-                .map(|d| d.telemetry())
-                .filter(|t| t.vram_total_bytes > 0)
-                .map(|t| {
-                    if t.is_apu() {
-                        // On an APU, RADV splits unified memory into a DEVICE_LOCAL heap (ctx.vram_bytes())
-                        // and a smaller non-device-local heap. Cap device-local weight placement by both
-                        // the Vulkan DEVICE_LOCAL heap (minus already-used carve-out) and effective free RAM.
-                        let dev_cap = ctx.vram_bytes().saturating_sub(t.vram_used_bytes).min(t.effective_free_bytes());
-                        (dev_cap, 768u64 << 20)
-                    } else {
-                        (t.vram_total_bytes.saturating_sub(t.vram_used_bytes), discrete_reserve)
-                    }
-                })
-                .unwrap_or((u64::MAX, discrete_reserve));
+            let (free, reserve) = match crate::gpu_mem::amd_telemetry(&ctx) {
+                // On an APU, RADV splits unified memory into a DEVICE_LOCAL heap (ctx.vram_bytes()) and a smaller
+                // non-device-local heap. Cap device-local weight placement by both the Vulkan DEVICE_LOCAL heap
+                // (minus already-used carve-out) and effective free RAM.
+                Some(t) if t.is_apu() => (
+                    ctx.vram_bytes().saturating_sub(t.vram_used_bytes).min(t.effective_free_bytes()),
+                    768u64 << 20,
+                ),
+                Some(t) => (t.vram_total_bytes.saturating_sub(t.vram_used_bytes), discrete_reserve),
+                // Other GPUs: the driver's memory budget (system RAM on an integrated GPU).
+                None => match crate::gpu_mem::free_vram(&ctx) {
+                    Some(f) if ctx.is_integrated() => (f, 768u64 << 20),
+                    Some(f) => (f, discrete_reserve),
+                    None => (u64::MAX, discrete_reserve),
+                },
+            };
             let mut left = free.saturating_sub(fixed).saturating_sub(reserve);
             let mut first = cfg.n_layer;
             for i in 0..cfg.n_layer_phys {

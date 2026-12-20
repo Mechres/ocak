@@ -721,8 +721,8 @@ impl InklingExec {
         // Expert cache: some layers' experts stay in host memory with a VRAM cache of `cache_slots` experts, paid
         // for by keeping fewer layers fully resident (same total VRAM): R resident layers + n_phys - R cached
         // ones, R * n_expert + (n_phys - R) * cache_slots = resident layers * n_expert.
-        let max_total = vk.as_ref().and_then(|_| {
-            let free = vram_free_after_margin()?;
+        let max_total = vk.as_ref().and_then(|c| {
+            let free = vram_free_after_margin(c)?;
             let kv_dim = phys[0].n_head_kv * head_dim;
             let want = prefill_chunk_bytes(
                 &phys,
@@ -944,6 +944,7 @@ impl InklingExec {
                 }
                 let kv_dim = phys[0].n_head_kv * head_dim;
                 pb = pick_prefill_chunk(
+                    c,
                     &phys,
                     n_slot,
                     n_phys,
@@ -2013,13 +2014,9 @@ fn expert_stage_bytes(g: &GgufFile, phys: &[PhysLayer]) -> u64 {
     gu_max + dn_max
 }
 
-/// GPU-usable memory currently free, minus the safety margin (None without amdgpu telemetry).
-fn vram_free_after_margin() -> Option<u64> {
-    let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
-    if tel.vram_total_bytes == 0 {
-        return None;
-    }
-    Some(tel.effective_free_bytes().saturating_sub(INK_PB_VRAM_MARGIN))
+/// GPU-usable memory currently free, minus the safety margin (None when the driver reports no figure).
+fn vram_free_after_margin(ctx: &VkContext) -> Option<u64> {
+    Some(crate::gpu_mem::free_vram(ctx)?.saturating_sub(INK_PB_VRAM_MARGIN))
 }
 
 /// Largest batched-prefill chunk for which the KV cache (SWA rings grow with the chunk) and the
@@ -2028,6 +2025,7 @@ fn vram_free_after_margin() -> Option<u64> {
 /// `OCAK_PREFILL_CHUNK` overrides it (rounded to one of the supported sizes).
 #[allow(clippy::too_many_arguments)]
 fn pick_prefill_chunk(
+    ctx: &VkContext,
     phys: &[PhysLayer],
     n_slot: usize,
     n_phys: usize,
@@ -2047,7 +2045,7 @@ fn pick_prefill_chunk(
     if let Some(v) = std::env::var("OCAK_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()) {
         return INK_PB_CHOICES.iter().copied().find(|&c| c <= v).unwrap_or(smallest);
     }
-    let Some(free) = vram_free_after_margin() else { return smallest };
+    let Some(free) = vram_free_after_margin(ctx) else { return smallest };
     let free = free.saturating_sub(expert_stage_bytes(gguf, phys));
     INK_PB_CHOICES
         .iter()
@@ -2146,7 +2144,7 @@ impl InklingExec {
         // Re-check against the VRAM actually free now (KV cache and all weights allocated); the
         // load-time choice is an upper bound (it sized the SWA rings).
         if std::env::var("OCAK_PREFILL_CHUNK").is_err() {
-            if let Some(free) = vram_free_after_margin() {
+            if let Some(free) = vram_free_after_margin(c) {
                 let free = free.saturating_sub(expert_stage_bytes(&self.gguf, &self.phys));
                 let per_tok = batch_floats_per_token(
                     &self.phys,

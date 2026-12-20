@@ -831,6 +831,22 @@ impl VkContext {
         self.vram_bytes
     }
 
+    /// PCI vendor id of the device (0x1002 AMD, 0x10de NVIDIA, 0x8086 Intel).
+    pub fn vendor_id(&self) -> u32 {
+        unsafe { self.instance.get_physical_device_properties(self._phys).vendor_id }
+    }
+
+    /// Whether the device is an integrated GPU (its device-local heap is system RAM).
+    pub fn is_integrated(&self) -> bool {
+        unsafe { self.instance.get_physical_device_properties(self._phys).device_type == vk::PhysicalDeviceType::INTEGRATED_GPU }
+    }
+
+    /// Device-local memory still free right now per `VK_EXT_memory_budget` (heap budget minus heap usage of the
+    /// largest device-local heap), when the driver reports it.
+    pub fn vram_free(&self) -> Option<u64> {
+        unsafe { device_local_free(&self.instance, self._phys) }
+    }
+
     pub fn create_device_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
         let size = bytes.max(16);
         let (buf, mem) = unsafe {

@@ -9,6 +9,8 @@ pub mod cpu_exec;
 pub mod engine;
 pub mod exec;
 pub mod expert_cache;
+#[cfg(feature = "vulkan")]
+pub mod gpu_mem;
 #[cfg(feature = "hip")]
 pub mod hip_exec;
 #[cfg(feature = "vulkan")]
@@ -155,9 +157,18 @@ pub(crate) fn qwen4_vk_batch_for(vram_bytes: u64) -> usize {
 }
 
 /// Prefill chunk (tokens) of the Qwen4 Vulkan executor, shared with the engine's VRAM planning.
+/// Sized, like the executor's own choice, from the selected Vulkan device's device-local heap.
 pub(crate) fn qwen4_vk_batch() -> usize {
-    let vram = ocak_sysfs::amdgpu::discover_amd_gpu()
-        .map(|d| d.telemetry().vram_total_bytes)
-        .unwrap_or(0);
-    qwen4_vk_batch_for(vram)
+    #[cfg(feature = "vulkan")]
+    let vram = ocak_vk::VkContext::list_devices().ok().and_then(|devs| {
+        devs.get(ocak_vk::VkContext::selected_device_index(&devs).ok()?)
+            .map(|d| d.vram_bytes)
+    });
+    #[cfg(not(feature = "vulkan"))]
+    let vram: Option<u64> = None;
+    qwen4_vk_batch_for(vram.unwrap_or_else(|| {
+        ocak_sysfs::amdgpu::discover_amd_gpu()
+            .map(|d| d.telemetry().vram_total_bytes)
+            .unwrap_or(0)
+    }))
 }

@@ -332,7 +332,8 @@ impl NativeEngine {
         // The executor sizes its verify buffers at construction: give it room for the drafts.
         crate::exec::set_max_verify(if draft.is_some() { draft_cap + 1 } else { 0 });
         let mut max_ctx = opts.max_ctx.min(cfg.n_ctx_train.max(2048));
-        let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, placement_free_vram(opts.backend));
+        let free_vram = placement_free_vram(opts.backend);
+        let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, free_vram);
         let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
         // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
         let generic = !spec.custom_exec;
@@ -341,7 +342,7 @@ impl NativeEngine {
         // to 2048 (KV capped at a quarter of free VRAM).
         if matches!(opts.backend, BackendKind::Vulkan) && generic && cfg.moe.is_none() {
             // Only for weights that spill anyway (with `VkExec`'s 1 GiB reserve): a model that fits keeps its clamp.
-            if let Some(free) = vram_total_free().filter(|&f| weight_bytes + (1 << 30) > f) {
+            if let Some(free) = free_vram.filter(|&f| weight_bytes + (1 << 30) > f) {
                 weight_bytes = weight_bytes.min(free - free / 4);
             }
         }
@@ -452,7 +453,7 @@ impl NativeEngine {
             let budget = if host_budget {
                 host_kv_budget()
             } else {
-                vram_kv_budget(weight_bytes)
+                vram_kv_budget(free_vram, weight_bytes)
             };
             if let Some(budget) = budget {
                 let budget = budget.saturating_sub(budget_offset);
@@ -3854,7 +3855,7 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
     n
 }
 
-/// Free VRAM for expert placement: the amdgpu telemetry, else (other Vulkan GPUs, Windows) the selected device's
+/// Free VRAM at load, for expert placement and the KV budget: the amdgpu telemetry, else (other Vulkan GPUs, Windows) the selected device's
 /// `VK_EXT_memory_budget` free bytes, else its device-local heap size less a 768 MiB desktop reserve.
 /// The sysfs figure is read only for an AMD device: with an NVIDIA card selected next to an amdgpu iGPU, sysfs
 /// describes the iGPU.
@@ -3868,7 +3869,9 @@ fn placement_free_vram(backend: BackendKind) -> Option<u64> {
                 return Some(f);
             }
         }
-        return Some(d.vram_free.unwrap_or_else(|| d.vram_bytes.saturating_sub(768 << 20)));
+        let free = d.vram_free.unwrap_or_else(|| d.vram_bytes.saturating_sub(768 << 20));
+        // An integrated GPU's heap is system RAM.
+        return Some(if d.discrete { free } else { crate::gpu_mem::clamp_to_host(free) });
     }
     let _ = backend;
     vram_total_free()
@@ -4059,14 +4062,11 @@ fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64
     (n_pages.min(cap).max(min_pages(max_ctx)), max_ctx)
 }
 
-fn vram_kv_budget(weight_bytes: u64) -> Option<u64> {
-    let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
-    if tel.vram_total_bytes == 0 {
-        return None;
-    }
-    let margin = if tel.is_apu() { 512 << 20 } else { 768 << 20 };
-    let free = tel.effective_free_bytes();
-    Some(free.saturating_sub(weight_bytes).saturating_sub(margin))
+/// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin (512 MiB on an AMD APU).
+fn vram_kv_budget(free: Option<u64>, weight_bytes: u64) -> Option<u64> {
+    let apu = ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
+    let margin = if apu { 512 << 20 } else { 768 << 20 };
+    Some(free?.saturating_sub(weight_bytes).saturating_sub(margin))
 }
 
 #[cfg(test)]

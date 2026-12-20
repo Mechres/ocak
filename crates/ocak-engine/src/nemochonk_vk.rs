@@ -389,26 +389,16 @@ impl NemoChonkVkExec {
             })
             .collect();
 
-        // Read real available VRAM & GTT from sysfs on Linux (so desktop usage and AMDGPU's 16 GiB GTT cap
-        // are respected automatically); fall back to Vulkan device heap size on other platforms.
-        let read_sysfs_u64 = |name: &str| -> Option<u64> {
-            for card in 0..8 {
-                let p = format!("/sys/class/drm/card{card}/device/{name}");
-                if let Ok(s) = std::fs::read_to_string(&p) {
-                    if let Ok(v) = s.trim().parse::<u64>() {
-                        return Some(v);
-                    }
-                }
-            }
-            None
+        // amdgpu's figures on an AMD GPU, else the driver's memory budget (the heap size when it has none).
+        let tel = crate::gpu_mem::amd_telemetry(&ctx);
+        let free_vram = match &tel {
+            Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
+            None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
-        let free_vram = match (read_sysfs_u64("mem_info_vram_total"), read_sysfs_u64("mem_info_vram_used")) {
-            (Some(tot), Some(used)) => tot.saturating_sub(used),
-            _ => ctx.vram_bytes(),
-        };
-        let free_gtt = match (read_sysfs_u64("mem_info_gtt_total"), read_sysfs_u64("mem_info_gtt_used")) {
-            (Some(tot), Some(used)) => tot.saturating_sub(used),
-            _ => 16u64 << 30,
+        let free_gtt = match &tel {
+            Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes),
+            // Host-visible memory elsewhere is system RAM: what is available, at most 16 GiB.
+            _ => crate::gpu_mem::clamp_to_host(16u64 << 30),
         };
         let reserve: u64 = std::env::var("OCAK_VRAM_RESERVE_MB")
             .ok()

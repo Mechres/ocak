@@ -151,14 +151,6 @@ pub struct NemotronHVkExec {
     last_hidden: Vec<f32>,
 }
 
-fn read_sysfs_u64(name: &str) -> Option<u64> {
-    (0..8).find_map(|card| {
-        std::fs::read_to_string(format!("/sys/class/drm/card{card}/device/{name}"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-    })
-}
-
 impl NemotronHVkExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
         let cfg = NemotronHCfg::from_gguf(&g)?;
@@ -294,13 +286,16 @@ impl NemotronHVkExec {
             .filter(|t| t.name.starts_with("blk.") && !t.name.contains("_exps."))
             .map(|t| t.n_bytes)
             .sum();
-        let free_vram = match (read_sysfs_u64("mem_info_vram_total"), read_sysfs_u64("mem_info_vram_used")) {
-            (Some(t), Some(u)) => t.saturating_sub(u),
-            _ => ctx.vram_bytes(),
+        // amdgpu's figures on an AMD GPU, else the driver's memory budget (the heap size when it has none).
+        let tel = crate::gpu_mem::amd_telemetry(&ctx);
+        let free_vram = match &tel {
+            Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
+            None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
-        let free_gtt = match (read_sysfs_u64("mem_info_gtt_total"), read_sysfs_u64("mem_info_gtt_used")) {
-            (Some(t), Some(u)) => t.saturating_sub(u),
-            _ => 16u64 << 30,
+        let free_gtt = match &tel {
+            Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes),
+            // Host-visible memory elsewhere is system RAM: what is available, at most 16 GiB.
+            _ => crate::gpu_mem::clamp_to_host(16u64 << 30),
         };
         let reserve = (env_usize("OCAK_VRAM_RESERVE_MB").unwrap_or(1024) as u64) << 20;
         let mut vram_left = free_vram.saturating_sub(reserve).saturating_sub(trunk);

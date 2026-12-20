@@ -434,16 +434,21 @@ fn regrow_in(ctx: &Arc<VkContext>, buf: &mut Buffer, new_bytes: u64, zero: bool,
     Ok(())
 }
 
-/// Whether `bytes` more fit in VRAM with 256 MiB left free, by the amdgpu telemetry (true without it: there only a
-/// failed allocation tells).
-fn vram_fits(bytes: u64) -> bool {
-    match ocak_sysfs::amdgpu::discover_amd_gpu()
-        .map(|d| d.telemetry())
-        .filter(|t| t.vram_total_bytes > 0 && !t.is_apu())
-    {
-        Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes) >= bytes + (256 << 20),
-        None => true,
+/// Free dedicated VRAM now: amdgpu's figure on an AMD card, the driver's memory budget on other discrete GPUs; `None`
+/// on an APU / integrated GPU (no separate VRAM) or when neither is known.
+fn dgpu_free(ctx: &VkContext) -> Option<u64> {
+    match crate::gpu_mem::amd_telemetry(ctx) {
+        Some(t) if t.is_apu() => None,
+        Some(t) => Some(t.vram_total_bytes.saturating_sub(t.vram_used_bytes)),
+        None if ctx.is_integrated() => None,
+        None => ctx.vram_free(),
     }
+}
+
+/// Whether `bytes` more fit in VRAM with 256 MiB left free (true without a figure: there only a failed allocation
+/// tells).
+fn vram_fits(ctx: &VkContext, bytes: u64) -> bool {
+    dgpu_free(ctx).is_none_or(|free| free >= bytes + (256 << 20))
 }
 
 /// First capacity of a multi-slot sequence's caches (`OCAK_QWEN4_SLOT_CAP0`, default 2048 tokens).
@@ -688,9 +693,7 @@ impl Qwen4VkExec {
         // that fit in neither keep their routed experts on the CPU.
         let pb = crate::qwen4_vk_batch_for(ctx.vram_bytes());
         let plan = crate::qwen4_exec::Qwen4Mem::from_gguf(&g, pb);
-        let tel = ocak_sysfs::amdgpu::discover_amd_gpu()
-            .map(|d| d.telemetry())
-            .filter(|t| t.vram_total_bytes > 0);
+        let tel = crate::gpu_mem::amd_telemetry(&ctx);
         let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v << 20);
         // MTP head: a sibling `mtp-<model>.gguf` (or OCAK_MTP_FROM). Its experts take host-visible memory and its dense
         // weights, KV, expert cache and the verify snapshots VRAM, so both budgets shrink by that much.
@@ -726,6 +729,7 @@ impl Qwen4VkExec {
         // VRAM left for routed experts when the caches hold `cap` tokens: free VRAM at load minus the dense weights,
         // scratch, one staging layer, the KV/indexer caches for `cap`, the MTP head's fixed-window caches and a margin.
         let vk_vram = ctx.vram_bytes();
+        let vk_free = dgpu_free(&ctx);
         let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB") {
             Some(v) => Box::new(move |_| v),
             None => match (&plan, &tel) {
@@ -738,14 +742,17 @@ impl Qwen4VkExec {
                     let page = p.page_bytes;
                     Box::new(move |c| free.saturating_sub(fixed + (c as u64 / 16 + 1) * page))
                 }
-                // Non-Linux / non-amdgpu (e.g. Windows or NVIDIA/Intel Vulkan): sysfs telemetry is unavailable,
-                // so size the budget from Vulkan's DEVICE_LOCAL heap minus a 1.5 GiB OS/desktop reserve.
+                // Not an amdgpu device (NVIDIA / Intel, Windows): the driver's memory budget, else Vulkan's
+                // DEVICE_LOCAL heap less a 768 MiB desktop reserve.
                 (Some(p), None) if vk_vram > 0 => {
-                    // 768 MiB desktop reserve + 256 MiB fixed margin: enough for the compositor on a
-                    // dedicated desktop GPU, and keeps every expert resident through the 128K tier
-                    // (the KV/indexer term below otherwise squeezes the budget under the expert total).
-                    let free = vk_vram.saturating_sub(768 << 20);
-                    let fixed = (256 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + mtp_vram;
+                    // With the driver's figure the same 512 MiB margin as on amdgpu. With the heap fallback 256 MiB:
+                    // that keeps every expert resident through the 128K tier on a big card (the KV/indexer term below
+                    // otherwise squeezes the budget under the expert total).
+                    let (free, margin) = match vk_free {
+                        Some(f) => (f, 512u64 << 20),
+                        None => (vk_vram.saturating_sub(768 << 20), 256 << 20),
+                    };
+                    let fixed = margin + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + mtp_vram;
                     let page = p.page_bytes;
                     Box::new(move |c| free.saturating_sub(fixed + (c as u64 / 16 + 1) * page))
                 }
@@ -810,7 +817,7 @@ impl Qwen4VkExec {
                 .gtt_total_bytes
                 .saturating_sub(t.gtt_used_bytes)
                 .saturating_sub((512 << 20) + mtp_gtt),
-            _ => 14500 << 20,
+            _ => crate::gpu_mem::clamp_to_host(14500 << 20),
         });
         let n_exp_total = cpu.n_expert_used().0;
         let n_l = layers_w.len();
@@ -1180,13 +1187,9 @@ impl Qwen4VkExec {
         let mut budget = plan_budget;
         let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
         for _ in 0..30 {
-            let Some(t) = ocak_sysfs::amdgpu::discover_amd_gpu()
-                .map(|d| d.telemetry())
-                .filter(|t| t.vram_total_bytes > 0 && !t.is_apu())
-            else {
+            let Some(free) = dgpu_free(&self.ctx) else {
                 break;
             };
-            let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
             let live = (held + free).saturating_sub(512 << 20);
             budget = plan_budget.min(live);
             if live >= plan_budget {
@@ -1220,7 +1223,7 @@ impl Qwen4VkExec {
             // (a smaller capacity's plan would move experts into VRAM), only resize this sequence's own caches, in
             // GTT when VRAM is full. amdgpu often grants a VRAM allocation past what is free by evicting other buffers
             // (the experts), so check the telemetry first rather than waiting for an allocation to fail.
-            if !self.seq_gtt && !vram_fits(self.seq_vram_bytes(new_cap).saturating_sub(self.seq_vram_bytes(old_cap))) {
+            if !self.seq_gtt && !vram_fits(&self.ctx, self.seq_vram_bytes(new_cap).saturating_sub(self.seq_vram_bytes(old_cap))) {
                 eprintln!("ocak: qwen4exp request caches move to GTT at {new_cap} tokens (VRAM full): attention will be slower");
                 self.seq_gtt = true;
             }
@@ -1238,16 +1241,15 @@ impl Qwen4VkExec {
             return Ok(());
         }
         // Physical check (the plan's budget keeps a margin; this stops an over-large limit from losing the device).
-        if let (Some(p), Some(t)) = (
-            crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, self.pb),
-            ocak_sysfs::amdgpu::discover_amd_gpu()
-                .map(|d| d.telemetry())
-                .filter(|t| t.vram_total_bytes > 0),
-        ) {
+        let free_now = match crate::gpu_mem::amd_telemetry(&self.ctx) {
+            Some(t) => Some(t.vram_total_bytes.saturating_sub(t.vram_used_bytes)),
+            None => dgpu_free(&self.ctx),
+        };
+        if let (Some(p), Some(free_now)) = (crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, self.pb), free_now) {
             let delta_pages = (new_cap.div_ceil(16) - old_cap.div_ceil(16)) as u64;
             let delta = delta_pages * p.page_bytes + (new_cap - old_cap) as u64 * 12;
             let freed = self.replan_gain((self.gs.budget)(new_cap));
-            let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes) + freed;
+            let free = free_now + freed;
             if free < delta + (96 << 20) {
                 return Err(EngineError::Backend(format!(
                     "a {new_cap}-token context needs {} MiB more VRAM than is free ({} MiB, with every expert cache given up)",
@@ -1363,7 +1365,7 @@ impl Qwen4VkExec {
     /// A fresh (zeroed) sequence state for `cap` tokens, in VRAM or else in GTT.
     fn new_seq(&self, cap: usize) -> Result<SeqSet, EngineError> {
         // OCAK_QWEN4_SLOT_GTT=1 puts every slot state in GTT (tests the fallback).
-        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") || !vram_fits(self.seq_vram_bytes(cap)) {
+        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") || !vram_fits(&self.ctx, self.seq_vram_bytes(cap)) {
             return self.new_seq_in(cap, true);
         }
         match self.new_seq_in(cap, false) {
