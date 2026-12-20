@@ -534,7 +534,6 @@ impl XingExec {
         // Reserve the expert staging buffers up front, while VRAM is still free, if the model is
         // unlikely to fit entirely (weights + ~1.5 GiB for KV cache and activations).
         #[cfg(feature = "vulkan")]
-        #[cfg(feature = "vulkan")]
         let expert_trace = ExpertTrace::from_env(&vk, &cfg);
         #[cfg(feature = "vulkan")]
         let (cache_slot_ids, cache_misses) = match (&vk, cache_slots > 0) {
@@ -544,6 +543,7 @@ impl XingExec {
             ),
             _ => (None, None),
         };
+        #[cfg(feature = "vulkan")]
         let moe_stage: Option<[Buffer; 3]> = match &vk {
             Some(c) if g.file_len() + (3u64 << 29) > c.vram_bytes() && !moe_indices.is_empty() => {
                 let max_bytes = |name: &str| {
