@@ -223,16 +223,10 @@ fn opt_sym<T: Copy>(lib: &Library, name: &[u8]) -> Option<T> {
 impl HipApi {
     pub fn load() -> Result<Self, HipError> {
         let mut found = None;
-        for cand in [
-            "libamdhip64.so.7",
-            "libamdhip64.so.6",
-            "libamdhip64.so",
-            "/opt/rocm/lib/libamdhip64.so.7",
-            "/opt/rocm/lib/libamdhip64.so.6",
-            "/opt/rocm/lib/libamdhip64.so",
-        ] {
-            if let Ok(lib) = unsafe { Library::new(cand) } {
-                found = Some((lib, cand.to_string()));
+        for cand in crate::libpath::candidates(&["amdhip64"]) {
+            crate::libpath::prepare(&cand);
+            if let Ok(lib) = unsafe { Library::new(&cand) } {
+                found = Some((lib, cand));
                 break;
             }
         }

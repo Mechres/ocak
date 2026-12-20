@@ -1443,6 +1443,18 @@ impl Qwen4Exec {
         (self.n_expert, self.n_used)
     }
 
+    pub(crate) fn gguf(&self) -> &GgufFile {
+        &self.g
+    }
+
+    pub(crate) fn rope_delta(&self) -> i64 {
+        self.rope_delta
+    }
+
+    pub(crate) fn rope_base(&self) -> f32 {
+        self.rope_base
+    }
+
     /// Dequantised embedding row of `token`.
     pub(crate) fn embed_row(&self, token: u32) -> Vec<f32> {
         let n = self.n_embd;

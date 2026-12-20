@@ -5,8 +5,10 @@ pub mod ffi;
 pub mod hybrid_ops;
 pub mod iq_kernels;
 pub mod kernels;
+mod libpath;
 pub mod moe_ops;
 pub mod prelude;
+pub mod qwen4_ops;
 pub mod rtc;
 pub mod runtime;
 
@@ -16,6 +18,7 @@ pub use hybrid_ops::HipHybridOps;
 pub use iq_kernels::HipIqKernels;
 pub use kernels::{HipKernels, HipWType};
 pub use moe_ops::{HipMoeOps, INK_ATTN_PART_FLOATS_PER_HEAD};
+pub use qwen4_ops::HipQwen4Ops;
 pub use rtc::{fast_math_enabled, Hiprtc};
 pub use runtime::{set_preferred_gpu, HipBuffer, HipContext, HipEvent, HipFunction, HipGraphExec, HipModule, HipPinnedBuffer, HipStream};
 
