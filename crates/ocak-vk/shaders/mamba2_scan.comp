@@ -1,13 +1,17 @@
 #version 460
-// Mamba2 selective scan over `batch` tokens, gated output (Nemotron-H), one workgroup per head:
+#extension GL_KHR_shader_subgroup_clustered : require
+// Mamba2 selective scan over `batch` tokens, gated output (Nemotron-H):
 //   dt' = softplus(dt[h] + dt_b[h]), dA = exp(dt' * A[h])
 //   s[p, n] = s[p, n] * dA + B[g, n] * x[h, p] * dt'
 //   y[h, p] = (sum_n s[p, n] * C[g, n] + D[h] * x[h, p]) * silu(z[h, p])
-// Thread (p, q) owns state columns n = q * NPT .. q * NPT + NPT - 1 of row p in registers (4 threads per row), so
-// head_dim <= 64 and d_state <= 4 * MAXN. xbc rows are the conv output `x | B | C` (stride conv_ch); z and dt are
-// read from the fused in_proj output (stride in_w: z at 0, dt at d_inner + conv_ch).
-#define SPLIT 4u
-#define MAXN 32u
+// Prefill variant: 16-lane clusters own one state row each (coalesced lane + 16 * r state access),
+// 16 rows of the same head per 256-thread workgroup (requires head_dim % 16 == 0 and d_state <= 128).
+// Per chunk of TC tokens the workgroup stages B, C, x and precomputed (dt', dA) in shared memory,
+// reducing each token with subgroupClusteredAdd and needing only 2 barriers per TC tokens.
+#define RPW 16u
+#define CL 16u
+#define MAXR 8u
+#define TC 16u
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer XBC { float xbc[]; };
 layout(set = 0, binding = 1) readonly buffer ZXD { float zxd[]; };
@@ -26,53 +30,76 @@ layout(push_constant) uniform PC {
     uint head_dim;
     uint batch;
 } pc;
-shared float sB[SPLIT * MAXN];
-shared float sC[SPLIT * MAXN];
-shared float red[256];
+shared float sB[TC * 128u];
+shared float sC[TC * 128u];
+shared float sX[TC * RPW];
+shared vec2 sdtA[TC];
 void main() {
-    uint h = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
-    uint p = tid / SPLIT;
-    uint q = tid % SPLIT;
-    bool live = p < pc.head_dim;
-    uint npt = pc.d_state / SPLIT;
+    uint lane = tid & 15u;
+    uint c = tid >> 4;
+    uint row0 = gl_WorkGroupID.x * RPW;
+    uint h = row0 / pc.head_dim;
+    // All 16 rows belong to the same head (caller ensures head_dim % 16 == 0).
+    if (h >= pc.n_head) return;
+    uint row = row0 + c;
     uint g = h / (pc.n_head / pc.n_group);
-    uint row = h * pc.head_dim + p;
-    uint sbase = row * pc.d_state + q * npt;
-    float s[MAXN];
-    for (uint i = 0u; i < MAXN; i++) s[i] = (live && i < npt) ? st[sbase + i] : 0.0;
+    uint sbase = row * pc.d_state;
+    uint b_off = pc.d_inner + g * pc.d_state;
+    uint c_off = pc.d_inner + (pc.n_group + g) * pc.d_state;
+    uint dt_off = pc.d_inner + pc.conv_ch + h;
+    float s[MAXR];
+    for (uint r = 0u; r < MAXR; r++) {
+        uint n = lane + CL * r;
+        s[r] = (n < pc.d_state) ? st[sbase + n] : 0.0;
+    }
     float A = a[h];
     float Dh = d[h];
     float dtb = dt_b[h];
-    for (uint t = 0u; t < pc.batch; t++) {
-        uint xb = t * pc.conv_ch;
-        if (tid < pc.d_state) {
-            sB[tid] = xbc[xb + pc.d_inner + g * pc.d_state + tid];
-            sC[tid] = xbc[xb + pc.d_inner + (pc.n_group + g) * pc.d_state + tid];
+    for (uint t0 = 0u; t0 < pc.batch; t0 += TC) {
+        uint nt = min(TC, pc.batch - t0);
+        for (uint idx = tid; idx < nt * pc.d_state; idx += 256u) {
+            uint tt = idx / pc.d_state;
+            uint i = idx % pc.d_state;
+            uint xb = (t0 + tt) * pc.conv_ch;
+            sB[tt * 128u + i] = xbc[xb + b_off + i];
+            sC[tt * 128u + i] = xbc[xb + c_off + i];
+        }
+        if (tid < nt * RPW) {
+            uint tt = tid / RPW;
+            uint r = tid % RPW;
+            sX[tid] = xbc[(t0 + tt) * pc.conv_ch + row0 + r];
+        }
+        if (tid < nt) {
+            float dtv = zxd[(t0 + tid) * pc.in_w + dt_off] + dtb;
+            float dts = dtv > 20.0 ? dtv : log(1.0 + exp(dtv));
+            sdtA[tid] = vec2(dts, exp(dts * A));
         }
         barrier();
-        float dtv = zxd[t * pc.in_w + pc.d_inner + pc.conv_ch + h] + dtb;
-        float dts = dtv > 20.0 ? dtv : log(1.0 + exp(dtv));
-        float dA = exp(dts * A);
-        float xv = live ? xbc[xb + row] : 0.0;
-        float coef = xv * dts;
-        float acc = 0.0;
-        for (uint i = 0u; i < MAXN; i++) {
-            if (i < npt) {
-                uint n = q * npt + i;
-                s[i] = s[i] * dA + sB[n] * coef;
-                acc += s[i] * sC[n];
+        for (uint tt = 0u; tt < nt; tt++) {
+            vec2 da = sdtA[tt];
+            float xv = sX[tt * RPW + c];
+            float coef = xv * da.x;
+            float dA = da.y;
+            float acc = 0.0;
+            uint bo = tt * 128u;
+            for (uint r = 0u; r < MAXR; r++) {
+                uint n = lane + CL * r;
+                if (n < pc.d_state) {
+                    s[r] = s[r] * dA + sB[bo + n] * coef;
+                    acc += s[r] * sC[bo + n];
+                }
             }
-        }
-        red[tid] = acc;
-        barrier();
-        if (live && q == 0u) {
-            float v = red[tid] + red[tid + 1u] + red[tid + 2u] + red[tid + 3u] + Dh * xv;
-            float z = zxd[t * pc.in_w + row];
-            y[t * pc.d_inner + row] = v * (z / (1.0 + exp(-z)));
+            acc = subgroupClusteredAdd(acc, CL);
+            if (lane == 0u) {
+                float z = zxd[(t0 + tt) * pc.in_w + row];
+                y[(t0 + tt) * pc.d_inner + row] = (acc + Dh * xv) * (z / (1.0 + exp(-z)));
+            }
         }
         barrier();
     }
-    if (live)
-        for (uint i = 0u; i < MAXN; i++) if (i < npt) st[sbase + i] = s[i];
+    for (uint r = 0u; r < MAXR; r++) {
+        uint n = lane + CL * r;
+        if (n < pc.d_state) st[sbase + n] = s[r];
+    }
 }
