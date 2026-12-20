@@ -137,6 +137,8 @@ pub struct NemotronHVkExec {
     pb: usize,
     /// Layers per prefill submission: a long chunk in one submit can pass amdgpu's 2 s hang timeout.
     split_layers: usize,
+    /// Early submission layer for decode (`bt == 1`, 0 = off): lets the GPU start while the CPU records the rest.
+    decode_split: usize,
     tok_embd: WeightBuf,
     output_norm: Buffer,
     output: Wt,
@@ -165,6 +167,7 @@ impl NemotronHVkExec {
         let env_usize = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok());
         let pb = env_usize("OCAK_NEMOTRON_PB").unwrap_or(512).clamp(16, 2048);
         let split_layers = env_usize("OCAK_NEMOTRON_PREFILL_SPLIT").unwrap_or(8).max(1);
+        let decode_split = env_usize("OCAK_NEMOTRON_SPLIT").unwrap_or(6);
         let hd_ssm = cfg.ssm_head_dim();
         if hd_ssm > 64 || cfg.ssm_d_state > 128 || !cfg.ssm_d_state.is_multiple_of(4) || cfg.ssm_d_conv > 9 {
             return Err(EngineError::Unsupported(format!(
@@ -474,6 +477,7 @@ impl NemotronHVkExec {
             max_ctx,
             pb,
             split_layers,
+            decode_split,
             tok_embd,
             output_norm,
             output,
@@ -529,14 +533,22 @@ impl NemotronHVkExec {
         let hd = c.head_dim as u32;
         let nh = c.n_head as u32;
 
-        let mut rec = self.ctx.begin();
+        let mut rec = self.ctx.try_begin().map_err(be)?;
         rec.set_defer_barriers(true);
         rec.embed_batch(self.tok_embd.ty, &self.tok_embd.buf, tokens, &self.b.x, 0, ne);
         rec.barrier();
 
+        let mut pending_add = false;
         for li in 0..c.n_layer {
             let l = &self.layers[li];
-            rec.rms_norm_batch(&self.b.x, 0, &l.norm, 0, &self.b.cur, 0, ne, eps, bt);
+            if li + 1 == c.n_layer && !want_logits && !want_hidden && !argmax && matches!(l.op, VkOp::Moe { .. } | VkOp::Dense { .. }) {
+                break;
+            }
+            if pending_add {
+                rec.add_rms_norm_batch(&self.b.x, 0, &self.b.upd, 0, &l.norm, 0, &self.b.cur, 0, ne, eps, bt);
+            } else {
+                rec.rms_norm_batch(&self.b.x, 0, &l.norm, 0, &self.b.cur, 0, ne, eps, bt);
+            }
             rec.barrier();
             match &l.op {
                 VkOp::Mamba {
@@ -685,8 +697,11 @@ impl NemotronHVkExec {
                         rec.relu2_clamp(&self.b.sh_mid, 0, &self.b.sh_mid, 0, bt * u.m, 0.0);
                     }
                     rec.barrier();
-                    if let Some((_, dn)) = shared {
-                        Self::proj(&mut rec, dn, &self.b.sh_mid, &self.b.sh_out, bt);
+                    let is_gpu_cached = matches!(storage, MoeStorage::Gpu { in_gtt: true, cache: Some(cc), .. } if bt < 8 && bt * n_used <= cc.slots.min(32));
+                    if !is_gpu_cached {
+                        if let Some((_, dn)) = shared {
+                            Self::proj(&mut rec, dn, &self.b.sh_mid, &self.b.sh_out, bt);
+                        }
                     }
                     match storage {
                         MoeStorage::Gpu {
@@ -744,57 +759,137 @@ impl NemotronHVkExec {
                             } else {
                                 // One resolve maps every routed entry of the chunk to a distinct slot (at most 32 per call).
                                 let cached = cache.as_ref().filter(|cc| *in_gtt && bt * n_used <= cc.slots.min(32));
-                                let (ids, wu, wd) = if let Some(cc) = cached {
-                                    cc.record(
+                                if let Some(cc) = cached {
+                                    let srcs = [&up_exps.buf, &down_exps.buf];
+                                    let sizes = [*u_slice, *d_slice];
+                                    let up_uses_q8 = bt <= 4
+                                        && din.is_multiple_of(256)
+                                        && u_slice.is_multiple_of(4)
+                                        && matches!(
+                                            up_exps.ty,
+                                            ocak_vk::WType::Q4K
+                                                | ocak_vk::WType::Q5K
+                                                | ocak_vk::WType::Q6K
+                                                | ocak_vk::WType::Q8_0
+                                                | ocak_vk::WType::Q2K
+                                                | ocak_vk::WType::Q3K
+                                                | ocak_vk::WType::IQ4XS
+                                                | ocak_vk::WType::IQ3S
+                                                | ocak_vk::WType::IQ3XXS
+                                                | ocak_vk::WType::IQ2XS
+                                                | ocak_vk::WType::IQ2XXS
+                                                | ocak_vk::WType::IQ2S
+                                                | ocak_vk::WType::IQ1S
+                                                | ocak_vk::WType::IQ1M
+                                                | ocak_vk::WType::IQ4NL
+                                        );
+                                    // Overlap down_shexp + x_e Q8 quantization with fill(up), and fill(down) with up_exps.
+                                    cc.record_head(
                                         &mut rec,
                                         &self.b.top_ids,
                                         &self.b.cache_ids,
                                         &self.b.cache_misses,
                                         bt * n_used,
                                         n_exp,
-                                        &[&up_exps.buf, &down_exps.buf],
-                                        &[*u_slice, *d_slice],
+                                        &srcs,
+                                        &sizes,
+                                        1,
+                                        |rec| {
+                                            if let Some((_, dn)) = shared {
+                                                if bt == 1 {
+                                                    rec.qmv(dn.ty, &dn.buf, 0, &self.b.sh_mid, 0, &self.b.sh_out, 0, dn.k, dn.m);
+                                                } else {
+                                                    rec.qmm(dn.ty, &dn.buf, 0, &self.b.sh_mid, 0, &self.b.sh_out, 0, dn.k, dn.m, bt);
+                                                }
+                                            }
+                                            if up_uses_q8 {
+                                                for t in 0..bt {
+                                                    rec.prequantize_q8_deferred(x_e, (t * din) as u64, din, 1);
+                                                }
+                                            }
+                                        },
                                     );
-                                    (&self.b.cache_ids, &cc.bufs[0], &cc.bufs[1])
+                                    cc.fill_from(&mut rec, &self.b.cache_misses, bt * n_used, &srcs, &sizes, 1);
+                                    for t in 0..bt {
+                                        rec.qmv_id_batch(
+                                            up_exps.ty,
+                                            &cc.bufs[0],
+                                            &self.b.cache_ids,
+                                            t * n_used,
+                                            n_used,
+                                            x_e,
+                                            (t * din) as u64,
+                                            0,
+                                            &self.b.e_up,
+                                            (t * n_used * ffe) as u64,
+                                            up_exps.k,
+                                            up_exps.m,
+                                            *u_slice,
+                                        );
+                                    }
+                                    if let Some((_, dn)) = shared {
+                                        if dn.s != 1.0 {
+                                            rec.scale(&self.b.sh_out, 0, bt * dn.m, dn.s);
+                                        }
+                                    }
+                                    rec.barrier();
+                                    rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * ffe, 0.0);
+                                    rec.barrier();
+                                    for t in 0..bt {
+                                        rec.qmv_id_batch(
+                                            down_exps.ty,
+                                            &cc.bufs[1],
+                                            &self.b.cache_ids,
+                                            t * n_used,
+                                            n_used,
+                                            &self.b.e_up,
+                                            (t * n_used * ffe) as u64,
+                                            ffe,
+                                            &self.b.e_tmp,
+                                            (t * n_used * dout) as u64,
+                                            down_exps.k,
+                                            down_exps.m,
+                                            *d_slice,
+                                        );
+                                    }
                                 } else {
-                                    (&self.b.top_ids, &up_exps.buf, &down_exps.buf)
-                                };
-                                for t in 0..bt {
-                                    rec.qmv_id_batch(
-                                        up_exps.ty,
-                                        wu,
-                                        ids,
-                                        t * n_used,
-                                        n_used,
-                                        x_e,
-                                        (t * din) as u64,
-                                        0,
-                                        &self.b.e_up,
-                                        (t * n_used * ffe) as u64,
-                                        up_exps.k,
-                                        up_exps.m,
-                                        *u_slice,
-                                    );
-                                }
-                                rec.barrier();
-                                rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * ffe, 0.0);
-                                rec.barrier();
-                                for t in 0..bt {
-                                    rec.qmv_id_batch(
-                                        down_exps.ty,
-                                        wd,
-                                        ids,
-                                        t * n_used,
-                                        n_used,
-                                        &self.b.e_up,
-                                        (t * n_used * ffe) as u64,
-                                        ffe,
-                                        &self.b.e_tmp,
-                                        (t * n_used * dout) as u64,
-                                        down_exps.k,
-                                        down_exps.m,
-                                        *d_slice,
-                                    );
+                                    for t in 0..bt {
+                                        rec.qmv_id_batch(
+                                            up_exps.ty,
+                                            &up_exps.buf,
+                                            &self.b.top_ids,
+                                            t * n_used,
+                                            n_used,
+                                            x_e,
+                                            (t * din) as u64,
+                                            0,
+                                            &self.b.e_up,
+                                            (t * n_used * ffe) as u64,
+                                            up_exps.k,
+                                            up_exps.m,
+                                            *u_slice,
+                                        );
+                                    }
+                                    rec.barrier();
+                                    rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * ffe, 0.0);
+                                    rec.barrier();
+                                    for t in 0..bt {
+                                        rec.qmv_id_batch(
+                                            down_exps.ty,
+                                            &down_exps.buf,
+                                            &self.b.top_ids,
+                                            t * n_used,
+                                            n_used,
+                                            &self.b.e_up,
+                                            (t * n_used * ffe) as u64,
+                                            ffe,
+                                            &self.b.e_tmp,
+                                            (t * n_used * dout) as u64,
+                                            down_exps.k,
+                                            down_exps.m,
+                                            *d_slice,
+                                        );
+                                    }
                                 }
                             }
                             rec.barrier();
@@ -823,7 +918,7 @@ impl NemotronHVkExec {
                             if bytes.len() > 65536 {
                                 self.ctx.upload(routed, 0, bytes).map_err(be)?;
                             }
-                            rec = self.ctx.begin();
+                            rec = self.ctx.try_begin().map_err(be)?;
                             rec.set_defer_barriers(true);
                             if bytes.len() <= 65536 {
                                 rec.update(routed, 0, bytes);
@@ -841,16 +936,36 @@ impl NemotronHVkExec {
                 }
             }
             rec.barrier();
-            rec.add(&self.b.x, 0, &self.b.upd, 0, bt * ne);
-            rec.barrier();
-            if bt > 1 && (li + 1) % self.split_layers == 0 && li + 1 < c.n_layer {
+            pending_add = true;
+            let do_split = if bt == 1 {
+                self.decode_split > 0 && li + 1 == self.decode_split
+            } else {
+                (li + 1) % self.split_layers == 0
+            };
+            if do_split && li + 1 < c.n_layer {
                 rec.split().map_err(be)?;
             }
         }
 
         let last_off = ((bt - 1) * ne) as u64;
         if want_logits || want_hidden || argmax {
-            rec.rms_norm(&self.b.x, last_off, &self.output_norm, 0, &self.b.cur, 0, ne, eps);
+            if pending_add {
+                rec.add_rms_norm_batch(
+                    &self.b.x,
+                    last_off,
+                    &self.b.upd,
+                    last_off,
+                    &self.output_norm,
+                    0,
+                    &self.b.cur,
+                    0,
+                    ne,
+                    eps,
+                    1,
+                );
+            } else {
+                rec.rms_norm(&self.b.x, last_off, &self.output_norm, 0, &self.b.cur, 0, ne, eps);
+            }
             rec.barrier();
             if want_logits || argmax {
                 rec.qmv(
@@ -875,23 +990,23 @@ impl NemotronHVkExec {
                 rec.barrier();
             }
         }
-        rec.finish_and_wait().map_err(be)?;
-
+        let mut id = [0u32; 1];
+        let mut reads: Vec<(&Buffer, u64, &mut [u8])> = Vec::with_capacity(3);
         if want_hidden {
-            self.ctx
-                .download(&self.b.cur, 0, bytemuck::cast_slice_mut(&mut self.last_hidden))
-                .map_err(be)?;
+            reads.push((&self.b.cur, 0, bytemuck::cast_slice_mut(&mut self.last_hidden)));
         }
         if want_logits {
-            self.ctx
-                .download(&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.last_logits))
-                .map_err(be)?;
+            reads.push((&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.last_logits)));
         }
         if argmax {
-            let mut id = [0u32; 1];
-            self.ctx
-                .download(&self.b.argmax_out, 0, bytemuck::cast_slice_mut(&mut id))
-                .map_err(be)?;
+            reads.push((&self.b.argmax_out, 0, bytemuck::cast_slice_mut(&mut id)));
+        }
+        if reads.is_empty() {
+            rec.finish_and_wait().map_err(be)?;
+        } else {
+            rec.finish_and_read(&mut reads).map_err(be)?;
+        }
+        if argmax {
             return Ok(Some(id[0]));
         }
         Ok(None)
