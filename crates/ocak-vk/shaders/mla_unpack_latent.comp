@@ -1,0 +1,16 @@
+#version 460
+// Latent part of MLA cache rows k_lo .. k_lo + n (288 packed f16 pairs each: 256 latent, then 32 rope) as f32 rows of
+// 512: the input of the unabsorbed prefill's K / V decompression matmuls. One workgroup per key.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer KvCache { uint kvc[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { vec2 o[]; };
+layout(push_constant) uniform PC {
+    uint kv_layer_off;   // u32 words
+    uint k_lo;
+} pc;
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint p = gl_LocalInvocationID.x;
+    o[t * 256u + p] = unpackHalf2x16(kvc[pc.kv_layer_off + (pc.k_lo + t) * 288u + p]);
+}

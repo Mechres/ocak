@@ -161,6 +161,9 @@ pub(crate) struct Pipelines {
     pub(crate) inkling_attn_merge: PipelineBundle,
     /// mla_attn_prefill.comp -DFDOT2 (when VK_VALVE_shader_mixed_float_dot_product is present).
     pub(crate) mla_attn_prefill_f2: Option<PipelineBundle>,
+    /// Unabsorbed MLA prefill attention (mla_mha_prefill.comp; needs the mixed-float dot like the f2 builds).
+    pub(crate) mla_mha_prefill: Option<PipelineBundle>,
+    pub(crate) mla_unpack_latent: PipelineBundle,
     pub(crate) attention_prefill_128: PipelineBundle,
     pub(crate) attention_prefill_256: PipelineBundle,
     pub(crate) attention_prefill_512: PipelineBundle,
@@ -296,6 +299,7 @@ impl Pipelines {
             &self.hc_mix,
             &self.rope_yarn_mla,
             &self.mla_attn,
+            &self.mla_unpack_latent,
             &self.moe_topk,
             &self.moe_topk_softmax,
             &self.qmv_nvfp4_id,
@@ -321,6 +325,7 @@ impl Pipelines {
         .chain(self.qmvqi.iter())
         .chain(self.attention_prefill_128_f2.iter())
         .chain(self.mla_attn_prefill_f2.iter())
+        .chain(self.mla_mha_prefill.iter())
         .chain(self.inkling_attn_prefill_f2.iter())
         .chain(self.attention_prefill_256_f2.iter())
         .chain(self.attention_prefill_512q_f2.iter())
@@ -701,6 +706,12 @@ impl Pipelines {
                 48,
             )?,
             mla_attn: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mla_attn.spv")), "mla_attn", 5, 36)?,
+            mla_unpack_latent: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/mla_unpack_latent.spv")),
+                "mla_unpack_latent",
+                2,
+                8,
+            )?,
             moe_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk.spv")), "moe_topk", 4, 20)?,
             moe_topk_softmax: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk_softmax.spv")),
@@ -881,6 +892,16 @@ impl Pipelines {
                 3,
                 16,
             )?,
+            mla_mha_prefill: if has_mixed_dot {
+                Some(bp(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill.spv")),
+                    "mla_mha_prefill",
+                    6,
+                    28,
+                )?)
+            } else {
+                None
+            },
             mla_attn_prefill_f2: if has_mixed_dot {
                 Some(bp(
                     include_bytes!(concat!(env!("OUT_DIR"), "/mla_attn_prefill_f2.spv")),

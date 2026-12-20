@@ -842,6 +842,12 @@ impl VkContext {
     }
 
     /// Device-local memory still free right now per `VK_EXT_memory_budget` (heap budget minus heap usage of the
+    /// Whether the unabsorbed MLA prefill kernel (`Recorder::mla_mha_prefill`) is available: it needs
+    /// VK_VALVE_shader_mixed_float_dot_product.
+    pub fn has_mla_mha_prefill(&self) -> bool {
+        self.pipelines.mla_mha_prefill.is_some()
+    }
+
     /// largest device-local heap), when the driver reports it.
     pub fn vram_free(&self) -> Option<u64> {
         unsafe { device_local_free(&self.instance, self._phys) }

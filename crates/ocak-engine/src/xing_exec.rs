@@ -16,6 +16,10 @@ const XING_PREFILL_BATCH: usize = 1024;
 /// Layers per queue submit in batched prefill (keeps each submit far below the amdgpu TDR).
 #[cfg(feature = "vulkan")]
 const XING_LAYERS_PER_SUBMIT: usize = 8;
+/// Smallest prefill chunk that runs unabsorbed attention: decompressing a key costs about as much as 170 rows of
+/// absorbed attention over it.
+#[cfg(feature = "vulkan")]
+const MLA_UNABS_MIN_ROWS: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
 pub struct XingConfig {
@@ -199,6 +203,63 @@ fn try_upload_mat_gtt(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo) -> Op
     })
 }
 
+/// `OCAK_XING_MLA_UNABS`: 0 keeps Xing's prefill attention absorbed at every length.
+#[cfg(feature = "vulkan")]
+fn mla_unabs_enabled() -> bool {
+    std::env::var("OCAK_XING_MLA_UNABS").map(|v| v != "0").unwrap_or(true)
+}
+
+/// Keys per unabsorbed attention range: as many decompressed rows (n_head x 128 floats) as `q_lat` holds.
+#[cfg(feature = "vulkan")]
+fn mla_unabs_range() -> usize {
+    XING_PREFILL_BATCH * 512 / 128
+}
+
+/// wk_b ([nh][512 latent rows][128]) transposed per head into a Q8_0 [nh * 128][512] matrix: K nope = this x latent.
+/// Q8_0 rather than f16: half the VRAM (2.1 vs 4 MiB a layer), the int8 matmul is a little faster, and logits are
+/// as close to the fp32 CPU path (KL 0.004-0.008 vs 0.003-0.016 at 256-1024 tokens).
+#[cfg(feature = "vulkan")]
+fn upload_wk_t(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo) -> Option<VkMat> {
+    let (cols, lat, nh) = (ti.ne[0] as usize, ti.ne[1] as usize, ti.ne[2].max(1) as usize);
+    let raw = g.tensor_data(ti);
+    let rb = ti.row_bytes();
+    let heads: Vec<Vec<u8>> = (0..nh)
+        .into_par_iter()
+        .map(|h| {
+            let mut row = vec![0f32; cols];
+            let mut t = vec![0f32; cols * lat];
+            for l in 0..lat {
+                let r = h * lat + l;
+                dequantize_row(ti.ty, &raw[r * rb..(r + 1) * rb], &mut row, cols);
+                for (d, v) in row.iter().enumerate() {
+                    t[d * lat + l] = *v;
+                }
+            }
+            let mut q = Vec::with_capacity(cols * lat * 34 / 32);
+            for r in t.chunks_exact(lat) {
+                ocak_gguf::quant::quantize_q8_0(r, &mut q);
+            }
+            q
+        })
+        .collect();
+    let bytes = heads.concat();
+    let (buf, in_gtt) = match ctx.create_device_buffer(bytes.len() as u64) {
+        Ok(b) => {
+            ctx.upload(&b, 0, &bytes).ok()?;
+            (b, false)
+        }
+        Err(_) => (ctx.create_gtt_buffer_from_slice(&bytes).ok()?, true),
+    };
+    Some(VkMat {
+        buf,
+        ty: WType::Q8_0,
+        k: lat as u32,
+        m: (nh * cols) as u32,
+        slice_bytes: (bytes.len() / nh) as u64,
+        in_gtt,
+    })
+}
+
 #[cfg(feature = "vulkan")]
 fn upload_f32_buf(ctx: &Arc<VkContext>, data: &[f32]) -> Option<Buffer> {
     let bytes = bytemuck::cast_slice(data);
@@ -256,6 +317,11 @@ struct XingGpuState {
     moe_tmp: Buffer,
     /// Per-expert entry lists for the grouped MoE matmul (moe_group.comp layout).
     moe_list: Buffer,
+    /// Unabsorbed prefill attention scratch: latent rows of a key range as f32 (`mla_unabs_range` x 512) and the
+    /// online-softmax state carried between key ranges (prefill batch x n_head x 2). The decompressed K / V of a
+    /// range go to `q_lat` / `attn_lat`, which that path does not use.
+    mla_lat: Option<Buffer>,
+    mla_ml: Option<Buffer>,
 }
 
 struct HcWeights {
@@ -327,6 +393,10 @@ struct XingLayer {
     vk_wk_b: Option<VkMat>,
     #[cfg(feature = "vulkan")]
     vk_wv_b: Option<VkMat>,
+    /// wk_b transposed per head (rows h * 128 + d over the 512 latent dims, Q8_0): decompresses the nope keys for the
+    /// unabsorbed long-prompt prefill attention. None when that path is off.
+    #[cfg(feature = "vulkan")]
+    vk_wk_t: Option<VkMat>,
     #[cfg(feature = "vulkan")]
     vk_wo: Option<VkMat>,
     ffn: XingFfn,
@@ -493,6 +563,14 @@ impl XingExec {
             _ => None,
         };
 
+        // Unabsorbed long-prompt prefill attention: Xing's MLA shape and the mixed-float dot kernel.
+        #[cfg(feature = "vulkan")]
+        let unabs_ok = vk.as_ref().is_some_and(|c| c.has_mla_mha_prefill())
+            && mla_unabs_enabled()
+            && cfg.kv_rank == 512
+            && cfg.n_rot == 64
+            && cfg.key_dim == 192
+            && cfg.value_dim == 128;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
@@ -523,6 +601,11 @@ impl XingExec {
                     try_upload_mat(c, &g, &wo).or_else(|| try_upload_mat_gtt(c, &g, &wo)),
                 ),
                 None => (None, None, None, None, None, None),
+            };
+            #[cfg(feature = "vulkan")]
+            let vk_wk_t = match &vk {
+                Some(c) if unabs_ok => upload_wk_t(c, &g, &wk_b),
+                _ => None,
             };
 
             let ffn = if let Some(gate) = g.tensor(&p("ffn_gate.weight")).cloned() {
@@ -664,6 +747,8 @@ impl XingExec {
                 vk_wk_b,
                 #[cfg(feature = "vulkan")]
                 vk_wv_b,
+                #[cfg(feature = "vulkan")]
+                vk_wk_t,
                 #[cfg(feature = "vulkan")]
                 vk_wo,
                 ffn,
@@ -840,6 +925,8 @@ impl XingExec {
                             moe_tmp,
                             moe_list,
                             head_ids,
+                            mla_lat: if unabs_ok { mk(mla_unabs_range() * cfg.kv_rank) } else { None },
+                            mla_ml: if unabs_ok { mk(pb * cfg.n_head * 2) } else { None },
                         }),
                         _ => None,
                     }
@@ -1282,89 +1369,132 @@ impl XingExec {
                 batch,
             );
             rec.barrier();
-            // Per-head absorbed K projection: one grouped matmul (group = head, entry = t*nh + h).
-            if !rec.qmm_grouped(
-                vkb.ty,
-                &vkb.buf,
-                0,
-                vkb.slice_bytes,
-                &gp.q_full,
-                0,
-                c.key_dim as u32,
-                1,
-                batch * nh as u32,
-                &gp.q_lat,
-                0,
-                vkb.k,
-                vkb.m,
-                nh as u32,
-                None,
-                batch,
-            ) {
-                for t in 0..bs {
-                    for h in 0..nh {
-                        rec.qmv(
-                            vkb.ty,
-                            &vkb.buf,
-                            h as u64 * vkb.slice_bytes,
-                            &gp.q_full,
-                            ((t * nh + h) * c.key_dim) as u64,
-                            &gp.q_lat,
-                            ((t * nh + h) * latent) as u64,
-                            vkb.k,
-                            vkb.m,
-                        );
+            // Unabsorbed attention: each key range's latent rows are decompressed into per-head K nope (wk_b^T) and V
+            // (wv_b) rows, and a plain multi-head kernel reads 192 + 128 dims per key and head instead of 576 + 512.
+            // Decompressing a key costs about as much as 170 rows of absorbed attention over it, so small chunks
+            // (the tail of a prompt, a short turn) stay absorbed.
+            let unabs = match (l.vk_wk_t.as_ref(), &gp.mla_lat, &gp.mla_ml) {
+                (Some(wt), Some(lat), Some(ml)) if bs >= MLA_UNABS_MIN_ROWS => Some((wt, lat, ml)),
+                _ => None,
+            };
+            if let Some((wt, lat, ml)) = unabs {
+                let n_keys = pos0 + bs;
+                let range = mla_unabs_range();
+                let mut k_lo = 0usize;
+                while k_lo < n_keys {
+                    let n = range.min(n_keys - k_lo);
+                    rec.mla_unpack_latent(&gp.kv_cache, kv_layer_off, k_lo as u32, n as u32, lat);
+                    rec.barrier();
+                    rec.qmm(wt.ty, &wt.buf, 0, lat, 0, &gp.q_lat, 0, wt.k, wt.m, n as u32);
+                    rec.qmm(vvb.ty, &vvb.buf, 0, lat, 0, &gp.attn_lat, 0, vvb.k, vvb.m * nh as u32, n as u32);
+                    rec.barrier();
+                    rec.mla_mha_prefill(
+                        &gp.q_full,
+                        &gp.kv_cache,
+                        &gp.q_lat,
+                        &gp.attn_lat,
+                        &gp.val_all,
+                        ml,
+                        nh as u32,
+                        kv_layer_off,
+                        pos0 as u32,
+                        batch,
+                        k_lo as u32,
+                        n as u32,
+                        k_lo == 0,
+                        k_lo + n >= n_keys,
+                        kq_scale,
+                    );
+                    k_lo += n;
+                    if k_lo < n_keys {
+                        rec.barrier();
                     }
                 }
-            }
-            rec.barrier();
-            rec.mla_attn_batch(
-                &gp.q_lat,
-                &gp.q_full,
-                &gp.kv_cache,
-                &gp.attn_lat,
-                nh as u32,
-                c.key_dim as u32,
-                nope as u32,
-                n_rot as u32,
-                latent as u32,
-                pos0 as u32,
-                kv_layer_off,
-                kq_scale,
-                batch,
-            );
-            rec.barrier();
-            if !rec.qmm_grouped(
-                vvb.ty,
-                &vvb.buf,
-                0,
-                vvb.slice_bytes,
-                &gp.attn_lat,
-                0,
-                latent as u32,
-                1,
-                batch * nh as u32,
-                &gp.val_all,
-                0,
-                vvb.k,
-                vvb.m,
-                nh as u32,
-                None,
-                batch,
-            ) {
-                for t in 0..bs {
-                    for h in 0..nh {
-                        rec.qmv(
-                            vvb.ty,
-                            &vvb.buf,
-                            h as u64 * vvb.slice_bytes,
-                            &gp.attn_lat,
-                            ((t * nh + h) * latent) as u64,
-                            &gp.val_all,
-                            ((t * nh + h) * vdim) as u64,
-                            vvb.k,
-                            vvb.m,
-                        );
+            } else {
+                // Per-head absorbed K projection: one grouped matmul (group = head, entry = t*nh + h).
+                if !rec.qmm_grouped(
+                    vkb.ty,
+                    &vkb.buf,
+                    0,
+                    vkb.slice_bytes,
+                    &gp.q_full,
+                    0,
+                    c.key_dim as u32,
+                    1,
+                    batch * nh as u32,
+                    &gp.q_lat,
+                    0,
+                    vkb.k,
+                    vkb.m,
+                    nh as u32,
+                    None,
+                    batch,
+                ) {
+                    for t in 0..bs {
+                        for h in 0..nh {
+                            rec.qmv(
+                                vkb.ty,
+                                &vkb.buf,
+                                h as u64 * vkb.slice_bytes,
+                                &gp.q_full,
+                                ((t * nh + h) * c.key_dim) as u64,
+                                &gp.q_lat,
+                                ((t * nh + h) * latent) as u64,
+                                vkb.k,
+                                vkb.m,
+                            );
+                        }
+                    }
+                }
+                rec.barrier();
+                rec.mla_attn_batch(
+                    &gp.q_lat,
+                    &gp.q_full,
+                    &gp.kv_cache,
+                    &gp.attn_lat,
+                    nh as u32,
+                    c.key_dim as u32,
+                    nope as u32,
+                    n_rot as u32,
+                    latent as u32,
+                    pos0 as u32,
+                    kv_layer_off,
+                    kq_scale,
+                    batch,
+                );
+                rec.barrier();
+                if !rec.qmm_grouped(
+                    vvb.ty,
+                    &vvb.buf,
+                    0,
+                    vvb.slice_bytes,
+                    &gp.attn_lat,
+                    0,
+                    latent as u32,
+                    1,
+                    batch * nh as u32,
+                    &gp.val_all,
+                    0,
+                    vvb.k,
+                    vvb.m,
+                    nh as u32,
+                    None,
+                    batch,
+                ) {
+                    for t in 0..bs {
+                        for h in 0..nh {
+                            rec.qmv(
+                                vvb.ty,
+                                &vvb.buf,
+                                h as u64 * vvb.slice_bytes,
+                                &gp.attn_lat,
+                                ((t * nh + h) * latent) as u64,
+                                &gp.val_all,
+                                ((t * nh + h) * vdim) as u64,
+                                vvb.k,
+                                vvb.m,
+                            );
+                        }
                     }
                 }
             }

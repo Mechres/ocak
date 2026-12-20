@@ -1,0 +1,207 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// fp16 x fp16 dot with fp32 accumulate (VK_VALVE_shader_mixed_float_dot_product).
+spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
+float fdot2mix(f16vec2 a, f16vec2 b, float c);
+// Unabsorbed MLA prefill attention (latent 512, rope 64, nope 128, value 128): plain multi-head attention over keys
+// decompressed per head for a key range [k_lo, k_lo + k_n) (K nope = wk_b^T latent, V = wv_b latent, f32 rows of
+// n_heads * 128) plus the shared roped key part from the latent cache. A score costs 192 dims and a value 128 instead
+// of the absorbed kernel's 576 + 512. Long prompts run several key ranges in order: the online-softmax state (running
+// max and sum in `ml`, unnormalized output in `o`) carries from one range to the next; the last range normalizes.
+// Workgroup (head, R-token block), QREG layout as attention_prefill.comp: the LR lanes of a row pair hold the two
+// rows' queries in registers and split K pairs and output dims; every key's partial dots are summed across them.
+#ifndef R
+#define R 64u
+#endif
+#ifndef LR
+#define LR 8u
+#endif
+#ifndef BK
+#define BK 16u
+#endif
+#define NT (R * LR / 2u)
+#define KHP 96u            // packed K pairs per head row: 64 nope (decompressed), then 32 rope (cache)
+#define NOPEP 64u
+#define VHP 64u            // packed V pairs per head row
+#define HS (KHP + 1u)      // padded shared K row
+#define QPL (KHP / LR)
+#define DP2 (VHP / LR)
+#define LPK ((BK * KHP + NT - 1u) / NT)
+#define LPV ((BK * VHP + NT - 1u) / NT)
+layout(local_size_x = NT) in;
+layout(set = 0, binding = 0) readonly buffer QFull { float qf[]; };   // [tok][head][192]: nope, then roped rope
+layout(set = 0, binding = 1) readonly buffer KvCache { uint kvc[]; }; // [pos][288] packed f16 pairs
+layout(set = 0, binding = 2) readonly buffer KDec { vec2 kd[]; };     // [key - k_lo][head][128]
+layout(set = 0, binding = 3) readonly buffer VDec { vec2 vd[]; };     // [key - k_lo][head][128]
+layout(set = 0, binding = 4) buffer Out { vec2 o[]; };                // [tok][head][128]
+layout(set = 0, binding = 5) buffer ML { vec2 ml[]; };                // [tok][head]: (running max, running sum)
+layout(push_constant) uniform PC {
+    uint kv_layer_off;   // u32 words
+    uint pos0;
+    uint n_tok;
+    uint k_lo;
+    uint k_n;
+    uint flags;          // 1: first range (no state to resume), 2: last range (normalize)
+    float kq_scale;
+} pc;
+
+shared uint ks[BK * HS];
+// V staged as key pairs: vt[kp * 128 + d] = (v[2 kp][d], v[2 kp + 1][d]): one fp16 dot per two keys and dim.
+shared f16vec2 vt[(BK / 2u) * 128u];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint nh = gl_NumWorkGroups.x;
+    uint q0 = gl_WorkGroupID.y * R;
+    uint tid = gl_LocalInvocationID.x;
+    uint rp = tid / LR;
+    uint sub = tid % LR;
+    uint tok_a = q0 + 2u * rp;
+    uint tok_b = tok_a + 1u;
+    bool valid_a = tok_a < pc.n_tok;
+    bool valid_b = tok_b < pc.n_tok;
+    uint qpos_a = pc.pos0 + tok_a;
+    uint qpos_b = pc.pos0 + tok_b;
+    uint ntq = min(R, pc.n_tok - q0);
+    uint k_end = min(pc.k_lo + pc.k_n, pc.pos0 + q0 + ntq);   // exclusive; the block's last query sees key pos0+q0+ntq-1
+    bool first = (pc.flags & 1u) != 0u;
+    bool last = (pc.flags & 2u) != 0u;
+    // A block whose queries all precede the range has nothing to add (ranges run in order, the first holds key 0).
+    if (!last && k_end <= pc.k_lo) return;
+
+    uint qa[QPL];
+    uint qb[QPL];
+    {
+        uint ba = (tok_a * nh + h) * 192u;
+        uint bb = (tok_b * nh + h) * 192u;
+        for (uint i = 0u; i < QPL; i++) {
+            uint e = 2u * (sub + LR * i);
+            qa[i] = valid_a ? packHalf2x16(vec2(qf[ba + e], qf[ba + e + 1u]) * pc.kq_scale) : 0u;
+            qb[i] = valid_b ? packHalf2x16(vec2(qf[bb + e], qf[bb + e + 1u]) * pc.kq_scale) : 0u;
+        }
+    }
+
+    float ma = -1e30, mb = -1e30;
+    float la = 0.0, lb = 0.0;
+    vec2 acca[DP2];
+    vec2 accb[DP2];
+    uint sa_ = (tok_a * nh + h);
+    uint sb_ = (tok_b * nh + h);
+    for (uint j = 0u; j < DP2; j++) {
+        acca[j] = (!first && valid_a) ? o[sa_ * VHP + sub + LR * j] : vec2(0.0);
+        accb[j] = (!first && valid_b) ? o[sb_ * VHP + sub + LR * j] : vec2(0.0);
+    }
+    if (!first) {
+        if (valid_a) { vec2 s = ml[sa_]; ma = s.x; la = s.y; }
+        if (valid_b) { vec2 s = ml[sb_]; mb = s.x; lb = s.y; }
+    }
+
+    uint rowd = nh * VHP;   // vec2 per decompressed key row
+    uint hd0 = h * VHP;
+    uint pk[LPK];
+    uint pv[LPV];
+    #define LOAD_TILE(T0) { \
+        for (uint u = 0u; u < LPK; u++) { \
+            uint idx_ = tid + NT * u; \
+            uint kk_ = idx_ / KHP; \
+            uint e_ = idx_ % KHP; \
+            uint t_ = (T0) + kk_; \
+            bool ok_ = idx_ < BK * KHP && t_ < k_end; \
+            if (e_ < NOPEP) pk[u] = ok_ ? packHalf2x16(kd[(t_ - pc.k_lo) * rowd + hd0 + e_]) : 0u; \
+            else pk[u] = ok_ ? kvc[pc.kv_layer_off + t_ * 288u + 256u + (e_ - NOPEP)] : 0u; \
+        } \
+        for (uint u = 0u; u < LPV; u++) { \
+            uint idx_ = tid + NT * u; \
+            uint t_ = (T0) + idx_ / VHP; \
+            bool ok_ = idx_ < BK * VHP && t_ < k_end; \
+            pv[u] = ok_ ? packHalf2x16(vd[(t_ - pc.k_lo) * rowd + hd0 + idx_ % VHP]) : 0u; \
+        } }
+
+    if (pc.k_lo < k_end) LOAD_TILE(pc.k_lo);
+    for (uint t0 = pc.k_lo; t0 < k_end; t0 += BK) {
+        for (uint u = 0u; u < LPK; u++) {
+            uint idx_ = tid + NT * u;
+            if (idx_ < BK * KHP) ks[(idx_ / KHP) * HS + idx_ % KHP] = pk[u];
+        }
+        for (uint u = 0u; u < LPV; u++) {
+            uint idx_ = tid + NT * u;
+            if (idx_ < BK * VHP) {
+                uint kk_ = idx_ / VHP;
+                f16vec2 v_ = unpackFloat2x16(pv[u]);
+                uint ti_ = (kk_ >> 1) * 128u + 2u * (idx_ % VHP);
+                if ((kk_ & 1u) == 0u) {
+                    vt[ti_].x = v_.x;
+                    vt[ti_ + 1u].x = v_.y;
+                } else {
+                    vt[ti_].y = v_.x;
+                    vt[ti_ + 1u].y = v_.y;
+                }
+            }
+        }
+        barrier();
+        if (t0 + BK < k_end) LOAD_TILE(t0 + BK);
+
+        float sa[BK];
+        float sb[BK];
+        for (uint kk = 0u; kk < BK; kk++) {
+            float pa_ = 0.0, pb_ = 0.0;
+            for (uint i = 0u; i < QPL; i++) {
+                f16vec2 k2 = unpackFloat2x16(ks[kk * HS + sub + LR * i]);
+                pa_ = fdot2mix(unpackFloat2x16(qa[i]), k2, pa_);
+                pb_ = fdot2mix(unpackFloat2x16(qb[i]), k2, pb_);
+            }
+            sa[kk] = subgroupClusteredAdd(pa_, LR);
+            sb[kk] = subgroupClusteredAdd(pb_, LR);
+        }
+        float tma = -1e30, tmb = -1e30;
+        for (uint kk = 0u; kk < BK; kk++) {
+            uint t = t0 + kk;
+            bool in_ = t < k_end;
+            sa[kk] = (valid_a && in_ && t <= qpos_a) ? sa[kk] : -3.0e38;
+            sb[kk] = (valid_b && in_ && t <= qpos_b) ? sb[kk] : -3.0e38;
+            tma = max(tma, sa[kk]);
+            tmb = max(tmb, sb[kk]);
+        }
+        float mna = max(ma, tma), mnb = max(mb, tmb);
+        float ala = exp(ma - mna), alb = exp(mb - mnb);
+        float psa = 0.0, psb = 0.0;
+        for (uint kk = 0u; kk < BK; kk++) {
+            sa[kk] = (sa[kk] > -1.0e38) ? exp(sa[kk] - mna) : 0.0;
+            sb[kk] = (sb[kk] > -1.0e38) ? exp(sb[kk] - mnb) : 0.0;
+            psa += sa[kk];
+            psb += sb[kk];
+        }
+        la = la * ala + psa;
+        lb = lb * alb + psb;
+        ma = mna;
+        mb = mnb;
+        for (uint j = 0u; j < DP2; j++) { acca[j] *= ala; accb[j] *= alb; }
+        for (uint kp = 0u; kp < BK / 2u; kp++) {
+            f16vec2 pa2 = f16vec2(sa[2u * kp], sa[2u * kp + 1u]);
+            f16vec2 pb2 = f16vec2(sb[2u * kp], sb[2u * kp + 1u]);
+            for (uint j = 0u; j < DP2; j++) {
+                uint d_ = kp * 128u + 2u * (sub + LR * j);
+                f16vec2 v0 = vt[d_];
+                f16vec2 v1 = vt[d_ + 1u];
+                acca[j].x = fdot2mix(pa2, v0, acca[j].x);
+                acca[j].y = fdot2mix(pa2, v1, acca[j].y);
+                accb[j].x = fdot2mix(pb2, v0, accb[j].x);
+                accb[j].y = fdot2mix(pb2, v1, accb[j].y);
+            }
+        }
+        barrier();
+    }
+
+    float ia = last ? 1.0 / la : 1.0;
+    float ib = last ? 1.0 / lb : 1.0;
+    for (uint j = 0u; j < DP2; j++) {
+        if (valid_a) o[sa_ * VHP + sub + LR * j] = acca[j] * ia;
+        if (valid_b) o[sb_ * VHP + sub + LR * j] = accb[j] * ib;
+    }
+    if (!last && sub == 0u) {
+        if (valid_a) ml[sa_] = vec2(ma, la);
+        if (valid_b) ml[sb_] = vec2(mb, lb);
+    }
+}

@@ -95,6 +95,8 @@ pub(crate) const QMMQ_BN: u32 = 256;
 pub(crate) const QMMG_BN: u32 = 32;
 /// Tokens per workgroup in mla_attn_prefill.comp (its TOKS).
 pub(crate) const MLA_PREFILL_TOKS: u32 = 2;
+/// Query tokens per workgroup in mla_mha_prefill.comp (its R).
+pub(crate) const MLA_MHA_ROWS: u32 = 64;
 
 /// Column tile of the grouped integer-dot kernel (qmm_q8.comp -DGROUPED: TN = 4).
 pub(crate) const QMMQG_BN: u32 = 64;

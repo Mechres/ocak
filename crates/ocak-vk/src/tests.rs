@@ -772,6 +772,117 @@ fn vk_mla_attn_prefill_matches_split() {
     }
 }
 
+/// Unabsorbed MLA prefill (decompressed per-head K nope / V + the cache's rope keys) against a CPU reference, in one
+/// key range and in several (state carried between ranges), with a query block crossing the 64-row boundary.
+#[test]
+fn vk_mla_mha_prefill_matches_reference() {
+    let c = ctx();
+    if !c.begin().has_mla_mha_prefill() {
+        eprintln!("skipping: no mixed-float dot");
+        return;
+    }
+    let mut rng = Lcg(4242);
+    let (nh, pos, batch) = (8usize, 300usize, 70usize);
+    let n_keys = pos + batch;
+    let kq_scale = 0.09f32;
+    // Cache rows: 512 latent + 64 rope, f16.
+    let cache: Vec<f32> = (0..n_keys * 576).map(|_| f16::from_f32(rng.f()).to_f32()).collect();
+    let kv: Vec<u32> = cache
+        .chunks(2)
+        .map(|p| (f16::from_f32(p[0]).to_bits() as u32) | ((f16::from_f32(p[1]).to_bits() as u32) << 16))
+        .collect();
+    let kd: Vec<f32> = (0..n_keys * nh * 128).map(|_| rng.f()).collect();
+    let vd: Vec<f32> = (0..n_keys * nh * 128).map(|_| rng.f()).collect();
+    let qf: Vec<f32> = (0..batch * nh * 192).map(|_| rng.f() * 2.0).collect();
+    let rf = |v: f32| f16::from_f32(v).to_f32();
+    let mut want = vec![0f32; batch * nh * 128];
+    for t in 0..batch {
+        for h in 0..nh {
+            let q = &qf[(t * nh + h) * 192..][..192];
+            let scores: Vec<f64> = (0..=pos + t)
+                .map(|k| {
+                    let kn = &kd[(k * nh + h) * 128..][..128];
+                    let kr = &cache[k * 576 + 512..][..64];
+                    let mut s = 0f64;
+                    for d in 0..128 {
+                        s += (rf(q[d] * kq_scale) * rf(kn[d])) as f64;
+                    }
+                    for d in 0..64 {
+                        s += (rf(q[128 + d] * kq_scale) * kr[d]) as f64;
+                    }
+                    s
+                })
+                .collect();
+            let mx = scores.iter().cloned().fold(f64::MIN, f64::max);
+            let w: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
+            let sum: f64 = w.iter().sum();
+            for d in 0..128 {
+                let v: f64 = w.iter().enumerate().map(|(k, p)| p * rf(vd[(k * nh + h) * 128 + d]) as f64).sum();
+                want[(t * nh + h) * 128 + d] = (v / sum) as f32;
+            }
+        }
+    }
+    let up = |v: &[f32]| {
+        let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let bqf = up(&qf);
+    let bkv = c.create_device_buffer((kv.len() * 4) as u64).unwrap();
+    c.upload(&bkv, 0, bytemuck::cast_slice(&kv)).unwrap();
+    let bo = c.create_device_buffer((batch * nh * 128 * 4) as u64).unwrap();
+    let bml = c.create_device_buffer((batch * nh * 2 * 4) as u64).unwrap();
+    for range in [n_keys.next_multiple_of(16), 128, 48] {
+        // Each range's decompressed rows, as the engine's matmuls leave them (from the range's first key).
+        let parts: Vec<(usize, usize, Buffer, Buffer)> = (0..n_keys)
+            .step_by(range)
+            .map(|k_lo| {
+                let n = range.min(n_keys - k_lo);
+                (
+                    k_lo,
+                    n,
+                    up(&kd[k_lo * nh * 128..(k_lo + n) * nh * 128]),
+                    up(&vd[k_lo * nh * 128..(k_lo + n) * nh * 128]),
+                )
+            })
+            .collect();
+        let mut rec = c.begin();
+        for (k_lo, n, bk, bv) in &parts {
+            let (k_lo, n) = (*k_lo, *n);
+            rec.mla_mha_prefill(
+                &bqf,
+                &bkv,
+                bk,
+                bv,
+                &bo,
+                &bml,
+                nh as u32,
+                0,
+                pos as u32,
+                batch as u32,
+                k_lo as u32,
+                n as u32,
+                k_lo == 0,
+                k_lo + n >= n_keys,
+                kq_scale,
+            );
+            rec.barrier();
+        }
+        rec.finish_and_wait().unwrap();
+        let mut got = vec![0f32; want.len()];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
+        let scale = want.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
+        for i in 0..want.len() {
+            assert!(
+                (got[i] - want[i]).abs() <= 4e-3 * scale,
+                "mla mha range={range} idx={i}: {} vs {}",
+                got[i],
+                want[i]
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn vk_mla_attn_prefill_bench() {
@@ -824,6 +935,69 @@ fn vk_mla_attn_prefill_bench() {
     run(iters);
     let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
     println!("mla_attn_prefill (pos={pos}, batch={batch}, nh={nh}): {ms:.3} ms/call");
+}
+
+/// The unabsorbed kernel at vk_mla_attn_prefill_bench's shape, in 4096-key ranges (the engine's scratch size).
+#[test]
+#[ignore = "benchmark"]
+fn vk_mla_mha_prefill_bench() {
+    let c = ctx();
+    if !c.begin().has_mla_mha_prefill() {
+        return;
+    }
+    let mut rng = Lcg(31337);
+    let (nh, pos, batch, range) = (32usize, 4096usize, 512usize, 4096usize);
+    let n_keys = pos + batch;
+    let kv: Vec<u32> = (0..n_keys * 288)
+        .map(|_| (f16::from_f32(rng.f()).to_bits() as u32) | ((f16::from_f32(rng.f()).to_bits() as u32) << 16))
+        .collect();
+    let up = |v: &[f32]| {
+        let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let bkv = c.create_device_buffer((kv.len() * 4) as u64).unwrap();
+    c.upload(&bkv, 0, bytemuck::cast_slice(&kv)).unwrap();
+    let bqf = up(&(0..batch * nh * 192).map(|_| rng.f() * 2.0).collect::<Vec<_>>());
+    let bk = up(&(0..range * nh * 128).map(|_| rng.f()).collect::<Vec<_>>());
+    let bv = up(&(0..range * nh * 128).map(|_| rng.f()).collect::<Vec<_>>());
+    let bo = c.create_device_buffer((batch * nh * 128 * 4) as u64).unwrap();
+    let bml = c.create_device_buffer((batch * nh * 2 * 4) as u64).unwrap();
+    let run = |iters: usize| {
+        let mut rec = c.begin();
+        for _ in 0..iters {
+            let mut k_lo = 0;
+            while k_lo < n_keys {
+                let n = range.min(n_keys - k_lo);
+                rec.mla_mha_prefill(
+                    &bqf,
+                    &bkv,
+                    &bk,
+                    &bv,
+                    &bo,
+                    &bml,
+                    nh as u32,
+                    0,
+                    pos as u32,
+                    batch as u32,
+                    k_lo as u32,
+                    n as u32,
+                    k_lo == 0,
+                    k_lo + n >= n_keys,
+                    0.07,
+                );
+                rec.barrier();
+                k_lo += n;
+            }
+        }
+        rec.finish_and_wait().unwrap();
+    };
+    run(2);
+    let iters = 20;
+    let t0 = std::time::Instant::now();
+    run(iters);
+    let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+    println!("mla_mha_prefill (pos={pos}, batch={batch}, nh={nh}, ranges of {range}): {ms:.3} ms/call");
 }
 
 /// Softmax router with renormalized top-k weights (Qwen3-MoE), batch of 3 tokens, against a CPU reference.

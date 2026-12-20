@@ -150,6 +150,67 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Whether `mla_mha_prefill` is available (it needs VK_VALVE_shader_mixed_float_dot_product).
+    pub fn has_mla_mha_prefill(&self) -> bool {
+        self.ctx.has_mla_mha_prefill()
+    }
+
+    /// Latent part of MLA cache rows `k_lo .. k_lo + n` (latent 512, rope 64, f16) as f32 rows of 512 in `out`.
+    pub fn mla_unpack_latent(&mut self, kv_cache: &Buffer, kv_layer_off: u32, k_lo: u32, n: u32, out: &Buffer) {
+        if n == 0 {
+            return;
+        }
+        let pc = [kv_layer_off, k_lo];
+        self.dispatch_raw(
+            &self.ctx.pipelines.mla_unpack_latent,
+            &[kv_cache.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n,
+            1,
+            1,
+        );
+    }
+
+    /// Unabsorbed MLA prefill attention (mla_mha_prefill.comp; latent 512, rope 64, nope = value = 128) of `batch`
+    /// queries at `pos ..` over keys `k_lo .. k_lo + k_n`, whose per-head K nope / V rows (n_heads * 128 f32 each,
+    /// from key `k_lo`) are in `k_dec` / `v_dec`. `first`: no earlier range to resume; `last`: write normalized output.
+    /// Between ranges, `out` holds unnormalized sums and `ml` (n_heads * batch * 2 floats) the running max and sum.
+    pub fn mla_mha_prefill(
+        &mut self,
+        q_full: &Buffer,
+        kv_cache: &Buffer,
+        k_dec: &Buffer,
+        v_dec: &Buffer,
+        out: &Buffer,
+        ml: &Buffer,
+        nh: u32,
+        kv_layer_off: u32,
+        pos: u32,
+        batch: u32,
+        k_lo: u32,
+        k_n: u32,
+        first: bool,
+        last: bool,
+        kq_scale: f32,
+    ) {
+        let p = self
+            .ctx
+            .pipelines
+            .mla_mha_prefill
+            .as_ref()
+            .expect("mla_mha_prefill needs the mixed-float dot");
+        let flags = u32::from(first) | (u32::from(last) << 1);
+        let pc = [kv_layer_off, pos, batch, k_lo, k_n, flags, kq_scale.to_bits()];
+        self.dispatch_raw(
+            p,
+            &[q_full.buf, kv_cache.buf, k_dec.buf, v_dec.buf, out.buf, ml.buf],
+            bytemuck::cast_slice(&pc),
+            nh,
+            batch.div_ceil(MLA_MHA_ROWS),
+            1,
+        );
+    }
+
     pub fn inkling_mix(
         &mut self,
         blocks: &Buffer,
