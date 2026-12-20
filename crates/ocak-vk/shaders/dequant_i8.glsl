@@ -38,6 +38,42 @@ uint u16at(uint o) { return (w32[o >> 2] >> ((o & 2u) << 3)) & 0xFFFFu; }
 // Per-byte (b - c) for packed bytes with b in [0, 127], c <= 0x7F: no cross-byte borrows.
 uint sub_bytes(uint x, uint c) { return ((x | 0x80808080u) - c) ^ 0x80808080u; }
 
+#ifdef PTQ1_0
+uint ptq_step4(inout uint lo, inout uint hi) {
+    uint tl = lo + (lo << 1);
+    uint th = hi + (hi << 1);
+    lo = tl & 0x00FF00FFu;
+    hi = th & 0x00FF00FFu;
+    uint r = ((tl >> 8) & 0x00030003u) | (th & 0x03000300u);
+    return sub_bytes(r, 0x01010101u);
+}
+uint ptq_trit4(uint lo, uint hi) {
+    uint tl = lo + (lo << 1);
+    uint th = hi + (hi << 1);
+    uint r = ((tl >> 8) & 0x00030003u) | (th & 0x03000300u);
+    return sub_bytes(r, 0x01010101u);
+}
+uint ptq_pow3(uint x, uint n) {
+    if (n == 1u) return (x + (x << 1)) & 0x00FF00FFu;
+    if (n == 2u) return (x + (x << 3)) & 0x00FF00FFu;
+    if (n == 3u) {
+        uint t = x + (x << 3);
+        return (t + (t << 1)) & 0x00FF00FFu;
+    }
+    if (n == 4u) return (x + (x << 4) + (x << 6)) & 0x00FF00FFu;
+    return x;
+}
+void ptq_qh(uint tail, out uint q0, out uint q1) {
+    uint h = (tail & 0xFFu) | ((tail & 0xFF00u) << 8);
+    uint t0 = h + (h << 1); h = t0 & 0x00FF00FFu;
+    uint t1 = h + (h << 1); h = t1 & 0x00FF00FFu;
+    uint t2 = h + (h << 1); h = t2 & 0x00FF00FFu;
+    uint t3 = h + (h << 1);
+    q0 = sub_bytes(((t0 >> 8) & 3u) | ((t0 >> 16) & 0x300u) | ((t1 << 8) & 0x00030000u) | (t1 & 0x03000000u), 0x01010101u);
+    q1 = sub_bytes(((t2 >> 8) & 3u) | ((t2 >> 16) & 0x300u) | ((t3 << 8) & 0x00030000u) | (t3 & 0x03000000u), 0x01010101u);
+}
+#endif
+
 void dqi8(uint rb, uint k0, out uint q0, out uint q1, out float d, out float m) {
 #if defined(Q4_K) || defined(Q5_K)
 #if defined(Q4_K)
@@ -323,39 +359,26 @@ void dqi8(uint rb, uint k0, out uint q0, out uint q1, out float d, out float m) 
     q0 = pack4(v[0], v[1], v[2], v[3]);
     q1 = pack4(v[4], v[5], v[6], v[7]);
 #elif defined(PTQ1_0)
-    // 28-byte blocks of 128 ternary weights: qs[24] (5 trits/byte) + qh[2] (4 trits/byte) + f16 d.
-    uint b = rb + (k0 >> 7) * 28u;
+    // 28-byte blocks of 128 ternary weights (4-byte aligned): qs[24] (5 trits/byte) + qh[2] (4 trits/byte) + f16 d.
+    uint wb = (rb + (k0 >> 7) * 28u) >> 2;
     uint sub = k0 & 127u;
-    d = f16at(b + 26u);
+    uint tail = w32[wb + 6u];
+    d = unpackHalf2x16(tail >> 16).x;
     m = 0.0;
-    const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
-    int v[8];
     if (sub < 80u) {
         uint n = sub >> 4;
-        uint m0 = sub & 15u;
-        uint p = POW3[n];
-        for (uint i = 0u; i < 8u; i++) {
-            uint qb = (uint(w[b + m0 + i]) * p) & 0xFFu;
-            v[i] = int((qb * 3u) >> 8) - 1;
-        }
+        uint wo = wb + ((sub & 15u) >> 2);
+        uint w0 = w32[wo], w1 = w32[wo + 1u];
+        q0 = ptq_trit4(ptq_pow3(w0 & 0x00FF00FFu, n), ptq_pow3((w0 >> 8) & 0x00FF00FFu, n));
+        q1 = ptq_trit4(ptq_pow3(w1 & 0x00FF00FFu, n), ptq_pow3((w1 >> 8) & 0x00FF00FFu, n));
     } else if (sub < 120u) {
         uint n = (sub - 80u) >> 3;
-        uint p = POW3[n];
-        for (uint i = 0u; i < 8u; i++) {
-            uint qb = (uint(w[b + 16u + i]) * p) & 0xFFu;
-            v[i] = int((qb * 3u) >> 8) - 1;
-        }
+        uint w0 = w32[wb + 4u], w1 = w32[wb + 5u];
+        q0 = ptq_trit4(ptq_pow3(w0 & 0x00FF00FFu, n), ptq_pow3((w0 >> 8) & 0x00FF00FFu, n));
+        q1 = ptq_trit4(ptq_pow3(w1 & 0x00FF00FFu, n), ptq_pow3((w1 >> 8) & 0x00FF00FFu, n));
     } else {
-        uint b0 = uint(w[b + 24u]);
-        uint b1 = uint(w[b + 25u]);
-        for (uint n = 0u; n < 4u; n++) {
-            uint p = POW3[n];
-            v[2u * n]      = int((((b0 * p) & 0xFFu) * 3u) >> 8) - 1;
-            v[2u * n + 1u] = int((((b1 * p) & 0xFFu) * 3u) >> 8) - 1;
-        }
+        ptq_qh(tail, q0, q1);
     }
-    q0 = pack4(v[0], v[1], v[2], v[3]);
-    q1 = pack4(v[4], v[5], v[6], v[7]);
 #else
 #error "dequant_i8.glsl: unsupported weight format"
 #endif
@@ -631,45 +654,48 @@ void dqi32(uint rb, uint blk, out uint q[8], out vec4 dm) {
 #elif defined(PTQ1_0)
     // 28-byte blocks are 4-byte aligned: qs[0..23] = 6 words, qh[0..1] + f16 d = word 6.
     uint wb = (rb + (blk >> 2) * 28u) >> 2;
-    uint sub = (blk & 3u) * 32u;
+    uint s4 = blk & 3u;
     uint tail = w32[wb + 6u];
     float d = unpackHalf2x16(tail >> 16).x;
-    const uint POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
-    for (uint g = 0u; g < 4u; g++) {
-        uint s = sub + g * 8u;
-        int v[8];
-        if (s < 80u) {
-            uint n = s >> 4;
-            uint m0 = (s & 15u) >> 2;
-            uint p = POW3[n];
-            uint qw0 = w32[wb + m0], qw1 = w32[wb + m0 + 1u];
-            for (uint i = 0u; i < 4u; i++) {
-                uint qb0 = (byte_of(qw0, i) * p) & 0xFFu;
-                uint qb1 = (byte_of(qw1, i) * p) & 0xFFu;
-                v[i]      = int((qb0 * 3u) >> 8) - 1;
-                v[i + 4u] = int((qb1 * 3u) >> 8) - 1;
+    if (s4 < 3u) {
+        for (uint wv = 0u; wv < 4u; wv++) {
+            uint ww = w32[wb + wv];
+            uint lo = ww & 0x00FF00FFu;
+            uint hi = (ww >> 8) & 0x00FF00FFu;
+            if (s4 == 1u) {
+                lo = (lo + (lo << 3)) & 0x00FF00FFu;
+                hi = (hi + (hi << 3)) & 0x00FF00FFu;
+            } else if (s4 == 2u) {
+                lo = (lo + (lo << 4) + (lo << 6)) & 0x00FF00FFu;
+                hi = (hi + (hi << 4) + (hi << 6)) & 0x00FF00FFu;
             }
-        } else if (s < 120u) {
-            uint n = (s - 80u) >> 3;
-            uint p = POW3[n];
-            uint qw0 = w32[wb + 4u], qw1 = w32[wb + 5u];
-            for (uint i = 0u; i < 4u; i++) {
-                uint qb0 = (byte_of(qw0, i) * p) & 0xFFu;
-                uint qb1 = (byte_of(qw1, i) * p) & 0xFFu;
-                v[i]      = int((qb0 * 3u) >> 8) - 1;
-                v[i + 4u] = int((qb1 * 3u) >> 8) - 1;
+            q[wv] = ptq_step4(lo, hi);
+            if (s4 < 2u) q[wv + 4u] = ptq_trit4(lo, hi);
+        }
+    }
+    if (s4 >= 2u) {
+        for (uint wv = 0u; wv < 2u; wv++) {
+            uint ww = w32[wb + 4u + wv];
+            uint lo = ww & 0x00FF00FFu;
+            uint hi = (ww >> 8) & 0x00FF00FFu;
+            if (s4 == 3u) {
+                lo = (lo + (lo << 3)) & 0x00FF00FFu;
+                hi = (hi + (hi << 3)) & 0x00FF00FFu;
             }
-        } else {
-            uint b0 = tail & 0xFFu;
-            uint b1 = (tail >> 8) & 0xFFu;
-            for (uint n = 0u; n < 4u; n++) {
-                uint p = POW3[n];
-                v[2u * n]      = int((((b0 * p) & 0xFFu) * 3u) >> 8) - 1;
-                v[2u * n + 1u] = int((((b1 * p) & 0xFFu) * 3u) >> 8) - 1;
+            uint a = ptq_step4(lo, hi);
+            uint b = ptq_step4(lo, hi);
+            if (s4 == 2u) {
+                q[4u + wv] = a;
+                q[6u + wv] = b;
+            } else {
+                q[wv]      = a;
+                q[2u + wv] = b;
+                q[4u + wv] = ptq_trit4(lo, hi);
             }
         }
-        q[2u * g]      = pack4(v[0], v[1], v[2], v[3]);
-        q[2u * g + 1u] = pack4(v[4], v[5], v[6], v[7]);
+        if (s4 == 3u) {
+            ptq_qh(tail, q[6u], q[7u]);
+        }
     }
     dm = vec4(d, d, 0.0, 0.0);
 #elif defined(Q5_0) || defined(Q4_0)
