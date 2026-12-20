@@ -2,7 +2,6 @@
 use crate::*;
 use half::f16;
 use ocak_gguf::quant::dequantize_row;
-use ocak_gguf::GgmlType;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -230,21 +229,28 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
         }
     }
 
-    // embed Q4K check
-    let w = rand_weights(WType::Q4K, 512, 5, &mut rng);
-    let bw = c.create_device_buffer(w.len() as u64).unwrap();
-    let bo = c.create_device_buffer(512 * 4).unwrap();
-    c.upload(&bw, 0, &w).unwrap();
-    let mut rec = c.begin();
-    rec.embed(WType::Q4K, &bw, 3, &bo, 0, 512);
-    rec.finish_and_wait().unwrap();
-    let mut e_gpu = vec![0f32; 512];
-    c.download(&bo, 0, bytemuck::cast_slice_mut(&mut e_gpu)).unwrap();
-    let rb = WType::Q4K.row_bytes(512) as usize;
-    let mut e_cpu = vec![0f32; 512];
-    dequantize_row(GgmlType::Q4K, &w[3 * rb..4 * rb], &mut e_cpu, 512);
-    for i in 0..512 {
-        assert!((e_cpu[i] - e_gpu[i]).abs() < 1e-4);
+    // embed check across quantized / BF16 formats
+    for wt in [WType::Q4K, WType::Q5_1, WType::IQ4NL, WType::IQ4XS, WType::BF16] {
+        let w = rand_weights(wt, 512, 5, &mut rng);
+        let bw = c.create_device_buffer(w.len() as u64).unwrap();
+        let bo = c.create_device_buffer(512 * 4).unwrap();
+        c.upload(&bw, 0, &w).unwrap();
+        let mut rec = c.begin();
+        rec.embed(wt, &bw, 3, &bo, 0, 512);
+        rec.finish_and_wait().unwrap();
+        let mut e_gpu = vec![0f32; 512];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut e_gpu)).unwrap();
+        let rb = wt.row_bytes(512) as usize;
+        let mut e_cpu = vec![0f32; 512];
+        dequantize_row(wt.ggml(), &w[3 * rb..4 * rb], &mut e_cpu, 512);
+        for i in 0..512 {
+            assert!(
+                (e_cpu[i] - e_gpu[i]).abs() < 1e-4,
+                "embed {wt:?}[{i}]: cpu={} gpu={}",
+                e_cpu[i],
+                e_gpu[i]
+            );
+        }
     }
 }
 
