@@ -283,6 +283,8 @@ pub struct Qwen4VkExec {
     /// Second staging set (`stage_overlap`): prefill copies the next host layer's experts into one set while the
     /// current layer's matmuls read the other.
     stage2: Option<[Buffer; 3]>,
+    /// Host-resident experts are read in place by the prefill matmuls, with no staging copy (`direct_host_experts`).
+    direct_host: bool,
     /// Context limit, and the token capacity the KV, indexer and MTP caches are allocated for now (`grow`).
     max_ctx: usize,
     cap: usize,
@@ -434,6 +436,18 @@ fn regrow_in(ctx: &Arc<VkContext>, buf: &mut Buffer, new_bytes: u64, zero: bool,
     }
     *buf = nb;
     Ok(())
+}
+
+/// Whether prefill reads host-resident experts in place instead of copying each layer into VRAM staging buffers first.
+/// On an APU / integrated GPU "VRAM" is the same system RAM, so the copy only moves bytes from RAM to RAM; there it is
+/// on by default. `OCAK_QWEN4_NO_STAGE=1` forces it (a discrete card then reads them over PCIe, slower), `0` keeps the
+/// copies. Output is bit-identical either way.
+fn direct_host_experts(ctx: &VkContext, tel: Option<&ocak_sysfs::amdgpu::GpuTelemetry>) -> bool {
+    match std::env::var("OCAK_QWEN4_NO_STAGE").ok().as_deref() {
+        Some("0") => false,
+        Some(_) => true,
+        None => ctx.is_integrated() || tel.is_some_and(|t| t.is_apu()),
+    }
 }
 
 /// Free dedicated VRAM now: amdgpu's figure on an AMD card, the driver's memory budget on other discrete GPUs; `None`
@@ -696,6 +710,7 @@ impl Qwen4VkExec {
         let pb = crate::qwen4_vk_batch_for(ctx.vram_bytes());
         let plan = crate::qwen4_exec::Qwen4Mem::from_gguf(&g, pb);
         let tel = crate::gpu_mem::amd_telemetry(&ctx);
+        let direct_host = direct_host_experts(&ctx, tel.as_ref());
         let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v << 20);
         // MTP head: a sibling `mtp-<model>.gguf` (or OCAK_MTP_FROM). Its experts take host-visible memory and its dense
         // weights, KV, expert cache and the verify snapshots VRAM, so both budgets shrink by that much.
@@ -1057,13 +1072,13 @@ impl Qwen4VkExec {
             logits: z(n_vocab)?,
             pt: pt_buf,
         };
-        let stage = if n_gtt > 0 {
+        let stage = if n_gtt > 0 && !direct_host {
             let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
             Some([mk(stage_max[0])?, mk(stage_max[1])?, mk(stage_max[2])?])
         } else {
             None
         };
-        let stage2 = if room2 && n_gtt > 0 && n_cpu == 0 {
+        let stage2 = if room2 && n_gtt > 0 && n_cpu == 0 && !direct_host {
             let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
             Some([mk(stage_max[0])?, mk(stage_max[1])?, mk(stage_max[2])?])
         } else {
@@ -1090,6 +1105,7 @@ impl Qwen4VkExec {
             b,
             stage,
             stage2,
+            direct_host,
             max_ctx,
             cap,
             pb,
@@ -1636,7 +1652,7 @@ impl Qwen4VkExec {
         // The staging buffers hold one host layer; a resident layer that moved to host memory may be larger.
         let mut need = [0u64; 3];
         for (il, l) in self.layers.iter().enumerate() {
-            if l.exp.as_ref().is_some_and(|e| e.in_gtt) {
+            if !self.direct_host && l.exp.as_ref().is_some_and(|e| e.in_gtt) {
                 let f = &lw[il].ffn;
                 for (m, t) in need.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
                     *m = (*m).max(t.info.n_bytes);
