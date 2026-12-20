@@ -250,6 +250,11 @@ pub struct NativeEngine {
     linear_snap: Option<(Vec<u32>, Vec<u8>)>,
     /// The executor exports its linear state (`export_linear_state`), so snapshots can be taken; probed at load.
     linear_export: bool,
+    /// Earlier sequences parked in host memory (Qwen4): a request that cannot use the live state parks it first, and one
+    /// that extends a parked sequence brings it back instead of evaluating its prompt again (`swap_in_parked`).
+    parked: Vec<ParkedSeq>,
+    park_next: usize,
+    park_clock: u64,
     /// Rollbacks done by `rollback_verify` (a generation that stopped right after a verify); read by tests.
     verify_stop_rollbacks: usize,
     prompt_lookup: bool,
@@ -726,6 +731,9 @@ impl NativeEngine {
             swa_solo: None,
             linear_snap: None,
             linear_export,
+            parked: Vec::new(),
+            park_next: 0,
+            park_clock: 0,
             verify_stop_rollbacks: 0,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
@@ -1040,6 +1048,9 @@ impl NativeEngine {
         self.rec.clear();
         self.linear_cached.clear();
         self.linear_snap = None;
+        for p in std::mem::take(&mut self.parked) {
+            self.exec.drop_parked(p.id);
+        }
         self.pager_epoch = self.pager_epoch.wrapping_add(1);
         self.kv_cache_loaded = false;
         self.kv_file = None;
@@ -1276,7 +1287,11 @@ impl NativeEngine {
         // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it.
         // Hybrid models can only resume at a page boundary where a recurrent-state snapshot exists.
         let (cache_n, mut pages) = if has_images && self.cfg.is_hybrid {
-            // Hybrid executors keep one sequence's state: nothing of an earlier prompt is reusable here.
+            // Hybrid executors keep one sequence's state: nothing of an earlier prompt is reusable here (the live one
+            // is parked first where the executor can).
+            if !self.rec_ok {
+                self.park_live()?;
+            }
             (0, Vec::new())
         } else if has_images {
             let pm = self.pager.match_prefix(&cache_keys[..cache_keys.len().saturating_sub(1)]);
@@ -2410,6 +2425,12 @@ impl NativeEngine {
         } else {
             self.match_prefix_for_prompt(&tokens)
         };
+        // The slot takes the working state with it after the prefill (`slot_state_save` exchanges handles) and leaves a
+        // fresh one: no in-place or turn-start resume point describes the working state after that.
+        if self.cfg.is_hybrid && !self.rec_ok {
+            self.linear_cached.clear();
+            self.linear_snap = None;
+        }
         let (cache_n, mut pages) = match matched {
             Ok(v) => v,
             Err(e) => {
@@ -3260,6 +3281,37 @@ impl NativeEngine {
 
 type SnapKey = (u64, u64);
 
+/// A sequence parked in host memory (`NativeEngine::park_live`): its id in the executor, its valid length, the tokens
+/// its live state holds (in-place resume) and its turn-start snapshot.
+struct ParkedSeq {
+    id: usize,
+    len: usize,
+    tokens: Vec<u32>,
+    snap: Option<(Vec<u32>, Vec<u8>)>,
+    used: u64,
+}
+
+/// Most sequences kept in host memory (`OCAK_PARK_SEQS`, default 4; 0 turns parking off).
+fn park_max() -> usize {
+    std::env::var("OCAK_PARK_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
+}
+
+/// Shortest sequence worth parking (`OCAK_PARK_MIN`, default 256 tokens): a shorter one costs little to evaluate again.
+fn park_min() -> usize {
+    std::env::var("OCAK_PARK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
+}
+
+/// Tokens of `prompt` a sequence can resume from: its whole live sequence when the prompt extends it, else its turn-start
+/// snapshot when the prompt extends that (both at most `limit`, so one token is left to evaluate).
+fn resume_len(live: &[u32], snap: Option<&(Vec<u32>, Vec<u8>)>, prompt: &[u32], limit: usize) -> usize {
+    let extends = |t: &[u32]| !t.is_empty() && t.len() <= limit && prompt[..t.len()] == *t;
+    if extends(live) {
+        live.len()
+    } else {
+        snap.map_or(0, |(t, _)| if extends(t) { t.len() } else { 0 })
+    }
+}
+
 /// Shortest prefix (tokens before the final turn) worth a turn-start snapshot (`linear_snap_point`).
 fn linear_snap_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -3683,9 +3735,88 @@ impl NativeEngine {
         (k >= linear_snap_min() && k > cache_n && k + 1 < tokens.len()).then_some(k)
     }
 
+    /// Parks the live sequence (if it is worth keeping) and brings back a parked one that `tokens` extend further than
+    /// the live one, so `match_prefix_for_prompt` then resumes from it as from the live state.
+    fn swap_in_parked(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
+        if park_max() == 0 || !self.exec.supports_hybrid_slots() {
+            return Ok(());
+        }
+        let limit = tokens.len().saturating_sub(1);
+        let live_n = resume_len(&self.linear_cached, self.linear_snap.as_ref(), tokens, limit);
+        let best = self
+            .parked
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (resume_len(&p.tokens, p.snap.as_ref(), tokens, limit), i))
+            .max()
+            .filter(|&(n, _)| n > live_n);
+        if best.is_none() && live_n > 0 {
+            return Ok(());
+        }
+        // The prompt does not continue the live sequence: it is about to be overwritten. The parked one to resume
+        // leaves the list first, so parking the live one cannot evict it.
+        let resume = best.map(|(_, i)| self.parked.remove(i));
+        self.park_live()?;
+        if let Some(p) = resume {
+            if self.exec.unpark_sequence(p.id)? {
+                eprintln!("ocak: resumed a parked {}-token sequence from host memory", p.len);
+                self.linear_cached = p.tokens;
+                self.linear_snap = p.snap;
+            } else {
+                self.linear_cached.clear();
+                self.linear_snap = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies the live sequence into host memory (dropping the least recently used parked one past `OCAK_PARK_SEQS`).
+    fn park_live(&mut self) -> Result<(), EngineError> {
+        let len = self.linear_cached.len().max(self.linear_snap.as_ref().map_or(0, |(t, _)| t.len()));
+        if park_max() == 0 || !self.exec.supports_hybrid_slots() || len < park_min() {
+            return Ok(());
+        }
+        let tokens = std::mem::take(&mut self.linear_cached);
+        let snap = self.linear_snap.take();
+        self.park_clock += 1;
+        if let Some(p) = self
+            .parked
+            .iter_mut()
+            .find(|p| p.tokens == tokens && p.snap.as_ref().map(|s| &s.0) == snap.as_ref().map(|s| &s.0))
+        {
+            p.used = self.park_clock;
+            return Ok(());
+        }
+        while self.parked.len() >= park_max() {
+            let Some(i) = self.parked.iter().enumerate().min_by_key(|(_, p)| p.used).map(|(i, _)| i) else {
+                break;
+            };
+            let old = self.parked.remove(i);
+            self.exec.drop_parked(old.id);
+        }
+        let id = self.park_next;
+        self.park_next += 1;
+        if self.exec.park_sequence(id, len)? {
+            self.parked.push(ParkedSeq {
+                id,
+                len,
+                tokens,
+                snap,
+                used: self.park_clock,
+            });
+            eprintln!(
+                "ocak: parked a {len}-token sequence in host memory ({} parked, {} MiB)",
+                self.parked.len(),
+                self.exec.parked_bytes() >> 20
+            );
+        }
+        Ok(())
+    }
+
     fn match_prefix_for_prompt(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
         let hybrid = self.cfg.is_hybrid;
         if hybrid && !self.rec_ok {
+            self.swap_in_parked(tokens)?;
             let cached = std::mem::take(&mut self.linear_cached);
             let snap = self.linear_snap.take();
             let limit = tokens.len().saturating_sub(1);
@@ -4816,6 +4947,90 @@ mod tests {
         multi_slot_matches_solo(&model, &prompts, 2048, 256);
     }
 
+    /// Qwen4 (`qwen4exp`) slots through the engine (`open_slot` / `step_slots`, as the server runs concurrent requests)
+    /// must produce the tokens of solo runs. Needs `OCAK_QWEN4_TEST_MODEL`.
+    #[test]
+    #[ignore = "needs a Qwen4 GGUF"]
+    fn qwen4_multi_slot_matches_solo_generate() {
+        let Ok(model) = std::env::var("OCAK_QWEN4_TEST_MODEL") else {
+            return;
+        };
+        let chat = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let prompts = [chat("Count to 2."), chat("Count to 3."), chat("Count to 4.")];
+        multi_slot_matches_solo(&model, &prompts, 4096, 512);
+    }
+
+    /// Like the server with a request arriving while another streams: the second prompt is evaluated in chunks between
+    /// the first slot's decode steps (`begin_slot_chunked` / `advance_prefill`); both must match their solo runs.
+    #[test]
+    #[ignore = "needs a Qwen4 GGUF"]
+    fn qwen4_chunked_slot_matches_solo_generate() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let Ok(model) = std::env::var("OCAK_QWEN4_TEST_MODEL") else {
+            return;
+        };
+        let chat = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let prompts = [chat("Count to 2."), chat("Count to 4."), chat("Count to 3.")];
+        let mk = |p: &str| GenRequest {
+            prompt: p.to_string().into(),
+            parse_special: true,
+            max_tokens: 24,
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let opts = EngineOptions {
+            backend: BackendKind::Vulkan,
+            max_ctx: 4096,
+            kv_pages: 512,
+        };
+        let mut eng = NativeEngine::load(&model, opts).unwrap();
+        eng.set_prompt_lookup(false);
+        let want: Vec<Vec<u32>> = prompts
+            .iter()
+            .map(|p| {
+                eng.clear_kv();
+                eng.generate(&mk(p), |_, _| true).unwrap().tokens
+            })
+            .collect();
+        eng.clear_kv();
+        // Two slots decode together while the third prompt is evaluated in chunks between their steps.
+        let mut live = vec![eng.open_slot(mk(&prompts[0])).unwrap(), eng.open_slot(mk(&prompts[1])).unwrap()];
+        let mut ids = vec![0usize, 1];
+        let mut pending = Some(eng.begin_slot_chunked(mk(&prompts[2])).unwrap());
+        let mut got: Vec<Option<Vec<u32>>> = vec![None, None, None];
+        while !live.is_empty() || pending.is_some() {
+            if !live.is_empty() {
+                let fin = eng.step_slots(&mut live, |_, _, _| true).unwrap();
+                for i in (0..fin.len()).rev() {
+                    if fin[i] {
+                        got[ids.remove(i)] = Some(eng.close_slot(live.remove(i)).tokens);
+                    }
+                }
+            }
+            if let Some(mut p) = pending.take() {
+                if eng.advance_prefill(&mut p, 4).unwrap() {
+                    live.push(eng.finish_slot(p).unwrap());
+                    ids.push(2);
+                } else {
+                    pending = Some(p);
+                }
+            }
+        }
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(got[i].as_ref(), Some(w), "slot {i} differs from its solo run");
+        }
+    }
+
     /// Gemma 4 decodes several slots as one batch through its batched layer loop: prompts past the
     /// sliding window (512 on E2B/E4B) and long enough for split-K attention must still match solo runs.
     #[test]
@@ -4856,7 +5071,7 @@ mod tests {
         };
         let mk = |p: &str| GenRequest {
             prompt: p.to_string().into(),
-            parse_special: false,
+            parse_special: p.contains("<|im_start|>"),
             max_tokens: 24,
             sampler: SamplerParams {
                 temperature: 0.0,

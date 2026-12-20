@@ -83,7 +83,9 @@ one state per request instead, for the next chat turn to resume from: Qwen4 and 
 prompt's final `<|im_start|>` turn (the next turn re-renders the generation header) once the text before it reaches
 `OCAK_LINEAR_SNAP_MIN` tokens, Inkling and NemoChonk at the end of
 the prompt (`[/INST]` prompts are a prefix of the next turn's). Xing's per-position KV resumes any common prefix of the
-previous sequence.
+previous sequence. Qwen4 also parks up to `OCAK_PARK_SEQS` earlier sequences in host memory (their whole caches and
+state, with their resume points): a request that cannot continue the live sequence parks it first, and one that extends
+a parked sequence copies it back, so an agent's side requests or a switch between chats do not cost a full prefill.
 
 With `OCAK_KV_CACHE_FILE`, cached prefixes are written to disk when the model is unloaded
 (8-bit compressed, tagged with the model file and KV layout) and restored on the next matching

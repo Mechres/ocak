@@ -141,7 +141,7 @@ struct PleHash {
     vocab: Vec<u64>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct State {
     pub(crate) conv: Vec<Vec<f32>>,
     pub(crate) ssm: Vec<Vec<f32>>,
@@ -1504,6 +1504,10 @@ impl Qwen4Exec {
     }
 
     /// Exchanges the CPU-side sequence state with `other` (multi-slot decode keeps one per sequence).
+    pub(crate) fn state_clone(&self) -> State {
+        self.st.clone()
+    }
+
     pub(crate) fn swap_state(&mut self, other: &mut State) {
         std::mem::swap(&mut self.st, other);
     }

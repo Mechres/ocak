@@ -234,6 +234,20 @@ pub trait Executor: Send {
     }
     /// Releases slot `id`'s recurrent state.
     fn slot_state_free(&mut self, _id: usize) {}
+    /// Copies the working sequence's first `len` positions (caches and recurrent state) into host memory under `id`, so
+    /// another request can use the working state and this one resume later; false when unsupported or out of memory.
+    fn park_sequence(&mut self, _id: usize, _len: usize) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    /// Copies parked sequence `id` back into the working state and frees it; false when there is none.
+    fn unpark_sequence(&mut self, _id: usize) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    fn drop_parked(&mut self, _id: usize) {}
+    /// Host memory the parked sequences take.
+    fn parked_bytes(&self) -> u64 {
+        0
+    }
     /// Whether `forward_multi_slot` can decode hybrid models (needs `slot_state_*`).
     fn supports_hybrid_slots(&self) -> bool {
         false

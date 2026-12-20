@@ -329,6 +329,8 @@ pub struct Qwen4VkExec {
     n_vocab: usize,
     /// Multi-slot sequence states by slot id (`slot_state_alloc`).
     slots: Vec<Option<SeqSet>>,
+    /// Finished sequences parked in host memory by the engine (`park_sequence`): the valid length and a copy of the set.
+    parked: Vec<Option<(usize, SeqSet)>>,
     /// Whether the working sequence's buffers are in GTT (a slot's set swapped in).
     seq_gtt: bool,
     /// Rows of the multi-slot step being recorded (empty: the chunk is consecutive tokens of the working sequence).
@@ -1123,6 +1125,7 @@ impl Qwen4VkExec {
             ple_conv: (ple_kern as u32, ple_dil as u32),
             n_vocab,
             slots: Vec::new(),
+            parked: Vec::new(),
             seq_gtt: false,
             rows: Vec::new(),
             row_scratch: Vec::new(),
@@ -1360,6 +1363,43 @@ impl Qwen4VkExec {
         swap(&mut self.seq_gtt, &mut s.gtt);
         self.cpu.swap_state(&mut s.cpu);
         self.pending_mtp_warm.clear();
+    }
+
+    /// Copies the working sequence's state into `set` (`to_set`) or back, each buffer up to the smaller of the two sizes:
+    /// every cache is indexed by position, so a set sized for fewer tokens holds their prefix.
+    fn copy_seq(&self, set: &SeqSet, to_set: bool) -> Result<(), EngineError> {
+        let mut rec = self.ctx.try_begin().map_err(be)?;
+        let mut cp = |work: &Buffer, other: &Buffer| {
+            let n = work.size().min(other.size());
+            if to_set {
+                rec.copy_buf_region(work, 0, other, 0, n);
+            } else {
+                rec.copy_buf_region(other, 0, work, 0, n);
+            }
+        };
+        let (mut fi, mut li) = (0, 0);
+        for l in &self.layers {
+            match &l.mixer {
+                GMixer::Full { kv, idx, .. } => {
+                    let f = &set.full[fi];
+                    fi += 1;
+                    cp(kv, &f.0);
+                    if let (Some(ix), Some((raw, pooled))) = (idx.as_ref(), f.1.as_ref()) {
+                        cp(&ix.raw, raw);
+                        cp(&ix.pooled, pooled);
+                    }
+                }
+                GMixer::Linear { conv_state, ssm_state, .. } => {
+                    let x = &set.lin[li];
+                    li += 1;
+                    cp(conv_state, &x.0);
+                    cp(ssm_state, &x.1);
+                }
+            }
+        }
+        cp(&self.b.pos3_all, &set.pos3_all);
+        cp(&self.b.ple_hist, &set.ple_hist);
+        rec.finish_and_wait().map_err(be)
     }
 
     /// A fresh (zeroed) sequence state for `cap` tokens, in VRAM or else in GTT.
@@ -3393,6 +3433,57 @@ impl Executor for Qwen4VkExec {
 
     fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
         self.slot_state_save(id)
+    }
+
+    fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
+        if len == 0 || len > self.cap {
+            return Ok(false);
+        }
+        let Ok(mut set) = self.new_seq_in(len.next_multiple_of(16), true) else {
+            return Ok(false);
+        };
+        self.copy_seq(&set, true)?;
+        set.cpu = self.cpu.state_clone();
+        if self.parked.len() <= id {
+            self.parked.resize_with(id + 1, || None);
+        }
+        self.parked[id] = Some((len, set));
+        Ok(true)
+    }
+
+    fn unpark_sequence(&mut self, id: usize) -> Result<bool, EngineError> {
+        let Some((len, set)) = self.parked.get_mut(id).and_then(Option::take) else {
+            return Ok(false);
+        };
+        self.ensure_cap(len + 1)?;
+        self.copy_seq(&set, false)?;
+        let mut cpu = set.cpu;
+        self.cpu.swap_state(&mut cpu);
+        self.pending_mtp_warm.clear();
+        Ok(true)
+    }
+
+    fn drop_parked(&mut self, id: usize) {
+        if let Some(p) = self.parked.get_mut(id) {
+            *p = None;
+        }
+    }
+
+    fn parked_bytes(&self) -> u64 {
+        self.parked
+            .iter()
+            .flatten()
+            .map(|(_, s)| {
+                let b = |x: &Buffer| x.size();
+                s.full
+                    .iter()
+                    .map(|(kv, ix)| b(kv) + ix.as_ref().map_or(0, |(r, p)| b(r) + b(p)))
+                    .chain(s.lin.iter().map(|(c, m)| b(c) + b(m)))
+                    .sum::<u64>()
+                    + b(&s.pos3_all)
+                    + b(&s.ple_hist)
+            })
+            .sum()
     }
 
     fn slot_state_free(&mut self, id: usize) {
