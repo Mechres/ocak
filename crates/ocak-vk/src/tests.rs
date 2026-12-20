@@ -518,7 +518,7 @@ fn vk_matvec_batch_matches_single_bitwise() {
     c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
     let ya = c.create_device_buffer((13 * m * 4) as u64).unwrap();
     let yb = c.create_device_buffer((13 * m * 4) as u64).unwrap();
-    for (wt, nb) in [WType::Q4K, WType::Q6K, WType::Q8_0, WType::IQ2S, WType::Q2K]
+    for (wt, nb) in [WType::Q4K, WType::Q6K, WType::Q8_0, WType::IQ2S, WType::Q2K, WType::PTQ1_0]
         .into_iter()
         .flat_map(|wt| [(wt, 3usize), (wt, 13)])
         .filter(|&(wt, nb)| nb <= 8 || wt != WType::Q8_0)
@@ -1573,6 +1573,7 @@ fn vk_small_batch_bench() {
         WType::Q8_0,
         WType::IQ4NL,
         WType::NVFP4,
+        WType::PTQ1_0,
     ] {
         let rb = wt.row_bytes(k as u32) as usize;
         let raw: Vec<u8> = (0..m * rb).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8 & 0x3F).collect();
@@ -1755,6 +1756,7 @@ fn vk_qmm_grouped_matches_qmv() {
         WType::IQ4NL,
         WType::Q8_0,
         WType::NVFP4,
+        WType::PTQ1_0,
         WType::Q6K,
         WType::IQ2S,
         WType::IQ2XXS,
@@ -2275,11 +2277,25 @@ fn vk_qmv_int8_matches_classic() {
         WType::IQ1S,
         WType::IQ1M,
         WType::NVFP4,
+        WType::PTQ1_0,
         WType::Q5_0,
         WType::Q4_0,
     ] {
         let rb = wt.row_bytes(k as u32) as usize;
-        let raw: Vec<u8> = (0..m * rb).map(|_| next_u8() & 0x3F).collect();
+        let raw: Vec<u8> = if wt == WType::PTQ1_0 {
+            (0..m * rb)
+                .map(|i| {
+                    let v = next_u8();
+                    if (i % rb) % 28 < 26 {
+                        v
+                    } else {
+                        v & 0x3F
+                    }
+                })
+                .collect()
+        } else {
+            (0..m * rb).map(|_| next_u8() & 0x3F).collect()
+        };
         let bw = c.create_device_buffer(raw.len() as u64).unwrap();
         c.upload(&bw, 0, &raw).unwrap();
         for batch in [1usize, 3, 8] {
