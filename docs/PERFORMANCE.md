@@ -326,6 +326,12 @@ Qwen3-30B-A3B on the 12 GB card gave several different greedy continuations over
 
 ## Open ideas (not tried yet)
 
+- Qwen4: lend expert-cache VRAM to the prefill scratch. A bigger chunk (`OCAK_QWEN4_PB=3072`) makes long prompts
+  13-33% faster (fewer passes over the host-resident experts) but its scratch permanently takes ~830 MiB of expert
+  cache, so chat decode drops ~5% (measured, see `OCAK_QWEN4_PB` in CONFIGURATION.md). Allocating the big scratch only
+  for a long prompt (re-plan the cache smaller, prefill, re-plan back) would keep both; it needs the ~50 chunk-sized
+  `Bufs` reallocated per long prompt and the per-sequence padding (`cap + pb`) sized for the largest chunk.
+
 - MTP prompt warmup still downloads all prompt hidden states (one ~10 MB read) before the
   batched warmup; reading the last 255 rows from the GPU buffer directly would save a few ms.
 
