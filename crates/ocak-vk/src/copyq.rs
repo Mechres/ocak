@@ -133,6 +133,12 @@ impl VkContext {
     /// Submits `copies` (src, dst, bytes; offset 0) on the copy queue once main sync point `wait_main` is reached (0:
     /// right away). Returns the copy point a main-queue submission waits for (`set_submit_sync`).
     pub fn copy_async(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64) -> Result<u64, VkError> {
+        self.copy_async_groups(copies, wait_main, copyq_groups())
+    }
+
+    /// `copy_async` with the shader copy's workgroup count given (0 = driver copy). `ocak hw --measure` uses it to
+    /// time host-memory reads at full width, which is the rate kernels reading host-resident weights get.
+    pub fn copy_async_groups(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64, groups: u32) -> Result<u64, VkError> {
         let q = self.copyq.as_ref().expect("copy queue");
         let dev = &self.device;
         unsafe {
@@ -165,7 +171,6 @@ impl VkContext {
             // full PCIe speed (driver copy or 8+ workgroups: ~28 GB/s on an RX 6700 XT) the host reads slow the main
             // queue's kernels about as much as the overlap saves; 3 workgroups (~14 GB/s) keep pace with a 1024-token
             // prefill chunk's compute and leave it mostly alone (Qwen4 2K-token prefill 653 -> 841 tok/s).
-            let groups = copyq_groups();
             for &(s, d, n) in copies {
                 if n == 0 {
                     continue;

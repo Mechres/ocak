@@ -25,6 +25,7 @@ Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
 | Command | Purpose |
 | :--- | :--- |
 | `ocak hw` | GPU / CPU / Vulkan / HIP telemetry and capabilities |
+| `ocak hw --measure` | Adds copy rates on the selected Vulkan device: host to VRAM and back, VRAM to VRAM, the copy queue at full width and at the narrow width prefill overlap uses. Host-memory reads bound every model that does not fit in VRAM (host layers, expert-cache fills, host-resident experts), so a low host figure explains slow offloaded decode: a PCIe 4.0 x16 card reads ~28 GB/s, 3.0 x16 or 4.0 x8 ~14, a chipset or x4 slot less. Run it with the GPU otherwise idle. RX 6700 XT: 28.3 / 28.2 / 152 / 28.3 / 14.3 GB/s. |
 | `ocak inspect` | List models in the models directory with architecture, size and quant types |
 | `ocak run --model M --prompt P` | Generate from a raw prompt (`--max-tokens`, `--temp`, `--max-ctx`, `--backend`) |
 | `ocak bench` | Prefill / decode throughput of every local model as a Markdown table (`--filter`, `--prompt-tokens`, `--decode-tokens`, `--backend`) |

@@ -38,7 +38,11 @@ mod hf;
 #[derive(Subcommand)]
 enum Cmd {
     /// Print live GPU/CPU/Vulkan/HIP hardware telemetry
-    Hw,
+    Hw {
+        /// Also time host<->GPU and on-GPU copies on the selected Vulkan device (about 2 s, 768 MiB of memory)
+        #[arg(long)]
+        measure: bool,
+    },
     /// Inspect local GGUF models, .digest SHA-256 cache, and models-preset.ini
     Inspect {
         #[arg(long, env = "OCAK_MODELS_DIR")]
@@ -226,9 +230,58 @@ fn main() -> Result<()> {
         .block_on(async_main(cli))
 }
 
+/// `ocak hw --measure`: copy rates on the selected Vulkan device. Host-memory reads bound every model whose weights
+/// do not fit in VRAM (spilled layers, the expert cache's fills, GTT-resident experts), so a slow figure here
+/// (PCIe link trained below its width or generation, a card in a chipset slot) explains slow offloaded decode.
+fn measure_bandwidth() -> Result<()> {
+    use ocak_vk::{Buffer, VkContext, VkError};
+    const MIB: u64 = 1 << 20;
+    let bytes = 256 * MIB;
+    let ctx = VkContext::new_light()?;
+    let host = ctx.create_gtt_buffer(bytes)?;
+    let a = ctx.create_device_buffer(bytes)?;
+    let b = ctx.create_device_buffer(bytes)?;
+    // Best of five after a warm-up run: the figure is the link's rate, not the scheduler's noise.
+    let best = |f: &dyn Fn() -> Result<(), VkError>| -> Result<f64> {
+        f()?;
+        let mut t_best = f64::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            f()?;
+            t_best = t_best.min(t.elapsed().as_secs_f64());
+        }
+        Ok(bytes as f64 / t_best / 1e9)
+    };
+    let copy = |src: &Buffer, dst: &Buffer| -> Result<(), VkError> {
+        let mut r = ctx.begin();
+        r.copy_buf_region(src, 0, dst, 0, bytes);
+        r.finish_and_wait()
+    };
+    println!("Bandwidth on {} (256 MiB copies, best of 5):", ctx.device_name());
+    println!("  host -> VRAM, main queue      : {:6.1} GB/s", best(&|| copy(&host, &a))?);
+    println!("  VRAM -> host, main queue      : {:6.1} GB/s", best(&|| copy(&a, &host))?);
+    println!("  VRAM -> VRAM                  : {:6.1} GB/s", best(&|| copy(&a, &b))?);
+    if ctx.has_copy_queue() {
+        let on_copyq = |groups: Option<u32>| -> Result<(), VkError> {
+            let c = [(&host, &a, bytes)];
+            let v = match groups {
+                Some(g) => ctx.copy_async_groups(&c, 0, g)?,
+                None => ctx.copy_async(&c, 0)?,
+            };
+            ctx.wait_copy(v)
+        };
+        println!("  host -> VRAM, copy queue      : {:6.1} GB/s", best(&|| on_copyq(Some(0)))?);
+        println!("  host reads by a shader (wide) : {:6.1} GB/s", best(&|| on_copyq(Some(64)))?);
+        println!("  prefill-overlap copy (narrow) : {:6.1} GB/s", best(&|| on_copyq(None))?);
+    } else {
+        println!("  (no separate copy queue: prefill copies do not overlap compute on this device)");
+    }
+    Ok(())
+}
+
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.cmd {
-        Cmd::Hw => {
+        Cmd::Hw { measure } => {
             let cpu = cpu_info();
             let mem = host_memory();
             println!(
@@ -296,6 +349,11 @@ async fn async_main(cli: Cli) -> Result<()> {
             println!("HIP runtime: available={} ({})", hip.available, hip.detail);
             let strata = StrataBridge::probe();
             println!("Strata: binary_present={} ({})", strata.binary_present, strata.root.display());
+            if measure {
+                if let Err(e) = measure_bandwidth() {
+                    println!("Bandwidth: could not measure ({e})");
+                }
+            }
         }
         Cmd::Inspect { models_dir, extra_dir } => {
             let models_dir = models_dir.unwrap_or_else(default_models_dir);

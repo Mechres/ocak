@@ -22,7 +22,7 @@ body:
   - type: textarea
     id: hw
     attributes:
-      label: "`ocak hw` output"
+      label: "`ocak hw --measure` output"
       render: text
     validations:
       required: true
