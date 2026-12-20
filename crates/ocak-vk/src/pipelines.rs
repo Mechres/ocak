@@ -72,6 +72,7 @@ pub(crate) struct Pipelines {
     pub(crate) ssm_conv_silu_d3: PipelineBundle,
     pub(crate) mamba2_conv: PipelineBundle,
     pub(crate) mamba2_scan: PipelineBundle,
+    pub(crate) mamba2_scan_tok: PipelineBundle,
     pub(crate) deltanet_step: PipelineBundle,
     pub(crate) deltanet_step_128: PipelineBundle,
     pub(crate) deltanet_chunk_128: PipelineBundle,
@@ -238,6 +239,7 @@ impl Pipelines {
             &self.ssm_conv_silu_d3,
             &self.mamba2_conv,
             &self.mamba2_scan,
+            &self.mamba2_scan_tok,
             &self.deltanet_step,
             &self.deltanet_step_128,
             &self.deltanet_chunk_128,
@@ -552,6 +554,12 @@ impl Pipelines {
             )?,
             mamba2_conv: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mamba2_conv.spv")), "mamba2_conv", 5, 20)?,
             mamba2_scan: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mamba2_scan.spv")), "mamba2_scan", 7, 32)?,
+            mamba2_scan_tok: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/mamba2_scan_tok.spv")),
+                "mamba2_scan_tok",
+                7,
+                32,
+            )?,
             deltanet_step: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/deltanet_step.spv")),
                 "deltanet_step",

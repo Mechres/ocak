@@ -940,8 +940,10 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// Mamba2 selective scan with the `D` skip and the `silu(z)` gate (Nemotron-H), one workgroup per head over
-    /// `batch` tokens. `xbc`: conv output rows `x | B | C` (stride `conv_ch`); `zxd`: fused in_proj rows (stride
+    /// Mamba2 selective scan with the `D` skip and the `silu(z)` gate (Nemotron-H) over `batch` tokens.
+    /// Small batches (or `head_dim` not a multiple of 16) use `mamba2_scan_tok` (32 lanes/row, no LDS or barriers);
+    /// prefill batches use `mamba2_scan` (16 lanes/row, 16-token LDS staging).
+    /// `xbc`: conv output rows `x | B | C` (stride `conv_ch`); `zxd`: fused in_proj rows (stride
     /// `in_w`, z at 0, dt at `d_inner + conv_ch`); `state`: `[n_head][head_dim][d_state]`; `y`: rows of `d_inner`.
     #[allow(clippy::too_many_arguments)]
     pub fn mamba2_scan(
@@ -967,11 +969,16 @@ impl<'a> Recorder<'a> {
             "mamba2_scan: head_dim {head_dim} > 64 or d_state {d_state} unsupported"
         );
         let pc = [d_inner, conv_ch, in_w, n_head, n_group, d_state, head_dim, batch];
+        let (pipe, gx) = if batch < 16 || !head_dim.is_multiple_of(16) {
+            (&self.ctx.pipelines.mamba2_scan_tok, d_inner.div_ceil(8))
+        } else {
+            (&self.ctx.pipelines.mamba2_scan, d_inner / 16)
+        };
         self.dispatch_raw(
-            &self.ctx.pipelines.mamba2_scan,
+            pipe,
             &[xbc.buf, zxd.buf, dt_b.buf, a.buf, d.buf, state.buf, y.buf],
             bytemuck::cast_slice(&pc),
-            n_head,
+            gx,
             1,
             1,
         );

@@ -1,0 +1,74 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Mamba2 selective scan over small `batch`, gated output (Nemotron-H):
+//   dt' = softplus(dt[h] + dt_b[h]), dA = exp(dt' * A[h])
+//   s[p, n] = s[p, n] * dA + B[g, n] * x[h, p] * dt'
+//   y[h, p] = (sum_n s[p, n] * C[g, n] + D[h] * x[h, p]) * silu(z[h, p])
+// Each 32-lane cluster owns one state row `row = h * head_dim + p` in registers (coalesced
+// lane + 32 * r access to state, B and C), with no shared memory and no workgroup barriers.
+// 8 rows per 256-thread workgroup. Requires d_state <= 128.
+#define RPW 8u
+#define MAXR 4u
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer XBC { float xbc[]; };
+layout(set = 0, binding = 1) readonly buffer ZXD { float zxd[]; };
+layout(set = 0, binding = 2) readonly buffer DTB { float dt_b[]; };
+layout(set = 0, binding = 3) readonly buffer AA { float a[]; };
+layout(set = 0, binding = 4) readonly buffer DD { float d[]; };
+layout(set = 0, binding = 5) buffer ST { float st[]; };
+layout(set = 0, binding = 6) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint d_inner;
+    uint conv_ch;
+    uint in_w;
+    uint n_head;
+    uint n_group;
+    uint d_state;
+    uint head_dim;
+    uint batch;
+} pc;
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row = gl_WorkGroupID.x * RPW + (gl_LocalInvocationID.x >> 5);
+    // Whole 32-lane clusters exit together, keeping subgroupClusteredAdd uniform.
+    if (row >= pc.d_inner) return;
+    uint h = row / pc.head_dim;
+    uint g = h / (pc.n_head / pc.n_group);
+    uint sbase = row * pc.d_state;
+    uint b_off = pc.d_inner + g * pc.d_state;
+    uint c_off = pc.d_inner + (pc.n_group + g) * pc.d_state;
+    uint dt_off = pc.d_inner + pc.conv_ch + h;
+    float s[MAXR];
+    for (uint r = 0u; r < MAXR; r++) {
+        uint n = lane + 32u * r;
+        s[r] = (n < pc.d_state) ? st[sbase + n] : 0.0;
+    }
+    float A = a[h];
+    float Dh = d[h];
+    float dtb = dt_b[h];
+    for (uint t = 0u; t < pc.batch; t++) {
+        uint xb = t * pc.conv_ch;
+        float dtv = zxd[t * pc.in_w + dt_off] + dtb;
+        float dts = dtv > 20.0 ? dtv : log(1.0 + exp(dtv));
+        float dA = exp(dts * A);
+        float xv = xbc[xb + row];
+        float coef = xv * dts;
+        float acc = 0.0;
+        for (uint r = 0u; r < MAXR; r++) {
+            uint n = lane + 32u * r;
+            if (n < pc.d_state) {
+                s[r] = s[r] * dA + xbc[xb + b_off + n] * coef;
+                acc += s[r] * xbc[xb + c_off + n];
+            }
+        }
+        acc = subgroupClusteredAdd(acc, 32u);
+        if (lane == 0u) {
+            float z = zxd[t * pc.in_w + row];
+            y[t * pc.d_inner + row] = (acc + Dh * xv) * (z / (1.0 + exp(-z)));
+        }
+    }
+    for (uint r = 0u; r < MAXR; r++) {
+        uint n = lane + 32u * r;
+        if (n < pc.d_state) st[sbase + n] = s[r];
+    }
+}

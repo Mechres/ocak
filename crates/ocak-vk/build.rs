@@ -49,6 +49,7 @@ fn main() {
         "ssm_conv_silu",
         "mamba2_conv",
         "mamba2_scan",
+        "mamba2_scan_tok",
         "deltanet_step",
         "deltanet_step_tok",
         "gdp_step",
