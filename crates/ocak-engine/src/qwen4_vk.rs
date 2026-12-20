@@ -17,6 +17,24 @@ fn defer_barriers() -> bool {
     *V.get_or_init(|| std::env::var("OCAK_QWEN4_DEFER").map_or(true, |v| v != "0"))
 }
 
+/// Whether to use dense prefill attention for a sequence ending at `pos`: always with
+/// `OCAK_QWEN4_DENSE`, and up to `OCAK_QWEN4_DENSE_MAX=N` tokens otherwise (the sparse indexer path is
+/// slower for short prompts but scales to long contexts).
+fn dense_attention(pos: usize) -> bool {
+    if std::env::var_os("OCAK_QWEN4_DENSE").is_some() {
+        return true;
+    }
+    std::env::var("OCAK_QWEN4_DENSE_MAX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|m| pos <= m)
+}
+
+/// Whether host-resident expert layers skip staging copies and are read directly by the GPU.
+fn no_stage() -> bool {
+    std::env::var("OCAK_QWEN4_NO_STAGE").is_ok_and(|v| v != "0")
+}
+
 /// Main-queue sync points reserved for one prefill chunk (`run_inputs`): on drop, the ones never submitted (early
 /// exit, error) are signaled from the host so no copy waits on them forever.
 struct MainPoints<'a>(&'a Arc<VkContext>, u64, bool);
@@ -626,8 +644,15 @@ impl PlanInputs {
             } else {
                 0
             };
+            // Cap on a host layer's VRAM expert-cache slots: a smaller cache leaves VRAM for more resident layers
+            // (prefill is dominated by resident layers, decode by cache hits). `OCAK_QWEN4_CACHE_SLOTS=N`.
+            let cap = std::env::var("OCAK_QWEN4_CACHE_SLOTS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(128)
+                .min(128);
             (!self.cache_off && vram_budget < self.lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots >= self.min_slots)
-                .then(|| slots.min(128))
+                .then(|| slots.min(cap))
         };
         let mut place = vec![Place::Cpu; n_l];
         match cached_plan {
@@ -728,6 +753,7 @@ impl Qwen4VkExec {
         let (mtp_base_vram, mtp_gtt) = mtp_file.as_ref().map_or((0, 0), |m| mtp_memory(m, 0));
         let mtp_kv_fixed = if mtp_file.is_some() { mtp_cap0 as u64 * MTP_KV_PER_TOK } else { 0 };
         let mtp_vram = mtp_base_vram + mtp_kv_fixed;
+        let ns = no_stage();
         // VRAM left for routed experts when the caches hold `cap` tokens: free VRAM at load minus the dense weights,
         // scratch, one staging layer, the KV/indexer caches for `cap`, the MTP head's fixed-window caches and a margin.
         let vk_vram = ctx.vram_bytes();
@@ -740,7 +766,8 @@ impl Qwen4VkExec {
                 (_, Some(t)) if t.is_apu() => Box::new(|_| 0),
                 (Some(p), Some(t)) => {
                     let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
-                    let fixed = (512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + mtp_vram;
+                    let resident = p.min_resident() - if ns { p.expert_layer } else { 0 };
+                    let fixed = (512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + resident + mtp_vram;
                     let page = p.page_bytes;
                     Box::new(move |c| free.saturating_sub(fixed + (c as u64 / 16 + 1) * page))
                 }
@@ -754,7 +781,8 @@ impl Qwen4VkExec {
                         Some(f) => (f, 512u64 << 20),
                         None => (vk_vram.saturating_sub(768 << 20), 256 << 20),
                     };
-                    let fixed = margin + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + mtp_vram;
+                    let resident = p.min_resident() - if ns { p.expert_layer } else { 0 };
+                    let fixed = margin + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + resident + mtp_vram;
                     let page = p.page_bytes;
                     Box::new(move |c| free.saturating_sub(fixed + (c as u64 / 16 + 1) * page))
                 }
@@ -763,9 +791,13 @@ impl Qwen4VkExec {
         };
         // The second staging set (prefill copy overlap) comes out of the expert budget, needed only when some experts
         // end up in host memory.
-        let stage2_bytes = match &plan {
-            Some(p) if crate::qwen4_exec::qwen4_stage_overlap() && ctx.has_copy_queue() => p.expert_layer,
-            _ => 0,
+        let stage2_bytes = if ns {
+            0
+        } else {
+            match &plan {
+                Some(p) if crate::qwen4_exec::qwen4_stage_overlap() && ctx.has_copy_queue() => p.expert_layer,
+                _ => 0,
+            }
         };
         // Near max context the budget can be smaller than the set: then there is none and the experts keep what is left.
         let raw: Arc<dyn Fn(usize) -> u64 + Send + Sync> = Arc::from(budget_for);
@@ -1057,13 +1089,13 @@ impl Qwen4VkExec {
             logits: z(n_vocab)?,
             pt: pt_buf,
         };
-        let stage = if n_gtt > 0 {
+        let stage = if n_gtt > 0 && !no_stage() {
             let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
             Some([mk(stage_max[0])?, mk(stage_max[1])?, mk(stage_max[2])?])
         } else {
             None
         };
-        let stage2 = if room2 && n_gtt > 0 && n_cpu == 0 {
+        let stage2 = if room2 && n_gtt > 0 && n_cpu == 0 && !no_stage() {
             let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
             Some([mk(stage_max[0])?, mk(stage_max[1])?, mk(stage_max[2])?])
         } else {
@@ -1635,11 +1667,13 @@ impl Qwen4VkExec {
         }
         // The staging buffers hold one host layer; a resident layer that moved to host memory may be larger.
         let mut need = [0u64; 3];
-        for (il, l) in self.layers.iter().enumerate() {
-            if l.exp.as_ref().is_some_and(|e| e.in_gtt) {
-                let f = &lw[il].ffn;
-                for (m, t) in need.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
-                    *m = (*m).max(t.info.n_bytes);
+        if !no_stage() {
+            for (il, l) in self.layers.iter().enumerate() {
+                if l.exp.as_ref().is_some_and(|e| e.in_gtt) {
+                    let f = &lw[il].ffn;
+                    for (m, t) in need.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
+                        *m = (*m).max(t.info.n_bytes);
+                    }
                 }
             }
         }
@@ -2314,8 +2348,9 @@ impl Qwen4VkExec {
         // Indexer: keep the raw/pooled key caches current; past ~2050 tokens also pick the blocks to attend.
         let (ih, idim, itop, kpool) = self.cpu.idx_params();
         let top_pool = (itop / kpool.max(1)) as u32;
-        let sparse =
-            idx.is_some() && pos0 + bt as usize > top_pool as usize * kpool + kpool - 1 && std::env::var("OCAK_QWEN4_DENSE").is_err();
+        let sparse = idx.is_some()
+            && pos0 + bt as usize > top_pool as usize * kpool + kpool - 1
+            && !dense_attention(pos0 + bt as usize);
         if let Some(ix) = idx {
             let (ihu, idu, kp) = (ih as u32, idim as u32, kpool as u32);
             Self::mm(rec, &ix.k_proj, 0, ix.k_proj.m, &b.mixed, &b.idx_k, bt);
@@ -2619,10 +2654,13 @@ impl Qwen4VkExec {
         rec.barrier();
         let (ih, idim, itop, kpool) = self.cpu.idx_params();
         let top_pool = (itop / kpool.max(1)) as u32;
-        let dense_env = std::env::var("OCAK_QWEN4_DENSE").is_ok();
         let sparse: Vec<bool> = rows
             .iter()
-            .map(|r| idx.is_some() && r.pos + 1 > top_pool as usize * kpool + kpool - 1 && !dense_env)
+            .map(|r| {
+                idx.is_some()
+                    && r.pos + 1 > top_pool as usize * kpool + kpool - 1
+                    && !dense_attention(r.pos + 1)
+            })
             .collect();
         let any_sparse = sparse.iter().any(|&x| x);
         if let Some(ix) = idx {
@@ -2798,21 +2836,28 @@ impl Qwen4VkExec {
         }
         let grouped = Self::grouped_for(e, bt);
         if grouped {
-            let (wg, wu, wd) = match (pre.or(self.stage.as_ref()), e.in_gtt) {
-                (Some(st), true) if pre.is_some() => (&st[0], &st[1], &st[2]),
-                (Some(st), true) => {
-                    rec.copy_buf_bytes(&e.gate.buf, &st[0], e.g_slice * n_exp as u64);
-                    rec.copy_buf_bytes(&e.up.buf, &st[1], e.u_slice * n_exp as u64);
-                    (&st[0], &st[1], &st[2])
+            let direct = no_stage();
+            let (wg, wu, wd) = if direct && e.in_gtt {
+                (&e.gate.buf, &e.up.buf, &e.down.buf)
+            } else {
+                match (pre.or(self.stage.as_ref()), e.in_gtt) {
+                    (Some(st), true) if pre.is_some() => (&st[0], &st[1], &st[2]),
+                    (Some(st), true) => {
+                        rec.copy_buf_bytes(&e.gate.buf, &st[0], e.g_slice * n_exp as u64);
+                        rec.copy_buf_bytes(&e.up.buf, &st[1], e.u_slice * n_exp as u64);
+                        (&st[0], &st[1], &st[2])
+                    }
+                    _ => (&e.gate.buf, &e.up.buf, &e.down.buf),
                 }
-                _ => (&e.gate.buf, &e.up.buf, &e.down.buf),
             };
             rec.moe_group(&b.top_ids, &b.moe_list, bt * n_used, n_exp, bt);
             rec.barrier();
             let list = Some(&b.moe_list);
             // Stage the down experts alongside the gate/up matmuls; the barrier after gate/up synchronises it.
             if let (Some(st), true, None) = (&self.stage, e.in_gtt, pre) {
-                rec.copy_buf_bytes(&e.down.buf, &st[2], e.d_slice * n_exp as u64);
+                if !direct {
+                    rec.copy_buf_bytes(&e.down.buf, &st[2], e.d_slice * n_exp as u64);
+                }
             }
             rec.qmm_grouped(
                 e.gate.ty, wg, 0, e.g_slice, &b.mixed, 0, ne, n_used, bt, &b.e_gate, 0, e.gate.k, e.gate.m, n_exp, list, bt,
@@ -3001,8 +3046,6 @@ impl Qwen4VkExec {
                 let e = self.cpu.begin_input(inp.hist_tok, row.pos, inp.rope);
                 self.cpu.swap_state(&mut set.cpu);
                 ple_embs.push(e?);
-            } else {
-                ple_embs.push(self.cpu.begin_input(inp.hist_tok, pos0 + i, inp.rope)?);
             }
             if inp.emb.len() != n {
                 return Err(EngineError::Unsupported("input embedding width does not match the model".into()));
@@ -3017,13 +3060,25 @@ impl Qwen4VkExec {
         self.chunk_rope0 = first;
         self.chunk_mrope = tokens.iter().enumerate().any(|(i, t)| t.rope != [(first + i as i64) as i32; 3]);
         let triples: Vec<i32> = tokens.iter().flat_map(|t| t.rope).collect();
+        // Prefill computes the PLE embeddings of the whole chunk in one parallel pass: the n-gram table reads are
+        // random and dominated by their latency, so overlapping all tokens beats one parallel region per token.
+        let batch_pe: Option<Vec<f32>> = if multi {
+            None
+        } else {
+            let hist: Vec<(u32, [i32; 3])> = tokens.iter().map(|inp| (inp.hist_tok, inp.rope)).collect();
+            self.cpu.begin_inputs_batch(&hist, pos0)?
+        };
         laps[0] = t_start.elapsed().as_secs_f64(); // CPU: PLE gather, embeddings
                                                    // Decode-sized chunks put their small inputs into the same command buffer; prefill chunks upload them first.
         let small = bt <= 4;
         let mut pe: Vec<f32> = Vec::new();
         if self.ple_layer.is_some() {
-            for e in &ple_embs {
-                pe.extend_from_slice(e.as_deref().unwrap_or(&[]));
+            if let Some(flat) = batch_pe {
+                pe = flat;
+            } else {
+                for e in &ple_embs {
+                    pe.extend_from_slice(e.as_deref().unwrap_or(&[]));
+                }
             }
         }
         if !small {
@@ -3079,7 +3134,12 @@ impl Qwen4VkExec {
         // marks its experts staged.
         let host: Vec<usize> = match (&self.stage, &self.stage2) {
             (Some(_), Some(_))
-                if !small && !multi && ctx.has_copy_queue() && rec.can_split() && self.layers.iter().all(|l| l.exp.is_some()) =>
+                if !no_stage()
+                    && !small
+                    && !multi
+                    && ctx.has_copy_queue()
+                    && rec.can_split()
+                    && self.layers.iter().all(|l| l.exp.is_some()) =>
             {
                 // A chunk that stops after the last mixer never runs that layer's experts: no copy for it.
                 let ffn_layers = if !want_logits && self.collect_from.is_none() {

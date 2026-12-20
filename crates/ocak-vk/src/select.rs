@@ -116,6 +116,37 @@ pub(crate) fn prefill_q256() -> bool {
     *V.get_or_init(|| std::env::var("OCAK_PREFILL_Q256").is_ok_and(|v| v != "0"))
 }
 
+/// Whether the dense prefill matmul for weight type `ty` should use the float tiled kernel instead of the
+/// integer-dot one. Env `OCAK_QMM_FLOAT=Q8_0,Q6K` (or `all`) forces the float path for those formats;
+/// `OCAK_QMM_INT8=0` forces it for every format. Empty/unset uses the integer-dot kernel.
+pub(crate) fn qmm_use_float(ty: WType) -> bool {
+    static V: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let list = V.get_or_init(|| {
+        let mut v = Vec::new();
+        if std::env::var("OCAK_QMM_INT8").is_ok_and(|x| x == "0") {
+            v.push("all".to_string());
+        }
+        if let Ok(s) = std::env::var("OCAK_QMM_FLOAT") {
+            for part in s.split(',') {
+                let p = part.trim().trim_end_matches('_').to_ascii_uppercase().replace('_', "");
+                if !p.is_empty() {
+                    v.push(p);
+                }
+            }
+        }
+        (!v.is_empty()).then_some(v)
+    });
+    let Some(list) = list else { return false };
+    let name = format!("{ty:?}").to_ascii_uppercase().replace('_', "");
+    list.iter().any(|p| p == "ALL" || *p == name)
+}
+
+/// Whether the grouped MoE prefill matmul should use the float tiled kernel (env `OCAK_QMMQG_FLOAT=1`).
+pub(crate) fn qmmqg_use_float() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_QMMQG_FLOAT").is_ok_and(|v| v == "1"))
+}
+
 /// Tokens per idx_score buffer slice (env OCAK_IDX_SLICE, default 128). The score scratch is
 /// sliced so its allocation stays ~17MB at any context instead of PB rows x all blocks
 /// (403MB at PB=3072/128K), which is what keeps experts resident through the 128K tier.

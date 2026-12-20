@@ -1483,6 +1483,69 @@ impl Qwen4Exec {
         })
     }
 
+    /// Batch form of `begin_input` for prefill: records every input's token/rope history first, then computes all
+    /// PLE embeddings in one parallel pass so the random n-gram table reads of the whole chunk overlap. Returns the
+    /// flat `[n, rows_per_token, dim]` embeddings, or None when the model has no PLE.
+    pub(crate) fn begin_inputs_batch(
+        &mut self,
+        hist: &[(u32, [i32; 3])],
+        pos0: usize,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        let n = hist.len();
+        if pos0 > self.st.toks.len() {
+            return Err(EngineError::Context("qwen4exp: position gap".into()));
+        }
+        if pos0 + n > self.max_ctx {
+            return Err(EngineError::Context("qwen4exp: context window exceeded".into()));
+        }
+        for &(tok, _) in hist {
+            if tok as usize >= self.tok_embd.rows() {
+                return Err(EngineError::Context(format!("token id {tok} out of range")));
+            }
+        }
+        self.st.toks.truncate(pos0);
+        self.st.rope_pos.truncate(pos0);
+        for &(tok, rope) in hist {
+            self.st.toks.push(tok);
+            self.st.rope_pos.push(rope);
+        }
+        let Some(h) = self.ple_hash.as_ref() else { return Ok(None) };
+        let table = self.ple_table.as_ref().expect("PLE table without hash config");
+        let dim = table.k();
+        let rb = table.info.ty.row_bytes(dim).unwrap_or(0);
+        let data = self.data(table);
+        let rows_per_tok = (h.ngram - 1) * h.per_gram;
+        let mut rows = Vec::with_capacity(n * rows_per_tok);
+        let mut ctx = vec![0u64; h.ngram];
+        for i in 0..n {
+            let pos = pos0 + i;
+            ctx[0] = self.st.toks[pos] as u64;
+            let mut cut = false;
+            for s in 1..h.ngram {
+                let t = if cut || pos < s { None } else { Some(self.st.toks[pos - s]) };
+                cut = cut || t.is_none() || t == Some(h.eos);
+                ctx[s] = if cut { h.eos as u64 } else { t.unwrap() as u64 };
+            }
+            for ng in 2..=h.ngram {
+                let mut mixed = ctx[0].wrapping_mul(h.multipliers[0]);
+                for j in 1..ng {
+                    mixed ^= ctx[j].wrapping_mul(h.multipliers[j]);
+                }
+                let base = (ng - 2) * h.per_gram;
+                for gi in 0..h.per_gram {
+                    let hi = base + gi;
+                    rows.push((mixed % h.vocab[hi] + h.offsets[hi]) as usize);
+                }
+            }
+        }
+        let ty = table.info.ty;
+        let mut out = vec![0f32; dim * rows.len()];
+        out.par_chunks_mut(dim).zip(rows.par_iter()).for_each(|(dst, &row)| {
+            dequantize_row(ty, &data[row * rb..(row + 1) * rb], dst, dim);
+        });
+        Ok(Some(out))
+    }
+
     /// `ffn_routed` for a chunk of `n` tokens (rows of `x` / `logits`), batched by expert.
     pub(crate) fn ffn_routed_batch(&self, il: usize, x: &[f32], logits: &[f32], n: usize) -> Vec<f32> {
         if n == 1 {
