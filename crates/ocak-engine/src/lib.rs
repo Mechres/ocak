@@ -119,6 +119,7 @@ pub fn resolve_gpu_index(devices: &[GpuDeviceInfo], selector: Option<&str>) -> R
                 vendor_id: d.vendor_id,
                 subgroup_size: d.subgroup_size,
                 vram_bytes: d.vram_bytes,
+                vram_free: None,
                 discrete: d.discrete,
             })
             .collect();

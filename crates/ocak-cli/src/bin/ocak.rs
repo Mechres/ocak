@@ -273,8 +273,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                     for d in &devs {
                         let kind = if d.discrete { "discrete" } else { "integrated" };
                         let mark = if sel.as_ref().ok() == Some(&d.index) { " *" } else { "" };
+                        let free = d
+                            .vram_free
+                            .map(|f| format!(", {:.2} GiB free", f as f64 / (1u64 << 30) as f64))
+                            .unwrap_or_default();
                         println!(
-                            "  [{}] {} ({kind}, subgroup={}, vram={:.2} GiB){mark}",
+                            "  [{}] {} ({kind}, subgroup={}, vram={:.2} GiB{free}){mark}",
                             d.index,
                             d.name,
                             d.subgroup_size,

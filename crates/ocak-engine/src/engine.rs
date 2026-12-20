@@ -332,7 +332,7 @@ impl NativeEngine {
         // The executor sizes its verify buffers at construction: give it room for the drafts.
         crate::exec::set_max_verify(if draft.is_some() { draft_cap + 1 } else { 0 });
         let mut max_ctx = opts.max_ctx.min(cfg.n_ctx_train.max(2048));
-        let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, vram_total_free());
+        let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, placement_free_vram(opts.backend));
         let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
         // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
         let generic = !spec.custom_exec;
@@ -3843,14 +3843,35 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
     let derived = (0..=n_layers)
         .find(|&n| g.file_len().saturating_sub(offloaded_expert_bytes(g, arch, n)) <= budget)
         .unwrap_or(n_layers);
-    let n = derived.max(fixed).min(n_layers);
+    // The fixed default is tuned for a 12 GB card; with the free VRAM known, a bigger card keeps more layers resident.
+    let n = derived.min(n_layers);
     if n != fixed {
         eprintln!(
-            "ocak: only {} MiB VRAM free: keeping the experts of {n} layers in host memory (default {fixed})",
+            "ocak: {} MiB VRAM free: keeping the experts of {n} layers in host memory (default {fixed})",
             free >> 20
         );
     }
     n
+}
+
+/// Free VRAM for expert placement: the amdgpu telemetry, else (other Vulkan GPUs, Windows) the selected device's
+/// `VK_EXT_memory_budget` free bytes, else its device-local heap size less a 768 MiB desktop reserve.
+/// The sysfs figure is read only for an AMD device: with an NVIDIA card selected next to an amdgpu iGPU, sysfs
+/// describes the iGPU.
+fn placement_free_vram(backend: BackendKind) -> Option<u64> {
+    #[cfg(feature = "vulkan")]
+    if matches!(backend, BackendKind::Vulkan) {
+        let devs = ocak_vk::VkContext::list_devices().ok()?;
+        let d = devs.get(ocak_vk::VkContext::selected_device_index(&devs).ok()?)?;
+        if d.vendor_id == 0x1002 {
+            if let Some(f) = vram_total_free() {
+                return Some(f);
+            }
+        }
+        return Some(d.vram_free.unwrap_or_else(|| d.vram_bytes.saturating_sub(768 << 20)));
+    }
+    let _ = backend;
+    vram_total_free()
 }
 
 /// Free GPU-usable memory (bytes) on the AMD GPU (VRAM on discrete cards, VRAM + GTT clamped by
@@ -4973,7 +4994,7 @@ mod tests {
                 choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, free),
                 choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, None)
             );
-            for gib in [8u64, 10] {
+            for gib in [8u64, 10, 11, 16, 20, 24] {
                 eprintln!(
                     "  with {gib} GiB free -> {}",
                     choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, Some(gib << 30))

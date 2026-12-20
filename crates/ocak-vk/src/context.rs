@@ -285,6 +285,9 @@ pub struct VkDeviceInfo {
     pub vendor_id: u32,
     pub subgroup_size: u32,
     pub vram_bytes: u64,
+    /// Device-local memory still free for this process (`VK_EXT_memory_budget`: heap budget minus heap usage of the
+    /// largest device-local heap), when the driver reports it.
+    pub vram_free: Option<u64>,
     pub discrete: bool,
 }
 
@@ -346,6 +349,28 @@ struct EligibleDev {
     info: VkDeviceInfo,
 }
 
+/// Free bytes of the largest device-local heap per `VK_EXT_memory_budget` (a physical-device query: the extension
+/// only has to be supported, not enabled). `None` without the extension or a budget.
+unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
+    let exts = instance.enumerate_device_extension_properties(pd).ok()?;
+    if !exts
+        .iter()
+        .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::memory_budget::NAME)
+    {
+        return None;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut mp2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    instance.get_physical_device_memory_properties2(pd, &mut mp2);
+    let mp = mp2.memory_properties;
+    let (i, _) = mp.memory_heaps[..mp.memory_heap_count as usize]
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .max_by_key(|(_, h)| h.size)?;
+    (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
+}
+
 unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<EligibleDev>, Vec<String>), VkError> {
     let devs = instance.enumerate_physical_devices()?;
     let mut eligible = Vec::new();
@@ -395,6 +420,7 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
             .map(|h| h.size)
             .max()
             .unwrap_or(0);
+        let vram_free = device_local_free(instance, pd);
         let index = eligible.len();
         eligible.push(EligibleDev {
             pd,
@@ -405,6 +431,7 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
                 vendor_id: props.vendor_id,
                 subgroup_size: sg.subgroup_size,
                 vram_bytes: vram,
+                vram_free,
                 discrete: props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
             },
         });
@@ -1215,6 +1242,7 @@ mod device_select_tests {
                 vendor_id: 0x8086,
                 subgroup_size: 32,
                 vram_bytes: 4 << 30,
+                vram_free: None,
                 discrete: false,
             },
             VkDeviceInfo {
@@ -1223,6 +1251,7 @@ mod device_select_tests {
                 vendor_id: 0x10de,
                 subgroup_size: 32,
                 vram_bytes: 8 << 30,
+                vram_free: None,
                 discrete: true,
             },
             VkDeviceInfo {
@@ -1231,6 +1260,7 @@ mod device_select_tests {
                 vendor_id: 0x1002,
                 subgroup_size: 64,
                 vram_bytes: 16 << 30,
+                vram_free: None,
                 discrete: true,
             },
         ]
