@@ -4550,8 +4550,10 @@ mod tests {
         };
         // int8 decode activations make one-token decoding and the batched verify / prefill paths round differently,
         // and Qwen4's routing amplifies that (~0.6 nat on these prompts); with f32 activations all paths agree to
-        // ~0.06 nat, so a token fed twice stands out. The switch is read once per process (ocak-vk select.rs).
-        std::env::set_var("OCAK_QMV_INT8", "0");
+        // ~0.06 nat, so a token fed twice stands out. Override via the atomic guard rather than OCAK_QMV_INT8 so
+        // earlier GPU tests in the same process do not freeze the OnceLock, and restore on drop.
+        #[cfg(feature = "vulkan")]
+        let _qmv_f32 = ocak_vk::override_qmv_int8(false);
         let mut e = NativeEngine::load(&model, opts).unwrap();
         assert!(e.native_mtp, "the test needs the MTP head next to the model");
         let with_mtp = run(&mut e);

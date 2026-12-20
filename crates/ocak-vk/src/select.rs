@@ -70,10 +70,35 @@ pub(crate) fn mmq_enabled() -> bool {
     *V.get_or_init(|| std::env::var("OCAK_MMQ").map_or(true, |v| v != "0"))
 }
 
+static QMV_INT8_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Scoped override for `qmv_int8_enabled()` (for tests that need f32 decode activations even after
+/// earlier tests in the same process have initialized the `OCAK_QMV_INT8` cache). Restores the
+/// previous state on drop.
+pub struct QmvInt8Guard(u8);
+
+impl Drop for QmvInt8Guard {
+    fn drop(&mut self) {
+        QMV_INT8_OVERRIDE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Temporarily override `qmv_int8_enabled()` until the returned guard is dropped.
+pub fn override_qmv_int8(enabled: bool) -> QmvInt8Guard {
+    let prev = QMV_INT8_OVERRIDE.swap(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    QmvInt8Guard(prev)
+}
+
 /// Integer-dot decode matvec (qmv_q8.comp) unless OCAK_QMV_INT8=0.
 pub(crate) fn qmv_int8_enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_QMV_INT8").map_or(true, |v| v != "0"))
+    match QMV_INT8_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *V.get_or_init(|| std::env::var("OCAK_QMV_INT8").map_or(true, |v| v != "0"))
+        }
+    }
 }
 
 /// Device scratch for int8-quantized activations (bump-allocated per recording).
