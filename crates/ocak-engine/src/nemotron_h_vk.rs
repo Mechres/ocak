@@ -760,8 +760,13 @@ impl NemotronHVkExec {
                                 if let Some(cc) = cached {
                                     let srcs = [&up_exps.buf, &down_exps.buf];
                                     let sizes = [*u_slice, *d_slice];
+                                    let up_k_ok = if matches!(up_exps.ty, ocak_vk::WType::Q8_0 | ocak_vk::WType::IQ4NL) {
+                                        din.is_multiple_of(32)
+                                    } else {
+                                        din.is_multiple_of(256)
+                                    };
                                     let up_uses_q8 = bt <= 4
-                                        && din.is_multiple_of(256)
+                                        && up_k_ok
                                         && u_slice.is_multiple_of(4)
                                         && matches!(
                                             up_exps.ty,
