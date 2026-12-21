@@ -6,6 +6,8 @@
 // in descending order with weights = probability * scale (optionally normalized to sum 1 first).
 // One workgroup per token, one thread per expert (n_exp <= 512): O(n_used) subgroup-max selection
 // with exact tie-breaking (lowest index wins, NaN ranks last).
+// Uses 2-slot ping-pong shared reduction (1 barrier per selected expert instead of 2) and scans
+// only the active subgroups covering `n_exp` (e.g. 2 instead of 8 on wave64 when n_exp = 128).
 // has_bias: 0 = none, 1 = add bias to sigmoid prob ("score"), 2 = add bias to raw logit ("logit").
 layout(local_size_x = 512) in;
 layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
@@ -20,9 +22,8 @@ layout(push_constant) uniform PC {
     float scale;
 } pc;
 shared float sp[512];
-shared float wv[32];
-shared uint wi[32];
-shared uint best_idx;
+shared float wv[2][32];
+shared uint wi[2][32];
 shared float sel_p[512];
 void main() {
     uint b = gl_WorkGroupID.y;
@@ -39,37 +40,38 @@ void main() {
         v = isnan(bval) ? -3.402823466e38 : bval;
         sp[e] = p;
     }
+    uint active_sg = min(gl_NumSubgroups, (pc.n_exp + gl_SubgroupSize - 1u) / gl_SubgroupSize);
     for (uint k = 0u; k < pc.n_used; k++) {
+        uint pp = k & 1u;
         float cur = alive ? v : -3.402823466e38;
         float smax = subgroupMax(cur);
         uvec4 eq = subgroupBallot(alive && cur == smax);
         uint lane = subgroupBallotFindLSB(eq);
         uint widx = (eq != uvec4(0u)) ? subgroupBroadcast(e, lane) : 0xFFFFFFFFu;
-        if (subgroupElect()) {
-            wv[gl_SubgroupID] = smax;
-            wi[gl_SubgroupID] = widx;
+        if (subgroupElect() && gl_SubgroupID < active_sg) {
+            wv[pp][gl_SubgroupID] = smax;
+            wi[pp][gl_SubgroupID] = widx;
         }
         barrier();
-        if (e == 0u) {
-            float mv = -3.402823466e38;
-            uint mi = 0xFFFFFFFFu;
-            for (uint w = 0u; w < gl_NumSubgroups; w++) {
-                uint ci = wi[w];
-                float cv = wv[w];
-                if (ci != 0xFFFFFFFFu && (mi == 0xFFFFFFFFu || cv > mv || (cv == mv && ci < mi))) {
-                    mv = cv;
-                    mi = ci;
-                }
+        float mv = -3.402823466e38;
+        uint mi = 0xFFFFFFFFu;
+        for (uint w = 0u; w < active_sg; w++) {
+            uint ci = wi[pp][w];
+            float cv = wv[pp][w];
+            if (ci != 0xFFFFFFFFu && (mi == 0xFFFFFFFFu || cv > mv || (cv == mv && ci < mi))) {
+                mv = cv;
+                mi = ci;
             }
-            best_idx = mi;
+        }
+        if (e == 0u) {
             ids[out_off + k] = mi;
             sel_p[k] = sp[mi];
         }
-        barrier();
-        if (e == best_idx) {
+        if (e == mi) {
             alive = false;
         }
     }
+    barrier();
     if (e < pc.n_used) {
         float wsum = 0.0;
         for (uint k = 0u; k < pc.n_used; k++) wsum += sel_p[k];
