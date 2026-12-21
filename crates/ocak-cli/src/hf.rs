@@ -101,7 +101,10 @@ pub fn pick_file<'a>(files: &'a [RepoFile], quant: Option<&str>) -> Result<Vec<&
     let base = |f: &RepoFile| base_name(&f.path).to_ascii_lowercase();
     let ggufs: Vec<&RepoFile> = files
         .iter()
-        .filter(|f| base(f).ends_with(".gguf") && !base(f).contains("mmproj"))
+        .filter(|f| {
+            let b = base(f);
+            b.ends_with(".gguf") && !b.contains("mmproj") && !b.starts_with("dflash-") && !b.starts_with("mtp-")
+        })
         .collect();
     if ggufs.is_empty() {
         bail!("no .gguf files in this repository");

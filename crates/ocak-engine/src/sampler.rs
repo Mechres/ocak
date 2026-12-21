@@ -282,6 +282,144 @@ impl Sampler {
         picked
     }
 
+    /// Speculative rejection sampling (Leviathan et al.): verify `draft_tok` proposed with distribution
+    /// `draft_dist` (`[(token_id, q_prob)]`) against the target `logits`. Returns `(token, accepted)`:
+    /// when `accepted` is true `token == draft_tok`; when false `token` is drawn from the exact residual
+    /// `norm(max(0, P - Q))` so the marginal output distribution is identical to `sample(logits)`.
+    pub fn verify_draft(&mut self, logits: &mut [f32], draft_tok: u32, draft_dist: &[(u32, f32)]) -> (u32, bool) {
+        if !self.p.temperature.is_finite() || self.p.temperature <= 0.0 || draft_dist.is_empty() {
+            let tok = self.sample(logits);
+            return (tok, tok == draft_tok);
+        }
+        let mut p = self.p.clone();
+        if !p.repeat_penalty.is_finite() || p.repeat_penalty <= 0.0 {
+            p.repeat_penalty = 1.0;
+        }
+        if !p.frequency_penalty.is_finite() {
+            p.frequency_penalty = 0.0;
+        }
+        if !p.presence_penalty.is_finite() {
+            p.presence_penalty = 0.0;
+        }
+        if !p.top_p.is_finite() || p.top_p <= 0.0 {
+            p.top_p = 1.0;
+        }
+        if !p.min_p.is_finite() || p.min_p < 0.0 {
+            p.min_p = 0.0;
+        }
+        if p.repeat_last_n > 0 && (p.repeat_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0) {
+            let start = self.recent.len().saturating_sub(p.repeat_last_n);
+            let slice = &self.recent[start..];
+            if !slice.is_empty() {
+                self.penalty_buf.clear();
+                self.penalty_buf.extend_from_slice(slice);
+                self.penalty_buf.sort_unstable();
+                let mut i = 0;
+                while i < self.penalty_buf.len() {
+                    let t = self.penalty_buf[i];
+                    let mut count = 1u32;
+                    while i + (count as usize) < self.penalty_buf.len() && self.penalty_buf[i + (count as usize)] == t {
+                        count += 1;
+                    }
+                    if let Some(l) = logits.get_mut(t as usize) {
+                        if p.repeat_penalty != 1.0 {
+                            if *l > 0.0 {
+                                *l /= p.repeat_penalty;
+                            } else {
+                                *l *= p.repeat_penalty;
+                            }
+                        }
+                        *l -= p.frequency_penalty * (count as f32) + p.presence_penalty;
+                    }
+                    i += count as usize;
+                }
+            }
+        }
+        let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1);
+        let mx = max_finite_f32(logits);
+        if !mx.is_finite() {
+            return (0, draft_tok == 0);
+        }
+        let mut cand = std::mem::take(&mut self.cand_buf);
+        let floor = mx - 30.0 * p.temperature.max(1e-6);
+        collect_ge_finite(logits, floor, &mut cand);
+        if cand.is_empty() {
+            self.cand_buf = cand;
+            return (0, draft_tok == 0);
+        }
+        if p.top_k > 0 && p.top_k < cand.len() {
+            cand.select_nth_unstable_by(p.top_k - 1, cmp);
+            cand.truncate(p.top_k);
+        }
+        cand.sort_by(cmp);
+        let inv_t = 1.0 / p.temperature.max(1e-6);
+        let mut probs = std::mem::take(&mut self.w_buf);
+        probs.clear();
+        probs.extend(cand.iter().map(|c| ((c.1 - mx) * inv_t).exp()));
+        let sum: f32 = probs.iter().sum();
+        let inv_sum = 1.0 / sum.max(1e-30);
+        probs.iter_mut().for_each(|v| *v *= inv_sum);
+        let mut keep = probs.len();
+        if p.min_p > 0.0 {
+            let thr = probs[0] * p.min_p;
+            keep = probs.iter().position(|&v| v < thr).unwrap_or(keep).max(1);
+        }
+        if p.top_p < 1.0 {
+            let mut cum = 0.0;
+            let mut n = 0;
+            for &v in &probs[..keep] {
+                cum += v;
+                n += 1;
+                if cum >= p.top_p {
+                    break;
+                }
+            }
+            keep = n.max(1);
+        }
+        let norm: f32 = probs[..keep].iter().sum();
+        let inv_norm = 1.0 / norm.max(1e-30);
+        for v in &mut probs[..keep] {
+            *v *= inv_norm;
+        }
+        let p_d = cand[..keep]
+            .iter()
+            .zip(&probs[..keep])
+            .find(|(c, _)| c.0 == draft_tok)
+            .map_or(0.0, |(_, &pr)| pr);
+        let q_d = draft_dist.iter().find(|&&(id, _)| id == draft_tok).map_or(0.0, |&(_, q)| q);
+        if q_d > 0.0 && self.next_f32() * q_d < p_d {
+            self.w_buf = probs;
+            self.cand_buf = cand;
+            return (draft_tok, true);
+        }
+        // Residual distribution: max(0, P(x) - Q(x)) over kept target candidates.
+        let mut res_sum = 0.0f32;
+        for i in 0..keep {
+            let id = cand[i].0;
+            let q_i = draft_dist.iter().find(|&&(tid, _)| tid == id).map_or(0.0, |&(_, q)| q);
+            let r = (probs[i] - q_i).max(0.0);
+            probs[i] = r;
+            res_sum += r;
+        }
+        let picked = if res_sum > 0.0 {
+            let mut u = self.next_f32() * res_sum;
+            let mut out = cand[keep - 1].0;
+            for i in 0..keep {
+                u -= probs[i];
+                if u <= 0.0 {
+                    out = cand[i].0;
+                    break;
+                }
+            }
+            out
+        } else {
+            cand[0].0
+        };
+        self.w_buf = probs;
+        self.cand_buf = cand;
+        (picked, false)
+    }
+
     /// Draw from candidates sorted by descending logit, applying temperature, min_p and top_p.
     fn sample_sorted(&mut self, cand: &[(u32, f32)], p: &SamplerParams) -> u32 {
         let mx = cand[0].1;

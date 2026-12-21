@@ -224,8 +224,11 @@ pub(crate) fn files(st: &AppState, repo: &str) -> Result<Value, String> {
             }));
             continue;
         }
-        let kind = if name.to_lowercase().starts_with("mmproj") {
+        let lower = name.to_lowercase();
+        let kind = if lower.starts_with("mmproj") {
             "mmproj"
+        } else if lower.starts_with("dflash-") {
+            "dflash"
         } else {
             "model"
         };

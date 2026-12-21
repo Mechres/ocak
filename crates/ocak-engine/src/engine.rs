@@ -1753,6 +1753,7 @@ impl NativeEngine {
             if (use_mtp && nd >= 2) || lookup_now {
                 let t0 = Instant::now();
                 let mut drafts: Vec<u32> = Vec::with_capacity(nd);
+                let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
                 if lookup_now {
                     let k = lookup_cap
                         .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
@@ -1760,8 +1761,12 @@ impl NativeEngine {
                     #[cfg(feature = "vulkan")]
                     if use_dflash {
                         if let Some(df) = self.dflash.as_mut() {
-                            match df.draft(next_tok, pos, k) {
-                                Ok(d) => drafts = d,
+                            let dtemp = if verify_greedy { 0.0 } else { req.sampler.temperature };
+                            match df.draft_sampled(next_tok, pos, k, dtemp) {
+                                Ok((d, dists)) => {
+                                    drafts = d;
+                                    draft_dists = dists;
+                                }
                                 Err(e) => {
                                     eprintln!("ocak: dflash draft failed ({e}); disabling for this turn");
                                     use_dflash = false;
@@ -1817,16 +1822,19 @@ impl NativeEngine {
                                 lk_total_drafted += nd;
                             }
                             let mut acc = 0usize;
-                            // Token chosen at position acc (argmax, or a sample from its logits).
-                            let pick = |ls: &mut Vec<Vec<f32>>, i: usize, sampler: &mut crate::sampler::Sampler| -> u32 {
+                            // Token chosen at position acc (argmax, rejection-sampled against DFlash Q, or target sample).
+                            let pick = |ls: &mut Vec<Vec<f32>>, i: usize, sampler: &mut crate::sampler::Sampler| -> (u32, bool) {
                                 if verify_greedy {
-                                    v[i]
+                                    (v[i], v[i] == drafts[i])
+                                } else if i < draft_dists.len() {
+                                    sampler.verify_draft(&mut ls[i], drafts[i], &draft_dists[i])
                                 } else {
-                                    sampler.sample(&mut ls[i])
+                                    let tok = sampler.sample(&mut ls[i]);
+                                    (tok, tok == drafts[i])
                                 }
                             };
-                            let mut chosen = pick(&mut ls, 0, &mut sampler);
-                            while acc < nd && chosen == drafts[acc] {
+                            let (mut chosen, mut accepted) = pick(&mut ls, 0, &mut sampler);
+                            while acc < nd && accepted {
                                 if acc >= 1 {
                                     chain_ema = 0.9 * chain_ema + 0.1;
                                 }
@@ -1896,7 +1904,7 @@ impl NativeEngine {
                                 }
                                 acc += 1;
                                 if acc < nd {
-                                    chosen = pick(&mut ls, acc, &mut sampler);
+                                    (chosen, accepted) = pick(&mut ls, acc, &mut sampler);
                                 }
                             }
                             if lookup_now {

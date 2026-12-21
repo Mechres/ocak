@@ -105,6 +105,8 @@ pub struct DFlashDrafter {
     ctx_len: usize,
     /// Exact token sequence whose features are stored in the ring cache (for multi-turn prefix reuse).
     cached_tokens: Vec<u32>,
+    /// RNG state for probabilistic DFlash-2 drafting (`temp > 0`).
+    rng_state: u64,
 }
 
 fn be(e: impl std::fmt::Display) -> EngineError {
@@ -396,6 +398,7 @@ impl DFlashDrafter {
             ctx_pos: 0,
             ctx_len: 0,
             cached_tokens: Vec::new(),
+            rng_state: 0x9E37_79B9_7F4A_7C15,
         })
     }
 
@@ -544,10 +547,22 @@ impl DFlashDrafter {
     }
 
     /// Generate up to `want` (<= `block_size - 1`) speculative draft tokens starting after `anchor_tok` at `pos0`.
+    /// When `temp > 0.0` (DFlash-2), samples each step from `softmax(scores / temp)` and also returns the
+    /// per-step top-k draft distributions for exact speculative rejection sampling.
     pub fn draft(&mut self, anchor_tok: u32, pos0: usize, want: usize) -> Result<Vec<u32>, EngineError> {
+        Ok(self.draft_sampled(anchor_tok, pos0, want, 0.0)?.0)
+    }
+
+    pub fn draft_sampled(
+        &mut self,
+        anchor_tok: u32,
+        pos0: usize,
+        want: usize,
+        temp: f32,
+    ) -> Result<(Vec<u32>, Vec<Vec<(u32, f32)>>), EngineError> {
         let n_draft = want.min(self.max_drafts());
         if n_draft == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let b_len = n_draft + 1;
         let bt = b_len as u32;
@@ -778,7 +793,7 @@ impl DFlashDrafter {
                 (sg, 0, bytemuck::cast_slice_mut(&mut gates)),
             ])
             .map_err(be)?;
-            Ok(self.selector_walk(&logits, &gates, anchor_tok, n_draft, n_vocab))
+            Ok(self.selector_walk(&logits, &gates, anchor_tok, n_draft, n_vocab, temp))
         } else {
             rec.finish_and_read(&mut [(&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut logits))])
                 .map_err(be)?;
@@ -797,12 +812,29 @@ impl DFlashDrafter {
                     best as u32
                 })
                 .collect();
-            Ok(out)
+            Ok((out, Vec::new()))
         }
     }
 
-    /// DFlash-2 greedy selector walk across `n_draft` positions (top-k candidates + pairwise bigram transition).
-    fn selector_walk(&self, logits: &[f32], gates: &[f32], anchor_tok: u32, n_draft: usize, n_vocab: usize) -> Vec<u32> {
+    fn splitmix_f32(state: &mut u64) -> f32 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// DFlash-2 selector walk across `n_draft` positions (top-k candidates + pairwise bigram transition).
+    /// Greedy when `temp <= 0.0`; probabilistic (`softmax(scores / temp)`) when `temp > 0.0`.
+    fn selector_walk(
+        &mut self,
+        logits: &[f32],
+        gates: &[f32],
+        anchor_tok: u32,
+        n_draft: usize,
+        n_vocab: usize,
+        temp: f32,
+    ) -> (Vec<u32>, Vec<Vec<(u32, f32)>>) {
         let sel = self.selector.as_ref().expect("selector_walk called without selector");
         let top_k = sel.top_k;
         let rank = sel.rank;
@@ -835,16 +867,23 @@ impl DFlashDrafter {
         let next_data = self.g.tensor_data(&sel.next_ti);
         let prev_rb = sel.prev_ti.row_bytes();
         let next_rb = sel.next_ti.row_bytes();
+        let prev_ty = sel.prev_ti.ty;
+        let next_ty = sel.next_ti.ty;
         let mut prev_vec = vec![0f32; rank];
         let mut next_vec = vec![0f32; rank];
         let mut cond = vec![0f32; rank];
+        let mut scores = vec![0f32; top_k];
 
+        let mut rng = self.rng_state;
+        let sampled = temp.is_finite() && temp > 0.0;
+        let inv_t = if sampled { 1.0 / temp.max(1e-6) } else { 1.0 };
         let mut out = Vec::with_capacity(n_draft);
+        let mut dists = if sampled { Vec::with_capacity(n_draft) } else { Vec::new() };
         let mut prev_tok = anchor_tok as usize;
         for pos in 0..n_draft {
             let p_off = prev_tok * prev_rb;
             if p_off + prev_rb <= prev_data.len() {
-                dequantize_row(sel.prev_ti.ty, &prev_data[p_off..p_off + prev_rb], &mut prev_vec, rank);
+                dequantize_row(prev_ty, &prev_data[p_off..p_off + prev_rb], &mut prev_vec, rank);
             } else {
                 prev_vec.fill(0.0);
             }
@@ -852,12 +891,13 @@ impl DFlashDrafter {
             for r in 0..rank {
                 cond[r] = prev_vec[r] * g_row[r];
             }
-            let mut best_id = top_per_pos[pos][0].0;
+            let cands = &top_per_pos[pos];
+            let mut best_idx = 0usize;
             let mut best_score = f32::NEG_INFINITY;
-            for &(cand_id, unary) in &top_per_pos[pos] {
+            for (ci, &(cand_id, unary)) in cands.iter().enumerate() {
                 let n_off = cand_id as usize * next_rb;
                 let trans = if n_off + next_rb <= next_data.len() {
-                    dequantize_row(sel.next_ti.ty, &next_data[n_off..n_off + next_rb], &mut next_vec, rank);
+                    dequantize_row(next_ty, &next_data[n_off..n_off + next_rb], &mut next_vec, rank);
                     let mut s = 0f32;
                     for r in 0..rank {
                         s += next_vec[r] * cond[r];
@@ -866,16 +906,44 @@ impl DFlashDrafter {
                 } else {
                     0.0
                 };
-                let score = unary + trans;
-                if score > best_score {
-                    best_score = score;
-                    best_id = cand_id;
+                let sc = unary + trans;
+                scores[ci] = sc;
+                if sc > best_score {
+                    best_score = sc;
+                    best_idx = ci;
                 }
             }
-            out.push(best_id);
-            prev_tok = best_id as usize;
+            let chosen_id = if sampled {
+                let mut sum = 0.0f32;
+                let mut dist = Vec::with_capacity(cands.len());
+                for (ci, &(cand_id, _)) in cands.iter().enumerate() {
+                    let w = ((scores[ci] - best_score) * inv_t).exp();
+                    sum += w;
+                    dist.push((cand_id, w));
+                }
+                let inv_sum = 1.0 / sum.max(1e-30);
+                for (_, w) in &mut dist {
+                    *w *= inv_sum;
+                }
+                let mut u = Self::splitmix_f32(&mut rng);
+                let mut pick = dist[dist.len() - 1].0;
+                for &(cand_id, p) in &dist {
+                    u -= p;
+                    if u <= 0.0 {
+                        pick = cand_id;
+                        break;
+                    }
+                }
+                dists.push(dist);
+                pick
+            } else {
+                cands[best_idx].0
+            };
+            out.push(chosen_id);
+            prev_tok = chosen_id as usize;
         }
-        out
+        self.rng_state = rng;
+        (out, dists)
     }
 }
 
