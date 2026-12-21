@@ -244,8 +244,10 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
   only names, sizes and ids, and fetches the files again when the chat is opened or sent. Deleting a chat deletes
   its attachments; the store keeps at most 4 GiB (least recently used go first, and a missing one shows as "no longer
   on the server").
-- `ocak top --addr 127.0.0.1:8090`: the same telemetry in the terminal, plus the loaded model's backend, KV format and
-  allocated context. For an MoE model whose experts partly live in host memory it shows the VRAM expert cache: hit
+- `ocak top --addr 127.0.0.1:8090`: the same telemetry in the terminal as a full-screen dashboard (bars for VRAM, GTT,
+  GPU load and RAM, a GPU-load history, the tokens per second of the last request, the loaded model's backend, KV format
+  and allocated context, and every model with whether it is on the GPU, asleep in RAM or only on disk). `NO_COLOR`
+  turns colours off; piped output prints plain frames. For an MoE model whose experts partly live in host memory it shows the VRAM expert cache: hit
   rate since load, MiB copied in from host memory (over PCIe on a discrete GPU), and MiB per generated token of the
   last request seen while watching. `/v1/ocak/status` has the same counters under `active.expert_cache` (`hits`,
   `misses`, `fill_bytes`; refreshed between requests). Qwen4 IQ4_XS on a 12 GB RX 6700 XT, short chat, warm cache:

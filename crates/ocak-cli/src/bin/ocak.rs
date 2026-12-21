@@ -34,6 +34,8 @@ fn default_models_dir() -> PathBuf {
 mod chat;
 #[path = "../hf.rs"]
 mod hf;
+#[path = "../top.rs"]
+mod top;
 
 #[derive(Subcommand)]
 enum Cmd {
@@ -191,7 +193,7 @@ enum Cmd {
         #[arg(long)]
         temp: Option<f32>,
     },
-    /// Zero-dependency ANSI live dashboard polling ocakd
+    /// Live dashboard of a running ocakd (GPU, memory, throughput, loaded model, models)
     Top {
         #[arg(long, default_value = "127.0.0.1:8090")]
         addr: String,
@@ -925,105 +927,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             })?;
         }
         Cmd::Top { addr, api_key } => {
-            let clean = addr.trim_start_matches("http://").to_string();
-            let auth = api_key.filter(|k| !k.is_empty()).map(|k| format!("Bearer {k}"));
-            let headers: Vec<(&str, &str)> = auth.as_deref().map(|a| vec![("Authorization", a)]).unwrap_or_default();
-            // Expert-cache fill bytes and generated tokens at the last change, for the traffic per token.
-            let mut prev_fill: Option<(u64, u64)> = None;
-            let mut fill_per_tok: Option<f64> = None;
-            loop {
-                print!("\x1b[2J\x1b[H");
-                match ocak_federation::bridges::http_request_with_headers(
-                    &clean,
-                    "GET",
-                    "/v1/ocak/status",
-                    "application/json",
-                    &[],
-                    &headers,
-                )
-                .await
-                {
-                    Ok((200, body)) => {
-                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
-                            println!("=== OCAK TOP ({clean}) ===  [Ctrl+C to exit]");
-                            if let Some(g) = v.get("gpu").and_then(|x| x.as_object()) {
-                                let vu = g.get("vram_used_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0) / (1u64 << 30) as f64;
-                                let vt = g.get("vram_total_bytes").and_then(|x| x.as_f64()).unwrap_or(1.0) / (1u64 << 30) as f64;
-                                let gu = g.get("gtt_used_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0) / (1u64 << 30) as f64;
-                                let gt = g.get("gtt_total_bytes").and_then(|x| x.as_f64()).unwrap_or(1.0) / (1u64 << 30) as f64;
-                                println!(
-                                    "VRAM: {vu:.2}/{vt:.2} GiB | GTT: {gu:.2}/{gt:.2} GiB | Power: {:.1}W | Temp: {:.0}C | Busy: {}%",
-                                    g.get("power_watts").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                                    g.get("temp_celsius").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                                    g.get("gpu_busy_percent").and_then(|x| x.as_u64()).unwrap_or(0)
-                                );
-                            }
-                            println!(
-                                "Tokens: {} | Requests: {} | Radix KV hits: {}",
-                                v["tokens_generated_total"], v["requests_total"], v["kv_radix_hits_total"]
-                            );
-                            if let Some(a) = v.get("active").filter(|a| !a.is_null()) {
-                                println!(
-                                    "Active: {} on {} | KV {} | context {} of {} tokens allocated{}",
-                                    a["id"].as_str().unwrap_or(""),
-                                    a["backend"].as_str().unwrap_or(""),
-                                    a["kv_format"].as_str().unwrap_or(""),
-                                    a["kv_capacity"],
-                                    a["max_ctx"],
-                                    if a["generating"].as_bool() == Some(true) {
-                                        " (generating)"
-                                    } else {
-                                        ""
-                                    }
-                                );
-                                if let Some(c) = a.get("expert_cache").filter(|c| !c.is_null()) {
-                                    let (h, m, f) = (
-                                        c["hits"].as_u64().unwrap_or(0),
-                                        c["misses"].as_u64().unwrap_or(0),
-                                        c["fill_bytes"].as_u64().unwrap_or(0),
-                                    );
-                                    let toks = v["tokens_generated_total"].as_u64().unwrap_or(0);
-                                    // While generating, the cache figures are the last idle snapshot: compare only idle ones.
-                                    let idle = a["generating"].as_bool() != Some(true);
-                                    if let (Some((pf, pt)), true) = (prev_fill, idle) {
-                                        if toks > pt && f >= pf {
-                                            fill_per_tok = Some((f - pf) as f64 / (toks - pt) as f64);
-                                        }
-                                    }
-                                    if idle && prev_fill.is_none_or(|(_, pt)| toks != pt) {
-                                        prev_fill = Some((f, toks));
-                                    }
-                                    println!(
-                                        "Expert cache: {:.1}% hits ({h} hits, {m} misses) | {:.0} MiB copied in{}",
-                                        100.0 * h as f64 / (h + m).max(1) as f64,
-                                        f as f64 / (1u64 << 20) as f64,
-                                        fill_per_tok.map_or(String::new(), |b| format!(
-                                            " | last request {:.1} MiB per generated token",
-                                            b / (1u64 << 20) as f64
-                                        ))
-                                    );
-                                }
-                            }
-                            println!("\n{:<34} {:<10} {:<14} STATE", "MODEL", "ARCH", "ENGINE");
-                            if let Some(ms) = v.get("models").and_then(|x| x.as_array()) {
-                                for m in ms {
-                                    println!(
-                                        "{:<34} {:<10} {:<14} {}",
-                                        m["id"].as_str().unwrap_or(""),
-                                        m["arch"].as_str().unwrap_or(""),
-                                        m["engine"].as_str().unwrap_or(""),
-                                        m["residency"].as_str().unwrap_or("")
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => println!("Waiting for ocakd at {clean}: {e}"),
-                    Ok((c, _)) => println!("HTTP {c} from {clean}"),
-                }
-                let _ = std::io::stdout().flush();
-                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-            }
+            top::run(top::TopOpts { addr, api_key }).await?;
         }
     }
     Ok(())
