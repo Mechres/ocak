@@ -848,7 +848,7 @@ impl VkExec {
             let discrete_reserve = std::env::var("OCAK_VRAM_RESERVE_MB")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
-                .map_or(kv_estimate + (1024u64 << 20), |mb| mb << 20);
+                .map_or(kv_estimate + (512u64 << 20), |mb| mb << 20);
             let (free, reserve) = match crate::gpu_mem::amd_telemetry(&ctx) {
                 // On an APU, RADV splits unified memory into a DEVICE_LOCAL heap (ctx.vram_bytes()) and a smaller
                 // non-device-local heap. Cap device-local weight placement by both the Vulkan DEVICE_LOCAL heap

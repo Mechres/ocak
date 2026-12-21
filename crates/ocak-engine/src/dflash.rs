@@ -103,6 +103,8 @@ pub struct DFlashDrafter {
     ctx_pos: usize,
     /// Number of valid cached context positions (capped at `sliding_window`).
     ctx_len: usize,
+    /// Exact token sequence whose features are stored in the ring cache (for multi-turn prefix reuse).
+    cached_tokens: Vec<u32>,
 }
 
 fn be(e: impl std::fmt::Display) -> EngineError {
@@ -393,6 +395,7 @@ impl DFlashDrafter {
             logits_buf,
             ctx_pos: 0,
             ctx_len: 0,
+            cached_tokens: Vec::new(),
         })
     }
 
@@ -411,15 +414,35 @@ impl DFlashDrafter {
     pub fn reset(&mut self) {
         self.ctx_pos = 0;
         self.ctx_len = 0;
+        self.cached_tokens.clear();
     }
 
-    pub fn ctx_pos(&self) -> usize {
-        self.ctx_pos
+    /// Rewind the ring KV cache to match a prefix-cached turn `prefix` (`0..cache_n`).
+    /// Returns true if all positions in the active sliding window of `prefix` are still intact in the ring.
+    pub fn try_reuse_prefix(&mut self, prefix: &[u32]) -> bool {
+        if prefix.is_empty() {
+            self.reset();
+            return true;
+        }
+        let n = prefix.len();
+        if n > self.ctx_pos || n > self.cached_tokens.len() || self.cached_tokens[..n] != *prefix {
+            return false;
+        }
+        // Check that ring wrap-around has not overwritten any entry in the window [win_start, n).
+        let oldest_intact = self.ctx_pos.saturating_sub(self.ring_cap);
+        let win_start = n.saturating_sub(self.sliding_window);
+        if oldest_intact > win_start {
+            return false;
+        }
+        self.ctx_pos = n;
+        self.ctx_len = n.min(self.sliding_window);
+        self.cached_tokens.truncate(n);
+        true
     }
 
     /// Project and inject `n_tokens` of target layer features (`[n_tokens, n_taps * n_embd]`) into the
     /// DFlash KV ring cache starting at sequence position `pos0`.
-    pub fn inject(&mut self, features: &[f32], pos0: usize, n_tokens: usize) -> Result<(), EngineError> {
+    pub fn inject(&mut self, features: &[f32], toks: &[u32], pos0: usize, n_tokens: usize) -> Result<(), EngineError> {
         if n_tokens == 0 {
             return Ok(());
         }
@@ -504,8 +527,17 @@ impl DFlashDrafter {
         let new_end = pos0 + n_tokens;
         if pos0 == 0 || new_end < self.ctx_pos {
             self.ctx_len = n_tokens.min(self.sliding_window);
+            self.cached_tokens.clear();
         } else {
             self.ctx_len = (self.ctx_len + (new_end - self.ctx_pos)).min(self.sliding_window);
+        }
+        if self.cached_tokens.len() > pos0 {
+            self.cached_tokens.truncate(pos0);
+        }
+        if self.cached_tokens.len() == pos0 && toks.len() == n_tokens {
+            self.cached_tokens.extend_from_slice(toks);
+        } else {
+            self.cached_tokens.clear();
         }
         self.ctx_pos = new_end;
         Ok(())

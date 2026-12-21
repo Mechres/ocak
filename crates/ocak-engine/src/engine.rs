@@ -1511,19 +1511,17 @@ impl NativeEngine {
             let taps = self.exec.take_layer_taps();
             let feat_dim = df.target_layers().len() * self.cfg.n_embd;
             let n_tapped = taps.len().checked_div(feat_dim).unwrap_or(0);
-            if cache_n == 0 {
-                df.reset();
-            }
+            let prefix_ok = df.try_reuse_prefix(&tokens[..cache_n]);
             if !has_images
                 && !req.json_mode
                 && req.thinking.is_none()
                 && req.logprobs.is_none()
                 && self.verify_cap > 0
+                && prefix_ok
                 && n_tapped > 0
-                && (cache_n == 0 || df.ctx_pos() == cache_n)
             {
                 let pos0 = prompt_len.saturating_sub(n_tapped);
-                match df.inject(&taps, pos0, n_tapped) {
+                match df.inject(&taps, &tokens[pos0..pos0 + n_tapped], pos0, n_tapped) {
                     Ok(()) => true,
                     Err(e) => {
                         eprintln!("ocak: dflash inject failed ({e}); disabling for this turn");
@@ -1922,7 +1920,7 @@ impl NativeEngine {
                                     let feat_dim = df.target_layers().len() * self.cfg.n_embd;
                                     let committed = acc + 1;
                                     if taps.len() >= committed * feat_dim {
-                                        if let Err(e) = df.inject(&taps[..committed * feat_dim], pos, committed) {
+                                        if let Err(e) = df.inject(&taps[..committed * feat_dim], &vtoks[..committed], pos, committed) {
                                             eprintln!("ocak: dflash inject failed ({e}); disabling");
                                             use_dflash = false;
                                         }
