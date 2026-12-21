@@ -101,6 +101,9 @@ struct History {
     /// Expert-cache fill bytes and generated tokens at the last idle snapshot, for the traffic per token.
     prev_fill: Option<(u64, u64)>,
     fill_per_tok: Option<f64>,
+    /// Rolling hit-rate history for sparklines (KV radix & MoE expert cache).
+    radix_hit: VecDeque<f64>,
+    expert_hit: VecDeque<f64>,
 }
 
 impl History {
@@ -136,6 +139,13 @@ impl History {
 
         let c = &v["active"]["expert_cache"];
         if let Some(f) = c["fill_bytes"].as_u64() {
+            let (eh, em) = (c["hits"].as_u64().unwrap_or(0), c["misses"].as_u64().unwrap_or(0));
+            if eh + em > 0 {
+                if self.expert_hit.len() == HISTORY {
+                    self.expert_hit.pop_front();
+                }
+                self.expert_hit.push_back(eh as f64 / (eh + em) as f64);
+            }
             // While generating, the cache figures are the last idle snapshot: compare only idle ones.
             if !generating {
                 if let Some((pf, pt)) = self.prev_fill {
@@ -147,6 +157,14 @@ impl History {
                     self.prev_fill = Some((f, toks));
                 }
             }
+        }
+        let rh = v["kv_radix_hits_total"].as_u64().unwrap_or(0);
+        let pt = v["prompt_tokens_total"].as_u64().unwrap_or(0);
+        if pt > 0 {
+            if self.radix_hit.len() == HISTORY {
+                self.radix_hit.pop_front();
+            }
+            self.radix_hit.push_back((rh as f64 / pt as f64).clamp(0.0, 1.0));
         }
     }
 }
@@ -478,15 +496,42 @@ fn render(out: &mut String, addr: &str, v: &Value, h: &History, now: Instant, w:
                 c["fill_bytes"].as_f64().unwrap_or(0.0),
             );
             let frac = hits as f64 / (hits + miss).max(1) as f64;
+            let spark = if !h.expert_hit.is_empty() {
+                format!("  {}{}{}", p.cyan, sparkline(&h.expert_hit, 16), p.reset)
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "  Experts  {}  {}{:.1}%{} hit in VRAM · {} pulled from RAM{}",
+                "  Experts  {}  {}{:.1}%{} hit in VRAM · {} pulled from RAM{}{}",
                 bar(frac, bw, p.good(frac), p),
                 p.bold,
                 frac * 100.0,
                 p.reset,
                 size(fill),
-                h.fill_per_tok.map_or(String::new(), |b| format!(" · {:.1} MiB/tok", b / MIB))
+                h.fill_per_tok.map_or(String::new(), |b| format!(" · {:.1} MiB/tok", b / MIB)),
+                spark,
+            );
+        }
+        let rh = v["kv_radix_hits_total"].as_u64().unwrap_or(0);
+        let pt = v["prompt_tokens_total"].as_u64().unwrap_or(0);
+        if pt > 0 {
+            let frac = (rh as f64 / pt as f64).clamp(0.0, 1.0);
+            let spark = if !h.radix_hit.is_empty() {
+                format!("  {}{}{}", p.cyan, sparkline(&h.radix_hit, 16), p.reset)
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "  KV radix {}  {}{:.1}%{} hit · {} / {} prompt tok{}",
+                bar(frac, bw, p.good(frac), p),
+                p.bold,
+                frac * 100.0,
+                p.reset,
+                thousands(rh),
+                thousands(pt),
+                spark,
             );
         }
         let allocs = a["pager_allocs"].as_u64().unwrap_or(0);

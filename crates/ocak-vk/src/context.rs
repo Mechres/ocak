@@ -201,6 +201,7 @@ pub enum KvMode {
     HK8V4,
     Q4,
     HQ4,
+    HK4V2,
 }
 
 /// The KV layout. Read once; it picks the KV shaders at context creation and sizes every KV buffer, so it cannot
@@ -212,10 +213,11 @@ pub fn kv_mode() -> KvMode {
             None | Some("") | Some("q8") => KvMode::Q8,
             Some("q4") => KvMode::Q4,
             Some("hq4") => KvMode::HQ4,
+            Some("hk4v2") => KvMode::HK4V2,
             Some("k8v4") => KvMode::K8V4,
             Some("hk8v4") => KvMode::HK8V4,
             Some(other) => {
-                eprintln!("ocak: OCAK_KV_QUANT={other} is not q8, k8v4, hk8v4, q4 or hq4; using q8");
+                eprintln!("ocak: OCAK_KV_QUANT={other} is not q8, k8v4, hk8v4, q4, hq4 or hk4v2; using q8");
                 KvMode::Q8
             }
         },
@@ -232,32 +234,34 @@ fn hadamard_block_for(head_dim: u32) -> Option<u32> {
     }
 }
 
-/// Hadamard rotation block size for the K/Q plane (`OCAK_KV_QUANT=hq4`).
+/// Hadamard rotation block size for the K/Q plane (`OCAK_KV_QUANT=hq4` or `hk4v2`).
 pub fn kv_hadamard_k_bs(head_dim: u32) -> Option<u32> {
-    (kv_mode() == KvMode::HQ4).then(|| hadamard_block_for(head_dim)).flatten()
-}
-
-/// Hadamard rotation block size for the V/output plane (`OCAK_KV_QUANT=hq4` or `hk8v4`).
-pub fn kv_hadamard_v_bs(head_dim: u32) -> Option<u32> {
-    matches!(kv_mode(), KvMode::HQ4 | KvMode::HK8V4)
+    matches!(kv_mode(), KvMode::HQ4 | KvMode::HK4V2)
         .then(|| hadamard_block_for(head_dim))
         .flatten()
 }
 
-/// u32 words per 32-value block of the K plane / the V plane: 8 int8 data words + 1 f32 scale (Q8), or 4 words of 8
-/// nibbles + 1 scale (Q4 / HQ4).
+/// Hadamard rotation block size for the V/output plane (`OCAK_KV_QUANT=hq4`, `hk8v4`, or `hk4v2`).
+pub fn kv_hadamard_v_bs(head_dim: u32) -> Option<u32> {
+    matches!(kv_mode(), KvMode::HQ4 | KvMode::HK8V4 | KvMode::HK4V2)
+        .then(|| hadamard_block_for(head_dim))
+        .flatten()
+}
+
+/// u32 words per 32-value block of the K plane / the V plane: 8 int8 data words + 1 f32 scale (Q8), 4 words of 8
+/// nibbles + 1 scale (Q4 / HQ4), or 2 words of 16 2-bit codes + 1 scale (HK4V2 V plane).
 pub fn kv_k_words() -> u32 {
-    if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4) {
+    if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) {
         5
     } else {
         9
     }
 }
 pub fn kv_v_words() -> u32 {
-    if kv_mode() == KvMode::Q8 {
-        9
-    } else {
-        5
+    match kv_mode() {
+        KvMode::Q8 => 9,
+        KvMode::HK4V2 => 3,
+        _ => 5,
     }
 }
 

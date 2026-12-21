@@ -31,6 +31,9 @@ pub enum ToolDialect {
     /// `<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="KEY">VALUE</atem:parameter>..`, tools
     /// declared and results returned through the model's own Jinja template.
     Atem,
+    /// OpenAI Harmony (gpt-oss): `<|start|>assistant to=functions.NAME<|channel|>commentary json<|message|>{...}<|call|>`,
+    /// tools declared and results returned through the model's own Jinja template.
+    Harmony,
 }
 
 impl ToolDialect {
@@ -50,6 +53,8 @@ impl ToolDialect {
             Some(Self::Gemma4)
         } else if t.contains("<atem:function_calls>") {
             Some(Self::Atem)
+        } else if t.contains("<|channel|>analysis<|message|>") || (t.contains("<|channel|>commentary") && t.contains("<|call|>")) {
+            Some(Self::Harmony)
         } else if t.contains("<|content_invoke_tool_json|>") {
             Some(Self::Inkling)
         } else if t.contains("<param_key>") {
@@ -74,6 +79,8 @@ impl ToolDialect {
             Self::MiniCpm5
         } else if arch == "muse-glimmer" {
             Self::Atem
+        } else if arch == "gpt-oss" {
+            Self::Harmony
         } else {
             Self::for_family(fam)
         }
@@ -100,6 +107,8 @@ pub struct ToolDef {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    /// OpenAI / Anthropic `strict: true`: enforce JSON Schema conformance on arguments.
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -119,10 +128,12 @@ pub fn extract_openai_tools(raw: &[Value]) -> Vec<ToolDef> {
                 .get("parameters")
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let strict = f.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
             Some(ToolDef {
                 name,
                 description,
                 parameters,
+                strict,
             })
         })
         .collect()
@@ -138,10 +149,12 @@ pub fn extract_anthropic_tools(raw: &[Value]) -> Vec<ToolDef> {
                 .or_else(|| t.get("parameters"))
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let strict = t.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
             Some(ToolDef {
                 name,
                 description,
                 parameters,
+                strict,
             })
         })
         .collect()
@@ -340,7 +353,8 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
         | ToolDialect::Gemma4
         | ToolDialect::Qwen4
         | ToolDialect::MiniCpm5
-        | ToolDialect::Atem => s.push_str(
+        | ToolDialect::Atem
+        | ToolDialect::Harmony => s.push_str(
             "</tools>\n\nFor each function call, return a json object with function name and arguments within \
              <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
         ),
@@ -386,7 +400,7 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
     }
     if matches!(
         dialect,
-        ToolDialect::Gemma4 | ToolDialect::Qwen4 | ToolDialect::MiniCpm5 | ToolDialect::Atem
+        ToolDialect::Gemma4 | ToolDialect::Qwen4 | ToolDialect::MiniCpm5 | ToolDialect::Atem | ToolDialect::Harmony
     ) {
         // The model's own template declares the tools: hand it the OpenAI-shaped definitions.
         let defs: Vec<Value> = tools
@@ -1481,18 +1495,134 @@ fn parse_atem_text(text: &str, tools: &[ToolDef], id_prefix: &str) -> (String, V
     (clean.trim().to_string(), calls)
 }
 
+/// OpenAI Harmony (gpt-oss) tool calls: `<|start|>... to=functions.NAME...<|message|>{json}<|call|>`.
+fn parse_harmony_text(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolCall>) {
+    let mut clean = String::new();
+    let mut calls = Vec::new();
+    let mut rest = text;
+    while let Some(msg_pos) = rest.find("<|message|>") {
+        let before = &rest[..msg_pos];
+        let (prefix_text, header) = match before.rfind("<|start|>") {
+            Some(s) => (&before[..s], &before[s + "<|start|>".len()..]),
+            None => ("", before),
+        };
+        let after_msg = &rest[msg_pos + "<|message|>".len()..];
+        let (body, tail) = match after_msg.find("<|call|>").or_else(|| after_msg.find("<|end|>")) {
+            Some(e) => {
+                let tag_len = if after_msg[e..].starts_with("<|call|>") {
+                    "<|call|>".len()
+                } else {
+                    "<|end|>".len()
+                };
+                (&after_msg[..e], &after_msg[e + tag_len..])
+            }
+            None => (after_msg, ""),
+        };
+        let recipient = header.split_once("to=").map(|(_, r)| {
+            let r = r.split(|c: char| c.is_whitespace() || c == '<').next().unwrap_or("");
+            r.strip_prefix("functions.").unwrap_or(r)
+        });
+        let parsed = recipient.filter(|n| !n.is_empty()).and_then(|name| {
+            let trimmed = body.trim();
+            let args: Value = if trimmed.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(trimmed).ok()?
+            };
+            Some(ParsedToolCall {
+                id: format!("{id_prefix}{}", Uuid::new_v4().simple()),
+                name: name.to_string(),
+                arguments: args,
+            })
+        });
+        if let Some(c) = parsed {
+            clean.push_str(prefix_text);
+            calls.push(c);
+        } else {
+            let consumed = rest.len() - tail.len();
+            clean.push_str(&rest[..consumed]);
+        }
+        rest = tail;
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}
+
+/// When a forced named Hermes tool call has `strict: true`, returns its parameter JSON Schema so the engine
+/// can constrain the generated arguments object directly via `ocak_tok::SchemaGrammar`.
+pub fn strict_forced_schema(dialect: ToolDialect, choice: &ToolChoice, tools: &[ToolDef]) -> Option<std::sync::Arc<Value>> {
+    if dialect != ToolDialect::Hermes {
+        return None;
+    }
+    let ToolChoice::Named(name) = choice else { return None };
+    let tool = tools.iter().find(|t| t.name == *name && t.strict)?;
+    ocak_tok::SchemaGrammar::new(&tool.parameters).ok()?;
+    Some(std::sync::Arc::new(tool.parameters.clone()))
+}
+
+/// Applies `strict: true` schema post-enforcement to parsed tool calls: strips undeclared keys when
+/// `additionalProperties` is `false` and coerces scalar string/number/boolean mismatches to the declared type.
+fn enforce_strict_calls(calls: &mut [ParsedToolCall], tools: &[ToolDef]) {
+    for call in calls.iter_mut() {
+        let Some(tool) = tools.iter().find(|t| t.name == call.name && t.strict) else {
+            continue;
+        };
+        let Some(obj) = call.arguments.as_object_mut() else {
+            continue;
+        };
+        let props = tool.parameters.get("properties").and_then(|v| v.as_object());
+        if tool.parameters.get("additionalProperties").and_then(|v| v.as_bool()) == Some(false) {
+            if let Some(p) = props {
+                obj.retain(|k, _| p.contains_key(k));
+            }
+        }
+        if let Some(p) = props {
+            for (k, v) in obj.iter_mut() {
+                let Some(ty) = p.get(k).and_then(|s| s.get("type")).and_then(|t| t.as_str()) else {
+                    continue;
+                };
+                if let Some(s) = v.as_str() {
+                    match ty {
+                        "integer" => {
+                            if let Ok(n) = s.trim().parse::<i64>() {
+                                *v = Value::from(n);
+                            }
+                        }
+                        "number" => {
+                            if let Ok(f) = s.trim().parse::<f64>() {
+                                if let Some(n) = serde_json::Number::from_f64(f) {
+                                    *v = Value::Number(n);
+                                }
+                            }
+                        }
+                        "boolean" => match s.trim() {
+                            "true" => *v = Value::Bool(true),
+                            "false" => *v = Value::Bool(false),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Parses the tool calls of a model reply written in `dialect`, returning `(remaining_text, calls)`.
-/// `tools` are the request's tool definitions (used to type Xing's untyped parameter text).
+/// `tools` are the request's tool definitions (used to type Xing's untyped parameter text and enforce `strict: true`).
 pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools: &[ToolDef]) -> (String, Vec<ParsedToolCall>) {
-    match dialect {
+    let (clean, mut calls) = match dialect {
         ToolDialect::Hermes => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_call_json(b, id_prefix)),
         ToolDialect::Xing => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_xing_call(b, tools, id_prefix)),
         ToolDialect::Inkling => parse_inkling_calls(text, id_prefix),
         ToolDialect::QwenXml | ToolDialect::Qwen4 => parse_qwen_xml_text(text, tools, id_prefix),
         ToolDialect::MiniCpm5 => parse_minicpm5_xml_text(text, tools, id_prefix),
         ToolDialect::Atem => parse_atem_text(text, tools, id_prefix),
+        ToolDialect::Harmony => parse_harmony_text(text, id_prefix),
         ToolDialect::Gemma4 => parse_tagged(text, "<|tool_call>", "<tool_call|>", &|b| parse_gemma_call(b, id_prefix)),
-    }
+    };
+    enforce_strict_calls(&mut calls, tools);
+    (clean, calls)
 }
 
 #[cfg(test)]
@@ -1667,6 +1797,7 @@ mod tests {
             name: "bash".into(),
             description: "run".into(),
             parameters: json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}}}),
+            strict: false,
         }]
     }
 
@@ -2025,6 +2156,7 @@ mod tests {
             name: "get_weather".into(),
             description: String::new(),
             parameters: json!({"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}, "units": {"type": "object"}}}),
+            strict: false,
         }];
         let text =
             "Checking.\n<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">42</atem:parameter>\n\
@@ -2047,5 +2179,58 @@ mod tests {
             ToolDialect::from_template(Some("x <atem:function_calls> y")),
             Some(ToolDialect::Atem)
         );
+    }
+
+    #[test]
+    fn harmony_calls_parse_and_detect() {
+        let raw = "Checking now.\n<|start|>assistant to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>{\"city\":\"Istanbul\"}<|call|>";
+        let (clean, calls) = parse_tool_calls(raw, "call_", ToolDialect::Harmony, &[]);
+        assert_eq!(clean, "Checking now.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments, json!({"city": "Istanbul"}));
+
+        // Alternate Harmony ordering: `<|channel|>commentary to=functions.NAME <|constrain|>json<|message|>`
+        let alt = "<|start|>assistant<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":\"a.rs\"}<|call|>";
+        let (clean2, calls2) = parse_tool_calls(alt, "call_", ToolDialect::Harmony, &[]);
+        assert_eq!(clean2, "");
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].name, "read_file");
+        assert_eq!(calls2[0].arguments, json!({"path": "a.rs"}));
+
+        assert_eq!(
+            ToolDialect::from_template(Some("<|start|>assistant<|channel|>analysis<|message|>")),
+            Some(ToolDialect::Harmony)
+        );
+        assert_eq!(ToolDialect::for_model(TemplateFamily::Jinja, "gpt-oss"), ToolDialect::Harmony);
+    }
+
+    #[test]
+    fn strict_tool_schema_enforcement() {
+        let raw_tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "set_alarm",
+                "description": "Set an alarm",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "hour": {"type": "integer"},
+                        "enabled": {"type": "boolean"}
+                    },
+                    "required": ["hour", "enabled"],
+                    "additionalProperties": false
+                }
+            }
+        })];
+        let defs = extract_openai_tools(&raw_tools);
+        assert_eq!(defs.len(), 1);
+        assert!(defs[0].strict);
+        assert!(strict_forced_schema(ToolDialect::Hermes, &ToolChoice::Named("set_alarm".into()), &defs).is_some());
+        let raw = "<tool_call>{\"name\":\"set_alarm\",\"arguments\":{\"hour\":\"7\",\"enabled\":\"true\",\"extra\":123}}</tool_call>";
+        let (_, calls) = parse_tool_calls(raw, "call_", ToolDialect::Hermes, &defs);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, json!({"hour": 7, "enabled": true}));
     }
 }

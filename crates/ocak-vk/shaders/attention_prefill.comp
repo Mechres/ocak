@@ -81,7 +81,10 @@ shared uint qs[R * HS];
 #define KV_KW 9u
 #define DEC_K DEC8
 #endif
-#ifdef KV_V4
+#ifdef KV_V2
+#define KV_VW 3u
+#define DEC_V DEC2
+#elif defined(KV_V4)
 #define KV_VW 5u
 #define DEC_V DEC4
 #else
@@ -180,10 +183,18 @@ void main() {
     #define LPT ((BK * HHD) / NT)
     // Word / scale offsets of pair p of a head row, per plane format. Q4: a data word holds 4 pairs, the pair within
     // the word goes to bits 30-31 of the staged word offset; Q8: a word holds 2 pairs, the pair goes to bit 31.
+    #define W2(p) (((p) / 16u) * 3u + (((p) & 15u) >> 3u))
+    #define S2(p) (((p) / 16u) * 3u + 2u)
     #define W4(p) (((p) / 16u) * 5u + (((p) & 15u) >> 2u))
     #define S4(p) (((p) / 16u) * 5u + 4u)
     #define W8(p) (((p) / 16u) * 9u + (((p) & 15u) >> 1u))
     #define S8(p) (((p) / 16u) * 9u + 8u)
+    #define DEC2(OUT, BASE, SW, SS, OK) { \
+        uint w_ = (SW) & 0x1FFFFFFFu; \
+        uint sh_ = 4u * ((SW) >> 29); \
+        uint b_ = (OK) ? ((kv[(BASE) + w_] >> sh_) & 15u) : 0u; \
+        float d_ = (OK) ? uintBitsToFloat(kv[(BASE) + (SS)]) : 0.0; \
+        OUT = packHalf2x16(vec2(float(b_ & 3u) - 1.5, float(b_ >> 2u) - 1.5) * d_); }
     #define DEC4(OUT, BASE, SW, SS, OK) { \
         uint w_ = (SW) & 0x3FFFFFFFu; \
         uint sh_ = 8u * ((SW) >> 30); \
@@ -205,7 +216,11 @@ void main() {
     #define SK(p) S8(p)
     #define SHK(e) ((e & 1u) << 31)
 #endif
-#ifdef KV_V4
+#ifdef KV_V2
+    #define WV(p) W2(p)
+    #define SV(p) S2(p)
+    #define SHV(e) ((e & 7u) << 29)
+#elif defined(KV_V4)
     #define WV(p) W4(p)
     #define SV(p) S4(p)
     #define SHV(e) ((e & 3u) << 30)

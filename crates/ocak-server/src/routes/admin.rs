@@ -216,6 +216,7 @@ pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> String {
     }
     s.push_str(&format!("ocak_tokens_generated_total {}\n", snap.tokens_generated_total));
     s.push_str(&format!("ocak_kv_radix_hits_total {}\n", snap.kv_radix_hits_total));
+    s.push_str(&format!("ocak_prompt_tokens_total {}\n", snap.prompt_tokens_total));
     s.push_str(&format!("ocak_requests_total {}\n", snap.requests_total));
     s
 }

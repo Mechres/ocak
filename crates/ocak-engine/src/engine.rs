@@ -86,6 +86,10 @@ impl NativeEngine {
             "<|message_user|>",
             "<_user>",
             "<|user|>",
+            "<|start|>",
+            "<|turn>",
+            "<start_of_turn>",
+            "<|system|>",
             "[INST]",
         ];
         // Prompts that fit are left alone; once trimming is unavoidable, also free `reserve` tokens
@@ -115,8 +119,8 @@ impl NativeEngine {
             return fit_prompt_tokens(tokens, ctx, reserve);
         }
         // at[0]=system, at[1]=first user, at[last]=generation prompt, so at[last-1] starts the
-        // most recent user turn.
-        let head_cap = (limit / 4).clamp(1, 512);
+        // most recent user turn. Keep the full system/tools turn up to half the context budget.
+        let head_cap = (limit / 2).max(1);
         let head_end = at[1].min(head_cap);
         let mut tail_start = at[at.len() - 2];
         if tail_start <= head_end {
@@ -509,8 +513,11 @@ impl NativeEngine {
             max_ctx = ctx;
         }
         #[cfg(feature = "vulkan")]
-        let vk_kv_hadamard =
-            matches!(opts.backend, BackendKind::Vulkan) && matches!(ocak_vk::kv_mode(), ocak_vk::KvMode::HQ4 | ocak_vk::KvMode::HK8V4);
+        let vk_kv_hadamard = matches!(opts.backend, BackendKind::Vulkan)
+            && matches!(
+                ocak_vk::kv_mode(),
+                ocak_vk::KvMode::HQ4 | ocak_vk::KvMode::HK8V4 | ocak_vk::KvMode::HK4V2
+            );
         #[cfg(not(feature = "vulkan"))]
         let vk_kv_hadamard = false;
         let kv_hadamard = vk_kv_hadamard || matches!(hip_kv_mode, 4 | 5);
@@ -518,6 +525,7 @@ impl NativeEngine {
             "f32"
         } else if kv_gtt {
             match (kv_pair_words, kv_hadamard) {
+                (8, true) => "hk4v2-gtt",
                 (10, true) => "hq4-gtt",
                 (10, false) => "q4-gtt",
                 (14, true) => "hk8v4-gtt",
@@ -526,6 +534,7 @@ impl NativeEngine {
             }
         } else if kv_q8 {
             match (kv_pair_words, kv_hadamard) {
+                (8, true) => "hk4v2",
                 (10, true) => "hq4",
                 (10, false) => "q4",
                 (14, true) => "hk8v4",
@@ -1736,8 +1745,53 @@ impl NativeEngine {
                 finish = FinishReason::Cancelled;
                 break;
             }
-            if gen_tokens.len() >= req.max_tokens || tokens.len() >= self.max_ctx {
+            if gen_tokens.len() >= req.max_tokens {
                 break;
+            }
+            if tokens.len() >= self.max_ctx {
+                let shift_on = std::env::var("OCAK_CONTEXT_SHIFT").map(|v| v != "0").unwrap_or(true);
+                if !shift_on || self.cfg.is_hybrid || has_images || self.max_ctx < 64 {
+                    break;
+                }
+                // Context shifting: keep the head (system prompt / BOS) plus the most recent ~3/4 of
+                // the window, drop ~1/4 of the oldest middle tokens, reset KV pages, and re-prefill so
+                // long chats and agent loops continue seamlessly instead of truncating at `max_ctx`.
+                let keep_head = (self.max_ctx / 8).clamp(4, 256);
+                let drop_n = (self.max_ctx / 4).max(16);
+                let tail_start = (keep_head + drop_n).min(tokens.len().saturating_sub(1));
+                let mut shifted = Vec::with_capacity(self.max_ctx);
+                shifted.extend_from_slice(&tokens[..keep_head]);
+                shifted.extend_from_slice(&tokens[tail_start..]);
+                let dropped = tokens.len() - shifted.len();
+                eprintln!(
+                    "ocak: context shift at {} tokens (dropped {dropped}, kept head={keep_head} + tail={})",
+                    tokens.len(),
+                    shifted.len() - keep_head
+                );
+                self.pager.release(&pages);
+                pages.clear();
+                for p in 0..shifted.len() {
+                    if let Err(e) = ensure_page(&mut self.pager, &mut pages, p) {
+                        self.pager.release(&pages);
+                        return Err(e);
+                    }
+                }
+                if let Err(e) = self.exec.forward_batch(
+                    &shifted,
+                    0,
+                    &pages,
+                    Out {
+                        logits: true,
+                        hidden: false,
+                    },
+                ) {
+                    self.pager.release(&pages);
+                    return Err(e);
+                }
+                logits_buf.copy_from_slice(self.exec.logits());
+                eval_len = shifted.len();
+                tokens = shifted;
+                continue 'gen;
             }
 
             let pos = tokens.len() - 1;

@@ -208,6 +208,11 @@ fn main() {
         ("quant_swiglu_q8", "shaders/quant_swiglu_q8.comp", &[]),
         ("mla_attn_prefill_f2", "shaders/mla_attn_prefill_f2.comp", &["-DFDOT2"]),
         ("mla_mha_prefill", "shaders/mla_mha_prefill.comp", &[]),
+        (
+            "mla_mha_prefill_256",
+            "shaders/mla_mha_prefill.comp",
+            &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DBK=8u"],
+        ),
         ("inkling_attn_prefill_f2", "shaders/inkling_attn_prefill.comp", &["-DFDOT2"]),
         ("quant_q8_256", "shaders/quant_q8.comp", &["-DGROUP256"]),
         ("idx_score", "shaders/idx_topk.comp", &["-DSCORE"]),
@@ -398,8 +403,20 @@ fn main() {
             (format!("{n}_v4"), src.clone(), d)
         })
         .collect();
+    // K4+V2 (OCAK_KV_QUANT=hk4v2): K is 4-bit (5 words), V is 2-bit (3 words) — 2.25x smaller than Q8.
+    let k4v2_twins: Vec<(String, String, Vec<String>)> = jobs
+        .iter()
+        .filter(|(n, _, _)| kv_modules.contains(&n.as_str()))
+        .map(|(n, src, defs)| {
+            let mut d = defs.clone();
+            d.push("-DKV_K4".to_string());
+            d.push("-DKV_V2".to_string());
+            (format!("{n}_k4v2"), src.clone(), d)
+        })
+        .collect();
     jobs.extend(v4_twins);
     jobs.extend(twins);
+    jobs.extend(k4v2_twins);
     // One tiled-prefill matmul source, specialised per weight format.
     let tiled = [
         ("q4_k", "Q4_K"),

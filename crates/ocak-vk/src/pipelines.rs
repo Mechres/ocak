@@ -10,6 +10,7 @@ macro_rules! kv_spv {
             crate::KvMode::Q8 => &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, ".spv"))[..],
             crate::KvMode::K8V4 | crate::KvMode::HK8V4 => &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, "_v4.spv"))[..],
             crate::KvMode::Q4 | crate::KvMode::HQ4 => &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, "_q4.spv"))[..],
+            crate::KvMode::HK4V2 => &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, "_k4v2.spv"))[..],
         }
     };
 }
@@ -171,6 +172,8 @@ pub(crate) struct Pipelines {
     pub(crate) mla_attn_prefill_f2: Option<PipelineBundle>,
     /// Unabsorbed MLA prefill attention (mla_mha_prefill.comp; needs the mixed-float dot like the f2 builds).
     pub(crate) mla_mha_prefill: Option<PipelineBundle>,
+    /// Unabsorbed MLA prefill attention for nope=192, value=256 (GLM-4.7-Flash / DeepSeek2 256/256).
+    pub(crate) mla_mha_prefill_256: Option<PipelineBundle>,
     pub(crate) mla_unpack_latent: PipelineBundle,
     pub(crate) attention_prefill_128: PipelineBundle,
     pub(crate) attention_prefill_256: PipelineBundle,
@@ -341,6 +344,7 @@ impl Pipelines {
         .chain(self.attention_prefill_128_f2.iter())
         .chain(self.mla_attn_prefill_f2.iter())
         .chain(self.mla_mha_prefill.iter())
+        .chain(self.mla_mha_prefill_256.iter())
         .chain(self.inkling_attn_prefill_f2.iter())
         .chain(self.attention_prefill_256_f2.iter())
         .chain(self.attention_prefill_512q_f2.iter())
@@ -950,6 +954,16 @@ impl Pipelines {
                 Some(bp(
                     include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill.spv")),
                     "mla_mha_prefill",
+                    6,
+                    28,
+                )?)
+            } else {
+                None
+            },
+            mla_mha_prefill_256: if has_mixed_dot {
+                Some(bp(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_256.spv")),
+                    "mla_mha_prefill_256",
                     6,
                     28,
                 )?)

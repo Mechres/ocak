@@ -211,6 +211,43 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Unabsorbed MLA prefill attention for nope = 192, value = 256 (GLM-4.7-Flash / DeepSeek2).
+    pub fn mla_mha_prefill_256(
+        &mut self,
+        q_full: &Buffer,
+        kv_cache: &Buffer,
+        k_dec: &Buffer,
+        v_dec: &Buffer,
+        out: &Buffer,
+        ml: &Buffer,
+        nh: u32,
+        kv_layer_off: u32,
+        pos: u32,
+        batch: u32,
+        k_lo: u32,
+        k_n: u32,
+        first: bool,
+        last: bool,
+        kq_scale: f32,
+    ) {
+        let p = self
+            .ctx
+            .pipelines
+            .mla_mha_prefill_256
+            .as_ref()
+            .expect("mla_mha_prefill_256 needs the mixed-float dot");
+        let flags = u32::from(first) | (u32::from(last) << 1);
+        let pc = [kv_layer_off, pos, batch, k_lo, k_n, flags, kq_scale.to_bits()];
+        self.dispatch_raw(
+            p,
+            &[q_full.buf, kv_cache.buf, k_dec.buf, v_dec.buf, out.buf, ml.buf],
+            bytemuck::cast_slice(&pc),
+            nh,
+            batch.div_ceil(MLA_MHA_ROWS),
+            1,
+        );
+    }
+
     pub fn inkling_mix(
         &mut self,
         blocks: &Buffer,

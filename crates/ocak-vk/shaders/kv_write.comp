@@ -24,7 +24,9 @@ layout(push_constant) uniform PC {
 #else
 #define KV_KW 9u
 #endif
-#ifdef KV_V4
+#ifdef KV_V2
+#define KV_VW 3u
+#elif defined(KV_V4)
 #define KV_VW 5u
 #else
 #define KV_VW 9u
@@ -32,6 +34,33 @@ layout(push_constant) uniform PC {
 
 // Quantize one block of `nvals` (<= 32) values of K (isv = false) or V (isv = true) into `dst`.
 void write_block(bool isv, uint src, uint nvals, uint dst) {
+#ifdef KV_V2
+    if (isv) {
+        // 2-bit mid-riser symmetric Gaussian quantizer (levels {-1.5, -0.5, +0.5, +1.5} * d):
+        // RMS-calibrated scale d = rms * 0.9957 matches Lloyd-Max optimal 2-bit Gaussian (~9.30 dB SQNR).
+        float ss = 0.0;
+        for (uint j = 0u; j < nvals; j++) {
+            float x = v[src + j];
+            ss += x * x;
+        }
+        float rms = sqrt(ss / max(float(nvals), 1.0));
+        float d = max(rms * 0.9957, 1e-20);
+        kv[dst + 2u] = floatBitsToUint(d);
+        for (uint w = 0u; w < 2u; w++) {
+            uint word = 0u;
+            for (uint j = 0u; j < 16u; j++) {
+                uint i = w * 16u + j;
+                uint q = 2u;
+                if (i < nvals) {
+                    q = uint(clamp(floor(v[src + i] / d + 2.0), 0.0, 3.0));
+                }
+                word |= (q & 3u) << (2u * j);
+            }
+            kv[dst + w] = word;
+        }
+        return;
+    }
+#endif
 #ifdef KV_K4
     bool four = true;
 #else

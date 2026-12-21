@@ -110,10 +110,118 @@ fn split_muse(raw: &str) -> (Option<String>, String) {
     (r_opt, content.trim().to_string())
 }
 
+/// OpenAI Harmony (gpt-oss) message markers (kept visible by the detokenizer).
+const HARMONY_MARKERS: &[&str] = &["<|start|>", "<|message|>", "<|end|>", "<|call|>"];
+
+/// Classifies a Harmony message header (text between `<|start|>` and `<|message|>`) into
+/// reasoning (`analysis`), tool call (`to=functions.*` / `to=...` on commentary), or answer (`final`/preamble).
+fn harmony_kind(header: &str) -> MuseKind {
+    // Examples:
+    //   "<|channel|>analysis"
+    //   "assistant<|channel|>analysis"
+    //   "assistant<|channel|>final"
+    //   "assistant to=functions.get_weather<|channel|>commentary json"
+    //   "assistant<|channel|>commentary to=functions.get_weather <|constrain|>json"
+    //   " to=functions.get_weather<|channel|>commentary<|constrain|>json"
+    if header.contains("to=") {
+        return MuseKind::Tool;
+    }
+    if let Some((_, after_ch)) = header.split_once("<|channel|>") {
+        let ch = after_ch
+            .split(|c: char| c.is_whitespace() || c == '<')
+            .next()
+            .unwrap_or("");
+        if ch == "analysis" {
+            return MuseKind::Reasoning;
+        }
+    }
+    MuseKind::Content
+}
+
+/// OpenAI Harmony (gpt-oss): splits `<|start|>assistant<|channel|>CH<|message|>BODY<|end|>` messages.
+/// `analysis` is reasoning, `final` (and commentary without `to=`) is answer content, and a message
+/// with `to=` (tool call) is kept in content as `<|start|>HEADER<|message|>BODY<|call|>` for `parse_harmony_text`.
+fn split_harmony(raw: &str) -> (Option<String>, String) {
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut in_header = raw.trim_start().starts_with("<|channel|>") || raw.trim_start().starts_with("to=");
+    let mut header = String::new();
+    let mut kind = MuseKind::Content;
+    let mut rest = raw;
+    loop {
+        let next = HARMONY_MARKERS
+            .iter()
+            .filter_map(|m| rest.find(m).map(|p| (p, *m)))
+            .min_by_key(|(p, _)| *p);
+        let (seg, marker) = match next {
+            Some((pos, m)) => (&rest[..pos], Some(m)),
+            None => (rest, None),
+        };
+        if in_header {
+            header.push_str(seg);
+        } else {
+            match kind {
+                MuseKind::Reasoning => reasoning.push_str(seg),
+                MuseKind::Content | MuseKind::Tool => content.push_str(seg),
+            }
+        }
+        let Some(marker) = marker else { break };
+        rest = &rest[seg.len() + marker.len()..];
+        match marker {
+            "<|start|>" => {
+                in_header = true;
+                header.clear();
+            }
+            "<|message|>" => {
+                kind = if in_header {
+                    harmony_kind(&header)
+                } else {
+                    MuseKind::Content
+                };
+                if kind == MuseKind::Tool {
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    content.push_str("<|start|>");
+                    content.push_str(header.trim());
+                    content.push_str("<|message|>");
+                }
+                in_header = false;
+                header.clear();
+            }
+            "<|call|>" | "<|end|>" => {
+                if kind == MuseKind::Tool {
+                    content.push_str("<|call|>");
+                } else if kind == MuseKind::Reasoning && !reasoning.ends_with('\n') && !reasoning.is_empty() {
+                    reasoning.push('\n');
+                }
+                in_header = false;
+                header.clear();
+                kind = MuseKind::Content;
+            }
+            _ => {}
+        }
+    }
+    if in_header
+        && !header.trim_start().starts_with("<|channel|>")
+        && !header.trim_start().starts_with("to=")
+        && !header.trim_start().starts_with("assistant")
+    {
+        content.push_str(&header);
+    }
+    let r = reasoning.trim();
+    let r_opt = if r.is_empty() { None } else { Some(r.to_string()) };
+    (r_opt, content.trim().to_string())
+}
+
 /// Splits a completed model output into `(reasoning, content)`.
 /// `started_in_think` is true when the prompt itself opened `<think>` (e.g. Xing with thinking enabled).
 pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, String) {
-    // 1. Inkling messages: `<|message_model|>` opens a message whose header is `<|content_thinking|>`,
+    // 0. OpenAI Harmony (gpt-oss): `<|channel|>analysis<|message|>...<|end|><|start|>assistant<|channel|>final<|message|>...`
+    if raw.contains("<|channel|>") {
+        return split_harmony(raw);
+    }
+    // 1. Muse Glimmer & Inkling messages: `<|message_model|>` opens a message whose header is `<|content_thinking|>`,
     // `<|content_text|>` or `TOOL_NAME<|content_invoke_tool_json|>` (a tool call, kept in the content for
     // `parse_tool_calls` as "\nNAME<|content_invoke_tool_json|>{json}"), and `<|end_message|>` closes it.
     if raw.contains("<|message|>") || raw.trim_start().starts_with("to=self") {
@@ -282,6 +390,10 @@ const TAGS: &[&str] = &[
     "<|start|>",
     "<|message|>",
     "<|eom|>",
+    "<|channel|>",
+    "<|constrain|>",
+    "<|end|>",
+    "<|call|>",
 ];
 
 /// Incremental streaming splitter emitting `(reasoning_delta, content_delta)` chunks.
@@ -299,6 +411,8 @@ pub struct StreamReasoningSplitter {
     label_buf: String,
     /// Muse Glimmer: the header in `header_buf` ends at `<|message|>`, which picks the message's kind.
     muse: bool,
+    /// OpenAI Harmony (gpt-oss): headers carry `<|channel|>analysis|final|commentary` and optional `to=functions.*`.
+    harmony: bool,
 }
 
 impl StreamReasoningSplitter {
@@ -313,6 +427,7 @@ impl StreamReasoningSplitter {
             strip_label: false,
             label_buf: String::new(),
             muse: false,
+            harmony: false,
         }
     }
 
@@ -321,6 +436,16 @@ impl StreamReasoningSplitter {
     pub fn new_muse(prompt_opened_message: bool) -> Self {
         let mut s = Self::new(false);
         s.muse = true;
+        s.header = !prompt_opened_message;
+        s.trim_leading_content_ws = true;
+        s
+    }
+
+    /// OpenAI Harmony (gpt-oss): the reply opens inside the first message header (`<|channel|>analysis<|message|>`)
+    /// unless the prompt already opened `<|channel|>final<|message|>`.
+    pub fn new_harmony(prompt_opened_message: bool) -> Self {
+        let mut s = Self::new(false);
+        s.harmony = true;
         s.header = !prompt_opened_message;
         s.trim_leading_content_ws = true;
         s
@@ -393,13 +518,32 @@ impl StreamReasoningSplitter {
                         self.in_think = false;
                     }
                     "<|start|>" => {
-                        self.muse = true;
+                        if !self.harmony {
+                            self.muse = true;
+                        }
                         self.header = true;
                         self.header_buf.clear();
                     }
+                    "<|channel|>" => {
+                        self.harmony = true;
+                        if !self.header {
+                            self.header = true;
+                            self.header_buf.clear();
+                        }
+                        self.header_buf.push_str("<|channel|>");
+                    }
+                    "<|constrain|>" => {
+                        if self.header {
+                            self.header_buf.push_str("<|constrain|>");
+                        }
+                    }
                     "<|message|>" => {
                         let kind = if self.header {
-                            muse_kind(&self.header_buf)
+                            if self.harmony || self.header_buf.contains("<|channel|>") {
+                                harmony_kind(&self.header_buf)
+                            } else {
+                                muse_kind(&self.header_buf)
+                            }
                         } else {
                             MuseKind::Content
                         };
@@ -412,7 +556,7 @@ impl StreamReasoningSplitter {
                             self.trim_leading_content_ws = true;
                         }
                     }
-                    "<|eom|>" => {
+                    "<|eom|>" | "<|end|>" | "<|call|>" => {
                         self.header = false;
                         self.tool_tail = false;
                         self.in_think = false;
@@ -691,5 +835,39 @@ mod tests {
         let (_, mut c) = sp.push("Sure.<|eom|><|start|>assistant to=f<|message|><atem:function_calls><atem:invoke name=\"f\">");
         c.push_str(&sp.flush().1);
         assert_eq!(c, "Sure.");
+    }
+
+    #[test]
+    fn splits_and_streams_harmony_messages() {
+        let raw = "<|channel|>analysis<|message|>2 + 2 = 4.<|end|><|start|>assistant<|channel|>final<|message|>4.";
+        assert_eq!(split_reasoning(raw, false), (Some("2 + 2 = 4.".into()), "4.".into()));
+        // Streaming across arbitrary chunk sizes
+        for step in [1usize, 3, 7, 13] {
+            let mut sp = StreamReasoningSplitter::new_harmony(false);
+            let (mut r, mut c) = (String::new(), String::new());
+            let chars: Vec<char> = raw.chars().collect();
+            for ch in chars.chunks(step) {
+                let (a, b) = sp.push(&ch.iter().collect::<String>());
+                r.push_str(&a);
+                c.push_str(&b);
+            }
+            let (a, b) = sp.flush();
+            r.push_str(&a);
+            c.push_str(&b);
+            assert_eq!((r.as_str(), c.as_str()), ("2 + 2 = 4.", "4."), "step {step}");
+        }
+        // Tool call in commentary channel is preserved in content for parse_harmony_text, never streamed as text.
+        let call = "<|channel|>analysis<|message|>Need weather.<|end|>\
+                    <|start|>assistant to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>{\"city\":\"Paris\"}<|call|>";
+        let (r, c) = split_reasoning(call, false);
+        assert_eq!(r.as_deref(), Some("Need weather."));
+        assert!(c.contains("to=functions.get_weather"), "{c}");
+        assert!(c.contains("{\"city\":\"Paris\"}"), "{c}");
+
+        let mut sp = StreamReasoningSplitter::new_harmony(false);
+        let (r1, c1) = sp.push(call);
+        let (r2, c2) = sp.flush();
+        assert_eq!(format!("{r1}{r2}"), "Need weather.");
+        assert_eq!(format!("{c1}{c2}"), "");
     }
 }

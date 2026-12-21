@@ -136,8 +136,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja
         && (prompt.trim_end().ends_with("<think>") || prompt.trim_end().ends_with("<|channel>thought"));
     let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
-    // Muse Glimmer: the reply is a series of addressed messages; a prompt ending in `<|message|>` already opened one.
+    // Muse Glimmer & OpenAI Harmony (gpt-oss): the reply is a series of addressed/channel messages; a prompt ending in `<|message|>` already opened one.
     let muse_opened = (dialect == tools::ToolDialect::Atem).then(|| prompt.trim_end().ends_with("<|message|>"));
+    let harmony_opened = (dialect == tools::ToolDialect::Harmony).then(|| prompt.trim_end().ends_with("<|message|>"));
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
     // Image markers counted as placeholders (one per image part), before they become marker text: a client's literal
     // "<|image_pad|>" is fenced text, not a marker, and must not fail the count.
@@ -156,6 +157,11 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
         tool_choice.prefill_for(dialect).unwrap_or_default()
     } else {
         String::new()
+    };
+    let strict_schema = if !call_prefix.is_empty() {
+        tools::strict_forced_schema(dialect, &tool_choice, &tool_defs)
+    } else {
+        None
     };
     prompt.push_str(&call_prefix);
     let internal_stop = tools::forced_call_stop(dialect, &call_prefix, &req.stop_sequences);
@@ -200,8 +206,8 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
             .cloned()
             .chain(internal_stop.map(str::to_string))
             .collect(),
-        json_mode: false,
-        json_schema: None,
+        json_mode: strict_schema.is_some(),
+        json_schema: strict_schema,
         logprobs: None,
         thinking: think_budget.map(|m| ThinkingCfg { max_tokens: m }),
         images,
@@ -238,9 +244,10 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
             {
                 return;
             }
-            let mut splitter = match muse_opened {
-                Some(opened) => reasoning::StreamReasoningSplitter::new_muse(opened),
-                None => reasoning::StreamReasoningSplitter::new(started_in_think),
+            let mut splitter = match (muse_opened, harmony_opened) {
+                (Some(opened), _) => reasoning::StreamReasoningSplitter::new_muse(opened),
+                (_, Some(opened)) => reasoning::StreamReasoningSplitter::new_harmony(opened),
+                (None, None) => reasoning::StreamReasoningSplitter::new(started_in_think),
             };
             let mut gate = if call_prefix.is_empty() {
                 tools::ToolCallGate::new(has_tools, dialect)

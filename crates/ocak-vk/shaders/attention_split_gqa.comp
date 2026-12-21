@@ -41,6 +41,13 @@ shared float sm_l[NG][GMAX];
 shared vec4 sm_acc[NG][NJ * 32u];
 
 // 8 quads per block. Q8: 8 int8 data words + f32 scale; Q4: 4 nibble words (stored q + 8) + f32 scale.
+vec4 q2_quad(uint base, uint w) {
+    uint blk = w >> 3u;
+    uint sub = w & 7u;
+    uint b = (kv[base + blk * 3u + (sub >> 2u)] >> (8u * (sub & 3u))) & 0xFFu;
+    float d = uintBitsToFloat(kv[base + blk * 3u + 2u]);
+    return vec4(float(b & 3u) - 1.5, float((b >> 2u) & 3u) - 1.5, float((b >> 4u) & 3u) - 1.5, float(b >> 6u) - 1.5) * d;
+}
 vec4 q4_quad(uint base, uint w) {
     uint blk = w >> 3u;
     uint h = (kv[base + blk * 5u + ((w & 7u) >> 1u)] >> (16u * (w & 1u))) & 0xFFFFu;
@@ -60,7 +67,10 @@ vec4 q8_quad(uint base, uint w) {
 #define KV_KW 9u
 #define DEC_K q8_quad
 #endif
-#ifdef KV_V4
+#ifdef KV_V2
+#define KV_VW 3u
+#define DEC_V q2_quad
+#elif defined(KV_V4)
 #define KV_VW 5u
 #define DEC_V q4_quad
 #else

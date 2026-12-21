@@ -230,10 +230,10 @@ fn mla_unabs_enabled() -> bool {
     std::env::var("OCAK_XING_MLA_UNABS").map(|v| v != "0").unwrap_or(true)
 }
 
-/// Keys per unabsorbed attention range: as many decompressed rows (n_head x 128 floats) as `q_lat` holds.
+/// Keys per unabsorbed attention range: as many decompressed rows (n_head x max(nope, value_dim) floats) as `q_lat` holds.
 #[cfg(feature = "vulkan")]
-fn mla_unabs_range() -> usize {
-    XING_PREFILL_BATCH * 512 / 128
+fn mla_unabs_range(max_dim: usize) -> usize {
+    XING_PREFILL_BATCH * 512 / max_dim
 }
 
 /// wk_b ([nh][512 latent rows][128]) transposed per head into a Q8_0 [nh * 128][512] matrix: K nope = this x latent.
@@ -584,14 +584,13 @@ impl XingExec {
             _ => None,
         };
 
-        // Unabsorbed long-prompt prefill attention: Xing's MLA shape and the mixed-float dot kernel.
+        // Unabsorbed long-prompt prefill attention: Xing (192/128) and DeepSeek2/GLM-4.7-Flash (256/256) MLA shapes.
         #[cfg(feature = "vulkan")]
         let unabs_ok = vk.as_ref().is_some_and(|c| c.has_mla_mha_prefill())
             && mla_unabs_enabled()
             && cfg.kv_rank == 512
             && cfg.n_rot == 64
-            && cfg.key_dim == 192
-            && cfg.value_dim == 128;
+            && ((cfg.key_dim == 192 && cfg.value_dim == 128) || (cfg.key_dim == 256 && cfg.value_dim == 256));
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
@@ -916,7 +915,7 @@ impl XingExec {
                         mk(pb * cfg.n_used * cfg.n_embd),
                         mk(cfg.n_expert.max(1) * (pb + 1)),
                         upload_f32_buf(c, &head_ids_v),
-                        mk(4),
+                        mk(32),
                     ) {
                         (
                             Some(ones),
@@ -977,7 +976,11 @@ impl XingExec {
                             moe_tmp,
                             moe_list,
                             head_ids,
-                            mla_lat: if unabs_ok { mk(mla_unabs_range() * cfg.kv_rank) } else { None },
+                            mla_lat: if unabs_ok {
+                                mk(mla_unabs_range(cfg.value_dim.max(cfg.key_dim - cfg.n_rot)) * cfg.kv_rank)
+                            } else {
+                                None
+                            },
                             mla_ml: if unabs_ok { mk(pb * cfg.n_head * 2) } else { None },
                         }),
                         _ => None,
@@ -1246,6 +1249,82 @@ impl Executor for XingExec {
         &self.hidden
     }
 
+    fn max_verify_drafts(&self) -> usize {
+        #[cfg(feature = "vulkan")]
+        // Only enable batched verify when all MoE layers are resident in VRAM (`moe_stage.is_none()`):
+        // GTT-spilled layers rely on the single-token LRU expert cache, which is faster than uncached GTT `qmm_grouped`.
+        if self.gpu_pipe.is_some() && self.vk.is_some() && self.vk_output.is_some() && self.moe_stage.is_none() {
+            // Reuses `gp.q_lat` (XING_PREFILL_BATCH * n_head * kv_rank floats) for the batched verify logits.
+            let cap = (XING_PREFILL_BATCH * self.cfg.n_head * self.cfg.kv_rank) / self.cfg.n_vocab.max(1);
+            return cap.saturating_sub(1).min(12);
+        }
+        0
+    }
+
+    fn restore_recurrent(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn restore_recurrent_to(&mut self, _k: usize) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
+        #[cfg(feature = "vulkan")]
+        if !tokens.is_empty()
+            && tokens.len() <= self.max_verify_drafts() + 1
+            && self.gpu_pipe.is_some()
+            && self.vk.is_some()
+            && self.vk_output.is_some()
+        {
+            if pos0 + tokens.len() > self.max_ctx {
+                return Err(EngineError::Context(format!(
+                    "pos {} >= max_ctx {}",
+                    pos0 + tokens.len() - 1,
+                    self.max_ctx
+                )));
+            }
+            let ids = self.forward_verify_gpu_argmax(tokens, pos0)?;
+            let hidden = vec![Vec::new(); tokens.len()];
+            return Ok(Some((ids, hidden)));
+        }
+        let _ = (tokens, pos0);
+        Ok(None)
+    }
+
+    fn forward_verify_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
+        #[cfg(feature = "vulkan")]
+        if !tokens.is_empty()
+            && tokens.len() <= self.max_verify_drafts() + 1
+            && self.gpu_pipe.is_some()
+            && self.vk.is_some()
+            && self.vk_output.is_some()
+        {
+            if pos0 + tokens.len() > self.max_ctx {
+                return Err(EngineError::Context(format!(
+                    "pos {} >= max_ctx {}",
+                    pos0 + tokens.len() - 1,
+                    self.max_ctx
+                )));
+            }
+            let logits = self.forward_verify_gpu_logits(tokens, pos0)?;
+            let hidden = vec![Vec::new(); tokens.len()];
+            return Ok(Some((logits, hidden)));
+        }
+        let _ = (tokens, pos0);
+        Ok(None)
+    }
+
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
         if tokens.len() <= 1 {
             if let Some(&tok) = tokens.first() {
@@ -1300,8 +1379,44 @@ fn qmmt_ok(ty: ocak_vk::WType) -> bool {
 }
 
 #[cfg(feature = "vulkan")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XingVerifyOut {
+    None,
+    Argmax,
+    Logits,
+}
+
+#[cfg(feature = "vulkan")]
 impl XingExec {
     fn forward_batch_gpu_chunk(&mut self, chunk: &[u32], pos0: usize, out: Out) -> Result<(), EngineError> {
+        self.forward_batch_gpu_inner(chunk, pos0, out, XingVerifyOut::None).map(|_| ())
+    }
+
+    fn forward_verify_gpu_argmax(&mut self, chunk: &[u32], pos0: usize) -> Result<Vec<u32>, EngineError> {
+        let out = Out {
+            logits: false,
+            hidden: false,
+        };
+        let (ids, _) = self.forward_batch_gpu_inner(chunk, pos0, out, XingVerifyOut::Argmax)?;
+        Ok(ids)
+    }
+
+    fn forward_verify_gpu_logits(&mut self, chunk: &[u32], pos0: usize) -> Result<Vec<Vec<f32>>, EngineError> {
+        let out = Out {
+            logits: false,
+            hidden: false,
+        };
+        let (_, logits) = self.forward_batch_gpu_inner(chunk, pos0, out, XingVerifyOut::Logits)?;
+        Ok(logits)
+    }
+
+    fn forward_batch_gpu_inner(
+        &mut self,
+        chunk: &[u32],
+        pos0: usize,
+        out: Out,
+        verify: XingVerifyOut,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), EngineError> {
         let c = self.cfg;
         let (ne, nh, latent, n_rot, nope, vdim) = (c.n_embd, c.n_head, c.kv_rank, c.n_rot, c.key_dim - c.n_rot, c.value_dim);
         let hd = latent + n_rot;
@@ -1455,7 +1570,7 @@ impl XingExec {
             };
             if let Some((wt, lat, ml)) = unabs {
                 let n_keys = pos0 + bs;
-                let range = mla_unabs_range();
+                let range = mla_unabs_range(vdim.max(nope));
                 let mut k_lo = 0usize;
                 while k_lo < n_keys {
                     let n = range.min(n_keys - k_lo);
@@ -1464,23 +1579,43 @@ impl XingExec {
                     rec.qmm(wt.ty, &wt.buf, 0, lat, 0, &gp.q_lat, 0, wt.k, wt.m, n as u32);
                     rec.qmm(vvb.ty, &vvb.buf, 0, lat, 0, &gp.attn_lat, 0, vvb.k, vvb.m * nh as u32, n as u32);
                     rec.barrier();
-                    rec.mla_mha_prefill(
-                        &gp.q_full,
-                        &gp.kv_cache,
-                        &gp.q_lat,
-                        &gp.attn_lat,
-                        &gp.val_all,
-                        ml,
-                        nh as u32,
-                        kv_layer_off,
-                        pos0 as u32,
-                        batch,
-                        k_lo as u32,
-                        n as u32,
-                        k_lo == 0,
-                        k_lo + n >= n_keys,
-                        kq_scale,
-                    );
+                    if vdim == 256 {
+                        rec.mla_mha_prefill_256(
+                            &gp.q_full,
+                            &gp.kv_cache,
+                            &gp.q_lat,
+                            &gp.attn_lat,
+                            &gp.val_all,
+                            ml,
+                            nh as u32,
+                            kv_layer_off,
+                            pos0 as u32,
+                            batch,
+                            k_lo as u32,
+                            n as u32,
+                            k_lo == 0,
+                            k_lo + n >= n_keys,
+                            kq_scale,
+                        );
+                    } else {
+                        rec.mla_mha_prefill(
+                            &gp.q_full,
+                            &gp.kv_cache,
+                            &gp.q_lat,
+                            &gp.attn_lat,
+                            &gp.val_all,
+                            ml,
+                            nh as u32,
+                            kv_layer_off,
+                            pos0 as u32,
+                            batch,
+                            k_lo as u32,
+                            n as u32,
+                            k_lo == 0,
+                            k_lo + n >= n_keys,
+                            kq_scale,
+                        );
+                    }
                     k_lo += n;
                     if k_lo < n_keys {
                         rec.barrier();
@@ -1686,9 +1821,10 @@ impl XingExec {
                     // grouped tiled matmul per projection (each expert's weights read once per tile).
                     let grouped = qmmt_ok(vg.ty) && qmmt_ok(vu.ty) && qmmt_ok(vd.ty) && c.n_expert <= 256;
                     let n_exp = c.n_expert as u32;
-                    // GTT-resident experts: one DMA copy per tensor into VRAM staging.
+                    // GTT-resident experts: one DMA copy per tensor into VRAM staging (only worthwhile when
+                    // enough tokens activate most experts; small verify/prefill batches read only active experts).
                     let staged: Option<[&Buffer; 3]> = match &self.moe_stage {
-                        Some(st) if grouped && vg.in_gtt => {
+                        Some(st) if grouped && vg.in_gtt && bs >= 16 => {
                             for (src, dst) in [(vg, &st[0]), (vu, &st[1]), (vd, &st[2])] {
                                 rec.copy_buf_bytes(&src.buf, dst, src.slice_bytes * c.n_expert as u64);
                             }
@@ -1836,6 +1972,38 @@ impl XingExec {
         }
 
         let st_final = if cur_a { &gp.streams_a } else { &gp.streams_b };
+        if verify != XingVerifyOut::None {
+            let final_src = if c.has_hc {
+                rec.hc_mix_batch(st_final, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 2, batch);
+                rec.barrier();
+                &gp.inp
+            } else {
+                st_final
+            };
+            rec.rms_norm_batch(final_src, 0, &gp.out_norm, 0, &gp.normed, 0, ne as u32, c.eps, batch);
+            rec.barrier();
+            rec.qmm(vout.ty, &vout.buf, 0, &gp.normed, 0, &gp.q_lat, 0, vout.k, vout.m, batch);
+            rec.barrier();
+            if verify == XingVerifyOut::Argmax {
+                for t in 0..bs {
+                    rec.argmax_at(&gp.q_lat, (t * c.n_vocab) as u64, &gp.argmax_buf, t as u32, vout.m);
+                }
+                rec.barrier();
+            }
+            rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+            if verify == XingVerifyOut::Argmax {
+                let mut ids = vec![0u32; bs];
+                c_vk.download(&gp.argmax_buf, 0, bytemuck::cast_slice_mut(&mut ids))
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                return Ok((ids, Vec::new()));
+            } else {
+                let mut flat = vec![0f32; bs * c.n_vocab];
+                c_vk.download(&gp.q_lat, 0, bytemuck::cast_slice_mut(&mut flat))
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                let rows = flat.chunks_exact(c.n_vocab).map(|s| s.to_vec()).collect();
+                return Ok((Vec::new(), rows));
+            }
+        }
         if out.logits || out.hidden {
             let last_off = ((bs - 1) * ne) as u64;
             if c.has_hc {
@@ -1860,7 +2028,7 @@ impl XingExec {
             c_vk.download(&gp.logits_buf, 0, bytemuck::cast_slice_mut(&mut self.logits))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
         }
-        Ok(())
+        Ok((Vec::new(), Vec::new()))
     }
 }
 

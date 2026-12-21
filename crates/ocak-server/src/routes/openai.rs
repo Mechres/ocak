@@ -425,7 +425,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 .map(str::to_string)
         })
         .map(|e| if e == "none" { "off".to_string() } else { e })
-        .filter(|e| matches!(e.as_str(), "xhigh" | "high" | "low" | "off"));
+        .filter(|e| matches!(e.as_str(), "xhigh" | "high" | "medium" | "low" | "off"));
     let enable_thinking = effort.as_deref() != Some("off")
         && req
             .chat_template_kwargs
@@ -462,13 +462,24 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja
         && (prompt.trim_end().ends_with("<think>") || prompt.trim_end().ends_with("<|channel>thought"));
     let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
-    // Muse Glimmer: the reply is a series of addressed messages; a prompt ending in `<|message|>` already opened one.
+    // Muse Glimmer & OpenAI Harmony (gpt-oss): the reply is a series of addressed/channel messages; a prompt ending in `<|message|>` already opened one.
     let muse_opened = (dialect == tools::ToolDialect::Atem).then(|| prompt.trim_end().ends_with("<|message|>"));
+    let harmony_opened = (dialect == tools::ToolDialect::Harmony).then(|| prompt.trim_end().ends_with("<|message|>"));
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
         tool_choice.prefill_for(dialect).unwrap_or_default()
     } else {
         String::new()
+    };
+    // When a forced named Hermes tool has `strict: true`, constrain the arguments JSON with SchemaGrammar.
+    let strict_schema = if !call_prefix.is_empty() && json_schema.is_none() {
+        tools::strict_forced_schema(dialect, &tool_choice, &tool_defs)
+    } else {
+        None
+    };
+    let (json_mode, json_schema) = match strict_schema {
+        Some(s) => (true, Some(s)),
+        None => (json_mode, json_schema),
     };
     prompt.push_str(&call_prefix);
     let internal_stop = tools::forced_call_stop(dialect, &call_prefix, &req.stop);
@@ -520,9 +531,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             // Reasoning and text stream live. With tools, text stops streaming where a
             // `<tool_call>` tag starts (a possible tag start is held back); the calls are parsed
             // from the full text at the end.
-            let mut splitter = match muse_opened {
-                Some(opened) => reasoning::StreamReasoningSplitter::new_muse(opened),
-                None => reasoning::StreamReasoningSplitter::new(started_in_think),
+            let mut splitter = match (muse_opened, harmony_opened) {
+                (Some(opened), _) => reasoning::StreamReasoningSplitter::new_muse(opened),
+                (_, Some(opened)) => reasoning::StreamReasoningSplitter::new_harmony(opened),
+                (None, None) => reasoning::StreamReasoningSplitter::new(started_in_think),
             };
             let mut gate = if call_prefix.is_empty() {
                 tools::ToolCallGate::new(has_tools, dialect)

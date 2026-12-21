@@ -60,6 +60,7 @@ pub struct AppState {
     pub(crate) next_bridge_port: AtomicU64,
     pub tokens_generated_total: AtomicU64,
     pub kv_radix_hits_total: AtomicU64,
+    pub prompt_tokens_total: AtomicU64,
     pub requests_total: AtomicU64,
     /// Memoized `vision_mmproj` results per model id (probing opens GGUFs; cleared by `rescan`).
     vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
@@ -481,6 +482,7 @@ impl AppState {
             next_bridge_port: AtomicU64::new(39100),
             tokens_generated_total: AtomicU64::new(0),
             kv_radix_hits_total: AtomicU64::new(0),
+            prompt_tokens_total: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             vision_mmproj_cache: std::sync::Mutex::new(Default::default()),
             audio_cache: std::sync::Mutex::new(Default::default()),
@@ -993,6 +995,7 @@ impl AppState {
             hip: self.hip.clone(),
             tokens_generated_total: self.tokens_generated_total.load(Ordering::Relaxed),
             kv_radix_hits_total: self.kv_radix_hits_total.load(Ordering::Relaxed),
+            prompt_tokens_total: self.prompt_tokens_total.load(Ordering::Relaxed),
             requests_total: self.requests_total.load(Ordering::Relaxed),
             sleep_idle_seconds,
             models,
@@ -1168,6 +1171,7 @@ pub struct StatusSnapshot {
     pub hip: HipProbe,
     pub tokens_generated_total: u64,
     pub kv_radix_hits_total: u64,
+    pub prompt_tokens_total: u64,
     pub requests_total: u64,
     /// Current automatic idle-sleep timeout in seconds (`0` = disabled).
     pub sleep_idle_seconds: u64,

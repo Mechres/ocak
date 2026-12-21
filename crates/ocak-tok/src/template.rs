@@ -508,6 +508,9 @@ pub struct JinjaTemplate {
     /// Muse Glimmer: `reasoning_effort` must be one of low / medium / high / xhigh (anything else raises), and the
     /// reply is a series of addressed messages (`<|start|>assistant to=self|user<|message|>`).
     muse: bool,
+    /// OpenAI Harmony (gpt-oss): `reasoning_effort` is low / medium / high, and messages use
+    /// `<|start|>assistant<|channel|>analysis|final|commentary<|message|>...<|end|>`.
+    harmony: bool,
     bos: String,
     eos: String,
 }
@@ -649,6 +652,7 @@ impl JinjaTemplate {
             env,
             splits_on_think: source.contains("split('</think>')") || source.contains("split(\"</think>\")"),
             muse: source.contains("reasoning_effort_map") && source.contains("<|start|>assistant to="),
+            harmony: source.contains("<|channel|>analysis<|message|>") && source.contains("<|channel|>final<|message|>"),
             bos: bos.to_string(),
             eos: eos.to_string(),
         })
@@ -728,21 +732,27 @@ impl JinjaTemplate {
             eos_token => self.eos.as_str(),
             tools => tools_val,
         };
-        // Muse Glimmer has no "off": reasoning is a `to=self` message, skipped by opening the answer message right away
-        // (at the lowest strength, so the system prompt stays one the model was trained on).
-        let (reasoning_effort, open_answer) = match (self.muse, reasoning_effort) {
-            (true, Some("off")) => (Some("low"), true),
-            (true, None) if !enable_thinking => (Some("low"), true),
-            (true, Some(e)) if !matches!(e, "low" | "medium" | "high" | "xhigh") => (None, false),
-            (_, e) => (e, false),
+        // Muse Glimmer and Harmony (gpt-oss) have no "off": reasoning is a separate message/channel,
+        // skipped by opening the final answer message right away.
+        let (reasoning_effort, open_answer) = match (self.muse, self.harmony, reasoning_effort) {
+            (true, _, Some("off")) => (Some("low"), Some(" to=user<|message|>")),
+            (true, _, None) if !enable_thinking => (Some("low"), Some(" to=user<|message|>")),
+            (true, _, Some(e)) if !matches!(e, "low" | "medium" | "high" | "xhigh") => (None, None),
+            (_, true, Some("off")) => (Some("low"), Some("<|channel|>final<|message|>")),
+            (_, true, None) if !enable_thinking => (Some("low"), Some("<|channel|>final<|message|>")),
+            (_, true, Some("xhigh")) => (Some("high"), None),
+            (_, true, Some(e)) if !matches!(e, "low" | "medium" | "high") => (None, None),
+            (_, _, e) => (e, None),
         };
         let mut out = match reasoning_effort {
             Some(effort) => tpl.render(minijinja::context! { reasoning_effort => effort, ..base }),
             None => tpl.render(base),
         }
         .map_err(|e| format!("{e:#}"))?;
-        if open_answer && add_generation_prompt {
-            out.push_str(" to=user<|message|>");
+        if let Some(suffix) = open_answer {
+            if add_generation_prompt {
+                out.push_str(suffix);
+            }
         }
         Ok(out)
     }

@@ -209,8 +209,8 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
             // The CPU reference attends over the values the GPU cache stores (rounded to the active KV layout), so the
             // comparison measures kernel error only, whichever layout is on.
             let (kr, vr) = (
-                kv_rounded(&k, hd, matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4), kv_hadamard_k_bs(hd as u32)),
-                kv_rounded(&v, hd, kv_mode() != KvMode::Q8, kv_hadamard_v_bs(hd as u32)),
+                kv_rounded(&k, hd, if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) { 4 } else { 8 }, kv_hadamard_k_bs(hd as u32)),
+                kv_rounded(&v, hd, match kv_mode() { KvMode::Q8 => 8, KvMode::HK4V2 => 2, _ => 4 }, kv_hadamard_v_bs(hd as u32)),
             );
             ocak_cpu::ops::kv_write(&kr, &vr, &mut kv_cpu, 0, &pt, t, kv_dim);
             c.upload(&bk, 0, bytemuck::cast_slice(&k)).unwrap();
@@ -2643,8 +2643,8 @@ fn vk_split_decode_attention_matches_cpu() {
         let mut kv_cpu = vec![0f32; n_pages * 2 * 16 * kv_dim];
         // The CPU reference attends over the values the GPU cache stores (rounded to the active KV layout).
         let (kr, vr) = (
-            kv_rounded(&k, hd, matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4), kv_hadamard_k_bs(hd as u32)),
-            kv_rounded(&v, hd, kv_mode() != KvMode::Q8, kv_hadamard_v_bs(hd as u32)),
+            kv_rounded(&k, hd, if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) { 4 } else { 8 }, kv_hadamard_k_bs(hd as u32)),
+            kv_rounded(&v, hd, match kv_mode() { KvMode::Q8 => 8, KvMode::HK4V2 => 2, _ => 4 }, kv_hadamard_v_bs(hd as u32)),
         );
         for t in 0..n_tok {
             ocak_cpu::ops::kv_write(
@@ -3125,8 +3125,7 @@ fn wht_inplace(x: &mut [f32]) {
     }
 }
 
-fn kv_rounded(v: &[f32], head_dim: usize, four: bool, hbs: Option<u32>) -> Vec<f32> {
-    let qmax = if four { 7.0f32 } else { 127.0 };
+fn kv_rounded(v: &[f32], head_dim: usize, bits: u8, hbs: Option<u32>) -> Vec<f32> {
     let hbs = hbs.map(|b| b as usize);
     let mut out = v.to_vec();
     for head in out.chunks_mut(head_dim) {
@@ -3136,10 +3135,21 @@ fn kv_rounded(v: &[f32], head_dim: usize, four: bool, hbs: Option<u32>) -> Vec<f
             }
         }
         for blk in head.chunks_mut(32) {
-            let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
-            let d = (amax / qmax).max(1e-20);
-            for x in blk.iter_mut() {
-                *x = (*x / d).round().clamp(-qmax, qmax) * d;
+            if bits == 2 {
+                let ss: f32 = blk.iter().map(|x| x * x).sum();
+                let rms = (ss / blk.len().max(1) as f32).sqrt();
+                let d = (rms * 0.9957).max(1e-20);
+                for x in blk.iter_mut() {
+                    let q = (*x / d + 2.0).floor().clamp(0.0, 3.0);
+                    *x = (q - 1.5) * d;
+                }
+            } else {
+                let qmax = if bits == 4 { 7.0f32 } else { 127.0 };
+                let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
+                let d = (amax / qmax).max(1e-20);
+                for x in blk.iter_mut() {
+                    *x = (*x / d).round().clamp(-qmax, qmax) * d;
+                }
             }
         }
         if let Some(bs) = hbs {
@@ -3201,8 +3211,8 @@ fn vk_kv_layout_attention_matches_rounded_reference() {
             let mut got = vec![0f32; batch * nh * hd];
             c.download(&b_out, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
             let (kr, vr) = (
-                kv_rounded(&k, hd, matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4), kv_hadamard_k_bs(hd as u32)),
-                kv_rounded(&v, hd, kv_mode() != KvMode::Q8, kv_hadamard_v_bs(hd as u32)),
+                kv_rounded(&k, hd, if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) { 4 } else { 8 }, kv_hadamard_k_bs(hd as u32)),
+                kv_rounded(&v, hd, match kv_mode() { KvMode::Q8 => 8, KvMode::HK4V2 => 2, _ => 4 }, kv_hadamard_v_bs(hd as u32)),
             );
             let group = nh / nkv;
             let mut worst = 0f32;
