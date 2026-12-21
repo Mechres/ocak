@@ -2607,7 +2607,7 @@ impl NativeEngine {
             let pm = self.pager.match_prefix(&cache_keys[..cache_keys.len().saturating_sub(1)]);
             Ok((pm.matched_tokens, pm.pages))
         } else {
-            self.match_prefix_for_prompt(&tokens)
+            self.match_prefix_for_slot(&tokens)
         };
         // The slot takes the working state with it after the prefill (`slot_state_save` exchanges handles) and leaves a
         // fresh one: no in-place or turn-start resume point describes the working state after that.
@@ -3067,6 +3067,11 @@ impl NativeEngine {
     pub fn close_slot(&mut self, mut slot: ActiveSlot) -> GenResult {
         slot.drain_tail();
         if let Some(id) = slot.rec_slot.take() {
+            if slot.pager_epoch == self.pager_epoch {
+                if let Err(e) = self.park_slot_state(id, &slot.tokens) {
+                    eprintln!("ocak: could not park slot sequence for prefix reuse: {e}");
+                }
+            }
             self.release_rec_slot(id);
         }
         // Keep the ring lease for adoption by a continuation (not for image prompts or after a cache clear).
@@ -3476,6 +3481,8 @@ struct ParkedSeq {
     tokens: Vec<u32>,
     snap: Option<(Vec<u32>, Vec<u8>)>,
     used: u64,
+    /// A finished slot's full sequence (token history + recurrent state), not the solo working state.
+    slot: bool,
 }
 
 /// Most sequences kept in host memory (`OCAK_PARK_SEQS`, default 4; 0 turns parking off).
@@ -3486,6 +3493,33 @@ fn park_max() -> usize {
 /// Shortest sequence worth parking (`OCAK_PARK_MIN`, default 256 tokens): a shorter one costs little to evaluate again.
 fn park_min() -> usize {
     std::env::var("OCAK_PARK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
+}
+
+/// Reuse a finished slot's full sequence when a later concurrent request extends the same token history.
+/// Opt-in: keeping these host/GTT snapshots has a cost even when the prefix is never reused.
+fn slot_prefix_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_QWEN4_SLOT_PREFIX").is_ok_and(|v| v == "1"))
+}
+
+/// Longest parked slot whose exact token history is a prefix of `tokens`. Matching the whole history (not a
+/// hash) keeps a mid-conversation edit from silently reusing a state that describes different tokens.
+fn slot_park_match(parked: &[ParkedSeq], tokens: &[u32]) -> Option<(usize, usize)> {
+    let limit = tokens.len().saturating_sub(1);
+    parked
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.slot)
+        .filter_map(|(i, p)| {
+            let n = p.tokens.len();
+            (n > 0 && n <= limit && tokens[..n] == p.tokens[..]).then_some((n, i))
+        })
+        .max_by_key(|&(n, _)| n)
+}
+
+/// Least recently used parked entry, shared by solo and slot snapshots under `OCAK_PARK_SEQS`.
+fn parked_lru_index(parked: &[ParkedSeq]) -> Option<usize> {
+    parked.iter().enumerate().min_by_key(|(_, p)| p.used).map(|(i, _)| i)
 }
 
 /// Tokens of `prompt` a sequence can resume from: its whole live sequence when the prompt extends it, else its turn-start
@@ -3954,6 +3988,7 @@ impl NativeEngine {
             .parked
             .iter()
             .enumerate()
+            .filter(|(_, p)| !p.slot)
             .map(|(i, p)| (resume_len(&p.tokens, p.snap.as_ref(), tokens, limit), i))
             .max()
             .filter(|&(n, _)| n > live_n);
@@ -3994,13 +4029,7 @@ impl NativeEngine {
             p.used = self.park_clock;
             return Ok(());
         }
-        while self.parked.len() >= park_max() {
-            let Some(i) = self.parked.iter().enumerate().min_by_key(|(_, p)| p.used).map(|(i, _)| i) else {
-                break;
-            };
-            let old = self.parked.remove(i);
-            self.exec.drop_parked(old.id);
-        }
+        self.evict_parked();
         let id = self.park_next;
         self.park_next += 1;
         if self.exec.park_sequence(id, len)? {
@@ -4010,12 +4039,83 @@ impl NativeEngine {
                 tokens,
                 snap,
                 used: self.park_clock,
+                slot: false,
             });
             eprintln!(
                 "ocak: parked a {len}-token sequence in host memory ({} parked, {} MiB)",
                 self.parked.len(),
                 self.exec.parked_bytes() >> 20
             );
+        }
+        Ok(())
+    }
+
+    /// Drops the least recently used parked snapshot. Solo and slot snapshots share one budget.
+    fn evict_parked(&mut self) {
+        while self.parked.len() >= park_max() {
+            let Some(i) = parked_lru_index(&self.parked) else { break };
+            let old = self.parked.remove(i);
+            self.exec.drop_parked(old.id);
+        }
+    }
+
+    /// Brings the longest parked slot sequence whose token history `tokens` extends back into the
+    /// working state. `finish_slot_open` then swaps that state into the newly acquired slot.
+    fn swap_in_slot_parked(&mut self, tokens: &[u32]) -> Result<Option<usize>, EngineError> {
+        if !slot_prefix_enabled() || park_max() == 0 || !self.exec.supports_hybrid_slots() {
+            return Ok(None);
+        }
+        let Some((n, i)) = slot_park_match(&self.parked, tokens) else {
+            return Ok(None);
+        };
+        let p = self.parked.remove(i);
+        self.park_clock = self.park_clock.wrapping_add(1);
+        if self.exec.unpark_sequence(p.id)? {
+            eprintln!("ocak: reused a parked {n}-token slot sequence");
+            Ok(Some(n))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Slot-path prefix lookup: exact token history first, then the ordinary solo/radix path.
+    fn match_prefix_for_slot(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
+        if let Some(n) = self.swap_in_slot_parked(tokens)? {
+            return Ok((n, Vec::new()));
+        }
+        self.match_prefix_for_prompt(tokens)
+    }
+
+    /// Saves a finished slot's full sequence into the shared host/GTT parked LRU.
+    fn park_slot_state(&mut self, id: usize, tokens: &[u32]) -> Result<(), EngineError> {
+        if !slot_prefix_enabled() || park_max() == 0 || !self.exec.supports_hybrid_slots() {
+            return Ok(());
+        }
+        let len = tokens.len().min(self.kv_capacity());
+        if len == 0 || len < park_min() {
+            return Ok(());
+        }
+        self.park_clock = self.park_clock.wrapping_add(1);
+        if let Some(p) = self.parked.iter_mut().find(|p| p.slot && p.tokens.as_slice() == &tokens[..len]) {
+            p.used = self.park_clock;
+            return Ok(());
+        }
+        self.evict_parked();
+        let park_id = self.park_next;
+        self.park_next += 1;
+        // `slot_state_load` exchanges handles: the slot gets a fresh set and the working set becomes
+        // this sequence, which the existing park path copies into host/GTT memory.
+        self.exec.slot_state_load(id)?;
+        if self.exec.park_sequence(park_id, len)? {
+            self.parked.push(ParkedSeq {
+                id: park_id,
+                len,
+                tokens: tokens[..len].to_vec(),
+                snap: None,
+                used: self.park_clock,
+                slot: true,
+            });
+            eprintln!("ocak: parked a {len}-token slot sequence for prefix reuse");
         }
         Ok(())
     }
@@ -4417,7 +4517,47 @@ fn vram_kv_budget(free: Option<u64>, weight_bytes: u64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_prompt_tokens;
+    use super::{fit_prompt_tokens, parked_lru_index, slot_park_match, ParkedSeq};
+
+    fn parked(id: usize, tokens: &[u32], used: u64, slot: bool) -> ParkedSeq {
+        ParkedSeq {
+            id,
+            len: tokens.len(),
+            tokens: tokens.to_vec(),
+            snap: None,
+            used,
+            slot,
+        }
+    }
+
+    #[test]
+    fn slot_prefix_matches_longest_exact_history_only() {
+        let parked = vec![
+            parked(1, &[1, 2, 3], 1, true),
+            parked(2, &[1, 2, 3, 4, 5], 2, true),
+            parked(3, &[1, 9], 3, true),
+            parked(4, &[1, 2, 3, 4, 5], 4, false),
+        ];
+        assert_eq!(slot_park_match(&parked, &[1, 2, 3, 4, 5, 6]), Some((5, 1)));
+        assert_eq!(slot_park_match(&parked, &[1, 2, 3, 9]), Some((3, 0)));
+        assert_eq!(slot_park_match(&parked, &[1, 2, 9]), None);
+        assert_eq!(slot_park_match(&parked, &[9, 1, 2]), None);
+        // The final input token is left to the forward pass, so an exact full-length match is not reusable.
+        assert_eq!(slot_park_match(&parked, &[1, 2, 3, 4, 5]), Some((3, 0)));
+    }
+
+    #[test]
+    fn slot_prefix_ignores_solo_parked_entries() {
+        let parked = vec![parked(7, &[10, 11, 12, 13], 1, false)];
+        assert_eq!(slot_park_match(&parked, &[10, 11, 12, 13, 14]), None);
+    }
+
+    #[test]
+    fn parked_lru_is_shared_and_oldest_first() {
+        let parked = vec![parked(1, &[1], 9, false), parked(2, &[2], 3, true), parked(3, &[3], 5, true)];
+        assert_eq!(parked_lru_index(&parked), Some(1));
+        assert_eq!(parked_lru_index(&parked[1..]), Some(0));
+    }
 
     /// Per-layer KV sizing leaves uniform models exactly as they were and shrinks Gemma 4 (skipped without the models).
     #[test]
