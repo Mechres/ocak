@@ -6,6 +6,8 @@ pub mod audio_gemma;
 pub mod audio_gemma_vk;
 pub mod config;
 pub mod cpu_exec;
+#[cfg(feature = "vulkan")]
+pub mod dflash;
 pub mod engine;
 pub mod exec;
 pub mod expert_cache;

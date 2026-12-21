@@ -1,0 +1,79 @@
+#version 460
+// Non-causal GQA attention for DFlash noise blocks:
+// Each query token `q_idx` in `0..q_len` attends over `ctx_len` cached KV tokens
+// (stored in a ring buffer of capacity `ring_cap` starting at `ctx_start`)
+// concatenated with `q_len` block KV tokens (`k_blk`, `v_blk`).
+// One workgroup per (q_idx, q_head), local_size_x = 128 (head_dim <= 128).
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer Q { float q_buf[]; };
+layout(set = 0, binding = 1) readonly buffer KCache { float k_cache[]; };
+layout(set = 0, binding = 2) readonly buffer VCache { float v_cache[]; };
+layout(set = 0, binding = 3) readonly buffer KBlk { float k_blk[]; };
+layout(set = 0, binding = 4) readonly buffer VBlk { float v_blk[]; };
+layout(set = 0, binding = 5) writeonly buffer Out { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint q_len;
+    uint ctx_start;
+    uint ctx_len;
+    uint ring_cap;
+    uint n_head;
+    uint n_kv;
+    uint head_dim;
+    float scale;
+} pc;
+
+shared float sh_dot[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint q_idx = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    if (q_idx >= pc.q_len || h >= pc.n_head) return;
+
+    uint kv_h = h / (pc.n_head / pc.n_kv);
+    uint hd = pc.head_dim;
+    uint kv_stride = pc.n_kv * hd;
+    float qv = (tid < hd) ? q_buf[(q_idx * pc.n_head + h) * hd + tid] : 0.0;
+
+    float m = -3.402823466e38;
+    float l = 0.0;
+    float acc = 0.0;
+
+    uint total_kv = pc.ctx_len + pc.q_len;
+    for (uint j = 0u; j < total_kv; j++) {
+        float kv = 0.0;
+        float vv = 0.0;
+        if (tid < hd) {
+            if (j < pc.ctx_len) {
+                uint slot = (pc.ctx_start + j) % pc.ring_cap;
+                uint off = slot * kv_stride + kv_h * hd + tid;
+                kv = k_cache[off];
+                vv = v_cache[off];
+            } else {
+                uint b = j - pc.ctx_len;
+                uint off = b * kv_stride + kv_h * hd + tid;
+                kv = k_blk[off];
+                vv = v_blk[off];
+            }
+        }
+        sh_dot[tid] = qv * kv;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_dot[tid] += sh_dot[tid + s];
+            barrier();
+        }
+        float score = sh_dot[0] * pc.scale;
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float p = exp(score - m_new);
+        acc = acc * alpha + p * vv;
+        l = l * alpha + p;
+        m = m_new;
+    }
+
+    if (tid < hd) {
+        out_buf[(q_idx * pc.n_head + h) * hd + tid] = (l > 0.0) ? (acc / l) : 0.0;
+    }
+}

@@ -283,6 +283,14 @@ pub struct VkExec {
     prefill_chunk: usize,
     /// When set, hidden collection only downloads the last N rows of the prefill batch.
     hidden_tail: Option<usize>,
+    /// Target layer indices whose residual-stream inputs (`inpL`) are captured for DFlash feature fusion.
+    tap_layers: Vec<usize>,
+    /// GTT buffer `[n_taps, prefill_max, n_embd]` f32 for captured layer inputs (zero VRAM cost).
+    tap_buf: Option<Buffer>,
+    /// Interleaved `[n_tokens, n_taps, n_embd]` features accumulated since the last `take_layer_taps`.
+    tap_accum: Vec<f32>,
+    /// Maximum number of recent token rows kept in `tap_accum` (0 = unbounded).
+    tap_max_rows: usize,
     layers: Vec<VkLayer>,
     embd: WeightBuf,
     out_norm: Buffer,
@@ -1387,6 +1395,10 @@ impl VkExec {
             prefill_chunk,
             prefill_max: pb,
             hidden_tail: None,
+            tap_layers: Vec::new(),
+            tap_buf: None,
+            tap_accum: Vec::new(),
+            tap_max_rows: 0,
             kv,
             kv_layer_off,
             swa: match swa_plan {
@@ -1719,6 +1731,7 @@ impl Executor for VkExec {
         let hs: Vec<Vec<f32>> = h_all.chunks(c.n_embd).map(|h| h.to_vec()).collect();
         self.hidden.copy_from_slice(&hs[n - 1]);
         self.logits.copy_from_slice(&ls[n - 1]);
+        self.collect_taps(n)?;
         Ok(Some((ls, hs)))
     }
 
@@ -1779,6 +1792,7 @@ impl Executor for VkExec {
         .map_err(|e| EngineError::Backend(e.to_string()))?;
         let hs: Vec<Vec<f32>> = h_all.chunks(c.n_embd).map(|h| h.to_vec()).collect();
         self.hidden.copy_from_slice(&hs[n - 1]);
+        self.collect_taps(n)?;
         Ok(Some((idx, hs)))
     }
 
@@ -2034,6 +2048,37 @@ impl Executor for VkExec {
     fn mtp_gpu_shared(&self) -> Option<(Arc<VkContext>, Arc<Buffer>, WType, u32, u32)> {
         let w = self.output.as_ref().unwrap_or(&self.embd);
         Some((Arc::clone(&self.ctx), Arc::clone(&w.buf), w.ty, w.k, w.m))
+    }
+
+    fn dflash_gpu_shared(&self) -> Option<(Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32)> {
+        let out = self.output.as_ref().unwrap_or(&self.embd);
+        Some((
+            Arc::clone(&self.ctx),
+            Arc::clone(&self.embd.buf),
+            self.embd.ty,
+            self.embd.k,
+            self.embd.m,
+            Arc::clone(&out.buf),
+            out.ty,
+            out.k,
+            out.m,
+        ))
+    }
+
+    fn set_layer_taps(&mut self, layers: &[usize], max_rows: usize) {
+        self.tap_layers = layers.to_vec();
+        self.tap_max_rows = max_rows;
+        self.tap_accum.clear();
+        if layers.is_empty() {
+            self.tap_buf = None;
+        } else {
+            let bytes = (layers.len() * self.prefill_max * self.cfg.n_embd * 4).max(4) as u64;
+            self.tap_buf = self.ctx.create_gtt_buffer(bytes).ok();
+        }
+    }
+
+    fn take_layer_taps(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.tap_accum)
     }
 
     fn forward_multi_slot(&mut self, slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
@@ -4008,6 +4053,38 @@ impl VkExec {
                 .download(&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut self.logits))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
         }
+        self.collect_taps(chunk.len())?;
+        Ok(())
+    }
+
+    fn collect_taps(&mut self, n: usize) -> Result<(), EngineError> {
+        let Some(tbuf) = &self.tap_buf else { return Ok(()) };
+        let nt = self.tap_layers.len();
+        if nt == 0 || n == 0 {
+            return Ok(());
+        }
+        let ne = self.cfg.n_embd;
+        let stride_row = nt * ne;
+        let base_len = self.tap_accum.len();
+        self.tap_accum.resize(base_len + n * stride_row, 0.0);
+        let mut tmp = vec![0f32; n * ne];
+        for ti in 0..nt {
+            let src_bytes = (ti * self.prefill_max * ne * 4) as u64;
+            self.ctx
+                .download(tbuf, src_bytes, bytemuck::cast_slice_mut(&mut tmp))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            for r in 0..n {
+                let dst = base_len + r * stride_row + ti * ne;
+                self.tap_accum[dst..dst + ne].copy_from_slice(&tmp[r * ne..(r + 1) * ne]);
+            }
+        }
+        if self.tap_max_rows > 0 {
+            let max_floats = self.tap_max_rows * stride_row;
+            if self.tap_accum.len() > max_floats {
+                let drop = self.tap_accum.len() - max_floats;
+                self.tap_accum.drain(0..drop);
+            }
+        }
         Ok(())
     }
 
@@ -4075,6 +4152,10 @@ impl VkExec {
         let ends_model = layers.end == self.layers.len();
         let layer_list = &self.layers[layers];
         for (li, l) in layer_list.iter().enumerate() {
+            if let (Some(tbuf), Some(ti)) = (&self.tap_buf, self.tap_layers.iter().position(|&x| x == l_start + li)) {
+                let dst_off = (ti * self.prefill_max * c.n_embd) as u64;
+                rec.copy(&self.x, 0, tbuf, dst_off, batch * ne);
+            }
             if li == 0 {
                 pre_norm(rec, c, &self.x, 0, &l.attn_norm, &self.xn, 0, ne, batch);
                 rec.barrier();

@@ -1,0 +1,881 @@
+//! DFlash / DFlash-2 speculative block-diffusion drafter on Vulkan.
+//!
+//! Shares the target model's `VkContext`, `token_embd`, and `output` (LM head) weights so no large
+//! embedding or vocabulary tables are duplicated. When free VRAM is tight (e.g. a 14.6 GiB target on a
+//! 12 GB card), DFlash weights are placed in host-visible GTT so zero target layers are evicted from VRAM.
+//!
+//! References: `llama.cpp/src/models/dflash.cpp` and `dflash2.cpp`.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use ocak_gguf::{quant::dequantize_row, GgufFile, TensorInfo};
+use ocak_vk::{Buffer, VkContext, WType};
+use rayon::prelude::*;
+
+use crate::exec::EngineError;
+
+const INJECT_CHUNK: usize = 64;
+
+struct Wt {
+    buf: Buffer,
+    ty: WType,
+    k: u32,
+    m: u32,
+}
+
+struct DFlashLayer {
+    attn_norm: Buffer,
+    attn_conv_base: Option<Buffer>,
+    attn_conv_proj: Option<Wt>,
+    wq: Wt,
+    wk: Wt,
+    wv: Wt,
+    wo: Wt,
+    q_norm: Option<Buffer>,
+    k_norm: Option<Buffer>,
+    ffn_norm: Buffer,
+    ffn_conv_base: Option<Buffer>,
+    ffn_conv_proj: Option<Wt>,
+    w_gate: Wt,
+    w_up: Wt,
+    w_down: Wt,
+    k_cache: Buffer,
+    v_cache: Buffer,
+}
+
+struct DFlash2Selector {
+    hidden: Wt,
+    prev_ti: TensorInfo,
+    next_ti: TensorInfo,
+    rank: usize,
+    top_k: usize,
+}
+
+pub struct DFlashDrafter {
+    g: Arc<GgufFile>,
+    ctx: Arc<VkContext>,
+    /// Target model's shared token embedding and LM head weights.
+    tok_embd: (Arc<Buffer>, WType, u32, u32),
+    lm_head: (Arc<Buffer>, WType, u32, u32),
+
+    n_layer: usize,
+    n_embd: usize,
+    n_ff: usize,
+    n_head: usize,
+    n_kv: usize,
+    head_dim: usize,
+    rope_base: f32,
+    eps: f32,
+    block_size: usize,
+    conv_kernel: usize,
+    conv_group: usize,
+    mask_token_id: u32,
+    target_layers: Vec<usize>,
+    sliding_window: usize,
+    ring_cap: usize,
+
+    fc: Wt,
+    enc_norm: Buffer,
+    output_norm: Buffer,
+    dummy_factors: Buffer,
+    layers: Vec<DFlashLayer>,
+    selector: Option<DFlash2Selector>,
+
+    // Scratch buffers (sized for max(block_size, INJECT_CHUNK))
+    feat_buf: Buffer,
+    x: Buffer,
+    xn: Buffer,
+    conv_dyn: Buffer,
+    conv_out: Buffer,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    attn_out: Buffer,
+    proj_out: Buffer,
+    gate_buf: Buffer,
+    up_buf: Buffer,
+    act_buf: Buffer,
+    sel_gate_buf: Option<Buffer>,
+    logits_buf: Buffer,
+
+    /// Next KV position expected by the ring cache (0 after reset).
+    ctx_pos: usize,
+    /// Number of valid cached context positions (capped at `sliding_window`).
+    ctx_len: usize,
+}
+
+fn be(e: impl std::fmt::Display) -> EngineError {
+    EngineError::Backend(e.to_string())
+}
+
+fn req_t<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineError> {
+    g.tensor(name)
+        .ok_or_else(|| EngineError::Unsupported(format!("dflash: missing tensor {name}")))
+}
+
+fn upload_f32(ctx: &Arc<VkContext>, g: &GgufFile, name: &str) -> Result<Buffer, EngineError> {
+    let ti = req_t(g, name)?;
+    let v = g.tensor_to_f32(ti);
+    let bytes: &[u8] = bytemuck::cast_slice(&v);
+    let buf = ctx.create_device_buffer(bytes.len().max(4) as u64).map_err(be)?;
+    ctx.upload(&buf, 0, bytes).map_err(be)?;
+    Ok(buf)
+}
+
+fn upload_opt_f32(ctx: &Arc<VkContext>, g: &GgufFile, name: &str) -> Result<Option<Buffer>, EngineError> {
+    match g.tensor(name) {
+        Some(_) => Ok(Some(upload_f32(ctx, g, name)?)),
+        None => Ok(None),
+    }
+}
+
+fn upload_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Result<Wt, EngineError> {
+    let ti = req_t(g, name)?;
+    let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+    let raw = g.tensor_data(ti);
+    let buf = if gtt {
+        ctx.create_gtt_buffer_from_slice(raw)
+    } else {
+        match ctx.create_device_buffer(raw.len().max(4) as u64) {
+            Ok(b) => {
+                ctx.upload(&b, 0, raw).map_err(be)?;
+                Ok(b)
+            }
+            Err(_) => ctx.create_gtt_buffer_from_slice(raw),
+        }
+    }
+    .map_err(be)?;
+    Ok(Wt {
+        buf,
+        ty,
+        k: ti.n_cols() as u32,
+        m: ti.n_rows() as u32,
+    })
+}
+
+fn upload_opt_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Result<Option<Wt>, EngineError> {
+    match g.tensor(name) {
+        Some(_) => Ok(Some(upload_wt(ctx, g, name, gtt)?)),
+        None => Ok(None),
+    }
+}
+
+impl DFlashDrafter {
+    /// Try to discover a `dflash-*.gguf` sibling next to `model_path` (or via `OCAK_DFLASH_MODEL`),
+    /// and load it if it matches the target model's embedding dimension and vocabulary.
+    pub fn try_load(
+        model_path: &Path,
+        target_n_embd: usize,
+        target_n_vocab: usize,
+        target_n_layer: usize,
+        shared: (Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32),
+    ) -> Option<Self> {
+        if std::env::var("OCAK_DFLASH").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        let dflash_path = if let Ok(p) = std::env::var("OCAK_DFLASH_MODEL") {
+            let pb = std::path::PathBuf::from(p);
+            if pb.exists() {
+                pb
+            } else {
+                return None;
+            }
+        } else {
+            find_dflash_sibling(model_path)?
+        };
+        let g = match GgufFile::open(&dflash_path) {
+            Ok(g) => Arc::new(g),
+            Err(e) => {
+                eprintln!("ocak: failed to open DFlash drafter {}: {e}", dflash_path.display());
+                return None;
+            }
+        };
+        if g.architecture() != Some("dflash") {
+            return None;
+        }
+        match Self::from_gguf(g, target_n_embd, target_n_vocab, target_n_layer, shared) {
+            Ok(d) => {
+                eprintln!(
+                    "ocak: DFlash{} drafter attached ({}, {} layers, block={}, taps={:?})",
+                    if d.selector.is_some() { "-2" } else { "" },
+                    dflash_path.file_name().and_then(|s| s.to_str()).unwrap_or("dflash"),
+                    d.n_layer,
+                    d.block_size,
+                    d.target_layers,
+                );
+                Some(d)
+            }
+            Err(e) => {
+                eprintln!("ocak: DFlash drafter {} skipped ({e})", dflash_path.display());
+                None
+            }
+        }
+    }
+
+    fn from_gguf(
+        g: Arc<GgufFile>,
+        target_n_embd: usize,
+        target_n_vocab: usize,
+        target_n_layer: usize,
+        shared: (Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32),
+    ) -> Result<Self, EngineError> {
+        let (ctx, eb, ety, ek, em, ob, oty, ok, om) = shared;
+        let req_u = |k: &str| {
+            g.arch_u64(k)
+                .ok_or_else(|| EngineError::Unsupported(format!("dflash: missing dflash.{k}")))
+        };
+        let n_layer = req_u("block_count")? as usize;
+        let n_embd = req_u("embedding_length")? as usize;
+        let n_ff = req_u("feed_forward_length")? as usize;
+        let n_head = req_u("attention.head_count")? as usize;
+        let n_kv = req_u("attention.head_count_kv")? as usize;
+        let head_dim = g
+            .arch_u64("attention.key_length")
+            .map(|v| v as usize)
+            .unwrap_or(n_embd / n_head.max(1));
+        if n_embd != target_n_embd {
+            return Err(EngineError::Unsupported(format!(
+                "dflash embedding_length {n_embd} != target {target_n_embd}"
+            )));
+        }
+        if head_dim > 128 {
+            return Err(EngineError::Unsupported(format!("dflash head_dim {head_dim} > 128")));
+        }
+        let rope_base = g.arch_f64("rope.freq_base").unwrap_or(500_000.0) as f32;
+        let eps = g.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32;
+        let block_size = g.arch_u64("block_size").unwrap_or(16) as usize;
+        let conv_kernel = g.arch_u64("conv_kernel_size").unwrap_or(0) as usize;
+        let conv_group = g.arch_u64("conv_group_size").unwrap_or(16) as usize;
+        let sliding_window = g.arch_u64("attention.sliding_window").unwrap_or(2048) as usize;
+        let ring_cap = sliding_window + 32;
+        let mask_token_id =
+            g.get_u64("tokenizer.ggml.mask_token_id")
+                .ok_or_else(|| EngineError::Unsupported("dflash: missing tokenizer.ggml.mask_token_id".into()))? as u32;
+        let target_layers: Vec<usize> = g
+            .ints("dflash.target_layers")
+            .ok_or_else(|| EngineError::Unsupported("dflash: missing dflash.target_layers".into()))?
+            .iter()
+            .map(|&v| v as usize)
+            .collect();
+        if target_layers.is_empty() || target_layers.iter().any(|&l| l >= target_n_layer) {
+            return Err(EngineError::Unsupported("dflash: invalid target_layers".into()));
+        }
+
+        // Decide VRAM vs GTT placement for DFlash weights: put in VRAM only if there is ample free VRAM
+        // after the target model is already loaded; otherwise place in GTT so target layers stay resident.
+        let wt_bytes: u64 = g
+            .tensors
+            .iter()
+            .filter(|t| !t.name.starts_with("selector_predecessor") && !t.name.starts_with("selector_successor"))
+            .map(|t| t.n_bytes)
+            .sum();
+        let force_gtt = std::env::var("OCAK_DFLASH_GTT").is_ok_and(|v| v != "0");
+        let free_vram = crate::gpu_mem::amd_telemetry(&ctx)
+            .map(|t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes))
+            .or_else(|| crate::gpu_mem::free_vram(&ctx))
+            .unwrap_or(0);
+        let use_gtt = force_gtt || free_vram < wt_bytes + (768u64 << 20);
+        eprintln!(
+            "ocak: dflash weights ({:.2} GiB) -> {} (free VRAM {:.2} GiB)",
+            wt_bytes as f64 / (1u64 << 30) as f64,
+            if use_gtt { "host memory (GTT)" } else { "VRAM" },
+            free_vram as f64 / (1u64 << 30) as f64,
+        );
+
+        let fc = upload_wt(&ctx, &g, "fc.weight", use_gtt)?;
+        let enc_norm = upload_f32(&ctx, &g, "enc.output_norm.weight")?;
+        let output_norm = upload_f32(&ctx, &g, "output_norm.weight")?;
+        let dummy_factors = ctx.create_device_buffer(4).map_err(be)?;
+
+        let kv_buf_bytes = (ring_cap * n_kv * head_dim * 4) as u64;
+        let mut layers = Vec::with_capacity(n_layer);
+        for i in 0..n_layer {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            layers.push(DFlashLayer {
+                attn_norm: upload_f32(&ctx, &g, &p("attn_norm.weight"))?,
+                attn_conv_base: upload_opt_f32(&ctx, &g, &p("attn_conv_base"))?,
+                attn_conv_proj: upload_opt_wt(&ctx, &g, &p("attn_conv_proj.weight"), use_gtt)?,
+                wq: upload_wt(&ctx, &g, &p("attn_q.weight"), use_gtt)?,
+                wk: upload_wt(&ctx, &g, &p("attn_k.weight"), use_gtt)?,
+                wv: upload_wt(&ctx, &g, &p("attn_v.weight"), use_gtt)?,
+                wo: upload_wt(&ctx, &g, &p("attn_output.weight"), use_gtt)?,
+                q_norm: upload_opt_f32(&ctx, &g, &p("attn_q_norm.weight"))?,
+                k_norm: upload_opt_f32(&ctx, &g, &p("attn_k_norm.weight"))?,
+                ffn_norm: upload_f32(&ctx, &g, &p("ffn_norm.weight"))?,
+                ffn_conv_base: upload_opt_f32(&ctx, &g, &p("ffn_conv_base"))?,
+                ffn_conv_proj: upload_opt_wt(&ctx, &g, &p("ffn_conv_proj.weight"), use_gtt)?,
+                w_gate: upload_wt(&ctx, &g, &p("ffn_gate.weight"), use_gtt)?,
+                w_up: upload_wt(&ctx, &g, &p("ffn_up.weight"), use_gtt)?,
+                w_down: upload_wt(&ctx, &g, &p("ffn_down.weight"), use_gtt)?,
+                k_cache: ctx.create_device_buffer(kv_buf_bytes).map_err(be)?,
+                v_cache: ctx.create_device_buffer(kv_buf_bytes).map_err(be)?,
+            });
+        }
+
+        let selector = if g.tensor("selector_hidden.weight").is_some() {
+            let rank = g.arch_u64("selector_rank").unwrap_or(256) as usize;
+            let top_k = g.arch_u64("selector_top_k").unwrap_or(16) as usize;
+            Some(DFlash2Selector {
+                hidden: upload_wt(&ctx, &g, "selector_hidden.weight", use_gtt)?,
+                prev_ti: req_t(&g, "selector_predecessor.weight")?.clone(),
+                next_ti: req_t(&g, "selector_successor.weight")?.clone(),
+                rank,
+                top_k,
+            })
+        } else {
+            None
+        };
+
+        let max_b = block_size.max(INJECT_CHUNK);
+        let mk = |n_f32: usize| ctx.create_device_buffer((n_f32.max(1) * 4) as u64).map_err(be);
+        let conv_proj_dim = if conv_kernel > 0 {
+            2 * conv_kernel * (n_embd / conv_group.max(1))
+        } else {
+            1
+        };
+        let sel_gate_buf = selector.as_ref().map(|s| mk(block_size * s.rank)).transpose()?;
+        let feat_buf = mk(INJECT_CHUNK * fc.k as usize)?;
+        let x = mk(max_b * n_embd)?;
+        let xn = mk(max_b * n_embd)?;
+        let conv_dyn = mk(block_size * conv_proj_dim)?;
+        let conv_out = mk(block_size * n_embd)?;
+        let q = mk(block_size * n_head * head_dim)?;
+        let k = mk(max_b * n_kv * head_dim)?;
+        let v = mk(max_b * n_kv * head_dim)?;
+        let attn_out = mk(block_size * n_head * head_dim)?;
+        let proj_out = mk(block_size * n_embd)?;
+        let gate_buf = mk(block_size * n_ff)?;
+        let up_buf = mk(block_size * n_ff)?;
+        let act_buf = mk(block_size * n_ff)?;
+        let logits_buf = mk(block_size * target_n_vocab)?;
+
+        Ok(Self {
+            g,
+            ctx,
+            tok_embd: (eb, ety, ek, em),
+            lm_head: (ob, oty, ok, om),
+            n_layer,
+            n_embd,
+            n_ff,
+            n_head,
+            n_kv,
+            head_dim,
+            rope_base,
+            eps,
+            block_size,
+            conv_kernel,
+            conv_group,
+            mask_token_id,
+            target_layers,
+            sliding_window,
+            ring_cap,
+            fc,
+            enc_norm,
+            output_norm,
+            dummy_factors,
+            layers,
+            selector,
+            feat_buf,
+            x,
+            xn,
+            conv_dyn,
+            conv_out,
+            q,
+            k,
+            v,
+            attn_out,
+            proj_out,
+            gate_buf,
+            up_buf,
+            act_buf,
+            sel_gate_buf,
+            logits_buf,
+            ctx_pos: 0,
+            ctx_len: 0,
+        })
+    }
+
+    pub fn target_layers(&self) -> &[usize] {
+        &self.target_layers
+    }
+
+    pub fn sliding_window(&self) -> usize {
+        self.sliding_window
+    }
+
+    pub fn max_drafts(&self) -> usize {
+        self.block_size.saturating_sub(1)
+    }
+
+    pub fn reset(&mut self) {
+        self.ctx_pos = 0;
+        self.ctx_len = 0;
+    }
+
+    pub fn ctx_pos(&self) -> usize {
+        self.ctx_pos
+    }
+
+    /// Project and inject `n_tokens` of target layer features (`[n_tokens, n_taps * n_embd]`) into the
+    /// DFlash KV ring cache starting at sequence position `pos0`.
+    pub fn inject(&mut self, features: &[f32], pos0: usize, n_tokens: usize) -> Result<(), EngineError> {
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        let feat_dim = self.fc.k as usize;
+        debug_assert!(features.len() >= n_tokens * feat_dim);
+        // Only the last `sliding_window` tokens matter for the ring buffer.
+        let skip = n_tokens.saturating_sub(self.sliding_window);
+        let kv_row_floats = self.n_kv * self.head_dim;
+        let kv_row_bytes = (kv_row_floats * 4) as u64;
+        let ne = self.n_embd as u32;
+        let nkv = self.n_kv as u32;
+        let hd = self.head_dim as u32;
+
+        let mut off = skip;
+        while off < n_tokens {
+            let chunk = (n_tokens - off).min(INJECT_CHUNK);
+            let p0 = pos0 + off;
+            let slice = &features[off * feat_dim..(off + chunk) * feat_dim];
+            self.ctx.upload(&self.feat_buf, 0, bytemuck::cast_slice(slice)).map_err(be)?;
+
+            let mut rec = self.ctx.try_begin().map_err(be)?;
+            rec.set_defer_barriers(true);
+            let bt = chunk as u32;
+            // enc = rms_norm(fc @ features, enc_norm)
+            rec.qmm(self.fc.ty, &self.fc.buf, 0, &self.feat_buf, 0, &self.x, 0, self.fc.k, self.fc.m, bt);
+            rec.barrier();
+            rec.rms_norm_batch(&self.x, 0, &self.enc_norm, 0, &self.xn, 0, ne, self.eps, bt);
+            rec.barrier();
+
+            let slot0 = p0 % self.ring_cap;
+            let first_run = chunk.min(self.ring_cap - slot0);
+            let second_run = chunk - first_run;
+
+            for l in &self.layers {
+                rec.qmm(l.wk.ty, &l.wk.buf, 0, &self.xn, 0, &self.k, 0, l.wk.k, l.wk.m, bt);
+                rec.qmm(l.wv.ty, &l.wv.buf, 0, &self.xn, 0, &self.v, 0, l.wv.k, l.wv.m, bt);
+                rec.barrier();
+                if let Some(kn) = &l.k_norm {
+                    rec.rms_norm_heads_batch(&self.k, 0, kn, nkv, hd, self.eps, bt);
+                    rec.barrier();
+                }
+                rec.rope_ext_batch(
+                    &self.k,
+                    0,
+                    &self.k,
+                    0,
+                    &self.dummy_factors,
+                    false,
+                    0,
+                    nkv,
+                    hd,
+                    hd,
+                    p0 as u32,
+                    self.rope_base,
+                    1, // NEOX
+                    bt,
+                );
+                rec.barrier();
+                rec.copy_buf_region(&self.k, 0, &l.k_cache, slot0 as u64 * kv_row_bytes, first_run as u64 * kv_row_bytes);
+                rec.copy_buf_region(&self.v, 0, &l.v_cache, slot0 as u64 * kv_row_bytes, first_run as u64 * kv_row_bytes);
+                if second_run > 0 {
+                    rec.copy_buf_region(
+                        &self.k,
+                        first_run as u64 * kv_row_bytes,
+                        &l.k_cache,
+                        0,
+                        second_run as u64 * kv_row_bytes,
+                    );
+                    rec.copy_buf_region(
+                        &self.v,
+                        first_run as u64 * kv_row_bytes,
+                        &l.v_cache,
+                        0,
+                        second_run as u64 * kv_row_bytes,
+                    );
+                }
+            }
+            rec.finish_and_wait().map_err(be)?;
+            off += chunk;
+        }
+
+        let new_end = pos0 + n_tokens;
+        if pos0 == 0 || new_end < self.ctx_pos {
+            self.ctx_len = n_tokens.min(self.sliding_window);
+        } else {
+            self.ctx_len = (self.ctx_len + (new_end - self.ctx_pos)).min(self.sliding_window);
+        }
+        self.ctx_pos = new_end;
+        Ok(())
+    }
+
+    /// Generate up to `want` (<= `block_size - 1`) speculative draft tokens starting after `anchor_tok` at `pos0`.
+    pub fn draft(&mut self, anchor_tok: u32, pos0: usize, want: usize) -> Result<Vec<u32>, EngineError> {
+        let n_draft = want.min(self.max_drafts());
+        if n_draft == 0 {
+            return Ok(Vec::new());
+        }
+        let b_len = n_draft + 1;
+        let bt = b_len as u32;
+        let mut blk_toks = vec![self.mask_token_id; b_len];
+        blk_toks[0] = anchor_tok;
+
+        let ne = self.n_embd as u32;
+        let nh = self.n_head as u32;
+        let nkv = self.n_kv as u32;
+        let hd = self.head_dim as u32;
+        let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+        let ctx_len = self.ctx_len.min(pos0).min(self.sliding_window);
+        let ctx_start = (pos0 - ctx_len) % self.ring_cap;
+
+        let mut rec = self.ctx.try_begin().map_err(be)?;
+        rec.set_defer_barriers(true);
+
+        // Embed [anchor_tok, MASK, ..., MASK] using the target model's token embedding table.
+        rec.embed_batch(self.tok_embd.1, &self.tok_embd.0, &blk_toks, &self.x, 0, ne);
+        rec.barrier();
+
+        for l in &self.layers {
+            rec.rms_norm_batch(&self.x, 0, &l.attn_norm, 0, &self.xn, 0, ne, self.eps, bt);
+            rec.barrier();
+
+            let has_attn_conv = l.attn_conv_proj.is_some() && l.attn_conv_base.is_some();
+            if let (Some(cp), Some(cb)) = (&l.attn_conv_proj, &l.attn_conv_base) {
+                rec.qmm(cp.ty, &cp.buf, 0, &self.xn, 0, &self.conv_dyn, 0, cp.k, cp.m, bt);
+                rec.barrier();
+                rec.dflash2_conv(
+                    &self.xn,
+                    &self.conv_dyn,
+                    cb,
+                    &self.conv_out,
+                    ne,
+                    bt,
+                    self.conv_kernel as u32,
+                    self.conv_group as u32,
+                    0,
+                );
+                rec.barrier();
+            }
+            let attn_in = if has_attn_conv { &self.conv_out } else { &self.xn };
+
+            rec.qmm(l.wq.ty, &l.wq.buf, 0, attn_in, 0, &self.q, 0, l.wq.k, l.wq.m, bt);
+            rec.qmm(l.wk.ty, &l.wk.buf, 0, attn_in, 0, &self.k, 0, l.wk.k, l.wk.m, bt);
+            rec.qmm(l.wv.ty, &l.wv.buf, 0, attn_in, 0, &self.v, 0, l.wv.k, l.wv.m, bt);
+            rec.barrier();
+
+            if let Some(qn) = &l.q_norm {
+                rec.rms_norm_heads_batch(&self.q, 0, qn, nh, hd, self.eps, bt);
+            }
+            if let Some(kn) = &l.k_norm {
+                rec.rms_norm_heads_batch(&self.k, 0, kn, nkv, hd, self.eps, bt);
+            }
+            if l.q_norm.is_some() || l.k_norm.is_some() {
+                rec.barrier();
+            }
+
+            rec.rope_ext_batch(
+                &self.q,
+                0,
+                &self.k,
+                0,
+                &self.dummy_factors,
+                false,
+                nh,
+                nkv,
+                hd,
+                hd,
+                pos0 as u32,
+                self.rope_base,
+                1, // NEOX
+                bt,
+            );
+            rec.barrier();
+
+            rec.dflash_attn(
+                &self.q,
+                &l.k_cache,
+                &l.v_cache,
+                &self.k,
+                &self.v,
+                &self.attn_out,
+                bt,
+                ctx_start as u32,
+                ctx_len as u32,
+                self.ring_cap as u32,
+                nh,
+                nkv,
+                hd,
+                scale,
+            );
+            rec.barrier();
+
+            rec.qmm(l.wo.ty, &l.wo.buf, 0, &self.attn_out, 0, &self.proj_out, 0, l.wo.k, l.wo.m, bt);
+            rec.barrier();
+
+            if let Some(cb) = &l.attn_conv_base {
+                rec.dflash2_conv(
+                    &self.proj_out,
+                    &self.conv_dyn,
+                    cb,
+                    &self.conv_out,
+                    ne,
+                    bt,
+                    self.conv_kernel as u32,
+                    self.conv_group as u32,
+                    1,
+                );
+                rec.barrier();
+                rec.add(&self.x, 0, &self.conv_out, 0, bt * ne);
+            } else {
+                rec.add(&self.x, 0, &self.proj_out, 0, bt * ne);
+            }
+            rec.barrier();
+
+            // FFN (SwiGLU)
+            rec.rms_norm_batch(&self.x, 0, &l.ffn_norm, 0, &self.xn, 0, ne, self.eps, bt);
+            rec.barrier();
+
+            let has_ffn_conv = l.ffn_conv_proj.is_some() && l.ffn_conv_base.is_some();
+            if let (Some(cp), Some(cb)) = (&l.ffn_conv_proj, &l.ffn_conv_base) {
+                rec.qmm(cp.ty, &cp.buf, 0, &self.xn, 0, &self.conv_dyn, 0, cp.k, cp.m, bt);
+                rec.barrier();
+                rec.dflash2_conv(
+                    &self.xn,
+                    &self.conv_dyn,
+                    cb,
+                    &self.conv_out,
+                    ne,
+                    bt,
+                    self.conv_kernel as u32,
+                    self.conv_group as u32,
+                    0,
+                );
+                rec.barrier();
+            }
+            let ffn_in = if has_ffn_conv { &self.conv_out } else { &self.xn };
+
+            rec.qmm(
+                l.w_gate.ty,
+                &l.w_gate.buf,
+                0,
+                ffn_in,
+                0,
+                &self.gate_buf,
+                0,
+                l.w_gate.k,
+                l.w_gate.m,
+                bt,
+            );
+            rec.qmm(l.w_up.ty, &l.w_up.buf, 0, ffn_in, 0, &self.up_buf, 0, l.w_up.k, l.w_up.m, bt);
+            rec.barrier();
+            rec.swiglu(&self.gate_buf, 0, &self.up_buf, 0, &self.act_buf, 0, bt * self.n_ff as u32);
+            rec.barrier();
+            rec.qmm(
+                l.w_down.ty,
+                &l.w_down.buf,
+                0,
+                &self.act_buf,
+                0,
+                &self.proj_out,
+                0,
+                l.w_down.k,
+                l.w_down.m,
+                bt,
+            );
+            rec.barrier();
+
+            if let Some(cb) = &l.ffn_conv_base {
+                rec.dflash2_conv(
+                    &self.proj_out,
+                    &self.conv_dyn,
+                    cb,
+                    &self.conv_out,
+                    ne,
+                    bt,
+                    self.conv_kernel as u32,
+                    self.conv_group as u32,
+                    1,
+                );
+                rec.barrier();
+                rec.add(&self.x, 0, &self.conv_out, 0, bt * ne);
+            } else {
+                rec.add(&self.x, 0, &self.proj_out, 0, bt * ne);
+            }
+            rec.barrier();
+        }
+
+        // Final norm -> LM head on rows 1..b_len (n_draft rows)
+        rec.rms_norm_batch(&self.x, 0, &self.output_norm, 0, &self.xn, 0, ne, self.eps, bt);
+        rec.barrier();
+        let n_vocab = self.lm_head.3 as usize;
+        rec.qmm(
+            self.lm_head.1,
+            &self.lm_head.0,
+            0,
+            &self.xn,
+            ne as u64, // skip row 0 (anchor)
+            &self.logits_buf,
+            0,
+            self.lm_head.2,
+            self.lm_head.3,
+            n_draft as u32,
+        );
+        if let (Some(sel), Some(sg)) = (&self.selector, &self.sel_gate_buf) {
+            rec.qmm(
+                sel.hidden.ty,
+                &sel.hidden.buf,
+                0,
+                &self.xn,
+                ne as u64, // rows 1..b_len
+                sg,
+                0,
+                sel.hidden.k,
+                sel.hidden.m,
+                n_draft as u32,
+            );
+        }
+        rec.barrier();
+
+        let mut logits = vec![0f32; n_draft * n_vocab];
+        if let (Some(sel), Some(sg)) = (&self.selector, &self.sel_gate_buf) {
+            let mut gates = vec![0f32; n_draft * sel.rank];
+            rec.finish_and_read(&mut [
+                (&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut logits)),
+                (sg, 0, bytemuck::cast_slice_mut(&mut gates)),
+            ])
+            .map_err(be)?;
+            Ok(self.selector_walk(&logits, &gates, anchor_tok, n_draft, n_vocab))
+        } else {
+            rec.finish_and_read(&mut [(&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut logits))])
+                .map_err(be)?;
+            // Plain DFlash-1: argmax per position
+            let out: Vec<u32> = logits
+                .par_chunks_exact(n_vocab)
+                .map(|row| {
+                    let mut best = 0usize;
+                    let mut bv = f32::NEG_INFINITY;
+                    for (i, &v) in row.iter().enumerate() {
+                        if v > bv {
+                            bv = v;
+                            best = i;
+                        }
+                    }
+                    best as u32
+                })
+                .collect();
+            Ok(out)
+        }
+    }
+
+    /// DFlash-2 greedy selector walk across `n_draft` positions (top-k candidates + pairwise bigram transition).
+    fn selector_walk(&self, logits: &[f32], gates: &[f32], anchor_tok: u32, n_draft: usize, n_vocab: usize) -> Vec<u32> {
+        let sel = self.selector.as_ref().expect("selector_walk called without selector");
+        let top_k = sel.top_k;
+        let rank = sel.rank;
+
+        // Top-k candidates per draft position in parallel on CPU.
+        let top_per_pos: Vec<Vec<(u32, f32)>> = logits
+            .par_chunks_exact(n_vocab)
+            .map(|row| {
+                let mut best: Vec<(u32, f32)> = Vec::with_capacity(top_k + 1);
+                let mut min_val = f32::NEG_INFINITY;
+                for (id, &v) in row.iter().enumerate() {
+                    if best.len() < top_k {
+                        best.push((id as u32, v));
+                        if best.len() == top_k {
+                            best.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            min_val = best[top_k - 1].1;
+                        }
+                    } else if v > min_val {
+                        best[top_k - 1] = (id as u32, v);
+                        best.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        min_val = best[top_k - 1].1;
+                    }
+                }
+                best.sort_by(|a, b| b.1.total_cmp(&a.1));
+                best
+            })
+            .collect();
+
+        let prev_data = self.g.tensor_data(&sel.prev_ti);
+        let next_data = self.g.tensor_data(&sel.next_ti);
+        let prev_rb = sel.prev_ti.row_bytes();
+        let next_rb = sel.next_ti.row_bytes();
+        let mut prev_vec = vec![0f32; rank];
+        let mut next_vec = vec![0f32; rank];
+        let mut cond = vec![0f32; rank];
+
+        let mut out = Vec::with_capacity(n_draft);
+        let mut prev_tok = anchor_tok as usize;
+        for pos in 0..n_draft {
+            let p_off = prev_tok * prev_rb;
+            if p_off + prev_rb <= prev_data.len() {
+                dequantize_row(sel.prev_ti.ty, &prev_data[p_off..p_off + prev_rb], &mut prev_vec, rank);
+            } else {
+                prev_vec.fill(0.0);
+            }
+            let g_row = &gates[pos * rank..(pos + 1) * rank];
+            for r in 0..rank {
+                cond[r] = prev_vec[r] * g_row[r];
+            }
+            let mut best_id = top_per_pos[pos][0].0;
+            let mut best_score = f32::NEG_INFINITY;
+            for &(cand_id, unary) in &top_per_pos[pos] {
+                let n_off = cand_id as usize * next_rb;
+                let trans = if n_off + next_rb <= next_data.len() {
+                    dequantize_row(sel.next_ti.ty, &next_data[n_off..n_off + next_rb], &mut next_vec, rank);
+                    let mut s = 0f32;
+                    for r in 0..rank {
+                        s += next_vec[r] * cond[r];
+                    }
+                    s
+                } else {
+                    0.0
+                };
+                let score = unary + trans;
+                if score > best_score {
+                    best_score = score;
+                    best_id = cand_id;
+                }
+            }
+            out.push(best_id);
+            prev_tok = best_id as usize;
+        }
+        out
+    }
+}
+
+/// True if a matching `dflash-*.gguf` sibling (or `OCAK_DFLASH_MODEL`) is available and DFlash is not disabled.
+pub fn has_dflash_for(model_path: &Path) -> bool {
+    if std::env::var("OCAK_DFLASH").is_ok_and(|v| v == "0") {
+        return false;
+    }
+    if let Ok(p) = std::env::var("OCAK_DFLASH_MODEL") {
+        return std::path::Path::new(&p).exists();
+    }
+    find_dflash_sibling(model_path).is_some()
+}
+
+/// Look for a `dflash-*.gguf` sibling in the same directory as `model_path` whose stem shares the model's
+/// leading prefix (e.g. `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` -> `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`).
+fn find_dflash_sibling(model_path: &Path) -> Option<std::path::PathBuf> {
+    let dir = model_path.parent()?;
+    let stem = model_path.file_stem()?.to_str()?.to_ascii_lowercase();
+    let prefix: String = stem.split('-').take(3).collect::<Vec<_>>().join("-");
+    if prefix.is_empty() {
+        return None;
+    }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("dflash-") && lower.ends_with(".gguf") && lower.contains(&prefix) {
+            return Some(p);
+        }
+    }
+    None
+}

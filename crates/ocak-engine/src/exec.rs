@@ -314,6 +314,30 @@ pub trait Executor: Send {
     )> {
         None
     }
+    /// Optional shared Vulkan context + token_embd + lm_head weights for DFlash speculative drafting.
+    #[cfg(feature = "vulkan")]
+    fn dflash_gpu_shared(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<ocak_vk::VkContext>,
+        std::sync::Arc<ocak_vk::Buffer>,
+        ocak_vk::WType,
+        u32,
+        u32,
+        std::sync::Arc<ocak_vk::Buffer>,
+        ocak_vk::WType,
+        u32,
+        u32,
+    )> {
+        None
+    }
+    /// Configure target layer indices whose residual-stream inputs (`inpL`) are captured during forward passes
+    /// (for DFlash feature fusion). Pass an empty slice to disable.
+    fn set_layer_taps(&mut self, _layers: &[usize], _max_rows: usize) {}
+    /// Drain the captured layer-input features since the last call, laid out as `[n_tokens, n_taps, n_embd]`.
+    fn take_layer_taps(&mut self) -> Vec<f32> {
+        Vec::new()
+    }
     /// Optional shared HIP context, compiled kernels, and lm_head weight for HIP-accelerated MTP drafting.
     #[cfg(feature = "hip")]
     fn mtp_hip_shared(&self) -> Option<HipMtpShared> {

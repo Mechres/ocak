@@ -1679,6 +1679,60 @@ impl<'a> Recorder<'a> {
         };
         self.dispatch_raw(pipe, &[qkv.buf, out.buf], bytemuck::cast_slice(&pc), n_heads, n.div_ceil(16), 1);
     }
+
+    /// DFlash-2 dynamic depthwise convolution across a noise block of `n_tokens` tokens.
+    pub fn dflash2_conv(
+        &mut self,
+        x: &Buffer,
+        dyn_w: &Buffer,
+        base: &Buffer,
+        y: &Buffer,
+        hidden_size: u32,
+        n_tokens: u32,
+        kernel_size: u32,
+        group_size: u32,
+        side: u32,
+    ) {
+        let n_groups = hidden_size / group_size.max(1);
+        let pc = [hidden_size, n_tokens, kernel_size, group_size, n_groups, side];
+        self.dispatch_raw(
+            &self.ctx.pipelines.dflash2_conv,
+            &[x.buf, dyn_w.buf, base.buf, y.buf],
+            bytemuck::cast_slice(&pc),
+            hidden_size.div_ceil(256),
+            n_tokens,
+            1,
+        );
+    }
+
+    /// Non-causal GQA attention for DFlash noise blocks over cached ring KV + block KV.
+    pub fn dflash_attn(
+        &mut self,
+        q: &Buffer,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        k_blk: &Buffer,
+        v_blk: &Buffer,
+        out: &Buffer,
+        q_len: u32,
+        ctx_start: u32,
+        ctx_len: u32,
+        ring_cap: u32,
+        n_head: u32,
+        n_kv: u32,
+        head_dim: u32,
+        scale: f32,
+    ) {
+        let pc = [q_len, ctx_start, ctx_len, ring_cap, n_head, n_kv, head_dim, scale.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.dflash_attn,
+            &[q.buf, k_cache.buf, v_cache.buf, k_blk.buf, v_blk.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            q_len,
+            n_head,
+            1,
+        );
+    }
     /// Interleaved multi-section RoPE of one token with (t, h, w, e) position ids (Qwen3-VL image patches).
     pub fn rope_imrope(
         &mut self,

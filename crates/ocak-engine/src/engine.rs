@@ -224,6 +224,9 @@ pub struct NativeEngine {
     native_mtp: bool,
     /// Small same-vocabulary model that proposes tokens for batched verification (`OCAK_DRAFT_MODEL`).
     draft: Option<Box<NativeEngine>>,
+    /// DFlash / DFlash-2 block-diffusion drafter (`dflash-*.gguf` sibling or `OCAK_DFLASH_MODEL`).
+    #[cfg(feature = "vulkan")]
+    dflash: Option<crate::dflash::DFlashDrafter>,
     /// Most drafted tokens per verify step (`LOOKUP_MAX_DRAFTS` without a draft model).
     draft_cap: usize,
     pager: RadixPager,
@@ -335,7 +338,19 @@ impl NativeEngine {
             LOOKUP_MAX_DRAFTS
         };
         // The executor sizes its verify buffers at construction: give it room for the drafts.
-        crate::exec::set_max_verify(if draft.is_some() { draft_cap + 1 } else { 0 });
+        #[cfg(feature = "vulkan")]
+        let has_dflash =
+            draft.is_none() && !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && crate::dflash::has_dflash_for(&model_path);
+        #[cfg(not(feature = "vulkan"))]
+        let has_dflash = false;
+        let mut draft_cap = draft_cap;
+        crate::exec::set_max_verify(if draft.is_some() {
+            draft_cap + 1
+        } else if has_dflash {
+            16
+        } else {
+            0
+        });
         let mut max_ctx = opts.max_ctx.min(cfg.n_ctx_train.max(2048));
         let free_vram = placement_free_vram(opts.backend);
         let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, free_vram);
@@ -705,6 +720,18 @@ impl NativeEngine {
                 native_mtp = false;
             }
         }
+        #[cfg(feature = "vulkan")]
+        let dflash = if mtp.is_none() && !native_mtp && draft.is_none() && has_dflash {
+            exec.dflash_gpu_shared().and_then(|shared| {
+                let df = crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, shared)?;
+                exec.set_layer_taps(df.target_layers(), df.sliding_window());
+                draft_cap = df.max_drafts();
+                verify_cap = exec.reserve_verify_state(draft_cap);
+                Some(df)
+            })
+        } else {
+            None
+        };
         let cfg_hybrid = cfg.is_hybrid;
         let rec_ok = cfg_hybrid && rec_budget_bytes() > 0 && exec.supports_recurrent_export();
         // CPU fallbacks of these executors keep no exportable state: no snapshots (and no prefill split for one).
@@ -738,6 +765,8 @@ impl NativeEngine {
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
             draft,
+            #[cfg(feature = "vulkan")]
+            dflash,
             draft_cap,
             max_ctx,
             backend_name,
@@ -1038,6 +1067,11 @@ impl NativeEngine {
     }
 
     pub fn clear_kv(&mut self) {
+        #[cfg(feature = "vulkan")]
+        if let Some(df) = self.dflash.as_mut() {
+            df.reset();
+        }
+        let _ = self.exec.take_layer_taps();
         if let Some(path) = self.kv_cache_path.clone() {
             eprintln!("ocak: saving KV cache to {}", path.display());
             if let Err(e) = self.save_kv_cache(&path) {
@@ -1330,6 +1364,7 @@ impl NativeEngine {
         if let Some(m) = &mut self.mtp {
             m.reset();
         }
+        let _ = self.exec.take_layer_taps();
         let t_prefill = Instant::now();
         let prompt_len = tokens.len();
         if prompt_len > 0 {
@@ -1471,6 +1506,38 @@ impl NativeEngine {
             mid_snap
         };
         let mut eval_len = prompt_len;
+        #[cfg(feature = "vulkan")]
+        let mut use_dflash = if let Some(df) = self.dflash.as_mut() {
+            let taps = self.exec.take_layer_taps();
+            let feat_dim = df.target_layers().len() * self.cfg.n_embd;
+            let n_tapped = taps.len().checked_div(feat_dim).unwrap_or(0);
+            if cache_n == 0 {
+                df.reset();
+            }
+            if !has_images
+                && !req.json_mode
+                && req.thinking.is_none()
+                && req.logprobs.is_none()
+                && self.verify_cap > 0
+                && n_tapped > 0
+                && (cache_n == 0 || df.ctx_pos() == cache_n)
+            {
+                let pos0 = prompt_len.saturating_sub(n_tapped);
+                match df.inject(&taps, pos0, n_tapped) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("ocak: dflash inject failed ({e}); disabling for this turn");
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let mut use_dflash = false;
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
         let live_stats = Self::live_stats_enabled();
@@ -1575,7 +1642,7 @@ impl NativeEngine {
             && !req.json_mode
             && req.thinking.is_none()
             && req.logprobs.is_none()
-            && (self.prompt_lookup || use_draft)
+            && (self.prompt_lookup || use_draft || use_dflash)
             && self.verify_cap > 0;
         let lookup_cap = self.draft_cap.min(self.verify_cap);
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
@@ -1692,10 +1759,24 @@ impl NativeEngine {
                     let k = lookup_cap
                         .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
                         .min(self.max_ctx.saturating_sub(tokens.len() + 1));
-                    drafts = match self.draft.as_mut() {
-                        Some(d) => d.draft_tokens(&tokens, k),
-                        None => lookup_draft(&tokens, k),
-                    };
+                    #[cfg(feature = "vulkan")]
+                    if use_dflash {
+                        if let Some(df) = self.dflash.as_mut() {
+                            match df.draft(next_tok, pos, k) {
+                                Ok(d) => drafts = d,
+                                Err(e) => {
+                                    eprintln!("ocak: dflash draft failed ({e}); disabling for this turn");
+                                    use_dflash = false;
+                                }
+                            }
+                        }
+                    }
+                    if !use_dflash {
+                        drafts = match self.draft.as_mut() {
+                            Some(d) => d.draft_tokens(&tokens, k),
+                            None => lookup_draft(&tokens, k),
+                        };
+                    }
                 } else if let Some(d) = self.dr_draft(&hidden_buf, next_tok, mtp_pos) {
                     mtp_pos += 1;
                     drafts.push(d);
@@ -1822,14 +1903,30 @@ impl NativeEngine {
                             }
                             if lookup_now {
                                 lk_total_accepted += acc;
-                                if acc == 0 {
-                                    // A rejected proposal turned a fast decode step into a verify
-                                    // step: back off exponentially (4..32 steps) while they keep missing.
-                                    lk_miss += 1;
-                                    lk_cool = 2u32 << lk_miss.min(4);
-                                } else {
-                                    lk_miss = 0;
-                                    lk_cool = 0;
+                                if !use_dflash {
+                                    if acc == 0 {
+                                        // A rejected proposal turned a fast decode step into a verify
+                                        // step: back off exponentially (4..32 steps) while they keep missing.
+                                        lk_miss += 1;
+                                        lk_cool = 2u32 << lk_miss.min(4);
+                                    } else {
+                                        lk_miss = 0;
+                                        lk_cool = 0;
+                                    }
+                                }
+                            }
+                            #[cfg(feature = "vulkan")]
+                            if use_dflash {
+                                if let Some(df) = self.dflash.as_mut() {
+                                    let taps = self.exec.take_layer_taps();
+                                    let feat_dim = df.target_layers().len() * self.cfg.n_embd;
+                                    let committed = acc + 1;
+                                    if taps.len() >= committed * feat_dim {
+                                        if let Err(e) = df.inject(&taps[..committed * feat_dim], pos, committed) {
+                                            eprintln!("ocak: dflash inject failed ({e}); disabling");
+                                            use_dflash = false;
+                                        }
+                                    }
                                 }
                             }
                             if acc >= 1 && acc < nd {
