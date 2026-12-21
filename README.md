@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 ## Highlights
 
 - **Qwen4-35B-A3B on a 12 GB GPU.** Runs the 30–33 GiB MoE model out of the box with zero manual
-  layer tuning: **~78–84 tok/s decode** (`UD-IQ4_XS`, lossless native MTP), **582 tok/s prefill**,
+  layer tuning: **~78–84 tok/s decode** (`UD-IQ4_XS`, lossless native MTP), **784–948 tok/s prefill**,
   and up to **531k tokens of Q8 KV context** on an RX 6700 XT 12 GB (automatic VRAM expert
   budgeting, VRAM expert caches, GPU PLE, raw indexer keys in GTT, image input, prefix reuse) —
   and **880–960 tok/s prefill** on an RX 7600 XT 16 GB (Windows 11).
@@ -81,7 +81,7 @@ RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` 
 
 | Model | Size | Prefill (tok/s) | Decode (tok/s) |
 | :--- | ---: | ---: | ---: |
-| **Qwen4-35B-A3B UD-IQ4_XS** (MoE, experts in VRAM + host, MTP) | 29.8 GiB | **582** | **79** |
+| **Qwen4-35B-A3B UD-IQ4_XS** (MoE, experts in VRAM + host, MTP) | 29.8 GiB | **784** | **79** |
 | LFM3-1.7B Q6_K | 1.5 GiB | 4746 | 194 |
 | MiniCPM5-2B Q4_K_M | 1.5 GiB | 3273 | 182 |
 | Qwen3.5-4B Q4_K_M | 2.6 GiB | 2240 | 106 |
