@@ -386,8 +386,8 @@ impl NativeEngine {
             vk_kv_pair_words()
         } else {
             match hip_kv_mode {
-                2 => 14,
-                3 => 10,
+                2 | 4 => 14,
+                3 | 5 => 10,
                 _ => 18,
             }
         };
@@ -513,10 +513,11 @@ impl NativeEngine {
             matches!(opts.backend, BackendKind::Vulkan) && matches!(ocak_vk::kv_mode(), ocak_vk::KvMode::HQ4 | ocak_vk::KvMode::HK8V4);
         #[cfg(not(feature = "vulkan"))]
         let vk_kv_hadamard = false;
+        let kv_hadamard = vk_kv_hadamard || matches!(hip_kv_mode, 4 | 5);
         let kv_format = if matches!(opts.backend, BackendKind::CpuAvx2) && generic {
             "f32"
         } else if kv_gtt {
-            match (kv_pair_words, vk_kv_hadamard) {
+            match (kv_pair_words, kv_hadamard) {
                 (10, true) => "hq4-gtt",
                 (10, false) => "q4-gtt",
                 (14, true) => "hk8v4-gtt",
@@ -524,7 +525,7 @@ impl NativeEngine {
                 _ => "q8-gtt",
             }
         } else if kv_q8 {
-            match (kv_pair_words, vk_kv_hadamard) {
+            match (kv_pair_words, kv_hadamard) {
                 (10, true) => "hq4",
                 (10, false) => "q4",
                 (14, true) => "hk8v4",
@@ -4170,13 +4171,16 @@ fn vram_total_free() -> Option<u64> {
     (tel.vram_total_bytes > 0).then(|| tel.effective_free_bytes())
 }
 
-/// KV layout of the HIP backend: 0 packed FP16 (the default), 1 Q8, 2 K8+V4, 3 Q4. `OCAK_KV_QUANT=q8|k8v4|q4` selects a
-/// quantized layout (the same switch as on Vulkan); `OCAK_HIP_Q8_KV` alone means Q8.
+/// KV layout of the HIP backend: 0 packed FP16 (the default), 1 Q8, 2 K8+V4, 3 Q4, 4 HK8V4, 5 HQ4.
+/// `OCAK_KV_QUANT=q8|k8v4|hk8v4|q4|hq4` selects a quantized layout (the same switch as on Vulkan);
+/// `OCAK_HIP_Q8_KV` alone means Q8.
 fn hip_kv_mode_from_env() -> u32 {
     match std::env::var("OCAK_KV_QUANT").ok().map(|v| v.to_ascii_lowercase()).as_deref() {
         Some("q8") => 1,
         Some("k8v4") => 2,
         Some("q4") => 3,
+        Some("hk8v4") => 4,
+        Some("hq4") => 5,
         _ => u32::from(std::env::var("OCAK_HIP_Q8_KV").is_ok()),
     }
 }

@@ -201,6 +201,8 @@ pub struct HipExec {
     kv_layer_off: Vec<usize>,
     /// Opt-in packed Q8 KV cache for the main model (MTP keeps its own FP16 KV).
     kv_mode: u32,
+    kv_hadamard_k: bool,
+    kv_hadamard_v: bool,
     pt_buf: HipBuffer,
     /// SWA ring pool (sliding-window layers use `swa.pt` instead of `pt_buf`).
     swa: Option<HipSwa>,
@@ -1201,11 +1203,11 @@ impl HipExec {
                 Some(p) if p.layer_swa.get(li).copied().unwrap_or(false) => p.pool_pages(),
                 _ => n_pages,
             };
-            // Words of one K block plus one V block per 32 values: 18 (Q8), 14 (K8+V4), 10 (Q4).
+            // Words of one K block plus one V block per 32 values: 18 (Q8), 14 (K8+V4 / HK8V4), 10 (Q4 / HQ4).
             let pair_words = match kv_mode {
                 1 => 18,
-                2 => 14,
-                3 => 10,
+                2 | 4 => 14,
+                3 | 5 => 10,
                 _ => 0,
             };
             kv_total += if kv_mode != 0 {
@@ -1330,7 +1332,13 @@ impl HipExec {
             output,
             kv,
             kv_layer_off,
-            kv_mode,
+            kv_mode: match kv_mode {
+                4 => 2,
+                5 => 3,
+                m => m,
+            },
+            kv_hadamard_k: kv_mode == 5,
+            kv_hadamard_v: matches!(kv_mode, 4 | 5),
             pt_buf,
             swa: match swa_plan {
                 Some(plan) => Some(HipSwa {
@@ -1539,6 +1547,16 @@ impl HipExec {
     }
 
     /// Applies the input-embedding scale (Gemma) and the inverse Hadamard (Prism) after an embedding lookup.
+    fn kv_hadamard_bs(hd: u32) -> Option<u32> {
+        if hd.is_power_of_two() && (32..=1024).contains(&hd) {
+            Some(hd)
+        } else if hd.is_multiple_of(32) {
+            Some(32)
+        } else {
+            None
+        }
+    }
+
     fn maybe_inv_hadamard_embd(&self, s: &HipStream, batch: u32) -> Result<(), ocak_hip::HipError> {
         self.embd_post(s, batch, true)
     }
@@ -1706,7 +1724,54 @@ impl HipExec {
                     s.wait_event(&self.ev_join_c)?;
 
                     let kv_off = self.kv_layer_off[*kv_layer_idx];
-                    if *use_rope_factors {
+                    let kv_hbs = (self.kv_hadamard_k || self.kv_hadamard_v)
+                        .then(|| Self::kv_hadamard_bs(hd))
+                        .flatten();
+                    if let Some(bs) = kv_hbs {
+                        if *use_rope_factors {
+                            self.hops.rope_ext_or_meta(
+                                s,
+                                &self.q,
+                                &self.k,
+                                &self.rope_factors,
+                                nh,
+                                *n_head_kv,
+                                hd,
+                                nr,
+                                0,
+                                Some(&self.step_meta),
+                                mode,
+                                *rope_base,
+                                true,
+                                1,
+                            )?;
+                        } else {
+                            self.ops
+                                .rope_or_meta(s, &self.q, nh, hd, nr, 0, Some(&self.step_meta), *rope_base, mode, 1)?;
+                            self.ops
+                                .rope_or_meta(s, &self.k, *n_head_kv, hd, nr, 0, Some(&self.step_meta), *rope_base, mode, 1)?;
+                        }
+                        if self.kv_hadamard_k {
+                            self.ops.hadamard(s, &self.q, None, &self.q, nh * hd, bs, 1, false, None)?;
+                            self.ops.hadamard(s, &self.k, None, &self.k, *n_head_kv * hd, bs, 1, false, None)?;
+                        }
+                        if self.kv_hadamard_v {
+                            self.ops.hadamard(s, &self.v, None, &self.v, *n_head_kv * hd, bs, 1, false, None)?;
+                        }
+                        self.ops.kv_write_or_meta(
+                            s,
+                            &self.k,
+                            &self.v,
+                            &self.kv,
+                            kv_off,
+                            self.pt_for(*sliding_window),
+                            0,
+                            Some(&self.step_meta),
+                            *n_head_kv * hd,
+                            1,
+                            self.kv_mode,
+                        )?;
+                    } else if *use_rope_factors {
                         self.hops.rope_ext_kv_write_meta(
                             s,
                             &self.q,
@@ -1747,6 +1812,7 @@ impl HipExec {
                     }
 
                     let elem_gate = *gated_q || attn_gate_w.is_some();
+                    let unrot_v = self.kv_hadamard_v.then(|| Self::kv_hadamard_bs(hd)).flatten();
                     if wo.hadamard {
                         self.ops.attention_decode_split_meta(
                             s,
@@ -1766,6 +1832,9 @@ impl HipExec {
                             self.kv_mode,
                             self.cfg.attn_softcap,
                         )?;
+                        if let Some(bs) = unrot_v {
+                            self.ops.hadamard(s, &self.attn, None, &self.attn, nh * hd, bs, 1, true, None)?;
+                        }
                         if elem_gate {
                             self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, nh * hd)?;
                         }
@@ -1792,6 +1861,9 @@ impl HipExec {
                             self.kv_mode,
                             self.cfg.attn_softcap,
                         )?;
+                        if let Some(bs) = unrot_v {
+                            self.ops.hadamard(s, &self.attn, None, &self.attn, nh * hd, bs, 1, true, None)?;
+                        }
                         if elem_gate && head_gate_w.is_none() {
                             self.hops
                                 .mul_sigmoid_q8(s, &self.attn, &self.q_gate, &self.xq, &self.xsc, nh * hd)?;
@@ -1803,7 +1875,7 @@ impl HipExec {
                             self.hops
                                 .mul_head_sigmoid_q8(s, &self.attn, &self.head_gate_buf, &self.xq, &self.xsc, nh, hd)?;
                         }
-                    } else if !hd.is_multiple_of(32) {
+                    } else if !hd.is_multiple_of(32) || unrot_v.is_some() {
                         self.ops.attention_decode_split_meta(
                             s,
                             &self.q,
@@ -1822,6 +1894,9 @@ impl HipExec {
                             self.kv_mode,
                             self.cfg.attn_softcap,
                         )?;
+                        if let Some(bs) = unrot_v {
+                            self.ops.hadamard(s, &self.attn, None, &self.attn, nh * hd, bs, 1, true, None)?;
+                        }
                         if wo.ty.uses_q8_act() {
                             self.kernels.quant_q8(s, &self.attn, &self.xq, &self.xsc, wo.k / 32)?;
                         }
@@ -2283,7 +2358,18 @@ impl HipExec {
                                 )?;
                             }
                         }
+                        if let Some(bs) = self.kv_hadamard_k.then(|| Self::kv_hadamard_bs(hd)).flatten() {
+                            self.ops.hadamard(s, &self.q, None, &self.q, nh * hd, bs, n_rows, false, None)?;
+                            if *writes_kv {
+                                self.ops
+                                    .hadamard(s, &self.k, None, &self.k, *n_head_kv * hd, bs, n_rows, false, None)?;
+                            }
+                        }
                         if *writes_kv {
+                            if let Some(bs) = self.kv_hadamard_v.then(|| Self::kv_hadamard_bs(hd)).flatten() {
+                                self.ops
+                                    .hadamard(s, &self.v, None, &self.v, *n_head_kv * hd, bs, n_rows, false, None)?;
+                            }
                             ops.kv_write_slots(
                                 s,
                                 &self.k,
@@ -2385,7 +2471,16 @@ impl HipExec {
 
                         let kv_off = self.kv_layer_off[*kv_layer_idx];
                         let kv_dim = *n_head_kv * hd;
+                        if let Some(bs) = self.kv_hadamard_k.then(|| Self::kv_hadamard_bs(hd)).flatten() {
+                            self.ops.hadamard(s, &self.q, None, &self.q, nh * hd, bs, b, false, None)?;
+                            if *writes_kv {
+                                self.ops.hadamard(s, &self.k, None, &self.k, kv_dim, bs, b, false, None)?;
+                            }
+                        }
                         if *writes_kv {
+                            if let Some(bs) = self.kv_hadamard_v.then(|| Self::kv_hadamard_bs(hd)).flatten() {
+                                self.ops.hadamard(s, &self.v, None, &self.v, kv_dim, bs, b, false, None)?;
+                            }
                             ops.kv_write_or_meta(
                                 s,
                                 &self.k,
@@ -2448,6 +2543,9 @@ impl HipExec {
                                 self.cfg.attn_softcap,
                             )?;
                         }
+                    }
+                    if let Some(bs) = self.kv_hadamard_v.then(|| Self::kv_hadamard_bs(hd)).flatten() {
+                        self.ops.hadamard(s, &self.attn, None, &self.attn, nh * hd, bs, b, true, None)?;
                     }
                     if *gated_q || attn_gate_w.is_some() {
                         self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, b * nh * hd)?;
