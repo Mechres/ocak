@@ -431,20 +431,40 @@ void dqi32(uint rb, uint blk, out uint q[8], out vec4 dm) {
 #elif defined(IQ2_XS)
     uint b = rb + (blk >> 3) * 74u;
     uint o = b + 2u + ib * 8u;
-    uint w0 = bytes4(o), w1 = bytes4(o + 4u);
-    uint sc = uint(w[b + 66u + ib]);
+    uint oa = o >> 2;
+    uint t0 = w32[oa];
+    uint t1 = w32[oa + 1u];
+    uint qq0, qq1, qq2, qq3;
+    if ((o & 2u) == 0u) {
+        qq0 = t0 & 0xFFFFu;
+        qq1 = t0 >> 16;
+        qq2 = t1 & 0xFFFFu;
+        qq3 = t1 >> 16;
+    } else {
+        uint t2 = w32[oa + 2u];
+        qq0 = t0 >> 16;
+        qq1 = t1 & 0xFFFFu;
+        qq2 = t1 >> 16;
+        qq3 = t2 & 0xFFFFu;
+    }
+    uint so = b + 66u + ib;
+    uint sc = (w32[so >> 2] >> ((so & 3u) << 3)) & 0xFFu;
     float d = f16at(b) * 0.25;
-    for (uint l = 0u; l < 4u; l++) {
-        uint qq = ((l < 2u) ? (w0 >> (16u * l)) : (w1 >> (16u * (l - 2u)))) & 0xFFFFu;
-        uint gidx = qq & 511u;
 #ifdef SMASK_LO
-        SIGNED2(TBL(2u * gidx), TBL(2u * gidx + 1u), qq >> 9, q[2u * l], q[2u * l + 1u])
+    SIGNED2(TBL(2u * (qq0 & 511u)), TBL(2u * (qq0 & 511u) + 1u), qq0 >> 9, q[0], q[1])
+    SIGNED2(TBL(2u * (qq1 & 511u)), TBL(2u * (qq1 & 511u) + 1u), qq1 >> 9, q[2], q[3])
+    SIGNED2(TBL(2u * (qq2 & 511u)), TBL(2u * (qq2 & 511u) + 1u), qq2 >> 9, q[4], q[5])
+    SIGNED2(TBL(2u * (qq3 & 511u)), TBL(2u * (qq3 & 511u) + 1u), qq3 >> 9, q[6], q[7])
 #else
+    uint qqs[4] = uint[4](qq0, qq1, qq2, qq3);
+    for (uint l = 0u; l < 4u; l++) {
+        uint qq = qqs[l];
+        uint gidx = qq & 511u;
         uint sg = TBL(1792u + (qq >> 9));
         q[2u * l] = apply_signs4(TBL(2u * gidx), sg);
         q[2u * l + 1u] = apply_signs4(TBL(2u * gidx + 1u), sg >> 4);
-#endif
     }
+#endif
     dm = vec4(d * (0.5 + float(sc & 0xFu)), d * (0.5 + float(sc >> 4)), 0.0, 0.0);
 #elif defined(IQ2_S)
     uint b = rb + (blk >> 3) * 82u;

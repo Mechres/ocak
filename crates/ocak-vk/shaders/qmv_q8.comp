@@ -22,7 +22,7 @@
 #define TBL_HI 12688u
 #elif defined(IQ2_XS)
 #define TBL_LO 0u
-#define TBL_HI 1920u
+#define TBL_HI 1024u
 #elif defined(IQ2_XXS)
 #define TBL_LO 1792u
 #define TBL_HI 2448u
