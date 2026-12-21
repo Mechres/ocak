@@ -126,6 +126,7 @@ fn main() {
         "inkling_attn_prefill",
         "dflash2_conv",
         "dflash_attn",
+        "dflash_topk16",
     ];
     let has_glslc = Command::new("glslc").arg("--version").output().is_ok();
     let has_usr_glslc = !has_glslc && Command::new("/usr/bin/glslc").arg("--version").output().is_ok();

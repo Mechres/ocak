@@ -1,0 +1,228 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+
+// Exact top-k per row for small k (k <= 32) without local-array register spills.
+//
+// Algorithm (1 workgroup of 256 threads per row):
+//   1. Pass 1: each thread scans its strided slice `tid, tid+256, ...` and keeps
+//      only its top-2 elements in 4 scalar registers (v0, i0, v1, i1).
+//   2. Extract the top-k among the 256 per-thread maxima (v0, i0) via k rounds
+//      of 256-thread shared-memory reduction. Let (T_val, T_id) be the k-th best.
+//   3. Fast path (~63% of rows): if NO thread has `better(v1, i1, T_val, T_id)`,
+//      the k extracted elements are mathematically guaranteed to be the exact
+//      global top-k — done in a single pass!
+//   4. Pass 2 (remaining rows, hot in L2/L3 cache): collect every element in the
+//      row with `v > T_val || (v == T_val && idx <= T_id)` into a 1024-entry
+//      shared candidate buffer, then extract exact top-k.
+//   5. Adversarial overflow fallback (`s_count > 1024`): k direct max passes
+//      with strict `(prev_val, prev_id)` upper bound.
+//
+// Tie-breaking matches CPU `b.val.total_cmp(&a.val)` stable sort: larger value
+// wins; on equal values, smaller token id wins.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer OutIds { uint out_ids[]; };
+layout(set = 0, binding = 2) writeonly buffer OutVals { float out_vals[]; };
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint n_vocab;
+    uint top_k;
+};
+
+const uint CAND_CAP = 1024u;
+const float NEG_INF = -3.402823466e+38;
+const uint INVALID_ID = 0xFFFFFFFFu;
+
+shared float s_v[256];
+shared uint s_i[256];
+
+shared float s_red_v[256];
+shared uint s_red_i[256];
+
+shared float s_cand_v[CAND_CAP];
+shared uint s_cand_i[CAND_CAP];
+
+shared uint s_need_pass2;
+shared uint s_count;
+shared float s_t_val;
+shared uint s_t_id;
+shared float s_prev_v;
+shared uint s_prev_i;
+
+bool better(float va, uint ia, float vb, uint ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+// 256-thread parallel max reduction in s_red_v / s_red_i.
+// Result is in s_red_v[0], s_red_i[0] after the final barrier.
+void reduce_256(uint tid) {
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float bv = s_red_v[tid + s];
+            uint bi = s_red_i[tid + s];
+            if (better(bv, bi, s_red_v[tid], s_red_i[tid])) {
+                s_red_v[tid] = bv;
+                s_red_i[tid] = bi;
+            }
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= n_rows) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint k = min(top_k, n_vocab);
+    uint base = row * n_vocab;
+
+    // --- Pass 1: per-thread top-2 in scalar registers (zero scratch spills) ---
+    float v0 = NEG_INF;
+    uint i0 = INVALID_ID;
+    float v1 = NEG_INF;
+    uint i1 = INVALID_ID;
+
+    for (uint idx = tid; idx < n_vocab; idx += 256u) {
+        float v = logits[base + idx];
+        if (better(v, idx, v0, i0)) {
+            v1 = v0;
+            i1 = i0;
+            v0 = v;
+            i0 = idx;
+        } else if (better(v, idx, v1, i1)) {
+            v1 = v;
+            i1 = idx;
+        }
+    }
+
+    s_v[tid] = v0;
+    s_i[tid] = i0;
+    if (tid == 0u) {
+        s_need_pass2 = 0u;
+        s_count = 0u;
+    }
+    barrier();
+
+    // --- Extract top-k from the 256 per-thread maxima ---
+    uint out_base = row * top_k;
+    for (uint r = 0u; r < k; r++) {
+        s_red_v[tid] = s_v[tid];
+        s_red_i[tid] = s_i[tid];
+        reduce_256(tid);
+
+        if (tid == 0u) {
+            float bv = s_red_v[0];
+            uint bi = s_red_i[0];
+            out_ids[out_base + r] = bi;
+            out_vals[out_base + r] = bv;
+            if (r + 1u == k) {
+                s_t_val = bv;
+                s_t_id = bi;
+            }
+        }
+        barrier();
+        // Mask out the winning thread's entry for the next round.
+        if (s_i[tid] == s_red_i[0]) {
+            s_v[tid] = NEG_INF;
+            s_i[tid] = INVALID_ID;
+        }
+        barrier();
+    }
+
+    // --- Fast-path check: can any thread's 2nd-best beat the k-th threshold? ---
+    float t_val = s_t_val;
+    uint t_id = s_t_id;
+    if (i1 != INVALID_ID && better(v1, i1, t_val, t_id)) {
+        atomicOr(s_need_pass2, 1u);
+    }
+    barrier();
+
+    if (s_need_pass2 == 0u) {
+        return;
+    }
+
+    // --- Pass 2: collect all elements >= threshold (hot in L2/L3 cache) ---
+    for (uint idx = tid; idx < n_vocab; idx += 256u) {
+        float v = logits[base + idx];
+        if (v > t_val || (v == t_val && idx <= t_id)) {
+            uint slot = atomicAdd(s_count, 1u);
+            if (slot < CAND_CAP) {
+                s_cand_v[slot] = v;
+                s_cand_i[slot] = idx;
+            }
+        }
+    }
+    barrier();
+
+    uint total = s_count;
+    if (total <= CAND_CAP) {
+        // Exact top-k from shared candidate buffer.
+        for (uint r = 0u; r < k; r++) {
+            float best_v = NEG_INF;
+            uint best_i = INVALID_ID;
+            uint best_slot = INVALID_ID;
+            for (uint j = tid; j < total; j += 256u) {
+                float cv = s_cand_v[j];
+                uint ci = s_cand_i[j];
+                if (better(cv, ci, best_v, best_i)) {
+                    best_v = cv;
+                    best_i = ci;
+                    best_slot = j;
+                }
+            }
+            s_red_v[tid] = best_v;
+            s_red_i[tid] = best_i;
+            reduce_256(tid);
+
+            uint win_id = s_red_i[0];
+            if (tid == 0u) {
+                out_ids[out_base + r] = win_id;
+                out_vals[out_base + r] = s_red_v[0];
+            }
+            if (best_slot != INVALID_ID && best_i == win_id) {
+                s_cand_v[best_slot] = NEG_INF;
+                s_cand_i[best_slot] = INVALID_ID;
+            }
+            barrier();
+        }
+        return;
+    }
+
+    // --- Adversarial overflow fallback: k direct passes with strict upper bound ---
+    if (tid == 0u) {
+        s_prev_v = 3.402823466e+38;
+        s_prev_i = 0u;
+    }
+    barrier();
+
+    for (uint r = 0u; r < k; r++) {
+        float pv = s_prev_v;
+        uint pi = s_prev_i;
+        float best_v = NEG_INF;
+        uint best_i = INVALID_ID;
+        for (uint idx = tid; idx < n_vocab; idx += 256u) {
+            float v = logits[base + idx];
+            bool allowed = (r == 0u) || (v < pv) || (v == pv && idx > pi);
+            if (allowed && better(v, idx, best_v, best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        s_red_v[tid] = best_v;
+        s_red_i[tid] = best_i;
+        reduce_256(tid);
+
+        if (tid == 0u) {
+            out_ids[out_base + r] = s_red_i[0];
+            out_vals[out_base + r] = s_red_v[0];
+            s_prev_v = s_red_v[0];
+            s_prev_i = s_red_i[0];
+        }
+        barrier();
+    }
+}

@@ -3356,6 +3356,37 @@ fn vk_add_rms_norm_quant_matches_plain() {
 }
 
 #[test]
+fn vk_dflash_topk16_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(6101);
+    let (n_rows, n_vocab, top_k) = (4usize, 4097usize, 16usize);
+    let logits: Vec<f32> = (0..n_rows * n_vocab).map(|_| rng.f() * 10.0).collect();
+    let bl = c.create_device_buffer((logits.len() * 4) as u64).unwrap();
+    let bi = c.create_device_buffer((n_rows * top_k * 4) as u64).unwrap();
+    let bv = c.create_device_buffer((n_rows * top_k * 4) as u64).unwrap();
+    c.upload(&bl, 0, bytemuck::cast_slice(&logits)).unwrap();
+    let mut rec = c.begin();
+    rec.dflash_topk(&bl, &bi, &bv, n_rows as u32, n_vocab as u32, top_k as u32);
+    rec.finish_and_wait().unwrap();
+    let mut g_ids = vec![0u32; n_rows * top_k];
+    let mut g_vals = vec![0f32; n_rows * top_k];
+    c.download(&bi, 0, bytemuck::cast_slice_mut(&mut g_ids)).unwrap();
+    c.download(&bv, 0, bytemuck::cast_slice_mut(&mut g_vals)).unwrap();
+    for r in 0..n_rows {
+        let mut cpu: Vec<(u32, f32)> = logits[r * n_vocab..(r + 1) * n_vocab]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u32, v))
+            .collect();
+        cpu.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for j in 0..top_k {
+            assert_eq!(g_ids[r * top_k + j], cpu[j].0, "row {r} rank {j} id");
+            assert_eq!(g_vals[r * top_k + j], cpu[j].1, "row {r} rank {j} val");
+        }
+    }
+}
+
+#[test]
 fn vk_embed_batch_matches_single() {
     let c = VkContext::new().expect("vulkan init");
     let vocab = 64u32;

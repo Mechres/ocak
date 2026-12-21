@@ -98,6 +98,8 @@ pub struct DFlashDrafter {
     act_buf: Buffer,
     sel_gate_buf: Option<Buffer>,
     logits_buf: Buffer,
+    topk_ids_buf: Buffer,
+    topk_vals_buf: Buffer,
 
     /// Next KV position expected by the ring cache (0 after reset).
     ctx_pos: usize,
@@ -353,6 +355,9 @@ impl DFlashDrafter {
         let up_buf = mk(block_size * n_ff)?;
         let act_buf = mk(block_size * n_ff)?;
         let logits_buf = mk(block_size * target_n_vocab)?;
+        let topk_cap = selector.as_ref().map_or(1, |s| s.top_k).clamp(1, 32);
+        let topk_ids_buf = mk(block_size * topk_cap)?;
+        let topk_vals_buf = mk(block_size * topk_cap)?;
 
         Ok(Self {
             g,
@@ -395,6 +400,8 @@ impl DFlashDrafter {
             act_buf,
             sel_gate_buf,
             logits_buf,
+            topk_ids_buf,
+            topk_vals_buf,
             ctx_pos: 0,
             ctx_len: 0,
             cached_tokens: Vec::new(),
@@ -785,34 +792,54 @@ impl DFlashDrafter {
         }
         rec.barrier();
 
-        let mut logits = vec![0f32; n_draft * n_vocab];
         if let (Some(sel), Some(sg)) = (&self.selector, &self.sel_gate_buf) {
             let mut gates = vec![0f32; n_draft * sel.rank];
-            rec.finish_and_read(&mut [
-                (&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut logits)),
-                (sg, 0, bytemuck::cast_slice_mut(&mut gates)),
-            ])
-            .map_err(be)?;
-            Ok(self.selector_walk(&logits, &gates, anchor_tok, n_draft, n_vocab, temp))
-        } else {
-            rec.finish_and_read(&mut [(&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut logits))])
+            if sel.top_k <= 32 {
+                let k = sel.top_k;
+                rec.dflash_topk(
+                    &self.logits_buf,
+                    &self.topk_ids_buf,
+                    &self.topk_vals_buf,
+                    n_draft as u32,
+                    n_vocab as u32,
+                    k as u32,
+                );
+                rec.barrier();
+                let mut ids = vec![0u32; n_draft * k];
+                let mut vals = vec![0f32; n_draft * k];
+                rec.finish_and_read(&mut [
+                    (&self.topk_ids_buf, 0, bytemuck::cast_slice_mut(&mut ids)),
+                    (&self.topk_vals_buf, 0, bytemuck::cast_slice_mut(&mut vals)),
+                    (sg, 0, bytemuck::cast_slice_mut(&mut gates)),
+                ])
                 .map_err(be)?;
-            // Plain DFlash-1: argmax per position
-            let out: Vec<u32> = logits
-                .par_chunks_exact(n_vocab)
-                .map(|row| {
-                    let mut best = 0usize;
-                    let mut bv = f32::NEG_INFINITY;
-                    for (i, &v) in row.iter().enumerate() {
-                        if v > bv {
-                            bv = v;
-                            best = i;
-                        }
-                    }
-                    best as u32
-                })
-                .collect();
-            Ok((out, Vec::new()))
+                let top_per_pos: Vec<Vec<(u32, f32)>> = (0..n_draft)
+                    .map(|p| (0..k).map(|j| (ids[p * k + j], vals[p * k + j])).collect())
+                    .collect();
+                Ok(self.selector_walk_topk(&top_per_pos, &gates, anchor_tok, n_draft, temp))
+            } else {
+                let mut logits = vec![0f32; n_draft * n_vocab];
+                rec.finish_and_read(&mut [
+                    (&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut logits)),
+                    (sg, 0, bytemuck::cast_slice_mut(&mut gates)),
+                ])
+                .map_err(be)?;
+                Ok(self.selector_walk(&logits, &gates, anchor_tok, n_draft, n_vocab, temp))
+            }
+        } else {
+            rec.dflash_topk(
+                &self.logits_buf,
+                &self.topk_ids_buf,
+                &self.topk_vals_buf,
+                n_draft as u32,
+                n_vocab as u32,
+                1,
+            );
+            rec.barrier();
+            let mut ids = vec![0u32; n_draft];
+            rec.finish_and_read(&mut [(&self.topk_ids_buf, 0, bytemuck::cast_slice_mut(&mut ids))])
+                .map_err(be)?;
+            Ok((ids, Vec::new()))
         }
     }
 
@@ -837,7 +864,6 @@ impl DFlashDrafter {
     ) -> (Vec<u32>, Vec<Vec<(u32, f32)>>) {
         let sel = self.selector.as_ref().expect("selector_walk called without selector");
         let top_k = sel.top_k;
-        let rank = sel.rank;
 
         // Top-k candidates per draft position in parallel on CPU.
         let top_per_pos: Vec<Vec<(u32, f32)>> = logits
@@ -862,6 +888,21 @@ impl DFlashDrafter {
                 best
             })
             .collect();
+
+        self.selector_walk_topk(&top_per_pos, gates, anchor_tok, n_draft, temp)
+    }
+
+    fn selector_walk_topk(
+        &mut self,
+        top_per_pos: &[Vec<(u32, f32)>],
+        gates: &[f32],
+        anchor_tok: u32,
+        n_draft: usize,
+        temp: f32,
+    ) -> (Vec<u32>, Vec<Vec<(u32, f32)>>) {
+        let sel = self.selector.as_ref().expect("selector_walk called without selector");
+        let top_k = sel.top_k;
+        let rank = sel.rank;
 
         let prev_data = self.g.tensor_data(&sel.prev_ti);
         let next_data = self.g.tensor_data(&sel.next_ti);
