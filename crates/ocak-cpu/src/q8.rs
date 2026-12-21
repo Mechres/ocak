@@ -577,6 +577,79 @@ mod avx2 {
         hsum_ps(acc)
     }
 
+    /// Multi-row IQ2_XS . Q8KAct: hoists all SIMD constants and scale-shuffle masks outside the row
+    /// loop and keeps grid indices in registers (no stack store-to-load forwarding stall). Bit-identical
+    /// to calling `dot_iq2xs_q8k` per row.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq2xs_q8k_rows(w: &[u8], rb: usize, a: &Q8KAct, out: &mut [f32]) {
+        use ocak_gguf::iq_tables::IQ2XS_GRID;
+        let grid_ptr = IQ2XS_GRID.as_ptr() as *const i64;
+        let mone = _mm256_set1_epi8(1);
+        let m511 = _mm256_set1_epi16(511);
+        let bit_helper = _mm256_setr_epi8(
+            0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0, 0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128,
+            0, -128, -128, 0,
+        );
+        let bsel = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+        let shuf1 = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6,
+        );
+        let shuf2 = _mm256_setr_epi8(
+            8, 8, 8, 8, 8, 8, 8, 8, 10, 10, 10, 10, 10, 10, 10, 10, 12, 12, 12, 12, 12, 12, 12, 12, 14, 14, 14, 14, 14, 14, 14, 14,
+        );
+        let m4 = _mm_set1_epi8(0x0F);
+        let m1 = _mm_set1_epi8(1);
+        let sc_shuf: [__m128i; 8] = std::array::from_fn(|ib| {
+            _mm_set_epi64x(
+                (0x0101010101010101u64 * (2 * ib as u64 + 1)) as i64,
+                (0x0101010101010101u64 * (2 * ib as u64)) as i64,
+            )
+        });
+        let n_sb = rb / 74;
+        for (r, dst) in out.iter_mut().enumerate() {
+            let wr = w.as_ptr().add(r * rb);
+            let mut acc = _mm256_setzero_ps();
+            for sb in 0..n_sb {
+                let blk = wr.add(sb * 74);
+                let d = h(std::slice::from_raw_parts(blk, 2), 0) * a.d[sb] * 0.125;
+                let qp = blk.add(2);
+                let xq = a.qs.as_ptr().add(sb * 256) as *const u8;
+                let st = _mm_set1_epi64x(std::ptr::read_unaligned(blk.add(66) as *const i64));
+                let st = _mm_unpacklo_epi8(_mm_and_si128(st, m4), _mm_and_si128(_mm_srli_epi16::<4>(st), m4));
+                let scales = _mm_add_epi8(_mm_slli_epi16::<1>(st), m1);
+                let mut sumi = _mm256_setzero_si256();
+                for half in 0..2 {
+                    let q2 = _mm256_loadu_si256(qp.add(half * 32) as *const __m256i);
+                    let qidx = _mm256_and_si256(q2, m511);
+                    let qi_lo = _mm256_castsi256_si128(qidx);
+                    let qi_hi = _mm256_extracti128_si256::<1>(qidx);
+                    let ps = _mm256_srli_epi16::<9>(q2);
+                    let odd = _mm256_shuffle_epi8(bit_helper, _mm256_xor_si256(ps, _mm256_srli_epi16::<13>(q2)));
+                    let fs = _mm256_or_si256(ps, odd);
+                    let fs_lo = _mm256_permute2x128_si256::<0x00>(fs, fs);
+                    let fs_hi = _mm256_permute2x128_si256::<0x11>(fs, fs);
+                    for j in 0..4 {
+                        let q128 = match j {
+                            0 => qi_lo,
+                            1 => _mm_srli_si128::<8>(qi_lo),
+                            2 => qi_hi,
+                            _ => _mm_srli_si128::<8>(qi_hi),
+                        };
+                        let g = _mm256_i32gather_epi64::<8>(grid_ptr, _mm_cvtepu16_epi32(q128));
+                        let sbits = _mm256_shuffle_epi8(if j < 2 { fs_lo } else { fs_hi }, if j % 2 == 0 { shuf1 } else { shuf2 });
+                        let sg = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sbits, bsel), bsel), mone);
+                        let ib = half * 4 + j;
+                        let xs = _mm256_sign_epi8(ld(xq.add(ib * 32)), sg);
+                        let sc = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, sc_shuf[ib]));
+                        sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(_mm256_maddubs_epi16(g, xs), sc));
+                    }
+                }
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sumi), _mm256_set1_ps(d), acc);
+            }
+            *dst = hsum_ps(acc);
+        }
+    }
+
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_iq2s(w: &[u8], a: &Q8Act) -> f32 {
         use ocak_gguf::iq_tables::IQ2S_GRID;
@@ -1454,6 +1527,25 @@ pub fn row_dot_q8k(_ty: GgmlType, _w: &[u8], _a: &Q8KAct) -> f32 {
     unreachable!()
 }
 
+#[cfg(target_arch = "x86_64")]
+pub fn rows_dot_q8k(ty: GgmlType, w: &[u8], rb: usize, a: &Q8KAct, out: &mut [f32]) {
+    unsafe {
+        match ty {
+            GgmlType::IQ2XS => avx2::dot_iq2xs_q8k_rows(w, rb, a, out),
+            GgmlType::IQ3S => {
+                for (r, y) in out.iter_mut().enumerate() {
+                    *y = avx2::dot_iq3s_q8k(&w[r * rb..(r + 1) * rb], a);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn rows_dot_q8k(_ty: GgmlType, _w: &[u8], _rb: usize, _a: &Q8KAct, _out: &mut [f32]) {
+    unreachable!()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1486,6 +1578,26 @@ mod tests {
         for (b, &s) in fast.sum.iter().enumerate() {
             let exact: i32 = fast.qs[b * 32..b * 32 + 32].iter().map(|&q| q as i32).sum();
             assert_eq!(s, exact, "sum mismatch at block {b}");
+        }
+    }
+
+    #[test]
+    fn rows_dot_q8k_matches_row_dot_q8k_bitwise() {
+        if !enabled() {
+            return;
+        }
+        let k = 768usize;
+        let rows = 16usize;
+        let rb = GgmlType::IQ2XS.row_bytes(k).unwrap();
+        let raw: Vec<u8> = (0..rb * rows).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+        let x: Vec<f32> = (0..k).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+        let mut a = Q8KAct::default();
+        a.quantize(&x);
+        let mut batch = vec![0.0f32; rows];
+        rows_dot_q8k(GgmlType::IQ2XS, &raw, rb, &a, &mut batch);
+        for r in 0..rows {
+            let single = row_dot_q8k(GgmlType::IQ2XS, &raw[r * rb..(r + 1) * rb], &a);
+            assert_eq!(batch[r].to_bits(), single.to_bits(), "row {r}: {} vs {}", batch[r], single);
         }
     }
 
@@ -1606,12 +1718,10 @@ mod tests {
                 let s: f32 = tasks
                     .par_iter()
                     .map(|&(e, r0)| {
-                        let mut acc = 0f32;
-                        for r in r0..r0 + chunk {
-                            let off = (e * m + r) * rb;
-                            acc += row_dot_q8k(GgmlType::IQ2XS, &raw[off..off + rb], &a);
-                        }
-                        acc
+                        let mut tmp = vec![0.0f32; chunk];
+                        let off = (e * m + r0) * rb;
+                        rows_dot_q8k(GgmlType::IQ2XS, &raw[off..off + chunk * rb], rb, &a, &mut tmp);
+                        tmp.iter().sum::<f32>()
                     })
                     .sum();
                 std::hint::black_box(s);

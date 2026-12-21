@@ -1437,6 +1437,85 @@ pub(crate) fn cpu_latent_experts(
         }
     }
     let active: Vec<(usize, Vec<(usize, f32)>)> = groups.into_iter().enumerate().filter(|(_, p)| !p.is_empty()).collect();
+    // Fast zero-alloc decode path (`n_tok == 1`): quantize `lat_in` once for all active experts,
+    // write directly into flat output buffers via `par_chunks_mut`, and use hoisted `rows_dot_q8k`.
+    if n_tok == 1 && ffe.is_multiple_of(256) && ld.is_multiple_of(CPU_DOWN_ROWS) {
+        let up_q8k = ocak_cpu::q8::enabled() && ocak_cpu::q8::q8k_supported(up_ti.ty) && ld.is_multiple_of(256);
+        let dn_q8k = ocak_cpu::q8::enabled() && ocak_cpu::q8::q8k_supported(down_ti.ty) && ffe.is_multiple_of(256);
+        let n_act = active.len();
+        let mut eu = vec![0.0f32; n_act * ffe];
+        let up_chunk = 256usize.min(ffe);
+        if up_q8k {
+            let mut a = ocak_cpu::q8::Q8KAct::default();
+            a.quantize(&lat_in[..ld]);
+            eu.par_chunks_mut(up_chunk).enumerate().for_each(|(ci, dst)| {
+                let cpe = ffe.div_ceil(up_chunk);
+                let ai = ci / cpe;
+                let r0 = (ci % cpe) * up_chunk;
+                let e = active[ai].0;
+                let rows = dst.len();
+                let wr = &ud[e * u_sl + r0 * u_rb..e * u_sl + (r0 + rows) * u_rb];
+                ocak_cpu::q8::rows_dot_q8k(up_ti.ty, wr, u_rb, &a, dst);
+                for v in dst.iter_mut() {
+                    *v = relu2_clamp_scalar(*v, relu_clamp);
+                }
+            });
+        } else {
+            eu.par_chunks_mut(up_chunk).enumerate().for_each(|(ci, dst)| {
+                let cpe = ffe.div_ceil(up_chunk);
+                let ai = ci / cpe;
+                let r0 = (ci % cpe) * up_chunk;
+                let e = active[ai].0;
+                let rows = dst.len();
+                let wr = &ud[e * u_sl + r0 * u_rb..e * u_sl + (r0 + rows) * u_rb];
+                gemm_serial(up_ti.ty, wr, &lat_in[..ld], dst, ld, rows, 1);
+                for v in dst.iter_mut() {
+                    *v = relu2_clamp_scalar(*v, relu_clamp);
+                }
+            });
+        }
+        let mut ed = vec![0.0f32; n_act * ld];
+        let dn_chunk = CPU_DOWN_ROWS.min(ld);
+        if dn_q8k {
+            let acts: Vec<ocak_cpu::q8::Q8KAct> = eu
+                .par_chunks_exact(ffe)
+                .map(|row| {
+                    let mut a = ocak_cpu::q8::Q8KAct::default();
+                    a.quantize(row);
+                    a
+                })
+                .collect();
+            ed.par_chunks_mut(dn_chunk).enumerate().for_each(|(ci, dst)| {
+                let cpe = ld.div_ceil(dn_chunk);
+                let ai = ci / cpe;
+                let r0 = (ci % cpe) * dn_chunk;
+                let e = active[ai].0;
+                let rows = dst.len();
+                let wr = &dd[e * d_sl + r0 * d_rb..e * d_sl + (r0 + rows) * d_rb];
+                ocak_cpu::q8::rows_dot_q8k(down_ti.ty, wr, d_rb, &acts[ai], dst);
+            });
+        } else {
+            ed.par_chunks_mut(dn_chunk).enumerate().for_each(|(ci, dst)| {
+                let cpe = ld.div_ceil(dn_chunk);
+                let ai = ci / cpe;
+                let r0 = (ci % cpe) * dn_chunk;
+                let e = active[ai].0;
+                let rows = dst.len();
+                let wr = &dd[e * d_sl + r0 * d_rb..e * d_sl + (r0 + rows) * d_rb];
+                gemm_serial(down_ti.ty, wr, &eu[ai * ffe..(ai + 1) * ffe], dst, ffe, rows, 1);
+            });
+        }
+        let mut lat_out = vec![0.0f32; ld];
+        for (ai, (_, pairs)) in active.iter().enumerate() {
+            let w: f32 = pairs.iter().map(|&(_, w)| w).sum();
+            let e_out = &ed[ai * ld..(ai + 1) * ld];
+            for d in 0..ld {
+                lat_out[d] += w * e_out[d];
+            }
+        }
+        return lat_out;
+    }
+
     let xs: Vec<Vec<f32>> = active
         .iter()
         .map(|(_, pairs)| {
@@ -1481,9 +1560,7 @@ pub(crate) fn cpu_latent_experts(
                     let wr = &w[e * sl + r0 * rb..e * sl + (r0 + rows) * rb];
                     if q8k {
                         for (t, a) in acts[ai].iter().enumerate() {
-                            for r in 0..rows {
-                                y[t * rows + r] = ocak_cpu::q8::row_dot_q8k(ty, &wr[r * rb..(r + 1) * rb], a);
-                            }
+                            ocak_cpu::q8::rows_dot_q8k(ty, wr, rb, a, &mut y[t * rows..(t + 1) * rows]);
                         }
                     } else {
                         gemm_serial(ty, wr, &xin[ai], &mut y, k, rows, n_e);
