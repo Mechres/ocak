@@ -258,7 +258,8 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         attn_gate: AttnGateStyle::InterleavedQ,
         use_rope_sections: true,
         custom_exec: true,
-        hip_supported: false,
+        hip_supported: true,
+        hip_spills_experts: true,
         ..ArchSpec::base("qwen4exp")
     },
     ArchSpec {

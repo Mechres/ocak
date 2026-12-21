@@ -27,6 +27,8 @@ pub mod nemotron_h_exec;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_h_vk;
 pub mod qwen4_exec;
+#[cfg(feature = "hip")]
+pub mod qwen4_hip;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_vk;
 pub mod sampler;
