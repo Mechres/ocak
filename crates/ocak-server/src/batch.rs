@@ -6,7 +6,7 @@ use crate::AppState;
 use ocak_engine::{ActiveSlot, GenRequest, GenResult, PendingSlot, TokenLogprob};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
@@ -39,6 +39,8 @@ fn prefill_chunk(native: usize) -> usize {
 
 pub struct BatchCoordinator {
     queue: Mutex<VecDeque<BatchJob>>,
+    /// Wakes the worker waiting out the prefix-preserving shrink grace period when a request arrives.
+    idle_cv: Condvar,
     running: AtomicBool,
     /// The batcher is working on a request (from taking it off the queue until its answer is sent). A request that arrives
     /// while `running` but not `job_active` came after the previous one finished: a client sending turns back to back.
@@ -59,6 +61,7 @@ impl BatchCoordinator {
     pub fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
+            idle_cv: Condvar::new(),
             running: AtomicBool::new(false),
             job_active: AtomicBool::new(false),
             last_overlap_ms: AtomicU64::new(0),
@@ -99,6 +102,8 @@ impl BatchCoordinator {
             }
             q.push_back(job);
         }
+        // A request during the grace period cancels the shrink and keeps the prefix cache warm.
+        self.idle_cv.notify_one();
         if self
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -151,26 +156,89 @@ impl BatchCoordinator {
             done_tx: oneshot::Sender<Result<GenResult, String>>,
         }
 
+        let mut idle_deadline: Option<Instant> = None;
+        let mut idle_shrink_attempted = false;
         'serve: loop {
-            let first = {
+            let first = loop {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.pop_front()
-            };
-            let Some(first_job) = first else {
+                if let Some(job) = q.pop_front() {
+                    idle_deadline = None;
+                    idle_shrink_attempted = false;
+                    break Some(job);
+                }
+                if let Some(deadline) = idle_deadline {
+                    let now = Instant::now();
+                    if now < deadline {
+                        let (guard, _) = self
+                            .idle_cv
+                            .wait_timeout(q, deadline - now)
+                            .unwrap_or_else(|e| e.into_inner());
+                        q = guard;
+                        continue;
+                    }
+                    drop(q);
+                    // Grace expired: trade the warm prefix state for a smaller idle allocation.
+                    // A submit during the window only queues and wakes the condvar, cancelling this.
+                    let mut guard = st.native.blocking_lock();
+                    if self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                        if let Some(active) = guard.as_mut() {
+                            match active.engine.release_idle_context() {
+                                Ok(true) => tracing::info!(
+                                    model = %active.id,
+                                    capacity = active.engine.kv_capacity(),
+                                    "ocak: idle context released after grace"
+                                ),
+                                Ok(false) => {}
+                                Err(e) => tracing::warn!(error = %e, "ocak: idle context release failed"),
+                            }
+                            st.cache_engine_status(&active.id, &active.engine);
+                        }
+                    }
+                    drop(guard);
+                    idle_deadline = None;
+                    idle_shrink_attempted = true;
+                    continue;
+                }
+                drop(q);
+                // First quiet moment after a grown request: schedule the grace before shrinking.
+                // Mark the batcher idle so a request arriving during the grace counts as
+                // back-to-back (solo path with its prefix cache) rather than an overlap.
+                if !idle_shrink_attempted {
+                    let mut guard = st.native.blocking_lock();
+                    if let Some(active) = guard.as_mut() {
+                        if let Some((_target, grace_ms)) = active.engine.idle_shrink_target() {
+                            idle_deadline =
+                                Some(Instant::now() + std::time::Duration::from_millis(grace_ms));
+                            tracing::info!(
+                                model = %active.id,
+                                grace_ms,
+                                capacity = active.engine.kv_capacity(),
+                                "ocak: idle shrink grace scheduled"
+                            );
+                        }
+                    }
+                    drop(guard);
+                }
+                if idle_deadline.is_some() {
+                    self.job_active.store(false, Ordering::Release);
+                    continue;
+                }
                 self.job_active.store(false, Ordering::Release);
                 self.running.store(false, Ordering::Release);
                 // Double-check against a race between pop_front and store(false)
                 if self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-                    break;
+                    break None;
                 }
                 if self
                     .running
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
                 {
-                    break;
+                    break None;
                 }
-                continue;
+            };
+            let Some(first_job) = first else {
+                break;
             };
 
             self.job_active.store(true, Ordering::Release);

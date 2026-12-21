@@ -85,6 +85,12 @@ pub trait Executor: Send {
     fn reserve_context(&mut self, _tokens: usize, _fresh: bool) -> Result<(), EngineError> {
         Ok(())
     }
+    /// When no request or slot is active, the capacity to return to and how long to keep the reusable
+    /// prefix state warm first (ms). The engine drops every reusable KV pointer and slot state before
+    /// calling `reserve_context` to shrink. `None` (default) leaves the grown tier alone.
+    fn idle_shrink_target(&self) -> Option<(usize, u64)> {
+        None
+    }
     /// The hidden state the MTP drafter conditions on, from the last forward with `Out::hidden` (default: `hidden()`).
     fn mtp_hidden(&self) -> &[f32] {
         self.hidden()

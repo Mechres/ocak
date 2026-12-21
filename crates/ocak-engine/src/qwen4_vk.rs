@@ -3659,6 +3659,21 @@ impl Executor for Qwen4VkExec {
             Ok(())
         }
     }
+    fn idle_shrink_target(&self) -> Option<(usize, u64)> {
+        if !self.shrink_on {
+            return None;
+        }
+        // Single knob: grace in ms. 0 disables idle shrink; absent means 30 s while shrink is on.
+        let grace_ms = std::env::var("OCAK_QWEN4_IDLE_SHRINK_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30_000);
+        if grace_ms == 0 {
+            return None;
+        }
+        let base = self.cap_base.max(256);
+        (self.cap > base).then_some((base, grace_ms))
+    }
     fn name(&self) -> String {
         "Vulkan (qwen4exp)".into()
     }
