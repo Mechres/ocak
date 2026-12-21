@@ -448,7 +448,10 @@ impl HipQwen4Ops {
             &mut ss as *mut _ as *mut _,
             &mut ee as *mut _ as *mut _,
         ];
-        unsafe { self.rms_norm_groups_f32.launch(stream, (streams, 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.rms_norm_groups_f32
+                .launch(stream, (streams, 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -477,7 +480,10 @@ impl HipQwen4Ops {
             &mut iv as *mut _ as *mut _,
         ];
         let total = n_lo + n_inj;
-        unsafe { self.hc_lo_f32.launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.hc_lo_f32
+                .launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -505,7 +511,10 @@ impl HipQwen4Ops {
             &mut ss as *mut _ as *mut _,
             &mut iv as *mut _ as *mut _,
         ];
-        unsafe { self.hc_gate_mix_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.hc_gate_mix_f32
+                .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -530,7 +539,10 @@ impl HipQwen4Ops {
             &mut ss as *mut _ as *mut _,
             &mut nn as *mut _ as *mut _,
         ];
-        unsafe { self.hc_combine_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.hc_combine_f32
+                .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -562,7 +574,10 @@ impl HipQwen4Ops {
             &mut h as *mut _ as *mut _,
         ];
         let total = nkv * hd;
-        unsafe { self.qwen4_kv_write_pos_f32.launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.qwen4_kv_write_pos_f32
+                .launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -605,7 +620,10 @@ impl HipQwen4Ops {
             &mut sc as *mut _ as *mut _,
         ];
         let shared = ((pos + 1) * 4 + 15) & !15u32;
-        unsafe { self.qwen4_attention_dense_f32.launch(stream, (nh, 1, 1), (256, 1, 1), shared, &mut params) }
+        unsafe {
+            self.qwen4_attention_dense_f32
+                .launch(stream, (nh, 1, 1), (256, 1, 1), shared, &mut params)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -667,7 +685,10 @@ impl HipQwen4Ops {
             &mut k as *mut _ as *mut _,
             &mut d as *mut _ as *mut _,
         ];
-        unsafe { self.ple_conv_f32.launch(stream, (ch.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.ple_conv_f32
+                .launch(stream, (ch.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -727,7 +748,10 @@ impl HipQwen4Ops {
             &mut h as *mut _ as *mut _,
         ];
         let total = nkv * hd;
-        unsafe { self.qwen4_kv_write_pos_buf_f32.launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.qwen4_kv_write_pos_buf_f32
+                .launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -771,17 +795,13 @@ impl HipQwen4Ops {
             &mut sc as *mut _ as *mut _,
         ];
         let shared = ((max_ctx * 4) + 15) & !15u32;
-        unsafe { self.qwen4_attention_dense_pos_buf_f32.launch(stream, (nh, 1, 1), (256, 1, 1), shared, &mut params) }
+        unsafe {
+            self.qwen4_attention_dense_pos_buf_f32
+                .launch(stream, (nh, 1, 1), (256, 1, 1), shared, &mut params)
+        }
     }
 
-    pub fn dot_f32(
-        &self,
-        stream: &HipStream,
-        a: &HipBuffer,
-        b: &HipBuffer,
-        out: &HipBuffer,
-        n: u32,
-    ) -> Result<(), HipError> {
+    pub fn dot_f32(&self, stream: &HipStream, a: &HipBuffer, b: &HipBuffer, out: &HipBuffer, n: u32) -> Result<(), HipError> {
         let mut ap = a.as_device_ptr();
         let mut bp = b.as_device_ptr();
         let mut op = out.as_device_ptr();
@@ -823,6 +843,9 @@ impl HipQwen4Ops {
             &mut hd as *mut _ as *mut _,
             &mut ee as *mut _ as *mut _,
         ];
-        unsafe { self.gated_rms_norm_sigmoid_f32.launch(stream, (n_heads, 1, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.gated_rms_norm_sigmoid_f32
+                .launch(stream, (n_heads, 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 }

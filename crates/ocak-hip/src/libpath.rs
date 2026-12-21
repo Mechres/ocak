@@ -27,6 +27,31 @@ fn set_dll_dir(cand: &str) {
     }
 }
 
+/// Numeric version key of a DLL filename, so `amdhip64_10.dll` sorts above `amdhip64_7.dll`.
+#[cfg(windows)]
+fn version_key(path: &str) -> Vec<u32> {
+    let Some(stem) = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cur = 0u32;
+    let mut in_num = false;
+    for c in stem.chars() {
+        if let Some(d) = c.to_digit(10) {
+            cur = cur.saturating_mul(10).saturating_add(d);
+            in_num = true;
+        } else if in_num {
+            out.push(cur);
+            cur = 0;
+            in_num = false;
+        }
+    }
+    if in_num {
+        out.push(cur);
+    }
+    out
+}
+
 /// Candidate library names/paths for the given Windows DLL stem (e.g. `amdhip64`, `hiprtc`).
 #[cfg(windows)]
 pub(crate) fn candidates(stems: &[&str]) -> Vec<String> {
@@ -70,13 +95,12 @@ pub(crate) fn candidates(stems: &[&str]) -> Vec<String> {
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
                     let lower = name.to_ascii_lowercase();
-                    if !lower.ends_with(".dll") || lower.starts_with("hiprtc-builtins") && stems.iter().any(|s| *s == "hiprtc") {
+                    if !lower.ends_with(".dll") || lower.starts_with("hiprtc-builtins") && stems.contains(&"hiprtc") {
                         return None;
                     }
                     let ok = stems.iter().any(|s| {
                         let p = s.to_ascii_lowercase();
-                        lower == format!("{p}.dll")
-                            || (lower.starts_with(&p) && !lower.starts_with("hiprtc-builtins"))
+                        lower == format!("{p}.dll") || (lower.starts_with(&p) && !lower.starts_with("hiprtc-builtins"))
                     });
                     if ok {
                         Some(e.path().to_string_lossy().to_string())
@@ -85,9 +109,8 @@ pub(crate) fn candidates(stems: &[&str]) -> Vec<String> {
                     }
                 })
                 .collect();
-            // Prefer newer versioned names (amdhip64_7.dll over amdhip64_6.dll).
-            found.sort();
-            found.reverse();
+            // Prefer newer versioned names (amdhip64_7.dll over amdhip64_6.dll, _10 over _7).
+            found.sort_by(|a, b| version_key(b).cmp(&version_key(a)).then_with(|| b.cmp(a)));
             out.extend(found);
         }
     }

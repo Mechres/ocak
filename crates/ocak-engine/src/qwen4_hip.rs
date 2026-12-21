@@ -13,9 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ocak_gguf::{GgmlType, GgufFile, TensorInfo};
-use ocak_hip::{
-    HipBuffer, HipContext, HipDenseOps, HipGraphExec, HipHybridOps, HipKernels, HipMoeOps, HipQwen4Ops, HipStream,
-};
+use ocak_hip::{HipBuffer, HipContext, HipDenseOps, HipGraphExec, HipHybridOps, HipKernels, HipMoeOps, HipQwen4Ops, HipStream};
 
 use crate::exec::{Executor, Out};
 use crate::expert_cache::HipExpertCache;
@@ -144,7 +142,7 @@ fn backend_err(e: impl std::fmt::Display) -> EngineError {
 }
 
 impl Qwen4HipBackend {
-    pub(crate) fn new(_g: &Arc<GgufFile>) -> Result<Self, EngineError> {
+    pub(crate) fn new(g: &Arc<GgufFile>) -> Result<Self, EngineError> {
         let ctx = HipContext::new(0).map_err(backend_err)?;
         let kernels = HipKernels::compile(&ctx).map_err(backend_err)?;
         let dense = HipDenseOps::compile(&ctx).map_err(backend_err)?;
@@ -213,10 +211,29 @@ impl Qwen4HipBackend {
             g: f32buf(16384)?,
             nrm: f32buf(16384)?,
         };
-        let expert_vram_layers = std::env::var("OCAK_QWEN4_HIP_EXPERT_VRAM_LAYERS")
+        let expert_vram_layers = match std::env::var("OCAK_QWEN4_HIP_EXPERT_VRAM_LAYERS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(34);
+        {
+            Some(v) => v,
+            None => {
+                let mem = crate::qwen4_exec::Qwen4Mem::from_gguf(g, 1);
+                let total = mem.map(|m| m.experts.checked_div(m.expert_layer).unwrap_or(0) as usize);
+                let auto = match (mem, ctx.mem_info().ok()) {
+                    (Some(m), Some((free, _))) => {
+                        let reserve = (1536u64 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(g);
+                        let avail = (free as u64).saturating_sub(m.dense.saturating_add(reserve));
+                        let n = (avail / m.expert_layer.max(1)) as usize;
+                        n.min(total.unwrap_or(n))
+                    }
+                    _ => 16,
+                };
+                if let Some(t) = total {
+                    eprintln!("ocak: qwen4 HIP expert layers: {auto} of {t} in VRAM (auto from free VRAM)");
+                }
+                auto
+            }
+        };
         let cache_slots = std::env::var("OCAK_QWEN4_HIP_CACHE_SLOTS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -403,14 +420,52 @@ impl Qwen4HipBackend {
         let pb = self.ple_bufs.lock().unwrap();
         let st = &s.stream;
         pb.emb.copy_from_at_async(0, emb, 0, n_embd * 4, st).map_err(backend_err)?;
-        self.kernels.quant_q8(st, &pb.emb, &s.xq, &s.xsc, (n_embd / 32) as u32).map_err(backend_err)?;
-        self.kernels.qmv(ty_key, st, &w_key, &pb.emb, &s.xq, &s.xsc, &pb.key, n_embd as u32, key_rows as u32, 1).map_err(backend_err)?;
-        self.kernels.qmv(ty_val, st, &w_val, &pb.emb, &s.xq, &s.xsc, &pb.value, n_embd as u32, value_rows as u32, 1).map_err(backend_err)?;
-        self.qops.rms_norm_groups(st, &pb.key, &norm_key, &pb.keyn, n_embd as u32, streams as u32, eps).map_err(backend_err)?;
-        self.qops.rms_norm_groups(st, res, &norm_query, &pb.qn, n_embd as u32, streams as u32, eps).map_err(backend_err)?;
-        self.qops.ple_gate(st, &pb.keyn, &pb.qn, &pb.value, &pb.g, n_embd as u32, streams as u32).map_err(backend_err)?;
-        self.qops.rms_norm_groups(st, &pb.g, &norm_conv, &pb.nrm, n_embd as u32, streams as u32, eps).map_err(backend_err)?;
-        self.qops.ple_conv(st, &hist, &pb.nrm, &conv_w, &pb.g, res, ch as u32, conv_k as u32, dil as u32).map_err(backend_err)?;
+        self.kernels
+            .quant_q8(st, &pb.emb, &s.xq, &s.xsc, (n_embd / 32) as u32)
+            .map_err(backend_err)?;
+        self.kernels
+            .qmv(
+                ty_key,
+                st,
+                &w_key,
+                &pb.emb,
+                &s.xq,
+                &s.xsc,
+                &pb.key,
+                n_embd as u32,
+                key_rows as u32,
+                1,
+            )
+            .map_err(backend_err)?;
+        self.kernels
+            .qmv(
+                ty_val,
+                st,
+                &w_val,
+                &pb.emb,
+                &s.xq,
+                &s.xsc,
+                &pb.value,
+                n_embd as u32,
+                value_rows as u32,
+                1,
+            )
+            .map_err(backend_err)?;
+        self.qops
+            .rms_norm_groups(st, &pb.key, &norm_key, &pb.keyn, n_embd as u32, streams as u32, eps)
+            .map_err(backend_err)?;
+        self.qops
+            .rms_norm_groups(st, res, &norm_query, &pb.qn, n_embd as u32, streams as u32, eps)
+            .map_err(backend_err)?;
+        self.qops
+            .ple_gate(st, &pb.keyn, &pb.qn, &pb.value, &pb.g, n_embd as u32, streams as u32)
+            .map_err(backend_err)?;
+        self.qops
+            .rms_norm_groups(st, &pb.g, &norm_conv, &pb.nrm, n_embd as u32, streams as u32, eps)
+            .map_err(backend_err)?;
+        self.qops
+            .ple_conv(st, &hist, &pb.nrm, &conv_w, &pb.g, res, ch as u32, conv_k as u32, dil as u32)
+            .map_err(backend_err)?;
         Ok(())
     }
 
@@ -458,20 +513,34 @@ impl Qwen4HipBackend {
         let launch = |st: &HipStream| -> Result<(), ocak_hip::HipError> {
             qops.rms_norm_groups(st, &hc.x, &norm_w, &hc.xn, n_embd as u32, streams as u32, eps)?;
             kernels.quant_q8(st, &hc.xn, &s.xq, &s.xsc, ((streams * n_embd) / 32) as u32)?;
-            kernels.qmv(ty_down, st, &w_down, &hc.xn, &s.xq, &s.xsc, &hc.li, (streams * n_embd) as u32, rows as u32, 1)?;
+            kernels.qmv(
+                ty_down,
+                st,
+                &w_down,
+                &hc.xn,
+                &s.xq,
+                &s.xsc,
+                &hc.li,
+                (streams * n_embd) as u32,
+                rows as u32,
+                1,
+            )?;
             qops.hc_lo(st, &hc.li, &hc.lo, &hc.inj, n_lo as u32, n_inj as u32, inv)?;
             kernels.quant_q8(st, &hc.lo, &s.xq, &s.xsc, (n_lo / 32) as u32)?;
             kernels.qmv(ty_up, st, &w_up, &hc.lo, &s.xq, &s.xsc, &hc.gate, n_lo as u32, up_rows as u32, 1)?;
             qops.hc_gate_mix(st, &hc.xn, &hc.gate, &hc.mixed, n_embd as u32, streams as u32, inv)?;
             Ok(())
         };
-        if self.hc_graphs.lock().unwrap().contains_key(&key) {
-            let graphs = self.hc_graphs.lock().unwrap();
-            graphs.get(&key).unwrap().launch(st).map_err(backend_err)?;
-        } else {
-            let graph = st.capture_graph(launch).map_err(backend_err)?;
-            graph.launch(st).map_err(backend_err)?;
-            self.hc_graphs.lock().unwrap().insert(key, graph);
+        let mut graphs = self.hc_graphs.lock().unwrap();
+        match graphs.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                e.get().launch(st).map_err(backend_err)?;
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let graph = st.capture_graph(launch).map_err(backend_err)?;
+                graph.launch(st).map_err(backend_err)?;
+                e.insert(graph);
+            }
         }
         out.copy_from_at_async(0, &hc.mixed, 0, n_embd * 4, st).map_err(backend_err)?;
         if n_inj > 0 {
@@ -495,7 +564,16 @@ impl Qwen4HipBackend {
         conv_k: usize,
         eps: f32,
     ) -> Result<(), EngineError> {
-        let Mixer::Linear { qkvz, conv1d, dt_bias, a, beta_alpha, norm, out: out_w } = mixer else {
+        let Mixer::Linear {
+            qkvz,
+            conv1d,
+            dt_bias,
+            a,
+            beta_alpha,
+            norm,
+            out: out_w,
+        } = mixer
+        else {
             return Err(backend_err("linear_attn called on a full-attention layer"));
         };
         let k_total = kh * dim;
@@ -529,26 +607,65 @@ impl Qwen4HipBackend {
         let hops = &self.hops;
         let launch = |st: &HipStream| -> Result<(), ocak_hip::HipError> {
             kernels.quant_q8(st, &dn.x, &s.xq, &s.xsc, (n_embd / 32) as u32)?;
-            kernels.qmv(ty_qkvz, st, &w_qkvz, &dn.x, &s.xq, &s.xsc, &dn.qkvz, n_embd as u32, qkvz_rows as u32, 1)?;
+            kernels.qmv(
+                ty_qkvz,
+                st,
+                &w_qkvz,
+                &dn.x,
+                &s.xq,
+                &s.xsc,
+                &dn.qkvz,
+                n_embd as u32,
+                qkvz_rows as u32,
+                1,
+            )?;
             kernels.qmv(ty_ba, st, &w_ba, &dn.x, &s.xq, &s.xsc, &dn.ba, n_embd as u32, (2 * vh) as u32, 1)?;
             let qkv_raw = dn.qkvz.sub_buffer(0, conv_ch * 4)?;
             let z = dn.qkvz.sub_buffer(conv_ch * 4, v_dim * 4)?;
             let beta = dn.ba.sub_buffer(0, vh * 4)?;
             let alpha = dn.ba.sub_buffer(vh * 4, vh * 4)?;
             hops.ssm_conv_silu(st, &qkv_raw, &conv_w, &conv_state, &dn.qkv_conv, conv_ch as u32, conv_k as u32, 1)?;
-            hops.deltanet_step(st, &dn.qkv_conv, &alpha, &beta, &dt_b, &a_w, &ssm_state, &dn.dn_out, kh as u32, vh as u32, dim as u32, eps, 1)?;
+            hops.deltanet_step(
+                st,
+                &dn.qkv_conv,
+                &alpha,
+                &beta,
+                &dt_b,
+                &a_w,
+                &ssm_state,
+                &dn.dn_out,
+                kh as u32,
+                vh as u32,
+                dim as u32,
+                eps,
+                1,
+            )?;
             qops.gated_rms_norm_sigmoid(st, &dn.dn_out, &norm_w, &z, &dn.dn_norm, vh as u32, dim as u32, eps)?;
             kernels.quant_q8(st, &dn.dn_norm, &s.xq, &s.xsc, (v_dim / 32) as u32)?;
-            kernels.qmv(ty_out, st, &w_out, &dn.dn_norm, &s.xq, &s.xsc, &dn.out, v_dim as u32, out_rows as u32, 1)?;
+            kernels.qmv(
+                ty_out,
+                st,
+                &w_out,
+                &dn.dn_norm,
+                &s.xq,
+                &s.xsc,
+                &dn.out,
+                v_dim as u32,
+                out_rows as u32,
+                1,
+            )?;
             Ok(())
         };
-        if self.dn_graphs.lock().unwrap().contains_key(&il) {
-            let graphs = self.dn_graphs.lock().unwrap();
-            graphs.get(&il).unwrap().launch(st).map_err(backend_err)?;
-        } else {
-            let graph = st.capture_graph(launch).map_err(backend_err)?;
-            graph.launch(st).map_err(backend_err)?;
-            self.dn_graphs.lock().unwrap().insert(il, graph);
+        let mut graphs = self.dn_graphs.lock().unwrap();
+        match graphs.entry(il) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                e.get().launch(st).map_err(backend_err)?;
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let graph = st.capture_graph(launch).map_err(backend_err)?;
+                graph.launch(st).map_err(backend_err)?;
+                e.insert(graph);
+            }
         }
         out.copy_from_at_async(0, &dn.out, 0, out_rows * 4, st).map_err(backend_err)?;
         Ok(())
@@ -574,15 +691,31 @@ impl Qwen4HipBackend {
         max_ctx: usize,
     ) -> Result<(), EngineError> {
         let _ = pos;
-        let Mixer::Full { q, k, v, q_norm, k_norm, o, idx: _ } = mixer else {
+        let Mixer::Full {
+            q,
+            k,
+            v,
+            q_norm,
+            k_norm,
+            o,
+            idx: _,
+        } = mixer
+        else {
             return Err(backend_err("full_attn called on a linear-attention layer"));
         };
         let q_rows = q.info.ne[1] as usize;
         let k_rows = k.info.ne[1] as usize;
         let v_rows = v.info.ne[1] as usize;
         let o_rows = o.info.ne[1] as usize;
-        if q_rows != 2 * nh * hd || k_rows != nkv * hd || v_rows != nkv * hd || o_rows != n_embd
-            || nh == 0 || nkv == 0 || nh % nkv != 0 || hd > 256 || max_ctx > 8192
+        if q_rows != 2 * nh * hd
+            || k_rows != nkv * hd
+            || v_rows != nkv * hd
+            || o_rows != n_embd
+            || nh == 0
+            || nkv == 0
+            || !nh.is_multiple_of(nkv)
+            || hd > 256
+            || max_ctx > 8192
         {
             return Err(backend_err("unsupported full-attention geometry"));
         }
@@ -620,7 +753,16 @@ impl Qwen4HipBackend {
             qops.rope_pos(st, &fa.k, pos_buf, nkv as u32, hd as u32, n_rot as u32, rope_base)?;
             qops.kv_write_pos_buf(st, &fa.k, &fa.v, &kc, &vc, pos_buf, nkv as u32, hd as u32)?;
             qops.attention_dense_pos_buf(
-                st, &fa.q, &kc, &vc, &fa.attn, pos_buf, max_ctx as u32, nh as u32, nkv as u32, hd as u32,
+                st,
+                &fa.q,
+                &kc,
+                &vc,
+                &fa.attn,
+                pos_buf,
+                max_ctx as u32,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
                 1.0 / (hd as f32).sqrt(),
             )?;
             hops.mul_sigmoid(st, &fa.attn, &fa.gate, (nh * hd) as u32)?;
@@ -628,13 +770,16 @@ impl Qwen4HipBackend {
             kernels.qmv(ty_o, st, &wo, &fa.attn, &s.xq, &s.xsc, &fa.out, (nh * hd) as u32, o_rows as u32, 1)?;
             Ok(())
         };
-        if self.fa_graphs.lock().unwrap().contains_key(&il) {
-            let graphs = self.fa_graphs.lock().unwrap();
-            graphs.get(&il).unwrap().launch(st).map_err(backend_err)?;
-        } else {
-            let graph = st.capture_graph(launch).map_err(backend_err)?;
-            graph.launch(st).map_err(backend_err)?;
-            self.fa_graphs.lock().unwrap().insert(il, graph);
+        let mut graphs = self.fa_graphs.lock().unwrap();
+        match graphs.entry(il) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                e.get().launch(st).map_err(backend_err)?;
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let graph = st.capture_graph(launch).map_err(backend_err)?;
+                graph.launch(st).map_err(backend_err)?;
+                e.insert(graph);
+            }
         }
         out.copy_from_at_async(0, &fa.out, 0, o_rows * 4, st).map_err(backend_err)?;
         Ok(())
@@ -709,8 +854,20 @@ impl Qwen4HipBackend {
         mb.x.copy_from_at_async(0, x, 0, n_embd * 4, st).map_err(backend_err)?;
         let launch = |st: &HipStream| -> Result<(), ocak_hip::HipError> {
             self.kernels.quant_q8(st, &mb.x, &s.xq, &s.xsc, (n_embd / 32) as u32)?;
-            self.kernels.qmv(ty_r, st, &w_router, &mb.x, &s.xq, &s.xsc, &mb.router, n_embd as u32, n_exp as u32, 1)?;
-            self.moe.moe_topk_softmax(st, &mb.router, &mb.ids, &mb.wts, n_exp as u32, n_used as u32, 1.0, None, 1)?;
+            self.kernels.qmv(
+                ty_r,
+                st,
+                &w_router,
+                &mb.x,
+                &s.xq,
+                &s.xsc,
+                &mb.router,
+                n_embd as u32,
+                n_exp as u32,
+                1,
+            )?;
+            self.moe
+                .moe_topk_softmax(st, &mb.router, &mb.ids, &mb.wts, n_exp as u32, n_used as u32, 1.0, None, 1)?;
             let (ids_buf, g_buf, u_buf, d_buf): (&HipBuffer, &HipBuffer, &HipBuffer, &HipBuffer) = match &cache {
                 Some(c) => {
                     c.record(
@@ -728,34 +885,159 @@ impl Qwen4HipBackend {
                 }
                 None => (&mb.ids, wg.as_ref(), wu.as_ref(), wd.as_ref()),
             };
-            if !self.moe.qmv_id_q8_batch(st, ty_g, g_buf, &s.xq, &s.xsc, &self.iq_tbl, ids_buf, 0, n_used as u32, &mb.gate, 0, k_gu as u32, m_gu as u32, slice_g, 0)? {
-                self.moe.qmv_id_batch(st, ty_g, g_buf, &self.iq_tbl, ids_buf, 0, n_used as u32, &mb.x, 0, 0, &mb.gate, 0, k_gu as u32, m_gu as u32, slice_g)?;
+            if !self.moe.qmv_id_q8_batch(
+                st,
+                ty_g,
+                g_buf,
+                &s.xq,
+                &s.xsc,
+                &self.iq_tbl,
+                ids_buf,
+                0,
+                n_used as u32,
+                &mb.gate,
+                0,
+                k_gu as u32,
+                m_gu as u32,
+                slice_g,
+                0,
+            )? {
+                self.moe.qmv_id_batch(
+                    st,
+                    ty_g,
+                    g_buf,
+                    &self.iq_tbl,
+                    ids_buf,
+                    0,
+                    n_used as u32,
+                    &mb.x,
+                    0,
+                    0,
+                    &mb.gate,
+                    0,
+                    k_gu as u32,
+                    m_gu as u32,
+                    slice_g,
+                )?;
             }
-            if !self.moe.qmv_id_q8_batch(st, ty_u, u_buf, &s.xq, &s.xsc, &self.iq_tbl, ids_buf, 0, n_used as u32, &mb.up, 0, k_gu as u32, m_gu as u32, slice_u, 0)? {
-                self.moe.qmv_id_batch(st, ty_u, u_buf, &self.iq_tbl, ids_buf, 0, n_used as u32, &mb.x, 0, 0, &mb.up, 0, k_gu as u32, m_gu as u32, slice_u)?;
+            if !self.moe.qmv_id_q8_batch(
+                st,
+                ty_u,
+                u_buf,
+                &s.xq,
+                &s.xsc,
+                &self.iq_tbl,
+                ids_buf,
+                0,
+                n_used as u32,
+                &mb.up,
+                0,
+                k_gu as u32,
+                m_gu as u32,
+                slice_u,
+                0,
+            )? {
+                self.moe.qmv_id_batch(
+                    st,
+                    ty_u,
+                    u_buf,
+                    &self.iq_tbl,
+                    ids_buf,
+                    0,
+                    n_used as u32,
+                    &mb.x,
+                    0,
+                    0,
+                    &mb.up,
+                    0,
+                    k_gu as u32,
+                    m_gu as u32,
+                    slice_u,
+                )?;
             }
-            self.dense.swiglu_q8(st, &mb.gate, &mb.up, &mb.act, &s.xq, &s.xsc, (n_used * m_gu) as u32)?;
-            if !self.moe.qmv_id_q8_batch(st, ty_d, d_buf, &s.xq, &s.xsc, &self.iq_tbl, ids_buf, 0, n_used as u32, &mb.tmp, 0, k_d as u32, m_d as u32, slice_d, (m_gu / 32) as u32)? {
-                self.moe.qmv_id_batch(st, ty_d, d_buf, &self.iq_tbl, ids_buf, 0, n_used as u32, &mb.act, 0, m_gu as u32, &mb.tmp, 0, k_d as u32, m_d as u32, slice_d)?;
+            self.dense
+                .swiglu_q8(st, &mb.gate, &mb.up, &mb.act, &s.xq, &s.xsc, (n_used * m_gu) as u32)?;
+            if !self.moe.qmv_id_q8_batch(
+                st,
+                ty_d,
+                d_buf,
+                &s.xq,
+                &s.xsc,
+                &self.iq_tbl,
+                ids_buf,
+                0,
+                n_used as u32,
+                &mb.tmp,
+                0,
+                k_d as u32,
+                m_d as u32,
+                slice_d,
+                (m_gu / 32) as u32,
+            )? {
+                self.moe.qmv_id_batch(
+                    st,
+                    ty_d,
+                    d_buf,
+                    &self.iq_tbl,
+                    ids_buf,
+                    0,
+                    n_used as u32,
+                    &mb.act,
+                    0,
+                    m_gu as u32,
+                    &mb.tmp,
+                    0,
+                    k_d as u32,
+                    m_d as u32,
+                    slice_d,
+                )?;
             }
-            self.moe.add_scaled_id(st, &mb.out, 0, &mb.tmp, 0, &mb.wts, n_embd as u32, 0, n_used as u32, true, 1)?;
+            self.moe
+                .add_scaled_id(st, &mb.out, 0, &mb.tmp, 0, &mb.wts, n_embd as u32, 0, n_used as u32, true, 1)?;
             self.kernels.quant_q8(st, &mb.x, &s.xq, &s.xsc, (n_embd / 32) as u32)?;
-            self.kernels.qmv(ty_sg, st, &w_sh_gate, &mb.x, &s.xq, &s.xsc, &mb.sh_gate, n_embd as u32, n_ffe as u32, 1)?;
-            self.kernels.qmv(ty_su, st, &w_sh_up, &mb.x, &s.xq, &s.xsc, &mb.sh_up, n_embd as u32, n_ffe as u32, 1)?;
-            self.dense.swiglu_q8(st, &mb.sh_gate, &mb.sh_up, &mb.sh_act, &s.xq, &s.xsc, n_ffe as u32)?;
-            self.kernels.qmv(ty_sd, st, &w_sh_down, &mb.sh_act, &s.xq, &s.xsc, &mb.sh_out, n_ffe as u32, n_embd as u32, 1)?;
+            self.kernels.qmv(
+                ty_sg,
+                st,
+                &w_sh_gate,
+                &mb.x,
+                &s.xq,
+                &s.xsc,
+                &mb.sh_gate,
+                n_embd as u32,
+                n_ffe as u32,
+                1,
+            )?;
+            self.kernels
+                .qmv(ty_su, st, &w_sh_up, &mb.x, &s.xq, &s.xsc, &mb.sh_up, n_embd as u32, n_ffe as u32, 1)?;
+            self.dense
+                .swiglu_q8(st, &mb.sh_gate, &mb.sh_up, &mb.sh_act, &s.xq, &s.xsc, n_ffe as u32)?;
+            self.kernels.qmv(
+                ty_sd,
+                st,
+                &w_sh_down,
+                &mb.sh_act,
+                &s.xq,
+                &s.xsc,
+                &mb.sh_out,
+                n_ffe as u32,
+                n_embd as u32,
+                1,
+            )?;
             self.qops.dot_f32(st, &mb.x, &w_dot, &mb.sh_scalar, n_embd as u32)?;
             self.hops.mul_head_sigmoid(st, &mb.sh_out, &mb.sh_scalar, 1, n_embd as u32, 1)?;
             self.dense.add(st, &mb.out, &mb.sh_out, &mb.out, n_embd as u32)?;
             Ok(())
         };
-        if self.moe_graphs_gpu.lock().unwrap().contains_key(&il) {
-            let graphs = self.moe_graphs_gpu.lock().unwrap();
-            graphs.get(&il).unwrap().launch(st).map_err(backend_err)?;
-        } else {
-            let graph = st.capture_graph(launch).map_err(backend_err)?;
-            graph.launch(st).map_err(backend_err)?;
-            self.moe_graphs_gpu.lock().unwrap().insert(il, graph);
+        let mut graphs = self.moe_graphs_gpu.lock().unwrap();
+        match graphs.entry(il) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                e.get().launch(st).map_err(backend_err)?;
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let graph = st.capture_graph(launch).map_err(backend_err)?;
+                graph.launch(st).map_err(backend_err)?;
+                e.insert(graph);
+            }
         }
         out.copy_from_at_async(0, &mb.out, 0, n_embd * 4, st).map_err(backend_err)?;
         Ok(())
@@ -781,7 +1063,6 @@ impl Qwen4HipBackend {
             .qmv(ty, &s.stream, &w, hidden, &s.xq, &s.xsc, logits, n_embd as u32, rows as u32, 1)
             .map_err(backend_err)
     }
-
 }
 
 /// Native Qwen4 HIP executor with the whole per-token layer chain on the GPU.
@@ -862,8 +1143,8 @@ impl Executor for Qwen4HipExec {
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
         let emb = self.cpu.embed_row(token);
-        let p = pos as i64 + self.cpu.rope_delta();
-        let ple_e = self.cpu.begin_input(token, pos, [p as i32; 3])?;
+        let rpos = pos as i64 + self.cpu.rope_delta();
+        let ple_e = self.cpu.begin_input(token, pos, [rpos as i32; 3])?;
         let (n_embd, hc_streams, nh, nkv, hd, n_rot) = self.cpu.dims();
         let (kh, vh, dim, conv_k) = self.cpu.ssm_dims();
         let eps = self.cpu.eps_base().0;
@@ -875,7 +1156,7 @@ impl Executor for Qwen4HipExec {
             res_init.extend_from_slice(&emb);
         }
         self.res.upload(bytemuck::cast_slice(&res_init)).map_err(backend_err)?;
-        self.hip.set_pos(pos as u32)?;
+        self.hip.set_pos(rpos as u32)?;
         if let Some(pe) = &ple_e {
             if pe.len() > n_embd {
                 return Err(EngineError::Unsupported("PLE embedding wider than n_embd".into()));
@@ -894,7 +1175,8 @@ impl Executor for Qwen4HipExec {
                 let g = self.cpu.gguf();
                 let (layers, _, _) = self.cpu.weights();
                 let p = layers[il].ple.as_ref().unwrap();
-                self.hip.ple_apply_gpu(g, p, il, &self.res, &self.ple_emb_gpu, n_embd, hc_streams, eps, conv_k, dil)?;
+                self.hip
+                    .ple_apply_gpu(g, p, il, &self.res, &self.ple_emb_gpu, n_embd, hc_streams, eps, conv_k, dil)?;
             }
             let g = self.cpu.gguf();
             let (layers, _, _) = self.cpu.weights();
@@ -903,11 +1185,24 @@ impl Executor for Qwen4HipExec {
                 .hc_mix_launch(g, &layer.hc_attn, &self.res, &self.mixed, &self.inj1, n_embd, hc_streams, eps)?;
             match &layer.mixer {
                 Mixer::Linear { .. } => {
-                    self.hip.linear_attn_launch(g, &layer.mixer, il, &self.mixed, &self.block, kh, vh, dim, conv_k, eps)?;
+                    self.hip
+                        .linear_attn_launch(g, &layer.mixer, il, &self.mixed, &self.block, kh, vh, dim, conv_k, eps)?;
                 }
                 Mixer::Full { .. } => {
                     self.hip.full_attn_launch(
-                        g, &layer.mixer, il, &self.mixed, &self.block, pos, n_embd, nh, nkv, hd, n_rot, rope_base, eps,
+                        g,
+                        &layer.mixer,
+                        il,
+                        &self.mixed,
+                        &self.block,
+                        rpos as usize,
+                        n_embd,
+                        nh,
+                        nkv,
+                        hd,
+                        n_rot,
+                        rope_base,
+                        eps,
                         max_ctx,
                     )?;
                 }

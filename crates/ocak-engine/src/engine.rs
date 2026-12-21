@@ -559,10 +559,16 @@ impl NativeEngine {
                         Box::new(e)
                     }
                     Err(e) => {
-                        eprintln!(
-                            "ocak: qwen4 HIP fast path unavailable ({e}); using CPU reference executor"
-                        );
-                        Box::new(crate::qwen4_exec::Qwen4Exec::new(Arc::clone(&g), max_ctx)?)
+                        #[cfg(feature = "vulkan")]
+                        {
+                            eprintln!("ocak: qwen4 HIP fast path unavailable ({e}); using Vulkan executor");
+                            Box::new(crate::qwen4_vk::Qwen4VkExec::new(Arc::clone(&g), max_ctx)?)
+                        }
+                        #[cfg(not(feature = "vulkan"))]
+                        {
+                            eprintln!("ocak: qwen4 HIP fast path unavailable ({e}); using CPU reference executor");
+                            Box::new(crate::qwen4_exec::Qwen4Exec::new(Arc::clone(&g), max_ctx)?)
+                        }
                     }
                 },
                 _ => Box::new(crate::qwen4_exec::Qwen4Exec::new(Arc::clone(&g), max_ctx)?),
