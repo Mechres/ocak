@@ -711,6 +711,11 @@ impl<'a> Recorder<'a> {
             head_dim > 0 && kv_dim.is_multiple_of(head_dim),
             "kv_dim {kv_dim} is not a multiple of head_dim {head_dim}"
         );
+        if let Some(bs) = kv_hadamard_bs(head_dim) {
+            self.hadamard(k, k_off, None, k, k_off, kv_dim, bs, batch, false, None);
+            self.hadamard(v, v_off, None, v, v_off, kv_dim, bs, batch, false, None);
+            self.dep_barrier();
+        }
         let pc = [
             off_u32(k_off),
             off_u32(v_off),
@@ -832,6 +837,10 @@ impl<'a> Recorder<'a> {
             n_splits,
             scratch_off,
         ];
+        if let Some(bs) = kv_hadamard_bs(head_dim) {
+            self.hadamard(q, 0, None, q, 0, n_heads * head_dim, bs, batch, false, None);
+            self.dep_barrier();
+        }
         self.dispatch_raw(
             &self.ctx.pipelines.attn_sparse,
             &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf, scratch],
@@ -858,6 +867,10 @@ impl<'a> Recorder<'a> {
                     1,
                 );
             }
+        }
+        if let Some(bs) = kv_hadamard_bs(head_dim) {
+            self.dep_barrier();
+            self.hadamard(out, 0, None, out, 0, n_heads * head_dim, bs, batch, true, None);
         }
     }
 
@@ -987,6 +1000,10 @@ impl<'a> Recorder<'a> {
             self.attn_vis_end,
             self.attn_softcap.to_bits(),
         ];
+        if let Some(bs) = kv_hadamard_bs(head_dim) {
+            self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
+            self.dep_barrier();
+        }
         self.dispatch_raw(
             pipe,
             &[q.buf, kv.buf, page_table.buf, out.buf],
@@ -995,6 +1012,10 @@ impl<'a> Recorder<'a> {
             batch.div_ceil(rows / group),
             1,
         );
+        if let Some(bs) = kv_hadamard_bs(head_dim) {
+            self.dep_barrier();
+            self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, batch, true, None);
+        }
     }
 
     /// Causal prefill attention for queries at pos..pos+batch in one single-pass dispatch.
@@ -1035,6 +1056,10 @@ impl<'a> Recorder<'a> {
         } else {
             &self.ctx.pipelines.attention
         };
+        if let Some(bs) = kv_hadamard_bs(head_dim) {
+            self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
+            self.dep_barrier();
+        }
         self.dispatch_raw(
             pipeline,
             &[q.buf, kv.buf, page_table.buf, out.buf],
@@ -1043,6 +1068,10 @@ impl<'a> Recorder<'a> {
             batch,
             1,
         );
+        if let Some(bs) = kv_hadamard_bs(head_dim) {
+            self.dep_barrier();
+            self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, batch, true, None);
+        }
     }
     /// Plain (non-split) attention for head widths up to 512 over the paged Q8 cache, `batch` query tokens at
     /// positions `pos0..` (one workgroup per head and token). Used for Gemma 4's global layers.
@@ -1078,6 +1107,10 @@ impl<'a> Recorder<'a> {
             self.attn_softcap.to_bits(),
             self.attn_vis_end,
         ];
+        if let Some(bs) = kv_hadamard_bs(head_dim) {
+            self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
+            self.dep_barrier();
+        }
         self.dispatch_raw(
             &self.ctx.pipelines.attention_wide,
             &[q.buf, kv.buf, page_table.buf, out.buf],
@@ -1086,6 +1119,10 @@ impl<'a> Recorder<'a> {
             batch,
             1,
         );
+        if let Some(bs) = kv_hadamard_bs(head_dim) {
+            self.dep_barrier();
+            self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, batch, true, None);
+        }
     }
 
     pub fn attention_swa(
@@ -1117,6 +1154,10 @@ impl<'a> Recorder<'a> {
         let chunk = if gqa { attn_gqa_chunk(n_t) } else { attn_split_chunk(n_t) };
         let max_split_bytes = n_heads as u64 * n_t.div_ceil(chunk) as u64 * (head_dim as u64 + 2) * 4;
         if !self.attn_split || n_t <= attn_split_min_tokens() || max_split_bytes > self.ctx.attn_scratch_bytes || pos < self.attn_vis_end {
+            if let Some(bs) = kv_hadamard_bs(head_dim) {
+                self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, 1, false, None);
+                self.dep_barrier();
+            }
             let pc = [
                 off_u32(q_off),
                 off_u32(layer_kv_off),
@@ -1143,6 +1184,10 @@ impl<'a> Recorder<'a> {
                 1,
                 1,
             );
+            if let Some(bs) = kv_hadamard_bs(head_dim) {
+                self.dep_barrier();
+                self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, 1, true, None);
+            }
             return;
         }
         // Split-K: partial passes per (query head, split) -- or per (KV head, split) for all of its
@@ -1184,6 +1229,10 @@ impl<'a> Recorder<'a> {
         let scratch_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes;
         let scratch = self.ctx.attn_scratch;
+        if let Some(bs) = kv_hadamard_bs(head_dim) {
+            self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, 1, false, None);
+            self.dep_barrier();
+        }
         let pc1 = [
             off_u32(q_off),
             off_u32(layer_kv_off),
@@ -1230,5 +1279,9 @@ impl<'a> Recorder<'a> {
             head_dim.div_ceil(128),
             1,
         );
+        if let Some(bs) = kv_hadamard_bs(head_dim) {
+            self.dep_barrier();
+            self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, 1, true, None);
+        }
     }
 }

@@ -2554,7 +2554,7 @@ impl Executor for VkExec {
         let mode = ocak_vk::kv_mode();
         for plane in 0..2 {
             let (row, base, four) = if plane == 0 {
-                (rowk, 0, mode == ocak_vk::KvMode::Q4)
+                (rowk, 0, matches!(mode, ocak_vk::KvMode::Q4 | ocak_vk::KvMode::HQ4))
             } else {
                 (rowv, 16 * rowk, mode != ocak_vk::KvMode::Q8)
             };
@@ -2579,7 +2579,7 @@ impl Executor for VkExec {
         let mode = ocak_vk::kv_mode();
         for plane in 0..2 {
             let (row, base, four) = if plane == 0 {
-                (rowk, 0, mode == ocak_vk::KvMode::Q4)
+                (rowk, 0, matches!(mode, ocak_vk::KvMode::Q4 | ocak_vk::KvMode::HQ4))
             } else {
                 (rowv, 16 * rowk, mode != ocak_vk::KvMode::Q8)
             };

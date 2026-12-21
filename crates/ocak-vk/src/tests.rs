@@ -203,7 +203,7 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
             // The CPU reference attends over the values the GPU cache stores (rounded to the active KV layout), so the
             // comparison measures kernel error only, whichever layout is on.
             let (kr, vr) = (
-                kv_rounded(&k, hd, kv_mode() == KvMode::Q4),
+                kv_rounded(&k, hd, matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4)),
                 kv_rounded(&v, hd, kv_mode() != KvMode::Q8),
             );
             ocak_cpu::ops::kv_write(&kr, &vr, &mut kv_cpu, 0, &pt, t, kv_dim);
@@ -3096,15 +3096,48 @@ fn vk_vision_down_matmul_large_activations() {
 
 /// Round `v` the way the KV cache stores it: blocks of 32 values of a head, scale = absmax / qmax, qmax = 7 for a
 /// 4-bit plane or 127 for an 8-bit one.
+fn wht_inplace(x: &mut [f32]) {
+    let n = x.len();
+    let mut len = 1usize;
+    while len < n {
+        let mut i = 0;
+        while i < n {
+            for j in 0..len {
+                let a = x[i + j];
+                let b = x[i + j + len];
+                x[i + j] = a + b;
+                x[i + j + len] = a - b;
+            }
+            i += len * 2;
+        }
+        len *= 2;
+    }
+    let s = (n as f32).sqrt().recip();
+    for v in x.iter_mut() {
+        *v *= s;
+    }
+}
+
 fn kv_rounded(v: &[f32], head_dim: usize, four: bool) -> Vec<f32> {
     let qmax = if four { 7.0f32 } else { 127.0 };
+    let hbs = kv_hadamard_bs(head_dim as u32).map(|b| b as usize);
     let mut out = v.to_vec();
     for head in out.chunks_mut(head_dim) {
+        if let Some(bs) = hbs {
+            for chunk in head.chunks_mut(bs) {
+                wht_inplace(chunk);
+            }
+        }
         for blk in head.chunks_mut(32) {
             let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
             let d = (amax / qmax).max(1e-20);
             for x in blk.iter_mut() {
                 *x = (*x / d).round().clamp(-qmax, qmax) * d;
+            }
+        }
+        if let Some(bs) = hbs {
+            for chunk in head.chunks_mut(bs) {
+                wht_inplace(chunk);
             }
         }
     }
@@ -3161,7 +3194,7 @@ fn vk_kv_layout_attention_matches_rounded_reference() {
             let mut got = vec![0f32; batch * nh * hd];
             c.download(&b_out, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
             let (kr, vr) = (
-                kv_rounded(&k, hd, kv_mode() == KvMode::Q4),
+                kv_rounded(&k, hd, matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4)),
                 kv_rounded(&v, hd, kv_mode() != KvMode::Q8),
             );
             let group = nh / nkv;
