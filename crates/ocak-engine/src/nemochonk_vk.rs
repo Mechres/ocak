@@ -668,6 +668,33 @@ impl NemoChonkVkExec {
             b,
         };
         exec.reset_recurrent()?;
+        // Warm the remaining CPU-mmap MoE layers into the OS page cache in the background after VRAM/GTT
+        // allocations settle, so short-prompt decode avoids cold random NVMe page faults.
+        #[cfg(unix)]
+        if cpu_moe > 0 && std::env::var("OCAK_NEMOCHONK_WARM_CPU").map_or(true, |v| v != "0") {
+            let mut cpu_tis: Vec<TensorInfo> = Vec::with_capacity(cpu_moe * 2);
+            for l in &exec.layers {
+                if let VkFfn::Moe {
+                    storage: MoeStorage::Cpu { up_ti, down_ti },
+                    ..
+                } = &l.ffn
+                {
+                    cpu_tis.push(up_ti.clone());
+                    cpu_tis.push(down_ti.clone());
+                }
+            }
+            let g_warm = Arc::clone(&exec.g);
+            std::thread::spawn(move || {
+                for ti in &cpu_tis {
+                    let raw = g_warm.tensor_data(ti);
+                    if !raw.is_empty() {
+                        unsafe {
+                            libc::madvise(raw.as_ptr() as *mut libc::c_void, raw.len(), libc::MADV_WILLNEED);
+                        }
+                    }
+                }
+            });
+        }
         Ok(exec)
     }
 
