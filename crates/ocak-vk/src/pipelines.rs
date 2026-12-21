@@ -207,6 +207,7 @@ impl Pipelines {
             &self.add,
             &self.add_scaled,
             &self.copy,
+            &self.copy_v4,
             &self.swiglu,
             &self.geglu,
             &self.scale,
