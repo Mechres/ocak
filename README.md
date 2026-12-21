@@ -30,8 +30,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 - **Wide model support.** Llama / Qwen2, Liquid LFM2 / LFM3, Qwen3.5 / Qwen3.8 hybrids (Gated
   DeltaNet + attention), Xing4.0 29B MoE (MLA), Inkling-2-Mini 26B looped MoE, Qwen4-35B-A3B MoE
   (hyper-connections, image input), image input for Qwen3-VL, Gemma 3, Gemma 4 and Muse Glimmer, audio input for Gemma 4, Qwen3-ASR speech recognition. 23 weight formats on the GPU, from `F32` down to 1.58-bit `PTQ1_0`.
-- **Speculative decoding.** Native NextN MTP draft heads, verified to be lossless (greedy output
-  is identical with MTP on and off).
+- **Speculative decoding.** Native NextN MTP draft heads and DFlash / DFlash-2 block-diffusion drafters, verified to be lossless (greedy output is identical with speculation on and off, and sampled DFlash-2 uses exact rejection sampling).
 - **Long contexts on a 12 GB card.** Paged 8-bit KV cache, radix-tree prefix reuse, optional KV
   in system RAM, and MoE experts spilled to host memory with automatic VRAM budgeting. Gemma 3/4
   sliding-window layers use a small per-sequence ring instead of a full-context pool (Gemma 4 12B
@@ -92,7 +91,9 @@ RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` 
 | Xing4.0-29B-A4B IQ3_M (MoE) | 12.9 GiB | 884 | 54 |
 | Inkling-2-Mini Q4_K_XL (MoE) | 16.4 GiB | 477 | 44 |
 | Qwen3-30B-A3B Q4_K_M (MoE) | 17.3 GiB | 427 | 84 |
-| NemoChonk-Nano-95B-A7B IQ2_S (MoE, 3-tier VRAM+GTT+CPU-mmap) | 26.8 GiB | 93 | 31 |
+| Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (MoE, VRAM+GTT) | 17.0 GiB | 840 | 88 |
+| Muse-Glimmer-1.5-30B Q4_K (dense, 12/52 layers in GTT, DFlash-2) | 14.6 GiB | 250 | 31 |
+| NemoChonk-Nano-95B-A7B IQ2_S (MoE, 3-tier VRAM+GTT+CPU-mmap) | 26.8 GiB | 134 | 39 |
 
 Against llama.cpp's Vulkan backend on the same card (speculative decoding off; full tables and method in
 [docs/COMPARISON.md](docs/COMPARISON.md)), Ocak's prefill is 16-21% faster on Qwen3.5-family hybrid models
