@@ -1733,6 +1733,20 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
+
+    /// Exact top-k (k <= 32) per row of logits `[n_rows, n_vocab]`, writing `k` ids and values per row.
+    pub fn dflash_topk(&mut self, logits: &Buffer, out_ids: &Buffer, out_vals: &Buffer, n_rows: u32, n_vocab: u32, top_k: u32) {
+        debug_assert!(top_k <= 32);
+        let pc = [n_rows, n_vocab, top_k];
+        self.dispatch_raw(
+            &self.ctx.pipelines.dflash_topk16,
+            &[logits.buf, out_ids.buf, out_vals.buf],
+            bytemuck::cast_slice(&pc),
+            n_rows,
+            1,
+            1,
+        );
+    }
     /// Interleaved multi-section RoPE of one token with (t, h, w, e) position ids (Qwen3-VL image patches).
     pub fn rope_imrope(
         &mut self,
