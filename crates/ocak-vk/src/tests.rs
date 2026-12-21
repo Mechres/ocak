@@ -514,24 +514,37 @@ fn vk_argmax_first_max() {
 #[test]
 fn vk_matvec_batch_matches_single_bitwise() {
     // Speculative decoding (MTP) verifies drafts with a multi-token matvec; it must reproduce
-    // single-token decode exactly or greedy output changes when MTP is on. 3 tokens: the
-    // 2..8-token path (all formats). 13 tokens: the 9..31-token int8 path (two groups).
+    // single-token decode exactly or greedy output changes when MTP is on. 3 and 8 tokens cover
+    // the 2..=8-token matvec path (batches >= qmmt_min_batch() = 9 take tiled qmm_q8).
     let c = ctx();
     let (k, m) = (2048usize, 600usize);
     let mut rng = Lcg(77);
-    let x: Vec<f32> = (0..13 * k).map(|_| rng.f()).collect();
+    let x: Vec<f32> = (0..8 * k).map(|_| rng.f()).collect();
     let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
     c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
-    let ya = c.create_device_buffer((13 * m * 4) as u64).unwrap();
-    let yb = c.create_device_buffer((13 * m * 4) as u64).unwrap();
-    for (wt, nb) in [WType::Q4K, WType::Q6K, WType::Q8_0, WType::IQ2S, WType::Q2K, WType::PTQ1_0]
-        .into_iter()
-        .flat_map(|wt| [(wt, 3usize), (wt, 13)])
-        .filter(|&(wt, nb)| nb <= 8 || wt != WType::Q8_0)
+    let ya = c.create_device_buffer((8 * m * 4) as u64).unwrap();
+    let yb = c.create_device_buffer((8 * m * 4) as u64).unwrap();
+    for (wt, nb) in [
+        WType::Q4K,
+        WType::Q6K,
+        WType::Q8_0,
+        WType::IQ2S,
+        WType::Q2K,
+        WType::PTQ1_0,
+        WType::BF16,
+        WType::F16,
+        WType::F32,
+    ]
+    .into_iter()
+    .flat_map(|wt| [(wt, 3usize), (wt, 8)])
     {
-        let raw: Vec<u8> = (0..m * wt.row_bytes(k as u32) as usize)
-            .map(|_| (rng.next() & 0x3F) as u8)
-            .collect();
+        let raw: Vec<u8> = if wt == WType::F32 {
+            rand_weights(wt, k, m, &mut rng)
+        } else {
+            (0..m * wt.row_bytes(k as u32) as usize)
+                .map(|_| (rng.next() & 0x3F) as u8)
+                .collect()
+        };
         let bw = c.create_device_buffer(raw.len() as u64).unwrap();
         c.upload(&bw, 0, &raw).unwrap();
         let mut rec = c.begin();
@@ -2520,8 +2533,8 @@ fn vk_qmm_matches_qmv() {
     let by_qmm = c.create_device_buffer((batch * m * 4) as u64).unwrap();
     let by_qmv = c.create_device_buffer((batch * m * 4) as u64).unwrap();
 
-    // batch 11 on a 13-row matrix: below the tiled threshold and too small for int8, so this
-    // covers the float small-batch matvec in 8-token groups for every format.
+    // batch 11 on a 13-row matrix with mmq=false: at or above qmmt_min_batch() (9), so this
+    // covers the fp16-tiled qmmt path for every format (with fp16 tolerance).
     for wt in [
         WType::Q4K,
         WType::Q6K,
@@ -2567,8 +2580,9 @@ fn vk_qmm_matches_qmv() {
         let mut y_qmv = vec![0f32; batch * m];
         c.download(&by_qmm, 0, bytemuck::cast_slice_mut(&mut y_qmm)).unwrap();
         c.download(&by_qmv, 0, bytemuck::cast_slice_mut(&mut y_qmv)).unwrap();
+        let max_abs = y_qmv.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = 1e-2 + 2e-3 * max_abs;
         for i in 0..batch * m {
-            let tol = 1e-3 + 1e-4 * y_qmv[i].abs();
             assert!(
                 (y_qmm[i] - y_qmv[i]).abs() <= tol,
                 "qmm vs qmv mismatch for {wt:?} idx={i}: qmm={} qmv={}",
