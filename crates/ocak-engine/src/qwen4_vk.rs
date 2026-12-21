@@ -4223,6 +4223,8 @@ mod tests {
     fn multi_slot_matches_solo() {
         let Some(g) = model() else { return };
         let mut ex = Qwen4VkExec::new(g, 4096).unwrap();
+        // Keep chunk sizes identical between solo and slot prefills (slot_mode disables pb_lend).
+        ex.pb_lend = 0;
         let out = Out {
             logits: true,
             hidden: false,
