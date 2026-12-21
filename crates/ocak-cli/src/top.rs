@@ -151,7 +151,8 @@ impl History {
     }
 }
 
-fn term_size() -> (usize, usize) {
+#[cfg(unix)]
+pub(crate) fn term_size() -> (usize, usize) {
     // SAFETY: TIOCGWINSZ fills a plain struct; a failed call leaves it zeroed.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
@@ -160,6 +161,13 @@ fn term_size() -> (usize, usize) {
     } else {
         (100, 40)
     }
+}
+
+/// Without a size query here, `COLUMNS` / `LINES` when the shell exports them, else a common size.
+#[cfg(not(unix))]
+pub(crate) fn term_size() -> (usize, usize) {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(d);
+    (env("COLUMNS", 100), env("LINES", 40))
 }
 
 fn bar(frac: f64, width: usize, color: &str, p: &Pal) -> String {
