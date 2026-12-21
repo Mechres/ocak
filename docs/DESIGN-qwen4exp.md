@@ -134,8 +134,10 @@ each slot owns one, and `slot_state_save` / `slot_state_load` exchange buffer ha
   block selection and attention run per row, at the row's position on its own set (rows are copied to per-row
   scratch where a kernel has no offset). Steps are bit-identical to solo decoding while every routed-expert layer
   is on the GPU (CPU-placed layers batch the rows and differ by rounding).
-- Rows go in groups of 4: the VRAM expert caches serve at most 32 routed ids per step, and a group of 8 read the
-  host-resident layers uncached (170 ms per step instead of 2 x 22 ms).
+- Rows go in groups sized so the VRAM expert caches serve every step from VRAM: one lookup maps up to 128 routed
+  ids (limited by the smallest cache's slot count), so 8 rows x 8 used experts run as one group when a host layer's
+  cache holds at least 64 slots. With smaller caches the group shrinks (a group wider than the cache would read the
+  host-resident layers uncached: 170 ms per step instead of 2 x 22 ms); without any cache it stays at 4 rows.
 
 On the 12 GB RX 6700 XT (UD-IQ4_XS, 5 expert layers in VRAM), a decode step of 1 / 2 / 4 / 8 sequences takes 12.1 /
 15.2 / 21.7 / 44 ms in the executor: 82 / 132 / 184 / 181 tok/s aggregate. Through the server (four 200-token chats,

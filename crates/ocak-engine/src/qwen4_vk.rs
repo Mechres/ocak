@@ -317,8 +317,8 @@ fn make_bufs(ctx: &Arc<VkContext>, d: &BufDims, p: usize, cap: usize, pad: usize
         factors: z(16)?,
         rope_pos: z(p * 3)?,
         pos3_all: z((cap + pad) * 3)?,
-        cache_ids: z(32)?,
-        cache_misses: z(1 + 2 * 32)?,
+        cache_ids: z(crate::expert_cache::MAX_IDS_LIMIT)?,
+        cache_misses: z(1 + 2 * crate::expert_cache::MAX_IDS_LIMIT)?,
         idx_k: z(p * d.idx_dim.max(1))?,
         idx_q: z(p * d.idx_heads.max(1) * d.idx_dim.max(1))?,
         idx_score: z((ocak_vk::idx_score_slice() as usize) * (cap / d.idx_kpool.max(1) + 8))?,
@@ -2055,7 +2055,7 @@ impl Qwen4VkExec {
         rec.barrier();
         self.rec_hc_mix(rec, &l.hc_ffn, &b.inj_f, 1);
         self.rec_ffn_in(rec, l, 1);
-        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l), None);
+        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l), None, false);
         rec.hc_combine_add_batch(&b.res, &b.sh_out, &b.moe_up, &b.inj_f, nn, st, 1);
         rec.barrier();
     }
@@ -3017,7 +3017,16 @@ impl Qwen4VkExec {
     /// the expert-grouped matmuls (host-resident layers are first copied wholesale into the VRAM staging buffers).
     /// With `sh` (decode-sized, after `rec_ffn_in`) the shared expert's remaining steps are recorded inside the routed
     /// experts' barrier phases instead of before them, so they overlap the router, lookup and PCIe copies.
-    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32, il: usize, sh: Option<&GLayer>, pre: Option<&[Buffer; 3]>) {
+    fn rec_routed(
+        &self,
+        rec: &mut ocak_vk::Recorder<'_>,
+        e: &GExp,
+        bt: u32,
+        il: usize,
+        sh: Option<&GLayer>,
+        pre: Option<&[Buffer; 3]>,
+        multi: bool,
+    ) {
         let b = &self.b;
         debug_assert!(sh.is_none() || bt <= 4);
         let (n_exp, n_used) = self.cpu.n_expert_used();
@@ -3032,7 +3041,9 @@ impl Qwen4VkExec {
         if let (Some((buf, _)), 1) = (&self.trace, bt) {
             rec.copy_buf_region(&b.top_ids, 0, buf, (il * 32) as u64, 32);
         }
-        let grouped = Self::grouped_for(e, bt);
+        // Batched multi-slot decode rows are decode-sized: they always take the cache path below, never the
+        // expert-grouped prefill path (which would copy every host-resident expert to VRAM).
+        let grouped = !multi && Self::grouped_for(e, bt);
         if grouped {
             let (wg, wu, wd) = match (pre.or(self.stage.as_ref()), e.in_gtt) {
                 (Some(st), true) if pre.is_some() => (&st[0], &st[1], &st[2]),
@@ -3083,11 +3094,14 @@ impl Qwen4VkExec {
                 bt,
             );
         } else {
-            // Host-resident layers with a cache serve short batches (up to 32 routed ids) from VRAM slots.
-            let cached = e
-                .cache
-                .as_ref()
-                .filter(|c| (bt * n_used) as usize <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
+            // Host-resident layers with a cache serve short batches from VRAM slots (up to 32 routed ids, or up to
+            // `MAX_IDS_LIMIT` for the batched multi-slot decode where one pass covers several rows).
+            let max_ids = if multi {
+                crate::expert_cache::MAX_IDS_LIMIT
+            } else {
+                crate::expert_cache::MAX_IDS
+            };
+            let cached = e.cache.as_ref().filter(|c| (bt * n_used) as usize <= max_ids.min(c.slots as usize));
             if let Some(l) = sh {
                 Self::mm(rec, &l.down_sh, 0, l.down_sh.m, &b.sh_mid, &b.sh_out, bt);
             }
@@ -3421,7 +3435,7 @@ impl Qwen4VkExec {
                     } else {
                         None
                     };
-                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre);
+                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre, multi);
                     if pre.is_some() {
                         if host_k + 2 < host.len() {
                             cvals.push(issue(host_k + 2, base + host_k as u64 + 1)?);
@@ -3741,10 +3755,19 @@ impl Executor for Qwen4VkExec {
         self.ensure_row_scratch()?;
         let nv = self.n_vocab;
         let mut out = Vec::with_capacity(steps.len());
-        // The VRAM expert caches of host-resident layers serve at most `MAX_IDS` routed ids per step; a wider group
-        // would read those layers' experts over PCIe (8 rows: ~7x slower per step than two groups of 4).
+        // The VRAM expert caches of host-resident layers serve up to `MAX_IDS_LIMIT` routed ids per step, limited by
+        // the smallest cache's slot count: a group wider than that would read those layers' experts over PCIe
+        // (8 rows uncached: ~170 ms per step instead of ~2 x 22 ms). Without any cache, keep the 32-id grouping.
         let n_used = self.cpu.n_expert_used().1.max(1);
-        let group_rows = (crate::expert_cache::MAX_IDS / n_used).clamp(1, MAX_ROWS.min(self.pb));
+        let cache_slots = self
+            .layers
+            .iter()
+            .filter_map(|l| l.exp.as_ref()?.cache.as_ref())
+            .map(|c| c.slots as usize)
+            .min()
+            .unwrap_or(crate::expert_cache::MAX_IDS);
+        let max_ids = crate::expert_cache::MAX_IDS_LIMIT.min(cache_slots);
+        let group_rows = (max_ids / n_used).clamp(1, MAX_ROWS.min(self.pb));
         for group in steps.chunks(group_rows) {
             self.rows = group
                 .iter()
