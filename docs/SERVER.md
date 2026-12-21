@@ -96,7 +96,8 @@ still receive them.
 directory is served by the native engine with image input (on by default; `--native-vision false` / `OCAK_NATIVE_VISION=0`
 keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP or the CPU (`--backend`); the vision encoder runs
 on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up; Muse Glimmer's
-1.9B-parameter encoder runs on the CPU for now, about 25 s for a 286-token image on 12 threads) and
+1.9B-parameter encoder takes ~1.1 s for a 286-token image, ~1.5 s when the decoder has filled VRAM and its weights stay in
+host memory, versus ~25 s on 12 CPU threads) and
 its output is cached per image; the KV pages of a prompt with an image are cached as well (keyed by the picture's
 content), so a conversation that keeps sending the same picture pays once. Images must be base64: OpenAI `image_url` / `input_image` with a `data:` URL, Anthropic `image` with a
 `base64` source; remote URLs are refused (400) rather than fetched. PNG and JPEG, up to 8 images per request.

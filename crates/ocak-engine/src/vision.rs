@@ -514,6 +514,8 @@ pub enum VisionEncoder {
     #[cfg(feature = "vulkan")]
     GemmaVk(Box<crate::vision_gemma_vk::GemmaVkEncoder>),
     MuseCpu(Box<crate::vision_muse::MuseVisionEncoder>),
+    #[cfg(feature = "vulkan")]
+    MuseVk(Box<crate::vision_muse_vk::MuseVkEncoder>),
 }
 
 impl VisionEncoder {
@@ -522,6 +524,13 @@ impl VisionEncoder {
         let probe = GgufFile::open(mmproj_path.as_ref()).ok();
         if probe.as_ref().is_some_and(crate::vision_muse::MuseVisionEncoder::is_muse) {
             drop(probe);
+            #[cfg(feature = "vulkan")]
+            if gpu {
+                match crate::vision_muse_vk::MuseVkEncoder::load(mmproj_path.as_ref()) {
+                    Ok(e) => return Ok(Self::MuseVk(Box::new(e))),
+                    Err(e) => eprintln!("ocak: Vulkan vision encoder unavailable ({e}); using the CPU encoder"),
+                }
+            }
             return Ok(Self::MuseCpu(Box::new(crate::vision_muse::MuseVisionEncoder::load(mmproj_path)?)));
         }
         let is_gemma = probe.is_some_and(|g| crate::vision_gemma::GemmaVisionEncoder::kind_of(&g).is_some());
@@ -560,6 +569,8 @@ impl VisionEncoder {
             #[cfg(feature = "vulkan")]
             Self::GemmaVk(e) => e.encode(chw, h, w),
             Self::MuseCpu(e) => e.encode(chw, h, w),
+            #[cfg(feature = "vulkan")]
+            Self::MuseVk(e) => e.encode(chw, h, w),
         }
     }
 
@@ -571,6 +582,8 @@ impl VisionEncoder {
             #[cfg(feature = "vulkan")]
             Self::GemmaVk(e) => crate::vision_gemma::preprocess_gemma(e.cpu(), rgb, w, h, max_tokens),
             Self::MuseCpu(e) => crate::vision_muse::preprocess_muse(e, rgb, w, h, max_tokens),
+            #[cfg(feature = "vulkan")]
+            Self::MuseVk(e) => crate::vision_muse::preprocess_muse(e.cpu(), rgb, w, h, max_tokens),
             _ => preprocess(rgb, w, h, max_tokens),
         }
     }
@@ -579,7 +592,7 @@ impl VisionEncoder {
         match self {
             Self::Cpu(_) | Self::GemmaCpu(_) | Self::MuseCpu(_) => "cpu",
             #[cfg(feature = "vulkan")]
-            Self::Vk(_) | Self::GemmaVk(_) => "vulkan",
+            Self::Vk(_) | Self::GemmaVk(_) | Self::MuseVk(_) => "vulkan",
         }
     }
 }

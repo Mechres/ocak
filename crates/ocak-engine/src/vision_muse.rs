@@ -24,35 +24,35 @@ use rayon::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
 
-struct Block {
-    ln1: (Vec<f32>, Vec<f32>),
-    q: Lin,
-    k: Lin,
-    v: Lin,
-    o: Lin,
-    ln2: (Vec<f32>, Vec<f32>),
-    up: Lin,
-    down: Lin,
+pub(crate) struct Block {
+    pub(crate) ln1: (Vec<f32>, Vec<f32>),
+    pub(crate) q: Lin,
+    pub(crate) k: Lin,
+    pub(crate) v: Lin,
+    pub(crate) o: Lin,
+    pub(crate) ln2: (Vec<f32>, Vec<f32>),
+    pub(crate) up: Lin,
+    pub(crate) down: Lin,
 }
 
 pub struct MuseVisionEncoder {
-    g: Arc<GgufFile>,
+    pub(crate) g: Arc<GgufFile>,
     /// Projector `muse-glimmer` (1.0): the position table is resized with width and height swapped.
-    legacy: bool,
-    n_embd: usize,
-    n_head: usize,
-    eps: f32,
-    patch: usize,
-    merge: usize,
+    pub(crate) legacy: bool,
+    pub(crate) n_embd: usize,
+    pub(crate) n_head: usize,
+    pub(crate) eps: f32,
+    pub(crate) patch: usize,
+    pub(crate) merge: usize,
     /// `[n_embd][3 * patch * patch]`, both temporal slices summed.
-    patch_w: Vec<f32>,
+    pub(crate) patch_w: Vec<f32>,
     /// `[side * side][n_embd]`, row = y * side + x.
-    pos: Vec<f32>,
-    pos_side: usize,
-    pre_ln: (Vec<f32>, Vec<f32>),
-    post_ln: (Vec<f32>, Vec<f32>),
-    blocks: Vec<Block>,
-    mm: [Lin; 3],
+    pub(crate) pos: Vec<f32>,
+    pub(crate) pos_side: usize,
+    pub(crate) pre_ln: (Vec<f32>, Vec<f32>),
+    pub(crate) post_ln: (Vec<f32>, Vec<f32>),
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) mm: [Lin; 3],
 }
 
 const ROPE_BASE: f32 = 10000.0;
@@ -212,25 +212,28 @@ impl MuseVisionEncoder {
         out
     }
 
-    /// Planar `[3][h][w]` input normalised to `(x - 0.5) / 0.5`; sides must be multiples of `align()`.
-    pub fn encode(&self, chw: &[f32], h: usize, w: usize) -> Result<VisionEmbeds, EngineError> {
+    /// The patch grid `(rows, cols)` of a `w` x `h` input, or an error for sizes the encoder does not take.
+    pub(crate) fn grid(&self, chw: &[f32], h: usize, w: usize) -> Result<(usize, usize), EngineError> {
         let a = self.align();
         if h == 0 || w == 0 || !h.is_multiple_of(a) || !w.is_multiple_of(a) || chw.len() != 3 * h * w {
             return Err(EngineError::Unsupported(format!("image {w}x{h}: sides must be multiples of {a}")));
         }
-        let p = self.patch;
-        let (gh, gw) = (h / p, w / p);
-        let n = gh * gw;
-        if n / (self.merge * self.merge) > MAX_MERGED_TOKENS {
+        let (gh, gw) = (h / self.patch, w / self.patch);
+        if gh * gw / (self.merge * self.merge) > MAX_MERGED_TOKENS {
             return Err(EngineError::Unsupported(format!(
                 "image {w}x{h} is too large for the vision encoder"
             )));
         }
+        Ok((gh, gw))
+    }
+
+    /// Patch embeddings plus positions, `[gh * gw][n_embd]` in raster order (before `pre_ln`).
+    pub(crate) fn embed(&self, chw: &[f32], h: usize, w: usize, gh: usize, gw: usize) -> Vec<f32> {
+        let p = self.patch;
         let d = self.n_embd;
         let taps = 3 * p * p;
-        // Patch embedding + positions.
         let pos = self.resized_pos(gh, gw);
-        let mut hid = vec![0f32; n * d];
+        let mut hid = vec![0f32; gh * gw * d];
         hid.par_chunks_mut(d).enumerate().for_each(|(t, o)| {
             let (py, px) = (t / gw, t % gw);
             let mut pv = vec![0f32; taps];
@@ -244,42 +247,33 @@ impl MuseVisionEncoder {
                 *v = dot(&self.patch_w[i * taps..(i + 1) * taps], &pv) + pe[i];
             }
         });
-        let mut hid = self.norm(&hid, &self.pre_ln);
-        // Attention windows (pos_side x pos_side patches) of the sparse blocks.
+        hid
+    }
+
+    /// The attention windows of the sparse blocks (`pos_side` x `pos_side` patches), each a list of raster indices.
+    pub(crate) fn windows(&self, gh: usize, gw: usize) -> Vec<Vec<usize>> {
         let win = self.pos_side;
         let nwin_w = gw.div_ceil(win);
         let mut windows: Vec<Vec<usize>> = vec![Vec::new(); gh.div_ceil(win) * nwin_w];
-        for t in 0..n {
+        for t in 0..gh * gw {
             windows[(t / gw / win) * nwin_w + (t % gw) / win].push(t);
         }
         windows.retain(|w| !w.is_empty());
-        let all: Vec<Vec<usize>> = vec![(0..n).collect()];
-        let rope = self.rope_tables(gh, gw);
-        let nl = self.blocks.len();
-        for (il, b) in self.blocks.iter().enumerate() {
-            let global = il + 1 == nl || (il + 1) % SPARSE_FACTOR == 0;
-            let xn = self.norm(&hid, &b.ln1);
-            let mut q = b.q.apply(&self.g, &xn, n);
-            let mut k = b.k.apply(&self.g, &xn, n);
-            let v = b.v.apply(&self.g, &xn, n);
-            self.rope(&mut q, &rope);
-            self.rope(&mut k, &rope);
-            let att = attention_groups(&q, &k, &v, n, self.n_head, d / self.n_head, if global { &all } else { &windows });
-            let o = b.o.apply(&self.g, &att, n);
-            hid.par_iter_mut().zip(o.par_iter()).for_each(|(x, y)| *x += y);
-            let xn = self.norm(&hid, &b.ln2);
-            let mut up = b.up.apply(&self.g, &xn, n);
-            up.par_iter_mut().for_each(|u| *u = gelu_erf(*u));
-            let dn = b.down.apply(&self.g, &up, n);
-            hid.par_iter_mut().zip(dn.par_iter()).for_each(|(x, y)| *x += y);
-        }
-        let hid = self.norm(&hid, &self.post_ln);
-        // 2x2 pixel shuffle, channel-major.
+        windows
+    }
+
+    /// Whether block `il` attends over the whole image (every `SPARSE_FACTOR`-th block and the last).
+    pub(crate) fn is_global(&self, il: usize) -> bool {
+        il + 1 == self.blocks.len() || (il + 1).is_multiple_of(SPARSE_FACTOR)
+    }
+
+    /// 2x2 pixel shuffle of the encoder output (raster order), channel-major: `[n_out][n_embd * 4]`.
+    pub(crate) fn shuffle(&self, hid: &[f32], gh: usize, gw: usize) -> Vec<f32> {
+        let d = self.n_embd;
         let m = self.merge;
-        let (oh, ow) = (gh / m, gw / m);
-        let n_out = oh * ow;
+        let ow = gw / m;
         let wide = d * m * m;
-        let mut x = vec![0f32; n_out * wide];
+        let mut x = vec![0f32; (gh / m) * ow * wide];
         x.par_chunks_mut(wide).enumerate().for_each(|(o, row)| {
             let (oy, ox) = (o / ow, o % ow);
             for ry in 0..m {
@@ -292,13 +286,50 @@ impl MuseVisionEncoder {
                 }
             }
         });
-        let mut x = self.mm[0].apply(&self.g, &x, n_out);
+        x
+    }
+
+    /// Planar `[3][h][w]` input normalised to `(x - 0.5) / 0.5`; sides must be multiples of `align()`.
+    pub fn encode(&self, chw: &[f32], h: usize, w: usize) -> Result<VisionEmbeds, EngineError> {
+        let (gh, gw) = self.grid(chw, h, w)?;
+        let n = gh * gw;
+        let d = self.n_embd;
+        let mut hid = self.norm(&self.embed(chw, h, w, gh, gw), &self.pre_ln);
+        let windows = self.windows(gh, gw);
+        let all: Vec<Vec<usize>> = vec![(0..n).collect()];
+        let rope = self.rope_tables(gh, gw);
+        for (il, b) in self.blocks.iter().enumerate() {
+            let xn = self.norm(&hid, &b.ln1);
+            let mut q = b.q.apply(&self.g, &xn, n);
+            let mut k = b.k.apply(&self.g, &xn, n);
+            let v = b.v.apply(&self.g, &xn, n);
+            self.rope(&mut q, &rope);
+            self.rope(&mut k, &rope);
+            let groups = if self.is_global(il) { &all } else { &windows };
+            let att = attention_groups(&q, &k, &v, n, self.n_head, d / self.n_head, groups);
+            let o = b.o.apply(&self.g, &att, n);
+            hid.par_iter_mut().zip(o.par_iter()).for_each(|(x, y)| *x += y);
+            let xn = self.norm(&hid, &b.ln2);
+            let mut up = b.up.apply(&self.g, &xn, n);
+            up.par_iter_mut().for_each(|u| *u = gelu_erf(*u));
+            let dn = b.down.apply(&self.g, &up, n);
+            hid.par_iter_mut().zip(dn.par_iter()).for_each(|(x, y)| *x += y);
+        }
+        let hid = self.norm(&hid, &self.post_ln);
+        Ok(self.project(&self.shuffle(&hid, gh, gw), gh, gw))
+    }
+
+    /// The adapter on the shuffled encoder output.
+    pub(crate) fn project(&self, x: &[f32], gh: usize, gw: usize) -> VisionEmbeds {
+        let (oh, ow) = (gh / self.merge, gw / self.merge);
+        let n_out = oh * ow;
+        let mut x = self.mm[0].apply(&self.g, x, n_out);
         x.par_iter_mut().for_each(|v| *v = gelu_erf(*v));
         let mut x = self.mm[1].apply(&self.g, &x, n_out);
         x.par_iter_mut().for_each(|v| *v = gelu_erf(*v));
         let x = self.mm[2].apply(&self.g, &x, n_out);
         let e = self.n_out();
-        Ok(VisionEmbeds::new((oh, ow), x.chunks(e).map(|c| c.to_vec()).collect(), Vec::new()))
+        VisionEmbeds::new((oh, ow), x.chunks(e).map(|c| c.to_vec()).collect(), Vec::new())
     }
 
     fn norm(&self, x: &[f32], (w, b): &(Vec<f32>, Vec<f32>)) -> Vec<f32> {

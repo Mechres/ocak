@@ -146,6 +146,7 @@ fn main() {
         ("attention_wide", "shaders/attention.comp", &["-DNJ=8"]),
         ("attention_bidir_64", "shaders/attention_bidir.comp", &["-DHD=64"]),
         ("attention_bidir_72", "shaders/attention_bidir.comp", &["-DHD=72"]),
+        ("attention_bidir_96", "shaders/attention_bidir.comp", &["-DHD=96"]),
         ("attention_split_gqa4", "shaders/attention_split_gqa.comp", &["-DGMAX=4u"]),
         // head_dim <= 128: one data word per lane, half the query / accumulator registers (more waves per SIMD).
         (

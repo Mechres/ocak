@@ -1560,7 +1560,11 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn bias_act(&mut self, y: &Buffer, y_off: u64, bias: &Buffer, n: u32, m: u32, gelu: bool) {
-        let pc = [off_u32(y_off), n, m, gelu as u32];
+        self.bias_act_mode(y, y_off, bias, n, m, gelu as u32);
+    }
+    /// `bias_act` with the activation by number: 0 none, 1 tanh GELU, 2 erf GELU.
+    pub fn bias_act_mode(&mut self, y: &Buffer, y_off: u64, bias: &Buffer, n: u32, m: u32, act: u32) {
+        let pc = [off_u32(y_off), n, m, act];
         let (gx, gy) = groups_1d(n, 256);
         self.dispatch_raw(
             &self.ctx.pipelines.bias_act,
@@ -1596,7 +1600,23 @@ impl<'a> Recorder<'a> {
         freq_base: f32,
         k_off: u32,
     ) {
-        let pc = [n_heads, head_dim, d, freq_base.to_bits(), k_off];
+        self.rope_vision_2d(qk, pos, n_tokens, n_heads, head_dim, d, freq_base, k_off, false);
+    }
+    /// `rope_vision_g4`, or with `adjacent` the pairs (2i, 2i + 1) of each half (ggml rope mode 0, Muse Glimmer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_vision_2d(
+        &mut self,
+        qk: &Buffer,
+        pos: &Buffer,
+        n_tokens: u32,
+        n_heads: u32,
+        head_dim: u32,
+        d: u32,
+        freq_base: f32,
+        k_off: u32,
+        adjacent: bool,
+    ) {
+        let pc = [n_heads, head_dim, d, freq_base.to_bits(), k_off, adjacent as u32];
         self.dispatch_raw(
             &self.ctx.pipelines.rope_vision_g4,
             &[qk.buf, pos.buf],
@@ -1612,7 +1632,7 @@ impl<'a> Recorder<'a> {
         let (gx, gy) = groups_1d(n, 256);
         self.dispatch_raw(&self.ctx.pipelines.clamp, &[y.buf], bytemuck::cast_slice(&pc), gx, gy, 1);
     }
-    /// Bidirectional flash attention over fused qkv rows (`head_dim` 64 or 72).
+    /// Bidirectional flash attention over fused qkv rows (`head_dim` 64, 72 or 96).
     pub fn attention_bidir(&mut self, qkv: &Buffer, out: &Buffer, n: u32, n_heads: u32, head_dim: u32, d: u32, scale: f32) {
         self.attention_bidir_strided(qkv, out, n, n_heads, head_dim, d, scale, 3 * d, d, 2 * d);
     }
@@ -1632,10 +1652,29 @@ impl<'a> Recorder<'a> {
         k_off: u32,
         v_off: u32,
     ) {
-        let pc = [n, n_heads, head_dim, d, scale.to_bits(), rs, k_off, v_off];
+        self.attention_bidir_rows(qkv, out, n, n_heads, head_dim, d, scale, rs, k_off, v_off, 0);
+    }
+    /// `attention_bidir_strided` over the `n` tokens of rows `base..base + n` only (queries, keys, values and outputs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_bidir_rows(
+        &mut self,
+        qkv: &Buffer,
+        out: &Buffer,
+        n: u32,
+        n_heads: u32,
+        head_dim: u32,
+        d: u32,
+        scale: f32,
+        rs: u32,
+        k_off: u32,
+        v_off: u32,
+        base: u32,
+    ) {
+        let pc = [n, n_heads, head_dim, d, scale.to_bits(), rs, k_off, v_off, base];
         let pipe = match head_dim {
             64 => &self.ctx.pipelines.attention_bidir_64,
             72 => &self.ctx.pipelines.attention_bidir_72,
+            96 => &self.ctx.pipelines.attention_bidir_96,
             _ => panic!("attention_bidir: unsupported head_dim {head_dim}"),
         };
         self.dispatch_raw(pipe, &[qkv.buf, out.buf], bytemuck::cast_slice(&pc), n_heads, n.div_ceil(16), 1);

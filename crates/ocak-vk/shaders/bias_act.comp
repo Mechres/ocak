@@ -1,5 +1,6 @@
 #version 460
-// y[i] = act(y[i] + bias[i % m]) over n elements; act 0 = none, 1 = GELU (tanh form).
+// y[i] = act(y[i] + bias[i % m]) over n elements; act 0 = none, 1 = GELU (tanh form), 2 = GELU (erf form,
+// Abramowitz & Stegun 7.1.26 as the CPU `gelu_erf`).
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) buffer Y { float y[]; };
 layout(set = 0, binding = 1) readonly buffer B { float b[]; };
@@ -11,6 +12,12 @@ void main() {
     float v = y[pc.y_off + i] + b[i % pc.m];
     if (pc.act == 1u) {
         v = 0.5 * v * (1.0 + tanh(0.7978845608 * v * (1.0 + 0.044715 * v * v)));
+    } else if (pc.act == 2u) {
+        float z = v * 0.70710678;
+        float a = abs(z);
+        float t = 1.0 / (1.0 + 0.3275911 * a);
+        float e = 1.0 - (((((1.0614054 * t - 1.4531521) * t) + 1.4214138) * t - 0.28449672) * t + 0.2548296) * t * exp(-a * a);
+        v = 0.5 * v * (1.0 + sign(z) * e);
     }
     y[pc.y_off + i] = v;
 }
