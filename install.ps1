@@ -102,11 +102,21 @@ function Install-Ocak {
     Write-Host '  ocak chat Qwen3-4B                   # chat in the terminal'
     Write-Host '  ocakd --max-ctx 32768                # start the server (web UI at http://127.0.0.1:8090/ui)'
     # `ocak connect` arrived after v0.14.0: only suggest it when the installed build has it.
-    & (Join-Path $installDir 'ocak.exe') connect --help *> $null
-    if ($LASTEXITCODE -eq 0) {
+    # (Windows PowerShell 5.1 turns a native command's stderr into an error record, fatal under 'Stop'.)
+    $hasConnect = $false
+    $eap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'SilentlyContinue'
+        & (Join-Path $installDir 'ocak.exe') connect --help 2>&1 | Out-Null
+        $hasConnect = ($LASTEXITCODE -eq 0)
+    } catch {
+    } finally {
+        $ErrorActionPreference = $eap
+        $global:LASTEXITCODE = 0
+    }
+    if ($hasConnect) {
         Write-Host '  ocak connect claude                  # use it from Claude Code (also: opencode, pi)'
     }
-    $global:LASTEXITCODE = 0
 }
 
 Install-Ocak
