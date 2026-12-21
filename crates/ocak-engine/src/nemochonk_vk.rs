@@ -400,12 +400,18 @@ impl NemoChonkVkExec {
             // Host-visible memory elsewhere is system RAM: what is available, at most 16 GiB.
             _ => crate::gpu_mem::clamp_to_host(16u64 << 30),
         };
+        // KV caches, recurrent states, scratch buffers and output.weight are already allocated above, so 512 MiB
+        // (matching Qwen4) leaves comfortable driver headroom while fitting an extra MoE layer in VRAM on 12 GB cards.
         let reserve: u64 = std::env::var("OCAK_VRAM_RESERVE_MB")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(1024)
+            .unwrap_or(512)
             << 20;
-        let gtt_reserve: u64 = 1536u64 << 20; // keep 1.5 GiB GTT headroom for command submission & staging
+        let gtt_reserve: u64 = std::env::var("OCAK_GTT_RESERVE_MB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(768)
+            << 20; // keep GTT headroom for command submission & staging
         let mut trunk_non_exp: u64 = 0;
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
@@ -493,7 +499,10 @@ impl NemoChonkVkExec {
         } else {
             0
         };
-        let cache_slots = if cache_slots >= cfg.n_used { cache_slots } else { 0 };
+        // Only enable the LRU cache when enough slots fit to get real hits (>= 1/8 of experts, e.g. 64 of 512).
+        // A tiny cache (e.g. 16/512 slots) thrashes every token and wastes GPU time in moe_cache_fill.
+        let min_useful_slots = (cfg.n_expert / 8).max(cfg.n_used);
+        let cache_slots = if cache_slots >= min_useful_slots { cache_slots } else { 0 };
         eprintln!(
             "ocak: nemochonk vk: {} layers ({} GDP, {} MQA, {} MoE: {} VRAM + {} GTT [{} LRU slots/layer] + {} CPU-mmap{}), max_ctx={}, pb={}",
             cfg.n_layer,
