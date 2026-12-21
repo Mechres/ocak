@@ -23,8 +23,11 @@ shared uint red_st[2][32];
 shared uint red_id[2][32];
 shared uint pending[128];
 shared uint req_ids[128];
+shared uint touched[128];
 shared uint has_miss;
 shared uint has_dup;
+const uint LRFU_BONUS = 4u;
+const uint LRFU_MAX_BONUS = 16u;
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint sg = gl_SubgroupID;
@@ -39,6 +42,7 @@ void main() {
         has_dup = 0u;
     }
     pending[tid] = 0u;
+    touched[tid] = 0u;
     barrier();
     uint my_e = 0xFFFFFFFFu;
     // Hits first, so a miss can never evict a slot that another id of this call needs.
@@ -47,21 +51,25 @@ void main() {
         req_ids[tid] = my_e;
         uint t = state[tbl + my_e];
         if (t != 0u) {
-            state[stp + t - 1u] = clk;
-            slot_ids[pc.id_off + tid] = t - 1u;
+            uint s = t - 1u;
+            touched[s] = 1u;
+            slot_ids[pc.id_off + tid] = s;
         } else {
             pending[tid] = 1u;
             has_miss = 1u;
         }
     }
-    memoryBarrierBuffer();
     memoryBarrierShared();
     barrier();
+    // Single writer per touched slot: boost priority by LRFU_BONUS (capped at clk + LRFU_MAX_BONUS),
+    // preventing one-shot rare experts from evicting frequently used ones while still aging out stale slots.
+    uint my_stp = (tid < pc.n_slots) ? state[stp + tid] : 0xFFFFFFFFu;
+    if (tid < pc.n_slots && touched[tid] != 0u) {
+        state[stp + tid] = min(max(my_stp, clk) + LRFU_BONUS, clk + LRFU_MAX_BONUS);
+        my_stp = 0xFFFFFFFFu;
+    }
     uint nm = 0u;
     if (has_miss != 0u) {
-        // Cache each slot's stamp once in a VGPR (avoiding coherent global re-reads per miss).
-        uint my_stp = (tid < pc.n_slots) ? state[stp + tid] : 0xFFFFFFFFu;
-        if (my_stp == clk) my_stp = 0xFFFFFFFFu;
         // Mark duplicate misses in parallel so the miss loop only processes unique misses.
         if (pending[tid] != 0u) {
             for (uint j = 0u; j < tid; j++) {

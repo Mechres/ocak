@@ -2726,14 +2726,20 @@ fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
         }
         clock += 1;
         let mut want = vec![0usize; n_used];
+        let mut touched = vec![false; n_slots];
         let mut pending = Vec::new();
         for (i, &e) in ids.iter().enumerate() {
             match table[e] {
                 Some(s) => {
-                    stamp[s] = clock;
+                    touched[s] = true;
                     want[i] = s;
                 }
                 None => pending.push(i),
+            }
+        }
+        for s in 0..n_slots {
+            if touched[s] {
+                stamp[s] = (stamp[s].max(clock) + 4).min(clock + 16);
             }
         }
         for &i in &pending {
@@ -2741,13 +2747,14 @@ fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
                 want[i] = s;
                 continue;
             }
-            let v = (0..n_slots).filter(|&s| stamp[s] != clock).min_by_key(|&s| (stamp[s], s)).unwrap();
+            let v = (0..n_slots).filter(|&s| !touched[s]).min_by_key(|&s| (stamp[s], s)).unwrap();
             if let Some(old) = owner[v] {
                 table[old] = None;
             }
             table[ids[i]] = Some(v);
             owner[v] = Some(ids[i]);
             stamp[v] = clock;
+            touched[v] = true;
             want[i] = v;
             total_miss += 1;
         }
