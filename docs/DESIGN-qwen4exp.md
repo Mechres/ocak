@@ -148,8 +148,12 @@ another, i.e. a lone request on slots is about 10% slower than solo here. With l
 the decode share is worth: four 9.5k-token prompts took 56 s together and 58 s one after another (prompt evaluation
 is most of it), and the caches of the later requests went to GTT once VRAM was down to 256 MiB free.
 
-Limits: the slot path has no MTP or prompt lookup, and no prefix reuse (the linear-state snapshot belongs to the
-working sequence), so a lone request still runs solo (see `OCAK_HYBRID_SOLO`). Requests are still admitted against
+Limits: the slot path has no MTP or prompt lookup, so a lone request still runs solo (see `OCAK_HYBRID_SOLO`).
+With `OCAK_QWEN4_SLOT_PREFIX=1`, a finished slot's evaluated history and sequence state join the shared host/GTT
+parked LRU (`OCAK_PARK_SEQS`). A sampled but unevaluated final token is excluded. Saving temporarily swaps in the
+slot, then restores the working set even if copying fails. A later slot can consume the entry only if its prompt
+strictly extends that entire history, not just a common system prefix. A new copy can temporarily use one extra
+snapshot while the previous LRU victim is retained until copying succeeds. Requests are still admitted against
 the engine's KV page pool (`--kv-pages`, twice the context by default) although Qwen4 keeps its own caches, so
 several long requests at once can end early with `length` when that pool runs out. Image requests always run solo:
 one that arrives while slots run waits for them to finish.
