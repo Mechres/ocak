@@ -329,11 +329,14 @@ impl NativeEngine {
         } else {
             None
         };
+        let prompt_lookup_on = std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true);
         let draft_cap = if draft.is_some() {
             match &draft_choice {
                 DraftChoice::Model { tokens: Some(t), .. } => (*t).clamp(1, 12),
                 _ => draft_tokens_per_step(),
             }
+        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && prompt_lookup_on {
+            LOOKUP_MAX_DRAFTS_ADAPTIVE
         } else {
             LOOKUP_MAX_DRAFTS
         };
@@ -348,6 +351,8 @@ impl NativeEngine {
             draft_cap + 1
         } else if has_dflash {
             16
+        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && prompt_lookup_on {
+            LOOKUP_MAX_DRAFTS_ADAPTIVE + 1
         } else {
             0
         });
@@ -1644,6 +1649,7 @@ impl NativeEngine {
             && self.verify_cap > 0;
         let lookup_cap = self.draft_cap.min(self.verify_cap);
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
+        let mut lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
         'gen: while gen_tokens.len() < req.max_tokens && tokens.len() < self.max_ctx {
@@ -1755,7 +1761,8 @@ impl NativeEngine {
                 let mut drafts: Vec<u32> = Vec::with_capacity(nd);
                 let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
                 if lookup_now {
-                    let k = lookup_cap
+                    let eff_cap = if !use_dflash && !use_draft { lk_k } else { lookup_cap };
+                    let k = eff_cap
                         .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
                         .min(self.max_ctx.saturating_sub(tokens.len() + 1));
                     #[cfg(feature = "vulkan")]
@@ -1915,9 +1922,17 @@ impl NativeEngine {
                                         // step: back off exponentially (4..32 steps) while they keep missing.
                                         lk_miss += 1;
                                         lk_cool = 2u32 << lk_miss.min(4);
+                                        lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
                                     } else {
                                         lk_miss = 0;
                                         lk_cool = 0;
+                                        if !use_draft {
+                                            if acc == nd {
+                                                lk_k = (lk_k + 2).min(lookup_cap);
+                                            } else {
+                                                lk_k = (acc + 1).clamp(LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1), lookup_cap);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -3279,12 +3294,15 @@ fn build_draft_model(path: &Path, target_tok: &Tokenizer, opts: &EngineOptions) 
     Ok(Box::new(d))
 }
 
-/// Most drafted tokens per prompt-lookup step (the batched verify handles up to 4 positions).
+/// Default drafted tokens per prompt-lookup step (and starting length for adaptive lookup).
 const LOOKUP_MAX_DRAFTS: usize = 3;
+/// Peak drafted tokens per adaptive prompt-lookup step on pure-attention Vulkan models
+/// (`1 + 7 = 8` fits in a single `qmv_q8` / `qmvm` `MAXB = 8` pass with 0 recurrent snapshot VRAM).
+const LOOKUP_MAX_DRAFTS_ADAPTIVE: usize = 7;
 
 /// Prompt-lookup draft: finds the most recent earlier occurrence of the longest suffix n-gram
-/// (4-gram first for precision on repetitive code/JSON, falling back to 3-gram; shorter matches are
-/// too noisy) of `tokens` and returns up to `k` tokens that followed it.
+/// (6-gram, then 4-gram for precision on repetitive code/JSON, falling back to 3-gram; shorter
+/// matches are too noisy) of `tokens` and returns up to `k` tokens that followed it.
 fn lookup_draft(tokens: &[u32], k: usize) -> Vec<u32> {
     const WINDOW: usize = 32 * 1024;
     let len = tokens.len();
@@ -3292,7 +3310,7 @@ fn lookup_draft(tokens: &[u32], k: usize) -> Vec<u32> {
         return Vec::new();
     }
     let lo = len.saturating_sub(WINDOW);
-    for n in [4usize, 3usize] {
+    for n in [6usize, 4usize, 3usize] {
         if len < n + 1 {
             continue;
         }
