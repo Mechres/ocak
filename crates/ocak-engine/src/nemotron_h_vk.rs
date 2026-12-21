@@ -145,11 +145,15 @@ pub struct NemotronHVkExec {
     layers: Vec<VkLayer>,
     conv_states: Vec<Buffer>,
     ssm_states: Vec<Buffer>,
+    /// Lazy per-Mamba-layer rollback snapshots for multi-token speculative verification (prompt lookup / draft model).
+    rec_snaps: Option<Vec<(Buffer, Buffer)>>,
     kv_caches: Vec<Buffer>,
     b: VkScratch,
     last_logits: Vec<f32>,
     last_hidden: Vec<f32>,
 }
+
+const VERIFY_MAX: usize = 4;
 
 impl NemotronHVkExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
@@ -259,8 +263,8 @@ impl NemotronHVkExec {
             sh_mid: mk(pb * cfg.n_ff_shexp.max(1))?,
             sh_out: mk(pb * ne)?,
             no_bias,
-            logits: mk(cfg.n_vocab)?,
-            argmax_out: mk(4)?,
+            logits: mk(VERIFY_MAX * cfg.n_vocab)?,
+            argmax_out: mk(VERIFY_MAX)?,
             pt,
         };
 
@@ -479,6 +483,7 @@ impl NemotronHVkExec {
             layers,
             conv_states,
             ssm_states,
+            rec_snaps: None,
             kv_caches,
             b,
         };
@@ -498,17 +503,33 @@ impl NemotronHVkExec {
         }
     }
 
-    fn run_chunk(
+    fn ensure_rec_snaps(&mut self) -> Result<(), EngineError> {
+        if self.rec_snaps.is_some() {
+            return Ok(());
+        }
+        let n_slots = (VERIFY_MAX - 1) as u64;
+        let mut snaps = Vec::with_capacity(self.conv_states.len());
+        for (cs, ss) in self.conv_states.iter().zip(&self.ssm_states) {
+            let cbuf = self.ctx.create_device_buffer(n_slots * cs.size()).map_err(be)?;
+            let sbuf = self.ctx.create_device_buffer(n_slots * ss.size()).map_err(be)?;
+            snaps.push((cbuf, sbuf));
+        }
+        self.rec_snaps = Some(snaps);
+        Ok(())
+    }
+
+    fn run_chunk_inner(
         &mut self,
         tokens: &[u32],
         pos0: usize,
         want_logits: bool,
         want_hidden: bool,
         argmax: bool,
-    ) -> Result<Option<u32>, EngineError> {
+        verify_all: bool,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>, Vec<Vec<f32>>), EngineError> {
         let bt = tokens.len() as u32;
         if bt == 0 {
-            return Ok(None);
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         if pos0 + tokens.len() > self.max_ctx {
             return Err(EngineError::Context(format!(
@@ -527,6 +548,8 @@ impl NemotronHVkExec {
         let n_used = c.n_used as u32;
         let hd = c.head_dim as u32;
         let nh = c.n_head as u32;
+        let snap_n = if verify_all { bt.saturating_sub(1) } else { 0 };
+        let need_last_ffn = want_logits || want_hidden || argmax || verify_all;
 
         let mut rec = self.ctx.try_begin().map_err(be)?;
         rec.set_defer_barriers(true);
@@ -536,7 +559,7 @@ impl NemotronHVkExec {
         let mut pending_add = false;
         for li in 0..c.n_layer {
             let l = &self.layers[li];
-            if li + 1 == c.n_layer && !want_logits && !want_hidden && !argmax && matches!(l.op, VkOp::Moe { .. } | VkOp::Dense { .. }) {
+            if li + 1 == c.n_layer && !need_last_ffn && matches!(l.op, VkOp::Moe { .. } | VkOp::Dense { .. }) {
                 break;
             }
             if pending_add {
@@ -559,7 +582,11 @@ impl NemotronHVkExec {
                 } => {
                     Self::proj(&mut rec, ssm_in, &self.b.cur, &self.b.zxd, bt);
                     rec.barrier();
-                    rec.mamba2_conv(
+                    let (csnap, ssnap) = match (snap_n > 0, self.rec_snaps.as_ref()) {
+                        (true, Some(snaps)) => (Some((&snaps[*idx].0, snap_n)), Some((&snaps[*idx].1, snap_n))),
+                        _ => (None, None),
+                    };
+                    rec.mamba2_conv_snap(
                         &self.b.zxd,
                         di,
                         in_w,
@@ -570,9 +597,10 @@ impl NemotronHVkExec {
                         ch,
                         c.ssm_d_conv as u32,
                         bt,
+                        csnap,
                     );
                     rec.barrier();
-                    rec.mamba2_scan(
+                    rec.mamba2_scan_snap(
                         &self.b.xbc,
                         &self.b.zxd,
                         dt_b,
@@ -587,6 +615,7 @@ impl NemotronHVkExec {
                         ng,
                         c.ssm_d_state as u32,
                         bt,
+                        ssnap,
                     );
                     rec.barrier();
                     rec.rms_norm_groups_io(&self.b.y, 0, di, norm, 0, &self.b.yn, 0, di, di / ng, eps, bt, ng);
@@ -950,6 +979,48 @@ impl NemotronHVkExec {
             }
         }
 
+        if verify_all {
+            let n = bt as usize;
+            let nv = c.n_vocab as u32;
+            if pending_add {
+                rec.add_rms_norm_batch(&self.b.x, 0, &self.b.upd, 0, &self.output_norm, 0, &self.b.cur, 0, ne, eps, bt);
+            } else {
+                rec.rms_norm_batch(&self.b.x, 0, &self.output_norm, 0, &self.b.cur, 0, ne, eps, bt);
+            }
+            rec.barrier();
+            Self::proj(&mut rec, &self.output, &self.b.cur, &self.b.logits, bt);
+            rec.barrier();
+            if argmax {
+                for t in 0..bt {
+                    rec.argmax_at(&self.b.logits, t as u64 * nv as u64, &self.b.argmax_out, t, nv);
+                }
+                rec.barrier();
+                let mut ids = vec![0u32; n];
+                let mut h_all = vec![0.0f32; n * c.n_embd];
+                rec.finish_and_read(&mut [
+                    (&self.b.argmax_out, 0, bytemuck::cast_slice_mut(&mut ids)),
+                    (&self.b.cur, 0, bytemuck::cast_slice_mut(&mut h_all)),
+                ])
+                .map_err(be)?;
+                let hs: Vec<Vec<f32>> = h_all.chunks(c.n_embd).map(|h| h.to_vec()).collect();
+                self.last_hidden.copy_from_slice(&hs[n - 1]);
+                return Ok((ids, Vec::new(), hs));
+            } else {
+                let mut l_all = vec![0.0f32; n * c.n_vocab];
+                let mut h_all = vec![0.0f32; n * c.n_embd];
+                rec.finish_and_read(&mut [
+                    (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut l_all)),
+                    (&self.b.cur, 0, bytemuck::cast_slice_mut(&mut h_all)),
+                ])
+                .map_err(be)?;
+                let ls: Vec<Vec<f32>> = l_all.chunks(c.n_vocab).map(|l| l.to_vec()).collect();
+                let hs: Vec<Vec<f32>> = h_all.chunks(c.n_embd).map(|h| h.to_vec()).collect();
+                self.last_logits.copy_from_slice(&ls[n - 1]);
+                self.last_hidden.copy_from_slice(&hs[n - 1]);
+                return Ok((Vec::new(), ls, hs));
+            }
+        }
+
         let last_off = ((bt - 1) * ne) as u64;
         if want_logits || want_hidden || argmax {
             if pending_add {
@@ -1010,9 +1081,21 @@ impl NemotronHVkExec {
             rec.finish_and_read(&mut reads).map_err(be)?;
         }
         if argmax {
-            return Ok(Some(id[0]));
+            return Ok((vec![id[0]], Vec::new(), Vec::new()));
         }
-        Ok(None)
+        Ok((Vec::new(), Vec::new(), Vec::new()))
+    }
+
+    fn run_chunk(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        want_logits: bool,
+        want_hidden: bool,
+        argmax: bool,
+    ) -> Result<Option<u32>, EngineError> {
+        let (ids, _, _) = self.run_chunk_inner(tokens, pos0, want_logits, want_hidden, argmax, false)?;
+        Ok(ids.first().copied())
     }
 }
 
@@ -1093,6 +1176,69 @@ impl Executor for NemotronHVkExec {
             off = end;
         }
         Ok(())
+    }
+
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
+        if !(2..=VERIFY_MAX).contains(&tokens.len()) {
+            return Ok(None);
+        }
+        self.ensure_rec_snaps()?;
+        let (ids, _, hs) = self.run_chunk_inner(tokens, pos0, false, false, true, true)?;
+        Ok(Some((ids, hs)))
+    }
+
+    fn forward_verify_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
+        if !(2..=VERIFY_MAX).contains(&tokens.len()) {
+            return Ok(None);
+        }
+        self.ensure_rec_snaps()?;
+        let (_, ls, hs) = self.run_chunk_inner(tokens, pos0, false, false, false, true)?;
+        Ok(Some((ls, hs)))
+    }
+
+    fn restore_recurrent(&mut self) -> Result<(), EngineError> {
+        self.restore_recurrent_to(0)
+    }
+
+    fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+        let Some(snaps) = self.rec_snaps.as_ref() else {
+            return Ok(());
+        };
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        if k >= VERIFY_MAX - 1 {
+            return Err(EngineError::Unsupported(format!("Mamba2 rollback slot {k} out of range")));
+        }
+        let mut rec = self.ctx.try_begin().map_err(be)?;
+        for ((cs_snap, ss_snap), (cs, ss)) in snaps.iter().zip(self.conv_states.iter().zip(&self.ssm_states)) {
+            rec.copy_buf_region(cs_snap, k as u64 * cs.size(), cs, 0, cs.size());
+            rec.copy_buf_region(ss_snap, k as u64 * ss.size(), ss, 0, ss.size());
+        }
+        rec.finish_and_wait().map_err(be)?;
+        Ok(())
+    }
+
+    fn max_verify_drafts(&self) -> usize {
+        VERIFY_MAX - 1
+    }
+
+    fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        let cap = want_drafts.min(self.max_verify_drafts());
+        if cap == 0 || self.ensure_rec_snaps().is_err() {
+            return 0;
+        }
+        cap
     }
 
     fn prefill_chunk_tokens(&self) -> usize {

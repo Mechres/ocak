@@ -925,14 +925,36 @@ impl<'a> Recorder<'a> {
         k_conv: u32,
         batch: u32,
     ) {
+        self.mamba2_conv_snap(x, x_off, x_stride, cw, cb, state, out, channels, k_conv, batch, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mamba2_conv_snap(
+        &mut self,
+        x: &Buffer,
+        x_off: u32,
+        x_stride: u32,
+        cw: &Buffer,
+        cb: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        channels: u32,
+        k_conv: u32,
+        batch: u32,
+        snap: Option<(&Buffer, u32)>,
+    ) {
         assert!(
             (2..=9).contains(&k_conv),
             "mamba2_conv keeps at most 8 history taps (k_conv = {k_conv})"
         );
-        let pc = [channels, k_conv, batch, x_stride, x_off];
+        let (snap_buf, snap_n) = match snap {
+            Some((b, n)) if n > 0 => (b.buf, n),
+            _ => (state.buf, 0u32),
+        };
+        let pc = [channels, k_conv, batch, x_stride, x_off, snap_n];
         self.dispatch_raw(
             &self.ctx.pipelines.mamba2_conv,
-            &[x.buf, cw.buf, cb.buf, state.buf, out.buf],
+            &[x.buf, cw.buf, cb.buf, state.buf, out.buf, snap_buf],
             bytemuck::cast_slice(&pc),
             channels.div_ceil(256),
             1,
@@ -963,25 +985,60 @@ impl<'a> Recorder<'a> {
         d_state: u32,
         batch: u32,
     ) {
+        self.mamba2_scan_snap(
+            xbc, zxd, dt_b, a, d, state, y, d_inner, conv_ch, in_w, n_head, n_group, d_state, batch, None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mamba2_scan_snap(
+        &mut self,
+        xbc: &Buffer,
+        zxd: &Buffer,
+        dt_b: &Buffer,
+        a: &Buffer,
+        d: &Buffer,
+        state: &Buffer,
+        y: &Buffer,
+        d_inner: u32,
+        conv_ch: u32,
+        in_w: u32,
+        n_head: u32,
+        n_group: u32,
+        d_state: u32,
+        batch: u32,
+        snap: Option<(&Buffer, u32)>,
+    ) {
         let head_dim = d_inner / n_head;
         assert!(
             head_dim <= 64 && d_state <= 128 && d_state.is_multiple_of(4) && n_head.is_multiple_of(n_group),
             "mamba2_scan: head_dim {head_dim} > 64 or d_state {d_state} unsupported"
         );
-        let pc = [d_inner, conv_ch, in_w, n_head, n_group, d_state, head_dim, batch];
-        let (pipe, gx) = if batch < 16 || !head_dim.is_multiple_of(16) {
-            (&self.ctx.pipelines.mamba2_scan_tok, d_inner.div_ceil(8))
-        } else {
-            (&self.ctx.pipelines.mamba2_scan, d_inner / 16)
+        let (snap_buf, snap_n) = match snap {
+            Some((b, n)) if n > 0 => (b.buf, n),
+            _ => (state.buf, 0u32),
         };
-        self.dispatch_raw(
-            pipe,
-            &[xbc.buf, zxd.buf, dt_b.buf, a.buf, d.buf, state.buf, y.buf],
-            bytemuck::cast_slice(&pc),
-            gx,
-            1,
-            1,
-        );
+        if snap_n > 0 || batch < 16 || !head_dim.is_multiple_of(16) {
+            let pc = [d_inner, conv_ch, in_w, n_head, n_group, d_state, head_dim, batch, snap_n];
+            self.dispatch_raw(
+                &self.ctx.pipelines.mamba2_scan_tok,
+                &[xbc.buf, zxd.buf, dt_b.buf, a.buf, d.buf, state.buf, y.buf, snap_buf],
+                bytemuck::cast_slice(&pc),
+                d_inner.div_ceil(8),
+                1,
+                1,
+            );
+        } else {
+            let pc = [d_inner, conv_ch, in_w, n_head, n_group, d_state, head_dim, batch];
+            self.dispatch_raw(
+                &self.ctx.pipelines.mamba2_scan,
+                &[xbc.buf, zxd.buf, dt_b.buf, a.buf, d.buf, state.buf, y.buf],
+                bytemuck::cast_slice(&pc),
+                d_inner / 16,
+                1,
+                1,
+            );
+        }
     }
 
     pub fn deltanet_step(

@@ -17,6 +17,7 @@ layout(set = 0, binding = 3) readonly buffer AA { float a[]; };
 layout(set = 0, binding = 4) readonly buffer DD { float d[]; };
 layout(set = 0, binding = 5) buffer ST { float st[]; };
 layout(set = 0, binding = 6) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 7) writeonly buffer SNAP { float snap[]; };
 layout(push_constant) uniform PC {
     uint d_inner;
     uint conv_ch;
@@ -26,6 +27,7 @@ layout(push_constant) uniform PC {
     uint d_state;
     uint head_dim;
     uint batch;
+    uint snap_n;
 } pc;
 void main() {
     uint lane = gl_LocalInvocationID.x & 31u;
@@ -65,6 +67,13 @@ void main() {
         if (lane == 0u) {
             float z = zxd[t * pc.in_w + row];
             y[t * pc.d_inner + row] = (acc + Dh * xv) * (z / (1.0 + exp(-z)));
+        }
+        if (t < pc.snap_n) {
+            uint so = t * pc.d_inner * pc.d_state + sbase;
+            for (uint r = 0u; r < MAXR; r++) {
+                uint n = lane + 32u * r;
+                if (n < pc.d_state) snap[so + n] = s[r];
+            }
         }
     }
     for (uint r = 0u; r < MAXR; r++) {
