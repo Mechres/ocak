@@ -218,13 +218,22 @@ impl Qwen4HipBackend {
             Some(v) => v,
             None => {
                 let mem = crate::qwen4_exec::Qwen4Mem::from_gguf(g, 1);
-                let total = mem.map(|m| m.experts.checked_div(m.expert_layer).unwrap_or(0) as usize);
+                let total = crate::qwen4_exec::main_layers(g);
                 let auto = match (mem, ctx.mem_info().ok()) {
                     (Some(m), Some((free, _))) => {
-                        let reserve = (1536u64 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(g);
+                        let reserve = (4608u64 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(g);
                         let avail = (free as u64).saturating_sub(m.dense.saturating_add(reserve));
                         let n = (avail / m.expert_layer.max(1)) as usize;
-                        n.min(total.unwrap_or(n))
+                        let n = n.min(total.unwrap_or(n));
+                        eprintln!(
+                            "ocak: qwen4 HIP auto: free {} MiB, dense {} MiB, per-layer experts {} MiB, reserve {} MiB -> {} layers",
+                            (free as u64) >> 20,
+                            m.dense >> 20,
+                            m.expert_layer >> 20,
+                            reserve >> 20,
+                            n
+                        );
+                        n
                     }
                     _ => 16,
                 };
