@@ -342,6 +342,16 @@ impl<'a> Recorder<'a> {
         self.dispatch_raw(&self.ctx.pipelines.add, &[a.buf, b.buf], bytemuck::cast_slice(&pc), gx, gy, 1);
     }
 
+    /// Adds 1-D bias `b[b_off..b_off+n]` to each of `batch` contiguous rows of `a[a_off..]`.
+    pub fn add_bias_batch(&mut self, a: &Buffer, a_off: u64, b: &Buffer, b_off: u64, n: u32, batch: u32) {
+        if batch == 0 || n == 0 {
+            return;
+        }
+        let pc = [off_u32(a_off), off_u32(b_off), n];
+        let (gx, gy) = groups_1d(n, 256);
+        self.dispatch_raw(&self.ctx.pipelines.add, &[a.buf, b.buf], bytemuck::cast_slice(&pc), gx, gy, batch);
+    }
+
     pub fn add_scaled(&mut self, a: &Buffer, a_off: u64, b: &Buffer, b_off: u64, n: u32, scale: f32) {
         let pc = [off_u32(a_off), off_u32(b_off), n, scale.to_bits()];
         self.dispatch_raw(

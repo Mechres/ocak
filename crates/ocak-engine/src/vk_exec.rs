@@ -2344,16 +2344,14 @@ impl Executor for VkExec {
                     rec.barrier();
                 }
                 if bq.is_some() || bk.is_some() || bv.is_some() {
-                    for b in 0..slots.len() {
-                        if let Some(bias) = bq {
-                            rec.add(&self.q, (b * qd as usize) as u64, bias, 0, qd);
-                        }
-                        if let Some(bias) = bk {
-                            rec.add(&self.k, (b * kv_dim) as u64, bias, 0, wk.m);
-                        }
-                        if let Some(bias) = bv {
-                            rec.add(&self.v, (b * kv_dim) as u64, bias, 0, wv.m);
-                        }
+                    if let Some(bias) = bq {
+                        rec.add_bias_batch(&self.q, 0, bias, 0, qd, slots.len() as u32);
+                    }
+                    if let Some(bias) = bk {
+                        rec.add_bias_batch(&self.k, 0, bias, 0, wk.m, slots.len() as u32);
+                    }
+                    if let Some(bias) = bv {
+                        rec.add_bias_batch(&self.v, 0, bias, 0, wv.m, slots.len() as u32);
                     }
                     rec.barrier();
                 }
@@ -2745,9 +2743,7 @@ impl VkExec {
         }
         rec.barrier();
         if let Some(b) = &moe.gate_inp_b {
-            for t in 0..batch {
-                rec.add(&self.router_logits, (t * n_exp) as u64, b, 0, n_exp);
-            }
+            rec.add_bias_batch(&self.router_logits, 0, b, 0, n_exp, batch);
             rec.barrier();
         }
         if m.sigmoid {
@@ -3424,9 +3420,7 @@ impl VkExec {
         self.record_proj(rec, wo, oin, ooff, &self.o, batch, multi);
         rec.barrier();
         if let Some(b) = bo {
-            for t in 0..batch {
-                rec.add(&self.o, (t * wo.m) as u64, b, 0, wo.m);
-            }
+            rec.add_bias_batch(&self.o, 0, b, 0, wo.m, batch);
             rec.barrier();
         }
     }
@@ -4331,16 +4325,14 @@ impl VkExec {
                         rec.barrier();
                     }
                     if bq.is_some() || bk.is_some() || bv.is_some() {
-                        for b in 0..chunk.len() {
-                            if let Some(bias) = bq {
-                                rec.add(&self.q, (b * qd as usize) as u64, bias, 0, qd);
-                            }
-                            if let Some(bias) = bk {
-                                rec.add(&self.k, (b * kv_dim) as u64, bias, 0, wk.m);
-                            }
-                            if let Some(bias) = bv {
-                                rec.add(&self.v, (b * kv_dim) as u64, bias, 0, wv.m);
-                            }
+                        if let Some(bias) = bq {
+                            rec.add_bias_batch(&self.q, 0, bias, 0, qd, batch);
+                        }
+                        if let Some(bias) = bk {
+                            rec.add_bias_batch(&self.k, 0, bias, 0, wk.m, batch);
+                        }
+                        if let Some(bias) = bv {
+                            rec.add_bias_batch(&self.v, 0, bias, 0, wv.m, batch);
                         }
                         rec.barrier();
                     }
