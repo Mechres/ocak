@@ -432,7 +432,18 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
                             }
                         }
                     }
-                    let md = json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason, "stop_sequence": gr.stop_sequence }, "usage": { "input_tokens": gr.timings.prompt_n, "output_tokens": gr.timings.predicted_n } });
+                    let cache_read = gr.timings.cache_n.min(gr.timings.prompt_n);
+                    let uncached_in = gr.timings.prompt_n - cache_read;
+                    let md = json!({
+                        "type": "message_delta",
+                        "delta": { "stop_reason": stop_reason, "stop_sequence": gr.stop_sequence },
+                        "usage": {
+                            "input_tokens": uncached_in,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": cache_read,
+                            "output_tokens": gr.timings.predicted_n
+                        }
+                    });
                     let _ = tx.send(Ok(Event::default().event("message_delta").data(md.to_string()))).await;
                     let _ = tx
                         .send(Ok(Event::default()
@@ -496,6 +507,8 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
                 default_stop
             };
             let content = blocks;
+            let cache_read = gr.timings.cache_n.min(gr.timings.prompt_n);
+            let uncached_in = gr.timings.prompt_n - cache_read;
             Json(json!({
                 "id": msg_id,
                 "type": "message",
@@ -504,7 +517,12 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
                 "content": content,
                 "stop_reason": stop_reason,
                 "stop_sequence": gr.stop_sequence,
-                "usage": { "input_tokens": gr.timings.prompt_n, "output_tokens": gr.timings.predicted_n }
+                "usage": {
+                    "input_tokens": uncached_in,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": cache_read,
+                    "output_tokens": gr.timings.predicted_n
+                }
             }))
             .into_response()
         }

@@ -669,7 +669,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                         "usage": {
                             "prompt_tokens": gr.timings.prompt_n,
                             "completion_tokens": gr.timings.predicted_n,
-                            "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n
+                            "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n,
+                            "prompt_tokens_details": {
+                                "cached_tokens": gr.timings.cache_n.min(gr.timings.prompt_n)
+                            }
                         }
                     });
                     let _ = tx.send(Ok(Event::default().data(usage_chunk.to_string()))).await;
@@ -780,7 +783,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         "usage": {
             "prompt_tokens": prompt_n,
             "completion_tokens": completion_n,
-            "total_tokens": prompt_n + completion_n
+            "total_tokens": prompt_n + completion_n,
+            "prompt_tokens_details": {
+                "cached_tokens": gr.timings.cache_n.min(prompt_n)
+            }
         },
         "timings": gr.timings
     }))
@@ -921,7 +927,10 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
             "usage": {
                 "prompt_tokens": gr.timings.prompt_n,
                 "completion_tokens": gr.timings.predicted_n,
-                "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n
+                "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n,
+                "prompt_tokens_details": {
+                    "cached_tokens": gr.timings.cache_n.min(gr.timings.prompt_n)
+                }
             },
             "timings": gr.timings
         }))
