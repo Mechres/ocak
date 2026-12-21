@@ -508,18 +508,27 @@ impl NativeEngine {
             n_pages = pages;
             max_ctx = ctx;
         }
+        #[cfg(feature = "vulkan")]
+        let vk_kv_hadamard =
+            matches!(opts.backend, BackendKind::Vulkan) && matches!(ocak_vk::kv_mode(), ocak_vk::KvMode::HQ4 | ocak_vk::KvMode::HK8V4);
+        #[cfg(not(feature = "vulkan"))]
+        let vk_kv_hadamard = false;
         let kv_format = if matches!(opts.backend, BackendKind::CpuAvx2) && generic {
             "f32"
         } else if kv_gtt {
-            match kv_pair_words {
-                10 => "q4-gtt",
-                14 => "k8v4-gtt",
+            match (kv_pair_words, vk_kv_hadamard) {
+                (10, true) => "hq4-gtt",
+                (10, false) => "q4-gtt",
+                (14, true) => "hk8v4-gtt",
+                (14, false) => "k8v4-gtt",
                 _ => "q8-gtt",
             }
         } else if kv_q8 {
-            match kv_pair_words {
-                10 => "q4",
-                14 => "k8v4",
+            match (kv_pair_words, vk_kv_hadamard) {
+                (10, true) => "hq4",
+                (10, false) => "q4",
+                (14, true) => "hk8v4",
+                (14, false) => "k8v4",
                 _ => "q8",
             }
         } else if cfg.arch == "xing4_0" {

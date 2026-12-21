@@ -711,9 +711,15 @@ impl<'a> Recorder<'a> {
             head_dim > 0 && kv_dim.is_multiple_of(head_dim),
             "kv_dim {kv_dim} is not a multiple of head_dim {head_dim}"
         );
-        if let Some(bs) = kv_hadamard_bs(head_dim) {
+        let hk = kv_hadamard_k_bs(head_dim);
+        let hv = kv_hadamard_v_bs(head_dim);
+        if let Some(bs) = hk {
             self.hadamard(k, k_off, None, k, k_off, kv_dim, bs, batch, false, None);
+        }
+        if let Some(bs) = hv {
             self.hadamard(v, v_off, None, v, v_off, kv_dim, bs, batch, false, None);
+        }
+        if hk.is_some() || hv.is_some() {
             self.dep_barrier();
         }
         let pc = [
@@ -837,7 +843,7 @@ impl<'a> Recorder<'a> {
             n_splits,
             scratch_off,
         ];
-        if let Some(bs) = kv_hadamard_bs(head_dim) {
+        if let Some(bs) = kv_hadamard_k_bs(head_dim) {
             self.hadamard(q, 0, None, q, 0, n_heads * head_dim, bs, batch, false, None);
             self.dep_barrier();
         }
@@ -868,7 +874,7 @@ impl<'a> Recorder<'a> {
                 );
             }
         }
-        if let Some(bs) = kv_hadamard_bs(head_dim) {
+        if let Some(bs) = kv_hadamard_v_bs(head_dim) {
             self.dep_barrier();
             self.hadamard(out, 0, None, out, 0, n_heads * head_dim, bs, batch, true, None);
         }
@@ -1000,7 +1006,7 @@ impl<'a> Recorder<'a> {
             self.attn_vis_end,
             self.attn_softcap.to_bits(),
         ];
-        if let Some(bs) = kv_hadamard_bs(head_dim) {
+        if let Some(bs) = kv_hadamard_k_bs(head_dim) {
             self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
             self.dep_barrier();
         }
@@ -1012,7 +1018,7 @@ impl<'a> Recorder<'a> {
             batch.div_ceil(rows / group),
             1,
         );
-        if let Some(bs) = kv_hadamard_bs(head_dim) {
+        if let Some(bs) = kv_hadamard_v_bs(head_dim) {
             self.dep_barrier();
             self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, batch, true, None);
         }
@@ -1056,7 +1062,7 @@ impl<'a> Recorder<'a> {
         } else {
             &self.ctx.pipelines.attention
         };
-        if let Some(bs) = kv_hadamard_bs(head_dim) {
+        if let Some(bs) = kv_hadamard_k_bs(head_dim) {
             self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
             self.dep_barrier();
         }
@@ -1068,7 +1074,7 @@ impl<'a> Recorder<'a> {
             batch,
             1,
         );
-        if let Some(bs) = kv_hadamard_bs(head_dim) {
+        if let Some(bs) = kv_hadamard_v_bs(head_dim) {
             self.dep_barrier();
             self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, batch, true, None);
         }
@@ -1107,7 +1113,7 @@ impl<'a> Recorder<'a> {
             self.attn_softcap.to_bits(),
             self.attn_vis_end,
         ];
-        if let Some(bs) = kv_hadamard_bs(head_dim) {
+        if let Some(bs) = kv_hadamard_k_bs(head_dim) {
             self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
             self.dep_barrier();
         }
@@ -1119,7 +1125,7 @@ impl<'a> Recorder<'a> {
             batch,
             1,
         );
-        if let Some(bs) = kv_hadamard_bs(head_dim) {
+        if let Some(bs) = kv_hadamard_v_bs(head_dim) {
             self.dep_barrier();
             self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, batch, true, None);
         }
@@ -1154,7 +1160,7 @@ impl<'a> Recorder<'a> {
         let chunk = if gqa { attn_gqa_chunk(n_t) } else { attn_split_chunk(n_t) };
         let max_split_bytes = n_heads as u64 * n_t.div_ceil(chunk) as u64 * (head_dim as u64 + 2) * 4;
         if !self.attn_split || n_t <= attn_split_min_tokens() || max_split_bytes > self.ctx.attn_scratch_bytes || pos < self.attn_vis_end {
-            if let Some(bs) = kv_hadamard_bs(head_dim) {
+            if let Some(bs) = kv_hadamard_k_bs(head_dim) {
                 self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, 1, false, None);
                 self.dep_barrier();
             }
@@ -1184,7 +1190,7 @@ impl<'a> Recorder<'a> {
                 1,
                 1,
             );
-            if let Some(bs) = kv_hadamard_bs(head_dim) {
+            if let Some(bs) = kv_hadamard_v_bs(head_dim) {
                 self.dep_barrier();
                 self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, 1, true, None);
             }
@@ -1229,7 +1235,7 @@ impl<'a> Recorder<'a> {
         let scratch_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes;
         let scratch = self.ctx.attn_scratch;
-        if let Some(bs) = kv_hadamard_bs(head_dim) {
+        if let Some(bs) = kv_hadamard_k_bs(head_dim) {
             self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, 1, false, None);
             self.dep_barrier();
         }
@@ -1279,7 +1285,7 @@ impl<'a> Recorder<'a> {
             head_dim.div_ceil(128),
             1,
         );
-        if let Some(bs) = kv_hadamard_bs(head_dim) {
+        if let Some(bs) = kv_hadamard_v_bs(head_dim) {
             self.dep_barrier();
             self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, 1, true, None);
         }

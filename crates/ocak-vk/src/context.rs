@@ -192,11 +192,13 @@ pub(crate) fn attn_split_chunk(n_t: u32) -> u32 {
 
 /// Layout of the paged KV cache (`OCAK_KV_QUANT`): `q8` (default) stores K and V as 8-bit blocks, `k8v4` keeps K 8-bit
 /// and stores V as 4-bit blocks, `q4` stores both 4-bit, `hq4` applies a normalized Walsh-Hadamard rotation per head
-/// before 4-bit quantization (same 1.8x VRAM savings as `q4` with much lower outlier quantization error).
+/// to K and V before 4-bit quantization (same 1.8x VRAM savings as `q4` with 2.5-3.0x lower KL), and `hk8v4` rotates
+/// V before 4-bit quantization while keeping K 8-bit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KvMode {
     Q8,
     K8V4,
+    HK8V4,
     Q4,
     HQ4,
 }
@@ -211,20 +213,16 @@ pub fn kv_mode() -> KvMode {
             Some("q4") => KvMode::Q4,
             Some("hq4") => KvMode::HQ4,
             Some("k8v4") => KvMode::K8V4,
+            Some("hk8v4") => KvMode::HK8V4,
             Some(other) => {
-                eprintln!("ocak: OCAK_KV_QUANT={other} is not q8, k8v4, q4 or hq4; using q8");
+                eprintln!("ocak: OCAK_KV_QUANT={other} is not q8, k8v4, hk8v4, q4 or hq4; using q8");
                 KvMode::Q8
             }
         },
     )
 }
 
-/// Hadamard rotation block size for `OCAK_KV_QUANT=hq4` (`None` when Hadamard KV is off or `head_dim` is not a
-/// multiple of 32). Uses full-head WHT when `head_dim` is a power of two <= 1024 (64, 128, 256, 512), else 32.
-pub fn kv_hadamard_bs(head_dim: u32) -> Option<u32> {
-    if kv_mode() != KvMode::HQ4 {
-        return None;
-    }
+fn hadamard_block_for(head_dim: u32) -> Option<u32> {
     if head_dim.is_power_of_two() && (32..=1024).contains(&head_dim) {
         Some(head_dim)
     } else if head_dim.is_multiple_of(32) {
@@ -232,6 +230,18 @@ pub fn kv_hadamard_bs(head_dim: u32) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Hadamard rotation block size for the K/Q plane (`OCAK_KV_QUANT=hq4`).
+pub fn kv_hadamard_k_bs(head_dim: u32) -> Option<u32> {
+    (kv_mode() == KvMode::HQ4).then(|| hadamard_block_for(head_dim)).flatten()
+}
+
+/// Hadamard rotation block size for the V/output plane (`OCAK_KV_QUANT=hq4` or `hk8v4`).
+pub fn kv_hadamard_v_bs(head_dim: u32) -> Option<u32> {
+    matches!(kv_mode(), KvMode::HQ4 | KvMode::HK8V4)
+        .then(|| hadamard_block_for(head_dim))
+        .flatten()
 }
 
 /// u32 words per 32-value block of the K plane / the V plane: 8 int8 data words + 1 f32 scale (Q8), or 4 words of 8

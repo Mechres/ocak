@@ -8,7 +8,7 @@ macro_rules! kv_spv {
     ($n:literal) => {
         match crate::kv_mode() {
             crate::KvMode::Q8 => &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, ".spv"))[..],
-            crate::KvMode::K8V4 => &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, "_v4.spv"))[..],
+            crate::KvMode::K8V4 | crate::KvMode::HK8V4 => &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, "_v4.spv"))[..],
             crate::KvMode::Q4 | crate::KvMode::HQ4 => &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, "_q4.spv"))[..],
         }
     };
