@@ -127,7 +127,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_PREFILL_Q256=1` | off | Coarser int8 activation scales in prefill (one per 256 values): a few % faster, slightly less accurate. |
 | `OCAK_MMQ=0` | on | Disable the int8 prefill matmuls (use fp16 tiles). |
 | `OCAK_QMV_INT8=0` | on | Disable the int8 decode matvecs (K-quants, IQ formats, NVFP4, PTQ1_0, Q8_0, Q5_0, Q4_0). |
-| `OCAK_QMMT_MIN` | 32 | Smallest batch that uses tiled matmuls. |
+| `OCAK_QMMT_MIN` | 16 | Smallest batch that uses tiled matmuls. |
 | `OCAK_QMM_TN16` | auto (RDNA3+) | Dense int8 prefill GEMM tile width for non-`HAS_MIN` formats: `1` uses wider `TN=16` (`BN=256`, faster on AMD RDNA3/4), `0` keeps `TN=8` (`BN=128`, avoids VGPR spills on RDNA2). |
 | `OCAK_QMM_SPLITK` | 160 | Split-K workgroup target for small-`m` tiled int8 matmuls. |
 | `OCAK_IDX_SLICE` | 128 | Qwen4 `idx_score` scratch slice size in token rows (clamped `16..=16384`), bounding long-context score scratch to ~17 MiB at 128k. |
