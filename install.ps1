@@ -101,7 +101,12 @@ function Install-Ocak {
     Write-Host '  ocak pull unsloth/Qwen3-4B-GGUF      # download a model into %USERPROFILE%\models'
     Write-Host '  ocak chat Qwen3-4B                   # chat in the terminal'
     Write-Host '  ocakd --max-ctx 32768                # start the server (web UI at http://127.0.0.1:8090/ui)'
-    Write-Host '  ocak connect claude                  # use it from Claude Code (also: opencode, pi)'
+    # `ocak connect` arrived after v0.14.0: only suggest it when the installed build has it.
+    & (Join-Path $installDir 'ocak.exe') connect --help *> $null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host '  ocak connect claude                  # use it from Claude Code (also: opencode, pi)'
+    }
+    $global:LASTEXITCODE = 0
 }
 
 Install-Ocak

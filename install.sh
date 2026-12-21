@@ -99,4 +99,6 @@ say "  ocak hw                              # check that your GPU is found"
 say "  ocak pull unsloth/Qwen3-4B-GGUF      # download a model into ~/models"
 say "  ocak chat Qwen3-4B                   # chat in the terminal"
 say "  ocakd --max-ctx 32768                # start the server (web UI at http://127.0.0.1:8090/ui)"
-say "  ocak connect claude                  # use it from Claude Code (also: opencode, pi)"
+if "$INSTALL_DIR/ocak" connect --help >/dev/null 2>&1; then
+    say "  ocak connect claude                  # use it from Claude Code (also: opencode, pi)"
+fi
