@@ -113,6 +113,7 @@ pub fn supported(ty: GgmlType) -> bool {
                 | GgmlType::IQ3S
                 | GgmlType::Q4_1
                 | GgmlType::Q5_1
+                | GgmlType::MXFP4
                 | GgmlType::NVFP4
                 | GgmlType::PTQ1_0
                 | GgmlType::IQ1S
@@ -861,6 +862,38 @@ mod avx2 {
         })
     }
 
+    fn e8m0_half_table() -> &'static [f32; 256] {
+        static T: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+        T.get_or_init(|| {
+            let mut t = [0f32; 256];
+            for (i, v) in t.iter_mut().enumerate() {
+                *v = ocak_gguf::quant::e8m0_to_fp32_half(i as u8);
+            }
+            t
+        })
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_mxfp4(w: &[u8], a: &Q8Act) -> f32 {
+        let kv = ocak_gguf::iq_tables::KVALUES_FP4;
+        let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(kv.as_ptr() as *const __m128i));
+        let mask = _mm_set1_epi8(0x0F);
+        let tbl = e8m0_half_table();
+        let mut acc = _mm256_setzero_ps();
+        for (b, blk) in w.chunks_exact(17).enumerate() {
+            let q = _mm_loadu_si128(blk.as_ptr().add(1) as *const __m128i);
+            let lo = _mm_and_si128(q, mask);
+            let hi = _mm_and_si128(_mm_srli_epi16::<4>(q), mask);
+            let idx = _mm256_set_m128i(hi, lo);
+            let wv = _mm256_shuffle_epi8(lut, idx);
+            let xv = ld(a.qs.as_ptr().add(b * 32) as *const u8);
+            let p = _mm256_cvtepi32_ps(dot_i8_i8(wv, xv));
+            let d = tbl[blk[0] as usize] * a.d[b];
+            acc = _mm256_fmadd_ps(p, _mm256_set1_ps(d), acc);
+        }
+        hsum_ps(acc)
+    }
+
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_nvfp4(w: &[u8], a: &Q8Act) -> f32 {
         let kv = ocak_gguf::iq_tables::KVALUES_FP4;
@@ -1491,6 +1524,7 @@ pub fn row_dot_q8(ty: GgmlType, w: &[u8], a: &Q8Act) -> f32 {
             GgmlType::IQ3S => avx2::dot_iq3s(w, a),
             GgmlType::Q4_1 => avx2::dot_q4_1(w, a),
             GgmlType::Q5_1 => avx2::dot_q5_1(w, a),
+            GgmlType::MXFP4 => avx2::dot_mxfp4(w, a),
             GgmlType::NVFP4 => avx2::dot_nvfp4(w, a),
             GgmlType::PTQ1_0 => avx2::dot_ptq1_0(w, a),
             GgmlType::IQ1S => avx2::dot_iq1s(w, a),

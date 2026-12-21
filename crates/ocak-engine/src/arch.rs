@@ -115,6 +115,8 @@ pub struct ArchSpec {
     pub post_norm_eps: f32,
     /// Logits are multiplied by `{arch}.logit_scale` before the soft-cap (`muse-glimmer`; folded into the final norm).
     pub logit_scale: bool,
+    /// Clamped SwiGLU MoE activation (`gpt-oss`: `alpha = 1.702`, `limit = 7.0`).
+    pub swiglu_oai: bool,
 }
 
 impl ArchSpec {
@@ -154,6 +156,7 @@ impl ArchSpec {
             embd_rms_norm: false,
             post_norm_eps: 0.0,
             logit_scale: false,
+            swiglu_oai: false,
         }
     }
 }
@@ -361,6 +364,17 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         custom_exec: true,
         hip_supported: false,
         ..ArchSpec::base("nemotron_h_moe")
+    },
+    ArchSpec {
+        // OpenAI gpt-oss (20B / 120B): alternating SWA(128) + full attention with per-head attention sinks,
+        // YaRN RoPE, Q/K/V/O/router/expert biases, and MXFP4 MoE with clamped SwiGLU (alpha=1.702, limit=7.0).
+        layout: LayerLayout::PeriodicSwa,
+        moe: MoeStyle::Softmax,
+        ffn_norm_suffix: "post_attention_norm.weight",
+        swiglu_oai: true,
+        hip_supported: false,
+        moe_vram_reserve_mb: 1536,
+        ..ArchSpec::base("gpt-oss")
     },
 ];
 

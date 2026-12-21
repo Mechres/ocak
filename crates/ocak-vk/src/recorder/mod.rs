@@ -25,6 +25,8 @@ pub struct Recorder<'a> {
     pub(crate) attn_softcap: f32,
     /// See `set_attn_vis_end` (0 = causal).
     pub(crate) attn_vis_end: u32,
+    /// Optional per-query-head attention sink logits `[n_heads]` (`gpt-oss`).
+    pub(crate) attn_sinks: Option<vk::Buffer>,
     /// Copy-queue point the next submission of this recording waits for, and main point it signals (0: none).
     pub(crate) sync_wait: u64,
     pub(crate) sync_signal: u64,

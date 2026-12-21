@@ -450,6 +450,45 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Clamped SwiGLU (`gpt-oss`): `out = (x / (1 + exp(-alpha * x))) * (y + 1)` with `x = min(gate, limit)`, `y = clamp(up, -limit, limit)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu_oai(
+        &mut self,
+        gate: &Buffer,
+        g_off: u64,
+        up: &Buffer,
+        u_off: u64,
+        out: &Buffer,
+        o_off: u64,
+        n: u32,
+        alpha: f32,
+        limit: f32,
+    ) {
+        let pc = [off_u32(g_off), off_u32(u_off), off_u32(o_off), n, alpha.to_bits(), limit.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.swiglu_oai,
+            &[gate.buf, up.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// Add per-expert bias: `y[y_off + s * m + col] += bias[ids[slot_base + s] * m + col]` for `s in 0..count`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_bias_id(&mut self, y: &Buffer, y_off: u64, bias: &Buffer, ids: &Buffer, slot_base: u32, count: u32, m: u32) {
+        let pc = [off_u32(y_off), slot_base, m];
+        self.dispatch_raw(
+            &self.ctx.pipelines.add_bias_id,
+            &[y.buf, bias.buf, ids.buf],
+            bytemuck::cast_slice(&pc),
+            m.div_ceil(256),
+            count,
+            1,
+        );
+    }
+
     /// Gated GELU (tanh form): `out = gelu(gate) * up`.
     pub fn geglu(&mut self, gate: &Buffer, g_off: u64, up: &Buffer, u_off: u64, out: &Buffer, o_off: u64, n: u32) {
         let pc = [off_u32(g_off), off_u32(u_off), off_u32(o_off), n];

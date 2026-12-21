@@ -350,6 +350,23 @@ void dqi8(uint rb, uint k0, out uint q0, out uint q1, out float d, out float m) 
     uint c = neg ? 0x09090909u : 0x07070707u;
     q0 = sub_bytes(TBL(8592u + 2u * gidx), c);
     q1 = sub_bytes(TBL(8592u + 2u * gidx + 1u), c);
+#elif defined(MXFP4)
+    // 17-byte blocks of 32: E8M0 exponent byte + 16 nibble bytes (low = 0..15, high = 16..31).
+    uint b = rb + (k0 >> 5) * 17u;
+    uint l = k0 & 31u;
+    uint e = uint(w[b]);
+    d = uintBitsToFloat((e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u));
+    m = 0.0;
+    uint qo = b + 1u + (l & 15u);
+    uint sh = (l >> 4) * 4u;
+    int v[8];
+    for (uint i = 0u; i < 8u; i++) {
+        uint q = (uint(w[qo + i]) >> sh) & 0xFu;
+        int mag = int((0xC8643210u >> (4u * (q & 7u))) & 0xFu);   // {0,1,2,3,4,6,8,12}
+        v[i] = (q >= 8u) ? -mag : mag;
+    }
+    q0 = pack4(v[0], v[1], v[2], v[3]);
+    q1 = pack4(v[4], v[5], v[6], v[7]);
 #elif defined(NVFP4)
     // 36-byte blocks of 64: 4 UE4M3 scales (one per 16) + E2M1 nibbles. E2M1 magnitudes are
     // {0, .5, 1, 1.5, 2, 3, 4, 6}: exact as integers {0, 1, 2, 3, 4, 6, 8, 12} with d = scale / 2.
@@ -404,11 +421,11 @@ void dqi8(uint rb, uint k0, out uint q0, out uint q1, out float d, out float m) 
 // dqi32(rb, blk, q, dm): whole 32-weight block `blk` of the row at rb for the decode matvec:
 // weights = d_h * q[i] - m_h with h = i / 4 (16-weight halves), dm = (d0, d1, m0, m1).
 // One address / scale computation and a few wide loads per block (decode is instruction-bound).
-#if defined(IQ2_XXS) || defined(IQ2_XS) || defined(IQ2_S) || defined(IQ3_XXS) || defined(IQ3_S) || defined(IQ1_S) || defined(IQ1_M) || defined(Q4_K) || defined(Q5_K) || defined(Q6_K) || defined(Q2_K) || defined(Q3_K) || defined(IQ4_XS) || defined(IQ4_NL) || defined(NVFP4) || defined(PTQ1_0) || defined(Q8_0) || defined(Q5_0) || defined(Q4_0) || defined(Q5_1)
+#if defined(IQ2_XXS) || defined(IQ2_XS) || defined(IQ2_S) || defined(IQ3_XXS) || defined(IQ3_S) || defined(IQ1_S) || defined(IQ1_M) || defined(Q4_K) || defined(Q5_K) || defined(Q6_K) || defined(Q2_K) || defined(Q3_K) || defined(IQ4_XS) || defined(IQ4_NL) || defined(MXFP4) || defined(NVFP4) || defined(PTQ1_0) || defined(Q8_0) || defined(Q5_0) || defined(Q4_0) || defined(Q5_1)
 #define HAS_DQI32
 // 1 -> 4 bytes expansion helpers
 uint byte_of(uint w4, uint i) { return (w4 >> (8u * i)) & 0xFFu; }
-#ifdef NVFP4
+#if defined(NVFP4) || defined(MXFP4)
 uint nvfp4_pack4(uint ww, uint sh) {
     uint n0 = (ww >> sh) & 0xFu;
     int m0 = int((0xC8643210u >> (4u * (n0 & 7u))) & 0xFu);
@@ -789,6 +806,18 @@ void dqi32(uint rb, uint blk, out uint q[8], out vec4 dm) {
                       int(TBL(1920u + ((ww >> 16) & 0xFu))), int(TBL(1920u + ((ww >> 24) & 0xFu))));
         q[wv + 4u] = pack4(int(TBL(1920u + ((ww >> 4) & 0xFu))), int(TBL(1920u + ((ww >> 12) & 0xFu))),
                            int(TBL(1920u + ((ww >> 20) & 0xFu))), int(TBL(1920u + (ww >> 28))));
+    }
+    dm = vec4(d, d, 0.0, 0.0);
+#elif defined(MXFP4)
+    // 17-byte blocks of 32: 1 E8M0 scale + 16 nibble bytes (low = 0..15, high = 16..31).
+    uint b = rb + blk * 17u;
+    uint e = uint(w[b]);
+    float d = uintBitsToFloat((e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u));
+    uint qo = b + 1u;
+    for (uint wv = 0u; wv < 4u; wv++) {
+        uint ww = bytes4(qo + 4u * wv);
+        q[wv]      = nvfp4_pack4(ww, 0u);
+        q[wv + 4u] = nvfp4_pack4(ww, 4u);
     }
     dm = vec4(d, d, 0.0, 0.0);
 #elif defined(NVFP4)

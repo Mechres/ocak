@@ -220,10 +220,17 @@ impl GgmlType {
                 | IQ1M
                 | IQ4NL
                 | IQ4XS
+                | MXFP4
                 | NVFP4
                 | PTQ1_0
         )
     }
+}
+
+#[inline]
+pub fn e8m0_to_fp32_half(x: u8) -> f32 {
+    let bits: u32 = if x < 2 { 0x0020_0000u32 << x } else { ((x - 1) as u32) << 23 };
+    f32::from_bits(bits)
 }
 
 #[inline]
@@ -859,6 +866,19 @@ pub fn dequantize_row(t: GgmlType, src: &[u8], dst: &mut [f32], n: usize) {
                             out += 1;
                         }
                     }
+                }
+            }
+        }
+        MXFP4 => {
+            use crate::iq_tables::KVALUES_FP4;
+            for (bi, b) in src.chunks_exact(17).take(n / 32).enumerate() {
+                let d = e8m0_to_fp32_half(b[0]);
+                let qs = &b[1..17];
+                let out = bi * 32;
+                for j in 0..16 {
+                    let qv = qs[j];
+                    dst[out + j] = KVALUES_FP4[(qv & 0xF) as usize] as f32 * d;
+                    dst[out + 16 + j] = KVALUES_FP4[(qv >> 4) as usize] as f32 * d;
                 }
             }
         }

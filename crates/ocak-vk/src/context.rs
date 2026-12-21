@@ -1236,6 +1236,7 @@ impl VkContext {
             flash_attn: true,
             attn_softcap: 0.0,
             attn_vis_end: 0,
+            attn_sinks: None,
             sync_wait: 0,
             sync_signal: 0,
         })

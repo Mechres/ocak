@@ -100,6 +100,19 @@ impl<'a> Recorder<'a> {
             WType::IQ4XS => (&self.ctx.pipelines.qmv_iq4_xs, true),
             WType::NVFP4 => (&self.ctx.pipelines.qmv_nvfp4, false),
             WType::PTQ1_0 => (&self.ctx.pipelines.qmv_ptq1_0, false),
+            WType::MXFP4 => {
+                let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
+                let p = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
+                self.dispatch_raw(
+                    p,
+                    &[w.buf, x.buf, y.buf, self.ctx.iq_buf],
+                    bytemuck::cast_slice(&pc),
+                    m.div_ceil(4),
+                    1,
+                    1,
+                );
+                return;
+            }
         };
         if needs_iq {
             self.dispatch_raw(pipe, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, 1, 1);

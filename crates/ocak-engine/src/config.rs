@@ -546,6 +546,8 @@ impl ModelConfig {
                 }
                 let period = if arch == "gemma2" {
                     2
+                } else if arch == "gpt-oss" {
+                    g.arch_u64("attention.sliding_window_pattern").unwrap_or(2) as usize
                 } else {
                     g.arch_u64("attention.sliding_window_pattern").unwrap_or(6) as usize
                 };

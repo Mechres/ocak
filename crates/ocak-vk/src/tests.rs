@@ -78,6 +78,11 @@ fn rand_weights(ty: WType, k: usize, m: usize, rng: &mut Lcg) -> Vec<u8> {
                 }
             }
         }
+        WType::MXFP4 => {
+            for blk in v.chunks_exact_mut(bb) {
+                blk[0] = 120 + ((rng.next() as u8) & 15);
+            }
+        }
         WType::NVFP4 => {
             for blk in v.chunks_exact_mut(bb) {
                 for s in 0..4 {
@@ -125,6 +130,7 @@ fn vk_qmv_all_types_match_cpu() {
         WType::IQ1M,
         WType::IQ4NL,
         WType::IQ4XS,
+        WType::MXFP4,
         WType::NVFP4,
         WType::PTQ1_0,
     ] {
@@ -2557,6 +2563,7 @@ fn vk_qmm_matches_qmv() {
         WType::IQ1M,
         WType::IQ4NL,
         WType::IQ4XS,
+        WType::MXFP4,
         WType::NVFP4,
     ] {
         let rb = wt.row_bytes(k as u32) as usize;

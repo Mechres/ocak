@@ -124,6 +124,8 @@ enum VkMixer {
         bq: Option<Buffer>,
         bk: Option<Buffer>,
         bv: Option<Buffer>,
+        bo: Option<Buffer>,
+        attn_sinks: Option<Buffer>,
         q_norm: Option<Buffer>,
         k_norm: Option<Buffer>,
         gated_q: bool,
@@ -173,6 +175,12 @@ struct VkMoe {
     /// Gemma 4's extra pieces (fused gate/up experts, norms, scales); None for Qwen3-MoE / MiniCPM5 MoE.
     g4: Option<VkG4Moe>,
     router: WeightBuf,
+    /// Optional router bias (`blk.{i}.ffn_gate_inp.bias`, `gpt-oss`).
+    gate_inp_b: Option<Buffer>,
+    /// Optional per-expert biases (`blk.{i}.ffn_{gate,up,down}_exps.bias`, `[m, n_expert]`, `gpt-oss`).
+    gate_exps_b: Option<Buffer>,
+    up_exps_b: Option<Buffer>,
+    down_exps_b: Option<Buffer>,
     /// Optional sigmoid router selection bias (`blk.{i}.exp_probs_b.bias`, MiniCPM5 MoE).
     exp_probs_b: Option<Buffer>,
     /// Optional shared expert `[gate, up, down]` (`ffn_{gate,up,down}_shexp.weight`, MiniCPM5 / GLM-4 MoE / Qwen3.5 MoE).
@@ -955,6 +963,8 @@ impl VkExec {
                         } else {
                             None
                         },
+                        bo: None,
+                        attn_sinks: None,
                         q_norm: if q_norm.is_some() {
                             Some(upload_f32(&ctx, &g, &p("attn_q_norm.weight"))?)
                         } else {
@@ -1032,6 +1042,8 @@ impl VkExec {
                         bq: b("attn_q.bias")?,
                         bk: b("attn_k.bias")?,
                         bv: b("attn_v.bias")?,
+                        bo: b("attn_output.bias")?,
+                        attn_sinks: b("attn_sinks.weight")?,
                         q_norm: if qk_norm {
                             // A non-default attention scale is folded into the query norm (see `ModelConfig::attn_scale`).
                             let mult = cfg.attn_scale.map_or(1.0, |sc| sc * (head_dim as f32).sqrt());
@@ -1152,6 +1164,10 @@ impl VkExec {
                             post2: upload_f32(&ctx, &g, &p("post_ffw_norm_2.weight"))?,
                         }),
                         router: upload_weight_p(&ctx, &g, layer_gtt, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?,
+                        gate_inp_b: None,
+                        gate_exps_b: None,
+                        up_exps_b: None,
+                        down_exps_b: None,
                         exp_probs_b: None,
                         shexp: None,
                         shexp_gate_inp: None,
@@ -1195,6 +1211,22 @@ impl VkExec {
                 } else {
                     None
                 };
+                let gate_inp_b = g
+                    .tensor(&p("ffn_gate_inp.bias"))
+                    .map(|_| upload_f32(&ctx, &g, &p("ffn_gate_inp.bias")))
+                    .transpose()?;
+                let gate_exps_b = g
+                    .tensor(&p("ffn_gate_exps.bias"))
+                    .map(|_| upload_f32(&ctx, &g, &p("ffn_gate_exps.bias")))
+                    .transpose()?;
+                let up_exps_b = g
+                    .tensor(&p("ffn_up_exps.bias"))
+                    .map(|_| upload_f32(&ctx, &g, &p("ffn_up_exps.bias")))
+                    .transpose()?;
+                let down_exps_b = g
+                    .tensor(&p("ffn_down_exps.bias"))
+                    .map(|_| upload_f32(&ctx, &g, &p("ffn_down_exps.bias")))
+                    .transpose()?;
                 (
                     gate,
                     up,
@@ -1202,6 +1234,10 @@ impl VkExec {
                     Some(VkMoe {
                         g4: None,
                         router,
+                        gate_inp_b,
+                        gate_exps_b,
+                        up_exps_b,
+                        down_exps_b,
                         exp_probs_b,
                         shexp,
                         shexp_gate_inp,
@@ -2269,6 +2305,8 @@ impl Executor for VkExec {
                 bq,
                 bk,
                 bv,
+                bo,
+                attn_sinks,
                 q_norm,
                 k_norm,
                 gated_q,
@@ -2367,6 +2405,7 @@ impl Executor for VkExec {
                     );
                 }
                 rec.barrier();
+                rec.set_attn_sinks(attn_sinks.as_ref());
                 for (b, s) in slots.iter().enumerate() {
                     rec.attention_swa(
                         &self.q,
@@ -2384,8 +2423,17 @@ impl Executor for VkExec {
                         *sliding_window,
                     );
                 }
+                rec.set_attn_sinks(None);
                 rec.barrier();
-                self.record_attn_out(&mut rec, wo, *gated_q || attn_gate_w.is_some(), head_gate_w.is_some(), batch, true);
+                self.record_attn_out(
+                    &mut rec,
+                    wo,
+                    bo.as_ref(),
+                    *gated_q || attn_gate_w.is_some(),
+                    head_gate_w.is_some(),
+                    batch,
+                    true,
+                );
             }
             self.record_layer_tail(&mut rec, li, slots.len(), true, None, LastLayer::Norm(&self.xn));
         }
@@ -2696,6 +2744,12 @@ impl VkExec {
             );
         }
         rec.barrier();
+        if let Some(b) = &moe.gate_inp_b {
+            for t in 0..batch {
+                rec.add(&self.router_logits, (t * n_exp) as u64, b, 0, n_exp);
+            }
+            rec.barrier();
+        }
         if m.sigmoid {
             let (bias_buf, has_bias) = match &moe.exp_probs_b {
                 Some(b) => (b, true),
@@ -2803,7 +2857,21 @@ impl VkExec {
                 }
                 rec.barrier();
                 let a_off = (t0 * n_used * n_ffe) as u64;
-                rec.swiglu(&self.gate, a_off, &self.up, a_off, &self.act, a_off, (t1 - t0) * n_used * n_ffe);
+                let gcnt = (t1 - t0) * n_used;
+                if moe.gate_exps_b.is_some() || moe.up_exps_b.is_some() {
+                    if let Some(gb) = &moe.gate_exps_b {
+                        rec.add_bias_id(&self.gate, a_off, gb, &self.top_ids, t0 * n_used, gcnt, n_ffe);
+                    }
+                    if let Some(ub) = &moe.up_exps_b {
+                        rec.add_bias_id(&self.up, a_off, ub, &self.top_ids, t0 * n_used, gcnt, n_ffe);
+                    }
+                    rec.barrier();
+                }
+                if self.cfg.spec().swiglu_oai {
+                    rec.swiglu_oai(&self.gate, a_off, &self.up, a_off, &self.act, a_off, gcnt * n_ffe, 1.702, 7.0);
+                } else {
+                    rec.swiglu(&self.gate, a_off, &self.up, a_off, &self.act, a_off, gcnt * n_ffe);
+                }
                 rec.barrier();
                 for t in t0..t1 {
                     let (a_off, tmp_off) = ((t * n_used * n_ffe) as u64, (t * n_used * ne) as u64);
@@ -2824,6 +2892,10 @@ impl VkExec {
                     );
                 }
                 rec.barrier();
+                if let Some(db) = &moe.down_exps_b {
+                    rec.add_bias_id(&self.moe_tmp, (t0 * n_used * ne) as u64, db, &self.top_ids, t0 * n_used, gcnt, ne);
+                    rec.barrier();
+                }
             }
             rec.add_scaled_id_tokens(&self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
             rec.barrier();
@@ -2924,7 +2996,20 @@ impl VkExec {
             }
         }
         rec.barrier();
-        rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * n_used * n_ffe);
+        if moe.gate_exps_b.is_some() || moe.up_exps_b.is_some() {
+            if let Some(gb) = &moe.gate_exps_b {
+                rec.add_bias_id(&self.gate, 0, gb, &self.top_ids, 0, batch * n_used, n_ffe);
+            }
+            if let Some(ub) = &moe.up_exps_b {
+                rec.add_bias_id(&self.up, 0, ub, &self.top_ids, 0, batch * n_used, n_ffe);
+            }
+            rec.barrier();
+        }
+        if self.cfg.spec().swiglu_oai {
+            rec.swiglu_oai(&self.gate, 0, &self.up, 0, &self.act, 0, batch * n_used * n_ffe, 1.702, 7.0);
+        } else {
+            rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * n_used * n_ffe);
+        }
         rec.barrier();
         if grouped {
             rec.qmm_grouped(
@@ -2972,6 +3057,10 @@ impl VkExec {
             }
         }
         rec.barrier();
+        if let Some(db) = &moe.down_exps_b {
+            rec.add_bias_id(&self.moe_tmp, 0, db, &self.top_ids, 0, batch * n_used, ne);
+            rec.barrier();
+        }
         rec.add_scaled_id_tokens(&self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, batch);
         rec.barrier();
         if let Some(shexp) = &moe.shexp {
@@ -3307,7 +3396,17 @@ impl VkExec {
 
     /// Attention output block shared by the decode paths: query/head gates, then the `wo` projection
     /// into `self.o`.
-    fn record_attn_out(&self, rec: &mut Recorder<'_>, wo: &WeightBuf, gated_q: bool, head_gate: bool, batch: u32, multi: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn record_attn_out(
+        &self,
+        rec: &mut Recorder<'_>,
+        wo: &WeightBuf,
+        bo: Option<&Buffer>,
+        gated_q: bool,
+        head_gate: bool,
+        batch: u32,
+        multi: bool,
+    ) {
         let c = &self.cfg;
         if gated_q {
             rec.mul_sigmoid(&self.attn, &self.q_gate, batch * (c.n_head * c.head_dim) as u32);
@@ -3324,6 +3423,12 @@ impl VkExec {
         let (oin, ooff) = self.prepare_hadamard(rec, &self.attn, 0, wo.k, batch, wo.hadamard, None);
         self.record_proj(rec, wo, oin, ooff, &self.o, batch, multi);
         rec.barrier();
+        if let Some(b) = bo {
+            for t in 0..batch {
+                rec.add(&self.o, (t * wo.m) as u64, b, 0, wo.m);
+            }
+            rec.barrier();
+        }
     }
 
     /// Dense (non-MoE) FFN of layer `l` over `batch` rows of `self.xn`, result in `self.o`.
@@ -3568,6 +3673,8 @@ impl VkExec {
                     bq,
                     bk,
                     bv,
+                    bo,
+                    attn_sinks,
                     q_norm,
                     k_norm,
                     gated_q,
@@ -3672,6 +3779,7 @@ impl VkExec {
                         c.head_dim as u32,
                     );
                     rec.barrier();
+                    rec.set_attn_sinks(attn_sinks.as_ref());
                     rec.attention_swa(
                         &self.q,
                         0,
@@ -3687,8 +3795,17 @@ impl VkExec {
                         pos as u32,
                         *sliding_window,
                     );
+                    rec.set_attn_sinks(None);
                     rec.barrier();
-                    self.record_attn_out(&mut rec, wo, *gated_q || attn_gate_w.is_some(), head_gate_w.is_some(), 1, false);
+                    self.record_attn_out(
+                        &mut rec,
+                        wo,
+                        bo.as_ref(),
+                        *gated_q || attn_gate_w.is_some(),
+                        head_gate_w.is_some(),
+                        1,
+                        false,
+                    );
                 }
                 VkMixer::ShortConv {
                     in_proj,
@@ -4169,6 +4286,8 @@ impl VkExec {
                     bq,
                     bk,
                     bv,
+                    bo,
+                    attn_sinks,
                     q_norm,
                     k_norm,
                     gated_q,
@@ -4245,6 +4364,7 @@ impl VkExec {
                     if !slot_rows.is_empty() {
                         // One decode step per sequence: each row has its own position and page table.
                         let nkv = if *writes_kv { *n_head_kv } else { 0 };
+                        rec.set_attn_sinks(attn_sinks.as_ref());
                         for (b, r) in slot_rows.iter().enumerate() {
                             rec.rope_ext(
                                 &self.q,
@@ -4266,6 +4386,7 @@ impl VkExec {
                         let kv_off = self.kv_layer_off[*kv_layer_idx];
                         let pt = self.pt_for(*sliding_window);
                         if *writes_kv {
+                            rec.set_attn_sinks(attn_sinks.as_ref());
                             for (b, r) in slot_rows.iter().enumerate() {
                                 rec.kv_write(
                                     &self.k,
@@ -4283,6 +4404,7 @@ impl VkExec {
                             }
                             rec.barrier();
                         }
+                        rec.set_attn_sinks(attn_sinks.as_ref());
                         for (b, r) in slot_rows.iter().enumerate() {
                             rec.attention_swa(
                                 &self.q,
@@ -4371,6 +4493,7 @@ impl VkExec {
                                 batch,
                             );
                         } else if batch >= 16 {
+                            rec.set_attn_sinks(attn_sinks.as_ref());
                             rec.attention_prefill(
                                 &self.q,
                                 0,
@@ -4389,6 +4512,7 @@ impl VkExec {
                             );
                         } else if self.image_vis_end > 0 {
                             // A small bidirectional image block: the split-K decode kernels are causal only.
+                            rec.set_attn_sinks(attn_sinks.as_ref());
                             rec.attention_batch(
                                 &self.q,
                                 0,
@@ -4408,6 +4532,7 @@ impl VkExec {
                         } else {
                             // Small batches (speculative verify): per-token decode attention keeps
                             // split-K parallelism over long contexts.
+                            rec.set_attn_sinks(attn_sinks.as_ref());
                             for b in 0..chunk.len() {
                                 rec.attention_swa(
                                     &self.q,
@@ -4427,6 +4552,7 @@ impl VkExec {
                             }
                         }
                     }
+                    rec.set_attn_sinks(None);
                     rec.barrier();
                     if *gated_q || attn_gate_w.is_some() {
                         rec.mul_sigmoid(&self.attn, &self.q_gate, batch * qd);
@@ -4439,6 +4565,12 @@ impl VkExec {
                     let (oin, ooff) = self.prepare_hadamard(rec, &self.attn, 0, wo.k, batch, wo.hadamard, None);
                     rec.qmm(wo.ty, &wo.buf, 0, oin, ooff, &self.o, 0, wo.k, wo.m, batch);
                     rec.barrier();
+                    if let Some(b) = bo {
+                        for t in 0..batch {
+                            rec.add(&self.o, (t * wo.m) as u64, b, 0, wo.m);
+                        }
+                        rec.barrier();
+                    }
                 }
                 VkMixer::ShortConv {
                     in_proj,

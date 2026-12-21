@@ -162,6 +162,19 @@ void dq8(uint rb, uint k0, out float v[8]) {
 #elif defined(BF16)
     uint o = rb + k0 * 2u;
     for (uint i = 0u; i < 8u; i++) v[i] = uintBitsToFloat(u16at(o + 2u * i) << 16);
+#elif defined(MXFP4)
+    // 17-byte blocks of 32: 1 E8M0 scale byte + 16 bytes of E2M1 nibbles (low = 0..15, high = 16..31).
+    uint b = rb + (k0 >> 5) * 17u;
+    uint l = k0 & 31u;
+    uint e = uint(w[b]);
+    float d = uintBitsToFloat((e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u));
+    uint qo = b + 1u + (l & 15u);
+    uint sh = (l >> 4) * 4u;
+    for (uint i = 0u; i < 8u; i++) {
+        uint q = (uint(w[qo + i]) >> sh) & 0xFu;
+        float mag = float((0xC8643210u >> (4u * (q & 7u))) & 0xFu);   // {0,1,2,3,4,6,8,12}
+        v[i] = d * ((q >= 8u) ? -mag : mag);
+    }
 #elif defined(NVFP4)
     // 36-byte blocks of 64: 4 UE4M3 scales (one per 16) + 32 bytes of E2M1 nibbles; in each
     // 16-weight sub-block, byte j holds weight j (low nibble) and weight j + 8 (high nibble).

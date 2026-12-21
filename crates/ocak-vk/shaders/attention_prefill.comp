@@ -50,6 +50,7 @@ layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
 layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
 layout(set = 0, binding = 2) readonly buffer PT { uint pt[]; };
 layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 4) readonly buffer Sinks { float sinks[]; };
 layout(push_constant) uniform PC {
     uint q_off;
     uint layer_kv_off;
@@ -66,6 +67,7 @@ layout(push_constant) uniform PC {
     uint vis_end;
     // Attention logit soft-cap (Gemma 2: 50.0); 0.0 = disabled.
     float softcap;
+    uint has_sinks;
 } pc;
 
 #ifndef QREG
@@ -443,7 +445,17 @@ void main() {
         uint tok_r = (w == 0u) ? tok_a : tok_b;
         if (r >= rows || tok_r >= pc.n_tok) continue;
         uint h = kvh * group + r % group;
-        float inv = 1.0 / ((w == 0u) ? la : lb);
+        float l_val = (w == 0u) ? la : lb;
+        float inv;
+        if (pc.has_sinks != 0u) {
+            float m_val = (w == 0u) ? ma : mb;
+            float sk = sinks[h];
+            float mn = max(m_val, sk);
+            float sc = exp(m_val - mn);
+            inv = sc / (l_val * sc + exp(sk - mn));
+        } else {
+            inv = 1.0 / l_val;
+        }
         uint ob = pc.out_off + (tok_r * pc.n_heads + h) * pc.head_dim;
         for (uint j = 0u; j < DP2; j++) {
             uint d2 = sub + LR * j;

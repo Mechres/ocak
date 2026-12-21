@@ -14,6 +14,8 @@ enum CpuMixer {
         bq: Option<Vec<f32>>,
         bk: Option<Vec<f32>>,
         bv: Option<Vec<f32>>,
+        bo: Option<Vec<f32>>,
+        attn_sinks: Option<Vec<f32>>,
         q_norm: Option<Vec<f32>>,
         k_norm: Option<Vec<f32>>,
         gated_q: bool,
@@ -78,6 +80,11 @@ struct Layer {
     down: TensorInfo,
     /// Router `[n_expert, n_embd]` of a routed-experts layer.
     router: Option<TensorInfo>,
+    /// Optional router / expert biases (`gpt-oss`).
+    gate_inp_b: Option<Vec<f32>>,
+    gate_exps_b: Option<Vec<f32>>,
+    up_exps_b: Option<Vec<f32>>,
+    down_exps_b: Option<Vec<f32>>,
     /// Optional sigmoid router selection bias (`blk.{i}.exp_probs_b.bias`, MiniCPM5 MoE).
     exp_probs_b: Option<Vec<f32>>,
     /// Optional shared expert `[gate, up, down]` (`ffn_{gate,up,down}_shexp.weight`, MiniCPM5 / GLM-4 MoE / Qwen3.5 MoE).
@@ -207,6 +214,8 @@ impl CpuExec {
                         bq: bias("attn_q.bias")?,
                         bk: bias("attn_k.bias")?,
                         bv: bias("attn_v.bias")?,
+                        bo: g.tensor(&p("attn_output.bias")).map(|ti| g.tensor_to_f32(ti)),
+                        attn_sinks: g.tensor(&p("attn_sinks.weight")).map(|ti| g.tensor_to_f32(ti)),
                         q_norm: if qk_norm {
                             // A non-default attention scale is folded into the query norm (see `ModelConfig::attn_scale`).
                             let mult = cfg.attn_scale.map_or(1.0, |sc| sc * (head_dim as f32).sqrt());
@@ -320,6 +329,10 @@ impl CpuExec {
                 } else {
                     None
                 },
+                gate_inp_b: g.tensor(&p("ffn_gate_inp.bias")).map(|ti| g.tensor_to_f32(ti)),
+                gate_exps_b: g.tensor(&p("ffn_gate_exps.bias")).map(|ti| g.tensor_to_f32(ti)),
+                up_exps_b: g.tensor(&p("ffn_up_exps.bias")).map(|ti| g.tensor_to_f32(ti)),
+                down_exps_b: g.tensor(&p("ffn_down_exps.bias")).map(|ti| g.tensor_to_f32(ti)),
                 exp_probs_b: if cfg.moe.is_some_and(|m| m.sigmoid && i >= m.leading_dense) {
                     g.tensor(&p("exp_probs_b.bias")).map(|ti| g.tensor_to_f32(ti))
                 } else {
@@ -410,6 +423,9 @@ impl CpuExec {
         let l = &self.layers[li];
         let mut logits = vec![0f32; m.n_expert];
         self.mv(router, xn, &mut logits);
+        if let Some(b) = &l.gate_inp_b {
+            ops::add(&mut logits, b);
+        }
         let (sel, weights): (Vec<usize>, Vec<f32>) = if m.sigmoid {
             let probs: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
             let biased: Vec<f32> = match &l.exp_probs_b {
@@ -460,11 +476,24 @@ impl CpuExec {
         for (&e, &w) in sel.iter().zip(&weights) {
             gemv(l.gate.ty, &gd[e * gs..(e + 1) * gs], &xg, &mut g, l.gate.n_cols(), m.n_ff_exp);
             gemv(l.up.ty, &ud[e * us..(e + 1) * us], &xu, &mut u, l.up.n_cols(), m.n_ff_exp);
-            ops::swiglu(&g, &u, &mut a);
+            if let Some(gb) = &l.gate_exps_b {
+                ops::add(&mut g, &gb[e * m.n_ff_exp..(e + 1) * m.n_ff_exp]);
+            }
+            if let Some(ub) = &l.up_exps_b {
+                ops::add(&mut u, &ub[e * m.n_ff_exp..(e + 1) * m.n_ff_exp]);
+            }
+            if self.cfg.spec().swiglu_oai {
+                ops::swiglu_oai(&g, &u, &mut a, 1.702, 7.0);
+            } else {
+                ops::swiglu(&g, &u, &mut a);
+            }
             if rd {
                 rotate_input(hd, &l.down, &mut a);
             }
             gemv(l.down.ty, &dd[e * ds..(e + 1) * ds], &a, &mut d, l.down.n_cols(), self.cfg.n_embd);
+            if let Some(db) = &l.down_exps_b {
+                ops::add(&mut d, &db[e * self.cfg.n_embd..(e + 1) * self.cfg.n_embd]);
+            }
             for (o, v) in out.iter_mut().zip(&d) {
                 *o += w * v;
             }
@@ -609,6 +638,8 @@ impl CpuExec {
                     bq,
                     bk,
                     bv,
+                    bo,
+                    attn_sinks,
                     q_norm,
                     k_norm,
                     gated_q,
@@ -697,7 +728,7 @@ impl CpuExec {
                         continue;
                     }
                     let mut attn = vec![0f32; n_h * hd];
-                    ops::attention_swa_cap_vis(
+                    ops::attention_swa_cap_vis_sinks(
                         &q,
                         &self.kv,
                         off,
@@ -710,6 +741,7 @@ impl CpuExec {
                         vis_end,
                         *sliding_window,
                         c.attn_softcap,
+                        attn_sinks.as_deref(),
                     );
                     if *gated_q {
                         ops::mul_sigmoid_inplace(&mut attn, &q_gate);
@@ -725,6 +757,9 @@ impl CpuExec {
                         ops::mul_sigmoid_inplace(&mut attn, &agv);
                     }
                     mvh(&self.g, self.cfg.hadamard.as_ref(), wo, &attn, &mut o);
+                    if let Some(b) = bo {
+                        ops::add(&mut o, b);
+                    }
                 }
                 CpuMixer::ShortConv {
                     in_proj,
@@ -926,6 +961,11 @@ impl CpuExec {
         let l = &self.layers[li];
         let mut logits = vec![0f32; n * m.n_expert];
         self.mm(router, xn, &mut logits, n);
+        if let Some(b) = &l.gate_inp_b {
+            for t in 0..n {
+                ops::add(&mut logits[t * m.n_expert..(t + 1) * m.n_expert], b);
+            }
+        }
         let mut sel = vec![0usize; n * m.n_used];
         let mut wts = vec![0f32; n * m.n_used];
         let mut lists: Vec<Vec<(usize, usize)>> = vec![Vec::new(); m.n_expert];
@@ -996,13 +1036,28 @@ impl CpuExec {
             gemm(l.up.ty, &ud[ex * us..(ex + 1) * us], &xu, &mut u, l.up.n_cols(), ffe, cnt);
             for i in 0..cnt {
                 let r = i * ffe..(i + 1) * ffe;
-                ops::swiglu(&g[r.clone()], &u[r.clone()], &mut a[r]);
+                if let Some(gb) = &l.gate_exps_b {
+                    ops::add(&mut g[r.clone()], &gb[ex * ffe..(ex + 1) * ffe]);
+                }
+                if let Some(ub) = &l.up_exps_b {
+                    ops::add(&mut u[r.clone()], &ub[ex * ffe..(ex + 1) * ffe]);
+                }
+                if self.cfg.spec().swiglu_oai {
+                    ops::swiglu_oai(&g[r.clone()], &u[r.clone()], &mut a[r], 1.702, 7.0);
+                } else {
+                    ops::swiglu(&g[r.clone()], &u[r.clone()], &mut a[r]);
+                }
             }
             for row in a.chunks_exact_mut(ffe) {
                 rotate_input(hd, &l.down, row);
             }
             let mut d = vec![0f32; cnt * e];
             gemm(l.down.ty, &dd[ex * ds..(ex + 1) * ds], &a, &mut d, l.down.n_cols(), e, cnt);
+            if let Some(db) = &l.down_exps_b {
+                for i in 0..cnt {
+                    ops::add(&mut d[i * e..(i + 1) * e], &db[ex * e..(ex + 1) * e]);
+                }
+            }
             for (i, &(t, slot)) in list.iter().enumerate() {
                 let dst = (t * m.n_used + slot) * e;
                 slot_out[dst..dst + e].copy_from_slice(&d[i * e..(i + 1) * e]);
@@ -1103,6 +1158,8 @@ impl CpuExec {
                     bq,
                     bk,
                     bv,
+                    bo,
+                    attn_sinks,
                     q_norm,
                     k_norm,
                     gated_q,
@@ -1186,8 +1243,9 @@ impl CpuExec {
                     // Every key / value of the batch is in the cache; token t attends to positions <= pos0 + t.
                     let mut attn = vec![0f32; n * q_dim];
                     let kv = &self.kv;
+                    let sk = attn_sinks.as_deref();
                     attn.par_chunks_mut(q_dim).enumerate().for_each(|(t, at)| {
-                        ops::attention_swa_cap_vis(
+                        ops::attention_swa_cap_vis_sinks(
                             &q[t * q_dim..(t + 1) * q_dim],
                             kv,
                             off,
@@ -1200,6 +1258,7 @@ impl CpuExec {
                             0,
                             *sliding_window,
                             c.attn_softcap,
+                            sk,
                         );
                     });
                     if *gated_q {
@@ -1222,6 +1281,11 @@ impl CpuExec {
                         }
                     }
                     gm(g, self.cfg.hadamard.as_ref(), wo, &attn, &mut o, n);
+                    if let Some(b) = bo {
+                        for t in 0..n {
+                            ops::add(&mut o[t * e..(t + 1) * e], b);
+                        }
+                    }
                 }
                 CpuMixer::ShortConv {
                     in_proj,

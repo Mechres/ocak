@@ -75,6 +75,16 @@ void main() {
         uint qb = uint(w[b + 8u + (sub & 15u)]);
         uint q = ((sub < 16u) ? (qb & 0xFu) : (qb >> 4)) | (((qh >> sub) & 1u) << 4);
         val = d * float(q) + mn;
+    } else if (pc.ty == 39u) { // MXFP4
+        uint blk = i >> 5;
+        uint sub = i & 31u;
+        uint b = rbase + blk * 17u;
+        uint e = uint(w[b]);
+        float d = uintBitsToFloat((e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u));
+        uint qb = uint(w[b + 1u + (sub & 15u)]);
+        uint q = (sub < 16u) ? (qb & 0xFu) : (qb >> 4);
+        float mag = float((0xC8643210u >> (4u * (q & 7u))) & 0xFu);
+        val = d * ((q >= 8u) ? -mag : mag);
     } else if (pc.ty == 8u) { // Q8_0
         uint blk = i / 32u;
         uint sub = i % 32u;

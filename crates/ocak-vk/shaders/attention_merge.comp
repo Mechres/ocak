@@ -10,11 +10,13 @@
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer S { float scratch[]; };
 layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 2) readonly buffer Sinks { float sinks[]; };
 layout(push_constant) uniform PC {
     uint scratch_off;
     uint out_off;
     uint head_dim;
     uint n_splits;
+    uint has_sinks;
 } pc;
 
 shared float sw[MAX_SPLITS];
@@ -38,6 +40,8 @@ void main() {
     barrier();
     float gm = sred[0];
     for (uint k = 1u; k < nsg; k++) gm = max(gm, sred[k]);
+    float sk = (pc.has_sinks != 0u) ? sinks[h] : -3.402823466e38;
+    gm = max(gm, sk);
     barrier();
 
     // Per-split weights and total normalizer.
@@ -54,6 +58,7 @@ void main() {
     barrier();
     float L = 0.0;
     for (uint k = 0u; k < nsg; k++) L += sred[k];
+    if (pc.has_sinks != 0u) L += exp(sk - gm);
     float inv_L = 1.0 / L;
 
     uint d = gl_WorkGroupID.y * 128u + tid;

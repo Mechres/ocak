@@ -139,10 +139,10 @@ impl<'a> Recorder<'a> {
         );
         self.dep_barrier();
         assert!(n_splits <= 1024, "attention_merge supports <= 1024 splits");
-        let pc2 = [scratch_off, 0, latent, n_splits];
+        let pc2 = [scratch_off, 0, latent, n_splits, 0];
         self.dispatch_raw(
             &self.ctx.pipelines.attention_merge,
-            &[scratch, out.buf],
+            &[scratch, out.buf, out.buf],
             bytemuck::cast_slice(&pc2),
             nh * batch,
             latent.div_ceil(128),
@@ -756,6 +756,10 @@ impl<'a> Recorder<'a> {
         self.attn_vis_end = end;
     }
 
+    pub fn set_attn_sinks(&mut self, sinks: Option<&Buffer>) {
+        self.attn_sinks = sinks.map(|b| b.buf);
+    }
+
     pub fn attention(
         &mut self,
         q: &Buffer,
@@ -863,10 +867,11 @@ impl<'a> Recorder<'a> {
                     t * n_heads * head_dim,
                     head_dim,
                     n_splits,
+                    0,
                 ];
                 self.dispatch_raw(
                     &self.ctx.pipelines.attention_merge,
-                    &[scratch, out.buf],
+                    &[scratch, out.buf, out.buf],
                     bytemuck::cast_slice(&pc2),
                     n_heads,
                     head_dim.div_ceil(128),
@@ -992,6 +997,8 @@ impl<'a> Recorder<'a> {
             );
             return;
         }
+        let has_sinks = self.attn_sinks.is_some() as u32;
+        let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
         let pc = [
             off_u32(q_off),
             off_u32(layer_kv_off),
@@ -1005,6 +1012,7 @@ impl<'a> Recorder<'a> {
             batch,
             self.attn_vis_end,
             self.attn_softcap.to_bits(),
+            has_sinks,
         ];
         if let Some(bs) = kv_hadamard_k_bs(head_dim) {
             self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
@@ -1012,7 +1020,7 @@ impl<'a> Recorder<'a> {
         }
         self.dispatch_raw(
             pipe,
-            &[q.buf, kv.buf, page_table.buf, out.buf],
+            &[q.buf, kv.buf, page_table.buf, out.buf, sinks_buf],
             bytemuck::cast_slice(&pc),
             n_kv_heads,
             batch.div_ceil(rows / group),
@@ -1043,6 +1051,8 @@ impl<'a> Recorder<'a> {
         sliding_window: u32,
         batch: u32,
     ) {
+        let has_sinks = self.attn_sinks.is_some() as u32;
+        let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
         let pc = [
             off_u32(q_off),
             off_u32(layer_kv_off),
@@ -1055,6 +1065,7 @@ impl<'a> Recorder<'a> {
             sliding_window,
             self.attn_softcap.to_bits(),
             self.attn_vis_end,
+            has_sinks,
         ];
         assert!(head_dim <= 512, "attention_batch supports head_dim <= 512");
         let pipeline = if head_dim > 256 {
@@ -1068,7 +1079,7 @@ impl<'a> Recorder<'a> {
         }
         self.dispatch_raw(
             pipeline,
-            &[q.buf, kv.buf, page_table.buf, out.buf],
+            &[q.buf, kv.buf, page_table.buf, out.buf, sinks_buf],
             bytemuck::cast_slice(&pc),
             n_heads,
             batch,
@@ -1100,6 +1111,8 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         assert!(head_dim <= 512, "attention_wide supports head_dim <= 512");
+        let has_sinks = self.attn_sinks.is_some() as u32;
+        let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
         let pc = [
             off_u32(q_off),
             off_u32(layer_kv_off),
@@ -1112,6 +1125,7 @@ impl<'a> Recorder<'a> {
             sliding_window,
             self.attn_softcap.to_bits(),
             self.attn_vis_end,
+            has_sinks,
         ];
         if let Some(bs) = kv_hadamard_k_bs(head_dim) {
             self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
@@ -1119,7 +1133,7 @@ impl<'a> Recorder<'a> {
         }
         self.dispatch_raw(
             &self.ctx.pipelines.attention_wide,
-            &[q.buf, kv.buf, page_table.buf, out.buf],
+            &[q.buf, kv.buf, page_table.buf, out.buf, sinks_buf],
             bytemuck::cast_slice(&pc),
             n_heads,
             batch,
@@ -1164,6 +1178,8 @@ impl<'a> Recorder<'a> {
                 self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, 1, false, None);
                 self.dep_barrier();
             }
+            let has_sinks = self.attn_sinks.is_some() as u32;
+            let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
             let pc = [
                 off_u32(q_off),
                 off_u32(layer_kv_off),
@@ -1176,6 +1192,7 @@ impl<'a> Recorder<'a> {
                 sliding_window,
                 self.attn_softcap.to_bits(),
                 self.attn_vis_end,
+                has_sinks,
             ];
             let pipe = if head_dim > 256 {
                 &self.ctx.pipelines.attention_wide
@@ -1184,7 +1201,7 @@ impl<'a> Recorder<'a> {
             };
             self.dispatch_raw(
                 pipe,
-                &[q.buf, kv.buf, page_table.buf, out.buf],
+                &[q.buf, kv.buf, page_table.buf, out.buf, sinks_buf],
                 bytemuck::cast_slice(&pc),
                 n_heads,
                 1,
@@ -1276,10 +1293,12 @@ impl<'a> Recorder<'a> {
         }
         self.dep_barrier();
         assert!(n_splits <= 1024, "attention_merge supports <= 1024 splits");
-        let pc2 = [scratch_off, off_u32(out_off), head_dim, n_splits];
+        let has_sinks = self.attn_sinks.is_some() as u32;
+        let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
+        let pc2 = [scratch_off, off_u32(out_off), head_dim, n_splits, has_sinks];
         self.dispatch_raw(
             &self.ctx.pipelines.attention_merge,
-            &[scratch, out.buf],
+            &[scratch, out.buf, sinks_buf],
             bytemuck::cast_slice(&pc2),
             n_heads,
             head_dim.div_ceil(128),

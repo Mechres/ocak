@@ -149,9 +149,10 @@ impl<'a> Recorder<'a> {
             WType::IQ1S => Some((12, m.div_ceil(16))),
             WType::IQ1M => Some((13, m.div_ceil(16))),
             WType::IQ4NL => Some((14, m.div_ceil(16))),
+            WType::MXFP4 => Some((15, m.div_ceil(4))),
             _ => None,
         };
-        let k_ok = if matches!(ty, WType::Q8_0 | WType::IQ4NL) {
+        let k_ok = if matches!(ty, WType::Q8_0 | WType::IQ4NL | WType::MXFP4) {
             k.is_multiple_of(32)
         } else {
             k.is_multiple_of(256)
