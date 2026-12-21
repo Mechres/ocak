@@ -279,7 +279,7 @@ impl<'a> Recorder<'a> {
         if !qmv_int8_enabled() || (k as u64) * (m as u64) < (1 << 20) {
             return false;
         }
-        if ty == WType::Q8_0 && ((k as u64) * (m as u64) < (2 << 20) || k < 4096) {
+        if ty == WType::Q8_0 && ((k as u64) * (m as u64) < (2 << 20) || (k < 4096 && (k as u64) * (m as u64) < (32 << 20))) {
             return false;
         }
         // Q5_1 stays on float decode matvec (qmmq_q5_1 / qmmqg_q5_1 still run in prefill):
