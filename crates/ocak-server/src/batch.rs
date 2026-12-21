@@ -130,7 +130,9 @@ impl BatchCoordinator {
     fn schedule_idle_shrink(&self, st: &Arc<AppState>) {
         let guard = st.native.blocking_lock();
         let Some(active) = guard.as_ref() else { return };
-        let Some((_, grace_ms)) = active.engine.idle_shrink_target() else { return };
+        let Some((_, grace_ms)) = active.engine.idle_shrink_target() else {
+            return;
+        };
         let Some(deadline) = Instant::now().checked_add(std::time::Duration::from_millis(grace_ms)) else {
             tracing::warn!(grace_ms, "ocak: idle shrink grace out of range");
             return;

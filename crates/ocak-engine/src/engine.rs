@@ -3558,7 +3558,9 @@ fn slot_park_match(parked: &[ParkedSeq], tokens: &[u32]) -> Option<(usize, usize
 
 /// At slot close no solo swap is in progress, so all occupied indices are visible in the LRU.
 fn vacant_park_id(parked: &[ParkedSeq]) -> usize {
-    (0..parked.len()).find(|&id| parked.iter().all(|p| p.id != id)).unwrap_or(parked.len())
+    (0..parked.len())
+        .find(|&id| parked.iter().all(|p| p.id != id))
+        .unwrap_or(parked.len())
 }
 
 /// Least recently used parked entry, shared by solo and slot snapshots under `OCAK_PARK_SEQS`.
@@ -4566,8 +4568,8 @@ fn vram_kv_budget(free: Option<u64>, weight_bytes: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        copy_slot_to_host, evaluated_history, fit_prompt_tokens, parked_lru_index, slot_park_match, vacant_park_id, EngineError,
-        Executor, Out, ParkedSeq,
+        copy_slot_to_host, evaluated_history, fit_prompt_tokens, parked_lru_index, slot_park_match, vacant_park_id, EngineError, Executor,
+        Out, ParkedSeq,
     };
 
     #[test]
@@ -4614,7 +4616,11 @@ mod tests {
             }
         }
         for result in [Some(true), Some(false), None] {
-            let mut exec = Swaps { work: 16, slot: 4096, result };
+            let mut exec = Swaps {
+                work: 16,
+                slot: 4096,
+                result,
+            };
             assert_eq!(copy_slot_to_host(&mut exec, 7, 2, 4096).ok(), result);
             assert_eq!((exec.work, exec.slot), (16, 4096));
         }
