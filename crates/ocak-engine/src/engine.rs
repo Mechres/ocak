@@ -3067,8 +3067,9 @@ impl NativeEngine {
     pub fn close_slot(&mut self, mut slot: ActiveSlot) -> GenResult {
         slot.drain_tail();
         if let Some(id) = slot.rec_slot.take() {
-            if slot.pager_epoch == self.pager_epoch {
-                if let Err(e) = self.park_slot_state(id, &slot.tokens) {
+            // Error cleanup can close unfinished slots with partially updated recurrent state.
+            if slot.pager_epoch == self.pager_epoch && slot.done && self.slot_parking_enabled() {
+                if let Err(e) = self.park_slot_state(id, &slot.tokens, slot.eval_len) {
                     eprintln!("ocak: could not park slot sequence for prefix reuse: {e}");
                 }
             }
@@ -3502,6 +3503,20 @@ fn slot_prefix_enabled() -> bool {
     *V.get_or_init(|| std::env::var("OCAK_QWEN4_SLOT_PREFIX").is_ok_and(|v| v == "1"))
 }
 
+/// A stop, cancellation or length limit can leave a sampled token that never went through forward.
+/// Never truncate to the working set's capacity: it can differ from the slot's, and recurrent state cannot rewind.
+fn evaluated_history(tokens: &[u32], eval_len: usize, min: usize) -> Option<&[u32]> {
+    tokens.get(..eval_len).filter(|t| !t.is_empty() && t.len() >= min)
+}
+
+/// Qwen4 load/save swap handles. Restore the working set even on allocation refusal or copy failure.
+fn copy_slot_to_host(exec: &mut dyn Executor, slot: usize, id: usize, len: usize) -> Result<bool, EngineError> {
+    exec.slot_state_load(slot)?;
+    let result = exec.park_sequence(id, len);
+    exec.slot_state_save(slot)?;
+    result
+}
+
 /// Longest parked slot whose exact token history is a prefix of `tokens`. Matching the whole history (not a
 /// hash) keeps a mid-conversation edit from silently reusing a state that describes different tokens.
 fn slot_park_match(parked: &[ParkedSeq], tokens: &[u32]) -> Option<(usize, usize)> {
@@ -3515,6 +3530,11 @@ fn slot_park_match(parked: &[ParkedSeq], tokens: &[u32]) -> Option<(usize, usize
             (n > 0 && n <= limit && tokens[..n] == p.tokens[..]).then_some((n, i))
         })
         .max_by_key(|&(n, _)| n)
+}
+
+/// At slot close no solo swap is in progress, so all occupied indices are visible in the LRU.
+fn vacant_park_id(parked: &[ParkedSeq]) -> usize {
+    (0..parked.len()).find(|&id| parked.iter().all(|p| p.id != id)).unwrap_or(parked.len())
 }
 
 /// Least recently used parked entry, shared by solo and slot snapshots under `OCAK_PARK_SEQS`.
@@ -4024,7 +4044,7 @@ impl NativeEngine {
         if let Some(p) = self
             .parked
             .iter_mut()
-            .find(|p| p.tokens == tokens && p.snap.as_ref().map(|s| &s.0) == snap.as_ref().map(|s| &s.0))
+            .find(|p| !p.slot && p.tokens == tokens && p.snap.as_ref().map(|s| &s.0) == snap.as_ref().map(|s| &s.0))
         {
             p.used = self.park_clock;
             return Ok(());
@@ -4059,17 +4079,25 @@ impl NativeEngine {
         }
     }
 
+    fn slot_parking_enabled(&self) -> bool {
+        slot_prefix_enabled() && self.cfg.arch == "qwen4exp" && self.exec.supports_hybrid_slots() && park_max() > 0
+    }
+
     /// Brings the longest parked slot sequence whose token history `tokens` extends back into the
     /// working state. `finish_slot_open` then swaps that state into the newly acquired slot.
     fn swap_in_slot_parked(&mut self, tokens: &[u32]) -> Result<Option<usize>, EngineError> {
-        if !slot_prefix_enabled() || park_max() == 0 || !self.exec.supports_hybrid_slots() {
+        if !self.slot_parking_enabled() {
             return Ok(None);
         }
         let Some((n, i)) = slot_park_match(&self.parked, tokens) else {
             return Ok(None);
         };
+        // Protect the hit from eviction while preserving a live solo conversation before overwriting it.
         let p = self.parked.remove(i);
-        self.park_clock = self.park_clock.wrapping_add(1);
+        if let Err(e) = self.park_live() {
+            self.parked.push(p);
+            return Err(e);
+        }
         if self.exec.unpark_sequence(p.id)? {
             eprintln!("ocak: reused a parked {n}-token slot sequence");
             Ok(Some(n))
@@ -4086,31 +4114,26 @@ impl NativeEngine {
         self.match_prefix_for_prompt(tokens)
     }
 
-    /// Saves a finished slot's full sequence into the shared host/GTT parked LRU.
-    fn park_slot_state(&mut self, id: usize, tokens: &[u32]) -> Result<(), EngineError> {
-        if !slot_prefix_enabled() || park_max() == 0 || !self.exec.supports_hybrid_slots() {
+    /// Saves a finished slot's evaluated sequence into the shared host/GTT parked LRU.
+    fn park_slot_state(&mut self, id: usize, tokens: &[u32], eval_len: usize) -> Result<(), EngineError> {
+        let Some(tokens) = evaluated_history(tokens, eval_len, park_min()) else {
             return Ok(());
-        }
-        let len = tokens.len().min(self.kv_capacity());
-        if len == 0 || len < park_min() {
-            return Ok(());
-        }
+        };
+        let len = tokens.len();
         self.park_clock = self.park_clock.wrapping_add(1);
-        if let Some(p) = self.parked.iter_mut().find(|p| p.slot && p.tokens.as_slice() == &tokens[..len]) {
+        if let Some(p) = self.parked.iter_mut().find(|p| p.slot && p.tokens == tokens) {
             p.used = self.park_clock;
             return Ok(());
         }
-        self.evict_parked();
-        let park_id = self.park_next;
-        self.park_next += 1;
-        // `slot_state_load` exchanges handles: the slot gets a fresh set and the working set becomes
-        // this sequence, which the existing park path copies into host/GTT memory.
-        self.exec.slot_state_load(id)?;
-        if self.exec.park_sequence(park_id, len)? {
+        // Recycle vacant executor indices rather than growing its sparse vector on every slot close.
+        let park_id = vacant_park_id(&self.parked);
+        self.park_next = self.park_next.max(park_id + 1);
+        if copy_slot_to_host(self.exec.as_mut(), id, park_id, len)? {
+            self.evict_parked();
             self.parked.push(ParkedSeq {
                 id: park_id,
                 len,
-                tokens: tokens[..len].to_vec(),
+                tokens: tokens.to_vec(),
                 snap: None,
                 used: self.park_clock,
                 slot: true,
@@ -4517,7 +4540,69 @@ fn vram_kv_budget(free: Option<u64>, weight_bytes: u64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_prompt_tokens, parked_lru_index, slot_park_match, ParkedSeq};
+    use super::{
+        copy_slot_to_host, evaluated_history, fit_prompt_tokens, parked_lru_index, slot_park_match, vacant_park_id, EngineError,
+        Executor, Out, ParkedSeq,
+    };
+
+    #[test]
+    fn slot_history_never_includes_an_unevaluated_tail() {
+        let tokens = [1, 2, 3, 4];
+        assert_eq!(evaluated_history(&tokens, 3, 3), Some(&tokens[..3]));
+        assert_eq!(evaluated_history(&tokens, 4, 3), Some(&tokens[..]));
+        assert_eq!(evaluated_history(&tokens, 3, 4), None);
+        assert_eq!(evaluated_history(&tokens, 0, 0), None);
+        assert_eq!(evaluated_history(&tokens, 5, 0), None);
+    }
+
+    #[test]
+    fn slot_parking_restores_working_state_on_success_refusal_and_error() {
+        struct Swaps {
+            work: usize,
+            slot: usize,
+            result: Option<bool>,
+        }
+        impl Executor for Swaps {
+            fn name(&self) -> String {
+                "test".into()
+            }
+            fn forward(&mut self, _: u32, _: usize, _: &[u32], _: Out) -> Result<(), EngineError> {
+                unreachable!()
+            }
+            fn logits(&self) -> &[f32] {
+                &[]
+            }
+            fn hidden(&self) -> &[f32] {
+                &[]
+            }
+            fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+                assert_eq!(id, 7);
+                std::mem::swap(&mut self.work, &mut self.slot);
+                Ok(())
+            }
+            fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+                self.slot_state_load(id)
+            }
+            fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
+                assert_eq!((id, len, self.work), (2, 4096, 4096));
+                self.result.ok_or_else(|| EngineError::Backend("copy failed".into()))
+            }
+        }
+        for result in [Some(true), Some(false), None] {
+            let mut exec = Swaps { work: 16, slot: 4096, result };
+            assert_eq!(copy_slot_to_host(&mut exec, 7, 2, 4096).ok(), result);
+            assert_eq!((exec.work, exec.slot), (16, 4096));
+        }
+    }
+
+    #[test]
+    fn slot_parking_recycles_indices_without_overwriting_solo() {
+        let mut entries = vec![parked(0, &[1], 1, false), parked(2, &[2], 2, true)];
+        assert_eq!(vacant_park_id(&entries), 1);
+        entries.push(parked(1, &[3], 3, true));
+        assert_eq!(vacant_park_id(&entries), 3);
+        assert_eq!(vacant_park_id(&[]), 0);
+    }
 
     fn parked(id: usize, tokens: &[u32], used: u64, slot: bool) -> ParkedSeq {
         ParkedSeq {
