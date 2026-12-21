@@ -15,6 +15,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// `eprintln!` when `$log` is set (load-time notes that `fit::assess` keeps quiet).
+macro_rules! note {
+    ($log:expr, $($t:tt)*) => {
+        if $log {
+            eprintln!($($t)*)
+        }
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
     Vulkan,
@@ -304,19 +313,7 @@ impl NativeEngine {
         let g = Arc::new(gf);
         let cfg = ModelConfig::from_gguf(&g)?;
         let mut opts = opts;
-        let spec = cfg.spec();
-        if !spec.hip_supported && opts.backend == BackendKind::Hip {
-            eprintln!("ocak: {} runs on Vulkan (no HIP path yet)", cfg.arch);
-            opts.backend = BackendKind::Vulkan;
-        }
-        if opts.backend == BackendKind::Hip {
-            let spills = spec.hip_spills_experts || cfg.moe.is_some_and(|m| m.gemma4);
-            let too_big = !spills && vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free);
-            if too_big {
-                eprintln!("ocak: {} runs on Vulkan (weights exceed free VRAM)", cfg.arch);
-                opts.backend = BackendKind::Vulkan;
-            }
-        }
+        opts.backend = effective_backend(&g, &cfg, opts.backend, true);
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
         // Draft model for speculative decoding: loaded first so it gets its VRAM before the target
         // sizes its own placement (a target that has to spill anyway loses at most a layer).
@@ -360,204 +357,24 @@ impl NativeEngine {
         } else {
             0
         });
-        let mut max_ctx = opts.max_ctx.min(cfg.n_ctx_train.max(2048));
-        let free_vram = placement_free_vram(opts.backend);
-        let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, free_vram);
-        let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
-        // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
-        let generic = !spec.custom_exec;
-        // A dense model too big for VRAM keeps its last layers in host memory anyway, and `VkExec` reserves the
-        // exact KV before placing layers: let the KV push a few more layers out instead of clamping the context
-        // to 2048 (KV capped at a quarter of free VRAM).
-        if matches!(opts.backend, BackendKind::Vulkan) && generic && cfg.moe.is_none() {
-            // Only for weights that spill anyway (with `VkExec`'s 1 GiB reserve): a model that fits keeps its clamp.
-            if let Some(free) = free_vram.filter(|&f| weight_bytes + (1 << 30) > f) {
-                weight_bytes = weight_bytes.min(free - free / 4);
-            }
-        }
-        let q8_kv = matches!(opts.backend, BackendKind::Vulkan) && generic;
-        // HIP's batch quantized-KV writers pack blocks across the whole row, which matches the per-head readers only
-        // when heads are whole 32-value blocks; use FP16 otherwise.
-        let hip_kv_mode = if matches!(opts.backend, BackendKind::Hip) && generic && cfg.head_dim.is_multiple_of(32) {
-            hip_kv_mode_from_env()
-        } else {
-            0
-        };
-        let hip_q8 = hip_kv_mode != 0;
-        let kv_q8 = q8_kv || hip_q8;
-        // u32 words of one 32-value K block plus one V block: 18 for Q8, 14 for K8+V4, 10 for Q4.
-        let kv_pair_words: u64 = if q8_kv {
-            vk_kv_pair_words()
-        } else {
-            match hip_kv_mode {
-                2 | 4 => 14,
-                3 | 5 => 10,
-                6 => 8,
-                _ => 18,
-            }
-        };
-        let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
-        // Sliding-window layers keep a small ring per sequence instead of a page per logical page.
-        let swa_plan = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) && generic && !kv_gtt {
-            crate::swa_pool::SwaPlan::for_model(&cfg, max_ctx)
-        } else {
-            None
-        };
-        let mut budget_offset = 0u64;
-        let mut swa_pool_bytes = 0u64;
-        let clamp = matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip);
-        let mut host_budget = false;
-        // Bytes per page of the largest single Vulkan buffer, when that is only part of `page_bytes`.
-        let mut vk_buffer_page_bytes: Option<u64> = None;
-        let page_bytes = if cfg.arch == "xing4_0" || cfg.arch == "deepseek2" {
-            let x = crate::xing_exec::XingConfig::from_gguf(&g)?;
-            let hd = x.kv_rank + x.n_rot;
-            // Both GPU pipelines keep the MLA latent cache in VRAM as FP16 (the Vulkan host f32 copy is
-            // only built for the CPU fallback), so budget it against free VRAM.
-            if matches!(opts.backend, BackendKind::Hip | BackendKind::Vulkan) {
-                PAGE_TOKENS as u64 * x.n_layer as u64 * hd as u64 * 2
-            } else {
-                host_budget = true;
-                PAGE_TOKENS as u64 * x.n_layer as u64 * hd as u64 * 4
-            }
-        } else if cfg.arch == "qwen4exp" {
-            // The CPU executor keeps its own contiguous KV and the pager pages are bookkeeping only; the Vulkan one
-            // holds the KV and indexer caches in VRAM next to the dense weights, so budget them like other models
-            // (the routed experts take whatever VRAM is left, see `Qwen4VkExec::new`).
-            match (opts.backend, crate::qwen4_exec::Qwen4Mem::from_gguf(&g, crate::qwen4_vk_batch())) {
-                (BackendKind::Vulkan, Some(plan)) => {
-                    weight_bytes = plan.min_resident() + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g);
-                    vk_buffer_page_bytes = Some(plan.kv_buffer_page_bytes);
-                    plan.page_bytes
-                }
-                _ => 0,
-            }
-        } else if cfg.arch.starts_with("nemotron_h") {
-            // The executor keeps its own KV for the few attention layers.
-            0
-        } else if cfg.arch == "nemochonk" {
-            // 8 MQA layers (1 KV head x 256) with tiny KV footprint; NemoChonkVkExec budgets VRAM + GTT MoE directly.
-            0
-        } else if cfg.arch == "inkling2_loop" {
-            let (growth, swa) = inkling_kv_plan(&g, max_ctx);
-            budget_offset = swa;
-            growth
-        } else if let Some(plan) = &swa_plan {
-            let (global, swa) = kv_page_bytes_split(&cfg, kv_q8, kv_pair_words, &plan.layer_swa);
-            swa_pool_bytes = swa * plan.pool_pages() as u64;
-            budget_offset += swa_pool_bytes;
-            eprintln!(
-                "ocak: SWA KV pool: {} leases x {} pages ({} MiB) for the sliding-window layers",
-                plan.n_leases,
-                plan.ring_pages,
-                swa_pool_bytes >> 20
-            );
-            global
-        } else {
-            kv_page_bytes(&cfg, kv_q8, kv_pair_words, true)
-        };
-        let mut n_pages = opts.kv_pages.max(max_ctx.div_ceil(PAGE_TOKENS) + 16);
-        // Shrink the context rather than overcommitting VRAM.
-        if kv_gtt && page_bytes > 0 {
-            if let Some(ram) = host_kv_budget() {
-                let pages = (ram / page_bytes) as usize;
-                let need = max_ctx.div_ceil(PAGE_TOKENS) + 16;
-                if pages < need {
-                    let new_ctx = ((pages.saturating_sub(16) * PAGE_TOKENS) / 256 * 256).max(2048).min(max_ctx);
-                    if new_ctx < max_ctx {
-                        eprintln!("ocak: requested max_ctx {max_ctx} does not fit in host RAM; using {new_ctx}");
-                        max_ctx = new_ctx;
-                    }
-                }
-                // Never below what the (possibly shrunk) context needs: with too little free RAM
-                // `pages` could reach 0 and every request would fail with KvExhausted.
-                let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
-                if pages < min_pages {
-                    return Err(EngineError::Backend(format!(
-                        "OCAK_KV_GTT: available host RAM fits {pages} KV pages, the minimum {max_ctx}-token context needs {min_pages}"
-                    )));
-                }
-                n_pages = n_pages.min(pages).max(min_pages);
-            }
-        } else if clamp && page_bytes > 0 {
-            let budget = if host_budget {
-                host_kv_budget()
-            } else {
-                vram_kv_budget(free_vram, weight_bytes)
-            };
-            if let Some(budget) = budget {
-                let budget = budget.saturating_sub(budget_offset);
-                let fit_pages = (budget / page_bytes) as usize;
-                let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
-                if fit_pages < min_pages {
-                    let fit_ctx = (fit_pages.saturating_sub(16) * PAGE_TOKENS) / 256 * 256;
-                    let new_ctx = fit_ctx.max(2048).min(max_ctx);
-                    if new_ctx < max_ctx {
-                        eprintln!("ocak: requested max_ctx {max_ctx} does not fit in free VRAM; using {new_ctx}");
-                        max_ctx = new_ctx;
-                    }
-                }
-                let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
-                n_pages = n_pages.min(fit_pages).max(min_pages);
-            }
-        }
-        // A single Vulkan storage buffer cannot be addressed past 4 GiB: a larger KV pool silently reads
-        // garbage for the layers beyond that point (found as incoherent output on Qwen3-4B at 32k context).
-        if matches!(opts.backend, BackendKind::Vulkan) && !host_budget && page_bytes > 0 {
-            let (pages, ctx) = cap_kv_pages_for_vulkan_fixed(n_pages, max_ctx, vk_buffer_page_bytes.unwrap_or(page_bytes), swa_pool_bytes);
-            if ctx < max_ctx {
-                eprintln!("ocak: a {max_ctx}-token context needs a KV buffer over Vulkan's 4 GiB limit; using {ctx}");
-            } else if pages < n_pages {
-                eprintln!("ocak: KV pool limited to {pages} pages (Vulkan storage buffers are limited to 4 GiB)");
-            }
-            n_pages = pages;
-            max_ctx = ctx;
-        }
-        #[cfg(feature = "vulkan")]
-        let vk_kv_hadamard = matches!(opts.backend, BackendKind::Vulkan)
-            && matches!(
-                ocak_vk::kv_mode(),
-                ocak_vk::KvMode::HQ4 | ocak_vk::KvMode::HK8V4 | ocak_vk::KvMode::HK4V2
-            );
-        #[cfg(not(feature = "vulkan"))]
-        let vk_kv_hadamard = false;
-        let kv_hadamard = vk_kv_hadamard || matches!(hip_kv_mode, 4..=6);
-        let kv_format = if matches!(opts.backend, BackendKind::CpuAvx2) && generic {
-            "f32"
-        } else if kv_gtt {
-            match (kv_pair_words, kv_hadamard) {
-                (8, true) => "hk4v2-gtt",
-                (10, true) => "hq4-gtt",
-                (10, false) => "q4-gtt",
-                (14, true) => "hk8v4-gtt",
-                (14, false) => "k8v4-gtt",
-                _ => "q8-gtt",
-            }
-        } else if kv_q8 {
-            match (kv_pair_words, kv_hadamard) {
-                (8, true) => "hk4v2",
-                (10, true) => "hq4",
-                (10, false) => "q4",
-                (14, true) => "hk8v4",
-                (14, false) => "k8v4",
-                _ => "q8",
-            }
-        } else if cfg.arch == "xing4_0" || cfg.arch == "deepseek2" {
-            if host_budget {
-                "mla-f32-host"
-            } else {
-                "mla-f16"
-            }
-        } else if cfg.arch == "nemochonk" {
-            "nemochonk-kv"
-        } else if cfg.arch.starts_with("nemotron_h") {
-            "nemotron-h-kv"
-        } else if cfg.arch == "inkling2_loop" {
-            "inkling-f16"
-        } else {
-            "f16"
-        };
-        let kv_bytes = n_pages as u64 * page_bytes;
+        let MemPlan {
+            n_cpu_moe,
+            hip_kv_mode,
+            swa_plan,
+            n_pages,
+            max_ctx,
+            kv_format,
+            kv_bytes,
+            ..
+        } = plan_memory(
+            &g,
+            &cfg,
+            opts.backend,
+            opts.max_ctx,
+            opts.kv_pages,
+            placement_free_vram(opts.backend),
+            true,
+        )?;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
         // Phi-3 LongRoPE: the factor set follows the context actually used (the clamps above may have shrunk the
         // requested one below the original training context).
@@ -4314,13 +4131,283 @@ fn vram_free_bytes() -> Option<u64> {
     (tel.vram_total_bytes > 0).then(|| tel.effective_free_bytes())
 }
 
+/// The backend a load really uses: HIP falls back to Vulkan for architectures without a HIP path, and for models
+/// whose weights exceed free VRAM unless the HIP executor spills experts itself.
+pub(crate) fn effective_backend(g: &GgufFile, cfg: &ModelConfig, backend: BackendKind, log: bool) -> BackendKind {
+    if backend != BackendKind::Hip {
+        return backend;
+    }
+    let spec = cfg.spec();
+    if !spec.hip_supported {
+        note!(log, "ocak: {} runs on Vulkan (no HIP path yet)", cfg.arch);
+        return BackendKind::Vulkan;
+    }
+    let spills = spec.hip_spills_experts || cfg.moe.is_some_and(|m| m.gemma4);
+    if !spills && vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free) {
+        note!(log, "ocak: {} runs on Vulkan (weights exceed free VRAM)", cfg.arch);
+        return BackendKind::Vulkan;
+    }
+    backend
+}
+
+/// Free GPU memory the loader budgets against for `backend` (see `placement_free_vram`).
+pub(crate) fn load_free_vram(backend: BackendKind) -> Option<u64> {
+    placement_free_vram(backend)
+}
+
+/// Memory plan of a model load: how many MoE layers keep their experts in host memory, the KV cache size and the
+/// context that fits. `Engine::load` and `fit::assess` both use it, so a fit estimate matches a real load.
+#[derive(Clone, Debug)]
+pub(crate) struct MemPlan {
+    pub n_cpu_moe: usize,
+    /// Weight bytes budgeted as device-resident (file size less host-side experts; for qwen4exp its minimum resident set).
+    pub weight_bytes: u64,
+    pub hip_kv_mode: u32,
+    pub swa_plan: Option<crate::swa_pool::SwaPlan>,
+    pub n_pages: usize,
+    pub max_ctx: usize,
+    pub page_bytes: u64,
+    /// One-off KV bytes outside the pages (sliding-window rings).
+    pub fixed_kv_bytes: u64,
+    pub kv_format: &'static str,
+    pub kv_bytes: u64,
+}
+
+pub(crate) fn plan_memory(
+    g: &GgufFile,
+    cfg: &ModelConfig,
+    backend: BackendKind,
+    req_ctx: usize,
+    kv_pages: usize,
+    free_vram: Option<u64>,
+    log: bool,
+) -> Result<MemPlan, EngineError> {
+    let spec = cfg.spec();
+    let mut max_ctx = req_ctx.min(cfg.n_ctx_train.max(2048));
+    let n_cpu_moe = choose_n_cpu_moe(g, &cfg.arch, backend, free_vram, log);
+    let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(g, &cfg.arch, n_cpu_moe));
+    // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
+    let generic = !spec.custom_exec;
+    // A dense model too big for VRAM keeps its last layers in host memory anyway, and `VkExec` reserves the
+    // exact KV before placing layers: let the KV push a few more layers out instead of clamping the context
+    // to 2048 (KV capped at a quarter of free VRAM).
+    if matches!(backend, BackendKind::Vulkan) && generic && cfg.moe.is_none() {
+        // Only for weights that spill anyway (with `VkExec`'s 1 GiB reserve): a model that fits keeps its clamp.
+        if let Some(free) = free_vram.filter(|&f| weight_bytes + (1 << 30) > f) {
+            weight_bytes = weight_bytes.min(free - free / 4);
+        }
+    }
+    let q8_kv = matches!(backend, BackendKind::Vulkan) && generic;
+    // HIP's batch quantized-KV writers pack blocks across the whole row, which matches the per-head readers only
+    // when heads are whole 32-value blocks; use FP16 otherwise.
+    let hip_kv_mode = if matches!(backend, BackendKind::Hip) && generic && cfg.head_dim.is_multiple_of(32) {
+        hip_kv_mode_from_env()
+    } else {
+        0
+    };
+    let hip_q8 = hip_kv_mode != 0;
+    let kv_q8 = q8_kv || hip_q8;
+    // u32 words of one 32-value K block plus one V block: 18 for Q8, 14 for K8+V4, 10 for Q4.
+    let kv_pair_words: u64 = if q8_kv {
+        vk_kv_pair_words()
+    } else {
+        match hip_kv_mode {
+            2 | 4 => 14,
+            3 | 5 => 10,
+            6 => 8,
+            _ => 18,
+        }
+    };
+    let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
+    // Sliding-window layers keep a small ring per sequence instead of a page per logical page.
+    let swa_plan = if matches!(backend, BackendKind::Vulkan | BackendKind::Hip) && generic && !kv_gtt {
+        crate::swa_pool::SwaPlan::for_model(cfg, max_ctx)
+    } else {
+        None
+    };
+    let mut budget_offset = 0u64;
+    let mut swa_pool_bytes = 0u64;
+    let clamp = matches!(backend, BackendKind::Vulkan | BackendKind::Hip);
+    let mut host_budget = false;
+    // Bytes per page of the largest single Vulkan buffer, when that is only part of `page_bytes`.
+    let mut vk_buffer_page_bytes: Option<u64> = None;
+    let page_bytes = if cfg.arch == "xing4_0" || cfg.arch == "deepseek2" {
+        let x = crate::xing_exec::XingConfig::from_gguf(g)?;
+        let hd = x.kv_rank + x.n_rot;
+        // Both GPU pipelines keep the MLA latent cache in VRAM as FP16 (the Vulkan host f32 copy is
+        // only built for the CPU fallback), so budget it against free VRAM.
+        if matches!(backend, BackendKind::Hip | BackendKind::Vulkan) {
+            PAGE_TOKENS as u64 * x.n_layer as u64 * hd as u64 * 2
+        } else {
+            host_budget = true;
+            PAGE_TOKENS as u64 * x.n_layer as u64 * hd as u64 * 4
+        }
+    } else if cfg.arch == "qwen4exp" {
+        // The CPU executor keeps its own contiguous KV and the pager pages are bookkeeping only; the Vulkan one
+        // holds the KV and indexer caches in VRAM next to the dense weights, so budget them like other models
+        // (the routed experts take whatever VRAM is left, see `Qwen4VkExec::new`).
+        match (backend, crate::qwen4_exec::Qwen4Mem::from_gguf(g, crate::qwen4_vk_batch())) {
+            (BackendKind::Vulkan, Some(plan)) => {
+                weight_bytes = plan.min_resident() + crate::qwen4_exec::Qwen4Mem::vision_reserve(g);
+                vk_buffer_page_bytes = Some(plan.kv_buffer_page_bytes);
+                plan.page_bytes
+            }
+            _ => 0,
+        }
+    } else if cfg.arch.starts_with("nemotron_h") {
+        // The executor keeps its own KV for the few attention layers.
+        0
+    } else if cfg.arch == "nemochonk" {
+        // 8 MQA layers (1 KV head x 256) with tiny KV footprint; NemoChonkVkExec budgets VRAM + GTT MoE directly.
+        0
+    } else if cfg.arch == "inkling2_loop" {
+        let (growth, swa) = inkling_kv_plan(g, max_ctx);
+        budget_offset = swa;
+        growth
+    } else if let Some(plan) = &swa_plan {
+        let (global, swa) = kv_page_bytes_split(cfg, kv_q8, kv_pair_words, &plan.layer_swa);
+        swa_pool_bytes = swa * plan.pool_pages() as u64;
+        budget_offset += swa_pool_bytes;
+        note!(
+            log,
+            "ocak: SWA KV pool: {} leases x {} pages ({} MiB) for the sliding-window layers",
+            plan.n_leases,
+            plan.ring_pages,
+            swa_pool_bytes >> 20
+        );
+        global
+    } else {
+        kv_page_bytes(cfg, kv_q8, kv_pair_words, true)
+    };
+    let mut n_pages = kv_pages.max(max_ctx.div_ceil(PAGE_TOKENS) + 16);
+    // Shrink the context rather than overcommitting VRAM.
+    if kv_gtt && page_bytes > 0 {
+        if let Some(ram) = host_kv_budget() {
+            let pages = (ram / page_bytes) as usize;
+            let need = max_ctx.div_ceil(PAGE_TOKENS) + 16;
+            if pages < need {
+                let new_ctx = ((pages.saturating_sub(16) * PAGE_TOKENS) / 256 * 256).max(2048).min(max_ctx);
+                if new_ctx < max_ctx {
+                    note!(log, "ocak: requested max_ctx {max_ctx} does not fit in host RAM; using {new_ctx}");
+                    max_ctx = new_ctx;
+                }
+            }
+            // Never below what the (possibly shrunk) context needs: with too little free RAM
+            // `pages` could reach 0 and every request would fail with KvExhausted.
+            let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
+            if pages < min_pages {
+                return Err(EngineError::Backend(format!(
+                    "OCAK_KV_GTT: available host RAM fits {pages} KV pages, the minimum {max_ctx}-token context needs {min_pages}"
+                )));
+            }
+            n_pages = n_pages.min(pages).max(min_pages);
+        }
+    } else if clamp && page_bytes > 0 {
+        let budget = if host_budget {
+            host_kv_budget()
+        } else {
+            vram_kv_budget(free_vram, weight_bytes)
+        };
+        if let Some(budget) = budget {
+            let budget = budget.saturating_sub(budget_offset);
+            let fit_pages = (budget / page_bytes) as usize;
+            let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
+            if fit_pages < min_pages {
+                let fit_ctx = (fit_pages.saturating_sub(16) * PAGE_TOKENS) / 256 * 256;
+                let new_ctx = fit_ctx.max(2048).min(max_ctx);
+                if new_ctx < max_ctx {
+                    note!(log, "ocak: requested max_ctx {max_ctx} does not fit in free VRAM; using {new_ctx}");
+                    max_ctx = new_ctx;
+                }
+            }
+            let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
+            n_pages = n_pages.min(fit_pages).max(min_pages);
+        }
+    }
+    // A single Vulkan storage buffer cannot be addressed past 4 GiB: a larger KV pool silently reads
+    // garbage for the layers beyond that point (found as incoherent output on Qwen3-4B at 32k context).
+    if matches!(backend, BackendKind::Vulkan) && !host_budget && page_bytes > 0 {
+        let (pages, ctx) = cap_kv_pages_for_vulkan_fixed(n_pages, max_ctx, vk_buffer_page_bytes.unwrap_or(page_bytes), swa_pool_bytes);
+        if ctx < max_ctx {
+            note!(
+                log,
+                "ocak: a {max_ctx}-token context needs a KV buffer over Vulkan's 4 GiB limit; using {ctx}"
+            );
+        } else if pages < n_pages {
+            note!(
+                log,
+                "ocak: KV pool limited to {pages} pages (Vulkan storage buffers are limited to 4 GiB)"
+            );
+        }
+        n_pages = pages;
+        max_ctx = ctx;
+    }
+    #[cfg(feature = "vulkan")]
+    let vk_kv_hadamard = matches!(backend, BackendKind::Vulkan)
+        && matches!(
+            ocak_vk::kv_mode(),
+            ocak_vk::KvMode::HQ4 | ocak_vk::KvMode::HK8V4 | ocak_vk::KvMode::HK4V2
+        );
+    #[cfg(not(feature = "vulkan"))]
+    let vk_kv_hadamard = false;
+    let kv_hadamard = vk_kv_hadamard || matches!(hip_kv_mode, 4..=6);
+    let kv_format = if matches!(backend, BackendKind::CpuAvx2) && generic {
+        "f32"
+    } else if kv_gtt {
+        match (kv_pair_words, kv_hadamard) {
+            (8, true) => "hk4v2-gtt",
+            (10, true) => "hq4-gtt",
+            (10, false) => "q4-gtt",
+            (14, true) => "hk8v4-gtt",
+            (14, false) => "k8v4-gtt",
+            _ => "q8-gtt",
+        }
+    } else if kv_q8 {
+        match (kv_pair_words, kv_hadamard) {
+            (8, true) => "hk4v2",
+            (10, true) => "hq4",
+            (10, false) => "q4",
+            (14, true) => "hk8v4",
+            (14, false) => "k8v4",
+            _ => "q8",
+        }
+    } else if cfg.arch == "xing4_0" || cfg.arch == "deepseek2" {
+        if host_budget {
+            "mla-f32-host"
+        } else {
+            "mla-f16"
+        }
+    } else if cfg.arch == "nemochonk" {
+        "nemochonk-kv"
+    } else if cfg.arch.starts_with("nemotron_h") {
+        "nemotron-h-kv"
+    } else if cfg.arch == "inkling2_loop" {
+        "inkling-f16"
+    } else {
+        "f16"
+    };
+    let kv_bytes = n_pages as u64 * page_bytes;
+    Ok(MemPlan {
+        n_cpu_moe,
+        weight_bytes,
+        hip_kv_mode,
+        swa_plan,
+        n_pages,
+        max_ctx,
+        page_bytes,
+        fixed_kv_bytes: budget_offset,
+        kv_format,
+        kv_bytes,
+    })
+}
+
 /// MoE layers whose experts live in host memory (GTT) instead of VRAM, so the rest of the model plus
 /// the KV cache and prefill buffers fit. The fixed defaults (8 for Xing up to 11 GiB, otherwise 12) were
 /// tuned on a 12 GB card; when less VRAM is free (a desktop using more of it) the count grows until the
 /// device-resident weights fit the free VRAM minus a per-model reserve for KV and scratch, because
 /// overcommitting makes amdgpu evict buffers to GTT and every kernel thrash. It never goes below the
 /// tuned default. `OCAK_N_CPU_MOE=N` overrides.
-fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: Option<u64>) -> usize {
+fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: Option<u64>, log: bool) -> usize {
     if let Some(n) = std::env::var("OCAK_N_CPU_MOE").ok().and_then(|v| v.parse::<usize>().ok()) {
         return n;
     }
@@ -4357,7 +4444,7 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
         .unwrap_or(n_layers);
     // The fixed default is tuned for a 12 GB card; with the free VRAM known, a bigger card keeps more layers resident.
     let n = derived.min(n_layers);
-    if n != fixed {
+    if n != fixed && log {
         eprintln!(
             "ocak: {} MiB VRAM free: keeping the experts of {n} layers in host memory (default {fixed})",
             free >> 20
@@ -5698,13 +5785,13 @@ mod tests {
             eprintln!(
                 "{m}: free {:?} MiB -> {} (default {})",
                 free.map(|f| f >> 20),
-                choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, free),
-                choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, None)
+                choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, free, false),
+                choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, None, false)
             );
             for gib in [8u64, 10, 11, 16, 20, 24] {
                 eprintln!(
                     "  with {gib} GiB free -> {}",
-                    choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, Some(gib << 30))
+                    choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, Some(gib << 30), false)
                 );
             }
         }

@@ -30,6 +30,8 @@ fn default_models_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("./models"))
 }
 
+#[path = "../assess.rs"]
+mod assess;
 #[path = "../chat.rs"]
 mod chat;
 #[path = "../connect.rs"]
@@ -202,6 +204,25 @@ enum Cmd {
         /// API key of an ocakd started with --api-key.
         #[arg(long, env = "OCAK_API_KEY")]
         api_key: Option<String>,
+    },
+    /// Will a model fit? Weights, KV cache and context from the GGUF header and the free VRAM/RAM, without loading it
+    Assess {
+        /// Model file, or the id (or a unique part of it) of a model in the models folder
+        model: String,
+        /// Context to plan for, in tokens
+        #[arg(long, default_value_t = 32768)]
+        ctx: usize,
+        /// vk (default), hip or cpu
+        #[arg(long, default_value = "vk")]
+        backend: String,
+        /// Plan for this much free VRAM (GiB) instead of what the GPU reports now
+        #[arg(long)]
+        vram: Option<f64>,
+        #[arg(long, env = "OCAK_MODELS_DIR")]
+        models_dir: Option<PathBuf>,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Point a coding agent at ocakd: writes Claude Code, OpenCode or Pi settings (backs up the file first)
     Connect {
@@ -507,6 +528,23 @@ async fn async_main(cli: Cli) -> Result<()> {
             if let Some(report) = ocak_vk::take_gpu_profile_report() {
                 eprintln!("{report}");
             }
+        }
+        Cmd::Assess {
+            model,
+            ctx,
+            backend,
+            vram,
+            models_dir,
+            json,
+        } => {
+            let bk = match backend.as_str() {
+                "cpu" => BackendKind::CpuAvx2,
+                "hip" => BackendKind::Hip,
+                "vk" | "vulkan" => BackendKind::Vulkan,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
+            };
+            let dir = models_dir.unwrap_or_else(default_models_dir);
+            tokio::task::spawn_blocking(move || assess::run(&model, &dir, bk, ctx, vram, json)).await??;
         }
         Cmd::Tokenize { model, text } => {
             let g = ocak_gguf::GgufFile::open(&model)?;

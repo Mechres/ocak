@@ -11,6 +11,7 @@ pub mod dflash;
 pub mod engine;
 pub mod exec;
 pub mod expert_cache;
+pub mod fit;
 #[cfg(feature = "vulkan")]
 pub mod gpu_mem;
 #[cfg(feature = "hip")]
