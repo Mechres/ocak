@@ -282,6 +282,11 @@ impl<'a> Recorder<'a> {
         if ty == WType::Q8_0 && ((k as u64) * (m as u64) < (2 << 20) || k < 4096) {
             return false;
         }
+        // Q5_1 stays on float decode matvec (qmmq_q5_1 / qmmqg_q5_1 still run in prefill):
+        // in Nemotron-H / Cascade-3 shared experts, an un-deferred quant_q8 barrier hurts decode overlap.
+        if ty == WType::Q5_1 {
+            return false;
+        }
         self.qmv_int8_dispatch(ty, w, w_off, x, x_off, y, y_off, k, m, batch)
     }
 

@@ -2460,6 +2460,7 @@ fn vk_qmv_int8_matches_classic() {
         WType::PTQ1_0,
         WType::Q5_0,
         WType::Q4_0,
+        WType::Q5_1,
     ] {
         let rb = wt.row_bytes(k as u32) as usize;
         let raw: Vec<u8> = if wt == WType::PTQ1_0 {

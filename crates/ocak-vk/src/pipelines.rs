@@ -1040,6 +1040,7 @@ impl Pipelines {
                 bp(qmm_spv!("/qmmq256_ptq1_0.spv", "/qmmq256_16_ptq1_0.spv"), "qmmq256_ptq1_0", 5, 40)?,
                 bp(qmm_spv!("/qmmq256_q5_0.spv", "/qmmq256_16_q5_0.spv"), "qmmq256_q5_0", 5, 40)?,
                 bp(qmm_spv!("/qmmq256_q4_0.spv", "/qmmq256_16_q4_0.spv"), "qmmq256_q4_0", 5, 40)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq256_q5_1.spv")), "qmmq256_q5_1", 5, 40)?,
             ],
             qmmq: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_q4_k.spv")), "qmmq_q4_k", 5, 40)?,
@@ -1061,6 +1062,7 @@ impl Pipelines {
                 bp(qmm_spv!("/qmmq_ptq1_0.spv", "/qmmq16_ptq1_0.spv"), "qmmq_ptq1_0", 5, 40)?,
                 bp(qmm_spv!("/qmmq_q5_0.spv", "/qmmq16_q5_0.spv"), "qmmq_q5_0", 5, 40)?,
                 bp(qmm_spv!("/qmmq_q4_0.spv", "/qmmq16_q4_0.spv"), "qmmq_q4_0", 5, 40)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_q5_1.spv")), "qmmq_q5_1", 5, 40)?,
             ],
             qmvqi: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q4_k.spv")), "qmvqi_q4_k", 6, 44)?,
@@ -1109,6 +1111,7 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_ptq1_0.spv")), "qmvq_ptq1_0", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q5_0.spv")), "qmvq_q5_0", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q4_0.spv")), "qmvq_q4_0", 5, 32)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q5_1.spv")), "qmvq_q5_1", 5, 32)?,
             ],
             qmmqg: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q4_k.spv")), "qmmqg_q4_k", 6, 52)?,
@@ -1140,6 +1143,7 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_ptq1_0.spv")), "qmmqg_ptq1_0", 6, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q5_0.spv")), "qmmqg_q5_0", 6, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q4_0.spv")), "qmmqg_q4_0", 6, 52)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q5_1.spv")), "qmmqg_q5_1", 6, 52)?,
             ],
         })
     }
