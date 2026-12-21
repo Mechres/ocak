@@ -404,7 +404,7 @@ impl NativeEngine {
         let mut host_budget = false;
         // Bytes per page of the largest single Vulkan buffer, when that is only part of `page_bytes`.
         let mut vk_buffer_page_bytes: Option<u64> = None;
-        let page_bytes = if cfg.arch == "xing4_0" {
+        let page_bytes = if cfg.arch == "xing4_0" || cfg.arch == "deepseek2" {
             let x = crate::xing_exec::XingConfig::from_gguf(&g)?;
             let hd = x.kv_rank + x.n_rot;
             // Both GPU pipelines keep the MLA latent cache in VRAM as FP16 (the Vulkan host f32 copy is
@@ -532,7 +532,7 @@ impl NativeEngine {
                 (14, false) => "k8v4",
                 _ => "q8",
             }
-        } else if cfg.arch == "xing4_0" {
+        } else if cfg.arch == "xing4_0" || cfg.arch == "deepseek2" {
             if host_budget {
                 "mla-f32-host"
             } else {
@@ -584,12 +584,14 @@ impl NativeEngine {
                 BackendKind::Vulkan => Box::new(crate::qwen4_vk::Qwen4VkExec::new(Arc::clone(&g), max_ctx)?),
                 _ => Box::new(crate::qwen4_exec::Qwen4Exec::new(Arc::clone(&g), max_ctx)?),
             }
-        } else if cfg.arch == "xing4_0" {
+        } else if cfg.arch == "xing4_0" || cfg.arch == "deepseek2" {
             match opts.backend {
                 #[cfg(feature = "hip")]
-                BackendKind::Hip => Box::new(crate::xing_hip::XingHipExec::new(Arc::clone(&g), max_ctx, n_cpu_moe)?),
+                BackendKind::Hip if cfg.arch == "xing4_0" => {
+                    Box::new(crate::xing_hip::XingHipExec::new(Arc::clone(&g), max_ctx, n_cpu_moe)?)
+                }
                 #[cfg(not(feature = "hip"))]
-                BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
+                BackendKind::Hip if cfg.arch == "xing4_0" => return Err(EngineError::Backend("hip feature disabled".into())),
                 _ => Box::new(crate::xing_exec::XingExec::new(
                     Arc::clone(&g),
                     opts.backend == BackendKind::Vulkan,
@@ -3863,7 +3865,7 @@ impl NativeEngine {
     /// request to resume from. Nemotron-H and NemoChonk only on executors that export their state (the Vulkan ones).
     fn linear_reuse(&self) -> bool {
         match self.cfg.arch.as_str() {
-            "xing4_0" | "inkling2_loop" | "qwen4exp" => true,
+            "xing4_0" | "deepseek2" | "inkling2_loop" | "qwen4exp" => true,
             a => (turn_snap_arch(a) || end_snap_arch(a)) && self.linear_export,
         }
     }
@@ -3994,7 +3996,7 @@ impl NativeEngine {
             // Xing's cache is pure per-position KV, so any common prefix resumes. Inkling also carries conv
             // histories and a sliding-window ring that only match the end of the previous sequence.
             let usable = match self.cfg.arch.as_str() {
-                "xing4_0" => lcp,
+                "xing4_0" | "deepseek2" => lcp,
                 a if lcp == cached.len() && (end_snap_arch(a) || turn_snap_arch(a)) && self.linear_reuse() => lcp,
                 _ => 0,
             };

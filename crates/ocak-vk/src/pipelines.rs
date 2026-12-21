@@ -755,7 +755,7 @@ impl Pipelines {
                 3,
                 48,
             )?,
-            mla_attn: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mla_attn.spv")), "mla_attn", 5, 36)?,
+            mla_attn: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mla_attn.spv")), "mla_attn", 5, 40)?,
             mla_unpack_latent: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/mla_unpack_latent.spv")),
                 "mla_unpack_latent",

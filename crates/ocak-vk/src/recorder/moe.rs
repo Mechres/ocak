@@ -157,7 +157,7 @@ impl<'a> Recorder<'a> {
         } else {
             k.is_multiple_of(256)
         };
-        if let (Some((qi, gx_qi)), true) = (qi, qmv_int8_enabled() && count <= 32 && k_ok) {
+        if let (Some((qi, gx_qi)), true) = (qi, qmv_int8_enabled() && count <= 32 && k_ok && (x_stride == 0 || x_stride == k)) {
             let per_slot = x_stride != 0;
             let rows = if per_slot { count } else { 1 };
             if let (true, Some(q_off)) = (off_u32(slice_bytes).is_multiple_of(4), self.quantize_q8(x, x_off, k, rows)) {

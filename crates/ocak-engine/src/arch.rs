@@ -271,6 +271,16 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("xing4_0")
     },
     ArchSpec {
+        // DeepSeek-V2 / V2-Lite / V3 / GLM-4.7-Flash / Kimi-K2: MLA attention + leading dense + MoE + shared expert.
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        default_cpu_moe: 12,
+        moe_vram_reserve_mb: 1536,
+        allows_custom_rope_scaling: true,
+        ..ArchSpec::base("deepseek2")
+    },
+    ArchSpec {
         moe: MoeStyle::Custom,
         custom_exec: true,
         hip_spills_experts: true,

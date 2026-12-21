@@ -250,6 +250,8 @@ impl Tokenizer {
             || pre == "llama-v3"
             || pre.contains("llama-bpe")
             || pre == "dbrx"
+            || pre == "glm4"
+            || pre == "chatglm-bpe"
             || pre.contains("minicpm")
             || pre.contains("inkling")
             || pre.contains("lfm");

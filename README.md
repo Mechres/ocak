@@ -29,7 +29,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
   GPU submit per generated token.
 - **Wide model support.** Llama / Qwen2, Liquid LFM2 / LFM3, Qwen3.5 / Qwen3.8 hybrids (Gated
   DeltaNet + attention), Xing4.0 29B MoE (MLA), Inkling-2-Mini 26B looped MoE, Qwen4-35B-A3B MoE
-  (hyper-connections, image input), image input for Qwen3-VL, Gemma 3, Gemma 4 and Muse Glimmer, audio input for Gemma 4, Qwen3-ASR speech recognition. 23 weight formats on the GPU, from `F32` down to 1.58-bit `PTQ1_0`.
+  (hyper-connections, image input), `gpt-oss` (native `MXFP4` MoE, attention sinks), `deepseek2` (MLA MoE: DeepSeek-V2/V3, GLM-4.7-Flash, Kimi-K2), image input for Qwen3-VL, Gemma 3, Gemma 4 and Muse Glimmer, audio input for Gemma 4, Qwen3-ASR speech recognition. 24 weight formats on the GPU, from `F32` down to 1.58-bit `PTQ1_0` and `MXFP4`.
 - **Speculative decoding.** Native NextN MTP draft heads, DFlash / DFlash-2 block-diffusion drafters, and lossless prompt-lookup (including adaptive `3–7`-token drafting on pure-attention models and lossless Mamba-2 state rollback on Nemotron-H / Cascade-3 / Bolt), all verified to be lossless (greedy output is identical with speculation on and off, and sampled DFlash-2 uses exact rejection sampling).
 - **Long contexts on a 12 GB card.** Paged 8-bit and Hadamard-rotated 4-bit (`OCAK_KV_QUANT=hq4` / `hk8v4`, `-44%` / `-22%` KV VRAM with `2.5–3.0×` lower KL than plain `q4`, on Vulkan and HIP) KV cache, radix-tree prefix reuse, optional KV
   in system RAM, and MoE experts spilled to host memory with automatic VRAM budgeting. Gemma 3/4
@@ -67,6 +67,8 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 | `bienenelfe1` | Bienenelfe-Mini (12B, 384 experts, 6 + 1 shared), Bienenelfe-1.1 (78B-A3.5B, untested) | 513-token sliding-window layers with RoPE + NoPE global layers, sandwich norms, QK-norm, sigmoid router with logit selection bias; Vulkan and CPU (HIP falls back to Vulkan) |
 | `muse-glimmer` | Meta Muse Glimmer 1.5 30B (`meta-models/Muse-Glimmer-1.5-30B-GGUF`) | dense; 2048-token sliding-window layers with RoPE + NoPE global layers (3:1), sandwich norms, QK-norm, sigmoid output gate, normalized input embeddings, logit soft-cap; `self` / `user` / tool messages for reasoning and `<atem:...>` tool calls; image input with the model's `mmproj`; native DFlash / DFlash-2 block-diffusion speculative drafter (`dflash-*.gguf` sibling next to the model, auto-placed in GTT when VRAM is full); Vulkan and CPU. On a 12 GB card the 14.6 GiB Q4_K keeps ~12 of 52 layers in host memory (~6.4 tok/s plain, ~16.6–30.6 tok/s with lossless DFlash-2) |
 | `nanbeige` | Nanbeige4.3-3B (22x2 looped layers) | looped dense GQA with inter-loop RMSNorm and per-logical-layer KV cache; Vulkan, HIP and CPU |
+| `gpt-oss` | OpenAI gpt-oss-20B / 120B (32 / 128 experts, 4 active) | native `MXFP4` MoE with clamped SwiGLU, alternating SWA(128) + full attention with per-head attention sinks, YaRN RoPE, Q/K/V/O/router/expert biases; Vulkan (with VRAM + GTT + Bonus-Clock LRFU expert cache: 20B Q4_K_M 1194 tok/s prefill / 112 tok/s decode on 12 GB RX 6700 XT) and CPU |
+| `deepseek2` | DeepSeek-V2 / V2-Lite / V3 / R1, GLM-4.7-Flash (30B-A3B), Kimi-K2 | Multi-head Latent Attention (MLA) with absorbed decode + optional unabsorbed flash prefill, leading dense layers, softmax or sigmoid MoE with selection bias + shared expert, VRAM + GTT + Bonus-Clock LRFU expert cache (GLM-4.7-Flash IQ4_XS: 789 tok/s prefill / 56 tok/s decode on 12 GB RX 6700 XT); Vulkan and CPU |
 | `xing4_0` | Xing4.0-29B-A4B | 64-expert MoE, MLA attention, hyper-connections |
 | `inkling2_loop` | Inkling-2-Mini (26.4B) | looped 128-expert MoE, NVFP4 |
 | `qwen3a` + `qwen3vl` | Qwen3-ASR-1.7B | speech to text (`/v1/audio/transcriptions`) |
@@ -94,6 +96,8 @@ RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` 
 | Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (MoE, VRAM+GTT) | 17.0 GiB | 860 | 102 |
 | Muse-Glimmer-1.5-30B Q4_K (dense, 12/52 layers in GTT, DFlash-2) | 14.6 GiB | 250 | 31 |
 | NemoChonk-Nano-95B-A7B IQ2_S (MoE, 3-tier VRAM+GTT+CPU-mmap) | 26.8 GiB | 134 | 39 |
+| gpt-oss-20b Q4_K_M (MXFP4 MoE, VRAM+GTT) | 10.8 GiB | 1194 | 112 |
+| GLM-4.7-Flash IQ4_XS (`deepseek2` MLA MoE, VRAM+GTT) | 15.2 GiB | 789 | 56 |
 
 Against llama.cpp's Vulkan backend on the same card (speculative decoding off; full tables and method in
 [docs/COMPARISON.md](docs/COMPARISON.md)), Ocak's prefill is 16-21% faster on Qwen3.5-family hybrid models

@@ -27,6 +27,7 @@ pub struct XingConfig {
     pub n_embd: usize,
     pub n_ff_dense: usize,
     pub n_ff_exp: usize,
+    pub n_ff_shexp: usize,
     pub n_head: usize,
     pub q_rank: usize,
     pub kv_rank: usize,
@@ -37,6 +38,8 @@ pub struct XingConfig {
     pub n_used: usize,
     pub exp_weights_scale: f32,
     pub exp_weights_norm: bool,
+    pub sigmoid_router: bool,
+    pub has_hc: bool,
     pub hc_count: usize,
     pub hc_iters: usize,
     pub hc_eps: f32,
@@ -97,9 +100,10 @@ impl XingConfig {
 impl XingConfig {
     pub fn from_gguf(g: &GgufFile) -> Result<Self, EngineError> {
         let arch = g.architecture().unwrap_or("");
-        if arch != "xing4_0" {
-            return Err(EngineError::Unsupported(format!("expected xing4_0, got {arch}")));
+        if arch != "xing4_0" && arch != "deepseek2" {
+            return Err(EngineError::Unsupported(format!("expected xing4_0 or deepseek2, got {arch}")));
         }
+        let has_hc = arch == "xing4_0";
         let u = |k: &str, d: u64| g.arch_u64(k).unwrap_or(d) as usize;
         let f = |k: &str, d: f64| g.arch_f64(k).unwrap_or(d) as f32;
         let block_count = u("block_count", 40);
@@ -112,27 +116,44 @@ impl XingConfig {
         let embd = g
             .tensor("token_embd.weight")
             .ok_or_else(|| EngineError::Unsupported("missing token_embd".into()))?;
+        let n_layer = block_count.saturating_sub(nextn);
+        let n_vocab = embd.n_rows();
+        let n_ff_exp = u("expert_feed_forward_length", 1024);
+        let n_expert_shared = u("expert_shared_count", 1);
+        let gating_func = u("expert_gating_func", 0);
+        let sigmoid_router = if has_hc {
+            true
+        } else {
+            match gating_func {
+                1 => false,
+                2 => true,
+                _ => (n_layer == 47 || n_layer == 48) && n_vocab == 154880,
+            }
+        };
         Ok(Self {
-            n_layer: block_count.saturating_sub(nextn),
+            n_layer,
             n_embd: u("embedding_length", 3584),
             n_ff_dense: u("feed_forward_length", 9216),
-            n_ff_exp: u("expert_feed_forward_length", 1024),
+            n_ff_exp,
+            n_ff_shexp: n_ff_exp * n_expert_shared.max(1),
             n_head: u("attention.head_count", 32),
-            q_rank: u("attention.q_lora_rank", 768),
+            q_rank: u("attention.q_lora_rank", if has_hc { 768 } else { 0 }),
             kv_rank: u("attention.kv_lora_rank", 512),
             key_dim: u("attention.key_length_mla", 192),
             value_dim: u("attention.value_length_mla", 128),
             n_rot: u("rope.dimension_count", 64),
             n_expert: u("expert_count", 64),
             n_used: u("expert_used_count", 4),
-            exp_weights_scale: f("expert_weights_scale", 2.0),
-            exp_weights_norm: g.get_bool("xing4_0.expert_weights_norm").unwrap_or(true),
-            hc_count: u("hyper_connection.count", 4),
+            exp_weights_scale: f("expert_weights_scale", if has_hc { 2.0 } else { 1.0 }),
+            exp_weights_norm: g.get_bool(&format!("{arch}.expert_weights_norm")).unwrap_or(has_hc),
+            sigmoid_router,
+            has_hc,
+            hc_count: if has_hc { u("hyper_connection.count", 4) } else { 0 },
             hc_iters: u("hyper_connection.sinkhorn_iterations", 20),
             hc_eps: f("hyper_connection.epsilon", 1e-6),
             eps: f("attention.layer_norm_rms_epsilon", 1e-6),
             rope_base: f("rope.freq_base", 10000.0),
-            rope_factor: f("rope.scaling.factor", 64.0),
+            rope_factor: f("rope.scaling.factor", if has_hc { 64.0 } else { 1.0 }),
             rope_orig_ctx: u("rope.scaling.original_context_length", 4096),
             yarn_beta_fast: f("rope.scaling.yarn_beta_fast", 32.0),
             yarn_beta_slow: f("rope.scaling.yarn_beta_slow", 1.0),
@@ -270,13 +291,13 @@ fn upload_f32_buf(ctx: &Arc<VkContext>, data: &[f32]) -> Option<Buffer> {
 
 #[cfg(feature = "vulkan")]
 struct XingGpuLayer {
-    hc_attn_fn: VkMat,
-    hc_attn_params: Buffer,
-    hc_ffn_fn: VkMat,
-    hc_ffn_params: Buffer,
+    hc_attn_fn: Option<VkMat>,
+    hc_attn_params: Option<Buffer>,
+    hc_ffn_fn: Option<VkMat>,
+    hc_ffn_params: Option<Buffer>,
     attn_norm: Buffer,
     ffn_norm: Buffer,
-    q_a_norm: Buffer,
+    q_a_norm: Option<Buffer>,
     kv_a_norm: Buffer,
     gate_inp: Option<VkMat>,
     exp_probs_b: Option<Buffer>,
@@ -371,12 +392,12 @@ enum XingFfn {
 }
 
 struct XingLayer {
-    hc_attn: HcWeights,
-    hc_ffn: HcWeights,
+    hc_attn: Option<HcWeights>,
+    hc_ffn: Option<HcWeights>,
     attn_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
-    wq_a: TensorInfo,
-    q_a_norm: Vec<f32>,
+    wq_a: Option<TensorInfo>,
+    q_a_norm: Option<Vec<f32>>,
     wq_b: TensorInfo,
     wkv_a: TensorInfo,
     kv_a_norm: Vec<f32>,
@@ -574,26 +595,43 @@ impl XingExec {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
-            let hc_attn = HcWeights {
-                fn_w: req(&g, &p("hc_attn_fn.weight"))?,
-                scale: f32v(&g, &p("hc_attn_scale.weight"))?,
-                base: f32v(&g, &p("hc_attn_base.weight"))?,
+            let hc_attn = if cfg.has_hc {
+                Some(HcWeights {
+                    fn_w: req(&g, &p("hc_attn_fn.weight"))?,
+                    scale: f32v(&g, &p("hc_attn_scale.weight"))?,
+                    base: f32v(&g, &p("hc_attn_base.weight"))?,
+                })
+            } else {
+                None
             };
-            let hc_ffn = HcWeights {
-                fn_w: req(&g, &p("hc_ffn_fn.weight"))?,
-                scale: f32v(&g, &p("hc_ffn_scale.weight"))?,
-                base: f32v(&g, &p("hc_ffn_base.weight"))?,
+            let hc_ffn = if cfg.has_hc {
+                Some(HcWeights {
+                    fn_w: req(&g, &p("hc_ffn_fn.weight"))?,
+                    scale: f32v(&g, &p("hc_ffn_scale.weight"))?,
+                    base: f32v(&g, &p("hc_ffn_base.weight"))?,
+                })
+            } else {
+                None
             };
-            let wq_a = req(&g, &p("attn_q_a.weight"))?;
+            let wq_a = if cfg.q_rank > 0 {
+                Some(req(&g, &p("attn_q_a.weight"))?)
+            } else {
+                None
+            };
             let wkv_a = req(&g, &p("attn_kv_a_mqa.weight"))?;
-            let wq_b = req(&g, &p("attn_q_b.weight"))?;
+            let wq_b = if cfg.q_rank > 0 {
+                req(&g, &p("attn_q_b.weight"))?
+            } else {
+                req(&g, &p("attn_q.weight"))?
+            };
             let wk_b = req(&g, &p("attn_k_b.weight"))?;
             let wv_b = req(&g, &p("attn_v_b.weight"))?;
             let wo = req(&g, &p("attn_output.weight"))?;
             #[cfg(feature = "vulkan")]
             let (vk_wq_a, vk_wkv_a, vk_wq_b, vk_wk_b, vk_wv_b, vk_wo) = match &vk {
                 Some(c) => (
-                    try_upload_mat(c, &g, &wq_a).or_else(|| try_upload_mat_gtt(c, &g, &wq_a)),
+                    wq_a.as_ref()
+                        .and_then(|t| try_upload_mat(c, &g, t).or_else(|| try_upload_mat_gtt(c, &g, t))),
                     try_upload_mat(c, &g, &wkv_a).or_else(|| try_upload_mat_gtt(c, &g, &wkv_a)),
                     try_upload_mat(c, &g, &wq_b).or_else(|| try_upload_mat_gtt(c, &g, &wq_b)),
                     try_upload_mat(c, &g, &wk_b).or_else(|| try_upload_mat_gtt(c, &g, &wk_b)),
@@ -730,7 +768,11 @@ impl XingExec {
                 attn_norm: f32v(&g, &p("attn_norm.weight"))?,
                 ffn_norm: f32v(&g, &p("ffn_norm.weight"))?,
                 wq_a,
-                q_a_norm: f32v(&g, &p("attn_q_a_norm.weight"))?,
+                q_a_norm: if cfg.q_rank > 0 {
+                    Some(f32v(&g, &p("attn_q_a_norm.weight"))?)
+                } else {
+                    None
+                },
                 wq_b,
                 wkv_a,
                 kv_a_norm: f32v(&g, &p("attn_kv_a_norm.weight"))?,
@@ -772,7 +814,7 @@ impl XingExec {
                 let y = c
                     .create_device_buffer((cfg.n_vocab.max(cfg.n_ff_dense).max(cfg.n_head * (cfg.key_dim + cfg.kv_rank)) * 4) as u64)
                     .ok();
-                let ffn_cap = cfg.n_ff_dense.max((cfg.n_used + 1) * cfg.n_ff_exp);
+                let ffn_cap = cfg.n_ff_dense.max(cfg.n_used * cfg.n_ff_exp + cfg.n_ff_shexp);
                 let fg = c.create_device_buffer((XING_PREFILL_BATCH * ffn_cap * 4) as u64).ok();
                 let fu = c.create_device_buffer((XING_PREFILL_BATCH * ffn_cap * 4) as u64).ok();
                 let fa = c.create_device_buffer((XING_PREFILL_BATCH * ffn_cap * 4) as u64).ok();
@@ -790,12 +832,6 @@ impl XingExec {
                 let mut g_layers = Vec::with_capacity(cfg.n_layer);
                 let mut ok = true;
                 for l in &layers {
-                    let mut p_attn = Vec::with_capacity(27);
-                    p_attn.extend_from_slice(&l.hc_attn.scale);
-                    p_attn.extend_from_slice(&l.hc_attn.base);
-                    let mut p_ffn = Vec::with_capacity(27);
-                    p_ffn.extend_from_slice(&l.hc_ffn.scale);
-                    p_ffn.extend_from_slice(&l.hc_ffn.base);
                     let (gate_inp, exp_probs_b) = match &l.ffn {
                         XingFfn::Moe { gate_inp, exp_probs_b, .. } => (
                             try_upload_mat(c, &g, gate_inp).or_else(|| try_upload_mat_gtt(c, &g, gate_inp)),
@@ -803,14 +839,29 @@ impl XingExec {
                         ),
                         XingFfn::Dense { .. } => (None, None),
                     };
-                    if let (Some(haf), Some(hap), Some(hff), Some(hfp), Some(an), Some(fn_), Some(qan), Some(kvan)) = (
-                        try_upload_mat(c, &g, &l.hc_attn.fn_w).or_else(|| try_upload_mat_gtt(c, &g, &l.hc_attn.fn_w)),
-                        upload_f32_buf(c, &p_attn),
-                        try_upload_mat(c, &g, &l.hc_ffn.fn_w).or_else(|| try_upload_mat_gtt(c, &g, &l.hc_ffn.fn_w)),
-                        upload_f32_buf(c, &p_ffn),
+                    let hc_pair = |hc: &Option<HcWeights>| -> Option<(Option<VkMat>, Option<Buffer>)> {
+                        match hc {
+                            None => Some((None, None)),
+                            Some(h) => {
+                                let mut params = Vec::with_capacity(27);
+                                params.extend_from_slice(&h.scale);
+                                params.extend_from_slice(&h.base);
+                                let fm = try_upload_mat(c, &g, &h.fn_w).or_else(|| try_upload_mat_gtt(c, &g, &h.fn_w))?;
+                                let pb = upload_f32_buf(c, &params)?;
+                                Some((Some(fm), Some(pb)))
+                            }
+                        }
+                    };
+                    let qan_opt = match &l.q_a_norm {
+                        Some(v) => Some(upload_f32_buf(c, v)),
+                        None => Some(None),
+                    };
+                    if let (Some((haf, hap)), Some((hff, hfp)), Some(an), Some(fn_), Some(qan), Some(kvan)) = (
+                        hc_pair(&l.hc_attn),
+                        hc_pair(&l.hc_ffn),
                         upload_f32_buf(c, &l.attn_norm),
                         upload_f32_buf(c, &l.ffn_norm),
-                        upload_f32_buf(c, &l.q_a_norm),
+                        qan_opt.and_then(|o| if l.q_a_norm.is_some() { o.map(Some) } else { Some(None) }),
                         upload_f32_buf(c, &l.kv_a_norm),
                     ) {
                         g_layers.push(XingGpuLayer {
@@ -830,19 +881,20 @@ impl XingExec {
                         break;
                     }
                 }
-                let mk = |n: usize| c.create_device_buffer((n * 4) as u64).ok();
+                let mk = |n: usize| c.create_device_buffer((n.max(1) * 4) as u64).ok();
                 let pb = XING_PREFILL_BATCH;
-                let ones_v = vec![1.0f32; 4 * cfg.n_embd];
-                let zero_b = vec![0.0f32; cfg.n_expert];
+                let sm = if cfg.has_hc { 4 } else { 1 };
+                let ones_v = vec![1.0f32; sm * cfg.n_embd];
+                let zero_b = vec![0.0f32; cfg.n_expert.max(1)];
                 let head_ids_v: Vec<f32> = (0..cfg.n_head as u32).map(f32::from_bits).collect();
                 if ok {
                     match (
                         upload_f32_buf(c, &ones_v),
-                        mk(pb * 4 * cfg.n_embd),
-                        mk(pb * 4 * cfg.n_embd),
-                        mk(pb * 4 * cfg.n_embd),
-                        mk(pb * 24),
-                        mk(pb * 24),
+                        mk(pb * sm * cfg.n_embd),
+                        mk(pb * sm * cfg.n_embd),
+                        mk(pb * sm * cfg.n_embd),
+                        mk(if cfg.has_hc { pb * 24 } else { 1 }),
+                        mk(if cfg.has_hc { pb * 24 } else { 1 }),
                         mk(pb * cfg.n_embd),
                         mk(pb * cfg.n_embd),
                         mk(pb * cfg.n_embd),
@@ -1260,13 +1312,14 @@ impl XingExec {
 
         let rb = self.embd.row_bytes();
         let emb_raw = self.g.tensor_data(&self.embd);
-        let mut streams = vec![0f32; bs * 4 * ne];
+        let sm = if c.has_hc { 4 } else { 1 };
+        let mut streams = vec![0f32; bs * sm * ne];
         let mut emb = vec![0f32; ne];
         for (t, &tok) in chunk.iter().enumerate() {
             let r = tok as usize;
             dequantize_row(self.embd.ty, &emb_raw[r * rb..(r + 1) * rb], &mut emb, ne);
-            for h in 0..4 {
-                let dst = (t * 4 + h) * ne;
+            for h in 0..sm {
+                let dst = (t * sm + h) * ne;
                 streams[dst..dst + ne].copy_from_slice(&emb);
             }
         }
@@ -1300,54 +1353,77 @@ impl XingExec {
                 (&gp.streams_b, &gp.streams_a)
             };
 
-            // 1. HC pre (attn)
-            rec.rms_norm_batch(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps, batch);
-            rec.barrier();
-            rec.qmm(
-                gl.hc_attn_fn.ty,
-                &gl.hc_attn_fn.buf,
-                0,
-                &gp.streams_norm,
-                0,
-                &gp.hc_mixes,
-                0,
-                gl.hc_attn_fn.k,
-                gl.hc_attn_fn.m,
-                batch,
-            );
-            rec.barrier();
-            rec.hc_sinkhorn_batch(&gp.hc_mixes, &gl.hc_attn_params, &gp.hc_out, c.hc_iters as u32, c.hc_eps, batch);
-            rec.barrier();
-            rec.hc_mix_batch(st_cur, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 0, batch);
+            // 1. HC pre (attn) or plain pre-norm
+            if c.has_hc {
+                let haf = gl.hc_attn_fn.as_ref().unwrap();
+                let hap = gl.hc_attn_params.as_ref().unwrap();
+                rec.rms_norm_batch(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps, batch);
+                rec.barrier();
+                rec.qmm(haf.ty, &haf.buf, 0, &gp.streams_norm, 0, &gp.hc_mixes, 0, haf.k, haf.m, batch);
+                rec.barrier();
+                rec.hc_sinkhorn_batch(&gp.hc_mixes, hap, &gp.hc_out, c.hc_iters as u32, c.hc_eps, batch);
+                rec.barrier();
+                rec.hc_mix_batch(st_cur, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 0, batch);
+                rec.barrier();
+                rec.rms_norm_batch(&gp.inp, 0, &gl.attn_norm, 0, &gp.normed, 0, ne as u32, c.eps, batch);
+            } else {
+                rec.rms_norm_batch(st_cur, 0, &gl.attn_norm, 0, &gp.normed, 0, ne as u32, c.eps, batch);
+            }
             rec.barrier();
 
             // 2. MLA Attention (batched projections + causal batched attention)
-            rec.rms_norm_batch(&gp.inp, 0, &gl.attn_norm, 0, &gp.normed, 0, ne as u32, c.eps, batch);
-            rec.barrier();
-            let va = l.vk_wq_a.as_ref().unwrap();
             let vkva = l.vk_wkv_a.as_ref().unwrap();
             let vqb = l.vk_wq_b.as_ref().unwrap();
             let vkb = l.vk_wk_b.as_ref().unwrap();
             let vvb = l.vk_wv_b.as_ref().unwrap();
             let vwo = l.vk_wo.as_ref().unwrap();
-            rec.qmm(va.ty, &va.buf, 0, &gp.normed, 0, &gp.q_a, 0, va.k, va.m, batch);
-            rec.qmm(vkva.ty, &vkva.buf, 0, &gp.normed, 0, &gp.kv_raw, 0, vkva.k, vkva.m, batch);
-            rec.barrier();
-            rec.rms_norm_batch(&gp.q_a, 0, &gl.q_a_norm, 0, &gp.q_an, 0, c.q_rank as u32, c.eps, batch);
-            rec.rms_norm_batch_strided(
-                &gp.kv_raw,
-                0,
-                &gl.kv_a_norm,
-                0,
-                &gp.kv_raw,
-                0,
-                latent as u32,
-                hd as u32,
-                c.eps,
-                batch,
-            );
-            rec.barrier();
-            rec.qmm(vqb.ty, &vqb.buf, 0, &gp.q_an, 0, &gp.q_full, 0, vqb.k, vqb.m, batch);
+            if c.q_rank > 0 {
+                let va = l.vk_wq_a.as_ref().unwrap();
+                rec.qmm(va.ty, &va.buf, 0, &gp.normed, 0, &gp.q_a, 0, va.k, va.m, batch);
+                rec.qmm(vkva.ty, &vkva.buf, 0, &gp.normed, 0, &gp.kv_raw, 0, vkva.k, vkva.m, batch);
+                rec.barrier();
+                rec.rms_norm_batch(
+                    &gp.q_a,
+                    0,
+                    gl.q_a_norm.as_ref().unwrap(),
+                    0,
+                    &gp.q_an,
+                    0,
+                    c.q_rank as u32,
+                    c.eps,
+                    batch,
+                );
+                rec.rms_norm_batch_strided(
+                    &gp.kv_raw,
+                    0,
+                    &gl.kv_a_norm,
+                    0,
+                    &gp.kv_raw,
+                    0,
+                    latent as u32,
+                    hd as u32,
+                    c.eps,
+                    batch,
+                );
+                rec.barrier();
+                rec.qmm(vqb.ty, &vqb.buf, 0, &gp.q_an, 0, &gp.q_full, 0, vqb.k, vqb.m, batch);
+            } else {
+                rec.qmm(vqb.ty, &vqb.buf, 0, &gp.normed, 0, &gp.q_full, 0, vqb.k, vqb.m, batch);
+                rec.qmm(vkva.ty, &vkva.buf, 0, &gp.normed, 0, &gp.kv_raw, 0, vkva.k, vkva.m, batch);
+                rec.barrier();
+                rec.rms_norm_batch_strided(
+                    &gp.kv_raw,
+                    0,
+                    &gl.kv_a_norm,
+                    0,
+                    &gp.kv_raw,
+                    0,
+                    latent as u32,
+                    hd as u32,
+                    c.eps,
+                    batch,
+                );
+            }
             rec.barrier();
             let kv_layer_off = (li * self.max_ctx * (hd / 2)) as u32;
             rec.rope_yarn_mla_batch(
@@ -1501,36 +1577,36 @@ impl XingExec {
             rec.barrier();
             rec.qmm(vwo.ty, &vwo.buf, 0, &gp.val_all, 0, &gp.block_out, 0, vwo.k, vwo.m, batch);
             rec.barrier();
-            rec.hc_mix_batch(st_cur, &gp.block_out, &gp.hc_out, st_nxt, ne as u32, 1, batch);
-            rec.barrier();
-            cur_a = !cur_a;
+            if c.has_hc {
+                rec.hc_mix_batch(st_cur, &gp.block_out, &gp.hc_out, st_nxt, ne as u32, 1, batch);
+                rec.barrier();
+                cur_a = !cur_a;
+            } else {
+                rec.add(st_cur, 0, &gp.block_out, 0, batch * ne as u32);
+                rec.barrier();
+            }
 
-            // 3. HC pre (FFN)
+            // 3. HC pre (FFN) or plain pre-norm
             let (st_cur, st_nxt) = if cur_a {
                 (&gp.streams_a, &gp.streams_b)
             } else {
                 (&gp.streams_b, &gp.streams_a)
             };
-            rec.rms_norm_batch(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps, batch);
-            rec.barrier();
-            rec.qmm(
-                gl.hc_ffn_fn.ty,
-                &gl.hc_ffn_fn.buf,
-                0,
-                &gp.streams_norm,
-                0,
-                &gp.hc_mixes,
-                0,
-                gl.hc_ffn_fn.k,
-                gl.hc_ffn_fn.m,
-                batch,
-            );
-            rec.barrier();
-            rec.hc_sinkhorn_batch(&gp.hc_mixes, &gl.hc_ffn_params, &gp.hc_out, c.hc_iters as u32, c.hc_eps, batch);
-            rec.barrier();
-            rec.hc_mix_batch(st_cur, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 0, batch);
-            rec.barrier();
-            rec.rms_norm_batch(&gp.inp, 0, &gl.ffn_norm, 0, &gp.normed, 0, ne as u32, c.eps, batch);
+            if c.has_hc {
+                let hff = gl.hc_ffn_fn.as_ref().unwrap();
+                let hfp = gl.hc_ffn_params.as_ref().unwrap();
+                rec.rms_norm_batch(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps, batch);
+                rec.barrier();
+                rec.qmm(hff.ty, &hff.buf, 0, &gp.streams_norm, 0, &gp.hc_mixes, 0, hff.k, hff.m, batch);
+                rec.barrier();
+                rec.hc_sinkhorn_batch(&gp.hc_mixes, hfp, &gp.hc_out, c.hc_iters as u32, c.hc_eps, batch);
+                rec.barrier();
+                rec.hc_mix_batch(st_cur, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 0, batch);
+                rec.barrier();
+                rec.rms_norm_batch(&gp.inp, 0, &gl.ffn_norm, 0, &gp.normed, 0, ne as u32, c.eps, batch);
+            } else {
+                rec.rms_norm_batch(st_cur, 0, &gl.ffn_norm, 0, &gp.normed, 0, ne as u32, c.eps, batch);
+            }
             rec.barrier();
 
             // 4. Dense or MoE FFN
@@ -1572,19 +1648,32 @@ impl XingExec {
                         None => (&gp.dummy_bias, false),
                     };
                     let n_used = c.n_used as u32;
-                    rec.moe_topk_batch(
-                        &gp.router_logits,
-                        bias_buf,
-                        &gp.top_ids,
-                        &gp.top_w,
-                        c.n_expert as u32,
-                        n_used,
-                        has_bias,
-                        c.exp_weights_norm,
-                        c.exp_weights_scale,
-                        batch,
-                    );
-                    rec.swiglu(bg, sh_off, bu, sh_off, ba, sh_off, batch * c.n_ff_exp as u32);
+                    if c.sigmoid_router {
+                        rec.moe_topk_batch(
+                            &gp.router_logits,
+                            bias_buf,
+                            &gp.top_ids,
+                            &gp.top_w,
+                            c.n_expert as u32,
+                            n_used,
+                            has_bias,
+                            c.exp_weights_norm,
+                            c.exp_weights_scale,
+                            batch,
+                        );
+                    } else {
+                        rec.moe_topk_softmax_batch(
+                            &gp.router_logits,
+                            &gp.top_ids,
+                            &gp.top_w,
+                            c.n_expert as u32,
+                            n_used,
+                            c.exp_weights_scale,
+                            None,
+                            batch,
+                        );
+                    }
+                    rec.swiglu(bg, sh_off, bu, sh_off, ba, sh_off, batch * vgs.m);
                     rec.barrier();
                     let (vg, vu, vd) = (
                         vk_gate_exps.as_ref().unwrap(),
@@ -1736,17 +1825,26 @@ impl XingExec {
                     rec.barrier();
                 }
             }
-            rec.hc_mix_batch(st_cur, &gp.block_out, &gp.hc_out, st_nxt, ne as u32, 1, batch);
-            rec.barrier();
-            cur_a = !cur_a;
+            if c.has_hc {
+                rec.hc_mix_batch(st_cur, &gp.block_out, &gp.hc_out, st_nxt, ne as u32, 1, batch);
+                rec.barrier();
+                cur_a = !cur_a;
+            } else {
+                rec.add(st_cur, 0, &gp.block_out, 0, batch * ne as u32);
+                rec.barrier();
+            }
         }
 
         let st_final = if cur_a { &gp.streams_a } else { &gp.streams_b };
         if out.logits || out.hidden {
-            rec.hc_mix_batch(st_final, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 2, batch);
-            rec.barrier();
             let last_off = ((bs - 1) * ne) as u64;
-            rec.rms_norm(&gp.inp, last_off, &gp.out_norm, 0, &gp.hidden_buf, 0, ne as u32, c.eps);
+            if c.has_hc {
+                rec.hc_mix_batch(st_final, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 2, batch);
+                rec.barrier();
+                rec.rms_norm(&gp.inp, last_off, &gp.out_norm, 0, &gp.hidden_buf, 0, ne as u32, c.eps);
+            } else {
+                rec.rms_norm(st_final, last_off, &gp.out_norm, 0, &gp.hidden_buf, 0, ne as u32, c.eps);
+            }
             rec.barrier();
         }
         if out.logits {
@@ -1785,8 +1883,9 @@ impl XingExec {
         let rb = self.embd.row_bytes();
         let r = token as usize;
         dequantize_row(self.embd.ty, &self.g.tensor_data(&self.embd)[r * rb..(r + 1) * rb], &mut emb, ne);
-        let mut streams = vec![0f32; 4 * ne];
-        for h in 0..4 {
+        let sm = if c.has_hc { 4 } else { 1 };
+        let mut streams = vec![0f32; sm * ne];
+        for h in 0..sm {
             streams[h * ne..(h + 1) * ne].copy_from_slice(&emb);
         }
 
@@ -1813,43 +1912,46 @@ impl XingExec {
                     (&gp.streams_b, &gp.streams_a)
                 };
 
-                // 1. HC pre (attn)
-                rec.rms_norm(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps);
-                rec.barrier();
-                rec.qmv(
-                    gl.hc_attn_fn.ty,
-                    &gl.hc_attn_fn.buf,
-                    0,
-                    &gp.streams_norm,
-                    0,
-                    &gp.hc_mixes,
-                    0,
-                    gl.hc_attn_fn.k,
-                    gl.hc_attn_fn.m,
-                );
-                rec.barrier();
-                rec.hc_sinkhorn(&gp.hc_mixes, &gl.hc_attn_params, &gp.hc_out, c.hc_iters as u32, c.hc_eps);
-                rec.barrier();
-                rec.hc_mix(st_cur, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 0);
+                // 1. HC pre (attn) or plain pre-norm
+                if c.has_hc {
+                    let haf = gl.hc_attn_fn.as_ref().unwrap();
+                    let hap = gl.hc_attn_params.as_ref().unwrap();
+                    rec.rms_norm(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps);
+                    rec.barrier();
+                    rec.qmv(haf.ty, &haf.buf, 0, &gp.streams_norm, 0, &gp.hc_mixes, 0, haf.k, haf.m);
+                    rec.barrier();
+                    rec.hc_sinkhorn(&gp.hc_mixes, hap, &gp.hc_out, c.hc_iters as u32, c.hc_eps);
+                    rec.barrier();
+                    rec.hc_mix(st_cur, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 0);
+                    rec.barrier();
+                    rec.rms_norm(&gp.inp, 0, &gl.attn_norm, 0, &gp.normed, 0, ne as u32, c.eps);
+                } else {
+                    rec.rms_norm(st_cur, 0, &gl.attn_norm, 0, &gp.normed, 0, ne as u32, c.eps);
+                }
                 rec.barrier();
 
                 // 2. MLA Attention (100% GPU with parallel head projections!)
-                rec.rms_norm(&gp.inp, 0, &gl.attn_norm, 0, &gp.normed, 0, ne as u32, c.eps);
-                rec.barrier();
-                let va = l.vk_wq_a.as_ref().unwrap();
                 let vkva = l.vk_wkv_a.as_ref().unwrap();
                 let vqb = l.vk_wq_b.as_ref().unwrap();
                 let vkb = l.vk_wk_b.as_ref().unwrap();
                 let vvb = l.vk_wv_b.as_ref().unwrap();
                 let vwo = l.vk_wo.as_ref().unwrap();
-                rec.qmv(va.ty, &va.buf, 0, &gp.normed, 0, &gp.q_a, 0, va.k, va.m);
-                rec.qmv(vkva.ty, &vkva.buf, 0, &gp.normed, 0, &gp.kv_raw, 0, vkva.k, vkva.m);
-                rec.barrier();
-                rec.rms_norm(&gp.q_a, 0, &gl.q_a_norm, 0, &gp.q_an, 0, c.q_rank as u32, c.eps);
                 let kv_layer_off = (li * self.max_ctx * (hd / 2)) as u32;
-                rec.rms_norm(&gp.kv_raw, 0, &gl.kv_a_norm, 0, &gp.kv_raw, 0, latent as u32, c.eps);
-                rec.barrier();
-                rec.qmv(vqb.ty, &vqb.buf, 0, &gp.q_an, 0, &gp.q_full, 0, vqb.k, vqb.m);
+                if c.q_rank > 0 {
+                    let va = l.vk_wq_a.as_ref().unwrap();
+                    rec.qmv(va.ty, &va.buf, 0, &gp.normed, 0, &gp.q_a, 0, va.k, va.m);
+                    rec.qmv(vkva.ty, &vkva.buf, 0, &gp.normed, 0, &gp.kv_raw, 0, vkva.k, vkva.m);
+                    rec.barrier();
+                    rec.rms_norm(&gp.q_a, 0, gl.q_a_norm.as_ref().unwrap(), 0, &gp.q_an, 0, c.q_rank as u32, c.eps);
+                    rec.rms_norm(&gp.kv_raw, 0, &gl.kv_a_norm, 0, &gp.kv_raw, 0, latent as u32, c.eps);
+                    rec.barrier();
+                    rec.qmv(vqb.ty, &vqb.buf, 0, &gp.q_an, 0, &gp.q_full, 0, vqb.k, vqb.m);
+                } else {
+                    rec.qmv(vqb.ty, &vqb.buf, 0, &gp.normed, 0, &gp.q_full, 0, vqb.k, vqb.m);
+                    rec.qmv(vkva.ty, &vkva.buf, 0, &gp.normed, 0, &gp.kv_raw, 0, vkva.k, vkva.m);
+                    rec.barrier();
+                    rec.rms_norm(&gp.kv_raw, 0, &gl.kv_a_norm, 0, &gp.kv_raw, 0, latent as u32, c.eps);
+                }
                 rec.barrier();
                 rec.rope_yarn_mla(
                     &gp.q_full,
@@ -1919,35 +2021,36 @@ impl XingExec {
                 rec.barrier();
                 rec.qmv(vwo.ty, &vwo.buf, 0, &gp.val_all, 0, &gp.block_out, 0, vwo.k, vwo.m);
                 rec.barrier();
-                rec.hc_mix(st_cur, &gp.block_out, &gp.hc_out, st_nxt, ne as u32, 1);
-                rec.barrier();
-                cur_a = !cur_a;
+                if c.has_hc {
+                    rec.hc_mix(st_cur, &gp.block_out, &gp.hc_out, st_nxt, ne as u32, 1);
+                    rec.barrier();
+                    cur_a = !cur_a;
+                } else {
+                    rec.add(st_cur, 0, &gp.block_out, 0, ne as u32);
+                    rec.barrier();
+                }
 
-                // 3. HC pre (FFN)
+                // 3. HC pre (FFN) or plain pre-norm
                 let (st_cur, st_nxt) = if cur_a {
                     (&gp.streams_a, &gp.streams_b)
                 } else {
                     (&gp.streams_b, &gp.streams_a)
                 };
-                rec.rms_norm(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps);
-                rec.barrier();
-                rec.qmv(
-                    gl.hc_ffn_fn.ty,
-                    &gl.hc_ffn_fn.buf,
-                    0,
-                    &gp.streams_norm,
-                    0,
-                    &gp.hc_mixes,
-                    0,
-                    gl.hc_ffn_fn.k,
-                    gl.hc_ffn_fn.m,
-                );
-                rec.barrier();
-                rec.hc_sinkhorn(&gp.hc_mixes, &gl.hc_ffn_params, &gp.hc_out, c.hc_iters as u32, c.hc_eps);
-                rec.barrier();
-                rec.hc_mix(st_cur, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 0);
-                rec.barrier();
-                rec.rms_norm(&gp.inp, 0, &gl.ffn_norm, 0, &gp.normed, 0, ne as u32, c.eps);
+                if c.has_hc {
+                    let hff = gl.hc_ffn_fn.as_ref().unwrap();
+                    let hfp = gl.hc_ffn_params.as_ref().unwrap();
+                    rec.rms_norm(st_cur, 0, &gp.ones, 0, &gp.streams_norm, 0, (4 * ne) as u32, c.eps);
+                    rec.barrier();
+                    rec.qmv(hff.ty, &hff.buf, 0, &gp.streams_norm, 0, &gp.hc_mixes, 0, hff.k, hff.m);
+                    rec.barrier();
+                    rec.hc_sinkhorn(&gp.hc_mixes, hfp, &gp.hc_out, c.hc_iters as u32, c.hc_eps);
+                    rec.barrier();
+                    rec.hc_mix(st_cur, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 0);
+                    rec.barrier();
+                    rec.rms_norm(&gp.inp, 0, &gl.ffn_norm, 0, &gp.normed, 0, ne as u32, c.eps);
+                } else {
+                    rec.rms_norm(st_cur, 0, &gl.ffn_norm, 0, &gp.normed, 0, ne as u32, c.eps);
+                }
                 rec.barrier();
 
                 // 4. Dense or Batched 2D MoE FFN (routed + shared in parallel!)
@@ -1991,23 +2094,36 @@ impl XingExec {
                             None => (&gp.dummy_bias, false),
                         };
                         let n_used = c.n_used as u32;
-                        rec.moe_topk(
-                            &gp.router_logits,
-                            bias_buf,
-                            &gp.top_ids,
-                            &gp.top_w,
-                            c.n_expert as u32,
-                            n_used,
-                            has_bias,
-                            c.exp_weights_norm,
-                            c.exp_weights_scale,
-                        );
+                        if c.sigmoid_router {
+                            rec.moe_topk(
+                                &gp.router_logits,
+                                bias_buf,
+                                &gp.top_ids,
+                                &gp.top_w,
+                                c.n_expert as u32,
+                                n_used,
+                                has_bias,
+                                c.exp_weights_norm,
+                                c.exp_weights_scale,
+                            );
+                        } else {
+                            rec.moe_topk_softmax_batch(
+                                &gp.router_logits,
+                                &gp.top_ids,
+                                &gp.top_w,
+                                c.n_expert as u32,
+                                n_used,
+                                c.exp_weights_scale,
+                                None,
+                                1,
+                            );
+                        }
                         if let Some(tr) = self.expert_trace.as_mut() {
                             let n = tr.slot.iter().flatten().count();
                             let slot = *tr.slot[li].get_or_insert(n);
                             rec.copy_buf_region(&gp.top_ids, 0, &tr.buf, (slot * c.n_used * 4) as u64, (c.n_used * 4) as u64);
                         }
-                        rec.swiglu(bg, sh_off, bu, sh_off, ba, sh_off, c.n_ff_exp as u32);
+                        rec.swiglu(bg, sh_off, bu, sh_off, ba, sh_off, vgs.m);
                         rec.barrier();
                         let (vg, vu, vd) = (
                             vk_gate_exps.as_ref().unwrap(),
@@ -2060,17 +2176,26 @@ impl XingExec {
                         rec.barrier();
                     }
                 }
-                rec.hc_mix(st_cur, &gp.block_out, &gp.hc_out, st_nxt, ne as u32, 1);
-                rec.barrier();
-                cur_a = !cur_a;
+                if c.has_hc {
+                    rec.hc_mix(st_cur, &gp.block_out, &gp.hc_out, st_nxt, ne as u32, 1);
+                    rec.barrier();
+                    cur_a = !cur_a;
+                } else {
+                    rec.add(st_cur, 0, &gp.block_out, 0, ne as u32);
+                    rec.barrier();
+                }
             }
 
             // Final collapse + output_norm + lm_head
             let st_final = if cur_a { &gp.streams_a } else { &gp.streams_b };
             if out.logits || out.hidden {
-                rec.hc_mix(st_final, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 2);
-                rec.barrier();
-                rec.rms_norm(&gp.inp, 0, &gp.out_norm, 0, &gp.hidden_buf, 0, ne as u32, c.eps);
+                if c.has_hc {
+                    rec.hc_mix(st_final, &gp.block_out, &gp.hc_out, &gp.inp, ne as u32, 2);
+                    rec.barrier();
+                    rec.rms_norm(&gp.inp, 0, &gp.out_norm, 0, &gp.hidden_buf, 0, ne as u32, c.eps);
+                } else {
+                    rec.rms_norm(st_final, 0, &gp.out_norm, 0, &gp.hidden_buf, 0, ne as u32, c.eps);
+                }
                 rec.barrier();
             }
             if out.logits {
@@ -2128,48 +2253,57 @@ impl XingExec {
 
         for li in 0..c.n_layer {
             // 1. Hyper-Connection pre + MLA attention
-            let (inp, post, comb) = self.hc_pre(&streams, &self.layers[li].hc_attn);
-            ops::rms_norm(&inp, &self.layers[li].attn_norm, &mut normed, c.eps);
+            let hc_attn_state = self.layers[li].hc_attn.as_ref().map(|w| self.hc_pre(&streams, w));
+            let inp_attn: &[f32] = match &hc_attn_state {
+                Some((inp, _, _)) => inp,
+                None => &streams,
+            };
+            ops::rms_norm(inp_attn, &self.layers[li].attn_norm, &mut normed, c.eps);
 
             // Fused GPU Submit 1: wq_a + wkv_a from `normed`
-            #[cfg(feature = "vulkan")]
-            let did_gpu_a = if let (Some(c_vk), Some(bx), Some(by), Some(va), Some(vkva)) = (
-                &self.vk,
-                &self.vk_x,
-                &self.vk_y,
-                &self.layers[li].vk_wq_a,
-                &self.layers[li].vk_wkv_a,
-            ) {
-                let _ = c_vk.upload(bx, 0, bytemuck::cast_slice(&normed));
-                let mut rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
-                rec.qmv(va.ty, &va.buf, 0, bx, 0, by, 0, va.k, va.m);
-                rec.qmv(vkva.ty, &vkva.buf, 0, bx, 0, by, c.q_rank as u64, vkva.k, vkva.m);
-                if rec.finish_and_wait().is_ok() {
-                    let mut pack = vec![0f32; c.q_rank + hd];
-                    let _ = c_vk.download(by, 0, bytemuck::cast_slice_mut(&mut pack));
-                    q_a.copy_from_slice(&pack[..c.q_rank]);
-                    kv_raw.copy_from_slice(&pack[c.q_rank..c.q_rank + hd]);
-                    true
+            if c.q_rank > 0 {
+                #[cfg(feature = "vulkan")]
+                let did_gpu_a = if let (Some(c_vk), Some(bx), Some(by), Some(va), Some(vkva)) = (
+                    &self.vk,
+                    &self.vk_x,
+                    &self.vk_y,
+                    &self.layers[li].vk_wq_a,
+                    &self.layers[li].vk_wkv_a,
+                ) {
+                    let _ = c_vk.upload(bx, 0, bytemuck::cast_slice(&normed));
+                    let mut rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+                    rec.qmv(va.ty, &va.buf, 0, bx, 0, by, 0, va.k, va.m);
+                    rec.qmv(vkva.ty, &vkva.buf, 0, bx, 0, by, c.q_rank as u64, vkva.k, vkva.m);
+                    if rec.finish_and_wait().is_ok() {
+                        let mut pack = vec![0f32; c.q_rank + hd];
+                        let _ = c_vk.download(by, 0, bytemuck::cast_slice_mut(&mut pack));
+                        q_a.copy_from_slice(&pack[..c.q_rank]);
+                        kv_raw.copy_from_slice(&pack[c.q_rank..c.q_rank + hd]);
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
+                };
+                #[cfg(not(feature = "vulkan"))]
+                let did_gpu_a = false;
+                if !did_gpu_a {
+                    self.mv_cpu(self.layers[li].wq_a.as_ref().unwrap(), 0, &normed, &mut q_a);
+                    self.mv_cpu(&self.layers[li].wkv_a, 0, &normed, &mut kv_raw);
                 }
+                ops::rms_norm(&q_a, self.layers[li].q_a_norm.as_ref().unwrap(), &mut q_an, c.eps);
             } else {
-                false
-            };
-            #[cfg(not(feature = "vulkan"))]
-            let did_gpu_a = false;
-            if !did_gpu_a {
-                self.mv_cpu(&self.layers[li].wq_a, 0, &normed, &mut q_a);
                 self.mv_cpu(&self.layers[li].wkv_a, 0, &normed, &mut kv_raw);
             }
-            ops::rms_norm(&q_a, &self.layers[li].q_a_norm, &mut q_an, c.eps);
+            let q_in: &[f32] = if c.q_rank > 0 { &q_an } else { &normed };
 
-            // Fused GPU Submit 2: wq_b -> 32x wk_b (absorption) in ONE command buffer!
+            // Fused GPU Submit 2: wq_b -> wk_b (absorption) in ONE command buffer!
             #[cfg(feature = "vulkan")]
             let did_gpu_qk = if let (Some(c_vk), Some(bx), Some(by), Some(vqb), Some(vkb)) =
                 (&self.vk, &self.vk_x, &self.vk_y, &self.layers[li].vk_wq_b, &self.layers[li].vk_wk_b)
             {
-                let _ = c_vk.upload(bx, 0, bytemuck::cast_slice(&q_an));
+                let _ = c_vk.upload(bx, 0, bytemuck::cast_slice(q_in));
                 let mut rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                 rec.qmv(vqb.ty, &vqb.buf, 0, bx, 0, by, 0, vqb.k, vqb.m);
                 let q_lat_off = (nh * c.key_dim) as u64;
@@ -2202,9 +2336,9 @@ impl XingExec {
             let did_gpu_qk = false;
             if !did_gpu_qk {
                 #[cfg(feature = "vulkan")]
-                self.mv_hybrid(&self.layers[li].wq_b, self.layers[li].vk_wq_b.as_ref(), 0, &q_an, &mut q_full);
+                self.mv_hybrid(&self.layers[li].wq_b, self.layers[li].vk_wq_b.as_ref(), 0, q_in, &mut q_full);
                 #[cfg(not(feature = "vulkan"))]
-                self.mv_cpu(&self.layers[li].wq_b, 0, &q_an, &mut q_full);
+                self.mv_cpu(&self.layers[li].wq_b, 0, q_in, &mut q_full);
             }
 
             self.rope_yarn_normal(&mut q_full, nh, c.key_dim, nope, pos);
@@ -2364,11 +2498,19 @@ impl XingExec {
                 #[cfg(not(feature = "vulkan"))]
                 self.mv_cpu(&self.layers[li].wo, 0, &val_all, &mut block_out);
             }
-            Self::hc_post(&mut streams, &block_out, &post, &comb, ne);
+            if let Some((_, post, comb)) = hc_attn_state {
+                Self::hc_post(&mut streams, &block_out, &post, &comb, ne);
+            } else {
+                ops::add(&mut streams, &block_out);
+            }
 
             // 2. Hyper-Connection pre + Dense or MoE FFN
-            let (inp, post, comb) = self.hc_pre(&streams, &self.layers[li].hc_ffn);
-            ops::rms_norm(&inp, &self.layers[li].ffn_norm, &mut normed, c.eps);
+            let hc_ffn_state = self.layers[li].hc_ffn.as_ref().map(|w| self.hc_pre(&streams, w));
+            let inp_ffn: &[f32] = match &hc_ffn_state {
+                Some((inp, _, _)) => inp,
+                None => &streams,
+            };
+            ops::rms_norm(inp_ffn, &self.layers[li].ffn_norm, &mut normed, c.eps);
 
             match &self.layers[li].ffn {
                 XingFfn::Dense {
@@ -2425,27 +2567,41 @@ impl XingExec {
                 } => {
                     let mut r_logits = vec![0f32; c.n_expert];
                     self.mv_cpu(gate_inp, 0, &normed, &mut r_logits);
-                    let probs: Vec<f32> = r_logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
-                    let mut sel: Vec<(usize, f32)> = probs
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, &p)| (idx, p + exp_probs_b.as_ref().map(|b| b[idx]).unwrap_or(0.0)))
-                        .collect();
-                    sel.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-                    sel.truncate(c.n_used);
-
-                    let mut wts: Vec<f32> = sel.iter().map(|&(idx, _)| probs[idx]).collect();
-                    if c.exp_weights_norm {
-                        let sum = wts.iter().sum::<f32>().max(6.103_515_6e-5);
-                        for w in &mut wts {
-                            *w /= sum;
+                    let (sel, wts): (Vec<(usize, f32)>, Vec<f32>) = if c.sigmoid_router {
+                        let probs: Vec<f32> = r_logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+                        let mut sel: Vec<(usize, f32)> = probs
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, &p)| (idx, p + exp_probs_b.as_ref().map(|b| b[idx]).unwrap_or(0.0)))
+                            .collect();
+                        sel.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                        sel.truncate(c.n_used);
+                        let mut wts: Vec<f32> = sel.iter().map(|&(idx, _)| probs[idx]).collect();
+                        if c.exp_weights_norm {
+                            let sum = wts.iter().sum::<f32>().max(6.103_515_6e-5);
+                            for w in &mut wts {
+                                *w /= sum;
+                            }
                         }
-                    }
-                    if c.exp_weights_scale != 1.0 && c.exp_weights_scale != 0.0 {
-                        for w in &mut wts {
-                            *w *= c.exp_weights_scale;
+                        if c.exp_weights_scale != 1.0 && c.exp_weights_scale != 0.0 {
+                            for w in &mut wts {
+                                *w *= c.exp_weights_scale;
+                            }
                         }
-                    }
+                        (sel, wts)
+                    } else {
+                        let mut sel: Vec<(usize, f32)> = r_logits.iter().copied().enumerate().collect();
+                        sel.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                        sel.truncate(c.n_used);
+                        let mx = sel[0].1;
+                        let mut wts: Vec<f32> = sel.iter().map(|&(_, v)| (v - mx).exp()).collect();
+                        let sum: f32 = wts.iter().sum();
+                        let sc = if c.exp_weights_scale != 0.0 { c.exp_weights_scale } else { 1.0 };
+                        for w in &mut wts {
+                            *w = *w / sum * sc;
+                        }
+                        (sel, wts)
+                    };
 
                     #[cfg(feature = "vulkan")]
                     let did_fused_gpu = if let (
@@ -2489,7 +2645,7 @@ impl XingExec {
                             }
                             rec.qmv(vgs.ty, &vgs.buf, 0, bx, 0, bg, 0, vgs.k, vgs.m);
                             rec.qmv(vus.ty, &vus.buf, 0, bx, 0, bu, 0, vus.k, vus.m);
-                            rec.swiglu(bg, 0, bu, 0, ba, 0, c.n_ff_exp as u32);
+                            rec.swiglu(bg, 0, bu, 0, ba, 0, vgs.m);
                             rec.qmv(vds.ty, &vds.buf, 0, ba, 0, by, 0, vds.k, vds.m);
                             rec.add(bacc, 0, by, 0, ne as u32);
                             rec.finish_and_wait().is_ok() && ctx.download(bacc, 0, bytemuck::cast_slice_mut(&mut block_out)).is_ok()
@@ -2518,26 +2674,37 @@ impl XingExec {
                                 block_out[e] += w * d_e[e];
                             }
                         }
-                        self.mv_cpu(gate_shexp, 0, &normed, &mut g_e);
-                        self.mv_cpu(up_shexp, 0, &normed, &mut u_e);
-                        ops::swiglu(&g_e, &u_e, &mut a_e);
-                        self.mv_cpu(down_shexp, 0, &a_e, &mut d_e);
+                        let mut g_sh = vec![0f32; gate_shexp.n_rows()];
+                        let mut u_sh = vec![0f32; up_shexp.n_rows()];
+                        let mut a_sh = vec![0f32; gate_shexp.n_rows()];
+                        self.mv_cpu(gate_shexp, 0, &normed, &mut g_sh);
+                        self.mv_cpu(up_shexp, 0, &normed, &mut u_sh);
+                        ops::swiglu(&g_sh, &u_sh, &mut a_sh);
+                        self.mv_cpu(down_shexp, 0, &a_sh, &mut d_e);
                         ops::add(&mut block_out, &d_e);
                     }
                 }
             }
-            Self::hc_post(&mut streams, &block_out, &post, &comb, ne);
+            if let Some((_, post, comb)) = hc_ffn_state {
+                Self::hc_post(&mut streams, &block_out, &post, &comb, ne);
+            } else {
+                ops::add(&mut streams, &block_out);
+            }
         }
 
         if out.logits || out.hidden {
-            let mut mean = vec![0f32; ne];
-            for h in 0..4 {
-                let sl = &streams[h * ne..(h + 1) * ne];
-                for e in 0..ne {
-                    mean[e] += 0.25 * sl[e];
+            if c.has_hc {
+                let mut mean = vec![0f32; ne];
+                for h in 0..4 {
+                    let sl = &streams[h * ne..(h + 1) * ne];
+                    for e in 0..ne {
+                        mean[e] += 0.25 * sl[e];
+                    }
                 }
+                ops::rms_norm(&mean, &self.out_norm, &mut self.hidden, c.eps);
+            } else {
+                ops::rms_norm(&streams, &self.out_norm, &mut self.hidden, c.eps);
             }
-            ops::rms_norm(&mean, &self.out_norm, &mut self.hidden, c.eps);
         }
         if out.logits {
             let h = self.hidden.clone();

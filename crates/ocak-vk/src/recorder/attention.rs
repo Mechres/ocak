@@ -53,7 +53,6 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         assert!(latent <= 512 && n_rot <= 128, "mla_attn supports latent <= 512, n_rot <= 128");
-        assert!(nh.is_multiple_of(8), "mla_attn processes heads in groups of 8 (n_heads = {nh})");
         if self.flash_attn && batch >= 16 && latent == 512 && n_rot == 64 && nh.is_multiple_of(32) {
             // Prefill: flash-style tiles (32 heads of one token share each staged key tile).
             let pc = [key_dim, nope, pos, kv_layer_off, kq_scale.to_bits(), batch];
@@ -77,9 +76,9 @@ impl<'a> Recorder<'a> {
                                   // Smaller chunks for short contexts keep enough workgroups in flight (each covers 8 heads).
         let mla_chunk: u32 = if max_nt <= 1024 { 16 } else { 64 };
         let scratch = self.ctx.attn_scratch;
-        let gx = nh / 8;
+        let gx = nh.div_ceil(8);
         if max_nt <= mla_chunk {
-            let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0];
+            let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0, nh];
             self.dispatch_raw(
                 &self.ctx.pipelines.mla_attn,
                 &[q_lat.buf, q_full.buf, kv_cache.buf, out.buf, scratch],
@@ -99,7 +98,7 @@ impl<'a> Recorder<'a> {
         if n_splits <= 1 {
             // Large batch: (heads/8 x batch) workgroups already fill the GPU, and a single split
             // writes normalized output directly (the merge pass would read unwritten scratch).
-            let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0];
+            let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0, nh];
             self.dispatch_raw(
                 &self.ctx.pipelines.mla_attn,
                 &[q_lat.buf, q_full.buf, kv_cache.buf, out.buf, scratch],
@@ -128,6 +127,7 @@ impl<'a> Recorder<'a> {
             kq_scale.to_bits(),
             chunk,
             scratch_off,
+            nh,
         ];
         self.dispatch_raw(
             &self.ctx.pipelines.mla_attn,
