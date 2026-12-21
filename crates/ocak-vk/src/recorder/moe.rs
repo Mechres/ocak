@@ -151,7 +151,12 @@ impl<'a> Recorder<'a> {
             WType::IQ4NL => Some((14, m.div_ceil(16))),
             _ => None,
         };
-        if let (Some((qi, gx_qi)), true) = (qi, qmv_int8_enabled() && count <= 32 && k.is_multiple_of(256)) {
+        let k_ok = if matches!(ty, WType::Q8_0 | WType::IQ4NL) {
+            k.is_multiple_of(32)
+        } else {
+            k.is_multiple_of(256)
+        };
+        if let (Some((qi, gx_qi)), true) = (qi, qmv_int8_enabled() && count <= 32 && k_ok) {
             let per_slot = x_stride != 0;
             let rows = if per_slot { count } else { 1 };
             if let (true, Some(q_off)) = (off_u32(slice_bytes).is_multiple_of(4), self.quantize_q8(x, x_off, k, rows)) {
