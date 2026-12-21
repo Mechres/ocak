@@ -3580,7 +3580,27 @@ impl NativeEngine {
                 let start = sp.start as i64 + delta_at(sp.start);
                 let cols = img.grid.1;
                 let range = (pos - sp.start)..img.main.len();
-                let embds: Vec<&[f32]> = range.clone().map(|i| img.main[i].as_slice()).collect();
+                // Muse Glimmer RMS-normalises every input row, image embeddings included (the executors apply the
+                // norm only after a token lookup).
+                let normed: Vec<Vec<f32>> = if self.cfg.embd_norm {
+                    let eps = self.cfg.eps;
+                    range
+                        .clone()
+                        .map(|i| {
+                            let r = &img.main[i];
+                            let ms = r.iter().map(|v| v * v).sum::<f32>() / r.len().max(1) as f32;
+                            let inv = 1.0 / (ms + eps).sqrt();
+                            r.iter().map(|v| v * inv).collect()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let embds: Vec<&[f32]> = if self.cfg.embd_norm {
+                    normed.iter().map(|v| v.as_slice()).collect()
+                } else {
+                    range.clone().map(|i| img.main[i].as_slice()).collect()
+                };
                 let ds: Vec<Vec<&[f32]>> = range
                     .clone()
                     .map(|i| img.deepstack.iter().map(|t| t[i].as_slice()).collect())

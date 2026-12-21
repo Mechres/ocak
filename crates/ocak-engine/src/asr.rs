@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[inline]
-fn gelu_erf(x: f32) -> f32 {
+pub(crate) fn gelu_erf(x: f32) -> f32 {
     // Abramowitz & Stegun erf approximation (max err < 1.5e-7)
     let z = x * std::f32::consts::FRAC_1_SQRT_2;
     let sign = if z < 0.0 { -1.0 } else { 1.0 };

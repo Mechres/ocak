@@ -1,9 +1,10 @@
 //! `vision_chat <decoder.gguf> <mmproj.gguf> <image.ppm> "<question>" [max_tokens]`
-//! Answers a question about a binary PPM (P6) image with the Qwen3-VL path (greedy; CPU, or
-//! `OCAK_BACKEND=vk|hip` for the GPU executors). The image
-//! may have any size (resized like llama.cpp). Compare with
+//! Answers a question about a binary PPM (P6) image (greedy; CPU, or `OCAK_BACKEND=vk|hip` for the GPU
+//! executors) with any supported projector. The image may have any size (resized like llama.cpp). Compare with
 //! `llama-mtmd-cli -m <decoder> --mmproj <mmproj> --image <image.ppm> -p "<question>" --temp 0`.
-use ocak_engine::vision::Qwen3VlEncoder;
+//! `OCAK_VISION_PROMPT=<file>`: the whole raw prompt instead of the Qwen-VL one, with `<__media__>` where the image
+//! goes (e.g. mtmd-cli's `formatted_chat.prompt` from `-v`); `<question>` is then ignored.
+use ocak_engine::vision::VisionEncoder;
 use ocak_engine::{BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerParams};
 
 fn read_ppm(path: &str) -> (usize, usize, Vec<u8>) {
@@ -28,9 +29,13 @@ fn read_ppm(path: &str) -> (usize, usize, Vec<u8>) {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (w, h, rgb) = read_ppm(&a[3]);
-    let (chw, h, w) = ocak_engine::vision::preprocess(&rgb, w, h, 4096).expect("preprocess");
+    let enc = VisionEncoder::load(&a[2], std::env::var("OCAK_BACKEND").is_ok()).expect("mmproj");
+    let max_tokens = std::env::var("OCAK_VISION_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+    let (chw, h, w) = enc.preprocess(&rgb, w, h, max_tokens).expect("preprocess");
     let t0 = std::time::Instant::now();
-    let enc = Qwen3VlEncoder::load(&a[2]).expect("mmproj");
     let emb = enc.encode(&chw, h, w).expect("encode");
     eprintln!("vision: {w}x{h}, {} tokens in {:.1}s", emb.main.len(), t0.elapsed().as_secs_f32());
     let mut eng = NativeEngine::load(
@@ -47,10 +52,26 @@ fn main() {
     )
     .expect("decoder");
     let req = GenRequest {
-        prompt: format!(
-            "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>{}<|im_end|>\n<|im_start|>assistant\n",
-            a[4]
-        )
+        prompt: match std::env::var("OCAK_VISION_PROMPT") {
+            Ok(file) => {
+                let raw = std::fs::read_to_string(file).expect("prompt file");
+                let arch = ocak_gguf::GgufFile::open(&a[1])
+                    .ok()
+                    .and_then(|g| g.get_str("general.architecture").map(str::to_string))
+                    .unwrap_or_default();
+                let marker = match arch.as_str() {
+                    "gemma4" => "<|image><|image|><image|>",
+                    "gemma3" => "<start_of_image><image_soft_token><end_of_image>",
+                    "muse-glimmer" => "<|image_start|><|patch|><|image_end|>",
+                    _ => "<|vision_start|><|image_pad|><|vision_end|>",
+                };
+                raw.replace("<__media__>", marker)
+            }
+            Err(_) => format!(
+                "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>{}<|im_end|>\n<|im_start|>assistant\n",
+                a[4]
+            ),
+        }
         .into(),
         parse_special: true,
         max_tokens: a.get(5).map(|s| s.parse().unwrap()).unwrap_or(64),

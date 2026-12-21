@@ -766,14 +766,47 @@ unsafe fn resize_vert_accum_avx2(acc: &mut [i32], srow: &[u8], wv: i32) {
     }
 }
 
+/// Pillow resampling filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resample {
+    Bilinear,
+    /// a = -0.5.
+    Bicubic,
+    /// sinc(x) sinc(x / 3), support 3.
+    Lanczos,
+}
+
 /// Pillow-compatible separable resampling of interleaved RGB bytes (llama.cpp `img_tool::resize_pillow`):
 /// fixed-point weights with 22 fractional bits, bilinear (support 1) or bicubic (a = -0.5, support 2).
 pub fn resize_pillow(src: &[u8], w: usize, h: usize, tw: usize, th: usize, bicubic: bool) -> Vec<u8> {
+    resize_pillow_with(src, w, h, tw, th, if bicubic { Resample::Bicubic } else { Resample::Bilinear })
+}
+
+/// `resize_pillow` with any of the Pillow filters.
+pub fn resize_pillow_with(src: &[u8], w: usize, h: usize, tw: usize, th: usize, filt: Resample) -> Vec<u8> {
     const PREC: u32 = 22;
-    let support_base = if bicubic { 2.0 } else { 1.0 };
+    let support_base = match filt {
+        Resample::Bilinear => 1.0,
+        Resample::Bicubic => 2.0,
+        Resample::Lanczos => 3.0,
+    };
     let filter = |x: f64| -> f64 {
+        if filt == Resample::Lanczos {
+            if !(-3.0..3.0).contains(&x) {
+                return 0.0;
+            }
+            let sinc = |v: f64| {
+                if v == 0.0 {
+                    1.0
+                } else {
+                    let pv = v * std::f64::consts::PI;
+                    pv.sin() / pv
+                }
+            };
+            return sinc(x) * sinc(x / 3.0);
+        }
         let x = x.abs();
-        if !bicubic {
+        if filt == Resample::Bilinear {
             return if x < 1.0 { 1.0 - x } else { 0.0 };
         }
         let a = -0.5;

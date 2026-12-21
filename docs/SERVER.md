@@ -92,10 +92,11 @@ non-streaming only) returns several choices, run as concurrent requests with see
 `image`) get a 400 on native models instead of being dropped silently, except vision models (below); bridged models
 still receive them.
 
-**Images (Qwen3-VL, Qwen4, Gemma 3, Gemma 4; native).** A decoder that has its vision `mmproj-*.gguf` in the same
+**Images (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer; native).** A decoder that has its vision `mmproj-*.gguf` in the same
 directory is served by the native engine with image input (on by default; `--native-vision false` / `OCAK_NATIVE_VISION=0`
 keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP or the CPU (`--backend`); the vision encoder runs
-on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up) and
+on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up; Muse Glimmer's
+1.9B-parameter encoder runs on the CPU for now, about 25 s for a 286-token image on 12 threads) and
 its output is cached per image; the KV pages of a prompt with an image are cached as well (keyed by the picture's
 content), so a conversation that keeps sending the same picture pays once. Images must be base64: OpenAI `image_url` / `input_image` with a `data:` URL, Anthropic `image` with a
 `base64` source; remote URLs are refused (400) rather than fetched. PNG and JPEG, up to 8 images per request.
@@ -104,7 +105,7 @@ Each image is scaled (aspect ratio kept, sides multiples of 32) to at most `--vi
 requests skip MTP drafting. Output matches `llama-mtmd-cli` for greedy decoding on the same image.
 
 The projector has to belong to the model's family (`qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` / `gemma4uv`
-for Gemma 4, `gemma3` for Gemma 3) and end in its embedding width, so several projectors can share a folder. One in
+for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer` / `muse-glimmer-1.5` for Muse Glimmer) and end in its embedding width, so several projectors can share a folder. One in
 the model's own folder wins; otherwise a matching projector anywhere in the models folders is used (e.g. a shared
 `gemma-mmproj/`), the one with the closest file name first. `mtp-<model>.gguf` heads are companion files too: they
 are not listed as models.

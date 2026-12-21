@@ -29,7 +29,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
   GPU submit per generated token.
 - **Wide model support.** Llama / Qwen2, Liquid LFM2 / LFM3, Qwen3.5 / Qwen3.8 hybrids (Gated
   DeltaNet + attention), Xing4.0 29B MoE (MLA), Inkling-2-Mini 26B looped MoE, Qwen4-35B-A3B MoE
-  (hyper-connections, image input), image input for Qwen3-VL, Gemma 3 and Gemma 4, audio input for Gemma 4, Qwen3-ASR speech recognition. 23 weight formats on the GPU, from `F32` down to 1.58-bit `PTQ1_0`.
+  (hyper-connections, image input), image input for Qwen3-VL, Gemma 3, Gemma 4 and Muse Glimmer, audio input for Gemma 4, Qwen3-ASR speech recognition. 23 weight formats on the GPU, from `F32` down to 1.58-bit `PTQ1_0`.
 - **Speculative decoding.** Native NextN MTP draft heads, verified to be lossless (greedy output
   is identical with MTP on and off).
 - **Long contexts on a 12 GB card.** Paged 8-bit KV cache, radix-tree prefix reuse, optional KV
@@ -66,7 +66,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 | `mistral3` | Ministral 3 (3B / 8B / 14B), Mistral Small 3.1 / 3.2, Devstral | dense/MoE GQA, sliding-window attention, native YaRN RoPE scaling; Vulkan, HIP and CPU |
 | `minicpm5_moe` | MiniCPM5-15B-A2.5B (160 experts, 16 + 1 shared) | leading dense layer, gated GQA, sigmoid router with selection bias + shared expert, native XML tool calling; Vulkan, HIP and CPU |
 | `bienenelfe1` | Bienenelfe-Mini (12B, 384 experts, 6 + 1 shared), Bienenelfe-1.1 (78B-A3.5B, untested) | 513-token sliding-window layers with RoPE + NoPE global layers, sandwich norms, QK-norm, sigmoid router with logit selection bias; Vulkan and CPU (HIP falls back to Vulkan) |
-| `muse-glimmer` | Meta Muse Glimmer 1.5 30B (`meta-models/Muse-Glimmer-1.5-30B-GGUF`) | dense; 2048-token sliding-window layers with RoPE + NoPE global layers (3:1), sandwich norms, QK-norm, sigmoid output gate, normalized input embeddings, logit soft-cap; `self` / `user` / tool messages for reasoning and `<atem:...>` tool calls; Vulkan and CPU (text only, no image input or DFlash drafter yet). On a 12 GB card the 14.6 GiB Q4_K keeps ~18 of 52 layers in host memory (about 5 tok/s decode) |
+| `muse-glimmer` | Meta Muse Glimmer 1.5 30B (`meta-models/Muse-Glimmer-1.5-30B-GGUF`) | dense; 2048-token sliding-window layers with RoPE + NoPE global layers (3:1), sandwich norms, QK-norm, sigmoid output gate, normalized input embeddings, logit soft-cap; `self` / `user` / tool messages for reasoning and `<atem:...>` tool calls; image input with the model's `mmproj` (CPU vision encoder); Vulkan and CPU (no DFlash drafter yet). On a 12 GB card the 14.6 GiB Q4_K keeps ~18 of 52 layers in host memory (about 5 tok/s decode) |
 | `nanbeige` | Nanbeige4.3-3B (22x2 looped layers) | looped dense GQA with inter-loop RMSNorm and per-logical-layer KV cache; Vulkan, HIP and CPU |
 | `xing4_0` | Xing4.0-29B-A4B | 64-expert MoE, MLA attention, hyper-connections |
 | `inkling2_loop` | Inkling-2-Mini (26.4B) | looped 128-expert MoE, NVFP4 |

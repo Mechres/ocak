@@ -343,6 +343,9 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         post_norm_eps: 1e-8,
         logit_scale: true,
         hip_supported: false,
+        // Images (`vision_muse.rs`): causal, plain sequential positions, between `<|image_start|>` and `<|image_end|>`.
+        image_linear_positions: true,
+        image_pad_token: "<|patch|>",
         ..ArchSpec::base("muse-glimmer")
     },
     ArchSpec {

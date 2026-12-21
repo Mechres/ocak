@@ -513,14 +513,18 @@ pub enum VisionEncoder {
     GemmaCpu(Box<crate::vision_gemma::GemmaVisionEncoder>),
     #[cfg(feature = "vulkan")]
     GemmaVk(Box<crate::vision_gemma_vk::GemmaVkEncoder>),
+    MuseCpu(Box<crate::vision_muse::MuseVisionEncoder>),
 }
 
 impl VisionEncoder {
     /// `gpu`: try the Vulkan encoder first (any failure to set it up falls back to the CPU one).
     pub fn load(mmproj_path: impl AsRef<Path>, gpu: bool) -> Result<Self, EngineError> {
-        let is_gemma = GgufFile::open(mmproj_path.as_ref())
-            .ok()
-            .is_some_and(|g| crate::vision_gemma::GemmaVisionEncoder::kind_of(&g).is_some());
+        let probe = GgufFile::open(mmproj_path.as_ref()).ok();
+        if probe.as_ref().is_some_and(crate::vision_muse::MuseVisionEncoder::is_muse) {
+            drop(probe);
+            return Ok(Self::MuseCpu(Box::new(crate::vision_muse::MuseVisionEncoder::load(mmproj_path)?)));
+        }
+        let is_gemma = probe.is_some_and(|g| crate::vision_gemma::GemmaVisionEncoder::kind_of(&g).is_some());
         if is_gemma {
             #[cfg(feature = "vulkan")]
             if gpu {
@@ -555,6 +559,7 @@ impl VisionEncoder {
             Self::GemmaCpu(e) => e.encode(chw, h, w),
             #[cfg(feature = "vulkan")]
             Self::GemmaVk(e) => e.encode(chw, h, w),
+            Self::MuseCpu(e) => e.encode(chw, h, w),
         }
     }
 
@@ -565,13 +570,14 @@ impl VisionEncoder {
             Self::GemmaCpu(e) => crate::vision_gemma::preprocess_gemma(e, rgb, w, h, max_tokens),
             #[cfg(feature = "vulkan")]
             Self::GemmaVk(e) => crate::vision_gemma::preprocess_gemma(e.cpu(), rgb, w, h, max_tokens),
+            Self::MuseCpu(e) => crate::vision_muse::preprocess_muse(e, rgb, w, h, max_tokens),
             _ => preprocess(rgb, w, h, max_tokens),
         }
     }
 
     pub fn backend_name(&self) -> &'static str {
         match self {
-            Self::Cpu(_) | Self::GemmaCpu(_) => "cpu",
+            Self::Cpu(_) | Self::GemmaCpu(_) | Self::MuseCpu(_) => "cpu",
             #[cfg(feature = "vulkan")]
             Self::Vk(_) | Self::GemmaVk(_) => "vulkan",
         }
