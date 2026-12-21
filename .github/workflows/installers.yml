@@ -1,0 +1,50 @@
+name: Installers
+
+# Runs install.sh / install.ps1 against the published release whenever they change.
+on:
+  push:
+    branches: [master, main]
+    paths: [install.sh, install.ps1, .github/workflows/installers.yml]
+  pull_request:
+    paths: [install.sh, install.ps1, .github/workflows/installers.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install latest release
+        env:
+          OCAK_INSTALL_DIR: ${{ runner.temp }}/ocak-bin
+        run: |
+          sh install.sh
+          "$OCAK_INSTALL_DIR/ocak" --version
+          "$OCAK_INSTALL_DIR/ocakd" --version
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install latest release (PowerShell 7)
+        shell: pwsh
+        run: |
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Ocak'
+          & (Join-Path $dir 'ocak.exe') --version
+          & (Join-Path $dir 'ocakd.exe') --version
+          $p = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          if (($p -split ';') -notcontains $dir) { throw "PATH was not updated: $p" }
+      - name: Reinstall a pinned version (Windows PowerShell 5.1)
+        shell: powershell
+        env:
+          OCAK_VERSION: "0.13.0"
+        run: |
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          # v0.13.0 predates --version, so check the files instead.
+          foreach ($exe in 'ocak.exe', 'ocakd.exe') {
+            if (-not (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\Ocak\$exe"))) { throw "$exe missing" }
+          }

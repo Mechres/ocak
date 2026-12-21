@@ -113,7 +113,20 @@ Smaller Qwen4 quantizations are faster on a 12 GB card (Unsloth's UD-IQ4_XS deco
 
 ### Prebuilt binaries
 
-Download the latest `x86_64` archive for Linux (`.tar.gz`) or Windows (`.zip`) from
+One-line install of the latest release (checks `SHA256SUMS.txt`; set `OCAK_VERSION=v0.14.0` to
+pin a version or `OCAK_INSTALL_DIR` to choose the folder):
+
+```bash
+# Linux x86_64: installs ocak and ocakd into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/Mechres/ocak/master/install.sh | sh
+```
+
+```powershell
+# Windows x86_64: installs into %LOCALAPPDATA%\Programs\Ocak and adds it to your PATH
+irm https://raw.githubusercontent.com/Mechres/ocak/master/install.ps1 | iex
+```
+
+Or download the `x86_64` archive for Linux (`.tar.gz`) or Windows (`.zip`) yourself from
 [GitHub Releases](https://github.com/Mechres/ocak/releases) (`SHA256SUMS.txt` is attached to each
 release). Running the prebuilt binaries only requires a Vulkan 1.3 driver (or `--backend cpu`); no
 Rust toolchain or shader compiler is needed.
@@ -138,33 +151,43 @@ The binaries are written to `./target/release/ocak` and `./target/release/ocakd`
 
 ### First steps
 
+The examples call `ocak` from your PATH, as the installers set it up; run `ocak` from an
+extracted archive or `./target/release/ocak` after building.
+
 ```bash
 # Get a model from Hugging Face into ~/models (owner/repo[:QUANT], default Q4_K_M;
 # a split GGUF, -00001-of-0000N, comes with all its parts)
-./ocak pull unsloth/Qwen3-4B-GGUF
+ocak pull unsloth/Qwen3-4B-GGUF
 
 # Chat in the terminal (starts a private ocakd if none is running;
 # /help lists commands, Ctrl+C stops a reply, a line ending in \ continues)
-./ocak chat Qwen3-4B
+ocak chat Qwen3-4B
 
 # What does Ocak see?
-./ocak hw
-./ocak inspect --models-dir ~/models
+ocak hw
+ocak inspect --models-dir ~/models
 
 # Generate from the command line (raw prompt, no chat template applied)
-./ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf \
+ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf \
   --prompt "The three laws of thermodynamics are" --max-tokens 96
 
 # Start the server
-./ocakd --models-dir ~/models --port 8090
+ocakd --models-dir ~/models --port 8090
 ```
 
-Then point any OpenAI-compatible client at `http://127.0.0.1:8090/v1`, open the dashboard at
-`http://127.0.0.1:8090/ui`, or use it from Claude Code:
+Then point any OpenAI-compatible client at `http://127.0.0.1:8090/v1` or open the dashboard at
+`http://127.0.0.1:8090/ui`. `ocak connect` writes the settings for coding agents:
 
 ```bash
-ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_API_KEY=local claude
+ocak connect claude --model Qwen3.5-4B   # Claude Code, in ./.claude/settings.local.json (--global: ~/.claude)
+ocak connect opencode                    # OpenCode: adds an "ocak" provider with your models
+ocak connect pi                          # Pi: same, in ~/.pi/agent/models.json
+ocak connect claude --remove             # undo
 ```
+
+It reads the models and context size from the running server (or your models folder), keeps
+everything else in the file, and saves a `.ocak-backup` copy before the first change. Use
+`--dry-run` to see the result first. Codex is not supported (it needs the Responses API).
 
 ### Windows
 

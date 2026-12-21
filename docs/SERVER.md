@@ -47,9 +47,14 @@ port; Ocak does not implement Ollama's `/api/*` endpoints).
 
 - **OpenAI SDKs, Open WebUI, Continue, aider, …**: base URL `http://127.0.0.1:8090/v1`, any API
   key (or the one set with `--api-key`).
-- **Claude Code**:
+- **Claude Code, OpenCode, Pi**: `ocak connect claude|opencode|pi` writes their settings from the
+  running server's models (`--model`, `--addr`, `--api-key`, `--context`, `--global`, `--dry-run`,
+  `--remove`; see `ocak connect --help`). For Claude Code it sets `ANTHROPIC_BASE_URL`,
+  `ANTHROPIC_AUTH_TOKEN`, the model and its aliases, and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (without
+  it Claude Code assumes a 1M context for unknown models). By hand:
   ```bash
-  ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_API_KEY=local claude
+  ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN=local \
+    CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768 claude --model Qwen3.5-4B-Q4_K_M
   ```
   Claude Code sends long system prompts and many tool definitions, so start `ocakd` with a
   context large enough for them (`--max-ctx 32768` or more if VRAM allows). If a prompt does

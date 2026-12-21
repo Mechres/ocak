@@ -32,6 +32,8 @@ fn default_models_dir() -> PathBuf {
 
 #[path = "../chat.rs"]
 mod chat;
+#[path = "../connect.rs"]
+mod connect;
 #[path = "../hf.rs"]
 mod hf;
 #[path = "../top.rs"]
@@ -200,6 +202,36 @@ enum Cmd {
         /// API key of an ocakd started with --api-key.
         #[arg(long, env = "OCAK_API_KEY")]
         api_key: Option<String>,
+    },
+    /// Point a coding agent at ocakd: writes Claude Code, OpenCode or Pi settings (backs up the file first)
+    Connect {
+        /// The agent to configure
+        #[arg(value_enum)]
+        tool: connect::Tool,
+        /// Model id (or a unique part of it). Default: the model ocakd has loaded, else the only one available
+        #[arg(long)]
+        model: Option<String>,
+        /// Address of ocakd
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        addr: String,
+        /// API key of an ocakd started with --api-key
+        #[arg(long, env = "OCAK_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+        /// Context window to list for models that are not loaded yet (default 32768)
+        #[arg(long)]
+        context: Option<u64>,
+        /// Claude Code: write ~/.claude/settings.json (every project) instead of ./.claude/settings.local.json
+        #[arg(long)]
+        global: bool,
+        /// Print the resulting config instead of writing it
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove the Ocak entries again
+        #[arg(long)]
+        remove: bool,
+        /// Models folder to list when ocakd is not running
+        #[arg(long, env = "OCAK_MODELS_DIR")]
+        models_dir: Option<PathBuf>,
     },
 }
 
@@ -928,6 +960,34 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Cmd::Top { addr, api_key } => {
             top::run(top::TopOpts { addr, api_key }).await?;
+        }
+        Cmd::Connect {
+            tool,
+            model,
+            addr,
+            api_key,
+            context,
+            global,
+            dry_run,
+            remove,
+            models_dir,
+        } => {
+            let models_dir = models_dir.unwrap_or_else(default_models_dir);
+            // ureq is blocking; keep it off the async runtime's worker threads.
+            tokio::task::spawn_blocking(move || {
+                connect::run(connect::ConnectOpts {
+                    tool,
+                    addr,
+                    model,
+                    api_key,
+                    context,
+                    global,
+                    dry_run,
+                    remove,
+                    models_dir,
+                })
+            })
+            .await??;
         }
     }
     Ok(())
