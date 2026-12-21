@@ -53,7 +53,7 @@ impl<'a> Recorder<'a> {
         // Same kernel as the 2..8-token path (qmm) so MTP verification reproduces single-token
         // decode bit for bit (speculative decoding stays lossless). Large matrices already take
         // the int8 path above; this only affects small / Q8_0 ones.
-        if k.is_multiple_of(32) {
+        if k.is_multiple_of(32) && (!matches!(ty, WType::BF16 | WType::F16 | WType::F32) || w_off.is_multiple_of(16)) {
             let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
             let p = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
             self.dispatch_raw(
@@ -492,7 +492,8 @@ impl<'a> Recorder<'a> {
             }
             return;
         }
-        if batch > 8 && batch < qmmt_min_batch() && k.is_multiple_of(32) {
+        let qmvm_aligned = !matches!(ty, WType::BF16 | WType::F16 | WType::F32) || w_off.is_multiple_of(16);
+        if batch > 8 && batch < qmmt_min_batch() && k.is_multiple_of(32) && qmvm_aligned {
             // 9..31 tokens the int8 path declined (Q8_0, small or float matrices): float
             // small-batch matvec in groups of 8 tokens (one weight read per group).
             let mut t = 0u32;
@@ -513,7 +514,7 @@ impl<'a> Recorder<'a> {
             }
             return;
         }
-        if batch <= 8 && k.is_multiple_of(32) {
+        if batch <= 8 && k.is_multiple_of(32) && qmvm_aligned {
             // Small batch: one weight read for all tokens.
             let p = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
             self.dispatch_raw(p, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, 1, 1);

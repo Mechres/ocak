@@ -8,13 +8,19 @@
 // and applies them to every token, so weights are read once for the whole batch.
 #define MAXB 8u
 layout(local_size_x = 32, local_size_y = 4) in;
+#if defined(BF16) || defined(F16) || defined(F32)
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
+#else
 layout(set = 0, binding = 0) readonly buffer W { uint8_t w[]; };
+#endif
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 layout(set = 0, binding = 3) readonly buffer T { uint tbl[]; };
 layout(push_constant) uniform PC { uint w_off; uint x_off; uint y_off; uint k; uint m; uint row_bytes; uint batch; } pc;
 
+#if !defined(BF16) && !defined(F16) && !defined(F32)
 #include "dequant8.glsl"
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -23,9 +29,42 @@ void main() {
     for (uint t = 0u; t < MAXB; t++) acc[t] = 0.0;
     if (row < pc.m) {
         uint rb = pc.w_off + row * pc.row_bytes;
+#if defined(BF16) || defined(F16) || defined(F32)
+        uint rb4 = rb >> 4;
+#endif
         for (uint k0 = tid * 8u; k0 < pc.k; k0 += 256u) {
             float v[8];
+#if defined(BF16)
+            uvec4 q = w4[rb4 + (k0 >> 3)];
+            v[0] = uintBitsToFloat(q.x << 16);
+            v[1] = uintBitsToFloat(q.x & 0xFFFF0000u);
+            v[2] = uintBitsToFloat(q.y << 16);
+            v[3] = uintBitsToFloat(q.y & 0xFFFF0000u);
+            v[4] = uintBitsToFloat(q.z << 16);
+            v[5] = uintBitsToFloat(q.z & 0xFFFF0000u);
+            v[6] = uintBitsToFloat(q.w << 16);
+            v[7] = uintBitsToFloat(q.w & 0xFFFF0000u);
+#elif defined(F16)
+            uvec4 q = w4[rb4 + (k0 >> 3)];
+            vec2 h0 = unpackHalf2x16(q.x);
+            vec2 h1 = unpackHalf2x16(q.y);
+            vec2 h2 = unpackHalf2x16(q.z);
+            vec2 h3 = unpackHalf2x16(q.w);
+            v[0] = h0.x; v[1] = h0.y;
+            v[2] = h1.x; v[3] = h1.y;
+            v[4] = h2.x; v[5] = h2.y;
+            v[6] = h3.x; v[7] = h3.y;
+#elif defined(F32)
+            uint idx = rb4 + (k0 >> 2);
+            uvec4 q0 = w4[idx];
+            uvec4 q1 = w4[idx + 1u];
+            v[0] = uintBitsToFloat(q0.x); v[1] = uintBitsToFloat(q0.y);
+            v[2] = uintBitsToFloat(q0.z); v[3] = uintBitsToFloat(q0.w);
+            v[4] = uintBitsToFloat(q1.x); v[5] = uintBitsToFloat(q1.y);
+            v[6] = uintBitsToFloat(q1.z); v[7] = uintBitsToFloat(q1.w);
+#else
             dq8(rb, k0, v);
+#endif
             for (uint t = 0u; t < MAXB; t++) {
                 if (t < pc.batch) {
                     uint xo = pc.x_off + t * pc.k + k0;
