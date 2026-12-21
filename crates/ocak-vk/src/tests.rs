@@ -3387,6 +3387,103 @@ fn vk_dflash_topk16_matches_cpu() {
 }
 
 #[test]
+fn vk_dflash_attn_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(6505);
+    let (q_len, ctx_len, ring_cap, slot0) = (4usize, 10usize, 12usize, 7usize);
+    let (n_head, n_kv, hd) = (8usize, 2usize, 128usize);
+    let kv_dim = n_kv * hd;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+
+    let q: Vec<f32> = (0..q_len * n_head * hd).map(|_| rng.f() * 0.5).collect();
+    let k_ctx: Vec<f32> = (0..ctx_len * kv_dim).map(|_| rng.f() * 0.5).collect();
+    let v_ctx: Vec<f32> = (0..ctx_len * kv_dim).map(|_| rng.f() * 0.5).collect();
+    let k_blk: Vec<f32> = (0..q_len * kv_dim).map(|_| rng.f() * 0.5).collect();
+    let v_blk: Vec<f32> = (0..q_len * kv_dim).map(|_| rng.f() * 0.5).collect();
+
+    let mut k_ring = vec![0f32; ring_cap * kv_dim];
+    let mut v_ring = vec![0f32; ring_cap * kv_dim];
+    for j in 0..ctx_len {
+        let s = (slot0 + j) % ring_cap;
+        k_ring[s * kv_dim..(s + 1) * kv_dim].copy_from_slice(&k_ctx[j * kv_dim..(j + 1) * kv_dim]);
+        v_ring[s * kv_dim..(s + 1) * kv_dim].copy_from_slice(&v_ctx[j * kv_dim..(j + 1) * kv_dim]);
+    }
+
+    let bq = c.create_device_buffer((q.len() * 4) as u64).unwrap();
+    let bkc = c.create_device_buffer((k_ring.len() * 4) as u64).unwrap();
+    let bvc = c.create_device_buffer((v_ring.len() * 4) as u64).unwrap();
+    let bkb = c.create_device_buffer((k_blk.len() * 4) as u64).unwrap();
+    let bvb = c.create_device_buffer((v_blk.len() * 4) as u64).unwrap();
+    let bout = c.create_device_buffer((q.len() * 4) as u64).unwrap();
+
+    c.upload(&bq, 0, bytemuck::cast_slice(&q)).unwrap();
+    c.upload(&bkc, 0, bytemuck::cast_slice(&k_ring)).unwrap();
+    c.upload(&bvc, 0, bytemuck::cast_slice(&v_ring)).unwrap();
+    c.upload(&bkb, 0, bytemuck::cast_slice(&k_blk)).unwrap();
+    c.upload(&bvb, 0, bytemuck::cast_slice(&v_blk)).unwrap();
+
+    let mut rec = c.begin();
+    rec.dflash_attn(
+        &bq,
+        &bkc,
+        &bvc,
+        &bkb,
+        &bvb,
+        &bout,
+        q_len as u32,
+        slot0 as u32,
+        ctx_len as u32,
+        ring_cap as u32,
+        n_head as u32,
+        n_kv as u32,
+        hd as u32,
+        scale,
+    );
+    rec.finish_and_wait().unwrap();
+
+    let mut gpu = vec![0f32; q.len()];
+    c.download(&bout, 0, bytemuck::cast_slice_mut(&mut gpu)).unwrap();
+
+    let mut max_err = 0f32;
+    for qi in 0..q_len {
+        for h in 0..n_head {
+            let kvh = h / (n_head / n_kv);
+            let qrow = &q[(qi * n_head + h) * hd..(qi * n_head + h + 1) * hd];
+            let mut scores = Vec::with_capacity(ctx_len + q_len);
+            for j in 0..ctx_len + q_len {
+                let krow = if j < ctx_len {
+                    &k_ctx[j * kv_dim + kvh * hd..j * kv_dim + (kvh + 1) * hd]
+                } else {
+                    let b = j - ctx_len;
+                    &k_blk[b * kv_dim + kvh * hd..b * kv_dim + (kvh + 1) * hd]
+                };
+                let dot: f32 = qrow.iter().zip(krow).map(|(a, b)| a * b).sum();
+                scores.push(dot * scale);
+            }
+            let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for d in 0..hd {
+                let mut acc = 0f32;
+                for (j, &e) in exps.iter().enumerate() {
+                    let v = if j < ctx_len {
+                        v_ctx[j * kv_dim + kvh * hd + d]
+                    } else {
+                        v_blk[(j - ctx_len) * kv_dim + kvh * hd + d]
+                    };
+                    acc += (e / sum) * v;
+                }
+                let err = (gpu[(qi * n_head + h) * hd + d] - acc).abs();
+                if err > max_err {
+                    max_err = err;
+                }
+            }
+        }
+    }
+    assert!(max_err < 1e-5, "max_err={max_err}");
+}
+
+#[test]
 fn vk_embed_batch_matches_single() {
     let c = VkContext::new().expect("vulkan init");
     let vocab = 64u32;

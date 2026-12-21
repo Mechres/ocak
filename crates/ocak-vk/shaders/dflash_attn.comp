@@ -1,9 +1,13 @@
 #version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 // Non-causal GQA attention for DFlash noise blocks:
 // Each query token `q_idx` in `0..q_len` attends over `ctx_len` cached KV tokens
 // (stored in a ring buffer of capacity `ring_cap` starting at `ctx_start`)
 // concatenated with `q_len` block KV tokens (`k_blk`, `v_blk`).
 // One workgroup per (q_idx, q_head), local_size_x = 128 (head_dim <= 128).
+// Uses subgroupAdd + 2-slot ping-pong shared reduction: 1 barrier per KV token
+// instead of 8 (down from a 7-step shared-memory tree reduction).
 layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0) readonly buffer Q { float q_buf[]; };
@@ -24,7 +28,9 @@ layout(push_constant) uniform PC {
     float scale;
 } pc;
 
-shared float sh_dot[128];
+// Up to 8 subgroups (subgroup size >= 16), ping-ponged across odd/even KV tokens
+// so only a single barrier() is needed per KV token (no WAR hazard on next iteration).
+shared float sh_sub[2][8];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -41,6 +47,7 @@ void main() {
     float l = 0.0;
     float acc = 0.0;
 
+    uint nsub = gl_NumSubgroups;
     uint total_kv = pc.ctx_len + pc.q_len;
     for (uint j = 0u; j < total_kv; j++) {
         float kv = 0.0;
@@ -58,13 +65,22 @@ void main() {
                 vv = v_blk[off];
             }
         }
-        sh_dot[tid] = qv * kv;
-        barrier();
-        for (uint s = 64u; s > 0u; s >>= 1u) {
-            if (tid < s) sh_dot[tid] += sh_dot[tid + s];
+        float sub_sum = subgroupAdd(qv * kv);
+        float dot_val;
+        if (nsub == 1u) {
+            dot_val = sub_sum;
+        } else {
+            uint pp = j & 1u;
+            if (gl_SubgroupInvocationID == 0u) {
+                sh_sub[pp][gl_SubgroupID] = sub_sum;
+            }
             barrier();
+            dot_val = 0.0;
+            for (uint sg = 0u; sg < nsub; sg++) {
+                dot_val += sh_sub[pp][sg];
+            }
         }
-        float score = sh_dot[0] * pc.scale;
+        float score = dot_val * pc.scale;
         float m_new = max(m, score);
         float alpha = exp(m - m_new);
         float p = exp(score - m_new);
