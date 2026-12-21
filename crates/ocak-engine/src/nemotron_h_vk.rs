@@ -602,23 +602,7 @@ impl NemotronHVkExec {
                     let kvd = n_kv * hd;
                     rec.kv_write_batch(&self.b.k, 0, &self.b.v, 0, kv, 0, &self.b.pt, 0, pos0 as u32, kvd, hd, bt);
                     rec.barrier();
-                    if bt == 1 {
-                        rec.attention_swa(
-                            &self.b.q,
-                            0,
-                            kv,
-                            0,
-                            &self.b.pt,
-                            0,
-                            &self.b.attn_out,
-                            0,
-                            nh,
-                            *n_kv,
-                            hd,
-                            pos0 as u32,
-                            0,
-                        );
-                    } else {
+                    if bt >= 16 {
                         rec.attention_prefill(
                             &self.b.q,
                             0,
@@ -635,6 +619,25 @@ impl NemotronHVkExec {
                             0,
                             bt,
                         );
+                    } else {
+                        let qd = (nh * hd) as u64;
+                        for t in 0..bt as u64 {
+                            rec.attention_swa(
+                                &self.b.q,
+                                t * qd,
+                                kv,
+                                0,
+                                &self.b.pt,
+                                0,
+                                &self.b.attn_out,
+                                t * qd,
+                                nh,
+                                *n_kv,
+                                hd,
+                                pos0 as u32 + t as u32,
+                                0,
+                            );
+                        }
                     }
                     rec.barrier();
                     Self::proj(&mut rec, wo, &self.b.attn_out, &self.b.upd, bt);
