@@ -974,46 +974,105 @@ impl NemoChonkVkExec {
                             if use_grouped {
                                 rec.moe_group(&self.b.top_ids, &self.b.moe_list, bt * n_used, n_exp, bt);
                                 rec.barrier();
-                                let list = Some(&self.b.moe_list);
-                                rec.qmm_grouped(
-                                    up_exps.ty,
-                                    &up_exps.buf,
-                                    0,
-                                    *u_slice,
-                                    &self.b.lat_in,
-                                    0,
-                                    ld,
-                                    n_used,
-                                    bt,
-                                    &self.b.e_up,
-                                    0,
-                                    up_exps.k,
-                                    up_exps.m,
-                                    n_exp,
-                                    list,
-                                    bt,
-                                );
-                                rec.barrier();
-                                rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * *n_ff_exp, self.cfg.relu_clamp);
-                                rec.barrier();
-                                rec.qmm_grouped(
-                                    down_exps.ty,
-                                    &down_exps.buf,
-                                    0,
-                                    *d_slice,
-                                    &self.b.e_up,
-                                    0,
-                                    *n_ff_exp,
-                                    1,
-                                    bt * n_used,
-                                    &self.b.e_tmp,
-                                    0,
-                                    down_exps.k,
-                                    down_exps.m,
-                                    n_exp,
-                                    list,
-                                    bt,
-                                );
+                                let stage_gtt = *in_gtt
+                                    && bt >= STREAM_MIN_BT
+                                    && self.stream.is_some()
+                                    && std::env::var("OCAK_NEMOCHONK_GTT_STAGE").map_or(true, |v| v != "0");
+                                if stage_gtt {
+                                    let stream = self.stream.as_ref().expect("checked above");
+                                    for (pass, (wb, slice)) in [(up_exps, *u_slice), (down_exps, *d_slice)].into_iter().enumerate() {
+                                        let per = ((stream.size() / slice) as u32).clamp(1, n_exp);
+                                        let (x, x_stride, x_div, x_rows, y) = if pass == 0 {
+                                            (&self.b.lat_in, ld, n_used, bt, &self.b.e_up)
+                                        } else {
+                                            rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * *n_ff_exp, self.cfg.relu_clamp);
+                                            rec.barrier();
+                                            (&self.b.e_up, *n_ff_exp, 1, bt * n_used, &self.b.e_tmp)
+                                        };
+                                        let mut e0 = 0u32;
+                                        while e0 < n_exp {
+                                            let e1 = (e0 + per).min(n_exp);
+                                            let n = e1 - e0;
+                                            rec.copy_buf_region(&wb.buf, e0 as u64 * slice, stream, 0, n as u64 * slice);
+                                            let list = if n == n_exp {
+                                                &self.b.moe_list
+                                            } else {
+                                                let lc = &self.moe_list_chunk;
+                                                rec.copy_buf_region(&self.b.moe_list, e0 as u64 * 4, lc, 0, n as u64 * 4);
+                                                rec.copy_buf_region(
+                                                    &self.b.moe_list,
+                                                    (n_exp + e0 * bt) as u64 * 4,
+                                                    lc,
+                                                    n as u64 * 4,
+                                                    (n * bt) as u64 * 4,
+                                                );
+                                                lc
+                                            };
+                                            rec.barrier();
+                                            rec.qmm_grouped(
+                                                wb.ty,
+                                                stream,
+                                                0,
+                                                slice,
+                                                x,
+                                                0,
+                                                x_stride,
+                                                x_div,
+                                                x_rows,
+                                                y,
+                                                0,
+                                                wb.k,
+                                                wb.m,
+                                                n,
+                                                Some(list),
+                                                bt,
+                                            );
+                                            rec.barrier();
+                                            e0 = e1;
+                                        }
+                                    }
+                                } else {
+                                    let list = Some(&self.b.moe_list);
+                                    rec.qmm_grouped(
+                                        up_exps.ty,
+                                        &up_exps.buf,
+                                        0,
+                                        *u_slice,
+                                        &self.b.lat_in,
+                                        0,
+                                        ld,
+                                        n_used,
+                                        bt,
+                                        &self.b.e_up,
+                                        0,
+                                        up_exps.k,
+                                        up_exps.m,
+                                        n_exp,
+                                        list,
+                                        bt,
+                                    );
+                                    rec.barrier();
+                                    rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * *n_ff_exp, self.cfg.relu_clamp);
+                                    rec.barrier();
+                                    rec.qmm_grouped(
+                                        down_exps.ty,
+                                        &down_exps.buf,
+                                        0,
+                                        *d_slice,
+                                        &self.b.e_up,
+                                        0,
+                                        *n_ff_exp,
+                                        1,
+                                        bt * n_used,
+                                        &self.b.e_tmp,
+                                        0,
+                                        down_exps.k,
+                                        down_exps.m,
+                                        n_exp,
+                                        list,
+                                        bt,
+                                    );
+                                }
                             } else {
                                 // One resolve maps every routed entry of the chunk to a distinct slot: they must all fit (at most 32 per call).
                                 let cached = cache.as_ref().filter(|c| *in_gtt && bt * n_used <= c.slots.min(32));
