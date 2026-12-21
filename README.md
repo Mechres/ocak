@@ -139,7 +139,8 @@ The binaries are written to `./target/release/ocak` and `./target/release/ocakd`
 # a split GGUF, -00001-of-0000N, comes with all its parts)
 ./ocak pull unsloth/Qwen3-4B-GGUF
 
-# Chat in the terminal (starts a private ocakd if none is running)
+# Chat in the terminal (starts a private ocakd if none is running;
+# /help lists commands, Ctrl+C stops a reply, a line ending in \ continues)
 ./ocak chat Qwen3-4B
 
 # What does Ocak see?
