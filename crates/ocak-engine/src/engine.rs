@@ -1093,34 +1093,24 @@ impl NativeEngine {
     /// Capacity and grace period (ms) for returning a grown context to its base once the batch
     /// loop drains. `None` when the executor does not shrink on idle or a KV cache file is in use.
     pub fn idle_shrink_target(&self) -> Option<(usize, u64)> {
-        if self.kv_cache_path.is_some() {
+        // A pending prompt owns the working state. Never discard it or a file-backed cache.
+        if self.hybrid_pending || self.kv_cache_path.is_some() {
             return None;
         }
         self.exec.idle_shrink_target()
     }
 
-    /// Drops reusable KV/prefix state and empty slot states, then lets the executor return a grown
+    /// After all slots have been released, drop reusable KV/prefix state and return a grown
     /// context to its base. Call only when no sequence or prompt is live: shrinking reallocates KV,
     /// and no page, snapshot or parked state may outlive the old contents.
     pub fn release_idle_context(&mut self) -> Result<bool, EngineError> {
-        if self.idle_shrink_target().is_none() {
+        let Some((target, _)) = self.idle_shrink_target() else {
             return Ok(false);
-        }
-        // Leave slot mode before the shrink so `reserve_context` need not bypass its
-        // `!slot_mode()` invariant. Every slot is empty here (the batch loop drained).
-        for id in 0..self.rec_slot_next {
-            self.exec.slot_state_free(id);
-        }
-        self.pager.clear();
-        self.rec.clear();
-        self.linear_cached.clear();
-        self.linear_snap = None;
-        for p in std::mem::take(&mut self.parked) {
-            self.exec.drop_parked(p.id);
-        }
-        self.pager_epoch = self.pager_epoch.wrapping_add(1);
+        };
+        // Reuse normal invalidation, including draft state, layer taps and the pager epoch.
+        self.clear_kv();
         self.exec.reserve_context(0, true)?;
-        Ok(true)
+        Ok(self.kv_capacity() == target)
     }
 
     /// Allocates `n` KV pages, releasing the ones already taken if the pool runs out.

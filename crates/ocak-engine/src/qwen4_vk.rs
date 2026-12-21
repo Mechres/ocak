@@ -602,6 +602,11 @@ fn vram_fits(ctx: &VkContext, bytes: u64) -> bool {
     dgpu_free(ctx).is_none_or(|free| free >= bytes + (256 << 20))
 }
 
+/// Missing or malformed values use the default grace. Zero explicitly disables idle shrink.
+fn idle_grace_ms(value: Option<&str>) -> u64 {
+    value.and_then(|s| s.trim().parse().ok()).unwrap_or(30_000)
+}
+
 /// First capacity of a multi-slot sequence's caches (`OCAK_QWEN4_SLOT_CAP0`, default 2048 tokens).
 fn slot_cap0() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -3660,19 +3665,14 @@ impl Executor for Qwen4VkExec {
         }
     }
     fn idle_shrink_target(&self) -> Option<(usize, u64)> {
-        if !self.shrink_on {
+        // close_slot / abort_pending free their sequence state before the batch drains.
+        // A remaining slot still owns KV; never force it out of slot mode.
+        if !self.shrink_on || self.cap <= self.cap_base || self.slot_mode() {
             return None;
         }
-        // Single knob: grace in ms. 0 disables idle shrink; absent means 30 s while shrink is on.
-        let grace_ms = std::env::var("OCAK_QWEN4_IDLE_SHRINK_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(30_000);
-        if grace_ms == 0 {
-            return None;
-        }
-        let base = self.cap_base.max(256);
-        (self.cap > base).then_some((base, grace_ms))
+        let base = self.tier_for(8); // same target as reserve_context(0, true)
+        let grace_ms = idle_grace_ms(std::env::var("OCAK_QWEN4_IDLE_SHRINK_MS").ok().as_deref());
+        (self.cap > base && grace_ms != 0).then_some((base, grace_ms))
     }
     fn name(&self) -> String {
         "Vulkan (qwen4exp)".into()
@@ -4189,6 +4189,14 @@ impl Executor for Qwen4VkExec {
 mod tests {
     use super::*;
     use crate::exec::{Executor, Out};
+
+    #[test]
+    fn idle_grace_defaults_and_zero_override() {
+        assert_eq!(idle_grace_ms(None), 30_000);
+        assert_eq!(idle_grace_ms(Some("invalid")), 30_000);
+        assert_eq!(idle_grace_ms(Some(" 0 ")), 0);
+        assert_eq!(idle_grace_ms(Some("1500")), 1500);
+    }
 
     fn model() -> Option<Arc<GgufFile>> {
         let p = std::env::var("OCAK_QWEN4_TEST_MODEL").ok()?;
