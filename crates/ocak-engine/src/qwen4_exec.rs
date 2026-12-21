@@ -593,11 +593,8 @@ impl Qwen4Exec {
         }
     }
 
-    /// Hash rows of the n-gram table for the token at the end of `toks`.
-    fn ple_embedding(&self, toks: &[u32]) -> Vec<f32> {
-        let (h, table) = (self.ple_hash.as_ref().unwrap(), self.ple_table.as_ref().unwrap());
-        let pos = toks.len() - 1;
-        let mut ctx = vec![0u64; h.ngram];
+    /// Hash the n-gram table rows for the token at `pos` in `toks`.
+    fn ple_row_ids(h: &PleHash, toks: &[u32], pos: usize, ctx: &mut [u64], rows: &mut Vec<usize>) {
         ctx[0] = toks[pos] as u64;
         let mut cut = false;
         for s in 1..h.ngram {
@@ -605,12 +602,6 @@ impl Qwen4Exec {
             cut = cut || t.is_none() || t == Some(h.eos);
             ctx[s] = if cut { h.eos as u64 } else { t.unwrap() as u64 };
         }
-        let dim = table.k();
-        let rb = table.info.ty.row_bytes(dim).unwrap_or(0);
-        let data = self.data(table);
-        // The 16 table rows are independent random reads from a table far larger than RAM: fetch them in parallel so
-        // the page faults overlap (sequentially they cost ~16 disk round trips per token).
-        let mut rows = Vec::with_capacity((h.ngram - 1) * h.per_gram);
         for n in 2..=h.ngram {
             let mut mixed = ctx[0].wrapping_mul(h.multipliers[0]);
             for j in 1..n {
@@ -622,6 +613,20 @@ impl Qwen4Exec {
                 rows.push((mixed % h.vocab[hi] + h.offsets[hi]) as usize);
             }
         }
+    }
+
+    /// Hash rows of the n-gram table for the token at the end of `toks`.
+    fn ple_embedding(&self, toks: &[u32]) -> Vec<f32> {
+        let (h, table) = (self.ple_hash.as_ref().unwrap(), self.ple_table.as_ref().unwrap());
+        let pos = toks.len() - 1;
+        let mut ctx = vec![0u64; h.ngram];
+        let dim = table.k();
+        let rb = table.info.ty.row_bytes(dim).unwrap_or(0);
+        let data = self.data(table);
+        // The 16 table rows are independent random reads from a table far larger than RAM: fetch them in parallel so
+        // the page faults overlap (sequentially they cost ~16 disk round trips per token).
+        let mut rows = Vec::with_capacity((h.ngram - 1) * h.per_gram);
+        Self::ple_row_ids(h, toks, pos, &mut ctx, &mut rows);
         let mut out = vec![0f32; dim * rows.len()];
         let ty = table.info.ty;
         out.par_chunks_mut(dim).zip(rows.par_iter()).for_each(|(dst, &row)| {
@@ -1486,11 +1491,7 @@ impl Qwen4Exec {
     /// Batch form of `begin_input` for prefill: records every input's token/rope history first, then computes all
     /// PLE embeddings in one parallel pass so the random n-gram table reads of the whole chunk overlap. Returns the
     /// flat `[n, rows_per_token, dim]` embeddings, or None when the model has no PLE.
-    pub(crate) fn begin_inputs_batch(
-        &mut self,
-        hist: &[(u32, [i32; 3])],
-        pos0: usize,
-    ) -> Result<Option<Vec<f32>>, EngineError> {
+    pub(crate) fn begin_inputs_batch(&mut self, hist: &[(u32, [i32; 3])], pos0: usize) -> Result<Option<Vec<f32>>, EngineError> {
         let n = hist.len();
         if pos0 > self.st.toks.len() {
             return Err(EngineError::Context("qwen4exp: position gap".into()));
@@ -1518,25 +1519,7 @@ impl Qwen4Exec {
         let mut rows = Vec::with_capacity(n * rows_per_tok);
         let mut ctx = vec![0u64; h.ngram];
         for i in 0..n {
-            let pos = pos0 + i;
-            ctx[0] = self.st.toks[pos] as u64;
-            let mut cut = false;
-            for s in 1..h.ngram {
-                let t = if cut || pos < s { None } else { Some(self.st.toks[pos - s]) };
-                cut = cut || t.is_none() || t == Some(h.eos);
-                ctx[s] = if cut { h.eos as u64 } else { t.unwrap() as u64 };
-            }
-            for ng in 2..=h.ngram {
-                let mut mixed = ctx[0].wrapping_mul(h.multipliers[0]);
-                for j in 1..ng {
-                    mixed ^= ctx[j].wrapping_mul(h.multipliers[j]);
-                }
-                let base = (ng - 2) * h.per_gram;
-                for gi in 0..h.per_gram {
-                    let hi = base + gi;
-                    rows.push((mixed % h.vocab[hi] + h.offsets[hi]) as usize);
-                }
-            }
+            Self::ple_row_ids(h, &self.st.toks, pos0 + i, &mut ctx, &mut rows);
         }
         let ty = table.info.ty;
         let mut out = vec![0f32; dim * rows.len()];

@@ -17,22 +17,10 @@ fn defer_barriers() -> bool {
     *V.get_or_init(|| std::env::var("OCAK_QWEN4_DEFER").map_or(true, |v| v != "0"))
 }
 
-/// Whether to use dense prefill attention for a sequence ending at `pos`: always with
-/// `OCAK_QWEN4_DENSE`, and up to `OCAK_QWEN4_DENSE_MAX=N` tokens otherwise (the sparse indexer path is
-/// slower for short prompts but scales to long contexts).
-fn dense_attention(pos: usize) -> bool {
-    if std::env::var_os("OCAK_QWEN4_DENSE").is_some() {
-        return true;
-    }
-    std::env::var("OCAK_QWEN4_DENSE_MAX")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .is_some_and(|m| pos <= m)
-}
-
 /// Whether host-resident expert layers skip staging copies and are read directly by the GPU.
 fn no_stage() -> bool {
-    std::env::var("OCAK_QWEN4_NO_STAGE").is_ok_and(|v| v != "0")
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_QWEN4_NO_STAGE").is_ok_and(|v| v != "0"))
 }
 
 /// Main-queue sync points reserved for one prefill chunk (`run_inputs`): on drop, the ones never submitted (early
@@ -650,7 +638,7 @@ impl PlanInputs {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(128)
-                .min(128);
+                .clamp(self.min_slots, 128);
             (!self.cache_off && vram_budget < self.lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots >= self.min_slots)
                 .then(|| slots.min(cap))
         };
@@ -2348,9 +2336,8 @@ impl Qwen4VkExec {
         // Indexer: keep the raw/pooled key caches current; past ~2050 tokens also pick the blocks to attend.
         let (ih, idim, itop, kpool) = self.cpu.idx_params();
         let top_pool = (itop / kpool.max(1)) as u32;
-        let sparse = idx.is_some()
-            && pos0 + bt as usize > top_pool as usize * kpool + kpool - 1
-            && !dense_attention(pos0 + bt as usize);
+        let sparse =
+            idx.is_some() && pos0 + bt as usize > top_pool as usize * kpool + kpool - 1 && std::env::var("OCAK_QWEN4_DENSE").is_err();
         if let Some(ix) = idx {
             let (ihu, idu, kp) = (ih as u32, idim as u32, kpool as u32);
             Self::mm(rec, &ix.k_proj, 0, ix.k_proj.m, &b.mixed, &b.idx_k, bt);
@@ -2654,13 +2641,10 @@ impl Qwen4VkExec {
         rec.barrier();
         let (ih, idim, itop, kpool) = self.cpu.idx_params();
         let top_pool = (itop / kpool.max(1)) as u32;
+        let dense_env = std::env::var("OCAK_QWEN4_DENSE").is_ok();
         let sparse: Vec<bool> = rows
             .iter()
-            .map(|r| {
-                idx.is_some()
-                    && r.pos + 1 > top_pool as usize * kpool + kpool - 1
-                    && !dense_attention(r.pos + 1)
-            })
+            .map(|r| idx.is_some() && r.pos + 1 > top_pool as usize * kpool + kpool - 1 && !dense_env)
             .collect();
         let any_sparse = sparse.iter().any(|&x| x);
         if let Some(ix) = idx {

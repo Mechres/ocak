@@ -124,7 +124,7 @@ pub(crate) fn qmm_use_float(ty: WType) -> bool {
     let list = V.get_or_init(|| {
         let mut v = Vec::new();
         if std::env::var("OCAK_QMM_INT8").is_ok_and(|x| x == "0") {
-            v.push("all".to_string());
+            v.push("ALL".to_string());
         }
         if let Ok(s) = std::env::var("OCAK_QMM_FLOAT") {
             for part in s.split(',') {
