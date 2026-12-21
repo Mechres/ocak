@@ -867,10 +867,15 @@ impl AppState {
         let multi = eng.supports_multi_slot();
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
         self.cache_engine_status(&entry.id, &eng);
-        *self.native.lock().await = Some(ActiveNative {
-            id: entry.id.clone(),
-            engine: eng,
-        });
+        {
+            let mut native = self.native.lock().await;
+            // A reload of the same model must not inherit the previous engine's idle deadline.
+            self.batcher.cancel_idle_timer();
+            *native = Some(ActiveNative {
+                id: entry.id.clone(),
+                engine: eng,
+            });
+        }
         *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
         self.governor
             .lock()

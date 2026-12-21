@@ -39,6 +39,8 @@ fn prefill_chunk(native: usize) -> usize {
 
 pub struct BatchCoordinator {
     queue: Mutex<VecDeque<BatchJob>>,
+    /// Dropping the sender cancels this idle period, even if the timer has already fired.
+    idle_timer: Mutex<Option<oneshot::Sender<()>>>,
     running: AtomicBool,
     /// The batcher is working on a request (from taking it off the queue until its answer is sent). A request that arrives
     /// while `running` but not `job_active` came after the previous one finished: a client sending turns back to back.
@@ -59,6 +61,7 @@ impl BatchCoordinator {
     pub fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
+            idle_timer: Mutex::new(None),
             running: AtomicBool::new(false),
             job_active: AtomicBool::new(false),
             last_overlap_ms: AtomicU64::new(0),
@@ -97,6 +100,7 @@ impl BatchCoordinator {
                 let _ = job.done_tx.send(Err("batch queue full".into()));
                 return;
             }
+            self.cancel_idle_timer();
             q.push_back(job);
         }
         if self
@@ -111,6 +115,81 @@ impl BatchCoordinator {
             // still runs for a moment after sending an answer; a client's next turn arriving then is not an overlap.)
             self.mark_overlap();
         }
+    }
+
+    pub(crate) fn cancel_idle_timer(&self) {
+        self.idle_timer.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    fn arm_idle_timer(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.idle_timer.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        rx
+    }
+
+    fn schedule_idle_shrink(&self, st: &Arc<AppState>) {
+        let guard = st.native.blocking_lock();
+        let Some(active) = guard.as_ref() else { return };
+        let Some((_, grace_ms)) = active.engine.idle_shrink_target() else { return };
+        let Some(deadline) = Instant::now().checked_add(std::time::Duration::from_millis(grace_ms)) else {
+            tracing::warn!(grace_ms, "ocak: idle shrink grace out of range");
+            return;
+        };
+        // Serialize arming with submit, but never hold the queue while waiting for the engine.
+        let mut cancelled = {
+            let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if !q.is_empty() {
+                return;
+            }
+            self.arm_idle_timer()
+        };
+        let id = active.id.clone();
+        let weak = Arc::downgrade(st);
+        tracing::debug!(model = %id, grace_ms, "ocak: idle shrink grace scheduled");
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut cancelled => return,
+                _ = tokio::time::sleep_until(deadline.into()) => {}
+            }
+            let Some(st) = weak.upgrade() else { return };
+            tokio::task::spawn_blocking(move || {
+                let mut guard = st.native.blocking_lock();
+                let Some(active) = guard.as_mut() else { return };
+                // A submit can race the timeout, even finishing a whole turn before we get the lock.
+                // Only the original, still-open receiver authorizes this shrink.
+                if active.id != id || !st.batcher.claim_idle_timer(&mut cancelled) {
+                    return;
+                }
+                // This task runs outside run_loop's panic guard. Never reuse a partially rebuilt engine.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| active.engine.release_idle_context()));
+                let Ok(result) = result else {
+                    tracing::error!(model = %id, "ocak: idle shrink panicked; discarding engine");
+                    st.forget_native_after_device_loss(&mut guard, &id);
+                    return;
+                };
+                match result {
+                    Ok(true) => tracing::info!(
+                        model = %id, capacity = active.engine.kv_capacity(), "ocak: idle context released after grace"
+                    ),
+                    Ok(false) => return,
+                    Err(e) if e.is_device_lost() => {
+                        st.forget_native_after_device_loss(&mut guard, &id);
+                        return;
+                    }
+                    Err(e) => tracing::warn!(model = %id, error = %e, "ocak: idle context release failed"),
+                }
+                st.cache_engine_status(&active.id, &active.engine);
+            });
+        });
+    }
+
+    fn claim_idle_timer(&self, cancelled: &mut oneshot::Receiver<()>) -> bool {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.is_empty() || !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            return false;
+        }
+        self.cancel_idle_timer();
+        true
     }
 
     fn run_loop(&self, st: Arc<AppState>) {
@@ -158,6 +237,7 @@ impl BatchCoordinator {
             };
             let Some(first_job) = first else {
                 self.job_active.store(false, Ordering::Release);
+                self.schedule_idle_shrink(&st);
                 self.running.store(false, Ordering::Release);
                 // Double-check against a race between pop_front and store(false)
                 if self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
@@ -559,6 +639,31 @@ impl BatchCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_timer_is_single_use() {
+        let c = BatchCoordinator::new();
+        let mut timer = c.arm_idle_timer();
+        assert!(c.claim_idle_timer(&mut timer));
+        assert!(!c.claim_idle_timer(&mut timer));
+    }
+
+    #[test]
+    fn submit_cancels_an_expired_timer_before_engine_lock() {
+        let c = BatchCoordinator::new();
+        let mut timer = c.arm_idle_timer();
+        c.cancel_idle_timer();
+        assert!(!c.claim_idle_timer(&mut timer));
+    }
+
+    #[test]
+    fn stale_timer_cannot_claim_a_later_idle_period() {
+        let c = BatchCoordinator::new();
+        let mut old = c.arm_idle_timer();
+        let mut new = c.arm_idle_timer();
+        assert!(!c.claim_idle_timer(&mut old));
+        assert!(c.claim_idle_timer(&mut new));
+    }
 
     #[test]
     fn overlap_window_is_sticky_but_expires() {
