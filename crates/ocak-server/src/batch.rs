@@ -518,8 +518,8 @@ impl BatchCoordinator {
                                 st.tokens_generated_total
                                     .fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
                                 st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
-                    st.prompt_tokens_total
-                        .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
+                                st.prompt_tokens_total
+                                    .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
                                 let _ = done_tx.send(Ok(gr));
                             } else {
                                 live.push(LiveJob {

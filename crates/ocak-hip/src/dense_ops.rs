@@ -28,8 +28,8 @@ pub const DENSE_OPS_SRC: &str = r#"
 // 3 Q4 (5 and 5). A 4-bit block is 4 data words of 8 nibbles (value i of the block in bits 4*(i%8) of word i/8, stored
 // q + 8, q in [-7, 7]) plus the f32 scale (absmax / 7), identical to ocak-vk's layout. A page holds 16 K rows then 16 V
 // rows, which differ in width when only V is 4-bit.
-__device__ __forceinline__ u32 kv_k_four(u32 mode) { return mode == 3u; }
-__device__ __forceinline__ u32 kv_v_four(u32 mode) { return mode >= 2u; }
+__device__ __forceinline__ u32 kv_k_four(u32 mode) { return (mode >= 3u) ? 1u : 0u; }
+__device__ __forceinline__ u32 kv_v_four(u32 mode) { return (mode == 4u) ? 2u : ((mode >= 2u) ? 1u : 0u); }
 struct KvGeo {
     u32 hwk;  // words per KV head in the K plane
     u32 hwv;  // words per KV head in the V plane
@@ -39,8 +39,9 @@ struct KvGeo {
 __device__ __forceinline__ KvGeo kv_geo(u32 pairs, u32 nkv, u32 mode) {
     KvGeo g;
     u32 blocks = (pairs + 15u) / 16u;
+    u32 vf = kv_v_four(mode);
     g.hwk = (mode == 0u) ? pairs : blocks * (kv_k_four(mode) ? 5u : 9u);
-    g.hwv = (mode == 0u) ? pairs : blocks * (kv_v_four(mode) ? 5u : 9u);
+    g.hwv = (mode == 0u) ? pairs : blocks * ((vf == 2u) ? 3u : ((vf == 1u) ? 5u : 9u));
     g.rsk = (u64)nkv * g.hwk;
     g.rsv = (u64)nkv * g.hwv;
     return g;
@@ -55,6 +56,13 @@ __device__ __forceinline__ u64 kv_v_base(KvGeo g, u32 page, u32 slot, u32 kvh) {
 // Returns a packed f16x2 word for one (decoded) K/V pair; `four` selects the plane's 4-bit block format.
 __device__ __forceinline__ u32 kv_load_f16x2(const u32* __restrict__ kv, u64 base, u32 pair, u32 q8, u32 four) {
     if (q8 == 0u) return kv[base + pair];
+    if (four == 2u) {
+        u64 blk = base + (u64)(pair >> 4u) * 3u;
+        u32 sub = pair & 15u;
+        u32 b = (kv[blk + (sub >> 3u)] >> (4u * (sub & 7u))) & 15u;
+        float d = __uint_as_float(kv[blk + 2u]);
+        return pack_f16x2(((float)(b & 3u) - 1.5f) * d, ((float)(b >> 2u) - 1.5f) * d);
+    }
     if (four != 0u) {
         u64 blk = base + (u64)(pair >> 4u) * 5u;
         u32 b = (kv[blk + ((pair & 15u) >> 2u)] >> (8u * (pair & 3u))) & 0xFFu;
@@ -127,6 +135,29 @@ __device__ __forceinline__ void kv_store_block(
     #pragma unroll
     for (u32 j = 0u; j < 32u; j++) {
         amax = fmaxf(amax, fabsf(v[j]));
+    }
+    if (four == 2u) {
+        float ss = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 32u; j++) {
+            ss += v[j] * v[j];
+        }
+        float rms = sqrtf(ss / 32.0f);
+        float d2 = fmaxf(rms * 0.9957f, 1e-20f);
+        u64 dst2 = base + (u64)blk * 3u;
+        kv[dst2 + 2u] = (u32)__float_as_int(d2);
+        #pragma unroll
+        for (u32 w = 0u; w < 2u; w++) {
+            u32 word = 0u;
+            #pragma unroll
+            for (u32 k = 0u; k < 16u; k++) {
+                float qf = floorf(v[w * 16u + k] / d2 + 2.0f);
+                u32 q = (u32)fminf(3.0f, fmaxf(0.0f, qf));
+                word |= (q & 3u) << (2u * k);
+            }
+            kv[dst2 + w] = word;
+        }
+        return;
     }
     if (four != 0u) {
         float d4 = fmaxf(amax / 7.0f, 1e-20f);
@@ -319,6 +350,23 @@ void swiglu_f32(
     }
 }
 
+extern "C" __global__ __launch_bounds__(256)
+void swiglu_oai_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    u32 n,
+    float alpha,
+    float limit
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n) {
+        float g = fminf(gate[i], limit);
+        float u = fmaxf(-limit, fminf(limit, up[i]));
+        out[i] = (g / (1.0f + __expf(-alpha * g))) * (u + 1.0f);
+    }
+}
+
 __device__ __forceinline__ float gelu_tanh(float g) {
     float t = 0.7978845608028654f * (g + 0.044715f * g * g * g);
     t = fminf(fmaxf(t, -20.0f), 20.0f);
@@ -500,6 +548,34 @@ void swiglu_q8_f32(
     if (idx < n) {
         float g = gate[idx];
         v = (g / (1.0f + __expf(-g))) * up[idx];
+        out[idx] = v;
+    }
+    warp_quant_q8_block(v, lane, blk, xq, xsc);
+}
+
+// Fused clamped SwiGLU (gpt-oss) + Q8 activation quantize.
+extern "C" __global__ __launch_bounds__(256)
+void swiglu_oai_q8_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n,
+    float alpha,
+    float limit
+) {
+    u32 lid = threadIdx.x;
+    u32 warp = lid >> 5;
+    u32 lane = lid & 31u;
+    u32 blk = blockIdx.x * 8u + warp;
+    if (blk >= ((n + 31u) >> 5)) return;
+    u32 idx = blk * 32u + lane;
+    float v = 0.0f;
+    if (idx < n) {
+        float g = fminf(gate[idx], limit);
+        float u = fmaxf(-limit, fminf(limit, up[idx]));
+        v = (g / (1.0f + __expf(-alpha * g))) * (u + 1.0f);
         out[idx] = v;
     }
     warp_quant_q8_block(v, lane, blk, xq, xsc);
@@ -1013,13 +1089,25 @@ void attention_split_f16_slots(
                          attn_softcap);
 }
 
+__device__ __forceinline__ float sink_inv_l(float m, float l, u64 sinks_ptr, u32 h) {
+    if (l <= 0.0f) return 0.0f;
+    if (sinks_ptr == 0ull) return 1.0f / l;
+    float dm = ((const float*)sinks_ptr)[h] - m;
+    if (dm > 0.0f) {
+        float e = __expf(-dm);
+        return e / (l * e + 1.0f);
+    }
+    return 1.0f / (l + __expf(dm));
+}
+
 __device__ __forceinline__
 void attention_merge_body(
     const float* __restrict__ part_out,
     const float* __restrict__ part_ml,
     float* __restrict__ out,
     u32 head_dim,
-    u32 n_splits
+    u32 n_splits,
+    u64 sinks_ptr
 ) {
     u32 h = blockIdx.x;
     u32 lid = threadIdx.x;
@@ -1037,7 +1125,7 @@ void attention_merge_body(
         sc[sp] = w;
         ltot += l * w;
     }
-    float inv_l = (ltot > 0.0f) ? (1.0f / ltot) : 0.0f;
+    float inv_l = sink_inv_l(mg, ltot, sinks_ptr, h);
     float* orow = out + (u64)h * head_dim;
     for (u32 d = lid; d < head_dim; d += 64u) {
         float acc = 0.0f;
@@ -1056,9 +1144,10 @@ void attention_merge_f16(
     const float* __restrict__ part_ml,
     float* __restrict__ out,
     u32 head_dim,
-    u32 n_splits
+    u32 n_splits,
+    u64 sinks_ptr
 ) {
-    attention_merge_body(part_out, part_ml, out, head_dim, n_splits);
+    attention_merge_body(part_out, part_ml, out, head_dim, n_splits, sinks_ptr);
 }
 
 // The merge for all decode slots: grid (n_heads, slots), the layout of `attention_split_f16_slots`.
@@ -1069,12 +1158,13 @@ void attention_merge_f16_slots(
     float* __restrict__ out,
     u32 head_dim,
     u32 n_splits,
-    u32 n_heads
+    u32 n_heads,
+    u64 sinks_ptr
 ) {
     u32 z = blockIdx.y;
     u64 parts = (u64)n_heads * n_splits;
     attention_merge_body(part_out + z * parts * head_dim, part_ml + z * parts * 2u,
-                         out + (u64)z * n_heads * head_dim, head_dim, n_splits);
+                         out + (u64)z * n_heads * head_dim, head_dim, n_splits, sinks_ptr);
 }
 
 // Fused Split-K attention merge + Q8 quantize (head_dim % 32 == 0, 1 WG of 64 threads = 2 warps per head).
@@ -1086,7 +1176,8 @@ void attention_merge_q8_f16(
     u32* __restrict__ xq,
     f32x4* __restrict__ xsc,
     u32 head_dim,
-    u32 n_splits
+    u32 n_splits,
+    u64 sinks_ptr
 ) {
     u32 h = blockIdx.x;
     u32 lid = threadIdx.x;
@@ -1106,7 +1197,7 @@ void attention_merge_q8_f16(
         sc[sp] = w;
         ltot += l * w;
     }
-    float inv_l = (ltot > 0.0f) ? (1.0f / ltot) : 0.0f;
+    float inv_l = sink_inv_l(mg, ltot, sinks_ptr, h);
     float* orow = out + (u64)h * head_dim;
     u32 blocks_per_head = head_dim >> 5;
     for (u32 b = warp; b < blocks_per_head; b += 2u) {
@@ -1143,7 +1234,8 @@ void attention_prefill_f16(
     u32 batch,
     u32 q8,
     u32 vis_end,
-    float attn_softcap
+    float attn_softcap,
+    u64 sinks_ptr
 ) {
     // vis_end > 0: keys at positions < vis_end are visible to every query, also ahead of it (the tokens of one
     // image attend to each other in both directions: Gemma 3 / Gemma 4).
@@ -1250,7 +1342,7 @@ void attention_prefill_f16(
     }
 
     if (live) {
-        float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+        float inv_l = sink_inv_l(m_val, l_val, sinks_ptr, h);
         float* orow = out + ((u64)t * n_heads + h) * head_dim;
         for (u32 p = 0; p < n_pairs; p++) {
             u32 idx = lane + p * 32u;
@@ -1281,7 +1373,8 @@ void attention_f16(
     u32 sliding_window,
     u32 batch,
     u32 q8,
-    float attn_softcap
+    float attn_softcap,
+    u64 sinks_ptr
 ) {
     __shared__ float s_max[8];
     __shared__ float s_sum[8];
@@ -1395,7 +1488,7 @@ void attention_f16(
             }
         }
         float* orow = out + ((u64)t * n_heads + h) * head_dim;
-        orow[lid] = (ltot > 0.0f) ? (val / ltot) : 0.0f;
+        orow[lid] = val * sink_inv_l(mg, ltot, sinks_ptr, h);
     }
 }
 
@@ -1602,7 +1695,8 @@ void attention_slots_f16(
     u32 sliding_window,
     u32 batch,
     u32 q8,
-    float attn_softcap
+    float attn_softcap,
+    u64 sinks_ptr
 ) {
     u32 h = blockIdx.x;
     u32 t = blockIdx.y;
@@ -1670,7 +1764,7 @@ void attention_slots_f16(
         }
     }
 
-    float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    float inv_l = sink_inv_l(m_val, l_val, sinks_ptr, h);
     float* orow = out + ((u64)t * n_heads + h) * head_dim;
     for (u32 p = 0; p < n_pairs; p++) {
         u32 idx = lane + p * 32u;
@@ -1826,6 +1920,8 @@ pub struct HipDenseOps {
     rms_norm_heads_f32: HipFunction,
     swiglu_f32: HipFunction,
     swiglu_q8_f32: HipFunction,
+    swiglu_oai_f32: HipFunction,
+    swiglu_oai_q8_f32: HipFunction,
     geglu_f32: HipFunction,
     geglu_q8_f32: HipFunction,
     scale_f32: HipFunction,
@@ -1851,6 +1947,7 @@ pub struct HipDenseOps {
     argmax_p2: HipFunction,
     hadamard_f32: HipFunction,
     hadamard_q8_f32: HipFunction,
+    attn_sinks: std::sync::atomic::AtomicU64,
 }
 
 impl HipDenseOps {
@@ -1893,6 +1990,8 @@ impl HipDenseOps {
             rms_norm_heads_f32: module.function("rms_norm_heads_f32")?,
             swiglu_f32: module.function("swiglu_f32")?,
             swiglu_q8_f32: module.function("swiglu_q8_f32")?,
+            swiglu_oai_f32: module.function("swiglu_oai_f32")?,
+            swiglu_oai_q8_f32: module.function("swiglu_oai_q8_f32")?,
             geglu_f32: module.function("geglu_f32")?,
             geglu_q8_f32: module.function("geglu_q8_f32")?,
             scale_f32: module.function("scale_f32")?,
@@ -1918,6 +2017,7 @@ impl HipDenseOps {
             argmax_p2: module.function("argmax_p2")?,
             hadamard_f32: module.function("hadamard_f32")?,
             hadamard_q8_f32: module.function("hadamard_q8_f32")?,
+            attn_sinks: std::sync::atomic::AtomicU64::new(0),
             _module: module,
         })
     }
@@ -2133,6 +2233,81 @@ impl HipDenseOps {
             &mut n as *mut _ as *mut c_void,
         ];
         unsafe { self.geglu_f32.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Sets per-head attention sink logits (`gpt-oss`: `blk.{i}.attn_sinks.weight`) for subsequent attention launches.
+    pub fn set_attn_sinks(&self, sinks: Option<&HipBuffer>) {
+        let ptr = sinks.map(|b| b.as_device_ptr() as u64).unwrap_or(0);
+        self.attn_sinks.store(ptr, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn sinks_ptr(&self) -> u64 {
+        self.attn_sinks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Clamped SwiGLU (`gpt-oss`): `g = min(gate, limit); u = clamp(up, -limit, limit); out = (g / (1 + exp(-alpha*g))) * (u + 1)`.
+    pub fn swiglu_oai(
+        &self,
+        stream: &HipStream,
+        gate: &HipBuffer,
+        up: &HipBuffer,
+        out: &HipBuffer,
+        n: u32,
+        alpha: f32,
+        limit: f32,
+    ) -> Result<(), HipError> {
+        let mut gp = gate.as_device_ptr();
+        let mut up_p = up.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let (mut nn, mut a, mut l) = (n, alpha, limit);
+        let mut params: [*mut c_void; 6] = [
+            &mut gp as *mut _ as *mut c_void,
+            &mut up_p as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut a as *mut _ as *mut c_void,
+            &mut l as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.swiglu_oai_f32
+                .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Fused clamped SwiGLU (`gpt-oss`) + Q8 activation quantize.
+    pub fn swiglu_oai_q8(
+        &self,
+        stream: &HipStream,
+        gate: &HipBuffer,
+        up: &HipBuffer,
+        out: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        alpha: f32,
+        limit: f32,
+    ) -> Result<(), HipError> {
+        let mut gp = gate.as_device_ptr();
+        let mut up_p = up.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut xqp = xq.as_device_ptr();
+        let mut xsp = xsc.as_device_ptr();
+        let (mut nn, mut a, mut l) = (n, alpha, limit);
+        let mut params: [*mut c_void; 8] = [
+            &mut gp as *mut _ as *mut c_void,
+            &mut up_p as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut xqp as *mut _ as *mut c_void,
+            &mut xsp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut a as *mut _ as *mut c_void,
+            &mut l as *mut _ as *mut c_void,
+        ];
+        let n_blk = n.div_ceil(32);
+        unsafe {
+            self.swiglu_oai_q8_f32
+                .launch(stream, (n_blk.div_ceil(8), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     /// In-place logit soft-capping `x = tanh(x / cap) * cap` over `x[0..n]`.
@@ -2351,7 +2526,8 @@ impl HipDenseOps {
         let mut b = batch;
         let mut qkv8 = q8;
         let mut cap = attn_softcap;
-        let mut params: [*mut c_void; 12] = [
+        let mut sp = self.sinks_ptr();
+        let mut params: [*mut c_void; 13] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -2364,6 +2540,7 @@ impl HipDenseOps {
             &mut b as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
             &mut cap as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
         ];
         unsafe { self.attention_f16.launch(stream, (n_heads, batch, 1), (256, 1, 1), 0, &mut params) }
     }
@@ -2617,12 +2794,14 @@ impl HipDenseOps {
         let mut op = out.as_device_ptr();
         let mut hd2 = head_dim;
         let mut ns2 = n_splits;
-        let mut p2: [*mut c_void; 5] = [
+        let mut sp2 = self.sinks_ptr();
+        let mut p2: [*mut c_void; 6] = [
             &mut pop2 as *mut _ as *mut c_void,
             &mut pmlp2 as *mut _ as *mut c_void,
             &mut op as *mut _ as *mut c_void,
             &mut hd2 as *mut _ as *mut c_void,
             &mut ns2 as *mut _ as *mut c_void,
+            &mut sp2 as *mut _ as *mut c_void,
         ];
         unsafe { self.attention_merge_f16.launch(stream, (n_heads, 1, 1), (64, 1, 1), 0, &mut p2) }
     }
@@ -2700,13 +2879,15 @@ impl HipDenseOps {
         let mut pmlp2 = part_ml.as_device_ptr();
         let mut op = out.as_device_ptr();
         let (mut hd2, mut ns2, mut nh2) = (head_dim, n_splits, n_heads);
-        let mut p2: [*mut c_void; 6] = [
+        let mut sp2 = self.sinks_ptr();
+        let mut p2: [*mut c_void; 7] = [
             &mut pop2 as *mut _ as *mut c_void,
             &mut pmlp2 as *mut _ as *mut c_void,
             &mut op as *mut _ as *mut c_void,
             &mut hd2 as *mut _ as *mut c_void,
             &mut ns2 as *mut _ as *mut c_void,
             &mut nh2 as *mut _ as *mut c_void,
+            &mut sp2 as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_merge_f16_slots
@@ -2989,7 +3170,8 @@ impl HipDenseOps {
         let mut xscp = xsc.as_device_ptr();
         let mut hd2 = head_dim;
         let mut ns2 = n_splits;
-        let mut p2: [*mut c_void; 7] = [
+        let mut sp2 = self.sinks_ptr();
+        let mut p2: [*mut c_void; 8] = [
             &mut pop2 as *mut _ as *mut c_void,
             &mut pmlp2 as *mut _ as *mut c_void,
             &mut op as *mut _ as *mut c_void,
@@ -2997,6 +3179,7 @@ impl HipDenseOps {
             &mut xscp as *mut _ as *mut c_void,
             &mut hd2 as *mut _ as *mut c_void,
             &mut ns2 as *mut _ as *mut c_void,
+            &mut sp2 as *mut _ as *mut c_void,
         ];
         unsafe { self.attention_merge_q8_f16.launch(stream, (n_heads, 1, 1), (64, 1, 1), 0, &mut p2) }
     }
@@ -3119,7 +3302,8 @@ impl HipDenseOps {
         let mut qkv8 = q8;
         let mut ve = vis_end;
         let mut cap = attn_softcap;
-        let mut params: [*mut c_void; 14] = [
+        let mut sp = self.sinks_ptr();
+        let mut params: [*mut c_void; 15] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -3134,6 +3318,7 @@ impl HipDenseOps {
             &mut qkv8 as *mut _ as *mut c_void,
             &mut ve as *mut _ as *mut c_void,
             &mut cap as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_prefill_f16
@@ -3311,7 +3496,8 @@ impl HipDenseOps {
         let mut b = batch;
         let mut qkv8 = q8;
         let mut cap = attn_softcap;
-        let mut params: [*mut c_void; 12] = [
+        let mut sp = self.sinks_ptr();
+        let mut params: [*mut c_void; 13] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kvp as *mut _ as *mut c_void,
             &mut ptp as *mut _ as *mut c_void,
@@ -3324,6 +3510,7 @@ impl HipDenseOps {
             &mut b as *mut _ as *mut c_void,
             &mut qkv8 as *mut _ as *mut c_void,
             &mut cap as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
         ];
         unsafe {
             self.attention_slots_f16

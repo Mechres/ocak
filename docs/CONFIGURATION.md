@@ -147,7 +147,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 
 | Variable | Meaning |
 | :--- | :--- |
-| `OCAK_HIP_Q8_KV=1` | Quantized KV cache on HIP (8-bit; ~1.8× the context of its FP16 default) for dense / hybrid models whose head size is a multiple of 32. `OCAK_KV_QUANT=k8v4`, `hk8v4`, `q4`, or `hq4` on HIP also selects the quantized cache in that 4-bit layout (about 2.3× / 3.2× the FP16 context; `hq4` and `hk8v4` apply full-head Walsh-Hadamard rotation, cutting KL vs `q4` by up to 3.4×); `OCAK_KV_QUANT=q8` is the same as `OCAK_HIP_Q8_KV=1`. |
+| `OCAK_HIP_Q8_KV=1` | Quantized KV cache on HIP (8-bit; ~1.8× the context of its FP16 default) for dense / hybrid models whose head size is a multiple of 32. `OCAK_KV_QUANT=k8v4`, `hk8v4`, `q4`, `hq4`, or `hk4v2` on HIP also selects the quantized cache in that layout (about 2.3× / 3.2× / 4.0× the FP16 context; `hq4`, `hk8v4`, and `hk4v2` apply full-head Walsh-Hadamard rotation); `OCAK_KV_QUANT=q8` is the same as `OCAK_HIP_Q8_KV=1`. |
 | `OCAK_HIP_FAST_MATH=1` | Compile the matmul kernels with `-ffast-math` (a few % faster; disables MTP, which would no longer be lossless). |
 | `OCAK_HIP_CACHE_DISABLE=1` | Bypass the compiled-kernel cache in `$XDG_CACHE_HOME/ocak/hip`. |
 | `OCAK_HIP_SMALL_BATCH=N` | Prefill chunks of 9..N tokens run their matmuls as groups of 8-row matvecs instead of a 128-token tile (default 31; `0` disables). 11-token prompts prefill 2.2x faster, 15-token ones on a 27B IQ model 3.1x. |

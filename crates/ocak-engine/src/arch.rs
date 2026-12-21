@@ -382,7 +382,8 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         moe: MoeStyle::Softmax,
         ffn_norm_suffix: "post_attention_norm.weight",
         swiglu_oai: true,
-        hip_supported: false,
+        hip_supported: true,
+        hip_spills_experts: true,
         moe_vram_reserve_mb: 1536,
         ..ArchSpec::base("gpt-oss")
     },

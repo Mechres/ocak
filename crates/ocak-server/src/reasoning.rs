@@ -127,10 +127,7 @@ fn harmony_kind(header: &str) -> MuseKind {
         return MuseKind::Tool;
     }
     if let Some((_, after_ch)) = header.split_once("<|channel|>") {
-        let ch = after_ch
-            .split(|c: char| c.is_whitespace() || c == '<')
-            .next()
-            .unwrap_or("");
+        let ch = after_ch.split(|c: char| c.is_whitespace() || c == '<').next().unwrap_or("");
         if ch == "analysis" {
             return MuseKind::Reasoning;
         }
@@ -173,11 +170,7 @@ fn split_harmony(raw: &str) -> (Option<String>, String) {
                 header.clear();
             }
             "<|message|>" => {
-                kind = if in_header {
-                    harmony_kind(&header)
-                } else {
-                    MuseKind::Content
-                };
+                kind = if in_header { harmony_kind(&header) } else { MuseKind::Content };
                 if kind == MuseKind::Tool {
                     if !content.is_empty() && !content.ends_with('\n') {
                         content.push('\n');

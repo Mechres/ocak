@@ -209,8 +209,26 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
             // The CPU reference attends over the values the GPU cache stores (rounded to the active KV layout), so the
             // comparison measures kernel error only, whichever layout is on.
             let (kr, vr) = (
-                kv_rounded(&k, hd, if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) { 4 } else { 8 }, kv_hadamard_k_bs(hd as u32)),
-                kv_rounded(&v, hd, match kv_mode() { KvMode::Q8 => 8, KvMode::HK4V2 => 2, _ => 4 }, kv_hadamard_v_bs(hd as u32)),
+                kv_rounded(
+                    &k,
+                    hd,
+                    if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) {
+                        4
+                    } else {
+                        8
+                    },
+                    kv_hadamard_k_bs(hd as u32),
+                ),
+                kv_rounded(
+                    &v,
+                    hd,
+                    match kv_mode() {
+                        KvMode::Q8 => 8,
+                        KvMode::HK4V2 => 2,
+                        _ => 4,
+                    },
+                    kv_hadamard_v_bs(hd as u32),
+                ),
             );
             ocak_cpu::ops::kv_write(&kr, &vr, &mut kv_cpu, 0, &pt, t, kv_dim);
             c.upload(&bk, 0, bytemuck::cast_slice(&k)).unwrap();
@@ -2643,8 +2661,26 @@ fn vk_split_decode_attention_matches_cpu() {
         let mut kv_cpu = vec![0f32; n_pages * 2 * 16 * kv_dim];
         // The CPU reference attends over the values the GPU cache stores (rounded to the active KV layout).
         let (kr, vr) = (
-            kv_rounded(&k, hd, if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) { 4 } else { 8 }, kv_hadamard_k_bs(hd as u32)),
-            kv_rounded(&v, hd, match kv_mode() { KvMode::Q8 => 8, KvMode::HK4V2 => 2, _ => 4 }, kv_hadamard_v_bs(hd as u32)),
+            kv_rounded(
+                &k,
+                hd,
+                if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) {
+                    4
+                } else {
+                    8
+                },
+                kv_hadamard_k_bs(hd as u32),
+            ),
+            kv_rounded(
+                &v,
+                hd,
+                match kv_mode() {
+                    KvMode::Q8 => 8,
+                    KvMode::HK4V2 => 2,
+                    _ => 4,
+                },
+                kv_hadamard_v_bs(hd as u32),
+            ),
         );
         for t in 0..n_tok {
             ocak_cpu::ops::kv_write(
@@ -3211,8 +3247,26 @@ fn vk_kv_layout_attention_matches_rounded_reference() {
             let mut got = vec![0f32; batch * nh * hd];
             c.download(&b_out, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
             let (kr, vr) = (
-                kv_rounded(&k, hd, if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) { 4 } else { 8 }, kv_hadamard_k_bs(hd as u32)),
-                kv_rounded(&v, hd, match kv_mode() { KvMode::Q8 => 8, KvMode::HK4V2 => 2, _ => 4 }, kv_hadamard_v_bs(hd as u32)),
+                kv_rounded(
+                    &k,
+                    hd,
+                    if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) {
+                        4
+                    } else {
+                        8
+                    },
+                    kv_hadamard_k_bs(hd as u32),
+                ),
+                kv_rounded(
+                    &v,
+                    hd,
+                    match kv_mode() {
+                        KvMode::Q8 => 8,
+                        KvMode::HK4V2 => 2,
+                        _ => 4,
+                    },
+                    kv_hadamard_v_bs(hd as u32),
+                ),
             );
             let group = nh / nkv;
             let mut worst = 0f32;

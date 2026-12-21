@@ -45,6 +45,8 @@ enum HipMixer {
         bq: Option<HipBuffer>,
         bk: Option<HipBuffer>,
         bv: Option<HipBuffer>,
+        bo: Option<HipBuffer>,
+        attn_sinks: Option<HipBuffer>,
         q_norm: Option<HipBuffer>,
         k_norm: Option<HipBuffer>,
         gated_q: bool,
@@ -113,6 +115,10 @@ struct HipG4Moe {
 struct HipMoe {
     g4: Option<HipG4Moe>,
     router: HipWeight,
+    b_router: Option<HipBuffer>,
+    bg: Option<HipBuffer>,
+    bu: Option<HipBuffer>,
+    bd: Option<HipBuffer>,
     exp_probs_b: Option<HipBuffer>,
     shexp: Option<[HipWeight; 3]>,
     shexp_gate_inp: Option<HipWeight>,
@@ -318,6 +324,7 @@ pub(crate) fn hip_wtype(ty: GgmlType) -> Result<HipWType, EngineError> {
         GgmlType::IQ4NL => Ok(HipWType::IQ4NL),
         GgmlType::IQ4XS => Ok(HipWType::IQ4XS),
         GgmlType::PTQ1_0 => Ok(HipWType::PTQ1_0),
+        GgmlType::MXFP4 => Ok(HipWType::MXFP4),
         other => Err(EngineError::Unsupported(format!(
             "HIP backend does not yet support weight format {other:?}"
         ))),
@@ -688,6 +695,8 @@ impl HipExec {
                     bq,
                     bk,
                     bv,
+                    bo,
+                    attn_sinks,
                     q_norm,
                     k_norm,
                     gated_q,
@@ -718,6 +727,8 @@ impl HipExec {
                         bq: opt_view(bq)?,
                         bk: opt_view(bk)?,
                         bv: opt_view(bv)?,
+                        bo: opt_view(bo)?,
+                        attn_sinks: opt_view(attn_sinks)?,
                         q_norm: opt_view(q_norm)?,
                         k_norm: opt_view(k_norm)?,
                         gated_q: *gated_q,
@@ -780,6 +791,16 @@ impl HipExec {
                     } else {
                         None
                     };
+                    let bo = if g.tensor(&p("attn_output.bias")).is_some() {
+                        Some(upload_f32(&mut slab, &g, &p("attn_output.bias"))?)
+                    } else {
+                        None
+                    };
+                    let attn_sinks = if g.tensor(&p("attn_sinks.weight")).is_some() {
+                        Some(upload_f32(&mut slab, &g, &p("attn_sinks.weight"))?)
+                    } else {
+                        None
+                    };
                     HipMixer::FullAttn {
                         wq: upload_weight(&mut slab, &g, req_tensor(&g, &p("attn_q.weight"))?, hdmd)?,
                         // Layers that read another layer's KV may omit K/V projections; Gemma 4 layers without a V
@@ -798,6 +819,8 @@ impl HipExec {
                         bq,
                         bk,
                         bv,
+                        bo,
+                        attn_sinks,
                         q_norm: if qk_norm {
                             // A non-default attention scale is folded into the query norm (see `ModelConfig::attn_scale`).
                             let mult = cfg.attn_scale.map_or(1.0, |sc| sc * (layer_hd as f32).sqrt());
@@ -944,6 +967,10 @@ impl HipExec {
                                 post2,
                             }),
                             router,
+                            b_router: None,
+                            bg: None,
+                            bu: None,
+                            bd: None,
                             exp_probs_b: None,
                             shexp: None,
                             shexp_gate_inp: None,
@@ -963,6 +990,26 @@ impl HipExec {
                     let (up, u_slice) = up_exp(req_tensor(&g, &p("ffn_up_exps.weight"))?)?;
                     let (down, d_slice) = up_exp(req_tensor(&g, &p("ffn_down_exps.weight"))?)?;
                     let router = upload_weight(&mut slab, &g, req_tensor(&g, &p("ffn_gate_inp.weight"))?, hdmd)?;
+                    let b_router = if g.tensor(&p("ffn_gate_inp.bias")).is_some() {
+                        Some(upload_f32(&mut slab, &g, &p("ffn_gate_inp.bias"))?)
+                    } else {
+                        None
+                    };
+                    let bg = if g.tensor(&p("ffn_gate_exps.bias")).is_some() {
+                        Some(upload_f32(&mut slab, &g, &p("ffn_gate_exps.bias"))?)
+                    } else {
+                        None
+                    };
+                    let bu = if g.tensor(&p("ffn_up_exps.bias")).is_some() {
+                        Some(upload_f32(&mut slab, &g, &p("ffn_up_exps.bias"))?)
+                    } else {
+                        None
+                    };
+                    let bd = if g.tensor(&p("ffn_down_exps.bias")).is_some() {
+                        Some(upload_f32(&mut slab, &g, &p("ffn_down_exps.bias"))?)
+                    } else {
+                        None
+                    };
                     let exp_probs_b = if m.sigmoid && g.tensor(&p("exp_probs_b.bias")).is_some() {
                         Some(upload_f32(&mut slab, &g, &p("exp_probs_b.bias"))?)
                     } else {
@@ -991,6 +1038,10 @@ impl HipExec {
                         Some(HipMoe {
                             g4: None,
                             router,
+                            b_router,
+                            bg,
+                            bu,
+                            bd,
                             exp_probs_b,
                             shexp,
                             shexp_gate_inp,
@@ -1203,11 +1254,12 @@ impl HipExec {
                 Some(p) if p.layer_swa.get(li).copied().unwrap_or(false) => p.pool_pages(),
                 _ => n_pages,
             };
-            // Words of one K block plus one V block per 32 values: 18 (Q8), 14 (K8+V4 / HK8V4), 10 (Q4 / HQ4).
+            // Words of one K block plus one V block per 32 values: 18 (Q8), 14 (K8+V4 / HK8V4), 10 (Q4 / HQ4), 8 (HK4V2).
             let pair_words = match kv_mode {
                 1 => 18,
                 2 | 4 => 14,
                 3 | 5 => 10,
+                6 => 8,
                 _ => 0,
             };
             kv_total += if kv_mode != 0 {
@@ -1335,10 +1387,11 @@ impl HipExec {
             kv_mode: match kv_mode {
                 4 => 2,
                 5 => 3,
+                6 => 4,
                 m => m,
             },
-            kv_hadamard_k: kv_mode == 5,
-            kv_hadamard_v: matches!(kv_mode, 4 | 5),
+            kv_hadamard_k: matches!(kv_mode, 5 | 6),
+            kv_hadamard_v: matches!(kv_mode, 4..=6),
             pt_buf,
             swa: match swa_plan {
                 Some(plan) => Some(HipSwa {
@@ -1667,6 +1720,8 @@ impl HipExec {
                     bq,
                     bk,
                     bv,
+                    bo,
+                    attn_sinks,
                     q_norm,
                     k_norm,
                     gated_q,
@@ -1813,6 +1868,7 @@ impl HipExec {
 
                     let elem_gate = *gated_q || attn_gate_w.is_some();
                     let unrot_v = self.kv_hadamard_v.then(|| Self::kv_hadamard_bs(hd)).flatten();
+                    self.ops.set_attn_sinks(attn_sinks.as_ref());
                     if wo.hadamard {
                         self.ops.attention_decode_split_meta(
                             s,
@@ -1922,7 +1978,11 @@ impl HipExec {
                             self.cfg.attn_softcap,
                         )?;
                     }
+                    self.ops.set_attn_sinks(None);
                     self.qmv(wo, s, &self.attn, &self.o)?;
+                    if let Some(bo) = bo {
+                        self.ops.add_bias(s, &self.o, bo, ne, 1)?;
+                    }
                 }
                 HipMixer::ShortConv {
                     in_proj,
@@ -2216,6 +2276,8 @@ impl HipExec {
                     bq,
                     bk,
                     bv,
+                    bo,
+                    attn_sinks,
                     q_norm,
                     k_norm,
                     gated_q,
@@ -2239,6 +2301,7 @@ impl HipExec {
                     } else {
                         &self.ops
                     };
+                    ops.set_attn_sinks(attn_sinks.as_ref());
                     if wq.hadamard || wk.hadamard || wv.hadamard {
                         self.hadamard_q8(s, &self.xn, ne, b, None)?;
                     } else if wq.ty.uses_q8_act()
@@ -2383,6 +2446,7 @@ impl HipExec {
                                 self.kv_mode,
                             )?;
                         }
+                        self.ops.set_attn_sinks(attn_sinks.as_ref());
                         let splits = if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS };
                         if self.slot_rows.len() <= MAX_SLOT_ATTN {
                             ops.attention_decode_split_slots(
@@ -2544,9 +2608,11 @@ impl HipExec {
                             )?;
                         }
                     }
+                    ops.set_attn_sinks(None);
                     if let Some(bs) = self.kv_hadamard_v.then(|| Self::kv_hadamard_bs(hd)).flatten() {
                         self.ops.hadamard(s, &self.attn, None, &self.attn, nh * hd, bs, b, true, None)?;
                     }
+                    self.ops.set_attn_sinks(None);
                     if *gated_q || attn_gate_w.is_some() {
                         self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, b * nh * hd)?;
                     }
@@ -2554,6 +2620,9 @@ impl HipExec {
                         self.hops.mul_head_sigmoid(s, &self.attn, &self.head_gate_buf, nh, hd, b)?;
                     }
                     self.record_wo_batch(s, wo, b)?;
+                    if let Some(bo) = bo {
+                        self.ops.add_bias(s, &self.o, bo, ne, b)?;
+                    }
                 }
                 HipMixer::ShortConv {
                     in_proj,
@@ -2825,6 +2894,9 @@ impl HipExec {
         }
 
         self.router_proj(s, moe_ops, &moe.router, &self.xn, 1)?;
+        if let Some(br) = &moe.b_router {
+            self.ops.add_bias(s, &self.router_logits, br, n_exp, 1)?;
+        }
         if m.sigmoid {
             let (bias, has_bias) = match &moe.exp_probs_b {
                 Some(b) => (b, true),
@@ -2949,8 +3021,19 @@ impl HipExec {
             s.wait_event(&self.ev_join_c)?;
         }
 
-        self.ops
-            .swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, n_used * n_ffe)?;
+        if let Some(bg) = &moe.bg {
+            moe_ops.add_bias_id(s, &self.gate, bg, &self.top_ids, 0, 0, n_ffe, n_used)?;
+        }
+        if let Some(bu) = &moe.bu {
+            moe_ops.add_bias_id(s, &self.up, bu, &self.top_ids, 0, 0, n_ffe, n_used)?;
+        }
+        if self.cfg.spec().swiglu_oai {
+            self.ops
+                .swiglu_oai_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, n_used * n_ffe, 1.702, 7.0)?;
+        } else {
+            self.ops
+                .swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, n_used * n_ffe)?;
+        }
         if !moe_ops.qmv_id_q8_batch(
             s,
             l.down.ty,
@@ -2986,6 +3069,9 @@ impl HipExec {
                 moe.d_slice,
             )?;
         }
+        if let Some(bd) = &moe.bd {
+            moe_ops.add_bias_id(s, &self.moe_tmp, bd, &self.top_ids, 0, 0, ne, n_used)?;
+        }
         moe_ops.add_scaled_id(s, &self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, 1)?;
 
         if let Some([sg, _, sd]) = &moe.shexp {
@@ -3018,6 +3104,9 @@ impl HipExec {
             self.kernels.quant_q8(s, &self.xn, &self.xq, &self.xsc, rows * ne / 32)?;
         }
         self.router_proj(s, moe_ops, &moe.router, &self.xn, rows)?;
+        if let Some(br) = &moe.b_router {
+            self.ops.add_bias(s, &self.router_logits, br, n_exp, rows)?;
+        }
         if m.sigmoid {
             let (bias, has_bias) = match &moe.exp_probs_b {
                 Some(b) => (b, true),
@@ -3124,7 +3213,18 @@ impl HipExec {
                     rows,
                 )?;
             }
-            self.ops.swiglu(s, &self.gate, &self.up, &self.act, rows * n_used * n_ffe)?;
+            if let Some(bg) = &moe.bg {
+                moe_ops.add_bias_id(s, &self.gate, bg, &self.top_ids, 0, 0, n_ffe, rows * n_used)?;
+            }
+            if let Some(bu) = &moe.bu {
+                moe_ops.add_bias_id(s, &self.up, bu, &self.top_ids, 0, 0, n_ffe, rows * n_used)?;
+            }
+            if self.cfg.spec().swiglu_oai {
+                self.ops
+                    .swiglu_oai(s, &self.gate, &self.up, &self.act, rows * n_used * n_ffe, 1.702, 7.0)?;
+            } else {
+                self.ops.swiglu(s, &self.gate, &self.up, &self.act, rows * n_used * n_ffe)?;
+            }
             self.kernels
                 .quant_q8(s, &self.act, &self.xq, &self.xsc, rows * n_used * n_ffe / 32)?;
             if !moe_ops.qmm_grouped_q8(
@@ -3164,67 +3264,149 @@ impl HipExec {
                 )?;
             }
         } else {
+            let xq_row_bytes = ne as usize;
+            let xsc_row_bytes = (ne as usize / 32) * 16;
             for t in 0..rows {
                 let slot_base = t * n_used;
                 let y_off = t * n_used * n_ffe;
-                moe_ops.qmv_id_batch(
+                let xq_t = self.xq.sub_buffer(t as usize * xq_row_bytes, xq_row_bytes)?;
+                let xsc_t = self.xsc.sub_buffer(t as usize * xsc_row_bytes, xsc_row_bytes)?;
+                if !moe_ops.qmv_id_q8_batch(
                     s,
                     l.gate.ty,
                     &l.gate.buf,
+                    &xq_t,
+                    &xsc_t,
                     tbl,
                     &self.top_ids,
                     slot_base,
                     n_used,
-                    &self.xn,
-                    t * ne,
-                    0,
                     &self.gate,
                     y_off,
                     l.gate.k,
                     l.gate.m,
                     moe.g_slice,
-                )?;
-                moe_ops.qmv_id_batch(
+                    0,
+                )? {
+                    moe_ops.qmv_id_batch(
+                        s,
+                        l.gate.ty,
+                        &l.gate.buf,
+                        tbl,
+                        &self.top_ids,
+                        slot_base,
+                        n_used,
+                        &self.xn,
+                        t * ne,
+                        0,
+                        &self.gate,
+                        y_off,
+                        l.gate.k,
+                        l.gate.m,
+                        moe.g_slice,
+                    )?;
+                }
+                if !moe_ops.qmv_id_q8_batch(
                     s,
                     l.up.ty,
                     &l.up.buf,
+                    &xq_t,
+                    &xsc_t,
                     tbl,
                     &self.top_ids,
                     slot_base,
                     n_used,
-                    &self.xn,
-                    t * ne,
-                    0,
                     &self.up,
                     y_off,
                     l.up.k,
                     l.up.m,
                     moe.u_slice,
-                )?;
+                    0,
+                )? {
+                    moe_ops.qmv_id_batch(
+                        s,
+                        l.up.ty,
+                        &l.up.buf,
+                        tbl,
+                        &self.top_ids,
+                        slot_base,
+                        n_used,
+                        &self.xn,
+                        t * ne,
+                        0,
+                        &self.up,
+                        y_off,
+                        l.up.k,
+                        l.up.m,
+                        moe.u_slice,
+                    )?;
+                }
             }
-            self.ops.swiglu(s, &self.gate, &self.up, &self.act, rows * n_used * n_ffe)?;
-            for t in 0..rows {
-                let slot_base = t * n_used;
-                let a_off = t * n_used * n_ffe;
-                let tmp_off = t * n_used * ne;
-                moe_ops.qmv_id_batch(
+            if let Some(bg) = &moe.bg {
+                moe_ops.add_bias_id(s, &self.gate, bg, &self.top_ids, 0, 0, n_ffe, rows * n_used)?;
+            }
+            if let Some(bu) = &moe.bu {
+                moe_ops.add_bias_id(s, &self.up, bu, &self.top_ids, 0, 0, n_ffe, rows * n_used)?;
+            }
+            if self.cfg.spec().swiglu_oai {
+                self.ops.swiglu_oai_q8(
                     s,
-                    l.down.ty,
-                    &l.down.buf,
-                    tbl,
-                    &self.top_ids,
-                    slot_base,
-                    n_used,
+                    &self.gate,
+                    &self.up,
                     &self.act,
-                    a_off,
-                    n_ffe,
-                    &self.moe_tmp,
-                    tmp_off,
-                    l.down.k,
-                    l.down.m,
-                    moe.d_slice,
+                    &self.xq,
+                    &self.xsc,
+                    rows * n_used * n_ffe,
+                    1.702,
+                    7.0,
                 )?;
+            } else {
+                self.ops
+                    .swiglu_q8(s, &self.gate, &self.up, &self.act, &self.xq, &self.xsc, rows * n_used * n_ffe)?;
             }
+            if !moe_ops.qmv_id_q8_batch(
+                s,
+                l.down.ty,
+                &l.down.buf,
+                &self.xq,
+                &self.xsc,
+                tbl,
+                &self.top_ids,
+                0,
+                rows * n_used,
+                &self.moe_tmp,
+                0,
+                l.down.k,
+                l.down.m,
+                moe.d_slice,
+                n_ffe / 32,
+            )? {
+                for t in 0..rows {
+                    let slot_base = t * n_used;
+                    let a_off = t * n_used * n_ffe;
+                    let tmp_off = t * n_used * ne;
+                    moe_ops.qmv_id_batch(
+                        s,
+                        l.down.ty,
+                        &l.down.buf,
+                        tbl,
+                        &self.top_ids,
+                        slot_base,
+                        n_used,
+                        &self.act,
+                        a_off,
+                        n_ffe,
+                        &self.moe_tmp,
+                        tmp_off,
+                        l.down.k,
+                        l.down.m,
+                        moe.d_slice,
+                    )?;
+                }
+            }
+        }
+        if let Some(bd) = &moe.bd {
+            moe_ops.add_bias_id(s, &self.moe_tmp, bd, &self.top_ids, 0, 0, ne, rows * n_used)?;
         }
         moe_ops.add_scaled_id(s, &self.o, 0, &self.moe_tmp, 0, &self.top_w, ne, 0, n_used, true, rows)?;
 
@@ -4792,6 +4974,8 @@ impl Executor for HipExec {
                 bq,
                 bk,
                 bv,
+                bo,
+                attn_sinks,
                 q_norm,
                 k_norm,
                 gated_q,
@@ -4913,6 +5097,7 @@ impl Executor for HipExec {
                 // row, page-table slice and position, all slots in one launch pair (grid z = slot). The one-wave-per-
                 // (head, slot) `attention_slots` kernel walked the whole context serially: two requests at 7k tokens
                 // decoded at 2-3 tok/s. Past `MAX_SLOT_ATTN` slots, one launch pair per slot.
+                self.ops.set_attn_sinks(attn_sinks.as_ref());
                 let splits = if hd > 256 { WIDE_ATTN_SPLITS } else { DECODE_ATTN_SPLITS };
                 if slots.len() <= MAX_SLOT_ATTN {
                     self.ops
@@ -4970,6 +5155,7 @@ impl Executor for HipExec {
                     }
                 }
 
+                self.ops.set_attn_sinks(None);
                 if *gated_q || attn_gate_w.is_some() {
                     self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, b * qd).map_err(map_e)?;
                 }
@@ -4979,6 +5165,9 @@ impl Executor for HipExec {
                         .map_err(map_e)?;
                 }
                 self.record_wo_batch(s, wo, b).map_err(map_e)?;
+                if let Some(bo) = bo {
+                    self.ops.add_bias(s, &self.o, bo, ne, b).map_err(map_e)?;
+                }
             }
 
             if let Some(pan) = &l.post_attn_norm {

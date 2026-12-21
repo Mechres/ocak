@@ -1505,21 +1505,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Round `v` as a KV plane stores it: blocks of 32 values, scale = absmax / qmax (7 at 4 bits, else 127).
-    fn kv_round(v: &[f32], four: bool) -> Vec<f32> {
-        let qmax = if four { 7.0f32 } else { 127.0 };
+    /// Round `v` as a KV plane stores it: blocks of 32 values (8-bit, 4-bit, or RMS-calibrated 2-bit).
+    fn kv_round(v: &[f32], bits: u8) -> Vec<f32> {
         let mut out = v.to_vec();
         for blk in out.chunks_mut(32) {
-            let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
-            let d = (amax / qmax).max(1e-20);
-            for x in blk.iter_mut() {
-                *x = (*x / d).round().clamp(-qmax, qmax) * d;
+            if bits == 2 {
+                let ss: f32 = blk.iter().map(|x| x * x).sum();
+                let rms = (ss / blk.len().max(1) as f32).sqrt();
+                let d = (rms * 0.9957).max(1e-20);
+                for x in blk.iter_mut() {
+                    let q = (*x / d + 2.0).floor().clamp(0.0, 3.0);
+                    *x = (q - 1.5) * d;
+                }
+            } else {
+                let qmax = if bits == 4 { 7.0f32 } else { 127.0 };
+                let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
+                let d = (amax / qmax).max(1e-20);
+                for x in blk.iter_mut() {
+                    *x = (*x / d).round().clamp(-qmax, qmax) * d;
+                }
             }
         }
         out
     }
 
-    /// The quantized KV layouts (`mode` 1 Q8, 2 K8+V4, 3 Q4): kv_write bytes, then decode / split-K / prefill / slots
+    /// The quantized KV layouts (`mode` 1 Q8, 2 K8+V4, 3 Q4, 4 K4+V2): kv_write bytes, then decode / split-K / prefill / slots
     /// attention against a CPU reference over the rounded values.
     fn hip_kv_layout_case(mode: u32) {
         let Some((_g, ctx)) = try_ctx() else { return };
@@ -1530,8 +1540,18 @@ mod tests {
         let kv_dim = nkv * hd;
         let n_pages = 4usize;
         let pt = vec![3u32, 1u32, 2u32, 0u32];
-        let (kfour, vfour) = (mode == 3, mode >= 2);
-        let (kw, vw) = (if kfour { 5 } else { 9 }, if vfour { 5 } else { 9 });
+        let kbits: u8 = if mode >= 3 { 4 } else { 8 };
+        let vbits: u8 = match mode {
+            1 => 8,
+            4 => 2,
+            _ => 4,
+        };
+        let kw = if kbits == 4 { 5 } else { 9 };
+        let vw = match vbits {
+            2 => 3,
+            4 => 5,
+            _ => 9,
+        };
         let (rowk, rowv) = (kv_dim.div_ceil(32) * kw, kv_dim.div_ceil(32) * vw);
         let page_words = 16 * (rowk + rowv);
         let bkv = ctx.alloc_buffer(n_pages * page_words * 4).unwrap();
@@ -1547,7 +1567,7 @@ mod tests {
             let bv = ctx.buffer_from_slice(&v).unwrap();
             ops.kv_write(&stream, &bk, &bv, &bkv, 0, &bpt, t as u32, kv_dim as u32, 1, mode)
                 .unwrap();
-            ocak_cpu::ops::kv_write(&kv_round(&k, kfour), &kv_round(&v, vfour), &mut kv_cpu, 0, &pt, t, kv_dim);
+            ocak_cpu::ops::kv_write(&kv_round(&k, kbits), &kv_round(&v, vbits), &mut kv_cpu, 0, &pt, t, kv_dim);
             kvs_k.push(k);
             kvs_v.push(v);
         }
@@ -1567,7 +1587,7 @@ mod tests {
             let page = pt[t / 16] as usize;
             let slot = t % 16;
             for (plane, src) in [(0usize, kvs_k[t].as_slice()), (1usize, kvs_v[t].as_slice())] {
-                let (four, bw, row) = if plane == 0 { (kfour, kw, rowk) } else { (vfour, vw, rowv) };
+                let (bits, bw, row) = if plane == 0 { (kbits, kw, rowk) } else { (vbits, vw, rowv) };
                 let head_words = (hd / 2).div_ceil(16) * bw;
                 let plane_base = page * page_words + if plane == 0 { 0 } else { 16 * rowk };
                 let row_base = plane_base + slot * row;
@@ -1575,15 +1595,32 @@ mod tests {
                     let base = row_base + kvh * head_words;
                     for blk in 0..(hd / 32) {
                         let s = kvh * hd + blk * 32;
+                        if bits == 2 {
+                            let ss: f32 = src[s..s + 32].iter().map(|x| x * x).sum();
+                            let d = ((ss / 32.0).sqrt() * 0.9957).max(1e-20);
+                            assert!(
+                                (f32::from_bits(words[base + blk * bw + 2]) - d).abs() < 1e-6,
+                                "mode {mode} q2 scale t={t} plane={plane} kvh={kvh} blk={blk}"
+                            );
+                            for wi in 0..2 {
+                                let w = words[base + blk * bw + wi];
+                                for j in 0..16 {
+                                    let got = (w >> (2 * j)) & 3;
+                                    let want = (src[s + wi * 16 + j] / d + 2.0).floor().clamp(0.0, 3.0) as u32;
+                                    assert_eq!(got, want, "mode {mode} q2 t={t} plane={plane} kvh={kvh} blk={blk} wi={wi} j={j}");
+                                }
+                            }
+                            continue;
+                        }
                         let amax = src[s..s + 32].iter().map(|x| x.abs()).fold(0f32, f32::max);
-                        let qmax = if four { 7.0f32 } else { 127.0 };
+                        let qmax = if bits == 4 { 7.0f32 } else { 127.0 };
                         let d = (amax / qmax).max(1e-20);
                         assert_eq!(
                             f32::from_bits(words[base + blk * bw + bw - 1]),
                             d,
                             "mode {mode} scale t={t} plane={plane} kvh={kvh} blk={blk}"
                         );
-                        if four {
+                        if bits == 4 {
                             for wi in 0..4 {
                                 let w = words[base + blk * bw + wi];
                                 for j in 0..8 {
@@ -1696,7 +1733,7 @@ mod tests {
 
     #[test]
     fn hip_kv_layout_and_attention() {
-        for mode in 1u32..=3 {
+        for mode in 1u32..=4 {
             hip_kv_layout_case(mode);
         }
     }

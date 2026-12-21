@@ -16,8 +16,8 @@ pub const HYBRID_OPS_SRC: &str = r#"
 // 3 Q4 (5 and 5). A 4-bit block is 4 data words of 8 nibbles (value i of the block in bits 4*(i%8) of word i/8, stored
 // q + 8, q in [-7, 7]) plus the f32 scale (absmax / 7), identical to ocak-vk's layout. A page holds 16 K rows then 16 V
 // rows, which differ in width when only V is 4-bit.
-__device__ __forceinline__ u32 kv_k_four(u32 mode) { return mode == 3u; }
-__device__ __forceinline__ u32 kv_v_four(u32 mode) { return mode >= 2u; }
+__device__ __forceinline__ u32 kv_k_four(u32 mode) { return (mode >= 3u) ? 1u : 0u; }
+__device__ __forceinline__ u32 kv_v_four(u32 mode) { return (mode == 4u) ? 2u : ((mode >= 2u) ? 1u : 0u); }
 struct KvGeo {
     u32 hwk;  // words per KV head in the K plane
     u32 hwv;  // words per KV head in the V plane
@@ -27,8 +27,9 @@ struct KvGeo {
 __device__ __forceinline__ KvGeo kv_geo(u32 pairs, u32 nkv, u32 mode) {
     KvGeo g;
     u32 blocks = (pairs + 15u) / 16u;
+    u32 vf = kv_v_four(mode);
     g.hwk = (mode == 0u) ? pairs : blocks * (kv_k_four(mode) ? 5u : 9u);
-    g.hwv = (mode == 0u) ? pairs : blocks * (kv_v_four(mode) ? 5u : 9u);
+    g.hwv = (mode == 0u) ? pairs : blocks * ((vf == 2u) ? 3u : ((vf == 1u) ? 5u : 9u));
     g.rsk = (u64)nkv * g.hwk;
     g.rsv = (u64)nkv * g.hwv;
     return g;
@@ -43,6 +44,13 @@ __device__ __forceinline__ u64 kv_v_base(KvGeo g, u32 page, u32 slot, u32 kvh) {
 // Returns a packed f16x2 word for one (decoded) K/V pair; `four` selects the plane's 4-bit block format.
 __device__ __forceinline__ u32 kv_load_f16x2(const u32* __restrict__ kv, u64 base, u32 pair, u32 q8, u32 four) {
     if (q8 == 0u) return kv[base + pair];
+    if (four == 2u) {
+        u64 blk = base + (u64)(pair >> 4u) * 3u;
+        u32 sub = pair & 15u;
+        u32 b = (kv[blk + (sub >> 3u)] >> (4u * (sub & 7u))) & 15u;
+        float d = __uint_as_float(kv[blk + 2u]);
+        return pack_f16x2(((float)(b & 3u) - 1.5f) * d, ((float)(b >> 2u) - 1.5f) * d);
+    }
     if (four != 0u) {
         u64 blk = base + (u64)(pair >> 4u) * 5u;
         u32 b = (kv[blk + ((pair & 15u) >> 2u)] >> (8u * (pair & 3u))) & 0xFFu;
@@ -111,6 +119,29 @@ __device__ __forceinline__ void kv_store_block(
     #pragma unroll
     for (u32 j = 0u; j < 32u; j++) {
         amax = fmaxf(amax, fabsf(v[j]));
+    }
+    if (four == 2u) {
+        float ss = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 32u; j++) {
+            ss += v[j] * v[j];
+        }
+        float rms = sqrtf(ss / 32.0f);
+        float d2 = fmaxf(rms * 0.9957f, 1e-20f);
+        u64 dst2 = base + (u64)blk * 3u;
+        kv[dst2 + 2u] = (u32)__float_as_int(d2);
+        #pragma unroll
+        for (u32 w = 0u; w < 2u; w++) {
+            u32 word = 0u;
+            #pragma unroll
+            for (u32 k = 0u; k < 16u; k++) {
+                float qf = floorf(v[w * 16u + k] / d2 + 2.0f);
+                u32 q = (u32)fminf(3.0f, fmaxf(0.0f, qf));
+                word |= (q & 3u) << (2u * k);
+            }
+            kv[dst2 + w] = word;
+        }
+        return;
     }
     if (four != 0u) {
         float d4 = fmaxf(amax / 7.0f, 1e-20f);

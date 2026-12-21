@@ -392,6 +392,7 @@ impl NativeEngine {
             match hip_kv_mode {
                 2 | 4 => 14,
                 3 | 5 => 10,
+                6 => 8,
                 _ => 18,
             }
         };
@@ -520,7 +521,7 @@ impl NativeEngine {
             );
         #[cfg(not(feature = "vulkan"))]
         let vk_kv_hadamard = false;
-        let kv_hadamard = vk_kv_hadamard || matches!(hip_kv_mode, 4 | 5);
+        let kv_hadamard = vk_kv_hadamard || matches!(hip_kv_mode, 4..=6);
         let kv_format = if matches!(opts.backend, BackendKind::CpuAvx2) && generic {
             "f32"
         } else if kv_gtt {
@@ -4237,6 +4238,7 @@ fn hip_kv_mode_from_env() -> u32 {
         Some("q4") => 3,
         Some("hk8v4") => 4,
         Some("hq4") => 5,
+        Some("hk4v2") => 6,
         _ => u32::from(std::env::var("OCAK_HIP_Q8_KV").is_ok()),
     }
 }
