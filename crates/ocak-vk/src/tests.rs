@@ -2669,6 +2669,8 @@ fn moe_expert_cache_matches_lru_model() {
     expert_cache_case(40, 16, 20, true);
     expert_cache_case(40, 32, 34, true);
     expert_cache_case(128, 24, 32, true);
+    // Batched multi-slot decode: up to 128 ids in one lookup (8 rows x 8 used experts or more).
+    expert_cache_case(128, 128, 128, true);
 }
 
 fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {

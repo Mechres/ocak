@@ -269,7 +269,7 @@ impl<'a> Recorder<'a> {
         n_expert: u32,
         n_slots: u32,
     ) {
-        assert!((n_used as usize..=128).contains(&(n_slots as usize)) && n_used <= 32);
+        assert!((n_used as usize..=128).contains(&(n_slots as usize)) && n_used <= 128);
         let pc = [n_used, n_expert, n_slots, id_off];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_cache_resolve,

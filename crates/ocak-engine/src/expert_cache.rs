@@ -41,8 +41,10 @@ pub fn read_counters(ctx: &VkContext, state: &Buffer, n_expert: usize, slots: u3
     (c[0] as u64, c[1] as u64)
 }
 
-/// Most expert ids one `resolve` call can map (tokens x experts used per token).
+/// Most expert ids one `resolve` call can map for the decode-sized paths (tokens x experts used per token).
 pub const MAX_IDS: usize = 32;
+/// Upper bound of one `resolve` call that the resolve shader supports (batched multi-slot decode: up to 16 tokens).
+pub const MAX_IDS_LIMIT: usize = 128;
 
 /// Default cache sizes (experts of 128 per host-resident layer), the best total time for a 2k-token prompt with a
 /// 400-token reply and for an 8k prompt with a 300-token reply in a sweep on a 12 GB RX 6700 XT (see
@@ -191,7 +193,7 @@ impl ExpertCache {
         first: usize,
         mid: impl FnOnce(&mut Recorder<'_>),
     ) {
-        debug_assert!(count as usize <= MAX_IDS && srcs.len() == self.bufs.len() && first <= srcs.len());
+        debug_assert!(count as usize <= MAX_IDS_LIMIT && srcs.len() == self.bufs.len() && first <= srcs.len());
         rec.moe_cache_resolve(ids, &self.state, slot_ids, misses, count, n_expert, self.slots);
         rec.barrier();
         mid(rec);
@@ -215,7 +217,7 @@ impl ExpertCache {
         srcs: &[&Buffer],
         slice_bytes: &[u64],
     ) {
-        debug_assert!(count as usize <= MAX_IDS && srcs.len() == self.bufs.len());
+        debug_assert!(count as usize <= MAX_IDS_LIMIT && srcs.len() == self.bufs.len());
         rec.moe_cache_resolve_at(ids, id_off, &self.state, slot_ids, misses, count, n_expert, self.slots);
         rec.barrier();
         self.fill_range(rec, misses, count, srcs, slice_bytes, 0, srcs.len());

@@ -7,8 +7,9 @@
 //   state[1+E+S .. 1+E+2S)        = stamp: clock of the slot's last use
 //   state[1+E+2S], state[1+E+2S+1] = running totals of hits and misses (diagnostics)
 //   misses[0]                     = number of misses, then (expert, slot) pairs to copy in
-// Single workgroup of 128 threads (S <= 128, n_used <= 32). Slots used by this call are never evicted
-// by it, so S must be >= n_used.
+// Single workgroup of 128 threads (S <= 128, n_used <= 128; the small-batch callers pass at most 32, the batched
+// multi-slot decode up to 128 = 16 tokens x 8 experts). Slots used by this call are never evicted by it, so S must
+// be >= n_used.
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer Ids { uint ids[]; };
 // coherent: invocations read entries another invocation of the workgroup wrote (after memoryBarrierBuffer + barrier).
@@ -18,7 +19,7 @@ layout(set = 0, binding = 3) writeonly buffer Misses { uint misses[]; };
 // id_off: the call maps ids[id_off ..< id_off + n_used] and writes slot_ids at the same indices.
 layout(push_constant) uniform PC { uint n_used; uint n_expert; uint n_slots; uint id_off; } pc;
 shared uint red[128];
-shared uint pending[32];
+shared uint pending[128];
 shared uint victim;
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -26,7 +27,7 @@ void main() {
     uint tbl = 1u;
     uint own = 1u + pc.n_expert;
     uint stp = own + pc.n_slots;
-    if (tid < 32u) pending[tid] = 0u;
+    if (tid < 128u) pending[tid] = 0u;
     barrier();
     // Hits first, so a miss can never evict a slot that another id of this call needs.
     if (tid < pc.n_used) {
