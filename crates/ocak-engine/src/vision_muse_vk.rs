@@ -12,8 +12,6 @@ use ocak_vk::{Buffer, VkContext};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Above this many patches each transformer block is its own GPU submit (the driver's job timeout).
-const SPLIT_PATCHES: usize = 2048;
 /// GELU (erf form) in `bias_act_mode`.
 const ACT_GELU_ERF: u32 = 2;
 
@@ -238,8 +236,9 @@ impl MuseVkEncoder {
             GemmaVkEncoder::lin(&mut rec, &b.down, &act, 0, &tmp, &o, 0, nn);
             rec.add(&hid, 0, &o, 0, nn * dd);
             rec.barrier();
-            // Attention cost grows with the square of the patch count: big images submit block by block.
-            if n > SPLIT_PATCHES && bi + 1 < n_blocks {
+            // One submit per block: 50 blocks of a 2048-patch image in one submit outlast the driver's job timeout
+            // when the weights are read from host memory (device lost); a submit costs about a millisecond.
+            if bi + 1 < n_blocks {
                 rec.finish_and_wait().map_err(be)?;
                 rec = ctx.try_begin().map_err(be)?;
                 rec.set_defer_barriers(true);
@@ -306,7 +305,7 @@ mod tests {
     }
 
     /// The GPU encoder reproduces the CPU encoder (which matches llama.cpp) on a wide image with several attention
-    /// windows. `OCAK_MUSE_MMPROJ` = the projector (skipped without it).
+    /// windows. `OCAK_MUSE_MMPROJ` = the projector (skipped without it); `OCAK_MUSE_SIZES` = "448x896,..." (h x w).
     #[test]
     #[ignore = "needs the Muse Glimmer mmproj (OCAK_MUSE_MMPROJ) and a GPU"]
     fn gpu_encoder_matches_cpu_encoder() {
@@ -315,7 +314,17 @@ mod tests {
             return;
         };
         let gpu = MuseVkEncoder::load(&path).unwrap();
-        for (h, w) in [(252usize, 952usize), (56, 56)] {
+        let sizes: Vec<(usize, usize)> = match std::env::var("OCAK_MUSE_SIZES") {
+            Ok(v) => v
+                .split(',')
+                .map(|s| {
+                    let (h, w) = s.split_once('x').unwrap();
+                    (h.parse().unwrap(), w.parse().unwrap())
+                })
+                .collect(),
+            Err(_) => vec![(252, 952), (56, 56)],
+        };
+        for (h, w) in sizes {
             let mut chw = vec![0f32; 3 * h * w];
             for c in 0..3 {
                 for y in 0..h {
@@ -336,8 +345,10 @@ mod tests {
                 t0.elapsed().as_secs_f64()
             );
             assert_eq!(a.grid, b.grid);
-            // The tiled matmul stages activations as f16; a few tokens whose last block carries FFN outliers in
-            // the thousands (then dominate the final LayerNorm) drift, the rest agree to ~1e-4.
+            // Measured: 0.993 on the 952x252 pattern (0.99993 at 896x448). The drift sits in a few tokens whose last
+            // block carries FFN outliers in the thousands, which then dominate the final LayerNorm; the other rows
+            // agree to ~1e-4. Greedy answers about a busy picture diverge from the CPU encoder's after ~20 tokens,
+            // as the CPU encoder's diverge from llama.cpp's (which quantizes activations to 8 bits).
             assert!(c > 0.99, "{h}x{w}: cosine {c}");
         }
     }
