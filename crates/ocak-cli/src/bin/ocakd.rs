@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "ocakd", about = "Ocak ground-up LLM server daemon")]
+#[command(name = "ocakd", version, about = "Ocak ground-up LLM server daemon")]
 struct Args {
     #[arg(long, default_value = "127.0.0.1")]
     host: String,

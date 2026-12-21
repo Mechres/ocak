@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "ocak", about = "Ocak ground-up LLM CLI & TUI")]
+#[command(name = "ocak", version, about = "Ocak ground-up LLM CLI & TUI")]
 struct Cli {
     /// Select GPU by 0-based index (from `ocak hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
     #[arg(long, global = true, env = "OCAK_GPU")]
