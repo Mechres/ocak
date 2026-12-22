@@ -189,7 +189,7 @@ impl<'a> Recorder<'a> {
             || !act_off.is_multiple_of(4)
             || !k.is_multiple_of(32)
             || qmmq_index(down_ty).is_none()
-            || (require_min_batch && rows < qmmt_min_batch())
+            || (require_min_batch && rows < self.ctx.qmmt_min)
             || (prefill_q256() && k.is_multiple_of(256))
         {
             return None;
@@ -491,7 +491,7 @@ impl<'a> Recorder<'a> {
         let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), batch];
         let gx = m.div_ceil(4);
         // Wide float matrices with few rows (Gemma 4 per_layer_model_proj, Inkling/Xing/Qwen4): one workgroup per row in chunks of 4.
-        if batch < qmmt_min_batch() && self.try_qmv_wg(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
+        if batch < self.ctx.qmmt_min && self.try_qmv_wg(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
             return;
         }
         if batch <= 8 && self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
@@ -499,7 +499,7 @@ impl<'a> Recorder<'a> {
         }
         // 9..31 tokens (short prompts, below the tiled-matmul threshold): int8 matvec in groups of
         // 8 tokens (one weight read per group) instead of the old 8-token float kernels.
-        if batch > 8 && batch < qmmt_min_batch() && x_off.is_multiple_of(4) && self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, 8) {
+        if batch > 8 && batch < self.ctx.qmmt_min && x_off.is_multiple_of(4) && self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, 8) {
             let mut t = 8u32;
             while t < batch {
                 let nb = (batch - t).min(8);
@@ -510,7 +510,7 @@ impl<'a> Recorder<'a> {
             return;
         }
         let qmvm_aligned = !matches!(ty, WType::BF16 | WType::F16 | WType::F32) || w_off.is_multiple_of(16);
-        if batch > 8 && batch < qmmt_min_batch() && k.is_multiple_of(32) && qmvm_aligned {
+        if batch > 8 && batch < self.ctx.qmmt_min && k.is_multiple_of(32) && qmvm_aligned {
             // 9..31 tokens the int8 path declined (Q8_0, small or float matrices): float
             // small-batch matvec in groups of 8 tokens (one weight read per group).
             let mut t = 0u32;
@@ -537,7 +537,7 @@ impl<'a> Recorder<'a> {
             self.dispatch_raw(p, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, 1, 1);
             return;
         }
-        if batch >= qmmt_min_batch() && k.is_multiple_of(32) {
+        if batch >= self.ctx.qmmt_min && k.is_multiple_of(32) {
             if self.qmm_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
                 return;
             }

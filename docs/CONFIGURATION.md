@@ -128,7 +128,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_PREFILL_Q256=1` | off | Coarser int8 activation scales in prefill (one per 256 values): a few % faster, slightly less accurate. |
 | `OCAK_MMQ=0` | on | Disable the int8 prefill matmuls (use fp16 tiles). |
 | `OCAK_QMV_INT8=0` | on | Disable the int8 decode matvecs (K-quants, IQ formats, NVFP4, PTQ1_0, Q8_0, Q5_0, Q4_0). |
-| `OCAK_QMMT_MIN` | 9 | Smallest batch that uses tiled matmuls. |
+| `OCAK_QMMT_MIN` | 9 (Intel: 64) | Smallest batch that uses tiled matmuls. |
 | `OCAK_QMM_TN16` | auto (RDNA3+) | Dense int8 prefill GEMM tile width for non-`HAS_MIN` formats: `1` uses wider `TN=16` (`BN=256`, faster on AMD RDNA3/4), `0` keeps `TN=8` (`BN=128`, avoids VGPR spills on RDNA2). |
 | `OCAK_QMM_SPLITK` | 160 | Split-K workgroup target for small-`m` tiled int8 matmuls. |
 | `OCAK_IDX_SLICE` | 128 | Qwen4 `idx_score` scratch slice size in token rows (clamped `16..=16384`), bounding long-context score scratch to ~17 MiB at 128k. |
@@ -201,7 +201,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 
 | Variable | Meaning |
 | :--- | :--- |
-| `OCAK_VK_DELTANET_SG16=1` | Vulkan, for Intel Arc / Xe testing: the DeltaNet kernels (Qwen3.5/3.6/4 linear-attention layers) use 16-lane clusters and are pinned to 16-lane subgroups where the driver allows it. Ocak normally pins Intel to 32 lanes, and SIMD32 may run out of registers in these kernels on Xe. Untested on Intel; please report prefill/decode with and without it. Output is the same either way (checked on AMD, where it runs at the native width). |
+| `OCAK_VK_DELTANET_SG16=1` | Vulkan, for Intel Arc / Xe testing: the DeltaNet kernels (Qwen3.5/3.6/4 linear-attention layers) use 16-lane clusters and are pinned to 16-lane subgroups where the driver allows it. Ocak normally pins Intel to 32 lanes, and SIMD32 may run out of registers in these kernels on Xe. On an Iris Xe a 35-token prompt got 1-8% faster with it (two models, one run each) and decode did not change; more numbers are welcome. Output is the same either way (checked on AMD, where it runs at the native width). |
 | `OCAK_VK_COPY_QUEUE=0` | Vulkan: do not open the second (async compute) queue used for bulk copies alongside the main queue (`OCAK_QWEN4_STAGE_OVERLAP`). Only opened on discrete GPUs (an integrated GPU would copy RAM to RAM). With it, every buffer is shared by both queue families. |
 | `OCAK_COPYQ_GROUPS` | Vulkan copy queue: workgroups of the strided copy shader (default `3`, about 14 GB/s on an RX 6700 XT; `0` uses the driver's copy). At full PCIe speed (8+ workgroups or the driver copy, ~28 GB/s) the host reads slow the main queue's kernels about as much as the overlap saves. |
 | `OCAK_GPU_PROFILE=1` | After `ocak run` / `ocak bench`, print GPU time per kernel (dispatches are serialized while profiling). `=grid` splits it per dispatch shape. |

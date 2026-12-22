@@ -196,7 +196,10 @@ pub(crate) fn use_qmm_tn16(vendor_id: u32, device_name: &str) -> bool {
 }
 
 /// Smallest batch that uses the tiled prefill matmul (env `OCAK_QMMT_MIN`, default 9 = `qmv_q8` `MAXB + 1`).
-pub(crate) fn qmmt_min_batch() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_QMMT_MIN").ok().and_then(|s| s.parse().ok()).unwrap_or(9))
+/// 64 on Intel: a 35-token prompt took 5.85 s with the tiled kernels and 2.02 s with the matvecs on an Iris Xe
+/// (Ornith-1.5-35B-A3B Q4_K_M, issue #9).
+pub(crate) fn qmmt_min_batch(vendor_id: u32) -> u32 {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("OCAK_QMMT_MIN").ok().and_then(|s| s.parse().ok()))
+        .unwrap_or(if vendor_id == 0x8086 { 64 } else { 9 })
 }

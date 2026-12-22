@@ -539,7 +539,7 @@ fn vk_argmax_first_max() {
 fn vk_matvec_batch_matches_single_bitwise() {
     // Speculative decoding (MTP) verifies drafts with a multi-token matvec; it must reproduce
     // single-token decode exactly or greedy output changes when MTP is on. 3 and 8 tokens cover
-    // the 2..=8-token matvec path (batches >= qmmt_min_batch() = 9 take tiled qmm_q8).
+    // the 2..=8-token matvec path (batches >= `qmmt_min` = 9 take tiled qmm_q8).
     let c = ctx();
     let (k, m) = (2048usize, 600usize);
     let mut rng = Lcg(77);
@@ -2653,7 +2653,7 @@ fn vk_qmm_matches_qmv() {
     let by_qmm = c.create_device_buffer((batch * m * 4) as u64).unwrap();
     let by_qmv = c.create_device_buffer((batch * m * 4) as u64).unwrap();
 
-    // batch 11 on a 13-row matrix with mmq=false: at or above qmmt_min_batch() (9), so this
+    // batch 11 on a 13-row matrix with mmq=false: at or above `qmmt_min` (9), so this
     // covers the fp16-tiled qmmt path for every format (with fp16 tolerance).
     for wt in [
         WType::Q4K,

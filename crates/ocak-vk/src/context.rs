@@ -46,6 +46,8 @@ pub struct VkContext {
     pub(crate) subgroup_size: u32,
     pub(crate) vram_bytes: u64,
     pub(crate) use_tn16: bool,
+    /// Smallest batch for the tiled matmuls (`select::qmmt_min_batch`).
+    pub(crate) qmmt_min: u32,
     pub(crate) pipelines: Pipelines,
     pub(crate) iq_buf: vk::Buffer,
     pub(crate) iq_mem: vk::DeviceMemory,
@@ -853,6 +855,7 @@ impl VkContext {
                 subgroup_size,
                 vram_bytes,
                 use_tn16,
+                qmmt_min: crate::select::qmmt_min_batch(vendor_id),
                 pipelines,
                 iq_buf,
                 iq_mem,
