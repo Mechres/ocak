@@ -58,6 +58,8 @@ void main() {
                 mi = ci;
             }
         }
+        // No candidate left (every remaining logit -inf or NaN): any valid expert, never an index outside the tables.
+        mi = min(mi, pc.n_exp - 1u);
         if (e == 0u) {
             if (k == 0u) max0 = mv;
             ids[out_off + k] = mi;

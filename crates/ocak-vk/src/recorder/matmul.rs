@@ -1,4 +1,5 @@
 //! Dense matvec / matmul dispatch (float, int8 and tiled kernels, split-K).
+use super::check_matmul;
 use crate::*;
 
 impl<'a> Recorder<'a> {
@@ -43,6 +44,7 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn qmv(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32) {
+        check_matmul(ty, w, w_off, x, x_off, y, y_off, k, m, 1);
         if self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, 1) {
             return;
         }
@@ -71,6 +73,7 @@ impl<'a> Recorder<'a> {
 
     /// The hand-written per-format single-token matvec shaders (reference implementation).
     pub fn qmv_classic(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32) {
+        check_matmul(ty, w, w_off, x, x_off, y, y_off, k, m, 1);
         let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k)];
         let gx = match ty {
             WType::IQ2XS => m.div_ceil(16),
@@ -484,6 +487,7 @@ impl<'a> Recorder<'a> {
             self.qmv(ty, w, w_off, x, x_off, y, y_off, k, m);
             return;
         }
+        check_matmul(ty, w, w_off, x, x_off, y, y_off, k, m, batch);
         let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), batch];
         let gx = m.div_ceil(4);
         // Wide float matrices with few rows (Gemma 4 per_layer_model_proj, Inkling/Xing/Qwen4): one workgroup per row in chunks of 4.

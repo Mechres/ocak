@@ -320,6 +320,38 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn damaged_images_fail_cleanly() {
+        let img = image::RgbImage::from_fn(40, 24, |x, y| image::Rgb([x as u8 * 5, y as u8 * 9, 7]));
+        let files = [image::ImageFormat::Png, image::ImageFormat::Jpeg].map(|f| {
+            let mut buf = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut buf), f).unwrap();
+            buf
+        });
+        let iters = std::env::var("OCAK_FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 8) as usize
+        };
+        for i in 0..iters {
+            let mut b = files[i % 2].clone();
+            for _ in 0..1 + next() % 4 {
+                let at = next() % b.len();
+                b[at] = [0, 0xFF, 0x7F, next() as u8][next() % 4];
+            }
+            if next() % 4 == 0 {
+                b.truncate(next() % b.len());
+            }
+            let t = std::time::Instant::now();
+            // A panic fails the test.
+            let _ = decode_rgb(&b);
+            assert!(t.elapsed().as_secs() < 20, "image {i} took {:?}", t.elapsed());
+        }
+    }
+
     fn png_data_url() -> String {
         let img = image::RgbImage::from_fn(40, 24, |x, y| image::Rgb([x as u8 * 5, y as u8 * 9, 7]));
         let mut buf = Vec::new();

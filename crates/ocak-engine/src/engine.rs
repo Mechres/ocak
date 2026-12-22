@@ -1082,6 +1082,7 @@ impl NativeEngine {
                 tokens.push(0);
             }
         }
+        self.check_tokens(&tokens)?;
         if tokens.len() > self.max_ctx {
             tokens.truncate(self.max_ctx);
         }
@@ -1141,6 +1142,19 @@ impl NativeEngine {
         res
     }
 
+    /// Refuses a prompt with a token the model has no embedding for: a tuned model whose tokenizer gained tokens without
+    /// the embedding table being resized. Only prompts that use such a token are affected.
+    fn check_tokens(&self, tokens: &[u32]) -> Result<(), EngineError> {
+        match tokens.iter().find(|&&t| t as usize >= self.cfg.n_vocab) {
+            Some(&t) => Err(EngineError::Unsupported(format!(
+                "the prompt uses token {t} ({:?}), but the model has embeddings for {} tokens only",
+                self.tokenizer.token_text(t).unwrap_or("?"),
+                self.cfg.n_vocab
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// `prompt_tokens`: a pre-tokenized prompt used instead of `req.prompt` (no BOS is added).
     fn generate_impl<F>(&mut self, req: &GenRequest, prompt_tokens: Option<&[u32]>, on_chunk: F) -> Result<GenResult, EngineError>
     where
@@ -1169,6 +1183,7 @@ impl NativeEngine {
                 tokens.push(0);
             }
         }
+        self.check_tokens(&tokens)?;
         // Each image marker later expands to its patch tokens, so trim against the context left after them (the
         // markers of dropped turns are not kept, but the expansion check below rejects a prompt that lost one).
         let image_extra: usize = req.images.iter().map(|i| i.main.len().saturating_sub(1)).sum();
@@ -2413,6 +2428,7 @@ impl NativeEngine {
                 tokens.push(0);
             }
         }
+        self.check_tokens(&tokens)?;
         // As in `generate_impl_inner`: image markers expand to their patch tokens, so trim against what is left after them.
         let image_extra: usize = req.images.iter().map(|i| i.main.len().saturating_sub(1)).sum();
         let trim_ctx = self.max_ctx.saturating_sub(image_extra).max(1);

@@ -299,6 +299,69 @@ impl ModelConfig {
         Self::from_gguf(g).is_ok()
     }
 
+    /// Refuses sizes that no tensor of the file can back: they become buffer sizes, and an allocation of terabytes
+    /// aborts the process. Deliberately loose (anything up to 2^20 passes), so that unusual but working models are never
+    /// turned away; tensors that do not match the metadata are caught where they are used. A RoPE width above the head
+    /// width is cut to it instead.
+    fn check_sizes(&mut self, g: &GgufFile) -> Result<(), EngineError> {
+        let widest = g.tensors.iter().flat_map(|t| t.ne).max().unwrap_or(0) as usize;
+        let cap = widest.max(1 << 20);
+        let mut sizes = vec![
+            ("embedding length", Some(self.n_embd)),
+            ("feed-forward length", Some(self.n_ff)),
+            ("head size", self.n_head.checked_mul(self.head_dim)),
+            ("KV head size", self.n_head_kv.checked_mul(self.head_dim)),
+            ("per-layer embedding length", Some(self.per_layer_dim)),
+            ("deepstack layer count", Some(self.n_deepstack)),
+        ];
+        if let Some(m) = &self.moe {
+            sizes.push(("expert feed-forward length", m.n_used.checked_mul(m.n_ff_exp)));
+            sizes.push(("shared expert feed-forward length", Some(m.n_ff_shexp)));
+        }
+        for k in &self.layer_kinds {
+            match *k {
+                LayerKind::FullAttn {
+                    n_head_kv,
+                    head_dim,
+                    n_head,
+                    ..
+                } => sizes.push(("head size", n_head.max(n_head_kv).checked_mul(head_dim))),
+                LayerKind::ShortConv { l_cache } => sizes.push(("conv length", Some(l_cache))),
+                LayerKind::DeltaNet {
+                    n_k_heads,
+                    n_v_heads,
+                    state_dim,
+                    k_conv,
+                } => {
+                    sizes.push(("state size", n_k_heads.max(n_v_heads).checked_mul(state_dim)));
+                    sizes.push(("conv length", Some(k_conv)));
+                }
+            }
+        }
+        for (what, n) in sizes {
+            if n.is_none_or(|n| n > cap) {
+                return Err(EngineError::Unsupported(format!(
+                    "{}: {what} {} is larger than any tensor in the file",
+                    self.arch,
+                    n.map_or("overflow".into(), |n| n.to_string())
+                )));
+            }
+        }
+        if self.n_rot > self.head_dim {
+            eprintln!(
+                "ocak: rope.dimension_count {} is above the head width, using {}",
+                self.n_rot, self.head_dim
+            );
+            self.n_rot = self.head_dim;
+        }
+        for k in &mut self.layer_kinds {
+            if let LayerKind::FullAttn { head_dim, n_rot, .. } = k {
+                *n_rot = (*n_rot).min(*head_dim);
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_gguf(g: &GgufFile) -> Result<Self, EngineError> {
         let arch = g
             .architecture()
@@ -312,6 +375,12 @@ impl ModelConfig {
         };
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
         let block_count = req("block_count")? as usize;
+        if block_count > g.tensors.len() {
+            return Err(EngineError::Unsupported(format!(
+                "{arch}.block_count is {block_count}, but the file has {} tensors",
+                g.tensors.len()
+            )));
+        }
         let nextn = g.arch_u64("nextn_predict_layers").unwrap_or(0) as usize;
         let n_layer_phys = block_count.saturating_sub(nextn);
         let num_loops = if spec.looped {
@@ -320,6 +389,9 @@ impl ModelConfig {
             1
         };
         let n_layer = n_layer_phys.saturating_mul(num_loops);
+        if n_layer > 1 << 16 {
+            return Err(EngineError::Unsupported(format!("{arch}.num_loops {num_loops}")));
+        }
         let skip_loop_final_norm = spec.looped && g.get_bool(&format!("{arch}.skip_loop_final_norm")).unwrap_or(false);
         let n_head = g
             .arch_u64("attention.head_count")
@@ -363,7 +435,12 @@ impl ModelConfig {
         let (rope_yarn_factors, rope_yarn_mscale) = if rope_scaling_type == Some("yarn") && !spec.allows_custom_rope_scaling {
             let factor = g.arch_f64("rope.scaling.factor").map(|v| v as f32).unwrap_or(1.0);
             if (factor - 1.0).abs() > 1e-6 && factor > 0.0 {
-                let n_rot_y = g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
+                let n_rot_y = g
+                    .arch_u64("rope.dimension_count")
+                    .map(|v| v as usize)
+                    .unwrap_or(head_dim)
+                    .min(head_dim)
+                    .min(1 << 20);
                 let n_ctx_orig = g
                     .arch_u64("rope.scaling.original_context_length")
                     .or_else(|| g.arch_u64("context_length"))
@@ -726,7 +803,7 @@ impl ModelConfig {
             None
         };
         let hadamard = PrismHadamardConfig::from_gguf(g)?;
-        let cfg = ModelConfig {
+        let mut cfg = ModelConfig {
             n_layer,
             n_layer_phys,
             skip_loop_final_norm,
@@ -830,6 +907,7 @@ impl ModelConfig {
             arch,
         };
 
+        cfg.check_sizes(g)?;
         if !spec.allows_custom_rope_scaling
             && cfg.rope_linear_factor == 1.0
             && cfg.rope_yarn_factors.is_none()

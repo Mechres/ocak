@@ -1,4 +1,5 @@
 //! Element-wise ops, norms, RoPE, convolutions, recurrent (DeltaNet) steps, copies and argmax.
+use super::check_floats;
 use crate::*;
 use ash::vk;
 
@@ -11,6 +12,12 @@ fn groups_1d(n: u32, wg: u32) -> (u32, u32) {
     } else {
         (65535, groups.div_ceil(65535))
     }
+}
+
+/// Panics when `token` has no row in the embedding table (the engine refuses such prompts before this).
+fn check_token(ty: WType, table: &Buffer, token: u32, k: u32) {
+    let rows = table.size / ty.row_bytes(k).max(1) as u64;
+    assert!((token as u64) < rows, "token {token} is outside the {rows}-row embedding table");
 }
 
 impl<'a> Recorder<'a> {
@@ -63,6 +70,7 @@ impl<'a> Recorder<'a> {
         eps: f32,
         batch: u32,
     ) {
+        check_floats("a norm", w, w_off, n as u64);
         let pc = [
             off_u32(x_off),
             off_u32(w_off),
@@ -145,6 +153,7 @@ impl<'a> Recorder<'a> {
         groups: u32,
         quantize: bool,
     ) {
+        check_floats("a norm", w, w_off, n as u64 * groups as u64);
         if quantize {
             let total = batch as u64 * out_stride as u64;
             let bytes = (total + total / 2).next_multiple_of(256);
@@ -247,6 +256,7 @@ impl<'a> Recorder<'a> {
         eps: f32,
         batch: u32,
     ) {
+        check_floats("a norm", w, w_off, n as u64);
         let total = batch as u64 * n as u64;
         let bytes = (total + total / 2).next_multiple_of(256);
         if !crate::select::prefill_q256()
@@ -757,6 +767,7 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn embed(&mut self, ty: WType, table: &Buffer, token: u32, out: &Buffer, out_off: u64, k: u32) {
+        check_token(ty, table, token, k);
         let pc = [ty.ggml().id(), token, off_u32(out_off), k, ty.row_bytes(k), 0];
         self.dispatch_raw(
             &self.ctx.pipelines.embed,
@@ -777,6 +788,9 @@ impl<'a> Recorder<'a> {
         if tokens.len() == 1 {
             self.embed(ty, table, tokens[0], out, out_off, k);
             return;
+        }
+        for &t in tokens {
+            check_token(ty, table, t, k);
         }
         let bytes = (tokens.len() as u64 * 4).next_multiple_of(256);
         if bytes > self.ctx.attn_scratch_bytes {
@@ -884,6 +898,7 @@ impl<'a> Recorder<'a> {
         self.rms_norm_heads_batch(x, x_off, w, n_heads, head_dim, eps, 1);
     }
     pub fn rms_norm_heads_batch(&mut self, x: &Buffer, x_off: u64, w: &Buffer, n_heads: u32, head_dim: u32, eps: f32, batch: u32) {
+        check_floats("a head norm", w, 0, head_dim as u64);
         let pc = [off_u32(x_off), n_heads, head_dim, eps.to_bits()];
         self.dispatch_raw(
             &self.ctx.pipelines.rms_norm_heads,

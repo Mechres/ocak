@@ -211,7 +211,8 @@ impl Tokenizer {
             }
         }
 
-        let bos = g.get_u64("tokenizer.ggml.bos_token_id").map(|v| v as u32);
+        // An id outside the vocabulary (some conversions leave one behind) means no BOS.
+        let bos = g.get_u64("tokenizer.ggml.bos_token_id").filter(|&v| v < n as u64).map(|v| v as u32);
         let eos = g.get_u64("tokenizer.ggml.eos_token_id").map(|v| v as u32);
         let mut eog = FxHashSet::default();
         if let Some(id) = eos {

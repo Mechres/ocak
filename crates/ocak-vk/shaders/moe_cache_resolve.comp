@@ -56,7 +56,7 @@ void main() {
             slot_ids[pc.id_off + tid] = s;
         } else {
             pending[tid] = 1u;
-            has_miss = 1u;
+            atomicOr(has_miss, 1u);
         }
     }
     memoryBarrierShared();
@@ -75,7 +75,7 @@ void main() {
             for (uint j = 0u; j < tid; j++) {
                 if (req_ids[j] == my_e) {
                     pending[tid] = 2u;
-                    has_dup = 1u;
+                    atomicOr(has_dup, 1u);
                     break;
                 }
             }

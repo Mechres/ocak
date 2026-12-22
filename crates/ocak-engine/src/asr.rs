@@ -143,6 +143,12 @@ pub fn decode_audio_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
 
 /// `decode_audio_mono_16k` with the file extension as a probe hint (raw AAC and MP3 have weak signatures).
 pub fn decode_audio_mono_16k_hinted(data: &[u8], ext_hint: Option<&str>) -> Result<Vec<f32>, EngineError> {
+    // The container readers panic on some damaged files: that is a bad upload, not a server error.
+    std::panic::catch_unwind(|| decode_audio(data, ext_hint))
+        .unwrap_or_else(|_| Err(EngineError::Unsupported("unreadable audio: the file is damaged".into())))
+}
+
+fn decode_audio(data: &[u8], ext_hint: Option<&str>) -> Result<Vec<f32>, EngineError> {
     if data.starts_with(b"RIFF") {
         return parse_wav_mono_16k(data);
     }

@@ -37,6 +37,33 @@ pub(crate) fn off_u32(v: u64) -> u32 {
     u32::try_from(v).unwrap_or_else(|_| panic!("vulkan buffer offset {v} exceeds u32::MAX (4 GiB)"))
 }
 
+/// Panics when a matmul of `m` rows of `k` weights over `batch` inputs would leave one of its buffers (offsets: `w_off`
+/// in bytes, the others in floats). The GPU does not check: a file whose tensors are smaller than its metadata says
+/// would read past them, and take the device down. The CPU kernels assert the same.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_matmul(ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32, batch: u32) {
+    let (k64, m64, b) = (k as u64, m as u64, batch as u64);
+    let need = w_off + ty.row_bytes(k) as u64 * m64;
+    assert!(
+        need <= w.size,
+        "a {k} x {m} {ty:?} weight needs {need} bytes, its tensor has {}: the model file's shapes and metadata disagree",
+        w.size
+    );
+    assert!(
+        (x_off + b * k64) * 4 <= x.size && (y_off + b * m64) * 4 <= y.size,
+        "matmul {k} x {m} over {batch} rows does not fit its input / output buffer"
+    );
+}
+
+/// The same for `n` floats of a norm or bias tensor from `off`.
+pub(crate) fn check_floats(what: &str, w: &Buffer, off: u64, n: u64) {
+    assert!(
+        (off + n) * 4 <= w.size,
+        "{what} needs {n} values, its tensor has {}: the model file's shapes and metadata disagree",
+        (w.size / 4).saturating_sub(off)
+    );
+}
+
 /// Diagnostic counters of recorded compute dispatches and compute barriers (all recorders).
 pub static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -1346,6 +1346,7 @@ dependencies = [
  "tracing",
  "ureq",
  "uuid",
+ "weezl",
 ]
 
 [[package]]

@@ -198,11 +198,7 @@ fn wrap(name: &str, text: &str) -> Result<String, String> {
 /// The text layer by pages, and whether there is next to none of it (a scan carries at most a page number per page:
 /// four characters or fewer on average, and under 400 in all).
 fn pdf_text(name: &str, bytes: &[u8]) -> Result<(String, bool), String> {
-    pdfimg::check_streams(bytes).map_err(|e| format!("{name}: {e}"))?;
-    // The parser panics on some malformed files: contain it.
-    let pages = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem_by_pages(bytes))
-        .map_err(|_| format!("{name}: the PDF could not be parsed"))?
-        .map_err(|e| format!("{name}: the PDF could not be read ({e})"))?;
+    let pages = pdfimg::page_texts(bytes).map_err(|e| format!("{name}: {e}"))?;
     let chars: usize = pages.iter().map(|p| p.chars().filter(|c| !c.is_whitespace()).count()).sum();
     let scan_like = chars < 400 && chars <= 4 * pages.len();
     let mut out = String::new();
@@ -426,6 +422,8 @@ pub(crate) fn takes_images(st: &crate::AppState, model: &str) -> bool {
     st.find_model(model).is_some_and(|e| st.modalities(&e).contains(&"image"))
 }
 
+#[cfg(test)]
+mod hostile;
 #[cfg(test)]
 mod tests {
     use super::*;

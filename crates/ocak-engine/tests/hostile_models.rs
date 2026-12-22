@@ -1,0 +1,539 @@
+//! Model files that are odd must load; files that are broken must fail with an error (or a contained panic), never take
+//! the process down. A tiny llama model is built in memory, varied and corrupted.
+//!
+//! `cargo test --release -p ocak-engine --test hostile_models -- --ignored` corrupts it `OCAK_FUZZ_ITERS` times from
+//! `OCAK_FUZZ_SEED` on; the seed is printed before each file, so the last one names a crash.
+use ocak_engine::engine::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+#[derive(Clone, Debug)]
+enum Kv {
+    U32(u32),
+    U64(u64),
+    F32(f32),
+    Bool(bool),
+    Str(String),
+    Strs(Vec<String>),
+    Ints(Vec<i32>),
+    Floats(Vec<f32>),
+}
+
+#[derive(Clone)]
+struct Tensor {
+    name: String,
+    ne: Vec<u64>,
+    data: Vec<f32>,
+}
+
+#[derive(Clone)]
+struct Model {
+    kv: Vec<(String, Kv)>,
+    tensors: Vec<Tensor>,
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+const N_EMBD: u64 = 32;
+const N_VOCAB: u64 = 64;
+
+impl Model {
+    fn tiny() -> Self {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let s = |v: &str| Kv::Str(v.to_string());
+        let mut toks: Vec<String> = ["<unk>", "<s>", "</s>", "▁"].iter().map(|t| t.to_string()).collect();
+        toks.extend((0..26u8).map(|i| ((b'a' + i) as char).to_string()));
+        toks.extend((toks.len()..N_VOCAB as usize).map(|i| format!("tok{i}")));
+        let types: Vec<i32> = (0..N_VOCAB as i32).map(|i| if i < 3 { 3 } else { 1 }).collect();
+        let kv = vec![
+            ("general.architecture", s("llama")),
+            ("llama.block_count", Kv::U32(2)),
+            ("llama.context_length", Kv::U32(256)),
+            ("llama.embedding_length", Kv::U32(N_EMBD as u32)),
+            ("llama.feed_forward_length", Kv::U32(64)),
+            ("llama.attention.head_count", Kv::U32(4)),
+            ("llama.attention.head_count_kv", Kv::U32(2)),
+            ("llama.attention.layer_norm_rms_epsilon", Kv::F32(1e-5)),
+            ("llama.rope.freq_base", Kv::F32(10000.0)),
+            ("llama.rope.dimension_count", Kv::U32(8)),
+            ("tokenizer.ggml.model", s("llama")),
+            ("tokenizer.ggml.tokens", Kv::Strs(toks)),
+            ("tokenizer.ggml.scores", Kv::Floats((0..N_VOCAB).map(|i| -(i as f32)).collect())),
+            ("tokenizer.ggml.token_type", Kv::Ints(types)),
+            ("tokenizer.ggml.bos_token_id", Kv::U32(1)),
+            ("tokenizer.ggml.eos_token_id", Kv::U32(2)),
+            ("tokenizer.ggml.add_bos_token", Kv::Bool(true)),
+            ("tokenizer.chat_template", s("{% for m in messages %}{{ m.content }}{% endfor %}")),
+        ];
+        let mut tensors = Vec::new();
+        let mut t = |name: String, ne: &[u64]| {
+            let n: u64 = ne.iter().product();
+            let data = (0..n).map(|_| (rng.below(2001) as f32 - 1000.0) / 5000.0).collect();
+            tensors.push(Tensor {
+                name,
+                ne: ne.to_vec(),
+                data,
+            });
+        };
+        t("token_embd.weight".into(), &[N_EMBD, N_VOCAB]);
+        t("output_norm.weight".into(), &[N_EMBD]);
+        t("output.weight".into(), &[N_EMBD, N_VOCAB]);
+        for i in 0..2 {
+            for (n, ne) in [
+                ("attn_norm", vec![N_EMBD]),
+                ("attn_q", vec![N_EMBD, 32]),
+                ("attn_k", vec![N_EMBD, 16]),
+                ("attn_v", vec![N_EMBD, 16]),
+                ("attn_output", vec![32, N_EMBD]),
+                ("ffn_norm", vec![N_EMBD]),
+                ("ffn_gate", vec![N_EMBD, 64]),
+                ("ffn_up", vec![N_EMBD, 64]),
+                ("ffn_down", vec![64, N_EMBD]),
+            ] {
+                t(format!("blk.{i}.{n}.weight"), &ne);
+            }
+        }
+        Self {
+            kv: kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            tensors,
+        }
+    }
+
+    fn set(mut self, key: &str, v: Kv) -> Self {
+        match self.kv.iter_mut().find(|(k, _)| k == key) {
+            Some(e) => e.1 = v,
+            None => self.kv.push((key.to_string(), v)),
+        }
+        self
+    }
+
+    /// The same tensors under another architecture name (keys renamed to match). Some then lack a tensor or a key; those
+    /// that have all they need take their own code paths.
+    fn arch(mut self, name: &str) -> Self {
+        for (k, v) in &mut self.kv {
+            if k == "general.architecture" {
+                *v = Kv::Str(name.into());
+            } else if let Some(rest) = k.strip_prefix("llama.") {
+                *k = format!("{name}.{rest}");
+            }
+        }
+        self
+    }
+
+    fn without(mut self, key: &str) -> Self {
+        self.kv.retain(|(k, _)| k != key);
+        self
+    }
+
+    /// Tensor `name` with other dimensions (data cut or zero-extended to match).
+    fn shape(mut self, name: &str, ne: &[u64]) -> Self {
+        let t = self.tensors.iter_mut().find(|t| t.name == name).unwrap();
+        t.ne = ne.to_vec();
+        t.data.resize(ne.iter().product::<u64>() as usize, 0.0);
+        self
+    }
+
+    fn tokens(&self) -> Vec<String> {
+        match &self.kv.iter().find(|(k, _)| k == "tokenizer.ggml.tokens").unwrap().1 {
+            Kv::Strs(t) => t.clone(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        fn st(b: &mut Vec<u8>, s: &str) {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        }
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend((self.tensors.len() as u64).to_le_bytes());
+        b.extend((self.kv.len() as u64).to_le_bytes());
+        for (k, v) in &self.kv {
+            st(&mut b, k);
+            let arr = |b: &mut Vec<u8>, ty: u32, n: usize| {
+                b.extend(9u32.to_le_bytes());
+                b.extend(ty.to_le_bytes());
+                b.extend((n as u64).to_le_bytes());
+            };
+            match v {
+                Kv::U32(x) => {
+                    b.extend(4u32.to_le_bytes());
+                    b.extend(x.to_le_bytes());
+                }
+                Kv::U64(x) => {
+                    b.extend(10u32.to_le_bytes());
+                    b.extend(x.to_le_bytes());
+                }
+                Kv::F32(x) => {
+                    b.extend(6u32.to_le_bytes());
+                    b.extend(x.to_le_bytes());
+                }
+                Kv::Bool(x) => {
+                    b.extend(7u32.to_le_bytes());
+                    b.push(*x as u8);
+                }
+                Kv::Str(x) => {
+                    b.extend(8u32.to_le_bytes());
+                    st(&mut b, x);
+                }
+                Kv::Strs(x) => {
+                    arr(&mut b, 8, x.len());
+                    x.iter().for_each(|s| st(&mut b, s));
+                }
+                Kv::Ints(x) => {
+                    arr(&mut b, 5, x.len());
+                    x.iter().for_each(|v| b.extend(v.to_le_bytes()));
+                }
+                Kv::Floats(x) => {
+                    arr(&mut b, 6, x.len());
+                    x.iter().for_each(|v| b.extend(v.to_le_bytes()));
+                }
+            }
+        }
+        let mut off = 0u64;
+        for t in &self.tensors {
+            st(&mut b, &t.name);
+            b.extend((t.ne.len() as u32).to_le_bytes());
+            t.ne.iter().for_each(|d| b.extend(d.to_le_bytes()));
+            b.extend(0u32.to_le_bytes());
+            b.extend(off.to_le_bytes());
+            off += (t.data.len() as u64 * 4).next_multiple_of(32);
+        }
+        b.resize(b.len().next_multiple_of(32), 0);
+        for t in &self.tensors {
+            t.data.iter().for_each(|v| b.extend(v.to_le_bytes()));
+            b.resize(b.len().next_multiple_of(32), 0);
+        }
+        b
+    }
+}
+
+/// Loads the file and generates a few tokens: the reply's token count, or why not.
+fn run(bytes: &[u8], prompt: &str, backend: BackendKind) -> Result<usize, String> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("ocak-hostile-{}-{id}.gguf", std::process::id()));
+    std::fs::write(&p, bytes).unwrap();
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let opts = EngineOptions {
+            backend,
+            max_ctx: 128,
+            kv_pages: 16,
+        };
+        let mut e = NativeEngine::load(&p, opts).map_err(|e| format!("load: {e}"))?;
+        let mut n = 0;
+        let req = GenRequest {
+            prompt: prompt.into(),
+            max_tokens: 6,
+            parse_special: true,
+            sampler: Default::default(),
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        e.generate(&req, |_, _| {
+            n += 1;
+            true
+        })
+        .map_err(|e| format!("generate: {e}"))?;
+        Ok(n)
+    }));
+    std::fs::remove_file(&p).ok();
+    r.unwrap_or_else(|e| {
+        let m = e
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
+        Err(format!("panic: {}", m.unwrap_or_default()))
+    })
+}
+
+/// What fine-tunes, merges and unusual converters do to a file. None of it may stop a model from running.
+fn tuned() -> Vec<(&'static str, Model)> {
+    let m = Model::tiny;
+    let mut more_tokens = m().tokens();
+    more_tokens.extend(["<|tool|>".to_string(), "<|extra|>".to_string()]);
+    let fewer = m().tokens()[..40].to_vec();
+    let mut extra = m();
+    extra.tensors.push(Tensor {
+        name: "blk.0.lora_note.weight".into(),
+        ne: vec![3, 5, 7],
+        data: vec![0.5; 105],
+    });
+    extra.tensors.push(Tensor {
+        name: "classifier.weight".into(),
+        ne: vec![7],
+        data: vec![1.0; 7],
+    });
+    let mut dup = m().tokens();
+    dup[50] = dup[49].clone();
+    let mut untied = m();
+    untied.tensors.retain(|t| t.name != "output.weight");
+    vec![
+        ("unchanged", m()),
+        (
+            "unknown metadata",
+            m().set("my.finetune.notes", Kv::Str("abliterated".into()))
+                .set("general.size", Kv::U64(u64::MAX)),
+        ),
+        ("unknown tensors", extra),
+        (
+            "tokens added, embeddings not resized",
+            m().set("tokenizer.ggml.tokens", Kv::Strs(more_tokens)),
+        ),
+        (
+            "embeddings padded beyond the tokens",
+            m().set("tokenizer.ggml.tokens", Kv::Strs(fewer)),
+        ),
+        (
+            "BOS outside the vocabulary",
+            m().set("tokenizer.ggml.bos_token_id", Kv::U32(1_000_000)),
+        ),
+        (
+            "EOS outside the vocabulary",
+            m().set("tokenizer.ggml.eos_token_id", Kv::U32(u32::MAX)),
+        ),
+        (
+            "no BOS / EOS",
+            m().without("tokenizer.ggml.bos_token_id").without("tokenizer.ggml.eos_token_id"),
+        ),
+        (
+            "no scores or types",
+            m().without("tokenizer.ggml.scores").without("tokenizer.ggml.token_type"),
+        ),
+        (
+            "short scores and types",
+            m().set("tokenizer.ggml.scores", Kv::Floats(vec![0.0; 5]))
+                .set("tokenizer.ggml.token_type", Kv::Ints(vec![3; 3])),
+        ),
+        ("duplicate tokens", m().set("tokenizer.ggml.tokens", Kv::Strs(dup))),
+        (
+            "broken chat template",
+            m().set("tokenizer.chat_template", Kv::Str("{% if %}{{".into())),
+        ),
+        ("no chat template", m().without("tokenizer.chat_template")),
+        ("tied output", untied),
+        ("huge context_length", m().set("llama.context_length", Kv::U32(u32::MAX))),
+        (
+            "wider vocabulary",
+            m().shape("token_embd.weight", &[N_EMBD, 100])
+                .shape("output.weight", &[N_EMBD, 100]),
+        ),
+    ]
+}
+
+#[test]
+fn tuned_models_run() {
+    for (what, m) in tuned() {
+        let r = run(&m.bytes(), "abc", BackendKind::CpuAvx2);
+        assert!(r.is_ok(), "{what}: {r:?}");
+    }
+    // Only a prompt that uses a token without an embedding is refused, and by name.
+    let (_, m) = tuned().swap_remove(3);
+    let mut m = m;
+    if let Kv::Ints(t) = &mut m.kv.iter_mut().find(|(k, _)| k == "tokenizer.ggml.token_type").unwrap().1 {
+        t.extend([4, 4]);
+    }
+    let e = run(&m.bytes(), "ab<|extra|>", BackendKind::CpuAvx2).unwrap_err();
+    assert!(e.contains("<|extra|>") && e.starts_with("generate:"), "{e}");
+}
+
+/// Tensors of other sizes than the metadata says must not make the GPU read past a buffer. A matrix brings its own row
+/// count, so a short one only gives a wrong answer; what cannot fit is refused before it is submitted.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn wrong_tensor_sizes_do_not_lose_the_gpu() {
+    for (what, m) in tuned() {
+        let r = run(&m.bytes(), "abc", BackendKind::Vulkan);
+        assert!(r.is_ok(), "{what}: {r:?}");
+    }
+    for (name, ne, refused) in [
+        ("blk.0.attn_q.weight", vec![N_EMBD, 8], false),
+        ("blk.1.attn_k.weight", vec![N_EMBD, 1], false),
+        ("blk.1.ffn_down.weight", vec![64, 4], false),
+        ("blk.0.ffn_up.weight", vec![N_EMBD, 3], false),
+        ("blk.0.attn_q.weight", vec![N_EMBD, 100_000], true),
+        ("blk.0.attn_q.weight", vec![100_000, N_EMBD], true),
+        ("blk.0.attn_norm.weight", vec![4], true),
+        ("output_norm.weight", vec![1], true),
+    ] {
+        let r = run(&Model::tiny().shape(name, &ne).bytes(), "abc", BackendKind::Vulkan);
+        eprintln!("{name} {ne:?}: {r:?}");
+        assert!(r.is_err() || !refused, "{name} {ne:?} was not refused");
+        assert!(!format!("{r:?}").contains("LOST"), "{name}: {r:?}");
+    }
+    // The GPU still works.
+    let r = run(&Model::tiny().bytes(), "abc", BackendKind::Vulkan);
+    assert!(r.is_ok(), "{r:?}");
+}
+
+fn corrupt(rng: &mut Rng) -> Vec<u8> {
+    let mut m = Model::tiny();
+    const EDGE: [u64; 14] = [
+        0,
+        1,
+        2,
+        3,
+        5,
+        31,
+        33,
+        255,
+        4096,
+        65_537,
+        1 << 24,
+        i32::MAX as u64,
+        u32::MAX as u64,
+        u64::MAX,
+    ];
+    for _ in 0..1 + rng.below(3) {
+        match rng.below(6) {
+            0 | 1 => {
+                let i = rng.below(m.kv.len());
+                let e = EDGE[rng.below(EDGE.len())];
+                m.kv[i].1 = match rng.below(8) {
+                    0 => Kv::U64(e),
+                    1 => Kv::F32([0.0, -1.0, 1e30, f32::NAN, f32::INFINITY][rng.below(5)]),
+                    2 => Kv::Str(["", "gpt2", "qwen35", "gemma3", "lfm2", "x"][rng.below(6)].into()),
+                    3 => Kv::Strs(vec!["a".into(); rng.below(80)]),
+                    4 => Kv::Ints((0..rng.below(80)).map(|_| rng.next() as i32).collect()),
+                    _ => Kv::U32(e as u32),
+                };
+            }
+            2 => {
+                const SUFFIX: [&str; 14] = [
+                    "nextn_predict_layers",
+                    "attention.key_length",
+                    "attention.scale",
+                    "attention.sliding_window",
+                    "rope.scaling.type",
+                    "rope.scaling.factor",
+                    "rope.scaling.original_context_length",
+                    "expert_count",
+                    "expert_used_count",
+                    "attn_logit_softcapping",
+                    "final_logit_softcapping",
+                    "full_attention_interval",
+                    "ssm.state_size",
+                    "shortconv.l_cache",
+                ];
+                let k = format!("llama.{}", SUFFIX[rng.below(SUFFIX.len())]);
+                let e = EDGE[rng.below(EDGE.len())];
+                let v = match rng.below(3) {
+                    0 => Kv::F32(e as f32),
+                    1 => Kv::Str("yarn".into()),
+                    _ => Kv::U32(e as u32),
+                };
+                m = m.set(&k, v);
+            }
+            3 => {
+                let i = rng.below(m.tensors.len());
+                let t = &mut m.tensors[i];
+                let d = rng.below(t.ne.len());
+                t.ne[d] = [1, 2, 7, 16, 33, 64, 100][rng.below(7)];
+                t.data.resize(t.ne.iter().product::<u64>() as usize, 0.1);
+            }
+            4 => {
+                let i = rng.below(m.tensors.len());
+                match rng.below(3) {
+                    0 => drop(m.tensors.remove(i)),
+                    1 => m.tensors[i].data.fill([f32::NAN, f32::INFINITY, 1e38][rng.below(3)]),
+                    _ => {
+                        let j = rng.below(m.tensors.len());
+                        let n = m.tensors[j].name.clone();
+                        m.tensors[i].name = n;
+                    }
+                }
+            }
+            _ => {
+                let i = rng.below(m.kv.len());
+                m.kv.remove(i);
+            }
+        }
+        if m.kv.is_empty() || m.tensors.is_empty() {
+            break;
+        }
+    }
+    if rng.below(2) == 0 {
+        const ARCHS: [&str; 16] = [
+            "qwen2",
+            "qwen3",
+            "gemma2",
+            "gemma3",
+            "gemma4",
+            "phi3",
+            "mistral3",
+            "olmo2",
+            "lfm2",
+            "lfm3",
+            "nanbeige",
+            "qwen35",
+            "qwen3moe",
+            "minicpm5_moe",
+            "deepseek2",
+            "nemotron_h_moe",
+        ];
+        m = m.arch(ARCHS[rng.below(ARCHS.len())]);
+    }
+    let mut b = m.bytes();
+    // A quarter of the files also get raw damage in the header.
+    if rng.below(4) == 0 {
+        for _ in 0..1 + rng.below(4) {
+            let i = rng.below(b.len().min(3000));
+            b[i] = [0, 0xFF, 0x7F, 0x80, rng.next() as u8][rng.below(5)];
+        }
+    }
+    if rng.below(12) == 0 {
+        b.truncate(rng.below(b.len()));
+    }
+    b
+}
+
+fn fuzz(seed: u64, iters: u64, verbose: bool) {
+    let mut stats = std::collections::BTreeMap::<String, usize>::new();
+    for i in seed..seed + iters {
+        if verbose {
+            eprintln!("seed {i}");
+        }
+        let mut rng = Rng((i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let b = corrupt(&mut rng);
+        let t = std::time::Instant::now();
+        let r = run(&b, "abc def", BackendKind::CpuAvx2);
+        assert!(t.elapsed().as_secs() < 20, "seed {i} took {:?}: {r:?}", t.elapsed());
+        let k = match r {
+            Ok(_) => "ran".to_string(),
+            Err(e) => e.chars().take(110).map(|c| if c.is_ascii_digit() { '#' } else { c }).collect(),
+        };
+        *stats.entry(k).or_default() += 1;
+    }
+    if verbose {
+        for (k, n) in stats {
+            eprintln!("{n:6}  {k}");
+        }
+    }
+}
+
+#[test]
+fn broken_models_fail_cleanly() {
+    fuzz(0, 150, false);
+}
+
+#[test]
+#[ignore = "long: OCAK_FUZZ_SEED, OCAK_FUZZ_ITERS"]
+fn fuzz_broken_models() {
+    let v = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    fuzz(v("OCAK_FUZZ_SEED", 1000), v("OCAK_FUZZ_ITERS", 5000), true);
+}
