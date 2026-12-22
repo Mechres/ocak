@@ -930,14 +930,30 @@ impl<'a> Recorder<'a> {
             && head_dim <= 512
             && head_dim.is_multiple_of(2)
             && n_heads.is_multiple_of(n_kv_heads.max(1))
-            && (1..=32).contains(&group)
+            && (head_dim == 512 && self.ctx.pipelines.attention_prefill_512q_f2.is_some()
+                || self.ctx.pipelines.attention_prefill_512.is_some())
+            && (1..=self.prefill_rows(head_dim)).contains(&group)
+    }
+
+    /// Query rows per `attention_prefill` workgroup: 256 / 128 for the head_dim-128 / 256 register builds, 64 for the
+    /// head_dim-512 one, else what the shared-memory build has.
+    fn prefill_rows(&self, head_dim: u32) -> u32 {
+        let p = &self.ctx.pipelines;
+        match head_dim {
+            128 if p.attention_prefill_128q_f2.is_some() => 256,
+            256 if p.attention_prefill_256q_f2.is_some() => 128,
+            512 if p.attention_prefill_512q_f2.is_some() => 64,
+            0..=128 => 64,
+            129..=256 if p.attention_prefill_256_f2.is_some() => 64,
+            129..=256 => p.attention_prefill_256_rows,
+            _ => 32,
+        }
     }
 
     /// Flash-style causal prefill attention (attention_prefill.comp) for queries at pos..pos+batch:
     /// each workgroup stages K/V tiles once for group * (rows / group) query rows of one KV head.
-    /// Falls back to `attention_batch` when head_dim > 512 or the GQA group exceeds the row count (64; 256 / 128 for
-    /// the head_dim-128 / 256 register builds; 32 for head_dim 257..=511 and when the head_dim-512 register build is
-    /// missing).
+    /// Falls back to `attention_batch` when head_dim > 512, the GQA group exceeds the row count (`prefill_rows`) or
+    /// no build fits the device's shared memory.
     pub fn attention_prefill(
         &mut self,
         q: &Buffer,
@@ -956,66 +972,31 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         let group = n_heads / n_kv_heads.max(1);
-        // Query rows per workgroup: 256 / 128 for the head_dim-128 / 256 register builds, 32 for the 512-wide
-        // shared-memory build, else 64.
-        let q256 = head_dim == 256 && self.ctx.pipelines.attention_prefill_256q_f2.is_some();
-        let q512 = head_dim == 512 && self.ctx.pipelines.attention_prefill_512q_f2.is_some();
-        let q128 = head_dim == 128 && self.ctx.pipelines.attention_prefill_128q_f2.is_some();
-        let rows = if q256 {
-            128
-        } else if q128 {
-            256
-        } else if head_dim > 256 && !q512 {
-            32
-        } else {
-            64
-        };
+        let rows = self.prefill_rows(head_dim);
+        let p = &self.ctx.pipelines;
+        // The register-resident (`QREG`) builds are compiled for head_dim 128 / 256 / 512 exactly.
         let pipe = match head_dim {
-            // The register-resident (`QREG`) builds are compiled for head_dim 128 / 256 exactly.
-            0..=128 => self
-                .ctx
-                .pipelines
+            0..=128 => p
                 .attention_prefill_128q_f2
                 .as_ref()
                 .filter(|_| head_dim == 128)
-                .or(self.ctx.pipelines.attention_prefill_128_f2.as_ref())
-                .unwrap_or(&self.ctx.pipelines.attention_prefill_128),
-            129..=256 => self
-                .ctx
-                .pipelines
+                .or(p.attention_prefill_128_f2.as_ref())
+                .or(Some(&p.attention_prefill_128)),
+            129..=256 => p
                 .attention_prefill_256q_f2
                 .as_ref()
                 .filter(|_| head_dim == 256)
-                .or(self.ctx.pipelines.attention_prefill_256_f2.as_ref())
-                .unwrap_or(&self.ctx.pipelines.attention_prefill_256),
-            257..=512 if attn_prefill_512_enabled() => self
-                .ctx
-                .pipelines
+                .or(p.attention_prefill_256_f2.as_ref())
+                .or(Some(&p.attention_prefill_256)),
+            257..=512 if attn_prefill_512_enabled() => p
                 .attention_prefill_512q_f2
                 .as_ref()
-                .filter(|_| q512)
-                .unwrap_or(&self.ctx.pipelines.attention_prefill_512),
-            _ => {
-                self.attention_batch(
-                    q,
-                    q_off,
-                    kv,
-                    layer_kv_off,
-                    page_table,
-                    pt_off,
-                    out,
-                    out_off,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    pos,
-                    sliding_window,
-                    batch,
-                );
-                return;
-            }
+                .filter(|_| head_dim == 512)
+                .or(p.attention_prefill_512.as_ref()),
+            _ => None,
         };
-        if group == 0 || group > rows || !n_heads.is_multiple_of(n_kv_heads) || !head_dim.is_multiple_of(2) {
+        let shape_ok = group != 0 && group <= rows && n_heads.is_multiple_of(n_kv_heads) && head_dim.is_multiple_of(2);
+        let Some(pipe) = pipe.filter(|_| shape_ok) else {
             self.attention_batch(
                 q,
                 q_off,
@@ -1033,7 +1014,7 @@ impl<'a> Recorder<'a> {
                 batch,
             );
             return;
-        }
+        };
         let has_sinks = self.attn_sinks.is_some() as u32;
         let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
         let pc = [

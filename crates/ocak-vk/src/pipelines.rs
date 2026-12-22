@@ -15,6 +15,12 @@ macro_rules! kv_spv {
     };
 }
 
+/// Shared memory of the `attention_prefill` builds, in bytes: `4 * ((R + 2 BK) * (HDMAX / 2 + 1) + R * (BK + 1))`.
+/// Running a shader above the device's `maxComputeSharedMemorySize` is undefined (NVIDIA: 48 KB, AMD: 64 KB).
+const PREFILL_256_SHARED: u32 = 53_888;
+const PREFILL_256_48K_SHARED: u32 = 43_584;
+const PREFILL_512_SHARED: u32 = 50_496;
+
 pub(crate) struct PipelineBundle {
     pub(crate) name: &'static str,
     pub(crate) layout: vk::PipelineLayout,
@@ -176,8 +182,12 @@ pub(crate) struct Pipelines {
     pub(crate) mla_mha_prefill_256: Option<PipelineBundle>,
     pub(crate) mla_unpack_latent: PipelineBundle,
     pub(crate) attention_prefill_128: PipelineBundle,
+    /// Shared-memory build for head_dim 129..=256, sized to the device's shared memory, and its query rows per
+    /// workgroup.
     pub(crate) attention_prefill_256: PipelineBundle,
-    pub(crate) attention_prefill_512: PipelineBundle,
+    pub(crate) attention_prefill_256_rows: u32,
+    /// Shared-memory build for head_dim 257..=512; `None` when the device has too little.
+    pub(crate) attention_prefill_512: Option<PipelineBundle>,
     pub(crate) attention_prefill_128_f2: Option<PipelineBundle>,
     pub(crate) attention_prefill_256_f2: Option<PipelineBundle>,
     /// Query rows, softmax and P in registers (`QREG`), for head_dim 128 / 256 exactly.
@@ -348,6 +358,7 @@ impl Pipelines {
         .chain(self.inkling_attn_prefill_f2.iter())
         .chain(self.attention_prefill_256_f2.iter())
         .chain(self.attention_prefill_512q_f2.iter())
+        .chain(self.attention_prefill_512.iter())
         .chain(self.attention_prefill_128q_f2.iter())
         .chain(self.attention_prefill_256q_f2.iter())
         .chain(self.qmmqg.iter())
@@ -364,7 +375,6 @@ impl Pipelines {
             &self.inkling_attn_merge,
             &self.attention_prefill_128,
             &self.attention_prefill_256,
-            &self.attention_prefill_512,
             &self.quant_q8,
             &self.quant_q8_256,
             &self.sum_splits,
@@ -469,6 +479,7 @@ impl Pipelines {
         device: &Device,
         use_push_desc: bool,
         has_mixed_dot: bool,
+        shared_max: u32,
         sg: Sg32Policy,
         use_tn16: bool,
         dn16: bool,
@@ -1002,7 +1013,7 @@ impl Pipelines {
             } else {
                 None
             },
-            attention_prefill_256_f2: if has_mixed_dot {
+            attention_prefill_256_f2: if has_mixed_dot && shared_max >= PREFILL_256_SHARED {
                 Some(bp(kv_spv!("attention_prefill_256_f2"), "attention_prefill_256_f2", 5, 52)?)
             } else {
                 None
@@ -1022,8 +1033,19 @@ impl Pipelines {
             } else {
                 None
             },
-            attention_prefill_256: bp(kv_spv!("attention_prefill_256"), "attention_prefill_256", 5, 52)?,
-            attention_prefill_512: bp(kv_spv!("attention_prefill_512"), "attention_prefill_512", 5, 52)?,
+            attention_prefill_256: if shared_max >= PREFILL_256_SHARED {
+                bp(kv_spv!("attention_prefill_256"), "attention_prefill_256", 5, 52)?
+            } else if shared_max >= PREFILL_256_48K_SHARED {
+                bp(kv_spv!("attention_prefill_256_48k"), "attention_prefill_256_48k", 5, 52)?
+            } else {
+                bp(kv_spv!("attention_prefill_256_32k"), "attention_prefill_256_32k", 5, 52)?
+            },
+            attention_prefill_256_rows: if shared_max >= PREFILL_256_48K_SHARED { 64 } else { 32 },
+            attention_prefill_512: if shared_max >= PREFILL_512_SHARED {
+                Some(bp(kv_spv!("attention_prefill_512"), "attention_prefill_512", 5, 52)?)
+            } else {
+                None
+            },
             argmax: bp(include_bytes!(concat!(env!("OUT_DIR"), "/argmax.spv")), "argmax", 3, 24)?,
             sum_splits: bp(include_bytes!(concat!(env!("OUT_DIR"), "/sum_splits.spv")), "sum_splits", 2, 16)?,
             quant_q8: bp(include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8.spv")), "quant_q8", 3, 16)?,

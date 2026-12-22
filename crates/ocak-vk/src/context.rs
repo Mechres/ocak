@@ -702,7 +702,23 @@ impl VkContext {
                 .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), None)
                 .or_else(|_| device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))
                 .unwrap_or(vk::PipelineCache::null());
-            let pipelines = Pipelines::create(&device, use_push_desc, has_mixed_dot, sg_policy, use_tn16, dn16, dn16_pin, cache);
+            // OCAK_VK_SHARED_MAX lowers the reported limit, to run the smaller builds on a device that has more.
+            let shared_max = instance.get_physical_device_properties(phys).limits.max_compute_shared_memory_size;
+            let shared_max = std::env::var("OCAK_VK_SHARED_MAX")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .map_or(shared_max, |v| v.min(shared_max));
+            let pipelines = Pipelines::create(
+                &device,
+                use_push_desc,
+                has_mixed_dot,
+                shared_max,
+                sg_policy,
+                use_tn16,
+                dn16,
+                dn16_pin,
+                cache,
+            );
             if cache != vk::PipelineCache::null() {
                 if let (Ok(data), Some(path)) = (device.get_pipeline_cache_data(cache), cache_path.as_ref()) {
                     if !data.is_empty() && data.len() != initial.len() {

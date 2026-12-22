@@ -1700,6 +1700,9 @@ fn vk_attention_prefill_bench() {
         (32, 8, 128, 24000, 512),
         // Qwen3.5 / Qwen4 full-attention layers (16 heads, 4 KV heads, head_dim 256).
         (16, 4, 256, 12000, 512),
+        (16, 4, 256, 0, 512),
+        // Gemma 4 global layers (E4B).
+        (8, 2, 512, 12000, 512),
     ] {
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);
@@ -1758,7 +1761,7 @@ fn vk_attention_prefill_bench() {
         let maxerr = o1.iter().zip(&o2).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
         let meanerr = o1.iter().zip(&o2).map(|(x, y)| (x - y).abs() as f64).sum::<f64>() / o1.len() as f64;
         eprintln!(
-            "prefill attention pos0={pos0} ntok={ntok}: {:.3} ms  {:.2} TFLOPS  max err {maxerr:.2e} mean err {meanerr:.2e}",
+            "prefill attention hd={hd} pos0={pos0} ntok={ntok}: {:.3} ms  {:.2} TFLOPS  max err {maxerr:.2e} mean err {meanerr:.2e}",
             dt * 1e3,
             flops / dt / 1e12
         );

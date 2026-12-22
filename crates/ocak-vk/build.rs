@@ -172,6 +172,20 @@ fn main() {
             "shaders/attention_prefill.comp",
             &["-DHDMAX=512", "-DR=32u", "-DBK=8u"],
         ),
+        // The two builds above need 53.9 / 50.5 KB of shared memory: fine on AMD (64 KB), over the 48 KB of NVIDIA.
+        // Smaller tiles for such devices (`Pipelines::create` picks by `maxComputeSharedMemorySize`): 43.6 KB,
+        // and 25.9 KB for the 32 KB devices (12k context, RX 6700 XT: 35.7 ms per call -> 48.7 / 58.2). None for
+        // head_dim 512: R = 24 or 16 runs into the GPU watchdog, `attention_batch` takes 160 ms against 116.
+        (
+            "attention_prefill_256_48k",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DBK=8u"],
+        ),
+        (
+            "attention_prefill_256_32k",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DR=32u", "-DBK=8u"],
+        ),
         (
             // Gemma 4 global layers: query rows in registers with 16 lanes per row pair (the per-lane registers of
             // the 256 build), 64 rows x 4 keys: 79.8 -> 14.4 ms per call at 16k tokens (E4B, RX 6700 XT). R = 32
@@ -376,6 +390,8 @@ fn main() {
         "attention_prefill_128",
         "attention_prefill_256",
         "attention_prefill_512",
+        "attention_prefill_256_48k",
+        "attention_prefill_256_32k",
         "attention_prefill_512q_f2",
         "attention_prefill_128_f2",
         "attention_prefill_256_f2",
