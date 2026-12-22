@@ -3001,8 +3001,6 @@ impl Qwen4VkExec {
                 let e = self.cpu.begin_input(inp.hist_tok, row.pos, inp.rope);
                 self.cpu.swap_state(&mut set.cpu);
                 ple_embs.push(e?);
-            } else {
-                ple_embs.push(self.cpu.begin_input(inp.hist_tok, pos0 + i, inp.rope)?);
             }
             if inp.emb.len() != n {
                 return Err(EngineError::Unsupported("input embedding width does not match the model".into()));
@@ -3017,13 +3015,25 @@ impl Qwen4VkExec {
         self.chunk_rope0 = first;
         self.chunk_mrope = tokens.iter().enumerate().any(|(i, t)| t.rope != [(first + i as i64) as i32; 3]);
         let triples: Vec<i32> = tokens.iter().flat_map(|t| t.rope).collect();
+        // Prefill computes the PLE embeddings of the whole chunk in one parallel pass: the n-gram table reads are
+        // random and dominated by their latency, so overlapping all tokens beats one parallel region per token.
+        let batch_pe: Option<Vec<f32>> = if multi {
+            None
+        } else {
+            let hist: Vec<(u32, [i32; 3])> = tokens.iter().map(|inp| (inp.hist_tok, inp.rope)).collect();
+            self.cpu.begin_inputs_batch(&hist, pos0)?
+        };
         laps[0] = t_start.elapsed().as_secs_f64(); // CPU: PLE gather, embeddings
                                                    // Decode-sized chunks put their small inputs into the same command buffer; prefill chunks upload them first.
         let small = bt <= 4;
         let mut pe: Vec<f32> = Vec::new();
         if self.ple_layer.is_some() {
-            for e in &ple_embs {
-                pe.extend_from_slice(e.as_deref().unwrap_or(&[]));
+            if let Some(flat) = batch_pe {
+                pe = flat;
+            } else {
+                for e in &ple_embs {
+                    pe.extend_from_slice(e.as_deref().unwrap_or(&[]));
+                }
             }
         }
         if !small {
