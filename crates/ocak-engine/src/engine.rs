@@ -1068,6 +1068,48 @@ impl NativeEngine {
         Ok(logits)
     }
 
+    /// Evaluates `tokens` once and calls `f(pos, logits)` after each of the `steps` tokens from every depth in `depths`
+    /// (ascending): the prediction for `tokens[pos + 1]` with `pos + 1` tokens of context.
+    pub fn eval_at_depths(
+        &mut self,
+        tokens: &[u32],
+        depths: &[usize],
+        steps: usize,
+        f: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        self.scratch_eval(|e| {
+            e.exec.reset_recurrent()?;
+            let _ = e.exec.set_rope_delta(0);
+            let pages = e.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
+            let mut at = 0;
+            let mut run = || -> Result<(), EngineError> {
+                for &d in depths {
+                    if d > at {
+                        let out = Out {
+                            logits: false,
+                            hidden: false,
+                        };
+                        e.exec.forward_batch(&tokens[at..d], at, &pages, out)?;
+                        at = d;
+                    }
+                    for _ in 0..steps.min(tokens.len().saturating_sub(at + 1)) {
+                        let out = Out {
+                            logits: true,
+                            hidden: false,
+                        };
+                        e.exec.forward(tokens[at], at, &pages, out)?;
+                        f(at, e.exec.logits());
+                        at += 1;
+                    }
+                }
+                Ok(())
+            };
+            let r = run();
+            e.pager.release(&pages);
+            r
+        })
+    }
+
     /// Mean-pooled, L2-normalized hidden state of `text`, plus the number of tokens it ran.
     pub fn embed_text(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
         self.scratch_eval(|e| e.embed_text_inner(text))
@@ -4523,6 +4565,9 @@ pub(crate) struct MemPlan {
     pub kv_bytes: u64,
 }
 
+/// The plan for `req_ctx` tokens. The experts kept in host memory are first chosen by a fixed reserve
+/// (`choose_n_cpu_moe`); when the requested context does not fit next to them, more layers' experts move out, up to
+/// three quarters of the MoE layers (a card with nearly all of them outside ran into the GPU watchdog).
 pub(crate) fn plan_memory(
     g: &GgufFile,
     cfg: &ModelConfig,
@@ -4532,9 +4577,47 @@ pub(crate) fn plan_memory(
     free_vram: Option<u64>,
     log: bool,
 ) -> Result<MemPlan, EngineError> {
+    let n0 = choose_n_cpu_moe(g, &cfg.arch, backend, free_vram, log);
+    let plan = |n: usize, log: bool| plan_memory_with(g, cfg, backend, req_ctx, kv_pages, free_vram, n, log);
+    let base = plan(n0, false)?;
+    let want = req_ctx.min(cfg.n_ctx_train.max(2048));
+    let pinned = std::env::var_os("OCAK_N_CPU_MOE").is_some();
+    let most = moe_layer_count(g, &cfg.arch) * 3 / 4;
+    let (mut best, mut ctx) = (n0, base.max_ctx);
+    if !pinned && base.max_ctx < want && matches!(backend, BackendKind::Vulkan | BackendKind::Hip) && base.page_bytes > 0 {
+        for n in n0 + 1..=most {
+            let c = plan(n, false)?.max_ctx;
+            if c > ctx {
+                (best, ctx) = (n, c);
+            }
+            if ctx >= want {
+                break;
+            }
+        }
+    }
+    if best != n0 {
+        note!(
+            log,
+            "ocak: a {ctx}-token context needs the experts of {best} layers in host memory instead of {n0} ({} tokens fit with those): slower, a smaller --max-ctx keeps more in VRAM",
+            base.max_ctx
+        );
+    }
+    plan(best, log)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_memory_with(
+    g: &GgufFile,
+    cfg: &ModelConfig,
+    backend: BackendKind,
+    req_ctx: usize,
+    kv_pages: usize,
+    free_vram: Option<u64>,
+    n_cpu_moe: usize,
+    log: bool,
+) -> Result<MemPlan, EngineError> {
     let spec = cfg.spec();
     let mut max_ctx = req_ctx.min(cfg.n_ctx_train.max(2048));
-    let n_cpu_moe = choose_n_cpu_moe(g, &cfg.arch, backend, free_vram, log);
     let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(g, &cfg.arch, n_cpu_moe));
     // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
     let generic = !spec.custom_exec;
@@ -4783,16 +4866,7 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
         return fixed;
     }
     let reserve = spec.moe_vram_reserve_mb << 20;
-    let n_layers = if arch == "inkling2_loop" {
-        g.arch_u64("block_count").unwrap_or(0) as usize
-    } else {
-        (0..512)
-            .filter(|i| {
-                g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some()
-                    || g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight")).is_some()
-            })
-            .count()
-    };
+    let n_layers = moe_layer_count(g, arch);
     // Only HIP and Vulkan place experts on the device.
     if n_layers == 0 || matches!(backend, BackendKind::CpuAvx2) {
         return fixed;
@@ -4811,6 +4885,21 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
         );
     }
     n
+}
+
+/// Layers with routed experts that `offloaded_expert_bytes` can move (0 for models that place experts themselves).
+fn moe_layer_count(g: &GgufFile, arch: &str) -> usize {
+    if crate::arch::arch_spec(arch).is_none_or(|s| s.moe_vram_reserve_mb == 0) {
+        return 0;
+    }
+    if arch == "inkling2_loop" {
+        return g.arch_u64("block_count").unwrap_or(0) as usize;
+    }
+    (0..512)
+        .filter(|i| {
+            g.tensor(&format!("blk.{i}.ffn_gate_exps.weight")).is_some() || g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight")).is_some()
+        })
+        .count()
 }
 
 /// Free VRAM at load, for expert placement and the KV budget: the amdgpu telemetry, else (other Vulkan GPUs, Windows) the selected device's

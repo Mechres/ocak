@@ -102,6 +102,25 @@ enum Cmd {
         #[arg(long, default_value_t = 4096)]
         max_ctx: usize,
     },
+    /// Top predictions for consecutive tokens at several depths of a long text (JSON), for checking long-context quality
+    /// against another engine or KV cache layout: see scripts/depth_compare.py
+    DepthProbe {
+        /// vk (default), hip or cpu
+        #[arg(long, default_value = "vk")]
+        backend: String,
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        prompt_file: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Context lengths (tokens) to look at
+        #[arg(long, value_delimiter = ',', default_value = "1000,4000,16000")]
+        depths: Vec<usize>,
+        /// Consecutive tokens at each depth
+        #[arg(long, default_value_t = 64)]
+        steps: usize,
+    },
     /// Compare native Vulkan & CPU AVX2 logits against libllama.so C oracle
     ParityTest {
         #[arg(long)]
@@ -680,6 +699,53 @@ async fn async_main(cli: Cli) -> Result<()> {
                 println!("prefix {k} tokens: top-3 {}", top_k_str(&l, &eng.tokenizer, 3));
             }
             std::fs::write(&out, bytes)?;
+        }
+        Cmd::DepthProbe {
+            backend,
+            model,
+            prompt_file,
+            out,
+            mut depths,
+            steps,
+        } => {
+            let text = std::fs::read_to_string(&prompt_file)?;
+            let bk = match backend.as_str() {
+                "hip" => BackendKind::Hip,
+                "vk" | "vulkan" => BackendKind::Vulkan,
+                "cpu" => BackendKind::CpuAvx2,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
+            };
+            depths.sort_unstable();
+            let need = depths.last().copied().unwrap_or(0) + steps + 1;
+            let max_ctx = (need + 64).next_multiple_of(256);
+            let mut eng = NativeEngine::load(
+                &model,
+                EngineOptions {
+                    backend: bk,
+                    max_ctx,
+                    kv_pages: max_ctx / 16 + 8,
+                },
+            )?;
+            let mut tokens = eng.tokenizer.encode(&text, true, false);
+            anyhow::ensure!(tokens.len() >= need, "the text has {} tokens, {need} needed", tokens.len());
+            tokens.truncate(need);
+            let mut probes = Vec::new();
+            let next = tokens.clone();
+            eng.eval_at_depths(&tokens, &depths, steps, &mut |pos, l| {
+                let max = l.iter().copied().fold(f32::MIN, f32::max) as f64;
+                let z = max + l.iter().map(|&v| (v as f64 - max).exp()).sum::<f64>().ln();
+                let mut ids: Vec<u32> = (0..l.len() as u32).collect();
+                let k = 200.min(ids.len() - 1);
+                ids.select_nth_unstable_by(k, |&a, &b| l[b as usize].total_cmp(&l[a as usize]));
+                ids.truncate(k);
+                ids.sort_by(|&a, &b| l[b as usize].total_cmp(&l[a as usize]));
+                let top: Vec<_> = ids.iter().map(|&i| (i, l[i as usize] as f64 - z)).collect();
+                probes.push(serde_json::json!({ "pos": pos, "nll": z - l[next[pos + 1] as usize] as f64, "top": top }));
+            })?;
+            std::fs::write(
+                &out,
+                serde_json::to_vec(&serde_json::json!({ "tokens": tokens, "probes": probes }))?,
+            )?;
         }
         Cmd::MtpTest { model, prompt } => {
             let gf = std::sync::Arc::new(ocak_gguf::GgufFile::open(&model)?);
