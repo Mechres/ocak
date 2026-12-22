@@ -19,6 +19,7 @@ cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments \
   -A clippy::needless_range_loop -A clippy::type_complexity -D warnings
 RUSTFLAGS="-D warnings" cargo check --workspace --no-default-features
 cargo test --workspace --exclude ocak-vk --exclude ocak-server
+cargo test -p ocak-vk --lib -- shader_limits
 cargo test -p ocak-server --lib loopback
 ```
 

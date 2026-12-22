@@ -8,6 +8,8 @@ mod profile;
 mod recorder;
 mod select;
 #[cfg(test)]
+mod shader_limits;
+#[cfg(test)]
 mod tests;
 mod wtype;
 

@@ -97,6 +97,10 @@ cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments \
   -A clippy::needless_range_loop -A clippy::type_complexity -D warnings
 ```
 
+`cargo test -p ocak-vk --lib -- shader_limits` reads the compiled shaders and fails when one needs more shared memory
+than 32 KB without being listed as having a smaller build (AMD allows 64 KB, NVIDIA 48 KB, and drivers do not report
+it). Run the GPU tests with `OCAK_NO_FDOT2=1 OCAK_VK_SHARED_MAX=49152` (or `32768`) to use the builds other GPUs get.
+
 `.github/workflows/audit.yml` runs `cargo audit` when the dependencies change and every Monday. Release packages include
 `THIRD-PARTY-LICENSES.txt`, written by `ci/third_party_licenses.py`.
 

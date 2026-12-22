@@ -152,6 +152,9 @@ fn main() {
         ("attention_bidir_64", "shaders/attention_bidir.comp", &["-DHD=64"]),
         ("attention_bidir_72", "shaders/attention_bidir.comp", &["-DHD=72"]),
         ("attention_bidir_96", "shaders/attention_bidir.comp", &["-DHD=96"]),
+        // Builds for devices with 32 KB of shared memory (the regular ones need 34.3 / 32.5 KB).
+        ("attention_bidir_96_32k", "shaders/attention_bidir.comp", &["-DHD=96", "-DNO_QS"]),
+        ("inkling_attn_split_32k", "shaders/inkling_attn_split.comp", &["-DSM32K"]),
         ("attention_split_gqa4", "shaders/attention_split_gqa.comp", &["-DGMAX=4u"]),
         // head_dim <= 128: one data word per lane, half the query / accumulator registers (more waves per SIMD).
         (

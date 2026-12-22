@@ -3837,3 +3837,42 @@ fn vk_copy_queue_bench() {
     }
     eprintln!("copy queue: {:.1} GB/s", bytes as f64 / best / 1e9);
 }
+
+/// Bidirectional vision attention of every head width against a CPU softmax. Run it with OCAK_VK_SHARED_MAX=32768 too
+/// (head_dim 96 has a smaller build there).
+#[test]
+fn vk_attention_bidir_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(77);
+    for hd in [64usize, 72, 96] {
+        let (n, nh) = (150usize, 4usize);
+        let d = nh * hd;
+        let qkv: Vec<f32> = (0..n * 3 * d).map(|_| rng.f()).collect();
+        let bi = c.create_device_buffer((qkv.len() * 4) as u64).unwrap();
+        let bo = c.create_device_buffer((n * d * 4) as u64).unwrap();
+        c.upload(&bi, 0, bytemuck::cast_slice(&qkv)).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut rec = c.begin();
+        rec.attention_bidir(&bi, &bo, n as u32, nh as u32, hd as u32, d as u32, scale);
+        rec.finish_and_wait().unwrap();
+        let mut got = vec![0f32; n * d];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
+        for r in 0..n {
+            for h in 0..nh {
+                let q = &qkv[r * 3 * d + h * hd..][..hd];
+                let p: Vec<f32> = (0..n)
+                    .map(|t| {
+                        let k = &qkv[t * 3 * d + d + h * hd..][..hd];
+                        (q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale).exp()
+                    })
+                    .collect();
+                let z: f32 = p.iter().sum();
+                for j in 0..hd {
+                    let want = (0..n).map(|t| p[t] * qkv[t * 3 * d + 2 * d + h * hd + j]).sum::<f32>() / z;
+                    let err = (got[r * d + h * hd + j] - want).abs();
+                    assert!(err < 1e-4, "hd={hd} row={r} head={h} dim={j}: err {err}");
+                }
+            }
+        }
+    }
+}

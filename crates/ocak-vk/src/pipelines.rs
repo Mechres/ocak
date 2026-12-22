@@ -21,6 +21,21 @@ const PREFILL_256_SHARED: u32 = 53_888;
 const PREFILL_256_48K_SHARED: u32 = 43_584;
 const PREFILL_512_SHARED: u32 = 50_496;
 
+const BIDIR_96_SHARED: u32 = 35_136;
+const INKLING_SPLIT_SHARED: u32 = 33_280;
+
+/// The modules above 32 KB of shared memory, the least any supported device is expected to have, with their size.
+/// `Pipelines::create` must replace each on devices that have less (checked by `shader_limits`).
+#[cfg(test)]
+pub(crate) const OVER_32K: &[(&str, u32)] = &[
+    ("attention_prefill_256", PREFILL_256_SHARED),
+    ("attention_prefill_256_f2", PREFILL_256_SHARED),
+    ("attention_prefill_256_48k", PREFILL_256_48K_SHARED),
+    ("attention_prefill_512", PREFILL_512_SHARED),
+    ("attention_bidir_96", BIDIR_96_SHARED),
+    ("inkling_attn_split", INKLING_SPLIT_SHARED),
+];
+
 pub(crate) struct PipelineBundle {
     pub(crate) name: &'static str,
     pub(crate) layout: vk::PipelineLayout,
@@ -736,12 +751,21 @@ impl Pipelines {
                 2,
                 36,
             )?,
-            attention_bidir_96: bp(
-                include_bytes!(concat!(env!("OUT_DIR"), "/attention_bidir_96.spv")),
-                "attention_bidir_96",
-                2,
-                36,
-            )?,
+            attention_bidir_96: if shared_max >= BIDIR_96_SHARED {
+                bp(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/attention_bidir_96.spv")),
+                    "attention_bidir_96",
+                    2,
+                    36,
+                )?
+            } else {
+                bp(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/attention_bidir_96_32k.spv")),
+                    "attention_bidir_96_32k",
+                    2,
+                    36,
+                )?
+            },
             dflash2_conv: bp(include_bytes!(concat!(env!("OUT_DIR"), "/dflash2_conv.spv")), "dflash2_conv", 4, 24)?,
             dflash_attn: bp(include_bytes!(concat!(env!("OUT_DIR"), "/dflash_attn.spv")), "dflash_attn", 6, 32)?,
             dflash_topk16: bp(
@@ -949,12 +973,21 @@ impl Pipelines {
                 4,
                 24,
             )?,
-            inkling_attn_split: bp(
-                include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn_split.spv")),
-                "inkling_attn_split",
-                9,
-                68,
-            )?,
+            inkling_attn_split: if shared_max >= INKLING_SPLIT_SHARED {
+                bp(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn_split.spv")),
+                    "inkling_attn_split",
+                    9,
+                    68,
+                )?
+            } else {
+                bp(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn_split_32k.spv")),
+                    "inkling_attn_split_32k",
+                    9,
+                    68,
+                )?
+            },
             inkling_attn_merge: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn_merge.spv")),
                 "inkling_attn_merge",

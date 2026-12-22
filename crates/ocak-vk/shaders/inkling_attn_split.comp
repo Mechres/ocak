@@ -41,8 +41,12 @@ layout(push_constant) uniform PC {
     uint part_off;
 } pc;
 
+// SM32K (devices with 32 KB of shared memory): (m, l) pass through sm_acc first and stay in registers, instead of
+// taking 512 bytes next to it. Same arithmetic.
+#ifndef SM32K
 shared float sm_m[16 * GMAX];
 shared float sm_l[16 * GMAX];
+#endif
 shared float sm_acc[16 * GMAX * HD];
 
 void main() {
@@ -123,11 +127,38 @@ void main() {
     }
 
     // Merge the 16 groups' states, then write this split's (m, l, acc) per head.
+#ifdef SM32K
+    if (sub == 0u) {
+        for (uint g = 0u; g < GMAX; g++) {
+            sm_acc[2u * (grp * GMAX + g)] = m[g];
+            sm_acc[2u * (grp * GMAX + g) + 1u] = l[g];
+        }
+    }
+    barrier();
+    // Lane tid merges dims tid and tid + 256: heads tid / HD and tid / HD + 2.
+    float gm[2][16];
+    float gl[2][16];
+    for (uint n = 0u; n < 2u; n++) {
+        for (uint q2 = 0u; q2 < 16u; q2++) {
+            uint i = 2u * (q2 * GMAX + tid / HD + 2u * n);
+            gm[n][q2] = sm_acc[i];
+            gl[n][q2] = sm_acc[i + 1u];
+        }
+    }
+    barrier();
+    #define SM_M(q2, g) gm[(g) >> 1][q2]
+    #define SM_L(q2, g) gl[(g) >> 1][q2]
+#else
+    #define SM_M(q2, g) sm_m[(q2) * GMAX + (g)]
+    #define SM_L(q2, g) sm_l[(q2) * GMAX + (g)]
+#endif
     for (uint g = 0u; g < GMAX; g++) {
+#ifndef SM32K
         if (sub == 0u) {
             sm_m[grp * GMAX + g] = m[g];
             sm_l[grp * GMAX + g] = l[g];
         }
+#endif
         for (uint j = 0u; j < 4u; j++) {
             uint d = sub * 8u + 2u * j;
             sm_acc[(grp * GMAX + g) * HD + d] = acc[g][j].x;
@@ -139,13 +170,13 @@ void main() {
         uint g = i / HD;
         uint d = i % HD;
         float M = -3.0e38;
-        for (uint q2 = 0u; q2 < 16u; q2++) M = max(M, sm_m[q2 * GMAX + g]);
+        for (uint q2 = 0u; q2 < 16u; q2++) M = max(M, SM_M(q2, g));
         float L = 0.0;
         float A = 0.0;
         for (uint q2 = 0u; q2 < 16u; q2++) {
-            float mg = sm_m[q2 * GMAX + g];
+            float mg = SM_M(q2, g);
             float w = (mg > -1.0e38) ? exp(mg - M) : 0.0;
-            L += sm_l[q2 * GMAX + g] * w;
+            L += SM_L(q2, g) * w;
             A += sm_acc[(q2 * GMAX + g) * HD + d] * w;
         }
         uint h = kvh * group + g;
