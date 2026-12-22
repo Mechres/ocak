@@ -3499,7 +3499,14 @@ impl Qwen4VkExec {
             } else if !small && il > 0 && il % split_every == 0 {
                 // A full prefill chunk is one long GPU job; amdgpu kills jobs that run past its hang timeout (2 s by
                 // default), which a 2048-token chunk deep into a long prompt can reach on mid-range cards (issue #8).
-                rec.split().map_err(be)?;
+                if rec.can_split() {
+                    rec.split().map_err(be)?;
+                } else {
+                    // Profiling, or a driver without push descriptors.
+                    rec.finish_and_wait().map_err(be)?;
+                    rec = ctx.try_begin().map_err(be)?;
+                    rec.set_defer_barriers(defer_barriers());
+                }
             }
             if pending_cpu {
                 rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
