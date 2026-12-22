@@ -288,10 +288,8 @@ impl NemoChonkVkExec {
         let output = upload_weight(&ctx, &g, req_t(&g, "output.weight")?, false)?;
 
         // Allocate KV caches (8 MQA layers x 1 KV head x 256 dim -> very small) and GDP states first.
-        // 4 * head_dim bytes/pos safely covers both F16 (2*2*hd) and Q8/Q4 KV layouts.
         let n_pages = max_ctx.div_ceil(PAGE_TOKENS);
-        let kv_per_pos = (4 * cfg.head_dim) as u64;
-        let kv_bytes = (n_pages * PAGE_TOKENS) as u64 * kv_per_pos;
+        let kv_bytes = (n_pages * ocak_vk::kv_page_words(1, cfg.head_dim)) as u64 * 4;
         let mut kv_caches = Vec::with_capacity(cfg.n_mqa_layers());
         for _ in 0..cfg.n_mqa_layers() {
             kv_caches.push(

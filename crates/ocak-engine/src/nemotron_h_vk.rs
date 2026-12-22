@@ -198,8 +198,8 @@ impl NemotronHVkExec {
             if cfg.kinds[i] == NhKind::Attn {
                 let kvd = cfg.head_count_kv[i] * cfg.head_dim;
                 kvd_max = kvd_max.max(kvd);
-                // 4 bytes per K+V element pair covers the F16 layout and the quantized ones.
-                kv_caches.push(mk_dev((n_pages * PAGE_TOKENS * 4 * kvd) as u64)?);
+                let words = n_pages * ocak_vk::kv_page_words(cfg.head_count_kv[i], cfg.head_dim);
+                kv_caches.push(mk_dev(words as u64 * 4)?);
             }
         }
 
