@@ -433,19 +433,29 @@ impl<'a> Recorder<'a> {
             self.ctx.drain_async(&mut self.exec);
             let n = self.exec.q_names.len();
             if n > 0 {
-                let mut ts = vec![0u64; 2 * n];
-                self.ctx.device.get_query_pool_results(
+                // (time, available): the fence has signalled, so a query that is not available now never will be (waiting
+                // for it hangs); its dispatch is left out.
+                let mut ts = vec![[0u64; 2]; 2 * n];
+                match self.ctx.device.get_query_pool_results(
                     self.exec.qpool,
                     0,
                     &mut ts,
-                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                )?;
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+                ) {
+                    Ok(()) | Err(vk::Result::NOT_READY) => {}
+                    Err(e) => return Err(e.into()),
+                }
                 let mut prof = GPU_PROF.lock().unwrap();
                 let prof = prof.get_or_insert_with(Default::default);
                 for (i, name) in self.exec.q_names.iter().enumerate() {
+                    let (t0, t1) = (ts[2 * i], ts[2 * i + 1]);
+                    if t0[1] == 0 || t1[1] == 0 {
+                        prof.entry("(no timestamp)").or_insert((0, 0.0)).0 += 1;
+                        continue;
+                    }
                     let e = prof.entry(name).or_insert((0, 0.0));
                     e.0 += 1;
-                    e.1 += ts[2 * i + 1].saturating_sub(ts[2 * i]) as f64 * self.ctx.ts_period_ns;
+                    e.1 += t1[0].saturating_sub(t0[0]) as f64 * self.ctx.ts_period_ns;
                 }
             }
         }
