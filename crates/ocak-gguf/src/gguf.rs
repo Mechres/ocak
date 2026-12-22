@@ -1,5 +1,5 @@
 use crate::quant::GgmlType;
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapMut};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,9 @@ pub enum GgufError {
     Io(#[from] std::io::Error),
     #[error("bad GGUF: {0}")]
     Bad(String),
+    /// The bytes end inside the header: a damaged file, or (`read_header`) not enough of it read yet.
+    #[error("bad GGUF: truncated")]
+    Truncated,
 }
 
 type R<T> = Result<T, GgufError>;
@@ -130,7 +133,9 @@ pub struct GgufFile {
 
 struct Shard {
     path: PathBuf,
+    /// The whole file; a placeholder when only the header is known (`GgufFile::from_headers`).
     mmap: Mmap,
+    file_len: u64,
     /// Where this part's data section starts in the file.
     data_offset: u64,
     /// Where it starts in the virtual data space of the whole model.
@@ -140,6 +145,7 @@ struct Shard {
 /// One file's header, parsed.
 struct Parsed {
     mmap: Mmap,
+    file_len: u64,
     version: u32,
     alignment: u64,
     data_offset: u64,
@@ -213,7 +219,7 @@ struct Cur<'a> {
 impl<'a> Cur<'a> {
     fn take(&mut self, n: usize) -> R<&'a [u8]> {
         if self.p.checked_add(n).is_none_or(|e| e > self.b.len()) {
-            return Err(GgufError::Bad("truncated".into()));
+            return Err(GgufError::Truncated);
         }
         let s = &self.b[self.p..self.p + n];
         self.p += n;
@@ -233,7 +239,7 @@ impl<'a> Cur<'a> {
     }
     fn string(&mut self) -> R<String> {
         let n = self.u64()? as usize;
-        if n > 256 << 20 || n > self.b.len().saturating_sub(self.p) {
+        if n > 256 << 20 {
             return Err(GgufError::Bad("string too long".into()));
         }
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
@@ -262,8 +268,11 @@ impl<'a> Cur<'a> {
         let et = self.u32()?;
         let n = self.u64()? as usize;
         let rem = self.b.len().saturating_sub(self.p);
-        if n > 64_000_000 || n > rem {
+        if n > 64_000_000 {
             return Err(GgufError::Bad("array too large".into()));
+        }
+        if n > rem {
+            return Err(GgufError::Truncated);
         }
         Ok(Value::Array(match et {
             8 => ArrayValue::Strings((0..n).map(|_| self.string()).collect::<R<_>>()?),
@@ -300,52 +309,99 @@ impl GgufFile {
                 )));
             }
         }
+        let mut parts = vec![(path, first)];
+        for (i, f) in files.into_iter().enumerate().skip(1) {
+            let part = read_one(&f).map_err(|e| match e {
+                GgufError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                    GgufError::Bad(format!("part {} of the split model is missing: {}", i + 1, f.display()))
+                }
+                other => other,
+            })?;
+            parts.push((f, part));
+        }
+        Self::assemble(parts)
+    }
+
+    /// A model known only by its header (`read_header`), all parts of a split model in order. Metadata, tensor shapes
+    /// and `file_len` are right, which is what planning a load needs; tensor data is empty.
+    pub fn from_headers(parts: Vec<HeaderPart>) -> R<Self> {
+        Self::assemble(parts.into_iter().map(|p| (p.name, p.parsed)).collect())
+    }
+
+    /// This model's header with the tensors scaled to a `file_len`-byte file: a stand-in for another quantization of
+    /// the same model, for estimates only.
+    pub fn scaled(&self, file_len: u64) -> R<Self> {
+        let ratio = file_len as f64 / self.file_len().max(1) as f64;
+        let mut tensors = self.tensors.clone();
+        for t in &mut tensors {
+            t.n_bytes = (t.n_bytes as f64 * ratio) as u64;
+        }
+        Ok(Self {
+            path: self.path.clone(),
+            version: self.version,
+            alignment: self.alignment,
+            data_offset: self.data_offset,
+            kv: self.kv.clone(),
+            kv_order: self.kv_order.clone(),
+            tensors,
+            index: self.index.clone(),
+            shards: vec![Shard {
+                path: self.path.clone(),
+                mmap: no_data()?,
+                file_len,
+                data_offset: self.data_offset,
+                base: 0,
+            }],
+        })
+    }
+
+    fn assemble(parts: Vec<(PathBuf, Parsed)>) -> R<Self> {
+        let n_parts = parts.len();
+        let mut parts = parts.into_iter();
+        let Some((path, first)) = parts.next() else {
+            return Err(GgufError::Bad("no file".into()));
+        };
         let alignment = first.alignment;
         let mut shards = vec![Shard {
             path: path.clone(),
             data_offset: first.data_offset,
             base: 0,
             mmap: first.mmap,
+            file_len: first.file_len,
         }];
         let (version, data_offset) = (first.version, first.data_offset);
         let (kv, kv_order) = (first.kv, first.kv_order);
         let mut tensors = first.tensors;
-        if files.len() > 1 {
+        if n_parts > 1 {
             // llama.cpp numbers the parts from 0 in `split.no`; the first part also says how many tensors the whole has.
             let expect_count = kv.get("split.count").and_then(|v| v.as_u64());
-            if expect_count != Some(files.len() as u64) {
+            if expect_count != Some(n_parts as u64) {
                 return Err(GgufError::Bad(format!(
-                    "{}: split.count is {:?}, the file name says {}",
+                    "{}: split.count is {:?}, the file name says {n_parts}",
                     path.display(),
                     expect_count,
-                    files.len()
                 )));
             }
-            for (i, f) in files.iter().enumerate().skip(1) {
-                let part = read_one(f).map_err(|e| match e {
-                    GgufError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
-                        GgufError::Bad(format!("part {} of the split model is missing: {}", i + 1, f.display()))
-                    }
-                    other => other,
-                })?;
+            for (i, (f, part)) in parts.enumerate().map(|(i, p)| (i + 1, p)) {
                 if part.kv.get("split.no").and_then(|v| v.as_u64()) != Some(i as u64)
-                    || part.kv.get("split.count").and_then(|v| v.as_u64()) != Some(files.len() as u64)
+                    || part.kv.get("split.count").and_then(|v| v.as_u64()) != Some(n_parts as u64)
                 {
-                    return Err(GgufError::Bad(format!("{}: not part {} of {}", f.display(), i + 1, files.len())));
+                    return Err(GgufError::Bad(format!("{}: not part {} of {}", f.display(), i + 1, n_parts)));
                 }
                 if part.version != version || part.alignment != alignment {
                     return Err(GgufError::Bad(format!("{}: format differs from the first part", f.display())));
                 }
                 let prev = shards.last().unwrap();
-                let prev_len = (prev.mmap.len() as u64).saturating_sub(prev.data_offset);
+                let prev_len = prev.file_len.saturating_sub(prev.data_offset);
                 let base = (prev.base + prev_len).div_ceil(alignment) * alignment;
                 tensors.extend(part.tensors.into_iter().map(|mut t| {
                     t.offset += base;
                     t
                 }));
                 shards.push(Shard {
-                    path: f.clone(),
+                    path: f,
                     mmap: part.mmap,
+                    file_len: part.file_len,
                     data_offset: part.data_offset,
                     base,
                 });
@@ -393,7 +449,47 @@ fn read_one(path: &Path) -> R<Parsed> {
             return Err(GgufError::Bad("not a regular file".into()));
         }
         let mmap = unsafe { Mmap::map(&file)? };
-        let mut c = Cur { b: &mmap, p: 0 };
+        let mut p = parse_header(&mmap, mmap.len() as u64)?;
+        p.mmap = mmap;
+        Ok(p)
+    }
+}
+
+/// An empty mapping for files whose data is not here.
+fn no_data() -> R<Mmap> {
+    Ok(MmapMut::map_anon(1)?.make_read_only()?)
+}
+
+/// The header of one GGUF file whose data is elsewhere (see `read_header`).
+pub struct HeaderPart {
+    name: PathBuf,
+    parsed: Parsed,
+}
+
+/// Longest header `read_header` reads (tokenizers of 250k tokens take about 10 MiB).
+pub const MAX_HEADER_BYTES: usize = 128 << 20;
+
+/// Reads the header of a `file_len`-byte GGUF file called `name` from the start of `r`, no further than needed (rounded
+/// up to a power of two): for remote files, without downloading the weights.
+pub fn read_header(name: impl Into<PathBuf>, file_len: u64, r: &mut dyn std::io::Read) -> R<HeaderPart> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut want = 1usize << 20;
+    loop {
+        let more = (want - buf.len()) as u64;
+        let ended = r.take(more).read_to_end(&mut buf)? < more as usize;
+        match parse_header(&buf, file_len) {
+            Ok(parsed) => return Ok(HeaderPart { name: name.into(), parsed }),
+            Err(GgufError::Truncated) if !ended && want < MAX_HEADER_BYTES => want *= 2,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Parses the header at the start of `b`, the first bytes (or all) of a `file_len`-byte file.
+fn parse_header(b: &[u8], file_len: u64) -> R<Parsed> {
+    {
+        let mut c = Cur { b, p: 0 };
         if c.take(4)? != b"GGUF" {
             return Err(GgufError::Bad("magic".into()));
         }
@@ -403,8 +499,8 @@ fn read_one(path: &Path) -> R<Parsed> {
         }
         let n_tensors = c.u64()? as usize;
         let n_kv = c.u64()? as usize;
-        let rem = c.b.len().saturating_sub(c.p);
-        if n_tensors > 1_000_000 || n_kv > 1_000_000 || n_tensors > rem || n_kv > rem {
+        let rem = file_len.saturating_sub(c.p as u64);
+        if n_tensors > 1_000_000 || n_kv > 1_000_000 || n_tensors as u64 > rem || n_kv as u64 > rem {
             return Err(GgufError::Bad("counts".into()));
         }
         let mut kv = HashMap::new();
@@ -497,12 +593,13 @@ fn read_one(path: &Path) -> R<Parsed> {
                 .checked_add(t.offset)
                 .and_then(|v| v.checked_add(t.n_bytes))
                 .ok_or_else(|| GgufError::Bad(format!("tensor {} offset overflow", t.name)))?;
-            if end > mmap.len() as u64 {
+            if end > file_len {
                 return Err(GgufError::Bad(format!("tensor {} out of bounds", t.name)));
             }
         }
         Ok(Parsed {
-            mmap,
+            mmap: no_data()?,
+            file_len,
             version,
             alignment,
             data_offset,
@@ -624,16 +721,20 @@ impl GgufFile {
         self.index.get(name).map(|&i| &self.tensors[i])
     }
 
+    /// A tensor's bytes; empty when only the header is known (`from_headers`).
     pub fn tensor_data(&self, t: &TensorInfo) -> &[u8] {
         // The part holding the tensor: the last one starting at or before its offset.
         let sh = &self.shards[self.shards.partition_point(|sh| sh.base <= t.offset).saturating_sub(1)];
+        if sh.mmap.len() as u64 != sh.file_len {
+            return &[];
+        }
         let s = (sh.data_offset + t.offset - sh.base) as usize;
         &sh.mmap[s..s + t.n_bytes as usize]
     }
 
     /// Size of the model on disk: all the parts of a split model.
     pub fn file_len(&self) -> u64 {
-        self.shards.iter().map(|sh| sh.mmap.len() as u64).sum()
+        self.shards.iter().map(|sh| sh.file_len).sum()
     }
 
     /// Estimated fraction of the mapped file resident in the page cache (mincore on 256 evenly
@@ -816,6 +917,63 @@ mod tests {
         assert_eq!((t.n_cols(), t.n_rows(), t.row_bytes()), (4, 2, 16));
         assert_eq!(g.tensor_to_f32(t)[7], 7.0);
         let _ = std::fs::remove_file(p);
+    }
+
+    /// A file with `n_tok` tokens and one 8-element F32 tensor "w".
+    fn synthetic(n_tok: u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"GGUF");
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut b, "tokenizer.ggml.tokens");
+        b.extend_from_slice(&9u32.to_le_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&n_tok.to_le_bytes());
+        for i in 0..n_tok {
+            push_str(&mut b, &format!("token{i}"));
+        }
+        push_str(&mut b, "w");
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&8u64.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.resize(b.len().next_multiple_of(32) + 32, 0);
+        b
+    }
+
+    #[test]
+    fn header_only_reads_as_little_as_it_needs() {
+        // About 3.5 MiB of tokens: the first reads end inside the array and must ask for more, not fail.
+        let mut b = synthetic(200_000);
+        let full = b.len() as u64 + (64 << 20);
+        b.resize(full as usize, 0);
+        let mut r = std::io::Cursor::new(&b);
+        let h = read_header("m.gguf", full, &mut r).unwrap();
+        assert!(r.position() <= 4 << 20, "read {} bytes", r.position());
+        let g = GgufFile::from_headers(vec![h]).unwrap();
+        assert_eq!((g.file_len(), g.strings("tokenizer.ggml.tokens").unwrap().len()), (full, 200_000));
+        let t = g.tensor("w").unwrap();
+        assert_eq!(t.n_bytes, 32);
+        assert!(
+            g.tensor_data(t).is_empty() && g.try_tensor_to_f32(t).is_err(),
+            "no data, and no panic"
+        );
+        let half = g.scaled(full / 2).unwrap();
+        assert_eq!((half.file_len(), half.tensor("w").unwrap().n_bytes), (full / 2, 16));
+    }
+
+    #[test]
+    fn header_only_rejects_short_and_foreign_input() {
+        let b = synthetic(10);
+        let read = |b: &[u8], len: u64| read_header("m.gguf", len, &mut std::io::Cursor::new(b)).err();
+        assert!(matches!(read(&b[..60], b.len() as u64), Some(GgufError::Truncated)));
+        assert!(matches!(read(b"<!doctype html><html>", 21), Some(GgufError::Bad(_))));
+        assert!(
+            matches!(read(&b, b.len() as u64 - 8), Some(GgufError::Bad(_))),
+            "tensor past the end of the file"
+        );
+        assert!(GgufFile::from_headers(Vec::new()).is_err());
     }
 
     #[test]

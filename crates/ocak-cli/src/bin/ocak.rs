@@ -207,7 +207,8 @@ enum Cmd {
     },
     /// Will a model fit? Weights, KV cache and context from the GGUF header and the free VRAM/RAM, without loading it
     Assess {
-        /// Model file, or the id (or a unique part of it) of a model in the models folder
+        /// Model file, the id (or a unique part of it) of a model in the models folder, or a Hugging Face model as
+        /// for `ocak pull` (owner/repo[:QUANT]): only its header is read, not the weights
         model: String,
         /// Context to plan for, in tokens
         #[arg(long, default_value_t = 32768)]
@@ -223,6 +224,9 @@ enum Cmd {
         /// Print the report as JSON
         #[arg(long)]
         json: bool,
+        /// Hugging Face token for gated or private repositories
+        #[arg(long, env = "HF_TOKEN", hide_env_values = true)]
+        token: Option<String>,
     },
     /// Point a coding agent at ocakd: writes Claude Code, OpenCode or Pi settings (backs up the file first)
     Connect {
@@ -536,6 +540,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             vram,
             models_dir,
             json,
+            token,
         } => {
             let bk = match backend.as_str() {
                 "cpu" => BackendKind::CpuAvx2,
@@ -544,7 +549,17 @@ async fn async_main(cli: Cli) -> Result<()> {
                 other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
             };
             let dir = models_dir.unwrap_or_else(default_models_dir);
-            tokio::task::spawn_blocking(move || assess::run(&model, &dir, bk, ctx, vram, json)).await??;
+            tokio::task::spawn_blocking(move || {
+                let opts = assess::AssessOpts {
+                    backend: bk,
+                    ctx,
+                    vram_gib: vram,
+                    json,
+                    token,
+                };
+                assess::run(&model, &dir, opts)
+            })
+            .await??;
         }
         Cmd::Tokenize { model, text } => {
             let g = ocak_gguf::GgufFile::open(&model)?;

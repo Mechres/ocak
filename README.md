@@ -170,6 +170,8 @@ ocak inspect --models-dir ~/models
 # Will it fit? VRAM/RAM split, KV cache and the context a load gets, without loading it
 # (--ctx N, --backend vk|hip|cpu, --vram GiB to plan for another card, --json)
 ocak assess Qwen3-30B-A3B --ctx 32768
+# Before downloading: reads only the header from Hugging Face
+ocak assess unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
 
 # Generate from the command line (raw prompt, no chat template applied)
 ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf \

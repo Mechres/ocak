@@ -46,6 +46,21 @@ pub(crate) async fn hf_files(State(st): State<Arc<AppState>>, Query(q): Query<Fi
     blocking(move || crate::hf::files(&st, &q.repo)).await
 }
 
+#[derive(Deserialize)]
+pub(crate) struct FitQ {
+    repo: String,
+    ctx: Option<usize>,
+}
+
+pub(crate) async fn hf_fit(State(st): State<Arc<AppState>>, Query(q): Query<FitQ>) -> Response {
+    let ctx = q.ctx.unwrap_or(st.cfg.max_ctx).clamp(256, 1 << 24);
+    blocking(move || {
+        let free = st.free_mem_for_load();
+        crate::hf::fit(&st, &q.repo, ctx, free)
+    })
+    .await
+}
+
 pub(crate) async fn hf_download(State(st): State<Arc<AppState>>, Json(req): Json<DownloadReq>) -> Response {
     blocking(move || crate::hf::start(&st, &req.repo, &req.files)).await
 }

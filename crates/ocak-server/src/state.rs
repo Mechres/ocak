@@ -1064,6 +1064,23 @@ impl AppState {
         }
     }
 
+    /// The memory a load would find: the resident native model is unloaded first, so what it holds (an estimate) counts
+    /// as free, up to the selected card's memory less a desktop reserve. Reads the status snapshot: the engine itself
+    /// is locked while it generates.
+    pub(crate) fn free_mem_for_load(&self) -> ocak_engine::fit::FreeMem {
+        let free = ocak_engine::fit::FreeMem::now(self.cfg.backend);
+        let resident = self
+            .active_status_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|a| a.estimated_vram_bytes);
+        let Some(resident) = resident else { return free };
+        let chosen = ocak_engine::resolve_gpu_index(&self.vk_devices, ocak_engine::preferred_gpu().as_deref()).ok();
+        let total = self.vk_devices.iter().find(|d| Some(d.index) == chosen).map_or(0, |d| d.vram_bytes);
+        free.released(resident, total.saturating_sub(768 << 20))
+    }
+
     /// Returns `(selected_gpu_override, gpu_devices)` for status/settings responses.
     pub(crate) fn gpu_devices_status(&self) -> (Option<String>, Vec<GpuDeviceStatus>) {
         let sel = ocak_engine::preferred_gpu();

@@ -23,7 +23,7 @@ pub enum Verdict {
     LayersInHost,
     /// Runs on the CPU from system RAM.
     Cpu,
-    /// Larger than the available system RAM as well: the OS pages weights from disk (very slow).
+    /// The part outside VRAM exceeds system RAM as well: a load fails, or (CPU) pages weights from disk all the time.
     TooBig,
 }
 
@@ -60,9 +60,46 @@ pub fn host_available() -> Option<u64> {
     }
 }
 
-/// Free GPU memory the loader would budget against on `backend`.
-pub fn free_vram(backend: BackendKind) -> Option<u64> {
-    load_free_vram(backend)
+/// Memory to plan a load with; `None` where it is unknown.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FreeMem {
+    /// Free GPU memory the loader budgets against.
+    pub vram: Option<u64>,
+    /// Free system RAM.
+    pub host: Option<u64>,
+    /// System RAM the GPU may still map (amdgpu's GTT limit, by default half the RAM).
+    pub gtt: Option<u64>,
+}
+
+impl FreeMem {
+    pub fn now(backend: BackendKind) -> Self {
+        // sysfs describes the AMD card, which may not be the selected one.
+        let devs = crate::list_gpu_devices();
+        let selected = crate::resolve_gpu_index(&devs, crate::preferred_gpu().as_deref())
+            .ok()
+            .and_then(|i| devs.iter().find(|d| d.index == i));
+        let amd = selected.is_none_or(|d| d.vendor_id == 0x1002);
+        let gtt = ocak_sysfs::amdgpu::discover_amd_gpu().filter(|_| amd).and_then(|d| {
+            let t = d.telemetry();
+            (t.gtt_total_bytes > 0).then(|| t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes))
+        });
+        Self {
+            vram: load_free_vram(backend),
+            host: host_available(),
+            gtt,
+        }
+    }
+
+    /// As if a loaded model holding `bytes` in all were gone: VRAM grows up to `vram_cap`, what is left was in RAM.
+    pub fn released(mut self, bytes: u64, vram_cap: u64) -> Self {
+        let Some(free) = self.vram else { return self };
+        let from_vram = bytes.min(vram_cap.saturating_sub(free));
+        let from_host = bytes - from_vram;
+        self.vram = Some(free + from_vram);
+        self.host = self.host.map(|h| h + from_host);
+        self.gtt = self.gtt.map(|h| h + from_host);
+        self
+    }
 }
 
 fn fmt_gib(b: u64) -> String {
@@ -80,17 +117,16 @@ fn moe_layers(g: &GgufFile, arch: &str) -> usize {
         .count()
 }
 
-/// Fit of `g` on `backend` with a `req_ctx`-token context. `free_vram`: the free GPU memory to plan with (None: unknown,
-/// as the loader treats it).
-pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free_vram: Option<u64>) -> Result<FitReport, EngineError> {
+/// Fit of `g` on `backend` with a `req_ctx`-token context and `free` memory.
+pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem) -> Result<FitReport, EngineError> {
     let cfg = ModelConfig::from_gguf(g)?;
     let backend = effective_backend(g, &cfg, backend, false);
     let gpu = !matches!(backend, BackendKind::CpuAvx2);
-    let free_vram = if gpu { free_vram } else { None };
+    let free_vram = if gpu { free.vram } else { None };
     let plan = plan_memory(g, &cfg, backend, req_ctx, 0, free_vram, false)?;
     let widest = plan_memory(g, &cfg, backend, cfg.n_ctx_train.max(req_ctx), 0, free_vram, false)?;
     let file = g.file_len();
-    let host = host_available();
+    let host = free.host;
     let moe = moe_layers(g, &cfg.arch);
     let mut notes = Vec::new();
     // These executors place routed experts themselves: VRAM as far as it goes, the rest in host memory behind a VRAM
@@ -106,7 +142,16 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free_vram: Opt
     };
     let host_bytes = if gpu { file.saturating_sub(vram_weights) } else { file };
     let has_experts = moe > 0 || streamed;
-    let verdict = if host.is_some_and(|h| host_bytes > h) && !has_experts {
+    // The generic executors copy what stays in host memory into GPU-visible buffers. The custom ones and the CPU read
+    // it from the mapped file, so rarely used experts may stay on disk.
+    let pinned = gpu && !cfg.spec().custom_exec;
+    let room = if pinned {
+        [host, free.gtt].into_iter().flatten().min()
+    } else {
+        host
+    };
+    let over = room.is_some_and(|r| host_bytes > r);
+    let verdict = if over && (pinned || !has_experts) {
         Verdict::TooBig
     } else if !gpu {
         Verdict::Cpu
@@ -119,7 +164,13 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free_vram: Opt
     } else {
         Verdict::Fits
     };
-    if has_experts && host.is_some_and(|h| host_bytes > h) {
+    if over && pinned {
+        notes.push(format!(
+            "{} would have to stay in system RAM, but the GPU can use only {} of it: pick a smaller quantization",
+            fmt_gib(host_bytes),
+            fmt_gib(room.unwrap_or(0))
+        ));
+    } else if over && has_experts {
         notes.push(format!(
             "the {} kept in system RAM exceed the free RAM: rarely used experts are read from disk when needed",
             fmt_gib(host_bytes)
@@ -162,4 +213,60 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free_vram: Opt
         verdict,
         notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn released_memory_goes_to_vram_then_host() {
+        let f = FreeMem {
+            vram: Some(2),
+            host: Some(20),
+            gtt: None,
+        };
+        let r = f.released(15, 11);
+        assert_eq!((r.vram, r.host, r.gtt), (Some(11), Some(26), None));
+        let r = f.released(5, 1); // a cap below what is already free takes nothing away
+        assert_eq!((r.vram, r.host), (Some(2), Some(25)));
+    }
+
+    /// A header-only model must plan exactly like the file itself. Every model in `OCAK_MODELS_DIR` (~/models):
+    /// `cargo test -p ocak-engine --lib -- --ignored header_only_plans --nocapture`.
+    #[test]
+    #[ignore = "needs local models"]
+    fn header_only_plans_like_the_file() {
+        let dir = std::env::var("OCAK_MODELS_DIR").unwrap_or_else(|_| format!("{}/models", std::env::var("HOME").unwrap()));
+        let mut n = 0;
+        for e in ocak_gguf::catalog::scan(&[PathBuf::from(dir)]) {
+            let full = GgufFile::open(&e.path).unwrap();
+            let parts = ocak_gguf::model_files(&e.path)
+                .iter()
+                .map(|p| ocak_gguf::read_header(p.clone(), p.metadata().unwrap().len(), &mut std::fs::File::open(p).unwrap()).unwrap())
+                .collect();
+            let head = GgufFile::from_headers(parts).unwrap();
+            for (backend, gib) in [(BackendKind::Vulkan, 12), (BackendKind::Vulkan, 24), (BackendKind::CpuAvx2, 0)] {
+                let run = |g: &GgufFile| {
+                    let free = FreeMem {
+                        vram: Some(gib << 30),
+                        host: Some(32 << 30),
+                        gtt: Some(16 << 30),
+                    };
+                    assess(g, backend, 32768, free).map(|r| serde_json::to_string(&r).unwrap())
+                };
+                match (run(&full), run(&head)) {
+                    (Ok(a), Ok(b)) => {
+                        assert_eq!(a, b, "{}", e.id);
+                        n += 1;
+                    }
+                    (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{}", e.id),
+                    (a, b) => panic!("{}: {a:?} vs {b:?}", e.id),
+                }
+            }
+        }
+        eprintln!("{n} plans compared");
+        assert!(n > 0);
+    }
 }

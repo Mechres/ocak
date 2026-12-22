@@ -206,12 +206,9 @@ struct Download {
     sha: Option<String>,
 }
 
-/// Resolves `spec`, downloads it into `dest_dir` (resuming partial `.part` files) and returns the path to load: the
-/// file, or the first part of a split model, all of whose parts are downloaded.
-pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBuf> {
-    let agent = agent();
-    let token = token.filter(|t| !t.is_empty());
-    let downloads = match parse_spec(spec)? {
+/// The files `spec` names: one, or every part of a split model.
+fn resolve(agent: &ureq::Agent, spec: &str, token: Option<&str>) -> Result<Vec<Download>> {
+    Ok(match parse_spec(spec)? {
         Spec::Url(u) => {
             let name = u
                 .split(['?', '#'])
@@ -229,7 +226,7 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
             }]
         }
         Spec::Repo { repo, file, quant } => {
-            let files = list_repo(&agent, &repo, token.as_deref())?;
+            let files = list_repo(agent, &repo, token)?;
             let chosen = match &file {
                 Some(p) => {
                     let f = files
@@ -256,7 +253,53 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
                 })
                 .collect()
         }
-    };
+    })
+}
+
+/// Reads the header of the model `spec` names (as for `pull`) without downloading its weights.
+pub fn remote_model(spec: &str, token: Option<String>) -> Result<ocak_gguf::GgufFile> {
+    let agent = agent();
+    let token = token.filter(|t| !t.is_empty());
+    let mut parts = Vec::new();
+    for d in resolve(&agent, spec, token.as_deref())? {
+        let mut req = agent
+            .get(&d.url)
+            .header("Range", &format!("bytes=0-{}", ocak_gguf::MAX_HEADER_BYTES - 1));
+        if let (Some(t), true) = (token.as_deref(), hf_host(&d.url)) {
+            req = req.header("Authorization", &format!("Bearer {t}"));
+        }
+        let mut resp = req.call().with_context(|| format!("GET {}", d.url))?;
+        let len = match resp.status().as_u16() {
+            200 => resp.body().content_length(),
+            206 => resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()?.rsplit('/').next()?.parse().ok()),
+            401 | 403 => bail!("{} refused: this model may need HF_TOKEN and accepted licence terms", d.url),
+            c => bail!("HTTP {c} reading {}", d.url),
+        };
+        let len = if d.size > 0 {
+            d.size
+        } else {
+            len.ok_or_else(|| anyhow!("{} does not say how large the file is", d.url))?
+        };
+        // Dropping the response closes the connection: only the header is transferred.
+        let part = ocak_gguf::read_header(&d.name, len, &mut resp.body_mut().as_reader()).with_context(|| format!("reading {}", d.name))?;
+        parts.push(part);
+    }
+    Ok(ocak_gguf::GgufFile::from_headers(parts)?)
+}
+
+fn hf_host(url: &str) -> bool {
+    url.starts_with("https://huggingface.co/") || url.starts_with("https://hf.co/")
+}
+
+/// Resolves `spec`, downloads it into `dest_dir` (resuming partial `.part` files) and returns the path to load: the
+/// file, or the first part of a split model, all of whose parts are downloaded.
+pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBuf> {
+    let agent = agent();
+    let token = token.filter(|t| !t.is_empty());
+    let downloads = resolve(&agent, spec, token.as_deref())?;
     if downloads.len() > 1 {
         let total: u64 = downloads.iter().map(|d| d.size).sum();
         eprintln!("Split model: {} parts, {} in all", downloads.len(), human(total));
@@ -305,8 +348,7 @@ fn download(agent: &ureq::Agent, token: Option<&str>, dest_dir: &Path, d: Downlo
     );
     let mut req = agent.get(&url);
     // Only send the token to Hugging Face over https (never to arbitrary or plaintext hosts).
-    let hf_host = url.starts_with("https://huggingface.co/") || url.starts_with("https://hf.co/");
-    if let (Some(t), true) = (token, hf_host) {
+    if let (Some(t), true) = (token, hf_host(&url)) {
         req = req.header("Authorization", &format!("Bearer {t}"));
     }
     if have > 0 {

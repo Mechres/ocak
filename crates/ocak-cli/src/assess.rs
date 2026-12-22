@@ -1,9 +1,23 @@
 //! `ocak assess`: will a model fit this machine, with which context, and where do its weights go?
 
 use anyhow::{bail, Context, Result};
-use ocak_engine::fit::{self, FitReport, Verdict};
+use ocak_engine::fit::{self, FitReport, FreeMem, Verdict};
 use ocak_engine::BackendKind;
 use std::path::{Path, PathBuf};
+
+/// Whether `model` names something to look up on Hugging Face (`owner/repo[:QUANT]`, `owner/repo/file.gguf`) or a URL,
+/// rather than a local file or model id.
+fn is_remote(model: &str) -> bool {
+    if model.starts_with("https://") || model.starts_with("http://") {
+        return true;
+    }
+    let path = model.split(':').next().unwrap_or(model);
+    let parts: Vec<&str> = path.split('/').collect();
+    let gguf = path.to_ascii_lowercase().ends_with(".gguf");
+    !model.contains('\\')
+        && !parts.iter().any(|p| p.is_empty() || p.starts_with(['.', '~']))
+        && if gguf { parts.len() >= 3 } else { parts.len() == 2 }
+}
 
 /// A model file: an existing path, else the id (exact, else a unique case-insensitive substring) of a model in
 /// `models_dir`, as `ocak inspect` lists them.
@@ -53,7 +67,7 @@ fn verdict_line(r: &FitReport) -> String {
             "larger than free VRAM: the last layers run from system RAM (much slower; a smaller quant or model fits better)".into()
         }
         Verdict::Cpu => "runs on the CPU from system RAM".into(),
-        Verdict::TooBig => "larger than free system RAM too: weights would page from disk (very slow; pick a smaller quant)".into(),
+        Verdict::TooBig => "too big for this machine: it exceeds VRAM and system RAM together".into(),
     }
 }
 
@@ -84,22 +98,63 @@ pub fn print(r: &FitReport, name: &str) {
     }
 }
 
-pub fn run(model: &str, models_dir: &Path, backend: BackendKind, ctx: usize, vram_gib: Option<f64>, json: bool) -> Result<()> {
-    let path = resolve(model, models_dir)?;
-    let g = ocak_gguf::GgufFile::open(&path).with_context(|| format!("reading {}", path.display()))?;
-    let free = match vram_gib {
-        Some(v) => Some((v * (1u64 << 30) as f64) as u64),
-        None => fit::free_vram(backend),
+pub struct AssessOpts {
+    pub backend: BackendKind,
+    pub ctx: usize,
+    pub vram_gib: Option<f64>,
+    pub json: bool,
+    pub token: Option<String>,
+}
+
+pub fn run(model: &str, models_dir: &Path, o: AssessOpts) -> Result<()> {
+    let g = if !Path::new(model).exists() && is_remote(model) {
+        crate::hf::remote_model(model, o.token)?
+    } else {
+        let path = resolve(model, models_dir)?;
+        ocak_gguf::GgufFile::open(&path).with_context(|| format!("reading {}", path.display()))?
     };
-    let r = fit::assess(&g, backend, ctx, free).map_err(|e| anyhow::anyhow!("{e}"))?;
-    if json {
+    let mut free = FreeMem::now(o.backend);
+    if let Some(v) = o.vram_gib {
+        free.vram = Some((v * (1u64 << 30) as f64) as u64);
+    }
+    let r = fit::assess(&g, o.backend, o.ctx, free).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if o.json {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
-        let name = ocak_gguf::gguf::split_name(&path)
+        let name = ocak_gguf::split_name(&g.path)
             .map(|(prefix, _, _)| prefix)
-            .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .or_else(|| g.path.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_else(|| model.to_string());
         print(&r, &name);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_remote;
+
+    #[test]
+    fn remote_specs_are_told_from_local_paths() {
+        for m in [
+            "unsloth/Qwen3-4B-GGUF",
+            "unsloth/Qwen3-4B-GGUF:Q8_0",
+            "a/b/sub/x.gguf",
+            "https://huggingface.co/a/b/x.gguf",
+        ] {
+            assert!(is_remote(m), "{m}");
+        }
+        for m in [
+            "Qwen3-4B",
+            "x.gguf",
+            "models/x.gguf",
+            "./a/b.gguf",
+            "../a/b/c.gguf",
+            "/m/a/x.gguf",
+            "~/m/x.gguf",
+            "C:\\m\\x.gguf",
+        ] {
+            assert!(!is_remote(m), "{m}");
+        }
+    }
 }

@@ -2166,6 +2166,32 @@ function fitBadge(size) {
   if (size < effective * 0.8) return el('span', 'badge ok', 'Fits in GPU');
   return el('span', 'badge gated', 'Partly in RAM');
 }
+// The loader's own plan for a file (/v1/ocak/hf/fit); fitBadge(size) stands in until it arrives.
+function planBadge(e) {
+  if (e.error) { const b = el('span', 'badge gated', 'Not supported natively'); b.title = e.error; return b; }
+  const f = e.fit, gb = fmtGB;
+  const [cls, text] = {
+    fits: ['ok', 'Fits in GPU'],
+    fits_experts_in_host: ['ok', 'Fits, ' + f.host_expert_layers + '/' + f.moe_layers + ' expert layers in RAM'],
+    fits_experts_streamed: ['ok', 'Fits, experts in RAM'],
+    layers_in_host: ['gated', 'Partly in RAM (slow)'],
+    cpu: ['', 'Runs on the CPU'],
+    too_big: ['gated', 'Too big'],
+  }[f.verdict] || ['', f.verdict];
+  // A context cut to less than half of what the server is set to is worth knowing before a download.
+  const short = f.backend !== 'cpu' && f.verdict !== 'too_big' && f.ctx < Math.min(f.requested_ctx, f.n_ctx_train) / 2;
+  const b = el('span', 'badge ' + (short ? 'gated' : cls), text + (short ? ', only ' + f.ctx + ' tokens of context' : ''));
+  b.title = (e.exact ? '' : 'Estimated from another quantization. ')
+    + (f.backend === 'cpu' ? '' : gb(f.vram_weight_bytes) + ' weights + ' + gb(f.kv_bytes) + ' KV cache in VRAM. ')
+    + 'Context: ' + (e.exact ? '' : 'about ') + f.ctx + ' of ' + f.requested_ctx + ' tokens asked.' + (f.notes.length ? '\n' + f.notes.join('\n') : '');
+  return b;
+}
+async function loadFits(repo, cells) {
+  let r;
+  try { r = await api('/v1/ocak/hf/fit?repo=' + encodeURIComponent(repo)); } catch { return; }
+  if (dlRepoName !== repo) return;
+  for (const e of r.files) { const c = cells.get(e.path); if (c) c.replaceChildren(planBadge(e)); }
+}
 async function showRepo(repo) {
   dlRepoName = repo;
   const panel = $('dlRepo');
@@ -2184,6 +2210,7 @@ async function showRepo(repo) {
   const pick = ['F16', 'BF16', 'Q8_0', 'F32'].map(q => projs.find(p => p.quant === q)).find(Boolean) || projs[0];
   const out = [head];
   let projBox = null;
+  const fitCells = new Map();
   if (pick) {
     const lab = el('label', 'proj');
     projBox = el('input'); projBox.type = 'checkbox'; projBox.checked = !pick.downloaded; projBox.disabled = pick.downloaded;
@@ -2206,6 +2233,7 @@ async function showRepo(repo) {
       if (RECOMMENDED.includes(f.quant)) { q.append(' '); q.append(el('span', 'badge rec', 'Recommended')); }
       const sz = el('td', 'dim', fmtGB(f.size));
       const fit = el('td'); const fb = fitBadge(f.size); if (fb) fit.append(fb);
+      if (f.path) fitCells.set(f.path, fit);
       const act = el('td'); const acts = el('div', 'acts');
       // A split model is one row (its first part's path); `kind: 'split'` is a split model with parts missing.
       if (f.kind === 'split') acts.append(el('span', 'tag', 'parts missing'));
@@ -2232,6 +2260,7 @@ async function showRepo(repo) {
   }
   out.push(el('div', 'hint4', 'Saved to ' + (r.dir || 'the models folder') + '. Downloads resume where they stopped and are checked against the published SHA-256.'));
   panel.replaceChildren(...out);
+  if (fitCells.size) loadFits(repo, fitCells);
 }
 function alert2(msg) {
   // A message at the top of the downloads list (no browser dialogs).
