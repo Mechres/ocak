@@ -462,8 +462,12 @@ impl ModelConfig {
                     };
                 let corr_dim =
                     |rot: f32| (n_rot_y as f32) * (n_ctx_orig / (rot * 2.0 * std::f32::consts::PI)).ln() / (2.0 * rope_base_main.ln());
-                let low = corr_dim(beta_fast).floor().max(0.0);
-                let high = corr_dim(beta_slow).ceil().min((n_rot_y.saturating_sub(1)) as f32);
+                // gpt-oss was trained with the unrounded range (`truncate: false`), which GGUF files don't record.
+                let (low, high) = match arch.as_str() {
+                    "gpt-oss" => (corr_dim(beta_fast), corr_dim(beta_slow)),
+                    _ => (corr_dim(beta_fast).floor(), corr_dim(beta_slow).ceil()),
+                };
+                let (low, high) = (low.max(0.0), high.min((n_rot_y.saturating_sub(1)) as f32));
                 let inv_range = 1.0 / (high - low).max(0.001);
                 let freq_scale = 1.0 / factor;
                 let factors: Vec<f32> = (0..(n_rot_y / 2).max(1))
@@ -657,7 +661,8 @@ impl ModelConfig {
                         kv_layer_idx: i,
                         sliding_window: if is_swa { swa_win } else { 0 },
                         rope_base: if is_swa { base_swa } else { rope_base_main },
-                        use_rope_factors: !is_swa && rope_linear_factor != 1.0,
+                        // Gemma's linear scaling is for the global layers only; YaRN (gpt-oss) applies to all of them.
+                        use_rope_factors: rope_yarn_factors.is_some() || (!is_swa && rope_linear_factor != 1.0),
                         head_gate: false,
                         attn_gate: spec.attn_gate == AttnGateStyle::ElemProj && g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
                     });
