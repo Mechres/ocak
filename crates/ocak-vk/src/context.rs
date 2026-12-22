@@ -713,6 +713,7 @@ impl VkContext {
                 use_push_desc,
                 has_mixed_dot,
                 shared_max,
+                crate::pipelines::AttnQreg::pick(vendor_id),
                 sg_policy,
                 use_tn16,
                 dn16,
@@ -907,13 +908,13 @@ impl VkContext {
         unsafe { self.instance.get_physical_device_properties(self._phys).device_type == vk::PhysicalDeviceType::INTEGRATED_GPU }
     }
 
-    /// Device-local memory still free right now per `VK_EXT_memory_budget` (heap budget minus heap usage of the
-    /// Whether the unabsorbed MLA prefill kernel (`Recorder::mla_mha_prefill`) is available: it needs
-    /// VK_VALVE_shader_mixed_float_dot_product.
+    /// Whether the unabsorbed MLA prefill kernel (`Recorder::mla_mha_prefill`) is available (always, unless
+    /// `OCAK_ATTN_QREG=0` on a device without VK_VALVE_shader_mixed_float_dot_product).
     pub fn has_mla_mha_prefill(&self) -> bool {
         self.pipelines.mla_mha_prefill.is_some()
     }
 
+    /// Device-local memory still free right now per `VK_EXT_memory_budget` (heap budget minus heap usage of the
     /// largest device-local heap), when the driver reports it.
     pub fn vram_free(&self) -> Option<u64> {
         unsafe { device_local_free(&self.instance, self._phys) }

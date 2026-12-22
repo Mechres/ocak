@@ -75,6 +75,13 @@ experiments are not repeated. Keep it up to date when you try something new: add
   head_dim 512 (Gemma 4 global layers) uses the register build with 16 lanes per row pair (`LR`), which keeps the
   per-lane registers of the 256 build: 64 rows x 4 keys per workgroup instead of the shared-memory build's 32 x 8
   (8 query tokens per workgroup at group 4, every one re-staging the whole KV history).
+- **The same without the VALVE extension** (NVIDIA, Intel, other AMD drivers): the register builds do not need it, plain
+  fp32 multiply-adds on unpacked fp16 pairs work too. AMD gets the same shapes (`full`), other vendors 256-thread
+  builds with more lanes per row pair and half the registers (`light`; NVIDIA's 64K registers per SM must hold a whole
+  workgroup). Measured on an RX 6700 XT with `OCAK_NO_FDOT2=1 OCAK_VK_SHARED_MAX=49152`, not yet on those GPUs.
+  12k-token prefill, tok/s, with the extension / shared-memory builds (`OCAK_ATTN_QREG=0`) / `light`: Qwen3.5-4B
+  1758 / 1219 / 1541, Gemma 4 E4B 1524 / 612 / 1315, Xing 4.0 29B 617 / 303 / 504, GLM-4.7-Flash 507 / GPU watchdog /
+  480. Qwen4 is unchanged (sparse attention) and Inkling barely needs the extension (679 / 671).
 - Recurrent / conv layers: conv history in registers; Inkling conv token-parallel; DeltaNet
   stages q/k/v + per-token scalars in shared memory with 8-lane rows and two reductions per step
   (decode keeps the old 32-lane kernel, faster for 1-4 tokens).

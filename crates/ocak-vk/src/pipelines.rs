@@ -36,6 +36,28 @@ pub(crate) const OVER_32K: &[(&str, u32)] = &[
     ("inkling_attn_split", INKLING_SPLIT_SHARED),
 ];
 
+/// Which `attention_prefill` builds keep the query rows in registers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttnQreg {
+    Off,
+    /// Few registers per lane: NVIDIA and Intel.
+    Light,
+    Full,
+}
+
+impl AttnQreg {
+    /// By vendor, or `OCAK_ATTN_QREG`: `0` (shared-memory builds only), `light`, `full`.
+    pub(crate) fn pick(vendor_id: u32) -> Self {
+        match std::env::var("OCAK_ATTN_QREG").as_deref() {
+            Ok("0") => Self::Off,
+            Ok("light") => Self::Light,
+            Ok("full") => Self::Full,
+            _ if vendor_id == 0x1002 => Self::Full,
+            _ => Self::Light,
+        }
+    }
+}
+
 pub(crate) struct PipelineBundle {
     pub(crate) name: &'static str,
     pub(crate) layout: vk::PipelineLayout,
@@ -191,10 +213,11 @@ pub(crate) struct Pipelines {
     pub(crate) inkling_attn_merge: PipelineBundle,
     /// mla_attn_prefill.comp -DFDOT2 (when VK_VALVE_shader_mixed_float_dot_product is present).
     pub(crate) mla_attn_prefill_f2: Option<PipelineBundle>,
-    /// Unabsorbed MLA prefill attention (mla_mha_prefill.comp; needs the mixed-float dot like the f2 builds).
-    pub(crate) mla_mha_prefill: Option<PipelineBundle>,
+    /// Unabsorbed MLA prefill attention (mla_mha_prefill.comp), with the query rows per workgroup;
+    /// `None` with `OCAK_ATTN_QREG=0` and no mixed-float dot.
+    pub(crate) mla_mha_prefill: Option<(PipelineBundle, u32)>,
     /// Unabsorbed MLA prefill attention for nope=192, value=256 (GLM-4.7-Flash / DeepSeek2 256/256).
-    pub(crate) mla_mha_prefill_256: Option<PipelineBundle>,
+    pub(crate) mla_mha_prefill_256: Option<(PipelineBundle, u32)>,
     pub(crate) mla_unpack_latent: PipelineBundle,
     pub(crate) attention_prefill_128: PipelineBundle,
     /// Shared-memory build for head_dim 129..=256, sized to the device's shared memory, and its query rows per
@@ -205,11 +228,8 @@ pub(crate) struct Pipelines {
     pub(crate) attention_prefill_512: Option<PipelineBundle>,
     pub(crate) attention_prefill_128_f2: Option<PipelineBundle>,
     pub(crate) attention_prefill_256_f2: Option<PipelineBundle>,
-    /// Query rows, softmax and P in registers (`QREG`), for head_dim 128 / 256 exactly.
-    pub(crate) attention_prefill_128q_f2: Option<PipelineBundle>,
-    pub(crate) attention_prefill_256q_f2: Option<PipelineBundle>,
-    /// head_dim 512 exactly, 16 lanes per row pair.
-    pub(crate) attention_prefill_512q_f2: Option<PipelineBundle>,
+    /// Query rows, softmax and P in registers (`QREG`), for exactly this head_dim, with the query rows per workgroup.
+    pub(crate) attention_prefill_q: Vec<(u32, PipelineBundle, u32)>,
     pub(crate) argmax: PipelineBundle,
     pub(crate) sum_splits: PipelineBundle,
     pub(crate) quant_q8: PipelineBundle,
@@ -368,14 +388,12 @@ impl Pipelines {
         .chain(self.qmvqi.iter())
         .chain(self.attention_prefill_128_f2.iter())
         .chain(self.mla_attn_prefill_f2.iter())
-        .chain(self.mla_mha_prefill.iter())
-        .chain(self.mla_mha_prefill_256.iter())
+        .chain(self.mla_mha_prefill.iter().map(|(p, _)| p))
+        .chain(self.mla_mha_prefill_256.iter().map(|(p, _)| p))
         .chain(self.inkling_attn_prefill_f2.iter())
         .chain(self.attention_prefill_256_f2.iter())
-        .chain(self.attention_prefill_512q_f2.iter())
         .chain(self.attention_prefill_512.iter())
-        .chain(self.attention_prefill_128q_f2.iter())
-        .chain(self.attention_prefill_256q_f2.iter())
+        .chain(self.attention_prefill_q.iter().map(|(_, p, _)| p))
         .chain(self.qmmqg.iter())
         .chain(std::iter::once(&self.quant_swiglu_q8))
         .chain([
@@ -495,6 +513,7 @@ impl Pipelines {
         use_push_desc: bool,
         has_mixed_dot: bool,
         shared_max: u32,
+        qreg: AttnQreg,
         sg: Sg32Policy,
         use_tn16: bool,
         dn16: bool,
@@ -994,25 +1013,53 @@ impl Pipelines {
                 3,
                 16,
             )?,
-            mla_mha_prefill: if has_mixed_dot {
-                Some(bp(
-                    include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill.spv")),
-                    "mla_mha_prefill",
-                    6,
-                    28,
-                )?)
-            } else {
-                None
+            mla_mha_prefill: {
+                let build = match qreg {
+                    _ if has_mixed_dot => Some((
+                        &include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_f2.spv"))[..],
+                        "mla_mha_prefill_f2",
+                        64,
+                    )),
+                    AttnQreg::Off => None,
+                    AttnQreg::Full => Some((
+                        &include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill.spv"))[..],
+                        "mla_mha_prefill",
+                        64,
+                    )),
+                    AttnQreg::Light => Some((
+                        &include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_l.spv"))[..],
+                        "mla_mha_prefill_l",
+                        32,
+                    )),
+                };
+                match build {
+                    Some((spv, name, rows)) => Some((bp(spv, name, 6, 28)?, rows)),
+                    None => None,
+                }
             },
-            mla_mha_prefill_256: if has_mixed_dot {
-                Some(bp(
-                    include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_256.spv")),
-                    "mla_mha_prefill_256",
-                    6,
-                    28,
-                )?)
-            } else {
-                None
+            mla_mha_prefill_256: {
+                let build = match qreg {
+                    _ if has_mixed_dot => Some((
+                        &include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_256_f2.spv"))[..],
+                        "mla_mha_prefill_256_f2",
+                        64,
+                    )),
+                    AttnQreg::Off => None,
+                    AttnQreg::Full => Some((
+                        &include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_256.spv"))[..],
+                        "mla_mha_prefill_256",
+                        64,
+                    )),
+                    AttnQreg::Light => Some((
+                        &include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_256_l.spv"))[..],
+                        "mla_mha_prefill_256_l",
+                        32,
+                    )),
+                };
+                match build {
+                    Some((spv, name, rows)) => Some((bp(spv, name, 6, 28)?, rows)),
+                    None => None,
+                }
             },
             mla_attn_prefill_f2: if has_mixed_dot {
                 Some(bp(
@@ -1051,20 +1098,34 @@ impl Pipelines {
             } else {
                 None
             },
-            attention_prefill_512q_f2: if has_mixed_dot {
-                Some(bp(kv_spv!("attention_prefill_512q_f2"), "attention_prefill_512q_f2", 5, 52)?)
-            } else {
-                None
-            },
-            attention_prefill_128q_f2: if has_mixed_dot {
-                Some(bp(kv_spv!("attention_prefill_128q_f2"), "attention_prefill_128q_f2", 5, 52)?)
-            } else {
-                None
-            },
-            attention_prefill_256q_f2: if has_mixed_dot {
-                Some(bp(kv_spv!("attention_prefill_256q_f2"), "attention_prefill_256q_f2", 5, 52)?)
-            } else {
-                None
+            attention_prefill_q: match qreg {
+                AttnQreg::Off => vec![],
+                _ if has_mixed_dot => vec![
+                    (
+                        128,
+                        bp(kv_spv!("attention_prefill_128q_f2"), "attention_prefill_128q_f2", 5, 52)?,
+                        256,
+                    ),
+                    (
+                        256,
+                        bp(kv_spv!("attention_prefill_256q_f2"), "attention_prefill_256q_f2", 5, 52)?,
+                        128,
+                    ),
+                    (
+                        512,
+                        bp(kv_spv!("attention_prefill_512q_f2"), "attention_prefill_512q_f2", 5, 52)?,
+                        64,
+                    ),
+                ],
+                AttnQreg::Full => vec![
+                    (128, bp(kv_spv!("attention_prefill_128q"), "attention_prefill_128q", 5, 52)?, 256),
+                    (256, bp(kv_spv!("attention_prefill_256q"), "attention_prefill_256q", 5, 52)?, 128),
+                    (512, bp(kv_spv!("attention_prefill_512q"), "attention_prefill_512q", 5, 52)?, 64),
+                ],
+                AttnQreg::Light => vec![
+                    (256, bp(kv_spv!("attention_prefill_256ql"), "attention_prefill_256ql", 5, 52)?, 32),
+                    (512, bp(kv_spv!("attention_prefill_512ql"), "attention_prefill_512ql", 5, 52)?, 16),
+                ],
             },
             attention_prefill_256: if shared_max >= PREFILL_256_SHARED {
                 bp(kv_spv!("attention_prefill_256"), "attention_prefill_256", 5, 52)?

@@ -142,6 +142,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_ATTN_GQA_HPW=8` | 4 | Query heads per workgroup in the grouped kernel. |
 | `OCAK_ATTN_GQA_CHUNK` | 32 | Minimum tokens per split (grouped kernel; grows with context). |
 | `OCAK_NO_FDOT2=1` | off | Do not use `VK_VALVE_shader_mixed_float_dot_product` in attention. |
+| `OCAK_ATTN_QREG=0\|light\|full` | by vendor | Prompt attention that keeps the queries in registers (head sizes 256 and 512, MLA models; `full` also 128). `light` needs fewer registers (default on NVIDIA and Intel), `full` is the AMD build, `0` goes back to the shared-memory builds. With `VK_VALVE_shader_mixed_float_dot_product` only `0` makes a difference. |
 | `OCAK_VK_SHARED_MAX=<bytes>` | device limit | Treat the device as having at most this much compute shared memory, to run the smaller prefill attention builds other GPUs get (49152: NVIDIA). |
 
 ### HIP backend

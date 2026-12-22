@@ -221,14 +221,64 @@ fn main() {
             // spills; HD128's QREG build gains nothing from R = 128 (kept at 64 x 16).
             &["-DHDMAX=256", "-DFDOT2", "-DQREG", "-DR=128u", "-DBK=4u"],
         ),
+        // The register builds without VK_VALVE_shader_mixed_float_dot_product. ms per call at 12k tokens on an RX 6700 XT
+        // (the shared-memory builds with 48 KB / 32 KB, and the _f2 builds): head_dim 128 19.1 (21.1, 13.7), 256 22.6
+        // (48.8 / 58.2, 16.0), 512 25.7 (161, 20.2). Query registers or tiles as fp32 instead of packed fp16: 5-90% slower.
+        (
+            "attention_prefill_128q",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=128", "-DQREG", "-DLR=4u", "-DR=256u", "-DBK=8u"],
+        ),
+        (
+            "attention_prefill_256q",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DQREG", "-DR=128u", "-DBK=4u"],
+        ),
+        (
+            "attention_prefill_512q",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=512", "-DQREG", "-DLR=16u", "-DR=64u", "-DBK=4u"],
+        ),
+        // For GPUs with fewer registers per lane: NVIDIA has 64K per SM, which must hold a whole workgroup, Intel 32-64
+        // per lane at SIMD32. 256 threads instead of 512, and more lanes per row pair: 128 VGPRs instead of 256.
+        // RX 6700 XT: 27.1 / 33.0 ms (32 lanes for head_dim 256: 30.4 ms, 64 VGPRs). The same for head_dim 128 (26.1 ms
+        // with 16 lanes) loses to the shared-memory build.
+        (
+            "attention_prefill_256ql",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DQREG", "-DLR=16u", "-DR=32u", "-DBK=8u"],
+        ),
+        (
+            "attention_prefill_512ql",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=512", "-DQREG", "-DLR=32u", "-DR=16u", "-DBK=4u"],
+        ),
         ("quant_q8", "shaders/quant_q8.comp", &[]),
         ("quant_swiglu_q8", "shaders/quant_swiglu_q8.comp", &[]),
         ("mla_attn_prefill_f2", "shaders/mla_attn_prefill_f2.comp", &["-DFDOT2"]),
+        // Without the mixed-float dot, and with fewer registers (_l), as attention_prefill above: 7.4 / 8.8 / 10.1 ms per
+        // call (4k + 512 tokens, RX 6700 XT; the absorbed kernel took GLM-4.7-Flash into the GPU watchdog at 12k tokens).
+        ("mla_mha_prefill_f2", "shaders/mla_mha_prefill.comp", &["-DFDOT2"]),
         ("mla_mha_prefill", "shaders/mla_mha_prefill.comp", &[]),
+        (
+            "mla_mha_prefill_l",
+            "shaders/mla_mha_prefill.comp",
+            &["-DLR=16u", "-DR=32u", "-DBK=8u"],
+        ),
+        (
+            "mla_mha_prefill_256_f2",
+            "shaders/mla_mha_prefill.comp",
+            &["-DFDOT2", "-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DBK=8u"],
+        ),
         (
             "mla_mha_prefill_256",
             "shaders/mla_mha_prefill.comp",
             &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DBK=8u"],
+        ),
+        (
+            "mla_mha_prefill_256_l",
+            "shaders/mla_mha_prefill.comp",
+            &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DBK=8u", "-DLR=16u", "-DR=32u"],
         ),
         ("inkling_attn_prefill_f2", "shaders/inkling_attn_prefill.comp", &["-DFDOT2"]),
         ("quant_q8_256", "shaders/quant_q8.comp", &["-DGROUP256"]),
@@ -395,6 +445,11 @@ fn main() {
         "attention_prefill_512",
         "attention_prefill_256_48k",
         "attention_prefill_256_32k",
+        "attention_prefill_128q",
+        "attention_prefill_256q",
+        "attention_prefill_512q",
+        "attention_prefill_256ql",
+        "attention_prefill_512ql",
         "attention_prefill_512q_f2",
         "attention_prefill_128_f2",
         "attention_prefill_256_f2",

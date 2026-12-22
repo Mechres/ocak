@@ -1661,6 +1661,9 @@ fn vk_attention_prefill_matches_batch() {
         c.upload(&bpt, 0, bytemuck::cast_slice(&pt)).unwrap();
         let bq = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         c.upload(&bq, 0, bytemuck::cast_slice(&qv)).unwrap();
+        // The Hadamard KV layouts rotate the queries in place: each kernel gets its own copy.
+        let bq2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        c.upload(&bq2, 0, bytemuck::cast_slice(&qv)).unwrap();
         let bo1 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         let bo2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         let mut rec = c.begin();
@@ -1669,7 +1672,7 @@ fn vk_attention_prefill_matches_batch() {
         rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd, n_ctx as u32);
         rec.barrier();
         rec.attention_prefill(&bq, 0, &bkv, 0, &bpt, 0, &bo1, 0, nh, nkv, hd, pos0, sw, ntok);
-        rec.attention_batch(&bq, 0, &bkv, 0, &bpt, 0, &bo2, 0, nh, nkv, hd, pos0, sw, ntok);
+        rec.attention_batch(&bq2, 0, &bkv, 0, &bpt, 0, &bo2, 0, nh, nkv, hd, pos0, sw, ntok);
         rec.finish_and_wait().unwrap();
         let mut o1 = vec![0f32; qv.len()];
         let mut o2 = vec![0f32; qv.len()];
@@ -1704,26 +1707,12 @@ fn vk_attention_prefill_bench() {
         // Gemma 4 global layers (E4B).
         (8, 2, 512, 12000, 512),
     ] {
+        // OCAK_BENCH_HD=256: only this head size.
+        if std::env::var("OCAK_BENCH_HD").is_ok_and(|v| v != hd.to_string()) {
+            continue;
+        }
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);
-        let row_words = (nkv as usize * hd as usize).div_ceil(32) * 9;
-        let mut kvd: Vec<u32> = Vec::with_capacity(n_pages * 2 * 16 * row_words);
-        for _ in 0..n_pages * 2 * 16 {
-            for _blk in 0..(nkv as usize * hd as usize / 32) {
-                let vals: Vec<f32> = (0..32).map(|_| rnd()).collect();
-                let amax = vals.iter().fold(0f32, |a, v| a.max(v.abs()));
-                let d = (amax / 127.0).max(1e-20);
-                for w in 0..8 {
-                    let mut packed = 0u32;
-                    for j in 0..4 {
-                        let q = (vals[w * 4 + j] / d).round().clamp(-127.0, 127.0) as i8;
-                        packed |= ((q as u8) as u32) << (8 * j);
-                    }
-                    kvd.push(packed);
-                }
-                kvd.push(d.to_bits());
-            }
-        }
         let pt: Vec<u32> = (0..n_pages as u32).collect();
         let qv: Vec<f32> = (0..(ntok * nh * hd) as usize).map(|_| rnd() * 4.0).collect();
         let bkv = c
@@ -1731,6 +1720,18 @@ fn vk_attention_prefill_bench() {
             .unwrap();
         let bpt = c.create_device_buffer((pt.len() * 4).max(16) as u64).unwrap();
         c.upload(&bpt, 0, bytemuck::cast_slice(&pt)).unwrap();
+        // Random keys and values, written in whichever KV layout is active.
+        let kv_dim = (nkv * hd) as usize;
+        let chunk = 512usize;
+        let bf = c.create_device_buffer((chunk * kv_dim * 4) as u64).unwrap();
+        for at in (0..n_ctx).step_by(chunk) {
+            let n = chunk.min(n_ctx - at);
+            let f: Vec<f32> = (0..n * kv_dim).map(|_| rnd()).collect();
+            c.upload(&bf, 0, bytemuck::cast_slice(&f)).unwrap();
+            let mut rec = c.begin();
+            rec.kv_write_batch(&bf, 0, &bf, 0, &bkv, 0, &bpt, 0, at as u32, kv_dim as u32, hd, n as u32);
+            rec.finish_and_wait().unwrap();
+        }
         let bq = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         c.upload(&bq, 0, bytemuck::cast_slice(&qv)).unwrap();
         let bo1 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();

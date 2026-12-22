@@ -1,10 +1,12 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
+#ifdef FDOT2
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 // fp16 x fp16 dot with fp32 accumulate (VK_VALVE_shader_mixed_float_dot_product).
 spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
 float fdot2mix(f16vec2 a, f16vec2 b, float c);
+#endif
 // Unabsorbed MLA prefill attention (latent 512, rope 64, nope 128, value 128): plain multi-head attention over keys
 // decompressed per head for a key range [k_lo, k_lo + k_n) (K nope = wk_b^T latent, V = wv_b latent, f32 rows of
 // n_heads * 128) plus the shared roped key part from the latent cache. A score costs 192 dims and a value 128 instead
@@ -56,7 +58,11 @@ layout(push_constant) uniform PC {
 
 shared uint ks[BK * HS];
 // V staged as key pairs: vt[kp * VAL_DIM + d] = (v[2 kp][d], v[2 kp + 1][d]): one fp16 dot per two keys and dim.
+#ifdef FDOT2
 shared f16vec2 vt[(BK / 2u) * VAL_DIM];
+#else
+shared uint vs[BK * VHP];
+#endif
 
 void main() {
     uint h = gl_WorkGroupID.x;
@@ -137,6 +143,7 @@ void main() {
         for (uint u = 0u; u < LPV; u++) {
             uint idx_ = tid + NT * u;
             if (idx_ < BK * VHP) {
+#ifdef FDOT2
                 uint kk_ = idx_ / VHP;
                 f16vec2 v_ = unpackFloat2x16(pv[u]);
                 uint ti_ = (kk_ >> 1) * VAL_DIM + 2u * (idx_ % VHP);
@@ -147,6 +154,9 @@ void main() {
                     vt[ti_].y = v_.x;
                     vt[ti_ + 1u].y = v_.y;
                 }
+#else
+                vs[idx_] = pv[u];
+#endif
             }
         }
         barrier();
@@ -157,9 +167,17 @@ void main() {
         for (uint kk = 0u; kk < BK; kk++) {
             float pa_ = 0.0, pb_ = 0.0;
             for (uint i = 0u; i < QPL; i++) {
+#ifdef FDOT2
                 f16vec2 k2 = unpackFloat2x16(ks[kk * HS + sub + LR * i]);
                 pa_ = fdot2mix(unpackFloat2x16(qa[i]), k2, pa_);
                 pb_ = fdot2mix(unpackFloat2x16(qb[i]), k2, pb_);
+#else
+                vec2 k2 = unpackHalf2x16(ks[kk * HS + sub + LR * i]);
+                vec2 qa2 = unpackHalf2x16(qa[i]);
+                vec2 qb2 = unpackHalf2x16(qb[i]);
+                pa_ = fma(qa2.y, k2.y, fma(qa2.x, k2.x, pa_));
+                pb_ = fma(qb2.y, k2.y, fma(qb2.x, k2.x, pb_));
+#endif
             }
             sa[kk] = subgroupClusteredAdd(pa_, LR);
             sb[kk] = subgroupClusteredAdd(pb_, LR);
@@ -187,6 +205,7 @@ void main() {
         ma = mna;
         mb = mnb;
         for (uint j = 0u; j < DP2; j++) { acca[j] *= ala; accb[j] *= alb; }
+#ifdef FDOT2
         for (uint kp = 0u; kp < BK / 2u; kp++) {
             f16vec2 pa2 = f16vec2(sa[2u * kp], sa[2u * kp + 1u]);
             f16vec2 pb2 = f16vec2(sb[2u * kp], sb[2u * kp + 1u]);
@@ -200,6 +219,15 @@ void main() {
                 accb[j].y = fdot2mix(pb2, v1, accb[j].y);
             }
         }
+#else
+        for (uint kk = 0u; kk < BK; kk++) {
+            for (uint j = 0u; j < DP2; j++) {
+                vec2 v = unpackHalf2x16(vs[kk * VHP + sub + LR * j]);
+                acca[j] = fma(vec2(sa[kk]), v, acca[j]);
+                accb[j] = fma(vec2(sb[kk]), v, accb[j]);
+            }
+        }
+#endif
         barrier();
     }
 

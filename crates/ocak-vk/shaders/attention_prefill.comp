@@ -40,11 +40,12 @@ float fdot2mix(f16vec2 a, f16vec2 b, float c);
 #define KP2 (BK / LR)      // keys per lane (LR lanes per row pair)
 #define DP2 (HHD / LR)     // packed output dims per lane
 #define PS (BK + 1u)       // padded P row stride
-// QREG (head_dim == HDMAX only, with FDOT2): no Q tile in shared memory. The LR lanes of a row pair hold the
+// QREG (head_dim == HDMAX only): no Q tile in shared memory. The LR lanes of a row pair hold the
 // pair's query rows in registers, packed dims sub + LR i each, and every key's partial dots are summed across
 // the LR lanes, so all of them hold every score of the tile: softmax and P stay in registers too. That frees
 // the 33 KB Q tile and the P rows of HDMAX 256 (54 KB of shared memory and 256 VGPRs before: 4 waves per SIMD).
 #define QPL (HHD / LR)     // packed query words per lane and row
+// Without FDOT2 it uses plain fp32 multiply-adds on the unpacked fp16 pairs.
 layout(local_size_x = NT) in;
 layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
 layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
@@ -158,8 +159,8 @@ void main() {
         uint bb = pc.q_off + (tok_b * pc.n_heads + hb) * pc.head_dim;
         for (uint i = 0u; i < QPL; i++) {
             uint e = 2u * (sub + LR * i);
-            qa[i] = valid_a ? packHalf2x16(vec2(q[ba + e], q[ba + e + 1u]) * scale) : 0u;
-            qb[i] = valid_b ? packHalf2x16(vec2(q[bb + e], q[bb + e + 1u]) * scale) : 0u;
+            qa[i] = packHalf2x16(valid_a ? vec2(q[ba + e], q[ba + e + 1u]) * scale : vec2(0.0));
+            qb[i] = packHalf2x16(valid_b ? vec2(q[bb + e], q[bb + e + 1u]) * scale : vec2(0.0));
         }
     }
 #endif
@@ -313,9 +314,17 @@ void main() {
         for (uint kk = 0u; kk < BK; kk++) {
             float pa_ = 0.0, pb_ = 0.0;
             for (uint i = 0u; i < QPL; i++) {
+#ifdef FDOT2
                 f16vec2 k2 = unpackFloat2x16(ks[kk * HS + sub + LR * i]);
                 pa_ = fdot2mix(unpackFloat2x16(qa[i]), k2, pa_);
                 pb_ = fdot2mix(unpackFloat2x16(qb[i]), k2, pb_);
+#else
+                vec2 k2 = unpackHalf2x16(ks[kk * HS + sub + LR * i]);
+                vec2 qa2 = unpackHalf2x16(qa[i]);
+                vec2 qb2 = unpackHalf2x16(qb[i]);
+                pa_ = fma(qa2.y, k2.y, fma(qa2.x, k2.x, pa_));
+                pb_ = fma(qb2.y, k2.y, fma(qb2.x, k2.x, pb_));
+#endif
             }
             sa[kk] = subgroupClusteredAdd(pa_, LR);
             sb[kk] = subgroupClusteredAdd(pb_, LR);
@@ -351,6 +360,7 @@ void main() {
         ma = mna;
         mb = mnb;
         for (uint j = 0u; j < DP2; j++) { acca[j] *= ala; accb[j] *= alb; }
+#ifdef FDOT2
         for (uint kp = 0u; kp < BK / 2u; kp++) {
             f16vec2 pa2 = f16vec2(sa[2u * kp], sa[2u * kp + 1u]);
             f16vec2 pb2 = f16vec2(sb[2u * kp], sb[2u * kp + 1u]);
@@ -364,6 +374,15 @@ void main() {
                 accb[j].y = fdot2mix(pb2, v1, accb[j].y);
             }
         }
+#else
+        for (uint kk = 0u; kk < BK; kk++) {
+            for (uint j = 0u; j < DP2; j++) {
+                vec2 v = unpackHalf2x16(vs[kk * HS + sub + LR * j]);
+                acca[j] = fma(vec2(sa[kk]), v, acca[j]);
+                accb[j] = fma(vec2(sb[kk]), v, accb[j]);
+            }
+        }
+#endif
 #else
         float sa[KP2];
         float sb[KP2];
