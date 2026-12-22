@@ -2718,6 +2718,17 @@ impl VkExec {
         );
     }
 
+    /// Smallest batch that runs a MoE layer's grouped kernels. With experts in host memory it is the same for the layers
+    /// in VRAM: the grouped and the per-token kernels round differently, and how many layers fit VRAM depends on what else
+    /// uses the card, so the same short prompt would get different greedy answers from one start to the next.
+    fn moe_grouped_min(&self) -> u32 {
+        if self.layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| m.in_gtt)) {
+            32
+        } else {
+            8
+        }
+    }
+
     /// Routed-experts FFN of one layer: `o = sum_i w_i * down_i(swiglu(gate_i(xn), up_i(xn)))` for the `n_used`
     /// experts picked per token by the softmax router. Reads `self.xn`, writes `self.o` (`batch` rows).
     fn record_moe_ffn(&self, rec: &mut ocak_vk::Recorder<'_>, l: &VkLayer, moe: &VkMoe, batch: u32) {
@@ -2790,7 +2801,7 @@ impl VkExec {
         // Grouped (expert-sorted) matmuls pay off for prefill-sized batches; small batches (decode, speculative
         // verify, a few slots) read just the selected experts per token. Host-resident experts must first be copied
         // to VRAM wholesale, which only amortizes over a large batch.
-        let grouped = batch >= if moe.in_gtt { 32 } else { 8 }
+        let grouped = batch >= self.moe_grouped_min()
             && ocak_vk::has_tiled_qmm(vg.ty)
             && ocak_vk::has_tiled_qmm(vu.ty)
             && ocak_vk::has_tiled_qmm(vd.ty)
@@ -3187,7 +3198,7 @@ impl VkExec {
         );
         rec.barrier();
         let (vgu, vd) = (&g4.exp_gu, &g4.exp_down);
-        let grouped = batch >= if moe.in_gtt { 32 } else { 8 }
+        let grouped = batch >= self.moe_grouped_min()
             && ocak_vk::has_tiled_qmm(vgu.ty)
             && ocak_vk::has_tiled_qmm(vd.ty)
             && vgu.k.is_multiple_of(32)

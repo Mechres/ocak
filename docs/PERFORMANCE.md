@@ -347,9 +347,9 @@ the scheduler, which the old MoE module did not use. The MoE module now compiles
 decode unchanged. The same switch on the dense / IQ matmuls did not help (minicpm5, Qwen3.5-4B, LFM2.5
 within noise), so they keep the asm form. `-ffast-math` on the MoE module was worth only 0.5%.
 
-### Greedy text of a spill-to-host MoE depends on free VRAM (Dec 2026)
+### Greedy text of a spill-to-host MoE depended on free VRAM (fixed Dec 22 2026)
 
-Qwen3-30B-A3B on the 12 GB card gave several different greedy continuations over repeated runs. Not a kernel race: with `OCAK_N_CPU_MOE` pinned the text is identical on every run (N = 26 three times, 25 twice, 27 twice) and each N gives its own text (first difference at char ~140-150 of ~520 between N = 0, 12 and 26). The default N is derived from the free VRAM at load (`choose_n_cpu_moe`), which varies when the previous process's VRAM is still being released; layers whose experts run on the host round differently from the device kernels. `OCAK_EXPERT_CACHE=0` and the early-submit split are not involved (checked). Pin `OCAK_N_CPU_MOE` when comparing outputs.
+Qwen3-30B-A3B on the 12 GB card gave several greedy continuations over repeated runs, one per `OCAK_N_CPU_MOE` (derived from the free VRAM at load). Only prompts and batches of 8-31 tokens were affected: layers in VRAM ran them through the grouped expert kernels, layers in host memory (which need 32 tokens for that) through the per-token ones, and the two round differently. The difference is small (KL 0.006-0.010, below the 0.009-0.027 between int8 and float activations). `moe_grouped_min` now applies one threshold to all layers of a spilled model: same text for N = 20, 22, 24 and 32, same speed (20-token prompt 0.24 s). Prompts from 32 tokens and decoding were already bit-identical.
 
 ### Long-context quality against llama.cpp (Dec 22 2026)
 
