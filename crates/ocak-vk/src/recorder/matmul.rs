@@ -366,6 +366,9 @@ impl<'a> Recorder<'a> {
         m: u32,
         batch: u32,
     ) -> bool {
+        if crate::select::qmm_use_float(ty) {
+            return false;
+        }
         let Some(qi) = qmmq_index(ty) else { return false };
         if !w_off.is_multiple_of(4) {
             return false;

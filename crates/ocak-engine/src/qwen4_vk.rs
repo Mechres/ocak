@@ -626,8 +626,16 @@ impl PlanInputs {
             } else {
                 0
             };
+            // Cap on a host layer's VRAM expert-cache slots: a smaller cache leaves VRAM for more resident layers
+            // (prefill is dominated by resident layers, decode by cache hits). `OCAK_QWEN4_CACHE_SLOTS=N`.
+            let cap = std::env::var("OCAK_QWEN4_CACHE_SLOTS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(128)
+                .min(128)
+                .max(self.min_slots);
             (!self.cache_off && vram_budget < self.lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots >= self.min_slots)
-                .then(|| slots.min(128))
+                .then(|| slots.min(cap))
         };
         let mut place = vec![Place::Cpu; n_l];
         match cached_plan {
