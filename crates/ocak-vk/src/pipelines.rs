@@ -536,7 +536,8 @@ impl Pipelines {
                 // 1-2% slower pinned to wave32 (Xing / Inkling prefill).
                 // Native subgroup width measured faster on gfx1102 (bench 2048x8192x3072:
                 // Q4K/Q5K -6..-9%, IQ4_XS -3%, Q8_0 hc_down shape -17% vs wave32-pinned).
-                Sg32Policy::PrefillMatmuls => false,
+                // `attn_sparse` needs it for its once-per-wave lookups (-14%).
+                Sg32Policy::PrefillMatmuls => name == "attn_sparse",
                 Sg32Policy::None => false,
             };
             build_pipeline(device, spv, name, nb, pc, use_push_desc, if sg32 { 32 } else { 0 }, cache)
@@ -712,7 +713,11 @@ impl Pipelines {
             idx_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_topk.spv")), "idx_topk", 5, 32)?,
             idx_score: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score.spv")), "idx_score", 5, 32)?,
             idx_score4: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score4.spv")), "idx_score4", 5, 32)?,
-            attn_sparse: bp(kv_spv!("attn_sparse"), "attn_sparse", 7, 40)?,
+            attn_sparse: if has_mixed_dot {
+                bp(kv_spv!("attn_sparse_f2"), "attn_sparse", 7, 40)?
+            } else {
+                bp(kv_spv!("attn_sparse"), "attn_sparse", 7, 40)?
+            },
             gated_rms_norm: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/gated_rms_norm.spv")),
                 "gated_rms_norm",

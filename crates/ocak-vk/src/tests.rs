@@ -1378,6 +1378,68 @@ fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
     assert!(err < 2e-3, "max abs difference {err}");
 }
 
+/// Qwen4's sparse attention at depth: 2048 selected keys per token out of 12K.
+#[test]
+#[ignore = "benchmark"]
+fn vk_qwen4_attn_sparse_bench() {
+    let c = ctx();
+    let mut rng = Lcg(78);
+    let (nh, nkv, hd, kpool, top) = (16usize, 2usize, 256usize, 4usize, 512usize);
+    let (pos0, batch) = (12_288usize, 2048usize);
+    let kv_dim = nkv * hd;
+    let n_pages = (pos0 + batch).div_ceil(16);
+    let mk = |n: usize| c.create_device_buffer((n * 4) as u64).unwrap();
+    let up = |v: &[u32]| {
+        let b = mk(v.len());
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let row: Vec<f32> = (0..1024 * kv_dim).map(|_| rng.f()).collect();
+    let b_row = mk(row.len());
+    c.upload(&b_row, 0, bytemuck::cast_slice(&row)).unwrap();
+    let q: Vec<f32> = (0..batch * nh * hd).map(|_| rng.f()).collect();
+    let (b_q, b_o) = (mk(q.len()), mk(q.len()));
+    c.upload(&b_q, 0, bytemuck::cast_slice(&q)).unwrap();
+    let b_pt = up(&(0..n_pages as u32).collect::<Vec<_>>());
+    let b_kv = mk(n_pages * kv_page_words(nkv, hd));
+    // Neighbouring tokens pick mostly the same blocks, spread over the whole context.
+    let ids: Vec<u32> = (0..batch)
+        .flat_map(|t| (0..top).map(move |b| ((b * (pos0 / kpool) / top) + (t / 64 + b) % 3) as u32))
+        .collect();
+    let (b_ids, b_cnt) = (up(&ids), up(&vec![top as u32; batch]));
+    let mut rec = c.begin();
+    for p in (0..pos0 + batch).step_by(1024) {
+        rec.kv_write_batch(&b_row, 0, &b_row, 0, &b_kv, 0, &b_pt, 0, p as u32, kv_dim as u32, hd as u32, 1024);
+    }
+    rec.finish_and_wait().unwrap();
+    for round in 0..3 {
+        let t0 = std::time::Instant::now();
+        let mut rec = c.begin();
+        for _ in 0..10 {
+            rec.attn_sparse(
+                &b_q,
+                &b_kv,
+                0,
+                &b_pt,
+                &b_ids,
+                &b_cnt,
+                &b_o,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0 as u32,
+                kpool as u32,
+                top as u32,
+                1.0 / (hd as f32).sqrt(),
+                batch as u32,
+            );
+            rec.barrier();
+        }
+        rec.finish_and_wait().unwrap();
+        println!("attn_sparse round {round}: {:.2} ms/call", t0.elapsed().as_secs_f64() * 100.0);
+    }
+}
+
 #[test]
 fn vk_inkling_shaders_match_cpu() {
     let c = ctx();
