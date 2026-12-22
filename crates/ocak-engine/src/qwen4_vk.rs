@@ -350,6 +350,48 @@ struct SeqSet {
     pos3_all: Buffer,
     ple_hist: Buffer,
     cpu: crate::qwen4_exec::State,
+    /// Per-slot MTP drafter state (own KV / indexer caches and capacity), swapped with `GMtp` around a step.
+    mtp: Option<MtpSlot>,
+    /// Deferred single-row drafter KV gap-fills belonging to this slot (see `pending_mtp_warm`).
+    pending_warm: Vec<(Vec<f32>, u32, usize)>,
+}
+
+/// One allocation plan is used both for placement and for creating the buffers.
+#[derive(Clone, Copy)]
+struct DraftLayout {
+    cap: usize,
+    kv: u64,
+    index: Option<(u64, u64)>,
+    raw_gtt: bool,
+}
+
+impl DraftLayout {
+    fn vram(self) -> u64 {
+        self.kv + self.index.map_or(0, |(raw, pooled)| pooled + if self.raw_gtt { 0 } else { raw })
+    }
+}
+
+#[test]
+fn slot_mtp_budget_counts_only_device_buffers() {
+    let mut plan = DraftLayout {
+        cap: 256,
+        kv: 4096,
+        index: Some((1024, 512)),
+        raw_gtt: false,
+    };
+    assert_eq!(plan.vram(), 5632);
+    plan.raw_gtt = true;
+    assert_eq!(plan.vram(), 4608);
+    plan.index = None;
+    assert_eq!(plan.vram(), 4096);
+}
+
+/// Per-slot buffers of the native MTP drafter block (Qwen4 multi-slot MTP).
+struct MtpSlot {
+    kv: Buffer,
+    raw: Option<Buffer>,
+    pooled: Option<Buffer>,
+    cap: usize,
 }
 
 /// One row of a multi-slot decode step: the sequence's slot, its cache position and its RoPE position.
@@ -1603,7 +1645,18 @@ impl Qwen4VkExec {
         swap(&mut self.cap, &mut s.cap);
         swap(&mut self.seq_gtt, &mut s.gtt);
         self.cpu.swap_state(&mut s.cpu);
-        self.pending_mtp_warm.clear();
+        // The MTP drafter's own caches travel with the sequence: each slot has its own drafter state.
+        if let (Some(m), Some(ms)) = (&mut self.mtp, &mut s.mtp) {
+            if let GMixer::Full { kv, idx, .. } = &mut m.layer.mixer {
+                swap(kv, &mut ms.kv);
+                if let (Some(ix), Some(raw), Some(pooled)) = (idx.as_mut(), ms.raw.as_mut(), ms.pooled.as_mut()) {
+                    swap(&mut ix.raw, raw);
+                    swap(&mut ix.pooled, pooled);
+                }
+            }
+            swap(&mut m.cap, &mut ms.cap);
+        }
+        swap(&mut self.pending_mtp_warm, &mut s.pending_warm);
     }
 
     /// Copies the working sequence's state into `set` (`to_set`) or back, each buffer up to the smaller of the two sizes:
@@ -1645,14 +1698,22 @@ impl Qwen4VkExec {
 
     /// A fresh (zeroed) sequence state for `cap` tokens, in VRAM or else in GTT.
     fn new_seq(&self, cap: usize) -> Result<SeqSet, EngineError> {
-        // OCAK_QWEN4_SLOT_GTT=1 puts every slot state in GTT (tests the fallback).
-        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") || !vram_fits(&self.ctx, self.seq_vram_bytes(cap)) {
-            return self.new_seq_in(cap, true);
+        let draft = self.mtp.as_ref().filter(|_| crate::engine::slot_mtp_enabled()).and_then(|m| {
+            let GMixer::Full { kv, idx, .. } = &m.layer.mixer else {
+                return None;
+            };
+            Some(DraftLayout {
+                cap: m.cap,
+                kv: kv.size(),
+                index: idx.as_ref().map(|i| (i.raw.size(), i.pooled.size())),
+                raw_gtt: crate::qwen4_exec::qwen4_raw_in_gtt(),
+            })
+        });
+        let bytes = self.seq_vram_bytes(cap).saturating_add(draft.map_or(0, DraftLayout::vram));
+        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") || !vram_fits(&self.ctx, bytes) {
+            return self.new_seq_in(cap, true, draft);
         }
-        match self.new_seq_in(cap, false) {
-            Ok(s) => Ok(s),
-            Err(_) => self.new_seq_in(cap, true),
-        }
+        self.new_seq_in(cap, false, draft).or_else(|_| self.new_seq_in(cap, true, draft))
     }
 
     /// VRAM one sequence's caches take at `cap` tokens when they are not in GTT.
@@ -1682,7 +1743,7 @@ impl Qwen4VkExec {
         bytes
     }
 
-    fn new_seq_in(&self, cap: usize, gtt: bool) -> Result<SeqSet, EngineError> {
+    fn new_seq_in(&self, cap: usize, gtt: bool, draft: Option<DraftLayout>) -> Result<SeqSet, EngineError> {
         let ctx = &self.ctx;
         let z = |n: usize| if gtt { zeros_gtt(ctx, n) } else { zeros(ctx, n) };
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
@@ -1719,6 +1780,33 @@ impl Qwen4VkExec {
                 }
             }
         }
+        // Parked snapshots never carry draft buffers: resumed requests warm a new drafter.
+        let mtp = if let Some(plan) = draft {
+            let kv = if gtt {
+                ctx.create_gtt_buffer(plan.kv)
+            } else {
+                ctx.create_device_buffer(plan.kv)
+            }
+            .map_err(be)?;
+            let (raw, pooled) = if let Some((r, p)) = plan.index {
+                let raw = if gtt || plan.raw_gtt {
+                    zeros_gtt(ctx, r as usize / 4)?
+                } else {
+                    zeros(ctx, r as usize / 4)?
+                };
+                (Some(raw), Some(z(p as usize / 4)?))
+            } else {
+                (None, None)
+            };
+            Some(MtpSlot {
+                kv,
+                raw,
+                pooled,
+                cap: plan.cap,
+            })
+        } else {
+            None
+        };
         Ok(SeqSet {
             cap,
             gtt,
@@ -1727,6 +1815,8 @@ impl Qwen4VkExec {
             pos3_all: z((cap + self.pb_pad) * 3)?,
             ple_hist: z(self.b.ple_hist.size() as usize / 4)?,
             cpu: Default::default(),
+            mtp,
+            pending_warm: Vec::new(),
         })
     }
 
@@ -3726,7 +3816,7 @@ impl Executor for Qwen4VkExec {
         if len == 0 || len > self.cap {
             return Ok(false);
         }
-        let Ok(mut set) = self.new_seq_in(len.next_multiple_of(16), true) else {
+        let Ok(mut set) = self.new_seq_in(len.next_multiple_of(16), true, None) else {
             return Ok(false);
         };
         self.copy_seq(&set, true)?;

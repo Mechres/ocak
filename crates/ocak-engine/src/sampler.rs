@@ -72,6 +72,10 @@ impl Sampler {
         }
     }
 
+    pub fn params(&self) -> &SamplerParams {
+        &self.p
+    }
+
     fn next_u64(&mut self) -> u64 {
         // splitmix64
         self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);

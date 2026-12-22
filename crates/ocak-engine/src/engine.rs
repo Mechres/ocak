@@ -2537,10 +2537,12 @@ impl NativeEngine {
             cache_n,
             pages,
             prompt_len,
+            mtp_rows: Vec::new(),
         })
     }
 
     pub fn open_slot(&mut self, req: GenRequest) -> Result<ActiveSlot, EngineError> {
+        let want_mtp = self.slot_mtp_ok(&req);
         let PreparedSlot {
             tokens,
             spans,
@@ -2552,7 +2554,9 @@ impl NativeEngine {
             cache_n,
             pages,
             prompt_len,
+            mtp_rows: _,
         } = self.prepare_slot(&req)?;
+        let mut mtp_rows: Vec<Vec<f32>> = Vec::new();
         if let Some(l) = swa_lease {
             self.exec.set_swa_lease(l);
         }
@@ -2571,11 +2575,28 @@ impl NativeEngine {
             let mut seg_start = cache_n;
             for &seg_end in &bounds {
                 let is_last = seg_end == prompt_len;
-                let out = Out {
-                    logits: is_last,
-                    hidden: false,
+                let r = if is_last && want_mtp {
+                    // Collect the last 256 residual hidden rows for the slot's MTP drafter warm-up.
+                    match self
+                        .exec
+                        .forward_batch_collect_hiddens_tail(&tokens[seg_start..seg_end], seg_start, &pages, 256)
+                    {
+                        Ok(rows) => {
+                            let len = rows.len();
+                            let keep = len.min(256);
+                            mtp_rows = rows.into_iter().skip(len - keep).collect();
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    let out = Out {
+                        logits: is_last,
+                        hidden: false,
+                    };
+                    self.exec.forward_batch(&tokens[seg_start..seg_end], seg_start, &pages, out)
                 };
-                if let Err(e) = self.exec.forward_batch(&tokens[seg_start..seg_end], seg_start, &pages, out) {
+                if let Err(e) = r {
                     self.pager.release(&pages);
                     if let Some(id) = rec_slot {
                         self.release_rec_slot(id);
@@ -2602,6 +2623,7 @@ impl NativeEngine {
                 cache_n,
                 pages,
                 prompt_len,
+                mtp_rows,
             },
             t_prefill.elapsed().as_secs_f64() * 1000.0,
         )
@@ -2652,6 +2674,7 @@ impl NativeEngine {
             prep,
             req,
             prefill_ms: 0.0,
+            mtp_tail: Vec::new(),
         })
     }
 
@@ -2672,14 +2695,40 @@ impl NativeEngine {
         let end = (p.next + max_tokens.max(1)).min(limit);
         let is_last = end == prompt_len;
         let t0 = Instant::now();
-        let out = Out {
-            logits: is_last,
-            hidden: false,
-        };
         if let Some(l) = p.prep.swa_lease {
             self.exec.set_swa_lease(l);
         }
-        let r = self.exec.forward_batch(&p.prep.tokens[p.next..end], p.next, &p.prep.pages, out);
+        let want_mtp = self.slot_mtp_ok(&p.req);
+        let win_start = prompt_len.saturating_sub(256);
+        let need_rows = if want_mtp && end > win_start {
+            end - p.next.max(win_start)
+        } else {
+            0
+        };
+        let chunk_len = end - p.next;
+        let r: Result<(), EngineError> = if need_rows > 0 {
+            match self
+                .exec
+                .forward_batch_collect_hiddens_tail(&p.prep.tokens[p.next..end], p.next, &p.prep.pages, need_rows)
+            {
+                Ok(rows) => {
+                    let filled: Vec<Vec<f32>> = rows.into_iter().skip(chunk_len - need_rows).collect();
+                    p.mtp_tail.extend(filled);
+                    if p.mtp_tail.len() > 256 {
+                        let cut = p.mtp_tail.len() - 256;
+                        p.mtp_tail.drain(..cut);
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let out = Out {
+                logits: is_last,
+                hidden: false,
+            };
+            self.exec.forward_batch(&p.prep.tokens[p.next..end], p.next, &p.prep.pages, out)
+        };
         p.prefill_ms += t0.elapsed().as_secs_f64() * 1000.0;
         r?;
         p.next = end;
@@ -2691,9 +2740,10 @@ impl NativeEngine {
     }
 
     /// Completes a pending slot whose prompt has been fully evaluated.
-    pub fn finish_slot(&mut self, p: PendingSlot) -> Result<ActiveSlot, EngineError> {
+    pub fn finish_slot(&mut self, mut p: PendingSlot) -> Result<ActiveSlot, EngineError> {
         debug_assert!(p.next >= p.prep.prompt_len);
         self.hybrid_pending = false;
+        p.prep.mtp_rows = std::mem::take(&mut p.mtp_tail);
         self.finish_slot_open(&p.req, p.prep, p.prefill_ms)
     }
 
@@ -2720,8 +2770,29 @@ impl NativeEngine {
             cache_n,
             pages,
             prompt_len,
+            mtp_rows,
             ..
         } = prep;
+        // Native MTP state for multi-slot decode: the prefill collected the prompt tail's residual hidden rows
+        // when this request is eligible. Warm the slot's drafter KV on up to 256 prompt pairs while the working
+        // state still holds this sequence's prefill result (the slot's own drafter caches travel with `slot_state_save`).
+        let prefill_h = if rec_slot.is_some() && !has_images && self.slot_mtp_ok(req) {
+            self.exec.mtp_hidden().to_vec()
+        } else {
+            Vec::new()
+        };
+        let mtp_ok = !prefill_h.is_empty();
+        let mut mtp_pos = 0usize;
+        if mtp_ok && std::env::var("OCAK_SLOTS_MTP_WARM").map_or(true, |v| v != "0") && rec_slot.is_some() {
+            // Prefix hits and snapshot boundaries may leave less than a full window.
+            let pairs = mtp_rows.len().min(prompt_len).saturating_sub(1);
+            if pairs > 0 {
+                match self.exec.mtp_warm(&mtp_rows[..pairs], &tokens[prompt_len - pairs..prompt_len], 0) {
+                    Ok(n) => mtp_pos = n,
+                    Err(e) => eprintln!("ocak: qwen4exp slot MTP prompt warm failed: {e}"),
+                }
+            }
+        }
         if let Some(id) = rec_slot {
             if let Err(e) = self.exec.slot_state_save(id) {
                 self.pager.release(&pages);
@@ -2777,11 +2848,19 @@ impl NativeEngine {
             logprobs: Vec::new(),
             rope_delta: slot_delta,
             cache_keys,
+            mtp_ok,
+            mtp_h: prefill_h,
+            mtp_pos,
+            mtp_ema: 0.80,
+            mtp_step: 0,
+            forced_tok: None,
+            mtp_drafted: 0,
+            mtp_accepted: 0,
         })
     }
 
-    /// Advances all active slots by 1 token, executing the forward pass for all remaining slots
-    /// in a single batched `forward_multi_slot` GPU submit! Returns `done[i]` for each slot.
+    /// Row-batch concurrent slots. A lone eligible slot may emit additional verified tokens.
+    /// Returns `done[i]` for each slot.
     pub fn step_slots<F>(&mut self, slots: &mut [ActiveSlot], mut on_token: F) -> Result<Vec<bool>, EngineError>
     where
         F: FnMut(usize, u32, &str) -> bool,
@@ -2804,7 +2883,9 @@ impl NativeEngine {
                 continue;
             }
             let raw_logits = s.lp_k.map(|_| s.logits.clone());
-            let next_tok = if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
+            let next_tok = if let Some(ft) = s.forced_tok.take() {
+                ft
+            } else if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
                 forced
             } else {
                 if let Some(jg) = &s.json_g {
@@ -2816,12 +2897,7 @@ impl NativeEngine {
                 s.logprobs.push(token_logprob(&self.tokenizer, raw, next_tok, k));
             }
             if self.tokenizer.is_eog(next_tok) {
-                s.finish = FinishReason::Stop;
-                s.done = true;
-                let tail = s.drain_tail();
-                if !tail.is_empty() {
-                    let _ = on_token(i, 0, &tail);
-                }
+                s.finish_eog(i, &mut on_token);
                 continue;
             }
             s.sampler.accept(next_tok);
@@ -2885,6 +2961,7 @@ impl NativeEngine {
             need_fwd.push(i);
         }
 
+        invalidate_interleaved(slots, &need_fwd, self.hybrid_pending);
         if need_fwd.len() >= 2 {
             let steps: Vec<SlotStep<'_>> = need_fwd
                 .iter()
@@ -2911,28 +2988,32 @@ impl NativeEngine {
                 }
             }
         } else if let Some(&idx) = need_fwd.first() {
-            // While a hybrid prompt is chunk-prefilling, forward_one_slot parks and restores the whole
-            // working recurrent state (~600 MiB of copies per token on 27B). The multi-slot path runs
-            // on the slot's own state in place, so use it for a single step too.
-            let mut done = false;
-            if self.hybrid_pending && slots[idx].rec_slot.is_some() {
-                let s = &slots[idx];
-                let step = SlotStep {
-                    token: *s.tokens.last().unwrap(),
-                    pos: s.tokens.len() - 1,
-                    page_table: &s.pages,
-                    rec_slot: s.rec_slot.unwrap_or(usize::MAX),
-                    rope_delta: s.rope_delta,
-                    swa_lease: s.swa_lease.unwrap_or(0),
-                };
-                if let Some(mut l) = self.exec.forward_multi_slot(&[step])? {
-                    slots[idx].logits = l.swap_remove(0);
-                    slots[idx].eval_len = slots[idx].tokens.len();
-                    done = true;
+            if slots[idx].mtp_ok && slots[idx].rec_slot.is_some() {
+                self.step_slot_mtp(&mut slots[idx], idx, &mut on_token)?;
+            } else {
+                // While a hybrid prompt is chunk-prefilling, forward_one_slot parks and restores the whole
+                // working recurrent state (~600 MiB of copies per token on 27B). The multi-slot path runs
+                // on the slot's own state in place, so use it for a single step too.
+                let mut done = false;
+                if self.hybrid_pending && slots[idx].rec_slot.is_some() {
+                    let s = &slots[idx];
+                    let step = SlotStep {
+                        token: *s.tokens.last().unwrap(),
+                        pos: s.tokens.len() - 1,
+                        page_table: &s.pages,
+                        rec_slot: s.rec_slot.unwrap_or(usize::MAX),
+                        rope_delta: s.rope_delta,
+                        swa_lease: s.swa_lease.unwrap_or(0),
+                    };
+                    if let Some(mut l) = self.exec.forward_multi_slot(&[step])? {
+                        slots[idx].logits = l.swap_remove(0);
+                        slots[idx].eval_len = slots[idx].tokens.len();
+                        done = true;
+                    }
                 }
-            }
-            if !done {
-                self.forward_one_slot(&mut slots[idx])?;
+                if !done {
+                    self.forward_one_slot(&mut slots[idx])?;
+                }
             }
         }
 
@@ -2985,8 +3066,8 @@ impl NativeEngine {
             } else {
                 0.0
             },
-            mtp_drafted: 0,
-            mtp_accepted: 0,
+            mtp_drafted: slot.mtp_drafted,
+            mtp_accepted: slot.mtp_accepted,
         };
         GenResult {
             stop_sequence: slot.stopf.matched().map(str::to_string),
@@ -3011,6 +3092,8 @@ struct PreparedSlot {
     cache_n: usize,
     pages: Vec<u32>,
     prompt_len: usize,
+    /// Residual hidden rows of the evaluated prompt tail (last <= 256 tokens) for the slot's MTP warm-up.
+    mtp_rows: Vec<Vec<f32>>,
 }
 
 /// A slot whose prompt is being evaluated chunk by chunk (see `Engine::begin_slot_chunked`).
@@ -3022,6 +3105,8 @@ pub struct PendingSlot {
     bounds: Vec<usize>,
     bound_idx: usize,
     prefill_ms: f64,
+    /// Rolling tail (last <= 256) of the evaluated prompt tokens' residual hidden rows for MTP warm-up.
+    mtp_tail: Vec<Vec<f32>>,
 }
 
 impl PendingSlot {
@@ -3029,6 +3114,19 @@ impl PendingSlot {
     pub fn remaining(&self) -> usize {
         self.prep.prompt_len.saturating_sub(self.next)
     }
+}
+
+// A plain interleaved forward does not advance the drafter's hidden row or KV position.
+fn invalidate_interleaved(slots: &mut [ActiveSlot], rows: &[usize], pending: bool) {
+    if rows.len() > 1 || pending {
+        for &idx in rows {
+            slots[idx].disable_drafter();
+        }
+    }
+}
+
+pub(crate) fn slot_mtp_enabled() -> bool {
+    std::env::var_os("OCAK_DISABLE_MTP").is_none() && std::env::var("OCAK_SLOTS_MTP").map_or(true, |v| v != "0")
 }
 
 pub struct ActiveSlot {
@@ -3062,9 +3160,35 @@ pub struct ActiveSlot {
     rope_delta: i64,
     /// Radix keys of the prompt when it holds images (pad tokens replaced by content-derived ids); empty otherwise.
     cache_keys: Vec<u32>,
+    /// Multi-slot native MTP state: the slot's drafter is warmed on the prompt tail and drafts 1..3 tokens per step.
+    mtp_ok: bool,
+    /// The slot's MTP drafter KV/indexer caches live in its own `SeqSet` (`slot_state_load`/`slot_state_save`).
+    mtp_h: Vec<f32>,
+    mtp_pos: usize,
+    mtp_ema: f32,
+    mtp_step: usize,
+    /// Already selected by greedy or sampled verification; do not sample it twice.
+    forced_tok: Option<u32>,
+    mtp_drafted: usize,
+    mtp_accepted: usize,
 }
 
 impl ActiveSlot {
+    fn disable_drafter(&mut self) {
+        self.mtp_ok = false;
+        self.mtp_h = Vec::new();
+        self.mtp_pos = 0;
+    }
+
+    fn finish_eog(&mut self, i: usize, emit: &mut impl FnMut(usize, u32, &str) -> bool) {
+        self.finish = FinishReason::Stop;
+        self.done = true;
+        let tail = self.drain_tail();
+        if !tail.is_empty() {
+            emit(i, 0, &tail);
+        }
+    }
+
     /// Log-probabilities recorded so far (empty unless the request set `GenRequest::logprobs`).
     pub fn logprobs(&self) -> &[TokenLogprob] {
         &self.logprobs
@@ -3303,6 +3427,208 @@ impl NativeEngine {
         self.rec_slot_free.push(id);
     }
 
+    /// Only Qwen4 text slots with unconstrained output can use the native drafter.
+    fn slot_mtp_ok(&self, req: &GenRequest) -> bool {
+        self.native_mtp
+            && self.verify_cap >= 1
+            && self.cfg.arch == "qwen4exp"
+            && req.images.is_empty()
+            && slot_mtp_enabled()
+            && !req.json_mode
+            && req.thinking.is_none()
+            && req.logprobs.is_none()
+    }
+
+    /// One multi-slot decode step with native MTP (Qwen4): the slot drafts 1..3 tokens through the shared MTP
+    /// head (its own per-slot drafter KV/indexer caches and hidden state), verifies them in one batched pass on
+    /// the slot's own recurrent state, accepts the greedy/sampled prefix and rolls the recurrent state back.
+    /// On any non-eligible step (grammar, thinking, logprobs) it falls back to a plain single-token step.
+    fn step_slot_mtp<F>(&mut self, s: &mut ActiveSlot, i: usize, on_token: &mut F) -> Result<(), EngineError>
+    where
+        F: FnMut(usize, u32, &str) -> bool,
+    {
+        let Some(id) = s.rec_slot else {
+            return self.forward_one_slot(s);
+        };
+        let pos = s.tokens.len() - 1;
+        let mtp_ready = s.mtp_ok && s.lp_k.is_none() && s.json_g.is_none() && s.think_gov.is_none();
+        if !mtp_ready || s.mtp_h.is_empty() {
+            return self.forward_one_slot(s);
+        }
+        let want_nd = self.verify_cap.min(3);
+        let probe = s.mtp_step.is_multiple_of(16);
+        s.mtp_step += 1;
+        // Skip drafting while recent accept-per-draft is too low to pay for the verify batch
+        // (a 2-token verify costs ~1.8x a single token); probe every 16 tokens to notice recovery.
+        if !probe && s.mtp_ema < 0.55 {
+            return self.forward_one_slot(s);
+        }
+        let mut nd = if s.mtp_ema >= 0.80 { want_nd } else { 1 };
+        let room = s
+            .max_tokens
+            .saturating_sub(s.gen_tokens.len() + 1)
+            .min(self.max_ctx.saturating_sub(s.tokens.len() + 1));
+        nd = nd.min(room);
+        while nd > 0 && s.pages.len() < (pos + nd) / PAGE_TOKENS + 1 {
+            match self.pager.alloc_page() {
+                Some(pg) => s.pages.push(pg),
+                None => nd -= 1,
+            }
+        }
+        if nd == 0 {
+            return self.forward_one_slot(s);
+        }
+        self.exec.slot_state_load(id)?;
+        let outcome = (|| -> Result<(), EngineError> {
+            self.exec.set_rope_delta(s.rope_delta)?;
+            if let Some(l) = s.swa_lease {
+                self.exec.set_swa_lease(l);
+            }
+            let next_tok = *s.tokens.last().unwrap();
+            let p0 = s.mtp_pos;
+            let mut drafts: Vec<u32> = Vec::with_capacity(nd);
+            if let Some(d) = self.dr_draft(&s.mtp_h, next_tok, p0) {
+                drafts.push(d);
+                while drafts.len() < nd {
+                    let at = p0 + drafts.len();
+                    match self.dr_chain(*drafts.last().unwrap(), at) {
+                        Some(d2) => drafts.push(d2),
+                        None => break,
+                    }
+                }
+            }
+            let mut verified = false;
+            if !drafts.is_empty() {
+                let vtoks: Vec<u32> = std::iter::once(next_tok).chain(drafts.iter().copied()).collect();
+                let greedy = {
+                    let p = s.sampler.params();
+                    p.temperature <= 0.0 && (p.repeat_penalty - 1.0).abs() < 1e-6 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0
+                };
+                let mut vrows: Option<Vec<u32>> = None;
+                let mut lsrows: Option<Vec<Vec<f32>>> = None;
+                let mut hs: Vec<Vec<f32>> = Vec::new();
+                let mut ok = false;
+                if greedy {
+                    if let Some((v, h)) = self.exec.forward_verify_argmax(&vtoks, pos, &s.pages)? {
+                        vrows = Some(v);
+                        hs = h;
+                        ok = true;
+                    }
+                } else if let Some((ls, h)) = self.exec.forward_verify_logits(&vtoks, pos, &s.pages)? {
+                    lsrows = Some(ls);
+                    hs = h;
+                    ok = true;
+                }
+                if ok {
+                    verified = true;
+                    let nd = drafts.len();
+                    s.mtp_drafted += nd;
+                    let mut chosen = if greedy {
+                        vrows.as_ref().unwrap()[0]
+                    } else {
+                        s.sampler.sample(&mut lsrows.as_mut().unwrap()[0])
+                    };
+                    let mut acc = 0usize;
+                    let mut next_pos = p0 + 1;
+                    let mut early = false;
+                    while acc < nd && chosen == drafts[acc] {
+                        let dt = drafts[acc];
+                        if self.tokenizer.is_eog(dt) {
+                            self.exec.restore_recurrent_to(acc)?;
+                            s.finish_eog(i, on_token);
+                            s.eval_len = s.tokens.len();
+                            early = true;
+                            break;
+                        }
+                        s.mtp_accepted += 1;
+                        s.sampler.accept(dt);
+                        let b2 = self.tokenizer.token_bytes_ref(dt);
+                        let p2 = s.detok.push(b2);
+                        s.gen_tokens.push(dt);
+                        s.tokens.push(dt);
+                        let (emit, stopped) = s.stopf.push(&p2);
+                        s.full_text.push_str(&emit);
+                        if stopped {
+                            let _ = on_token(i, dt, &emit);
+                            s.finish = FinishReason::Stop;
+                            s.done = true;
+                            if acc + 1 < nd {
+                                self.exec.restore_recurrent_to(acc + 1)?;
+                            }
+                            s.eval_len = s.tokens.len();
+                            early = true;
+                            break;
+                        }
+                        if !on_token(i, dt, &emit) {
+                            s.finish = FinishReason::Cancelled;
+                            s.done = true;
+                            if acc + 1 < nd {
+                                self.exec.restore_recurrent_to(acc + 1)?;
+                            }
+                            s.eval_len = s.tokens.len();
+                            early = true;
+                            break;
+                        }
+                        if s.gen_tokens.len() >= s.max_tokens || s.tokens.len() >= self.max_ctx {
+                            s.done = true;
+                            if acc + 1 < nd {
+                                self.exec.restore_recurrent_to(acc + 1)?;
+                            }
+                            s.eval_len = s.tokens.len();
+                            let tail = s.drain_tail();
+                            if !tail.is_empty() {
+                                let _ = on_token(i, 0, &tail);
+                            }
+                            early = true;
+                            break;
+                        }
+                        if self.dr_warm(&hs[acc], dt, next_pos) {
+                            next_pos += 1;
+                        }
+                        acc += 1;
+                        if acc < nd {
+                            chosen = if greedy {
+                                vrows.as_ref().unwrap()[acc]
+                            } else {
+                                s.sampler.sample(&mut lsrows.as_mut().unwrap()[acc])
+                            };
+                        }
+                    }
+                    if !early {
+                        s.mtp_ema = 0.8 * s.mtp_ema + 0.2 * (acc as f32 / nd as f32);
+                        if acc < nd {
+                            self.exec.restore_recurrent_to(acc)?;
+                            s.forced_tok = Some(chosen);
+                            s.eval_len = s.tokens.len();
+                            s.mtp_h = hs[acc].clone();
+                            s.mtp_pos = next_pos;
+                        } else {
+                            if greedy {
+                                s.forced_tok = Some(vrows.as_ref().unwrap()[nd]);
+                                s.mtp_h = hs[nd].clone();
+                            } else {
+                                s.logits.copy_from_slice(&lsrows.as_ref().unwrap()[nd]);
+                                s.mtp_h = hs[nd].clone();
+                                s.forced_tok = None;
+                            }
+                            s.eval_len = s.tokens.len();
+                            s.mtp_pos = next_pos;
+                        }
+                    }
+                }
+            }
+            if !verified {
+                // Unsupported verification cannot keep a coherent draft history.
+                s.disable_drafter();
+                self.forward_loaded_slot(s)?;
+                s.forced_tok = None;
+            }
+            Ok(())
+        })();
+        let save = self.exec.slot_state_save(id);
+        outcome.and(save)
+    }
+
     /// One decode step for a single slot through the working state (hybrid: slot state in/out).
     fn forward_one_slot(&mut self, s: &mut ActiveSlot) -> Result<(), EngineError> {
         // A chunked hybrid prompt in progress owns the working recurrent state: park it while this slot uses it.
@@ -3310,9 +3636,19 @@ impl NativeEngine {
         if self.hybrid_pending && parked.is_none() {
             return Err(EngineError::Backend("cannot park the recurrent state of a pending prompt".into()));
         }
-        if let Some(id) = s.rec_slot {
-            self.exec.slot_state_load(id)?;
-        }
+        let result = (|| {
+            if let Some(id) = s.rec_slot {
+                self.exec.slot_state_load(id)?;
+            }
+            let forward = self.forward_loaded_slot(s);
+            let save = s.rec_slot.map(|id| self.exec.slot_state_save(id)).transpose();
+            forward.and(save.map(|_| ()))
+        })();
+        let restored = parked.map(|state| self.exec.import_recurrent(&state)).transpose();
+        result.and(restored.map(|_| ()))
+    }
+
+    fn forward_loaded_slot(&mut self, s: &mut ActiveSlot) -> Result<(), EngineError> {
         self.exec.set_rope_delta(s.rope_delta)?;
         if let Some(l) = s.swa_lease {
             self.exec.set_swa_lease(l);
@@ -3323,17 +3659,15 @@ impl NativeEngine {
             &s.pages,
             Out {
                 logits: true,
-                hidden: false,
+                hidden: s.mtp_ok,
             },
         )?;
-        if let Some(id) = s.rec_slot {
-            self.exec.slot_state_save(id)?;
-        }
         s.logits.copy_from_slice(self.exec.logits());
-        s.eval_len = s.tokens.len();
-        if let Some(state) = parked {
-            self.exec.import_recurrent(&state)?;
+        if s.mtp_ok {
+            s.mtp_h.clear();
+            s.mtp_h.extend_from_slice(self.exec.mtp_hidden());
         }
+        s.eval_len = s.tokens.len();
         Ok(())
     }
 }
@@ -4704,6 +5038,85 @@ mod tests {
         Out, ParkedSeq,
     };
 
+    fn draft_slot() -> super::ActiveSlot {
+        super::ActiveSlot {
+            max_tokens: 32,
+            stopf: super::StopFilter::new(&["END".into()]),
+            tokens: vec![1],
+            eval_len: 1,
+            pages: vec![],
+            pager_epoch: 0,
+            logits: vec![],
+            sampler: super::Sampler::new(Default::default()),
+            detok: super::IncrementalDetokenizer::new(),
+            json_g: None,
+            think_gov: None,
+            gen_tokens: vec![],
+            full_text: String::new(),
+            finish: super::FinishReason::Length,
+            prompt_len: 1,
+            cache_n: 0,
+            prefill_eval_n: 1,
+            prompt_ms: 0.0,
+            t_dec: std::time::Instant::now(),
+            done: false,
+            rec_slot: Some(0),
+            swa_lease: None,
+            lp_k: None,
+            logprobs: vec![],
+            rope_delta: 0,
+            cache_keys: vec![],
+            mtp_ok: true,
+            mtp_h: vec![1.0],
+            mtp_pos: 7,
+            mtp_ema: 0.8,
+            mtp_step: 0,
+            forced_tok: None,
+            mtp_drafted: 0,
+            mtp_accepted: 0,
+        }
+    }
+
+    #[test]
+    fn slot_mtp_eog_flushes_partial_stop_once() {
+        let mut s = draft_slot();
+        let (piece, stopped) = s.stopf.push("hello EN");
+        assert!(!stopped);
+        s.full_text.push_str(&piece);
+        let mut streamed = piece;
+        s.finish_eog(2, &mut |i, t, p| {
+            assert_eq!((i, t, p), (2, 0, "EN"));
+            streamed.push_str(p);
+            true
+        });
+        assert!(s.done && matches!(s.finish, super::FinishReason::Stop));
+        assert_eq!(streamed, "hello EN");
+        assert_eq!(streamed, s.full_text);
+        assert!(s.drain_tail().is_empty());
+    }
+
+    #[test]
+    fn slot_mtp_never_flushes_matched_stop() {
+        let mut s = draft_slot();
+        assert_eq!(s.stopf.push("EN"), (String::new(), false));
+        assert_eq!(s.stopf.push("Dhidden"), (String::new(), true));
+        s.finish_eog(0, &mut |_, _, _| panic!("leaked a stop sequence"));
+        assert!(s.full_text.is_empty());
+    }
+
+    #[test]
+    fn slot_mtp_interleaving_invalidates_only_live_drafters() {
+        let mut slots = [draft_slot(), draft_slot()];
+        super::invalidate_interleaved(&mut slots, &[0], false);
+        assert!(slots[0].mtp_ok);
+        super::invalidate_interleaved(&mut slots, &[0], true);
+        assert!(!slots[0].mtp_ok && slots[0].mtp_h.is_empty() && slots[0].mtp_pos == 0);
+        assert!(slots[1].mtp_ok);
+        super::invalidate_interleaved(&mut slots, &[0, 1], false);
+        super::invalidate_interleaved(&mut slots, &[1], false);
+        assert!(slots.iter().all(|s| !s.mtp_ok && s.mtp_h.is_empty()));
+    }
+
     #[test]
     fn slot_history_never_includes_an_unevaluated_tail() {
         let tokens = [1, 2, 3, 4];
@@ -5545,6 +5958,79 @@ mod tests {
             "Once upon a time ".repeat(30) + "there was a",
         ];
         multi_slot_matches_solo(&model, &prompts, 2048, 256);
+    }
+
+    #[test]
+    #[ignore = "requires an exclusive Vulkan GPU and OCAK_QWEN4_TEST_MODEL with MTP"]
+    fn qwen4_slot_mtp_matches_plain_and_streams() {
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let model = std::env::var("OCAK_QWEN4_TEST_MODEL").expect("set OCAK_QWEN4_TEST_MODEL");
+        let mut engine = NativeEngine::load(
+            &model,
+            EngineOptions {
+                backend: BackendKind::Vulkan,
+                max_ctx: 4096,
+                kv_pages: 512,
+            },
+        )
+        .unwrap();
+        engine.set_prompt_lookup(false);
+        assert!(engine.native_mtp && super::slot_mtp_enabled());
+        for (temp, cancel) in [(0.0, false), (0.7, false), (0.0, true)] {
+            let mut run = |enabled| {
+                engine.clear_kv();
+                engine.native_mtp = enabled;
+                let req = GenRequest {
+                    prompt: "<|im_start|>user\nCount from 1 to 100.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".into(),
+                    parse_special: true,
+                    max_tokens: 96,
+                    sampler: SamplerParams {
+                        temperature: temp,
+                        seed: 1234,
+                        ..Default::default()
+                    },
+                    stop: Vec::new(),
+                    json_mode: false,
+                    json_schema: None,
+                    logprobs: None,
+                    thinking: None,
+                    images: Vec::new(),
+                };
+                let mut slot = engine.open_slot(req).unwrap();
+                let mut text = String::new();
+                let mut count = 0;
+                while !slot.done {
+                    engine
+                        .step_slots(std::slice::from_mut(&mut slot), |_, _, p| {
+                            text.push_str(p);
+                            count += 1;
+                            !cancel || count < 7
+                        })
+                        .unwrap();
+                }
+                let r = engine.close_slot(slot);
+                assert_eq!(matches!(r.finish_reason, super::FinishReason::Cancelled), cancel);
+                assert_eq!(r.text, text);
+                assert_eq!(r.timings.mtp_drafted > 0, enabled);
+                r.tokens
+            };
+            let reference = run(false);
+            assert_eq!(run(true), reference);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an exclusive Vulkan GPU and OCAK_QWEN4_TEST_MODEL"]
+    fn qwen4_slot_mtp_concurrency_parity() {
+        let model = std::env::var("OCAK_QWEN4_TEST_MODEL").expect("set OCAK_QWEN4_TEST_MODEL");
+        let prompts: Vec<_> = (1..=8)
+            .map(|i| format!("<|im_start|>user\nCount from {i} to 100.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+            .collect();
+        for n in [2, 4, 8] {
+            multi_slot_matches_solo(&model, &prompts[..n], 4096, 2048);
+        }
     }
 
     /// Qwen4 (`qwen4exp`) slots through the engine (`open_slot` / `step_slots`, as the server runs concurrent requests)
