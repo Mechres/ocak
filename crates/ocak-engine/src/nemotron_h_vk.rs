@@ -137,6 +137,8 @@ pub struct NemotronHVkExec {
     pb: usize,
     /// Layers per prefill submission: a long chunk in one submit can pass amdgpu's 2 s hang timeout.
     split_layers: usize,
+    pacer: crate::submit_pace::SubmitPacer,
+    attn_pacer: crate::submit_pace::SubmitPacer,
     /// Early submission layer for decode (`bt == 1`, 0 = off): lets the GPU start while the CPU records the rest.
     decode_split: usize,
     tok_embd: WeightBuf,
@@ -161,7 +163,9 @@ impl NemotronHVkExec {
         let ctx = VkContext::new().map_err(be)?;
         let max_ctx = max_ctx.min(cfg.n_ctx).max(1);
         let env_usize = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok());
-        let pb = env_usize("OCAK_NEMOTRON_PB").unwrap_or(512).clamp(16, 2048);
+        // 1024 against 512 on an RX 6700 XT: Cascade-3 1141 / 852 tok/s, Bolt 524 / 441 (8K-token prompts). 2048 gives
+        // Cascade-3 another 10% (1256) but Bolt only 453, and its scratch costs a resident layer.
+        let pb = env_usize("OCAK_NEMOTRON_PB").unwrap_or(1024).clamp(16, 2048).min(max_ctx.max(16));
         let split_layers = env_usize("OCAK_NEMOTRON_PREFILL_SPLIT").unwrap_or(8).max(1);
         let decode_split = env_usize("OCAK_NEMOTRON_SPLIT").unwrap_or(6);
         let hd_ssm = cfg.ssm_head_dim();
@@ -476,6 +480,8 @@ impl NemotronHVkExec {
             max_ctx,
             pb,
             split_layers,
+            pacer: crate::submit_pace::SubmitPacer::new(split_layers),
+            attn_pacer: crate::submit_pace::SubmitPacer::new(1),
             decode_split,
             tok_embd,
             output_norm,
@@ -557,6 +563,7 @@ impl NemotronHVkExec {
         rec.barrier();
 
         let mut pending_add = false;
+        let mut paced_layers = 0usize;
         for li in 0..c.n_layer {
             let l = &self.layers[li];
             if li + 1 == c.n_layer && !need_last_ffn && matches!(l.op, VkOp::Moe { .. } | VkOp::Dense { .. }) {
@@ -969,6 +976,26 @@ impl NemotronHVkExec {
             }
             rec.barrier();
             pending_add = true;
+            if bt as usize >= crate::submit_pace::MIN_ROWS {
+                // Only the attention layers get slower with depth, so each is a submission of its own with its own pacer.
+                let is_attn = |i: usize| matches!(self.layers[i].op, VkOp::Attn { .. });
+                paced_layers += 1;
+                let rows = bt as usize;
+                let (pacer, keys) = if is_attn(li) {
+                    (&self.attn_pacer, pos0 + rows)
+                } else {
+                    (&self.pacer, 0)
+                };
+                if li + 1 < c.n_layer && (is_attn(li) || is_attn(li + 1) || paced_layers >= pacer.layers(rows, keys)) {
+                    let t0 = std::time::Instant::now();
+                    rec.finish_and_wait().map_err(be)?;
+                    pacer.record(paced_layers, rows, keys, t0.elapsed());
+                    paced_layers = 0;
+                    rec = self.ctx.try_begin().map_err(be)?;
+                    rec.set_defer_barriers(true);
+                }
+                continue;
+            }
             let do_split = if bt == 1 {
                 self.decode_split > 0 && li + 1 == self.decode_split
             } else {
@@ -1170,7 +1197,7 @@ impl Executor for NemotronHVkExec {
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
         let mut off = 0usize;
         while off < tokens.len() {
-            let end = (off + self.pb).min(tokens.len());
+            let end = (off + self.attn_pacer.rows(self.pb, pos0 + off)).min(tokens.len());
             let last = end == tokens.len();
             self.run_chunk(&tokens[off..end], pos0 + off, last && out.logits, last && out.hidden, false)?;
             off = end;
