@@ -182,8 +182,8 @@ ocakd --models-dir ~/models --port 8090
 ```
 
 Then point any OpenAI-compatible client at `http://127.0.0.1:8090/v1` or open the dashboard at
-`http://127.0.0.1:8090/ui`. `ocak connect` (new after v0.14.0; build from source until the next
-release) writes the settings for coding agents:
+`http://127.0.0.1:8090/ui`. `ocak connect` (v0.15.0 and newer) writes the
+settings for coding agents:
 
 ```bash
 ocak connect claude --model Qwen3.5-4B   # Claude Code, in ./.claude/settings.local.json (--global: ~/.claude)
