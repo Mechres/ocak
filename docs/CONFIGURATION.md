@@ -190,7 +190,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_PARK_MIN=N` | Shortest sequence worth parking (default 256 tokens). |
 | `OCAK_QWEN4_SLOT_PREFIX=1` | Qwen4 on Vulkan: opt into slot-path prefix reuse. A finished slot's evaluated token history and sequence state share the host/GTT LRU (`OCAK_PARK_SEQS`) with solo entries. A later slot must extend that entire evaluated history by at least one token. A shared system prompt alone is not enough. A hit consumes the entry; in-flight slots do not share live state. Off by default. |
 | `OCAK_SWA_POOL=0` | Vulkan and HIP: turn off the sliding-window KV ring pool for Gemma 3/4 (SWA layers then use the full paged pool). On by default; see `docs/DESIGN-swa-kv-pool.md`. |
-| `OCAK_SWA_LEASES=N` | Number of SWA ring leases, i.e. concurrent sequences plus retained continuations (default 5). Disk KV cache is off for models using the pool. |
+| `OCAK_SWA_LEASES=N` | Number of SWA ring leases, i.e. concurrent sequences plus retained continuations (default 5, down to 2 when free VRAM is short, so that the rings do not cost context or push layers to host memory; further concurrent requests wait for a ring). Disk KV cache is off for models using the pool. |
 | `OCAK_HIP_TRACE_LAYERS=1` | Debug: no decode graph capture, per-layer hidden-state checksums. |
 
 ### Profiling and debugging

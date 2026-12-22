@@ -4220,7 +4220,7 @@ pub(crate) fn plan_memory(
     };
     let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
     // Sliding-window layers keep a small ring per sequence instead of a page per logical page.
-    let swa_plan = if matches!(backend, BackendKind::Vulkan | BackendKind::Hip) && generic && !kv_gtt {
+    let mut swa_plan = if matches!(backend, BackendKind::Vulkan | BackendKind::Hip) && generic && !kv_gtt {
         crate::swa_pool::SwaPlan::for_model(cfg, max_ctx)
     } else {
         None
@@ -4264,8 +4264,18 @@ pub(crate) fn plan_memory(
         let (growth, swa) = inkling_kv_plan(g, max_ctx);
         budget_offset = swa;
         growth
-    } else if let Some(plan) = &swa_plan {
+    } else if let Some(plan) = &mut swa_plan {
         let (global, swa) = kv_page_bytes_split(cfg, kv_q8, kv_pair_words, &plan.layer_swa);
+        // Room for the rings once the requested context has its pages, and (dense Vulkan models, see
+        // `VkExec`'s placement) without pushing layers to host memory.
+        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(free_vram, weight_bytes)) {
+            let pages = (max_ctx.div_ceil(PAGE_TOKENS) as u64 + 16) * global;
+            let mut room = budget.saturating_sub(pages);
+            if matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() {
+                room = room.min(free.saturating_sub(g.file_len() + pages + (512 << 20)));
+            }
+            plan.fit_leases(swa * plan.ring_pages as u64, room);
+        }
         swa_pool_bytes = swa * plan.pool_pages() as u64;
         budget_offset += swa_pool_bytes;
         note!(
