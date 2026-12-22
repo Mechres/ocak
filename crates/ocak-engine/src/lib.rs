@@ -34,6 +34,8 @@ pub mod qwen4_hip;
 pub mod qwen4_vk;
 pub mod sampler;
 pub mod stop;
+#[cfg(feature = "vulkan")]
+mod submit_pace;
 pub mod swa_pool;
 pub mod vision;
 pub mod vision_gemma;

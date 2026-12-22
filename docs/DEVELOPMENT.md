@@ -52,6 +52,13 @@ The HIP layouts have their own test (`cargo test --release -p ocak-hip hip_kv_la
 `ocak kv-probe [--backend vk|hip] --model M --prompt-file F --out X.bin` dumps the logits after prefilling 25 / 50 / 75 / 100% of a text, so two
 KV variants (or any numerics change) can be compared by cosine and KL; `OCAK_PARITY_CTX` enlarges the parity test's context.
 
+`ocak depth-probe --model M --prompt-file F --out X.json --depths 1000,16000,60000` records the predictions at several
+context lengths of one long text. `scripts/depth_compare.py ref URL X.json R.json` asks a running llama-server for the
+same positions, and `scripts/depth_compare.py cmp R.json X.json` prints KL, top-1 agreement and the loss on the real next
+token per depth. Run it for every new architecture: an error in the RoPE scaling or the sliding window barely shows on a
+short prompt and ruins a long one. Compare a difference with what a harmless change (another batch size or expert
+placement) does to the same engine before calling it a bug.
+
 Before a release (or after changing the server, model swapping or the multimodal paths), also soak the server:
 
 ```bash

@@ -14,7 +14,7 @@ pub const HYBRID_OPS_SRC: &str = r#"
 // ---------------------------------------------------------------------------
 // KV modes (the `q8` kernel argument): 0 packed FP16, 1 Q8 (9-word blocks), 2 K8+V4 (K 9 words, V 5 words),
 // 3 Q4 (5 and 5). A 4-bit block is 4 data words of 8 nibbles (value i of the block in bits 4*(i%8) of word i/8, stored
-// q + 8, q in [-7, 7]) plus the f32 scale (absmax / 7), identical to ocak-vk's layout. A page holds 16 K rows then 16 V
+// q + 8, q in [-8, 7]) plus the f32 scale (may be negative), identical to ocak-vk's layout. A page holds 16 K rows then 16 V
 // rows, which differ in width when only V is 4-bit.
 __device__ __forceinline__ u32 kv_k_four(u32 mode) { return (mode >= 3u) ? 1u : 0u; }
 __device__ __forceinline__ u32 kv_v_four(u32 mode) { return (mode == 4u) ? 2u : ((mode >= 2u) ? 1u : 0u); }
@@ -144,7 +144,31 @@ __device__ __forceinline__ void kv_store_block(
         return;
     }
     if (four != 0u) {
-        float d4 = fmaxf(amax / 7.0f, 1e-20f);
+        // The largest value sits at -7 or -8, whichever leaves the smaller error with its least-squares scale (as in
+        // ocak-vk's kv_write.comp).
+        float m = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 32u; j++) {
+            if (fabsf(v[j]) == amax) m = v[j];
+        }
+        float best = 0.0f, id4 = 0.0f, d4 = 1e-20f;
+        if (amax > 1e-18f) {
+            for (u32 c = 0u; c < 2u; c++) {
+                float ic = -(7.0f + (float)c) / m;
+                float xq = 0.0f, qq = 0.0f;
+                #pragma unroll
+                for (u32 j = 0u; j < 32u; j++) {
+                    float q = fminf(7.0f, fmaxf(-8.0f, rintf(v[j] * ic)));
+                    xq += v[j] * q;
+                    qq += q * q;
+                }
+                if (qq > 0.0f && xq * xq > best * qq) {
+                    best = xq * xq / qq;
+                    id4 = ic;
+                    d4 = xq / qq;
+                }
+            }
+        }
         u64 dst4 = base + (u64)blk * 5u;
         kv[dst4 + 4u] = (u32)__float_as_int(d4);
         #pragma unroll
@@ -152,8 +176,8 @@ __device__ __forceinline__ void kv_store_block(
             u32 word = 0u;
             #pragma unroll
             for (u32 k = 0u; k < 8u; k++) {
-                i32 q = __float2int_rn(v[w * 8u + k] / d4);
-                q = min(7, max(-7, q));
+                i32 q = __float2int_rn(v[w * 8u + k] * id4);
+                q = min(7, max(-8, q));
                 word |= (u32)(q + 8) << (4u * k);
             }
             kv[dst4 + w] = word;

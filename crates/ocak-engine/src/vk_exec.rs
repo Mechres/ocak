@@ -33,8 +33,7 @@ struct SlotRow {
 /// so models that fill more than half of VRAM keep 256.
 const PREFILL_BATCH: usize = 512;
 const PREFILL_BATCH_TIGHT: usize = 256;
-/// Layers recorded per queue submit during batched prefill. Splitting a chunk across several
-/// submits keeps each one far below amdgpu's ~2 s TDR timeout even on 64-layer 27B models.
+/// Most layers recorded per queue submit during batched prefill; `SubmitPacer` lowers it as the context grows.
 const LAYERS_PER_SUBMIT: usize = 8;
 /// Prefill chunk used when some layer weight format has no tiled matmul kernel.
 /// Max tokens in one MTP verification (current token + drafts).
@@ -289,6 +288,7 @@ pub struct VkExec {
     /// Largest prefill chunk: PREFILL_BATCH when every layer matrix has a tiled matmul,
     /// otherwise SLOW_PREFILL_CHUNK (untiled formats run one matvec per token).
     prefill_chunk: usize,
+    pacer: crate::submit_pace::SubmitPacer,
     /// When set, hidden collection only downloads the last N rows of the prefill batch.
     hidden_tail: Option<usize>,
     /// Target layer indices whose residual-stream inputs (`inpL`) are captured for DFlash feature fusion.
@@ -595,6 +595,25 @@ fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, four: boo
     }
 }
 
+/// 4-bit block as `kv_write.comp` makes it: the largest value at -7 or -8, whichever leaves the smaller error with its
+/// least-squares scale.
+fn quant_q4_block(x: &[f32; 32]) -> (f32, [i32; 32]) {
+    let m = x.iter().fold(0f32, |m, &v| if v.abs() > m.abs() { v } else { m });
+    let (mut best, mut out) = (0f32, (1e-20, [0i32; 32]));
+    if m.abs() > 1e-18 {
+        for top in [7f32, 8.0] {
+            let q = x.map(|v| (v * (-top / m)).round().clamp(-8.0, 7.0));
+            let xq: f32 = x.iter().zip(&q).map(|(a, b)| a * b).sum();
+            let qq: f32 = q.iter().map(|b| b * b).sum();
+            if qq > 0.0 && xq * xq > best * qq {
+                best = xq * xq / qq;
+                out = (xq / qq, q.map(|v| v as i32));
+            }
+        }
+    }
+    out
+}
+
 fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, four: bool, out: &mut [u32]) {
     let pairs = head_dim / 2;
     let blocks = pairs.div_ceil(16);
@@ -603,26 +622,19 @@ fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, four: bool, 
         for h in 0..n_kv_heads {
             for blk in 0..blocks {
                 let base = h * head_words + blk * 5;
-                let mut amax = 0f32;
-                for j in 0..32 {
+                let mut x = [0f32; 32];
+                for (j, x) in x.iter_mut().enumerate() {
                     let i = h * head_dim + blk * 32 + j;
                     if blk * 32 + j < head_dim && i < vals.len() {
-                        amax = amax.max(vals[i].abs());
+                        *x = vals[i];
                     }
                 }
-                let d = (amax / 7.0).max(1e-20);
+                let (d, q) = quant_q4_block(&x);
                 out[base + 4] = d.to_bits();
                 for wi in 0..4 {
                     let mut packed = 0u32;
                     for j in 0..8 {
-                        let e = blk * 32 + wi * 8 + j;
-                        let i = h * head_dim + e;
-                        let q = if e < head_dim && i < vals.len() {
-                            (vals[i] / d).round().clamp(-7.0, 7.0) as i32
-                        } else {
-                            0
-                        };
-                        packed |= ((q + 8) as u32) << (4 * j);
+                        packed |= ((q[wi * 8 + j] + 8) as u32) << (4 * j);
                     }
                     out[base + wi] = packed;
                 }
@@ -1429,6 +1441,7 @@ impl VkExec {
             cache_slot_ids,
             cache_misses,
             prefill_chunk,
+            pacer: crate::submit_pace::SubmitPacer::new(LAYERS_PER_SUBMIT),
             prefill_max: pb,
             hidden_tail: None,
             tap_layers: Vec::new(),
@@ -1588,7 +1601,8 @@ impl Executor for VkExec {
             .clamp(1, self.prefill_max);
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let chunk = &tokens[offset..(offset + chunk_max).min(tokens.len())];
+            let rows = self.pacer.rows(chunk_max, pos0 + offset);
+            let chunk = &tokens[offset..(offset + rows).min(tokens.len())];
             let is_last_chunk = offset + chunk.len() == tokens.len();
             let chunk_out = Out {
                 logits: is_last_chunk && out.logits,
@@ -4059,8 +4073,6 @@ impl VkExec {
         let ne = c.n_embd as u32;
         let n_layer = self.layers.len();
         let mut l0 = 0usize;
-        // Small batches (decode-time verify / commit) stay in one submit: each extra submit costs a
-        // CPU-GPU round trip, and their GPU time is far from the TDR limit.
         // OCAK_VK_TRACE_LAYERS=1: one submit per layer, printing the residual stream's statistics of the last token.
         if std::env::var_os("OCAK_VK_TRACE_LAYERS").is_some() {
             let last = chunk.len() - 1;
@@ -4085,16 +4097,27 @@ impl VkExec {
             }
             l0 = n_layer;
         }
-        let split = chunk.len() >= 64;
-        while split && n_layer - l0 > LAYERS_PER_SUBMIT {
+        // Small batches (decode-time verify / commit) stay in one submit unless the context makes them slow: each extra
+        // submit costs a CPU-GPU round trip.
+        let split = chunk.len() > 1;
+        // A batch costs about 64 rows' worth of attention on top of its own rows.
+        let (rows, most) = match chunk.len() {
+            n @ 0..=63 => (n + 64, n_layer),
+            n => (n + 64, LAYERS_PER_SUBMIT),
+        };
+        let keys = pos0 + chunk.len();
+        while split && n_layer - l0 > self.pacer.layers_up_to(rows, keys, most) {
+            let n = self.pacer.layers_up_to(rows, keys, most);
             let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_attn_softcap(self.cfg.attn_softcap);
             rec.set_attn_vis_end(self.image_vis_end);
             rec.set_defer_barriers(true);
             rec.set_attn_split(false);
-            self.record_batch_layers(&mut rec, chunk, pos0, false, l0..l0 + LAYERS_PER_SUBMIT, LastFfn::All);
+            self.record_batch_layers(&mut rec, chunk, pos0, false, l0..l0 + n, LastFfn::All);
+            let t0 = std::time::Instant::now();
             rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
-            l0 += LAYERS_PER_SUBMIT;
+            self.pacer.record(n, rows, keys, t0.elapsed());
+            l0 += n;
         }
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);

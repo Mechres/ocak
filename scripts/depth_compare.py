@@ -15,6 +15,8 @@ def ref(url, probe, out):
                 "cache_prompt": True, "return_tokens": True}
         r = urllib.request.Request(url + "/completion", json.dumps(body).encode(), {"content-type": "application/json"})
         r = json.loads(urllib.request.urlopen(r, timeout=3600).read())
+        if not r.get("completion_probabilities"):  # it predicts the end of the text there
+            continue
         top = [(t["id"], t["logprob"]) for t in r["completion_probabilities"][0]["top_logprobs"]]
         nll = [-l for i, l in top if i == d["tokens"][p["pos"] + 1]]
         probes.append({"pos": p["pos"], "nll": nll[0] if nll else None, "top": top})
@@ -32,6 +34,9 @@ def cmp(ref, others):
         print(o)
         for g in groups:
             kl, top1, nr, no, n = 0.0, 0, 0.0, 0.0, 0
+            g = [p for p in g if p["pos"] in r]
+            if not g:
+                continue
             for p in g:
                 q = r[p["pos"]]
                 a, b = dict(map(tuple, q["top"])), dict(map(tuple, p["top"]))

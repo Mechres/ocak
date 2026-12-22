@@ -15,8 +15,8 @@ layout(push_constant) uniform PC {
 } pc;
 
 // KV layouts (OCAK_KV_QUANT): q8 (default): 9-word blocks for K and V. KV_K4 / KV_V4 switch that plane to 4-bit blocks:
-// 4 data words of 8 nibbles (value i of the block in bits 4*(i%8) of word i/8, stored as q + 8 with q in [-7, 7]) plus
-// the f32 scale word (absmax / 7), 5 words per block. `q4` = both planes, `k8v4` = V only. Blocks never span heads
+// 4 data words of 8 nibbles (value i of the block in bits 4*(i%8) of word i/8, stored as q + 8 with q in [-8, 7]) plus
+// the f32 scale word (may be negative), 5 words per block. `q4` = both planes, `k8v4` = V only. Blocks never span heads
 // (each head's tail block is padded: Q8 zero bytes, Q4 nibbles of 8). A page holds 16 K rows then 16 V rows; the two
 // rows differ in width when only V is 4-bit.
 #ifdef KV_K4
@@ -74,17 +74,38 @@ void write_block(bool isv, uint src, uint nvals, uint dst) {
         a = max(a, abs(isv ? v[src + j] : k[src + j]));
     }
     if (four) {
-        float d = max(a / 7.0, 1e-20);
+        // The block's largest value sits at -7 or at -8 (all 16 levels in use), whichever leaves the smaller error with its
+        // least-squares scale. Against absmax / 7 this halves the KL of a 4-bit K cache.
+        float x[32];
+        float m = 0.0;
+        for (uint j = 0u; j < nvals; j++) {
+            x[j] = isv ? v[src + j] : k[src + j];
+            if (abs(x[j]) == a) m = x[j];
+        }
+        float best = 0.0, id = 0.0, d = 1e-20;
+        if (a > 1e-18) {
+            for (uint c = 0u; c < 2u; c++) {
+                float ic = -(7.0 + float(c)) / m;
+                float xq = 0.0, qq = 0.0;
+                for (uint j = 0u; j < nvals; j++) {
+                    float q = clamp(round(x[j] * ic), -8.0, 7.0);
+                    xq += x[j] * q;
+                    qq += q * q;
+                }
+                if (qq > 0.0 && xq * xq > best * qq) {
+                    best = xq * xq / qq;
+                    id = ic;
+                    d = xq / qq;
+                }
+            }
+        }
         kv[dst + 4u] = floatBitsToUint(d);
         for (uint w = 0u; w < 4u; w++) {
             uint word = 0u;
             for (uint j = 0u; j < 8u; j++) {
                 uint i = w * 8u + j;
                 uint n = 8u;
-                if (i < nvals) {
-                    float x = isv ? v[src + i] : k[src + i];
-                    n = uint(int(clamp(round(x / d), -7.0, 7.0)) + 8) & 15u;
-                }
+                if (i < nvals) n = uint(int(clamp(round(x[i] * id), -8.0, 7.0)) + 8) & 15u;
                 word |= n << (4u * j);
             }
             kv[dst + w] = word;

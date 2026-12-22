@@ -336,6 +336,66 @@ fn tuned() -> Vec<(&'static str, Model)> {
     ]
 }
 
+/// gpt-oss scales the RoPE frequencies of every layer (YaRN, factor 32), over the unrounded range it was trained with.
+/// Leaving them unscaled still answers short prompts, but turns long ones into garbage.
+#[test]
+fn gpt_oss_scales_rope_in_every_layer() {
+    let k = |s: &str| format!("llama.{s}");
+    let mut m = Model::tiny();
+    for i in 0..2 {
+        for (n, ne) in [
+            ("ffn_gate_inp", vec![N_EMBD, 4]),
+            ("ffn_gate_exps", vec![N_EMBD, 64, 4]),
+            ("ffn_up_exps", vec![N_EMBD, 64, 4]),
+            ("ffn_down_exps", vec![64, N_EMBD, 4]),
+        ] {
+            m.tensors.push(Tensor {
+                name: format!("blk.{i}.{n}.weight"),
+                data: vec![0.0; ne.iter().product::<u64>() as usize],
+                ne,
+            });
+        }
+    }
+    let m = m
+        .set(&k("attention.key_length"), Kv::U32(64))
+        .set(&k("rope.dimension_count"), Kv::U32(64))
+        .set(&k("rope.freq_base"), Kv::F32(150000.0))
+        .set(&k("rope.scaling.type"), Kv::Str("yarn".into()))
+        .set(&k("rope.scaling.factor"), Kv::F32(32.0))
+        .set(&k("rope.scaling.original_context_length"), Kv::U32(4096))
+        .set(&k("attention.sliding_window"), Kv::U32(128))
+        .set(&k("expert_count"), Kv::U32(4))
+        .set(&k("expert_used_count"), Kv::U32(2))
+        .set(&k("expert_feed_forward_length"), Kv::U32(64))
+        .arch("gpt-oss");
+    let p = std::env::temp_dir().join(format!("ocak-yarn-{}.gguf", std::process::id()));
+    std::fs::write(&p, m.bytes()).unwrap();
+    let g = ocak_gguf::GgufFile::open(&p).unwrap();
+    std::fs::remove_file(&p).ok();
+    let cfg = ocak_engine::ModelConfig::from_gguf(&g).unwrap();
+    assert_eq!(cfg.layer_kinds.len(), 2);
+    for l in &cfg.layer_kinds {
+        assert!(matches!(
+            l,
+            ocak_engine::config::LayerKind::FullAttn {
+                use_rope_factors: true,
+                ..
+            }
+        ));
+    }
+    // Per-frequency divisors, then the magnitude scale (the values of the original implementation).
+    let t = cfg.rope_factor_table(&g).unwrap();
+    assert_eq!(t.len(), 33);
+    let near = |a: f32, b: f64| assert!((a as f64 - b).abs() < 1e-3 * b, "{a} vs {b}");
+    let corr = |rot: f64| 64.0 * (4096.0 / (rot * 2.0 * std::f64::consts::PI)).ln() / (2.0 * 150000f64.ln());
+    let (low, high) = (corr(32.0), corr(1.0));
+    for (i, &f) in t[..32].iter().enumerate() {
+        let r = ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
+        near(f, 1.0 / (r / 32.0 + 1.0 - r));
+    }
+    near(t[32], 1.0 + 0.1 * 32f64.ln());
+}
+
 #[test]
 fn tuned_models_run() {
     for (what, m) in tuned() {

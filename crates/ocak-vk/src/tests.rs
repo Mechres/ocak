@@ -824,8 +824,15 @@ fn vk_mla_mha_prefill_matches_reference() {
         eprintln!("skipping: no mixed-float dot");
         return;
     }
+    // Xing's shape (nope and value 128) and GLM-4.7-Flash's (192 and 256).
+    mla_mha_prefill_case(&c, 8, 128, 128);
+    mla_mha_prefill_case(&c, 20, 192, 256);
+}
+
+fn mla_mha_prefill_case(c: &Arc<VkContext>, nh: usize, nope: usize, vdim: usize) {
+    let kdim = nope + 64;
     let mut rng = Lcg(4242);
-    let (nh, pos, batch) = (8usize, 300usize, 70usize);
+    let (pos, batch) = (300usize, 70usize);
     let n_keys = pos + batch;
     let kq_scale = 0.09f32;
     // Cache rows: 512 latent + 64 rope, f16.
@@ -834,24 +841,24 @@ fn vk_mla_mha_prefill_matches_reference() {
         .chunks(2)
         .map(|p| (f16::from_f32(p[0]).to_bits() as u32) | ((f16::from_f32(p[1]).to_bits() as u32) << 16))
         .collect();
-    let kd: Vec<f32> = (0..n_keys * nh * 128).map(|_| rng.f()).collect();
-    let vd: Vec<f32> = (0..n_keys * nh * 128).map(|_| rng.f()).collect();
-    let qf: Vec<f32> = (0..batch * nh * 192).map(|_| rng.f() * 2.0).collect();
+    let kd: Vec<f32> = (0..n_keys * nh * nope).map(|_| rng.f()).collect();
+    let vd: Vec<f32> = (0..n_keys * nh * vdim).map(|_| rng.f()).collect();
+    let qf: Vec<f32> = (0..batch * nh * kdim).map(|_| rng.f() * 2.0).collect();
     let rf = |v: f32| f16::from_f32(v).to_f32();
-    let mut want = vec![0f32; batch * nh * 128];
+    let mut want = vec![0f32; batch * nh * vdim];
     for t in 0..batch {
         for h in 0..nh {
-            let q = &qf[(t * nh + h) * 192..][..192];
+            let q = &qf[(t * nh + h) * kdim..][..kdim];
             let scores: Vec<f64> = (0..=pos + t)
                 .map(|k| {
-                    let kn = &kd[(k * nh + h) * 128..][..128];
+                    let kn = &kd[(k * nh + h) * nope..][..nope];
                     let kr = &cache[k * 576 + 512..][..64];
                     let mut s = 0f64;
-                    for d in 0..128 {
+                    for d in 0..nope {
                         s += (rf(q[d] * kq_scale) * rf(kn[d])) as f64;
                     }
                     for d in 0..64 {
-                        s += (rf(q[128 + d] * kq_scale) * kr[d]) as f64;
+                        s += (rf(q[nope + d] * kq_scale) * kr[d]) as f64;
                     }
                     s
                 })
@@ -859,9 +866,9 @@ fn vk_mla_mha_prefill_matches_reference() {
             let mx = scores.iter().cloned().fold(f64::MIN, f64::max);
             let w: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
             let sum: f64 = w.iter().sum();
-            for d in 0..128 {
-                let v: f64 = w.iter().enumerate().map(|(k, p)| p * rf(vd[(k * nh + h) * 128 + d]) as f64).sum();
-                want[(t * nh + h) * 128 + d] = (v / sum) as f32;
+            for d in 0..vdim {
+                let v: f64 = w.iter().enumerate().map(|(k, p)| p * rf(vd[(k * nh + h) * vdim + d]) as f64).sum();
+                want[(t * nh + h) * vdim + d] = (v / sum) as f32;
             }
         }
     }
@@ -873,7 +880,7 @@ fn vk_mla_mha_prefill_matches_reference() {
     let bqf = up(&qf);
     let bkv = c.create_device_buffer((kv.len() * 4) as u64).unwrap();
     c.upload(&bkv, 0, bytemuck::cast_slice(&kv)).unwrap();
-    let bo = c.create_device_buffer((batch * nh * 128 * 4) as u64).unwrap();
+    let bo = c.create_device_buffer((batch * nh * vdim * 4) as u64).unwrap();
     let bml = c.create_device_buffer((batch * nh * 2 * 4) as u64).unwrap();
     for range in [n_keys.next_multiple_of(16), 128, 48] {
         // Each range's decompressed rows, as the engine's matmuls leave them (from the range's first key).
@@ -884,31 +891,51 @@ fn vk_mla_mha_prefill_matches_reference() {
                 (
                     k_lo,
                     n,
-                    up(&kd[k_lo * nh * 128..(k_lo + n) * nh * 128]),
-                    up(&vd[k_lo * nh * 128..(k_lo + n) * nh * 128]),
+                    up(&kd[k_lo * nh * nope..(k_lo + n) * nh * nope]),
+                    up(&vd[k_lo * nh * vdim..(k_lo + n) * nh * vdim]),
                 )
             })
             .collect();
         let mut rec = c.begin();
         for (k_lo, n, bk, bv) in &parts {
             let (k_lo, n) = (*k_lo, *n);
-            rec.mla_mha_prefill(
-                &bqf,
-                &bkv,
-                bk,
-                bv,
-                &bo,
-                &bml,
-                nh as u32,
-                0,
-                pos as u32,
-                batch as u32,
-                k_lo as u32,
-                n as u32,
-                k_lo == 0,
-                k_lo + n >= n_keys,
-                kq_scale,
-            );
+            if vdim == 256 {
+                rec.mla_mha_prefill_256(
+                    &bqf,
+                    &bkv,
+                    bk,
+                    bv,
+                    &bo,
+                    &bml,
+                    nh as u32,
+                    0,
+                    pos as u32,
+                    batch as u32,
+                    k_lo as u32,
+                    n as u32,
+                    k_lo == 0,
+                    k_lo + n >= n_keys,
+                    kq_scale,
+                );
+            } else {
+                rec.mla_mha_prefill(
+                    &bqf,
+                    &bkv,
+                    bk,
+                    bv,
+                    &bo,
+                    &bml,
+                    nh as u32,
+                    0,
+                    pos as u32,
+                    batch as u32,
+                    k_lo as u32,
+                    n as u32,
+                    k_lo == 0,
+                    k_lo + n >= n_keys,
+                    kq_scale,
+                );
+            }
             rec.barrier();
         }
         rec.finish_and_wait().unwrap();
@@ -918,7 +945,7 @@ fn vk_mla_mha_prefill_matches_reference() {
         for i in 0..want.len() {
             assert!(
                 (got[i] - want[i]).abs() <= 4e-3 * scale,
-                "mla mha range={range} idx={i}: {} vs {}",
+                "mla mha nope={nope} range={range} idx={i}: {} vs {}",
                 got[i],
                 want[i]
             );
@@ -1283,6 +1310,9 @@ fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
     let pt: Vec<u32> = (0..n_pages as u32).collect();
     let mk = |n: usize| c.create_device_buffer((n * 4) as u64).unwrap();
     let (b_k, b_v, b_q, b_pt) = (mk(k.len()), mk(v.len()), mk(q.len()), mk(pt.len()));
+    // Attention rotates its queries in place under the Hadamard layouts, so each call gets its own.
+    let b_q2 = mk(q.len());
+    c.upload(&b_q2, 0, bytemuck::cast_slice(&q)).unwrap();
     let b_kv = mk(n_pages * page_words);
     let (b_dense, b_sparse) = (mk(batch * nh * hd), mk(batch * nh * hd));
     let top = 64usize;
@@ -1323,7 +1353,7 @@ fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
         batch as u32,
     );
     rec.attn_sparse(
-        &b_q,
+        &b_q2,
         &b_kv,
         0,
         &b_pt,
@@ -3141,8 +3171,6 @@ fn vk_vision_down_matmul_large_activations() {
     eprintln!("magnitude {mag}: 5 runs ok in {:.2} s", t.elapsed().as_secs_f64());
 }
 
-/// Round `v` the way the KV cache stores it: blocks of 32 values of a head, scale = absmax / qmax, qmax = 7 for a
-/// 4-bit plane or 127 for an 8-bit one.
 fn wht_inplace(x: &mut [f32]) {
     let n = x.len();
     let mut len = 1usize;
@@ -3165,6 +3193,8 @@ fn wht_inplace(x: &mut [f32]) {
     }
 }
 
+/// Round `v` the way the KV cache stores it: blocks of 32 values of a head, scale = absmax / 127 for an 8-bit plane; a
+/// 4-bit one puts the largest value at -7 or -8 and fits the scale (see kv_write.comp).
 fn kv_rounded(v: &[f32], head_dim: usize, bits: u8, hbs: Option<u32>) -> Vec<f32> {
     let hbs = hbs.map(|b| b as usize);
     let mut out = v.to_vec();
@@ -3183,12 +3213,28 @@ fn kv_rounded(v: &[f32], head_dim: usize, bits: u8, hbs: Option<u32>) -> Vec<f32
                     let q = (*x / d + 2.0).floor().clamp(0.0, 3.0);
                     *x = (q - 1.5) * d;
                 }
-            } else {
-                let qmax = if bits == 4 { 7.0f32 } else { 127.0 };
-                let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
-                let d = (amax / qmax).max(1e-20);
+            } else if bits == 4 {
+                let m = blk.iter().fold(0f32, |m, x| if x.abs() > m.abs() { *x } else { m });
+                let (mut best, mut d, mut ic) = (0f32, 0f32, 0f32);
+                for top in [7f32, 8.0] {
+                    let (mut xq, mut qq) = (0f32, 0f32);
+                    for x in blk.iter() {
+                        let q = (x * (-top / m)).round().clamp(-8.0, 7.0);
+                        xq += x * q;
+                        qq += q * q;
+                    }
+                    if qq > 0.0 && xq * xq > best * qq {
+                        (best, d, ic) = (xq * xq / qq, xq / qq, -top / m);
+                    }
+                }
                 for x in blk.iter_mut() {
-                    *x = (*x / d).round().clamp(-qmax, qmax) * d;
+                    *x = (*x * ic).round().clamp(-8.0, 7.0) * d;
+                }
+            } else {
+                let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
+                let d = (amax / 127.0).max(1e-20);
+                for x in blk.iter_mut() {
+                    *x = (*x / d).round().clamp(-127.0, 127.0) * d;
                 }
             }
         }

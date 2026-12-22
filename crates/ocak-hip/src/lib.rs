@@ -1520,12 +1520,28 @@ mod tests {
                     let q = (*x / d + 2.0).floor().clamp(0.0, 3.0);
                     *x = (q - 1.5) * d;
                 }
-            } else {
-                let qmax = if bits == 4 { 7.0f32 } else { 127.0 };
-                let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
-                let d = (amax / qmax).max(1e-20);
+            } else if bits == 4 {
+                let m = blk.iter().fold(0f32, |m, x| if x.abs() > m.abs() { *x } else { m });
+                let (mut best, mut d, mut ic) = (0f32, 0f32, 0f32);
+                for top in [7f32, 8.0] {
+                    let (mut xq, mut qq) = (0f32, 0f32);
+                    for x in blk.iter() {
+                        let q = (x * (-top / m)).round().clamp(-8.0, 7.0);
+                        xq += x * q;
+                        qq += q * q;
+                    }
+                    if qq > 0.0 && xq * xq > best * qq {
+                        (best, d, ic) = (xq * xq / qq, xq / qq, -top / m);
+                    }
+                }
                 for x in blk.iter_mut() {
-                    *x = (*x / d).round().clamp(-qmax, qmax) * d;
+                    *x = (*x * ic).round().clamp(-8.0, 7.0) * d;
+                }
+            } else {
+                let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
+                let d = (amax / 127.0).max(1e-20);
+                for x in blk.iter_mut() {
+                    *x = (*x / d).round().clamp(-127.0, 127.0) * d;
                 }
             }
         }
@@ -1615,34 +1631,37 @@ mod tests {
                             }
                             continue;
                         }
+                        if bits == 4 {
+                            // No fixed scale to compare with (it is fitted): the block must be closer to the source than
+                            // rounding with absmax / 7.
+                            let x = &src[s..s + 32];
+                            let d7 = x.iter().fold(0f32, |a, v| a.max(v.abs())) / 7.0;
+                            let d = f32::from_bits(words[base + blk * bw + 4]);
+                            let (mut err, mut err7) = (0f32, 0f32);
+                            for (j, v) in x.iter().enumerate() {
+                                let q = ((words[base + blk * bw + j / 8] >> (4 * (j % 8))) & 15) as i32 - 8;
+                                err += (q as f32 * d - v).powi(2);
+                                err7 += ((v / d7).round() * d7 - v).powi(2);
+                            }
+                            assert!(
+                                err <= err7 * 1.001,
+                                "mode {mode} q4 t={t} plane={plane} kvh={kvh} blk={blk}: error {err} vs {err7}"
+                            );
+                            continue;
+                        }
                         let amax = src[s..s + 32].iter().map(|x| x.abs()).fold(0f32, f32::max);
-                        let qmax = if bits == 4 { 7.0f32 } else { 127.0 };
-                        let d = (amax / qmax).max(1e-20);
+                        let d = (amax / 127.0).max(1e-20);
                         assert_eq!(
                             f32::from_bits(words[base + blk * bw + bw - 1]),
                             d,
                             "mode {mode} scale t={t} plane={plane} kvh={kvh} blk={blk}"
                         );
-                        if bits == 4 {
-                            for wi in 0..4 {
-                                let w = words[base + blk * bw + wi];
-                                for j in 0..8 {
-                                    let got = ((w >> (4 * j)) & 15) as i32;
-                                    let want = (src[s + wi * 8 + j] / d).round().clamp(-7.0, 7.0) as i32 + 8;
-                                    assert_eq!(
-                                        got, want,
-                                        "mode {mode} nibble t={t} plane={plane} kvh={kvh} blk={blk} wi={wi} j={j}"
-                                    );
-                                }
-                            }
-                        } else {
-                            for wi in 0..8 {
-                                let w = words[base + blk * bw + wi];
-                                for j in 0..4 {
-                                    let got = ((w >> (8 * j)) & 0xFF) as u8 as i8 as f32;
-                                    let want = (src[s + wi * 4 + j] / d).round().clamp(-127.0, 127.0);
-                                    assert_eq!(got, want, "mode {mode} byte t={t} plane={plane} kvh={kvh} blk={blk} wi={wi} j={j}");
-                                }
+                        for wi in 0..8 {
+                            let w = words[base + blk * bw + wi];
+                            for j in 0..4 {
+                                let got = ((w >> (8 * j)) & 0xFF) as u8 as i8 as f32;
+                                let want = (src[s + wi * 4 + j] / d).round().clamp(-127.0, 127.0);
+                                assert_eq!(got, want, "mode {mode} byte t={t} plane={plane} kvh={kvh} blk={blk} wi={wi} j={j}");
                             }
                         }
                     }

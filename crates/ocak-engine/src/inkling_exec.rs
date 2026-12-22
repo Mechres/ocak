@@ -53,7 +53,7 @@ struct ExpertCache {
 const INK_PB_CHOICES: [usize; 4] = [2048, 1024, 512, 256];
 /// VRAM kept free beyond the KV cache and prefill buffers (transient / desktop allocations).
 const INK_PB_VRAM_MARGIN: u64 = 512 << 20;
-/// Layer passes recorded per queue submit during batched prefill (TDR safety).
+/// Most layer passes recorded per queue submit during batched prefill; `SubmitPacer` lowers it as the context grows.
 const INK_LAYERS_PER_SUBMIT: usize = 4;
 
 /// Activation buffers for batched prefill, sized for `pb` tokens. Multi-part buffers are
@@ -288,6 +288,7 @@ impl ExpertTrace {
 
 pub struct InklingExec {
     gguf: Arc<GgufFile>,
+    pacer: crate::submit_pace::SubmitPacer,
     vk: Option<Arc<VkContext>>,
     expert_trace: Option<ExpertTrace>,
     n_phys: usize,
@@ -1060,6 +1061,7 @@ impl InklingExec {
         let expert_trace = ExpertTrace::from_env(&vk, n_slot, n_expert_used);
         Ok(Self {
             gguf: g,
+            pacer: crate::submit_pace::SubmitPacer::new(INK_LAYERS_PER_SUBMIT),
             vk,
             expert_trace,
             n_phys,
@@ -2768,8 +2770,11 @@ impl InklingExec {
             ($il:expr, $ip:expr, $loop_idx:expr) => {{
                 self.record_layer_gpu_batch(&mut rec, gp, bb, $il, $ip, pos0, nb, &mut blk_count, $loop_idx);
                 passes_recorded += 1;
-                if passes_recorded % INK_LAYERS_PER_SUBMIT == 0 {
+                if passes_recorded >= self.pacer.layers(nb, pos0 + nb) {
+                    let t0 = std::time::Instant::now();
                     rec.finish_and_wait().map_err(be)?;
+                    self.pacer.record(passes_recorded, nb, pos0 + nb, t0.elapsed());
+                    passes_recorded = 0;
                     rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                     rec.set_defer_barriers(true);
                 }
@@ -2916,7 +2921,8 @@ impl Executor for InklingExec {
             }
             let mut off = 0usize;
             while off < tokens.len() {
-                let chunk = &tokens[off..(off + self.pb).min(tokens.len())];
+                let rows = self.pacer.rows(self.pb, pos0 + off);
+                let chunk = &tokens[off..(off + rows).min(tokens.len())];
                 let is_last = off + chunk.len() == tokens.len();
                 self.forward_batch_gpu(
                     chunk,

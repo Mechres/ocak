@@ -13,13 +13,19 @@ use std::sync::Arc;
 
 #[cfg(feature = "vulkan")]
 const XING_PREFILL_BATCH: usize = 1024;
-/// Layers per queue submit in batched prefill (keeps each submit far below the amdgpu TDR).
+/// Most layers per queue submit in batched prefill; `SubmitPacer` lowers it as the context grows.
 #[cfg(feature = "vulkan")]
 const XING_LAYERS_PER_SUBMIT: usize = 8;
-/// Smallest prefill chunk that runs unabsorbed attention: decompressing a key costs about as much as 170 rows of
-/// absorbed attention over it.
+/// Smallest prefill chunk that runs unabsorbed attention: decompressing a key costs about as much as this many rows of
+/// absorbed attention over it (measured at 12K tokens of context on Xing and GLM-4.7-Flash, whose values are wider).
 #[cfg(feature = "vulkan")]
-const MLA_UNABS_MIN_ROWS: usize = 256;
+fn mla_unabs_min_rows(value_dim: usize) -> usize {
+    if value_dim == 256 {
+        32
+    } else {
+        80
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct XingConfig {
@@ -489,6 +495,8 @@ pub struct XingExec {
     vk_output: Option<VkMat>,
     #[cfg(feature = "vulkan")]
     gpu_pipe: Option<XingGpuState>,
+    #[cfg(feature = "vulkan")]
+    pacer: crate::submit_pace::SubmitPacer,
     /// VRAM staging buffers (gate, up, down) for one layer's routed experts. When the model does
     /// not fit in VRAM some expert tensors live in GTT; batched prefill DMA-copies them here once
     /// per layer instead of having every matmul tile read host memory over PCIe.
@@ -1035,6 +1043,8 @@ impl XingExec {
             #[cfg(feature = "vulkan")]
             gpu_pipe,
             #[cfg(feature = "vulkan")]
+            pacer: crate::submit_pace::SubmitPacer::new(XING_LAYERS_PER_SUBMIT),
+            #[cfg(feature = "vulkan")]
             moe_stage,
             #[cfg(feature = "vulkan")]
             expert_trace,
@@ -1343,7 +1353,8 @@ impl Executor for XingExec {
             }
             let mut off = 0usize;
             while off < tokens.len() {
-                let chunk = &tokens[off..(off + XING_PREFILL_BATCH).min(tokens.len())];
+                let rows = self.pacer.rows(XING_PREFILL_BATCH, pos0 + off);
+                let chunk = &tokens[off..(off + rows).min(tokens.len())];
                 let is_last = off + chunk.len() == tokens.len();
                 self.forward_batch_gpu_chunk(
                     chunk,
@@ -1454,9 +1465,19 @@ impl XingExec {
         let mut rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
         let mut cur_a = true;
+        let mut submitted = 0usize;
+        // What the batch costs in rows of unabsorbed attention (see `mla_unabs_min_rows`).
+        let cost_rows = if gp.mla_ml.is_some() && bs >= mla_unabs_min_rows(vdim) {
+            bs + 384
+        } else {
+            (bs * 16).max(256)
+        };
         for li in 0..c.n_layer {
-            if li > 0 && li % XING_LAYERS_PER_SUBMIT == 0 {
+            if li - submitted >= self.pacer.layers(cost_rows, pos0 + bs) {
+                let t0 = std::time::Instant::now();
                 rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+                self.pacer.record(li - submitted, cost_rows, pos0 + bs, t0.elapsed());
+                submitted = li;
                 rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                 rec.set_defer_barriers(true);
             }
@@ -1562,10 +1583,9 @@ impl XingExec {
             rec.barrier();
             // Unabsorbed attention: each key range's latent rows are decompressed into per-head K nope (wk_b^T) and V
             // (wv_b) rows, and a plain multi-head kernel reads 192 + 128 dims per key and head instead of 576 + 512.
-            // Decompressing a key costs about as much as 170 rows of absorbed attention over it, so small chunks
-            // (the tail of a prompt, a short turn) stay absorbed.
+            // Small chunks stay absorbed (see `mla_unabs_min_rows`).
             let unabs = match (l.vk_wk_t.as_ref(), &gp.mla_lat, &gp.mla_ml) {
-                (Some(wt), Some(lat), Some(ml)) if bs >= MLA_UNABS_MIN_ROWS => Some((wt, lat, ml)),
+                (Some(wt), Some(lat), Some(ml)) if bs >= mla_unabs_min_rows(vdim) => Some((wt, lat, ml)),
                 _ => None,
             };
             if let Some((wt, lat, ml)) = unabs {
