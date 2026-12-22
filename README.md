@@ -238,7 +238,10 @@ run `cargo build --release`.
 - **Model and feature requests:** [Model architecture & feature requests](https://github.com/Mechres/ocak/discussions/20)
 - **Benchmarks on your GPU:** [Share your GPU & ocak bench results](https://github.com/Mechres/ocak/discussions/19)
 - **Bugs:** [Issues](https://github.com/Mechres/ocak/issues), with your `ocak hw` and `ocak --version` output
+- **Pull requests:** [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Security problems:** report privately, see [SECURITY.md](SECURITY.md)
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Release packages list the licences of the included Rust crates in
+`THIRD-PARTY-LICENSES.txt`.

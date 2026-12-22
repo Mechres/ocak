@@ -97,6 +97,9 @@ cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments \
   -A clippy::needless_range_loop -A clippy::type_complexity -D warnings
 ```
 
+`.github/workflows/audit.yml` runs `cargo audit` when the dependencies change and every Monday. Release packages include
+`THIRD-PARTY-LICENSES.txt`, written by `ci/third_party_licenses.py`.
+
 ## Performance work
 
 [PERFORMANCE.md](PERFORMANCE.md) is the log of every optimization tried, with measurements, and

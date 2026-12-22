@@ -39,6 +39,9 @@ jobs:
       - name: Warnings without GPU features
         run: RUSTFLAGS="-D warnings" cargo check --workspace --no-default-features
 
+      - name: Third-party licence list (release packages)
+        run: python3 ci/third_party_licenses.py "$RUNNER_TEMP/licenses.txt"
+
       - name: Unit tests (CPU / non-GPU crates)
         # ocak-vk needs a GPU; ocak-server's end-to-end tests need models (both run on the GPU
         # runner after every push), but its pure unit tests run here.
@@ -61,6 +64,8 @@ jobs:
           toolchain: 1.97.0
       - name: Build
         run: cargo build --release -p ocak-cli
+      - name: Third-party licence list (release packages)
+        run: python ci/third_party_licenses.py "$env:RUNNER_TEMP/licenses.txt"
       - name: Unit tests (non-GPU crates)
         run: |
           cargo test --workspace --exclude ocak-vk --exclude ocak-server --exclude ocak-engine
