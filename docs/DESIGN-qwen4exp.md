@@ -144,11 +144,15 @@ On the 12 GB RX 6700 XT (UD-IQ4_XS, 5 expert layers in VRAM), a decode step of 1
 prompt evaluation and sampling included), with the default `OCAK_HYBRID_SOLO`: 93-100 tok/s aggregate when they
 arrive together, against 68 when they run one after another on the single-request path with MTP (before this, that
 was also what concurrent requests got: they queued). With `OCAK_HYBRID_SOLO=0`: 104 tok/s together, 62 one after
-another, i.e. a lone request on slots is about 10% slower than solo here. With long prompts the gain shrinks to what
+another, i.e. a lone request on slots was about 10% slower than solo here (measured before slots could draft). With long prompts the gain shrinks to what
 the decode share is worth: four 9.5k-token prompts took 56 s together and 58 s one after another (prompt evaluation
 is most of it), and the caches of the later requests went to GTT once VRAM was down to 256 MiB free.
 
-Limits: the slot path has no MTP or prompt lookup, so a lone request still runs solo (see `OCAK_HYBRID_SOLO`).
+A lone text request on a slot drafts with the native MTP head (`OCAK_SLOTS_MTP`): with `OCAK_HYBRID_SOLO=0`, counting
+went from 65 to 100 tok/s, a story stayed at 65 (few drafts accepted), and four chats together were unchanged. Drafting
+stops for the rest of a request once another one is batched with it.
+
+Limits: the slot path has no prompt lookup, so a lone request still runs solo by default (see `OCAK_HYBRID_SOLO`).
 With `OCAK_QWEN4_SLOT_PREFIX=1`, a finished slot's evaluated history and sequence state join the shared host/GTT
 parked LRU (`OCAK_PARK_SEQS`). A sampled but unevaluated final token is excluded. Saving temporarily swaps in the
 slot, then restores the working set even if copying fails. A later slot can consume the entry only if its prompt
