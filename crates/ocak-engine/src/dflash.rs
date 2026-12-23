@@ -53,6 +53,8 @@ struct DFlash2Selector {
 }
 
 pub struct DFlashDrafter {
+    /// Decides step by step whether drafting pays; keeps what it learned from one turn to the next.
+    pub(crate) gate: DraftGate,
     g: Arc<GgufFile>,
     ctx: Arc<VkContext>,
     /// Target model's shared token embedding and LM head weights.
@@ -169,15 +171,12 @@ fn upload_opt_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> R
 
 impl DFlashDrafter {
     /// Try to discover a `dflash-*.gguf` sibling next to `model_path` (or via `OCAK_DFLASH_MODEL`),
-    /// and load it if it matches the target model's embedding dimension and vocabulary. With `vram_only`
-    /// a drafter that has to run from host memory is left out: Muse Glimmer 30B went from 28-30 to 10-14 tok/s with it at
-    /// 3 bits (all in VRAM), and from 11 to 7.5-10 at 4 bits with the CPU doing a part. `OCAK_DFLASH=1` or `OCAK_DFLASH_GTT=1` uses it anyway.
+    /// and load it if it matches the target model's embedding dimension and vocabulary.
     pub fn try_load(
         model_path: &Path,
         target_n_embd: usize,
         target_n_vocab: usize,
         target_n_layer: usize,
-        vram_only: bool,
         shared: (Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32),
     ) -> Option<Self> {
         if std::env::var("OCAK_DFLASH").is_ok_and(|v| v == "0") {
@@ -203,7 +202,7 @@ impl DFlashDrafter {
         if g.architecture() != Some("dflash") {
             return None;
         }
-        match Self::from_gguf(g, target_n_embd, target_n_vocab, target_n_layer, vram_only, shared) {
+        match Self::from_gguf(g, target_n_embd, target_n_vocab, target_n_layer, shared) {
             Ok(d) => {
                 eprintln!(
                     "ocak: DFlash{} drafter attached ({}, {} layers, block={}, taps={:?})",
@@ -227,7 +226,6 @@ impl DFlashDrafter {
         target_n_embd: usize,
         target_n_vocab: usize,
         target_n_layer: usize,
-        vram_only: bool,
         shared: (Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32),
     ) -> Result<Self, EngineError> {
         let (ctx, eb, ety, ek, em, ob, oty, ok, om) = shared;
@@ -286,12 +284,6 @@ impl DFlashDrafter {
             .or_else(|| crate::gpu_mem::free_vram(&ctx))
             .unwrap_or(0);
         let use_gtt = force_gtt || free_vram < wt_bytes + (768u64 << 20);
-        let wanted = force_gtt || std::env::var("OCAK_DFLASH").is_ok_and(|v| v != "0");
-        if use_gtt && vram_only && !wanted {
-            return Err(EngineError::Backend(
-                "no VRAM left for it, and from host memory it would slow the model down; OCAK_DFLASH=1 uses it anyway".into(),
-            ));
-        }
         eprintln!(
             "ocak: dflash weights ({:.2} GiB) -> {} (free VRAM {:.2} GiB)",
             wt_bytes as f64 / (1u64 << 30) as f64,
@@ -414,6 +406,7 @@ impl DFlashDrafter {
             topk_vals_buf,
             ctx_pos: 0,
             ctx_len: 0,
+            gate: DraftGate::default(),
             cached_tokens: Vec::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
         })
@@ -998,6 +991,95 @@ impl DFlashDrafter {
     }
 }
 
+/// Whether to draft the next step. Drafting costs a drafter pass and a verify of many rows, which is slow when either runs
+/// from host memory: on Muse Glimmer 30B at 12 GB code goes at 27 tok/s with drafts and 11.5 without, prose at 7 and 12.
+/// So both ways are timed, and the slower one is only tried again now and then, ever more rarely while it stays slower.
+#[derive(Debug, Default)]
+pub(crate) struct DraftGate {
+    /// Without the drafter (plain steps and prompt lookup).
+    plain: Pace,
+    /// With it, since drafting resumed.
+    drafted: Pace,
+    /// Drafted steps since drafting resumed.
+    steps: u32,
+    /// Tokens to do without the drafter before trying it again.
+    plain_left: u32,
+    /// `plain_left` for the next time drafting turns out slower.
+    pause: u32,
+}
+
+/// Seconds and tokens of recent steps, older ones counting less.
+#[derive(Debug, Default)]
+struct Pace {
+    secs: f64,
+    tokens: f64,
+}
+
+impl Pace {
+    fn add(&mut self, secs: f64, tokens: usize, keep: f64) {
+        self.secs = keep * self.secs + secs;
+        self.tokens = keep * self.tokens + tokens as f64;
+    }
+
+    fn per_token(&self) -> f64 {
+        self.secs / self.tokens
+    }
+}
+
+impl DraftGate {
+    const MIN_PAUSE: u32 = 12;
+    const MAX_PAUSE: u32 = 96;
+
+    pub fn draft_now(&self) -> bool {
+        self.plain_left == 0
+    }
+
+    /// A new answer: drafting gets a fresh chance, after a few plain steps if those were never timed.
+    pub fn new_turn(&mut self) {
+        self.plain_left = if self.plain.tokens == 0.0 { 3 } else { 0 };
+        self.pause = Self::MIN_PAUSE;
+        self.resume();
+    }
+
+    fn resume(&mut self) {
+        (self.drafted, self.steps) = (Pace::default(), 0);
+    }
+
+    /// A step without the drafter that produced `tokens`.
+    pub fn plain_step(&mut self, mut secs: f64, tokens: usize) {
+        if self.plain.tokens > 0.0 {
+            // A single slow step (another program, a page fault) should not count for much.
+            secs = secs.min(4.0 * self.plain.per_token() * tokens as f64);
+        }
+        self.plain.add(secs, tokens, 0.9);
+        if self.plain_left > 0 {
+            self.plain_left = self.plain_left.saturating_sub(tokens as u32);
+            if self.plain_left == 0 {
+                self.resume();
+            }
+        }
+    }
+
+    /// A drafted step that produced `tokens` (at least one).
+    pub fn drafted_step(&mut self, secs: f64, tokens: usize) {
+        self.drafted.add(secs, tokens, 0.8);
+        self.steps += 1;
+        if self.plain.tokens == 0.0 {
+            return;
+        }
+        let ratio = self.drafted.per_token() / self.plain.per_token();
+        // Two steps show a clear loss, more are needed for a close one.
+        if (self.steps >= 2 && ratio > 2.0) || (self.steps >= 3 && ratio > 1.3) || (self.steps >= 8 && ratio > 1.1) {
+            self.plain_left = self.pause;
+            // Where one try costs as much as many plain steps (they are fast), tries are rarer.
+            let lost = (self.drafted.secs / self.plain.per_token() - self.drafted.tokens).max(0.0);
+            self.pause = (self.pause * 2).min(Self::MAX_PAUSE.max((16.0 * lost) as u32));
+        } else if self.steps >= 12 {
+            self.pause = Self::MIN_PAUSE;
+        }
+    }
+}
+
 /// True if a matching `dflash-*.gguf` sibling (or `OCAK_DFLASH_MODEL`) is available and DFlash is not disabled.
 pub fn has_dflash_for(model_path: &Path) -> bool {
     if std::env::var("OCAK_DFLASH").is_ok_and(|v| v == "0") {
@@ -1029,4 +1111,40 @@ fn find_dflash_sibling(model_path: &Path) -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::DraftGate;
+
+    /// Seconds for `n` tokens of text whose drafted steps give `per_step(token index)` tokens, with the step times of Muse
+    /// Glimmer 30B on a 12 GB card (plain 85 ms, drafted 220 ms).
+    fn run(g: &mut DraftGate, n: usize, per_step: impl Fn(usize) -> usize) -> f64 {
+        let (mut done, mut t) = (0, 0.0);
+        g.new_turn();
+        while done < n {
+            let (secs, k) = if g.draft_now() { (0.220, per_step(done)) } else { (0.085, 1) };
+            if g.draft_now() {
+                g.drafted_step(secs, k);
+            } else {
+                g.plain_step(secs, k);
+            }
+            done += k;
+            t += secs;
+        }
+        t
+    }
+
+    #[test]
+    fn picks_the_faster_way() {
+        let mut g = DraftGate::default();
+        let (plain, code) = (400.0 * 0.085, 400.0 / 7.0 * 0.220);
+        // Code from the start, and prose from the start: close to the better way in both.
+        assert!(run(&mut g, 400, |_| 7) < 1.08 * code);
+        assert!(run(&mut g, 400, |_| 1) < 1.15 * plain);
+        // Prose that turns into code, and back.
+        let mixed = 200.0 * 0.085 + 200.0 / 7.0 * 0.220;
+        assert!(run(&mut g, 400, |i| if i < 200 { 1 } else { 7 }) < 1.4 * mixed);
+        assert!(run(&mut g, 400, |i| if i < 200 { 7 } else { 1 }) < 1.2 * mixed);
+    }
 }

@@ -320,10 +320,9 @@ pub trait Executor: Send {
     )> {
         None
     }
-    /// Whether a drafter in host memory costs more than it saves: the model runs from VRAM, or the CPU helps with it.
-    fn host_drafter_slows(&self) -> bool {
-        false
-    }
+    /// Also collect layer taps (`take_layer_taps`) in single-token `forward` steps, so a drafter can follow steps it does
+    /// not draft for.
+    fn set_tap_steps(&mut self, _on: bool) {}
     /// Optional shared Vulkan context + token_embd + lm_head weights for DFlash speculative drafting.
     #[cfg(feature = "vulkan")]
     fn dflash_gpu_shared(

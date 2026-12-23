@@ -517,7 +517,7 @@ pub struct VkExec {
     tap_buf: Option<Buffer>,
     /// Interleaved `[n_tokens, n_taps, n_embd]` features accumulated since the last `take_layer_taps`.
     tap_accum: Vec<f32>,
-    host_drafter_slows: bool,
+    tap_steps: bool,
     cpu_ffn_io: std::sync::Mutex<Option<CpuFfnIo>>,
     o_host: Option<Buffer>,
     /// Maximum number of recent token rows kept in `tap_accum` (0 = unbounded).
@@ -1730,7 +1730,7 @@ impl VkExec {
             tap_layers: Vec::new(),
             tap_buf: None,
             tap_accum: Vec::new(),
-            host_drafter_slows: first_gtt_layer >= cfg.n_layer && moe_gtt_layers == 0,
+            tap_steps: false,
             cpu_ffn_io,
             o_host,
             tap_max_rows: 0,
@@ -2387,8 +2387,8 @@ impl Executor for VkExec {
         Some((Arc::clone(&self.ctx), Arc::clone(&w.buf), w.ty, w.k, w.m))
     }
 
-    fn host_drafter_slows(&self) -> bool {
-        self.host_drafter_slows
+    fn set_tap_steps(&mut self, on: bool) {
+        self.tap_steps = on;
     }
 
     fn dflash_gpu_shared(&self) -> Option<(Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32)> {
@@ -4039,9 +4039,13 @@ impl VkExec {
         if let Some(io) = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             io.due = None;
         }
+        let taps = self.tap_buf.as_ref().filter(|_| self.tap_steps && !self.tap_layers.is_empty());
         for (li, l) in self.layers.iter().enumerate() {
             if split_at == Some(li) && li > 0 {
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
+            }
+            if let (Some(tbuf), Some(ti)) = (taps, self.tap_layers.iter().position(|&x| x == li)) {
+                rec.copy(&self.x, 0, tbuf, (ti * self.prefill_max * c.n_embd) as u64, ne);
             }
             match &l.mixer {
                 VkMixer::FullAttn {
@@ -4283,6 +4287,15 @@ impl VkExec {
                     reads.push((&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut self.logits)));
                 }
             }
+            let row = c.n_embd * 4;
+            let first = self.tap_accum.len();
+            if let Some(tbuf) = taps {
+                self.tap_accum.resize(first + self.tap_layers.len() * c.n_embd, 0.0);
+                let out: &mut [u8] = bytemuck::cast_slice_mut(&mut self.tap_accum[first..]);
+                for (ti, r) in out.chunks_exact_mut(row).enumerate() {
+                    reads.push((tbuf, (ti * self.prefill_max * row) as u64, r));
+                }
+            }
             let mut ids = vec![0u32; self.expert_trace.as_ref().map_or(0, |t| c.n_layer * t.n_used)];
             if let Some(tr) = &self.expert_trace {
                 reads.push((&tr.buf, 0, bytemuck::cast_slice_mut(&mut ids)));
@@ -4301,6 +4314,9 @@ impl VkExec {
                     self.print_expert_cache_stats();
                 }
             }
+        }
+        if self.tap_steps {
+            self.trim_taps();
         }
         if out.logits && gpu_argmax {
             return Ok(Some(idx[0]));
@@ -4584,14 +4600,16 @@ impl VkExec {
                 self.tap_accum[dst..dst + ne].copy_from_slice(&tmp[r * ne..(r + 1) * ne]);
             }
         }
-        if self.tap_max_rows > 0 {
-            let max_floats = self.tap_max_rows * stride_row;
-            if self.tap_accum.len() > max_floats {
-                let drop = self.tap_accum.len() - max_floats;
-                self.tap_accum.drain(0..drop);
-            }
-        }
+        self.trim_taps();
         Ok(())
+    }
+
+    /// Keeps the last `tap_max_rows` rows.
+    fn trim_taps(&mut self) {
+        let max = self.tap_max_rows * self.tap_layers.len() * self.cfg.n_embd;
+        if max > 0 && self.tap_accum.len() > max {
+            self.tap_accum.drain(..self.tap_accum.len() - max);
+        }
     }
 
     /// Record layers `layers` of a batched forward pass (token embedding included when the
