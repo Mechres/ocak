@@ -15,7 +15,6 @@ Target hardware used for development & measurement:
 - [x] Packed `f16vec2` (`v_pk_fma_f16`) inner loop in `qmm_tiled.comp` for quantized formats, flushed to FP32 every 8 K-steps (`vk_qmm_tiled_bench` Q4_K `0.60 → 1.37 TFLOPS`; Qwen3-4B Q4_K_M prefill `109.9 → 122.3 tok/s`)
 - [x] Packed `f16vec2` (`v_pk_fma_f16`) Q·K and P·V loops in `attention_prefill.comp` (`!defined(FDOT2)` path) + single-context default `kv_pages` on `<= 16 GiB` APUs in `ocakd` (`attention_prefill_128q` `980.7 → 280.7 ms`, **3.5× faster**; Qwen3-4B Q4_K_M prefill `122.3 → 137.9 tok/s`, **+94.5% vs baseline**; decode `11.1 tok/s`)
 - [x] Per-layer growable KV pool in `VkExec` (starts at 4,096 tokens / ~180 MiB on UMA, doubles on demand layer-by-layer; verified across 4,564-token prompt at `117.4 tok/s` prefill / `13.9 tok/s` decode)
-- [x] Auto-step KV default from `hq4` to `hk4v2` (-56% KV RAM) on `<= 16 GiB` APUs when `< 4 GiB` of host RAM is free
 
 ---
 
@@ -27,6 +26,7 @@ Target hardware used for development & measurement:
 | Qwen3-1.7B Q4_K_M | 143 / 24.8 | 298 / 25.7 |
 | Qwen3-4B Q4_K_M | 55 / 10.5 | 120 / 10.5 |
 | Qwen3.5-4B Q4_K_M (one run on master) | 63 / 10.2 | 127 / 10.7 |
+| gemma-3-4b Q4_K_M | 71 / 10.6 | 144 / 10.6 |
 
 RX 6700 XT: ten models with the same text and speed as before. Other vendors run the same shaders as before.
 
