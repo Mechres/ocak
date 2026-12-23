@@ -4654,7 +4654,7 @@ fn plan_memory_with(
     let kv_gtt = q8_kv && std::env::var("OCAK_KV_GTT").is_ok();
     // Sliding-window layers keep a small ring per sequence instead of a page per logical page.
     let mut swa_plan = if matches!(backend, BackendKind::Vulkan | BackendKind::Hip) && generic && !kv_gtt {
-        crate::swa_pool::SwaPlan::for_model(cfg, max_ctx)
+        crate::swa_pool::SwaPlan::for_model(cfg, max_ctx, matches!(backend, BackendKind::Vulkan))
     } else {
         None
     };

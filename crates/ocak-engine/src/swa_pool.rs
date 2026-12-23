@@ -14,6 +14,10 @@ use std::collections::VecDeque;
 
 /// Largest prefill chunk the ring must absorb (a chunk writes its keys before attending).
 pub const SWA_CHUNK: usize = 512;
+/// The same for Vulkan MoE models with a window of at most `SMALL_WINDOW` tokens, whose prefill gains from larger batches
+/// (gpt-oss, window 128: about 100 MiB more for five leases). Gemma 4 MoE's 1024-token window would take over 1 GiB more.
+pub const SWA_CHUNK_MOE: usize = 2048;
+const SMALL_WINDOW: usize = 512;
 /// Default number of leases (active sequences + retained ones), fewer when VRAM is tight (`fit_leases`);
 /// `OCAK_SWA_LEASES` sets a fixed number.
 pub const DEFAULT_LEASES: usize = 5;
@@ -27,6 +31,8 @@ fn leases_from_env() -> Option<usize> {
 #[derive(Clone, Debug)]
 pub struct SwaPlan {
     pub window: usize,
+    /// Largest prefill chunk the ring absorbs.
+    pub chunk: usize,
     pub ring_pages: usize,
     pub n_leases: usize,
     /// Per KV layer: whether it is a sliding-window layer (uses the ring pool).
@@ -35,8 +41,9 @@ pub struct SwaPlan {
 
 impl SwaPlan {
     /// The plan for `cfg` at context `max_ctx`, or `None` when the model has no SWA layers, the pool would not
-    /// save memory, or it is disabled with `OCAK_SWA_POOL=0`.
-    pub fn for_model(cfg: &ModelConfig, max_ctx: usize) -> Option<Self> {
+    /// save memory, or it is disabled with `OCAK_SWA_POOL=0`. `moe_batches`: the backend prefills MoE models in batches
+    /// of up to `SWA_CHUNK_MOE` tokens.
+    pub fn for_model(cfg: &ModelConfig, max_ctx: usize, moe_batches: bool) -> Option<Self> {
         if std::env::var("OCAK_SWA_POOL").is_ok_and(|v| v == "0") || cfg.is_hybrid {
             return None;
         }
@@ -62,15 +69,19 @@ impl SwaPlan {
             return None;
         }
         let n_leases = leases_from_env().unwrap_or(DEFAULT_LEASES).max(MIN_LEASES);
+        let large = moe_batches && cfg.moe.is_some() && window <= SMALL_WINDOW;
+        let chunk = if large { SWA_CHUNK_MOE } else { SWA_CHUNK };
         let plan = Self {
             window,
-            ring_pages: (window + SWA_CHUNK).div_ceil(PAGE_TOKENS) + 2,
+            chunk,
+            ring_pages: (window + chunk).div_ceil(PAGE_TOKENS) + 2,
             n_leases,
             layer_swa,
         };
-        // Only worth it when the ring pool is clearly smaller than the pages a full context needs.
+        // Only worth it when the ring pool is clearly smaller than the pages a full context needs. The larger rings pay
+        // off as soon as they are smaller at all: without a ring the whole context is kept, which allows any batch too.
         let full = max_ctx.div_ceil(PAGE_TOKENS) + 16;
-        (plan.pool_pages() * 2 < full).then_some(plan)
+        (plan.pool_pages() * if large { 1 } else { 2 } < full).then_some(plan)
     }
 
     /// Drops leases, down to `MIN_LEASES`, until the pool (`lease_bytes` each) fits in `room`: spare leases must not
@@ -202,6 +213,7 @@ mod tests {
     fn plan() -> SwaPlan {
         SwaPlan {
             window: 1024,
+            chunk: SWA_CHUNK,
             ring_pages: (1024 + SWA_CHUNK).div_ceil(PAGE_TOKENS) + 2,
             n_leases: 4,
             layer_swa: vec![true, false],
@@ -213,6 +225,7 @@ mod tests {
         let plan = |room| {
             let mut p = SwaPlan {
                 window: 1024,
+                chunk: SWA_CHUNK,
                 ring_pages: 98,
                 n_leases: 5,
                 layer_swa: vec![true],

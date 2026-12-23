@@ -41,10 +41,10 @@ const PREFILL_BATCH_MOE: usize = 2048;
 const PREFILL_BATCH_MARGIN: u64 = 384 << 20;
 
 /// Prefill batch of a MoE model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
-/// `swa_ring`: sliding-window layers keep a ring of pages, which has room for the window and `SWA_CHUNK` tokens; a larger
+/// `ring_chunk`: sliding-window layers keep a ring of pages, which has room for the window and this many tokens; a larger
 /// batch would overwrite keys that its first rows still attend to.
-fn moe_prefill_batch(free: u64, row_bytes: u64, swa_ring: bool) -> usize {
-    let mut pb = if swa_ring { crate::swa_pool::SWA_CHUNK } else { PREFILL_BATCH_MOE };
+fn moe_prefill_batch(free: u64, row_bytes: u64, ring_chunk: Option<usize>) -> usize {
+    let mut pb = ring_chunk.map_or(PREFILL_BATCH_MOE, |c| c.min(PREFILL_BATCH_MOE));
     while pb > PREFILL_BATCH_TIGHT && pb as u64 * row_bytes + PREFILL_BATCH_MARGIN > free {
         pb /= 2;
     }
@@ -1404,7 +1404,7 @@ impl VkExec {
                     + 2 * max_conv_ch
                     + 3 * max_v_dim
                     + 2 * max_v_heads;
-                moe_prefill_batch(free, row_floats as u64 * 4, swa_plan.is_some())
+                moe_prefill_batch(free, row_floats as u64 * 4, swa_plan.as_ref().map(|p| p.chunk))
             }
             _ if g.file_len() <= ctx.vram_bytes() / 2 || moe_fits_512 => PREFILL_BATCH,
             _ => PREFILL_BATCH_TIGHT,
@@ -4921,11 +4921,11 @@ mod tests {
     #[test]
     fn moe_prefill_batch_fits_vram_and_ring() {
         let row = 300 << 10; // Qwen3-30B-A3B: about 300 KB per token
-        assert_eq!(moe_prefill_batch(4 << 30, row, false), 2048);
-        assert_eq!(moe_prefill_batch(800 << 20, row, false), 1024);
-        assert_eq!(moe_prefill_batch(100 << 20, row, false), PREFILL_BATCH_TIGHT);
+        assert_eq!(moe_prefill_batch(4 << 30, row, None), 2048);
+        assert_eq!(moe_prefill_batch(800 << 20, row, None), 1024);
+        assert_eq!(moe_prefill_batch(100 << 20, row, None), PREFILL_BATCH_TIGHT);
         // A batch must never exceed what the sliding-window ring absorbs, however much VRAM is free.
-        assert_eq!(moe_prefill_batch(u64::MAX, row, true), crate::swa_pool::SWA_CHUNK);
+        assert_eq!(moe_prefill_batch(u64::MAX, row, Some(512)), 512);
         const { assert!(PREFILL_BATCH <= crate::swa_pool::SWA_CHUNK) };
     }
 }
