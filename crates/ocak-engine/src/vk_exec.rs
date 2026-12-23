@@ -1404,7 +1404,13 @@ impl VkExec {
                     + 2 * max_conv_ch
                     + 3 * max_v_dim
                     + 2 * max_v_heads;
-                moe_prefill_batch(free, row_floats as u64 * 4, swa_plan.as_ref().map(|p| p.chunk))
+                let pb = moe_prefill_batch(free, row_floats as u64 * 4, swa_plan.as_ref().map(|p| p.chunk));
+                // An integrated GPU copies no experts, and is slow enough for one layer over 2048 rows to take seconds.
+                if crate::gpu_mem::is_uma(&ctx) {
+                    pb.min(PREFILL_BATCH)
+                } else {
+                    pb
+                }
             }
             _ if g.file_len() <= ctx.vram_bytes() / 2 || moe_fits_512 => PREFILL_BATCH,
             _ => PREFILL_BATCH_TIGHT,

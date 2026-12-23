@@ -559,6 +559,7 @@ impl VkContext {
                 chosen.info.vram_bytes,
             );
             let use_tn16 = crate::select::use_qmm_tn16(vendor_id, &device_name);
+            let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
             let mem_props = instance.get_physical_device_memory_properties(phys);
 
             let exts = instance.enumerate_device_extension_properties(phys)?;
@@ -855,7 +856,7 @@ impl VkContext {
                 subgroup_size,
                 vram_bytes,
                 use_tn16,
-                qmmt_min: crate::select::qmmt_min_batch(vendor_id),
+                qmmt_min,
                 pipelines,
                 iq_buf,
                 iq_mem,

@@ -196,10 +196,29 @@ pub(crate) fn use_qmm_tn16(vendor_id: u32, device_name: &str) -> bool {
 }
 
 /// Smallest batch that uses the tiled prefill matmul (env `OCAK_QMMT_MIN`, default 9 = `qmv_q8` `MAXB + 1`).
-/// 64 on Intel: a 35-token prompt took 5.85 s with the tiled kernels and 2.02 s with the matvecs on an Iris Xe
-/// (Ornith-1.5-35B-A3B Q4_K_M, issue #9).
-pub(crate) fn qmmt_min_batch(vendor_id: u32) -> u32 {
+pub(crate) fn qmmt_min_batch(vendor_id: u32, integrated: bool) -> u32 {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     V.get_or_init(|| std::env::var("OCAK_QMMT_MIN").ok().and_then(|s| s.parse().ok()))
-        .unwrap_or(if vendor_id == 0x8086 { 64 } else { 9 })
+        .unwrap_or(qmmt_default(vendor_id, integrated))
+}
+
+/// Intel's integrated GPUs never use the tiled matmuls: on an Iris Xe the matvecs are 2.9x / 2.3x / 2.9x as fast for 35 /
+/// 183 / 976 tokens (Ornith-1.5-35B-A3B Q4_K_M, issue #9). Arc cards are unmeasured: only short batches avoid them.
+fn qmmt_default(vendor_id: u32, integrated: bool) -> u32 {
+    match (vendor_id == 0x8086, integrated) {
+        (true, true) => u32::MAX,
+        (true, false) => 64,
+        _ => 9,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tiled_matmul_threshold_by_gpu() {
+        assert_eq!(super::qmmt_default(0x8086, true), u32::MAX);
+        assert_eq!(super::qmmt_default(0x8086, false), 64);
+        assert_eq!(super::qmmt_default(0x1002, true), 9);
+        assert_eq!(super::qmmt_default(0x10de, false), 9);
+    }
 }
