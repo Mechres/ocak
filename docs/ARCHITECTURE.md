@@ -36,12 +36,15 @@ flowchart TD
 
 | Executor | Models | Backend |
 | :--- | :--- | :--- |
-| `VkExec` | `llama`, `phi3`, `olmo2`, `gemma2`, `qwen2`, `qwen3`, `qwen3moe`, `minicpm5_moe`, `nanbeige`, `gemma3`, `gemma4`, `qwen3vl`, `lfm2`, `lfm3`, `qwen35` | Vulkan |
+| `VkExec` | `llama`, `phi3`, `olmo2`, `gemma2`, `gemma3`, `gemma4`, `qwen2`, `qwen3`, `qwen3moe`, `qwen3vl`, `qwen35`, `qwen35moe`, `glm4`, `glm4moe`, `mistral3`, `minicpm5_moe`, `bienenelfe1`, `muse-glimmer`, `nanbeige`, `gpt-oss`, `deepseek2`, `lfm2`, `lfm3` | Vulkan |
 | `Qwen4VkExec` | `qwen4exp` | Vulkan (dense layers and routed experts on the GPU; experts split between VRAM and host-visible memory) |
-| `Qwen4Exec` | `qwen4exp` | CPU (reference, also the PLE gather and the fallback for layers whose experts fit nowhere) |
+| `Qwen4HipExec` | `qwen4exp` | HIP (initial native ROCm executor) |
+| `Qwen4Exec` | `qwen4exp` | CPU (reference, also the fallback for layers whose experts fit nowhere) |
+| `NemotronHVkExec`, `NemotronHExec` | `nemotron_h_moe` | Vulkan (VRAM + GTT + CPU experts, Mamba-2 rollback) / CPU reference |
+| `NemoChonkVkExec`, `NemoChonkExec` | `nemochonk` | Vulkan (3-tier VRAM + GTT + parallel CPU-mmap experts) / CPU reference |
 | `XingExec` | `xing4_0` | Vulkan (+ CPU for offloaded experts) |
 | `InklingExec` | `inkling2_loop` | Vulkan (+ host memory for experts that do not fit VRAM) |
-| `HipExec`, `XingHipExec`, `InklingHipExec` | as above | HIP |
+| `HipExec`, `XingHipExec`, `InklingHipExec` | dense / hybrid / MoE architectures with HIP support | HIP |
 | `CpuExec` | dense and hybrid models | CPU |
 
 The Qwen3-ASR speech model combines an audio encoder (`qwen3a`) with a `qwen3vl` text decoder run
@@ -50,14 +53,17 @@ by `VkExec`.
 A decoded token is normally one GPU submission: all layers are recorded into a single command
 buffer with barriers only where data dependencies require them, and greedy sampling can run on
 the GPU (`argmax`) so only a token id is read back. Prefill processes the prompt in chunks of 256
-or 512 tokens (the larger size when the model leaves enough VRAM free).
+or 512 tokens for dense models (up to 2048 tokens for MoE models and `gpt-oss` when free VRAM
+allows, capped at 512 on integrated GPUs).
 
 ## Kernels
 
 Matrix multiplications quantize activations to int8 and use integer dot-product instructions
 (`dotPacked4x8`), with one scale fix-up per weight block. Decode (1 to 8 tokens) uses matvec
 kernels; prefill uses tiled matmuls (64 rows × 128 tokens per workgroup) with split-K for
-small, deep matrices. All 23 weight formats the Vulkan backend accepts have a GPU path (`Q4_1`, `Q8_1`, `MXFP4` and the other GGML types are rejected at load on Vulkan). Attention uses flash-attention style
+small, deep matrices. All 24 weight formats the Vulkan backend accepts have a GPU path, from `F32`
+down to 1.58-bit `PTQ1_0` and native `MXFP4` (`Q4_1`, `Q8_1` and other unsupported GGML types are
+rejected at load on Vulkan). Attention uses flash-attention style
 kernels for prefill and split-K kernels for decode, where workgroups split the context and a
 grouped-query variant reads each K/V row once for all query heads that share it.
 
@@ -68,9 +74,11 @@ measured faster at wave32 while the matvecs are faster at RADV's default.
 ## KV cache and prefix reuse
 
 The KV cache is divided into 16-token pages. Dense and hybrid models on Vulkan store K/V as
-8-bit blocks (32 values + one scale), which fits about 1.8× the context of FP16; MLA (Xing) and
-Inkling keep FP16, and the HIP backend uses FP16 unless `OCAK_HIP_Q8_KV=1` or `OCAK_KV_QUANT` selects a quantized layout (q8, k8v4, q4). With `OCAK_KV_GTT=1`
-the cache lives in system RAM.
+8-bit blocks (32 values + one scale) by default, which fits about 1.8× the context of FP16;
+`OCAK_KV_QUANT` also supports `k8v4`, `hk8v4`, `q4`, `hq4`, and `hk4v2` (up to 4× smaller than
+FP16). MLA (Xing) and Inkling keep FP16, and the HIP backend uses FP16 unless `OCAK_HIP_Q8_KV=1`
+or `OCAK_KV_QUANT` selects a quantized layout (`q8`, `k8v4`, `hk8v4`, `q4`, `hq4`, `hk4v2`). With
+`OCAK_KV_GTT=1` the cache lives in system RAM.
 
 A radix tree over 16-token chunks maps prompt prefixes to pages, so a new request that starts
 with an already-processed prefix (the same system prompt, the previous turns of a chat) only
@@ -94,14 +102,26 @@ prompt.
 Prompts longer than the context are trimmed on the OpenAI routes (system message + the most
 recent turns that fit, leaving room for the reply).
 
-## Speculative decoding (MTP)
+## Speculative decoding
 
-Qwen3.5-family models can carry a NextN "multi-token prediction" head. `MtpDrafter` runs it on
+Qwen3.5-family and Qwen4 models can carry a NextN "multi-token prediction" head. `MtpDrafter` runs it on
 the GPU to draft 1–3 tokens ahead; the main model then verifies them in one batched pass and
 keeps the longest correct prefix. The verify pass and normal decoding use bit-identical kernels,
 so greedy output is exactly the same with MTP on or off (`ci/mtp_lossless.sh` checks this). For
 recurrent layers, the state after each drafted token is snapshotted so rejected drafts can be
 rolled back.
+
+Models with a sibling DFlash / DFlash-2 block-diffusion drafter (`dflash-*.gguf`, e.g. Muse Glimmer 1.5 30B)
+use lossless greedy verification and exact rejection sampling at `temperature > 0`, and dense models that spill
+to host memory can also use a small same-family draft model (`OCAK_DRAFT_MODEL`).
+
+Models without an MTP or DFlash drafter use **prompt lookup** instead: the most recent earlier occurrence of the
+current n-gram in the prompt and output so far proposes following tokens (3 on recurrent/hybrid models including
+Nemotron-H with Mamba-2 state rollback, adaptive 3–7 on pure-attention Vulkan models), which go through the same
+verify and rollback path. It costs no extra model pass, helps most on code editing and agent work where output
+repeats input, and backs off for a while after several fully rejected proposals. JSON mode and reasoning budgets
+disable it. Hybrid models with ShortConv layers (LFM) draft one token on Vulkan and do not use it on HIP, where
+those layers cannot roll back a multi-token verify.
 
 ## Batching
 
@@ -133,9 +153,3 @@ looped middle layers for VRAM because they run three times per token.
 `ocak-sysfs` reads the GPU's sysfs counters. After the idle timeout the server drops the engine,
 which destroys the Vulkan device and lets the GPU clock down; the next request reloads the model
 from the page cache.
-
-Models without an MTP head use **prompt lookup** instead: the most recent earlier occurrence of the
-current 3-token n-gram in the prompt and output so far proposes up to 3 following
-tokens, which go through the same verify and rollback path. It costs no extra model pass, helps
-most on code editing and agent work where output repeats input, and backs off for a while after
-several fully rejected proposals. JSON mode and reasoning budgets disable it. Hybrid models with ShortConv layers (LFM) draft one token on Vulkan and do not use it on HIP, where those layers cannot roll back a multi-token verify.

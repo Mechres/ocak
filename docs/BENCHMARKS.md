@@ -45,7 +45,10 @@ differences under ~5% as run-to-run clock/thermal noise.
 
 Qwen4-35B-A3B `UD-IQ4_XS` reaches up to **531k tokens** of Q8 KV context on this 12 GB card (raw
 indexer keys in GTT, `OCAK_QWEN4_RAW_GTT=1` by default); after an 11k-token prompt it decodes at
-about 58 tok/s, and at 131k context (`OCAK_QWEN4_GROW=0`) at ~70 tok/s.
+about 58 tok/s, and at 131k context (`OCAK_QWEN4_GROW=0`) at ~70 tok/s. Newer builds (v0.15+) also
+improved Qwen4 prefill to **784 tok/s** and added `nemotron_h_moe` (Cascade-3 30B, Bolt 74B),
+`nemochonk` (95B), `gpt-oss` (20B), `deepseek2` (GLM-4.7-Flash), and `muse-glimmer` (30B) — see
+the [README performance table](../README.md#performance) for those numbers.
 
 Qwen3-ASR-1.7B transcribes a short clip in about 1.5 s end to end.
 
@@ -77,7 +80,8 @@ Qwen3-ASR-1.7B transcribes a short clip in about 1.5 s end to end.
 | Ternary-Bonsai-2.5-27B PTQ1_0 | 301 | 26 | 100% |
 
 Note: Models whose weights exceed free VRAM on HIP (`Ornith-1.5-9B`, `Qwen3.8-27B`, `RVN-IQ2_S`)
-or architectures without a HIP path yet (`qwen4exp`) automatically fall back to Vulkan.
+or architectures without a HIP path yet automatically fall back to Vulkan (`qwen4exp` gained an
+initial native HIP executor after this snapshot; see issue #12 for status).
 Vulkan is faster for most models and remains the default; HIP is faster for short prompts on some
 dense models (and for `MiniCPM5-15B-A2.5B` when Vulkan spills experts).
 

@@ -7,8 +7,9 @@ CPU fallback. It serves OpenAI- and Anthropic-compatible APIs, so tools like the
 Open WebUI or Claude Code can use local models directly.
 
 It is developed on, and tuned for, a consumer AMD desktop (Ryzen 5 5600, Radeon RX 6700 XT
-12 GB, Linux / Mesa RADV), and has also been verified on AMD RDNA3 (RX 7600 XT 16 GB) and
-NVIDIA (RTX 3080 Ti, RTX 5060) on Windows 11. It runs models from 1.7B to 95B parameters, including
+12 GB, Linux / Mesa RADV), and has also been verified on AMD RDNA2/3/4 (RX 6900 XT 16 GB,
+RX 7600 XT 16 GB, RX 9060 XT 16 GB), Intel Iris Xe (Linux / Mesa ANV), and NVIDIA (RTX 3080 Ti,
+RTX 5060) on Linux and Windows 11. It runs models from 1.7B to 95B parameters, including
 Mixture-of-Experts models larger than the card's VRAM.
 
 ## Demo
@@ -24,7 +25,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
   and up to **531k tokens of Q8 KV context** on an RX 6700 XT 12 GB (automatic VRAM expert
   budgeting, VRAM expert caches, GPU PLE, raw indexer keys in GTT, image input, prefix reuse) —
   and **880–960 tok/s prefill** on an RX 7600 XT 16 GB (Windows 11).
-- **Own GPU kernels.** 100+ GLSL compute shaders (int8 dot-product matmuls, flash attention,
+- **Own GPU kernels.** 130+ GLSL compute shaders (int8 dot-product matmuls, flash attention,
   split-K decode attention, fused norms, MoE dispatch) driven through raw Vulkan (`ash`). One
   GPU submit per generated token.
 - **Wide model support.** Llama / Qwen2, Liquid LFM2 / LFM3, Qwen3.5 / Qwen3.8 hybrids (Gated
@@ -113,7 +114,7 @@ Smaller Qwen4 quantizations are faster on a 12 GB card (Unsloth's UD-IQ4_XS deco
 
 ### Prebuilt binaries
 
-One-line install of the latest release (checks `SHA256SUMS.txt`; set `OCAK_VERSION=v0.14.0` to
+One-line install of the latest release (checks `SHA256SUMS.txt`; set `OCAK_VERSION=v0.16.0` to
 pin a version or `OCAK_INSTALL_DIR` to choose the folder):
 
 ```bash
@@ -201,9 +202,10 @@ everything else in the file, and saves a `.ocak-backup` copy before the first ch
 ### Windows
 
 Windows builds target the **Vulkan** and **CPU** backends. Verified on Windows 11 (Vulkan 1.3)
-with both **NVIDIA GeForce RTX 3080 Ti** (Qwen3-4B Q4_K_M decodes at 160 tok/s; server, web UI,
-chat and streaming work) and **AMD Radeon RX 7600 XT 16 GB** (RDNA3, including Qwen4-35B-A3B MoE
-with dynamic VRAM budgeting). Prebuilt `.zip` files are attached to GitHub Releases; to build
+with **NVIDIA GeForce RTX 3080 Ti** (Qwen3-4B Q4_K_M decodes at 160 tok/s; server, web UI,
+chat and streaming work), **AMD Radeon RX 7600 XT 16 GB** (RDNA3, including Qwen4-35B-A3B MoE
+with dynamic VRAM budgeting), and community-tested **AMD Radeon RX 6900 XT 16 GB** (RDNA2,
+Qwen4-35B-A3B at 1.4K tok/s prefill and 96–119 tok/s decode at 32K–60K context). Prebuilt `.zip` files are attached to GitHub Releases; to build
 from source install the [Vulkan SDK](https://vulkan.lunarg.com/) (for `glslangValidator`) and
 run `cargo build --release`.
 
