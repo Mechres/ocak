@@ -12,16 +12,16 @@ Target hardware used for development & measurement:
 - [x] Unified APU memory in Web UI & `ocak top`, battery-aware 30 s idle sleep
 - [x] Decoupled FP16 tiled prefill on GCN 5 / Vega APUs while keeping int8 decode (`70.9 → 109.9 tok/s` prefill, `11.0 tok/s` decode on Qwen3-4B Q4_K_M)
 - [x] `madvise(MADV_DONTNEED)` after upload on UMA + direct `DEVICE_LOCAL | HOST_VISIBLE` UMA weight upload (drops duplicate OS page-cache copy; warm load `1756 → 1290 ms`)
-- [x] Packed `f16vec2` (`v_pk_fma_f16`) inner loop in `qmm_tiled.comp` for quantized formats, flushed to FP32 every 8 K-steps (`vk_qmm_tiled_bench` Q4_K `0.60 → 1.37 TFLOPS`; Qwen3-4B Q4_K_M prefill `109.9 → 122.3 tok/s`, **+72.5% vs baseline**)
+- [x] Packed `f16vec2` (`v_pk_fma_f16`) inner loop in `qmm_tiled.comp` for quantized formats, flushed to FP32 every 8 K-steps (`vk_qmm_tiled_bench` Q4_K `0.60 → 1.37 TFLOPS`; Qwen3-4B Q4_K_M prefill `109.9 → 122.3 tok/s`)
+- [x] Packed `f16vec2` (`v_pk_fma_f16`) Q·K and P·V loops in `attention_prefill.comp` (`!defined(FDOT2)` path) + single-context default `kv_pages` on `<= 16 GiB` APUs in `ocakd` (`attention_prefill_128q` `980.7 → 280.7 ms`, **3.5× faster**; Qwen3-4B Q4_K_M prefill `122.3 → 137.9 tok/s`, **+94.5% vs baseline**; decode `11.1 tok/s`)
 
 ---
 
 ## Experiments Queue
 
 ### Fitting larger models
-1. **Zero-copy GGUF via `VK_EXT_external_memory_host`**
-   - Verified supported on RADV RENOIR (`minImportedHostPointerAlignment = 4096`).
-   - Import the `mmap`ed GGUF directly as a Vulkan storage buffer (0 ms upload, no duplicate RAM, cold MoE experts stay NVMe-backed).
+1. **~~Zero-copy GGUF via `VK_EXT_external_memory_host`~~ (tested, blocked by `amdgpu` kernel)**
+   - Live test on RADV RENOIR / Linux 7.3: anonymous host memory imports and runs at full speed (`0.69 ms` vs `1.07 ms` device), but file-backed `mmap` (both `PROT_READ` and `PROT_READ|PROT_WRITE` `MAP_PRIVATE`) returns `VK_ERROR_INVALID_EXTERNAL_HANDLE` because RADV/amdgpu sets `AMDGPU_GEM_USERPTR_ANONONLY` (`vma->vm_file != NULL` rejected). `MADV_DONTNEED` + direct `DEVICE_LOCAL | HOST_VISIBLE` UMA upload remains the optimal path on Linux `amdgpu`.
 2. **Growable KV pool on APUs**
    - Start with a small KV pool (e.g. 2K–4K tokens) and grow on demand so 7B–9B Q4 models fit in 11 GiB RAM for normal chats without reserving 1.4–2.6 GiB upfront.
 3. **Auto-step KV to `hk4v2` when RAM is tight**

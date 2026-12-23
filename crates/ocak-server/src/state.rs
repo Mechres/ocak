@@ -864,9 +864,17 @@ impl AppState {
             .set_state(&entry.id, est, ModelResidencyState::Loading, Instant::now());
 
         let path = entry.path.clone();
-        // Room for two full-length contexts (prefix cache + concurrent slots share the pool).
-        // NativeEngine::load clamps this, and max_ctx itself, to the VRAM actually free.
-        let kv_pages = self.cfg.kv_pages.unwrap_or((self.cfg.max_ctx / 16 * 2).max(1024));
+        // Room for two full-length contexts on discrete/large-RAM hosts (prefix cache + concurrent slots).
+        // On <= 16 GiB APUs, default to one full context (+ 16 pages) to avoid reserving ~1.4-2.6 GiB
+        // of unified RAM upfront for a second unused context.
+        let low_ram_uma = self.gpu.as_ref().is_some_and(|g| g.telemetry().is_apu())
+            && ocak_sysfs::amdgpu::host_memory().total_bytes <= (16u64 << 30);
+        let default_kv_pages = if low_ram_uma {
+            (self.cfg.max_ctx.div_ceil(16) + 16).max(256)
+        } else {
+            (self.cfg.max_ctx / 16 * 2).max(1024)
+        };
+        let kv_pages = self.cfg.kv_pages.unwrap_or(default_kv_pages);
         let opts = EngineOptions {
             backend: self.cfg.backend,
             max_ctx: self.cfg.max_ctx,

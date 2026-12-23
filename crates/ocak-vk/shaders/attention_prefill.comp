@@ -1,9 +1,9 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #ifdef FDOT2
 // fp16 x fp16 dot with fp32 accumulate (VK_VALVE_shader_mixed_float_dot_product).
 #extension GL_EXT_spirv_intrinsics : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
 float fdot2mix(f16vec2 a, f16vec2 b, float c);
 #endif
@@ -312,20 +312,24 @@ void main() {
         float sa[BK];
         float sb[BK];
         for (uint kk = 0u; kk < BK; kk++) {
+#ifdef FDOT2
             float pa_ = 0.0, pb_ = 0.0;
             for (uint i = 0u; i < QPL; i++) {
-#ifdef FDOT2
                 f16vec2 k2 = unpackFloat2x16(ks[kk * HS + sub + LR * i]);
                 pa_ = fdot2mix(unpackFloat2x16(qa[i]), k2, pa_);
                 pb_ = fdot2mix(unpackFloat2x16(qb[i]), k2, pb_);
-#else
-                vec2 k2 = unpackHalf2x16(ks[kk * HS + sub + LR * i]);
-                vec2 qa2 = unpackHalf2x16(qa[i]);
-                vec2 qb2 = unpackHalf2x16(qb[i]);
-                pa_ = fma(qa2.y, k2.y, fma(qa2.x, k2.x, pa_));
-                pb_ = fma(qb2.y, k2.y, fma(qb2.x, k2.x, pb_));
-#endif
             }
+#else
+            // Packed FP16 FMA (v_pk_fma_f16: 2x rate on GCN 5 / RDNA without FDOT2); QPL is 8..16.
+            f16vec2 pa2 = f16vec2(float16_t(0.0)), pb2 = f16vec2(float16_t(0.0));
+            for (uint i = 0u; i < QPL; i++) {
+                f16vec2 k2 = unpackFloat2x16(ks[kk * HS + sub + LR * i]);
+                pa2 = fma(unpackFloat2x16(qa[i]), k2, pa2);
+                pb2 = fma(unpackFloat2x16(qb[i]), k2, pb2);
+            }
+            float pa_ = float(pa2.x) + float(pa2.y);
+            float pb_ = float(pb2.x) + float(pb2.y);
+#endif
             sa[kk] = subgroupClusteredAdd(pa_, LR);
             sb[kk] = subgroupClusteredAdd(pb_, LR);
         }
@@ -375,12 +379,21 @@ void main() {
             }
         }
 #else
+        f16vec2 va[DP2];
+        f16vec2 vb[DP2];
+        for (uint j = 0u; j < DP2; j++) { va[j] = f16vec2(float16_t(0.0)); vb[j] = f16vec2(float16_t(0.0)); }
         for (uint kk = 0u; kk < BK; kk++) {
+            f16vec2 pa2 = f16vec2(float16_t(sa[kk]));
+            f16vec2 pb2 = f16vec2(float16_t(sb[kk]));
             for (uint j = 0u; j < DP2; j++) {
-                vec2 v = unpackHalf2x16(vs[kk * HS + sub + LR * j]);
-                acca[j] = fma(vec2(sa[kk]), v, acca[j]);
-                accb[j] = fma(vec2(sb[kk]), v, accb[j]);
+                f16vec2 v = unpackFloat2x16(vs[kk * HS + sub + LR * j]);
+                va[j] = fma(pa2, v, va[j]);
+                vb[j] = fma(pb2, v, vb[j]);
             }
+        }
+        for (uint j = 0u; j < DP2; j++) {
+            acca[j] += vec2(va[j]);
+            accb[j] += vec2(vb[j]);
         }
 #endif
 #else
