@@ -441,7 +441,22 @@ impl AppState {
         let catalog = scan(&cfg.models_dirs);
         let presets = Presets::load(&cfg.presets_path);
         let gpu = discover_amd_gpu();
-        let vram_total = gpu.as_ref().map(|g| g.telemetry().effective_total_bytes()).unwrap_or(12 << 30);
+        let vram_total = gpu
+            .as_ref()
+            .map(|g| {
+                let t = g.telemetry();
+                if t.is_apu() {
+                    let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
+                    if host > 0 {
+                        t.effective_total_bytes().min(host)
+                    } else {
+                        t.effective_total_bytes()
+                    }
+                } else {
+                    t.effective_total_bytes()
+                }
+            })
+            .unwrap_or(12 << 30);
         let sleep_secs = if cfg.sleep_idle_seconds > 0 {
             cfg.sleep_idle_seconds
         } else {
@@ -501,7 +516,12 @@ impl AppState {
                 iv.tick().await;
                 let idle = {
                     let g = st.governor.lock().await;
-                    g.idle_candidates(Instant::now())
+                    let limit = if g.cfg.sleep_idle_seconds > 0 && ocak_sysfs::on_battery() {
+                        g.cfg.sleep_idle_seconds.min(30)
+                    } else {
+                        g.cfg.sleep_idle_seconds
+                    };
+                    g.idle_candidates_with_limit(Instant::now(), limit)
                 };
                 for id in idle {
                     // `last_used` is refreshed when a request is admitted and when a generation
@@ -620,6 +640,20 @@ impl AppState {
         g.set_state(id, 0, ModelResidencyState::WarmSleep, Instant::now());
     }
 
+    /// On an APU (unified memory), the usable budget fluctuates with other desktop apps' RAM usage.
+    /// Refresh `vram_total_bytes` to `min(effective_total, host_available + resident)` before planning evictions.
+    fn refresh_uma_budget(&self, g: &mut VramGovernor) {
+        let Some(gpu) = self.gpu.as_ref() else { return };
+        let t = gpu.telemetry();
+        if !t.is_apu() {
+            return;
+        }
+        let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        if host > 0 {
+            g.cfg.vram_total_bytes = t.effective_total_bytes().min(host.saturating_add(g.resident_bytes()));
+        }
+    }
+
     pub async fn ensure_asr(&self, entry: &CatalogEntry, mmproj: &std::path::Path) -> Result<(), String> {
         {
             let asr = self.asr.lock().await;
@@ -639,7 +673,8 @@ impl AppState {
         let mm_size = std::fs::metadata(mmproj).map(|m| m.len()).unwrap_or(0);
         let est = entry.size_bytes + mm_size + 512 * 1024 * 1024;
         let evict = {
-            let g = self.governor.lock().await;
+            let mut g = self.governor.lock().await;
+            self.refresh_uma_budget(&mut g);
             match g.plan(est) {
                 Admission::Fits => Vec::new(),
                 Admission::EvictFirst(v) => v,
@@ -805,7 +840,8 @@ impl AppState {
         };
         let est = entry.size_bytes + draft_bytes + 512 * 1024 * 1024;
         let evict = {
-            let g = self.governor.lock().await;
+            let mut g = self.governor.lock().await;
+            self.refresh_uma_budget(&mut g);
             match g.plan(est) {
                 Admission::Fits => Vec::new(),
                 Admission::EvictFirst(v) => v,
@@ -901,9 +937,13 @@ impl AppState {
             }
         }
         let est = entry.size_bytes + 512 * 1024 * 1024;
-        let evict = match self.governor.lock().await.plan(est) {
-            Admission::EvictFirst(v) => v,
-            _ => Vec::new(),
+        let evict = {
+            let mut g = self.governor.lock().await;
+            self.refresh_uma_budget(&mut g);
+            match g.plan(est) {
+                Admission::EvictFirst(v) => v,
+                _ => Vec::new(),
+            }
         };
         for old in evict {
             self.sleep_model_locked(&old).await;

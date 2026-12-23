@@ -321,10 +321,26 @@ fn render(out: &mut String, addr: &str, v: &Value, h: &History, now: Instant, w:
     section(out, "GPU", &dev, w, p);
     if let Some(g) = v.get("gpu").filter(|g| g.is_object()) {
         let f = |k: &str| g[k].as_f64().unwrap_or(0.0);
-        for (label, used, total) in [
-            ("VRAM", f("vram_used_bytes"), f("vram_total_bytes")),
-            ("GTT ", f("gtt_used_bytes"), f("gtt_total_bytes")),
-        ] {
+        let v_tot = f("vram_total_bytes");
+        let g_tot = f("gtt_total_bytes");
+        let is_apu = v_tot > 0.0 && v_tot <= (2u64 << 30) as f64 && g_tot > v_tot;
+        let bars: Vec<(&str, f64, f64)> = if is_apu {
+            let mut rows = vec![("APU ", f("vram_used_bytes") + f("gtt_used_bytes"), v_tot + g_tot)];
+            if let Some(hm) = v.get("host_memory").filter(|h| h.is_object()) {
+                let ht = hm["total_bytes"].as_f64().unwrap_or(0.0);
+                let ha = hm["available_bytes"].as_f64().unwrap_or(0.0);
+                if ht > 0.0 {
+                    rows.push(("RAM ", (ht - ha).max(0.0), ht));
+                }
+            }
+            rows
+        } else {
+            vec![
+                ("VRAM", f("vram_used_bytes"), v_tot),
+                ("GTT ", f("gtt_used_bytes"), g_tot),
+            ]
+        };
+        for (label, used, total) in bars {
             let frac = used / total.max(1.0);
             let _ = writeln!(
                 out,

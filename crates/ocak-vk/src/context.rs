@@ -206,13 +206,41 @@ pub enum KvMode {
     HK4V2,
 }
 
+static DEFAULT_KV_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the fallback KV layout used when `OCAK_KV_QUANT` is unset. Must be called before `kv_mode()` is first read
+/// (e.g. at CLI / daemon startup for low-RAM APUs).
+pub fn set_default_kv_mode(mode: KvMode) {
+    let code = match mode {
+        KvMode::Q8 => 0,
+        KvMode::K8V4 => 1,
+        KvMode::HK8V4 => 2,
+        KvMode::Q4 => 3,
+        KvMode::HQ4 => 4,
+        KvMode::HK4V2 => 5,
+    };
+    DEFAULT_KV_MODE.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn default_kv_mode() -> KvMode {
+    match DEFAULT_KV_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => KvMode::K8V4,
+        2 => KvMode::HK8V4,
+        3 => KvMode::Q4,
+        4 => KvMode::HQ4,
+        5 => KvMode::HK4V2,
+        _ => KvMode::Q8,
+    }
+}
+
 /// The KV layout. Read once; it picks the KV shaders at context creation and sizes every KV buffer, so it cannot
 /// change within a process.
 pub fn kv_mode() -> KvMode {
     static V: std::sync::OnceLock<KvMode> = std::sync::OnceLock::new();
     *V.get_or_init(
         || match std::env::var("OCAK_KV_QUANT").ok().map(|v| v.to_ascii_lowercase()).as_deref() {
-            None | Some("") | Some("q8") => KvMode::Q8,
+            None | Some("") => default_kv_mode(),
+            Some("q8") => KvMode::Q8,
             Some("q4") => KvMode::Q4,
             Some("hq4") => KvMode::HQ4,
             Some("hk4v2") => KvMode::HK4V2,
@@ -517,7 +545,6 @@ impl VkContext {
     }
 
     fn create(light: bool) -> Result<Arc<Self>, VkError> {
-        let staging_size = if light { 8 << 20 } else { STAGING_SIZE };
         let attn_scratch_bytes = if light { 8 << 20 } else { ATTN_SCRATCH_BYTES };
         unsafe {
             let entry = Entry::load().map_err(|e| VkError::Load(e.to_string()))?;
@@ -560,6 +587,14 @@ impl VkContext {
             );
             let use_tn16 = crate::select::use_qmm_tn16(vendor_id, &device_name);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
+            // Integrated GPUs stage from system RAM into system RAM: 16 MiB saves 48 MiB of pinned RAM.
+            let staging_size = if light {
+                8 << 20
+            } else if !chosen.info.discrete {
+                16 << 20
+            } else {
+                STAGING_SIZE
+            };
             let mem_props = instance.get_physical_device_memory_properties(phys);
 
             let exts = instance.enumerate_device_extension_properties(phys)?;
@@ -1083,7 +1118,11 @@ impl VkContext {
         assert!(dst_off.saturating_add(data.len() as u64) <= dst.size, "vk upload out of bounds");
         // Larger than half the staging buffer: double-buffer it, the CPU copy of one half overlapping the DMA of the
         // other, then wait for the last copies.
-        if data.len() as u64 > STAGING_SIZE / 2 {
+        let half_cap = {
+            let exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
+            exec.staging_cap / 2
+        };
+        if data.len() as u64 > half_cap {
             {
                 let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
                 self.drain_async(&mut exec);

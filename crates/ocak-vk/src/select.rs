@@ -167,13 +167,18 @@ pub(crate) fn deltanet_chunk() -> bool {
     *V.get_or_init(|| std::env::var("OCAK_DELTANET_CHUNK").is_ok_and(|v| v != "0"))
 }
 
-/// Split-K target workgroup count for small-m tiled matmuls (env OCAK_QMM_SPLITK, default 160).
-pub(crate) fn qmm_splitk_target(kblocks: u32) -> u32 {
+/// Split-K target workgroup count for small-m tiled matmuls (env `OCAK_QMM_SPLITK`).
+/// Discrete GPUs (32–80 CUs) default to 160 / 384; integrated GPUs (typically 7–16 CUs) use
+/// smaller targets (48 / 96) to avoid over-splitting and `sum_splits` overhead.
+pub(crate) fn qmm_splitk_target(kblocks: u32, integrated: bool) -> u32 {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let env = *V.get_or_init(|| std::env::var("OCAK_QMM_SPLITK").ok().and_then(|s| s.parse().ok()));
-    // Large-K down projections (k >= 4096) amortize sum_splits easily and avoid tail-wave stalls
-    // on small-m (e.g. 2048-row) dense layers.
-    env.unwrap_or(if kblocks >= 128 { 384 } else { 160 })
+    env.unwrap_or(match (integrated, kblocks >= 128) {
+        (true, true) => 96,
+        (true, false) => 48,
+        (false, true) => 384,
+        (false, false) => 160,
+    })
 }
 
 /// Whether to use the wider TN=16 (BN=256) dense int8 GEMM variant for non-`HAS_MIN` formats.
@@ -220,5 +225,11 @@ mod tests {
         assert_eq!(super::qmmt_default(0x8086, false), 64);
         assert_eq!(super::qmmt_default(0x1002, true), 9);
         assert_eq!(super::qmmt_default(0x10de, false), 9);
+    }
+
+    #[test]
+    fn splitk_target_scales_down_on_integrated_gpus() {
+        assert!(super::qmm_splitk_target(64, true) < super::qmm_splitk_target(64, false));
+        assert!(super::qmm_splitk_target(256, true) < super::qmm_splitk_target(256, false));
     }
 }

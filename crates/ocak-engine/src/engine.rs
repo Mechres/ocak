@@ -5076,17 +5076,22 @@ fn inkling_kv_plan(g: &GgufFile, max_ctx: usize) -> (u64, u64) {
     (full.max(1) * PAGE_TOKENS as u64 * kv_dim as u64 * 4, swa)
 }
 
-/// Available host RAM for f32/GTT KV caches (6 GiB margin for weights and runtime).
+/// Available host RAM for f32/GTT KV caches, reserving a share of host RAM for the OS, weights and runtime.
+/// Keeps a 6 GiB margin on >=30 GiB desktops, scaling down to 1 GiB on 8–16 GiB laptops so small-RAM machines
+/// still get a usable host KV budget.
+fn host_kv_budget_from(total_bytes: u64, available_bytes: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    let reserve = if total_bytes > 0 {
+        (total_bytes / 5).clamp(GIB, 6 * GIB)
+    } else {
+        GIB
+    };
+    available_bytes.saturating_sub(reserve)
+}
+
 fn host_kv_budget() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = info
-        .lines()
-        .find(|l| l.starts_with("MemAvailable:"))?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()?;
-    Some((kb * 1024).saturating_sub(6 * 1024 * 1024 * 1024))
+    let mem = ocak_sysfs::amdgpu::host_memory();
+    (mem.available_bytes > 0).then(|| host_kv_budget_from(mem.total_bytes, mem.available_bytes))
 }
 
 /// Largest KV buffer a Vulkan executor may allocate: storage buffer ranges end at 4 GiB - 1, and the

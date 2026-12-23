@@ -69,6 +69,8 @@ pub struct FreeMem {
     pub host: Option<u64>,
     /// System RAM the GPU may still map (amdgpu's GTT limit, by default half the RAM).
     pub gtt: Option<u64>,
+    /// True when GPU memory and host RAM are the same physical pool (APU / integrated GPU).
+    pub uma: bool,
 }
 
 impl FreeMem {
@@ -79,14 +81,14 @@ impl FreeMem {
             .ok()
             .and_then(|i| devs.iter().find(|d| d.index == i));
         let amd = selected.is_none_or(|d| d.vendor_id == 0x1002);
-        let gtt = ocak_sysfs::amdgpu::discover_amd_gpu().filter(|_| amd).and_then(|d| {
-            let t = d.telemetry();
-            (t.gtt_total_bytes > 0).then(|| t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes))
-        });
+        let amd_tel = ocak_sysfs::amdgpu::discover_amd_gpu().filter(|_| amd).map(|d| d.telemetry());
+        let gtt = amd_tel.and_then(|t| (t.gtt_total_bytes > 0).then(|| t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes)));
+        let uma = amd_tel.map_or_else(|| selected.is_some_and(|d| !d.discrete), |t| t.is_apu());
         Self {
             vram: load_free_vram(backend),
             host: host_available(),
             gtt,
+            uma,
         }
     }
 
@@ -141,6 +143,10 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
         plan.weight_bytes.min(file)
     };
     let host_bytes = if gpu { file.saturating_sub(vram_weights) } else { file };
+    let total_kv = plan.kv_bytes + plan.fixed_kv_bytes;
+    // On unified memory (APU / integrated GPU), VRAM weights, host weights, and KV cache all come
+    // out of the same physical system RAM pool, so check their combined footprint against host RAM.
+    let uma_total_bytes = vram_weights.saturating_add(host_bytes).saturating_add(total_kv);
     let has_experts = moe > 0 || streamed;
     // The generic executors copy what stays in host memory into GPU-visible buffers. The custom ones and the CPU read
     // it from the mapped file, so rarely used experts may stay on disk.
@@ -150,7 +156,8 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     } else {
         host
     };
-    let over = room.is_some_and(|r| host_bytes > r);
+    let uma_over = gpu && free.uma && host.is_some_and(|h| uma_total_bytes > h);
+    let over = uma_over || room.is_some_and(|r| host_bytes > r);
     let verdict = if over && (pinned || !has_experts) {
         Verdict::TooBig
     } else if !gpu {
@@ -164,7 +171,13 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     } else {
         Verdict::Fits
     };
-    if over && pinned {
+    if uma_over && pinned {
+        notes.push(format!(
+            "weights + KV need {} of unified memory, but only {} of system RAM is free: pick a smaller quantization",
+            fmt_gib(uma_total_bytes),
+            fmt_gib(host.unwrap_or(0))
+        ));
+    } else if over && pinned {
         notes.push(format!(
             "{} would have to stay in system RAM, but the GPU can use only {} of it: pick a smaller quantization",
             fmt_gib(host_bytes),
@@ -226,6 +239,7 @@ mod tests {
             vram: Some(2),
             host: Some(20),
             gtt: None,
+            uma: false,
         };
         let r = f.released(15, 11);
         assert_eq!((r.vram, r.host, r.gtt), (Some(11), Some(26), None));
@@ -253,6 +267,7 @@ mod tests {
                         vram: Some(gib << 30),
                         host: Some(32 << 30),
                         gtt: Some(16 << 30),
+                        uma: false,
                     };
                     assess(g, backend, 32768, free).map(|r| serde_json::to_string(&r).unwrap())
                 };

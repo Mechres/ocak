@@ -144,6 +144,31 @@ pub fn resolve_gpu_index(devices: &[GpuDeviceInfo], selector: Option<&str>) -> R
     }
 }
 
+/// Configures sensible defaults for low-RAM APUs / integrated GPUs before any Vulkan context is created.
+/// On UMA systems with <= 16 GiB total RAM and no explicit `OCAK_KV_QUANT`, defaults to `hq4`
+/// (Hadamard-rotated 4-bit KV: -44% KV RAM and ~1.8x less DDR attention bandwidth with minimal quality loss).
+pub fn configure_apu_defaults() {
+    #[cfg(feature = "vulkan")]
+    {
+        if std::env::var_os("OCAK_KV_QUANT").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let host_total = ocak_sysfs::amdgpu::host_memory().total_bytes;
+        if host_total == 0 || host_total > (16u64 << 30) {
+            return;
+        }
+        let devs = list_gpu_devices();
+        let sel = resolve_gpu_index(&devs, preferred_gpu().as_deref())
+            .ok()
+            .and_then(|i| devs.iter().find(|d| d.index == i));
+        let is_uma = sel.is_some_and(|d| !d.discrete)
+            || ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
+        if is_uma {
+            ocak_vk::set_default_kv_mode(ocak_vk::KvMode::HQ4);
+        }
+    }
+}
+
 /// GPU tests load whole models; run concurrently on one card they thrash VRAM and can wedge the
 /// amdgpu driver (threads stuck on buffer-object locks), so they take this lock.
 #[cfg(test)]

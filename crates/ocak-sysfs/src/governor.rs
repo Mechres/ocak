@@ -132,10 +132,15 @@ impl VramGovernor {
 
     /// Models whose idle time exceeded the sleep threshold (`sleep_idle_seconds == 0` disables idle sleep).
     pub fn idle_candidates(&self, now: Instant) -> Vec<String> {
-        if self.cfg.sleep_idle_seconds == 0 {
+        self.idle_candidates_with_limit(now, self.cfg.sleep_idle_seconds)
+    }
+
+    /// Like [`Self::idle_candidates`], using an explicit `limit_secs` threshold (`0` disables idle sleep).
+    pub fn idle_candidates_with_limit(&self, now: Instant, limit_secs: u64) -> Vec<String> {
+        if limit_secs == 0 {
             return Vec::new();
         }
-        let limit = Duration::from_secs(self.cfg.sleep_idle_seconds);
+        let limit = Duration::from_secs(limit_secs);
         self.models
             .values()
             .filter(|m| matches!(m.state, ModelResidencyState::ActiveGpu | ModelResidencyState::CoResident))

@@ -56,6 +56,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(gpu) = args.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         std::env::set_var("OCAK_GPU", gpu);
     }
+    ocak_engine::configure_apu_defaults();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

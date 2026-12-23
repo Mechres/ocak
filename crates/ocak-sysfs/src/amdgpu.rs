@@ -248,6 +248,32 @@ pub fn host_memory() -> HostMemory {
     fs::read_to_string("/proc/meminfo").map(|t| parse_meminfo(&t)).unwrap_or_default()
 }
 
+/// True when any battery under `root` (normally `/sys/class/power_supply`) reports `Discharging`.
+pub fn on_battery_in(root: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(root) else { return false };
+    for e in rd.flatten() {
+        let p = e.path();
+        let is_bat = read_trim(p.join("type")).is_some_and(|t| t.eq_ignore_ascii_case("battery"))
+            || e.file_name().to_str().is_some_and(|n| n.starts_with("BAT"));
+        if is_bat && read_trim(p.join("status")).is_some_and(|s| s.eq_ignore_ascii_case("discharging")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the system is currently running on battery power (Linux `/sys/class/power_supply`).
+pub fn on_battery() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        on_battery_in(Path::new("/sys/class/power_supply"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 pub fn cpu_info() -> CpuInfo {
     #[cfg(target_arch = "x86_64")]
     let (avx2, fma, f16c) = (
@@ -273,6 +299,20 @@ mod tests {
         let m = parse_meminfo("MemTotal:       1000 kB\nMemFree: 5 kB\nMemAvailable:    400 kB\n");
         assert_eq!(m.total_bytes, 1000 * 1024);
         assert_eq!(m.available_bytes, 400 * 1024);
+    }
+
+    #[test]
+    fn battery_status_detection() {
+        let root = std::env::temp_dir().join(format!("ocak-bat-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bat = root.join("BAT0");
+        fs::create_dir_all(&bat).unwrap();
+        fs::write(bat.join("type"), "Battery\n").unwrap();
+        fs::write(bat.join("status"), "Full\n").unwrap();
+        assert!(!on_battery_in(&root));
+        fs::write(bat.join("status"), "Discharging\n").unwrap();
+        assert!(on_battery_in(&root));
+        let _ = fs::remove_dir_all(&root);
     }
     #[test]
     fn discovery_on_fake_tree() {

@@ -747,16 +747,37 @@ function renderStatus(s) {
   const gpuDevs = s.gpu_devices || [];
   renderGpuDevices(gpuDevs, s.selected_gpu ?? null);
   if (s.gpu) {
-    const vp = s.gpu.vram_total_bytes ? 100 * s.gpu.vram_used_bytes / s.gpu.vram_total_bytes : 0;
-    const gp = s.gpu.gtt_total_bytes ? 100 * s.gpu.gtt_used_bytes / s.gpu.gtt_total_bytes : 0;
-    $('vram').textContent = gi(s.gpu.vram_used_bytes) + ' / ' + gi(s.gpu.vram_total_bytes);
-    $('vramBar').style.width = vp.toFixed(1) + '%';
-    $('gtt').textContent = gi(s.gpu.gtt_used_bytes) + ' / ' + gi(s.gpu.gtt_total_bytes);
-    $('gttBar').style.width = gp.toFixed(1) + '%';
-    $('pwr').textContent = s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.temp_celsius.toFixed(0) + '°C · ' + s.gpu.gpu_busy_percent + '%';
-    const mini = el('span', 'mini'); const fill = el('i'); fill.style.width = vp.toFixed(0) + '%'; mini.append(fill);
-    $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, 'VRAM ' + vp.toFixed(0) + '%'), mini,
-      el('span', null, s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.gpu_busy_percent + '% busy'));
+    const isApu = s.gpu.vram_total_bytes > 0 && s.gpu.vram_total_bytes <= 2 * 1024 * 1024 * 1024 && s.gpu.gtt_total_bytes > s.gpu.vram_total_bytes;
+    if (isApu) {
+      const uUsed = s.gpu.vram_used_bytes + s.gpu.gtt_used_bytes;
+      const uTotal = s.gpu.vram_total_bytes + s.gpu.gtt_total_bytes;
+      const up = uTotal ? 100 * uUsed / uTotal : 0;
+      const hm = s.host_memory;
+      const hTotal = hm && hm.total_bytes || 0;
+      const hAvail = hm && hm.available_bytes || 0;
+      const hUsed = hTotal > hAvail ? hTotal - hAvail : 0;
+      const hp = hTotal ? 100 * hUsed / hTotal : 0;
+      $('vram').textContent = 'APU ' + gi(uUsed) + ' / ' + gi(uTotal);
+      $('vramBar').style.width = up.toFixed(1) + '%';
+      $('gtt').textContent = hTotal ? ('RAM ' + gi(hAvail) + ' free / ' + gi(hTotal)) : (gi(s.gpu.gtt_used_bytes) + ' / ' + gi(s.gpu.gtt_total_bytes));
+      $('gttBar').style.width = (hTotal ? hp : (s.gpu.gtt_total_bytes ? 100 * s.gpu.gtt_used_bytes / s.gpu.gtt_total_bytes : 0)).toFixed(1) + '%';
+      $('pwr').textContent = s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.temp_celsius.toFixed(0) + '°C · ' + s.gpu.gpu_busy_percent + '%';
+      const mini = el('span', 'mini'); const fill = el('i'); fill.style.width = (hTotal ? hp : up).toFixed(0) + '%'; mini.append(fill);
+      const freeLabel = hTotal ? ('APU ' + gi(hAvail) + ' free') : ('APU ' + up.toFixed(0) + '%');
+      $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, freeLabel), mini,
+        el('span', null, s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.gpu_busy_percent + '% busy'));
+    } else {
+      const vp = s.gpu.vram_total_bytes ? 100 * s.gpu.vram_used_bytes / s.gpu.vram_total_bytes : 0;
+      const gp = s.gpu.gtt_total_bytes ? 100 * s.gpu.gtt_used_bytes / s.gpu.gtt_total_bytes : 0;
+      $('vram').textContent = gi(s.gpu.vram_used_bytes) + ' / ' + gi(s.gpu.vram_total_bytes);
+      $('vramBar').style.width = vp.toFixed(1) + '%';
+      $('gtt').textContent = gi(s.gpu.gtt_used_bytes) + ' / ' + gi(s.gpu.gtt_total_bytes);
+      $('gttBar').style.width = gp.toFixed(1) + '%';
+      $('pwr').textContent = s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.temp_celsius.toFixed(0) + '°C · ' + s.gpu.gpu_busy_percent + '%';
+      const mini = el('span', 'mini'); const fill = el('i'); fill.style.width = vp.toFixed(0) + '%'; mini.append(fill);
+      $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, 'VRAM ' + vp.toFixed(0) + '%'), mini,
+        el('span', null, s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.gpu_busy_percent + '% busy'));
+    }
   } else if (gpuDevs.length) {
     const d = gpuDevs.find(x => x.selected) || gpuDevs[0];
     $('vram').textContent = gi(d.vram_bytes) + ' total';

@@ -6,9 +6,13 @@ use std::time::Duration;
 
 /// Aimed at per submission; the prediction may be off by a few times before the driver's limit is reached.
 const TARGET_NS: f64 = 400e6;
+/// Shorter target on integrated GPUs driving the desktop compositor directly (keeps Wayland/X11 responsive).
+const TARGET_NS_IGPU: f64 = 80e6;
 /// A single layer may take this long before the batch itself is cut. Kept high because another batch size can change
 /// the rounding of the results.
 const LAYER_MAX_NS: f64 = 1000e6;
+/// Lower per-layer cap on integrated GPUs so a single heavy prefill layer does not stall the desktop.
+const LAYER_MAX_NS_IGPU: f64 = 250e6;
 /// Work of a row besides attention, in keys. On the low side: too low only makes the submissions at larger depths
 /// shorter than needed.
 const BASE_KEYS: usize = 2048;
@@ -22,14 +26,23 @@ pub(crate) struct SubmitPacer {
     ns: Cell<f64>,
     measured: Cell<bool>,
     max_layers: usize,
+    target_ns: f64,
+    layer_max_ns: f64,
 }
 
 impl SubmitPacer {
+    #[cfg(test)]
     pub(crate) fn new(max_layers: usize) -> Self {
+        Self::for_device(max_layers, false)
+    }
+
+    pub(crate) fn for_device(max_layers: usize, integrated: bool) -> Self {
         Self {
             ns: Cell::new(START_NS),
             measured: Cell::new(false),
             max_layers,
+            target_ns: if integrated { TARGET_NS_IGPU } else { TARGET_NS },
+            layer_max_ns: if integrated { LAYER_MAX_NS_IGPU } else { LAYER_MAX_NS },
         }
     }
 
@@ -47,13 +60,13 @@ impl SubmitPacer {
         if !self.measured.get() && rows >= MIN_ROWS {
             return 1;
         }
-        ((TARGET_NS / self.layer_ns(rows, keys)) as usize).clamp(1, max_layers.max(1))
+        ((self.target_ns / self.layer_ns(rows, keys)) as usize).clamp(1, max_layers.max(1))
     }
 
     /// Rows for the next batch: `max`, halved while one layer over them would take too long.
     pub(crate) fn rows(&self, max: usize, pos: usize) -> usize {
         let mut rows = max;
-        while rows >= 2 * MIN_ROWS && self.layer_ns(rows, pos + rows) > LAYER_MAX_NS {
+        while rows >= 2 * MIN_ROWS && self.layer_ns(rows, pos + rows) > self.layer_max_ns {
             rows /= 2;
         }
         rows
@@ -114,5 +127,16 @@ mod tests {
             p.record(4, 1024, 2048, Duration::from_millis(20));
         }
         assert_eq!((p.layers(1024, 4096), p.rows(1024, 100_000)), (8, 1024));
+    }
+
+    #[test]
+    fn integrated_gpu_uses_shorter_submissions() {
+        let disc = SubmitPacer::for_device(8, false);
+        let igpu = SubmitPacer::for_device(8, true);
+        disc.record(1, 512, 2048, Duration::from_millis(50));
+        igpu.record(1, 512, 2048, Duration::from_millis(50));
+        assert!(igpu.layers(512, 2048) < disc.layers(512, 2048));
+        assert_eq!(igpu.layers(512, 2048), 1);
+        assert_eq!(disc.layers(512, 2048), 8);
     }
 }

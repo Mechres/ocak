@@ -768,10 +768,12 @@ impl VkExec {
         } else {
             ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
         };
+        let uma = crate::gpu_mem::is_uma(&ctx);
         // Qwen3-MoE / Gemma 4 MoE with host-resident experts: keep fewer layers fully resident and give the others a VRAM expert
-        // cache (same total VRAM), see `expert_cache`.
+        // cache (same total VRAM), see `expert_cache`. On UMA (APU / integrated GPU), VRAM and GTT are the same
+        // physical system RAM, so caching or staging GTT experts into "VRAM" only wastes RAM and bandwidth.
         let (resident_layers, cache_slots) = match (&cfg.moe, g4_moe) {
-            (Some(m), _) if moe_gtt_layers > 0 => crate::expert_cache::plan(
+            (Some(m), _) if moe_gtt_layers > 0 && !uma => crate::expert_cache::plan(
                 true,
                 crate::expert_cache::TARGET_QWEN3_GEMMA4,
                 cfg.n_layer,
@@ -790,7 +792,7 @@ impl VkExec {
             );
         }
         let moe_gtt_layers = cfg.n_layer - resident_layers;
-        let moe_stage: Option<[Buffer; 3]> = if moe_gtt_layers > 0 && cfg.moe.is_some() {
+        let moe_stage: Option<[Buffer; 3]> = if moe_gtt_layers > 0 && cfg.moe.is_some() && !uma {
             let mx = |name: &str| {
                 (0..cfg.n_layer)
                     .filter_map(|i| g.tensor(&format!("blk.{i}.{name}")))
@@ -877,22 +879,26 @@ impl VkExec {
                     })
                     .sum()
             };
-            let discrete_reserve = std::env::var("OCAK_VRAM_RESERVE_MB")
+            let env_reserve = std::env::var("OCAK_VRAM_RESERVE_MB")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
-                .map_or(kv_estimate + (512u64 << 20), |mb| mb << 20);
+                .map(|mb| mb << 20);
+            let discrete_reserve = env_reserve.unwrap_or(kv_estimate + (512u64 << 20));
+            // On an APU / integrated GPU, weights and KV share system RAM: reserve KV + at least 512 MiB
+            // (and at least 768 MiB total) so weights do not crowd out the KV cache or the desktop compositor.
+            let uma_reserve = env_reserve.unwrap_or((kv_estimate + (512u64 << 20)).max(768u64 << 20));
             let (free, reserve) = match crate::gpu_mem::amd_telemetry(&ctx) {
                 // On an APU, RADV splits unified memory into a DEVICE_LOCAL heap (ctx.vram_bytes()) and a smaller
                 // non-device-local heap. Cap device-local weight placement by both the Vulkan DEVICE_LOCAL heap
                 // (minus already-used carve-out) and effective free RAM.
                 Some(t) if t.is_apu() => (
                     ctx.vram_bytes().saturating_sub(t.vram_used_bytes).min(t.effective_free_bytes()),
-                    768u64 << 20,
+                    uma_reserve,
                 ),
                 Some(t) => (t.vram_total_bytes.saturating_sub(t.vram_used_bytes), discrete_reserve),
                 // Other GPUs: the driver's memory budget (system RAM on an integrated GPU).
                 None => match crate::gpu_mem::free_vram(&ctx) {
-                    Some(f) if ctx.is_integrated() => (f, 768u64 << 20),
+                    Some(f) if ctx.is_integrated() => (f, uma_reserve),
                     Some(f) => (f, discrete_reserve),
                     None => (u64::MAX, discrete_reserve),
                 },
@@ -1477,7 +1483,7 @@ impl VkExec {
             cache_slot_ids,
             cache_misses,
             prefill_chunk,
-            pacer: crate::submit_pace::SubmitPacer::new(LAYERS_PER_SUBMIT),
+            pacer: crate::submit_pace::SubmitPacer::for_device(LAYERS_PER_SUBMIT, ctx.is_integrated()),
             prefill_max: pb,
             hidden_tail: None,
             tap_layers: Vec::new(),

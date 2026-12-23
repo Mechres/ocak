@@ -1061,7 +1061,10 @@ impl InklingExec {
         let expert_trace = ExpertTrace::from_env(&vk, n_slot, n_expert_used);
         Ok(Self {
             gguf: g,
-            pacer: crate::submit_pace::SubmitPacer::new(INK_LAYERS_PER_SUBMIT),
+            pacer: crate::submit_pace::SubmitPacer::for_device(
+                INK_LAYERS_PER_SUBMIT,
+                vk.as_ref().is_some_and(|c| c.is_integrated()),
+            ),
             vk,
             expert_trace,
             n_phys,

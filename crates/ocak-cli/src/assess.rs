@@ -116,6 +116,7 @@ pub fn run(model: &str, models_dir: &Path, o: AssessOpts) -> Result<()> {
     let mut free = FreeMem::now(o.backend);
     if let Some(v) = o.vram_gib {
         free.vram = Some((v * (1u64 << 30) as f64) as u64);
+        free.uma = false;
     }
     let r = fit::assess(&g, o.backend, o.ctx, free).map_err(|e| anyhow::anyhow!("{e}"))?;
     if o.json {

@@ -1009,6 +1009,8 @@ impl XingExec {
         let need_host_kv = gpu_pipe.is_none();
         #[cfg(not(feature = "vulkan"))]
         let need_host_kv = true;
+        #[cfg(feature = "vulkan")]
+        let integrated = vk.as_ref().is_some_and(|c| c.is_integrated());
         Ok(Self {
             kv_cache: if need_host_kv {
                 vec![0f32; cfg.n_layer * max_ctx * hd]
@@ -1043,7 +1045,7 @@ impl XingExec {
             #[cfg(feature = "vulkan")]
             gpu_pipe,
             #[cfg(feature = "vulkan")]
-            pacer: crate::submit_pace::SubmitPacer::new(XING_LAYERS_PER_SUBMIT),
+            pacer: crate::submit_pace::SubmitPacer::for_device(XING_LAYERS_PER_SUBMIT, integrated),
             #[cfg(feature = "vulkan")]
             moe_stage,
             #[cfg(feature = "vulkan")]
