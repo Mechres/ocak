@@ -106,6 +106,7 @@ void main() {
         }
         for (uint i = 0u; i < SEGL; i++) xs[(x_seg + i) * BN + x_line] = float16_t(x[xb + k0 + i]);
         barrier();
+#if defined(F32) || defined(F16) || defined(BF16)
         for (uint kk = 0u; kk < BK; kk++) {
             float wr[TM];
             float xr[TN];
@@ -114,6 +115,34 @@ void main() {
             for (uint j = 0u; j < TN; j++)
                 for (uint i = 0u; i < TM; i++) acc[j][i] = fma(wr[i], xr[j], acc[j][i]);
         }
+#else
+        // Packed FP16 FMA (v_pk_fma_f16: 2x rate on AMD GCN 5 / RDNA), flushed to FP32 every
+        // 8 K-steps to keep accumulation error negligible across all quantized formats.
+        for (uint kb = 0u; kb < BK; kb += 8u) {
+            f16vec2 sub[TN][TM / 2u];
+            for (uint j = 0u; j < TN; j++)
+                for (uint i = 0u; i < TM / 2u; i++) sub[j][i] = f16vec2(float16_t(0.0));
+            for (uint kk = kb; kk < kb + 8u; kk++) {
+                f16vec2 wr[TM / 2u];
+                float16_t xr[TN];
+                for (uint i = 0u; i < TM / 2u; i++) {
+                    uint base = kk * BM + tx * TM + i * 2u;
+                    wr[i] = f16vec2(ws[base], ws[base + 1u]);
+                }
+                for (uint j = 0u; j < TN; j++) xr[j] = xs[kk * BN + ty * TN + j];
+                for (uint j = 0u; j < TN; j++) {
+                    f16vec2 xv = f16vec2(xr[j]);
+                    for (uint i = 0u; i < TM / 2u; i++) sub[j][i] = fma(wr[i], xv, sub[j][i]);
+                }
+            }
+            for (uint j = 0u; j < TN; j++)
+                for (uint i = 0u; i < TM / 2u; i++) {
+                    vec2 v = vec2(sub[j][i]);
+                    acc[j][i * 2u] += v.x;
+                    acc[j][i * 2u + 1u] += v.y;
+                }
+        }
+#endif
         barrier();
     }
 

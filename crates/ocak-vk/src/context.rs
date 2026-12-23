@@ -983,6 +983,45 @@ impl VkContext {
         })
     }
 
+    /// Allocates a device-local storage buffer and populates it with `data`.
+    /// On integrated GPUs (UMA), writes directly into `DEVICE_LOCAL | HOST_VISIBLE` memory when
+    /// available (skipping the staging buffer + DMA copy); otherwise falls back to `upload_async`.
+    pub fn create_device_buffer_from_slice(self: &Arc<Self>, data: &[u8]) -> Result<Buffer, VkError> {
+        let size = (data.len() as u64).max(16);
+        if self.is_integrated() {
+            let direct = unsafe {
+                alloc_raw_buffer(
+                    &self.device,
+                    &self.mem_props,
+                    size,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL
+                        | vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    &self.share_families,
+                )
+            };
+            if let Ok((buf, mem)) = direct {
+                let buffer = Buffer {
+                    ctx: Arc::clone(self),
+                    buf,
+                    mem,
+                    size,
+                };
+                unsafe {
+                    if let Ok(ptr) = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()) {
+                        par_copy(data.as_ptr(), ptr as *mut u8, data.len());
+                        self.device.unmap_memory(mem);
+                        return Ok(buffer);
+                    }
+                }
+            }
+        }
+        let buf = self.create_device_buffer(size)?;
+        self.upload_async(&buf, 0, data)?;
+        Ok(buf)
+    }
+
     /// Allocates an empty GPU-readable GTT (`HOST_VISIBLE | HOST_COHERENT`) storage buffer.
     pub fn create_gtt_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
         let size = bytes.max(16);

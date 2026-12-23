@@ -439,9 +439,8 @@ fn upload_weight(
     let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
     let raw = g.tensor_data(ti);
     let buf = ctx
-        .create_device_buffer(raw.len() as u64)
+        .create_device_buffer_from_slice(raw)
         .map_err(|e| EngineError::Backend(e.to_string()))?;
-    ctx.upload_async(&buf, 0, raw).map_err(|e| EngineError::Backend(e.to_string()))?;
     let hadamard = hdmd.is_some_and(|h| h.needs_forward(&ti.name));
     let gdn_v_perm = hadamard && hdmd.is_some_and(|h| h.gdn_v_grouped && ti.name.contains(".ssm_out."));
     Ok(WeightBuf {
@@ -518,11 +517,8 @@ fn upload_weight_split_gate_up(
             ctx.create_gtt_buffer_from_slice(bytes)
                 .map_err(|e| EngineError::Backend(e.to_string()))?
         } else {
-            let b = ctx
-                .create_device_buffer(bytes.len() as u64)
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
-            ctx.upload(&b, 0, bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
-            b
+            ctx.create_device_buffer_from_slice(bytes)
+                .map_err(|e| EngineError::Backend(e.to_string()))?
         };
         Ok(WeightBuf {
             buf: Arc::new(buf),
@@ -544,11 +540,8 @@ fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool
     let (buf, in_gtt) = if gtt {
         (ctx.create_gtt_buffer_from_slice(raw), true)
     } else {
-        match ctx.create_device_buffer(raw.len() as u64) {
-            Ok(b) => {
-                ctx.upload_async(&b, 0, raw).map_err(|e| EngineError::Backend(e.to_string()))?;
-                (Ok(b), false)
-            }
+        match ctx.create_device_buffer_from_slice(raw) {
+            Ok(b) => (Ok(b), false),
             Err(_) => (ctx.create_gtt_buffer_from_slice(raw), true),
         }
     };
@@ -1476,6 +1469,10 @@ impl VkExec {
             .create_device_buffer(((1 + 2 * crate::expert_cache::MAX_IDS) * 4) as u64)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let stats_every = std::env::var("OCAK_EXPERT_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if uma {
+            ctx.upload_flush();
+            g.release_page_cache();
+        }
         Ok(Self {
             stats_every,
             stats_tokens: 0,

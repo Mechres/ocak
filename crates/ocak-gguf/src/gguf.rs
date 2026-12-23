@@ -784,6 +784,20 @@ impl GgufFile {
         });
     }
 
+    /// Hints the OS to drop mapped tensor pages from the page cache (`MADV_DONTNEED` on Unix).
+    /// Useful on unified-memory (APU) systems after copying weights into Vulkan buffers so the
+    /// model is not held twice in system RAM. Safe on read-only file-backed mappings: clean pages
+    /// are simply evicted and re-read from disk if accessed again.
+    pub fn release_page_cache(&self) {
+        #[cfg(unix)]
+        for sh in &self.shards {
+            let start = sh.data_offset as usize;
+            if sh.mmap.len() > start {
+                let _ = unsafe { sh.mmap.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, sh.mmap.len() - start) };
+            }
+        }
+    }
+
     pub fn get_str(&self, k: &str) -> Option<&str> {
         self.kv.get(k).and_then(|v| v.as_str())
     }
