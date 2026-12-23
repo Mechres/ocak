@@ -794,6 +794,125 @@ mod tests {
     }
 
     #[test]
+    fn hip_deltanet_chunk_matches_step() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(777);
+        let (nkh, nvh, hd, batch) = (4usize, 8usize, 128usize, 256usize);
+        let conv_ch = 2 * nkh * hd + nvh * hd;
+        let qkv: Vec<f32> = (0..batch * conv_ch).map(|_| rng.f()).collect();
+        let alpha: Vec<f32> = (0..batch * nvh).map(|_| rng.f()).collect();
+        let beta: Vec<f32> = (0..batch * nvh).map(|_| rng.f()).collect();
+        let dt_bias: Vec<f32> = (0..nvh).map(|_| rng.f()).collect();
+        let ssm_a: Vec<f32> = (0..nvh).map(|_| -rng.f().abs()).collect();
+        let st0: Vec<f32> = (0..nvh * hd * hd).map(|_| rng.f() * 0.1).collect();
+        let b_qkv = ctx.buffer_from_slice(&qkv).unwrap();
+        let b_al = ctx.buffer_from_slice(&alpha).unwrap();
+        let b_bt = ctx.buffer_from_slice(&beta).unwrap();
+        let b_dt = ctx.buffer_from_slice(&dt_bias).unwrap();
+        let b_sa = ctx.buffer_from_slice(&ssm_a).unwrap();
+        let b_st_step = ctx.buffer_from_slice(&st0).unwrap();
+        let b_st_chunk = ctx.buffer_from_slice(&st0).unwrap();
+        let b_o_step = ctx.alloc_buffer(batch * nvh * hd * 4).unwrap();
+        let b_o_chunk = ctx.alloc_buffer(batch * nvh * hd * 4).unwrap();
+        hops.deltanet_step_ab(
+            &stream, &b_qkv, &b_al, &b_bt, &b_dt, &b_sa, &b_st_step, &b_o_step,
+            nkh as u32, nvh as u32, hd as u32, 1e-6, batch as u32, nvh as u32,
+        )
+        .unwrap();
+        hops.deltanet_chunk(
+            &stream, &b_qkv, &b_al, &b_bt, &b_dt, &b_sa, &b_st_chunk, &b_o_chunk,
+            nkh as u32, nvh as u32, hd as u32, 1e-6, batch as u32, nvh as u32,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let mut o_step = vec![0f32; batch * nvh * hd];
+        let mut o_chunk = vec![0f32; batch * nvh * hd];
+        b_o_step.download(bytemuck::cast_slice_mut(&mut o_step)).unwrap();
+        b_o_chunk.download(bytemuck::cast_slice_mut(&mut o_chunk)).unwrap();
+        let mut st_step = vec![0f32; nvh * hd * hd];
+        let mut st_chunk = vec![0f32; nvh * hd * hd];
+        b_st_step.download(bytemuck::cast_slice_mut(&mut st_step)).unwrap();
+        b_st_chunk.download(bytemuck::cast_slice_mut(&mut st_chunk)).unwrap();
+        let mut max_o = 0f32;
+        let mut max_s = 0f32;
+        for i in 0..o_step.len() {
+            let d = (o_step[i] - o_chunk[i]).abs();
+            let scale = o_step[i].abs().max(o_chunk[i].abs()).max(1e-3);
+            max_o = max_o.max(d / scale);
+        }
+        for i in 0..st_step.len() {
+            let d = (st_step[i] - st_chunk[i]).abs();
+            let scale = st_step[i].abs().max(st_chunk[i].abs()).max(1e-3);
+            max_s = max_s.max(d / scale);
+        }
+        // Random qkv/beta make (I+L) ill-conditioned, so the WY solve can differ from the
+        // token-by-token recurrence by ~1e-2 relative; the model-level gate is qwen4_hip_parity.
+        assert!(max_o < 1e-2, "chunk vs step output rel diff {max_o}");
+        assert!(max_s < 1e-2, "chunk vs step state rel diff {max_s}");
+    }
+
+    #[test]
+    fn chunk_diag_tmp() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(777);
+        let (nkh, nvh, hd) = (4usize, 8usize, 128usize);
+        let conv_ch = 2 * nkh * hd + nvh * hd;
+        let max_batch = 256usize;
+        let qkv: Vec<f32> = (0..max_batch * conv_ch).map(|_| rng.f()).collect();
+        let alpha: Vec<f32> = (0..max_batch * nvh).map(|_| rng.f()).collect();
+        let beta: Vec<f32> = (0..max_batch * nvh).map(|_| rng.f()).collect();
+        let dt_bias: Vec<f32> = (0..nvh).map(|_| rng.f()).collect();
+        let ssm_a: Vec<f32> = (0..nvh).map(|_| -rng.f().abs()).collect();
+        let st0: Vec<f32> = (0..nvh * hd * hd).map(|_| rng.f() * 0.1).collect();
+        let b_qkv = ctx.buffer_from_slice(&qkv).unwrap();
+        let b_al = ctx.buffer_from_slice(&alpha).unwrap();
+        let b_dt = ctx.buffer_from_slice(&dt_bias).unwrap();
+        let b_sa = ctx.buffer_from_slice(&ssm_a).unwrap();
+        for (label, batch, bshift) in [
+            ("one-chunk b16 ", 16usize, 0f32),
+            ("16-chunks b256", 256usize, 0f32),
+            ("b256 small-delt", 256usize, -6f32),
+        ] {
+            let bt: Vec<f32> = beta[..batch * nvh].iter().map(|v| v + bshift).collect();
+            let b_bt = ctx.buffer_from_slice(&bt).unwrap();
+            let b_st1 = ctx.buffer_from_slice(&st0).unwrap();
+            let b_st2 = ctx.buffer_from_slice(&st0).unwrap();
+            let b_o1 = ctx.alloc_buffer(batch * nvh * hd * 4).unwrap();
+            let b_o2 = ctx.alloc_buffer(batch * nvh * hd * 4).unwrap();
+            hops.deltanet_step_ab(&stream, &b_qkv, &b_al, &b_bt, &b_dt, &b_sa, &b_st1, &b_o1, nkh as u32, nvh as u32, hd as u32, 1e-6, batch as u32, nvh as u32)
+                .unwrap();
+            hops.deltanet_chunk(&stream, &b_qkv, &b_al, &b_bt, &b_dt, &b_sa, &b_st2, &b_o2, nkh as u32, nvh as u32, hd as u32, 1e-6, batch as u32, nvh as u32)
+                .unwrap();
+            stream.synchronize().unwrap();
+            let (mut o1, mut o2) = (vec![0f32; batch * nvh * hd], vec![0f32; batch * nvh * hd]);
+            b_o1.download(bytemuck::cast_slice_mut(&mut o1)).unwrap();
+            b_o2.download(bytemuck::cast_slice_mut(&mut o2)).unwrap();
+            let (mut s1, mut s2) = (vec![0f32; nvh * hd * hd], vec![0f32; nvh * hd * hd]);
+            b_st1.download(bytemuck::cast_slice_mut(&mut s1)).unwrap();
+            b_st2.download(bytemuck::cast_slice_mut(&mut s2)).unwrap();
+            let (mut mo, mut mi, mut ms) = (0f32, 0usize, 0f32);
+            for i in 0..o1.len() {
+                let d = (o1[i] - o2[i]).abs();
+                let sc = o1[i].abs().max(o2[i].abs()).max(1e-3);
+                if d / sc > mo {
+                    mo = d / sc;
+                    mi = i;
+                }
+            }
+            for i in 0..s1.len() {
+                let d = (s1[i] - s2[i]).abs();
+                let sc = s1[i].abs().max(s2[i].abs()).max(1e-3);
+                ms = ms.max(d / sc);
+            }
+            eprintln!("[chunk-diag] {label}: out rel {mo:.6} at tok {}, state rel {ms:.6}", mi / (nvh * hd));
+        }
+    }
+
+    #[test]
     fn hip_qwen4_attn_matches_cpu() {
         let Some((_g, ctx)) = try_ctx() else { return };
         ctx.synchronize().ok();

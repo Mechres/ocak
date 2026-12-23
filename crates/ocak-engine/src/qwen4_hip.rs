@@ -188,6 +188,13 @@ fn hip_graph_enabled() -> bool {
     })
 }
 
+/// True when the chunkwise GDN prefill kernel is used (`OCAK_QWEN4_GDN_CHUNK=0` disables it). It is
+/// the default: pp512 203.0 vs 185.9 with the step path, parity OK.
+fn gdn_chunk_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("OCAK_QWEN4_GDN_CHUNK").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
+}
+
 fn argmax_f32(v: &[f32]) -> u32 {    let mut best = 0usize;
     let mut bv = f32::NEG_INFINITY;
     for (i, &x) in v.iter().enumerate() {
@@ -3197,6 +3204,49 @@ impl Qwen4HipExec {
             self.gpu_mm_launch(qkvz, n, &self.by)?;
             self.gpu_mm_launch(ba, n, &self.ba_batch)?;
         }
+        if n >= 256 && snap.is_none() && dim == 128 && gdn_chunk_enabled() {
+            // Chunkwise WY solve for prefill (matches the Vulkan reference). Short chunks keep the
+            // per-token path below so verify stays bit-identical to sequential decode.
+            let g = self.layers[il].mixer.gdn.as_ref().ok_or_else(|| unsupported("qwen4exp: no GDN device state"))?;
+            self.hops
+                .ssm_conv_silu_rows(
+                    &self.stream, &self.by, &g.conv_w, &g.conv, &self.bx, conv_ch as u32, self.ssm_conv as u32, n as u32,
+                    q_rows as u32, conv_ch as u32,
+                )
+                .map_err(be)?;
+            let alpha = self.ba_batch.sub_buffer(vh * 4, (n * ba_rows - vh) * 4).map_err(be)?;
+            self.hops
+                .deltanet_chunk(
+                    &self.stream, &self.bx, &alpha, &self.ba_batch, &g.dt_bias, &g.a, &g.ssm, &self.attn_q, kh as u32, vh as u32,
+                    dim as u32, self.eps, n as u32, ba_rows as u32,
+                )
+                .map_err(be)?;
+        } else if n >= 16 {
+            // Whole-chunk GDN for prefill: one launch per stage (the kernels walk the token batch in
+            // order, updating the recurrent state). Short chunks keep the per-token path below so
+            // verify stays bit-identical to sequential decode.
+            let g = self.layers[il].mixer.gdn.as_ref().ok_or_else(|| unsupported("qwen4exp: no GDN device state"))?;
+            self.hops
+                .ssm_conv_silu_rows(
+                    &self.stream, &self.by, &g.conv_w, &g.conv, &self.bx, conv_ch as u32, self.ssm_conv as u32, n as u32,
+                    q_rows as u32, conv_ch as u32,
+                )
+                .map_err(be)?;
+            let alpha = self.ba_batch.sub_buffer(vh * 4, (n * ba_rows - vh) * 4).map_err(be)?;
+            self.hops
+                .deltanet_step_ab(
+                    &self.stream, &self.bx, &alpha, &self.ba_batch, &g.dt_bias, &g.a, &g.ssm, &self.attn_q, kh as u32, vh as u32,
+                    dim as u32, self.eps, n as u32, ba_rows as u32,
+                )
+                .map_err(be)?;
+            let z = self.by.sub_buffer(conv_ch * 4, (n * q_rows - conv_ch) * 4).map_err(be)?;
+            self.hops
+                .gated_rms_norm_sig_q8_batch(
+                    &self.stream, &self.attn_q, &g.norm_w, &z, &self.bx, &self.bxq, &self.bxsc, vh as u32, dim as u32, self.eps,
+                    n as u32, q_rows as u32,
+                )
+                .map_err(be)?;
+        } else {
         for t in 0..n {
             let x_t = self.by.sub_buffer(t * q_rows * 4, conv_ch * 4).map_err(be)?;
             let z_t = self.by.sub_buffer(t * q_rows * 4 + conv_ch * 4, value_dim * 4).map_err(be)?;
@@ -3233,6 +3283,7 @@ impl Qwen4HipExec {
                     }
                 }
             }
+        }
         }
         {
             let l = &self.layers[il];
