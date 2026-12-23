@@ -4013,3 +4013,12 @@ fn activation_tanh_arguments_are_clamped() {
         }
     }
 }
+
+/// `Sg32Policy::AllButMatmuls` runs these at any subgroup width.
+#[test]
+fn tiled_matmuls_have_no_subgroup_operations() {
+    for f in ["qmm_q8.comp", "qmm_tiled.comp", "dequant_i8.glsl", "dequant8.glsl"] {
+        let src = std::fs::read_to_string(format!("{}/shaders/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert!(!src.contains("subgroup") && !src.contains("gl_Subgroup"), "{f}");
+    }
+}

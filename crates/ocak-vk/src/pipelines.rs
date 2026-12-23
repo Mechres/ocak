@@ -425,6 +425,8 @@ pub(crate) enum Sg32Policy {
     None,
     PrefillMatmuls,
     All,
+    /// All but the tiled matmuls (`qmm*`), for which the driver picks a width.
+    AllButMatmuls,
 }
 
 pub(crate) fn build_pipeline(
@@ -532,6 +534,8 @@ impl Pipelines {
         let bp = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
             let sg32 = match sg {
                 Sg32Policy::All => true,
+                // They have no subgroup operations, so any width gives the same result.
+                Sg32Policy::AllButMatmuls => !name.starts_with("qmm"),
                 // Dense int8 prefill matmuls only: the grouped MoE ones (qmmqg_*) measured
                 // 1-2% slower pinned to wave32 (Xing / Inkling prefill).
                 // Native subgroup width measured faster on gfx1102 (bench 2048x8192x3072:
@@ -547,7 +551,7 @@ impl Pipelines {
         let bp_dn = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
             let req = if dn16_pin {
                 16
-            } else if sg == Sg32Policy::All {
+            } else if matches!(sg, Sg32Policy::All | Sg32Policy::AllButMatmuls) {
                 32
             } else {
                 0

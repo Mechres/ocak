@@ -199,7 +199,15 @@ pub(crate) fn use_qmm_tn16(vendor_id: u32, device_name: &str) -> bool {
 pub(crate) fn qmmt_min_batch(vendor_id: u32, integrated: bool) -> u32 {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     V.get_or_init(|| std::env::var("OCAK_QMMT_MIN").ok().and_then(|s| s.parse().ok()))
-        .unwrap_or(qmmt_default(vendor_id, integrated))
+        .unwrap_or_else(|| if qmm_any_width() { 9 } else { qmmt_default(vendor_id, integrated) })
+}
+
+/// `OCAK_VK_QMM_ANY_WIDTH=1`: on GPUs whose pipelines are pinned to 32 lanes (Intel), leave the tiled matmuls to the driver
+/// and use them from 9 tokens up. At 32 lanes Mesa's compiler spills registers 900-1000 times in the dense int8 ones for
+/// Iris Xe, at the 8 lanes it picks itself 0-46 times, with 6-10x fewer estimated cycles for the same work.
+pub(crate) fn qmm_any_width() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_VK_QMM_ANY_WIDTH").is_ok_and(|v| v == "1"))
 }
 
 /// Intel's integrated GPUs never use the tiled matmuls: on an Iris Xe the matvecs are 2.9x / 2.3x / 2.9x as fast for 35 /

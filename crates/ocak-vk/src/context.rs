@@ -619,6 +619,10 @@ impl VkContext {
                 (p13.min_subgroup_size < 32, allowed, allowed16)
             };
             let sg_policy = match (sg_min_below_32, sg32_allowed) {
+                (true, true) if crate::select::qmm_any_width() => {
+                    eprintln!("ocak: tiled matmuls run at the width the driver picks (OCAK_VK_QMM_ANY_WIDTH)");
+                    Sg32Policy::AllButMatmuls
+                }
                 (true, true) => Sg32Policy::All,
                 (false, true) => Sg32Policy::PrefillMatmuls,
                 (true, false) => {
