@@ -586,7 +586,8 @@ impl NativeEngine {
         #[cfg(feature = "vulkan")]
         let dflash = if mtp.is_none() && !native_mtp && draft.is_none() && has_dflash {
             exec.dflash_gpu_shared().and_then(|shared| {
-                let df = crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, shared)?;
+                let in_vram = exec.all_layers_in_vram();
+                let df = crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, in_vram, shared)?;
                 exec.set_layer_taps(df.target_layers(), df.sliding_window());
                 draft_cap = df.max_drafts();
                 verify_cap = exec.reserve_verify_state(draft_cap);

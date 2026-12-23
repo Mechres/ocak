@@ -173,6 +173,10 @@ ocak assess Qwen3-30B-A3B --ctx 32768
 # Before downloading: reads only the header from Hugging Face
 ocak assess unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
 
+# A dense model a little too large for the GPU: make a 3-bit copy next to it. Faster once it fits, for some loss of
+# quality (Muse Glimmer 30B on 12 GB: 6.8 -> 27.6 tok/s, about 7 % higher perplexity than its Q4)
+ocak shrink Muse-Glimmer-1.5-30B-INT4-Q4_K
+
 # One question, no server: the answer goes to stdout, thinking and speeds to stderr
 ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt "Explain entropy in two sentences."
 # About a file, or piped text; --no-think answers directly, --raw sends the text without the chat format

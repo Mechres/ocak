@@ -169,12 +169,15 @@ fn upload_opt_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> R
 
 impl DFlashDrafter {
     /// Try to discover a `dflash-*.gguf` sibling next to `model_path` (or via `OCAK_DFLASH_MODEL`),
-    /// and load it if it matches the target model's embedding dimension and vocabulary.
+    /// and load it if it matches the target model's embedding dimension and vocabulary. With the target all in VRAM
+    /// (`target_in_vram`) a drafter that has to run from host memory is left out: Muse Glimmer 30B at 3 bits went from
+    /// 28-30 to 10-14 tok/s with it. `OCAK_DFLASH=1` or `OCAK_DFLASH_GTT=1` uses it anyway.
     pub fn try_load(
         model_path: &Path,
         target_n_embd: usize,
         target_n_vocab: usize,
         target_n_layer: usize,
+        target_in_vram: bool,
         shared: (Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32),
     ) -> Option<Self> {
         if std::env::var("OCAK_DFLASH").is_ok_and(|v| v == "0") {
@@ -200,7 +203,7 @@ impl DFlashDrafter {
         if g.architecture() != Some("dflash") {
             return None;
         }
-        match Self::from_gguf(g, target_n_embd, target_n_vocab, target_n_layer, shared) {
+        match Self::from_gguf(g, target_n_embd, target_n_vocab, target_n_layer, target_in_vram, shared) {
             Ok(d) => {
                 eprintln!(
                     "ocak: DFlash{} drafter attached ({}, {} layers, block={}, taps={:?})",
@@ -224,6 +227,7 @@ impl DFlashDrafter {
         target_n_embd: usize,
         target_n_vocab: usize,
         target_n_layer: usize,
+        target_in_vram: bool,
         shared: (Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32),
     ) -> Result<Self, EngineError> {
         let (ctx, eb, ety, ek, em, ob, oty, ok, om) = shared;
@@ -282,6 +286,12 @@ impl DFlashDrafter {
             .or_else(|| crate::gpu_mem::free_vram(&ctx))
             .unwrap_or(0);
         let use_gtt = force_gtt || free_vram < wt_bytes + (768u64 << 20);
+        let wanted = force_gtt || std::env::var("OCAK_DFLASH").is_ok_and(|v| v != "0");
+        if use_gtt && target_in_vram && !wanted {
+            return Err(EngineError::Backend(
+                "no VRAM left for it, and from host memory it would slow the model down; OCAK_DFLASH=1 uses it anyway".into(),
+            ));
+        }
         eprintln!(
             "ocak: dflash weights ({:.2} GiB) -> {} (free VRAM {:.2} GiB)",
             wt_bytes as f64 / (1u64 << 30) as f64,

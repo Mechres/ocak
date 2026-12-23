@@ -320,6 +320,10 @@ pub trait Executor: Send {
     )> {
         None
     }
+    /// Whether every layer runs from VRAM (embedding tables aside). A drafter in host memory then costs more than it saves.
+    fn all_layers_in_vram(&self) -> bool {
+        false
+    }
     /// Optional shared Vulkan context + token_embd + lm_head weights for DFlash speculative drafting.
     #[cfg(feature = "vulkan")]
     fn dflash_gpu_shared(

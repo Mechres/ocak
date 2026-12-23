@@ -4,8 +4,99 @@
 use crate::config::ModelConfig;
 use crate::engine::{effective_backend, load_free_vram, plan_memory, BackendKind};
 use crate::EngineError;
-use ocak_gguf::GgufFile;
+use ocak_gguf::{GgufFile, TensorInfo};
 use serde::Serialize;
+
+/// Whether `VkExec` leaves this embedding table in host memory: read a row per token, it is not worth its VRAM.
+/// `OCAK_EMBD_VRAM=1` keeps them on the device.
+pub(crate) fn table_in_host(cfg: &ModelConfig, t: &TensorInfo) -> bool {
+    let gathered_only = t.name == "per_layer_token_embd.weight" || (t.name == "token_embd.weight" && !cfg.tied_output);
+    gathered_only && t.n_bytes >= (64 << 20) && std::env::var("OCAK_EMBD_VRAM").is_err()
+}
+
+/// What a dense model needs in VRAM on `VkExec`, which moves its last layers to host memory when that is too much.
+pub(crate) struct DenseLayout {
+    /// Weights outside the layers, less the tables in host memory.
+    fixed: u64,
+    /// Weights of each layer.
+    layers: Vec<u64>,
+    /// KV cache, as it is allocated.
+    kv: u64,
+    n_layer: usize,
+}
+
+impl DenseLayout {
+    pub(crate) fn new(g: &GgufFile, cfg: &ModelConfig, swa: Option<&crate::swa_pool::SwaPlan>, n_pages: usize) -> Self {
+        let mut layers = vec![0; cfg.n_layer_phys];
+        let mut fixed = 0;
+        for t in &g.tensors {
+            match t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+                Some((i, _)) => {
+                    if let Some(l) = i.parse().ok().and_then(|i: usize| layers.get_mut(i)) {
+                        *l += t.n_bytes;
+                    }
+                }
+                None if table_in_host(cfg, t) => {}
+                None => fixed += t.n_bytes,
+            }
+        }
+        let kv = if std::env::var("OCAK_KV_GTT").is_ok() {
+            0
+        } else {
+            cfg.kv_layer_dims()
+                .into_iter()
+                .enumerate()
+                .map(|(i, (nkv, hd))| {
+                    let pages = match swa {
+                        Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
+                        _ => n_pages,
+                    };
+                    (pages * ocak_vk::kv_page_words(nkv, hd)) as u64 * 4
+                })
+                .sum()
+        };
+        Self {
+            fixed,
+            layers,
+            kv,
+            n_layer: cfg.n_layer,
+        }
+    }
+
+    /// VRAM kept free on a discrete GPU for the KV cache, activations and driver overhead. `OCAK_VRAM_RESERVE_MB`
+    /// overrides the whole reserve. (A fixed 2.5 GiB pushed a 10.1 GiB model off a 12 GB card even with a small
+    /// context, where the real need beyond the weights was about 0.55 GiB in total.)
+    pub(crate) fn reserve(&self) -> u64 {
+        std::env::var("OCAK_VRAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(self.kv + (512u64 << 20), |mb| mb << 20)
+    }
+
+    /// The first layer whose weights stay in host memory; the model's layer count when all fit.
+    pub(crate) fn first_host_layer(&self, free: u64, reserve: u64) -> usize {
+        let mut left = free.saturating_sub(self.fixed).saturating_sub(reserve);
+        for (i, &b) in self.layers.iter().enumerate() {
+            if b > left {
+                return i;
+            }
+            left -= b;
+        }
+        self.n_layer
+    }
+
+    /// Weight bytes in VRAM with the layers from `first` on in host memory.
+    fn vram_weights(&self, first: usize) -> u64 {
+        self.fixed + self.layers.iter().take(first).sum::<u64>()
+    }
+}
+
+/// Whether `ocak shrink` is of use for this model: dense, on the generic executor. MoE models keep their experts in
+/// host memory at little cost, and the custom executors do not take every weight type.
+pub fn can_shrink(g: &GgufFile) -> Result<bool, EngineError> {
+    let cfg = ModelConfig::from_gguf(g)?;
+    Ok(cfg.moe.is_none() && !cfg.spec().custom_exec)
+}
 
 /// Reserve `VkExec` keeps next to the weights before it moves dense layers to host memory.
 const DENSE_RESERVE: u64 = 1 << 30;
@@ -44,6 +135,9 @@ pub struct FitReport {
     /// MoE layers with routed experts, and how many of them keep their experts in host memory.
     pub moe_layers: usize,
     pub host_expert_layers: usize,
+    /// Layers of a dense model, and how many of them run from host memory (Vulkan).
+    pub dense_layers: usize,
+    pub host_layers: usize,
     /// Weight bytes held in VRAM (estimate).
     pub vram_weight_bytes: u64,
     pub kv_bytes: u64,
@@ -133,10 +227,17 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     // cache of hot experts.
     let streamed =
         matches!(backend, BackendKind::Vulkan) && (cfg.arch == "qwen4exp" || cfg.arch == "nemochonk" || cfg.arch.starts_with("nemotron_h"));
+    // Where `VkExec` puts a dense model's layers.
+    let dense = (matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() && !cfg.spec().custom_exec)
+        .then(|| DenseLayout::new(g, &cfg, plan.swa_plan.as_ref(), plan.n_pages));
+    let first_host = |d: &DenseLayout| free_vram.map_or(cfg.n_layer, |f| d.first_host_layer(f, d.reserve()));
+    let host_layers = dense.as_ref().map_or(0, |d| cfg.n_layer_phys.saturating_sub(first_host(d)));
     // File size less host-side experts; for a dense model that spills, the share VRAM keeps; for qwen4exp its minimum
     // resident set.
     let vram_weights = if streamed && cfg.arch != "qwen4exp" {
         free_vram.map_or(file, |f| f.saturating_sub(DENSE_RESERVE).min(file))
+    } else if let Some(d) = &dense {
+        d.vram_weights(first_host(d))
     } else {
         plan.weight_bytes.min(file)
     };
@@ -159,7 +260,7 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
         Verdict::FitsExpertsStreamed
     } else if plan.n_cpu_moe > 0 && moe > 0 {
         Verdict::FitsExpertsInHost
-    } else if cfg.moe.is_none() && free_vram.is_some_and(|f| file + DENSE_RESERVE > f) {
+    } else if host_layers > 0 || (dense.is_none() && cfg.moe.is_none() && free_vram.is_some_and(|f| file + DENSE_RESERVE > f)) {
         Verdict::LayersInHost
     } else {
         Verdict::Fits
@@ -175,6 +276,24 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
             "the {} kept in system RAM exceed the free RAM: rarely used experts are read from disk when needed",
             fmt_gib(host_bytes)
         ));
+    }
+    if host_layers > 0 {
+        // The same plan for a 3-bit copy (the KV cache does not change).
+        if let Some(small) = ocak_gguf::shrink::shrunk_header(g) {
+            let d = DenseLayout::new(&small, &cfg, plan.swa_plan.as_ref(), plan.n_pages);
+            let left = cfg.n_layer_phys.saturating_sub(first_host(&d));
+            if left < host_layers {
+                notes.push(format!(
+                    "a 3-bit copy ({}, some loss of quality) would {}: `ocak shrink` makes one",
+                    fmt_gib(small.file_len()),
+                    if left == 0 {
+                        "fit in VRAM".to_string()
+                    } else {
+                        format!("leave {left} instead of {host_layers} layers in system RAM")
+                    }
+                ));
+            }
+        }
     }
     if free_vram.is_none() && gpu {
         notes.push("free VRAM unknown: the estimate assumes everything fits".into());
@@ -207,6 +326,8 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
         max_fit_ctx: widest.max_ctx,
         moe_layers: moe,
         host_expert_layers: if moe > 0 { plan.n_cpu_moe.min(moe) } else { 0 },
+        dense_layers: if cfg.moe.is_none() { cfg.n_layer_phys } else { 0 },
+        host_layers,
         vram_weight_bytes: vram_weights,
         kv_bytes: plan.kv_bytes + plan.fixed_kv_bytes,
         kv_format: plan.kv_format,

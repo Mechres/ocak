@@ -314,6 +314,7 @@ pub struct VkExec {
     tap_buf: Option<Buffer>,
     /// Interleaved `[n_tokens, n_taps, n_embd]` features accumulated since the last `take_layer_taps`.
     tap_accum: Vec<f32>,
+    all_in_vram: bool,
     /// Maximum number of recent token rows kept in `tap_accum` (0 = unbounded).
     tap_max_rows: usize,
     layers: Vec<VkLayer>,
@@ -832,55 +833,15 @@ impl VkExec {
         // memory instead of taking 400-550 MiB of VRAM; so does Gemma 4's per-layer token table (1.5-1.8 GiB on
         // E2B / E4B, ~7 KB read per token). `OCAK_EMBD_VRAM=1` keeps both on the device.
         let embd_ti = req_tensor(&g, "token_embd.weight")?;
-        let host_table = |ti: &TensorInfo| std::env::var("OCAK_EMBD_VRAM").is_err() && ti.n_bytes >= (64 << 20);
-        let embd_gtt = !cfg.tied_output && host_table(embd_ti);
-        let ple_gtt = g.tensor("per_layer_token_embd.weight").is_some_and(host_table);
+        let embd_gtt = crate::fit::table_in_host(&cfg, embd_ti);
+        let ple_gtt = g
+            .tensor("per_layer_token_embd.weight")
+            .is_some_and(|t| crate::fit::table_in_host(&cfg, t));
         let first_gtt_layer = if cfg.moe.is_some() {
             cfg.n_layer
         } else {
-            let layer_bytes = |i: usize| -> u64 {
-                g.tensors
-                    .iter()
-                    .filter(|t| {
-                        t.name
-                            .strip_prefix("blk.")
-                            .and_then(|r| r.split_once('.'))
-                            .is_some_and(|(n, _)| n.parse::<usize>() == Ok(i))
-                    })
-                    .map(|t| t.n_bytes)
-                    .sum()
-            };
-            // Gathered-only tables placed in host memory (below) take no VRAM.
-            let fixed: u64 = g
-                .tensors
-                .iter()
-                .filter(|t| !t.name.starts_with("blk."))
-                .filter(|t| !(t.name == "token_embd.weight" && embd_gtt) && !(t.name == "per_layer_token_embd.weight" && ple_gtt))
-                .map(|t| t.n_bytes)
-                .sum();
-            // VRAM kept free for the KV cache (sized exactly, as it is allocated below), activations and driver
-            // overhead: the KV pool plus 1 GiB (a fixed 2.5 GiB pushed a 10.1 GiB model off a 12 GB card even with
-            // a small context, where the real need beyond the weights was about 0.55 GiB in total).
-            // `OCAK_VRAM_RESERVE_MB` overrides the whole reserve.
-            let kv_estimate: u64 = if std::env::var("OCAK_KV_GTT").is_ok() {
-                0
-            } else {
-                cfg.kv_layer_dims()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (nkv, hd))| {
-                        let pages = match &swa_plan {
-                            Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
-                            _ => n_pages,
-                        };
-                        (pages * ocak_vk::kv_page_words(nkv, hd)) as u64 * 4
-                    })
-                    .sum()
-            };
-            let discrete_reserve = std::env::var("OCAK_VRAM_RESERVE_MB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map_or(kv_estimate + (512u64 << 20), |mb| mb << 20);
+            let need = crate::fit::DenseLayout::new(&g, &cfg, swa_plan.as_ref(), n_pages);
+            let discrete_reserve = need.reserve();
             let (free, reserve) = match crate::gpu_mem::amd_telemetry(&ctx) {
                 // On an APU, RADV splits unified memory into a DEVICE_LOCAL heap (ctx.vram_bytes()) and a smaller
                 // non-device-local heap. Cap device-local weight placement by both the Vulkan DEVICE_LOCAL heap
@@ -897,18 +858,22 @@ impl VkExec {
                     None => (u64::MAX, discrete_reserve),
                 },
             };
-            let mut left = free.saturating_sub(fixed).saturating_sub(reserve);
-            let mut first = cfg.n_layer;
-            for i in 0..cfg.n_layer_phys {
-                let lb = layer_bytes(i);
-                if lb > left {
-                    first = i;
-                    break;
-                }
-                left -= lb;
-            }
+            let first = need.first_host_layer(free, reserve);
             if first < cfg.n_layer {
-                eprintln!("ocak: weights exceed free VRAM: layers {first}.. stay in host memory (slower)");
+                eprintln!(
+                    "ocak: weights exceed free VRAM: layers {first}.. ({} of {}) stay in host memory (slower)",
+                    cfg.n_layer_phys - first,
+                    cfg.n_layer_phys
+                );
+                if let Some(s) = ocak_gguf::shrink::shrunk_header(&g) {
+                    let small = crate::fit::DenseLayout::new(&s, &cfg, swa_plan.as_ref(), n_pages);
+                    if small.first_host_layer(free, reserve) == cfg.n_layer {
+                        eprintln!(
+                            "ocak: a 3-bit copy would fit in VRAM, for some loss of quality: ocak shrink {}",
+                            g.path.display()
+                        );
+                    }
+                }
             }
             first
         };
@@ -1483,6 +1448,7 @@ impl VkExec {
             tap_layers: Vec::new(),
             tap_buf: None,
             tap_accum: Vec::new(),
+            all_in_vram: first_gtt_layer >= cfg.n_layer && moe_gtt_layers == 0,
             tap_max_rows: 0,
             kv,
             kv_layer_off,
@@ -2135,6 +2101,10 @@ impl Executor for VkExec {
     fn mtp_gpu_shared(&self) -> Option<(Arc<VkContext>, Arc<Buffer>, WType, u32, u32)> {
         let w = self.output.as_ref().unwrap_or(&self.embd);
         Some((Arc::clone(&self.ctx), Arc::clone(&w.buf), w.ty, w.k, w.m))
+    }
+
+    fn all_layers_in_vram(&self) -> bool {
+        self.all_in_vram
     }
 
     fn dflash_gpu_shared(&self) -> Option<(Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32)> {
