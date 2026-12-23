@@ -114,6 +114,17 @@ pub struct CpuInfo {
     pub logical_cpus: usize,
 }
 
+/// Physical CPU cores (Linux), counting each set of SMT siblings once.
+pub fn physical_cores() -> Option<usize> {
+    let mut cores = std::collections::HashSet::new();
+    for e in fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
+        if let Some(l) = read_trim(e.path().join("topology/thread_siblings_list")) {
+            cores.insert(l);
+        }
+    }
+    (!cores.is_empty()).then_some(cores.len())
+}
+
 fn read_trim(p: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(p).ok().map(|s| s.trim().to_string())
 }

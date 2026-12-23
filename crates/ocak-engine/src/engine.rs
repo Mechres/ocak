@@ -586,8 +586,8 @@ impl NativeEngine {
         #[cfg(feature = "vulkan")]
         let dflash = if mtp.is_none() && !native_mtp && draft.is_none() && has_dflash {
             exec.dflash_gpu_shared().and_then(|shared| {
-                let in_vram = exec.all_layers_in_vram();
-                let df = crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, in_vram, shared)?;
+                let vram_only = exec.host_drafter_slows();
+                let df = crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, vram_only, shared)?;
                 exec.set_layer_taps(df.target_layers(), df.sliding_window());
                 draft_cap = df.max_drafts();
                 verify_cap = exec.reserve_verify_state(draft_cap);
@@ -5984,6 +5984,87 @@ mod tests {
         while !eng.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
         for (s, w) in slots.into_iter().zip(&want) {
             assert_eq!(&eng.close_slot(s).tokens, w, "slot differs from solo decoding");
+        }
+    }
+
+    /// A dense model with part of every FFN on the CPU (`fit::CpuSplit`) must give the text it gives from VRAM: alone,
+    /// with prompt-lookup drafts and in slots, where the GPU reads the host-memory part. One model per decode path (Gemma 4
+    /// steps through the batched one). Skips absent models.
+    #[test]
+    fn cpu_split_matches_vram() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::fit::CpuSplit;
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mk = |p: &str| GenRequest {
+            prompt: p.to_string().into(),
+            parse_special: true,
+            max_tokens: 20,
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        // Continuations without close calls, which the rounding of another kernel could tip over.
+        let prompts = [
+            "Counting: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,",
+            "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta",
+            "Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday, Monday, Tuesday,",
+        ];
+        for (name, split) in [
+            ("Qwen3-1.7B-Q4_K_M.gguf", CpuSplit { host: 2560, pcie: 768 }),
+            ("Qwen3-1.7B-Q4_K_M.gguf", CpuSplit { host: 256, pcie: 0 }),
+            ("gemma-4-E4B-it-Q4_K_M.gguf", CpuSplit { host: 3072, pcie: 1024 }),
+        ] {
+            let model = format!("{home}/models/{name}");
+            if !std::path::Path::new(&model).exists() {
+                eprintln!("skipping: {model} not found");
+                continue;
+            }
+            let load = |split: Option<CpuSplit>| {
+                crate::vk_exec::TEST_CPU_SPLIT.set(split);
+                let e = NativeEngine::load(
+                    &model,
+                    EngineOptions {
+                        backend: BackendKind::Vulkan,
+                        max_ctx: 2048,
+                        kv_pages: 192,
+                    },
+                );
+                crate::vk_exec::TEST_CPU_SPLIT.set(None);
+                e.unwrap()
+            };
+            let solo = |eng: &mut NativeEngine| -> Vec<Vec<u32>> {
+                prompts
+                    .iter()
+                    .map(|p| {
+                        eng.clear_kv();
+                        eng.generate(&mk(p), |_, _| true).unwrap().tokens
+                    })
+                    .collect()
+            };
+            let mut eng = load(None);
+            eng.set_prompt_lookup(false);
+            let want = solo(&mut eng);
+            drop(eng);
+            let mut eng = load(Some(split));
+            for lookup in [false, true] {
+                eng.set_prompt_lookup(lookup);
+                assert_eq!(solo(&mut eng), want, "{name} {split:?} lookup={lookup}");
+            }
+            eng.clear_kv();
+            let mut slots: Vec<_> = prompts.iter().map(|p| eng.open_slot(mk(p)).unwrap()).collect();
+            while !eng.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
+            for (s, w) in slots.into_iter().zip(&want) {
+                assert_eq!(&eng.close_slot(s).tokens, w, "{name} {split:?} slot");
+            }
         }
     }
 
