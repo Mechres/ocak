@@ -63,6 +63,14 @@ fn verdict_line(r: &FitReport) -> String {
         Verdict::FitsExpertsStreamed => {
             "fits: the dense part stays in VRAM, the experts stream from system RAM through a VRAM cache".into()
         }
+        Verdict::LayersInHost if r.cpu_ffn_bytes > 0 => format!(
+            "larger than free VRAM: {} of the weights stay in system RAM, and the CPU helps with them (much slower than all in VRAM)",
+            gib(r.cpu_ffn_bytes)
+        ),
+        Verdict::LayersInHost if r.host_layers > 0 => format!(
+            "larger than free VRAM: {} of {} layers run from system RAM (much slower)",
+            r.host_layers, r.dense_layers
+        ),
         Verdict::LayersInHost => {
             "larger than free VRAM: the last layers run from system RAM (much slower; a smaller quant or model fits better)".into()
         }

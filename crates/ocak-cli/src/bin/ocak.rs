@@ -40,6 +40,8 @@ mod connect;
 mod hf;
 #[path = "../run.rs"]
 mod run;
+#[path = "../shrink.rs"]
+mod shrink;
 #[path = "../top.rs"]
 mod top;
 
@@ -259,6 +261,20 @@ enum Cmd {
         /// Hugging Face token for gated or private repositories
         #[arg(long, env = "HF_TOKEN", hide_env_values = true)]
         token: Option<String>,
+    },
+    /// Make a 3-bit (Q3_K) copy of a dense model that is a little too large for the GPU: smaller and, once it fits,
+    /// much faster, for some loss of quality. The original stays as it is
+    Shrink {
+        /// Model file, or the id (or a unique part of it) of a model in the models folder
+        model: String,
+        /// File to write [default: next to the model, named ...-Q3_K_S.gguf]
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also for models that gain little from it (mixture of experts)
+        #[arg(long)]
+        force: bool,
+        #[arg(long, env = "OCAK_MODELS_DIR")]
+        models_dir: Option<PathBuf>,
     },
     /// Point a coding agent at ocakd: writes Claude Code, OpenCode or Pi settings (backs up the file first)
     Connect {
@@ -586,6 +602,15 @@ async fn async_main(cli: Cli) -> Result<()> {
             if let Some(report) = ocak_vk::take_gpu_profile_report() {
                 eprintln!("{report}");
             }
+        }
+        Cmd::Shrink {
+            model,
+            out,
+            force,
+            models_dir,
+        } => {
+            let dir = models_dir.unwrap_or_else(default_models_dir);
+            tokio::task::spawn_blocking(move || shrink::run(&model, &dir, out, force)).await??;
         }
         Cmd::Assess {
             model,

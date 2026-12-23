@@ -425,6 +425,8 @@ pub(crate) enum Sg32Policy {
     None,
     PrefillMatmuls,
     All,
+    /// All but the tiled matmuls (`qmm*`), for which the driver picks a width.
+    AllButMatmuls,
 }
 
 pub(crate) fn build_pipeline(
@@ -516,10 +518,21 @@ impl Pipelines {
         qreg: AttnQreg,
         sg: Sg32Policy,
         use_tn16: bool,
+        pack16: bool,
         dn16: bool,
         dn16_pin: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
+        // The packed fp16 build of a module on AMD, where it was measured (GCN 5: up to 3.5x, RDNA2: 1.02-1.3x per prompt).
+        macro_rules! pack16_spv {
+            ($n:literal) => {
+                if pack16 {
+                    &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, "_p16.spv"))[..]
+                } else {
+                    &include_bytes!(concat!(env!("OUT_DIR"), "/", $n, ".spv"))[..]
+                }
+            };
+        }
         macro_rules! qmm_spv {
             ($tn8:literal, $tn16:literal) => {
                 if use_tn16 {
@@ -532,6 +545,8 @@ impl Pipelines {
         let bp = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
             let sg32 = match sg {
                 Sg32Policy::All => true,
+                // They have no subgroup operations, so any width gives the same result.
+                Sg32Policy::AllButMatmuls => !name.starts_with("qmm"),
                 // Dense int8 prefill matmuls only: the grouped MoE ones (qmmqg_*) measured
                 // 1-2% slower pinned to wave32 (Xing / Inkling prefill).
                 // Native subgroup width measured faster on gfx1102 (bench 2048x8192x3072:
@@ -547,7 +562,7 @@ impl Pipelines {
         let bp_dn = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
             let req = if dn16_pin {
                 16
-            } else if sg == Sg32Policy::All {
+            } else if matches!(sg, Sg32Policy::All | Sg32Policy::AllButMatmuls) {
                 32
             } else {
                 0
@@ -863,56 +878,56 @@ impl Pipelines {
                 72,
             )?,
             qmmt: vec![
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q4_k.spv")), "qmmt_q4_k", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q5_k.spv")), "qmmt_q5_k", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q6_k.spv")), "qmmt_q6_k", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q2_k.spv")), "qmmt_q2_k", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q3_k.spv")), "qmmt_q3_k", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q8_0.spv")), "qmmt_q8_0", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q4_0.spv")), "qmmt_q4_0", 4, 36)?,
+                bp(pack16_spv!("qmmt_q4_k"), "qmmt_q4_k", 4, 36)?,
+                bp(pack16_spv!("qmmt_q5_k"), "qmmt_q5_k", 4, 36)?,
+                bp(pack16_spv!("qmmt_q6_k"), "qmmt_q6_k", 4, 36)?,
+                bp(pack16_spv!("qmmt_q2_k"), "qmmt_q2_k", 4, 36)?,
+                bp(pack16_spv!("qmmt_q3_k"), "qmmt_q3_k", 4, 36)?,
+                bp(pack16_spv!("qmmt_q8_0"), "qmmt_q8_0", 4, 36)?,
+                bp(pack16_spv!("qmmt_q4_0"), "qmmt_q4_0", 4, 36)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_f16.spv")), "qmmt_f16", 4, 36)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_f32.spv")), "qmmt_f32", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq3_s.spv")), "qmmt_iq3_s", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq3_xxs.spv")), "qmmt_iq3_xxs", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq2_xs.spv")), "qmmt_iq2_xs", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq2_s.spv")), "qmmt_iq2_s", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq2_xxs.spv")), "qmmt_iq2_xxs", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq1_s.spv")), "qmmt_iq1_s", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq1_m.spv")), "qmmt_iq1_m", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq4_xs.spv")), "qmmt_iq4_xs", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq4_nl.spv")), "qmmt_iq4_nl", 4, 36)?,
+                bp(pack16_spv!("qmmt_iq3_s"), "qmmt_iq3_s", 4, 36)?,
+                bp(pack16_spv!("qmmt_iq3_xxs"), "qmmt_iq3_xxs", 4, 36)?,
+                bp(pack16_spv!("qmmt_iq2_xs"), "qmmt_iq2_xs", 4, 36)?,
+                bp(pack16_spv!("qmmt_iq2_s"), "qmmt_iq2_s", 4, 36)?,
+                bp(pack16_spv!("qmmt_iq2_xxs"), "qmmt_iq2_xxs", 4, 36)?,
+                bp(pack16_spv!("qmmt_iq1_s"), "qmmt_iq1_s", 4, 36)?,
+                bp(pack16_spv!("qmmt_iq1_m"), "qmmt_iq1_m", 4, 36)?,
+                bp(pack16_spv!("qmmt_iq4_xs"), "qmmt_iq4_xs", 4, 36)?,
+                bp(pack16_spv!("qmmt_iq4_nl"), "qmmt_iq4_nl", 4, 36)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_bf16.spv")), "qmmt_bf16", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_nvfp4.spv")), "qmmt_nvfp4", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_ptq1_0.spv")), "qmmt_ptq1_0", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q5_0.spv")), "qmmt_q5_0", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q5_1.spv")), "qmmt_q5_1", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_mxfp4.spv")), "qmmt_mxfp4", 4, 36)?,
+                bp(pack16_spv!("qmmt_nvfp4"), "qmmt_nvfp4", 4, 36)?,
+                bp(pack16_spv!("qmmt_ptq1_0"), "qmmt_ptq1_0", 4, 36)?,
+                bp(pack16_spv!("qmmt_q5_0"), "qmmt_q5_0", 4, 36)?,
+                bp(pack16_spv!("qmmt_q5_1"), "qmmt_q5_1", 4, 36)?,
+                bp(pack16_spv!("qmmt_mxfp4"), "qmmt_mxfp4", 4, 36)?,
             ],
             qmmg: vec![
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q4_k.spv")), "qmmg_q4_k", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q5_k.spv")), "qmmg_q5_k", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q6_k.spv")), "qmmg_q6_k", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q2_k.spv")), "qmmg_q2_k", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q3_k.spv")), "qmmg_q3_k", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q8_0.spv")), "qmmg_q8_0", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q4_0.spv")), "qmmg_q4_0", 5, 52)?,
+                bp(pack16_spv!("qmmg_q4_k"), "qmmg_q4_k", 5, 52)?,
+                bp(pack16_spv!("qmmg_q5_k"), "qmmg_q5_k", 5, 52)?,
+                bp(pack16_spv!("qmmg_q6_k"), "qmmg_q6_k", 5, 52)?,
+                bp(pack16_spv!("qmmg_q2_k"), "qmmg_q2_k", 5, 52)?,
+                bp(pack16_spv!("qmmg_q3_k"), "qmmg_q3_k", 5, 52)?,
+                bp(pack16_spv!("qmmg_q8_0"), "qmmg_q8_0", 5, 52)?,
+                bp(pack16_spv!("qmmg_q4_0"), "qmmg_q4_0", 5, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_f16.spv")), "qmmg_f16", 5, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_f32.spv")), "qmmg_f32", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq3_s.spv")), "qmmg_iq3_s", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq3_xxs.spv")), "qmmg_iq3_xxs", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq2_xs.spv")), "qmmg_iq2_xs", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq2_s.spv")), "qmmg_iq2_s", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq2_xxs.spv")), "qmmg_iq2_xxs", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq1_s.spv")), "qmmg_iq1_s", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq1_m.spv")), "qmmg_iq1_m", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq4_xs.spv")), "qmmg_iq4_xs", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq4_nl.spv")), "qmmg_iq4_nl", 5, 52)?,
+                bp(pack16_spv!("qmmg_iq3_s"), "qmmg_iq3_s", 5, 52)?,
+                bp(pack16_spv!("qmmg_iq3_xxs"), "qmmg_iq3_xxs", 5, 52)?,
+                bp(pack16_spv!("qmmg_iq2_xs"), "qmmg_iq2_xs", 5, 52)?,
+                bp(pack16_spv!("qmmg_iq2_s"), "qmmg_iq2_s", 5, 52)?,
+                bp(pack16_spv!("qmmg_iq2_xxs"), "qmmg_iq2_xxs", 5, 52)?,
+                bp(pack16_spv!("qmmg_iq1_s"), "qmmg_iq1_s", 5, 52)?,
+                bp(pack16_spv!("qmmg_iq1_m"), "qmmg_iq1_m", 5, 52)?,
+                bp(pack16_spv!("qmmg_iq4_xs"), "qmmg_iq4_xs", 5, 52)?,
+                bp(pack16_spv!("qmmg_iq4_nl"), "qmmg_iq4_nl", 5, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_bf16.spv")), "qmmg_bf16", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_nvfp4.spv")), "qmmg_nvfp4", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_ptq1_0.spv")), "qmmg_ptq1_0", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q5_0.spv")), "qmmg_q5_0", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q5_1.spv")), "qmmg_q5_1", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_mxfp4.spv")), "qmmg_mxfp4", 5, 52)?,
+                bp(pack16_spv!("qmmg_nvfp4"), "qmmg_nvfp4", 5, 52)?,
+                bp(pack16_spv!("qmmg_ptq1_0"), "qmmg_ptq1_0", 5, 52)?,
+                bp(pack16_spv!("qmmg_q5_0"), "qmmg_q5_0", 5, 52)?,
+                bp(pack16_spv!("qmmg_q5_1"), "qmmg_q5_1", 5, 52)?,
+                bp(pack16_spv!("qmmg_mxfp4"), "qmmg_mxfp4", 5, 52)?,
             ],
             qmvi: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q4_k.spv")), "qmvi_q4_k", 5, 32)?,
@@ -1092,7 +1107,16 @@ impl Pipelines {
             } else {
                 None
             },
-            attention_prefill_128: bp(kv_spv!("attention_prefill_128"), "attention_prefill_128", 5, 52)?,
+            attention_prefill_128: bp(
+                if pack16 {
+                    kv_spv!("attention_prefill_128_p16")
+                } else {
+                    kv_spv!("attention_prefill_128")
+                },
+                "attention_prefill_128",
+                5,
+                52,
+            )?,
             attention_prefill_128_f2: if has_mixed_dot {
                 Some(bp(kv_spv!("attention_prefill_128_f2"), "attention_prefill_128_f2", 5, 52)?)
             } else {
@@ -1123,9 +1147,48 @@ impl Pipelines {
                     ),
                 ],
                 AttnQreg::Full => vec![
-                    (128, bp(kv_spv!("attention_prefill_128q"), "attention_prefill_128q", 5, 52)?, 256),
-                    (256, bp(kv_spv!("attention_prefill_256q"), "attention_prefill_256q", 5, 52)?, 128),
-                    (512, bp(kv_spv!("attention_prefill_512q"), "attention_prefill_512q", 5, 52)?, 64),
+                    (
+                        128,
+                        bp(
+                            if pack16 {
+                                kv_spv!("attention_prefill_128q_p16")
+                            } else {
+                                kv_spv!("attention_prefill_128q")
+                            },
+                            "attention_prefill_128q",
+                            5,
+                            52,
+                        )?,
+                        256,
+                    ),
+                    (
+                        256,
+                        bp(
+                            if pack16 {
+                                kv_spv!("attention_prefill_256q_p16")
+                            } else {
+                                kv_spv!("attention_prefill_256q")
+                            },
+                            "attention_prefill_256q",
+                            5,
+                            52,
+                        )?,
+                        128,
+                    ),
+                    (
+                        512,
+                        bp(
+                            if pack16 {
+                                kv_spv!("attention_prefill_512q_p16")
+                            } else {
+                                kv_spv!("attention_prefill_512q")
+                            },
+                            "attention_prefill_512q",
+                            5,
+                            52,
+                        )?,
+                        64,
+                    ),
                 ],
                 AttnQreg::Light => vec![
                     (256, bp(kv_spv!("attention_prefill_256ql"), "attention_prefill_256ql", 5, 52)?, 32),

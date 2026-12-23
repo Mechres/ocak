@@ -1,0 +1,84 @@
+//! `ocak shrink`: a 3-bit copy of a dense model that does not fit in VRAM.
+
+use anyhow::{bail, Context, Result};
+use ocak_gguf::{shrink, GgufFile};
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+fn gib(b: u64) -> f64 {
+    b as f64 / (1u64 << 30) as f64
+}
+
+/// Free space on the file system of `dir`, where the platform tells.
+fn disk_free(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: a NUL-terminated path and a zeroed result struct that statvfs fills.
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)] // the field types differ between platforms
+        Some(s.f_bavail as u64 * s.f_frsize as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+pub fn run(model: &str, models_dir: &Path, out: Option<PathBuf>, force: bool) -> Result<()> {
+    let src = crate::assess::resolve(model, models_dir)?;
+    let g = GgufFile::open(&src).with_context(|| format!("reading {}", src.display()))?;
+    if !force && !ocak_engine::fit::can_shrink(&g).map_err(|e| anyhow::anyhow!("{e}"))? {
+        bail!(
+            "this is a mixture-of-experts model or one with its own executor: Ocak keeps what does not fit in system RAM at little cost, \
+             so a 3-bit copy would lose quality for a small gain (--force makes one anyway)"
+        );
+    }
+    let Some(small) = shrink::shrunk_header(&g) else {
+        bail!(
+            "{} would hardly get smaller: its large matrices are at about 3 bits or less already",
+            src.display()
+        );
+    };
+    let dst = out.unwrap_or_else(|| shrink::output_name(&src));
+    if dst.exists() {
+        bail!("{} exists already (--out names another file)", dst.display());
+    }
+    let need = small.file_len();
+    if let Some(free) = dst.parent().and_then(disk_free) {
+        if free < need + (256 << 20) {
+            bail!(
+                "the copy needs {:.1} GiB, {} has {:.1} GiB free",
+                gib(need),
+                dst.display(),
+                gib(free)
+            );
+        }
+    }
+    println!("{} ({:.1} GiB)", src.display(), gib(g.file_len()));
+    println!("  -> {} ({:.1} GiB, Q3_K)", dst.display(), gib(need));
+    drop(g);
+    let tty = std::io::stderr().is_terminal();
+    let mut shown = u64::MAX;
+    shrink::shrink(&src, &dst, &mut |read, total| {
+        let pct = read * 100 / total.max(1);
+        if tty && pct != shown {
+            shown = pct;
+            eprint!("\r  {pct:3} %");
+            let _ = std::io::stderr().flush();
+        }
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if tty {
+        eprintln!();
+    }
+    println!("Done. The original is untouched. Expect somewhat worse answers than from it; a Q3 file made by the model's");
+    println!("publisher with an importance matrix may be better, if there is one.");
+    Ok(())
+}

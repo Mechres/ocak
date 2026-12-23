@@ -154,6 +154,10 @@ pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
     }
 }
 
+/// `--sleep-idle-seconds` unless set, and what replaces it on an APU running on battery.
+const DEFAULT_SLEEP_SECS: u64 = 120;
+const BATTERY_SLEEP_SECS: u64 = 30;
+
 impl AppState {
     /// The vision projector of a decoder that the native engine serves with image input (`native_vision` on, a
     /// projector of the model's family, see `probe_vision_mmproj`: `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
@@ -445,7 +449,7 @@ impl AppState {
             .as_ref()
             .map(|g| {
                 let t = g.telemetry();
-                if t.is_apu() {
+                if t.is_apu() && ocak_engine::amd_apu_selected() {
                     let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
                     if host > 0 {
                         t.effective_total_bytes().min(host)
@@ -516,11 +520,13 @@ impl AppState {
                 iv.tick().await;
                 let idle = {
                     let g = st.governor.lock().await;
-                    let limit = if g.cfg.sleep_idle_seconds > 0 && ocak_sysfs::on_battery() {
-                        g.cfg.sleep_idle_seconds.min(30)
-                    } else {
-                        g.cfg.sleep_idle_seconds
-                    };
+                    // On an APU the model is back in a second or two; a chosen timeout is left alone.
+                    let limit =
+                        if g.cfg.sleep_idle_seconds == DEFAULT_SLEEP_SECS && ocak_sysfs::on_battery() && ocak_engine::amd_apu_selected() {
+                            BATTERY_SLEEP_SECS
+                        } else {
+                            g.cfg.sleep_idle_seconds
+                        };
                     g.idle_candidates_with_limit(Instant::now(), limit)
                 };
                 for id in idle {
@@ -645,7 +651,7 @@ impl AppState {
     fn refresh_uma_budget(&self, g: &mut VramGovernor) {
         let Some(gpu) = self.gpu.as_ref() else { return };
         let t = gpu.telemetry();
-        if !t.is_apu() {
+        if !t.is_apu() || !ocak_engine::amd_apu_selected() {
             return;
         }
         let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
@@ -868,6 +874,7 @@ impl AppState {
         // On <= 16 GiB APUs, default to one full context (+ 16 pages) to avoid reserving ~1.4-2.6 GiB
         // of unified RAM upfront for a second unused context.
         let low_ram_uma = self.gpu.as_ref().is_some_and(|g| g.telemetry().is_apu())
+            && ocak_engine::amd_apu_selected()
             && ocak_sysfs::amdgpu::host_memory().total_bytes <= (16u64 << 30);
         let default_kv_pages = if low_ram_uma {
             (self.cfg.max_ctx.div_ceil(16) + 16).max(256)

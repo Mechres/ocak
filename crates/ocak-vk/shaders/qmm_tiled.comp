@@ -28,8 +28,14 @@
 #define BM (16u * TM)
 #define BN (16u * TN)
 #define BK 32u
+// PACK16 (AMD): packed fp16 multiply-adds, and rows padded so that neighbours do not hit the same shared-memory banks.
+#ifdef PACK16
 #define WS (BM + 4u)
 #define XS (BN + 4u)
+#else
+#define WS BM
+#define XS BN
+#endif
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer W { uint8_t w[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
@@ -108,7 +114,7 @@ void main() {
         }
         for (uint i = 0u; i < SEGL; i++) xs[(x_seg + i) * XS + x_line] = float16_t(x[xb + k0 + i]);
         barrier();
-#if defined(F32) || defined(F16) || defined(BF16)
+#ifndef PACK16
         for (uint kk = 0u; kk < BK; kk++) {
             float wr[TM];
             float xr[TN];

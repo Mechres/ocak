@@ -14,7 +14,7 @@ void main() {
     if (i >= pc.n) return;
     float v = x[pc.x_off + i];
     if (pc.limit > 0.0) {
-        v = pc.limit * tanh(v / pc.limit);
+        v = pc.limit * tanh(clamp(v / pc.limit, -20.0, 20.0));
     }
     v = max(v, 0.0);
     y[pc.y_off + i] = v * v;

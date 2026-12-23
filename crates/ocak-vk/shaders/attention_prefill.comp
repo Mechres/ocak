@@ -1,6 +1,8 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
+#if defined(FDOT2) || defined(PACK16)
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #ifdef FDOT2
 // fp16 x fp16 dot with fp32 accumulate (VK_VALVE_shader_mixed_float_dot_product).
 #extension GL_EXT_spirv_intrinsics : require
@@ -319,7 +321,7 @@ void main() {
                 pa_ = fdot2mix(unpackFloat2x16(qa[i]), k2, pa_);
                 pb_ = fdot2mix(unpackFloat2x16(qb[i]), k2, pb_);
             }
-#else
+#elif defined(PACK16)
             // Packed FP16 FMA (v_pk_fma_f16: 2x rate on GCN 5 / RDNA without FDOT2); QPL is 8..16.
             f16vec2 pa2 = f16vec2(float16_t(0.0)), pb2 = f16vec2(float16_t(0.0));
             for (uint i = 0u; i < QPL; i++) {
@@ -329,6 +331,15 @@ void main() {
             }
             float pa_ = float(pa2.x) + float(pa2.y);
             float pb_ = float(pb2.x) + float(pb2.y);
+#else
+            float pa_ = 0.0, pb_ = 0.0;
+            for (uint i = 0u; i < QPL; i++) {
+                vec2 k2 = unpackHalf2x16(ks[kk * HS + sub + LR * i]);
+                vec2 qa2 = unpackHalf2x16(qa[i]);
+                vec2 qb2 = unpackHalf2x16(qb[i]);
+                pa_ = fma(qa2.y, k2.y, fma(qa2.x, k2.x, pa_));
+                pb_ = fma(qb2.y, k2.y, fma(qb2.x, k2.x, pb_));
+            }
 #endif
             sa[kk] = subgroupClusteredAdd(pa_, LR);
             sb[kk] = subgroupClusteredAdd(pb_, LR);
@@ -378,7 +389,7 @@ void main() {
                 accb[j].y = fdot2mix(pb2, v1, accb[j].y);
             }
         }
-#else
+#elif defined(PACK16)
         f16vec2 va[DP2];
         f16vec2 vb[DP2];
         for (uint j = 0u; j < DP2; j++) { va[j] = f16vec2(float16_t(0.0)); vb[j] = f16vec2(float16_t(0.0)); }
@@ -394,6 +405,14 @@ void main() {
         for (uint j = 0u; j < DP2; j++) {
             acca[j] += vec2(va[j]);
             accb[j] += vec2(vb[j]);
+        }
+#else
+        for (uint kk = 0u; kk < BK; kk++) {
+            for (uint j = 0u; j < DP2; j++) {
+                vec2 v = unpackHalf2x16(vs[kk * HS + sub + LR * j]);
+                acca[j] = fma(vec2(sa[kk]), v, acca[j]);
+                accb[j] = fma(vec2(sb[kk]), v, accb[j]);
+            }
         }
 #endif
 #else

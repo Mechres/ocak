@@ -144,33 +144,40 @@ pub fn resolve_gpu_index(devices: &[GpuDeviceInfo], selector: Option<&str>) -> R
     }
 }
 
-/// Configures sensible defaults for low-RAM APUs / integrated GPUs before any Vulkan context is created.
-/// On UMA systems with <= 16 GiB total RAM and no explicit `OCAK_KV_QUANT`:
-/// - defaults to `hq4` (-44% KV RAM and ~1.8x less DDR attention bandwidth with minimal quality loss)
-/// - steps down to `hk4v2` (-56% KV RAM / 2.25x smaller than `q8`) when < 4 GiB of host RAM is free.
+/// Whether the GPU that will be used is an AMD integrated one. An AMD iGPU next to the discrete GPU in use does not count.
+pub fn amd_apu_selected() -> bool {
+    #[cfg(feature = "vulkan")]
+    {
+        type Cached = Option<(Option<String>, bool)>;
+        static LAST: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
+        let want = preferred_gpu();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, r)) = last.as_ref().filter(|(w, _)| *w == want) {
+            return *r;
+        }
+        let devs = list_gpu_devices();
+        let r = resolve_gpu_index(&devs, want.as_deref())
+            .ok()
+            .and_then(|i| devs.iter().find(|d| d.index == i))
+            .is_some_and(|d| !d.discrete && d.vendor_id == 0x1002);
+        *last = Some((want, r));
+        r
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        false
+    }
+}
+
+/// On AMD APUs with at most 16 GiB of RAM: `hk8v4` instead of `q8` as the default KV layout (22 % smaller). The 4-bit-key
+/// layouts are smaller still, but break small models with outlier-heavy keys, the ones such machines run: Qwen3-1.7B has a
+/// KL of 0.5 against `q8` with `hq4` and 0.02 with `hk8v4`. Call before any Vulkan context exists.
 pub fn configure_apu_defaults() {
     #[cfg(feature = "vulkan")]
     {
-        if std::env::var_os("OCAK_KV_QUANT").is_some_and(|v| !v.is_empty()) {
-            return;
-        }
-        let hm = ocak_sysfs::amdgpu::host_memory();
-        if hm.total_bytes == 0 || hm.total_bytes > (16u64 << 30) {
-            return;
-        }
-        let devs = list_gpu_devices();
-        let sel = resolve_gpu_index(&devs, preferred_gpu().as_deref())
-            .ok()
-            .and_then(|i| devs.iter().find(|d| d.index == i));
-        let is_uma = sel.is_some_and(|d| !d.discrete)
-            || ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
-        if is_uma {
-            let mode = if hm.available_bytes > 0 && hm.available_bytes < (4u64 << 30) {
-                ocak_vk::KvMode::HK4V2
-            } else {
-                ocak_vk::KvMode::HQ4
-            };
-            ocak_vk::set_default_kv_mode(mode);
+        let ram = ocak_sysfs::amdgpu::host_memory().total_bytes;
+        if ram > 0 && ram <= (16u64 << 30) && amd_apu_selected() {
+            ocak_vk::set_default_kv_mode(ocak_vk::KvMode::HK8V4);
         }
     }
 }

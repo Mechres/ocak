@@ -299,6 +299,13 @@ impl<'a> Cur<'a> {
 impl GgufFile {
     /// Opens a model file, or a split model through its first part (the other parts are found next to it).
     pub fn open(path: impl AsRef<Path>) -> R<Self> {
+        let mut file = Self::open_as_stored(path)?;
+        file.apply_arch_views();
+        Ok(file)
+    }
+
+    /// `open` without the per-architecture views of fused tensors: the tensors exactly as the file has them.
+    pub(crate) fn open_as_stored(path: impl AsRef<Path>) -> R<Self> {
         let path = path.as_ref().to_path_buf();
         let first = read_one(&path)?;
         let files = model_files(&path);
@@ -325,7 +332,9 @@ impl GgufFile {
     /// A model known only by its header (`read_header`), all parts of a split model in order. Metadata, tensor shapes
     /// and `file_len` are right, which is what planning a load needs; tensor data is empty.
     pub fn from_headers(parts: Vec<HeaderPart>) -> R<Self> {
-        Self::assemble(parts.into_iter().map(|p| (p.name, p.parsed)).collect())
+        let mut file = Self::assemble(parts.into_iter().map(|p| (p.name, p.parsed)).collect())?;
+        file.apply_arch_views();
+        Ok(file)
     }
 
     /// This model's header with the tensors scaled to a `file_len`-byte file: a stand-in for another quantization of
@@ -336,6 +345,11 @@ impl GgufFile {
         for t in &mut tensors {
             t.n_bytes = (t.n_bytes as f64 * ratio) as u64;
         }
+        self.with_tensors(tensors, file_len)
+    }
+
+    /// This model's header with other tensor types and sizes (same names and order), without data.
+    pub(crate) fn with_tensors(&self, tensors: Vec<TensorInfo>, file_len: u64) -> R<Self> {
         Ok(Self {
             path: self.path.clone(),
             version: self.version,
@@ -421,7 +435,7 @@ impl GgufFile {
                 return Err(GgufError::Bad(format!("duplicate tensor name {}", t.name)));
             }
         }
-        let mut file = Self {
+        Ok(Self {
             path,
             version,
             alignment,
@@ -431,10 +445,23 @@ impl GgufFile {
             tensors,
             index,
             shards,
-        };
-        file.apply_arch_views();
-        Ok(file)
+        })
     }
+}
+
+/// A file's metadata as stored: each key with its value's bytes, type tag included.
+pub(crate) fn raw_metadata(path: &Path) -> R<Vec<(String, Vec<u8>)>> {
+    let mmap = unsafe { Mmap::map(&File::open(path)?)? };
+    let mut c = Cur { b: &mmap, p: 16 }; // after magic, version and tensor count, which `open` has checked
+    (0..c.u64()?)
+        .map(|_| {
+            let k = c.string()?;
+            let start = c.p;
+            let ty = c.u32()?;
+            c.value(ty)?;
+            Ok((k, mmap[start..c.p].to_vec()))
+        })
+        .collect()
 }
 
 /// Parses one GGUF file's header and checks every tensor lies inside it.
@@ -784,16 +811,18 @@ impl GgufFile {
         });
     }
 
-    /// Hints the OS to drop mapped tensor pages from the page cache (`MADV_DONTNEED` on Unix).
-    /// Useful on unified-memory (APU) systems after copying weights into Vulkan buffers so the
-    /// model is not held twice in system RAM. Safe on read-only file-backed mappings: clean pages
-    /// are simply evicted and re-read from disk if accessed again.
-    pub fn release_page_cache(&self) {
+    /// Unmaps the tensor pages from this process (`MADV_DONTNEED` on Unix). After the weights were copied to the GPU, on
+    /// unified memory: the pages stay in the system's page cache, but nothing here holds them, so it can drop them first
+    /// when RAM gets short. A later access maps them again (from disk if they were dropped).
+    pub fn unmap_pages(&self) {
         #[cfg(unix)]
         for sh in &self.shards {
             let start = sh.data_offset as usize;
             if sh.mmap.len() > start {
-                let _ = unsafe { sh.mmap.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, sh.mmap.len() - start) };
+                let _ = unsafe {
+                    sh.mmap
+                        .unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, sh.mmap.len() - start)
+                };
             }
         }
     }

@@ -4,8 +4,170 @@
 use crate::config::ModelConfig;
 use crate::engine::{effective_backend, load_free_vram, plan_memory, BackendKind};
 use crate::EngineError;
-use ocak_gguf::GgufFile;
+use ocak_gguf::{GgufFile, TensorInfo};
 use serde::Serialize;
+
+/// Whether `VkExec` leaves this embedding table in host memory: read a row per token, it is not worth its VRAM.
+/// `OCAK_EMBD_VRAM=1` keeps them on the device.
+pub(crate) fn table_in_host(cfg: &ModelConfig, t: &TensorInfo) -> bool {
+    let gathered_only = t.name == "per_layer_token_embd.weight" || (t.name == "token_embd.weight" && !cfg.tied_output);
+    gathered_only && t.n_bytes >= (64 << 20) && std::env::var("OCAK_EMBD_VRAM").is_err()
+}
+
+/// What a dense model needs in VRAM on `VkExec`, which moves its last layers to host memory when that is too much.
+pub(crate) struct DenseLayout {
+    /// Weights outside the layers, less the tables in host memory.
+    fixed: u64,
+    /// Weights of each layer.
+    layers: Vec<u64>,
+    /// The FFN matrices' part of each.
+    ffn: Vec<u64>,
+    /// KV cache, as it is allocated.
+    kv: u64,
+    n_layer: usize,
+}
+
+/// Weight bytes per second: the CPU computing with them from RAM, and the GPU reading them over PCIe.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rates {
+    pub cpu: f64,
+    pub pcie: f64,
+}
+
+/// FFN neurons per layer whose weights stay in host memory, and how many of those the GPU computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CpuSplit {
+    pub host: usize,
+    pub pcie: usize,
+}
+
+/// Whether `CpuSplit` works for this model: plain dense FFNs (gate, up, down), which the CPU kernels can compute.
+pub(crate) fn cpu_split_ok(g: &GgufFile, cfg: &ModelConfig) -> bool {
+    cfg.moe.is_none()
+        && cfg.hadamard.is_none()
+        && !cfg.spec().custom_exec
+        && cfg.n_layer == cfg.n_layer_phys
+        && (0..cfg.n_layer).all(|i| {
+            ["gate", "up", "down"].iter().all(|n| {
+                g.tensor(&format!("blk.{i}.ffn_{n}.weight")).is_some_and(|t| {
+                    let n_ff = if *n == "down" { t.n_cols() } else { t.n_rows() };
+                    n_ff == cfg.n_ff && t.ty.block().is_some_and(|(e, _)| 256 % e == 0) && ocak_cpu::gemv::supported(t.ty)
+                })
+            })
+        })
+}
+
+impl DenseLayout {
+    pub(crate) fn new(g: &GgufFile, cfg: &ModelConfig, swa: Option<&crate::swa_pool::SwaPlan>, n_pages: usize) -> Self {
+        let mut layers = vec![0; cfg.n_layer_phys];
+        let mut ffn = vec![0; cfg.n_layer_phys];
+        let mut fixed = 0;
+        for t in &g.tensors {
+            match t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+                Some((i, name)) => {
+                    let i = i.parse().unwrap_or(usize::MAX);
+                    if let Some(l) = layers.get_mut(i) {
+                        *l += t.n_bytes;
+                        if matches!(name, "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight") {
+                            ffn[i] += t.n_bytes;
+                        }
+                    }
+                }
+                None if table_in_host(cfg, t) => {}
+                None => fixed += t.n_bytes,
+            }
+        }
+        let kv = if std::env::var("OCAK_KV_GTT").is_ok() {
+            0
+        } else {
+            cfg.kv_layer_dims()
+                .into_iter()
+                .enumerate()
+                .map(|(i, (nkv, hd))| {
+                    let pages = match swa {
+                        Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
+                        _ => n_pages,
+                    };
+                    (pages * ocak_vk::kv_page_words(nkv, hd)) as u64 * 4
+                })
+                .sum()
+        };
+        Self {
+            fixed,
+            layers,
+            ffn,
+            kv,
+            n_layer: cfg.n_layer,
+        }
+    }
+
+    /// VRAM kept free on a discrete GPU for the KV cache, activations and driver overhead. `OCAK_VRAM_RESERVE_MB`
+    /// overrides the whole reserve. (A fixed 2.5 GiB pushed a 10.1 GiB model off a 12 GB card even with a small
+    /// context, where the real need beyond the weights was about 0.55 GiB in total.)
+    pub(crate) fn reserve(&self) -> u64 {
+        std::env::var("OCAK_VRAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(self.kv + (512u64 << 20), |mb| mb << 20)
+    }
+
+    /// The first layer whose weights stay in host memory; the model's layer count when all fit.
+    pub(crate) fn first_host_layer(&self, free: u64, reserve: u64) -> usize {
+        let mut left = free.saturating_sub(self.fixed).saturating_sub(reserve);
+        for (i, &b) in self.layers.iter().enumerate() {
+            if b > left {
+                return i;
+            }
+            left -= b;
+        }
+        self.n_layer
+    }
+
+    /// How to share the FFN of every layer between GPU and CPU when the model does not fit, instead of leaving whole
+    /// layers in host memory. `None` when that is not possible, or not faster with these rates (`force`: whenever possible).
+    pub(crate) fn cpu_split(&self, free: u64, reserve: u64, n_ff: usize, rates: Rates, force: bool) -> Option<CpuSplit> {
+        const STEP: usize = 256; // a block of every K-quant
+        /// Weights a GPU reads from its VRAM per second: only decides how long it is busy with its own share.
+        const VRAM_RATE: f64 = 350e9;
+        /// What a layer's hand-over between GPU and CPU costs.
+        const SYNC: f64 = 150e-6;
+        let ffn: u64 = self.ffn.iter().sum();
+        let over = (self.fixed + reserve + self.layers.iter().sum::<u64>()).saturating_sub(free);
+        if over == 0 || ffn == 0 || self.ffn.contains(&0) || !n_ff.is_multiple_of(STEP) {
+            return None;
+        }
+        let steps = n_ff / STEP;
+        let host = (over * steps as u64).div_ceil(ffn) as usize;
+        if host >= steps {
+            return None; // not enough even with every FFN in host memory
+        }
+        // One layer, in seconds; `b` is one step's weights.
+        let b = ffn as f64 / (self.ffn.len() * steps) as f64;
+        let (cpu, pcie) = (b / rates.cpu, b / rates.pcie);
+        let own = (steps - host) as f64 * b / VRAM_RATE;
+        // The GPU takes what it can read while the CPU works on the rest.
+        let share = ((host as f64 * cpu - own) / (cpu + pcie)).max(0.0).round() as usize;
+        let share = share.clamp(usize::from(host > 1), host - 1);
+        let split = ((host - share) as f64 * cpu).max(own + share as f64 * pcie) + SYNC;
+        let plain = own + host as f64 * pcie;
+        (force || split < 0.9 * plain).then_some(CpuSplit {
+            host: host * STEP,
+            pcie: share * STEP,
+        })
+    }
+
+    /// Weight bytes in VRAM with the layers from `first` on in host memory.
+    fn vram_weights(&self, first: usize) -> u64 {
+        self.fixed + self.layers.iter().take(first).sum::<u64>()
+    }
+}
+
+/// Whether `ocak shrink` is of use for this model: dense, on the generic executor. MoE models keep their experts in
+/// host memory at little cost, and the custom executors do not take every weight type.
+pub fn can_shrink(g: &GgufFile) -> Result<bool, EngineError> {
+    let cfg = ModelConfig::from_gguf(g)?;
+    Ok(cfg.moe.is_none() && !cfg.spec().custom_exec)
+}
 
 /// Reserve `VkExec` keeps next to the weights before it moves dense layers to host memory.
 const DENSE_RESERVE: u64 = 1 << 30;
@@ -44,6 +206,12 @@ pub struct FitReport {
     /// MoE layers with routed experts, and how many of them keep their experts in host memory.
     pub moe_layers: usize,
     pub host_expert_layers: usize,
+    /// Layers of a dense model, and how many of them run from host memory (Vulkan).
+    pub dense_layers: usize,
+    pub host_layers: usize,
+    /// Instead of whole layers, this much of the FFN weights stays in system RAM and the CPU computes with most of it
+    /// (0: not possible for this model). A load decides by the machine's speed.
+    pub cpu_ffn_bytes: u64,
     /// Weight bytes held in VRAM (estimate).
     pub vram_weight_bytes: u64,
     pub kv_bytes: u64,
@@ -71,6 +239,8 @@ pub struct FreeMem {
     pub gtt: Option<u64>,
     /// True when GPU memory and host RAM are the same physical pool (APU / integrated GPU).
     pub uma: bool,
+    /// An integrated GPU: its memory is the system RAM.
+    pub shared: bool,
 }
 
 impl FreeMem {
@@ -89,6 +259,7 @@ impl FreeMem {
             host: host_available(),
             gtt,
             uma,
+            shared: selected.is_some_and(|d| !d.discrete),
         }
     }
 
@@ -135,10 +306,30 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     // cache of hot experts.
     let streamed =
         matches!(backend, BackendKind::Vulkan) && (cfg.arch == "qwen4exp" || cfg.arch == "nemochonk" || cfg.arch.starts_with("nemotron_h"));
+    // Where `VkExec` puts a dense model's layers.
+    let dense = (matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() && !cfg.spec().custom_exec)
+        .then(|| DenseLayout::new(g, &cfg, plan.swa_plan.as_ref(), plan.n_pages));
+    let first_host = |d: &DenseLayout| free_vram.map_or(cfg.n_layer, |f| d.first_host_layer(f, d.reserve()));
+    let host_layers = dense.as_ref().map_or(0, |d| cfg.n_layer_phys.saturating_sub(first_host(d)));
+    // Typical rates: only a load measures them.
+    let typical = Rates { cpu: 40e9, pcie: 25e9 };
+    let cpu_ffn_bytes = match (&dense, free_vram) {
+        (Some(d), Some(f))
+            if host_layers > 0 && !free.shared && cpu_split_ok(g, &cfg) && std::env::var("OCAK_CPU_FFN").as_deref() != Ok("0") =>
+        {
+            d.cpu_split(f, d.reserve(), cfg.n_ff, typical, false)
+                .map_or(0, |s| (d.ffn.iter().sum::<u64>() as f64 * s.host as f64 / cfg.n_ff as f64) as u64)
+        }
+        _ => 0,
+    };
     // File size less host-side experts; for a dense model that spills, the share VRAM keeps; for qwen4exp its minimum
     // resident set.
     let vram_weights = if streamed && cfg.arch != "qwen4exp" {
         free_vram.map_or(file, |f| f.saturating_sub(DENSE_RESERVE).min(file))
+    } else if let Some(d) = dense.as_ref().filter(|_| cpu_ffn_bytes > 0) {
+        d.vram_weights(cfg.n_layer).saturating_sub(cpu_ffn_bytes)
+    } else if let Some(d) = &dense {
+        d.vram_weights(first_host(d))
     } else {
         plan.weight_bytes.min(file)
     };
@@ -166,7 +357,7 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
         Verdict::FitsExpertsStreamed
     } else if plan.n_cpu_moe > 0 && moe > 0 {
         Verdict::FitsExpertsInHost
-    } else if cfg.moe.is_none() && free_vram.is_some_and(|f| file + DENSE_RESERVE > f) {
+    } else if host_layers > 0 || (dense.is_none() && cfg.moe.is_none() && free_vram.is_some_and(|f| file + DENSE_RESERVE > f)) {
         Verdict::LayersInHost
     } else {
         Verdict::Fits
@@ -188,6 +379,24 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
             "the {} kept in system RAM exceed the free RAM: rarely used experts are read from disk when needed",
             fmt_gib(host_bytes)
         ));
+    }
+    if host_layers > 0 {
+        // The same plan for a 3-bit copy (the KV cache does not change).
+        if let Some(small) = ocak_gguf::shrink::shrunk_header(g) {
+            let d = DenseLayout::new(&small, &cfg, plan.swa_plan.as_ref(), plan.n_pages);
+            let left = cfg.n_layer_phys.saturating_sub(first_host(&d));
+            if left < host_layers {
+                notes.push(format!(
+                    "a 3-bit copy ({}, some loss of quality) would {}: `ocak shrink` makes one",
+                    fmt_gib(small.file_len()),
+                    if left == 0 {
+                        "fit in VRAM".to_string()
+                    } else {
+                        "leave less of it in system RAM".to_string()
+                    }
+                ));
+            }
+        }
     }
     if free_vram.is_none() && gpu {
         notes.push("free VRAM unknown: the estimate assumes everything fits".into());
@@ -220,6 +429,9 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
         max_fit_ctx: widest.max_ctx,
         moe_layers: moe,
         host_expert_layers: if moe > 0 { plan.n_cpu_moe.min(moe) } else { 0 },
+        dense_layers: if cfg.moe.is_none() { cfg.n_layer_phys } else { 0 },
+        host_layers,
+        cpu_ffn_bytes,
         vram_weight_bytes: vram_weights,
         kv_bytes: plan.kv_bytes + plan.fixed_kv_bytes,
         kv_format: plan.kv_format,
@@ -233,6 +445,38 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Muse Glimmer 30B Q4_K with the rates of a Ryzen 5 5600 and PCIe 4.0 x16, where sweeps gave 12.2 tok/s with 1536 of
+    /// 5120 neurons on the GPU (12.0 with 1280, 11.7 with 1792) against 6.8 with whole layers in host memory.
+    #[test]
+    fn cpu_split_balances_gpu_and_cpu() {
+        let gib = |x: f64| (x * (1u64 << 30) as f64) as u64;
+        let d = DenseLayout {
+            fixed: gib(0.705),
+            layers: vec![gib(0.254); 52],
+            ffn: vec![gib(0.209); 52],
+            kv: 0,
+            n_layer: 52,
+        };
+        let pc = Rates { cpu: 43e9, pcie: 28e9 };
+        let run = |free: f64, r: Rates, force: bool| d.cpu_split(gib(free), gib(0.7), 19968, r, force);
+        let s = run(11.85, pc, false).unwrap();
+        assert!((4864..=5632).contains(&s.host) && (1024..=1792).contains(&s.pcie), "{s:?}");
+        assert_eq!(run(20.0, pc, false), None, "fits");
+        assert_eq!(run(3.0, pc, false), None, "attention alone does not fit");
+        // A very slow CPU is no help; a slow bus makes the split worth it even for a slow CPU.
+        let slow = Rates { cpu: 3e9, pcie: 28e9 };
+        assert_eq!(run(11.85, slow, false), None);
+        assert!(run(11.85, slow, true).is_some());
+        assert!(run(11.85, Rates { cpu: 15e9, pcie: 7e9 }, false).is_some());
+        for free in 70..120 {
+            for r in [pc, slow] {
+                if let Some(s) = run(free as f64 / 10.0, r, true) {
+                    assert!(s.pcie < s.host && s.host < 19968 && s.host % 256 == 0 && s.pcie % 256 == 0, "{s:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn released_memory_goes_to_vram_then_host() {
         let f = FreeMem {
@@ -240,6 +484,7 @@ mod tests {
             host: Some(20),
             gtt: None,
             uma: false,
+            shared: false,
         };
         let r = f.released(15, 11);
         assert_eq!((r.vram, r.host, r.gtt), (Some(11), Some(26), None));
@@ -268,6 +513,7 @@ mod tests {
                         host: Some(32 << 30),
                         gtt: Some(16 << 30),
                         uma: false,
+                        shared: false,
                     };
                     assess(g, backend, 32768, free).map(|r| serde_json::to_string(&r).unwrap())
                 };

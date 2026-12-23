@@ -253,6 +253,27 @@ fn main() {
             "shaders/attention_prefill.comp",
             &["-DHDMAX=512", "-DQREG", "-DLR=32u", "-DR=16u", "-DBK=4u"],
         ),
+        // AMD without the mixed-float dot: packed fp16 multiply-adds (see `pack16_spv!` in pipelines.rs).
+        (
+            "attention_prefill_128_p16",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=128", "-DPACK16"],
+        ),
+        (
+            "attention_prefill_128q_p16",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=128", "-DQREG", "-DLR=4u", "-DR=256u", "-DBK=8u", "-DPACK16"],
+        ),
+        (
+            "attention_prefill_256q_p16",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DQREG", "-DR=128u", "-DBK=4u", "-DPACK16"],
+        ),
+        (
+            "attention_prefill_512q_p16",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=512", "-DQREG", "-DLR=16u", "-DR=64u", "-DBK=4u", "-DPACK16"],
+        ),
         ("quant_q8", "shaders/quant_q8.comp", &[]),
         ("quant_swiglu_q8", "shaders/quant_swiglu_q8.comp", &[]),
         ("mla_attn_prefill_f2", "shaders/mla_attn_prefill_f2.comp", &["-DFDOT2"]),
@@ -454,6 +475,10 @@ fn main() {
         "attention_prefill_512q",
         "attention_prefill_256ql",
         "attention_prefill_512ql",
+        "attention_prefill_128_p16",
+        "attention_prefill_128q_p16",
+        "attention_prefill_256q_p16",
+        "attention_prefill_512q_p16",
         "attention_prefill_512q_f2",
         "attention_prefill_128_f2",
         "attention_prefill_256_f2",
@@ -541,6 +566,13 @@ fn main() {
             src.to_string(),
             vec![format!("-D{def}"), gdef.to_string()],
         ));
+        if kind < 2 && !matches!(name, "f16" | "f32" | "bf16") {
+            jobs.push((
+                format!("{prefix}_{name}_p16"),
+                src.to_string(),
+                vec![format!("-D{def}"), gdef.to_string(), "-DPACK16".to_string()],
+            ));
+        }
     }
 
     let compiler = if has_glslc {

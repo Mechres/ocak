@@ -271,6 +271,11 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
+    /// Whether the GPU is still busy with what the last `split` submitted.
+    pub fn split_running(&self) -> Result<bool, VkError> {
+        Ok(self.exec.split_pending && unsafe { !self.ctx.device.get_fence_status(self.exec.alt_fence)? })
+    }
+
     /// Whether `split` really submits (not while profiling, nor without push descriptors).
     pub fn can_split(&self) -> bool {
         self.exec.qpool == vk::QueryPool::null() && self.ctx.push_desc.is_some()

@@ -335,10 +335,7 @@ fn render(out: &mut String, addr: &str, v: &Value, h: &History, now: Instant, w:
             }
             rows
         } else {
-            vec![
-                ("VRAM", f("vram_used_bytes"), v_tot),
-                ("GTT ", f("gtt_used_bytes"), g_tot),
-            ]
+            vec![("VRAM", f("vram_used_bytes"), v_tot), ("GTT ", f("gtt_used_bytes"), g_tot)]
         };
         for (label, used, total) in bars {
             let frac = used / total.max(1.0);

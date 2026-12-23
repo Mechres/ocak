@@ -168,12 +168,12 @@ pub(crate) fn deltanet_chunk() -> bool {
 }
 
 /// Split-K target workgroup count for small-m tiled matmuls (env `OCAK_QMM_SPLITK`).
-/// Discrete GPUs (32–80 CUs) default to 160 / 384; integrated GPUs (typically 7–16 CUs) use
+/// Discrete GPUs (32–80 CUs) default to 160 / 384; AMD APUs (2-16 CUs) use
 /// smaller targets (48 / 96) to avoid over-splitting and `sum_splits` overhead.
-pub(crate) fn qmm_splitk_target(kblocks: u32, integrated: bool) -> u32 {
+pub(crate) fn qmm_splitk_target(kblocks: u32, amd_apu: bool) -> u32 {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let env = *V.get_or_init(|| std::env::var("OCAK_QMM_SPLITK").ok().and_then(|s| s.parse().ok()));
-    env.unwrap_or(match (integrated, kblocks >= 128) {
+    env.unwrap_or(match (amd_apu, kblocks >= 128) {
         (true, true) => 96,
         (true, false) => 48,
         (false, true) => 384,
@@ -200,36 +200,33 @@ pub(crate) fn use_qmm_tn16(vendor_id: u32, device_name: &str) -> bool {
     .any(|p| up.contains(p))
 }
 
-/// Whether to use the integer-dot prefill matmul (`qmm_q8`) by default for this device.
-/// AMD GCN 5 / Vega APUs (`RENOIR`, `CEZANNE`, `RAVEN`, `PICASSO`, `LUCIENNE`, `BARCELO`) lack
-/// hardware `sdot4` int8 dot-product instructions (RADV emulates them in software) but have 2x-rate
-/// packed FP16 (`v_pk_fma_f16`), so FP16 tiled prefill (`qmm_tiled`) is ~45-50% faster while decode
-/// still keeps `qmv_int8`. Explicit `OCAK_MMQ=0|1` always overrides this.
-pub(crate) fn use_mmq_prefill(vendor_id: u32, device_name: &str, integrated: bool) -> bool {
+/// Whether to use the integer-dot prefill matmul (`qmm_q8`) by default for this device. AMD APUs before RDNA2 (GCN 5 /
+/// Vega) have no int8 dot product (drivers emulate it) but packed fp16 at twice the rate, so the fp16 tiles are ~45-50 %
+/// faster there; decode keeps `qmv_int8`. `OCAK_MMQ=0|1` overrides this.
+pub(crate) fn use_mmq_prefill(vendor_id: u32, integrated: bool, int8_dot: bool) -> bool {
     if let Ok(v) = std::env::var("OCAK_MMQ") {
         return v != "0";
     }
-    use_mmq_prefill_default(vendor_id, device_name, integrated)
+    use_mmq_prefill_default(vendor_id, integrated, int8_dot)
 }
 
-fn use_mmq_prefill_default(vendor_id: u32, device_name: &str, integrated: bool) -> bool {
-    if vendor_id == 0x1002 && integrated {
-        let up = device_name.to_ascii_uppercase();
-        if ["RENOIR", "CEZANNE", "RAVEN", "PICASSO", "LUCIENNE", "BARCELO", "VEGA"]
-            .iter()
-            .any(|p| up.contains(p))
-        {
-            return false;
-        }
-    }
-    true
+fn use_mmq_prefill_default(vendor_id: u32, integrated: bool, int8_dot: bool) -> bool {
+    vendor_id != 0x1002 || !integrated || int8_dot
 }
 
 /// Smallest batch that uses the tiled prefill matmul (env `OCAK_QMMT_MIN`, default 9 = `qmv_q8` `MAXB + 1`).
 pub(crate) fn qmmt_min_batch(vendor_id: u32, integrated: bool) -> u32 {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     V.get_or_init(|| std::env::var("OCAK_QMMT_MIN").ok().and_then(|s| s.parse().ok()))
-        .unwrap_or(qmmt_default(vendor_id, integrated))
+        .unwrap_or_else(|| if qmm_any_width() { 9 } else { qmmt_default(vendor_id, integrated) })
+}
+
+/// `OCAK_VK_QMM_ANY_WIDTH=1`: on GPUs whose pipelines are pinned to 32 lanes (Intel), leave the tiled matmuls to the driver
+/// and use them from 9 tokens up. At 32 lanes Mesa's compiler spills registers 900-1000 times in the dense int8 ones for
+/// Iris Xe, at the 8 lanes it picks itself 0-46 times, with 6-10x fewer estimated cycles for the same work.
+pub(crate) fn qmm_any_width() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_VK_QMM_ANY_WIDTH").is_ok_and(|v| v == "1"))
 }
 
 /// Intel's integrated GPUs never use the tiled matmuls: on an Iris Xe the matvecs are 2.9x / 2.3x / 2.9x as fast for 35 /
@@ -253,19 +250,17 @@ mod tests {
     }
 
     #[test]
-    fn splitk_target_scales_down_on_integrated_gpus() {
+    fn splitk_target_scales_down_on_amd_apus() {
         assert!(super::qmm_splitk_target(64, true) < super::qmm_splitk_target(64, false));
         assert!(super::qmm_splitk_target(256, true) < super::qmm_splitk_target(256, false));
     }
 
     #[test]
-    fn mmq_prefill_disabled_only_on_gcn5_vega_apus() {
-        assert!(!super::use_mmq_prefill_default(0x1002, "AMD Radeon Graphics (RADV RENOIR)", true));
-        assert!(!super::use_mmq_prefill_default(0x1002, "AMD Radeon Graphics (RADV CEZANNE)", true));
-        assert!(!super::use_mmq_prefill_default(0x1002, "AMD Radeon Vega 8 Graphics (RADV RAVEN)", true));
-        assert!(super::use_mmq_prefill_default(0x1002, "AMD Radeon RX 6700 XT (RADV NAVI22)", false));
-        assert!(super::use_mmq_prefill_default(0x1002, "AMD Radeon 780M (RADV PHOENIX)", true));
-        assert!(super::use_mmq_prefill_default(0x10de, "NVIDIA GeForce RTX 3080 Ti", false));
-        assert!(super::use_mmq_prefill_default(0x8086, "Intel(R) Iris(R) Xe Graphics", true));
+    fn mmq_prefill_disabled_only_on_amd_apus_without_int8_dot() {
+        assert!(!super::use_mmq_prefill_default(0x1002, true, false));
+        assert!(super::use_mmq_prefill_default(0x1002, true, true));
+        assert!(super::use_mmq_prefill_default(0x1002, false, false));
+        assert!(super::use_mmq_prefill_default(0x8086, true, false));
+        assert!(super::use_mmq_prefill_default(0x10de, false, true));
     }
 }

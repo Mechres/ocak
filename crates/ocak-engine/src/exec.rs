@@ -320,6 +320,9 @@ pub trait Executor: Send {
     )> {
         None
     }
+    /// Also collect layer taps (`take_layer_taps`) in single-token `forward` steps, so a drafter can follow steps it does
+    /// not draft for.
+    fn set_tap_steps(&mut self, _on: bool) {}
     /// Optional shared Vulkan context + token_embd + lm_head weights for DFlash speculative drafting.
     #[cfg(feature = "vulkan")]
     fn dflash_gpu_shared(

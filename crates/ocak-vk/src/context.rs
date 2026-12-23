@@ -588,7 +588,13 @@ impl VkContext {
                 chosen.info.vram_bytes,
             );
             let use_tn16 = crate::select::use_qmm_tn16(vendor_id, &device_name);
-            let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, &device_name, !chosen.info.discrete);
+            let int8_dot = {
+                let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
+                instance.get_physical_device_properties2(phys, &mut props2);
+                p13.integer_dot_product4x8_bit_packed_signed_accelerated != 0
+            };
+            let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
             // Integrated GPUs stage from system RAM into system RAM: 16 MiB saves 48 MiB of pinned RAM.
             let staging_size = if light {
@@ -657,6 +663,10 @@ impl VkContext {
                 (p13.min_subgroup_size < 32, allowed, allowed16)
             };
             let sg_policy = match (sg_min_below_32, sg32_allowed) {
+                (true, true) if crate::select::qmm_any_width() => {
+                    eprintln!("ocak: tiled matmuls run at the width the driver picks (OCAK_VK_QMM_ANY_WIDTH)");
+                    Sg32Policy::AllButMatmuls
+                }
                 (true, true) => Sg32Policy::All,
                 (false, true) => Sg32Policy::PrefillMatmuls,
                 (true, false) => {
@@ -757,6 +767,7 @@ impl VkContext {
                 crate::pipelines::AttnQreg::pick(vendor_id),
                 sg_policy,
                 use_tn16,
+                vendor_id == 0x1002,
                 dn16,
                 dn16_pin,
                 cache,
@@ -946,6 +957,12 @@ impl VkContext {
         unsafe { self.instance.get_physical_device_properties(self._phys).vendor_id }
     }
 
+    /// An AMD integrated GPU. The settings that trade speed for a responsive desktop or were tuned on one (Vega 7) are for
+    /// these only; other integrated GPUs keep the defaults they were measured with.
+    pub fn is_amd_apu(&self) -> bool {
+        self.vendor_id() == 0x1002 && self.is_integrated()
+    }
+
     /// Whether the device is an integrated GPU (its device-local heap is system RAM).
     pub fn is_integrated(&self) -> bool {
         unsafe { self.instance.get_physical_device_properties(self._phys).device_type == vk::PhysicalDeviceType::INTEGRATED_GPU }
@@ -984,20 +1001,18 @@ impl VkContext {
     }
 
     /// Allocates a device-local storage buffer and populates it with `data`.
-    /// On integrated GPUs (UMA), writes directly into `DEVICE_LOCAL | HOST_VISIBLE` memory when
+    /// On AMD APUs, writes directly into `DEVICE_LOCAL | HOST_VISIBLE` memory when
     /// available (skipping the staging buffer + DMA copy); otherwise falls back to `upload_async`.
     pub fn create_device_buffer_from_slice(self: &Arc<Self>, data: &[u8]) -> Result<Buffer, VkError> {
         let size = (data.len() as u64).max(16);
-        if self.is_integrated() {
+        if self.is_amd_apu() {
             let direct = unsafe {
                 alloc_raw_buffer(
                     &self.device,
                     &self.mem_props,
                     size,
                     vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-                    vk::MemoryPropertyFlags::DEVICE_LOCAL
-                        | vk::MemoryPropertyFlags::HOST_VISIBLE
-                        | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                     &self.share_families,
                 )
             };
@@ -1068,6 +1083,34 @@ impl VkContext {
             self.device.unmap_memory(mem);
             Ok(buffer)
         }
+    }
+
+    /// A host-memory buffer the CPU reads and writes at full speed (cached) while the GPU uses it too, mapped for its
+    /// whole life.
+    pub fn create_shared_buffer(self: &Arc<Self>, bytes: u64) -> Result<SharedBuffer, VkError> {
+        let size = bytes.max(16);
+        let (buf, mem) = unsafe {
+            alloc_raw_buffer(
+                &self.device,
+                &self.mem_props,
+                size,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+                &self.share_families,
+            )?
+        };
+        let buffer = Buffer {
+            ctx: Arc::clone(self),
+            buf,
+            mem,
+            size,
+        };
+        let ptr = unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? } as *mut u8;
+        Ok(SharedBuffer {
+            buf: Arc::new(buffer),
+            ptr,
+            len: size as usize,
+        })
     }
 
     /// Wait for pipelined uploads still in flight (they use the staging buffer).

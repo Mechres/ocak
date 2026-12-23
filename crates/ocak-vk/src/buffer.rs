@@ -74,6 +74,35 @@ impl Buffer {
     }
 }
 
+/// See `VkContext::create_shared_buffer`. Whoever uses `bytes` / `bytes_mut` makes sure the GPU is not writing (or, for
+/// `bytes_mut`, using) that memory at the time.
+pub struct SharedBuffer {
+    pub buf: Arc<Buffer>,
+    pub(crate) ptr: *mut u8,
+    pub(crate) len: usize,
+}
+
+// SAFETY: the mapping lives as long as `buf` and is plain memory; access is coordinated by the callers.
+unsafe impl Send for SharedBuffer {}
+unsafe impl Sync for SharedBuffer {}
+
+impl SharedBuffer {
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: mapped for `len` bytes while `buf` lives.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+    /// The 32-bit word at `off`, read afresh (the GPU may be writing it).
+    pub fn word(&self, off: usize) -> u32 {
+        assert!(off + 4 <= self.len && off.is_multiple_of(4));
+        // SAFETY: in range and aligned; AtomicU32 has u32's layout.
+        unsafe { &*(self.ptr.add(off) as *const std::sync::atomic::AtomicU32) }.load(Ordering::Acquire)
+    }
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above, and `&mut self` keeps other CPU users out.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
         // An `upload_async` copy into this buffer may still be in flight (e.g. a model load that

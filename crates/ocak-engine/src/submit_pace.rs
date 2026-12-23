@@ -6,12 +6,12 @@ use std::time::Duration;
 
 /// Aimed at per submission; the prediction may be off by a few times before the driver's limit is reached.
 const TARGET_NS: f64 = 400e6;
-/// Shorter target on integrated GPUs driving the desktop compositor directly (keeps Wayland/X11 responsive).
+/// Shorter target on AMD APUs, which also draw the desktop (keeps Wayland/X11 responsive).
 const TARGET_NS_IGPU: f64 = 150e6;
 /// A single layer may take this long before the batch itself is cut. Kept high because another batch size can change
 /// the rounding of the results.
 const LAYER_MAX_NS: f64 = 1000e6;
-/// Lower per-layer cap on integrated GPUs so a single heavy prefill layer does not stall the desktop.
+/// Lower per-layer cap on AMD APUs so a single heavy prefill layer does not stall the desktop.
 const LAYER_MAX_NS_IGPU: f64 = 250e6;
 /// Work of a row besides attention, in keys. On the low side: too low only makes the submissions at larger depths
 /// shorter than needed.
@@ -36,13 +36,13 @@ impl SubmitPacer {
         Self::for_device(max_layers, false)
     }
 
-    pub(crate) fn for_device(max_layers: usize, integrated: bool) -> Self {
+    pub(crate) fn for_device(max_layers: usize, amd_apu: bool) -> Self {
         Self {
             ns: Cell::new(START_NS),
             measured: Cell::new(false),
             max_layers,
-            target_ns: if integrated { TARGET_NS_IGPU } else { TARGET_NS },
-            layer_max_ns: if integrated { LAYER_MAX_NS_IGPU } else { LAYER_MAX_NS },
+            target_ns: if amd_apu { TARGET_NS_IGPU } else { TARGET_NS },
+            layer_max_ns: if amd_apu { LAYER_MAX_NS_IGPU } else { LAYER_MAX_NS },
         }
     }
 
@@ -130,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn integrated_gpu_uses_shorter_submissions() {
+    fn amd_apu_uses_shorter_submissions() {
         let disc = SubmitPacer::for_device(8, false);
         let igpu = SubmitPacer::for_device(8, true);
         disc.record(1, 512, 2048, Duration::from_millis(50));

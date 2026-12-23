@@ -11,7 +11,8 @@ void main() {
     if (i >= pc.n) return;
     float v = y[pc.y_off + i] + b[i % pc.m];
     if (pc.act == 1u) {
-        v = 0.5 * v * (1.0 + tanh(0.7978845608 * v * (1.0 + 0.044715 * v * v)));
+        // Clamped: some drivers (AMD on Windows) compute tanh from exp(x) and give NaN once that overflows, past 88.
+        v = 0.5 * v * (1.0 + tanh(clamp(0.7978845608 * v * (1.0 + 0.044715 * v * v), -20.0, 20.0)));
     } else if (pc.act == 2u) {
         float z = v * 0.70710678;
         float a = abs(z);

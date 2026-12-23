@@ -471,7 +471,7 @@ impl NemotronHVkExec {
             });
         }
 
-        let integrated = ctx.is_integrated();
+        let apu = ctx.is_amd_apu();
         let mut exec = Self {
             g,
             ctx,
@@ -481,8 +481,8 @@ impl NemotronHVkExec {
             max_ctx,
             pb,
             split_layers,
-            pacer: crate::submit_pace::SubmitPacer::for_device(split_layers, integrated),
-            attn_pacer: crate::submit_pace::SubmitPacer::for_device(1, integrated),
+            pacer: crate::submit_pace::SubmitPacer::for_device(split_layers, apu),
+            attn_pacer: crate::submit_pace::SubmitPacer::for_device(1, apu),
             decode_split,
             tok_embd,
             output_norm,

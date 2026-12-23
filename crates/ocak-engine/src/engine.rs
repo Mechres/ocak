@@ -757,8 +757,12 @@ impl NativeEngine {
     pub fn slots_only_when_concurrent(&self) -> bool {
         static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let solo = *SOLO.get_or_init(|| !matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("0" | "false")));
-        // A draft model also lives on the single-request path (speculation only exists in `generate`).
-        (self.cfg.is_hybrid || self.draft.is_some()) && solo
+        // A draft model or a DFlash drafter also lives on the single-request path (they only exist in `generate`).
+        #[cfg(feature = "vulkan")]
+        let drafter = self.draft.is_some() || self.dflash.is_some();
+        #[cfg(not(feature = "vulkan"))]
+        let drafter = self.draft.is_some();
+        (self.cfg.is_hybrid || drafter) && solo
     }
 
     pub fn backend_name(&self) -> &str {
@@ -1479,6 +1483,11 @@ impl NativeEngine {
         };
         #[cfg(not(feature = "vulkan"))]
         let mut use_dflash = false;
+        self.exec.set_tap_steps(use_dflash);
+        #[cfg(feature = "vulkan")]
+        if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
+            df.gate.new_turn();
+        }
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
         let live_stats = Self::live_stats_enabled();
@@ -1731,8 +1740,16 @@ impl NativeEngine {
             // falls through (chain or verify unavailable): the 2-token path reuses it instead of
             // drafting the same pair again at the next slot.
             let mut pre_draft: Option<u32> = None;
-            let lookup_now = use_lookup && !use_mtp && {
-                if lk_cool > 0 {
+            let t_step = Instant::now();
+            // Drafting with DFlash only while it is faster than going without (`DraftGate`).
+            #[cfg(feature = "vulkan")]
+            let dflash_now = use_dflash && self.dflash.as_ref().is_some_and(|d| d.gate.draft_now());
+            #[cfg(not(feature = "vulkan"))]
+            let dflash_now = false;
+            let lookup_now = use_lookup && !use_mtp && (self.prompt_lookup || use_draft || dflash_now) && {
+                if dflash_now {
+                    true
+                } else if lk_cool > 0 {
                     lk_cool -= 1;
                     false
                 } else {
@@ -1744,13 +1761,20 @@ impl NativeEngine {
                 let mut drafts: Vec<u32> = Vec::with_capacity(nd);
                 let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
                 if lookup_now {
-                    let eff_cap = if !use_dflash && !use_draft { lk_k } else { lookup_cap };
+                    let eff_cap = if !dflash_now && !use_draft { lk_k } else { lookup_cap };
                     let k = eff_cap
                         .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
                         .min(self.max_ctx.saturating_sub(tokens.len() + 1));
                     #[cfg(feature = "vulkan")]
-                    if use_dflash {
+                    if dflash_now {
                         if let Some(df) = self.dflash.as_mut() {
+                            // Steps without drafts since the last one: the drafter catches up.
+                            let taps = self.exec.take_layer_taps();
+                            let n = (taps.len() / (df.target_layers().len() * self.cfg.n_embd)).min(pos);
+                            if let Err(e) = df.inject(&taps, &tokens[pos - n..pos], pos - n, n) {
+                                eprintln!("ocak: dflash inject failed ({e}); disabling for this turn");
+                                use_dflash = false;
+                            }
                             let dtemp = if verify_greedy { 0.0 } else { req.sampler.temperature };
                             match df.draft_sampled(next_tok, pos, k, dtemp) {
                                 Ok((d, dists)) => {
@@ -1764,7 +1788,7 @@ impl NativeEngine {
                             }
                         }
                     }
-                    if !use_dflash {
+                    if !dflash_now {
                         drafts = match self.draft.as_mut() {
                             Some(d) => d.draft_tokens(&tokens, k),
                             None => lookup_draft(&tokens, k),
@@ -1899,7 +1923,7 @@ impl NativeEngine {
                             }
                             if lookup_now {
                                 lk_total_accepted += acc;
-                                if !use_dflash {
+                                if !dflash_now {
                                     if acc == 0 {
                                         // A rejected proposal turned a fast decode step into a verify
                                         // step: back off exponentially (4..32 steps) while they keep missing.
@@ -1924,12 +1948,23 @@ impl NativeEngine {
                                 if let Some(df) = self.dflash.as_mut() {
                                     let taps = self.exec.take_layer_taps();
                                     let feat_dim = df.target_layers().len() * self.cfg.n_embd;
-                                    let committed = acc + 1;
-                                    if taps.len() >= committed * feat_dim {
-                                        if let Err(e) = df.inject(&taps[..committed * feat_dim], &vtoks[..committed], pos, committed) {
+                                    // Rows of earlier steps without drafts, then the verified ones, of which the first
+                                    // `acc + 1` stay.
+                                    let rows = taps.len() / feat_dim;
+                                    if let Some(before) = rows.checked_sub(vtoks.len()).map(|n| n.min(pos)) {
+                                        let n = before + acc + 1;
+                                        let mut toks = tokens[pos - before..pos].to_vec();
+                                        toks.extend_from_slice(&vtoks[..acc + 1]);
+                                        if let Err(e) = df.inject(&taps[..n * feat_dim], &toks, pos - before, n) {
                                             eprintln!("ocak: dflash inject failed ({e}); disabling");
                                             use_dflash = false;
                                         }
+                                    }
+                                    let secs = t_step.elapsed().as_secs_f64();
+                                    if dflash_now {
+                                        df.gate.drafted_step(secs, acc + 1);
+                                    } else {
+                                        df.gate.plain_step(secs, acc + 1);
                                     }
                                 }
                             }
@@ -2170,6 +2205,10 @@ impl NativeEngine {
                 })? {
                     eval_len = pos + 1;
                     forced_tok = Some(tok);
+                    #[cfg(feature = "vulkan")]
+                    if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
+                        df.gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
+                    }
                     continue;
                 }
             }
@@ -2187,11 +2226,29 @@ impl NativeEngine {
             }
             eval_len = pos + 1;
             logits_buf.copy_from_slice(self.exec.logits());
+            #[cfg(feature = "vulkan")]
+            if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
+                df.gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
+            }
             if use_mtp {
                 hidden_buf.clear();
                 hidden_buf.extend_from_slice(self.exec.mtp_hidden());
             }
         }
+
+        // The last steps went without drafts: the drafter gets them now, or it could not reuse this prefix next turn.
+        #[cfg(feature = "vulkan")]
+        if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
+            let taps = self.exec.take_layer_taps();
+            let n = (taps.len() / (df.target_layers().len() * self.cfg.n_embd)).min(eval_len);
+            // `tokens` lacks an accepted end-of-turn token that `eval_len` counts; no rows are left then.
+            if let Some(toks) = tokens.get(eval_len - n..eval_len) {
+                if let Err(e) = df.inject(&taps, toks, eval_len - n, n) {
+                    eprintln!("ocak: dflash inject failed ({e})");
+                }
+            }
+        }
+        self.exec.set_tap_steps(false);
 
         // Text still held by the detokenizer (incomplete UTF-8) or the stop filter (a possible
         // stop-sequence start) is released unless a stop sequence ended the generation.
@@ -5988,6 +6045,87 @@ mod tests {
         while !eng.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
         for (s, w) in slots.into_iter().zip(&want) {
             assert_eq!(&eng.close_slot(s).tokens, w, "slot differs from solo decoding");
+        }
+    }
+
+    /// A dense model with part of every FFN on the CPU (`fit::CpuSplit`) must give the text it gives from VRAM: alone,
+    /// with prompt-lookup drafts and in slots, where the GPU reads the host-memory part. One model per decode path (Gemma 4
+    /// steps through the batched one). Skips absent models.
+    #[test]
+    fn cpu_split_matches_vram() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::fit::CpuSplit;
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mk = |p: &str| GenRequest {
+            prompt: p.to_string().into(),
+            parse_special: true,
+            max_tokens: 20,
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        // Continuations without close calls, which the rounding of another kernel could tip over.
+        let prompts = [
+            "Counting: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,",
+            "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta",
+            "Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday, Monday, Tuesday,",
+        ];
+        for (name, split) in [
+            ("Qwen3-1.7B-Q4_K_M.gguf", CpuSplit { host: 2560, pcie: 768 }),
+            ("Qwen3-1.7B-Q4_K_M.gguf", CpuSplit { host: 256, pcie: 0 }),
+            ("gemma-4-E4B-it-Q4_K_M.gguf", CpuSplit { host: 3072, pcie: 1024 }),
+        ] {
+            let model = format!("{home}/models/{name}");
+            if !std::path::Path::new(&model).exists() {
+                eprintln!("skipping: {model} not found");
+                continue;
+            }
+            let load = |split: Option<CpuSplit>| {
+                crate::vk_exec::TEST_CPU_SPLIT.set(split);
+                let e = NativeEngine::load(
+                    &model,
+                    EngineOptions {
+                        backend: BackendKind::Vulkan,
+                        max_ctx: 2048,
+                        kv_pages: 192,
+                    },
+                );
+                crate::vk_exec::TEST_CPU_SPLIT.set(None);
+                e.unwrap()
+            };
+            let solo = |eng: &mut NativeEngine| -> Vec<Vec<u32>> {
+                prompts
+                    .iter()
+                    .map(|p| {
+                        eng.clear_kv();
+                        eng.generate(&mk(p), |_, _| true).unwrap().tokens
+                    })
+                    .collect()
+            };
+            let mut eng = load(None);
+            eng.set_prompt_lookup(false);
+            let want = solo(&mut eng);
+            drop(eng);
+            let mut eng = load(Some(split));
+            for lookup in [false, true] {
+                eng.set_prompt_lookup(lookup);
+                assert_eq!(solo(&mut eng), want, "{name} {split:?} lookup={lookup}");
+            }
+            eng.clear_kv();
+            let mut slots: Vec<_> = prompts.iter().map(|p| eng.open_slot(mk(p)).unwrap()).collect();
+            while !eng.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
+            for (s, w) in slots.into_iter().zip(&want) {
+                assert_eq!(&eng.close_slot(s).tokens, w, "{name} {split:?} slot");
+            }
         }
     }
 
