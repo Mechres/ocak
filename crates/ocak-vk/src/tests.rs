@@ -3996,3 +3996,20 @@ fn vk_attention_bidir_matches_cpu() {
         }
     }
 }
+
+/// A driver may compute tanh from exp(x), which overflows past 88 and gives NaN (AMD on Windows). Activations reach that, so
+/// their shaders clamp the argument. Attention scores and the gates listed here stay far below it.
+#[test]
+fn activation_tanh_arguments_are_clamped() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders");
+    for f in std::fs::read_dir(dir).unwrap().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".comp") || name.contains("att") || name == "inkling_ctrl.comp" {
+            continue;
+        }
+        let src = std::fs::read_to_string(f.path()).unwrap();
+        for line in src.lines().map(|l| l.split("//").next().unwrap_or("")) {
+            assert_eq!(line.matches("tanh(").count(), line.matches("tanh(clamp(").count(), "{name}: {line}");
+        }
+    }
+}
