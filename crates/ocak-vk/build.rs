@@ -256,29 +256,31 @@ fn main() {
         ("quant_q8", "shaders/quant_q8.comp", &[]),
         ("quant_swiglu_q8", "shaders/quant_swiglu_q8.comp", &[]),
         ("mla_attn_prefill_f2", "shaders/mla_attn_prefill_f2.comp", &["-DFDOT2"]),
-        // Without the mixed-float dot, and with fewer registers (_l), as attention_prefill above: 7.4 / 8.8 / 10.1 ms per
-        // call (4k + 512 tokens, RX 6700 XT; the absorbed kernel took GLM-4.7-Flash into the GPU watchdog at 12k tokens).
+        // Without the mixed-float dot, and with fewer registers (_l), as attention_prefill above. ms per call (4k + 512
+        // tokens, RX 6700 XT) of _f2 / plain / _l: 6.2 / 7.9 / 8.3 for 128-wide values, 5.9 / 7.7 / 8.2 for 256 (the absorbed
+        // kernel took GLM-4.7-Flash into the GPU watchdog at 12k tokens). One row per lane: pairs (RPL = 2) take 7.2 / 9.6.
+        // Sensitive to spills: 256 with BK = 16 at LR = 4, R = 64 takes 10.0.
         ("mla_mha_prefill_f2", "shaders/mla_mha_prefill.comp", &["-DFDOT2"]),
-        ("mla_mha_prefill", "shaders/mla_mha_prefill.comp", &[]),
+        ("mla_mha_prefill", "shaders/mla_mha_prefill.comp", &["-DLR=8u", "-DBK=16u"]),
         (
             "mla_mha_prefill_l",
             "shaders/mla_mha_prefill.comp",
-            &["-DLR=16u", "-DR=32u", "-DBK=8u"],
+            &["-DLR=8u", "-DBK=8u", "-DR=32u"],
         ),
         (
             "mla_mha_prefill_256_f2",
             "shaders/mla_mha_prefill.comp",
-            &["-DFDOT2", "-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DBK=8u"],
+            &["-DFDOT2", "-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DBK=8u", "-DLR=4u", "-DR=128u"],
         ),
         (
             "mla_mha_prefill_256",
             "shaders/mla_mha_prefill.comp",
-            &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DBK=8u"],
+            &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DLR=4u", "-DBK=8u", "-DR=128u"],
         ),
         (
             "mla_mha_prefill_256_l",
             "shaders/mla_mha_prefill.comp",
-            &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DBK=8u", "-DLR=16u", "-DR=32u"],
+            &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DLR=8u", "-DBK=8u", "-DR=32u"],
         ),
         ("attn_sparse_f2", "shaders/attn_sparse.comp", &["-DFDOT2"]),
         ("inkling_attn_prefill_f2", "shaders/inkling_attn_prefill.comp", &["-DFDOT2"]),

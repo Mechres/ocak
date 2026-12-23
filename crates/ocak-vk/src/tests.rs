@@ -1015,8 +1015,13 @@ fn vk_mla_mha_prefill_bench() {
     if !c.begin().has_mla_mha_prefill() {
         return;
     }
+    mla_mha_prefill_bench_case(&c, 32, 128, 128);
+    mla_mha_prefill_bench_case(&c, 20, 192, 256);
+}
+
+fn mla_mha_prefill_bench_case(c: &Arc<VkContext>, nh: usize, nope: usize, vdim: usize) {
     let mut rng = Lcg(31337);
-    let (nh, pos, batch, range) = (32usize, 4096usize, 512usize, 4096usize);
+    let (pos, batch, range) = (4096usize, 512usize, 4096usize);
     let n_keys = pos + batch;
     let kv: Vec<u32> = (0..n_keys * 288)
         .map(|_| (f16::from_f32(rng.f()).to_bits() as u32) | ((f16::from_f32(rng.f()).to_bits() as u32) << 16))
@@ -1028,10 +1033,10 @@ fn vk_mla_mha_prefill_bench() {
     };
     let bkv = c.create_device_buffer((kv.len() * 4) as u64).unwrap();
     c.upload(&bkv, 0, bytemuck::cast_slice(&kv)).unwrap();
-    let bqf = up(&(0..batch * nh * 192).map(|_| rng.f() * 2.0).collect::<Vec<_>>());
-    let bk = up(&(0..range * nh * 128).map(|_| rng.f()).collect::<Vec<_>>());
-    let bv = up(&(0..range * nh * 128).map(|_| rng.f()).collect::<Vec<_>>());
-    let bo = c.create_device_buffer((batch * nh * 128 * 4) as u64).unwrap();
+    let bqf = up(&(0..batch * nh * (nope + 64)).map(|_| rng.f() * 2.0).collect::<Vec<_>>());
+    let bk = up(&(0..range * nh * nope).map(|_| rng.f()).collect::<Vec<_>>());
+    let bv = up(&(0..range * nh * vdim).map(|_| rng.f()).collect::<Vec<_>>());
+    let bo = c.create_device_buffer((batch * nh * vdim * 4) as u64).unwrap();
     let bml = c.create_device_buffer((batch * nh * 2 * 4) as u64).unwrap();
     let run = |iters: usize| {
         let mut rec = c.begin();
@@ -1039,7 +1044,13 @@ fn vk_mla_mha_prefill_bench() {
             let mut k_lo = 0;
             while k_lo < n_keys {
                 let n = range.min(n_keys - k_lo);
-                rec.mla_mha_prefill(
+                let run = if vdim == 256 {
+                    crate::Recorder::mla_mha_prefill_256
+                } else {
+                    crate::Recorder::mla_mha_prefill
+                };
+                run(
+                    &mut rec,
                     &bqf,
                     &bkv,
                     &bk,
@@ -1067,7 +1078,7 @@ fn vk_mla_mha_prefill_bench() {
     let t0 = std::time::Instant::now();
     run(iters);
     let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
-    println!("mla_mha_prefill (pos={pos}, batch={batch}, nh={nh}, ranges of {range}): {ms:.3} ms/call");
+    println!("mla_mha_prefill {nope}/{vdim} (pos={pos}, batch={batch}, nh={nh}, ranges of {range}): {ms:.3} ms/call");
 }
 
 /// Softmax router with renormalized top-k weights (Qwen3-MoE), batch of 3 tokens, against a CPU reference.

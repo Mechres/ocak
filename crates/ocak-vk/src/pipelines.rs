@@ -1047,13 +1047,13 @@ impl Pipelines {
                     _ if has_mixed_dot => Some((
                         &include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_256_f2.spv"))[..],
                         "mla_mha_prefill_256_f2",
-                        64,
+                        128,
                     )),
                     AttnQreg::Off => None,
                     AttnQreg::Full => Some((
                         &include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_256.spv"))[..],
                         "mla_mha_prefill_256",
-                        64,
+                        128,
                     )),
                     AttnQreg::Light => Some((
                         &include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_256_l.spv"))[..],
