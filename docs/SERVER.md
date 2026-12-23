@@ -261,7 +261,8 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
 
 ## Power management
 
-After `--sleep-idle-seconds` (default 120) without requests the model is unloaded and the Vulkan
+After `--sleep-idle-seconds` (default 120; capped at 30 s on Linux laptops running on battery
+power) without requests the model is unloaded and the Vulkan
 device destroyed, which lets the RX 6700 XT return to ~29 W idle instead of staying clocked up
 (about 54 W). The next request reloads the model, mostly from the page cache (a few hundred
 milliseconds for small models). A model that is still generating is never unloaded.

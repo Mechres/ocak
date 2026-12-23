@@ -7,7 +7,7 @@ Target hardware used for development & measurement:
 ## Already landed on `feat/apu-unified-memory`
 - [x] Proportional `host_kv_budget()`, KV-aware APU layer reserve, live UMA `VramGovernor`, UMA total-RAM check in `ocak assess`
 - [x] Skip RAM→RAM MoE `expert_cache` & `moe_stage` on UMA; 16 MiB iGPU staging; scaled split-K targets
-- [x] Shorter `SubmitPacer` targets (80 ms / 250 ms) on integrated GPUs for compositor smoothness
+- [x] Shorter `SubmitPacer` targets (150 ms / 250 ms; initially 80 ms, raised in `1b8d5db`) on integrated GPUs for compositor smoothness
 - [x] Auto `hq4` KV default on `<= 16 GiB` UMA (`2.6 → 1.4 GiB` for 32k context on Qwen3-4B)
 - [x] Unified APU memory in Web UI & `ocak top`, battery-aware 30 s idle sleep
 - [x] Decoupled FP16 tiled prefill on GCN 5 / Vega APUs while keeping int8 decode (`70.9 → 109.9 tok/s` prefill, `11.0 tok/s` decode on Qwen3-4B Q4_K_M)
@@ -32,7 +32,7 @@ Target hardware used for development & measurement:
 ## Head-to-Head vs `llama.cpp` (Vulkan, Vega 7 APU)
 
 Measured on **2026-12-23** on AMD Ryzen 5 5500U / Radeon Vega 7 (`RADV RENOIR`, Mesa 26.3.2, 11 GiB RAM, CachyOS):
-- **`ocak`**: branch `feat/apu-unified-memory` (`2ddba14`), `OCAK_DISABLE_MTP=1 OCAK_PROMPT_LOOKUP=0 ocak bench --prompt-tokens 512 --decode-tokens 128` (auto `hq4` + growable KV + 80 ms iGPU pacing)
+- **`ocak`**: branch `feat/apu-unified-memory` (`1b8d5db`), `OCAK_DISABLE_MTP=1 OCAK_PROMPT_LOOKUP=0 ocak bench --prompt-tokens 512 --decode-tokens 128` (auto `hq4` + growable KV + 150 ms iGPU pacing)
 - **`llama.cpp`**: upstream master (`15dd768`), `-DGGML_VULKAN=ON -DGGML_NATIVE=ON`, `llama-bench -ngl 99 -p 512 -n 128 -r 3`
 
 | Model | Arch | Size | pp512 llama.cpp | pp512 ocak (745 tok) | Δ pp | tg128 llama.cpp | tg128 ocak | Δ tg128 |

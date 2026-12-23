@@ -74,11 +74,14 @@ measured faster at wave32 while the matvecs are faster at RADV's default.
 ## KV cache and prefix reuse
 
 The KV cache is divided into 16-token pages. Dense and hybrid models on Vulkan store K/V as
-8-bit blocks (32 values + one scale) by default, which fits about 1.8× the context of FP16;
-`OCAK_KV_QUANT` also supports `k8v4`, `hk8v4`, `q4`, `hq4`, and `hk4v2` (up to 4× smaller than
-FP16). MLA (Xing) and Inkling keep FP16, and the HIP backend uses FP16 unless `OCAK_HIP_Q8_KV=1`
-or `OCAK_KV_QUANT` selects a quantized layout (`q8`, `k8v4`, `hk8v4`, `q4`, `hq4`, `hk4v2`). With
-`OCAK_KV_GTT=1` the cache lives in system RAM.
+8-bit blocks (32 values + one scale) by default (on `<= 16 GiB` APUs / UMA, `hq4` by default,
+auto-stepping to `hk4v2` when `< 4 GiB` of host RAM is free), which fits about 1.8× the context
+of FP16; `OCAK_KV_QUANT` also supports `k8v4`, `hk8v4`, `q4`, `hq4`, and `hk4v2` (up to 4×
+smaller than FP16). On UMA (or `OCAK_KV_GROW=1`), `VkExec` uses per-layer KV buffers that start
+at 256 pages (4096 tokens) and grow layer-by-layer on demand. MLA (Xing) and Inkling keep FP16,
+and the HIP backend uses FP16 unless `OCAK_HIP_Q8_KV=1` or `OCAK_KV_QUANT` selects a quantized
+layout (`q8`, `k8v4`, `hk8v4`, `q4`, `hq4`, `hk4v2`). With `OCAK_KV_GTT=1` the cache lives in
+system RAM.
 
 A radix tree over 16-token chunks maps prompt prefixes to pages, so a new request that starts
 with an already-processed prefix (the same system prompt, the previous turns of a chat) only
@@ -150,6 +153,7 @@ looped middle layers for VRAM because they run three times per token.
 
 ## Power management
 
-`ocak-sysfs` reads the GPU's sysfs counters. After the idle timeout the server drops the engine,
-which destroys the Vulkan device and lets the GPU clock down; the next request reloads the model
-from the page cache.
+`ocak-sysfs` reads the GPU's sysfs counters and Linux battery state (`/sys/class/power_supply`).
+After the idle timeout (capped at 30 s on battery power) the server drops the engine, which
+destroys the Vulkan device and lets the GPU clock down; the next request reloads the model from
+the page cache.
