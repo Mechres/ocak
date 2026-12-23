@@ -992,6 +992,34 @@ impl VkContext {
         }
     }
 
+    /// A host-memory buffer the CPU reads and writes at full speed (cached) while the GPU uses it too, mapped for its
+    /// whole life.
+    pub fn create_shared_buffer(self: &Arc<Self>, bytes: u64) -> Result<SharedBuffer, VkError> {
+        let size = bytes.max(16);
+        let (buf, mem) = unsafe {
+            alloc_raw_buffer(
+                &self.device,
+                &self.mem_props,
+                size,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+                &self.share_families,
+            )?
+        };
+        let buffer = Buffer {
+            ctx: Arc::clone(self),
+            buf,
+            mem,
+            size,
+        };
+        let ptr = unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? } as *mut u8;
+        Ok(SharedBuffer {
+            buf: Arc::new(buffer),
+            ptr,
+            len: size as usize,
+        })
+    }
+
     /// Wait for pipelined uploads still in flight (they use the staging buffer).
     pub(crate) fn drain_async(&self, exec: &mut ExecState) {
         if exec.split_pending {

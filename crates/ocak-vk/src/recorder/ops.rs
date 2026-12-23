@@ -380,6 +380,32 @@ impl<'a> Recorder<'a> {
 
     /// Transfer-queue copy of `bytes` from src[src_off..] to dst[dst_off..] (byte offsets), with
     /// compute <-> transfer barriers around it.
+    /// Copies `bytes` of `src` to the start of `dst`, which the CPU reads, then writes `seq` to the word at `flag_off`:
+    /// once the CPU sees it (`SharedBuffer::word`), the copy is there, while the GPU goes on with what follows.
+    pub fn copy_and_signal(&mut self, src: &Buffer, dst: &Buffer, bytes: u64, flag_off: u64, seq: u32) {
+        self.copy_buf_region(src, 0, dst, 0, bytes);
+        unsafe {
+            let dev = &self.ctx.device;
+            let bar = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::TRANSFER_WRITE)];
+            for flag in [false, true] {
+                if flag {
+                    dev.cmd_fill_buffer(self.exec.cmd_buf, dst.buf, flag_off, 4, seq);
+                }
+                dev.cmd_pipeline_barrier(
+                    self.exec.cmd_buf,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &bar,
+                    &[],
+                    &[],
+                );
+            }
+        }
+    }
+
     pub fn copy_buf_region(&mut self, src: &Buffer, src_off: u64, dst: &Buffer, dst_off: u64, bytes: u64) {
         if bytes == 0 {
             return; // a zero-size vkCmdCopyBuffer region is invalid (VUID-VkBufferCopy-size-01988)

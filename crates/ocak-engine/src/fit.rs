@@ -20,6 +20,8 @@ pub(crate) struct DenseLayout {
     fixed: u64,
     /// Weights of each layer.
     layers: Vec<u64>,
+    /// The FFN matrices' part of each.
+    ffn: Vec<u64>,
     /// KV cache, as it is allocated.
     kv: u64,
     n_layer: usize,
@@ -28,12 +30,17 @@ pub(crate) struct DenseLayout {
 impl DenseLayout {
     pub(crate) fn new(g: &GgufFile, cfg: &ModelConfig, swa: Option<&crate::swa_pool::SwaPlan>, n_pages: usize) -> Self {
         let mut layers = vec![0; cfg.n_layer_phys];
+        let mut ffn = vec![0; cfg.n_layer_phys];
         let mut fixed = 0;
         for t in &g.tensors {
             match t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
-                Some((i, _)) => {
-                    if let Some(l) = i.parse().ok().and_then(|i: usize| layers.get_mut(i)) {
+                Some((i, name)) => {
+                    let i = i.parse().unwrap_or(usize::MAX);
+                    if let Some(l) = layers.get_mut(i) {
                         *l += t.n_bytes;
+                        if matches!(name, "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight") {
+                            ffn[i] += t.n_bytes;
+                        }
                     }
                 }
                 None if table_in_host(cfg, t) => {}
@@ -58,6 +65,7 @@ impl DenseLayout {
         Self {
             fixed,
             layers,
+            ffn,
             kv,
             n_layer: cfg.n_layer,
         }
@@ -83,6 +91,16 @@ impl DenseLayout {
             left -= b;
         }
         self.n_layer
+    }
+
+    /// How many of the `n_ff` FFN neurons of each of the last `n` layers stay in host memory when everything else is in
+    /// VRAM, in steps of 256; `None` when that is not enough. For `OCAK_CPU_FFN`.
+    pub(crate) fn host_neurons(&self, free: u64, reserve: u64, n: usize, n_ff: usize) -> Option<usize> {
+        let over = (self.fixed + reserve + self.layers.iter().sum::<u64>()).saturating_sub(free);
+        let ffn: u64 = self.ffn.iter().rev().take(n).sum();
+        let steps = (n_ff / 256) as u64;
+        let k = (over * steps).div_ceil(ffn.max(1));
+        (n_ff.is_multiple_of(256) && k <= steps).then_some(k as usize * 256)
     }
 
     /// Weight bytes in VRAM with the layers from `first` on in host memory.

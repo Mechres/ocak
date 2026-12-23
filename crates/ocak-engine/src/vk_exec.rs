@@ -228,7 +228,113 @@ struct VkG4Moe {
     post2: Buffer,
 }
 
+/// The FFN neurons of a dense layer whose weights stay in host memory (`OCAK_CPU_FFN`). During decode the CPU computes them
+/// while the GPU computes the others; for prompts the GPU reads the same buffers.
+struct CpuFfn {
+    neurons: usize,
+    /// gate, up, down
+    w: [ocak_vk::SharedBuffer; 3],
+    ty: [ocak_gguf::GgmlType; 3],
+    gpu: [WeightBuf; 3],
+    /// More neurons in host memory, which the GPU computes in decode as well: it reads them while the CPU works on its
+    /// own. Without that the GPU idles for most of a layer and its clock drops to a fifth.
+    pcie: Option<[WeightBuf; 3]>,
+}
+
+/// What GPU and CPU share for `CpuFfn`, and the CPU's scratch.
+struct CpuFfnIo {
+    /// FFN input, then the sequence number of the layer it belongs to.
+    xn: ocak_vk::SharedBuffer,
+    o: ocak_vk::SharedBuffer,
+    seq: u32,
+    /// The layer whose neurons the CPU still has to compute, and its input's sequence number.
+    due: Option<(usize, u32)>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    act: Vec<f32>,
+    /// Time waiting for the GPU, computing and submitting, and steps, for `OCAK_CPU_FFN_PROF`.
+    prof: Option<([std::time::Duration; 3], u32)>,
+}
+
+impl CpuFfn {
+    fn run(&self, c: &ModelConfig, io: &mut CpuFfnIo) {
+        let (ne, nf) = (c.n_embd, self.neurons);
+        let x: &[f32] = bytemuck::cast_slice(&io.xn.bytes()[..ne * 4]);
+        ocak_cpu::gemv::gemv(self.ty[0], self.w[0].bytes(), x, &mut io.gate[..nf], ne, nf);
+        ocak_cpu::gemv::gemv(self.ty[1], self.w[1].bytes(), x, &mut io.up[..nf], ne, nf);
+        if c.act_gelu {
+            ocak_cpu::ops::geglu(&io.gate[..nf], &io.up[..nf], &mut io.act[..nf]);
+        } else {
+            ocak_cpu::ops::swiglu(&io.gate[..nf], &io.up[..nf], &mut io.act[..nf]);
+        }
+        let o: &mut [f32] = bytemuck::cast_slice_mut(&mut io.o.bytes_mut()[..ne * 4]);
+        ocak_cpu::gemv::gemv(self.ty[2], self.w[2].bytes(), &io.act[..nf], o, nf, ne);
+    }
+}
+
+/// An FFN matrix cut by neurons: the first ones in VRAM, then `pcie`, then `cpu` ones in host memory. Neurons are the rows
+/// of gate and up, and the columns of down, whose rows are cut at block boundaries.
+struct NeuronSplit {
+    vram: WeightBuf,
+    pcie: Option<WeightBuf>,
+    cpu: WeightBuf,
+    cpu_mem: ocak_vk::SharedBuffer,
+}
+
+fn upload_neuron_split(
+    ctx: &Arc<VkContext>,
+    g: &GgufFile,
+    ti: &TensorInfo,
+    pcie: usize,
+    cpu: usize,
+    by_cols: bool,
+) -> Result<NeuronSplit, EngineError> {
+    let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+    let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+    let raw = g.tensor_data(ti);
+    let (k, m, rb) = (ti.n_cols(), ti.n_rows(), ti.row_bytes());
+    let n_ff = if by_cols { k } else { m };
+    let part = |r: std::ops::Range<usize>| -> std::borrow::Cow<[u8]> {
+        if by_cols {
+            let at = |n: usize| ti.ty.row_bytes(n).unwrap_or(0);
+            let mut v = Vec::with_capacity((at(r.end) - at(r.start)) * m);
+            for row in raw.chunks_exact(rb) {
+                v.extend_from_slice(&row[at(r.start)..at(r.end)]);
+            }
+            v.into()
+        } else {
+            raw[r.start * rb..r.end * rb].into()
+        }
+    };
+    let wb = |buf: Arc<Buffer>, n: usize| WeightBuf {
+        buf,
+        ty,
+        k: if by_cols { n } else { k } as u32,
+        m: if by_cols { m } else { n } as u32,
+        hadamard: false,
+        gdn_v_perm: false,
+    };
+    let host = |r: std::ops::Range<usize>| -> Result<ocak_vk::SharedBuffer, EngineError> {
+        let b = part(r);
+        let mut sh = ctx.create_shared_buffer(b.len() as u64).map_err(be)?;
+        sh.bytes_mut()[..b.len()].copy_from_slice(&b);
+        Ok(sh)
+    };
+    let (n0, n1) = (n_ff - cpu - pcie, n_ff - cpu);
+    let b = part(0..n0);
+    let dev = ctx.create_device_buffer(b.len() as u64).map_err(be)?;
+    ctx.upload_async(&dev, 0, &b).map_err(be)?;
+    let cpu_mem = host(n1..n_ff)?;
+    Ok(NeuronSplit {
+        vram: wb(Arc::new(dev), n0),
+        pcie: if pcie > 0 { Some(wb(host(n0..n1)?.buf, pcie)) } else { None },
+        cpu: wb(Arc::clone(&cpu_mem.buf), cpu),
+        cpu_mem,
+    })
+}
+
 struct VkLayer {
+    cpu_ffn: Option<CpuFfn>,
     attn_norm: Buffer,
     ffn_norm: Buffer,
     post_attn_norm: Option<Buffer>,
@@ -315,6 +421,8 @@ pub struct VkExec {
     /// Interleaved `[n_tokens, n_taps, n_embd]` features accumulated since the last `take_layer_taps`.
     tap_accum: Vec<f32>,
     all_in_vram: bool,
+    cpu_ffn_io: std::sync::Mutex<Option<CpuFfnIo>>,
+    o_host: Option<Buffer>,
     /// Maximum number of recent token rows kept in `tap_accum` (0 = unbounded).
     tap_max_rows: usize,
     layers: Vec<VkLayer>,
@@ -837,6 +945,7 @@ impl VkExec {
         let ple_gtt = g
             .tensor("per_layer_token_embd.weight")
             .is_some_and(|t| crate::fit::table_in_host(&cfg, t));
+        let (mut cpu_ffns, mut cpu_neurons, mut pcie_neurons) = (0, 0, 0);
         let first_gtt_layer = if cfg.moe.is_some() {
             cfg.n_layer
         } else {
@@ -858,7 +967,32 @@ impl VkExec {
                     None => (u64::MAX, discrete_reserve),
                 },
             };
-            let first = need.first_host_layer(free, reserve);
+            let mut first = need.first_host_layer(free, reserve);
+            let wanted = std::env::var("OCAK_CPU_FFN").is_ok_and(|v| v != "0");
+            let plain = hdmd.is_none() && !cfg.is_hybrid && !cfg.spec().batched_decode && cfg.n_layer == cfg.n_layer_phys;
+            let cpu_types = |g: &GgufFile| {
+                g.tensors
+                    .iter()
+                    .filter(|t| t.name.contains(".ffn_"))
+                    .all(|t| !t.name.contains("ffn_gate.weight") || ocak_cpu::gemv::supported(t.ty))
+                    && g.tensor("blk.0.ffn_gate.weight").is_some()
+            };
+            if first < cfg.n_layer && wanted && plain && cpu_types(&g) {
+                let n = std::env::var("OCAK_CPU_FFN_LAYERS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(cfg.n_layer)
+                    .clamp(1, cfg.n_layer);
+                if let Some(k) = need.host_neurons(free, reserve, n, cfg.n_ff).filter(|&k| k < cfg.n_ff) {
+                    eprintln!("ocak: the CPU computes {k} of {} FFN neurons of {n} layers during decode", cfg.n_ff);
+                    (cpu_ffns, cpu_neurons, first) = (n, k, cfg.n_layer);
+                    let share = std::env::var("OCAK_CPU_FFN_PCIE")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(k / 4);
+                    pcie_neurons = (share / 256 * 256).min(k.saturating_sub(256));
+                }
+            }
             if first < cfg.n_layer {
                 eprintln!(
                     "ocak: weights exceed free VRAM: layers {first}.. ({} of {}) stay in host memory (slower)",
@@ -912,6 +1046,7 @@ impl VkExec {
                     return Err(EngineError::Unsupported("looped non-attention mixer".into()));
                 };
                 layers.push(VkLayer {
+                    cpu_ffn: None,
                     attn_norm: if cfg.pre_norms {
                         upload_f32(&ctx, &g, &p("attn_norm.weight"))?
                     } else {
@@ -988,6 +1123,7 @@ impl VkExec {
             }
             let p = |s: &str| format!("blk.{i}.{s}");
             let layer_gtt = i >= first_gtt_layer;
+            let mut cpu_ffn = None;
             let mixer = match kind {
                 LayerKind::FullAttn {
                     n_head_kv,
@@ -1241,6 +1377,28 @@ impl VkExec {
                         },
                     }),
                 )
+            } else if i + cpu_ffns >= cfg.n_layer {
+                let part = |n: &str, by_cols: bool| -> Result<_, EngineError> {
+                    let ti = req_tensor(&g, &p(n))?;
+                    Ok((
+                        upload_neuron_split(&ctx, &g, ti, pcie_neurons, cpu_neurons - pcie_neurons, by_cols)?,
+                        ti.ty,
+                    ))
+                };
+                let (gs, gt) = part("ffn_gate.weight", false)?;
+                let (us, ut) = part("ffn_up.weight", false)?;
+                let (ds, dt) = part("ffn_down.weight", true)?;
+                cpu_ffn = Some(CpuFfn {
+                    neurons: cpu_neurons - pcie_neurons,
+                    w: [gs.cpu_mem, us.cpu_mem, ds.cpu_mem],
+                    ty: [gt, ut, dt],
+                    gpu: [gs.cpu, us.cpu, ds.cpu],
+                    pcie: match (gs.pcie, us.pcie, ds.pcie) {
+                        (Some(a), Some(b), Some(c)) => Some([a, b, c]),
+                        _ => None,
+                    },
+                });
+                (gs.vram, us.vram, ds.vram, None)
             } else if let Some(gt) = g.tensor(&p("ffn_gate.weight")) {
                 (
                     upload_weight_p(&ctx, &g, layer_gtt, gt, hdmd)?,
@@ -1258,6 +1416,7 @@ impl VkExec {
                 )
             };
             layers.push(VkLayer {
+                cpu_ffn,
                 // OLMo 2 has no pre-norms: placeholder buffers keep the layer struct uniform.
                 attn_norm: if cfg.pre_norms {
                     upload_f32(&ctx, &g, &p("attn_norm.weight"))?
@@ -1435,6 +1594,28 @@ impl VkExec {
             .create_device_buffer(((1 + 2 * crate::expert_cache::MAX_IDS) * 4) as u64)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let stats_every = std::env::var("OCAK_EXPERT_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let cpu_ffn_io = std::sync::Mutex::new(if cpu_ffns > 0 {
+            let mk = |n: usize| ctx.create_shared_buffer(n as u64).map_err(|e| EngineError::Backend(e.to_string()));
+            let mut xn = mk(cfg.n_embd * 4 + 4)?;
+            xn.bytes_mut().fill(0);
+            Some(CpuFfnIo {
+                xn,
+                o: mk(cfg.n_embd * 4)?,
+                seq: 0,
+                due: None,
+                gate: vec![0.0; cpu_neurons],
+                up: vec![0.0; cpu_neurons],
+                act: vec![0.0; cpu_neurons],
+                prof: std::env::var_os("OCAK_CPU_FFN_PROF").map(|_| Default::default()),
+            })
+        } else {
+            None
+        });
+        // Result of the host-memory neurons when the GPU computes them (prompts).
+        let o_host = (cpu_ffns > 0)
+            .then(|| ctx.create_device_buffer((pb * cfg.n_embd * 4) as u64))
+            .transpose()
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
         Ok(Self {
             stats_every,
             stats_tokens: 0,
@@ -1448,7 +1629,9 @@ impl VkExec {
             tap_layers: Vec::new(),
             tap_buf: None,
             tap_accum: Vec::new(),
-            all_in_vram: first_gtt_layer >= cfg.n_layer && moe_gtt_layers == 0,
+            all_in_vram: first_gtt_layer >= cfg.n_layer && moe_gtt_layers == 0 && cpu_neurons == 0,
+            cpu_ffn_io,
+            o_host,
             tap_max_rows: 0,
             kv,
             kv_layer_off,
@@ -3459,21 +3642,102 @@ impl VkExec {
 
     /// Dense (non-MoE) FFN of layer `l` over `batch` rows of `self.xn`, result in `self.o`.
     fn record_dense_ffn(&self, rec: &mut Recorder<'_>, l: &VkLayer, batch: u32, multi: bool) {
+        self.record_ffn(rec, [&l.gate, &l.up, &l.down], &self.o, batch, multi);
+        self.record_host_neurons(rec, l, batch, multi);
+    }
+
+    /// Adds the neurons in host memory (`CpuFfn`), computed by the GPU, to `self.o`.
+    fn record_host_neurons(&self, rec: &mut Recorder<'_>, l: &VkLayer, batch: u32, multi: bool) {
+        if let (Some(f), Some(o)) = (&l.cpu_ffn, &self.o_host) {
+            for [g, u, d] in std::iter::once(&f.gpu).chain(&f.pcie) {
+                self.record_ffn(rec, [g, u, d], o, batch, multi);
+                rec.add(&self.o, 0, o, 0, batch * self.cfg.n_embd as u32);
+                rec.barrier();
+            }
+        }
+    }
+
+    fn record_ffn(&self, rec: &mut Recorder<'_>, [gate, up, down]: [&WeightBuf; 3], out: &Buffer, batch: u32, multi: bool) {
         let c = &self.cfg;
         let ne = c.n_embd as u32;
-        let (fin, foff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
-        self.record_proj(rec, &l.gate, fin, foff, &self.gate, batch, multi);
-        self.record_proj(rec, &l.up, fin, foff, &self.up, batch, multi);
+        let (fin, foff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, gate.hadamard || up.hadamard, None);
+        self.record_proj(rec, gate, fin, foff, &self.gate, batch, multi);
+        self.record_proj(rec, up, fin, foff, &self.up, batch, multi);
         rec.barrier();
         if c.act_gelu {
-            rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * gate.m);
         } else {
-            rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * gate.m);
         }
         rec.barrier();
-        let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
-        self.record_proj(rec, &l.down, din, doff, &self.o, batch, multi);
+        let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, down.k, batch, down.hadamard, None);
+        self.record_proj(rec, down, din, doff, out, batch, multi);
         rec.barrier();
+    }
+
+    /// `record_dense_ffn` for one row with the CPU doing its share: submits the recording up to and including the GPU's
+    /// share and goes on with the sum. The CPU computes when the next part is about to be submitted (`cpu_ffn_finish`),
+    /// so that part is recorded while the GPU is busy.
+    fn cpu_dense_ffn(&self, rec: &mut Recorder<'_>, li: usize, l: &VkLayer) {
+        let nb = (self.cfg.n_embd * 4) as u64;
+        let seq = {
+            let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
+            let io = io.as_mut().expect("CPU FFN buffers");
+            io.seq = io.seq.wrapping_add(1).max(1);
+            rec.copy_and_signal(&self.xn, &io.xn.buf, nb, nb, io.seq);
+            io.seq
+        };
+        self.record_ffn(rec, [&l.gate, &l.up, &l.down], &self.o, 1, false);
+        if let (Some([g, u, d]), Some(o)) = (l.cpu_ffn.as_ref().and_then(|f| f.pcie.as_ref()), &self.o_host) {
+            self.record_ffn(rec, [g, u, d], o, 1, false);
+            rec.add(&self.o, 0, o, 0, self.cfg.n_embd as u32);
+            rec.barrier();
+        }
+        self.cpu_ffn_finish(rec);
+        let t = std::time::Instant::now();
+        rec.split().expect("submit before the CPU's FFN");
+        let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
+        let io = io.as_mut().expect("CPU FFN buffers");
+        io.due = Some((li, seq));
+        if let Some((d, _)) = &mut io.prof {
+            d[2] += t.elapsed();
+        }
+        rec.add(&self.o, 0, &io.o.buf, 0, self.cfg.n_embd as u32);
+        rec.barrier();
+    }
+
+    /// Computes the CPU's share that the recording since the last `split` waits for, if any. Before every submission.
+    fn cpu_ffn_finish(&self, rec: &Recorder<'_>) {
+        let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(io) = io.as_mut() else { return };
+        let Some((li, seq)) = io.due.take() else { return };
+        let t0 = std::time::Instant::now();
+        let flag = self.cfg.n_embd * 4;
+        let mut spins = 0u32;
+        while io.xn.word(flag) != seq {
+            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            // A lost device never writes the flag; the submission's fence reports it.
+            if spins.is_multiple_of(4096) && !rec.split_running().unwrap_or(false) {
+                break;
+            }
+        }
+        let t1 = std::time::Instant::now();
+        self.layers[li].cpu_ffn.as_ref().expect("CPU FFN layer").run(&self.cfg, io);
+        if let Some((d, n)) = &mut io.prof {
+            d[0] += t1 - t0;
+            d[1] += t1.elapsed();
+            *n += 1;
+            if n.is_multiple_of(1040) {
+                let ms = |i: usize| d[i].as_secs_f64() * 1e3 / *n as f64;
+                eprintln!(
+                    "[cpu ffn] per layer: wait {:.2} ms, CPU {:.2} ms, submit {:.2} ms",
+                    ms(0),
+                    ms(1),
+                    ms(2)
+                );
+            }
+        }
     }
 
     /// Everything after a layer's mixer output (`self.o`) for `rows` rows of the residual stream: the
@@ -3509,6 +3773,8 @@ impl VkExec {
                 let nb = (tr.n_used * 4) as u64;
                 rec.copy_buf_region(&self.top_ids, 0, &tr.buf, li as u64 * nb, nb);
             }
+        } else if l.cpu_ffn.is_some() && rows == 1 && !multi && rec.can_split() {
+            self.cpu_dense_ffn(rec, li, l);
         } else {
             self.record_dense_ffn(rec, l, rows as u32, multi);
         }
@@ -3685,7 +3951,11 @@ impl VkExec {
         // Submit the first layers while the CPU records the rest, so the GPU starts earlier: decode +5-9% on the 1.7B-4B
         // dense models (recording is 5-9% of a token, and the early submit also hides some submit latency). Layer 4 by
         // default, `OCAK_VK_SPLIT=<layer>` picks another, `OCAK_VK_SPLIT=0` switches it off.
-        let split_at = vk_split_layer(self.layers.len());
+        // The CPU's share of the FFNs (`cpu_dense_ffn`) cuts the recording at every layer already.
+        let split_at = vk_split_layer(self.layers.len()).filter(|_| self.o_host.is_none());
+        if let Some(io) = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            io.due = None;
+        }
         for (li, l) in self.layers.iter().enumerate() {
             if split_at == Some(li) && li > 0 {
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -3915,6 +4185,7 @@ impl VkExec {
                 rec.barrier();
             }
         }
+        self.cpu_ffn_finish(&rec);
         // Reads recorded into the same submit (no separate download round trips).
         let mut idx = [0u32; 1];
         {
@@ -4794,6 +5065,7 @@ impl VkExec {
                     rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
                 }
                 rec.barrier();
+                self.record_host_neurons(rec, l, batch, true);
             }
             if let Some(pfn) = &l.post_ffw_norm {
                 rec.rms_norm_batch(&self.o, 0, pfn, 0, &self.o, 0, ne, c.post_eps, batch);
