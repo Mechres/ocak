@@ -8,8 +8,8 @@ Target hardware used for development & measurement:
 - [x] Proportional `host_kv_budget()`, KV-aware APU layer reserve, live UMA `VramGovernor`, UMA total-RAM check in `ocak assess`
 - [x] Skip RAM→RAM MoE `expert_cache` & `moe_stage` on UMA; 16 MiB iGPU staging; scaled split-K targets
 - [x] Shorter `SubmitPacer` targets (150 ms / 250 ms; initially 80 ms, raised in `1b8d5db`) on integrated GPUs for compositor smoothness
-- [x] Auto `hq4` KV default on `<= 16 GiB` UMA (`2.6 → 1.4 GiB` for 32k context on Qwen3-4B)
-- [x] Unified APU memory in Web UI & `ocak top`, battery-aware 30 s idle sleep
+- [x] `hk8v4` KV default on AMD APUs with `<= 16 GiB` (was `hq4`: as fast, but Qwen3-1.7B has a KL of 0.5 against `q8` with it, 0.02 with `hk8v4`)
+- [x] Unified APU memory in Web UI & `ocak top`, 30 s idle sleep on battery (APU, default timeout only)
 - [x] Decoupled FP16 tiled prefill on GCN 5 / Vega APUs while keeping int8 decode (`70.9 → 109.9 tok/s` prefill, `11.0 tok/s` decode on Qwen3-4B Q4_K_M)
 - [x] `madvise(MADV_DONTNEED)` after upload on UMA + direct `DEVICE_LOCAL | HOST_VISIBLE` UMA weight upload (drops duplicate OS page-cache copy; warm load `1756 → 1290 ms`)
 - [x] Packed `f16vec2` (`v_pk_fma_f16`) inner loop in `qmm_tiled.comp` for quantized formats, flushed to FP32 every 8 K-steps (`vk_qmm_tiled_bench` Q4_K `0.60 → 1.37 TFLOPS`; Qwen3-4B Q4_K_M prefill `109.9 → 122.3 tok/s`)
@@ -18,6 +18,17 @@ Target hardware used for development & measurement:
 - [x] Auto-step KV default from `hq4` to `hk4v2` (-56% KV RAM) on `<= 16 GiB` APUs when `< 4 GiB` of host RAM is free
 
 ---
+
+## Against master, same laptop (2026-12-23)
+`ocak run --raw`, 2.3K-token prompt, 64 tokens, no speculation, mean of two runs (tok/s, prompt / decode):
+
+| Model | master | this branch |
+| :--- | ---: | ---: |
+| Qwen3-1.7B Q4_K_M | 143 / 24.8 | 298 / 25.7 |
+| Qwen3-4B Q4_K_M | 55 / 10.5 | 120 / 10.5 |
+| Qwen3.5-4B Q4_K_M (one run on master) | 63 / 10.2 | 127 / 10.7 |
+
+RX 6700 XT: ten models with the same text and speed as before. Other vendors run the same shaders as before.
 
 ## Remaining / Future Ideas
 
