@@ -3,7 +3,7 @@
 //! admitted into the active slot pool and decoded together via `NativeEngine::step_slots`
 //! (`forward_multi_slot`) in a single batched Vulkan submit per decode step.
 use crate::AppState;
-use ocak_engine::{ActiveSlot, GenRequest, GenResult, PendingSlot, TokenLogprob};
+use ocak_engine::{ActiveSlot, GenRequest, GenResult, Generated, PendingSlot, TokenLogprob};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -81,12 +81,22 @@ impl BatchCoordinator {
     /// the slot path: the solo path (MTP, prompt lookup) runs a whole generation before any request
     /// that arrives meanwhile can start. `OCAK_HYBRID_SOLO=1` turns this off (always solo when alone).
     fn recent_overlap(&self) -> bool {
-        static ALWAYS_SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ALWAYS_SOLO.get_or_init(|| matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("1" | "always"))) {
+        if Self::always_solo() {
             return false;
         }
         let at = self.last_overlap_ms.load(Ordering::Relaxed);
         at != 0 && (self.epoch.elapsed().as_millis() as u64 + 1).saturating_sub(at) < Self::OVERLAP_WINDOW_MS
+    }
+
+    fn always_solo() -> bool {
+        static ALWAYS_SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ALWAYS_SOLO.get_or_init(|| matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("1" | "always")))
+    }
+
+    /// Whether a request for `model_id` is queued.
+    fn waiting(&self, model_id: &str) -> bool {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.iter().any(|j| j.model_id == model_id)
     }
 
     const MAX_QUEUE_DEPTH: usize = 128;
@@ -293,17 +303,14 @@ impl BatchCoordinator {
             }
             // Hybrid models keep MTP / prompt lookup / prefix snapshots on the single-request path
             // and switch to slots only when another request for the model is already waiting.
-            let alone = active.engine.slots_only_when_concurrent()
-                && !self.recent_overlap()
-                && !self
-                    .queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .any(|j| j.model_id == target_model);
+            // A dense model's lone request (DFlash, draft model) moves to a slot as soon as another one arrives, so
+            // it needs no such window.
+            let hand_over = active.engine.can_hand_over() && !Self::always_solo();
+            let alone = active.engine.slots_only_when_concurrent() && (hand_over || !self.recent_overlap()) && !self.waiting(&target_model);
+            let mut live: Vec<LiveJob> = Vec::new();
             if !active.engine.supports_multi_slot() || alone || active.engine.needs_solo(&first_job.greq) {
                 let mut token_tx = first_job.token_tx;
-                let res = active.engine.generate(&first_job.greq, |_, piece| {
+                let on_chunk = |_: u32, piece: &str| {
                     if piece.is_empty() {
                         return true;
                     }
@@ -319,46 +326,65 @@ impl BatchCoordinator {
                     } else {
                         !first_job.done_tx.is_closed()
                     }
-                });
-                if let Ok(gr) = &res {
-                    st.tokens_generated_total
-                        .fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
-                    st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
-                    st.prompt_tokens_total
-                        .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
-                }
-                let lost = res.as_ref().err().is_some_and(|e| e.is_device_lost());
-                if let (Some(tx), Ok(gr)) = (&first_job.lp_tx, &res) {
-                    for l in &gr.logprobs {
-                        let _ = tx.send(l.clone());
+                };
+                // `Err`: another request arrived and this one goes on as a slot in the loop below.
+                let outcome = match active
+                    .engine
+                    .generate_yielding(&first_job.greq, on_chunk, &|| hand_over && self.waiting(&target_model))
+                {
+                    Ok(Generated::Slot(slot)) => Err(slot),
+                    Ok(Generated::Done(gr)) => Ok(Ok(gr)),
+                    Err(e) => Ok(Err(e)),
+                };
+                match outcome {
+                    Err(slot) => live.push(LiveJob {
+                        slot: *slot,
+                        token_tx,
+                        lp_tx: first_job.lp_tx,
+                        lp_sent: 0,
+                        done_tx: first_job.done_tx,
+                    }),
+                    Ok(res) => {
+                        if let Ok(gr) = &res {
+                            st.tokens_generated_total
+                                .fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
+                            st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
+                            st.prompt_tokens_total
+                                .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
+                        }
+                        let lost = res.as_ref().err().is_some_and(|e| e.is_device_lost());
+                        if let (Some(tx), Ok(gr)) = (&first_job.lp_tx, &res) {
+                            for l in &gr.logprobs {
+                                let _ = tx.send(l.clone());
+                            }
+                        }
+                        self.job_active.store(false, Ordering::Release);
+                        let _ = first_job.done_tx.send(res.map_err(|e| e.to_string()));
+                        if lost {
+                            st.forget_native_after_device_loss(&mut guard, &target_model);
+                            continue;
+                        }
+                        st.cache_engine_status(&active.id, &active.engine);
+                        st.governor.blocking_lock().touch(&target_model, Instant::now());
+                        continue;
                     }
                 }
-                self.job_active.store(false, Ordering::Release);
-                let _ = first_job.done_tx.send(res.map_err(|e| e.to_string()));
-                if lost {
-                    st.forget_native_after_device_loss(&mut guard, &target_model);
-                    continue;
-                }
-                st.cache_engine_status(&active.id, &active.engine);
-                st.governor.blocking_lock().touch(&target_model, Instant::now());
-                continue;
-            }
-
-            let mut live: Vec<LiveJob> = Vec::new();
-            match active.engine.open_slot(first_job.greq) {
-                Ok(slot) => live.push(LiveJob {
-                    slot,
-                    token_tx: first_job.token_tx,
-                    lp_tx: first_job.lp_tx,
-                    lp_sent: 0,
-                    done_tx: first_job.done_tx,
-                }),
-                Err(e) => {
-                    let _ = first_job.done_tx.send(Err(e.to_string()));
-                    if e.is_device_lost() {
-                        st.forget_native_after_device_loss(&mut guard, &target_model);
+            } else {
+                match active.engine.open_slot(first_job.greq) {
+                    Ok(slot) => live.push(LiveJob {
+                        slot,
+                        token_tx: first_job.token_tx,
+                        lp_tx: first_job.lp_tx,
+                        lp_sent: 0,
+                        done_tx: first_job.done_tx,
+                    }),
+                    Err(e) => {
+                        let _ = first_job.done_tx.send(Err(e.to_string()));
+                        if e.is_device_lost() {
+                            st.forget_native_after_device_loss(&mut guard, &target_model);
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
 

@@ -222,6 +222,13 @@ pub struct GenResult {
     pub timings: Timings,
 }
 
+/// Outcome of `NativeEngine::generate_yielding`.
+pub enum Generated {
+    Done(GenResult),
+    /// Stopped between two tokens because another request is waiting: `step_slots` continues it, `close_slot` ends it.
+    Slot(Box<ActiveSlot>),
+}
+
 /// Where an image's patch tokens start in the expanded prompt, and which request image it is.
 struct ImageSpan {
     start: usize,
@@ -667,7 +674,8 @@ impl NativeEngine {
             images: Vec::new(),
         };
         let _ = self.exec.set_rope_delta(0);
-        self.generate_impl(&req, Some(ctx), |_, _| true)
+        self.generate_impl(&req, Some(ctx), |_, _| true, None)
+            .map(|g| self.finished(g))
             .map(|r| r.tokens)
             .unwrap_or_default()
     }
@@ -751,8 +759,8 @@ impl NativeEngine {
     /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
     /// slots when requests are actually concurrent.
     ///
-    /// A lone request keeps the single-request path for its whole generation, so a request that arrives
-    /// meanwhile waits for it to finish. `OCAK_HYBRID_SOLO=0` sends every request through the slot path
+    /// On a hybrid model a lone request keeps the single-request path for its whole generation, so a request that
+    /// arrives meanwhile waits for it to finish; a dense one moves to a slot then (`generate_yielding`). `OCAK_HYBRID_SOLO=0` sends every request through the slot path
     /// instead (no MTP / prompt lookup, but concurrent requests interleave).
     pub fn slots_only_when_concurrent(&self) -> bool {
         static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1180,12 +1188,40 @@ impl NativeEngine {
     {
         // Slots opened earlier may have left a RoPE offset behind.
         let _ = self.exec.set_rope_delta(0);
-        let res = self.generate_impl(req, None, on_chunk);
+        let res = self.generate_impl(req, None, on_chunk, None).map(|g| self.finished(g));
         if !req.images.is_empty() {
             // The RoPE position offset of an image request must not leak into the next request.
             let _ = self.exec.set_rope_delta(0);
         }
         res
+    }
+
+    /// `generate` that moves to a slot as soon as `yield_now` returns true (asked between tokens), so that a request
+    /// arriving during a long answer does not wait for its end. Nothing is evaluated again and the output does not
+    /// change. Only for models where `can_hand_over` is true; others, and image requests, run to the end.
+    pub fn generate_yielding<F>(&mut self, req: &GenRequest, on_chunk: F, yield_now: &dyn Fn() -> bool) -> Result<Generated, EngineError>
+    where
+        F: FnMut(u32, &str) -> bool,
+    {
+        if !self.can_hand_over() || !req.images.is_empty() {
+            return self.generate(req, on_chunk).map(Generated::Done);
+        }
+        // Slots opened earlier may have left a RoPE offset behind.
+        let _ = self.exec.set_rope_delta(0);
+        self.generate_impl(req, None, on_chunk, Some(yield_now))
+    }
+
+    /// Whether a running single-request generation can continue in a slot: dense models. A hybrid model's recurrent
+    /// state and MTP drafter would have to move too.
+    pub fn can_hand_over(&self) -> bool {
+        !self.cfg.is_hybrid
+    }
+
+    fn finished(&mut self, g: Generated) -> GenResult {
+        match g {
+            Generated::Done(r) => r,
+            Generated::Slot(s) => self.close_slot(*s),
+        }
     }
 
     /// Refuses a prompt with a token the model has no embedding for: a tuned model whose tokenizer gained tokens without
@@ -1202,11 +1238,17 @@ impl NativeEngine {
     }
 
     /// `prompt_tokens`: a pre-tokenized prompt used instead of `req.prompt` (no BOS is added).
-    fn generate_impl<F>(&mut self, req: &GenRequest, prompt_tokens: Option<&[u32]>, on_chunk: F) -> Result<GenResult, EngineError>
+    fn generate_impl<F>(
+        &mut self,
+        req: &GenRequest,
+        prompt_tokens: Option<&[u32]>,
+        on_chunk: F,
+        yield_now: Option<&dyn Fn() -> bool>,
+    ) -> Result<Generated, EngineError>
     where
         F: FnMut(u32, &str) -> bool,
     {
-        let r = self.generate_impl_inner(req, prompt_tokens, on_chunk);
+        let r = self.generate_impl_inner(req, prompt_tokens, on_chunk, yield_now);
         // A lease still held here belongs to a run that did not finish normally: free it.
         if let Some(l) = self.swa_solo.take() {
             self.swa_end(Some(l), None);
@@ -1214,7 +1256,13 @@ impl NativeEngine {
         r
     }
 
-    fn generate_impl_inner<F>(&mut self, req: &GenRequest, prompt_tokens: Option<&[u32]>, mut on_chunk: F) -> Result<GenResult, EngineError>
+    fn generate_impl_inner<F>(
+        &mut self,
+        req: &GenRequest,
+        prompt_tokens: Option<&[u32]>,
+        mut on_chunk: F,
+        yield_now: Option<&dyn Fn() -> bool>,
+    ) -> Result<Generated, EngineError>
     where
         F: FnMut(u32, &str) -> bool,
     {
@@ -1599,7 +1647,14 @@ impl NativeEngine {
         let mut lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
+        let mut handed_over = false;
+
         'gen: while gen_tokens.len() < req.max_tokens && tokens.len() < self.max_ctx {
+            // Not before the first token: the request that waits would only delay it.
+            if !gen_tokens.is_empty() && yield_now.is_some_and(|y| y()) {
+                handed_over = true;
+                break;
+            }
             // Raw model logits for the log-probabilities, taken before grammar masks and sampling.
             let raw_logits = req.logprobs.map(|_| logits_buf.clone());
             let next_tok = if let Some(ft) = forced_tok.take() {
@@ -2250,6 +2305,47 @@ impl NativeEngine {
         }
         self.exec.set_tap_steps(false);
 
+        if handed_over {
+            debug_assert_eq!(eval_len, tokens.len());
+            return Ok(Generated::Slot(Box::new(ActiveSlot {
+                max_tokens: req.max_tokens,
+                stopf,
+                eval_len,
+                pages,
+                pager_epoch: self.pager_epoch,
+                logits: logits_buf,
+                sampler,
+                detok,
+                json_g,
+                think_gov,
+                gen_tokens,
+                full_text,
+                finish,
+                prompt_len,
+                cache_n,
+                prefill_eval_n,
+                prompt_ms,
+                t_dec,
+                done: false,
+                rec_slot: None,
+                swa_lease: self.swa_solo.take(),
+                swa_written: if mtp_drafted > 0 { tokens.len() + MAX_VERIFY_SPAN } else { 0 },
+                tokens,
+                lp_k: req.logprobs,
+                logprobs: lp_out,
+                rope_delta: 0,
+                cache_keys: Vec::new(),
+                mtp_ok: false,
+                mtp_h: Vec::new(),
+                mtp_pos: 0,
+                mtp_ema: 0.80,
+                mtp_step: 0,
+                forced_tok,
+                mtp_drafted,
+                mtp_accepted,
+            })));
+        }
+
         // Text still held by the detokenizer (incomplete UTF-8) or the stop filter (a possible
         // stop-sequence start) is released unless a stop sequence ended the generation.
         if !stopf.stopped() {
@@ -2330,14 +2426,14 @@ impl NativeEngine {
             mtp_accepted,
         };
 
-        Ok(GenResult {
+        Ok(Generated::Done(GenResult {
             text: full_text,
             tokens: gen_tokens,
             logprobs: lp_out,
             finish_reason: finish,
             stop_sequence: stopf.matched().map(str::to_string),
             timings,
-        })
+        }))
     }
 
     /// Greedy decode of `prefix_tokens`, one image (vision-encoder output), `suffix_tokens` (Qwen3-VL).
@@ -2943,6 +3039,7 @@ impl NativeEngine {
             done: false,
             rec_slot,
             swa_lease,
+            swa_written: 0,
             lp_k: req.logprobs,
             logprobs: Vec::new(),
             rope_delta: slot_delta,
@@ -3134,7 +3231,10 @@ impl NativeEngine {
         // Keep the ring lease for adoption by a continuation (not for image prompts or after a cache clear).
         let keep = (slot.cache_keys.is_empty() && slot.pager_epoch == self.pager_epoch)
             .then(|| slot.tokens[..slot.eval_len.min(slot.tokens.len())].to_vec());
-        self.swa_end(slot.swa_lease.take(), keep);
+        match (slot.swa_lease.take(), keep, &mut self.swa) {
+            (Some(l), Some(t), Some((_, leases))) => leases.retain_written(l, t, slot.swa_written),
+            (l, _, _) => self.swa_end(l, None),
+        }
         if slot.pager_epoch == self.pager_epoch {
             let upto = slot.eval_len.min(slot.tokens.len());
             if !slot.cache_keys.is_empty() {
@@ -3253,6 +3353,8 @@ pub struct ActiveSlot {
     rec_slot: Option<usize>,
     /// SWA ring lease (models with an SWA KV pool).
     swa_lease: Option<usize>,
+    /// Ring positions written so far when that may be past `tokens` (rejected drafts before a hand-over), else 0.
+    swa_written: usize,
     lp_k: Option<usize>,
     logprobs: Vec<TokenLogprob>,
     /// RoPE position minus KV slot of this sequence (images shift the text that follows them).
@@ -5213,6 +5315,7 @@ mod tests {
             done: false,
             rec_slot: Some(0),
             swa_lease: None,
+            swa_written: 0,
             lp_k: None,
             logprobs: vec![],
             rope_delta: 0,
@@ -6366,6 +6469,115 @@ mod tests {
             "Once upon a time ".repeat(150) + "there was a",
         ];
         multi_slot_matches_solo(&model, &prompts, 4096, 1024);
+    }
+
+    /// A single-request run handed over to a slot after any number of tokens (drafts in flight, stop strings, a second
+    /// slot joining) must give the tokens and the streamed text of an uninterrupted run, and leave a reusable prefix.
+    /// `OCAK_TEST_HANDOVER_MODEL` picks another model, e.g. one with a DFlash drafter.
+    #[test]
+    fn hand_over_to_slot_matches_uninterrupted_run() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{BackendKind, EngineOptions, GenRequest, Generated, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let models = match std::env::var("OCAK_TEST_HANDOVER_MODEL") {
+            Ok(m) => vec![m],
+            // Plain KV pages, and a sliding-window ring.
+            Err(_) => ["Qwen3-1.7B-Q4_K_M.gguf", "gemma-3-4b-it-Q4_K_M.gguf"]
+                .iter()
+                .map(|f| format!("{home}/models/{f}"))
+                .collect(),
+        };
+        for model in models.iter().filter(|m| std::path::Path::new(m.as_str()).exists()) {
+            let mut eng = NativeEngine::load(
+                model,
+                EngineOptions {
+                    backend: BackendKind::Vulkan,
+                    max_ctx: 4096,
+                    kv_pages: 256,
+                },
+            )
+            .unwrap();
+            eng.set_prompt_lookup(true);
+            let mk = |p: &str, temperature: f32, stop: &[&str]| GenRequest {
+                prompt: p.to_string().into(),
+                parse_special: false,
+                max_tokens: 64,
+                sampler: SamplerParams {
+                    temperature,
+                    seed: 7,
+                    ..Default::default()
+                },
+                stop: stop.iter().map(|s| s.to_string()).collect(),
+                json_mode: false,
+                json_schema: None,
+                logprobs: None,
+                thinking: None,
+                images: Vec::new(),
+            };
+            let list: String = (1..=60).map(|i| format!("Item {i} costs {} coins.\n", i * 7 % 50 + 3)).collect();
+            let cases = [
+                mk(&list, 0.0, &[]),
+                mk(&list, 0.8, &[]),
+                mk("def fibonacci(n):\n    \"\"\"Return the n-th number.\"\"\"\n", 0.0, &["return"]),
+            ];
+            for (c, req) in cases.iter().enumerate() {
+                eng.clear_kv();
+                let want = eng.generate(req, |_, _| true).unwrap();
+                for after in [1usize, 2, 5, 16, 40] {
+                    eng.clear_kv();
+                    let streamed = std::cell::RefCell::new(String::new());
+                    let calls = std::cell::Cell::new(0usize);
+                    let g = eng
+                        .generate_yielding(
+                            req,
+                            |_, p| {
+                                streamed.borrow_mut().push_str(p);
+                                calls.set(calls.get() + 1);
+                                true
+                            },
+                            &|| calls.get() >= after,
+                        )
+                        .unwrap();
+                    let got = match g {
+                        Generated::Done(r) => r,
+                        Generated::Slot(s) => {
+                            let mut slots = vec![*s];
+                            while !eng
+                                .step_slots(&mut slots, |_, _, p| {
+                                    streamed.borrow_mut().push_str(p);
+                                    true
+                                })
+                                .unwrap()[0]
+                            {}
+                            eng.close_slot(slots.remove(0))
+                        }
+                    };
+                    let at = format!("{model}, case {c}, after {after}");
+                    assert_eq!(got.tokens, want.tokens, "tokens: {at}");
+                    assert_eq!(got.text, want.text, "text: {at}");
+                    assert_eq!(*streamed.borrow(), want.text, "streamed: {at}");
+                    assert_eq!(got.finish_reason, want.finish_reason, "finish: {at}");
+                    assert_eq!(got.stop_sequence, want.stop_sequence, "stop: {at}");
+                }
+            }
+            // The next turn reuses what the handed-over sequence left behind.
+            let next = mk(&format!("{list}{}", eng.generate(&cases[0], |_, _| true).unwrap().text), 0.0, &[]);
+            eng.clear_kv();
+            let want = eng.generate(&next, |_, _| true).unwrap().tokens;
+            eng.clear_kv();
+            let Generated::Slot(first) = eng.generate_yielding(&cases[0], |_, _| true, &|| true).unwrap() else {
+                panic!("did not yield");
+            };
+            let mut slots = vec![*first, eng.open_slot(mk("Once upon a time", 0.0, &[])).unwrap()];
+            while !eng.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
+            for s in slots {
+                eng.close_slot(s);
+            }
+            let got = eng.generate(&next, |_, _| true).unwrap();
+            assert!(got.timings.cache_n > 0, "{model}: no prefix reuse after a hand-over");
+            assert_eq!(got.tokens, want, "{model}: turn after a hand-over");
+        }
     }
 
     /// Sequences of different lengths, the last opened while the others are mid-decode, stepped
