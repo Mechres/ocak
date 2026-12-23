@@ -359,9 +359,18 @@ pub struct VkExec {
     /// for the grouped prefill matmuls.
     moe_stage: Option<[Buffer; 3]>,
     output: Option<WeightBuf>,
-    kv: Buffer,
-    /// Start (in u32 words) of each KV layer's region of the KV buffer; layers can differ in row size (Gemma 4).
-    kv_layer_off: Vec<u64>,
+    /// One KV buffer per KV layer (`kv_off` is always 0). Non-SWA layers start small on UMA and grow on demand.
+    kv: Vec<Buffer>,
+    /// u32 words per 16-token KV page for each KV layer.
+    kv_page_words: Vec<usize>,
+    /// True for sliding-window KV layers (fixed ring pool, never grown).
+    kv_is_swa: Vec<bool>,
+    /// Currently allocated page capacity for non-SWA KV layers.
+    kv_cap_pages: usize,
+    /// Maximum logical pages the KV pool may grow to.
+    kv_max_pages: usize,
+    /// True when `OCAK_KV_GTT` keeps KV buffers in host-visible GTT memory.
+    kv_gtt: bool,
     /// SWA ring pool (sliding-window layers use `swa.pt` instead of `pt_buf`).
     swa: Option<VkSwa>,
     pt_buf: Buffer,
@@ -1362,29 +1371,51 @@ impl VkExec {
             Some(upload_weight(&ctx, &g, req_tensor(&g, "output.weight")?, hdmd)?)
         };
 
-        // Q8 packed KV cache: 9 u32 per 32 values (8 x 4 int8 + 1 f32 scale), ~1.78x the context
-        // of the previous packed-FP16 layout for the same VRAM budget.
-        // Each layer's region is sized by its own geometry (Gemma 4: 8 x 256 sliding-window layers next to
-        // 1 x 512 global ones), not by the largest layer's.
-        let mut kv_layer_off: Vec<u64> = Vec::with_capacity(cfg.n_kv_layers + 1);
-        let mut kv_words = 0u64;
-        for (i, (nkv, hd)) in cfg.kv_layer_dims().into_iter().enumerate() {
-            kv_layer_off.push(kv_words);
-            // Sliding-window layers hold only a ring of pages per lease, not a page per logical page.
-            let pages = match &swa_plan {
-                Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
-                _ => n_pages,
-            };
-            kv_words += (pages * ocak_vk::kv_page_words(nkv, hd)) as u64;
-        }
-        // OCAK_KV_GTT=1 keeps the whole paged KV cache in host-visible GTT memory. Attention reads
-        // it over PCIe, but context is then limited by system RAM instead of VRAM.
-        let kv_bytes = kv_words * 4;
-        let kv = if std::env::var("OCAK_KV_GTT").is_ok() {
-            ctx.create_gtt_buffer(kv_bytes).map_err(|e| EngineError::Backend(e.to_string()))?
-        } else {
-            mk(kv_words as usize)?
+        // Per-layer paged KV cache: one buffer per KV layer (`kv_off = 0`).
+        // On UMA (APU / integrated GPU), start with a 256-page (4096-token) pool and grow on demand
+        // (unless `OCAK_KV_GROW=0`) so normal chats don't reserve 1.4-2.6 GiB upfront.
+        let kv_gtt = std::env::var("OCAK_KV_GTT").is_ok();
+        let kv_grow = match std::env::var("OCAK_KV_GROW").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => uma,
         };
+        let kv_cap_pages = if kv_grow {
+            n_pages.min(256).max(64.min(n_pages))
+        } else {
+            n_pages
+        };
+        let mut kv: Vec<Buffer> = Vec::with_capacity(cfg.n_kv_layers);
+        let mut kv_page_words: Vec<usize> = Vec::with_capacity(cfg.n_kv_layers);
+        let mut kv_is_swa: Vec<bool> = Vec::with_capacity(cfg.n_kv_layers);
+        let mut init_kv_bytes = 0u64;
+        for (i, (nkv, hd)) in cfg.kv_layer_dims().into_iter().enumerate() {
+            let pw = ocak_vk::kv_page_words(nkv, hd);
+            let is_swa = swa_plan.as_ref().is_some_and(|p| p.layer_swa.get(i).copied().unwrap_or(false));
+            let pages = if is_swa {
+                swa_plan.as_ref().map_or(kv_cap_pages, |p| p.pool_pages())
+            } else {
+                kv_cap_pages
+            };
+            let bytes = ((pages * pw) as u64 * 4).max(16);
+            let buf = if kv_gtt {
+                ctx.create_gtt_buffer(bytes).map_err(|e| EngineError::Backend(e.to_string()))?
+            } else {
+                ctx.create_device_buffer(bytes).map_err(|e| EngineError::Backend(e.to_string()))?
+            };
+            init_kv_bytes += bytes;
+            kv.push(buf);
+            kv_page_words.push(pw);
+            kv_is_swa.push(is_swa);
+        }
+        if kv_grow && kv_cap_pages < n_pages {
+            eprintln!(
+                "ocak: growable KV pool: {} tokens ({} MiB) initially, grows up to {} tokens",
+                kv_cap_pages * 16,
+                init_kv_bytes >> 20,
+                n_pages * 16
+            );
+        }
         let qd = cfg.n_head * cfg.head_dim;
         let max_hdmd_k = cfg.n_embd.max(cfg.n_ff).max(qd).max(max_v_dim);
         // (experts, experts used per token, n_embd) of the MoE scratch buffers; zero for dense models.
@@ -1488,7 +1519,11 @@ impl VkExec {
             tap_accum: Vec::new(),
             tap_max_rows: 0,
             kv,
-            kv_layer_off,
+            kv_page_words,
+            kv_is_swa,
+            kv_cap_pages,
+            kv_max_pages: n_pages,
+            kv_gtt,
             swa: match swa_plan {
                 Some(plan) => Some(VkSwa {
                     plan,
@@ -2440,15 +2475,15 @@ impl Executor for VkExec {
                     );
                 }
                 rec.barrier();
-                let kv_off = self.kv_layer_off[*kv_layer_idx];
+                let kv_buf = &self.kv[*kv_layer_idx];
                 for (b, s) in slots.iter().enumerate() {
                     rec.kv_write(
                         &self.k,
                         (b * kv_dim) as u64,
                         &self.v,
                         (b * kv_dim) as u64,
-                        &self.kv,
-                        kv_off,
+                        kv_buf,
+                        0,
                         self.pt_for(*sliding_window),
                         pt_offs[b],
                         s.pos as u32,
@@ -2462,8 +2497,8 @@ impl Executor for VkExec {
                     rec.attention_swa(
                         &self.q,
                         (b * qd as usize) as u64,
-                        &self.kv,
-                        kv_off,
+                        kv_buf,
+                        0,
                         self.pt_for(*sliding_window),
                         pt_offs[b],
                         &self.attn,
@@ -2643,10 +2678,14 @@ impl Executor for VkExec {
         let nkv = kv_dim / self.cfg.head_dim;
         let (rowk, rowv) = ocak_vk::kv_row_words(nkv, self.cfg.head_dim);
         let words_per_page = ocak_vk::kv_page_words(nkv, self.cfg.head_dim);
-        let off_words = self.kv_layer_off[layer] + page as u64 * words_per_page as u64;
+        if !self.kv_is_swa[layer] && (page as usize) >= self.kv_cap_pages {
+            out.fill(0.0);
+            return Ok(());
+        }
+        let off_words = page as u64 * words_per_page as u64;
         let mut words = vec![0u32; words_per_page];
         self.ctx
-            .download(&self.kv, off_words * 4, bytemuck::cast_slice_mut(&mut words))
+            .download(&self.kv[layer], off_words * 4, bytemuck::cast_slice_mut(&mut words))
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let hd = self.cfg.head_dim;
         let nkv = self.cfg.n_head_kv;
@@ -2668,10 +2707,13 @@ impl Executor for VkExec {
     }
 
     fn import_kv_page(&mut self, layer: usize, page: u32, kv_dim: usize, data: &[f32]) -> Result<(), EngineError> {
+        if !self.kv_is_swa[layer] {
+            self.ensure_kv_cap(page as usize + 1)?;
+        }
         let nkv = kv_dim / self.cfg.head_dim;
         let (rowk, rowv) = ocak_vk::kv_row_words(nkv, self.cfg.head_dim);
         let words_per_page = ocak_vk::kv_page_words(nkv, self.cfg.head_dim);
-        let off_words = self.kv_layer_off[layer] + page as u64 * words_per_page as u64;
+        let off_words = page as u64 * words_per_page as u64;
         let mut words = vec![0u32; words_per_page];
         let hd = self.cfg.head_dim;
         let nkv = self.cfg.n_head_kv;
@@ -2690,7 +2732,7 @@ impl Executor for VkExec {
             }
         }
         self.ctx
-            .upload(&self.kv, off_words * 4, bytemuck::cast_slice(&words))
+            .upload(&self.kv[layer], off_words * 4, bytemuck::cast_slice(&words))
             .map_err(|e| EngineError::Backend(e.to_string()))
     }
 
@@ -3823,14 +3865,14 @@ impl VkExec {
                         );
                     }
                     rec.barrier();
-                    let kv_off = self.kv_layer_off[*kv_layer_idx];
+                    let kv_buf = &self.kv[*kv_layer_idx];
                     rec.kv_write(
                         &self.k,
                         0,
                         &self.v,
                         0,
-                        &self.kv,
-                        kv_off,
+                        kv_buf,
+                        0,
                         self.pt_for(*sliding_window),
                         0,
                         pos as u32,
@@ -3842,8 +3884,8 @@ impl VkExec {
                     rec.attention_swa(
                         &self.q,
                         0,
-                        &self.kv,
-                        kv_off,
+                        kv_buf,
+                        0,
                         self.pt_for(*sliding_window),
                         0,
                         &self.attn,
@@ -4022,7 +4064,53 @@ impl VkExec {
         }
     }
 
+    /// Grows non-SWA per-layer KV buffers on demand so `need_pages` physical pages fit.
+    /// Copies one layer at a time so transient peak memory overhead is a single layer (~few MiB).
+    fn ensure_kv_cap(&mut self, need_pages: usize) -> Result<(), EngineError> {
+        if need_pages <= self.kv_cap_pages {
+            return Ok(());
+        }
+        if need_pages > self.kv_max_pages {
+            return Err(EngineError::Context(format!(
+                "KV page {need_pages} exceeds pool limit {}",
+                self.kv_max_pages
+            )));
+        }
+        let mut new_cap = self.kv_cap_pages.max(64);
+        while new_cap < need_pages {
+            new_cap = (new_cap * 2).min(self.kv_max_pages);
+        }
+        for i in 0..self.kv.len() {
+            if self.kv_is_swa[i] {
+                continue;
+            }
+            let pw = self.kv_page_words[i];
+            let old_bytes = (self.kv_cap_pages * pw) as u64 * 4;
+            let new_bytes = ((new_cap * pw) as u64 * 4).max(16);
+            let new_buf = if self.kv_gtt {
+                self.ctx
+                    .create_gtt_buffer(new_bytes)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?
+            } else {
+                self.ctx
+                    .create_device_buffer(new_bytes)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?
+            };
+            if old_bytes > 0 {
+                let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+                rec.copy_buf_bytes(&self.kv[i], &new_buf, old_bytes);
+                rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+            }
+            self.kv[i] = new_buf;
+        }
+        self.kv_cap_pages = new_cap;
+        Ok(())
+    }
+
     fn upload_global_pt(&mut self, page_table: &[u32]) -> Result<(), EngineError> {
+        if let Some(&max_p) = page_table.iter().max() {
+            self.ensure_kv_cap(max_p as usize + 1)?;
+        }
         if self.pt_last.len() >= page_table.len() && self.pt_last[..page_table.len()] == *page_table {
             return Ok(());
         }
@@ -4449,7 +4537,7 @@ impl VkExec {
                             );
                         }
                         rec.barrier();
-                        let kv_off = self.kv_layer_off[*kv_layer_idx];
+                        let kv_buf = &self.kv[*kv_layer_idx];
                         let pt = self.pt_for(*sliding_window);
                         if *writes_kv {
                             rec.set_attn_sinks(attn_sinks.as_ref());
@@ -4459,8 +4547,8 @@ impl VkExec {
                                     (b * kv_dim) as u64,
                                     &self.v,
                                     (b * kv_dim) as u64,
-                                    &self.kv,
-                                    kv_off,
+                                    kv_buf,
+                                    0,
                                     pt,
                                     r.pt_off,
                                     r.pos,
@@ -4475,8 +4563,8 @@ impl VkExec {
                             rec.attention_swa(
                                 &self.q,
                                 (b * qd as usize) as u64,
-                                &self.kv,
-                                kv_off,
+                                kv_buf,
+                                0,
                                 pt,
                                 r.pt_off,
                                 &self.attn,
@@ -4523,15 +4611,15 @@ impl VkExec {
                             );
                         }
                         rec.barrier();
-                        let kv_off = self.kv_layer_off[*kv_layer_idx];
+                        let kv_buf = &self.kv[*kv_layer_idx];
                         if *writes_kv {
                             rec.kv_write_batch(
                                 &self.k,
                                 0,
                                 &self.v,
                                 0,
-                                &self.kv,
-                                kv_off,
+                                kv_buf,
+                                0,
                                 self.pt_for(*sliding_window),
                                 0,
                                 pos0 as u32,
@@ -4545,8 +4633,8 @@ impl VkExec {
                             rec.attention_wide(
                                 &self.q,
                                 0,
-                                &self.kv,
-                                kv_off,
+                                kv_buf,
+                                0,
                                 self.pt_for(*sliding_window),
                                 0,
                                 &self.attn,
@@ -4563,8 +4651,8 @@ impl VkExec {
                             rec.attention_prefill(
                                 &self.q,
                                 0,
-                                &self.kv,
-                                kv_off,
+                                kv_buf,
+                                0,
                                 self.pt_for(*sliding_window),
                                 0,
                                 &self.attn,
@@ -4582,8 +4670,8 @@ impl VkExec {
                             rec.attention_batch(
                                 &self.q,
                                 0,
-                                &self.kv,
-                                kv_off,
+                                kv_buf,
+                                0,
                                 self.pt_for(*sliding_window),
                                 0,
                                 &self.attn,
@@ -4603,8 +4691,8 @@ impl VkExec {
                                 rec.attention_swa(
                                     &self.q,
                                     (b * qd as usize) as u64,
-                                    &self.kv,
-                                    kv_off,
+                                    kv_buf,
+                                    0,
                                     self.pt_for(*sliding_window),
                                     0,
                                     &self.attn,

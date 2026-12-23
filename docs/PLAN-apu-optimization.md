@@ -14,23 +14,15 @@ Target hardware used for development & measurement:
 - [x] `madvise(MADV_DONTNEED)` after upload on UMA + direct `DEVICE_LOCAL | HOST_VISIBLE` UMA weight upload (drops duplicate OS page-cache copy; warm load `1756 → 1290 ms`)
 - [x] Packed `f16vec2` (`v_pk_fma_f16`) inner loop in `qmm_tiled.comp` for quantized formats, flushed to FP32 every 8 K-steps (`vk_qmm_tiled_bench` Q4_K `0.60 → 1.37 TFLOPS`; Qwen3-4B Q4_K_M prefill `109.9 → 122.3 tok/s`)
 - [x] Packed `f16vec2` (`v_pk_fma_f16`) Q·K and P·V loops in `attention_prefill.comp` (`!defined(FDOT2)` path) + single-context default `kv_pages` on `<= 16 GiB` APUs in `ocakd` (`attention_prefill_128q` `980.7 → 280.7 ms`, **3.5× faster**; Qwen3-4B Q4_K_M prefill `122.3 → 137.9 tok/s`, **+94.5% vs baseline**; decode `11.1 tok/s`)
+- [x] Per-layer growable KV pool in `VkExec` (starts at 4,096 tokens / ~180 MiB on UMA, doubles on demand layer-by-layer; verified across 4,564-token prompt at `117.4 tok/s` prefill / `13.9 tok/s` decode)
+- [x] Auto-step KV default from `hq4` to `hk4v2` (-56% KV RAM) on `<= 16 GiB` APUs when `< 4 GiB` of host RAM is free
 
 ---
 
-## Experiments Queue
+## Remaining / Future Ideas
 
-### Fitting larger models
-1. **~~Zero-copy GGUF via `VK_EXT_external_memory_host`~~ (tested, blocked by `amdgpu` kernel)**
-   - Live test on RADV RENOIR / Linux 7.3: anonymous host memory imports and runs at full speed (`0.69 ms` vs `1.07 ms` device), but file-backed `mmap` (both `PROT_READ` and `PROT_READ|PROT_WRITE` `MAP_PRIVATE`) returns `VK_ERROR_INVALID_EXTERNAL_HANDLE` because RADV/amdgpu sets `AMDGPU_GEM_USERPTR_ANONONLY` (`vma->vm_file != NULL` rejected). `MADV_DONTNEED` + direct `DEVICE_LOCAL | HOST_VISIBLE` UMA upload remains the optimal path on Linux `amdgpu`.
-2. **Growable KV pool on APUs**
-   - Start with a small KV pool (e.g. 2K–4K tokens) and grow on demand so 7B–9B Q4 models fit in 11 GiB RAM for normal chats without reserving 1.4–2.6 GiB upfront.
-3. **Auto-step KV to `hk4v2` when RAM is tight**
-   - Step down from `hq4` to `hk4v2` (2.25× smaller than `q8`) when requested `max_ctx` would otherwise be truncated.
-
-### Increasing speed
-4. **Fused QKV and Gate+Up decode matvecs**
-   - Reduce per-token dispatch count (~252 → ~150) and tail-wave overhead on 7–12 CU iGPUs to close the gap between 27.5 GB/s sustained decode and 35–41 GB/s DDR4 peak.
-5. **Tiny-model / CPU-assisted speculative drafting**
-   - Leverage the near-free `batch=2..4` decode latency on DDR4-bound APUs.
-6. **Cooperative Matrix (`VK_KHR_cooperative_matrix`) for RDNA3/3.5 APUs (780M/890M/Strix Halo)**
-   - Hardware WMMA tiles for 2–3× prefill on newer APUs.
+- **~~Zero-copy GGUF via `VK_EXT_external_memory_host`~~ (tested, blocked by `amdgpu` kernel)**
+  - Live test on RADV RENOIR / Linux 7.3: anonymous host memory imports and runs at full speed (`0.69 ms` vs `1.07 ms` device), but file-backed `mmap` (both `PROT_READ` and `PROT_READ|PROT_WRITE` `MAP_PRIVATE`) returns `VK_ERROR_INVALID_EXTERNAL_HANDLE` because RADV/amdgpu sets `AMDGPU_GEM_USERPTR_ANONONLY` (`vma->vm_file != NULL` rejected). `MADV_DONTNEED` + direct `DEVICE_LOCAL | HOST_VISIBLE` UMA upload remains the optimal path on Linux `amdgpu`.
+- **Fused QKV and Gate+Up decode matvecs** (modest ~5–10% decode gain; `qmvq` already sustains ~31.4 GB/s of ~35–38 GB/s DDR4-3200).
+- **Tiny-model / CPU-assisted speculative drafting** (leverage near-free `batch=2..4` decode latency on DDR4-bound APUs).
+- **Cooperative Matrix (`VK_KHR_cooperative_matrix`)** for newer RDNA3/3.5 APUs (`780M`/`890M`/Strix Halo).

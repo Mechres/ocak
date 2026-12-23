@@ -145,16 +145,17 @@ pub fn resolve_gpu_index(devices: &[GpuDeviceInfo], selector: Option<&str>) -> R
 }
 
 /// Configures sensible defaults for low-RAM APUs / integrated GPUs before any Vulkan context is created.
-/// On UMA systems with <= 16 GiB total RAM and no explicit `OCAK_KV_QUANT`, defaults to `hq4`
-/// (Hadamard-rotated 4-bit KV: -44% KV RAM and ~1.8x less DDR attention bandwidth with minimal quality loss).
+/// On UMA systems with <= 16 GiB total RAM and no explicit `OCAK_KV_QUANT`:
+/// - defaults to `hq4` (-44% KV RAM and ~1.8x less DDR attention bandwidth with minimal quality loss)
+/// - steps down to `hk4v2` (-56% KV RAM / 2.25x smaller than `q8`) when < 4 GiB of host RAM is free.
 pub fn configure_apu_defaults() {
     #[cfg(feature = "vulkan")]
     {
         if std::env::var_os("OCAK_KV_QUANT").is_some_and(|v| !v.is_empty()) {
             return;
         }
-        let host_total = ocak_sysfs::amdgpu::host_memory().total_bytes;
-        if host_total == 0 || host_total > (16u64 << 30) {
+        let hm = ocak_sysfs::amdgpu::host_memory();
+        if hm.total_bytes == 0 || hm.total_bytes > (16u64 << 30) {
             return;
         }
         let devs = list_gpu_devices();
@@ -164,7 +165,12 @@ pub fn configure_apu_defaults() {
         let is_uma = sel.is_some_and(|d| !d.discrete)
             || ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
         if is_uma {
-            ocak_vk::set_default_kv_mode(ocak_vk::KvMode::HQ4);
+            let mode = if hm.available_bytes > 0 && hm.available_bytes < (4u64 << 30) {
+                ocak_vk::KvMode::HK4V2
+            } else {
+                ocak_vk::KvMode::HQ4
+            };
+            ocak_vk::set_default_kv_mode(mode);
         }
     }
 }
