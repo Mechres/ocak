@@ -33,6 +33,23 @@ struct SlotRow {
 /// so models that fill more than half of VRAM keep 256.
 const PREFILL_BATCH: usize = 512;
 const PREFILL_BATCH_TIGHT: usize = 256;
+/// Largest prefill batch of MoE models: each expert gets few rows of a batch, and layers with host-resident experts copy
+/// all of them to VRAM once per batch. RX 6700 XT, 2.5K-token prompts, 256 -> 1024 -> 2048: Qwen3-30B-A3B 397 -> 963 ->
+/// 1173 tok/s, MiniCPM5-15B-A2.5B 1764 -> 2336 -> 2418. Dense models gain nothing.
+const PREFILL_BATCH_MOE: usize = 2048;
+/// VRAM left free next to the batch buffers of a MoE model.
+const PREFILL_BATCH_MARGIN: u64 = 384 << 20;
+
+/// Prefill batch of a MoE model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
+/// `swa_ring`: sliding-window layers keep a ring of pages, which has room for the window and `SWA_CHUNK` tokens; a larger
+/// batch would overwrite keys that its first rows still attend to.
+fn moe_prefill_batch(free: u64, row_bytes: u64, swa_ring: bool) -> usize {
+    let mut pb = if swa_ring { crate::swa_pool::SWA_CHUNK } else { PREFILL_BATCH_MOE };
+    while pb > PREFILL_BATCH_TIGHT && pb as u64 * row_bytes + PREFILL_BATCH_MARGIN > free {
+        pb /= 2;
+    }
+    pb
+}
 /// Most layers recorded per queue submit during batched prefill; `SubmitPacer` lowers it as the context grows.
 const LAYERS_PER_SUBMIT: usize = 8;
 /// Prefill chunk used when some layer weight format has no tiled matmul kernel.
@@ -740,11 +757,6 @@ impl VkExec {
         g.prefetch_background();
         let ctx = VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?;
         let moe_fits_512 = cfg.moe.is_some() && moe_gtt_layers == 0 && g.file_len().saturating_add(2048 << 20) <= ctx.vram_bytes();
-        let pb = if g.file_len() <= ctx.vram_bytes() / 2 || moe_fits_512 {
-            PREFILL_BATCH
-        } else {
-            PREFILL_BATCH_TIGHT
-        };
         let mk = |elems: usize| -> Result<Buffer, EngineError> {
             ctx.create_device_buffer((elems.max(4) * 4) as u64)
                 .map_err(|e| EngineError::Backend(e.to_string()))
@@ -1345,7 +1357,6 @@ impl VkExec {
         } else {
             mk(cfg.head_dim / 2)?
         };
-        let head_gate_buf = mk(pb * cfg.n_head)?;
         let output = if cfg.tied_output {
             None
         } else {
@@ -1377,10 +1388,29 @@ impl VkExec {
         };
         let qd = cfg.n_head * cfg.head_dim;
         let max_hdmd_k = cfg.n_embd.max(cfg.n_ff).max(qd).max(max_v_dim);
-        let hdmd_buf = if hdmd.is_some() { mk(pb * max_hdmd_k)? } else { mk(4)? };
         // (experts, experts used per token, n_embd) of the MoE scratch buffers; zero for dense models.
         let moe_dims = cfg.moe.map_or((0, 0, 0), |m| (m.n_expert, m.n_used, cfg.n_embd));
         let scratch_ff = cfg.moe.map_or(cfg.n_ff, |m| m.scratch_ff(cfg.n_ff));
+        // Everything large is allocated by now, so the free VRAM is what the batch buffers below can use.
+        let pb = match crate::gpu_mem::free_vram(&ctx) {
+            Some(free) if cfg.moe.is_some() => {
+                let row_floats = (7 + cfg.n_deepstack.max(1)) * cfg.n_embd
+                    + 5 * qd
+                    + 2 * cfg.kv_dim()
+                    + 3 * scratch_ff
+                    + moe_dims.1 * moe_dims.2
+                    + 2 * (moe_dims.0 + moe_dims.1)
+                    + 3 * cfg.per_layer_dim * cfg.n_layer
+                    + 2 * max_conv_ch
+                    + 3 * max_v_dim
+                    + 2 * max_v_heads;
+                moe_prefill_batch(free, row_floats as u64 * 4, swa_plan.is_some())
+            }
+            _ if g.file_len() <= ctx.vram_bytes() / 2 || moe_fits_512 => PREFILL_BATCH,
+            _ => PREFILL_BATCH_TIGHT,
+        };
+        let head_gate_buf = mk(pb * cfg.n_head)?;
+        let hdmd_buf = if hdmd.is_some() { mk(pb * max_hdmd_k)? } else { mk(4)? };
         // Gemma 4 per-layer embeddings: the model projection is split per layer (256 rows each) so every layer's
         // `[tok][256]` slice comes out of its own matmul.
         let (ple_tok, ple_proj, ple_proj_norm) = if cfg.per_layer_dim > 0 {
@@ -1654,7 +1684,8 @@ impl Executor for VkExec {
         let mut hiddens = Vec::with_capacity(tokens.len());
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let chunk = &tokens[offset..(offset + chunk_max).min(tokens.len())];
+            let rows = self.pacer.rows(chunk_max, pos0 + offset);
+            let chunk = &tokens[offset..(offset + rows).min(tokens.len())];
             let chunk_end = offset + chunk.len();
             let is_last_chunk = chunk_end == tokens.len();
             let chunk_out = Out {
@@ -4880,5 +4911,21 @@ impl VkExec {
             }
             rec.barrier();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moe_prefill_batch_fits_vram_and_ring() {
+        let row = 300 << 10; // Qwen3-30B-A3B: about 300 KB per token
+        assert_eq!(moe_prefill_batch(4 << 30, row, false), 2048);
+        assert_eq!(moe_prefill_batch(800 << 20, row, false), 1024);
+        assert_eq!(moe_prefill_batch(100 << 20, row, false), PREFILL_BATCH_TIGHT);
+        // A batch must never exceed what the sliding-window ring absorbs, however much VRAM is free.
+        assert_eq!(moe_prefill_batch(u64::MAX, row, true), crate::swa_pool::SWA_CHUNK);
+        const { assert!(PREFILL_BATCH <= crate::swa_pool::SWA_CHUNK) };
     }
 }
