@@ -159,6 +159,7 @@ impl<'a> Recorder<'a> {
             let bytes = (total + total / 2).next_multiple_of(256);
             if crate::select::prefill_q256()
                 || !self.mmq
+                || !self.mmq_prefill
                 || batch < 32
                 || !x_off.is_multiple_of(4)
                 || !w_off.is_multiple_of(4)
@@ -261,6 +262,7 @@ impl<'a> Recorder<'a> {
         let bytes = (total + total / 2).next_multiple_of(256);
         if !crate::select::prefill_q256()
             && self.mmq
+            && self.mmq_prefill
             && batch >= 32
             && x_off.is_multiple_of(4)
             && r_off.is_multiple_of(4)
@@ -1261,7 +1263,7 @@ impl<'a> Recorder<'a> {
     pub fn hc_gate_mix_quant(&mut self, xn: &Buffer, gate: &Buffer, mixed: &Buffer, n: u32, hc: u32, batch: u32) {
         let total = batch as u64 * n as u64;
         let bytes = (total + total / 2).next_multiple_of(256);
-        if crate::select::prefill_q256() || !self.mmq || !n.is_multiple_of(32) || bytes > crate::select::Q8_SCRATCH_BYTES {
+        if crate::select::prefill_q256() || !self.mmq || !self.mmq_prefill || !n.is_multiple_of(32) || bytes > crate::select::Q8_SCRATCH_BYTES {
             self.hc_gate_mix_batch(xn, gate, mixed, n, hc, batch);
             return;
         }

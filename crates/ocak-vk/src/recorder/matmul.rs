@@ -184,6 +184,7 @@ impl<'a> Recorder<'a> {
     ) -> Option<u64> {
         if !swiglu_fuse_enabled()
             || !self.mmq
+            || !self.mmq_prefill
             || !gate_off.is_multiple_of(4)
             || !up_off.is_multiple_of(4)
             || !act_off.is_multiple_of(4)
@@ -538,7 +539,7 @@ impl<'a> Recorder<'a> {
             return;
         }
         if batch >= self.ctx.qmmt_min && k.is_multiple_of(32) {
-            if self.qmm_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
+            if self.mmq_prefill && self.qmm_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
                 return;
             }
             let p = &self.ctx.pipelines.qmmt[qmmt_index(ty)];

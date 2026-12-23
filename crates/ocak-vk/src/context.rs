@@ -46,6 +46,8 @@ pub struct VkContext {
     pub(crate) subgroup_size: u32,
     pub(crate) vram_bytes: u64,
     pub(crate) use_tn16: bool,
+    /// Whether batched prefill matmuls use the int8 dot-product kernel (`select::use_mmq_prefill`).
+    pub(crate) use_mmq_prefill: bool,
     /// Smallest batch for the tiled matmuls (`select::qmmt_min_batch`).
     pub(crate) qmmt_min: u32,
     pub(crate) pipelines: Pipelines,
@@ -586,6 +588,7 @@ impl VkContext {
                 chosen.info.vram_bytes,
             );
             let use_tn16 = crate::select::use_qmm_tn16(vendor_id, &device_name);
+            let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, &device_name, !chosen.info.discrete);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
             // Integrated GPUs stage from system RAM into system RAM: 16 MiB saves 48 MiB of pinned RAM.
             let staging_size = if light {
@@ -891,6 +894,7 @@ impl VkContext {
                 subgroup_size,
                 vram_bytes,
                 use_tn16,
+                use_mmq_prefill,
                 qmmt_min,
                 pipelines,
                 iq_buf,
@@ -1297,6 +1301,7 @@ impl VkContext {
             q8_cursor: 0,
             q8_cache: Vec::new(),
             mmq: mmq_enabled(),
+            mmq_prefill: self.use_mmq_prefill,
             flash_attn: true,
             attn_softcap: 0.0,
             attn_vis_end: 0,

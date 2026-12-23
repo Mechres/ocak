@@ -200,6 +200,31 @@ pub(crate) fn use_qmm_tn16(vendor_id: u32, device_name: &str) -> bool {
     .any(|p| up.contains(p))
 }
 
+/// Whether to use the integer-dot prefill matmul (`qmm_q8`) by default for this device.
+/// AMD GCN 5 / Vega APUs (`RENOIR`, `CEZANNE`, `RAVEN`, `PICASSO`, `LUCIENNE`, `BARCELO`) lack
+/// hardware `sdot4` int8 dot-product instructions (RADV emulates them in software) but have 2x-rate
+/// packed FP16 (`v_pk_fma_f16`), so FP16 tiled prefill (`qmm_tiled`) is ~45-50% faster while decode
+/// still keeps `qmv_int8`. Explicit `OCAK_MMQ=0|1` always overrides this.
+pub(crate) fn use_mmq_prefill(vendor_id: u32, device_name: &str, integrated: bool) -> bool {
+    if let Ok(v) = std::env::var("OCAK_MMQ") {
+        return v != "0";
+    }
+    use_mmq_prefill_default(vendor_id, device_name, integrated)
+}
+
+fn use_mmq_prefill_default(vendor_id: u32, device_name: &str, integrated: bool) -> bool {
+    if vendor_id == 0x1002 && integrated {
+        let up = device_name.to_ascii_uppercase();
+        if ["RENOIR", "CEZANNE", "RAVEN", "PICASSO", "LUCIENNE", "BARCELO", "VEGA"]
+            .iter()
+            .any(|p| up.contains(p))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Smallest batch that uses the tiled prefill matmul (env `OCAK_QMMT_MIN`, default 9 = `qmv_q8` `MAXB + 1`).
 pub(crate) fn qmmt_min_batch(vendor_id: u32, integrated: bool) -> u32 {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
@@ -231,5 +256,16 @@ mod tests {
     fn splitk_target_scales_down_on_integrated_gpus() {
         assert!(super::qmm_splitk_target(64, true) < super::qmm_splitk_target(64, false));
         assert!(super::qmm_splitk_target(256, true) < super::qmm_splitk_target(256, false));
+    }
+
+    #[test]
+    fn mmq_prefill_disabled_only_on_gcn5_vega_apus() {
+        assert!(!super::use_mmq_prefill_default(0x1002, "AMD Radeon Graphics (RADV RENOIR)", true));
+        assert!(!super::use_mmq_prefill_default(0x1002, "AMD Radeon Graphics (RADV CEZANNE)", true));
+        assert!(!super::use_mmq_prefill_default(0x1002, "AMD Radeon Vega 8 Graphics (RADV RAVEN)", true));
+        assert!(super::use_mmq_prefill_default(0x1002, "AMD Radeon RX 6700 XT (RADV NAVI22)", false));
+        assert!(super::use_mmq_prefill_default(0x1002, "AMD Radeon 780M (RADV PHOENIX)", true));
+        assert!(super::use_mmq_prefill_default(0x10de, "NVIDIA GeForce RTX 3080 Ti", false));
+        assert!(super::use_mmq_prefill_default(0x8086, "Intel(R) Iris(R) Xe Graphics", true));
     }
 }

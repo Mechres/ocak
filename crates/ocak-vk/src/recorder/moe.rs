@@ -358,7 +358,7 @@ impl<'a> Recorder<'a> {
         }
         let use_list = list.is_some() as u32;
         let lbuf = list.map(|b| b.buf).unwrap_or(self.ctx.iq_buf);
-        if let Some(qi) = qmmq_index(ty) {
+        if let Some(qi) = self.mmq_prefill.then(|| qmmq_index(ty)).flatten() {
             if x_stride == k && w_off.is_multiple_of(4) && slice_bytes.is_multiple_of(4) {
                 if let Some(q_off) = self.quantize_q8(x, x_off, k, x_rows) {
                     let n = x_rows as u64 * k as u64;

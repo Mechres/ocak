@@ -19,6 +19,7 @@ pub struct Recorder<'a> {
     /// Any dispatch other than such a matmul (or any copy / fill) clears it, since it might rewrite x.
     pub(crate) q8_cache: Vec<(vk::Buffer, u64, u32, u32, u64)>,
     pub(crate) mmq: bool,
+    pub(crate) mmq_prefill: bool,
     pub(crate) flash_attn: bool,
     /// Gemma 2 attention-logit soft-cap (`cap * tanh(score / cap)`); 0 disables it. Pushed to the plain and split
     /// attention shaders; the flash-style prefill kernel does not implement it, so prefill falls back to the plain one.
@@ -83,6 +84,7 @@ impl<'a> Recorder<'a> {
     /// OCAK_MMQ=0).
     pub fn set_mmq(&mut self, enable: bool) {
         self.mmq = enable;
+        self.mmq_prefill = enable;
     }
 
     pub fn set_defer_barriers(&mut self, defer: bool) {

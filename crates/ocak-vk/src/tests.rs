@@ -3575,6 +3575,7 @@ fn vk_add_rms_norm_quant_matches_plain() {
 
         // Fused path: add_rms_norm_batch (batch >= 32 -> add_rms_norm_quant + q8_cache_put).
         let mut rec = c.begin();
+        rec.set_mmq(true);
         rec.set_defer_barriers(true);
         rec.add_rms_norm_batch(&bx2, 0, &br, 0, &bw, 0, &bo2, 0, n, 1e-5, batch);
         rec.barrier();
