@@ -1,4 +1,5 @@
 //! Transformer elementwise ops and paged GQA attention on the CPU.
+use rayon::prelude::*;
 pub const PAGE: usize = 16;
 
 pub fn rms_norm(x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
@@ -530,42 +531,49 @@ pub fn deltanet_step(
     let v_all = &qkv[2 * k_total..2 * k_total + n_v_heads * head_dim];
     let q_scale = 1.0 / (head_dim as f32).sqrt();
 
-    let mut q_norm = vec![0f32; head_dim];
-    let mut k_norm = vec![0f32; head_dim];
-    for h in 0..n_v_heads {
-        let kh = h % n_k_heads;
-        let qh = &q_all[kh * head_dim..(kh + 1) * head_dim];
-        let kh_v = &k_all[kh * head_dim..(kh + 1) * head_dim];
-        let q_inv = 1.0 / (qh.iter().map(|v| v * v).sum::<f32>() + eps).sqrt() * q_scale;
-        let k_inv = 1.0 / (kh_v.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
-        for i in 0..head_dim {
-            q_norm[i] = qh[i] * q_inv;
-            k_norm[i] = kh_v[i] * k_inv;
-        }
-        let ab = alpha[h] + dt_bias[h];
-        let sp = if ab > 20.0 { ab } else { (1.0 + ab.exp()).ln() };
-        let g = (sp * ssm_a[h]).exp();
-        let b = 1.0 / (1.0 + (-beta[h]).exp());
-
-        let sh = &mut state[h * head_dim * head_dim..(h + 1) * head_dim * head_dim];
-        let vh = &v_all[h * head_dim..(h + 1) * head_dim];
-        let oh = &mut out[h * head_dim..(h + 1) * head_dim];
-        for j in 0..head_dim {
-            let row = &mut sh[j * head_dim..(j + 1) * head_dim];
-            let mut sk = 0f32;
-            for i in 0..head_dim {
-                row[i] *= g;
-                sk += row[i] * k_norm[i];
+    let hd2 = head_dim * head_dim;
+    // v-heads are independent; split the 2 MiB state across cores (16 heads in the model).
+    state
+        .par_chunks_mut(hd2)
+        .zip(out.par_chunks_mut(head_dim))
+        .enumerate()
+        .for_each(|(h, (sh, oh))| {
+            if h >= n_v_heads {
+                return;
             }
-            let dj = (vh[j] - sk) * b;
-            let mut o_j = 0f32;
+            let kh = h % n_k_heads;
+            let qh = &q_all[kh * head_dim..(kh + 1) * head_dim];
+            let kh_v = &k_all[kh * head_dim..(kh + 1) * head_dim];
+            let q_inv = 1.0 / (qh.iter().map(|v| v * v).sum::<f32>() + eps).sqrt() * q_scale;
+            let k_inv = 1.0 / (kh_v.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+            let mut q_norm = [0f32; 256];
+            let mut k_norm = [0f32; 256];
+            let (q_norm, k_norm) = (&mut q_norm[..head_dim], &mut k_norm[..head_dim]);
             for i in 0..head_dim {
-                row[i] += k_norm[i] * dj;
-                o_j += row[i] * q_norm[i];
+                q_norm[i] = qh[i] * q_inv;
+                k_norm[i] = kh_v[i] * k_inv;
             }
-            oh[j] = o_j;
-        }
-    }
+            let ab = alpha[h] + dt_bias[h];
+            let sp = if ab > 20.0 { ab } else { (1.0 + ab.exp()).ln() };
+            let g = (sp * ssm_a[h]).exp();
+            let b = 1.0 / (1.0 + (-beta[h]).exp());
+            let vh = &v_all[h * head_dim..(h + 1) * head_dim];
+            for j in 0..head_dim {
+                let row = &mut sh[j * head_dim..(j + 1) * head_dim];
+                let mut sk = 0f32;
+                for i in 0..head_dim {
+                    row[i] *= g;
+                    sk += row[i] * k_norm[i];
+                }
+                let dj = (vh[j] - sk) * b;
+                let mut o_j = 0f32;
+                for i in 0..head_dim {
+                    row[i] += k_norm[i] * dj;
+                    o_j += row[i] * q_norm[i];
+                }
+                oh[j] = o_j;
+            }
+        });
 }
 
 pub fn gated_rms_norm_heads(x: &[f32], w: &[f32], z: &[f32], out: &mut [f32], n_heads: usize, head_dim: usize, eps: f32) {

@@ -311,7 +311,116 @@ void ssm_conv_silu_snap_f32(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Qwen3.5 Gated DeltaNet recurrence (matches ocak-vk deltanet_step.comp)
+// 4. Qwen4 causal GQA attention over an f32 KV cache: 8-warp Split-K Flash Decoding.
+//    Grid = (n_heads, n_tokens); token t attends to positions 0..=pos0+t. Each warp
+//    reduces a slice of the positions with an online softmax + DPP wave32 sums, and
+//    the 8 partial (m, l, acc) states merge in LDS. The per-(token, head) math does
+//    not depend on the grid, so a single-token launch and a batched one are bit-identical.
+// ---------------------------------------------------------------------------
+#define QA_SPLITS 8u
+extern "C" __global__ __launch_bounds__(256)
+void qwen4_attn_f32(
+    const float* __restrict__ q,     // [n_tokens, n_heads, hd]
+    const float* __restrict__ kvk,   // [n_pos, n_kv, hd]
+    const float* __restrict__ kvv,   // [n_pos, n_kv, hd]
+    float* __restrict__ o,           // [n_tokens, n_heads, hd]
+    const u32* __restrict__ pos_buf, // [1] base position of the launch (graph replay), or null
+    u32 n_heads, u32 n_kv, u32 hd, u32 pos0, u32 n_tokens, float scale
+) {
+    __shared__ float sm_m[QA_SPLITS];
+    __shared__ float sm_l[QA_SPLITS];
+    __shared__ float sm_acc[QA_SPLITS][256];
+
+    u32 h = blockIdx.x;
+    u32 t = blockIdx.y;
+    u32 warp = threadIdx.x >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 base = pos_buf ? pos_buf[1] : pos0;
+    u32 n_pos = base + t + 1u;
+    u32 group = n_heads / n_kv;
+    u32 kvh = h / group;
+    const float* qp = q + ((u64)t * n_heads + h) * hd;
+    float qv[8];
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 d = lane + 32u * j;
+        qv[j] = (d < hd) ? qp[d] * scale : 0.0f;
+    }
+    u32 per = (n_pos + QA_SPLITS - 1u) / QA_SPLITS;
+    u32 lo = warp * per;
+    u32 hi = min(n_pos, lo + per);
+    float m = -3.402823466e38f;
+    float l = 0.0f;
+    float acc[8];
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) acc[j] = 0.0f;
+    for (u32 p = lo; p < hi; p++) {
+        const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
+        float part = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            if (d < hd) part = __fmaf_rn(qv[j], kp[d], part);
+        }
+        float s = wave32_sum_f32(part);
+        float m_new = fmaxf(m, s);
+        float alpha = __expf(m - m_new);
+        float pe = __expf(s - m_new);
+        l = l * alpha + pe;
+        const float* vp = kvv + ((u64)p * n_kv + kvh) * hd;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            if (d < hd) acc[j] = __fmaf_rn(acc[j], alpha, pe * vp[d]);
+        }
+        m = m_new;
+    }
+    if (lane == 0u) {
+        sm_m[warp] = m;
+        sm_l[warp] = l;
+    }
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 d = lane + 32u * j;
+        if (d < hd) sm_acc[warp][d] = acc[j];
+    }
+    lds_barrier();
+    float gm = -3.402823466e38f;
+    for (u32 w = 0u; w < QA_SPLITS; w++) gm = fmaxf(gm, sm_m[w]);
+    float wk[QA_SPLITS];
+    float L = 0.0f;
+    for (u32 w = 0u; w < QA_SPLITS; w++) {
+        wk[w] = (sm_l[w] > 0.0f) ? __expf(sm_m[w] - gm) : 0.0f;
+        L += sm_l[w] * wk[w];
+    }
+    float* op = o + ((u64)t * n_heads + h) * hd;
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 d = lane + 32u * j;
+        if (d < hd) {
+            float sum = 0.0f;
+            for (u32 w = 0u; w < QA_SPLITS; w++) sum = __fmaf_rn(sm_acc[w][d], wk[w], sum);
+            op[d] = sum / L;
+        }
+    }
+}
+
+// KV append at a device-read position (graph replay safe): dst[pos[0]*row + i] = src[i].
+extern "C" __global__ __launch_bounds__(256)
+void kv_store_f32(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    const u32* __restrict__ pos_buf,
+    u32 row
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= row) return;
+    u32 b = blockIdx.y;
+    dst[(u64)(pos_buf[1] + b) * row + i] = src[(u64)b * row + i];
+}
+
+// ---------------------------------------------------------------------------
+// 5. Qwen3.5 Gated DeltaNet recurrence (matches ocak-vk deltanet_step.comp)
 //    8-lane cluster per state row, 32 rows/WG, TC=16 tokens staged in LDS.
 // ---------------------------------------------------------------------------
 #define DN_RPW  32u
@@ -715,6 +824,47 @@ void gated_rms_norm_q8_f32(
     }
 }
 
+// 1-token gated RMSNorm (sigmoid gate, the Qwen4 form) + fused Q8 activation quantize.
+extern "C" __global__ __launch_bounds__(128)
+void gated_rms_norm_sig_q8_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ z,
+    float* __restrict__ o,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n_heads,
+    u32 head_dim,
+    float eps
+) {
+    __shared__ float smem[4];
+    u32 h = blockIdx.x;
+    if (h >= n_heads) return;
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5;
+    u32 lane = tid & 31u;
+    u64 base = (u64)h * head_dim;
+    float acc = 0.0f;
+    for (u32 d = tid; d < head_dim; d += 128u) {
+        float v = x[base + d];
+        acc = __fmaf_rn(v, v, acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (lane == 0u) smem[warp] = acc;
+    lds_barrier();
+    float tot = smem[0] + smem[1] + smem[2] + smem[3];
+    float sc = rsqrtf(tot / (float)head_dim + eps);
+    u32 bph = head_dim >> 5;
+    for (u32 b = warp; b < bph; b += 4u) {
+        u32 d = b * 32u + lane;
+        float zv = z[base + d];
+        float sig = 1.0f / (1.0f + __expf(-zv));
+        float v = x[base + d] * sc * w[d] * sig;
+        o[base + d] = v;
+        warp_quant_q8_block(v, lane, h * bph + b, xq, xsc);
+    }
+}
+
 // 1-token mul_sigmoid + fused Q8 quantize (1 warp per 32-element block, 8 blocks/WG; tails zero-padded).
 extern "C" __global__ __launch_bounds__(256)
 void mul_sigmoid_q8_f32(
@@ -857,6 +1007,12 @@ void mul_sigmoid_f32(
 ) {
     u32 i = blockIdx.x * 256u + threadIdx.x;
     if (i < n) x[i] *= 1.0f / (1.0f + __expf(-g[i]));
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void silu_f32(float* __restrict__ y, const float* __restrict__ x, u32 n) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n) { float v = x[i]; y[i] = v / (1.0f + __expf(-v)); }
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -1021,9 +1177,13 @@ pub struct HipHybridOps {
     deltanet_step_f32: HipFunction,
     deltanet_step_tok_f32: HipFunction,
     deltanet_step_tok_snap_f32: HipFunction,
+    qwen4_attn_f32: HipFunction,
+    kv_store_f32: HipFunction,
     gated_rms_norm_f32: HipFunction,
     gated_rms_norm_q8_f32: HipFunction,
+    gated_rms_norm_sig_q8_f32: HipFunction,
     split_qg_f32: HipFunction,
+    silu_f32: HipFunction,
     mul_sigmoid_f32: HipFunction,
     mul_sigmoid_q8_f32: HipFunction,
     mul_head_sigmoid_f32: HipFunction,
@@ -1045,9 +1205,13 @@ impl HipHybridOps {
             deltanet_step_f32: module.function("deltanet_step_f32")?,
             deltanet_step_tok_f32: module.function("deltanet_step_tok_f32")?,
             deltanet_step_tok_snap_f32: module.function("deltanet_step_tok_snap_f32")?,
+            qwen4_attn_f32: module.function("qwen4_attn_f32")?,
+            kv_store_f32: module.function("kv_store_f32")?,
             gated_rms_norm_f32: module.function("gated_rms_norm_f32")?,
             gated_rms_norm_q8_f32: module.function("gated_rms_norm_q8_f32")?,
+            gated_rms_norm_sig_q8_f32: module.function("gated_rms_norm_sig_q8_f32")?,
             split_qg_f32: module.function("split_qg_f32")?,
+            silu_f32: module.function("silu_f32")?,
             mul_sigmoid_f32: module.function("mul_sigmoid_f32")?,
             mul_sigmoid_q8_f32: module.function("mul_sigmoid_q8_f32")?,
             mul_head_sigmoid_f32: module.function("mul_head_sigmoid_f32")?,
@@ -1332,6 +1496,87 @@ impl HipHybridOps {
         }
     }
 
+    /// Dense causal GQA attention over an f32 KV cache: `q[n_heads, hd]`, `kv{n_k,v}[n_pos, n_kv, hd]`,
+    /// `o[n_heads, hd]`. One warp per query head, `scale` applied to q.
+    #[allow(clippy::too_many_arguments)]
+    /// Causal GQA attention over an f32 KV cache for `n_tokens` consecutive tokens starting at `pos0`
+    /// (token `t` attends to `0..=pos0+t`): 8-warp Split-K Flash Decoding per (head, token).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_attn(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kvk: &HipBuffer,
+        kvv: &HipBuffer,
+        o: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        pos0: u32,
+        n_tokens: u32,
+        scale: f32,
+    ) -> Result<(), HipError> {
+        if n_heads == 0 || n_kv == 0 || !n_heads.is_multiple_of(n_kv) || head_dim == 0 || head_dim > 256 {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn invalid geometry heads={n_heads}/{n_kv} head_dim={head_dim} (1..=256)"
+            )));
+        }
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        let mut qp = q.as_device_ptr();
+        let mut kp = kvk.as_device_ptr();
+        let mut vp = kvv.as_device_ptr();
+        let mut op = o.as_device_ptr();
+        let mut pp = pos_buf.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut nh = n_heads;
+        let mut nk = n_kv;
+        let mut hd = head_dim;
+        let mut p0 = pos0;
+        let mut nt = n_tokens;
+        let mut sc = scale;
+        let mut params: [*mut c_void; 11] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut p0 as *mut _ as *mut c_void,
+            &mut nt as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        unsafe { self.qwen4_attn_f32.launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// `dst[(pos+b)*row ..] = src[b*row ..]` for `batch` rows, with `pos` read from a device buffer: the
+    /// append offset is not baked into the launch, so a captured graph replays at any position.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store(
+        &self,
+        stream: &HipStream,
+        dst: &HipBuffer,
+        src: &HipBuffer,
+        pos_buf: &HipBuffer,
+        row: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut dp = dst.as_device_ptr();
+        let mut sp = src.as_device_ptr();
+        let mut pp = pos_buf.as_device_ptr();
+        let mut r = row;
+        let mut params: [*mut c_void; 4] = [
+            &mut dp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+        ];
+        unsafe { self.kv_store_f32.launch(stream, (row.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+    }
+
     pub fn gated_rms_norm_q8(
         &self,
         stream: &HipStream,
@@ -1372,6 +1617,52 @@ impl HipHybridOps {
         ];
         unsafe {
             self.gated_rms_norm_q8_f32
+                .launch(stream, (n_heads, 1, 1), (128, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Qwen4's gated RMS norm: `o = x * rsqrt(mean(x^2)+eps) * w * sigmoid(z)`, also writing the Q8 form of `o`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_rms_norm_sig_q8(
+        &self,
+        stream: &HipStream,
+        x: &HipBuffer,
+        w: &HipBuffer,
+        z: &HipBuffer,
+        o: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n_heads: u32,
+        head_dim: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if head_dim == 0 || !head_dim.is_multiple_of(32) {
+            return Err(HipError::InvalidArg(format!(
+                "gated_rms_norm_sig_q8 head_dim={head_dim} must be non-zero multiple of 32"
+            )));
+        }
+        let mut xp = x.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut zp = z.as_device_ptr();
+        let mut op = o.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nh = n_heads;
+        let mut hd = head_dim;
+        let mut eps = eps;
+        let mut params: [*mut c_void; 9] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut zp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.gated_rms_norm_sig_q8_f32
                 .launch(stream, (n_heads, 1, 1), (128, 1, 1), 0, &mut params)
         }
     }
@@ -1543,6 +1834,22 @@ impl HipHybridOps {
         unsafe {
             self.split_qg_f32
                 .launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Plain SiLU (`y = silu(x)`), elementwise; `y` may alias `x`.
+    pub fn silu(&self, stream: &HipStream, x: &HipBuffer, y: &HipBuffer, n: u32) -> Result<(), HipError> {
+        let mut xp = x.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut n = n;
+        let mut params: [*mut c_void; 3] = [
+            &mut yp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.silu_f32
+                .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
         }
     }
 

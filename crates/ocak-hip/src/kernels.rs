@@ -178,6 +178,123 @@ void rms_norm_f32(
 // ---------------------------------------------------------------------------
 // 2. Quantize activations to int8 blocks of 32 (GROUP32 and opt-in GROUP256)
 // ---------------------------------------------------------------------------
+// Hyper-connection low-rank epilogue over `batch` rows: scale by 1/hc, silu the head rows into `inp`,
+// and (when `inject`) move the trailing `hc` rows of each row to `inj` (not silu'd).
+extern "C" __global__ __launch_bounds__(256)
+void hc_lo_f32(
+    const float* __restrict__ li,
+    float* __restrict__ inp,
+    float* __restrict__ inj,
+    u32 rows,
+    u32 hc,
+    u32 inject,
+    u32 batch
+) {
+    u32 head = rows - (inject ? hc : 0u);
+    u32 gid = blockIdx.x * 256u + threadIdx.x;
+    u32 t = gid / rows;
+    u32 i = gid - t * rows;
+    if (t >= batch) return;
+    float inv = 1.0f / (float)hc;
+    const float* l = li + (u64)t * rows;
+    if (i < head) {
+        float v = l[i] * inv;
+        inp[(u64)t * head + i] = v / (1.0f + expf(-v));
+    } else {
+        inj[(u64)t * hc + (i - head)] = l[i] * inv;
+    }
+}
+
+// Hyper-connection low-rank epilogue + Q8 of the head: scale by 1/hc, silu the head rows into
+// `inp` and quantize them (same warp_quant_q8_block as quant_q8), move the inject tail to `inj`.
+// Requires (n - hc) % 32 == 0 when inject (one batch row) so the Q8 collective is warp-uniform.
+extern "C" __global__ __launch_bounds__(256)
+void hc_lo_q8_f32(
+    const float* __restrict__ li,
+    float* __restrict__ inp,
+    float* __restrict__ inj,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n,
+    u32 hc,
+    u32 inject
+) {
+    u32 head = n - (inject ? hc : 0u);
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n) return;
+    float inv = 1.0f / (float)hc;
+    float v = li[i] * inv;
+    if (i < head) {
+        float sv = v / (1.0f + expf(-v));
+        inp[i] = sv;
+        warp_quant_q8_block(sv, i & 31u, i >> 5, xq, xsc);
+    } else {
+        inj[i - head] = v;
+    }
+}
+
+// Hyper-connection reduce: mixed[d] = (1/hc) * sum_s xn[s*n+d] * sigmoid(gate[s*n+d]).
+extern "C" __global__ __launch_bounds__(256)
+void hc_reduce_f32(
+    const float* __restrict__ xn,
+    const float* __restrict__ gate,
+    float* __restrict__ mixed,
+    u32 n,
+    u32 hc
+) {
+    u32 d = blockIdx.x * 256u + threadIdx.x;
+    if (d >= n) return;
+    float acc = 0.0f;
+    for (u32 s = 0u; s < hc; s++) {
+        float g = gate[s * n + d];
+        acc = __fmaf_rn(xn[s * n + d], 1.0f / (1.0f + __expf(-g)), acc);
+    }
+    mixed[d] = acc * (1.0f / (float)hc);
+}
+
+// Hyper-connection combine: res[s*n+d] += y[d] * 2*sigmoid(inject[s]) for every stream s.
+extern "C" __global__ __launch_bounds__(256)
+void hc_combine_f32(
+    float* __restrict__ res,
+    const float* __restrict__ y,
+    const float* __restrict__ inject,
+    u32 n,
+    u32 hc
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n * hc) return;
+    u32 s = i / n;
+    u32 d = i - s * n;
+    res[i] = __fmaf_rn(2.0f / (1.0f + __expf(-inject[s])), y[d], res[i]);
+}
+
+// Batched sigmoid dot: out[t] = sigmoid(sum_i x[t*n+i] * w[i]) (shared-expert scalar gate).
+extern "C" __global__ __launch_bounds__(256)
+void dot_sig_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    u32 n,
+    u32 batch
+) {
+    __shared__ float sm[8];
+    u32 t = blockIdx.x;
+    if (t >= batch) return;
+    u32 lid = threadIdx.x;
+    const float* xr = x + (u64)t * n;
+    float ss = 0.0f;
+    for (u32 i = lid; i < n; i += 256u) ss = __fmaf_rn(xr[i], w[i], ss);
+    ss = wave32_sum_f32(ss);
+    if ((lid & 31u) == 0u) sm[lid >> 5] = ss;
+    lds_barrier();
+    if (lid == 0u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (u32 k = 0u; k < 8u; k++) tot += sm[k];
+        out[t] = 1.0f / (1.0f + __expf(-tot));
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void quant_q8(
     const f32x4* __restrict__ x4,
@@ -2362,6 +2479,11 @@ pub struct HipKernels {
     _module: Arc<HipModule>,
     rms_norm_f32: HipFunction,
     quant_q8: HipFunction,
+    hc_lo: HipFunction,
+    hc_lo_q8: HipFunction,
+    hc_reduce: HipFunction,
+    hc_combine: HipFunction,
+    dot_sig: HipFunction,
     quant_q8_g256: HipFunction,
     qmv_f32: HipFunction,
     qmv_f16: HipFunction,
@@ -2452,6 +2574,11 @@ impl HipKernels {
         Ok(Self {
             rms_norm_f32: module.function("rms_norm_f32")?,
             quant_q8: module.function("quant_q8")?,
+            hc_lo: module.function("hc_lo_f32")?,
+            hc_lo_q8: module.function("hc_lo_q8_f32")?,
+            hc_reduce: module.function("hc_reduce_f32")?,
+            hc_combine: module.function("hc_combine_f32")?,
+            dot_sig: module.function("dot_sig_f32")?,
             quant_q8_g256: module.function("quant_q8_g256")?,
             qmv_f32: module.function("qmv_f32")?,
             qmv_f16: module.function("qmv_f16")?,
@@ -2581,6 +2708,150 @@ impl HipKernels {
             &mut eps as *mut _ as *mut c_void,
         ];
         unsafe { self.rms_norm_f32.launch(stream, (rows, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Hyper-connection low-rank epilogue: `inp = silu(li[..n] / hc)`; with `inject` the trailing `hc`
+    /// values of `li` are copied to `inj` scaled by 1/hc (the inject tail is not silu'd).
+    pub fn hc_lo(
+        &self,
+        stream: &HipStream,
+        li: &HipBuffer,
+        inp: &HipBuffer,
+        inj: &HipBuffer,
+        n: u32,
+        hc: u32,
+        inject: bool,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut lp = li.as_device_ptr();
+        let mut ip = inp.as_device_ptr();
+        let mut jp = inj.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut ij = inject as u32;
+        let mut b = batch;
+        let mut params: [*mut c_void; 7] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut ij as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        let total = batch * n;
+        unsafe { self.hc_lo.launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// `hc_lo` for one batch row that also writes the Q8 form of the silu head (bit-identical to a
+    /// following `quant_q8`). Requires `(n - hc) % 32 == 0` when `inject`.
+    pub fn hc_lo_q8(
+        &self,
+        stream: &HipStream,
+        li: &HipBuffer,
+        inp: &HipBuffer,
+        inj: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        hc: u32,
+        inject: bool,
+    ) -> Result<(), HipError> {
+        let mut lp = li.as_device_ptr();
+        let mut ip = inp.as_device_ptr();
+        let mut jp = inj.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut ij = inject as u32;
+        let mut params: [*mut c_void; 8] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut ij as *mut _ as *mut c_void,
+        ];
+        unsafe { self.hc_lo_q8.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Hyper-connection reduce: `mixed[d] = mean_s(xn[s*n+d] * sigmoid(gate[s*n+d]))`.
+    pub fn hc_reduce(
+        &self,
+        stream: &HipStream,
+        xn: &HipBuffer,
+        gate: &HipBuffer,
+        mixed: &HipBuffer,
+        n: u32,
+        hc: u32,
+    ) -> Result<(), HipError> {
+        let mut xp = xn.as_device_ptr();
+        let mut gp = gate.as_device_ptr();
+        let mut mp = mixed.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut params: [*mut c_void; 5] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+        ];
+        unsafe { self.hc_reduce.launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Hyper-connection combine: `res[s*n+d] += y[d] * 2*sigmoid(inject[s])` for every stream.
+    pub fn hc_combine(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        y: &HipBuffer,
+        inject: &HipBuffer,
+        n: u32,
+        hc: u32,
+    ) -> Result<(), HipError> {
+        let mut rp = res.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut jp = inject.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut params: [*mut c_void; 5] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+        ];
+        let total = n * hc;
+        unsafe { self.hc_combine.launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Shared-expert scalar gate: `out[t] = sigmoid(dot(x[t*n..], w))` for `batch` rows, one block each.
+    pub fn dot_sig(
+        &self,
+        stream: &HipStream,
+        x: &HipBuffer,
+        w: &HipBuffer,
+        out: &HipBuffer,
+        n: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut xp = x.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut op = out.as_device_ptr();
+        let mut nn = n;
+        let mut b = batch;
+        let mut params: [*mut c_void; 5] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        unsafe { self.dot_sig.launch(stream, (batch, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn quant_q8(&self, stream: &HipStream, x: &HipBuffer, xq: &HipBuffer, xsc: &HipBuffer, n_blocks: u32) -> Result<(), HipError> {

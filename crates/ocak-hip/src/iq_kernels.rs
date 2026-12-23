@@ -284,7 +284,7 @@ void NAME( \
             acc = __fmaf_rn(d * xsc[blk].x, (float)s, acc); \
         } \
     } \
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32); \
+    acc = wave32_sum_f32(acc); \
     if (tid == 0u && row < m) y[row] = acc; \
 }
 
@@ -327,7 +327,7 @@ void NAME( \
     for (u32 t = 0u; t < MAXB; t++) { \
         if (t < batch) { \
             float v = acc[t]; \
-            for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32); \
+            v = wave32_sum_f32(v); \
             if (tid == 0u && row < m) y[(u64)t * m + row] = v; \
         } \
     } \
@@ -362,7 +362,7 @@ void NAME( \
             acc = __fmaf_rn(xsc[blk].x, __fmaf_rn(d0, (float)i0, d1 * (float)i1), acc); \
         } \
     } \
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32); \
+    acc = wave32_sum_f32(acc); \
     if (tid == 0u && row < m) y[row] = acc; \
 }
 
@@ -406,7 +406,7 @@ void NAME( \
     for (u32 t = 0u; t < MAXB; t++) { \
         if (t < batch) { \
             float v = acc[t]; \
-            for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32); \
+            v = wave32_sum_f32(v); \
             if (tid == 0u && row < m) y[(u64)t * m + row] = v; \
         } \
     } \
@@ -443,7 +443,7 @@ void NAME( \
             acc = __fmaf_rn(xsc[blk].x, __fmaf_rn(d0, (float)i0, d1 * (float)i1), acc); \
         } \
     } \
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32); \
+    acc = wave32_sum_f32(acc); \
     if (tid == 0u && row < m) y[row] = acc; \
 }
 
@@ -489,7 +489,7 @@ void NAME( \
     for (u32 t = 0u; t < MAXB; t++) { \
         if (t < batch) { \
             float v = acc[t]; \
-            for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32); \
+            v = wave32_sum_f32(v); \
             if (tid == 0u && row < m) y[(u64)t * m + row] = v; \
         } \
     } \
@@ -532,7 +532,7 @@ void NAME( \
     _Pragma("unroll") \
     for (u32 t = 0u; t < (NB); t++) { \
         float v = acc[t]; \
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32); \
+        v = wave32_sum_f32(v); \
         if (tid == 0u && row < m) y[(u64)t * m + row] = v; \
     } \
 }
@@ -575,7 +575,7 @@ void NAME( \
     _Pragma("unroll") \
     for (u32 t = 0u; t < (NB); t++) { \
         float v = acc[t]; \
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32); \
+        v = wave32_sum_f32(v); \
         if (tid == 0u && row < m) y[(u64)t * m + row] = v; \
     } \
 }
@@ -620,7 +620,7 @@ void NAME( \
     _Pragma("unroll") \
     for (u32 t = 0u; t < (NB); t++) { \
         float v = acc[t]; \
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32); \
+        v = wave32_sum_f32(v); \
         if (tid == 0u && row < m) y[(u64)t * m + row] = v; \
     } \
 }

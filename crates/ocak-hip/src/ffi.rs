@@ -3,6 +3,7 @@
 use libloading::{Library, Symbol};
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, thiserror::Error)]
 pub enum HipError {
@@ -220,8 +221,13 @@ fn opt_sym<T: Copy>(lib: &Library, name: &[u8]) -> Option<T> {
     unsafe { lib.get::<T>(name).ok().map(|s| *s) }
 }
 
+static INSTANCE: OnceLock<Arc<HipApi>> = OnceLock::new();
+
 impl HipApi {
-    pub fn load() -> Result<Self, HipError> {
+    pub fn load() -> Result<Arc<Self>, HipError> {
+        if let Some(instance) = INSTANCE.get() {
+            return Ok(instance.clone());
+        }
         let mut found = None;
         for cand in [
             "libamdhip64.so.7",
@@ -238,7 +244,7 @@ impl HipApi {
         }
         let (lib, library_name) = found.ok_or(HipError::Unavailable)?;
 
-        Ok(Self {
+        let api = Self {
             get_error_string: opt_sym(&lib, b"hipGetErrorString\0"),
             get_device_count: sym(&lib, b"hipGetDeviceCount\0")?,
             set_device: sym(&lib, b"hipSetDevice\0")?,
@@ -284,7 +290,11 @@ impl HipApi {
             graph_destroy: opt_sym(&lib, b"hipGraphDestroy\0"),
             _lib: lib,
             library_name,
-        })
+        };
+
+        let arc = Arc::new(api);
+        let _ = INSTANCE.set(arc.clone());
+        Ok(arc)
     }
 
     pub fn check(&self, rc: c_int) -> Result<(), HipError> {

@@ -61,7 +61,7 @@ fn acquire_sync_mem_guard() -> Result<std::sync::RwLockReadGuard<'static, ()>, H
 const BUFFER_TAIL_PAD: usize = 16;
 
 pub struct HipContext {
-    pub(crate) api: HipApi,
+    pub(crate) api: Arc<HipApi>,
     pub info: DeviceInfo,
     rtc: OnceLock<Result<Hiprtc, (bool, String)>>,
 }
@@ -287,6 +287,7 @@ impl HipContext {
     /// and loads the resulting HSACO into a `HipModule`.
     pub fn compile_module(self: &Arc<Self>, source: &str, unit_name: &str, extra_opts: &[&str]) -> Result<HipModule, HipError> {
         let rtc = self.rtc()?;
+        crate::audit::record_module(unit_name, &self.info.gfx_arch, extra_opts);
         let patched;
         let source = if crate::prelude::needs_portable_prelude(&self.info.gfx_arch) {
             patched = crate::prelude::portable_for_rdna3(source);
@@ -453,6 +454,7 @@ impl HipBuffer {
         }
         let _guard = acquire_sync_mem_guard()?;
         let dst = self.device_ptr_at(byte_offset)?;
+        crate::audit::record_memcpy("h2d", src.len());
         self.alloc
             .ctx
             .api
@@ -478,6 +480,7 @@ impl HipBuffer {
         }
         let _guard = acquire_sync_mem_guard()?;
         let src = self.device_ptr_at(byte_offset)?;
+        crate::audit::record_memcpy("d2h", dst.len());
         self.alloc.ctx.api.check(unsafe {
             (self.alloc.ctx.api.memcpy)(
                 dst.as_mut_ptr() as *mut c_void,
@@ -510,6 +513,7 @@ impl HipBuffer {
             return Ok(());
         }
         let dst = self.device_ptr_at(byte_offset)?;
+        crate::audit::record_memcpy("h2d", bytes);
         self.alloc.ctx.api.check(unsafe {
             (self.alloc.ctx.api.memcpy_async)(dst, src.host_ptr as *const c_void, bytes, MemcpyKind::H2D.raw(), stream.raw)
         })
@@ -537,6 +541,7 @@ impl HipBuffer {
             return Ok(());
         }
         let src = self.device_ptr_at(byte_offset)?;
+        crate::audit::record_memcpy("d2h", bytes);
         self.alloc.ctx.api.check(unsafe {
             (self.alloc.ctx.api.memcpy_async)(dst.host_ptr, src as *const c_void, bytes, MemcpyKind::D2H.raw(), stream.raw)
         })
@@ -588,6 +593,7 @@ impl HipBuffer {
         }
         let dst_p = self.device_ptr_at(dst_offset)?;
         let src_p = src.device_ptr_at(src_offset)?;
+        crate::audit::record_memcpy("d2d", bytes);
         self.alloc
             .ctx
             .api
@@ -643,7 +649,13 @@ unsafe impl Send for HipStream {}
 
 impl HipStream {
     pub fn synchronize(&self) -> Result<(), HipError> {
-        self.ctx.api.check(unsafe { (self.ctx.api.stream_sync)(self.raw) })
+        if !crate::audit::enabled() {
+            return self.ctx.api.check(unsafe { (self.ctx.api.stream_sync)(self.raw) });
+        }
+        let t0 = std::time::Instant::now();
+        let r = self.ctx.api.check(unsafe { (self.ctx.api.stream_sync)(self.raw) });
+        crate::audit::record_sync(t0.elapsed().as_nanos() as u64);
+        r
     }
 
     pub fn wait_event(&self, event: &HipEvent) -> Result<(), HipError> {
@@ -734,6 +746,7 @@ impl HipStream {
         let inst_rc = unsafe { inst(&mut exec, graph_guard.graph, ptr::null_mut(), ptr::null_mut(), 0) };
         drop(graph_guard);
         self.ctx.api.check(inst_rc)?;
+        crate::audit::record_graph_capture();
         Ok(HipGraphExec {
             ctx: Arc::clone(&self.ctx),
             raw: exec,
@@ -802,6 +815,7 @@ impl HipGraphExec {
             .api
             .graph_launch
             .ok_or_else(|| HipError::Symbol("hipGraphLaunch unavailable".into()))?;
+        crate::audit::record_graph_launch();
         self.ctx.api.check(unsafe { launch(self.raw, stream.raw) })
     }
 }
@@ -880,6 +894,7 @@ impl HipFunction {
         if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
             return Ok(()); // an empty grid is a no-op (the driver would reject it)
         }
+        crate::audit::record_launch(&self.name, grid, block, shared_bytes);
         let prof = hip_profile_on();
         if prof {
             let _ = stream.synchronize();

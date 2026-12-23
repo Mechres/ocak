@@ -1,0 +1,4513 @@
+//! Native AMD HIP executor for `qwen4exp` (Qwen4-35B-A3B): dense weights (attention, DeltaNet, hyper-connections,
+//! shared experts, router, indexer, output head) live in VRAM with a host-mapped GTT fallback, while the 14 GB PLE
+//! table, all routed experts and the token embedding stay host-resident and run on the CPU. The HIP side does every
+//! dense matvec and the elementwise kernels; attention, rope, PLE, DeltaNet and MoE routing stay on the host for v1,
+//! mirroring the `Qwen4Exec` reference maths exactly.
+use crate::exec::{EngineError, Executor, Out};
+use crate::hip_exec::hip_wtype;
+use crate::qwen4_exec::{main_layers, Hc, Mat, Mixer, State};
+use ocak_cpu::{gemv, ops};
+use ocak_gguf::quant::dequantize_row;
+use ocak_gguf::{GgufFile, TensorInfo};
+use ocak_hip::{audit, HipBuffer, HipContext, HipDenseOps, HipError, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipMoeOps, HipStream, HipWType};
+use rayon::prelude::*;
+use std::sync::Arc;
+
+/// Max rows per batched prefill pass (dense qmm scratch is sized for this).
+const BATCH_MAX: usize = 256;
+
+fn unsupported(msg: impl Into<String>) -> EngineError {
+    EngineError::Unsupported(msg.into())
+}
+
+fn be(e: HipError) -> EngineError {
+    EngineError::Backend(e.to_string())
+}
+
+/// Host-phase timings under `HIP_AUDIT=1`: the kernel profile only covers GPU time, this shows where the
+/// wall clock of the executor goes (host elementwise work, attention/DeltaNet loops, round-trips).
+/// Printed at exit. `ffn` contains the nested `experts_gpu`/`experts_cpu` counters.
+mod phase {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    pub const EMBED: usize = 0;
+    pub const PLE: usize = 1;
+    pub const HC: usize = 2;
+    pub const ATTN: usize = 3;
+    pub const GDN: usize = 4;
+    pub const FFN: usize = 5;
+    pub const EXPERTS_GPU: usize = 6;
+    pub const EXPERTS_CPU: usize = 7;
+    pub const HEAD: usize = 8;
+    const NAMES: [&str; 9] = [
+        "embed",
+        "ple",
+        "hc_mix",
+        "attention",
+        "deltanet",
+        "ffn (dense+experts)",
+        "  experts_gpu",
+        "  experts_cpu",
+        "lm_head",
+    ];
+
+    struct Stats {
+        nanos: [AtomicU64; NAMES.len()],
+        calls: [AtomicU64; NAMES.len()],
+    }
+
+    fn stats() -> &'static Stats {
+        static S: OnceLock<Stats> = OnceLock::new();
+        S.get_or_init(|| {
+            unsafe extern "C" {
+                fn atexit(cb: extern "C" fn()) -> i32;
+            }
+            extern "C" fn rep() {
+                report();
+            }
+            unsafe {
+                atexit(rep);
+            }
+            Stats {
+                nanos: Default::default(),
+                calls: Default::default(),
+            }
+        })
+    }
+
+    /// Times one scope into phase `idx` (no-op unless HIP_AUDIT is on).
+    pub struct Guard {
+        idx: usize,
+        t0: Option<Instant>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(t0) = self.t0 {
+                let s = stats();
+                s.nanos[self.idx].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                s.calls[self.idx].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn begin(idx: usize) -> Guard {
+        Guard {
+            idx,
+            t0: super::audit::enabled().then(Instant::now),
+        }
+    }
+
+    fn report() {
+        if !super::audit::enabled() {
+            return;
+        }
+        let s = stats();
+        let total: f64 = (0..NAMES.len())
+            .filter(|&i| !matches!(i, EXPERTS_GPU | EXPERTS_CPU))
+            .map(|i| s.nanos[i].load(Ordering::Relaxed) as f64)
+            .sum();
+        if total == 0.0 {
+            return;
+        }
+        eprintln!("[hip-phase] host-side wall clock (nested counters indented):");
+        for (i, name) in NAMES.iter().enumerate() {
+            let ms = s.nanos[i].load(Ordering::Relaxed) as f64 / 1e6;
+            if ms == 0.0 {
+                continue;
+            }
+            eprintln!(
+                "[hip-phase] {:>10.1} ms {:>8} calls  {name}",
+                ms,
+                s.calls[i].load(Ordering::Relaxed)
+            );
+        }
+        eprintln!("[hip-phase] {:>10.1} ms total (expert counters excluded)", total / 1e6);
+    }
+}
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// Serial matvec (one thread): used inside already-parallel sections (per expert, per head).
+fn gemv_serial(ty: ocak_gguf::quant::GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize) {
+    gemv::gemm_serial(ty, w, x, y, k, m, 1);
+}
+
+/// Default budget for routed experts pinned in host-mapped GTT memory: free GTT (if amdgpu telemetry is
+/// available), capped so ~6 GiB of RAM stay free for the PLE shard's page cache, the process and host KV.
+fn default_gtt_budget() -> usize {
+    let gtt_free = ocak_sysfs::amdgpu::discover_amd_gpu()
+        .map(|d| d.telemetry())
+        .map(|t| t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes))
+        .unwrap_or(0);
+    let by_ram = ocak_sysfs::amdgpu::host_memory().available_bytes.saturating_sub(6 << 30) as usize;
+    if gtt_free > 0 {
+        (gtt_free as usize).min(by_ram)
+    } else {
+        (2usize << 30).min(by_ram)
+    }
+}
+
+/// True when the VRAM-resident residual pipeline is enabled. It is the default; `OCAK_QWEN4_RES_DEV=0`
+/// (or `false`) falls back to the host-residual path, e.g. for A/B measurements or if experts are all
+/// on the CPU (the device path needs the MoE kernels).
+fn res_dev_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        !std::env::var("OCAK_QWEN4_RES_DEV").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Debug bisect for the res_dev path: bit 1 forces host attention, 2 host GDN, 4 host FFN
+/// (`OCAK_QWEN4_RES_DEV_HOST`). The HC kernels stay on device regardless.
+fn res_dev_host_mask() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OCAK_QWEN4_RES_DEV_HOST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// True when hipGraph replay of layers 2.. + head mixer is allowed (`OCAK_QWEN4_HIP_GRAPH=0` disables it).
+fn hip_graph_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        !std::env::var("OCAK_QWEN4_HIP_GRAPH").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
+}
+
+fn argmax_f32(v: &[f32]) -> u32 {    let mut best = 0usize;
+    let mut bv = f32::NEG_INFINITY;
+    for (i, &x) in v.iter().enumerate() {
+        if x > bv {
+            bv = x;
+            best = i;
+        }
+    }
+    best as u32
+}
+
+/// The MTP GGUF belonging to `g`: `OCAK_MTP_FROM`, the embedded block, or `mtp-<file name>` next to it.
+fn find_mtp_file(g: &GgufFile) -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("OCAK_MTP_FROM") {
+        return Some(p.into());
+    }
+    if crate::qwen4_exec::has_embedded_mtp(g) {
+        return Some(g.path.clone());
+    }
+    [Some(g.path.clone()), std::fs::canonicalize(&g.path).ok()]
+        .into_iter()
+        .flatten()
+        .find_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            let p = path.with_file_name(format!("mtp-{name}"));
+            p.is_file().then_some(p)
+        })
+}
+
+/// Host-side matvec through the CPU gemv (auto-Q8), for host-resident matrices (PLE projections, experts, head).
+fn hmv(g: &GgufFile, m: &Mat, x: &[f32], y: &mut [f32]) {
+    let k = m.info.ne[0] as usize;
+    let rows = m.info.ne[1] as usize;
+    gemv::gemv(m.info.ty, g.tensor_data(&m.info), x, y, k, rows);
+}
+
+/// A weight matrix uploaded to VRAM (or GTT when VRAM is full), consumed by `qmv`/`qmm`.
+struct HipMat {
+    buf: HipBuffer,
+    ty: HipWType,
+    k: u32,
+    m: u32,
+}
+
+fn upload_mat(ctx: &Arc<HipContext>, g: &GgufFile, ti: &TensorInfo) -> Result<HipMat, EngineError> {
+    let ty = hip_wtype(ti.ty)?;
+    let k = ti.ne[0] as u32;
+    let m = ti.ne[1].max(1) as u32;
+    let raw = g.tensor_data(ti);
+    let buf = match ctx.buffer_from_slice(raw) {
+        Ok(b) => {
+            audit::record_tensor(&ti.ty.name(), "vram", raw.len() as u64);
+            b
+        }
+        Err(_) => {
+            audit::note_dispatch(format!("{} ({}) dense: VRAM full, using host-mapped GTT", ti.name, ti.ty.name()));
+            let b = ctx.host_mapped_buffer_from_slice(raw).map_err(be)?;
+            audit::record_tensor(&ti.ty.name(), "gtt", raw.len() as u64);
+            b
+        }
+    };
+    Ok(HipMat { buf, ty, k, m })
+}
+
+/// Copy of the reference `PleHash` (private there): the n-gram table addressing.
+struct PleHash {
+    ngram: usize,
+    per_gram: usize,
+    conv_kernel: usize,
+    eos: u32,
+    image_token: u32,
+    multipliers: Vec<u64>,
+    offsets: Vec<u64>,
+    vocab: Vec<u64>,
+}
+
+/// One hyper-connection mixer's weights on the HIP side. The norm is host-resident (elementwise); the
+/// low-rank down projection (with its inject tail), silu and up projection run on the GPU.
+struct HipHc {
+    norm_host: Vec<f32>,
+    /// `norm_host` in VRAM (the res_dev path normalizes on device).
+    norm_dev: HipBuffer,
+    /// Layer mixers: `down_inject` (k=hc*n) with a trailing-hc inject tail. Head mixer: `down` (k=hc*rank), no inject.
+    down_inject: Option<HipMat>,
+    down: Option<HipMat>,
+    up: HipMat,
+}
+
+fn upload_hc(g: &GgufFile, ctx: &Arc<HipContext>, pfx: &str, with_inject: bool) -> Result<HipHc, EngineError> {
+    let ti = |n: String| -> Result<TensorInfo, EngineError> {
+        g.tensor(&n).cloned().ok_or_else(|| unsupported(format!("qwen4exp: missing tensor {n}")))
+    };
+    let norm = {
+        let t = ti(format!("{pfx}_norm.weight"))?;
+        let v = g.try_tensor_to_f32(&t).map_err(|e| unsupported(format!("qwen4exp: {pfx}_norm.weight: {e}")))?;
+        audit::record_tensor(&t.ty.name(), "cpu", (v.len() * 4) as u64);
+        v
+    };
+    let (down_inject, down) = if with_inject {
+        (Some(upload_mat(ctx, g, &ti(format!("{pfx}_down_inject.weight"))?)?), None)
+    } else {
+        (None, Some(upload_mat(ctx, g, &ti(format!("{pfx}_down.weight"))?)?))
+    };
+    let up = upload_mat(ctx, g, &ti(format!("{pfx}_up.weight"))?)?;
+    let norm_dev = ctx.buffer_from_slice(&norm).map_err(|e| EngineError::Backend(e.to_string()))?;
+    Ok(HipHc { norm_host: norm, norm_dev, down_inject, down, up })
+}
+
+/// Uploads a hyper-connection mixer whose weights were already parsed by `Qwen4Exec::load_mtp`.
+fn upload_hc_from(g: &GgufFile, ctx: &Arc<HipContext>, h: &Hc) -> Result<HipHc, EngineError> {
+    let up = |m: &Mat| upload_mat(ctx, g, &m.info);
+    audit::record_tensor("F32", "cpu", (h.norm.len() * 4) as u64);
+    let norm_dev = ctx.buffer_from_slice(&h.norm).map_err(|e| EngineError::Backend(e.to_string()))?;
+    Ok(HipHc {
+        norm_host: h.norm.clone(),
+        norm_dev,
+        down_inject: match &h.down_inject {
+            Some(m) => Some(up(m)?),
+            None => None,
+        },
+        down: match &h.down {
+            Some(m) => Some(up(m)?),
+            None => None,
+        },
+        up: up(&h.up)?,
+    })
+}
+
+struct HipMixer {
+    // Dense weights on the GPU; elementwise vectors host-resident.
+    q: Option<HipMat>,
+    k: Option<HipMat>,
+    v: Option<HipMat>,
+    o: Option<HipMat>,
+    q_norm_host: Option<Vec<f32>>,
+    k_norm_host: Option<Vec<f32>>,
+    // Linear attention.
+    qkvz: Option<HipMat>,
+    beta_alpha: Option<HipMat>,
+    ssm_out: Option<HipMat>,
+    /// Gated DeltaNet device state, weights and scratch (linear-attention layers).
+    gdn: Option<GdnDev>,
+    // Indexer.
+    idx_q: Option<HipMat>,
+    idx_k: Option<HipMat>,
+    idx_q_norm: Option<Vec<f32>>,
+    idx_k_norm: Option<Vec<f32>>,
+}
+
+/// Device-resident GDN state for one linear-attention layer: the conv and SSM recurrent states (the
+/// source of truth during inference; the host `State` fields are only verify snapshots) plus the small
+/// weights and per-token scratch.
+struct GdnDev {
+    conv: HipBuffer,
+    ssm: HipBuffer,
+    conv_w: HipBuffer,
+    dt_bias: HipBuffer,
+    a: HipBuffer,
+    norm_w: HipBuffer,
+    qkv: HipBuffer,
+    core: HipBuffer,
+    normed: HipBuffer,
+    /// conv input row (conv_ch) and the z gate (value_dim), plus the beta/alpha pair.
+    inp: HipBuffer,
+    z: HipBuffer,
+    ba: HipBuffer,
+}
+
+struct HipFfn {
+    router: Option<HipMat>,
+    // Routed experts are computed on the CPU from the mmap, or from VRAM copies when they fit.
+    gate_exps: Mat,
+    up_exps: Mat,
+    down_exps: Mat,
+    gate_exps_gpu: Option<HipBuffer>,
+    up_exps_gpu: Option<HipBuffer>,
+    down_exps_gpu: Option<HipBuffer>,
+    /// The three buffers above live in pinned host-mapped GTT memory (not VRAM).
+    exps_gtt: bool,
+    /// VRAM LRU cache of this layer's routed experts (GTT-resident layers, decode path).
+    cache: Option<crate::expert_cache::HipExpertCache>,
+    gate_sh: HipMat,
+    up_sh: HipMat,
+    down_sh: HipMat,
+    gate_sh_inp: Vec<f32>,
+    /// `gate_sh_inp` in VRAM for the device shared-expert scalar gate.
+    gate_inp_dev: Option<HipBuffer>,
+}
+
+/// Scratch buffers for VRAM-resident routed experts (decode and batched prefill).
+struct HipExScratch {
+    gate: HipBuffer,
+    up: HipBuffer,
+    act: HipBuffer,
+    down: HipBuffer,
+    out: HipBuffer,
+    qbuf: HipBuffer,
+    qsc: HipBuffer,
+    ids: HipBuffer,
+    wts: HipBuffer,
+    list: HipBuffer,
+}
+
+/// Device attention state of one full-attention layer: f32 KV cache plus the Q/K norm weights.
+struct AttnDev {
+    kvk: HipBuffer,
+    kvv: HipBuffer,
+    q_norm: HipBuffer,
+    k_norm: HipBuffer,
+}
+
+fn ex_q8_type(ty: HipWType) -> bool {
+    matches!(ty, HipWType::NVFP4 | HipWType::IQ3XXS | HipWType::IQ3S | HipWType::IQ2XXS | HipWType::IQ2XS | HipWType::IQ2S | HipWType::Q8_0 | HipWType::Q6K | HipWType::Q4K)
+}
+
+struct HipLayer {
+    hc_attn: HipHc,
+    hc_ffn: HipHc,
+    mixer: HipMixer,
+    ffn: HipFfn,
+    // Host-resident PLE projections (gather dominates; matvecs are small).
+    ple_key: Option<Mat>,
+    ple_value: Option<Mat>,
+    ple_norm_key: Option<Vec<f32>>,
+    ple_norm_query: Option<Vec<f32>>,
+    ple_norm_conv: Option<Vec<f32>>,
+    ple_conv: Option<Vec<f32>>,
+}
+
+/// State of the MTP drafter's own full-attention / indexer caches (positions start at slot 0).
+#[derive(Default)]
+struct MtpState {
+    kv_k: Vec<f32>,
+    kv_v: Vec<f32>,
+    idx_k: Vec<f32>,
+    idx_p: Vec<f32>,
+    rope_pos: Vec<[i32; 3]>,
+}
+
+struct MtpHip {
+    g: Arc<GgufFile>,
+    layer: HipLayer,
+    eh_proj: HipMat,
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    head: HipHc,
+    st: MtpState,
+    /// 4-stream residual after the last draft block, for chained drafting (`h` None).
+    last_res: Vec<f32>,
+    /// Scratch for the draft head logits (keeps `self.logits` untouched).
+    logits: Vec<f32>,
+}
+
+/// Host-side speculative-verify state: DeltaNet rollback snapshots and per-row outputs.
+struct HipVer {
+    /// Per linear layer and slot: conv state after token `slot`.
+    conv_snaps: Vec<Vec<Vec<f32>>>,
+    /// Per linear layer and slot: SSM state after token `slot`.
+    ssm_snaps: Vec<Vec<Vec<f32>>>,
+    /// PLE history after token `slot`.
+    ple_snaps: Vec<Vec<Vec<f32>>>,
+    start_pos: usize,
+    bt: usize,
+    vlogits: Vec<Vec<f32>>,
+    vargmax: Vec<u32>,
+    vrows: Vec<Vec<f32>>,
+}
+
+pub struct Qwen4HipExec {
+    g: Arc<GgufFile>,
+    ctx: Arc<HipContext>,
+    stream: HipStream,
+    kernels: HipKernels,
+    iq_kernels: HipIqKernels,
+    iq_tbl: HipBuffer,
+    ops: HipDenseOps,
+    hops: HipHybridOps,
+    layers: Vec<HipLayer>,
+    tok_embd: Mat,
+    output: Mat,
+    /// `output.weight` in VRAM (None: the CPU gemv head). The GPU head downloads only the logits row.
+    output_gpu: Option<HipMat>,
+    logit_buf: HipBuffer,
+    head: HipHc,
+    ple_table: Option<Mat>,
+    ple_hash: Option<PleHash>,
+    st: State,
+    logits: Vec<f32>,
+    hidden: Vec<f32>,
+    n_embd: usize,
+    hc: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    n_rot: usize,
+    rope_base: f32,
+    eps: f32,
+    ssm_k_heads: usize,
+    ssm_v_heads: usize,
+    ssm_dim: usize,
+    ssm_conv: usize,
+    n_expert: usize,
+    n_used: usize,
+    n_ff_sh: usize,
+    max_ctx: usize,
+    idx_heads: usize,
+    idx_dim: usize,
+    idx_top_k: usize,
+    kpool: usize,
+    rope_delta: i64,
+    rope_sections: [usize; 4],
+    // Activation scratch: xn (hc*n), lo (down_out), gate (hc*n), x (n), plus silu targets.
+    xn: HipBuffer,
+    lo: HipBuffer,
+    gate: HipBuffer,
+    x: HipBuffer,
+    xq: HipBuffer,
+    xsc: HipBuffer,
+    /// Hyper-connection inject tails (`BATCH_MAX * hc` floats) written by the `hc_lo_f32` epilogue.
+    hc_inject: HipBuffer,
+    // Batched prefill scratch (MAX_BATCH rows).
+    bx: HipBuffer,
+    /// Q8 / beta-alpha batch scratch for the device GDN loop (`BATCH_MAX * 2*vh` floats).
+    ba_batch: HipBuffer,
+    /// Per full-attention layer: device f32 KV cache and Q/K norm weights.
+    kv_dev: Vec<Option<AttnDev>>,
+    /// Tokens the device KV cache covers (`min(max_ctx, 2048)`; beyond it the host sparse path runs).
+    kv_cap: usize,
+    /// Staging for batched attention q/o (`BATCH_MAX * n_heads * head_dim` floats each).
+    attn_q: HipBuffer,
+    attn_o: HipBuffer,
+    /// Attention output gate (`BATCH_MAX * n_heads * head_dim` floats), kept separate from `attn_q`.
+    attn_g: HipBuffer,
+    /// Batched prefill K/V staging (`BATCH_MAX * 2 * n_kv * head_dim` floats).
+    attn_kv: HipBuffer,
+    /// `res_dev` pipeline (OCAK_QWEN4_RES_DEV=1): the 4-stream residual, the mixed vector, the shared-expert
+    /// gate scalar, and the inject tail all stay in VRAM between layers.
+    res_dev: HipBuffer,
+    cur_dev: HipBuffer,
+    y_dev: HipBuffer,
+    inject_dev: HipBuffer,
+    sg_dev: HipBuffer,
+    bxq: HipBuffer,
+    bxsc: HipBuffer,
+    by: HipBuffer,
+    // VRAM routed experts (None when every layer runs on the CPU).
+    moe_ops: Option<HipMoeOps>,
+    ex: Option<HipExScratch>,
+    // Optional native MTP drafter (embedded block or sibling mtp-*.gguf).
+    mtp: Option<MtpHip>,
+    /// 4-stream residual after the last main layer of the last forward needing MTP context.
+    h_last: Vec<f32>,
+    ver: Option<HipVer>,
+    ver_cap: usize,
+    /// Device GDN state snapshots for verify rollback, indexed `[layer][snapshot]` (allocated by
+    /// `reserve_verify_state`; empty host snapshot vectors are kept as the fallback).
+    ver_snap_conv: Vec<Option<HipBuffer>>,
+    ver_snap_ssm: Vec<Option<HipBuffer>>,
+    /// Per-slot D2D snapshots of the 4-stream residual for the sequential verify path.
+    ver_snap_res: Vec<HipBuffer>,
+    /// Scratch for the expert cache: slot per routed id and the (expert, slot) list of misses.
+    cache_slot_ids: HipBuffer,
+    cache_misses: HipBuffer,
+    /// `[0, pos, 0]` device buffer: position parameter of the graph-replayable kernels (RoPE reads
+    /// `[1]+[2]`, attention/KV store read `[0]`).
+    pos_meta: HipBuffer,
+    /// Cached graph of layers 2.. + head mixer (captured once, replayed per token).
+    graph_exec: Option<HipGraphExec>,
+}
+
+/// Mean over the streams of xn * sigmoid(gate) -> `mixed [n]`.
+fn hc_reduce(xn: &[f32], gate: &[f32], hc: usize, n: usize) -> Vec<f32> {
+    let inv = 1.0 / hc as f32;
+    let mut mixed = vec![0f32; n];
+    for s in 0..hc {
+        for d in 0..n {
+            mixed[d] += xn[s * n + d] * sigmoid(gate[s * n + d]);
+        }
+    }
+    for v in &mut mixed {
+        *v *= inv;
+    }
+    mixed
+}
+
+/// The pieces of the executor the hyper-connection mixer needs, extracted as disjoint borrows by the caller
+/// (`HcParts::of(&mut self)`), so `self.layers` and the scratch buffers can be borrowed at once.
+struct HcParts<'a> {
+    lo: &'a HipBuffer,
+    gate: &'a HipBuffer,
+    stream: &'a HipStream,
+    kernels: &'a HipKernels,
+    iq_kernels: &'a HipIqKernels,
+    iq_tbl: &'a HipBuffer,
+    x: &'a HipBuffer,
+    xq: &'a HipBuffer,
+    xsc: &'a HipBuffer,
+    inject: &'a HipBuffer,
+    n: usize,
+    hc: usize,
+    eps: f32,
+}
+
+impl<'a> HcParts<'a> {
+    fn of(s: &'a Qwen4HipExec) -> HcParts<'a> {
+        HcParts { lo: &s.lo, gate: &s.gate, stream: &s.stream, kernels: &s.kernels, iq_kernels: &s.iq_kernels, iq_tbl: &s.iq_tbl, x: &s.x, xq: &s.xq, xsc: &s.xsc, inject: &s.hc_inject, n: s.n_embd, hc: s.hc, eps: s.eps }
+    }
+
+    fn gpu_mv(&self, w: &HipMat, x: &[f32], y: &HipBuffer) -> Result<(), EngineError> {
+        if w.ty.uses_q8_act() {
+            self.x.upload(bytemuck::cast_slice(x)).map_err(be)?;
+            self.kernels.quant_q8(self.stream, self.x, self.xq, self.xsc, (x.len() / 32) as u32).map_err(be)?;
+        } else {
+            self.x.upload(bytemuck::cast_slice(x)).map_err(be)?;
+        }
+        if w.ty.is_iq() {
+            self.iq_kernels.qmv(w.ty, self.stream, &w.buf, self.xq, self.xsc, y, self.iq_tbl, w.k, w.m, 1).map_err(be)?;
+        } else {
+            self.kernels.qmv(w.ty, self.stream, &w.buf, self.x, self.xq, self.xsc, y, w.k, w.m, 1).map_err(be)?;
+        }
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<(), EngineError> {
+        self.stream.synchronize().map_err(be)
+    }
+
+    /// `inp = silu(li[..rows-hc] / hc)` on the device, moving the trailing inject rows to `inject`.
+    fn hc_lo_split(&self, rows: usize, hc: usize, inject: bool) -> Result<(), EngineError> {
+        self.kernels.hc_lo(self.stream, self.lo, self.x, self.inject, rows as u32, hc as u32, inject, 1).map_err(be)
+    }
+
+    /// Matvec against the activation already in `x`/`xq` (no upload, no quantization).
+    fn mv_prepared(&self, w: &HipMat, y: &HipBuffer) -> Result<(), EngineError> {
+        if w.ty.is_iq() {
+            self.iq_kernels.qmv(w.ty, self.stream, &w.buf, self.xq, self.xsc, y, self.iq_tbl, w.k, w.m, 1).map_err(be)
+        } else {
+            self.kernels.qmv(w.ty, self.stream, &w.buf, self.x, self.xq, self.xsc, y, w.k, w.m, 1).map_err(be)
+        }
+    }
+}
+
+/// Same math as `Qwen4HipExec::hc_mix` (grouped RMS norm, low-rank gate, stream mean); `hcw` stays disjoint
+/// from the `HcParts` borrow, so both can be alive at once.
+fn hc_mix(p: &HcParts<'_>, hcw: &HipHc, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
+    let _p = phase::begin(phase::HC);
+    let (n, hc, eps) = (p.n, p.hc, p.eps);
+    let mut xn = vec![0f32; hc * n];
+    for st_i in 0..hc {
+        ops::rms_norm(&x[st_i * n..(st_i + 1) * n], &hcw.norm_host[st_i * n..(st_i + 1) * n], &mut xn[st_i * n..(st_i + 1) * n], eps);
+    }
+    let (down, with_inject) = match (hcw.down_inject.as_ref(), hcw.down.as_ref()) {
+        (Some(di), _) => (di, true),
+        (None, Some(d)) => (d, false),
+        (None, None) => return Err(unsupported("qwen4exp: hyper-connection has no down projection")),
+    };
+    p.gpu_mv(down, &xn, p.lo)?;
+    // The scale/silu/split epilogue stays on the device: one sync for both matvecs.
+    let rows = down.m as usize;
+    let inp_rows = rows - if with_inject { hc } else { 0 };
+    p.hc_lo_split(rows, hc, with_inject)?;
+    if hcw.up.ty.uses_q8_act() {
+        p.kernels
+            .quant_q8(p.stream, p.x, p.xq, p.xsc, (inp_rows / 32) as u32)
+            .map_err(be)?;
+    }
+    p.mv_prepared(&hcw.up, p.gate)?;
+    p.sync()?;
+    let mut gate = vec![0f32; hc * n];
+    p.gate.download(bytemuck::cast_slice_mut(&mut gate)).map_err(be)?;
+    let mut inject = vec![0f32; hc];
+    if with_inject {
+        p.inject.download(bytemuck::cast_slice_mut(&mut inject)).map_err(be)?;
+    }
+    let mixed = hc_reduce(&xn, &gate, hc, n);
+    Ok((mixed, inject))
+}
+
+/// MTP `eh_proj` input: per stream `[enorm(e); hnorm(h_s)]`, output is the 4-stream residual.
+fn mtp_fuse(ex: &Qwen4HipExec, m: &MtpHip, h: &[f32], emb: &[f32]) -> Result<Vec<f32>, EngineError> {
+    let (n, hc) = (ex.n_embd, ex.hc);
+    if h.len() != hc * n {
+        return Err(unsupported("MTP residual width mismatch"));
+    }
+    let mut e_norm = vec![0f32; n];
+    ops::rms_norm(emb, &m.enorm, &mut e_norm, ex.eps);
+    let mut in4 = vec![0f32; hc * 2 * n];
+    for s in 0..hc {
+        in4[s * 2 * n..s * 2 * n + n].copy_from_slice(&e_norm);
+        let mut hn = vec![0f32; n];
+        let hw = &m.hnorm[s * n..(s + 1) * n];
+        ops::rms_norm(&h[s * n..(s + 1) * n], hw, &mut hn, ex.eps);
+        in4[s * 2 * n + n..(s + 1) * 2 * n].copy_from_slice(&hn);
+    }
+    ex.gpu_mm_download(&m.eh_proj, &in4, hc)
+}
+
+fn mtp_set_rope(st: &mut MtpState, pos: usize, triple: [i32; 3]) {
+    if st.rope_pos.len() > pos {
+        st.rope_pos.truncate(pos);
+    }
+    while st.rope_pos.len() < pos {
+        st.rope_pos.push(triple);
+    }
+    st.rope_pos.push(triple);
+}
+
+/// Indexer K cache update for MTP warmup (skips Q projection and attention selection).
+fn mtp_indexer_update_k(
+    ex: &Qwen4HipExec,
+    mixer: &HipMixer,
+    st: &mut MtpState,
+    x: &[f32],
+    pos: usize,
+) -> Result<(), EngineError> {
+    let (Some(ik), Some(kn)) = (mixer.idx_k.as_ref(), mixer.idx_k_norm.as_ref()) else {
+        return Ok(());
+    };
+    let (kpool, idim) = (ex.kpool, ex.idx_dim);
+    if kpool == 0 || idim == 0 {
+        return Ok(());
+    }
+    ex.prepare_x(x, ik.ty.uses_q8_act())?;
+    ex.gpu_mv_prepared(ik, &ex.lo)?;
+    ex.sync()?;
+    let mut k_raw = vec![0f32; idim];
+    ex.lo.download(bytemuck::cast_slice_mut(&mut k_raw)).map_err(be)?;
+    st.idx_k.truncate(pos * idim);
+    st.idx_k.extend_from_slice(&k_raw);
+    st.idx_p.truncate((pos / kpool) * idim);
+    let nv = (pos + 1) / kpool;
+    if (pos + 1).is_multiple_of(kpool) {
+        let b = nv - 1;
+        let mut pooled = vec![0f32; idim];
+        for m in 0..kpool {
+            let row = &st.idx_k[(b * kpool + m) * idim..(b * kpool + m + 1) * idim];
+            for d in 0..idim {
+                pooled[d] += row[d] / kpool as f32;
+            }
+        }
+        let mut normed = vec![0f32; idim];
+        ops::rms_norm(&pooled, kn, &mut normed, ex.eps);
+        let first = st.rope_pos[b * kpool];
+        ex.rope_at(&mut normed, 1, idim, first);
+        st.idx_p.extend_from_slice(&normed);
+    }
+    Ok(())
+}
+
+fn mtp_indexer_select(
+    ex: &Qwen4HipExec,
+    mixer: &HipMixer,
+    st: &mut MtpState,
+    x: &[f32],
+    pos: usize,
+    triple: [i32; 3],
+) -> Result<Option<Vec<usize>>, EngineError> {
+    let (Some(ik), Some(iq)) = (mixer.idx_k.as_ref(), mixer.idx_q.as_ref()) else {
+        return Ok(None);
+    };
+    let (kpool, idim, nih) = (ex.kpool, ex.idx_dim, ex.idx_heads);
+    if kpool == 0 || idim == 0 {
+        return Ok(None);
+    }
+    let top_pool = ex.idx_top_k / kpool;
+    {
+        let need_q8 = ik.ty.uses_q8_act() || iq.ty.uses_q8_act();
+        ex.prepare_x(x, need_q8)?;
+        ex.gpu_mv_prepared(ik, &ex.lo)?;
+        ex.gpu_mv_prepared(iq, &ex.gate)?;
+    }
+    ex.sync()?;
+    let mut k_raw = vec![0f32; idim];
+    ex.lo.download(bytemuck::cast_slice_mut(&mut k_raw)).map_err(be)?;
+    let mut q = vec![0f32; nih * idim];
+    ex.gate.download(bytemuck::cast_slice_mut(&mut q)).map_err(be)?;
+    st.idx_k.truncate(pos * idim);
+    st.idx_k.extend_from_slice(&k_raw);
+    st.idx_p.truncate((pos / kpool) * idim);
+    let nv = (pos + 1) / kpool;
+    if (pos + 1).is_multiple_of(kpool) {
+        let b = nv - 1;
+        let mut pooled = vec![0f32; idim];
+        for m in 0..kpool {
+            let row = &st.idx_k[(b * kpool + m) * idim..(b * kpool + m + 1) * idim];
+            for d in 0..idim {
+                pooled[d] += row[d] / kpool as f32;
+            }
+        }
+        let mut normed = vec![0f32; idim];
+        let kn = mixer.idx_k_norm.as_ref().unwrap();
+        ops::rms_norm(&pooled, kn, &mut normed, ex.eps);
+        let first = st.rope_pos[b * kpool];
+        ex.rope_at(&mut normed, 1, idim, first);
+        st.idx_p.extend_from_slice(&normed);
+    }
+    let qn = mixer.idx_q_norm.as_ref().unwrap();
+    ops::rms_norm_heads(&mut q, qn, nih, idim, ex.eps);
+    ex.rope_at(&mut q, nih, idim, triple);
+    if nv <= top_pool {
+        return Ok(None);
+    }
+    let wscale = 1.0 / (idim as f32).sqrt();
+    let pools = &st.idx_p;
+    let mut score: Vec<(f32, usize)> = (0..nv)
+        .map(|b| {
+            let kp = &pools[b * idim..(b + 1) * idim];
+            let mut s = 0f32;
+            for h in 0..nih {
+                let qh = &q[h * idim..(h + 1) * idim];
+                s += qh.iter().zip(kp).map(|(a, b)| a * b).sum::<f32>().max(0.0) * wscale;
+            }
+            (s, b)
+        })
+        .collect();
+    score.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    score.truncate(top_pool);
+    let mut blocks: Vec<usize> = score.iter().map(|&(_, b)| b).collect();
+    blocks.sort_unstable();
+    let mut ts: Vec<usize> = blocks.iter().flat_map(|&b| b * kpool..(b + 1) * kpool).collect();
+    let n_tail = (pos + 1) % kpool;
+    ts.extend(pos + 1 - n_tail..=pos);
+    if n_tail == 0 {
+        ts.sort_unstable();
+        return Ok(Some(ts));
+    }
+    Ok(Some(ts))
+}
+
+fn mtp_full_attn(
+    ex: &Qwen4HipExec,
+    mixer: &HipMixer,
+    st: &mut MtpState,
+    x: &[f32],
+    pos: usize,
+    triple: [i32; 3],
+) -> Result<Vec<f32>, EngineError> {
+    let (nh, nkv, hd) = (ex.n_head, ex.n_head_kv, ex.head_dim);
+    let sel = mtp_indexer_select(ex, mixer, st, x, pos, triple)?;
+    let (q, k, v, o) = (
+        mixer.q.as_ref().unwrap(),
+        mixer.k.as_ref().unwrap(),
+        mixer.v.as_ref().unwrap(),
+        mixer.o.as_ref().unwrap(),
+    );
+    let (q_rows, k_rows, v_rows, o_rows) = (q.m as usize, k.m as usize, v.m as usize, o.m as usize);
+    let need_q8 = q.ty.uses_q8_act() || k.ty.uses_q8_act() || v.ty.uses_q8_act();
+    ex.prepare_x(x, need_q8)?;
+    ex.gpu_mv_prepared(q, &ex.xn)?;
+    ex.gpu_mv_prepared(k, &ex.lo)?;
+    ex.gpu_mv_prepared(v, &ex.gate)?;
+    ex.sync()?;
+    let mut qfull = vec![0f32; q_rows];
+    ex.xn.download(bytemuck::cast_slice_mut(&mut qfull)).map_err(be)?;
+    let mut kc = vec![0f32; k_rows];
+    ex.lo.download(bytemuck::cast_slice_mut(&mut kc)).map_err(be)?;
+    let mut vc = vec![0f32; v_rows];
+    ex.gate.download(bytemuck::cast_slice_mut(&mut vc)).map_err(be)?;
+    let mut qh = vec![0f32; nh * hd];
+    let mut gate = vec![0f32; nh * hd];
+    for h in 0..nh {
+        qh[h * hd..(h + 1) * hd].copy_from_slice(&qfull[h * 2 * hd..h * 2 * hd + hd]);
+        gate[h * hd..(h + 1) * hd].copy_from_slice(&qfull[h * 2 * hd + hd..(h + 1) * 2 * hd]);
+    }
+    let q_norm = mixer.q_norm_host.as_ref().unwrap();
+    let k_norm = mixer.k_norm_host.as_ref().unwrap();
+    ops::rms_norm_heads(&mut qh, q_norm, nh, hd, ex.eps);
+    ops::rms_norm_heads(&mut kc, k_norm, nkv, hd, ex.eps);
+    ex.rope_at(&mut qh, nh, hd, triple);
+    ex.rope_at(&mut kc, nkv, hd, triple);
+    st.kv_k.truncate(pos * nkv * hd);
+    st.kv_v.truncate(pos * nkv * hd);
+    st.kv_k.extend_from_slice(&kc);
+    st.kv_v.extend_from_slice(&vc);
+    let ts: Vec<usize> = sel.unwrap_or_else(|| (0..=pos).collect());
+    let n_t = ts.len();
+    let (ck, cv) = (&st.kv_k, &st.kv_v);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let group = nh / nkv;
+    let mut att = vec![0f32; nh * hd];
+    let mut sc = vec![0f32; n_t];
+    for h in 0..nh {
+        let kvh = h / group;
+        let qv = &qh[h * hd..(h + 1) * hd];
+        let mut mx = f32::NEG_INFINITY;
+        for (i, &t) in ts.iter().enumerate() {
+            let kv = &ck[(t * nkv + kvh) * hd..(t * nkv + kvh + 1) * hd];
+            let s = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
+            sc[i] = s;
+            mx = mx.max(s);
+        }
+        let mut sum = 0f32;
+        for s in sc.iter_mut() {
+            *s = (*s - mx).exp();
+            sum += *s;
+        }
+        let out = &mut att[h * hd..(h + 1) * hd];
+        for (i, &t) in ts.iter().enumerate() {
+            let w = sc[i] / sum;
+            let vv = &cv[(t * nkv + kvh) * hd..(t * nkv + kvh + 1) * hd];
+            for d in 0..hd {
+                out[d] += w * vv[d];
+            }
+        }
+    }
+    ops::mul_sigmoid_inplace(&mut att, &gate);
+    ex.gpu_mv(o, &att, &ex.xn)?;
+    ex.sync()?;
+    let mut out = vec![0f32; o_rows];
+    ex.xn.download(bytemuck::cast_slice_mut(&mut out)).map_err(be)?;
+    Ok(out)
+}
+
+/// MTP warmup pass: updates the drafter's KV / indexer caches at slot `pos`, skipping attention and FFN.
+fn mtp_kv_only(
+    ex: &Qwen4HipExec,
+    m: &mut MtpHip,
+    h: &[f32],
+    emb: &[f32],
+    pos: usize,
+) -> Result<(), EngineError> {
+    let triple = [(pos as i64 + ex.rope_delta) as i32; 3];
+    mtp_set_rope(&mut m.st, pos, triple);
+    let res = mtp_fuse(ex, m, h, emb)?;
+    let (cur, _) = hc_mix(&HcParts::of(ex), &m.layer.hc_attn, &res)?;
+    let mixer = &m.layer.mixer;
+    let st = &mut m.st;
+    let (k, v) = (
+        mixer.k.as_ref().unwrap(),
+        mixer.v.as_ref().unwrap(),
+    );
+    let (nkv, hd) = (ex.n_head_kv, ex.head_dim);
+    let (k_rows, v_rows) = (k.m as usize, v.m as usize);
+    let need_q8 = k.ty.uses_q8_act() || v.ty.uses_q8_act();
+    ex.prepare_x(&cur, need_q8)?;
+    ex.gpu_mv_prepared(k, &ex.lo)?;
+    ex.gpu_mv_prepared(v, &ex.gate)?;
+    ex.sync()?;
+    let mut kc = vec![0f32; k_rows];
+    ex.lo.download(bytemuck::cast_slice_mut(&mut kc)).map_err(be)?;
+    let mut vc = vec![0f32; v_rows];
+    ex.gate.download(bytemuck::cast_slice_mut(&mut vc)).map_err(be)?;
+    let k_norm = mixer.k_norm_host.as_ref().unwrap();
+    ops::rms_norm_heads(&mut kc, k_norm, nkv, hd, ex.eps);
+    ex.rope_at(&mut kc, nkv, hd, triple);
+    st.kv_k.truncate(pos * nkv * hd);
+    st.kv_v.truncate(pos * nkv * hd);
+    st.kv_k.extend_from_slice(&kc);
+    st.kv_v.extend_from_slice(&vc);
+    mtp_indexer_update_k(ex, mixer, st, &cur, pos)?;
+    Ok(())
+}
+
+impl Qwen4HipExec {
+    pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
+        let req = |s: &str| g.arch_u64(s).ok_or_else(|| unsupported(format!("qwen4exp: missing {s}")));
+        let n_layer = main_layers(&g).ok_or_else(|| unsupported("qwen4exp: missing block_count"))?;
+        let n_embd = req("embedding_length")? as usize;
+        let hc = req("hyper_connection.count")? as usize;
+        let hc_rank = req("hyper_connection.low_rank")? as usize;
+        let n_head = req("attention.head_count")? as usize;
+        let n_head_kv = req("attention.head_count_kv")? as usize;
+        let head_dim = req("attention.key_length")? as usize;
+        let n_rot = req("rope.dimension_count")? as usize;
+        let ssm_dim = req("ssm.state_size")? as usize;
+        let ssm_k_heads = req("ssm.group_count")? as usize;
+        let ssm_v_heads = req("ssm.time_step_rank")? as usize;
+        let ssm_conv = req("ssm.conv_kernel")? as usize;
+        let n_expert = req("expert_count")? as usize;
+        let n_used = req("expert_used_count")? as usize;
+        let n_ff_sh = req("expert_shared_feed_forward_length")? as usize;
+        let idx_heads = g.arch_u64("attention.indexer.head_count").unwrap_or(0) as usize;
+        let idx_dim = g.arch_u64("attention.indexer.key_length").unwrap_or(0) as usize;
+        let idx_top_k = g.arch_u64("attention.indexer.top_k").unwrap_or(0) as usize;
+        let kpool = g
+            .ints("qwen4exp.attention.compress_ratios")
+            .and_then(|v| v.iter().copied().find(|&r| r > 0))
+            .unwrap_or(0) as usize;
+        let rope_sections = g
+            .ints("qwen4exp.rope.dimension_sections")
+            .filter(|v| v.len() == 4)
+            .map(|v| [v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize])
+            .unwrap_or([0, 0, 0, 0]);
+        let eps = g.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32;
+        let rope_base = g.arch_f64("rope.freq_base").unwrap_or(1e7) as f32;
+        let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
+        let is_recr = |i: usize| !(i + 1).is_multiple_of(interval);
+
+        let mat = |name: &str| -> Result<Mat, EngineError> {
+            let info = g.tensor(name).cloned().ok_or_else(|| unsupported(format!("qwen4exp: missing tensor {name}")))?;
+            if !gemv::supported(info.ty) {
+                return Err(unsupported(format!("qwen4exp: tensor {name} has type {}", info.ty.name())));
+            }
+            Ok(Mat { info })
+        };
+        let vecf = |name: &str| -> Result<Vec<f32>, EngineError> {
+            let t = g.tensor(name).ok_or_else(|| unsupported(format!("qwen4exp: missing tensor {name}")))?;
+            let v = g.try_tensor_to_f32(t).map_err(|e| unsupported(format!("qwen4exp: {name}: {e}")))?;
+            audit::record_tensor(&t.ty.name(), "cpu", (v.len() * 4) as u64);
+            Ok(v)
+        };
+
+        let ple_layers: Vec<usize> = g
+            .ints("qwen4exp.ple.layers")
+            .map(|v| v.iter().map(|&x| x as usize).collect())
+            .unwrap_or_default();
+        let ple_hash = if ple_layers.is_empty() {
+            None
+        } else {
+            let ngram = req("ple.ngram_size")? as usize;
+            let per_gram = req("ple.heads_per_ngram")? as usize;
+            let ints = |k: &str| -> Result<Vec<u64>, EngineError> {
+                g.ints(&format!("qwen4exp.{k}"))
+                    .map(|v| v.iter().map(|&x| x as u64).collect())
+                    .ok_or_else(|| unsupported(format!("qwen4exp: missing {k}")))
+            };
+            let h = PleHash {
+                ngram,
+                per_gram,
+                conv_kernel: req("ple.conv_kernel")? as usize,
+                eos: req("ple.eos_token_id")? as u32,
+                image_token: g.arch_u64("ple.image_token_id").filter(|&v| v != 0).unwrap_or(req("ple.eos_token_id")?) as u32,
+                multipliers: ints("ple.layer_multipliers")?,
+                offsets: ints("ple.head_offsets")?,
+                vocab: ints("ple.head_vocab_sizes")?,
+            };
+            let n_heads = (ngram - 1) * per_gram;
+            if h.multipliers.len() < ngram || h.offsets.len() < n_heads || h.vocab.len() < n_heads {
+                return Err(unsupported("qwen4exp: PLE hash arrays too short"));
+            }
+            Some(h)
+        };
+
+        let ctx = HipContext::new_default().map_err(be)?;
+        let stream = ctx.create_stream().map_err(be)?;
+        let kernels = HipKernels::compile(&ctx).map_err(be)?;
+        let iq_kernels = HipIqKernels::compile(&ctx).map_err(be)?;
+        let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).map_err(be)?;
+        let ops = HipDenseOps::compile(&ctx).map_err(be)?;
+        let hops = HipHybridOps::compile(&ctx).map_err(be)?;
+        let map_e = be;
+        let mk_f32 = |n: usize| ctx.alloc_buffer(n * 4).map_err(map_e);
+
+        let mut layers = Vec::with_capacity(n_layer);
+        for i in 0..n_layer {
+            let p = format!("blk.{i}");
+            let mixer = if is_recr(i) {
+                let gdn = GdnDev {
+                    conv: mk_f32((2 * ssm_k_heads * ssm_dim + ssm_v_heads * ssm_dim) * (ssm_conv - 1))?,
+                    ssm: mk_f32(ssm_v_heads * ssm_dim * ssm_dim)?,
+                    conv_w: ctx.buffer_from_slice(&vecf(&format!("{p}.ssm_conv1d.weight"))?).map_err(map_e)?,
+                    dt_bias: ctx.buffer_from_slice(&vecf(&format!("{p}.ssm_dt.bias"))?).map_err(map_e)?,
+                    a: ctx.buffer_from_slice(&vecf(&format!("{p}.ssm_a"))?).map_err(map_e)?,
+                    norm_w: ctx.buffer_from_slice(&vecf(&format!("{p}.ssm_norm.weight"))?).map_err(map_e)?,
+                    qkv: mk_f32(2 * ssm_k_heads * ssm_dim + ssm_v_heads * ssm_dim)?,
+                    core: mk_f32(ssm_v_heads * ssm_dim)?,
+                    normed: mk_f32(ssm_v_heads * ssm_dim)?,
+                    inp: mk_f32(2 * ssm_k_heads * ssm_dim + ssm_v_heads * ssm_dim)?,
+                    z: mk_f32(ssm_v_heads * ssm_dim)?,
+                    ba: mk_f32(2 * ssm_v_heads)?,
+                };
+                gdn.conv.zero().map_err(map_e)?;
+                gdn.ssm.zero().map_err(map_e)?;
+                HipMixer {
+                    q: None,
+                    k: None,
+                    v: None,
+                    o: None,
+                    q_norm_host: None,
+                    k_norm_host: None,
+                    qkvz: Some(upload_mat(&ctx, &g, &mat(&format!("{p}.attn_qkv_gate.weight"))?.info)?),
+                    beta_alpha: Some(upload_mat(&ctx, &g, &mat(&format!("{p}.ssm_beta_alpha.weight"))?.info)?),
+                    ssm_out: Some(upload_mat(&ctx, &g, &mat(&format!("{p}.ssm_out.weight"))?.info)?),
+                    gdn: Some(gdn),
+                    idx_q: None,
+                    idx_k: None,
+                    idx_q_norm: None,
+                    idx_k_norm: None,
+                }
+            } else {
+                let idx_present = g.tensor(&format!("{p}.indexer.q_proj.weight")).is_some() && kpool > 0;
+                let (idx_q, idx_k) = if idx_present {
+                    (
+                        Some(upload_mat(&ctx, &g, &mat(&format!("{p}.indexer.q_proj.weight"))?.info)?),
+                        Some(upload_mat(&ctx, &g, &mat(&format!("{p}.indexer.k_proj.weight"))?.info)?),
+                    )
+                } else {
+                    (None, None)
+                };
+                HipMixer {
+                    q: Some(upload_mat(&ctx, &g, &mat(&format!("{p}.attn_q.weight"))?.info)?),
+                    k: Some(upload_mat(&ctx, &g, &mat(&format!("{p}.attn_k.weight"))?.info)?),
+                    v: Some(upload_mat(&ctx, &g, &mat(&format!("{p}.attn_v.weight"))?.info)?),
+                    o: Some(upload_mat(&ctx, &g, &mat(&format!("{p}.attn_output.weight"))?.info)?),
+                    q_norm_host: Some(vecf(&format!("{p}.attn_q_norm.weight"))?),
+                    k_norm_host: Some(vecf(&format!("{p}.attn_k_norm.weight"))?),
+                    qkvz: None,
+                    beta_alpha: None,
+                    ssm_out: None,
+                    gdn: None,
+                    idx_q,
+                    idx_k,
+                    idx_q_norm: if idx_present { Some(vecf(&format!("{p}.indexer.q_norm.weight"))?) } else { None },
+                    idx_k_norm: if idx_present { Some(vecf(&format!("{p}.indexer.k_norm.weight"))?) } else { None },
+                }
+            };
+            let ple_on = ple_layers.contains(&i);
+            let (gate_sh, up_sh, down_sh) = (
+                upload_mat(&ctx, &g, &mat(&format!("{p}.ffn_gate_shexp.weight"))?.info)?,
+                upload_mat(&ctx, &g, &mat(&format!("{p}.ffn_up_shexp.weight"))?.info)?,
+                upload_mat(&ctx, &g, &mat(&format!("{p}.ffn_down_shexp.weight"))?.info)?,
+            );
+            let gate_sh_inp = vecf(&format!("{p}.ffn_gate_inp_shexp.weight"))?;
+            let gate_inp_dev = ctx.buffer_from_slice(&gate_sh_inp).ok();
+            layers.push(HipLayer {
+                hc_attn: upload_hc(&g, &ctx, &format!("{p}.hc_attn"), true)?,
+                hc_ffn: upload_hc(&g, &ctx, &format!("{p}.hc_ffn"), true)?,
+                mixer,
+                ffn: HipFfn {
+                    router: Some(upload_mat(&ctx, &g, &mat(&format!("{p}.ffn_gate_inp.weight"))?.info)?),
+                    gate_exps: mat(&format!("{p}.ffn_gate_exps.weight"))?,
+                    up_exps: mat(&format!("{p}.ffn_up_exps.weight"))?,
+                    down_exps: mat(&format!("{p}.ffn_down_exps.weight"))?,
+                    gate_exps_gpu: None,
+                    up_exps_gpu: None,
+                    down_exps_gpu: None,
+                    exps_gtt: false,
+                    cache: None,
+                    gate_sh,
+                    up_sh,
+                    down_sh,
+                    gate_sh_inp,
+                    gate_inp_dev,
+                },
+                ple_key: if ple_on { Some(mat(&format!("{p}.ple_key.weight"))?) } else { None },
+                ple_value: if ple_on { Some(mat(&format!("{p}.ple_value.weight"))?) } else { None },
+                ple_norm_key: if ple_on { Some(vecf(&format!("{p}.ple_norm_key.weight"))?) } else { None },
+                ple_norm_query: if ple_on { Some(vecf(&format!("{p}.ple_norm_query.weight"))?) } else { None },
+                ple_norm_conv: if ple_on { Some(vecf(&format!("{p}.ple_norm_conv.weight"))?) } else { None },
+                ple_conv: if ple_on { Some(vecf(&format!("{p}.ple_conv1d.weight"))?) } else { None },
+            });
+        }
+        let ple_table = if ple_hash.is_some() { Some(mat("per_layer_token_embd.weight")?) } else { None };
+        if let Some(t) = &ple_table {
+            audit::record_tensor(&t.info.ty.name(), "cpu-mmap", t.info.n_bytes);
+        }
+        for l in &layers {
+            for m in [&l.ple_key, &l.ple_value] {
+                if let Some(m) = m {
+                    audit::record_tensor(&m.info.ty.name(), "cpu-mmap", m.info.n_bytes);
+                }
+            }
+        }
+        // The n-gram table (14 GB) is read one row at a time at random: read-ahead off (see `Qwen4Exec::new`).
+        #[cfg(unix)]
+        if let Some(t) = &ple_table {
+            if std::env::var_os("OCAK_PLE_READAHEAD").is_none() {
+                let d = g.tensor_data(&t.info);
+                let start = d.as_ptr() as usize & !4095;
+                let len = d.as_ptr() as usize + d.len() - start;
+                // SAFETY: the range is inside the model's read-only file mapping; MADV_RANDOM only changes read-ahead.
+                unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_RANDOM) };
+            }
+        }
+        let head = upload_hc(&g, &ctx, "output_hc", false)?;
+        let tok_embd = mat("token_embd.weight")?;
+        audit::record_tensor(&tok_embd.info.ty.name(), "cpu-mmap", tok_embd.info.n_bytes);
+        let output = mat("output.weight")?;
+        audit::record_tensor(&output.info.ty.name(), "cpu-mmap", output.info.n_bytes);
+        // The 398 MiB Q6_K head is read in full for every generated token on the CPU (~6 ms): on a
+        // 10 GiB+ GPU it is kept in VRAM and the GPU qmv runs instead, downloading only the 1 MB logits
+        // row. Measured +2.9 tok/s on a 12 GB RX 6700 XT even though it evicts ~1.2 expert layers.
+        // OCAK_QWEN4_GPU_HEAD=0 keeps it on the CPU.
+        let head_env = std::env::var("OCAK_QWEN4_GPU_HEAD").ok();
+        let head_on = match head_env.as_deref() {
+            Some("0") | Some("false") => false,
+            Some(_) => true,
+            None => ctx.info.total_vram_bytes >= (10 << 30),
+        };
+        let output_gpu = if head_on { upload_mat(&ctx, &g, &output.info).ok() } else { None };
+        if tok_embd.info.ne[0] as usize != n_embd || head.up.m as usize != hc * n_embd || head.down.is_none() || head.down.as_ref().unwrap().m as usize != hc_rank {
+            return Err(unsupported(format!("qwen4exp: unexpected tensor shapes (tok_embd.k={}, head.up.m={}, head.down.m={}, hc_rank={})", tok_embd.info.ne[0], head.up.m, head.down.as_ref().map_or(0, |d| d.m), hc_rank)));
+        }
+        let n_vocab = output.info.ne[1] as usize;
+        let logit_buf = mk_f32(n_vocab)?;
+
+        let mut st = State::default();
+        for l in &layers {
+            let _ = l;
+            st.conv.push(if is_recr(st.conv.len()) {
+                vec![0.0; (2 * ssm_k_heads * ssm_dim + ssm_v_heads * ssm_dim) * (ssm_conv - 1)]
+            } else {
+                Vec::new()
+            });
+            st.ssm.push(if is_recr(st.ssm.len()) { vec![0.0; ssm_v_heads * ssm_dim * ssm_dim] } else { Vec::new() });
+            st.kv_k.push(Vec::new());
+            st.kv_v.push(Vec::new());
+            st.idx_k.push(Vec::new());
+            st.idx_p.push(Vec::new());
+        }
+
+        // Scratch sized for the largest dense matvec inputs: hc*n (down_inject), hc_rank (down), hc*n (up), n.
+        let ch = hc * n_embd;
+        let di_rows = layers
+            .iter()
+            .flat_map(|l| [l.hc_attn.down_inject.as_ref(), l.hc_ffn.down_inject.as_ref()])
+            .map(|d| d.map_or(0, |d| d.m as usize))
+            .max()
+            .unwrap_or(0)
+            .max(hc);
+        // Max rows any `lo` consumer produces: ssm_out (n_embd), down_inject tails, indexer q, router, shared-expert gate.
+        let lo_rows = di_rows
+            .max(n_embd)
+            .max(if kpool > 0 { idx_heads * idx_dim } else { 0 })
+            .max(n_expert)
+            .max(n_ff_sh);
+        // xn holds the widest dense output: the linear layer's qkv_gate (conv_ch + vh*dim rows).
+        let xn_rows = layers
+            .iter()
+            .filter_map(|l| l.mixer.qkvz.as_ref())
+            .map(|m| m.m as usize)
+            .max()
+            .unwrap_or(ch)
+            .max(ch);
+        let xn = mk_f32(xn_rows)?;
+        let lo = mk_f32(lo_rows)?;
+        let gate = mk_f32(ch)?;
+        let x = mk_f32(ch)?; // must hold ch elements when quantizing hc-row inputs (up gemv)
+        let xq = ctx.alloc_buffer(ch.max(256)).map_err(map_e)?;
+        let xsc = ctx.alloc_buffer((ch / 32 + 1) * 16).map_err(map_e)?;
+        let hc_inject = mk_f32(BATCH_MAX * hc)?;
+        let bx = ctx.alloc_buffer(BATCH_MAX * ch * 4).map_err(map_e)?;
+        let ba_batch = ctx.alloc_buffer(BATCH_MAX * 2 * ssm_v_heads * 4).map_err(map_e)?;
+        let bxq = ctx.alloc_buffer(BATCH_MAX * ch).map_err(map_e)?;
+        let bxsc = ctx.alloc_buffer(BATCH_MAX * (ch / 32) * 16).map_err(map_e)?;
+        let by = ctx.alloc_buffer(BATCH_MAX * xn_rows * 4).map_err(map_e)?;
+        // Device KV cache of the full-attention layers, allocated before the expert budget. `top_k = 2048`
+        // (with kpool 4) means every causal position is selected up to ~2048 tokens, so dense causal
+        // attention is exact there; beyond it the host sparse path runs.
+        let kv_cap = max_ctx.min(2048);
+        let kv_layer_bytes = kv_cap * n_head_kv * head_dim * 4;
+        let mut kv_dev: Vec<Option<AttnDev>> = Vec::with_capacity(n_layer);
+        for i in 0..n_layer {
+            if is_recr(i) || kv_cap == 0 {
+                kv_dev.push(None);
+                continue;
+            }
+            let qn = layers[i].mixer.q_norm_host.as_ref().unwrap();
+            let kn = layers[i].mixer.k_norm_host.as_ref().unwrap();
+            match (
+                ctx.alloc_buffer(kv_layer_bytes),
+                ctx.alloc_buffer(kv_layer_bytes),
+                ctx.buffer_from_slice(qn),
+                ctx.buffer_from_slice(kn),
+            ) {
+                (Ok(kvk), Ok(kvv), Ok(q_norm), Ok(k_norm)) => kv_dev.push(Some(AttnDev { kvk, kvv, q_norm, k_norm })),
+                _ => {
+                    eprintln!("ocak: qwen4exp HIP device KV cache does not fit; full attention stays on the host");
+                    kv_dev.push(None);
+                }
+            }
+        }
+        let attn_q = mk_f32(BATCH_MAX * n_head * head_dim)?;
+        let attn_o = mk_f32(BATCH_MAX * n_head * head_dim)?;
+        let attn_g = mk_f32(BATCH_MAX * n_head * head_dim)?;
+        let attn_kv = mk_f32(BATCH_MAX * 2 * n_head_kv * head_dim)?;
+        // res_dev pipeline buffers (allocated before the expert budget, like every other device buffer).
+        let res_dev = mk_f32(hc * n_embd)?;
+        let cur_dev = mk_f32(n_embd)?;
+        let y_dev = mk_f32(n_embd)?;
+        let inject_dev = mk_f32(hc)?;
+        let sg_dev = mk_f32(1)?;
+        let pos_meta = ctx.alloc_buffer(3 * 4).map_err(map_e)?;
+
+        // Routed experts, three tiers: VRAM (`hipMalloc`) first, then pinned host-mapped GTT
+        // (`hipHostMallocMapped` + `hipHostGetDevicePointer`, read zero-copy by the kernels), then the CPU mmap.
+        // OCAK_QWEN4_VRAM_EXPERTS_MB / OCAK_QWEN4_GTT_EXPERTS_MB override the budgets;
+        // OCAK_QWEN4_HIP_EXPERTS=0 keeps every layer on the CPU.
+        let exps_on = !std::env::var("OCAK_QWEN4_HIP_EXPERTS").is_ok_and(|v| v == "0" || v == "false");
+        let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| (mb as usize) << 20);
+        let (free_vram, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        // VRAM LRU cache for the GTT-resident experts is carved out of the expert budget first.
+        let experts_total: usize = (0..layers.len())
+            .map(|il| {
+                let f = &layers[il].ffn;
+                (f.gate_exps.info.n_bytes + f.up_exps.info.n_bytes + f.down_exps.info.n_bytes) as usize
+            })
+            .sum();
+        let cache_budget = env_mb("OCAK_QWEN4_EXPERT_CACHE_MB").unwrap_or_else(|| {
+            if total_vram >= (10 << 30) && experts_total.saturating_add(1024 << 20) > free_vram {
+                640 << 20
+            } else {
+                0
+            }
+        });
+        let vram_budget = if exps_on {
+            // amdgpu happily overcommits VRAM and then migrates live buffers to GTT, which is 20-40x
+            // slower for every weight touched; a hard hipMalloc failure at load is the good case.
+            let reserve = if output_gpu.is_some() { 1536usize << 20 } else { 1024 << 20 };
+            env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB")
+                .unwrap_or_else(|| free_vram.saturating_sub(reserve).saturating_sub(cache_budget))
+                .min(free_vram.saturating_sub(128 << 20))
+        } else {
+            0
+        };
+        let gtt_budget = if exps_on { env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(default_gtt_budget) } else { 0 };
+        let shape_ok = |f: &HipFfn| -> bool {
+            let (gk, gm) = (f.gate_exps.info.ne[0] as usize, f.gate_exps.info.ne[1] as usize);
+            let (uk, um) = (f.up_exps.info.ne[0] as usize, f.up_exps.info.ne[1] as usize);
+            let (dk, dm) = (f.down_exps.info.ne[0] as usize, f.down_exps.info.ne[1] as usize);
+            gk == n_embd && uk == n_embd && gm == um && dk == gm && dm == n_embd
+                && gk % 32 == 0 && gm % 32 == 0
+                && matches!((hip_wtype(f.gate_exps.info.ty), hip_wtype(f.up_exps.info.ty), hip_wtype(f.down_exps.info.ty)), (Ok(_), Ok(_), Ok(_)))
+        };
+        let mut cands: Vec<(usize, usize)> = Vec::new();
+        if exps_on && (vram_budget > 0 || gtt_budget > 0) {
+            for (il, l) in layers.iter().enumerate() {
+                if !shape_ok(&l.ffn) {
+                    continue;
+                }
+                let bytes = (l.ffn.gate_exps.info.n_bytes + l.ffn.up_exps.info.n_bytes + l.ffn.down_exps.info.n_bytes) as usize;
+                cands.push((bytes, il));
+            }
+            cands.sort_unstable();
+        }
+        // Smallest layers first fill VRAM (the most layers per byte); the remaining largest go to GTT
+        // (they are the most expensive on the CPU during prefill).
+        let mut in_vram = vec![false; layers.len()];
+        let mut vram_pick: Vec<usize> = Vec::new();
+        let mut vram_plan = 0usize;
+        for &(bytes, il) in &cands {
+            if vram_plan + bytes <= vram_budget {
+                vram_plan += bytes;
+                in_vram[il] = true;
+                vram_pick.push(il);
+            }
+        }
+        let mut gtt_pick: Vec<usize> = Vec::new();
+        let mut gtt_plan = 0usize;
+        for &(bytes, il) in cands.iter().rev() {
+            if in_vram[il] {
+                continue;
+            }
+            if gtt_plan + bytes <= gtt_budget {
+                gtt_plan += bytes;
+                gtt_pick.push(il);
+            }
+        }
+        let want_any = !vram_pick.is_empty() || !gtt_pick.is_empty();
+        let mut moe_ops = if !want_any {
+            None
+        } else {
+            match HipMoeOps::compile(&ctx) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    eprintln!("ocak: qwen4exp HIP expert kernels unavailable ({e}); routed experts stay on CPU");
+                    None
+                }
+            }
+        };
+        let mut placed: Vec<usize> = Vec::new();
+        let (mut vram_used, mut gtt_used) = (0usize, 0usize);
+        if moe_ops.is_some() {
+            let order: Vec<(usize, bool)> = vram_pick
+                .iter()
+                .map(|&i| (i, false))
+                .chain(gtt_pick.iter().map(|&i| (i, true)))
+                .collect();
+            for (il, want_gtt) in order {
+                let need = {
+                    let f = &layers[il].ffn;
+                    (f.gate_exps.info.n_bytes + f.up_exps.info.n_bytes + f.down_exps.info.n_bytes) as usize
+                };
+                let alloc = |in_gtt: bool| -> Option<(HipBuffer, HipBuffer, HipBuffer, usize)> {
+                    let f = &layers[il].ffn;
+                    let one = |m: &Mat| -> Option<(HipBuffer, usize)> {
+                        let raw = g.tensor_data(&m.info);
+                        let b = if in_gtt {
+                            ctx.host_mapped_buffer_from_slice(raw).ok()?
+                        } else {
+                            ctx.buffer_from_slice(raw).ok()?
+                        };
+                        Some((b, raw.len()))
+                    };
+                    let (gb, gl) = one(&f.gate_exps)?;
+                    let (ub, ul) = one(&f.up_exps)?;
+                    let (db, dl) = one(&f.down_exps)?;
+                    Some((gb, ub, db, gl + ul + dl))
+                };
+                let mut in_gtt = want_gtt;
+                let got = alloc(in_gtt).or_else(|| {
+                    if !in_gtt && gtt_used + need <= gtt_budget {
+                        in_gtt = true;
+                        alloc(true)
+                    } else {
+                        None
+                    }
+                });
+                let Some((gb, ub, db, bytes)) = got else {
+                    eprintln!("ocak: qwen4exp HIP expert placement stopped at layer {il} (VRAM and GTT full)");
+                    continue;
+                };
+                let f = &mut layers[il].ffn;
+                f.gate_exps_gpu = Some(gb);
+                f.up_exps_gpu = Some(ub);
+                f.down_exps_gpu = Some(db);
+                f.exps_gtt = in_gtt;
+                if in_gtt {
+                    gtt_used += bytes;
+                } else {
+                    vram_used += bytes;
+                }
+                placed.push(il);
+            }
+            if placed.is_empty() {
+                moe_ops = None;
+            }
+            let n_vram = placed.iter().filter(|&&il| !layers[il].ffn.exps_gtt).count();
+            eprintln!(
+                "ocak: qwen4exp HIP routed experts: {n_vram}/{} layers in VRAM ({:.0} MiB of {:.0} MiB), {} in pinned GTT ({:.0} MiB of {:.0} MiB), {} on CPU",
+                layers.len(),
+                vram_used as f64 / (1024.0 * 1024.0),
+                vram_budget as f64 / (1024.0 * 1024.0),
+                placed.len() - n_vram,
+                gtt_used as f64 / (1024.0 * 1024.0),
+                gtt_budget as f64 / (1024.0 * 1024.0),
+                layers.len() - placed.len()
+            );
+        }
+        let mut cache_slots_per_layer = 0usize;
+        if cache_budget > 0 && moe_ops.is_some() {
+            let gtt_layers: Vec<usize> = placed.iter().copied().filter(|&il| layers[il].ffn.exps_gtt).collect();
+            if !gtt_layers.is_empty() {
+                let per = cache_budget / gtt_layers.len();
+                for &il in &gtt_layers {
+                    let f = &layers[il].ffn;
+                    let (gk, gm) = (f.gate_exps.info.ne[0] as u32, f.gate_exps.info.ne[1] as u32);
+                    let (uk, um) = (f.up_exps.info.ne[0] as u32, f.up_exps.info.ne[1] as u32);
+                    let (dk, dm) = (f.down_exps.info.ne[0] as u32, f.down_exps.info.ne[1] as u32);
+                    let (Ok(tg), Ok(tu), Ok(td)) = (
+                        hip_wtype(f.gate_exps.info.ty),
+                        hip_wtype(f.up_exps.info.ty),
+                        hip_wtype(f.down_exps.info.ty),
+                    ) else {
+                        continue;
+                    };
+                    let slices = [
+                        tg.row_bytes(gk) as u64 * gm as u64,
+                        tu.row_bytes(uk) as u64 * um as u64,
+                        td.row_bytes(dk) as u64 * dm as u64,
+                    ];
+                    let total: u64 = slices.iter().sum();
+                    let slots = (per as u64 / total.max(1)) as usize;
+                    if slots < n_used {
+                        continue;
+                    }
+                    if let Some(c) = crate::expert_cache::HipExpertCache::new(&ctx, &slices, n_expert, slots) {
+                        audit::register_expert_cache(
+                            c.state.clone(),
+                            (crate::expert_cache::counter_offset(n_expert, c.slots) * 4) as u64,
+                        );
+                        layers[il].ffn.cache = Some(c);
+                        cache_slots_per_layer = slots;
+                    } else if cache_slots_per_layer == 0 {
+                        eprintln!("ocak: qwen4exp expert cache slot pool did not fit in VRAM ({slots} slots of {:.2} MiB)", total as f64 / (1024.0 * 1024.0));
+                        break;
+                    }
+                }
+                if cache_slots_per_layer > 0 {
+                    eprintln!(
+                        "ocak: qwen4exp HIP expert cache: {cache_slots_per_layer} VRAM slots in each of {} GTT layers ({:.0} MiB)",
+                        gtt_layers.len(),
+                        cache_budget as f64 / (1024.0 * 1024.0)
+                    );
+                }
+            }
+        }
+        let cache_slot_ids = ctx.alloc_buffer(crate::expert_cache::MAX_IDS * 4).map_err(map_e)?;
+        let cache_misses = ctx.alloc_buffer((1 + 2 * crate::expert_cache::MAX_IDS) * 4).map_err(map_e)?;
+        if audit::enabled() {
+            for (il, l) in layers.iter().enumerate() {
+                let dev = if !placed.contains(&il) {
+                    "cpu-expert"
+                } else if l.ffn.exps_gtt {
+                    "gtt-expert"
+                } else {
+                    "vram-expert"
+                };
+                for m in [&l.ffn.gate_exps, &l.ffn.up_exps, &l.ffn.down_exps] {
+                    audit::record_tensor(&m.info.ty.name(), dev, m.info.n_bytes);
+                }
+            }
+        }
+        let ex = if placed.is_empty() {
+            None
+        } else {
+            let (mut max_gu, mut max_dn, mut max_q) = (0usize, 0usize, 0usize);
+            for &il in &placed {
+                let f = &layers[il].ffn;
+                let rows_gu = f.gate_exps.info.ne[1] as usize;
+                let k_gu = f.gate_exps.info.ne[0] as usize;
+                let rows_d = f.down_exps.info.ne[1] as usize;
+                let k_d = f.down_exps.info.ne[0] as usize;
+                max_gu = max_gu.max(rows_gu);
+                max_dn = max_dn.max(rows_d);
+                max_q = max_q.max(k_gu).max(n_used * k_d).max(n_used * rows_gu);
+            }
+            let mk_f32 = |n: usize| ctx.alloc_buffer(n * 4).map_err(map_e);
+            let gu = BATCH_MAX * n_used * max_gu;
+            let dn = BATCH_MAX * n_used * max_dn;
+            let out = BATCH_MAX * max_dn.max(n_embd);
+            let qbuf = BATCH_MAX * max_q;
+            let qsc = (BATCH_MAX * max_q / 32 + 1) * 16;
+            let list = (n_expert * (BATCH_MAX + 1)) * 4;
+            Some(HipExScratch {
+                gate: mk_f32(gu)?,
+                up: mk_f32(gu)?,
+                act: mk_f32(gu)?,
+                down: mk_f32(dn)?,
+                out: mk_f32(out)?,
+                qbuf: ctx.alloc_buffer(qbuf).map_err(map_e)?,
+                qsc: ctx.alloc_buffer(qsc).map_err(map_e)?,
+                ids: ctx.alloc_buffer(BATCH_MAX * n_used * 4).map_err(map_e)?,
+                wts: mk_f32(BATCH_MAX * n_used)?,
+                list: ctx.alloc_buffer(list).map_err(map_e)?,
+            })
+        };
+
+        let mtp_path = if std::env::var_os("OCAK_DISABLE_MTP").is_some()
+            || std::env::var("OCAK_QWEN4_MTP").is_ok_and(|v| v == "0")
+        {
+            None
+        } else {
+            find_mtp_file(&g)
+        };
+        let mut ex = Self {
+            g,
+            ctx,
+            stream,
+            kernels,
+            iq_kernels,
+            iq_tbl,
+            ops,
+            hops,
+            layers,
+            tok_embd,
+            output,
+            output_gpu,
+            logit_buf,
+            head,
+            ple_table,
+            ple_hash,
+            st,
+            logits: vec![0.0; n_vocab],
+            hidden: vec![0.0; n_embd],
+            n_embd,
+            hc,
+            n_head,
+            n_head_kv,
+            head_dim,
+            n_rot,
+            rope_base,
+            eps,
+            ssm_k_heads,
+            ssm_v_heads,
+            ssm_dim,
+            ssm_conv,
+            n_expert,
+            n_used,
+            n_ff_sh,
+            max_ctx,
+            idx_heads,
+            idx_dim,
+            idx_top_k,
+            kpool,
+            rope_delta: 0,
+            rope_sections,
+            xn,
+            lo,
+            gate,
+            x,
+            xq,
+            xsc,
+            hc_inject,
+            bx,
+            ba_batch,
+            kv_dev,
+            kv_cap,
+            attn_q,
+            attn_o,
+            attn_g,
+            attn_kv,
+            res_dev,
+            cur_dev,
+            y_dev,
+            inject_dev,
+            sg_dev,
+            bxq,
+            bxsc,
+            by,
+            moe_ops,
+            ex,
+            mtp: None,
+            h_last: vec![0.0; ch],
+            ver: None,
+            ver_cap: 0,
+            ver_snap_conv: vec![None; n_layer],
+            ver_snap_ssm: vec![None; n_layer],
+            ver_snap_res: Vec::new(),
+            cache_slot_ids,
+            cache_misses,
+            pos_meta,
+            graph_exec: None,
+        };
+        if let Some(path) = mtp_path {
+            if let Ok(mg) = GgufFile::open(&path) {
+                let mg = Arc::new(mg);
+                match ex.attach_mtp(mg) {
+                    Ok(()) => eprintln!("ocak: qwen4exp HIP MTP head attached ({})", path.display()),
+                    Err(e) => eprintln!("ocak: qwen4exp HIP MTP head not usable: {e}"),
+                }
+            }
+        }
+        if audit::enabled() {
+            let total: u64 = ex.g.tensors.iter().map(|t| t.n_bytes).sum();
+            let rec = audit::recorded_tensor_bytes();
+            eprintln!(
+                "[hip-audit] inventory: {:.1} MiB recorded; main GGUF has {:.1} MiB of tensors",
+                rec as f64 / (1024.0 * 1024.0),
+                total as f64 / (1024.0 * 1024.0)
+            );
+        }
+        Ok(ex)
+    }
+
+    /// Uploads the MTP head from `mg` (see `Qwen4Exec::load_mtp_for`): one full-attention block with its own
+    /// KV/indexer caches, `eh_proj`, and the head mixer; its routed experts stay host-resident.
+    fn attach_mtp(&mut self, mg: Arc<GgufFile>) -> Result<(), EngineError> {
+        let n_layers = self.layers.len();
+        let w = crate::qwen4_exec::Qwen4Exec::load_mtp_for(&mg, n_layers, self.n_embd, self.kpool)
+            .ok_or_else(|| unsupported("not a matching Qwen4 MTP file"))?;
+        let Mixer::Full { q, k, v, q_norm, k_norm, o, idx } = &w.layer.mixer else {
+            return Err(unsupported("MTP block is not a full-attention layer"));
+        };
+        let upm = |m: &Mat| upload_mat(&self.ctx, &mg, &m.info);
+        let mixer = HipMixer {
+            q: Some(upm(q)?),
+            k: Some(upm(k)?),
+            v: Some(upm(v)?),
+            o: Some(upm(o)?),
+            q_norm_host: Some(q_norm.clone()),
+            k_norm_host: Some(k_norm.clone()),
+            qkvz: None,
+            beta_alpha: None,
+            ssm_out: None,
+            gdn: None,
+            idx_q: match idx {
+                Some(ix) => Some(upm(&ix.q_proj)?),
+                None => None,
+            },
+            idx_k: match idx {
+                Some(ix) => Some(upm(&ix.k_proj)?),
+                None => None,
+            },
+            idx_q_norm: idx.as_ref().map(|ix| ix.q_norm.clone()),
+            idx_k_norm: idx.as_ref().map(|ix| ix.k_norm.clone()),
+        };
+        let f = &w.layer.ffn;
+        let ffn = HipFfn {
+            router: Some(upm(&f.router)?),
+            gate_exps: Mat { info: f.gate_exps.info.clone() },
+            up_exps: Mat { info: f.up_exps.info.clone() },
+            down_exps: Mat { info: f.down_exps.info.clone() },
+            gate_exps_gpu: None,
+            up_exps_gpu: None,
+            down_exps_gpu: None,
+            exps_gtt: false,
+            cache: None,
+            gate_sh: upm(&f.gate_sh)?,
+            up_sh: upm(&f.up_sh)?,
+            down_sh: upm(&f.down_sh)?,
+            gate_sh_inp: f.gate_sh_inp.clone(),
+            gate_inp_dev: self.ctx.buffer_from_slice(&f.gate_sh_inp).ok(),
+        };
+        for m in [&f.gate_exps, &f.up_exps, &f.down_exps] {
+            audit::record_tensor(&m.info.ty.name(), "cpu-expert", m.info.n_bytes);
+        }
+        audit::record_tensor("F32", "cpu", ((w.enorm.len() + w.hnorm.len() + f.gate_sh_inp.len()) * 4) as u64);
+        let hc_attn = upload_hc_from(&mg, &self.ctx, &w.layer.hc_attn)?;
+        let hc_ffn = upload_hc_from(&mg, &self.ctx, &w.layer.hc_ffn)?;
+        let head = upload_hc_from(&mg, &self.ctx, &w.head)?;
+        let eh_proj = upload_mat(&self.ctx, &mg, &w.eh_proj.info)?;
+        let layer = HipLayer {
+            hc_attn,
+            hc_ffn,
+            mixer,
+            ffn,
+            ple_key: None,
+            ple_value: None,
+            ple_norm_key: None,
+            ple_norm_query: None,
+            ple_norm_conv: None,
+            ple_conv: None,
+        };
+        self.mtp = Some(MtpHip {
+            g: mg,
+            layer,
+            eh_proj,
+            enorm: w.enorm,
+            hnorm: w.hnorm,
+            head,
+            st: MtpState::default(),
+            last_res: vec![0.0; self.hc * self.n_embd],
+            logits: vec![0.0; self.output.info.ne[1] as usize],
+        });
+        Ok(())
+    }
+
+    /// One MTP draft: greedy next token for the pair (`h`, `token`) at drafter slot `pos`; `h` None chains from
+    /// the previous draft's 4-stream residual.
+    fn mtp_draft_step(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
+        let mut mp = self.mtp.take().ok_or_else(|| unsupported("no MTP head"))?;
+        let r = (|| -> Result<u32, EngineError> {
+            if token as usize >= self.tok_embd.info.ne[1] as usize {
+                return Err(EngineError::Context(format!("token id {token} out of range")));
+            }
+            let emb = self.embed_row(token);
+            let h_in: &[f32] = match h {
+                Some(v) => v,
+                None => &mp.last_res,
+            };
+            let mut res = mtp_fuse(self, &mp, h_in, &emb)?;
+            let triple = [(pos as i64 + self.rope_delta) as i32; 3];
+            mtp_set_rope(&mut mp.st, pos, triple);
+            let (cur, inject) = hc_mix(&HcParts::of(self), &mp.layer.hc_attn, &res)?;
+            let block = mtp_full_attn(self, &mp.layer.mixer, &mut mp.st, &cur, pos, triple)?;
+            self.hc_combine(&mut res, &block, &inject);
+            let (cur, inject) = hc_mix(&HcParts::of(self), &mp.layer.hc_ffn, &res)?;
+            let ffn = self.ffn_for(&mp.g, &mp.layer.ffn, &cur)?;
+            self.hc_combine(&mut res, &ffn, &inject);
+            mp.last_res = res;
+            let (mixed, _) = hc_mix(&HcParts::of(self), &mp.head, &mp.last_res)?;
+            if self.output_gpu.is_some() {
+                // The 398 MiB Q6_K head on the GPU costs ~1 ms instead of ~6.5 ms per draft.
+                mp.logits = self.lm_head(&mixed)?;
+            } else {
+                hmv(&self.g, &self.output, &mixed, &mut mp.logits);
+            }
+            Ok(argmax_f32(&mp.logits))
+        })();
+        self.mtp = Some(mp);
+        r
+    }
+
+    /// Feeds (`hs[i]`, `tokens[i]`) to the MTP drafter at slots `pos0 + i` (KV/indexer only), returning how many
+    /// pairs were taken.
+    fn mtp_warm_rows(&mut self, hs: &[Vec<f32>], tokens: &[u32], pos0: usize) -> Result<usize, EngineError> {
+        let hw = self.hc * self.n_embd;
+        let cnt = hs.len().min(tokens.len()).min(256);
+        if cnt == 0 {
+            return Ok(0);
+        }
+        if self.mtp.is_none() {
+            return Err(unsupported("no MTP head"));
+        }
+        if hs[..cnt].iter().any(|h| h.len() != hw) {
+            return Ok(0);
+        }
+        if tokens[..cnt].iter().any(|&t| t as usize >= self.tok_embd.info.ne[1] as usize) {
+            return Err(EngineError::Context("MTP warm token out of range".into()));
+        }
+        let embs: Vec<Vec<f32>> = tokens[..cnt].iter().map(|&t| self.embed_row(t)).collect();
+        let mut mp = self.mtp.take().ok_or_else(|| unsupported("no MTP head"))?;
+        let r = (|| -> Result<usize, EngineError> {
+            for i in 0..cnt {
+                mtp_kv_only(self, &mut mp, &hs[i], &embs[i], pos0 + i)?;
+            }
+            Ok(cnt)
+        })();
+        self.mtp = Some(mp);
+        r
+    }
+
+    fn sync(&self) -> Result<(), EngineError> {
+        self.stream.synchronize().map_err(be)
+    }
+
+    /// Full-vocabulary logits of one hidden row: a GPU qmv of the head when it lives in VRAM, else the CPU gemv.
+    fn lm_head(&self, hidden: &[f32]) -> Result<Vec<f32>, EngineError> {
+        match self.output_gpu.as_ref() {
+            Some(w) => {
+                self.gpu_mv(w, hidden, &self.logit_buf)?;
+                self.sync()?;
+                let mut out = vec![0f32; self.logit_buf.size() / 4];
+                self.logit_buf.download(bytemuck::cast_slice_mut(&mut out)).map_err(be)?;
+                Ok(out)
+            }
+            None => {
+                let mut out = vec![0f32; self.output.info.ne[1] as usize];
+                hmv(&self.g, &self.output, hidden, &mut out);
+                Ok(out)
+            }
+        }
+    }
+
+    /// Fills the Q8 activation scratch `xq`/`xsc` from host f32 `v` (n elements).
+    fn push_xq(&self, v: &[f32]) -> Result<(), EngineError> {
+        self.x.upload(bytemuck::cast_slice(v)).map_err(be)?;
+        self.kernels
+            .quant_q8(&self.stream, &self.x, &self.xq, &self.xsc, (v.len() / 32) as u32)
+            .map_err(be)
+    }
+
+
+    /// Dense matvec on the GPU: `x` (f32, batch 1) times `w` -> `y` (m rows), quantizing the activation when needed.
+    fn gpu_mv(&self, w: &HipMat, x: &[f32], y: &HipBuffer) -> Result<(), EngineError> {
+        if w.ty.uses_q8_act() {
+            self.push_xq(x)?;
+        } else {
+            self.x.upload(bytemuck::cast_slice(x)).map_err(be)?;
+        }
+        if w.ty.is_iq() {
+            self.iq_kernels
+                .qmv(w.ty, &self.stream, &w.buf, &self.xq, &self.xsc, y, &self.iq_tbl, w.k, w.m, 1)
+                .map_err(be)?;
+        } else {
+            self.kernels
+                .qmv(w.ty, &self.stream, &w.buf, &self.x, &self.xq, &self.xsc, y, w.k, w.m, 1)
+                .map_err(be)?;
+        }
+        Ok(())
+    }
+
+    /// Upload `x` once and quantize it for Q8-activation matvecs; pair with `gpu_mv_prepared`.
+    fn prepare_x(&self, x: &[f32], need_q8: bool) -> Result<(), EngineError> {
+        self.x.upload(bytemuck::cast_slice(x)).map_err(be)?;
+        if need_q8 {
+            self.kernels
+                .quant_q8(&self.stream, &self.x, &self.xq, &self.xsc, (x.len() / 32) as u32)
+                .map_err(be)?;
+        }
+        Ok(())
+    }
+
+    /// Launch a matvec against the activation already placed by `prepare_x`.
+    fn gpu_mv_prepared(&self, w: &HipMat, y: &HipBuffer) -> Result<(), EngineError> {
+        if w.ty.is_iq() {
+            self.iq_kernels
+                .qmv(w.ty, &self.stream, &w.buf, &self.xq, &self.xsc, y, &self.iq_tbl, w.k, w.m, 1)
+                .map_err(be)?;
+        } else {
+            self.kernels
+                .qmv(w.ty, &self.stream, &w.buf, &self.x, &self.xq, &self.xsc, y, w.k, w.m, 1)
+                .map_err(be)?;
+        }
+        Ok(())
+    }
+
+    fn grouped_norm(&self, x: &[f32], w: &[f32]) -> Vec<f32> {
+        let n = self.n_embd;
+        let mut out = vec![0f32; self.hc * n];
+        for s in 0..self.hc {
+            ops::rms_norm(&x[s * n..(s + 1) * n], &w[s * n..(s + 1) * n], &mut out[s * n..(s + 1) * n], self.eps);
+        }
+        out
+    }
+
+    fn rope_at(&self, v: &mut [f32], n_heads: usize, head_dim: usize, triple: [i32; 3]) {
+        if triple[0] == triple[1] && triple[1] == triple[2] {
+            ops::rope(v, n_heads, head_dim, self.n_rot, triple[0].max(0) as usize, self.rope_base, 1);
+        } else {
+            let sec = self.rope_sections;
+            ops::rope_imrope(v, n_heads, head_dim, self.n_rot, [triple[0], triple[1], triple[2], 0], sec, self.rope_base);
+        }
+    }
+
+    fn hc_combine(&self, res: &mut [f32], block: &[f32], inject: &[f32]) {
+        let n = self.n_embd;
+        for s in 0..self.hc {
+            let w = 2.0 * sigmoid(inject[s]);
+            for d in 0..n {
+                res[s * n + d] += block[d] * w;
+            }
+        }
+    }
+
+    fn ple_embedding(&self, toks: &[u32]) -> Vec<f32> {
+        let _p = phase::begin(phase::PLE);
+        let (h, table) = (self.ple_hash.as_ref().unwrap(), self.ple_table.as_ref().unwrap());
+        let pos = toks.len() - 1;
+        let mut ctx = vec![0u64; h.ngram];
+        ctx[0] = toks[pos] as u64;
+        let mut cut = false;
+        for s in 1..h.ngram {
+            let t = if cut || pos < s { None } else { Some(toks[pos - s]) };
+            cut = cut || t.is_none() || t == Some(h.eos);
+            ctx[s] = if cut { h.eos as u64 } else { t.unwrap() as u64 };
+        }
+        let dim = table.info.ne[0] as usize;
+        let rb = table.info.ty.row_bytes(dim).unwrap_or(0);
+        let data = self.g.tensor_data(&table.info);
+        // The 16 table rows are independent random reads from a table far larger than RAM: fetch them in parallel.
+        let mut rows = Vec::with_capacity((h.ngram - 1) * h.per_gram);
+        for n in 2..=h.ngram {
+            let mut mixed = ctx[0].wrapping_mul(h.multipliers[0]);
+            for j in 1..n {
+                mixed ^= ctx[j].wrapping_mul(h.multipliers[j]);
+            }
+            let base = (n - 2) * h.per_gram;
+            for gi in 0..h.per_gram {
+                let hi = base + gi;
+                rows.push((mixed % h.vocab[hi] + h.offsets[hi]) as usize);
+            }
+        }
+        let mut out = vec![0f32; dim * rows.len()];
+        let ty = table.info.ty;
+        out.par_chunks_mut(dim).zip(rows.par_iter()).for_each(|(dst, &row)| {
+            dequantize_row(ty, &data[row * rb..(row + 1) * rb], dst, dim);
+        });
+        out
+    }
+
+    fn ple_apply(&mut self, il: usize, res: &mut [f32], emb: &[f32]) {
+        let _p = phase::begin(phase::PLE);
+        let (n, hc) = (self.n_embd, self.hc);
+        let hash = self.ple_hash.as_ref().unwrap();
+        let (kern, dil) = (hash.conv_kernel, hash.ngram);
+        let hist_len = (kern - 1) * dil;
+        let (gated, normalized, conv_w);
+        {
+            let l = &self.layers[il];
+            let (key_m, value_m) = (l.ple_key.as_ref().unwrap(), l.ple_value.as_ref().unwrap());
+            let mut key = vec![0f32; hc * n];
+            hmv(&self.g, key_m, emb, &mut key);
+            let mut value = vec![0f32; n];
+            hmv(&self.g, value_m, emb, &mut value);
+            let key = self.grouped_norm(&key, &l.ple_norm_key.clone().unwrap());
+            let query = self.grouped_norm(res, &l.ple_norm_query.clone().unwrap());
+            let mut g = vec![0f32; hc * n];
+            for s in 0..hc {
+                let mut dot = 0f32;
+                for d in 0..n {
+                    dot += key[s * n + d] * query[s * n + d];
+                }
+                let sc = dot / (n as f32).sqrt();
+                let mag = sc.abs().max(1e-6).sqrt();
+                let gate = sigmoid(sc.signum() * mag);
+                for d in 0..n {
+                    g[s * n + d] = value[d] * gate;
+                }
+            }
+            normalized = self.grouped_norm(&g, &l.ple_norm_conv.clone().unwrap());
+            gated = g;
+            conv_w = l.ple_conv.clone().unwrap();
+        }
+        // History of earlier normalized vectors, oldest first; missing entries are zero.
+        let ch = hc * n;
+        let mut conv_out = vec![0f32; ch];
+        for k in 0..kern {
+            // x[t - (kern-1-k) * dil]
+            let back = (kern - 1 - k) * dil;
+            if back == 0 {
+                for c in 0..ch {
+                    conv_out[c] += conv_w[c * kern + k] * normalized[c];
+                }
+            } else if back <= self.st.ple_hist.len() {
+                let h = &self.st.ple_hist[self.st.ple_hist.len() - back];
+                for c in 0..ch {
+                    conv_out[c] += conv_w[c * kern + k] * h[c];
+                }
+            }
+        }
+        for v in &mut conv_out {
+            *v = silu(*v);
+        }
+        self.st.ple_hist.push_back(normalized);
+        while self.st.ple_hist.len() > hist_len {
+            self.st.ple_hist.pop_front();
+        }
+        for i in 0..ch {
+            res[i] += gated[i] + conv_out[i];
+        }
+    }
+
+    /// Enqueues one token of a GDN layer: conv+SiLU into the layer's `qkv`, the delta-rule recurrence,
+    /// then the sigmoid-gated RMS norm with fused Q8 into `normed`/`xq`/`xsc`.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_token_dev(
+        &self,
+        il: usize,
+        x: &HipBuffer,
+        z: &HipBuffer,
+        alpha: &HipBuffer,
+        beta: &HipBuffer,
+        normed: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+    ) -> Result<(), EngineError> {
+        let g = self.layers[il].mixer.gdn.as_ref().ok_or_else(|| unsupported("qwen4exp: no GDN device state"))?;
+        let (kh, vh, dim) = (self.ssm_k_heads, self.ssm_v_heads, self.ssm_dim);
+        let conv_ch = 2 * kh * dim + vh * dim;
+        self.hops
+            .ssm_conv_silu(&self.stream, x, &g.conv_w, &g.conv, &g.qkv, conv_ch as u32, self.ssm_conv as u32, 1)
+            .map_err(be)?;
+        self.hops
+            .deltanet_step(&self.stream, &g.qkv, alpha, beta, &g.dt_bias, &g.a, &g.ssm, &g.core, kh as u32, vh as u32, dim as u32, self.eps, 1)
+            .map_err(be)?;
+        self.hops
+            .gated_rms_norm_sig_q8(&self.stream, &g.core, &g.norm_w, z, normed, xq, xsc, vh as u32, dim as u32, self.eps)
+            .map_err(be)
+    }
+
+    /// One GDN token for the single-token path, returning the normed value rows. `snap` receives the
+    /// post-token conv/SSM state for verify rollback (costs the sync that the normed download needs anyway).
+    /// Runs one token of GDN on the device (conv, recurrence, gated norm + fused Q8) without syncing or
+    /// downloading: the normed activation stays in the layer's `normed` buffer, its Q8 in `xq`/`xsc`.
+    fn gdn_token_dev_inputs(&self, il: usize, row: &[f32], ba: &[f32]) -> Result<(), EngineError> {
+        let g = self.layers[il].mixer.gdn.as_ref().ok_or_else(|| unsupported("qwen4exp: no GDN device state"))?;
+        let (kh, vh, dim) = (self.ssm_k_heads, self.ssm_v_heads, self.ssm_dim);
+        let conv_ch = 2 * kh * dim + vh * dim;
+        let value_dim = vh * dim;
+        g.inp.upload(bytemuck::cast_slice(&row[..conv_ch])).map_err(be)?;
+        g.z.upload(bytemuck::cast_slice(&row[conv_ch..conv_ch + value_dim])).map_err(be)?;
+        g.ba.upload(bytemuck::cast_slice(&ba[..2 * vh])).map_err(be)?;
+        let alpha = g.ba.sub_buffer(vh * 4, vh * 4).map_err(be)?;
+        let beta = g.ba.sub_buffer(0, vh * 4).map_err(be)?;
+        self.gdn_token_dev(il, &g.inp, &g.z, &alpha, &beta, &g.normed, &self.xq, &self.xsc)
+    }
+
+    fn linear_attn(&mut self, il: usize, x: &[f32]) -> Result<Vec<f32>, EngineError> {
+        let _p = phase::begin(phase::GDN);
+        let (q_rows, ba_rows, out_rows) = {
+            let l = &self.layers[il];
+            (l.mixer.qkvz.as_ref().unwrap().m as usize, l.mixer.beta_alpha.as_ref().unwrap().m as usize, l.mixer.ssm_out.as_ref().unwrap().m as usize)
+        };
+        {
+            let l = &self.layers[il];
+            let qkvz = l.mixer.qkvz.as_ref().unwrap();
+            let ba = l.mixer.beta_alpha.as_ref().unwrap();
+            let need_q8 = qkvz.ty.uses_q8_act() || ba.ty.uses_q8_act();
+            self.prepare_x(x, need_q8)?;
+            self.gpu_mv_prepared(qkvz, &self.xn)?;
+            self.gpu_mv_prepared(ba, &self.gate)?;
+        }
+        self.sync()?;
+        let mut qkvz_o = vec![0f32; q_rows];
+        self.xn.download(bytemuck::cast_slice_mut(&mut qkvz_o)).map_err(be)?;
+        let mut ba = vec![0f32; ba_rows];
+        self.gate.download(bytemuck::cast_slice_mut(&mut ba)).map_err(be)?;
+        self.gdn_token_dev_inputs(il, &qkvz_o, &ba)?;
+        {
+            // The normed activation and its Q8 are already on the device: project straight from them.
+            let l = &self.layers[il];
+            let g = l.mixer.gdn.as_ref().unwrap();
+            self.mv_from_dev(l.mixer.ssm_out.as_ref().unwrap(), &g.normed, &self.lo)?;
+        }
+        self.sync()?;
+        let mut o = vec![0f32; out_rows];
+        self.lo.download(bytemuck::cast_slice_mut(&mut o)).map_err(be)?;
+        Ok(o)
+    }
+
+    /// Appends token `pos`'s K/V to the layer's device KV cache (no-op without one or past its cap).
+    /// Rollback needs no copy: attention reads only `0..=pos`, and re-appended tokens overwrite.
+    fn kv_append_dev(&self, il: usize, pos: usize, kc: &[f32], vc: &[f32]) -> Result<(), EngineError> {
+        let Some(ad) = self.kv_dev[il].as_ref() else {
+            return Ok(());
+        };
+        if pos >= self.kv_cap {
+            return Ok(());
+        }
+        let row = self.n_head_kv * self.head_dim * 4;
+        ad.kvk.upload_at(pos * row, bytemuck::cast_slice(kc)).map_err(be)?;
+        ad.kvv.upload_at(pos * row, bytemuck::cast_slice(vc)).map_err(be)
+    }
+
+    /// 8-warp Split-K attention for `n_tokens` consecutive tokens starting at `pos0` over the device KV
+    /// cache (one launch for the whole chunk). None when the layer has no device cache or the range
+    /// exceeds its capacity. Single-token and verify calls use `n_tokens = 1`, which the kernel computes
+    /// identically to a batched launch.
+    /// Launches 8-warp Split-K attention for `n_tokens` consecutive tokens starting at `pos0` over the
+    /// device KV cache, leaving the result in `attn_o` (no sync). False when the layer has no device
+    /// cache or the range exceeds its capacity.
+    fn attn_dev_launch(&self, il: usize, pos0: usize, n_tokens: usize, qh: &[f32]) -> Result<bool, EngineError> {
+        let Some(ad) = self.kv_dev[il].as_ref() else {
+            return Ok(false);
+        };
+        if pos0 + n_tokens > self.kv_cap {
+            return Ok(false);
+        }
+        let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
+        self.attn_q.upload(bytemuck::cast_slice(qh)).map_err(be)?;
+        self.hops
+            .qwen4_attn(
+                &self.stream,
+                &self.attn_q,
+                &ad.kvk,
+                &ad.kvv,
+                &self.attn_o,
+                None,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0 as u32,
+                n_tokens as u32,
+                1.0 / (hd as f32).sqrt(),
+            )
+            .map_err(be)?;
+        Ok(true)
+    }
+
+    /// Attention output tail on the device: `attn_o *= sigmoid(attn_g[gate_off..])` for `n_rows` rows,
+    /// then the Q8 activation (into `xq`/`xsc`) when the output projection needs it. Shared by the
+    /// single-token and verify paths so their gate rounding is identical.
+    fn attn_gate_q8(&self, il: usize, n_rows: usize, gate_off: usize, xq: &HipBuffer, xsc: &HipBuffer) -> Result<(), EngineError> {
+        let (nh, hd) = (self.n_head, self.head_dim);
+        let n = (n_rows * nh * hd) as u32;
+        let g = self.attn_g.sub_buffer(gate_off * 4, n as usize * 4).map_err(be)?;
+        self.hops.mul_sigmoid(&self.stream, &self.attn_o, &g, n).map_err(be)?;
+        let o_w = self.layers[il].mixer.o.as_ref().unwrap();
+        if o_w.ty.uses_q8_act() {
+            self.kernels.quant_q8(&self.stream, &self.attn_o, xq, xsc, n / 32).map_err(be)?;
+        }
+        Ok(())
+    }
+
+    /// Batched matmul of `w` against the activation in `x_dev`/`bxq`/`bxsc` (n rows) into `y`.
+    fn gpu_mm_launch_from_x(&self, w: &HipMat, n: usize, x_dev: &HipBuffer, y: &HipBuffer) -> Result<(), EngineError> {
+        if w.ty.is_iq() {
+            self.iq_kernels
+                .qmm_with_split(w.ty, &self.stream, &w.buf, &self.bxq, &self.bxsc, y, &self.iq_tbl, None, w.k, w.m, n as u32)
+                .map_err(be)
+        } else {
+            self.kernels
+                .qmm_with_split(w.ty, &self.stream, &w.buf, x_dev, &self.bxq, &self.bxsc, y, None, w.k, w.m, n as u32)
+                .map_err(be)
+        }
+    }
+
+    /// Matvec of `w` against an activation that already sits in `x_dev` (f32) and `xq`/`xsc` (Q8).
+    fn mv_from_dev(&self, w: &HipMat, x_dev: &HipBuffer, y: &HipBuffer) -> Result<(), EngineError> {
+        if w.ty.is_iq() {
+            self.iq_kernels
+                .qmv(w.ty, &self.stream, &w.buf, &self.xq, &self.xsc, y, &self.iq_tbl, w.k, w.m, 1)
+                .map_err(be)
+        } else {
+            self.kernels
+                .qmv(w.ty, &self.stream, &w.buf, x_dev, &self.xq, &self.xsc, y, w.k, w.m, 1)
+                .map_err(be)
+        }
+    }
+
+    /// Runs the 4-stream hyper-connection mixer on device: `res_dev` -> `cur_dev` (+ the inject tail).
+    fn hc_mix_dev(&self, hcw: &HipHc, with_inject: bool, res_dev: &HipBuffer, cur_dev: &HipBuffer, inject_dev: &HipBuffer) -> Result<(), EngineError> {
+        let (n, hc) = (self.n_embd, self.hc);
+        let moe = self.moe_ops.as_ref().ok_or_else(|| unsupported("qwen4exp: res_dev needs the MoE kernels"))?;
+        // Per-stream RMS norm (each stream has its own weight slice) with the Q8 form written in the
+        // same launch: one kernel instead of hc norm launches + quant_q8.
+        moe.rms_norm_strided_q8(&self.stream, res_dev, 0, n as u32, &hcw.norm_dev, n as u32, &self.xn, 0, n as u32, &self.xq, &self.xsc, n as u32, hc as u32, self.eps)
+            .map_err(be)?;
+        let down = match (hcw.down_inject.as_ref(), hcw.down.as_ref()) {
+            (Some(di), _) => di,
+            (None, Some(d)) => d,
+            (None, None) => return Err(unsupported("qwen4exp: hyper-connection has no down projection")),
+        };
+        self.mv_from_dev(down, &self.xn, &self.lo)?;
+        let rows = down.m as usize;
+        self.kernels
+            .hc_lo_q8(&self.stream, &self.lo, &self.x, inject_dev, &self.xq, &self.xsc, rows as u32, hc as u32, with_inject)
+            .map_err(be)?;
+        self.mv_from_dev(&hcw.up, &self.x, &self.gate)?;
+        self.kernels
+            .hc_reduce(&self.stream, &self.xn, &self.gate, cur_dev, n as u32, hc as u32)
+            .map_err(be)
+    }
+
+    /// Updates the 4-stream residual on device: `res[s] += y * 2*sigmoid(inject[s])`.
+    fn hc_combine_dev(&self, res_dev: &HipBuffer, y_dev: &HipBuffer, inject_dev: &HipBuffer) -> Result<(), EngineError> {
+        self.kernels
+            .hc_combine(&self.stream, res_dev, y_dev, inject_dev, self.n_embd as u32, self.hc as u32)
+            .map_err(be)
+    }
+
+    /// One decoder layer on the device: HC mix -> sub-layer -> combine -> HC mix -> FFN -> combine.
+    /// The same helper runs inside a captured graph and outside it.
+    fn layer_dev(&self, il: usize, pos: usize) -> Result<(), EngineError> {
+        self.hc_mix_dev(&self.layers[il].hc_attn, true, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+        let is_recr = self.layers[il].mixer.qkvz.is_some();
+        if is_recr {
+            self.linear_attn_dev(il, &self.cur_dev, &self.y_dev)?;
+        } else if !self.full_attn_dev(il, pos, &self.cur_dev, &self.y_dev)? {
+            return Err(unsupported("dense attention fell back inside the graph region"));
+        }
+        self.hc_combine_dev(&self.res_dev, &self.y_dev, &self.inject_dev)?;
+        self.hc_mix_dev(&self.layers[il].hc_ffn, true, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+        if !self.ffn_dev(il, &self.cur_dev, &self.y_dev)? {
+            return Err(unsupported("FFN fell back inside the graph region"));
+        }
+        self.hc_combine_dev(&self.res_dev, &self.y_dev, &self.inject_dev)
+    }
+
+    /// Captures (once) layers 2.. + the head mixer into a graph and replays it at `pos` (read by the
+    /// kernels from `pos_meta`). The head mixer output lands in `cur_dev`; no host copy or sync here.
+    fn run_graphed(&mut self, pos: usize) -> Result<(), EngineError> {
+        if self.graph_exec.is_none() {
+            let exec = self
+                .stream
+                .capture_graph(|_s| {
+                    for il in 2..self.layers.len() {
+                        self.layer_dev(il, pos).map_err(|e| HipError::InvalidArg(e.to_string()))?;
+                    }
+                    self.hc_mix_dev(&self.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)
+                        .map_err(|e| HipError::InvalidArg(e.to_string()))?;
+                    Ok(())
+                })
+                .map_err(be)?;
+            self.graph_exec = Some(exec);
+        }
+        self.graph_exec.as_ref().unwrap().launch(&self.stream).map_err(be)
+    }
+
+    /// `linear_attn` with `x_dev` input and the projection result left in `y_dev` (no host round-trip).
+    fn linear_attn_dev(&self, il: usize, x_dev: &HipBuffer, y_dev: &HipBuffer) -> Result<(), EngineError> {
+        let g = self.layers[il].mixer.gdn.as_ref().ok_or_else(|| unsupported("qwen4exp: no GDN device state"))?;
+        let (kh, vh, dim) = (self.ssm_k_heads, self.ssm_v_heads, self.ssm_dim);
+        let conv_ch = 2 * kh * dim + vh * dim;
+        let value_dim = vh * dim;
+        self.kernels
+            .quant_q8(&self.stream, x_dev, &self.xq, &self.xsc, (self.n_embd / 32) as u32)
+            .map_err(be)?;
+        let l = &self.layers[il];
+        self.mv_from_dev(l.mixer.qkvz.as_ref().unwrap(), x_dev, &self.xn)?;
+        self.mv_from_dev(l.mixer.beta_alpha.as_ref().unwrap(), x_dev, &self.gate)?;
+        let x_conv = self.xn.sub_buffer(0, conv_ch * 4).map_err(be)?;
+        let z = self.xn.sub_buffer(conv_ch * 4, value_dim * 4).map_err(be)?;
+        let alpha = self.gate.sub_buffer(vh * 4, vh * 4).map_err(be)?;
+        let beta = self.gate.sub_buffer(0, vh * 4).map_err(be)?;
+        self.gdn_token_dev(il, &x_conv, &z, &alpha, &beta, &g.normed, &self.xq, &self.xsc)?;
+        self.mv_from_dev(l.mixer.ssm_out.as_ref().unwrap(), &g.normed, y_dev)
+    }
+
+    /// `full_attn` for the res_dev path: `x_dev` in, the gated o_proj result in `y_dev`, no host round-trip.
+    /// False when the layer is outside the device KV cache or uses M-RoPE (the caller runs the host path).
+    fn full_attn_dev(&self, il: usize, pos: usize, x_dev: &HipBuffer, y_dev: &HipBuffer) -> Result<bool, EngineError> {
+        let text_rope = {
+            let t = self.st.rope_pos[pos];
+            t[0] == t[1] && t[1] == t[2]
+        };
+        let Some(ad) = self.kv_dev[il].as_ref().filter(|_| pos < self.kv_cap && text_rope) else {
+            return Ok(false);
+        };
+        let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
+        self.kernels
+            .quant_q8(&self.stream, x_dev, &self.xq, &self.xsc, (self.n_embd / 32) as u32)
+            .map_err(be)?;
+        {
+            let l = &self.layers[il];
+            self.mv_from_dev(l.mixer.q.as_ref().unwrap(), x_dev, &self.xn)?;
+            self.mv_from_dev(l.mixer.k.as_ref().unwrap(), x_dev, &self.lo)?;
+            self.mv_from_dev(l.mixer.v.as_ref().unwrap(), x_dev, &self.gate)?;
+        }
+        self.hops
+            .split_qg(&self.stream, &self.xn, &self.attn_q, &self.attn_g, nh as u32, hd as u32, 1)
+            .map_err(be)?;
+        self.ops
+            .rms_norm_heads(&self.stream, &self.attn_q, &ad.q_norm, hd as u32, nh as u32, self.eps)
+            .map_err(be)?;
+        self.ops
+            .rms_norm_heads(&self.stream, &self.lo, &ad.k_norm, hd as u32, nkv as u32, self.eps)
+            .map_err(be)?;
+        self.ops
+            .rope_or_meta(&self.stream, &self.attn_q, nh as u32, hd as u32, self.n_rot as u32, pos as u32, Some(&self.pos_meta), self.rope_base, 1, 1)
+            .map_err(be)?;
+        self.ops
+            .rope_or_meta(&self.stream, &self.lo, nkv as u32, hd as u32, self.n_rot as u32, pos as u32, Some(&self.pos_meta), self.rope_base, 1, 1)
+            .map_err(be)?;
+        let row = (nkv * hd) as u32;
+        self.hops.kv_store(&self.stream, &ad.kvk, &self.lo, &self.pos_meta, row, 1).map_err(be)?;
+        self.hops.kv_store(&self.stream, &ad.kvv, &self.gate, &self.pos_meta, row, 1).map_err(be)?;
+        self.hops
+            .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta), nh as u32, nkv as u32, hd as u32, pos as u32, 1, 1.0 / (hd as f32).sqrt())
+            .map_err(be)?;
+        self.attn_gate_q8(il, 1, 0, &self.xq, &self.xsc)?;
+        let o_w = self.layers[il].mixer.o.as_ref().unwrap();
+        self.mv_from_dev(o_w, &self.attn_o, y_dev)?;
+        Ok(true)
+    }
+
+    /// `ffn` with `x_dev` in and the shared+routed result in `y_dev`. False when a layer has no device experts.
+    fn ffn_dev(&self, il: usize, x_dev: &HipBuffer, y_dev: &HipBuffer) -> Result<bool, EngineError> {
+        let (Some(moe), Some(sc)) = (self.moe_ops.as_ref(), self.ex.as_ref()) else {
+            return Ok(false);
+        };
+        let f = &self.layers[il].ffn;
+        let (Some(gb), Some(ub), Some(db)) = (f.gate_exps_gpu.as_ref(), f.up_exps_gpu.as_ref(), f.down_exps_gpu.as_ref()) else {
+            return Ok(false);
+        };
+        let Some(gin) = f.gate_inp_dev.as_ref() else {
+            return Ok(false);
+        };
+        self.kernels
+            .quant_q8(&self.stream, x_dev, &self.xq, &self.xsc, (self.n_embd / 32) as u32)
+            .map_err(be)?;
+        // Non-Q8 expert types read the f32 activation from `self.x`: refresh it (D2D) so the routed
+        // launch never sees another stage's leftovers.
+        self.x.copy_from_at_async(0, x_dev, 0, self.n_embd * 4, &self.stream).map_err(be)?;
+        self.mv_from_dev(f.router.as_ref().unwrap(), x_dev, &self.gate)?;
+        moe.moe_topk_softmax(&self.stream, &self.gate, &sc.ids, &sc.wts, self.n_expert as u32, self.n_used as u32, 1.0, None, 1)
+            .map_err(be)?;
+        self.mv_from_dev(&f.gate_sh, x_dev, &self.lo)?;
+        self.mv_from_dev(&f.up_sh, x_dev, &self.xn)?;
+        self.routed_experts_gpu_launch(moe, sc, f, gb, ub, db, &[], &[], &[], true, true)?;
+        self.ops
+            .swiglu_q8(&self.stream, &self.lo, &self.xn, &self.x, &self.xq, &self.xsc, self.n_ff_sh as u32)
+            .map_err(be)?;
+        self.mv_from_dev(&f.down_sh, &self.x, &self.lo)?;
+        self.kernels
+            .dot_sig(&self.stream, x_dev, gin, &self.sg_dev, self.n_embd as u32, 1)
+            .map_err(be)?;
+        moe.add_scaled_id(&self.stream, &sc.out, 0, &self.lo, 0, &self.sg_dev, self.n_embd as u32, 0, 1, false, 1)
+            .map_err(be)?;
+        y_dev.copy_from_at_async(0, &sc.out, 0, self.n_embd * 4, &self.stream).map_err(be)?;
+        Ok(true)
+    }
+
+    /// `step_emb` with the 4-stream residual resident in VRAM (OCAK_QWEN4_RES_DEV=1). PLE still runs on the
+    /// host (syncing `res_dev` at its layers); GDN, Attention and FFN are device-in/device-out.
+    fn step_emb_dev(&mut self, emb: Vec<f32>, hist_tok: u32, pos: usize, rope: [i32; 3], want_logits: bool) -> Result<(), EngineError> {
+        if pos > self.st.toks.len() {
+            return Err(EngineError::Context("qwen4exp: position gap".into()));
+        }
+        self.st.toks.truncate(pos);
+        self.st.toks.push(hist_tok);
+        self.st.rope_pos.truncate(pos);
+        self.st.rope_pos.push(rope);
+        if pos >= self.max_ctx {
+            return Err(EngineError::Context("qwen4exp: context window exceeded".into()));
+        }
+        let (n, hc) = (self.n_embd, self.hc);
+        let mut res = vec![0f32; hc * n];
+        for s in 0..hc {
+            res[s * n..(s + 1) * n].copy_from_slice(&emb);
+        }
+        // The previous token's queued snapshot copies may still be reading res_dev: a host upload is
+        // not ordered with this non-blocking stream, so drain it first.
+        self.sync()?;
+        self.pos_meta.upload(bytemuck::cast_slice(&[0u32, pos as u32, 0u32])).map_err(be)?;
+        self.res_dev.upload(bytemuck::cast_slice(&res)).map_err(be)?;
+        let ple_emb = if self.ple_hash.is_some() { Some(self.ple_embedding(&self.st.toks)) } else { None };
+        let mut cur_host = vec![0f32; n];
+        let graph_ok = hip_graph_enabled()
+            && res_dev_host_mask() == 0
+            && self.kv_dev.iter().any(|k| k.is_some())
+            && pos < self.kv_cap
+            && {
+                let t = rope;
+                t[0] == t[1] && t[1] == t[2]
+            };
+        let mut graphed = false;
+        for il in 0..self.layers.len() {
+            if il == 2 && graph_ok {
+                self.run_graphed(pos)?;
+                graphed = true;
+                break;
+            }
+            if self.layers[il].ple_key.is_some() {
+                let pe = ple_emb.as_ref().unwrap();
+                self.sync()?;
+                self.res_dev.download(bytemuck::cast_slice_mut(&mut res)).map_err(be)?;
+                self.ple_apply(il, &mut res, pe);
+                self.res_dev.upload(bytemuck::cast_slice(&res)).map_err(be)?;
+            }
+            let is_recr = self.layers[il].mixer.qkvz.is_some();
+            let host_mask = res_dev_host_mask();
+            self.hc_mix_dev(&self.layers[il].hc_attn, true, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+            if il == std::env::var("OCAK_QWEN4_RES_DEBUG").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX)
+                && il + 1 <= self.layers.len()
+            {
+                // Compare the device HC stages against the host reference on the actual current res.
+                self.sync()?;
+                let mut resh = vec![0f32; hc * n];
+                self.res_dev.download(bytemuck::cast_slice_mut(&mut resh)).map_err(be)?;
+                let mut xnh = vec![0f32; hc * n];
+                self.xn.download(bytemuck::cast_slice_mut(&mut xnh)).map_err(be)?;
+                let mut gateh = vec![0f32; hc * n];
+                self.gate.download(bytemuck::cast_slice_mut(&mut gateh)).map_err(be)?;
+                let mut curh = vec![0f32; n];
+                self.cur_dev.download(bytemuck::cast_slice_mut(&mut curh)).map_err(be)?;
+                let mut maxn = 0f32;
+                for s in 0..hc {
+                    let mut w = vec![0f32; n];
+                    ops::rms_norm(&resh[s * n..(s + 1) * n], &self.layers[il].hc_attn.norm_host[s * n..(s + 1) * n], &mut w, self.eps);
+                    for d in 0..n {
+                        maxn = maxn.max((w[d] - xnh[s * n + d]).abs());
+                    }
+                }
+                let mut mixed = vec![0f32; n];
+                for s in 0..hc {
+                    for d in 0..n {
+                        mixed[d] += xnh[s * n + d] * sigmoid(gateh[s * n + d]);
+                    }
+                }
+                for v in mixed.iter_mut() {
+                    *v /= hc as f32;
+                }
+                let maxr = (0..n).fold(0f32, |a, d| a.max((mixed[d] - curh[d]).abs()));
+                let mut loh = vec![0f32; self.layers[il].hc_attn.down_inject.as_ref().unwrap().m as usize];
+                self.lo.download(bytemuck::cast_slice_mut(&mut loh)).map_err(be)?;
+                let mut injh = vec![0f32; hc];
+                self.inject_dev.download(bytemuck::cast_slice_mut(&mut injh)).map_err(be)?;
+                let mut xh = vec![0f32; self.layers[il].hc_attn.up.k as usize];
+                self.x.download(bytemuck::cast_slice_mut(&mut xh)).map_err(be)?;
+                let rows = loh.len();
+                let mut maxi = 0f32;
+                let mut maxx = 0f32;
+                for s in 0..hc {
+                    maxi = maxi.max((injh[s] - loh[rows - hc + s] / hc as f32).abs());
+                }
+                for i in 0..xh.len() {
+                    let v = loh[i] / hc as f32;
+                    maxx = maxx.max((xh[i] - v / (1.0 + (-v).exp())).abs());
+                }
+                eprintln!("[res-debug] layer0 norm maxdiff {maxn:.6}, reduce maxdiff {maxr:.6}, inject maxdiff {maxi:.6}, silu maxdiff {maxx:.6}");
+            }
+            let done = if is_recr {
+                if host_mask & 2 != 0 {
+                    false
+                } else {
+                    self.linear_attn_dev(il, &self.cur_dev, &self.y_dev)?;
+                    true
+                }
+            } else if host_mask & 1 != 0 {
+                false
+            } else {
+                self.full_attn_dev(il, pos, &self.cur_dev, &self.y_dev)?
+            };
+            if !done {
+                self.sync()?;
+                self.cur_dev.download(bytemuck::cast_slice_mut(&mut cur_host)).map_err(be)?;
+                let block = if is_recr { self.linear_attn(il, &cur_host)? } else { self.full_attn(il, &cur_host, pos)? };
+                self.y_dev.upload(bytemuck::cast_slice(&block)).map_err(be)?;
+            }
+            self.hc_combine_dev(&self.res_dev, &self.y_dev, &self.inject_dev)?;
+            if std::env::var("OCAK_QWEN4_RES_DUMP").is_ok() {
+                self.sync()?;
+                self.res_dev.download(bytemuck::cast_slice_mut(&mut res)).map_err(be)?;
+                let mut yh = vec![0f32; n];
+                self.y_dev.download(bytemuck::cast_slice_mut(&mut yh)).map_err(be)?;
+                let mut jh = vec![0f32; hc];
+                self.inject_dev.download(bytemuck::cast_slice_mut(&mut jh)).map_err(be)?;
+                let mut ch = vec![0f32; n];
+                self.cur_dev.download(bytemuck::cast_slice_mut(&mut ch)).map_err(be)?;
+                eprintln!(
+                    "[res-dump] dev {il} {:.6} y {:.6} inj {:.6} cur {:.6} cur0 {:.6} {:.6} {:.6}",
+                    res.iter().sum::<f32>(),
+                    yh.iter().sum::<f32>(),
+                    jh.iter().sum::<f32>(),
+                    ch.iter().sum::<f32>(),
+                    ch[0],
+                    ch[1],
+                    ch[2]
+                );
+            }
+            self.hc_mix_dev(&self.layers[il].hc_ffn, true, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+            let done = if host_mask & 4 != 0 {
+                false
+            } else {
+                self.ffn_dev(il, &self.cur_dev, &self.y_dev)?
+            };
+            if !done {
+                self.sync()?;
+                self.cur_dev.download(bytemuck::cast_slice_mut(&mut cur_host)).map_err(be)?;
+                let block = self.ffn(il, &cur_host)?;
+                self.y_dev.upload(bytemuck::cast_slice(&block)).map_err(be)?;
+            }
+            self.hc_combine_dev(&self.res_dev, &self.y_dev, &self.inject_dev)?;
+            if std::env::var("OCAK_QWEN4_RES_DUMP").is_ok() {
+                self.sync()?;
+                self.res_dev.download(bytemuck::cast_slice_mut(&mut res)).map_err(be)?;
+                let mut yh = vec![0f32; n];
+                self.y_dev.download(bytemuck::cast_slice_mut(&mut yh)).map_err(be)?;
+                let mut jh = vec![0f32; hc];
+                self.inject_dev.download(bytemuck::cast_slice_mut(&mut jh)).map_err(be)?;
+                let mut ch = vec![0f32; n];
+                self.cur_dev.download(bytemuck::cast_slice_mut(&mut ch)).map_err(be)?;
+                eprintln!(
+                    "[res-dump] dev {il} {:.6} y {:.6} inj {:.6} cur {:.6} cur0 {:.6} {:.6} {:.6}",
+                    res.iter().sum::<f32>(),
+                    yh.iter().sum::<f32>(),
+                    jh.iter().sum::<f32>(),
+                    ch.iter().sum::<f32>(),
+                    ch[0],
+                    ch[1],
+                    ch[2]
+                );
+            }
+        }
+        if !graphed {
+            self.hc_mix_dev(&self.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+        }
+        if std::env::var("OCAK_QWEN4_RES_DEBUG").is_ok() {
+            self.sync()?;
+            let mut resh = vec![0f32; hc * n];
+            self.res_dev.download(bytemuck::cast_slice_mut(&mut resh)).map_err(be)?;
+            let mut curh = vec![0f32; n];
+            self.cur_dev.download(bytemuck::cast_slice_mut(&mut curh)).map_err(be)?;
+            // Host reference for the head mixer (pure function; the shared scratch is dead at step end).
+            let (mixed, _) = hc_mix(&HcParts::of(self), &self.head, &resh)?;
+            let mx = (0..n).fold(0f32, |a, d| a.max((mixed[d] - curh[d]).abs()));
+            eprintln!("[res-debug] head maxdiff {mx:.6}");
+        }
+        // One sync before reading anything back: the res/cur downloads are synchronous memcpys, not
+        // ordered with this non-blocking stream.
+        self.sync()?;
+        self.res_dev.download(bytemuck::cast_slice_mut(&mut res)).map_err(be)?;
+        self.h_last.clear();
+        self.h_last.extend_from_slice(&res);
+        let mut cur = vec![0f32; n];
+        self.cur_dev.download(bytemuck::cast_slice_mut(&mut cur)).map_err(be)?;
+        self.hidden.copy_from_slice(&cur);
+        if want_logits {
+            let _p = phase::begin(phase::HEAD);
+            self.logits = self.lm_head(&cur)?;
+        }
+        Ok(())
+    }
+
+    fn full_attn(&mut self, il: usize, x: &[f32], pos: usize) -> Result<Vec<f32>, EngineError> {
+        let _p = phase::begin(phase::ATTN);        let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
+        let sel = self.indexer_select(il, x, pos)?;
+        let (q_rows, k_rows, v_rows, o_rows, q_norm, k_norm) = {
+            let l = &self.layers[il];
+            (l.mixer.q.as_ref().unwrap().m as usize, l.mixer.k.as_ref().unwrap().m as usize, l.mixer.v.as_ref().unwrap().m as usize, l.mixer.o.as_ref().unwrap().m as usize, l.mixer.q_norm_host.clone().unwrap(), l.mixer.k_norm_host.clone().unwrap())
+        };
+        {
+            let l = &self.layers[il];
+            let q = l.mixer.q.as_ref().unwrap();
+            let k = l.mixer.k.as_ref().unwrap();
+            let v = l.mixer.v.as_ref().unwrap();
+            let need_q8 = q.ty.uses_q8_act() || k.ty.uses_q8_act() || v.ty.uses_q8_act();
+            self.prepare_x(x, need_q8)?;
+            self.gpu_mv_prepared(q, &self.xn)?;
+            self.gpu_mv_prepared(k, &self.lo)?;
+            self.gpu_mv_prepared(v, &self.gate)?;
+        }
+        // Device path (text positions, no sparse selection): Q/K norm, RoPE and the KV append run in VRAM,
+        // then Split-K attention and the gated o_proj. The host KV is still appended below (only K/V are
+        // downloaded back) so the sparse fallback past the cache cap keeps working.
+        let text_rope = {
+            let t = self.st.rope_pos[pos];
+            t[0] == t[1] && t[1] == t[2]
+        };
+        if sel.is_none() && text_rope {
+            if let Some(ad) = self.kv_dev[il].as_ref().filter(|_| pos < self.kv_cap) {
+                self.hops
+                    .split_qg(&self.stream, &self.xn, &self.attn_q, &self.attn_g, nh as u32, hd as u32, 1)
+                    .map_err(be)?;
+                self.ops
+                    .rms_norm_heads(&self.stream, &self.attn_q, &ad.q_norm, hd as u32, nh as u32, self.eps)
+                    .map_err(be)?;
+                self.ops
+                    .rms_norm_heads(&self.stream, &self.lo, &ad.k_norm, hd as u32, nkv as u32, self.eps)
+                    .map_err(be)?;
+                self.ops
+                    .rope(&self.stream, &self.attn_q, nh as u32, hd as u32, self.n_rot as u32, pos as u32, self.rope_base, 1, 1)
+                    .map_err(be)?;
+                self.ops
+                    .rope(&self.stream, &self.lo, nkv as u32, hd as u32, self.n_rot as u32, pos as u32, self.rope_base, 1, 1)
+                    .map_err(be)?;
+                let row = nkv * hd * 4;
+                ad.kvk.copy_from_at_async(pos * row, &self.lo, 0, row, &self.stream).map_err(be)?;
+                ad.kvv.copy_from_at_async(pos * row, &self.gate, 0, row, &self.stream).map_err(be)?;
+                self.hops
+                    .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, None, nh as u32, nkv as u32, hd as u32, pos as u32, 1, 1.0 / (hd as f32).sqrt())
+                    .map_err(be)?;
+                self.attn_gate_q8(il, 1, 0, &self.xq, &self.xsc)?;
+                let o_w = self.layers[il].mixer.o.as_ref().unwrap();
+                self.mv_from_dev(o_w, &self.attn_o, &self.xn)?;
+                self.sync()?;
+                let mut out = vec![0f32; o_rows];
+                self.xn.download(bytemuck::cast_slice_mut(&mut out)).map_err(be)?;
+                // The host K/V mirror is only needed once the sparse fallback can run (past the cap).
+                if pos + 1 >= self.kv_cap {
+                    let mut kc = vec![0f32; k_rows];
+                    self.lo.download(bytemuck::cast_slice_mut(&mut kc)).map_err(be)?;
+                    let mut vc = vec![0f32; v_rows];
+                    self.gate.download(bytemuck::cast_slice_mut(&mut vc)).map_err(be)?;
+                    self.st.kv_k[il].truncate(pos * nkv * hd);
+                    self.st.kv_v[il].truncate(pos * nkv * hd);
+                    self.st.kv_k[il].extend_from_slice(&kc);
+                    self.st.kv_v[il].extend_from_slice(&vc);
+                }
+                return Ok(out);
+            }
+        }
+        self.sync()?;
+        // The device path stops mirroring K/V to the host below the device cache cap: restore the
+        // prefix from VRAM the first time the sparse/host path needs it.
+        let row = nkv * hd;
+        if self.st.kv_k[il].len() < (pos + 1) * row && self.st.kv_k[il].len() < self.kv_cap * row {
+            if let Some(ad) = self.kv_dev[il].as_ref() {
+                self.st.kv_k[il].resize(self.kv_cap * row, 0.0);
+                self.st.kv_v[il].resize(self.kv_cap * row, 0.0);
+                ad.kvk.download(bytemuck::cast_slice_mut(&mut self.st.kv_k[il])).map_err(be)?;
+                ad.kvv.download(bytemuck::cast_slice_mut(&mut self.st.kv_v[il])).map_err(be)?;
+            }
+        }
+        let mut qfull = vec![0f32; q_rows];
+        self.xn.download(bytemuck::cast_slice_mut(&mut qfull)).map_err(be)?;
+        let mut kc = vec![0f32; k_rows];
+        self.lo.download(bytemuck::cast_slice_mut(&mut kc)).map_err(be)?;
+        let mut vc = vec![0f32; v_rows];
+        self.gate.download(bytemuck::cast_slice_mut(&mut vc)).map_err(be)?;
+        let mut qh = vec![0f32; nh * hd];
+        let mut gate = vec![0f32; nh * hd];
+        for h in 0..nh {
+            qh[h * hd..(h + 1) * hd].copy_from_slice(&qfull[h * 2 * hd..h * 2 * hd + hd]);
+            gate[h * hd..(h + 1) * hd].copy_from_slice(&qfull[h * 2 * hd + hd..(h + 1) * 2 * hd]);
+        }
+        ops::rms_norm_heads(&mut qh, &q_norm, nh, hd, self.eps);
+        ops::rms_norm_heads(&mut kc, &k_norm, nkv, hd, self.eps);
+        let triple = self.st.rope_pos[pos];
+        self.rope_at(&mut qh, nh, hd, triple);
+        self.rope_at(&mut kc, nkv, hd, triple);
+        self.st.kv_k[il].truncate(pos * nkv * hd);
+        self.st.kv_v[il].truncate(pos * nkv * hd);
+        self.st.kv_k[il].extend_from_slice(&kc);
+        self.st.kv_v[il].extend_from_slice(&vc);
+        self.kv_append_dev(il, pos, &kc, &vc)?;
+        if sel.is_none() && self.attn_dev_launch(il, pos, 1, &qh)? {
+            // Attention output stays in VRAM: gate, Q8 and o_proj all run on the device.
+            self.attn_g.upload(bytemuck::cast_slice(&gate)).map_err(be)?;
+            self.attn_gate_q8(il, 1, 0, &self.xq, &self.xsc)?;
+            let o_w = self.layers[il].mixer.o.as_ref().unwrap();
+            self.mv_from_dev(o_w, &self.attn_o, &self.xn)?;
+            self.sync()?;
+            let mut out = vec![0f32; o_rows];
+            self.xn.download(bytemuck::cast_slice_mut(&mut out)).map_err(be)?;
+            return Ok(out);
+        }
+        let mut att = {
+            let ts: Vec<usize> = sel.unwrap_or_else(|| (0..=pos).collect());
+            let n_t = ts.len();
+            let (ck, cv) = (&self.st.kv_k[il], &self.st.kv_v[il]);
+            let scale = 1.0 / (hd as f32).sqrt();
+            let group = nh / nkv;
+            let mut att = vec![0f32; nh * hd];
+            let mut sc = vec![0f32; n_t];
+            for h in 0..nh {
+                let kvh = h / group;
+                let qv = &qh[h * hd..(h + 1) * hd];
+                let mut mx = f32::NEG_INFINITY;
+                for (i, &t) in ts.iter().enumerate() {
+                    let kv = &ck[(t * nkv + kvh) * hd..(t * nkv + kvh + 1) * hd];
+                    let s = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    sc[i] = s;
+                    mx = mx.max(s);
+                }
+                let mut sum = 0f32;
+                for s in sc.iter_mut() {
+                    *s = (*s - mx).exp();
+                    sum += *s;
+                }
+                let out = &mut att[h * hd..(h + 1) * hd];
+                for (i, &t) in ts.iter().enumerate() {
+                    let w = sc[i] / sum;
+                    let vv = &cv[(t * nkv + kvh) * hd..(t * nkv + kvh + 1) * hd];
+                    for d in 0..hd {
+                        out[d] += w * vv[d];
+                    }
+                }
+            }
+            att
+        };
+        ops::mul_sigmoid_inplace(&mut att, &gate);
+        {
+            let l = &self.layers[il];
+            self.gpu_mv(l.mixer.o.as_ref().unwrap(), &att, &self.xn)?;
+        }
+        self.sync()?;
+        let mut out = vec![0f32; o_rows];
+        self.xn.download(bytemuck::cast_slice_mut(&mut out)).map_err(be)?;
+        Ok(out)
+    }
+
+    fn indexer_select(&mut self, il: usize, x: &[f32], pos: usize) -> Result<Option<Vec<usize>>, EngineError> {
+        let has_idx = self.layers[il].mixer.idx_q.is_some() && self.layers[il].mixer.idx_k.is_some();
+        if !has_idx {
+            return Ok(None);
+        }
+        let (kpool, idim, nih) = (self.kpool, self.idx_dim, self.idx_heads);
+        let top_pool = self.idx_top_k / kpool;
+        if self.st.idx_k[il].len() != pos * idim {
+            // The device attention path does not update the indexer caches: never index a stale one.
+            // Dense causal attention (selection None) is exact, just slower, until the caches are rebuilt.
+            return Ok(None);
+        }
+        // Below top_k every causal position is selected, so the query projection and scoring are
+        // skipped; only the key cache (needed once the sequence passes top_k) is still updated.
+        let need_sel = (pos + 1) / kpool > top_pool;
+        {
+            let l = &self.layers[il];
+            let ik = l.mixer.idx_k.as_ref().unwrap();
+            let iq = if need_sel { l.mixer.idx_q.as_ref() } else { None };
+            let need_q8 = ik.ty.uses_q8_act() || iq.is_some_and(|q| q.ty.uses_q8_act());
+            self.prepare_x(x, need_q8)?;
+            self.gpu_mv_prepared(ik, &self.lo)?;
+            if let Some(iq) = iq {
+                self.gpu_mv_prepared(iq, &self.gate)?;
+            }
+        }
+        self.sync()?;
+        let mut k_raw = vec![0f32; idim];
+        self.lo.download(bytemuck::cast_slice_mut(&mut k_raw)).map_err(be)?;
+        let mut q = vec![0f32; nih * idim];
+        if need_sel {
+            self.gate.download(bytemuck::cast_slice_mut(&mut q)).map_err(be)?;
+        }
+        self.st.idx_k[il].truncate(pos * idim);
+        self.st.idx_k[il].extend_from_slice(&k_raw);
+        self.st.idx_p[il].truncate((pos / kpool) * idim);
+        let nv = (pos + 1) / kpool;
+        if (pos + 1).is_multiple_of(kpool) {
+            let b = nv - 1;
+            let mut pooled = vec![0f32; idim];
+            for m in 0..kpool {
+                let row = &self.st.idx_k[il][(b * kpool + m) * idim..(b * kpool + m + 1) * idim];
+                for d in 0..idim {
+                    pooled[d] += row[d] / kpool as f32;
+                }
+            }
+            let mut normed = vec![0f32; idim];
+            let kn = self.layers[il].mixer.idx_k_norm.clone().unwrap();
+            ops::rms_norm(&pooled, &kn, &mut normed, self.eps);
+            let first = self.st.rope_pos[b * kpool];
+            self.rope_at(&mut normed, 1, idim, first);
+            self.st.idx_p[il].extend_from_slice(&normed);
+        }
+        let qn = self.layers[il].mixer.idx_q_norm.clone().unwrap();
+        ops::rms_norm_heads(&mut q, &qn, nih, idim, self.eps);
+        let own = self.st.rope_pos[pos];
+        self.rope_at(&mut q, nih, idim, own);
+        if nv <= top_pool {
+            return Ok(None);
+        }
+        let wscale = 1.0 / (idim as f32).sqrt();
+        let pools = &self.st.idx_p[il];
+        let mut score: Vec<(f32, usize)> = (0..nv)
+            .map(|b| {
+                let kp = &pools[b * idim..(b + 1) * idim];
+                let mut s = 0f32;
+                for h in 0..nih {
+                    let qh = &q[h * idim..(h + 1) * idim];
+                    s += qh.iter().zip(kp).map(|(a, b)| a * b).sum::<f32>().max(0.0) * wscale;
+                }
+                (s, b)
+            })
+            .collect();
+        score.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        score.truncate(top_pool);
+        let mut blocks: Vec<usize> = score.iter().map(|&(_, b)| b).collect();
+        blocks.sort_unstable();
+        let mut ts: Vec<usize> = blocks.iter().flat_map(|&b| b * kpool..(b + 1) * kpool).collect();
+        let n_tail = (pos + 1) % kpool;
+        ts.extend(pos + 1 - n_tail..=pos);
+        if n_tail == 0 {
+            ts.sort_unstable();
+            return Ok(Some(ts));
+        }
+        Ok(Some(ts))
+    }
+
+    fn ffn(&mut self, il: usize, x: &[f32]) -> Result<Vec<f32>, EngineError> {
+        let _p = phase::begin(phase::FFN);
+        let ffn = &self.layers[il].ffn;
+        self.ffn_for(&self.g, ffn, x)
+    }
+
+    fn ffn_for(&self, g: &GgufFile, f: &HipFfn, x: &[f32]) -> Result<Vec<f32>, EngineError> {
+        let _p = phase::begin(phase::FFN);
+        let n_ff = self.n_ff_sh;
+        let gate_inp = f.gate_sh_inp.clone();
+        let mut logits = vec![0f32; self.n_expert];
+        let mut gs = vec![0f32; n_ff];
+        let mut us = vec![0f32; n_ff];
+        let gpu_experts = self.moe_ops.is_some()
+            && self.ex.is_some()
+            && f.gate_exps_gpu.is_some()
+            && f.up_exps_gpu.is_some()
+            && f.down_exps_gpu.is_some();
+        {
+            let router = f.router.as_ref().ok_or_else(|| unsupported("qwen4exp: missing router"))?;
+            let gsh = &f.gate_sh;
+            let ush = &f.up_sh;
+            let need_q8 = router.ty.uses_q8_act() || gsh.ty.uses_q8_act() || ush.ty.uses_q8_act() || gpu_experts;
+            self.prepare_x(x, need_q8)?;
+            self.gpu_mv_prepared(router, &self.gate)?;
+            if gpu_experts {
+                // Router stays on the device: the same softmax/top-k kernel as the verify path fills the
+                // expert ids and weights that `qmv_id_q8_batch` consumes.
+                let (moe, sc) = (self.moe_ops.as_ref().unwrap(), self.ex.as_ref().unwrap());
+                moe.moe_topk_softmax(
+                    &self.stream,
+                    &self.gate,
+                    &sc.ids,
+                    &sc.wts,
+                    self.n_expert as u32,
+                    self.n_used as u32,
+                    1.0,
+                    None,
+                    1,
+                )
+                .map_err(be)?;
+            }
+            self.gpu_mv_prepared(gsh, &self.lo)?;
+            self.gpu_mv_prepared(ush, &self.xn)?;
+        }
+        self.sync()?;
+        if !gpu_experts {
+            self.gate.download(bytemuck::cast_slice_mut(&mut logits)).map_err(be)?;
+            self.lo.download(bytemuck::cast_slice_mut(&mut gs)).map_err(be)?;
+            self.xn.download(bytemuck::cast_slice_mut(&mut us)).map_err(be)?;
+            let mut out = self.routed_experts_for(g, f, x, &logits)?;
+            let mut mids = vec![0f32; n_ff];
+            ops::swiglu(&gs, &us, &mut mids);
+            {
+                let dsh = &f.down_sh;
+                self.prepare_x(&mids, dsh.ty.uses_q8_act())?;
+                self.gpu_mv_prepared(dsh, &self.lo)?;
+            }
+            self.sync()?;
+            let mut sh = vec![0f32; self.n_embd];
+            self.lo.download(bytemuck::cast_slice_mut(&mut sh)).map_err(be)?;
+            let sg = sigmoid(x.iter().zip(&gate_inp).map(|(a, b)| a * b).sum::<f32>());
+            for (o, s) in out.iter_mut().zip(&sh) {
+                *o += s * sg;
+            }
+            return Ok(out);
+        }
+        // GPU experts: routed experts, the shared-expert SwiGLU+Q8 and its down projection are all
+        // enqueued before one sync; the shared gate scalar is computed on the host while the GPU runs.
+        let (moe, sc) = (self.moe_ops.as_ref().unwrap(), self.ex.as_ref().unwrap());
+        self.routed_experts_gpu_launch(
+            moe,
+            sc,
+            f,
+            f.gate_exps_gpu.as_ref().unwrap(),
+            f.up_exps_gpu.as_ref().unwrap(),
+            f.down_exps_gpu.as_ref().unwrap(),
+            &[],
+            &[],
+            x,
+            true,
+            true,
+        )?;
+        self.ops
+            .swiglu_q8(&self.stream, &self.lo, &self.xn, &self.x, &self.xq, &self.xsc, n_ff as u32)
+            .map_err(be)?;
+        self.gpu_mv_prepared(&f.down_sh, &self.lo)?;
+        let sg = sigmoid(x.iter().zip(&gate_inp).map(|(a, b)| a * b).sum::<f32>());
+        moe.add_scaled(&self.stream, &sc.out, 0, &self.lo, 0, self.n_embd as u32, sg).map_err(be)?;
+        self.sync()?;
+        let mut out = vec![0f32; self.n_embd];
+        sc.out.download(bytemuck::cast_slice_mut(&mut out)).map_err(be)?;
+        Ok(out)
+    }
+
+    fn routed_experts_for(&self, g: &GgufFile, f: &HipFfn, x: &[f32], logits: &[f32]) -> Result<Vec<f32>, EngineError> {
+        let (ne, nu) = (self.n_expert, self.n_used);
+        let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs: Vec<f32> = logits.iter().map(|l| (l - mx).exp()).collect();
+        let sum: f32 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= sum;
+        }
+        let mut idx: Vec<usize> = (0..ne).collect();
+        idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+        idx.truncate(nu);
+        let wsum: f32 = idx.iter().map(|&e| probs[e]).sum();
+        let wts: Vec<f32> = idx.iter().map(|&e| probs[e] / wsum).collect();
+        if let (Some(moe), Some(sc), Some(gb), Some(ub), Some(db)) = (
+            self.moe_ops.as_ref(),
+            self.ex.as_ref(),
+            f.gate_exps_gpu.as_ref(),
+            f.up_exps_gpu.as_ref(),
+            f.down_exps_gpu.as_ref(),
+        ) {
+            return self.routed_experts_gpu(moe, sc, f, gb, ub, db, &idx, &wts, x, false);
+        }
+        audit::note_dispatch("routed experts: CPU path for a layer without VRAM/GTT experts");
+        Ok(self.routed_experts_cpu(g, f, x, &idx, &wts))
+    }
+    /// CPU fallback for routed experts (non-resident layers and the MTP head).
+    fn routed_experts_cpu(&self, g: &GgufFile, f: &HipFfn, x: &[f32], idx: &[usize], wts: &[f32]) -> Vec<f32> {
+        let _p = phase::begin(phase::EXPERTS_CPU);
+        let n = self.n_embd;
+        let gate_m = &f.gate_exps;
+        let up_m = &f.up_exps;
+        let down_m = &f.down_exps;
+        let (rows_gu, rows_d) = (gate_m.info.ne[1] as usize, down_m.info.ne[1] as usize);
+        let (k_gu, k_d) = (gate_m.info.ne[0] as usize, down_m.info.ne[0] as usize);
+        let (ty_g, ty_u, ty_d) = (gate_m.info.ty, up_m.info.ty, down_m.info.ty);
+        let (rb_gu, rb_d) = (ty_g.row_bytes(k_gu).unwrap_or(0), ty_d.row_bytes(k_d).unwrap_or(0));
+        let (gate_all, up_all, down_all) = (g.tensor_data(&gate_m.info), g.tensor_data(&up_m.info), g.tensor_data(&down_m.info));
+        let mut out = vec![0f32; n];
+        let parts: Vec<Vec<f32>> = idx
+            .par_iter()
+            .zip(wts.par_iter())
+            .map(|(&e, &w)| {
+                let mut gate = vec![0f32; rows_gu];
+                let mut up = vec![0f32; rows_gu];
+                gemv_serial(ty_g, &gate_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu], x, &mut gate, k_gu, rows_gu);
+                gemv_serial(ty_u, &up_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu], x, &mut up, k_gu, rows_gu);
+                let mut mid = vec![0f32; rows_gu];
+                ops::swiglu(&gate, &up, &mut mid);
+                let mut down = vec![0f32; rows_d];
+                gemv_serial(ty_d, &down_all[e * rows_d * rb_d..(e + 1) * rows_d * rb_d], &mid, &mut down, k_d, rows_d);
+                for v in &mut down {
+                    *v *= w;
+                }
+                down
+            })
+            .collect();
+        for part in &parts {
+            for d in 0..n {
+                out[d] += part[d];
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn routed_experts_gpu_launch(
+        &self,
+        moe: &HipMoeOps,
+        sc: &HipExScratch,
+        f: &HipFfn,
+        gb: &HipBuffer,
+        ub: &HipBuffer,
+        db: &HipBuffer,
+        idx: &[usize],
+        wts: &[f32],
+        x: &[f32],
+        preloaded: bool,
+        prepared: bool,
+    ) -> Result<(), EngineError> {
+        let _p = phase::begin(phase::EXPERTS_GPU);
+        let (e, ne, nu) = (self.n_embd, self.n_expert, self.n_used);
+        let gate_m = &f.gate_exps;
+        let up_m = &f.up_exps;
+        let down_m = &f.down_exps;
+        let (k_gu, rows_gu) = (gate_m.info.ne[0] as u32, gate_m.info.ne[1] as u32);
+        let (k_d, rows_d) = (down_m.info.ne[0] as u32, down_m.info.ne[1] as u32);
+        let (ty_g, ty_u, ty_d) = (
+            hip_wtype(gate_m.info.ty)?,
+            hip_wtype(up_m.info.ty)?,
+            hip_wtype(down_m.info.ty)?,
+        );
+        let (g_slice, u_slice, d_slice) = (
+            ty_g.row_bytes(k_gu) as u64 * rows_gu as u64,
+            ty_u.row_bytes(k_gu) as u64 * rows_gu as u64,
+            ty_d.row_bytes(k_d) as u64 * rows_d as u64,
+        );
+        if !preloaded {
+            let ids: Vec<u32> = idx.iter().map(|&v| v as u32).collect();
+            sc.ids.upload(bytemuck::cast_slice(&ids)).map_err(be)?;
+            sc.wts.upload(bytemuck::cast_slice(wts)).map_err(be)?;
+        }
+        let count = nu as u32;
+        // GTT-resident layer with a VRAM LRU cache: resolve the routed ids to cache slots and fill the
+        // misses (all device-side, so the captured graph stays valid), then read from the slot pool.
+        if let Some(cache) = f.cache.as_ref() {
+            cache
+                .record(&self.stream, moe, &sc.ids, &self.cache_slot_ids, &self.cache_misses, count, self.n_expert as u32, &[gb, ub, db], &[g_slice, u_slice, d_slice])
+                .map_err(be)?;
+        }
+        let (wg, wu, wd, ex_ids) = match f.cache.as_ref() {
+            Some(c) => (&c.bufs[0], &c.bufs[1], &c.bufs[2], &self.cache_slot_ids),
+            None => (gb, ub, db, &sc.ids),
+        };
+        if !prepared {
+            self.prepare_x(x, ex_q8_type(ty_g) || ex_q8_type(ty_u))?;
+        }
+        let mut done = false;
+        if ex_q8_type(ty_g) {
+            done = moe
+                .qmv_id_q8_batch(
+                    &self.stream, ty_g, wg, &self.xq, &self.xsc, &self.iq_tbl, ex_ids, 0, count, &sc.gate, 0, k_gu, rows_gu, g_slice, 0,
+                )
+                .map_err(be)?;
+        }
+        if !done {
+            audit::note_dispatch(format!("{ty_g:?}: qmv_id_q8_batch unavailable -> qmv_id_batch"));
+            moe.qmv_id_batch(
+                &self.stream, ty_g, wg, &self.iq_tbl, ex_ids, 0, count, &self.x, 0, 0, &sc.gate, 0, k_gu, rows_gu, g_slice,
+            )
+            .map_err(be)?;
+        }
+        let mut done = false;
+        if ex_q8_type(ty_u) {
+            done = moe
+                .qmv_id_q8_batch(
+                    &self.stream, ty_u, wu, &self.xq, &self.xsc, &self.iq_tbl, ex_ids, 0, count, &sc.up, 0, k_gu, rows_gu, u_slice, 0,
+                )
+                .map_err(be)?;
+        }
+        if !done {
+            audit::note_dispatch(format!("{ty_u:?}: qmv_id_q8_batch unavailable -> qmv_id_batch"));
+            moe.qmv_id_batch(
+                &self.stream, ty_u, wu, &self.iq_tbl, ex_ids, 0, count, &self.x, 0, 0, &sc.up, 0, k_gu, rows_gu, u_slice,
+            )
+            .map_err(be)?;
+        }
+        self.ops
+            .swiglu(&self.stream, &sc.gate, &sc.up, &sc.act, count * rows_gu)
+            .map_err(be)?;
+        let mut done = false;
+        if ex_q8_type(ty_d) {
+            self.kernels
+                .quant_q8(&self.stream, &sc.act, &sc.qbuf, &sc.qsc, count * k_d / 32)
+                .map_err(be)?;
+            done = moe
+                .qmv_id_q8_batch(
+                    &self.stream, ty_d, wd, &sc.qbuf, &sc.qsc, &self.iq_tbl, ex_ids, 0, count, &sc.down, 0, k_d, rows_d, d_slice, k_d / 32,
+                )
+                .map_err(be)?;
+        }
+        if !done {
+            audit::note_dispatch(format!("{ty_d:?}: qmv_id_q8_batch unavailable -> qmv_id_batch"));
+            moe.qmv_id_batch(
+                &self.stream, ty_d, wd, &self.iq_tbl, ex_ids, 0, count, &sc.act, 0, k_d, &sc.down, 0, k_d, rows_d, d_slice,
+            )
+            .map_err(be)?;
+        }
+        moe.add_scaled_id(&self.stream, &sc.out, 0, &sc.down, 0, &sc.wts, e as u32, 0, count, true, 1)
+            .map_err(be)?;
+        let _ = ne;
+        Ok(())
+    }
+
+    /// `routed_experts_gpu_launch` + the sync and download of the summed expert output.
+    #[allow(clippy::too_many_arguments)]
+    fn routed_experts_gpu(
+        &self,
+        moe: &HipMoeOps,
+        sc: &HipExScratch,
+        f: &HipFfn,
+        gb: &HipBuffer,
+        ub: &HipBuffer,
+        db: &HipBuffer,
+        idx: &[usize],
+        wts: &[f32],
+        x: &[f32],
+        preloaded: bool,
+    ) -> Result<Vec<f32>, EngineError> {
+        self.routed_experts_gpu_launch(moe, sc, f, gb, ub, db, idx, wts, x, preloaded, false)?;
+        self.sync()?;
+        let mut out = vec![0f32; self.n_embd];
+        sc.out.download(bytemuck::cast_slice_mut(&mut out)).map_err(be)?;
+        Ok(out)
+    }
+
+    /// Batched matmul of `w` against the activation already in `bx`/`bxq`/`bxsc` (`n` rows), writing `n`
+    /// rows of `w.m` into `y`. No synchronization: the caller decides when to download.
+    fn gpu_mm_launch(&self, w: &HipMat, n: usize, y: &HipBuffer) -> Result<(), EngineError> {
+        if w.ty.is_iq() {
+            self.iq_kernels
+                .qmm_with_split(w.ty, &self.stream, &w.buf, &self.bxq, &self.bxsc, y, &self.iq_tbl, None, w.k, w.m, n as u32)
+                .map_err(be)
+        } else {
+            self.kernels
+                .qmm_with_split(w.ty, &self.stream, &w.buf, &self.bx, &self.bxq, &self.bxsc, y, None, w.k, w.m, n as u32)
+                .map_err(be)
+        }
+    }
+
+    /// Batched dense matmul on the GPU: `xs` is `n` rows of `w.k`, returns `n` rows of `w.m`.
+    fn gpu_mm_download(&self, w: &HipMat, xs: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
+        let (k, m) = (w.k as usize, w.m as usize);
+        if n == 0 || n > BATCH_MAX {
+            return Err(EngineError::Backend(format!("qwen4exp: batch {n} out of range")));
+        }
+        if xs.len() != n * k {
+            return Err(EngineError::Backend(format!("qwen4exp: gpu_mm input {} != {n}*{k}", xs.len())));
+        }
+        self.bx.upload(bytemuck::cast_slice(xs)).map_err(be)?;
+        if w.ty.uses_q8_act() {
+            self.kernels
+                .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (xs.len() / 32) as u32)
+                .map_err(be)?;
+        }
+        self.gpu_mm_launch(w, n, &self.by)?;
+        self.sync()?;
+        let mut out = vec![0f32; n * m];
+        self.by.download(bytemuck::cast_slice_mut(&mut out)).map_err(be)?;
+        Ok(out)
+    }
+
+    fn hc_mix_batch(&self, hcw: &HipHc, res: &[Vec<f32>]) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), EngineError> {
+        let _p = phase::begin(phase::HC);
+        let (n_embd, hc, eps) = (self.n_embd, self.hc, self.eps);
+        let n = res.len();
+        let ch = hc * n_embd;
+        let mut xn_flat = vec![0f32; n * ch];
+        for (t, r) in res.iter().enumerate() {
+            for st_i in 0..hc {
+                let src = &r[st_i * n_embd..(st_i + 1) * n_embd];
+                let w = &hcw.norm_host[st_i * n_embd..(st_i + 1) * n_embd];
+                let dst = &mut xn_flat[t * ch + st_i * n_embd..t * ch + (st_i + 1) * n_embd];
+                ops::rms_norm(src, w, dst, eps);
+            }
+        }
+        let (down, with_inject) = match (hcw.down_inject.as_ref(), hcw.down.as_ref()) {
+            (Some(di), _) => (di, true),
+            (None, Some(d)) => (d, false),
+            (None, None) => return Err(unsupported("qwen4exp: hyper-connection has no down projection")),
+        };
+        // Same kernel sequence as the single-token `hc_mix`, only the matmuls are batched: the epilogue
+        // runs the identical `hc_lo_f32` per row, so verify stays bit-exact.
+        self.bx.upload(bytemuck::cast_slice(&xn_flat)).map_err(be)?;
+        if down.ty.uses_q8_act() {
+            self.kernels
+                .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (xn_flat.len() / 32) as u32)
+                .map_err(be)?;
+        }
+        self.gpu_mm_launch(down, n, &self.by)?;
+        let rows = down.m as usize;
+        let inp_rows = rows - if with_inject { hc } else { 0 };
+        self.kernels
+            .hc_lo(&self.stream, &self.by, &self.bx, &self.hc_inject, rows as u32, hc as u32, with_inject, n as u32)
+            .map_err(be)?;
+        if hcw.up.ty.uses_q8_act() {
+            self.kernels
+                .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (n * inp_rows / 32) as u32)
+                .map_err(be)?;
+        }
+        self.gpu_mm_launch(&hcw.up, n, &self.by)?;
+        self.sync()?;
+        let mut gate = vec![0f32; n * ch];
+        self.by.download(bytemuck::cast_slice_mut(&mut gate)).map_err(be)?;
+        let mut inj_flat = vec![0f32; n * hc];
+        if with_inject {
+            self.hc_inject.download(bytemuck::cast_slice_mut(&mut inj_flat)).map_err(be)?;
+        }
+        let mut out = Vec::with_capacity(n);
+        for t in 0..n {
+            let xn = &xn_flat[t * ch..(t + 1) * ch];
+            let g = &gate[t * ch..(t + 1) * ch];
+            out.push(hc_reduce(xn, g, hc, n_embd));
+        }
+        let injects = (0..n)
+            .map(|t| if with_inject { inj_flat[t * hc..(t + 1) * hc].to_vec() } else { Vec::new() })
+            .collect();
+        Ok((out, injects))
+    }
+
+    fn linear_attn_batch(&mut self, il: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.linear_attn_batch_inner(il, xs, None)
+    }
+
+    /// `linear_attn_batch` for speculative verify: also snapshots conv/SSM state after every token but the last.
+    fn linear_attn_batch_capture(
+        &mut self,
+        il: usize,
+        xs: &[Vec<f32>],
+        snap_conv: &mut Vec<Vec<f32>>,
+        snap_ssm: &mut Vec<Vec<f32>>,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.linear_attn_batch_inner(il, xs, Some((snap_conv, snap_ssm)))
+    }
+
+    /// Batched GDN on the device: the qkvz/beta_alpha matmuls stay in VRAM, every token runs the same
+    /// conv/recurrence/norm kernels as the single-token path (so verify stays bit-identical to sequential
+    /// decode), and only the normed batch and the final output are downloaded. With `snap`, the conv/SSM
+    /// state after each token but the last is downloaded for rollback.
+    fn linear_attn_batch_inner(
+        &mut self,
+        il: usize,
+        xs: &[Vec<f32>],
+        mut snap: Option<(&mut Vec<Vec<f32>>, &mut Vec<Vec<f32>>)>,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let _p = phase::begin(phase::GDN);
+        let n = xs.len();
+        let (kh, vh, dim) = (self.ssm_k_heads, self.ssm_v_heads, self.ssm_dim);
+        let value_dim = vh * dim;
+        let conv_ch = 2 * kh * dim + value_dim;
+        let flat: Vec<f32> = xs.iter().flat_map(|r| r.iter().copied()).collect();
+        let (q_rows, ba_rows, out_rows) = {
+            let l = &self.layers[il];
+            (
+                l.mixer.qkvz.as_ref().unwrap().m as usize,
+                l.mixer.beta_alpha.as_ref().unwrap().m as usize,
+                l.mixer.ssm_out.as_ref().unwrap().m as usize,
+            )
+        };
+        self.bx.upload(bytemuck::cast_slice(&flat)).map_err(be)?;
+        {
+            let l = &self.layers[il];
+            let qkvz = l.mixer.qkvz.as_ref().unwrap();
+            let ba = l.mixer.beta_alpha.as_ref().unwrap();
+            if qkvz.ty.uses_q8_act() || ba.ty.uses_q8_act() {
+                self.kernels
+                    .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (flat.len() / 32) as u32)
+                    .map_err(be)?;
+            }
+            // qkvz -> by and beta_alpha -> ba_batch stay on the device; the loop reads sub-ranges.
+            self.gpu_mm_launch(qkvz, n, &self.by)?;
+            self.gpu_mm_launch(ba, n, &self.ba_batch)?;
+        }
+        for t in 0..n {
+            let x_t = self.by.sub_buffer(t * q_rows * 4, conv_ch * 4).map_err(be)?;
+            let z_t = self.by.sub_buffer(t * q_rows * 4 + conv_ch * 4, value_dim * 4).map_err(be)?;
+            let alpha_t = self.ba_batch.sub_buffer(t * ba_rows * 4 + vh * 4, vh * 4).map_err(be)?;
+            let beta_t = self.ba_batch.sub_buffer(t * ba_rows * 4, vh * 4).map_err(be)?;
+            let normed_t = self.bx.sub_buffer(t * value_dim * 4, value_dim * 4).map_err(be)?;
+            let xq_t = self.bxq.sub_buffer(t * value_dim, value_dim).map_err(be)?;
+            let xsc_t = self.bxsc.sub_buffer(t * (value_dim / 32) * 16, (value_dim / 32) * 16).map_err(be)?;
+            self.gdn_token_dev(il, &x_t, &z_t, &alpha_t, &beta_t, &normed_t, &xq_t, &xsc_t)?;
+            if let Some((sc, ss)) = snap.as_mut() {
+                if t + 1 < n {
+                    let g = self.layers[il]
+                        .mixer
+                        .gdn
+                        .as_ref()
+                        .ok_or_else(|| unsupported("qwen4exp: no GDN device state"))?;
+                    match (self.ver_snap_conv[il].as_ref(), self.ver_snap_ssm[il].as_ref()) {
+                        (Some(dc), Some(ds)) => {
+                            // Stream-ordered D2D copy: no host sync, no PCIe traffic.
+                            let cbytes = self.st.conv[il].len() * 4;
+                            let sbytes = self.st.ssm[il].len() * 4;
+                            dc.copy_from_at_async(t * cbytes, &g.conv, 0, cbytes, &self.stream).map_err(be)?;
+                            ds.copy_from_at_async(t * sbytes, &g.ssm, 0, sbytes, &self.stream).map_err(be)?;
+                        }
+                        _ => {
+                            self.sync()?;
+                            let mut c = vec![0f32; self.st.conv[il].len()];
+                            g.conv.download(bytemuck::cast_slice_mut(&mut c)).map_err(be)?;
+                            let mut s = vec![0f32; self.st.ssm[il].len()];
+                            g.ssm.download(bytemuck::cast_slice_mut(&mut s)).map_err(be)?;
+                            sc.push(c);
+                            ss.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let l = &self.layers[il];
+            self.gpu_mm_launch(l.mixer.ssm_out.as_ref().unwrap(), n, &self.by)?;
+        }
+        self.sync()?;
+        let mut o = vec![0f32; n * out_rows];
+        self.by.download(bytemuck::cast_slice_mut(&mut o)).map_err(be)?;
+        Ok((0..n).map(|t| o[t * out_rows..(t + 1) * out_rows].to_vec()).collect())
+    }
+
+    fn full_attn_batch(&mut self, il: usize, xs: &[Vec<f32>], pos0: usize) -> Result<Vec<Vec<f32>>, EngineError> {
+        let _p = phase::begin(phase::ATTN);
+        let n = xs.len();
+        // Verify chunks run the single-token function per token, so their kernel sequence (and rounding)
+        // is identical to sequential decode by construction. Prefill keeps the batched path below.
+        if n < 8 {
+            let mut out = Vec::with_capacity(n);
+            for t in 0..n {
+                out.push(self.full_attn(il, &xs[t], pos0 + t)?);
+            }
+            return Ok(out);
+        }
+        let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
+        let flat: Vec<f32> = xs.iter().flat_map(|r| r.iter().copied()).collect();
+        let (kpool, idim, nih, top_pool) = (self.kpool, self.idx_dim, self.idx_heads, self.idx_top_k / self.kpool.max(1));
+        let has_idx = { let l = &self.layers[il]; l.mixer.idx_q.is_some() && l.mixer.idx_k.is_some() };
+        let mut sels: Vec<Option<Vec<usize>>> = vec![None; n];
+        if has_idx {
+            let (kraw, qraw, kn) = {
+                let l = &self.layers[il];
+                (
+                    self.gpu_mm_download(l.mixer.idx_k.as_ref().unwrap(), &flat, n)?,
+                    self.gpu_mm_download(l.mixer.idx_q.as_ref().unwrap(), &flat, n)?,
+                    l.mixer.idx_k_norm.clone().unwrap(),
+                )
+            };
+            let qn = self.layers[il].mixer.idx_q_norm.clone().unwrap();
+            for t in 0..n {
+                let pos = pos0 + t;
+                let k_raw = &kraw[t * idim..(t + 1) * idim];
+                self.st.idx_k[il].truncate(pos * idim);
+                self.st.idx_k[il].extend_from_slice(k_raw);
+                self.st.idx_p[il].truncate((pos / kpool) * idim);
+                let nv = (pos + 1) / kpool;
+                if (pos + 1).is_multiple_of(kpool) {
+                    let b = nv - 1;
+                    let mut pooled = vec![0f32; idim];
+                    for m in 0..kpool {
+                        let row = &self.st.idx_k[il][(b * kpool + m) * idim..(b * kpool + m + 1) * idim];
+                        for d in 0..idim {
+                            pooled[d] += row[d] / kpool as f32;
+                        }
+                    }
+                    let mut normed = vec![0f32; idim];
+                    ops::rms_norm(&pooled, &kn, &mut normed, self.eps);
+                    let first = self.st.rope_pos[b * kpool];
+                    self.rope_at(&mut normed, 1, idim, first);
+                    self.st.idx_p[il].extend_from_slice(&normed);
+                }
+                let mut q = qraw[t * nih * idim..(t + 1) * nih * idim].to_vec();
+                ops::rms_norm_heads(&mut q, &qn, nih, idim, self.eps);
+                let own = self.st.rope_pos[pos];
+                self.rope_at(&mut q, nih, idim, own);
+                if nv <= top_pool {
+                    sels[t] = None;
+                    continue;
+                }
+                let wscale = 1.0 / (idim as f32).sqrt();
+                let pools = &self.st.idx_p[il];
+                let mut score: Vec<(f32, usize)> = (0..nv)
+                    .map(|b| {
+                        let kp = &pools[b * idim..(b + 1) * idim];
+                        let mut s = 0f32;
+                        for h in 0..nih {
+                            let qh = &q[h * idim..(h + 1) * idim];
+                            s += qh.iter().zip(kp).map(|(a, b)| a * b).sum::<f32>().max(0.0) * wscale;
+                        }
+                        (s, b)
+                    })
+                    .collect();
+                score.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                score.truncate(top_pool);
+                let mut blocks: Vec<usize> = score.iter().map(|&(_, b)| b).collect();
+                blocks.sort_unstable();
+                let mut ts: Vec<usize> = blocks.iter().flat_map(|&b| b * kpool..(b + 1) * kpool).collect();
+                let n_tail = (pos + 1) % kpool;
+                ts.extend(pos + 1 - n_tail..=pos);
+                if n_tail == 0 {
+                    ts.sort_unstable();
+                }
+                sels[t] = Some(ts);
+            }
+        }
+        // Dense prefill on the device: Q/K/V stay in VRAM (split -> per-head norm -> RoPE -> batched KV
+        // append -> one Split-K launch -> gate -> o_proj), one download per layer. The host path below
+        // remains for sparse selections, M-RoPE positions and sequences past the device KV cache.
+        let text_rope = {
+            let t = self.st.rope_pos[pos0];
+            t[0] == t[1] && t[1] == t[2]
+        };
+        if sels.iter().all(|s| s.is_none()) && text_rope && pos0 + n <= self.kv_cap {
+            if let Some(ad) = self.kv_dev[il].as_ref() {
+                self.pos_meta.upload(bytemuck::cast_slice(&[0u32, pos0 as u32, 0u32])).map_err(be)?;
+                let l = &self.layers[il];
+                let (q_rows, k_rows, o_rows) = (
+                    l.mixer.q.as_ref().unwrap().m as usize,
+                    l.mixer.k.as_ref().unwrap().m as usize,
+                    l.mixer.o.as_ref().unwrap().m as usize,
+                );
+                let _ = q_rows;
+                self.bx.upload(bytemuck::cast_slice(&flat)).map_err(be)?;
+                if l.mixer.q.as_ref().unwrap().ty.uses_q8_act() || l.mixer.k.as_ref().unwrap().ty.uses_q8_act() || l.mixer.v.as_ref().unwrap().ty.uses_q8_act() {
+                    self.kernels
+                        .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (flat.len() / 32) as u32)
+                        .map_err(be)?;
+                }
+                self.gpu_mm_launch(l.mixer.q.as_ref().unwrap(), n, &self.by)?;
+                let kb = self.attn_kv.sub_buffer(0, n * k_rows * 4).map_err(be)?;
+                let vb = self.attn_kv.sub_buffer(n * k_rows * 4, n * k_rows * 4).map_err(be)?;
+                self.gpu_mm_launch(l.mixer.k.as_ref().unwrap(), n, &kb)?;
+                self.gpu_mm_launch(l.mixer.v.as_ref().unwrap(), n, &vb)?;
+                self.hops
+                    .split_qg(&self.stream, &self.by, &self.attn_q, &self.attn_g, nh as u32, hd as u32, n as u32)
+                    .map_err(be)?;
+                let moe = self.moe_ops.as_ref().ok_or_else(|| unsupported("qwen4exp: res_dev needs the MoE kernels"))?;
+                moe.rms_norm_strided(&self.stream, &self.attn_q, 0, hd as u32, &ad.q_norm, &self.attn_q, 0, hd as u32, hd as u32, (n * nh) as u32, self.eps)
+                    .map_err(be)?;
+                moe.rms_norm_strided(&self.stream, &kb, 0, hd as u32, &ad.k_norm, &kb, 0, hd as u32, hd as u32, (n * nkv) as u32, self.eps)
+                    .map_err(be)?;
+                self.ops
+                    .rope(&self.stream, &self.attn_q, nh as u32, hd as u32, self.n_rot as u32, pos0 as u32, self.rope_base, 1, n as u32)
+                    .map_err(be)?;
+                self.ops
+                    .rope(&self.stream, &kb, nkv as u32, hd as u32, self.n_rot as u32, pos0 as u32, self.rope_base, 1, n as u32)
+                    .map_err(be)?;
+                self.hops.kv_store(&self.stream, &ad.kvk, &kb, &self.pos_meta, (nkv * hd) as u32, n as u32).map_err(be)?;
+                self.hops.kv_store(&self.stream, &ad.kvv, &vb, &self.pos_meta, (nkv * hd) as u32, n as u32).map_err(be)?;
+                self.hops
+                    .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta), nh as u32, nkv as u32, hd as u32, pos0 as u32, n as u32, 1.0 / (hd as f32).sqrt())
+                    .map_err(be)?;
+                self.hops
+                    .mul_sigmoid(&self.stream, &self.attn_o, &self.attn_g, (n * nh * hd) as u32)
+                    .map_err(be)?;
+                let o_w = l.mixer.o.as_ref().unwrap();
+                if o_w.ty.uses_q8_act() {
+                    self.kernels
+                        .quant_q8(&self.stream, &self.attn_o, &self.bxq, &self.bxsc, (n * nh * hd / 32) as u32)
+                        .map_err(be)?;
+                }
+                self.gpu_mm_launch_from_x(o_w, n, &self.attn_o, &self.by)?;
+                self.sync()?;
+                let mut o = vec![0f32; n * o_rows];
+                self.by.download(bytemuck::cast_slice_mut(&mut o)).map_err(be)?;
+                return Ok((0..n).map(|t| o[t * o_rows..(t + 1) * o_rows].to_vec()).collect());
+            }
+        }
+        let (qfull, kc_all, vc_all, q_rows, k_rows, v_rows, o_rows, q_norm, k_norm) = {
+            let l = &self.layers[il];
+            (
+                self.gpu_mm_download(l.mixer.q.as_ref().unwrap(), &flat, n)?,
+                self.gpu_mm_download(l.mixer.k.as_ref().unwrap(), &flat, n)?,
+                self.gpu_mm_download(l.mixer.v.as_ref().unwrap(), &flat, n)?,
+                l.mixer.q.as_ref().unwrap().m as usize,
+                l.mixer.k.as_ref().unwrap().m as usize,
+                l.mixer.v.as_ref().unwrap().m as usize,
+                l.mixer.o.as_ref().unwrap().m as usize,
+                l.mixer.q_norm_host.clone().unwrap(),
+                l.mixer.k_norm_host.clone().unwrap(),
+            )
+        };
+        let scale = 1.0 / (hd as f32).sqrt();
+        let group = nh / nkv;
+        let mut att_flat = vec![0f32; n * nh * hd];
+        for t in 0..n {
+            let pos = pos0 + t;
+            let mut qh = vec![0f32; nh * hd];
+            let mut gate = vec![0f32; nh * hd];
+            let qrow = &qfull[t * q_rows..(t + 1) * q_rows];
+            for h in 0..nh {
+                qh[h * hd..(h + 1) * hd].copy_from_slice(&qrow[h * 2 * hd..h * 2 * hd + hd]);
+                gate[h * hd..(h + 1) * hd].copy_from_slice(&qrow[h * 2 * hd + hd..(h + 1) * 2 * hd]);
+            }
+            let mut kc = kc_all[t * k_rows..(t + 1) * k_rows].to_vec();
+            let vc = &vc_all[t * v_rows..(t + 1) * v_rows];
+            ops::rms_norm_heads(&mut qh, &q_norm, nh, hd, self.eps);
+            ops::rms_norm_heads(&mut kc, &k_norm, nkv, hd, self.eps);
+            let triple = self.st.rope_pos[pos];
+            self.rope_at(&mut qh, nh, hd, triple);
+            self.rope_at(&mut kc, nkv, hd, triple);
+            self.st.kv_k[il].truncate(pos * nkv * hd);
+            self.st.kv_v[il].truncate(pos * nkv * hd);
+            self.st.kv_k[il].extend_from_slice(&kc);
+            self.st.kv_v[il].extend_from_slice(vc);
+            let ts: Vec<usize> = sels[t].clone().unwrap_or_else(|| (0..=pos).collect());
+            let n_t = ts.len();
+            let (ck, cv) = (&self.st.kv_k[il], &self.st.kv_v[il]);
+            let mut att = vec![0f32; nh * hd];
+            let mut sc = vec![0f32; n_t];
+            for h in 0..nh {
+                let kvh = h / group;
+                let qv = &qh[h * hd..(h + 1) * hd];
+                let mut mx = f32::NEG_INFINITY;
+                for (i, &tk) in ts.iter().enumerate() {
+                    let kv = &ck[(tk * nkv + kvh) * hd..(tk * nkv + kvh + 1) * hd];
+                    let s = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    sc[i] = s;
+                    mx = mx.max(s);
+                }
+                let mut sum = 0f32;
+                for v in sc.iter_mut() {
+                    *v = (*v - mx).exp();
+                    sum += *v;
+                }
+                let out = &mut att[h * hd..(h + 1) * hd];
+                for (i, &tk) in ts.iter().enumerate() {
+                    let w = sc[i] / sum;
+                    let vv = &cv[(tk * nkv + kvh) * hd..(tk * nkv + kvh + 1) * hd];
+                    for d in 0..hd {
+                        out[d] += w * vv[d];
+                    }
+                }
+            }
+            ops::mul_sigmoid_inplace(&mut att, &gate);
+            att_flat[t * nh * hd..(t + 1) * nh * hd].copy_from_slice(&att);
+        }
+        let out = {
+            let l = &self.layers[il];
+            self.gpu_mm_download(l.mixer.o.as_ref().unwrap(), &att_flat, n)?
+        };
+        Ok((0..n).map(|t| out[t * o_rows..(t + 1) * o_rows].to_vec()).collect())
+    }
+
+    fn routed_experts_batch(&self, il: usize, xs: &[f32], logits: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
+        let (ne, nu, e) = (self.n_expert, self.n_used, self.n_embd);
+        let mut wts = vec![0f32; n * nu];
+        let mut ids = vec![0u32; n * nu];
+        let mut lists: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
+        for t in 0..n {
+            let lg = &logits[t * ne..(t + 1) * ne];
+            let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut probs: Vec<f32> = lg.iter().map(|l| (l - mx).exp()).collect();
+            let sum: f32 = probs.iter().sum();
+            for p in &mut probs {
+                *p /= sum;
+            }
+            let mut idx: Vec<usize> = (0..ne).collect();
+            idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+            idx.truncate(nu);
+            let wsum: f32 = idx.iter().map(|&x| probs[x]).sum();
+            for (slot, &ex) in idx.iter().enumerate() {
+                wts[t * nu + slot] = probs[ex] / wsum;
+                ids[t * nu + slot] = ex as u32;
+                lists[ex].push((t, slot));
+            }
+        }
+        let f = &self.layers[il].ffn;
+        if let (Some(moe), Some(sc), Some(gb), Some(ub), Some(db)) = (
+            self.moe_ops.as_ref(),
+            self.ex.as_ref(),
+            f.gate_exps_gpu.as_ref(),
+            f.up_exps_gpu.as_ref(),
+            f.down_exps_gpu.as_ref(),
+        ) {
+            return self.routed_experts_batch_gpu(moe, sc, f, gb, ub, db, xs, &ids, &wts, n, false);
+        }
+        let (rows_gu, rows_d) = (f.gate_exps.info.ne[1] as usize, f.down_exps.info.ne[1] as usize);
+        let (k_gu, k_d) = (f.gate_exps.info.ne[0] as usize, f.down_exps.info.ne[0] as usize);
+        let (ty_g, ty_u, ty_d) = (f.gate_exps.info.ty, f.up_exps.info.ty, f.down_exps.info.ty);
+        let (rb_gu, rb_d) = (ty_g.row_bytes(k_gu).unwrap_or(0), ty_d.row_bytes(k_d).unwrap_or(0));
+        let (gate_all, up_all, down_all) = (self.g.tensor_data(&f.gate_exps.info), self.g.tensor_data(&f.up_exps.info), self.g.tensor_data(&f.down_exps.info));
+        let _p = phase::begin(phase::EXPERTS_CPU);
+        let done: Vec<(usize, Vec<f32>)> = lists
+            .par_iter()
+            .enumerate()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(ex, list)| {
+                let cnt = list.len();
+                let mut x = vec![0f32; cnt * k_gu];
+                for (i, &(t, _)) in list.iter().enumerate() {
+                    x[i * k_gu..(i + 1) * k_gu].copy_from_slice(&xs[t * k_gu..(t + 1) * k_gu]);
+                }
+                let mut g = vec![0f32; cnt * rows_gu];
+                let mut u = vec![0f32; cnt * rows_gu];
+                gemv::gemm_serial(ty_g, &gate_all[ex * rows_gu * rb_gu..(ex + 1) * rows_gu * rb_gu], &x, &mut g, k_gu, rows_gu, cnt);
+                gemv::gemm_serial(ty_u, &up_all[ex * rows_gu * rb_gu..(ex + 1) * rows_gu * rb_gu], &x, &mut u, k_gu, rows_gu, cnt);
+                let mut mid = vec![0f32; cnt * rows_gu];
+                for i in 0..cnt {
+                    let r = i * rows_gu..(i + 1) * rows_gu;
+                    ops::swiglu(&g[r.clone()], &u[r.clone()], &mut mid[r]);
+                }
+                let mut d = vec![0f32; cnt * rows_d];
+                gemv::gemm_serial(ty_d, &down_all[ex * rows_d * rb_d..(ex + 1) * rows_d * rb_d], &mid, &mut d, k_d, rows_d, cnt);
+                (ex, d)
+            })
+            .collect();
+        let mut slot_out = vec![0f32; n * nu * e];
+        for (ex, d) in &done {
+            for (i, &(t, slot)) in lists[*ex].iter().enumerate() {
+                let w = wts[t * nu + slot];
+                let dst = (t * nu + slot) * e;
+                for (o, v) in slot_out[dst..dst + e].iter_mut().zip(&d[i * rows_d..i * rows_d + e]) {
+                    *o = v * w;
+                }
+            }
+        }
+        let mut out = vec![0f32; n * e];
+        for t in 0..n {
+            let o = &mut out[t * e..(t + 1) * e];
+            for slot in 0..nu {
+                let so = &slot_out[(t * nu + slot) * e..(t * nu + slot + 1) * e];
+                for (ov, v) in o.iter_mut().zip(so) {
+                    *ov += v;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn routed_experts_batch_gpu_launch(
+        &self,
+        moe: &HipMoeOps,
+        sc: &HipExScratch,
+        f: &HipFfn,
+        gb: &HipBuffer,
+        ub: &HipBuffer,
+        db: &HipBuffer,
+        xs: &[f32],
+        ids: &[u32],
+        wts: &[f32],
+        n: usize,
+        preloaded: bool,
+    ) -> Result<(), EngineError> {
+        let _p = phase::begin(phase::EXPERTS_GPU);
+        if n == 0 || n > BATCH_MAX {
+            return Err(EngineError::Backend(format!("qwen4exp: expert batch {n} out of range")));
+        }
+        let (e, ne, nu) = (self.n_embd, self.n_expert, self.n_used);
+        let gate_m = &f.gate_exps;
+        if n < 8 {
+            // Keep short batches (verify chunks) on the decode kernels so their logits match single-token steps.
+            let k = gate_m.info.ne[0] as usize;
+            // The ids/weights of a device-routed batch are downloaded (a few words) so the decode kernels
+            // can be launched per token with the same values; exactness is preserved bit for bit.
+            let (ids_h, wts_h);
+            let (ids, wts) = if preloaded {
+                self.sync()?;
+                ids_h = {
+                    let mut v = vec![0u32; n * nu];
+                    sc.ids.download(bytemuck::cast_slice_mut(&mut v)).map_err(be)?;
+                    v
+                };
+                wts_h = {
+                    let mut v = vec![0f32; n * nu];
+                    sc.wts.download(bytemuck::cast_slice_mut(&mut v)).map_err(be)?;
+                    v
+                };
+                (&ids_h[..], &wts_h[..])
+            } else {
+                (ids, wts)
+            };
+            let mut out = vec![0f32; n * e];
+            for t in 0..n {
+                let idx: Vec<usize> = ids[t * nu..(t + 1) * nu].iter().map(|&v| v as usize).collect();
+                let o = self.routed_experts_gpu(moe, sc, f, gb, ub, db, &idx, &wts[t * nu..(t + 1) * nu], &xs[t * k..(t + 1) * k], false)?;
+                out[t * e..(t + 1) * e].copy_from_slice(&o);
+            }
+            // Leave the routed sums where the fused shared-expert tail expects them.
+            sc.out.upload(bytemuck::cast_slice(&out)).map_err(be)?;
+            return Ok(());
+        }
+        let up_m = &f.up_exps;
+        let down_m = &f.down_exps;
+        let (k_gu, rows_gu) = (gate_m.info.ne[0] as u32, gate_m.info.ne[1] as u32);
+        let (k_d, rows_d) = (down_m.info.ne[0] as u32, down_m.info.ne[1] as u32);
+        let (ty_g, ty_u, ty_d) = (
+            hip_wtype(gate_m.info.ty)?,
+            hip_wtype(up_m.info.ty)?,
+            hip_wtype(down_m.info.ty)?,
+        );
+        let (g_slice, u_slice, d_slice) = (
+            ty_g.row_bytes(k_gu) as u64 * rows_gu as u64,
+            ty_u.row_bytes(k_gu) as u64 * rows_gu as u64,
+            ty_d.row_bytes(k_d) as u64 * rows_d as u64,
+        );
+        let total_slots = (n * nu) as u32;
+        if !preloaded {
+            sc.ids.upload(bytemuck::cast_slice(ids)).map_err(be)?;
+            sc.wts.upload(bytemuck::cast_slice(wts)).map_err(be)?;
+            self.bx.upload(bytemuck::cast_slice(xs)).map_err(be)?;
+            if ex_q8_type(ty_g) || ex_q8_type(ty_u) {
+                self.kernels
+                    .quant_q8(&self.stream, &self.bx, &sc.qbuf, &sc.qsc, (n * k_gu as usize / 32) as u32)
+                    .map_err(be)?;
+            }
+        }
+        // The Q8 activation of a device-routed batch is already in bxq/bxsc (quantized once for the router).
+        let (xq, xsc) = if preloaded { (&self.bxq, &self.bxsc) } else { (&sc.qbuf, &sc.qsc) };
+        moe.moe_group(&self.stream, &sc.ids, &sc.list, total_slots, ne as u32, n as u32)
+            .map_err(be)?;
+        let mut done = false;
+        if ex_q8_type(ty_g) {
+            done = moe
+                .qmm_grouped_q8(
+                    &self.stream, ty_g, gb, xq, xsc, &self.iq_tbl, g_slice, nu as u32, &sc.gate, 0, k_gu, rows_gu,
+                    ne as u32, Some(&sc.list), n as u32,
+                )
+                .map_err(be)?;
+        }
+        if !done {
+            audit::note_dispatch(format!("{ty_g:?}: qmm_grouped_q8 unavailable -> qmm_grouped"));
+            moe.qmm_grouped(
+                &self.stream, ty_g, gb, &self.iq_tbl, g_slice, &self.bx, 0, k_gu, nu as u32, &sc.gate, 0, k_gu, rows_gu,
+                ne as u32, Some(&sc.list), n as u32,
+            )
+            .map_err(be)?;
+        }
+        let mut done = false;
+        if ex_q8_type(ty_u) {
+            done = moe
+                .qmm_grouped_q8(
+                    &self.stream, ty_u, ub, xq, xsc, &self.iq_tbl, u_slice, nu as u32, &sc.up, 0, k_gu, rows_gu,
+                    ne as u32, Some(&sc.list), n as u32,
+                )
+                .map_err(be)?;
+        }
+        if !done {
+            moe.qmm_grouped(
+                &self.stream, ty_u, ub, &self.iq_tbl, u_slice, &self.bx, 0, k_gu, nu as u32, &sc.up, 0, k_gu, rows_gu,
+                ne as u32, Some(&sc.list), n as u32,
+            )
+            .map_err(be)?;
+        }
+        self.ops
+            .swiglu(&self.stream, &sc.gate, &sc.up, &sc.act, total_slots * rows_gu)
+            .map_err(be)?;
+        let mut done = false;
+        if ex_q8_type(ty_d) {
+            self.kernels
+                .quant_q8(&self.stream, &sc.act, &sc.qbuf, &sc.qsc, (total_slots * k_d / 32) as u32)
+                .map_err(be)?;
+            done = moe
+                .qmm_grouped_q8(
+                    &self.stream, ty_d, db, &sc.qbuf, &sc.qsc, &self.iq_tbl, d_slice, 1, &sc.down, 0, k_d, rows_d,
+                    ne as u32, Some(&sc.list), n as u32,
+                )
+                .map_err(be)?;
+        }
+        if !done {
+            audit::note_dispatch(format!("{ty_d:?}: qmm_grouped_q8 unavailable -> qmm_grouped"));
+            moe.qmm_grouped(
+                &self.stream, ty_d, db, &self.iq_tbl, d_slice, &sc.act, 0, k_d, 1, &sc.down, 0, k_d, rows_d,
+                ne as u32, Some(&sc.list), n as u32,
+            )
+            .map_err(be)?;
+        }
+        moe.add_scaled_id(&self.stream, &sc.out, 0, &sc.down, 0, &sc.wts, e as u32, 0, nu as u32, true, n as u32)
+            .map_err(be)?;
+        Ok(())
+    }
+
+    /// `routed_experts_batch_gpu_launch` + the sync and download of the summed expert output.
+    #[allow(clippy::too_many_arguments)]
+    fn routed_experts_batch_gpu(
+        &self,
+        moe: &HipMoeOps,
+        sc: &HipExScratch,
+        f: &HipFfn,
+        gb: &HipBuffer,
+        ub: &HipBuffer,
+        db: &HipBuffer,
+        xs: &[f32],
+        ids: &[u32],
+        wts: &[f32],
+        n: usize,
+        preloaded: bool,
+    ) -> Result<Vec<f32>, EngineError> {
+        self.routed_experts_batch_gpu_launch(moe, sc, f, gb, ub, db, xs, ids, wts, n, preloaded)?;
+        self.sync()?;
+        let mut out = vec![0f32; n * self.n_embd];
+        sc.out.download(bytemuck::cast_slice_mut(&mut out)).map_err(be)?;
+        Ok(out)
+    }
+
+    fn ffn_batch(&mut self, il: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngineError> {
+        let _p = phase::begin(phase::FFN);
+        let n = xs.len();
+        let flat: Vec<f32> = xs.iter().flat_map(|r| r.iter().copied()).collect();
+        let ne = self.n_expert;
+        let gpu_experts = self.moe_ops.is_some()
+            && self.ex.is_some()
+            && self.layers[il].ffn.gate_exps_gpu.is_some()
+            && self.layers[il].ffn.up_exps_gpu.is_some()
+            && self.layers[il].ffn.down_exps_gpu.is_some();
+        if gpu_experts {
+            // Router, top-k and the shared gate/up all read one activation upload; no router download.
+            let (moe, sc) = (self.moe_ops.as_ref().unwrap(), self.ex.as_ref().unwrap());
+            let router = self.layers[il].ffn.router.as_ref().unwrap();
+            self.bx.upload(bytemuck::cast_slice(&flat)).map_err(be)?;
+            if router.ty.uses_q8_act() || self.layers[il].ffn.gate_sh.ty.uses_q8_act() || self.layers[il].ffn.up_sh.ty.uses_q8_act() {
+                self.kernels
+                    .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (flat.len() / 32) as u32)
+                    .map_err(be)?;
+            }
+            self.gpu_mm_launch(router, n, &self.by)?;
+            moe.moe_topk_softmax(
+                &self.stream,
+                &self.by,
+                &sc.ids,
+                &sc.wts,
+                ne as u32,
+                self.n_used as u32,
+                1.0,
+                None,
+                n as u32,
+            )
+            .map_err(be)?;
+            let n_ff = self.n_ff_sh;
+            let gs_buf = self.by.sub_buffer(0, n * n_ff * 4).map_err(be)?;
+            let us_buf = self.by.sub_buffer(n * n_ff * 4, n * n_ff * 4).map_err(be)?;
+            self.gpu_mm_launch(&self.layers[il].ffn.gate_sh, n, &gs_buf)?;
+            self.gpu_mm_launch(&self.layers[il].ffn.up_sh, n, &us_buf)?;
+            self.routed_experts_batch_gpu_launch(
+                moe,
+                sc,
+                &self.layers[il].ffn,
+                self.layers[il].ffn.gate_exps_gpu.as_ref().unwrap(),
+                self.layers[il].ffn.up_exps_gpu.as_ref().unwrap(),
+                self.layers[il].ffn.down_exps_gpu.as_ref().unwrap(),
+                &flat,
+                &[],
+                &[],
+                n,
+                true,
+            )?;
+            // Shared experts continue on the same stream: SwiGLU+Q8, down, then the per-row sigmoid
+            // gate combine with the routed sums (same kernel and operand order as single-token decode).
+            self.ops
+                .swiglu_q8(&self.stream, &gs_buf, &us_buf, &self.bx, &self.bxq, &self.bxsc, (n * n_ff) as u32)
+                .map_err(be)?;
+            self.gpu_mm_launch(&self.layers[il].ffn.down_sh, n, &self.by)?;
+            let gate_inp = self.layers[il].ffn.gate_sh_inp.clone();
+            for t in 0..n {
+                let sg = sigmoid(xs[t].iter().zip(&gate_inp).map(|(a, b)| a * b).sum::<f32>());
+                moe.add_scaled(
+                    &self.stream,
+                    &sc.out,
+                    (t * self.n_embd) as u32,
+                    &self.by,
+                    (t * self.n_embd) as u32,
+                    self.n_embd as u32,
+                    sg,
+                )
+                .map_err(be)?;
+            }
+            self.sync()?;
+            let mut o = vec![0f32; n * self.n_embd];
+            sc.out.download(bytemuck::cast_slice_mut(&mut o)).map_err(be)?;
+            return Ok((0..n).map(|t| o[t * self.n_embd..(t + 1) * self.n_embd].to_vec()).collect());
+        }
+        let logits = {
+                let l = &self.layers[il];
+                self.gpu_mm_download(l.ffn.router.as_ref().unwrap(), &flat, n)?
+            };
+            let routed = self.routed_experts_batch(il, &flat, &logits, n)?;
+            let (gs, us) = {
+                let l = &self.layers[il];
+                (self.gpu_mm_download(&l.ffn.gate_sh, &flat, n)?, self.gpu_mm_download(&l.ffn.up_sh, &flat, n)?)
+            };
+        let (gate_inp, n_ff_sh) = (self.layers[il].ffn.gate_sh_inp.clone(), self.n_ff_sh);
+        let mut mids = vec![0f32; n * n_ff_sh];
+        for t in 0..n {
+            ops::swiglu(&gs[t * n_ff_sh..(t + 1) * n_ff_sh], &us[t * n_ff_sh..(t + 1) * n_ff_sh], &mut mids[t * n_ff_sh..(t + 1) * n_ff_sh]);
+        }
+        let sh = {
+            let l = &self.layers[il];
+            self.gpu_mm_download(&l.ffn.down_sh, &mids, n)?
+        };
+        let e = self.n_embd;
+        let mut out = Vec::with_capacity(n);
+        for t in 0..n {
+            let sg = sigmoid(xs[t].iter().zip(&gate_inp).map(|(a, b)| a * b).sum::<f32>());
+            let mut row = vec![0f32; e];
+            for d in 0..e {
+                row[d] = routed[t * e + d] + sh[t * e + d] * sg;
+            }
+            out.push(row);
+        }
+        let _ = ne;
+        Ok(out)
+    }
+
+    fn run_batch(
+        &mut self,
+        toks: &[u32],
+        pos0: usize,
+        want_logits: bool,
+        collect_from: Option<usize>,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let n = toks.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if pos0 > self.st.toks.len() {
+            return Err(EngineError::Context("qwen4exp: position gap".into()));
+        }
+        if pos0 + n > self.max_ctx {
+            return Err(EngineError::Context("qwen4exp: context window exceeded".into()));
+        }
+        for &t in toks {
+            if t as usize >= self.tok_embd.info.ne[1] as usize {
+                return Err(EngineError::Context(format!("token id {t} out of range")));
+            }
+        }
+        self.st.toks.truncate(pos0);
+        self.st.rope_pos.truncate(pos0);
+        for (i, &tok) in toks.iter().enumerate() {
+            self.st.toks.push(tok);
+            let p = (pos0 + i) as i64 + self.rope_delta;
+            self.st.rope_pos.push([p as i32; 3]);
+        }
+        let n_e = self.n_embd;
+        let mut res: Vec<Vec<f32>> = Vec::with_capacity(n);
+        for &tok in toks {
+            let emb = self.embed_row(tok);
+            let mut r = Vec::with_capacity(self.hc * n_e);
+            for _ in 0..self.hc {
+                r.extend_from_slice(&emb);
+            }
+            res.push(r);
+        }
+        let ple_embs: Option<Vec<Vec<f32>>> = if self.ple_hash.is_some() {
+            Some((0..n).map(|i| self.ple_embedding(&self.st.toks[..pos0 + i + 1])).collect())
+        } else {
+            None
+        };
+        for il in 0..self.layers.len() {
+            if self.layers[il].ple_key.is_some() {
+                let pe = ple_embs.as_ref().unwrap();
+                for t in 0..n {
+                    self.ple_apply(il, &mut res[t], &pe[t]);
+                }
+            }
+            let is_recr = self.layers[il].mixer.qkvz.is_some();
+            let (cur, inject) = self.hc_mix_batch(&self.layers[il].hc_attn, &res)?;
+            let blocks = if is_recr {
+                self.linear_attn_batch(il, &cur)?
+            } else {
+                self.full_attn_batch(il, &cur, pos0)?
+            };
+            for t in 0..n {
+                self.hc_combine(&mut res[t], &blocks[t], &inject[t]);
+            }
+            let (cur, inject) = self.hc_mix_batch(&self.layers[il].hc_ffn, &res)?;
+            let blocks = self.ffn_batch(il, &cur)?;
+            for t in 0..n {
+                self.hc_combine(&mut res[t], &blocks[t], &inject[t]);
+            }
+        }
+        self.h_last.clear();
+        self.h_last.extend_from_slice(&res[n - 1]);
+        let collected = match collect_from {
+            Some(f) if f < n => res[f..].to_vec(),
+            _ => Vec::new(),
+        };
+        let (cur, _) = self.hc_mix_batch(&self.head, &res)?;
+        self.hidden.copy_from_slice(&cur[n - 1]);
+        if want_logits {
+            let _p = phase::begin(phase::HEAD);
+            self.logits = self.lm_head(&cur[n - 1])?;
+        }
+        Ok(collected)
+    }
+
+    /// Runs a verify chunk (2..=4 tokens) in one batch, recording recurrent/PLE rollback snapshots and the
+    /// per-position argmax / logits and 4-stream residuals.
+    fn run_verify(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+        if res_dev_enabled() && self.moe_ops.is_some() {
+            return self.run_verify_dev(tokens, pos0, want_logits);
+        }
+        let n = tokens.len();
+        if pos0 > self.st.toks.len() {
+            return Err(EngineError::Context("qwen4exp: position gap".into()));
+        }
+        if pos0 + n > self.max_ctx {
+            return Err(EngineError::Context("qwen4exp: context window exceeded".into()));
+        }
+        for &t in tokens {
+            if t as usize >= self.tok_embd.info.ne[1] as usize {
+                return Err(EngineError::Context(format!("token id {t} out of range")));
+            }
+        }
+        self.st.toks.truncate(pos0);
+        self.st.rope_pos.truncate(pos0);
+        for (i, &tok) in tokens.iter().enumerate() {
+            self.st.toks.push(tok);
+            let p = (pos0 + i) as i64 + self.rope_delta;
+            self.st.rope_pos.push([p as i32; 3]);
+        }
+        let n_e = self.n_embd;
+        let mut res: Vec<Vec<f32>> = Vec::with_capacity(n);
+        for &tok in tokens {
+            let emb = self.embed_row(tok);
+            let mut r = Vec::with_capacity(self.hc * n_e);
+            for _ in 0..self.hc {
+                r.extend_from_slice(&emb);
+            }
+            res.push(r);
+        }
+        let ple_embs: Option<Vec<Vec<f32>>> = if self.ple_hash.is_some() {
+            Some((0..n).map(|i| self.ple_embedding(&self.st.toks[..pos0 + i + 1])).collect())
+        } else {
+            None
+        };
+        let mut conv_snaps: Vec<Vec<Vec<f32>>> = vec![Vec::new(); self.layers.len()];
+        let mut ssm_snaps: Vec<Vec<Vec<f32>>> = vec![Vec::new(); self.layers.len()];
+        let mut ple_snaps: Vec<Vec<Vec<f32>>> = vec![Vec::new(); n];
+        for il in 0..self.layers.len() {
+            if self.layers[il].ple_key.is_some() {
+                let pe = ple_embs.as_ref().unwrap();
+                for t in 0..n {
+                    self.ple_apply(il, &mut res[t], &pe[t]);
+                    if t + 1 < n {
+                        ple_snaps[t] = self.st.ple_hist.iter().cloned().collect();
+                    }
+                }
+            }
+            let is_recr = self.layers[il].mixer.qkvz.is_some();
+            let (cur, inject) = self.hc_mix_batch(&self.layers[il].hc_attn, &res)?;
+            let blocks = if is_recr {
+                self.linear_attn_batch_capture(
+                    il,
+                    &cur,
+                    &mut conv_snaps[il],
+                    &mut ssm_snaps[il],
+                )?
+            } else {
+                self.full_attn_batch(il, &cur, pos0)?
+            };
+            for t in 0..n {
+                self.hc_combine(&mut res[t], &blocks[t], &inject[t]);
+            }
+            let (cur, inject) = self.hc_mix_batch(&self.layers[il].hc_ffn, &res)?;
+            let blocks = self.ffn_batch(il, &cur)?;
+            for t in 0..n {
+                self.hc_combine(&mut res[t], &blocks[t], &inject[t]);
+            }
+        }
+        let (mixed, _) = self.hc_mix_batch(&self.head, &res)?;
+        let mut vlogits = Vec::new();
+        let mut vargmax = Vec::with_capacity(n);
+        for t in 0..n {
+            let lg = {
+                let _p = phase::begin(phase::HEAD);
+                self.lm_head(&mixed[t])?
+            };
+            vargmax.push(argmax_f32(&lg));
+            if want_logits {
+                vlogits.push(lg);
+            }
+        }
+        self.ver = Some(HipVer {
+            conv_snaps,
+            ssm_snaps,
+            ple_snaps,
+            start_pos: pos0,
+            bt: n,
+            vlogits,
+            vargmax,
+            vrows: res,
+        });
+        Ok(())
+    }
+
+    /// `run_verify` on the sequential dev path (OCAK_QWEN4_RES_DEV=1): every token runs the same
+    /// `step_emb_dev` as single-token decode, with D2D snapshots of the GDN state and `res_dev` after each
+    /// token but the last, so verify rows are bit-identical to sequential decode by construction.
+    fn run_verify_dev(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+        let n = tokens.len();
+        if pos0 > self.st.toks.len() {
+            return Err(EngineError::Context("qwen4exp: position gap".into()));
+        }
+        if pos0 + n > self.max_ctx {
+            return Err(EngineError::Context("qwen4exp: context window exceeded".into()));
+        }
+        for &t in tokens {
+            if t as usize >= self.tok_embd.info.ne[1] as usize {
+                return Err(EngineError::Context(format!("token id {t} out of range")));
+            }
+        }
+        let mut vrows = Vec::with_capacity(n);
+        let mut vargmax = Vec::with_capacity(n);
+        let mut vlogits = Vec::new();
+        let mut ple_snaps: Vec<Vec<Vec<f32>>> = vec![Vec::new(); n];
+        for i in 0..n {
+            self.step(tokens[i], pos0 + i, true)?;
+            vargmax.push(argmax_f32(&self.logits));
+            if want_logits {
+                vlogits.push(self.logits.clone());
+            }
+            vrows.push(self.h_last.clone());
+            if i + 1 < n {
+                for il in 0..self.layers.len() {
+                    let Some(g) = self.layers[il].mixer.gdn.as_ref() else {
+                        continue;
+                    };
+                    let (Some(dc), Some(ds)) = (self.ver_snap_conv[il].as_ref(), self.ver_snap_ssm[il].as_ref()) else {
+                        continue;
+                    };
+                    let cbytes = self.st.conv[il].len() * 4;
+                    let sbytes = self.st.ssm[il].len() * 4;
+                    dc.copy_from_at_async(i * cbytes, &g.conv, 0, cbytes, &self.stream).map_err(be)?;
+                    ds.copy_from_at_async(i * sbytes, &g.ssm, 0, sbytes, &self.stream).map_err(be)?;
+                }
+                if let Some(snap) = self.ver_snap_res.get(i) {
+                    snap.copy_from_at_async(0, &self.res_dev, 0, self.hc * self.n_embd * 4, &self.stream).map_err(be)?;
+                }
+                ple_snaps[i] = self.st.ple_hist.iter().cloned().collect();
+            }
+        }
+        self.ver = Some(HipVer {
+            conv_snaps: vec![Vec::new(); self.layers.len()],
+            ssm_snaps: vec![Vec::new(); self.layers.len()],
+            ple_snaps,
+            start_pos: pos0,
+            bt: n,
+            vlogits,
+            vargmax,
+            vrows,
+        });
+        Ok(())
+    }
+
+    fn verify(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<bool, EngineError> {
+        if self.ver_cap == 0 || !(2..=self.ver_cap + 1).contains(&tokens.len()) {
+            return Ok(false);
+        }
+        self.run_verify(tokens, pos0, want_logits)?;
+        Ok(true)
+    }
+
+    fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+        let Some(ver) = self.ver.as_ref() else {
+            return Err(unsupported("no verify state"));
+        };
+        let bt = ver.bt;
+        if k + 1 >= bt {
+            return Ok(());
+        }
+        let start = ver.start_pos;
+        let keep = start + k + 1;
+        let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
+        let (idim, kpool) = (self.idx_dim, self.kpool);
+        self.st.toks.truncate(keep);
+        self.st.rope_pos.truncate(keep);
+        if self.ple_hash.is_some() {
+            self.st.ple_hist.clear();
+            if let Some(hist) = ver.ple_snaps.get(k) {
+                for v in hist {
+                    self.st.ple_hist.push_back(v.clone());
+                }
+            }
+        }
+        let mut lags = Vec::new();
+        for il in 0..self.layers.len() {
+            if self.layers[il].mixer.qkvz.is_some() {
+                let c = ver.conv_snaps[il].get(k).cloned();
+                let s = ver.ssm_snaps[il].get(k).cloned();
+                lags.push((il, c, s));
+            } else {
+                let kv = keep * nkv * hd;
+                self.st.kv_k[il].truncate(kv);
+                self.st.kv_v[il].truncate(kv);
+                if idim > 0 {
+                    self.st.idx_k[il].truncate(keep * idim);
+                    if kpool > 0 {
+                        self.st.idx_p[il].truncate((keep / kpool) * idim);
+                    }
+                }
+            }
+        }
+        for (il, c, s) in lags {
+            if let (Some(dc), Some(ds)) = (self.ver_snap_conv[il].as_ref(), self.ver_snap_ssm[il].as_ref()) {
+                let g = self.layers[il].mixer.gdn.as_ref().unwrap();
+                let cbytes = self.st.conv[il].len() * 4;
+                let sbytes = self.st.ssm[il].len() * 4;
+                g.conv.copy_from_at_async(0, dc, k * cbytes, cbytes, &self.stream).map_err(be)?;
+                g.ssm.copy_from_at_async(0, ds, k * sbytes, sbytes, &self.stream).map_err(be)?;
+                continue;
+            }
+            match (c, s) {
+                (Some(c), Some(s)) => {
+                    if let Some(g) = self.layers[il].mixer.gdn.as_ref() {
+                        g.conv.upload(bytemuck::cast_slice(&c)).map_err(be)?;
+                        g.ssm.upload(bytemuck::cast_slice(&s)).map_err(be)?;
+                    }
+                    self.st.conv[il] = c;
+                    self.st.ssm[il] = s;
+                }
+                _ => return Err(unsupported("missing verify snapshot")),
+            }
+        }
+        if let Some(snap) = self.ver_snap_res.get(k) {
+            self.res_dev.copy_from_at_async(0, snap, 0, self.hc * self.n_embd * 4, &self.stream).map_err(be)?;
+        }
+        self.sync()?;
+        let _ = nh;
+        Ok(())
+    }
+
+    fn step(&mut self, token: u32, pos: usize, want_logits: bool) -> Result<(), EngineError> {
+        if token as usize >= self.tok_embd.info.ne[1] as usize {
+            return Err(EngineError::Context(format!("token id {token} out of range")));
+        }
+        let emb = self.embed_row(token);
+        let p = (pos as i64 + self.rope_delta) as i32;
+        self.step_emb(emb, token, pos, [p; 3], want_logits)
+    }
+
+    fn step_emb(&mut self, emb: Vec<f32>, hist_tok: u32, pos: usize, rope: [i32; 3], want_logits: bool) -> Result<(), EngineError> {
+        if std::env::var("OCAK_QWEN4_RES_DUMP").is_ok() {
+            // Post-prefill GDN state of layer 0: identical in the default and res_dev runs if the
+            // prefill-to-decode hand-off is sound.
+            if let Some(g) = self.layers[0].mixer.gdn.as_ref() {
+                let mut cs = vec![0f32; self.st.conv[0].len()];
+                g.conv.download(bytemuck::cast_slice_mut(&mut cs)).map_err(be)?;
+                let mut ss = vec![0f32; self.st.ssm[0].len()];
+                g.ssm.download(bytemuck::cast_slice_mut(&mut ss)).map_err(be)?;
+                eprintln!(
+                    "[res-dump] state0 pos {pos} conv {:.6} ssm {:.6} kv {}",
+                    cs.iter().sum::<f32>(),
+                    ss.iter().sum::<f32>(),
+                    self.st.kv_k[0].len()
+                );
+            }
+        }
+        if res_dev_enabled() && self.moe_ops.is_some() {
+            return self.step_emb_dev(emb, hist_tok, pos, rope, want_logits);
+        }
+        if pos > self.st.toks.len() {
+            return Err(EngineError::Context("qwen4exp: position gap".into()));
+        }
+        self.st.toks.truncate(pos);
+        self.st.toks.push(hist_tok);
+        self.st.rope_pos.truncate(pos);
+        self.st.rope_pos.push(rope);
+        if pos >= self.max_ctx {
+            return Err(EngineError::Context("qwen4exp: context window exceeded".into()));
+        }
+        let n = self.n_embd;
+        let mut res = Vec::with_capacity(self.hc * n);
+        for _ in 0..self.hc {
+            res.extend_from_slice(&emb);
+        }
+        let ple_emb = if self.ple_hash.is_some() {
+            Some(self.ple_embedding(&self.st.toks))
+        } else {
+            None
+        };
+        for il in 0..self.layers.len() {
+            if self.layers[il].ple_key.is_some() {
+                let pe = ple_emb.as_ref().unwrap();
+                self.ple_apply(il, &mut res, pe);
+            }
+            let is_recr = self.layers[il].mixer.qkvz.is_some();
+            let (cur, inject) = hc_mix(&HcParts::of(self), &self.layers[il].hc_attn, &res)?;
+            let block = if is_recr { self.linear_attn(il, &cur)? } else { self.full_attn(il, &cur, pos)? };
+            self.hc_combine(&mut res, &block, &inject);
+            if std::env::var("OCAK_QWEN4_RES_DUMP").is_ok() {
+                eprintln!(
+                    "[res-dump] host {il} {:.6} y {:.6} inj {:.6} cur {:.6} cur0 {:.6} {:.6} {:.6}",
+                    res.iter().sum::<f32>(),
+                    block.iter().sum::<f32>(),
+                    inject.iter().sum::<f32>(),
+                    cur.iter().sum::<f32>(),
+                    cur[0],
+                    cur[1],
+                    cur[2]
+                );
+            }
+            let (cur, inject) = hc_mix(&HcParts::of(self), &self.layers[il].hc_ffn, &res)?;
+            let block = self.ffn(il, &cur)?;
+            self.hc_combine(&mut res, &block, &inject);
+            if std::env::var("OCAK_QWEN4_RES_DUMP").is_ok() {
+                eprintln!(
+                    "[res-dump] host {il} {:.6} y {:.6} inj {:.6} cur {:.6} cur0 {:.6} {:.6} {:.6}",
+                    res.iter().sum::<f32>(),
+                    block.iter().sum::<f32>(),
+                    inject.iter().sum::<f32>(),
+                    cur.iter().sum::<f32>(),
+                    cur[0],
+                    cur[1],
+                    cur[2]
+                );
+            }
+        }
+        self.h_last.clear();
+        self.h_last.extend_from_slice(&res);
+        let (cur, _) = hc_mix(&HcParts::of(self), &self.head, &res)?;
+        self.hidden.copy_from_slice(&cur);
+        if want_logits {
+            let _p = phase::begin(phase::HEAD);
+            self.logits = self.lm_head(&cur)?;
+        }
+        Ok(())
+    }
+
+    fn embed_row(&self, token: u32) -> Vec<f32> {
+        let _p = phase::begin(phase::EMBED);
+        let n = self.n_embd;
+        let mut emb = vec![0f32; n];
+        let rb = self.tok_embd.info.ty.row_bytes(n).unwrap_or(0);
+        let data = self.g.tensor_data(&self.tok_embd.info);
+        dequantize_row(self.tok_embd.info.ty, &data[token as usize * rb..(token as usize + 1) * rb], &mut emb, n);
+        emb
+    }
+}
+
+impl Executor for Qwen4HipExec {
+    fn name(&self) -> String {
+        "HIP (qwen4exp)".into()
+    }
+
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        let mut t = crate::expert_cache::CacheTotals::default();
+        let mut any = false;
+        for l in &self.layers {
+            if let Some(c) = l.ffn.cache.as_ref() {
+                c.add_to(&mut t, self.n_expert);
+                any = true;
+            }
+        }
+        any.then_some(t)
+    }
+
+    fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        for c in &mut self.st.conv {
+            c.fill(0.0);
+        }
+        for s in &mut self.st.ssm {
+            s.fill(0.0);
+        }
+        for l in &self.layers {
+            if let Some(g) = l.mixer.gdn.as_ref() {
+                g.conv.zero().map_err(be)?;
+                g.ssm.zero().map_err(be)?;
+            }
+        }
+        for k in &mut self.st.kv_k {
+            k.clear();
+        }
+        for v in &mut self.st.kv_v {
+            v.clear();
+        }
+        for v in self.st.idx_k.iter_mut().chain(self.st.idx_p.iter_mut()) {
+            v.clear();
+        }
+        self.st.toks.clear();
+        self.st.rope_pos.clear();
+        self.st.ple_hist.clear();
+        if let Some(m) = self.mtp.as_mut() {
+            m.st.kv_k.clear();
+            m.st.kv_v.clear();
+            m.st.idx_k.clear();
+            m.st.idx_p.clear();
+            m.st.rope_pos.clear();
+            m.last_res.fill(0.0);
+        }
+        self.ver = None;
+        Ok(())
+    }
+
+    fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        self.step(token, pos, out.logits)
+    }
+
+    fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        if tokens.len() <= 1 || std::env::var_os("OCAK_QWEN4_HIP_NOBATCH").is_some() {
+            for (i, &tok) in tokens.iter().enumerate() {
+                self.step(tok, pos0 + i, out.logits && i + 1 == tokens.len())?;
+            }
+            return Ok(());
+        }
+        let mut at = 0;
+        while at < tokens.len() {
+            let end = (at + BATCH_MAX).min(tokens.len());
+            let last = end == tokens.len();
+            self.run_batch(&tokens[at..end], pos0 + at, last && out.logits, None)?;
+            at = end;
+        }
+        Ok(())
+    }
+
+    fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
+        self.rope_delta = delta;
+        Ok(())
+    }
+
+    fn forward_image_embd(&mut self, embd: &[f32], _deepstack: &[&[f32]], pos: usize, rope: [i32; 3], _page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        if embd.len() != self.n_embd {
+            return Err(EngineError::Unsupported("image embedding width does not match the model".into()));
+        }
+        let tok = self.ple_hash.as_ref().map_or(0, |h| h.image_token);
+        self.step_emb(embd.to_vec(), tok, pos, rope, out.logits)
+    }
+
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+
+    fn hidden(&self) -> &[f32] {
+        &self.hidden
+    }
+
+    fn mtp_hidden(&self) -> &[f32] {
+        &self.h_last
+    }
+
+    fn native_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    fn mtp_draft(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
+        self.mtp_draft_step(h, token, pos)
+    }
+
+    fn mtp_warm(&mut self, hs: &[Vec<f32>], tokens: &[u32], pos0: usize) -> Result<usize, EngineError> {
+        self.mtp_warm_rows(hs, tokens, pos0)
+    }
+
+    fn max_verify_drafts(&self) -> usize {
+        3
+    }
+
+    fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        let cap = want_drafts.clamp(1, self.max_verify_drafts());
+        self.ver_cap = cap;
+        // Device snapshots: `cap` copies of every linear layer's conv and SSM state, so rollback is a
+        // D2D copy instead of a PCIe round-trip. Allocated once, only when verify is actually used.
+        if cap > 1 && self.ver_snap_conv.iter().all(|b| b.is_none()) {
+            for il in 0..self.layers.len() {
+                if self.layers[il].mixer.gdn.is_none() {
+                    continue;
+                }
+                let c = self.ctx.alloc_buffer(cap * self.st.conv[il].len() * 4);
+                let s = self.ctx.alloc_buffer(cap * self.st.ssm[il].len() * 4);
+                match (c, s) {
+                    (Ok(c), Ok(s)) => {
+                        self.ver_snap_conv[il] = Some(c);
+                        self.ver_snap_ssm[il] = Some(s);
+                    }
+                    _ => {
+                        eprintln!("ocak: qwen4exp verify snapshots do not fit in VRAM; keeping host snapshots");
+                        break;
+                    }
+                }
+            }
+        }
+        if cap > 1 && self.ver_snap_res.is_empty() {
+            for _ in 0..cap {
+                match self.ctx.alloc_buffer(self.hc * self.n_embd * 4) {
+                    Ok(b) => self.ver_snap_res.push(b),
+                    Err(_) => {
+                        eprintln!("ocak: qwen4exp res_dev verify snapshots do not fit in VRAM");
+                        break;
+                    }
+                }
+            }
+        }
+        cap
+    }
+
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
+        if !self.verify(tokens, pos0, false)? {
+            return Ok(None);
+        }
+        let v = self.ver.as_ref().unwrap();
+        Ok(Some((v.vargmax.clone(), v.vrows.clone())))
+    }
+
+    fn forward_verify_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
+        if !self.verify(tokens, pos0, true)? {
+            return Ok(None);
+        }
+        let v = self.ver.as_ref().unwrap();
+        Ok(Some((v.vlogits.clone(), v.vrows.clone())))
+    }
+
+    fn forward_verify2(
+        &mut self,
+        tokens: [u32; 2],
+        pos0: usize,
+        page_table: &[u32],
+    ) -> Result<Option<([Vec<f32>; 2], [Vec<f32>; 2])>, EngineError> {
+        if !self.verify(&tokens, pos0, true)? {
+            return Ok(None);
+        }
+        let v = self.ver.as_ref().unwrap();
+        let l: [Vec<f32>; 2] = [v.vlogits[0].clone(), v.vlogits[1].clone()];
+        let h: [Vec<f32>; 2] = [v.vrows[0].clone(), v.vrows[1].clone()];
+        let _ = page_table;
+        Ok(Some((l, h)))
+    }
+
+    fn forward_verify2_argmax(
+        &mut self,
+        tokens: [u32; 2],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<([u32; 2], [Vec<f32>; 2])>, EngineError> {
+        if !self.verify(&tokens, pos0, false)? {
+            return Ok(None);
+        }
+        let v = self.ver.as_ref().unwrap();
+        let a = [v.vargmax[0], v.vargmax[1]];
+        let h: [Vec<f32>; 2] = [v.vrows[0].clone(), v.vrows[1].clone()];
+        Ok(Some((a, h)))
+    }
+
+    fn restore_recurrent(&mut self) -> Result<(), EngineError> {
+        Qwen4HipExec::restore_recurrent_to(self, 0)
+    }
+
+    fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+        Qwen4HipExec::restore_recurrent_to(self, k)
+    }
+
+    fn forward_batch_collect_hiddens_tail(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+        tail: usize,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let total = tokens.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let hw = self.hc * self.n_embd;
+        let from = total.saturating_sub(tail);
+        let mut rows: Vec<Vec<f32>> = vec![Vec::new(); total];
+        let mut at = 0;
+        while at < total {
+            let end = (at + BATCH_MAX).min(total);
+            let last = end == total;
+            let collect_from = (end > from).then(|| from.max(at) - at);
+            let got = self.run_batch(&tokens[at..end], pos0 + at, last, collect_from)?;
+            if let Some(f) = collect_from {
+                if got.len() == end - from.max(at) {
+                    for (i, row) in got.into_iter().enumerate() {
+                        rows[at + f + i] = row;
+                    }
+                } else {
+                    // Fall back to the final mixed hidden width if a chunk returned nothing.
+                    let _ = hw;
+                    for i in 0..got.len().min(end - from.max(at)) {
+                        rows[at + f + i] = got[i].clone();
+                    }
+                }
+            }
+            at = end;
+        }
+        Ok(rows)
+    }
+}
+
+

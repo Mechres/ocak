@@ -29,7 +29,7 @@ impl CacheTotals {
 }
 
 /// Word offset of the (hits, misses) counters in a cache's state buffer (after the id map and the slot lists).
-fn counter_offset(n_expert: usize, slots: u32) -> usize {
+pub(crate) fn counter_offset(n_expert: usize, slots: u32) -> usize {
     (1 + n_expert + 2 * slots as usize) * 4
 }
 

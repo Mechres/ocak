@@ -552,6 +552,8 @@ impl NativeEngine {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
                 BackendKind::Vulkan => Box::new(crate::qwen4_vk::Qwen4VkExec::new(Arc::clone(&g), max_ctx)?),
+                #[cfg(feature = "hip")]
+                BackendKind::Hip => Box::new(crate::qwen4_hip::Qwen4HipExec::new(Arc::clone(&g), max_ctx)?),
                 _ => Box::new(crate::qwen4_exec::Qwen4Exec::new(Arc::clone(&g), max_ctx)?),
             }
         } else if cfg.arch == "xing4_0" {
@@ -1531,7 +1533,7 @@ impl NativeEngine {
         let t_dec = Instant::now();
 
         let mut logits_buf = self.exec.logits().to_vec();
-        let mut hidden_buf = if use_mtp { self.exec.hidden().to_vec() } else { Vec::new() };
+        let mut hidden_buf = if use_mtp { self.exec.mtp_hidden().to_vec() } else { Vec::new() };
         let mut mtp_drafted = 0usize;
         let mut mtp_accepted = 0usize;
         let mut forced_tok: Option<u32> = None;

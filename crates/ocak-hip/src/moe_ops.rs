@@ -456,7 +456,7 @@ void rms_norm_strided_f32(
         float v = xr[i];
         ss = __fmaf_rn(v, v, ss);
     }
-    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
+    ss = wave32_sum_f32(ss);
     if ((lid & 31u) == 0u) smem[lid >> 5] = ss;
     lds_barrier();
     if (lid < 8u) {
@@ -468,6 +468,52 @@ void rms_norm_strided_f32(
     float scale = rsqrtf(smem[0] / (float)n + eps);
     for (u32 i = lid; i < n; i += 256u) {
         yr[i] = xr[i] * scale * w[i];
+    }
+}
+
+// Strided batched RMSNorm with a per-row weight stride, also writing the Q8 form of the output with
+// the same block layout and per-block math as `quant_q8` (so it is bit-identical to norm + quant_q8).
+// Requires n % 32 == 0 (each warp covers whole Q8 blocks).
+extern "C" __global__ __launch_bounds__(256)
+void rms_norm_strided_q8_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ y,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 x_off,
+    u32 x_stride,
+    u32 w_stride,
+    u32 y_off,
+    u32 y_stride,
+    u32 n,
+    float eps
+) {
+    __shared__ float smem[8];
+    u32 lid = threadIdx.x;
+    u32 row = blockIdx.x;
+    const float* xr = x + (u64)x_off + (u64)row * x_stride;
+    const float* wr = w + (u64)row * w_stride;
+    float* yr = y + (u64)y_off + (u64)row * y_stride;
+    float ss = 0.0f;
+    for (u32 i = lid; i < n; i += 256u) {
+        float v = xr[i];
+        ss = __fmaf_rn(v, v, ss);
+    }
+    ss = wave32_sum_f32(ss);
+    if ((lid & 31u) == 0u) smem[lid >> 5] = ss;
+    lds_barrier();
+    if (lid < 8u) {
+        float v = smem[lid];
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[lid] = v;
+    }
+    lds_barrier();
+    float scale = rsqrtf(smem[0] / (float)n + eps);
+    for (u32 i = lid; i < n; i += 256u) {
+        float v = xr[i] * scale * wr[i];
+        yr[i] = v;
+        warp_quant_q8_block(v, lid & 31u, (y_off + row * y_stride + i) >> 5, xq, xsc);
     }
 }
 
@@ -1851,9 +1897,60 @@ void qmvid_q8_q6_k_b32(
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
 }
 
+// IQ2_XXS / IQ2_XS / IQ2_S 8-weight unpackers (Q8 dot4), ported from PolyStrata's
+// engine/src/kernels/cuda/iq_kernels.cu vec_dot_iq2_*_q8_1. Grid tables come from the shared iq_tbl:
+// IQ2XS at 0, IQ2XXS at 1936 (lo, hi pairs), IQ2S at 2448, KSIGNS at 1792.
+__device__ __forceinline__ void dqi8_moe_iq2_xxs(
+    const u8* __restrict__ wr, const u32* __restrict__ tbl, u32 k0, u32& q0, u32& q1, float& d
+) {
+    const u8* bp = wr + (k0 >> 8) * 66u;
+    u32 ib = (k0 >> 5) & 7u;
+    u32 l = (k0 >> 3) & 3u;
+    u32 aux32 = load_u32_u8(bp + 2u + ib * 8u + 4u);
+    d = f16at_u8(bp, 0u) * (0.5f + (float)(aux32 >> 28)) * 0.25f;
+    u32 sg = tbl[1792u + ((aux32 >> (7u * l)) & 127u)];
+    u32 gidx = bp[2u + ib * 8u + l];
+    q0 = apply_signs4(tbl[1936u + 2u * gidx], sg);
+    q1 = apply_signs4(tbl[1936u + 2u * gidx + 1u], sg >> 4);
+}
+
+__device__ __forceinline__ void dqi8_moe_iq2_xs(
+    const u8* __restrict__ wr, const u32* __restrict__ tbl, u32 k0, u32& q0, u32& q1, float& d
+) {
+    const u8* bp = wr + (k0 >> 8) * 74u;
+    u32 ib = (k0 >> 5) & 7u;
+    u32 l = (k0 >> 3) & 3u;
+    u32 o = 2u + ib * 8u + 2u * l;
+    u32 qq = (u32)bp[o] | ((u32)bp[o + 1u] << 8u);
+    u32 sc = bp[66u + ib];
+    d = f16at_u8(bp, 0u) * 0.25f * (0.5f + (float)((l < 2u) ? (sc & 0xFu) : (sc >> 4)));
+    u32 sg = tbl[1792u + (qq >> 9)];
+    u32 gidx = qq & 511u;
+    q0 = apply_signs4(tbl[2u * gidx], sg);
+    q1 = apply_signs4(tbl[2u * gidx + 1u], sg >> 4);
+}
+
+__device__ __forceinline__ void dqi8_moe_iq2_s(
+    const u8* __restrict__ wr, const u32* __restrict__ tbl, u32 k0, u32& q0, u32& q1, float& d
+) {
+    const u8* bp = wr + (k0 >> 8) * 82u;
+    u32 ib = (k0 >> 5) & 7u;
+    u32 l = (k0 >> 3) & 3u;
+    u32 qhb = bp[66u + ib];
+    u32 sc = bp[74u + ib];
+    d = f16at_u8(bp, 0u) * 0.25f * (0.5f + (float)((l < 2u) ? (sc & 0xFu) : (sc >> 4)));
+    u32 gidx = (u32)bp[2u + ib * 4u + l] | ((qhb << (8u - 2u * l)) & 0x300u);
+    u32 sg = bp[34u + ib * 4u + l];
+    q0 = apply_signs4(tbl[2448u + 2u * gidx], sg & 0xFu);
+    q1 = apply_signs4(tbl[2448u + 2u * gidx + 1u], sg >> 4);
+}
+
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_nvfp4, dqi8_moe_nvfp4)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq3_xxs, dqi8_moe_iq3_xxs)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq3_s, dqi8_moe_iq3_s)
+DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_xxs, dqi8_moe_iq2_xxs)
+DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_xs, dqi8_moe_iq2_xs)
+DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_s, dqi8_moe_iq2_s)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_q8_0, dqi8_moe_q8_0)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_q6_k, dqi8_moe_q6_k)
 DEFINE_QMVID_Q8_MIN(qmvid_q8_q4_k, dqi8_moe_q4_k)
@@ -3327,6 +3424,7 @@ pub struct HipMoeOps {
     add_scaled_id_f32: HipFunction,
     add_scaled_exp_id_f32: HipFunction,
     rms_norm_strided_f32: HipFunction,
+    rms_norm_strided_q8_f32: HipFunction,
     rms_norm_long_f32: HipFunction,
     qmv_id_any: HipFunction,
     qmv_id_nvfp4: HipFunction,
@@ -3350,6 +3448,9 @@ pub struct HipMoeOps {
     qmvid_q8_nvfp4_b32: HipFunction,
     qmvid_q8_q8_0_b32: HipFunction,
     qmvid_q8_iq3_xxs: HipFunction,
+    qmvid_q8_iq2_xxs: HipFunction,
+    qmvid_q8_iq2_xs: HipFunction,
+    qmvid_q8_iq2_s: HipFunction,
     qmvid_q8_iq3_xxs_b32: HipFunction,
     qmvid_q8_iq3_s_b32: HipFunction,
     qmvid_q8_iq3_s: HipFunction,
@@ -3394,6 +3495,7 @@ impl HipMoeOps {
             add_scaled_id_f32: module.function("add_scaled_id_f32")?,
             add_scaled_exp_id_f32: module.function("add_scaled_exp_id_f32")?,
             rms_norm_strided_f32: module.function("rms_norm_strided_f32")?,
+            rms_norm_strided_q8_f32: module.function("rms_norm_strided_q8_f32")?,
             rms_norm_long_f32: module.function("rms_norm_long_f32")?,
             qmv_id_any: module.function("qmv_id_any")?,
             qmv_id_nvfp4: module.function("qmv_id_nvfp4")?,
@@ -3417,6 +3519,9 @@ impl HipMoeOps {
             qmvid_q8_nvfp4_b32: module.function("qmvid_q8_nvfp4_b32")?,
             qmvid_q8_q8_0_b32: module.function("qmvid_q8_q8_0_b32")?,
             qmvid_q8_iq3_xxs: module.function("qmvid_q8_iq3_xxs")?,
+            qmvid_q8_iq2_xxs: module.function("qmvid_q8_iq2_xxs")?,
+            qmvid_q8_iq2_xs: module.function("qmvid_q8_iq2_xs")?,
+            qmvid_q8_iq2_s: module.function("qmvid_q8_iq2_s")?,
             qmvid_q8_iq3_xxs_b32: module.function("qmvid_q8_iq3_xxs_b32")?,
             qmvid_q8_iq3_s_b32: module.function("qmvid_q8_iq3_s_b32")?,
             qmvid_q8_iq3_s: module.function("qmvid_q8_iq3_s")?,
@@ -3845,6 +3950,55 @@ impl HipMoeOps {
         unsafe { self.rms_norm_strided_f32.launch(stream, (rows, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
+    /// `rms_norm_strided` that also writes the Q8 form of the output (bit-identical to a following
+    /// `quant_q8`), one launch instead of two. `w` is indexed with `w_stride` per row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_strided_q8(
+        &self,
+        stream: &HipStream,
+        x: &HipBuffer,
+        x_off: u32,
+        x_stride: u32,
+        w: &HipBuffer,
+        w_stride: u32,
+        y: &HipBuffer,
+        y_off: u32,
+        y_stride: u32,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut xp = x.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut xo = x_off;
+        let mut xs = x_stride;
+        let mut ws = w_stride;
+        let mut yo = y_off;
+        let mut ys = y_stride;
+        let mut nm = n;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 12] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut xo as *mut _ as *mut c_void,
+            &mut xs as *mut _ as *mut c_void,
+            &mut ws as *mut _ as *mut c_void,
+            &mut yo as *mut _ as *mut c_void,
+            &mut ys as *mut _ as *mut c_void,
+            &mut nm as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe { self.rms_norm_strided_q8_f32.launch(stream, (rows, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
     pub fn qmv_id_batch(
         &self,
         stream: &HipStream,
@@ -4166,6 +4320,9 @@ impl HipMoeOps {
         let func = match ty {
             HipWType::NVFP4 => &self.qmvid_q8_nvfp4,
             HipWType::IQ3XXS => &self.qmvid_q8_iq3_xxs,
+            HipWType::IQ2XXS => &self.qmvid_q8_iq2_xxs,
+            HipWType::IQ2XS => &self.qmvid_q8_iq2_xs,
+            HipWType::IQ2S => &self.qmvid_q8_iq2_s,
             HipWType::IQ3S => &self.qmvid_q8_iq3_s,
             HipWType::Q8_0 => &self.qmvid_q8_q8_0,
             HipWType::Q6K => &self.qmvid_q8_q6_k,

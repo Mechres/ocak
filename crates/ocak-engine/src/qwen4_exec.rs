@@ -447,10 +447,15 @@ impl Qwen4Exec {
 
     /// Loads the MTP head from `mg` (the block after the last main layer); None when `mg` is not a matching MTP file.
     pub(crate) fn load_mtp(&self, mg: &GgufFile) -> Option<MtpW> {
+        Self::load_mtp_for(mg, self.layers.len(), self.n_embd, self.kpool)
+    }
+
+    /// Same as `load_mtp` without a loaded CPU model: `n_layers`, `n_embd` and `kpool` are the main model's.
+    pub(crate) fn load_mtp_for(mg: &GgufFile, n_layers: usize, n_embd: usize, kpool: usize) -> Option<MtpW> {
         let il = mg.arch_u64("block_count")? as usize - 1;
         if mg.arch_u64("nextn_predict_layers") != Some(1)
-            || il != self.layers.len()
-            || mg.arch_u64("embedding_length")? as usize != self.n_embd
+            || il != n_layers
+            || mg.arch_u64("embedding_length")? as usize != n_embd
         {
             return None;
         }
@@ -486,7 +491,7 @@ impl Qwen4Exec {
                 q_norm: vecf(&format!("{p}.attn_q_norm.weight"))?,
                 k_norm: vecf(&format!("{p}.attn_k_norm.weight"))?,
                 o: mat(&format!("{p}.attn_output.weight"))?,
-                idx: if self.kpool > 0 && mg.tensor(&format!("{p}.indexer.q_proj.weight")).is_some() {
+                idx: if kpool > 0 && mg.tensor(&format!("{p}.indexer.q_proj.weight")).is_some() {
                     Some(IdxW {
                         q_proj: mat(&format!("{p}.indexer.q_proj.weight"))?,
                         k_proj: mat(&format!("{p}.indexer.k_proj.weight"))?,
@@ -510,7 +515,7 @@ impl Qwen4Exec {
             ple: None,
         };
         let eh_proj = mat(&format!("{p}.nextn.eh_proj.weight"))?;
-        if eh_proj.k() != 2 * self.n_embd || eh_proj.rows() != self.n_embd {
+        if eh_proj.k() != 2 * n_embd || eh_proj.rows() != n_embd {
             return None;
         }
         Some(MtpW {

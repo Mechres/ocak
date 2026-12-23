@@ -1,5 +1,6 @@
 //! Dynamic `dlopen` AMD HIP runtime (`libamdhip64.so`) + `libhiprtc.so` JIT compiler.
 //! Builds cleanly with zero ROCm SDK installed; lights up automatically when ROCm is present.
+pub mod audit;
 pub mod dense_ops;
 pub mod ffi;
 pub mod hybrid_ops;
@@ -20,10 +21,11 @@ pub use rtc::{fast_math_enabled, Hiprtc};
 pub use runtime::{set_preferred_gpu, HipBuffer, HipContext, HipEvent, HipFunction, HipGraphExec, HipModule, HipPinnedBuffer, HipStream};
 
 use std::ffi::c_int;
+use std::sync::Arc;
 
 /// Lightweight probe entry point (kept compatible with earlier `ocak-hip` API).
 pub struct HipRuntime {
-    api: ffi::HipApi,
+    api: Arc<ffi::HipApi>,
 }
 
 impl HipRuntime {
@@ -301,6 +303,9 @@ mod tests {
             (GgmlType::IQ2XS, HipWType::IQ2XS),
             (GgmlType::IQ2S, HipWType::IQ2S),
             (GgmlType::IQ3XXS, HipWType::IQ3XXS),
+            (GgmlType::IQ2XXS, HipWType::IQ2XXS),
+            (GgmlType::IQ2XS, HipWType::IQ2XS),
+            (GgmlType::IQ2S, HipWType::IQ2S),
             (GgmlType::IQ3S, HipWType::IQ3S),
             (GgmlType::IQ4NL, HipWType::IQ4NL),
             (GgmlType::IQ4XS, HipWType::IQ4XS),
@@ -786,6 +791,257 @@ mod tests {
                 o_gpu[i]
             );
         }
+    }
+
+    #[test]
+    fn hip_qwen4_attn_matches_cpu() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(99);
+        let (nh, nkv, hd, npos) = (16usize, 2usize, 256usize, 45usize);
+        let ntok = 3usize;
+        let pos0 = npos - ntok;
+        let q: Vec<f32> = (0..ntok * nh * hd).map(|_| rng.f()).collect();
+        let k: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+        let v: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+        let bq = ctx.buffer_from_slice(&q).unwrap();
+        let bk = ctx.buffer_from_slice(&k).unwrap();
+        let bv = ctx.buffer_from_slice(&v).unwrap();
+        let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        hops.qwen4_attn(&stream, &bq, &bk, &bv, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32, ntok as u32, scale)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut o = vec![0f32; ntok * nh * hd];
+        bo.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
+        // The graph-replay path: base position from a device buffer must be bit-identical.
+        let bpos = ctx.buffer_from_slice(&[0u32, pos0 as u32, 0u32]).unwrap();
+        let bo2 = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+        hops.qwen4_attn(&stream, &bq, &bk, &bv, &bo2, Some(&bpos), nh as u32, nkv as u32, hd as u32, 0, ntok as u32, scale)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut o2 = vec![0f32; ntok * nh * hd];
+        bo2.download(bytemuck::cast_slice_mut(&mut o2)).unwrap();
+        assert_eq!(o, o2, "pos_buf path differs from the pos0 path");
+        let group = nh / nkv;
+        for t in 0..ntok {
+            let n_p = pos0 + t + 1;
+            for h in 0..nh {
+                let kvh = h / group;
+                let sc: Vec<f32> = (0..n_p)
+                    .map(|p| (0..hd).map(|d| q[(t * nh + h) * hd + d] * k[(p * nkv + kvh) * hd + d]).sum::<f32>() * scale)
+                    .collect();
+                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let ex: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = ex.iter().sum();
+                for d in 0..hd {
+                    let want: f32 = (0..n_p).map(|p| ex[p] / sum * v[(p * nkv + kvh) * hd + d]).sum();
+                    let got = o[(t * nh + h) * hd + d];
+                    assert!((got - want).abs() < 2e-3 * (1.0 + want.abs()), "t{t} h{h} d{d}: {got} vs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hip_hc_reduce_combine_match_cpu() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(7);
+        let (n, hc) = (2048usize, 4usize);
+        let xn: Vec<f32> = (0..hc * n).map(|_| rng.f()).collect();
+        let gate: Vec<f32> = (0..hc * n).map(|_| rng.f() * 3.0).collect();
+        let y: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let inject: Vec<f32> = (0..hc).map(|_| rng.f()).collect();
+        let res0: Vec<f32> = (0..hc * n).map(|_| rng.f()).collect();
+        let bxn = ctx.buffer_from_slice(&xn).unwrap();
+        let bg = ctx.buffer_from_slice(&gate).unwrap();
+        let by = ctx.buffer_from_slice(&y).unwrap();
+        let binj = ctx.buffer_from_slice(&inject).unwrap();
+        let bres = ctx.buffer_from_slice(&res0).unwrap();
+        let bmix = ctx.alloc_buffer(n * 4).unwrap();
+        kernels.hc_reduce(&stream, &bxn, &bg, &bmix, n as u32, hc as u32).unwrap();
+        kernels.hc_combine(&stream, &bres, &by, &binj, n as u32, hc as u32).unwrap();
+        stream.synchronize().unwrap();
+        let mut mixed = vec![0f32; n];
+        bmix.download(bytemuck::cast_slice_mut(&mut mixed)).unwrap();
+        let mut res = vec![0f32; hc * n];
+        bres.download(bytemuck::cast_slice_mut(&mut res)).unwrap();
+        let sig = |x: f32| 1.0f32 / (1.0 + (-x).exp());
+        for d in 0..n {
+            let want: f32 = (0..hc).map(|s| xn[s * n + d] * sig(gate[s * n + d])).sum::<f32>() / hc as f32;
+            assert!((mixed[d] - want).abs() < 2e-4 * (1.0 + want.abs()), "reduce d{d}: {} vs {want}", mixed[d]);
+        }
+        for s in 0..hc {
+            for d in 0..n {
+                let want = res0[s * n + d] + y[d] * 2.0 * sig(inject[s]);
+                let got = res[s * n + d];
+                assert!((got - want).abs() < 2e-4 * (1.0 + want.abs()), "combine s{s} d{d}: {got} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn hip_rms_norm_strided_matches_cpu() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(11);
+        let (rows, n) = (17usize, 2048usize);
+        let x: Vec<f32> = (0..rows * n).map(|_| rng.f()).collect();
+        let w: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let bw = ctx.buffer_from_slice(&w).unwrap();
+        let by = ctx.alloc_buffer(rows * n * 4).unwrap();
+        let eps = 1e-6f32;
+        moe.rms_norm_strided(&stream, &bx, 0, n as u32, &bw, &by, 0, n as u32, n as u32, rows as u32, eps)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut y = vec![0f32; rows * n];
+        by.download(bytemuck::cast_slice_mut(&mut y)).unwrap();
+        for r in 0..rows {
+            let row = &x[r * n..(r + 1) * n];
+            let ss: f32 = row.iter().map(|v| v * v).sum::<f32>() / n as f32;
+            let sc = 1.0 / (ss + eps).sqrt();
+            for d in 0..n {
+                let want = row[d] * sc * w[d];
+                assert!((y[r * n + d] - want).abs() < 1e-4 * (1.0 + want.abs()), "r{r} d{d}: {} vs {want}", y[r * n + d]);
+            }
+        }
+    }
+
+    #[test]
+    fn hip_dot_sig_matches_cpu() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(23);
+        let (n, batch) = (2048usize, 3usize);
+        let x: Vec<f32> = (0..batch * n).map(|_| rng.f()).collect();
+        let w: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let bw = ctx.buffer_from_slice(&w).unwrap();
+        let bo = ctx.alloc_buffer(batch * 4).unwrap();
+        kernels.dot_sig(&stream, &bx, &bw, &bo, n as u32, batch as u32).unwrap();
+        stream.synchronize().unwrap();
+        let mut o = vec![0f32; batch];
+        bo.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
+        for t in 0..batch {
+            let d: f32 = x[t * n..(t + 1) * n].iter().zip(&w).map(|(a, b)| a * b).sum();
+            let want = 1.0 / (1.0 + (-d).exp());
+            assert!((o[t] - want).abs() < 1e-5 * (1.0 + want.abs()), "t{t}: {} vs {want}", o[t]);
+        }
+    }
+
+    #[test]
+    fn hip_kv_store_uses_device_position() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let (row, pos) = (256usize, 5usize);
+        let src: Vec<f32> = (0..row).map(|i| i as f32 + 0.5).collect();
+        let bsrc = ctx.buffer_from_slice(&src).unwrap();
+        let bpos = ctx.buffer_from_slice(&[0u32, pos as u32, 0u32]).unwrap();
+        let dst = ctx.alloc_buffer(row * 8 * 4).unwrap();
+        dst.zero().unwrap();
+        hops.kv_store(&stream, &dst, &bsrc, &bpos, row as u32, 1).unwrap();
+        stream.synchronize().unwrap();
+        let mut out = vec![0f32; row * 8];
+        dst.download(bytemuck::cast_slice_mut(&mut out)).unwrap();
+        for i in 0..row * 8 {
+            let want = if i / row == pos { src[i - pos * row] } else { 0.0 };
+            assert_eq!(out[i], want, "i{i}");
+        }
+    }
+
+    #[test]
+    fn hip_rms_norm_strided_q8_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(31);
+        let (rows, n) = (4usize, 2048usize);
+        let x: Vec<f32> = (0..rows * n).map(|_| rng.f()).collect();
+        let w: Vec<f32> = (0..rows * n).map(|_| rng.f()).collect();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let bw = ctx.buffer_from_slice(&w).unwrap();
+        let by1 = ctx.alloc_buffer(rows * n * 4).unwrap();
+        let by2 = ctx.alloc_buffer(rows * n * 4).unwrap();
+        let bq1 = ctx.alloc_buffer(rows * n).unwrap();
+        let bs1 = ctx.alloc_buffer(rows * n / 32 * 16).unwrap();
+        let bq2 = ctx.alloc_buffer(rows * n).unwrap();
+        let bs2 = ctx.alloc_buffer(rows * n / 32 * 16).unwrap();
+        let eps = 1e-6f32;
+        // The exact sequence hc_mix_dev used before: one strided norm per stream, then quant_q8.
+        for s in 0..rows {
+            let ws = bw.sub_buffer(s * n * 4, n * 4).unwrap();
+            moe.rms_norm_strided(&stream, &bx, (s * n) as u32, n as u32, &ws, &by1, (s * n) as u32, n as u32, n as u32, 1, eps)
+                .unwrap();
+        }
+        kernels.quant_q8(&stream, &by1, &bq1, &bs1, (rows * n / 32) as u32).unwrap();
+        moe.rms_norm_strided_q8(&stream, &bx, 0, n as u32, &bw, n as u32, &by2, 0, n as u32, &bq2, &bs2, n as u32, rows as u32, eps)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let (mut y1, mut y2) = (vec![0f32; rows * n], vec![0f32; rows * n]);
+        by1.download(bytemuck::cast_slice_mut(&mut y1)).unwrap();
+        by2.download(bytemuck::cast_slice_mut(&mut y2)).unwrap();
+        assert_eq!(y1, y2, "norm output differs");
+        let (mut q1, mut q2) = (vec![0u8; rows * n], vec![0u8; rows * n]);
+        bq1.download(&mut q1).unwrap();
+        bq2.download(&mut q2).unwrap();
+        assert_eq!(q1, q2, "q8 data differs");
+        let (mut s1, mut s2) = (vec![0u8; rows * n / 32 * 16], vec![0u8; rows * n / 32 * 16]);
+        bs1.download(&mut s1).unwrap();
+        bs2.download(&mut s2).unwrap();
+        assert_eq!(s1, s2, "q8 scales differ");
+    }
+
+    #[test]
+    fn hip_hc_lo_q8_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(17);
+        let (hc, n) = (4usize, 8196usize);
+        let li: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let bli = ctx.buffer_from_slice(&li).unwrap();
+        let b_inp1 = ctx.alloc_buffer(n * 4).unwrap();
+        let b_inj1 = ctx.alloc_buffer(hc * 4).unwrap();
+        let b_inp2 = ctx.alloc_buffer(n * 4).unwrap();
+        let b_inj2 = ctx.alloc_buffer(hc * 4).unwrap();
+        let bq1 = ctx.alloc_buffer(n).unwrap();
+        let bs1 = ctx.alloc_buffer(n / 32 * 16).unwrap();
+        let bq2 = ctx.alloc_buffer(n).unwrap();
+        let bs2 = ctx.alloc_buffer(n / 32 * 16).unwrap();
+        kernels.hc_lo(&stream, &bli, &b_inp1, &b_inj1, n as u32, hc as u32, true, 1).unwrap();
+        kernels.quant_q8(&stream, &b_inp1, &bq1, &bs1, ((n - hc) / 32) as u32).unwrap();
+        kernels.hc_lo_q8(&stream, &bli, &b_inp2, &b_inj2, &bq2, &bs2, n as u32, hc as u32, true).unwrap();
+        stream.synchronize().unwrap();
+        let (mut i1, mut i2) = (vec![0f32; n], vec![0f32; n]);
+        b_inp1.download(bytemuck::cast_slice_mut(&mut i1)).unwrap();
+        b_inp2.download(bytemuck::cast_slice_mut(&mut i2)).unwrap();
+        assert_eq!(i1[..n - hc], i2[..n - hc], "f32 head differs");
+        let (mut j1, mut j2) = (vec![0f32; hc], vec![0f32; hc]);
+        b_inj1.download(bytemuck::cast_slice_mut(&mut j1)).unwrap();
+        b_inj2.download(bytemuck::cast_slice_mut(&mut j2)).unwrap();
+        assert_eq!(j1, j2, "inject differs");
+        let (mut q1, mut q2) = (vec![0u8; n - hc], vec![0u8; n - hc]);
+        bq1.download(&mut q1).unwrap();
+        bq2.download(&mut q2).unwrap();
+        assert_eq!(q1, q2, "q8 data differs");
+        let (mut s1, mut s2) = (vec![0u8; (n - hc) / 32 * 16], vec![0u8; (n - hc) / 32 * 16]);
+        bs1.download(&mut s1).unwrap();
+        bs2.download(&mut s2).unwrap();
+        assert_eq!(s1, s2, "q8 scales differ");
     }
 
     #[test]
@@ -1290,6 +1546,9 @@ mod tests {
         let kernels = HipKernels::compile(&ctx).unwrap();
         for (ty, hty) in [
             (GgmlType::IQ3XXS, HipWType::IQ3XXS),
+            (GgmlType::IQ2XXS, HipWType::IQ2XXS),
+            (GgmlType::IQ2XS, HipWType::IQ2XS),
+            (GgmlType::IQ2S, HipWType::IQ2S),
             (GgmlType::IQ3S, HipWType::IQ3S),
             (GgmlType::NVFP4, HipWType::NVFP4),
             (GgmlType::Q4K, HipWType::Q4K),
@@ -1371,7 +1630,7 @@ mod tests {
                 1,
             )
             .unwrap();
-            assert!(moe
+            let grp_q8 = moe
                 .qmm_grouped_q8(
                     &stream,
                     hty,
@@ -1389,7 +1648,9 @@ mod tests {
                     None,
                     1
                 )
-                .unwrap());
+                .unwrap();
+            // Grouped Q8 kernels exist for the sdot4-specialised types; IQ2 decode uses qmv_id_q8.
+            assert!(grp_q8 || matches!(hty, HipWType::IQ2XXS | HipWType::IQ2XS | HipWType::IQ2S));
             stream.synchronize().unwrap();
 
             let mut out_id = vec![0f32; n_groups * m];
@@ -1428,11 +1689,13 @@ mod tests {
                     "{ty:?} qmv_id_q8 mismatch: {} vs {ref_v} (scale={scale})",
                     out_id_q8[idx]
                 );
-                assert!(
-                    (out_grp_q8[idx] - ref_v).abs() < 0.02 * scale,
-                    "{ty:?} qmm_grouped_q8 mismatch: {} vs {ref_v} (scale={scale})",
-                    out_grp_q8[idx]
-                );
+                if grp_q8 {
+                    assert!(
+                        (out_grp_q8[idx] - ref_v).abs() < 0.02 * scale,
+                        "{ty:?} qmm_grouped_q8 mismatch: {} vs {ref_v} (scale={scale})",
+                        out_grp_q8[idx]
+                    );
+                }
             }
         }
     }
