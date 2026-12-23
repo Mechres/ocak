@@ -3,6 +3,7 @@
 pub mod batch;
 mod documents;
 mod hf;
+pub mod oneshot;
 pub mod reasoning;
 mod routes;
 mod security;

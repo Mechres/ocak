@@ -27,7 +27,7 @@ Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
 | `ocak hw` | GPU / CPU / Vulkan / HIP telemetry and capabilities |
 | `ocak hw --measure` | Adds copy rates on the selected Vulkan device: host to VRAM and back, VRAM to VRAM, the copy queue at full width and at the narrow width prefill overlap uses. Host-memory reads bound every model that does not fit in VRAM (host layers, expert-cache fills, host-resident experts), so a low host figure explains slow offloaded decode: a PCIe 4.0 x16 card reads ~28 GB/s, 3.0 x16 or 4.0 x8 ~14, a chipset or x4 slot less. Run it with the GPU otherwise idle. RX 6700 XT: 28.3 / 28.2 / 152 / 28.3 / 14.3 GB/s. |
 | `ocak inspect` | List models in the models directory with architecture, size and quant types |
-| `ocak run --model M --prompt P` | Generate from a raw prompt (`--max-tokens`, `--temp`, `--max-ctx`, `--backend`) |
+| `ocak run --model M --prompt P` | Answer one prompt without a server (`--prompt-file FILE`, `-` for stdin, `--no-think`, `--raw`, `--max-tokens`, `--temp`, `--max-ctx`, `--backend`) |
 | `ocak bench` | Prefill / decode throughput of every local model as a Markdown table (`--filter`, `--prompt-tokens`, `--decode-tokens`, `--backend`) |
 | `ocak count-test` | Long-context correctness check: continue "Counting: 1, 2, …, N," on every native model |
 | `ocak parity-test` | Compare logits against the CPU path and llama.cpp (needs the parity oracle, see [DEVELOPMENT.md](DEVELOPMENT.md)) |
@@ -35,8 +35,14 @@ Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
 | `ocak asr --wav FILE` | Transcribe a WAV file with Qwen3-ASR (`--model`, `--mmproj` default to the ones in the models directory) |
 | `ocak top` | Live terminal dashboard of a running `ocakd` (`--addr`, `--api-key`) |
 
-`ocak run` sends the prompt as is; apply the model's chat format yourself (or use `ocakd`, which
-renders chat templates).
+`ocak run` puts the prompt in the model's chat format, as `ocakd` does. The answer goes to stdout; the model's reasoning
+and the speeds go to stderr. `--prompt-file` and `--prompt` together send the file followed by the prompt, and piped input
+is read when neither is given. Without `--max-tokens` it runs until the model is done, and without `--max-ctx` the context
+is 8192 tokens or what a longer prompt needs.
+
+`--raw` sends the text as is (the only mode before v0.17.0), for base models, benchmarks and scripts that apply a chat
+format themselves; it stops after 64 tokens and has a 2048-token context unless told otherwise. Many chat models answer
+raw text with nothing at all.
 
 ## Model presets
 

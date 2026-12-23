@@ -38,6 +38,8 @@ mod chat;
 mod connect;
 #[path = "../hf.rs"]
 mod hf;
+#[path = "../run.rs"]
+mod run;
 #[path = "../top.rs"]
 mod top;
 
@@ -56,14 +58,25 @@ enum Cmd {
         #[arg(long)]
         extra_dir: Option<PathBuf>,
     },
-    /// Run native ground-up generation directly on Vulkan or CPU AVX2
+    /// Answer one prompt from the command line, without a server (the answer goes to stdout, everything else to stderr)
     Run {
         #[arg(long)]
         model: PathBuf,
+        /// The message to the model
         #[arg(long)]
-        prompt: String,
-        #[arg(long, default_value_t = 64)]
-        max_tokens: usize,
+        prompt: Option<String>,
+        /// Read the message from a file, `-` for stdin; a --prompt is added after it. Without either, piped input is read
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+        /// Send the text as is, without the model's chat format (base models, benchmarks)
+        #[arg(long)]
+        raw: bool,
+        /// Ask the model to answer without thinking first
+        #[arg(long, conflicts_with = "raw")]
+        no_think: bool,
+        /// Most tokens to generate [default: until the model is done or the context is full; 64 with --raw]
+        #[arg(long)]
+        max_tokens: Option<usize>,
         #[arg(long, default_value = "vk")]
         backend: String,
         #[arg(long, default_value_t = 0.0)]
@@ -83,9 +96,9 @@ enum Cmd {
         /// Random seed (0 = random per run)
         #[arg(long, default_value_t = 0)]
         seed: u64,
-        /// Context window in tokens (KV cache is sized to fit it)
-        #[arg(long, default_value_t = 2048)]
-        max_ctx: usize,
+        /// Context window in tokens (KV cache is sized to fit it) [default: 8192, 2048 with --raw, more for a long prompt]
+        #[arg(long)]
+        max_ctx: Option<usize>,
     },
     /// Dump the logits after prefilling prefixes (25/50/75/100%) of a text file, for comparing KV cache variants
     KvProbe {
@@ -468,6 +481,9 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Run {
             model,
             prompt,
+            prompt_file,
+            raw,
+            no_think,
             max_tokens,
             backend,
             temp,
@@ -484,6 +500,13 @@ async fn async_main(cli: Cli) -> Result<()> {
                 "vk" | "vulkan" => BackendKind::Vulkan,
                 other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
             };
+            let text = run::prompt_text(prompt, prompt_file.as_deref())?;
+            let (base_ctx, reply) = if raw {
+                (2048, max_tokens.unwrap_or(64))
+            } else {
+                (8192, max_tokens.unwrap_or(4096).min(1 << 20))
+            };
+            let max_ctx = max_ctx.unwrap_or_else(|| run::default_ctx(base_ctx, text.len(), reply));
             let t0 = Instant::now();
             let mut eng = NativeEngine::load(
                 &model,
@@ -499,6 +522,18 @@ async fn async_main(cli: Cli) -> Result<()> {
                 eng.backend_name(),
                 t0.elapsed().as_secs_f64() * 1000.0
             );
+            let chat = if raw {
+                None
+            } else {
+                let c = ocak_server::oneshot::chat_prompt(&eng.tokenizer, &eng.cfg.arch, &text, !no_think);
+                if c.is_none() {
+                    eprintln!("ocak: the model has no chat template: the prompt is sent as is");
+                }
+                c
+            };
+            let max_tokens = max_tokens.unwrap_or(if chat.is_some() { usize::MAX } else { 64 });
+            let (prompt, splitter) = chat.map_or((text, None), |c| (c.prompt, Some(c.splitter)));
+            let mut printer = run::Printer::new(splitter);
             let req = GenRequest {
                 prompt: prompt.into(),
                 parse_special: true,
@@ -519,12 +554,11 @@ async fn async_main(cli: Cli) -> Result<()> {
                 thinking: None,
                 images: Vec::new(),
             };
-            let res = eng.generate(&req, |_, piece| {
-                print!("{piece}");
-                let _ = std::io::stdout().flush();
-                true
-            })?;
-            println!();
+            let res = eng.generate(&req, |_, piece| printer.push(piece))?;
+            printer.finish();
+            if !printer.answered && res.finish_reason == ocak_engine::FinishReason::Length {
+                eprintln!("ocak: no answer yet when the limit was reached: raise --max-tokens / --max-ctx, or try --no-think");
+            }
             if res.timings.mtp_drafted > 0 {
                 let rate = 100.0 * res.timings.mtp_accepted as f64 / res.timings.mtp_drafted as f64;
                 eprintln!(

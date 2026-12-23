@@ -10,11 +10,11 @@ experiments are not repeated. Keep it up to date when you try something new: add
 - **HIP runs: check the backend.** A `--backend hip` request loads on Vulkan when the file plus 1.5 GiB does not
   fit in free VRAM, and a finished process's VRAM is returned with a delay, so back-to-back runs of a large model
   can alternate HIP / Vulkan. Check the `Loaded ... on HIP` line (`ci/mtp_lossless.sh` and `count-test` do).
-- **Per-kernel GPU time:** `OCAK_GPU_PROFILE=1 ocak run ...` or `... ocak bench ...` prints a
+- **Per-kernel GPU time:** `OCAK_GPU_PROFILE=1 ocak run --raw ...` or `... ocak bench ...` prints a
   table of pipelines by total GPU time (dispatches are serialized for timing, so per-call numbers
   are exact but the total can exceed wall time when work normally overlaps).
 - **End-to-end:** `ocak bench --prompt-tokens 512 --decode-tokens 64` (prefill / decode tok/s per
-  model), or `ocak run --model M --prompt P --max-tokens 128 --temp 0` (prints prompt / decode
+  model), or `ocak run --raw --model M --prompt P --max-tokens 128 --temp 0` (prints prompt / decode
   tok/s). Run twice: the GPU's clock / thermal state moves results by ~5-10% between runs.
 - **Never benchmark while anything else uses the GPU** (games, video, another `ocak` / llama.cpp
   run): both measurements become garbage. The GPU checks are local now (`ci/gpu_check.sh`,

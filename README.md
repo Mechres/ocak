@@ -173,9 +173,11 @@ ocak assess Qwen3-30B-A3B --ctx 32768
 # Before downloading: reads only the header from Hugging Face
 ocak assess unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
 
-# Generate from the command line (raw prompt, no chat template applied)
-ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf \
-  --prompt "The three laws of thermodynamics are" --max-tokens 96
+# One question, no server: the answer goes to stdout, thinking and speeds to stderr
+ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt "Explain entropy in two sentences."
+# About a file, or piped text; --no-think answers directly, --raw sends the text without the chat format
+ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt-file notes.txt --prompt "Summarize this."
+git log -5 | ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt-file - --prompt "What changed?" --no-think
 
 # Start the server
 ocakd --models-dir ~/models --port 8090

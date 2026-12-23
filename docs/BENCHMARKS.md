@@ -112,5 +112,5 @@ ci/gpu_check.sh --bench                                      # compare with ci/b
 
 The first model of a run starts on a cold GPU clock and can read lower; benchmark one model at a
 time (`--filter`) or repeat. Close other GPU users. For long contexts use
-`ocak run --max-ctx 8192 --prompt "$(cat long.txt)"`, since `ocak bench` uses a 2048-token
+`ocak run --raw --max-ctx 8192 --prompt-file long.txt`, since `ocak bench` uses a 2048-token
 context.
