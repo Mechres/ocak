@@ -7,7 +7,7 @@ use std::time::Duration;
 /// Aimed at per submission; the prediction may be off by a few times before the driver's limit is reached.
 const TARGET_NS: f64 = 400e6;
 /// Shorter target on integrated GPUs driving the desktop compositor directly (keeps Wayland/X11 responsive).
-const TARGET_NS_IGPU: f64 = 80e6;
+const TARGET_NS_IGPU: f64 = 150e6;
 /// A single layer may take this long before the batch itself is cut. Kept high because another batch size can change
 /// the rounding of the results.
 const LAYER_MAX_NS: f64 = 1000e6;
@@ -136,7 +136,7 @@ mod tests {
         disc.record(1, 512, 2048, Duration::from_millis(50));
         igpu.record(1, 512, 2048, Duration::from_millis(50));
         assert!(igpu.layers(512, 2048) < disc.layers(512, 2048));
-        assert_eq!(igpu.layers(512, 2048), 1);
+        assert_eq!(igpu.layers(512, 2048), 3);
         assert_eq!(disc.layers(512, 2048), 8);
     }
 }

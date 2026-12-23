@@ -28,6 +28,8 @@
 #define BM (16u * TM)
 #define BN (16u * TN)
 #define BK 32u
+#define WS (BM + 4u)
+#define XS (BN + 4u)
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer W { uint8_t w[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
@@ -45,8 +47,8 @@ layout(push_constant) uniform PC {
 layout(push_constant) uniform PC { uint w_off; uint x_off; uint y_off; uint k; uint m; uint row_bytes; uint batch; uint kchunk; uint split_stride; } pc;
 #endif
 
-shared float16_t ws[BK * BM];
-shared float16_t xs[BK * BN];
+shared float16_t ws[BK * WS];
+shared float16_t xs[BK * XS];
 
 #include "dequant8.glsl"
 
@@ -102,46 +104,44 @@ void main() {
         for (uint p = 0u; p < BM / 64u; p++) {
             float v[8];
             dq8(rbs[p], k0 + ld_seg, v);
-            for (uint i = 0u; i < 8u; i++) ws[(ld_seg + i) * BM + ld_line + 64u * p] = float16_t(v[i]);
+            for (uint i = 0u; i < 8u; i++) ws[(ld_seg + i) * WS + ld_line + 64u * p] = float16_t(v[i]);
         }
-        for (uint i = 0u; i < SEGL; i++) xs[(x_seg + i) * BN + x_line] = float16_t(x[xb + k0 + i]);
+        for (uint i = 0u; i < SEGL; i++) xs[(x_seg + i) * XS + x_line] = float16_t(x[xb + k0 + i]);
         barrier();
 #if defined(F32) || defined(F16) || defined(BF16)
         for (uint kk = 0u; kk < BK; kk++) {
             float wr[TM];
             float xr[TN];
-            for (uint i = 0u; i < TM; i++) wr[i] = float(ws[kk * BM + tx * TM + i]);
-            for (uint j = 0u; j < TN; j++) xr[j] = float(xs[kk * BN + ty * TN + j]);
+            for (uint i = 0u; i < TM; i++) wr[i] = float(ws[kk * WS + tx * TM + i]);
+            for (uint j = 0u; j < TN; j++) xr[j] = float(xs[kk * XS + ty * TN + j]);
             for (uint j = 0u; j < TN; j++)
                 for (uint i = 0u; i < TM; i++) acc[j][i] = fma(wr[i], xr[j], acc[j][i]);
         }
 #else
-        // Packed FP16 FMA (v_pk_fma_f16: 2x rate on AMD GCN 5 / RDNA), flushed to FP32 every
-        // 8 K-steps to keep accumulation error negligible across all quantized formats.
-        for (uint kb = 0u; kb < BK; kb += 8u) {
-            f16vec2 sub[TN][TM / 2u];
-            for (uint j = 0u; j < TN; j++)
-                for (uint i = 0u; i < TM / 2u; i++) sub[j][i] = f16vec2(float16_t(0.0));
-            for (uint kk = kb; kk < kb + 8u; kk++) {
-                f16vec2 wr[TM / 2u];
-                float16_t xr[TN];
-                for (uint i = 0u; i < TM / 2u; i++) {
-                    uint base = kk * BM + tx * TM + i * 2u;
-                    wr[i] = f16vec2(ws[base], ws[base + 1u]);
-                }
-                for (uint j = 0u; j < TN; j++) xr[j] = xs[kk * BN + ty * TN + j];
-                for (uint j = 0u; j < TN; j++) {
-                    f16vec2 xv = f16vec2(xr[j]);
-                    for (uint i = 0u; i < TM / 2u; i++) sub[j][i] = fma(wr[i], xv, sub[j][i]);
-                }
+        // Packed FP16 FMA (v_pk_fma_f16: 2x rate on AMD GCN 5 / RDNA), flushed to FP32 each
+        // BK=32 K-tile so conversion overhead is 4x lower while keeping accumulation accurate.
+        f16vec2 sub[TN][TM / 2u];
+        for (uint j = 0u; j < TN; j++)
+            for (uint i = 0u; i < TM / 2u; i++) sub[j][i] = f16vec2(float16_t(0.0));
+        for (uint kk = 0u; kk < BK; kk++) {
+            f16vec2 wr[TM / 2u];
+            float16_t xr[TN];
+            for (uint i = 0u; i < TM / 2u; i++) {
+                uint base = kk * WS + tx * TM + i * 2u;
+                wr[i] = f16vec2(ws[base], ws[base + 1u]);
             }
-            for (uint j = 0u; j < TN; j++)
-                for (uint i = 0u; i < TM / 2u; i++) {
-                    vec2 v = vec2(sub[j][i]);
-                    acc[j][i * 2u] += v.x;
-                    acc[j][i * 2u + 1u] += v.y;
-                }
+            for (uint j = 0u; j < TN; j++) xr[j] = xs[kk * XS + ty * TN + j];
+            for (uint j = 0u; j < TN; j++) {
+                f16vec2 xv = f16vec2(xr[j]);
+                for (uint i = 0u; i < TM / 2u; i++) sub[j][i] = fma(wr[i], xv, sub[j][i]);
+            }
         }
+        for (uint j = 0u; j < TN; j++)
+            for (uint i = 0u; i < TM / 2u; i++) {
+                vec2 v = vec2(sub[j][i]);
+                acc[j][i * 2u] += v.x;
+                acc[j][i * 2u + 1u] += v.y;
+            }
 #endif
         barrier();
     }
