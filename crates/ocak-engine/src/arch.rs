@@ -265,6 +265,16 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("qwen35")
     },
     ArchSpec {
+        // SenseNova Loop: the Qwen3.5 layers with a range of them run several times and two residual streams in that
+        // range (`ModelConfig::{layer_src, mhc}`).
+        layout: LayerLayout::DeltaNetHybrid,
+        attn_gate: AttnGateStyle::InterleavedQ,
+        ffn_norm_suffix: "post_attention_norm.weight",
+        supports_mtp_drafter: true,
+        hip_supported: false,
+        ..ArchSpec::base("sensenova_loop")
+    },
+    ArchSpec {
         layout: LayerLayout::DeltaNetHybrid,
         moe: MoeStyle::Softmax,
         attn_gate: AttnGateStyle::InterleavedQ,
@@ -368,6 +378,22 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("bienenelfe1")
     },
     ArchSpec {
+        // Flint 1.1 (40B, 2.5B active): 513-token sliding-window layers with RoPE, NoPE global layers, QK-norm, per-head
+        // attention sinks, 256 sigmoid-routed experts plus a shared one.
+        layout: LayerLayout::PeriodicSwa,
+        moe: MoeStyle::SigmoidShared,
+        nope_global: true,
+        hip_supported: false,
+        moe_vram_reserve_mb: 1024,
+        ..ArchSpec::base("flint")
+    },
+    ArchSpec {
+        // Aion 2.3B / Relic-Y2K 20B: Qwen3 with a sliding window on four of five layers, which have their own RoPE base.
+        layout: LayerLayout::PeriodicSwa,
+        hip_supported: false,
+        ..ArchSpec::base("aion")
+    },
+    ArchSpec {
         // Meta Muse Glimmer (30B, 1.5): dense; 3 sliding-window layers with interleaved RoPE per NoPE global layer,
         // sandwich norms (post-norm eps 1e-8), QK-norm (query norm carries `qk_scale_factor`), elementwise sigmoid
         // output gate, RMS-normed input embeddings, logit multiplier then soft-cap.
@@ -391,6 +417,21 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         custom_exec: true,
         hip_supported: false,
         ..ArchSpec::base("dory2")
+    },
+    ArchSpec {
+        // GigaChat 4 (37B, 4B active) and Raon-1 mini (29B, 4B active): gated delta attention, multi-head latent
+        // attention and routed experts (`delta_mla_exec.rs`).
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        allows_custom_rope_scaling: true,
+        ..ArchSpec::base("gigachat4")
+    },
+    ArchSpec {
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("raon1")
     },
     ArchSpec {
         // NVIDIA Nemotron-H (dense) and Nemotron 3 (MoE): Mamba2 + GQA without positional encoding + squared-ReLU FFN

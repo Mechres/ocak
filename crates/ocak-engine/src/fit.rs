@@ -133,16 +133,17 @@ impl DenseLayout {
         const SYNC: f64 = 150e-6;
         let ffn: u64 = self.ffn.iter().sum();
         let over = (self.fixed + reserve + self.layers.iter().sum::<u64>()).saturating_sub(free);
-        if over == 0 || ffn == 0 || self.ffn.contains(&0) || !n_ff.is_multiple_of(STEP) {
+        if over == 0 || ffn == 0 || self.ffn.contains(&0) {
             return None;
         }
+        // What does not divide by the step stays in VRAM.
         let steps = n_ff / STEP;
-        let host = (over * steps as u64).div_ceil(ffn) as usize;
+        let host = (over * n_ff as u64).div_ceil(ffn * STEP as u64) as usize;
         if host >= steps {
             return None; // not enough even with every FFN in host memory
         }
         // One layer, in seconds; `b` is one step's weights.
-        let b = ffn as f64 / (self.ffn.len() * steps) as f64;
+        let b = (ffn * STEP as u64) as f64 / (self.ffn.len() * n_ff) as f64;
         let (cpu, pcie) = (b / rates.cpu, b / rates.pcie);
         let own = (steps - host) as f64 * b / VRAM_RATE;
         // The GPU takes what it can read while the CPU works on the rest.
@@ -304,8 +305,11 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     let mut notes = Vec::new();
     // These executors place routed experts themselves: VRAM as far as it goes, the rest in host memory behind a VRAM
     // cache of hot experts.
-    let streamed =
-        matches!(backend, BackendKind::Vulkan) && (cfg.arch == "qwen4exp" || cfg.arch == "nemochonk" || cfg.arch.starts_with("nemotron_h"));
+    let streamed = matches!(backend, BackendKind::Vulkan)
+        && (cfg.arch == "qwen4exp"
+            || cfg.arch == "nemochonk"
+            || cfg.arch.starts_with("nemotron_h")
+            || crate::delta_mla_exec::is_delta_mla(&cfg.arch));
     // Where `VkExec` puts a dense model's layers.
     let dense = (matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() && !cfg.spec().custom_exec)
         .then(|| DenseLayout::new(g, &cfg, plan.swa_plan.as_ref(), plan.n_pages));

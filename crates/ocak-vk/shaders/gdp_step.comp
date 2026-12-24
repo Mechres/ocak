@@ -20,6 +20,9 @@ layout(set = 0, binding = 3) readonly buffer DT { float dt_bias[]; };
 layout(set = 0, binding = 4) readonly buffer SA { float ssm_a[]; };
 layout(set = 0, binding = 5) buffer ST { float st[]; };
 layout(set = 0, binding = 6) writeonly buffer O { float o[]; };
+#ifdef VECTOR_DECAY
+layout(set = 0, binding = 7) readonly buffer RD { float rda[]; };
+#endif
 layout(push_constant) uniform PC {
     uint n_heads;
     uint d_state;
@@ -48,6 +51,16 @@ shared float sk[MAX_STEPS][128];
 shared float sv[MAX_STEPS][RPW];
 shared float s_scale[MAX_STEPS + 1u]; // [0] = q_scl, [1..=r_steps] = k_scl[sr]
 shared float s_gb_g;
+#ifdef VECTOR_DECAY
+// Raon-1 (one step, as many key as value heads): `alpha` and `dt_bias` hold a value per head and key dimension, whose
+// decay is exp(decay_min * sigmoid(-ssm_a[h] * (alpha + dt_bias))); the write gate sigmoid(beta + rda) differs from the
+// erase gate sigmoid(beta).
+shared float s_decay[128];
+float softplus(float v) { return max(v, 0.0) + log(1.0 + exp(-abs(v))); }
+#define UNIT(sq) (1.0 / max(sqrt(sq), pc.eps))
+#else
+#define UNIT(sq) inversesqrt(sq + pc.eps)
+#endif
 shared float s_gb_b[MAX_STEPS];
 
 void main() {
@@ -72,7 +85,9 @@ void main() {
         uint i = lane + CL * r;
         s[r] = (i < d) ? st[s_base + i] : 0.0;
     }
+#ifndef VECTOR_DECAY
     float dt_b = dt_bias[h];
+#endif
     float sa_h = ssm_a[h];
     float inv_sqrt_d = inversesqrt(float(d));
 
@@ -82,16 +97,28 @@ void main() {
         // Stage q, all r_steps of k and v, decay g, and all betas in one pass.
         if (tid < d) {
             sq[tid] = qkv[tok_base + K_HEAD * d + tid];
+#ifdef VECTOR_DECAY
+            float g1 = alpha[t * hd_tot + h * d + tid] + dt_bias[h * d + tid];
+            s_decay[tid] = exp(pc.decay_min / (1.0 + exp(sa_h * g1)));
+#endif
             for (uint sr = 0u; sr < r_steps; sr++) {
                 sk[sr][tid] = qkv[tok_base + hd_tot + (sr * K_HEADS + K_HEAD) * d + tid];
             }
         }
         if (tid < RPW && (j0 + tid) < vd) {
+#ifdef VECTOR_DECAY
+            float bh = beta[t * pc.n_heads + h];
+            float ratio = exp(softplus(-bh) - softplus(-(bh + rda[t * pc.n_heads + h])));
+#endif
             uint v_off = tok_base + hd_tot * (1u + r_steps);
             for (uint sr = 0u; sr < r_steps; sr++) {
                 sv[sr][tid] = qkv[v_off + (sr * pc.n_heads + h) * vd + j0 + tid];
+#ifdef VECTOR_DECAY
+                sv[sr][tid] *= ratio;
+#endif
             }
         }
+#ifndef VECTOR_DECAY
         if (tid == 0u) {
             float ab = alpha[t * pc.n_heads + h] + dt_b;
             float sp = (ab > 20.0) ? ab : log(1.0 + exp(ab));
@@ -101,6 +128,7 @@ void main() {
             }
             s_gb_g = exp(g);
         }
+#endif
         if (tid < r_steps) {
             float bv = beta[t * (r_steps * pc.n_heads) + tid * pc.n_heads + h];
             s_gb_b[tid] = 1.0 / (1.0 + exp(-bv));
@@ -116,7 +144,7 @@ void main() {
                 qq += qv * qv;
             }
             qq = subgroupClusteredAdd(qq, CL);
-            if (lane == 0u) s_scale[0] = inversesqrt(qq + pc.eps) * inv_sqrt_d;
+            if (lane == 0u) s_scale[0] = UNIT(qq) * inv_sqrt_d;
         } else if (c <= r_steps) {
             uint sr = c - 1u;
             float kk = 0.0;
@@ -126,12 +154,20 @@ void main() {
                 kk += kv * kv;
             }
             kk = subgroupClusteredAdd(kk, CL);
-            if (lane == 0u) s_scale[c] = inversesqrt(kk + pc.eps);
+            if (lane == 0u) s_scale[c] = UNIT(kk);
         }
         barrier();
 
         float q_scl = s_scale[0];
+#ifdef VECTOR_DECAY
+        float decay = 1.0;
+        for (uint r = 0u; r < MAXR; r++) {
+            uint i = lane + CL * r;
+            if (i < d) s[r] *= s_decay[i];
+        }
+#else
         float decay = s_gb_g;
+#endif
 
         // Householder micro-steps sr = 0 .. r_steps - 1 (zero barriers inside the loop).
         for (uint sr = 0u; sr < r_steps; sr++) {

@@ -224,6 +224,18 @@ Decided against, or not possible here, with the reason:
   Checked against llama.cpp PR #32766 (CPU, Q4_K_M) with `depth-probe`: KL 0.002-0.006 and nearly the same loss at 3 to 6000
   tokens (BF16: 0.0002-0.0006, all top-1 equal), Vulkan against our CPU 0.0006-0.0011. Drafting with one loop (NVIDIA's self-speculation) is not implemented: a
   one-loop token costs 9 ms of the 21 ms of a four-loop one on an RX 6700 XT, which leaves next to nothing to win.
+- **GigaChat 4 (`gigachat4`)** and **Raon-1 (`raon1`)**: `delta_mla_exec.rs` (configuration, CPU reference) and
+  `delta_mla_vk.rs`: DeltaNet layers (`gdp_step_kh`; `gdp_step_vd` with Raon's decay per channel and write gate) and MLA
+  layers on `mla_attn` / `mla_mha_prefill`. `helmert_streams` mixes Raon's four residual streams, `gated_norm` is
+  GigaChat's norm, `glu_limited` both clamped activations. Checked against llama.cpp (CPU, Q4_K_M) with `depth-probe`, 32
+  tokens per depth: GigaChat KL 0.009 / 0.023 / 0.012 at 300 / 1500 / 4000 tokens (top-1 equal on 31-32), Raon 0.003 /
+  0.003 / 0.006; our CPU 0.009 and 0.003 at 300. `delta_mla_cpu_and_vk_match` runs both on small synthetic models. The
+  per-head key projection reads 128 of every 192 query values: its input stride is the key width, not the matrix width.
+- **Flint (`flint`)**, **Aion / Relic-Y2K (`aion`)** and **SenseNova Loop (`sensenova_loop`)**: `ArchSpec` entries on the
+  generic executors. Same check: Loop KL 0.009-0.012, Relic 0.0003-0.001. Loop's two residual streams are `two_streams`.
+  Flint Q4_K_M: 0.01-0.025 at 300 to 700 tokens, but 0.1-0.7 on windows that hold a few unstable tokens (KL above 1 on
+  each of them). Our exact CPU, integer CPU and Vulkan runs disagree with each other by as much on the same tokens, so
+  this looks like its router reacting to rounding; it was not confirmed with a higher-precision file (43 GB in Q8_0).
 - **Nemotron-H (`nemotron_h_moe`, `nemotron_h`)**: `nemotron_h_exec.rs` (CPU reference) and `nemotron_h_vk.rs`
   (Vulkan): Mamba2 layers with `mamba2_conv` (strided xBC input, conv bias) and `mamba2_scan` (one workgroup per head,
   the state in registers, the `D` skip and `silu(z)` gate fused; head_dim <= 64, d_state <= 128), no-RoPE GQA on the

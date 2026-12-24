@@ -51,6 +51,7 @@ enum Kv {
     F32(&'static str, f32),
     Bool(&'static str, bool),
     Ints(&'static str, Vec<i32>),
+    Floats(&'static str, Vec<f32>),
     Strs(&'static str, Vec<String>),
 }
 
@@ -86,6 +87,15 @@ fn write_gguf(path: &std::path::Path, kvs: &[Kv], tensors: &[T]) {
                 push_str(&mut b, k);
                 b.extend_from_slice(&9u32.to_le_bytes());
                 b.extend_from_slice(&5u32.to_le_bytes());
+                b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                for x in v {
+                    b.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Kv::Floats(k, v) => {
+                push_str(&mut b, k);
+                b.extend_from_slice(&9u32.to_le_bytes());
+                b.extend_from_slice(&6u32.to_le_bytes());
                 b.extend_from_slice(&(v.len() as u64).to_le_bytes());
                 for x in v {
                     b.extend_from_slice(&x.to_le_bytes());
@@ -1794,6 +1804,203 @@ fn dory2_bad_metadata_is_refused() {
         assert!(ocak_engine::dory2_vk::Dory2VkExec::new(g, 64).is_err(), "{pattern} {k_heads}");
     }
     let _ = std::fs::remove_file(&path);
+}
+
+/// GigaChat 4 (`gigachat4`) or Raon-1 mini (`raon1`), one dense layer and two with experts, the second one MLA. `heads` is
+/// the head count in the metadata.
+fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
+    let mut r = Rng(0x6167_4C4F_1122_3344);
+    let mut ts = Vec::new();
+    let mut mat = |name: String, dims: &[usize]| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| r.next()).collect(),
+            rotate: false,
+        });
+    };
+    let [d, rank, q_rank, latent, exps, ff, ff_dense] = [128usize, 16, 32, 512, 8, 32, 96];
+    let (hk, v_dim) = if raon { (NH, 128) } else { (NH / 2, 32) };
+    let (kd, vd) = (hk * d, NH * v_dim);
+    let norm = |mat: &mut dyn FnMut(String, &[usize]), name: String, n: usize| {
+        mat(format!("{name}.weight"), &[n]);
+        if !raon {
+            mat(format!("{name}_gate_up.weight"), &[n, rank]);
+            mat(format!("{name}_gate_down.weight"), &[rank, n]);
+        }
+    };
+    mat("token_embd.weight".into(), &[E, V]);
+    mat("output.weight".into(), &[E, V]);
+    norm(&mut mat, "output_norm".into(), E);
+    for l in 0..3 {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        for n in ["attn_norm", "ffn_norm"] {
+            norm(&mut mat, p(n), E);
+        }
+        if raon {
+            for s in ["attn", "ffn"] {
+                mat(p(&format!("hc_{s}_fn.weight")), &[4 * E, 17]);
+                mat(p(&format!("hc_{s}_base.weight")), &[17]);
+                mat(p(&format!("hc_{s}_scale.weight")), &[4]);
+            }
+        } else {
+            for n in ["post_attention_norm", "post_ffw_norm"] {
+                norm(&mut mat, p(n), E);
+            }
+        }
+        if l == 1 {
+            for (n, w) in [("attn_q_a_norm", q_rank), ("attn_kv_a_norm", latent)] {
+                norm(&mut mat, p(n), w);
+            }
+            for (n, dims) in [
+                ("attn_q_a", &[E, q_rank][..]),
+                ("attn_q_b", &[q_rank, NH * 192]),
+                ("attn_kv_a_mqa", &[E, latent + 64]),
+                ("attn_k_b", &[128, latent, NH]),
+                ("attn_v_b", &[latent, 128, NH]),
+                ("attn_gate", &[E, NH * 128]),
+                ("attn_output", &[NH * 128, E]),
+            ] {
+                mat(p(&format!("{n}.weight")), dims);
+            }
+        } else {
+            mat(p("ssm_a"), &[NH]);
+            mat(p("ssm_norm.weight"), &[v_dim]);
+            mat(p("ssm_beta.weight"), &[E, NH]);
+            if raon {
+                for (n, w) in [("q", kd), ("k", kd), ("v", vd)] {
+                    mat(p(&format!("attn_{n}.weight")), &[E, w]);
+                    mat(p(&format!("ssm_conv1d_{n}.weight")), &[4, 1, w]);
+                }
+                mat(p("ssm_f_a.weight"), &[E, rank * 2]);
+                mat(p("ssm_f_b.weight"), &[rank * 2, kd]);
+                mat(p("ssm_rda.weight"), &[E, NH]);
+                mat(p("ssm_dt.bias"), &[kd]);
+                mat(p("ssm_g.weight"), &[E, vd]);
+                mat(p("attn_output.weight"), &[vd, E]);
+            } else {
+                mat(p("attn_qkv.weight"), &[E, 2 * kd + vd]);
+                mat(p("ssm_conv1d.weight"), &[4, 2 * kd + vd]);
+                mat(p("ssm_alpha.weight"), &[E, NH]);
+                mat(p("ssm_dt.bias"), &[NH]);
+                mat(p("attn_gate.weight"), &[E, vd]);
+                mat(p("ssm_out.weight"), &[vd, E]);
+            }
+        }
+        let mut glu = |s: &str, ff: usize, n: &[usize]| {
+            mat(p(&format!("ffn_gate{s}.weight")), &[&[E, ff], n].concat());
+            mat(p(&format!("ffn_up{s}.weight")), &[&[E, ff], n].concat());
+            mat(p(&format!("ffn_down{s}.weight")), &[&[ff, E], n].concat());
+        };
+        if l == 0 {
+            glu("", ff_dense, &[]);
+        } else {
+            glu("_exps", ff, &[exps]);
+            glu("_shexp", ff, &[]);
+            mat(p("ffn_gate_inp.weight"), &[E, exps]);
+            mat(p("exp_probs_b.bias"), &[exps]);
+        }
+    }
+    let mut kvs = if raon {
+        vec![
+            Kv::Str("general.architecture", "raon1".into()),
+            Kv::Ints("raon1.attention.head_count_kv", vec![0, 1, 0]),
+            Kv::F32("raon1.kda.gate_lower_bound", -5.0),
+            Kv::F32("raon1.activation.situ_beta", 0.2),
+            Kv::F32("raon1.activation.situ_linear_beta", 0.1),
+        ]
+    } else {
+        vec![
+            Kv::Str("general.architecture", "gigachat4".into()),
+            Kv::Ints("gigachat4.attention.recurrent_layers", vec![1, 0, 1]),
+            Kv::Floats("gigachat4.swiglu_clamp_exp", vec![0.05; 3]),
+            Kv::F32("gigachat4.expert_weights_scale", 2.5),
+            Kv::F32("gigachat4.rope.freq_base", 100000.0),
+            Kv::F32("gigachat4.rope.scaling.factor", 32.0),
+            Kv::F32("gigachat4.rope.scaling.yarn_log_multiplier", 0.1),
+            Kv::F32("gigachat4.final_logit_softcapping", 0.5),
+        ]
+    };
+    for (k, v) in [
+        ("block_count", 3),
+        ("context_length", 256),
+        ("embedding_length", E as u32),
+        ("feed_forward_length", ff_dense as u32),
+        ("attention.head_count", heads),
+        ("attention.q_lora_rank", q_rank as u32),
+        ("attention.kv_lora_rank", latent as u32),
+        ("attention.key_length_mla", 192),
+        ("attention.value_length_mla", 128),
+        ("rope.dimension_count", 64),
+        ("leading_dense_block_count", 1),
+        ("expert_count", exps as u32),
+        ("expert_used_count", 3),
+        ("expert_shared_count", 1),
+        ("expert_feed_forward_length", ff as u32),
+        ("ssm.conv_kernel", 4),
+        ("ssm.time_step_rank", if raon { 2 * rank as u32 } else { NH as u32 }),
+        ("kda.head_dim", d as u32),
+        ("hyper_connection.count", 4),
+        ("ssm.group_count", hk as u32),
+        ("ssm.state_size", d as u32),
+        ("ssm.inner_size", vd as u32),
+    ] {
+        let k = format!("{}.{k}", if raon { "raon1" } else { "gigachat4" });
+        kvs.push(Kv::U32(k.leak(), v));
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn delta_mla_cpu_and_vk_match() {
+    for raon in [false, true] {
+        let path = std::env::temp_dir().join(format!("ocak-delta-mla-{raon}-{}.gguf", std::process::id()));
+        build_delta_mla(&path, raon, NH as u32);
+        let g = Arc::new(GgufFile::open(&path).unwrap());
+        // Long enough for every kind of prompt batch.
+        let toks: Vec<u32> = (0..104u32).map(|i| (i * 7 + i * i / 5) % V as u32).collect();
+        let out = |logits| Out { logits, hidden: false };
+        let mut cpu = ocak_engine::delta_mla_exec::DeltaMlaCpuExec::new(g.clone(), 128).unwrap();
+        for (i, &t) in toks.iter().enumerate() {
+            cpu.forward(t, i, &[], out(true)).unwrap();
+        }
+        let want = cpu.logits().to_vec();
+        assert!(want.iter().all(|v| v.is_finite()));
+        // These logits are small, so the tolerance follows their size.
+        #[cfg(feature = "vulkan")]
+        let close = |what: &str, got: &[f32]| {
+            let top = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let err = want.iter().zip(got).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            assert!(err <= 0.004 * top, "raon={raon} {what}: {err} of {top}");
+        };
+
+        #[cfg(feature = "vulkan")]
+        if ocak_vk::VkContext::new().is_ok() {
+            let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut vk = ocak_engine::delta_mla_vk::DeltaMlaVkExec::new(g.clone(), 128).unwrap();
+            for (i, &t) in toks.iter().enumerate() {
+                vk.forward(t, i, &[], out(true)).unwrap();
+            }
+            close("VK per token vs CPU", vk.logits());
+            // Batches of 84 (per-head keys), 16 (absorbed) and 4 rows, with the state after the first one restored.
+            vk.reset_recurrent().unwrap();
+            vk.forward_batch(&toks[..84], 0, &[], out(false)).unwrap();
+            let state = vk.export_linear_state().unwrap().unwrap();
+            vk.forward_batch(&toks[..4], 84, &[], out(true)).unwrap();
+            assert!(vk.import_linear_state(&state).unwrap());
+            vk.forward_batch(&toks[84..100], 84, &[], out(false)).unwrap();
+            vk.forward_batch(&toks[100..], 100, &[], out(true)).unwrap();
+            close("VK batched vs CPU", vk.logits());
+        }
+        // Metadata that does not fit the tensors is an error.
+        for heads in [0, 3, 8] {
+            build_delta_mla(&path, raon, heads);
+            let g = Arc::new(GgufFile::open(&path).unwrap());
+            assert!(ocak_engine::delta_mla_exec::DeltaMlaCpuExec::new(g, 64).is_err(), "{raon} {heads}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// LFM2 MoE: short convolutions and attention, a leading dense layer, then sigmoid-routed experts with a selection bias.

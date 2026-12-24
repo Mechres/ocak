@@ -1334,6 +1334,100 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// SenseNova Loop's two residual streams (see `two_streams.comp`): what `flags` (`TWO_STREAMS_*`) says, for `batch`
+    /// rows of width `n`. `router` is the (weight, bias) of the next block's router.
+    #[allow(clippy::too_many_arguments)]
+    pub fn two_streams(
+        &mut self,
+        streams: &Buffer,
+        x: &Buffer,
+        out: &Buffer,
+        coef: &Buffer,
+        router: Option<(&Buffer, &Buffer)>,
+        n: u32,
+        flags: u32,
+        iterations: u32,
+        pre_scale: f32,
+        batch: u32,
+    ) {
+        let (w, b) = router.unwrap_or((out, out));
+        self.dispatch_raw(
+            &self.ctx.pipelines.two_streams,
+            &[streams.buf, x.buf, out.buf, coef.buf, w.buf, b.buf],
+            bytemuck::cast_slice(&[n, flags, iterations, pre_scale.to_bits()]),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// Raon-1's four residual streams (see `helmert_streams.comp`); `flags` as in `two_streams`. `router` is the weight
+    /// and the 17 bias + 4 scale values of the next block's router.
+    #[allow(clippy::too_many_arguments)]
+    pub fn helmert_streams(
+        &mut self,
+        streams: &Buffer,
+        x: &Buffer,
+        out: &Buffer,
+        coef: &Buffer,
+        router: Option<(&Buffer, &Buffer)>,
+        n: u32,
+        flags: u32,
+        eps: f32,
+        magnitude: f32,
+        batch: u32,
+    ) {
+        let (w, b) = router.unwrap_or((out, out));
+        self.dispatch_raw(
+            &self.ctx.pipelines.helmert_streams,
+            &[streams.buf, x.buf, out.buf, coef.buf, w.buf, b.buf],
+            bytemuck::cast_slice(&[n, flags, eps.to_bits(), magnitude.to_bits()]),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// GigaChat 4's gated RMS norm (`gated_norm.comp`) of `batch` rows of `x` from `row0` on, each the first `n` of
+    /// `stride` values. `norm` is the weight, the gate's up `[16][n]` and down `[n][16]` matrix. `add`: add the result to
+    /// `out` instead of storing it. Rows of `out` have the stride of `x`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_norm(
+        &mut self,
+        x: &Buffer,
+        [w, up, down]: [&Buffer; 3],
+        out: &Buffer,
+        (n, stride): (u32, u32),
+        row0: u32,
+        add: bool,
+        eps: f32,
+        mul: f32,
+        batch: u32,
+    ) {
+        self.dispatch_raw(
+            &self.ctx.pipelines.gated_norm,
+            &[x.buf, w.buf, up.buf, down.buf, out.buf],
+            bytemuck::cast_slice(&[n, stride, stride, row0, add as u32, eps.to_bits(), mul.to_bits()]),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// `out = act(gate, up)` over `n` values: SiTU with the bounds `a` and `lin`, or, for `lin == 0`, SwiGLU of inputs
+    /// clamped to `a` (`glu_limited.comp`).
+    pub fn glu_limited(&mut self, gate: &Buffer, up: &Buffer, out: &Buffer, n: u32, a: f32, lin: f32) {
+        let groups = n.div_ceil(256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.glu_limited,
+            &[gate.buf, up.buf, out.buf],
+            bytemuck::cast_slice(&[n, a.to_bits(), lin.to_bits()]),
+            groups.min(65535),
+            groups.div_ceil(65535),
+            1,
+        );
+    }
+
     /// `mixed[d] = mean_s xn[s][d] * sigmoid(gate[s][d])` over `hc` streams of `n` values.
     pub fn hc_gate_mix(&mut self, xn: &Buffer, gate: &Buffer, mixed: &Buffer, n: u32, hc: u32) {
         self.hc_gate_mix_batch(xn, gate, mixed, n, hc, 1);
@@ -2159,6 +2253,30 @@ impl<'a> Recorder<'a> {
         self.dispatch_raw(
             &self.ctx.pipelines.gdp_step_kh,
             &[qkv.buf, alpha.buf, beta.buf, dt_bias.buf, ssm_a.buf, state.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            (n_heads * v_dim).div_ceil(32),
+            1,
+            1,
+        );
+    }
+
+    /// `gdp_step` for Raon-1: one step, a decay per key dimension from `alpha` and `dt_bias` (`[n_heads][d_state]`) down to
+    /// `exp(lower)`, and a write gate of its own (`rda`). `qkv` rows hold q, k `[n_heads][d_state]`, v `[n_heads][v_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_step_vector_decay(
+        &mut self,
+        [qkv, alpha, beta, dt_bias, ssm_a, state, out, rda]: [&Buffer; 8],
+        [n_heads, d_state, v_dim]: [u32; 3],
+        eps: f32,
+        lower: f32,
+        row0: u32,
+        batch: u32,
+    ) {
+        assert!(d_state <= 128 && v_dim.is_multiple_of(32), "gdp_step sizes");
+        let pc = [n_heads, d_state, v_dim, 1, eps.to_bits(), lower.to_bits(), batch, row0];
+        self.dispatch_raw(
+            &self.ctx.pipelines.gdp_step_vd,
+            &[qkv.buf, alpha.buf, beta.buf, dt_bias.buf, ssm_a.buf, state.buf, out.buf, rda.buf],
             bytemuck::cast_slice(&pc),
             (n_heads * v_dim).div_ceil(32),
             1,

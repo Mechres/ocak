@@ -518,6 +518,8 @@ pub struct JinjaTemplate {
     /// OpenAI Harmony (gpt-oss): `reasoning_effort` is low / medium / high, and messages use
     /// `<|start|>assistant<|channel|>analysis|final|commentary<|message|>...<|end|>`.
     harmony: bool,
+    /// GigaChat 4: thinking is switched by `reasoning`.
+    giga: bool,
     bos: String,
     eos: String,
 }
@@ -643,7 +645,12 @@ impl JinjaTemplate {
             Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, msg))
         });
         // `| trim` must see through the literal fence around message content (Gemma and others trim it).
-        env.add_filter("trim", |v: String| -> String { trim_fenced(&v) });
+        env.add_filter("trim", |v: String, chars: Option<String>| -> String {
+            match chars {
+                Some(c) => v.trim_matches(|x| c.contains(x)).to_string(),
+                None => trim_fenced(&v),
+            }
+        });
         env.add_function("strftime_now", |fmt: String| strftime_now(&fmt));
         // Python Jinja: `none is iterable` is false (minijinja iterates none as empty), so a template's
         // `tools is iterable and tools | length > 0` (Nemotron 3) does not reach `length` on none.
@@ -673,6 +680,7 @@ impl JinjaTemplate {
             env,
             splits_on_think: source.contains("split('</think>')") || source.contains("split(\"</think>\")"),
             muse: source.contains("reasoning_effort_map") && source.contains("<|start|>assistant to="),
+            giga: source.contains("｜GCML｜"),
             harmony: source.contains("<|channel|>analysis<|message|>") && source.contains("<|channel|>final<|message|>"),
             bos: bos.to_string(),
             eos: eos.to_string(),
@@ -764,6 +772,12 @@ impl JinjaTemplate {
             (_, true, Some("xhigh")) => (Some("high"), None),
             (_, true, Some(e)) if !matches!(e, "low" | "medium" | "high") => (None, None),
             (_, _, e) => (e, None),
+        };
+        // GigaChat 4's name for the switch.
+        let base = if self.giga {
+            minijinja::context! { reasoning => enable_thinking && reasoning_effort != Some("off"), ..base }
+        } else {
+            base
         };
         let base = match reasoning_effort {
             Some(effort) => minijinja::context! { reasoning_effort => effort, ..base },
@@ -925,7 +939,9 @@ pub fn resolve_template(
     // template reproduces its prompts.
     // Nemotron 3 (`truncate_history_thinking`): ChatML-shaped too, but its generation prompt opens `<think>\n` (or an
     // empty `<think></think>` without thinking), it always renders a system turn, and tools use its own XML layout.
-    let own_template = chat_template.is_some_and(|t| t.contains("Reasoning effort is set to") || t.contains("truncate_history_thinking"));
+    // Relic-Y2K (`xml_enc`): lists its tools as XML instead of JSON, and has no switch for thinking.
+    const OWN: [&str; 3] = ["Reasoning effort is set to", "truncate_history_thinking", "macro xml_enc("];
+    let own_template = chat_template.is_some_and(|t| OWN.iter().any(|m| t.contains(m)));
     if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
         return (fam, None);
     }
@@ -993,9 +1009,10 @@ pub fn render_resolved_effort(
     reasoning_effort: Option<&str>,
 ) -> String {
     if let (TemplateFamily::Jinja, Some(t)) = (fam, jinja) {
-        if let Ok(s) = t.render_with(messages, add_generation_prompt, enable_thinking, reasoning_effort) {
-            return s;
-        }
+        let why = match t.render_with(messages, add_generation_prompt, enable_thinking, reasoning_effort) {
+            Ok(s) => return s,
+            Err(e) => e,
+        };
         if messages.first().is_some_and(|m| m.role == "system" || m.role == "developer") {
             let mut merged: Vec<ChatMessage> = messages[1..].to_vec();
             match merged.iter_mut().find(|m| m.role == "user") {
@@ -1013,7 +1030,7 @@ pub fn render_resolved_effort(
                 return s;
             }
         }
-        eprintln!("ocak: chat template render failed; using raw layout");
+        eprintln!("ocak: chat template render failed ({why}); using raw layout");
         return render(TemplateFamily::Raw, messages, add_generation_prompt, enable_thinking);
     }
     render(fam, messages, add_generation_prompt, enable_thinking)
@@ -1022,6 +1039,13 @@ pub fn render_resolved_effort(
 #[cfg(test)]
 mod think_tests {
     use super::opens_think_on_request;
+
+    #[test]
+    fn trim_takes_characters() {
+        let t = super::JinjaTemplate::new("{{ '--a -' | trim('-') }}|{{ '  b ' | trim }}|{{ messages[0].content }}", "", "").unwrap();
+        let m = [super::ChatMessage::new("user", "x")];
+        assert!(t.render(&m, true, true).unwrap().starts_with("a |b|"));
+    }
 
     #[test]
     fn detects_explicit_think_templates() {

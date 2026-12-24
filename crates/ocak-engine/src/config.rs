@@ -156,6 +156,10 @@ pub struct ModelConfig {
     pub n_layer: usize,
     /// Number of distinct physical layer blocks in the GGUF (equals `n_layer` except for looped transformers like `nanbeige`).
     pub n_layer_phys: usize,
+    /// The `blk.N` whose tensors each layer uses: its own except for the later visits of looped layers.
+    pub layer_src: Vec<usize>,
+    /// SenseNova Loop's two residual streams.
+    pub mhc: Option<TwoStreams>,
     /// Nanbeige looped transformer: skip the inter-loop `output_norm` between loop passes when true.
     pub skip_loop_final_norm: bool,
     pub n_kv_layers: usize,
@@ -225,11 +229,80 @@ pub fn is_native_arch(arch: &str) -> bool {
     arch_spec(arch).is_some()
 }
 
+/// SenseNova Loop: in the layers `start..end` (`blk` numbers) the residual stream is two streams `a`, `b`. Before the
+/// attention and before the FFN a router reads both and gives the block's input `a * i0 + b * i1`; afterwards
+/// `[a, b] = mix * [a, b] + [p0, p1] * out`, where the 2x2 `mix` is made doubly stochastic by `iterations` Sinkhorn
+/// steps. Both streams start as copies of the single one and end as their mean.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TwoStreams {
+    pub start: usize,
+    pub end: usize,
+    pub iterations: u32,
+    pub pre_scale: f32,
+    pub fixed_identity: bool,
+}
+
+impl TwoStreams {
+    /// The tensor block of every layer, and the stream settings.
+    fn from_gguf(g: &GgufFile, arch: &str, n_layer: usize) -> Result<(Vec<usize>, Self), EngineError> {
+        let req = |s: &str| {
+            g.arch_u64(s)
+                .map(|v| v as usize)
+                .ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")))
+        };
+        let (l0, l1, count) = (req("loop.start")?, req("loop.end")?, req("loop.count")?);
+        let (start, end) = (req("hyper_connection.start")?, req("hyper_connection.end")?);
+        let iterations = req("hyper_connection.sinkhorn_iterations")?;
+        let pre_scale = g.arch_f64("hyper_connection.pre_scale").unwrap_or(1.0) as f32;
+        let extra = l1.checked_sub(l0).and_then(|w| w.checked_mul(count.checked_sub(1)?));
+        let ok = l0 < l1
+            && l1 <= n_layer
+            && extra.is_some_and(|e| e <= n_layer - l1)
+            && l0 <= start
+            && 0 < start
+            && start < end
+            && end <= l1
+            && req("hyper_connection.count")? == 2
+            && (1..=20).contains(&iterations)
+            && pre_scale.is_finite()
+            && pre_scale > 0.0;
+        if !ok {
+            return Err(EngineError::Unsupported(format!("{arch} loop or hyper-connection layout")));
+        }
+        let src: Vec<usize> = (0..n_layer)
+            .map(|i| {
+                if (l0..l0 + (l1 - l0) * count).contains(&i) {
+                    l0 + (i - l0) % (l1 - l0)
+                } else {
+                    i
+                }
+            })
+            .collect();
+        // The mean of the streams is taken where another layer follows.
+        if src.last().is_none_or(|l| (start..end).contains(l)) {
+            return Err(EngineError::Unsupported(format!("{arch}: two streams in the last layer")));
+        }
+        let streams = Self {
+            start,
+            end,
+            iterations: iterations as u32,
+            pre_scale,
+            fixed_identity: g.get_bool(&format!("{arch}.hyper_connection.fixed_identity")).unwrap_or(false),
+        };
+        Ok((src, streams))
+    }
+}
+
 impl ModelConfig {
     /// Static architecture specification from `arch::ARCH_SPECS`.
     #[inline]
     pub fn spec(&self) -> &'static ArchSpec {
         arch_spec(&self.arch).expect("ModelConfig constructed for known native arch")
+    }
+    /// Whether layer `il` works on two residual streams, and whether they start there (see `TwoStreams`).
+    pub fn two_streams(&self, il: usize) -> Option<(&TwoStreams, bool)> {
+        let (m, src) = (self.mhc.as_ref()?, *self.layer_src.get(il)?);
+        (m.start..m.end).contains(&src).then_some((m, src == m.start))
     }
     /// Whether an inter-loop RMSNorm with `output_norm` runs after logical layer `il` (`nanbeige`).
     #[inline]
@@ -394,6 +467,12 @@ impl ModelConfig {
         if n_layer > 1 << 16 {
             return Err(EngineError::Unsupported(format!("{arch}.num_loops {num_loops}")));
         }
+        let (layer_src, mhc) = if arch == "sensenova_loop" {
+            let (src, mhc) = TwoStreams::from_gguf(g, &arch, n_layer)?;
+            (src, Some(mhc))
+        } else {
+            ((0..n_layer).map(|i| i % n_layer_phys.max(1)).collect(), None)
+        };
         let skip_loop_final_norm = spec.looped && g.get_bool(&format!("{arch}.skip_loop_final_norm")).unwrap_or(false);
         let n_head = g
             .arch_u64("attention.head_count")
@@ -520,13 +599,17 @@ impl ModelConfig {
                 }
             }
             LayerLayout::DeltaNetHybrid => {
+                let recurrent = g.ints(&format!("{arch}.attention.recurrent_layers"));
                 let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
                 let k_conv = g.arch_u64("ssm.conv_kernel").unwrap_or(4) as usize;
                 let state_dim = g.arch_u64("ssm.state_size").unwrap_or(128) as usize;
                 let n_k_heads = g.arch_u64("ssm.group_count").unwrap_or(16) as usize;
                 let n_v_heads = g.arch_u64("ssm.time_step_rank").unwrap_or(32) as usize;
                 for i in 0..n_layer {
-                    let is_full = (i + 1) % interval == 0;
+                    let is_full = match recurrent.and_then(|r| r.get(i)) {
+                        Some(&r) => r == 0,
+                        None => (i + 1) % interval == 0,
+                    };
                     if is_full {
                         n_head_kv_max = n_head_kv_max.max(kv_scalar);
                         layer_kinds.push(LayerKind::FullAttn {
@@ -540,7 +623,7 @@ impl ModelConfig {
                             kv_layer_idx: n_kv_layers,
                             sliding_window: 0,
                             rope_base: rope_base_main,
-                            use_rope_factors: false,
+                            use_rope_factors: rope_yarn_factors.is_some(),
                             head_gate: false,
                             attn_gate: false,
                         });
@@ -820,6 +903,8 @@ impl ModelConfig {
         let mut cfg = ModelConfig {
             n_layer,
             n_layer_phys,
+            layer_src,
+            mhc,
             skip_loop_final_norm,
             n_kv_layers: n_kv_layers.max(1),
             n_embd,

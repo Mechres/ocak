@@ -66,6 +66,10 @@ fn main() {
         "gated_rms_norm_sig",
         "hc_lo",
         "hc_gate_mix",
+        "two_streams",
+        "helmert_streams",
+        "gated_norm",
+        "glu_limited",
         "hc_gate_mix_quant",
         "hc_combine",
         "hc_combine4",
@@ -453,6 +457,7 @@ fn main() {
         ("ssm_conv_silu_d3", "shaders/ssm_conv_silu.comp", &["-DDCONV3"]),
         ("ssm_conv_silu_sec", "shaders/ssm_conv_silu.comp", &["-DSECTION"]),
         ("gdp_step_kh", "shaders/gdp_step.comp", &["-DKEY_HEADS"]),
+        ("gdp_step_vd", "shaders/gdp_step.comp", &["-DVECTOR_DECAY"]),
     ];
     for (name, src, defs) in variants {
         println!("cargo:rerun-if-changed={src}");

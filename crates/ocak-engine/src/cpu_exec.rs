@@ -73,6 +73,8 @@ struct Layer {
     ffn_norm: Vec<f32>,
     post_attn_norm: Option<Vec<f32>>,
     post_ffw_norm: Option<Vec<f32>>,
+    /// Two-stream routers (weight, bias) before the attention and before the FFN (`TwoStreams`).
+    routers: Option<[(Vec<f32>, Vec<f32>); 2]>,
     mixer: CpuMixer,
     /// Dense FFN matrices, or the stacked expert tensors (`[k, m, n_expert]`) of a routed-experts layer.
     gate: TensorInfo,
@@ -186,7 +188,7 @@ impl CpuExec {
     pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize) -> Result<Self, EngineError> {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
-            let phys = i % cfg.n_layer_phys.max(1);
+            let phys = cfg.layer_src[i];
             let p = |s: &str| format!("blk.{phys}.{s}");
             let mixer = match kind {
                 LayerKind::FullAttn {
@@ -317,6 +319,18 @@ impl CpuExec {
                 },
                 post_ffw_norm: if cfg.has_post_norms {
                     Some(f32t(&g, &p("post_ffw_norm.weight"))?)
+                } else {
+                    None
+                },
+                routers: if cfg.two_streams(i).is_some() {
+                    let r = |s: &str| -> Result<_, EngineError> {
+                        let (w, b) = (f32t(&g, &p(&format!("{s}.weight")))?, f32t(&g, &p(&format!("{s}.bias")))?);
+                        if b.len() < 4 || w.len() != b.len() * 2 * cfg.n_embd {
+                            return Err(EngineError::Unsupported(p(&format!("{s} has the wrong size"))));
+                        }
+                        Ok((w, b))
+                    };
+                    Some([r("hc_attn_fn")?, r("hc_ffn_fn")?])
                 } else {
                     None
                 },
@@ -623,7 +637,17 @@ impl CpuExec {
         let mut up_ff = vec![0f32; c.n_ff];
         let mut act_ff = vec![0f32; c.n_ff];
 
+        // The two residual streams (`TwoStreams`) and the router's coefficients for the block being run.
+        let mut streams = Vec::new();
+        let mut route = [0f32; 6];
+
         for li in layers {
+            if let (Some((m, first)), Some([(w, b), _])) = (c.two_streams(li), &self.layers[li].routers) {
+                if first {
+                    streams = [&x[..], &x[..]].concat();
+                }
+                route = ops::two_stream_route(&streams, w, b, m.iterations, m.pre_scale, &mut x);
+            }
             if c.pre_norms {
                 ops::rms_norm(&x, &self.layers[li].attn_norm, &mut xn, c.eps);
             } else {
@@ -841,7 +865,12 @@ impl CpuExec {
                 let tmp = o.clone();
                 ops::rms_norm(&tmp, pan, &mut o, c.post_eps);
             }
-            ops::add(&mut x, &o);
+            if let (Some((m, _)), Some([_, (w, b)])) = (c.two_streams(li), &self.layers[li].routers) {
+                ops::two_stream_merge(&mut streams, &o, &route);
+                route = ops::two_stream_route(&streams, w, b, m.iterations, m.pre_scale, &mut x);
+            } else {
+                ops::add(&mut x, &o);
+            }
             if c.pre_norms {
                 ops::rms_norm(&x, &self.layers[li].ffn_norm, &mut xn, c.eps);
             } else {
@@ -869,7 +898,13 @@ impl CpuExec {
                 let tmp = o.clone();
                 ops::rms_norm(&tmp, pfn, &mut o, c.post_eps);
             }
-            ops::add(&mut x, &o);
+            if self.layers[li].routers.is_some() {
+                ops::two_stream_merge(&mut streams, &o, &route);
+                let (a, b) = streams.split_at(c.n_embd);
+                x.iter_mut().zip(a.iter().zip(b)).for_each(|(x, (a, b))| *x = 0.5 * (a + b));
+            } else {
+                ops::add(&mut x, &o);
+            }
             if let Some(ds) = image.and_then(|(_, d)| d.get(li)) {
                 ops::add(&mut x, ds);
             }
@@ -1141,9 +1176,19 @@ impl CpuExec {
         let mut gate_ff = vec![0f32; n * ff];
         let mut up_ff = vec![0f32; n * ff];
         let mut act_ff = vec![0f32; n * ff];
+        let mut streams = vec![0f32; if c.mhc.is_some() { n * 2 * e } else { 0 }];
+        let mut routes = vec![[0f32; 6]; n];
         for li in 0..c.n_layer {
             for t in 0..n {
-                let (xt, nt) = (&x[t * e..(t + 1) * e], &mut xn[t * e..(t + 1) * e]);
+                let (xt, nt) = (&mut x[t * e..(t + 1) * e], &mut xn[t * e..(t + 1) * e]);
+                if let (Some((m, first)), Some([(w, b), _])) = (c.two_streams(li), &self.layers[li].routers) {
+                    let st = &mut streams[t * 2 * e..(t + 1) * 2 * e];
+                    if first {
+                        st[..e].copy_from_slice(xt);
+                        st[e..].copy_from_slice(xt);
+                    }
+                    routes[t] = ops::two_stream_route(st, w, b, m.iterations, m.pre_scale, xt);
+                }
                 if c.pre_norms {
                     ops::rms_norm(xt, &self.layers[li].attn_norm, nt, c.eps);
                 } else {
@@ -1404,7 +1449,13 @@ impl CpuExec {
                     ops::rms_norm(&tmp, pan, ot, c.post_eps);
                 }
                 let xt = &mut x[t * e..(t + 1) * e];
-                ops::add(xt, ot);
+                if let (Some((m, _)), Some([_, (w, b)])) = (c.two_streams(li), &layer.routers) {
+                    let st = &mut streams[t * 2 * e..(t + 1) * 2 * e];
+                    ops::two_stream_merge(st, ot, &routes[t]);
+                    routes[t] = ops::two_stream_route(st, w, b, m.iterations, m.pre_scale, xt);
+                } else {
+                    ops::add(xt, ot);
+                }
                 let nt = &mut xn[t * e..(t + 1) * e];
                 if c.pre_norms {
                     ops::rms_norm(xt, &layer.ffn_norm, nt, c.eps);
@@ -1451,7 +1502,14 @@ impl CpuExec {
                     ops::rms_norm(&tmp, pfn, ot, c.post_eps);
                 }
                 let xt = &mut x[t * e..(t + 1) * e];
-                ops::add(xt, ot);
+                if layer.routers.is_some() {
+                    let st = &mut streams[t * 2 * e..(t + 1) * 2 * e];
+                    ops::two_stream_merge(st, ot, &routes[t]);
+                    let (a, b) = st.split_at(e);
+                    xt.iter_mut().zip(a.iter().zip(b)).for_each(|(x, (a, b))| *x = 0.5 * (a + b));
+                } else {
+                    ops::add(xt, ot);
+                }
                 if sc != 1.0 {
                     xt.iter_mut().for_each(|v| *v *= sc);
                 }

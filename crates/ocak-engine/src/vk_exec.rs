@@ -443,6 +443,8 @@ struct VkLayer {
     ffn_norm: Buffer,
     post_attn_norm: Option<Buffer>,
     post_ffw_norm: Option<Buffer>,
+    /// Two-stream routers (weight, bias) before the attention and before the FFN (`TwoStreams`).
+    routers: Option<[(Buffer, Buffer); 2]>,
     mixer: VkMixer,
     gate: WeightBuf,
     up: WeightBuf,
@@ -593,6 +595,9 @@ pub struct VkExec {
     max_pages: usize,
     x: Buffer,
     xn: Buffer,
+    /// The two residual streams `[row][2][n_embd]` and the router's coefficients `[row][8]` (`TwoStreams`).
+    streams: Buffer,
+    stream_coef: Buffer,
     qg: Buffer,
     q: Buffer,
     q_gate: Buffer,
@@ -919,6 +924,12 @@ fn qk_norm_dims(c: &ModelConfig, n_heads: u32, head_dim: u32) -> (u32, u32) {
     }
 }
 
+/// What `Recorder::two_streams` does, in this order.
+const STREAMS_MERGE: u32 = 1;
+const STREAMS_START: u32 = 2;
+const STREAMS_ROUTE: u32 = 4;
+const STREAMS_MEAN: u32 = 8;
+
 /// Pre-attention / pre-FFN norm: `out = rms_norm(x) * w`, or a plain copy for OLMo 2, whose sub-layers read the
 /// raw residual stream. `batch` consecutive rows of `n` floats.
 fn pre_norm(rec: &mut Recorder<'_>, c: &ModelConfig, x: &Buffer, x_off: u64, w: &Buffer, out: &Buffer, out_off: u64, n: u32, batch: u32) {
@@ -1133,62 +1144,51 @@ impl VkExec {
             first
         };
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
-            if i >= cfg.n_layer_phys {
-                let phys_i = i % cfg.n_layer_phys;
-                let phys = &layers[phys_i];
-                let p = |s: &str| format!("blk.{phys_i}.{s}");
-                let LayerKind::FullAttn { kv_layer_idx, .. } = kind else {
-                    return Err(EngineError::Unsupported("looped non-attention layer".into()));
+            let src = cfg.layer_src[i];
+            let routers = if cfg.two_streams(i).is_some() {
+                let r = |s: &str| -> Result<_, EngineError> {
+                    let (w, b) = (format!("blk.{src}.{s}.weight"), format!("blk.{src}.{s}.bias"));
+                    let rows = if cfg.mhc.as_ref().is_some_and(|m| m.fixed_identity) { 4 } else { 8 };
+                    if req_tensor(&g, &w)?.n_elems() != (rows * 2 * cfg.n_embd) as u64 || req_tensor(&g, &b)?.n_elems() != rows as u64 {
+                        return Err(EngineError::Unsupported(format!("{w} has the wrong size")));
+                    }
+                    Ok((upload_f32(&ctx, &g, &w)?, upload_f32(&ctx, &g, &b)?))
                 };
-                let VkMixer::FullAttn {
-                    wq,
-                    wk,
-                    wv,
-                    wo,
-                    bq,
-                    bk,
-                    bv,
-                    q_norm,
-                    k_norm,
-                    gated_q,
-                    n_head_kv,
-                    head_dim,
-                    n_head,
-                    n_rot,
-                    writes_kv,
-                    sliding_window,
-                    rope_base,
-                    use_rope_factors,
-                    head_gate_w,
-                    attn_gate_w,
-                    ..
-                } = &phys.mixer
-                else {
-                    return Err(EngineError::Unsupported("looped non-attention mixer".into()));
-                };
-                layers.push(VkLayer {
-                    cpu_ffn: None,
-                    attn_norm: if cfg.pre_norms {
-                        upload_f32(&ctx, &g, &p("attn_norm.weight"))?
-                    } else {
-                        mk(1)?
-                    },
-                    ffn_norm: if cfg.pre_norms {
-                        upload_f32(&ctx, &g, &p(&cfg.ffn_norm_suffix))?
-                    } else {
-                        mk(1)?
-                    },
-                    post_attn_norm: if cfg.has_post_norms {
-                        Some(upload_f32(&ctx, &g, &p("post_attention_norm.weight"))?)
-                    } else {
-                        None
-                    },
-                    post_ffw_norm: if cfg.has_post_norms {
-                        Some(upload_f32(&ctx, &g, &p("post_ffw_norm.weight"))?)
-                    } else {
-                        None
-                    },
-                    mixer: VkMixer::FullAttn {
+                Some([r("hc_attn_fn")?, r("hc_ffn_fn")?])
+            } else {
+                None
+            };
+            if src != i {
+                // A later visit of a looped layer: the same weights, its own KV cache or recurrent state.
+                let phys: &VkLayer = &layers[src];
+                let p = |s: &str| format!("blk.{src}.{s}");
+                let mixer = match (kind, &phys.mixer) {
+                    (
+                        LayerKind::FullAttn { kv_layer_idx, .. },
+                        VkMixer::FullAttn {
+                            wq,
+                            wk,
+                            wv,
+                            wo,
+                            bq,
+                            bk,
+                            bv,
+                            q_norm,
+                            k_norm,
+                            gated_q,
+                            n_head_kv,
+                            head_dim,
+                            n_head,
+                            n_rot,
+                            writes_kv,
+                            sliding_window,
+                            rope_base,
+                            use_rope_factors,
+                            head_gate_w,
+                            attn_gate_w,
+                            ..
+                        },
+                    ) => VkMixer::FullAttn {
                         wq: wq.clone(),
                         wk: wk.clone(),
                         wv: wv.clone(),
@@ -1233,6 +1233,76 @@ impl VkExec {
                         head_gate_w: head_gate_w.clone(),
                         attn_gate_w: attn_gate_w.clone(),
                     },
+                    (
+                        LayerKind::DeltaNet { .. },
+                        VkMixer::DeltaNet {
+                            wqkv,
+                            wgate,
+                            walpha,
+                            wbeta,
+                            wout,
+                            conv_state,
+                            ssm_state,
+                            n_k_heads,
+                            n_v_heads,
+                            state_dim,
+                            k_conv,
+                            conv_ch,
+                            ..
+                        },
+                    ) => {
+                        let state = |like: &Buffer| -> Result<Buffer, EngineError> {
+                            let b = ctx
+                                .create_device_buffer(like.size())
+                                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                            ctx.zero_buffer(&b).map_err(|e| EngineError::Backend(e.to_string()))?;
+                            Ok(b)
+                        };
+                        VkMixer::DeltaNet {
+                            wqkv: wqkv.clone(),
+                            wgate: wgate.clone(),
+                            walpha: walpha.clone(),
+                            wbeta: wbeta.clone(),
+                            wout: wout.clone(),
+                            conv_w: upload_f32(&ctx, &g, &p("ssm_conv1d.weight"))?,
+                            dt_bias: upload_f32(&ctx, &g, &p("ssm_dt.bias"))?,
+                            ssm_a: upload_f32(&ctx, &g, &p("ssm_a"))?,
+                            ssm_norm: upload_f32(&ctx, &g, &p("ssm_norm.weight"))?,
+                            conv_state: state(conv_state)?,
+                            ssm_state: state(ssm_state)?,
+                            n_k_heads: *n_k_heads,
+                            n_v_heads: *n_v_heads,
+                            state_dim: *state_dim,
+                            k_conv: *k_conv,
+                            conv_ch: *conv_ch,
+                        }
+                    }
+                    _ => return Err(EngineError::Unsupported("looped layer kind".into())),
+                };
+                layers.push(VkLayer {
+                    cpu_ffn: None,
+                    attn_norm: if cfg.pre_norms {
+                        upload_f32(&ctx, &g, &p("attn_norm.weight"))?
+                    } else {
+                        mk(1)?
+                    },
+                    ffn_norm: if cfg.pre_norms {
+                        upload_f32(&ctx, &g, &p(&cfg.ffn_norm_suffix))?
+                    } else {
+                        mk(1)?
+                    },
+                    post_attn_norm: if cfg.has_post_norms {
+                        Some(upload_f32(&ctx, &g, &p("post_attention_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                    post_ffw_norm: if cfg.has_post_norms {
+                        Some(upload_f32(&ctx, &g, &p("post_ffw_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                    routers,
+                    mixer,
                     gate: phys.gate.clone(),
                     up: phys.up.clone(),
                     down: phys.down.clone(),
@@ -1289,7 +1359,10 @@ impl VkExec {
                         bk: b("attn_k.bias")?,
                         bv: b("attn_v.bias")?,
                         bo: b("attn_output.bias")?,
-                        attn_sinks: b("attn_sinks.weight")?,
+                        attn_sinks: g
+                            .tensor(&p("attn_sinks.weight"))
+                            .map(|_| upload_f32(&ctx, &g, &p("attn_sinks.weight")))
+                            .transpose()?,
                         q_norm: if qk_norm {
                             // A non-default attention scale is folded into the query norm (see `ModelConfig::attn_scale`).
                             let mult = cfg.attn_scale.map_or(1.0, |sc| sc * (head_dim as f32).sqrt());
@@ -1534,6 +1607,7 @@ impl VkExec {
                 )
             };
             layers.push(VkLayer {
+                routers,
                 cpu_ffn,
                 // OLMo 2 has no pre-norms: placeholder buffers keep the layer struct uniform.
                 attn_norm: if cfg.pre_norms {
@@ -1794,6 +1868,8 @@ impl VkExec {
             max_pages: (n_pages * 8).max(64),
             x: mk(pb * cfg.n_embd)?,
             xn: mk(pb * cfg.n_embd)?,
+            streams: mk(if cfg.mhc.is_some() { pb * 2 * cfg.n_embd } else { 1 })?,
+            stream_coef: mk(if cfg.mhc.is_some() { pb * 8 } else { 1 })?,
             qg: mk(pb * 2 * qd)?,
             q: mk(pb * qd)?,
             q_gate: mk(pb * qd)?,
@@ -3872,6 +3948,55 @@ impl VkExec {
         self.layers[li].cpu_ffn.as_ref().expect("CPU FFN layer").run(&self.cfg, io);
     }
 
+    /// Two residual streams (`TwoStreams`): `flags` for `batch` rows, with the router of the next block.
+    fn record_streams(&self, rec: &mut Recorder<'_>, router: Option<&(Buffer, Buffer)>, flags: u32, batch: u32) {
+        let Some(m) = &self.cfg.mhc else { return };
+        let it = if m.fixed_identity { 0 } else { m.iterations };
+        let router = router.map(|(w, b)| (w, b));
+        let ne = self.cfg.n_embd as u32;
+        rec.two_streams(
+            &self.streams,
+            &self.x,
+            &self.o,
+            &self.stream_coef,
+            router,
+            ne,
+            flags,
+            it,
+            m.pre_scale,
+            batch,
+        );
+        rec.barrier();
+    }
+
+    /// The residual add after the attention: `x` becomes the FFN's input before its norm.
+    fn record_streams_mid(&self, rec: &mut Recorder<'_>, l: &VkLayer, batch: u32) {
+        self.record_streams(rec, l.routers.as_ref().map(|r| &r[1]), STREAMS_MERGE | STREAMS_ROUTE, batch);
+    }
+
+    /// The residual add that ends layer `li` where it or the next layer has two streams (never the model's last layer):
+    /// `x` becomes the next layer's input before its norm.
+    fn record_streams_end(&self, rec: &mut Recorder<'_>, li: usize, batch: u32) {
+        let next = self.layers[li + 1].routers.as_ref().map(|r| &r[0]);
+        let starts = self.cfg.two_streams(li + 1).is_some_and(|(_, first)| first);
+        if self.layers[li].routers.is_none() {
+            rec.add(&self.x, 0, &self.o, 0, batch * self.cfg.n_embd as u32);
+            rec.barrier();
+        } else if next.is_some() && !starts {
+            return self.record_streams(rec, next, STREAMS_MERGE | STREAMS_ROUTE, batch);
+        } else {
+            self.record_streams(rec, None, STREAMS_MERGE | STREAMS_MEAN, batch);
+        }
+        if starts {
+            self.record_streams(rec, next, STREAMS_START | STREAMS_ROUTE, batch);
+        }
+    }
+
+    /// Whether `record_streams_end` replaces the residual add that ends layer `li`.
+    fn streams_end(&self, li: usize) -> bool {
+        self.layers[li].routers.is_some() || self.layers.get(li + 1).is_some_and(|l| l.routers.is_some())
+    }
+
     /// Everything after a layer's mixer output (`self.o`) for `rows` rows of the residual stream: the
     /// post-attention norm, residual add + FFN norm, the FFN (MoE or dense), the post-FFN norm, the
     /// optional DeepStack addend, and the residual add fused with the next layer's input norm (or, for
@@ -3895,8 +4020,13 @@ impl VkExec {
             }
             rec.barrier();
         }
-        for b in 0..rows {
-            add_pre_norm(rec, c, &self.x, row(b), &self.o, row(b), &l.ffn_norm, &self.xn, row(b), ne, 1);
+        if l.routers.is_some() {
+            self.record_streams_mid(rec, l, rows as u32);
+            pre_norm(rec, c, &self.x, 0, &l.ffn_norm, &self.xn, 0, ne, rows as u32);
+        } else {
+            for b in 0..rows {
+                add_pre_norm(rec, c, &self.x, row(b), &self.o, row(b), &l.ffn_norm, &self.xn, row(b), ne, 1);
+            }
         }
         rec.barrier();
         if let Some(moe) = &l.moe {
@@ -3921,7 +4051,10 @@ impl VkExec {
             rec.add(&self.o, 0, &self.ds_buf, off, ne);
             rec.barrier();
         }
-        if c.loop_norm_after(li) {
+        if self.streams_end(li) {
+            self.record_streams_end(rec, li, rows as u32);
+            pre_norm(rec, c, &self.x, 0, &self.layers[li + 1].attn_norm, &self.xn, 0, ne, rows as u32);
+        } else if c.loop_norm_after(li) {
             for b in 0..rows {
                 rec.add(&self.x, row(b), &self.o, row(b), ne);
             }
@@ -5224,7 +5357,12 @@ impl VkExec {
                 rec.rms_norm_batch(&self.o, x_last, pan, 0, &self.o, x_last, ne, c.post_eps, rows);
                 rec.barrier();
             }
-            add_pre_norm(rec, c, &self.x, x_last, &self.o, x_last, &l.ffn_norm, &self.xn, 0, ne, rows);
+            if l.routers.is_some() {
+                self.record_streams_mid(rec, l, rows);
+                pre_norm(rec, c, &self.x, 0, &l.ffn_norm, &self.xn, 0, ne, rows);
+            } else {
+                add_pre_norm(rec, c, &self.x, x_last, &self.o, x_last, &l.ffn_norm, &self.xn, 0, ne, rows);
+            }
             rec.barrier();
             let batch = rows;
             if let Some(moe) = &l.moe {
@@ -5335,6 +5473,14 @@ impl VkExec {
                 rec.barrier();
                 rec.rms_norm_batch(&self.x, x_last, &self.out_norm, 0, &self.x, x_last, ne, c.eps, batch);
                 rec.barrier();
+                if let Some(next) = layer_list.get(li + 1) {
+                    pre_norm(rec, c, &self.x, 0, &next.attn_norm, &self.xn, 0, ne, batch);
+                    rec.barrier();
+                }
+                continue;
+            }
+            if self.streams_end(l_start + li) {
+                self.record_streams_end(rec, l_start + li, batch);
                 if let Some(next) = layer_list.get(li + 1) {
                     pre_norm(rec, c, &self.x, 0, &next.attn_norm, &self.xn, 0, ne, batch);
                     rec.barrier();

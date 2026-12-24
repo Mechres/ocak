@@ -6,6 +6,9 @@ pub mod audio_gemma;
 pub mod audio_gemma_vk;
 pub mod config;
 pub mod cpu_exec;
+pub mod delta_mla_exec;
+#[cfg(feature = "vulkan")]
+pub mod delta_mla_vk;
 #[cfg(feature = "vulkan")]
 pub mod dflash;
 pub mod dory2_exec;

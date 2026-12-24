@@ -467,6 +467,19 @@ impl NativeEngine {
                 },
                 _ => Box::new(crate::dory2_exec::Dory2CpuExec::new(Arc::clone(&g), max_ctx)?),
             }
+        } else if crate::delta_mla_exec::is_delta_mla(&cfg.arch) {
+            match opts.backend {
+                #[cfg(feature = "vulkan")]
+                BackendKind::Vulkan => match crate::delta_mla_vk::DeltaMlaVkExec::new(Arc::clone(&g), max_ctx) {
+                    Ok(e) => Box::new(e),
+                    Err(EngineError::Unsupported(why)) => {
+                        eprintln!("ocak: {why}; using the CPU executor");
+                        Box::new(crate::delta_mla_exec::DeltaMlaCpuExec::new(Arc::clone(&g), max_ctx)?)
+                    }
+                    Err(e) => return Err(e),
+                },
+                _ => Box::new(crate::delta_mla_exec::DeltaMlaCpuExec::new(Arc::clone(&g), max_ctx)?),
+            }
         } else if cfg.arch == "nemochonk" {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
@@ -4280,16 +4293,25 @@ fn linear_snap_min() -> usize {
     })
 }
 
-/// Linear-state executors (ChatML templates) that keep the state taken at the start of the prompt's final
-/// `<|im_start|>` turn (`linear_snap_point`): the next chat turn re-renders the generation header, not the text before.
+/// Linear-state executors that keep the state taken at the start of the prompt's final turn (`linear_snap_point`,
+/// `turn_marker`): the next chat turn re-renders the generation header, not the text before.
 fn turn_snap_arch(arch: &str) -> bool {
-    arch == "qwen4exp" || arch.starts_with("nemotron_h") || arch == "dory2"
+    arch == "qwen4exp" || arch.starts_with("nemotron_h") || arch == "dory2" || crate::delta_mla_exec::is_delta_mla(arch)
+}
+
+/// The token that ends the part of a prompt its next turn repeats.
+fn turn_marker(arch: &str) -> &'static str {
+    if arch == "gigachat4" {
+        "<|message_sep|>"
+    } else {
+        "<|im_start|>"
+    }
 }
 
 /// Models whose slots keep their sequence for the next turn as the single-request path does (parked in host memory with
 /// its turn-start or end-of-prompt snapshot). Qwen4 does so only for a request that came from there: see `slot_prefix_enabled`.
 fn slot_turn_snap(arch: &str) -> bool {
-    arch.starts_with("nemotron_h") || arch == "nemochonk" || arch == "dory2"
+    arch.starts_with("nemotron_h") || arch == "nemochonk" || arch == "dory2" || crate::delta_mla_exec::is_delta_mla(arch)
 }
 
 /// Linear-state executors that keep the state at the end of the prompt: Inkling, and NemoChonk, whose `[INST] .. [/INST]`
@@ -4710,7 +4732,7 @@ impl NativeEngine {
         {
             return None;
         }
-        let marker = self.tokenizer.token_id("<|im_start|>")?;
+        let marker = self.tokenizer.token_id(turn_marker(&self.cfg.arch))?;
         let k = tokens.iter().rposition(|&t| t == marker)?;
         // Taking the state there splits the prefill, an extra pass over the weights (~0.15-0.2 s on a 12 GB card
         // with host-resident experts), which only a later turn with a longer shared prefix pays back.
@@ -5192,6 +5214,21 @@ fn plan_memory_with(
         #[cfg(not(feature = "vulkan"))]
         let page = 0;
         page
+    } else if crate::delta_mla_exec::is_delta_mla(&cfg.arch) {
+        // The MLA latents. The executor places the experts in the VRAM that is left.
+        #[cfg(feature = "vulkan")]
+        let page = if matches!(backend, BackendKind::Vulkan) {
+            let (all, largest) = crate::delta_mla_vk::kv_page_bytes(g)?;
+            vk_buffer_page_bytes = Some(largest);
+            let resident = |t: &&ocak_gguf::TensorInfo| !t.name.contains("_exps.") && t.name != "token_embd.weight";
+            weight_bytes = g.tensors.iter().filter(resident).map(|t| t.n_bytes).sum::<u64>() + (1 << 30);
+            all
+        } else {
+            0
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let page = 0;
+        page
     } else if cfg.arch == "nemochonk" {
         // 8 MQA layers (1 KV head x 256) with tiny KV footprint; NemoChonkVkExec budgets VRAM + GTT MoE directly.
         0
@@ -5322,6 +5359,8 @@ fn plan_memory_with(
         } else {
             "mla-f16"
         }
+    } else if crate::delta_mla_exec::is_delta_mla(&cfg.arch) {
+        "mla-f16"
     } else if cfg.arch == "nemochonk" {
         "nemochonk-kv"
     } else if cfg.arch == "dory2" {

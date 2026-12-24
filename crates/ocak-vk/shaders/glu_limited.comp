@@ -1,0 +1,21 @@
+#version 460
+// Gated linear units with bounded inputs, out = act(g, u) over n values.
+//   lin > 0: SiTU, a * tanh(g / a) * sigmoid(g) * lin * tanh(u / lin)
+//   else:    SwiGLU of min(g, a) and clamp(u, -a, a)
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer G { float g[]; };
+layout(set = 0, binding = 1) readonly buffer U { float u[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; float a; float lin; } pc;
+void main() {
+    uint i = gl_WorkGroupID.y * 65535u * 256u + gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float gv = g[i], uv = u[i];
+    if (pc.lin > 0.0) {
+        float t = tanh(clamp(gv / pc.a, -20.0, 20.0)) * tanh(clamp(uv / pc.lin, -20.0, 20.0));
+        o[i] = pc.a * pc.lin * t / (1.0 + exp(-gv));
+    } else {
+        gv = min(gv, pc.a);
+        o[i] = gv / (1.0 + exp(-gv)) * clamp(uv, -pc.a, pc.a);
+    }
+}
