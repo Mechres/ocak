@@ -317,9 +317,8 @@ impl SeqStore {
         let need = self.park_parts(len).iter().map(|p| p.1).sum::<u64>();
         let mut data = std::mem::take(&mut self.park_buf);
         if (data.capacity() as u64) < need {
-            let ram = need + (2 << 30);
-            if crate::gpu_mem::clamp_to_host(ram) < ram {
-                return Ok(false); // 2 GiB of RAM stay free
+            if !crate::gpu_mem::host_has_room(need) {
+                return Ok(false);
             }
             data = Vec::new();
         }

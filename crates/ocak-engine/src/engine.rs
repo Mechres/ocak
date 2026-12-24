@@ -4760,6 +4760,17 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// Gives parked conversations up, least recently used first, while the computer is short of RAM.
+    fn trim_parked(&mut self) {
+        #[cfg(feature = "vulkan")]
+        while !crate::gpu_mem::host_has_room(0) {
+            let Some(i) = parked_lru_index(&self.parked) else { break };
+            let old = self.parked.remove(i);
+            self.exec.drop_parked(old.id);
+            eprintln!("ocak: dropped a parked {}-token sequence: little free RAM", old.len);
+        }
+    }
+
     /// Drops the least recently used parked snapshot. Solo and slot snapshots share one budget.
     fn evict_parked(&mut self) {
         while self.parked.len() >= park_max() {
@@ -4847,6 +4858,7 @@ impl NativeEngine {
         let hybrid = self.cfg.is_hybrid;
         if hybrid && !self.rec_ok {
             self.swap_in_parked(tokens)?;
+            self.trim_parked();
             let cached = std::mem::take(&mut self.linear_cached);
             let snap = self.linear_snap.take();
             let limit = tokens.len().saturating_sub(1);

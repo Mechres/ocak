@@ -588,6 +588,12 @@ impl VkContext {
                 chosen.info.vram_bytes,
             );
             let use_tn16 = crate::select::use_qmm_tn16(vendor_id, &device_name);
+            let radv = {
+                let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
+                instance.get_physical_device_properties2(phys, &mut props2);
+                p12.driver_id == vk::DriverId::MESA_RADV
+            };
             let int8_dot = {
                 let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
@@ -761,7 +767,7 @@ impl VkContext {
                 use_push_desc,
                 has_mixed_dot,
                 shared_max,
-                crate::pipelines::AttnQreg::pick(vendor_id),
+                crate::pipelines::AttnQreg::pick(radv),
                 sg_policy,
                 use_tn16,
                 vendor_id == 0x1002,

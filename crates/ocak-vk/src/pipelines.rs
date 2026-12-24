@@ -40,19 +40,21 @@ pub(crate) const OVER_32K: &[(&str, u32)] = &[
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttnQreg {
     Off,
-    /// Few registers per lane: NVIDIA and Intel.
+    /// Few registers per lane: NVIDIA, Intel, and AMD's own drivers.
     Light,
+    /// AMD with Mesa.
     Full,
 }
 
 impl AttnQreg {
-    /// By vendor, or `OCAK_ATTN_QREG`: `0` (shared-memory builds only), `light`, `full`.
-    pub(crate) fn pick(vendor_id: u32) -> Self {
+    /// By driver, or `OCAK_ATTN_QREG`: `0` (shared-memory builds only), `light`, `full`. `full` is tuned on Mesa's RADV;
+    /// with AMD's Windows driver its 128-wide build is up to 29% slower than the shared-memory one (RX 6900 XT, Muse).
+    pub(crate) fn pick(radv: bool) -> Self {
         match std::env::var("OCAK_ATTN_QREG").as_deref() {
             Ok("0") => Self::Off,
             Ok("light") => Self::Light,
             Ok("full") => Self::Full,
-            _ if vendor_id == 0x1002 => Self::Full,
+            _ if radv => Self::Full,
             _ => Self::Light,
         }
     }

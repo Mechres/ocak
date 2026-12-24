@@ -1820,6 +1820,23 @@ impl Qwen4VkExec {
         })
     }
 
+    /// Host memory of a parked sequence with room for `cap` tokens (the buffers of `new_seq_in`).
+    fn parked_seq_bytes(&self, cap: usize) -> u64 {
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
+        let kv = (cap.div_ceil(16) + 1) * ocak_vk::kv_page_words(n_kv, hd) * 4;
+        let index = (cap + self.pb_pad + cap / kpool.max(1) + 8) * idx_dim * 4;
+        let layers: u64 = self
+            .layers
+            .iter()
+            .map(|l| match &l.mixer {
+                GMixer::Full { idx, .. } => (kv + if idx.is_some() { index } else { 0 }) as u64,
+                GMixer::Linear { conv_state, ssm_state, .. } => conv_state.size() + ssm_state.size(),
+            })
+            .sum();
+        layers + ((cap + self.pb_pad) * 12) as u64 + self.b.ple_hist.size()
+    }
+
     /// Makes room for `need` tokens in slot `id`'s caches (grown in place through the working set).
     fn ensure_slot_cap(&mut self, id: usize, need: usize) -> Result<(), EngineError> {
         let Some(mut set) = self.slots.get_mut(id).and_then(Option::take) else {
@@ -3840,7 +3857,11 @@ impl Executor for Qwen4VkExec {
         if len == 0 || len > self.cap {
             return Ok(false);
         }
-        let Ok(mut set) = self.new_seq_in(len.next_multiple_of(16), true, None) else {
+        let cap = len.next_multiple_of(16);
+        if !crate::gpu_mem::host_has_room(self.parked_seq_bytes(cap)) {
+            return Ok(false);
+        }
+        let Ok(mut set) = self.new_seq_in(cap, true, None) else {
             return Ok(false);
         };
         self.copy_seq(&set, true)?;

@@ -1070,9 +1070,11 @@ impl DraftGate {
         let ratio = self.drafted.per_token() / self.plain.per_token();
         // Two steps show a clear loss, more are needed for a close one.
         if (self.steps >= 2 && ratio > 2.0) || (self.steps >= 3 && ratio > 1.3) || (self.steps >= 8 && ratio > 1.1) {
-            self.plain_left = self.pause;
-            // Where one try costs as much as many plain steps (they are fast), tries are rarer.
+            // Where one try costs as much as many plain steps (fast plain steps, a long context), tries are rarer, from
+            // the first one on.
             let lost = (self.drafted.secs / self.plain.per_token() - self.drafted.tokens).max(0.0);
+            self.pause = self.pause.max((8.0 * (lost - 4.0)) as u32);
+            self.plain_left = self.pause;
             self.pause = (self.pause * 2).min(Self::MAX_PAUSE.max((16.0 * lost) as u32));
         } else if self.steps >= 12 {
             self.pause = Self::MIN_PAUSE;
@@ -1146,5 +1148,24 @@ mod gate_tests {
         let mixed = 200.0 * 0.085 + 200.0 / 7.0 * 0.220;
         assert!(run(&mut g, 400, |i| if i < 200 { 1 } else { 7 }) < 1.4 * mixed);
         assert!(run(&mut g, 400, |i| if i < 200 { 7 } else { 1 }) < 1.2 * mixed);
+    }
+
+    #[test]
+    fn expensive_tries_are_rare() {
+        // A 58K-token context on an RX 6900 XT: plain 32 ms, drafted 550 ms with little accepted.
+        let mut g = DraftGate::default();
+        g.new_turn();
+        let (mut done, mut t) = (0, 0.0);
+        while done < 600 {
+            let (secs, k) = if g.draft_now() { (0.550, 2) } else { (0.032, 1) };
+            if g.draft_now() {
+                g.drafted_step(secs, k);
+            } else {
+                g.plain_step(secs, k);
+            }
+            done += k;
+            t += secs;
+        }
+        assert!(t < 1.2 * 600.0 * 0.032, "{t}");
     }
 }
