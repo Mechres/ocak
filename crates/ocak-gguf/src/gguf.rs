@@ -642,12 +642,12 @@ impl GgufFile {
         self.index = self.tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
     }
 
-    /// Phi-3 stores fused `attn_qkv` (q, k, v rows stacked) and `ffn_up` (gate rows then up rows).
+    /// Phi-3 and Spark X2.5 store fused `attn_qkv` (q, k, v rows stacked), Phi-3 also `ffn_up` (gate rows then up rows).
     /// Quantized rows are independent, so each fused tensor is exposed as separate row-range views
     /// under the llama tensor names and the rest of the engine sees a plain llama layout.
     /// LongRoPE: `rope_factors_short` is published as `rope_freqs.weight` (see `select_longrope`).
     fn apply_arch_views(&mut self) {
-        if self.architecture() != Some("phi3") {
+        if !matches!(self.architecture(), Some("phi3" | "spark2_5")) {
             return;
         }
         let n_head = self.arch_u64("attention.head_count").unwrap_or(0);

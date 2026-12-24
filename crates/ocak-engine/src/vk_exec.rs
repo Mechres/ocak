@@ -280,7 +280,9 @@ impl CpuFfn {
         pool.install(|| {
             ocak_cpu::gemv::gemv(tg, wg.bytes(), x, gate, ne, nf);
             ocak_cpu::gemv::gemv(tu, wu.bytes(), x, up, ne, nf);
-            if c.act_gelu {
+            if c.gelu_erf {
+                ocak_cpu::ops::geglu_erf(gate, up, act);
+            } else if c.act_gelu {
                 ocak_cpu::ops::geglu(gate, up, act);
             } else {
                 ocak_cpu::ops::swiglu(gate, up, act);
@@ -3486,7 +3488,7 @@ impl VkExec {
             rec.qmm(l.up.ty, &l.up.buf, 0, &self.xn, 0, &self.up, 0, l.up.k, l.up.m, batch);
         }
         rec.barrier();
-        rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m);
+        rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m, false);
         rec.barrier();
         if batch == 1 {
             rec.qmv(l.down.ty, &l.down.buf, 0, &self.act, 0, &self.o, 0, l.down.k, l.down.m);
@@ -3815,7 +3817,7 @@ impl VkExec {
         self.record_proj(rec, up, fin, foff, &self.up, batch, multi);
         rec.barrier();
         if c.act_gelu {
-            rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * gate.m);
+            rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * gate.m, c.gelu_erf);
         } else {
             rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * gate.m);
         }
@@ -5246,7 +5248,7 @@ impl VkExec {
                 rec.qmm(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m, batch);
                 rec.barrier();
                 if c.act_gelu {
-                    rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m);
+                    rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m, c.gelu_erf);
                     rec.barrier();
                     let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
                     rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
@@ -5298,7 +5300,7 @@ impl VkExec {
                     );
                     rec.barrier();
                     let ple_off = ((l_start + li) * self.prefill_max * c.per_layer_dim) as u64;
-                    rec.geglu(&self.gate, 0, &self.ple_buf, ple_off, &self.act, 0, batch * d);
+                    rec.geglu(&self.gate, 0, &self.ple_buf, ple_off, &self.act, 0, batch * d, false);
                     rec.barrier();
                     rec.qmm(
                         ple.proj.ty,

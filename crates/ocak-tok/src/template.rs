@@ -18,6 +18,13 @@ pub fn sorted_json(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// `v` as Python's `json.dumps(v, ensure_ascii=False)` writes it.
+pub fn python_json(v: &serde_json::Value) -> String {
+    let mut out = String::new();
+    py_json(v, None, 0, &mut out);
+    out
+}
+
 /// JSON text as Python's `json.dumps(v, ensure_ascii=False, indent=indent)` writes it (what HF chat templates get from
 /// `tojson`): `", "` and `": "` separators on one line, or one item per line with `indent` spaces per level.
 fn py_json(v: &serde_json::Value, indent: Option<usize>, level: usize, out: &mut String) {

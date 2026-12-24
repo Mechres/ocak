@@ -126,7 +126,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
     // default; same rule as /v1/chat/completions), except when a forced call must be prefilled at the reply's start.
     let think_on_request = fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&entry.id);
     let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
-    let enable_thinking = enable_thinking && !(forced_call && think_on_request);
+    let enable_thinking = enable_thinking && !(forced_call && think_on_request) || tools::always_thinks(&entry.arch);
     let think_opened = enable_thinking && think_on_request;
     let mut prompt = st.render_prompt(&entry.id, fam, &chat_msgs, enable_thinking);
     prompt = crate::vision::splice_tool_tags(&prompt);

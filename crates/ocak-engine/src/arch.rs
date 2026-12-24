@@ -65,6 +65,8 @@ pub struct ArchSpec {
     pub ffn_norm_suffix: &'static str,
     /// Gated GELU (tanh) instead of SwiGLU.
     pub act_gelu: bool,
+    /// With `act_gelu`: the exact (erf) GELU instead of the tanh form.
+    pub gelu_erf: bool,
     /// Multiply token embeddings by `sqrt(n_embd)`.
     pub scale_embd_sqrt: bool,
     /// Apply `rope_freqs.weight` on full-attention layers when present.
@@ -132,6 +134,7 @@ impl ArchSpec {
             may_have_post_norms: false,
             ffn_norm_suffix: "ffn_norm.weight",
             act_gelu: false,
+            gelu_erf: false,
             scale_embd_sqrt: false,
             use_rope_factors: false,
             use_rope_mscale: false,
@@ -228,11 +231,31 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("lfm2")
     },
     ArchSpec {
+        // Liquid LFM2 / LFM2.5 MoE (8B-A1B, 24B-A2B): LFM2 whose layers after the leading dense ones have routed
+        // experts (sigmoid router with a selection bias, no shared expert).
+        layout: LayerLayout::ShortConvHybrid,
+        moe: MoeStyle::SigmoidShared,
+        use_rope_factors: true,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 1024,
+        ..ArchSpec::base("lfm2moe")
+    },
+    ArchSpec {
         layout: LayerLayout::ShortConvHybrid,
         attn_gate: AttnGateStyle::HeadScalar,
         may_have_post_norms: true,
         use_rope_factors: true,
         ..ArchSpec::base("lfm3")
+    },
+    ArchSpec {
+        // iFlytek Spark X2.5 / X2.6 (1.7B, 4B): sliding-window layers with full RoPE, global layers with RoPE on a
+        // quarter of each head, per-head sigmoid output gate, gated GELU (erf), fused `attn_qkv`.
+        layout: LayerLayout::PeriodicSwa,
+        attn_gate: AttnGateStyle::HeadScalar,
+        act_gelu: true,
+        gelu_erf: true,
+        hip_supported: false,
+        ..ArchSpec::base("spark2_5")
     },
     ArchSpec {
         layout: LayerLayout::DeltaNetHybrid,

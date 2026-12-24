@@ -204,6 +204,8 @@ pub struct ModelConfig {
     pub layer_out_scale: Vec<f32>,
     /// Gated GELU (tanh) instead of SwiGLU in the FFN (Gemma).
     pub act_gelu: bool,
+    /// With `act_gelu`: the exact (erf) GELU instead of the tanh form (Spark X2.5).
+    pub gelu_erf: bool,
     /// Input embeddings are multiplied by this (Gemma: sqrt(n_embd)); 1.0 elsewhere. Not applied to the tied head.
     pub embd_scale: f32,
     /// Unweighted RMS norm (eps `eps`) on the input embeddings, after `embd_scale` (Muse Glimmer).
@@ -645,6 +647,7 @@ impl ModelConfig {
                 }
                 n_head_kv_max = kv_scalar;
                 let n_rot_main = g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
+                let n_rot_swa = g.arch_u64("rope.dimension_count_swa").map(|v| v as usize).unwrap_or(n_rot_main);
                 for i in 0..n_layer {
                     let is_swa = match pat {
                         Some(a) => a[i] != 0,
@@ -654,7 +657,13 @@ impl ModelConfig {
                         n_head_kv: kv_scalar,
                         head_dim,
                         n_head,
-                        n_rot: if !is_swa && spec.nope_global { 0 } else { n_rot_main },
+                        n_rot: if is_swa {
+                            n_rot_swa
+                        } else if spec.nope_global {
+                            0
+                        } else {
+                            n_rot_main
+                        },
                         writes_kv: true,
                         gated_q: false,
                         qk_norm: g.tensor(&format!("blk.{i}.attn_q_norm.weight")).is_some(),
@@ -663,7 +672,7 @@ impl ModelConfig {
                         rope_base: if is_swa { base_swa } else { rope_base_main },
                         // Gemma's linear scaling is for the global layers only; YaRN (gpt-oss) applies to all of them.
                         use_rope_factors: rope_yarn_factors.is_some() || (!is_swa && rope_linear_factor != 1.0),
-                        head_gate: false,
+                        head_gate: spec.attn_gate == AttnGateStyle::HeadScalar && g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
                         attn_gate: spec.attn_gate == AttnGateStyle::ElemProj && g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
                     });
                 }
@@ -878,6 +887,7 @@ impl ModelConfig {
                 Vec::new()
             },
             act_gelu: spec.act_gelu,
+            gelu_erf: spec.gelu_erf,
             embd_scale: if spec.scale_embd_sqrt { (n_embd as f32).sqrt() } else { 1.0 },
             embd_norm: spec.embd_rms_norm,
             post_eps: if spec.post_norm_eps > 0.0 {

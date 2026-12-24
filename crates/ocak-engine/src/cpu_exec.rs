@@ -856,7 +856,9 @@ impl CpuExec {
             } else {
                 self.mv(&self.layers[li].gate, &xn, &mut gate_ff);
                 self.mv(&self.layers[li].up, &xn, &mut up_ff);
-                if c.act_gelu {
+                if c.gelu_erf {
+                    ops::geglu_erf(&gate_ff, &up_ff, &mut act_ff);
+                } else if c.act_gelu {
                     ops::geglu(&gate_ff, &up_ff, &mut act_ff);
                 } else {
                     ops::swiglu(&gate_ff, &up_ff, &mut act_ff);
@@ -1431,7 +1433,9 @@ impl CpuExec {
                 self.mm(&layer.up, &xn, &mut up_ff, n);
                 for t in 0..n {
                     let r = t * ff..(t + 1) * ff;
-                    if c.act_gelu {
+                    if c.gelu_erf {
+                        ops::geglu_erf(&gate_ff[r.clone()], &up_ff[r.clone()], &mut act_ff[r]);
+                    } else if c.act_gelu {
                         ops::geglu(&gate_ff[r.clone()], &up_ff[r.clone()], &mut act_ff[r]);
                     } else {
                         ops::swiglu(&gate_ff[r.clone()], &up_ff[r.clone()], &mut act_ff[r]);

@@ -18,6 +18,7 @@ fn main() {
         "swiglu_oai",
         "add_bias_id",
         "geglu",
+        "geglu_erf",
         "scale",
         "ple_combine",
         "geglu_split",

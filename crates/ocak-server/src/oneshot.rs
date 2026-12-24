@@ -14,10 +14,11 @@ pub struct ChatPrompt {
 pub fn chat_prompt(tok: &Tokenizer, arch: &str, user: &str, think: bool) -> Option<ChatPrompt> {
     tok.chat_template()?;
     let (fam, jinja) = crate::state::resolve_for(tok);
+    let dialect = ToolDialect::from_template(tok.chat_template()).unwrap_or_else(|| ToolDialect::for_model(fam, arch));
+    let think = think || crate::tools::always_thinks(arch);
     let msgs = [ChatMessage::new("user", user)];
     let effort = (!think).then_some("off");
     let mut prompt = ocak_tok::template::render_resolved_effort(fam, jinja.as_deref(), &msgs, true, think, effort);
-    let dialect = ToolDialect::from_template(tok.chat_template()).unwrap_or_else(|| ToolDialect::for_model(fam, arch));
     // As in the chat route: a template that thinks only on request (Qwen3.5) gets its block opened.
     let think_opened = think && fam == TemplateFamily::ChatMl && ocak_tok::template::opens_think_on_request(tok.chat_template());
     if think_opened {

@@ -394,7 +394,7 @@ impl GemmaVkEncoder {
                 let mut i = 0;
                 while i < total {
                     let len = (total - i).min(MAX_1D);
-                    rec.geglu(&gbuf, i as u64, &ubuf, i as u64, &act, i as u64, len as u32);
+                    rec.geglu(&gbuf, i as u64, &ubuf, i as u64, &act, i as u64, len as u32, false);
                     i += len;
                 }
                 rec.barrier();

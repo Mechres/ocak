@@ -437,7 +437,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     // with the answer: a template that opens `<think>` on request (Qwen3.5) renders in non-thinking mode instead.
     let think_on_request = fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&model_id);
     let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
-    let enable_thinking = enable_thinking && !(forced_call && think_on_request);
+    let enable_thinking = enable_thinking && !(forced_call && think_on_request) || (tools::always_thinks(&entry.arch) && !json_mode);
     let mut prompt = st.render_prompt_effort(&entry.id, fam, &chat_msgs, enable_thinking, effort.as_deref());
     prompt = crate::vision::splice_tool_tags(&prompt);
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();

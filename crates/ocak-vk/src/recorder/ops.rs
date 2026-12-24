@@ -537,11 +537,16 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// Gated GELU (tanh form): `out = gelu(gate) * up`.
-    pub fn geglu(&mut self, gate: &Buffer, g_off: u64, up: &Buffer, u_off: u64, out: &Buffer, o_off: u64, n: u32) {
+    /// Gated GELU: `out = gelu(gate) * up`, in the tanh form or (`erf`) the exact one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn geglu(&mut self, gate: &Buffer, g_off: u64, up: &Buffer, u_off: u64, out: &Buffer, o_off: u64, n: u32, erf: bool) {
         let pc = [off_u32(g_off), off_u32(u_off), off_u32(o_off), n];
         self.dispatch_raw(
-            &self.ctx.pipelines.geglu,
+            if erf {
+                &self.ctx.pipelines.geglu_erf
+            } else {
+                &self.ctx.pipelines.geglu
+            },
             &[gate.buf, up.buf, out.buf],
             bytemuck::cast_slice(&pc),
             n.div_ceil(256),

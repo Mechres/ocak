@@ -45,13 +45,18 @@ pub(crate) const TOOL_RESPONSE_CLOSE: char = '\u{E013}';
 /// Reasoning tags of earlier assistant turns (Qwen3.5 history layout), also added tokens.
 pub(crate) const THINK_OPEN: char = '\u{E014}';
 pub(crate) const THINK_CLOSE: char = '\u{E015}';
-const TOOL_TAGS: [(char, &str); 6] = [
+/// LFM2's call tags.
+pub(crate) const LFM_CALL_OPEN: char = '\u{E016}';
+pub(crate) const LFM_CALL_CLOSE: char = '\u{E017}';
+const TOOL_TAGS: [(char, &str); 8] = [
     (TOOL_CALL_OPEN, "<tool_call>"),
     (TOOL_CALL_CLOSE, "</tool_call>"),
     (TOOL_RESPONSE_OPEN, "<tool_response>"),
     (TOOL_RESPONSE_CLOSE, "</tool_response>"),
     (THINK_OPEN, "<think>"),
     (THINK_CLOSE, "</think>"),
+    (LFM_CALL_OPEN, "<|tool_call_start|>"),
+    (LFM_CALL_CLOSE, "<|tool_call_end|>"),
 ];
 
 fn is_placeholder(c: char) -> bool {
