@@ -963,6 +963,34 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// `shortconv_step_batch` that also writes the state after each token but the last to `snap`, one state after another.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shortconv_step_batch_snap(
+        &mut self,
+        bcx: &Buffer,
+        cw: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        n_embd: u32,
+        l_cache: u32,
+        batch: u32,
+        snap: &Buffer,
+    ) {
+        assert!(
+            (2..=9).contains(&l_cache),
+            "conv kernels keep at most 8 history taps (l_cache = {l_cache})"
+        );
+        let pc = [n_embd, l_cache, batch];
+        self.dispatch_raw(
+            &self.ctx.pipelines.shortconv_step_snap,
+            &[bcx.buf, cw.buf, state.buf, out.buf, snap.buf],
+            bytemuck::cast_slice(&pc),
+            n_embd.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
     pub fn ssm_conv_silu(&mut self, x: &Buffer, cw: &Buffer, state: &Buffer, out: &Buffer, channels: u32, k_conv: u32) {
         self.ssm_conv_silu_batch(x, cw, state, out, channels, k_conv, 1);
     }

@@ -49,8 +49,10 @@ pub struct Model {
 /// Architectures that are not chat models (speech recognition, embeddings, projectors).
 fn is_chat(id: &str, arch: &str) -> bool {
     let lower = id.to_ascii_lowercase();
-    !matches!(arch, "qwen3a" | "clip" | "bert" | "nomic-bert" | "jina-bert-v2" | "t5encoder")
-        && !lower.starts_with("dflash")
+    !matches!(
+        arch,
+        "dflash" | "qwen3a" | "clip" | "bert" | "nomic-bert" | "jina-bert-v2" | "t5encoder"
+    ) && !lower.contains("dflash")
         && !lower.starts_with("mtp-")
         && !lower.contains("embed")
 }
@@ -613,6 +615,7 @@ mod tests {
         assert!(is_chat("Qwen3-4B-Q4_K_M", "qwen3"));
         assert!(!is_chat("Qwen3-ASR-1.7B-Q8_0", "qwen3a"));
         assert!(!is_chat("dflash-Muse-Glimmer", "dflash"));
+        assert!(!is_chat("LFM3-1.7B-DFlash2-Q4_0", ""));
         assert!(!is_chat("nomic-embed-text-v1.5", "nomic-bert"));
         assert!(is_chat("RVN-IQ2_S-mtp", "qwen35"));
     }

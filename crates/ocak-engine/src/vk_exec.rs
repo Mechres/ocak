@@ -2223,10 +2223,8 @@ impl Executor for VkExec {
         for l in &self.layers {
             match &l.mixer {
                 VkMixer::ShortConv { state, .. } => {
-                    if k != 0 {
-                        return Err(EngineError::Unsupported("short-conv rollback beyond token 0".into()));
-                    }
-                    rec.copy_buf_bytes(&snaps[idx].0, state, state.size());
+                    let cs = state.size();
+                    rec.copy_buf_region(&snaps[idx].0, k as u64 * cs, state, 0, cs);
                     idx += 1;
                 }
                 VkMixer::DeltaNet { conv_state, ssm_state, .. } => {
@@ -2243,12 +2241,13 @@ impl Executor for VkExec {
     }
 
     fn max_verify_drafts(&self) -> usize {
-        // ShortConv layers keep a single rollback snapshot, and only the Vulkan 2-token verify takes it.
-        if self
-            .cfg
-            .layer_kinds
-            .iter()
-            .any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. }))
+        // Prompt lookup on ShortConv models drafts one token at a time; only a DFlash drafter asks for more.
+        if crate::exec::max_verify_override().is_none()
+            && self
+                .cfg
+                .layer_kinds
+                .iter()
+                .any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. }))
         {
             1
         } else {
@@ -4478,7 +4477,7 @@ impl VkExec {
                     VkMixer::ShortConv { state, .. } => {
                         let b = self
                             .ctx
-                            .create_device_buffer(state.size())
+                            .create_device_buffer((max_verify() - 1) as u64 * state.size())
                             .map_err(|e| EngineError::Backend(e.to_string()))?;
                         snaps.push((b, None));
                     }
@@ -5084,19 +5083,9 @@ impl VkExec {
                     let (xin, xoff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, in_proj.hadamard, None);
                     rec.qmm(in_proj.ty, &in_proj.buf, 0, xin, xoff, &self.bcx, 0, in_proj.k, in_proj.m, batch);
                     rec.barrier();
-                    if snap_after_t0 && batch == 2 {
-                        let snaps = self.rec_snaps.as_ref().unwrap();
-                        rec.shortconv_step_batch(&self.bcx, conv_w, state, &self.xn, ne, *l_cache, 1);
-                        rec.barrier();
-                        rec.copy_buf_bytes(state, &snaps[rec_snap_idx].0, state.size());
-                        rec.copy(&self.xn, 0, &self.o, 0, ne);
-                        rec.copy(&self.bcx, (3 * ne) as u64, &self.bcx, 0, 3 * ne);
-                        rec.barrier();
-                        rec.shortconv_step_batch(&self.bcx, conv_w, state, &self.xn, ne, *l_cache, 1);
-                        rec.barrier();
-                        rec.copy(&self.xn, 0, &self.xn, ne as u64, ne);
-                        rec.barrier();
-                        rec.copy(&self.o, 0, &self.xn, 0, ne);
+                    if snap_after_t0 && (2..=max_verify() as u32).contains(&batch) {
+                        let snap = &self.rec_snaps.as_ref().unwrap()[rec_snap_idx].0;
+                        rec.shortconv_step_batch_snap(&self.bcx, conv_w, state, &self.xn, ne, *l_cache, batch, snap);
                         rec.barrier();
                     } else {
                         rec.shortconv_step_batch(&self.bcx, conv_w, state, &self.xn, ne, *l_cache, batch);

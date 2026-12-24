@@ -103,7 +103,7 @@ pub fn pick_file<'a>(files: &'a [RepoFile], quant: Option<&str>) -> Result<Vec<&
         .iter()
         .filter(|f| {
             let b = base(f);
-            b.ends_with(".gguf") && !b.contains("mmproj") && !b.starts_with("dflash-") && !b.starts_with("mtp-")
+            b.ends_with(".gguf") && !b.contains("mmproj") && !b.contains("dflash") && !b.starts_with("mtp-")
         })
         .collect();
     if ggufs.is_empty() {

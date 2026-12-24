@@ -821,7 +821,7 @@ const SORT_KEYS = {
   id: m => m.id.toLowerCase(), arch: m => family(m) + ' ' + m.arch, size: m => m.size_bytes, engine: m => m.engine,
   state: m => (RES_RANK[m.residency] ?? 9),
 };
-function companion(m) { return m.arch === 'clip' ? 'projector' : 'MTP head'; }
+function companion(m) { return m.arch === 'clip' ? 'projector' : m.arch === 'dflash' ? 'drafter' : 'MTP head'; }
 function renderModelTable() {
   const by = (list, fallback) => {
     if (!dashSort.k) return fallback(list);

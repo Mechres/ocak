@@ -117,6 +117,7 @@ pub(crate) struct Pipelines {
     pub(crate) qmv_q3_k: PipelineBundle,
     pub(crate) rms_norm_heads: PipelineBundle,
     pub(crate) shortconv_step: PipelineBundle,
+    pub(crate) shortconv_step_snap: PipelineBundle,
     pub(crate) ssm_conv_silu: PipelineBundle,
     pub(crate) ssm_conv_silu_d3: PipelineBundle,
     pub(crate) mamba2_conv: PipelineBundle,
@@ -306,6 +307,7 @@ impl Pipelines {
             &self.qmv_q3_k,
             &self.rms_norm_heads,
             &self.shortconv_step,
+            &self.shortconv_step_snap,
             &self.ssm_conv_silu,
             &self.ssm_conv_silu_d3,
             &self.mamba2_conv,
@@ -654,6 +656,12 @@ impl Pipelines {
                 include_bytes!(concat!(env!("OUT_DIR"), "/shortconv_step.spv")),
                 "shortconv_step",
                 4,
+                12,
+            )?,
+            shortconv_step_snap: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/shortconv_step_snap.spv")),
+                "shortconv_step_snap",
+                5,
                 12,
             )?,
             ssm_conv_silu: bp(

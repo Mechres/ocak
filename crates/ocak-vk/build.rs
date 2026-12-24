@@ -449,6 +449,7 @@ fn main() {
         ("deltanet_step_128", "shaders/deltanet_step.comp", &["-DHD128"]),
         ("deltanet_chunk_128", "shaders/deltanet_chunk.comp", &["-DHD128"]),
         ("deltanet_step_tok16", "shaders/deltanet_step_tok.comp", &["-DCL=16u"]),
+        ("shortconv_step_snap", "shaders/shortconv_step.comp", &["-DSNAP"]),
         ("ssm_conv_silu_d3", "shaders/ssm_conv_silu.comp", &["-DDCONV3"]),
         ("ssm_conv_silu_sec", "shaders/ssm_conv_silu.comp", &["-DSECTION"]),
         ("gdp_step_kh", "shaders/gdp_step.comp", &["-DKEY_HEADS"]),

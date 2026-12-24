@@ -392,15 +392,21 @@ impl NativeEngine {
         };
         // The executor sizes its verify buffers at construction: give it room for the drafts.
         #[cfg(feature = "vulkan")]
-        let has_dflash =
-            draft.is_none() && !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && crate::dflash::has_dflash_for(&model_path);
+        let has_dflash = draft.is_none()
+            && (!cfg.is_hybrid || cfg.arch == "lfm3")
+            && matches!(opts.backend, BackendKind::Vulkan)
+            && crate::dflash::has_dflash_for(&model_path);
         #[cfg(not(feature = "vulkan"))]
         let has_dflash = false;
         let mut draft_cap = draft_cap;
         crate::exec::set_max_verify(if draft.is_some() {
             draft_cap + 1
         } else if has_dflash {
-            16
+            if cfg.is_hybrid {
+                HYBRID_DFLASH_DRAFTS + 1
+            } else {
+                16
+            }
         } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && prompt_lookup_on {
             LOOKUP_MAX_DRAFTS_ADAPTIVE + 1
         } else {
@@ -648,7 +654,10 @@ impl NativeEngine {
         #[cfg(feature = "vulkan")]
         let dflash = if mtp.is_none() && !native_mtp && draft.is_none() && has_dflash {
             exec.dflash_gpu_shared().and_then(|shared| {
-                let df = crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, shared)?;
+                let mut df = crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, shared)?;
+                if cfg.is_hybrid {
+                    df.short_drafts(HYBRID_DFLASH_DRAFTS);
+                }
                 exec.set_layer_taps(df.target_layers(), df.sliding_window());
                 draft_cap = df.max_drafts();
                 verify_cap = exec.reserve_verify_state(draft_cap);
@@ -1598,7 +1607,12 @@ impl NativeEngine {
                             hidden: false,
                         }
                     };
-                    self.exec.forward_batch(seg, seg_start, &pages, out)
+                    // One token goes through the decode step, which records the drafter's rows only when asked to.
+                    #[cfg(feature = "vulkan")]
+                    self.exec.set_tap_steps(self.dflash.is_some());
+                    let r = self.exec.forward_batch(seg, seg_start, &pages, out);
+                    self.exec.set_tap_steps(false);
+                    r
                 };
                 if let Err(e) = res {
                     self.pager.release(&pages);
@@ -3848,6 +3862,10 @@ fn build_draft_model(path: &Path, target_tok: &Tokenizer, opts: &EngineOptions) 
     d.draft = None;
     Ok(Box::new(d))
 }
+
+/// Tokens per DFlash draft on LFM3. A plain step of this small model costs no more than two or three more rows in a verify,
+/// and a verify of up to 8 rows reads each weight once, so short drafts win over the drafter's full block of 15.
+const HYBRID_DFLASH_DRAFTS: usize = 7;
 
 /// Default drafted tokens per prompt-lookup step (and starting length for adaptive lookup).
 const LOOKUP_MAX_DRAFTS: usize = 3;

@@ -29,7 +29,7 @@ pub fn resolve(model: &str, models_dir: &Path) -> Result<PathBuf> {
     let all: Vec<_> = ocak_gguf::catalog::scan(&[models_dir.to_path_buf()])
         .into_iter()
         // Not draft heads either: `dflash-*` speculative-decoding models go with their target.
-        .filter(|e| !e.is_mmproj && !e.id.to_ascii_lowercase().starts_with("dflash"))
+        .filter(|e| !e.is_mmproj && !e.id.to_ascii_lowercase().contains("dflash"))
         .collect();
     if let Some(e) = all.iter().find(|e| e.id.eq_ignore_ascii_case(model)) {
         return Ok(e.path.clone());

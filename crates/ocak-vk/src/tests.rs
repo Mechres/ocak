@@ -368,7 +368,11 @@ fn vk_recurrent_batch_matches_cpu() {
     let st0: Vec<f32> = (0..ne * (lc - 1)).map(|_| rng.f()).collect();
     let mut st = st0.clone();
     let mut o_cpu = vec![0f32; nt * ne];
+    let mut snaps_cpu = Vec::new();
     for t in 0..nt {
+        if t > 0 {
+            snaps_cpu.extend_from_slice(&st);
+        }
         ocak_cpu::ops::shortconv_step(
             &bcx[t * 3 * ne..(t + 1) * 3 * ne],
             &cw,
@@ -391,6 +395,19 @@ fn vk_recurrent_batch_matches_cpu() {
     let mut st_gpu = vec![0f32; st.len()];
     c.download(&b_st, 0, bytemuck::cast_slice_mut(&mut st_gpu)).unwrap();
     assert_eq!(st, st_gpu, "shortconv state");
+    // The variant with rollback points: same output and end state, and the state after every token but the last.
+    let (b_st, b_snap) = (up(&st0), c.create_device_buffer((snaps_cpu.len() * 4) as u64).unwrap());
+    let mut rec = c.begin();
+    rec.shortconv_step_batch_snap(&b_bcx, &b_cw, &b_st, &b_o, ne as u32, lc as u32, nt as u32, &b_snap);
+    rec.finish_and_wait().unwrap();
+    let mut o_snap = vec![0f32; nt * ne];
+    c.download(&b_o, 0, bytemuck::cast_slice_mut(&mut o_snap)).unwrap();
+    assert_eq!(o_gpu, o_snap, "shortconv snap output");
+    c.download(&b_st, 0, bytemuck::cast_slice_mut(&mut st_gpu)).unwrap();
+    assert_eq!(st, st_gpu, "shortconv snap state");
+    let mut snaps_gpu = vec![0f32; snaps_cpu.len()];
+    c.download(&b_snap, 0, bytemuck::cast_slice_mut(&mut snaps_gpu)).unwrap();
+    assert_eq!(snaps_cpu, snaps_gpu, "shortconv rollback points");
 
     // Depthwise conv + SiLU
     let (ch, kc) = (300usize, 4usize);

@@ -105,6 +105,10 @@ pub struct DFlashDrafter {
 
     /// Next KV position expected by the ring cache (0 after reset).
     ctx_pos: usize,
+    /// Drafts end before a token that the drafter gives less than this chance of being reached and kept (0 = never).
+    min_likely: f32,
+    /// Most tokens per draft.
+    draft_cap: usize,
     /// Number of valid cached context positions (capped at `sliding_window`).
     ctx_len: usize,
     /// Exact token sequence whose features are stored in the ring cache (for multi-turn prefix reuse).
@@ -381,6 +385,8 @@ impl DFlashDrafter {
             target_layers,
             sliding_window,
             ring_cap,
+            min_likely: 0.0,
+            draft_cap: block_size.saturating_sub(1),
             fc,
             enc_norm,
             output_norm,
@@ -421,7 +427,13 @@ impl DFlashDrafter {
     }
 
     pub fn max_drafts(&self) -> usize {
-        self.block_size.saturating_sub(1)
+        self.draft_cap
+    }
+
+    /// For a target whose plain steps are fast: drafts of at most `cap` tokens, which end where the drafter is unsure.
+    pub fn short_drafts(&mut self, cap: usize) {
+        self.draft_cap = cap.min(self.block_size.saturating_sub(1));
+        self.min_likely = 0.25;
     }
 
     pub fn reset(&mut self) {
@@ -430,8 +442,8 @@ impl DFlashDrafter {
         self.cached_tokens.clear();
     }
 
-    /// Rewind the ring KV cache to match a prefix-cached turn `prefix` (`0..cache_n`).
-    /// Returns true if all positions in the active sliding window of `prefix` are still intact in the ring.
+    /// Rewinds the ring KV cache to a prefix-cached turn `prefix` (`0..cache_n`). True if the ring still holds at least half
+    /// a window of it (or all of a shorter prefix): the drafter then starts with the positions that are left.
     pub fn try_reuse_prefix(&mut self, prefix: &[u32]) -> bool {
         if prefix.is_empty() {
             self.reset();
@@ -441,14 +453,12 @@ impl DFlashDrafter {
         if n > self.ctx_pos || n > self.cached_tokens.len() || self.cached_tokens[..n] != *prefix {
             return false;
         }
-        // Check that ring wrap-around has not overwritten any entry in the window [win_start, n).
-        let oldest_intact = self.ctx_pos.saturating_sub(self.ring_cap);
-        let win_start = n.saturating_sub(self.sliding_window);
-        if oldest_intact > win_start {
+        let left = window_left(n, self.ctx_pos, self.ring_cap, self.sliding_window);
+        if left < n.min(self.sliding_window / 2) {
             return false;
         }
         self.ctx_pos = n;
-        self.ctx_len = n.min(self.sliding_window);
+        self.ctx_len = left;
         self.cached_tokens.truncate(n);
         true
     }
@@ -924,6 +934,7 @@ impl DFlashDrafter {
         let mut out = Vec::with_capacity(n_draft);
         let mut dists = if sampled { Vec::with_capacity(n_draft) } else { Vec::new() };
         let mut prev_tok = anchor_tok as usize;
+        let mut likely = 1.0f32;
         for pos in 0..n_draft {
             let p_off = prev_tok * prev_rb;
             if p_off + prev_rb <= prev_data.len() {
@@ -955,6 +966,14 @@ impl DFlashDrafter {
                 if sc > best_score {
                     best_score = sc;
                     best_idx = ci;
+                }
+            }
+            if self.min_likely > 0.0 {
+                // Decided before the token is drawn: a cut that depended on it would skew sampled text.
+                let sum: f32 = scores[..cands.len()].iter().map(|s| ((s - best_score) * inv_t).exp()).sum();
+                likely /= sum.max(1.0);
+                if pos > 0 && likely < self.min_likely {
+                    break;
                 }
             }
             let chosen_id = if sampled {
@@ -1093,26 +1112,76 @@ pub fn has_dflash_for(model_path: &Path) -> bool {
     find_dflash_sibling(model_path).is_some()
 }
 
-/// Look for a `dflash-*.gguf` sibling in the same directory as `model_path` whose stem shares the model's
-/// leading prefix (e.g. `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` -> `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`).
+/// How many positions right before `n` a ring of `cap` that was written up to `end` still holds, at most `window`.
+fn window_left(n: usize, end: usize, cap: usize, window: usize) -> usize {
+    n.saturating_sub(end.saturating_sub(cap)).min(window)
+}
+
+/// Whether a file name is a DFlash drafter's: `dflash-<model>-<quant>.gguf` or `<model>-DFlash2-<quant>.gguf`.
+fn is_drafter_name(lower: &str) -> bool {
+    lower.starts_with("dflash-") || lower.contains("-dflash")
+}
+
+/// Whether the drafter file `drafter` belongs to the model file stem `model` (both lower case). `<model>-dflash2-*` names
+/// the model it was made for, which the stem must start with; `dflash-*` has to contain the stem's first three parts
+/// (`Muse-Glimmer-1.5-30B-INT4-Q4_K` -> `dflash-Muse-Glimmer-1.5-30B-Q4_K_M`).
+fn drafter_fits(drafter: &str, model: &str) -> bool {
+    let name = drafter.strip_prefix("dflash-").unwrap_or(drafter);
+    if let Some((base, _)) = name.split_once("-dflash") {
+        return !base.is_empty()
+            && model
+                .strip_prefix(base)
+                .is_some_and(|r| r.is_empty() || r.starts_with(['-', '.', '_']));
+    }
+    let prefix = model.split('-').take(3).collect::<Vec<_>>().join("-");
+    drafter.starts_with("dflash-") && !prefix.is_empty() && name.contains(&prefix)
+}
+
+/// The drafter next to `model_path` that belongs to it, the smallest (fastest) file if there are several.
 fn find_dflash_sibling(model_path: &Path) -> Option<std::path::PathBuf> {
     let dir = model_path.parent()?;
     let stem = model_path.file_stem()?.to_str()?.to_ascii_lowercase();
-    let prefix: String = stem.split('-').take(3).collect::<Vec<_>>().join("-");
-    if prefix.is_empty() {
+    if is_drafter_name(&stem) {
         return None;
     }
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = entry.path();
-        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        if lower.starts_with("dflash-") && lower.ends_with(".gguf") && lower.contains(&prefix) {
-            return Some(p);
-        }
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            name.ends_with(".gguf") && drafter_fits(&name, &stem)
+        })
+        .min_by_key(|p| (std::fs::metadata(p).map_or(u64::MAX, |m| m.len()), p.clone()))
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::{drafter_fits, window_left};
+
+    #[test]
+    fn rewound_ring_keeps_what_was_not_overwritten() {
+        // Short text: everything is there. Long text rewound by 500: the ring lost the oldest 468 of the window.
+        assert_eq!(window_left(300, 400, 2080, 2048), 300);
+        assert_eq!(window_left(5000, 5000, 2080, 2048), 2048);
+        assert_eq!(window_left(4500, 5000, 2080, 2048), 1580);
+        assert_eq!(window_left(1000, 5000, 2080, 2048), 0);
     }
-    None
+
+    #[test]
+    fn drafters_go_with_their_model() {
+        let muse = "dflash-muse-glimmer-1.5-30b-q4_k_m.gguf";
+        assert!(drafter_fits(muse, "muse-glimmer-1.5-30b-int4-q4_k"));
+        assert!(!drafter_fits(muse, "lfm3-1.7b-q4_k_m"));
+        for d in ["lfm3-1.7b-dflash2-q8_0.gguf", "dflash-lfm3-1.7b-dflash2-q8_0.gguf"] {
+            assert!(drafter_fits(d, "lfm3-1.7b-q4_k_m"));
+            assert!(drafter_fits(d, "lfm3-1.7b-ad-q6_k"));
+            assert!(drafter_fits(d, "lfm3-1.7b"));
+            assert!(!drafter_fits(d, "lfm3-vl-2b-q4_k_m"));
+            assert!(!drafter_fits(d, "lfm3-1.7bx-q4_k_m"));
+        }
+        assert!(!drafter_fits("lfm3-1.7b-q8_0.gguf", "lfm3-1.7b-q4_k_m"));
+    }
 }
 
 #[cfg(test)]

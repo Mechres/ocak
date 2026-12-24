@@ -7,6 +7,11 @@ layout(set = 0, binding = 0) readonly buffer BCX { float bcx[]; };
 layout(set = 0, binding = 1) readonly buffer W { float cw[]; };
 layout(set = 0, binding = 2) buffer ST { float st[]; };
 layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+#ifdef SNAP
+// Draft verification: the history after each token but the last also goes to snapshot slot `ti` (rollback points),
+// slot stride n_embd * (l_cache - 1) floats.
+layout(set = 0, binding = 4) writeonly buffer SN { float snap[]; };
+#endif
 layout(push_constant) uniform PC { uint n_embd; uint l_cache; uint batch; } pc;
 void main() {
     uint e = gl_GlobalInvocationID.x;
@@ -27,6 +32,9 @@ void main() {
         for (uint t = 0u; t + 1u < MAXD; t++) if (t + 1u < d_conv) h[t] = h[t + 1u];
         for (uint t = 0u; t < MAXD; t++) if (t == d_conv - 1u) h[t] = bx;
         o[ti * pc.n_embd + e] = c * acc;
+#ifdef SNAP
+        if (ti + 1u < pc.batch) for (uint t = 0u; t < MAXD; t++) if (t < d_conv) snap[ti * pc.n_embd * d_conv + sb + t] = h[t];
+#endif
     }
     for (uint t = 0u; t < MAXD; t++) if (t < d_conv) st[sb + t] = h[t];
 }

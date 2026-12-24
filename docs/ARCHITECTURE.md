@@ -115,9 +115,12 @@ so greedy output is exactly the same with MTP on or off (`ci/mtp_lossless.sh` ch
 recurrent layers, the state after each drafted token is snapshotted so rejected drafts can be
 rolled back.
 
-Models with a sibling DFlash / DFlash-2 block-diffusion drafter (`dflash-*.gguf`, e.g. Muse Glimmer 1.5 30B)
-use lossless greedy verification and exact rejection sampling at `temperature > 0`, and dense models that spill
-to host memory can also use a small same-family draft model (`OCAK_DRAFT_MODEL`).
+Models with a sibling DFlash / DFlash-2 block-diffusion drafter (`dflash-*.gguf` for Muse Glimmer 1.5 30B,
+`LFM3-1.7B-DFlash2-*.gguf` for LFM3 1.7B) use lossless greedy verification and exact rejection sampling at
+`temperature > 0`, and dense models that spill to host memory can also use a small same-family draft model
+(`OCAK_DRAFT_MODEL`). On LFM3 the verify also keeps the short-conv state after every token for the rollback, and drafts
+are short (7 tokens, ended early where the drafter is unsure): its plain steps are so fast that verifying unlikely
+tokens costs more than it saves.
 
 Models without an MTP or DFlash drafter use **prompt lookup** instead: the most recent earlier occurrence of the
 current n-gram in the prompt and output so far proposes following tokens (3 on recurrent/hybrid models including
