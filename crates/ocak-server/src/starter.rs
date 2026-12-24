@@ -84,17 +84,8 @@ const ENTRIES: &[Entry] = &[
         header: header!("gemma-4-E4B-it-Q4_K_M"),
     },
     Entry {
-        name: "Qwen3.5 4B",
-        about: "Small and quick, for everyday questions and simple code.",
-        repo: "unsloth/Qwen3.5-4B-GGUF",
-        file: "Qwen3.5-4B-Q4_K_M.gguf",
-        proj: None,
-        audio: false,
-        header: header!("Qwen3.5-4B-Q4_K_M"),
-    },
-    Entry {
         name: "LFM2.5 2.6B",
-        about: "Very quick, for short questions and simple text work.",
+        about: "Small and very quick, for everyday questions and simple code.",
         repo: "LiquidAI/LFM2.5-2.6B-GGUF",
         file: "LFM2.5-2.6B-Q4_K_M.gguf",
         proj: None,
