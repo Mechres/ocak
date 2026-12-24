@@ -640,7 +640,7 @@ fn dgpu_free(ctx: &VkContext) -> Option<u64> {
 
 /// Whether `bytes` more fit in VRAM with 256 MiB left free (true without a figure: there only a failed allocation
 /// tells).
-fn vram_fits(ctx: &VkContext, bytes: u64) -> bool {
+pub(crate) fn vram_fits(ctx: &VkContext, bytes: u64) -> bool {
     dgpu_free(ctx).is_none_or(|free| free >= bytes + (256 << 20))
 }
 

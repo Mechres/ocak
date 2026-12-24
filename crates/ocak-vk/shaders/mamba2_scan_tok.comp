@@ -6,6 +6,7 @@
 //   y[h, p] = (sum_n s[p, n] * C[g, n] + D[h] * x[h, p]) * silu(z[h, p])
 // Each 32-lane cluster owns one state row `row = h * head_dim + p` in registers (coalesced
 // lane + 32 * r access to state, B and C), with no shared memory and no workgroup barriers.
+// The token rows start at `row0` (one sequence of a multi-sequence step; no snapshots then).
 // 8 rows per 256-thread workgroup. Requires d_state <= 128.
 #define RPW 8u
 #define MAXR 4u
@@ -28,6 +29,7 @@ layout(push_constant) uniform PC {
     uint head_dim;
     uint batch;
     uint snap_n;
+    uint row0;
 } pc;
 void main() {
     uint lane = gl_LocalInvocationID.x & 31u;
@@ -48,7 +50,7 @@ void main() {
     float A = a[h];
     float Dh = d[h];
     float dtb = dt_b[h];
-    for (uint t = 0u; t < pc.batch; t++) {
+    for (uint t = pc.row0; t < pc.row0 + pc.batch; t++) {
         uint xb = t * pc.conv_ch;
         float dtv = zxd[t * pc.in_w + dt_off] + dtb;
         float dts = dtv > 20.0 ? dtv : log(1.0 + exp(dtv));

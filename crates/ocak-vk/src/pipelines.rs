@@ -653,13 +653,13 @@ impl Pipelines {
                 5,
                 16,
             )?,
-            mamba2_conv: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mamba2_conv.spv")), "mamba2_conv", 6, 24)?,
+            mamba2_conv: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mamba2_conv.spv")), "mamba2_conv", 6, 28)?,
             mamba2_scan: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mamba2_scan.spv")), "mamba2_scan", 7, 32)?,
             mamba2_scan_tok: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/mamba2_scan_tok.spv")),
                 "mamba2_scan_tok",
                 8,
-                36,
+                40,
             )?,
             deltanet_step: bp_dn(
                 include_bytes!(concat!(env!("OUT_DIR"), "/deltanet_step.spv")),

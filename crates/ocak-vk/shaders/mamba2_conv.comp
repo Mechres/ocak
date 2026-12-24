@@ -1,7 +1,7 @@
 #version 460
 // Mamba2 causal depthwise conv + bias + SiLU over `batch` tokens (Nemotron-H). Like ssm_conv_silu, but the input rows
 // are strided (the xBC slice of the fused in_proj output: x[t * x_stride + x_off + ch]) and a per-channel bias is
-// added before SiLU. One thread per channel; the (k_conv - 1)-tap history lives in registers across the token loop.
+// added before SiLU. The rows start at `row0` (one sequence of a multi-sequence step; no snapshots then). One thread per channel; the (k_conv - 1)-tap history lives in registers across the token loop.
 #define MAXD 8u
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer X { float x[]; };
@@ -10,7 +10,7 @@ layout(set = 0, binding = 2) readonly buffer B { float cb[]; };
 layout(set = 0, binding = 3) buffer ST { float st[]; };
 layout(set = 0, binding = 4) writeonly buffer O { float o[]; };
 layout(set = 0, binding = 5) writeonly buffer SNAP { float snap[]; };
-layout(push_constant) uniform PC { uint channels; uint k_conv; uint batch; uint x_stride; uint x_off; uint snap_n; } pc;
+layout(push_constant) uniform PC { uint channels; uint k_conv; uint batch; uint x_stride; uint x_off; uint snap_n; uint row0; } pc;
 void main() {
     uint ch = gl_GlobalInvocationID.x;
     if (ch >= pc.channels) return;
@@ -22,7 +22,7 @@ void main() {
     for (uint t = 0u; t < MAXD; t++) h[t] = (t < d_conv) ? st[sb + t] : 0.0;
     for (uint t = 0u; t <= MAXD; t++) w[t] = (t <= d_conv) ? cw[wb + t] : 0.0;
     float bias = cb[ch];
-    for (uint ti = 0u; ti < pc.batch; ti++) {
+    for (uint ti = pc.row0; ti < pc.row0 + pc.batch; ti++) {
         float xv = x[ti * pc.x_stride + pc.x_off + ch];
         float acc = bias + xv * w[d_conv];
         for (uint t = 0u; t < MAXD; t++) if (t < d_conv) acc += h[t] * w[t];

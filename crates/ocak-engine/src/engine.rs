@@ -1354,7 +1354,7 @@ impl NativeEngine {
             mtp_drafted: slot.mtp_drafted,
             mtp_accepted: slot.mtp_accepted,
             use_dflash: false,
-            pending_snap: None,
+            pending_snap: slot.park_snap.take().flatten(),
         };
         let r = self.decode_solo(req, st, on_chunk, Some(yield_now));
         self.end_solo_lease();
@@ -2913,9 +2913,10 @@ impl NativeEngine {
         };
         // The slot takes the working state with it after the prefill (`slot_state_save` exchanges handles) and leaves a
         // fresh one: no in-place or turn-start resume point describes the working state after that.
+        let mut turn_snap = None;
         if self.cfg.is_hybrid && !self.rec_ok {
             self.linear_cached.clear();
-            self.linear_snap = None;
+            turn_snap = self.linear_snap.take().filter(|_| slot_turn_snap(&self.cfg.arch));
         }
         let (cache_n, mut pages) = match matched {
             Ok(v) => v,
@@ -2952,7 +2953,12 @@ impl NativeEngine {
                 }
             }
         }
+        let snap_at = self
+            .linear_snap_point(&tokens, cache_n, has_images)
+            .filter(|_| slot_turn_snap(&self.cfg.arch));
         Ok(PreparedSlot {
+            snap_at,
+            turn_snap,
             tokens,
             spans,
             has_images,
@@ -2969,43 +2975,30 @@ impl NativeEngine {
 
     pub fn open_slot(&mut self, req: GenRequest) -> Result<ActiveSlot, EngineError> {
         let want_mtp = self.slot_mtp_ok(&req);
-        let PreparedSlot {
-            tokens,
-            spans,
-            has_images,
-            cache_keys,
-            slot_delta,
-            rec_slot,
-            swa_lease,
-            cache_n,
-            pages,
-            prompt_len,
-            mtp_rows: _,
-        } = self.prepare_slot(&req)?;
+        let mut prep = self.prepare_slot(&req)?;
+        let (rec_slot, swa_lease, cache_n, prompt_len) = (prep.rec_slot, prep.swa_lease, prep.cache_n, prep.prompt_len);
         let mut mtp_rows: Vec<Vec<f32>> = Vec::new();
         if let Some(l) = swa_lease {
             self.exec.set_swa_lease(l);
         }
         let t_prefill = Instant::now();
-        if has_images {
-            if let Err(e) = self.prefill_with_images(&tokens, &spans, &req.images, &pages, cache_n, false) {
-                self.pager.release(&pages);
+        if prep.has_images {
+            if let Err(e) = self.prefill_with_images(&prep.tokens, &prep.spans, &req.images, &prep.pages, cache_n, false) {
+                self.pager.release(&prep.pages);
                 self.swa_end(swa_lease, None);
                 let _ = self.exec.set_rope_delta(0);
                 return Err(e);
             }
         } else if cache_n < prompt_len {
-            let snap_points = self.plan_snap_points(&tokens, cache_n);
-            let mut bounds = snap_points;
-            bounds.push(prompt_len);
+            let bounds = self.slot_bounds(&prep);
             let mut seg_start = cache_n;
             for &seg_end in &bounds {
                 let is_last = seg_end == prompt_len;
-                let r = if is_last && want_mtp {
+                let mut r = if is_last && want_mtp {
                     // Collect the last 256 residual hidden rows for the slot's MTP drafter warm-up.
                     match self
                         .exec
-                        .forward_batch_collect_hiddens_tail(&tokens[seg_start..seg_end], seg_start, &pages, 256)
+                        .forward_batch_collect_hiddens_tail(&prep.tokens[seg_start..seg_end], seg_start, &prep.pages, 256)
                     {
                         Ok(rows) => {
                             let len = rows.len();
@@ -3020,39 +3013,44 @@ impl NativeEngine {
                         logits: is_last,
                         hidden: false,
                     };
-                    self.exec.forward_batch(&tokens[seg_start..seg_end], seg_start, &pages, out)
+                    self.exec
+                        .forward_batch(&prep.tokens[seg_start..seg_end], seg_start, &prep.pages, out)
                 };
+                if r.is_ok() && !is_last {
+                    r = self.slot_snapshot(&mut prep, seg_end);
+                }
                 if let Err(e) = r {
-                    self.pager.release(&pages);
+                    self.pager.release(&prep.pages);
                     if let Some(id) = rec_slot {
                         self.release_rec_slot(id);
                     }
                     self.swa_end(swa_lease, None);
                     return Err(e);
                 }
-                if !is_last {
-                    self.store_snapshot(&tokens, seg_end);
-                }
                 seg_start = seg_end;
             }
         }
-        self.finish_slot_open(
-            &req,
-            PreparedSlot {
-                tokens,
-                spans,
-                has_images,
-                cache_keys,
-                slot_delta,
-                rec_slot,
-                swa_lease,
-                cache_n,
-                pages,
-                prompt_len,
-                mtp_rows,
-            },
-            t_prefill.elapsed().as_secs_f64() * 1000.0,
-        )
+        prep.mtp_rows = mtp_rows;
+        self.finish_slot_open(&req, prep, t_prefill.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// Prompt positions where a slot's evaluation stops for a snapshot, then the prompt end.
+    fn slot_bounds(&self, p: &PreparedSlot) -> Vec<usize> {
+        let mut bounds = self.plan_snap_points(&p.tokens, p.cache_n);
+        bounds.extend(p.snap_at);
+        bounds.sort_unstable();
+        bounds.dedup();
+        bounds.push(p.prompt_len);
+        bounds
+    }
+
+    /// The state at position `at` of a slot's prompt, just evaluated: stores the snapshots due there.
+    fn slot_snapshot(&mut self, p: &mut PreparedSlot, at: usize) -> Result<(), EngineError> {
+        self.store_snapshot(&p.tokens, at);
+        if p.snap_at == Some(at) {
+            p.turn_snap = self.exec.export_linear_state()?.map(|b| (p.tokens[..at].to_vec(), b));
+        }
+        Ok(())
     }
 
     /// Whether `begin_slot_chunked` can interleave this request's prompt evaluation with other slots' decode
@@ -3088,8 +3086,7 @@ impl NativeEngine {
         let _ = self.exec.set_rope_delta(0);
         let prep = self.prepare_slot(&req)?;
         // Chunks stop at the recurrent-state snapshot points so the prefix cache keeps getting its snapshots.
-        let mut bounds = self.plan_snap_points(&prep.tokens, prep.cache_n);
-        bounds.push(prep.prompt_len);
+        let bounds = self.slot_bounds(&prep);
         if self.cfg.is_hybrid {
             self.hybrid_pending = true;
         }
@@ -3159,7 +3156,7 @@ impl NativeEngine {
         r?;
         p.next = end;
         if !is_last && p.bounds.get(p.bound_idx) == Some(&end) {
-            self.store_snapshot(&p.prep.tokens, end);
+            self.slot_snapshot(&mut p.prep, end)?;
             p.bound_idx += 1;
         }
         Ok(is_last)
@@ -3197,6 +3194,7 @@ impl NativeEngine {
             pages,
             prompt_len,
             mtp_rows,
+            turn_snap,
             ..
         } = prep;
         // Native MTP state for multi-slot decode: the prefill collected the prompt tail's residual hidden rows
@@ -3271,7 +3269,7 @@ impl NativeEngine {
             rec_slot,
             swa_lease,
             swa_written: 0,
-            park_snap: None,
+            park_snap: (rec_slot.is_some() && slot_turn_snap(&self.cfg.arch)).then_some(turn_snap),
             lp_k: req.logprobs,
             logprobs: Vec::new(),
             rope_delta: slot_delta,
@@ -3538,6 +3536,9 @@ struct PreparedSlot {
     prompt_len: usize,
     /// Residual hidden rows of the evaluated prompt tail (last <= 256 tokens) for the slot's MTP warm-up.
     mtp_rows: Vec<Vec<f32>>,
+    /// Nemotron-H: where to take the turn-start snapshot, and the one that `close_slot` parks with the sequence.
+    snap_at: Option<usize>,
+    turn_snap: Option<(Vec<u32>, Vec<u8>)>,
 }
 
 /// A slot whose prompt is being evaluated chunk by chunk (see `Engine::begin_slot_chunked`).
@@ -4163,9 +4164,11 @@ fn park_max() -> usize {
     std::env::var("OCAK_PARK_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
 }
 
-/// Shortest sequence worth parking (`OCAK_PARK_MIN`, default 256 tokens): a shorter one costs little to evaluate again.
-fn park_min() -> usize {
-    std::env::var("OCAK_PARK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
+/// Shortest sequence worth parking (`OCAK_PARK_MIN`, default 256 tokens, Nemotron-H 1024): a shorter one costs little to
+/// evaluate again. Nemotron-H's Mamba states make even a short sequence 50-170 MiB.
+fn park_min(arch: &str) -> usize {
+    let default = if arch.starts_with("nemotron_h") { 1024 } else { 256 };
+    std::env::var("OCAK_PARK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 /// Reuse a finished slot's full sequence when a later concurrent request extends the same token history.
@@ -4243,6 +4246,12 @@ fn linear_snap_min() -> usize {
 /// `<|im_start|>` turn (`linear_snap_point`): the next chat turn re-renders the generation header, not the text before.
 fn turn_snap_arch(arch: &str) -> bool {
     arch == "qwen4exp" || arch.starts_with("nemotron_h")
+}
+
+/// Models whose slots keep their sequence for the next turn as the single-request path does (parked in host memory with
+/// its turn-start snapshot). Qwen4 does so only for a request that came from there: see `slot_prefix_enabled`.
+fn slot_turn_snap(arch: &str) -> bool {
+    arch.starts_with("nemotron_h")
 }
 
 /// Linear-state executors that keep the state at the end of the prompt: Inkling, and NemoChonk, whose `[INST] .. [/INST]`
@@ -4709,7 +4718,7 @@ impl NativeEngine {
     /// Copies the live sequence into host memory (dropping the least recently used parked one past `OCAK_PARK_SEQS`).
     fn park_live(&mut self) -> Result<(), EngineError> {
         let len = self.linear_cached.len().max(self.linear_snap.as_ref().map_or(0, |(t, _)| t.len()));
-        if park_max() == 0 || !self.exec.supports_hybrid_slots() || len < park_min() {
+        if park_max() == 0 || !self.exec.supports_hybrid_slots() || len < park_min(&self.cfg.arch) {
             return Ok(());
         }
         let tokens = std::mem::take(&mut self.linear_cached);
@@ -4799,7 +4808,7 @@ impl NativeEngine {
     ) -> Result<(), EngineError> {
         let slot = solo.is_none();
         let snap = solo.flatten();
-        let Some(tokens) = evaluated_history(tokens, eval_len, park_min()) else {
+        let Some(tokens) = evaluated_history(tokens, eval_len, park_min(&self.cfg.arch)) else {
             return Ok(());
         };
         let len = tokens.len();
@@ -6792,7 +6801,7 @@ mod tests {
                 thinking: None,
                 images: Vec::new(),
             };
-            let list: String = (1..=60).map(|i| format!("Item {i} costs {} coins.\n", i * 7 % 50 + 3)).collect();
+            let list: String = (1..=120).map(|i| format!("Item {i} costs {} coins.\n", i * 7 % 50 + 3)).collect();
             let cases = [
                 mk(&list, 0.0, &[]),
                 mk(&list, 0.8, &[]),
@@ -6883,9 +6892,7 @@ mod tests {
             // The next turn reuses what the handed-over sequence left behind, as after an uninterrupted run.
             eng.clear_kv();
             let next = mk(&format!("{list}{}", eng.generate(&cases[0], |_, _| true).unwrap().text), 0.0, &[]);
-            let reusable = eng.generate(&next, |_, _| true).unwrap().timings.cache_n;
-            eng.clear_kv();
-            let want = eng.generate(&next, |_, _| true).unwrap().tokens;
+            let want = eng.generate(&next, |_, _| true).unwrap();
             eng.clear_kv();
             let Generated::Slot(first) = eng.generate_yielding(&cases[0], |_, _| true, &|| true).unwrap() else {
                 panic!("did not yield");
@@ -6897,8 +6904,8 @@ mod tests {
             }
             let got = eng.generate(&next, |_, _| true).unwrap();
             eprintln!("{model}: next turn reuses {} tokens", got.timings.cache_n);
-            assert_eq!(got.timings.cache_n, reusable, "{model}: prefix reuse after a hand-over");
-            assert_eq!(got.tokens, want, "{model}: turn after a hand-over");
+            assert_eq!(got.timings.cache_n, want.timings.cache_n, "{model}: prefix reuse after a hand-over");
+            assert_eq!(got.tokens, want.tokens, "{model}: turn after a hand-over");
         }
     }
 
@@ -6960,8 +6967,22 @@ mod tests {
         }
         assert_eq!(eng.backend_name(), solo_backend, "slot engine loaded on another backend");
         assert!(eng.supports_multi_slot(), "multi-slot should be supported");
-        let last = prompts.len() - 1;
-        let mut slots: Vec<_> = prompts[..last].iter().map(|p| eng.open_slot(mk(p)).unwrap()).collect();
+        let mut last = prompts.len() - 1;
+        let mut slots = Vec::new();
+        for (i, p) in prompts[..last].iter().enumerate() {
+            match eng.open_slot(mk(p)) {
+                Ok(s) => slots.push(s),
+                // No device memory for another sequence (large models): fewer slots, the last one opened mid-decode.
+                Err(super::EngineError::SlotsBusy) if i >= 2 => {
+                    eprintln!("{i} slots fit");
+                    last = i - 1;
+                    let s = slots.pop().unwrap();
+                    eng.close_slot(s);
+                    break;
+                }
+                Err(e) => panic!("slot {i}: {e}"),
+            }
+        }
         let mut order: Vec<usize> = (0..last).collect();
         let mut done: Vec<Option<Vec<u32>>> = vec![None; prompts.len()];
         let mut steps = 0;
@@ -6981,7 +7002,7 @@ mod tests {
                 }
             }
         }
-        for (i, w) in want.iter().enumerate() {
+        for (i, w) in want.iter().enumerate().take(last + 1) {
             assert_eq!(done[i].as_ref().unwrap(), w, "slot {i} differs from solo generate");
         }
     }

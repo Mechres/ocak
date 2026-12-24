@@ -10,7 +10,7 @@ use std::sync::Arc;
 use ocak_gguf::{GgufFile, TensorInfo};
 use ocak_vk::{Buffer, VkContext};
 
-use crate::exec::{EngineError, Executor, Out};
+use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::ExpertCache;
 use crate::nemochonk_vk::{cpu_latent_experts, upload_experts, upload_f32, upload_weight, WeightBuf};
 use crate::nemotron_h_exec::{weight_scales, NemotronHCfg, NhKind};
@@ -129,6 +129,27 @@ struct VkScratch {
     pt: Buffer,
 }
 
+/// One sequence's KV caches (room for `cap` tokens) and Mamba states; without buffers for a slot that has none yet.
+#[derive(Default)]
+struct SeqSet {
+    conv: Vec<Buffer>,
+    ssm: Vec<Buffer>,
+    kv: Vec<Buffer>,
+    cap: usize,
+}
+
+/// A sequence in host memory: its Mamba states and the KV pages of its first `len` tokens, back to back.
+struct Parked {
+    data: Vec<u8>,
+    len: usize,
+}
+
+/// One row of a multi-sequence step.
+struct RowSeq {
+    slot: usize,
+    pos: usize,
+}
+
 pub struct NemotronHVkExec {
     g: Arc<GgufFile>,
     ctx: Arc<VkContext>,
@@ -147,6 +168,18 @@ pub struct NemotronHVkExec {
     layers: Vec<VkLayer>,
     conv_states: Vec<Buffer>,
     ssm_states: Vec<Buffer>,
+    /// Tokens the working KV caches hold room for: `max_ctx`, or less while slots are in use (0: no working buffers,
+    /// a slot took them).
+    cap: usize,
+    /// Sequences of the multi-slot decode; `slot_state_save` / `load` swap one with the working caches and states.
+    slots: Vec<Option<SeqSet>>,
+    /// Buffers of a finished slot, larger than the working ones: the next sequence takes them.
+    spare: Option<SeqSet>,
+    /// Sequences of the running multi-slot step (empty: all rows belong to the working sequence).
+    rows: Vec<RowSeq>,
+    parked: Vec<Option<Parked>>,
+    /// Memory of a dropped parked sequence, for the next one (touching new pages takes about as long as the copy).
+    park_buf: Vec<u8>,
     /// Lazy per-Mamba-layer rollback snapshots for multi-token speculative verification (prompt lookup / draft model).
     rec_snaps: Option<Vec<(Buffer, Buffer)>>,
     kv_caches: Vec<Buffer>,
@@ -156,6 +189,9 @@ pub struct NemotronHVkExec {
 }
 
 const VERIFY_MAX: usize = 4;
+
+/// First KV capacity of a slot; it doubles as needed.
+const SLOT_CAP0: usize = 4096;
 
 impl NemotronHVkExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
@@ -490,6 +526,12 @@ impl NemotronHVkExec {
             layers,
             conv_states,
             ssm_states,
+            cap: max_ctx,
+            slots: Vec::new(),
+            spare: None,
+            rows: Vec::new(),
+            parked: Vec::new(),
+            park_buf: Vec::new(),
             rec_snaps: None,
             kv_caches,
             b,
@@ -525,6 +567,129 @@ impl NemotronHVkExec {
         Ok(())
     }
 
+    /// Buffers for one more sequence with KV for `cap` tokens. The states are read and written by every token and must
+    /// fit in VRAM; the KV may go to host memory.
+    fn new_seq(&self, cap: usize) -> Result<SeqSet, EngineError> {
+        let c = &self.cfg;
+        let conv = ((c.ssm_d_conv - 1) * c.conv_channels() * 4).max(64) as u64;
+        let ssm = (c.ssm_d_inner * c.ssm_d_state * 4).max(64) as u64;
+        let n = c.n_mamba_layers();
+        if !crate::qwen4_vk::vram_fits(&self.ctx, (conv + ssm) * n as u64) {
+            return Err(EngineError::SlotsBusy);
+        }
+        let mk =
+            |bytes: u64| -> Result<Vec<Buffer>, EngineError> { (0..n).map(|_| self.ctx.create_device_buffer(bytes).map_err(be)).collect() };
+        Ok(SeqSet {
+            conv: mk(conv)?,
+            ssm: mk(ssm)?,
+            kv: self.new_kv(cap)?,
+            cap,
+        })
+    }
+
+    /// The working buffers a parked sequence of `len` tokens consists of, with the bytes of each.
+    fn park_parts(&self, len: usize) -> Vec<(&Buffer, u64)> {
+        let c = &self.cfg;
+        let kv = (0..c.n_layer)
+            .filter(|&i| c.kinds[i] == NhKind::Attn)
+            .map(|i| (len.div_ceil(PAGE_TOKENS) * ocak_vk::kv_page_words(c.head_count_kv[i], c.head_dim)) as u64 * 4);
+        let states = self.conv_states.iter().chain(&self.ssm_states).map(|b| (b, b.size()));
+        states.chain(self.kv_caches.iter().zip(kv)).collect()
+    }
+
+    /// Reads the parts of `park_parts` into `out`, many per submission.
+    fn read_parts(&self, len: usize, out: &mut [u8]) -> Result<(), EngineError> {
+        const BATCH: usize = 32 << 20;
+        let mut rest = out;
+        let (mut reads, mut bytes): (Vec<(&Buffer, u64, &mut [u8])>, usize) = (Vec::new(), 0);
+        for (b, n) in self.park_parts(len) {
+            let (part, tail) = std::mem::take(&mut rest).split_at_mut(n as usize);
+            rest = tail;
+            if !reads.is_empty() && bytes + part.len() > BATCH {
+                self.ctx.try_begin().map_err(be)?.finish_and_read(&mut reads).map_err(be)?;
+                reads.clear();
+                bytes = 0;
+            }
+            bytes += part.len();
+            reads.push((b, 0, part));
+        }
+        self.ctx.try_begin().map_err(be)?.finish_and_read(&mut reads).map_err(be)
+    }
+
+    fn keep_park_buf(&mut self, data: Vec<u8>) {
+        if self.park_buf.capacity() < data.capacity() {
+            self.park_buf = data;
+        }
+    }
+
+    /// Working buffers for a new sequence: a finished slot's when they are larger, new ones when a slot took them.
+    fn ensure_working(&mut self) -> Result<(), EngineError> {
+        if let Some(mut s) = self.spare.take_if(|s| s.cap > self.cap) {
+            self.swap_seq(&mut s);
+        }
+        if self.cap == 0 {
+            let mut s = self.new_seq(SLOT_CAP0.min(self.max_ctx))?;
+            self.swap_seq(&mut s);
+        }
+        Ok(())
+    }
+
+    fn new_kv(&self, cap: usize) -> Result<Vec<Buffer>, EngineError> {
+        let c = &self.cfg;
+        let sizes: Vec<u64> = (0..c.n_layer)
+            .filter(|&i| c.kinds[i] == NhKind::Attn)
+            .map(|i| (cap.div_ceil(PAGE_TOKENS) * ocak_vk::kv_page_words(c.head_count_kv[i], c.head_dim)) as u64 * 4)
+            .collect();
+        let vram = crate::qwen4_vk::vram_fits(&self.ctx, sizes.iter().sum());
+        if !vram {
+            eprintln!("ocak: VRAM full: a {cap}-token KV cache goes to host memory");
+        }
+        sizes
+            .iter()
+            .map(|&n| {
+                let n = n.max(64);
+                if vram {
+                    self.ctx.create_device_buffer(n).or_else(|_| self.ctx.create_gtt_buffer(n))
+                } else {
+                    self.ctx.create_gtt_buffer(n)
+                }
+                .map_err(be)
+            })
+            .collect()
+    }
+
+    /// `kv` with room for `cap` tokens and the same contents (pages lie in position order).
+    fn grown_kv(&self, kv: &[Buffer], cap: usize) -> Result<Vec<Buffer>, EngineError> {
+        let new = self.new_kv(cap)?;
+        let mut rec = self.ctx.try_begin().map_err(be)?;
+        for (a, b) in kv.iter().zip(&new) {
+            rec.copy_buf_region(a, 0, b, 0, a.size().min(b.size()));
+        }
+        rec.finish_and_wait().map_err(be)?;
+        Ok(new)
+    }
+
+    fn cap_for(&self, need: usize) -> usize {
+        need.next_power_of_two().max(SLOT_CAP0).min(self.max_ctx)
+    }
+
+    /// Room for `need` tokens in the working caches.
+    fn ensure_cap(&mut self, need: usize) -> Result<(), EngineError> {
+        if need > self.cap && self.cap < self.max_ctx {
+            let cap = self.cap_for(need);
+            self.kv_caches = self.grown_kv(&self.kv_caches, cap)?;
+            self.cap = cap;
+        }
+        Ok(())
+    }
+
+    fn swap_seq(&mut self, s: &mut SeqSet) {
+        std::mem::swap(&mut self.conv_states, &mut s.conv);
+        std::mem::swap(&mut self.ssm_states, &mut s.ssm);
+        std::mem::swap(&mut self.kv_caches, &mut s.kv);
+        std::mem::swap(&mut self.cap, &mut s.cap);
+    }
+
     fn run_chunk_inner(
         &mut self,
         tokens: &[u32],
@@ -545,6 +710,9 @@ impl NemotronHVkExec {
                 self.max_ctx
             )));
         }
+        if self.rows.is_empty() {
+            self.ensure_cap(pos0 + tokens.len())?;
+        }
         let c = &self.cfg;
         let ne = c.n_embd as u32;
         let eps = c.eps;
@@ -555,7 +723,13 @@ impl NemotronHVkExec {
         let n_used = c.n_used as u32;
         let hd = c.head_dim as u32;
         let nh = c.n_head as u32;
-        let snap_n = if verify_all { bt.saturating_sub(1) } else { 0 };
+        // Mamba states and KV caches of every row's own sequence; everything else runs on all rows at once.
+        let seqs: Vec<(&SeqSet, u32)> = self
+            .rows
+            .iter()
+            .filter_map(|r| Some((self.slots.get(r.slot)?.as_ref()?, r.pos as u32)))
+            .collect();
+        let snap_n = if verify_all && seqs.is_empty() { bt.saturating_sub(1) } else { 0 };
         let need_last_ffn = want_logits || want_hidden || argmax || verify_all;
 
         let mut rec = self.ctx.try_begin().map_err(be)?;
@@ -594,37 +768,80 @@ impl NemotronHVkExec {
                         (true, Some(snaps)) => (Some((&snaps[*idx].0, snap_n)), Some((&snaps[*idx].1, snap_n))),
                         _ => (None, None),
                     };
-                    rec.mamba2_conv_snap(
-                        &self.b.zxd,
-                        di,
-                        in_w,
-                        conv_w,
-                        conv_b,
-                        &self.conv_states[*idx],
-                        &self.b.xbc,
-                        ch,
-                        c.ssm_d_conv as u32,
-                        bt,
-                        csnap,
-                    );
-                    rec.barrier();
-                    rec.mamba2_scan_snap(
-                        &self.b.xbc,
-                        &self.b.zxd,
-                        dt_b,
-                        a,
-                        d,
-                        &self.ssm_states[*idx],
-                        &self.b.y,
-                        di,
-                        ch,
-                        in_w,
-                        c.ssm_n_head as u32,
-                        ng,
-                        c.ssm_d_state as u32,
-                        bt,
-                        ssnap,
-                    );
+                    for (t, (s, _)) in seqs.iter().enumerate() {
+                        rec.mamba2_conv_snap(
+                            &self.b.zxd,
+                            di,
+                            in_w,
+                            conv_w,
+                            conv_b,
+                            &s.conv[*idx],
+                            &self.b.xbc,
+                            ch,
+                            c.ssm_d_conv as u32,
+                            1,
+                            None,
+                            t as u32,
+                        );
+                    }
+                    if !seqs.is_empty() {
+                        rec.barrier();
+                    }
+                    for (t, (s, _)) in seqs.iter().enumerate() {
+                        rec.mamba2_scan_snap(
+                            &self.b.xbc,
+                            &self.b.zxd,
+                            dt_b,
+                            a,
+                            d,
+                            &s.ssm[*idx],
+                            &self.b.y,
+                            di,
+                            ch,
+                            in_w,
+                            c.ssm_n_head as u32,
+                            ng,
+                            c.ssm_d_state as u32,
+                            1,
+                            None,
+                            t as u32,
+                        );
+                    }
+                    if seqs.is_empty() {
+                        rec.mamba2_conv_snap(
+                            &self.b.zxd,
+                            di,
+                            in_w,
+                            conv_w,
+                            conv_b,
+                            &self.conv_states[*idx],
+                            &self.b.xbc,
+                            ch,
+                            c.ssm_d_conv as u32,
+                            bt,
+                            csnap,
+                            0,
+                        );
+                        rec.barrier();
+                        rec.mamba2_scan_snap(
+                            &self.b.xbc,
+                            &self.b.zxd,
+                            dt_b,
+                            a,
+                            d,
+                            &self.ssm_states[*idx],
+                            &self.b.y,
+                            di,
+                            ch,
+                            in_w,
+                            c.ssm_n_head as u32,
+                            ng,
+                            c.ssm_d_state as u32,
+                            bt,
+                            ssnap,
+                            0,
+                        );
+                    }
                     rec.barrier();
                     rec.rms_norm_groups_io(&self.b.y, 0, di, norm, 0, &self.b.yn, 0, di, di / ng, eps, bt, ng);
                     rec.barrier();
@@ -635,9 +852,15 @@ impl NemotronHVkExec {
                     Self::proj(&mut rec, wk, &self.b.cur, &self.b.k, bt);
                     Self::proj(&mut rec, wv, &self.b.cur, &self.b.v, bt);
                     rec.barrier();
-                    let kv = &self.kv_caches[*idx];
+                    let kv = seqs.first().map_or_else(|| &self.kv_caches[*idx], |(s, _)| &s.kv[*idx]);
                     let kvd = n_kv * hd;
-                    rec.kv_write_batch(&self.b.k, 0, &self.b.v, 0, kv, 0, &self.b.pt, 0, pos0 as u32, kvd, hd, bt);
+                    if seqs.is_empty() {
+                        rec.kv_write_batch(&self.b.k, 0, &self.b.v, 0, kv, 0, &self.b.pt, 0, pos0 as u32, kvd, hd, bt);
+                    }
+                    for (t, (s, pos)) in seqs.iter().enumerate() {
+                        let off = t as u64 * kvd as u64;
+                        rec.kv_write_batch(&self.b.k, off, &self.b.v, off, &s.kv[*idx], 0, &self.b.pt, 0, *pos, kvd, hd, 1);
+                    }
                     rec.barrier();
                     if bt >= 16 {
                         rec.attention_prefill(
@@ -659,6 +882,9 @@ impl NemotronHVkExec {
                     } else {
                         let qd = (nh * hd) as u64;
                         for t in 0..bt as u64 {
+                            let (kv, pos) = seqs
+                                .get(t as usize)
+                                .map_or((kv, pos0 as u32 + t as u32), |(s, p)| (&s.kv[*idx], *p));
                             rec.attention_swa(
                                 &self.b.q,
                                 t * qd,
@@ -671,7 +897,7 @@ impl NemotronHVkExec {
                                 nh,
                                 *n_kv,
                                 hd,
-                                pos0 as u32 + t as u32,
+                                pos,
                                 0,
                             );
                         }
@@ -1179,7 +1405,156 @@ impl Executor for NemotronHVkExec {
         format!("vulkan ({}, {})", self.cfg.arch, self.ctx.device_name())
     }
 
+    fn supports_hybrid_slots(&self) -> bool {
+        true
+    }
+
+    fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+        if self.slots.len() <= id {
+            self.slots.resize_with(id + 1, || None);
+        }
+        if self.slots[id].is_none() {
+            // The slot gets the working buffers after its prompt; that prompt needs some.
+            if self.cap == 0 {
+                match self.ensure_working() {
+                    Ok(()) => {}
+                    Err(EngineError::SlotsBusy) => return Ok(false),
+                    Err(e) => {
+                        eprintln!("ocak: nemotron slot {id} state not allocated: {e}");
+                        return Ok(false);
+                    }
+                }
+            }
+            self.slots[id] = Some(SeqSet::default());
+        }
+        Ok(true)
+    }
+
+    // Both exchange handles: `save` after a slot's prefill gives it the working buffers and leaves none, `load` / `save`
+    // around a single step swap its set in and out.
+    fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+        let mut set = self
+            .slots
+            .get_mut(id)
+            .and_then(Option::take)
+            .ok_or_else(|| EngineError::Backend(format!("nemotron slot {id} not allocated")))?;
+        self.swap_seq(&mut set);
+        self.slots[id] = Some(set);
+        Ok(())
+    }
+
+    fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+        self.slot_state_save(id)
+    }
+
+    fn slot_state_free(&mut self, id: usize) {
+        let Some(mut s) = self.slots.get_mut(id).and_then(Option::take) else {
+            return;
+        };
+        if self.cap == 0 {
+            self.swap_seq(&mut s);
+        } else if s.cap > self.cap.max(self.spare.as_ref().map_or(0, |s| s.cap)) {
+            self.spare = Some(s);
+        }
+    }
+
+    fn forward_multi_slot(&mut self, steps: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+        for s in steps {
+            let need = s.pos + 1;
+            if need > self.max_ctx {
+                return Err(EngineError::Context(format!("pos {} >= max_ctx {}", s.pos, self.max_ctx)));
+            }
+            let Some(set) = self.slots.get(s.rec_slot).and_then(Option::as_ref).filter(|s| s.cap > 0) else {
+                return Ok(None);
+            };
+            if need > set.cap {
+                let cap = self.cap_for(need);
+                let kv = self.grown_kv(&set.kv, cap)?;
+                if let Some(set) = self.slots[s.rec_slot].as_mut() {
+                    (set.kv, set.cap) = (kv, cap);
+                }
+            }
+        }
+        // Rows whose routed experts would not all fit in the smallest expert cache read them over PCIe: fewer at once.
+        let ids = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.op {
+                VkOp::Moe {
+                    storage: MoeStorage::Gpu { cache: Some(c), .. },
+                    ..
+                } => Some(c.slots.min(crate::expert_cache::MAX_IDS as u32) as usize),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(usize::MAX);
+        let group = (ids / self.cfg.n_used.max(1)).clamp(1, VERIFY_MAX);
+        let mut out = Vec::with_capacity(steps.len());
+        for g in steps.chunks(group) {
+            self.rows = g
+                .iter()
+                .map(|s| RowSeq {
+                    slot: s.rec_slot,
+                    pos: s.pos,
+                })
+                .collect();
+            let tokens: Vec<u32> = g.iter().map(|s| s.token).collect();
+            let r = self.run_chunk_inner(&tokens, 0, false, false, false, true);
+            self.rows.clear();
+            out.extend(r?.1);
+        }
+        Ok(Some(out))
+    }
+
+    fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
+        if len == 0 || len > self.cap {
+            return Ok(false);
+        }
+        let need = self.park_parts(len).iter().map(|p| p.1).sum::<u64>();
+        let mut data = std::mem::take(&mut self.park_buf);
+        if (data.capacity() as u64) < need {
+            let ram = need + (2 << 30);
+            if crate::gpu_mem::clamp_to_host(ram) < ram {
+                return Ok(false); // 2 GiB of RAM stay free
+            }
+            data = Vec::new();
+        }
+        data.resize(need as usize, 0);
+        self.read_parts(len, &mut data)?;
+        if self.parked.len() <= id {
+            self.parked.resize_with(id + 1, || None);
+        }
+        self.parked[id] = Some(Parked { data, len });
+        Ok(true)
+    }
+
+    fn unpark_sequence(&mut self, id: usize) -> Result<bool, EngineError> {
+        let Some(p) = self.parked.get_mut(id).and_then(Option::take) else {
+            return Ok(false);
+        };
+        self.ensure_working()?;
+        self.ensure_cap(p.len)?;
+        let mut at = 0;
+        for (b, n) in self.park_parts(p.len) {
+            self.ctx.upload(b, 0, &p.data[at..at + n as usize]).map_err(be)?;
+            at += n as usize;
+        }
+        self.keep_park_buf(p.data);
+        Ok(true)
+    }
+
+    fn drop_parked(&mut self, id: usize) {
+        if let Some(p) = self.parked.get_mut(id).and_then(Option::take) {
+            self.keep_park_buf(p.data);
+        }
+    }
+
+    fn parked_bytes(&self) -> u64 {
+        self.parked.iter().flatten().map(|p| p.data.len() as u64).sum()
+    }
+
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        self.ensure_working()?;
         for b in self.conv_states.iter().chain(&self.ssm_states) {
             self.ctx.zero_buffer(b).map_err(be)?;
         }
@@ -1287,5 +1662,72 @@ impl Executor for NemotronHVkExec {
 
     fn hidden(&self) -> &[f32] {
         &self.last_hidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Time of a step with 1..4 rows (rows from different texts), an estimate for batched slots.
+    #[test]
+    #[ignore = "benchmark: OCAK_NEMOTRON_TEST_MODEL"]
+    fn step_rows_throughput() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(m) = std::env::var("OCAK_NEMOTRON_TEST_MODEL") else { return };
+        let g = Arc::new(GgufFile::open(&m).unwrap());
+        let tok = ocak_tok::Tokenizer::from_gguf(&g).unwrap();
+        let mut ex = NemotronHVkExec::new(g, 16384).unwrap();
+        let kv: u64 = ex.kv_caches.iter().map(|b| b.size()).sum();
+        let st: u64 = ex.conv_states.iter().chain(&ex.ssm_states).map(|b| b.size()).sum();
+        eprintln!(
+            "KV of 16384 tokens {} MiB ({} layers), recurrent state {} MiB",
+            kv >> 20,
+            ex.kv_caches.len(),
+            st >> 20
+        );
+        let texts = [
+            "def insert(self, key):\n    if self.root is None:\n        self.root = Node(key)\n        return\n    current = self.root\n    while True:\n        if key < current.key:\n            if current.left is None:\n                current.left = Node(key)\n                break\n            current = current.left\n        else:\n            if current.right is None:\n                current.right = Node(key)\n                break\n            current = current.right\n",
+            "The Danube is the second-longest river in Europe. It flows through ten countries, more than any other river in the world, from the Black Forest in Germany to the Black Sea. Along its banks lie Vienna, Bratislava, Budapest and Belgrade, and for centuries it marked the frontier of the Roman Empire.",
+            "Um einen Hefeteig zu machen, erwaermt man die Milch leicht und loest die Hefe darin auf. Dann gibt man Mehl, Zucker, Butter und ein Ei dazu und knetet alles zu einem glatten Teig, der an einem warmen Ort eine Stunde gehen muss, bis er sich verdoppelt hat.",
+            "To solve the quadratic equation 3x^2 - 12x + 9 = 0, first divide both sides by 3 to get x^2 - 4x + 3 = 0. This factors into (x - 1)(x - 3) = 0, so the solutions are x = 1 and x = 3. We can check: 3 - 12 + 9 = 0 and 27 - 36 + 9 = 0.",
+        ];
+        let t: Vec<Vec<u32>> = texts.iter().map(|s| tok.encode(s, false, false)).collect();
+        let n0 = 512usize;
+        let ctx: Vec<u32> = (0..n0).map(|i| t[i / 60 % 4][i % 60]).collect();
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(
+            &ctx,
+            0,
+            &[],
+            Out {
+                logits: true,
+                hidden: false,
+            },
+        )
+        .unwrap();
+        for round in 0..3 {
+            for n in 1usize..=4 {
+                let mut pos = n0;
+                let reps = 48;
+                let mut t0 = Instant::now();
+                for r in 0..reps + 8 {
+                    if r == 8 {
+                        t0 = Instant::now();
+                    }
+                    let row: Vec<u32> = (0..n).map(|i| t[i][(r + 3) % t[i].len()]).collect();
+                    if n == 1 {
+                        // Every text in turn, as separate chats would be stepped.
+                        ex.forward_argmax(t[r % 4][(r / 4 + 3) % 60], pos, &[]).unwrap();
+                    } else {
+                        ex.forward_verify_argmax(&row, pos, &[]).unwrap().unwrap();
+                    }
+                    pos += n;
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+                eprintln!("round {round} rows {n}: {ms:.2} ms/step, {:.1} tok/s", n as f64 * 1e3 / ms);
+            }
+        }
     }
 }

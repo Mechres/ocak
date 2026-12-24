@@ -1017,10 +1017,11 @@ impl<'a> Recorder<'a> {
         k_conv: u32,
         batch: u32,
     ) {
-        self.mamba2_conv_snap(x, x_off, x_stride, cw, cb, state, out, channels, k_conv, batch, None);
+        self.mamba2_conv_snap(x, x_off, x_stride, cw, cb, state, out, channels, k_conv, batch, None, 0);
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// `row0`: first token row in `x` and `out` (without `snap` only).
     pub fn mamba2_conv_snap(
         &mut self,
         x: &Buffer,
@@ -1034,6 +1035,7 @@ impl<'a> Recorder<'a> {
         k_conv: u32,
         batch: u32,
         snap: Option<(&Buffer, u32)>,
+        row0: u32,
     ) {
         assert!(
             (2..=9).contains(&k_conv),
@@ -1043,7 +1045,7 @@ impl<'a> Recorder<'a> {
             Some((b, n)) if n > 0 => (b.buf, n),
             _ => (state.buf, 0u32),
         };
-        let pc = [channels, k_conv, batch, x_stride, x_off, snap_n];
+        let pc = [channels, k_conv, batch, x_stride, x_off, snap_n, row0];
         self.dispatch_raw(
             &self.ctx.pipelines.mamba2_conv,
             &[x.buf, cw.buf, cb.buf, state.buf, out.buf, snap_buf],
@@ -1078,7 +1080,7 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         self.mamba2_scan_snap(
-            xbc, zxd, dt_b, a, d, state, y, d_inner, conv_ch, in_w, n_head, n_group, d_state, batch, None,
+            xbc, zxd, dt_b, a, d, state, y, d_inner, conv_ch, in_w, n_head, n_group, d_state, batch, None, 0,
         );
     }
 
@@ -1100,6 +1102,7 @@ impl<'a> Recorder<'a> {
         d_state: u32,
         batch: u32,
         snap: Option<(&Buffer, u32)>,
+        row0: u32,
     ) {
         let head_dim = d_inner / n_head;
         assert!(
@@ -1110,8 +1113,8 @@ impl<'a> Recorder<'a> {
             Some((b, n)) if n > 0 => (b.buf, n),
             _ => (state.buf, 0u32),
         };
-        if snap_n > 0 || batch < 16 || !head_dim.is_multiple_of(16) {
-            let pc = [d_inner, conv_ch, in_w, n_head, n_group, d_state, head_dim, batch, snap_n];
+        if snap_n > 0 || row0 > 0 || batch < 16 || !head_dim.is_multiple_of(16) {
+            let pc = [d_inner, conv_ch, in_w, n_head, n_group, d_state, head_dim, batch, snap_n, row0];
             self.dispatch_raw(
                 &self.ctx.pipelines.mamba2_scan_tok,
                 &[xbc.buf, zxd.buf, dt_b.buf, a.buf, d.buf, state.buf, y.buf, snap_buf],
