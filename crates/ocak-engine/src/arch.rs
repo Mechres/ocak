@@ -363,6 +363,13 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("muse-glimmer")
     },
     ArchSpec {
+        // NVIDIA Nemotron-Labs-Dory 2.0: a block of Gated Delta Product, attention and squared-ReLU layers that runs
+        // several times per token (`dory2_exec.rs`).
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("dory2")
+    },
+    ArchSpec {
         // NVIDIA Nemotron-H (dense) and Nemotron 3 (MoE): Mamba2 + GQA without positional encoding + squared-ReLU FFN
         // or routed experts, one op per block (`nemotron_h_exec.rs`).
         moe: MoeStyle::Custom,

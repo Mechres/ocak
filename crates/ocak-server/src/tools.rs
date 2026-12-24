@@ -70,7 +70,7 @@ impl ToolDialect {
     pub fn for_model(fam: TemplateFamily, arch: &str) -> Self {
         if arch == "gemma4" {
             Self::Gemma4
-        } else if arch == "qwen4exp" || arch.starts_with("nemotron_h") {
+        } else if arch == "qwen4exp" || arch.starts_with("nemotron_h") || arch == "dory2" {
             // Nemotron 3 uses the same XML calls and declares tools in its own template.
             Self::Qwen4
         } else if arch == "qwen35" {

@@ -448,6 +448,19 @@ impl NativeEngine {
                 },
                 _ => Box::new(crate::nemotron_h_exec::NemotronHCpuExec::new(Arc::clone(&g), max_ctx)?),
             }
+        } else if cfg.arch == "dory2" {
+            match opts.backend {
+                #[cfg(feature = "vulkan")]
+                BackendKind::Vulkan => match crate::dory2_vk::Dory2VkExec::new(Arc::clone(&g), max_ctx) {
+                    Ok(e) => Box::new(e),
+                    Err(EngineError::Unsupported(why)) => {
+                        eprintln!("ocak: {why}; using the CPU executor");
+                        Box::new(crate::dory2_exec::Dory2CpuExec::new(Arc::clone(&g), max_ctx)?)
+                    }
+                    Err(e) => return Err(e),
+                },
+                _ => Box::new(crate::dory2_exec::Dory2CpuExec::new(Arc::clone(&g), max_ctx)?),
+            }
         } else if cfg.arch == "nemochonk" {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
@@ -4252,13 +4265,13 @@ fn linear_snap_min() -> usize {
 /// Linear-state executors (ChatML templates) that keep the state taken at the start of the prompt's final
 /// `<|im_start|>` turn (`linear_snap_point`): the next chat turn re-renders the generation header, not the text before.
 fn turn_snap_arch(arch: &str) -> bool {
-    arch == "qwen4exp" || arch.starts_with("nemotron_h")
+    arch == "qwen4exp" || arch.starts_with("nemotron_h") || arch == "dory2"
 }
 
 /// Models whose slots keep their sequence for the next turn as the single-request path does (parked in host memory with
 /// its turn-start or end-of-prompt snapshot). Qwen4 does so only for a request that came from there: see `slot_prefix_enabled`.
 fn slot_turn_snap(arch: &str) -> bool {
-    arch.starts_with("nemotron_h") || arch == "nemochonk"
+    arch.starts_with("nemotron_h") || arch == "nemochonk" || arch == "dory2"
 }
 
 /// Linear-state executors that keep the state at the end of the prompt: Inkling, and NemoChonk, whose `[INST] .. [/INST]`
@@ -5148,6 +5161,19 @@ fn plan_memory_with(
     } else if cfg.arch.starts_with("nemotron_h") {
         // The executor keeps its own KV for the few attention layers.
         0
+    } else if cfg.arch == "dory2" {
+        // One KV per attention layer and loop, in buffers of their own. The CPU executor grows its KV as needed.
+        #[cfg(feature = "vulkan")]
+        let page = if matches!(backend, BackendKind::Vulkan) {
+            let (all, largest) = crate::dory2_vk::kv_page_bytes(g)?;
+            vk_buffer_page_bytes = Some(largest);
+            all
+        } else {
+            0
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let page = 0;
+        page
     } else if cfg.arch == "nemochonk" {
         // 8 MQA layers (1 KV head x 256) with tiny KV footprint; NemoChonkVkExec budgets VRAM + GTT MoE directly.
         0
@@ -5280,6 +5306,8 @@ fn plan_memory_with(
         }
     } else if cfg.arch == "nemochonk" {
         "nemochonk-kv"
+    } else if cfg.arch == "dory2" {
+        "dory2-kv"
     } else if cfg.arch.starts_with("nemotron_h") {
         "nemotron-h-kv"
     } else if cfg.arch == "inkling2_loop" {

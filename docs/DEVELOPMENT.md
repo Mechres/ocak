@@ -211,6 +211,13 @@ Decided against, or not possible here, with the reason:
   read over PCIe by the small-batch matvecs; prefill (batches of 32+) DMA-copies a layer's experts into a VRAM
   staging buffer and runs the expert-grouped tiled matmuls. Qwen3-30B-A3B Q4_K_M with 24 of 48 layers host-resident:
   ~34 tok/s decode, ~480 tok/s prefill. Dense layers among the routed ones (`mlp_only_layers`) are rejected at load.
+- **Dory 2.0 (`dory2`)**: `dory2_exec.rs` (configuration, loop conditioning, CPU reference) and `dory2_vk.rs`. The
+  condition of a layer depends only on the loop number and the loop count, so scale, shift, gate and adapter gate are
+  computed on the CPU at load, one set per layer and loop (`LoopPlan`); on the GPU they are vectors of `loop_norm`,
+  `loop_entry` and `loop_exit`. `gdp_step_kh` is NemoChonk's `gdp_step` with key heads shared by groups of value heads.
+  Checked against llama.cpp PR #32766 (CPU, Q4_K_M) with `depth-probe`: KL 0.002-0.006 and nearly the same loss at 3 to 6000
+  tokens (BF16: 0.0002-0.0006, all top-1 equal), Vulkan against our CPU 0.0006-0.0011. Drafting with one loop (NVIDIA's self-speculation) is not implemented: a
+  one-loop token costs 9 ms of the 21 ms of a four-loop one on an RX 6700 XT, which leaves next to nothing to win.
 - **Nemotron-H (`nemotron_h_moe`, `nemotron_h`)**: `nemotron_h_exec.rs` (CPU reference) and `nemotron_h_vk.rs`
   (Vulkan): Mamba2 layers with `mamba2_conv` (strided xBC input, conv bias) and `mamba2_scan` (one workgroup per head,
   the state in registers, the `D` skip and `silu(z)` gate fused; head_dim <= 64, d_state <= 128), no-RoPE GQA on the

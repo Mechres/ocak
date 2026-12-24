@@ -55,6 +55,9 @@ fn main() {
         "deltanet_step",
         "deltanet_step_tok",
         "gdp_step",
+        "loop_norm",
+        "loop_entry",
+        "loop_exit",
         "relu2_clamp",
         "hc3_read",
         "hc3_write",
@@ -446,6 +449,8 @@ fn main() {
         ("deltanet_chunk_128", "shaders/deltanet_chunk.comp", &["-DHD128"]),
         ("deltanet_step_tok16", "shaders/deltanet_step_tok.comp", &["-DCL=16u"]),
         ("ssm_conv_silu_d3", "shaders/ssm_conv_silu.comp", &["-DDCONV3"]),
+        ("ssm_conv_silu_sec", "shaders/ssm_conv_silu.comp", &["-DSECTION"]),
+        ("gdp_step_kh", "shaders/gdp_step.comp", &["-DKEY_HEADS"]),
     ];
     for (name, src, defs) in variants {
         println!("cargo:rerun-if-changed={src}");

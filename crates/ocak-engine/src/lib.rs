@@ -8,6 +8,9 @@ pub mod config;
 pub mod cpu_exec;
 #[cfg(feature = "vulkan")]
 pub mod dflash;
+pub mod dory2_exec;
+#[cfg(feature = "vulkan")]
+pub mod dory2_vk;
 pub mod engine;
 pub mod exec;
 pub mod expert_cache;

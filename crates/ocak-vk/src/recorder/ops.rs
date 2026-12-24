@@ -2109,4 +2109,121 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
+
+    /// `gdp_step` with `k_heads` query/key heads, each shared by `n_heads / k_heads` value heads (Dory 2.0). `qkv` rows
+    /// hold q `[k_heads][d_state]`, k `[r_steps][k_heads][d_state]`, v `[r_steps][n_heads][v_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_step_shared_keys(
+        &mut self,
+        [qkv, alpha, beta, dt_bias, ssm_a, state, out]: [&Buffer; 7],
+        [n_heads, k_heads, d_state, v_dim, r_steps]: [u32; 5],
+        eps: f32,
+        row0: u32,
+        batch: u32,
+    ) {
+        assert!(d_state <= 128 && r_steps <= 4 && v_dim.is_multiple_of(32), "gdp_step sizes");
+        let pc = [n_heads, d_state, v_dim, r_steps, eps.to_bits(), 0, batch, row0, k_heads];
+        self.dispatch_raw(
+            &self.ctx.pipelines.gdp_step_kh,
+            &[qkv.buf, alpha.buf, beta.buf, dt_bias.buf, ssm_a.buf, state.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            (n_heads * v_dim).div_ceil(32),
+            1,
+            1,
+        );
+    }
+
+    /// `ssm_conv_silu_rows` for `channels` of `all` channels, from `ch0` on: `x` holds rows of only those, while weight,
+    /// history and output are laid out for all.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ssm_conv_silu_section(
+        &mut self,
+        x: &Buffer,
+        cw: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        (ch0, channels, all): (u32, u32, u32),
+        k_conv: u32,
+        row0: u32,
+        rows: u32,
+    ) {
+        assert!(
+            (2..=9).contains(&k_conv),
+            "conv kernels keep at most 8 history taps (k_conv = {k_conv})"
+        );
+        let pc = [channels, k_conv, rows, 0, row0, ch0, all];
+        self.dispatch_raw(
+            &self.ctx.pipelines.ssm_conv_silu_sec,
+            &[x.buf, cw.buf, state.buf, out.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            channels.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// `x += r * gate` (with `add = Some((r, gate))`), then `out = rms_norm(x) * w + shift`, for `batch` rows of `n` from
+    /// row `row0` of `x` and `r`; `out` starts at its row 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_norm(
+        &mut self,
+        x: &Buffer,
+        add: Option<(&Buffer, &Buffer)>,
+        w: &Buffer,
+        shift: Option<&Buffer>,
+        out: &Buffer,
+        n: u32,
+        eps: f32,
+        row0: u32,
+        batch: u32,
+    ) {
+        let (r, g) = add.unwrap_or((w, w));
+        let pc = [n, eps.to_bits(), add.is_some() as u32, shift.is_some() as u32, row0, 0];
+        self.dispatch_raw(
+            &self.ctx.pipelines.loop_norm,
+            &[x.buf, r.buf, g.buf, w.buf, shift.unwrap_or(w).buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// Input of a loop: `loop_in = state + input`, and `x = loop_in`, or with `cond = (w, shift, mix)`
+    /// `x = rms_norm(loop_in) * w + shift + input * mix`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_entry(
+        &mut self,
+        state: &Buffer,
+        input: &Buffer,
+        cond: Option<[&Buffer; 3]>,
+        loop_in: &Buffer,
+        x: &Buffer,
+        n: u32,
+        eps: f32,
+        batch: u32,
+    ) {
+        let [w, s, m] = cond.unwrap_or([input; 3]);
+        let pc = [n, eps.to_bits(), cond.is_none() as u32];
+        self.dispatch_raw(
+            &self.ctx.pipelines.loop_entry,
+            &[state.buf, input.buf, w.buf, s.buf, m.buf, loop_in.buf, x.buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// End of a loop: `x += r * gate`, `state += sigmoid(u + bias) * exit * (x - state)`, `x = state`.
+    pub fn loop_exit(&mut self, [x, r, gate, u, bias, exit, state]: [&Buffer; 7], n: u32, batch: u32) {
+        self.dispatch_raw(
+            &self.ctx.pipelines.loop_exit,
+            &[x.buf, r.buf, gate.buf, u.buf, bias.buf, exit.buf, state.buf],
+            bytemuck::cast_slice(&[n]),
+            n.div_ceil(256),
+            batch,
+            1,
+        );
+    }
 }

@@ -29,7 +29,19 @@ layout(push_constant) uniform PC {
     float decay_min;
     uint batch;
     uint tok0; // first row of the inputs and output
+#ifdef KEY_HEADS
+    uint k_heads; // each query/key head serves n_heads / k_heads value heads (Dory 2.0)
+#endif
 } pc;
+
+// Number of query/key heads, and the one of value head h.
+#ifdef KEY_HEADS
+#define K_HEADS pc.k_heads
+#define K_HEAD (h / (pc.n_heads / pc.k_heads))
+#else
+#define K_HEADS pc.n_heads
+#define K_HEAD h
+#endif
 
 shared float sq[128];
 shared float sk[MAX_STEPS][128];
@@ -50,7 +62,7 @@ void main() {
     if (h >= pc.n_heads) return;
     uint j0 = row0 % vd;
     uint j = j0 + c;
-    uint hd_tot = pc.n_heads * d;
+    uint hd_tot = K_HEADS * d;
     uint hv_tot = pc.n_heads * vd;
     uint conv_ch = hd_tot + r_steps * (hd_tot + hv_tot);
 
@@ -69,9 +81,9 @@ void main() {
         uint tok_base = t * conv_ch;
         // Stage q, all r_steps of k and v, decay g, and all betas in one pass.
         if (tid < d) {
-            sq[tid] = qkv[tok_base + h * d + tid];
+            sq[tid] = qkv[tok_base + K_HEAD * d + tid];
             for (uint sr = 0u; sr < r_steps; sr++) {
-                sk[sr][tid] = qkv[tok_base + hd_tot + (sr * pc.n_heads + h) * d + tid];
+                sk[sr][tid] = qkv[tok_base + hd_tot + (sr * K_HEADS + K_HEAD) * d + tid];
             }
         }
         if (tid < RPW && (j0 + tid) < vd) {

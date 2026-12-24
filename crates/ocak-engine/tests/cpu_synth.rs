@@ -1631,3 +1631,167 @@ fn nemochonk_vk_linear_state_round_trip() {
     assert_eq!(ex.logits(), &want[..], "resumed logits differ from the uninterrupted run");
     let _ = std::fs::remove_file(&path);
 }
+
+/// A small Dory 2.0: input block `M*-`, `M*-` looped 3 times, output block `-M`; 4 value heads on 2 key heads.
+fn build_dory2(path: &std::path::Path, pattern: &str, k_heads: u32) {
+    let mut r = Rng(0xD0A7_404C_1122_3344);
+    let mut ts = Vec::new();
+    let mut mat = |name: String, dims: &[usize], scale: f32| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| r.next() * scale).collect(),
+            rotate: false,
+        });
+    };
+    let [hv, hk, d, v_dim, r_steps, cond, rank, ff] = [4usize, 2, 16, 32, 3, 8, 6, 48];
+    let (kd, vd, qd) = (hk * d, hv * v_dim, NH * HD);
+    mat("token_embd.weight".into(), &[E, V], 1.0);
+    mat("output.weight".into(), &[E, V], 1.0);
+    mat("output_norm.weight".into(), &[E], 1.0);
+    let mut linear = |name: String, i: usize, o: usize| {
+        mat(format!("{name}.weight"), &[i, o], 0.3);
+        mat(format!("{name}.bias"), &[o], 0.3);
+    };
+    linear("loop_cond_up".into(), 2 * cond, cond);
+    linear("loop_cond_down".into(), cond, cond);
+    for n in ["loop_entry_gamma", "loop_entry_beta", "loop_exit_gate", "loop_input_mix"] {
+        linear(n.into(), cond, E);
+    }
+    linear("state_update".into(), E, E);
+    for l in 3..8 {
+        for n in ["loop_gamma", "loop_beta", "loop_gate"] {
+            linear(format!("blk.{l}.{n}"), cond, E);
+        }
+        linear(format!("blk.{l}.loop_adapter_gate"), cond, rank);
+    }
+    mat("loop_entry_norm.weight".into(), &[E], 1.0);
+    mat("state_alpha.weight".into(), &[E], 1.0);
+    for (l, kind) in "M*-M*--M".chars().enumerate() {
+        let mut m = |s: &str, dims: &[usize]| mat(format!("blk.{l}.{s}"), dims, 1.0);
+        m("attn_norm.weight", &[E]);
+        if l >= 3 {
+            m("loop_adapter_down.weight", &[E, rank]);
+            m("loop_adapter_up.weight", &[rank, E]);
+        }
+        match kind {
+            'M' => {
+                m("attn_q.weight", &[E, kd]);
+                m("attn_k.weight", &[E, r_steps * kd]);
+                m("attn_v.weight", &[E, r_steps * vd]);
+                m("attn_gate.weight", &[E, vd]);
+                m("ssm_alpha.weight", &[E, hv]);
+                m("ssm_beta.weight", &[E, r_steps * hv]);
+                m("ssm_conv1d.weight", &[4, kd + r_steps * (kd + vd)]);
+                m("ssm_a", &[hv]);
+                m("ssm_dt.bias", &[hv]);
+                m("ssm_norm.weight", &[vd]);
+                m("ssm_out.weight", &[vd, E]);
+            }
+            '*' => {
+                m("attn_q.weight", &[E, qd]);
+                m("attn_k.weight", &[E, HD]);
+                m("attn_v.weight", &[E, HD]);
+                m("attn_output.weight", &[qd, E]);
+            }
+            _ => {
+                m("ffn_up.weight", &[E, ff]);
+                m("ffn_down.weight", &[ff, E]);
+            }
+        }
+    }
+    let mut kvs = vec![
+        Kv::Str("general.architecture", "dory2".into()),
+        Kv::Str("dory2.layer_pattern", pattern.into()),
+        Kv::Str("dory2.recurrent_kv_cache_mode", "per_loop".into()),
+        Kv::Bool("dory2.loop_input_mixing", true),
+        Kv::F32("dory2.attention.layer_norm_rms_epsilon", 1e-5),
+    ];
+    for (k, v) in [
+        ("dory2.block_count", 8),
+        ("dory2.input_layer_count", 3),
+        ("dory2.recurrent_layer_count", 3),
+        ("dory2.output_layer_count", 2),
+        ("dory2.num_loops", 3),
+        ("dory2.loop_conditioning.max_loops", 4),
+        ("dory2.loop_conditioning.hidden_size", cond as u32),
+        ("dory2.loop_adapter_rank", rank as u32),
+        ("dory2.context_length", 256),
+        ("dory2.embedding_length", E as u32),
+        ("dory2.feed_forward_length", ff as u32),
+        ("dory2.attention.head_count", NH as u32),
+        ("dory2.attention.head_count_kv", 1),
+        ("dory2.attention.key_length", HD as u32),
+        ("dory2.attention.value_length", HD as u32),
+        ("dory2.ssm.conv_kernel", 4),
+        ("dory2.ssm.inner_size", vd as u32),
+        ("dory2.ssm.state_size", d as u32),
+        ("dory2.ssm.time_step_rank", hv as u32),
+        ("dory2.ssm.group_count", k_heads),
+        ("dory2.ssm.householder_count", r_steps as u32),
+    ] {
+        kvs.push(Kv::U32(k, v));
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn dory2_cpu_and_vk_match() {
+    let path = std::env::temp_dir().join(format!("ocak-dory2-synth-{}.gguf", std::process::id()));
+    build_dory2(&path, "M*-M*--M", 2);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let toks = tokens();
+    let out = |logits| Out { logits, hidden: false };
+    let mut cpu = ocak_engine::dory2_exec::Dory2CpuExec::new(g.clone(), 64).unwrap();
+    for (i, &t) in toks.iter().enumerate() {
+        cpu.forward(t, i, &PT, out(true)).unwrap();
+    }
+    let want = cpu.logits().to_vec();
+    assert!(want.iter().all(|v| v.is_finite()));
+
+    #[cfg(feature = "vulkan")]
+    if ocak_vk::VkContext::new().is_ok() {
+        use ocak_engine::dory2_vk::Dory2VkExec;
+        let mut vk = Dory2VkExec::new(g.clone(), 64).unwrap();
+        for (i, &t) in toks.iter().enumerate() {
+            vk.forward(t, i, &PT, out(true)).unwrap();
+        }
+        assert_logits_match("dory2 VK per token vs CPU", &want, vk.logits());
+        // In two batches, with the state after the first one exported, overwritten and restored.
+        vk.reset_recurrent().unwrap();
+        let k = 9;
+        vk.forward_batch(&toks[..k], 0, &PT, out(false)).unwrap();
+        let state = vk.export_linear_state().unwrap().unwrap();
+        vk.forward_batch(&toks[..4], k, &PT, out(true)).unwrap();
+        assert!(!vk.import_linear_state(&state[1..]).unwrap());
+        assert!(vk.import_linear_state(&state).unwrap());
+        vk.forward_batch(&toks[k..], k, &PT, out(true)).unwrap();
+        assert_logits_match("dory2 VK batched vs CPU", &want, vk.logits());
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Metadata that does not fit the tensors is an error, not a panic or a read past a tensor.
+#[test]
+fn dory2_bad_metadata_is_refused() {
+    let path = std::env::temp_dir().join(format!("ocak-dory2-bad-{}.gguf", std::process::id()));
+    for (pattern, k_heads) in [
+        ("M*-M*-", 2),
+        ("M*-M*-xM", 2),
+        ("**-M*--M", 2),
+        ("M*-M*--M", 3),
+        ("M*-M*--M", 0),
+        ("M*-M*--M", 4),
+    ] {
+        build_dory2(&path, pattern, k_heads);
+        let g = Arc::new(GgufFile::open(&path).unwrap());
+        assert!(
+            ocak_engine::dory2_exec::Dory2CpuExec::new(g.clone(), 64).is_err(),
+            "{pattern} {k_heads}"
+        );
+        #[cfg(feature = "vulkan")]
+        assert!(ocak_engine::dory2_vk::Dory2VkExec::new(g, 64).is_err(), "{pattern} {k_heads}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
