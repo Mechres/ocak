@@ -215,7 +215,8 @@ Decided against, or not possible here, with the reason:
   llama.cpp (CPU) with `depth-probe` on 32 tokens per depth. Spark 4B Q4_K_XL: KL 0.001-0.002 at 300 to 4000 tokens on CPU
   and Vulkan. LFM2.5-8B-A1B: 0.0027 with BF16 (all top-1 equal), but 0.009-0.012 with Q8_0 and 0.015-0.035 with Q4_K_M: its
   router reacts to rounding, our own CPU and Vulkan runs differ by 0.014 there. Experts in host memory give the same
-  logits as in VRAM. Not tested: LFM2.5-24B-A2B, Spark 1.7B and X2.6.
+  logits as in VRAM. LFM2.5-24B-A2B Q4_K_M: 0.04 against llama.cpp, 0.023 between our Vulkan and CPU runs. Not tested:
+  Spark 1.7B and X2.6.
 - **Dory 2.0 (`dory2`)**: `dory2_exec.rs` (configuration, loop conditioning, CPU reference) and `dory2_vk.rs`. The
   condition of a layer depends only on the loop number and the loop count, so scale, shift, gate and adapter gate are
   computed on the CPU at load, one set per layer and loop (`LoopPlan`); on the GPU they are vectors of `loop_norm`,
