@@ -443,6 +443,10 @@ fn finish(part: &Path, src: &Path, dest: &Path, sha: Option<String>, digest: Opt
         }
         eprintln!("ok");
     }
+    // On disk before it gets its name, so a power loss cannot leave a damaged file that looks complete.
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(part) {
+        let _ = f.sync_all();
+    }
     std::fs::rename(part, dest)?;
     let _ = std::fs::remove_file(src);
     eprintln!("saved {}", dest.display());

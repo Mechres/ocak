@@ -2,6 +2,7 @@
 name = "ocak-server"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 # Text from documents attached to chat messages (PDF; DOCX through flate2).

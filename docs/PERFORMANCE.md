@@ -370,9 +370,6 @@ GLM-4.7-Flash looks wrong on small samples and is not: a handful of tokens per h
 
 ## Open ideas (not tried yet)
 
-- MTP prompt warmup still downloads all prompt hidden states (one ~10 MB read) before the
-  batched warmup; reading the last 255 rows from the GPU buffer directly would save a few ms.
-
 - Prefill: the dqi8 unpackers (qmm_q8 loader) still use single-byte scale loads (Q3_K, Q4_K,
   IQ1_M); the prefill loop is issue-bound, so the gain is likely small.
 - Decode: block-level `dqi32` for Q8_0 / NVFP4 / IQ4_NL (Inkling's formats).

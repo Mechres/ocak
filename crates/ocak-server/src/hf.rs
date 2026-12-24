@@ -774,6 +774,10 @@ fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
             return Err(format!("{}: checksum mismatch, the file was discarded", f.name));
         }
     }
+    // On disk before it gets its name, so a power loss cannot leave a damaged file that looks complete.
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&part) {
+        let _ = file.sync_all();
+    }
     *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Running;
     std::fs::rename(&part, &f.dest).map_err(|e| format!("rename failed: {e}"))?;
     Ok(())

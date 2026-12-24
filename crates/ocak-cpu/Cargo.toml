@@ -2,6 +2,7 @@
 name = "ocak-cpu"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 ocak-gguf.workspace = true

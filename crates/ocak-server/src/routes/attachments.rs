@@ -31,17 +31,17 @@ fn valid_id(id: &str) -> bool {
 /// `keep` is never removed.
 fn evict(dir: &Path, cap: u64, keep: &str) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    // Stores are serialized, so a `.tmp` file here is what a crash or a failed write left behind.
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if e.file_name().to_string_lossy().ends_with(".tmp") {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
         .filter_map(|e| e.ok())
-        .filter(|e| valid_id(&e.file_name().to_string_lossy()))
         .filter_map(|e| {
-            let m = e.metadata().ok()?;
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".tmp") {
+                // Stores are serialized, so this is what a crash or a failed write left behind.
+                let _ = std::fs::remove_file(e.path());
+                return None;
+            }
+            let m = valid_id(&name).then(|| e.metadata().ok())??;
             Some((m.modified().ok()?, m.len(), e.path()))
         })
         .collect();
@@ -131,7 +131,8 @@ pub(crate) async fn attachment_delete(State(st): State<Arc<AppState>>, AxPath(id
         return err(StatusCode::NOT_FOUND, "no such attachment");
     };
     // Gone already is fine: the page deletes what its removed chats referenced.
-    let _ = std::fs::remove_file(dir.join(&id));
+    let path = dir.join(&id);
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
     Json(json!({ "deleted": id })).into_response()
 }
 
@@ -156,10 +157,12 @@ mod tests {
             f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(100 - i as u64 * 10))
                 .unwrap();
         }
+        std::fs::write(dir.join("left.tmp"), b"x").unwrap();
         // 40 bytes, cap 25: the two oldest go, but never the one named in `keep` (the oldest here).
         evict(&dir, 25, &ids[0]);
         let left: Vec<bool> = ids.iter().map(|i| dir.join(i).exists()).collect();
         assert_eq!(left, [true, false, false, true]);
+        assert!(!dir.join("left.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
