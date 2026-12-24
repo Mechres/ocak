@@ -218,6 +218,13 @@ fn main() {
             &["-DHDMAX=128", "-DFDOT2", "-DQREG", "-DLR=4u", "-DR=256u", "-DBK=8u"],
         ),
         (
+            // The 128 register build with 64 rows x 16 keys, for contexts up to `PREFILL_SHORT_KEYS`: Qwen3-1.7B
+            // prefill 4375 -> 4530 tok/s at 512 tokens, +1.8% at 1024, even at 2048. The 256 one gains nothing.
+            "attention_prefill_128qs_f2",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=128", "-DFDOT2", "-DQREG"],
+        ),
+        (
             "attention_prefill_256_f2",
             "shaders/attention_prefill.comp",
             &["-DHDMAX=256", "-DFDOT2"],
@@ -496,6 +503,7 @@ fn main() {
         "attention_prefill_256_f2",
         "attention_prefill_128q_f2",
         "attention_prefill_256q_f2",
+        "attention_prefill_128qs_f2",
     ];
     let twins: Vec<(String, String, Vec<String>)> = jobs
         .iter()

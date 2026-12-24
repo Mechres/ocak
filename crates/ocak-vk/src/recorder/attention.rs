@@ -930,17 +930,23 @@ impl<'a> Recorder<'a> {
             && head_dim.is_multiple_of(2)
             && n_heads.is_multiple_of(n_kv_heads.max(1))
             && group != 0
-            && self.prefill_build(head_dim, group).is_some()
+            && self.prefill_build(head_dim, group, u32::MAX).is_some()
     }
 
     /// The `attention_prefill` build for this head size and heads per KV head, with its query rows per workgroup: the
-    /// register-resident one made for exactly this head_dim, else a shared-memory one.
-    fn prefill_build(&self, head_dim: u32, group: u32) -> Option<(&'a PipelineBundle, u32)> {
+    /// register-resident one made for exactly this head_dim (and for `n_keys` tokens of context), else a shared-memory one.
+    fn prefill_build(&self, head_dim: u32, group: u32, n_keys: u32) -> Option<(&'a PipelineBundle, u32)> {
         let p = &self.ctx.pipelines;
         if head_dim > 256 && !attn_prefill_512_enabled() {
             return None;
         }
-        let reg = p.attention_prefill_q.iter().find(|(hd, _, rows)| *hd == head_dim && group <= *rows);
+        let fits = |b: &&'a (u32, PipelineBundle, u32)| b.0 == head_dim && group <= b.2;
+        let short = p
+            .attention_prefill_short
+            .iter()
+            .find(fits)
+            .filter(|_| n_keys <= crate::pipelines::PREFILL_SHORT_KEYS);
+        let reg = short.or_else(|| p.attention_prefill_q.iter().find(fits));
         if let Some((_, pipe, rows)) = reg {
             return Some((pipe, *rows));
         }
@@ -979,7 +985,11 @@ impl<'a> Recorder<'a> {
     ) {
         let group = n_heads / n_kv_heads.max(1);
         let shape_ok = group != 0 && n_heads.is_multiple_of(n_kv_heads) && head_dim.is_multiple_of(2);
-        let build = if shape_ok { self.prefill_build(head_dim, group) } else { None };
+        let build = if shape_ok {
+            self.prefill_build(head_dim, group, pos + batch)
+        } else {
+            None
+        };
         let Some((pipe, rows)) = build else {
             self.attention_batch(
                 q,

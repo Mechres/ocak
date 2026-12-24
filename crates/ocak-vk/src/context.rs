@@ -671,7 +671,8 @@ impl VkContext {
             let sg_policy = match (sg_min_below_32, sg32_allowed) {
                 (true, true) if crate::select::qmm_any_width(vendor_id, !chosen.info.discrete) => Sg32Policy::AllButMatmuls,
                 (true, true) => Sg32Policy::All,
-                (false, true) => Sg32Policy::PrefillMatmuls,
+                (false, true) if crate::select::pin_dense_matmuls(vendor_id, &device_name) => Sg32Policy::DenseMatmuls,
+                (false, true) => Sg32Policy::SparseAttn,
                 (true, false) => {
                     eprintln!("ocak: warning: {device_name} may run compute shaders with fewer than 32 lanes and cannot be pinned to 32; results may be wrong");
                     Sg32Policy::None

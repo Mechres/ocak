@@ -36,6 +36,9 @@ pub(crate) const OVER_32K: &[(&str, u32)] = &[
     ("inkling_attn_split", INKLING_SPLIT_SHARED),
 ];
 
+/// Contexts up to this many tokens use `attention_prefill_short`.
+pub(crate) const PREFILL_SHORT_KEYS: u32 = 1536;
+
 /// Which `attention_prefill` builds keep the query rows in registers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttnQreg {
@@ -244,6 +247,8 @@ pub(crate) struct Pipelines {
     pub(crate) attention_prefill_256_f2: Option<PipelineBundle>,
     /// Query rows, softmax and P in registers (`QREG`), for exactly this head_dim, with the query rows per workgroup.
     pub(crate) attention_prefill_q: Vec<(u32, PipelineBundle, u32)>,
+    /// The same for contexts of up to `PREFILL_SHORT_KEYS` tokens.
+    pub(crate) attention_prefill_short: Option<(u32, PipelineBundle, u32)>,
     pub(crate) argmax: PipelineBundle,
     pub(crate) sum_splits: PipelineBundle,
     pub(crate) quant_q8: PipelineBundle,
@@ -420,6 +425,7 @@ impl Pipelines {
         .chain(self.attention_prefill_256_f2.iter())
         .chain(self.attention_prefill_512.iter())
         .chain(self.attention_prefill_q.iter().map(|(_, p, _)| p))
+        .chain(self.attention_prefill_short.iter().map(|(_, p, _)| p))
         .chain(self.qmmqg.iter())
         .chain(std::iter::once(&self.quant_swiglu_q8))
         .chain([
@@ -449,7 +455,10 @@ impl Pipelines {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sg32Policy {
     None,
-    PrefillMatmuls,
+    /// `attn_sparse`, which needs it for its once-per-wave lookups (-14%).
+    SparseAttn,
+    /// Also the dense int8 prefill matmuls (`select::pin_dense_matmuls`).
+    DenseMatmuls,
     All,
     /// All but the tiled matmuls (`qmm*`), for which the driver picks a width.
     AllButMatmuls,
@@ -573,12 +582,9 @@ impl Pipelines {
                 Sg32Policy::All => true,
                 // They have no subgroup operations, so any width gives the same result.
                 Sg32Policy::AllButMatmuls => !name.starts_with("qmm"),
-                // Dense int8 prefill matmuls only: the grouped MoE ones (qmmqg_*) measured
-                // 1-2% slower pinned to wave32 (Xing / Inkling prefill).
-                // Native subgroup width measured faster on gfx1102 (bench 2048x8192x3072:
-                // Q4K/Q5K -6..-9%, IQ4_XS -3%, Q8_0 hc_down shape -17% vs wave32-pinned).
-                // `attn_sparse` needs it for its once-per-wave lookups (-14%).
-                Sg32Policy::PrefillMatmuls => name == "attn_sparse",
+                // Not the grouped MoE matmuls (qmmqg_*): 1-2% slower in 32 lanes (Xing / Inkling prefill).
+                Sg32Policy::DenseMatmuls => name == "attn_sparse" || (name.starts_with("qmmq") && !name.starts_with("qmmqg")),
+                Sg32Policy::SparseAttn => name == "attn_sparse",
                 Sg32Policy::None => false,
             };
             build_pipeline(device, spv, name, nb, pc, use_push_desc, if sg32 { 32 } else { 0 }, cache)
@@ -1179,6 +1185,15 @@ impl Pipelines {
                 Some(bp(kv_spv!("attention_prefill_256_f2"), "attention_prefill_256_f2", 5, 52)?)
             } else {
                 None
+            },
+            attention_prefill_short: match qreg {
+                AttnQreg::Off => None,
+                _ if has_mixed_dot => Some((
+                    128,
+                    bp(kv_spv!("attention_prefill_128qs_f2"), "attention_prefill_128qs_f2", 5, 52)?,
+                    64,
+                )),
+                _ => None,
             },
             attention_prefill_q: match qreg {
                 AttnQreg::Off => vec![],

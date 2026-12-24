@@ -188,9 +188,11 @@ pub(crate) fn use_qmm_tn16(vendor_id: u32, device_name: &str) -> bool {
     if let Ok(v) = std::env::var("OCAK_QMM_TN16") {
         return v != "0";
     }
-    if vendor_id != 0x1002 {
-        return false;
-    }
+    vendor_id == 0x1002 && is_rdna3_plus(device_name)
+}
+
+/// Whether an AMD GPU's name is one of RDNA3 or later.
+fn is_rdna3_plus(device_name: &str) -> bool {
     let up = device_name.to_ascii_uppercase();
     [
         "RX 7", "RX 8", "RX 9", "W7", "W8", "W9", "RADEON 7", "RADEON 8", "780M", "760M", "880M", "890M", "8050S", "8060S", "GFX11",
@@ -198,6 +200,13 @@ pub(crate) fn use_qmm_tn16(vendor_id: u32, device_name: &str) -> bool {
     ]
     .iter()
     .any(|p| up.contains(p))
+}
+
+/// Whether the dense int8 prefill matmuls (`qmmq_*`) run in 32-lane subgroups on a GPU that also has wider ones: AMD
+/// before RDNA3. RX 6700 XT, 512-token prompts: +3% (Q4_K 545 -> 503 us per call, Q6_K 816 -> 767, Q8_0 361 -> 331);
+/// an RDNA3 card (gfx1102) is 3-17% faster at its own width.
+pub(crate) fn pin_dense_matmuls(vendor_id: u32, device_name: &str) -> bool {
+    vendor_id == 0x1002 && !is_rdna3_plus(device_name)
 }
 
 /// Whether to use the integer-dot prefill matmul (`qmm_q8`) by default for this device. AMD APUs before RDNA2 (GCN 5 /
@@ -254,6 +263,16 @@ fn qmmt_default(vendor_id: u32, integrated: bool, any_width: bool) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dense_matmuls_pinned_before_rdna3() {
+        let pin = super::pin_dense_matmuls;
+        assert!(pin(0x1002, "AMD Radeon RX 6700 XT (RADV NAVI22)"));
+        assert!(pin(0x1002, "AMD Radeon RX 5700 (RADV NAVI10)"));
+        assert!(!pin(0x1002, "AMD Radeon RX 7600 (RADV NAVI33)"));
+        assert!(!pin(0x1002, "AMD Radeon Graphics (RADV GFX1102)"));
+        assert!(!pin(0x10de, "NVIDIA GeForce RTX 4090"));
+    }
+
     #[test]
     fn tiled_matmul_threshold_by_gpu() {
         let default = |v, i| super::qmmt_default(v, i, super::qmm_any_width_default(v, i));
