@@ -155,6 +155,9 @@ The binaries are written to `./target/release/ocak` and `./target/release/ocakd`
 The examples call `ocak` from your PATH, as the installers set it up; run `ocak` from an
 extracted archive or `./target/release/ocak` after building.
 
+Without a model yet, run `ocak chat`, or start `ocakd` and open <http://127.0.0.1:8090>: both offer two or three
+tested models that suit your graphics card, RAM and free disk space, and download the one you pick.
+
 ```bash
 # Get a model from Hugging Face into ~/models (owner/repo[:QUANT], default Q4_K_M;
 # a split GGUF, -00001-of-0000N, comes with all its parts)

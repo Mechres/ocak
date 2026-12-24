@@ -61,6 +61,10 @@ pub(crate) async fn hf_fit(State(st): State<Arc<AppState>>, Query(q): Query<FitQ
     .await
 }
 
+pub(crate) async fn starter_picks(State(st): State<Arc<AppState>>) -> Response {
+    blocking(move || crate::starter::starter(&st)).await
+}
+
 pub(crate) async fn hf_download(State(st): State<Arc<AppState>>, Json(req): Json<DownloadReq>) -> Response {
     blocking(move || crate::hf::start(&st, &req.repo, &req.files)).await
 }

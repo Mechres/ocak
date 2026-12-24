@@ -59,6 +59,11 @@ token per depth. Run it for every new architecture: an error in the RoPE scaling
 short prompt and ruins a long one. Compare a difference with what a harmless change (another batch size or expert
 placement) does to the same engine before calling it a bug.
 
+The models offered on a first start are the list in `crates/ocak-server/src/starter.rs`, best first; the picks come from
+the real fit check on built-in copies of their headers. To add or replace one, run `scripts/starter_headers.py` on the
+tested file, add the entry, and run `OCAK_STARTER_MODELS=~/models cargo test -p ocak-server starter -- --nocapture`: it
+compares the copies with the files and prints the picks for a range of PCs.
+
 Before a release (or after changing the server, model swapping or the multimodal paths), also soak the server:
 
 ```bash

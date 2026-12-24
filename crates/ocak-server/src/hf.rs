@@ -438,13 +438,13 @@ pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit:
 /// Free bytes on the file system holding `dir` (an existing ancestor). Unix only; elsewhere the space check is skipped
 /// (a full disk still fails the download with a write error).
 #[cfg(not(unix))]
-fn free_bytes(_dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 
 /// Free bytes on the file system holding `dir` (an existing ancestor).
 #[cfg(unix)]
-fn free_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     let mut p = dir;
     while !p.exists() {
         p = p.parent()?;
@@ -568,7 +568,7 @@ fn launch(st: &Arc<AppState>, repo: &str, files: Vec<JobFile>) -> Result<Value, 
 
 /// The catalog id a downloaded file will have: its name without `.gguf`, and for a part of a split model the name
 /// without the `-00001-of-0000N` suffix.
-fn model_id(name: &str) -> String {
+pub(crate) fn model_id(name: &str) -> String {
     match ocak_gguf::split_name(Path::new(name)) {
         Some((prefix, _, count)) if count > 1 => prefix,
         _ => name.trim_end_matches(".gguf").to_string(),

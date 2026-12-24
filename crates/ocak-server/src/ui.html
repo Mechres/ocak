@@ -272,6 +272,24 @@
   /* ---- download page ---- */
   #dlView { overflow-y:auto; padding:24px; display:none; }
   #dlView.on { display:block; }
+  .starter { display:grid; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); gap:12px; text-align:left; }
+  .empty.first { max-width:880px; }
+  .pick { display:flex; flex-direction:column; gap:7px; padding:15px 16px; border-radius:14px; background:var(--card); border:1px solid var(--border); }
+  .pick.best { border-color:var(--acc); box-shadow:0 0 0 3px var(--acc-soft); }
+  .pick .role { font-size:11px; font-weight:650; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); }
+  .pick.best .role { color:var(--acc); }
+  .pick .nm { font-size:16px; font-weight:700; }
+  .pick .ds { font-size:13px; color:var(--mut); line-height:1.45; flex:1; }
+  .pick .bs { display:flex; flex-wrap:wrap; gap:6px; }
+  .pick button { margin-top:4px; padding:8px 12px; }
+  .pick button.primary { background:var(--grad); color:#1c0f04; border:0; font-weight:650; }
+  .pick .pg { font-size:12px; color:var(--mut); font-family:var(--mono); display:flex; flex-direction:column; gap:6px; margin-top:4px; }
+  .pick .pg button { font-family:var(--sans); }
+  .starter-note { font-size:12.5px; color:var(--faint); margin-top:14px; line-height:1.5; }
+  .starter-note .err { color:var(--err); }
+  .starter-note button { font-size:12.5px; padding:3px 10px; margin-left:4px; }
+  #dlStarter:not(:empty) { margin-bottom:20px; }
+  #dlStarter h3 { font-size:13px; font-weight:650; margin:0 0 9px; }
   .dl { max-width:1200px; margin:0 auto; }
   .dl h2 { font-size:20px; margin:0 0 4px; font-weight:700; }
   .dl .lead { color:var(--mut); margin:0 0 18px; font-size:13.5px; }
@@ -442,6 +460,7 @@
       <h2>Download models</h2>
       <p class="lead" id="dlLead">GGUF models from Hugging Face.</p>
       <div class="jobs" id="dlJobs"></div>
+      <div id="dlStarter"></div>
       <div class="dl-search">
         <input id="dlQuery" type="search" placeholder="Search Hugging Face (e.g. gemma 3, qwen3 vl, llama 3.2)"/>
         <select id="dlSort"><option value="downloads">Most downloaded</option><option value="trendingScore">Trending</option><option value="likes">Most liked</option><option value="lastModified">Recently updated</option></select>
@@ -792,7 +811,7 @@ function renderStatus(s) {
   const seen = new Set();
   const chatModels = sortModels(raw.filter(m => !m.is_mmproj && !/asr/i.test(m.id) && !seen.has(m.id) && seen.add(m.id)));
   const sig = chatModels.map(m => m.id + ':' + m.residency + ':' + (m.modalities || []).join(',')).join('|');
-  if (sig !== models.sig) { models = chatModels; models.sig = sig; fillModelSelect(); }
+  if (sig !== models.sig) { models = chatModels; models.sig = sig; fillModelSelect(); if (!current() || !current().messages.length) renderThread(); }
 }
 // Dashboard table: click a column to sort by it (again to reverse); companion files (projectors, MTP heads) stay last.
 let lastModels = [], tableSig = '';
@@ -1761,7 +1780,97 @@ const SUGGESTIONS = [
   { ic: 'doc', t: 'Summarize a document', d: 'Attach a PDF, Office, EPUB or text file', p: 'Summarize this document in five bullet points.', file: true },
   { ic: 'wave', t: 'Transcribe audio', d: 'Attach a clip or record one (Gemma 4)', p: 'Transcribe this audio.', audio: true },
 ];
+// ---------------- first start: models that suit this PC (/v1/ocak/starter) ----------------
+let starter = null, starterErr = '', starterAsked = false, starterSig = '';
+const gb0 = b => Math.round(b / 1024 ** 3) + ' GB';
+const ROLES = { best: 'Best for this PC', middle: 'Smaller', light: 'Quick and small' };
+const ACTIVE_JOB = ['queued', 'running', 'verifying'];
+function loadStarter() {
+  if (starterAsked) return;
+  starterAsked = true;
+  api('/v1/ocak/starter').then(r => { starter = r; }, () => { starter = { picks: [] }; }).then(renderStarter);
+}
+// Called when the picks or a download's progress change.
+function renderStarter() {
+  // Nothing new: leave the buttons alone, so that a click in progress is not lost.
+  const sig = JSON.stringify([!!starter, starterErr, models.sig, dlJobsCache.map(j => [j.id, j.state, j.done])]);
+  if (sig === starterSig) return;
+  starterSig = sig;
+  const box = $('starterBox');
+  if (box) box.replaceChildren(...starterBody());
+  const dl = $('dlStarter');
+  if (!starter || !starter.picks.length) { dl.replaceChildren(); return; }
+  dl.replaceChildren(el('h3', null, 'Tested with Ocak, chosen for this PC'), pickCards());
+}
+function pickCards() {
+  const grid = el('div', 'starter');
+  grid.append(...starter.picks.map(k => {
+    const c = el('div', 'pick ' + k.role);
+    const badges = el('div', 'bs');
+    const plan = planBadge({ exact: true, fit: k.fit });
+    plan.textContent = { fits: 'Fits in the GPU', cpu: 'Runs on the CPU' }[k.fit.verdict] || 'Uses GPU and RAM';
+    badges.append(plan);
+    if (k.vision) badges.append(el('span', 'badge vision', 'Sees images'));
+    if (k.audio) badges.append(el('span', 'badge audio', 'Hears audio'));
+    c.append(el('div', 'role', ROLES[k.role] || ''), el('div', 'nm', k.name), el('div', 'ds', k.about), badges);
+    const have = models.find(m => m.id === k.model);
+    const job = dlJobsCache.find(j => j.repo === k.repo && j.state !== 'done' && j.files.some(f => f.model === k.model));
+    if (have && !(job && ACTIVE_JOB.includes(job.state))) {
+      const b = el('button', null, 'Use in chat');
+      b.onclick = () => { pickModel(k.model); showTab('chat'); };
+      c.append(b);
+    } else if (job && ACTIVE_JOB.includes(job.state)) {
+      const p = el('div', 'pg'), bar = el('div', 'barline'), fill = el('div', 'fill');
+      fill.style.width = (job.total ? 100 * job.done / job.total : 0).toFixed(1) + '%'; bar.append(fill);
+      const stop = el('button', null, 'Cancel');
+      stop.onclick = () => api('/v1/ocak/hf/downloads/' + job.id + '/cancel', { method: 'POST' }).then(refreshJobs).catch(() => {});
+      p.append(bar, el('span', null, jobLine(job)), stop);
+      c.append(p);
+    } else {
+      // A stopped download goes on where it was: the server keeps the partial files.
+      const b = el('button', k.role === 'best' ? 'primary' : null, (job && job.done ? 'Resume download, ' : 'Download, ') + (k.bytes / 1e9).toFixed(1) + ' GB');
+      b.onclick = async () => {
+        b.disabled = true; starterErr = '';
+        try { await api('/v1/ocak/hf/download', { method: 'POST', body: JSON.stringify({ repo: k.repo, files: k.files }) }); }
+        catch (e) { starterErr = e.message; }
+        await refreshJobs();
+        renderStarter();
+      };
+      c.append(b);
+      if (job && job.error) starterErr = job.error;
+    }
+    return c;
+  }));
+  return grid;
+}
+function starterBody() {
+  if (!starter) return [el('div', 'starter-note', 'Looking at this PC…')];
+  const out = [], note = el('div', 'starter-note');
+  const all = el('button', null, 'Browse all models'); all.onclick = () => showTab('dl');
+  if (starter.picks.length) {
+    out.push(pickCards());
+    const pc = [];
+    if (starter.gpu) pc.push(starter.gpu.name.replace(/ \((RADV|LLVM)[^)]*\)/, '') + (starter.gpu.discrete ? ', ' + gb0(starter.gpu.vram_bytes) : ''));
+    if (starter.ram_bytes) pc.push(gb0(starter.ram_bytes) + ' RAM');
+    if (pc.length) note.append('This PC: ' + pc.join(' · ') + '. ');
+    if (starter.vram_busy_bytes) note.append('Other programs are using ' + gb0(starter.vram_busy_bytes) + ' of graphics memory right now; close them before loading a large model. ');
+  } else note.append('None of the tested models suits this PC or its free disk space. ');
+  note.append(all);
+  if (starterErr) note.append(el('div', 'err', starterErr));
+  out.push(note);
+  return out;
+}
+function starterView() {
+  loadStarter();
+  const e = el('div', 'empty first');
+  const logo = el('div', 'logo'); logo.append(icon('flame40'));
+  const box = el('div'); box.id = 'starterBox'; box.append(...starterBody());
+  e.append(logo, el('h1', null, 'Pick your first model'), el('div', 'sub', 'It is downloaded once and then runs on this PC, also without internet.'), box);
+  return e;
+}
 function emptyView() {
+  // `sig` is set by the first status message: until then it is not known whether there are models.
+  if (models.sig !== undefined && !models.length) return starterView();
   const e = el('div', 'empty');
   const logo = el('div', 'logo'); logo.append(icon('flame40'));
   const sub = el('div', 'sub'); sub.append('Running locally on ', el('b', null, settings.model || 'no model yet'));
@@ -2149,6 +2258,7 @@ const fmtNum = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3)
 const fmtGB = n => n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : (n / 1e6).toFixed(0) + ' MB';
 let dlOpened = false, dlRepoName = null, dlPoll = null, dlJobsCache = [];
 function openDownloads() {
+  loadStarter();
   refreshJobs();
   if (!dlOpened) { dlOpened = true; dlSearch(); }
 }
@@ -2288,6 +2398,15 @@ function alert2(msg) {
   const n = el('div', 'job'); const p = el('div', 'jp'); p.append(el('span', 'err', msg)); n.append(p);
   $('dlJobs').prepend(n); setTimeout(() => n.remove(), 8000);
 }
+function jobLine(j) {
+  const line = fmtGB(j.done) + ' / ' + fmtGB(j.total) + ' · ';
+  if (j.state === 'running' && j.speed) {
+    const s = Math.max(1, Math.round((j.total - j.done) / j.speed));
+    const left = s < 100 ? s + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
+    return line + (j.speed / 1e6).toFixed(1) + ' MB/s · ' + left + ' left';
+  }
+  return line + ({ queued: 'waiting', verifying: 'checking SHA-256', done: 'done', cancelled: 'cancelled', interrupted: 'interrupted by a server restart', failed: 'failed', running: 'downloading' }[j.state] || j.state);
+}
 function renderJobs(r) {
   dlJobsCache = r.downloads || [];
   const lead = $('dlLead');
@@ -2306,10 +2425,7 @@ function renderJobs(r) {
     const p = el('div', 'jp');
     const pct = j.total ? 100 * j.done / j.total : 0;
     const bar = el('div', 'barline'); const fill = el('div', 'fill'); fill.style.width = pct.toFixed(1) + '%'; bar.append(fill);
-    let line = fmtGB(j.done) + ' / ' + fmtGB(j.total);
-    if (j.state === 'running' && j.speed) line += ' · ' + (j.speed / 1e6).toFixed(1) + ' MB/s · ' + Math.max(1, Math.round((j.total - j.done) / j.speed)) + ' s left';
-    else line += ' · ' + ({ queued: 'waiting', verifying: 'checking SHA-256', done: 'done', cancelled: 'cancelled', interrupted: 'interrupted by a server restart', failed: 'failed', running: 'downloading' }[j.state] || j.state);
-    p.append(bar, el('span', null, line));
+    p.append(bar, el('span', null, jobLine(j)));
     if (j.error) p.append(el('span', 'err', j.error));
     const btns = el('div', 'jb');
     if (['queued', 'running', 'verifying'].includes(j.state)) {
@@ -2335,6 +2451,7 @@ async function refreshJobs() {
   try { r = await api('/v1/ocak/hf/downloads'); } catch { return; }
   const wasActive = dlJobsCache.some(j => ['queued', 'running', 'verifying'].includes(j.state));
   renderJobs(r);
+  renderStarter();
   const active = dlJobsCache.some(j => ['queued', 'running', 'verifying'].includes(j.state));
   // A download just finished: the repository's "Downloaded" marks change.
   if (wasActive && !active && dlRepoName) showRepo(dlRepoName);
@@ -2477,6 +2594,7 @@ function submit() {
   if (rec) { $('status').textContent = 'Stop the recording first'; return; }
   const text = $('input').value.trim();
   if (!text && !pending.length) return;
+  if (!settings.model || (models.sig !== undefined && !models.length)) { $('status').textContent = 'Download a model first'; return; }
   const b = docBudget();
   if (b && b.tokens >= b.context) {
     $('status').textContent = 'The attached documents are about ' + b.tokens + ' tokens; ' + settings.model + (b.loaded ? ' has a context of ' : ' takes at most ') + b.context + '. Remove or shorten one.';

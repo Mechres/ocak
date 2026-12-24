@@ -1136,6 +1136,24 @@ impl AppState {
         free.released(resident, total.saturating_sub(768 << 20))
     }
 
+    /// The memory this PC normally offers, for advice that outlives the moment: a game or a browser holding memory
+    /// right now should not turn the recommendation into a tiny model. Also returns how much video memory other
+    /// programs hold beyond the usual desktop, when it is enough to matter.
+    pub(crate) fn usual_mem(&self) -> (ocak_engine::fit::FreeMem, Option<u64>) {
+        let mut mem = self.free_mem_for_load();
+        let host = ocak_sysfs::amdgpu::host_memory();
+        mem.host = mem.host.map(|h| h.max(host.total_bytes / 10 * 7));
+        let chosen = ocak_engine::resolve_gpu_index(&self.vk_devices, ocak_engine::preferred_gpu().as_deref()).ok();
+        let card = self.vk_devices.iter().find(|d| Some(d.index) == chosen && d.discrete);
+        let mut busy = None;
+        if let (Some(card), Some(free)) = (card, mem.vram) {
+            let usual = card.vram_bytes.saturating_sub(1 << 30);
+            busy = Some(usual.saturating_sub(free)).filter(|b| *b > 1 << 30);
+            mem.vram = Some(free.max(usual));
+        }
+        (mem, busy)
+    }
+
     /// Returns `(selected_gpu_override, gpu_devices)` for status/settings responses.
     pub(crate) fn gpu_devices_status(&self) -> (Option<String>, Vec<GpuDeviceStatus>) {
         let sel = ocak_engine::preferred_gpu();

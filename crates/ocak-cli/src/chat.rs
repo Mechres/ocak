@@ -234,6 +234,161 @@ fn choose_model(models: &[ModelInfo], p: &Pal) -> Result<String> {
     }
 }
 
+fn post(agent: &ureq::Agent, base: &str, path: &str, key: &Option<String>, body: &Value) -> Result<Value> {
+    let mut r = agent.post(&format!("{base}{path}"));
+    if let Some(k) = key {
+        r = r.header("Authorization", &format!("Bearer {k}"));
+    }
+    let mut r = r.send_json(body)?;
+    let v: Value = r.body_mut().read_json().unwrap_or_default();
+    if r.status().as_u16() != 200 {
+        bail!("{}", v["error"]["message"].as_str().unwrap_or("the server refused the request"));
+    }
+    Ok(v)
+}
+
+fn gb(v: &Value) -> f64 {
+    v.as_f64().unwrap_or(0.0) / 1e9
+}
+
+/// How a load would run, from the server's fit report.
+fn fit_words(fit: &Value) -> &'static str {
+    match fit["verdict"].as_str() {
+        Some("fits") => "fits in the GPU",
+        Some("cpu") => "runs on the CPU",
+        _ => "runs from the GPU and RAM",
+    }
+}
+
+/// `61.2 MB/s, 4 min left`.
+fn pace(done: u64, total: u64, speed: u64) -> String {
+    if speed == 0 {
+        return String::new();
+    }
+    let s = total.saturating_sub(done) / speed;
+    let left = match s {
+        0..=99 => format!("{} s", s.max(1)),
+        100..=5399 => format!("{} min", (s + 30) / 60),
+        _ => format!("{:.1} h", s as f64 / 3600.0),
+    };
+    format!("{:.1} MB/s, {left} left", speed as f64 / 1e6)
+}
+
+/// First start: the server has no models, so offer the ones it picks for this PC and download the chosen one.
+/// `None`: this server has no picks (an older one, or nothing suits the PC).
+fn first_model(agent: &ureq::Agent, base: &str, key: &Option<String>, p: &Pal, fancy: bool, private: bool) -> Result<Option<String>> {
+    let mut r = get(agent, base, "/v1/ocak/starter", key)?;
+    if r.status().as_u16() != 200 {
+        return Ok(None);
+    }
+    let v: Value = r.body_mut().read_json()?;
+    let picks = v["picks"].as_array().cloned().unwrap_or_default();
+    if picks.is_empty() {
+        return Ok(None);
+    }
+    eprintln!("{}No models yet. These suit this PC:{}\n", p.bold, p.reset);
+    for (i, k) in picks.iter().enumerate() {
+        let mut facts = vec![format!("{:.1} GB download", gb(&k["bytes"])), fit_words(&k["fit"]).to_string()];
+        if k["vision"] == true {
+            facts.push("sees images".into());
+        }
+        if k["audio"] == true {
+            facts.push("hears audio".into());
+        }
+        let name = k["name"].as_str().unwrap_or("?");
+        eprintln!(
+            "  {}{}{}  {}{name}{}  {}{}{}",
+            p.cyan,
+            i + 1,
+            p.reset,
+            p.bold,
+            p.reset,
+            p.dim,
+            facts.join(" · "),
+            p.reset
+        );
+        eprintln!("     {}", k["about"].as_str().unwrap_or(""));
+    }
+    eprintln!();
+    let pick = loop {
+        let range = if picks.len() == 1 {
+            "1".to_string()
+        } else {
+            format!("1-{}", picks.len())
+        };
+        eprint!("{}{}download {range}, or q to quit ›{} ", p.bold, p.cyan, p.reset);
+        let _ = std::io::stderr().flush();
+        let mut l = String::new();
+        if std::io::stdin().read_line(&mut l)? == 0 || matches!(l.trim(), "q" | "quit") {
+            bail!("no model chosen; `ocak pull owner/repo` gets any other one");
+        }
+        if let Some(k) = l.trim().parse::<usize>().ok().and_then(|n| picks.get(n.wrapping_sub(1))) {
+            break k;
+        }
+    };
+    let model = pick["model"].as_str().unwrap_or_default().to_string();
+    let jobs = || -> Result<Vec<Value>> {
+        let v: Value = get(agent, base, "/v1/ocak/hf/downloads", key)?.body_mut().read_json()?;
+        Ok(v["downloads"].as_array().cloned().unwrap_or_default())
+    };
+    // The same model may be on its way already (started in the web page, or by a chat that was closed): follow that one.
+    let running = jobs()?.into_iter().find(|j| {
+        matches!(j["state"].as_str(), Some("queued" | "running" | "verifying"))
+            && j["files"].as_array().is_some_and(|f| f.iter().any(|f| f["model"] == pick["model"]))
+    });
+    let job = match running {
+        Some(j) => j,
+        None => post(
+            agent,
+            base,
+            "/v1/ocak/hf/download",
+            key,
+            &json!({ "repo": pick["repo"], "files": pick["files"] }),
+        )?,
+    };
+    let id = job["id"].clone();
+    let note = if private {
+        "Ctrl+C stops the download; choose the same model again to continue it."
+    } else {
+        "The server does the download: Ctrl+C only leaves this view."
+    };
+    eprintln!("{}{note}{}", p.dim, p.reset);
+    let mut last = Instant::now() - Duration::from_secs(60);
+    loop {
+        let Some(job) = jobs()?.into_iter().find(|j| j["id"] == id) else {
+            bail!("the server dropped the download")
+        };
+        let (done, total) = (job["done"].as_u64().unwrap_or(0), job["total"].as_u64().unwrap_or(0));
+        let state = job["state"].as_str().unwrap_or("");
+        let line = match state {
+            "done" => {
+                if fancy {
+                    eprint!("\r\x1b[K");
+                }
+                return Ok(Some(model));
+            }
+            "failed" | "cancelled" | "interrupted" => {
+                if fancy {
+                    eprintln!();
+                }
+                bail!("the download stopped: {}", job["error"].as_str().unwrap_or(state));
+            }
+            "verifying" => "checking the files".to_string(),
+            _ => pace(done, total, job["speed"].as_u64().unwrap_or(0)),
+        };
+        let pct = (done * 100).checked_div(total).unwrap_or(0);
+        let text = format!("{pct:>3} %  {:.1} of {:.1} GB  {line}", done as f64 / 1e9, total as f64 / 1e9);
+        if fancy {
+            eprint!("\r{}{text}{}\x1b[K", p.dim, p.reset);
+            let _ = std::io::stderr().flush();
+        } else if last.elapsed() > Duration::from_secs(15) {
+            eprintln!("{text}");
+            last = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// Streaming Markdown colouring. It never holds back more than a few characters: the start of a line until it is
 /// clear whether it opens a fence, heading or list item, and a single `*` until the next character shows whether it
 /// is `**`. The text itself is left as it is (markers stay), so what is copied out of the terminal is the reply.
@@ -741,7 +896,14 @@ pub fn run(opts: ChatOpts) -> Result<()> {
         spin.stop();
     }
     let mut models = list_models(&agent, &base, &opts.api_key)?;
+    let mut first = None;
+    if models.is_empty() && opts.model.is_none() && tty_in && tty_err {
+        first = first_model(&agent, &base, &opts.api_key, &p, ui.fancy, _server.is_some())?;
+        models = list_models(&agent, &base, &opts.api_key)?;
+    }
+    let first = first.filter(|m| models.iter().any(|x| x.id == *m));
     let model = match &opts.model {
+        None if first.is_some() => first.unwrap_or_default(),
         Some(m) => models
             .iter()
             .map(|x| &x.id)
