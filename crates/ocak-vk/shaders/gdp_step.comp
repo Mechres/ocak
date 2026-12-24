@@ -28,6 +28,7 @@ layout(push_constant) uniform PC {
     float eps;
     float decay_min;
     uint batch;
+    uint tok0; // first row of the inputs and output
 } pc;
 
 shared float sq[128];
@@ -63,7 +64,8 @@ void main() {
     float sa_h = ssm_a[h];
     float inv_sqrt_d = inversesqrt(float(d));
 
-    for (uint t = 0u; t < pc.batch; t++) {
+    for (uint ti = 0u; ti < pc.batch; ti++) {
+        uint t = pc.tok0 + ti;
         uint tok_base = t * conv_ch;
         // Stage q, all r_steps of k and v, decay g, and all betas in one pass.
         if (tid < d) {
@@ -151,7 +153,7 @@ void main() {
         if (lane == 0u && j < vd) {
             o[t * hv_tot + h * vd + j] = sq0 * q_scl;
         }
-        if (t + 1u < pc.batch) {
+        if (ti + 1u < pc.batch) {
             barrier();
         }
     }

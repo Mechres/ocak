@@ -217,7 +217,7 @@ Decided against, or not possible here, with the reason:
   and off, 7 layers on the CPU) and across server requests (the recurrent state is reset per request). Chat renders the model's own
   template (`<think>\n` opened by the prompt, the system turn always present, tools declared in its XML layout) and
   tool calls use the Qwen4 dialect; that template needed `none is iterable` to be false, as in Python Jinja. No HIP
-  path (`--backend hip` loads Vulkan), no slots or MTP; prefill submissions hold at most 8 layers
+  path (`--backend hip` loads Vulkan), no MTP; slots on Vulkan (`seq_store.rs`); prefill submissions hold at most 8 layers
   (`OCAK_NEMOTRON_PREFILL_SPLIT`), fewer when they would run long (`SubmitPacer`), chunk `OCAK_NEMOTRON_PB` (1024). Decode is bound by expert reads over PCIe, so VRAM
   layers are demoted to GTT until each GTT layer has `OCAK_NEMOTRON_CACHE_SLOTS` (24) LRU slots: 7 VRAM + 16 GTT with
   30 slots decodes 51 tok/s on generated text against 42 with 10 + 13 and 7 slots, for ~10% of prefill. Dense

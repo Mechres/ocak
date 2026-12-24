@@ -12,11 +12,13 @@ use ocak_gguf::{GgmlType, GgufFile, TensorInfo};
 use ocak_vk::{Buffer, VkContext, WType};
 use rayon::prelude::*;
 
-use crate::exec::{EngineError, Executor, Out};
+use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::ExpertCache;
 use crate::nemochonk_exec::{relu2_clamp_scalar, NemoChonkCfg};
+use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS};
 
-const PAGE_TOKENS: usize = 16;
+/// Most rows of one multi-slot step.
+const SLOT_ROWS: usize = 4;
 
 pub(crate) struct WeightBuf {
     pub(crate) buf: Buffer,
@@ -247,12 +249,14 @@ pub struct NemoChonkVkExec {
     hc_head_read: [f32; 3],
     output: WeightBuf,
     layers: Vec<VkLayer>,
-    conv_states: Vec<Buffer>,
-    gdp_states: Vec<Buffer>,
-    kv_caches: Vec<Buffer>,
+    seq: SeqStore,
+    /// Sequences of the running multi-slot step (empty: all rows belong to the working sequence).
+    rows: Vec<RowSeq>,
     b: VkScratch,
     last_logits: Vec<f32>,
     last_hidden: Vec<f32>,
+    /// Logits of the rows of a multi-slot step.
+    row_logits: Vec<Vec<f32>>,
     /// `OCAK_NEMOCHONK_PROF=1`: per-token decode phase times, printed every 32 tokens.
     prof: Option<[f64; 5]>,
     /// VRAM buffer that CPU-tier expert tensors stream through, a range of experts at a time, so a prefill chunk of
@@ -289,30 +293,15 @@ impl NemoChonkVkExec {
 
         // Allocate KV caches (8 MQA layers x 1 KV head x 256 dim -> very small) and GDP states first.
         let n_pages = max_ctx.div_ceil(PAGE_TOKENS);
-        let kv_bytes = (n_pages * ocak_vk::kv_page_words(1, cfg.head_dim)) as u64 * 4;
-        let mut kv_caches = Vec::with_capacity(cfg.n_mqa_layers());
-        for _ in 0..cfg.n_mqa_layers() {
-            kv_caches.push(
-                ctx.create_device_buffer(kv_bytes.max(64))
-                    .map_err(|e| EngineError::Backend(e.to_string()))?,
-            );
-        }
-
         let conv_ch = cfg.gdp_conv_channels();
-        let conv_bytes = ((cfg.ssm_d_conv - 1) * conv_ch * 4) as u64;
-        let state_bytes = (cfg.ssm_n_group * cfg.ssm_v_dim * cfg.ssm_d_state * 4) as u64;
-        let mut conv_states = Vec::with_capacity(cfg.n_gdp_layers());
-        let mut gdp_states = Vec::with_capacity(cfg.n_gdp_layers());
-        for _ in 0..cfg.n_gdp_layers() {
-            conv_states.push(
-                ctx.create_device_buffer(conv_bytes.max(64))
-                    .map_err(|e| EngineError::Backend(e.to_string()))?,
-            );
-            gdp_states.push(
-                ctx.create_device_buffer(state_bytes.max(64))
-                    .map_err(|e| EngineError::Backend(e.to_string()))?,
-            );
-        }
+        let shape = SeqShape {
+            n_rec: cfg.n_gdp_layers(),
+            conv_bytes: ((cfg.ssm_d_conv - 1) * conv_ch * 4) as u64,
+            state_bytes: (cfg.ssm_n_group * cfg.ssm_v_dim * cfg.ssm_d_state * 4) as u64,
+            kv_page_bytes: vec![ocak_vk::kv_page_words(1, cfg.head_dim) as u64 * 4; cfg.n_mqa_layers()],
+            max_ctx,
+        };
+        let seq = SeqStore::new(Arc::clone(&ctx), shape)?;
 
         // Scratch buffers
         let mk = |n_f32: usize| -> Result<Buffer, EngineError> {
@@ -364,7 +353,7 @@ impl NemoChonkVkExec {
             e_tmp: mk(pb * cfg.n_used * cfg.moe_latent)?,
             sh_mid: mk(pb * max_ff_exp)?,
             sh_out: mk(pb * ne)?,
-            logits: mk(cfg.n_vocab)?,
+            logits: mk(SLOT_ROWS * cfg.n_vocab)?,
             argmax_out: mk(4)?,
             pt,
         };
@@ -649,6 +638,7 @@ impl NemoChonkVkExec {
             ctx,
             last_logits: vec![0.0; cfg.n_vocab],
             last_hidden: vec![0.0; cfg.n_embd],
+            row_logits: Vec::new(),
             prof: std::env::var("OCAK_NEMOCHONK_PROF").is_ok_and(|v| v != "0").then_some([0.0; 5]),
             stream,
             moe_list_chunk,
@@ -660,9 +650,8 @@ impl NemoChonkVkExec {
             hc_head_read,
             output,
             layers,
-            conv_states,
-            gdp_states,
-            kv_caches,
+            seq,
+            rows: Vec::new(),
             b,
         };
         exec.reset_recurrent()?;
@@ -723,6 +712,12 @@ impl NemoChonkVkExec {
                 self.max_ctx
             )));
         }
+
+        if self.rows.is_empty() {
+            self.seq.ensure_cap(pos0 + tokens.len())?;
+        }
+        // GDP states and KV caches of every row's own sequence; everything else runs on all rows at once.
+        let seqs = self.seq.of_rows(&self.rows);
 
         let ne = self.cfg.n_embd as u32;
         let eps = self.cfg.eps;
@@ -829,32 +824,44 @@ impl NemoChonkVkExec {
                         rec.barrier();
                     }
 
-                    rec.ssm_conv_silu_batch(
-                        &self.b.qkv_raw,
-                        ssm_conv1d,
-                        &self.conv_states[*gdp_idx],
-                        &self.b.qkv_conv,
-                        conv_ch,
-                        k_conv,
-                        bt,
-                    );
+                    // (sequence, first row, rows)
+                    let runs: Vec<_> = if seqs.is_empty() {
+                        vec![(&self.seq.work, 0, bt)]
+                    } else {
+                        seqs.iter().enumerate().map(|(t, (s, _))| (*s, t as u32, 1)).collect()
+                    };
+                    for &(s, row0, n) in &runs {
+                        rec.ssm_conv_silu_rows(
+                            &self.b.qkv_raw,
+                            ssm_conv1d,
+                            &s.conv[*gdp_idx],
+                            &self.b.qkv_conv,
+                            conv_ch,
+                            k_conv,
+                            row0,
+                            n,
+                        );
+                    }
                     rec.barrier();
-                    rec.gdp_step(
-                        &self.b.qkv_conv,
-                        &self.b.alpha,
-                        &self.b.beta,
-                        ssm_dt_b,
-                        ssm_a,
-                        &self.gdp_states[*gdp_idx],
-                        &self.b.gdp_out,
-                        self.cfg.ssm_n_group as u32,
-                        self.cfg.ssm_d_state as u32,
-                        self.cfg.ssm_v_dim as u32,
-                        r_steps,
-                        1e-6,
-                        self.cfg.ssm_decay_min,
-                        bt,
-                    );
+                    for &(s, row0, n) in &runs {
+                        rec.gdp_step(
+                            &self.b.qkv_conv,
+                            &self.b.alpha,
+                            &self.b.beta,
+                            ssm_dt_b,
+                            ssm_a,
+                            &s.state[*gdp_idx],
+                            &self.b.gdp_out,
+                            self.cfg.ssm_n_group as u32,
+                            self.cfg.ssm_d_state as u32,
+                            self.cfg.ssm_v_dim as u32,
+                            r_steps,
+                            1e-6,
+                            self.cfg.ssm_decay_min,
+                            row0,
+                            n,
+                        );
+                    }
                     rec.barrier();
                     // out = rms_norm_per_head(out * silu(gate)) * ssm_norm
                     rec.swiglu(&self.b.gdp_gate, 0, &self.b.gdp_out, 0, &self.b.gdp_out, 0, bt * hv_tot);
@@ -882,10 +889,15 @@ impl NemoChonkVkExec {
                     Self::record_proj(&mut rec, wk, &self.b.cur, &self.b.k, 0, bt);
                     Self::record_proj(&mut rec, wv, &self.b.cur, &self.b.v, 0, bt);
                     rec.barrier();
-                    let kv = &self.kv_caches[*mqa_idx];
+                    let kv = &seqs.first().map_or(&self.seq.work, |(s, _)| *s).kv[*mqa_idx];
                     let hd = self.cfg.head_dim as u32;
                     let nh = self.cfg.n_head as u32;
-                    if bt == 1 {
+                    if !seqs.is_empty() {
+                        for (t, (s, pos)) in seqs.iter().enumerate() {
+                            let off = t as u64 * hd as u64;
+                            rec.kv_write(&self.b.k, off, &self.b.v, off, &s.kv[*mqa_idx], 0, &self.b.pt, 0, *pos, hd, hd);
+                        }
+                    } else if bt == 1 {
                         rec.kv_write(&self.b.k, 0, &self.b.v, 0, kv, 0, &self.b.pt, 0, pos0 as u32, hd, hd);
                     } else {
                         rec.kv_write_batch(&self.b.k, 0, &self.b.v, 0, kv, 0, &self.b.pt, 0, pos0 as u32, hd, hd, bt);
@@ -911,21 +923,10 @@ impl NemoChonkVkExec {
                     } else {
                         let qd = (nh * hd) as u64;
                         for t in 0..bt as u64 {
-                            rec.attention_swa(
-                                &self.b.q,
-                                t * qd,
-                                kv,
-                                0,
-                                &self.b.pt,
-                                0,
-                                &self.b.attn_out,
-                                t * qd,
-                                nh,
-                                1,
-                                hd,
-                                pos0 as u32 + t as u32,
-                                0,
-                            );
+                            let (kv, pos) = seqs
+                                .get(t as usize)
+                                .map_or((kv, pos0 as u32 + t as u32), |(s, p)| (&s.kv[*mqa_idx], *p));
+                            rec.attention_swa(&self.b.q, t * qd, kv, 0, &self.b.pt, 0, &self.b.attn_out, t * qd, nh, 1, hd, pos, 0);
                         }
                     }
                     rec.barrier();
@@ -1312,6 +1313,21 @@ impl NemoChonkVkExec {
             }
         }
 
+        if !seqs.is_empty() {
+            // The logits of every row, read by `forward_multi_slot`.
+            rec.hc3_read(&self.b.streams, &self.b.tmp, ne, bt, self.hc_head_read);
+            rec.barrier();
+            rec.rms_norm_batch(&self.b.tmp, 0, &self.output_norm, 0, &self.b.cur, 0, ne, eps, bt);
+            rec.barrier();
+            Self::record_proj(&mut rec, &self.output, &self.b.cur, &self.b.logits, 0, bt);
+            rec.barrier();
+            let mut out = vec![0.0f32; tokens.len() * self.cfg.n_vocab];
+            rec.finish_and_read(&mut [(&self.b.logits, 0, bytemuck::cast_slice_mut(&mut out))])
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            self.row_logits.extend(out.chunks(self.cfg.n_vocab).map(<[f32]>::to_vec));
+            return Ok(None);
+        }
+
         // Final readout for the last token in the chunk.
         let last_off = ((bt - 1) * ne) as u64;
         if want_logits || want_hidden || argmax {
@@ -1618,18 +1634,73 @@ impl Executor for NemoChonkVkExec {
         format!("vulkan (nemochonk, {})", self.ctx.device_name())
     }
 
+    fn supports_hybrid_slots(&self) -> bool {
+        true
+    }
+
+    fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+        self.seq.slot_alloc(id)
+    }
+
+    fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+        self.seq.slot_swap(id)
+    }
+
+    fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+        self.seq.slot_swap(id)
+    }
+
+    fn slot_state_free(&mut self, id: usize) {
+        self.seq.slot_free(id);
+    }
+
+    fn forward_multi_slot(&mut self, steps: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+        if !self.seq.grow_slots(steps)? {
+            return Ok(None);
+        }
+        // Rows whose routed experts would not all fit in the smallest expert cache read them over PCIe: fewer at once.
+        let ids = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                VkFfn::Moe {
+                    storage: MoeStorage::Gpu { cache: Some(c), .. },
+                    ..
+                } => Some(c.slots.min(crate::expert_cache::MAX_IDS as u32) as usize),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(usize::MAX);
+        let group = (ids / self.cfg.n_used.max(1)).clamp(1, SLOT_ROWS);
+        self.row_logits.clear();
+        for g in steps.chunks(group) {
+            self.rows = g.iter().map(RowSeq::of).collect();
+            let tokens: Vec<u32> = g.iter().map(|s| s.token).collect();
+            let r = self.run_chunk(&tokens, 0, false, false, false);
+            self.rows.clear();
+            r?;
+        }
+        Ok(Some(std::mem::take(&mut self.row_logits)))
+    }
+
+    fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
+        self.seq.park(id, len)
+    }
+
+    fn unpark_sequence(&mut self, id: usize) -> Result<bool, EngineError> {
+        self.seq.unpark(id)
+    }
+
+    fn drop_parked(&mut self, id: usize) {
+        self.seq.drop_parked(id);
+    }
+
+    fn parked_bytes(&self) -> u64 {
+        self.seq.parked_bytes()
+    }
+
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
-        let conv_zero = vec![0u8; (self.cfg.ssm_d_conv - 1) * self.cfg.gdp_conv_channels() * 4];
-        let state_zero = vec![0u8; self.cfg.ssm_n_group * self.cfg.ssm_v_dim * self.cfg.ssm_d_state * 4];
-        for b in &self.conv_states {
-            self.ctx.upload(b, 0, &conv_zero).map_err(|e| EngineError::Backend(e.to_string()))?;
-        }
-        for b in &self.gdp_states {
-            self.ctx
-                .upload(b, 0, &state_zero)
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
-        }
-        Ok(())
+        self.seq.reset()
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
@@ -1657,11 +1728,11 @@ impl Executor for NemoChonkVkExec {
     }
 
     fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
-        crate::nemotron_h_vk::export_state_bufs(&self.ctx, self.conv_states.iter().chain(&self.gdp_states)).map(Some)
+        self.seq.export().map(Some)
     }
 
     fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
-        crate::nemotron_h_vk::import_state_bufs(&self.ctx, self.conv_states.iter().chain(&self.gdp_states), data)
+        self.seq.import(data)
     }
 
     fn logits(&self) -> &[f32] {
@@ -1670,5 +1741,83 @@ impl Executor for NemoChonkVkExec {
 
     fn hidden(&self) -> &[f32] {
         &self.last_hidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Time of a step with 1..4 rows (rows from different texts), an estimate for batched slots.
+    #[test]
+    #[ignore = "benchmark: OCAK_NEMOCHONK_TEST_MODEL"]
+    fn step_rows_throughput() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(m) = std::env::var("OCAK_NEMOCHONK_TEST_MODEL") else {
+            return;
+        };
+        let g = Arc::new(GgufFile::open(&m).unwrap());
+        let tok = ocak_tok::Tokenizer::from_gguf(&g).unwrap();
+        let mut ex = NemoChonkVkExec::new(g, 16384).unwrap();
+        let kv: u64 = ex.seq.work.kv.iter().map(|b| b.size()).sum();
+        let st: u64 = ex.seq.work.states().map(|b| b.size()).sum();
+        eprintln!(
+            "KV of 16384 tokens {} MiB ({} layers), recurrent state {} MiB",
+            kv >> 20,
+            ex.seq.work.kv.len(),
+            st >> 20
+        );
+        let texts = [
+            "def insert(self, key):\n    if self.root is None:\n        self.root = Node(key)\n        return\n    current = self.root\n    while True:\n        if key < current.key:\n            if current.left is None:\n                current.left = Node(key)\n                break\n            current = current.left\n        else:\n            if current.right is None:\n                current.right = Node(key)\n                break\n            current = current.right\n",
+            "The Danube is the second-longest river in Europe. It flows through ten countries, more than any other river in the world, from the Black Forest in Germany to the Black Sea. Along its banks lie Vienna, Bratislava, Budapest and Belgrade, and for centuries it marked the frontier of the Roman Empire.",
+            "Um einen Hefeteig zu machen, erwaermt man die Milch leicht und loest die Hefe darin auf. Dann gibt man Mehl, Zucker, Butter und ein Ei dazu und knetet alles zu einem glatten Teig, der an einem warmen Ort eine Stunde gehen muss, bis er sich verdoppelt hat.",
+            "To solve the quadratic equation 3x^2 - 12x + 9 = 0, first divide both sides by 3 to get x^2 - 4x + 3 = 0. This factors into (x - 1)(x - 3) = 0, so the solutions are x = 1 and x = 3. We can check: 3 - 12 + 9 = 0 and 27 - 36 + 9 = 0.",
+        ];
+        let t: Vec<Vec<u32>> = texts.iter().map(|s| tok.encode(s, false, false)).collect();
+        let n0 = 512usize;
+        let ctx: Vec<u32> = (0..n0).map(|i| t[i / 60 % 4][i % 60]).collect();
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(
+            &ctx,
+            0,
+            &[],
+            Out {
+                logits: true,
+                hidden: false,
+            },
+        )
+        .unwrap();
+        for round in 0..3 {
+            for n in 1usize..=4 {
+                let mut pos = n0;
+                let reps = 48;
+                let mut t0 = Instant::now();
+                for r in 0..reps + 8 {
+                    if r == 8 {
+                        t0 = Instant::now();
+                    }
+                    let row: Vec<u32> = (0..n).map(|i| t[i][(r + 3) % t[i].len()]).collect();
+                    if n == 1 {
+                        // Every text in turn, as separate chats would be stepped.
+                        ex.forward_argmax(t[r % 4][(r / 4 + 3) % 60], pos, &[]).unwrap();
+                    } else {
+                        ex.forward_batch(
+                            &row,
+                            pos,
+                            &[],
+                            Out {
+                                logits: true,
+                                hidden: false,
+                            },
+                        )
+                        .unwrap();
+                    }
+                    pos += n;
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+                eprintln!("round {round} rows {n}: {ms:.2} ms/step, {:.1} tok/s", n as f64 * 1e3 / ms);
+            }
+        }
     }
 }

@@ -966,6 +966,22 @@ impl<'a> Recorder<'a> {
         self.ssm_conv_silu_batch_snap(x, cw, state, out, channels, k_conv, batch, None);
     }
 
+    /// `ssm_conv_silu_batch` on rows `row0 .. row0 + rows` of `x` and `out` (rows of several sequences in one step).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ssm_conv_silu_rows(
+        &mut self,
+        x: &Buffer,
+        cw: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        channels: u32,
+        k_conv: u32,
+        row0: u32,
+        rows: u32,
+    ) {
+        self.ssm_conv_silu_inner(x, cw, state, out, channels, k_conv, row0, rows, None);
+    }
+
     /// `snap = Some((buf, n))`: also write the conv history after each token t < n to slot t of
     /// `buf` (MTP rollback points, slot = channels * (k_conv - 1) floats), without copies.
     #[allow(clippy::too_many_arguments)]
@@ -980,12 +996,28 @@ impl<'a> Recorder<'a> {
         batch: u32,
         snap: Option<(&Buffer, u32)>,
     ) {
+        self.ssm_conv_silu_inner(x, cw, state, out, channels, k_conv, 0, batch, snap);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ssm_conv_silu_inner(
+        &mut self,
+        x: &Buffer,
+        cw: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        channels: u32,
+        k_conv: u32,
+        row0: u32,
+        batch: u32,
+        snap: Option<(&Buffer, u32)>,
+    ) {
         assert!(
             (2..=9).contains(&k_conv),
             "conv kernels keep at most 8 history taps (k_conv = {k_conv})"
         );
         let (sb, sn) = snap.map_or((out.buf, 0), |(b, n)| (b.buf, n));
-        let pc = [channels, k_conv, batch, sn];
+        let pc = [channels, k_conv, batch, sn, row0];
         let pipe = if k_conv == 4 {
             &self.ctx.pipelines.ssm_conv_silu_d3
         } else {
@@ -2063,9 +2095,10 @@ impl<'a> Recorder<'a> {
         r_steps: u32,
         eps: f32,
         decay_min: f32,
+        row0: u32,
         batch: u32,
     ) {
-        let pc = [n_heads, d_state, v_dim, r_steps, eps.to_bits(), decay_min.to_bits(), batch];
+        let pc = [n_heads, d_state, v_dim, r_steps, eps.to_bits(), decay_min.to_bits(), batch, row0];
         let total_rows = n_heads * v_dim;
         self.dispatch_raw(
             &self.ctx.pipelines.gdp_step,

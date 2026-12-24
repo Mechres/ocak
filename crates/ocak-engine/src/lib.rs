@@ -33,6 +33,8 @@ pub mod qwen4_hip;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_vk;
 pub mod sampler;
+#[cfg(feature = "vulkan")]
+mod seq_store;
 pub mod stop;
 #[cfg(feature = "vulkan")]
 mod submit_pace;

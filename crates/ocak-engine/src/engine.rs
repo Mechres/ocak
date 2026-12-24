@@ -3194,7 +3194,7 @@ impl NativeEngine {
             pages,
             prompt_len,
             mtp_rows,
-            turn_snap,
+            mut turn_snap,
             ..
         } = prep;
         // Native MTP state for multi-slot decode: the prefill collected the prompt tail's residual hidden rows
@@ -3218,7 +3218,14 @@ impl NativeEngine {
             }
         }
         if let Some(id) = rec_slot {
-            if let Err(e) = self.exec.slot_state_save(id) {
+            let mut r = Ok(());
+            if slot_turn_snap(&self.cfg.arch) && end_snap_arch(&self.cfg.arch) && !has_images && park_max() > 0 {
+                r = self
+                    .exec
+                    .export_linear_state()
+                    .map(|b| turn_snap = b.map(|b| (tokens[..prompt_len].to_vec(), b)));
+            }
+            if let Err(e) = r.and_then(|()| self.exec.slot_state_save(id)) {
                 self.pager.release(&pages);
                 self.release_rec_slot(id);
                 self.swa_end(swa_lease, None);
@@ -4249,9 +4256,9 @@ fn turn_snap_arch(arch: &str) -> bool {
 }
 
 /// Models whose slots keep their sequence for the next turn as the single-request path does (parked in host memory with
-/// its turn-start snapshot). Qwen4 does so only for a request that came from there: see `slot_prefix_enabled`.
+/// its turn-start or end-of-prompt snapshot). Qwen4 does so only for a request that came from there: see `slot_prefix_enabled`.
 fn slot_turn_snap(arch: &str) -> bool {
-    arch.starts_with("nemotron_h")
+    arch.starts_with("nemotron_h") || arch == "nemochonk"
 }
 
 /// Linear-state executors that keep the state at the end of the prompt: Inkling, and NemoChonk, whose `[INST] .. [/INST]`
