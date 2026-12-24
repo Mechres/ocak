@@ -1,15 +1,15 @@
 //! Native AMD HIP executor for `qwen4exp` (Qwen4-35B-A3B): dense weights (attention, DeltaNet, hyper-connections,
 //! shared experts, router, indexer, output head) live in VRAM with a host-mapped GTT fallback, while the 14 GB PLE
 //! table, all routed experts and the token embedding stay host-resident and run on the CPU. The HIP side does every
-//! dense matvec and the elementwise kernels; attention, rope, PLE, DeltaNet and MoE routing stay on the host for v1,
-//! mirroring the `Qwen4Exec` reference maths exactly.
+//! dense matvec and the elementwise kernels, including the PLE projections/gate/conv on the device; the n-gram table
+//! gather remains on the host, mirroring the `Qwen4Exec` reference maths.
 use crate::exec::{EngineError, Executor, Out};
 use crate::hip_exec::hip_wtype;
 use crate::qwen4_exec::{main_layers, Hc, Mat, Mixer, State};
 use ocak_cpu::{gemv, ops};
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
-use ocak_hip::{audit, HipBuffer, HipContext, HipDenseOps, HipError, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipMoeOps, HipStream, HipWType};
+use ocak_hip::{audit, HipBuffer, HipContext, HipDenseOps, HipError, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipMoeOps, HipQwen4Ops, HipStream, HipWType};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -415,13 +415,22 @@ struct HipLayer {
     hc_ffn: HipHc,
     mixer: HipMixer,
     ffn: HipFfn,
-    // Host-resident PLE projections (gather dominates; matvecs are small).
+    // PLE projections/norms/conv: host copies for the fallback path, device copies for the default
+    // device path (the n-gram table gather itself stays host-side).
     ple_key: Option<Mat>,
     ple_value: Option<Mat>,
     ple_norm_key: Option<Vec<f32>>,
     ple_norm_query: Option<Vec<f32>>,
     ple_norm_conv: Option<Vec<f32>>,
     ple_conv: Option<Vec<f32>>,
+    ple_key_dev: Option<HipMat>,
+    ple_value_dev: Option<HipMat>,
+    ple_norm_key_dev: Option<HipBuffer>,
+    ple_norm_query_dev: Option<HipBuffer>,
+    ple_norm_conv_dev: Option<HipBuffer>,
+    ple_conv_dev: Option<HipBuffer>,
+    /// Dilated-conv history `[(kern-1)*dil][ch]` on device, oldest first.
+    ple_hist_dev: Option<HipBuffer>,
 }
 
 /// State of the MTP drafter's own full-attention / indexer caches (positions start at slot 0).
@@ -461,6 +470,8 @@ struct HipVer {
     vlogits: Vec<Vec<f32>>,
     vargmax: Vec<u32>,
     vrows: Vec<Vec<f32>>,
+    /// Verify ran on the sequential device path (PLE history snapshots are D2D buffers).
+    ple_dev: bool,
 }
 
 pub struct Qwen4HipExec {
@@ -472,6 +483,7 @@ pub struct Qwen4HipExec {
     iq_tbl: HipBuffer,
     ops: HipDenseOps,
     hops: HipHybridOps,
+    qops: HipQwen4Ops,
     layers: Vec<HipLayer>,
     tok_embd: Mat,
     output: Mat,
@@ -513,6 +525,17 @@ pub struct Qwen4HipExec {
     x: HipBuffer,
     xq: HipBuffer,
     xsc: HipBuffer,
+    // Device PLE scratch: emb (n_embd), key/keyn/qn/g/nrm (hc*n_embd), value (n_embd).
+    ple_emb: HipBuffer,
+    ple_key_buf: HipBuffer,
+    ple_keyn_buf: HipBuffer,
+    ple_qn_buf: HipBuffer,
+    ple_val_buf: HipBuffer,
+    ple_g_buf: HipBuffer,
+    ple_nrm_buf: HipBuffer,
+    /// Host and device PLE histories differ until the next sync in that direction.
+    ple_dev_hist_dirty: bool,
+    ple_host_hist_dirty: bool,
     /// Hyper-connection inject tails (`BATCH_MAX * hc` floats) written by the `hc_lo_f32` epilogue.
     hc_inject: HipBuffer,
     // Batched prefill scratch (MAX_BATCH rows).
@@ -555,6 +578,8 @@ pub struct Qwen4HipExec {
     ver_snap_ssm: Vec<Option<HipBuffer>>,
     /// Per-slot D2D snapshots of the 4-stream residual for the sequential verify path.
     ver_snap_res: Vec<HipBuffer>,
+    /// Per-slot D2D snapshots of the PLE conv history for the sequential verify path.
+    ver_snap_ple: Vec<HipBuffer>,
     /// Scratch for the expert cache: slot per routed id and the (expert, slot) list of misses.
     cache_slot_ids: HipBuffer,
     cache_misses: HipBuffer,
@@ -1035,6 +1060,7 @@ impl Qwen4HipExec {
         let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).map_err(be)?;
         let ops = HipDenseOps::compile(&ctx).map_err(be)?;
         let hops = HipHybridOps::compile(&ctx).map_err(be)?;
+        let qops = HipQwen4Ops::compile(&ctx).map_err(be)?;
         let map_e = be;
         let mk_f32 = |n: usize| ctx.alloc_buffer(n * 4).map_err(map_e);
 
@@ -1102,6 +1128,37 @@ impl Qwen4HipExec {
                 }
             };
             let ple_on = ple_layers.contains(&i);
+            let ple_key = if ple_on { Some(mat(&format!("{p}.ple_key.weight"))?) } else { None };
+            let ple_value = if ple_on { Some(mat(&format!("{p}.ple_value.weight"))?) } else { None };
+            let ple_norm_key = if ple_on { Some(vecf(&format!("{p}.ple_norm_key.weight"))?) } else { None };
+            let ple_norm_query = if ple_on { Some(vecf(&format!("{p}.ple_norm_query.weight"))?) } else { None };
+            let ple_norm_conv = if ple_on { Some(vecf(&format!("{p}.ple_norm_conv.weight"))?) } else { None };
+            let ple_conv = if ple_on { Some(vecf(&format!("{p}.ple_conv1d.weight"))?) } else { None };
+            let (ple_key_dev, ple_value_dev) = match (&ple_key, &ple_value) {
+                (Some(k), Some(v)) => (
+                    Some(upload_mat(&ctx, &g, &k.info)?),
+                    Some(upload_mat(&ctx, &g, &v.info)?),
+                ),
+                _ => (None, None),
+            };
+            let dev_f32 = |v: &Option<Vec<f32>>| -> Result<Option<HipBuffer>, EngineError> {
+                match v {
+                    Some(v) => Ok(Some(ctx.buffer_from_slice(v).map_err(map_e)?)),
+                    None => Ok(None),
+                }
+            };
+            let ple_norm_key_dev = dev_f32(&ple_norm_key)?;
+            let ple_norm_query_dev = dev_f32(&ple_norm_query)?;
+            let ple_norm_conv_dev = dev_f32(&ple_norm_conv)?;
+            let ple_conv_dev = dev_f32(&ple_conv)?;
+            let ple_hist_dev = if ple_on {
+                let (kern, dil) = ple_hash.as_ref().map_or((0, 0), |h| (h.conv_kernel, h.ngram));
+                let b = mk_f32(kern.saturating_sub(1) * dil * hc * n_embd)?;
+                b.zero().map_err(map_e)?;
+                Some(b)
+            } else {
+                None
+            };
             let (gate_sh, up_sh, down_sh) = (
                 upload_mat(&ctx, &g, &mat(&format!("{p}.ffn_gate_shexp.weight"))?.info)?,
                 upload_mat(&ctx, &g, &mat(&format!("{p}.ffn_up_shexp.weight"))?.info)?,
@@ -1129,12 +1186,19 @@ impl Qwen4HipExec {
                     gate_sh_inp,
                     gate_inp_dev,
                 },
-                ple_key: if ple_on { Some(mat(&format!("{p}.ple_key.weight"))?) } else { None },
-                ple_value: if ple_on { Some(mat(&format!("{p}.ple_value.weight"))?) } else { None },
-                ple_norm_key: if ple_on { Some(vecf(&format!("{p}.ple_norm_key.weight"))?) } else { None },
-                ple_norm_query: if ple_on { Some(vecf(&format!("{p}.ple_norm_query.weight"))?) } else { None },
-                ple_norm_conv: if ple_on { Some(vecf(&format!("{p}.ple_norm_conv.weight"))?) } else { None },
-                ple_conv: if ple_on { Some(vecf(&format!("{p}.ple_conv1d.weight"))?) } else { None },
+                ple_key,
+                ple_value,
+                ple_norm_key,
+                ple_norm_query,
+                ple_norm_conv,
+                ple_conv,
+                ple_key_dev,
+                ple_value_dev,
+                ple_norm_key_dev,
+                ple_norm_query_dev,
+                ple_norm_conv_dev,
+                ple_conv_dev,
+                ple_hist_dev,
             });
         }
         let ple_table = if ple_hash.is_some() { Some(mat("per_layer_token_embd.weight")?) } else { None };
@@ -1225,6 +1289,13 @@ impl Qwen4HipExec {
         let x = mk_f32(ch)?; // must hold ch elements when quantizing hc-row inputs (up gemv)
         let xq = ctx.alloc_buffer(ch.max(256)).map_err(map_e)?;
         let xsc = ctx.alloc_buffer((ch / 32 + 1) * 16).map_err(map_e)?;
+        let ple_emb = mk_f32(n_embd)?;
+        let ple_key_buf = mk_f32(ch)?;
+        let ple_keyn_buf = mk_f32(ch)?;
+        let ple_qn_buf = mk_f32(ch)?;
+        let ple_val_buf = mk_f32(n_embd)?;
+        let ple_g_buf = mk_f32(ch)?;
+        let ple_nrm_buf = mk_f32(ch)?;
         let hc_inject = mk_f32(BATCH_MAX * hc)?;
         let bx = ctx.alloc_buffer(BATCH_MAX * ch * 4).map_err(map_e)?;
         let ba_batch = ctx.alloc_buffer(BATCH_MAX * 2 * ssm_v_heads * 4).map_err(map_e)?;
@@ -1539,6 +1610,7 @@ impl Qwen4HipExec {
             iq_tbl,
             ops,
             hops,
+            qops,
             layers,
             tok_embd,
             output,
@@ -1578,6 +1650,15 @@ impl Qwen4HipExec {
             x,
             xq,
             xsc,
+            ple_emb,
+            ple_key_buf,
+            ple_keyn_buf,
+            ple_qn_buf,
+            ple_val_buf,
+            ple_g_buf,
+            ple_nrm_buf,
+            ple_dev_hist_dirty: false,
+            ple_host_hist_dirty: false,
             hc_inject,
             bx,
             ba_batch,
@@ -1604,6 +1685,7 @@ impl Qwen4HipExec {
             ver_snap_conv: vec![None; n_layer],
             ver_snap_ssm: vec![None; n_layer],
             ver_snap_res: Vec::new(),
+            ver_snap_ple: Vec::new(),
             cache_slot_ids,
             cache_misses,
             pos_meta,
@@ -1698,6 +1780,13 @@ impl Qwen4HipExec {
             ple_norm_query: None,
             ple_norm_conv: None,
             ple_conv: None,
+            ple_key_dev: None,
+            ple_value_dev: None,
+            ple_norm_key_dev: None,
+            ple_norm_query_dev: None,
+            ple_norm_conv_dev: None,
+            ple_conv_dev: None,
+            ple_hist_dev: None,
         };
         self.mtp = Some(MtpHip {
             g: mg,
@@ -1917,7 +2006,111 @@ impl Qwen4HipExec {
         out
     }
 
-    fn ple_apply(&mut self, il: usize, res: &mut [f32], emb: &[f32]) {
+    fn ple_sync_host_to_dev(&mut self) -> Result<(), EngineError> {
+        if !self.ple_dev_hist_dirty {
+            return Ok(());
+        }
+        let Some(il) = self.layers.iter().position(|l| l.ple_hist_dev.is_some()) else {
+            self.ple_dev_hist_dirty = false;
+            return Ok(());
+        };
+        let (kern, dil) = self.ple_hash.as_ref().map_or((0, 0), |h| (h.conv_kernel, h.ngram));
+        let (ch, hist_len) = (self.hc * self.n_embd, kern.saturating_sub(1) * dil);
+        if hist_len == 0 {
+            self.ple_dev_hist_dirty = false;
+            self.ple_host_hist_dirty = false;
+            return Ok(());
+        }
+        let mut flat = vec![0f32; hist_len * ch];
+        let rows: Vec<&Vec<f32>> = self.st.ple_hist.iter().rev().take(hist_len).collect();
+        let take = rows.len();
+        for (i, row) in rows.into_iter().rev().enumerate() {
+            if row.len() == ch {
+                flat[(hist_len - take + i) * ch..(hist_len - take + i + 1) * ch].copy_from_slice(row);
+            }
+        }
+        // Uploading to a buffer a queued kernel may still read requires draining the stream first.
+        self.sync()?;
+        self.layers[il]
+            .ple_hist_dev
+            .as_ref()
+            .unwrap()
+            .upload(bytemuck::cast_slice(&flat))
+            .map_err(be)?;
+        self.ple_dev_hist_dirty = false;
+        self.ple_host_hist_dirty = false;
+        Ok(())
+    }
+
+    fn ple_sync_dev_to_host(&mut self) -> Result<(), EngineError> {
+        if !self.ple_host_hist_dirty {
+            return Ok(());
+        }
+        let Some(il) = self.layers.iter().position(|l| l.ple_hist_dev.is_some()) else {
+            self.ple_host_hist_dirty = false;
+            return Ok(());
+        };
+        let (kern, dil) = self.ple_hash.as_ref().map_or((0, 0), |h| (h.conv_kernel, h.ngram));
+        let (ch, hist_len) = (self.hc * self.n_embd, kern.saturating_sub(1) * dil);
+        if hist_len == 0 {
+            self.ple_host_hist_dirty = false;
+            return Ok(());
+        }
+        let mut flat = vec![0f32; hist_len * ch];
+        self.sync()?;
+        self.layers[il]
+            .ple_hist_dev
+            .as_ref()
+            .unwrap()
+            .download(bytemuck::cast_slice_mut(&mut flat))
+            .map_err(be)?;
+        self.st.ple_hist.clear();
+        for row in flat.chunks_exact(ch) {
+            self.st.ple_hist.push_back(row.to_vec());
+        }
+        self.ple_dev_hist_dirty = false;
+        self.ple_host_hist_dirty = false;
+        Ok(())
+    }
+
+    /// PLE layer entirely on the device: key/value projections, grouped norms, gate, conv + history
+    /// shift and residual add, reading/writing `res_dev` without a host round-trip.
+    fn ple_apply_dev(&self, il: usize, emb: &[f32]) -> Result<(), EngineError> {
+        let _p = phase::begin(phase::PLE);
+        let l = &self.layers[il];
+        let (n, hc) = (self.n_embd, self.hc);
+        let (key_w, val_w) = (l.ple_key_dev.as_ref().unwrap(), l.ple_value_dev.as_ref().unwrap());
+        self.ple_emb.upload(bytemuck::cast_slice(emb)).map_err(be)?;
+        self.kernels
+            .quant_q8(&self.stream, &self.ple_emb, &self.xq, &self.xsc, (n / 32) as u32)
+            .map_err(be)?;
+        self.mv_from_dev(key_w, &self.ple_emb, &self.ple_key_buf)?;
+        self.mv_from_dev(val_w, &self.ple_emb, &self.ple_val_buf)?;
+        let st = &self.stream;
+        let ch = (hc * n) as u32;
+        self.qops
+            .rms_norm_groups(st, &self.ple_key_buf, l.ple_norm_key_dev.as_ref().unwrap(), &self.ple_keyn_buf, n as u32, hc as u32, self.eps)
+            .map_err(be)?;
+        self.qops
+            .rms_norm_groups(st, &self.res_dev, l.ple_norm_query_dev.as_ref().unwrap(), &self.ple_qn_buf, n as u32, hc as u32, self.eps)
+            .map_err(be)?;
+        self.qops
+            .ple_gate(st, &self.ple_keyn_buf, &self.ple_qn_buf, &self.ple_val_buf, &self.ple_g_buf, n as u32, hc as u32)
+            .map_err(be)?;
+        self.qops
+            .rms_norm_groups(st, &self.ple_g_buf, l.ple_norm_conv_dev.as_ref().unwrap(), &self.ple_nrm_buf, n as u32, hc as u32, self.eps)
+            .map_err(be)?;
+        let (kern, dil) = self.ple_hash.as_ref().map_or((0, 0), |h| (h.conv_kernel, h.ngram));
+        self.qops
+            .ple_conv(st, l.ple_hist_dev.as_ref().unwrap(), &self.ple_nrm_buf, l.ple_conv_dev.as_ref().unwrap(), &self.ple_g_buf, &self.res_dev, ch, kern as u32, dil as u32)
+            .map_err(be)?;
+        Ok(())
+    }
+
+    fn ple_apply(&mut self, il: usize, res: &mut [f32], emb: &[f32]) -> Result<(), EngineError> {
+        if self.ple_host_hist_dirty {
+            self.ple_sync_dev_to_host()?;
+        }
         let _p = phase::begin(phase::PLE);
         let (n, hc) = (self.n_embd, self.hc);
         let hash = self.ple_hash.as_ref().unwrap();
@@ -1977,6 +2170,9 @@ impl Qwen4HipExec {
         for i in 0..ch {
             res[i] += gated[i] + conv_out[i];
         }
+        self.ple_dev_hist_dirty = true;
+        self.ple_host_hist_dirty = false;
+        Ok(())
     }
 
     /// Enqueues one token of a GDN layer: conv+SiLU into the layer's `qkv`, the delta-rule recurrence,
@@ -2362,10 +2558,17 @@ impl Qwen4HipExec {
             }
             if self.layers[il].ple_key.is_some() {
                 let pe = ple_emb.as_ref().unwrap();
-                self.sync()?;
-                self.res_dev.download(bytemuck::cast_slice_mut(&mut res)).map_err(be)?;
-                self.ple_apply(il, &mut res, pe);
-                self.res_dev.upload(bytemuck::cast_slice(&res)).map_err(be)?;
+                if self.layers[il].ple_key_dev.is_some() {
+                    self.ple_sync_host_to_dev()?;
+                    self.ple_apply_dev(il, pe)?;
+                    self.ple_dev_hist_dirty = false;
+                    self.ple_host_hist_dirty = true;
+                } else {
+                    self.sync()?;
+                    self.res_dev.download(bytemuck::cast_slice_mut(&mut res)).map_err(be)?;
+                    self.ple_apply(il, &mut res, pe)?;
+                    self.res_dev.upload(bytemuck::cast_slice(&res)).map_err(be)?;
+                }
             }
             let is_recr = self.layers[il].mixer.qkvz.is_some();
             let host_mask = res_dev_host_mask();
@@ -3925,7 +4128,7 @@ impl Qwen4HipExec {
             if self.layers[il].ple_key.is_some() {
                 let pe = ple_embs.as_ref().unwrap();
                 for t in 0..n {
-                    self.ple_apply(il, &mut res[t], &pe[t]);
+                    self.ple_apply(il, &mut res[t], &pe[t])?;
                 }
             }
             let is_recr = self.layers[il].mixer.qkvz.is_some();
@@ -4006,7 +4209,7 @@ impl Qwen4HipExec {
             if self.layers[il].ple_key.is_some() {
                 let pe = ple_embs.as_ref().unwrap();
                 for t in 0..n {
-                    self.ple_apply(il, &mut res[t], &pe[t]);
+                    self.ple_apply(il, &mut res[t], &pe[t])?;
                     if t + 1 < n {
                         ple_snaps[t] = self.st.ple_hist.iter().cloned().collect();
                     }
@@ -4055,6 +4258,7 @@ impl Qwen4HipExec {
             vlogits,
             vargmax,
             vrows: res,
+            ple_dev: false,
         });
         Ok(())
     }
@@ -4102,7 +4306,20 @@ impl Qwen4HipExec {
                 if let Some(snap) = self.ver_snap_res.get(i) {
                     snap.copy_from_at_async(0, &self.res_dev, 0, self.hc * self.n_embd * 4, &self.stream).map_err(be)?;
                 }
-                ple_snaps[i] = self.st.ple_hist.iter().cloned().collect();
+                if self.ple_hash.is_some() {
+                    if let (Some(snap), Some(il)) = (
+                        self.ver_snap_ple.get(i),
+                        self.layers.iter().position(|l| l.ple_hist_dev.is_some()),
+                    ) {
+                        let h = self.ple_hash.as_ref().unwrap();
+                        let bytes = (h.conv_kernel.saturating_sub(1) * h.ngram) * self.hc * self.n_embd * 4;
+                        snap.copy_from_at_async(0, self.layers[il].ple_hist_dev.as_ref().unwrap(), 0, bytes, &self.stream)
+                            .map_err(be)?;
+                    } else {
+                        // Rare fallback (VRAM snapshot allocation failed): copy the history to host.
+                        ple_snaps[i] = self.ple_hist_host_snapshot()?;
+                    }
+                }
             }
         }
         self.ver = Some(HipVer {
@@ -4114,8 +4331,31 @@ impl Qwen4HipExec {
             vlogits,
             vargmax,
             vrows,
+            ple_dev: true,
         });
         Ok(())
+    }
+
+    /// Host copy of the device PLE history (one row per position, oldest first), for the rare
+    /// snapshot fallback when device verify snapshots could not be allocated.
+    fn ple_hist_host_snapshot(&mut self) -> Result<Vec<Vec<f32>>, EngineError> {
+        let Some(il) = self.layers.iter().position(|l| l.ple_hist_dev.is_some()) else {
+            return Ok(Vec::new());
+        };
+        let (kern, dil) = self.ple_hash.as_ref().map_or((0, 0), |h| (h.conv_kernel, h.ngram));
+        let (ch, hist_len) = (self.hc * self.n_embd, kern.saturating_sub(1) * dil);
+        if hist_len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut flat = vec![0f32; hist_len * ch];
+        self.sync()?;
+        self.layers[il]
+            .ple_hist_dev
+            .as_ref()
+            .unwrap()
+            .download(bytemuck::cast_slice_mut(&mut flat))
+            .map_err(be)?;
+        Ok(flat.chunks_exact(ch).map(|r| r.to_vec()).collect())
     }
 
     fn verify(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<bool, EngineError> {
@@ -4141,11 +4381,31 @@ impl Qwen4HipExec {
         self.st.toks.truncate(keep);
         self.st.rope_pos.truncate(keep);
         if self.ple_hash.is_some() {
-            self.st.ple_hist.clear();
-            if let Some(hist) = ver.ple_snaps.get(k) {
-                for v in hist {
-                    self.st.ple_hist.push_back(v.clone());
+            let ple_dev = ver.ple_dev;
+            let ple_snap_host = ver.ple_snaps.get(k).cloned();
+            let ple_il = self.layers.iter().position(|l| l.ple_hist_dev.is_some());
+            let mut restored_dev = false;
+            if ple_dev {
+                if let (Some(snap), Some(il)) = (self.ver_snap_ple.get(k), ple_il) {
+                    let h = self.ple_hash.as_ref().unwrap();
+                    let bytes = (h.conv_kernel.saturating_sub(1) * h.ngram) * self.hc * self.n_embd * 4;
+                    let hist = self.layers[il].ple_hist_dev.as_ref().unwrap();
+                    hist.copy_from_at_async(0, snap, 0, bytes, &self.stream).map_err(be)?;
+                    self.st.ple_hist.clear();
+                    self.ple_host_hist_dirty = true;
+                    self.ple_dev_hist_dirty = false;
+                    restored_dev = true;
                 }
+            }
+            if !restored_dev {
+                self.st.ple_hist.clear();
+                if let Some(hist) = ple_snap_host {
+                    for v in hist {
+                        self.st.ple_hist.push_back(v);
+                    }
+                }
+                self.ple_dev_hist_dirty = true;
+                self.ple_host_hist_dirty = false;
             }
         }
         let mut lags = Vec::new();
@@ -4247,7 +4507,7 @@ impl Qwen4HipExec {
         for il in 0..self.layers.len() {
             if self.layers[il].ple_key.is_some() {
                 let pe = ple_emb.as_ref().unwrap();
-                self.ple_apply(il, &mut res, pe);
+                self.ple_apply(il, &mut res, pe)?;
             }
             let is_recr = self.layers[il].mixer.qkvz.is_some();
             let (cur, inject) = hc_mix(&HcParts::of(self), &self.layers[il].hc_attn, &res)?;
@@ -4345,6 +4605,13 @@ impl Executor for Qwen4HipExec {
         self.st.toks.clear();
         self.st.rope_pos.clear();
         self.st.ple_hist.clear();
+        for l in &self.layers {
+            if let Some(h) = l.ple_hist_dev.as_ref() {
+                h.zero().map_err(be)?;
+            }
+        }
+        self.ple_dev_hist_dirty = false;
+        self.ple_host_hist_dirty = false;
         if let Some(m) = self.mtp.as_mut() {
             m.st.kv_k.clear();
             m.st.kv_v.clear();
@@ -4449,6 +4716,20 @@ impl Executor for Qwen4HipExec {
                     Ok(b) => self.ver_snap_res.push(b),
                     Err(_) => {
                         eprintln!("ocak: qwen4exp res_dev verify snapshots do not fit in VRAM");
+                        break;
+                    }
+                }
+            }
+        }
+        if cap > 1 && self.ver_snap_ple.is_empty() && self.layers.iter().any(|l| l.ple_hist_dev.is_some()) {
+            let h = self.ple_hash.as_ref().unwrap();
+            let bytes = (h.conv_kernel.saturating_sub(1) * h.ngram) * self.hc * self.n_embd * 4;
+            for _ in 0..cap {
+                match self.ctx.alloc_buffer(bytes) {
+                    Ok(b) => self.ver_snap_ple.push(b),
+                    Err(_) => {
+                        eprintln!("ocak: qwen4exp PLE verify snapshots do not fit in VRAM; using host snapshots");
+                        self.ver_snap_ple.clear();
                         break;
                     }
                 }
