@@ -13,7 +13,7 @@ use ocak_vk::{Buffer, VkContext, WType};
 use rayon::prelude::*;
 
 use crate::exec::{EngineError, Executor, Out, SlotStep};
-use crate::expert_cache::ExpertCache;
+use crate::expert_cache::{copy_experts_first, ExpertCache};
 use crate::nemochonk_exec::{relu2_clamp_scalar, NemoChonkCfg};
 use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS};
 
@@ -1019,6 +1019,7 @@ impl NemoChonkVkExec {
                                 rec.barrier();
                                 let stage_gtt = *in_gtt
                                     && bt >= STREAM_MIN_BT
+                                    && copy_experts_first(&self.ctx, bt, 256, &[up_exps.ty, down_exps.ty])
                                     && self.stream.is_some()
                                     && std::env::var("OCAK_NEMOCHONK_GTT_STAGE").map_or(true, |v| v != "0");
                                 if stage_gtt {

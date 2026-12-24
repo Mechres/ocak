@@ -1846,7 +1846,12 @@ impl XingExec {
                     // GTT-resident experts: one DMA copy per tensor into VRAM staging (only worthwhile when
                     // enough tokens activate most experts; small verify/prefill batches read only active experts).
                     let staged: Option<[&Buffer; 3]> = match &self.moe_stage {
-                        Some(st) if grouped && vg.in_gtt && bs >= 16 => {
+                        Some(st)
+                            if grouped
+                                && vg.in_gtt
+                                && bs >= 16
+                                && crate::expert_cache::copy_experts_first(c_vk, batch, 96, &[vg.ty, vu.ty, vd.ty]) =>
+                        {
                             for (src, dst) in [(vg, &st[0]), (vu, &st[1]), (vd, &st[2])] {
                                 rec.copy_buf_bytes(&src.buf, dst, src.slice_bytes * c.n_expert as u64);
                             }

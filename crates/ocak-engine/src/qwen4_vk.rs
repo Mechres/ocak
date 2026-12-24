@@ -3116,6 +3116,12 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
+    /// Whether a prompt chunk of `bt` tokens copies this layer's experts to VRAM before its matmuls.
+    fn copies_experts(&self, e: &GExp, bt: u32) -> bool {
+        let types = [e.gate.ty, e.up.ty, e.down.ty];
+        e.in_gtt && Self::grouped_for(e, bt) && crate::expert_cache::copy_experts_first(&self.ctx, bt, 160, &types)
+    }
+
     /// Whether `rec_routed` runs `bt` tokens through the expert-grouped matmuls (host-resident layers then read a
     /// VRAM staging copy of all their experts).
     fn grouped_for(e: &GExp, bt: u32) -> bool {
@@ -3159,7 +3165,8 @@ impl Qwen4VkExec {
         // expert-grouped prefill path (which would copy every host-resident expert to VRAM).
         let grouped = !multi && Self::grouped_for(e, bt);
         if grouped {
-            let (wg, wu, wd) = match (pre.or(self.stage.as_ref()), e.in_gtt) {
+            let stage = self.stage.as_ref().filter(|_| self.copies_experts(e, bt));
+            let (wg, wu, wd) = match (pre.or(stage), e.in_gtt) {
                 (Some(st), true) if pre.is_some() => (&st[0], &st[1], &st[2]),
                 (Some(st), true) => {
                     rec.copy_buf_bytes(&e.gate.buf, &st[0], e.g_slice * n_exp as u64);
@@ -3172,7 +3179,7 @@ impl Qwen4VkExec {
             rec.barrier();
             let list = Some(&b.moe_list);
             // Stage the down experts alongside the gate/up matmuls; the barrier after gate/up synchronises it.
-            if let (Some(st), true, None) = (&self.stage, e.in_gtt, pre) {
+            if let (Some(st), true, None) = (stage, e.in_gtt, pre) {
                 rec.copy_buf_bytes(&e.down.buf, &st[2], e.d_slice * n_exp as u64);
             }
             rec.qmm_grouped(
@@ -3465,7 +3472,7 @@ impl Qwen4VkExec {
                     n_layers
                 };
                 (0..ffn_layers)
-                    .filter(|&il| self.layers[il].exp.as_ref().is_some_and(|e| e.in_gtt && Self::grouped_for(e, bt)))
+                    .filter(|&il| self.layers[il].exp.as_ref().is_some_and(|e| self.copies_experts(e, bt)))
                     .collect()
             }
             _ => Vec::new(),

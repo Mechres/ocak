@@ -2613,7 +2613,14 @@ impl InklingExec {
         let (b_gu, wt_gu) = p.exps.gpu_gu.as_ref().unwrap();
         let (b_dn, wt_dn) = p.exps.gpu_dn.as_ref().unwrap();
         let (gu_buf, dn_buf) = match &bb.stage {
-            Some((sg, sd)) if p.exps.gtt && b >= 32 => {
+            Some((sg, sd))
+                if p.exps.gtt
+                    && b >= 32
+                    && self
+                        .vk
+                        .as_ref()
+                        .is_some_and(|vk| crate::expert_cache::copy_experts_first(vk, b, 256, &[*wt_gu, *wt_dn])) =>
+            {
                 rec.copy_buf_bytes(b_gu, sg, (p.exps.gu_stride * self.n_expert) as u64);
                 rec.copy_buf_bytes(b_dn, sd, (p.exps.dn_stride * self.n_expert) as u64);
                 (sg, sd)

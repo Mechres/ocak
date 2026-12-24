@@ -1,5 +1,6 @@
 use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
+use crate::expert_cache::copy_experts_first;
 use crate::fit::{CpuSplit, Rates};
 use ocak_gguf::{GgufFile, TensorInfo};
 use ocak_vk::{Buffer, Recorder, VkContext, WType};
@@ -40,6 +41,10 @@ const PREFILL_BATCH_TIGHT: usize = 256;
 const PREFILL_BATCH_MOE: usize = 2048;
 /// VRAM left free next to the batch buffers of a MoE model.
 const PREFILL_BATCH_MARGIN: u64 = 384 << 20;
+
+/// Prompt batches below this read host-resident experts in place (`copy_experts_first`): break-even at about 190 tokens
+/// for Qwen3-30B-A3B Q4_K_M, 220 for gpt-oss-20b, 270 for Gemma 4 26B.
+const STAGE_MIN_ROWS: u32 = 160;
 
 /// Prefill batch of a MoE model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
 /// `ring_chunk`: sliding-window layers keep a ring of pages, which has room for the window and this many tokens; a larger
@@ -3144,7 +3149,7 @@ impl VkExec {
             && vd.k.is_multiple_of(32);
         // Host-resident experts: one DMA copy per tensor into VRAM so the grouped matmuls read each expert once.
         let staged = match &self.moe_stage {
-            Some(st) if grouped && moe.in_gtt => {
+            Some(st) if grouped && moe.in_gtt && copy_experts_first(&self.ctx, batch, STAGE_MIN_ROWS, &[vg.ty, vu.ty, vd.ty]) => {
                 rec.copy_buf_bytes(&vg.buf, &st[0], moe.g_slice * n_exp as u64);
                 rec.copy_buf_bytes(&vu.buf, &st[1], moe.u_slice * n_exp as u64);
                 rec.copy_buf_bytes(&vd.buf, &st[2], moe.d_slice * n_exp as u64);
@@ -3539,7 +3544,7 @@ impl VkExec {
             && vgu.k.is_multiple_of(32)
             && vd.k.is_multiple_of(32);
         let staged = match &self.moe_stage {
-            Some(st) if grouped && moe.in_gtt => {
+            Some(st) if grouped && moe.in_gtt && copy_experts_first(&self.ctx, batch, STAGE_MIN_ROWS, &[vgu.ty, vd.ty]) => {
                 rec.copy_buf_bytes(&vgu.buf, &st[0], g4.gu_slice * n_exp as u64);
                 rec.copy_buf_bytes(&vd.buf, &st[1], g4.d_slice * n_exp as u64);
                 Some(st)
