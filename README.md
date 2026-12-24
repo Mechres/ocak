@@ -28,9 +28,9 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 - **Own GPU kernels.** 130+ GLSL compute shaders (int8 dot-product matmuls, flash attention,
   split-K decode attention, fused norms, MoE dispatch) driven through raw Vulkan (`ash`). One
   GPU submit per generated token.
-- **Wide model support.** Llama / Qwen2, Liquid LFM2 / LFM3, Qwen3.5 / Qwen3.8 hybrids (Gated
-  DeltaNet + attention), Xing4.0 29B MoE (MLA), Inkling-2-Mini 26B looped MoE, Qwen4-35B-A3B MoE
-  (hyper-connections, image input), `gpt-oss` (native `MXFP4` MoE, attention sinks), `deepseek2` (MLA MoE: DeepSeek-V2/V3, GLM-4.7-Flash, Kimi-K2), image input for Qwen3-VL, Gemma 3, Gemma 4 and Muse Glimmer, audio input for Gemma 4, Qwen3-ASR speech recognition. 24 weight formats on the GPU, from `F32` down to 1.58-bit `PTQ1_0` and `MXFP4`.
+- **Wide model support.** 32 architectures: dense, mixture-of-experts, hybrid (Gated DeltaNet, Mamba2, short convolutions) and
+  looped models, with image, audio and speech input ([list](#supported-models)). 24 weight formats on the GPU, from `F32`
+  down to 1.58-bit `PTQ1_0` and `MXFP4`.
 - **Speculative decoding.** Native NextN MTP draft heads, DFlash / DFlash-2 block-diffusion drafters (Muse Glimmer, LFM3 1.7B), and lossless prompt-lookup (including adaptive `3–7`-token drafting on pure-attention models and lossless Mamba-2 state rollback on Nemotron-H / Cascade-3 / Bolt), all verified to be lossless (greedy output is identical with speculation on and off, and sampled DFlash-2 uses exact rejection sampling).
 - **Long contexts on a 12 GB card.** Paged 8-bit, Hadamard-rotated 4-bit (`OCAK_KV_QUANT=hq4` / `hk8v4`, `-44%` / `-22%` KV VRAM with `2.5–3.0×` lower KL than plain `q4`), and ultra-compact Hadamard 4-bit K / 2-bit V (`OCAK_KV_QUANT=hk4v2`, `-56%` KV VRAM / `2.25×` smaller than `q8`, `4×` smaller than FP16) KV cache on both Vulkan and HIP, radix-tree prefix reuse, mid-generation context shifting (`OCAK_CONTEXT_SHIFT`), optional KV
   in system RAM, and MoE experts spilled to host memory with automatic VRAM budgeting. Gemma 3/4
@@ -47,37 +47,24 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 
 ## Supported models
 
-| Architecture | Example models | Notes |
-| :--- | :--- | :--- |
-| `gemma4` | Gemma 4 E2B, E4B, 12B, 26B-A4B (MoE), 31B | local/global layers with 256/512-wide heads, shared KV layers, per-layer embeddings, logit soft-cap; image input with the model's `mmproj` (Vulkan and HIP), audio input on E2B / E4B / 12B; Vulkan, HIP and CPU |
-| `gemma3` | Gemma 3 1B / 4B / 27B (12B untested) | sliding-window + global layers, GeGLU, post-norms; image input on 4B+ with the model's `mmproj` (Vulkan and HIP) |
-| `qwen4exp` | Qwen4-35B-A3B (256 experts, 8 + 1 shared) | gated DeltaNet + gated attention, 4-stream hyper-connections, n-gram PLE embeddings; Vulkan (about 79-84 tok/s decode on UD-IQ4_XS, about 58 after an 11k-token prompt, up to 109 on predictable text (VRAM expert caches, GPU PLE, adaptive 1-2 draft MTP speculative decoding) and about 800-1050 tok/s prefill on a 12 GB card (0.5K-16K-token prompts), experts split between VRAM and host memory, prefix reuse between chat turns) and a CPU reference executor; sparse-attention indexer (exact for any context), `reasoning_effort` levels, image input (put the model's `mmproj-*.gguf` next to it), prefix reuse, native MTP head (`mtp-*.gguf` next to the model, on by default), concurrent requests decoded as one batch instead of queueing (4 chats at once: about 1.4x the throughput of running them one after another) |
-| `nemochonk` | Mistral 5 / NemoChonk-Nano-95B-A7B-Preview (512 experts, 10 + 1 shared) | Gated Delta Product (`r=3`) + no-RoPE MQA, 3-stream hyper-connections, Latent MoE (`768`-dim) with soft-capped `ReLU²`; automatic 3-tier VRAM + GTT + parallel CPU-mmap expert placement (runs 95B `IQ2_S` at ~39 tok/s decode / ~134 tok/s prefill in `ocak bench` on 12 GB RX 6700 XT + 32 GB RAM; slower until the page cache warms up); Vulkan and CPU reference |
-| `nemotron_h_moe` | NVIDIA Nemotron 3 Nano 30B-A3B (128 experts, 6 + 1 shared), Nemotron-Labs-Cascade-3-30B-A3B (same 52-layer hybrid MoE), Nemotron 3.5 Bolt 74B-A9B (latent MoE, up to 496 experts per layer, 9 + 1 shared) | hybrid Mamba2 + no-RoPE GQA + `ReLU²` MoE, one op per block, optional latent experts and NVFP4 projections with per-tensor scales; experts placed in VRAM, then host memory (GTT) with Bonus-Clock LRFU slots in VRAM, then the CPU; lossless Mamba-2 state rollback + multi-token verify unlocks prompt-lookup speculative decoding (`Cascade-3` refactor `74.2 → 85.1 tok/s`, peak `107.4 tok/s`). On 12 GB RX 6700 XT + 32 GB RAM, `ocak bench` 512 tokens: Nano Q4_K_M 664 tok/s prefill / 62-66 tok/s decode (~51 on generated text; llama.cpp `-ncmoe 13`: 288 / 25), Cascade-3 IQ4_XS 860 / 102 (~78-80 on generated text), Bolt 74B 24GB GGUF 423 / 37 (llama.cpp `-ncmoe 28`: 90 / 14); own chat template with `<think>` reasoning and XML tool calls; Vulkan and CPU reference. Dense `nemotron_h` uses the same executors but is untested |
-| `dory2` | NVIDIA Nemotron-Labs-Dory 2.0 4B | looped model: 24 of its 52 layers run 4 times per token (`OCAK_DORY_LOOPS=1..4` trades quality for speed); Gated Delta Product with shared key heads, no-RoPE GQA, `ReLU²`, loop-conditioned norms and adapters; tool calls, prefix reuse between chat turns, concurrent requests decoded as one batch; Q4_K_M on a 12 GB RX 6700 XT, `ocak bench` 2048 tokens: 819 tok/s prefill / 48 tok/s decode with 4 loops, 1984 / 110 with 1; Vulkan and CPU reference. Dory 1.0 (`dory`) is a different architecture and not supported |
-| `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan, HIP and CPU |
-| `phi3` | Phi-3 / Phi-3.5 mini | fused QKV and gate/up, LongRoPE |
-| `olmo2` | OLMo 2 0425 1B (and larger) | no pre-norms, whole-vector QK-norm; Vulkan, HIP and CPU |
-| `gemma2` | Gemma 2 2B / 9B (27B not supported) | attention and final logit soft-caps, local/global alternation; Vulkan, HIP and CPU |
-| `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm |
-| `lfm2`, `lfm3` | LFM2.5-2.6B, LFM3-1.7B | short convolutions + attention |
-| `lfm2moe` | LFM2.5-8B-A1B (32 experts, 4 used), LFM2.5-24B-A2B (64 experts) | LFM2 with leading dense layers, then a sigmoid router with selection bias; tool calls in the model's own Python-style format; Vulkan, HIP and CPU |
-| `spark2_5` | iFlytek Spark X2.5 / X2.6 (1.7B, 4B) | 512-token sliding-window layers + global layers with RoPE on a quarter of each head, per-head sigmoid output gate, gated GELU, native tool calling; Vulkan and CPU (HIP falls back to Vulkan) |
-| `qwen35` | Qwen3.5-4B, Qwen3.8-27B, Ornith, RVN, Ternary-Bonsai | Gated DeltaNet hybrid, NextN MTP |
-| `qwen35moe` | Qwen3.5-35B-A3B, Qwen3.5-122B-A10B | Gated DeltaNet hybrid, softmax MoE + sigmoid-gated shared expert; Vulkan, HIP and CPU |
-| `glm4`, `glm4moe` | GLM-4-9B / 32B, GLM-4.5-Air / 4.5 / 4.6 / 4.7 | dense fused gate/up + post-norms (`glm4`), sigmoid MoE with selection bias + shared experts (`glm4moe`); Vulkan, HIP and CPU |
-| `mistral3` | Ministral 3 (3B / 8B / 14B), Mistral Small 3.1 / 3.2, Devstral | dense/MoE GQA, sliding-window attention, native YaRN RoPE scaling; Vulkan, HIP and CPU |
-| `minicpm5_moe` | MiniCPM5-15B-A2.5B (160 experts, 16 + 1 shared) | leading dense layer, gated GQA, sigmoid router with selection bias + shared expert, native XML tool calling; Vulkan, HIP and CPU |
-| `bienenelfe1` | Bienenelfe-Mini (12B, 384 experts, 6 + 1 shared), Bienenelfe-1.1 (78B-A3.5B, untested) | 513-token sliding-window layers with RoPE + NoPE global layers, sandwich norms, QK-norm, sigmoid router with logit selection bias; Vulkan and CPU (HIP falls back to Vulkan) |
-| `muse-glimmer` | Meta Muse Glimmer 1.5 30B (`meta-models/Muse-Glimmer-1.5-30B-GGUF`) | dense; 2048-token sliding-window layers with RoPE + NoPE global layers (3:1), sandwich norms, QK-norm, sigmoid output gate, normalized input embeddings, logit soft-cap; `self` / `user` / tool messages for reasoning and `<atem:...>` tool calls; image input with the model's `mmproj`; native DFlash / DFlash-2 block-diffusion speculative drafter (`dflash-*.gguf` sibling next to the model, auto-placed in GTT when VRAM is full); Vulkan and CPU. On a 12 GB card the 14.6 GiB Q4_K keeps ~12 of 52 layers in host memory (~6.4 tok/s plain, ~16.6–30.6 tok/s with lossless DFlash-2) |
-| `nanbeige` | Nanbeige4.3-3B (22x2 looped layers) | looped dense GQA with inter-loop RMSNorm and per-logical-layer KV cache; Vulkan, HIP and CPU |
-| `gpt-oss` | OpenAI gpt-oss-20B / 120B (32 / 128 experts, 4 active) | native `MXFP4` MoE with clamped SwiGLU, alternating SWA(128) + full attention with per-head attention sinks, YaRN RoPE, Q/K/V/O/router/expert biases, native Harmony `<|channel|>` reasoning & tool-call parsing; Vulkan (20B Q4_K_M: 1194 tok/s prefill / 112 tok/s decode), HIP (808 / 105 tok/s) and CPU |
-| `deepseek2` | DeepSeek-V2 / V2-Lite / V3 / R1, GLM-4.7-Flash (30B-A3B), Kimi-K2 | Multi-head Latent Attention (MLA) with absorbed decode + generalized unabsorbed flash prefill (`192/128` and `256/256`: GLM-4.7-Flash 4K prefill 729 tok/s, `2.75×` vs absorbed), leading dense layers, softmax or sigmoid MoE with selection bias + shared expert, VRAM + GTT + Bonus-Clock LRFU expert cache (512/64: 789 tok/s prefill / 56 tok/s decode on 12 GB RX 6700 XT); Vulkan and CPU |
-| `xing4_0` | Xing4.0-29B-A4B | 64-expert MoE, MLA attention, hyper-connections |
-| `inkling2_loop` | Inkling-2-Mini (26.4B) | looped 128-expert MoE, NVFP4 |
-| `qwen3a` + `qwen3vl` | Qwen3-ASR-1.7B | speech to text (`/v1/audio/transcriptions`) |
+**32 model architectures run natively**, from 0.6B models for old laptops to a 95B mixture-of-experts on a 12 GB card with 32 GB of RAM:
 
-Other architectures can be served through a managed `llama-server` bridge.
+| | Models |
+| :--- | :--- |
+| **Qwen** | Qwen4 35B 🖼️ · Qwen3.8 27B · Qwen3.5 (4B, 35B, 122B) · Qwen3 (0.6B-32B, 30B-A3B) · Qwen3-VL 🖼️ · Qwen3-ASR 🎤 · Qwen2 |
+| **Google** | Gemma 4 (E2B, E4B, 12B, 26B, 31B) 🖼️ 🎤 · Gemma 3 🖼️ · Gemma 2 |
+| **Meta** | Muse Glimmer 1.5 30B 🖼️ · Llama |
+| **OpenAI** | gpt-oss 20B, 120B |
+| **NVIDIA** | Nemotron 3 Nano 30B · Nemotron 3.5 Bolt 74B · Cascade-3 30B · Dory 2.0 4B |
+| **Mistral** | Mistral 5 / NemoChonk Nano 95B · Mistral Small 3.1, 3.2 · Ministral 3 · Devstral |
+| **Liquid AI** | LFM3 1.7B · LFM2.5 (2.6B, 8B-A1B, 24B-A2B) |
+| **DeepSeek, GLM, Kimi** | DeepSeek V2, V3, R1 · GLM-4 to GLM-4.7, GLM-4.7-Flash · Kimi-K2 |
+| **And more** | Spark X2.5, X2.6 · MiniCPM5 · Phi-3, 3.5 · OLMo 2 · Bienenelfe · Xing4.0 · Inkling-2-Mini · Nanbeige4.3 · Ornith · RVN · Ternary-Bonsai |
+
+🖼️ image input · 🎤 audio input (Gemma 4: E2B, E4B and 12B)
+
+**[All models in detail](docs/MODELS.md)**: sizes, backends, speeds and what is untested. Fine-tunes of these models work too,
+and other architectures can be served through a managed `llama-server` bridge.
 
 ## Performance
 
