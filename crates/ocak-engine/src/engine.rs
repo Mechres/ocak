@@ -229,6 +229,48 @@ pub enum Generated {
     Slot(Box<ActiveSlot>),
 }
 
+/// Allocates KV pages up to position `pos`.
+fn ensure_page(pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize) -> Result<(), EngineError> {
+    let need = pos / PAGE_TOKENS + 1;
+    while pages.len() < need {
+        pages.push(pager.alloc_page().ok_or(EngineError::KvExhausted)?);
+    }
+    Ok(())
+}
+
+/// A single-request generation between two tokens: what `decode_solo` starts from, after a prompt or from a slot.
+struct SoloState {
+    tokens: Vec<u32>,
+    eval_len: usize,
+    pages: Vec<u32>,
+    has_images: bool,
+    cache_keys: Vec<u32>,
+    prompt_len: usize,
+    cache_n: usize,
+    prefill_eval_n: usize,
+    prompt_ms: f64,
+    t_dec: Instant,
+    sampler: Sampler,
+    detok: IncrementalDetokenizer,
+    json_g: Option<JsonGate>,
+    think_gov: Option<ThinkingGovernor>,
+    stopf: StopFilter,
+    gen_tokens: Vec<u32>,
+    full_text: String,
+    logits: Vec<f32>,
+    lp_out: Vec<TokenLogprob>,
+    forced_tok: Option<u32>,
+    use_mtp: bool,
+    mtp_pos: usize,
+    /// `None`: no hidden row to draft from yet, the first step runs without a draft.
+    hidden: Option<Vec<f32>>,
+    mtp_drafted: usize,
+    mtp_accepted: usize,
+    use_dflash: bool,
+    /// Turn-start or end-of-prompt snapshot for the next turn.
+    pending_snap: Option<(Vec<u32>, Vec<u8>)>,
+}
+
 /// Where an image's patch tokens start in the expanded prompt, and which request image it is.
 struct ImageSpan {
     start: usize,
@@ -759,9 +801,8 @@ impl NativeEngine {
     /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
     /// slots when requests are actually concurrent.
     ///
-    /// On a hybrid model a lone request keeps the single-request path for its whole generation, so a request that
-    /// arrives meanwhile waits for it to finish; a dense one moves to a slot then (`generate_yielding`). `OCAK_HYBRID_SOLO=0` sends every request through the slot path
-    /// instead (no MTP / prompt lookup, but concurrent requests interleave).
+    /// When another request arrives, the running one moves to a slot between two tokens (`generate_yielding`).
+    /// `OCAK_HYBRID_SOLO=0` sends every request through the slot path instead (no MTP / prompt lookup).
     pub fn slots_only_when_concurrent(&self) -> bool {
         static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let solo = *SOLO.get_or_init(|| !matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("0" | "false")));
@@ -1211,10 +1252,120 @@ impl NativeEngine {
         self.generate_impl(req, None, on_chunk, Some(yield_now))
     }
 
-    /// Whether a running single-request generation can continue in a slot: dense models. A hybrid model's recurrent
-    /// state and MTP drafter would have to move too.
+    /// Whether a running single-request generation can continue in a slot. A hybrid model's recurrent state moves along
+    /// (Qwen4: with its drafter's caches); without device memory for a second one the run goes on to its end.
     pub fn can_hand_over(&self) -> bool {
-        !self.cfg.is_hybrid
+        self.supports_multi_slot()
+    }
+
+    /// Whether a lone request may start on the single-request path right after requests overlapped: it can move to a slot
+    /// again, and finds its earlier turns there. Not with `OCAK_QWEN4_SLOT_PREFIX=1`, which keeps them for slots.
+    pub fn solo_after_overlap(&self) -> bool {
+        self.can_hand_over() && !(self.cfg.arch == "qwen4exp" && slot_prefix_enabled())
+    }
+
+    /// Whether the single-request path drafts with the model's MTP head for `req`.
+    fn solo_mtp_ok(&self, req: &GenRequest, has_images: bool) -> bool {
+        ((self.mtp.is_some() && !has_images) || self.native_mtp)
+            && !req.json_mode
+            && req.thinking.is_none()
+            && req.logprobs.is_none()
+            // Sampled decoding is lossless too: the next token is sampled from the target model's
+            // own logits and the draft is accepted only if it equals that sample.
+            && std::env::var("OCAK_DISABLE_MTP").is_err()
+    }
+
+    /// Whether a slot that runs alone again is better off on the single-request path: where drafts (an MTP head of its
+    /// own file, a draft model, prompt lookup) exist only there. Qwen4 slots draft themselves; DFlash needs every row.
+    pub fn can_resume_solo(&self, slot: &ActiveSlot, req: &GenRequest) -> bool {
+        self.slots_only_when_concurrent()
+            && self.can_hand_over()
+            && !self.native_mtp
+            && !self.hybrid_pending
+            && (self.cfg.is_hybrid || self.draft.is_some())
+            && (self.solo_mtp_ok(req, false) || self.draft.is_some() || self.prompt_lookup)
+            && self.verify_cap > 0
+            && !slot.done
+            && slot.pager_epoch == self.pager_epoch
+            && slot.cache_keys.is_empty()
+            && !req.json_mode
+            && req.thinking.is_none()
+            && req.logprobs.is_none()
+            && req.images.is_empty()
+    }
+
+    /// The way back from `generate_yielding`: continues a slot, opened for `req`, on the single-request path.
+    pub fn resume_solo<F>(
+        &mut self,
+        mut slot: ActiveSlot,
+        req: &GenRequest,
+        on_chunk: F,
+        yield_now: &dyn Fn() -> bool,
+    ) -> Result<Generated, EngineError>
+    where
+        F: FnMut(u32, &str) -> bool,
+    {
+        let _ = self.exec.set_rope_delta(0);
+        if let Some(id) = slot.rec_slot.take() {
+            let r = self.exec.slot_state_load(id);
+            self.release_rec_slot(id);
+            if let Err(e) = r {
+                self.pager.release(&slot.pages);
+                self.swa_end(slot.swa_lease.take(), None);
+                return Err(e);
+            }
+        }
+        if let Some(l) = slot.swa_lease.take() {
+            self.swa_solo = Some(l);
+            self.exec.set_swa_lease(l);
+        }
+        let use_mtp = self.solo_mtp_ok(req, false);
+        // The drafter still holds the rows from before the hand-over; the tokens since then are missing in its context.
+        let mtp_pos = slot.solo_mtp_pos.unwrap_or_else(|| {
+            if let Some(m) = &mut self.mtp {
+                m.reset();
+            }
+            0
+        });
+        let st = SoloState {
+            tokens: slot.tokens,
+            eval_len: slot.eval_len,
+            pages: slot.pages,
+            has_images: false,
+            cache_keys: Vec::new(),
+            prompt_len: slot.prompt_len,
+            cache_n: slot.cache_n,
+            prefill_eval_n: slot.prefill_eval_n,
+            prompt_ms: slot.prompt_ms,
+            t_dec: slot.t_dec,
+            sampler: slot.sampler,
+            detok: slot.detok,
+            json_g: slot.json_g,
+            think_gov: slot.think_gov,
+            stopf: slot.stopf,
+            gen_tokens: slot.gen_tokens,
+            full_text: slot.full_text,
+            logits: slot.logits,
+            lp_out: slot.logprobs,
+            forced_tok: slot.forced_tok,
+            use_mtp,
+            mtp_pos,
+            hidden: None,
+            mtp_drafted: slot.mtp_drafted,
+            mtp_accepted: slot.mtp_accepted,
+            use_dflash: false,
+            pending_snap: None,
+        };
+        let r = self.decode_solo(req, st, on_chunk, Some(yield_now));
+        self.end_solo_lease();
+        r
+    }
+
+    /// A lease still held after a run belongs to one that did not finish normally: free it.
+    fn end_solo_lease(&mut self) {
+        if let Some(l) = self.swa_solo.take() {
+            self.swa_end(Some(l), None);
+        }
     }
 
     fn finished(&mut self, g: Generated) -> GenResult {
@@ -1249,10 +1400,7 @@ impl NativeEngine {
         F: FnMut(u32, &str) -> bool,
     {
         let r = self.generate_impl_inner(req, prompt_tokens, on_chunk, yield_now);
-        // A lease still held here belongs to a run that did not finish normally: free it.
-        if let Some(l) = self.swa_solo.take() {
-            self.swa_end(Some(l), None);
-        }
+        self.end_solo_lease();
         r
     }
 
@@ -1260,7 +1408,7 @@ impl NativeEngine {
         &mut self,
         req: &GenRequest,
         prompt_tokens: Option<&[u32]>,
-        mut on_chunk: F,
+        on_chunk: F,
         yield_now: Option<&dyn Fn() -> bool>,
     ) -> Result<Generated, EngineError>
     where
@@ -1339,23 +1487,10 @@ impl NativeEngine {
             self.pager.release(&pages);
             return Err(e);
         }
-        let ensure_page = |pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize| -> Result<(), EngineError> {
-            let need = pos / PAGE_TOKENS + 1;
-            while pages.len() < need {
-                pages.push(pager.alloc_page().ok_or(EngineError::KvExhausted)?);
-            }
-            Ok(())
-        };
 
         // Image prompts draft with the executor's own MTP head (Qwen4; the drafter is warmed from the text after the
         // last image). The separate `MtpDrafter` path has not been checked with images, so it still skips them.
-        let use_mtp = ((self.mtp.is_some() && !has_images) || self.native_mtp)
-            && !req.json_mode
-            && req.thinking.is_none()
-            && req.logprobs.is_none()
-            // Sampled decoding is lossless too: the next token is sampled from the target model's
-            // own logits and the draft is accepted only if it equals that sample.
-            && std::env::var("OCAK_DISABLE_MTP").is_err();
+        let use_mtp = self.solo_mtp_ok(req, has_images);
         if let Some(m) = &mut self.mtp {
             m.reset();
         }
@@ -1500,9 +1635,8 @@ impl NativeEngine {
         } else {
             mid_snap
         };
-        let mut eval_len = prompt_len;
         #[cfg(feature = "vulkan")]
-        let mut use_dflash = if let Some(df) = self.dflash.as_mut() {
+        let use_dflash = if let Some(df) = self.dflash.as_mut() {
             let taps = self.exec.take_layer_taps();
             let feat_dim = df.target_layers().len() * self.cfg.n_embd;
             let n_tapped = taps.len().checked_div(feat_dim).unwrap_or(0);
@@ -1530,23 +1664,10 @@ impl NativeEngine {
             false
         };
         #[cfg(not(feature = "vulkan"))]
-        let mut use_dflash = false;
-        self.exec.set_tap_steps(use_dflash);
-        #[cfg(feature = "vulkan")]
-        if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
-            df.gate.new_turn();
-        }
+        let use_dflash = false;
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
-        let live_stats = Self::live_stats_enabled();
-        let mut stat_t0 = Instant::now();
-        let mut stat_n = 0usize;
-        let mut stat_total = 0usize;
-        let mut stat_drafted0 = 0usize;
-        let mut stat_accepted0 = 0usize;
-        let mut stat_lookup_d0 = 0usize;
-        let mut stat_lookup_a0 = 0usize;
-        if live_stats {
+        if Self::live_stats_enabled() {
             let secs = prompt_ms / 1000.0;
             eprintln!(
                 "[speed] prefill: {} tok in {:.2}s = {:.1} tok/s{}",
@@ -1575,31 +1696,109 @@ impl NativeEngine {
         for &t in &tokens {
             sampler.accept(t);
         }
-        let mut detok = IncrementalDetokenizer::new();
         let in_think = self.prompt_in_think(&tokens);
-        let mut json_g = req
+        let json_g = req
             .json_mode
             .then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>"), req.json_schema.as_deref()));
-        let mut think_gov = req.thinking.as_ref().and_then(|tc| {
+        let think_gov = req.thinking.as_ref().and_then(|tc| {
             let open = self.tokenizer.token_id("<think>")?;
             let close = self.tokenizer.token_id("</think>")?;
             Some(ThinkingGovernor::new(open, close, tc.max_tokens).starting_in_thinking(in_think))
         });
 
-        let mut gen_tokens = Vec::new();
-        let mut full_text = String::new();
-        let mut stopf = StopFilter::new(&req.stop);
+        let hidden = if use_mtp { self.exec.hidden().to_vec() } else { Vec::new() };
+        let st = SoloState {
+            tokens,
+            eval_len: prompt_len,
+            pages,
+            has_images,
+            cache_keys,
+            prompt_len,
+            cache_n,
+            prefill_eval_n,
+            prompt_ms,
+            t_dec: Instant::now(),
+            sampler,
+            detok: IncrementalDetokenizer::new(),
+            json_g,
+            think_gov,
+            stopf: StopFilter::new(&req.stop),
+            gen_tokens: Vec::new(),
+            full_text: String::new(),
+            logits: self.exec.logits().to_vec(),
+            lp_out: Vec::new(),
+            forced_tok: None,
+            use_mtp,
+            mtp_pos,
+            hidden: Some(hidden),
+            mtp_drafted: 0,
+            mtp_accepted: 0,
+            use_dflash,
+            pending_snap,
+        };
+        self.decode_solo(req, st, on_chunk, yield_now)
+    }
+
+    /// The decode loop of the single-request path, with the end of the generation.
+    fn decode_solo<F>(
+        &mut self,
+        req: &GenRequest,
+        st: SoloState,
+        mut on_chunk: F,
+        yield_now: Option<&dyn Fn() -> bool>,
+    ) -> Result<Generated, EngineError>
+    where
+        F: FnMut(u32, &str) -> bool,
+    {
+        let SoloState {
+            mut tokens,
+            mut eval_len,
+            mut pages,
+            has_images,
+            cache_keys,
+            prompt_len,
+            cache_n,
+            prefill_eval_n,
+            prompt_ms,
+            t_dec,
+            mut sampler,
+            mut detok,
+            mut json_g,
+            mut think_gov,
+            mut stopf,
+            mut gen_tokens,
+            mut full_text,
+            logits: mut logits_buf,
+            mut lp_out,
+            mut forced_tok,
+            use_mtp,
+            mut mtp_pos,
+            hidden,
+            mut mtp_drafted,
+            mut mtp_accepted,
+            mut use_dflash,
+            pending_snap,
+        } = st;
+        // Cleared once a step has given the hidden row that MTP drafts start from.
+        let mut no_hidden = hidden.is_none();
+        let mut hidden_buf = hidden.unwrap_or_default();
+        self.exec.set_tap_steps(use_dflash);
+        #[cfg(feature = "vulkan")]
+        if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
+            df.gate.new_turn();
+        }
+        let live_stats = Self::live_stats_enabled();
+        let mut stat_t0 = Instant::now();
+        let mut stat_n = 0usize;
+        let mut stat_total = 0usize;
+        let mut stat_drafted0 = mtp_drafted;
+        let mut stat_accepted0 = mtp_accepted;
+        let mut stat_lookup_d0 = 0usize;
+        let mut stat_lookup_a0 = 0usize;
         let mut finish = FinishReason::Length;
         // Set when the recurrent state ran past the kept tokens and could not be rolled back (an early exit right
         // after a verify): the end state then must not be offered for in-place reuse.
         let mut linear_dirty = false;
-        let t_dec = Instant::now();
-
-        let mut logits_buf = self.exec.logits().to_vec();
-        let mut hidden_buf = if use_mtp { self.exec.hidden().to_vec() } else { Vec::new() };
-        let mut mtp_drafted = 0usize;
-        let mut mtp_accepted = 0usize;
-        let mut forced_tok: Option<u32> = None;
         let pure_greedy = req.sampler.temperature <= 0.0
             && (req.sampler.repeat_penalty - 1.0).abs() < 1e-6
             && req.sampler.presence_penalty == 0.0
@@ -1633,7 +1832,6 @@ impl NativeEngine {
         // Prompt-lookup drafting for models without an MTP drafter: propose the tokens that
         // followed the most recent earlier occurrence of the current n-gram, verified by the same
         // batched pass as MTP drafts (lossless). Backs off while proposals keep being rejected.
-        let mut lp_out: Vec<TokenLogprob> = Vec::new();
         let use_draft = self.draft.is_some();
         let mut use_lookup = self.mtp.is_none()
             && !self.native_mtp
@@ -1647,13 +1845,37 @@ impl NativeEngine {
         let mut lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
-        let mut handed_over = false;
+        // Set when the run moves to a slot, with the recurrent-state slot of a hybrid model.
+        let mut handed_over: Option<Option<usize>> = None;
+        let mut yield_now = yield_now;
 
         'gen: while gen_tokens.len() < req.max_tokens && tokens.len() < self.max_ctx {
             // Not before the first token: the request that waits would only delay it.
             if !gen_tokens.is_empty() && yield_now.is_some_and(|y| y()) {
-                handed_over = true;
-                break;
+                if !self.cfg.is_hybrid {
+                    handed_over = Some(None);
+                    break;
+                }
+                let moved = match self.acquire_rec_slot() {
+                    Ok(Some(id)) => self
+                        .exec
+                        .slot_state_save(id)
+                        .map(|()| Some(id))
+                        .inspect_err(|_| self.release_rec_slot(id)),
+                    other => other,
+                };
+                match moved {
+                    Ok(Some(id)) => {
+                        handed_over = Some(Some(id));
+                        break;
+                    }
+                    // No memory for another sequence: the waiting request gets its turn after this one.
+                    Ok(None) => yield_now = None,
+                    Err(e) => {
+                        self.pager.release(&pages);
+                        return Err(e);
+                    }
+                }
             }
             // Raw model logits for the log-probabilities, taken before grammar masks and sampling.
             let raw_logits = req.logprobs.map(|_| logits_buf.clone());
@@ -1811,7 +2033,8 @@ impl NativeEngine {
                     true
                 }
             };
-            if (use_mtp && nd >= 2) || lookup_now {
+            let mtp_now = use_mtp && !std::mem::take(&mut no_hidden);
+            if (mtp_now && nd >= 2) || lookup_now {
                 let t0 = Instant::now();
                 let mut drafts: Vec<u32> = Vec::with_capacity(nd);
                 let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
@@ -2062,7 +2285,7 @@ impl NativeEngine {
                 }
             }
             // Real 2-token batched speculative MTP verify when greedy + MTP drafter available
-            if use_mtp && gen_tokens.len() + 1 < req.max_tokens && tokens.len() + 1 < self.max_ctx {
+            if mtp_now && gen_tokens.len() + 1 < req.max_tokens && tokens.len() + 1 < self.max_ctx {
                 let t0 = Instant::now();
                 let draft_tok = pre_draft.or_else(|| {
                     let dt = self.dr_draft(&hidden_buf, next_tok, mtp_pos)?;
@@ -2305,8 +2528,20 @@ impl NativeEngine {
         }
         self.exec.set_tap_steps(false);
 
-        if handed_over {
+        if let Some(rec_slot) = handed_over {
             debug_assert_eq!(eval_len, tokens.len());
+            let mut park_snap = None;
+            if rec_slot.is_some() && !self.rec_ok {
+                // As in `prepare_slot`: the working state no longer belongs to this sequence. `close_slot` parks it, with
+                // the turn-start snapshot that the end of this function would keep, so the next turn still resumes.
+                self.linear_cached.clear();
+                let keep = self
+                    .linear_snap
+                    .take()
+                    .filter(|(st, _)| turn_snap_arch(&self.cfg.arch) && tokens.starts_with(st));
+                park_snap = Some(pending_snap.or(keep));
+            }
+            let mtp_ok = rec_slot.is_some() && use_mtp && !hidden_buf.is_empty() && self.slot_mtp_ok(req);
             return Ok(Generated::Slot(Box::new(ActiveSlot {
                 max_tokens: req.max_tokens,
                 stopf,
@@ -2327,7 +2562,7 @@ impl NativeEngine {
                 prompt_ms,
                 t_dec,
                 done: false,
-                rec_slot: None,
+                rec_slot,
                 swa_lease: self.swa_solo.take(),
                 swa_written: if mtp_drafted > 0 { tokens.len() + MAX_VERIFY_SPAN } else { 0 },
                 tokens,
@@ -2335,14 +2570,17 @@ impl NativeEngine {
                 logprobs: lp_out,
                 rope_delta: 0,
                 cache_keys: Vec::new(),
-                mtp_ok: false,
-                mtp_h: Vec::new(),
-                mtp_pos: 0,
+                mtp_ok,
+                mtp_paused: false,
+                solo_mtp_pos: use_mtp.then_some(mtp_pos),
+                mtp_h: if mtp_ok { hidden_buf } else { Vec::new() },
+                mtp_pos: if mtp_ok { mtp_pos } else { 0 },
                 mtp_ema: 0.80,
                 mtp_step: 0,
                 forced_tok,
                 mtp_drafted,
                 mtp_accepted,
+                park_snap,
             })));
         }
 
@@ -2500,13 +2738,6 @@ impl NativeEngine {
         suffix_tokens: &[u32],
         max_tokens: usize,
     ) -> Result<String, EngineError> {
-        let ensure_page = |pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize| -> Result<(), EngineError> {
-            let need = pos / PAGE_TOKENS + 1;
-            while pages.len() < need {
-                pages.push(pager.alloc_page().ok_or(EngineError::KvExhausted)?);
-            }
-            Ok(())
-        };
         let mut pos = 0usize;
         for &tok in prefix_tokens {
             ensure_page(&mut self.pager, pages, pos)?;
@@ -3040,11 +3271,14 @@ impl NativeEngine {
             rec_slot,
             swa_lease,
             swa_written: 0,
+            park_snap: None,
             lp_k: req.logprobs,
             logprobs: Vec::new(),
             rope_delta: slot_delta,
             cache_keys,
             mtp_ok,
+            mtp_paused: false,
+            solo_mtp_pos: None,
             mtp_h: prefill_h,
             mtp_pos,
             mtp_ema: 0.80,
@@ -3184,6 +3418,11 @@ impl NativeEngine {
                 }
             }
         } else if let Some(&idx) = need_fwd.first() {
+            if slots[idx].mtp_paused && !self.hybrid_pending {
+                // Alone again: this step runs without a draft and gives the hidden row for the next one.
+                slots[idx].mtp_paused = false;
+                slots[idx].mtp_ok = true;
+            }
             if slots[idx].mtp_ok && slots[idx].rec_slot.is_some() {
                 self.step_slot_mtp(&mut slots[idx], idx, &mut on_token)?;
             } else {
@@ -3221,8 +3460,14 @@ impl NativeEngine {
         slot.drain_tail();
         if let Some(id) = slot.rec_slot.take() {
             // Error cleanup can close unfinished slots with partially updated recurrent state.
-            if slot.pager_epoch == self.pager_epoch && slot.done && self.slot_parking_enabled() {
-                if let Err(e) = self.park_slot_state(id, &slot.tokens, slot.eval_len) {
+            let solo = slot.park_snap.take();
+            let park = if solo.is_some() {
+                park_max() > 0
+            } else {
+                self.slot_parking_enabled()
+            };
+            if slot.pager_epoch == self.pager_epoch && slot.done && park {
+                if let Err(e) = self.park_slot_state(id, &slot.tokens, slot.eval_len, solo) {
                     eprintln!("ocak: could not park slot sequence for prefix reuse: {e}");
                 }
             }
@@ -3319,7 +3564,7 @@ impl PendingSlot {
 fn invalidate_interleaved(slots: &mut [ActiveSlot], rows: &[usize], pending: bool) {
     if rows.len() > 1 || pending {
         for &idx in rows {
-            slots[idx].disable_drafter();
+            slots[idx].pause_drafter();
         }
     }
 }
@@ -3355,6 +3600,9 @@ pub struct ActiveSlot {
     swa_lease: Option<usize>,
     /// Ring positions written so far when that may be past `tokens` (rejected drafts before a hand-over), else 0.
     swa_written: usize,
+    /// Handed over from the single-request path of an executor that keeps whole sequences (Qwen4): the end of the slot
+    /// parks it for that path's next turn, with this turn-start snapshot.
+    park_snap: Option<Option<(Vec<u32>, Vec<u8>)>>,
     lp_k: Option<usize>,
     logprobs: Vec<TokenLogprob>,
     /// RoPE position minus KV slot of this sequence (images shift the text that follows them).
@@ -3363,6 +3611,10 @@ pub struct ActiveSlot {
     cache_keys: Vec<u32>,
     /// Multi-slot native MTP state: the slot's drafter is warmed on the prompt tail and drafts 1..3 tokens per step.
     mtp_ok: bool,
+    /// See `pause_drafter`.
+    mtp_paused: bool,
+    /// Next position of the single-request path's drafter when this slot came from there (`resume_solo`).
+    solo_mtp_pos: Option<usize>,
     /// The slot's MTP drafter KV/indexer caches live in its own `SeqSet` (`slot_state_load`/`slot_state_save`).
     mtp_h: Vec<f32>,
     mtp_pos: usize,
@@ -3375,7 +3627,16 @@ pub struct ActiveSlot {
 }
 
 impl ActiveSlot {
+    /// Stops drafting while the slot is stepped together with others. Its drafter caches stay: once it runs alone again,
+    /// drafts go on from them, with the tokens in between missing from the drafter's context (they are only drafts).
+    fn pause_drafter(&mut self) {
+        self.mtp_paused |= self.mtp_ok;
+        self.mtp_ok = false;
+        self.mtp_h = Vec::new();
+    }
+
     fn disable_drafter(&mut self) {
+        self.mtp_paused = false;
         self.mtp_ok = false;
         self.mtp_h = Vec::new();
         self.mtp_pos = 0;
@@ -4527,15 +4788,25 @@ impl NativeEngine {
         self.match_prefix_for_prompt(tokens)
     }
 
-    /// Saves a finished slot's evaluated sequence into the shared host/GTT parked LRU.
-    fn park_slot_state(&mut self, id: usize, tokens: &[u32], eval_len: usize) -> Result<(), EngineError> {
+    /// Saves a finished slot's evaluated sequence into the shared host/GTT parked LRU: for the slot path, or with `solo`
+    /// (see `ActiveSlot::park_snap`) for the single-request one.
+    fn park_slot_state(
+        &mut self,
+        id: usize,
+        tokens: &[u32],
+        eval_len: usize,
+        solo: Option<Option<(Vec<u32>, Vec<u8>)>>,
+    ) -> Result<(), EngineError> {
+        let slot = solo.is_none();
+        let snap = solo.flatten();
         let Some(tokens) = evaluated_history(tokens, eval_len, park_min()) else {
             return Ok(());
         };
         let len = tokens.len();
         self.park_clock = self.park_clock.wrapping_add(1);
-        if let Some(p) = self.parked.iter_mut().find(|p| p.slot && p.tokens == tokens) {
+        if let Some(p) = self.parked.iter_mut().find(|p| p.slot == slot && p.tokens == tokens) {
             p.used = self.park_clock;
+            p.snap = snap.or(p.snap.take());
             return Ok(());
         }
         // Recycle vacant executor indices rather than growing its sparse vector on every slot close.
@@ -4547,9 +4818,9 @@ impl NativeEngine {
                 id: park_id,
                 len,
                 tokens: tokens.to_vec(),
-                snap: None,
+                snap,
                 used: self.park_clock,
-                slot: true,
+                slot,
             });
             eprintln!("ocak: parked a {len}-token slot sequence for prefix reuse");
         }
@@ -5316,11 +5587,14 @@ mod tests {
             rec_slot: Some(0),
             swa_lease: None,
             swa_written: 0,
+            park_snap: None,
             lp_k: None,
             logprobs: vec![],
             rope_delta: 0,
             cache_keys: vec![],
             mtp_ok: true,
+            mtp_paused: false,
+            solo_mtp_pos: None,
             mtp_h: vec![1.0],
             mtp_pos: 7,
             mtp_ema: 0.8,
@@ -5359,16 +5633,18 @@ mod tests {
     }
 
     #[test]
-    fn slot_mtp_interleaving_invalidates_only_live_drafters() {
+    fn slot_mtp_interleaving_pauses_only_live_drafters() {
         let mut slots = [draft_slot(), draft_slot()];
         super::invalidate_interleaved(&mut slots, &[0], false);
         assert!(slots[0].mtp_ok);
         super::invalidate_interleaved(&mut slots, &[0], true);
-        assert!(!slots[0].mtp_ok && slots[0].mtp_h.is_empty() && slots[0].mtp_pos == 0);
+        assert!(!slots[0].mtp_ok && slots[0].mtp_paused && slots[0].mtp_h.is_empty());
         assert!(slots[1].mtp_ok);
         super::invalidate_interleaved(&mut slots, &[0, 1], false);
         super::invalidate_interleaved(&mut slots, &[1], false);
-        assert!(slots.iter().all(|s| !s.mtp_ok && s.mtp_h.is_empty()));
+        assert!(slots.iter().all(|s| !s.mtp_ok && s.mtp_paused && s.mtp_h.is_empty()));
+        slots[0].disable_drafter();
+        assert!(!slots[0].mtp_paused && slots[0].mtp_pos == 0);
     }
 
     #[test]
@@ -6483,7 +6759,8 @@ mod tests {
         let models = match std::env::var("OCAK_TEST_HANDOVER_MODEL") {
             Ok(m) => vec![m],
             // Plain KV pages, and a sliding-window ring.
-            Err(_) => ["Qwen3-1.7B-Q4_K_M.gguf", "gemma-3-4b-it-Q4_K_M.gguf"]
+            // A hybrid model too: its recurrent state moves along.
+            Err(_) => ["Qwen3-1.7B-Q4_K_M.gguf", "gemma-3-4b-it-Q4_K_M.gguf", "Qwen3.5-4B-Q4_K_M.gguf"]
                 .iter()
                 .map(|f| format!("{home}/models/{f}"))
                 .collect(),
@@ -6561,8 +6838,52 @@ mod tests {
                     assert_eq!(got.stop_sequence, want.stop_sequence, "stop: {at}");
                 }
             }
-            // The next turn reuses what the handed-over sequence left behind.
+            // Back and forth: a few steps in a slot, then on the single-request path again, where the model drafts there.
+            let mut back = 0;
+            for req in &cases {
+                eng.clear_kv();
+                let want = eng.generate(req, |_, _| true).unwrap();
+                eng.clear_kv();
+                let streamed = std::cell::RefCell::new(String::new());
+                let calls = std::cell::Cell::new(0usize);
+                let mut on = |_: u32, p: &str| {
+                    streamed.borrow_mut().push_str(p);
+                    calls.set(calls.get() + 1);
+                    true
+                };
+                let mut g = eng.generate_yielding(req, &mut on, &|| calls.get() >= 6).unwrap();
+                let got = loop {
+                    let s = match g {
+                        Generated::Done(r) => break r,
+                        Generated::Slot(s) => *s,
+                    };
+                    let mut slots = vec![s];
+                    let mut done = false;
+                    for _ in 0..4 {
+                        done = eng.step_slots(&mut slots, |_, t, p| on(t, p)).unwrap()[0];
+                        if done {
+                            break;
+                        }
+                    }
+                    let s = slots.remove(0);
+                    if done || !eng.can_resume_solo(&s, req) {
+                        let mut slots = vec![s];
+                        while !eng.step_slots(&mut slots, |_, t, p| on(t, p)).unwrap()[0] {}
+                        break eng.close_slot(slots.remove(0));
+                    }
+                    back += 1;
+                    let until = calls.get() + 9;
+                    g = eng.resume_solo(s, req, &mut on, &|| calls.get() >= until).unwrap();
+                };
+                assert_eq!(got.tokens, want.tokens, "{model}: tokens after going back and forth");
+                assert_eq!(got.text, want.text, "{model}: text after going back and forth");
+                assert_eq!(*streamed.borrow(), want.text, "{model}: streamed text after going back and forth");
+            }
+            eprintln!("{model}: {back} returns to the single-request path");
+            // The next turn reuses what the handed-over sequence left behind, as after an uninterrupted run.
+            eng.clear_kv();
             let next = mk(&format!("{list}{}", eng.generate(&cases[0], |_, _| true).unwrap().text), 0.0, &[]);
+            let reusable = eng.generate(&next, |_, _| true).unwrap().timings.cache_n;
             eng.clear_kv();
             let want = eng.generate(&next, |_, _| true).unwrap().tokens;
             eng.clear_kv();
@@ -6575,7 +6896,8 @@ mod tests {
                 eng.close_slot(s);
             }
             let got = eng.generate(&next, |_, _| true).unwrap();
-            assert!(got.timings.cache_n > 0, "{model}: no prefix reuse after a hand-over");
+            eprintln!("{model}: next turn reuses {} tokens", got.timings.cache_n);
+            assert_eq!(got.timings.cache_n, reusable, "{model}: prefix reuse after a hand-over");
             assert_eq!(got.tokens, want, "{model}: turn after a hand-over");
         }
     }
