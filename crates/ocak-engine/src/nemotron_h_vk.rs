@@ -10,12 +10,11 @@ use std::sync::Arc;
 use ocak_gguf::{GgufFile, TensorInfo};
 use ocak_vk::{Buffer, VkContext};
 
-use crate::exec::{EngineError, Executor, Out};
+use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::ExpertCache;
 use crate::nemochonk_vk::{cpu_latent_experts, upload_experts, upload_f32, upload_weight, WeightBuf};
 use crate::nemotron_h_exec::{weight_scales, NemotronHCfg, NhKind};
-
-const PAGE_TOKENS: usize = 16;
+use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS};
 
 fn be(e: impl std::fmt::Display) -> EngineError {
     EngineError::Backend(e.to_string())
@@ -137,19 +136,25 @@ pub struct NemotronHVkExec {
     pb: usize,
     /// Layers per prefill submission: a long chunk in one submit can pass amdgpu's 2 s hang timeout.
     split_layers: usize,
+    pacer: crate::submit_pace::SubmitPacer,
+    attn_pacer: crate::submit_pace::SubmitPacer,
     /// Early submission layer for decode (`bt == 1`, 0 = off): lets the GPU start while the CPU records the rest.
     decode_split: usize,
     tok_embd: WeightBuf,
     output_norm: Buffer,
     output: Wt,
     layers: Vec<VkLayer>,
-    conv_states: Vec<Buffer>,
-    ssm_states: Vec<Buffer>,
-    kv_caches: Vec<Buffer>,
+    seq: SeqStore,
+    /// Sequences of the running multi-slot step (empty: all rows belong to the working sequence).
+    rows: Vec<RowSeq>,
+    /// Lazy per-Mamba-layer rollback snapshots for multi-token speculative verification (prompt lookup / draft model).
+    rec_snaps: Option<Vec<(Buffer, Buffer)>>,
     b: VkScratch,
     last_logits: Vec<f32>,
     last_hidden: Vec<f32>,
 }
+
+const VERIFY_MAX: usize = 4;
 
 impl NemotronHVkExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
@@ -157,7 +162,9 @@ impl NemotronHVkExec {
         let ctx = VkContext::new().map_err(be)?;
         let max_ctx = max_ctx.min(cfg.n_ctx).max(1);
         let env_usize = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok());
-        let pb = env_usize("OCAK_NEMOTRON_PB").unwrap_or(512).clamp(16, 2048);
+        // 1024 against 512 on an RX 6700 XT: Cascade-3 1141 / 852 tok/s, Bolt 524 / 441 (8K-token prompts). 2048 gives
+        // Cascade-3 another 10% (1256) but Bolt only 453, and its scratch costs a resident layer.
+        let pb = env_usize("OCAK_NEMOTRON_PB").unwrap_or(1024).clamp(16, 2048).min(max_ctx.max(16));
         let split_layers = env_usize("OCAK_NEMOTRON_PREFILL_SPLIT").unwrap_or(8).max(1);
         let decode_split = env_usize("OCAK_NEMOTRON_SPLIT").unwrap_or(6);
         let hd_ssm = cfg.ssm_head_dim();
@@ -181,23 +188,23 @@ impl NemotronHVkExec {
         // Recurrent state and KV caches.
         let ch = cfg.conv_channels();
         let mk_dev = |bytes: u64| ctx.create_device_buffer(bytes.max(64)).map_err(be);
-        let mut conv_states = Vec::new();
-        let mut ssm_states = Vec::new();
-        for _ in 0..cfg.n_mamba_layers() {
-            conv_states.push(mk_dev(((cfg.ssm_d_conv - 1) * ch * 4) as u64)?);
-            ssm_states.push(mk_dev((cfg.ssm_d_inner * cfg.ssm_d_state * 4) as u64)?);
-        }
         let n_pages = max_ctx.div_ceil(PAGE_TOKENS);
-        let mut kv_caches = Vec::new();
+        let mut kv_page_bytes = Vec::new();
         let mut kvd_max = 0usize;
         for i in 0..cfg.n_layer {
             if cfg.kinds[i] == NhKind::Attn {
-                let kvd = cfg.head_count_kv[i] * cfg.head_dim;
-                kvd_max = kvd_max.max(kvd);
-                // 4 bytes per K+V element pair covers the F16 layout and the quantized ones.
-                kv_caches.push(mk_dev((n_pages * PAGE_TOKENS * 4 * kvd) as u64)?);
+                kvd_max = kvd_max.max(cfg.head_count_kv[i] * cfg.head_dim);
+                kv_page_bytes.push(ocak_vk::kv_page_words(cfg.head_count_kv[i], cfg.head_dim) as u64 * 4);
             }
         }
+        let shape = SeqShape {
+            n_rec: cfg.n_mamba_layers(),
+            conv_bytes: ((cfg.ssm_d_conv - 1) * ch * 4) as u64,
+            state_bytes: (cfg.ssm_d_inner * cfg.ssm_d_state * 4) as u64,
+            kv_page_bytes,
+            max_ctx,
+        };
+        let seq = SeqStore::new(Arc::clone(&ctx), shape)?;
 
         // Scratch.
         let mk = |n_f32: usize| mk_dev((n_f32.max(1) * 4) as u64);
@@ -259,8 +266,8 @@ impl NemotronHVkExec {
             sh_mid: mk(pb * cfg.n_ff_shexp.max(1))?,
             sh_out: mk(pb * ne)?,
             no_bias,
-            logits: mk(cfg.n_vocab)?,
-            argmax_out: mk(4)?,
+            logits: mk(VERIFY_MAX * cfg.n_vocab)?,
+            argmax_out: mk(VERIFY_MAX)?,
             pt,
         };
 
@@ -463,6 +470,7 @@ impl NemotronHVkExec {
             });
         }
 
+        let apu = ctx.is_amd_apu();
         let mut exec = Self {
             g,
             ctx,
@@ -472,14 +480,16 @@ impl NemotronHVkExec {
             max_ctx,
             pb,
             split_layers,
+            pacer: crate::submit_pace::SubmitPacer::for_device(split_layers, apu),
+            attn_pacer: crate::submit_pace::SubmitPacer::for_device(1, apu),
             decode_split,
             tok_embd,
             output_norm,
             output,
             layers,
-            conv_states,
-            ssm_states,
-            kv_caches,
+            seq,
+            rows: Vec::new(),
+            rec_snaps: None,
             b,
         };
         exec.reset_recurrent()?;
@@ -498,17 +508,33 @@ impl NemotronHVkExec {
         }
     }
 
-    fn run_chunk(
+    fn ensure_rec_snaps(&mut self) -> Result<(), EngineError> {
+        if self.rec_snaps.is_some() {
+            return Ok(());
+        }
+        let n_slots = (VERIFY_MAX - 1) as u64;
+        let mut snaps = Vec::with_capacity(self.seq.work.conv.len());
+        for (cs, ss) in self.seq.work.conv.iter().zip(&self.seq.work.state) {
+            let cbuf = self.ctx.create_device_buffer(n_slots * cs.size()).map_err(be)?;
+            let sbuf = self.ctx.create_device_buffer(n_slots * ss.size()).map_err(be)?;
+            snaps.push((cbuf, sbuf));
+        }
+        self.rec_snaps = Some(snaps);
+        Ok(())
+    }
+
+    fn run_chunk_inner(
         &mut self,
         tokens: &[u32],
         pos0: usize,
         want_logits: bool,
         want_hidden: bool,
         argmax: bool,
-    ) -> Result<Option<u32>, EngineError> {
+        verify_all: bool,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>, Vec<Vec<f32>>), EngineError> {
         let bt = tokens.len() as u32;
         if bt == 0 {
-            return Ok(None);
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         if pos0 + tokens.len() > self.max_ctx {
             return Err(EngineError::Context(format!(
@@ -516,6 +542,9 @@ impl NemotronHVkExec {
                 pos0 + tokens.len() - 1,
                 self.max_ctx
             )));
+        }
+        if self.rows.is_empty() {
+            self.seq.ensure_cap(pos0 + tokens.len())?;
         }
         let c = &self.cfg;
         let ne = c.n_embd as u32;
@@ -527,6 +556,10 @@ impl NemotronHVkExec {
         let n_used = c.n_used as u32;
         let hd = c.head_dim as u32;
         let nh = c.n_head as u32;
+        // Mamba states and KV caches of every row's own sequence; everything else runs on all rows at once.
+        let seqs = self.seq.of_rows(&self.rows);
+        let snap_n = if verify_all && seqs.is_empty() { bt.saturating_sub(1) } else { 0 };
+        let need_last_ffn = want_logits || want_hidden || argmax || verify_all;
 
         let mut rec = self.ctx.try_begin().map_err(be)?;
         rec.set_defer_barriers(true);
@@ -534,9 +567,10 @@ impl NemotronHVkExec {
         rec.barrier();
 
         let mut pending_add = false;
+        let mut paced_layers = 0usize;
         for li in 0..c.n_layer {
             let l = &self.layers[li];
-            if li + 1 == c.n_layer && !want_logits && !want_hidden && !argmax && matches!(l.op, VkOp::Moe { .. } | VkOp::Dense { .. }) {
+            if li + 1 == c.n_layer && !need_last_ffn && matches!(l.op, VkOp::Moe { .. } | VkOp::Dense { .. }) {
                 break;
             }
             if pending_add {
@@ -559,35 +593,84 @@ impl NemotronHVkExec {
                 } => {
                     Self::proj(&mut rec, ssm_in, &self.b.cur, &self.b.zxd, bt);
                     rec.barrier();
-                    rec.mamba2_conv(
-                        &self.b.zxd,
-                        di,
-                        in_w,
-                        conv_w,
-                        conv_b,
-                        &self.conv_states[*idx],
-                        &self.b.xbc,
-                        ch,
-                        c.ssm_d_conv as u32,
-                        bt,
-                    );
-                    rec.barrier();
-                    rec.mamba2_scan(
-                        &self.b.xbc,
-                        &self.b.zxd,
-                        dt_b,
-                        a,
-                        d,
-                        &self.ssm_states[*idx],
-                        &self.b.y,
-                        di,
-                        ch,
-                        in_w,
-                        c.ssm_n_head as u32,
-                        ng,
-                        c.ssm_d_state as u32,
-                        bt,
-                    );
+                    let (csnap, ssnap) = match (snap_n > 0, self.rec_snaps.as_ref()) {
+                        (true, Some(snaps)) => (Some((&snaps[*idx].0, snap_n)), Some((&snaps[*idx].1, snap_n))),
+                        _ => (None, None),
+                    };
+                    for (t, (s, _)) in seqs.iter().enumerate() {
+                        rec.mamba2_conv_snap(
+                            &self.b.zxd,
+                            di,
+                            in_w,
+                            conv_w,
+                            conv_b,
+                            &s.conv[*idx],
+                            &self.b.xbc,
+                            ch,
+                            c.ssm_d_conv as u32,
+                            1,
+                            None,
+                            t as u32,
+                        );
+                    }
+                    if !seqs.is_empty() {
+                        rec.barrier();
+                    }
+                    for (t, (s, _)) in seqs.iter().enumerate() {
+                        rec.mamba2_scan_snap(
+                            &self.b.xbc,
+                            &self.b.zxd,
+                            dt_b,
+                            a,
+                            d,
+                            &s.state[*idx],
+                            &self.b.y,
+                            di,
+                            ch,
+                            in_w,
+                            c.ssm_n_head as u32,
+                            ng,
+                            c.ssm_d_state as u32,
+                            1,
+                            None,
+                            t as u32,
+                        );
+                    }
+                    if seqs.is_empty() {
+                        rec.mamba2_conv_snap(
+                            &self.b.zxd,
+                            di,
+                            in_w,
+                            conv_w,
+                            conv_b,
+                            &self.seq.work.conv[*idx],
+                            &self.b.xbc,
+                            ch,
+                            c.ssm_d_conv as u32,
+                            bt,
+                            csnap,
+                            0,
+                        );
+                        rec.barrier();
+                        rec.mamba2_scan_snap(
+                            &self.b.xbc,
+                            &self.b.zxd,
+                            dt_b,
+                            a,
+                            d,
+                            &self.seq.work.state[*idx],
+                            &self.b.y,
+                            di,
+                            ch,
+                            in_w,
+                            c.ssm_n_head as u32,
+                            ng,
+                            c.ssm_d_state as u32,
+                            bt,
+                            ssnap,
+                            0,
+                        );
+                    }
                     rec.barrier();
                     rec.rms_norm_groups_io(&self.b.y, 0, di, norm, 0, &self.b.yn, 0, di, di / ng, eps, bt, ng);
                     rec.barrier();
@@ -598,27 +681,17 @@ impl NemotronHVkExec {
                     Self::proj(&mut rec, wk, &self.b.cur, &self.b.k, bt);
                     Self::proj(&mut rec, wv, &self.b.cur, &self.b.v, bt);
                     rec.barrier();
-                    let kv = &self.kv_caches[*idx];
+                    let kv = seqs.first().map_or_else(|| &self.seq.work.kv[*idx], |(s, _)| &s.kv[*idx]);
                     let kvd = n_kv * hd;
-                    rec.kv_write_batch(&self.b.k, 0, &self.b.v, 0, kv, 0, &self.b.pt, 0, pos0 as u32, kvd, hd, bt);
+                    if seqs.is_empty() {
+                        rec.kv_write_batch(&self.b.k, 0, &self.b.v, 0, kv, 0, &self.b.pt, 0, pos0 as u32, kvd, hd, bt);
+                    }
+                    for (t, (s, pos)) in seqs.iter().enumerate() {
+                        let off = t as u64 * kvd as u64;
+                        rec.kv_write_batch(&self.b.k, off, &self.b.v, off, &s.kv[*idx], 0, &self.b.pt, 0, *pos, kvd, hd, 1);
+                    }
                     rec.barrier();
-                    if bt == 1 {
-                        rec.attention_swa(
-                            &self.b.q,
-                            0,
-                            kv,
-                            0,
-                            &self.b.pt,
-                            0,
-                            &self.b.attn_out,
-                            0,
-                            nh,
-                            *n_kv,
-                            hd,
-                            pos0 as u32,
-                            0,
-                        );
-                    } else {
+                    if bt >= 16 {
                         rec.attention_prefill(
                             &self.b.q,
                             0,
@@ -635,6 +708,28 @@ impl NemotronHVkExec {
                             0,
                             bt,
                         );
+                    } else {
+                        let qd = (nh * hd) as u64;
+                        for t in 0..bt as u64 {
+                            let (kv, pos) = seqs
+                                .get(t as usize)
+                                .map_or((kv, pos0 as u32 + t as u32), |(s, p)| (&s.kv[*idx], *p));
+                            rec.attention_swa(
+                                &self.b.q,
+                                t * qd,
+                                kv,
+                                0,
+                                &self.b.pt,
+                                0,
+                                &self.b.attn_out,
+                                t * qd,
+                                nh,
+                                *n_kv,
+                                hd,
+                                pos,
+                                0,
+                            );
+                        }
                     }
                     rec.barrier();
                     Self::proj(&mut rec, wo, &self.b.attn_out, &self.b.upd, bt);
@@ -757,8 +852,13 @@ impl NemotronHVkExec {
                                 if let Some(cc) = cached {
                                     let srcs = [&up_exps.buf, &down_exps.buf];
                                     let sizes = [*u_slice, *d_slice];
+                                    let up_k_ok = if matches!(up_exps.ty, ocak_vk::WType::Q8_0 | ocak_vk::WType::IQ4NL) {
+                                        din.is_multiple_of(32)
+                                    } else {
+                                        din.is_multiple_of(256)
+                                    };
                                     let up_uses_q8 = bt <= 4
-                                        && din.is_multiple_of(256)
+                                        && up_k_ok
                                         && u_slice.is_multiple_of(4)
                                         && matches!(
                                             up_exps.ty,
@@ -932,6 +1032,26 @@ impl NemotronHVkExec {
             }
             rec.barrier();
             pending_add = true;
+            if bt as usize >= crate::submit_pace::MIN_ROWS {
+                // Only the attention layers get slower with depth, so each is a submission of its own with its own pacer.
+                let is_attn = |i: usize| matches!(self.layers[i].op, VkOp::Attn { .. });
+                paced_layers += 1;
+                let rows = bt as usize;
+                let (pacer, keys) = if is_attn(li) {
+                    (&self.attn_pacer, pos0 + rows)
+                } else {
+                    (&self.pacer, 0)
+                };
+                if li + 1 < c.n_layer && (is_attn(li) || is_attn(li + 1) || paced_layers >= pacer.layers(rows, keys)) {
+                    let t0 = std::time::Instant::now();
+                    rec.finish_and_wait().map_err(be)?;
+                    pacer.record(paced_layers, rows, keys, t0.elapsed());
+                    paced_layers = 0;
+                    rec = self.ctx.try_begin().map_err(be)?;
+                    rec.set_defer_barriers(true);
+                }
+                continue;
+            }
             let do_split = if bt == 1 {
                 self.decode_split > 0 && li + 1 == self.decode_split
             } else {
@@ -939,6 +1059,48 @@ impl NemotronHVkExec {
             };
             if do_split && li + 1 < c.n_layer {
                 rec.split().map_err(be)?;
+            }
+        }
+
+        if verify_all {
+            let n = bt as usize;
+            let nv = c.n_vocab as u32;
+            if pending_add {
+                rec.add_rms_norm_batch(&self.b.x, 0, &self.b.upd, 0, &self.output_norm, 0, &self.b.cur, 0, ne, eps, bt);
+            } else {
+                rec.rms_norm_batch(&self.b.x, 0, &self.output_norm, 0, &self.b.cur, 0, ne, eps, bt);
+            }
+            rec.barrier();
+            Self::proj(&mut rec, &self.output, &self.b.cur, &self.b.logits, bt);
+            rec.barrier();
+            if argmax {
+                for t in 0..bt {
+                    rec.argmax_at(&self.b.logits, t as u64 * nv as u64, &self.b.argmax_out, t, nv);
+                }
+                rec.barrier();
+                let mut ids = vec![0u32; n];
+                let mut h_all = vec![0.0f32; n * c.n_embd];
+                rec.finish_and_read(&mut [
+                    (&self.b.argmax_out, 0, bytemuck::cast_slice_mut(&mut ids)),
+                    (&self.b.cur, 0, bytemuck::cast_slice_mut(&mut h_all)),
+                ])
+                .map_err(be)?;
+                let hs: Vec<Vec<f32>> = h_all.chunks(c.n_embd).map(|h| h.to_vec()).collect();
+                self.last_hidden.copy_from_slice(&hs[n - 1]);
+                return Ok((ids, Vec::new(), hs));
+            } else {
+                let mut l_all = vec![0.0f32; n * c.n_vocab];
+                let mut h_all = vec![0.0f32; n * c.n_embd];
+                rec.finish_and_read(&mut [
+                    (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut l_all)),
+                    (&self.b.cur, 0, bytemuck::cast_slice_mut(&mut h_all)),
+                ])
+                .map_err(be)?;
+                let ls: Vec<Vec<f32>> = l_all.chunks(c.n_vocab).map(|l| l.to_vec()).collect();
+                let hs: Vec<Vec<f32>> = h_all.chunks(c.n_embd).map(|h| h.to_vec()).collect();
+                self.last_logits.copy_from_slice(&ls[n - 1]);
+                self.last_hidden.copy_from_slice(&hs[n - 1]);
+                return Ok((Vec::new(), ls, hs));
             }
         }
 
@@ -1002,40 +1164,22 @@ impl NemotronHVkExec {
             rec.finish_and_read(&mut reads).map_err(be)?;
         }
         if argmax {
-            return Ok(Some(id[0]));
+            return Ok((vec![id[0]], Vec::new(), Vec::new()));
         }
-        Ok(None)
+        Ok((Vec::new(), Vec::new(), Vec::new()))
     }
-}
 
-/// Copies whole state buffers (Mamba conv / SSM states) to one host blob, in order. The KV caches of these executors
-/// are indexed by position, so the recurrent states are all a later prompt needs to resume at the same position.
-pub(crate) fn export_state_bufs<'a>(ctx: &VkContext, bufs: impl Iterator<Item = &'a Buffer>) -> Result<Vec<u8>, EngineError> {
-    let mut out = Vec::new();
-    for b in bufs {
-        let at = out.len();
-        out.resize(at + b.size() as usize, 0u8);
-        ctx.download(b, 0, &mut out[at..]).map_err(be)?;
+    fn run_chunk(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        want_logits: bool,
+        want_hidden: bool,
+        argmax: bool,
+    ) -> Result<Option<u32>, EngineError> {
+        let (ids, _, _) = self.run_chunk_inner(tokens, pos0, want_logits, want_hidden, argmax, false)?;
+        Ok(ids.first().copied())
     }
-    Ok(out)
-}
-
-/// Loads a blob from `export_state_bufs` back into the same buffers; false (nothing changed) when the sizes differ.
-pub(crate) fn import_state_bufs<'a>(
-    ctx: &VkContext,
-    bufs: impl Iterator<Item = &'a Buffer> + Clone,
-    data: &[u8],
-) -> Result<bool, EngineError> {
-    if bufs.clone().map(|b| b.size() as usize).sum::<usize>() != data.len() {
-        return Ok(false);
-    }
-    let mut at = 0usize;
-    for b in bufs {
-        let n = b.size() as usize;
-        ctx.upload(b, 0, &data[at..at + n]).map_err(be)?;
-        at += n;
-    }
-    Ok(true)
 }
 
 impl Executor for NemotronHVkExec {
@@ -1060,11 +1204,73 @@ impl Executor for NemotronHVkExec {
         format!("vulkan ({}, {})", self.cfg.arch, self.ctx.device_name())
     }
 
-    fn reset_recurrent(&mut self) -> Result<(), EngineError> {
-        for b in self.conv_states.iter().chain(&self.ssm_states) {
-            self.ctx.zero_buffer(b).map_err(be)?;
+    fn supports_hybrid_slots(&self) -> bool {
+        true
+    }
+
+    fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+        self.seq.slot_alloc(id)
+    }
+
+    fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+        self.seq.slot_swap(id)
+    }
+
+    fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+        self.seq.slot_swap(id)
+    }
+
+    fn slot_state_free(&mut self, id: usize) {
+        self.seq.slot_free(id);
+    }
+
+    fn forward_multi_slot(&mut self, steps: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+        if !self.seq.grow_slots(steps)? {
+            return Ok(None);
         }
-        Ok(())
+        // Rows whose routed experts would not all fit in the smallest expert cache read them over PCIe: fewer at once.
+        let ids = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.op {
+                VkOp::Moe {
+                    storage: MoeStorage::Gpu { cache: Some(c), .. },
+                    ..
+                } => Some(c.slots.min(crate::expert_cache::MAX_IDS as u32) as usize),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(usize::MAX);
+        let group = (ids / self.cfg.n_used.max(1)).clamp(1, VERIFY_MAX);
+        let mut out = Vec::with_capacity(steps.len());
+        for g in steps.chunks(group) {
+            self.rows = g.iter().map(RowSeq::of).collect();
+            let tokens: Vec<u32> = g.iter().map(|s| s.token).collect();
+            let r = self.run_chunk_inner(&tokens, 0, false, false, false, true);
+            self.rows.clear();
+            out.extend(r?.1);
+        }
+        Ok(Some(out))
+    }
+
+    fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
+        self.seq.park(id, len)
+    }
+
+    fn unpark_sequence(&mut self, id: usize) -> Result<bool, EngineError> {
+        self.seq.unpark(id)
+    }
+
+    fn drop_parked(&mut self, id: usize) {
+        self.seq.drop_parked(id);
+    }
+
+    fn parked_bytes(&self) -> u64 {
+        self.seq.parked_bytes()
+    }
+
+    fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        self.seq.reset()
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
@@ -1079,7 +1285,7 @@ impl Executor for NemotronHVkExec {
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
         let mut off = 0usize;
         while off < tokens.len() {
-            let end = (off + self.pb).min(tokens.len());
+            let end = (off + self.attn_pacer.rows(self.pb, pos0 + off)).min(tokens.len());
             let last = end == tokens.len();
             self.run_chunk(&tokens[off..end], pos0 + off, last && out.logits, last && out.hidden, false)?;
             off = end;
@@ -1087,16 +1293,79 @@ impl Executor for NemotronHVkExec {
         Ok(())
     }
 
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
+        if !(2..=VERIFY_MAX).contains(&tokens.len()) {
+            return Ok(None);
+        }
+        self.ensure_rec_snaps()?;
+        let (ids, _, hs) = self.run_chunk_inner(tokens, pos0, false, false, true, true)?;
+        Ok(Some((ids, hs)))
+    }
+
+    fn forward_verify_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+    ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
+        if !(2..=VERIFY_MAX).contains(&tokens.len()) {
+            return Ok(None);
+        }
+        self.ensure_rec_snaps()?;
+        let (_, ls, hs) = self.run_chunk_inner(tokens, pos0, false, false, false, true)?;
+        Ok(Some((ls, hs)))
+    }
+
+    fn restore_recurrent(&mut self) -> Result<(), EngineError> {
+        self.restore_recurrent_to(0)
+    }
+
+    fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+        let Some(snaps) = self.rec_snaps.as_ref() else {
+            return Ok(());
+        };
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        if k >= VERIFY_MAX - 1 {
+            return Err(EngineError::Unsupported(format!("Mamba2 rollback slot {k} out of range")));
+        }
+        let mut rec = self.ctx.try_begin().map_err(be)?;
+        for ((cs_snap, ss_snap), (cs, ss)) in snaps.iter().zip(self.seq.work.conv.iter().zip(&self.seq.work.state)) {
+            rec.copy_buf_region(cs_snap, k as u64 * cs.size(), cs, 0, cs.size());
+            rec.copy_buf_region(ss_snap, k as u64 * ss.size(), ss, 0, ss.size());
+        }
+        rec.finish_and_wait().map_err(be)?;
+        Ok(())
+    }
+
+    fn max_verify_drafts(&self) -> usize {
+        VERIFY_MAX - 1
+    }
+
+    fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        let cap = want_drafts.min(self.max_verify_drafts());
+        if cap == 0 || self.ensure_rec_snaps().is_err() {
+            return 0;
+        }
+        cap
+    }
+
     fn prefill_chunk_tokens(&self) -> usize {
         self.pb
     }
 
     fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
-        export_state_bufs(&self.ctx, self.conv_states.iter().chain(&self.ssm_states)).map(Some)
+        self.seq.export().map(Some)
     }
 
     fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
-        import_state_bufs(&self.ctx, self.conv_states.iter().chain(&self.ssm_states), data)
+        self.seq.import(data)
     }
 
     fn logits(&self) -> &[f32] {
@@ -1105,5 +1374,72 @@ impl Executor for NemotronHVkExec {
 
     fn hidden(&self) -> &[f32] {
         &self.last_hidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Time of a step with 1..4 rows (rows from different texts), an estimate for batched slots.
+    #[test]
+    #[ignore = "benchmark: OCAK_NEMOTRON_TEST_MODEL"]
+    fn step_rows_throughput() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(m) = std::env::var("OCAK_NEMOTRON_TEST_MODEL") else { return };
+        let g = Arc::new(GgufFile::open(&m).unwrap());
+        let tok = ocak_tok::Tokenizer::from_gguf(&g).unwrap();
+        let mut ex = NemotronHVkExec::new(g, 16384).unwrap();
+        let kv: u64 = ex.seq.work.kv.iter().map(|b| b.size()).sum();
+        let st: u64 = ex.seq.work.states().map(|b| b.size()).sum();
+        eprintln!(
+            "KV of 16384 tokens {} MiB ({} layers), recurrent state {} MiB",
+            kv >> 20,
+            ex.seq.work.kv.len(),
+            st >> 20
+        );
+        let texts = [
+            "def insert(self, key):\n    if self.root is None:\n        self.root = Node(key)\n        return\n    current = self.root\n    while True:\n        if key < current.key:\n            if current.left is None:\n                current.left = Node(key)\n                break\n            current = current.left\n        else:\n            if current.right is None:\n                current.right = Node(key)\n                break\n            current = current.right\n",
+            "The Danube is the second-longest river in Europe. It flows through ten countries, more than any other river in the world, from the Black Forest in Germany to the Black Sea. Along its banks lie Vienna, Bratislava, Budapest and Belgrade, and for centuries it marked the frontier of the Roman Empire.",
+            "Um einen Hefeteig zu machen, erwaermt man die Milch leicht und loest die Hefe darin auf. Dann gibt man Mehl, Zucker, Butter und ein Ei dazu und knetet alles zu einem glatten Teig, der an einem warmen Ort eine Stunde gehen muss, bis er sich verdoppelt hat.",
+            "To solve the quadratic equation 3x^2 - 12x + 9 = 0, first divide both sides by 3 to get x^2 - 4x + 3 = 0. This factors into (x - 1)(x - 3) = 0, so the solutions are x = 1 and x = 3. We can check: 3 - 12 + 9 = 0 and 27 - 36 + 9 = 0.",
+        ];
+        let t: Vec<Vec<u32>> = texts.iter().map(|s| tok.encode(s, false, false)).collect();
+        let n0 = 512usize;
+        let ctx: Vec<u32> = (0..n0).map(|i| t[i / 60 % 4][i % 60]).collect();
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(
+            &ctx,
+            0,
+            &[],
+            Out {
+                logits: true,
+                hidden: false,
+            },
+        )
+        .unwrap();
+        for round in 0..3 {
+            for n in 1usize..=4 {
+                let mut pos = n0;
+                let reps = 48;
+                let mut t0 = Instant::now();
+                for r in 0..reps + 8 {
+                    if r == 8 {
+                        t0 = Instant::now();
+                    }
+                    let row: Vec<u32> = (0..n).map(|i| t[i][(r + 3) % t[i].len()]).collect();
+                    if n == 1 {
+                        // Every text in turn, as separate chats would be stepped.
+                        ex.forward_argmax(t[r % 4][(r / 4 + 3) % 60], pos, &[]).unwrap();
+                    } else {
+                        ex.forward_verify_argmax(&row, pos, &[]).unwrap().unwrap();
+                    }
+                    pos += n;
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+                eprintln!("round {round} rows {n}: {ms:.2} ms/step, {:.1} tok/s", n as f64 * 1e3 / ms);
+            }
+        }
     }
 }

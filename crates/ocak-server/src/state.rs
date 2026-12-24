@@ -60,6 +60,7 @@ pub struct AppState {
     pub(crate) next_bridge_port: AtomicU64,
     pub tokens_generated_total: AtomicU64,
     pub kv_radix_hits_total: AtomicU64,
+    pub prompt_tokens_total: AtomicU64,
     pub requests_total: AtomicU64,
     /// Memoized `vision_mmproj` results per model id (probing opens GGUFs; cleared by `rescan`).
     vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
@@ -153,13 +154,17 @@ pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
     }
 }
 
+/// `--sleep-idle-seconds` unless set, and what replaces it on an APU running on battery.
+const DEFAULT_SLEEP_SECS: u64 = 120;
+const BATTERY_SLEEP_SECS: u64 = 30;
+
 impl AppState {
     /// The vision projector of a decoder that the native engine serves with image input (`native_vision` on, a
     /// projector of the model's family, see `probe_vision_mmproj`: `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
-    /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3; not the ASR model).
+    /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer[-1.5]` for Muse Glimmer; not the ASR model).
     pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
         if !self.cfg.native_vision
-            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp" | "gemma3" | "gemma4")
+            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp" | "gemma3" | "gemma4" | "muse-glimmer")
             || e.is_mmproj
             || e.id.to_lowercase().contains("asr")
         {
@@ -192,6 +197,7 @@ impl AppState {
                     let family = match e.arch.as_str() {
                         "gemma4" => matches!(ty, Some("gemma4v" | "gemma4uv")),
                         "gemma3" => ty == Some("gemma3"),
+                        "muse-glimmer" => matches!(ty, Some("muse-glimmer" | "muse-glimmer-1.5")),
                         _ => ty == Some("qwen3vl_merger"),
                     };
                     family && width.is_none_or(|w| g.get_u64("clip.vision.projection_dim").is_none_or(|d| d == w))
@@ -439,7 +445,22 @@ impl AppState {
         let catalog = scan(&cfg.models_dirs);
         let presets = Presets::load(&cfg.presets_path);
         let gpu = discover_amd_gpu();
-        let vram_total = gpu.as_ref().map(|g| g.telemetry().effective_total_bytes()).unwrap_or(12 << 30);
+        let vram_total = gpu
+            .as_ref()
+            .map(|g| {
+                let t = g.telemetry();
+                if t.is_apu() && ocak_engine::amd_apu_selected() {
+                    let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
+                    if host > 0 {
+                        t.effective_total_bytes().min(host)
+                    } else {
+                        t.effective_total_bytes()
+                    }
+                } else {
+                    t.effective_total_bytes()
+                }
+            })
+            .unwrap_or(12 << 30);
         let sleep_secs = if cfg.sleep_idle_seconds > 0 {
             cfg.sleep_idle_seconds
         } else {
@@ -480,6 +501,7 @@ impl AppState {
             next_bridge_port: AtomicU64::new(39100),
             tokens_generated_total: AtomicU64::new(0),
             kv_radix_hits_total: AtomicU64::new(0),
+            prompt_tokens_total: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             vision_mmproj_cache: std::sync::Mutex::new(Default::default()),
             audio_cache: std::sync::Mutex::new(Default::default()),
@@ -498,7 +520,14 @@ impl AppState {
                 iv.tick().await;
                 let idle = {
                     let g = st.governor.lock().await;
-                    g.idle_candidates(Instant::now())
+                    // On an APU the model is back in a second or two; a chosen timeout is left alone.
+                    let limit =
+                        if g.cfg.sleep_idle_seconds == DEFAULT_SLEEP_SECS && ocak_sysfs::on_battery() && ocak_engine::amd_apu_selected() {
+                            BATTERY_SLEEP_SECS
+                        } else {
+                            g.cfg.sleep_idle_seconds
+                        };
+                    g.idle_candidates_with_limit(Instant::now(), limit)
                 };
                 for id in idle {
                     // `last_used` is refreshed when a request is admitted and when a generation
@@ -617,6 +646,20 @@ impl AppState {
         g.set_state(id, 0, ModelResidencyState::WarmSleep, Instant::now());
     }
 
+    /// On an APU (unified memory), the usable budget fluctuates with other desktop apps' RAM usage.
+    /// Refresh `vram_total_bytes` to `min(effective_total, host_available + resident)` before planning evictions.
+    fn refresh_uma_budget(&self, g: &mut VramGovernor) {
+        let Some(gpu) = self.gpu.as_ref() else { return };
+        let t = gpu.telemetry();
+        if !t.is_apu() || !ocak_engine::amd_apu_selected() {
+            return;
+        }
+        let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        if host > 0 {
+            g.cfg.vram_total_bytes = t.effective_total_bytes().min(host.saturating_add(g.resident_bytes()));
+        }
+    }
+
     pub async fn ensure_asr(&self, entry: &CatalogEntry, mmproj: &std::path::Path) -> Result<(), String> {
         {
             let asr = self.asr.lock().await;
@@ -636,7 +679,8 @@ impl AppState {
         let mm_size = std::fs::metadata(mmproj).map(|m| m.len()).unwrap_or(0);
         let est = entry.size_bytes + mm_size + 512 * 1024 * 1024;
         let evict = {
-            let g = self.governor.lock().await;
+            let mut g = self.governor.lock().await;
+            self.refresh_uma_budget(&mut g);
             match g.plan(est) {
                 Admission::Fits => Vec::new(),
                 Admission::EvictFirst(v) => v,
@@ -802,7 +846,8 @@ impl AppState {
         };
         let est = entry.size_bytes + draft_bytes + 512 * 1024 * 1024;
         let evict = {
-            let g = self.governor.lock().await;
+            let mut g = self.governor.lock().await;
+            self.refresh_uma_budget(&mut g);
             match g.plan(est) {
                 Admission::Fits => Vec::new(),
                 Admission::EvictFirst(v) => v,
@@ -825,9 +870,18 @@ impl AppState {
             .set_state(&entry.id, est, ModelResidencyState::Loading, Instant::now());
 
         let path = entry.path.clone();
-        // Room for two full-length contexts (prefix cache + concurrent slots share the pool).
-        // NativeEngine::load clamps this, and max_ctx itself, to the VRAM actually free.
-        let kv_pages = self.cfg.kv_pages.unwrap_or((self.cfg.max_ctx / 16 * 2).max(1024));
+        // Room for two full-length contexts on discrete/large-RAM hosts (prefix cache + concurrent slots).
+        // On <= 16 GiB APUs, default to one full context (+ 16 pages) to avoid reserving ~1.4-2.6 GiB
+        // of unified RAM upfront for a second unused context.
+        let low_ram_uma = self.gpu.as_ref().is_some_and(|g| g.telemetry().is_apu())
+            && ocak_engine::amd_apu_selected()
+            && ocak_sysfs::amdgpu::host_memory().total_bytes <= (16u64 << 30);
+        let default_kv_pages = if low_ram_uma {
+            (self.cfg.max_ctx.div_ceil(16) + 16).max(256)
+        } else {
+            (self.cfg.max_ctx / 16 * 2).max(1024)
+        };
+        let kv_pages = self.cfg.kv_pages.unwrap_or(default_kv_pages);
         let opts = EngineOptions {
             backend: self.cfg.backend,
             max_ctx: self.cfg.max_ctx,
@@ -864,10 +918,15 @@ impl AppState {
         let multi = eng.supports_multi_slot();
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
         self.cache_engine_status(&entry.id, &eng);
-        *self.native.lock().await = Some(ActiveNative {
-            id: entry.id.clone(),
-            engine: eng,
-        });
+        {
+            let mut native = self.native.lock().await;
+            // A reload of the same model must not inherit the previous engine's idle deadline.
+            self.batcher.cancel_idle_timer();
+            *native = Some(ActiveNative {
+                id: entry.id.clone(),
+                engine: eng,
+            });
+        }
         *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
         self.governor
             .lock()
@@ -893,9 +952,13 @@ impl AppState {
             }
         }
         let est = entry.size_bytes + 512 * 1024 * 1024;
-        let evict = match self.governor.lock().await.plan(est) {
-            Admission::EvictFirst(v) => v,
-            _ => Vec::new(),
+        let evict = {
+            let mut g = self.governor.lock().await;
+            self.refresh_uma_budget(&mut g);
+            match g.plan(est) {
+                Admission::EvictFirst(v) => v,
+                _ => Vec::new(),
+            }
         };
         for old in evict {
             self.sleep_model_locked(&old).await;
@@ -992,6 +1055,7 @@ impl AppState {
             hip: self.hip.clone(),
             tokens_generated_total: self.tokens_generated_total.load(Ordering::Relaxed),
             kv_radix_hits_total: self.kv_radix_hits_total.load(Ordering::Relaxed),
+            prompt_tokens_total: self.prompt_tokens_total.load(Ordering::Relaxed),
             requests_total: self.requests_total.load(Ordering::Relaxed),
             sleep_idle_seconds,
             models,
@@ -1053,6 +1117,41 @@ impl AppState {
         for id in active_ids {
             g.touch(&id, now);
         }
+    }
+
+    /// The memory a load would find: the resident native model is unloaded first, so what it holds (an estimate) counts
+    /// as free, up to the selected card's memory less a desktop reserve. Reads the status snapshot: the engine itself
+    /// is locked while it generates.
+    pub(crate) fn free_mem_for_load(&self) -> ocak_engine::fit::FreeMem {
+        let free = ocak_engine::fit::FreeMem::now(self.cfg.backend);
+        let resident = self
+            .active_status_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|a| a.estimated_vram_bytes);
+        let Some(resident) = resident else { return free };
+        let chosen = ocak_engine::resolve_gpu_index(&self.vk_devices, ocak_engine::preferred_gpu().as_deref()).ok();
+        let total = self.vk_devices.iter().find(|d| Some(d.index) == chosen).map_or(0, |d| d.vram_bytes);
+        free.released(resident, total.saturating_sub(768 << 20))
+    }
+
+    /// The memory this PC normally offers, for advice that outlives the moment: a game or a browser holding memory
+    /// right now should not turn the recommendation into a tiny model. Also returns how much video memory other
+    /// programs hold beyond the usual desktop, when it is enough to matter.
+    pub(crate) fn usual_mem(&self) -> (ocak_engine::fit::FreeMem, Option<u64>) {
+        let mut mem = self.free_mem_for_load();
+        let host = ocak_sysfs::amdgpu::host_memory();
+        mem.host = mem.host.map(|h| h.max(host.total_bytes / 10 * 7));
+        let chosen = ocak_engine::resolve_gpu_index(&self.vk_devices, ocak_engine::preferred_gpu().as_deref()).ok();
+        let card = self.vk_devices.iter().find(|d| Some(d.index) == chosen && d.discrete);
+        let mut busy = None;
+        if let (Some(card), Some(free)) = (card, mem.vram) {
+            let usual = card.vram_bytes.saturating_sub(1 << 30);
+            busy = Some(usual.saturating_sub(free)).filter(|b| *b > 1 << 30);
+            mem.vram = Some(free.max(usual));
+        }
+        (mem, busy)
     }
 
     /// Returns `(selected_gpu_override, gpu_devices)` for status/settings responses.
@@ -1167,6 +1266,7 @@ pub struct StatusSnapshot {
     pub hip: HipProbe,
     pub tokens_generated_total: u64,
     pub kv_radix_hits_total: u64,
+    pub prompt_tokens_total: u64,
     pub requests_total: u64,
     /// Current automatic idle-sleep timeout in seconds (`0` = disabled).
     pub sleep_idle_seconds: u64,

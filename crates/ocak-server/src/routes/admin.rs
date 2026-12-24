@@ -128,29 +128,36 @@ pub(crate) async fn ocak_delete(State(st): State<Arc<AppState>>, AxPath(id): AxP
     // that are about to be unlinked.
     let _load_guard = st.load_lock.lock().await;
     st.sleep_model_locked(&entry.id).await;
-    // A symlink is removed itself, never its target. A part already gone does not stop the others going.
-    let mut failed = None;
-    for f in &files {
-        match std::fs::remove_file(f) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                failed = Some(format!("could not delete {}: {e}", f.display()));
-                break;
-            }
-        }
-    }
+    let parts = files.len();
     // A model that sat alone in its own subfolder takes the folder with it (never a models directory itself,
     // never a folder that still holds files: remove_dir fails on those).
-    if let Some(parent) = entry.path.parent() {
-        if !st.cfg.models_dirs.iter().any(|d| d == parent) {
-            let _ = std::fs::remove_dir(parent);
+    let folder = entry.path.parent().filter(|p| !st.cfg.models_dirs.iter().any(|d| d == p));
+    let folder = folder.map(std::path::Path::to_path_buf);
+    // Freeing the blocks of a file of many GB can take a while: not on an async worker.
+    let removed = tokio::task::spawn_blocking(move || {
+        // A symlink is removed itself, never its target. A part already gone does not stop the others going.
+        let mut failed = None;
+        for f in &files {
+            match std::fs::remove_file(f) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    failed = Some(format!("could not delete {}: {e}", f.display()));
+                    break;
+                }
+            }
         }
-    }
+        if let Some(d) = folder {
+            let _ = std::fs::remove_dir(d);
+        }
+        failed
+    })
+    .await;
+    let failed = removed.unwrap_or_else(|e| Some(format!("could not delete the model: {e}")));
     st.rescan();
     match failed {
         None => {
-            tracing::info!(model = %entry.id, path = %entry.path.display(), parts = files.len(), "model deleted");
+            tracing::info!(model = %entry.id, path = %entry.path.display(), parts, "model deleted");
             Json(json!({ "status": "deleted", "model": entry.id, "freed_bytes": entry.size_bytes })).into_response()
         }
         Some(msg) => err(StatusCode::INTERNAL_SERVER_ERROR, msg),
@@ -216,6 +223,7 @@ pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> String {
     }
     s.push_str(&format!("ocak_tokens_generated_total {}\n", snap.tokens_generated_total));
     s.push_str(&format!("ocak_kv_radix_hits_total {}\n", snap.kv_radix_hits_total));
+    s.push_str(&format!("ocak_prompt_tokens_total {}\n", snap.prompt_tokens_total));
     s.push_str(&format!("ocak_requests_total {}\n", snap.requests_total));
     s
 }

@@ -1076,6 +1076,26 @@ __device__ __forceinline__ void dqi8_moe_q8_0(
     q1 = load_u32_u8(bp + 6u + l);
 }
 
+__device__ __forceinline__ float e8m0_half_f32(u8 x) {
+    u32 bits = (x < 2u) ? (0x00200000u << x) : ((u32)(x - 1u) << 23u);
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ void dqi8_moe_mxfp4(
+    const u8* __restrict__ wr, const u32* __restrict__ tbl, u32 k0, u32& q0, u32& q1, float& d
+) {
+    (void)tbl;
+    const u8* bp = wr + (k0 >> 5) * 17u;
+    d = e8m0_half_f32(bp[0]);
+    u32 l = k0 & 31u;
+    u32 sh = (l >> 4u) * 4u;
+    const u8* qp = bp + 1u + (l & 15u);
+    u32 v0 = load_u32_u8(qp);
+    u32 v1 = load_u32_u8(qp + 4u);
+    q0 = pack4_fp4_u8((v0 >> sh) & 0x0F0F0F0Fu);
+    q1 = pack4_fp4_u8((v1 >> sh) & 0x0F0F0F0Fu);
+}
+
 __device__ __forceinline__ void dqi8_moe_q6_k(
     const u8* __restrict__ wr, const u32* __restrict__ tbl, u32 k0, u32& q0, u32& q1, float& d
 ) {
@@ -1475,6 +1495,7 @@ DEFINE_QMMG_S16X2(qmmg_nvfp4_x2, dqi8_moe_nvfp4)
 DEFINE_QMMG_NOMIN(qmmg_iq3_xxs, dqi8_moe_iq3_xxs)
 DEFINE_QMMG_NOMIN(qmmg_iq3_s, dqi8_moe_iq3_s)
 DEFINE_QMMG_NOMIN(qmmg_q8_0, dqi8_moe_q8_0)
+DEFINE_QMMG_NOMIN(qmmg_mxfp4, dqi8_moe_mxfp4)
 DEFINE_QMMG_S16(qmmg_q6_k, dqi8_moe_q6_k)
 DEFINE_QMMG_MIN(qmmg_q4_k, dqi8_moe_q4_k)
 
@@ -1741,6 +1762,56 @@ void qmvid_q8_q8_0_b32(
 }
 
 extern "C" __global__ __launch_bounds__(128)
+void qmvid_q8_mxfp4_b32(
+    const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
+    float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ ids,
+    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk
+) {
+    (void)tbl;
+    u32 tid = threadIdx.x;
+    u32 row = blockIdx.x * 4u + threadIdx.y;
+    u32 s = blockIdx.y;
+    float acc = 0.0f;
+    if (row < m) {
+        const u8* wr = w + (u64)ids[slot_base + s] * slice_bytes + (u64)row * row_bytes;
+        u32 kblocks = k >> 5;
+        u32 xb0 = s * x_stride_blk;
+        for (u32 blk = tid; blk < kblocks; blk += 32u) {
+            const u8* bp = wr + (u64)blk * 17u;
+            float d = e8m0_half_f32(bp[0]);
+            u32 q[8];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                u32 v = load_u32_u8(bp + 1u + (u32)i * 4u);
+                q[i] = pack4_fp4_u8(v & 0x0F0F0F0Fu);
+                q[i + 4] = pack4_fp4_u8((v >> 4u) & 0x0F0F0F0Fu);
+            }
+            u32x4 xa = xq4[(xb0 + blk) * 2u];
+            u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+            i32 sd = sdot4_zero(q[0], xa.x);
+            sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+            sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+            acc = __fmaf_rn(d * xsc[xb0 + blk].x, (float)sd, acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void add_bias_id_f32(
+    float* __restrict__ y, const float* __restrict__ bias, const u32* __restrict__ ids,
+    u32 y_off, u32 slot_base, u32 m, u32 count
+) {
+    u32 col = blockIdx.x * 256u + threadIdx.x;
+    u32 s = blockIdx.y;
+    if (col >= m || s >= count) return;
+    u32 e = ids[slot_base + s];
+    y[(u64)y_off + (u64)s * m + col] += bias[(u64)e * m + col];
+}
+
+extern "C" __global__ __launch_bounds__(128)
 void qmvid_q8_nvfp4_b32(
     const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
     float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ ids,
@@ -1952,6 +2023,7 @@ DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_xxs, dqi8_moe_iq2_xxs)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_xs, dqi8_moe_iq2_xs)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_s, dqi8_moe_iq2_s)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_q8_0, dqi8_moe_q8_0)
+DEFINE_QMVID_Q8_NOMIN(qmvid_q8_mxfp4, dqi8_moe_mxfp4)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_q6_k, dqi8_moe_q6_k)
 DEFINE_QMVID_Q8_MIN(qmvid_q8_q4_k, dqi8_moe_q4_k)
 
@@ -3442,11 +3514,14 @@ pub struct HipMoeOps {
     qmmg_iq3_xxs: HipFunction,
     qmmg_iq3_s: HipFunction,
     qmmg_q8_0: HipFunction,
+    qmmg_mxfp4: HipFunction,
     qmmg_q6_k: HipFunction,
     qmmg_q4_k: HipFunction,
     qmvid_q8_nvfp4: HipFunction,
     qmvid_q8_nvfp4_b32: HipFunction,
     qmvid_q8_q8_0_b32: HipFunction,
+    qmvid_q8_mxfp4_b32: HipFunction,
+    add_bias_id_f32: HipFunction,
     qmvid_q8_iq3_xxs: HipFunction,
     qmvid_q8_iq2_xxs: HipFunction,
     qmvid_q8_iq2_xs: HipFunction,
@@ -3455,6 +3530,7 @@ pub struct HipMoeOps {
     qmvid_q8_iq3_s_b32: HipFunction,
     qmvid_q8_iq3_s: HipFunction,
     qmvid_q8_q8_0: HipFunction,
+    qmvid_q8_mxfp4: HipFunction,
     qmvid_q8_q6_k: HipFunction,
     qmvid_q8_q6_k_b32: HipFunction,
     qmvid_q8_q4_k: HipFunction,
@@ -3513,11 +3589,14 @@ impl HipMoeOps {
             qmmg_iq3_xxs: module.function("qmmg_iq3_xxs")?,
             qmmg_iq3_s: module.function("qmmg_iq3_s")?,
             qmmg_q8_0: module.function("qmmg_q8_0")?,
+            qmmg_mxfp4: module.function("qmmg_mxfp4")?,
             qmmg_q6_k: module.function("qmmg_q6_k")?,
             qmmg_q4_k: module.function("qmmg_q4_k")?,
             qmvid_q8_nvfp4: module.function("qmvid_q8_nvfp4")?,
             qmvid_q8_nvfp4_b32: module.function("qmvid_q8_nvfp4_b32")?,
             qmvid_q8_q8_0_b32: module.function("qmvid_q8_q8_0_b32")?,
+            qmvid_q8_mxfp4_b32: module.function("qmvid_q8_mxfp4_b32")?,
+            add_bias_id_f32: module.function("add_bias_id_f32")?,
             qmvid_q8_iq3_xxs: module.function("qmvid_q8_iq3_xxs")?,
             qmvid_q8_iq2_xxs: module.function("qmvid_q8_iq2_xxs")?,
             qmvid_q8_iq2_xs: module.function("qmvid_q8_iq2_xs")?,
@@ -3526,6 +3605,7 @@ impl HipMoeOps {
             qmvid_q8_iq3_s_b32: module.function("qmvid_q8_iq3_s_b32")?,
             qmvid_q8_iq3_s: module.function("qmvid_q8_iq3_s")?,
             qmvid_q8_q8_0: module.function("qmvid_q8_q8_0")?,
+            qmvid_q8_mxfp4: module.function("qmvid_q8_mxfp4")?,
             qmvid_q8_q6_k: module.function("qmvid_q8_q6_k")?,
             qmvid_q8_q6_k_b32: module.function("qmvid_q8_q6_k_b32")?,
             qmvid_q8_q4_k: module.function("qmvid_q8_q4_k")?,
@@ -4255,6 +4335,7 @@ impl HipMoeOps {
             HipWType::IQ3XXS => &self.qmmg_iq3_xxs,
             HipWType::IQ3S => &self.qmmg_iq3_s,
             HipWType::Q8_0 => &self.qmmg_q8_0,
+            HipWType::MXFP4 => &self.qmmg_mxfp4,
             HipWType::Q6K => &self.qmmg_q6_k,
             HipWType::Q4K => &self.qmmg_q4_k,
             _ => return Ok(false),
@@ -4325,6 +4406,7 @@ impl HipMoeOps {
             HipWType::IQ2S => &self.qmvid_q8_iq2_s,
             HipWType::IQ3S => &self.qmvid_q8_iq3_s,
             HipWType::Q8_0 => &self.qmvid_q8_q8_0,
+            HipWType::MXFP4 => &self.qmvid_q8_mxfp4,
             HipWType::Q6K => &self.qmvid_q8_q6_k,
             HipWType::Q4K => &self.qmvid_q8_q4_k,
             _ => return Ok(false),
@@ -4357,6 +4439,13 @@ impl HipMoeOps {
             &mut sb as *mut _ as *mut c_void,
             &mut xsb as *mut _ as *mut c_void,
         ];
+        if ty == HipWType::MXFP4 && k.is_multiple_of(32) {
+            return unsafe {
+                self.qmvid_q8_mxfp4_b32
+                    .launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params)
+            }
+            .map(|_| true);
+        }
         if matches!(ty, HipWType::NVFP4 | HipWType::Q8_0) && k.is_multiple_of(32) && slice_bytes.is_multiple_of(4) {
             // 32-weight block decoders (the block header is read once instead of per 8 weights).
             let f = if ty == HipWType::NVFP4 {
@@ -5369,6 +5458,40 @@ impl HipMoeOps {
         unsafe {
             self.inkling_attn_batch_f16
                 .launch(stream, (n_head, n_tok, 1), (128, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Adds per-expert bias `bias[ids[slot_base + s] * m + col]` to `y[y_off + s * m + col]`.
+    pub fn add_bias_id(
+        &self,
+        stream: &HipStream,
+        y: &HipBuffer,
+        bias: &HipBuffer,
+        ids: &HipBuffer,
+        y_off: u32,
+        slot_base: u32,
+        m: u32,
+        count: u32,
+    ) -> Result<(), HipError> {
+        if m == 0 || count == 0 {
+            return Ok(());
+        }
+        let mut yp = y.as_device_ptr();
+        let mut bp = bias.as_device_ptr();
+        let mut ip = ids.as_device_ptr();
+        let (mut yo, mut sb, mut mm, mut cnt) = (y_off, slot_base, m, count);
+        let mut params: [*mut c_void; 7] = [
+            &mut yp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut yo as *mut _ as *mut c_void,
+            &mut sb as *mut _ as *mut c_void,
+            &mut mm as *mut _ as *mut c_void,
+            &mut cnt as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.add_bias_id_f32
+                .launch(stream, (m.div_ceil(256), count, 1), (256, 1, 1), 0, &mut params)
         }
     }
 }

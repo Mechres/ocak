@@ -1,0 +1,27 @@
+name: Dependency audit
+
+# Known vulnerabilities in the locked dependencies (RustSec). Separate from CI so that a new advisory does not fail
+# unrelated pushes.
+on:
+  push:
+    branches: [master]
+    paths: ["**/Cargo.toml", Cargo.lock, .github/workflows/audit.yml]
+  pull_request:
+    paths: ["**/Cargo.toml", Cargo.lock, .github/workflows/audit.yml]
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
+        with:
+          toolchain: 1.97.0
+      - run: cargo install cargo-audit --version 0.22.2 --locked
+      - run: cargo audit

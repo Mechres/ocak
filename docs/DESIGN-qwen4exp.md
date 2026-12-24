@@ -134,20 +134,30 @@ each slot owns one, and `slot_state_save` / `slot_state_load` exchange buffer ha
   block selection and attention run per row, at the row's position on its own set (rows are copied to per-row
   scratch where a kernel has no offset). Steps are bit-identical to solo decoding while every routed-expert layer
   is on the GPU (CPU-placed layers batch the rows and differ by rounding).
-- Rows go in groups of 4: the VRAM expert caches serve at most 32 routed ids per step, and a group of 8 read the
-  host-resident layers uncached (170 ms per step instead of 2 x 22 ms).
+- Rows go in groups sized so the VRAM expert caches serve every step from VRAM: one lookup maps up to 128 routed
+  ids (limited by the smallest cache's slot count), so 8 rows x 8 used experts run as one group when a host layer's
+  cache holds at least 64 slots. With smaller caches the group shrinks (a group wider than the cache would read the
+  host-resident layers uncached: 170 ms per step instead of 2 x 22 ms); without any cache it stays at 4 rows.
 
 On the 12 GB RX 6700 XT (UD-IQ4_XS, 5 expert layers in VRAM), a decode step of 1 / 2 / 4 / 8 sequences takes 12.1 /
 15.2 / 21.7 / 44 ms in the executor: 82 / 132 / 184 / 181 tok/s aggregate. Through the server (four 200-token chats,
 prompt evaluation and sampling included), with the default `OCAK_HYBRID_SOLO`: 93-100 tok/s aggregate when they
 arrive together, against 68 when they run one after another on the single-request path with MTP (before this, that
 was also what concurrent requests got: they queued). With `OCAK_HYBRID_SOLO=0`: 104 tok/s together, 62 one after
-another, i.e. a lone request on slots is about 10% slower than solo here. With long prompts the gain shrinks to what
+another, i.e. a lone request on slots was about 10% slower than solo here (measured before slots could draft). With long prompts the gain shrinks to what
 the decode share is worth: four 9.5k-token prompts took 56 s together and 58 s one after another (prompt evaluation
 is most of it), and the caches of the later requests went to GTT once VRAM was down to 256 MiB free.
 
-Limits: the slot path has no MTP or prompt lookup, and no prefix reuse (the linear-state snapshot belongs to the
-working sequence), so a lone request still runs solo (see `OCAK_HYBRID_SOLO`). Requests are still admitted against
+A lone text request on a slot drafts with the native MTP head (`OCAK_SLOTS_MTP`): with `OCAK_HYBRID_SOLO=0`, counting
+went from 65 to 100 tok/s, a story stayed at 65 (few drafts accepted), and four chats together were unchanged. Drafting
+stops for the rest of a request once another one is batched with it.
+
+Limits: the slot path has no prompt lookup, so a lone request still runs solo by default (see `OCAK_HYBRID_SOLO`).
+With `OCAK_QWEN4_SLOT_PREFIX=1`, a finished slot's evaluated history and sequence state join the shared host/GTT
+parked LRU (`OCAK_PARK_SEQS`). A sampled but unevaluated final token is excluded. Saving temporarily swaps in the
+slot, then restores the working set even if copying fails. A later slot can consume the entry only if its prompt
+strictly extends that entire history, not just a common system prefix. A new copy can temporarily use one extra
+snapshot while the previous LRU victim is retained until copying succeeds. Requests are still admitted against
 the engine's KV page pool (`--kv-pages`, twice the context by default) although Qwen4 keeps its own caches, so
 several long requests at once can end early with `length` when that pool runs out. Image requests always run solo:
 one that arrives while slots run waits for them to finish.

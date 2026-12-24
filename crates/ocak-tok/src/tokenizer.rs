@@ -56,6 +56,8 @@ pub struct Tokenizer {
     digits_first: bool,
     /// Pre-tokenizer letter class is `[\p{L}\p{M}]` (llama.cpp's `qwen35`), else `\p{L}`.
     marks_are_letters: bool,
+    /// Spark X2.5 splits (`pre_tokenize_spark`).
+    spark_pre: bool,
     chat_template: Option<String>,
     /// Decoded bytes of every token, built on first use (JSON-mode masking reads all of them per
     /// generated token).
@@ -211,7 +213,8 @@ impl Tokenizer {
             }
         }
 
-        let bos = g.get_u64("tokenizer.ggml.bos_token_id").map(|v| v as u32);
+        // An id outside the vocabulary (some conversions leave one behind) means no BOS.
+        let bos = g.get_u64("tokenizer.ggml.bos_token_id").filter(|&v| v < n as u64).map(|v| v as u32);
         let eos = g.get_u64("tokenizer.ggml.eos_token_id").map(|v| v as u32);
         let mut eog = FxHashSet::default();
         if let Some(id) = eos {
@@ -222,6 +225,7 @@ impl Tokenizer {
                 eog.insert(id as u32);
             }
         }
+        let is_harmony = tok_to_id.contains_key("<|return|>") && tok_to_id.contains_key("<|channel|>");
         for txt in [
             "</s>",
             "<|im_end|>",
@@ -231,8 +235,20 @@ impl Tokenizer {
             "<turn|>",
             "<|tool_response>",
         ] {
+            // In OpenAI Harmony (gpt-oss), `<|end|>` closes a channel (e.g. `analysis` before `final`),
+            // NOT end-of-generation; `<|return|>` and `<|call|>` are the EOG tokens.
+            if is_harmony && txt == "<|end|>" {
+                continue;
+            }
             if let Some(&id) = tok_to_id.get(txt) {
                 eog.insert(id);
+            }
+        }
+        if is_harmony {
+            for txt in ["<|return|>", "<|call|>"] {
+                if let Some(&id) = tok_to_id.get(txt) {
+                    eog.insert(id);
+                }
             }
         }
 
@@ -250,6 +266,8 @@ impl Tokenizer {
             || pre == "llama-v3"
             || pre.contains("llama-bpe")
             || pre == "dbrx"
+            || pre == "glm4"
+            || pre == "chatglm-bpe"
             || pre.contains("minicpm")
             || pre.contains("inkling")
             || pre.contains("lfm");
@@ -315,6 +333,7 @@ impl Tokenizer {
             spm_prepend_first,
             digits_first,
             marks_are_letters,
+            spark_pre: pre == "spark2_5",
             chat_template,
             bytes_table: std::sync::OnceLock::new(),
         })
@@ -692,6 +711,8 @@ impl Tokenizer {
         let mut heap: BinaryHeap<Cand> = BinaryHeap::new();
         let pre = if let Some(c) = self.cased {
             pre_tokenize_cased(text, c)
+        } else if self.spark_pre {
+            pre_tokenize_spark(text)
         } else {
             pre_tokenize_bpe(text, self.llama3_pre, self.marks_are_letters, self.digits_first)
         };
@@ -849,6 +870,8 @@ impl Tokenizer {
                     | "<|content_text|>"
                     | "<tool_call>"
                     | "</tool_call>"
+                    | "<|tool_call_start|>"
+                    | "<|tool_call_end|>"
                     | "<function"
                     | "</function>"
                     | "<param"
@@ -859,6 +882,10 @@ impl Tokenizer {
                     | "<|start|>"
                     | "<|message|>"
                     | "<|eom|>"
+                    | "<|channel|>"
+                    | "<|constrain|>"
+                    | "<|end|>"
+                    | "<|call|>"
             ) {
                 out.extend_from_slice(tok.as_bytes());
             }
@@ -1077,6 +1104,92 @@ fn pre_tokenize_cased(text: &str, cfg: Cased) -> Vec<(usize, usize)> {
     out
 }
 
+/// Spark X2.5's pre-tokenizer. llama.cpp applies its regexes one after the other, each to the pieces the ones before
+/// left: single digits, then runs of CJK ideographs and kana, then on the text in between
+/// `[ascii punctuation][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ | ' '?[\p{P}\p{S}]+ | [\r\n] | \s+(?!\S) | \s+`.
+/// Text that nothing matches (control characters) stays together as one piece.
+fn pre_tokenize_spark(text: &str) -> Vec<(usize, usize)> {
+    use unicode_general_category::{get_general_category, GeneralCategory as G};
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let at = |i: usize| if i < n { chars[i].0 } else { text.len() };
+    let is_cjk = |c: char| matches!(c, '\u{4E00}'..='\u{9FA5}' | '\u{3040}'..='\u{30FF}');
+    let is_punct = |c: char| {
+        matches!(
+            get_general_category(c),
+            G::ConnectorPunctuation
+                | G::DashPunctuation
+                | G::OpenPunctuation
+                | G::ClosePunctuation
+                | G::InitialPunctuation
+                | G::FinalPunctuation
+                | G::OtherPunctuation
+                | G::MathSymbol
+                | G::CurrencySymbol
+                | G::ModifierSymbol
+                | G::OtherSymbol
+        )
+    };
+    let is_nl = |c: char| c == '\r' || c == '\n';
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if chars[i].1.is_numeric() {
+            out.push((at(i), at(i + 1)));
+            i += 1;
+            continue;
+        }
+        let cjk = is_cjk(chars[i].1);
+        // The end of this piece: the next digit or change between CJK and other text.
+        let end = (i..n).find(|&j| chars[j].1.is_numeric() || is_cjk(chars[j].1) != cjk).unwrap_or(n);
+        if cjk {
+            out.push((at(i), at(end)));
+            i = end;
+            continue;
+        }
+        let run = |from: usize, f: &dyn Fn(char) -> bool| (from..end).find(|&j| !f(chars[j].1)).unwrap_or(end);
+        let word = |c: char| is_letter(c, true);
+        let mut unmatched = i;
+        while i < end {
+            let c = chars[i].1;
+            let next = |f: &dyn Fn(char) -> bool| i + 1 < end && f(chars[i + 1].1);
+            let e = if c.is_ascii_punctuation() && next(&|c| c.is_ascii_alphabetic()) {
+                run(i + 1, &|c| c.is_ascii_alphabetic())
+            } else if word(c) {
+                run(i, &word)
+            } else if !is_nl(c) && !is_punct(c) && next(&word) {
+                run(i + 1, &word)
+            } else if is_punct(c) || (c == ' ' && next(&is_punct)) {
+                run(i + 1, &is_punct)
+            } else if is_nl(c) {
+                i + 1
+            } else if c.is_whitespace() {
+                // The last space of a run stays with the text after it.
+                let e = run(i, &|c| c.is_whitespace());
+                if e < end && e - i > 1 {
+                    e - 1
+                } else {
+                    e
+                }
+            } else {
+                i += 1;
+                continue;
+            };
+            if unmatched < i {
+                out.push((at(unmatched), at(i)));
+            }
+            out.push((at(i), at(e)));
+            i = e;
+            unmatched = e;
+        }
+        if unmatched < end {
+            out.push((at(unmatched), at(end)));
+        }
+    }
+    out
+}
+
 /// Hand-written pre-tokenizer matching the Qwen2 / Qwen3.5 / Llama-3 byte-level BPE regexes.
 fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool, digits_first: bool) -> Vec<(usize, usize)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -1282,5 +1395,16 @@ mod tekken_tests {
             .map(|(s, e)| &text[s..e])
             .collect();
         assert_eq!(pieces, ["a", "  ", "1", " b", " ", " c"]);
+    }
+
+    // Spark X2.5: single digits, CJK runs apart, a newline alone, ASCII punctuation sticks to the word after it.
+    #[test]
+    fn spark_splits_like_llama_cpp() {
+        let split = |t: &'static str| -> Vec<&str> { super::pre_tokenize_spark(t).into_iter().map(|(s, e)| &t[s..e]).collect() };
+        assert_eq!(split("It's 123  x"), ["It", "'s", " ", "1", "2", "3", " ", " x"]);
+        assert_eq!(split("a\n\n  b);\n"), ["a", "\n", "\n", " ", " b", ");", "\n"]);
+        assert_eq!(split("你好 world。ok"), ["你好", " world", "。", "ok"]);
+        assert_eq!(split("foo.bar == -x"), ["foo", ".bar", " ==", " -", "x"]);
+        assert_eq!(split("a \u{1}\u{2}1"), ["a", " ", "\u{1}\u{2}", "1"]);
     }
 }

@@ -220,10 +220,17 @@ impl GgmlType {
                 | IQ1M
                 | IQ4NL
                 | IQ4XS
+                | MXFP4
                 | NVFP4
                 | PTQ1_0
         )
     }
+}
+
+#[inline]
+pub fn e8m0_to_fp32_half(x: u8) -> f32 {
+    let bits: u32 = if x < 2 { 0x0020_0000u32 << x } else { ((x - 1) as u32) << 23 };
+    f32::from_bits(bits)
 }
 
 #[inline]
@@ -862,6 +869,19 @@ pub fn dequantize_row(t: GgmlType, src: &[u8], dst: &mut [f32], n: usize) {
                 }
             }
         }
+        MXFP4 => {
+            use crate::iq_tables::KVALUES_FP4;
+            for (bi, b) in src.chunks_exact(17).take(n / 32).enumerate() {
+                let d = e8m0_to_fp32_half(b[0]);
+                let qs = &b[1..17];
+                let out = bi * 32;
+                for j in 0..16 {
+                    let qv = qs[j];
+                    dst[out + j] = KVALUES_FP4[(qv & 0xF) as usize] as f32 * d;
+                    dst[out + 16 + j] = KVALUES_FP4[(qv >> 4) as usize] as f32 * d;
+                }
+            }
+        }
         NVFP4 => {
             use crate::iq_tables::KVALUES_FP4;
             for (bi, b) in src.chunks_exact(36).take(n / 64).enumerate() {
@@ -924,6 +944,99 @@ pub fn quantize_q8_0(x: &[f32], out: &mut Vec<u8>) {
         out.extend_from_slice(&f16::from_f32(d).to_le_bytes());
         for v in blk {
             out.push((v * id).round() as i8 as u8);
+        }
+    }
+}
+
+/// Best scale and levels (-4..=3) for 16 values, weighted by their squares (ggml's `make_q3_quants`).
+fn q3_group(x: &[f32], l: &mut [i32; 16]) -> f32 {
+    let mut max = 0f32;
+    for &v in x {
+        if v.abs() > max.abs() {
+            max = v;
+        }
+    }
+    *l = [0; 16];
+    if max.abs() < 1e-15 {
+        return 0.0;
+    }
+    let level = |v: f32| (v.round_ties_even() as i32).clamp(-4, 3);
+    let iscale = -4.0 / max;
+    let (mut lx, mut l2) = (0f32, 0f32);
+    for (l, &v) in l.iter_mut().zip(x) {
+        *l = level(iscale * v);
+        let w = v * v;
+        lx += w * v * *l as f32;
+        l2 += w * (*l * *l) as f32;
+    }
+    for _ in 0..5 {
+        let mut changed = false;
+        for (l, &v) in l.iter_mut().zip(x) {
+            let w = v * v;
+            let (li, mut slx) = (*l as f32, lx - w * v * *l as f32);
+            if slx <= 0.0 {
+                continue;
+            }
+            let mut sl2 = l2 - w * li * li;
+            let new = level(v * sl2 / slx);
+            if new != *l {
+                slx += w * v * new as f32;
+                sl2 += w * (new * new) as f32;
+                if sl2 > 0.0 && slx * slx * l2 > lx * lx * sl2 {
+                    (*l, lx, l2) = (new, slx, sl2);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if l2 > 0.0 {
+        lx / l2
+    } else {
+        0.0
+    }
+}
+
+/// Quantizes `x` (a multiple of 256 values) into Q3_K blocks (110 bytes each) the way ggml's reference does.
+pub fn quantize_q3_k(x: &[f32], out: &mut [u8]) {
+    for (x, b) in x.chunks_exact(QK_K).zip(out.chunks_exact_mut(110)) {
+        b.fill(0);
+        let mut levels = [[0i32; 16]; 16];
+        let mut scales = [0f32; 16];
+        let mut max = 0f32;
+        for j in 0..16 {
+            scales[j] = q3_group(&x[16 * j..16 * j + 16], &mut levels[j]);
+            if scales[j].abs() > max.abs() {
+                max = scales[j];
+            }
+        }
+        let mut d = f16::from_f32(0.0);
+        let mut sc = [-32i32; 16];
+        if max != 0.0 {
+            let iscale = -32.0 / max;
+            d = f16::from_f32(1.0 / iscale);
+            for j in 0..16 {
+                sc[j] = ((iscale * scales[j]).round_ties_even() as i32).clamp(-32, 31);
+                let l = (sc[j] + 32) as u8;
+                b[96 + j % 8] |= (l & 0xF) << (4 * (j / 8));
+                b[104 + j % 4] |= (l >> 4) << (2 * (j / 4));
+            }
+        }
+        b[108..110].copy_from_slice(&d.to_le_bytes());
+        for j in 0..16 {
+            let step = d.to_f32() * sc[j] as f32;
+            for i in 0..16 {
+                let at = 16 * j + i;
+                let l = if step != 0.0 {
+                    ((x[at] / step).round_ties_even() as i32).clamp(-4, 3)
+                } else {
+                    levels[j][i]
+                } + 4;
+                b[at % 32] |= ((l >> 2) as u8) << (at / 32);
+                b[32 + at / 128 * 32 + at % 32] |= ((l & 3) as u8) << (2 * (at % 128 / 32));
+            }
         }
     }
 }

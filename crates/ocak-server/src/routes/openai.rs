@@ -425,7 +425,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 .map(str::to_string)
         })
         .map(|e| if e == "none" { "off".to_string() } else { e })
-        .filter(|e| matches!(e.as_str(), "xhigh" | "high" | "low" | "off"));
+        .filter(|e| matches!(e.as_str(), "xhigh" | "high" | "medium" | "low" | "off"));
     let enable_thinking = effort.as_deref() != Some("off")
         && req
             .chat_template_kwargs
@@ -437,7 +437,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     // with the answer: a template that opens `<think>` on request (Qwen3.5) renders in non-thinking mode instead.
     let think_on_request = fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&model_id);
     let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
-    let enable_thinking = enable_thinking && !(forced_call && think_on_request);
+    let enable_thinking = enable_thinking && !(forced_call && think_on_request) || (tools::always_thinks(&entry.arch) && !json_mode);
     let mut prompt = st.render_prompt_effort(&entry.id, fam, &chat_msgs, enable_thinking, effort.as_deref());
     prompt = crate::vision::splice_tool_tags(&prompt);
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
@@ -462,13 +462,24 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let jinja_opened = fam == ocak_tok::TemplateFamily::Jinja
         && (prompt.trim_end().ends_with("<think>") || prompt.trim_end().ends_with("<|channel>thought"));
     let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
-    // Muse Glimmer: the reply is a series of addressed messages; a prompt ending in `<|message|>` already opened one.
+    // Muse Glimmer & OpenAI Harmony (gpt-oss): the reply is a series of addressed/channel messages; a prompt ending in `<|message|>` already opened one.
     let muse_opened = (dialect == tools::ToolDialect::Atem).then(|| prompt.trim_end().ends_with("<|message|>"));
+    let harmony_opened = (dialect == tools::ToolDialect::Harmony).then(|| prompt.trim_end().ends_with("<|message|>"));
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
         tool_choice.prefill_for(dialect).unwrap_or_default()
     } else {
         String::new()
+    };
+    // When a forced named Hermes tool has `strict: true`, constrain the arguments JSON with SchemaGrammar.
+    let strict_schema = if !call_prefix.is_empty() && json_schema.is_none() {
+        tools::strict_forced_schema(dialect, &tool_choice, &tool_defs)
+    } else {
+        None
+    };
+    let (json_mode, json_schema) = match strict_schema {
+        Some(s) => (true, Some(s)),
+        None => (json_mode, json_schema),
     };
     prompt.push_str(&call_prefix);
     let internal_stop = tools::forced_call_stop(dialect, &call_prefix, &req.stop);
@@ -520,9 +531,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             // Reasoning and text stream live. With tools, text stops streaming where a
             // `<tool_call>` tag starts (a possible tag start is held back); the calls are parsed
             // from the full text at the end.
-            let mut splitter = match muse_opened {
-                Some(opened) => reasoning::StreamReasoningSplitter::new_muse(opened),
-                None => reasoning::StreamReasoningSplitter::new(started_in_think),
+            let mut splitter = match (muse_opened, harmony_opened) {
+                (Some(opened), _) => reasoning::StreamReasoningSplitter::new_muse(opened),
+                (_, Some(opened)) => reasoning::StreamReasoningSplitter::new_harmony(opened),
+                (None, None) => reasoning::StreamReasoningSplitter::new(started_in_think),
             };
             let mut gate = if call_prefix.is_empty() {
                 tools::ToolCallGate::new(has_tools, dialect)
@@ -669,7 +681,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                         "usage": {
                             "prompt_tokens": gr.timings.prompt_n,
                             "completion_tokens": gr.timings.predicted_n,
-                            "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n
+                            "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n,
+                            "prompt_tokens_details": {
+                                "cached_tokens": gr.timings.cache_n.min(gr.timings.prompt_n)
+                            }
                         }
                     });
                     let _ = tx.send(Ok(Event::default().data(usage_chunk.to_string()))).await;
@@ -780,7 +795,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         "usage": {
             "prompt_tokens": prompt_n,
             "completion_tokens": completion_n,
-            "total_tokens": prompt_n + completion_n
+            "total_tokens": prompt_n + completion_n,
+            "prompt_tokens_details": {
+                "cached_tokens": gr.timings.cache_n.min(prompt_n)
+            }
         },
         "timings": gr.timings
     }))
@@ -921,7 +939,10 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
             "usage": {
                 "prompt_tokens": gr.timings.prompt_n,
                 "completion_tokens": gr.timings.predicted_n,
-                "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n
+                "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n,
+                "prompt_tokens_details": {
+                    "cached_tokens": gr.timings.cache_n.min(gr.timings.prompt_n)
+                }
             },
             "timings": gr.timings
         }))

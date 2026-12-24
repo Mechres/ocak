@@ -5,14 +5,18 @@ layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer QKV { float qkv[]; };
 layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
 // Row s of q / k / v starts at s * rs (+ k_off / v_off): fused [t][q | k | v] rows have rs = 3d, k_off = d,
-// v_off = 2d; planar [3][n][d] blocks have rs = d, k_off = n * d, v_off = 2 * n * d.
-layout(push_constant) uniform PC { uint n; uint n_heads; uint head_dim; uint d; float scale; uint rs; uint k_off; uint v_off; } pc;
+// v_off = 2d; planar [3][n][d] blocks have rs = d, k_off = n * d, v_off = 2 * n * d. `base`: the n tokens are rows
+// base..base+n of the buffers (queries, keys, values and outputs; window attention runs one window per dispatch).
+layout(push_constant) uniform PC { uint n; uint n_heads; uint head_dim; uint d; float scale; uint rs; uint k_off; uint v_off; uint base; } pc;
 // HD (head width, a multiple of 8) is a compile-time constant: the per-thread accumulators stay in registers.
 #ifndef HD
 #define HD 64
 #endif
 const uint HDM = HD;
+// NO_QS (devices with 32 KB of shared memory, HD 96): the score phase reads the queries from the buffer.
+#ifndef NO_QS
 shared float Qs[16][HDM];
+#endif
 shared float KV[64][HDM + 1u];
 shared float S[16][65];
 void main() {
@@ -21,11 +25,13 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint stride = pc.rs;
     const uint hd = HD;
+#ifndef NO_QS
     for (uint idx = t; idx < 16u * hd; idx += 128u) {
         uint qi = idx / hd;
         uint di = idx % hd;
-        Qs[qi][di] = (q0 + qi < pc.n) ? qkv[(q0 + qi) * stride + head * hd + di] * pc.scale : 0.0;
+        Qs[qi][di] = (q0 + qi < pc.n) ? qkv[(pc.base + q0 + qi) * stride + head * hd + di] * pc.scale : 0.0;
     }
+#endif
     uint row = t >> 3;      // query row of the softmax / value phase (8 threads per row)
     uint c = t & 7u;        // hd / 8 output channels per thread
     const uint cw = HD / 8u;
@@ -42,13 +48,20 @@ void main() {
             uint kj = idx / hd;
             uint di = idx % hd;
             uint s = kt * 64u + kj;
-            KV[kj][di] = s < pc.n ? qkv[s * stride + pc.k_off + head * hd + di] : 0.0;
+            KV[kj][di] = s < pc.n ? qkv[(pc.base + s) * stride + pc.k_off + head * hd + di] : 0.0;
         }
         barrier();
         float sc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         for (uint di = 0u; di < hd; ++di) {
             float kv = KV[kc][di];
+#ifdef NO_QS
+            for (uint b = 0u; b < 8u; ++b) {
+                uint qi = q0 + qg * 8u + b;
+                sc[b] += (qi < pc.n ? qkv[(pc.base + qi) * stride + head * hd + di] * pc.scale : 0.0) * kv;
+            }
+#else
             for (uint b = 0u; b < 8u; ++b) sc[b] += Qs[qg * 8u + b][di] * kv;
+#endif
         }
         bool valid = kt * 64u + kc < pc.n;
         for (uint b = 0u; b < 8u; ++b) S[qg * 8u + b][kc] = valid ? sc[b] : -1.0e30;
@@ -64,7 +77,7 @@ void main() {
             uint kj = idx / hd;
             uint di = idx % hd;
             uint s = kt * 64u + kj;
-            KV[kj][di] = s < pc.n ? qkv[s * stride + pc.v_off + head * hd + di] : 0.0;
+            KV[kj][di] = s < pc.n ? qkv[(pc.base + s) * stride + pc.v_off + head * hd + di] : 0.0;
         }
         barrier();
         for (uint j = 0u; j < 64u; ++j) {
@@ -75,6 +88,6 @@ void main() {
     }
     if (q0 + row < pc.n) {
         float inv = 1.0 / l;
-        for (uint e = 0u; e < cw; ++e) o[(q0 + row) * pc.d + head * hd + c * cw + e] = acc[e] * inv;
+        for (uint e = 0u; e < cw; ++e) o[(pc.base + q0 + row) * pc.d + head * hd + c * cw + e] = acc[e] * inv;
     }
 }

@@ -6,9 +6,15 @@ pub mod audio_gemma;
 pub mod audio_gemma_vk;
 pub mod config;
 pub mod cpu_exec;
+#[cfg(feature = "vulkan")]
+pub mod dflash;
+pub mod dory2_exec;
+#[cfg(feature = "vulkan")]
+pub mod dory2_vk;
 pub mod engine;
 pub mod exec;
 pub mod expert_cache;
+pub mod fit;
 #[cfg(feature = "vulkan")]
 pub mod gpu_mem;
 #[cfg(feature = "hip")]
@@ -30,12 +36,19 @@ pub mod qwen4_hip;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_vk;
 pub mod sampler;
+#[cfg(feature = "vulkan")]
+mod seq_store;
 pub mod stop;
+#[cfg(feature = "vulkan")]
+mod submit_pace;
 pub mod swa_pool;
 pub mod vision;
 pub mod vision_gemma;
 #[cfg(feature = "vulkan")]
 pub mod vision_gemma_vk;
+pub mod vision_muse;
+#[cfg(feature = "vulkan")]
+pub mod vision_muse_vk;
 #[cfg(feature = "vulkan")]
 pub mod vision_vk;
 #[cfg(feature = "vulkan")]
@@ -46,8 +59,8 @@ pub mod xing_hip;
 
 pub use config::{is_native_arch, ModelConfig};
 pub use engine::{
-    ActiveSlot, BackendKind, DraftChoice, EngineOptions, FinishReason, GenRequest, GenResult, NativeEngine, PendingSlot, ThinkingCfg,
-    Timings, TokenLogprob,
+    ActiveSlot, BackendKind, DraftChoice, EngineOptions, FinishReason, GenRequest, GenResult, Generated, NativeEngine, PendingSlot,
+    ThinkingCfg, Timings, TokenLogprob,
 };
 pub use exec::{EngineError, Executor, Out, SlotStep};
 pub use sampler::{Sampler, SamplerParams};
@@ -133,6 +146,44 @@ pub fn resolve_gpu_index(devices: &[GpuDeviceInfo], selector: Option<&str>) -> R
     {
         let _ = (devices, selector);
         Err("Vulkan backend not enabled".into())
+    }
+}
+
+/// Whether the GPU that will be used is an AMD integrated one. An AMD iGPU next to the discrete GPU in use does not count.
+pub fn amd_apu_selected() -> bool {
+    #[cfg(feature = "vulkan")]
+    {
+        type Cached = Option<(Option<String>, bool)>;
+        static LAST: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
+        let want = preferred_gpu();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, r)) = last.as_ref().filter(|(w, _)| *w == want) {
+            return *r;
+        }
+        let devs = list_gpu_devices();
+        let r = resolve_gpu_index(&devs, want.as_deref())
+            .ok()
+            .and_then(|i| devs.iter().find(|d| d.index == i))
+            .is_some_and(|d| !d.discrete && d.vendor_id == 0x1002);
+        *last = Some((want, r));
+        r
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        false
+    }
+}
+
+/// On AMD APUs with at most 16 GiB of RAM: `hk8v4` instead of `q8` as the default KV layout (22 % smaller). The 4-bit-key
+/// layouts are smaller still, but break small models with outlier-heavy keys, the ones such machines run: Qwen3-1.7B has a
+/// KL of 0.5 against `q8` with `hq4` and 0.02 with `hk8v4`. Call before any Vulkan context exists.
+pub fn configure_apu_defaults() {
+    #[cfg(feature = "vulkan")]
+    {
+        let ram = ocak_sysfs::amdgpu::host_memory().total_bytes;
+        if ram > 0 && ram <= (16u64 << 30) && amd_apu_selected() {
+            ocak_vk::set_default_kv_mode(ocak_vk::KvMode::HK8V4);
+        }
     }
 }
 

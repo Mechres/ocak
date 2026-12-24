@@ -14,8 +14,8 @@ pub struct CatalogEntry {
     pub n_layers: u64,
     pub n_ctx_train: u64,
     pub sha256: Option<String>,
-    /// A companion file, not a model to load or chat with: a vision / audio projector (`mmproj-*`, arch `clip`) or a
-    /// speculative-decoding head (`mtp-*.gguf`, loaded next to its model). Only files whose name starts with `mtp-`
+    /// A companion file, not a model to load or chat with: a vision / audio projector (`mmproj-*`, arch `clip`), a
+    /// DFlash drafter (arch `dflash`) or a speculative-decoding head (`mtp-*.gguf`), both loaded next to their model. Only files whose name starts with `mtp-`
     /// count as heads: models with "mtp" elsewhere in the name carry their own NextN layer and are full models.
     pub is_mmproj: bool,
 }
@@ -45,7 +45,7 @@ pub fn describe(path: &Path) -> Option<CatalogEntry> {
         _ => path.file_stem()?.to_string_lossy().to_string(),
     };
     let g = GgufFile::open(path).ok()?;
-    let is_mmproj = id.starts_with("mmproj") || id.starts_with("mtp-") || g.architecture() == Some("clip");
+    let is_mmproj = id.starts_with("mmproj") || id.starts_with("mtp-") || matches!(g.architecture(), Some("clip" | "dflash"));
     Some(CatalogEntry {
         id,
         path: path.to_path_buf(),

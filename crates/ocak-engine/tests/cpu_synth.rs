@@ -672,7 +672,7 @@ fn verify_vk_and_hip(tag: &str, g: &Arc<GgufFile>, cfg: &ModelConfig, cpu_ref: &
         assert_logits_match(&format!("{tag} VK batched vs CPU"), cpu_ref, vk_bt.logits());
     }
     #[cfg(feature = "hip")]
-    if ocak_hip::HipContext::new(0).is_ok() {
+    if cfg.spec().hip_supported && ocak_hip::HipContext::new(0).is_ok() {
         let mut hip_pt = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, moe_gtt_layers).unwrap();
         for (i, &t) in toks.iter().enumerate() {
             hip_pt
@@ -1629,5 +1629,336 @@ fn nemochonk_vk_linear_state_round_trip() {
     assert!(ex.import_linear_state(&blob).unwrap());
     ex.forward_batch(&toks[k..], k, &PT, last).unwrap();
     assert_eq!(ex.logits(), &want[..], "resumed logits differ from the uninterrupted run");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A small Dory 2.0: input block `M*-`, `M*-` looped 3 times, output block `-M`; 4 value heads on 2 key heads.
+fn build_dory2(path: &std::path::Path, pattern: &str, k_heads: u32) {
+    let mut r = Rng(0xD0A7_404C_1122_3344);
+    let mut ts = Vec::new();
+    let mut mat = |name: String, dims: &[usize], scale: f32| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| r.next() * scale).collect(),
+            rotate: false,
+        });
+    };
+    let [hv, hk, d, v_dim, r_steps, cond, rank, ff] = [4usize, 2, 16, 32, 3, 8, 6, 48];
+    let (kd, vd, qd) = (hk * d, hv * v_dim, NH * HD);
+    mat("token_embd.weight".into(), &[E, V], 1.0);
+    mat("output.weight".into(), &[E, V], 1.0);
+    mat("output_norm.weight".into(), &[E], 1.0);
+    let mut linear = |name: String, i: usize, o: usize| {
+        mat(format!("{name}.weight"), &[i, o], 0.3);
+        mat(format!("{name}.bias"), &[o], 0.3);
+    };
+    linear("loop_cond_up".into(), 2 * cond, cond);
+    linear("loop_cond_down".into(), cond, cond);
+    for n in ["loop_entry_gamma", "loop_entry_beta", "loop_exit_gate", "loop_input_mix"] {
+        linear(n.into(), cond, E);
+    }
+    linear("state_update".into(), E, E);
+    for l in 3..8 {
+        for n in ["loop_gamma", "loop_beta", "loop_gate"] {
+            linear(format!("blk.{l}.{n}"), cond, E);
+        }
+        linear(format!("blk.{l}.loop_adapter_gate"), cond, rank);
+    }
+    mat("loop_entry_norm.weight".into(), &[E], 1.0);
+    mat("state_alpha.weight".into(), &[E], 1.0);
+    for (l, kind) in "M*-M*--M".chars().enumerate() {
+        let mut m = |s: &str, dims: &[usize]| mat(format!("blk.{l}.{s}"), dims, 1.0);
+        m("attn_norm.weight", &[E]);
+        if l >= 3 {
+            m("loop_adapter_down.weight", &[E, rank]);
+            m("loop_adapter_up.weight", &[rank, E]);
+        }
+        match kind {
+            'M' => {
+                m("attn_q.weight", &[E, kd]);
+                m("attn_k.weight", &[E, r_steps * kd]);
+                m("attn_v.weight", &[E, r_steps * vd]);
+                m("attn_gate.weight", &[E, vd]);
+                m("ssm_alpha.weight", &[E, hv]);
+                m("ssm_beta.weight", &[E, r_steps * hv]);
+                m("ssm_conv1d.weight", &[4, kd + r_steps * (kd + vd)]);
+                m("ssm_a", &[hv]);
+                m("ssm_dt.bias", &[hv]);
+                m("ssm_norm.weight", &[vd]);
+                m("ssm_out.weight", &[vd, E]);
+            }
+            '*' => {
+                m("attn_q.weight", &[E, qd]);
+                m("attn_k.weight", &[E, HD]);
+                m("attn_v.weight", &[E, HD]);
+                m("attn_output.weight", &[qd, E]);
+            }
+            _ => {
+                m("ffn_up.weight", &[E, ff]);
+                m("ffn_down.weight", &[ff, E]);
+            }
+        }
+    }
+    let mut kvs = vec![
+        Kv::Str("general.architecture", "dory2".into()),
+        Kv::Str("dory2.layer_pattern", pattern.into()),
+        Kv::Str("dory2.recurrent_kv_cache_mode", "per_loop".into()),
+        Kv::Bool("dory2.loop_input_mixing", true),
+        Kv::F32("dory2.attention.layer_norm_rms_epsilon", 1e-5),
+    ];
+    for (k, v) in [
+        ("dory2.block_count", 8),
+        ("dory2.input_layer_count", 3),
+        ("dory2.recurrent_layer_count", 3),
+        ("dory2.output_layer_count", 2),
+        ("dory2.num_loops", 3),
+        ("dory2.loop_conditioning.max_loops", 4),
+        ("dory2.loop_conditioning.hidden_size", cond as u32),
+        ("dory2.loop_adapter_rank", rank as u32),
+        ("dory2.context_length", 256),
+        ("dory2.embedding_length", E as u32),
+        ("dory2.feed_forward_length", ff as u32),
+        ("dory2.attention.head_count", NH as u32),
+        ("dory2.attention.head_count_kv", 1),
+        ("dory2.attention.key_length", HD as u32),
+        ("dory2.attention.value_length", HD as u32),
+        ("dory2.ssm.conv_kernel", 4),
+        ("dory2.ssm.inner_size", vd as u32),
+        ("dory2.ssm.state_size", d as u32),
+        ("dory2.ssm.time_step_rank", hv as u32),
+        ("dory2.ssm.group_count", k_heads),
+        ("dory2.ssm.householder_count", r_steps as u32),
+    ] {
+        kvs.push(Kv::U32(k, v));
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn dory2_cpu_and_vk_match() {
+    let path = std::env::temp_dir().join(format!("ocak-dory2-synth-{}.gguf", std::process::id()));
+    build_dory2(&path, "M*-M*--M", 2);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let toks = tokens();
+    let out = |logits| Out { logits, hidden: false };
+    let mut cpu = ocak_engine::dory2_exec::Dory2CpuExec::new(g.clone(), 64).unwrap();
+    for (i, &t) in toks.iter().enumerate() {
+        cpu.forward(t, i, &PT, out(true)).unwrap();
+    }
+    let want = cpu.logits().to_vec();
+    assert!(want.iter().all(|v| v.is_finite()));
+
+    #[cfg(feature = "vulkan")]
+    if ocak_vk::VkContext::new().is_ok() {
+        use ocak_engine::dory2_vk::Dory2VkExec;
+        let mut vk = Dory2VkExec::new(g.clone(), 64).unwrap();
+        for (i, &t) in toks.iter().enumerate() {
+            vk.forward(t, i, &PT, out(true)).unwrap();
+        }
+        assert_logits_match("dory2 VK per token vs CPU", &want, vk.logits());
+        // In two batches, with the state after the first one exported, overwritten and restored.
+        vk.reset_recurrent().unwrap();
+        let k = 9;
+        vk.forward_batch(&toks[..k], 0, &PT, out(false)).unwrap();
+        let state = vk.export_linear_state().unwrap().unwrap();
+        vk.forward_batch(&toks[..4], k, &PT, out(true)).unwrap();
+        assert!(!vk.import_linear_state(&state[1..]).unwrap());
+        assert!(vk.import_linear_state(&state).unwrap());
+        vk.forward_batch(&toks[k..], k, &PT, out(true)).unwrap();
+        assert_logits_match("dory2 VK batched vs CPU", &want, vk.logits());
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Metadata that does not fit the tensors is an error, not a panic or a read past a tensor.
+#[test]
+fn dory2_bad_metadata_is_refused() {
+    let path = std::env::temp_dir().join(format!("ocak-dory2-bad-{}.gguf", std::process::id()));
+    for (pattern, k_heads) in [
+        ("M*-M*-", 2),
+        ("M*-M*-xM", 2),
+        ("**-M*--M", 2),
+        ("M*-M*--M", 3),
+        ("M*-M*--M", 0),
+        ("M*-M*--M", 4),
+    ] {
+        build_dory2(&path, pattern, k_heads);
+        let g = Arc::new(GgufFile::open(&path).unwrap());
+        assert!(
+            ocak_engine::dory2_exec::Dory2CpuExec::new(g.clone(), 64).is_err(),
+            "{pattern} {k_heads}"
+        );
+        #[cfg(feature = "vulkan")]
+        assert!(ocak_engine::dory2_vk::Dory2VkExec::new(g, 64).is_err(), "{pattern} {k_heads}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// LFM2 MoE: short convolutions and attention, a leading dense layer, then sigmoid-routed experts with a selection bias.
+fn build_lfm2moe(path: &std::path::Path) {
+    let mut r = Rng(0x1F2A_0E88_5511_2233);
+    let mut ts = Vec::new();
+    let mut mat = |name: String, dims: &[usize], one: bool| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| if one { 1.0 } else { r.next() }).collect(),
+            rotate: false,
+        });
+    };
+    let (kv, n_exp, ff_dense) = ([0usize, NKV, 0, NKV], 8usize, 96usize);
+    mat("token_embd.weight".into(), &[E, V], false);
+    mat("token_embd_norm.weight".into(), &[E], true);
+    for (l, &nkv) in kv.iter().enumerate() {
+        let p = |s: &str| format!("blk.{l}.{s}.weight");
+        mat(p("attn_norm"), &[E], true);
+        mat(p("ffn_norm"), &[E], true);
+        if nkv == 0 {
+            mat(p("shortconv.conv"), &[3, E], false);
+            mat(p("shortconv.in_proj"), &[E, 3 * E], false);
+            mat(p("shortconv.out_proj"), &[E, E], false);
+        } else {
+            mat(p("attn_q"), &[E, HD * NH], false);
+            mat(p("attn_k"), &[E, HD * nkv], false);
+            mat(p("attn_v"), &[E, HD * nkv], false);
+            mat(p("attn_output"), &[HD * NH, E], false);
+            mat(p("attn_q_norm"), &[HD], true);
+            mat(p("attn_k_norm"), &[HD], true);
+        }
+        if l == 0 {
+            mat(p("ffn_gate"), &[E, ff_dense], false);
+            mat(p("ffn_up"), &[E, ff_dense], false);
+            mat(p("ffn_down"), &[ff_dense, E], false);
+        } else {
+            mat(p("ffn_gate_inp"), &[E, n_exp], false);
+            mat(format!("blk.{l}.exp_probs_b.bias"), &[n_exp], false);
+            mat(p("ffn_gate_exps"), &[E, FF, n_exp], false);
+            mat(p("ffn_up_exps"), &[E, FF, n_exp], false);
+            mat(p("ffn_down_exps"), &[FF, E, n_exp], false);
+        }
+    }
+    let kvs = vec![
+        Kv::Str("general.architecture", "lfm2moe".into()),
+        Kv::U32("lfm2moe.block_count", kv.len() as u32),
+        Kv::U32("lfm2moe.leading_dense_block_count", 1),
+        Kv::U32("lfm2moe.embedding_length", E as u32),
+        Kv::U32("lfm2moe.feed_forward_length", ff_dense as u32),
+        Kv::U32("lfm2moe.attention.head_count", NH as u32),
+        Kv::Ints("lfm2moe.attention.head_count_kv", kv.iter().map(|&k| k as i32).collect()),
+        Kv::U32("lfm2moe.expert_count", n_exp as u32),
+        Kv::U32("lfm2moe.expert_used_count", 4),
+        Kv::U32("lfm2moe.expert_feed_forward_length", FF as u32),
+        Kv::U32("lfm2moe.expert_gating_func", 2),
+        Kv::U32("lfm2moe.shortconv.l_cache", 3),
+        Kv::U32("lfm2moe.context_length", 256),
+        Kv::F32("lfm2moe.rope.freq_base", 10000.0),
+        Kv::F32("lfm2moe.attention.layer_norm_rms_epsilon", 1e-5),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn lfm2moe_cpu_vk_and_hip_match() {
+    let path = std::env::temp_dir().join(format!("ocak-lfm2moe-synth-{}.gguf", std::process::id()));
+    build_lfm2moe(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    let m = cfg.moe.unwrap();
+    assert!(m.sigmoid && m.norm_weights && cfg.is_hybrid && cfg.tied_output);
+    assert_eq!((m.leading_dense, m.n_ff_shexp, cfg.n_kv_layers, cfg.head_dim), (1, 0, 2, HD));
+    let a = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    let b = logits_batched(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+    assert!(err < 1e-5, "lfm2moe CPU batched != per-token (err={err})");
+    #[cfg(any(feature = "vulkan", feature = "hip"))]
+    for gtt in [0, 2] {
+        verify_vk_and_hip("lfm2moe", &g, &cfg, &a, gtt);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Spark X2.5: fused `attn_qkv`, per-head gate, sliding layers with full RoPE and global ones with a quarter, erf GELU.
+fn build_spark(path: &std::path::Path) {
+    let mut r = Rng(0x59A7_2C5D_0B1E_7733);
+    let mut ts = Vec::new();
+    let mut mat = |name: String, dims: &[usize], one: bool| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| if one { 1.0 } else { r.next() }).collect(),
+            rotate: false,
+        });
+    };
+    let (n_layer, ff) = (4usize, 96usize);
+    mat("token_embd.weight".into(), &[E, V], false);
+    mat("output_norm.weight".into(), &[E], true);
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}.weight");
+        mat(p("attn_norm"), &[E], true);
+        mat(p("attn_qkv"), &[E, HD * (NH + 2 * NKV)], false);
+        mat(p("attn_gate"), &[E, NH], false);
+        mat(p("attn_output"), &[HD * NH, E], false);
+        mat(p("ffn_norm"), &[E], true);
+        mat(p("ffn_gate"), &[E, ff], false);
+        mat(p("ffn_up"), &[E, ff], false);
+        mat(p("ffn_down"), &[ff, E], false);
+    }
+    let kvs = vec![
+        Kv::Str("general.architecture", "spark2_5".into()),
+        Kv::U32("spark2_5.block_count", n_layer as u32),
+        Kv::U32("spark2_5.embedding_length", E as u32),
+        Kv::U32("spark2_5.feed_forward_length", ff as u32),
+        Kv::U32("spark2_5.attention.head_count", NH as u32),
+        Kv::U32("spark2_5.attention.head_count_kv", NKV as u32),
+        Kv::U32("spark2_5.attention.key_length", HD as u32),
+        Kv::U32("spark2_5.attention.value_length", HD as u32),
+        Kv::U32("spark2_5.attention.sliding_window", 8),
+        Kv::Ints("spark2_5.attention.sliding_window_pattern", vec![1, 1, 0, 1]),
+        Kv::U32("spark2_5.rope.dimension_count", HD as u32 / 4),
+        Kv::U32("spark2_5.rope.dimension_count_swa", HD as u32),
+        Kv::U32("spark2_5.context_length", 256),
+        Kv::F32("spark2_5.rope.freq_base", 5000000.0),
+        Kv::F32("spark2_5.rope.freq_base_swa", 10000.0),
+        Kv::F32("spark2_5.attention.layer_norm_rms_epsilon", 1e-6),
+    ];
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn spark_cpu_and_vk_match() {
+    use ocak_engine::config::LayerKind;
+    let path = std::env::temp_dir().join(format!("ocak-spark-synth-{}.gguf", std::process::id()));
+    build_spark(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert!(cfg.act_gelu && cfg.gelu_erf && !cfg.spec().hip_supported);
+    let layers: Vec<_> = cfg
+        .layer_kinds
+        .iter()
+        .map(|k| match *k {
+            LayerKind::FullAttn {
+                n_rot,
+                sliding_window,
+                rope_base,
+                head_gate,
+                ..
+            } => (n_rot, sliding_window, rope_base, head_gate),
+            _ => panic!("not an attention layer"),
+        })
+        .collect();
+    let (swa, global) = ((HD, 8, 10000.0, true), (HD / 4, 0, 5000000.0, true));
+    assert_eq!(layers, [swa, swa, global, swa]);
+    let a = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    let b = logits_batched(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    assert!(a.iter().all(|v| v.is_finite()));
+    let err = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
+    assert!(err < 1e-5, "spark CPU batched != per-token (err={err})");
+    #[cfg(any(feature = "vulkan", feature = "hip"))]
+    verify_vk_and_hip("spark", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
 }

@@ -17,8 +17,9 @@ void main() {
     for (uint i = tid; i < pc.n_entries; i += 512u) {
         uint e = min(ids[i], pc.n_groups - 1u);
         uint j = atomicAdd(cnt[e], 1u);
-        list[pc.n_groups + e * pc.cap + j] = i;
+        // An expert gets at most `cap` entries unless a token routed to it twice (broken logits).
+        if (j < pc.cap) list[pc.n_groups + e * pc.cap + j] = i;
     }
     barrier();
-    if (tid < pc.n_groups) list[tid] = cnt[tid];
+    if (tid < pc.n_groups) list[tid] = min(cnt[tid], pc.cap);
 }

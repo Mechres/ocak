@@ -82,15 +82,9 @@ fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, HipError> {
 impl Hiprtc {
     pub fn load() -> Result<Self, HipError> {
         let mut found = None;
-        for cand in [
-            "libhiprtc.so.7",
-            "libhiprtc.so.6",
-            "libhiprtc.so",
-            "/opt/rocm/lib/libhiprtc.so.7",
-            "/opt/rocm/lib/libhiprtc.so.6",
-            "/opt/rocm/lib/libhiprtc.so",
-        ] {
-            if let Ok(lib) = unsafe { Library::new(cand) } {
+        for cand in crate::libpath::candidates(&["hiprtc"]) {
+            crate::libpath::prepare(&cand);
+            if let Ok(lib) = unsafe { Library::new(&cand) } {
                 found = Some(lib);
                 break;
             }

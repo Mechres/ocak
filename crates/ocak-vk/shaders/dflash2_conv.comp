@@ -1,0 +1,35 @@
+#version 460
+// DFlash-2 dynamic depthwise convolution across a noise block of `n_tokens` tokens.
+// Matches llama.cpp `build_dflash2_conv`:
+//   y[t, c] = sum_{tap=0..kernel_size, tap<=t} (base[side, tap, c] + dyn[t, side, tap, c / group_size]) * x[t - tap, c]
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Dyn { float dyn[]; };
+layout(set = 0, binding = 2) readonly buffer Base { float base[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden_size;
+    uint n_tokens;
+    uint kernel_size;
+    uint group_size;
+    uint n_groups;
+    uint side;
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (c >= pc.hidden_size || t >= pc.n_tokens) return;
+    uint g = c / pc.group_size;
+    float acc = 0.0;
+    for (uint tap = 0u; tap < pc.kernel_size; tap++) {
+        if (t >= tap) {
+            float w = base[(pc.side * pc.kernel_size + tap) * pc.hidden_size + c]
+                    + dyn[((t * 2u + pc.side) * pc.kernel_size + tap) * pc.n_groups + g];
+            acc += w * x[(t - tap) * pc.hidden_size + c];
+        }
+    }
+    y[t * pc.hidden_size + c] = acc;
+}

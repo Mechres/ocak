@@ -506,6 +506,7 @@ macro_rules! dispatch_row {
             | GgmlType::IQ1M
             | GgmlType::IQ4NL
             | GgmlType::IQ4XS
+            | GgmlType::MXFP4
             | GgmlType::NVFP4
             | GgmlType::PTQ1_0 => dot_iq_generic($ty, $w, $x),
             t => panic!("cpu gemv: unsupported type {}", t.name()),
@@ -548,6 +549,7 @@ pub fn supported(ty: GgmlType) -> bool {
             | GgmlType::IQ1M
             | GgmlType::IQ4NL
             | GgmlType::IQ4XS
+            | GgmlType::MXFP4
             | GgmlType::NVFP4
             | GgmlType::PTQ1_0
     )
@@ -768,6 +770,10 @@ mod tests {
                     blk[48 + 2 * s..50 + 2 * s].copy_from_slice(&(lo | hi).to_le_bytes());
                 }
             }
+        } else if matches!(ty, GgmlType::MXFP4) {
+            for blk in v.chunks_exact_mut(bb) {
+                blk[0] = 120 + ((rng.next() as u8) & 15);
+            }
         } else if matches!(ty, GgmlType::NVFP4) {
             for blk in v.chunks_exact_mut(bb) {
                 for s in 0..4 {
@@ -810,6 +816,7 @@ mod tests {
             GgmlType::IQ1M,
             GgmlType::IQ4NL,
             GgmlType::IQ4XS,
+            GgmlType::MXFP4,
             GgmlType::NVFP4,
         ] {
             let (k, m) = (512usize, 37usize);
@@ -853,6 +860,7 @@ mod tests {
             GgmlType::IQ3S,
             GgmlType::Q4_1,
             GgmlType::Q5_1,
+            GgmlType::MXFP4,
             GgmlType::NVFP4,
             GgmlType::PTQ1_0,
             GgmlType::IQ1S,

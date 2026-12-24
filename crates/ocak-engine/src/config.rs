@@ -204,6 +204,8 @@ pub struct ModelConfig {
     pub layer_out_scale: Vec<f32>,
     /// Gated GELU (tanh) instead of SwiGLU in the FFN (Gemma).
     pub act_gelu: bool,
+    /// With `act_gelu`: the exact (erf) GELU instead of the tanh form (Spark X2.5).
+    pub gelu_erf: bool,
     /// Input embeddings are multiplied by this (Gemma: sqrt(n_embd)); 1.0 elsewhere. Not applied to the tied head.
     pub embd_scale: f32,
     /// Unweighted RMS norm (eps `eps`) on the input embeddings, after `embd_scale` (Muse Glimmer).
@@ -299,6 +301,69 @@ impl ModelConfig {
         Self::from_gguf(g).is_ok()
     }
 
+    /// Refuses sizes that no tensor of the file can back: they become buffer sizes, and an allocation of terabytes
+    /// aborts the process. Deliberately loose (anything up to 2^20 passes), so that unusual but working models are never
+    /// turned away; tensors that do not match the metadata are caught where they are used. A RoPE width above the head
+    /// width is cut to it instead.
+    fn check_sizes(&mut self, g: &GgufFile) -> Result<(), EngineError> {
+        let widest = g.tensors.iter().flat_map(|t| t.ne).max().unwrap_or(0) as usize;
+        let cap = widest.max(1 << 20);
+        let mut sizes = vec![
+            ("embedding length", Some(self.n_embd)),
+            ("feed-forward length", Some(self.n_ff)),
+            ("head size", self.n_head.checked_mul(self.head_dim)),
+            ("KV head size", self.n_head_kv.checked_mul(self.head_dim)),
+            ("per-layer embedding length", Some(self.per_layer_dim)),
+            ("deepstack layer count", Some(self.n_deepstack)),
+        ];
+        if let Some(m) = &self.moe {
+            sizes.push(("expert feed-forward length", m.n_used.checked_mul(m.n_ff_exp)));
+            sizes.push(("shared expert feed-forward length", Some(m.n_ff_shexp)));
+        }
+        for k in &self.layer_kinds {
+            match *k {
+                LayerKind::FullAttn {
+                    n_head_kv,
+                    head_dim,
+                    n_head,
+                    ..
+                } => sizes.push(("head size", n_head.max(n_head_kv).checked_mul(head_dim))),
+                LayerKind::ShortConv { l_cache } => sizes.push(("conv length", Some(l_cache))),
+                LayerKind::DeltaNet {
+                    n_k_heads,
+                    n_v_heads,
+                    state_dim,
+                    k_conv,
+                } => {
+                    sizes.push(("state size", n_k_heads.max(n_v_heads).checked_mul(state_dim)));
+                    sizes.push(("conv length", Some(k_conv)));
+                }
+            }
+        }
+        for (what, n) in sizes {
+            if n.is_none_or(|n| n > cap) {
+                return Err(EngineError::Unsupported(format!(
+                    "{}: {what} {} is larger than any tensor in the file",
+                    self.arch,
+                    n.map_or("overflow".into(), |n| n.to_string())
+                )));
+            }
+        }
+        if self.n_rot > self.head_dim {
+            eprintln!(
+                "ocak: rope.dimension_count {} is above the head width, using {}",
+                self.n_rot, self.head_dim
+            );
+            self.n_rot = self.head_dim;
+        }
+        for k in &mut self.layer_kinds {
+            if let LayerKind::FullAttn { head_dim, n_rot, .. } = k {
+                *n_rot = (*n_rot).min(*head_dim);
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_gguf(g: &GgufFile) -> Result<Self, EngineError> {
         let arch = g
             .architecture()
@@ -312,6 +377,12 @@ impl ModelConfig {
         };
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
         let block_count = req("block_count")? as usize;
+        if block_count > g.tensors.len() {
+            return Err(EngineError::Unsupported(format!(
+                "{arch}.block_count is {block_count}, but the file has {} tensors",
+                g.tensors.len()
+            )));
+        }
         let nextn = g.arch_u64("nextn_predict_layers").unwrap_or(0) as usize;
         let n_layer_phys = block_count.saturating_sub(nextn);
         let num_loops = if spec.looped {
@@ -320,6 +391,9 @@ impl ModelConfig {
             1
         };
         let n_layer = n_layer_phys.saturating_mul(num_loops);
+        if n_layer > 1 << 16 {
+            return Err(EngineError::Unsupported(format!("{arch}.num_loops {num_loops}")));
+        }
         let skip_loop_final_norm = spec.looped && g.get_bool(&format!("{arch}.skip_loop_final_norm")).unwrap_or(false);
         let n_head = g
             .arch_u64("attention.head_count")
@@ -363,7 +437,12 @@ impl ModelConfig {
         let (rope_yarn_factors, rope_yarn_mscale) = if rope_scaling_type == Some("yarn") && !spec.allows_custom_rope_scaling {
             let factor = g.arch_f64("rope.scaling.factor").map(|v| v as f32).unwrap_or(1.0);
             if (factor - 1.0).abs() > 1e-6 && factor > 0.0 {
-                let n_rot_y = g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
+                let n_rot_y = g
+                    .arch_u64("rope.dimension_count")
+                    .map(|v| v as usize)
+                    .unwrap_or(head_dim)
+                    .min(head_dim)
+                    .min(1 << 20);
                 let n_ctx_orig = g
                     .arch_u64("rope.scaling.original_context_length")
                     .or_else(|| g.arch_u64("context_length"))
@@ -385,8 +464,12 @@ impl ModelConfig {
                     };
                 let corr_dim =
                     |rot: f32| (n_rot_y as f32) * (n_ctx_orig / (rot * 2.0 * std::f32::consts::PI)).ln() / (2.0 * rope_base_main.ln());
-                let low = corr_dim(beta_fast).floor().max(0.0);
-                let high = corr_dim(beta_slow).ceil().min((n_rot_y.saturating_sub(1)) as f32);
+                // gpt-oss was trained with the unrounded range (`truncate: false`), which GGUF files don't record.
+                let (low, high) = match arch.as_str() {
+                    "gpt-oss" => (corr_dim(beta_fast), corr_dim(beta_slow)),
+                    _ => (corr_dim(beta_fast).floor(), corr_dim(beta_slow).ceil()),
+                };
+                let (low, high) = (low.max(0.0), high.min((n_rot_y.saturating_sub(1)) as f32));
                 let inv_range = 1.0 / (high - low).max(0.001);
                 let freq_scale = 1.0 / factor;
                 let factors: Vec<f32> = (0..(n_rot_y / 2).max(1))
@@ -546,6 +629,8 @@ impl ModelConfig {
                 }
                 let period = if arch == "gemma2" {
                     2
+                } else if arch == "gpt-oss" {
+                    g.arch_u64("attention.sliding_window_pattern").unwrap_or(2) as usize
                 } else {
                     g.arch_u64("attention.sliding_window_pattern").unwrap_or(6) as usize
                 };
@@ -562,6 +647,7 @@ impl ModelConfig {
                 }
                 n_head_kv_max = kv_scalar;
                 let n_rot_main = g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
+                let n_rot_swa = g.arch_u64("rope.dimension_count_swa").map(|v| v as usize).unwrap_or(n_rot_main);
                 for i in 0..n_layer {
                     let is_swa = match pat {
                         Some(a) => a[i] != 0,
@@ -571,15 +657,22 @@ impl ModelConfig {
                         n_head_kv: kv_scalar,
                         head_dim,
                         n_head,
-                        n_rot: if !is_swa && spec.nope_global { 0 } else { n_rot_main },
+                        n_rot: if is_swa {
+                            n_rot_swa
+                        } else if spec.nope_global {
+                            0
+                        } else {
+                            n_rot_main
+                        },
                         writes_kv: true,
                         gated_q: false,
                         qk_norm: g.tensor(&format!("blk.{i}.attn_q_norm.weight")).is_some(),
                         kv_layer_idx: i,
                         sliding_window: if is_swa { swa_win } else { 0 },
                         rope_base: if is_swa { base_swa } else { rope_base_main },
-                        use_rope_factors: !is_swa && rope_linear_factor != 1.0,
-                        head_gate: false,
+                        // Gemma's linear scaling is for the global layers only; YaRN (gpt-oss) applies to all of them.
+                        use_rope_factors: rope_yarn_factors.is_some() || (!is_swa && rope_linear_factor != 1.0),
+                        head_gate: spec.attn_gate == AttnGateStyle::HeadScalar && g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
                         attn_gate: spec.attn_gate == AttnGateStyle::ElemProj && g.tensor(&format!("blk.{i}.attn_gate.weight")).is_some(),
                     });
                 }
@@ -724,7 +817,7 @@ impl ModelConfig {
             None
         };
         let hadamard = PrismHadamardConfig::from_gguf(g)?;
-        let cfg = ModelConfig {
+        let mut cfg = ModelConfig {
             n_layer,
             n_layer_phys,
             skip_loop_final_norm,
@@ -794,6 +887,7 @@ impl ModelConfig {
                 Vec::new()
             },
             act_gelu: spec.act_gelu,
+            gelu_erf: spec.gelu_erf,
             embd_scale: if spec.scale_embd_sqrt { (n_embd as f32).sqrt() } else { 1.0 },
             embd_norm: spec.embd_rms_norm,
             post_eps: if spec.post_norm_eps > 0.0 {
@@ -828,6 +922,7 @@ impl ModelConfig {
             arch,
         };
 
+        cfg.check_sizes(g)?;
         if !spec.allows_custom_rope_scaling
             && cfg.rope_linear_factor == 1.0
             && cfg.rope_yarn_factors.is_none()

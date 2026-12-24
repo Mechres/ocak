@@ -2,6 +2,7 @@
 name = "ocak-kv"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 rustc-hash.workspace = true

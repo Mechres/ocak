@@ -36,12 +36,12 @@ for m in "${MODELS[@]}"; do
       p=${PROMPTS[$i]}
       tag="$m [$b] prompt $i"
       sleep "${OCAK_RUN_GAP:-6}" # let the previous process's VRAM go back to the free pool
-      if ! "$OCAK" run --model "$DIR/$m" --backend "$b" --prompt "$p" --max-tokens $TOKENS \
+      if ! "$OCAK" run --raw --model "$DIR/$m" --backend "$b" --prompt "$p" --max-tokens $TOKENS \
           > "$tmp/on.txt" 2> "$tmp/on.err"; then
         echo "FAIL $tag: MTP-on run errored"; tail -5 "$tmp/on.err"; fail=1; continue
       fi
       sleep "${OCAK_RUN_GAP:-6}"
-      if ! OCAK_DISABLE_MTP=1 "$OCAK" run --model "$DIR/$m" --backend "$b" --prompt "$p" --max-tokens $TOKENS \
+      if ! OCAK_DISABLE_MTP=1 "$OCAK" run --raw --model "$DIR/$m" --backend "$b" --prompt "$p" --max-tokens $TOKENS \
           > "$tmp/off.txt" 2> "$tmp/off.err"; then
         echo "FAIL $tag: MTP-off run errored"; tail -5 "$tmp/off.err"; fail=1; continue
       fi

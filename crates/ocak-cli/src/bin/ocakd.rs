@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "ocakd", about = "Ocak ground-up LLM server daemon")]
+#[command(name = "ocakd", version, about = "Ocak ground-up LLM server daemon")]
 struct Args {
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -35,7 +35,7 @@ struct Args {
     gpu: Option<String>,
     #[arg(long, env = "OCAK_API_KEY")]
     api_key: Option<String>,
-    /// Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4: decoder + vision mmproj) with the native engine and image input; `false` keeps them on the llama-server bridge
+    /// Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer: decoder + vision mmproj) with the native engine and image input; `false` keeps them on the llama-server bridge
     #[arg(long, env = "OCAK_NATIVE_VISION", default_value_t = true, action = clap::ArgAction::Set)]
     native_vision: bool,
     /// Most decoder tokens one image may take (larger images are scaled down)
@@ -56,6 +56,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(gpu) = args.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         std::env::set_var("OCAK_GPU", gpu);
     }
+    ocak_engine::configure_apu_defaults();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

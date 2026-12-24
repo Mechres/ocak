@@ -10,7 +10,20 @@ layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
 // MTP verification: the history after each token t < snap_n is also written to snap slot t
 // (rollback points), slot stride channels * (k_conv - 1) floats.
 layout(set = 0, binding = 4) writeonly buffer SNAP { float snap[]; };
-layout(push_constant) uniform PC { uint channels; uint k_conv; uint batch; uint snap_n; } pc;
+layout(push_constant) uniform PC { uint channels; uint k_conv; uint batch; uint snap_n; uint row0;
+#ifdef SECTION
+    // `x` holds only `channels` of the `all` channels of w, st and o, from `ch0` on.
+    uint ch0; uint all;
+#endif
+} pc;
+// Channel in w, st and o, and the channels of a row of o.
+#ifdef SECTION
+#define CH (pc.ch0 + ch)
+#define STRIDE pc.all
+#else
+#define CH ch
+#define STRIDE pc.channels
+#endif
 void main() {
     uint ch = gl_GlobalInvocationID.x;
     if (ch >= pc.channels) return;
@@ -19,19 +32,19 @@ void main() {
 #else
     uint d_conv = pc.k_conv - 1u;
 #endif
-    uint sb = ch * d_conv;
-    uint wb = ch * pc.k_conv;
+    uint sb = CH * d_conv;
+    uint wb = CH * pc.k_conv;
     float h[MAXD];
     float w[MAXD + 1u];
     for (uint t = 0u; t < MAXD; t++) h[t] = (t < d_conv) ? st[sb + t] : 0.0;
     for (uint t = 0u; t <= MAXD; t++) w[t] = (t <= d_conv) ? cw[wb + t] : 0.0;
     for (uint ti = 0u; ti < pc.batch; ti++) {
-        float xv = x[ti * pc.channels + ch];
+        float xv = x[(pc.row0 + ti) * pc.channels + ch];
         float acc = xv * w[d_conv];
         for (uint t = 0u; t < MAXD; t++) if (t < d_conv) acc += h[t] * w[t];
         for (uint t = 0u; t + 1u < MAXD; t++) if (t + 1u < d_conv) h[t] = h[t + 1u];
         for (uint t = 0u; t < MAXD; t++) if (t == d_conv - 1u) h[t] = xv;
-        o[ti * pc.channels + ch] = acc / (1.0 + exp(-acc));
+        o[(pc.row0 + ti) * STRIDE + CH] = acc / (1.0 + exp(-acc));
         if (ti < pc.snap_n)
             for (uint t = 0u; t < MAXD; t++) if (t < d_conv) snap[ti * pc.channels * d_conv + sb + t] = h[t];
     }

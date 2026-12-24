@@ -13,7 +13,7 @@
 #define SCALE16
 #endif
 // Formats with a per-block min (weights d * q - m); the others skip the min fix-up.
-#if defined(Q4_K) || defined(Q5_K) || defined(Q2_K)
+#if defined(Q4_K) || defined(Q5_K) || defined(Q2_K) || defined(Q5_1)
 #define HAS_MIN
 #endif
 // Q2_K: one weight scale per 32 (sub-scales folded into the integers) but a min per 16.

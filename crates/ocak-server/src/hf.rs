@@ -224,8 +224,11 @@ pub(crate) fn files(st: &AppState, repo: &str) -> Result<Value, String> {
             }));
             continue;
         }
-        let kind = if name.to_lowercase().starts_with("mmproj") {
+        let lower = name.to_lowercase();
+        let kind = if lower.starts_with("mmproj") {
             "mmproj"
+        } else if lower.contains("dflash") {
+            "dflash"
         } else {
             "model"
         };
@@ -320,18 +323,128 @@ pub(crate) struct Downloads {
     next: AtomicU64,
     /// One download at a time: the others wait here.
     slot: Mutex<()>,
+    /// Model headers read for `fit`, newest last: (repository, file and its digest) -> header.
+    headers: Mutex<Vec<(String, Arc<ocak_gguf::GgufFile>)>>,
+}
+
+/// Headers kept in memory (a parsed tokenizer takes tens of MB).
+const HEADER_CACHE: usize = 3;
+
+/// The file name without its quantization, to tell quantizations of one model from different models in a repository.
+fn model_stem(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = match ocak_gguf::split_name(Path::new(name)) {
+        Some((prefix, _, _)) => prefix,
+        None => name.trim_end_matches(".gguf").to_string(),
+    };
+    let up = stem.to_ascii_uppercase();
+    match quant_of(name) {
+        q if q.is_empty() => up,
+        q => up.replace(&q, "").trim_matches(['-', '.', '_']).to_string(),
+    }
+}
+
+/// Reads the header of a model from Hugging Face, all its parts, without the weights.
+fn header(parts: &[(String, u64, Option<String>)], repo: &str) -> Result<ocak_gguf::GgufFile, String> {
+    let mut out = Vec::new();
+    for (path, size, _) in parts {
+        let url = format!(
+            "{HF}/{repo}/resolve/main/{}",
+            path.split('/').map(enc).collect::<Vec<_>>().join("/")
+        );
+        let mut resp = get(&url, Some(Duration::from_secs(60)))?;
+        let name = path.rsplit('/').next().unwrap_or(path);
+        // Dropping the response closes the connection: only the header is transferred.
+        out.push(ocak_gguf::read_header(name, *size, &mut resp.body_mut().as_reader()).map_err(|e| format!("{name}: {e}"))?);
+    }
+    ocak_gguf::GgufFile::from_headers(out).map_err(|e| e.to_string())
+}
+
+/// How each model file of a repository would load here with `ctx` tokens of context. One file's header is read
+/// (`exact`); the other quantizations of the same model are estimated from it by size. Files of other models are left
+/// out.
+pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit::FreeMem) -> Result<Value, String> {
+    if !valid_repo(repo) {
+        return Err("invalid repository name".into());
+    }
+    type Parts = Vec<(String, u64, Option<String>)>;
+    let tree = tree(repo)?;
+    let models: Vec<Parts> = tree
+        .iter()
+        .filter_map(|f| {
+            let name = f.0.rsplit('/').next().unwrap_or(&f.0);
+            let lower = name.to_lowercase();
+            if lower.contains("dflash") || ["mmproj", "mtp-"].iter().any(|p| lower.starts_with(p)) {
+                return None;
+            }
+            match ocak_gguf::split_name(Path::new(name)) {
+                Some((_, 1, _)) => split_group(&tree, &f.0),
+                Some(_) => None,
+                None => Some(vec![f.clone()]),
+            }
+        })
+        .collect();
+    let size = |p: &Parts| p.iter().map(|x| x.1).sum::<u64>();
+    // The most used quantization, else the middle size: the estimates for the others start from it.
+    let mut by_size: Vec<&Parts> = models.iter().collect();
+    by_size.sort_by_key(|p| size(p));
+    let Some(reference) = by_size
+        .iter()
+        .find(|p| quant_of(&p[0].0) == "Q4_K_M")
+        .or_else(|| by_size.get(by_size.len() / 2))
+        .copied()
+    else {
+        return Ok(json!({ "repo": repo, "files": [] }));
+    };
+    let key = format!("{repo}/{}@{}", reference[0].0, reference[0].2.as_deref().unwrap_or(""));
+    let cached = st
+        .downloads
+        .headers
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|h| h.0 == key)
+        .map(|h| h.1.clone());
+    let head = match cached {
+        Some(h) => h,
+        None => {
+            let h = Arc::new(header(reference, repo)?);
+            let mut c = st.downloads.headers.lock().unwrap();
+            c.retain(|x| x.0 != key);
+            c.push((key, h.clone()));
+            let extra = c.len().saturating_sub(HEADER_CACHE);
+            c.drain(..extra);
+            h
+        }
+    };
+    let stem = model_stem(&reference[0].0);
+    let mut out = Vec::new();
+    for m in models.iter().filter(|m| model_stem(&m[0].0) == stem) {
+        let exact = m[0].0 == reference[0].0;
+        let report = if exact {
+            ocak_engine::fit::assess(&head, st.cfg.backend, ctx, free)
+        } else {
+            let g = head.scaled(size(m)).map_err(|e| e.to_string())?;
+            ocak_engine::fit::assess(&g, st.cfg.backend, ctx, free)
+        };
+        out.push(match report {
+            Ok(r) => json!({ "path": m[0].0, "exact": exact, "fit": r }),
+            Err(e) => json!({ "path": m[0].0, "exact": exact, "error": e.to_string() }),
+        });
+    }
+    Ok(json!({ "repo": repo, "ctx": ctx, "files": out }))
 }
 
 /// Free bytes on the file system holding `dir` (an existing ancestor). Unix only; elsewhere the space check is skipped
 /// (a full disk still fails the download with a write error).
 #[cfg(not(unix))]
-fn free_bytes(_dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 
 /// Free bytes on the file system holding `dir` (an existing ancestor).
 #[cfg(unix)]
-fn free_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     let mut p = dir;
     while !p.exists() {
         p = p.parent()?;
@@ -455,7 +568,7 @@ fn launch(st: &Arc<AppState>, repo: &str, files: Vec<JobFile>) -> Result<Value, 
 
 /// The catalog id a downloaded file will have: its name without `.gguf`, and for a part of a split model the name
 /// without the `-00001-of-0000N` suffix.
-fn model_id(name: &str) -> String {
+pub(crate) fn model_id(name: &str) -> String {
     match ocak_gguf::split_name(Path::new(name)) {
         Some((prefix, _, count)) if count > 1 => prefix,
         _ => name.trim_end_matches(".gguf").to_string(),
@@ -661,6 +774,10 @@ fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
             return Err(format!("{}: checksum mismatch, the file was discarded", f.name));
         }
     }
+    // On disk before it gets its name, so a power loss cannot leave a damaged file that looks complete.
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&part) {
+        let _ = file.sync_all();
+    }
     *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Running;
     std::fs::rename(&part, &f.dest).map_err(|e| format!("rename failed: {e}"))?;
     Ok(())
@@ -851,6 +968,14 @@ pub(crate) fn restore(st: &AppState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_stem_groups_quantizations_of_one_model() {
+        let s = super::model_stem;
+        assert_eq!(s("Qwen3-4B-Q4_K_M.gguf"), s("sub/Qwen3-4B-UD-IQ2_XXS.gguf"));
+        assert_eq!(s("Qwen3-4B-Q4_K_M.gguf"), s("BF16/Qwen3-4B-BF16-00001-of-00002.gguf"));
+        assert_ne!(s("Qwen3-4B-Q4_K_M.gguf"), s("Qwen3-8B-Q4_K_M.gguf"));
+    }
+
     use super::*;
 
     #[test]

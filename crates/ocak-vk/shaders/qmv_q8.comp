@@ -10,7 +10,7 @@
 // (dequant_i8.glsl) and applies them to every token with two dotPacked4x8EXT, so the per-weight
 // work is a few integer ops instead of a float conversion and FMA per weight per token.
 // Compiled once per weight format with -D<TYPE> (see build.rs).
-#if defined(Q4_K) || defined(Q5_K) || defined(Q2_K)
+#if defined(Q4_K) || defined(Q5_K) || defined(Q2_K) || defined(Q5_1)
 #define HAS_MIN
 #endif
 #define MAXB 8u
@@ -22,7 +22,7 @@
 #define TBL_HI 12688u
 #elif defined(IQ2_XS)
 #define TBL_LO 0u
-#define TBL_HI 1920u
+#define TBL_HI 1024u
 #elif defined(IQ2_XXS)
 #define TBL_LO 1792u
 #define TBL_HI 2448u

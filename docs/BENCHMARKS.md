@@ -22,6 +22,7 @@ differences under ~5% as run-to-run clock/thermal noise.
 | LFM3-1.7B-AD Q6_K | `lfm3` | 1.48 GiB | 4746 | 194 | |
 | Qwen3-1.7B Q4_K_M | `qwen3` | 1.03 GiB | 4563 | 226 | |
 | Qwen3-VL-2B Q4_K_M | `qwen3vl` | 1.03 GiB | 4547 | 227 | |
+| LFM2.5-8B-A1B Q4_K_M (2026-12-24) | `lfm2moe` (MoE) | 4.80 GiB | 4125 | 263 | |
 | MiniCPM5-2B Q4_K_M | `llama` | 1.45 GiB | 3273 | 182 | |
 | LFM2.5-2.6B Q4_K_M | `lfm2` | 1.56 GiB | 3167 | 184 | |
 | Gemma 4 E2B Q4_K_M | `gemma4` | 2.89 GiB | 2721 | 144 | |
@@ -29,7 +30,9 @@ differences under ~5% as run-to-run clock/thermal noise.
 | Qwen3-VL-4B Q4_K_M | `qwen3vl` | 2.33 GiB | 2265 | 113 | |
 | Qwen3-4B Q4_K_M | `qwen3` | 2.33 GiB | 2250 | 113 | |
 | Qwen3.5-4B Q4_K_M | `qwen35` | 2.55 GiB | 2240 | 106 | |
+| Sharp-Spark-X2.5-4B Q4_K_XL (2026-12-24) | `spark2_5` | 2.49 GiB | 2005 | 107 | |
 | Gemma 4 E4B Q4_K_M | `gemma4` | 4.64 GiB | 1744 | 89 | |
+| LFM2.5-24B-A2B Q4_K_M (2026-12-24, experts in VRAM + host; 112-142 in chat answers) | `lfm2moe` (MoE) | 13.53 GiB | 1245 | 150 | |
 | Nanbeige4.3-3B Q4_K_M | `nanbeige` (22x2 looped) | 2.60 GiB | 1211 | 67 | |
 | Qwopus3.5-9B Q4_K_M | `qwen35` | 5.24 GiB | 1158 | 63 | |
 | Qwen3-VL-8B Q4_K_M | `qwen3vl` | 4.68 GiB | 1135 | 67 | |
@@ -45,7 +48,10 @@ differences under ~5% as run-to-run clock/thermal noise.
 
 Qwen4-35B-A3B `UD-IQ4_XS` reaches up to **531k tokens** of Q8 KV context on this 12 GB card (raw
 indexer keys in GTT, `OCAK_QWEN4_RAW_GTT=1` by default); after an 11k-token prompt it decodes at
-about 58 tok/s, and at 131k context (`OCAK_QWEN4_GROW=0`) at ~70 tok/s.
+about 58 tok/s, and at 131k context (`OCAK_QWEN4_GROW=0`) at ~70 tok/s. Newer builds (v0.15+) also
+improved Qwen4 prefill to **784 tok/s** and added `nemotron_h_moe` (Cascade-3 30B, Bolt 74B),
+`nemochonk` (95B), `gpt-oss` (20B), `deepseek2` (GLM-4.7-Flash), and `muse-glimmer` (30B) — see
+the [README performance table](../README.md#performance) for those numbers.
 
 Qwen3-ASR-1.7B transcribes a short clip in about 1.5 s end to end.
 
@@ -77,7 +83,8 @@ Qwen3-ASR-1.7B transcribes a short clip in about 1.5 s end to end.
 | Ternary-Bonsai-2.5-27B PTQ1_0 | 301 | 26 | 100% |
 
 Note: Models whose weights exceed free VRAM on HIP (`Ornith-1.5-9B`, `Qwen3.8-27B`, `RVN-IQ2_S`)
-or architectures without a HIP path yet (`qwen4exp`) automatically fall back to Vulkan.
+or architectures without a HIP path yet automatically fall back to Vulkan (`qwen4exp` gained an
+initial native HIP executor after this snapshot; see issue #12 for status).
 Vulkan is faster for most models and remains the default; HIP is faster for short prompts on some
 dense models (and for `MiniCPM5-15B-A2.5B` when Vulkan spills experts).
 
@@ -112,5 +119,5 @@ ci/gpu_check.sh --bench                                      # compare with ci/b
 
 The first model of a run starts on a cold GPU clock and can read lower; benchmark one model at a
 time (`--filter`) or repeat. Close other GPU users. For long contexts use
-`ocak run --max-ctx 8192 --prompt "$(cat long.txt)"`, since `ocak bench` uses a 2048-token
+`ocak run --raw --max-ctx 8192 --prompt-file long.txt`, since `ocak bench` uses a 2048-token
 context.

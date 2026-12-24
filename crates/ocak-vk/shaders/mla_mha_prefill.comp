@@ -1,30 +1,43 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
+#ifdef FDOT2
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 // fp16 x fp16 dot with fp32 accumulate (VK_VALVE_shader_mixed_float_dot_product).
 spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
 float fdot2mix(f16vec2 a, f16vec2 b, float c);
+#endif
 // Unabsorbed MLA prefill attention (latent 512, rope 64, nope 128, value 128): plain multi-head attention over keys
 // decompressed per head for a key range [k_lo, k_lo + k_n) (K nope = wk_b^T latent, V = wv_b latent, f32 rows of
 // n_heads * 128) plus the shared roped key part from the latent cache. A score costs 192 dims and a value 128 instead
 // of the absorbed kernel's 576 + 512. Long prompts run several key ranges in order: the online-softmax state (running
 // max and sum in `ml`, unnormalized output in `o`) carries from one range to the next; the last range normalizes.
-// Workgroup (head, R-token block), QREG layout as attention_prefill.comp: the LR lanes of a row pair hold the two
-// rows' queries in registers and split K pairs and output dims; every key's partial dots are summed across them.
+// Workgroup (head, R-token block), QREG layout as attention_prefill.comp: the LR lanes of a cluster hold the queries of
+// the same RPL rows in registers and split K pairs and output dims; every key's partial dots are summed across them.
 #ifndef R
 #define R 64u
 #endif
 #ifndef LR
 #define LR 8u
 #endif
+// Query rows per lane: every shared read feeds this many rows; the LR lanes of a cluster split the dims.
+#ifndef RPL
+#define RPL 1u
+#endif
 #ifndef BK
 #define BK 16u
 #endif
-#define NT (R * LR / 2u)
-#define KHP 96u            // packed K pairs per head row: 64 nope (decompressed), then 32 rope (cache)
-#define NOPEP 64u
-#define VHP 64u            // packed V pairs per head row
+#ifndef NOPE_DIM
+#define NOPE_DIM 128u
+#endif
+#ifndef VAL_DIM
+#define VAL_DIM 128u
+#endif
+#define K_DIM (NOPE_DIM + 64u)
+#define NT (R * LR / RPL)
+#define KHP (K_DIM / 2u)       // packed K pairs per head row: NOPEP nope (decompressed), then 32 rope (cache)
+#define NOPEP (NOPE_DIM / 2u)
+#define VHP (VAL_DIM / 2u)     // packed V pairs per head row
 #define HS (KHP + 1u)      // padded shared K row
 #define QPL (KHP / LR)
 #define DP2 (VHP / LR)
@@ -48,8 +61,12 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared uint ks[BK * HS];
-// V staged as key pairs: vt[kp * 128 + d] = (v[2 kp][d], v[2 kp + 1][d]): one fp16 dot per two keys and dim.
-shared f16vec2 vt[(BK / 2u) * 128u];
+// V staged as key pairs: vt[kp * VAL_DIM + d] = (v[2 kp][d], v[2 kp + 1][d]): one fp16 dot per two keys and dim.
+#ifdef FDOT2
+shared f16vec2 vt[(BK / 2u) * VAL_DIM];
+#else
+shared uint vs[BK * VHP];
+#endif
 
 void main() {
     uint h = gl_WorkGroupID.x;
@@ -58,12 +75,14 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint rp = tid / LR;
     uint sub = tid % LR;
-    uint tok_a = q0 + 2u * rp;
-    uint tok_b = tok_a + 1u;
-    bool valid_a = tok_a < pc.n_tok;
-    bool valid_b = tok_b < pc.n_tok;
-    uint qpos_a = pc.pos0 + tok_a;
-    uint qpos_b = pc.pos0 + tok_b;
+    uint tok[RPL];
+    bool valid[RPL];
+    uint qpos[RPL];
+    for (uint r = 0u; r < RPL; r++) {
+        tok[r] = q0 + RPL * rp + r;
+        valid[r] = tok[r] < pc.n_tok;
+        qpos[r] = pc.pos0 + tok[r];
+    }
     uint ntq = min(R, pc.n_tok - q0);
     uint k_end = min(pc.k_lo + pc.k_n, pc.pos0 + q0 + ntq);   // exclusive; the block's last query sees key pos0+q0+ntq-1
     bool first = (pc.flags & 1u) != 0u;
@@ -71,35 +90,27 @@ void main() {
     // A block whose queries all precede the range has nothing to add (ranges run in order, the first holds key 0).
     if (!last && k_end <= pc.k_lo) return;
 
-    uint qa[QPL];
-    uint qb[QPL];
-    {
-        uint ba = (tok_a * nh + h) * 192u;
-        uint bb = (tok_b * nh + h) * 192u;
+    uint q[RPL * QPL];
+    float m[RPL];
+    float l[RPL];
+    vec2 acc[RPL * DP2];
+    for (uint r = 0u; r < RPL; r++) {
+        uint row = tok[r] * nh + h;
         for (uint i = 0u; i < QPL; i++) {
-            uint e = 2u * (sub + LR * i);
-            qa[i] = valid_a ? packHalf2x16(vec2(qf[ba + e], qf[ba + e + 1u]) * pc.kq_scale) : 0u;
-            qb[i] = valid_b ? packHalf2x16(vec2(qf[bb + e], qf[bb + e + 1u]) * pc.kq_scale) : 0u;
+            uint e = row * K_DIM + 2u * (sub + LR * i);
+            q[r * QPL + i] = valid[r] ? packHalf2x16(vec2(qf[e], qf[e + 1u]) * pc.kq_scale) : 0u;
         }
+        bool resume = !first && valid[r];
+        for (uint j = 0u; j < DP2; j++) acc[r * DP2 + j] = resume ? o[row * VHP + sub + LR * j] : vec2(0.0);
+        vec2 st = resume ? ml[row] : vec2(-1e30, 0.0);
+        m[r] = st.x;
+        l[r] = st.y;
     }
 
-    float ma = -1e30, mb = -1e30;
-    float la = 0.0, lb = 0.0;
-    vec2 acca[DP2];
-    vec2 accb[DP2];
-    uint sa_ = (tok_a * nh + h);
-    uint sb_ = (tok_b * nh + h);
-    for (uint j = 0u; j < DP2; j++) {
-        acca[j] = (!first && valid_a) ? o[sa_ * VHP + sub + LR * j] : vec2(0.0);
-        accb[j] = (!first && valid_b) ? o[sb_ * VHP + sub + LR * j] : vec2(0.0);
-    }
-    if (!first) {
-        if (valid_a) { vec2 s = ml[sa_]; ma = s.x; la = s.y; }
-        if (valid_b) { vec2 s = ml[sb_]; mb = s.x; lb = s.y; }
-    }
-
-    uint rowd = nh * VHP;   // vec2 per decompressed key row
-    uint hd0 = h * VHP;
+    uint rowk = nh * NOPEP; // vec2 per decompressed K nope row
+    uint hk0 = h * NOPEP;
+    uint rowv = nh * VHP;   // vec2 per decompressed V row
+    uint hv0 = h * VHP;
     uint pk[LPK];
     uint pv[LPV];
     #define LOAD_TILE(T0) { \
@@ -109,14 +120,14 @@ void main() {
             uint e_ = idx_ % KHP; \
             uint t_ = (T0) + kk_; \
             bool ok_ = idx_ < BK * KHP && t_ < k_end; \
-            if (e_ < NOPEP) pk[u] = ok_ ? packHalf2x16(kd[(t_ - pc.k_lo) * rowd + hd0 + e_]) : 0u; \
+            if (e_ < NOPEP) pk[u] = ok_ ? packHalf2x16(kd[(t_ - pc.k_lo) * rowk + hk0 + e_]) : 0u; \
             else pk[u] = ok_ ? kvc[pc.kv_layer_off + t_ * 288u + 256u + (e_ - NOPEP)] : 0u; \
         } \
         for (uint u = 0u; u < LPV; u++) { \
             uint idx_ = tid + NT * u; \
             uint t_ = (T0) + idx_ / VHP; \
             bool ok_ = idx_ < BK * VHP && t_ < k_end; \
-            pv[u] = ok_ ? packHalf2x16(vd[(t_ - pc.k_lo) * rowd + hd0 + idx_ % VHP]) : 0u; \
+            pv[u] = ok_ ? packHalf2x16(vd[(t_ - pc.k_lo) * rowv + hv0 + idx_ % VHP]) : 0u; \
         } }
 
     if (pc.k_lo < k_end) LOAD_TILE(pc.k_lo);
@@ -128,9 +139,10 @@ void main() {
         for (uint u = 0u; u < LPV; u++) {
             uint idx_ = tid + NT * u;
             if (idx_ < BK * VHP) {
+#ifdef FDOT2
                 uint kk_ = idx_ / VHP;
                 f16vec2 v_ = unpackFloat2x16(pv[u]);
-                uint ti_ = (kk_ >> 1) * 128u + 2u * (idx_ % VHP);
+                uint ti_ = (kk_ >> 1) * VAL_DIM + 2u * (idx_ % VHP);
                 if ((kk_ & 1u) == 0u) {
                     vt[ti_].x = v_.x;
                     vt[ti_ + 1u].x = v_.y;
@@ -138,70 +150,81 @@ void main() {
                     vt[ti_].y = v_.x;
                     vt[ti_ + 1u].y = v_.y;
                 }
+#else
+                vs[idx_] = pv[u];
+#endif
             }
         }
         barrier();
         if (t0 + BK < k_end) LOAD_TILE(t0 + BK);
 
-        float sa[BK];
-        float sb[BK];
+        float p[RPL * BK];
         for (uint kk = 0u; kk < BK; kk++) {
-            float pa_ = 0.0, pb_ = 0.0;
+            float ps[RPL];
+            for (uint r = 0u; r < RPL; r++) ps[r] = 0.0;
             for (uint i = 0u; i < QPL; i++) {
+#ifdef FDOT2
                 f16vec2 k2 = unpackFloat2x16(ks[kk * HS + sub + LR * i]);
-                pa_ = fdot2mix(unpackFloat2x16(qa[i]), k2, pa_);
-                pb_ = fdot2mix(unpackFloat2x16(qb[i]), k2, pb_);
+                for (uint r = 0u; r < RPL; r++) ps[r] = fdot2mix(unpackFloat2x16(q[r * QPL + i]), k2, ps[r]);
+#else
+                vec2 k2 = unpackHalf2x16(ks[kk * HS + sub + LR * i]);
+                for (uint r = 0u; r < RPL; r++) {
+                    vec2 q2 = unpackHalf2x16(q[r * QPL + i]);
+                    ps[r] = fma(q2.y, k2.y, fma(q2.x, k2.x, ps[r]));
+                }
+#endif
             }
-            sa[kk] = subgroupClusteredAdd(pa_, LR);
-            sb[kk] = subgroupClusteredAdd(pb_, LR);
+            for (uint r = 0u; r < RPL; r++) p[r * BK + kk] = subgroupClusteredAdd(ps[r], LR);
         }
-        float tma = -1e30, tmb = -1e30;
-        for (uint kk = 0u; kk < BK; kk++) {
-            uint t = t0 + kk;
-            bool in_ = t < k_end;
-            sa[kk] = (valid_a && in_ && t <= qpos_a) ? sa[kk] : -3.0e38;
-            sb[kk] = (valid_b && in_ && t <= qpos_b) ? sb[kk] : -3.0e38;
-            tma = max(tma, sa[kk]);
-            tmb = max(tmb, sb[kk]);
+        for (uint r = 0u; r < RPL; r++) {
+            // Keys this row may attend to in the tile.
+            uint kn = valid[r] ? min(k_end, qpos[r] + 1u) : 0u;
+            float tm = -1e30;
+            for (uint kk = 0u; kk < BK; kk++) {
+                p[r * BK + kk] = t0 + kk < kn ? p[r * BK + kk] : -3.0e38;
+                tm = max(tm, p[r * BK + kk]);
+            }
+            float mn = max(m[r], tm);
+            float al = exp(m[r] - mn);
+            float sum = 0.0;
+            for (uint kk = 0u; kk < BK; kk++) {
+                p[r * BK + kk] = exp(p[r * BK + kk] - mn); // 0 for masked keys
+                sum += p[r * BK + kk];
+            }
+            l[r] = l[r] * al + sum;
+            m[r] = mn;
+            for (uint j = 0u; j < DP2; j++) acc[r * DP2 + j] *= al;
         }
-        float mna = max(ma, tma), mnb = max(mb, tmb);
-        float ala = exp(ma - mna), alb = exp(mb - mnb);
-        float psa = 0.0, psb = 0.0;
-        for (uint kk = 0u; kk < BK; kk++) {
-            sa[kk] = (sa[kk] > -1.0e38) ? exp(sa[kk] - mna) : 0.0;
-            sb[kk] = (sb[kk] > -1.0e38) ? exp(sb[kk] - mnb) : 0.0;
-            psa += sa[kk];
-            psb += sb[kk];
-        }
-        la = la * ala + psa;
-        lb = lb * alb + psb;
-        ma = mna;
-        mb = mnb;
-        for (uint j = 0u; j < DP2; j++) { acca[j] *= ala; accb[j] *= alb; }
+#ifdef FDOT2
         for (uint kp = 0u; kp < BK / 2u; kp++) {
-            f16vec2 pa2 = f16vec2(sa[2u * kp], sa[2u * kp + 1u]);
-            f16vec2 pb2 = f16vec2(sb[2u * kp], sb[2u * kp + 1u]);
+            f16vec2 pp[RPL];
+            for (uint r = 0u; r < RPL; r++) pp[r] = f16vec2(p[r * BK + 2u * kp], p[r * BK + 2u * kp + 1u]);
             for (uint j = 0u; j < DP2; j++) {
-                uint d_ = kp * 128u + 2u * (sub + LR * j);
+                uint d_ = kp * VAL_DIM + 2u * (sub + LR * j);
                 f16vec2 v0 = vt[d_];
                 f16vec2 v1 = vt[d_ + 1u];
-                acca[j].x = fdot2mix(pa2, v0, acca[j].x);
-                acca[j].y = fdot2mix(pa2, v1, acca[j].y);
-                accb[j].x = fdot2mix(pb2, v0, accb[j].x);
-                accb[j].y = fdot2mix(pb2, v1, accb[j].y);
+                for (uint r = 0u; r < RPL; r++) {
+                    acc[r * DP2 + j].x = fdot2mix(pp[r], v0, acc[r * DP2 + j].x);
+                    acc[r * DP2 + j].y = fdot2mix(pp[r], v1, acc[r * DP2 + j].y);
+                }
             }
         }
+#else
+        for (uint kk = 0u; kk < BK; kk++) {
+            for (uint j = 0u; j < DP2; j++) {
+                vec2 v = unpackHalf2x16(vs[kk * VHP + sub + LR * j]);
+                for (uint r = 0u; r < RPL; r++) acc[r * DP2 + j] = fma(vec2(p[r * BK + kk]), v, acc[r * DP2 + j]);
+            }
+        }
+#endif
         barrier();
     }
 
-    float ia = last ? 1.0 / la : 1.0;
-    float ib = last ? 1.0 / lb : 1.0;
-    for (uint j = 0u; j < DP2; j++) {
-        if (valid_a) o[sa_ * VHP + sub + LR * j] = acca[j] * ia;
-        if (valid_b) o[sb_ * VHP + sub + LR * j] = accb[j] * ib;
-    }
-    if (!last && sub == 0u) {
-        if (valid_a) ml[sa_] = vec2(ma, la);
-        if (valid_b) ml[sb_] = vec2(mb, lb);
+    for (uint r = 0u; r < RPL; r++) {
+        if (!valid[r]) continue;
+        uint row = tok[r] * nh + h;
+        float inv = last ? 1.0 / l[r] : 1.0;
+        for (uint j = 0u; j < DP2; j++) o[row * VHP + sub + LR * j] = acc[r * DP2 + j] * inv;
+        if (!last && sub == 0u) ml[row] = vec2(m[r], l[r]);
     }
 }

@@ -2,7 +2,6 @@
 use crate::*;
 use half::f16;
 use ocak_gguf::quant::dequantize_row;
-use ocak_gguf::GgmlType;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -79,6 +78,11 @@ fn rand_weights(ty: WType, k: usize, m: usize, rng: &mut Lcg) -> Vec<u8> {
                 }
             }
         }
+        WType::MXFP4 => {
+            for blk in v.chunks_exact_mut(bb) {
+                blk[0] = 120 + ((rng.next() as u8) & 15);
+            }
+        }
         WType::NVFP4 => {
             for blk in v.chunks_exact_mut(bb) {
                 for s in 0..4 {
@@ -126,6 +130,7 @@ fn vk_qmv_all_types_match_cpu() {
         WType::IQ1M,
         WType::IQ4NL,
         WType::IQ4XS,
+        WType::MXFP4,
         WType::NVFP4,
         WType::PTQ1_0,
     ] {
@@ -204,8 +209,26 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
             // The CPU reference attends over the values the GPU cache stores (rounded to the active KV layout), so the
             // comparison measures kernel error only, whichever layout is on.
             let (kr, vr) = (
-                kv_rounded(&k, hd, kv_mode() == KvMode::Q4),
-                kv_rounded(&v, hd, kv_mode() != KvMode::Q8),
+                kv_rounded(
+                    &k,
+                    hd,
+                    if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) {
+                        4
+                    } else {
+                        8
+                    },
+                    kv_hadamard_k_bs(hd as u32),
+                ),
+                kv_rounded(
+                    &v,
+                    hd,
+                    match kv_mode() {
+                        KvMode::Q8 => 8,
+                        KvMode::HK4V2 => 2,
+                        _ => 4,
+                    },
+                    kv_hadamard_v_bs(hd as u32),
+                ),
             );
             ocak_cpu::ops::kv_write(&kr, &vr, &mut kv_cpu, 0, &pt, t, kv_dim);
             c.upload(&bk, 0, bytemuck::cast_slice(&k)).unwrap();
@@ -230,21 +253,28 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
         }
     }
 
-    // embed Q4K check
-    let w = rand_weights(WType::Q4K, 512, 5, &mut rng);
-    let bw = c.create_device_buffer(w.len() as u64).unwrap();
-    let bo = c.create_device_buffer(512 * 4).unwrap();
-    c.upload(&bw, 0, &w).unwrap();
-    let mut rec = c.begin();
-    rec.embed(WType::Q4K, &bw, 3, &bo, 0, 512);
-    rec.finish_and_wait().unwrap();
-    let mut e_gpu = vec![0f32; 512];
-    c.download(&bo, 0, bytemuck::cast_slice_mut(&mut e_gpu)).unwrap();
-    let rb = WType::Q4K.row_bytes(512) as usize;
-    let mut e_cpu = vec![0f32; 512];
-    dequantize_row(GgmlType::Q4K, &w[3 * rb..4 * rb], &mut e_cpu, 512);
-    for i in 0..512 {
-        assert!((e_cpu[i] - e_gpu[i]).abs() < 1e-4);
+    // embed check across quantized / BF16 formats
+    for wt in [WType::Q4K, WType::Q5_1, WType::IQ4NL, WType::IQ4XS, WType::BF16] {
+        let w = rand_weights(wt, 512, 5, &mut rng);
+        let bw = c.create_device_buffer(w.len() as u64).unwrap();
+        let bo = c.create_device_buffer(512 * 4).unwrap();
+        c.upload(&bw, 0, &w).unwrap();
+        let mut rec = c.begin();
+        rec.embed(wt, &bw, 3, &bo, 0, 512);
+        rec.finish_and_wait().unwrap();
+        let mut e_gpu = vec![0f32; 512];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut e_gpu)).unwrap();
+        let rb = wt.row_bytes(512) as usize;
+        let mut e_cpu = vec![0f32; 512];
+        dequantize_row(wt.ggml(), &w[3 * rb..4 * rb], &mut e_cpu, 512);
+        for i in 0..512 {
+            assert!(
+                (e_cpu[i] - e_gpu[i]).abs() < 1e-4,
+                "embed {wt:?}[{i}]: cpu={} gpu={}",
+                e_cpu[i],
+                e_gpu[i]
+            );
+        }
     }
 }
 
@@ -338,7 +368,11 @@ fn vk_recurrent_batch_matches_cpu() {
     let st0: Vec<f32> = (0..ne * (lc - 1)).map(|_| rng.f()).collect();
     let mut st = st0.clone();
     let mut o_cpu = vec![0f32; nt * ne];
+    let mut snaps_cpu = Vec::new();
     for t in 0..nt {
+        if t > 0 {
+            snaps_cpu.extend_from_slice(&st);
+        }
         ocak_cpu::ops::shortconv_step(
             &bcx[t * 3 * ne..(t + 1) * 3 * ne],
             &cw,
@@ -361,6 +395,19 @@ fn vk_recurrent_batch_matches_cpu() {
     let mut st_gpu = vec![0f32; st.len()];
     c.download(&b_st, 0, bytemuck::cast_slice_mut(&mut st_gpu)).unwrap();
     assert_eq!(st, st_gpu, "shortconv state");
+    // The variant with rollback points: same output and end state, and the state after every token but the last.
+    let (b_st, b_snap) = (up(&st0), c.create_device_buffer((snaps_cpu.len() * 4) as u64).unwrap());
+    let mut rec = c.begin();
+    rec.shortconv_step_batch_snap(&b_bcx, &b_cw, &b_st, &b_o, ne as u32, lc as u32, nt as u32, &b_snap);
+    rec.finish_and_wait().unwrap();
+    let mut o_snap = vec![0f32; nt * ne];
+    c.download(&b_o, 0, bytemuck::cast_slice_mut(&mut o_snap)).unwrap();
+    assert_eq!(o_gpu, o_snap, "shortconv snap output");
+    c.download(&b_st, 0, bytemuck::cast_slice_mut(&mut st_gpu)).unwrap();
+    assert_eq!(st, st_gpu, "shortconv snap state");
+    let mut snaps_gpu = vec![0f32; snaps_cpu.len()];
+    c.download(&b_snap, 0, bytemuck::cast_slice_mut(&mut snaps_gpu)).unwrap();
+    assert_eq!(snaps_cpu, snaps_gpu, "shortconv rollback points");
 
     // Depthwise conv + SiLU
     let (ch, kc) = (300usize, 4usize);
@@ -508,24 +555,37 @@ fn vk_argmax_first_max() {
 #[test]
 fn vk_matvec_batch_matches_single_bitwise() {
     // Speculative decoding (MTP) verifies drafts with a multi-token matvec; it must reproduce
-    // single-token decode exactly or greedy output changes when MTP is on. 3 tokens: the
-    // 2..8-token path (all formats). 13 tokens: the 9..31-token int8 path (two groups).
+    // single-token decode exactly or greedy output changes when MTP is on. 3 and 8 tokens cover
+    // the 2..=8-token matvec path (batches >= `qmmt_min` = 9 take tiled qmm_q8).
     let c = ctx();
     let (k, m) = (2048usize, 600usize);
     let mut rng = Lcg(77);
-    let x: Vec<f32> = (0..13 * k).map(|_| rng.f()).collect();
+    let x: Vec<f32> = (0..8 * k).map(|_| rng.f()).collect();
     let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
     c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
-    let ya = c.create_device_buffer((13 * m * 4) as u64).unwrap();
-    let yb = c.create_device_buffer((13 * m * 4) as u64).unwrap();
-    for (wt, nb) in [WType::Q4K, WType::Q6K, WType::Q8_0, WType::IQ2S, WType::Q2K, WType::PTQ1_0]
-        .into_iter()
-        .flat_map(|wt| [(wt, 3usize), (wt, 13)])
-        .filter(|&(wt, nb)| nb <= 8 || wt != WType::Q8_0)
+    let ya = c.create_device_buffer((8 * m * 4) as u64).unwrap();
+    let yb = c.create_device_buffer((8 * m * 4) as u64).unwrap();
+    for (wt, nb) in [
+        WType::Q4K,
+        WType::Q6K,
+        WType::Q8_0,
+        WType::IQ2S,
+        WType::Q2K,
+        WType::PTQ1_0,
+        WType::BF16,
+        WType::F16,
+        WType::F32,
+    ]
+    .into_iter()
+    .flat_map(|wt| [(wt, 3usize), (wt, 8)])
     {
-        let raw: Vec<u8> = (0..m * wt.row_bytes(k as u32) as usize)
-            .map(|_| (rng.next() & 0x3F) as u8)
-            .collect();
+        let raw: Vec<u8> = if wt == WType::F32 {
+            rand_weights(wt, k, m, &mut rng)
+        } else {
+            (0..m * wt.row_bytes(k as u32) as usize)
+                .map(|_| (rng.next() & 0x3F) as u8)
+                .collect()
+        };
         let bw = c.create_device_buffer(raw.len() as u64).unwrap();
         c.upload(&bw, 0, &raw).unwrap();
         let mut rec = c.begin();
@@ -781,8 +841,15 @@ fn vk_mla_mha_prefill_matches_reference() {
         eprintln!("skipping: no mixed-float dot");
         return;
     }
+    // Xing's shape (nope and value 128) and GLM-4.7-Flash's (192 and 256).
+    mla_mha_prefill_case(&c, 8, 128, 128);
+    mla_mha_prefill_case(&c, 20, 192, 256);
+}
+
+fn mla_mha_prefill_case(c: &Arc<VkContext>, nh: usize, nope: usize, vdim: usize) {
+    let kdim = nope + 64;
     let mut rng = Lcg(4242);
-    let (nh, pos, batch) = (8usize, 300usize, 70usize);
+    let (pos, batch) = (300usize, 70usize);
     let n_keys = pos + batch;
     let kq_scale = 0.09f32;
     // Cache rows: 512 latent + 64 rope, f16.
@@ -791,24 +858,24 @@ fn vk_mla_mha_prefill_matches_reference() {
         .chunks(2)
         .map(|p| (f16::from_f32(p[0]).to_bits() as u32) | ((f16::from_f32(p[1]).to_bits() as u32) << 16))
         .collect();
-    let kd: Vec<f32> = (0..n_keys * nh * 128).map(|_| rng.f()).collect();
-    let vd: Vec<f32> = (0..n_keys * nh * 128).map(|_| rng.f()).collect();
-    let qf: Vec<f32> = (0..batch * nh * 192).map(|_| rng.f() * 2.0).collect();
+    let kd: Vec<f32> = (0..n_keys * nh * nope).map(|_| rng.f()).collect();
+    let vd: Vec<f32> = (0..n_keys * nh * vdim).map(|_| rng.f()).collect();
+    let qf: Vec<f32> = (0..batch * nh * kdim).map(|_| rng.f() * 2.0).collect();
     let rf = |v: f32| f16::from_f32(v).to_f32();
-    let mut want = vec![0f32; batch * nh * 128];
+    let mut want = vec![0f32; batch * nh * vdim];
     for t in 0..batch {
         for h in 0..nh {
-            let q = &qf[(t * nh + h) * 192..][..192];
+            let q = &qf[(t * nh + h) * kdim..][..kdim];
             let scores: Vec<f64> = (0..=pos + t)
                 .map(|k| {
-                    let kn = &kd[(k * nh + h) * 128..][..128];
+                    let kn = &kd[(k * nh + h) * nope..][..nope];
                     let kr = &cache[k * 576 + 512..][..64];
                     let mut s = 0f64;
-                    for d in 0..128 {
+                    for d in 0..nope {
                         s += (rf(q[d] * kq_scale) * rf(kn[d])) as f64;
                     }
                     for d in 0..64 {
-                        s += (rf(q[128 + d] * kq_scale) * kr[d]) as f64;
+                        s += (rf(q[nope + d] * kq_scale) * kr[d]) as f64;
                     }
                     s
                 })
@@ -816,9 +883,9 @@ fn vk_mla_mha_prefill_matches_reference() {
             let mx = scores.iter().cloned().fold(f64::MIN, f64::max);
             let w: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
             let sum: f64 = w.iter().sum();
-            for d in 0..128 {
-                let v: f64 = w.iter().enumerate().map(|(k, p)| p * rf(vd[(k * nh + h) * 128 + d]) as f64).sum();
-                want[(t * nh + h) * 128 + d] = (v / sum) as f32;
+            for d in 0..vdim {
+                let v: f64 = w.iter().enumerate().map(|(k, p)| p * rf(vd[(k * nh + h) * vdim + d]) as f64).sum();
+                want[(t * nh + h) * vdim + d] = (v / sum) as f32;
             }
         }
     }
@@ -830,7 +897,7 @@ fn vk_mla_mha_prefill_matches_reference() {
     let bqf = up(&qf);
     let bkv = c.create_device_buffer((kv.len() * 4) as u64).unwrap();
     c.upload(&bkv, 0, bytemuck::cast_slice(&kv)).unwrap();
-    let bo = c.create_device_buffer((batch * nh * 128 * 4) as u64).unwrap();
+    let bo = c.create_device_buffer((batch * nh * vdim * 4) as u64).unwrap();
     let bml = c.create_device_buffer((batch * nh * 2 * 4) as u64).unwrap();
     for range in [n_keys.next_multiple_of(16), 128, 48] {
         // Each range's decompressed rows, as the engine's matmuls leave them (from the range's first key).
@@ -841,31 +908,51 @@ fn vk_mla_mha_prefill_matches_reference() {
                 (
                     k_lo,
                     n,
-                    up(&kd[k_lo * nh * 128..(k_lo + n) * nh * 128]),
-                    up(&vd[k_lo * nh * 128..(k_lo + n) * nh * 128]),
+                    up(&kd[k_lo * nh * nope..(k_lo + n) * nh * nope]),
+                    up(&vd[k_lo * nh * vdim..(k_lo + n) * nh * vdim]),
                 )
             })
             .collect();
         let mut rec = c.begin();
         for (k_lo, n, bk, bv) in &parts {
             let (k_lo, n) = (*k_lo, *n);
-            rec.mla_mha_prefill(
-                &bqf,
-                &bkv,
-                bk,
-                bv,
-                &bo,
-                &bml,
-                nh as u32,
-                0,
-                pos as u32,
-                batch as u32,
-                k_lo as u32,
-                n as u32,
-                k_lo == 0,
-                k_lo + n >= n_keys,
-                kq_scale,
-            );
+            if vdim == 256 {
+                rec.mla_mha_prefill_256(
+                    &bqf,
+                    &bkv,
+                    bk,
+                    bv,
+                    &bo,
+                    &bml,
+                    nh as u32,
+                    0,
+                    pos as u32,
+                    batch as u32,
+                    k_lo as u32,
+                    n as u32,
+                    k_lo == 0,
+                    k_lo + n >= n_keys,
+                    kq_scale,
+                );
+            } else {
+                rec.mla_mha_prefill(
+                    &bqf,
+                    &bkv,
+                    bk,
+                    bv,
+                    &bo,
+                    &bml,
+                    nh as u32,
+                    0,
+                    pos as u32,
+                    batch as u32,
+                    k_lo as u32,
+                    n as u32,
+                    k_lo == 0,
+                    k_lo + n >= n_keys,
+                    kq_scale,
+                );
+            }
             rec.barrier();
         }
         rec.finish_and_wait().unwrap();
@@ -875,7 +962,7 @@ fn vk_mla_mha_prefill_matches_reference() {
         for i in 0..want.len() {
             assert!(
                 (got[i] - want[i]).abs() <= 4e-3 * scale,
-                "mla mha range={range} idx={i}: {} vs {}",
+                "mla mha nope={nope} range={range} idx={i}: {} vs {}",
                 got[i],
                 want[i]
             );
@@ -945,8 +1032,13 @@ fn vk_mla_mha_prefill_bench() {
     if !c.begin().has_mla_mha_prefill() {
         return;
     }
+    mla_mha_prefill_bench_case(&c, 32, 128, 128);
+    mla_mha_prefill_bench_case(&c, 20, 192, 256);
+}
+
+fn mla_mha_prefill_bench_case(c: &Arc<VkContext>, nh: usize, nope: usize, vdim: usize) {
     let mut rng = Lcg(31337);
-    let (nh, pos, batch, range) = (32usize, 4096usize, 512usize, 4096usize);
+    let (pos, batch, range) = (4096usize, 512usize, 4096usize);
     let n_keys = pos + batch;
     let kv: Vec<u32> = (0..n_keys * 288)
         .map(|_| (f16::from_f32(rng.f()).to_bits() as u32) | ((f16::from_f32(rng.f()).to_bits() as u32) << 16))
@@ -958,10 +1050,10 @@ fn vk_mla_mha_prefill_bench() {
     };
     let bkv = c.create_device_buffer((kv.len() * 4) as u64).unwrap();
     c.upload(&bkv, 0, bytemuck::cast_slice(&kv)).unwrap();
-    let bqf = up(&(0..batch * nh * 192).map(|_| rng.f() * 2.0).collect::<Vec<_>>());
-    let bk = up(&(0..range * nh * 128).map(|_| rng.f()).collect::<Vec<_>>());
-    let bv = up(&(0..range * nh * 128).map(|_| rng.f()).collect::<Vec<_>>());
-    let bo = c.create_device_buffer((batch * nh * 128 * 4) as u64).unwrap();
+    let bqf = up(&(0..batch * nh * (nope + 64)).map(|_| rng.f() * 2.0).collect::<Vec<_>>());
+    let bk = up(&(0..range * nh * nope).map(|_| rng.f()).collect::<Vec<_>>());
+    let bv = up(&(0..range * nh * vdim).map(|_| rng.f()).collect::<Vec<_>>());
+    let bo = c.create_device_buffer((batch * nh * vdim * 4) as u64).unwrap();
     let bml = c.create_device_buffer((batch * nh * 2 * 4) as u64).unwrap();
     let run = |iters: usize| {
         let mut rec = c.begin();
@@ -969,7 +1061,13 @@ fn vk_mla_mha_prefill_bench() {
             let mut k_lo = 0;
             while k_lo < n_keys {
                 let n = range.min(n_keys - k_lo);
-                rec.mla_mha_prefill(
+                let run = if vdim == 256 {
+                    crate::Recorder::mla_mha_prefill_256
+                } else {
+                    crate::Recorder::mla_mha_prefill
+                };
+                run(
+                    &mut rec,
                     &bqf,
                     &bkv,
                     &bk,
@@ -997,7 +1095,7 @@ fn vk_mla_mha_prefill_bench() {
     let t0 = std::time::Instant::now();
     run(iters);
     let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
-    println!("mla_mha_prefill (pos={pos}, batch={batch}, nh={nh}, ranges of {range}): {ms:.3} ms/call");
+    println!("mla_mha_prefill {nope}/{vdim} (pos={pos}, batch={batch}, nh={nh}, ranges of {range}): {ms:.3} ms/call");
 }
 
 /// Softmax router with renormalized top-k weights (Qwen3-MoE), batch of 3 tokens, against a CPU reference.
@@ -1240,6 +1338,9 @@ fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
     let pt: Vec<u32> = (0..n_pages as u32).collect();
     let mk = |n: usize| c.create_device_buffer((n * 4) as u64).unwrap();
     let (b_k, b_v, b_q, b_pt) = (mk(k.len()), mk(v.len()), mk(q.len()), mk(pt.len()));
+    // Attention rotates its queries in place under the Hadamard layouts, so each call gets its own.
+    let b_q2 = mk(q.len());
+    c.upload(&b_q2, 0, bytemuck::cast_slice(&q)).unwrap();
     let b_kv = mk(n_pages * page_words);
     let (b_dense, b_sparse) = (mk(batch * nh * hd), mk(batch * nh * hd));
     let top = 64usize;
@@ -1280,7 +1381,7 @@ fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
         batch as u32,
     );
     rec.attn_sparse(
-        &b_q,
+        &b_q2,
         &b_kv,
         0,
         &b_pt,
@@ -1303,6 +1404,68 @@ fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
     c.download(&b_sparse, 0, bytemuck::cast_slice_mut(&mut sparse)).unwrap();
     let err = dense.iter().zip(&sparse).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
     assert!(err < 2e-3, "max abs difference {err}");
+}
+
+/// Qwen4's sparse attention at depth: 2048 selected keys per token out of 12K.
+#[test]
+#[ignore = "benchmark"]
+fn vk_qwen4_attn_sparse_bench() {
+    let c = ctx();
+    let mut rng = Lcg(78);
+    let (nh, nkv, hd, kpool, top) = (16usize, 2usize, 256usize, 4usize, 512usize);
+    let (pos0, batch) = (12_288usize, 2048usize);
+    let kv_dim = nkv * hd;
+    let n_pages = (pos0 + batch).div_ceil(16);
+    let mk = |n: usize| c.create_device_buffer((n * 4) as u64).unwrap();
+    let up = |v: &[u32]| {
+        let b = mk(v.len());
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let row: Vec<f32> = (0..1024 * kv_dim).map(|_| rng.f()).collect();
+    let b_row = mk(row.len());
+    c.upload(&b_row, 0, bytemuck::cast_slice(&row)).unwrap();
+    let q: Vec<f32> = (0..batch * nh * hd).map(|_| rng.f()).collect();
+    let (b_q, b_o) = (mk(q.len()), mk(q.len()));
+    c.upload(&b_q, 0, bytemuck::cast_slice(&q)).unwrap();
+    let b_pt = up(&(0..n_pages as u32).collect::<Vec<_>>());
+    let b_kv = mk(n_pages * kv_page_words(nkv, hd));
+    // Neighbouring tokens pick mostly the same blocks, spread over the whole context.
+    let ids: Vec<u32> = (0..batch)
+        .flat_map(|t| (0..top).map(move |b| ((b * (pos0 / kpool) / top) + (t / 64 + b) % 3) as u32))
+        .collect();
+    let (b_ids, b_cnt) = (up(&ids), up(&vec![top as u32; batch]));
+    let mut rec = c.begin();
+    for p in (0..pos0 + batch).step_by(1024) {
+        rec.kv_write_batch(&b_row, 0, &b_row, 0, &b_kv, 0, &b_pt, 0, p as u32, kv_dim as u32, hd as u32, 1024);
+    }
+    rec.finish_and_wait().unwrap();
+    for round in 0..3 {
+        let t0 = std::time::Instant::now();
+        let mut rec = c.begin();
+        for _ in 0..10 {
+            rec.attn_sparse(
+                &b_q,
+                &b_kv,
+                0,
+                &b_pt,
+                &b_ids,
+                &b_cnt,
+                &b_o,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0 as u32,
+                kpool as u32,
+                top as u32,
+                1.0 / (hd as f32).sqrt(),
+                batch as u32,
+            );
+            rec.barrier();
+        }
+        rec.finish_and_wait().unwrap();
+        println!("attn_sparse round {round}: {:.2} ms/call", t0.elapsed().as_secs_f64() * 100.0);
+    }
 }
 
 #[test]
@@ -1618,6 +1781,9 @@ fn vk_attention_prefill_matches_batch() {
         c.upload(&bpt, 0, bytemuck::cast_slice(&pt)).unwrap();
         let bq = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         c.upload(&bq, 0, bytemuck::cast_slice(&qv)).unwrap();
+        // The Hadamard KV layouts rotate the queries in place: each kernel gets its own copy.
+        let bq2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        c.upload(&bq2, 0, bytemuck::cast_slice(&qv)).unwrap();
         let bo1 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         let bo2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         let mut rec = c.begin();
@@ -1626,7 +1792,7 @@ fn vk_attention_prefill_matches_batch() {
         rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd, n_ctx as u32);
         rec.barrier();
         rec.attention_prefill(&bq, 0, &bkv, 0, &bpt, 0, &bo1, 0, nh, nkv, hd, pos0, sw, ntok);
-        rec.attention_batch(&bq, 0, &bkv, 0, &bpt, 0, &bo2, 0, nh, nkv, hd, pos0, sw, ntok);
+        rec.attention_batch(&bq2, 0, &bkv, 0, &bpt, 0, &bo2, 0, nh, nkv, hd, pos0, sw, ntok);
         rec.finish_and_wait().unwrap();
         let mut o1 = vec![0f32; qv.len()];
         let mut o2 = vec![0f32; qv.len()];
@@ -1657,27 +1823,16 @@ fn vk_attention_prefill_bench() {
         (32, 8, 128, 24000, 512),
         // Qwen3.5 / Qwen4 full-attention layers (16 heads, 4 KV heads, head_dim 256).
         (16, 4, 256, 12000, 512),
+        (16, 4, 256, 0, 512),
+        // Gemma 4 global layers (E4B).
+        (8, 2, 512, 12000, 512),
     ] {
+        // OCAK_BENCH_HD=256: only this head size.
+        if std::env::var("OCAK_BENCH_HD").is_ok_and(|v| v != hd.to_string()) {
+            continue;
+        }
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);
-        let row_words = (nkv as usize * hd as usize).div_ceil(32) * 9;
-        let mut kvd: Vec<u32> = Vec::with_capacity(n_pages * 2 * 16 * row_words);
-        for _ in 0..n_pages * 2 * 16 {
-            for _blk in 0..(nkv as usize * hd as usize / 32) {
-                let vals: Vec<f32> = (0..32).map(|_| rnd()).collect();
-                let amax = vals.iter().fold(0f32, |a, v| a.max(v.abs()));
-                let d = (amax / 127.0).max(1e-20);
-                for w in 0..8 {
-                    let mut packed = 0u32;
-                    for j in 0..4 {
-                        let q = (vals[w * 4 + j] / d).round().clamp(-127.0, 127.0) as i8;
-                        packed |= ((q as u8) as u32) << (8 * j);
-                    }
-                    kvd.push(packed);
-                }
-                kvd.push(d.to_bits());
-            }
-        }
         let pt: Vec<u32> = (0..n_pages as u32).collect();
         let qv: Vec<f32> = (0..(ntok * nh * hd) as usize).map(|_| rnd() * 4.0).collect();
         let bkv = c
@@ -1685,6 +1840,18 @@ fn vk_attention_prefill_bench() {
             .unwrap();
         let bpt = c.create_device_buffer((pt.len() * 4).max(16) as u64).unwrap();
         c.upload(&bpt, 0, bytemuck::cast_slice(&pt)).unwrap();
+        // Random keys and values, written in whichever KV layout is active.
+        let kv_dim = (nkv * hd) as usize;
+        let chunk = 512usize;
+        let bf = c.create_device_buffer((chunk * kv_dim * 4) as u64).unwrap();
+        for at in (0..n_ctx).step_by(chunk) {
+            let n = chunk.min(n_ctx - at);
+            let f: Vec<f32> = (0..n * kv_dim).map(|_| rnd()).collect();
+            c.upload(&bf, 0, bytemuck::cast_slice(&f)).unwrap();
+            let mut rec = c.begin();
+            rec.kv_write_batch(&bf, 0, &bf, 0, &bkv, 0, &bpt, 0, at as u32, kv_dim as u32, hd, n as u32);
+            rec.finish_and_wait().unwrap();
+        }
         let bq = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
         c.upload(&bq, 0, bytemuck::cast_slice(&qv)).unwrap();
         let bo1 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
@@ -1715,7 +1882,7 @@ fn vk_attention_prefill_bench() {
         let maxerr = o1.iter().zip(&o2).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
         let meanerr = o1.iter().zip(&o2).map(|(x, y)| (x - y).abs() as f64).sum::<f64>() / o1.len() as f64;
         eprintln!(
-            "prefill attention pos0={pos0} ntok={ntok}: {:.3} ms  {:.2} TFLOPS  max err {maxerr:.2e} mean err {meanerr:.2e}",
+            "prefill attention hd={hd} pos0={pos0} ntok={ntok}: {:.3} ms  {:.2} TFLOPS  max err {maxerr:.2e} mean err {meanerr:.2e}",
             dt * 1e3,
             flops / dt / 1e12
         );
@@ -2454,6 +2621,7 @@ fn vk_qmv_int8_matches_classic() {
         WType::PTQ1_0,
         WType::Q5_0,
         WType::Q4_0,
+        WType::Q5_1,
     ] {
         let rb = wt.row_bytes(k as u32) as usize;
         let raw: Vec<u8> = if wt == WType::PTQ1_0 {
@@ -2513,8 +2681,8 @@ fn vk_qmm_matches_qmv() {
     let by_qmm = c.create_device_buffer((batch * m * 4) as u64).unwrap();
     let by_qmv = c.create_device_buffer((batch * m * 4) as u64).unwrap();
 
-    // batch 11 on a 13-row matrix: below the tiled threshold and too small for int8, so this
-    // covers the float small-batch matvec in 8-token groups for every format.
+    // batch 11 on a 13-row matrix with mmq=false: at or above `qmmt_min` (9), so this
+    // covers the fp16-tiled qmmt path for every format (with fp16 tolerance).
     for wt in [
         WType::Q4K,
         WType::Q6K,
@@ -2537,6 +2705,7 @@ fn vk_qmm_matches_qmv() {
         WType::IQ1M,
         WType::IQ4NL,
         WType::IQ4XS,
+        WType::MXFP4,
         WType::NVFP4,
     ] {
         let rb = wt.row_bytes(k as u32) as usize;
@@ -2560,8 +2729,9 @@ fn vk_qmm_matches_qmv() {
         let mut y_qmv = vec![0f32; batch * m];
         c.download(&by_qmm, 0, bytemuck::cast_slice_mut(&mut y_qmm)).unwrap();
         c.download(&by_qmv, 0, bytemuck::cast_slice_mut(&mut y_qmv)).unwrap();
+        let max_abs = y_qmv.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = 1e-2 + 2e-3 * max_abs;
         for i in 0..batch * m {
-            let tol = 1e-3 + 1e-4 * y_qmv[i].abs();
             assert!(
                 (y_qmm[i] - y_qmv[i]).abs() <= tol,
                 "qmm vs qmv mismatch for {wt:?} idx={i}: qmm={} qmv={}",
@@ -2615,8 +2785,26 @@ fn vk_split_decode_attention_matches_cpu() {
         let mut kv_cpu = vec![0f32; n_pages * 2 * 16 * kv_dim];
         // The CPU reference attends over the values the GPU cache stores (rounded to the active KV layout).
         let (kr, vr) = (
-            kv_rounded(&k, hd, kv_mode() == KvMode::Q4),
-            kv_rounded(&v, hd, kv_mode() != KvMode::Q8),
+            kv_rounded(
+                &k,
+                hd,
+                if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) {
+                    4
+                } else {
+                    8
+                },
+                kv_hadamard_k_bs(hd as u32),
+            ),
+            kv_rounded(
+                &v,
+                hd,
+                match kv_mode() {
+                    KvMode::Q8 => 8,
+                    KvMode::HK4V2 => 2,
+                    _ => 4,
+                },
+                kv_hadamard_v_bs(hd as u32),
+            ),
         );
         for t in 0..n_tok {
             ocak_cpu::ops::kv_write(
@@ -2663,6 +2851,8 @@ fn moe_expert_cache_matches_lru_model() {
     expert_cache_case(40, 16, 20, true);
     expert_cache_case(40, 32, 34, true);
     expert_cache_case(128, 24, 32, true);
+    // Batched multi-slot decode: up to 128 ids in one lookup (8 rows x 8 used experts or more).
+    expert_cache_case(128, 128, 128, true);
 }
 
 fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
@@ -2703,14 +2893,20 @@ fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
         }
         clock += 1;
         let mut want = vec![0usize; n_used];
+        let mut touched = vec![false; n_slots];
         let mut pending = Vec::new();
         for (i, &e) in ids.iter().enumerate() {
             match table[e] {
                 Some(s) => {
-                    stamp[s] = clock;
+                    touched[s] = true;
                     want[i] = s;
                 }
                 None => pending.push(i),
+            }
+        }
+        for s in 0..n_slots {
+            if touched[s] {
+                stamp[s] = (stamp[s].max(clock) + 4).min(clock + 16);
             }
         }
         for &i in &pending {
@@ -2718,13 +2914,14 @@ fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
                 want[i] = s;
                 continue;
             }
-            let v = (0..n_slots).filter(|&s| stamp[s] != clock).min_by_key(|&s| (stamp[s], s)).unwrap();
+            let v = (0..n_slots).filter(|&s| !touched[s]).min_by_key(|&s| (stamp[s], s)).unwrap();
             if let Some(old) = owner[v] {
                 table[old] = None;
             }
             table[ids[i]] = Some(v);
             owner[v] = Some(ids[i]);
             stamp[v] = clock;
+            touched[v] = true;
             want[i] = v;
             total_miss += 1;
         }
@@ -3064,17 +3261,76 @@ fn vk_vision_down_matmul_large_activations() {
     eprintln!("magnitude {mag}: 5 runs ok in {:.2} s", t.elapsed().as_secs_f64());
 }
 
-/// Round `v` the way the KV cache stores it: blocks of 32 values of a head, scale = absmax / qmax, qmax = 7 for a
-/// 4-bit plane or 127 for an 8-bit one.
-fn kv_rounded(v: &[f32], head_dim: usize, four: bool) -> Vec<f32> {
-    let qmax = if four { 7.0f32 } else { 127.0 };
+fn wht_inplace(x: &mut [f32]) {
+    let n = x.len();
+    let mut len = 1usize;
+    while len < n {
+        let mut i = 0;
+        while i < n {
+            for j in 0..len {
+                let a = x[i + j];
+                let b = x[i + j + len];
+                x[i + j] = a + b;
+                x[i + j + len] = a - b;
+            }
+            i += len * 2;
+        }
+        len *= 2;
+    }
+    let s = (n as f32).sqrt().recip();
+    for v in x.iter_mut() {
+        *v *= s;
+    }
+}
+
+/// Round `v` the way the KV cache stores it: blocks of 32 values of a head, scale = absmax / 127 for an 8-bit plane; a
+/// 4-bit one puts the largest value at -7 or -8 and fits the scale (see kv_write.comp).
+fn kv_rounded(v: &[f32], head_dim: usize, bits: u8, hbs: Option<u32>) -> Vec<f32> {
+    let hbs = hbs.map(|b| b as usize);
     let mut out = v.to_vec();
     for head in out.chunks_mut(head_dim) {
+        if let Some(bs) = hbs {
+            for chunk in head.chunks_mut(bs) {
+                wht_inplace(chunk);
+            }
+        }
         for blk in head.chunks_mut(32) {
-            let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
-            let d = (amax / qmax).max(1e-20);
-            for x in blk.iter_mut() {
-                *x = (*x / d).round().clamp(-qmax, qmax) * d;
+            if bits == 2 {
+                let ss: f32 = blk.iter().map(|x| x * x).sum();
+                let rms = (ss / blk.len().max(1) as f32).sqrt();
+                let d = (rms * 0.9957).max(1e-20);
+                for x in blk.iter_mut() {
+                    let q = (*x / d + 2.0).floor().clamp(0.0, 3.0);
+                    *x = (q - 1.5) * d;
+                }
+            } else if bits == 4 {
+                let m = blk.iter().fold(0f32, |m, x| if x.abs() > m.abs() { *x } else { m });
+                let (mut best, mut d, mut ic) = (0f32, 0f32, 0f32);
+                for top in [7f32, 8.0] {
+                    let (mut xq, mut qq) = (0f32, 0f32);
+                    for x in blk.iter() {
+                        let q = (x * (-top / m)).round().clamp(-8.0, 7.0);
+                        xq += x * q;
+                        qq += q * q;
+                    }
+                    if qq > 0.0 && xq * xq > best * qq {
+                        (best, d, ic) = (xq * xq / qq, xq / qq, -top / m);
+                    }
+                }
+                for x in blk.iter_mut() {
+                    *x = (*x * ic).round().clamp(-8.0, 7.0) * d;
+                }
+            } else {
+                let amax = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
+                let d = (amax / 127.0).max(1e-20);
+                for x in blk.iter_mut() {
+                    *x = (*x / d).round().clamp(-127.0, 127.0) * d;
+                }
+            }
+        }
+        if let Some(bs) = hbs {
+            for chunk in head.chunks_mut(bs) {
+                wht_inplace(chunk);
             }
         }
     }
@@ -3131,8 +3387,26 @@ fn vk_kv_layout_attention_matches_rounded_reference() {
             let mut got = vec![0f32; batch * nh * hd];
             c.download(&b_out, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
             let (kr, vr) = (
-                kv_rounded(&k, hd, kv_mode() == KvMode::Q4),
-                kv_rounded(&v, hd, kv_mode() != KvMode::Q8),
+                kv_rounded(
+                    &k,
+                    hd,
+                    if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) {
+                        4
+                    } else {
+                        8
+                    },
+                    kv_hadamard_k_bs(hd as u32),
+                ),
+                kv_rounded(
+                    &v,
+                    hd,
+                    match kv_mode() {
+                        KvMode::Q8 => 8,
+                        KvMode::HK4V2 => 2,
+                        _ => 4,
+                    },
+                    kv_hadamard_v_bs(hd as u32),
+                ),
             );
             let group = nh / nkv;
             let mut worst = 0f32;
@@ -3318,6 +3592,7 @@ fn vk_add_rms_norm_quant_matches_plain() {
 
         // Fused path: add_rms_norm_batch (batch >= 32 -> add_rms_norm_quant + q8_cache_put).
         let mut rec = c.begin();
+        rec.set_mmq(true);
         rec.set_defer_barriers(true);
         rec.add_rms_norm_batch(&bx2, 0, &br, 0, &bw, 0, &bo2, 0, n, 1e-5, batch);
         rec.barrier();
@@ -3347,6 +3622,134 @@ fn vk_add_rms_norm_quant_matches_plain() {
             assert_eq!(a.to_bits(), b.to_bits(), "scale differs at {i}: plain={a} fused={b}");
         }
     }
+}
+
+#[test]
+fn vk_dflash_topk16_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(6101);
+    let (n_rows, n_vocab, top_k) = (4usize, 4097usize, 16usize);
+    let logits: Vec<f32> = (0..n_rows * n_vocab).map(|_| rng.f() * 10.0).collect();
+    let bl = c.create_device_buffer((logits.len() * 4) as u64).unwrap();
+    let bi = c.create_device_buffer((n_rows * top_k * 4) as u64).unwrap();
+    let bv = c.create_device_buffer((n_rows * top_k * 4) as u64).unwrap();
+    c.upload(&bl, 0, bytemuck::cast_slice(&logits)).unwrap();
+    let mut rec = c.begin();
+    rec.dflash_topk(&bl, &bi, &bv, n_rows as u32, n_vocab as u32, top_k as u32);
+    rec.finish_and_wait().unwrap();
+    let mut g_ids = vec![0u32; n_rows * top_k];
+    let mut g_vals = vec![0f32; n_rows * top_k];
+    c.download(&bi, 0, bytemuck::cast_slice_mut(&mut g_ids)).unwrap();
+    c.download(&bv, 0, bytemuck::cast_slice_mut(&mut g_vals)).unwrap();
+    for r in 0..n_rows {
+        let mut cpu: Vec<(u32, f32)> = logits[r * n_vocab..(r + 1) * n_vocab]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u32, v))
+            .collect();
+        cpu.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for j in 0..top_k {
+            assert_eq!(g_ids[r * top_k + j], cpu[j].0, "row {r} rank {j} id");
+            assert_eq!(g_vals[r * top_k + j], cpu[j].1, "row {r} rank {j} val");
+        }
+    }
+}
+
+#[test]
+fn vk_dflash_attn_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(6505);
+    let (q_len, ctx_len, ring_cap, slot0) = (4usize, 10usize, 12usize, 7usize);
+    let (n_head, n_kv, hd) = (8usize, 2usize, 128usize);
+    let kv_dim = n_kv * hd;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+
+    let q: Vec<f32> = (0..q_len * n_head * hd).map(|_| rng.f() * 0.5).collect();
+    let k_ctx: Vec<f32> = (0..ctx_len * kv_dim).map(|_| rng.f() * 0.5).collect();
+    let v_ctx: Vec<f32> = (0..ctx_len * kv_dim).map(|_| rng.f() * 0.5).collect();
+    let k_blk: Vec<f32> = (0..q_len * kv_dim).map(|_| rng.f() * 0.5).collect();
+    let v_blk: Vec<f32> = (0..q_len * kv_dim).map(|_| rng.f() * 0.5).collect();
+
+    let mut k_ring = vec![0f32; ring_cap * kv_dim];
+    let mut v_ring = vec![0f32; ring_cap * kv_dim];
+    for j in 0..ctx_len {
+        let s = (slot0 + j) % ring_cap;
+        k_ring[s * kv_dim..(s + 1) * kv_dim].copy_from_slice(&k_ctx[j * kv_dim..(j + 1) * kv_dim]);
+        v_ring[s * kv_dim..(s + 1) * kv_dim].copy_from_slice(&v_ctx[j * kv_dim..(j + 1) * kv_dim]);
+    }
+
+    let bq = c.create_device_buffer((q.len() * 4) as u64).unwrap();
+    let bkc = c.create_device_buffer((k_ring.len() * 4) as u64).unwrap();
+    let bvc = c.create_device_buffer((v_ring.len() * 4) as u64).unwrap();
+    let bkb = c.create_device_buffer((k_blk.len() * 4) as u64).unwrap();
+    let bvb = c.create_device_buffer((v_blk.len() * 4) as u64).unwrap();
+    let bout = c.create_device_buffer((q.len() * 4) as u64).unwrap();
+
+    c.upload(&bq, 0, bytemuck::cast_slice(&q)).unwrap();
+    c.upload(&bkc, 0, bytemuck::cast_slice(&k_ring)).unwrap();
+    c.upload(&bvc, 0, bytemuck::cast_slice(&v_ring)).unwrap();
+    c.upload(&bkb, 0, bytemuck::cast_slice(&k_blk)).unwrap();
+    c.upload(&bvb, 0, bytemuck::cast_slice(&v_blk)).unwrap();
+
+    let mut rec = c.begin();
+    rec.dflash_attn(
+        &bq,
+        &bkc,
+        &bvc,
+        &bkb,
+        &bvb,
+        &bout,
+        q_len as u32,
+        slot0 as u32,
+        ctx_len as u32,
+        ring_cap as u32,
+        n_head as u32,
+        n_kv as u32,
+        hd as u32,
+        scale,
+    );
+    rec.finish_and_wait().unwrap();
+
+    let mut gpu = vec![0f32; q.len()];
+    c.download(&bout, 0, bytemuck::cast_slice_mut(&mut gpu)).unwrap();
+
+    let mut max_err = 0f32;
+    for qi in 0..q_len {
+        for h in 0..n_head {
+            let kvh = h / (n_head / n_kv);
+            let qrow = &q[(qi * n_head + h) * hd..(qi * n_head + h + 1) * hd];
+            let mut scores = Vec::with_capacity(ctx_len + q_len);
+            for j in 0..ctx_len + q_len {
+                let krow = if j < ctx_len {
+                    &k_ctx[j * kv_dim + kvh * hd..j * kv_dim + (kvh + 1) * hd]
+                } else {
+                    let b = j - ctx_len;
+                    &k_blk[b * kv_dim + kvh * hd..b * kv_dim + (kvh + 1) * hd]
+                };
+                let dot: f32 = qrow.iter().zip(krow).map(|(a, b)| a * b).sum();
+                scores.push(dot * scale);
+            }
+            let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for d in 0..hd {
+                let mut acc = 0f32;
+                for (j, &e) in exps.iter().enumerate() {
+                    let v = if j < ctx_len {
+                        v_ctx[j * kv_dim + kvh * hd + d]
+                    } else {
+                        v_blk[(j - ctx_len) * kv_dim + kvh * hd + d]
+                    };
+                    acc += (e / sum) * v;
+                }
+                let err = (gpu[(qi * n_head + h) * hd + d] - acc).abs();
+                if err > max_err {
+                    max_err = err;
+                }
+            }
+        }
+    }
+    assert!(max_err < 1e-5, "max_err={max_err}");
 }
 
 #[test]
@@ -3571,4 +3974,69 @@ fn vk_copy_queue_bench() {
         best = best.min(t.elapsed().as_secs_f64());
     }
     eprintln!("copy queue: {:.1} GB/s", bytes as f64 / best / 1e9);
+}
+
+/// Bidirectional vision attention of every head width against a CPU softmax. Run it with OCAK_VK_SHARED_MAX=32768 too
+/// (head_dim 96 has a smaller build there).
+#[test]
+fn vk_attention_bidir_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(77);
+    for hd in [64usize, 72, 96] {
+        let (n, nh) = (150usize, 4usize);
+        let d = nh * hd;
+        let qkv: Vec<f32> = (0..n * 3 * d).map(|_| rng.f()).collect();
+        let bi = c.create_device_buffer((qkv.len() * 4) as u64).unwrap();
+        let bo = c.create_device_buffer((n * d * 4) as u64).unwrap();
+        c.upload(&bi, 0, bytemuck::cast_slice(&qkv)).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut rec = c.begin();
+        rec.attention_bidir(&bi, &bo, n as u32, nh as u32, hd as u32, d as u32, scale);
+        rec.finish_and_wait().unwrap();
+        let mut got = vec![0f32; n * d];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
+        for r in 0..n {
+            for h in 0..nh {
+                let q = &qkv[r * 3 * d + h * hd..][..hd];
+                let p: Vec<f32> = (0..n)
+                    .map(|t| {
+                        let k = &qkv[t * 3 * d + d + h * hd..][..hd];
+                        (q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale).exp()
+                    })
+                    .collect();
+                let z: f32 = p.iter().sum();
+                for j in 0..hd {
+                    let want = (0..n).map(|t| p[t] * qkv[t * 3 * d + 2 * d + h * hd + j]).sum::<f32>() / z;
+                    let err = (got[r * d + h * hd + j] - want).abs();
+                    assert!(err < 1e-4, "hd={hd} row={r} head={h} dim={j}: err {err}");
+                }
+            }
+        }
+    }
+}
+
+/// A driver may compute tanh from exp(x), which overflows past 88 and gives NaN (AMD on Windows). Activations reach that, so
+/// their shaders clamp the argument. Attention scores and the gates listed here stay far below it.
+#[test]
+fn activation_tanh_arguments_are_clamped() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders");
+    for f in std::fs::read_dir(dir).unwrap().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".comp") || name.contains("att") || name == "inkling_ctrl.comp" {
+            continue;
+        }
+        let src = std::fs::read_to_string(f.path()).unwrap();
+        for line in src.lines().map(|l| l.split("//").next().unwrap_or("")) {
+            assert_eq!(line.matches("tanh(").count(), line.matches("tanh(clamp(").count(), "{name}: {line}");
+        }
+    }
+}
+
+/// `Sg32Policy::AllButMatmuls` runs these at any subgroup width.
+#[test]
+fn tiled_matmuls_have_no_subgroup_operations() {
+    for f in ["qmm_q8.comp", "qmm_tiled.comp", "dequant_i8.glsl", "dequant8.glsl"] {
+        let src = std::fs::read_to_string(format!("{}/shaders/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert!(!src.contains("subgroup") && !src.contains("gl_Subgroup"), "{f}");
+    }
 }

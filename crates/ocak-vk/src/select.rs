@@ -27,6 +27,7 @@ pub(crate) fn qmmt_index(ty: WType) -> usize {
         WType::PTQ1_0 => 20,
         WType::Q5_0 => 21,
         WType::Q5_1 => 22,
+        WType::MXFP4 => 23,
     }
 }
 
@@ -52,6 +53,8 @@ pub(crate) fn qmmq_index(ty: WType) -> Option<usize> {
         WType::PTQ1_0 => Some(16),
         WType::Q5_0 => Some(17),
         WType::Q4_0 => Some(18),
+        WType::Q5_1 => Some(19),
+        WType::MXFP4 => Some(20),
         _ => None,
     }
 }
@@ -70,10 +73,35 @@ pub(crate) fn mmq_enabled() -> bool {
     *V.get_or_init(|| std::env::var("OCAK_MMQ").map_or(true, |v| v != "0"))
 }
 
+static QMV_INT8_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Scoped override for `qmv_int8_enabled()` (for tests that need f32 decode activations even after
+/// earlier tests in the same process have initialized the `OCAK_QMV_INT8` cache). Restores the
+/// previous state on drop.
+pub struct QmvInt8Guard(u8);
+
+impl Drop for QmvInt8Guard {
+    fn drop(&mut self) {
+        QMV_INT8_OVERRIDE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Temporarily override `qmv_int8_enabled()` until the returned guard is dropped.
+pub fn override_qmv_int8(enabled: bool) -> QmvInt8Guard {
+    let prev = QMV_INT8_OVERRIDE.swap(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    QmvInt8Guard(prev)
+}
+
 /// Integer-dot decode matvec (qmv_q8.comp) unless OCAK_QMV_INT8=0.
 pub(crate) fn qmv_int8_enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_QMV_INT8").map_or(true, |v| v != "0"))
+    match QMV_INT8_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *V.get_or_init(|| std::env::var("OCAK_QMV_INT8").map_or(true, |v| v != "0"))
+        }
+    }
 }
 
 /// Device scratch for int8-quantized activations (bump-allocated per recording).
@@ -95,8 +123,6 @@ pub(crate) const QMMQ_BN: u32 = 256;
 pub(crate) const QMMG_BN: u32 = 32;
 /// Tokens per workgroup in mla_attn_prefill.comp (its TOKS).
 pub(crate) const MLA_PREFILL_TOKS: u32 = 2;
-/// Query tokens per workgroup in mla_mha_prefill.comp (its R).
-pub(crate) const MLA_MHA_ROWS: u32 = 64;
 
 /// Column tile of the grouped integer-dot kernel (qmm_q8.comp -DGROUPED: TN = 4).
 pub(crate) const QMMQG_BN: u32 = 64;
@@ -141,13 +167,18 @@ pub(crate) fn deltanet_chunk() -> bool {
     *V.get_or_init(|| std::env::var("OCAK_DELTANET_CHUNK").is_ok_and(|v| v != "0"))
 }
 
-/// Split-K target workgroup count for small-m tiled matmuls (env OCAK_QMM_SPLITK, default 160).
-pub(crate) fn qmm_splitk_target(kblocks: u32) -> u32 {
+/// Split-K target workgroup count for small-m tiled matmuls (env `OCAK_QMM_SPLITK`).
+/// Discrete GPUs (32–80 CUs) default to 160 / 384; AMD APUs (2-16 CUs) use
+/// smaller targets (48 / 96) to avoid over-splitting and `sum_splits` overhead.
+pub(crate) fn qmm_splitk_target(kblocks: u32, amd_apu: bool) -> u32 {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let env = *V.get_or_init(|| std::env::var("OCAK_QMM_SPLITK").ok().and_then(|s| s.parse().ok()));
-    // Large-K down projections (k >= 4096) amortize sum_splits easily and avoid tail-wave stalls
-    // on small-m (e.g. 2048-row) dense layers.
-    env.unwrap_or(if kblocks >= 128 { 384 } else { 160 })
+    env.unwrap_or(match (amd_apu, kblocks >= 128) {
+        (true, true) => 96,
+        (true, false) => 48,
+        (false, true) => 384,
+        (false, false) => 160,
+    })
 }
 
 /// Whether to use the wider TN=16 (BN=256) dense int8 GEMM variant for non-`HAS_MIN` formats.
@@ -169,8 +200,85 @@ pub(crate) fn use_qmm_tn16(vendor_id: u32, device_name: &str) -> bool {
     .any(|p| up.contains(p))
 }
 
-/// Smallest batch that uses the tiled prefill matmul (env `OCAK_QMMT_MIN`, default 32).
-pub(crate) fn qmmt_min_batch() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_QMMT_MIN").ok().and_then(|s| s.parse().ok()).unwrap_or(32))
+/// Whether to use the integer-dot prefill matmul (`qmm_q8`) by default for this device. AMD APUs before RDNA2 (GCN 5 /
+/// Vega) have no int8 dot product (drivers emulate it) but packed fp16 at twice the rate, so the fp16 tiles are ~45-50 %
+/// faster there; decode keeps `qmv_int8`. `OCAK_MMQ=0|1` overrides this.
+pub(crate) fn use_mmq_prefill(vendor_id: u32, integrated: bool, int8_dot: bool) -> bool {
+    if let Ok(v) = std::env::var("OCAK_MMQ") {
+        return v != "0";
+    }
+    use_mmq_prefill_default(vendor_id, integrated, int8_dot)
+}
+
+fn use_mmq_prefill_default(vendor_id: u32, integrated: bool, int8_dot: bool) -> bool {
+    vendor_id != 0x1002 || !integrated || int8_dot
+}
+
+/// Smallest batch that uses the tiled prefill matmul (env `OCAK_QMMT_MIN`, default 9 = `qmv_q8` `MAXB + 1`).
+pub(crate) fn qmmt_min_batch(vendor_id: u32, integrated: bool) -> u32 {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("OCAK_QMMT_MIN").ok().and_then(|s| s.parse().ok()))
+        .unwrap_or_else(|| qmmt_default(vendor_id, integrated, qmm_any_width(vendor_id, integrated)))
+}
+
+/// Whether the tiled matmuls run at the width the driver picks on GPUs whose pipelines are pinned to 32 lanes (Intel). At
+/// 32 lanes Mesa's compiler spills registers 900-1000 times in the dense int8 ones for Iris Xe, at the 8 lanes it picks
+/// itself 0-46 times: 976 tokens of Ornith-1.5-35B-A3B Q4_K_M went from 34 (matvecs only) to 95 tok/s there (issue #9).
+/// Default on Intel's integrated GPUs; Arc cards are unmeasured. `OCAK_VK_QMM_ANY_WIDTH=0|1` overrides it.
+pub(crate) fn qmm_any_width(vendor_id: u32, integrated: bool) -> bool {
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    V.get_or_init(|| match std::env::var("OCAK_VK_QMM_ANY_WIDTH").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    })
+    .unwrap_or_else(|| qmm_any_width_default(vendor_id, integrated))
+}
+
+fn qmm_any_width_default(vendor_id: u32, integrated: bool) -> bool {
+    vendor_id == 0x8086 && integrated
+}
+
+/// Pinned to 32 lanes, the tiled matmuls never pay on Intel's integrated GPUs: on an Iris Xe the matvecs are 2.9x / 2.3x / 2.9x as fast for 35 /
+/// 183 / 976 tokens (Ornith-1.5-35B-A3B Q4_K_M, issue #9). Arc cards are unmeasured: only short batches avoid them.
+fn qmmt_default(vendor_id: u32, integrated: bool, any_width: bool) -> u32 {
+    if any_width {
+        return 9;
+    }
+    match (vendor_id == 0x8086, integrated) {
+        (true, true) => u32::MAX,
+        (true, false) => 64,
+        _ => 9,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tiled_matmul_threshold_by_gpu() {
+        let default = |v, i| super::qmmt_default(v, i, super::qmm_any_width_default(v, i));
+        assert_eq!(default(0x8086, true), 9);
+        assert_eq!(default(0x8086, false), 64);
+        assert_eq!(default(0x1002, true), 9);
+        assert_eq!(default(0x10de, false), 9);
+        assert_eq!(super::qmmt_default(0x8086, true, false), u32::MAX);
+        for (v, i) in [(0x8086, false), (0x1002, true), (0x1002, false), (0x10de, false)] {
+            assert!(!super::qmm_any_width_default(v, i));
+        }
+    }
+
+    #[test]
+    fn splitk_target_scales_down_on_amd_apus() {
+        assert!(super::qmm_splitk_target(64, true) < super::qmm_splitk_target(64, false));
+        assert!(super::qmm_splitk_target(256, true) < super::qmm_splitk_target(256, false));
+    }
+
+    #[test]
+    fn mmq_prefill_disabled_only_on_amd_apus_without_int8_dot() {
+        assert!(!super::use_mmq_prefill_default(0x1002, true, false));
+        assert!(super::use_mmq_prefill_default(0x1002, true, true));
+        assert!(super::use_mmq_prefill_default(0x1002, false, false));
+        assert!(super::use_mmq_prefill_default(0x8086, true, false));
+        assert!(super::use_mmq_prefill_default(0x10de, false, true));
+    }
 }

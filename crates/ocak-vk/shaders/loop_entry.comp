@@ -1,0 +1,33 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Input of a loop of the recurrent block (Dory 2.0): l = z + h (loop state + output of the input block), and
+// x = l in the first loop, else x = rms_norm(l) * w + s + h * m. Workgroup y = row.
+layout(local_size_x = 512) in;
+layout(set = 0, binding = 0) readonly buffer Z { float z[]; };
+layout(set = 0, binding = 1) readonly buffer H { float h[]; };
+layout(set = 0, binding = 2) readonly buffer W { float w[]; };
+layout(set = 0, binding = 3) readonly buffer S { float s[]; };
+layout(set = 0, binding = 4) readonly buffer M { float m[]; };
+layout(set = 0, binding = 5) buffer L { float l[]; };
+layout(set = 0, binding = 6) writeonly buffer X { float x[]; };
+layout(push_constant) uniform PC { uint n; float eps; uint first; } pc;
+shared float sm[16];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint ro = gl_WorkGroupID.y * pc.n;
+    float acc = 0.0;
+    for (uint i = tid; i < pc.n; i += 512u) {
+        float v = z[ro + i] + h[ro + i];
+        l[ro + i] = v;
+        if (pc.first != 0u) x[ro + i] = v;
+        acc += v * v;
+    }
+    if (pc.first != 0u) return;
+    float s32 = subgroupClusteredAdd(acc, 32u);
+    if ((tid & 31u) == 0u) sm[tid >> 5] = s32;
+    barrier();
+    float tot = 0.0;
+    for (uint j = 0u; j < 16u; j++) tot += sm[j];
+    float scale = inversesqrt(tot / float(pc.n) + pc.eps);
+    for (uint i = tid; i < pc.n; i += 512u) x[ro + i] = l[ro + i] * scale * w[i] + s[i] + h[ro + i] * m[i];
+}

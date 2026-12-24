@@ -42,3 +42,11 @@ pub fn clamp_to_host(bytes: u64) -> u64 {
         a => bytes.min(a),
     }
 }
+
+/// Whether keeping `bytes` more of parked conversations in host memory leaves enough RAM free (`OCAK_PARK_RESERVE_MB`,
+/// default 2048); true when the available RAM is unknown.
+pub(crate) fn host_has_room(bytes: u64) -> bool {
+    let mb = std::env::var("OCAK_PARK_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok());
+    let want = bytes + (mb.unwrap_or(2048) << 20);
+    clamp_to_host(want) == want
+}

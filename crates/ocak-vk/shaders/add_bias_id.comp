@@ -1,0 +1,19 @@
+#version 460
+// Add per-expert bias: y[y_off + s * m + col] += bias[ids[slot_base + s] * m + col]
+// for s in 0..count, col in 0..m. Grid = (ceil(m / 256), count, 1).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Y { float y[]; };
+layout(set = 0, binding = 1) readonly buffer Bias { float b[]; };
+layout(set = 0, binding = 2) readonly buffer Ids { uint ids[]; };
+layout(push_constant) uniform PC {
+    uint y_off;
+    uint slot_base;
+    uint m;
+} pc;
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    if (col >= pc.m) return;
+    uint s = gl_WorkGroupID.y;
+    uint e = ids[pc.slot_base + s];
+    y[pc.y_off + s * pc.m + col] += b[e * pc.m + col];
+}

@@ -100,9 +100,30 @@ pub fn geglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
     }
 }
 
+/// Gated GELU, exact (erf) form: `out = gelu(gate) * up`.
+pub fn geglu_erf(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
+        // Abramowitz & Stegun 7.1.26 (error below 1.5e-7).
+        let z = g * std::f32::consts::FRAC_1_SQRT_2;
+        let a = z.abs();
+        let t = 1.0 / (1.0 + 0.3275911 * a);
+        let e = 1.0 - (((((1.061_405_4 * t - 1.453_152_1) * t) + 1.421_413_8) * t - 0.284_496_72) * t + 0.254_829_6) * t * (-a * a).exp();
+        *o = 0.5 * g * (1.0 + e.copysign(z)) * u;
+    }
+}
+
 pub fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
     for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
         *o = g / (1.0 + (-g).exp()) * u;
+    }
+}
+
+/// Clamped SwiGLU (`gpt-oss`): `(x / (1 + exp(-alpha * x))) * (y + 1)` with `x = min(gate, limit)`, `y = clamp(up, -limit, limit)`.
+pub fn swiglu_oai(gate: &[f32], up: &[f32], out: &mut [f32], alpha: f32, limit: f32) {
+    for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
+        let x = g.min(limit);
+        let y = u.clamp(-limit, limit);
+        *o = (x / (1.0 + (-alpha * x).exp())) * (y + 1.0);
     }
 }
 
@@ -307,6 +328,7 @@ pub fn attention_swa_cap(
 /// `attention_swa_cap` for the query at `pos` when the keys up to `vis_end - 1` are visible even ahead of it (the
 /// tokens of one image on Gemma 3 and Gemma 4 12B+ attend to each other in both directions); `vis_end <= pos + 1`
 /// is plain causal attention.
+#[allow(clippy::too_many_arguments)]
 pub fn attention_swa_cap_vis(
     q: &[f32],
     kv: &[f32],
@@ -320,6 +342,39 @@ pub fn attention_swa_cap_vis(
     vis_end: usize,
     sliding_window: usize,
     softcap: f32,
+) {
+    attention_swa_cap_vis_sinks(
+        q,
+        kv,
+        layer_off,
+        page_table,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        pos,
+        vis_end,
+        sliding_window,
+        softcap,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attention_swa_cap_vis_sinks(
+    q: &[f32],
+    kv: &[f32],
+    layer_off: usize,
+    page_table: &[u32],
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    vis_end: usize,
+    sliding_window: usize,
+    softcap: f32,
+    sinks: Option<&[f32]>,
 ) {
     let kv_dim = n_kv_heads * head_dim;
     let group = n_heads / n_kv_heads;
@@ -357,10 +412,16 @@ pub fn attention_swa_cap_vis(
             scores[t] = s;
             mx = mx.max(s);
         }
+        if let Some(sk) = sinks {
+            mx = mx.max(sk[h]);
+        }
         let mut sum = 0f32;
         for s in scores[t_start..=t_last].iter_mut() {
             *s = (*s - mx).exp();
             sum += *s;
+        }
+        if let Some(sk) = sinks {
+            sum += (sk[h] - mx).exp();
         }
         let inv_sum = 1.0 / sum;
         let oh = &mut out[h * head_dim..(h + 1) * head_dim];

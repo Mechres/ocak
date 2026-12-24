@@ -18,7 +18,7 @@ void main() {
     uint gu_base = s_idx * (2u * pc.n_ff);
     float g = gu[gu_base + i] * sc;
     float u = gu[gu_base + pc.n_ff + i] * sc;
-    float act = pc.beta * tanh(g / pc.beta) * (1.0 / (1.0 + exp(-g)));
-    float lin = (pc.lin_beta > 0.0) ? (pc.lin_beta * tanh(u / pc.lin_beta)) : u;
+    float act = pc.beta * tanh(clamp(g / pc.beta, -20.0, 20.0)) * (1.0 / (1.0 + exp(-g)));
+    float lin = (pc.lin_beta > 0.0) ? (pc.lin_beta * tanh(clamp(u / pc.lin_beta, -20.0, 20.0))) : u;
     o[s_idx * pc.n_ff + i] = act * lin;
 }

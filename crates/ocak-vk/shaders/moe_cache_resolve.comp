@@ -1,4 +1,5 @@
 #version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
 // Expert cache lookup for one MoE layer use (decode): maps the routed expert ids to slots of a small VRAM
 // cache holding a subset of the layer's experts, LRU-evicting for the ids that are not resident.
 //   state[0]                      = use counter (clock)
@@ -7,8 +8,9 @@
 //   state[1+E+S .. 1+E+2S)        = stamp: clock of the slot's last use
 //   state[1+E+2S], state[1+E+2S+1] = running totals of hits and misses (diagnostics)
 //   misses[0]                     = number of misses, then (expert, slot) pairs to copy in
-// Single workgroup of 128 threads (S <= 128, n_used <= 32). Slots used by this call are never evicted
-// by it, so S must be >= n_used.
+// Single workgroup of 128 threads (S <= 128, n_used <= 128; the small-batch callers pass at most 32, the batched
+// multi-slot decode up to 128 = 16 tokens x 8 experts). Slots used by this call are never evicted by it, so S must
+// be >= n_used.
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer Ids { uint ids[]; };
 // coherent: invocations read entries another invocation of the workgroup wrote (after memoryBarrierBuffer + barrier).
@@ -17,73 +19,110 @@ layout(set = 0, binding = 2) writeonly buffer SlotIds { uint slot_ids[]; };
 layout(set = 0, binding = 3) writeonly buffer Misses { uint misses[]; };
 // id_off: the call maps ids[id_off ..< id_off + n_used] and writes slot_ids at the same indices.
 layout(push_constant) uniform PC { uint n_used; uint n_expert; uint n_slots; uint id_off; } pc;
-shared uint red[128];
-shared uint pending[32];
-shared uint victim;
+shared uint red_st[2][32];
+shared uint red_id[2][32];
+shared uint pending[128];
+shared uint req_ids[128];
+shared uint touched[128];
+shared uint has_miss;
+shared uint has_dup;
+const uint LRFU_BONUS = 4u;
+const uint LRFU_MAX_BONUS = 16u;
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint sgl = gl_SubgroupInvocationID;
+    uint n_sg = gl_NumSubgroups;
     uint clk = state[0] + 1u;
     uint tbl = 1u;
     uint own = 1u + pc.n_expert;
     uint stp = own + pc.n_slots;
-    if (tid < 32u) pending[tid] = 0u;
+    if (tid == 0u) {
+        has_miss = 0u;
+        has_dup = 0u;
+    }
+    pending[tid] = 0u;
+    touched[tid] = 0u;
     barrier();
+    uint my_e = 0xFFFFFFFFu;
     // Hits first, so a miss can never evict a slot that another id of this call needs.
     if (tid < pc.n_used) {
-        uint e = ids[pc.id_off + tid];
-        uint t = state[tbl + e];
+        my_e = ids[pc.id_off + tid];
+        req_ids[tid] = my_e;
+        uint t = state[tbl + my_e];
         if (t != 0u) {
-            state[stp + t - 1u] = clk;
-            slot_ids[pc.id_off + tid] = t - 1u;
+            uint s = t - 1u;
+            touched[s] = 1u;
+            slot_ids[pc.id_off + tid] = s;
         } else {
             pending[tid] = 1u;
+            atomicOr(has_miss, 1u);
         }
     }
-    memoryBarrierBuffer();
     memoryBarrierShared();
     barrier();
+    // Single writer per touched slot: boost priority by LRFU_BONUS (capped at clk + LRFU_MAX_BONUS),
+    // preventing one-shot rare experts from evicting frequently used ones while still aging out stale slots.
+    uint my_stp = (tid < pc.n_slots) ? state[stp + tid] : 0xFFFFFFFFu;
+    if (tid < pc.n_slots && touched[tid] != 0u) {
+        state[stp + tid] = min(max(my_stp, clk) + LRFU_BONUS, clk + LRFU_MAX_BONUS);
+        my_stp = 0xFFFFFFFFu;
+    }
     uint nm = 0u;
-    for (uint i = 0u; i < pc.n_used; i++) {
-        if (pending[i] == 0u) continue;
-        // The same expert may appear twice in one call (several tokens): a miss already served earlier in this
-        // loop is a hit now.
-        uint again = state[tbl + ids[pc.id_off + i]];
-        if (again != 0u) {
-            if (tid == 0u) slot_ids[pc.id_off + i] = again - 1u;
-            continue;
+    if (has_miss != 0u) {
+        // Mark duplicate misses in parallel so the miss loop only processes unique misses.
+        if (pending[tid] != 0u) {
+            for (uint j = 0u; j < tid; j++) {
+                if (req_ids[j] == my_e) {
+                    pending[tid] = 2u;
+                    atomicOr(has_dup, 1u);
+                    break;
+                }
+            }
         }
-        // Least recently used slot not touched by this call (lowest index on ties).
-        uint st = (tid < pc.n_slots) ? state[stp + tid] : 0xFFFFFFFFu;
-        if (st == clk) st = 0xFFFFFFFFu;
-        red[tid] = st;
         barrier();
-        for (uint s = 64u; s > 0u; s >>= 1) {
-            if (tid < s) red[tid] = min(red[tid], red[tid + s]);
+        for (uint i = 0u; i < pc.n_used; i++) {
+            if (pending[i] != 1u) continue;
+            // Least recently used slot not touched by this call (lowest index on ties).
+            uint sg_min = subgroupMin(my_stp);
+            uint sg_idx = subgroupMin((my_stp == sg_min) ? tid : 0xFFFFFFFFu);
+            uint pp = nm & 1u;
+            if (sgl == 0u) {
+                red_st[pp][sg] = sg_min;
+                red_id[pp][sg] = sg_idx;
+            }
             barrier();
+            uint best_st = red_st[pp][0];
+            uint v = red_id[pp][0];
+            for (uint s = 1u; s < n_sg; s++) {
+                uint cs = red_st[pp][s];
+                uint ci = red_id[pp][s];
+                if (cs < best_st || (cs == best_st && ci < v)) {
+                    best_st = cs;
+                    v = ci;
+                }
+            }
+            if (tid == v) my_stp = 0xFFFFFFFFu;
+            if (tid == 0u) {
+                uint e = req_ids[i];
+                uint old = state[own + v];
+                if (old != 0u) state[tbl + old - 1u] = 0u;
+                state[tbl + e] = v + 1u;
+                state[own + v] = e + 1u;
+                state[stp + v] = clk;
+                slot_ids[pc.id_off + i] = v;
+                misses[1u + 2u * nm] = e;
+                misses[2u + 2u * nm] = v;
+            }
+            nm++;
         }
-        uint mn = red[0];
-        barrier();
-        red[tid] = (tid < pc.n_slots && st == mn) ? tid : 0xFFFFFFFFu;
-        barrier();
-        for (uint s = 64u; s > 0u; s >>= 1) {
-            if (tid < s) red[tid] = min(red[tid], red[tid + s]);
+        if (has_dup != 0u) {
+            memoryBarrierBuffer();
             barrier();
+            if (tid < pc.n_used && pending[tid] == 2u) {
+                slot_ids[pc.id_off + tid] = state[tbl + my_e] - 1u;
+            }
         }
-        if (tid == 0u) {
-            uint v = red[0];
-            uint e = ids[pc.id_off + i];
-            uint old = state[own + v];
-            if (old != 0u) state[tbl + old - 1u] = 0u;
-            state[tbl + e] = v + 1u;
-            state[own + v] = e + 1u;
-            state[stp + v] = clk;
-            slot_ids[pc.id_off + i] = v;
-            misses[1u + 2u * nm] = e;
-            misses[2u + 2u * nm] = v;
-        }
-        nm++;
-        memoryBarrierBuffer();
-        barrier();
     }
     if (tid == 0u) {
         misses[0] = nm;

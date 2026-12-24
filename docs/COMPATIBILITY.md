@@ -26,9 +26,8 @@ wrongly. They can still be served through the llama-server bridge.
 
 ## Likely next architectures, by reuse
 - Dense, near the existing path: `granite` (scaling multipliers), `smollm3` (NoPE layers). (`phi3`,
-  `gemma2` and `olmo2` are done as of 0.1.1.)
+  `gemma2` and `olmo2` are done as of 0.1.1; `gpt-oss` and `deepseek2` are now implemented as well.)
 - MoE on the `qwen3moe` router path: `olmoe`, Mixtral/Qwen2-MoE variants.
-- Larger: gpt-oss (MXFP4, attention sinks), DeepSeek-V2 (MLA exists for Xing).
 
 ## phi3 notes
 - Fused `attn_qkv` and `ffn_up` (gate rows then up rows) are exposed as separate row-range views at GGUF open,

@@ -10,6 +10,7 @@ pub(crate) fn image_marker(arch: &str) -> &'static str {
     match arch {
         "gemma4" => "<|image><|image|><image|>",
         "gemma3" => "<start_of_image><image_soft_token><end_of_image>",
+        "muse-glimmer" => "<|image_start|><|patch|><|image_end|>",
         _ => "<|vision_start|><|image_pad|><|vision_end|>",
     }
 }
@@ -44,13 +45,18 @@ pub(crate) const TOOL_RESPONSE_CLOSE: char = '\u{E013}';
 /// Reasoning tags of earlier assistant turns (Qwen3.5 history layout), also added tokens.
 pub(crate) const THINK_OPEN: char = '\u{E014}';
 pub(crate) const THINK_CLOSE: char = '\u{E015}';
-const TOOL_TAGS: [(char, &str); 6] = [
+/// LFM2's call tags.
+pub(crate) const LFM_CALL_OPEN: char = '\u{E016}';
+pub(crate) const LFM_CALL_CLOSE: char = '\u{E017}';
+const TOOL_TAGS: [(char, &str); 8] = [
     (TOOL_CALL_OPEN, "<tool_call>"),
     (TOOL_CALL_CLOSE, "</tool_call>"),
     (TOOL_RESPONSE_OPEN, "<tool_response>"),
     (TOOL_RESPONSE_CLOSE, "</tool_response>"),
     (THINK_OPEN, "<think>"),
     (THINK_CLOSE, "</think>"),
+    (LFM_CALL_OPEN, "<|tool_call_start|>"),
+    (LFM_CALL_CLOSE, "<|tool_call_end|>"),
 ];
 
 fn is_placeholder(c: char) -> bool {
@@ -318,6 +324,38 @@ pub(crate) fn decode_rgb(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn damaged_images_fail_cleanly() {
+        let img = image::RgbImage::from_fn(40, 24, |x, y| image::Rgb([x as u8 * 5, y as u8 * 9, 7]));
+        let files = [image::ImageFormat::Png, image::ImageFormat::Jpeg].map(|f| {
+            let mut buf = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut buf), f).unwrap();
+            buf
+        });
+        let iters = std::env::var("OCAK_FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 8) as usize
+        };
+        for i in 0..iters {
+            let mut b = files[i % 2].clone();
+            for _ in 0..1 + next() % 4 {
+                let at = next() % b.len();
+                b[at] = [0, 0xFF, 0x7F, next() as u8][next() % 4];
+            }
+            if next() % 4 == 0 {
+                b.truncate(next() % b.len());
+            }
+            let t = std::time::Instant::now();
+            // A panic fails the test.
+            let _ = decode_rgb(&b);
+            assert!(t.elapsed().as_secs() < 20, "image {i} took {:?}", t.elapsed());
+        }
+    }
 
     fn png_data_url() -> String {
         let img = image::RgbImage::from_fn(40, 24, |x, y| image::Rgb([x as u8 * 5, y as u8 * 9, 7]));

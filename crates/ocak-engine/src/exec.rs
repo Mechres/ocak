@@ -85,6 +85,12 @@ pub trait Executor: Send {
     fn reserve_context(&mut self, _tokens: usize, _fresh: bool) -> Result<(), EngineError> {
         Ok(())
     }
+    /// When no request or slot is active, the capacity to return to and how long to keep the reusable
+    /// prefix state warm first (ms). The engine drops every reusable KV pointer and slot state before
+    /// calling `reserve_context` to shrink. `None` (default) leaves the grown tier alone.
+    fn idle_shrink_target(&self) -> Option<(usize, u64)> {
+        None
+    }
     /// The hidden state the MTP drafter conditions on, from the last forward with `Out::hidden` (default: `hidden()`).
     fn mtp_hidden(&self) -> &[f32] {
         self.hidden()
@@ -313,6 +319,33 @@ pub trait Executor: Send {
         u32,
     )> {
         None
+    }
+    /// Also collect layer taps (`take_layer_taps`) in single-token `forward` steps, so a drafter can follow steps it does
+    /// not draft for.
+    fn set_tap_steps(&mut self, _on: bool) {}
+    /// Optional shared Vulkan context + token_embd + lm_head weights for DFlash speculative drafting.
+    #[cfg(feature = "vulkan")]
+    fn dflash_gpu_shared(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<ocak_vk::VkContext>,
+        std::sync::Arc<ocak_vk::Buffer>,
+        ocak_vk::WType,
+        u32,
+        u32,
+        std::sync::Arc<ocak_vk::Buffer>,
+        ocak_vk::WType,
+        u32,
+        u32,
+    )> {
+        None
+    }
+    /// Configure target layer indices whose residual-stream inputs (`inpL`) are captured during forward passes
+    /// (for DFlash feature fusion). Pass an empty slice to disable.
+    fn set_layer_taps(&mut self, _layers: &[usize], _max_rows: usize) {}
+    /// Drain the captured layer-input features since the last call, laid out as `[n_tokens, n_taps, n_embd]`.
+    fn take_layer_taps(&mut self) -> Vec<f32> {
+        Vec::new()
     }
     /// Optional shared HIP context, compiled kernels, and lm_head weight for HIP-accelerated MTP drafting.
     #[cfg(feature = "hip")]

@@ -28,14 +28,16 @@ layout(push_constant) uniform PC {
     float kq_scale;
     uint chunk;
     uint scratch_off;
+    uint n_heads;
 } pc;
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint g = tid >> 5;
     uint lane = tid & 31u;
-    uint nh = gl_NumWorkGroups.x * HG;
+    uint nh = pc.n_heads;
     uint h = gl_WorkGroupID.x * HG + g;
+    if (h >= nh) return;
     uint b = gl_WorkGroupID.y;
     uint s = gl_WorkGroupID.z;
     uint n_splits = gl_NumWorkGroups.z;

@@ -3,9 +3,11 @@
 pub mod batch;
 mod documents;
 mod hf;
+pub mod oneshot;
 pub mod reasoning;
 mod routes;
 mod security;
+mod starter;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -108,8 +110,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/ocak/documents/estimate", post(ocak_doc_estimate))
         .route("/v1/ocak/attachments", axum::routing::put(attachment_put))
         .route("/v1/ocak/attachments/{id}", get(attachment_get).delete(attachment_delete))
+        .route("/v1/ocak/starter", get(starter_picks))
         .route("/v1/ocak/hf/search", get(hf_search))
         .route("/v1/ocak/hf/files", get(hf_files))
+        .route("/v1/ocak/hf/fit", get(hf_fit))
         .route("/v1/ocak/hf/download", post(hf_download))
         .route("/v1/ocak/hf/downloads", get(hf_downloads))
         .route("/v1/ocak/hf/downloads/clear", post(hf_clear))

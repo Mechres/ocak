@@ -41,8 +41,29 @@ pub fn read_counters(ctx: &VkContext, state: &Buffer, n_expert: usize, slots: u3
     (c[0] as u64, c[1] as u64)
 }
 
-/// Most expert ids one `resolve` call can map (tokens x experts used per token).
+/// Most expert ids one `resolve` call can map for the decode-sized paths (tokens x experts used per token).
 pub const MAX_IDS: usize = 32;
+/// Upper bound of one `resolve` call that the resolve shader supports (batched multi-slot decode: up to 16 tokens).
+pub const MAX_IDS_LIMIT: usize = 128;
+
+/// Whether a prompt batch of `rows` tokens copies all experts of a host-memory layer to VRAM first, instead of letting
+/// the grouped matmuls read the ones it needs in place: the copy is a fixed cost that a short prompt does not earn back.
+/// Both read the same bytes with the same kernels, so the output is identical.
+///
+/// `min_rows` is a length below the model family's break-even on an RX 6700 XT (`docs/PERFORMANCE.md`). It applies to
+/// discrete AMD cards and to formats that read well in place there (Q5_K taken from Q4_K and Q6_K; IQ3_S does not);
+/// anything else always copies. `OCAK_MOE_STAGE_MIN` sets the length on every card (`0`: always copy).
+#[cfg(feature = "vulkan")]
+pub(crate) fn copy_experts_first(ctx: &ocak_vk::VkContext, rows: u32, min_rows: u32, types: &[ocak_vk::WType]) -> bool {
+    use ocak_vk::WType::*;
+    let min = match std::env::var("OCAK_MOE_STAGE_MIN").ok().and_then(|v| v.parse().ok()) {
+        Some(n) => n,
+        None if ctx.vendor_id() == 0x1002 && !ctx.is_integrated() => min_rows,
+        None => 0,
+    };
+    let in_place = |t| matches!(t, Q4_0 | Q4K | Q5K | Q6K | IQ4XS | MXFP4 | NVFP4 | IQ2XS);
+    rows >= min || !types.iter().all(|&t| in_place(t))
+}
 
 /// Default cache sizes (experts of 128 per host-resident layer), the best total time for a 2k-token prompt with a
 /// 400-token reply and for an 8k prompt with a 300-token reply in a sweep on a 12 GB RX 6700 XT (see
@@ -191,7 +212,7 @@ impl ExpertCache {
         first: usize,
         mid: impl FnOnce(&mut Recorder<'_>),
     ) {
-        debug_assert!(count as usize <= MAX_IDS && srcs.len() == self.bufs.len() && first <= srcs.len());
+        debug_assert!(count as usize <= MAX_IDS_LIMIT && srcs.len() == self.bufs.len() && first <= srcs.len());
         rec.moe_cache_resolve(ids, &self.state, slot_ids, misses, count, n_expert, self.slots);
         rec.barrier();
         mid(rec);
@@ -215,7 +236,7 @@ impl ExpertCache {
         srcs: &[&Buffer],
         slice_bytes: &[u64],
     ) {
-        debug_assert!(count as usize <= MAX_IDS && srcs.len() == self.bufs.len());
+        debug_assert!(count as usize <= MAX_IDS_LIMIT && srcs.len() == self.bufs.len());
         rec.moe_cache_resolve_at(ids, id_off, &self.state, slot_ids, misses, count, n_expert, self.slots);
         rec.barrier();
         self.fill_range(rec, misses, count, srcs, slice_bytes, 0, srcs.len());

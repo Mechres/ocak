@@ -2,8 +2,9 @@
 //! each page is taken out and handed to a vision model. DCT (JPEG) streams pass through untouched; Flate / LZW /
 //! ASCII85 pixel data (gray, RGB, CMYK or indexed colour, 1 to 16 bits) is re-encoded as PNG. CCITT fax, JBIG2 and
 //! JPEG 2000 (common in black-and-white scans) are refused by name.
-use lopdf::{Dictionary, Document, Object, Stream};
-use std::collections::HashSet;
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// A page image must have at least this many pixels (smaller ones are logos, stamps, bullets).
 const MIN_AREA: i64 = 160_000;
@@ -11,36 +12,117 @@ const MIN_AREA: i64 = 160_000;
 const MAX_PIXELS: i64 = 40 << 20;
 /// How many pages are looked at to find `max` page images (pages without one are skipped).
 const MAX_SCAN_PAGES: usize = 64;
-/// Largest decoded content stream / form XObject, and the sum over a document's streams (`check_streams`).
+/// Largest decoded content stream / form XObject, and the sum over a document's streams (`check_doc`).
 const MAX_STREAM: u64 = 128 << 20;
 const MAX_TOTAL_STREAMS: u64 = 1 << 30;
 /// Most bytes of page images one document may hand to the model (they are cached, and base64 doubles them in the
 /// request): real scans are a few MB a page.
 const MAX_SCAN_BYTES: usize = 64 << 20;
 
-/// Decoded size of a Flate stream without keeping it: stops one byte past `limit`.
-fn flate_len(st: &Stream, limit: u64) -> u64 {
-    use std::io::Read;
-    let mut n = 0u64;
-    let mut buf = [0u8; 64 << 10];
-    let mut dec = flate2::read::ZlibDecoder::new(st.content.as_slice()).take(limit + 1);
-    while let Ok(k) = dec.read(&mut buf) {
-        if k == 0 {
-            break;
+/// Collects at most `max` bytes, then fails.
+struct Capped {
+    out: Vec<u8>,
+    max: usize,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.out.len() + b.len() > self.max {
+            return Err(std::io::Error::other("too large"));
         }
-        n += k as u64;
+        self.out.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Decoded size of Flate data without keeping it: stops one byte past `limit`.
+fn flate_len(data: &[u8], limit: u64) -> u64 {
+    let count = |dec: &mut dyn std::io::Read| {
+        let mut n = 0u64;
+        let mut buf = [0u8; 64 << 10];
+        while n <= limit {
+            match dec.read(&mut buf) {
+                Ok(k) if k > 0 => n += k as u64,
+                _ => break,
+            }
+        }
+        n.min(limit + 1)
+    };
+    let n = count(&mut flate2::read::ZlibDecoder::new(data));
+    if n == 0 && data.len() > 2 {
+        // lopdf tries again without the header.
+        return count(&mut flate2::read::DeflateDecoder::new(&data[2..]));
     }
     n
 }
 
+/// How many bytes lopdf's `decompressed_content` (which has no limit) would make of a stream: stops past `limit`.
+fn inflated_len(st: &Stream, limit: u64) -> u64 {
+    use std::io::Read;
+    let filters = st.filters().unwrap_or_default();
+    if let [b"FlateDecode"] = filters[..] {
+        return flate_len(&st.content, limit);
+    }
+    let mut data = std::borrow::Cow::Borrowed(st.content.as_slice());
+    for f in filters {
+        let next = match f {
+            b"FlateDecode" => {
+                if flate_len(&data, limit) > limit {
+                    return limit + 1;
+                }
+                let mut v = Vec::new();
+                let _ = flate2::read::ZlibDecoder::new(&data[..]).read_to_end(&mut v);
+                if v.is_empty() && data.len() > 2 {
+                    let _ = flate2::read::DeflateDecoder::new(&data[2..]).read_to_end(&mut v);
+                }
+                v
+            }
+            b"LZWDecode" => {
+                let early = st.dict.get(b"DecodeParms").and_then(Object::as_dict).ok();
+                let early = early.and_then(|p| p.get(b"EarlyChange").and_then(Object::as_i64).ok()) != Some(0);
+                let mut dec = if early {
+                    weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+                } else {
+                    weezl::decode::Decoder::new(weezl::BitOrder::Msb, 8)
+                };
+                let mut w = Capped {
+                    out: Vec::new(),
+                    max: limit as usize,
+                };
+                if let Err(e) = dec.into_stream(&mut w).decode_all(&data[..]).status {
+                    if e.kind() == std::io::ErrorKind::Other {
+                        return limit + 1;
+                    }
+                }
+                w.out
+            }
+            // Never larger than its input, so lopdf can decode it here.
+            b"ASCII85Decode" => {
+                let mut d = Dictionary::new();
+                d.set("Filter", Object::Name(b"ASCII85Decode".to_vec()));
+                match Stream::new(d, data.into_owned()).decompressed_content() {
+                    Ok(v) => v,
+                    Err(_) => return 0,
+                }
+            }
+            // lopdf gives up here too.
+            _ => return 0,
+        };
+        data = std::borrow::Cow::Owned(next);
+    }
+    data.len() as u64
+}
+
 /// `Stream::decompressed_content` (which has no output limit: a few KB of Flate can inflate to gigabytes) after a
-/// bounded dry run. Only unfiltered and single-FlateDecode streams are decoded; chains are refused, since their
-/// inflated size cannot be checked without decoding the first stage.
+/// bounded dry run. Only unfiltered and single-FlateDecode streams are decoded; chains are refused.
 fn decoded(st: &Stream, limit: u64) -> Result<Vec<u8>, String> {
     match st.filters() {
         Err(_) => Ok(st.content.clone()),
         Ok(f) if f.len() == 1 && f[0] == b"FlateDecode" => {
-            if flate_len(st, limit) > limit {
+            if flate_len(&st.content, limit) > limit {
                 return Err(format!("a stream inflates to more than {} MiB", limit >> 20));
             }
             st.decompressed_content().map_err(|e| e.to_string())
@@ -49,36 +131,265 @@ fn decoded(st: &Stream, limit: u64) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Rejects a PDF with a stream (or streams in all) that inflates to an absurd size, before the text extractor, which
-/// inflates through lopdf without a limit, sees it.
-pub(super) fn check_streams(bytes: &[u8]) -> Result<(), String> {
-    let doc = std::panic::catch_unwind(|| Document::load_mem(bytes))
-        .map_err(|_| "the PDF could not be parsed".to_string())?
-        .map_err(|e| format!("the PDF could not be read ({e})"))?;
-    check_doc(&doc)
+fn find(b: &[u8], what: &[u8]) -> Option<usize> {
+    b.windows(what.len()).position(|w| w == what)
 }
 
+/// The parser inflates object streams and compressed cross-reference tables while it loads a file, without a limit:
+/// look at those in the raw bytes first.
+fn check_packed(bytes: &[u8]) -> Result<(), String> {
+    let (mut from, mut total) = (0, 0u64);
+    while let Some(p) = find(&bytes[from..], b"stream") {
+        let at = from + p;
+        let start = std::mem::replace(&mut from, at + 6);
+        if bytes[..at].ends_with(b"end") {
+            continue;
+        }
+        // The stream's dictionary, after the end of the previous stream's data.
+        let head = &bytes[start..at];
+        let head = &head[find(head, b"endstream").unwrap_or(0)..];
+        // `#` may spell the names in hexadecimal.
+        if find(head, b"ObjStm").is_none() && find(head, b"XRef").is_none() && !head.contains(&b'#') {
+            continue;
+        }
+        let data = &bytes[at + 6..];
+        let data = data.strip_prefix(b"\r").unwrap_or(data);
+        let data = data.strip_prefix(b"\n").unwrap_or(data);
+        let n = flate_len(data, MAX_STREAM);
+        total += n;
+        if n > MAX_STREAM || total > MAX_TOTAL_STREAMS {
+            return Err("the PDF inflates to an absurd size".into());
+        }
+    }
+    Ok(())
+}
+
+fn load(bytes: &[u8]) -> Result<Document, String> {
+    check_packed(bytes)?;
+    // The parser panics on some malformed files: contain it.
+    std::panic::catch_unwind(|| Document::load_mem(bytes))
+        .map_err(|_| "the PDF could not be parsed".to_string())?
+        .map_err(|e| format!("the PDF could not be read ({e})"))
+}
+
+/// Rejects a PDF with a stream (or streams in all) that inflates to an absurd size, before anything inflates it.
 fn check_doc(doc: &Document) -> Result<(), String> {
     let mut total = 0u64;
     for obj in doc.objects.values() {
         if let Object::Stream(st) = obj {
             // Images are inflated only by `decoded`, under a limit from their declared size.
-            if st.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"Image") {
+            if is_image(st) {
                 continue;
             }
-            if let Ok(f) = st.filters() {
-                if f.len() == 1 && f[0] == b"FlateDecode" {
-                    let n = flate_len(st, MAX_STREAM);
-                    if n > MAX_STREAM {
-                        return Err(format!("a stream inflates to more than {} MiB", MAX_STREAM >> 20));
-                    }
-                    total += n;
-                    if total > MAX_TOTAL_STREAMS {
-                        return Err("the PDF inflates to more than 1 GiB of stream data".into());
-                    }
-                }
+            let n = inflated_len(st, MAX_STREAM);
+            if n > MAX_STREAM {
+                return Err(format!("a stream inflates to more than {} MiB", MAX_STREAM >> 20));
+            }
+            total += n;
+            if total > MAX_TOTAL_STREAMS {
+                return Err("the PDF inflates to more than 1 GiB of stream data".into());
             }
         }
+    }
+    Ok(())
+}
+
+fn is_image(st: &Stream) -> bool {
+    st.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"Image")
+}
+
+/// The text of each page.
+pub(super) fn page_texts(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let doc = load(bytes)?;
+    // The parser and the text extractor panic on some malformed files: contain it.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texts(doc))).map_err(|_| "the PDF could not be parsed".to_string())?
+}
+
+fn texts(mut doc: Document) -> Result<Vec<String>, String> {
+    if doc.is_encrypted() {
+        // Many files are encrypted with an empty password.
+        doc.decrypt("").map_err(|e| format!("the PDF could not be read ({e})"))?;
+    }
+    // The text extractor inflates images it meets, to no use.
+    for o in doc.objects.values_mut() {
+        if let Object::Stream(st) = o {
+            if is_image(st) {
+                st.set_plain_content(Vec::new());
+            }
+        }
+    }
+    check_doc(&doc)?;
+    cut_parent_loops(&mut doc);
+    cut_form_loops(&mut doc)?;
+    let mut out = Vec::new();
+    for page in 1.. {
+        let mut s = String::new();
+        if pdf_extract::output_doc_page(&doc, &mut pdf_extract::PlainTextOutput::new(&mut s), page).is_err() {
+            break;
+        }
+        out.push(s);
+    }
+    Ok(out)
+}
+
+/// The text extractor looks up a page's inherited settings along `Parent` with a recursive call per step: cut chains
+/// that lead back to themselves, or are absurdly long.
+fn cut_parent_loops(doc: &mut Document) {
+    let mut cut = Vec::new();
+    for page in doc.get_pages().into_values() {
+        let (mut cur, mut seen) = (page, HashSet::new());
+        while let Ok(up) = doc
+            .get_dictionary(cur)
+            .and_then(|d| d.get(b"Parent"))
+            .and_then(Object::as_reference)
+        {
+            seen.insert(cur);
+            if seen.contains(&up) || seen.len() > 256 {
+                cut.push(cur);
+                break;
+            }
+            cur = up;
+        }
+    }
+    for id in cut {
+        // `get_dictionary` follows references; so does this.
+        let id = doc.dereference(&Object::Reference(id)).ok().and_then(|(i, _)| i).unwrap_or(id);
+        if let Ok(d) = doc.get_object_mut(id).and_then(Object::as_dict_mut) {
+            d.remove(b"Parent");
+        }
+    }
+}
+
+/// Deepest nesting of forms the text extractor is given (one recursive call each), and how much content all pages may
+/// draw, forms counted each time they are drawn.
+const MAX_FORM_DEPTH: usize = 24;
+const MAX_DRAWN_FORMS: usize = 1_000_000;
+
+struct Forms<'a> {
+    doc: &'a Document,
+    /// The names a stream draws, and its size.
+    draws: HashMap<ObjectId, (Rc<Vec<Vec<u8>>>, u64)>,
+    path: Vec<ObjectId>,
+    drawn: usize,
+    bytes: u64,
+    /// Forms, and names they must not draw.
+    cut: HashMap<ObjectId, HashSet<Vec<u8>>>,
+}
+
+fn drawn_names(content: &[u8]) -> Vec<Vec<u8>> {
+    let Ok(c) = lopdf::content::Content::decode(content) else {
+        return Vec::new();
+    };
+    let mut v = Vec::new();
+    for op in &c.operations {
+        if let ("Do", Some(Object::Name(n))) = (op.operator.as_str(), op.operands.first()) {
+            v.push(n.clone());
+        }
+    }
+    v
+}
+
+fn plain(st: &Stream) -> Vec<u8> {
+    st.decompressed_content().unwrap_or_else(|_| st.content.clone())
+}
+
+impl<'a> Forms<'a> {
+    fn spend(&mut self, n: u64) -> Result<(), String> {
+        self.drawn += 1;
+        self.bytes += n;
+        if self.drawn > MAX_DRAWN_FORMS || self.bytes > MAX_TOTAL_STREAMS {
+            return Err("the PDF draws an absurd amount of content".into());
+        }
+        Ok(())
+    }
+
+    /// Follows the drawn forms the way the text extractor does.
+    fn walk(&mut self, resources: &'a Dictionary, names: &[Vec<u8>]) -> Result<(), String> {
+        for name in names {
+            let doc = self.doc;
+            let entry = resources
+                .get(b"XObject")
+                .and_then(|x| doc.dereference(x))
+                .and_then(|(_, x)| x.as_dict());
+            let Ok((Some(id), Object::Stream(st))) = entry.and_then(|x| x.get(name)).and_then(|x| doc.dereference(x)) else {
+                continue;
+            };
+            if let Some(&from) = self.path.last() {
+                if self.cut.get(&from).is_some_and(|c| c.contains(name)) {
+                    continue;
+                }
+                if self.path.contains(&id) || self.path.len() >= MAX_FORM_DEPTH {
+                    self.cut.entry(from).or_default().insert(name.clone());
+                    continue;
+                }
+            }
+            let (inner, size) = self.draws.entry(id).or_insert_with(|| {
+                let c = plain(st);
+                (Rc::new(drawn_names(&c)), c.len() as u64)
+            });
+            let (inner, size) = (inner.clone(), *size);
+            self.spend(size)?;
+            let res = st
+                .dict
+                .get(b"Resources")
+                .and_then(|r| doc.dereference(r))
+                .and_then(|(_, r)| r.as_dict());
+            self.path.push(id);
+            self.walk(res.unwrap_or(resources), &inner)?;
+            self.path.pop();
+        }
+        Ok(())
+    }
+}
+
+/// The text extractor follows forms (content that other content draws) with a recursive call each: take the drawing
+/// that closes a loop out of a form that ends up drawing itself, and refuse a file whose forms multiply without end.
+fn cut_form_loops(doc: &mut Document) -> Result<(), String> {
+    let cut = {
+        let doc = &*doc;
+        let mut f = Forms {
+            doc,
+            draws: HashMap::new(),
+            path: Vec::new(),
+            drawn: 0,
+            bytes: 0,
+            cut: HashMap::new(),
+        };
+        let mut sizes: HashMap<ObjectId, u64> = HashMap::new();
+        for page in doc.get_pages().into_values() {
+            // A page may list the same stream any number of times.
+            for id in doc.get_page_contents(page) {
+                let n = *sizes.entry(id).or_insert_with(|| {
+                    doc.get_object(id)
+                        .and_then(Object::as_stream)
+                        .map_or(0, |s| inflated_len(s, MAX_STREAM))
+                });
+                f.spend(n)?;
+            }
+            let Some(&res) = page_resources(doc, page).first() else { continue };
+            // Nothing to follow without forms (images are XObjects too).
+            let Ok(xo) = res.get(b"XObject").and_then(|x| doc.dereference(x)).and_then(|(_, x)| x.as_dict()) else {
+                continue;
+            };
+            let forms = |v: &Object| matches!(doc.dereference(v), Ok((_, Object::Stream(s))) if !is_image(s));
+            if !xo.iter().any(|(_, v)| forms(v)) {
+                continue;
+            }
+            let names = drawn_names(&doc.get_page_content(page).unwrap_or_default());
+            f.walk(res, &names)?;
+        }
+        f.cut
+    };
+    for (id, names) in cut {
+        let Ok(st) = doc.get_object_mut(id).and_then(Object::as_stream_mut) else {
+            continue;
+        };
+        let Ok(mut c) = lopdf::content::Content::decode(&plain(st)) else {
+            continue;
+        };
+        c.operations
+            .retain(|op| !(op.operator == "Do" && matches!(op.operands.first(), Some(Object::Name(n)) if names.contains(n))));
+        st.set_plain_content(c.encode().unwrap_or_default());
     }
     Ok(())
 }
@@ -97,10 +408,7 @@ pub(super) struct Scan {
 
 /// The image of each of the first pages that have one, at most `max`.
 pub(super) fn scan(bytes: &[u8], max: usize) -> Result<Scan, String> {
-    // The parser panics on some malformed files: contain it.
-    let doc = std::panic::catch_unwind(|| Document::load_mem(bytes))
-        .map_err(|_| "the PDF could not be parsed".to_string())?
-        .map_err(|e| format!("the PDF could not be read ({e})"))?;
+    let doc = load(bytes)?;
     if doc.is_encrypted() {
         return Err("the PDF is encrypted".into());
     }
@@ -141,7 +449,7 @@ fn int(doc: &Document, d: &Dictionary, key: &[u8]) -> Option<i64> {
 }
 
 /// The XObject resources of a page: its own and those inherited from the page tree.
-fn page_resources(doc: &Document, page: lopdf::ObjectId) -> Vec<&Dictionary> {
+fn page_resources(doc: &Document, page: ObjectId) -> Vec<&Dictionary> {
     let mut out = Vec::new();
     let (mut cur, mut seen) = (Some(page), HashSet::new());
     while let Some(id) = cur {
@@ -234,7 +542,7 @@ fn collect_images<'a>(doc: &'a Document, resources: &'a Dictionary, depth: usize
 }
 
 /// The largest image of a page (a stencil mask is not a picture), as file bytes and their MIME type.
-fn page_image(doc: &Document, page: lopdf::ObjectId) -> Result<Option<(Vec<u8>, &'static str)>, String> {
+fn page_image(doc: &Document, page: ObjectId) -> Result<Option<(Vec<u8>, &'static str)>, String> {
     let resources = page_resources(doc, page);
     let mut images = Vec::new();
     // The images the page paints (`Do`), not every image its resources list: resources inherited from the page tree
@@ -625,10 +933,10 @@ mod tests {
     fn inflating_streams_are_refused_before_they_are_expanded() {
         let bomb = pdf_with_inflating_stream((MAX_STREAM as usize) + (8 << 20));
         assert!(bomb.len() < 1 << 20, "the bomb itself is small: {} bytes", bomb.len());
-        let err = check_streams(&bomb).unwrap_err();
+        let err = page_texts(&bomb).unwrap_err();
         assert!(err.contains("inflates"), "{err}");
         assert!(scan(&bomb, 8).is_err());
         // The same shape under the limit is fine.
-        assert!(check_streams(&pdf_with_inflating_stream(8 << 20)).is_ok());
+        assert!(page_texts(&pdf_with_inflating_stream(8 << 20)).is_ok());
     }
 }

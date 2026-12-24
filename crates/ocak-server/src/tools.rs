@@ -31,6 +31,15 @@ pub enum ToolDialect {
     /// `<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="KEY">VALUE</atem:parameter>..`, tools
     /// declared and results returned through the model's own Jinja template.
     Atem,
+    /// Spark X2.5: `<tool_call>NAME<arg_key>k</arg_key><arg_value>v</arg_value>..</tool_call>`, tools declared and
+    /// results returned through the model's own Jinja template.
+    ArgKey,
+    /// Liquid LFM2 / LFM2.5: `<|tool_call_start|>[NAME(key='text', n=1), ..]<|tool_call_end|>`, tools declared in the system
+    /// message as `List of tools: [..]`, results as `tool` turns.
+    Lfm,
+    /// OpenAI Harmony (gpt-oss): `<|start|>assistant to=functions.NAME<|channel|>commentary json<|message|>{...}<|call|>`,
+    /// tools declared and results returned through the model's own Jinja template.
+    Harmony,
 }
 
 impl ToolDialect {
@@ -50,8 +59,12 @@ impl ToolDialect {
             Some(Self::Gemma4)
         } else if t.contains("<atem:function_calls>") {
             Some(Self::Atem)
+        } else if t.contains("<|channel|>analysis<|message|>") || (t.contains("<|channel|>commentary") && t.contains("<|call|>")) {
+            Some(Self::Harmony)
         } else if t.contains("<|content_invoke_tool_json|>") {
             Some(Self::Inkling)
+        } else if t.contains(LFM_CALL_OPEN) && t.contains("List of tools: [") {
+            Some(Self::Lfm)
         } else if t.contains("<param_key>") {
             Some(Self::Xing)
         } else if t.contains("<function name=") && t.contains("<param name=") {
@@ -65,7 +78,7 @@ impl ToolDialect {
     pub fn for_model(fam: TemplateFamily, arch: &str) -> Self {
         if arch == "gemma4" {
             Self::Gemma4
-        } else if arch == "qwen4exp" || arch.starts_with("nemotron_h") {
+        } else if arch == "qwen4exp" || arch.starts_with("nemotron_h") || arch == "dory2" {
             // Nemotron 3 uses the same XML calls and declares tools in its own template.
             Self::Qwen4
         } else if arch == "qwen35" {
@@ -74,6 +87,12 @@ impl ToolDialect {
             Self::MiniCpm5
         } else if arch == "muse-glimmer" {
             Self::Atem
+        } else if arch == "gpt-oss" {
+            Self::Harmony
+        } else if arch == "spark2_5" {
+            Self::ArgKey
+        } else if arch == "lfm2moe" {
+            Self::Lfm
         } else {
             Self::for_family(fam)
         }
@@ -85,6 +104,7 @@ impl ToolDialect {
             Self::Gemma4 => "<|tool_call>",
             Self::MiniCpm5 => "<function",
             Self::Atem => "<atem:function_calls>",
+            Self::Lfm => LFM_CALL_OPEN,
             _ => "<tool_call>",
         }
     }
@@ -95,11 +115,19 @@ impl ToolDialect {
     }
 }
 
+/// Models that reason before every answer and have no switch for it: after the empty think block that ChatML prompts
+/// end with when thinking is off, LFM2 MoE reasons in the answer instead.
+pub(crate) fn always_thinks(arch: &str) -> bool {
+    arch == "lfm2moe"
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolDef {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    /// OpenAI / Anthropic `strict: true`: enforce JSON Schema conformance on arguments.
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -119,10 +147,12 @@ pub fn extract_openai_tools(raw: &[Value]) -> Vec<ToolDef> {
                 .get("parameters")
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let strict = f.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
             Some(ToolDef {
                 name,
                 description,
                 parameters,
+                strict,
             })
         })
         .collect()
@@ -138,10 +168,12 @@ pub fn extract_anthropic_tools(raw: &[Value]) -> Vec<ToolDef> {
                 .or_else(|| t.get("parameters"))
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let strict = t.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
             Some(ToolDef {
                 name,
                 description,
                 parameters,
+                strict,
             })
         })
         .collect()
@@ -340,7 +372,10 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
         | ToolDialect::Gemma4
         | ToolDialect::Qwen4
         | ToolDialect::MiniCpm5
-        | ToolDialect::Atem => s.push_str(
+        | ToolDialect::Atem
+        | ToolDialect::ArgKey
+        | ToolDialect::Lfm
+        | ToolDialect::Harmony => s.push_str(
             "</tools>\n\nFor each function call, return a json object with function name and arguments within \
              <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
         ),
@@ -386,7 +421,7 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
     }
     if matches!(
         dialect,
-        ToolDialect::Gemma4 | ToolDialect::Qwen4 | ToolDialect::MiniCpm5 | ToolDialect::Atem
+        ToolDialect::Gemma4 | ToolDialect::Qwen4 | ToolDialect::MiniCpm5 | ToolDialect::Atem | ToolDialect::ArgKey | ToolDialect::Harmony
     ) {
         // The model's own template declares the tools: hand it the OpenAI-shaped definitions.
         let defs: Vec<Value> = tools
@@ -401,11 +436,14 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
         msgs.insert(0, ChatMessage::new("tool_declare", Value::Array(defs).to_string()));
         return;
     }
-    let block = format_tools_system(tools, dialect);
+    let block = match dialect {
+        ToolDialect::Lfm => lfm_tools_line(tools),
+        _ => format_tools_system(tools, dialect),
+    };
     if let Some(first) = msgs.first_mut() {
         if first.role == "system" {
             if !first.content.is_empty() {
-                first.content.push_str("\n\n");
+                first.content.push_str(if dialect == ToolDialect::Lfm { "\n" } else { "\n\n" });
             }
             first.content.push_str(&block);
             return;
@@ -574,6 +612,9 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef], dialect: ToolDialec
     if dialect == ToolDialect::QwenXml {
         qwen35_history_layout(&mut out, &reasoning);
     }
+    if dialect == ToolDialect::Lfm {
+        lfm_history_layout(&mut out);
+    }
     inject_tools_system(&mut out, tools, dialect);
     out
 }
@@ -698,6 +739,9 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
     }
     if dialect == ToolDialect::QwenXml {
         qwen35_history_layout(&mut out, &reasoning);
+    }
+    if dialect == ToolDialect::Lfm {
+        lfm_history_layout(&mut out);
     }
     inject_tools_system(&mut out, tools, dialect);
     out
@@ -926,34 +970,37 @@ fn coerce_param(raw: &str, types: Option<&[String]>) -> Value {
     }
 }
 
-/// `NAME<param_key>k</param_key><param_value>v</param_value>...` (the body of a Xing `<tool_call>`).
-fn parse_xing_call(body: &str, tools: &[ToolDef], id_prefix: &str) -> Option<ParsedToolCall> {
+/// `NAME<param_key>k</param_key><param_value>v</param_value>...` (the body of a Xing `<tool_call>`), or the same layout
+/// with other tag names (`arg` for Spark X2.5's `<arg_key>` / `<arg_value>`).
+fn parse_keyed_call(body: &str, tag: &str, tools: &[ToolDef], id_prefix: &str) -> Option<ParsedToolCall> {
+    let [k_open, k_close] = [format!("<{tag}_key>"), format!("</{tag}_key>")];
+    let [v_open, v_close] = [format!("<{tag}_value>"), format!("</{tag}_value>")];
     let body = body.trim();
     if body.starts_with('{') {
         // A model that answers in the JSON layout anyway.
         return parse_call_json(body, id_prefix);
     }
-    let first = body.find("<param_key>").unwrap_or(body.len());
+    let first = body.find(&k_open).unwrap_or(body.len());
     let name = body[..first].trim();
     if name.is_empty() || name.contains(char::is_whitespace) || name.contains('<') {
         return None;
     }
     let mut rest = &body[first..];
     let mut args = serde_json::Map::new();
-    while let Some(k0) = rest.find("<param_key>") {
-        let after_k = &rest[k0 + "<param_key>".len()..];
-        let k1 = after_k.find("</param_key>")?;
+    while let Some(k0) = rest.find(&k_open) {
+        let after_k = &rest[k0 + k_open.len()..];
+        let k1 = after_k.find(&k_close)?;
         let key = after_k[..k1].trim().to_string();
-        let after_key = &after_k[k1 + "</param_key>".len()..];
-        let v0 = after_key.find("<param_value>")?;
+        let after_key = &after_k[k1 + k_close.len()..];
+        let v0 = after_key.find(&v_open)?;
         if !after_key[..v0].trim().is_empty() {
             return None;
         }
-        let after_v = &after_key[v0 + "<param_value>".len()..];
-        let v1 = after_v.find("</param_value>")?;
+        let after_v = &after_key[v0 + v_open.len()..];
+        let v1 = after_v.find(&v_close)?;
         let types = param_types(tools, name, &key);
         args.insert(key, coerce_param(&after_v[..v1], types.as_deref()));
-        rest = &after_v[v1 + "</param_value>".len()..];
+        rest = &after_v[v1 + v_close.len()..];
     }
     if !rest.trim().is_empty() {
         return None;
@@ -964,6 +1011,229 @@ fn parse_xing_call(body: &str, tools: &[ToolDef], id_prefix: &str) -> Option<Par
         name: name.to_string(),
         arguments: Value::Object(args),
     })
+}
+
+const LFM_CALL_OPEN: &str = "<|tool_call_start|>";
+const LFM_CALL_CLOSE: &str = "<|tool_call_end|>";
+
+/// LFM2's tool declaration, as its chat template writes it into the system message.
+fn lfm_tools_line(tools: &[ToolDef]) -> String {
+    let defs: Vec<String> = tools
+        .iter()
+        .map(|t| {
+            let def = json!({
+                "type": "function",
+                "function": { "name": t.name, "description": t.description, "parameters": t.parameters }
+            });
+            crate::vision::clean_text(&ocak_tok::template::python_json(&def))
+        })
+        .collect();
+    format!("List of tools: [{}]", defs.join(", "))
+}
+
+/// Writes the calls of earlier assistant turns into their text, as LFM2's chat template does. The tags are placeholders
+/// that become real tags outside the literal fence (`splice_tool_tags`).
+fn lfm_history_layout(msgs: &mut [ChatMessage]) {
+    use crate::vision::{clean_text, LFM_CALL_CLOSE, LFM_CALL_OPEN};
+    let value = |v: &Value| match v {
+        Value::String(s) => format!("'{s}'"),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Null => "None".into(),
+        other => ocak_tok::template::python_json(other),
+    };
+    for m in msgs.iter_mut().filter(|m| !m.tool_calls.is_empty()) {
+        let calls: Vec<String> = std::mem::take(&mut m.tool_calls)
+            .iter()
+            .map(|c| {
+                let args: Vec<String> = c
+                    .arguments
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, v)| format!("{k}={}", value(v)))
+                    .collect();
+                clean_text(&format!("{}({})", c.name, args.join(", ")))
+            })
+            .collect();
+        m.content
+            .push_str(&format!("{LFM_CALL_OPEN}[{}]{LFM_CALL_CLOSE}", calls.join(", ")));
+    }
+}
+
+/// The tool calls of an LFM2 reply: Python-style call lists between the call tags. A block that does not parse stays
+/// in the text.
+fn parse_lfm_text(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolCall>) {
+    let (mut clean, mut calls, mut rest) = (String::new(), Vec::new(), text);
+    while let Some(i) = rest.find(LFM_CALL_OPEN) {
+        let body = &rest[i + LFM_CALL_OPEN.len()..];
+        // Without the closing tag the reply ended right after the call.
+        let (body, after) = body.split_once(LFM_CALL_CLOSE).unwrap_or((body, ""));
+        match (PyArgs { s: body, i: 0 }).calls() {
+            Some(found) => {
+                clean.push_str(&rest[..i]);
+                calls.extend(found.into_iter().map(|(name, args)| ParsedToolCall {
+                    id: format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]),
+                    name,
+                    arguments: Value::Object(args),
+                }));
+            }
+            None => clean.push_str(&rest[..rest.len() - after.len()]),
+        }
+        rest = after;
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}
+
+/// Reader for Python call syntax with literal keyword arguments: `[f(a='x', n=1, l=[True, None]), g()]`.
+struct PyArgs<'a> {
+    s: &'a str,
+    i: usize,
+}
+
+impl PyArgs<'_> {
+    fn ws(&mut self) {
+        self.i += self.s[self.i..].len() - self.s[self.i..].trim_start().len();
+    }
+
+    /// Skips white space, then `c` if it is next.
+    fn eat(&mut self, c: char) -> bool {
+        self.ws();
+        let hit = self.s[self.i..].starts_with(c);
+        if hit {
+            self.i += c.len_utf8();
+        }
+        hit
+    }
+
+    fn name(&mut self) -> Option<String> {
+        self.ws();
+        let rest = &self.s[self.i..];
+        let n = rest
+            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .unwrap_or(rest.len());
+        self.i += n;
+        (n > 0).then(|| rest[..n].to_string())
+    }
+
+    /// The whole text as one call or a list of calls.
+    fn calls(mut self) -> Option<Vec<(String, serde_json::Map<String, Value>)>> {
+        let list = self.eat('[');
+        let mut out = Vec::new();
+        loop {
+            let name = self.name()?;
+            if !self.eat('(') {
+                return None;
+            }
+            let mut args = serde_json::Map::new();
+            while !self.eat(')') {
+                let key = self.name()?;
+                if !self.eat('=') {
+                    return None;
+                }
+                args.insert(key, self.value(0)?);
+                if !self.eat(',') {
+                    if !self.eat(')') {
+                        return None;
+                    }
+                    break;
+                }
+            }
+            out.push((name, args));
+            if !self.eat(',') {
+                break;
+            }
+        }
+        if list && !self.eat(']') {
+            return None;
+        }
+        self.ws();
+        (self.i == self.s.len()).then_some(out)
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Value> {
+        if depth > 64 {
+            return None;
+        }
+        self.ws();
+        match self.s[self.i..].chars().next()? {
+            q @ ('\'' | '"') => self.string(q).map(Value::String),
+            '[' | '(' => {
+                let close = if self.eat('[') { ']' } else { ')' };
+                self.i += usize::from(close == ')');
+                let mut a = Vec::new();
+                while !self.eat(close) {
+                    a.push(self.value(depth + 1)?);
+                    if !self.eat(',') {
+                        return self.eat(close).then_some(Value::Array(a));
+                    }
+                }
+                Some(Value::Array(a))
+            }
+            '{' => {
+                self.i += 1;
+                let mut m = serde_json::Map::new();
+                while !self.eat('}') {
+                    let key = match self.value(depth + 1)? {
+                        Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    if !self.eat(':') {
+                        return None;
+                    }
+                    m.insert(key, self.value(depth + 1)?);
+                    if !self.eat(',') {
+                        return self.eat('}').then_some(Value::Object(m));
+                    }
+                }
+                Some(Value::Object(m))
+            }
+            _ => {
+                let rest = &self.s[self.i..];
+                let n = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | ')' | ']' | '}' | ':'))
+                    .unwrap_or(rest.len());
+                self.i += n;
+                match &rest[..n] {
+                    "True" => Some(Value::Bool(true)),
+                    "False" => Some(Value::Bool(false)),
+                    "None" => Some(Value::Null),
+                    word => serde_json::from_str(word).ok(),
+                }
+            }
+        }
+    }
+
+    /// A quoted string. The model's template writes text between quotes as it is, so a quote only ends the string when
+    /// what follows can follow a value (`'It's ok'` is one string).
+    fn string(&mut self, q: char) -> Option<String> {
+        self.i += 1;
+        let mut out = String::new();
+        let rest = &self.s[self.i..];
+        let mut it = rest.char_indices();
+        while let Some((at, c)) = it.next() {
+            if c == q {
+                let next = rest[at + 1..].trim_start().chars().next();
+                if next.is_none_or(|n| matches!(n, ',' | ')' | ']' | '}' | ':')) {
+                    self.i += at + 1;
+                    return Some(out);
+                }
+                out.push(c);
+            } else if c == '\\' {
+                match it.next()?.1 {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    e @ ('\\' | '\'' | '"') => out.push(e),
+                    e => out.extend(['\\', e]),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        None
+    }
 }
 
 /// The JSON object at the start of `s` (balanced braces, string-aware) and how many bytes it spans;
@@ -1481,23 +1751,211 @@ fn parse_atem_text(text: &str, tools: &[ToolDef], id_prefix: &str) -> (String, V
     (clean.trim().to_string(), calls)
 }
 
+/// OpenAI Harmony (gpt-oss) tool calls: `<|start|>... to=functions.NAME...<|message|>{json}<|call|>`.
+fn parse_harmony_text(text: &str, id_prefix: &str) -> (String, Vec<ParsedToolCall>) {
+    let mut clean = String::new();
+    let mut calls = Vec::new();
+    let mut rest = text;
+    while let Some(msg_pos) = rest.find("<|message|>") {
+        let before = &rest[..msg_pos];
+        let (prefix_text, header) = match before.rfind("<|start|>") {
+            Some(s) => (&before[..s], &before[s + "<|start|>".len()..]),
+            None => ("", before),
+        };
+        let after_msg = &rest[msg_pos + "<|message|>".len()..];
+        let (body, tail) = match after_msg.find("<|call|>").or_else(|| after_msg.find("<|end|>")) {
+            Some(e) => {
+                let tag_len = if after_msg[e..].starts_with("<|call|>") {
+                    "<|call|>".len()
+                } else {
+                    "<|end|>".len()
+                };
+                (&after_msg[..e], &after_msg[e + tag_len..])
+            }
+            None => (after_msg, ""),
+        };
+        let recipient = header.split_once("to=").map(|(_, r)| {
+            let r = r.split(|c: char| c.is_whitespace() || c == '<').next().unwrap_or("");
+            r.strip_prefix("functions.").unwrap_or(r)
+        });
+        let parsed = recipient.filter(|n| !n.is_empty()).and_then(|name| {
+            let trimmed = body.trim();
+            let args: Value = if trimmed.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(trimmed).ok()?
+            };
+            Some(ParsedToolCall {
+                id: format!("{id_prefix}{}", Uuid::new_v4().simple()),
+                name: name.to_string(),
+                arguments: args,
+            })
+        });
+        if let Some(c) = parsed {
+            clean.push_str(prefix_text);
+            calls.push(c);
+        } else {
+            let consumed = rest.len() - tail.len();
+            clean.push_str(&rest[..consumed]);
+        }
+        rest = tail;
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}
+
+/// When a forced named Hermes tool call has `strict: true`, returns its parameter JSON Schema so the engine
+/// can constrain the generated arguments object directly via `ocak_tok::SchemaGrammar`.
+pub fn strict_forced_schema(dialect: ToolDialect, choice: &ToolChoice, tools: &[ToolDef]) -> Option<std::sync::Arc<Value>> {
+    if dialect != ToolDialect::Hermes {
+        return None;
+    }
+    let ToolChoice::Named(name) = choice else { return None };
+    let tool = tools.iter().find(|t| t.name == *name && t.strict)?;
+    ocak_tok::SchemaGrammar::new(&tool.parameters).ok()?;
+    Some(std::sync::Arc::new(tool.parameters.clone()))
+}
+
+/// Applies `strict: true` schema post-enforcement to parsed tool calls: strips undeclared keys when
+/// `additionalProperties` is `false` and coerces scalar string/number/boolean mismatches to the declared type.
+fn enforce_strict_calls(calls: &mut [ParsedToolCall], tools: &[ToolDef]) {
+    for call in calls.iter_mut() {
+        let Some(tool) = tools.iter().find(|t| t.name == call.name && t.strict) else {
+            continue;
+        };
+        let Some(obj) = call.arguments.as_object_mut() else {
+            continue;
+        };
+        let props = tool.parameters.get("properties").and_then(|v| v.as_object());
+        if tool.parameters.get("additionalProperties").and_then(|v| v.as_bool()) == Some(false) {
+            if let Some(p) = props {
+                obj.retain(|k, _| p.contains_key(k));
+            }
+        }
+        if let Some(p) = props {
+            for (k, v) in obj.iter_mut() {
+                let Some(ty) = p.get(k).and_then(|s| s.get("type")).and_then(|t| t.as_str()) else {
+                    continue;
+                };
+                if let Some(s) = v.as_str() {
+                    match ty {
+                        "integer" => {
+                            if let Ok(n) = s.trim().parse::<i64>() {
+                                *v = Value::from(n);
+                            }
+                        }
+                        "number" => {
+                            if let Ok(f) = s.trim().parse::<f64>() {
+                                if let Some(n) = serde_json::Number::from_f64(f) {
+                                    *v = Value::Number(n);
+                                }
+                            }
+                        }
+                        "boolean" => match s.trim() {
+                            "true" => *v = Value::Bool(true),
+                            "false" => *v = Value::Bool(false),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Parses the tool calls of a model reply written in `dialect`, returning `(remaining_text, calls)`.
-/// `tools` are the request's tool definitions (used to type Xing's untyped parameter text).
+/// `tools` are the request's tool definitions (used to type Xing's untyped parameter text and enforce `strict: true`).
 pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools: &[ToolDef]) -> (String, Vec<ParsedToolCall>) {
-    match dialect {
+    let (clean, mut calls) = match dialect {
         ToolDialect::Hermes => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_call_json(b, id_prefix)),
-        ToolDialect::Xing => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_xing_call(b, tools, id_prefix)),
+        ToolDialect::Xing => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| {
+            parse_keyed_call(b, "param", tools, id_prefix)
+        }),
+        ToolDialect::ArgKey => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| {
+            parse_keyed_call(b, "arg", tools, id_prefix)
+        }),
+        ToolDialect::Lfm => parse_lfm_text(text, id_prefix),
         ToolDialect::Inkling => parse_inkling_calls(text, id_prefix),
         ToolDialect::QwenXml | ToolDialect::Qwen4 => parse_qwen_xml_text(text, tools, id_prefix),
         ToolDialect::MiniCpm5 => parse_minicpm5_xml_text(text, tools, id_prefix),
         ToolDialect::Atem => parse_atem_text(text, tools, id_prefix),
+        ToolDialect::Harmony => parse_harmony_text(text, id_prefix),
         ToolDialect::Gemma4 => parse_tagged(text, "<|tool_call>", "<tool_call|>", &|b| parse_gemma_call(b, id_prefix)),
-    }
+    };
+    enforce_strict_calls(&mut calls, tools);
+    (clean, calls)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lfm_python_calls_round_trip() {
+        let (text, calls) = parse_tool_calls(
+            "Sure.<|tool_call_start|>[get_weather(city='St. John's', days=3, tags=[\"a\", 'b'], opt={'x': None}), stop()]<|tool_call_end|>",
+            "call_",
+            ToolDialect::Lfm,
+            &[],
+        );
+        assert_eq!(text, "Sure.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(
+            calls[0].arguments,
+            json!({"city": "St. John's", "days": 3, "tags": ["a", "b"], "opt": {"x": null}})
+        );
+        assert_eq!((calls[1].name.as_str(), &calls[1].arguments), ("stop", &json!({})));
+        // Not a call: left as text. Cut off or nested without end: no panic.
+        for bad in ["[f(a=", "[f(a='x", "f", "[f(1)]", "[f(a=1]", "[f(a='é\\"] {
+            let t = format!("<|tool_call_start|>{bad}<|tool_call_end|>");
+            assert_eq!(parse_tool_calls(&t, "c", ToolDialect::Lfm, &[]).0, t);
+        }
+        let deep = format!("<|tool_call_start|>[f(a={})]", "[".repeat(100_000));
+        assert!(parse_tool_calls(&deep, "c", ToolDialect::Lfm, &[]).1.is_empty());
+
+        // History and declarations in the model's own layout.
+        let tools = [ToolDef {
+            name: "f".into(),
+            description: "d".into(),
+            parameters: json!({"type": "object"}),
+            strict: false,
+        }];
+        let msgs = [
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "1", "function": {"name": "f", "arguments": "{\"a\": \"x\", \"b\": true}"}}]}),
+            json!({"role": "tool", "tool_call_id": "1", "content": "42"}),
+        ];
+        let chat = openai_to_chat(&msgs, &tools, ToolDialect::Lfm);
+        let p = ocak_tok::template::render(TemplateFamily::ChatMl, &chat, true, true);
+        let p = prefill_text(&crate::vision::splice_tool_tags(&p));
+        assert_eq!(
+            p,
+            "<|im_start|>system\nList of tools: [{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"d\", \
+             \"parameters\": {\"type\": \"object\"}}}]<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n\
+             <|tool_call_start|>[f(a='x', b=True)]<|tool_call_end|><|im_end|>\n<|im_start|>tool\n42<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn spark_arg_key_calls_parse() {
+        let tools = [ToolDef {
+            name: "find".into(),
+            description: String::new(),
+            parameters: json!({"type": "object", "properties": {"q": {"type": "string"}, "n": {"type": "integer"}}}),
+            strict: false,
+        }];
+        let (text, calls) = parse_tool_calls(
+            "<tool_call>find<arg_key>q</arg_key><arg_value>12</arg_value><arg_key>n</arg_key><arg_value>5</arg_value></tool_call>",
+            "call_",
+            ToolDialect::ArgKey,
+            &tools,
+        );
+        assert_eq!(text, "");
+        assert_eq!(calls[0].arguments, json!({"q": "12", "n": 5}));
+    }
 
     #[test]
     fn unclosed_final_call_is_accepted_only_when_complete() {
@@ -1667,6 +2125,7 @@ mod tests {
             name: "bash".into(),
             description: "run".into(),
             parameters: json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}}}),
+            strict: false,
         }]
     }
 
@@ -2025,6 +2484,7 @@ mod tests {
             name: "get_weather".into(),
             description: String::new(),
             parameters: json!({"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}, "units": {"type": "object"}}}),
+            strict: false,
         }];
         let text =
             "Checking.\n<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">42</atem:parameter>\n\
@@ -2047,5 +2507,58 @@ mod tests {
             ToolDialect::from_template(Some("x <atem:function_calls> y")),
             Some(ToolDialect::Atem)
         );
+    }
+
+    #[test]
+    fn harmony_calls_parse_and_detect() {
+        let raw = "Checking now.\n<|start|>assistant to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>{\"city\":\"Istanbul\"}<|call|>";
+        let (clean, calls) = parse_tool_calls(raw, "call_", ToolDialect::Harmony, &[]);
+        assert_eq!(clean, "Checking now.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments, json!({"city": "Istanbul"}));
+
+        // Alternate Harmony ordering: `<|channel|>commentary to=functions.NAME <|constrain|>json<|message|>`
+        let alt = "<|start|>assistant<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":\"a.rs\"}<|call|>";
+        let (clean2, calls2) = parse_tool_calls(alt, "call_", ToolDialect::Harmony, &[]);
+        assert_eq!(clean2, "");
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].name, "read_file");
+        assert_eq!(calls2[0].arguments, json!({"path": "a.rs"}));
+
+        assert_eq!(
+            ToolDialect::from_template(Some("<|start|>assistant<|channel|>analysis<|message|>")),
+            Some(ToolDialect::Harmony)
+        );
+        assert_eq!(ToolDialect::for_model(TemplateFamily::Jinja, "gpt-oss"), ToolDialect::Harmony);
+    }
+
+    #[test]
+    fn strict_tool_schema_enforcement() {
+        let raw_tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "set_alarm",
+                "description": "Set an alarm",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "hour": {"type": "integer"},
+                        "enabled": {"type": "boolean"}
+                    },
+                    "required": ["hour", "enabled"],
+                    "additionalProperties": false
+                }
+            }
+        })];
+        let defs = extract_openai_tools(&raw_tools);
+        assert_eq!(defs.len(), 1);
+        assert!(defs[0].strict);
+        assert!(strict_forced_schema(ToolDialect::Hermes, &ToolChoice::Named("set_alarm".into()), &defs).is_some());
+        let raw = "<tool_call>{\"name\":\"set_alarm\",\"arguments\":{\"hour\":\"7\",\"enabled\":\"true\",\"extra\":123}}</tool_call>";
+        let (_, calls) = parse_tool_calls(raw, "call_", ToolDialect::Hermes, &defs);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, json!({"hour": 7, "enabled": true}));
     }
 }

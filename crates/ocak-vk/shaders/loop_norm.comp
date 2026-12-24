@@ -1,0 +1,37 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Loop-conditioned layer norm (Dory 2.0): x += r * g (with `add`), then o = x * rsqrt(mean(x^2) + eps) * w + s.
+// The reduction is the one of add_rms_norm.comp. Workgroup y = row: rows of n floats back to back in x, r and o.
+layout(local_size_x = 512) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer R { float r[]; };
+layout(set = 0, binding = 2) readonly buffer G { float g[]; };
+layout(set = 0, binding = 3) readonly buffer W { float w[]; };
+layout(set = 0, binding = 4) readonly buffer S { float s[]; };
+layout(set = 0, binding = 5) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; float eps; uint add; uint shift; uint row0; uint out0; } pc;
+shared float sm[16];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint xo = (pc.row0 + gl_WorkGroupID.y) * pc.n;
+    uint oo = (pc.out0 + gl_WorkGroupID.y) * pc.n;
+    float acc = 0.0;
+    for (uint i = tid; i < pc.n; i += 512u) {
+        float v = x[xo + i];
+        if (pc.add != 0u) {
+            v += r[xo + i] * g[i];
+            x[xo + i] = v;
+        }
+        acc += v * v;
+    }
+    float s32 = subgroupClusteredAdd(acc, 32u);
+    if ((tid & 31u) == 0u) sm[tid >> 5] = s32;
+    barrier();
+    float tot = 0.0;
+    for (uint j = 0u; j < 16u; j++) tot += sm[j];
+    float scale = inversesqrt(tot / float(pc.n) + pc.eps);
+    for (uint i = tid; i < pc.n; i += 512u) {
+        float v = x[xo + i] * scale * w[i];
+        o[oo + i] = pc.shift != 0u ? v + s[i] : v;
+    }
+}

@@ -1,20 +1,17 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
 // Gated Delta Product (GDP, NemoChonk) recurrence over `batch` tokens with `r` Householder
-// micro-steps per token (r = 3, d_state = 128, v_dim = 64).
+// micro-steps per token (r <= 4, e.g. r = 3, d_state = 128, v_dim = 64).
 // Each 8-lane cluster owns one state row (head h, value index j in 0..v_dim) of length d_state = 128
 // held in 16 registers per lane. One workgroup of 256 threads handles RPW = 32 rows of the same head
 // (so 2 workgroups per head when v_dim = 64).
 //
-// Input `qkv` layout per token (channels = h * (d + r * (d + v))):
-//   q[h, d]:       offset 0
-//   k[r, h, d]:    offset h * d
-//   v[r, h, v]:    offset h * d * (1 + r)
-// Input `alpha[batch, h]`, `beta[batch, r, h]`, `dt_bias[h]`, `ssm_a[h]`.
-// State `st[h, v, d]`, output `o[batch, h, v]`.
+// Stages q and all r_steps of (k, v, beta) in one pass, then computes the q norm and all r_steps
+// k norms in parallel across clusters 0..=r_steps: 2 barriers per decode token (down from 12).
 #define RPW 32u
 #define CL 8u
 #define MAXR 16u
+#define MAX_STEPS 4u
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer QKV { float qkv[]; };
 layout(set = 0, binding = 1) readonly buffer AB { float alpha[]; };
@@ -31,14 +28,27 @@ layout(push_constant) uniform PC {
     float eps;
     float decay_min;
     uint batch;
+    uint tok0; // first row of the inputs and output
+#ifdef KEY_HEADS
+    uint k_heads; // each query/key head serves n_heads / k_heads value heads (Dory 2.0)
+#endif
 } pc;
 
+// Number of query/key heads, and the one of value head h.
+#ifdef KEY_HEADS
+#define K_HEADS pc.k_heads
+#define K_HEAD (h / (pc.n_heads / pc.k_heads))
+#else
+#define K_HEADS pc.n_heads
+#define K_HEAD h
+#endif
+
 shared float sq[128];
-shared float sk[128];
-shared float sv[RPW];
-shared float s_scale;
+shared float sk[MAX_STEPS][128];
+shared float sv[MAX_STEPS][RPW];
+shared float s_scale[MAX_STEPS + 1u]; // [0] = q_scl, [1..=r_steps] = k_scl[sr]
 shared float s_gb_g;
-shared float s_gb_b;
+shared float s_gb_b[MAX_STEPS];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -46,14 +56,15 @@ void main() {
     uint c = tid >> 3;
     uint d = pc.d_state;
     uint vd = pc.v_dim;
+    uint r_steps = pc.r_steps;
     uint row0 = gl_WorkGroupID.x * RPW;
     uint h = row0 / vd;
     if (h >= pc.n_heads) return;
     uint j0 = row0 % vd;
     uint j = j0 + c;
-    uint hd_tot = pc.n_heads * d;
+    uint hd_tot = K_HEADS * d;
     uint hv_tot = pc.n_heads * vd;
-    uint conv_ch = hd_tot + pc.r_steps * (hd_tot + hv_tot);
+    uint conv_ch = hd_tot + r_steps * (hd_tot + hv_tot);
 
     uint s_base = (h * vd + j) * d;
     float s[MAXR];
@@ -65,11 +76,21 @@ void main() {
     float sa_h = ssm_a[h];
     float inv_sqrt_d = inversesqrt(float(d));
 
-    for (uint t = 0u; t < pc.batch; t++) {
+    for (uint ti = 0u; ti < pc.batch; ti++) {
+        uint t = pc.tok0 + ti;
         uint tok_base = t * conv_ch;
-        // Stage q for this token + head and compute q L2 norm scale.
+        // Stage q, all r_steps of k and v, decay g, and all betas in one pass.
         if (tid < d) {
-            sq[tid] = qkv[tok_base + h * d + tid];
+            sq[tid] = qkv[tok_base + K_HEAD * d + tid];
+            for (uint sr = 0u; sr < r_steps; sr++) {
+                sk[sr][tid] = qkv[tok_base + hd_tot + (sr * K_HEADS + K_HEAD) * d + tid];
+            }
+        }
+        if (tid < RPW && (j0 + tid) < vd) {
+            uint v_off = tok_base + hd_tot * (1u + r_steps);
+            for (uint sr = 0u; sr < r_steps; sr++) {
+                sv[sr][tid] = qkv[v_off + (sr * pc.n_heads + h) * vd + j0 + tid];
+            }
         }
         if (tid == 0u) {
             float ab = alpha[t * pc.n_heads + h] + dt_b;
@@ -80,7 +101,13 @@ void main() {
             }
             s_gb_g = exp(g);
         }
+        if (tid < r_steps) {
+            float bv = beta[t * (r_steps * pc.n_heads) + tid * pc.n_heads + h];
+            s_gb_b[tid] = 1.0 / (1.0 + exp(-bv));
+        }
         barrier();
+
+        // Compute q L2 norm (cluster 0) and all r_steps k L2 norms (clusters 1..=r_steps) in parallel.
         if (c == 0u) {
             float qq = 0.0;
             for (uint r = 0u; r < MAXR; r++) {
@@ -89,54 +116,42 @@ void main() {
                 qq += qv * qv;
             }
             qq = subgroupClusteredAdd(qq, CL);
-            if (lane == 0u) s_scale = inversesqrt(qq + pc.eps) * inv_sqrt_d;
+            if (lane == 0u) s_scale[0] = inversesqrt(qq + pc.eps) * inv_sqrt_d;
+        } else if (c <= r_steps) {
+            uint sr = c - 1u;
+            float kk = 0.0;
+            for (uint r = 0u; r < MAXR; r++) {
+                uint i = lane + CL * r;
+                float kv = (i < d) ? sk[sr][i] : 0.0;
+                kk += kv * kv;
+            }
+            kk = subgroupClusteredAdd(kk, CL);
+            if (lane == 0u) s_scale[c] = inversesqrt(kk + pc.eps);
         }
         barrier();
-        float q_scl = s_scale;
+
+        float q_scl = s_scale[0];
         float decay = s_gb_g;
 
-        // Householder micro-steps sr = 0 .. r_steps - 1.
-        for (uint sr = 0u; sr < pc.r_steps; sr++) {
-            if (tid < d) {
-                sk[tid] = qkv[tok_base + hd_tot + (sr * pc.n_heads + h) * d + tid];
-            }
-            if (tid < RPW && (j0 + tid) < vd) {
-                sv[tid] = qkv[tok_base + hd_tot * (1u + pc.r_steps) + (sr * pc.n_heads + h) * vd + j0 + tid];
-            }
-            if (tid == 0u) {
-                float bv = beta[t * (pc.r_steps * pc.n_heads) + sr * pc.n_heads + h];
-                s_gb_b = 1.0 / (1.0 + exp(-bv));
-            }
-            barrier();
-            if (c == 0u) {
-                float kk = 0.0;
-                for (uint r = 0u; r < MAXR; r++) {
-                    uint i = lane + CL * r;
-                    float kv = (i < d) ? sk[i] : 0.0;
-                    kk += kv * kv;
-                }
-                kk = subgroupClusteredAdd(kk, CL);
-                if (lane == 0u) s_scale = inversesqrt(kk + pc.eps);
-            }
-            barrier();
-            float k_scl = s_scale;
-            float b_step = s_gb_b;
+        // Householder micro-steps sr = 0 .. r_steps - 1 (zero barriers inside the loop).
+        for (uint sr = 0u; sr < r_steps; sr++) {
+            float k_scl = s_scale[sr + 1u];
+            float b_step = s_gb_b[sr];
             float g_step = (sr == 0u) ? decay : 1.0;
 
             float sk0 = 0.0;
             float k[MAXR];
             for (uint r = 0u; r < MAXR; r++) {
                 uint i = lane + CL * r;
-                k[r] = (i < d) ? sk[i] : 0.0;
+                k[r] = (i < d) ? sk[sr][i] : 0.0;
                 sk0 += s[r] * k[r];
             }
             sk0 = subgroupClusteredAdd(sk0, CL);
-            float dj = (sv[c] - g_step * sk0 * k_scl) * b_step;
+            float dj = (sv[sr][c] - g_step * sk0 * k_scl) * b_step;
             float kd = k_scl * dj;
             for (uint r = 0u; r < MAXR; r++) {
                 s[r] = g_step * s[r] + k[r] * kd;
             }
-            barrier();
         }
 
         // Read output after the final micro-step: out = s . (q * q_scl).
@@ -150,7 +165,9 @@ void main() {
         if (lane == 0u && j < vd) {
             o[t * hv_tot + h * vd + j] = sq0 * q_scl;
         }
-        barrier();
+        if (ti + 1u < pc.batch) {
+            barrier();
+        }
     }
 
     for (uint r = 0u; r < MAXR; r++) {

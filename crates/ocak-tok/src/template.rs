@@ -18,6 +18,13 @@ pub fn sorted_json(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// `v` as Python's `json.dumps(v, ensure_ascii=False)` writes it.
+pub fn python_json(v: &serde_json::Value) -> String {
+    let mut out = String::new();
+    py_json(v, None, 0, &mut out);
+    out
+}
+
 /// JSON text as Python's `json.dumps(v, ensure_ascii=False, indent=indent)` writes it (what HF chat templates get from
 /// `tojson`): `", "` and `": "` separators on one line, or one item per line with `indent` spaces per level.
 fn py_json(v: &serde_json::Value, indent: Option<usize>, level: usize, out: &mut String) {
@@ -508,6 +515,9 @@ pub struct JinjaTemplate {
     /// Muse Glimmer: `reasoning_effort` must be one of low / medium / high / xhigh (anything else raises), and the
     /// reply is a series of addressed messages (`<|start|>assistant to=self|user<|message|>`).
     muse: bool,
+    /// OpenAI Harmony (gpt-oss): `reasoning_effort` is low / medium / high, and messages use
+    /// `<|start|>assistant<|channel|>analysis|final|commentary<|message|>...<|end|>`.
+    harmony: bool,
     bos: String,
     eos: String,
 }
@@ -606,6 +616,20 @@ fn strip_generation_tags(source: &str) -> String {
     out
 }
 
+/// Runs template code on a thread with a very large stack (reserved, not used, memory). Templates come from the model
+/// file; the parser and nested values recurse without a limit, and a stack overflow would end the whole process.
+fn on_deep_stack<T: Send>(f: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("template".into())
+            .stack_size(if cfg!(target_pointer_width = "64") { 1 << 30 } else { 64 << 20 })
+            .spawn_scoped(s, f)
+            .map_err(|e| format!("no thread for the chat template: {e}"))?
+            .join()
+            .map_err(|_| "the chat template failed".to_string())?
+    })
+}
+
 impl JinjaTemplate {
     pub fn new(source: &str, bos: &str, eos: &str) -> Result<Self, String> {
         let source = &*strip_generation_tags(source);
@@ -632,7 +656,7 @@ impl JinjaTemplate {
         env.add_filter(
             "tojson",
             |v: minijinja::Value, kwargs: minijinja::value::Kwargs| -> Result<String, minijinja::Error> {
-                let indent: Option<usize> = kwargs.get("indent")?;
+                let indent = kwargs.get::<Option<usize>>("indent")?.map(|n| n.min(64));
                 let _: Option<bool> = kwargs.get("ensure_ascii")?;
                 let sort: Option<bool> = kwargs.get("sort_keys")?;
                 kwargs.assert_all_used()?;
@@ -644,11 +668,12 @@ impl JinjaTemplate {
                 Ok(out)
             },
         );
-        env.add_template_owned("chat", source.to_string()).map_err(|e| e.to_string())?;
+        on_deep_stack(|| env.add_template_owned("chat", source.to_string()).map_err(|e| e.to_string()))?;
         Ok(Self {
             env,
             splits_on_think: source.contains("split('</think>')") || source.contains("split(\"</think>\")"),
             muse: source.contains("reasoning_effort_map") && source.contains("<|start|>assistant to="),
+            harmony: source.contains("<|channel|>analysis<|message|>") && source.contains("<|channel|>final<|message|>"),
             bos: bos.to_string(),
             eos: eos.to_string(),
         })
@@ -728,21 +753,27 @@ impl JinjaTemplate {
             eos_token => self.eos.as_str(),
             tools => tools_val,
         };
-        // Muse Glimmer has no "off": reasoning is a `to=self` message, skipped by opening the answer message right away
-        // (at the lowest strength, so the system prompt stays one the model was trained on).
-        let (reasoning_effort, open_answer) = match (self.muse, reasoning_effort) {
-            (true, Some("off")) => (Some("low"), true),
-            (true, None) if !enable_thinking => (Some("low"), true),
-            (true, Some(e)) if !matches!(e, "low" | "medium" | "high" | "xhigh") => (None, false),
-            (_, e) => (e, false),
+        // Muse Glimmer and Harmony (gpt-oss) have no "off": reasoning is a separate message/channel,
+        // skipped by opening the final answer message right away.
+        let (reasoning_effort, open_answer) = match (self.muse, self.harmony, reasoning_effort) {
+            (true, _, Some("off")) => (Some("low"), Some(" to=user<|message|>")),
+            (true, _, None) if !enable_thinking => (Some("low"), Some(" to=user<|message|>")),
+            (true, _, Some(e)) if !matches!(e, "low" | "medium" | "high" | "xhigh") => (None, None),
+            (_, true, Some("off")) => (Some("low"), Some("<|channel|>final<|message|>")),
+            (_, true, None) if !enable_thinking => (Some("low"), Some("<|channel|>final<|message|>")),
+            (_, true, Some("xhigh")) => (Some("high"), None),
+            (_, true, Some(e)) if !matches!(e, "low" | "medium" | "high") => (None, None),
+            (_, _, e) => (e, None),
         };
-        let mut out = match reasoning_effort {
-            Some(effort) => tpl.render(minijinja::context! { reasoning_effort => effort, ..base }),
-            None => tpl.render(base),
-        }
-        .map_err(|e| format!("{e:#}"))?;
-        if open_answer && add_generation_prompt {
-            out.push_str(" to=user<|message|>");
+        let base = match reasoning_effort {
+            Some(effort) => minijinja::context! { reasoning_effort => effort, ..base },
+            None => base,
+        };
+        let mut out = on_deep_stack(|| tpl.render(base).map_err(|e| format!("{e:#}")))?;
+        if let Some(suffix) = open_answer {
+            if add_generation_prompt {
+                out.push_str(suffix);
+            }
         }
         Ok(out)
     }

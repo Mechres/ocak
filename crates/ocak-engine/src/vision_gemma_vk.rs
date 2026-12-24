@@ -29,11 +29,11 @@ pub(crate) fn up_vec(ctx: &Arc<VkContext>, data: &[f32]) -> Result<Buffer, Engin
 }
 
 pub(crate) struct VLin {
-    w: Buffer,
-    ty: WType,
-    k: u32,
+    pub(crate) w: Buffer,
+    pub(crate) ty: WType,
+    pub(crate) k: u32,
     pub(crate) m: u32,
-    b: Option<Buffer>,
+    pub(crate) b: Option<Buffer>,
     /// (input min, input max, output min, output max)
     clamp: Option<[f32; 4]>,
 }
@@ -41,6 +41,18 @@ pub(crate) struct VLin {
 /// Uploads the raw rows of one or more GGUF matrices stacked (same type and width). Float weights are zero-padded
 /// to a multiple of 32 columns (`pad_cols`) / rows (`pad_rows`) so the batched matmul can tile them.
 pub(crate) fn up_lin(ctx: &Arc<VkContext>, g: &GgufFile, parts: &[&Lin], pad_rows: bool, pad_cols: bool) -> Result<VLin, EngineError> {
+    up_lin_in(ctx, g, parts, pad_rows, pad_cols, false)
+}
+
+/// `up_lin`; `host`: the weights stay in GPU-readable host memory (GTT) instead of VRAM.
+pub(crate) fn up_lin_in(
+    ctx: &Arc<VkContext>,
+    g: &GgufFile,
+    parts: &[&Lin],
+    pad_rows: bool,
+    pad_cols: bool,
+    host: bool,
+) -> Result<VLin, EngineError> {
     let infos: Vec<_> = parts
         .iter()
         .map(|l| match &l.w {
@@ -48,7 +60,13 @@ pub(crate) fn up_lin(ctx: &Arc<VkContext>, g: &GgufFile, parts: &[&Lin], pad_row
             LinW::Dense { .. } => Err(EngineError::Unsupported("gemma vision: dense weights stay on the CPU".into())),
         })
         .collect::<Result<_, _>>()?;
-    let ty = WType::from_ggml(infos[0].ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+    // Q4_1 has no GPU kernels: it is Q5_1 with the fifth bits zero (same scale, minimum and nibble order).
+    let q4_1 = infos[0].ty == ocak_gguf::GgmlType::Q4_1;
+    let ty = if q4_1 {
+        WType::Q5_1
+    } else {
+        WType::from_ggml(infos[0].ty).map_err(|e| EngineError::Unsupported(e.to_string()))?
+    };
     let k = infos[0].n_cols();
     if infos.iter().any(|t| t.ty != infos[0].ty || t.n_cols() != k) {
         return Err(EngineError::Unsupported(
@@ -70,7 +88,18 @@ pub(crate) fn up_lin(ctx: &Arc<VkContext>, g: &GgufFile, parts: &[&Lin], pad_row
         (k, m)
     };
     let mut bytes: Vec<u8> = Vec::new();
-    if (k_pad, m_pad) == (k, m) {
+    if q4_1 {
+        // 20-byte blocks (d, m, 16 nibble bytes) -> 24-byte Q5_1 blocks (d, m, qh = 0, the same nibbles).
+        for t in &infos {
+            let raw = &g.tensor_data(t)[..t.n_rows() * t.row_bytes()];
+            bytes.reserve(raw.len() / 20 * 24);
+            for blk in raw.chunks_exact(20) {
+                bytes.extend_from_slice(&blk[..4]);
+                bytes.extend_from_slice(&[0u8; 4]);
+                bytes.extend_from_slice(&blk[4..]);
+            }
+        }
+    } else if (k_pad, m_pad) == (k, m) {
         for t in &infos {
             bytes.extend_from_slice(&g.tensor_data(t)[..t.n_rows() * t.row_bytes()]);
         }
@@ -86,8 +115,13 @@ pub(crate) fn up_lin(ctx: &Arc<VkContext>, g: &GgufFile, parts: &[&Lin], pad_row
             r0 += t.n_rows();
         }
     }
-    let w = ctx.create_device_buffer(bytes.len() as u64).map_err(be)?;
-    ctx.upload(&w, 0, &bytes).map_err(be)?;
+    let w = if host {
+        ctx.create_gtt_buffer_from_slice(&bytes).map_err(be)?
+    } else {
+        let w = ctx.create_device_buffer(bytes.len() as u64).map_err(be)?;
+        ctx.upload(&w, 0, &bytes).map_err(be)?;
+        w
+    };
     let b = if parts.iter().any(|l| l.b.is_some()) {
         let mut bias = Vec::with_capacity(m_pad);
         for (l, t) in parts.iter().zip(&infos) {
@@ -360,7 +394,7 @@ impl GemmaVkEncoder {
                 let mut i = 0;
                 while i < total {
                     let len = (total - i).min(MAX_1D);
-                    rec.geglu(&gbuf, i as u64, &ubuf, i as u64, &act, i as u64, len as u32);
+                    rec.geglu(&gbuf, i as u64, &ubuf, i as u64, &act, i as u64, len as u32, false);
                     i += len;
                 }
                 rec.barrier();

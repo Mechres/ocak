@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "ocak", about = "Ocak ground-up LLM CLI & TUI")]
+#[command(name = "ocak", version, about = "Ocak ground-up LLM CLI & TUI")]
 struct Cli {
     /// Select GPU by 0-based index (from `ocak hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
     #[arg(long, global = true, env = "OCAK_GPU")]
@@ -30,10 +30,20 @@ fn default_models_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("./models"))
 }
 
+#[path = "../assess.rs"]
+mod assess;
 #[path = "../chat.rs"]
 mod chat;
+#[path = "../connect.rs"]
+mod connect;
 #[path = "../hf.rs"]
 mod hf;
+#[path = "../run.rs"]
+mod run;
+#[path = "../shrink.rs"]
+mod shrink;
+#[path = "../top.rs"]
+mod top;
 
 #[derive(Subcommand)]
 enum Cmd {
@@ -50,14 +60,25 @@ enum Cmd {
         #[arg(long)]
         extra_dir: Option<PathBuf>,
     },
-    /// Run native ground-up generation directly on Vulkan or CPU AVX2
+    /// Answer one prompt from the command line, without a server (the answer goes to stdout, everything else to stderr)
     Run {
         #[arg(long)]
         model: PathBuf,
+        /// The message to the model
         #[arg(long)]
-        prompt: String,
-        #[arg(long, default_value_t = 64)]
-        max_tokens: usize,
+        prompt: Option<String>,
+        /// Read the message from a file, `-` for stdin; a --prompt is added after it. Without either, piped input is read
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+        /// Send the text as is, without the model's chat format (base models, benchmarks)
+        #[arg(long)]
+        raw: bool,
+        /// Ask the model to answer without thinking first
+        #[arg(long, conflicts_with = "raw")]
+        no_think: bool,
+        /// Most tokens to generate [default: until the model is done or the context is full; 64 with --raw]
+        #[arg(long)]
+        max_tokens: Option<usize>,
         #[arg(long, default_value = "vk")]
         backend: String,
         #[arg(long, default_value_t = 0.0)]
@@ -77,9 +98,9 @@ enum Cmd {
         /// Random seed (0 = random per run)
         #[arg(long, default_value_t = 0)]
         seed: u64,
-        /// Context window in tokens (KV cache is sized to fit it)
-        #[arg(long, default_value_t = 2048)]
-        max_ctx: usize,
+        /// Context window in tokens (KV cache is sized to fit it) [default: 8192, 2048 with --raw, more for a long prompt]
+        #[arg(long)]
+        max_ctx: Option<usize>,
     },
     /// Dump the logits after prefilling prefixes (25/50/75/100%) of a text file, for comparing KV cache variants
     KvProbe {
@@ -95,6 +116,25 @@ enum Cmd {
         out: PathBuf,
         #[arg(long, default_value_t = 4096)]
         max_ctx: usize,
+    },
+    /// Top predictions for consecutive tokens at several depths of a long text (JSON), for checking long-context quality
+    /// against another engine or KV cache layout: see scripts/depth_compare.py
+    DepthProbe {
+        /// vk (default), hip or cpu
+        #[arg(long, default_value = "vk")]
+        backend: String,
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        prompt_file: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Context lengths (tokens) to look at
+        #[arg(long, value_delimiter = ',', default_value = "1000,4000,16000")]
+        depths: Vec<usize>,
+        /// Consecutive tokens at each depth
+        #[arg(long, default_value_t = 64)]
+        steps: usize,
     },
     /// Compare native Vulkan & CPU AVX2 logits against libllama.so C oracle
     ParityTest {
@@ -191,13 +231,80 @@ enum Cmd {
         #[arg(long)]
         temp: Option<f32>,
     },
-    /// Zero-dependency ANSI live dashboard polling ocakd
+    /// Live dashboard of a running ocakd (GPU, memory, throughput, loaded model, models)
     Top {
         #[arg(long, default_value = "127.0.0.1:8090")]
         addr: String,
         /// API key of an ocakd started with --api-key.
         #[arg(long, env = "OCAK_API_KEY")]
         api_key: Option<String>,
+    },
+    /// Will a model fit? Weights, KV cache and context from the GGUF header and the free VRAM/RAM, without loading it
+    Assess {
+        /// Model file, the id (or a unique part of it) of a model in the models folder, or a Hugging Face model as
+        /// for `ocak pull` (owner/repo[:QUANT]): only its header is read, not the weights
+        model: String,
+        /// Context to plan for, in tokens
+        #[arg(long, default_value_t = 32768)]
+        ctx: usize,
+        /// vk (default), hip or cpu
+        #[arg(long, default_value = "vk")]
+        backend: String,
+        /// Plan for this much free VRAM (GiB) instead of what the GPU reports now
+        #[arg(long)]
+        vram: Option<f64>,
+        #[arg(long, env = "OCAK_MODELS_DIR")]
+        models_dir: Option<PathBuf>,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+        /// Hugging Face token for gated or private repositories
+        #[arg(long, env = "HF_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+    },
+    /// Make a 3-bit (Q3_K) copy of a dense model that is a little too large for the GPU: smaller and, once it fits,
+    /// much faster, for some loss of quality. The original stays as it is
+    Shrink {
+        /// Model file, or the id (or a unique part of it) of a model in the models folder
+        model: String,
+        /// File to write [default: next to the model, named ...-Q3_K_S.gguf]
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also for models that gain little from it (mixture of experts)
+        #[arg(long)]
+        force: bool,
+        #[arg(long, env = "OCAK_MODELS_DIR")]
+        models_dir: Option<PathBuf>,
+    },
+    /// Point a coding agent at ocakd: writes Claude Code, OpenCode or Pi settings (backs up the file first)
+    Connect {
+        /// The agent to configure
+        #[arg(value_enum)]
+        tool: connect::Tool,
+        /// Model id (or a unique part of it). Default: the model ocakd has loaded, else the only one available
+        #[arg(long)]
+        model: Option<String>,
+        /// Address of ocakd
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        addr: String,
+        /// API key of an ocakd started with --api-key
+        #[arg(long, env = "OCAK_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+        /// Context window to list for models that are not loaded yet (default 32768)
+        #[arg(long)]
+        context: Option<u64>,
+        /// Claude Code: write ~/.claude/settings.json (every project) instead of ./.claude/settings.local.json
+        #[arg(long)]
+        global: bool,
+        /// Print the resulting config instead of writing it
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove the Ocak entries again
+        #[arg(long)]
+        remove: bool,
+        /// Models folder to list when ocakd is not running
+        #[arg(long, env = "OCAK_MODELS_DIR")]
+        models_dir: Option<PathBuf>,
     },
 }
 
@@ -224,6 +331,7 @@ fn main() -> Result<()> {
     if let Some(gpu) = cli.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         std::env::set_var("OCAK_GPU", gpu);
     }
+    ocak_engine::configure_apu_defaults();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -390,6 +498,9 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Run {
             model,
             prompt,
+            prompt_file,
+            raw,
+            no_think,
             max_tokens,
             backend,
             temp,
@@ -406,6 +517,13 @@ async fn async_main(cli: Cli) -> Result<()> {
                 "vk" | "vulkan" => BackendKind::Vulkan,
                 other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
             };
+            let text = run::prompt_text(prompt, prompt_file.as_deref())?;
+            let (base_ctx, reply) = if raw {
+                (2048, max_tokens.unwrap_or(64))
+            } else {
+                (8192, max_tokens.unwrap_or(4096).min(1 << 20))
+            };
+            let max_ctx = max_ctx.unwrap_or_else(|| run::default_ctx(base_ctx, text.len(), reply));
             let t0 = Instant::now();
             let mut eng = NativeEngine::load(
                 &model,
@@ -421,6 +539,18 @@ async fn async_main(cli: Cli) -> Result<()> {
                 eng.backend_name(),
                 t0.elapsed().as_secs_f64() * 1000.0
             );
+            let chat = if raw {
+                None
+            } else {
+                let c = ocak_server::oneshot::chat_prompt(&eng.tokenizer, &eng.cfg.arch, &text, !no_think);
+                if c.is_none() {
+                    eprintln!("ocak: the model has no chat template: the prompt is sent as is");
+                }
+                c
+            };
+            let max_tokens = max_tokens.unwrap_or(if chat.is_some() { usize::MAX } else { 64 });
+            let (prompt, splitter) = chat.map_or((text, None), |c| (c.prompt, Some(c.splitter)));
+            let mut printer = run::Printer::new(splitter);
             let req = GenRequest {
                 prompt: prompt.into(),
                 parse_special: true,
@@ -441,12 +571,11 @@ async fn async_main(cli: Cli) -> Result<()> {
                 thinking: None,
                 images: Vec::new(),
             };
-            let res = eng.generate(&req, |_, piece| {
-                print!("{piece}");
-                let _ = std::io::stdout().flush();
-                true
-            })?;
-            println!();
+            let res = eng.generate(&req, |_, piece| printer.push(piece))?;
+            printer.finish();
+            if !printer.answered && res.finish_reason == ocak_engine::FinishReason::Length {
+                eprintln!("ocak: no answer yet when the limit was reached: raise --max-tokens / --max-ctx, or try --no-think");
+            }
             if res.timings.mtp_drafted > 0 {
                 let rate = 100.0 * res.timings.mtp_accepted as f64 / res.timings.mtp_drafted as f64;
                 eprintln!(
@@ -473,6 +602,43 @@ async fn async_main(cli: Cli) -> Result<()> {
             if let Some(report) = ocak_vk::take_gpu_profile_report() {
                 eprintln!("{report}");
             }
+        }
+        Cmd::Shrink {
+            model,
+            out,
+            force,
+            models_dir,
+        } => {
+            let dir = models_dir.unwrap_or_else(default_models_dir);
+            tokio::task::spawn_blocking(move || shrink::run(&model, &dir, out, force)).await??;
+        }
+        Cmd::Assess {
+            model,
+            ctx,
+            backend,
+            vram,
+            models_dir,
+            json,
+            token,
+        } => {
+            let bk = match backend.as_str() {
+                "cpu" => BackendKind::CpuAvx2,
+                "hip" => BackendKind::Hip,
+                "vk" | "vulkan" => BackendKind::Vulkan,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
+            };
+            let dir = models_dir.unwrap_or_else(default_models_dir);
+            tokio::task::spawn_blocking(move || {
+                let opts = assess::AssessOpts {
+                    backend: bk,
+                    ctx,
+                    vram_gib: vram,
+                    json,
+                    token,
+                };
+                assess::run(&model, &dir, opts)
+            })
+            .await??;
         }
         Cmd::Tokenize { model, text } => {
             let g = ocak_gguf::GgufFile::open(&model)?;
@@ -593,6 +759,53 @@ async fn async_main(cli: Cli) -> Result<()> {
                 println!("prefix {k} tokens: top-3 {}", top_k_str(&l, &eng.tokenizer, 3));
             }
             std::fs::write(&out, bytes)?;
+        }
+        Cmd::DepthProbe {
+            backend,
+            model,
+            prompt_file,
+            out,
+            mut depths,
+            steps,
+        } => {
+            let text = std::fs::read_to_string(&prompt_file)?;
+            let bk = match backend.as_str() {
+                "hip" => BackendKind::Hip,
+                "vk" | "vulkan" => BackendKind::Vulkan,
+                "cpu" => BackendKind::CpuAvx2,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
+            };
+            depths.sort_unstable();
+            let need = depths.last().copied().unwrap_or(0) + steps + 1;
+            let max_ctx = (need + 64).next_multiple_of(256);
+            let mut eng = NativeEngine::load(
+                &model,
+                EngineOptions {
+                    backend: bk,
+                    max_ctx,
+                    kv_pages: max_ctx / 16 + 8,
+                },
+            )?;
+            let mut tokens = eng.tokenizer.encode(&text, true, false);
+            anyhow::ensure!(tokens.len() >= need, "the text has {} tokens, {need} needed", tokens.len());
+            tokens.truncate(need);
+            let mut probes = Vec::new();
+            let next = tokens.clone();
+            eng.eval_at_depths(&tokens, &depths, steps, &mut |pos, l| {
+                let max = l.iter().copied().fold(f32::MIN, f32::max) as f64;
+                let z = max + l.iter().map(|&v| (v as f64 - max).exp()).sum::<f64>().ln();
+                let mut ids: Vec<u32> = (0..l.len() as u32).collect();
+                let k = 200.min(ids.len() - 1);
+                ids.select_nth_unstable_by(k, |&a, &b| l[b as usize].total_cmp(&l[a as usize]));
+                ids.truncate(k);
+                ids.sort_by(|&a, &b| l[b as usize].total_cmp(&l[a as usize]));
+                let top: Vec<_> = ids.iter().map(|&i| (i, l[i as usize] as f64 - z)).collect();
+                probes.push(serde_json::json!({ "pos": pos, "nll": z - l[next[pos + 1] as usize] as f64, "top": top }));
+            })?;
+            std::fs::write(
+                &out,
+                serde_json::to_vec(&serde_json::json!({ "tokens": tokens, "probes": probes }))?,
+            )?;
         }
         Cmd::MtpTest { model, prompt } => {
             let gf = std::sync::Arc::new(ocak_gguf::GgufFile::open(&model)?);
@@ -925,105 +1138,35 @@ async fn async_main(cli: Cli) -> Result<()> {
             })?;
         }
         Cmd::Top { addr, api_key } => {
-            let clean = addr.trim_start_matches("http://").to_string();
-            let auth = api_key.filter(|k| !k.is_empty()).map(|k| format!("Bearer {k}"));
-            let headers: Vec<(&str, &str)> = auth.as_deref().map(|a| vec![("Authorization", a)]).unwrap_or_default();
-            // Expert-cache fill bytes and generated tokens at the last change, for the traffic per token.
-            let mut prev_fill: Option<(u64, u64)> = None;
-            let mut fill_per_tok: Option<f64> = None;
-            loop {
-                print!("\x1b[2J\x1b[H");
-                match ocak_federation::bridges::http_request_with_headers(
-                    &clean,
-                    "GET",
-                    "/v1/ocak/status",
-                    "application/json",
-                    &[],
-                    &headers,
-                )
-                .await
-                {
-                    Ok((200, body)) => {
-                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
-                            println!("=== OCAK TOP ({clean}) ===  [Ctrl+C to exit]");
-                            if let Some(g) = v.get("gpu").and_then(|x| x.as_object()) {
-                                let vu = g.get("vram_used_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0) / (1u64 << 30) as f64;
-                                let vt = g.get("vram_total_bytes").and_then(|x| x.as_f64()).unwrap_or(1.0) / (1u64 << 30) as f64;
-                                let gu = g.get("gtt_used_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0) / (1u64 << 30) as f64;
-                                let gt = g.get("gtt_total_bytes").and_then(|x| x.as_f64()).unwrap_or(1.0) / (1u64 << 30) as f64;
-                                println!(
-                                    "VRAM: {vu:.2}/{vt:.2} GiB | GTT: {gu:.2}/{gt:.2} GiB | Power: {:.1}W | Temp: {:.0}C | Busy: {}%",
-                                    g.get("power_watts").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                                    g.get("temp_celsius").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                                    g.get("gpu_busy_percent").and_then(|x| x.as_u64()).unwrap_or(0)
-                                );
-                            }
-                            println!(
-                                "Tokens: {} | Requests: {} | Radix KV hits: {}",
-                                v["tokens_generated_total"], v["requests_total"], v["kv_radix_hits_total"]
-                            );
-                            if let Some(a) = v.get("active").filter(|a| !a.is_null()) {
-                                println!(
-                                    "Active: {} on {} | KV {} | context {} of {} tokens allocated{}",
-                                    a["id"].as_str().unwrap_or(""),
-                                    a["backend"].as_str().unwrap_or(""),
-                                    a["kv_format"].as_str().unwrap_or(""),
-                                    a["kv_capacity"],
-                                    a["max_ctx"],
-                                    if a["generating"].as_bool() == Some(true) {
-                                        " (generating)"
-                                    } else {
-                                        ""
-                                    }
-                                );
-                                if let Some(c) = a.get("expert_cache").filter(|c| !c.is_null()) {
-                                    let (h, m, f) = (
-                                        c["hits"].as_u64().unwrap_or(0),
-                                        c["misses"].as_u64().unwrap_or(0),
-                                        c["fill_bytes"].as_u64().unwrap_or(0),
-                                    );
-                                    let toks = v["tokens_generated_total"].as_u64().unwrap_or(0);
-                                    // While generating, the cache figures are the last idle snapshot: compare only idle ones.
-                                    let idle = a["generating"].as_bool() != Some(true);
-                                    if let (Some((pf, pt)), true) = (prev_fill, idle) {
-                                        if toks > pt && f >= pf {
-                                            fill_per_tok = Some((f - pf) as f64 / (toks - pt) as f64);
-                                        }
-                                    }
-                                    if idle && prev_fill.is_none_or(|(_, pt)| toks != pt) {
-                                        prev_fill = Some((f, toks));
-                                    }
-                                    println!(
-                                        "Expert cache: {:.1}% hits ({h} hits, {m} misses) | {:.0} MiB copied in{}",
-                                        100.0 * h as f64 / (h + m).max(1) as f64,
-                                        f as f64 / (1u64 << 20) as f64,
-                                        fill_per_tok.map_or(String::new(), |b| format!(
-                                            " | last request {:.1} MiB per generated token",
-                                            b / (1u64 << 20) as f64
-                                        ))
-                                    );
-                                }
-                            }
-                            println!("\n{:<34} {:<10} {:<14} STATE", "MODEL", "ARCH", "ENGINE");
-                            if let Some(ms) = v.get("models").and_then(|x| x.as_array()) {
-                                for m in ms {
-                                    println!(
-                                        "{:<34} {:<10} {:<14} {}",
-                                        m["id"].as_str().unwrap_or(""),
-                                        m["arch"].as_str().unwrap_or(""),
-                                        m["engine"].as_str().unwrap_or(""),
-                                        m["residency"].as_str().unwrap_or("")
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => println!("Waiting for ocakd at {clean}: {e}"),
-                    Ok((c, _)) => println!("HTTP {c} from {clean}"),
-                }
-                let _ = std::io::stdout().flush();
-                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-            }
+            top::run(top::TopOpts { addr, api_key }).await?;
+        }
+        Cmd::Connect {
+            tool,
+            model,
+            addr,
+            api_key,
+            context,
+            global,
+            dry_run,
+            remove,
+            models_dir,
+        } => {
+            let models_dir = models_dir.unwrap_or_else(default_models_dir);
+            // ureq is blocking; keep it off the async runtime's worker threads.
+            tokio::task::spawn_blocking(move || {
+                connect::run(connect::ConnectOpts {
+                    tool,
+                    addr,
+                    model,
+                    api_key,
+                    context,
+                    global,
+                    dry_run,
+                    remove,
+                    models_dir,
+                })
+            })
+            .await??;
         }
     }
     Ok(())

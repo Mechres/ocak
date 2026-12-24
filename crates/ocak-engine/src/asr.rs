@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[inline]
-fn gelu_erf(x: f32) -> f32 {
+pub(crate) fn gelu_erf(x: f32) -> f32 {
     // Abramowitz & Stegun erf approximation (max err < 1.5e-7)
     let z = x * std::f32::consts::FRAC_1_SQRT_2;
     let sign = if z < 0.0 { -1.0 } else { 1.0 };
@@ -143,6 +143,12 @@ pub fn decode_audio_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
 
 /// `decode_audio_mono_16k` with the file extension as a probe hint (raw AAC and MP3 have weak signatures).
 pub fn decode_audio_mono_16k_hinted(data: &[u8], ext_hint: Option<&str>) -> Result<Vec<f32>, EngineError> {
+    // The container readers panic on some damaged files: that is a bad upload, not a server error.
+    std::panic::catch_unwind(|| decode_audio(data, ext_hint))
+        .unwrap_or_else(|_| Err(EngineError::Unsupported("unreadable audio: the file is damaged".into())))
+}
+
+fn decode_audio(data: &[u8], ext_hint: Option<&str>) -> Result<Vec<f32>, EngineError> {
     if data.starts_with(b"RIFF") {
         return parse_wav_mono_16k(data);
     }

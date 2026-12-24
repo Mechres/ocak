@@ -224,6 +224,117 @@ struct Bufs {
     pt: Buffer,
 }
 
+/// Model widths the chunk-sized scratch (`Bufs`) is built from (`make_bufs`).
+#[derive(Clone)]
+struct BufDims {
+    n: usize,
+    hc: usize,
+    q_dim: usize,
+    conv_ch: usize,
+    vh_sd: usize,
+    vh: usize,
+    kv_dim: usize,
+    n_exp: usize,
+    n_used: usize,
+    ple_dim: usize,
+    ple_hist_rows: usize,
+    hc_out: usize,
+    n_ff_sh: usize,
+    n_ff_exp: usize,
+    idx_dim: usize,
+    idx_heads: usize,
+    idx_top_k: usize,
+    idx_kpool: usize,
+    n_vocab: usize,
+}
+
+/// The scratch for prefill chunks of `p` tokens (and the sequence buffers sized with it: PLE history, the RoPE triples
+/// for `cap` positions plus `pad`, the page table `pt`).
+fn make_bufs(ctx: &Arc<VkContext>, d: &BufDims, p: usize, cap: usize, pad: usize, pt: Buffer) -> Result<Bufs, EngineError> {
+    let z = |n: usize| zeros(ctx, n);
+    // Scratch with disjoint lifetimes shares memory. The PLE temporaries are live only inside `rec_ple`, between
+    // two layers, when the mixer scratch of the previous layer is dead; the routed-expert intermediates are live
+    // only in the FFN half of a layer, when the DeltaNet scratch is dead. A global barrier separates the halves.
+    let own = |len: usize| zeros(ctx, len).map(Arc::new);
+    let share = |donor: &Arc<Buffer>, len: usize| -> Result<Arc<Buffer>, EngineError> {
+        if donor.size() >= (len * 4) as u64 {
+            Ok(donor.clone())
+        } else {
+            own(len)
+        }
+    };
+    let (qkv_raw, qkv_conv, q_full) = (own(p * d.conv_ch)?, own(p * d.conv_ch)?, own(p * 2 * d.q_dim)?);
+    let (dn_z, dn_out, dn_norm) = (own(p * d.vh_sd)?, own(p * d.vh_sd)?, own(p * d.vh_sd)?);
+    let ple_key = share(&qkv_raw, p * d.hc * d.n)?;
+    let ple_keyn = share(&qkv_conv, p * d.hc * d.n)?;
+    let ple_qn = share(&q_full, p * d.hc * d.n)?;
+    // `ple_key` is dead once its norm is written, before `ple_gate` writes `ple_g` (a barrier sits between).
+    let ple_g = ple_key.clone();
+    let ple_val = share(&dn_norm, p * d.n)?;
+    let e_gate = share(&dn_z, p * d.n_used * d.n_ff_exp.max(512))?;
+    let e_up = share(&dn_out, p * d.n_used * d.n_ff_exp.max(512))?;
+    let e_act = share(&dn_norm, p * d.n_used * d.n_ff_exp.max(512))?;
+    Ok(Bufs {
+        res: z(p * d.hc * d.n)?,
+        xn: z(p * d.hc * d.n)?,
+        li: z(p * (d.hc * d.n).min(512).max(d.hc_out))?,
+        ple_e: z(p * d.ple_dim)?,
+        ple_key,
+        ple_keyn,
+        ple_qn,
+        ple_val,
+        ple_g,
+        ple_nrm: z(p * d.hc * d.n)?,
+        ple_hist: z(d.ple_hist_rows * d.hc * d.n)?,
+        ple_tmp: z(d.ple_hist_rows * d.hc * d.n)?,
+        lo: z(p * d.hc_out.max(256))?,
+        inj_a: z(p * d.hc.max(4))?,
+        inj_f: z(p * d.hc.max(4))?,
+        gate: z(p * d.hc * d.n)?,
+        mixed: z(p * d.n)?,
+        block: z(p * d.n)?,
+        moe_up: z(p * d.n)?,
+        qkv_raw,
+        z: dn_z,
+        alpha: z(p * d.vh)?,
+        beta: z(p * d.vh)?,
+        qkv_conv,
+        dn_out,
+        dn_norm,
+        q_full,
+        q: z(p * d.q_dim)?,
+        g: z(p * d.q_dim)?,
+        k: z(p * d.kv_dim)?,
+        v: z(p * d.kv_dim)?,
+        attn: z(p * d.q_dim)?,
+        router: z(p * d.n_exp)?,
+        sh_g: z(p * d.n_ff_sh.max(512))?,
+        sh_u: z(p * d.n_ff_sh.max(512))?,
+        sh_mid: z(p * d.n_ff_sh.max(512))?,
+        sh_out: z(p * d.n)?,
+        sg: z(p * 4)?,
+        moe_list: z(d.n_exp * (p + 1))?,
+        factors: z(16)?,
+        rope_pos: z(p * 3)?,
+        pos3_all: z((cap + pad) * 3)?,
+        cache_ids: z(crate::expert_cache::MAX_IDS_LIMIT)?,
+        cache_misses: z(1 + 2 * crate::expert_cache::MAX_IDS_LIMIT)?,
+        idx_k: z(p * d.idx_dim.max(1))?,
+        idx_q: z(p * d.idx_heads.max(1) * d.idx_dim.max(1))?,
+        idx_score: z((ocak_vk::idx_score_slice() as usize) * (cap / d.idx_kpool.max(1) + 8))?,
+        idx_ids: z(p * (d.idx_top_k / d.idx_kpool.max(1)).max(1))?,
+        idx_cnt: z(p)?,
+        top_ids: z(p * d.n_used)?,
+        top_w: z(p * d.n_used)?,
+        e_gate,
+        e_up,
+        e_act,
+        e_tmp: z(p * d.n_used.max(d.hc) * d.n)?,
+        logits: z(d.n_vocab)?,
+        pt,
+    })
+}
+
 /// Everything one sequence leaves behind on the device and the CPU: full-attention KV and indexer key caches, DeltaNet
 /// conv/SSM states, the RoPE triples of its positions, the PLE conv history and the token history. The working
 /// sequence's set lives in the layers and `Bufs`; each multi-slot sequence owns one, exchanged with the working one by
@@ -239,6 +350,48 @@ struct SeqSet {
     pos3_all: Buffer,
     ple_hist: Buffer,
     cpu: crate::qwen4_exec::State,
+    /// Per-slot MTP drafter state (own KV / indexer caches and capacity), swapped with `GMtp` around a step.
+    mtp: Option<MtpSlot>,
+    /// Deferred single-row drafter KV gap-fills belonging to this slot (see `pending_mtp_warm`).
+    pending_warm: Vec<(Vec<f32>, u32, usize)>,
+}
+
+/// One allocation plan is used both for placement and for creating the buffers.
+#[derive(Clone, Copy)]
+struct DraftLayout {
+    cap: usize,
+    kv: u64,
+    index: Option<(u64, u64)>,
+    raw_gtt: bool,
+}
+
+impl DraftLayout {
+    fn vram(self) -> u64 {
+        self.kv + self.index.map_or(0, |(raw, pooled)| pooled + if self.raw_gtt { 0 } else { raw })
+    }
+}
+
+#[test]
+fn slot_mtp_budget_counts_only_device_buffers() {
+    let mut plan = DraftLayout {
+        cap: 256,
+        kv: 4096,
+        index: Some((1024, 512)),
+        raw_gtt: false,
+    };
+    assert_eq!(plan.vram(), 5632);
+    plan.raw_gtt = true;
+    assert_eq!(plan.vram(), 4608);
+    plan.index = None;
+    assert_eq!(plan.vram(), 4096);
+}
+
+/// Per-slot buffers of the native MTP drafter block (Qwen4 multi-slot MTP).
+struct MtpSlot {
+    kv: Buffer,
+    raw: Option<Buffer>,
+    pooled: Option<Buffer>,
+    cap: usize,
 }
 
 /// One row of a multi-slot decode step: the sequence's slot, its cache position and its RoPE position.
@@ -283,11 +436,22 @@ pub struct Qwen4VkExec {
     /// Second staging set (`stage_overlap`): prefill copies the next host layer's experts into one set while the
     /// current layer's matmuls read the other.
     stage2: Option<[Buffer; 3]>,
+    /// Host-resident experts are read in place by the prefill matmuls, with no staging copy (`direct_host_experts`).
+    direct_host: bool,
     /// Context limit, and the token capacity the KV, indexer and MTP caches are allocated for now (`grow`).
     max_ctx: usize,
     cap: usize,
-    /// Prefill chunk (tokens): 2048 on 14+ GiB GPUs, 1024 on <=12 GiB GPUs (`OCAK_QWEN4_PB` overrides).
+    /// Prefill chunk (tokens): 2048 on 14+ GiB GPUs, 1024 on <=12 GiB GPUs (`OCAK_QWEN4_PB` overrides). Raised to
+    /// `pb_lend` while a long prompt borrows expert-cache VRAM (`lend_for`).
     pb: usize,
+    pb_base: usize,
+    /// Bigger chunk a long prompt may borrow expert-cache VRAM for (0: never).
+    pb_lend: usize,
+    /// Chunk padding of the sequence buffers: `max(pb_base, pb_lend)`.
+    pb_pad: usize,
+    /// VRAM the expert caches have lent to the bigger chunk's scratch right now (0 when not lending).
+    lent: u64,
+    bd: BufDims,
     /// First capacity: the tiers are this doubled.
     cap_base: usize,
     shrink_on: bool,
@@ -436,6 +600,33 @@ fn regrow_in(ctx: &Arc<VkContext>, buf: &mut Buffer, new_bytes: u64, zero: bool,
     Ok(())
 }
 
+/// Whether prefill reads host-resident experts in place instead of copying each layer into VRAM staging buffers first.
+/// On an APU / integrated GPU "VRAM" is the same system RAM, so the copy only moves bytes from RAM to RAM; there it is
+/// on by default. `OCAK_QWEN4_NO_STAGE=1` forces it (a discrete card then reads them over PCIe, slower), `0` keeps the
+/// copies. Output is bit-identical either way.
+fn direct_host_experts(ctx: &VkContext, tel: Option<&ocak_sysfs::amdgpu::GpuTelemetry>) -> bool {
+    match std::env::var("OCAK_QWEN4_NO_STAGE").ok().as_deref() {
+        Some("0") => false,
+        Some(_) => true,
+        None => ctx.is_integrated() || tel.is_some_and(|t| t.is_apu()),
+    }
+}
+
+/// The bigger prefill chunk a long prompt may borrow expert-cache VRAM for: `OCAK_QWEN4_PB_LEND` (256-3072, `0` off),
+/// default 3072; 0 (never) when it is not bigger than the normal chunk `pb`.
+fn qwen4_pb_lend(pb: usize) -> usize {
+    let n = match std::env::var("OCAK_QWEN4_PB_LEND").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(0) => return 0,
+        Some(n) => n.clamp(256, 3072),
+        None => 3072,
+    };
+    if n > pb {
+        n
+    } else {
+        0
+    }
+}
+
 /// Free dedicated VRAM now: amdgpu's figure on an AMD card, the driver's memory budget on other discrete GPUs; `None`
 /// on an APU / integrated GPU (no separate VRAM) or when neither is known.
 fn dgpu_free(ctx: &VkContext) -> Option<u64> {
@@ -449,8 +640,13 @@ fn dgpu_free(ctx: &VkContext) -> Option<u64> {
 
 /// Whether `bytes` more fit in VRAM with 256 MiB left free (true without a figure: there only a failed allocation
 /// tells).
-fn vram_fits(ctx: &VkContext, bytes: u64) -> bool {
+pub(crate) fn vram_fits(ctx: &VkContext, bytes: u64) -> bool {
     dgpu_free(ctx).is_none_or(|free| free >= bytes + (256 << 20))
+}
+
+/// Missing or malformed values use the default grace. Zero explicitly disables idle shrink.
+fn idle_grace_ms(value: Option<&str>) -> u64 {
+    value.and_then(|s| s.trim().parse().ok()).unwrap_or(30_000)
 }
 
 /// First capacity of a multi-slot sequence's caches (`OCAK_QWEN4_SLOT_CAP0`, default 2048 tokens).
@@ -694,8 +890,13 @@ impl Qwen4VkExec {
         // Expert placement: VRAM first (OCAK_QWEN4_VRAM_EXPERTS_MB, default 6500), then host-visible GTT; layers
         // that fit in neither keep their routed experts on the CPU.
         let pb = crate::qwen4_vk_batch_for(ctx.vram_bytes());
+        // Sequence buffers padded by a prefill chunk (`cap + pb`) are padded for the biggest chunk used, the lent one
+        // included, so a lend never has to resize them.
+        let pb_lend = qwen4_pb_lend(pb);
+        let pb_pad = pb.max(pb_lend);
         let plan = crate::qwen4_exec::Qwen4Mem::from_gguf(&g, pb);
         let tel = crate::gpu_mem::amd_telemetry(&ctx);
+        let direct_host = direct_host_experts(&ctx, tel.as_ref());
         let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v << 20);
         // MTP head: a sibling `mtp-<model>.gguf` (or OCAK_MTP_FROM). Its experts take host-visible memory and its dense
         // weights, KV, expert cache and the verify snapshots VRAM, so both budgets shrink by that much.
@@ -894,7 +1095,7 @@ impl Qwen4VkExec {
                             k_proj: upload_mat(&ctx, &g, &w.k_proj)?,
                             q_norm: upload_f32(&ctx, &w.q_norm)?,
                             k_norm: upload_f32(&ctx, &w.k_norm)?,
-                            raw: zeros_idx_raw(&ctx, (cap + pb) * idx_dim)?,
+                            raw: zeros_idx_raw(&ctx, (cap + pb_pad) * idx_dim)?,
                             pooled: zeros(&ctx, (cap / idx_kpool.max(1) + 8) * idx_dim)?,
                         }),
                         None => None,
@@ -962,7 +1163,6 @@ impl Qwen4VkExec {
         let head = upload_hc(&ctx, &g, head_w)?;
         let output = upload_mat(&ctx, &g, output_w)?;
         let n_vocab = output.m as usize;
-        let z = |n: usize| zeros(&ctx, n);
         let pt: Vec<u32> = (0..n_pages as u32).collect();
         let pt_buf = ctx.create_device_buffer((n_pages * 4).max(16) as u64).map_err(be)?;
         ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt)).map_err(be)?;
@@ -976,94 +1176,35 @@ impl Qwen4VkExec {
         let hc_out = layers.iter().flat_map(|l| [l.hc_attn.down.m, l.hc_ffn.down.m]).max().unwrap_or(0) as usize;
         let n_ff_sh = layers.iter().map(|l| l.gate_sh.m as usize).max().unwrap_or(0);
         let n_ff_exp = layers_w.iter().map(|l| l.ffn.gate_exps.info.ne[1] as usize).max().unwrap_or(0);
-        // Scratch with disjoint lifetimes shares memory. The PLE temporaries are live only inside `rec_ple`, between
-        // two layers, when the mixer scratch of the previous layer is dead; the routed-expert intermediates are live
-        // only in the FFN half of a layer, when the DeltaNet scratch is dead. A global barrier separates the halves.
-        let own = |n: usize| zeros(&ctx, n).map(Arc::new);
-        let share = |donor: &Arc<Buffer>, n: usize| -> Result<Arc<Buffer>, EngineError> {
-            if donor.size() >= (n * 4) as u64 {
-                Ok(donor.clone())
-            } else {
-                own(n)
-            }
+        let bd = BufDims {
+            n,
+            hc,
+            q_dim,
+            conv_ch,
+            vh_sd: vh * sd,
+            vh,
+            kv_dim: n_kv * hd,
+            n_exp,
+            n_used,
+            ple_dim,
+            ple_hist_rows,
+            hc_out,
+            n_ff_sh,
+            n_ff_exp,
+            idx_dim,
+            idx_heads,
+            idx_top_k,
+            idx_kpool,
+            n_vocab,
         };
-        let (qkv_raw, qkv_conv, q_full) = (own(p * conv_ch)?, own(p * conv_ch)?, own(p * 2 * q_dim)?);
-        let (dn_z, dn_out, dn_norm) = (own(p * vh * sd)?, own(p * vh * sd)?, own(p * vh * sd)?);
-        let ple_key = share(&qkv_raw, p * hc * n)?;
-        let ple_keyn = share(&qkv_conv, p * hc * n)?;
-        let ple_qn = share(&q_full, p * hc * n)?;
-        // `ple_key` is dead once its norm is written, before `ple_gate` writes `ple_g` (a barrier sits between).
-        let ple_g = ple_key.clone();
-        let ple_val = share(&dn_norm, p * n)?;
-        let e_gate = share(&dn_z, p * n_used * n_ff_exp.max(512))?;
-        let e_up = share(&dn_out, p * n_used * n_ff_exp.max(512))?;
-        let e_act = share(&dn_norm, p * n_used * n_ff_exp.max(512))?;
-        let b = Bufs {
-            res: z(p * hc * n)?,
-            xn: z(p * hc * n)?,
-            li: z(p * (hc * n).min(512).max(hc_out))?,
-            ple_e: z(p * ple_dim)?,
-            ple_key,
-            ple_keyn,
-            ple_qn,
-            ple_val,
-            ple_g,
-            ple_nrm: z(p * hc * n)?,
-            ple_hist: z(ple_hist_rows * hc * n)?,
-            ple_tmp: z(ple_hist_rows * hc * n)?,
-            lo: z(p * hc_out.max(256))?,
-            inj_a: z(p * hc.max(4))?,
-            inj_f: z(p * hc.max(4))?,
-            gate: z(p * hc * n)?,
-            mixed: z(p * n)?,
-            block: z(p * n)?,
-            moe_up: z(p * n)?,
-            qkv_raw,
-            z: dn_z,
-            alpha: z(p * vh)?,
-            beta: z(p * vh)?,
-            qkv_conv,
-            dn_out,
-            dn_norm,
-            q_full,
-            q: z(p * q_dim)?,
-            g: z(p * q_dim)?,
-            k: z(p * n_kv * hd)?,
-            v: z(p * n_kv * hd)?,
-            attn: z(p * q_dim)?,
-            router: z(p * n_exp)?,
-            sh_g: z(p * n_ff_sh.max(512))?,
-            sh_u: z(p * n_ff_sh.max(512))?,
-            sh_mid: z(p * n_ff_sh.max(512))?,
-            sh_out: z(p * n)?,
-            sg: z(p * 4)?,
-            moe_list: z(n_exp * (p + 1))?,
-            factors: z(16)?,
-            rope_pos: z(p * 3)?,
-            pos3_all: z((cap + p) * 3)?,
-            cache_ids: z(32)?,
-            cache_misses: z(1 + 2 * 32)?,
-            idx_k: z(p * idx_dim.max(1))?,
-            idx_q: z(p * idx_heads.max(1) * idx_dim.max(1))?,
-            idx_score: z((ocak_vk::idx_score_slice() as usize) * (cap / idx_kpool.max(1) + 8))?,
-            idx_ids: z(p * (idx_top_k / idx_kpool.max(1)).max(1))?,
-            idx_cnt: z(p)?,
-            top_ids: z(p * n_used)?,
-            top_w: z(p * n_used)?,
-            e_gate,
-            e_up,
-            e_act,
-            e_tmp: z(p * n_used.max(hc) * n)?,
-            logits: z(n_vocab)?,
-            pt: pt_buf,
-        };
-        let stage = if n_gtt > 0 {
+        let b = make_bufs(&ctx, &bd, p, cap, pb_pad, pt_buf)?;
+        let stage = if n_gtt > 0 && !direct_host {
             let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
             Some([mk(stage_max[0])?, mk(stage_max[1])?, mk(stage_max[2])?])
         } else {
             None
         };
-        let stage2 = if room2 && n_gtt > 0 && n_cpu == 0 {
+        let stage2 = if room2 && n_gtt > 0 && n_cpu == 0 && !direct_host {
             let mk = |bytes: u64| ctx.create_device_buffer(bytes.max(16)).map_err(be);
             Some([mk(stage_max[0])?, mk(stage_max[1])?, mk(stage_max[2])?])
         } else {
@@ -1090,9 +1231,15 @@ impl Qwen4VkExec {
             b,
             stage,
             stage2,
+            direct_host,
             max_ctx,
             cap,
             pb,
+            pb_base: pb,
+            pb_lend,
+            pb_pad,
+            lent: 0,
+            bd,
             cap_base: cap,
             shrink_on: !grow_off && !std::env::var("OCAK_QWEN4_SHRINK").is_ok_and(|v| v == "0"),
             gguf: Arc::clone(&g),
@@ -1185,7 +1332,7 @@ impl Qwen4VkExec {
         self.cap = new_cap;
         // Other programs may have taken VRAM since load: never plan past what is free now. The driver releases freed
         // buffers lazily, so wait (up to 3 s) for the telemetry to show the memory just given back.
-        let plan_budget = (self.gs.budget)(new_cap);
+        let plan_budget = self.plan_budget(new_cap);
         self.gs.room2 = (self.gs.stage2_room)(new_cap);
         let mut budget = plan_budget;
         let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
@@ -1202,6 +1349,142 @@ impl Qwen4VkExec {
         }
         self.replan(budget)?;
         self.log_capacity(old_cap, t0);
+        Ok(())
+    }
+
+    /// VRAM the expert placement may use at capacity `cap`: the load-time plan's budget less what is lent to a bigger
+    /// prefill chunk right now.
+    fn plan_budget(&self, cap: usize) -> u64 {
+        (self.gs.budget)(cap).saturating_sub(self.lent)
+    }
+
+    /// Activation scratch of prefill chunks of `p` tokens, as the load-time plan counts it.
+    fn scratch_bytes(&self, p: usize) -> u64 {
+        crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, p).map_or(0, |m| m.scratch)
+    }
+
+    /// A prompt of `n` tokens that needs fewer chunks at `pb_lend` borrows the bigger chunk's scratch from the expert
+    /// caches: they shrink (every layer keeps its kind, so no weights move) and the chunk-sized buffers are rebuilt;
+    /// `unlend` reverses both at the first short call after the prompt. Long prompts then stream the host-resident experts over PCIe fewer
+    /// times, without the bigger scratch costing decode its cache all the time. Returns whether it lent.
+    fn lend_for(&mut self, n: usize) -> Result<bool, EngineError> {
+        let big = self.pb_lend;
+        // Lending and giving back take ~0.4 s together on a 12 GB card; a chunk saved is ~0.3 s. Once lent, the bigger
+        // chunk stays until a call of at most one normal chunk (decode, verify, slot steps: `run_inputs`), so the
+        // segments one long prompt arrives in (snapshot points) share one lend.
+        if self.lent > 0 {
+            return Ok(true);
+        }
+        if big <= self.pb || n.div_ceil(self.pb) < n.div_ceil(big) + 2 || self.slot_mode() {
+            return Ok(false);
+        }
+        if self.gs.place.iter().all(|p| *p == Place::Resident) {
+            return Ok(false); // nothing streams over PCIe: a bigger chunk gains little
+        }
+        let extra = self.scratch_bytes(big).saturating_sub(self.scratch_bytes(self.pb));
+        let budget = self.plan_budget(self.cap).saturating_sub(extra);
+        let (target, slots) = self.gs.pi.plan(budget);
+        let only_caches = slots.is_some()
+            && target.iter().zip(&self.gs.place).all(|(t, c)| match (t, c) {
+                (Place::Host(a), Place::Host(b)) => a <= b,
+                (a, b) => a == b,
+            });
+        if !only_caches {
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        self.lent = extra;
+        if let Err(e) = self.replan(budget).and_then(|()| self.rebuild_chunk_bufs(big)) {
+            eprintln!(
+                "ocak: qwen4exp could not lend {} MiB of expert cache to {big}-token prefill chunks: {e}",
+                extra >> 20
+            );
+            self.unlend()?;
+            return Ok(false);
+        }
+        if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
+            eprintln!(
+                "ocak: qwen4exp prefill chunk {} -> {big} tokens for {n} tokens ({} MiB from the expert caches, {:.0} ms)",
+                self.pb_base,
+                extra >> 20,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(true)
+    }
+
+    /// Gives the lent VRAM back: the normal chunk scratch, then the expert caches as planned for the capacity. A no-op
+    /// when nothing is lent.
+    fn unlend(&mut self) -> Result<(), EngineError> {
+        if self.lent == 0 && self.pb == self.pb_base {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let free0 = dgpu_free(&self.ctx);
+        let freed = self.scratch_bytes(self.pb).saturating_sub(self.scratch_bytes(self.pb_base));
+        self.rebuild_chunk_bufs(self.pb_base)?;
+        self.lent = 0;
+        // The driver may release freed buffers lazily, and on amdgpu caches allocated before the scratch's memory shows
+        // as free would push other buffers out of VRAM rather than fail. Wait (up to 1 s) until the free figure has grown
+        // by most of what was freed; on RADV it already has (0 polls measured).
+        let mut waited = 0;
+        if let Some(f0) = free0 {
+            while waited < 40 && dgpu_free(&self.ctx).is_some_and(|f| f < f0 + freed * 3 / 4) {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                waited += 1;
+            }
+        }
+        let t_wait = t0.elapsed().as_secs_f64() * 1e3;
+        // Never past what is free now (other programs may have taken VRAM meanwhile).
+        let plan_budget = self.plan_budget(self.cap);
+        let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+        let budget = dgpu_free(&self.ctx).map_or(plan_budget, |free| plan_budget.min((held + free).saturating_sub(512 << 20)));
+        self.replan(budget)?;
+        if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
+            eprintln!(
+                "ocak: qwen4exp expert caches restored in {:.0} ms (scratch + wait {t_wait:.0} ms, {waited} polls; budget {} of {} MiB)",
+                t0.elapsed().as_secs_f64() * 1e3,
+                budget >> 20,
+                plan_budget >> 20
+            );
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the chunk-sized scratch for chunks of `p` tokens, keeping the sequence buffers in it. The old scratch is
+    /// freed before the new one is made, so the two never coexist; if the new one does not fit, the old size is rebuilt.
+    fn rebuild_chunk_bufs(&mut self, p: usize) -> Result<(), EngineError> {
+        if p == self.pb {
+            return Ok(());
+        }
+        let ctx = Arc::clone(&self.ctx);
+        let tiny = make_bufs(&ctx, &self.bd, 1, 0, 0, zeros(&ctx, 4)?)?;
+        let keep = {
+            let old = std::mem::replace(&mut self.b, tiny);
+            let Bufs {
+                ple_hist,
+                ple_tmp,
+                pos3_all,
+                idx_score,
+                logits,
+                pt,
+                factors,
+                ..
+            } = old;
+            (ple_hist, ple_tmp, pos3_all, idx_score, logits, pt, factors)
+        };
+        let (nb, p) = match make_bufs(&ctx, &self.bd, p, 0, 0, zeros(&ctx, 4)?) {
+            Ok(b) => (b, p),
+            Err(e) if p != self.pb => {
+                eprintln!("ocak: qwen4exp {p}-token prefill scratch did not fit ({e}); keeping {}", self.pb);
+                (make_bufs(&ctx, &self.bd, self.pb, 0, 0, zeros(&ctx, 4)?)?, self.pb)
+            }
+            Err(e) => return Err(e),
+        };
+        let mut nb = nb;
+        (nb.ple_hist, nb.ple_tmp, nb.pos3_all, nb.idx_score, nb.logits, nb.pt, nb.factors) = keep;
+        self.b = nb;
+        self.pb = p;
         Ok(())
     }
 
@@ -1251,7 +1534,7 @@ impl Qwen4VkExec {
         if let (Some(p), Some(free_now)) = (crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, self.pb), free_now) {
             let delta_pages = (new_cap.div_ceil(16) - old_cap.div_ceil(16)) as u64;
             let delta = delta_pages * p.page_bytes + (new_cap - old_cap) as u64 * 12;
-            let freed = self.replan_gain((self.gs.budget)(new_cap));
+            let freed = self.replan_gain(self.plan_budget(new_cap));
             let free = free_now + freed;
             if free < delta + (96 << 20) {
                 return Err(EngineError::Backend(format!(
@@ -1268,7 +1551,7 @@ impl Qwen4VkExec {
         // keeping almost every layer resident - instead of the cached plan's cliff to
         // zero resident. Budget steps down 256MiB from just under the expert total.
         // regrow() is idempotent at equal sizes, so retries after a partial resize converge.
-        let mut budget = (self.gs.budget)(new_cap);
+        let mut budget = self.plan_budget(new_cap);
         self.gs.room2 = (self.gs.stage2_room)(new_cap);
         let total_experts: u64 = self.gs.pi.lbytes.iter().sum();
         let saved_cache_off = self.gs.pi.cache_off;
@@ -1313,7 +1596,7 @@ impl Qwen4VkExec {
         let kpool = kpool.max(1);
         let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
         let new_pages = (new_cap.div_ceil(16) + 1) as u64;
-        let raw_bytes = ((new_cap + self.pb) * idx_dim * 4) as u64;
+        let raw_bytes = ((new_cap + self.pb_pad) * idx_dim * 4) as u64;
         let pooled_bytes = ((new_cap / kpool + 8) * idx_dim * 4) as u64;
         let gtt = self.seq_gtt;
         let regrow_mixer = |m: &mut GMixer| -> Result<(), EngineError> {
@@ -1329,7 +1612,7 @@ impl Qwen4VkExec {
         for l in &mut self.layers {
             regrow_mixer(&mut l.mixer)?;
         }
-        regrow_in(&ctx, &mut self.b.pos3_all, ((new_cap + self.pb) * 12) as u64, true, gtt)?;
+        regrow_in(&ctx, &mut self.b.pos3_all, ((new_cap + self.pb_pad) * 12) as u64, true, gtt)?;
         let scratch = self.slots.iter().flatten().map(|s| s.cap).fold(new_cap, usize::max);
         self.fit_scratch(scratch)
     }
@@ -1362,7 +1645,18 @@ impl Qwen4VkExec {
         swap(&mut self.cap, &mut s.cap);
         swap(&mut self.seq_gtt, &mut s.gtt);
         self.cpu.swap_state(&mut s.cpu);
-        self.pending_mtp_warm.clear();
+        // The MTP drafter's own caches travel with the sequence: each slot has its own drafter state.
+        if let (Some(m), Some(ms)) = (&mut self.mtp, &mut s.mtp) {
+            if let GMixer::Full { kv, idx, .. } = &mut m.layer.mixer {
+                swap(kv, &mut ms.kv);
+                if let (Some(ix), Some(raw), Some(pooled)) = (idx.as_mut(), ms.raw.as_mut(), ms.pooled.as_mut()) {
+                    swap(&mut ix.raw, raw);
+                    swap(&mut ix.pooled, pooled);
+                }
+            }
+            swap(&mut m.cap, &mut ms.cap);
+        }
+        swap(&mut self.pending_mtp_warm, &mut s.pending_warm);
     }
 
     /// Copies the working sequence's state into `set` (`to_set`) or back, each buffer up to the smaller of the two sizes:
@@ -1404,14 +1698,22 @@ impl Qwen4VkExec {
 
     /// A fresh (zeroed) sequence state for `cap` tokens, in VRAM or else in GTT.
     fn new_seq(&self, cap: usize) -> Result<SeqSet, EngineError> {
-        // OCAK_QWEN4_SLOT_GTT=1 puts every slot state in GTT (tests the fallback).
-        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") || !vram_fits(&self.ctx, self.seq_vram_bytes(cap)) {
-            return self.new_seq_in(cap, true);
+        let draft = self.mtp.as_ref().filter(|_| crate::engine::slot_mtp_enabled()).and_then(|m| {
+            let GMixer::Full { kv, idx, .. } = &m.layer.mixer else {
+                return None;
+            };
+            Some(DraftLayout {
+                cap: m.cap,
+                kv: kv.size(),
+                index: idx.as_ref().map(|i| (i.raw.size(), i.pooled.size())),
+                raw_gtt: crate::qwen4_exec::qwen4_raw_in_gtt(),
+            })
+        });
+        let bytes = self.seq_vram_bytes(cap).saturating_add(draft.map_or(0, DraftLayout::vram));
+        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") || !vram_fits(&self.ctx, bytes) {
+            return self.new_seq_in(cap, true, draft);
         }
-        match self.new_seq_in(cap, false) {
-            Ok(s) => Ok(s),
-            Err(_) => self.new_seq_in(cap, true),
-        }
+        self.new_seq_in(cap, false, draft).or_else(|_| self.new_seq_in(cap, true, draft))
     }
 
     /// VRAM one sequence's caches take at `cap` tokens when they are not in GTT.
@@ -1421,14 +1723,14 @@ impl Qwen4VkExec {
         let kpool = kpool.max(1);
         let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
         let raw_gtt = crate::qwen4_exec::qwen4_raw_in_gtt();
-        let mut bytes = ((cap + self.pb) * 12) as u64 + self.b.ple_hist.size();
+        let mut bytes = ((cap + self.pb_pad) * 12) as u64 + self.b.ple_hist.size();
         for l in &self.layers {
             bytes += match &l.mixer {
                 GMixer::Full { idx, .. } => {
                     let kv = (cap.div_ceil(16) + 1) as u64 * page_bytes;
                     let ix = match idx {
                         Some(_) => {
-                            let raw = if raw_gtt { 0 } else { (cap + self.pb) * idx_dim * 4 };
+                            let raw = if raw_gtt { 0 } else { (cap + self.pb_pad) * idx_dim * 4 };
                             (raw + (cap / kpool + 8) * idx_dim * 4) as u64
                         }
                         None => 0,
@@ -1441,7 +1743,7 @@ impl Qwen4VkExec {
         bytes
     }
 
-    fn new_seq_in(&self, cap: usize, gtt: bool) -> Result<SeqSet, EngineError> {
+    fn new_seq_in(&self, cap: usize, gtt: bool, draft: Option<DraftLayout>) -> Result<SeqSet, EngineError> {
         let ctx = &self.ctx;
         let z = |n: usize| if gtt { zeros_gtt(ctx, n) } else { zeros(ctx, n) };
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
@@ -1463,9 +1765,9 @@ impl Qwen4VkExec {
                     let ix = match idx {
                         Some(_) => {
                             let raw = if gtt || crate::qwen4_exec::qwen4_raw_in_gtt() {
-                                zeros_gtt(ctx, (cap + self.pb) * idx_dim)?
+                                zeros_gtt(ctx, (cap + self.pb_pad) * idx_dim)?
                             } else {
-                                zeros(ctx, (cap + self.pb) * idx_dim)?
+                                zeros(ctx, (cap + self.pb_pad) * idx_dim)?
                             };
                             Some((raw, z((cap / kpool + 8) * idx_dim)?))
                         }
@@ -1478,15 +1780,61 @@ impl Qwen4VkExec {
                 }
             }
         }
+        // Parked snapshots never carry draft buffers: resumed requests warm a new drafter.
+        let mtp = if let Some(plan) = draft {
+            let kv = if gtt {
+                ctx.create_gtt_buffer(plan.kv)
+            } else {
+                ctx.create_device_buffer(plan.kv)
+            }
+            .map_err(be)?;
+            let (raw, pooled) = if let Some((r, p)) = plan.index {
+                let raw = if gtt || plan.raw_gtt {
+                    zeros_gtt(ctx, r as usize / 4)?
+                } else {
+                    zeros(ctx, r as usize / 4)?
+                };
+                (Some(raw), Some(z(p as usize / 4)?))
+            } else {
+                (None, None)
+            };
+            Some(MtpSlot {
+                kv,
+                raw,
+                pooled,
+                cap: plan.cap,
+            })
+        } else {
+            None
+        };
         Ok(SeqSet {
             cap,
             gtt,
             full,
             lin,
-            pos3_all: z((cap + self.pb) * 3)?,
+            pos3_all: z((cap + self.pb_pad) * 3)?,
             ple_hist: z(self.b.ple_hist.size() as usize / 4)?,
             cpu: Default::default(),
+            mtp,
+            pending_warm: Vec::new(),
         })
+    }
+
+    /// Host memory of a parked sequence with room for `cap` tokens (the buffers of `new_seq_in`).
+    fn parked_seq_bytes(&self, cap: usize) -> u64 {
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
+        let kv = (cap.div_ceil(16) + 1) * ocak_vk::kv_page_words(n_kv, hd) * 4;
+        let index = (cap + self.pb_pad + cap / kpool.max(1) + 8) * idx_dim * 4;
+        let layers: u64 = self
+            .layers
+            .iter()
+            .map(|l| match &l.mixer {
+                GMixer::Full { idx, .. } => (kv + if idx.is_some() { index } else { 0 }) as u64,
+                GMixer::Linear { conv_state, ssm_state, .. } => conv_state.size() + ssm_state.size(),
+            })
+            .sum();
+        layers + ((cap + self.pb_pad) * 12) as u64 + self.b.ple_hist.size()
     }
 
     /// Makes room for `need` tokens in slot `id`'s caches (grown in place through the working set).
@@ -1636,7 +1984,7 @@ impl Qwen4VkExec {
         // The staging buffers hold one host layer; a resident layer that moved to host memory may be larger.
         let mut need = [0u64; 3];
         for (il, l) in self.layers.iter().enumerate() {
-            if l.exp.as_ref().is_some_and(|e| e.in_gtt) {
+            if !self.direct_host && l.exp.as_ref().is_some_and(|e| e.in_gtt) {
                 let f = &lw[il].ffn;
                 for (m, t) in need.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
                     *m = (*m).max(t.info.n_bytes);
@@ -1708,7 +2056,7 @@ impl Qwen4VkExec {
                     k_proj: upload_mat(&ctx, mg, &w.k_proj)?,
                     q_norm: upload_f32(&ctx, &w.q_norm)?,
                     k_norm: upload_f32(&ctx, &w.k_norm)?,
-                    raw: zeros_idx_raw(&ctx, (mtp_cap + self.pb) * idx_dim)?,
+                    raw: zeros_idx_raw(&ctx, (mtp_cap + self.pb_pad) * idx_dim)?,
                     pooled: zeros(&ctx, (mtp_cap / idx_kpool.max(1) + 8) * idx_dim)?,
                 }),
                 None => None,
@@ -1819,7 +2167,7 @@ impl Qwen4VkExec {
         rec.barrier();
         self.rec_hc_mix(rec, &l.hc_ffn, &b.inj_f, 1);
         self.rec_ffn_in(rec, l, 1);
-        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l), None);
+        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l), None, false);
         rec.hc_combine_add_batch(&b.res, &b.sh_out, &b.moe_up, &b.inj_f, nn, st, 1);
         rec.barrier();
     }
@@ -1920,7 +2268,7 @@ impl Qwen4VkExec {
         let kpool = kpool.max(1);
         let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
         let new_pages = (new_cap.div_ceil(16) + 1) as u64;
-        let raw_bytes = ((new_cap + self.pb) * idx_dim * 4) as u64;
+        let raw_bytes = ((new_cap + self.pb_pad) * idx_dim * 4) as u64;
         let pooled_bytes = ((new_cap / kpool + 8) * idx_dim * 4) as u64;
         if let Some(m) = &mut self.mtp {
             if let GMixer::Full { kv, idx, .. } = &mut m.layer.mixer {
@@ -2411,10 +2759,29 @@ impl Qwen4VkExec {
                 scale,
                 bt,
             );
-        } else if bt == 1 {
-            rec.attention_swa(&b.q, 0, kv, 0, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0);
-        } else {
+        } else if bt >= 16 {
             rec.attention_prefill(&b.q, 0, kv, 0, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
+        } else {
+            // Small batches (MTP speculative verify): per-token decode attention keeps
+            // split-K parallelism instead of launching 256-row flash prefill for 2-3 queries.
+            let qd = (nh * hdu) as u64;
+            for t in 0..bt as u64 {
+                rec.attention_swa(
+                    &b.q,
+                    t * qd,
+                    kv,
+                    0,
+                    &b.pt,
+                    0,
+                    &b.attn,
+                    t * qd,
+                    nh,
+                    nkv,
+                    hdu,
+                    pos0 as u32 + t as u32,
+                    0,
+                );
+            }
         }
         rec.barrier();
         rec.mul_sigmoid(&b.attn, &b.g, bt * nh * hdu);
@@ -2766,6 +3133,12 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
+    /// Whether a prompt chunk of `bt` tokens copies this layer's experts to VRAM before its matmuls.
+    fn copies_experts(&self, e: &GExp, bt: u32) -> bool {
+        let types = [e.gate.ty, e.up.ty, e.down.ty];
+        e.in_gtt && Self::grouped_for(e, bt) && crate::expert_cache::copy_experts_first(&self.ctx, bt, 160, &types)
+    }
+
     /// Whether `rec_routed` runs `bt` tokens through the expert-grouped matmuls (host-resident layers then read a
     /// VRAM staging copy of all their experts).
     fn grouped_for(e: &GExp, bt: u32) -> bool {
@@ -2781,7 +3154,16 @@ impl Qwen4VkExec {
     /// the expert-grouped matmuls (host-resident layers are first copied wholesale into the VRAM staging buffers).
     /// With `sh` (decode-sized, after `rec_ffn_in`) the shared expert's remaining steps are recorded inside the routed
     /// experts' barrier phases instead of before them, so they overlap the router, lookup and PCIe copies.
-    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32, il: usize, sh: Option<&GLayer>, pre: Option<&[Buffer; 3]>) {
+    fn rec_routed(
+        &self,
+        rec: &mut ocak_vk::Recorder<'_>,
+        e: &GExp,
+        bt: u32,
+        il: usize,
+        sh: Option<&GLayer>,
+        pre: Option<&[Buffer; 3]>,
+        multi: bool,
+    ) {
         let b = &self.b;
         debug_assert!(sh.is_none() || bt <= 4);
         let (n_exp, n_used) = self.cpu.n_expert_used();
@@ -2796,9 +3178,12 @@ impl Qwen4VkExec {
         if let (Some((buf, _)), 1) = (&self.trace, bt) {
             rec.copy_buf_region(&b.top_ids, 0, buf, (il * 32) as u64, 32);
         }
-        let grouped = Self::grouped_for(e, bt);
+        // Batched multi-slot decode rows are decode-sized: they always take the cache path below, never the
+        // expert-grouped prefill path (which would copy every host-resident expert to VRAM).
+        let grouped = !multi && Self::grouped_for(e, bt);
         if grouped {
-            let (wg, wu, wd) = match (pre.or(self.stage.as_ref()), e.in_gtt) {
+            let stage = self.stage.as_ref().filter(|_| self.copies_experts(e, bt));
+            let (wg, wu, wd) = match (pre.or(stage), e.in_gtt) {
                 (Some(st), true) if pre.is_some() => (&st[0], &st[1], &st[2]),
                 (Some(st), true) => {
                     rec.copy_buf_bytes(&e.gate.buf, &st[0], e.g_slice * n_exp as u64);
@@ -2811,7 +3196,7 @@ impl Qwen4VkExec {
             rec.barrier();
             let list = Some(&b.moe_list);
             // Stage the down experts alongside the gate/up matmuls; the barrier after gate/up synchronises it.
-            if let (Some(st), true, None) = (&self.stage, e.in_gtt, pre) {
+            if let (Some(st), true, None) = (stage, e.in_gtt, pre) {
                 rec.copy_buf_bytes(&e.down.buf, &st[2], e.d_slice * n_exp as u64);
             }
             rec.qmm_grouped(
@@ -2847,11 +3232,14 @@ impl Qwen4VkExec {
                 bt,
             );
         } else {
-            // Host-resident layers with a cache serve short batches (up to 32 routed ids) from VRAM slots.
-            let cached = e
-                .cache
-                .as_ref()
-                .filter(|c| (bt * n_used) as usize <= crate::expert_cache::MAX_IDS.min(c.slots as usize));
+            // Host-resident layers with a cache serve short batches from VRAM slots (up to 32 routed ids, or up to
+            // `MAX_IDS_LIMIT` for the batched multi-slot decode where one pass covers several rows).
+            let max_ids = if multi {
+                crate::expert_cache::MAX_IDS_LIMIT
+            } else {
+                crate::expert_cache::MAX_IDS
+            };
+            let cached = e.cache.as_ref().filter(|c| (bt * n_used) as usize <= max_ids.min(c.slots as usize));
             if let Some(l) = sh {
                 Self::mm(rec, &l.down_sh, 0, l.down_sh.m, &b.sh_mid, &b.sh_out, bt);
             }
@@ -2980,6 +3368,9 @@ impl Qwen4VkExec {
         // live in their own sequences' caches (`forward_multi_slot` sizes those).
         let multi = !self.rows.is_empty();
         debug_assert!(!multi || (self.rows.len() == inputs.len() && want_logits && self.vbt == 0));
+        if self.lent > 0 && inputs.len() <= self.pb_base {
+            self.unlend()?; // the long prompt is done: the expert caches get their VRAM back
+        }
         if !multi {
             self.ensure_cap(pos0 + inputs.len() + 8)?;
         }
@@ -3001,8 +3392,6 @@ impl Qwen4VkExec {
                 let e = self.cpu.begin_input(inp.hist_tok, row.pos, inp.rope);
                 self.cpu.swap_state(&mut set.cpu);
                 ple_embs.push(e?);
-            } else {
-                ple_embs.push(self.cpu.begin_input(inp.hist_tok, pos0 + i, inp.rope)?);
             }
             if inp.emb.len() != n {
                 return Err(EngineError::Unsupported("input embedding width does not match the model".into()));
@@ -3017,13 +3406,25 @@ impl Qwen4VkExec {
         self.chunk_rope0 = first;
         self.chunk_mrope = tokens.iter().enumerate().any(|(i, t)| t.rope != [(first + i as i64) as i32; 3]);
         let triples: Vec<i32> = tokens.iter().flat_map(|t| t.rope).collect();
+        // Prefill computes the PLE embeddings of the whole chunk in one parallel pass: the n-gram table reads are
+        // random and dominated by their latency, so overlapping all tokens beats one parallel region per token.
+        let batch_pe: Option<Vec<f32>> = if multi {
+            None
+        } else {
+            let hist: Vec<(u32, [i32; 3])> = tokens.iter().map(|inp| (inp.hist_tok, inp.rope)).collect();
+            self.cpu.begin_inputs_batch(&hist, pos0)?
+        };
         laps[0] = t_start.elapsed().as_secs_f64(); // CPU: PLE gather, embeddings
                                                    // Decode-sized chunks put their small inputs into the same command buffer; prefill chunks upload them first.
         let small = bt <= 4;
         let mut pe: Vec<f32> = Vec::new();
         if self.ple_layer.is_some() {
-            for e in &ple_embs {
-                pe.extend_from_slice(e.as_deref().unwrap_or(&[]));
+            if let Some(flat) = batch_pe {
+                pe = flat;
+            } else {
+                for e in &ple_embs {
+                    pe.extend_from_slice(e.as_deref().unwrap_or(&[]));
+                }
             }
         }
         if !small {
@@ -3088,7 +3489,7 @@ impl Qwen4VkExec {
                     n_layers
                 };
                 (0..ffn_layers)
-                    .filter(|&il| self.layers[il].exp.as_ref().is_some_and(|e| e.in_gtt && Self::grouped_for(e, bt)))
+                    .filter(|&il| self.layers[il].exp.as_ref().is_some_and(|e| self.copies_experts(e, bt)))
                     .collect()
             }
             _ => Vec::new(),
@@ -3132,7 +3533,14 @@ impl Qwen4VkExec {
             } else if !small && il > 0 && il % split_every == 0 {
                 // A full prefill chunk is one long GPU job; amdgpu kills jobs that run past its hang timeout (2 s by
                 // default), which a 2048-token chunk deep into a long prompt can reach on mid-range cards (issue #8).
-                rec.split().map_err(be)?;
+                if rec.can_split() {
+                    rec.split().map_err(be)?;
+                } else {
+                    // Profiling, or a driver without push descriptors.
+                    rec.finish_and_wait().map_err(be)?;
+                    rec = ctx.try_begin().map_err(be)?;
+                    rec.set_defer_barriers(defer_barriers());
+                }
             }
             if pending_cpu {
                 rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
@@ -3182,7 +3590,7 @@ impl Qwen4VkExec {
                     } else {
                         None
                     };
-                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre);
+                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre, multi);
                     if pre.is_some() {
                         if host_k + 2 < host.len() {
                             cvals.push(issue(host_k + 2, base + host_k as u64 + 1)?);
@@ -3387,6 +3795,16 @@ impl Executor for Qwen4VkExec {
             Ok(())
         }
     }
+    fn idle_shrink_target(&self) -> Option<(usize, u64)> {
+        // close_slot / abort_pending free their sequence state before the batch drains.
+        // A remaining slot still owns KV; never force it out of slot mode.
+        if !self.shrink_on || self.cap <= self.cap_base || self.slot_mode() {
+            return None;
+        }
+        let base = self.tier_for(8); // same target as reserve_context(0, true)
+        let grace_ms = idle_grace_ms(std::env::var("OCAK_QWEN4_IDLE_SHRINK_MS").ok().as_deref());
+        (self.cap > base && grace_ms != 0).then_some((base, grace_ms))
+    }
     fn name(&self) -> String {
         "Vulkan (qwen4exp)".into()
     }
@@ -3439,7 +3857,11 @@ impl Executor for Qwen4VkExec {
         if len == 0 || len > self.cap {
             return Ok(false);
         }
-        let Ok(mut set) = self.new_seq_in(len.next_multiple_of(16), true) else {
+        let cap = len.next_multiple_of(16);
+        if !crate::gpu_mem::host_has_room(self.parked_seq_bytes(cap)) {
+            return Ok(false);
+        }
+        let Ok(mut set) = self.new_seq_in(cap, true, None) else {
             return Ok(false);
         };
         self.copy_seq(&set, true)?;
@@ -3502,10 +3924,19 @@ impl Executor for Qwen4VkExec {
         self.ensure_row_scratch()?;
         let nv = self.n_vocab;
         let mut out = Vec::with_capacity(steps.len());
-        // The VRAM expert caches of host-resident layers serve at most `MAX_IDS` routed ids per step; a wider group
-        // would read those layers' experts over PCIe (8 rows: ~7x slower per step than two groups of 4).
+        // The VRAM expert caches of host-resident layers serve up to `MAX_IDS_LIMIT` routed ids per step, limited by
+        // the smallest cache's slot count: a group wider than that would read those layers' experts over PCIe
+        // (8 rows uncached: ~170 ms per step instead of ~2 x 22 ms). Without any cache, keep the 32-id grouping.
         let n_used = self.cpu.n_expert_used().1.max(1);
-        let group_rows = (crate::expert_cache::MAX_IDS / n_used).clamp(1, MAX_ROWS.min(self.pb));
+        let cache_slots = self
+            .layers
+            .iter()
+            .filter_map(|l| l.exp.as_ref()?.cache.as_ref())
+            .map(|c| c.slots as usize)
+            .min()
+            .unwrap_or(crate::expert_cache::MAX_IDS);
+        let max_ids = crate::expert_cache::MAX_IDS_LIMIT.min(cache_slots);
+        let group_rows = (max_ids / n_used).clamp(1, MAX_ROWS.min(self.pb));
         for group in steps.chunks(group_rows) {
             self.rows = group
                 .iter()
@@ -3563,17 +3994,24 @@ impl Executor for Qwen4VkExec {
             }
             return Ok(());
         }
+        let lent = self.lend_for(tokens.len())?;
         let mut at = 0;
+        let mut r = Ok(());
         while at < tokens.len() {
             let end = (at + self.pb).min(tokens.len());
             let last = end == tokens.len();
             self.want_h = last && out.hidden && out.logits;
-            let r = self.run(&tokens[at..end], pos0 + at, last && out.logits);
+            r = self.run(&tokens[at..end], pos0 + at, last && out.logits);
             self.want_h = false;
-            r?;
+            if r.is_err() {
+                break;
+            }
             at = end;
         }
-        Ok(())
+        if lent && r.is_err() {
+            self.unlend()?;
+        }
+        r
     }
 
     fn forward_verify_logits(
@@ -3713,16 +4151,20 @@ impl Executor for Qwen4VkExec {
         };
         let from = total.saturating_sub(tail);
         let mut rows: Vec<Vec<f32>> = vec![Vec::new(); total];
+        let lent = self.lend_for(total)?;
         let mut at = 0;
+        let mut r = Ok(());
         while at < total {
             let end = (at + self.pb).min(total);
             let last = end == total;
             self.collect_from = (end > from).then(|| from.max(at) - at);
             self.want_h = last;
-            let r = self.run(&tokens[at..end], pos0 + at, last);
+            r = self.run(&tokens[at..end], pos0 + at, last);
             let f = self.collect_from.take();
             self.want_h = false;
-            r?;
+            if r.is_err() {
+                break;
+            }
             if let Some(f) = f {
                 for (i, row) in self.collected.chunks(hw).enumerate() {
                     rows[at + f + i] = row.to_vec();
@@ -3730,11 +4172,14 @@ impl Executor for Qwen4VkExec {
             }
             at = end;
         }
-        Ok(rows)
+        if lent && r.is_err() {
+            self.unlend()?;
+        }
+        r.map(|()| rows)
     }
 
     fn prefill_chunk_tokens(&self) -> usize {
-        self.pb
+        self.pb_base
     }
 
     fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
@@ -3880,6 +4325,14 @@ mod tests {
     use super::*;
     use crate::exec::{Executor, Out};
 
+    #[test]
+    fn idle_grace_defaults_and_zero_override() {
+        assert_eq!(idle_grace_ms(None), 30_000);
+        assert_eq!(idle_grace_ms(Some("invalid")), 30_000);
+        assert_eq!(idle_grace_ms(Some(" 0 ")), 0);
+        assert_eq!(idle_grace_ms(Some("1500")), 1500);
+    }
+
     fn model() -> Option<Arc<GgufFile>> {
         let p = std::env::var("OCAK_QWEN4_TEST_MODEL").ok()?;
         Some(Arc::new(GgufFile::open(p).ok()?))
@@ -3970,6 +4423,8 @@ mod tests {
     fn multi_slot_matches_solo() {
         let Some(g) = model() else { return };
         let mut ex = Qwen4VkExec::new(g, 4096).unwrap();
+        // Keep chunk sizes identical between solo and slot prefills (slot_mode disables pb_lend).
+        ex.pb_lend = 0;
         let out = Out {
             logits: true,
             hidden: false,

@@ -53,7 +53,6 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         assert!(latent <= 512 && n_rot <= 128, "mla_attn supports latent <= 512, n_rot <= 128");
-        assert!(nh.is_multiple_of(8), "mla_attn processes heads in groups of 8 (n_heads = {nh})");
         if self.flash_attn && batch >= 16 && latent == 512 && n_rot == 64 && nh.is_multiple_of(32) {
             // Prefill: flash-style tiles (32 heads of one token share each staged key tile).
             let pc = [key_dim, nope, pos, kv_layer_off, kq_scale.to_bits(), batch];
@@ -77,9 +76,9 @@ impl<'a> Recorder<'a> {
                                   // Smaller chunks for short contexts keep enough workgroups in flight (each covers 8 heads).
         let mla_chunk: u32 = if max_nt <= 1024 { 16 } else { 64 };
         let scratch = self.ctx.attn_scratch;
-        let gx = nh / 8;
+        let gx = nh.div_ceil(8);
         if max_nt <= mla_chunk {
-            let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0];
+            let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0, nh];
             self.dispatch_raw(
                 &self.ctx.pipelines.mla_attn,
                 &[q_lat.buf, q_full.buf, kv_cache.buf, out.buf, scratch],
@@ -99,7 +98,7 @@ impl<'a> Recorder<'a> {
         if n_splits <= 1 {
             // Large batch: (heads/8 x batch) workgroups already fill the GPU, and a single split
             // writes normalized output directly (the merge pass would read unwritten scratch).
-            let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0];
+            let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0, nh];
             self.dispatch_raw(
                 &self.ctx.pipelines.mla_attn,
                 &[q_lat.buf, q_full.buf, kv_cache.buf, out.buf, scratch],
@@ -128,6 +127,7 @@ impl<'a> Recorder<'a> {
             kq_scale.to_bits(),
             chunk,
             scratch_off,
+            nh,
         ];
         self.dispatch_raw(
             &self.ctx.pipelines.mla_attn,
@@ -139,10 +139,10 @@ impl<'a> Recorder<'a> {
         );
         self.dep_barrier();
         assert!(n_splits <= 1024, "attention_merge supports <= 1024 splits");
-        let pc2 = [scratch_off, 0, latent, n_splits];
+        let pc2 = [scratch_off, 0, latent, n_splits, 0];
         self.dispatch_raw(
             &self.ctx.pipelines.attention_merge,
-            &[scratch, out.buf],
+            &[scratch, out.buf, out.buf],
             bytemuck::cast_slice(&pc2),
             nh * batch,
             latent.div_ceil(128),
@@ -150,7 +150,7 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// Whether `mla_mha_prefill` is available (it needs VK_VALVE_shader_mixed_float_dot_product).
+    /// Whether `mla_mha_prefill` is available (see `VkContext::has_mla_mha_prefill`).
     pub fn has_mla_mha_prefill(&self) -> bool {
         self.ctx.has_mla_mha_prefill()
     }
@@ -193,12 +193,12 @@ impl<'a> Recorder<'a> {
         last: bool,
         kq_scale: f32,
     ) {
-        let p = self
+        let (p, rows) = self
             .ctx
             .pipelines
             .mla_mha_prefill
             .as_ref()
-            .expect("mla_mha_prefill needs the mixed-float dot");
+            .expect("mla_mha_prefill is not available");
         let flags = u32::from(first) | (u32::from(last) << 1);
         let pc = [kv_layer_off, pos, batch, k_lo, k_n, flags, kq_scale.to_bits()];
         self.dispatch_raw(
@@ -206,7 +206,44 @@ impl<'a> Recorder<'a> {
             &[q_full.buf, kv_cache.buf, k_dec.buf, v_dec.buf, out.buf, ml.buf],
             bytemuck::cast_slice(&pc),
             nh,
-            batch.div_ceil(MLA_MHA_ROWS),
+            batch.div_ceil(*rows),
+            1,
+        );
+    }
+
+    /// Unabsorbed MLA prefill attention for nope = 192, value = 256 (GLM-4.7-Flash / DeepSeek2).
+    pub fn mla_mha_prefill_256(
+        &mut self,
+        q_full: &Buffer,
+        kv_cache: &Buffer,
+        k_dec: &Buffer,
+        v_dec: &Buffer,
+        out: &Buffer,
+        ml: &Buffer,
+        nh: u32,
+        kv_layer_off: u32,
+        pos: u32,
+        batch: u32,
+        k_lo: u32,
+        k_n: u32,
+        first: bool,
+        last: bool,
+        kq_scale: f32,
+    ) {
+        let (p, rows) = self
+            .ctx
+            .pipelines
+            .mla_mha_prefill_256
+            .as_ref()
+            .expect("mla_mha_prefill_256 is not available");
+        let flags = u32::from(first) | (u32::from(last) << 1);
+        let pc = [kv_layer_off, pos, batch, k_lo, k_n, flags, kq_scale.to_bits()];
+        self.dispatch_raw(
+            p,
+            &[q_full.buf, kv_cache.buf, k_dec.buf, v_dec.buf, out.buf, ml.buf],
+            bytemuck::cast_slice(&pc),
+            nh,
+            batch.div_ceil(*rows),
             1,
         );
     }
@@ -711,6 +748,17 @@ impl<'a> Recorder<'a> {
             head_dim > 0 && kv_dim.is_multiple_of(head_dim),
             "kv_dim {kv_dim} is not a multiple of head_dim {head_dim}"
         );
+        let hk = kv_hadamard_k_bs(head_dim);
+        let hv = kv_hadamard_v_bs(head_dim);
+        if let Some(bs) = hk {
+            self.hadamard(k, k_off, None, k, k_off, kv_dim, bs, batch, false, None);
+        }
+        if let Some(bs) = hv {
+            self.hadamard(v, v_off, None, v, v_off, kv_dim, bs, batch, false, None);
+        }
+        if hk.is_some() || hv.is_some() {
+            self.dep_barrier();
+        }
         let pc = [
             off_u32(k_off),
             off_u32(v_off),
@@ -743,6 +791,10 @@ impl<'a> Recorder<'a> {
     /// always prefilled as one batch of at least 16 tokens).
     pub fn set_attn_vis_end(&mut self, end: u32) {
         self.attn_vis_end = end;
+    }
+
+    pub fn set_attn_sinks(&mut self, sinks: Option<&Buffer>) {
+        self.attn_sinks = sinks.map(|b| b.buf);
     }
 
     pub fn attention(
@@ -832,6 +884,10 @@ impl<'a> Recorder<'a> {
             n_splits,
             scratch_off,
         ];
+        if let Some(bs) = kv_hadamard_k_bs(head_dim) {
+            self.hadamard(q, 0, None, q, 0, n_heads * head_dim, bs, batch, false, None);
+            self.dep_barrier();
+        }
         self.dispatch_raw(
             &self.ctx.pipelines.attn_sparse,
             &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf, scratch],
@@ -848,10 +904,11 @@ impl<'a> Recorder<'a> {
                     t * n_heads * head_dim,
                     head_dim,
                     n_splits,
+                    0,
                 ];
                 self.dispatch_raw(
                     &self.ctx.pipelines.attention_merge,
-                    &[scratch, out.buf],
+                    &[scratch, out.buf, out.buf],
                     bytemuck::cast_slice(&pc2),
                     n_heads,
                     head_dim.div_ceil(128),
@@ -859,24 +916,50 @@ impl<'a> Recorder<'a> {
                 );
             }
         }
+        if let Some(bs) = kv_hadamard_v_bs(head_dim) {
+            self.dep_barrier();
+            self.hadamard(out, 0, None, out, 0, n_heads * head_dim, bs, batch, true, None);
+        }
     }
 
     /// Whether `attention_prefill` has a flash kernel for this shape above head_dim 256 (the 512-wide build).
     pub fn prefill_flash_wide(&self, n_heads: u32, n_kv_heads: u32, head_dim: u32) -> bool {
         let group = n_heads / n_kv_heads.max(1);
-        attn_prefill_512_enabled()
-            && head_dim > 256
+        head_dim > 256
             && head_dim <= 512
             && head_dim.is_multiple_of(2)
             && n_heads.is_multiple_of(n_kv_heads.max(1))
-            && (1..=32).contains(&group)
+            && group != 0
+            && self.prefill_build(head_dim, group).is_some()
+    }
+
+    /// The `attention_prefill` build for this head size and heads per KV head, with its query rows per workgroup: the
+    /// register-resident one made for exactly this head_dim, else a shared-memory one.
+    fn prefill_build(&self, head_dim: u32, group: u32) -> Option<(&'a PipelineBundle, u32)> {
+        let p = &self.ctx.pipelines;
+        if head_dim > 256 && !attn_prefill_512_enabled() {
+            return None;
+        }
+        let reg = p.attention_prefill_q.iter().find(|(hd, _, rows)| *hd == head_dim && group <= *rows);
+        if let Some((_, pipe, rows)) = reg {
+            return Some((pipe, *rows));
+        }
+        let (pipe, rows) = match head_dim {
+            0..=128 => (p.attention_prefill_128_f2.as_ref().unwrap_or(&p.attention_prefill_128), 64),
+            129..=256 => match &p.attention_prefill_256_f2 {
+                Some(f2) => (f2, 64),
+                None => (&p.attention_prefill_256, p.attention_prefill_256_rows),
+            },
+            257..=512 => (p.attention_prefill_512.as_ref()?, 32),
+            _ => return None,
+        };
+        (group <= rows).then_some((pipe, rows))
     }
 
     /// Flash-style causal prefill attention (attention_prefill.comp) for queries at pos..pos+batch:
     /// each workgroup stages K/V tiles once for group * (rows / group) query rows of one KV head.
-    /// Falls back to `attention_batch` when head_dim > 512 or the GQA group exceeds the row count (64; 256 / 128 for
-    /// the head_dim-128 / 256 register builds; 32 for head_dim 257..=511 and when the head_dim-512 register build is
-    /// missing).
+    /// Falls back to `attention_batch` when head_dim > 512, the GQA group exceeds the row count (`prefill_build`) or
+    /// no build fits the device's shared memory.
     pub fn attention_prefill(
         &mut self,
         q: &Buffer,
@@ -895,66 +978,9 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         let group = n_heads / n_kv_heads.max(1);
-        // Query rows per workgroup: 256 / 128 for the head_dim-128 / 256 register builds, 32 for the 512-wide
-        // shared-memory build, else 64.
-        let q256 = head_dim == 256 && self.ctx.pipelines.attention_prefill_256q_f2.is_some();
-        let q512 = head_dim == 512 && self.ctx.pipelines.attention_prefill_512q_f2.is_some();
-        let q128 = head_dim == 128 && self.ctx.pipelines.attention_prefill_128q_f2.is_some();
-        let rows = if q256 {
-            128
-        } else if q128 {
-            256
-        } else if head_dim > 256 && !q512 {
-            32
-        } else {
-            64
-        };
-        let pipe = match head_dim {
-            // The register-resident (`QREG`) builds are compiled for head_dim 128 / 256 exactly.
-            0..=128 => self
-                .ctx
-                .pipelines
-                .attention_prefill_128q_f2
-                .as_ref()
-                .filter(|_| head_dim == 128)
-                .or(self.ctx.pipelines.attention_prefill_128_f2.as_ref())
-                .unwrap_or(&self.ctx.pipelines.attention_prefill_128),
-            129..=256 => self
-                .ctx
-                .pipelines
-                .attention_prefill_256q_f2
-                .as_ref()
-                .filter(|_| head_dim == 256)
-                .or(self.ctx.pipelines.attention_prefill_256_f2.as_ref())
-                .unwrap_or(&self.ctx.pipelines.attention_prefill_256),
-            257..=512 if attn_prefill_512_enabled() => self
-                .ctx
-                .pipelines
-                .attention_prefill_512q_f2
-                .as_ref()
-                .filter(|_| q512)
-                .unwrap_or(&self.ctx.pipelines.attention_prefill_512),
-            _ => {
-                self.attention_batch(
-                    q,
-                    q_off,
-                    kv,
-                    layer_kv_off,
-                    page_table,
-                    pt_off,
-                    out,
-                    out_off,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    pos,
-                    sliding_window,
-                    batch,
-                );
-                return;
-            }
-        };
-        if group == 0 || group > rows || !n_heads.is_multiple_of(n_kv_heads) || !head_dim.is_multiple_of(2) {
+        let shape_ok = group != 0 && n_heads.is_multiple_of(n_kv_heads) && head_dim.is_multiple_of(2);
+        let build = if shape_ok { self.prefill_build(head_dim, group) } else { None };
+        let Some((pipe, rows)) = build else {
             self.attention_batch(
                 q,
                 q_off,
@@ -972,7 +998,9 @@ impl<'a> Recorder<'a> {
                 batch,
             );
             return;
-        }
+        };
+        let has_sinks = self.attn_sinks.is_some() as u32;
+        let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
         let pc = [
             off_u32(q_off),
             off_u32(layer_kv_off),
@@ -986,15 +1014,24 @@ impl<'a> Recorder<'a> {
             batch,
             self.attn_vis_end,
             self.attn_softcap.to_bits(),
+            has_sinks,
         ];
+        if let Some(bs) = kv_hadamard_k_bs(head_dim) {
+            self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
+            self.dep_barrier();
+        }
         self.dispatch_raw(
             pipe,
-            &[q.buf, kv.buf, page_table.buf, out.buf],
+            &[q.buf, kv.buf, page_table.buf, out.buf, sinks_buf],
             bytemuck::cast_slice(&pc),
             n_kv_heads,
             batch.div_ceil(rows / group),
             1,
         );
+        if let Some(bs) = kv_hadamard_v_bs(head_dim) {
+            self.dep_barrier();
+            self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, batch, true, None);
+        }
     }
 
     /// Causal prefill attention for queries at pos..pos+batch in one single-pass dispatch.
@@ -1016,6 +1053,8 @@ impl<'a> Recorder<'a> {
         sliding_window: u32,
         batch: u32,
     ) {
+        let has_sinks = self.attn_sinks.is_some() as u32;
+        let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
         let pc = [
             off_u32(q_off),
             off_u32(layer_kv_off),
@@ -1028,6 +1067,7 @@ impl<'a> Recorder<'a> {
             sliding_window,
             self.attn_softcap.to_bits(),
             self.attn_vis_end,
+            has_sinks,
         ];
         assert!(head_dim <= 512, "attention_batch supports head_dim <= 512");
         let pipeline = if head_dim > 256 {
@@ -1035,14 +1075,22 @@ impl<'a> Recorder<'a> {
         } else {
             &self.ctx.pipelines.attention
         };
+        if let Some(bs) = kv_hadamard_k_bs(head_dim) {
+            self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
+            self.dep_barrier();
+        }
         self.dispatch_raw(
             pipeline,
-            &[q.buf, kv.buf, page_table.buf, out.buf],
+            &[q.buf, kv.buf, page_table.buf, out.buf, sinks_buf],
             bytemuck::cast_slice(&pc),
             n_heads,
             batch,
             1,
         );
+        if let Some(bs) = kv_hadamard_v_bs(head_dim) {
+            self.dep_barrier();
+            self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, batch, true, None);
+        }
     }
     /// Plain (non-split) attention for head widths up to 512 over the paged Q8 cache, `batch` query tokens at
     /// positions `pos0..` (one workgroup per head and token). Used for Gemma 4's global layers.
@@ -1065,6 +1113,8 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         assert!(head_dim <= 512, "attention_wide supports head_dim <= 512");
+        let has_sinks = self.attn_sinks.is_some() as u32;
+        let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
         let pc = [
             off_u32(q_off),
             off_u32(layer_kv_off),
@@ -1077,15 +1127,24 @@ impl<'a> Recorder<'a> {
             sliding_window,
             self.attn_softcap.to_bits(),
             self.attn_vis_end,
+            has_sinks,
         ];
+        if let Some(bs) = kv_hadamard_k_bs(head_dim) {
+            self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, batch, false, None);
+            self.dep_barrier();
+        }
         self.dispatch_raw(
             &self.ctx.pipelines.attention_wide,
-            &[q.buf, kv.buf, page_table.buf, out.buf],
+            &[q.buf, kv.buf, page_table.buf, out.buf, sinks_buf],
             bytemuck::cast_slice(&pc),
             n_heads,
             batch,
             1,
         );
+        if let Some(bs) = kv_hadamard_v_bs(head_dim) {
+            self.dep_barrier();
+            self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, batch, true, None);
+        }
     }
 
     pub fn attention_swa(
@@ -1117,6 +1176,12 @@ impl<'a> Recorder<'a> {
         let chunk = if gqa { attn_gqa_chunk(n_t) } else { attn_split_chunk(n_t) };
         let max_split_bytes = n_heads as u64 * n_t.div_ceil(chunk) as u64 * (head_dim as u64 + 2) * 4;
         if !self.attn_split || n_t <= attn_split_min_tokens() || max_split_bytes > self.ctx.attn_scratch_bytes || pos < self.attn_vis_end {
+            if let Some(bs) = kv_hadamard_k_bs(head_dim) {
+                self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, 1, false, None);
+                self.dep_barrier();
+            }
+            let has_sinks = self.attn_sinks.is_some() as u32;
+            let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
             let pc = [
                 off_u32(q_off),
                 off_u32(layer_kv_off),
@@ -1129,6 +1194,7 @@ impl<'a> Recorder<'a> {
                 sliding_window,
                 self.attn_softcap.to_bits(),
                 self.attn_vis_end,
+                has_sinks,
             ];
             let pipe = if head_dim > 256 {
                 &self.ctx.pipelines.attention_wide
@@ -1137,12 +1203,16 @@ impl<'a> Recorder<'a> {
             };
             self.dispatch_raw(
                 pipe,
-                &[q.buf, kv.buf, page_table.buf, out.buf],
+                &[q.buf, kv.buf, page_table.buf, out.buf, sinks_buf],
                 bytemuck::cast_slice(&pc),
                 n_heads,
                 1,
                 1,
             );
+            if let Some(bs) = kv_hadamard_v_bs(head_dim) {
+                self.dep_barrier();
+                self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, 1, true, None);
+            }
             return;
         }
         // Split-K: partial passes per (query head, split) -- or per (KV head, split) for all of its
@@ -1184,6 +1254,10 @@ impl<'a> Recorder<'a> {
         let scratch_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes;
         let scratch = self.ctx.attn_scratch;
+        if let Some(bs) = kv_hadamard_k_bs(head_dim) {
+            self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, 1, false, None);
+            self.dep_barrier();
+        }
         let pc1 = [
             off_u32(q_off),
             off_u32(layer_kv_off),
@@ -1221,14 +1295,20 @@ impl<'a> Recorder<'a> {
         }
         self.dep_barrier();
         assert!(n_splits <= 1024, "attention_merge supports <= 1024 splits");
-        let pc2 = [scratch_off, off_u32(out_off), head_dim, n_splits];
+        let has_sinks = self.attn_sinks.is_some() as u32;
+        let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
+        let pc2 = [scratch_off, off_u32(out_off), head_dim, n_splits, has_sinks];
         self.dispatch_raw(
             &self.ctx.pipelines.attention_merge,
-            &[scratch, out.buf],
+            &[scratch, out.buf, sinks_buf],
             bytemuck::cast_slice(&pc2),
             n_heads,
             head_dim.div_ceil(128),
             1,
         );
+        if let Some(bs) = kv_hadamard_v_bs(head_dim) {
+            self.dep_barrier();
+            self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, 1, true, None);
+        }
     }
 }

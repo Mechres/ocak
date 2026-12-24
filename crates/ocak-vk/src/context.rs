@@ -46,6 +46,10 @@ pub struct VkContext {
     pub(crate) subgroup_size: u32,
     pub(crate) vram_bytes: u64,
     pub(crate) use_tn16: bool,
+    /// Whether batched prefill matmuls use the int8 dot-product kernel (`select::use_mmq_prefill`).
+    pub(crate) use_mmq_prefill: bool,
+    /// Smallest batch for the tiled matmuls (`select::qmmt_min_batch`).
+    pub(crate) qmmt_min: u32,
     pub(crate) pipelines: Pipelines,
     pub(crate) iq_buf: vk::Buffer,
     pub(crate) iq_mem: vk::DeviceMemory,
@@ -191,12 +195,44 @@ pub(crate) fn attn_split_chunk(n_t: u32) -> u32 {
 }
 
 /// Layout of the paged KV cache (`OCAK_KV_QUANT`): `q8` (default) stores K and V as 8-bit blocks, `k8v4` keeps K 8-bit
-/// and stores V as 4-bit blocks, `q4` stores both 4-bit.
+/// and stores V as 4-bit blocks, `q4` stores both 4-bit, `hq4` applies a normalized Walsh-Hadamard rotation per head
+/// to K and V before 4-bit quantization (same 1.8x VRAM savings as `q4` with 2.5-3.0x lower KL), and `hk8v4` rotates
+/// V before 4-bit quantization while keeping K 8-bit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KvMode {
     Q8,
     K8V4,
+    HK8V4,
     Q4,
+    HQ4,
+    HK4V2,
+}
+
+static DEFAULT_KV_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the fallback KV layout used when `OCAK_KV_QUANT` is unset. Must be called before `kv_mode()` is first read
+/// (e.g. at CLI / daemon startup for low-RAM APUs).
+pub fn set_default_kv_mode(mode: KvMode) {
+    let code = match mode {
+        KvMode::Q8 => 0,
+        KvMode::K8V4 => 1,
+        KvMode::HK8V4 => 2,
+        KvMode::Q4 => 3,
+        KvMode::HQ4 => 4,
+        KvMode::HK4V2 => 5,
+    };
+    DEFAULT_KV_MODE.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn default_kv_mode() -> KvMode {
+    match DEFAULT_KV_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => KvMode::K8V4,
+        2 => KvMode::HK8V4,
+        3 => KvMode::Q4,
+        4 => KvMode::HQ4,
+        5 => KvMode::HK4V2,
+        _ => KvMode::Q8,
+    }
 }
 
 /// The KV layout. Read once; it picks the KV shaders at context creation and sizes every KV buffer, so it cannot
@@ -205,31 +241,59 @@ pub fn kv_mode() -> KvMode {
     static V: std::sync::OnceLock<KvMode> = std::sync::OnceLock::new();
     *V.get_or_init(
         || match std::env::var("OCAK_KV_QUANT").ok().map(|v| v.to_ascii_lowercase()).as_deref() {
-            None | Some("") | Some("q8") => KvMode::Q8,
+            None | Some("") => default_kv_mode(),
+            Some("q8") => KvMode::Q8,
             Some("q4") => KvMode::Q4,
+            Some("hq4") => KvMode::HQ4,
+            Some("hk4v2") => KvMode::HK4V2,
             Some("k8v4") => KvMode::K8V4,
+            Some("hk8v4") => KvMode::HK8V4,
             Some(other) => {
-                eprintln!("ocak: OCAK_KV_QUANT={other} is not q8, k8v4 or q4; using q8");
+                eprintln!("ocak: OCAK_KV_QUANT={other} is not q8, k8v4, hk8v4, q4, hq4 or hk4v2; using q8");
                 KvMode::Q8
             }
         },
     )
 }
 
-/// u32 words per 32-value block of the K plane / the V plane: 8 int8 data words + 1 f32 scale (Q8), or 4 words of 8
-/// nibbles + 1 scale (Q4).
+fn hadamard_block_for(head_dim: u32) -> Option<u32> {
+    if head_dim.is_power_of_two() && (32..=1024).contains(&head_dim) {
+        Some(head_dim)
+    } else if head_dim.is_multiple_of(32) {
+        Some(32)
+    } else {
+        None
+    }
+}
+
+/// Hadamard rotation block size for the K/Q plane (`OCAK_KV_QUANT=hq4` or `hk4v2`).
+pub fn kv_hadamard_k_bs(head_dim: u32) -> Option<u32> {
+    matches!(kv_mode(), KvMode::HQ4 | KvMode::HK4V2)
+        .then(|| hadamard_block_for(head_dim))
+        .flatten()
+}
+
+/// Hadamard rotation block size for the V/output plane (`OCAK_KV_QUANT=hq4`, `hk8v4`, or `hk4v2`).
+pub fn kv_hadamard_v_bs(head_dim: u32) -> Option<u32> {
+    matches!(kv_mode(), KvMode::HQ4 | KvMode::HK8V4 | KvMode::HK4V2)
+        .then(|| hadamard_block_for(head_dim))
+        .flatten()
+}
+
+/// u32 words per 32-value block of the K plane / the V plane: 8 int8 data words + 1 f32 scale (Q8), 4 words of 8
+/// nibbles + 1 scale (Q4 / HQ4), or 2 words of 16 2-bit codes + 1 scale (HK4V2 V plane).
 pub fn kv_k_words() -> u32 {
-    if kv_mode() == KvMode::Q4 {
+    if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) {
         5
     } else {
         9
     }
 }
 pub fn kv_v_words() -> u32 {
-    if kv_mode() == KvMode::Q8 {
-        9
-    } else {
-        5
+    match kv_mode() {
+        KvMode::Q8 => 9,
+        KvMode::HK4V2 => 3,
+        _ => 5,
     }
 }
 
@@ -483,7 +547,6 @@ impl VkContext {
     }
 
     fn create(light: bool) -> Result<Arc<Self>, VkError> {
-        let staging_size = if light { 8 << 20 } else { STAGING_SIZE };
         let attn_scratch_bytes = if light { 8 << 20 } else { ATTN_SCRATCH_BYTES };
         unsafe {
             let entry = Entry::load().map_err(|e| VkError::Load(e.to_string()))?;
@@ -525,6 +588,28 @@ impl VkContext {
                 chosen.info.vram_bytes,
             );
             let use_tn16 = crate::select::use_qmm_tn16(vendor_id, &device_name);
+            let radv = {
+                let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
+                instance.get_physical_device_properties2(phys, &mut props2);
+                p12.driver_id == vk::DriverId::MESA_RADV
+            };
+            let int8_dot = {
+                let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
+                instance.get_physical_device_properties2(phys, &mut props2);
+                p13.integer_dot_product4x8_bit_packed_signed_accelerated != 0
+            };
+            let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
+            let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
+            // Integrated GPUs stage from system RAM into system RAM: 16 MiB saves 48 MiB of pinned RAM.
+            let staging_size = if light {
+                8 << 20
+            } else if !chosen.info.discrete {
+                16 << 20
+            } else {
+                STAGING_SIZE
+            };
             let mem_props = instance.get_physical_device_memory_properties(phys);
 
             let exts = instance.enumerate_device_extension_properties(phys)?;
@@ -566,7 +651,7 @@ impl VkContext {
             // default reports 32) get every pipeline pinned to 32. Where 32 is merely allowed,
             // only the int8 prefill matmuls are pinned: wave32 measured faster for them
             // (+3-10% prefill) and slower for the decode matvecs (-10-19% per kernel).
-            let (sg_min_below_32, sg32_allowed) = {
+            let (sg_min_below_32, sg32_allowed, sg16_allowed) = {
                 let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
                 instance.get_physical_device_properties2(phys, &mut props2);
@@ -577,9 +662,14 @@ impl VkContext {
                     && p13.min_subgroup_size <= 32
                     && p13.max_subgroup_size >= 32
                     && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
-                (p13.min_subgroup_size < 32, allowed)
+                let allowed16 = f13.subgroup_size_control != 0
+                    && p13.min_subgroup_size <= 16
+                    && p13.max_subgroup_size >= 16
+                    && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+                (p13.min_subgroup_size < 32, allowed, allowed16)
             };
             let sg_policy = match (sg_min_below_32, sg32_allowed) {
+                (true, true) if crate::select::qmm_any_width(vendor_id, !chosen.info.discrete) => Sg32Policy::AllButMatmuls,
                 (true, true) => Sg32Policy::All,
                 (false, true) => Sg32Policy::PrefillMatmuls,
                 (true, false) => {
@@ -588,6 +678,20 @@ impl VkContext {
                 }
                 (false, false) => Sg32Policy::None,
             };
+            // `OCAK_VK_DELTANET_SG16=1`: DeltaNet kernels with 16-lane clusters, pinned to 16-lane subgroups where the
+            // driver allows it (an idea for Intel Xe, where SIMD32 runs out of registers in them; untested there).
+            let dn16 = !light && std::env::var("OCAK_VK_DELTANET_SG16").is_ok_and(|v| v == "1");
+            let dn16_pin = dn16 && sg16_allowed;
+            if dn16 {
+                eprintln!(
+                    "ocak: DeltaNet kernels use 16-lane clusters{}",
+                    if dn16_pin {
+                        ", pinned to 16-lane subgroups"
+                    } else {
+                        " (this device cannot pin subgroups to 16 lanes; they run at its native width)"
+                    }
+                );
+            }
             let prio = [1.0f32];
             let has_timeline = {
                 let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -613,7 +717,7 @@ impl VkContext {
             // shaderIntegerDotProduct is a required Vulkan 1.3 feature (int8 dot matmul).
             let mut feat13 = vk::PhysicalDeviceVulkan13Features::default()
                 .shader_integer_dot_product(true)
-                .subgroup_size_control(sg_policy != Sg32Policy::None);
+                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin);
             let mut feat2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat12).push_next(&mut feat13);
             let mut mixed = MixedDotFeatures {
                 f16_acc32: 1,
@@ -652,7 +756,25 @@ impl VkContext {
                 .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), None)
                 .or_else(|_| device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))
                 .unwrap_or(vk::PipelineCache::null());
-            let pipelines = Pipelines::create(&device, use_push_desc, has_mixed_dot, sg_policy, use_tn16, cache);
+            // OCAK_VK_SHARED_MAX lowers the reported limit, to run the smaller builds on a device that has more.
+            let shared_max = instance.get_physical_device_properties(phys).limits.max_compute_shared_memory_size;
+            let shared_max = std::env::var("OCAK_VK_SHARED_MAX")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .map_or(shared_max, |v| v.min(shared_max));
+            let pipelines = Pipelines::create(
+                &device,
+                use_push_desc,
+                has_mixed_dot,
+                shared_max,
+                crate::pipelines::AttnQreg::pick(radv),
+                sg_policy,
+                use_tn16,
+                vendor_id == 0x1002,
+                dn16,
+                dn16_pin,
+                cache,
+            );
             if cache != vk::PipelineCache::null() {
                 if let (Ok(data), Some(path)) = (device.get_pipeline_cache_data(cache), cache_path.as_ref()) {
                     if !data.is_empty() && data.len() != initial.len() {
@@ -786,6 +908,8 @@ impl VkContext {
                 subgroup_size,
                 vram_bytes,
                 use_tn16,
+                use_mmq_prefill,
+                qmmt_min,
                 pipelines,
                 iq_buf,
                 iq_mem,
@@ -836,18 +960,24 @@ impl VkContext {
         unsafe { self.instance.get_physical_device_properties(self._phys).vendor_id }
     }
 
+    /// An AMD integrated GPU. The settings that trade speed for a responsive desktop or were tuned on one (Vega 7) are for
+    /// these only; other integrated GPUs keep the defaults they were measured with.
+    pub fn is_amd_apu(&self) -> bool {
+        self.vendor_id() == 0x1002 && self.is_integrated()
+    }
+
     /// Whether the device is an integrated GPU (its device-local heap is system RAM).
     pub fn is_integrated(&self) -> bool {
         unsafe { self.instance.get_physical_device_properties(self._phys).device_type == vk::PhysicalDeviceType::INTEGRATED_GPU }
     }
 
-    /// Device-local memory still free right now per `VK_EXT_memory_budget` (heap budget minus heap usage of the
-    /// Whether the unabsorbed MLA prefill kernel (`Recorder::mla_mha_prefill`) is available: it needs
-    /// VK_VALVE_shader_mixed_float_dot_product.
+    /// Whether the unabsorbed MLA prefill kernel (`Recorder::mla_mha_prefill`) is available (always, unless
+    /// `OCAK_ATTN_QREG=0` on a device without VK_VALVE_shader_mixed_float_dot_product).
     pub fn has_mla_mha_prefill(&self) -> bool {
         self.pipelines.mla_mha_prefill.is_some()
     }
 
+    /// Device-local memory still free right now per `VK_EXT_memory_budget` (heap budget minus heap usage of the
     /// largest device-local heap), when the driver reports it.
     pub fn vram_free(&self) -> Option<u64> {
         unsafe { device_local_free(&self.instance, self._phys) }
@@ -871,6 +1001,43 @@ impl VkContext {
             mem,
             size,
         })
+    }
+
+    /// Allocates a device-local storage buffer and populates it with `data`.
+    /// On AMD APUs, writes directly into `DEVICE_LOCAL | HOST_VISIBLE` memory when
+    /// available (skipping the staging buffer + DMA copy); otherwise falls back to `upload_async`.
+    pub fn create_device_buffer_from_slice(self: &Arc<Self>, data: &[u8]) -> Result<Buffer, VkError> {
+        let size = (data.len() as u64).max(16);
+        if self.is_amd_apu() {
+            let direct = unsafe {
+                alloc_raw_buffer(
+                    &self.device,
+                    &self.mem_props,
+                    size,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    &self.share_families,
+                )
+            };
+            if let Ok((buf, mem)) = direct {
+                let buffer = Buffer {
+                    ctx: Arc::clone(self),
+                    buf,
+                    mem,
+                    size,
+                };
+                unsafe {
+                    if let Ok(ptr) = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()) {
+                        par_copy(data.as_ptr(), ptr as *mut u8, data.len());
+                        self.device.unmap_memory(mem);
+                        return Ok(buffer);
+                    }
+                }
+            }
+        }
+        let buf = self.create_device_buffer(size)?;
+        self.upload_async(&buf, 0, data)?;
+        Ok(buf)
     }
 
     /// Allocates an empty GPU-readable GTT (`HOST_VISIBLE | HOST_COHERENT`) storage buffer.
@@ -919,6 +1086,34 @@ impl VkContext {
             self.device.unmap_memory(mem);
             Ok(buffer)
         }
+    }
+
+    /// A host-memory buffer the CPU reads and writes at full speed (cached) while the GPU uses it too, mapped for its
+    /// whole life.
+    pub fn create_shared_buffer(self: &Arc<Self>, bytes: u64) -> Result<SharedBuffer, VkError> {
+        let size = bytes.max(16);
+        let (buf, mem) = unsafe {
+            alloc_raw_buffer(
+                &self.device,
+                &self.mem_props,
+                size,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+                &self.share_families,
+            )?
+        };
+        let buffer = Buffer {
+            ctx: Arc::clone(self),
+            buf,
+            mem,
+            size,
+        };
+        let ptr = unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? } as *mut u8;
+        Ok(SharedBuffer {
+            buf: Arc::new(buffer),
+            ptr,
+            len: size as usize,
+        })
     }
 
     /// Wait for pipelined uploads still in flight (they use the staging buffer).
@@ -1012,7 +1207,11 @@ impl VkContext {
         assert!(dst_off.saturating_add(data.len() as u64) <= dst.size, "vk upload out of bounds");
         // Larger than half the staging buffer: double-buffer it, the CPU copy of one half overlapping the DMA of the
         // other, then wait for the last copies.
-        if data.len() as u64 > STAGING_SIZE / 2 {
+        let half_cap = {
+            let exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
+            exec.staging_cap / 2
+        };
+        if data.len() as u64 > half_cap {
             {
                 let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
                 self.drain_async(&mut exec);
@@ -1187,9 +1386,11 @@ impl VkContext {
             q8_cursor: 0,
             q8_cache: Vec::new(),
             mmq: mmq_enabled(),
+            mmq_prefill: self.use_mmq_prefill,
             flash_attn: true,
             attn_softcap: 0.0,
             attn_vis_end: 0,
+            attn_sinks: None,
             sync_wait: 0,
             sync_signal: 0,
         })

@@ -19,12 +19,15 @@ pub struct Recorder<'a> {
     /// Any dispatch other than such a matmul (or any copy / fill) clears it, since it might rewrite x.
     pub(crate) q8_cache: Vec<(vk::Buffer, u64, u32, u32, u64)>,
     pub(crate) mmq: bool,
+    pub(crate) mmq_prefill: bool,
     pub(crate) flash_attn: bool,
     /// Gemma 2 attention-logit soft-cap (`cap * tanh(score / cap)`); 0 disables it. Pushed to the plain and split
     /// attention shaders; the flash-style prefill kernel does not implement it, so prefill falls back to the plain one.
     pub(crate) attn_softcap: f32,
     /// See `set_attn_vis_end` (0 = causal).
     pub(crate) attn_vis_end: u32,
+    /// Optional per-query-head attention sink logits `[n_heads]` (`gpt-oss`).
+    pub(crate) attn_sinks: Option<vk::Buffer>,
     /// Copy-queue point the next submission of this recording waits for, and main point it signals (0: none).
     pub(crate) sync_wait: u64,
     pub(crate) sync_signal: u64,
@@ -33,6 +36,33 @@ pub struct Recorder<'a> {
 #[inline]
 pub(crate) fn off_u32(v: u64) -> u32 {
     u32::try_from(v).unwrap_or_else(|_| panic!("vulkan buffer offset {v} exceeds u32::MAX (4 GiB)"))
+}
+
+/// Panics when a matmul of `m` rows of `k` weights over `batch` inputs would leave one of its buffers (offsets: `w_off`
+/// in bytes, the others in floats). The GPU does not check: a file whose tensors are smaller than its metadata says
+/// would read past them, and take the device down. The CPU kernels assert the same.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_matmul(ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32, batch: u32) {
+    let (k64, m64, b) = (k as u64, m as u64, batch as u64);
+    let need = w_off + ty.row_bytes(k) as u64 * m64;
+    assert!(
+        need <= w.size,
+        "a {k} x {m} {ty:?} weight needs {need} bytes, its tensor has {}: the model file's shapes and metadata disagree",
+        w.size
+    );
+    assert!(
+        (x_off + b * k64) * 4 <= x.size && (y_off + b * m64) * 4 <= y.size,
+        "matmul {k} x {m} over {batch} rows does not fit its input / output buffer"
+    );
+}
+
+/// The same for `n` floats of a norm or bias tensor from `off`.
+pub(crate) fn check_floats(what: &str, w: &Buffer, off: u64, n: u64) {
+    assert!(
+        (off + n) * 4 <= w.size,
+        "{what} needs {n} values, its tensor has {}: the model file's shapes and metadata disagree",
+        (w.size / 4).saturating_sub(off)
+    );
 }
 
 /// Diagnostic counters of recorded compute dispatches and compute barriers (all recorders).
@@ -54,6 +84,7 @@ impl<'a> Recorder<'a> {
     /// OCAK_MMQ=0).
     pub fn set_mmq(&mut self, enable: bool) {
         self.mmq = enable;
+        self.mmq_prefill = enable;
     }
 
     pub fn set_defer_barriers(&mut self, defer: bool) {
@@ -240,6 +271,11 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
+    /// Whether the GPU is still busy with what the last `split` submitted.
+    pub fn split_running(&self) -> Result<bool, VkError> {
+        Ok(self.exec.split_pending && unsafe { !self.ctx.device.get_fence_status(self.exec.alt_fence)? })
+    }
+
     /// Whether `split` really submits (not while profiling, nor without push descriptors).
     pub fn can_split(&self) -> bool {
         self.exec.qpool == vk::QueryPool::null() && self.ctx.push_desc.is_some()
@@ -404,19 +440,29 @@ impl<'a> Recorder<'a> {
             self.ctx.drain_async(&mut self.exec);
             let n = self.exec.q_names.len();
             if n > 0 {
-                let mut ts = vec![0u64; 2 * n];
-                self.ctx.device.get_query_pool_results(
+                // (time, available): the fence has signalled, so a query that is not available now never will be (waiting
+                // for it hangs); its dispatch is left out.
+                let mut ts = vec![[0u64; 2]; 2 * n];
+                match self.ctx.device.get_query_pool_results(
                     self.exec.qpool,
                     0,
                     &mut ts,
-                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                )?;
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+                ) {
+                    Ok(()) | Err(vk::Result::NOT_READY) => {}
+                    Err(e) => return Err(e.into()),
+                }
                 let mut prof = GPU_PROF.lock().unwrap();
                 let prof = prof.get_or_insert_with(Default::default);
                 for (i, name) in self.exec.q_names.iter().enumerate() {
+                    let (t0, t1) = (ts[2 * i], ts[2 * i + 1]);
+                    if t0[1] == 0 || t1[1] == 0 {
+                        prof.entry("(no timestamp)").or_insert((0, 0.0)).0 += 1;
+                        continue;
+                    }
                     let e = prof.entry(name).or_insert((0, 0.0));
                     e.0 += 1;
-                    e.1 += ts[2 * i + 1].saturating_sub(ts[2 * i]) as f64 * self.ctx.ts_period_ns;
+                    e.1 += t1[0].saturating_sub(t0[0]) as f64 * self.ctx.ts_period_ns;
                 }
             }
         }

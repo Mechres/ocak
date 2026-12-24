@@ -32,6 +32,13 @@ shared float sm_l[NG];
 shared vec2 sm_acc[NG][NJ * 32];
 
 // 16 pairs per block. Q8: 8 int8 data words + f32 scale; Q4: 4 nibble words (stored q + 8) + f32 scale.
+vec2 q2_pair(uint base, uint pair) {
+    uint blk = pair >> 4u;
+    uint sub = pair & 15u;
+    uint b = (kv[base + blk * 3u + (sub >> 3u)] >> (4u * (sub & 7u))) & 15u;
+    float d = uintBitsToFloat(kv[base + blk * 3u + 2u]);
+    return vec2(float(b & 3u) - 1.5, float(b >> 2u) - 1.5) * d;
+}
 vec2 q4_pair(uint base, uint pair) {
     uint blk = pair >> 4u;
     uint b = (kv[base + blk * 5u + ((pair & 15u) >> 2u)] >> (8u * (pair & 3u))) & 0xFFu;
@@ -51,7 +58,10 @@ vec2 q8_pair(uint base, uint pair) {
 #define KV_KW 9u
 #define DEC_K q8_pair
 #endif
-#ifdef KV_V4
+#ifdef KV_V2
+#define KV_VW 3u
+#define DEC_V q2_pair
+#elif defined(KV_V4)
 #define KV_VW 5u
 #define DEC_V q4_pair
 #else

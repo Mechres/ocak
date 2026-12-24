@@ -22,7 +22,8 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          mkdir dist-out && cp target/dist/ocak target/dist/ocakd LICENSE README.md dist-out/
+          mkdir dist-out && python3 ci/third_party_licenses.py dist-out/THIRD-PARTY-LICENSES.txt
+          cp target/dist/ocak target/dist/ocakd LICENSE README.md dist-out/
           tar -C dist-out -czf "ocak-${TAG}-x86_64-linux.tar.gz" .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: linux, path: "*.tar.gz" }
@@ -46,6 +47,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           New-Item -ItemType Directory dist-out | Out-Null
+          python ci/third_party_licenses.py dist-out/THIRD-PARTY-LICENSES.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item target/dist/ocak.exe, target/dist/ocakd.exe, LICENSE, README.md dist-out/
           Compress-Archive -Path dist-out/* -DestinationPath "ocak-$($env:TAG)-x86_64-windows.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

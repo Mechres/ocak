@@ -1,5 +1,15 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#ifdef FDOT2
+#extension GL_EXT_spirv_intrinsics : require
+// fp16 x fp16 dot with fp32 accumulate (VK_VALVE_shader_mixed_float_dot_product).
+spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
+float fdot2mix(f16vec2 a, f16vec2 b, float c);
+#else
+float fdot2mix(f16vec2 a, f16vec2 b, float c) { return fma(float(a.y), float(b.y), fma(float(a.x), float(b.x), c)); }
+#endif
 // Qwen4 sparse attention over the Q8 paged KV cache (head_dim 256, 8 query heads per KV head). One workgroup per
 // (KV head, token): 8 waves walk the token's positions (the blocks listed in ids[t][..], `cnt[t]` of them, `kpool`
 // consecutive positions each, plus its own incomplete block) with an online softmax, each K/V row loaded once for all
@@ -26,11 +36,22 @@ layout(push_constant) uniform PC {
 } pc;
 #define NG 8u
 #define G 8u
+// Keys a wave takes at once: the softmax state is rescaled once per tile, and V is summed two keys per fp16 dot.
+#ifndef BT
+#define BT 8u
+#endif
 shared float sm_m[NG][G];
 shared float sm_l[NG][G];
 shared vec4 sm_acc[NG][64];
 
 // 8 quads per block. Q8: 8 int8 data words + f32 scale; Q4: 4 nibble words (stored q + 8) + f32 scale.
+vec4 q2_quad(uint base, uint w) {
+    uint blk = w >> 3u;
+    uint sub = w & 7u;
+    uint b = (kv[base + blk * 3u + (sub >> 2u)] >> (8u * (sub & 3u))) & 0xFFu;
+    float d = uintBitsToFloat(kv[base + blk * 3u + 2u]);
+    return vec4(float(b & 3u) - 1.5, float((b >> 2u) & 3u) - 1.5, float((b >> 4u) & 3u) - 1.5, float(b >> 6u) - 1.5) * d;
+}
 vec4 q4_quad(uint base, uint w) {
     uint blk = w >> 3u;
     uint h = (kv[base + blk * 5u + ((w & 7u) >> 1u)] >> (16u * (w & 1u))) & 0xFFFFu;
@@ -50,7 +71,10 @@ vec4 q8_quad(uint base, uint w) {
 #define KV_KW 9u
 #define DEC_K q8_quad
 #endif
-#ifdef KV_V4
+#ifdef KV_V2
+#define KV_VW 3u
+#define DEC_V q2_quad
+#elif defined(KV_V4)
 #define KV_VW 5u
 #define DEC_V q4_quad
 #else
@@ -76,7 +100,7 @@ void main() {
     uint rowk = pc.n_kv * hwk;
     uint rowv = pc.n_kv * hwv;
 
-    vec4 qreg[G][2];
+    f16vec2 qreg[G][4];
     vec4 acc[G][2];
     float m[G];
     float l[G];
@@ -85,7 +109,9 @@ void main() {
         for (uint j = 0u; j < 2u; j++) {
             uint w = lane + j * 32u;
             uint qb = (t * pc.n_heads + h) * hd + 4u * w;
-            qreg[g][j] = vec4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]) * pc.scale;
+            f16vec4 q4 = f16vec4(vec4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]) * pc.scale);
+            qreg[g][2u * j] = q4.xy;
+            qreg[g][2u * j + 1u] = q4.zw;
             acc[g][j] = vec4(0.0);
         }
         m[g] = -3.402823466e38;
@@ -94,28 +120,61 @@ void main() {
     uint per = (ntok + pc.n_splits - 1u) / pc.n_splits;
     uint lo = gl_WorkGroupID.z * per;
     uint hi = min(ntok, lo + per);
-    for (uint i = lo + wave; i < hi; i += NG) {
-        uint p = (i < nsel_tok) ? ids[t * pc.top + i / pc.kpool] * pc.kpool + (i % pc.kpool) : r + 1u - n_tail + (i - nsel_tok);
-        uint page = pt[p >> 4u];
-        uint slot = p & 15u;
-        uint kb = pc.layer_kv_off + page * 16u * (rowk + rowv) + slot * rowk + kvh * hwk;
-        uint vb = pc.layer_kv_off + page * 16u * (rowk + rowv) + 16u * rowk + slot * rowv + kvh * hwv;
-        vec4 kp[2];
-        vec4 vp[2];
-        for (uint j = 0u; j < 2u; j++) {
-            uint w = lane + j * 32u;
-            kp[j] = DEC_K(kb, w);
-            vp[j] = DEC_V(vb, w);
+    for (uint i0 = lo + wave; i0 < hi; i0 += NG * BT) {
+        float sc[BT][G];
+        f16vec4 v0[BT / 2u][2];  // value pairs of two keys: (first.x, second.x, first.y, second.y) ...
+        f16vec4 v1[BT / 2u][2];  // ... and the same for .z and .w
+        for (uint kk = 0u; kk < BT; kk++) {
+            uint i = i0 + kk * NG;
+            bool ok = i < hi;
+            uint ic = ok ? i : i0;  // past the end: read the tile's first key again, with weight 0
+            // Every lane of a wave takes the same key. Saying so lets the lookups below run once instead of per lane; it
+            // only holds for 32-lane subgroups (the pipeline asks for them where the driver allows it).
+            if (gl_SubgroupSize == 32u) ic = subgroupBroadcastFirst(ic);
+            uint p = (ic < nsel_tok) ? ids[t * pc.top + ic / pc.kpool] * pc.kpool + (ic % pc.kpool) : r + 1u - n_tail + (ic - nsel_tok);
+            uint page = pt[p >> 4u];
+            uint slot = p & 15u;
+            uint kb = pc.layer_kv_off + page * 16u * (rowk + rowv) + slot * rowk + kvh * hwk;
+            uint vb = pc.layer_kv_off + page * 16u * (rowk + rowv) + 16u * rowk + slot * rowv + kvh * hwv;
+            float part[G];
+            for (uint g = 0u; g < G; g++) part[g] = 0.0;
+            for (uint j = 0u; j < 2u; j++) {
+                uint w = lane + j * 32u;
+                f16vec4 k4 = f16vec4(DEC_K(kb, w));
+                for (uint g = 0u; g < G; g++) {
+                    part[g] = fdot2mix(qreg[g][2u * j], k4.xy, part[g]);
+                    part[g] = fdot2mix(qreg[g][2u * j + 1u], k4.zw, part[g]);
+                }
+                f16vec4 v4 = f16vec4(DEC_V(vb, w));
+                if ((kk & 1u) == 0u) {
+                    v0[kk >> 1u][j].xz = v4.xy;
+                    v1[kk >> 1u][j].xz = v4.zw;
+                } else {
+                    v0[kk >> 1u][j].yw = v4.xy;
+                    v1[kk >> 1u][j].yw = v4.zw;
+                }
+            }
+            for (uint g = 0u; g < G; g++) sc[kk][g] = ok ? subgroupClusteredAdd(part[g], 32u) : -3.402823466e38;
         }
         for (uint g = 0u; g < G; g++) {
-            float part = dot(qreg[g][0], kp[0]) + dot(qreg[g][1], kp[1]);
-            float s = subgroupClusteredAdd(part, 32u);
-            float m_new = max(m[g], s);
+            float m_new = m[g];
+            for (uint kk = 0u; kk < BT; kk++) m_new = max(m_new, sc[kk][g]);
             float alpha = exp(m[g] - m_new);
-            float pe = exp(s - m_new);
-            l[g] = l[g] * alpha + pe;
-            for (uint j = 0u; j < 2u; j++) acc[g][j] = acc[g][j] * alpha + pe * vp[j];
             m[g] = m_new;
+            l[g] *= alpha;
+            for (uint j = 0u; j < 2u; j++) acc[g][j] *= alpha;
+            for (uint kp = 0u; kp < BT / 2u; kp++) {
+                float p0 = exp(sc[2u * kp][g] - m_new);
+                float p1 = exp(sc[2u * kp + 1u][g] - m_new);
+                l[g] += p0 + p1;
+                f16vec2 pe = f16vec2(p0, p1);
+                for (uint j = 0u; j < 2u; j++) {
+                    acc[g][j].x = fdot2mix(pe, v0[kp][j].xy, acc[g][j].x);
+                    acc[g][j].y = fdot2mix(pe, v0[kp][j].zw, acc[g][j].y);
+                    acc[g][j].z = fdot2mix(pe, v1[kp][j].xy, acc[g][j].z);
+                    acc[g][j].w = fdot2mix(pe, v1[kp][j].zw, acc[g][j].w);
+                }
+            }
         }
     }
     if (lane == 0u) {

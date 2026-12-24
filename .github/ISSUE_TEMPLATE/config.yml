@@ -1,1 +1,11 @@
 blank_issues_enabled: true
+contact_links:
+  - name: Question or help running a model
+    url: https://github.com/Mechres/ocak/discussions/categories/q-a
+    about: Ask in Discussions (Q&A). Use Issues for bugs, with your `ocak hw` output.
+  - name: Model architecture or feature request
+    url: https://github.com/Mechres/ocak/discussions/20
+    about: Request a new model, quant format or feature, or upvote an existing request.
+  - name: Share your GPU and benchmark results
+    url: https://github.com/Mechres/ocak/discussions/19
+    about: Post your `ocak bench` numbers for GPUs we don't have.
