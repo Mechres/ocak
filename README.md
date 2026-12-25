@@ -9,6 +9,32 @@ for a consumer 12 GB AMD card: **Radeon RX 6700 XT** (`gfx1031`, built as `gfx10
 to make Qwen4-35B-A3B prefill and decode fast and correct on native HIP while keeping the model's
 VRAM footprint inside the 12 GB budget.
 
+Latest code milestone: `d69682a` (Stage 4D).
+
+## Key points
+
+- **12 GB budget, 35B MoE**: 26/40 routed-expert layers in VRAM (6928 MiB), 14 in pinned GTT
+  (4620 MiB), 0 on CPU, with a 640 MiB VRAM expert cache (35 slots in each GTT layer), and
+  double-buffered `2 x 330 MiB` GTT-to-VRAM prefill staging. The model directory is read-only; the
+  PLE n-gram table stays host-mmap.
+- **Native HIP executor**: device-resident 4-stream residual pipeline, full decode hipGraph, cached
+  batched verify graph for both greedy and sampled verify, device sparse indexer/attention up to
+  4096 positions, chunkwise Gated DeltaNet prefill, and a device-resident MTP draft block with its own
+  KV/indexer cache and cached draft graph.
+- **Lossless fusion policy**: fusions preserve the exact arithmetic and accumulation order of the
+  kernels they replace. Bitwise unit tests cover the HC combine/norm/FFN-epilogue fusions, Q8_0
+  subwarp decode kernels, FFN preamble and shared-down+gate fusion, and PLE norm fusions. The main
+  gates are `qwen4_hip_parity` (`PARITY OK`), `qwen4_hip_mtp_check` (`maxdiff 0.0000`, `HIP MTP CHECK
+  OK`) and `ab_fix.sh` staged-vs-direct (`AB PASS`).
+- **Current measured snapshot** on the RX 6700 XT: full bench 512/128 at **747.1-747.9 tok/s
+  prefill**, **45.1-45.3 tok/s decode**, MTP **74/74**; decode audit 16/64: **186 stream syncs**,
+  **12,916 kernel launches**, **7.9 MiB D2H**; isolated 745-token prefill profile **990.7 ms**;
+  graph-off decode profile **2121.1 ms**.
+- **Escape hatches**: `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_RES_DEV=0`,
+  `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`, `OCAK_QWEN4_DENSE=1`,
+  `OCAK_QWEN4_STAGE_MIN=8`, `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_GPU_HEAD=0`,
+  `OCAK_HIP_PROFILE=1`, `HIP_AUDIT=1`.
+
 ## Progress on this project
 
 - `c7945a9` — **Qwen4 HIP baseline**: HIP executor with 3-tier expert placement (VRAM / pinned GTT /
@@ -84,50 +110,98 @@ VRAM footprint inside the 12 GB budget.
     (scale, SiLU head, inject tail) with Q8 quantization of the head.
   - Unit tests `hip_hc_reduce_batch_q8_matches_unfused` and `hip_hc_lo_batch_q8_matches_unfused`
     assert bitwise equality with the unfused kernel pairs.
+- `484d285` — **Stage 4A: decode HC fusions**:
+  - `hc_combine_norm_q8_f32` fuses the FFN `hc_combine_f32` with the following
+    `rms_norm_strided_q8_f32`; `hc_scaled_add_combine_f32` fuses the FFN `add_scaled_id_f32` with
+    `hc_combine_f32`. Both live in `moe_ops.rs` and are bit-identical to the old kernel pairs.
+  - `Qwen4HipExec::hc_mix_dev_after_combine` replaces the `hc_combine_dev + hc_mix_dev(hc_ffn)` pair
+    in `layer_dev` and the `step_emb_dev` non-graph loop; `ffn_dev` writes the updated residual
+    directly into `res_dev`.
+  - Unit tests `hip_hc_combine_norm_q8_matches_unfused` and
+    `hip_hc_scaled_add_combine_matches_unfused` assert bitwise equality. Decode profile total dropped
+    from 2264.4 ms to 2218.5 ms; `hc_combine_f32` disappeared from the profile.
+- `a9047d5` — **Stage 4B: MTP / verify device path**:
+  - `run_verify_argmax_graph` now handles `want_logits=true`: each verify token's logits row is
+    written into a device `verify_logits` buffer (`4 * n_vocab` f32), then one sync and one download
+    return every row. Exact logits are preserved (`qwen4_hip_mtp_check` rows 0..2 `maxdiff 0.0000`).
+  - The MTP draft block runs on device via `MtpHip.dev: Option<MtpDev>` with its own `AttnDev`
+    KV/indexer cache and a cached draft graph (`eh_proj` -> HC -> attention -> HC -> FFN -> head ->
+    `lm_head` -> `argmax`), plus a device warmup path (`mtp_kv_only_dev`).
+  - Decode audit syncs dropped from 729 to **186**, D2H from 47.7 MiB to **7.9 MiB**; `OCAK_MTP_PROFILE=1`
+    draft time dropped from 249.3 ms to **164.9 ms** (`total` 2980.7 -> 2892.4 ms). `OCAK_QWEN4_MTP_DEV=0`
+    forces the old host draft path.
+- `f58544e` — **Stage 4E: Q8_0 decode kernels and FFN launch fusion**:
+  - `qmv1_q8_0_sw8` / `qmv1_q8_0_sw16` pack 4 or 2 rows per 32-lane warp for Q8_0 K=256 (HC up) and
+    K=512 (shared-expert down), keeping `qmv1_q8_0`'s exact per-lane block order and shuffle tree.
+    `OCAK_QWEN4_QMV_SW=0` falls back to generic `qmv1_q8_0`.
+  - `qwen4_ffn_prep_f32` fuses the router F32 matvec with the shared-expert gate/up Q8_0 matvecs into
+    one launch; `qwen4_sh_down_dotsig_f32` fuses shared-expert down with the scalar shared gate.
+  - Unit tests `hip_qmv1_q8_0_subwarp_matches_generic`, `hip_qwen4_ffn_prep_matches_generic` and
+    `hip_qwen4_sh_down_dotsig_matches_generic` assert bitwise equality. Decode audit launches dropped
+    from 14,008 to **13,048**; full bench decode rose from 44.4 to **45.3-45.4 tok/s**.
+- `d69682a` — **Stage 4D: prefill targets**:
+  - `rms_norm_groups2_f32` fuses the two PLE grouped RMSNorms (key + query); `ple_gate_norm_f32`
+    fuses the PLE gate with the following grouped RMSNorm. Both are bit-identical and cut PLE launches
+    per token from 5 to 3 in both the batched prefill and decode/verify device paths.
+  - A 2M-float `split_buf` enables Split-K in `gpu_mm_launch` / `gpu_mm_launch_from_x` for full
+    prefill chunks (`n >= 64`); small batches and verify remain non-split. `qmm_q8_0` dropped from
+    102.6 ms to **68.5 ms**; isolated 745-token prefill profile total dropped from 1037.1 ms to
+    **990.7 ms**.
+  - Unit test `hip_qwen4_ple_fusions_match_unfused` asserts bitwise equality.
 
 ## Current verification status
 
-Verified sequentially on RX 6700 XT (run-to-run GPU variance applies):
+Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs under
+`/tmp/opencode/`):
 
-- `qwen4_hip_parity`: **PARITY OK (text match)**.
-- `qwen4_hip_mtp_check`: verify/rollback **maxdiff 0.0000**, **HIP MTP CHECK OK** (41/60 draft
-  acceptance); also passes with `OCAK_QWEN4_STAGE_MIN=8` (forced staging) and `OCAK_QWEN4_GPU_HEAD=0`.
-- Decode audit (16/64, after the verify follow-up): 729 stream syncs (was 791), D2H 47.7 MiB
-  (was 105.7 MiB); decode 44.9 tok/s, MTP 31/31.
-- Full bench (`--prompt-tokens 512 --decode-tokens 128`) after the verify follow-up: prefill
-  709–711 tok/s, decode **42.6–42.8 tok/s**, MTP 74/74 (two repeated runs; one earlier run was
-  569.6 / 34.3, consistent with the known run-to-run variance).
-- `cargo test --release -p ocak-hip hip_moe_ops_match_cpu`: **pass** (includes IQ1_M grouped and
-  indexed Q8 paths).
-- `cargo test --release -p ocak-hip hip_hc_reduce_q8_matches_unfused`: **pass**.
-- `cargo test --release -p ocak-hip hip_hc_reduce_batch_q8_matches_unfused`: **pass**.
-- `cargo test --release -p ocak-hip hip_hc_lo_batch_q8_matches_unfused`: **pass**.
-- `cargo test --release -p ocak-hip hip_deltanet_chunk_matches_step`: **pass**.
-- `cargo test --release -p ocak-hip hip_qwen4_indexer_and_sparse_attn_match_cpu`: **pass** (pooling
-  incl. `pos_buf`, score, radix top-k, select-all, and sparse attention vs CPU).
-- Staged vs direct bitwise A/B: **MATCH** for `n = 8, 17, 46, 256, 512` (AB PASS).
-- Direct `n = 256` run-to-run: **bit-identical** after the DeltaNet fix.
-- Isolated prefill (`--prompt-tokens 512 --decode-tokens 0`, 745 tokens, default staged path):
-  **711.4 tok/s** audit (1.05 s); **626.3 tok/s** profiled (1.19 s, 1032.5 ms GPU profile total).
-- Profiled prefill highlights: `qmmg_iq3_s` **172.8 ms / 198 calls** (was 368.9 ms),
-  `qmm_grouped_any` **absent** (0 calls; was 773.5 ms / 132 calls), `qmmg_iq2_s` 51.3 ms / 66 calls.
-  After the batch HC fusions, prefill `quant_q8` is **27.3 ms / 1916 calls** (was 35.6 ms / 2396);
-  isolated prefill audit 706.8 tok/s; 512/128 full bench 704.6–705.4 tok/s prefill, 42.6 tok/s decode
-  (one noisy run 33.9), MTP 74/74.
+- `qwen4_hip_parity`: **PARITY OK (text match)** (`engine: HIP (qwen4exp)`).
+- `qwen4_hip_mtp_check`: verify rows 0..2 and rollback **maxdiff 0.0000**, **HIP MTP CHECK OK**
+  (41/60 draft acceptance); also passes with `OCAK_QWEN4_STAGE_MIN=8` and with
+  `OCAK_QWEN4_MTP_DEV=0`.
+- Staged vs direct bitwise A/B (`ab_fix.sh`): **MATCH** for `n = 8, 17, 46, 256, 512`, **AB PASS**.
+- Unit tests: `hip_hc_combine_norm_q8_matches_unfused`,
+  `hip_hc_scaled_add_combine_matches_unfused`, `hip_qmv1_q8_0_subwarp_matches_generic`,
+  `hip_qwen4_ffn_prep_matches_generic`, `hip_qwen4_sh_down_dotsig_matches_generic`,
+  `hip_qwen4_ple_fusions_match_unfused`, `hip_hc_reduce_q8_matches_unfused`,
+  `hip_hc_reduce_batch_q8_matches_unfused`, `hip_hc_lo_batch_q8_matches_unfused`,
+  `hip_moe_ops_match_cpu`, `hip_qwen4_indexer_and_sparse_attn_match_cpu`,
+  `hip_deltanet_chunk_matches_step`: **all pass** (fusion tests assert bitwise equality).
+- Full bench (`--prompt-tokens 512 --decode-tokens 128`): **747.1 / 45.1** and **747.9 / 45.3**
+  tok/s prefill/decode, MTP **74/74**; one system-load run gave 743.6 / 38.0. The Stage 3E
+  baseline was 709-711 / 42.6-42.8.
+- Isolated prefill profile (`--prompt-tokens 512 --decode-tokens 0`, 745 tokens):
+  **990.7 ms total** (baseline 1037.1 ms); `qmmg_iq3_s` 173.3 ms / 198 calls, `qwen4_attn_f32`
+  74.1 ms / 30, `qmv1_bf16` 71.5 ms / 1,745, `deltanet_chunk_f32` 71.3 ms / 60, `qmm_q8_0`
+  68.5 ms / 840 (was 102.6 ms / 840).
+- Decode profile (`OCAK_HIP_PROFILE=1`, 16/64, graph-off): **2121.1 ms total** (baseline 2264.4
+  ms); leaders: `qmvid_q8_iq3_s_b32` 185.2 ms / 4,158, `qmv1_q6_k` 130.3 ms / 662, `qmv1_q5_k`
+  115.9 ms / 2,331, `qmv1_q8_0` 103.5 ms / 5,040, `qmv1_q8_0_sw8` 97.6 ms / 5,040,
+  `qmv1_bf16` 91.7 ms / 3,668, `qwen4_ffn_prep_f32` 70.9 ms / 2,520.
+- Decode audit 16/64 (`HIP_AUDIT=1`): **186 stream syncs** waiting 1.306 s (baseline 729),
+  **12,916 kernel launches**, H2D 8.59 GiB in 1180 calls / D2H **7.9 MiB** in 162 calls / D2D
+  309.9 MiB, decode 55.9 last-32 tok/s (53.8 table), MTP 31/31.
+- MTP profile (`OCAK_MTP_PROFILE=1`, 512/128 after Stage 4B): `draft=164.9ms`, `v2=2684.3ms`,
+  `total=2892.4ms`, MTP 74/74 (`draft` was 249.3 ms and `total` 2980.7 ms before Stage 4B).
 - Placement: **26/40 VRAM layers (6928 MiB), 14 pinned GTT layers (4620 MiB), 0 on CPU**;
-  staging `2 x 330 MiB (shared expert arena 660 MiB)`; audit inventory `gtt-expert` 45 tensors /
-  4.93 GiB and no `cpu-expert` tensors.
-- Audit totals (isolated prefill): 14,191 kernel launches; H2D 8.64 GiB, D2H 26.1 MiB, D2D 14.22 GiB;
-  1030 stream syncs waiting 0.971 s; no dispatch fallbacks.
-- Full bench (`--prompt-tokens 512 --decode-tokens 128`): prefill **710.3 tok/s**, decode
-  **42.4 tok/s**, MTP **74/74** (an immediately preceding run gave 595.8 / 32.3, showing run-to-run
-  variance; the 710.3 / 42.4 run was repeated at 711.7 / 42.3).
-- Long-context (max_ctx 4096/5000, HIP vs Vulkan reference):
-  - `n=2100` device batch sparse: same argmax (62), top-20 overlap 19/20, top-20 maxdiff 0.203,
-    full-logit maxdiff 0.464; HIP dense vs sparse at `n=2100`: same argmax, 19/20 overlap.
-  - `n=2100` with 2099-token prefill + single-token decode graph (sparse): same argmax (62),
-    top-20 overlap 18/20, full-logit maxdiff 0.704.
-  - `n=4100` with `max_ctx=5000` (device sparse through 4095, then host cache rebuild and host
-    sparse continuation): same argmax (1101), top-20 overlap 19/20, full-logit maxdiff 1.186.
-  - Placement with `max_ctx=4096/5000`: still 26/40 VRAM (6928 MiB), 14 GTT (4620 MiB), 0 CPU;
-    default full bench with `max_ctx=2048`: 554.5 tok/s prefill, 32.8 tok/s decode, MTP 74/74.
+  staging `2 x 330 MiB (shared expert arena 660 MiB)`, 640 MiB expert cache with 35 slots per GTT
+  layer.
+- Long-context checks:
+  - Current `qwen4_long_ab` sanity (`n=2100`, `max_ctx=4096`, `OCAK_QWEN4_NO_STAGE=1`): exit 0,
+    `hip n=2100 logits=248320 first64sum=533.622819`.
+  - Stage 3E HIP-vs-Vulkan reference at `n=2100`: same argmax (62), top-20 overlap 19/20,
+    full-logit maxdiff 0.464; `n=4100` with `max_ctx=5000`: same argmax (1101), top-20 overlap
+    19/20, full-logit maxdiff 1.186 (device sparse covers up to 4096 positions, then the host
+    path takes over).
+
+Typical build and gate commands:
+
+```bash
+export HSA_OVERRIDE_GFX_VERSION=10.3.0 ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm
+export LD_LIBRARY_PATH="/opt/rocm/lib:${LD_LIBRARY_PATH:-}"
+cargo build --release -p ocak-engine --examples
+cargo build --release -p ocak-cli
+./target/release/examples/qwen4_hip_parity
+./target/release/examples/qwen4_hip_mtp_check
+./target/release/ocak bench --models-dir <models-dir> --filter qwen4 \
+  --backend hip --gpu 0 --prompt-tokens 512 --decode-tokens 128
+```
