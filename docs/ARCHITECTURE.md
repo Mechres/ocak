@@ -136,7 +136,7 @@ those layers cannot roll back a multi-token verify.
 
 The server's batcher runs one model at a time. For dense models it keeps up to 8 requests in
 flight and advances all of them with one batched forward pass per step, admitting new requests
-between steps.
+between steps. A lone request that can use drafts runs on the single-request path until another one arrives.
 
 Hybrid models (Qwen3.5 / 3.8, LFM) on Vulkan and HIP also batch: every sequence owns a device copy of its
 recurrent state, the projections and FFN run batched across sequences, and only the recurrent

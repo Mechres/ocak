@@ -864,19 +864,30 @@ impl NativeEngine {
         !self.cfg.is_hybrid || self.exec.supports_hybrid_slots()
     }
     /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
-    /// slots when requests are actually concurrent.
+    /// slots when requests are actually concurrent. So do dense ones if `req` can use drafts.
     ///
     /// When another request arrives, the running one moves to a slot between two tokens (`generate_yielding`).
     /// `OCAK_HYBRID_SOLO=0` sends every request through the slot path instead (no MTP / prompt lookup).
-    pub fn slots_only_when_concurrent(&self) -> bool {
+    pub fn slots_only_when_concurrent(&self, req: &GenRequest) -> bool {
         static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let solo = *SOLO.get_or_init(|| !matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("0" | "false")));
         // A draft model or a DFlash drafter also lives on the single-request path (they only exist in `generate`).
+        let drafter = self.draft.is_some() || self.has_dflash();
+        // So do prompt lookup and a model's own drafts. An image request would not move to a slot from there.
+        let lookup = (self.prompt_lookup || self.exec.self_drafts() > 0)
+            && self.verify_cap > 0
+            && !req.json_mode
+            && req.thinking.is_none()
+            && req.logprobs.is_none()
+            && req.images.is_empty();
+        (self.cfg.is_hybrid || drafter || lookup) && solo
+    }
+
+    fn has_dflash(&self) -> bool {
         #[cfg(feature = "vulkan")]
-        let drafter = self.draft.is_some() || self.dflash.is_some();
+        return self.dflash.is_some();
         #[cfg(not(feature = "vulkan"))]
-        let drafter = self.draft.is_some();
-        (self.cfg.is_hybrid || drafter || self.exec.self_drafts() > 0) && solo
+        false
     }
 
     pub fn backend_name(&self) -> &str {
@@ -1343,11 +1354,11 @@ impl NativeEngine {
     /// Whether a slot that runs alone again is better off on the single-request path: where drafts (an MTP head of its
     /// own file, a draft model, prompt lookup) exist only there. Qwen4 slots draft themselves; DFlash needs every row.
     pub fn can_resume_solo(&self, slot: &ActiveSlot, req: &GenRequest) -> bool {
-        self.slots_only_when_concurrent()
+        self.slots_only_when_concurrent(req)
             && self.can_hand_over()
             && !self.native_mtp
             && !self.hybrid_pending
-            && (self.cfg.is_hybrid || self.draft.is_some() || self.exec.self_drafts() > 0)
+            && (self.cfg.is_hybrid || !self.has_dflash())
             && (self.solo_mtp_ok(req, false) || self.draft.is_some() || self.prompt_lookup || self.exec.self_drafts() > 0)
             && self.verify_cap > 0
             && !slot.done
@@ -2030,8 +2041,8 @@ impl NativeEngine {
             }
             if tokens.len() >= self.max_ctx {
                 let shift_on = std::env::var("OCAK_CONTEXT_SHIFT").map(|v| v != "0").unwrap_or(true);
-                // A server reply ends where a slot would end it.
-                let as_slot = yield_now.is_some() && self.exec.self_drafts() > 0;
+                // A server reply ends where a slot would end it, except with a drafter of its own.
+                let as_slot = yield_now.is_some() && self.draft.is_none() && !self.has_dflash();
                 if !shift_on || as_slot || self.cfg.is_hybrid || has_images || self.max_ctx < 64 {
                     break;
                 }
