@@ -39,6 +39,106 @@ void rms_norm_groups_f32(
     }
 }
 
+// Two grouped RMSNorms in one launch (same block arithmetic as rms_norm_groups_f32).
+// Grid: (2 * streams, 1, 1): blocks 0..streams-1 normalize group 0, the rest group 1.
+extern "C" __global__ __launch_bounds__(256)
+void rms_norm_groups2_f32(
+    const float* __restrict__ x0,
+    const float* __restrict__ w0,
+    float* __restrict__ y0,
+    const float* __restrict__ x1,
+    const float* __restrict__ w1,
+    float* __restrict__ y1,
+    u32 n,
+    u32 streams,
+    float eps
+) {
+    __shared__ float ssum[8];
+    u32 which = blockIdx.x >= streams ? 1u : 0u;
+    u32 s = which ? (blockIdx.x - streams) : blockIdx.x;
+    u32 tid = threadIdx.x;
+    const float* x = which ? x1 : x0;
+    const float* w = which ? w1 : w0;
+    float* y = which ? y1 : y0;
+    float sum = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        float v = x[(u64)s * n + d];
+        sum += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; i++) t += ssum[i];
+        ssum[0] = t;
+    }
+    __syncthreads();
+    float inv = rsqrtf(ssum[0] / (float)n + eps);
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        y[off] = x[off] * inv * w[off];
+    }
+}
+
+// PLE gate followed by its grouped RMSNorm in one launch (bit-identical to ple_gate_f32 then
+// rms_norm_groups_f32). Grid: (streams, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void ple_gate_norm_f32(
+    const float* __restrict__ keyn,
+    const float* __restrict__ qn,
+    const float* __restrict__ value,
+    const float* __restrict__ norm_w,
+    float* __restrict__ gated,
+    float* __restrict__ nrm,
+    u32 n,
+    u32 streams,
+    float eps
+) {
+    __shared__ float ssum[8];
+    __shared__ float sgate;
+    u32 s = blockIdx.x;
+    u32 tid = threadIdx.x;
+    float dot = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        dot = __fmaf_rn(keyn[off], qn[off], dot);
+    }
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = dot;
+    __syncthreads();
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; i++) t += ssum[i];
+        float sc = t / sqrtf((float)n);
+        float mag = sqrtf(fmaxf(fabsf(sc), 1.0e-6f));
+        float sg = (sc > 0.0f) ? 1.0f : ((sc < 0.0f) ? -1.0f : 1.0f);
+        sgate = 1.0f / (1.0f + __expf(-(sg * mag)));
+    }
+    __syncthreads();
+    float sum = 0.0f;
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        float gv = value[d] * sgate;
+        gated[off] = gv;
+        sum += gv * gv;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if ((tid & 31u) == 0u) ssum[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; i++) t += ssum[i];
+        ssum[0] = t;
+    }
+    __syncthreads();
+    float inv = rsqrtf(ssum[0] / (float)n + eps);
+    for (u32 d = tid; d < n; d += 256u) {
+        u64 off = (u64)s * n + d;
+        nrm[off] = gated[off] * inv * norm_w[off];
+    }
+}
+
 // li -> lo = silu(li*inv) for the low-rank rows, inj = li*inv for the last `n_inj` rows.
 extern "C" __global__ __launch_bounds__(256)
 void hc_lo_f32(
@@ -387,6 +487,8 @@ void gated_rms_norm_sigmoid_f32(
 pub struct HipQwen4Ops {
     _module: Arc<HipModule>,
     rms_norm_groups_f32: HipFunction,
+    rms_norm_groups2_f32: HipFunction,
+    ple_gate_norm_f32: HipFunction,
     hc_lo_f32: HipFunction,
     hc_gate_mix_f32: HipFunction,
     hc_combine_f32: HipFunction,
@@ -407,6 +509,8 @@ impl HipQwen4Ops {
         let module = Arc::new(ctx.compile_module(&src, "ocak_hip_qwen4_ops.hip", &[])?);
         Ok(Self {
             rms_norm_groups_f32: module.function("rms_norm_groups_f32")?,
+            rms_norm_groups2_f32: module.function("rms_norm_groups2_f32")?,
+            ple_gate_norm_f32: module.function("ple_gate_norm_f32")?,
             hc_lo_f32: module.function("hc_lo_f32")?,
             hc_gate_mix_f32: module.function("hc_gate_mix_f32")?,
             hc_combine_f32: module.function("hc_combine_f32")?,
@@ -450,6 +554,88 @@ impl HipQwen4Ops {
         ];
         unsafe {
             self.rms_norm_groups_f32
+                .launch(stream, (streams, 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Two grouped RMSNorms in one launch (bit-identical to two `rms_norm_groups` calls).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_groups2(
+        &self,
+        stream: &HipStream,
+        x0: &HipBuffer,
+        w0: &HipBuffer,
+        y0: &HipBuffer,
+        x1: &HipBuffer,
+        w1: &HipBuffer,
+        y1: &HipBuffer,
+        n: u32,
+        streams: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut x0p = x0.as_device_ptr();
+        let mut w0p = w0.as_device_ptr();
+        let mut y0p = y0.as_device_ptr();
+        let mut x1p = x1.as_device_ptr();
+        let mut w1p = w1.as_device_ptr();
+        let mut y1p = y1.as_device_ptr();
+        let mut nn = n;
+        let mut ss = streams;
+        let mut ee = eps;
+        let mut params: [*mut std::ffi::c_void; 9] = [
+            &mut x0p as *mut _ as *mut _,
+            &mut w0p as *mut _ as *mut _,
+            &mut y0p as *mut _ as *mut _,
+            &mut x1p as *mut _ as *mut _,
+            &mut w1p as *mut _ as *mut _,
+            &mut y1p as *mut _ as *mut _,
+            &mut nn as *mut _ as *mut _,
+            &mut ss as *mut _ as *mut _,
+            &mut ee as *mut _ as *mut _,
+        ];
+        unsafe {
+            self.rms_norm_groups2_f32
+                .launch(stream, (2u32 * streams, 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// PLE gate + grouped RMSNorm in one launch (bit-identical to `ple_gate` then `rms_norm_groups`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate_norm(
+        &self,
+        stream: &HipStream,
+        keyn: &HipBuffer,
+        qn: &HipBuffer,
+        value: &HipBuffer,
+        norm_w: &HipBuffer,
+        gated: &HipBuffer,
+        nrm: &HipBuffer,
+        n: u32,
+        streams: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut kp = keyn.as_device_ptr();
+        let mut qp = qn.as_device_ptr();
+        let mut vp = value.as_device_ptr();
+        let mut wp = norm_w.as_device_ptr();
+        let mut gp = gated.as_device_ptr();
+        let mut np = nrm.as_device_ptr();
+        let mut nn = n;
+        let mut ss = streams;
+        let mut ee = eps;
+        let mut params: [*mut std::ffi::c_void; 9] = [
+            &mut kp as *mut _ as *mut _,
+            &mut qp as *mut _ as *mut _,
+            &mut vp as *mut _ as *mut _,
+            &mut wp as *mut _ as *mut _,
+            &mut gp as *mut _ as *mut _,
+            &mut np as *mut _ as *mut _,
+            &mut nn as *mut _ as *mut _,
+            &mut ss as *mut _ as *mut _,
+            &mut ee as *mut _ as *mut _,
+        ];
+        unsafe {
+            self.ple_gate_norm_f32
                 .launch(stream, (streams, 1, 1), (256, 1, 1), 0, &mut params)
         }
     }

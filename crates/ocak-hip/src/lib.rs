@@ -692,6 +692,67 @@ mod tests {
     }
 
     #[test]
+    fn hip_qwen4_ple_fusions_match_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let qops = HipQwen4Ops::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(27183);
+        let (n, streams) = (2048usize, 4usize);
+        let ch = n * streams;
+        let mut mk = |len: usize| -> Vec<f32> { (0..len).map(|_| rng.f()).collect() };
+        let (x0, w0, x1, w1, val, wn) = (mk(ch), mk(ch), mk(ch), mk(ch), mk(n), mk(ch));
+        let (bx0, bw0, x1b, bw1, bval, bwn) = (
+            ctx.buffer_from_slice(&x0).unwrap(),
+            ctx.buffer_from_slice(&w0).unwrap(),
+            ctx.buffer_from_slice(&x1).unwrap(),
+            ctx.buffer_from_slice(&w1).unwrap(),
+            ctx.buffer_from_slice(&val).unwrap(),
+            ctx.buffer_from_slice(&wn).unwrap(),
+        );
+        let (y0r, y1r, gr, nr) = (
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+        );
+        let (y0s, y1s, gs, ns) = (
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+            ctx.alloc_buffer(ch * 4).unwrap(),
+        );
+        let eps = 1e-6f32;
+        qops.rms_norm_groups(&stream, &bx0, &bw0, &y0r, n as u32, streams as u32, eps).unwrap();
+        qops.rms_norm_groups(&stream, &x1b, &bw1, &y1r, n as u32, streams as u32, eps).unwrap();
+        qops.ple_gate(&stream, &y0r, &y1r, &bval, &gr, n as u32, streams as u32).unwrap();
+        qops.rms_norm_groups(&stream, &gr, &bwn, &nr, n as u32, streams as u32, eps).unwrap();
+        qops.rms_norm_groups2(&stream, &bx0, &bw0, &y0s, &x1b, &bw1, &y1s, n as u32, streams as u32, eps)
+            .unwrap();
+        qops.ple_gate_norm(&stream, &y0s, &y1s, &bval, &bwn, &gs, &ns, n as u32, streams as u32, eps)
+            .unwrap();
+        stream.synchronize().unwrap();
+        for (label, a, b) in [
+            ("keyn", &y0r, &y0s),
+            ("qn", &y1r, &y1s),
+            ("gated", &gr, &gs),
+            ("nrm", &nr, &ns),
+        ] {
+            let (mut va, mut vb) = (vec![0f32; ch], vec![0f32; ch]);
+            a.download(bytemuck::cast_slice_mut(&mut va)).unwrap();
+            b.download(bytemuck::cast_slice_mut(&mut vb)).unwrap();
+            for i in 0..ch {
+                assert_eq!(
+                    va[i].to_bits(),
+                    vb[i].to_bits(),
+                    "{label}[{i}]: unfused {} fused {}",
+                    va[i],
+                    vb[i]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn hip_dense_ops_match_cpu() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let ops = HipDenseOps::compile(&ctx).unwrap();

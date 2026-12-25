@@ -620,6 +620,8 @@ pub struct Qwen4HipExec {
     hc_inject: HipBuffer,
     // Batched prefill scratch (MAX_BATCH rows).
     bx: HipBuffer,
+    /// Split-K scratch for batched prefill matmuls (small-m matrices get extra parallelism).
+    split_buf: HipBuffer,
     /// Q8 / beta-alpha batch scratch for the device GDN loop (`BATCH_MAX * 2*vh` floats).
     ba_batch: HipBuffer,
     /// Per full-attention layer: device f32 KV cache and Q/K norm weights.
@@ -1420,6 +1422,7 @@ impl Qwen4HipExec {
         let bxq = ctx.alloc_buffer(BATCH_MAX * ch).map_err(map_e)?;
         let bxsc = ctx.alloc_buffer(BATCH_MAX * (ch / 32) * 16).map_err(map_e)?;
         let by = ctx.alloc_buffer(BATCH_MAX * xn_rows * 4).map_err(map_e)?;
+        let split_buf = mk_f32(2 * 1024 * 1024)?;
         // Device-resident batched prefill scratch (allocated before the expert budget, ~14.25 MiB).
         let max_hc_up_k = layers
             .iter()
@@ -1980,6 +1983,7 @@ impl Qwen4HipExec {
             ple_host_hist_dirty: false,
             hc_inject,
             bx,
+            split_buf,
             ba_batch,
             kv_dev,
             kv_cap,
@@ -2745,16 +2749,32 @@ impl Qwen4HipExec {
         let st = &self.stream;
         let ch = (hc * n) as u32;
         self.qops
-            .rms_norm_groups(st, &self.ple_key_buf, l.ple_norm_key_dev.as_ref().unwrap(), &self.ple_keyn_buf, n as u32, hc as u32, self.eps)
+            .rms_norm_groups2(
+                st,
+                &self.ple_key_buf,
+                l.ple_norm_key_dev.as_ref().unwrap(),
+                &self.ple_keyn_buf,
+                &self.res_dev,
+                l.ple_norm_query_dev.as_ref().unwrap(),
+                &self.ple_qn_buf,
+                n as u32,
+                hc as u32,
+                self.eps,
+            )
             .map_err(be)?;
         self.qops
-            .rms_norm_groups(st, &self.res_dev, l.ple_norm_query_dev.as_ref().unwrap(), &self.ple_qn_buf, n as u32, hc as u32, self.eps)
-            .map_err(be)?;
-        self.qops
-            .ple_gate(st, &self.ple_keyn_buf, &self.ple_qn_buf, &self.ple_val_buf, &self.ple_g_buf, n as u32, hc as u32)
-            .map_err(be)?;
-        self.qops
-            .rms_norm_groups(st, &self.ple_g_buf, l.ple_norm_conv_dev.as_ref().unwrap(), &self.ple_nrm_buf, n as u32, hc as u32, self.eps)
+            .ple_gate_norm(
+                st,
+                &self.ple_keyn_buf,
+                &self.ple_qn_buf,
+                &self.ple_val_buf,
+                l.ple_norm_conv_dev.as_ref().unwrap(),
+                &self.ple_g_buf,
+                &self.ple_nrm_buf,
+                n as u32,
+                hc as u32,
+                self.eps,
+            )
             .map_err(be)?;
         let (kern, dil) = self.ple_hash.as_ref().map_or((0, 0), |h| (h.conv_kernel, h.ngram));
         self.qops
@@ -2984,14 +3004,41 @@ impl Qwen4HipExec {
     }
 
     /// Batched matmul of `w` against the activation in `x_dev`/`bxq`/`bxsc` (n rows) into `y`.
+    /// Split-K is only enabled for full prefill chunks (`n >= 64`): small batches keep the exact
+    /// non-split accumulation used by short prompts and verify paths.
     fn gpu_mm_launch_from_x(&self, w: &HipMat, n: usize, x_dev: &HipBuffer, y: &HipBuffer) -> Result<(), EngineError> {
+        let split = (n >= 64).then_some(&self.split_buf);
         if w.ty.is_iq() {
             self.iq_kernels
-                .qmm_with_split(w.ty, &self.stream, &w.buf, &self.bxq, &self.bxsc, y, &self.iq_tbl, None, w.k, w.m, n as u32)
+                .qmm_with_split(
+                    w.ty,
+                    &self.stream,
+                    &w.buf,
+                    &self.bxq,
+                    &self.bxsc,
+                    y,
+                    &self.iq_tbl,
+                    split,
+                    w.k,
+                    w.m,
+                    n as u32,
+                )
                 .map_err(be)
         } else {
             self.kernels
-                .qmm_with_split(w.ty, &self.stream, &w.buf, x_dev, &self.bxq, &self.bxsc, y, None, w.k, w.m, n as u32)
+                .qmm_with_split(
+                    w.ty,
+                    &self.stream,
+                    &w.buf,
+                    x_dev,
+                    &self.bxq,
+                    &self.bxsc,
+                    y,
+                    split,
+                    w.k,
+                    w.m,
+                    n as u32,
+                )
                 .map_err(be)
         }
     }
@@ -3227,16 +3274,32 @@ impl Qwen4HipExec {
             self.mv_from_dev(val_w, &emb, &self.ple_val_buf)?;
             let st = &self.stream;
             self.qops
-                .rms_norm_groups(st, &self.ple_key_buf, l.ple_norm_key_dev.as_ref().unwrap(), &self.ple_keyn_buf, n_embd as u32, hc as u32, self.eps)
+                .rms_norm_groups2(
+                    st,
+                    &self.ple_key_buf,
+                    l.ple_norm_key_dev.as_ref().unwrap(),
+                    &self.ple_keyn_buf,
+                    &res,
+                    l.ple_norm_query_dev.as_ref().unwrap(),
+                    &self.ple_qn_buf,
+                    n_embd as u32,
+                    hc as u32,
+                    self.eps,
+                )
                 .map_err(be)?;
             self.qops
-                .rms_norm_groups(st, &res, l.ple_norm_query_dev.as_ref().unwrap(), &self.ple_qn_buf, n_embd as u32, hc as u32, self.eps)
-                .map_err(be)?;
-            self.qops
-                .ple_gate(st, &self.ple_keyn_buf, &self.ple_qn_buf, &self.ple_val_buf, &self.ple_g_buf, n_embd as u32, hc as u32)
-                .map_err(be)?;
-            self.qops
-                .rms_norm_groups(st, &self.ple_g_buf, l.ple_norm_conv_dev.as_ref().unwrap(), &self.ple_nrm_buf, n_embd as u32, hc as u32, self.eps)
+                .ple_gate_norm(
+                    st,
+                    &self.ple_keyn_buf,
+                    &self.ple_qn_buf,
+                    &self.ple_val_buf,
+                    l.ple_norm_conv_dev.as_ref().unwrap(),
+                    &self.ple_g_buf,
+                    &self.ple_nrm_buf,
+                    n_embd as u32,
+                    hc as u32,
+                    self.eps,
+                )
                 .map_err(be)?;
             self.qops
                 .ple_conv(st, l.ple_hist_dev.as_ref().unwrap(), &self.ple_nrm_buf, l.ple_conv_dev.as_ref().unwrap(), &self.ple_g_buf, &res, ch as u32, kern as u32, dil as u32)
@@ -4763,13 +4826,38 @@ impl Qwen4HipExec {
     /// Batched matmul of `w` against the activation already in `bx`/`bxq`/`bxsc` (`n` rows), writing `n`
     /// rows of `w.m` into `y`. No synchronization: the caller decides when to download.
     fn gpu_mm_launch(&self, w: &HipMat, n: usize, y: &HipBuffer) -> Result<(), EngineError> {
+        let split = (n >= 64).then_some(&self.split_buf);
         if w.ty.is_iq() {
             self.iq_kernels
-                .qmm_with_split(w.ty, &self.stream, &w.buf, &self.bxq, &self.bxsc, y, &self.iq_tbl, None, w.k, w.m, n as u32)
+                .qmm_with_split(
+                    w.ty,
+                    &self.stream,
+                    &w.buf,
+                    &self.bxq,
+                    &self.bxsc,
+                    y,
+                    &self.iq_tbl,
+                    split,
+                    w.k,
+                    w.m,
+                    n as u32,
+                )
                 .map_err(be)
         } else {
             self.kernels
-                .qmm_with_split(w.ty, &self.stream, &w.buf, &self.bx, &self.bxq, &self.bxsc, y, None, w.k, w.m, n as u32)
+                .qmm_with_split(
+                    w.ty,
+                    &self.stream,
+                    &w.buf,
+                    &self.bx,
+                    &self.bxq,
+                    &self.bxsc,
+                    y,
+                    split,
+                    w.k,
+                    w.m,
+                    n as u32,
+                )
                 .map_err(be)
         }
     }
