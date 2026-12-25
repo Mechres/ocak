@@ -1,0 +1,28 @@
+#version 460
+// In place on fused qkv rows [t][q | k | v]: RMSNorm of every query and key head, then rotary positions over the pairs
+// (i, i + hd / 2). One workgroup per head of q or k (x) and row (y).
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };  // [q norm | k norm]
+layout(push_constant) uniform PC { uint heads; uint hd; float eps; float theta; } pc;
+shared float Sum[32];
+void main() {
+    uint i0 = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.y * 3u * pc.heads * pc.hd + gl_WorkGroupID.x * pc.hd;
+    uint wb = gl_WorkGroupID.x >= pc.heads ? pc.hd : 0u;
+    float s = 0.0;
+    for (uint i = i0; i < pc.hd; i += 32u) s += x[base + i] * x[base + i];
+    Sum[i0] = s;
+    barrier();
+    s = 0.0;
+    for (uint i = 0u; i < 32u; ++i) s += Sum[i];
+    s = inversesqrt(s / float(pc.hd) + pc.eps);
+    uint h2 = pc.hd / 2u;
+    for (uint i = i0; i < h2; i += 32u) {
+        float r = float(gl_WorkGroupID.y) * pow(pc.theta, -float(2u * i) / float(pc.hd));
+        float a = x[base + i] * s * w[wb + i];
+        float b = x[base + i + h2] * s * w[wb + i + h2];
+        x[base + i] = a * cos(r) - b * sin(r);
+        x[base + i + h2] = a * sin(r) + b * cos(r);
+    }
+}

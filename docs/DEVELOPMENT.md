@@ -210,6 +210,11 @@ Decided against, or not possible here, with the reason:
   minutes of an audiobook 96% of the book's words with no gaps. GPU against CPU: `whisper::tests::gpu_matches_cpu` with
   `OCAK_TEST_WHISPER_MODEL`. Not done: translation to English, word timestamps, the text of the last window as context,
   and whisper.cpp's own `ggml-*.bin` files.
+- **Parakeet (`parakeet`)**: `parakeet.rs` (LSTM predictor, joint network and greedy TDT decoding, always on the CPU) and
+  `conformer.rs` (mel frames, strided convolutions and conformer blocks, CPU and Vulkan: `conv2d_s2.comp`,
+  `attention_rel.comp`, `conformer_conv.comp`). Pieces of 30 s cut in pauses: 20 to 60 s give the same accuracy, 120 s skipped
+  words. GPU against CPU: `parakeet::tests::gpu_matches_cpu` with `OCAK_TEST_PARAKEET_MODEL`. Only v3 Q8_0 was tested. The
+  rotary / SwiGLU / RMSNorm paths in `conformer.rs` are for Cohere Transcribe and have not run on a model yet.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are

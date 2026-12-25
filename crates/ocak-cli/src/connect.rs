@@ -51,7 +51,7 @@ fn is_chat(id: &str, arch: &str) -> bool {
     let lower = id.to_ascii_lowercase();
     !matches!(
         arch,
-        "dflash" | "qwen3a" | "whisper" | "clip" | "bert" | "nomic-bert" | "jina-bert-v2" | "t5encoder"
+        "dflash" | "qwen3a" | "whisper" | "parakeet" | "clip" | "bert" | "nomic-bert" | "jina-bert-v2" | "t5encoder"
     ) && !lower.contains("dflash")
         && !lower.starts_with("mtp-")
         && !lower.contains("embed")

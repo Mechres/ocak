@@ -739,6 +739,28 @@ impl Fft400Tables {
     }
 }
 
+/// Slaney mel filterbank for 16 kHz audio: `[n_mel][n_fft / 2 + 1]`.
+pub(crate) fn mel_filters(n_mel: usize, n_fft: usize) -> Vec<f32> {
+    let bins = n_fft / 2 + 1;
+    let mel_min = hz_to_mel_slaney(0.0);
+    let mel_max = hz_to_mel_slaney(8000.0);
+    let mel_pts: Vec<f64> = (0..n_mel + 2)
+        .map(|i| mel_to_hz_slaney(mel_min + (mel_max - mel_min) * i as f64 / (n_mel + 1) as f64))
+        .collect();
+    let mut fb = vec![0f32; n_mel * bins];
+    for m in 0..n_mel {
+        let (f_l, f_c, f_r) = (mel_pts[m], mel_pts[m + 1], mel_pts[m + 2]);
+        let enorm = 2.0 / (f_r - f_l);
+        for k in 0..bins {
+            let f = k as f64 * 16000.0 / n_fft as f64;
+            let lo = (f - f_l) / (f_c - f_l);
+            let hi = (f_r - f) / (f_r - f_c);
+            fb[m * bins + k] = (lo.min(hi).max(0.0) * enorm) as f32;
+        }
+    }
+    fb
+}
+
 /// Log10 mel spectrogram as Whisper computes it (25 ms Hann windows every 10 ms, Slaney mel bands): `[frames][n_mel]`.
 pub(crate) fn log_mel_frames(samples: &[f32], n_mel: usize) -> Vec<Vec<f32>> {
     const N_FFT: usize = 400;
@@ -765,26 +787,7 @@ pub(crate) fn log_mel_frames(samples: &[f32], n_mel: usize) -> Vec<Vec<f32>> {
         .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / N_FFT as f32).cos()))
         .collect();
 
-    // Slaney mel filterbank [n_mel, N_BINS]
-    let mel_min = hz_to_mel_slaney(0.0);
-    let mel_max = hz_to_mel_slaney(8000.0);
-    let mel_pts: Vec<f64> = (0..n_mel + 2)
-        .map(|i| mel_to_hz_slaney(mel_min + (mel_max - mel_min) * i as f64 / (n_mel + 1) as f64))
-        .collect();
-    let fft_freqs: Vec<f64> = (0..N_BINS).map(|k| k as f64 * 16000.0 / N_FFT as f64).collect();
-    let mut fb = vec![0f32; n_mel * N_BINS];
-    for m in 0..n_mel {
-        let (f_l, f_c, f_r) = (mel_pts[m], mel_pts[m + 1], mel_pts[m + 2]);
-        let enorm = 2.0 / (f_r - f_l);
-        for k in 0..N_BINS {
-            let f = fft_freqs[k];
-            let lo = (f - f_l) / (f_c - f_l);
-            let hi = (f_r - f) / (f_r - f_c);
-            let w = lo.min(hi).max(0.0) * enorm;
-            fb[m * N_BINS + k] = w as f32;
-        }
-    }
-
+    let fb = mel_filters(n_mel, N_FFT);
     let fft400 = Fft400Tables::get();
 
     let n_frames_full = if padded.len() >= N_FFT {
@@ -1074,7 +1077,7 @@ impl Qwen3AEncoder {
 
 /// Cuts a recording into pieces of at most `max` samples, each cut at the quietest tenth of a second in the last quarter
 /// of its piece, so that words stay whole.
-fn split_at_pauses(x: &[f32], max: usize) -> Vec<&[f32]> {
+pub(crate) fn split_at_pauses(x: &[f32], max: usize) -> Vec<&[f32]> {
     const STEP: usize = 1600;
     let mut out = Vec::new();
     let mut rest = x;
@@ -1171,15 +1174,20 @@ pub fn find_mmproj(model: &Path) -> Option<std::path::PathBuf> {
 pub enum AsrEngine {
     Qwen3(Box<Qwen3AsrEngine>),
     Whisper(Box<crate::whisper::WhisperEngine>),
+    Parakeet(Box<crate::parakeet::ParakeetEngine>),
 }
 
 impl AsrEngine {
-    /// `mmproj`: the audio projector, for models that have one. HIP runs Whisper on Vulkan, like the image encoders.
+    /// `mmproj`: the audio projector, for models that have one. HIP runs Whisper and Parakeet on Vulkan, like the image encoders.
     pub fn load(model: &Path, mmproj: Option<&Path>, backend: BackendKind) -> Result<Self, EngineError> {
         let g = GgufFile::open(model).map_err(|e| EngineError::Gguf(e.to_string()))?;
         if g.architecture() == Some("whisper") {
             let e = crate::whisper::WhisperEngine::load(model, backend != BackendKind::CpuAvx2)?;
             return Ok(Self::Whisper(Box::new(e)));
+        }
+        if g.architecture() == Some("parakeet") {
+            let e = crate::parakeet::ParakeetEngine::load(model, backend != BackendKind::CpuAvx2)?;
+            return Ok(Self::Parakeet(Box::new(e)));
         }
         let mmproj = mmproj.ok_or_else(|| EngineError::Unsupported("this speech model needs its mmproj file".into()))?;
         Ok(Self::Qwen3(Box::new(Qwen3AsrEngine::load_with_backend(model, mmproj, backend)?)))
@@ -1189,6 +1197,7 @@ impl AsrEngine {
         match self {
             Self::Qwen3(e) => e.decoder.backend_name().to_string(),
             Self::Whisper(e) => e.backend_name().to_string(),
+            Self::Parakeet(e) => e.backend_name().to_string(),
         }
     }
 
@@ -1196,6 +1205,7 @@ impl AsrEngine {
     pub fn transcribe(&mut self, samples: &[f32], language: Option<&str>) -> Result<Transcript, EngineError> {
         match self {
             Self::Whisper(e) => e.transcribe(samples, language),
+            Self::Parakeet(e) => e.transcribe(samples),
             Self::Qwen3(e) => {
                 let mut out = Transcript {
                     duration: samples.len() as f32 / 16000.0,

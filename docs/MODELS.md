@@ -1,6 +1,6 @@
 # Supported models
 
-The 37 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
+The 39 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
 notes on its features, backends and limits. The short list is in the [README](../README.md#supported-models); speeds are in
 [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -39,5 +39,6 @@ notes on its features, backends and limits. The short list is in the [README](..
 | `inkling2_loop` | Inkling-2-Mini (26.4B) | looped 128-expert MoE, NVFP4 |
 | `qwen3a` + `qwen3vl` | Qwen3-ASR-1.7B | speech to text (`/v1/audio/transcriptions`, `ocak asr`); audio encoder on Vulkan or the CPU |
 | `whisper` | OpenAI Whisper, all sizes: tiny to large-v3 and large-v3-turbo, also the English-only ones (GGUFs with `stt.whisper.*` metadata, e.g. `handy-computer/whisper-large-v3-turbo-gguf`) | speech to text in about 100 languages with timestamps; one file, no projector; Vulkan and CPU |
+| `parakeet` | NVIDIA Parakeet TDT (GGUFs with `stt.parakeet.*` metadata, e.g. `parakeet-tdt-0.6b-v3`; made for v3) | speech to text in 25 European languages (no Turkish) with timestamps; finds the language itself and does not report it; the fastest speech model here; one file, no projector; Vulkan and CPU. CTC, RNN-T and streaming variants are refused |
 
 Other architectures can be served through a managed `llama-server` bridge.

@@ -1894,6 +1894,107 @@ impl<'a> Recorder<'a> {
     pub fn bias_act(&mut self, y: &Buffer, y_off: u64, bias: &Buffer, n: u32, m: u32, gelu: bool) {
         self.bias_act_mode(y, y_off, bias, n, m, gelu as u32);
     }
+
+    /// Conformer convolution over a GLU's input `gl` (`[n][2d]`): depthwise kernel `w` (`[d][taps]`, centred), bias, SiLU.
+    pub fn conformer_conv(&mut self, gl: &Buffer, w: &Buffer, bias: &Buffer, out: &Buffer, n: u32, d: u32, taps: u32) {
+        let pc = [n, d, taps];
+        let (gx, gy) = groups_1d(n * d, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.conformer_conv,
+            &[gl.buf, w.buf, bias.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
+            1,
+        );
+    }
+
+    /// A 3x3 convolution with stride 2 and padding 1 over `x` = `[h][w][c_in]`: depthwise, or `c_in` 1 for all `ch` outputs.
+    /// `act` (1 ReLU, 2 SiLU, 0 none) with the bias `bin` applies to the input. `k` = `[ch][3][3]`, `b` the output bias.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_s2(
+        &mut self,
+        x: &Buffer,
+        bin: &Buffer,
+        out: &Buffer,
+        k: &Buffer,
+        b: &Buffer,
+        h: u32,
+        w: u32,
+        ch: u32,
+        c_in: u32,
+        act: u32,
+    ) {
+        let pc = [h, w, ch, c_in, act];
+        let (gx, gy) = groups_1d(h.div_ceil(2) * w.div_ceil(2) * ch, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.conv2d_s2,
+            &[x.buf, bin.buf, out.buf, k.buf, b.buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
+            1,
+        );
+    }
+
+    /// `act(x + bin)` of `[h][w][ch]`, stored as `[h][ch][w]`.
+    pub fn conv2d_flat(&mut self, x: &Buffer, bin: &Buffer, out: &Buffer, h: u32, w: u32, ch: u32, act: u32) {
+        let pc = [h, w, ch, ch, act];
+        let (gx, gy) = groups_1d(h * w * ch, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.conv2d_flat,
+            &[x.buf, bin.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
+            1,
+        );
+    }
+
+    /// RMSNorm of the query and key heads of fused qkv rows (`w` = `[q norm | k norm]`), then rotary positions, in place.
+    pub fn qk_norm_rope(&mut self, qkv: &Buffer, w: &Buffer, n: u32, heads: u32, head_dim: u32, eps: f32, theta: f32) {
+        assert!(head_dim.is_multiple_of(2));
+        let pc = [heads, head_dim, eps.to_bits(), theta.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.qk_norm_rope,
+            &[qkv.buf, w.buf],
+            bytemuck::cast_slice(&pc),
+            2 * heads,
+            n,
+            1,
+        );
+    }
+
+    /// Head widths of `attention_bidir_wide` / `attention_rel`.
+    pub const WIDE_HEADS: [u32; 2] = [128, 160];
+    pub const REL_HEADS: [u32; 1] = [128];
+
+    /// Bidirectional attention over fused qkv rows `[n][q | k | v]` for heads of 128 or 160 channels.
+    pub fn attention_bidir_wide(&mut self, qkv: &Buffer, out: &Buffer, n: u32, heads: u32, head_dim: u32, scale: f32) {
+        let pipe = match head_dim {
+            128 => &self.ctx.pipelines.attention_bidir_128,
+            160 => &self.ctx.pipelines.attention_bidir_160,
+            _ => panic!("attention_bidir_wide: unsupported head_dim {head_dim}"),
+        };
+        let pc = [n, heads * head_dim, scale.to_bits()];
+        self.dispatch_raw(pipe, &[qkv.buf, out.buf], bytemuck::cast_slice(&pc), heads, n.div_ceil(16), 1);
+    }
+
+    /// The same with relative positions: `p` = projected positions `n - 1` down to `1 - n` (`[2n - 1][d]`), `uv` =
+    /// `[content bias | position bias]`. Heads of 128 channels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_rel(&mut self, qkv: &Buffer, p: &Buffer, uv: &Buffer, out: &Buffer, n: u32, heads: u32, head_dim: u32, scale: f32) {
+        assert!(Self::REL_HEADS.contains(&head_dim));
+        let pc = [n, heads * head_dim, scale.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.attention_rel_128,
+            &[qkv.buf, out.buf, p.buf, uv.buf],
+            bytemuck::cast_slice(&pc),
+            heads,
+            n.div_ceil(16),
+            1,
+        );
+    }
     /// `bias_act` with the activation by number: 0 none, 1 tanh GELU, 2 erf GELU.
     pub fn bias_act_mode(&mut self, y: &Buffer, y_off: u64, bias: &Buffer, n: u32, m: u32, act: u32) {
         let pc = [off_u32(y_off), n, m, act];

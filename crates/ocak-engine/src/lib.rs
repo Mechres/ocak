@@ -6,6 +6,7 @@ pub mod audio_gemma;
 #[cfg(feature = "vulkan")]
 pub mod audio_gemma_vk;
 pub mod config;
+mod conformer;
 pub mod cpu_exec;
 pub mod delta_mla_exec;
 #[cfg(feature = "vulkan")]
@@ -35,6 +36,7 @@ pub mod nemochonk_vk;
 pub mod nemotron_h_exec;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_h_vk;
+pub mod parakeet;
 pub mod qwen4_exec;
 #[cfg(feature = "hip")]
 pub mod qwen4_hip;

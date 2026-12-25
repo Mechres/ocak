@@ -22,7 +22,7 @@ pub struct CatalogEntry {
 
 /// Architectures that only turn speech into text. They run from one file and cannot chat.
 pub fn is_speech_arch(arch: &str) -> bool {
-    arch == "whisper"
+    matches!(arch, "whisper" | "parakeet")
 }
 
 /// Whether a model is for speech to text: by its architecture, or by the word `asr` in its name (Qwen3-ASR's decoder has

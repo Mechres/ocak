@@ -3684,6 +3684,60 @@ fn vk_attention_one_matches_cpu() {
     }
 }
 
+/// Wide bidirectional heads, with and without relative positions.
+#[test]
+fn vk_attention_wide_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(78);
+    for (n, heads, hd, rel) in [
+        (1usize, 2usize, 128usize, true),
+        (17, 2, 128, true),
+        (130, 3, 128, true),
+        (70, 2, 128, false),
+        (65, 2, 160, false),
+    ] {
+        let d = heads * hd;
+        let mut rand = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.f()).collect() };
+        let (qkv, p, uv) = (rand(3 * n * d), rand((2 * n - 1) * d), rand(2 * d));
+        let up = |x: &[f32]| c.create_device_buffer_from_slice(bytemuck::cast_slice(x)).unwrap();
+        let (bq, bp, bu, bo) = (up(&qkv), up(&p), up(&uv), up(&vec![0f32; n * d]));
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut rec = c.begin();
+        if rel {
+            rec.attention_rel(&bq, &bp, &bu, &bo, n as u32, heads as u32, hd as u32, scale);
+        } else {
+            rec.attention_bidir_wide(&bq, &bo, n as u32, heads as u32, hd as u32, scale);
+        }
+        let mut got = vec![0f32; n * d];
+        rec.finish_and_read(&mut [(&bo, 0, bytemuck::cast_slice_mut(&mut got))]).unwrap();
+        for t in 0..n {
+            for h in 0..heads {
+                let w: Vec<f32> = (0..n)
+                    .map(|s| {
+                        let mut x = 0f32;
+                        for i in h * hd..(h + 1) * hd {
+                            let q = qkv[t * 3 * d + i];
+                            let k = qkv[s * 3 * d + d + i];
+                            x += if rel {
+                                (q + uv[i]) * k + (q + uv[d + i]) * p[(n - 1 - t + s) * d + i]
+                            } else {
+                                q * k
+                            };
+                        }
+                        (x * scale).exp()
+                    })
+                    .collect();
+                let l: f32 = w.iter().sum();
+                for i in h * hd..(h + 1) * hd {
+                    let want = (0..n).map(|s| w[s] * qkv[s * 3 * d + 2 * d + i]).sum::<f32>() / l;
+                    let g = got[t * d + i];
+                    assert!((g - want).abs() < 2e-4, "n {n} row {t} channel {i} rel {rel}: {g} vs {want}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn vk_dflash_attn_matches_cpu() {
     let c = ctx();

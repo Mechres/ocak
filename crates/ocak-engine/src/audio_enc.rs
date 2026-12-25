@@ -49,6 +49,11 @@ impl Norm {
 /// Loads a linear layer and checks its shape (`k` inputs, `m` outputs).
 pub(crate) fn lin(g: &GgufFile, base: &str, k: usize, m: usize) -> Result<Lin, EngineError> {
     let l = Lin::load(g, base, false)?;
+    check_lin(g, &l, base, k, m)?;
+    Ok(l)
+}
+
+pub(crate) fn check_lin(g: &GgufFile, l: &Lin, base: &str, k: usize, m: usize) -> Result<(), EngineError> {
     l.check(base, k, Some(m))?;
     if let LinW::Gguf(t) = &l.w {
         if t.row_bytes() * m > g.tensor_data(t).len() || !ocak_cpu::gemv::supported(t.ty) {
@@ -57,7 +62,7 @@ pub(crate) fn lin(g: &GgufFile, base: &str, k: usize, m: usize) -> Result<Lin, E
             )));
         }
     }
-    Ok(l)
+    Ok(())
 }
 
 /// `Lin::apply` with the CPU's integer kernels: several times faster on quantized weights, at 8-bit activations.
@@ -214,7 +219,7 @@ unsafe fn exp_scaled_avx2(x: &mut [f32], scale: f32) -> f32 {
     exp_scaled_impl(x, scale)
 }
 
-fn has_avx2() -> bool {
+pub(crate) fn has_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
@@ -236,7 +241,7 @@ fn combine(avx2: bool, ws: &[f32], rows: &[f32], out: &mut [f32; W]) {
     combine_impl(ws, rows, out)
 }
 
-fn exp_scaled(avx2: bool, x: &mut [f32], scale: f32) -> f32 {
+pub(crate) fn exp_scaled(avx2: bool, x: &mut [f32], scale: f32) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if avx2 {
         // Safety: as above.

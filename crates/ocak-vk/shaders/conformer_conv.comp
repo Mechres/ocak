@@ -1,0 +1,25 @@
+#version 460
+// Conformer convolution (Parakeet, Cohere Transcribe): out[t][c] = silu(bias[c] + sum_{j < taps} u(t + j - taps / 2, c) *
+// w[c * taps + j]) with u(t, c) = gl[t][c] * sigmoid(gl[t][d + c]) and u = 0 outside the recording. The batch norm is
+// folded into w and bias.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer G { float gl[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) readonly buffer B { float b[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; uint d; uint taps; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u);
+    if (i >= pc.n * pc.d) return;
+    uint t = i / pc.d;
+    uint c = i % pc.d;
+    float s = b[c];
+    for (uint j = 0u; j < pc.taps; ++j) {
+        int r = int(t + j) - int(pc.taps / 2u);
+        if (r >= 0 && r < int(pc.n)) {
+            uint g = uint(r) * 2u * pc.d + c;
+            s += gl[g] / (1.0 + exp(-gl[g + pc.d])) * w[c * pc.taps + j];
+        }
+    }
+    o[i] = s / (1.0 + exp(-s));
+}
