@@ -863,11 +863,15 @@ impl NativeEngine {
         static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let solo = *SOLO.get_or_init(|| !matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("0" | "false")));
         // A draft model or a DFlash drafter also lives on the single-request path (they only exist in `generate`).
-        #[cfg(feature = "vulkan")]
-        let drafter = self.draft.is_some() || self.dflash.is_some();
-        #[cfg(not(feature = "vulkan"))]
-        let drafter = self.draft.is_some();
+        let drafter = self.draft.is_some() || self.has_dflash();
         (self.cfg.is_hybrid || drafter) && solo
+    }
+
+    fn has_dflash(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        return self.dflash.is_some();
+        #[cfg(not(feature = "vulkan"))]
+        false
     }
 
     pub fn backend_name(&self) -> &str {
