@@ -3,7 +3,7 @@
 //!
 //! `cargo test --release -p ocak-engine --test hostile_models -- --ignored` corrupts it `OCAK_FUZZ_ITERS` times from
 //! `OCAK_FUZZ_SEED` on; the seed is printed before each file, so the last one names a crash.
-use ocak_engine::engine::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+use ocak_engine::engine::{BackendKind, EngineOptions, FinishReason, GenRequest, Generated, NativeEngine};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[derive(Clone, Debug)]
@@ -410,6 +410,55 @@ fn tuned_models_run() {
     }
     let e = run(&m.bytes(), "ab<|extra|>", BackendKind::CpuAvx2).unwrap_err();
     assert!(e.contains("<|extra|>") && e.starts_with("generate:"), "{e}");
+}
+
+/// The tiny model and a greedy request as `ocakd` passes one without `max_tokens`. The model never ends its reply by
+/// itself: the end token's logit is always 0, below that of some other token.
+fn lone_request(backend: BackendKind) -> (NativeEngine, GenRequest) {
+    let mut m = Model::tiny();
+    let head = m.tensors.iter_mut().find(|t| t.name == "output.weight").unwrap();
+    head.data[2 * N_EMBD as usize..3 * N_EMBD as usize].fill(0.0);
+    let p = std::env::temp_dir().join(format!("ocak-lone-{}-{backend:?}.gguf", std::process::id()));
+    std::fs::write(&p, m.bytes()).unwrap();
+    let opts = EngineOptions {
+        backend,
+        max_ctx: 128,
+        kv_pages: 16,
+    };
+    let mut e = NativeEngine::load(&p, opts).unwrap();
+    std::fs::remove_file(&p).ok();
+    e.set_prompt_lookup(true);
+    let req = GenRequest {
+        prompt: "abc".into(),
+        max_tokens: usize::MAX,
+        parse_special: true,
+        sampler: ocak_engine::SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    (e, req)
+}
+
+/// With context shifting, a model that repeats itself would answer such a request forever.
+#[test]
+fn server_reply_ends_with_the_context() {
+    let (mut e, req) = lone_request(BackendKind::CpuAvx2);
+    let mut n = 0;
+    let on_chunk = |_: u32, _: &str| {
+        n += 1;
+        n < 400
+    };
+    let Generated::Done(r) = e.generate_yielding(&req, on_chunk, &|| false).unwrap() else {
+        panic!("moved to a slot");
+    };
+    assert_eq!(r.finish_reason, FinishReason::Length, "{} tokens", r.tokens.len());
 }
 
 /// Tensors of other sizes than the metadata says must not make the GPU read past a buffer. A matrix brings its own row

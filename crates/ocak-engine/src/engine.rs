@@ -2023,7 +2023,9 @@ impl NativeEngine {
             }
             if tokens.len() >= self.max_ctx {
                 let shift_on = std::env::var("OCAK_CONTEXT_SHIFT").map(|v| v != "0").unwrap_or(true);
-                if !shift_on || self.cfg.is_hybrid || has_images || self.max_ctx < 64 {
+                // A server reply ends where a slot would end it, except with a drafter of its own.
+                let as_slot = yield_now.is_some() && self.draft.is_none() && !self.has_dflash();
+                if !shift_on || as_slot || self.cfg.is_hybrid || has_images || self.max_ctx < 64 {
                     break;
                 }
                 // Context shifting: keep the head (system prompt / BOS) plus the most recent ~3/4 of
