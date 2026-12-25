@@ -390,7 +390,7 @@ impl BatchCoordinator {
             // moves to a slot as soon as another one arrives.
             let hybrid = active.engine.cfg.is_hybrid;
             let hand_over = active.engine.can_hand_over() && !Self::always_solo();
-            let alone = active.engine.slots_only_when_concurrent()
+            let alone = active.engine.slots_only_when_concurrent(&first_job.greq)
                 && ((hand_over && active.engine.solo_after_overlap()) || !self.recent_overlap())
                 && !self.waiting(&target_model, false);
             let mut live: Vec<LiveJob> = Vec::new();

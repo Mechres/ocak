@@ -855,16 +855,23 @@ impl NativeEngine {
         !self.cfg.is_hybrid || self.exec.supports_hybrid_slots()
     }
     /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
-    /// slots when requests are actually concurrent.
+    /// slots when requests are actually concurrent. So do dense ones if `req` can use drafts.
     ///
     /// When another request arrives, the running one moves to a slot between two tokens (`generate_yielding`).
     /// `OCAK_HYBRID_SOLO=0` sends every request through the slot path instead (no MTP / prompt lookup).
-    pub fn slots_only_when_concurrent(&self) -> bool {
+    pub fn slots_only_when_concurrent(&self, req: &GenRequest) -> bool {
         static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let solo = *SOLO.get_or_init(|| !matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("0" | "false")));
         // A draft model or a DFlash drafter also lives on the single-request path (they only exist in `generate`).
         let drafter = self.draft.is_some() || self.has_dflash();
-        (self.cfg.is_hybrid || drafter) && solo
+        // So does prompt lookup. An image request would not move to a slot from there.
+        let lookup = self.prompt_lookup
+            && self.verify_cap > 0
+            && !req.json_mode
+            && req.thinking.is_none()
+            && req.logprobs.is_none()
+            && req.images.is_empty();
+        (self.cfg.is_hybrid || drafter || lookup) && solo
     }
 
     fn has_dflash(&self) -> bool {
@@ -1338,11 +1345,11 @@ impl NativeEngine {
     /// Whether a slot that runs alone again is better off on the single-request path: where drafts (an MTP head of its
     /// own file, a draft model, prompt lookup) exist only there. Qwen4 slots draft themselves; DFlash needs every row.
     pub fn can_resume_solo(&self, slot: &ActiveSlot, req: &GenRequest) -> bool {
-        self.slots_only_when_concurrent()
+        self.slots_only_when_concurrent(req)
             && self.can_hand_over()
             && !self.native_mtp
             && !self.hybrid_pending
-            && (self.cfg.is_hybrid || self.draft.is_some())
+            && (self.cfg.is_hybrid || !self.has_dflash())
             && (self.solo_mtp_ok(req, false) || self.draft.is_some() || self.prompt_lookup || self.exec.self_drafts() > 0)
             && self.verify_cap > 0
             && !slot.done

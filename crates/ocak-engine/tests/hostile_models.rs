@@ -461,6 +461,21 @@ fn server_reply_ends_with_the_context() {
     assert_eq!(r.finish_reason, FinishReason::Length, "{} tokens", r.tokens.len());
 }
 
+/// Prompt lookup exists only on the single-request path.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn lone_dense_request_runs_where_it_can_draft() {
+    let (mut e, req) = lone_request(BackendKind::Vulkan);
+    assert!(e.slots_only_when_concurrent(&req));
+    let json = GenRequest {
+        json_mode: true,
+        ..req.clone()
+    };
+    assert!(!e.slots_only_when_concurrent(&json), "JSON is not drafted");
+    e.set_prompt_lookup(false);
+    assert!(!e.slots_only_when_concurrent(&req), "prompt lookup is off");
+}
+
 /// Tensors of other sizes than the metadata says must not make the GPU read past a buffer. A matrix brings its own row
 /// count, so a short one only gives a wrong answer; what cannot fit is refused before it is submitted.
 #[test]
