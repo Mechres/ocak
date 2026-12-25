@@ -417,7 +417,8 @@ impl<'a> Recorder<'a> {
         };
         let n = batch as u64 * k as u64;
         let q8 = self.ctx.q8_scratch;
-        let bn = if self.ctx.use_tn16 && !matches!(ty, WType::Q4K | WType::Q5K | WType::Q2K) {
+        // Formats with a block minimum keep the smaller tile (`HAS_MIN` in qmm_q8.comp).
+        let bn = if self.ctx.use_tn16 && !matches!(ty, WType::Q4K | WType::Q5K | WType::Q2K | WType::Q5_1) {
             QMMQ_BN
         } else {
             QMMT_BN
