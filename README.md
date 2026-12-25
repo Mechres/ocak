@@ -1,260 +1,55 @@
-# Ocak
+# Ocak — Qwen4 HIP
 
-**Ocak** (Turkish: *hearth, forge*) is an LLM inference engine and API server written from
-scratch in Rust. It runs GGUF models on the GPU through its own **Vulkan compute** kernels — no
-CUDA, ROCm or llama.cpp needed to build or run — with an optional **HIP** backend and an x86-64
-CPU fallback. It serves OpenAI- and Anthropic-compatible APIs, so tools like the OpenAI SDKs,
-Open WebUI or Claude Code can use local models directly.
+Native **HIP (ROCm)** execution path for **Qwen4-35B-A3B**, a Mixture-of-Experts LLM, in the
+[Ocak](https://github.com/Mechres/ocak) inference engine.
 
-It is developed on, and tuned for, a consumer AMD desktop (Ryzen 5 5600, Radeon RX 6700 XT
-12 GB, Linux / Mesa RADV), and has also been verified on AMD RDNA2/3/4 (RX 6900 XT 16 GB,
-RX 7600 XT 16 GB, RX 9060 XT 16 GB), Intel Iris Xe (Linux / Mesa ANV), and NVIDIA (RTX 3080 Ti,
-RTX 5060) on Linux and Windows 11. It runs models from 1.7B to 95B parameters, including
-Mixture-of-Experts models larger than the card's VRAM.
+This project lives on the `qwen4-hip` branch of the `sdav142-arch/ocak-hip` fork and is developed
+for a consumer 12 GB AMD card: **Radeon RX 6700 XT** (`gfx1031`, built as `gfx1030` via
+`HSA_OVERRIDE_GFX_VERSION=10.3.0`), using the `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` model. The goal is
+to make Qwen4-35B-A3B prefill and decode fast and correct on native HIP while keeping the model's
+VRAM footprint inside the 12 GB budget.
 
-## Qwen4 HIP branch
+## Progress on this project
 
-The `qwen4-hip` branch in `sdav142-arch/ocak-hip` carries the local native-HIP path for Qwen4-35B-A3B on top of upstream `master`:
+- `c7945a9` — **Qwen4 HIP baseline**: HIP executor with 3-tier expert placement (VRAM / pinned GTT /
+  host), VRAM LRU expert cache, Split-K attention, batched GDN for chunks >= 16, device
+  GDN/attention/HC/residual pipeline, hipGraph capture of layers 2..40, IQ2 Q8 MoE kernels, and
+  HIP audit telemetry.
+- `863cc41` — **Chunkwise GDN prefill (default)**: 16-token WY-solve chunk kernel for `n >= 256`,
+  step path for `n >= 16` and per-token below that; `hip_deltanet_chunk_matches_step` unit test.
+- `eac00f4` — **Merge upstream `master` (`8f2f86c`)**: keeps the local Qwen4 HIP executor while
+  taking upstream HIP-to-Vulkan fallback, `HipQwen4Ops`, and Windows GPU library path handling.
+- `5557a85` — **Device PLE**: PLE projections, norms, gate, conv and history run on GPU while the
+  n-gram table stays host-mmap; lazy host/device history sync and verify rollback snapshots.
+- `b41dff2` — **Stage 1: device-resident batched prefill**: 8..256-token text prefill runs entirely
+  on the stream with batched HC kernels and on-device PLE/GDN/attention/FFN, one upload/sync and one
+  download; the old host path remains the fallback via `OCAK_QWEN4_BATCH_DEV=0`; stale host indexer
+  guard; missing chunk-GDN gated norm and `deltanet_chunk_f32` log-decay NaN fix.
+- `712c150` — **README**: documents the `qwen4-hip` branch commits.
+- `e4cb1c0` — **Stage 2A + Stage 2B + DeltaNet race fix**:
+  - **Stage 2A**: grouped `sdot4` Q8 kernels for IQ2_XXS / IQ2_XS / IQ2_S in
+    `crates/ocak-hip/src/moe_ops.rs` (`qmmg_iq2_xxs`, `qmmg_iq2_xs`, `qmmg_iq2_s`), replacing
+    generic f32 fallback `qmm_grouped_any` for those types (IQ1_M remains on the generic fallback).
+  - **Stage 2B**: double-buffered GTT-to-VRAM staging of whole routed-expert layers on a dedicated
+    copy stream, using a shared 660 MiB arena (`2 x 330 MiB` sets) aliased with the decode expert
+    cache; GTT layers are sorted in FFN processing order, the copy stream is synchronized at chunk
+    end, and staged layers' cache state is invalidated before the next decode. The placement/budget
+    keeps the default 26 VRAM / 14 GTT / 0 CPU layer split.
+  - **Bug 2 fix**: `deltanet_chunk_f32` inverted `(I + L)` in place while other clusters were still
+    reading `L` from the same shared-memory row, causing nondeterministic results for `n >= 256`.
+    The inverse now writes to a separate `sTinv` shared array, and the delta solve reads from it.
 
-- `c7945a9` — **Qwen4 HIP baseline**: HIP executor with 3-tier expert placement (VRAM / pinned GTT / host), VRAM LRU expert cache, Split-K attention, batched GDN for chunks >= 16, device GDN/attention/HC/residual pipeline, hipGraph capture of layers 2..40, IQ2 Q8 MoE kernels, and HIP audit telemetry.
-- `863cc41` — **Chunkwise GDN prefill (default)**: 16-token WY-solve chunk kernel for `n >= 256`, step path for `n >= 16` and per-token below that; `hip_deltanet_chunk_matches_step` unit test.
-- `eac00f4` — **Merge upstream `master` (`8f2f86c`)**: keeps the local Qwen4 HIP executor while taking upstream HIP-to-Vulkan fallback, `HipQwen4Ops`, and Windows GPU library path handling.
-- `5557a85` — **Device PLE**: PLE projections, norms, gate, conv and history run on GPU while the n-gram table stays host-mmap; lazy host/device history sync and verify rollback snapshots.
-- `b41dff2` — **Stage 1 device-resident batched prefill**: 8..256-token text prefill runs entirely on the stream with batched HC kernels and on-device PLE/GDN/attention/FFN, one upload/sync and one download; the old host path remains the fallback via `OCAK_QWEN4_BATCH_DEV=0`; stale host indexer guard; missing chunk-GDN gated norm and `deltanet_chunk_f32` log-decay NaN fix.
+## Current verification status
 
-Verified on an RX 6700 XT with the local `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` model: `qwen4_hip_parity` parity OK, `qwen4_hip_mtp_check` maxdiff `0.0000` / MTP check OK, and `ocak bench --prompt-tokens 512 --decode-tokens 128` reached ~359 tok/s prefill and ~29 tok/s decode (MTP 74/74; run-to-run GPU variance).
+Verified sequentially on RX 6700 XT:
 
-## Demo
-
-*`Qwen4-35B-A3B` (`UD-IQ4_XS`, 29.8 GiB) running live in Ocak's built-in Web UI on a 12 GB RX 6700 XT (~71 tok/s with lossless native MTP, Markdown tables, offline MathML LaTeX, and live GPU telemetry):*
-
-https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
-
-## Highlights
-
-- **Qwen4-35B-A3B on a 12 GB GPU.** Runs the 30–33 GiB MoE model out of the box with zero manual
-  layer tuning: **~78–84 tok/s decode** (`UD-IQ4_XS`, lossless native MTP), **784–948 tok/s prefill**,
-  and up to **531k tokens of Q8 KV context** on an RX 6700 XT 12 GB (automatic VRAM expert
-  budgeting, VRAM expert caches, GPU PLE, raw indexer keys in GTT, image input, prefix reuse) —
-  and **880–960 tok/s prefill** on an RX 7600 XT 16 GB (Windows 11).
-- **Own GPU kernels.** 130+ GLSL compute shaders (int8 dot-product matmuls, flash attention,
-  split-K decode attention, fused norms, MoE dispatch) driven through raw Vulkan (`ash`). One
-  GPU submit per generated token.
-- **Wide model support.** 32 architectures: dense, mixture-of-experts, hybrid (Gated DeltaNet, Mamba2, short convolutions) and
-  looped models, with image, audio and speech input ([list](#supported-models)). 24 weight formats on the GPU, from `F32`
-  down to 1.58-bit `PTQ1_0` and `MXFP4`.
-- **Speculative decoding.** Native NextN MTP draft heads, DFlash / DFlash-2 block-diffusion drafters (Muse Glimmer, LFM3 1.7B), and lossless prompt-lookup (including adaptive `3–7`-token drafting on pure-attention models and lossless Mamba-2 state rollback on Nemotron-H / Cascade-3 / Bolt), all verified to be lossless (greedy output is identical with speculation on and off, and sampled DFlash-2 uses exact rejection sampling).
-- **Long contexts on a 12 GB card.** Paged 8-bit, Hadamard-rotated 4-bit (`OCAK_KV_QUANT=hq4` / `hk8v4`, `-44%` / `-22%` KV VRAM with `2.5–3.0×` lower KL than plain `q4`), and ultra-compact Hadamard 4-bit K / 2-bit V (`OCAK_KV_QUANT=hk4v2`, `-56%` KV VRAM / `2.25×` smaller than `q8`, `4×` smaller than FP16) KV cache on both Vulkan and HIP, radix-tree prefix reuse, mid-generation context shifting (`OCAK_CONTEXT_SHIFT`), optional KV
-  in system RAM, and MoE experts spilled to host memory with automatic VRAM budgeting. Gemma 3/4
-  sliding-window layers use a small per-sequence ring instead of a full-context pool (Gemma 4 12B
-  runs 31k+ tokens on 12 GB; `OCAK_SWA_POOL=0` disables it), and Qwen4-35B-A3B reaches up to
-  531k tokens (Q8 KV) on 12 GB with raw indexer keys in GTT.
-- **API server.** OpenAI chat / completions / embeddings / audio, Anthropic Messages (with prompt-cache usage reporting: `cache_read_input_tokens` / `cache_creation_input_tokens` and OpenAI `prompt_tokens_details.cached_tokens`), streaming, document attachments
-  (PDF, Office, OpenDocument, EPUB, RTF, HTML, text), tool calling (incl. forced `tool_choice`), JSON mode, reasoning budgets, continuous batching of
-  up to 8 requests, Prometheus metrics, a web dashboard and a terminal monitor.
-- **Web UI.** Chat with streaming, image / audio / document attachments and a microphone, a model menu, per-model
-  sampling settings, a live GPU dashboard, and a Download page for GGUF models from Hugging Face.
-- **Power aware.** Unloads idle models and releases the GPU (RX 6700 XT back to ~29 W idle),
-  reloading in a few hundred milliseconds on the next request.
-
-## Supported models
-
-**32 model architectures run natively**, from 0.6B models for old laptops to a 95B mixture-of-experts on a 12 GB card with 32 GB of RAM:
-
-| | Models |
-| :--- | :--- |
-| **Qwen** | Qwen4 35B 🖼️ · Qwen3.8 27B · Qwen3.5 (4B, 35B, 122B) · Qwen3 (0.6B-32B, 30B-A3B) · Qwen3-VL 🖼️ · Qwen3-ASR 🎤 · Qwen2 |
-| **Google** | Gemma 4 (E2B, E4B, 12B, 26B, 31B) 🖼️ 🎤 · Gemma 3 🖼️ · Gemma 2 |
-| **Meta** | Muse Glimmer 1.5 30B 🖼️ · Llama |
-| **OpenAI** | gpt-oss 20B, 120B |
-| **NVIDIA** | Nemotron 3 Nano 30B · Nemotron 3.5 Bolt 74B · Cascade-3 30B · Dory 2.0 4B |
-| **Mistral** | Mistral 5 / NemoChonk Nano 95B · Mistral Small 3.1, 3.2 · Ministral 3 · Devstral |
-| **Liquid AI** | LFM3 1.7B · LFM2.5 (2.6B, 8B-A1B, 24B-A2B) |
-| **DeepSeek, GLM, Kimi** | DeepSeek V2, V3, R1 · GLM-4 to GLM-4.7, GLM-4.7-Flash · Kimi-K2 |
-| **And more** | Spark X2.5, X2.6 · MiniCPM5 · Phi-3, 3.5 · OLMo 2 · Bienenelfe · Xing4.0 · Inkling-2-Mini · Nanbeige4.3 · Ornith · RVN · Ternary-Bonsai |
-
-🖼️ image input · 🎤 audio input (Gemma 4: E2B, E4B and 12B)
-
-**[All models in detail](docs/MODELS.md)**: sizes, backends, speeds and what is untested. Fine-tunes of these models work too,
-and other architectures can be served through a managed `llama-server` bridge.
-
-## Performance
-
-RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` with the defaults
-(MTP and prompt lookup on; decode measured after the 512-token prompt; full tables, HIP numbers and method in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
-
-| Model | Size | Prefill (tok/s) | Decode (tok/s) |
-| :--- | ---: | ---: | ---: |
-| **Qwen4-35B-A3B UD-IQ4_XS** (MoE, experts in VRAM + host, MTP) | 29.8 GiB | **784** | **79** |
-| LFM3-1.7B Q6_K | 1.5 GiB | 4746 | 194 |
-| MiniCPM5-2B Q4_K_M | 1.5 GiB | 3273 | 182 |
-| Qwen3.5-4B Q4_K_M | 2.6 GiB | 2240 | 106 |
-| Gemma 4 E4B Q4_K_M | 4.6 GiB | 1744 | 89 |
-| Ornith-1.5-9B Q4_K_M (with MTP) | 5.4 GiB | 1122 | 122 |
-| Qwen3.8-27B UD-IQ2_S | 7.8 GiB | 358 | 36 |
-| Xing4.0-29B-A4B IQ3_M (MoE) | 12.9 GiB | 884 | 54 |
-| Inkling-2-Mini Q4_K_XL (MoE) | 16.4 GiB | 477 | 44 |
-| Qwen3-30B-A3B Q4_K_M (MoE) | 17.3 GiB | 427 | 84 |
-| Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (MoE, VRAM+GTT) | 17.0 GiB | 860 | 102 |
-| Muse-Glimmer-1.5-30B Q4_K (dense, 12/52 layers in GTT, DFlash-2) | 14.6 GiB | 250 | 31 |
-| NemoChonk-Nano-95B-A7B IQ2_S (MoE, 3-tier VRAM+GTT+CPU-mmap) | 26.8 GiB | 134 | 39 |
-| gpt-oss-20b Q4_K_M (MXFP4 MoE, VRAM+GTT) | 10.8 GiB | 1194 | 112 |
-| GLM-4.7-Flash IQ4_XS (`deepseek2` MLA MoE, VRAM+GTT) | 15.2 GiB | 789 | 56 |
-
-Against llama.cpp's Vulkan backend on the same card (speculative decoding off; full tables and method in
-[docs/COMPARISON.md](docs/COMPARISON.md)), Ocak's prefill is 16-21% faster on Qwen3.5-family hybrid models
-(67% on Qwen3.8-27B Q2_K; Qwen3.8-27B IQ2_S: 358 vs 261 tok/s prefill, 36 vs 30 tok/s decode) and
-ahead on LFM3 (+16-18%) and LFM2.5 (+2-4%), while MiniCPM5-2B Q4_K_M is within ~4% (3252-3273 vs 3398 tok/s);
-small-model decode is within ±5% (ahead on LFM3, LFM2.5, Qwen3.5-4B; -5% on MiniCPM5-2B). On Qwen4-35B-A3B (33.5 GiB, experts
-split between VRAM and host memory) llama.cpp's best `--n-cpu-moe` settings reach 423 tok/s prefill and 36 tok/s decode, each at a
-different setting, against Ocak's 567-582 and 76-79 with no tuning.
-
-Smaller Qwen4 quantizations are faster on a 12 GB card (Unsloth's UD-IQ4_XS decodes about 25% faster than Q4_K_M, UD-IQ3_XXS 30% and 2-3x on a smaller VRAM budget); see the table in [docs/COMPARISON.md](docs/COMPARISON.md).
-
-## Quickstart
-
-### Prebuilt binaries
-
-One-line install of the latest release (checks `SHA256SUMS.txt`; set `OCAK_VERSION=v0.16.0` to
-pin a version or `OCAK_INSTALL_DIR` to choose the folder):
-
-```bash
-# Linux x86_64: installs ocak and ocakd into ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/Mechres/ocak/master/install.sh | sh
-```
-
-```powershell
-# Windows x86_64: installs into %LOCALAPPDATA%\Programs\Ocak and adds it to your PATH
-irm https://raw.githubusercontent.com/Mechres/ocak/master/install.ps1 | iex
-```
-
-Or download the `x86_64` archive for Linux (`.tar.gz`) or Windows (`.zip`) yourself from
-[GitHub Releases](https://github.com/Mechres/ocak/releases) (`SHA256SUMS.txt` is attached to each
-release). Running the prebuilt binaries only requires a Vulkan 1.3 driver (or `--backend cpu`); no
-Rust toolchain or shader compiler is needed.
-
-```bash
-tar -xzf ocak-*-x86_64-linux.tar.gz
-./ocak hw
-```
-
-### Build from source
-
-Requirements: Rust (stable), a Vulkan 1.3 driver, and `glslc` or `glslangValidator` (see
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for details and the optional HIP backend).
-
-```bash
-git clone https://github.com/Mechres/ocak.git
-cd ocak
-cargo build --release
-```
-
-The binaries are written to `./target/release/ocak` and `./target/release/ocakd`.
-
-### First steps
-
-The examples call `ocak` from your PATH, as the installers set it up; run `ocak` from an
-extracted archive or `./target/release/ocak` after building.
-
-Without a model yet, run `ocak chat`, or start `ocakd` and open <http://127.0.0.1:8090>: both offer two or three
-tested models that suit your graphics card, RAM and free disk space, and download the one you pick.
-
-```bash
-# Get a model from Hugging Face into ~/models (owner/repo[:QUANT], default Q4_K_M;
-# a split GGUF, -00001-of-0000N, comes with all its parts)
-ocak pull unsloth/Qwen3-4B-GGUF
-
-# Chat in the terminal (starts a private ocakd if none is running;
-# /help lists commands, Ctrl+C stops a reply, a line ending in \ continues)
-ocak chat Qwen3-4B
-
-# What does Ocak see?
-ocak hw
-ocak inspect --models-dir ~/models
-
-# Will it fit? VRAM/RAM split, KV cache and the context a load gets, without loading it
-# (--ctx N, --backend vk|hip|cpu, --vram GiB to plan for another card, --json)
-ocak assess Qwen3-30B-A3B --ctx 32768
-# Before downloading: reads only the header from Hugging Face
-ocak assess unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
-
-# A dense model a little too large for the GPU: make a 3-bit copy next to it. Faster once it fits, for some loss of
-# quality (Muse Glimmer 30B on 12 GB: 6.8 -> 27.6 tok/s, about 7 % higher perplexity than its Q4)
-ocak shrink Muse-Glimmer-1.5-30B-INT4-Q4_K
-
-# One question, no server: the answer goes to stdout, thinking and speeds to stderr
-ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt "Explain entropy in two sentences."
-# About a file, or piped text; --no-think answers directly, --raw sends the text without the chat format
-ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt-file notes.txt --prompt "Summarize this."
-git log -5 | ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt-file - --prompt "What changed?" --no-think
-
-# Start the server
-ocakd --models-dir ~/models --port 8090
-```
-
-Then point any OpenAI-compatible client at `http://127.0.0.1:8090/v1` or open the dashboard at
-`http://127.0.0.1:8090/ui`. `ocak connect` (v0.15.0 and newer) writes the
-settings for coding agents:
-
-```bash
-ocak connect claude --model Qwen3.5-4B   # Claude Code, in ./.claude/settings.local.json (--global: ~/.claude)
-ocak connect opencode                    # OpenCode: adds an "ocak" provider with your models
-ocak connect pi                          # Pi: same, in ~/.pi/agent/models.json
-ocak connect claude --remove             # undo
-```
-
-It reads the models and context size from the running server (or your models folder), keeps
-everything else in the file, and saves a `.ocak-backup` copy before the first change. Use
-`--dry-run` to see the result first. Codex is not supported (it needs the Responses API).
-
-### Windows
-
-Windows builds target the **Vulkan** and **CPU** backends. Verified on Windows 11 (Vulkan 1.3)
-with **NVIDIA GeForce RTX 3080 Ti** (Qwen3-4B Q4_K_M decodes at 160 tok/s; server, web UI,
-chat and streaming work), **AMD Radeon RX 7600 XT 16 GB** (RDNA3, including Qwen4-35B-A3B MoE
-with dynamic VRAM budgeting), and community-tested **AMD Radeon RX 6900 XT 16 GB** (RDNA2,
-Qwen4-35B-A3B at 1.4K tok/s prefill and 96–119 tok/s decode at 32K–60K context). Prebuilt `.zip` files are attached to GitHub Releases; to build
-from source install the [Vulkan SDK](https://vulkan.lunarg.com/) (for `glslangValidator`) and
-run `cargo build --release`.
-
-```powershell
-.\ocak.exe hw
-.\ocakd.exe --models-dir C:\models --port 8090
-```
-
-- The Vulkan backend needs a Vulkan 1.3 GPU with `shaderFloat16`, `shaderInt8` and 8-bit storage
-  support (check with `vulkaninfo`). Older cards such as NVIDIA Maxwell (GTX 750 Ti) lack fp16
-  arithmetic and are rejected; use `--backend cpu` there (slow, but works for small models).
-- The HIP backend (ROCm) is Linux-only; on Windows Ocak uses Vulkan, which is slower for large
-  Mixture-of-Experts models such as Xing and Inkling.
-- GPU telemetry read from amdgpu sysfs is Linux-only, so power and temperature readings are not
-  available on Windows.
-- Config and caches live under `%USERPROFILE%` (used in place of `$HOME`).
-- Please report problems with your GPU/driver in a GitHub issue.
-
-## Documentation
-
-| Document | Contents |
-| :--- | :--- |
-| [docs/SERVER.md](docs/SERVER.md) | API endpoints, client compatibility, tool calling, JSON mode, security, monitoring, running as a service |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | `ocakd` / `ocak` options, model presets, environment variables |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crates, backends, KV cache, speculative decoding, batching, power management |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full Vulkan and HIP numbers, how to measure |
-| [docs/COMPARISON.md](docs/COMPARISON.md) | End-to-end comparison with llama.cpp (both commit ids, method, results) |
-| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Building, testing, GPU checks before pushing, CI |
-| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Performance work log: what was tried, what helped, what did not |
-
-## Community
-
-- **Questions and help:** [Discussions → Q&A](https://github.com/Mechres/ocak/discussions/categories/q-a)
-- **Model and feature requests:** [Model architecture & feature requests](https://github.com/Mechres/ocak/discussions/20)
-- **Benchmarks on your GPU:** [Share your GPU & ocak bench results](https://github.com/Mechres/ocak/discussions/19)
-- **Bugs:** [Issues](https://github.com/Mechres/ocak/issues), with your `ocak hw` and `ocak --version` output
-- **Pull requests:** [CONTRIBUTING.md](CONTRIBUTING.md)
-- **Security problems:** report privately, see [SECURITY.md](SECURITY.md)
-
-## License
-
-MIT — see [LICENSE](LICENSE). Release packages list the licences of the included Rust crates in
-`THIRD-PARTY-LICENSES.txt`.
+- `qwen4_hip_parity`: **PARITY OK (text match)**.
+- `qwen4_hip_mtp_check`: verify/rollback **maxdiff 0.0000**, **HIP MTP CHECK OK** (36/60 draft
+  acceptance); also passes with `OCAK_QWEN4_STAGE_MIN=8` (forced staging).
+- Staged vs direct bitwise A/B: **MATCH** for `n = 8, 17, 46, 256, 512`.
+- Direct `n = 256` run-to-run: **bit-identical** after the DeltaNet fix.
+- Stage 2A isolated prefill (`--prompt-tokens 512 --decode-tokens 0`): **537.0 tok/s** (baseline
+  409 tok/s); `qmm_grouped_any` dropped from 132 to 6 calls (773.5 ms to 35.9 ms).
+- Placement: **26/40 VRAM layers (6928 MiB), 14 pinned GTT layers (4620 MiB), 0 on CPU**.
+- Stage 2B full audit/profile, decode-after-staged-prefill benchmark, and final prefill/decode
+  performance gates are still pending.
