@@ -121,6 +121,25 @@ pub(crate) const QMMT_BN: u32 = 128;
 pub(crate) const QMMQ_BN: u32 = 256;
 /// Column tile of the grouped variant (16 * TN with -DGROUPED).
 pub(crate) const QMMG_BN: u32 = 32;
+
+/// Formats with the several-token matvec that takes 4 rows per subgroup.
+pub(crate) fn qmvqr_index(ty: WType) -> Option<usize> {
+    match ty {
+        WType::Q4K => Some(0),
+        WType::Q5K => Some(1),
+        WType::Q6K => Some(2),
+        WType::Q8_0 => Some(3),
+        WType::Q2K => Some(4),
+        WType::Q3K => Some(5),
+        WType::NVFP4 => Some(6),
+        WType::Q5_0 => Some(7),
+        WType::Q4_0 => Some(8),
+        WType::Q5_1 => Some(9),
+        WType::MXFP4 => Some(10),
+        _ => None,
+    }
+}
+
 /// Tokens per workgroup in mla_attn_prefill.comp (its TOKS).
 pub(crate) const MLA_PREFILL_TOKS: u32 = 2;
 
@@ -221,6 +240,17 @@ pub(crate) fn use_mmq_prefill(vendor_id: u32, integrated: bool, int8_dot: bool) 
 
 fn use_mmq_prefill_default(vendor_id: u32, integrated: bool, int8_dot: bool) -> bool {
     vendor_id != 0x1002 || !integrated || int8_dot
+}
+
+/// Whether the int8 matvec for 2 to 8 tokens takes 4 rows per subgroup (`qmv_q8r.comp`), which reads the activations a
+/// quarter as often. RX 6700 XT, Q4_K, 5120 x 17408: 4 tokens 169 -> 147 us, 8 tokens 230 -> 177 us. It needs some 110
+/// registers per lane, far more than Intel has at 32 lanes, and is untested on NVIDIA, so only AMD GPUs with an int8 dot
+/// product use it unless `OCAK_QMV_ROWS` = 0 or 1 says otherwise.
+pub(crate) fn row_tiles(vendor_id: u32, int8_dot: bool) -> bool {
+    match std::env::var("OCAK_QMV_ROWS") {
+        Ok(v) => v != "0",
+        Err(_) => vendor_id == 0x1002 && int8_dot,
+    }
 }
 
 /// Smallest batch that uses the tiled prefill matmul (env `OCAK_QMMT_MIN`, default 9 = `qmv_q8` `MAXB + 1`).

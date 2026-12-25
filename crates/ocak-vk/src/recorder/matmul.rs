@@ -307,6 +307,15 @@ impl<'a> Recorder<'a> {
         self.qmv_int8_dispatch(ty, w, w_off, x, x_off, y, y_off, k, m, batch)
     }
 
+    /// Most tokens that one int8 matvec takes.
+    fn max_matvec_rows(&self, ty: WType) -> u32 {
+        if self.row_tiles && qmvqr_index(ty).is_some() {
+            16
+        } else {
+            8
+        }
+    }
+
     /// qmv_int8 without the size / format heuristics (also used directly by tests).
     pub(crate) fn qmv_int8_dispatch(
         &mut self,
@@ -325,7 +334,7 @@ impl<'a> Recorder<'a> {
             return true; // nothing to compute
         }
         let Some(qi) = qmmq_index(ty) else { return false };
-        if batch == 0 || batch > 8 || !w_off.is_multiple_of(4) {
+        if batch == 0 || batch > self.max_matvec_rows(ty) || !w_off.is_multiple_of(4) {
             return false;
         }
         let Some(q_off) = self.quantize_q8(x, x_off, k, batch) else {
@@ -360,8 +369,13 @@ impl<'a> Recorder<'a> {
         } else {
             4
         };
+        let several = qmvqr_index(ty).filter(|_| batch > 1 && self.row_tiles);
         self.dispatch_raw(
-            &self.ctx.pipelines.qmvq[qi],
+            match several {
+                Some(i) if batch > 8 => &self.ctx.pipelines.qmvqr16[i],
+                Some(i) => &self.ctx.pipelines.qmvqr[i],
+                None => &self.ctx.pipelines.qmvq[qi],
+            },
             &[w.buf, q8, q8, y.buf, self.ctx.iq_buf],
             bytemuck::cast_slice(&pc),
             m.div_ceil(rpw),
@@ -495,7 +509,7 @@ impl<'a> Recorder<'a> {
         if batch < self.ctx.qmmt_min && self.try_qmv_wg(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
             return;
         }
-        if batch <= 8 && self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
+        if batch <= self.max_matvec_rows(ty) && self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
             return;
         }
         // 9..31 tokens (short prompts, below the tiled-matmul threshold): int8 matvec in groups of

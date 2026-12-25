@@ -275,6 +275,10 @@ pub(crate) struct Pipelines {
     pub(crate) quant_swiglu_q8: PipelineBundle,
     /// Integer-dot small-batch matvecs, indexed by qmmq_index.
     pub(crate) qmvq: Vec<PipelineBundle>,
+    /// The same for several tokens, 4 rows per subgroup (`qmv_q8r.comp`); by `qmvqr_index`. Empty where they are not used.
+    pub(crate) qmvqr: Vec<PipelineBundle>,
+    /// `qmvqr` for 9 to 16 tokens.
+    pub(crate) qmvqr16: Vec<PipelineBundle>,
     /// Routed-expert integer-dot matvecs (`-DID`), in `qmv_id_batch` order.
     pub(crate) qmvqi: Vec<PipelineBundle>,
     /// Grouped (MoE) integer-dot matmuls, indexed by qmmq_index.
@@ -444,6 +448,8 @@ impl Pipelines {
         .chain(self.qmmq.iter())
         .chain(self.qmmq256.iter())
         .chain(self.qmvq.iter())
+        .chain(self.qmvqr.iter())
+        .chain(self.qmvqr16.iter())
         .chain(self.qmvqi.iter())
         .chain(self.attention_prefill_128_f2.iter())
         .chain(self.mla_attn_prefill_f2.iter())
@@ -584,6 +590,7 @@ impl Pipelines {
         pack16: bool,
         dn16: bool,
         dn16_pin: bool,
+        row_tiles: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
         // The packed fp16 build of a module on AMD, where it was measured (GCN 5: up to 3.5x, RDNA2: 1.02-1.3x per prompt).
@@ -1447,6 +1454,50 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_iq4_nl.spv")), "qmvqi_iq4_nl", 6, 44)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_mxfp4.spv")), "qmvqi_mxfp4", 6, 44)?,
             ],
+            qmvqr: if row_tiles {
+                vec![
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q4_k.spv")), "qmvqr_q4_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q5_k.spv")), "qmvqr_q5_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q6_k.spv")), "qmvqr_q6_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q8_0.spv")), "qmvqr_q8_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q2_k.spv")), "qmvqr_q2_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q3_k.spv")), "qmvqr_q3_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_nvfp4.spv")), "qmvqr_nvfp4", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q5_0.spv")), "qmvqr_q5_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q4_0.spv")), "qmvqr_q4_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q5_1.spv")), "qmvqr_q5_1", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_mxfp4.spv")), "qmvqr_mxfp4", 5, 32)?,
+                ]
+            } else {
+                Vec::new()
+            },
+            qmvqr16: if row_tiles {
+                vec![
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q4_k.spv")), "qmvqr16_q4_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q5_k.spv")), "qmvqr16_q5_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q6_k.spv")), "qmvqr16_q6_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q8_0.spv")), "qmvqr16_q8_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q2_k.spv")), "qmvqr16_q2_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q3_k.spv")), "qmvqr16_q3_k", 5, 32)?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_nvfp4.spv")),
+                        "qmvqr16_nvfp4",
+                        5,
+                        32,
+                    )?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q5_0.spv")), "qmvqr16_q5_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q4_0.spv")), "qmvqr16_q4_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q5_1.spv")), "qmvqr16_q5_1", 5, 32)?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_mxfp4.spv")),
+                        "qmvqr16_mxfp4",
+                        5,
+                        32,
+                    )?,
+                ]
+            } else {
+                Vec::new()
+            },
             qmvq: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q4_k.spv")), "qmvq_q4_k", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q5_k.spv")), "qmvq_q5_k", 5, 32)?,

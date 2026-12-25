@@ -162,6 +162,7 @@ fn main() {
     // Sources compiled several times with different defines: (output name, source, defines).
     println!("cargo:rerun-if-changed=shaders/dequant_i8.glsl");
     println!("cargo:rerun-if-changed=shaders/qmv_q8.comp");
+    println!("cargo:rerun-if-changed=shaders/qmv_q8r.comp");
     let variants: &[(&str, &str, &[&str])] = &[
         ("attention_split_wide", "shaders/attention_split.comp", &["-DNJ=8"]),
         ("attention_wide", "shaders/attention.comp", &["-DNJ=8"]),
@@ -413,6 +414,28 @@ fn main() {
         ("qmmq16_q5_0", "shaders/qmm_q8.comp", &["-DQ5_0", "-DTN16"]),
         ("qmmq16_q4_0", "shaders/qmm_q8.comp", &["-DQ4_0", "-DTN16"]),
         ("qmmq16_mxfp4", "shaders/qmm_q8.comp", &["-DMXFP4", "-DTN16"]),
+        ("qmvqr_q4_k", "shaders/qmv_q8r.comp", &["-DQ4_K"]),
+        ("qmvqr_q5_k", "shaders/qmv_q8r.comp", &["-DQ5_K"]),
+        ("qmvqr_q6_k", "shaders/qmv_q8r.comp", &["-DQ6_K"]),
+        ("qmvqr_q8_0", "shaders/qmv_q8r.comp", &["-DQ8_0"]),
+        ("qmvqr_q2_k", "shaders/qmv_q8r.comp", &["-DQ2_K"]),
+        ("qmvqr_q3_k", "shaders/qmv_q8r.comp", &["-DQ3_K"]),
+        ("qmvqr_nvfp4", "shaders/qmv_q8r.comp", &["-DNVFP4"]),
+        ("qmvqr_q5_0", "shaders/qmv_q8r.comp", &["-DQ5_0"]),
+        ("qmvqr_q4_0", "shaders/qmv_q8r.comp", &["-DQ4_0"]),
+        ("qmvqr_q5_1", "shaders/qmv_q8r.comp", &["-DQ5_1"]),
+        ("qmvqr_mxfp4", "shaders/qmv_q8r.comp", &["-DMXFP4"]),
+        ("qmvqr16_q4_k", "shaders/qmv_q8r.comp", &["-DQ4_K", "-DMAXB=16"]),
+        ("qmvqr16_q5_k", "shaders/qmv_q8r.comp", &["-DQ5_K", "-DMAXB=16"]),
+        ("qmvqr16_q6_k", "shaders/qmv_q8r.comp", &["-DQ6_K", "-DMAXB=16"]),
+        ("qmvqr16_q8_0", "shaders/qmv_q8r.comp", &["-DQ8_0", "-DMAXB=16"]),
+        ("qmvqr16_q2_k", "shaders/qmv_q8r.comp", &["-DQ2_K", "-DMAXB=16"]),
+        ("qmvqr16_q3_k", "shaders/qmv_q8r.comp", &["-DQ3_K", "-DMAXB=16"]),
+        ("qmvqr16_nvfp4", "shaders/qmv_q8r.comp", &["-DNVFP4", "-DMAXB=16"]),
+        ("qmvqr16_q5_0", "shaders/qmv_q8r.comp", &["-DQ5_0", "-DMAXB=16"]),
+        ("qmvqr16_q4_0", "shaders/qmv_q8r.comp", &["-DQ4_0", "-DMAXB=16"]),
+        ("qmvqr16_q5_1", "shaders/qmv_q8r.comp", &["-DQ5_1", "-DMAXB=16"]),
+        ("qmvqr16_mxfp4", "shaders/qmv_q8r.comp", &["-DMXFP4", "-DMAXB=16"]),
         ("qmvq_q4_k", "shaders/qmv_q8.comp", &["-DQ4_K"]),
         ("qmvqi_q4_k", "shaders/qmv_q8.comp", &["-DQ4_K", "-DID"]),
         ("qmvqi_q6_k", "shaders/qmv_q8.comp", &["-DQ6_K", "-DID"]),

@@ -553,6 +553,62 @@ fn vk_argmax_first_max() {
 }
 
 #[test]
+fn vk_row_tiled_matvec_matches_single_bitwise() {
+    // The kernel that takes 4 rows per subgroup (qmv_q8r.comp) against the one-token matvec, with a last group of 1 row.
+    let c = ctx();
+    let (k, m, most) = (1280usize, 41usize, 16usize);
+    let mut rng = Lcg(78);
+    let x: Vec<f32> = (0..most * k).map(|_| rng.f()).collect();
+    let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+    c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+    let ya = c.create_device_buffer((most * m * 4) as u64).unwrap();
+    let yb = c.create_device_buffer((most * m * 4) as u64).unwrap();
+    for wt in [
+        WType::Q4K,
+        WType::Q5K,
+        WType::Q6K,
+        WType::Q8_0,
+        WType::Q2K,
+        WType::Q3K,
+        WType::NVFP4,
+        WType::Q5_0,
+        WType::Q4_0,
+        WType::Q5_1,
+        WType::MXFP4,
+    ] {
+        let raw: Vec<u8> = (0..m * wt.row_bytes(k as u32) as usize)
+            .map(|_| (rng.next() & 0x3F) as u8)
+            .collect();
+        let bw = c.create_device_buffer(raw.len() as u64).unwrap();
+        c.upload(&bw, 0, &raw).unwrap();
+        for nb in [2usize, 5, 8, 9, 16] {
+            let mut rec = c.begin();
+            rec.row_tiles = true;
+            assert!(rec.qmv_int8_dispatch(wt, &bw, 0, &bx, 0, &ya, 0, k as u32, m as u32, nb as u32));
+            rec.finish_and_wait().unwrap();
+            for t in 0..nb {
+                let mut rec = c.begin();
+                assert!(rec.qmv_int8_dispatch(wt, &bw, 0, &bx, (t * k) as u64, &yb, (t * m) as u64, k as u32, m as u32, 1));
+                rec.finish_and_wait().unwrap();
+            }
+            let (mut a, mut b) = (vec![0f32; nb * m], vec![0f32; nb * m]);
+            c.download(&ya, 0, bytemuck::cast_slice_mut(&mut a)).unwrap();
+            c.download(&yb, 0, bytemuck::cast_slice_mut(&mut b)).unwrap();
+            assert!(a.iter().any(|v| *v != 0.0), "{wt:?}");
+            for i in 0..nb * m {
+                assert_eq!(
+                    a[i].to_bits(),
+                    b[i].to_bits(),
+                    "{wt:?} {nb} tokens, value {i}: {} vs {}",
+                    a[i],
+                    b[i]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn vk_matvec_batch_matches_single_bitwise() {
     // Speculative decoding (MTP) verifies drafts with a multi-token matvec; it must reproduce
     // single-token decode exactly or greedy output changes when MTP is on. 3 and 8 tokens cover
@@ -1896,10 +1952,10 @@ fn vk_small_batch_bench() {
     // the weights come from VRAM rather than the 96 MB Infinity Cache.
     let c = VkContext::new().expect("vulkan init");
     let (k, m) = (5120usize, 17408usize);
-    let x: Vec<f32> = (0..8 * k).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+    let x: Vec<f32> = (0..32 * k).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
     let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
     c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
-    let by = c.create_device_buffer((8 * m * 4) as u64).unwrap();
+    let by = c.create_device_buffer((32 * m * 4) as u64).unwrap();
     for wt in [
         WType::IQ2XXS,
         WType::IQ2S,
@@ -1925,7 +1981,7 @@ fn vk_small_batch_bench() {
                 b
             })
             .collect();
-        for batch in [1u32, 2] {
+        for batch in [1u32, 2, 4, 8, 10, 12, 16, 24, 32] {
             let run = |n: usize| {
                 let mut rec = c.begin();
                 for i in 0..n {
