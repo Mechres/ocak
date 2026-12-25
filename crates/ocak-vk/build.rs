@@ -164,6 +164,7 @@ fn main() {
         ("attention_bidir_64", "shaders/attention_bidir.comp", &["-DHD=64"]),
         ("attention_bidir_72", "shaders/attention_bidir.comp", &["-DHD=72"]),
         ("attention_bidir_96", "shaders/attention_bidir.comp", &["-DHD=96"]),
+        ("attention_one_wide", "shaders/attention_one.comp", &["-DWIDE"]),
         ("conv2d_flat", "shaders/conv2d_s2.comp", &["-DFLAT"]),
         ("attention_rel_128", "shaders/attention_rel.comp", &["-DHD=128", "-DREL"]),
         ("attention_bidir_128", "shaders/attention_rel.comp", &["-DHD=128"]),

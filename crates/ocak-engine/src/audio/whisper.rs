@@ -2,7 +2,7 @@
 //! cross attention that writes text and timestamp tokens. The windows, the timestamp rules and the fallback to higher
 //! temperatures follow OpenAI's reference. A CPU decoder and a Vulkan one behind the same small interface.
 
-use super::asr::{is_silent, AsrSegment, Transcript};
+use super::asr::{is_looping, is_silent, AsrSegment, Transcript};
 use super::mel::log_mel_frames;
 use crate::audio::encoder::{add, apply, lin, softmax, AudioEncoder, Norm};
 use crate::exec::EngineError;
@@ -519,17 +519,6 @@ struct Window {
     looping: bool,
 }
 
-/// Whether a text repeats itself: Whisper's usual failure on music, noise and silence. OpenAI looks at how well the text
-/// compresses; the share of different token triples says the same.
-fn is_looping(t: &[u32]) -> bool {
-    if t.len() < 32 {
-        return false;
-    }
-    let all = t.len() - 2;
-    let distinct: std::collections::HashSet<&[u32]> = t.windows(3).collect();
-    (distinct.len() as f32) < 0.4 * all as f32
-}
-
 /// `log(sum(exp(x)))` over finite values.
 fn log_sum_exp(x: &[f32]) -> f32 {
     let m = x.iter().fold(f32::NEG_INFINITY, |a, b| a.max(*b));
@@ -617,7 +606,7 @@ impl WhisperEngine {
             Some(l) if self.model.langs.is_empty() && l == "en" => None,
             Some(l) => match self.model.langs.iter().position(|x| *x == l) {
                 Some(i) => Some(self.model.sot + 1 + i as u32),
-                None => return Err(EngineError::Context(format!("this model does not know the language `{l}`"))),
+                None => return Err(EngineError::Input(format!("this model does not know the language `{l}`"))),
             },
             None => None,
         };

@@ -176,6 +176,7 @@ pub(crate) struct Pipelines {
     pub(crate) mul_cols_act: PipelineBundle,
     pub(crate) audio_local_attn: PipelineBundle,
     pub(crate) attention_one: PipelineBundle,
+    pub(crate) attention_one_wide: PipelineBundle,
     pub(crate) glu_dwconv: PipelineBundle,
     pub(crate) conv2d_s2: PipelineBundle,
     pub(crate) conv2d_flat: PipelineBundle,
@@ -379,6 +380,7 @@ impl Pipelines {
             &self.mul_cols_act,
             &self.audio_local_attn,
             &self.attention_one,
+            &self.attention_one_wide,
             &self.glu_dwconv,
             &self.conv2d_s2,
             &self.conv2d_flat,
@@ -858,6 +860,12 @@ impl Pipelines {
                 5,
                 16,
             )?,
+            attention_one_wide: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_one_wide.spv")),
+                "attention_one_wide",
+                4,
+                20,
+            )?,
             glu_dwconv: bp(include_bytes!(concat!(env!("OUT_DIR"), "/glu_dwconv.spv")), "glu_dwconv", 3, 12)?,
             conformer_conv: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/conformer_conv.spv")),
@@ -865,7 +873,7 @@ impl Pipelines {
                 4,
                 12,
             )?,
-            qk_norm_rope: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope.spv")), "qk_norm_rope", 2, 16)?,
+            qk_norm_rope: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope.spv")), "qk_norm_rope", 2, 28)?,
             attention_rel_128: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_rel_128.spv")),
                 "attention_rel_128",

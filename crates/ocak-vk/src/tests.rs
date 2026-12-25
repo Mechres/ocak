@@ -3684,6 +3684,37 @@ fn vk_attention_one_matches_cpu() {
     }
 }
 
+/// Heads of 128 channels, with two query heads per key head.
+#[test]
+fn vk_attention_one_wide_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(79);
+    for (n, heads, kv, hd) in [(1usize, 8usize, 4usize, 128usize), (437, 8, 8, 128), (300, 4, 2, 96)] {
+        let (d, kd) = (heads * hd, kv * hd);
+        let mut rand = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.f()).collect() };
+        let (q, k, v) = (rand(d), rand(n * kd), rand(n * kd));
+        let up = |x: &[f32]| c.create_device_buffer_from_slice(bytemuck::cast_slice(x)).unwrap();
+        let (bq, bk, bv, bo) = (up(&q), up(&k), up(&v), up(&q));
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut rec = c.begin();
+        rec.attention_one_wide(&bq, &bk, &bv, &bo, n as u32, d as u32, kd as u32, hd as u32, scale);
+        let mut got = vec![0f32; d];
+        rec.finish_and_read(&mut [(&bo, 0, bytemuck::cast_slice_mut(&mut got))]).unwrap();
+        for h in 0..heads {
+            let g = h * kv / heads * hd;
+            let w: Vec<f32> = (0..n)
+                .map(|s| ((0..hd).map(|i| q[h * hd + i] * k[s * kd + g + i]).sum::<f32>() * scale).exp())
+                .collect();
+            let l: f32 = w.iter().sum();
+            for i in 0..hd {
+                let want = (0..n).map(|s| w[s] * v[s * kd + g + i]).sum::<f32>() / l;
+                let x = got[h * hd + i];
+                assert!((x - want).abs() < 2e-4, "n {n} head {h} channel {i}: {x} vs {want}");
+            }
+        }
+    }
+}
+
 /// Wide bidirectional heads, with and without relative positions.
 #[test]
 fn vk_attention_wide_matches_cpu() {

@@ -74,6 +74,8 @@ Speech to text (`ocak asr`, model already loaded, greedy, 2026-12-25; an English
 | Model | 17 s clip | 5 minutes | 20 minutes |
 | :--- | ---: | ---: | ---: |
 | Parakeet TDT 0.6B v3 Q8_0 | 0.23 s | 1.3 s | 5.3 s (225x real time) |
+| Cohere Transcribe 2.0 Q8_0 | 0.25 s | 2.9 s | 11.6 s (103x real time) |
+| Cohere Transcribe 2.0 nano Q8_0 | 0.12 s | 1.3 s | 5.3 s (226x real time) |
 | Whisper large-v3-turbo Q8_0 | 0.64 s | | 32.9 s (36x real time) |
 | Whisper large-v3-turbo Q4_K_M | 0.64 s | 7.8 s | |
 | Whisper large-v3 Q4_K_M | 1.32 s | 13.9 s | |
@@ -82,8 +84,8 @@ Speech to text (`ocak asr`, model already loaded, greedy, 2026-12-25; an English
 | Whisper tiny.en Q4_K_M | 0.16 s | 1.3 s | |
 | Qwen3-ASR-1.7B Q8_0 | 0.88 s | | 41.8 s (29x real time) |
 
-On the 20 minutes, Parakeet, Whisper turbo and Qwen3-ASR all got 96% of the book's words. On the CPU (Ryzen 5 5600) Whisper turbo
-needs about 10 s per 30 s window, and Parakeet 33 s for the 5 minutes.
+On the 20 minutes, Parakeet, both Cohere models, Whisper turbo and Qwen3-ASR all got 96% to 97% of the book's words. On the CPU (Ryzen 5 5600) Whisper turbo
+needs about 10 s per 30 s window, and Parakeet 33 s and Cohere Transcribe 2.0 63 s (nano 17 s) for the 5 minutes.
 
 ## HIP (`--backend hip`)
 

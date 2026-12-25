@@ -2,8 +2,7 @@
 //! walks over its output (80 ms per position) and writes a token or skips ahead at each step. The encoder runs on Vulkan
 //! or the CPU, the transducer always on the CPU.
 
-use super::asr::{is_silent, AsrSegment, Transcript};
-use crate::audio::asr::split_at_pauses;
+use super::asr::{is_silent, piece_bytes, sentences, split_at_pauses, AsrSegment, Transcript};
 use crate::audio::conformer::{f32s, Conformer, Settings, FRAME_S};
 use crate::audio::encoder::{add, apply, check_lin, lin};
 use crate::exec::EngineError;
@@ -15,8 +14,6 @@ use std::sync::Arc;
 /// Longest piece of a recording that is encoded at once: longer ones are slower, and past a minute the
 /// model starts to skip words.
 const MAX_PIECE_S: usize = 30;
-/// Seconds of silence that start a new segment.
-const GAP_S: f32 = 2.0;
 
 struct Lstm {
     wx: Lin,
@@ -27,7 +24,6 @@ struct Lstm {
 pub struct ParakeetEngine {
     g: Arc<GgufFile>,
     enc: Conformer,
-    d: usize,
     embd: Lin,
     hidden: usize,
     lstm: Vec<Lstm>,
@@ -35,7 +31,7 @@ pub struct ParakeetEngine {
     joint_pred: Lin,
     joint_out: Lin,
     /// Text of every token; empty for control tokens.
-    pieces: Vec<String>,
+    pieces: Vec<Vec<u8>>,
     blank: usize,
     durations: Vec<usize>,
     max_symbols: usize,
@@ -90,6 +86,7 @@ impl ParakeetEngine {
                 eps: 1e-5,
                 sub_silu: false,
                 rope_theta: None,
+                tap: None,
             },
         )?;
         let (hidden, vocab, jh) = (num("predictor.hidden")?, num("predictor.vocab")?, num("joint.hidden")?);
@@ -108,12 +105,10 @@ impl ParakeetEngine {
         let pieces = tokens
             .iter()
             .map(|t| {
-                let control = t.len() > 2 && t.starts_with('<') && t.ends_with('>');
-                if control {
-                    String::new()
-                } else {
-                    t.replace('▁', " ")
+                if t.len() > 2 && t.starts_with('<') && t.ends_with('>') && !t.starts_with("<0x") {
+                    return Vec::new();
                 }
+                piece_bytes(t)
             })
             .collect();
         // These matrices have no `.weight` in their names.
@@ -139,7 +134,6 @@ impl ParakeetEngine {
         #[allow(unused_mut)]
         let mut e = Self {
             enc,
-            d,
             embd: lin(&g, "pred.embed", hidden, vocab)?,
             hidden,
             lstm,
@@ -255,9 +249,12 @@ impl ParakeetEngine {
             if is_silent(part) {
                 continue;
             }
-            let (x, n) = self.enc.encode(part)?;
-            debug_assert_eq!(x.len(), n * self.d);
-            for (a, b, text) in segments(&self.decode(&x, n), &self.pieces) {
+            let e = self.enc.encode(part)?;
+            let toks = self.decode(&e.x, e.n);
+            let timed = toks
+                .iter()
+                .map(|t| (t.start as f32 * FRAME_S, t.end as f32 * FRAME_S, &self.pieces[t.id][..]));
+            for (a, b, text) in sentences(timed) {
                 if !out.text.is_empty() {
                     out.text.push(' ');
                 }
@@ -273,69 +270,16 @@ impl ParakeetEngine {
     }
 }
 
-/// Joins tokens into sentences, cut after `.`, `?` or `!` and at long pauses: (start, end, text) in seconds.
-fn segments(toks: &[Tok], pieces: &[String]) -> Vec<(f32, f32, String)> {
-    let mut out: Vec<(f32, f32, String)> = Vec::new();
-    let mut open = false;
-    for t in toks {
-        let p = &pieces[t.id];
-        if p.is_empty() {
-            continue;
-        }
-        let (a, b) = (t.start as f32 * FRAME_S, t.end as f32 * FRAME_S);
-        let word = p.starts_with(' ');
-        if let Some(s) = out
-            .last_mut()
-            .filter(|s| open && !(word && (a - s.1 > GAP_S || s.2.ends_with(['.', '?', '!', '…']))))
-        {
-            s.2.push_str(p);
-            // Punctuation comes late, often after the pause: it does not move the end.
-            if p.chars().any(char::is_alphanumeric) {
-                s.1 = b;
-            }
-        } else {
-            out.push((a, b, p.clone()));
-            open = true;
-        }
-    }
-    for s in &mut out {
-        s.2 = s.2.trim().to_string();
-    }
-    out.retain(|s| !s.2.is_empty());
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn tokens_become_sentences() {
-        let pieces: Vec<String> = [" Hel", "lo", ".", " You", "?", ""].map(String::from).to_vec();
-        let t = |id, start, end| Tok { id, start, end };
-        let s = segments(
-            &[
-                t(0, 0, 1),
-                t(1, 1, 5),
-                t(2, 9, 10),
-                t(5, 10, 11),
-                t(3, 20, 25),
-                t(4, 25, 26),
-                t(3, 100, 101),
-            ],
-            &pieces,
-        );
-        let texts: Vec<&str> = s.iter().map(|s| s.2.as_str()).collect();
-        assert_eq!(texts, ["Hello.", "You?", "You"]);
-        assert!((s[0].1 - 0.4).abs() < 1e-6 && (s[1].0 - 1.6).abs() < 1e-6);
-        // A long pause also starts a new segment.
-        assert_eq!(segments(&[t(3, 0, 1), t(3, 2, 3), t(3, 60, 61)], &pieces).len(), 2);
-    }
-
     /// `OCAK_TEST_PARAKEET_MODEL`: the GPU encoder gives what the CPU one gives.
+    #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "needs OCAK_TEST_PARAKEET_MODEL"]
     fn gpu_matches_cpu() {
+        let _g = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(path) = std::env::var("OCAK_TEST_PARAKEET_MODEL") else {
             return;
         };
@@ -348,7 +292,8 @@ mod tests {
             let x: Vec<f32> = (0..n)
                 .map(|i| (i as f32 * 0.05 * (1.0 + (i as f32 * 1e-4).sin())).sin() * 0.3 * (i as f32 * 7e-4).cos())
                 .collect();
-            let ((a, na), (b, nb)) = (gpu.enc.encode(&x).unwrap(), cpu.enc.encode(&x).unwrap());
+            let (a, b) = (gpu.enc.encode(&x).unwrap(), cpu.enc.encode(&x).unwrap());
+            let (na, nb, a, b) = (a.n, b.n, a.x, b.x);
             assert_eq!(na, nb);
             let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
             let cos = dot(&a, &b) / (dot(&a, &a) * dot(&b, &b)).sqrt();

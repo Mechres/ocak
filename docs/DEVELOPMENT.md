@@ -213,8 +213,12 @@ Decided against, or not possible here, with the reason:
 - **Parakeet (`parakeet`)**: `audio/parakeet.rs` (LSTM predictor, joint network and greedy TDT decoding, always on the CPU) and
   `audio/conformer.rs` (mel frames, strided convolutions and conformer blocks, CPU and Vulkan: `conv2d_s2.comp`,
   `attention_rel.comp`, `conformer_conv.comp`). Pieces of 30 s cut in pauses: 20 to 60 s give the same accuracy, 120 s skipped
-  words. GPU against CPU: `audio::parakeet::tests::gpu_matches_cpu` with `OCAK_TEST_PARAKEET_MODEL`. Only v3 Q8_0 was tested. The
-  rotary / SwiGLU / RMSNorm paths in `audio/conformer.rs` are for Cohere Transcribe and have not run on a model yet.
+  words. GPU against CPU: `audio::parakeet::tests::gpu_matches_cpu` with `OCAK_TEST_PARAKEET_MODEL`. Only v3 Q8_0 was tested. 
+- **Cohere Transcribe (`cohere_v2`)**: `audio/cohere.rs` (decoder with cross attention, CPU and Vulkan) on the same
+  `audio/conformer.rs` (`attention_rel.comp` without REL, `qk_norm_rope.comp`, `attention_one.comp` with WIDE). Sentence times
+  come from a forced alignment with the CTC head; transcribe.cpp's port was the reference for the prompt and the layers.
+  GPU against CPU: `audio::cohere::tests::gpu_matches_cpu` with `OCAK_TEST_COHERE_MODEL`. Not done: the "clean" transcript
+  style, word times and the 10 ms boundary head.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are

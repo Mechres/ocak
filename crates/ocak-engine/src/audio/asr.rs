@@ -1,5 +1,6 @@
 //! Speech to text: one interface over the supported model families.
 
+use super::cohere::CohereEngine;
 use super::parakeet::ParakeetEngine;
 use super::qwen3::Qwen3AsrEngine;
 use super::whisper::WhisperEngine;
@@ -29,6 +30,59 @@ pub struct Transcript {
 /// Nothing louder than -66 dB: speech models write "Thank you." for that.
 pub(crate) fn is_silent(x: &[f32]) -> bool {
     x.iter().all(|v| v.abs() < 5e-4)
+}
+
+/// Whether a text repeats itself: Whisper's usual failure on music, noise and silence. OpenAI looks at how well the text
+/// compresses; the share of different token triples says the same.
+pub(crate) fn is_looping(t: &[u32]) -> bool {
+    if t.len() < 32 {
+        return false;
+    }
+    let all = t.len() - 2;
+    let distinct: std::collections::HashSet<&[u32]> = t.windows(3).collect();
+    (distinct.len() as f32) < 0.4 * all as f32
+}
+
+/// Seconds of silence that start a new segment.
+const GAP_S: f32 = 2.0;
+
+/// Bytes that a SentencePiece token writes: `▁` is a space, `<0x41>` one byte.
+pub(crate) fn piece_bytes(t: &str) -> Vec<u8> {
+    if let Some(b) = t.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')).filter(|h| h.len() == 2) {
+        if let Ok(b) = u8::from_str_radix(b, 16) {
+            return vec![b];
+        }
+    }
+    t.replace('▁', " ").into_bytes()
+}
+
+/// Joins pieces of text (start and end in seconds) into sentences: cut after `.`, `?` or `!` and at long pauses.
+pub(crate) fn sentences<'a>(pieces: impl Iterator<Item = (f32, f32, &'a [u8])>) -> Vec<(f32, f32, String)> {
+    let mut out: Vec<(f32, f32, Vec<u8>)> = Vec::new();
+    for (a, b, p) in pieces {
+        if p.is_empty() {
+            continue;
+        }
+        let joins = out.last().is_some_and(|(_, end, text)| {
+            let wide = ["。", "？", "！"].iter().any(|e| text.ends_with(e.as_bytes()));
+            let done = text.ends_with(b".") || text.ends_with(b"?") || text.ends_with(b"!") || text.ends_with("…".as_bytes());
+            !(wide || (p[0] == b' ' && (done || a - end > GAP_S)))
+        });
+        match out.last_mut() {
+            Some(s) if joins => {
+                s.2.extend_from_slice(p);
+                // Punctuation comes late, often after the pause: it does not move the end.
+                if std::str::from_utf8(p).map_or(true, |p| p.chars().any(char::is_alphanumeric)) {
+                    s.1 = b;
+                }
+            }
+            _ => out.push((a, b, p.to_vec())),
+        }
+    }
+    out.into_iter()
+        .map(|(a, b, t)| (a, b, String::from_utf8_lossy(&t).trim().to_string()))
+        .filter(|s| !s.2.is_empty())
+        .collect()
 }
 
 /// Cuts a recording into pieces of at most `max` samples, each cut at the quietest tenth of a second in the last quarter
@@ -73,10 +127,11 @@ pub enum AsrEngine {
     Qwen3(Box<Qwen3AsrEngine>),
     Whisper(Box<WhisperEngine>),
     Parakeet(Box<ParakeetEngine>),
+    Cohere(Box<CohereEngine>),
 }
 
 impl AsrEngine {
-    /// `mmproj`: the audio projector, for models that have one. HIP runs Whisper and Parakeet on Vulkan, like the image encoders.
+    /// `mmproj`: the audio projector, for models that have one. HIP runs the others on Vulkan, like the image encoders.
     pub fn load(model: &Path, mmproj: Option<&Path>, backend: BackendKind) -> Result<Self, EngineError> {
         let g = GgufFile::open(model).map_err(|e| EngineError::Gguf(e.to_string()))?;
         if g.architecture() == Some("whisper") {
@@ -87,6 +142,10 @@ impl AsrEngine {
             let e = ParakeetEngine::load(model, backend != BackendKind::CpuAvx2)?;
             return Ok(Self::Parakeet(Box::new(e)));
         }
+        if g.architecture() == Some("cohere_v2") {
+            let e = CohereEngine::load(model, backend != BackendKind::CpuAvx2)?;
+            return Ok(Self::Cohere(Box::new(e)));
+        }
         let mmproj = mmproj.ok_or_else(|| EngineError::Unsupported("this speech model needs its mmproj file".into()))?;
         Ok(Self::Qwen3(Box::new(Qwen3AsrEngine::load_with_backend(model, mmproj, backend)?)))
     }
@@ -96,6 +155,7 @@ impl AsrEngine {
             Self::Qwen3(e) => e.decoder.backend_name().to_string(),
             Self::Whisper(e) => e.backend_name().to_string(),
             Self::Parakeet(e) => e.backend_name().to_string(),
+            Self::Cohere(e) => e.backend_name().to_string(),
         }
     }
 
@@ -104,6 +164,7 @@ impl AsrEngine {
         match self {
             Self::Whisper(e) => e.transcribe(samples, language),
             Self::Parakeet(e) => e.transcribe(samples),
+            Self::Cohere(e) => e.transcribe(samples, language),
             Self::Qwen3(e) => {
                 let mut out = Transcript {
                     duration: samples.len() as f32 / 16000.0,
@@ -160,5 +221,29 @@ mod tests {
         assert_eq!(p[0].len() / 1600, 90);
         assert_eq!((p[0].len() + p[1].len()) / 1600, 180);
         assert_eq!(split_at_pauses(&x[..10], 100).len(), 1);
+    }
+
+    #[test]
+    fn tokens_become_sentences() {
+        let run = |p: &[(&str, f32, f32)]| {
+            let p: Vec<_> = p.iter().map(|(t, a, b)| (*a, *b, piece_bytes(t))).collect();
+            sentences(p.iter().map(|(a, b, t)| (*a, *b, &t[..])))
+        };
+        let s = run(&[
+            ("▁Hel", 0.0, 0.1),
+            ("lo", 0.1, 0.4),
+            (".", 0.8, 0.9),
+            ("", 0.9, 1.0),
+            ("▁You", 1.6, 2.0),
+            ("?", 2.0, 2.1),
+            ("▁You", 8.0, 8.1),
+        ]);
+        let texts: Vec<&str> = s.iter().map(|s| s.2.as_str()).collect();
+        assert_eq!(texts, ["Hello.", "You?", "You"]);
+        assert_eq!((s[0].1, s[1].0), (0.4, 1.6));
+        // A long pause, text without spaces, and a letter in two byte tokens.
+        assert_eq!(run(&[("▁a", 0.0, 0.1), ("▁b", 0.2, 0.3), ("▁c", 5.0, 5.1)]).len(), 2);
+        assert_eq!(run(&[("好。", 0.0, 0.1), ("好", 0.2, 0.3)]).len(), 2);
+        assert_eq!(run(&[("▁<", 0.0, 0.1), ("<0xC3>", 0.0, 0.1), ("<0xA9>", 0.0, 0.1)])[0].2, "<é");
     }
 }

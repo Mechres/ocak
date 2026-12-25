@@ -1,6 +1,6 @@
 # Supported models
 
-The 39 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
+The 40 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
 notes on its features, backends and limits. The short list is in the [README](../README.md#supported-models); speeds are in
 [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -40,5 +40,6 @@ notes on its features, backends and limits. The short list is in the [README](..
 | `qwen3a` + `qwen3vl` | Qwen3-ASR-1.7B | speech to text (`/v1/audio/transcriptions`, `ocak asr`); audio encoder on Vulkan or the CPU |
 | `whisper` | OpenAI Whisper, all sizes: tiny to large-v3 and large-v3-turbo, also the English-only ones (GGUFs with `stt.whisper.*` metadata, e.g. `handy-computer/whisper-large-v3-turbo-gguf`) | speech to text in about 100 languages with timestamps; one file, no projector; Vulkan and CPU |
 | `parakeet` | NVIDIA Parakeet TDT (GGUFs with `stt.parakeet.*` metadata, e.g. `parakeet-tdt-0.6b-v3`; made for v3) | speech to text in 25 European languages (no Turkish) with timestamps; finds the language itself and does not report it; the fastest speech model here; one file, no projector; Vulkan and CPU. CTC, RNN-T and streaming variants are refused |
+| `cohere_v2` | Cohere Transcribe 2.0 and 2.0 nano (GGUFs with `stt.cohere_v2.*` metadata, e.g. `handy-computer/cohere-transcribe-2.0-nano-gguf`) | speech to text in 14 languages (Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese; no Turkish) with timestamps; without `language` it finds the language itself and does not report it; verbatim transcripts only; one file, no projector; Vulkan and CPU |
 
 Other architectures can be served through a managed `llama-server` bridge.

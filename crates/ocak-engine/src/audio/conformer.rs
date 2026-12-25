@@ -44,20 +44,20 @@ fn lin(g: &GgufFile, base: &str, k: usize, m: usize) -> Result<Lin, EngineError>
 }
 
 /// LayerNorm, or RMSNorm when there is no bias.
-struct Norm {
+pub(crate) struct Norm {
     w: Vec<f32>,
     b: Option<Vec<f32>>,
 }
 
 impl Norm {
-    fn load(g: &GgufFile, base: &str, d: usize) -> Result<Self, EngineError> {
+    pub fn load(g: &GgufFile, base: &str, d: usize) -> Result<Self, EngineError> {
         Ok(Self {
             w: f32s(g, &format!("{base}.weight"), d)?,
             b: opt(g, &format!("{base}.bias"), d)?,
         })
     }
 
-    fn rows(&self, x: &[f32], eps: f32) -> Vec<f32> {
+    pub fn rows(&self, x: &[f32], eps: f32) -> Vec<f32> {
         let d = self.w.len();
         let mut y = vec![0f32; x.len()];
         y.par_chunks_mut(d).zip(x.par_chunks(d)).for_each(|(o, r)| match &self.b {
@@ -125,6 +125,16 @@ pub(crate) struct Settings {
     pub sub_silu: bool,
     /// Rotary positions with this base; None: relative positions.
     pub rope_theta: Option<f32>,
+    /// Also return the output of this block.
+    pub tap: Option<usize>,
+}
+
+/// What the encoder makes of a recording: `[n][d]`, and the same after block `tap` (else empty).
+#[derive(Default)]
+pub(crate) struct Encoded {
+    pub x: Vec<f32>,
+    pub tap: Vec<f32>,
+    pub n: usize,
 }
 
 pub(crate) struct Conformer {
@@ -142,7 +152,7 @@ pub(crate) struct Conformer {
     gpu: Option<vk::Gpu>,
 }
 
-fn silu(v: f32) -> f32 {
+pub(crate) fn silu(v: f32) -> f32 {
     v / (1.0 + (-v).exp())
 }
 
@@ -264,18 +274,18 @@ impl Conformer {
         Ok(())
     }
 
-    /// Encodes 16 kHz samples: `[positions][d]` and the number of positions.
-    pub fn encode(&self, samples: &[f32]) -> Result<(Vec<f32>, usize), EngineError> {
+    /// Encodes 16 kHz samples.
+    pub fn encode(&self, samples: &[f32]) -> Result<Encoded, EngineError> {
         let (mel, t) = nemo_log_mel(samples, self.s.n_mel);
         if t == 0 {
-            return Ok((Vec::new(), 0));
+            return Ok(Encoded::default());
         }
         #[cfg(feature = "vulkan")]
         if let Some(g) = &self.gpu {
             return g.run(self, &mel, t);
         }
         let (x, n) = self.subsample(&mel, t);
-        Ok((self.run(x, n), n))
+        Ok(self.run(x, n))
     }
 
     /// Mel frames `[t][n_mel]` to block inputs `[n][d]`.
@@ -381,17 +391,18 @@ impl Conformer {
         }
     }
 
-    fn run(&self, mut hid: Vec<f32>, n: usize) -> Vec<f32> {
+    fn run(&self, mut hid: Vec<f32>, n: usize) -> Encoded {
+        let mut tap = Vec::new();
         let (d, taps, g, eps) = (self.s.d, self.s.taps, &self.g, self.s.eps);
         let sin = self.s.rope_theta.is_none().then(|| self.sinusoids(n));
-        for b in &self.blocks {
+        for (i, b) in self.blocks.iter().enumerate() {
             self.ffn(&b.n1, &b.ff1, &mut hid, n);
             let xn = b.na.rows(&hid, eps);
             let (mut q, mut k, v) = (apply(&b.q, g, &xn, n), apply(&b.k, g, &xn, n), apply(&b.v, g, &xn, n));
             let rel = match &b.pos {
                 Pos::Rotary { qn, kn, theta } => {
-                    norm_rope(&mut q, qn, d, *theta, eps);
-                    norm_rope(&mut k, kn, d, *theta, eps);
+                    norm_rope(&mut q, qn, d, *theta, eps, 0);
+                    norm_rope(&mut k, kn, d, *theta, eps, 0);
                     None
                 }
                 Pos::Relative { proj, u, v } => {
@@ -427,21 +438,28 @@ impl Conformer {
             if let Some(o) = &b.out {
                 hid = o.rows(&hid, eps);
             }
+            if self.s.tap == Some(i) {
+                tap = hid.clone();
+            }
         }
-        hid
+        Encoded { x: hid, tap, n }
     }
 }
 
-/// RMSNorm of every head, then rotary positions over the pairs `(i, i + head_dim / 2)`.
-pub(crate) fn norm_rope(x: &mut [f32], w: &[f32], d: usize, theta: f32, eps: f32) {
+/// RMSNorm of every head, then rotary positions (`pos` for the first row) over the pairs `(i, i + head_dim / 2)`; theta 0:
+/// only the norm.
+pub(crate) fn norm_rope(x: &mut [f32], w: &[f32], d: usize, theta: f32, eps: f32, pos: usize) {
     let hd = w.len();
     let half = hd / 2;
     let inv: Vec<f32> = (0..half).map(|i| theta.powf(-((2 * i) as f32) / hd as f32)).collect();
     x.par_chunks_mut(d).enumerate().for_each(|(t, row)| {
         for h in row.chunks_exact_mut(hd) {
             rms(h, w, eps);
+            if theta == 0.0 {
+                continue;
+            }
             for i in 0..half {
-                let (s, c) = (t as f32 * inv[i]).sin_cos();
+                let (s, c) = ((pos + t) as f32 * inv[i]).sin_cos();
                 let (a, b) = (h[i], h[i + half]);
                 h[i] = a * c - b * s;
                 h[i + half] = a * s + b * c;
@@ -518,15 +536,33 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], rel: Option<(&[f32], &[f32], &[f32
 }
 
 #[cfg(feature = "vulkan")]
-mod vk {
+pub(crate) mod vk {
     use super::*;
     use crate::audio::encoder::vk::{lin, PAD_ELEMS};
     use crate::vision_gemma_vk::{be, up_lin, up_vec, VLin};
     use ocak_vk::{Buffer, Recorder, VkContext};
 
-    struct VNorm {
+    pub(crate) struct VNorm {
         w: Buffer,
         b: Option<Buffer>,
+    }
+
+    impl VNorm {
+        pub fn new(ctx: &Arc<VkContext>, n: &Norm) -> Result<Self, EngineError> {
+            Ok(Self {
+                w: up_vec(ctx, &n.w)?,
+                b: n.b.as_ref().map(|b| up_vec(ctx, b)).transpose()?,
+            })
+        }
+
+        /// Normalizes `n` rows of `d`.
+        pub fn run(&self, rec: &mut Recorder<'_>, x: &Buffer, out: &Buffer, d: u32, n: u32, eps: f32) {
+            match &self.b {
+                Some(b) => rec.layernorm_rows(x, 0, &self.w, b, out, 0, d, n, eps),
+                None => rec.rms_norm_batch(x, 0, &self.w, 0, out, 0, d, eps, n),
+            }
+            rec.barrier();
+        }
     }
 
     struct VFfn {
@@ -586,11 +622,7 @@ mod vk {
 
     impl Work {
         fn norm(&self, rec: &mut Recorder<'_>, m: &VNorm, out: &Buffer) {
-            match &m.b {
-                Some(b) => rec.layernorm_rows(&self.hid, 0, &m.w, b, out, 0, self.d, self.n, self.eps),
-                None => rec.rms_norm_batch(&self.hid, 0, &m.w, 0, out, 0, self.d, self.eps, self.n),
-            }
-            rec.barrier();
+            m.run(rec, &self.hid, out, self.d, self.n, self.eps);
         }
 
         fn ffn(&self, rec: &mut Recorder<'_>, norm: &VNorm, f: &VFfn) {
@@ -622,12 +654,7 @@ mod vk {
             if !widths.contains(&hd) {
                 return Err(bad(format!("no GPU kernel for heads of {hd} channels")));
             }
-            let norm = |n: &Norm| -> Result<VNorm, EngineError> {
-                Ok(VNorm {
-                    w: up_vec(ctx, &n.w)?,
-                    b: n.b.as_ref().map(|b| up_vec(ctx, b)).transpose()?,
-                })
-            };
+            let norm = |n: &Norm| VNorm::new(ctx, n);
             let one = |l: &Lin| up_lin(ctx, &e.g, &[l], false, false);
             let ffn = |f: &Ffn| -> Result<VFfn, EngineError> {
                 Ok(VFfn {
@@ -711,7 +738,7 @@ mod vk {
         }
 
         /// Mel frames `[t][n_mel]` to the encoder's output and its number of positions.
-        pub fn run(&self, e: &Conformer, mel: &[f32], t: usize) -> Result<(Vec<f32>, usize), EngineError> {
+        pub fn run(&self, e: &Conformer, mel: &[f32], t: usize) -> Result<Encoded, EngineError> {
             let (ctx, d, ff) = (&self.ctx, e.s.d, e.s.d_ff);
             let n = t.div_ceil(2).div_ceil(2).div_ceil(2);
             let hd = (d / e.s.n_head) as u32;
@@ -740,6 +767,9 @@ mod vk {
             // Submits stay short for slow GPUs: the driver kills jobs that run for seconds.
             let per_submit = if n > 512 { 2 } else { 4 };
             let mut out = vec![0f32; n * d];
+            let mut tap = vec![0f32; if e.s.tap.is_some() { n * d } else { 0 }];
+            let tap_buf = mk(tap.len())?;
+            let mut at = 0;
             let last = self.blocks.len().div_ceil(per_submit).max(1) - 1;
             for (i, chunk) in self.blocks.chunks(per_submit).enumerate() {
                 let mut rec = ctx.try_begin().map_err(be)?;
@@ -755,7 +785,22 @@ mod vk {
                             rec.attention_rel(&w.qkv, &w.pos, &b.pos, &w.attn, nn, heads, hd, scale);
                         }
                         (None, theta) => {
-                            rec.qk_norm_rope(&w.qkv, &b.pos, nn, heads, hd, e.s.eps, theta.unwrap_or(10000.0));
+                            for i in 0..2 {
+                                let theta = theta.unwrap_or(0.0);
+                                rec.head_norm_rope(
+                                    &w.qkv,
+                                    i * d as u64,
+                                    3 * dd,
+                                    nn,
+                                    heads,
+                                    hd,
+                                    &b.pos,
+                                    i as u32 * hd,
+                                    e.s.eps,
+                                    theta,
+                                    0,
+                                );
+                            }
                             rec.barrier();
                             rec.attention_bidir_wide(&w.qkv, &w.attn, nn, heads, hd, scale);
                         }
@@ -779,15 +824,23 @@ mod vk {
                         rec.copy(&w.xn, 0, &w.hid, 0, nn * dd);
                         rec.barrier();
                     }
+                    if e.s.tap == Some(at) {
+                        rec.copy(&w.hid, 0, &tap_buf, 0, nn * dd);
+                        rec.barrier();
+                    }
+                    at += 1;
                 }
                 if i == last {
-                    rec.finish_and_read(&mut [(&w.hid, 0, bytemuck::cast_slice_mut(&mut out))])
-                        .map_err(be)?;
+                    let mut reads = vec![(&w.hid, 0, bytemuck::cast_slice_mut(&mut out))];
+                    if !tap.is_empty() {
+                        reads.push((&tap_buf, 0, bytemuck::cast_slice_mut(&mut tap)));
+                    }
+                    rec.finish_and_read(&mut reads).map_err(be)?;
                 } else {
                     rec.finish_and_wait().map_err(be)?;
                 }
             }
-            Ok((out, n))
+            Ok(Encoded { x: out, tap, n })
         }
     }
 }

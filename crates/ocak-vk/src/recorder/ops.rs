@@ -1951,26 +1951,71 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// RMSNorm of the query and key heads of fused qkv rows (`w` = `[q norm | k norm]`), then rotary positions, in place.
-    pub fn qk_norm_rope(&mut self, qkv: &Buffer, w: &Buffer, n: u32, heads: u32, head_dim: u32, eps: f32, theta: f32) {
+    /// RMSNorm of the heads of `rows` rows, then rotary positions `pos..` unless `theta` is 0, in place. Row `r` has
+    /// `heads` heads from `x_off + r * stride` on; `w[w_off..]` is the norm's weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_norm_rope(
+        &mut self,
+        x: &Buffer,
+        x_off: u64,
+        stride: u32,
+        rows: u32,
+        heads: u32,
+        head_dim: u32,
+        w: &Buffer,
+        w_off: u32,
+        eps: f32,
+        theta: f32,
+        pos: u32,
+    ) {
         assert!(head_dim.is_multiple_of(2));
-        let pc = [heads, head_dim, eps.to_bits(), theta.to_bits()];
+        let pc = [off_u32(x_off), stride, head_dim, w_off, eps.to_bits(), theta.to_bits(), pos];
         self.dispatch_raw(
             &self.ctx.pipelines.qk_norm_rope,
-            &[qkv.buf, w.buf],
+            &[x.buf, w.buf],
             bytemuck::cast_slice(&pc),
-            2 * heads,
-            n,
+            heads,
+            rows,
+            1,
+        );
+    }
+
+    /// `attention_one` for heads of up to 128 channels and grouped keys / values: `k` / `v` rows have `kd` channels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_one_wide(
+        &mut self,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        out: &Buffer,
+        n: u32,
+        d: u32,
+        kd: u32,
+        head_dim: u32,
+        scale: f32,
+    ) {
+        assert!(head_dim <= 128 && head_dim.is_multiple_of(4) && (1..=2048).contains(&n));
+        assert!(d.is_multiple_of(kd) && kd.is_multiple_of(head_dim));
+        let pc = [n, d, head_dim, scale.to_bits(), kd];
+        self.dispatch_raw(
+            &self.ctx.pipelines.attention_one_wide,
+            &[q.buf, k.buf, v.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            d / head_dim,
+            1,
             1,
         );
     }
 
     /// Head widths of `attention_bidir_wide` / `attention_rel`.
-    pub const WIDE_HEADS: [u32; 2] = [128, 160];
+    pub const WIDE_HEADS: [u32; 3] = [96, 128, 160];
     pub const REL_HEADS: [u32; 1] = [128];
 
-    /// Bidirectional attention over fused qkv rows `[n][q | k | v]` for heads of 128 or 160 channels.
+    /// Bidirectional attention over fused qkv rows `[n][q | k | v]` for heads of 96, 128 or 160 channels.
     pub fn attention_bidir_wide(&mut self, qkv: &Buffer, out: &Buffer, n: u32, heads: u32, head_dim: u32, scale: f32) {
+        if head_dim == 96 {
+            return self.attention_bidir(qkv, out, n, heads, head_dim, heads * head_dim, scale);
+        }
         let pipe = match head_dim {
             128 => &self.ctx.pipelines.attention_bidir_128,
             160 => &self.ctx.pipelines.attention_bidir_160,

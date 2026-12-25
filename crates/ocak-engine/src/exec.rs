@@ -8,6 +8,9 @@ pub enum EngineError {
     Backend(String),
     #[error("context overflow: {0}")]
     Context(String),
+    /// A request the model cannot take, such as an unknown language.
+    #[error("{0}")]
+    Input(String),
     #[error("KV cache exhausted")]
     KvExhausted,
     /// No device memory for another hybrid sequence slot right now; retry once one finishes.
