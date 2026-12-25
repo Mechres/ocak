@@ -2,12 +2,12 @@
 //! walks over its output (80 ms per position) and writes a token or skips ahead at each step. The encoder runs on Vulkan
 //! or the CPU, the transducer always on the CPU.
 
-use crate::asr::split_at_pauses;
-use crate::audio_enc::{add, apply, check_lin, lin};
-use crate::conformer::{f32s, Conformer, Settings, FRAME_S};
+use super::asr::{is_silent, AsrSegment, Transcript};
+use crate::audio::asr::split_at_pauses;
+use crate::audio::conformer::{f32s, Conformer, Settings, FRAME_S};
+use crate::audio::encoder::{add, apply, check_lin, lin};
 use crate::exec::EngineError;
 use crate::vision_gemma::{req_t, Lin, LinW};
-use crate::whisper::{is_silent, AsrSegment, Transcript};
 use ocak_gguf::GgufFile;
 use std::path::Path;
 use std::sync::Arc;

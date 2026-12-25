@@ -191,7 +191,7 @@ Decided against, or not possible here, with the reason:
   by layer (every token's key and value first, then every token attends to the whole block, `attention_swa_cap_vis`),
   causal blocks and audio go token by token; checked with Gemma 3 4B and Gemma 4 E2B (pictures, JFK clip), not with
   the 12B+ models, which are too slow there.
-- **Audio (Gemma 4)**: `audio_gemma.rs` (CPU reference) and `audio_gemma_vk.rs` (the conformer blocks on Vulkan, cosine
+- **Audio (Gemma 4)**: `audio/gemma.rs` (CPU reference) and `audio/gemma_vk.rs` (the conformer blocks on Vulkan, cosine
   0.9998+ against the CPU; the log-mel, subsampling convolutions and output projections stay on the CPU): the `gemma4a` conformer (E2B / E4B: log-mel, two stride-2 convolutions,
   12 blocks of half-step FFN, chunked local attention with relative positions and a 50 soft cap, depthwise causal
   convolution) and the `gemma4ua` raw-frame embedder (12B), checked against libmtmd `mtmd_encode_chunk` embeddings
@@ -199,22 +199,22 @@ Decided against, or not possible here, with the reason:
   (`Executor::set_media_audio`), plain RoPE positions, `<|audio|>` expanded like the image placeholder. WAV through the
   built-in parser; MP3 / FLAC / Ogg Vorbis / AAC-LC / ALAC (MP4, raw ADTS) / WebM through `symphonia` and Opus (Ogg,
   WebM) through the pure-Rust `opus-decoder` on symphonia's packets, honouring the OpusHead pre-skip
-  (`asr::decode_audio_mono_16k`; checked against ffmpeg's libopus decode: 78 dB SNR, SILK bit-exact, and against
+  (`audio::decode::decode_audio_mono_16k`; checked against ffmpeg's libopus decode: 78 dB SNR, SILK bit-exact, and against
   ffmpeg's AAC / Vorbis decodes at 44 dB; fixtures in `crates/ocak-engine/tests/fixtures/audio`). Known limits: MP4
   edit lists are not applied (M4A keeps its ~23 ms encoder delay), HE-AAC with implicit (in-band) SBR decodes at the
   core rate without a warning, and `opus-decoder` panics in debug builds on some 60 ms CELT frames (an overflowing
   shift in the collapse mask; harmless in release, and caught either way). The Qwen3-ASR
   `/v1/audio/transcriptions` route reads the multipart `file` part (or a raw body) with any of these. Encoding: ~0.3 s per 30 s on Vulkan, ~3.3 s on the CPU.
-- **Whisper (`whisper`)**: `whisper.rs` (CPU decoder, Vulkan decoder, windows and timestamp rules after OpenAI's code)
-  and `audio_enc.rs` (the encoder, CPU and Vulkan, shared with Qwen3-ASR). Same text as whisper.cpp on short clips; on 20
-  minutes of an audiobook 96% of the book's words with no gaps. GPU against CPU: `whisper::tests::gpu_matches_cpu` with
+- **Whisper (`whisper`)**: `audio/whisper.rs` (CPU decoder, Vulkan decoder, windows and timestamp rules after OpenAI's code)
+  and `audio/encoder.rs` (the encoder, CPU and Vulkan, shared with Qwen3-ASR). Same text as whisper.cpp on short clips; on 20
+  minutes of an audiobook 96% of the book's words with no gaps. GPU against CPU: `audio::whisper::tests::gpu_matches_cpu` with
   `OCAK_TEST_WHISPER_MODEL`. Not done: translation to English, word timestamps, the text of the last window as context,
   and whisper.cpp's own `ggml-*.bin` files.
-- **Parakeet (`parakeet`)**: `parakeet.rs` (LSTM predictor, joint network and greedy TDT decoding, always on the CPU) and
-  `conformer.rs` (mel frames, strided convolutions and conformer blocks, CPU and Vulkan: `conv2d_s2.comp`,
+- **Parakeet (`parakeet`)**: `audio/parakeet.rs` (LSTM predictor, joint network and greedy TDT decoding, always on the CPU) and
+  `audio/conformer.rs` (mel frames, strided convolutions and conformer blocks, CPU and Vulkan: `conv2d_s2.comp`,
   `attention_rel.comp`, `conformer_conv.comp`). Pieces of 30 s cut in pauses: 20 to 60 s give the same accuracy, 120 s skipped
-  words. GPU against CPU: `parakeet::tests::gpu_matches_cpu` with `OCAK_TEST_PARAKEET_MODEL`. Only v3 Q8_0 was tested. The
-  rotary / SwiGLU / RMSNorm paths in `conformer.rs` are for Cohere Transcribe and have not run on a model yet.
+  words. GPU against CPU: `audio::parakeet::tests::gpu_matches_cpu` with `OCAK_TEST_PARAKEET_MODEL`. Only v3 Q8_0 was tested. The
+  rotary / SwiGLU / RMSNorm paths in `audio/conformer.rs` are for Cohere Transcribe and have not run on a model yet.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are

@@ -3,8 +3,8 @@
 //! SiLU FFNs and relative positions; Cohere has RMSNorm, SwiGLU FFNs, QK norm and rotary positions. A CPU version and a
 //! Vulkan one that is checked against it.
 
-use crate::asr::mel_filters;
-use crate::audio_enc::{add, apply};
+use super::mel::nemo_log_mel;
+use crate::audio::encoder::{add, apply};
 use crate::exec::EngineError;
 use crate::vision_gemma::{Lin, LinW};
 use ocak_gguf::{GgmlType, GgufFile};
@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 /// Seconds per encoder position.
 pub(crate) const FRAME_S: f32 = 0.08;
-const HOP: usize = 160;
 
 fn bad(m: impl Into<String>) -> EngineError {
     EngineError::Unsupported(format!("speech encoder: {}", m.into()))
@@ -32,7 +31,7 @@ fn opt(g: &GgufFile, name: &str, len: usize) -> Result<Option<Vec<f32>>, EngineE
     g.tensor(name).map(|_| f32s(g, name, len)).transpose()
 }
 
-/// `audio_enc::lin` that also takes a pointwise convolution (`[1, k, m]`) as a matrix.
+/// `encoder::lin` that also takes a pointwise convolution (`[1, k, m]`) as a matrix.
 fn lin(g: &GgufFile, base: &str, k: usize, m: usize) -> Result<Lin, EngineError> {
     let mut l = Lin::load(g, base, false)?;
     if let LinW::Gguf(t) = &mut l.w {
@@ -40,81 +39,8 @@ fn lin(g: &GgufFile, base: &str, k: usize, m: usize) -> Result<Lin, EngineError>
             t.ne = [t.ne[1], t.ne[2], t.ne[3], 1];
         }
     }
-    crate::audio_enc::check_lin(g, &l, base, k, m)?;
+    crate::audio::encoder::check_lin(g, &l, base, k, m)?;
     Ok(l)
-}
-
-/// Log-mel frames as NeMo computes them (pre-emphasis, 25 ms windows every 10 ms, each band normalized over the
-/// recording): `[frames][n_mel]` and the number of frames.
-pub(crate) fn log_mel(samples: &[f32], n_mel: usize) -> (Vec<f32>, usize) {
-    const N: usize = 512;
-    const WIN: usize = 400;
-    const BINS: usize = N / 2 + 1;
-    let n = samples.len() / HOP;
-    if n == 0 {
-        return (Vec::new(), 0);
-    }
-    let x: Vec<f32> = (0..samples.len())
-        .map(|i| if i == 0 { samples[0] } else { samples[i] - 0.97 * samples[i - 1] })
-        .collect();
-    let tau = 2.0 * std::f64::consts::PI;
-    let hann: Vec<f32> = (0..WIN)
-        .map(|i| (0.5 - 0.5 * (tau * i as f64 / (WIN - 1) as f64).cos()) as f32)
-        .collect();
-    let tw: Vec<(f32, f32)> = (0..N / 2)
-        .map(|i| {
-            let a = -tau * i as f64 / N as f64;
-            (a.cos() as f32, a.sin() as f32)
-        })
-        .collect();
-    let fb = mel_filters(n_mel, N);
-    // First and last bin of each band.
-    let span: Vec<(usize, usize)> = fb
-        .chunks_exact(BINS)
-        .map(|r| {
-            let a = r.iter().position(|v| *v > 0.0).unwrap_or(0);
-            (a, r.iter().rposition(|v| *v > 0.0).map_or(a, |b| b + 1))
-        })
-        .collect();
-    let mut mel = vec![0f32; n * n_mel];
-    mel.par_chunks_mut(n_mel).enumerate().for_each(|(f, out)| {
-        // The window is centred on sample `f * HOP`; outside the recording is silence.
-        let mut c = [(0f32, 0f32); N];
-        for (i, h) in hann.iter().enumerate() {
-            if let Some(v) = (f * HOP + i).checked_sub(WIN / 2).and_then(|p| x.get(p)) {
-                let at = (N - WIN) / 2 + i;
-                c[(at as u32).reverse_bits() as usize >> (32 - N.trailing_zeros())].0 = v * h;
-            }
-        }
-        let mut half = 1;
-        while half < N {
-            for s in (0..N).step_by(2 * half) {
-                for j in 0..half {
-                    let (wr, wi) = tw[j * (N / 2 / half)];
-                    let (a, b) = (c[s + j], c[s + j + half]);
-                    let t = (b.0 * wr - b.1 * wi, b.0 * wi + b.1 * wr);
-                    c[s + j] = (a.0 + t.0, a.1 + t.1);
-                    c[s + j + half] = (a.0 - t.0, a.1 - t.1);
-                }
-            }
-            half *= 2;
-        }
-        for (m, o) in out.iter_mut().enumerate() {
-            let (a, b) = span[m];
-            let e: f32 = (a..b).map(|k| fb[m * BINS + k] * (c[k].0 * c[k].0 + c[k].1 * c[k].1)).sum();
-            *o = (e + 2f32.powi(-24)).ln();
-        }
-    });
-    for m in 0..n_mel {
-        let col = || (0..n).map(|f| mel[f * n_mel + m] as f64);
-        let mean = col().sum::<f64>() / n as f64;
-        let var = col().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (n as f64 - 1.0).max(1.0);
-        let s = 1.0 / (var.sqrt() + 1e-5);
-        for f in 0..n {
-            mel[f * n_mel + m] = ((mel[f * n_mel + m] as f64 - mean) * s) as f32;
-        }
-    }
-    (mel, n)
 }
 
 /// LayerNorm, or RMSNorm when there is no bias.
@@ -135,7 +61,7 @@ impl Norm {
         let d = self.w.len();
         let mut y = vec![0f32; x.len()];
         y.par_chunks_mut(d).zip(x.par_chunks(d)).for_each(|(o, r)| match &self.b {
-            Some(b) => o.copy_from_slice(&crate::asr::layer_norm(r, &self.w, b, eps)),
+            Some(b) => o.copy_from_slice(&crate::nn::layer_norm(r, &self.w, b, eps)),
             None => {
                 o.copy_from_slice(r);
                 rms(o, &self.w, eps);
@@ -340,7 +266,7 @@ impl Conformer {
 
     /// Encodes 16 kHz samples: `[positions][d]` and the number of positions.
     pub fn encode(&self, samples: &[f32]) -> Result<(Vec<f32>, usize), EngineError> {
-        let (mel, t) = log_mel(samples, self.s.n_mel);
+        let (mel, t) = nemo_log_mel(samples, self.s.n_mel);
         if t == 0 {
             return Ok((Vec::new(), 0));
         }
@@ -552,7 +478,7 @@ fn axpy(avx2: bool, a: f32, x: &[f32], y: &mut [f32]) {
 fn attention(q: &[f32], k: &[f32], v: &[f32], rel: Option<(&[f32], &[f32], &[f32])>, n: usize, d: usize, n_head: usize) -> Vec<f32> {
     let hd = d / n_head;
     let scale = 1.0 / (hd as f32).sqrt();
-    let avx2 = crate::audio_enc::has_avx2();
+    let avx2 = crate::audio::encoder::has_avx2();
     // One row per channel, so that a query scores all keys of a channel at once.
     let turn = |x: &[f32]| {
         let rows = x.len() / d;
@@ -580,7 +506,7 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], rel: Option<(&[f32], &[f32], &[f32
                         axpy(avx2, x + v[c], &p[c * (2 * n - 1) + n - 1 - t..][..n], sc);
                     }
                 }
-                let l = 1.0 / crate::audio_enc::exp_scaled(avx2, sc, scale);
+                let l = 1.0 / crate::audio::encoder::exp_scaled(avx2, sc, scale);
                 let o = &mut row[h * hd..(h + 1) * hd];
                 for (s, w) in sc.iter().enumerate() {
                     axpy(avx2, w * l, &v[s * d + h * hd..s * d + (h + 1) * hd], o);
@@ -594,7 +520,7 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], rel: Option<(&[f32], &[f32], &[f32
 #[cfg(feature = "vulkan")]
 mod vk {
     use super::*;
-    use crate::audio_enc::vk::{lin, PAD_ELEMS};
+    use crate::audio::encoder::vk::{lin, PAD_ELEMS};
     use crate::vision_gemma_vk::{be, up_lin, up_vec, VLin};
     use ocak_vk::{Buffer, Recorder, VkContext};
 

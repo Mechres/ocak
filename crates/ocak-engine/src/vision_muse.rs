@@ -15,8 +15,8 @@
 //!
 //! Image tokens are causal in the decoder and take plain sequential positions.
 
-use crate::asr::{gelu_erf, layer_norm};
 use crate::exec::EngineError;
+use crate::nn::{gelu_erf, layer_norm};
 use crate::vision::{dot, VisionEmbeds};
 use crate::vision_gemma::{req_f32, Lin};
 use ocak_gguf::GgufFile;

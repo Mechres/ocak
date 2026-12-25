@@ -877,7 +877,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         } => {
             let file = file.or(wav).ok_or_else(|| anyhow::anyhow!("no audio file given"))?;
             let model = model.unwrap_or_else(|| default_models_dir().join("Qwen3-ASR-1.7B/Qwen3-ASR-1.7B-Q8_0.gguf"));
-            let mmproj = mmproj.or_else(|| ocak_engine::asr::find_mmproj(&model));
+            let mmproj = mmproj.or_else(|| ocak_engine::audio::asr::find_mmproj(&model));
             let bk = match backend.as_str() {
                 "cpu" => BackendKind::CpuAvx2,
                 "hip" => BackendKind::Hip,
@@ -886,9 +886,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             };
             let bytes = std::fs::read(&file)?;
             let ext = file.extension().and_then(|e| e.to_str());
-            let samples = ocak_engine::asr::decode_audio_mono_16k_hinted(&bytes, ext)?;
+            let samples = ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&bytes, ext)?;
             let t0 = std::time::Instant::now();
-            let mut asr = ocak_engine::asr::AsrEngine::load(&model, mmproj.as_deref(), bk)?;
+            let mut asr = ocak_engine::audio::asr::AsrEngine::load(&model, mmproj.as_deref(), bk)?;
             let load = t0.elapsed().as_secs_f64();
             let t1 = std::time::Instant::now();
             let r = asr.transcribe(&samples, language.as_deref())?;

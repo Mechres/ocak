@@ -2,9 +2,11 @@
 //! cross attention that writes text and timestamp tokens. The windows, the timestamp rules and the fallback to higher
 //! temperatures follow OpenAI's reference. A CPU decoder and a Vulkan one behind the same small interface.
 
-use crate::asr::{gelu_erf, log_mel_frames};
-use crate::audio_enc::{add, apply, lin, softmax, AudioEncoder, Norm};
+use super::asr::{is_silent, AsrSegment, Transcript};
+use super::mel::log_mel_frames;
+use crate::audio::encoder::{add, apply, lin, softmax, AudioEncoder, Norm};
 use crate::exec::EngineError;
+use crate::nn::gelu_erf;
 use crate::vision_gemma::{Lin, LinW};
 use ocak_gguf::{GgmlType, GgufFile, TensorInfo};
 use rayon::prelude::*;
@@ -16,24 +18,6 @@ const EPS: f32 = 1e-5;
 const FRAMES: usize = 3000;
 /// Seconds per timestamp step.
 const TS_STEP: f32 = 0.02;
-
-/// A stretch of speech with its place in the recording, in seconds.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AsrSegment {
-    pub start: f32,
-    pub end: f32,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Transcript {
-    pub text: String,
-    /// ISO 639-1 code, when the model tells.
-    pub language: Option<String>,
-    pub segments: Vec<AsrSegment>,
-    /// Length of the recording in seconds.
-    pub duration: f32,
-}
 
 struct DecBlock {
     ln_self: Norm,
@@ -354,7 +338,7 @@ impl Runner for CpuRunner {
 #[cfg(feature = "vulkan")]
 mod vk {
     use super::*;
-    use crate::audio_enc::vk::{lin, unfolded_conv, AudioEncoderVk, VNorm, PAD_ELEMS};
+    use crate::audio::encoder::vk::{lin, unfolded_conv, AudioEncoderVk, VNorm, PAD_ELEMS};
     use crate::vision_gemma_vk::{be, up_lin, up_vec, VLin};
     use ocak_vk::{Buffer, Recorder, VkContext};
 
@@ -544,11 +528,6 @@ fn is_looping(t: &[u32]) -> bool {
     let all = t.len() - 2;
     let distinct: std::collections::HashSet<&[u32]> = t.windows(3).collect();
     (distinct.len() as f32) < 0.4 * all as f32
-}
-
-/// Nothing louder than -66 dB: speech models write "Thank you." for that.
-pub(crate) fn is_silent(x: &[f32]) -> bool {
-    x.iter().all(|v| v.abs() < 5e-4)
 }
 
 /// `log(sum(exp(x)))` over finite values.

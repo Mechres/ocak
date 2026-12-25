@@ -5,7 +5,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ocak_engine::asr::{AsrSegment, Transcript};
+use ocak_engine::audio::asr::{AsrSegment, Transcript};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -203,7 +203,7 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
         (!body.is_empty()).then(|| (body.to_vec(), None))
     };
     if let Some((audio_bytes, ext_hint)) = audio {
-        let mmproj_path = ocak_engine::asr::find_mmproj(&entry.path).filter(|_| !standalone);
+        let mmproj_path = ocak_engine::audio::asr::find_mmproj(&entry.path).filter(|_| !standalone);
         if standalone || mmproj_path.is_some() {
             if let Err(e) = st.ensure_asr(&entry, mmproj_path.as_deref()).await {
                 if standalone {
@@ -221,7 +221,7 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
                     if aid != &model_id {
                         return Err("ASR model swapped".to_string());
                     }
-                    let out = ocak_engine::asr::decode_audio_mono_16k_hinted(&audio_bytes, ext_hint.as_deref())
+                    let out = ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&audio_bytes, ext_hint.as_deref())
                         .and_then(|samples| eng.transcribe(&samples, language.as_deref()));
                     match out {
                         Ok(text) => {

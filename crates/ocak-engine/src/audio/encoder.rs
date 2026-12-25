@@ -1,8 +1,8 @@
 //! The transformer encoder that Whisper and Qwen3-ASR share: pre-LN blocks with bidirectional attention and an erf GELU
 //! FFN, no positions inside the blocks. A CPU version and a Vulkan one that is checked against it.
 
-use crate::asr::{gelu_erf, layer_norm};
 use crate::exec::EngineError;
+use crate::nn::{gelu_erf, layer_norm};
 use crate::vision_gemma::{Lin, LinW};
 use ocak_gguf::GgufFile;
 use rayon::prelude::*;
