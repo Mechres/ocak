@@ -1,7 +1,10 @@
 # Benchmarks
 
 Hardware: AMD Ryzen 5 5600, Radeon RX 6700 XT 12 GB (RDNA 2, `gfx1031`), 32 GB RAM, Linux with
-Mesa RADV (Vulkan) and ROCm (HIP). Measured on 2026-12-14 at commit `a1b0e4b` (idle GPU) with
+Mesa RADV (Vulkan) and ROCm (HIP). Measured on 2026-12-24/25 (idle GPU, one model per process, median of three runs after a
+warm-up run) at commit `09c09ab` (Vulkan) and `09ed683` (HIP). Exceptions: rows marked 2026-12-14 are from commit
+`a1b0e4b`, and Flint, SenseNova Loop, GigaChat 4, Raon-1, Relic-Y2K and LFM2.5-24B were measured once,
+earlier on 2026-12-24. Command:
 
 ```bash
 ocak bench --prompt-tokens 512 --decode-tokens 64 [--backend hip]
@@ -16,42 +19,55 @@ differences under ~5% as run-to-run clock/thermal noise.
 
 | Model | Architecture | Size | Prefill (tok/s) | Decode (tok/s) | MTP |
 | :--- | :--- | ---: | ---: | ---: | :---: |
-| **Qwen4-35B-A3B UD-IQ4_XS** | `qwen4exp` (MoE) | 29.84 GiB | **582** | **79** | 100% |
-| Gemma 3 1B Q4_K_M | `gemma3` | 0.75 GiB | 5374 | 261 | |
-| Qwen3-ASR-1.7B Q8_0 | `qwen3vl` | 2.02 GiB | 4914 | 163 | |
-| LFM3-1.7B-AD Q6_K | `lfm3` | 1.48 GiB | 4746 | 194 | |
-| Qwen3-1.7B Q4_K_M | `qwen3` | 1.03 GiB | 4563 | 226 | |
-| Qwen3-VL-2B Q4_K_M | `qwen3vl` | 1.03 GiB | 4547 | 227 | |
-| LFM2.5-8B-A1B Q4_K_M (2026-12-24) | `lfm2moe` (MoE) | 4.80 GiB | 4125 | 263 | |
-| MiniCPM5-2B Q4_K_M | `llama` | 1.45 GiB | 3273 | 182 | |
-| LFM2.5-2.6B Q4_K_M | `lfm2` | 1.56 GiB | 3167 | 184 | |
-| Gemma 4 E2B Q4_K_M | `gemma4` | 2.89 GiB | 2721 | 144 | |
-| Gemma 3 4B Q4_K_M | `gemma3` | 2.32 GiB | 2456 | 115 | |
-| Qwen3-VL-4B Q4_K_M | `qwen3vl` | 2.33 GiB | 2265 | 113 | |
-| Qwen3-4B Q4_K_M | `qwen3` | 2.33 GiB | 2250 | 113 | |
-| Qwen3.5-4B Q4_K_M | `qwen35` | 2.55 GiB | 2240 | 106 | |
-| Sharp-Spark-X2.5-4B Q4_K_XL (2026-12-24) | `spark2_5` | 2.49 GiB | 2005 | 107 | |
-| Gemma 4 E4B Q4_K_M | `gemma4` | 4.64 GiB | 1744 | 89 | |
-| LFM2.5-24B-A2B Q4_K_M (2026-12-24, experts in VRAM + host; 112-142 in chat answers) | `lfm2moe` (MoE) | 13.53 GiB | 1245 | 150 | |
-| Nanbeige4.3-3B Q4_K_M | `nanbeige` (22x2 looped) | 2.60 GiB | 1211 | 67 | |
-| Qwopus3.5-9B Q4_K_M | `qwen35` | 5.24 GiB | 1158 | 63 | |
-| Qwen3-VL-8B Q4_K_M | `qwen3vl` | 4.68 GiB | 1135 | 67 | |
-| Ornith-1.5-9B Q4_K_M | `qwen35` | 5.38 GiB | 1122 | 122 | 98% |
-| Xing4.0-29B-A4B IQ3_M | `xing4_0` (MoE) | 12.92 GiB | 884 | 54 | |
-| Gemma 4 12B Q4_K_M | `gemma4` | 6.63 GiB | 680 | 43 | |
-| MiniCPM5-15B-A2.5B Q4_K_M | `minicpm5_moe` (MoE) | 8.49 GiB | 570 | 69 | |
-| Inkling-2-Mini Q4_K_XL | `inkling2_loop` (MoE) | 16.42 GiB | 477 | 44 | |
-| Qwen3-30B-A3B Q4_K_M | `qwen3moe` (MoE) | 17.28 GiB | 427 | 84 | |
-| Qwen3.8-27B UD-IQ2_S | `qwen35` | 7.80 GiB | 358 | 36 | |
-| RVN IQ2_S | `qwen35` | 9.14 GiB | 344 | 69 | 100% |
-| Ternary-Bonsai-2.5-27B PTQ1_0 | `qwen35` | 5.80 GiB | 329 | 37 | 100% |
+| **Qwen4-35B-A3B UD-IQ4_XS** (experts in VRAM + host) | `qwen4exp` (MoE) | 29.84 GiB | **892** | **101** | 100% |
+| Bienenelfe Mini 12B Q4_K_M | `bienenelfe1` (MoE) | 7.45 GiB | 6341 | 183 | |
+| Gemma 3 1B Q4_K_M (2026-12-14) | `gemma3` | 0.75 GiB | 5374 | 261 | |
+| Qwen3-ASR-1.7B Q8_0 | `qwen3vl` | 2.02 GiB | 5058 | 166 | |
+| LFM3-1.7B-AD Q6_K | `lfm3` | 1.48 GiB | 4959 | 195 | |
+| Qwen3-1.7B Q4_K_M | `qwen3` | 1.03 GiB | 4777 | 233 | |
+| Qwen3-VL-2B Q4_K_M | `qwen3vl` | 1.03 GiB | 4768 | 233 | |
+| LFM2.5-8B-A1B Q4_K_M | `lfm2moe` (MoE) | 4.80 GiB | 4213 | 266 | |
+| MiniCPM5-2B Q4_K_M | `llama` | 1.45 GiB | 3437 | 184 | |
+| LFM2.5-2.6B Q4_K_M | `lfm2` | 1.56 GiB | 3348 | 184 | |
+| Gemma 4 E2B Q4_K_M (2026-12-14) | `gemma4` | 2.89 GiB | 2721 | 144 | |
+| Gemma 3 4B Q4_K_M | `gemma3` | 2.32 GiB | 2520 | 116 | |
+| MiniCPM5-15B-A2.5B Q4_K_M | `minicpm5_moe` (MoE) | 8.49 GiB | 2453 | 158 | |
+| Qwen3.5-4B Q4_K_M | `qwen35` | 2.55 GiB | 2275 | 106 | |
+| Qwen3-VL-4B Q4_K_M (2026-12-14) | `qwen3vl` | 2.33 GiB | 2265 | 113 | |
+| Qwen3-4B Q4_K_M (2026-12-14) | `qwen3` | 2.33 GiB | 2250 | 113 | |
+| Sharp-Spark-X2.5-4B Q4_K_XL | `spark2_5` | 2.49 GiB | 2073 | 108 | |
+| Gemma 4 E4B Q4_K_M | `gemma4` | 4.64 GiB | 1893 | 90 | |
+| gpt-oss-20b Q4_K_M | `gpt-oss` (MoE) | 10.83 GiB | 1683 | 109 | |
+| Gemma 4 26B-A4B QAT UD-Q4_K_XL (experts in VRAM + host) | `gemma4` (MoE) | 13.27 GiB | 1428 | 72 | |
+| Nanbeige4.3-3B Q4_K_M | `nanbeige` (22x2 looped) | 2.60 GiB | 1264 | 69 | |
+| LFM2.5-24B-A2B Q4_K_M (experts in VRAM + host; 112-142 in chat answers) | `lfm2moe` (MoE) | 13.53 GiB | 1245 | 150 | |
+| Qwopus3.5-9B Q4_K_M | `qwen35` | 5.24 GiB | 1187 | 63 | |
+| Qwen3-VL-8B Q4_K_M (2026-12-14) | `qwen3vl` | 4.68 GiB | 1135 | 67 | |
+| Ornith-1.5-9B Q4_K_M (2026-12-14) | `qwen35` | 5.38 GiB | 1122 | 122 | 98% |
+| Xing4.0-29B-A4B IQ3_M | `xing4_0` (MoE) | 12.92 GiB | 1054 | 56 | |
+| Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (experts in VRAM + host) | `nemotron_h_moe` (MoE) | 16.96 GiB | 1048 | 77 | |
+| Qwen3-30B-A3B Q4_K_M (experts in VRAM + host) | `qwen3moe` (MoE) | 17.28 GiB | 961 | 86 | |
+| Ornith-1.5-35B Q4_K_M (experts in VRAM + host) | `qwen35moe` (MoE) | 20.22 GiB | 909 | 59 | |
+| Dory 2.0 4B Q4_K_M (4 loops) | `dory2` (looped) | 2.57 GiB | 858 | 49 | |
+| GLM-4.7-Flash IQ4_XS (experts in VRAM + host) | `deepseek2` (MoE) | 15.15 GiB | 809 | 63 | |
+| GigaChat4-37B-A4B Q4_K_M (experts in VRAM + host) | `gigachat4` (MoE) | 21.66 GiB | 796 | 49 | |
+| Gemma 4 12B Q4_K_M | `gemma4` | 6.63 GiB | 763 | 44 | |
+| Raon-1 mini Q4_K_M (experts in VRAM + host) | `raon1` (MoE) | 18.33 GiB | 746 | 70 | |
+| Flint 1.1 40B Q4_K_M (experts in VRAM + host) | `flint` (MoE) | 21.78 GiB | 676 | 83 | |
+| SenseNova Loop 9B Q4_K_M | `sensenova_loop` (looped) | 5.42 GiB | 623 | 81 | 100% |
+| Nemotron 3.5 Bolt 74B-A9B 24GB (experts in VRAM + host) | `nemotron_h_moe` (MoE) | 20.51 GiB | 526 | 37 | |
+| Inkling-2-Mini Q4_K_XL | `inkling2_loop` (MoE) | 16.42 GiB | 499 | 47 | |
+| Ternary-Bonsai-2.5-27B PTQ1_0 | `qwen35` | 5.80 GiB | 368 | 57 | 100% |
+| Qwen3.8-27B UD-IQ2_S (2026-12-14) | `qwen35` | 7.80 GiB | 358 | 36 | |
+| RVN IQ2_S | `qwen35` | 9.14 GiB | 346 | 69 | 100% |
+| Relic-Y2K 20B Q4_K_M (larger than VRAM: the CPU computes a part) | `aion` | 13.95 GiB | 334 | 11 | |
+| Muse Glimmer 1.5 30B Q4_K (larger than VRAM; DFlash-2) | `muse-glimmer` | 14.61 GiB | 272 | 35 | 100% (DFlash) |
+| NemoChonk-Nano-95B-A7B IQ2_S (experts in VRAM + host + CPU) | `nemochonk` (MoE) | 26.81 GiB | 165 | 40 | |
 
 Qwen4-35B-A3B `UD-IQ4_XS` reaches up to **531k tokens** of Q8 KV context on this 12 GB card (raw
 indexer keys in GTT, `OCAK_QWEN4_RAW_GTT=1` by default); after an 11k-token prompt it decodes at
-about 58 tok/s, and at 131k context (`OCAK_QWEN4_GROW=0`) at ~70 tok/s. Newer builds (v0.15+) also
-improved Qwen4 prefill to **784 tok/s** and added `nemotron_h_moe` (Cascade-3 30B, Bolt 74B),
-`nemochonk` (95B), `gpt-oss` (20B), `deepseek2` (GLM-4.7-Flash), and `muse-glimmer` (30B) — see
-the [README performance table](../README.md#performance) for those numbers.
+about 58 tok/s, and at 131k context (`OCAK_QWEN4_GROW=0`) at ~70 tok/s. Its decode speed varies most between runs
+(78-107 tok/s in the same test, every MTP draft accepted) and is lower on text that is harder to predict.
 
 Qwen3-ASR-1.7B transcribes a short clip in about 1.5 s end to end.
 
@@ -59,30 +75,33 @@ Qwen3-ASR-1.7B transcribes a short clip in about 1.5 s end to end.
 
 | Model | Prefill (tok/s) | Decode (tok/s) | MTP |
 | :--- | ---: | ---: | :---: |
-| Gemma 3 1B Q4_K_M | 6539 | 203 | |
-| LFM3-1.7B-AD Q6_K | 3988 | 167 | |
-| Qwen3-ASR-1.7B Q8_0 | 3572 | 113 | |
-| Qwen3-VL-2B Q4_K_M | 3319 | 140 | |
-| Qwen3-1.7B Q4_K_M | 3318 | 139 | |
-| LFM2.5-2.6B Q4_K_M | 3035 | 157 | |
-| MiniCPM5-2B Q4_K_M | 2513 | 139 | |
-| Gemma 4 E2B Q4_K_M | 2226 | 84 | |
-| Gemma 3 4B Q4_K_M | 1922 | 85 | |
-| Qwen3.5-4B Q4_K_M | 1885 | 90 | |
-| Qwen3-VL-4B Q4_K_M | 1428 | 85 | |
-| Qwen3-4B Q4_K_M | 1428 | 85 | |
-| Gemma 4 E4B Q4_K_M | 1337 | 58 | |
-| MiniCPM5-15B-A2.5B Q4_K_M | 1186 | 126 | |
-| Qwopus3.5-9B Q4_K_M | 1031 | 57 | |
-| Qwen3-VL-8B Q4_K_M | 877 | 55 | |
-| Nanbeige4.3-3B Q4_K_M | 796 | 56 | |
-| Gemma 4 12B Q4_K_M | 581 | 31 | |
-| Qwen3-30B-A3B Q4_K_M | 457 | 37 | |
-| Inkling-2-Mini Q4_K_XL | 403 | 36 | |
-| Xing4.0-29B-A4B IQ3_M | 356 | 34 | |
-| Ternary-Bonsai-2.5-27B PTQ1_0 | 301 | 26 | 100% |
+| Gemma 3 1B Q4_K_M (2026-12-14) | 6539 | 203 | |
+| LFM3-1.7B-AD Q6_K | 3983 | 168 | |
+| Qwen3-ASR-1.7B Q8_0 (2026-12-14) | 3572 | 113 | |
+| Qwen3-VL-2B Q4_K_M (2026-12-14) | 3319 | 140 | |
+| Qwen3-1.7B Q4_K_M | 3309 | 141 | |
+| LFM2.5-2.6B Q4_K_M | 3022 | 157 | |
+| LFM2.5-8B-A1B Q4_K_M | 2622 | 211 | |
+| MiniCPM5-2B Q4_K_M | 2509 | 139 | |
+| Gemma 4 E2B Q4_K_M (2026-12-14) | 2226 | 84 | |
+| Gemma 3 4B Q4_K_M | 1914 | 86 | |
+| Qwen3.5-4B Q4_K_M | 1877 | 90 | |
+| Qwen3-VL-4B Q4_K_M (2026-12-14) | 1428 | 85 | |
+| Qwen3-4B Q4_K_M (2026-12-14) | 1428 | 85 | |
+| Gemma 4 E4B Q4_K_M | 1331 | 58 | |
+| MiniCPM5-15B-A2.5B Q4_K_M | 1189 | 127 | |
+| Qwopus3.5-9B Q4_K_M | 1028 | 57 | |
+| Qwen3-VL-8B Q4_K_M (2026-12-14) | 877 | 55 | |
+| gpt-oss-20b Q4_K_M | 819 | 99 | |
+| Nanbeige4.3-3B Q4_K_M | 792 | 55 | |
+| Gemma 4 12B Q4_K_M | 580 | 31 | |
+| Qwen3-30B-A3B Q4_K_M | 449 | 34 | |
+| Xing4.0-29B-A4B IQ3_M | 362 | 35 | |
+| Ternary-Bonsai-2.5-27B PTQ1_0 | 310 | 26 | 100% |
+| RVN IQ2_S | 291 | 55 | 100% |
+| Inkling-2-Mini Q4_K_XL | 275 | 36 | |
 
-Note: Models whose weights exceed free VRAM on HIP (`Ornith-1.5-9B`, `Qwen3.8-27B`, `RVN-IQ2_S`)
+Note: Models whose weights exceed free VRAM on HIP (`Ornith-1.5-9B`, `Qwen3.8-27B`)
 or architectures without a HIP path yet automatically fall back to Vulkan (`qwen4exp` gained an
 initial native HIP executor after this snapshot; see issue #12 for status).
 Vulkan is faster for most models and remains the default; HIP is faster for short prompts on some

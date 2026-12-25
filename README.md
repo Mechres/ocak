@@ -74,21 +74,25 @@ RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` 
 
 | Model | Size | Prefill (tok/s) | Decode (tok/s) |
 | :--- | ---: | ---: | ---: |
-| **Qwen4-35B-A3B UD-IQ4_XS** (MoE, experts in VRAM + host, MTP) | 29.8 GiB | **784** | **79** |
-| LFM3-1.7B Q6_K | 1.5 GiB | 4746 | 194 |
-| MiniCPM5-2B Q4_K_M | 1.5 GiB | 3273 | 182 |
-| Qwen3.5-4B Q4_K_M | 2.6 GiB | 2240 | 106 |
-| Gemma 4 E4B Q4_K_M | 4.6 GiB | 1744 | 89 |
-| Ornith-1.5-9B Q4_K_M (with MTP) | 5.4 GiB | 1122 | 122 |
-| Qwen3.8-27B UD-IQ2_S | 7.8 GiB | 358 | 36 |
-| Xing4.0-29B-A4B IQ3_M (MoE) | 12.9 GiB | 884 | 54 |
-| Inkling-2-Mini Q4_K_XL (MoE) | 16.4 GiB | 477 | 44 |
-| Qwen3-30B-A3B Q4_K_M (MoE) | 17.3 GiB | 427 | 84 |
-| Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (MoE, VRAM+GTT) | 17.0 GiB | 860 | 102 |
-| Muse-Glimmer-1.5-30B Q4_K (dense, 12/52 layers in GTT, DFlash-2) | 14.6 GiB | 250 | 31 |
-| NemoChonk-Nano-95B-A7B IQ2_S (MoE, 3-tier VRAM+GTT+CPU-mmap) | 26.8 GiB | 134 | 39 |
-| gpt-oss-20b Q4_K_M (MXFP4 MoE, VRAM+GTT) | 10.8 GiB | 1194 | 112 |
-| GLM-4.7-Flash IQ4_XS (`deepseek2` MLA MoE, VRAM+GTT) | 15.2 GiB | 789 | 56 |
+| **Qwen4-35B-A3B UD-IQ4_XS** (MoE, experts in VRAM + host, MTP) | 29.8 GiB | **892** | **101** |
+| LFM3-1.7B Q6_K | 1.5 GiB | 4959 | 195 |
+| MiniCPM5-2B Q4_K_M | 1.5 GiB | 3437 | 184 |
+| MiniCPM5-15B-A2.5B Q4_K_M (MoE) | 8.5 GiB | 2453 | 158 |
+| Qwen3.5-4B Q4_K_M | 2.6 GiB | 2275 | 106 |
+| Gemma 4 E4B Q4_K_M | 4.6 GiB | 1893 | 90 |
+| gpt-oss-20b Q4_K_M (MoE) | 10.8 GiB | 1683 | 109 |
+| Ornith-1.5-9B Q4_K_M (with MTP, 2026-12-14) | 5.4 GiB | 1122 | 122 |
+| Xing4.0-29B-A4B IQ3_M (MoE) | 12.9 GiB | 1054 | 56 |
+| Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (MoE, VRAM + host) | 17.0 GiB | 1048 | 77 |
+| Qwen3-30B-A3B Q4_K_M (MoE, VRAM + host) | 17.3 GiB | 961 | 86 |
+| GigaChat4-37B-A4B Q4_K_M (MoE, VRAM + host) | 21.7 GiB | 796 | 49 |
+| GLM-4.7-Flash IQ4_XS (MoE, VRAM + host) | 15.2 GiB | 809 | 63 |
+| Raon-1 mini Q4_K_M (MoE, VRAM + host) | 18.3 GiB | 746 | 70 |
+| Flint 1.1 40B Q4_K_M (MoE, VRAM + host) | 21.8 GiB | 676 | 83 |
+| Inkling-2-Mini Q4_K_XL (MoE) | 16.4 GiB | 499 | 47 |
+| Qwen3.8-27B UD-IQ2_S (2026-12-14) | 7.8 GiB | 358 | 36 |
+| Muse Glimmer 1.5 30B Q4_K (dense, larger than VRAM, DFlash-2) | 14.6 GiB | 272 | 35 |
+| NemoChonk-Nano-95B-A7B IQ2_S (MoE, VRAM + host + CPU) | 26.8 GiB | 165 | 40 |
 
 Against llama.cpp's Vulkan backend on the same card (speculative decoding off; full tables and method in
 [docs/COMPARISON.md](docs/COMPARISON.md)), Ocak's prefill is 16-21% faster on Qwen3.5-family hybrid models
