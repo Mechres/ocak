@@ -30,12 +30,16 @@ fn main() {
     }
     let n: usize = std::env::args().nth(2).and_then(|v| v.parse().ok()).unwrap_or(256);
     let dump = std::env::args().nth(3);
+    let max_ctx: usize = std::env::var("OCAK_QWEN4_TEST_MAX_CTX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
     let g = Arc::new(GgufFile::open(&path).expect("open model"));
 
     // Deterministic tokens in a safe low range so embeddings/PLE stay in bounds across runs.
     let toks: Vec<u32> = (0..n).map(|i| (i as u32) % 3000 + 1).collect();
 
-    let mut ex = ocak_engine::qwen4_hip::Qwen4HipExec::new(Arc::clone(&g), 512).expect("hip executor");
+    let mut ex = ocak_engine::qwen4_hip::Qwen4HipExec::new(Arc::clone(&g), max_ctx).expect("hip executor");
     ex.forward_batch(&toks, 0, &[], Out { logits: true, hidden: true }).expect("forward_batch");
     let logits = ex.logits().to_vec();
     let hidden = ex.hidden().to_vec();

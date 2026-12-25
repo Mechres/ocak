@@ -968,6 +968,265 @@ mod tests {
     }
 
     #[test]
+    fn hip_qwen4_indexer_and_sparse_attn_match_cpu() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(1234);
+        let (kpool, dim, n_blocks, n_heads) = (4usize, 128usize, 8usize, 4usize);
+        let w: Vec<f32> = (0..dim).map(|_| 0.25 + rng.f().abs()).collect();
+        let raw: Vec<f32> = (0..n_blocks * kpool * dim).map(|_| rng.f()).collect();
+        let (base, eps) = (1_000_000.0f32, 1e-6f32);
+        let braw = ctx.buffer_from_slice(&raw).unwrap();
+        let bw = ctx.buffer_from_slice(&w).unwrap();
+        let bpool = ctx.alloc_buffer(n_blocks * dim * 4).unwrap();
+        moe.idx_pool(
+            &stream,
+            &braw,
+            &bw,
+            &bpool,
+            None,
+            0,
+            n_blocks as u32,
+            kpool as u32,
+            dim as u32,
+            64,
+            base,
+            eps,
+        )
+        .unwrap();
+        // Graph-style pos_buf path: pool just the block completed at pos = 4*kpool - 1 (block 3).
+        let bpos = ctx.buffer_from_slice(&[0u32, (4 * kpool - 1) as u32, 0u32]).unwrap();
+        let bpool_meta = ctx.alloc_buffer(n_blocks * dim * 4).unwrap();
+        moe.idx_pool(
+            &stream,
+            &braw,
+            &bw,
+            &bpool_meta,
+            Some(&bpos),
+            999,
+            1,
+            kpool as u32,
+            dim as u32,
+            64,
+            base,
+            eps,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let mut pooled = vec![0f32; n_blocks * dim];
+        bpool.download(bytemuck::cast_slice_mut(&mut pooled)).unwrap();
+        let mut pooled_meta = vec![0f32; n_blocks * dim];
+        bpool_meta.download(bytemuck::cast_slice_mut(&mut pooled_meta)).unwrap();
+        let mut ref_pooled = vec![0f32; n_blocks * dim];
+        for b in 0..n_blocks {
+            let mut mean = vec![0f32; dim];
+            for m in 0..kpool {
+                for d in 0..dim {
+                    mean[d] += raw[(b * kpool + m) * dim + d];
+                }
+            }
+            for v in &mut mean {
+                *v /= kpool as f32;
+            }
+            let ss: f32 = mean.iter().map(|v| v * v).sum::<f32>() / dim as f32 + eps;
+            let sc = (1.0f32 / ss.sqrt()) as f32;
+            let mut v: Vec<f32> = (0..dim).map(|d| mean[d] * sc * w[d]).collect();
+            let half = 32usize;
+            let pos = (b * kpool) as f32;
+            for i in 0..half {
+                let theta = pos * base.powf(-2.0f32 * i as f32 / 64.0f32);
+                let (sn, cs) = theta.sin_cos();
+                let (a, c) = (v[i], v[i + half]);
+                v[i] = a * cs - c * sn;
+                v[i + half] = a * sn + c * cs;
+            }
+            ref_pooled[b * dim..(b + 1) * dim].copy_from_slice(&v);
+        }
+        for i in 0..n_blocks * dim {
+            assert!(
+                (pooled[i] - ref_pooled[i]).abs() < 2e-4 * (1.0 + ref_pooled[i].abs()),
+                "idx_pool[{i}]: {} vs {}",
+                pooled[i],
+                ref_pooled[i]
+            );
+        }
+        assert_eq!(
+            &pooled[3 * dim..4 * dim],
+            &pooled_meta[3 * dim..4 * dim],
+            "idx_pool pos_buf path differs"
+        );
+
+        let n_tokens = 3usize;
+        let top = 4usize;
+        let pos0 = 20usize; // nv = 5 or 6 > top
+        let stride = (n_blocks + 1) as u32;
+        let q: Vec<f32> = (0..n_tokens * n_heads * dim).map(|_| rng.f()).collect();
+        let bq = ctx.buffer_from_slice(&q).unwrap();
+        let bscores = ctx.alloc_buffer(n_tokens * stride as usize * 4).unwrap();
+        let bids = ctx.alloc_buffer(n_tokens * top * 4).unwrap();
+        let bcnt = ctx.alloc_buffer(n_tokens * 4).unwrap();
+        let wscale = 1.0f32 / (dim as f32).sqrt();
+        moe.idx_score(
+            &stream, &bq, &bpool, &bscores, None, pos0 as u32, n_tokens as u32, kpool as u32, top as u32,
+            n_heads as u32, dim as u32, stride, wscale,
+        )
+        .unwrap();
+        moe.idx_topk(
+            &stream, &bscores, &bids, &bcnt, None, pos0 as u32, n_tokens as u32, kpool as u32, top as u32, stride,
+        )
+        .unwrap();
+        // Single-token graph-style pos_buf.
+        let bpos2 = ctx.buffer_from_slice(&[0u32, pos0 as u32, 0u32]).unwrap();
+        let bq1 = bq.sub_buffer(0, n_heads * dim * 4).unwrap();
+        let bscores1 = ctx.alloc_buffer(stride as usize * 4).unwrap();
+        let bids1 = ctx.alloc_buffer(top * 4).unwrap();
+        let bcnt1 = ctx.alloc_buffer(4).unwrap();
+        moe.idx_score(
+            &stream, &bq1, &bpool, &bscores1, Some(&bpos2), 0, 1, kpool as u32, top as u32,
+            n_heads as u32, dim as u32, stride, wscale,
+        )
+        .unwrap();
+        moe.idx_topk(
+            &stream, &bscores1, &bids1, &bcnt1, Some(&bpos2), 0, 1, kpool as u32, top as u32, stride,
+        )
+        .unwrap();
+        // nv <= top: all visible blocks are emitted.
+        let bpos3 = ctx.buffer_from_slice(&[0u32, (top * kpool - 1) as u32, 0u32]).unwrap();
+        let bids3 = ctx.alloc_buffer(top * 4).unwrap();
+        let bcnt3 = ctx.alloc_buffer(4).unwrap();
+        moe.idx_topk(&stream, &bscores1, &bids3, &bcnt3, Some(&bpos3), 0, 1, kpool as u32, top as u32, stride)
+            .unwrap();
+        stream.synchronize().unwrap();
+
+        let mut ids = vec![0u32; n_tokens * top];
+        bids.download(bytemuck::cast_slice_mut(&mut ids)).unwrap();
+        let mut cnt = vec![0u32; n_tokens];
+        bcnt.download(bytemuck::cast_slice_mut(&mut cnt)).unwrap();
+        let mut ids1 = vec![0u32; top];
+        bids1.download(bytemuck::cast_slice_mut(&mut ids1)).unwrap();
+        let mut cnt1 = [0u32; 1];
+        bcnt1.download(bytemuck::cast_slice_mut(&mut cnt1)).unwrap();
+        let mut ids3 = vec![0u32; top];
+        bids3.download(bytemuck::cast_slice_mut(&mut ids3)).unwrap();
+        let mut cnt3 = [0u32; 1];
+        bcnt3.download(bytemuck::cast_slice_mut(&mut cnt3)).unwrap();
+
+        for t in 0..n_tokens {
+            let nv = (pos0 + t + 1) / kpool;
+            assert_eq!(cnt[t] as usize, top);
+            let mut scored: Vec<(f32, usize)> = (0..nv)
+                .map(|b| {
+                    let mut s = 0.0f32;
+                    for h in 0..n_heads {
+                        let dot: f32 = (0..dim)
+                            .map(|d| q[(t * n_heads + h) * dim + d] * pooled[b * dim + d])
+                            .sum();
+                        s += dot.max(0.0) * wscale;
+                    }
+                    (s, b)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut want: Vec<u32> = scored.iter().take(top).map(|&(_, b)| b as u32).collect();
+            want.sort_unstable();
+            let mut got: Vec<u32> = ids[t * top..(t + 1) * top].to_vec();
+            got.sort_unstable();
+            assert_eq!(got, want, "idx_topk token {t}");
+        }
+        let mut want0: Vec<u32> = {
+            let nv = (pos0 + 1) / kpool;
+            let mut scored: Vec<(f32, usize)> = (0..nv)
+                .map(|b| {
+                    let mut s = 0.0f32;
+                    for h in 0..n_heads {
+                        let dot: f32 = (0..dim)
+                            .map(|d| q[h * dim + d] * pooled[b * dim + d])
+                            .sum();
+                        s += dot.max(0.0) * wscale;
+                    }
+                    (s, b)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            scored.iter().take(top).map(|&(_, b)| b as u32).collect()
+        };
+        want0.sort_unstable();
+        let mut got1 = ids1.clone();
+        got1.sort_unstable();
+        assert_eq!(got1, want0, "idx_topk pos_buf path");
+        assert_eq!(cnt1[0], top as u32);
+        assert_eq!(cnt3[0], top as u32);
+        assert_eq!(ids3, vec![0, 1, 2, 3], "idx_topk select-all path");
+
+        // Sparse attention over explicit blocks + tail vs CPU.
+        let (nh2, nkv2, hd2) = (4usize, 2usize, 32usize);
+        let npos = 42usize;
+        let ntok2 = 2usize;
+        let pos0b = 40usize;
+        let qa: Vec<f32> = (0..ntok2 * nh2 * hd2).map(|_| rng.f()).collect();
+        let ka: Vec<f32> = (0..npos * nkv2 * hd2).map(|_| rng.f()).collect();
+        let va: Vec<f32> = (0..npos * nkv2 * hd2).map(|_| rng.f()).collect();
+        let sids: Vec<u32> = vec![1, 3, 5, 7, 0, 2, 4, 6];
+        let scnt = [4u32, 4u32];
+        let bqa = ctx.buffer_from_slice(&qa).unwrap();
+        let bka = ctx.buffer_from_slice(&ka).unwrap();
+        let bva = ctx.buffer_from_slice(&va).unwrap();
+        let bida = ctx.buffer_from_slice(&sids).unwrap();
+        let bcna = ctx.buffer_from_slice(&scnt).unwrap();
+        let boa = ctx.alloc_buffer(ntok2 * nh2 * hd2 * 4).unwrap();
+        let scale = 1.0f32 / (hd2 as f32).sqrt();
+        let bpos_a = ctx.buffer_from_slice(&[0u32, pos0b as u32, 0u32]).unwrap();
+        moe.qwen4_attn_sparse(
+            &stream, &bqa, &bka, &bva, &boa, &bida, &bcna, Some(&bpos_a),
+            nh2 as u32, nkv2 as u32, hd2 as u32, 0, ntok2 as u32, kpool as u32, top as u32, scale,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let mut oa = vec![0f32; ntok2 * nh2 * hd2];
+        boa.download(bytemuck::cast_slice_mut(&mut oa)).unwrap();
+        let group = nh2 / nkv2;
+        for t in 0..ntok2 {
+            let base = pos0b + t;
+            let mut ts: Vec<usize> = Vec::new();
+            for i in 0..scnt[t] as usize {
+                let b = sids[t * 4 + i] as usize;
+                ts.extend(b * kpool..(b + 1) * kpool);
+            }
+            let n_tail = (base + 1) % kpool;
+            ts.extend(base + 1 - n_tail..=base);
+            for h in 0..nh2 {
+                let kvh = h / group;
+                let sc: Vec<f32> = ts
+                    .iter()
+                    .map(|&p| {
+                        (0..hd2)
+                            .map(|d| qa[(t * nh2 + h) * hd2 + d] * ka[(p * nkv2 + kvh) * hd2 + d])
+                            .sum::<f32>()
+                            * scale
+                    })
+                    .collect();
+                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let ex: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = ex.iter().sum();
+                for d in 0..hd2 {
+                    let want: f32 = ts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &p)| ex[i] / sum * va[(p * nkv2 + kvh) * hd2 + d])
+                        .sum();
+                    let got = oa[(t * nh2 + h) * hd2 + d];
+                    assert!(
+                        (got - want).abs() < 2e-3 * (1.0 + want.abs()),
+                        "sparse attn t{t} h{h} d{d}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hip_hc_reduce_combine_match_cpu() {
         let Some((_g, ctx)) = try_ctx() else { return };
         ctx.synchronize().ok();

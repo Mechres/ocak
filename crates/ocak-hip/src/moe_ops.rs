@@ -3557,6 +3557,306 @@ void inkling_attn_batch_f16(
     float gv = 1.0f / (1.0f + expf(-gate[g_off + tk * g_stride + h * hd + tid]));
     o[(tk * n_head + h) * hd + tid] = acc * gv;
 }
+
+// ---------------------------------------------------------------------------
+// Qwen4 sparse-attention indexer (Stage 3E)
+// ---------------------------------------------------------------------------
+
+// Pool one block of `kpool` raw indexer keys: mean -> RMSNorm with `w` -> split-halves RoPE at the
+// block's first position. Text-only positions (triple equal), matching qwen4_hip's text batch path.
+// If `pos_buf` is non-null, only pools the just-completed block at `pos_buf[1]` (graph-safe);
+// otherwise pools blocks `b_lo + blockIdx.x` for `blockIdx.x < n_blocks`.
+extern "C" __global__ __launch_bounds__(128)
+void idx_pool_f32(
+    const float* __restrict__ raw,
+    const float* __restrict__ w,
+    float* __restrict__ pooled,
+    const u32* __restrict__ pos_buf,
+    u32 b_lo,
+    u32 kpool,
+    u32 dim,
+    u32 n_rot,
+    float base,
+    float eps
+) {
+    u32 tid = threadIdx.x;
+    u32 b;
+    if (pos_buf) {
+        u32 p = pos_buf[1];
+        if ((p + 1u) % kpool != 0u) return;
+        b = (p + 1u) / kpool - 1u;
+    } else {
+        b = b_lo + blockIdx.x;
+    }
+    bool live = tid < dim;
+    float acc = 0.0f;
+    if (live) {
+        for (u32 m = 0u; m < kpool; m++) acc += raw[((u64)b * kpool + m) * dim + tid];
+        acc /= (float)kpool;
+    }
+    __shared__ float red[128];
+    __shared__ float buf[128];
+    red[tid] = live ? (acc * acc) : 0.0f;
+    lds_barrier();
+    for (u32 s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        lds_barrier();
+    }
+    float v = 0.0f;
+    if (live) v = acc * rsqrtf(red[0] / (float)dim + eps) * w[tid];
+    buf[tid] = v;
+    lds_barrier();
+    if (!live) return;
+    u32 half = n_rot >> 1u;
+    float o = v;
+    if (tid < n_rot) {
+        u32 i = (tid < half) ? tid : (tid - half);
+        float theta = (float)(b * kpool) * powf(base, -2.0f * (float)i / (float)n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        o = (tid < half) ? (buf[tid] * cs - buf[tid + half] * sn)
+                          : (buf[tid - half] * sn + buf[tid] * cs);
+    }
+    pooled[(u64)b * dim + tid] = o;
+}
+
+// score[t][b] = sum_h max(q[t,h] . pooled[b], 0) * wscale. One 256-thread block per token.
+extern "C" __global__ __launch_bounds__(256)
+void idx_score_f32(
+    const float* __restrict__ idx_q,
+    const float* __restrict__ pooled,
+    float* __restrict__ scores,
+    const u32* __restrict__ pos_buf,
+    u32 pos0,
+    u32 kpool,
+    u32 top,
+    u32 n_heads,
+    u32 dim,
+    u32 stride,
+    float wscale
+) {
+    u32 t = blockIdx.x;
+    u32 tid = threadIdx.x;
+    u32 base = (pos_buf ? pos_buf[1] : pos0) + t;
+    u32 nv = (base + 1u) / kpool;
+    if (nv <= top) return;
+    for (u32 b = tid; b < nv; b += 256u) {
+        float sc = 0.0f;
+        for (u32 h = 0u; h < n_heads; h++) {
+            const float* qp = idx_q + ((u64)t * n_heads + h) * dim;
+            const float* kp = pooled + (u64)b * dim;
+            float dot = 0.0f;
+            for (u32 d = 0u; d < dim; d++) dot += qp[d] * kp[d];
+            sc += fmaxf(dot, 0.0f) * wscale;
+        }
+        scores[(u64)t * stride + b] = sc;
+    }
+}
+
+// Deterministic top-`top` block selection per token by 8-bit radix select (ties keep lower block
+// index). When nv <= top, every visible block is emitted. IDs are unordered.
+extern "C" __global__ __launch_bounds__(256)
+void idx_topk_f32(
+    const float* __restrict__ scores,
+    u32* __restrict__ ids,
+    u32* __restrict__ cnt,
+    const u32* __restrict__ pos_buf,
+    u32 pos0,
+    u32 kpool,
+    u32 top,
+    u32 stride
+) {
+    __shared__ u32 hist[256];
+    __shared__ u32 scan_gt[256];
+    __shared__ u32 scan_eq[256];
+    __shared__ u32 s_key;
+    __shared__ u32 s_ngt;
+    __shared__ u32 s_need;
+    __shared__ u32 s_prefix;
+    u32 t = blockIdx.x;
+    u32 tid = threadIdx.x;
+    u32 base = (pos_buf ? pos_buf[1] : pos0) + t;
+    u32 nv = (base + 1u) / kpool;
+    if (nv <= top) {
+        for (u32 i = tid; i < nv; i += 256u) ids[(u64)t * top + i] = i;
+        if (tid == 0u) cnt[t] = nv;
+        return;
+    }
+    const float* sc = scores + (u64)t * stride;
+    u32 need = top;
+    u32 prefix = 0u;
+    for (u32 pass = 0u; pass < 4u; pass++) {
+        u32 shift = 24u - 8u * pass;
+        hist[tid] = 0u;
+        lds_barrier();
+        for (u32 b = tid; b < nv; b += 256u) {
+            u32 kb = __float_as_uint(sc[b]);
+            if (pass == 0u || (kb >> (shift + 8u)) == prefix) atomicAdd(&hist[(kb >> shift) & 255u], 1u);
+        }
+        lds_barrier();
+        if (tid == 0u) {
+            u32 cum = 0u;
+            u32 d = 255u;
+            while (d > 0u && cum + hist[d] < need) {
+                cum += hist[d];
+                d--;
+            }
+            s_need = need - cum;
+            s_prefix = (prefix << 8u) | d;
+        }
+        lds_barrier();
+        need = s_need;
+        prefix = s_prefix;
+    }
+    if (tid == 0u) s_key = prefix;
+    lds_barrier();
+    u32 key = s_key;
+    u32 chunk = (nv + 255u) / 256u;
+    u32 b0 = min(tid * chunk, nv);
+    u32 b1 = min(b0 + chunk, nv);
+    u32 ngt = 0u;
+    u32 neq = 0u;
+    for (u32 b = b0; b < b1; b++) {
+        u32 kb = __float_as_uint(sc[b]);
+        ngt += (kb > key) ? 1u : 0u;
+        neq += (kb == key) ? 1u : 0u;
+    }
+    scan_gt[tid] = ngt;
+    scan_eq[tid] = neq;
+    lds_barrier();
+    for (u32 off = 1u; off < 256u; off <<= 1u) {
+        u32 a = (tid >= off) ? scan_gt[tid - off] : 0u;
+        u32 e = (tid >= off) ? scan_eq[tid - off] : 0u;
+        lds_barrier();
+        scan_gt[tid] += a;
+        scan_eq[tid] += e;
+        lds_barrier();
+    }
+    u32 gt_before = scan_gt[tid] - ngt;
+    u32 eq_before = scan_eq[tid] - neq;
+    if (tid == 255u) s_ngt = scan_gt[255];
+    lds_barrier();
+    u32 total_gt = s_ngt;
+    u32 quota = top - total_gt;
+    u32 gslot = gt_before;
+    u32 eslot = total_gt + eq_before;
+    u32 eq_taken = eq_before;
+    for (u32 b = b0; b < b1; b++) {
+        u32 kb = __float_as_uint(sc[b]);
+        if (kb > key) {
+            ids[(u64)t * top + gslot] = b;
+            gslot++;
+        } else if (kb == key && eq_taken < quota) {
+            ids[(u64)t * top + eslot] = b;
+            eslot++;
+            eq_taken++;
+        }
+    }
+    if (tid == 0u) cnt[t] = top;
+}
+
+// Sparse variant of qwen4_attn_f32: attends to complete kpool-blocks listed in ids[t][..cnt[t]]
+// plus the token's own incomplete tail block. Same math/summation order as the dense kernel.
+extern "C" __global__ __launch_bounds__(256)
+void qwen4_attn_sparse_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ kvk,
+    const float* __restrict__ kvv,
+    float* __restrict__ o,
+    const u32* __restrict__ ids,
+    const u32* __restrict__ cnt,
+    const u32* __restrict__ pos_buf,
+    u32 n_heads,
+    u32 n_kv,
+    u32 hd,
+    u32 pos0,
+    u32 n_tokens,
+    u32 kpool,
+    u32 top,
+    float scale
+) {
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_acc[8][256];
+    u32 h = blockIdx.x;
+    u32 t = blockIdx.y;
+    u32 warp = threadIdx.x >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 base = (pos_buf ? pos_buf[1] : pos0) + t;
+    u32 nb = cnt[t];
+    u32 nsel = nb * kpool;
+    u32 n_tail = (base + 1u) % kpool;
+    u32 n_pos = nsel + n_tail;
+    u32 group = n_heads / n_kv;
+    u32 kvh = h / group;
+    const float* qp = q + ((u64)t * n_heads + h) * hd;
+    float qv[8];
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 d = lane + 32u * j;
+        qv[j] = (d < hd) ? qp[d] * scale : 0.0f;
+    }
+    u32 per = (n_pos + 7u) / 8u;
+    u32 lo = warp * per;
+    u32 hi = min(n_pos, lo + per);
+    float m = -3.402823466e38f;
+    float l = 0.0f;
+    float acc[8];
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) acc[j] = 0.0f;
+    for (u32 i = lo; i < hi; i++) {
+        u32 p = (i < nsel)
+            ? (ids[(u64)t * top + i / kpool] * kpool + (i % kpool))
+            : (base + 1u - n_tail + (i - nsel));
+        const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
+        float part = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            if (d < hd) part = __fmaf_rn(qv[j], kp[d], part);
+        }
+        float s = wave32_sum_f32(part);
+        float m_new = fmaxf(m, s);
+        float alpha = __expf(m - m_new);
+        float pe = __expf(s - m_new);
+        l = l * alpha + pe;
+        const float* vp = kvv + ((u64)p * n_kv + kvh) * hd;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            if (d < hd) acc[j] = __fmaf_rn(acc[j], alpha, pe * vp[d]);
+        }
+        m = m_new;
+    }
+    if (lane == 0u) {
+        sm_m[warp] = m;
+        sm_l[warp] = l;
+    }
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 d = lane + 32u * j;
+        if (d < hd) sm_acc[warp][d] = acc[j];
+    }
+    lds_barrier();
+    float gm = -3.402823466e38f;
+    for (u32 w = 0u; w < 8u; w++) gm = fmaxf(gm, sm_m[w]);
+    float wk[8];
+    float L = 0.0f;
+    for (u32 w = 0u; w < 8u; w++) {
+        wk[w] = (sm_l[w] > 0.0f) ? __expf(sm_m[w] - gm) : 0.0f;
+        L += sm_l[w] * wk[w];
+    }
+    float* op = o + ((u64)t * n_heads + h) * hd;
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 d = lane + 32u * j;
+        if (d < hd) {
+            float sum = 0.0f;
+            for (u32 w = 0u; w < 8u; w++) sum = __fmaf_rn(sm_acc[w][d], wk[w], sum);
+            op[d] = sum / L;
+        }
+    }
+}
 "#;
 
 /// Query tokens per wave in the MLA prefill kernel; must equal `#define MLA_QPW` in the kernel source.
@@ -3582,6 +3882,10 @@ pub struct HipMoeOps {
     rms_norm_strided_f32: HipFunction,
     rms_norm_strided_q8_f32: HipFunction,
     hc_reduce_q8_f32: HipFunction,
+    idx_pool_f32: HipFunction,
+    idx_score_f32: HipFunction,
+    idx_topk_f32: HipFunction,
+    qwen4_attn_sparse_f32: HipFunction,
     rms_norm_long_f32: HipFunction,
     qmv_id_any: HipFunction,
     qmv_id_nvfp4: HipFunction,
@@ -3663,6 +3967,10 @@ impl HipMoeOps {
             rms_norm_strided_f32: module.function("rms_norm_strided_f32")?,
             rms_norm_strided_q8_f32: module.function("rms_norm_strided_q8_f32")?,
             hc_reduce_q8_f32: module.function("hc_reduce_q8_f32")?,
+            idx_pool_f32: module.function("idx_pool_f32")?,
+            idx_score_f32: module.function("idx_score_f32")?,
+            idx_topk_f32: module.function("idx_topk_f32")?,
+            qwen4_attn_sparse_f32: module.function("qwen4_attn_sparse_f32")?,
             rms_norm_long_f32: module.function("rms_norm_long_f32")?,
             qmv_id_any: module.function("qmv_id_any")?,
             qmv_id_nvfp4: module.function("qmv_id_nvfp4")?,
@@ -4206,6 +4514,210 @@ impl HipMoeOps {
         ];
         let grid_x = (n / 32).div_ceil(32);
         unsafe { self.hc_reduce_q8_f32.launch(stream, (grid_x, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Pool `n_blocks` blocks of `kpool` raw indexer keys into normalized/roped pooled keys, or (when
+    /// `pos_buf` is Some) pool just the block completed at `pos_buf[1]` for graph replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_pool(
+        &self,
+        stream: &HipStream,
+        raw: &HipBuffer,
+        w: &HipBuffer,
+        pooled: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        b_lo: u32,
+        n_blocks: u32,
+        kpool: u32,
+        dim: u32,
+        n_rot: u32,
+        base: f32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if dim == 0 || dim > 128 || kpool == 0 || n_rot > dim {
+            return Err(HipError::InvalidArg(format!(
+                "idx_pool invalid geometry dim={dim} kpool={kpool} n_rot={n_rot}"
+            )));
+        }
+        let grid_x = if pos_buf.is_some() { 1 } else { n_blocks.max(1) };
+        let mut rp = raw.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut pp = pooled.as_device_ptr();
+        let mut pb = pos_buf.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut bl = b_lo;
+        let mut kp = kpool;
+        let mut dm = dim;
+        let mut nr = n_rot;
+        let mut bs = base;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 10] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut pb as *mut _ as *mut c_void,
+            &mut bl as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut dm as *mut _ as *mut c_void,
+            &mut nr as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe { self.idx_pool_f32.launch(stream, (grid_x, 1, 1), (128, 1, 1), 0, &mut params) }
+    }
+
+    /// Score pooled indexer blocks for `n_tokens` starting at `pos0` (or `pos_buf[1]` for graph replay).
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_score(
+        &self,
+        stream: &HipStream,
+        idx_q: &HipBuffer,
+        pooled: &HipBuffer,
+        scores: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        pos0: u32,
+        n_tokens: u32,
+        kpool: u32,
+        top: u32,
+        n_heads: u32,
+        dim: u32,
+        stride: u32,
+        wscale: f32,
+    ) -> Result<(), HipError> {
+        if kpool == 0 || n_heads == 0 || dim == 0 || n_tokens == 0 {
+            return Err(HipError::InvalidArg("idx_score invalid geometry".into()));
+        }
+        let mut qp = idx_q.as_device_ptr();
+        let mut kp = pooled.as_device_ptr();
+        let mut sp = scores.as_device_ptr();
+        let mut pb = pos_buf.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut p0 = pos0;
+        let mut kr = kpool;
+        let mut tp = top;
+        let mut nh = n_heads;
+        let mut dm = dim;
+        let mut st = stride;
+        let mut ws = wscale;
+        let mut params: [*mut c_void; 11] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut pb as *mut _ as *mut c_void,
+            &mut p0 as *mut _ as *mut c_void,
+            &mut kr as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut dm as *mut _ as *mut c_void,
+            &mut st as *mut _ as *mut c_void,
+            &mut ws as *mut _ as *mut c_void,
+        ];
+        unsafe { self.idx_score_f32.launch(stream, (n_tokens, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Select the top `top` pooled blocks per token (ties keep lower block index).
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_topk(
+        &self,
+        stream: &HipStream,
+        scores: &HipBuffer,
+        ids: &HipBuffer,
+        cnt: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        pos0: u32,
+        n_tokens: u32,
+        kpool: u32,
+        top: u32,
+        stride: u32,
+    ) -> Result<(), HipError> {
+        if kpool == 0 || top == 0 || n_tokens == 0 {
+            return Err(HipError::InvalidArg("idx_topk invalid geometry".into()));
+        }
+        let mut sp = scores.as_device_ptr();
+        let mut ip = ids.as_device_ptr();
+        let mut cp = cnt.as_device_ptr();
+        let mut pb = pos_buf.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut p0 = pos0;
+        let mut kr = kpool;
+        let mut tp = top;
+        let mut st = stride;
+        let mut params: [*mut c_void; 8] = [
+            &mut sp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut pb as *mut _ as *mut c_void,
+            &mut p0 as *mut _ as *mut c_void,
+            &mut kr as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut st as *mut _ as *mut c_void,
+        ];
+        unsafe { self.idx_topk_f32.launch(stream, (n_tokens, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Sparse attention: like `HipHybridOps::qwen4_attn` but attends only the pooled blocks selected in
+    /// `ids`/`cnt` plus the current token's incomplete tail block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_attn_sparse(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kvk: &HipBuffer,
+        kvv: &HipBuffer,
+        o: &HipBuffer,
+        ids: &HipBuffer,
+        cnt: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        pos0: u32,
+        n_tokens: u32,
+        kpool: u32,
+        top: u32,
+        scale: f32,
+    ) -> Result<(), HipError> {
+        if n_heads == 0 || n_kv == 0 || !n_heads.is_multiple_of(n_kv) || head_dim == 0 || head_dim > 256 {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_sparse invalid geometry heads={n_heads}/{n_kv} head_dim={head_dim} (1..=256)"
+            )));
+        }
+        if kpool == 0 || top == 0 {
+            return Err(HipError::InvalidArg("qwen4_attn_sparse invalid indexer geometry".into()));
+        }
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        let mut qp = q.as_device_ptr();
+        let mut kp = kvk.as_device_ptr();
+        let mut vp = kvv.as_device_ptr();
+        let mut op = o.as_device_ptr();
+        let mut ip = ids.as_device_ptr();
+        let mut cp = cnt.as_device_ptr();
+        let mut pb = pos_buf.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut nh = n_heads;
+        let mut nk = n_kv;
+        let mut hd = head_dim;
+        let mut p0 = pos0;
+        let mut nt = n_tokens;
+        let mut kr = kpool;
+        let mut tp = top;
+        let mut sc = scale;
+        let mut params: [*mut c_void; 15] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut pb as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut p0 as *mut _ as *mut c_void,
+            &mut nt as *mut _ as *mut c_void,
+            &mut kr as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        unsafe { self.qwen4_attn_sparse_f32.launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut params) }
     }
 
     pub fn qmv_id_batch(

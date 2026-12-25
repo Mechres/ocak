@@ -416,12 +416,22 @@ struct HipExScratch {
     list: HipBuffer,
 }
 
+/// Device sparse-indexer caches of one full-attention layer (Stage 3E): raw keys per position and
+/// pooled/normalized/roped keys per complete `kpool` block, plus the device norm weights.
+struct IdxDev {
+    raw: HipBuffer,
+    pooled: HipBuffer,
+    q_norm: HipBuffer,
+    k_norm: HipBuffer,
+}
+
 /// Device attention state of one full-attention layer: f32 KV cache plus the Q/K norm weights.
 struct AttnDev {
     kvk: HipBuffer,
     kvv: HipBuffer,
     q_norm: HipBuffer,
     k_norm: HipBuffer,
+    idx: Option<IdxDev>,
 }
 
 fn ex_q8_type(ty: HipWType) -> bool {
@@ -640,6 +650,11 @@ pub struct Qwen4HipExec {
     stage: Option<HipPrefillStage>,
     /// Minimum batch size that takes the staging path (OCAK_QWEN4_STAGE_MIN, default 64).
     stage_min: usize,
+    /// Stage 3E device sparse-indexer scratch (only allocated when `max_ctx > indexer.top_k`).
+    idx_scratch: Option<HipBuffer>,
+    idx_scores: Option<HipBuffer>,
+    idx_ids: Option<HipBuffer>,
+    idx_cnt: Option<HipBuffer>,
     /// `[0, pos, 0]` device buffer: position parameter of the graph-replayable kernels (RoPE reads
     /// `[1]+[2]`, attention/KV store read `[0]`).
     pos_meta: HipBuffer,
@@ -1373,12 +1388,22 @@ impl Qwen4HipExec {
         let ple_emb_batch = mk_f32(BATCH_MAX * n_embd)?;
         let sg_batch = mk_f32(BATCH_MAX)?;
         let hc_inp_batch = mk_f32(BATCH_MAX * max_hc_up_k)?;
-        // Device KV cache of the full-attention layers, allocated before the expert budget. `top_k = 2048`
-        // (with kpool 4) means every causal position is selected up to ~2048 tokens, so dense causal
-        // attention is exact there; beyond it the host sparse path runs.
-        let kv_cap = max_ctx.min(2048);
+        // Device KV cache of the full-attention layers, allocated before the expert budget. Up to
+        // `top_k` (2048) every causal position is selected, so dense attention is exact; up to 4096
+        // positions Stage 3E's device sparse indexer/attention handles the selection. Past `kv_cap`
+        // the host sparse path takes over after rebuilding its caches from the device buffers.
+        let kv_cap = max_ctx.min(4096);
+        let top_pool = if kpool > 0 { idx_top_k / kpool } else { 0 };
+        let idx_dev_on = idx_heads > 0
+            && idx_dim > 0
+            && idx_dim <= 128
+            && kpool > 0
+            && top_pool > 0
+            && max_ctx > idx_top_k;
+        let idx_pool_rows = if idx_dev_on { kv_cap / kpool + 1 } else { 0 };
         let kv_layer_bytes = kv_cap * n_head_kv * head_dim * 4;
         let mut kv_dev: Vec<Option<AttnDev>> = Vec::with_capacity(n_layer);
+        let mut idx_dev_ok = idx_dev_on;
         for i in 0..n_layer {
             if is_recr(i) || kv_cap == 0 {
                 kv_dev.push(None);
@@ -1386,19 +1411,59 @@ impl Qwen4HipExec {
             }
             let qn = layers[i].mixer.q_norm_host.as_ref().unwrap();
             let kn = layers[i].mixer.k_norm_host.as_ref().unwrap();
+            let idx = if idx_dev_on {
+                match (
+                    layers[i].mixer.idx_q.as_ref(),
+                    layers[i].mixer.idx_k.as_ref(),
+                    layers[i].mixer.idx_q_norm.as_ref(),
+                    layers[i].mixer.idx_k_norm.as_ref(),
+                ) {
+                    (Some(_), Some(_), Some(iqn), Some(ikn)) => match (
+                        ctx.buffer_from_slice(iqn),
+                        ctx.buffer_from_slice(ikn),
+                        ctx.alloc_buffer(kv_cap * idx_dim * 4),
+                        ctx.alloc_buffer(idx_pool_rows * idx_dim * 4),
+                    ) {
+                        (Ok(q_norm), Ok(k_norm), Ok(raw), Ok(pooled)) => {
+                            Some(IdxDev { raw, pooled, q_norm, k_norm })
+                        }
+                        _ => {
+                            idx_dev_ok = false;
+                            None
+                        }
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            };
             match (
                 ctx.alloc_buffer(kv_layer_bytes),
                 ctx.alloc_buffer(kv_layer_bytes),
                 ctx.buffer_from_slice(qn),
                 ctx.buffer_from_slice(kn),
             ) {
-                (Ok(kvk), Ok(kvv), Ok(q_norm), Ok(k_norm)) => kv_dev.push(Some(AttnDev { kvk, kvv, q_norm, k_norm })),
+                (Ok(kvk), Ok(kvv), Ok(q_norm), Ok(k_norm)) => kv_dev.push(Some(AttnDev { kvk, kvv, q_norm, k_norm, idx })),
                 _ => {
                     eprintln!("ocak: qwen4exp HIP device KV cache does not fit; full attention stays on the host");
                     kv_dev.push(None);
                 }
             }
         }
+        let idx_dev_on = idx_dev_on && idx_dev_ok;
+        if !idx_dev_on {
+            for ad in kv_dev.iter_mut().flatten() {
+                ad.idx = None;
+            }
+        }
+        let idx_scratch = if idx_dev_on { Some(mk_f32(BATCH_MAX * idx_heads * idx_dim)?) } else { None };
+        let idx_scores = if idx_dev_on { Some(mk_f32(BATCH_MAX * idx_pool_rows)?) } else { None };
+        let idx_ids = if idx_dev_on {
+            Some(ctx.alloc_buffer(BATCH_MAX * top_pool * 4).map_err(map_e)?)
+        } else {
+            None
+        };
+        let idx_cnt = if idx_dev_on { Some(mk_f32(BATCH_MAX)?) } else { None };
         let attn_q = mk_f32(BATCH_MAX * n_head * head_dim)?;
         let attn_o = mk_f32(BATCH_MAX * n_head * head_dim)?;
         let attn_g = mk_f32(BATCH_MAX * n_head * head_dim)?;
@@ -1895,6 +1960,10 @@ impl Qwen4HipExec {
             cache_misses,
             stage,
             stage_min,
+            idx_scratch,
+            idx_scores,
+            idx_ids,
+            idx_cnt,
             pos_meta,
             graph_exec: None,
         };
@@ -2836,13 +2905,117 @@ impl Qwen4HipExec {
             l.mixer.v.as_ref().unwrap(),
             l.mixer.o.as_ref().unwrap(),
         );
+        let moe = self.moe_ops.as_ref().ok_or_else(|| unsupported("qwen4exp: batch_dev needs the MoE kernels"))?;
+        let idx_k_w = l.mixer.idx_k.as_ref();
+        let idx_q_w = l.mixer.idx_q.as_ref();
         self.bx
             .copy_from_at_async(0, &self.cur_batch, 0, batch * self.n_embd * 4, &self.stream)
             .map_err(be)?;
-        if q_w.ty.uses_q8_act() || k_w.ty.uses_q8_act() || v_w.ty.uses_q8_act() {
+        if q_w.ty.uses_q8_act()
+            || k_w.ty.uses_q8_act()
+            || v_w.ty.uses_q8_act()
+            || idx_k_w.is_some_and(|w| w.ty.uses_q8_act())
+            || idx_q_w.is_some_and(|w| w.ty.uses_q8_act())
+        {
             self.kernels
                 .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (batch * self.n_embd / 32) as u32)
                 .map_err(be)?;
+        }
+        let top_pool = (self.idx_top_k / self.kpool.max(1)) as u32;
+        let any_sparse = (pos0 + batch) / self.kpool.max(1) > top_pool as usize
+            && std::env::var_os("OCAK_QWEN4_DENSE").is_none();
+        if let Some(ix) = ad.idx.as_ref() {
+            let idim = self.idx_dim;
+            if let (Some(ik), Some(scratch)) = (idx_k_w, self.idx_scratch.as_ref()) {
+                self.gpu_mm_launch(ik, batch, scratch)?;
+                ix.raw
+                    .copy_from_at_async(pos0 * idim * 4, scratch, 0, batch * idim * 4, &self.stream)
+                    .map_err(be)?;
+                let b_lo = (pos0 / self.kpool) as u32;
+                let b_hi = ((pos0 + batch) / self.kpool) as u32;
+                if b_hi > b_lo {
+                    moe.idx_pool(
+                        &self.stream,
+                        &ix.raw,
+                        &ix.k_norm,
+                        &ix.pooled,
+                        None,
+                        b_lo,
+                        b_hi - b_lo,
+                        self.kpool as u32,
+                        idim as u32,
+                        self.n_rot as u32,
+                        self.rope_base,
+                        self.eps,
+                    )
+                    .map_err(be)?;
+                }
+            }
+            if any_sparse {
+                let iq = idx_q_w.ok_or_else(|| unsupported("qwen4exp: missing indexer q projection"))?;
+                let scratch = self.idx_scratch.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer scratch"))?;
+                self.gpu_mm_launch(iq, batch, scratch)?;
+                moe.rms_norm_strided(
+                    &self.stream,
+                    scratch,
+                    0,
+                    idim as u32,
+                    &ix.q_norm,
+                    scratch,
+                    0,
+                    idim as u32,
+                    idim as u32,
+                    (batch * self.idx_heads) as u32,
+                    self.eps,
+                )
+                .map_err(be)?;
+                self.ops
+                    .rope(
+                        &self.stream,
+                        scratch,
+                        self.idx_heads as u32,
+                        idim as u32,
+                        self.n_rot as u32,
+                        pos0 as u32,
+                        self.rope_base,
+                        1,
+                        batch as u32,
+                    )
+                    .map_err(be)?;
+                let scores = self.idx_scores.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer scratch"))?;
+                let ids = self.idx_ids.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer ids"))?;
+                let cnt = self.idx_cnt.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer cnt"))?;
+                let stride = (self.kv_cap / self.kpool.max(1) + 1) as u32;
+                moe.idx_score(
+                    &self.stream,
+                    scratch,
+                    &ix.pooled,
+                    scores,
+                    None,
+                    pos0 as u32,
+                    batch as u32,
+                    self.kpool as u32,
+                    top_pool,
+                    self.idx_heads as u32,
+                    idim as u32,
+                    stride,
+                    1.0f32 / (idim as f32).sqrt(),
+                )
+                .map_err(be)?;
+                moe.idx_topk(
+                    &self.stream,
+                    scores,
+                    ids,
+                    cnt,
+                    None,
+                    pos0 as u32,
+                    batch as u32,
+                    self.kpool as u32,
+                    top_pool,
+                    stride,
+                )
+                .map_err(be)?;
+            }
         }
         self.gpu_mm_launch(q_w, batch, &self.by)?;
         let kb = self.attn_kv.sub_buffer(0, batch * k_rows * 4).map_err(be)?;
@@ -2852,7 +3025,6 @@ impl Qwen4HipExec {
         self.hops
             .split_qg(&self.stream, &self.by, &self.attn_q, &self.attn_g, nh as u32, hd as u32, batch as u32)
             .map_err(be)?;
-        let moe = self.moe_ops.as_ref().ok_or_else(|| unsupported("qwen4exp: batch_dev needs the MoE kernels"))?;
         moe.rms_norm_strided(&self.stream, &self.attn_q, 0, hd as u32, &ad.q_norm, &self.attn_q, 0, hd as u32, hd as u32, (batch * nh) as u32, self.eps)
             .map_err(be)?;
         moe.rms_norm_strided(&self.stream, &kb, 0, hd as u32, &ad.k_norm, &kb, 0, hd as u32, hd as u32, (batch * nkv) as u32, self.eps)
@@ -2866,12 +3038,36 @@ impl Qwen4HipExec {
         let row = (nkv * hd) as u32;
         self.hops.kv_store(&self.stream, &ad.kvk, &kb, &self.pos_meta, row, batch as u32).map_err(be)?;
         self.hops.kv_store(&self.stream, &ad.kvv, &vb, &self.pos_meta, row, batch as u32).map_err(be)?;
-        self.hops
-            .qwen4_attn(
-                &self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta),
-                nh as u32, nkv as u32, hd as u32, pos0 as u32, batch as u32, 1.0 / (hd as f32).sqrt(),
+        if any_sparse && ad.idx.is_some() {
+            let ids = self.idx_ids.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer ids"))?;
+            let cnt = self.idx_cnt.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer cnt"))?;
+            moe.qwen4_attn_sparse(
+                &self.stream,
+                &self.attn_q,
+                &ad.kvk,
+                &ad.kvv,
+                &self.attn_o,
+                ids,
+                cnt,
+                Some(&self.pos_meta),
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0 as u32,
+                batch as u32,
+                self.kpool as u32,
+                top_pool,
+                1.0f32 / (hd as f32).sqrt(),
             )
             .map_err(be)?;
+        } else {
+            self.hops
+                .qwen4_attn(
+                    &self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta),
+                    nh as u32, nkv as u32, hd as u32, pos0 as u32, batch as u32, 1.0 / (hd as f32).sqrt(),
+                )
+                .map_err(be)?;
+        }
         self.hops
             .mul_sigmoid(&self.stream, &self.attn_o, &self.attn_g, (batch * nh * hd) as u32)
             .map_err(be)?;
@@ -3061,6 +3257,89 @@ impl Qwen4HipExec {
             return Ok(false);
         };
         let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
+        let moe = self.moe_ops.as_ref().ok_or_else(|| unsupported("qwen4exp: res_dev needs the MoE kernels"))?;
+        let top_pool = (self.idx_top_k / self.kpool.max(1)) as u32;
+        let use_idx = ad.idx.is_some() && std::env::var_os("OCAK_QWEN4_DENSE").is_none();
+        if let Some(ix) = ad.idx.as_ref() {
+            let l = &self.layers[il];
+            let ih = self.idx_heads as u32;
+            let idim = self.idx_dim as u32;
+            let kp = self.kpool as u32;
+            // Keep this layer's raw/pooled indexer keys current for the token just processed.
+            self.mv_from_dev(l.mixer.idx_k.as_ref().unwrap(), x_dev, &self.lo)?;
+            ix.raw
+                .copy_from_at_async(pos * self.idx_dim * 4, &self.lo, 0, self.idx_dim * 4, &self.stream)
+                .map_err(be)?;
+            moe.idx_pool(
+                &self.stream,
+                &ix.raw,
+                &ix.k_norm,
+                &ix.pooled,
+                Some(&self.pos_meta),
+                0,
+                1,
+                kp,
+                idim,
+                self.n_rot as u32,
+                self.rope_base,
+                self.eps,
+            )
+            .map_err(be)?;
+            if use_idx {
+                // Query projection, norm, RoPE and top-k selection (all blocks while nv <= top_pool).
+                self.mv_from_dev(l.mixer.idx_q.as_ref().unwrap(), x_dev, &self.lo)?;
+                self.ops
+                    .rms_norm_heads(&self.stream, &self.lo, &ix.q_norm, idim, ih, self.eps)
+                    .map_err(be)?;
+                self.ops
+                    .rope_or_meta(
+                        &self.stream,
+                        &self.lo,
+                        ih,
+                        idim,
+                        self.n_rot as u32,
+                        pos as u32,
+                        Some(&self.pos_meta),
+                        self.rope_base,
+                        1,
+                        1,
+                    )
+                    .map_err(be)?;
+                let scores = self.idx_scores.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer scratch"))?;
+                let ids = self.idx_ids.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer ids"))?;
+                let cnt = self.idx_cnt.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer cnt"))?;
+                let stride = (self.kv_cap / self.kpool.max(1) + 1) as u32;
+                moe.idx_score(
+                    &self.stream,
+                    &self.lo,
+                    &ix.pooled,
+                    scores,
+                    Some(&self.pos_meta),
+                    pos as u32,
+                    1,
+                    kp,
+                    top_pool,
+                    ih,
+                    idim,
+                    stride,
+                    1.0f32 / (idim as f32).sqrt(),
+                )
+                .map_err(be)?;
+                moe.idx_topk(
+                    &self.stream,
+                    scores,
+                    ids,
+                    cnt,
+                    Some(&self.pos_meta),
+                    pos as u32,
+                    1,
+                    kp,
+                    top_pool,
+                    stride,
+                )
+                .map_err(be)?;
+            }
+        }
         {
             let l = &self.layers[il];
             self.mv_from_dev(l.mixer.q.as_ref().unwrap(), x_dev, &self.xn)?;
@@ -3085,9 +3364,33 @@ impl Qwen4HipExec {
         let row = (nkv * hd) as u32;
         self.hops.kv_store(&self.stream, &ad.kvk, &self.lo, &self.pos_meta, row, 1).map_err(be)?;
         self.hops.kv_store(&self.stream, &ad.kvv, &self.gate, &self.pos_meta, row, 1).map_err(be)?;
-        self.hops
-            .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta), nh as u32, nkv as u32, hd as u32, pos as u32, 1, 1.0 / (hd as f32).sqrt())
+        if use_idx {
+            let ids = self.idx_ids.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer ids"))?;
+            let cnt = self.idx_cnt.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer cnt"))?;
+            moe.qwen4_attn_sparse(
+                &self.stream,
+                &self.attn_q,
+                &ad.kvk,
+                &ad.kvv,
+                &self.attn_o,
+                ids,
+                cnt,
+                Some(&self.pos_meta),
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos as u32,
+                1,
+                self.kpool as u32,
+                top_pool,
+                1.0 / (hd as f32).sqrt(),
+            )
             .map_err(be)?;
+        } else {
+            self.hops
+                .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta), nh as u32, nkv as u32, hd as u32, pos as u32, 1, 1.0 / (hd as f32).sqrt())
+                .map_err(be)?;
+        }
         self.attn_gate_q8(il, 1, 0, &self.xq, &self.xsc)?;
         let o_w = self.layers[il].mixer.o.as_ref().unwrap();
         self.mv_from_dev(o_w, &self.attn_o, y_dev)?;
@@ -3355,8 +3658,50 @@ impl Qwen4HipExec {
         Ok(())
     }
 
+    /// Stage 3E: before the host path touches a full layer past the device KV range, rebuild the host
+    /// KV mirror and indexer caches from the device caches for positions `0..min(need_pos, kv_cap)`.
+    /// If the host caches already cover that prefix, this is a no-op.
+    fn restore_host_prefix(&mut self, il: usize, need_pos: usize) -> Result<(), EngineError> {
+        let prefix = need_pos.min(self.kv_cap);
+        if prefix == 0 {
+            return Ok(());
+        }
+        let Some(ad) = self.kv_dev[il].as_ref() else {
+            return Ok(());
+        };
+        let row = self.n_head_kv * self.head_dim;
+        if self.st.kv_k[il].len() < prefix * row {
+            self.sync()?;
+            let mut k = vec![0f32; prefix * row];
+            ad.kvk.download_at(0, bytemuck::cast_slice_mut(&mut k)).map_err(be)?;
+            let mut v = vec![0f32; prefix * row];
+            ad.kvv.download_at(0, bytemuck::cast_slice_mut(&mut v)).map_err(be)?;
+            self.st.kv_k[il] = k;
+            self.st.kv_v[il] = v;
+        }
+        if let Some(ix) = ad.idx.as_ref() {
+            if self.idx_dim > 0 && self.kpool > 0 {
+                let raw_need = prefix * self.idx_dim;
+                if self.st.idx_k[il].len() < raw_need {
+                    self.sync()?;
+                    let mut raw = vec![0f32; raw_need];
+                    ix.raw.download_at(0, bytemuck::cast_slice_mut(&mut raw)).map_err(be)?;
+                    self.st.idx_k[il] = raw;
+                    let pool_need = (prefix / self.kpool) * self.idx_dim;
+                    let mut pooled = vec![0f32; pool_need];
+                    if pool_need > 0 {
+                        ix.pooled.download_at(0, bytemuck::cast_slice_mut(&mut pooled)).map_err(be)?;
+                    }
+                    self.st.idx_p[il] = pooled;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn full_attn(&mut self, il: usize, x: &[f32], pos: usize) -> Result<Vec<f32>, EngineError> {
         let _p = phase::begin(phase::ATTN);        let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
+        self.restore_host_prefix(il, pos)?;
         let sel = self.indexer_select(il, x, pos)?;
         let (q_rows, k_rows, v_rows, o_rows, q_norm, k_norm) = {
             let l = &self.layers[il];
@@ -3570,7 +3915,7 @@ impl Qwen4HipExec {
         ops::rms_norm_heads(&mut q, &qn, nih, idim, self.eps);
         let own = self.st.rope_pos[pos];
         self.rope_at(&mut q, nih, idim, own);
-        if nv <= top_pool {
+        if nv <= top_pool || std::env::var_os("OCAK_QWEN4_DENSE").is_some() {
             return Ok(None);
         }
         let wscale = 1.0 / (idim as f32).sqrt();
@@ -4153,9 +4498,9 @@ impl Qwen4HipExec {
         let flat: Vec<f32> = xs.iter().flat_map(|r| r.iter().copied()).collect();
         let (kpool, idim, nih, top_pool) = (self.kpool, self.idx_dim, self.idx_heads, self.idx_top_k / self.kpool.max(1));
         let has_idx = { let l = &self.layers[il]; l.mixer.idx_q.is_some() && l.mixer.idx_k.is_some() };
-        // The device-resident batch path skips the host indexer and clears its caches; a host chunk that
-        // starts later must not rebuild them in the middle of the sequence from an empty prefix. Treat
-        // that as stale and fall back to dense causal attention (exact within the device KV capacity).
+        // Stage 3E: rebuild the host KV mirror and indexer caches from the device prefix when a host
+        // chunk starts after a device-resident prefill/decode segment.
+        self.restore_host_prefix(il, pos0)?;
         let idx_fresh = !has_idx
             || (self.st.idx_k[il].len() == pos0 * idim
                 && self.st.idx_p[il].len() == (pos0 / kpool.max(1)) * idim);
@@ -4196,7 +4541,7 @@ impl Qwen4HipExec {
                 ops::rms_norm_heads(&mut q, &qn, nih, idim, self.eps);
                 let own = self.st.rope_pos[pos];
                 self.rope_at(&mut q, nih, idim, own);
-                if nv <= top_pool {
+                if nv <= top_pool || std::env::var_os("OCAK_QWEN4_DENSE").is_some() {
                     sels[t] = None;
                     continue;
                 }
@@ -4791,13 +5136,13 @@ impl Qwen4HipExec {
                     return false;
                 }
             } else {
-                if self.kv_dev.get(il).and_then(|k| k.as_ref()).is_none() {
+                let Some(ad) = self.kv_dev.get(il).and_then(|k| k.as_ref()) else {
                     return false;
-                }
+                };
                 if l.mixer.q.is_none() || l.mixer.k.is_none() || l.mixer.v.is_none() || l.mixer.o.is_none() {
                     return false;
                 }
-                if l.mixer.idx_q.is_some() && l.mixer.idx_k.is_some() && nv > top_pool {
+                if l.mixer.idx_q.is_some() && l.mixer.idx_k.is_some() && nv > top_pool && ad.idx.is_none() {
                     return false;
                 }
             }

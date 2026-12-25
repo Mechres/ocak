@@ -38,7 +38,7 @@ VRAM footprint inside the 12 GB budget.
   - **Bug 2 fix**: `deltanet_chunk_f32` inverted `(I + L)` in place while other clusters were still
     reading `L` from the same shared-memory row, causing nondeterministic results for `n >= 256`.
     The inverse now writes to a separate `sTinv` shared array, and the delta solve reads from it.
-- **Stage 3A–3D (working tree, see `ocak-qwen4-hip-stage3-plan.md`)**:
+- `ef20db4` — **Stage 3A–3D** (plan: `ocak-qwen4-hip-stage3-plan.md`):
   - **Stage 3A**: IQ1_M grouped Q8 kernel (`dqi8_moe_iq1_m` / `qmmg_iq1_m`) and IQ1_M indexed
     decode Q8 (`qmvid_q8_iq1_m`); `ex_q8_type` now includes IQ1_M. Also corrected `qmmg_iq2_xs` and
     `qmmg_iq2_s` to use `DEFINE_QMMG_S16` (two per-16 scales) instead of `DEFINE_QMMG_NOMIN` (one
@@ -52,6 +52,20 @@ VRAM footprint inside the 12 GB budget.
   - **Stage 3D**: new `hc_reduce_q8_f32` in `moe_ops.rs` fuses hyper-connection reduce with Q8
     quantization of the sublayer input; `ffn_dev` leaves its result in `sc.out` instead of copying
     to `y_dev`; `hip_hc_reduce_q8_matches_unfused` asserts bitwise equality.
+- **Stage 3E (working tree)** — device sparse indexer/attention and host indexer rebuild:
+  - New HIP kernels in `moe_ops.rs`: `idx_pool_f32`, `idx_score_f32`, `idx_topk_f32` and
+    `qwen4_attn_sparse_f32`, with Rust wrappers `HipMoeOps::idx_pool`, `idx_score`, `idx_topk`
+    and `qwen4_attn_sparse`.
+  - Per-full-layer `IdxDev` device caches (raw/pooled indexer keys + norm weights) are allocated
+    when `max_ctx > indexer.top_k`; device KV capacity was raised from 2048 to `max_ctx.min(4096)`.
+    Device batch and decode graph paths update the device indexer caches, run top-k selection past
+    `top_k`, and use sparse attention; below the threshold select-all remains equivalent to dense.
+    `OCAK_QWEN4_DENSE=1` forces the dense path.
+  - `restore_host_prefix` rebuilds the host KV mirror and raw/pooled indexer caches from device
+    buffers when the host path takes over past `kv_cap`, so long-context prefill/decode continues
+    from a valid prefix instead of falling back with empty caches.
+  - `qwen4_hip_stage_ab.rs` accepts `OCAK_QWEN4_TEST_MAX_CTX`; new `qwen4_long_ab.rs` compares
+    long-context HIP and Vulkan logits.
 
 ## Current verification status
 
@@ -64,6 +78,8 @@ Verified sequentially on RX 6700 XT (run-to-run GPU variance applies):
   indexed Q8 paths).
 - `cargo test --release -p ocak-hip hip_hc_reduce_q8_matches_unfused`: **pass**.
 - `cargo test --release -p ocak-hip hip_deltanet_chunk_matches_step`: **pass**.
+- `cargo test --release -p ocak-hip hip_qwen4_indexer_and_sparse_attn_match_cpu`: **pass** (pooling
+  incl. `pos_buf`, score, radix top-k, select-all, and sparse attention vs CPU).
 - Staged vs direct bitwise A/B: **MATCH** for `n = 8, 17, 46, 256, 512` (AB PASS).
 - Direct `n = 256` run-to-run: **bit-identical** after the DeltaNet fix.
 - Isolated prefill (`--prompt-tokens 512 --decode-tokens 0`, 745 tokens, default staged path):
@@ -78,3 +94,12 @@ Verified sequentially on RX 6700 XT (run-to-run GPU variance applies):
 - Full bench (`--prompt-tokens 512 --decode-tokens 128`): prefill **710.3 tok/s**, decode
   **42.4 tok/s**, MTP **74/74** (an immediately preceding run gave 595.8 / 32.3, showing run-to-run
   variance; the 710.3 / 42.4 run was repeated at 711.7 / 42.3).
+- Long-context (max_ctx 4096/5000, HIP vs Vulkan reference):
+  - `n=2100` device batch sparse: same argmax (62), top-20 overlap 19/20, top-20 maxdiff 0.203,
+    full-logit maxdiff 0.464; HIP dense vs sparse at `n=2100`: same argmax, 19/20 overlap.
+  - `n=2100` with 2099-token prefill + single-token decode graph (sparse): same argmax (62),
+    top-20 overlap 18/20, full-logit maxdiff 0.704.
+  - `n=4100` with `max_ctx=5000` (device sparse through 4095, then host cache rebuild and host
+    sparse continuation): same argmax (1101), top-20 overlap 19/20, full-logit maxdiff 1.186.
+  - Placement with `max_ctx=4096/5000`: still 26/40 VRAM (6928 MiB), 14 GTT (4620 MiB), 0 CPU;
+    default full bench with `max_ctx=2048`: 554.5 tok/s prefill, 32.8 tok/s decode, MTP 74/74.
