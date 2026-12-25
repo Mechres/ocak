@@ -90,7 +90,7 @@ impl ToolDialect {
 
     /// The dialect of a loaded model: template detection first, then architecture / family fallback.
     pub fn for_model(fam: TemplateFamily, arch: &str) -> Self {
-        if arch == "gemma4" {
+        if matches!(arch, "gemma4" | "diffusion-gemma") {
             Self::Gemma4
         } else if arch == "qwen4exp" || arch.starts_with("nemotron_h") || matches!(arch, "dory2" | "aion" | "raon1") {
             // Nemotron 3 uses the same XML calls and declares tools in its own template.

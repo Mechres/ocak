@@ -68,7 +68,9 @@ impl SwaPlan {
         if window == 0 {
             return None;
         }
-        let n_leases = leases_from_env().unwrap_or(DEFAULT_LEASES).max(MIN_LEASES);
+        // A canvas model answers one request at a time.
+        let usual = if cfg.canvas.is_some() { MIN_LEASES } else { DEFAULT_LEASES };
+        let n_leases = leases_from_env().unwrap_or(usual).max(MIN_LEASES);
         let large = moe_batches && cfg.moe.is_some() && window <= SMALL_WINDOW;
         let chunk = if large { SWA_CHUNK_MOE } else { SWA_CHUNK };
         let plan = Self {

@@ -1,4 +1,5 @@
 use crate::arch::{arch_spec, supported_arch_list, ArchSpec, AttnGateStyle, LayerLayout, MoeStyle};
+use crate::canvas::{scalar, CanvasConfig};
 use crate::exec::EngineError;
 use ocak_gguf::GgufFile;
 use std::collections::{HashMap, HashSet};
@@ -216,6 +217,8 @@ pub struct ModelConfig {
     pub attn_temp: Option<(f32, usize)>,
     /// Set for a causal model that can also fill in a block of mask tokens (Nemotron-Labs-Diffusion): it drafts for itself.
     pub mask_drafts: Option<MaskDrafts>,
+    /// Set for a model that writes a block of tokens at once (DiffusionGemma).
+    pub canvas: Option<CanvasConfig>,
     /// Per-layer output multiplier (`layer_output_scale`, Gemma 4); empty when absent.
     pub layer_out_scale: Vec<f32>,
     /// Gated GELU (tanh) instead of SwiGLU in the FFN (Gemma).
@@ -497,6 +500,9 @@ impl ModelConfig {
             ));
         }
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
+        let canvas = (arch == "diffusion-gemma")
+            .then(|| CanvasConfig::from_gguf(g, req("block_count")? as usize))
+            .transpose()?;
         let block_count = req("block_count")? as usize;
         if block_count > g.tensors.len() {
             return Err(EngineError::Unsupported(format!(
@@ -693,8 +699,8 @@ impl ModelConfig {
                 // Local (sliding-window) and global layers differ in head width, rope and KV heads; the last
                 // `shared_kv_layers` layers read the KV cache of the last earlier layer of the same kind.
                 let pat = g
-                    .ints("gemma4.attention.sliding_window_pattern")
-                    .ok_or_else(|| EngineError::Unsupported("gemma4 without sliding_window_pattern".into()))?;
+                    .ints(&format!("{arch}.attention.sliding_window_pattern"))
+                    .ok_or_else(|| EngineError::Unsupported(format!("{arch} without sliding_window_pattern")))?;
                 let hd_swa = req("attention.key_length_swa")? as usize;
                 let n_rot_full = g.arch_u64("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
                 let n_rot_swa = g.arch_u64("rope.dimension_count_swa").map(|v| v as usize).unwrap_or(hd_swa);
@@ -702,7 +708,7 @@ impl ModelConfig {
                 let n_shared = g.arch_u64("attention.shared_kv_layers").unwrap_or(0) as usize;
                 let kv_from_start = n_layer.saturating_sub(n_shared);
                 if pat.len() < n_layer || swa_win == 0 || kv_from_start < 2 {
-                    return Err(EngineError::Unsupported("gemma4 attention layout".into()));
+                    return Err(EngineError::Unsupported(format!("{arch} attention layout")));
                 }
                 let mut kv_idx_of = vec![0usize; n_layer];
                 // Shared-KV layers read the last KV-writing layer of their own kind (sliding / global).
@@ -996,7 +1002,7 @@ impl ModelConfig {
             has_post_norms,
             hadamard,
             moe,
-            per_layer_dim: if spec.layout == LayerLayout::Gemma4 {
+            per_layer_dim: if spec.layout == LayerLayout::Gemma4 && canvas.is_none() {
                 g.arch_u64("embedding_length_per_layer_input").unwrap_or(0) as usize
             } else {
                 0
@@ -1013,13 +1019,13 @@ impl ModelConfig {
                 None
             },
             layer_out_scale: if spec.layout == LayerLayout::Gemma4 {
-                (0..n_layer)
-                    .map(|i| {
-                        g.tensor(&format!("blk.{i}.layer_output_scale.weight"))
-                            .and_then(|t| g.try_tensor_to_f32(t).ok()?.first().copied())
-                            .unwrap_or(1.0)
-                    })
-                    .collect()
+                // DiffusionGemma has a second set for the text; the usual one is for the canvas.
+                let name = if canvas.is_some() {
+                    "enc_layer_output_scale"
+                } else {
+                    "layer_output_scale"
+                };
+                (0..n_layer).map(|i| scalar(g, &format!("blk.{i}.{name}.weight"))).collect()
             } else {
                 Vec::new()
             },
@@ -1053,6 +1059,7 @@ impl ModelConfig {
             rope_yarn_factors,
             attn_temp: attn_temp(g, &arch),
             mask_drafts: mask_drafts(g),
+            canvas,
             n_deepstack: g.arch_u64("n_deepstack_layers").unwrap_or(0) as usize,
             rope_sections: g
                 .ints(&format!("{arch}.rope.dimension_sections"))

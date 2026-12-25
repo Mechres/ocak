@@ -134,7 +134,7 @@ impl BatchCoordinator {
     ) -> Result<Option<LiveJob>, DeviceLost> {
         let on_chunk = |_: u32, piece: &str| {
             if piece.is_empty() {
-                return true;
+                return !token_tx.as_ref().map_or(done_tx.is_closed(), |tx| tx.is_closed());
             }
             if let Some(tx) = &mut token_tx {
                 match tx.try_send(piece.to_string()) {

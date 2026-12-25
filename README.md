@@ -28,7 +28,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 - **Own GPU kernels.** 130+ GLSL compute shaders (int8 dot-product matmuls, flash attention,
   split-K decode attention, fused norms, MoE dispatch) driven through raw Vulkan (`ash`). One
   GPU submit per generated token.
-- **Wide model support.** 42 architectures: dense, mixture-of-experts, hybrid (Gated DeltaNet, Mamba2, short convolutions) and
+- **Wide model support.** 43 architectures: dense, mixture-of-experts, hybrid (Gated DeltaNet, Mamba2, short convolutions) and
   looped models, with image, audio and speech input ([list](#supported-models)). 24 weight formats on the GPU, from `F32`
   down to 1.58-bit `PTQ1_0` and `MXFP4`.
 - **Speculative decoding.** Native NextN MTP draft heads, DFlash / DFlash-2 block-diffusion drafters (Muse Glimmer, LFM3 1.7B), and lossless prompt-lookup (including adaptive `3–7`-token drafting on pure-attention models and lossless Mamba-2 state rollback on Nemotron-H / Cascade-3 / Bolt), all verified to be lossless (greedy output is identical with speculation on and off, and sampled DFlash-2 uses exact rejection sampling).
@@ -47,12 +47,12 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 
 ## Supported models
 
-**41 model architectures run natively**, from 0.6B models for old laptops to a 95B mixture-of-experts on a 12 GB card with 32 GB of RAM:
+**43 model architectures run natively**, from 0.6B models for old laptops to a 95B mixture-of-experts on a 12 GB card with 32 GB of RAM:
 
 | | Models |
 | :--- | :--- |
 | **Qwen** | Qwen4 35B 🖼️ · Qwen3.8 27B · Qwen3.5 (4B, 35B, 122B) · Qwen3 (0.6B-32B, 30B-A3B) · Qwen3-VL 🖼️ · Qwen3-ASR 🎤 · Qwen2 |
-| **Google** | Gemma 4 (E2B, E4B, 12B, 26B, 31B) 🖼️ 🎤 · Gemma 3 🖼️ · Gemma 2 |
+| **Google** | Gemma 4 (E2B, E4B, 12B, 26B, 31B) 🖼️ 🎤 · DiffusionGemma 26B · Gemma 3 🖼️ · Gemma 2 |
 | **Meta** | Muse Glimmer 1.5 30B 🖼️ · Llama |
 | **OpenAI** | gpt-oss 20B, 120B · Whisper (tiny to large-v3-turbo) 🎤 |
 | **NVIDIA** | Nemotron 3 Nano 30B · Nemotron 3.5 Bolt 74B · Cascade-3 30B · Dory 2.0 4B · Nemotron-Labs-Diffusion 3B, 8B · Parakeet TDT 0.6B v3 🎤 |

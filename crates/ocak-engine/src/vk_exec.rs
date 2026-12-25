@@ -1,3 +1,4 @@
+use crate::canvas::{CanvasGuess, CanvasStep};
 use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::copy_experts_first;
@@ -555,6 +556,9 @@ pub struct VkExec {
     img_pos_buf: Buffer,
     /// End position of a bidirectional image block being prefilled (see `ModelConfig::image_bidirectional`); 0 otherwise.
     image_vis_end: u32,
+    /// Set for a model that writes a canvas of tokens at once, and while one runs.
+    canvas: Option<Canvas>,
+    denoising: bool,
     /// The adapter of a masked-diffusion model's drafting pass, and whether this pass is one.
     mask_lora: Option<MaskLora>,
     drafting: bool,
@@ -673,6 +677,48 @@ fn by_eight(rec: &mut Recorder<'_>, w: &WeightBuf, x: &Buffer, y: &Buffer, rows:
 
 /// The low-rank adapter NVIDIA publishes for the drafting pass of its diffusion models (`linear_spec_lora`): it changes
 /// the attention outputs so that more drafts are right.
+struct Canvas {
+    pre_norm: Buffer,
+    /// Gate, up, down.
+    ffn: [WeightBuf; 3],
+    /// The embedding each position expected in the last step.
+    soft: Buffer,
+    /// For `CANVAS_ROWS` rows.
+    logits: Buffer,
+    list: Buffer,
+    /// Best token, drawn token, entropy and list length of every position.
+    res: Buffer,
+}
+
+/// Rows whose logits `denoise` computes together: all 256 would take 268 MB.
+const CANVAS_ROWS: usize = 64;
+
+impl Canvas {
+    fn load(ctx: &Arc<VkContext>, g: &GgufFile, cfg: &ModelConfig, len: usize, most_ff: usize) -> Result<Self, EngineError> {
+        let [norm, gate, up, down] = crate::canvas::self_conditioning(g, cfg.n_embd)?;
+        if gate.n_rows() > most_ff {
+            return Err(EngineError::Unsupported(format!("self_cond width {}", gate.n_rows())));
+        }
+        let mk = |n: usize| {
+            ctx.create_device_buffer(n as u64 * 4)
+                .map_err(|e| EngineError::Backend(e.to_string()))
+        };
+        let rows = len.min(CANVAS_ROWS);
+        Ok(Self {
+            pre_norm: upload_f32(ctx, g, &norm.name)?,
+            ffn: [
+                upload_weight(ctx, g, gate, None)?,
+                upload_weight(ctx, g, up, None)?,
+                upload_weight(ctx, g, down, None)?,
+            ],
+            soft: mk(len * cfg.n_embd)?,
+            logits: mk(rows * cfg.n_vocab)?,
+            list: mk(rows * 2 * ocak_vk::CANVAS_LIST as usize)?,
+            res: mk(len * 4)?,
+        })
+    }
+}
+
 struct MaskLora {
     /// Per layer the two factors, the scale being part of the second.
     layers: Vec<(WeightBuf, WeightBuf)>,
@@ -1093,7 +1139,8 @@ impl VkExec {
         // cache (same total VRAM), see `expert_cache`. On UMA (APU / integrated GPU), VRAM and GTT are the same
         // physical system RAM, so caching or staging GTT experts into "VRAM" only wastes RAM and bandwidth.
         let (resident_layers, cache_slots) = match (&cfg.moe, g4_moe) {
-            (Some(m), _) if moe_gtt_layers > 0 && !uma => crate::expert_cache::plan(
+            // A canvas is too many tokens for the cache.
+            (Some(m), _) if moe_gtt_layers > 0 && !uma && cfg.canvas.is_none() => crate::expert_cache::plan(
                 true,
                 crate::expert_cache::TARGET_QWEN3_GEMMA4,
                 cfg.n_layer,
@@ -1819,6 +1866,10 @@ impl VkExec {
         // (experts, experts used per token, n_embd) of the MoE scratch buffers; zero for dense models.
         let moe_dims = cfg.moe.map_or((0, 0, 0), |m| (m.n_expert, m.n_used, cfg.n_embd));
         let scratch_ff = cfg.moe.map_or(cfg.n_ff, |m| m.scratch_ff(cfg.n_ff));
+        let canvas = match &cfg.canvas {
+            Some(c) => Some(Canvas::load(&ctx, &g, &cfg, c.len, scratch_ff)?),
+            None => None,
+        };
         // Everything large is allocated by now, so the free VRAM is what the batch buffers below can use.
         let pb = match crate::gpu_mem::free_vram(&ctx) {
             Some(free) if cfg.moe.is_some() => {
@@ -2021,6 +2072,8 @@ impl VkExec {
             image_batch: None,
             slot_rows: Vec::new(),
             image_vis_end: 0,
+            canvas,
+            denoising: false,
             mask_lora,
             drafting: false,
             draft_len: Default::default(),
@@ -2444,6 +2497,20 @@ impl Executor for VkExec {
         (self.image_vis_end, self.drafting) = (0, false);
         let ids = r?.map_or(Vec::new(), |(ids, _)| ids);
         Ok(ids.into_iter().skip(1).collect())
+    }
+
+    fn denoise(&mut self, step: &CanvasStep, page_table: &[u32]) -> Result<CanvasGuess, EngineError> {
+        if self.canvas.is_none() {
+            return Err(EngineError::Unsupported("the model has no canvas".into()));
+        }
+        if page_table.len() > self.max_pages {
+            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
+        }
+        self.upload_pt(page_table)?;
+        (self.image_vis_end, self.denoising) = ((step.pos + step.tokens.len()) as u32, true);
+        let r = self.run_canvas(step);
+        (self.image_vis_end, self.denoising) = (0, false);
+        r
     }
 
     fn max_verify_drafts(&self) -> usize {
@@ -3751,7 +3818,18 @@ impl VkExec {
             && ocak_vk::has_tiled_qmm(vd.ty)
             && vgu.k.is_multiple_of(32)
             && vd.k.is_multiple_of(32);
+        if grouped {
+            rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
+            rec.barrier();
+        }
+        let slices = [g4.gu_slice, g4.d_slice];
         let staged = match &self.moe_stage {
+            // The tokens of a canvas agree on their experts more than those of a text, so many are not needed.
+            Some(st) if grouped && moe.in_gtt && self.denoising && slices.iter().all(|s| s.is_multiple_of(16)) => {
+                rec.moe_stage_listed(&self.moe_list, [&vgu.buf, &vd.buf], [&st[0], &st[1]], slices, n_exp);
+                rec.barrier();
+                Some(st)
+            }
             Some(st) if grouped && moe.in_gtt && copy_experts_first(&self.ctx, batch, STAGE_MIN_ROWS, &[vgu.ty, vd.ty]) => {
                 rec.copy_buf_bytes(&vgu.buf, &st[0], g4.gu_slice * n_exp as u64);
                 rec.copy_buf_bytes(&vd.buf, &st[1], g4.d_slice * n_exp as u64);
@@ -3841,8 +3919,6 @@ impl VkExec {
                 );
             }
             if grouped {
-                rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
-                rec.barrier();
                 rec.qmm_grouped(
                     vgu.ty,
                     wgu,
@@ -4829,6 +4905,93 @@ impl VkExec {
         Ok(all.chunks_exact(c.n_vocab).map(|ch| ch.to_vec()).collect())
     }
 
+    /// Runs the layers of a batch from `l0` on in submits that stay short, up to the last ones that fit in one, which the
+    /// caller records with what follows them; returns the first of those.
+    fn submit_layers(&mut self, chunk: &[u32], pos0: usize, mut l0: usize) -> Result<usize, EngineError> {
+        // Small batches (decode-time verify / commit) stay in one submit unless the context makes them slow: each extra
+        // submit costs a CPU-GPU round trip.
+        let split = chunk.len() > 1;
+        let n_layer = self.layers.len();
+        // A batch costs about 64 rows' worth of attention on top of its own rows.
+        let (rows, most) = match chunk.len() {
+            n @ 0..=63 => (n + 64, n_layer),
+            n => (n + 64, LAYERS_PER_SUBMIT),
+        };
+        let keys = pos0 + chunk.len();
+        while split && n_layer - l0 > self.pacer.layers_up_to(rows, keys, most) {
+            let n = self.pacer.layers_up_to(rows, keys, most);
+            let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+            rec.set_attn_softcap(self.cfg.attn_softcap);
+            rec.set_attn_vis_end(self.image_vis_end);
+            rec.set_defer_barriers(true);
+            rec.set_attn_split(false);
+            self.record_batch_layers(&mut rec, chunk, pos0, false, l0..l0 + n, LastFfn::All)?;
+            let t0 = std::time::Instant::now();
+            rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+            self.pacer.record(n, rows, keys, t0.elapsed());
+            l0 += n;
+        }
+        Ok(l0)
+    }
+
+    /// `denoise` with the page table uploaded.
+    fn run_canvas(&mut self, step: &CanvasStep) -> Result<CanvasGuess, EngineError> {
+        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+        let n = step.tokens.len();
+        let (rows, ne) = (n as u32, self.cfg.n_embd as u32);
+        let ctx = self.ctx.clone();
+        let canvas = || self.canvas.as_ref().expect("checked by denoise");
+        let mut rec = ctx.try_begin().map_err(be)?;
+        rec.set_defer_barriers(true);
+        rec.embed_batch(self.embd.ty, &self.embd.buf, step.tokens, &self.x, 0, ne);
+        rec.barrier();
+        self.maybe_inv_hadamard_embd(&mut rec, rows);
+        if !step.first {
+            // What the last step expected here, through a small FFN.
+            let cv = canvas();
+            rec.rms_norm_batch(&cv.soft, 0, &cv.pre_norm, 0, &self.xn, 0, ne, self.cfg.eps, rows);
+            rec.barrier();
+            let [gate, up, down] = &cv.ffn;
+            self.record_ffn(&mut rec, [gate, up, down], &self.o, rows, true);
+            rec.add(&self.x, 0, &self.o, 0, rows * ne);
+            rec.barrier();
+        }
+        rec.rms_norm_batch(&self.x, 0, &self.ones, 0, &self.x, 0, ne, self.cfg.eps, rows);
+        rec.finish_and_wait().map_err(be)?;
+
+        let l0 = self.submit_layers(step.tokens, step.pos, 0)?;
+        let c = &self.cfg;
+        let cv = self.canvas.as_ref().expect("checked by denoise");
+        let mut rec = ctx.try_begin().map_err(be)?;
+        rec.set_attn_softcap(c.attn_softcap);
+        rec.set_attn_vis_end(self.image_vis_end);
+        rec.set_defer_barriers(true);
+        rec.set_attn_split(false);
+        self.record_batch_layers(&mut rec, step.tokens, step.pos, false, l0..self.layers.len(), LastFfn::All)?;
+        rec.rms_norm_batch(&self.x, 0, &self.out_norm, 0, &self.xn, 0, ne, c.eps, rows);
+        rec.barrier();
+        for row0 in (0..rows).step_by(CANVAS_ROWS) {
+            let part = (rows - row0).min(CANVAS_ROWS as u32);
+            let src = row0 as u64 * ne as u64;
+            self.record_lm_head(&mut rec, &self.xn, src, &cv.logits, part, true);
+            let bufs = [&cv.logits, &cv.res, &cv.list];
+            rec.canvas_sample(bufs, c.n_vocab as u32, step.temp, step.seed, row0, part);
+            rec.barrier();
+            let bufs = [&*self.embd.buf, &cv.list, &cv.res, &cv.soft];
+            rec.embed_soft(self.embd.ty, bufs, ne, c.embd_scale, row0, part);
+            rec.barrier();
+        }
+        let mut res = vec![0u32; n * 4];
+        rec.finish_and_read(&mut [(&cv.res, 0, bytemuck::cast_slice_mut(&mut res))])
+            .map_err(be)?;
+        let rows = res.chunks_exact(4);
+        Ok(CanvasGuess {
+            best: rows.clone().map(|r| r[0]).collect(),
+            drawn: rows.clone().map(|r| r[1]).collect(),
+            entropy: rows.map(|r| f32::from_bits(r[2])).collect(),
+        })
+    }
+
     fn forward_batch_chunk(
         &mut self,
         chunk: &[u32],
@@ -4864,28 +5027,8 @@ impl VkExec {
             }
             l0 = n_layer;
         }
-        // Small batches (decode-time verify / commit) stay in one submit unless the context makes them slow: each extra
-        // submit costs a CPU-GPU round trip.
-        let split = chunk.len() > 1;
-        // A batch costs about 64 rows' worth of attention on top of its own rows.
-        let (rows, most) = match chunk.len() {
-            n @ 0..=63 => (n + 64, n_layer),
-            n => (n + 64, LAYERS_PER_SUBMIT),
-        };
-        let keys = pos0 + chunk.len();
-        while split && n_layer - l0 > self.pacer.layers_up_to(rows, keys, most) {
-            let n = self.pacer.layers_up_to(rows, keys, most);
-            let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
-            rec.set_attn_softcap(self.cfg.attn_softcap);
-            rec.set_attn_vis_end(self.image_vis_end);
-            rec.set_defer_barriers(true);
-            rec.set_attn_split(false);
-            self.record_batch_layers(&mut rec, chunk, pos0, false, l0..l0 + n, LastFfn::All)?;
-            let t0 = std::time::Instant::now();
-            rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
-            self.pacer.record(n, rows, keys, t0.elapsed());
-            l0 += n;
-        }
+        l0 = self.submit_layers(chunk, pos0, l0)?;
+        let c = &self.cfg;
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
         rec.set_attn_vis_end(self.image_vis_end);
@@ -5016,7 +5159,7 @@ impl VkExec {
             .filter(|l| !matches!(l.mixer, VkMixer::FullAttn { .. }))
             .count();
 
-        if layers.start == 0 && image_n_ds.is_none() {
+        if layers.start == 0 && image_n_ds.is_none() && !self.denoising {
             rec.embed_batch(self.embd.ty, &self.embd.buf, chunk, &self.x, 0, ne);
             rec.barrier();
             self.maybe_inv_hadamard_embd(rec, batch);
@@ -5262,7 +5405,29 @@ impl VkExec {
                             );
                             rec.barrier();
                         }
-                        if hd > 256 && batch >= 16 && !rec.prefill_flash_wide(nh, *n_head_kv, hd) {
+                        if self.denoising && *sliding_window > 0 {
+                            // Every row of a canvas has the window of the first (rounded to whole pages), so the keys
+                            // before it are cut off by starting there.
+                            let page = (pos0 + 1).saturating_sub(*sliding_window as usize) / ocak_kv::PAGE_TOKENS;
+                            rec.set_attn_vis_end(self.image_vis_end - (page * ocak_kv::PAGE_TOKENS) as u32);
+                            rec.attention_prefill(
+                                &self.q,
+                                0,
+                                kv_buf,
+                                0,
+                                self.pt_for(*sliding_window),
+                                page as u64,
+                                &self.attn,
+                                0,
+                                nh,
+                                *n_head_kv,
+                                hd,
+                                0,
+                                0,
+                                batch,
+                            );
+                            rec.set_attn_vis_end(self.image_vis_end);
+                        } else if hd > 256 && batch >= 16 && !rec.prefill_flash_wide(nh, *n_head_kv, hd) {
                             rec.attention_wide(
                                 &self.q,
                                 0,
@@ -5574,7 +5739,11 @@ impl VkExec {
                     rec.barrier();
                 }
             }
-            if l.ple.is_some() || l.out_scale != 1.0 {
+            let out_scale = match &c.canvas {
+                Some(cv) if self.denoising => cv.out_scale[l_start + li],
+                _ => l.out_scale,
+            };
+            if l.ple.is_some() || out_scale != 1.0 {
                 // Per-layer embedding branch / layer output scale epilogue.
                 rec.add(&self.x, 0, &self.o, 0, batch * ne);
                 rec.barrier();
@@ -5614,8 +5783,8 @@ impl VkExec {
                     rec.add(&self.x, 0, &self.o, 0, batch * ne);
                     rec.barrier();
                 }
-                if l.out_scale != 1.0 {
-                    rec.scale(&self.x, 0, batch * ne, l.out_scale);
+                if out_scale != 1.0 {
+                    rec.scale(&self.x, 0, batch * ne, out_scale);
                     rec.barrier();
                 }
                 if c.loop_norm_after(l_start + li) {

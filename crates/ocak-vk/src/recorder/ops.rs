@@ -1993,6 +1993,37 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Best token, drawn token, entropy and likely tokens of the canvas rows `row0..row0 + rows`, whose logits are at the
+    /// start of `logits` (canvas_sample.comp). `res`: 4 values per canvas row, `list`: `2 * CANVAS_LIST` per row here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canvas_sample(&mut self, [logits, res, list]: [&Buffer; 3], n_vocab: u32, temp: f32, seed: u32, row0: u32, rows: u32) {
+        assert!(list.size() >= rows as u64 * 8 * CANVAS_LIST as u64 && res.size() >= 16 * (row0 + rows) as u64);
+        let pc = [n_vocab, (1.0 / temp).to_bits(), seed, row0];
+        self.dispatch_raw(
+            &self.ctx.pipelines.canvas_sample,
+            &[logits.buf, res.buf, list.buf],
+            bytemuck::cast_slice(&pc),
+            rows,
+            1,
+            1,
+        );
+    }
+
+    /// The mean embedding (times `scale`) of the tokens `canvas_sample` listed for `rows` rows, into the rows
+    /// `row0..row0 + rows` of `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_soft(&mut self, ty: WType, [table, list, res, out]: [&Buffer; 4], k: u32, scale: f32, row0: u32, rows: u32) {
+        let pc = [ty.ggml().id(), row0, k, ty.row_bytes(k), scale.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.embed_soft,
+            &[table.buf, out.buf, self.ctx.iq_buf, list.buf, res.buf],
+            bytemuck::cast_slice(&pc),
+            k.div_ceil(256),
+            rows,
+            1,
+        );
+    }
+
     /// Queries, keys and values of compressed convolutional attention for the rows `row0..row0 + n` of one sequence
     /// (cca_mix.comp); `kv_base`: where the k and the v rows start in `x` and `out`, `canvas`: mask rows after the first.
     #[allow(clippy::too_many_arguments)]

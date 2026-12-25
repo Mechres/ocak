@@ -1,3 +1,5 @@
+mod canvas;
+
 use crate::config::ModelConfig;
 use crate::cpu_exec::CpuExec;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
@@ -861,7 +863,7 @@ impl NativeEngine {
     /// Whether several requests can be decoded together (dense models; hybrid models when the
     /// executor keeps per-sequence recurrent state).
     pub fn supports_multi_slot(&self) -> bool {
-        !self.cfg.is_hybrid || self.exec.supports_hybrid_slots()
+        self.cfg.canvas.is_none() && (!self.cfg.is_hybrid || self.exec.supports_hybrid_slots())
     }
     /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
     /// slots when requests are actually concurrent. So do dense ones if `req` can use drafts.
@@ -1502,11 +1504,16 @@ impl NativeEngine {
             }
         }
         self.check_tokens(&tokens)?;
+        if self.cfg.canvas.is_some() {
+            Self::check_canvas_request(req)?;
+        }
         // Each image marker later expands to its patch tokens, so trim against the context left after them (the
         // markers of dropped turns are not kept, but the expansion check below rejects a prompt that lost one).
         let image_extra: usize = req.images.iter().map(|i| i.main.len().saturating_sub(1)).sum();
         let trim_ctx = self.max_ctx.saturating_sub(image_extra).max(1);
-        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, trim_reserve(req.max_tokens, self.max_ctx), trim_ctx);
+        // A canvas needs its whole length, however few tokens are wanted.
+        let reserve = trim_reserve(req.max_tokens, self.max_ctx).max(self.cfg.canvas.as_ref().map_or(0, |c| c.len));
+        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, reserve, trim_ctx);
         if dropped > 0 {
             eprintln!(
                 "ocak: prompt trimmed from {} to {} tokens (max_ctx {})",
@@ -1817,6 +1824,9 @@ impl NativeEngine {
             use_dflash,
             pending_snap,
         };
+        if self.cfg.canvas.is_some() {
+            return self.decode_canvas(req, st, on_chunk).map(Generated::Done);
+        }
         self.decode_solo(req, st, on_chunk, yield_now)
     }
 
@@ -5338,6 +5348,10 @@ fn plan_memory_with(
         kv_page_bytes(cfg, kv_q8, kv_pair_words, true)
     };
     let mut n_pages = kv_pages.max(max_ctx.div_ceil(PAGE_TOKENS) + 16);
+    if cfg.canvas.is_some() {
+        // One request at a time, and the text of the last one.
+        n_pages = n_pages.min(2 * max_ctx.div_ceil(PAGE_TOKENS) + 16);
+    }
     // Shrink the context rather than overcommitting VRAM.
     if kv_gtt && page_bytes > 0 {
         if let Some(ram) = host_kv_budget() {

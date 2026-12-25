@@ -222,6 +222,21 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("gemma4")
     },
     ArchSpec {
+        // Google DiffusionGemma: the Gemma 4 26B MoE writing a block of tokens at once (see `canvas`).
+        layout: LayerLayout::Gemma4,
+        moe: MoeStyle::Gemma4Optional,
+        may_have_post_norms: true,
+        act_gelu: true,
+        scale_embd_sqrt: true,
+        use_rope_factors: true,
+        max_head_dim: 512,
+        v_norm_unweighted: true,
+        batched_decode: true,
+        hip_supported: false,
+        moe_vram_reserve_mb: 2048,
+        ..ArchSpec::base("diffusion-gemma")
+    },
+    ArchSpec {
         use_rope_sections: true,
         ..ArchSpec::base("qwen3vl")
     },

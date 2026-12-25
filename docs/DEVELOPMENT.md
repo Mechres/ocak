@@ -248,6 +248,16 @@ Decided against, or not possible here, with the reason:
   which is mostly reading weights; a pass takes 32 ms with 7 drafts, a plain step 5.2 ms. In one shader a workgroup reads
   only about 7 KB/us, so small matrices belong in the ordinary matmul kernels (the router as one shader took 46 us, as
   five dispatches 15).
+- **DiffusionGemma (`diffusion-gemma`)**: the Gemma 4 code of the generic executors with a second set of layer output
+  scales: the prompt and finished blocks use `enc_layer_output_scale`, a canvas `layer_output_scale`. A canvas pass writes
+  its K/V to the positions after the text, and every row attends to all of them. The sliding window of all rows is the one
+  of the first row; on the GPU it starts at a page, so up to 15 more keys are visible (exact on the CPU). The guess of the
+  last step is fed back as a mean of embeddings; only tokens with a probability of at least 1/2048 count
+  (`canvas::SOFT_MIN`), 1/65536 needed as many steps. The noise is a hash of seed, position and token, the same on the CPU
+  and in `canvas_sample.comp`. Experts in host memory: a canvas uses most of them, so the pass copies the listed ones to
+  VRAM layer by layer (`moe_stage_listed`) and there is no expert cache; more layers are resident instead. Tests:
+  `canvas_cpu_and_vk_match`, `vk_canvas_sample_and_soft_embedding`. The GGUF has only the canvas length, the other sampler
+  settings are the defaults of Google's release (`CanvasConfig`). Not compared with another implementation's logits.
 - **Nemotron-Labs-Diffusion (`mistral3` with `nemotron_labs.*` keys, or `dream`)**: the generic executors;
   `ModelConfig::mask_drafts` switches on `VkExec::self_draft`. The drafting pass writes to the KV positions that the
   verification then overwrites. Its tokens see each other because each row attends with the key count of the last one, so

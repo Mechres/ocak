@@ -4210,3 +4210,67 @@ fn tiled_matmuls_have_no_subgroup_operations() {
         assert!(!src.contains("subgroup") && !src.contains("gl_Subgroup"), "{f}");
     }
 }
+
+#[test]
+fn vk_canvas_sample_and_soft_embedding() {
+    let c = ctx();
+    let mut rng = Lcg(77);
+    let (nv, k, rows, row0) = (9001usize, 512usize, 5usize, 3usize);
+    let (temp, seed) = (0.6f32, 1234u32);
+    let logits: Vec<f32> = (0..rows * nv)
+        .map(|i| rng.f().powi(9) * [30.0, 8.0, 3.0, 0.0, 15.0][i / nv])
+        .collect();
+    let table = rand_weights(WType::Q6K, k, nv, &mut rng);
+    let mk = |n: usize| c.create_device_buffer(n as u64 * 4).unwrap();
+    let list_len = 2 * CANVAS_LIST as usize;
+    let (bx, bres, blist, bout) = (mk(rows * nv), mk((row0 + rows) * 4), mk(rows * list_len), mk((row0 + rows) * k));
+    let btab = c.create_device_buffer(table.len() as u64).unwrap();
+    c.upload(&bx, 0, bytemuck::cast_slice(&logits)).unwrap();
+    c.upload(&btab, 0, &table).unwrap();
+    let mut rec = c.begin();
+    rec.canvas_sample([&bx, &bres, &blist], nv as u32, temp, seed, row0 as u32, rows as u32);
+    rec.barrier();
+    rec.embed_soft(WType::Q6K, [&btab, &blist, &bres, &bout], k as u32, 2.0, row0 as u32, rows as u32);
+    rec.finish_and_wait().unwrap();
+    let (mut res, mut out) = (vec![0u32; (row0 + rows) * 4], vec![0f32; (row0 + rows) * k]);
+    c.download(&bres, 0, bytemuck::cast_slice_mut(&mut res)).unwrap();
+    c.download(&bout, 0, bytemuck::cast_slice_mut(&mut out)).unwrap();
+    let hash = |x: u32| {
+        let s = x.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+        let w = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277_803_737);
+        (w >> 22) ^ w
+    };
+    let first_max = |y: &[f32]| (0..nv).fold(0, |b, v| if y[v] > y[b] { v } else { b });
+    let rb = table.len() / nv;
+    for (r, x) in logits.chunks_exact(nv).enumerate() {
+        let (best, key) = (first_max(x), hash(seed + (row0 + r) as u32));
+        let d: Vec<f32> = x.iter().map(|v| (v - x[best]) / temp).collect();
+        let z: f64 = d.iter().map(|&d| d.exp() as f64).sum();
+        let p: Vec<f32> = d.iter().map(|&d| (d.exp() as f64 / z) as f32).collect();
+        let entropy = z.ln() - p.iter().zip(&d).map(|(p, d)| (p * d) as f64).sum::<f64>();
+        let noisy: Vec<f32> = d
+            .iter()
+            .enumerate()
+            .map(|(v, d)| {
+                let u = ((hash(key ^ v as u32) >> 9) as f32 + 0.5) / 8_388_608.0;
+                d - (-u.ln()).ln()
+            })
+            .collect();
+        let likely: Vec<usize> = (0..nv).filter(|&v| p[v] >= 1.0 / CANVAS_LIST as f32).collect();
+        let mut soft = vec![0f32; k];
+        let mut row = vec![0f32; k];
+        for &v in &likely {
+            dequantize_row(WType::Q6K.ggml(), &table[v * rb..(v + 1) * rb], &mut row, k);
+            soft.iter_mut().zip(&row).for_each(|(s, w)| *s += 2.0 * p[v] * w);
+        }
+        let (res, out) = (&res[(row0 + r) * 4..][..4], &out[(row0 + r) * k..][..k]);
+        assert_eq!(res[..2], [best as u32, first_max(&noisy) as u32], "row {r}");
+        let h = f32::from_bits(res[2]) as f64;
+        assert!((h - entropy).abs() < 1e-3 * (1.0 + entropy), "row {r}: {h} {entropy}");
+        assert_eq!(res[3] as usize, likely.len(), "row {r}");
+        let top = soft.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+        for (a, b) in out.iter().zip(&soft) {
+            assert!((a - b).abs() < 1e-3 * top, "row {r}: {a} {b}");
+        }
+    }
+}

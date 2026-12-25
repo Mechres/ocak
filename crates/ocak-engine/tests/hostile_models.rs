@@ -592,12 +592,13 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
         }
     }
     if rng.below(2) == 0 {
-        const ARCHS: [&str; 26] = [
+        const ARCHS: [&str; 27] = [
             "qwen2",
             "qwen3",
             "gemma2",
             "gemma3",
             "gemma4",
+            "diffusion-gemma",
             "phi3",
             "mistral3",
             "dream",

@@ -863,7 +863,10 @@ fn gemma2_cpu_vk_and_hip_match() {
     let _ = std::fs::remove_file(&path);
 }
 
-fn build_gemma4_moe(path: &std::path::Path) {
+const CANVAS: usize = 32;
+
+/// With `canvas`: DiffusionGemma, the same layers with a second output scale, and self-conditioning.
+fn build_gemma4_moe(path: &std::path::Path, canvas: bool) {
     let mut r = Rng(0x445566778899AABB);
     let mut mat = |name: String, dims: &[u64]| {
         let n: u64 = dims.iter().product();
@@ -931,37 +934,56 @@ fn build_gemma4_moe(path: &std::path::Path) {
             data: vec![0.85],
             rotate: false,
         });
+        if canvas {
+            ts.push(norm(p("enc_layer_output_scale.weight"), 1, -1.0));
+        }
     }
     ts.push(norm("output_norm.weight".into(), E, 1.5));
     ts.push(mat("output.weight".into(), &[e, V as u64]));
-    let kvs = vec![
-        Kv::Str("general.architecture", "gemma4".into()),
-        Kv::U32("gemma4.block_count", n_layer as u32),
-        Kv::U32("gemma4.embedding_length", E as u32),
-        Kv::U32("gemma4.attention.head_count", NH as u32),
-        Kv::U32("gemma4.attention.head_count_kv", NKV as u32),
-        Kv::U32("gemma4.attention.key_length", hd_full as u32),
-        Kv::U32("gemma4.attention.key_length_swa", hd_swa as u32),
-        Kv::U32("gemma4.attention.sliding_window", 4),
-        Kv::Ints("gemma4.attention.sliding_window_pattern", pat.to_vec()),
-        Kv::U32("gemma4.attention.shared_kv_layers", 0),
-        Kv::U32("gemma4.feed_forward_length", FF as u32),
-        Kv::U32("gemma4.expert_count", n_exp as u32),
-        Kv::U32("gemma4.expert_used_count", 2),
-        Kv::U32("gemma4.expert_feed_forward_length", ff_exp as u32),
-        Kv::F32("gemma4.final_logit_softcapping", 30.0),
-        Kv::U32("gemma4.context_length", 256),
-        Kv::F32("gemma4.rope.freq_base", 1_000_000.0),
-        Kv::F32("gemma4.rope.freq_base_swa", 10_000.0),
-        Kv::F32("gemma4.attention.layer_norm_rms_epsilon", 1e-6),
+    if canvas {
+        ts.push(norm("self_cond_pre_norm.weight".into(), E, 1.0));
+        ts.push(mat("self_cond_gate.weight".into(), &[e, FF as u64]));
+        ts.push(mat("self_cond_up.weight".into(), &[e, FF as u64]));
+        ts.push(mat("self_cond_down.weight".into(), &[FF as u64, e]));
+    }
+    let mut kvs = vec![
+        Kv::U32("block_count", n_layer as u32),
+        Kv::U32("embedding_length", E as u32),
+        Kv::U32("attention.head_count", NH as u32),
+        Kv::U32("attention.head_count_kv", NKV as u32),
+        Kv::U32("attention.key_length", hd_full as u32),
+        Kv::U32("attention.key_length_swa", hd_swa as u32),
+        // 40 - 24 is a whole number of pages: a canvas starts its window at one on the GPU.
+        Kv::U32("attention.sliding_window", if canvas { 24 } else { 4 }),
+        Kv::Ints("attention.sliding_window_pattern", pat.to_vec()),
+        Kv::U32("attention.shared_kv_layers", 0),
+        Kv::U32("feed_forward_length", FF as u32),
+        Kv::U32("expert_count", n_exp as u32),
+        Kv::U32("expert_used_count", if canvas { 8 } else { 2 }),
+        Kv::U32("expert_feed_forward_length", ff_exp as u32),
+        Kv::F32("final_logit_softcapping", 30.0),
+        Kv::U32("context_length", 256),
+        Kv::F32("rope.freq_base", 1_000_000.0),
+        Kv::F32("rope.freq_base_swa", 10_000.0),
+        Kv::F32("attention.layer_norm_rms_epsilon", 1e-6),
     ];
+    let arch = if canvas { "diffusion-gemma" } else { "gemma4" };
+    for kv in &mut kvs {
+        if let Kv::U32(k, _) | Kv::F32(k, _) | Kv::Ints(k, _) = kv {
+            *k = Box::leak(format!("{arch}.{k}").into_boxed_str());
+        }
+    }
+    kvs.push(Kv::Str("general.architecture", arch.into()));
+    if canvas {
+        kvs.push(Kv::U32("diffusion.canvas_length", CANVAS as u32));
+    }
     write_gguf(path, &kvs, &ts);
 }
 
 #[test]
 fn gemma4_moe_cpu_vk_and_hip_match() {
     let path = std::env::temp_dir().join(format!("ocak-gemma4-moe-synth-{}.gguf", std::process::id()));
-    build_gemma4_moe(&path);
+    build_gemma4_moe(&path, false);
     let g = Arc::new(GgufFile::open(&path).unwrap());
     let cfg = ModelConfig::from_gguf(&g).unwrap();
     let m = cfg.moe.unwrap();
@@ -1015,6 +1037,58 @@ fn gemma4_moe_cpu_vk_and_hip_match() {
             let mut hip_ms = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, 2).unwrap();
             verify_hip_multi_slot(&g, &cfg, &mut hip_ms, "gemma4_moe_cached");
         }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A prompt and three steps of a canvas after it, then the text that takes its place; the logits after that. The second
+/// step is so hot that the third one is conditioned on almost the same mixture whatever the rounding.
+fn run_canvas(ex: &mut dyn Executor) -> (Vec<ocak_engine::canvas::CanvasGuess>, Vec<f32>) {
+    const PAGES: [u32; 5] = [2, 0, 3, 1, 4];
+    let out = |logits| Out { logits, hidden: false };
+    let toks = |n: usize, k: usize| -> Vec<u32> { (0..n).map(|i| ((i * k + 3) % V) as u32).collect() };
+    ex.forward_batch(&toks(39, 11), 0, &PAGES, out(false)).unwrap();
+    let guesses = [(7, 0.7, true), (13, 5.0, true), (17, 0.7, false)].map(|(k, temp, first)| {
+        let step = ocak_engine::canvas::CanvasStep {
+            tokens: &toks(CANVAS, k),
+            pos: 39,
+            temp,
+            first,
+            seed: 5,
+        };
+        ex.denoise(&step, &PAGES).unwrap()
+    });
+    ex.forward_batch(&toks(20, 3), 39, &PAGES, out(true)).unwrap();
+    (guesses.to_vec(), ex.logits().to_vec())
+}
+
+#[test]
+fn canvas_cpu_and_vk_match() {
+    let path = std::env::temp_dir().join(format!("ocak-canvas-synth-{}.gguf", std::process::id()));
+    build_gemma4_moe(&path, true);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    let c = cfg.canvas.as_ref().unwrap();
+    assert_eq!((c.len, c.max_steps, c.out_scale.len()), (CANVAS, 48, 4));
+    assert_ne!(c.out_scale, cfg.layer_out_scale);
+    let (a, logits) = run_canvas(&mut CpuExec::new(g.clone(), cfg.clone(), 5).unwrap());
+    assert_eq!(a[0].best.len(), CANVAS);
+    #[cfg(feature = "vulkan")]
+    for host_layers in [0, 2] {
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 5, host_layers, None) else {
+            break;
+        };
+        let (b, vk_logits) = run_canvas(&mut vk);
+        // So small a random model makes much of the rounding of the KV cache, and its tokens are nearly equally likely.
+        let off = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32;
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            let drawn = x.drawn.iter().zip(&y.drawn).filter(|(x, y)| x == y).count();
+            let (err, change) = (off(&x.entropy, &y.entropy), off(&a[0].entropy, &a[2].entropy));
+            eprintln!("canvas step {i} with {host_layers} host layers: entropy off by {err} of {change}, {drawn} drawn tokens agree");
+            assert!(err < 0.12 && err < change / 3.0 && drawn >= CANVAS * 7 / 8);
+        }
+        assert_logits_match("text after a canvas VK vs CPU", &logits, &vk_logits);
     }
     let _ = std::fs::remove_file(&path);
 }

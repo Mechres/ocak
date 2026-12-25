@@ -320,6 +320,22 @@ impl<'a> Recorder<'a> {
         self.q8_cache = saved;
     }
 
+    /// Copies the experts for which `moe_group` listed a row in `list` from the gate-up and down tensors `src` to the same
+    /// place in `dst`; `bytes`: the sizes of one expert, multiples of 16.
+    pub fn moe_stage_listed(&mut self, list: &Buffer, src: [&Buffer; 2], dst: [&Buffer; 2], bytes: [u64; 2], n_expert: u32) {
+        const CHUNKS: u32 = 32;
+        assert!(bytes.iter().all(|b| b.is_multiple_of(16)));
+        let pc = [off_u32(bytes[0] / 16), off_u32(bytes[1] / 16), CHUNKS];
+        self.dispatch_raw(
+            &self.ctx.pipelines.moe_stage_listed,
+            &[list.buf, src[0].buf, dst[0].buf, src[1].buf, dst[1].buf],
+            bytemuck::cast_slice(&pc),
+            n_expert,
+            CHUNKS,
+            1,
+        );
+    }
+
     /// Grouped tiled matmul. For each group g (expert or head), multiplies weight slice
     /// `w_off + g * slice_bytes` ([m, k]) with the group's columns:
     /// - `list = Some(buf)`: columns are the entries moe_group wrote for g (at most `cols` = cap);

@@ -45,6 +45,14 @@ pub struct Sampler {
     penalty_buf: Vec<u32>,
 }
 
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E3779B97F4A7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
 impl Sampler {
     pub fn new(p: SamplerParams) -> Self {
         // seed 0 = random, unless OCAK_SEED fixes it (reproducible sampled runs for testing).
@@ -76,13 +84,13 @@ impl Sampler {
         &self.p
     }
 
+    /// The state of the random numbers to come.
+    pub(crate) fn state(&self) -> u64 {
+        self.state
+    }
+
     fn next_u64(&mut self) -> u64 {
-        // splitmix64
-        self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-        z ^ (z >> 31)
+        splitmix64(&mut self.state)
     }
 
     fn next_f32(&mut self) -> f32 {

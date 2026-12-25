@@ -1,3 +1,5 @@
+use crate::canvas::{CanvasGuess, CanvasStep};
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("unsupported model: {0}")]
@@ -230,6 +232,13 @@ pub trait Executor: Send {
     /// `forward_verify_*` also prepares the drafts of the step after it.
     fn self_draft(&mut self, _token: u32, _pos: usize, _n: usize, _page_table: &[u32]) -> Result<Vec<u32>, EngineError> {
         Ok(Vec::new())
+    }
+    /// Runs a canvas (`ModelConfig::canvas`) through the model and keeps what the next step conditions on. The caller
+    /// provides the pages; the text takes the place of what this writes to the KV cache.
+    fn denoise(&mut self, _step: &CanvasStep, _page_table: &[u32]) -> Result<CanvasGuess, EngineError> {
+        Err(EngineError::Unsupported(
+            "canvas models are not implemented for this executor".into(),
+        ))
     }
     /// Runs a continuous multi-slot decode batch across independent sequences (each with its own `pos` and `page_table`),
     /// returning one logits vector per slot when supported.

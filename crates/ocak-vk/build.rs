@@ -102,6 +102,7 @@ fn main() {
         "cca_mix",
         "cca_state",
         "zaya_route",
+        "canvas_sample",
         "scaled_residual_norm",
         "qmv_iq2_xxs",
         "qmv_iq2_xs",
@@ -166,6 +167,8 @@ fn main() {
     let variants: &[(&str, &str, &[&str])] = &[
         ("attention_split_wide", "shaders/attention_split.comp", &["-DNJ=8"]),
         ("attention_wide", "shaders/attention.comp", &["-DNJ=8"]),
+        ("embed_soft", "shaders/embed.comp", &["-DSOFT"]),
+        ("moe_stage_listed", "shaders/moe_cache_fill.comp", &["-DLISTED"]),
         ("attention_bidir_64", "shaders/attention_bidir.comp", &["-DHD=64"]),
         ("attention_bidir_72", "shaders/attention_bidir.comp", &["-DHD=72"]),
         ("attention_bidir_96", "shaders/attention_bidir.comp", &["-DHD=96"]),

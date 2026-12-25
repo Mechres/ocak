@@ -36,7 +36,7 @@ flowchart TD
 
 | Executor | Models | Backend |
 | :--- | :--- | :--- |
-| `VkExec` | `llama`, `phi3`, `olmo2`, `gemma2`, `gemma3`, `gemma4`, `lfm2moe`, `spark2_5`, `qwen2`, `qwen3`, `qwen3moe`, `qwen3vl`, `qwen35`, `qwen35moe`, `glm4`, `glm4moe`, `mistral3`, `dream`, `minicpm5_moe`, `bienenelfe1`, `muse-glimmer`, `nanbeige`, `gpt-oss`, `deepseek2`, `lfm2`, `lfm3`, `flint`, `aion`, `sensenova_loop` | Vulkan |
+| `VkExec` | `llama`, `phi3`, `olmo2`, `gemma2`, `gemma3`, `gemma4`, `diffusion-gemma`, `lfm2moe`, `spark2_5`, `qwen2`, `qwen3`, `qwen3moe`, `qwen3vl`, `qwen35`, `qwen35moe`, `glm4`, `glm4moe`, `mistral3`, `dream`, `minicpm5_moe`, `bienenelfe1`, `muse-glimmer`, `nanbeige`, `gpt-oss`, `deepseek2`, `lfm2`, `lfm3`, `flint`, `aion`, `sensenova_loop` | Vulkan |
 | `Qwen4VkExec` | `qwen4exp` | Vulkan (dense layers and routed experts on the GPU; experts split between VRAM and host-visible memory) |
 | `Qwen4HipExec` | `qwen4exp` | HIP (initial native ROCm executor) |
 | `Qwen4Exec` | `qwen4exp` | CPU (reference, also the fallback for layers whose experts fit nowhere) |
@@ -58,6 +58,10 @@ buffer with barriers only where data dependencies require them, and greedy sampl
 the GPU (`argmax`) so only a token id is read back. Prefill processes the prompt in chunks of 256
 or 512 tokens for dense models (up to 2048 tokens for MoE models and `gpt-oss` when free VRAM
 allows, capped at 512 on integrated GPUs).
+
+DiffusionGemma does not decode token by token. After the prompt, `engine/canvas.rs` asks the executor for passes over a
+block of 256 tokens (`Executor::denoise`); each pass returns a guess, a random draw and the entropy per position, and
+`Denoiser` (`canvas.rs`) decides which draws stay. A finished block is run once more as ordinary text, which writes its KV.
 
 ## Kernels
 
