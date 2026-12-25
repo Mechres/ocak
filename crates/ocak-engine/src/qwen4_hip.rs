@@ -177,23 +177,6 @@ fn batch_dev_enabled() -> bool {
     })
 }
 
-/// Diagnostic staging-copy mode: 0 = async D2D (default), 1 = async D2D drained per fill,
-/// 2 = host-mediated synchronous copy. Selected via `OCAK_QWEN4_STAGE_SYNC` / `OCAK_QWEN4_STAGE_HOST`.
-fn stage_copy_mode() -> u8 {
-    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        if std::env::var_os("OCAK_QWEN4_STAGE_FILLNOW").is_some() {
-            3
-        } else if std::env::var_os("OCAK_QWEN4_STAGE_HOST").is_some() {
-            2
-        } else if std::env::var_os("OCAK_QWEN4_STAGE_SYNC").is_some() {
-            1
-        } else {
-            0
-        }
-    })
-}
-
 /// Debug bisect for the res_dev path: bit 1 forces host attention, 2 host GDN, 4 host FFN
 /// (`OCAK_QWEN4_RES_DEV_HOST`). The HC kernels stay on device regardless.
 fn res_dev_host_mask() -> u32 {
@@ -2854,80 +2837,11 @@ impl Qwen4HipExec {
             return Err(unsupported("staged layer lost its GTT experts"));
         };
         let (cg, cu, cd) = s.layer_bytes[k];
-        if std::env::var_os("OCAK_QWEN4_STAGE_TRACE").is_some() && k < 8 {
-            eprintln!("ocak: trace FILL k={k} -> set[{slot}] <- gtt_layers[{k}]={nl}");
-        }
-        match stage_copy_mode() {
-            // Diagnostic: host-mediated copy (bypasses the D2D copy engine reading host-mapped GTT).
-            2 => {
-                self.stream.synchronize().map_err(be)?;
-                let mut vg = vec![0u8; cg];
-                bg.download(&mut vg).map_err(be)?;
-                s.sets[slot].gate.upload(&vg).map_err(be)?;
-                let mut vu = vec![0u8; cu];
-                bu.download(&mut vu).map_err(be)?;
-                s.sets[slot].up.upload(&vu).map_err(be)?;
-                let mut vd = vec![0u8; cd];
-                bd.download(&mut vd).map_err(be)?;
-                s.sets[slot].down.upload(&vd).map_err(be)?;
-                s.staged[slot].record(&self.stream).map_err(be)?;
-                if std::env::var_os("OCAK_QWEN4_STAGE_DEBUG").is_some() && k == 0 {
-                    let cmp_buf = |a: &HipBuffer, b: &HipBuffer, n: usize| -> usize {
-                        let mut x = vec![0u8; n];
-                        let mut y = vec![0u8; n];
-                        let _ = a.download(&mut x);
-                        let _ = b.download(&mut y);
-                        x.iter().zip(y.iter()).filter(|(p, q)| p != q).count()
-                    };
-                    eprintln!(
-                        "ocak: stage-verify k=0 gate mismatch {} / up {} / down {}",
-                        cmp_buf(&s.sets[slot].gate, bg, cg),
-                        cmp_buf(&s.sets[slot].up, bu, cu),
-                        cmp_buf(&s.sets[slot].down, bd, cd)
-                    );
-                }
-            }
-            // Diagnostic: async D2D but fully drained per fill (rules out a stream-sync race).
-            1 => {
-                s.copy_stream.wait_event(&s.free[slot]).map_err(be)?;
-                s.sets[slot].gate.copy_from_at_async(0, bg, 0, cg, &s.copy_stream).map_err(be)?;
-                s.sets[slot].up.copy_from_at_async(0, bu, 0, cu, &s.copy_stream).map_err(be)?;
-                s.sets[slot].down.copy_from_at_async(0, bd, 0, cd, &s.copy_stream).map_err(be)?;
-                s.staged[slot].record(&s.copy_stream).map_err(be)?;
-                s.copy_stream.synchronize().map_err(be)?;
-            }
-            _ => {
-                s.copy_stream.wait_event(&s.free[slot]).map_err(be)?;
-                s.sets[slot].gate.copy_from_at_async(0, bg, 0, cg, &s.copy_stream).map_err(be)?;
-                s.sets[slot].up.copy_from_at_async(0, bu, 0, cu, &s.copy_stream).map_err(be)?;
-                s.sets[slot].down.copy_from_at_async(0, bd, 0, cd, &s.copy_stream).map_err(be)?;
-                s.staged[slot].record(&s.copy_stream).map_err(be)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Decisive diagnostic: fill staging set `k % 2` synchronously (host-mediated) immediately before the
-    /// kernel that reads it, bypassing double-buffering and the prefetch pipeline.
-    fn stage_fill_inline(&self, s: &HipPrefillStage, k: usize) -> Result<(), EngineError> {
-        let slot = k % 2;
-        let nl = s.gtt_layers[k];
-        let nf = &self.layers[nl].ffn;
-        let (Some(bg), Some(bu), Some(bd)) = (nf.gate_exps_gpu.as_ref(), nf.up_exps_gpu.as_ref(), nf.down_exps_gpu.as_ref()) else {
-            return Err(unsupported("staged layer lost its GTT experts"));
-        };
-        let (cg, cu, cd) = s.layer_bytes[k];
-        self.stream.synchronize().map_err(be)?;
-        let mut vg = vec![0u8; cg];
-        bg.download(&mut vg).map_err(be)?;
-        s.sets[slot].gate.upload(&vg).map_err(be)?;
-        let mut vu = vec![0u8; cu];
-        bu.download(&mut vu).map_err(be)?;
-        s.sets[slot].up.upload(&vu).map_err(be)?;
-        let mut vd = vec![0u8; cd];
-        bd.download(&mut vd).map_err(be)?;
-        s.sets[slot].down.upload(&vd).map_err(be)?;
-        s.staged[slot].record(&self.stream).map_err(be)?;
+        s.copy_stream.wait_event(&s.free[slot]).map_err(be)?;
+        s.sets[slot].gate.copy_from_at_async(0, bg, 0, cg, &s.copy_stream).map_err(be)?;
+        s.sets[slot].up.copy_from_at_async(0, bu, 0, cu, &s.copy_stream).map_err(be)?;
+        s.sets[slot].down.copy_from_at_async(0, bd, 0, cd, &s.copy_stream).map_err(be)?;
+        s.staged[slot].record(&s.copy_stream).map_err(be)?;
         Ok(())
     }
 
@@ -2953,9 +2867,6 @@ impl Qwen4HipExec {
         let (gb, ub, db) = match staged_k {
             Some(k) => {
                 let s = st.unwrap();
-                if stage_copy_mode() == 3 {
-                    self.stage_fill_inline(s, k)?;
-                }
                 self.stream.wait_event(&s.staged[k % 2]).map_err(be)?;
                 (&s.sets[k % 2].gate, &s.sets[k % 2].up, &s.sets[k % 2].down)
             }
@@ -2996,7 +2907,7 @@ impl Qwen4HipExec {
         if let Some(k) = staged_k {
             let s = st.unwrap();
             s.free[k % 2].record(&self.stream).map_err(be)?;
-            if stage_copy_mode() != 3 && k + 2 < s.gtt_layers.len() {
+            if k + 2 < s.gtt_layers.len() {
                 self.stage_fill(s, k + 2)?;
             }
         }

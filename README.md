@@ -41,15 +41,23 @@ VRAM footprint inside the 12 GB budget.
 
 ## Current verification status
 
-Verified sequentially on RX 6700 XT:
+Verified sequentially on RX 6700 XT (run-to-run GPU variance applies):
 
 - `qwen4_hip_parity`: **PARITY OK (text match)**.
 - `qwen4_hip_mtp_check`: verify/rollback **maxdiff 0.0000**, **HIP MTP CHECK OK** (36/60 draft
   acceptance); also passes with `OCAK_QWEN4_STAGE_MIN=8` (forced staging).
-- Staged vs direct bitwise A/B: **MATCH** for `n = 8, 17, 46, 256, 512`.
+- Staged vs direct bitwise A/B: **MATCH** for `n = 8, 17, 46, 256, 512` (AB PASS).
 - Direct `n = 256` run-to-run: **bit-identical** after the DeltaNet fix.
-- Stage 2A isolated prefill (`--prompt-tokens 512 --decode-tokens 0`): **537.0 tok/s** (baseline
-  409 tok/s); `qmm_grouped_any` dropped from 132 to 6 calls (773.5 ms to 35.9 ms).
-- Placement: **26/40 VRAM layers (6928 MiB), 14 pinned GTT layers (4620 MiB), 0 on CPU**.
-- Stage 2B full audit/profile, decode-after-staged-prefill benchmark, and final prefill/decode
-  performance gates are still pending.
+- `cargo test --release -p ocak-hip hip_deltanet_chunk_matches_step`: **pass**.
+- Isolated prefill (`--prompt-tokens 512 --decode-tokens 0`, 745 tokens, default staged path):
+  **542.9 tok/s** audit (1.37 s); **610.6 tok/s** profiled (1.22 s, 1060.8 ms GPU profile total).
+- Stage 2A isolated prefill: **537.0 tok/s** (baseline 409 tok/s); `qmm_grouped_any` dropped from
+  132 to 6 calls (773.5 ms to 35.9 ms).
+- Profiled kernel highlights after Stage 2B: `qmmg_iq3_s` **173.1 ms / 198 calls** (was 368.9 ms),
+  `qmm_grouped_any` **36.6 ms / 6 calls**, `qmmg_iq2_s` **47.1 ms / 66 calls**.
+- Placement: **26/40 VRAM layers (6928 MiB), 14 pinned GTT layers (4620 MiB), 0 on CPU**;
+  staging `2 x 330 MiB (shared expert arena 660 MiB)`.
+- Audit totals: 14,191 kernel launches; H2D 8.64 GiB, D2H 26.1 MiB, D2D 14.22 GiB; 1030 stream
+  syncs waiting 1.002 s; dispatch fallback only `IQ1M: qmm_grouped_q8 unavailable -> qmm_grouped`.
+- Full bench (`--prompt-tokens 512 --decode-tokens 128`): prefill **691.0 tok/s**, decode
+  **33.3 tok/s**, MTP **74/74**.
