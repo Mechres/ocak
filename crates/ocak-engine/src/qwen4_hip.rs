@@ -197,6 +197,15 @@ fn hip_graph_enabled() -> bool {
     })
 }
 
+/// True when the MTP head's routed experts are placed in pinned GTT instead of running on the CPU
+/// (`OCAK_QWEN4_MTP_EXPERTS=0` disables it).
+fn mtp_experts_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        !std::env::var("OCAK_QWEN4_MTP_EXPERTS").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
+}
+
 /// True when the chunkwise GDN prefill kernel is used (`OCAK_QWEN4_GDN_CHUNK=0` disables it). It is
 /// the default: pp512 203.0 vs 185.9 with the step path, parity OK.
 fn gdn_chunk_enabled() -> bool {
@@ -416,7 +425,7 @@ struct AttnDev {
 }
 
 fn ex_q8_type(ty: HipWType) -> bool {
-    matches!(ty, HipWType::NVFP4 | HipWType::IQ3XXS | HipWType::IQ3S | HipWType::IQ2XXS | HipWType::IQ2XS | HipWType::IQ2S | HipWType::Q8_0 | HipWType::Q6K | HipWType::Q4K)
+    matches!(ty, HipWType::NVFP4 | HipWType::IQ3XXS | HipWType::IQ3S | HipWType::IQ2XXS | HipWType::IQ2XS | HipWType::IQ2S | HipWType::IQ1M | HipWType::Q8_0 | HipWType::Q6K | HipWType::Q4K)
 }
 
 struct HipLayer {
@@ -1943,7 +1952,7 @@ impl Qwen4HipExec {
             idx_k_norm: idx.as_ref().map(|ix| ix.k_norm.clone()),
         };
         let f = &w.layer.ffn;
-        let ffn = HipFfn {
+        let mut ffn = HipFfn {
             router: Some(upm(&f.router)?),
             gate_exps: Mat { info: f.gate_exps.info.clone() },
             up_exps: Mat { info: f.up_exps.info.clone() },
@@ -1959,8 +1968,33 @@ impl Qwen4HipExec {
             gate_sh_inp: f.gate_sh_inp.clone(),
             gate_inp_dev: self.ctx.buffer_from_slice(&f.gate_sh_inp).ok(),
         };
+        // Stage 3B: the MTP head's 432 MiB of Q4_K experts go to pinned GTT (device-readable, no VRAM
+        // budget impact) so draft/verify use the GPU expert path instead of CPU matvecs.
+        let mut mtp_experts_gtt = false;
+        if mtp_experts_enabled() && self.moe_ops.is_some() && self.ex.is_some() {
+            let up_gtt = |m: &Mat| -> Option<HipBuffer> {
+                let raw = mg.tensor_data(&m.info);
+                self.ctx.host_mapped_buffer_from_slice(raw).ok()
+            };
+            match (up_gtt(&f.gate_exps), up_gtt(&f.up_exps), up_gtt(&f.down_exps)) {
+                (Some(gb), Some(ub), Some(db)) => {
+                    ffn.gate_exps_gpu = Some(gb);
+                    ffn.up_exps_gpu = Some(ub);
+                    ffn.down_exps_gpu = Some(db);
+                    ffn.exps_gtt = true;
+                    mtp_experts_gtt = true;
+                }
+                _ => {
+                    eprintln!("ocak: qwen4exp HIP MTP experts could not be placed in pinned GTT; using CPU");
+                }
+            }
+        }
         for m in [&f.gate_exps, &f.up_exps, &f.down_exps] {
-            audit::record_tensor(&m.info.ty.name(), "cpu-expert", m.info.n_bytes);
+            audit::record_tensor(
+                &m.info.ty.name(),
+                if mtp_experts_gtt { "gtt-expert" } else { "cpu-expert" },
+                m.info.n_bytes,
+            );
         }
         audit::record_tensor("F32", "cpu", ((w.enorm.len() + w.hnorm.len() + f.gate_sh_inp.len()) * 4) as u64);
         let hc_attn = upload_hc_from(&mg, &self.ctx, &w.layer.hc_attn)?;
@@ -2067,6 +2101,20 @@ impl Qwen4HipExec {
 
     fn sync(&self) -> Result<(), EngineError> {
         self.stream.synchronize().map_err(be)
+    }
+
+    /// Enqueue the output-head qmv reading a device-resident hidden row, writing `self.logit_buf`.
+    /// Used inside the decode graph so the logits are ready at the same sync as the hidden state.
+    fn lm_head_dev(&self, hidden_dev: &HipBuffer) -> Result<(), EngineError> {
+        if let Some(w) = self.output_gpu.as_ref() {
+            if !w.ty.uses_q8_act() {
+                self.x
+                    .copy_from_at_async(0, hidden_dev, 0, self.n_embd * 4, &self.stream)
+                    .map_err(be)?;
+            }
+            self.mv_from_dev(w, hidden_dev, &self.logit_buf)?;
+        }
+        Ok(())
     }
 
     /// Full-vocabulary logits of one hidden row: a GPU qmv of the head when it lives in VRAM, else the CPU gemv.
@@ -2271,14 +2319,14 @@ impl Qwen4HipExec {
         Ok(())
     }
 
-    /// PLE layer entirely on the device: key/value projections, grouped norms, gate, conv + history
-    /// shift and residual add, reading/writing `res_dev` without a host round-trip.
-    fn ple_apply_dev(&self, il: usize, emb: &[f32]) -> Result<(), EngineError> {
+    /// PLE layer entirely on the device, reading the PLE embedding already uploaded to `self.ple_emb`:
+    /// key/value projections, grouped norms, gate, conv + history shift and residual add, reading/writing
+    /// `res_dev` without a host round-trip.
+    fn ple_apply_dev_preuploaded(&self, il: usize) -> Result<(), EngineError> {
         let _p = phase::begin(phase::PLE);
         let l = &self.layers[il];
         let (n, hc) = (self.n_embd, self.hc);
         let (key_w, val_w) = (l.ple_key_dev.as_ref().unwrap(), l.ple_value_dev.as_ref().unwrap());
-        self.ple_emb.upload(bytemuck::cast_slice(emb)).map_err(be)?;
         self.kernels
             .quant_q8(&self.stream, &self.ple_emb, &self.xq, &self.xsc, (n / 32) as u32)
             .map_err(be)?;
@@ -2303,6 +2351,11 @@ impl Qwen4HipExec {
             .ple_conv(st, l.ple_hist_dev.as_ref().unwrap(), &self.ple_nrm_buf, l.ple_conv_dev.as_ref().unwrap(), &self.ple_g_buf, &self.res_dev, ch, kern as u32, dil as u32)
             .map_err(be)?;
         Ok(())
+    }
+
+    fn ple_apply_dev(&self, il: usize, emb: &[f32]) -> Result<(), EngineError> {
+        self.ple_emb.upload(bytemuck::cast_slice(emb)).map_err(be)?;
+        self.ple_apply_dev_preuploaded(il)
     }
 
     fn ple_apply(&mut self, il: usize, res: &mut [f32], emb: &[f32]) -> Result<(), EngineError> {
@@ -2560,9 +2613,18 @@ impl Qwen4HipExec {
             .hc_lo_q8(&self.stream, &self.lo, &self.x, inject_dev, &self.xq, &self.xsc, rows as u32, hc as u32, with_inject)
             .map_err(be)?;
         self.mv_from_dev(&hcw.up, &self.x, &self.gate)?;
-        self.kernels
-            .hc_reduce(&self.stream, &self.xn, &self.gate, cur_dev, n as u32, hc as u32)
-            .map_err(be)
+        // Reduce and Q8-quantize `cur_dev` in one launch; the sublayer matmul consumes xq/xsc directly.
+        moe.hc_reduce_q8(
+            &self.stream,
+            &self.xn,
+            &self.gate,
+            cur_dev,
+            &self.xq,
+            &self.xsc,
+            n as u32,
+            hc as u32,
+        )
+        .map_err(be)
     }
 
     /// Updates the 4-stream residual on device: `res[s] += y * 2*sigmoid(inject[s])`.
@@ -2938,24 +3000,31 @@ impl Qwen4HipExec {
         }
         self.hc_combine_dev(&self.res_dev, &self.y_dev, &self.inject_dev)?;
         self.hc_mix_dev(&self.layers[il].hc_ffn, true, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
-        if !self.ffn_dev(il, &self.cur_dev, &self.y_dev)? {
+        if !self.ffn_dev(il, &self.cur_dev)? {
             return Err(unsupported("FFN fell back inside the graph region"));
         }
-        self.hc_combine_dev(&self.res_dev, &self.y_dev, &self.inject_dev)
+        let ffn_out = &self.ex.as_ref().unwrap().out;
+        self.hc_combine_dev(&self.res_dev, ffn_out, &self.inject_dev)
     }
 
-    /// Captures (once) layers 2.. + the head mixer into a graph and replays it at `pos` (read by the
-    /// kernels from `pos_meta`). The head mixer output lands in `cur_dev`; no host copy or sync here.
+    /// Captures (once) all layers + the head mixer (+ output head when it lives in VRAM) into a graph
+    /// and replays it at `pos` (read by the kernels from `pos_meta`). PLE reads the embedding already
+    /// uploaded to `self.ple_emb`; the head mixer output lands in `cur_dev` and logits in `logit_buf`.
     fn run_graphed(&mut self, pos: usize) -> Result<(), EngineError> {
         if self.graph_exec.is_none() {
             let exec = self
                 .stream
                 .capture_graph(|_s| {
-                    for il in 2..self.layers.len() {
+                    for il in 0..self.layers.len() {
+                        if self.layers[il].ple_key.is_some() {
+                            self.ple_apply_dev_preuploaded(il)
+                                .map_err(|e| HipError::InvalidArg(e.to_string()))?;
+                        }
                         self.layer_dev(il, pos).map_err(|e| HipError::InvalidArg(e.to_string()))?;
                     }
                     self.hc_mix_dev(&self.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)
                         .map_err(|e| HipError::InvalidArg(e.to_string()))?;
+                    self.lm_head_dev(&self.cur_dev).map_err(|e| HipError::InvalidArg(e.to_string()))?;
                     Ok(())
                 })
                 .map_err(be)?;
@@ -2970,9 +3039,6 @@ impl Qwen4HipExec {
         let (kh, vh, dim) = (self.ssm_k_heads, self.ssm_v_heads, self.ssm_dim);
         let conv_ch = 2 * kh * dim + vh * dim;
         let value_dim = vh * dim;
-        self.kernels
-            .quant_q8(&self.stream, x_dev, &self.xq, &self.xsc, (self.n_embd / 32) as u32)
-            .map_err(be)?;
         let l = &self.layers[il];
         self.mv_from_dev(l.mixer.qkvz.as_ref().unwrap(), x_dev, &self.xn)?;
         self.mv_from_dev(l.mixer.beta_alpha.as_ref().unwrap(), x_dev, &self.gate)?;
@@ -2995,9 +3061,6 @@ impl Qwen4HipExec {
             return Ok(false);
         };
         let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
-        self.kernels
-            .quant_q8(&self.stream, x_dev, &self.xq, &self.xsc, (self.n_embd / 32) as u32)
-            .map_err(be)?;
         {
             let l = &self.layers[il];
             self.mv_from_dev(l.mixer.q.as_ref().unwrap(), x_dev, &self.xn)?;
@@ -3031,8 +3094,8 @@ impl Qwen4HipExec {
         Ok(true)
     }
 
-    /// `ffn` with `x_dev` in and the shared+routed result in `y_dev`. False when a layer has no device experts.
-    fn ffn_dev(&self, il: usize, x_dev: &HipBuffer, y_dev: &HipBuffer) -> Result<bool, EngineError> {
+    /// `ffn` with `x_dev` in and the shared+routed result left in `sc.out`. False when a layer has no device experts.
+    fn ffn_dev(&self, il: usize, x_dev: &HipBuffer) -> Result<bool, EngineError> {
         let (Some(moe), Some(sc)) = (self.moe_ops.as_ref(), self.ex.as_ref()) else {
             return Ok(false);
         };
@@ -3043,9 +3106,6 @@ impl Qwen4HipExec {
         let Some(gin) = f.gate_inp_dev.as_ref() else {
             return Ok(false);
         };
-        self.kernels
-            .quant_q8(&self.stream, x_dev, &self.xq, &self.xsc, (self.n_embd / 32) as u32)
-            .map_err(be)?;
         // Non-Q8 expert types read the f32 activation from `self.x`: refresh it (D2D) so the routed
         // launch never sees another stage's leftovers.
         self.x.copy_from_at_async(0, x_dev, 0, self.n_embd * 4, &self.stream).map_err(be)?;
@@ -3064,7 +3124,6 @@ impl Qwen4HipExec {
             .map_err(be)?;
         moe.add_scaled_id(&self.stream, &sc.out, 0, &self.lo, 0, &self.sg_dev, self.n_embd as u32, 0, 1, false, 1)
             .map_err(be)?;
-        y_dev.copy_from_at_async(0, &sc.out, 0, self.n_embd * 4, &self.stream).map_err(be)?;
         Ok(true)
     }
 
@@ -3097,15 +3156,27 @@ impl Qwen4HipExec {
             && res_dev_host_mask() == 0
             && self.kv_dev.iter().any(|k| k.is_some())
             && pos < self.kv_cap
+            && std::env::var_os("OCAK_HIP_PROFILE").is_none()
+            && self.layers.iter().all(|l| l.ple_key.is_none() || l.ple_key_dev.is_some())
             && {
                 let t = rope;
                 t[0] == t[1] && t[1] == t[2]
             };
+        if graph_ok && self.ple_hash.is_some() {
+            self.ple_sync_host_to_dev()?;
+            if let Some(pe) = ple_emb.as_ref() {
+                self.ple_emb.upload(bytemuck::cast_slice(pe)).map_err(be)?;
+            }
+        }
         let mut graphed = false;
         for il in 0..self.layers.len() {
-            if il == 2 && graph_ok {
+            if il == 0 && graph_ok {
                 self.run_graphed(pos)?;
                 graphed = true;
+                if self.ple_hash.is_some() && self.layers.iter().any(|l| l.ple_key_dev.is_some()) {
+                    self.ple_dev_hist_dirty = false;
+                    self.ple_host_hist_dirty = true;
+                }
                 break;
             }
             if self.layers[il].ple_key.is_some() {
@@ -3217,7 +3288,7 @@ impl Qwen4HipExec {
             let done = if host_mask & 4 != 0 {
                 false
             } else {
-                self.ffn_dev(il, &self.cur_dev, &self.y_dev)?
+                self.ffn_dev(il, &self.cur_dev)?
             };
             if !done {
                 self.sync()?;
@@ -3225,12 +3296,13 @@ impl Qwen4HipExec {
                 let block = self.ffn(il, &cur_host)?;
                 self.y_dev.upload(bytemuck::cast_slice(&block)).map_err(be)?;
             }
-            self.hc_combine_dev(&self.res_dev, &self.y_dev, &self.inject_dev)?;
+            let ffn_out = if done { &self.ex.as_ref().unwrap().out } else { &self.y_dev };
+            self.hc_combine_dev(&self.res_dev, ffn_out, &self.inject_dev)?;
             if std::env::var("OCAK_QWEN4_RES_DUMP").is_ok() {
                 self.sync()?;
                 self.res_dev.download(bytemuck::cast_slice_mut(&mut res)).map_err(be)?;
                 let mut yh = vec![0f32; n];
-                self.y_dev.download(bytemuck::cast_slice_mut(&mut yh)).map_err(be)?;
+                ffn_out.download(bytemuck::cast_slice_mut(&mut yh)).map_err(be)?;
                 let mut jh = vec![0f32; hc];
                 self.inject_dev.download(bytemuck::cast_slice_mut(&mut jh)).map_err(be)?;
                 let mut ch = vec![0f32; n];
@@ -3272,7 +3344,13 @@ impl Qwen4HipExec {
         self.hidden.copy_from_slice(&cur);
         if want_logits {
             let _p = phase::begin(phase::HEAD);
-            self.logits = self.lm_head(&cur)?;
+            if graphed && self.output_gpu.is_some() {
+                let mut lg = vec![0f32; self.logit_buf.size() / 4];
+                self.logit_buf.download(bytemuck::cast_slice_mut(&mut lg)).map_err(be)?;
+                self.logits = lg;
+            } else {
+                self.logits = self.lm_head(&cur)?;
+            }
         }
         Ok(())
     }

@@ -1008,6 +1008,43 @@ mod tests {
     }
 
     #[test]
+    fn hip_hc_reduce_q8_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(41);
+        let (n, hc) = (2048usize, 4usize);
+        let xn: Vec<f32> = (0..hc * n).map(|_| rng.f()).collect();
+        let gate: Vec<f32> = (0..hc * n).map(|_| rng.f() * 3.0).collect();
+        let bxn = ctx.buffer_from_slice(&xn).unwrap();
+        let bg = ctx.buffer_from_slice(&gate).unwrap();
+        let bm1 = ctx.alloc_buffer(n * 4).unwrap();
+        let bm2 = ctx.alloc_buffer(n * 4).unwrap();
+        let bq1 = ctx.alloc_buffer(n).unwrap();
+        let bq2 = ctx.alloc_buffer(n).unwrap();
+        let bs1 = ctx.alloc_buffer(n / 32 * 16).unwrap();
+        let bs2 = ctx.alloc_buffer(n / 32 * 16).unwrap();
+        kernels.hc_reduce(&stream, &bxn, &bg, &bm1, n as u32, hc as u32).unwrap();
+        kernels.quant_q8(&stream, &bm1, &bq1, &bs1, (n / 32) as u32).unwrap();
+        moe.hc_reduce_q8(&stream, &bxn, &bg, &bm2, &bq2, &bs2, n as u32, hc as u32).unwrap();
+        stream.synchronize().unwrap();
+        let (mut m1, mut m2) = (vec![0f32; n], vec![0f32; n]);
+        bm1.download(bytemuck::cast_slice_mut(&mut m1)).unwrap();
+        bm2.download(bytemuck::cast_slice_mut(&mut m2)).unwrap();
+        assert!(m1.iter().zip(&m2).all(|(a, b)| a.to_bits() == b.to_bits()), "reduce output differs");
+        let (mut q1, mut q2) = (vec![0u8; n], vec![0u8; n]);
+        bq1.download(&mut q1).unwrap();
+        bq2.download(&mut q2).unwrap();
+        assert_eq!(q1, q2, "q8 data differs");
+        let (mut s1, mut s2) = (vec![0u8; n / 32 * 16], vec![0u8; n / 32 * 16]);
+        bs1.download(&mut s1).unwrap();
+        bs2.download(&mut s2).unwrap();
+        assert_eq!(s1, s2, "q8 scales differ");
+    }
+
+    #[test]
     fn hip_rms_norm_strided_matches_cpu() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let moe = HipMoeOps::compile(&ctx).unwrap();
@@ -1671,6 +1708,7 @@ mod tests {
             (GgmlType::IQ2XXS, HipWType::IQ2XXS),
             (GgmlType::IQ2XS, HipWType::IQ2XS),
             (GgmlType::IQ2S, HipWType::IQ2S),
+            (GgmlType::IQ1M, HipWType::IQ1M),
             (GgmlType::IQ3S, HipWType::IQ3S),
             (GgmlType::NVFP4, HipWType::NVFP4),
             (GgmlType::Q4K, HipWType::Q4K),
@@ -1771,8 +1809,8 @@ mod tests {
                     1
                 )
                 .unwrap();
-            // Grouped Q8 kernels exist for the sdot4-specialised types; IQ2 decode uses qmv_id_q8.
-            assert!(grp_q8 || matches!(hty, HipWType::IQ2XXS | HipWType::IQ2XS | HipWType::IQ2S));
+            // Grouped Q8 kernels exist for all sdot4-specialised types here (incl. IQ1_M).
+            assert!(grp_q8, "{hty:?} qmm_grouped_q8 unavailable");
             stream.synchronize().unwrap();
 
             let mut out_id = vec![0f32; n_groups * m];

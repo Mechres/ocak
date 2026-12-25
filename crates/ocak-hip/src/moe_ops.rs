@@ -517,6 +517,58 @@ void rms_norm_strided_q8_f32(
     }
 }
 
+// `hc_reduce_f32` + `quant_q8` fused: mixed[d] = mean_s(xn[s*n+d] * sigmoid(gate[s*n+d]))
+// and the same Q8 packed/scaled form written to xq/xsc. Bit-identical to the two separate kernels.
+// Grid: (n_blocks.div_ceil(32), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hc_reduce_q8_f32(
+    const float* __restrict__ xn,
+    const float* __restrict__ gate,
+    float* __restrict__ mixed,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n,
+    u32 hc
+) {
+    u32 gid = blockIdx.x * 256u + threadIdx.x;
+    u32 blk = gid >> 3;
+    u32 lane = gid & 7u;
+    u32 n_blocks = n >> 5;
+    if (blk >= n_blocks) return;
+    u32 d0 = gid * 4u;
+    float v[4];
+    for (u32 q = 0u; q < 4u; q++) {
+        u32 d = d0 + q;
+        float acc = 0.0f;
+        for (u32 s = 0u; s < hc; s++) {
+            float g = gate[s * n + d];
+            acc = __fmaf_rn(xn[s * n + d], 1.0f / (1.0f + __expf(-g)), acc);
+        }
+        v[q] = acc * (1.0f / (float)hc);
+        mixed[d] = v[q];
+    }
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 8));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 8));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 8));
+    float dx = amax * (1.0f / 127.0f);
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    i32 q0 = min(127, max(-127, __float2int_rn(v[0] * inv)));
+    i32 q1 = min(127, max(-127, __float2int_rn(v[1] * inv)));
+    i32 q2 = min(127, max(-127, __float2int_rn(v[2] * inv)));
+    i32 q3 = min(127, max(-127, __float2int_rn(v[3] * inv)));
+    xq[gid] = (u32)(q0 & 0xFF) | ((u32)(q1 & 0xFF) << 8)
+            | ((u32)(q2 & 0xFF) << 16) | ((u32)(q3 & 0xFF) << 24);
+    i32 s = q0 + q1 + q2 + q3;
+    i32 s0 = (lane < 4u) ? s : 0;
+    i32 s1 = (lane < 4u) ? 0 : s;
+    s0 += __shfl_xor(s0, 4, 8); s0 += __shfl_xor(s0, 2, 8); s0 += __shfl_xor(s0, 1, 8);
+    s1 += __shfl_xor(s1, 4, 8); s1 += __shfl_xor(s1, 2, 8); s1 += __shfl_xor(s1, 1, 8);
+    if (lane == 0u) {
+        xsc[blk] = { dx, dx * (float)s0, dx * (float)s1, 0.0f };
+    }
+}
+
 // Indexed expert/head matvec across `count` slots (grid.x = m.div_ceil(4), grid.y = count, block = (32, 4, 1)).
 extern "C" __global__ __launch_bounds__(128)
 void qmv_id_any(
@@ -2016,9 +2068,36 @@ __device__ __forceinline__ void dqi8_moe_iq2_s(
     q1 = apply_signs4(tbl[2448u + 2u * gidx + 1u], sg >> 4);
 }
 
+// IQ1_M 8-weight unpacker (Q8 dot4), ported from iq_kernels.rs::dqi8_iq1_m. The 56-byte blocks
+// keep the 4 per-16 scales in bytes 48..55 and the 8 grid/sign bytes at 32..47.
+__device__ __forceinline__ void dqi8_moe_iq1_m(
+    const u8* __restrict__ wr, const u32* __restrict__ tbl, u32 k0, u32& q0, u32& q1, float& d
+) {
+    const u8* bp = wr + (k0 >> 8) * 56u;
+    u32 ib = (k0 >> 5) & 7u;
+    u32 l = (k0 >> 3) & 3u;
+    u32 sca = load_u32_u8(bp + 48u);
+    u32 scb = load_u32_u8(bp + 52u);
+    u32 sc0 = sca & 0xFFFFu, sc1 = sca >> 16;
+    u32 sc2 = scb & 0xFFFFu, sc3 = scb >> 16;
+    u32 dbits = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+    float dsup = f16_bits_to_f32((u16)dbits);
+    u32 s16 = (ib < 2u) ? sc0 : ((ib < 4u) ? sc1 : ((ib < 6u) ? sc2 : sc3));
+    u32 ssh = 6u * (ib & 1u) + ((l < 2u) ? 0u : 3u);
+    d = dsup * (float)(2u * ((s16 >> ssh) & 7u) + 1u) * 0.125f;
+    u32 qb = bp[32u + ib * 2u + (l >> 1)];
+    u32 hi = ((l & 1u) == 0u) ? ((qb << 8) & 0x700u) : ((qb << 4) & 0x700u);
+    u32 gidx = (u32)bp[ib * 4u + l] | hi;
+    bool neg = (qb & (((l & 1u) == 0u) ? 0x08u : 0x80u)) != 0u;
+    u32 c = neg ? 0x09090909u : 0x07070707u;
+    q0 = sub_bytes(tbl[8592u + 2u * gidx], c);
+    q1 = sub_bytes(tbl[8592u + 2u * gidx + 1u], c);
+}
+
 DEFINE_QMMG_NOMIN(qmmg_iq2_xxs, dqi8_moe_iq2_xxs)
-DEFINE_QMMG_NOMIN(qmmg_iq2_xs, dqi8_moe_iq2_xs)
-DEFINE_QMMG_NOMIN(qmmg_iq2_s, dqi8_moe_iq2_s)
+DEFINE_QMMG_S16(qmmg_iq2_xs, dqi8_moe_iq2_xs)
+DEFINE_QMMG_S16(qmmg_iq2_s, dqi8_moe_iq2_s)
+DEFINE_QMMG_S16(qmmg_iq1_m, dqi8_moe_iq1_m)
 
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_nvfp4, dqi8_moe_nvfp4)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq3_xxs, dqi8_moe_iq3_xxs)
@@ -2026,6 +2105,7 @@ DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq3_s, dqi8_moe_iq3_s)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_xxs, dqi8_moe_iq2_xxs)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_xs, dqi8_moe_iq2_xs)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq2_s, dqi8_moe_iq2_s)
+DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq1_m, dqi8_moe_iq1_m)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_q8_0, dqi8_moe_q8_0)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_mxfp4, dqi8_moe_mxfp4)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_q6_k, dqi8_moe_q6_k)
@@ -3501,6 +3581,7 @@ pub struct HipMoeOps {
     add_scaled_exp_id_f32: HipFunction,
     rms_norm_strided_f32: HipFunction,
     rms_norm_strided_q8_f32: HipFunction,
+    hc_reduce_q8_f32: HipFunction,
     rms_norm_long_f32: HipFunction,
     qmv_id_any: HipFunction,
     qmv_id_nvfp4: HipFunction,
@@ -3520,6 +3601,7 @@ pub struct HipMoeOps {
     qmmg_iq2_xxs: HipFunction,
     qmmg_iq2_xs: HipFunction,
     qmmg_iq2_s: HipFunction,
+    qmmg_iq1_m: HipFunction,
     qmmg_q8_0: HipFunction,
     qmmg_mxfp4: HipFunction,
     qmmg_q6_k: HipFunction,
@@ -3533,6 +3615,7 @@ pub struct HipMoeOps {
     qmvid_q8_iq2_xxs: HipFunction,
     qmvid_q8_iq2_xs: HipFunction,
     qmvid_q8_iq2_s: HipFunction,
+    qmvid_q8_iq1_m: HipFunction,
     qmvid_q8_iq3_xxs_b32: HipFunction,
     qmvid_q8_iq3_s_b32: HipFunction,
     qmvid_q8_iq3_s: HipFunction,
@@ -3579,6 +3662,7 @@ impl HipMoeOps {
             add_scaled_exp_id_f32: module.function("add_scaled_exp_id_f32")?,
             rms_norm_strided_f32: module.function("rms_norm_strided_f32")?,
             rms_norm_strided_q8_f32: module.function("rms_norm_strided_q8_f32")?,
+            hc_reduce_q8_f32: module.function("hc_reduce_q8_f32")?,
             rms_norm_long_f32: module.function("rms_norm_long_f32")?,
             qmv_id_any: module.function("qmv_id_any")?,
             qmv_id_nvfp4: module.function("qmv_id_nvfp4")?,
@@ -3598,6 +3682,7 @@ impl HipMoeOps {
             qmmg_iq2_xxs: module.function("qmmg_iq2_xxs")?,
             qmmg_iq2_xs: module.function("qmmg_iq2_xs")?,
             qmmg_iq2_s: module.function("qmmg_iq2_s")?,
+            qmmg_iq1_m: module.function("qmmg_iq1_m")?,
             qmmg_q8_0: module.function("qmmg_q8_0")?,
             qmmg_mxfp4: module.function("qmmg_mxfp4")?,
             qmmg_q6_k: module.function("qmmg_q6_k")?,
@@ -3611,6 +3696,7 @@ impl HipMoeOps {
             qmvid_q8_iq2_xxs: module.function("qmvid_q8_iq2_xxs")?,
             qmvid_q8_iq2_xs: module.function("qmvid_q8_iq2_xs")?,
             qmvid_q8_iq2_s: module.function("qmvid_q8_iq2_s")?,
+            qmvid_q8_iq1_m: module.function("qmvid_q8_iq1_m")?,
             qmvid_q8_iq3_xxs_b32: module.function("qmvid_q8_iq3_xxs_b32")?,
             qmvid_q8_iq3_s_b32: module.function("qmvid_q8_iq3_s_b32")?,
             qmvid_q8_iq3_s: module.function("qmvid_q8_iq3_s")?,
@@ -4089,6 +4175,39 @@ impl HipMoeOps {
         unsafe { self.rms_norm_strided_q8_f32.launch(stream, (rows, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
+    /// Hyper-connection reduce that also writes the Q8 form of `mixed` (bit-identical to `hc_reduce_f32`
+    /// followed by `quant_q8`), so sublayer matmuls can consume it without a separate quantization launch.
+    pub fn hc_reduce_q8(
+        &self,
+        stream: &HipStream,
+        xn: &HipBuffer,
+        gate: &HipBuffer,
+        mixed: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        hc: u32,
+    ) -> Result<(), HipError> {
+        let mut xp = xn.as_device_ptr();
+        let mut gp = gate.as_device_ptr();
+        let mut mp = mixed.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut params: [*mut c_void; 7] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+        ];
+        let grid_x = (n / 32).div_ceil(32);
+        unsafe { self.hc_reduce_q8_f32.launch(stream, (grid_x, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
     pub fn qmv_id_batch(
         &self,
         stream: &HipStream,
@@ -4347,6 +4466,7 @@ impl HipMoeOps {
             HipWType::IQ2XXS => &self.qmmg_iq2_xxs,
             HipWType::IQ2XS => &self.qmmg_iq2_xs,
             HipWType::IQ2S => &self.qmmg_iq2_s,
+            HipWType::IQ1M => &self.qmmg_iq1_m,
             HipWType::Q8_0 => &self.qmmg_q8_0,
             HipWType::MXFP4 => &self.qmmg_mxfp4,
             HipWType::Q6K => &self.qmmg_q6_k,
@@ -4417,6 +4537,7 @@ impl HipMoeOps {
             HipWType::IQ2XXS => &self.qmvid_q8_iq2_xxs,
             HipWType::IQ2XS => &self.qmvid_q8_iq2_xs,
             HipWType::IQ2S => &self.qmvid_q8_iq2_s,
+            HipWType::IQ1M => &self.qmvid_q8_iq1_m,
             HipWType::IQ3S => &self.qmvid_q8_iq3_s,
             HipWType::Q8_0 => &self.qmvid_q8_q8_0,
             HipWType::MXFP4 => &self.qmvid_q8_mxfp4,
