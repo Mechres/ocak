@@ -75,7 +75,7 @@ VRAM footprint inside the 12 GB budget.
     `maxdiff 0.0000`.
   - Fallback path still uses `step_argmax` (device argmax) when the batched verify graph is not
     eligible.
-- **Stage 3D follow-up (working tree)** — batch HC fusions:
+- **Stage 3D follow-up (`d7714c4`)** — batch HC fusions:
   - `hc_reduce_batch_q8_f32` / `HipMoeOps::hc_reduce_batch_q8` fuses batched HC reduce with Q8
     quantization of the sublayer input; `hc_mix_batch_dev` writes Q8 of `cur_batch` for the
     following sublayer, so `gdn_batch_dev`, `attn_batch_dev` and `ffn_batch_dev` no longer launch

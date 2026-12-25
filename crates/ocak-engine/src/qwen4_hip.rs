@@ -206,6 +206,15 @@ fn mtp_experts_enabled() -> bool {
     })
 }
 
+/// True when the MTP draft block may use the device path (its own KV/indexer buffers and a cached draft
+/// graph). `OCAK_QWEN4_MTP_DEV=0` forces the host-orchestrated draft path.
+fn mtp_dev_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        !std::env::var("OCAK_QWEN4_MTP_DEV").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
+}
+
 /// True when the chunkwise GDN prefill kernel is used (`OCAK_QWEN4_GDN_CHUNK=0` disables it). It is
 /// the default: pp512 203.0 vs 185.9 with the step path, parity OK.
 fn gdn_chunk_enabled() -> bool {
@@ -479,10 +488,18 @@ struct MtpHip {
     hnorm: Vec<f32>,
     head: HipHc,
     st: MtpState,
+    /// Device-resident draft state (its own KV/indexer cache + cached draft graph), when supported.
+    dev: Option<MtpDev>,
     /// 4-stream residual after the last draft block, for chained drafting (`h` None).
     last_res: Vec<f32>,
     /// Scratch for the draft head logits (keeps `self.logits` untouched).
     logits: Vec<f32>,
+}
+
+/// Device state of the MTP draft block: its own f32 KV/indexer caches and one cached draft graph.
+struct MtpDev {
+    ad: AttnDev,
+    graph: Option<HipGraphExec>,
 }
 
 /// Host-side speculative-verify state: DeltaNet rollback snapshots and per-row outputs.
@@ -665,6 +682,8 @@ pub struct Qwen4HipExec {
     verify_pos: HipBuffer,
     verify_hidden: HipBuffer,
     verify_argmax: HipBuffer,
+    /// Full logits rows for the cached verify graph (`n * n_vocab` f32, up to 4 tokens).
+    verify_logits: HipBuffer,
     verify_graph: Option<(usize, HipGraphExec)>,
     last_argmax: u32,
     /// `[0, pos, 0]` device buffer: position parameter of the graph-replayable kernels (RoPE reads
@@ -782,8 +801,8 @@ fn hc_mix(p: &HcParts<'_>, hcw: &HipHc, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>
     Ok((mixed, inject))
 }
 
-/// MTP `eh_proj` input: per stream `[enorm(e); hnorm(h_s)]`, output is the 4-stream residual.
-fn mtp_fuse(ex: &Qwen4HipExec, m: &MtpHip, h: &[f32], emb: &[f32]) -> Result<Vec<f32>, EngineError> {
+/// MTP `eh_proj` input: per stream `[enorm(e); hnorm(h_s)]`.
+fn mtp_fuse_input(ex: &Qwen4HipExec, m: &MtpHip, h: &[f32], emb: &[f32]) -> Result<Vec<f32>, EngineError> {
     let (n, hc) = (ex.n_embd, ex.hc);
     if h.len() != hc * n {
         return Err(unsupported("MTP residual width mismatch"));
@@ -798,7 +817,13 @@ fn mtp_fuse(ex: &Qwen4HipExec, m: &MtpHip, h: &[f32], emb: &[f32]) -> Result<Vec
         ops::rms_norm(&h[s * n..(s + 1) * n], hw, &mut hn, ex.eps);
         in4[s * 2 * n + n..(s + 1) * 2 * n].copy_from_slice(&hn);
     }
-    ex.gpu_mm_download(&m.eh_proj, &in4, hc)
+    Ok(in4)
+}
+
+/// MTP `eh_proj` input -> 4-stream residual on the host.
+fn mtp_fuse(ex: &Qwen4HipExec, m: &MtpHip, h: &[f32], emb: &[f32]) -> Result<Vec<f32>, EngineError> {
+    let in4 = mtp_fuse_input(ex, m, h, emb)?;
+    ex.gpu_mm_download(&m.eh_proj, &in4, ex.hc)
 }
 
 fn mtp_set_rope(st: &mut MtpState, pos: usize, triple: [i32; 3]) {
@@ -1494,6 +1519,7 @@ impl Qwen4HipExec {
         let verify_pos = ctx.alloc_buffer(4 * 3 * 4).map_err(map_e)?;
         let verify_hidden = mk_f32(4 * hc * n_embd)?;
         let verify_argmax = ctx.alloc_buffer(4 * 4).map_err(map_e)?;
+        let verify_logits = mk_f32(4 * n_vocab)?;
         let pos_meta = ctx.alloc_buffer(3 * 4).map_err(map_e)?;
 
         // Routed experts, three tiers: VRAM (`hipMalloc`) first, then pinned host-mapped GTT
@@ -1992,6 +2018,7 @@ impl Qwen4HipExec {
             verify_pos,
             verify_hidden,
             verify_argmax,
+            verify_logits,
             verify_graph: None,
             last_argmax: 0,
             pos_meta,
@@ -2100,6 +2127,7 @@ impl Qwen4HipExec {
         let hc_ffn = upload_hc_from(&mg, &self.ctx, &w.layer.hc_ffn)?;
         let head = upload_hc_from(&mg, &self.ctx, &w.head)?;
         let eh_proj = upload_mat(&self.ctx, &mg, &w.eh_proj.info)?;
+        let mtp_dev = self.alloc_mtp_attn_dev(&mixer).map(|ad| MtpDev { ad, graph: None });
         let layer = HipLayer {
             hc_attn,
             hc_ffn,
@@ -2127,15 +2155,279 @@ impl Qwen4HipExec {
             hnorm: w.hnorm,
             head,
             st: MtpState::default(),
+            dev: mtp_dev,
             last_res: vec![0.0; self.hc * self.n_embd],
             logits: vec![0.0; self.output.info.ne[1] as usize],
         });
         Ok(())
     }
 
+    /// Device path for the MTP draft block is usable on this run: requires the res_dev pipeline, a
+    /// capturable graph, the device output head, MoE/FFN scratch and a context that fits the device KV.
+    fn mtp_dev_eligible(&self) -> bool {
+        mtp_dev_enabled()
+            && res_dev_enabled()
+            && hip_graph_enabled()
+            && std::env::var_os("OCAK_HIP_PROFILE").is_none()
+            && res_dev_host_mask() == 0
+            && self.moe_ops.is_some()
+            && self.ex.is_some()
+            && self.output_gpu.is_some()
+            && self.kv_cap > 0
+            && self.max_ctx <= self.kv_cap
+    }
+
+    /// Allocates the MTP draft block's own device KV/indexer state (same layout as a main full-attention
+    /// layer). Returns None when the device draft path is not eligible or the buffers do not fit.
+    fn alloc_mtp_attn_dev(&self, mixer: &HipMixer) -> Option<AttnDev> {
+        if std::env::var_os("OCAK_MTP_PROFILE").is_some() {
+            eprintln!(
+                "[mtp-profile] mtp device state: enabled={} res_dev={} graph={} profile={} mask={} moe={} ex={} out={} kv_cap={} max_ctx={} idx_top_k={}",
+                mtp_dev_enabled(),
+                res_dev_enabled(),
+                hip_graph_enabled(),
+                std::env::var_os("OCAK_HIP_PROFILE").is_some(),
+                res_dev_host_mask(),
+                self.moe_ops.is_some(),
+                self.ex.is_some(),
+                self.output_gpu.is_some(),
+                self.kv_cap,
+                self.max_ctx,
+                self.idx_top_k,
+            );
+        }
+        if !self.mtp_dev_eligible() {
+            return None;
+        }
+        let (Some(qn), Some(kn)) = (mixer.q_norm_host.as_ref(), mixer.k_norm_host.as_ref()) else {
+            return None;
+        };
+        let idx_dev_on = self.idx_heads > 0
+            && self.idx_dim > 0
+            && self.idx_dim <= 128
+            && self.kpool > 0
+            && self.idx_top_k / self.kpool > 0
+            && self.max_ctx > self.idx_top_k;
+        let need_idx = mixer.idx_k.is_some() && self.max_ctx > self.idx_top_k;
+        if need_idx && (self.idx_scores.is_none() || self.idx_ids.is_none() || self.idx_cnt.is_none()) {
+            return None;
+        }
+        let idx = if idx_dev_on {
+            match (
+                mixer.idx_q.as_ref(),
+                mixer.idx_k.as_ref(),
+                mixer.idx_q_norm.as_ref(),
+                mixer.idx_k_norm.as_ref(),
+            ) {
+                (Some(_), Some(_), Some(iqn), Some(ikn)) => {
+                    let pool_rows = self.kv_cap / self.kpool + 1;
+                    match (
+                        self.ctx.buffer_from_slice(iqn),
+                        self.ctx.buffer_from_slice(ikn),
+                        self.ctx.alloc_buffer(self.kv_cap * self.idx_dim * 4),
+                        self.ctx.alloc_buffer(pool_rows * self.idx_dim * 4),
+                    ) {
+                        (Ok(q_norm), Ok(k_norm), Ok(raw), Ok(pooled)) => Some(IdxDev { raw, pooled, q_norm, k_norm }),
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    if need_idx {
+                        return None;
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if need_idx && idx.is_none() {
+            return None;
+        }
+        let kv_bytes = self.kv_cap * self.n_head_kv * self.head_dim * 4;
+        match (
+            self.ctx.alloc_buffer(kv_bytes),
+            self.ctx.alloc_buffer(kv_bytes),
+            self.ctx.buffer_from_slice(qn),
+            self.ctx.buffer_from_slice(kn),
+        ) {
+            (Ok(kvk), Ok(kvv), Ok(q_norm), Ok(k_norm)) => Some(AttnDev { kvk, kvv, q_norm, k_norm, idx }),
+            _ => {
+                eprintln!("ocak: qwen4exp MTP device KV cache does not fit; MTP draft stays on the host");
+                None
+            }
+        }
+    }
+
+    /// Uploads the `eh_proj` input (`mtp_fuse_input`) and the draft position for the device MTP path.
+    fn mtp_dev_upload_input(&self, m: &MtpHip, h: &[f32], emb: &[f32], pos: usize) -> Result<(), EngineError> {
+        let in4 = mtp_fuse_input(self, m, h, emb)?;
+        self.pos_meta
+            .upload(bytemuck::cast_slice(&[0u32, pos as u32, 0u32]))
+            .map_err(be)?;
+        self.bx.upload(bytemuck::cast_slice(&in4)).map_err(be)?;
+        Ok(())
+    }
+
+    /// One device-side KV/indexer warm row (used for the MTP prompt warmup when `dev` is active).
+    fn mtp_kv_only_dev(&self, m: &MtpHip, h: &[f32], emb: &[f32], pos: usize) -> Result<(), EngineError> {
+        let dev = m.dev.as_ref().ok_or_else(|| unsupported("MTP device state missing"))?;
+        let ad = &dev.ad;
+        let mixer = &m.layer.mixer;
+        let moe = self.moe_ops.as_ref().ok_or_else(|| unsupported("qwen4exp: MTP device path needs the MoE kernels"))?;
+        let (nkv, hd) = (self.n_head_kv, self.head_dim);
+        self.mtp_dev_upload_input(m, h, emb, pos)?;
+        if m.eh_proj.ty.uses_q8_act() {
+            self.kernels
+                .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (self.hc * 2 * self.n_embd / 32) as u32)
+                .map_err(be)?;
+        }
+        self.gpu_mm_launch(&m.eh_proj, self.hc, &self.res_dev)?;
+        self.hc_mix_dev(
+            &m.layer.hc_attn,
+            m.layer.hc_attn.down_inject.is_some(),
+            &self.res_dev,
+            &self.cur_dev,
+            &self.inject_dev,
+        )?;
+        self.mv_from_dev(mixer.k.as_ref().unwrap(), &self.cur_dev, &self.lo)?;
+        self.mv_from_dev(mixer.v.as_ref().unwrap(), &self.cur_dev, &self.gate)?;
+        self.ops
+            .rms_norm_heads(&self.stream, &self.lo, &ad.k_norm, hd as u32, nkv as u32, self.eps)
+            .map_err(be)?;
+        self.ops
+            .rope_or_meta(
+                &self.stream,
+                &self.lo,
+                nkv as u32,
+                hd as u32,
+                self.n_rot as u32,
+                pos as u32,
+                Some(&self.pos_meta),
+                self.rope_base,
+                1,
+                1,
+            )
+            .map_err(be)?;
+        let row = (nkv * hd) as u32;
+        self.hops.kv_store(&self.stream, &ad.kvk, &self.lo, &self.pos_meta, row, 1).map_err(be)?;
+        self.hops.kv_store(&self.stream, &ad.kvv, &self.gate, &self.pos_meta, row, 1).map_err(be)?;
+        if let Some(ix) = ad.idx.as_ref() {
+            self.mv_from_dev(mixer.idx_k.as_ref().unwrap(), &self.cur_dev, &self.lo)?;
+            ix.raw
+                .copy_from_at_async(pos * self.idx_dim * 4, &self.lo, 0, self.idx_dim * 4, &self.stream)
+                .map_err(be)?;
+            moe.idx_pool(
+                &self.stream,
+                &ix.raw,
+                &ix.k_norm,
+                &ix.pooled,
+                Some(&self.pos_meta),
+                0,
+                1,
+                self.kpool as u32,
+                self.idx_dim as u32,
+                self.n_rot as u32,
+                self.rope_base,
+                self.eps,
+            )
+            .map_err(be)?;
+        }
+        self.sync()
+    }
+
+    /// Enqueues the device draft body: fuse -> HC -> attention -> HC -> FFN -> head -> lm_head -> argmax.
+    fn mtp_draft_enqueue(&self, m: &MtpHip, pos: usize) -> Result<(), EngineError> {
+        let dev = m.dev.as_ref().ok_or_else(|| unsupported("MTP device state missing"))?;
+        let n_vocab = (self.logit_buf.size() / 4) as u32;
+        let in_ch = self.hc * 2 * self.n_embd;
+        if m.eh_proj.ty.uses_q8_act() {
+            self.kernels
+                .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (in_ch / 32) as u32)
+                .map_err(be)?;
+        }
+        self.gpu_mm_launch(&m.eh_proj, self.hc, &self.res_dev)?;
+        self.hc_mix_dev(
+            &m.layer.hc_attn,
+            m.layer.hc_attn.down_inject.is_some(),
+            &self.res_dev,
+            &self.cur_dev,
+            &self.inject_dev,
+        )?;
+        self.full_attn_dev_parts(&m.layer.mixer, &dev.ad, pos, &self.cur_dev, &self.y_dev)?;
+        self.hc_mix_dev_after_combine(
+            &m.layer.hc_ffn,
+            m.layer.hc_ffn.down_inject.is_some(),
+            &self.res_dev,
+            &self.y_dev,
+            &self.inject_dev,
+            &self.cur_dev,
+        )?;
+        if !self.ffn_dev_for(&m.layer.ffn, &self.cur_dev)? {
+            return Err(unsupported("MTP FFN fell back inside the draft graph"));
+        }
+        self.hc_mix_dev(&m.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+        self.lm_head_dev(&self.cur_dev)?;
+        self.ops
+            .argmax(
+                &self.stream,
+                &self.logit_buf,
+                &self.argmax_pv,
+                &self.argmax_pi,
+                &self.argmax_out,
+                n_vocab,
+            )
+            .map_err(be)
+    }
+
+    /// Full device draft: captured once as a graph when the indexer cache is not in use (the raw-key
+    /// write offset depends on `pos` otherwise); one sync and one small residual download per draft.
+    fn mtp_draft_dev(&self, m: &mut MtpHip, h: &[f32], emb: &[f32], pos: usize) -> Result<u32, EngineError> {
+        self.mtp_dev_upload_input(m, h, emb, pos)?;
+        let use_graph = m.dev.as_ref().unwrap().ad.idx.is_none();
+        if use_graph {
+            if m.dev.as_ref().unwrap().graph.is_none() {
+                let exec = self
+                    .stream
+                    .capture_graph(|_s| {
+                        self.mtp_draft_enqueue(m, pos).map_err(|e| HipError::InvalidArg(e.to_string()))
+                    })
+                    .map_err(be)?;
+                m.dev.as_mut().unwrap().graph = Some(exec);
+            }
+            m.dev.as_ref().unwrap().graph.as_ref().unwrap().launch(&self.stream).map_err(be)?;
+        } else {
+            self.mtp_draft_enqueue(m, pos)?;
+        }
+        self.sync()?;
+        let mut idx = [0u32; 1];
+        self.argmax_out.download(bytemuck::cast_slice_mut(&mut idx)).map_err(be)?;
+        let mut res = vec![0f32; self.hc * self.n_embd];
+        self.res_dev.download(bytemuck::cast_slice_mut(&mut res)).map_err(be)?;
+        m.last_res = res;
+        Ok(idx[0])
+    }
+
     /// One MTP draft: greedy next token for the pair (`h`, `token`) at drafter slot `pos`; `h` None chains from
     /// the previous draft's 4-stream residual.
     fn mtp_draft_step(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
+        if self.mtp.as_ref().is_some_and(|m| m.dev.is_some()) && self.mtp_dev_eligible() && pos < self.kv_cap {
+            let mut mp = self.mtp.take().ok_or_else(|| unsupported("no MTP head"))?;
+            let h_owned: Option<Vec<f32>> = if h.is_none() { Some(mp.last_res.clone()) } else { None };
+            let h_in: &[f32] = match h {
+                Some(v) => v,
+                None => h_owned.as_deref().unwrap(),
+            };
+            let r = (|| -> Result<u32, EngineError> {
+                if token as usize >= self.tok_embd.info.ne[1] as usize {
+                    return Err(EngineError::Context(format!("token id {token} out of range")));
+                }
+                let emb = self.embed_row(token);
+                self.mtp_draft_dev(&mut mp, h_in, &emb, pos)
+            })();
+            self.mtp = Some(mp);
+            return r;
+        }
         let mut mp = self.mtp.take().ok_or_else(|| unsupported("no MTP head"))?;
         let r = (|| -> Result<u32, EngineError> {
             if token as usize >= self.tok_embd.info.ne[1] as usize {
@@ -2188,9 +2480,14 @@ impl Qwen4HipExec {
         }
         let embs: Vec<Vec<f32>> = tokens[..cnt].iter().map(|&t| self.embed_row(t)).collect();
         let mut mp = self.mtp.take().ok_or_else(|| unsupported("no MTP head"))?;
+        let device = mp.dev.is_some() && self.mtp_dev_eligible();
         let r = (|| -> Result<usize, EngineError> {
             for i in 0..cnt {
-                mtp_kv_only(self, &mut mp, &hs[i], &embs[i], pos0 + i)?;
+                if device {
+                    self.mtp_kv_only_dev(&mp, &hs[i], &embs[i], pos0 + i)?;
+                } else {
+                    mtp_kv_only(self, &mut mp, &hs[i], &embs[i], pos0 + i)?;
+                }
             }
             Ok(cnt)
         })();
@@ -2205,13 +2502,18 @@ impl Qwen4HipExec {
     /// Enqueue the output-head qmv reading a device-resident hidden row, writing `self.logit_buf`.
     /// Used inside the decode graph so the logits are ready at the same sync as the hidden state.
     fn lm_head_dev(&self, hidden_dev: &HipBuffer) -> Result<(), EngineError> {
+        self.lm_head_dev_to(hidden_dev, &self.logit_buf)
+    }
+
+    /// Same as `lm_head_dev` but writes the logits row into `dst` (e.g. one row of `verify_logits`).
+    fn lm_head_dev_to(&self, hidden_dev: &HipBuffer, dst: &HipBuffer) -> Result<(), EngineError> {
         if let Some(w) = self.output_gpu.as_ref() {
             if !w.ty.uses_q8_act() {
                 self.x
                     .copy_from_at_async(0, hidden_dev, 0, self.n_embd * 4, &self.stream)
                     .map_err(be)?;
             }
-            self.mv_from_dev(w, hidden_dev, &self.logit_buf)?;
+            self.mv_from_dev(w, hidden_dev, dst)?;
         }
         Ok(())
     }
@@ -2656,11 +2958,16 @@ impl Qwen4HipExec {
     /// then the Q8 activation (into `xq`/`xsc`) when the output projection needs it. Shared by the
     /// single-token and verify paths so their gate rounding is identical.
     fn attn_gate_q8(&self, il: usize, n_rows: usize, gate_off: usize, xq: &HipBuffer, xsc: &HipBuffer) -> Result<(), EngineError> {
+        let o_w = self.layers[il].mixer.o.as_ref().unwrap();
+        self.attn_gate_q8_w(o_w, n_rows, gate_off, xq, xsc)
+    }
+
+    /// `attn_gate_q8` with an explicit output projection (also used by the MTP draft block).
+    fn attn_gate_q8_w(&self, o_w: &HipMat, n_rows: usize, gate_off: usize, xq: &HipBuffer, xsc: &HipBuffer) -> Result<(), EngineError> {
         let (nh, hd) = (self.n_head, self.head_dim);
         let n = (n_rows * nh * hd) as u32;
         let g = self.attn_g.sub_buffer(gate_off * 4, n as usize * 4).map_err(be)?;
         self.hops.mul_sigmoid(&self.stream, &self.attn_o, &g, n).map_err(be)?;
-        let o_w = self.layers[il].mixer.o.as_ref().unwrap();
         if o_w.ty.uses_q8_act() {
             self.kernels.quant_q8(&self.stream, &self.attn_o, xq, xsc, n / 32).map_err(be)?;
         }
@@ -3357,17 +3664,30 @@ impl Qwen4HipExec {
         let Some(ad) = self.kv_dev[il].as_ref().filter(|_| pos < self.kv_cap && text_rope) else {
             return Ok(false);
         };
+        self.full_attn_dev_parts(&self.layers[il].mixer, ad, pos, x_dev, y_dev)?;
+        Ok(true)
+    }
+
+    /// `full_attn_dev` for an explicit full-attention mixer and its device KV/indexer state (main layers
+    /// and the MTP draft block). The caller must have set `pos_meta` to `[0, pos, 0]`.
+    fn full_attn_dev_parts(
+        &self,
+        mixer: &HipMixer,
+        ad: &AttnDev,
+        pos: usize,
+        x_dev: &HipBuffer,
+        y_dev: &HipBuffer,
+    ) -> Result<(), EngineError> {
         let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
         let moe = self.moe_ops.as_ref().ok_or_else(|| unsupported("qwen4exp: res_dev needs the MoE kernels"))?;
         let top_pool = (self.idx_top_k / self.kpool.max(1)) as u32;
         let use_idx = ad.idx.is_some() && std::env::var_os("OCAK_QWEN4_DENSE").is_none();
         if let Some(ix) = ad.idx.as_ref() {
-            let l = &self.layers[il];
             let ih = self.idx_heads as u32;
             let idim = self.idx_dim as u32;
             let kp = self.kpool as u32;
             // Keep this layer's raw/pooled indexer keys current for the token just processed.
-            self.mv_from_dev(l.mixer.idx_k.as_ref().unwrap(), x_dev, &self.lo)?;
+            self.mv_from_dev(mixer.idx_k.as_ref().unwrap(), x_dev, &self.lo)?;
             ix.raw
                 .copy_from_at_async(pos * self.idx_dim * 4, &self.lo, 0, self.idx_dim * 4, &self.stream)
                 .map_err(be)?;
@@ -3388,7 +3708,7 @@ impl Qwen4HipExec {
             .map_err(be)?;
             if use_idx {
                 // Query projection, norm, RoPE and top-k selection (all blocks while nv <= top_pool).
-                self.mv_from_dev(l.mixer.idx_q.as_ref().unwrap(), x_dev, &self.lo)?;
+                self.mv_from_dev(mixer.idx_q.as_ref().unwrap(), x_dev, &self.lo)?;
                 self.ops
                     .rms_norm_heads(&self.stream, &self.lo, &ix.q_norm, idim, ih, self.eps)
                     .map_err(be)?;
@@ -3441,12 +3761,9 @@ impl Qwen4HipExec {
                 .map_err(be)?;
             }
         }
-        {
-            let l = &self.layers[il];
-            self.mv_from_dev(l.mixer.q.as_ref().unwrap(), x_dev, &self.xn)?;
-            self.mv_from_dev(l.mixer.k.as_ref().unwrap(), x_dev, &self.lo)?;
-            self.mv_from_dev(l.mixer.v.as_ref().unwrap(), x_dev, &self.gate)?;
-        }
+        self.mv_from_dev(mixer.q.as_ref().unwrap(), x_dev, &self.xn)?;
+        self.mv_from_dev(mixer.k.as_ref().unwrap(), x_dev, &self.lo)?;
+        self.mv_from_dev(mixer.v.as_ref().unwrap(), x_dev, &self.gate)?;
         self.hops
             .split_qg(&self.stream, &self.xn, &self.attn_q, &self.attn_g, nh as u32, hd as u32, 1)
             .map_err(be)?;
@@ -3492,18 +3809,23 @@ impl Qwen4HipExec {
                 .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta), nh as u32, nkv as u32, hd as u32, pos as u32, 1, 1.0 / (hd as f32).sqrt())
                 .map_err(be)?;
         }
-        self.attn_gate_q8(il, 1, 0, &self.xq, &self.xsc)?;
-        let o_w = self.layers[il].mixer.o.as_ref().unwrap();
+        let o_w = mixer.o.as_ref().unwrap();
+        self.attn_gate_q8_w(o_w, 1, 0, &self.xq, &self.xsc)?;
         self.mv_from_dev(o_w, &self.attn_o, y_dev)?;
-        Ok(true)
+        Ok(())
     }
 
     /// `ffn` with `x_dev` in and the shared+routed result left in `sc.out`. False when a layer has no device experts.
     fn ffn_dev(&self, il: usize, x_dev: &HipBuffer) -> Result<bool, EngineError> {
+        self.ffn_dev_for(&self.layers[il].ffn, x_dev)
+    }
+
+    /// `ffn_dev` for an explicit FFN block (main layers and the MTP draft block), folding the epilogue
+    /// (`add_scaled_id` + `hc_combine`) into `self.res_dev` via `self.inject_dev`.
+    fn ffn_dev_for(&self, f: &HipFfn, x_dev: &HipBuffer) -> Result<bool, EngineError> {
         let (Some(moe), Some(sc)) = (self.moe_ops.as_ref(), self.ex.as_ref()) else {
             return Ok(false);
         };
-        let f = &self.layers[il].ffn;
         let (Some(gb), Some(ub), Some(db)) = (f.gate_exps_gpu.as_ref(), f.up_exps_gpu.as_ref(), f.down_exps_gpu.as_ref()) else {
             return Ok(false);
         };
@@ -5595,11 +5917,13 @@ impl Qwen4HipExec {
         Ok(())
     }
 
-    /// Fast verify-argmax path: runs all `n` verify tokens sequentially inside one cached graph,
-    /// recording per-token snapshots and device argmax, then syncs once. Each token uses the same
-    /// device kernel sequence as single-token decode, so argmax/rows match sequential decode.
-    /// Returns Ok(false) when the shape/state does not allow the graph (caller falls back to step loop).
-    fn run_verify_argmax_graph(&mut self, tokens: &[u32], pos0: usize) -> Result<bool, EngineError> {
+    /// Fast verify path: runs all `n` verify tokens sequentially inside one cached graph, recording
+    /// per-token snapshots, device argmax and every logits row (`verify_logits`), then syncs once.
+    /// Each token uses the same device kernel sequence as single-token decode, so argmax/rows/logits
+    /// match sequential decode. `want_logits` only controls whether the logits rows are downloaded
+    /// (the graph always writes them). Returns Ok(false) when the shape/state does not allow the graph
+    /// (caller falls back to the step loop).
+    fn run_verify_argmax_graph(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<bool, EngineError> {
         let n = tokens.len();
         if n < 2 || n > 4 || n > self.ver_cap + 1 {
             return Ok(false);
@@ -5663,8 +5987,9 @@ impl Qwen4HipExec {
             self.verify_ple.upload(bytemuck::cast_slice(&ple_all)).map_err(be)?;
         }
         self.verify_pos.upload(bytemuck::cast_slice(&pos_all)).map_err(be)?;
+        let n_vocab = self.logit_buf.size() / 4;
         if need_capture {
-            let n_vocab = (self.logit_buf.size() / 4) as u32;
+            let n_vocab = n_vocab as u32;
             let exec = self
                 .stream
                 .capture_graph(|_s| {
@@ -5690,11 +6015,15 @@ impl Qwen4HipExec {
                         }
                         self.hc_mix_dev(&self.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)
                             .map_err(mape)?;
-                        self.lm_head_dev(&self.cur_dev).map_err(mape)?;
+                        let logits_row = self
+                            .verify_logits
+                            .sub_buffer(i * n_vocab as usize * 4, n_vocab as usize * 4)
+                            .map_err(maph)?;
+                        self.lm_head_dev_to(&self.cur_dev, &logits_row).map_err(mape)?;
                         self.ops
                             .argmax(
                                 &self.stream,
-                                &self.logit_buf,
+                                &logits_row,
                                 &self.argmax_pv,
                                 &self.argmax_pi,
                                 &self.argmax_out,
@@ -5755,6 +6084,15 @@ impl Qwen4HipExec {
         let mut hidden = vec![0f32; n * hc_n];
         self.verify_hidden.download(bytemuck::cast_slice_mut(&mut hidden)).map_err(be)?;
         let vrows: Vec<Vec<f32>> = hidden.chunks_exact(hc_n).map(|c| c.to_vec()).collect();
+        let (vlogits, vargmax) = if want_logits {
+            let mut all = vec![0f32; n * n_vocab];
+            self.verify_logits.download(bytemuck::cast_slice_mut(&mut all)).map_err(be)?;
+            let rows: Vec<Vec<f32>> = all.chunks_exact(n_vocab).map(|c| c.to_vec()).collect();
+            let idx = rows.iter().map(|l| argmax_f32(l)).collect();
+            (rows, idx)
+        } else {
+            (Vec::new(), argmax)
+        };
         self.h_last.clear();
         self.h_last.extend_from_slice(&vrows[n - 1]);
         let mut cur = vec![0f32; n_embd];
@@ -5766,8 +6104,8 @@ impl Qwen4HipExec {
             ple_snaps: vec![Vec::new(); n],
             start_pos: pos0,
             bt: n,
-            vlogits: Vec::new(),
-            vargmax: argmax,
+            vlogits,
+            vargmax,
             vrows,
             ple_dev: true,
         });
@@ -5790,7 +6128,7 @@ impl Qwen4HipExec {
                 return Err(EngineError::Context(format!("token id {t} out of range")));
             }
         }
-        if !want_logits && self.run_verify_argmax_graph(tokens, pos0)? {
+        if self.run_verify_argmax_graph(tokens, pos0, want_logits)? {
             return Ok(());
         }
         let mut vrows = Vec::with_capacity(n);
