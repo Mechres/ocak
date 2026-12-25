@@ -9,7 +9,7 @@ use crate::qwen4_exec::{main_layers, Hc, Mat, Mixer, State};
 use ocak_cpu::{gemv, ops};
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
-use ocak_hip::{audit, HipBuffer, HipContext, HipDenseOps, HipError, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipMoeOps, HipQwen4Ops, HipStream, HipWType};
+use ocak_hip::{audit, HipBuffer, HipContext, HipDenseOps, HipError, HipEvent, HipGraphExec, HipHybridOps, HipIqKernels, HipKernels, HipMoeOps, HipQwen4Ops, HipStream, HipWType};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -174,6 +174,23 @@ fn batch_dev_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         !std::env::var("OCAK_QWEN4_BATCH_DEV").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Diagnostic staging-copy mode: 0 = async D2D (default), 1 = async D2D drained per fill,
+/// 2 = host-mediated synchronous copy. Selected via `OCAK_QWEN4_STAGE_SYNC` / `OCAK_QWEN4_STAGE_HOST`.
+fn stage_copy_mode() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        if std::env::var_os("OCAK_QWEN4_STAGE_FILLNOW").is_some() {
+            3
+        } else if std::env::var_os("OCAK_QWEN4_STAGE_HOST").is_some() {
+            2
+        } else if std::env::var_os("OCAK_QWEN4_STAGE_SYNC").is_some() {
+            1
+        } else {
+            0
+        }
     })
 }
 
@@ -483,6 +500,32 @@ struct HipVer {
     ple_dev: bool,
 }
 
+/// One staged copy of a GTT layer's routed experts (gate/up/down tensors) in VRAM.
+struct HipStageSet {
+    gate: HipBuffer,
+    up: HipBuffer,
+    down: HipBuffer,
+}
+
+/// Double-buffered GTT->VRAM staging for batched prefill (Stage 2B). The shared arena holds both
+/// staging sets and (aliased with them) the per-GTT-layer decode cache slots. The copy stream fills
+/// set `k` for `gtt_layers[k]` after the main stream records `free[k]` (once every matmul reading
+/// set `k` is enqueued) and records `staged[k]` when the copy is done; the main stream waits
+/// `staged[k]` before the next GTT layer reads the set. The caller invalidates each staged layer's
+/// cache after its chunk completes, so the aliased slots are never read while stale.
+struct HipPrefillStage {
+    /// Parent allocation; the set/cache sub-buffer views share it via Arc so this only documents ownership.
+    #[allow(dead_code)]
+    arena: HipBuffer,
+    sets: [HipStageSet; 2],
+    copy_stream: HipStream,
+    staged: [HipEvent; 2],
+    free: [HipEvent; 2],
+    gtt_layers: Vec<usize>,
+    layer_bytes: Vec<(usize, usize, usize)>,
+    pos_of_layer: Vec<Option<usize>>,
+}
+
 pub struct Qwen4HipExec {
     g: Arc<GgufFile>,
     ctx: Arc<HipContext>,
@@ -601,6 +644,10 @@ pub struct Qwen4HipExec {
     /// Scratch for the expert cache: slot per routed id and the (expert, slot) list of misses.
     cache_slot_ids: HipBuffer,
     cache_misses: HipBuffer,
+    /// Double-buffered GTT->VRAM staging for batched prefill (Stage 2B); None when staging is off.
+    stage: Option<HipPrefillStage>,
+    /// Minimum batch size that takes the staging path (OCAK_QWEN4_STAGE_MIN, default 64).
+    stage_min: usize,
     /// `[0, pos, 0]` device buffer: position parameter of the graph-replayable kernels (RoPE reads
     /// `[1]+[2]`, attention/KV store read `[0]`).
     pos_meta: HipBuffer,
@@ -1393,11 +1440,12 @@ impl Qwen4HipExec {
                 0
             }
         });
-        let vram_budget = if exps_on {
+        let vram_override = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB");
+        let reserve = if output_gpu.is_some() { 1536usize << 20 } else { 1024 << 20 };
+        let mut vram_budget = if exps_on {
             // amdgpu happily overcommits VRAM and then migrates live buffers to GTT, which is 20-40x
             // slower for every weight touched; a hard hipMalloc failure at load is the good case.
-            let reserve = if output_gpu.is_some() { 1536usize << 20 } else { 1024 << 20 };
-            env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB")
+            vram_override
                 .unwrap_or_else(|| free_vram.saturating_sub(reserve).saturating_sub(cache_budget))
                 .min(free_vram.saturating_sub(128 << 20))
         } else {
@@ -1425,25 +1473,65 @@ impl Qwen4HipExec {
         }
         // Smallest layers first fill VRAM (the most layers per byte); the remaining largest go to GTT
         // (they are the most expensive on the CPU during prefill).
-        let mut in_vram = vec![false; layers.len()];
-        let mut vram_pick: Vec<usize> = Vec::new();
-        let mut vram_plan = 0usize;
-        for &(bytes, il) in &cands {
-            if vram_plan + bytes <= vram_budget {
-                vram_plan += bytes;
-                in_vram[il] = true;
-                vram_pick.push(il);
+        let align256 = |b: usize| (b + 255) & !255;
+        let place = |vram_b: usize| -> (Vec<usize>, Vec<usize>) {
+            let mut in_vram = vec![false; layers.len()];
+            let mut vram_pick = Vec::new();
+            let mut vram_plan = 0usize;
+            for &(bytes, il) in &cands {
+                if vram_plan + bytes <= vram_b {
+                    vram_plan += bytes;
+                    in_vram[il] = true;
+                    vram_pick.push(il);
+                }
             }
-        }
-        let mut gtt_pick: Vec<usize> = Vec::new();
-        let mut gtt_plan = 0usize;
-        for &(bytes, il) in cands.iter().rev() {
-            if in_vram[il] {
-                continue;
+            let mut gtt_pick = Vec::new();
+            let mut gtt_plan = 0usize;
+            for &(bytes, il) in cands.iter().rev() {
+                if in_vram[il] {
+                    continue;
+                }
+                if gtt_plan + bytes <= gtt_budget {
+                    gtt_plan += bytes;
+                    gtt_pick.push(il);
+                }
             }
-            if gtt_plan + bytes <= gtt_budget {
-                gtt_plan += bytes;
-                gtt_pick.push(il);
+            (vram_pick, gtt_pick)
+        };
+        let (mut vram_pick, mut gtt_pick) = place(vram_budget);
+        // Stage 2B: size the shared staging arena from the first pass's GTT layers (2 sets of the
+        // largest GTT layer tensors, 256-byte aligned) and re-run placement with the smaller VRAM
+        // budget. Accept the second plan only if every VRAM layer is kept, so the VRAM placement is
+        // unchanged from the baseline (26 layers). The sets alias the decode cache region of the
+        // arena; the caller invalidates each staged layer's cache after its chunk completes.
+        let mut arena_budget = cache_budget;
+        let mut set_bytes = 0usize;
+        let (mut gm, mut um, mut dm) = (0usize, 0usize, 0usize);
+        let mut stage_on = exps_on && cache_budget > 0 && !gtt_pick.is_empty() && vram_override.is_none()
+            && !std::env::var("OCAK_QWEN4_NO_STAGE").is_ok_and(|v| v == "1" || v == "true");
+        if stage_on {
+            for &il in &gtt_pick {
+                let f = &layers[il].ffn;
+                gm = gm.max(f.gate_exps.info.n_bytes as usize);
+                um = um.max(f.up_exps.info.n_bytes as usize);
+                dm = dm.max(f.down_exps.info.n_bytes as usize);
+            }
+            set_bytes = align256(gm) + align256(um) + align256(dm);
+            let arena_needed = 2 * set_bytes;
+            let vram_budget_2 = free_vram
+                .saturating_sub(reserve)
+                .saturating_sub(arena_needed.max(cache_budget))
+                .min(free_vram.saturating_sub(128 << 20));
+            let (vp2, gp2) = place(vram_budget_2);
+            if vp2.len() >= vram_pick.len() {
+                arena_budget = arena_needed.max(cache_budget);
+                vram_budget = vram_budget_2;
+                vram_pick = vp2;
+                gtt_pick = gp2;
+            } else {
+                stage_on = false;
+                arena_budget = cache_budget;
+                set_bytes = 0;
             }
         }
         let want_any = !vram_pick.is_empty() || !gtt_pick.is_empty();
@@ -1527,16 +1615,36 @@ impl Qwen4HipExec {
                 layers.len() - placed.len()
             );
         }
+        let stage_min = std::env::var("OCAK_QWEN4_STAGE_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+        let mut stage: Option<HipPrefillStage> = None;
         let mut cache_slots_per_layer = 0usize;
         if cache_budget > 0 && moe_ops.is_some() {
-            let gtt_layers: Vec<usize> = placed.iter().copied().filter(|&il| layers[il].ffn.exps_gtt).collect();
+            let mut gtt_layers: Vec<usize> = placed.iter().copied().filter(|&il| layers[il].ffn.exps_gtt).collect();
+            // Stage 2B: the FFN runs layers in ascending `il` order, so the double-buffer slot parity must
+            // follow that processing order. `placed` is not necessarily sorted by `il`; sort so
+            // `gtt_layers[j]` is the j-th GTT layer in processing order and `pos_of_layer[il]` is its slot.
+            gtt_layers.sort_unstable();
             if !gtt_layers.is_empty() {
                 let per = cache_budget / gtt_layers.len();
+                // Stage 2B: the decode cache slots and both staging sets share one arena; the sets
+                // alias the cache region, so each staged layer's cache is invalidated after its chunk.
+                let mut arena = if stage_on {
+                    match ctx.alloc_buffer(arena_budget) {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            eprintln!("ocak: qwen4exp HIP staging arena allocation failed ({e}); staging off");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut cur = 0usize;
                 for &il in &gtt_layers {
                     let f = &layers[il].ffn;
-                    let (gk, gm) = (f.gate_exps.info.ne[0] as u32, f.gate_exps.info.ne[1] as u32);
-                    let (uk, um) = (f.up_exps.info.ne[0] as u32, f.up_exps.info.ne[1] as u32);
-                    let (dk, dm) = (f.down_exps.info.ne[0] as u32, f.down_exps.info.ne[1] as u32);
+                    let (gk, gm0) = (f.gate_exps.info.ne[0] as u32, f.gate_exps.info.ne[1] as u32);
+                    let (uk, um0) = (f.up_exps.info.ne[0] as u32, f.up_exps.info.ne[1] as u32);
+                    let (dk, dm0) = (f.down_exps.info.ne[0] as u32, f.down_exps.info.ne[1] as u32);
                     let (Ok(tg), Ok(tu), Ok(td)) = (
                         hip_wtype(f.gate_exps.info.ty),
                         hip_wtype(f.up_exps.info.ty),
@@ -1545,16 +1653,23 @@ impl Qwen4HipExec {
                         continue;
                     };
                     let slices = [
-                        tg.row_bytes(gk) as u64 * gm as u64,
-                        tu.row_bytes(uk) as u64 * um as u64,
-                        td.row_bytes(dk) as u64 * dm as u64,
+                        tg.row_bytes(gk) as u64 * gm0 as u64,
+                        tu.row_bytes(uk) as u64 * um0 as u64,
+                        td.row_bytes(dk) as u64 * dm0 as u64,
                     ];
                     let total: u64 = slices.iter().sum();
                     let slots = (per as u64 / total.max(1)) as usize;
                     if slots < n_used {
                         continue;
                     }
-                    if let Some(c) = crate::expert_cache::HipExpertCache::new(&ctx, &slices, n_expert, slots) {
+                    let cache = match &arena {
+                        Some(a) => crate::expert_cache::HipExpertCache::new_in_arena(&ctx, a, cur, &slices, n_expert, slots),
+                        None => crate::expert_cache::HipExpertCache::new(&ctx, &slices, n_expert, slots),
+                    };
+                    if let Some(c) = cache {
+                        if arena.is_some() {
+                            cur += slices.iter().map(|&b| align256(b as usize * slots)).sum::<usize>();
+                        }
                         audit::register_expert_cache(
                             c.state.clone(),
                             (crate::expert_cache::counter_offset(n_expert, c.slots) * 4) as u64,
@@ -1572,6 +1687,66 @@ impl Qwen4HipExec {
                         gtt_layers.len(),
                         cache_budget as f64 / (1024.0 * 1024.0)
                     );
+                }
+                // Carve the two staging sets from the arena at offset 0 (aliased with the cache region).
+                if stage_on {
+                    if let Some(a) = arena.as_mut() {
+                        if 2 * set_bytes <= a.size() {
+                            let (ga, ua, da) = (align256(gm), align256(um), align256(dm));
+                            let set = |off: usize| -> Option<HipStageSet> {
+                                Some(HipStageSet {
+                                    gate: a.sub_buffer(off, ga).ok()?,
+                                    up: a.sub_buffer(off + ga, ua).ok()?,
+                                    down: a.sub_buffer(off + ga + ua, da).ok()?,
+                                })
+                            };
+                            match (
+                                set(0),
+                                set(set_bytes),
+                                ctx.create_stream(),
+                                ctx.create_event(false),
+                                ctx.create_event(false),
+                                ctx.create_event(false),
+                                ctx.create_event(false),
+                            ) {
+                                (Some(s0), Some(s1), Ok(cs), Ok(e0), Ok(e1), Ok(f0), Ok(f1)) => {
+                                    let mut pos_of_layer = vec![None; layers.len()];
+                                    for (k, &il) in gtt_layers.iter().enumerate() {
+                                        pos_of_layer[il] = Some(k);
+                                    }
+                                    let layer_bytes: Vec<(usize, usize, usize)> = gtt_layers
+                                        .iter()
+                                        .map(|&il| {
+                                            let f = &layers[il].ffn;
+                                            (
+                                                f.gate_exps.info.n_bytes as usize,
+                                                f.up_exps.info.n_bytes as usize,
+                                                f.down_exps.info.n_bytes as usize,
+                                            )
+                                        })
+                                        .collect();
+                                    stage = Some(HipPrefillStage {
+                                        arena: a.clone(),
+                                        sets: [s0, s1],
+                                        copy_stream: cs,
+                                        staged: [e0, e1],
+                                        free: [f0, f1],
+                                        gtt_layers: gtt_layers.clone(),
+                                        layer_bytes,
+                                        pos_of_layer,
+                                    });
+                                    eprintln!(
+                                        "ocak: qwen4exp HIP prefill staging: 2 x {:.0} MiB (shared expert arena {:.0} MiB)",
+                                        set_bytes as f64 / (1024.0 * 1024.0),
+                                        arena_budget as f64 / (1024.0 * 1024.0)
+                                    );
+                                }
+                                _ => eprintln!("ocak: qwen4exp HIP staging setup failed; running without staging"),
+                            }
+                        } else {
+                            eprintln!("ocak: qwen4exp HIP staging sets exceed the arena; running without staging");
+                        }
+                    }
                 }
             }
         }
@@ -1726,6 +1901,8 @@ impl Qwen4HipExec {
             ver_snap_ple: Vec::new(),
             cache_slot_ids,
             cache_misses,
+            stage,
+            stage_min,
             pos_meta,
             graph_exec: None,
         };
@@ -2665,7 +2842,96 @@ impl Qwen4HipExec {
     /// Batched device FFN for one layer: `cur_batch` -> D2D `bx` -> router/top-k/shared gate+up on device
     /// -> preloaded grouped routed experts -> shared SwiGLU/Q8/down -> per-row sigmoid gate combine ->
     /// D2D `sc.out` to `y_batch`. No host loop, upload or sync.
-    fn ffn_batch_dev(&self, il: usize, batch: usize) -> Result<(), EngineError> {
+    /// Stage 2B: fill staging set `k % 2` with GTT layer `gtt_layers[k]` on the copy stream, waiting the
+    /// set's `free` event first (recorded by the layer two positions back) so it is never overwritten while
+    /// a queued kernel still reads it. Sources are the static read-only GTT tensors; copies use the source
+    /// layer's actual tensor byte lengths (the set is sized to the max GTT layer, tail never read).
+    fn stage_fill(&self, s: &HipPrefillStage, k: usize) -> Result<(), EngineError> {
+        let slot = k % 2;
+        let nl = s.gtt_layers[k];
+        let nf = &self.layers[nl].ffn;
+        let (Some(bg), Some(bu), Some(bd)) = (nf.gate_exps_gpu.as_ref(), nf.up_exps_gpu.as_ref(), nf.down_exps_gpu.as_ref()) else {
+            return Err(unsupported("staged layer lost its GTT experts"));
+        };
+        let (cg, cu, cd) = s.layer_bytes[k];
+        if std::env::var_os("OCAK_QWEN4_STAGE_TRACE").is_some() && k < 8 {
+            eprintln!("ocak: trace FILL k={k} -> set[{slot}] <- gtt_layers[{k}]={nl}");
+        }
+        match stage_copy_mode() {
+            // Diagnostic: host-mediated copy (bypasses the D2D copy engine reading host-mapped GTT).
+            2 => {
+                self.stream.synchronize().map_err(be)?;
+                let mut vg = vec![0u8; cg];
+                bg.download(&mut vg).map_err(be)?;
+                s.sets[slot].gate.upload(&vg).map_err(be)?;
+                let mut vu = vec![0u8; cu];
+                bu.download(&mut vu).map_err(be)?;
+                s.sets[slot].up.upload(&vu).map_err(be)?;
+                let mut vd = vec![0u8; cd];
+                bd.download(&mut vd).map_err(be)?;
+                s.sets[slot].down.upload(&vd).map_err(be)?;
+                s.staged[slot].record(&self.stream).map_err(be)?;
+                if std::env::var_os("OCAK_QWEN4_STAGE_DEBUG").is_some() && k == 0 {
+                    let cmp_buf = |a: &HipBuffer, b: &HipBuffer, n: usize| -> usize {
+                        let mut x = vec![0u8; n];
+                        let mut y = vec![0u8; n];
+                        let _ = a.download(&mut x);
+                        let _ = b.download(&mut y);
+                        x.iter().zip(y.iter()).filter(|(p, q)| p != q).count()
+                    };
+                    eprintln!(
+                        "ocak: stage-verify k=0 gate mismatch {} / up {} / down {}",
+                        cmp_buf(&s.sets[slot].gate, bg, cg),
+                        cmp_buf(&s.sets[slot].up, bu, cu),
+                        cmp_buf(&s.sets[slot].down, bd, cd)
+                    );
+                }
+            }
+            // Diagnostic: async D2D but fully drained per fill (rules out a stream-sync race).
+            1 => {
+                s.copy_stream.wait_event(&s.free[slot]).map_err(be)?;
+                s.sets[slot].gate.copy_from_at_async(0, bg, 0, cg, &s.copy_stream).map_err(be)?;
+                s.sets[slot].up.copy_from_at_async(0, bu, 0, cu, &s.copy_stream).map_err(be)?;
+                s.sets[slot].down.copy_from_at_async(0, bd, 0, cd, &s.copy_stream).map_err(be)?;
+                s.staged[slot].record(&s.copy_stream).map_err(be)?;
+                s.copy_stream.synchronize().map_err(be)?;
+            }
+            _ => {
+                s.copy_stream.wait_event(&s.free[slot]).map_err(be)?;
+                s.sets[slot].gate.copy_from_at_async(0, bg, 0, cg, &s.copy_stream).map_err(be)?;
+                s.sets[slot].up.copy_from_at_async(0, bu, 0, cu, &s.copy_stream).map_err(be)?;
+                s.sets[slot].down.copy_from_at_async(0, bd, 0, cd, &s.copy_stream).map_err(be)?;
+                s.staged[slot].record(&s.copy_stream).map_err(be)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decisive diagnostic: fill staging set `k % 2` synchronously (host-mediated) immediately before the
+    /// kernel that reads it, bypassing double-buffering and the prefetch pipeline.
+    fn stage_fill_inline(&self, s: &HipPrefillStage, k: usize) -> Result<(), EngineError> {
+        let slot = k % 2;
+        let nl = s.gtt_layers[k];
+        let nf = &self.layers[nl].ffn;
+        let (Some(bg), Some(bu), Some(bd)) = (nf.gate_exps_gpu.as_ref(), nf.up_exps_gpu.as_ref(), nf.down_exps_gpu.as_ref()) else {
+            return Err(unsupported("staged layer lost its GTT experts"));
+        };
+        let (cg, cu, cd) = s.layer_bytes[k];
+        self.stream.synchronize().map_err(be)?;
+        let mut vg = vec![0u8; cg];
+        bg.download(&mut vg).map_err(be)?;
+        s.sets[slot].gate.upload(&vg).map_err(be)?;
+        let mut vu = vec![0u8; cu];
+        bu.download(&mut vu).map_err(be)?;
+        s.sets[slot].up.upload(&vu).map_err(be)?;
+        let mut vd = vec![0u8; cd];
+        bd.download(&mut vd).map_err(be)?;
+        s.sets[slot].down.upload(&vd).map_err(be)?;
+        s.staged[slot].record(&self.stream).map_err(be)?;
+        Ok(())
+    }
+
+    fn ffn_batch_dev(&self, il: usize, batch: usize, stage: Option<&HipPrefillStage>) -> Result<(), EngineError> {
         let _p = phase::begin(phase::FFN);
         let (Some(moe), Some(sc)) = (self.moe_ops.as_ref(), self.ex.as_ref()) else {
             return Err(unsupported("qwen4exp: batch_dev needs the MoE kernels and scratch"));
@@ -2676,6 +2942,24 @@ impl Qwen4HipExec {
         };
         let Some(gin) = f.gate_inp_dev.as_ref() else {
             return Err(unsupported("qwen4exp: batch_dev needs the shared-expert gate input"));
+        };
+        // Stage 2B: a staged GTT layer reads its routed experts from the VRAM set instead of GTT. The main
+        // stream waits the set's staged event before the grouped matmuls; router/shared launches above run
+        // before the wait so they overlap any copy tail.
+        let st = stage;
+        let staged_k = st
+            .and_then(|s| s.pos_of_layer.get(il).copied().flatten())
+            .filter(|_| batch >= self.stage_min);
+        let (gb, ub, db) = match staged_k {
+            Some(k) => {
+                let s = st.unwrap();
+                if stage_copy_mode() == 3 {
+                    self.stage_fill_inline(s, k)?;
+                }
+                self.stream.wait_event(&s.staged[k % 2]).map_err(be)?;
+                (&s.sets[k % 2].gate, &s.sets[k % 2].up, &s.sets[k % 2].down)
+            }
+            None => (gb, ub, db),
         };
         self.bx
             .copy_from_at_async(0, &self.cur_batch, 0, batch * self.n_embd * 4, &self.stream)
@@ -2707,6 +2991,15 @@ impl Qwen4HipExec {
         self.routed_experts_batch_gpu_launch(
             moe, sc, f, gb, ub, db, &[], &[], &[], batch, true,
         )?;
+        // Stage 2B: the set is free once all three weight-reading matmuls are enqueued; record it on the
+        // main stream and prefetch the next same-parity GTT layer into it on the copy stream.
+        if let Some(k) = staged_k {
+            let s = st.unwrap();
+            s.free[k % 2].record(&self.stream).map_err(be)?;
+            if stage_copy_mode() != 3 && k + 2 < s.gtt_layers.len() {
+                self.stage_fill(s, k + 2)?;
+            }
+        }
         self.ops
             .swiglu_q8(&self.stream, &gs_buf, &us_buf, &self.bx, &self.bxq, &self.bxsc, (batch * n_ff) as u32)
             .map_err(be)?;
@@ -4561,6 +4854,20 @@ impl Qwen4HipExec {
             let flat: Vec<f32> = pe.iter().flat_map(|r| r.iter().copied()).collect();
             self.ple_emb_batch.upload(bytemuck::cast_slice(&flat[..n * n_e])).map_err(be)?;
         }
+        // Stage 2B: kick off the double-buffered staging pipeline for this chunk. Both sets are free at
+        // chunk start, so record both free events and fill the first two GTT layers on the copy stream;
+        // later same-parity layers are prefetched from ffn_batch_dev as each set is released.
+        let stage = self.stage.as_ref();
+        let stage_active = stage.is_some() && n >= self.stage_min && !stage.unwrap().gtt_layers.is_empty();
+        if stage_active {
+            let s = stage.unwrap();
+            s.free[0].record(&self.stream).map_err(be)?;
+            s.free[1].record(&self.stream).map_err(be)?;
+            self.stage_fill(s, 0)?;
+            if s.gtt_layers.len() > 1 {
+                self.stage_fill(s, 1)?;
+            }
+        }
         for il in 0..self.layers.len() {
             if self.layers[il].ple_key.is_some() {
                 self.ple_batch_dev(il, n)?;
@@ -4574,8 +4881,20 @@ impl Qwen4HipExec {
             }
             self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
             self.hc_mix_batch_dev(&self.layers[il].hc_ffn, true, &self.res_batch, &self.cur_batch, &self.hc_inject, n)?;
-            self.ffn_batch_dev(il, n)?;
+            self.ffn_batch_dev(il, n, stage)?;
             self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
+        }
+        // Stage 2B: drain the copy stream once per chunk, then invalidate each staged GTT layer's decode
+        // cache (staging overwrote the shared-arena region its slots live in); zeroing the state resets the
+        // hit/miss counters on the main stream so the next decode refills rather than reads stale slots.
+        if stage_active {
+            let s = stage.unwrap();
+            s.copy_stream.synchronize().map_err(be)?;
+            for &il in &s.gtt_layers {
+                if let Some(c) = &self.layers[il].ffn.cache {
+                    c.state.zero_async(&self.stream).map_err(be)?;
+                }
+            }
         }
         if ple_on {
             self.ple_dev_hist_dirty = false;

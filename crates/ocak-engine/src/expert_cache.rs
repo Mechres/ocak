@@ -318,6 +318,40 @@ impl HipExpertCache {
         })
     }
 
+    /// Like `new`, but carves the per-expert slot buffers out of a shared arena at `offset` instead of
+    /// allocating them: the caller keeps the arena alive (the carved views `Arc::clone` its allocation, so
+    /// they outlive the arena handle) and guarantees every carve stays inside `arena.size()`. Only the
+    /// small LRU state buffer is allocated separately. Returns None when a carve would exceed the arena.
+    pub fn new_in_arena(
+        ctx: &Arc<ocak_hip::HipContext>,
+        arena: &ocak_hip::HipBuffer,
+        offset: usize,
+        slice_bytes: &[u64],
+        n_expert: usize,
+        slots: usize,
+    ) -> Option<Self> {
+        if slice_bytes.iter().any(|b| b % 16 != 0) {
+            return None;
+        }
+        let mut cur = offset;
+        let mut bufs = Vec::with_capacity(slice_bytes.len());
+        for &b in slice_bytes {
+            let bytes = b as usize * slots;
+            if cur.checked_add(bytes).map_or(true, |end| end > arena.size()) {
+                return None;
+            }
+            bufs.push(arena.sub_buffer(cur, bytes).ok()?);
+            cur += bytes;
+        }
+        let state = ctx.alloc_buffer((1 + n_expert + 2 * slots + 2) * 4).ok()?;
+        state.zero().ok()?;
+        Some(Self {
+            bufs,
+            state,
+            slots: slots as u32,
+        })
+    }
+
     /// Records the lookup and copies for `count` routed ids (`ids`) on `stream`: afterwards `slot_ids` holds each
     /// id's slot and `self.bufs[i]` holds the id's slice of tensor `i` (`srcs[i]` is the full host-resident tensor).
     #[allow(clippy::too_many_arguments)]

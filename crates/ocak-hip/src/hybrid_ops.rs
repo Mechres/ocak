@@ -637,6 +637,7 @@ void deltanet_chunk_f32(
     __shared__ float gKK[DN_CH * DN_CH];
     __shared__ float gKQ[DN_CH * DN_CH];
     __shared__ float sT[DN_CH * DN_CH];
+    __shared__ float sTinv[DN_CH * DN_CH];
     __shared__ float sP0[DN_CH * DN_RPW];
     __shared__ float sQ0[DN_CH * DN_RPW];
     __shared__ float sU[DN_CH * DN_RPW];
@@ -740,13 +741,14 @@ void deltanet_chunk_f32(
             }
         }
         lds_barrier();
-        // Invert (I+L) in place: row t by t, cluster c computes T[t][c].
+        // Invert (I+L) row t by t, cluster c computes T[t][c]. L stays in sT while T goes to sTinv:
+        // all clusters of row t read L[t][w] while others write T[t][w], so in-place would race.
         for (u32 t = 0u; t < nt; t++) {
             if (c < nt && c <= t) {
                 float part = 0.0f;
-                for (u32 w = c + lane; w < t; w += DN_CL) part += sT[t * DN_CH + w] * sT[w * DN_CH + c];
+                for (u32 w = c + lane; w < t; w += DN_CL) part += sT[t * DN_CH + w] * sTinv[w * DN_CH + c];
                 part += __shfl_xor(part, 4, 8); part += __shfl_xor(part, 2, 8); part += __shfl_xor(part, 1, 8);
-                if (lane == 0u) sT[t * DN_CH + c] = (c == t) ? 1.0f : -part;
+                if (lane == 0u) sTinv[t * DN_CH + c] = (c == t) ? 1.0f : -part;
             }
             lds_barrier();
         }
@@ -769,7 +771,7 @@ void deltanet_chunk_f32(
             float acc = 0.0f;
             for (u32 u = lane; u <= t; u += DN_CL) {
                 float rhs = sgb[u].y * (sv[u * DN_RPW + c] - expf(sgl[u]) * sks[u] * sP0[u * DN_RPW + c]);
-                acc += sT[t * DN_CH + u] * rhs;
+                acc += sTinv[t * DN_CH + u] * rhs;
             }
             acc += __shfl_xor(acc, 4, 8); acc += __shfl_xor(acc, 2, 8); acc += __shfl_xor(acc, 1, 8);
             if (lane == 0u) sU[t * DN_RPW + c] = acc;

@@ -2016,6 +2016,10 @@ __device__ __forceinline__ void dqi8_moe_iq2_s(
     q1 = apply_signs4(tbl[2448u + 2u * gidx + 1u], sg >> 4);
 }
 
+DEFINE_QMMG_NOMIN(qmmg_iq2_xxs, dqi8_moe_iq2_xxs)
+DEFINE_QMMG_NOMIN(qmmg_iq2_xs, dqi8_moe_iq2_xs)
+DEFINE_QMMG_NOMIN(qmmg_iq2_s, dqi8_moe_iq2_s)
+
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_nvfp4, dqi8_moe_nvfp4)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq3_xxs, dqi8_moe_iq3_xxs)
 DEFINE_QMVID_Q8_NOMIN(qmvid_q8_iq3_s, dqi8_moe_iq3_s)
@@ -3513,6 +3517,9 @@ pub struct HipMoeOps {
     qmmg_nvfp4_x2: HipFunction,
     qmmg_iq3_xxs: HipFunction,
     qmmg_iq3_s: HipFunction,
+    qmmg_iq2_xxs: HipFunction,
+    qmmg_iq2_xs: HipFunction,
+    qmmg_iq2_s: HipFunction,
     qmmg_q8_0: HipFunction,
     qmmg_mxfp4: HipFunction,
     qmmg_q6_k: HipFunction,
@@ -3588,6 +3595,9 @@ impl HipMoeOps {
             qmmg_nvfp4_x2: module.function("qmmg_nvfp4_x2")?,
             qmmg_iq3_xxs: module.function("qmmg_iq3_xxs")?,
             qmmg_iq3_s: module.function("qmmg_iq3_s")?,
+            qmmg_iq2_xxs: module.function("qmmg_iq2_xxs")?,
+            qmmg_iq2_xs: module.function("qmmg_iq2_xs")?,
+            qmmg_iq2_s: module.function("qmmg_iq2_s")?,
             qmmg_q8_0: module.function("qmmg_q8_0")?,
             qmmg_mxfp4: module.function("qmmg_mxfp4")?,
             qmmg_q6_k: module.function("qmmg_q6_k")?,
@@ -4334,6 +4344,9 @@ impl HipMoeOps {
             HipWType::NVFP4 => &self.qmmg_nvfp4,
             HipWType::IQ3XXS => &self.qmmg_iq3_xxs,
             HipWType::IQ3S => &self.qmmg_iq3_s,
+            HipWType::IQ2XXS => &self.qmmg_iq2_xxs,
+            HipWType::IQ2XS => &self.qmmg_iq2_xs,
+            HipWType::IQ2S => &self.qmmg_iq2_s,
             HipWType::Q8_0 => &self.qmmg_q8_0,
             HipWType::MXFP4 => &self.qmmg_mxfp4,
             HipWType::Q6K => &self.qmmg_q6_k,
