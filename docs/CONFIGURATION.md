@@ -201,7 +201,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_DORY_PB=N` | Dory 2.0 on Vulkan: prefill chunk in tokens (16-2048, default 512). |
 | `OCAK_ZAYA_PB=N` | ZAYA1 on Vulkan: prefill chunk in tokens (32-2048, default 1024). |
 | `OCAK_SELF_DRAFT` | Nemotron-Labs-Diffusion on Vulkan: `0` turns off drafting with its masked-diffusion mode, `always` drafts even while plain steps are faster. |
-| `OCAK_SELF_DRAFTS=N` | Drafts per step (1-15) for it. By default the number follows how many were accepted lately. |
+| `OCAK_SELF_DRAFTS=N` | Drafts per step (1-14) for it. By default the number follows how many were accepted lately. |
 | `OCAK_SELF_DRAFT_LORA=DIR` | Folder with `adapter_model.safetensors` and `adapter_config.json`, NVIDIA's adapter for the drafting pass. Default: `linear_spec_lora` beside the model, if there. `0`: do not use it. |
 | `OCAK_ZAYA_DRAFT` | ZAYA1.5-8B-Diffusion: `1` lets the model draft for itself with its diffusion heads, from the GGUF or from `draft-heads.safetensors` beside it (`OCAK_ZAYA_HEADS=PATH` for another place; 0.7 GiB of VRAM). Steps are timed, and it goes back to plain decoding while that is faster; `always` drafts regardless. Off by default. |
 | `OCAK_ZAYA_CANVAS=N`, `OCAK_ZAYA_DRAFTS=N` | Mask tokens per drafting pass (1-16, default 12) and tokens drafted from them (1-7, default 5). The model was trained with 16 and 7; on an RX 6700 XT that is 10% slower. |

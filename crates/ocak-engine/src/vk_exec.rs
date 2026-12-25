@@ -118,8 +118,9 @@ fn env_usize(name: &str) -> Option<usize> {
 /// Most tokens a masked-diffusion model drafts for itself per step, 0 for other models.
 pub(crate) fn mask_drafts(cfg: &ModelConfig) -> usize {
     let on = std::env::var("OCAK_SELF_DRAFT").map_or(true, |v| v != "0");
-    // More are rarely right, and the matvecs for up to 16 tokens are the fast ones.
-    cfg.mask_drafts.filter(|_| on).map_or(0, |m| (m.block - 1).min(15))
+    // More are rarely right, and from 16 tokens on a verification would use the prompt's attention kernel, whose rounding
+    // is not that of plain decoding.
+    cfg.mask_drafts.filter(|_| on).map_or(0, |m| (m.block - 1).min(14))
 }
 
 /// What the last layer's tail does with the residual stream.
