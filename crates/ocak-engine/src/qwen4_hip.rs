@@ -2737,6 +2737,7 @@ impl Qwen4HipExec {
     /// plus the inject tail in `hc_inject` (`[batch][hc]`), with no host round-trip. The per-stream RMS
     /// norm writes the `[t][s][d]` Q8 layout directly (`rms_norm_strided_q8`) and the epilogue runs the
     /// same `hc_lo` arithmetic (including the `1/hc` scaling before the head/inject split).
+    #[allow(clippy::too_many_arguments)]
     fn hc_mix_batch_dev(
         &self,
         hcw: &HipHc,
@@ -2745,6 +2746,7 @@ impl Qwen4HipExec {
         cur: &HipBuffer,
         inject: &HipBuffer,
         batch: usize,
+        write_q8: bool,
     ) -> Result<(), EngineError> {
         let _p = phase::begin(phase::HC);
         let (n_embd, hc) = (self.n_embd, self.hc);
@@ -2778,18 +2780,50 @@ impl Qwen4HipExec {
         self.gpu_mm_launch(down, batch, &self.by)?;
         let rows = down.m as usize;
         let inp_rows = rows - if with_inject { hc } else { 0 };
-        self.kernels
-            .hc_lo(&self.stream, &self.by, &self.hc_inp_batch, inject, rows as u32, hc as u32, with_inject, batch as u32)
+        let up_q8 = hcw.up.ty.uses_q8_act();
+        if up_q8 && inp_rows % 32 == 0 {
+            moe.hc_lo_batch_q8(
+                &self.stream,
+                &self.by,
+                &self.hc_inp_batch,
+                inject,
+                &self.bxq,
+                &self.bxsc,
+                rows as u32,
+                hc as u32,
+                with_inject,
+                batch as u32,
+            )
             .map_err(be)?;
-        if hcw.up.ty.uses_q8_act() {
+        } else {
             self.kernels
-                .quant_q8(&self.stream, &self.hc_inp_batch, &self.bxq, &self.bxsc, (batch * inp_rows / 32) as u32)
+                .hc_lo(&self.stream, &self.by, &self.hc_inp_batch, inject, rows as u32, hc as u32, with_inject, batch as u32)
                 .map_err(be)?;
+            if up_q8 {
+                self.kernels
+                    .quant_q8(&self.stream, &self.hc_inp_batch, &self.bxq, &self.bxsc, (batch * inp_rows / 32) as u32)
+                    .map_err(be)?;
+            }
         }
         self.gpu_mm_launch_from_x(&hcw.up, batch, &self.hc_inp_batch, &self.by)?;
-        self.kernels
-            .hc_reduce_batch(&self.stream, &self.bx, &self.by, cur, n_embd as u32, hc as u32, batch as u32)
+        if write_q8 {
+            moe.hc_reduce_batch_q8(
+                &self.stream,
+                &self.bx,
+                &self.by,
+                cur,
+                &self.bxq,
+                &self.bxsc,
+                n_embd as u32,
+                hc as u32,
+                batch as u32,
+            )
             .map_err(be)?;
+        } else {
+            self.kernels
+                .hc_reduce_batch(&self.stream, &self.bx, &self.by, cur, n_embd as u32, hc as u32, batch as u32)
+                .map_err(be)?;
+        }
         Ok(())
     }
 
@@ -2855,11 +2889,7 @@ impl Qwen4HipExec {
         self.bx
             .copy_from_at_async(0, &self.cur_batch, 0, batch * self.n_embd * 4, &self.stream)
             .map_err(be)?;
-        if qkvz.ty.uses_q8_act() || ba.ty.uses_q8_act() {
-            self.kernels
-                .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (batch * self.n_embd / 32) as u32)
-                .map_err(be)?;
-        }
+        // hc_mix_batch_dev already wrote the Q8 form of cur_batch into bxq/bxsc.
         self.gpu_mm_launch(qkvz, batch, &self.by)?;
         self.gpu_mm_launch(ba, batch, &self.ba_batch)?;
         if batch >= 256 && dim == 128 && gdn_chunk_enabled() {
@@ -2941,16 +2971,7 @@ impl Qwen4HipExec {
         self.bx
             .copy_from_at_async(0, &self.cur_batch, 0, batch * self.n_embd * 4, &self.stream)
             .map_err(be)?;
-        if q_w.ty.uses_q8_act()
-            || k_w.ty.uses_q8_act()
-            || v_w.ty.uses_q8_act()
-            || idx_k_w.is_some_and(|w| w.ty.uses_q8_act())
-            || idx_q_w.is_some_and(|w| w.ty.uses_q8_act())
-        {
-            self.kernels
-                .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (batch * self.n_embd / 32) as u32)
-                .map_err(be)?;
-        }
+        // hc_mix_batch_dev already wrote the Q8 form of cur_batch into bxq/bxsc.
         let top_pool = (self.idx_top_k / self.kpool.max(1)) as u32;
         let any_sparse = (pos0 + batch) / self.kpool.max(1) > top_pool as usize
             && std::env::var_os("OCAK_QWEN4_DENSE").is_none();
@@ -3164,11 +3185,7 @@ impl Qwen4HipExec {
             .copy_from_at_async(0, &self.cur_batch, 0, batch * self.n_embd * 4, &self.stream)
             .map_err(be)?;
         let router = f.router.as_ref().unwrap();
-        // Always quantize: the router/shared-expert/grouped-expert kernels may all read Q8, depending
-        // on their respective weight types (the preloaded grouped path reads bxq/bxsc directly).
-        self.kernels
-            .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (batch * self.n_embd / 32) as u32)
-            .map_err(be)?;
+        // hc_mix_batch_dev already wrote the Q8 form of cur_batch into bxq/bxsc.
         self.gpu_mm_launch(router, batch, &self.by)?;
         moe.moe_topk_softmax(
             &self.stream,
@@ -5260,14 +5277,14 @@ impl Qwen4HipExec {
                 self.ple_batch_dev(il, n)?;
             }
             let is_recr = self.layers[il].mixer.qkvz.is_some();
-            self.hc_mix_batch_dev(&self.layers[il].hc_attn, true, &self.res_batch, &self.cur_batch, &self.hc_inject, n)?;
+            self.hc_mix_batch_dev(&self.layers[il].hc_attn, true, &self.res_batch, &self.cur_batch, &self.hc_inject, n, true)?;
             if is_recr {
                 self.gdn_batch_dev(il, n)?;
             } else {
                 self.attn_batch_dev(il, pos0, n)?;
             }
             self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
-            self.hc_mix_batch_dev(&self.layers[il].hc_ffn, true, &self.res_batch, &self.cur_batch, &self.hc_inject, n)?;
+            self.hc_mix_batch_dev(&self.layers[il].hc_ffn, true, &self.res_batch, &self.cur_batch, &self.hc_inject, n, true)?;
             self.ffn_batch_dev(il, n, stage)?;
             self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
         }
@@ -5287,7 +5304,7 @@ impl Qwen4HipExec {
             self.ple_dev_hist_dirty = false;
             self.ple_host_hist_dirty = true;
         }
-        self.hc_mix_batch_dev(&self.head, false, &self.res_batch, &self.cur_batch, &self.hc_inject, n)?;
+        self.hc_mix_batch_dev(&self.head, false, &self.res_batch, &self.cur_batch, &self.hc_inject, n, false)?;
         self.sync()?;
         if self.h_last.len() != ch {
             self.h_last.resize(ch, 0.0);

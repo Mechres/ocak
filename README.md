@@ -66,7 +66,7 @@ VRAM footprint inside the 12 GB budget.
     from a valid prefix instead of falling back with empty caches.
   - `qwen4_hip_stage_ab.rs` accepts `OCAK_QWEN4_TEST_MAX_CTX`; new `qwen4_long_ab.rs` compares
     long-context HIP and Vulkan logits.
-- **Stage 3 follow-up (working tree)** — verify device argmax and batched verify graph:
+- `7ed3245` — **Stage 3 follow-up: verify device argmax and batched verify graph**:
   - `step_emb_dev` has a device-argmax mode; `run_verify_dev` keeps logits on the device when
     `want_logits=false` and downloads a single argmax word instead of the full vocabulary vector.
   - `run_verify_argmax_graph` runs all verify tokens sequentially in one cached hipGraph (one sync
@@ -75,6 +75,15 @@ VRAM footprint inside the 12 GB budget.
     `maxdiff 0.0000`.
   - Fallback path still uses `step_argmax` (device argmax) when the batched verify graph is not
     eligible.
+- **Stage 3D follow-up (working tree)** — batch HC fusions:
+  - `hc_reduce_batch_q8_f32` / `HipMoeOps::hc_reduce_batch_q8` fuses batched HC reduce with Q8
+    quantization of the sublayer input; `hc_mix_batch_dev` writes Q8 of `cur_batch` for the
+    following sublayer, so `gdn_batch_dev`, `attn_batch_dev` and `ffn_batch_dev` no longer launch
+    their own `quant_q8`.
+  - `hc_lo_batch_q8_f32` / `HipMoeOps::hc_lo_batch_q8` fuses the batched HC low-rank epilogue
+    (scale, SiLU head, inject tail) with Q8 quantization of the head.
+  - Unit tests `hip_hc_reduce_batch_q8_matches_unfused` and `hip_hc_lo_batch_q8_matches_unfused`
+    assert bitwise equality with the unfused kernel pairs.
 
 ## Current verification status
 
@@ -91,6 +100,8 @@ Verified sequentially on RX 6700 XT (run-to-run GPU variance applies):
 - `cargo test --release -p ocak-hip hip_moe_ops_match_cpu`: **pass** (includes IQ1_M grouped and
   indexed Q8 paths).
 - `cargo test --release -p ocak-hip hip_hc_reduce_q8_matches_unfused`: **pass**.
+- `cargo test --release -p ocak-hip hip_hc_reduce_batch_q8_matches_unfused`: **pass**.
+- `cargo test --release -p ocak-hip hip_hc_lo_batch_q8_matches_unfused`: **pass**.
 - `cargo test --release -p ocak-hip hip_deltanet_chunk_matches_step`: **pass**.
 - `cargo test --release -p ocak-hip hip_qwen4_indexer_and_sparse_attn_match_cpu`: **pass** (pooling
   incl. `pos_buf`, score, radix top-k, select-all, and sparse attention vs CPU).
@@ -100,6 +111,9 @@ Verified sequentially on RX 6700 XT (run-to-run GPU variance applies):
   **711.4 tok/s** audit (1.05 s); **626.3 tok/s** profiled (1.19 s, 1032.5 ms GPU profile total).
 - Profiled prefill highlights: `qmmg_iq3_s` **172.8 ms / 198 calls** (was 368.9 ms),
   `qmm_grouped_any` **absent** (0 calls; was 773.5 ms / 132 calls), `qmmg_iq2_s` 51.3 ms / 66 calls.
+  After the batch HC fusions, prefill `quant_q8` is **27.3 ms / 1916 calls** (was 35.6 ms / 2396);
+  isolated prefill audit 706.8 tok/s; 512/128 full bench 704.6–705.4 tok/s prefill, 42.6 tok/s decode
+  (one noisy run 33.9), MTP 74/74.
 - Placement: **26/40 VRAM layers (6928 MiB), 14 pinned GTT layers (4620 MiB), 0 on CPU**;
   staging `2 x 330 MiB (shared expert arena 660 MiB)`; audit inventory `gtt-expert` 45 tensors /
   4.93 GiB and no `cpu-expert` tensors.

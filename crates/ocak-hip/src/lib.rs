@@ -1304,6 +1304,119 @@ mod tests {
     }
 
     #[test]
+    fn hip_hc_reduce_batch_q8_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(43);
+        let (n, hc, batch) = (2048usize, 4usize, 3usize);
+        let xn: Vec<f32> = (0..batch * hc * n).map(|_| rng.f()).collect();
+        let gate: Vec<f32> = (0..batch * hc * n).map(|_| rng.f() * 3.0).collect();
+        let bxn = ctx.buffer_from_slice(&xn).unwrap();
+        let bg = ctx.buffer_from_slice(&gate).unwrap();
+        let bm1 = ctx.alloc_buffer(batch * n * 4).unwrap();
+        let bm2 = ctx.alloc_buffer(batch * n * 4).unwrap();
+        let bq1 = ctx.alloc_buffer(batch * n).unwrap();
+        let bq2 = ctx.alloc_buffer(batch * n).unwrap();
+        let bs1 = ctx.alloc_buffer(batch * n / 32 * 16).unwrap();
+        let bs2 = ctx.alloc_buffer(batch * n / 32 * 16).unwrap();
+        kernels
+            .hc_reduce_batch(&stream, &bxn, &bg, &bm1, n as u32, hc as u32, batch as u32)
+            .unwrap();
+        kernels
+            .quant_q8(&stream, &bm1, &bq1, &bs1, (batch * n / 32) as u32)
+            .unwrap();
+        moe.hc_reduce_batch_q8(
+            &stream,
+            &bxn,
+            &bg,
+            &bm2,
+            &bq2,
+            &bs2,
+            n as u32,
+            hc as u32,
+            batch as u32,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let (mut m1, mut m2) = (vec![0f32; batch * n], vec![0f32; batch * n]);
+        bm1.download(bytemuck::cast_slice_mut(&mut m1)).unwrap();
+        bm2.download(bytemuck::cast_slice_mut(&mut m2)).unwrap();
+        assert!(
+            m1.iter().zip(&m2).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "batched reduce output differs"
+        );
+        let (mut q1, mut q2) = (vec![0u8; batch * n], vec![0u8; batch * n]);
+        bq1.download(&mut q1).unwrap();
+        bq2.download(&mut q2).unwrap();
+        assert_eq!(q1, q2, "batched q8 data differs");
+        let (mut s1, mut s2) = (vec![0u8; batch * n / 32 * 16], vec![0u8; batch * n / 32 * 16]);
+        bs1.download(&mut s1).unwrap();
+        bs2.download(&mut s2).unwrap();
+        assert_eq!(s1, s2, "batched q8 scales differ");
+    }
+
+    #[test]
+    fn hip_hc_lo_batch_q8_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(47);
+        let (rows, hc, batch) = (260usize, 4usize, 3usize);
+        let head = rows - hc;
+        let li: Vec<f32> = (0..batch * rows).map(|_| rng.f()).collect();
+        let bli = ctx.buffer_from_slice(&li).unwrap();
+        let bi1 = ctx.alloc_buffer(batch * head * 4).unwrap();
+        let bi2 = ctx.alloc_buffer(batch * head * 4).unwrap();
+        let bj1 = ctx.alloc_buffer(batch * hc * 4).unwrap();
+        let bj2 = ctx.alloc_buffer(batch * hc * 4).unwrap();
+        let bq1 = ctx.alloc_buffer(batch * head).unwrap();
+        let bq2 = ctx.alloc_buffer(batch * head).unwrap();
+        let bs1 = ctx.alloc_buffer(batch * head / 32 * 16).unwrap();
+        let bs2 = ctx.alloc_buffer(batch * head / 32 * 16).unwrap();
+        kernels
+            .hc_lo(&stream, &bli, &bi1, &bj1, rows as u32, hc as u32, true, batch as u32)
+            .unwrap();
+        kernels
+            .quant_q8(&stream, &bi1, &bq1, &bs1, (batch * head / 32) as u32)
+            .unwrap();
+        moe.hc_lo_batch_q8(
+            &stream,
+            &bli,
+            &bi2,
+            &bj2,
+            &bq2,
+            &bs2,
+            rows as u32,
+            hc as u32,
+            true,
+            batch as u32,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let (mut i1, mut i2) = (vec![0f32; batch * head], vec![0f32; batch * head]);
+        bi1.download(bytemuck::cast_slice_mut(&mut i1)).unwrap();
+        bi2.download(bytemuck::cast_slice_mut(&mut i2)).unwrap();
+        assert!(i1.iter().zip(&i2).all(|(a, b)| a.to_bits() == b.to_bits()), "hc_lo output differs");
+        let (mut j1, mut j2) = (vec![0f32; batch * hc], vec![0f32; batch * hc]);
+        bj1.download(bytemuck::cast_slice_mut(&mut j1)).unwrap();
+        bj2.download(bytemuck::cast_slice_mut(&mut j2)).unwrap();
+        assert!(j1.iter().zip(&j2).all(|(a, b)| a.to_bits() == b.to_bits()), "hc_lo inject differs");
+        let (mut q1, mut q2) = (vec![0u8; batch * head], vec![0u8; batch * head]);
+        bq1.download(&mut q1).unwrap();
+        bq2.download(&mut q2).unwrap();
+        assert_eq!(q1, q2, "hc_lo q8 data differs");
+        let (mut s1, mut s2) = (vec![0u8; batch * head / 32 * 16], vec![0u8; batch * head / 32 * 16]);
+        bs1.download(&mut s1).unwrap();
+        bs2.download(&mut s2).unwrap();
+        assert_eq!(s1, s2, "hc_lo q8 scales differ");
+    }
+
+    #[test]
     fn hip_rms_norm_strided_matches_cpu() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let moe = HipMoeOps::compile(&ctx).unwrap();

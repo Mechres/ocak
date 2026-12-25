@@ -569,6 +569,97 @@ void hc_reduce_q8_f32(
     }
 }
 
+// Batched `hc_reduce_f32` + `quant_q8` fused: mixed[t][d] = mean_s(xn[t][s*n+d] * sigmoid(gate[t][s*n+d]))
+// and the contiguous Q8 form of mixed ([batch][n]) written to xq/xsc. Bit-identical to the two kernels.
+// Grid: (n.div_ceil(1024), batch, 1), Block: (256, 1, 1); n must be a multiple of 32.
+extern "C" __global__ __launch_bounds__(256)
+void hc_reduce_batch_q8_f32(
+    const float* __restrict__ xn,
+    const float* __restrict__ gate,
+    float* __restrict__ mixed,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n,
+    u32 hc,
+    u32 batch
+) {
+    u32 t = blockIdx.y;
+    if (t >= batch) return;
+    u32 gid = blockIdx.x * 256u + threadIdx.x;
+    u32 n_threads_row = n >> 2;
+    if (gid >= n_threads_row) return;
+    const float* xr = xn + (u64)t * hc * n;
+    const float* gr = gate + (u64)t * hc * n;
+    float* mr = mixed + (u64)t * n;
+    u32 d0 = gid * 4u;
+    float v[4];
+    for (u32 q = 0u; q < 4u; q++) {
+        u32 d = d0 + q;
+        float acc = 0.0f;
+        for (u32 s = 0u; s < hc; s++) {
+            float g = gr[s * n + d];
+            acc = __fmaf_rn(xr[s * n + d], 1.0f / (1.0f + __expf(-g)), acc);
+        }
+        v[q] = acc * (1.0f / (float)hc);
+        mr[d] = v[q];
+    }
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 8));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 8));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 8));
+    float dx = amax * (1.0f / 127.0f);
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    i32 q0 = min(127, max(-127, __float2int_rn(v[0] * inv)));
+    i32 q1 = min(127, max(-127, __float2int_rn(v[1] * inv)));
+    i32 q2 = min(127, max(-127, __float2int_rn(v[2] * inv)));
+    i32 q3 = min(127, max(-127, __float2int_rn(v[3] * inv)));
+    u32 gg = t * n_threads_row + gid;
+    xq[gg] = (u32)(q0 & 0xFF) | ((u32)(q1 & 0xFF) << 8)
+            | ((u32)(q2 & 0xFF) << 16) | ((u32)(q3 & 0xFF) << 24);
+    i32 s = q0 + q1 + q2 + q3;
+    u32 lane = gid & 7u;
+    i32 s0 = (lane < 4u) ? s : 0;
+    i32 s1 = (lane < 4u) ? 0 : s;
+    s0 += __shfl_xor(s0, 4, 8); s0 += __shfl_xor(s0, 2, 8); s0 += __shfl_xor(s0, 1, 8);
+    s1 += __shfl_xor(s1, 4, 8); s1 += __shfl_xor(s1, 2, 8); s1 += __shfl_xor(s1, 1, 8);
+    if (lane == 0u) {
+        xsc[gg >> 3] = { dx, dx * (float)s0, dx * (float)s1, 0.0f };
+    }
+}
+
+// Batched `hc_lo_f32` + Q8 of the head: scale by 1/hc, silu the head rows into `inp` and write
+// their contiguous Q8 form to xq/xsc, move the inject tail to `inj`. head = rows - (inject?hc:0)
+// must be a multiple of 32. Grid: (rows.div_ceil(256), batch, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hc_lo_batch_q8_f32(
+    const float* __restrict__ li,
+    float* __restrict__ inp,
+    float* __restrict__ inj,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 rows,
+    u32 hc,
+    u32 inject,
+    u32 batch
+) {
+    u32 t = blockIdx.y;
+    if (t >= batch) return;
+    u32 head = rows - (inject ? hc : 0u);
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= rows) return;
+    float inv = 1.0f / (float)hc;
+    const float* l = li + (u64)t * rows;
+    float v = l[i] * inv;
+    if (i < head) {
+        float sv = v / (1.0f + expf(-v));
+        inp[(u64)t * head + i] = sv;
+        u32 g = t * head + i;
+        warp_quant_q8_block(sv, i & 31u, g >> 5, xq, xsc);
+    } else {
+        inj[(u64)t * hc + (i - head)] = v;
+    }
+}
+
 // Indexed expert/head matvec across `count` slots (grid.x = m.div_ceil(4), grid.y = count, block = (32, 4, 1)).
 extern "C" __global__ __launch_bounds__(128)
 void qmv_id_any(
@@ -3882,6 +3973,8 @@ pub struct HipMoeOps {
     rms_norm_strided_f32: HipFunction,
     rms_norm_strided_q8_f32: HipFunction,
     hc_reduce_q8_f32: HipFunction,
+    hc_reduce_batch_q8_f32: HipFunction,
+    hc_lo_batch_q8_f32: HipFunction,
     idx_pool_f32: HipFunction,
     idx_score_f32: HipFunction,
     idx_topk_f32: HipFunction,
@@ -3967,6 +4060,8 @@ impl HipMoeOps {
             rms_norm_strided_f32: module.function("rms_norm_strided_f32")?,
             rms_norm_strided_q8_f32: module.function("rms_norm_strided_q8_f32")?,
             hc_reduce_q8_f32: module.function("hc_reduce_q8_f32")?,
+            hc_reduce_batch_q8_f32: module.function("hc_reduce_batch_q8_f32")?,
+            hc_lo_batch_q8_f32: module.function("hc_lo_batch_q8_f32")?,
             idx_pool_f32: module.function("idx_pool_f32")?,
             idx_score_f32: module.function("idx_score_f32")?,
             idx_topk_f32: module.function("idx_topk_f32")?,
@@ -4514,6 +4609,93 @@ impl HipMoeOps {
         ];
         let grid_x = (n / 32).div_ceil(32);
         unsafe { self.hc_reduce_q8_f32.launch(stream, (grid_x, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Batched hyper-connection reduce that also writes the contiguous Q8 form of `mixed` (bit-identical
+    /// to `hc_reduce_batch_f32` followed by `quant_q8`).
+    pub fn hc_reduce_batch_q8(
+        &self,
+        stream: &HipStream,
+        xn: &HipBuffer,
+        gate: &HipBuffer,
+        mixed: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        hc: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        if n == 0 || !n.is_multiple_of(32) || hc == 0 || batch == 0 {
+            return Err(HipError::InvalidArg(format!(
+                "hc_reduce_batch_q8 invalid geometry n={n} hc={hc} batch={batch}"
+            )));
+        }
+        let mut xp = xn.as_device_ptr();
+        let mut gp = gate.as_device_ptr();
+        let mut mp = mixed.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut b = batch;
+        let mut params: [*mut c_void; 8] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        let grid_x = (n >> 2).div_ceil(256);
+        unsafe { self.hc_reduce_batch_q8_f32.launch(stream, (grid_x, batch, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Batched hyper-connection low-rank epilogue that also writes the Q8 form of the silu head
+    /// (bit-identical to `hc_lo` followed by `quant_q8`). Requires head % 32 == 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_lo_batch_q8(
+        &self,
+        stream: &HipStream,
+        li: &HipBuffer,
+        inp: &HipBuffer,
+        inj: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        rows: u32,
+        hc: u32,
+        inject: bool,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let head = rows.checked_sub(if inject { hc } else { 0 }).unwrap_or(0);
+        if hc == 0 || batch == 0 || !head.is_multiple_of(32) {
+            return Err(HipError::InvalidArg(format!(
+                "hc_lo_batch_q8 invalid geometry rows={rows} hc={hc} inject={inject} batch={batch}"
+            )));
+        }
+        let mut lp = li.as_device_ptr();
+        let mut ip = inp.as_device_ptr();
+        let mut jp = inj.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut rw = rows;
+        let mut h = hc;
+        let mut ij = inject as u32;
+        let mut b = batch;
+        let mut params: [*mut c_void; 9] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut rw as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut ij as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        let grid_x = rows.div_ceil(256);
+        unsafe { self.hc_lo_batch_q8_f32.launch(stream, (grid_x, batch, 1), (256, 1, 1), 0, &mut params) }
     }
 
     /// Pool `n_blocks` blocks of `kpool` raw indexer keys into normalized/roped pooled keys, or (when
