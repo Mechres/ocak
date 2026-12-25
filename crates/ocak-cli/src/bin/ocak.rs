@@ -167,7 +167,7 @@ enum Cmd {
         #[arg(long, default_value = "The capital of France is")]
         prompt: String,
     },
-    /// Write down the speech in an audio file (WAV, MP3, FLAC, Ogg, M4A, WebM) with Whisper or Qwen3-ASR
+    /// Write down the speech in an audio file (WAV, MP3, FLAC, Ogg, M4A, WebM) with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR
     Asr {
         /// The audio file
         #[arg(value_name = "FILE", required_unless_present = "wav")]
