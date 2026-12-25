@@ -24,6 +24,8 @@ pub enum ToolDialect {
     /// Qwen4 and Nemotron 3: the QwenXml call layout, but tools, calls and results go through the model's own Jinja
     /// template (`tool_declare` + structured messages, results as `tool` turns).
     Qwen4,
+    /// ZAYA1.5: as `Qwen4`, between `<zyphra_tool_call>` tags.
+    Zyphra,
     /// MiniCPM5 MoE: `<function name="NAME"><param name="KEY">VALUE</param></function>` (with optional CDATA),
     /// tools declared and results returned through the model's own Jinja template.
     MiniCpm5,
@@ -44,6 +46,9 @@ pub enum ToolDialect {
     /// tools declared and results returned through the model's own Jinja template.
     Harmony,
 }
+
+const ZYPHRA_CALL_OPEN: &str = "<zyphra_tool_call>";
+const ZYPHRA_CALL_CLOSE: &str = "</zyphra_tool_call>";
 
 impl ToolDialect {
     pub fn for_family(fam: TemplateFamily) -> Self {
@@ -70,6 +75,8 @@ impl ToolDialect {
             Some(Self::Inkling)
         } else if t.contains(LFM_CALL_OPEN) && t.contains("List of tools: [") {
             Some(Self::Lfm)
+        } else if t.contains(ZYPHRA_CALL_OPEN) {
+            Some(Self::Zyphra)
         } else if t.contains("<param_key>") {
             Some(Self::Xing)
         } else if t.contains("<function name=") && t.contains("<param name=") {
@@ -94,6 +101,8 @@ impl ToolDialect {
             Self::Atem
         } else if arch == "gigachat4" {
             Self::Gcml
+        } else if arch == "zaya1" {
+            Self::Zyphra
         } else if arch == "gpt-oss" {
             Self::Harmony
         } else if matches!(arch, "spark2_5" | "flint") {
@@ -113,6 +122,7 @@ impl ToolDialect {
             Self::Atem => ATEM.open,
             Self::Gcml => GCML.open,
             Self::Lfm => LFM_CALL_OPEN,
+            Self::Zyphra => ZYPHRA_CALL_OPEN,
             _ => "<tool_call>",
         }
     }
@@ -248,6 +258,11 @@ impl ToolChoice {
                 Self::Named(n) => Some(format!("<tool_call>\n<function={}>\n", fenced_name(n))),
                 _ => None,
             },
+            ToolDialect::Zyphra => match self {
+                Self::Required => Some(format!("{ZYPHRA_CALL_OPEN}\n")),
+                Self::Named(n) => Some(format!("{ZYPHRA_CALL_OPEN}\n<function={}>\n", fenced_name(n))),
+                _ => None,
+            },
             ToolDialect::MiniCpm5 => match self {
                 Self::Required => Some("<function name=\"".to_string()),
                 Self::Named(n) => Some(format!("<function name=\"{}\">", fenced_name(n))),
@@ -320,6 +335,7 @@ pub fn forced_call_stop(dialect: ToolDialect, call_prefix: &str, user_stops: &[S
     let tag = match dialect {
         ToolDialect::Hermes | ToolDialect::QwenXml | ToolDialect::Qwen4 => "</tool_call>",
         ToolDialect::MiniCpm5 => "</function>",
+        ToolDialect::Zyphra => ZYPHRA_CALL_CLOSE,
         _ => return None,
     };
     (!call_prefix.is_empty() && !user_stops.iter().any(|s| s == tag)).then_some(tag)
@@ -379,6 +395,7 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
         | ToolDialect::Inkling
         | ToolDialect::Gemma4
         | ToolDialect::Qwen4
+        | ToolDialect::Zyphra
         | ToolDialect::MiniCpm5
         | ToolDialect::Atem
         | ToolDialect::Gcml
@@ -432,6 +449,7 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
         dialect,
         ToolDialect::Gemma4
             | ToolDialect::Qwen4
+            | ToolDialect::Zyphra
             | ToolDialect::MiniCpm5
             | ToolDialect::Atem
             | ToolDialect::Gcml
@@ -801,7 +819,7 @@ impl ToolCallGate {
                 // The Qwen XML parser also accepts a bare `<function=` block (models drop the wrapper), so streaming
                 // must stop there too or the call goes out as text before the parsed call.
                 let mut tags = vec![dialect.open_tag().to_string()];
-                if matches!(dialect, ToolDialect::QwenXml | ToolDialect::Qwen4) {
+                if matches!(dialect, ToolDialect::QwenXml | ToolDialect::Qwen4 | ToolDialect::Zyphra) {
                     tags.push("<function=".to_string());
                 }
                 ocak_engine::stop::StopFilter::new(&tags)
@@ -1926,6 +1944,12 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
         ToolDialect::Lfm => parse_lfm_text(text, id_prefix),
         ToolDialect::Inkling => parse_inkling_calls(text, id_prefix),
         ToolDialect::QwenXml | ToolDialect::Qwen4 => parse_qwen_xml_text(text, tools, id_prefix),
+        ToolDialect::Zyphra => {
+            let text = text
+                .replace(ZYPHRA_CALL_OPEN, "<tool_call>")
+                .replace(ZYPHRA_CALL_CLOSE, "</tool_call>");
+            parse_qwen_xml_text(&text, tools, id_prefix)
+        }
         ToolDialect::MiniCpm5 => parse_minicpm5_xml_text(text, tools, id_prefix),
         ToolDialect::Atem => parse_invoke_text(text, &ATEM, tools, id_prefix),
         ToolDialect::Gcml => parse_invoke_text(text, &GCML, tools, id_prefix),
@@ -2556,6 +2580,21 @@ mod tests {
             ToolDialect::from_template(Some("x <atem:function_calls> y")),
             Some(ToolDialect::Atem)
         );
+    }
+
+    #[test]
+    fn zyphra_calls() {
+        let text = "I will look.\n\n<zyphra_tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n\
+                    </zyphra_tool_call>\n";
+        assert_eq!(
+            ToolDialect::from_template(Some("..<zyphra_tool_call>..")),
+            Some(ToolDialect::Zyphra)
+        );
+        let (clean, calls) = parse_tool_calls(text, "call_", ToolDialect::Zyphra, &[]);
+        assert_eq!((clean.as_str(), calls.len()), ("I will look.", 1));
+        assert_eq!((calls[0].name.as_str(), &calls[0].arguments["command"]), ("bash", &json!("ls -la")));
+        let mut gate = ToolCallGate::new(true, ToolDialect::Zyphra);
+        assert_eq!(gate.push(text), "I will look.\n\n");
     }
 
     #[test]

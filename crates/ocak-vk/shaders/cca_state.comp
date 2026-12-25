@@ -1,0 +1,42 @@
+#version 460
+// Moves the state S of compressed convolutional attention (cca_mix.comp) past the tokens of a batch: the raw rows of the
+// last two. With `snap`, Z gets the state before and the rows of all tokens, to go back to one of them.
+// One invocation per value of a raw row.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer S { float s[]; };
+layout(set = 0, binding = 2) writeonly buffer Z { float z[]; };
+layout(push_constant) uniform PC {
+    uint nh;
+    uint hd;
+    uint k_base;
+    uint v_base;
+    uint row0;
+    uint n;      // tokens, without the canvas
+    uint canvas; // rows after the first one that are none
+    uint snap;
+} pc;
+
+float raw(int t, uint i) {
+    uint n = (pc.nh + 4u) * pc.hd;
+    if (t < 0) return s[uint(t + 2) * n + i];
+    uint row = pc.row0 + (t == 0 ? 0u : pc.canvas + uint(t));
+    uint q = pc.nh * pc.hd;
+    uint kv = 2u * pc.hd;
+    if (i < q) return x[row * q + i];
+    if (i < q + kv) return x[pc.k_base + row * kv + i - q];
+    return x[pc.v_base + row * kv + i - q - kv];
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n = (pc.nh + 4u) * pc.hd;
+    if (i >= n) return;
+    if (pc.snap != 0u) {
+        for (int t = -2; t < int(pc.n); ++t) z[uint(t + 2) * n + i] = raw(t, i);
+    }
+    float a = raw(int(pc.n) - 2, i);
+    float b = raw(int(pc.n) - 1, i);
+    s[i] = a;
+    s[n + i] = b;
+}

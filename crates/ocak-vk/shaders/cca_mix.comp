@@ -1,0 +1,141 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Queries, keys and values of compressed convolutional attention (ZAYA1). A raw row is q (nh heads), k and v (2 heads
+// each); X holds the q rows, then from k_base the k rows, from v_base the v rows, and O the results in the same places.
+// Row r follows row prev(r); rows -1 and -2 are the last two tokens of the state S (row -2 first).
+//   dw(r) = X[prev(r)] * w0 + X[r] * w1 + b               per channel of q and k
+//   y     = Wprev dw(prev(r)) + Wcur dw(r) + b2 + residual    per head
+//   out   = y / |y| * sqrt(hd) * temperature, rotated
+// The first value head is this row's, the second one the previous row's.
+// Workgroup x = head (q, k, then v), y = block of up to ROWS rows, which share the reads of the weights.
+#define ROWS 8u
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer S { float s[]; };
+// f32: conv [2 qk], conv bias [qk], grouped conv bias [qk], temperature [2], 0 [2]; then bf16: grouped conv
+// [2][heads][hd][hd]
+layout(set = 0, binding = 2) readonly buffer W { uvec4 w4[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint nh;
+    uint hd;
+    uint n_rot;
+    float theta;
+    uint k_base;
+    uint v_base;
+    uint row0;   // first row; rows before it belong to other sequences
+    uint pos;    // position of row0
+    uint n;      // rows
+    uint canvas; // rows 1 ..= canvas are a canvas: row canvas + 1 follows row 0 and has the position pos + 1
+} pc;
+// Outputs of the first convolution, values 0, 2, 4, 6 and 1, 3, 5, 7 of every 8.
+shared vec4 A[ROWS][2][32];
+shared vec4 B[ROWS][2][32];
+shared float Y[ROWS][256];
+shared float Sum[ROWS][4];
+
+float w(uint i) { return uintBitsToFloat(w4[i >> 2][i & 3u]); }
+vec4 even(uvec4 v) { return uintBitsToFloat(v << 16); }
+vec4 odd(uvec4 v) { return uintBitsToFloat(v & 0xffff0000u); }
+
+int prev(int r) { return (pc.canvas > 0u && r == int(pc.canvas) + 1) ? 0 : r - 1; }
+
+// Value i of head h of row r (relative to row0).
+float raw(int r, uint h, uint i) {
+    if (r < 0) return s[uint(r + 2) * (pc.nh + 4u) * pc.hd + h * pc.hd + i];
+    uint row = pc.row0 + uint(r);
+    if (h < pc.nh) return x[(row * pc.nh + h) * pc.hd + i];
+    if (h < pc.nh + 2u) return x[pc.k_base + (row * 2u + h - pc.nh) * pc.hd + i];
+    return x[pc.v_base + (row * 2u + h - pc.nh - 2u) * pc.hd + i];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint first = gl_WorkGroupID.y * ROWS;
+    uint nr = min(ROWS, pc.n - first);
+    uint hd = pc.hd;
+    if (h >= pc.nh + 2u) {
+        uint vh = h - pc.nh - 2u;
+        for (uint t = 0u; t < nr; ++t) {
+            int r = int(first + t);
+            uint at = pc.v_base + ((pc.row0 + uint(r)) * 2u + vh) * hd;
+            for (uint i = tid; i < hd; i += 128u) o[at + i] = raw(vh == 0u ? r : prev(r), h, i);
+        }
+        return;
+    }
+    uint qk = (pc.nh + 2u) * hd;
+    for (uint i = tid; i < hd; i += 128u) {
+        uint c = h * hd + i;
+        float w0 = w(2u * c);
+        float w1 = w(2u * c + 1u);
+        float b = w(2u * qk + c);
+        for (uint t = 0u; t < nr; ++t) {
+            int r = int(first + t);
+            int p1 = prev(r);
+            float x1 = raw(p1, h, i);
+            A[t][i & 1u][i >> 3][(i >> 1) & 3u] = raw(prev(p1), h, i) * w0 + x1 * w1 + b;
+            B[t][i & 1u][i >> 3][(i >> 1) & 3u] = x1 * w0 + raw(r, h, i) * w1 + b;
+        }
+    }
+    barrier();
+    uint rep = pc.nh / 2u;
+    uint bias = 3u * qk;
+    uint g0 = bias + qk + 4u + h * hd * hd / 2u;
+    uint g1 = g0 + qk * hd / 2u;
+    float sum[ROWS];
+    for (uint t = 0u; t < ROWS; ++t) sum[t] = 0.0;
+    for (uint i = tid; i < hd; i += 128u) {
+        float y[ROWS];
+        for (uint t = 0u; t < ROWS; ++t) y[t] = 0.0;
+        uint r0 = (g0 + i * hd / 2u) >> 2;
+        uint r1 = (g1 + i * hd / 2u) >> 2;
+        // Four loads at a time: they overlap, one by one each would wait for memory.
+        for (uint j = 0u; j < hd >> 3; j += 2u) {
+            uvec4 a0 = w4[r0 + j], a1 = w4[r0 + j + 1u], b0 = w4[r1 + j], b1 = w4[r1 + j + 1u];
+            for (uint t = 0u; t < nr; ++t) {
+                y[t] += dot(even(a0), A[t][0][j]) + dot(odd(a0), A[t][1][j]) + dot(even(a1), A[t][0][j + 1u]) + dot(odd(a1), A[t][1][j + 1u]);
+                y[t] += dot(even(b0), B[t][0][j]) + dot(odd(b0), B[t][1][j]) + dot(even(b1), B[t][0][j + 1u]) + dot(odd(b1), B[t][1][j + 1u]);
+            }
+        }
+        float b = w(bias + h * hd + i);
+        for (uint t = 0u; t < nr; ++t) {
+            int r = int(first + t);
+            float q;
+            if (h < pc.nh) {
+                q = raw(r, h, i) + raw(r, pc.nh + h / rep, i);
+            } else {
+                q = 0.0;
+                for (uint j = 0u; j < rep; ++j) q += raw(r, (h - pc.nh) * rep + j, i);
+                q = q / float(rep) + raw(r, h, i);
+            }
+            float v = y[t] + b + 0.5 * q;
+            Y[t][i] = v;
+            sum[t] += v * v;
+        }
+    }
+    for (uint t = 0u; t < nr; ++t) {
+        float s32 = subgroupClusteredAdd(sum[t], 32u);
+        if ((tid & 31u) == 0u) Sum[t][tid >> 5] = s32;
+    }
+    barrier();
+    float temp = sqrt(float(hd)) * (h < pc.nh ? 1.0 : w(bias + qk + h - pc.nh));
+    uint half_rot = pc.n_rot / 2u;
+    for (uint t = 0u; t < nr; ++t) {
+        uint r = first + t;
+        uint row = pc.row0 + r;
+        uint at = pc.pos + (r > pc.canvas ? r - pc.canvas : r);
+        uint base = h < pc.nh ? (row * pc.nh + h) * hd : pc.k_base + (row * 2u + h - pc.nh) * hd;
+        float s2 = Sum[t][0] + Sum[t][1] + Sum[t][2] + Sum[t][3];
+        float s1 = temp / max(sqrt(s2), 1e-6);
+        for (uint i = tid; i < hd; i += 128u) {
+            float v = Y[t][i];
+            if (i < pc.n_rot) {
+                uint f = i % half_rot;
+                float ang = float(at) * pow(pc.theta, -float(2u * f) / float(pc.n_rot));
+                v = i < half_rot ? v * cos(ang) - Y[t][i + half_rot] * sin(ang) : Y[t][i - half_rot] * sin(ang) + v * cos(ang);
+            }
+            o[base + i] = v * s1;
+        }
+    }
+}

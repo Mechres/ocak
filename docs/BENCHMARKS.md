@@ -4,7 +4,7 @@ Hardware: AMD Ryzen 5 5600, Radeon RX 6700 XT 12 GB (RDNA 2, `gfx1031`), 32 GB R
 Mesa RADV (Vulkan) and ROCm (HIP). Measured on 2026-12-24/25 (idle GPU, one model per process, median of three runs after a
 warm-up run) at commit `09c09ab` (Vulkan) and `09ed683` (HIP). Exceptions: rows marked 2026-12-14 are from commit
 `a1b0e4b`, and Flint, SenseNova Loop, GigaChat 4, Raon-1, Relic-Y2K and LFM2.5-24B were measured once,
-earlier on 2026-12-24. Command:
+earlier on 2026-12-24, and ZAYA1.5 on 2026-12-25. Command:
 
 ```bash
 ocak bench --prompt-tokens 512 --decode-tokens 64 [--backend hip]
@@ -21,6 +21,7 @@ differences under ~5% as run-to-run clock/thermal noise.
 | :--- | :--- | ---: | ---: | ---: | :---: |
 | **Qwen4-35B-A3B UD-IQ4_XS** (experts in VRAM + host) | `qwen4exp` (MoE) | 29.84 GiB | **892** | **101** | 100% |
 | Bienenelfe Mini 12B Q4_K_M | `bienenelfe1` (MoE) | 7.45 GiB | 6341 | 183 | |
+| ZAYA1.5-8B-Diffusion Q4_K_M | `zaya1` (MoE) | 5.23 GiB | 5570 | 183 | |
 | Gemma 3 1B Q4_K_M (2026-12-14) | `gemma3` | 0.75 GiB | 5374 | 261 | |
 | Qwen3-ASR-1.7B Q8_0 | `qwen3vl` | 2.02 GiB | 5058 | 166 | |
 | LFM3-1.7B-AD Q6_K | `lfm3` | 1.48 GiB | 4959 | 195 | |

@@ -419,6 +419,14 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("dory2")
     },
     ArchSpec {
+        // Zyphra ZAYA1 / ZAYA1.5 (8B, 760M active): attention over convolved queries and keys, one expert per token,
+        // and draft heads in ZAYA1.5-8B-Diffusion (`zaya_exec.rs`).
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("zaya1")
+    },
+    ArchSpec {
         // GigaChat 4 (37B, 4B active) and Raon-1 mini (29B, 4B active): gated delta attention, multi-head latent
         // attention and routed experts (`delta_mla_exec.rs`).
         moe: MoeStyle::Custom,

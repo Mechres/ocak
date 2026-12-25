@@ -940,7 +940,13 @@ pub fn resolve_template(
     // Nemotron 3 (`truncate_history_thinking`): ChatML-shaped too, but its generation prompt opens `<think>\n` (or an
     // empty `<think></think>` without thinking), it always renders a system turn, and tools use its own XML layout.
     // Relic-Y2K (`xml_enc`): lists its tools as XML instead of JSON, and has no switch for thinking.
-    const OWN: [&str; 3] = ["Reasoning effort is set to", "truncate_history_thinking", "macro xml_enc("];
+    // ZAYA1.5 (`<zyphra_tool_call>`): always a system turn, and tools in an XML layout of its own.
+    const OWN: [&str; 4] = [
+        "Reasoning effort is set to",
+        "truncate_history_thinking",
+        "macro xml_enc(",
+        "<zyphra_tool_call>",
+    ];
     let own_template = chat_template.is_some_and(|t| OWN.iter().any(|m| t.contains(m)));
     if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
         return (fam, None);

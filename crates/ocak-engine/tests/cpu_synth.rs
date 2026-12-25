@@ -1806,6 +1806,167 @@ fn dory2_bad_metadata_is_refused() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A small ZAYA1 with draft heads: 3 layers, 4 query heads of 32, 4 experts. `conv_kernel` is the one in the metadata.
+fn build_zaya(path: &std::path::Path, conv_kernel: u32) {
+    let mut r = Rng(0x5A59_4131_1122_3344);
+    let mut ts = Vec::new();
+    let mut mat = |name: String, dims: &[usize], scale: f32| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| r.next() * scale).collect(),
+            rotate: false,
+        });
+    };
+    let [nh, hd, exps, ff, nr] = [4usize, 32, 4, 64, 32];
+    let qk = (nh + 2) * hd;
+    mat("token_embd.weight".into(), &[E, V], 1.0);
+    for n in ["output_norm.weight", "res_scale_in.weight", "res_scale_in.bias"] {
+        mat(n.into(), &[E], 1.0);
+    }
+    mat("tidar_output.weight".into(), &[E, V], 1.0);
+    for n in ["dspark_markov_w1.weight", "dspark_markov_w2.weight"] {
+        mat(n.into(), &[32, V], 0.5);
+    }
+    for l in 0..3 {
+        let mut m = |s: &str, dims: &[usize]| mat(format!("blk.{l}.{s}"), dims, 1.0);
+        for n in [
+            "attn_norm",
+            "ffn_norm",
+            "attn_res_scale_hs",
+            "attn_resid_scale",
+            "ffn_res_scale_hs",
+            "ffn_resid_scale",
+        ] {
+            m(&format!("{n}.weight"), &[E]);
+        }
+        m("attn_resid_scale.bias", &[E]);
+        m("ffn_resid_scale.bias", &[E]);
+        m("attn_q.weight", &[E, nh * hd]);
+        m("attn_k.weight", &[E, 2 * hd]);
+        m("attn_v.weight", &[E, 2 * hd]);
+        m("attn_output.weight", &[nh * hd, E]);
+        m("ssm_conv1d.weight", &[2, qk]);
+        m("ssm_conv1d.bias", &[qk]);
+        m("cca_conv_grp.weight", &[hd, hd, nh + 2, 2]);
+        m("cca_conv_grp.bias", &[qk]);
+        m("cca_temp.weight", &[2]);
+        m("ffn_gate_inp.weight", &[E, nr]);
+        if l > 0 {
+            m("ffn_router_eda.weight", &[nr]);
+        }
+        m("ffn_router_norm.weight", &[nr]);
+        for n in ["ffn_router_fc1", "ffn_router_fc2"] {
+            m(&format!("{n}.weight"), &[nr, nr]);
+            m(&format!("{n}.bias"), &[nr]);
+        }
+        m("ffn_gate_inp.bias", &[nr]);
+        m("ffn_router_out.weight", &[nr, exps + 1]);
+        m("exp_probs_b.bias", &[exps + 1]);
+        m("ffn_gate_up_exps.weight", &[E, 2 * ff, exps]);
+        m("ffn_down_exps.weight", &[ff, E, exps]);
+    }
+    let mut kvs = vec![
+        Kv::Str("general.architecture", "zaya1".into()),
+        Kv::F32("zaya1.attention.layer_norm_rms_epsilon", 1e-5),
+        Kv::F32("zaya1.rope.freq_base", 10000.0),
+    ];
+    for (k, v) in [
+        ("zaya1.block_count", 3),
+        ("zaya1.context_length", 256),
+        ("zaya1.embedding_length", E as u32),
+        ("zaya1.attention.head_count", nh as u32),
+        ("zaya1.attention.head_count_kv", 2),
+        ("zaya1.attention.key_length", hd as u32),
+        ("zaya1.attention.value_length", hd as u32),
+        ("zaya1.rope.dimension_count", hd as u32 / 2),
+        ("zaya1.expert_count", exps as u32),
+        ("zaya1.expert_used_count", 1),
+        ("zaya1.expert_feed_forward_length", ff as u32),
+        ("zaya1.ssm.conv_kernel", conv_kernel),
+        ("zaya1.router_hidden_size", nr as u32),
+    ] {
+        kvs.push(Kv::U32(k, v));
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+/// The Vulkan executor gives the CPU's logits and drafts: token by token, in batches, after a rejected draft, and next to
+/// a canvas, which must not change the tokens around it.
+#[test]
+fn zaya_cpu_and_vk_match() {
+    use ocak_engine::zaya_exec::ZayaCpuExec;
+    let path = std::env::temp_dir().join(format!("ocak-zaya-synth-{}.gguf", std::process::id()));
+    build_zaya(&path, 2);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let toks = tokens();
+    let n = toks.len();
+    let out = |logits| Out { logits, hidden: false };
+    let mut cpu = ZayaCpuExec::with_drafts(g.clone(), 64, true).unwrap();
+    for (i, &t) in toks.iter().enumerate() {
+        cpu.forward(t, i, &PT, out(true)).unwrap();
+    }
+    let want = cpu.logits().to_vec();
+    assert!(want.iter().all(|v| v.is_finite()));
+
+    // Prefix, drafts, a verification with a canvas of which only the first two tokens stay, the rest of the prompt.
+    let k = 6;
+    let wrong: Vec<u32> = toks[k..k + 2].iter().copied().chain([toks[1], toks[2]]).collect();
+    let run = |e: &mut dyn Executor| {
+        e.reset_recurrent().unwrap();
+        e.forward_batch(&toks[..k], 0, &PT, out(false)).unwrap();
+        let first = e.self_draft(toks[k], k, 4).unwrap();
+        let (rows, _) = e.forward_verify_logits(&wrong, k, &PT).unwrap().unwrap();
+        e.restore_recurrent_to(1).unwrap();
+        let next = e.self_draft(toks[k + 2], k + 2, 4).unwrap();
+        e.forward_batch(&toks[k + 2..], k + 2, &PT, out(true)).unwrap();
+        (first, next, rows, e.logits().to_vec())
+    };
+    let c = run(&mut cpu);
+    assert_eq!((c.0.len(), c.1.len()), (4, 4));
+    assert_logits_match("zaya CPU after a rejected draft", &want, &c.3);
+
+    #[cfg(feature = "vulkan")]
+    if ocak_vk::VkContext::new().is_ok() {
+        let mut vk = ocak_engine::zaya_vk::ZayaVkExec::with_drafts(g.clone(), 64, true).unwrap();
+        for (i, &t) in toks.iter().enumerate() {
+            vk.forward(t, i, &PT, out(true)).unwrap();
+        }
+        assert_logits_match("zaya VK per token vs CPU", &want, vk.logits());
+        vk.reset_recurrent().unwrap();
+        vk.forward_batch(&toks, 0, &PT, out(true)).unwrap();
+        assert_logits_match("zaya VK batched vs CPU", &want, vk.logits());
+        let v = run(&mut vk);
+        assert_eq!((&c.0, &c.1), (&v.0, &v.1), "drafts");
+        for (c, v) in c.2.iter().zip(&v.2) {
+            assert_logits_match("zaya VK verify vs CPU", c, v);
+        }
+        assert_logits_match("zaya VK after a rejected draft", &want, &v.3);
+        // The state exported right after a rejected draft is the one before it.
+        vk.reset_recurrent().unwrap();
+        vk.forward_batch(&toks[..k], 0, &PT, out(false)).unwrap();
+        vk.forward_verify_argmax(&wrong, k, &PT).unwrap().unwrap();
+        vk.restore_recurrent_to(1).unwrap();
+        let state = vk.export_linear_state().unwrap().unwrap();
+        vk.forward_batch(&toks[..4], k + 2, &PT, out(true)).unwrap();
+        assert!(!vk.import_linear_state(&state[1..]).unwrap());
+        assert!(vk.import_linear_state(&state).unwrap());
+        vk.forward_batch(&toks[k + 2..n], k + 2, &PT, out(true)).unwrap();
+        assert_logits_match("zaya VK resumed", &want, vk.logits());
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn zaya_bad_metadata_is_refused() {
+    let path = std::env::temp_dir().join(format!("ocak-zaya-bad-{}.gguf", std::process::id()));
+    build_zaya(&path, 3);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    assert!(ocak_engine::zaya_exec::ZayaCpuExec::new(g, 64).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
 /// GigaChat 4 (`gigachat4`) or Raon-1 mini (`raon1`), one dense layer and two with experts, the second one MLA. `heads` is
 /// the head count in the metadata.
 fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {

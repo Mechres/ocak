@@ -238,6 +238,16 @@ Decided against, or not possible here, with the reason:
   Checked against llama.cpp PR #32766 (CPU, Q4_K_M) with `depth-probe`: KL 0.002-0.006 and nearly the same loss at 3 to 6000
   tokens (BF16: 0.0002-0.0006, all top-1 equal), Vulkan against our CPU 0.0006-0.0011. Drafting with one loop (NVIDIA's self-speculation) is not implemented: a
   one-loop token costs 9 ms of the 21 ms of a four-loop one on an RX 6700 XT, which leaves next to nothing to win.
+- **ZAYA1 (`zaya1`)**: `zaya_exec.rs` (configuration, draft heads, CPU reference) and `zaya_vk.rs`. The state of a layer
+  is the raw q, k, v rows of the last two tokens. Checked against llama.cpp (CPU, Q4_K_M) with `depth-probe`, 32 tokens at
+  30, 1000 and 6000: median KL 0.008 on Vulkan and 0.012 on the CPU, mean 0.01-0.05. The router reacts to rounding: another
+  prefill chunk gives a mean of 0.02 against ourselves. A canvas (mask rows for drafting) shares a pass with the verified
+  tokens: its keys and values take the KV positions after the first token, its rows attend, then the verified tokens
+  overwrite them, so no attention kernel had to change (`Executor::self_draft`). Drafts and their logits match the CPU in
+  `zaya_cpu_and_vk_match`. Why drafting loses on an RX 6700 XT: 18 to 24 rows pick about 12 different experts per layer,
+  which is mostly reading weights; a pass takes 32 ms with 7 drafts, a plain step 5.2 ms. In one shader a workgroup reads
+  only about 7 KB/us, so small matrices belong in the ordinary matmul kernels (the router as one shader took 46 us, as
+  five dispatches 15).
 - **GigaChat 4 (`gigachat4`)** and **Raon-1 (`raon1`)**: `delta_mla_exec.rs` (configuration, CPU reference) and
   `delta_mla_vk.rs`: DeltaNet layers (`gdp_step_kh`; `gdp_step_vd` with Raon's decay per channel and write gate) and MLA
   layers on `mla_attn` / `mla_mha_prefill`. `helmert_streams` mixes Raon's four residual streams, `gated_norm` is

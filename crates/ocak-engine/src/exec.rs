@@ -36,7 +36,7 @@ impl EngineError {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Out {
     pub logits: bool,
     pub hidden: bool,
@@ -217,6 +217,15 @@ pub trait Executor: Send {
         } else {
             Err(EngineError::Unsupported("multi-token rollback".into()))
         }
+    }
+    /// Most tokens the model drafts for itself per step (`self_draft`); 0 for models that do not.
+    fn self_drafts(&self) -> usize {
+        0
+    }
+    /// Up to `n` tokens the model expects after `token` at `pos`, everything before `pos` being evaluated. The next
+    /// `forward_verify_*` also prepares the drafts of the step after it.
+    fn self_draft(&mut self, _token: u32, _pos: usize, _n: usize) -> Result<Vec<u32>, EngineError> {
+        Ok(Vec::new())
     }
     /// Runs a continuous multi-slot decode batch across independent sequences (each with its own `pos` and `page_table`),
     /// returning one logits vector per slot when supported.

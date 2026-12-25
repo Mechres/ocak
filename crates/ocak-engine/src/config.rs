@@ -923,6 +923,8 @@ impl ModelConfig {
                                 .map(|t| t.ne[1] as usize)
                                 .max()
                         })
+                        // Only routed experts (ZAYA1).
+                        .or_else(|| g.arch_u64("expert_feed_forward_length").map(|v| v as usize))
                         .ok_or(e)?,
                 },
             },

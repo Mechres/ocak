@@ -326,6 +326,8 @@ pub struct NativeEngine {
     prompt_lookup: bool,
     /// Which prompt-lookup drafts are worth a verify on this model.
     lookup_gate: LookupGate,
+    /// Times the drafts of a model that drafts for itself (`Executor::self_draft`).
+    self_gate: crate::draft_gate::DraftGate,
     /// Drafted tokens per verify whose state is reserved (speculative decoding limit).
     verify_cap: usize,
     max_ctx: usize,
@@ -469,6 +471,19 @@ impl NativeEngine {
                     Err(e) => return Err(e),
                 },
                 _ => Box::new(crate::dory2_exec::Dory2CpuExec::new(Arc::clone(&g), max_ctx)?),
+            }
+        } else if cfg.arch == "zaya1" {
+            match opts.backend {
+                #[cfg(feature = "vulkan")]
+                BackendKind::Vulkan => match crate::zaya_vk::ZayaVkExec::new(Arc::clone(&g), max_ctx) {
+                    Ok(e) => Box::new(e),
+                    Err(EngineError::Unsupported(why)) => {
+                        eprintln!("ocak: {why}; using the CPU executor");
+                        Box::new(crate::zaya_exec::ZayaCpuExec::new(Arc::clone(&g), max_ctx)?)
+                    }
+                    Err(e) => return Err(e),
+                },
+                _ => Box::new(crate::zaya_exec::ZayaCpuExec::new(Arc::clone(&g), max_ctx)?),
             }
         } else if crate::delta_mla_exec::is_delta_mla(&cfg.arch) {
             match opts.backend {
@@ -629,6 +644,7 @@ impl NativeEngine {
         }
         // Reserve the speculative-verify state now (see `Executor::reserve_verify_state`).
         let mut verify_cap = 0usize;
+        draft_cap = draft_cap.max(exec.self_drafts());
         if mtp.is_some() {
             // Reserve only the configured draft count (same default/clamp as `n_drafts` in generate
             // and `mtp_hip_verify_bytes`); a hardcoded 3 allocated an extra recurrent snapshot.
@@ -715,6 +731,7 @@ impl NativeEngine {
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
             lookup_gate: LookupGate::default(),
+            self_gate: Default::default(),
             draft,
             #[cfg(feature = "vulkan")]
             dflash,
@@ -1322,7 +1339,7 @@ impl NativeEngine {
             && !self.native_mtp
             && !self.hybrid_pending
             && (self.cfg.is_hybrid || self.draft.is_some())
-            && (self.solo_mtp_ok(req, false) || self.draft.is_some() || self.prompt_lookup)
+            && (self.solo_mtp_ok(req, false) || self.draft.is_some() || self.prompt_lookup || self.exec.self_drafts() > 0)
             && self.verify_cap > 0
             && !slot.done
             && slot.pager_epoch == self.pager_epoch
@@ -1882,11 +1899,15 @@ impl NativeEngine {
             && !req.json_mode
             && req.thinking.is_none()
             && req.logprobs.is_none()
-            && (self.prompt_lookup || use_draft || use_dflash)
+            && (self.prompt_lookup || use_draft || use_dflash || self.exec.self_drafts() > 0)
             && self.verify_cap > 0;
+        let mut use_self = self.exec.self_drafts() > 0;
+        // Drafts also where plain steps are faster (to compare the two).
+        let self_always = std::env::var("OCAK_ZAYA_DRAFT").is_ok_and(|v| v == "always");
         let lookup_cap = self.draft_cap.min(self.verify_cap);
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
         self.lookup_gate.new_turn();
+        self.self_gate.new_turn();
         let mut lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
@@ -2068,8 +2089,10 @@ impl NativeEngine {
             let dflash_now = use_dflash && self.dflash.as_ref().is_some_and(|d| d.gate.draft_now());
             #[cfg(not(feature = "vulkan"))]
             let dflash_now = false;
-            let lookup_now = use_lookup && !use_mtp && (self.prompt_lookup || use_draft || dflash_now) && {
-                if dflash_now {
+            let self_now = use_self && (self_always || self.self_gate.draft_now());
+            let drafter_now = dflash_now || self_now;
+            let lookup_now = use_lookup && !use_mtp && (self.prompt_lookup || use_draft || drafter_now) && {
+                if drafter_now {
                     true
                 } else if lk_cool > 0 {
                     lk_cool -= 1;
@@ -2084,7 +2107,7 @@ impl NativeEngine {
                 let mut drafts: Vec<u32> = Vec::with_capacity(nd);
                 let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
                 if lookup_now {
-                    let eff_cap = if !dflash_now && !use_draft { lk_k } else { lookup_cap };
+                    let eff_cap = if !drafter_now && !use_draft { lk_k } else { lookup_cap };
                     let k = eff_cap
                         .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
                         .min(self.max_ctx.saturating_sub(tokens.len() + 1));
@@ -2111,7 +2134,16 @@ impl NativeEngine {
                             }
                         }
                     }
-                    if !dflash_now {
+                    if self_now {
+                        match self.exec.self_draft(next_tok, pos, k) {
+                            Ok(d) => drafts = d,
+                            Err(e) => {
+                                eprintln!("ocak: drafting failed ({e}); disabling for this turn");
+                                use_self = false;
+                            }
+                        }
+                    }
+                    if !drafter_now {
                         drafts = match self.draft.as_mut() {
                             Some(d) => d.draft_tokens(&tokens, k),
                             None => match lookup_draft(&tokens, k) {
@@ -2249,7 +2281,7 @@ impl NativeEngine {
                             }
                             if lookup_now {
                                 lk_total_accepted += acc;
-                                if !dflash_now {
+                                if !drafter_now {
                                     if acc == 0 {
                                         // A rejected proposal turned a fast decode step into a verify
                                         // step: back off exponentially (4..32 steps) while they keep missing.
@@ -2294,6 +2326,14 @@ impl NativeEngine {
                                     }
                                 }
                             }
+                            if use_self {
+                                let secs = t_step.elapsed().as_secs_f64();
+                                if self_now {
+                                    self.self_gate.drafted_step(secs, acc + 1);
+                                } else {
+                                    self.self_gate.plain_step(secs, acc + 1);
+                                }
+                            }
                             if acc >= 1 && acc < nd {
                                 chain_ema *= 0.9; // a chained draft after an accepted one was rejected
                             }
@@ -2315,7 +2355,7 @@ impl NativeEngine {
                                 logits_buf.copy_from_slice(&ls[nd]);
                             }
                             hidden_buf = hs[acc].clone();
-                            if lookup_now && !dflash_now && !use_draft {
+                            if lookup_now && !drafter_now && !use_draft {
                                 self.lookup_gate.drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
                             }
                             continue;
@@ -2535,6 +2575,7 @@ impl NativeEngine {
                     eval_len = pos + 1;
                     forced_tok = Some(tok);
                     self.lookup_gate.plain_step(t_step.elapsed().as_secs_f64());
+                    self.self_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
                     #[cfg(feature = "vulkan")]
                     if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
                         df.gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
@@ -2557,6 +2598,7 @@ impl NativeEngine {
             eval_len = pos + 1;
             logits_buf.copy_from_slice(self.exec.logits());
             self.lookup_gate.plain_step(t_step.elapsed().as_secs_f64());
+            self.self_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
             #[cfg(feature = "vulkan")]
             if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
                 df.gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
@@ -4299,7 +4341,7 @@ fn linear_snap_min() -> usize {
 /// Linear-state executors that keep the state taken at the start of the prompt's final turn (`linear_snap_point`,
 /// `turn_marker`): the next chat turn re-renders the generation header, not the text before.
 fn turn_snap_arch(arch: &str) -> bool {
-    arch == "qwen4exp" || arch.starts_with("nemotron_h") || arch == "dory2" || crate::delta_mla_exec::is_delta_mla(arch)
+    arch == "qwen4exp" || arch.starts_with("nemotron_h") || matches!(arch, "dory2" | "zaya1") || crate::delta_mla_exec::is_delta_mla(arch)
 }
 
 /// The token that ends the part of a prompt its next turn repeats.
@@ -4314,7 +4356,7 @@ fn turn_marker(arch: &str) -> &'static str {
 /// Models whose slots keep their sequence for the next turn as the single-request path does (parked in host memory with
 /// its turn-start or end-of-prompt snapshot). Qwen4 does so only for a request that came from there: see `slot_prefix_enabled`.
 fn slot_turn_snap(arch: &str) -> bool {
-    arch.starts_with("nemotron_h") || arch == "nemochonk" || arch == "dory2" || crate::delta_mla_exec::is_delta_mla(arch)
+    arch.starts_with("nemotron_h") || matches!(arch, "nemochonk" | "dory2" | "zaya1") || crate::delta_mla_exec::is_delta_mla(arch)
 }
 
 /// Linear-state executors that keep the state at the end of the prompt: Inkling, and NemoChonk, whose `[INST] .. [/INST]`
@@ -5204,11 +5246,15 @@ fn plan_memory_with(
     } else if cfg.arch.starts_with("nemotron_h") {
         // The executor keeps its own KV for the few attention layers.
         0
-    } else if cfg.arch == "dory2" {
-        // One KV per attention layer and loop, in buffers of their own. The CPU executor grows its KV as needed.
+    } else if matches!(cfg.arch.as_str(), "dory2" | "zaya1") {
+        // One KV per attention layer (and loop), in buffers of their own. The CPU executor grows its KV as needed.
         #[cfg(feature = "vulkan")]
         let page = if matches!(backend, BackendKind::Vulkan) {
-            let (all, largest) = crate::dory2_vk::kv_page_bytes(g)?;
+            let (all, largest) = if cfg.arch == "zaya1" {
+                crate::zaya_vk::kv_page_bytes(g)?
+            } else {
+                crate::dory2_vk::kv_page_bytes(g)?
+            };
             vk_buffer_page_bytes = Some(largest);
             all
         } else {
@@ -5368,6 +5414,8 @@ fn plan_memory_with(
         "nemochonk-kv"
     } else if cfg.arch == "dory2" {
         "dory2-kv"
+    } else if cfg.arch == "zaya1" {
+        "zaya1-kv"
     } else if cfg.arch.starts_with("nemotron_h") {
         "nemotron-h-kv"
     } else if cfg.arch == "inkling2_loop" {
