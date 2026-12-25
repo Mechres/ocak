@@ -514,6 +514,184 @@ mod tests {
     }
 
     #[test]
+    fn hip_qmv1_q8_0_subwarp_matches_generic() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(7331);
+        for (k, m) in [(256usize, 8192usize), (512, 2048)] {
+            let w = rand_weights(GgmlType::Q8_0, k, m, &mut rng);
+            let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
+            let bw = ctx.buffer_from_slice(&w).unwrap();
+            let bx = ctx.buffer_from_slice(&x).unwrap();
+            let bxq = ctx.alloc_buffer(k).unwrap();
+            let bxsc = ctx.alloc_buffer((k / 32) * 16).unwrap();
+            let y_ref = ctx.alloc_buffer(m * 4).unwrap();
+            let y_sw = ctx.alloc_buffer(m * 4).unwrap();
+            kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (k / 32) as u32).unwrap();
+            kernels
+                .qmv(HipWType::Q8_0, &stream, &bw, &bx, &bxq, &bxsc, &y_ref, k as u32, m as u32, 1)
+                .unwrap();
+            let handled = moe
+                .qmv1_q8_0_subwarp(&stream, &bw, &bxq, &bxsc, &y_sw, k as u32, m as u32, HipWType::Q8_0.row_bytes(k as u32))
+                .unwrap();
+            assert!(handled, "k={k} should use the subwarp kernel");
+            stream.synchronize().unwrap();
+            let (mut a, mut b) = (vec![0f32; m], vec![0f32; m]);
+            y_ref.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+            y_sw.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+            for i in 0..m {
+                assert_eq!(
+                    a[i].to_bits(),
+                    b[i].to_bits(),
+                    "k={k} m={m} row {i}: generic {} subwarp {}",
+                    a[i],
+                    b[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hip_qwen4_ffn_prep_matches_generic() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(8117);
+        let (k, mr, mg, mu) = (2048usize, 256usize, 512usize, 512usize);
+        let wr = rand_weights(GgmlType::F32, k, mr, &mut rng);
+        let wg = rand_weights(GgmlType::Q8_0, k, mg, &mut rng);
+        let wu = rand_weights(GgmlType::Q8_0, k, mu, &mut rng);
+        let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
+        let bwr = ctx.buffer_from_slice(&wr).unwrap();
+        let bwg = ctx.buffer_from_slice(&wg).unwrap();
+        let bwu = ctx.buffer_from_slice(&wu).unwrap();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let bxq = ctx.alloc_buffer(k).unwrap();
+        let bxsc = ctx.alloc_buffer((k / 32) * 16).unwrap();
+        let (yr_ref, yg_ref, yu_ref) = (
+            ctx.alloc_buffer(mr * 4).unwrap(),
+            ctx.alloc_buffer(mg * 4).unwrap(),
+            ctx.alloc_buffer(mu * 4).unwrap(),
+        );
+        let (yr_sw, yg_sw, yu_sw) = (
+            ctx.alloc_buffer(mr * 4).unwrap(),
+            ctx.alloc_buffer(mg * 4).unwrap(),
+            ctx.alloc_buffer(mu * 4).unwrap(),
+        );
+        kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (k / 32) as u32).unwrap();
+        kernels
+            .qmv(HipWType::F32, &stream, &bwr, &bx, &bxq, &bxsc, &yr_ref, k as u32, mr as u32, 1)
+            .unwrap();
+        kernels
+            .qmv(HipWType::Q8_0, &stream, &bwg, &bx, &bxq, &bxsc, &yg_ref, k as u32, mg as u32, 1)
+            .unwrap();
+        kernels
+            .qmv(HipWType::Q8_0, &stream, &bwu, &bx, &bxq, &bxsc, &yu_ref, k as u32, mu as u32, 1)
+            .unwrap();
+        let handled = moe
+            .qwen4_ffn_prep(
+                &stream,
+                &bwr,
+                &bx,
+                &yr_sw,
+                mr as u32,
+                &bwg,
+                &bwu,
+                &bxq,
+                &bxsc,
+                &yg_sw,
+                &yu_sw,
+                k as u32,
+                mg as u32,
+                mu as u32,
+                HipWType::Q8_0.row_bytes(k as u32),
+            )
+            .unwrap();
+        assert!(handled);
+        stream.synchronize().unwrap();
+        for (label, a, b, len) in [
+            ("router", &yr_ref, &yr_sw, mr),
+            ("gate", &yg_ref, &yg_sw, mg),
+            ("up", &yu_ref, &yu_sw, mu),
+        ] {
+            let (mut va, mut vb) = (vec![0f32; len], vec![0f32; len]);
+            a.download(bytemuck::cast_slice_mut(&mut va)).unwrap();
+            b.download(bytemuck::cast_slice_mut(&mut vb)).unwrap();
+            for i in 0..len {
+                assert_eq!(
+                    va[i].to_bits(),
+                    vb[i].to_bits(),
+                    "{label}[{i}]: generic {} fused {}",
+                    va[i],
+                    vb[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hip_qwen4_sh_down_dotsig_matches_generic() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(9257);
+        let (k, m, ne) = (512usize, 2048usize, 2048usize);
+        let wd = rand_weights(GgmlType::Q8_0, k, m, &mut rng);
+        let x: Vec<f32> = (0..k).map(|_| rng.f()).collect();
+        let dot_x: Vec<f32> = (0..ne).map(|_| rng.f()).collect();
+        let dot_w: Vec<f32> = (0..ne).map(|_| rng.f()).collect();
+        let bwd = ctx.buffer_from_slice(&wd).unwrap();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let bxq = ctx.alloc_buffer(k).unwrap();
+        let bxsc = ctx.alloc_buffer((k / 32) * 16).unwrap();
+        let bdx = ctx.buffer_from_slice(&dot_x).unwrap();
+        let bdw = ctx.buffer_from_slice(&dot_w).unwrap();
+        let y_ref = ctx.alloc_buffer(m * 4).unwrap();
+        let y_sw = ctx.alloc_buffer(m * 4).unwrap();
+        let sg_ref = ctx.alloc_buffer(4).unwrap();
+        let sg_sw = ctx.alloc_buffer(4).unwrap();
+        kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (k / 32) as u32).unwrap();
+        kernels
+            .qmv(HipWType::Q8_0, &stream, &bwd, &bx, &bxq, &bxsc, &y_ref, k as u32, m as u32, 1)
+            .unwrap();
+        kernels
+            .dot_sig(&stream, &bdx, &bdw, &sg_ref, ne as u32, 1)
+            .unwrap();
+        let handled = moe
+            .qwen4_sh_down_dotsig(
+                &stream,
+                &bwd,
+                &bxq,
+                &bxsc,
+                &y_sw,
+                k as u32,
+                m as u32,
+                HipWType::Q8_0.row_bytes(k as u32),
+                &bdx,
+                &bdw,
+                &sg_sw,
+                ne as u32,
+            )
+            .unwrap();
+        assert!(handled);
+        stream.synchronize().unwrap();
+        let (mut a, mut b) = (vec![0f32; m], vec![0f32; m]);
+        y_ref.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+        y_sw.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+        for i in 0..m {
+            assert_eq!(a[i].to_bits(), b[i].to_bits(), "down[{i}]: generic {} fused {}", a[i], b[i]);
+        }
+        let (mut sa, mut sb) = ([0f32; 1], [0f32; 1]);
+        sg_ref.download(bytemuck::cast_slice_mut(&mut sa)).unwrap();
+        sg_sw.download(bytemuck::cast_slice_mut(&mut sb)).unwrap();
+        assert_eq!(sa[0].to_bits(), sb[0].to_bits(), "sg: generic {} fused {}", sa[0], sb[0]);
+    }
+
+    #[test]
     fn hip_dense_ops_match_cpu() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let ops = HipDenseOps::compile(&ctx).unwrap();

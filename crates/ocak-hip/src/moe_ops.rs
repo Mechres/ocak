@@ -1918,6 +1918,167 @@ __device__ __forceinline__ void dqi32_moe_q8_0(
     }
 }
 
+// Q8_0 decode matvec for small K, packing several rows into one 32-lane warp. Every row keeps the
+// exact per-lane block order and shuffle tree of qmv1_q8_0 (whose inactive lanes contribute zeros),
+// so the result is bit-identical to qmv1_q8_0 with 8/16 active lanes. Grid: (m.div_ceil(128/GROUP),1,1),
+// Block: (32,4,1).
+#define DEFINE_QMV1_Q8_0_SUBWARP(NAME, GROUP) \
+extern "C" __global__ __launch_bounds__(128) \
+void NAME( \
+    const u32* __restrict__ w32, \
+    const u32x4* __restrict__ xq4, \
+    const f32x4* __restrict__ xsc, \
+    float* __restrict__ y, \
+    u32 k, u32 m, u32 row_bytes \
+) { \
+    u32 tid = threadIdx.x; \
+    u32 sub = tid / (GROUP); \
+    u32 slane = tid % (GROUP); \
+    u32 row = (blockIdx.x * 4u + threadIdx.y) * (32u / (GROUP)) + sub; \
+    float acc = 0.0f; \
+    if (row < m) { \
+        u32 rb = row * row_bytes; \
+        u32 kblocks = k >> 5; \
+        for (u32 blk = slane; blk < kblocks; blk += (GROUP)) { \
+            u32 q[8]; float d; \
+            dqi32_moe_q8_0(w32, rb, blk, q, d); \
+            u32x4 xa = xq4[blk * 2u]; \
+            u32x4 xc = xq4[blk * 2u + 1u]; \
+            i32 s = sdot4_zero(q[0], xa.x); \
+            s = sdot4(q[1], xa.y, s); s = sdot4(q[2], xa.z, s); s = sdot4(q[3], xa.w, s); \
+            s = sdot4(q[4], xc.x, s); s = sdot4(q[5], xc.y, s); s = sdot4(q[6], xc.z, s); s = sdot4(q[7], xc.w, s); \
+            acc = __fmaf_rn(d * xsc[blk].x, (float)s, acc); \
+        } \
+    } \
+    for (int off = (GROUP) / 2; off > 0; off >>= 1) acc += __shfl_xor(acc, off, GROUP); \
+    if (slane == 0u && row < m) y[row] = acc; \
+}
+DEFINE_QMV1_Q8_0_SUBWARP(qmv1_q8_0_sw8, 8u)
+DEFINE_QMV1_Q8_0_SUBWARP(qmv1_q8_0_sw16, 16u)
+
+// Shared-expert down projection (Q8_0, k=512) + the scalar shared-expert gate (`dot_sig_f32`),
+// fused in one launch. The matvec keeps qmv1_q8_0's arithmetic bit-for-bit; the dot product on
+// block 0 reproduces dot_sig_f32's 256-thread lane mapping and reduction order exactly.
+// Grid: (m.div_ceil(8),1,1), Block: (32,4,1).
+extern "C" __global__ __launch_bounds__(128)
+void qwen4_sh_down_dotsig_f32(
+    const u32* __restrict__ w32,
+    const u32x4* __restrict__ xq4,
+    const f32x4* __restrict__ xsc,
+    float* __restrict__ y,
+    u32 k, u32 m, u32 row_bytes,
+    const float* __restrict__ dot_x,
+    const float* __restrict__ dot_w,
+    float* __restrict__ dot_out,
+    u32 n_embd
+) {
+    __shared__ float sm[8];
+    u32 tid = threadIdx.x;
+    u32 sub = tid / 16u;
+    u32 slane = tid % 16u;
+    u32 row = (blockIdx.x * 4u + threadIdx.y) * 2u + sub;
+    float acc = 0.0f;
+    if (row < m) {
+        u32 rb = row * row_bytes;
+        u32 kblocks = k >> 5;
+        for (u32 blk = slane; blk < kblocks; blk += 16u) {
+            u32 q[8]; float d;
+            dqi32_moe_q8_0(w32, rb, blk, q, d);
+            u32x4 xa = xq4[blk * 2u];
+            u32x4 xc = xq4[blk * 2u + 1u];
+            i32 sd = sdot4_zero(q[0], xa.x);
+            sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+            sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+            acc = __fmaf_rn(d * xsc[blk].x, (float)sd, acc);
+        }
+    }
+    for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 16);
+    if (slane == 0u && row < m) y[row] = acc;
+    if (blockIdx.x == 0u) {
+        u32 y0 = threadIdx.y;
+        u32 lid = y0 * 32u + tid;
+        float s0 = 0.0f, s1 = 0.0f;
+        for (u32 i = lid; i < n_embd; i += 256u) s0 = __fmaf_rn(dot_x[i], dot_w[i], s0);
+        for (u32 i = lid + 128u; i < n_embd; i += 256u) s1 = __fmaf_rn(dot_x[i], dot_w[i], s1);
+        s0 = wave32_sum_f32(s0);
+        s1 = wave32_sum_f32(s1);
+        if (tid == 0u) {
+            sm[y0] = s0;
+            sm[y0 + 4u] = s1;
+        }
+        lds_barrier();
+        if (lid == 0u) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) tot += sm[j];
+            dot_out[0] = 1.0f / (1.0f + __expf(-tot));
+        }
+    }
+}
+
+// One-launch Qwen4 FFN preamble: router (F32) + shared-expert gate + shared-expert up (Q8_0).
+// Each row uses the exact arithmetic of qmv1_f32 / qmv1_q8_0. Blocks 0..blocks_router handle the
+// router, then blocks_gate blocks handle gate_sh, then blocks_up blocks handle up_sh.
+// Grid: (blocks_router + blocks_gate + blocks_up, 1, 1), Block: (32, 4, 1).
+extern "C" __global__ __launch_bounds__(128)
+void qwen4_ffn_prep_f32(
+    const float* __restrict__ w_router,
+    const float* __restrict__ x_f32,
+    float* __restrict__ y_router,
+    u32 m_router,
+    const u32* __restrict__ w_gate,
+    const u32* __restrict__ w_up,
+    const u32x4* __restrict__ xq4,
+    const f32x4* __restrict__ xsc,
+    float* __restrict__ y_gate,
+    float* __restrict__ y_up,
+    u32 k, u32 m_gate, u32 m_up, u32 q8_row_bytes, u32 blocks_router, u32 blocks_gate
+) {
+    u32 tid = threadIdx.x;
+    u32 bid = blockIdx.x;
+    float acc = 0.0f;
+    if (bid < blocks_router) {
+        u32 row = bid * 4u + threadIdx.y;
+        if (row < m_router) {
+            const float* wr = w_router + (u64)row * k;
+            u32 i = tid;
+            for (; i + 224u < k; i += 256u) {
+                float wv[8];
+                #pragma unroll
+                for (u32 j = 0u; j < 8u; j++) wv[j] = wr[i + 32u * j];
+                #pragma unroll
+                for (u32 j = 0u; j < 8u; j++) acc = __fmaf_rn(wv[j], x_f32[i + 32u * j], acc);
+            }
+            for (; i < k; i += 32u) acc = __fmaf_rn(wr[i], x_f32[i], acc);
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+        if (tid == 0u && row < m_router) y_router[row] = acc;
+        return;
+    }
+    u32 gb = bid - blocks_router;
+    bool is_gate = gb < blocks_gate;
+    const u32* wq = is_gate ? w_gate : w_up;
+    u32 row = (is_gate ? gb : gb - blocks_gate) * 4u + threadIdx.y;
+    u32 m = is_gate ? m_gate : m_up;
+    float* yy = is_gate ? y_gate : y_up;
+    if (row < m) {
+        u32 rb = row * q8_row_bytes;
+        u32 kblocks = k >> 5;
+        for (u32 blk = tid; blk < kblocks; blk += 32u) {
+            u32 q[8]; float d;
+            dqi32_moe_q8_0(wq, rb, blk, q, d);
+            u32x4 xa = xq4[blk * 2u];
+            u32x4 xc = xq4[blk * 2u + 1u];
+            i32 sd = sdot4_zero(q[0], xa.x);
+            sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+            sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+            acc = __fmaf_rn(d * xsc[blk].x, (float)sd, acc);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (tid == 0u && row < m) yy[row] = acc;
+}
+
 __device__ __forceinline__ void dqi32_moe_nvfp4(
     const u32* __restrict__ w32, u32 rb, u32 blk, u32 q[8], float& d0_out, float& d1_out
 ) {
@@ -4047,6 +4208,10 @@ pub struct HipMoeOps {
     hc_reduce_q8_f32: HipFunction,
     hc_reduce_batch_q8_f32: HipFunction,
     hc_lo_batch_q8_f32: HipFunction,
+    qmv1_q8_0_sw8: HipFunction,
+    qmv1_q8_0_sw16: HipFunction,
+    qwen4_ffn_prep_f32: HipFunction,
+    qwen4_sh_down_dotsig_f32: HipFunction,
     idx_pool_f32: HipFunction,
     idx_score_f32: HipFunction,
     idx_topk_f32: HipFunction,
@@ -4136,6 +4301,10 @@ impl HipMoeOps {
             hc_reduce_q8_f32: module.function("hc_reduce_q8_f32")?,
             hc_reduce_batch_q8_f32: module.function("hc_reduce_batch_q8_f32")?,
             hc_lo_batch_q8_f32: module.function("hc_lo_batch_q8_f32")?,
+            qmv1_q8_0_sw8: module.function("qmv1_q8_0_sw8")?,
+            qmv1_q8_0_sw16: module.function("qmv1_q8_0_sw16")?,
+            qwen4_ffn_prep_f32: module.function("qwen4_ffn_prep_f32")?,
+            qwen4_sh_down_dotsig_f32: module.function("qwen4_sh_down_dotsig_f32")?,
             idx_pool_f32: module.function("idx_pool_f32")?,
             idx_score_f32: module.function("idx_score_f32")?,
             idx_topk_f32: module.function("idx_topk_f32")?,
@@ -5065,6 +5234,171 @@ impl HipMoeOps {
             &mut sc as *mut _ as *mut c_void,
         ];
         unsafe { self.qwen4_attn_sparse_f32.launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Q8_0 decode matvec (1 row) for K = 256 or 512, using 8- or 16-lane subwarps to pack multiple
+    /// rows per warp. Bit-identical to `HipKernels::qmv(Q8_0, batch=1)`. Returns Ok(false) when K is not
+    /// one of the specialized sizes (the caller uses the generic kernel).
+    pub fn qmv1_q8_0_subwarp(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        row_bytes: u32,
+    ) -> Result<bool, HipError> {
+        if k % 32 != 0 {
+            return Ok(false);
+        }
+        let (func, group) = match k / 32 {
+            8 => (&self.qmv1_q8_0_sw8, 8u32),
+            16 => (&self.qmv1_q8_0_sw16, 16u32),
+            _ => return Ok(false),
+        };
+        let rows_per_block = 128 / group;
+        let mut wp = w.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut kk = k;
+        let mut mm = m;
+        let mut rb = row_bytes;
+        let mut params: [*mut c_void; 7] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+            &mut mm as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            func.launch(stream, (m.div_ceil(rows_per_block), 1, 1), (32, 4, 1), 0, &mut params)
+        }?;
+        Ok(true)
+    }
+
+    /// Qwen4 FFN preamble in one launch: router F32 matvec + shared-expert gate/up Q8_0 matvecs.
+    /// Bit-identical to `qmv1_f32` + `qmv1_q8_0` + `qmv1_q8_0`. Returns Ok(false) on invalid shapes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_ffn_prep(
+        &self,
+        stream: &HipStream,
+        w_router: &HipBuffer,
+        x_f32: &HipBuffer,
+        y_router: &HipBuffer,
+        m_router: u32,
+        w_gate: &HipBuffer,
+        w_up: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y_gate: &HipBuffer,
+        y_up: &HipBuffer,
+        k: u32,
+        m_gate: u32,
+        m_up: u32,
+        q8_row_bytes: u32,
+    ) -> Result<bool, HipError> {
+        if k == 0 || k % 32 != 0 || m_router == 0 || m_gate == 0 || m_up == 0 {
+            return Ok(false);
+        }
+        let blocks_router = m_router.div_ceil(4);
+        let blocks_gate = m_gate.div_ceil(4);
+        let blocks_up = m_up.div_ceil(4);
+        let mut wr = w_router.as_device_ptr();
+        let mut xp = x_f32.as_device_ptr();
+        let mut yr = y_router.as_device_ptr();
+        let mut mrp = m_router;
+        let mut wg = w_gate.as_device_ptr();
+        let mut wu = w_up.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut yg = y_gate.as_device_ptr();
+        let mut yu = y_up.as_device_ptr();
+        let mut kk = k;
+        let mut mg = m_gate;
+        let mut mu = m_up;
+        let mut rb = q8_row_bytes;
+        let mut br = blocks_router;
+        let mut bg = blocks_gate;
+        let mut params: [*mut c_void; 16] = [
+            &mut wr as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yr as *mut _ as *mut c_void,
+            &mut mrp as *mut _ as *mut c_void,
+            &mut wg as *mut _ as *mut c_void,
+            &mut wu as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut yg as *mut _ as *mut c_void,
+            &mut yu as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+            &mut mg as *mut _ as *mut c_void,
+            &mut mu as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+            &mut br as *mut _ as *mut c_void,
+            &mut bg as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.qwen4_ffn_prep_f32
+                .launch(stream, (blocks_router + blocks_gate + blocks_up, 1, 1), (32, 4, 1), 0, &mut params)
+        }?;
+        Ok(true)
+    }
+
+    /// Shared-expert down projection (Q8_0, k=512) + scalar shared gate in one launch.
+    /// Bit-identical to `HipKernels::qmv(Q8_0, batch=1)` followed by `HipKernels::dot_sig`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_sh_down_dotsig(
+        &self,
+        stream: &HipStream,
+        w_down: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y_down: &HipBuffer,
+        k: u32,
+        m: u32,
+        q8_row_bytes: u32,
+        dot_x: &HipBuffer,
+        dot_w: &HipBuffer,
+        dot_out: &HipBuffer,
+        n_embd: u32,
+    ) -> Result<bool, HipError> {
+        if k != 512 || m == 0 || n_embd == 0 {
+            return Ok(false);
+        }
+        let mut wp = w_down.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut yp = y_down.as_device_ptr();
+        let mut kk = k;
+        let mut mm = m;
+        let mut rb = q8_row_bytes;
+        let mut dx = dot_x.as_device_ptr();
+        let mut dw = dot_w.as_device_ptr();
+        let mut dout = dot_out.as_device_ptr();
+        let mut ne = n_embd;
+        let mut params: [*mut c_void; 11] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+            &mut mm as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+            &mut dx as *mut _ as *mut c_void,
+            &mut dw as *mut _ as *mut c_void,
+            &mut dout as *mut _ as *mut c_void,
+            &mut ne as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.qwen4_sh_down_dotsig_f32
+                .launch(stream, (m.div_ceil(8), 1, 1), (32, 4, 1), 0, &mut params)
+        }?;
+        Ok(true)
     }
 
     pub fn qmv_id_batch(

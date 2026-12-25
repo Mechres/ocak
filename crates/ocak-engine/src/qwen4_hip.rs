@@ -206,6 +206,15 @@ fn mtp_experts_enabled() -> bool {
     })
 }
 
+/// True when small-K Q8_0 decode matvecs use the subwarp-specialized kernels (`OCAK_QWEN4_QMV_SW=0`
+/// falls back to the generic `qmv1_q8_0`).
+fn qmv_subwarp_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        !std::env::var("OCAK_QWEN4_QMV_SW").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
+}
+
 /// True when the MTP draft block may use the device path (its own KV/indexer buffers and a cached draft
 /// graph). `OCAK_QWEN4_MTP_DEV=0` forces the host-orchestrated draft path.
 fn mtp_dev_enabled() -> bool {
@@ -2989,6 +2998,16 @@ impl Qwen4HipExec {
 
     /// Matvec of `w` against an activation that already sits in `x_dev` (f32) and `xq`/`xsc` (Q8).
     fn mv_from_dev(&self, w: &HipMat, x_dev: &HipBuffer, y: &HipBuffer) -> Result<(), EngineError> {
+        if w.ty == HipWType::Q8_0 && qmv_subwarp_enabled() {
+            if let Some(moe) = self.moe_ops.as_ref() {
+                if moe
+                    .qmv1_q8_0_subwarp(&self.stream, &w.buf, &self.xq, &self.xsc, y, w.k, w.m, w.ty.row_bytes(w.k))
+                    .map_err(be)?
+                {
+                    return Ok(());
+                }
+            }
+        }
         if w.ty.is_iq() {
             self.iq_kernels
                 .qmv(w.ty, &self.stream, &w.buf, &self.xq, &self.xsc, y, &self.iq_tbl, w.k, w.m, 1)
@@ -3835,19 +3854,66 @@ impl Qwen4HipExec {
         // Non-Q8 expert types read the f32 activation from `self.x`: refresh it (D2D) so the routed
         // launch never sees another stage's leftovers.
         self.x.copy_from_at_async(0, x_dev, 0, self.n_embd * 4, &self.stream).map_err(be)?;
-        self.mv_from_dev(f.router.as_ref().unwrap(), x_dev, &self.gate)?;
+        let router = f.router.as_ref().unwrap();
+        let prep_fused = router.ty == HipWType::F32
+            && f.gate_sh.ty == HipWType::Q8_0
+            && f.up_sh.ty == HipWType::Q8_0
+            && router.k == f.gate_sh.k
+            && router.k == f.up_sh.k
+            && moe
+                .qwen4_ffn_prep(
+                    &self.stream,
+                    &router.buf,
+                    x_dev,
+                    &self.gate,
+                    router.m,
+                    &f.gate_sh.buf,
+                    &f.up_sh.buf,
+                    &self.xq,
+                    &self.xsc,
+                    &self.lo,
+                    &self.xn,
+                    router.k,
+                    f.gate_sh.m,
+                    f.up_sh.m,
+                    HipWType::Q8_0.row_bytes(router.k),
+                )
+                .map_err(be)?;
+        if !prep_fused {
+            self.mv_from_dev(router, x_dev, &self.gate)?;
+            self.mv_from_dev(&f.gate_sh, x_dev, &self.lo)?;
+            self.mv_from_dev(&f.up_sh, x_dev, &self.xn)?;
+        }
         moe.moe_topk_softmax(&self.stream, &self.gate, &sc.ids, &sc.wts, self.n_expert as u32, self.n_used as u32, 1.0, None, 1)
             .map_err(be)?;
-        self.mv_from_dev(&f.gate_sh, x_dev, &self.lo)?;
-        self.mv_from_dev(&f.up_sh, x_dev, &self.xn)?;
         self.routed_experts_gpu_launch(moe, sc, f, gb, ub, db, &[], &[], &[], true, true)?;
         self.ops
             .swiglu_q8(&self.stream, &self.lo, &self.xn, &self.x, &self.xq, &self.xsc, self.n_ff_sh as u32)
             .map_err(be)?;
-        self.mv_from_dev(&f.down_sh, &self.x, &self.lo)?;
-        self.kernels
-            .dot_sig(&self.stream, x_dev, gin, &self.sg_dev, self.n_embd as u32, 1)
-            .map_err(be)?;
+        // Shared-expert down projection + scalar gate: fused into one launch for the Q8_0/k=512 case.
+        let down_fused = f.down_sh.ty == HipWType::Q8_0
+            && moe
+                .qwen4_sh_down_dotsig(
+                    &self.stream,
+                    &f.down_sh.buf,
+                    &self.xq,
+                    &self.xsc,
+                    &self.lo,
+                    f.down_sh.k,
+                    f.down_sh.m,
+                    HipWType::Q8_0.row_bytes(f.down_sh.k),
+                    x_dev,
+                    gin,
+                    &self.sg_dev,
+                    self.n_embd as u32,
+                )
+                .map_err(be)?;
+        if !down_fused {
+            self.mv_from_dev(&f.down_sh, &self.x, &self.lo)?;
+            self.kernels
+                .dot_sig(&self.stream, x_dev, gin, &self.sg_dev, self.n_embd as u32, 1)
+                .map_err(be)?;
+        }
         // Fused add_scaled_id + hc_combine: val = fma(sg[0], lo, sc.out); res[s*n+d] += 2*sigmoid(inject[s])*val.
         // Writes the updated residual directly into res_dev (the following layer runs a plain rms_norm).
         moe.hc_scaled_add_combine(&self.stream, &self.res_dev, &sc.out, &self.lo, &self.sg_dev, &self.inject_dev, self.n_embd as u32, self.hc as u32)
