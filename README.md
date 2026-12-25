@@ -83,8 +83,8 @@ RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` 
 | gpt-oss-20b Q4_K_M (MoE) | 10.8 GiB | 1683 | 109 |
 | Ornith-1.5-9B Q4_K_M (with MTP, 2026-12-14) | 5.4 GiB | 1122 | 122 |
 | Xing4.0-29B-A4B IQ3_M (MoE) | 12.9 GiB | 1054 | 56 |
-| Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (MoE, VRAM + host) | 17.0 GiB | 1048 | 77 |
-| Qwen3-30B-A3B Q4_K_M (MoE, VRAM + host) | 17.3 GiB | 961 | 86 |
+| Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (MoE, VRAM + host) | 17.0 GiB | 1074 | 89 |
+| Qwen3-30B-A3B Q4_K_M (MoE, VRAM + host) | 17.3 GiB | 977 | 91 |
 | GigaChat4-37B-A4B Q4_K_M (MoE, VRAM + host) | 21.7 GiB | 796 | 49 |
 | GLM-4.7-Flash IQ4_XS (MoE, VRAM + host) | 15.2 GiB | 809 | 63 |
 | Raon-1 mini Q4_K_M (MoE, VRAM + host) | 18.3 GiB | 746 | 70 |

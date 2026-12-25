@@ -38,16 +38,16 @@ differences under ~5% as run-to-run clock/thermal noise.
 | Sharp-Spark-X2.5-4B Q4_K_XL | `spark2_5` | 2.49 GiB | 2073 | 108 | |
 | Gemma 4 E4B Q4_K_M | `gemma4` | 4.64 GiB | 1893 | 90 | |
 | gpt-oss-20b Q4_K_M | `gpt-oss` (MoE) | 10.83 GiB | 1683 | 109 | |
-| Gemma 4 26B-A4B QAT UD-Q4_K_XL (experts in VRAM + host) | `gemma4` (MoE) | 13.27 GiB | 1428 | 72 | |
+| Gemma 4 26B-A4B QAT UD-Q4_K_XL (experts in VRAM + host) | `gemma4` (MoE) | 13.27 GiB | 1428 | 77 | |
 | Nanbeige4.3-3B Q4_K_M | `nanbeige` (22x2 looped) | 2.60 GiB | 1264 | 69 | |
 | LFM2.5-24B-A2B Q4_K_M (experts in VRAM + host; 112-142 in chat answers) | `lfm2moe` (MoE) | 13.53 GiB | 1245 | 150 | |
 | Qwopus3.5-9B Q4_K_M | `qwen35` | 5.24 GiB | 1187 | 63 | |
 | Qwen3-VL-8B Q4_K_M (2026-12-14) | `qwen3vl` | 4.68 GiB | 1135 | 67 | |
 | Ornith-1.5-9B Q4_K_M (2026-12-14) | `qwen35` | 5.38 GiB | 1122 | 122 | 98% |
 | Xing4.0-29B-A4B IQ3_M | `xing4_0` (MoE) | 12.92 GiB | 1054 | 56 | |
-| Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (experts in VRAM + host) | `nemotron_h_moe` (MoE) | 16.96 GiB | 1048 | 77 | |
-| Qwen3-30B-A3B Q4_K_M (experts in VRAM + host) | `qwen3moe` (MoE) | 17.28 GiB | 961 | 86 | |
-| Ornith-1.5-35B Q4_K_M (experts in VRAM + host) | `qwen35moe` (MoE) | 20.22 GiB | 909 | 59 | |
+| Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (experts in VRAM + host) | `nemotron_h_moe` (MoE) | 16.96 GiB | 1074 | 89 | |
+| Qwen3-30B-A3B Q4_K_M (experts in VRAM + host) | `qwen3moe` (MoE) | 17.28 GiB | 977 | 91 | |
+| Ornith-1.5-35B Q4_K_M (experts in VRAM + host) | `qwen35moe` (MoE) | 20.22 GiB | 914 | 69 | |
 | Dory 2.0 4B Q4_K_M (4 loops) | `dory2` (looped) | 2.57 GiB | 858 | 49 | |
 | GLM-4.7-Flash IQ4_XS (experts in VRAM + host) | `deepseek2` (MoE) | 15.15 GiB | 809 | 63 | |
 | GigaChat4-37B-A4B Q4_K_M (experts in VRAM + host) | `gigachat4` (MoE) | 21.66 GiB | 796 | 49 | |
@@ -55,7 +55,7 @@ differences under ~5% as run-to-run clock/thermal noise.
 | Raon-1 mini Q4_K_M (experts in VRAM + host) | `raon1` (MoE) | 18.33 GiB | 746 | 70 | |
 | Flint 1.1 40B Q4_K_M (experts in VRAM + host) | `flint` (MoE) | 21.78 GiB | 676 | 83 | |
 | SenseNova Loop 9B Q4_K_M | `sensenova_loop` (looped) | 5.42 GiB | 623 | 81 | 100% |
-| Nemotron 3.5 Bolt 74B-A9B 24GB (experts in VRAM + host) | `nemotron_h_moe` (MoE) | 20.51 GiB | 526 | 37 | |
+| Nemotron 3.5 Bolt 74B-A9B 24GB (experts in VRAM + host) | `nemotron_h_moe` (MoE) | 20.51 GiB | 538 | 42 | |
 | Inkling-2-Mini Q4_K_XL | `inkling2_loop` (MoE) | 16.42 GiB | 499 | 47 | |
 | Ternary-Bonsai-2.5-27B PTQ1_0 | `qwen35` | 5.80 GiB | 368 | 57 | 100% |
 | Qwen3.8-27B UD-IQ2_S (2026-12-14) | `qwen35` | 7.80 GiB | 358 | 36 | |

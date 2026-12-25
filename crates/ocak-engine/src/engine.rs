@@ -3,6 +3,7 @@ use crate::cpu_exec::CpuExec;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 #[cfg(feature = "hip")]
 use crate::hip_exec::HipExec;
+use crate::lookup::{lookup_draft, LookupGate};
 use crate::sampler::{Sampler, SamplerParams};
 use crate::stop::StopFilter;
 #[cfg(feature = "vulkan")]
@@ -323,6 +324,8 @@ pub struct NativeEngine {
     /// Rollbacks done by `rollback_verify` (a generation that stopped right after a verify); read by tests.
     verify_stop_rollbacks: usize,
     prompt_lookup: bool,
+    /// Which prompt-lookup drafts are worth a verify on this model.
+    lookup_gate: LookupGate,
     /// Drafted tokens per verify whose state is reserved (speculative decoding limit).
     verify_cap: usize,
     max_ctx: usize,
@@ -711,6 +714,7 @@ impl NativeEngine {
             verify_stop_rollbacks: 0,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
+            lookup_gate: LookupGate::default(),
             draft,
             #[cfg(feature = "vulkan")]
             dflash,
@@ -1882,6 +1886,7 @@ impl NativeEngine {
             && self.verify_cap > 0;
         let lookup_cap = self.draft_cap.min(self.verify_cap);
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
+        self.lookup_gate.new_turn();
         let mut lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
@@ -2109,7 +2114,10 @@ impl NativeEngine {
                     if !dflash_now {
                         drafts = match self.draft.as_mut() {
                             Some(d) => d.draft_tokens(&tokens, k),
-                            None => lookup_draft(&tokens, k),
+                            None => match lookup_draft(&tokens, k) {
+                                (d, len) if self.lookup_gate.worth(len) => d,
+                                _ => Vec::new(),
+                            },
                         };
                     }
                 } else if let Some(d) = self.dr_draft(&hidden_buf, next_tok, mtp_pos) {
@@ -2307,6 +2315,9 @@ impl NativeEngine {
                                 logits_buf.copy_from_slice(&ls[nd]);
                             }
                             hidden_buf = hs[acc].clone();
+                            if lookup_now && !dflash_now && !use_draft {
+                                self.lookup_gate.drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
+                            }
                             continue;
                         }
                         Ok(None) => {
@@ -2523,6 +2534,7 @@ impl NativeEngine {
                 })? {
                     eval_len = pos + 1;
                     forced_tok = Some(tok);
+                    self.lookup_gate.plain_step(t_step.elapsed().as_secs_f64());
                     #[cfg(feature = "vulkan")]
                     if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
                         df.gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
@@ -2544,6 +2556,7 @@ impl NativeEngine {
             }
             eval_len = pos + 1;
             logits_buf.copy_from_slice(self.exec.logits());
+            self.lookup_gate.plain_step(t_step.elapsed().as_secs_f64());
             #[cfg(feature = "vulkan")]
             if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
                 df.gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
@@ -3885,42 +3898,6 @@ const LOOKUP_MAX_DRAFTS: usize = 3;
 /// Peak drafted tokens per adaptive prompt-lookup step on pure-attention Vulkan models
 /// (`1 + 7 = 8` fits in a single `qmv_q8` / `qmvm` `MAXB = 8` pass with 0 recurrent snapshot VRAM).
 const LOOKUP_MAX_DRAFTS_ADAPTIVE: usize = 7;
-
-/// Prompt-lookup draft: finds the most recent earlier occurrence of the longest suffix n-gram
-/// (6-gram, then 4-gram for precision on repetitive code/JSON, falling back to 3-gram; shorter
-/// matches are too noisy) of `tokens` and returns up to `k` tokens that followed it.
-fn lookup_draft(tokens: &[u32], k: usize) -> Vec<u32> {
-    const WINDOW: usize = 32 * 1024;
-    let len = tokens.len();
-    if k == 0 || len < 4 {
-        return Vec::new();
-    }
-    let lo = len.saturating_sub(WINDOW);
-    for n in [6usize, 4usize, 3usize] {
-        if len < n + 1 {
-            continue;
-        }
-        let suffix = &tokens[len - n..];
-        let s0 = suffix[0];
-        let s_last = suffix[n - 1];
-        // Candidate start `i` has tokens[i..i+n] == suffix and at least one token after it.
-        let mut i = len - n - 1;
-        loop {
-            if tokens[i] == s0 && tokens[i + n - 1] == s_last && tokens[i..i + n] == *suffix {
-                let from = i + n;
-                let take = k.min(len - from);
-                if take > 0 {
-                    return tokens[from..from + take].to_vec();
-                }
-            }
-            if i == lo {
-                break;
-            }
-            i -= 1;
-        }
-    }
-    Vec::new()
-}
 
 impl NativeEngine {
     /// Reserves a recurrent-state slot (device memory) for a new hybrid sequence; `None` when the
@@ -6250,25 +6227,6 @@ mod tests {
         assert!(
             rollbacks > 0,
             "no reply ended on an accepted MTP draft: the rollback path was not exercised"
-        );
-    }
-
-    #[test]
-    fn lookup_draft_finds_latest_repeat() {
-        use super::lookup_draft;
-        // ... 1 2 3 4 5 ... 1 2 3 | -> 4 5
-        assert_eq!(lookup_draft(&[9, 1, 2, 3, 4, 5, 8, 1, 2, 3], 3), vec![4, 5, 8]);
-        // most recent earlier occurrence wins
-        assert_eq!(lookup_draft(&[1, 2, 3, 7, 7, 1, 2, 3, 6, 6, 1, 2, 3], 2), vec![6, 6]);
-        // a 2-token match alone is not enough
-        assert!(lookup_draft(&[5, 6, 7, 8, 0, 6, 7], 2).is_empty());
-        // never reads past the end; no match -> empty
-        assert!(lookup_draft(&[1, 2, 3, 4, 5, 6], 3).is_empty());
-        assert!(lookup_draft(&[1, 2, 3], 3).is_empty());
-        // a 4-gram match wins over a closer spurious 3-gram match
-        assert_eq!(
-            lookup_draft(&[10, 1, 2, 3, 99, 98, 20, 1, 2, 3, 77, 76, 10, 1, 2, 3], 2),
-            vec![99, 98]
         );
     }
 
