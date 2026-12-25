@@ -12,6 +12,18 @@ RX 7600 XT 16 GB, RX 9060 XT 16 GB), Intel Iris Xe (Linux / Mesa ANV), and NVIDI
 RTX 5060) on Linux and Windows 11. It runs models from 1.7B to 95B parameters, including
 Mixture-of-Experts models larger than the card's VRAM.
 
+## Qwen4 HIP branch
+
+The `qwen4-hip` branch in `sdav142-arch/ocak-hip` carries the local native-HIP path for Qwen4-35B-A3B on top of upstream `master`:
+
+- `c7945a9` — **Qwen4 HIP baseline**: HIP executor with 3-tier expert placement (VRAM / pinned GTT / host), VRAM LRU expert cache, Split-K attention, batched GDN for chunks >= 16, device GDN/attention/HC/residual pipeline, hipGraph capture of layers 2..40, IQ2 Q8 MoE kernels, and HIP audit telemetry.
+- `863cc41` — **Chunkwise GDN prefill (default)**: 16-token WY-solve chunk kernel for `n >= 256`, step path for `n >= 16` and per-token below that; `hip_deltanet_chunk_matches_step` unit test.
+- `eac00f4` — **Merge upstream `master` (`8f2f86c`)**: keeps the local Qwen4 HIP executor while taking upstream HIP-to-Vulkan fallback, `HipQwen4Ops`, and Windows GPU library path handling.
+- `5557a85` — **Device PLE**: PLE projections, norms, gate, conv and history run on GPU while the n-gram table stays host-mmap; lazy host/device history sync and verify rollback snapshots.
+- `b41dff2` — **Stage 1 device-resident batched prefill**: 8..256-token text prefill runs entirely on the stream with batched HC kernels and on-device PLE/GDN/attention/FFN, one upload/sync and one download; the old host path remains the fallback via `OCAK_QWEN4_BATCH_DEV=0`; stale host indexer guard; missing chunk-GDN gated norm and `deltanet_chunk_f32` log-decay NaN fix.
+
+Verified on an RX 6700 XT with the local `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` model: `qwen4_hip_parity` parity OK, `qwen4_hip_mtp_check` maxdiff `0.0000` / MTP check OK, and `ocak bench --prompt-tokens 512 --decode-tokens 128` reached ~359 tok/s prefill and ~29 tok/s decode (MTP 74/74; run-to-run GPU variance).
+
 ## Demo
 
 *`Qwen4-35B-A3B` (`UD-IQ4_XS`, 29.8 GiB) running live in Ocak's built-in Web UI on a 12 GB RX 6700 XT (~71 tok/s with lossless native MTP, Markdown tables, offline MathML LaTeX, and live GPU telemetry):*
