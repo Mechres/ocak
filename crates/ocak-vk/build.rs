@@ -94,6 +94,7 @@ fn main() {
         "clamp",
         "mul_cols_act",
         "audio_local_attn",
+        "attention_one",
         "glu_dwconv",
         "qmv_iq2_xxs",
         "qmv_iq2_xs",

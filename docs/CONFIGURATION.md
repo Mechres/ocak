@@ -32,7 +32,7 @@ Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
 | `ocak count-test` | Long-context correctness check: continue "Counting: 1, 2, …, N," on every native model |
 | `ocak parity-test` | Compare logits against the CPU path and llama.cpp (needs the parity oracle, see [DEVELOPMENT.md](DEVELOPMENT.md)) |
 | `ocak mtp-test` | Check that a model's MTP draft head agrees with the main model |
-| `ocak asr --wav FILE` | Transcribe a WAV file with Qwen3-ASR (`--model`, `--mmproj` default to the ones in the models directory) |
+| `ocak asr FILE` | Write down the speech in an audio file with Whisper or Qwen3-ASR: `--model` (default: Qwen3-ASR in the models directory), `--language tr` and `--timestamps` (Whisper), `--backend cpu` |
 | `ocak top` | Live terminal dashboard of a running `ocakd` (`--addr`, `--api-key`) |
 
 `ocak run` puts the prompt in the model's chat format, as `ocakd` does. The answer goes to stdout; the model's reasoning

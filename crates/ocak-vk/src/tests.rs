@@ -3656,6 +3656,35 @@ fn vk_dflash_topk16_matches_cpu() {
 }
 
 #[test]
+fn vk_attention_one_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(77);
+    for (n, heads, hd) in [(1usize, 6usize, 64usize), (3, 6, 64), (447, 2, 32), (1500, 20, 64), (2048, 1, 64)] {
+        let d = heads * hd;
+        let mut rand = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.f()).collect() };
+        let (q, k, v) = (rand(d), rand(n * d), rand(n * d));
+        let up = |x: &[f32]| c.create_device_buffer_from_slice(bytemuck::cast_slice(x)).unwrap();
+        let (bq, bk, bv, bo) = (up(&q), up(&k), up(&v), up(&q));
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut rec = c.begin();
+        rec.attention_one(&bq, &bk, &bv, &bo, n as u32, d as u32, hd as u32, scale);
+        let mut got = vec![0f32; d];
+        rec.finish_and_read(&mut [(&bo, 0, bytemuck::cast_slice_mut(&mut got))]).unwrap();
+        for h in 0..heads {
+            let r = h * hd..(h + 1) * hd;
+            let w: Vec<f32> = (0..n)
+                .map(|s| (q[r.clone()].iter().zip(&k[s * d..][r.clone()]).map(|(a, b)| a * b).sum::<f32>() * scale).exp())
+                .collect();
+            let l: f32 = w.iter().sum();
+            for i in r {
+                let want = (0..n).map(|s| w[s] * v[s * d + i]).sum::<f32>() / l;
+                assert!((got[i] - want).abs() < 2e-4, "n {n} channel {i}: {} vs {want}", got[i]);
+            }
+        }
+    }
+}
+
+#[test]
 fn vk_dflash_attn_matches_cpu() {
     let c = ctx();
     let mut rng = Lcg(6505);

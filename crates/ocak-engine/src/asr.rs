@@ -5,10 +5,11 @@
 //! - 24-layer Pre-LN Transformer encoder + `a.post_ln` + 2-layer GELU_ERF projector (`1024 -> 2048`)
 //! - Feeds projected audio embeddings directly into `NativeEngine` (`VkExec`) for transcription.
 
+use crate::audio_enc::{add, lin, AudioEncoder, Norm};
 use crate::engine::{BackendKind, EngineOptions, NativeEngine};
 use crate::exec::EngineError;
-use ocak_cpu::gemv;
-use ocak_gguf::{GgufFile, TensorInfo};
+use crate::vision_gemma::Lin;
+use ocak_gguf::GgufFile;
 use rayon::prelude::*;
 use std::f32::consts::PI;
 use std::path::Path;
@@ -34,8 +35,14 @@ pub(crate) fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> 
     x.iter().enumerate().map(|(i, &v)| (v - mean) * inv * w[i] + b[i]).collect()
 }
 
+pub use crate::whisper::{AsrSegment, Transcript};
+
 /// Parses a RIFF WAVE file (16-bit PCM or 32-bit float, mono/stereo) into 16 kHz mono f32 samples in [-1, 1].
 pub fn parse_wav_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
+    parse_wav(data, MAX_CHAT_SAMPLES)
+}
+
+fn parse_wav(data: &[u8], max: usize) -> Result<Vec<f32>, EngineError> {
     if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         return Err(EngineError::Unsupported("invalid WAV header (expected RIFF/WAVE)".into()));
     }
@@ -100,34 +107,30 @@ pub fn parse_wav_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
             "unsupported WAV format={audio_fmt} bits={bits_per_sample} (expected 16-bit PCM or 32-bit float)"
         )));
     }
-    to_16k(mono, sample_rate)
+    to_16k(mono, sample_rate, max)
 }
 
-/// Longest audio any decoder returns (10 minutes at 16 kHz).
-const MAX_OUT_SAMPLES: usize = 16000 * 600;
+/// Longest audio for a chat message (10 minutes at 16 kHz) and for a transcription (2 hours).
+const MAX_CHAT_SAMPLES: usize = 16000 * 600;
+const MAX_ASR_SAMPLES: usize = 16000 * 7200;
 
-/// Mono samples at `sample_rate` to 16 kHz (non-finite samples zeroed), refusing more than `MAX_OUT_SAMPLES`.
-fn to_16k(mut mono: Vec<f32>, sample_rate: u32) -> Result<Vec<f32>, EngineError> {
+/// Mono samples at `sample_rate` to 16 kHz (non-finite samples zeroed), refusing more than `max`.
+fn to_16k(mut mono: Vec<f32>, sample_rate: u32, max: usize) -> Result<Vec<f32>, EngineError> {
     for v in mono.iter_mut() {
         if !v.is_finite() {
             *v = 0.0;
         }
     }
     if sample_rate == 16000 || mono.is_empty() {
-        if mono.len() > MAX_OUT_SAMPLES {
-            return Err(EngineError::Unsupported(format!(
-                "audio too long ({} samples > {MAX_OUT_SAMPLES})",
-                mono.len()
-            )));
+        if mono.len() > max {
+            return Err(EngineError::Unsupported(format!("audio too long ({} samples > {max})", mono.len())));
         }
         return Ok(mono);
     }
     let ratio = sample_rate as f64 / 16000.0;
     let out_len = ((mono.len() as f64) / ratio).round() as usize;
-    if out_len > MAX_OUT_SAMPLES {
-        return Err(EngineError::Unsupported(format!(
-            "audio too long ({out_len} samples > {MAX_OUT_SAMPLES})"
-        )));
+    if out_len > max {
+        return Err(EngineError::Unsupported(format!("audio too long ({out_len} samples > {max})")));
     }
     Ok(resample(&mono, ratio, out_len))
 }
@@ -138,19 +141,24 @@ fn to_16k(mut mono: Vec<f32>, sample_rate: u32) -> Result<Vec<f32>, EngineError>
 /// multichannel Opus are refused. `ext_hint` is the file extension when the caller knows it (the content is probed
 /// either way).
 pub fn decode_audio_mono_16k(data: &[u8]) -> Result<Vec<f32>, EngineError> {
-    decode_audio_mono_16k_hinted(data, None)
+    decode_guarded(data, None, MAX_CHAT_SAMPLES)
 }
 
-/// `decode_audio_mono_16k` with the file extension as a probe hint (raw AAC and MP3 have weak signatures).
+/// `decode_audio_mono_16k` for transcriptions: longer recordings, and the file extension as a probe hint (raw AAC and MP3
+/// have weak signatures).
 pub fn decode_audio_mono_16k_hinted(data: &[u8], ext_hint: Option<&str>) -> Result<Vec<f32>, EngineError> {
+    decode_guarded(data, ext_hint, MAX_ASR_SAMPLES)
+}
+
+fn decode_guarded(data: &[u8], ext_hint: Option<&str>, max: usize) -> Result<Vec<f32>, EngineError> {
     // The container readers panic on some damaged files: that is a bad upload, not a server error.
-    std::panic::catch_unwind(|| decode_audio(data, ext_hint))
+    std::panic::catch_unwind(|| decode_audio(data, ext_hint, max))
         .unwrap_or_else(|_| Err(EngineError::Unsupported("unreadable audio: the file is damaged".into())))
 }
 
-fn decode_audio(data: &[u8], ext_hint: Option<&str>) -> Result<Vec<f32>, EngineError> {
+fn decode_audio(data: &[u8], ext_hint: Option<&str>, max: usize) -> Result<Vec<f32>, EngineError> {
     if data.starts_with(b"RIFF") {
-        return parse_wav_mono_16k(data);
+        return parse_wav(data, max);
     }
     use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
     use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -191,7 +199,7 @@ fn decode_audio(data: &[u8], ext_hint: Option<&str>) -> Result<Vec<f32>, EngineE
                 Err(e) => return Err(bad(e.to_string())),
             }
         }
-        return decode_opus(packets.iter().map(|p| &p[..]), channels, pre_skip).and_then(|m| to_16k(m, 48000));
+        return decode_opus(packets.iter().map(|p| &p[..]), channels, pre_skip, max).and_then(|m| to_16k(m, 48000, max));
     }
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
@@ -227,17 +235,14 @@ fn decode_audio(data: &[u8], ext_hint: Option<&str>) -> Result<Vec<f32>, EngineE
         audio.copy_to_slice_interleaved(&mut buf);
         mono.extend(buf.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
         // Bound the decoded size before resampling (a small file can expand a lot).
-        if mono.len() as u64 * 16000 > MAX_OUT_SAMPLES as u64 * rate as u64 + rate as u64 {
-            return Err(EngineError::Unsupported(format!(
-                "audio too long (over {} s)",
-                MAX_OUT_SAMPLES / 16000
-            )));
+        if mono.len() as u64 * 16000 > max as u64 * rate as u64 + rate as u64 {
+            return Err(EngineError::Unsupported(format!("audio too long (over {} s)", max / 16000)));
         }
     }
     if mono.is_empty() {
         return Err(bad("no samples decoded".into()));
     }
-    to_16k(mono, rate)
+    to_16k(mono, rate, max)
 }
 
 /// Channel count and pre-skip (48 kHz samples) of an `OpusHead` (RFC 7845); only mono and stereo (mapping family 0).
@@ -255,7 +260,7 @@ fn opus_head(extra: Option<&[u8]>) -> Result<(usize, usize), String> {
 }
 
 /// Decodes Opus packets (48 kHz), drops the encoder delay (`pre_skip`) and mixes to mono. A corrupt packet is skipped.
-fn decode_opus<'a>(packets: impl Iterator<Item = &'a [u8]>, channels: usize, pre_skip: usize) -> Result<Vec<f32>, EngineError> {
+fn decode_opus<'a>(packets: impl Iterator<Item = &'a [u8]>, channels: usize, pre_skip: usize, max: usize) -> Result<Vec<f32>, EngineError> {
     const MAX_FRAME: usize = 5760; // 120 ms at 48 kHz, per channel
     let bad = |e: String| EngineError::Unsupported(format!("unreadable audio (Opus): {e}"));
     let mut dec = opus_decoder::OpusDecoder::new(48000, channels).map_err(|e| bad(e.to_string()))?;
@@ -273,11 +278,8 @@ fn decode_opus<'a>(packets: impl Iterator<Item = &'a [u8]>, channels: usize, pre
                 .chunks_exact(channels)
                 .map(|f| f.iter().sum::<f32>() / channels as f32),
         );
-        if mono.len() > MAX_OUT_SAMPLES * 3 + 48000 {
-            return Err(EngineError::Unsupported(format!(
-                "audio too long (over {} s)",
-                MAX_OUT_SAMPLES / 16000
-            )));
+        if mono.len() > max * 3 + 48000 {
+            return Err(EngineError::Unsupported(format!("audio too long (over {} s)", max / 16000)));
         }
     }
     mono.drain(..pre_skip.min(mono.len()));
@@ -737,14 +739,11 @@ impl Fft400Tables {
     }
 }
 
-/// Computes Whisper/Qwen3A-compatible 128-bin log-mel spectrogram windows (`[n_mel=128, n_frames_padded]`, multiple of 100).
-pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
+/// Log10 mel spectrogram as Whisper computes it (25 ms Hann windows every 10 ms, Slaney mel bands): `[frames][n_mel]`.
+pub(crate) fn log_mel_frames(samples: &[f32], n_mel: usize) -> Vec<Vec<f32>> {
     const N_FFT: usize = 400;
     const HOP: usize = 160;
-    const N_MEL: usize = 128;
     const N_BINS: usize = N_FFT / 2 + 1;
-    const CHUNK: usize = 100;
-    const WINDOW: usize = 800;
 
     if samples.is_empty() {
         return Vec::new();
@@ -766,15 +765,15 @@ pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
         .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / N_FFT as f32).cos()))
         .collect();
 
-    // Slaney mel filterbank [N_MEL, N_BINS]
+    // Slaney mel filterbank [n_mel, N_BINS]
     let mel_min = hz_to_mel_slaney(0.0);
     let mel_max = hz_to_mel_slaney(8000.0);
-    let mel_pts: Vec<f64> = (0..N_MEL + 2)
-        .map(|i| mel_to_hz_slaney(mel_min + (mel_max - mel_min) * i as f64 / (N_MEL + 1) as f64))
+    let mel_pts: Vec<f64> = (0..n_mel + 2)
+        .map(|i| mel_to_hz_slaney(mel_min + (mel_max - mel_min) * i as f64 / (n_mel + 1) as f64))
         .collect();
     let fft_freqs: Vec<f64> = (0..N_BINS).map(|k| k as f64 * 16000.0 / N_FFT as f64).collect();
-    let mut fb = vec![0f32; N_MEL * N_BINS];
-    for m in 0..N_MEL {
+    let mut fb = vec![0f32; n_mel * N_BINS];
+    for m in 0..n_mel {
         let (f_l, f_c, f_r) = (mel_pts[m], mel_pts[m + 1], mel_pts[m + 2]);
         let enorm = 2.0 / (f_r - f_l);
         for k in 0..N_BINS {
@@ -799,7 +798,7 @@ pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
     }
 
     // Compute power spectrum -> mel -> log10 in parallel across frames
-    let frame_mels: Vec<Vec<f32>> = (0..n_eff)
+    (0..n_eff)
         .into_par_iter()
         .map(|f| {
             let off = f * HOP;
@@ -809,8 +808,8 @@ pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
             }
             let mut mag2 = [0f32; N_BINS];
             fft400.mag2(&win, &mut mag2);
-            let mut mel = vec![0f32; N_MEL];
-            for m in 0..N_MEL {
+            let mut mel = vec![0f32; n_mel];
+            for m in 0..n_mel {
                 let row = &fb[m * N_BINS..(m + 1) * N_BINS];
                 let mut s = 0f32;
                 for k in 0..N_BINS {
@@ -820,8 +819,17 @@ pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
             }
             mel
         })
-        .collect();
+        .collect()
+}
 
+/// Computes Whisper/Qwen3A-compatible 128-bin log-mel spectrogram windows (`[n_mel=128, n_frames_padded]`, multiple of 100).
+pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
+    const N_MEL: usize = 128;
+    const CHUNK: usize = 100;
+    const WINDOW: usize = 800;
+
+    let frame_mels = log_mel_frames(samples, N_MEL);
+    let n_eff = frame_mels.len();
     let mut mmax = f32::NEG_INFINITY;
     for fm in &frame_mels {
         for &v in fm {
@@ -852,294 +860,237 @@ pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
     windows
 }
 
-struct EncLayer {
-    ln1_w: Vec<f32>,
-    ln1_b: Vec<f32>,
-    wq: TensorInfo,
-    bq: Vec<f32>,
-    wk: TensorInfo,
-    bk: Vec<f32>,
-    wv: TensorInfo,
-    bv: Vec<f32>,
-    wo: TensorInfo,
-    bo: Vec<f32>,
-    ln2_w: Vec<f32>,
-    ln2_b: Vec<f32>,
-    ff_up: TensorInfo,
-    ff_up_b: Vec<f32>,
-    ff_dn: TensorInfo,
-    ff_dn_b: Vec<f32>,
-}
-
-pub struct Qwen3AEncoder {
-    g: Arc<GgufFile>,
-    d_model: usize,
-    d_ff: usize,
-    d_proj: usize,
-    n_head: usize,
-    eps: f32,
-    c1_w: Vec<f32>,
-    c1_b: Vec<f32>,
-    c2_w: Vec<f32>,
-    c2_b: Vec<f32>,
-    c3_w: Vec<f32>,
-    c3_b: Vec<f32>,
-    conv_out_w: TensorInfo,
-    pos_embd: Vec<f32>,
-    layers: Vec<EncLayer>,
-    post_ln_w: Vec<f32>,
-    post_ln_b: Vec<f32>,
-    mm1_w: TensorInfo,
-    mm1_b: Vec<f32>,
-    mm2_w: TensorInfo,
-    mm2_b: Vec<f32>,
-}
-
-fn req_t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
-    g.tensor(name)
-        .cloned()
-        .ok_or_else(|| EngineError::Unsupported(format!("qwen3a missing {name}")))
-}
-fn req_f32(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
-    Ok(g.tensor_to_f32(&req_t(g, name)?))
-}
-
-fn conv2d_3x3_s2_p1_gelu(
-    inp: &[f32], // [c_in, h_in, w_in]
-    w: &[f32],   // ggml [3, 3, c_in, c_out] -> idx = ((oc * c_in + ic) * 3 + ky) * 3 + kx
-    b: &[f32],   // [c_out]
+/// A 3x3 convolution with stride 2 and padding 1 as a matrix over unfolded inputs: row = `[ic][ky][kx]`, padded to a
+/// multiple of 32.
+struct Conv2 {
+    w: Vec<f32>,
+    b: Vec<f32>,
     c_in: usize,
-    h_in: usize,
-    w_in: usize,
-    c_out: usize,
-) -> (Vec<f32>, usize, usize) {
-    let h_out = (h_in + 2 - 3) / 2 + 1;
-    let w_out = (w_in + 2 - 3) / 2 + 1;
-    let out_ch: Vec<Vec<f32>> = (0..c_out)
-        .into_par_iter()
-        .map(|oc| {
-            let mut plane = vec![0f32; h_out * w_out];
-            let bias = b[oc];
-            for oy in 0..h_out {
-                for ox in 0..w_out {
-                    let mut acc = bias;
-                    for ic in 0..c_in {
-                        let w_base = (oc * c_in + ic) * 9;
-                        for ky in 0..3 {
-                            let iy = oy as isize * 2 + ky as isize - 1;
-                            if iy < 0 || iy >= h_in as isize {
-                                continue;
-                            }
-                            let in_row = (ic * h_in + iy as usize) * w_in;
-                            for kx in 0..3 {
-                                let ix = ox as isize * 2 + kx as isize - 1;
-                                if ix < 0 || ix >= w_in as isize {
-                                    continue;
-                                }
-                                acc += inp[in_row + ix as usize] * w[w_base + ky * 3 + kx];
-                            }
+    k: usize,
+}
+
+impl Conv2 {
+    fn load(g: &GgufFile, base: &str, c_in: usize, c_out: usize) -> Result<Self, EngineError> {
+        let get = |n: String, len: usize| -> Result<Vec<f32>, EngineError> {
+            let t = g
+                .tensor(&n)
+                .ok_or_else(|| EngineError::Unsupported(format!("qwen3a missing {n}")))?;
+            let v = g.try_tensor_to_f32(t).map_err(|e| EngineError::Gguf(e.to_string()))?;
+            if v.len() != len {
+                return Err(EngineError::Unsupported(format!(
+                    "qwen3a: {n} has {} values, expected {len}",
+                    v.len()
+                )));
+            }
+            Ok(v)
+        };
+        // ggml [3, 3, c_in, c_out]: already one row per output channel.
+        let w = get(format!("{base}.weight"), 9 * c_in * c_out)?;
+        let k = (9 * c_in).next_multiple_of(32);
+        let mut p = vec![0f32; k * c_out];
+        for (d, r) in p.chunks_exact_mut(k).zip(w.chunks_exact(9 * c_in)) {
+            d[..9 * c_in].copy_from_slice(r);
+        }
+        Ok(Self {
+            w: p,
+            b: get(format!("{base}.bias"), c_out)?,
+            c_in,
+            k,
+        })
+    }
+
+    /// Unfolds `x` (`[h * w][c_in]`) into one row per output position.
+    fn unfold(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let (c, wo) = (self.c_in, w.div_ceil(2));
+        let mut y = vec![0f32; h.div_ceil(2) * wo * self.k];
+        y.par_chunks_mut(self.k).enumerate().for_each(|(i, row)| {
+            for ky in 0..3 {
+                for kx in 0..3 {
+                    let at = |o: usize, k: usize, n: usize| (2 * o + k).checked_sub(1).filter(|v| *v < n);
+                    if let (Some(iy), Some(ix)) = (at(i / wo, ky, h), at(i % wo, kx, w)) {
+                        for (ic, v) in x[(iy * w + ix) * c..][..c].iter().enumerate() {
+                            row[ic * 9 + ky * 3 + kx] = *v;
                         }
                     }
-                    plane[oy * w_out + ox] = gelu_erf(acc);
                 }
             }
-            plane
-        })
-        .collect();
-    let mut out = Vec::with_capacity(c_out * h_out * w_out);
-    for p in out_ch {
-        out.extend_from_slice(&p);
+        });
+        y
     }
-    (out, h_out, w_out)
+
+    fn run_cpu(&self, u: &[f32]) -> Vec<f32> {
+        let (rows, m) = (u.len() / self.k, self.b.len());
+        let mut y = vec![0f32; rows * m];
+        ocak_cpu::gemv::gemm(ocak_gguf::GgmlType::F32, bytemuck::cast_slice(&self.w), u, &mut y, self.k, m, rows);
+        y.par_chunks_mut(m).for_each(|r| {
+            for (v, b) in r.iter_mut().zip(&self.b) {
+                *v = gelu_erf(*v + b);
+            }
+        });
+        y
+    }
+}
+
+#[cfg(feature = "vulkan")]
+struct Qwen3AGpu {
+    ctx: Arc<ocak_vk::VkContext>,
+    convs: Vec<[ocak_vk::Buffer; 2]>,
+    enc: crate::audio_enc::vk::AudioEncoderVk,
+}
+
+/// Mel bands of the front end, and the channels of its convolutions.
+const Q3A_MEL: usize = 128;
+const Q3A_CH: usize = 480;
+
+pub struct Qwen3AEncoder {
+    convs: [Conv2; 3],
+    conv_out: Lin,
+    pos_embd: Vec<f32>,
+    enc: AudioEncoder,
+    post: Norm,
+    mm: [Lin; 2],
+    #[cfg(feature = "vulkan")]
+    gpu: Option<Qwen3AGpu>,
 }
 
 impl Qwen3AEncoder {
+    /// Loads the encoder for the CPU.
     pub fn load(mmproj_path: impl AsRef<Path>) -> Result<Self, EngineError> {
         let g = Arc::new(GgufFile::open(mmproj_path).map_err(|e| EngineError::Gguf(e.to_string()))?);
-        let d_model = g.get_u64("clip.audio.embedding_length").unwrap_or(1024) as usize;
-        let d_ff = g.get_u64("clip.audio.feed_forward_length").unwrap_or(4096) as usize;
-        let d_proj = g.get_u64("clip.audio.projection_dim").unwrap_or(2048) as usize;
-        let n_head = g.get_u64("clip.audio.attention.head_count").unwrap_or(16) as usize;
-        let n_blk = g.get_u64("clip.audio.block_count").unwrap_or(24) as usize;
+        let num = |k: &str, d: u64| g.get_u64(&format!("clip.audio.{k}")).unwrap_or(d) as usize;
+        let d = num("embedding_length", 1024);
+        let d_ff = num("feed_forward_length", 4096);
+        let d_proj = num("projection_dim", 2048);
         let eps = g.get_f64("clip.audio.attention.layer_norm_epsilon").unwrap_or(1e-5) as f32;
-
-        let mut layers = Vec::with_capacity(n_blk);
-        for i in 0..n_blk {
-            let p = |s: &str| format!("a.blk.{i}.{s}");
-            layers.push(EncLayer {
-                ln1_w: req_f32(&g, &p("ln1.weight"))?,
-                ln1_b: req_f32(&g, &p("ln1.bias"))?,
-                wq: req_t(&g, &p("attn_q.weight"))?,
-                bq: req_f32(&g, &p("attn_q.bias"))?,
-                wk: req_t(&g, &p("attn_k.weight"))?,
-                bk: req_f32(&g, &p("attn_k.bias"))?,
-                wv: req_t(&g, &p("attn_v.weight"))?,
-                bv: req_f32(&g, &p("attn_v.bias"))?,
-                wo: req_t(&g, &p("attn_out.weight"))?,
-                bo: req_f32(&g, &p("attn_out.bias"))?,
-                ln2_w: req_f32(&g, &p("ln2.weight"))?,
-                ln2_b: req_f32(&g, &p("ln2.bias"))?,
-                ff_up: req_t(&g, &p("ffn_up.weight"))?,
-                ff_up_b: req_f32(&g, &p("ffn_up.bias"))?,
-                ff_dn: req_t(&g, &p("ffn_down.weight"))?,
-                ff_dn_b: req_f32(&g, &p("ffn_down.bias"))?,
-            });
+        let names = ["ln1", "attn_q", "attn_k", "attn_v", "attn_out", "ln2", "ffn_up", "ffn_down"];
+        let enc = AudioEncoder::load(
+            Arc::clone(&g),
+            "a.blk",
+            names,
+            num("block_count", 24),
+            d,
+            d_ff,
+            num("attention.head_count", 16),
+            eps,
+        )?;
+        let pos = g
+            .tensor("a.position_embd.weight")
+            .ok_or_else(|| EngineError::Unsupported("qwen3a missing a.position_embd.weight".into()))?;
+        let pos_embd = g.try_tensor_to_f32(pos).map_err(|e| EngineError::Gguf(e.to_string()))?;
+        // One second of audio (100 frames) leaves 13 columns after the three convolutions.
+        if pos_embd.len() < 13 * d {
+            return Err(EngineError::Unsupported("qwen3a: position table is too short".into()));
         }
         Ok(Self {
-            c1_w: req_f32(&g, "a.conv2d.1.weight")?,
-            c1_b: req_f32(&g, "a.conv2d.1.bias")?,
-            c2_w: req_f32(&g, "a.conv2d.2.weight")?,
-            c2_b: req_f32(&g, "a.conv2d.2.bias")?,
-            c3_w: req_f32(&g, "a.conv2d.3.weight")?,
-            c3_b: req_f32(&g, "a.conv2d.3.bias")?,
-            conv_out_w: req_t(&g, "a.conv_out.weight")?,
-            pos_embd: req_f32(&g, "a.position_embd.weight")?,
-            post_ln_w: req_f32(&g, "a.post_ln.weight")?,
-            post_ln_b: req_f32(&g, "a.post_ln.bias")?,
-            mm1_w: req_t(&g, "mm.a.mlp.1.weight")?,
-            mm1_b: req_f32(&g, "mm.a.mlp.1.bias")?,
-            mm2_w: req_t(&g, "mm.a.mlp.2.weight")?,
-            mm2_b: req_f32(&g, "mm.a.mlp.2.bias")?,
-            d_model,
-            d_ff,
-            d_proj,
-            n_head,
-            eps,
-            layers,
-            g,
+            convs: [
+                Conv2::load(&g, "a.conv2d.1", 1, Q3A_CH)?,
+                Conv2::load(&g, "a.conv2d.2", Q3A_CH, Q3A_CH)?,
+                Conv2::load(&g, "a.conv2d.3", Q3A_CH, Q3A_CH)?,
+            ],
+            conv_out: lin(&g, "a.conv_out", Q3A_CH * Q3A_MEL / 8, d)?,
+            pos_embd,
+            enc,
+            post: Norm::load(&g, "a.post_ln", d)?,
+            mm: [lin(&g, "mm.a.mlp.1", d, d)?, lin(&g, "mm.a.mlp.2", d, d_proj)?],
+            #[cfg(feature = "vulkan")]
+            gpu: None,
         })
     }
 
-    fn mv(&self, ti: &TensorInfo, x: &[f32], y: &mut [f32]) {
-        gemv(ti.ty, self.g.tensor_data(ti), x, y, ti.n_cols(), ti.n_rows());
+    /// Moves the convolutions and the transformer to the GPU.
+    #[cfg(feature = "vulkan")]
+    pub fn use_gpu(&mut self) -> Result<(), EngineError> {
+        use crate::vision_gemma_vk::{be, up_vec};
+        let ctx = ocak_vk::VkContext::new_light().map_err(be)?;
+        let convs = self
+            .convs
+            .iter()
+            .map(|c| Ok([up_vec(&ctx, &c.w)?, up_vec(&ctx, &c.b)?]))
+            .collect::<Result<_, EngineError>>()?;
+        self.gpu = Some(Qwen3AGpu {
+            enc: crate::audio_enc::vk::AudioEncoderVk::new(&ctx, &self.enc)?,
+            convs,
+            ctx,
+        });
+        Ok(())
+    }
+
+    fn conv(&self, i: usize, x: &[f32], h: usize, w: usize) -> Result<Vec<f32>, EngineError> {
+        let c = &self.convs[i];
+        let u = c.unfold(x, h, w);
+        #[cfg(feature = "vulkan")]
+        if let Some(g) = &self.gpu {
+            return crate::audio_enc::vk::unfolded_conv(&g.ctx, &g.convs[i][0], &g.convs[i][1], &u, c.k, c.b.len());
+        }
+        Ok(c.run_cpu(&u))
     }
 
     /// Encodes 16 kHz mono samples into projected `[N_tokens][2048]` embeddings for the Qwen3-ASR decoder.
-    pub fn encode_samples(&self, samples: &[f32]) -> Vec<Vec<f32>> {
-        let windows = compute_qwen3a_mel_windows(samples);
+    pub fn encode_samples(&self, samples: &[f32]) -> Result<Vec<Vec<f32>>, EngineError> {
+        let d = self.enc.d;
+        let g = &self.enc.g;
         let mut all_out = Vec::new();
-        for (mel, n_frames) in windows {
-            let n_chunks = n_frames / 100;
-            let mut tokens: Vec<Vec<f32>> = Vec::new();
-            for ch in 0..n_chunks {
-                // Extract [1, 128, 100]
-                let mut patch = vec![0f32; 128 * 100];
-                for m in 0..128 {
-                    patch[m * 100..(m + 1) * 100].copy_from_slice(&mel[m * n_frames + ch * 100..m * n_frames + (ch + 1) * 100]);
+        for (mel, n_frames) in compute_qwen3a_mel_windows(samples) {
+            let mut hid: Vec<f32> = Vec::new();
+            for ch in 0..n_frames / 100 {
+                // One second: [128 bands][100 frames].
+                let mut x = Vec::with_capacity(Q3A_MEL * 100);
+                for m in 0..Q3A_MEL {
+                    x.extend_from_slice(&mel[m * n_frames + ch * 100..][..100]);
                 }
-                let (h1, hh1, ww1) = conv2d_3x3_s2_p1_gelu(&patch, &self.c1_w, &self.c1_b, 1, 128, 100, 480);
-                let (h2, hh2, ww2) = conv2d_3x3_s2_p1_gelu(&h1, &self.c2_w, &self.c2_b, 480, hh1, ww1, 480);
-                let (h3, hh3, ww3) = conv2d_3x3_s2_p1_gelu(&h2, &self.c3_w, &self.c3_b, 480, hh2, ww2, 480);
-                // h3: [480, 16, 13] -> for each ox in 0..ww3: feat[c * 16 + oy] -> conv_out -> + pos_embd[ox]
-                for ox in 0..ww3 {
-                    let mut feat = vec![0f32; 480 * hh3];
-                    for c in 0..480 {
-                        for oy in 0..hh3 {
-                            feat[c * hh3 + oy] = h3[(c * hh3 + oy) * ww3 + ox];
-                        }
-                    }
-                    let mut tok = vec![0f32; self.d_model];
-                    self.mv(&self.conv_out_w, &feat, &mut tok);
-                    for i in 0..self.d_model {
-                        tok[i] += self.pos_embd[ox * self.d_model + i];
-                    }
-                    tokens.push(tok);
+                let (mut h, mut w) = (Q3A_MEL, 100);
+                for i in 0..3 {
+                    x = self.conv(i, &x, h, w)?;
+                    (h, w) = (h.div_ceil(2), w.div_ceil(2));
                 }
+                // One token per column, its features ordered [channel][band].
+                let mut feat = vec![0f32; w * Q3A_CH * h];
+                for (p, r) in x.chunks_exact(Q3A_CH).enumerate() {
+                    let (oy, ox) = (p / w, p % w);
+                    for (c, v) in r.iter().enumerate() {
+                        feat[(ox * Q3A_CH + c) * h + oy] = *v;
+                    }
+                }
+                let mut t = self.conv_out.apply(g, &feat, w);
+                add(&mut t, &self.pos_embd);
+                hid.extend(t);
             }
-            let n_pos = tokens.len();
-            let hd = self.d_model / self.n_head;
-            let scale = 1.0 / (hd as f32).sqrt();
-
-            // 24-layer bidirectional Transformer encoder
-            for l in &self.layers {
-                let normed: Vec<Vec<f32>> = tokens.iter().map(|t| layer_norm(t, &l.ln1_w, &l.ln1_b, self.eps)).collect();
-                let mut qs = vec![vec![0f32; self.d_model]; n_pos];
-                let mut ks = vec![vec![0f32; self.d_model]; n_pos];
-                let mut vs = vec![vec![0f32; self.d_model]; n_pos];
-                for t in 0..n_pos {
-                    self.mv(&l.wq, &normed[t], &mut qs[t]);
-                    self.mv(&l.wk, &normed[t], &mut ks[t]);
-                    self.mv(&l.wv, &normed[t], &mut vs[t]);
-                    for i in 0..self.d_model {
-                        qs[t][i] += l.bq[i];
-                        ks[t][i] += l.bk[i];
-                        vs[t][i] += l.bv[i];
-                    }
-                }
-                let attn_all: Vec<Vec<f32>> = (0..n_pos)
-                    .into_par_iter()
-                    .map(|t| {
-                        let mut out = vec![0f32; self.d_model];
-                        for h in 0..self.n_head {
-                            let qh = &qs[t][h * hd..(h + 1) * hd];
-                            let mut sc = vec![0f32; n_pos];
-                            let mut mx = f32::NEG_INFINITY;
-                            for s in 0..n_pos {
-                                let kh = &ks[s][h * hd..(h + 1) * hd];
-                                let mut dot = 0f32;
-                                for d in 0..hd {
-                                    dot += qh[d] * kh[d];
-                                }
-                                sc[s] = dot * scale;
-                                if sc[s] > mx {
-                                    mx = sc[s];
-                                }
-                            }
-                            let mut denom = 0f32;
-                            for v in &mut sc {
-                                *v = (*v - mx).exp();
-                                denom += *v;
-                            }
-                            let inv = 1.0 / denom;
-                            for s in 0..n_pos {
-                                let w = sc[s] * inv;
-                                let vh = &vs[s][h * hd..(h + 1) * hd];
-                                for d in 0..hd {
-                                    out[h * hd + d] += w * vh[d];
-                                }
-                            }
-                        }
-                        out
-                    })
-                    .collect();
-                for t in 0..n_pos {
-                    let mut o = vec![0f32; self.d_model];
-                    self.mv(&l.wo, &attn_all[t], &mut o);
-                    for i in 0..self.d_model {
-                        tokens[t][i] += o[i] + l.bo[i];
-                    }
-                    let n2 = layer_norm(&tokens[t], &l.ln2_w, &l.ln2_b, self.eps);
-                    let mut up = vec![0f32; self.d_ff];
-                    self.mv(&l.ff_up, &n2, &mut up);
-                    for i in 0..self.d_ff {
-                        up[i] = gelu_erf(up[i] + l.ff_up_b[i]);
-                    }
-                    let mut dn = vec![0f32; self.d_model];
-                    self.mv(&l.ff_dn, &up, &mut dn);
-                    for i in 0..self.d_model {
-                        tokens[t][i] += dn[i] + l.ff_dn_b[i];
-                    }
-                }
-            }
-
-            // post_ln + 2-layer GELU_ERF projector
-            for t in 0..n_pos {
-                let pn = layer_norm(&tokens[t], &self.post_ln_w, &self.post_ln_b, self.eps);
-                let mut m1 = vec![0f32; self.d_model];
-                self.mv(&self.mm1_w, &pn, &mut m1);
-                for i in 0..self.d_model {
-                    m1[i] = gelu_erf(m1[i] + self.mm1_b[i]);
-                }
-                let mut m2 = vec![0f32; self.d_proj];
-                self.mv(&self.mm2_w, &m1, &mut m2);
-                for i in 0..self.d_proj {
-                    m2[i] += self.mm2_b[i];
-                }
-                all_out.push(m2);
-            }
+            let n = hid.len() / d;
+            #[cfg(feature = "vulkan")]
+            let hid = match &self.gpu {
+                Some(v) => v.enc.run(&hid, n)?,
+                None => self.enc.run(hid, n),
+            };
+            #[cfg(not(feature = "vulkan"))]
+            let hid = self.enc.run(hid, n);
+            let mut y = self.mm[0].apply(g, &self.post.rows(&hid, self.enc.eps), n);
+            y.par_iter_mut().for_each(|v| *v = gelu_erf(*v));
+            let y = self.mm[1].apply(g, &y, n);
+            all_out.extend(y.chunks_exact(self.mm[1].out_width()).map(|r| r.to_vec()));
         }
-        all_out
+        Ok(all_out)
     }
+}
+
+/// Cuts a recording into pieces of at most `max` samples, each cut at the quietest tenth of a second in the last quarter
+/// of its piece, so that words stay whole.
+fn split_at_pauses(x: &[f32], max: usize) -> Vec<&[f32]> {
+    const STEP: usize = 1600;
+    let mut out = Vec::new();
+    let mut rest = x;
+    while rest.len() > max {
+        let from = max - max / 4;
+        let energy = |i: usize| rest[i..i + STEP].iter().map(|v| v * v).sum::<f32>();
+        let at = (from..max - STEP)
+            .step_by(STEP / 2)
+            .min_by(|a, b| energy(*a).total_cmp(&energy(*b)))
+            .map_or(max, |i| i + STEP / 2);
+        let (a, b) = rest.split_at(at);
+        out.push(a);
+        rest = b;
+    }
+    out.push(rest);
+    out
 }
 
 pub struct Qwen3AsrEngine {
@@ -1158,7 +1109,14 @@ impl Qwen3AsrEngine {
         mmproj_path: impl AsRef<Path>,
         backend: BackendKind,
     ) -> Result<Self, EngineError> {
-        let encoder = Qwen3AEncoder::load(mmproj_path)?;
+        #[allow(unused_mut)]
+        let mut encoder = Qwen3AEncoder::load(mmproj_path)?;
+        #[cfg(feature = "vulkan")]
+        if backend != BackendKind::CpuAvx2 {
+            if let Err(e) = encoder.use_gpu() {
+                eprintln!("[asr] audio encoder on the CPU: {e}");
+            }
+        }
         let decoder = NativeEngine::load(
             model_path,
             EngineOptions {
@@ -1183,7 +1141,7 @@ impl Qwen3AsrEngine {
 
     /// Transcribes 16 kHz mono samples in [-1, 1].
     pub fn transcribe_samples(&mut self, samples: &[f32], max_tokens: usize) -> Result<String, EngineError> {
-        let audio_embds = self.encoder.encode_samples(samples);
+        let audio_embds = self.encoder.encode_samples(samples)?;
         let prefix = self.decoder.tokenizer.encode("<|im_start|>user\n<|audio_start|>", false, true);
         let suffix = self
             .decoder
@@ -1193,9 +1151,108 @@ impl Qwen3AsrEngine {
     }
 }
 
+/// The audio projector next to a model: the first `mmproj*.gguf` in its folder.
+pub fn find_mmproj(model: &Path) -> Option<std::path::PathBuf> {
+    let mut found: Vec<_> = std::fs::read_dir(model.parent()?)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("mmproj") && n.ends_with(".gguf"))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+/// A loaded speech-to-text model of any supported kind.
+pub enum AsrEngine {
+    Qwen3(Box<Qwen3AsrEngine>),
+    Whisper(Box<crate::whisper::WhisperEngine>),
+}
+
+impl AsrEngine {
+    /// `mmproj`: the audio projector, for models that have one. HIP runs Whisper on Vulkan, like the image encoders.
+    pub fn load(model: &Path, mmproj: Option<&Path>, backend: BackendKind) -> Result<Self, EngineError> {
+        let g = GgufFile::open(model).map_err(|e| EngineError::Gguf(e.to_string()))?;
+        if g.architecture() == Some("whisper") {
+            let e = crate::whisper::WhisperEngine::load(model, backend != BackendKind::CpuAvx2)?;
+            return Ok(Self::Whisper(Box::new(e)));
+        }
+        let mmproj = mmproj.ok_or_else(|| EngineError::Unsupported("this speech model needs its mmproj file".into()))?;
+        Ok(Self::Qwen3(Box::new(Qwen3AsrEngine::load_with_backend(model, mmproj, backend)?)))
+    }
+
+    pub fn backend_name(&self) -> String {
+        match self {
+            Self::Qwen3(e) => e.decoder.backend_name().to_string(),
+            Self::Whisper(e) => e.backend_name().to_string(),
+        }
+    }
+
+    /// Transcribes 16 kHz mono samples. `language`: an ISO 639-1 code, or None to detect it.
+    pub fn transcribe(&mut self, samples: &[f32], language: Option<&str>) -> Result<Transcript, EngineError> {
+        match self {
+            Self::Whisper(e) => e.transcribe(samples, language),
+            Self::Qwen3(e) => {
+                let mut out = Transcript {
+                    duration: samples.len() as f32 / 16000.0,
+                    ..Default::default()
+                };
+                // Two minutes are about 1600 audio tokens; the context holds 4096.
+                let mut at = 0usize;
+                for part in split_at_pauses(samples, 120 * 16000) {
+                    if crate::whisper::is_silent(part) {
+                        at += part.len();
+                        continue;
+                    }
+                    let raw = e.transcribe_samples(part, 64 + 12 * (part.len() / 16000))?;
+                    let (head, text) = raw.split_once("<asr_text>").unwrap_or(("", &raw));
+                    let start = at as f32 / 16000.0;
+                    at += part.len();
+                    if let Some(l) = head.trim().strip_prefix("language ").map(str::trim) {
+                        if !l.is_empty() && l != "None" {
+                            out.language.get_or_insert(l.to_string());
+                        }
+                    }
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        if !out.text.is_empty() {
+                            out.text.push(' ');
+                        }
+                        out.text.push_str(text);
+                        out.segments.push(AsrSegment {
+                            start,
+                            end: at as f32 / 16000.0,
+                            text: text.to_string(),
+                        });
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_recordings_are_cut_in_pauses() {
+        // Loud, with quiet spots at 90 and 180 (in units of 1600 samples).
+        let x: Vec<f32> = (0..250 * 1600)
+            .map(|i| if [90, 180].contains(&(i / 1600)) { 0.0 } else { 0.5 })
+            .collect();
+        let p = split_at_pauses(&x, 100 * 1600);
+        assert_eq!(p.iter().map(|a| a.len()).sum::<usize>(), x.len());
+        assert!(p.iter().all(|a| a.len() <= 100 * 1600));
+        assert_eq!(p[0].len() / 1600, 90);
+        assert_eq!((p[0].len() + p[1].len()) / 1600, 180);
+        assert_eq!(split_at_pauses(&x[..10], 100).len(), 1);
+    }
 
     #[test]
     fn wav_parser_and_mel_spectrogram_smoke() {

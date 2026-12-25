@@ -69,7 +69,20 @@ indexer keys in GTT, `OCAK_QWEN4_RAW_GTT=1` by default); after an 11k-token prom
 about 58 tok/s, and at 131k context (`OCAK_QWEN4_GROW=0`) at ~70 tok/s. Its decode speed varies most between runs
 (78-107 tok/s in the same test, every MTP draft accepted) and is lower on text that is harder to predict.
 
-Qwen3-ASR-1.7B transcribes a short clip in about 1.5 s end to end.
+Speech to text (`ocak asr`, model already loaded, greedy, 2026-12-25; an English audiobook chapter):
+
+| Model | 17 s clip | 5 minutes | 20 minutes |
+| :--- | ---: | ---: | ---: |
+| Whisper large-v3-turbo Q8_0 | 0.64 s | | 32.9 s (36x real time) |
+| Whisper large-v3-turbo Q4_K_M | 0.64 s | 7.8 s | |
+| Whisper large-v3 Q4_K_M | 1.32 s | 13.9 s | |
+| Whisper small Q4_K_M | 0.44 s | 4.2 s | |
+| Whisper base Q4_K_M | 0.22 s | 1.8 s | |
+| Whisper tiny.en Q4_K_M | 0.16 s | 1.3 s | |
+| Qwen3-ASR-1.7B Q8_0 | 0.88 s | | 41.8 s (29x real time) |
+
+On the 20 minutes, Whisper turbo and Qwen3-ASR both got 96% of the book's words. On the CPU (Ryzen 5 5600) Whisper turbo
+needs about 10 s per 30 s window.
 
 ## HIP (`--backend hip`)
 

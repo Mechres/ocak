@@ -2805,7 +2805,33 @@ impl NativeEngine {
             )?;
             pos += 1;
         }
-        for emb in embds {
+        // Audio rows are causal with plain positions: one batch, or one by one on executors without batches.
+        let zeros = vec![0f32; self.cfg.n_embd];
+        let ds = vec![vec![zeros.as_slice(); self.cfg.n_deepstack]; embds.len()];
+        let rows: Vec<&[f32]> = embds.iter().map(|e| e.as_slice()).collect();
+        let rope: Vec<[i32; 3]> = (pos..pos + embds.len()).map(|p| [p as i32; 3]).collect();
+        for p in pos..pos + embds.len() {
+            ensure_page(&mut self.pager, pages, p)?;
+        }
+        let out = Out {
+            logits: false,
+            hidden: false,
+        };
+        self.exec.set_media_audio(true);
+        let batch = match embds.is_empty() {
+            true => Ok(()),
+            false => self.exec.forward_image_batch(&rows, &ds, pos, &rope, pages, out),
+        };
+        self.exec.set_media_audio(false);
+        let one_by_one = match batch {
+            Ok(()) => {
+                pos += embds.len();
+                &[]
+            }
+            Err(EngineError::Unsupported(_)) => embds,
+            Err(e) => return Err(e),
+        };
+        for emb in one_by_one {
             ensure_page(&mut self.pager, pages, pos)?;
             self.exec.forward_embd(
                 emb,

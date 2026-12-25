@@ -37,6 +37,7 @@ notes on its features, backends and limits. The short list is in the [README](..
 | `deepseek2` | DeepSeek-V2 / V2-Lite / V3 / R1, GLM-4.7-Flash (30B-A3B), Kimi-K2 | Multi-head Latent Attention (MLA) with absorbed decode + generalized unabsorbed flash prefill (`192/128` and `256/256`: GLM-4.7-Flash 4K prefill 729 tok/s, `2.75×` vs absorbed), leading dense layers, softmax or sigmoid MoE with selection bias + shared expert, VRAM + GTT + Bonus-Clock LRFU expert cache (512/64: 809 tok/s prefill / 63 tok/s decode on 12 GB RX 6700 XT); Vulkan and CPU |
 | `xing4_0` | Xing4.0-29B-A4B | 64-expert MoE, MLA attention, hyper-connections |
 | `inkling2_loop` | Inkling-2-Mini (26.4B) | looped 128-expert MoE, NVFP4 |
-| `qwen3a` + `qwen3vl` | Qwen3-ASR-1.7B | speech to text (`/v1/audio/transcriptions`) |
+| `qwen3a` + `qwen3vl` | Qwen3-ASR-1.7B | speech to text (`/v1/audio/transcriptions`, `ocak asr`); audio encoder on Vulkan or the CPU |
+| `whisper` | OpenAI Whisper, all sizes: tiny to large-v3 and large-v3-turbo, also the English-only ones (GGUFs with `stt.whisper.*` metadata, e.g. `handy-computer/whisper-large-v3-turbo-gguf`) | speech to text in about 100 languages with timestamps; one file, no projector; Vulkan and CPU |
 
 Other architectures can be served through a managed `llama-server` bridge.

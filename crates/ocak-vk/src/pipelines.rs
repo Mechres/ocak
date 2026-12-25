@@ -175,6 +175,7 @@ pub(crate) struct Pipelines {
     pub(crate) clamp: PipelineBundle,
     pub(crate) mul_cols_act: PipelineBundle,
     pub(crate) audio_local_attn: PipelineBundle,
+    pub(crate) attention_one: PipelineBundle,
     pub(crate) glu_dwconv: PipelineBundle,
     pub(crate) attention_bidir_64: PipelineBundle,
     pub(crate) attention_bidir_72: PipelineBundle,
@@ -370,6 +371,7 @@ impl Pipelines {
             &self.clamp,
             &self.mul_cols_act,
             &self.audio_local_attn,
+            &self.attention_one,
             &self.glu_dwconv,
             &self.attention_bidir_64,
             &self.attention_bidir_72,
@@ -830,6 +832,12 @@ impl Pipelines {
             )?,
             clamp: bp(include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")), "clamp", 1, 16)?,
             mul_cols_act: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mul_cols_act.spv")), "mul_cols_act", 2, 24)?,
+            attention_one: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_one.spv")),
+                "attention_one",
+                4,
+                16,
+            )?,
             audio_local_attn: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/audio_local_attn.spv")),
                 "audio_local_attn",

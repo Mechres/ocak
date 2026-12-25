@@ -1860,6 +1860,22 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Attention of one query row `q` (`[d]`) over the first `n` rows of `k` / `v`, without positions or mask (see
+    /// `attention_one.comp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_one(&mut self, q: &Buffer, k: &Buffer, v: &Buffer, out: &Buffer, n: u32, d: u32, head_dim: u32, scale: f32) {
+        assert!(head_dim <= 64 && head_dim.is_multiple_of(4) && (1..=2048).contains(&n) && d.is_multiple_of(head_dim));
+        let pc = [n, d, head_dim, scale.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.attention_one,
+            &[q.buf, k.buf, v.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            d / head_dim,
+            1,
+            1,
+        );
+    }
+
     /// GLU over `gl` (`n` rows of `2 * d`) followed by a causal depthwise convolution with `taps` taps per channel
     /// (`w`: `[d][taps]`), see `glu_dwconv.comp`.
     pub fn glu_dwconv(&mut self, gl: &Buffer, w: &Buffer, out: &Buffer, n: u32, d: u32, taps: u32) {

@@ -2,7 +2,7 @@
 use crate::*;
 use ocak_engine::{EngineOptions, NativeEngine};
 use ocak_federation::{hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge, MergenBridge, StrataBridge};
-use ocak_gguf::catalog::{scan, CatalogEntry};
+use ocak_gguf::catalog::{is_speech_arch, scan, CatalogEntry};
 use ocak_gguf::preset::Presets;
 use ocak_sysfs::{
     cpu_info, discover_amd_gpu, host_memory, Admission, CpuInfo, GpuDevice, GpuTelemetry, HostMemory, ModelResidencyState,
@@ -35,7 +35,7 @@ pub struct AppState {
     pub(crate) governor: Mutex<VramGovernor>,
     pub(crate) load_lock: Mutex<()>,
     pub(crate) native: Mutex<Option<ActiveNative>>,
-    pub(crate) asr: Mutex<Option<(String, ocak_engine::asr::Qwen3AsrEngine)>>,
+    pub(crate) asr: Mutex<Option<(String, ocak_engine::asr::AsrEngine)>>,
     /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
     pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::VisionEncoder>)>>,
     /// Hugging Face downloads started from the web UI.
@@ -147,7 +147,7 @@ pub(crate) fn resolve_draft_choice(
 }
 
 pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
-    if ocak_engine::is_native_arch(&e.arch) {
+    if ocak_engine::is_native_arch(&e.arch) || is_speech_arch(&e.arch) {
         "native-vulkan"
     } else {
         "bridge-llama"
@@ -229,6 +229,9 @@ impl AppState {
     pub(crate) fn modalities(&self, e: &CatalogEntry) -> Vec<&'static str> {
         if e.is_mmproj {
             return Vec::new();
+        }
+        if e.is_speech() {
+            return vec!["audio"];
         }
         let mut out = vec!["text"];
         if let Some(mmproj) = self.vision_mmproj(e) {
@@ -571,7 +574,13 @@ impl AppState {
             .or_else(|| {
                 // Substring fallback: lowercase the query once, not per catalog entry.
                 let q = clean.to_lowercase();
-                catalog.iter().find(|e| !e.is_mmproj && e.id.to_lowercase().contains(&q))
+                let hit = |e: &&CatalogEntry| !e.is_mmproj && e.id.to_lowercase().contains(&q);
+                // A part of a name means a chat model when there is one.
+                catalog
+                    .iter()
+                    .filter(|e| !is_speech_arch(&e.arch))
+                    .find(hit)
+                    .or_else(|| catalog.iter().find(hit))
             })
             .cloned()
     }
@@ -660,7 +669,7 @@ impl AppState {
         }
     }
 
-    pub async fn ensure_asr(&self, entry: &CatalogEntry, mmproj: &std::path::Path) -> Result<(), String> {
+    pub async fn ensure_asr(&self, entry: &CatalogEntry, mmproj: Option<&std::path::Path>) -> Result<(), String> {
         {
             let asr = self.asr.lock().await;
             if asr.as_ref().map(|(aid, _)| aid.as_str()) == Some(entry.id.as_str()) {
@@ -676,7 +685,7 @@ impl AppState {
                 return Ok(());
             }
         }
-        let mm_size = std::fs::metadata(mmproj).map(|m| m.len()).unwrap_or(0);
+        let mm_size = mmproj.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
         let est = entry.size_bytes + mm_size + 512 * 1024 * 1024;
         let evict = {
             let mut g = self.governor.lock().await;
@@ -704,13 +713,12 @@ impl AppState {
             .await
             .set_state(&entry.id, est, ModelResidencyState::Loading, Instant::now());
         let model_path = entry.path.clone();
-        let mmproj_owned = mmproj.to_path_buf();
+        let mmproj_owned = mmproj.map(|p| p.to_path_buf());
         let backend = self.cfg.backend;
-        let res =
-            tokio::task::spawn_blocking(move || ocak_engine::asr::Qwen3AsrEngine::load_with_backend(&model_path, &mmproj_owned, backend))
-                .await
-                .map_err(|e| format!("join error: {e}"))
-                .and_then(|r| r.map_err(|e| format!("ASR load failed: {e}")));
+        let res = tokio::task::spawn_blocking(move || ocak_engine::asr::AsrEngine::load(&model_path, mmproj_owned.as_deref(), backend))
+            .await
+            .map_err(|e| format!("join error: {e}"))
+            .and_then(|r| r.map_err(|e| format!("ASR load failed: {e}")));
         let eng = match res {
             Ok(e) => e,
             Err(e) => {
@@ -789,6 +797,12 @@ impl AppState {
     }
 
     pub async fn ensure_native(&self, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
+        if is_speech_arch(&entry.arch) {
+            return Err(format!(
+                "`{}` turns speech into text and cannot chat; send audio to /v1/audio/transcriptions",
+                entry.id
+            ));
+        }
         // Fast lock-free check so concurrent requests can join the continuous batcher immediately!
         let fast = self.active_meta.read().unwrap().clone();
         if let Some((id, fam, multi, _)) = fast {

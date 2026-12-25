@@ -809,7 +809,7 @@ function renderStatus(s) {
   lastModels = raw;
   renderModelTable();
   const seen = new Set();
-  const chatModels = sortModels(raw.filter(m => !m.is_mmproj && !/asr/i.test(m.id) && !seen.has(m.id) && seen.add(m.id)));
+  const chatModels = sortModels(raw.filter(m => !m.is_mmproj && (m.modalities || ['text']).includes('text') && !seen.has(m.id) && seen.add(m.id)));
   const sig = chatModels.map(m => m.id + ':' + m.residency + ':' + (m.modalities || []).join(',')).join('|');
   if (sig !== models.sig) { models = chatModels; models.sig = sig; fillModelSelect(); if (!current() || !current().messages.length) renderThread(); }
 }

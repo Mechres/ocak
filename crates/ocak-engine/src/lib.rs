@@ -1,6 +1,7 @@
 //! Native transformer engine: llama/qwen2/qwen3/gemma3 dense and Qwen3-MoE GGUF models on Vulkan or CPU.
 pub mod arch;
 pub mod asr;
+mod audio_enc;
 pub mod audio_gemma;
 #[cfg(feature = "vulkan")]
 pub mod audio_gemma_vk;
@@ -57,6 +58,7 @@ pub mod vision_muse_vk;
 pub mod vision_vk;
 #[cfg(feature = "vulkan")]
 pub mod vk_exec;
+pub mod whisper;
 pub mod xing_exec;
 #[cfg(feature = "hip")]
 pub mod xing_hip;

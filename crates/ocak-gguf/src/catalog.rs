@@ -20,6 +20,23 @@ pub struct CatalogEntry {
     pub is_mmproj: bool,
 }
 
+/// Architectures that only turn speech into text. They run from one file and cannot chat.
+pub fn is_speech_arch(arch: &str) -> bool {
+    arch == "whisper"
+}
+
+/// Whether a model is for speech to text: by its architecture, or by the word `asr` in its name (Qwen3-ASR's decoder has
+/// a chat model's architecture).
+pub fn is_speech_model(id: &str, arch: &str) -> bool {
+    is_speech_arch(arch) || id.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case("asr"))
+}
+
+impl CatalogEntry {
+    pub fn is_speech(&self) -> bool {
+        !self.is_mmproj && is_speech_model(&self.id, &self.arch)
+    }
+}
+
 fn quant_summary(g: &GgufFile) -> String {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for t in &g.tensors {

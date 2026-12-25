@@ -1,0 +1,67 @@
+#version 460
+// Plain attention of one query row over `n` cached rows (Whisper decoder: self attention over the tokens so far, cross
+// attention over the encoder output): q `[d]`, k / v `[n][d]`, no positions and no mask. One workgroup per head;
+// head_dim <= 64 and a multiple of 4, n <= 2048.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { vec4 q[]; };
+layout(set = 0, binding = 1) readonly buffer K { vec4 k[]; };
+layout(set = 0, binding = 2) readonly buffer V { vec4 v[]; };
+layout(set = 0, binding = 3) writeonly buffer O { vec4 o[]; };
+layout(push_constant) uniform PC { uint n; uint d; uint hd; float scale; } pc;
+shared vec4 Qs[16];
+shared float S[2048];
+// Per thread: first (max, sum of the weights), then its part of the output.
+shared vec4 R[256];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint d4 = pc.d >> 2;
+    uint h4 = pc.hd >> 2;
+    uint base = gl_WorkGroupID.x * h4;
+    if (t < 16u) Qs[t] = t < h4 ? q[base + t] * pc.scale : vec4(0.0);
+    barrier();
+    float m = -1.0e30;
+    for (uint s = t; s < pc.n; s += 256u) {
+        float acc = 0.0;
+        for (uint i = 0u; i < h4; ++i) acc += dot(Qs[i], k[s * d4 + base + i]);
+        S[s] = acc;
+        m = max(m, acc);
+    }
+    R[t] = vec4(m, 0.0, 0.0, 0.0);
+    // Reduce in two steps of 16.
+    barrier();
+    if (t < 16u) {
+        for (uint i = 1u; i < 16u; ++i) R[t].x = max(R[t].x, R[t + 16u * i].x);
+    }
+    barrier();
+    m = R[0].x;
+    for (uint i = 1u; i < 16u; ++i) m = max(m, R[i].x);
+    barrier();
+    float l = 0.0;
+    for (uint s = t; s < pc.n; s += 256u) {
+        float p = exp(S[s] - m);
+        S[s] = p;
+        l += p;
+    }
+    R[t] = vec4(l, 0.0, 0.0, 0.0);
+    barrier();
+    if (t < 16u) {
+        for (uint i = 1u; i < 16u; ++i) R[t].x += R[t + 16u * i].x;
+    }
+    barrier();
+    l = R[0].x;
+    for (uint i = 1u; i < 16u; ++i) l += R[i].x;
+    barrier();
+    // 16 output vectors, 16 threads for each, every 16th row per thread.
+    uint c = t & 15u;
+    vec4 acc = vec4(0.0);
+    if (c < h4) {
+        for (uint s = t >> 4; s < pc.n; s += 16u) acc += S[s] * v[s * d4 + base + c];
+    }
+    R[t] = acc;
+    barrier();
+    if (t < h4) {
+        acc = R[t];
+        for (uint i = 1u; i < 16u; ++i) acc += R[t + 16u * i];
+        o[base + t] = acc / l;
+    }
+}

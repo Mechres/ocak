@@ -205,6 +205,11 @@ Decided against, or not possible here, with the reason:
   core rate without a warning, and `opus-decoder` panics in debug builds on some 60 ms CELT frames (an overflowing
   shift in the collapse mask; harmless in release, and caught either way). The Qwen3-ASR
   `/v1/audio/transcriptions` route reads the multipart `file` part (or a raw body) with any of these. Encoding: ~0.3 s per 30 s on Vulkan, ~3.3 s on the CPU.
+- **Whisper (`whisper`)**: `whisper.rs` (CPU decoder, Vulkan decoder, windows and timestamp rules after OpenAI's code)
+  and `audio_enc.rs` (the encoder, CPU and Vulkan, shared with Qwen3-ASR). Same text as whisper.cpp on short clips; on 20
+  minutes of an audiobook 96% of the book's words with no gaps. GPU against CPU: `whisper::tests::gpu_matches_cpu` with
+  `OCAK_TEST_WHISPER_MODEL`. Not done: translation to English, word timestamps, the text of the last window as context,
+  and whisper.cpp's own `ggml-*.bin` files.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are

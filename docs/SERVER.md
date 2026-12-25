@@ -22,7 +22,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
 | `POST` | `/v1/embeddings` | L2-normalised mean-pooled embeddings |
-| `POST` | `/v1/audio/transcriptions` | Speech to text with Qwen3-ASR (multipart `file` or a raw body; WAV, MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM); Gemma 4 takes audio in chat messages instead |
+| `POST` | `/v1/audio/transcriptions` | Speech to text with Whisper or Qwen3-ASR (multipart `file` or a raw body of up to 64 MB and 2 hours; WAV, MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM). Fields: `model` (`whisper-1` picks an installed Whisper), `language` (two-letter code, Whisper only; detected when missing) and `response_format`: `json`, `text`, `verbose_json`, `srt` or `vtt`. Gemma 4 takes audio in chat messages instead |
 | `POST` | `/v1/messages` | Anthropic Messages API (streaming, tools, thinking) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
 | `GET` | `/v1/ocak/status` | Loaded model, context size, KV format and pages, GPU / host telemetry |
