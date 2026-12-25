@@ -168,6 +168,15 @@ fn res_dev_enabled() -> bool {
     })
 }
 
+/// True when the device-resident batched prefill path is enabled (`OCAK_QWEN4_BATCH_DEV=0` or
+/// `false` falls back to the host-orchestrated `run_batch`).
+fn batch_dev_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        !std::env::var("OCAK_QWEN4_BATCH_DEV").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
+}
+
 /// Debug bisect for the res_dev path: bit 1 forces host attention, 2 host GDN, 4 host FFN
 /// (`OCAK_QWEN4_RES_DEV_HOST`). The HC kernels stay on device regardless.
 fn res_dev_host_mask() -> u32 {
@@ -563,6 +572,15 @@ pub struct Qwen4HipExec {
     bxq: HipBuffer,
     bxsc: HipBuffer,
     by: HipBuffer,
+    // Device-resident batched prefill scratch (allocated before the expert budget): the batch residual,
+    // the mixed activation, the sub-layer output, PLE embeddings, the shared-expert gates and the HC
+    // low-rank activations all stay in VRAM across the whole layer loop.
+    res_batch: HipBuffer,
+    cur_batch: HipBuffer,
+    y_batch: HipBuffer,
+    ple_emb_batch: HipBuffer,
+    sg_batch: HipBuffer,
+    hc_inp_batch: HipBuffer,
     // VRAM routed experts (None when every layer runs on the CPU).
     moe_ops: Option<HipMoeOps>,
     ex: Option<HipExScratch>,
@@ -1302,6 +1320,20 @@ impl Qwen4HipExec {
         let bxq = ctx.alloc_buffer(BATCH_MAX * ch).map_err(map_e)?;
         let bxsc = ctx.alloc_buffer(BATCH_MAX * (ch / 32) * 16).map_err(map_e)?;
         let by = ctx.alloc_buffer(BATCH_MAX * xn_rows * 4).map_err(map_e)?;
+        // Device-resident batched prefill scratch (allocated before the expert budget, ~14.25 MiB).
+        let max_hc_up_k = layers
+            .iter()
+            .flat_map(|l| [&l.hc_attn, &l.hc_ffn])
+            .chain(std::iter::once(&head))
+            .map(|h| h.up.k as usize)
+            .max()
+            .unwrap_or(ch);
+        let res_batch = mk_f32(BATCH_MAX * ch)?;
+        let cur_batch = mk_f32(BATCH_MAX * n_embd)?;
+        let y_batch = mk_f32(BATCH_MAX * n_embd)?;
+        let ple_emb_batch = mk_f32(BATCH_MAX * n_embd)?;
+        let sg_batch = mk_f32(BATCH_MAX)?;
+        let hc_inp_batch = mk_f32(BATCH_MAX * max_hc_up_k)?;
         // Device KV cache of the full-attention layers, allocated before the expert budget. `top_k = 2048`
         // (with kpool 4) means every causal position is selected up to ~2048 tokens, so dense causal
         // attention is exact there; beyond it the host sparse path runs.
@@ -1676,6 +1708,12 @@ impl Qwen4HipExec {
             bxq,
             bxsc,
             by,
+            res_batch,
+            cur_batch,
+            y_batch,
+            ple_emb_batch,
+            sg_batch,
+            hc_inp_batch,
             moe_ops,
             ex,
             mtp: None,
@@ -2372,6 +2410,316 @@ impl Qwen4HipExec {
         self.kernels
             .hc_combine(&self.stream, res_dev, y_dev, inject_dev, self.n_embd as u32, self.hc as u32)
             .map_err(be)
+    }
+
+    /// Batched hyper-connection mixer on the device: `res` (`[batch][hc*n]`) -> `cur` (`[batch][n]`)
+    /// plus the inject tail in `hc_inject` (`[batch][hc]`), with no host round-trip. The per-stream RMS
+    /// norm writes the `[t][s][d]` Q8 layout directly (`rms_norm_strided_q8`) and the epilogue runs the
+    /// same `hc_lo` arithmetic (including the `1/hc` scaling before the head/inject split).
+    fn hc_mix_batch_dev(
+        &self,
+        hcw: &HipHc,
+        with_inject: bool,
+        res: &HipBuffer,
+        cur: &HipBuffer,
+        inject: &HipBuffer,
+        batch: usize,
+    ) -> Result<(), EngineError> {
+        let _p = phase::begin(phase::HC);
+        let (n_embd, hc) = (self.n_embd, self.hc);
+        let ch = hc * n_embd;
+        let moe = self.moe_ops.as_ref().ok_or_else(|| unsupported("qwen4exp: batch_dev needs the MoE kernels"))?;
+        for s in 0..hc {
+            let nw = hcw.norm_dev.sub_buffer(s * n_embd * 4, n_embd * 4).map_err(be)?;
+            moe.rms_norm_strided_q8(
+                &self.stream,
+                res,
+                (s * n_embd) as u32,
+                ch as u32,
+                &nw,
+                0,
+                &self.bx,
+                (s * n_embd) as u32,
+                ch as u32,
+                &self.bxq,
+                &self.bxsc,
+                n_embd as u32,
+                batch as u32,
+                self.eps,
+            )
+            .map_err(be)?;
+        }
+        let down = match (hcw.down_inject.as_ref(), hcw.down.as_ref()) {
+            (Some(di), _) => di,
+            (None, Some(d)) => d,
+            (None, None) => return Err(unsupported("qwen4exp: hyper-connection has no down projection")),
+        };
+        self.gpu_mm_launch(down, batch, &self.by)?;
+        let rows = down.m as usize;
+        let inp_rows = rows - if with_inject { hc } else { 0 };
+        self.kernels
+            .hc_lo(&self.stream, &self.by, &self.hc_inp_batch, inject, rows as u32, hc as u32, with_inject, batch as u32)
+            .map_err(be)?;
+        if hcw.up.ty.uses_q8_act() {
+            self.kernels
+                .quant_q8(&self.stream, &self.hc_inp_batch, &self.bxq, &self.bxsc, (batch * inp_rows / 32) as u32)
+                .map_err(be)?;
+        }
+        self.gpu_mm_launch_from_x(&hcw.up, batch, &self.hc_inp_batch, &self.by)?;
+        self.kernels
+            .hc_reduce_batch(&self.stream, &self.bx, &self.by, cur, n_embd as u32, hc as u32, batch as u32)
+            .map_err(be)?;
+        Ok(())
+    }
+
+    /// Batched hyper-connection combine on the device: `res[t][s*n+d] += y[t][d] * 2*sigmoid(inject[t][s])`.
+    fn hc_combine_batch_dev(&self, res: &HipBuffer, y: &HipBuffer, inject: &HipBuffer, batch: usize) -> Result<(), EngineError> {
+        self.kernels
+            .hc_combine_batch(&self.stream, res, y, inject, self.n_embd as u32, self.hc as u32, batch as u32)
+            .map_err(be)
+    }
+
+    /// Batched device PLE for one layer: the per-token n-gram embeddings are already in `ple_emb_batch`;
+    /// each token runs the PLE projections/norms/gate/conv on the stream in order (history updates
+    /// sequentially), updating `res_batch[t]` in place with no host uploads or syncs.
+    fn ple_batch_dev(&self, il: usize, batch: usize) -> Result<(), EngineError> {
+        let _p = phase::begin(phase::PLE);
+        let l = &self.layers[il];
+        let (n_embd, hc) = (self.n_embd, self.hc);
+        let ch = hc * n_embd;
+        let key_w = l.ple_key_dev.as_ref().unwrap();
+        let val_w = l.ple_value_dev.as_ref().unwrap();
+        let (kern, dil) = self.ple_hash.as_ref().map_or((0, 0), |h| (h.conv_kernel, h.ngram));
+        for t in 0..batch {
+            let emb = self.ple_emb_batch.sub_buffer(t * n_embd * 4, n_embd * 4).map_err(be)?;
+            let res = self.res_batch.sub_buffer(t * ch * 4, ch * 4).map_err(be)?;
+            self.kernels
+                .quant_q8(&self.stream, &emb, &self.xq, &self.xsc, (n_embd / 32) as u32)
+                .map_err(be)?;
+            self.mv_from_dev(key_w, &emb, &self.ple_key_buf)?;
+            self.mv_from_dev(val_w, &emb, &self.ple_val_buf)?;
+            let st = &self.stream;
+            self.qops
+                .rms_norm_groups(st, &self.ple_key_buf, l.ple_norm_key_dev.as_ref().unwrap(), &self.ple_keyn_buf, n_embd as u32, hc as u32, self.eps)
+                .map_err(be)?;
+            self.qops
+                .rms_norm_groups(st, &res, l.ple_norm_query_dev.as_ref().unwrap(), &self.ple_qn_buf, n_embd as u32, hc as u32, self.eps)
+                .map_err(be)?;
+            self.qops
+                .ple_gate(st, &self.ple_keyn_buf, &self.ple_qn_buf, &self.ple_val_buf, &self.ple_g_buf, n_embd as u32, hc as u32)
+                .map_err(be)?;
+            self.qops
+                .rms_norm_groups(st, &self.ple_g_buf, l.ple_norm_conv_dev.as_ref().unwrap(), &self.ple_nrm_buf, n_embd as u32, hc as u32, self.eps)
+                .map_err(be)?;
+            self.qops
+                .ple_conv(st, l.ple_hist_dev.as_ref().unwrap(), &self.ple_nrm_buf, l.ple_conv_dev.as_ref().unwrap(), &self.ple_g_buf, &res, ch as u32, kern as u32, dil as u32)
+                .map_err(be)?;
+        }
+        Ok(())
+    }
+
+    /// Batched device GDN for one layer: `cur_batch` (D2D-copied to `bx`, quantized when needed) ->
+    /// qkvz/beta_alpha matmuls on device -> chunk/step/per-token recurrence -> gated norm + Q8 ->
+    /// `ssm_out` qmm into `y_batch`. No host round-trip.
+    fn gdn_batch_dev(&self, il: usize, batch: usize) -> Result<(), EngineError> {
+        let _p = phase::begin(phase::GDN);
+        let l = &self.layers[il];
+        let g = l.mixer.gdn.as_ref().ok_or_else(|| unsupported("qwen4exp: no GDN device state"))?;
+        let (kh, vh, dim) = (self.ssm_k_heads, self.ssm_v_heads, self.ssm_dim);
+        let value_dim = vh * dim;
+        let conv_ch = 2 * kh * dim + value_dim;
+        let qkvz = l.mixer.qkvz.as_ref().unwrap();
+        let ba = l.mixer.beta_alpha.as_ref().unwrap();
+        let (q_rows, ba_rows) = (qkvz.m as usize, ba.m as usize);
+        self.bx
+            .copy_from_at_async(0, &self.cur_batch, 0, batch * self.n_embd * 4, &self.stream)
+            .map_err(be)?;
+        if qkvz.ty.uses_q8_act() || ba.ty.uses_q8_act() {
+            self.kernels
+                .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (batch * self.n_embd / 32) as u32)
+                .map_err(be)?;
+        }
+        self.gpu_mm_launch(qkvz, batch, &self.by)?;
+        self.gpu_mm_launch(ba, batch, &self.ba_batch)?;
+        if batch >= 256 && dim == 128 && gdn_chunk_enabled() {
+            self.hops
+                .ssm_conv_silu_rows(
+                    &self.stream, &self.by, &g.conv_w, &g.conv, &self.bx, conv_ch as u32, self.ssm_conv as u32,
+                    batch as u32, q_rows as u32, conv_ch as u32,
+                )
+                .map_err(be)?;
+            let alpha = self.ba_batch.sub_buffer(vh * 4, (batch * ba_rows - vh) * 4).map_err(be)?;
+            self.hops
+                .deltanet_chunk(
+                    &self.stream, &self.bx, &alpha, &self.ba_batch, &g.dt_bias, &g.a, &g.ssm, &self.attn_q,
+                    kh as u32, vh as u32, dim as u32, self.eps, batch as u32, ba_rows as u32,
+                )
+                .map_err(be)?;
+            let z = self.by.sub_buffer(conv_ch * 4, (batch * q_rows - conv_ch) * 4).map_err(be)?;
+            self.hops
+                .gated_rms_norm_sig_q8_batch(
+                    &self.stream, &self.attn_q, &g.norm_w, &z, &self.bx, &self.bxq, &self.bxsc, vh as u32,
+                    dim as u32, self.eps, batch as u32, q_rows as u32,
+                )
+                .map_err(be)?;
+        } else if batch >= 16 {
+            self.hops
+                .ssm_conv_silu_rows(
+                    &self.stream, &self.by, &g.conv_w, &g.conv, &self.bx, conv_ch as u32, self.ssm_conv as u32,
+                    batch as u32, q_rows as u32, conv_ch as u32,
+                )
+                .map_err(be)?;
+            let alpha = self.ba_batch.sub_buffer(vh * 4, (batch * ba_rows - vh) * 4).map_err(be)?;
+            self.hops
+                .deltanet_step_ab(
+                    &self.stream, &self.bx, &alpha, &self.ba_batch, &g.dt_bias, &g.a, &g.ssm, &self.attn_q,
+                    kh as u32, vh as u32, dim as u32, self.eps, batch as u32, ba_rows as u32,
+                )
+                .map_err(be)?;
+            let z = self.by.sub_buffer(conv_ch * 4, (batch * q_rows - conv_ch) * 4).map_err(be)?;
+            self.hops
+                .gated_rms_norm_sig_q8_batch(
+                    &self.stream, &self.attn_q, &g.norm_w, &z, &self.bx, &self.bxq, &self.bxsc, vh as u32,
+                    dim as u32, self.eps, batch as u32, q_rows as u32,
+                )
+                .map_err(be)?;
+        } else {
+            for t in 0..batch {
+                let x_t = self.by.sub_buffer(t * q_rows * 4, conv_ch * 4).map_err(be)?;
+                let z_t = self.by.sub_buffer(t * q_rows * 4 + conv_ch * 4, value_dim * 4).map_err(be)?;
+                let alpha_t = self.ba_batch.sub_buffer(t * ba_rows * 4 + vh * 4, vh * 4).map_err(be)?;
+                let beta_t = self.ba_batch.sub_buffer(t * ba_rows * 4, vh * 4).map_err(be)?;
+                let normed_t = self.bx.sub_buffer(t * value_dim * 4, value_dim * 4).map_err(be)?;
+                let xq_t = self.bxq.sub_buffer(t * value_dim, value_dim).map_err(be)?;
+                let xsc_t = self.bxsc.sub_buffer(t * (value_dim / 32) * 16, (value_dim / 32) * 16).map_err(be)?;
+                self.gdn_token_dev(il, &x_t, &z_t, &alpha_t, &beta_t, &normed_t, &xq_t, &xsc_t)?;
+            }
+        }
+        self.gpu_mm_launch(l.mixer.ssm_out.as_ref().unwrap(), batch, &self.y_batch)?;
+        Ok(())
+    }
+
+    /// Batched dense causal attention for one layer: `cur_batch` -> D2D `bx` -> Q/K/V qmm -> split ->
+    /// per-head norms -> batched RoPE (`pos0`) -> KV store -> one Split-K attention launch -> gate/Q8 ->
+    /// `o` qmm into `y_batch`. `pos_meta` holds `[0, pos0, 0]` and is uploaded once per chunk.
+    fn attn_batch_dev(&self, il: usize, pos0: usize, batch: usize) -> Result<(), EngineError> {
+        let _p = phase::begin(phase::ATTN);
+        let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
+        let l = &self.layers[il];
+        let ad = self.kv_dev[il].as_ref().ok_or_else(|| unsupported("qwen4exp: no device KV cache"))?;
+        let k_rows = l.mixer.k.as_ref().unwrap().m as usize;
+        let (q_w, k_w, v_w, o_w) = (
+            l.mixer.q.as_ref().unwrap(),
+            l.mixer.k.as_ref().unwrap(),
+            l.mixer.v.as_ref().unwrap(),
+            l.mixer.o.as_ref().unwrap(),
+        );
+        self.bx
+            .copy_from_at_async(0, &self.cur_batch, 0, batch * self.n_embd * 4, &self.stream)
+            .map_err(be)?;
+        if q_w.ty.uses_q8_act() || k_w.ty.uses_q8_act() || v_w.ty.uses_q8_act() {
+            self.kernels
+                .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (batch * self.n_embd / 32) as u32)
+                .map_err(be)?;
+        }
+        self.gpu_mm_launch(q_w, batch, &self.by)?;
+        let kb = self.attn_kv.sub_buffer(0, batch * k_rows * 4).map_err(be)?;
+        let vb = self.attn_kv.sub_buffer(batch * k_rows * 4, batch * k_rows * 4).map_err(be)?;
+        self.gpu_mm_launch(k_w, batch, &kb)?;
+        self.gpu_mm_launch(v_w, batch, &vb)?;
+        self.hops
+            .split_qg(&self.stream, &self.by, &self.attn_q, &self.attn_g, nh as u32, hd as u32, batch as u32)
+            .map_err(be)?;
+        let moe = self.moe_ops.as_ref().ok_or_else(|| unsupported("qwen4exp: batch_dev needs the MoE kernels"))?;
+        moe.rms_norm_strided(&self.stream, &self.attn_q, 0, hd as u32, &ad.q_norm, &self.attn_q, 0, hd as u32, hd as u32, (batch * nh) as u32, self.eps)
+            .map_err(be)?;
+        moe.rms_norm_strided(&self.stream, &kb, 0, hd as u32, &ad.k_norm, &kb, 0, hd as u32, hd as u32, (batch * nkv) as u32, self.eps)
+            .map_err(be)?;
+        self.ops
+            .rope(&self.stream, &self.attn_q, nh as u32, hd as u32, self.n_rot as u32, pos0 as u32, self.rope_base, 1, batch as u32)
+            .map_err(be)?;
+        self.ops
+            .rope(&self.stream, &kb, nkv as u32, hd as u32, self.n_rot as u32, pos0 as u32, self.rope_base, 1, batch as u32)
+            .map_err(be)?;
+        let row = (nkv * hd) as u32;
+        self.hops.kv_store(&self.stream, &ad.kvk, &kb, &self.pos_meta, row, batch as u32).map_err(be)?;
+        self.hops.kv_store(&self.stream, &ad.kvv, &vb, &self.pos_meta, row, batch as u32).map_err(be)?;
+        self.hops
+            .qwen4_attn(
+                &self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta),
+                nh as u32, nkv as u32, hd as u32, pos0 as u32, batch as u32, 1.0 / (hd as f32).sqrt(),
+            )
+            .map_err(be)?;
+        self.hops
+            .mul_sigmoid(&self.stream, &self.attn_o, &self.attn_g, (batch * nh * hd) as u32)
+            .map_err(be)?;
+        if o_w.ty.uses_q8_act() {
+            self.kernels
+                .quant_q8(&self.stream, &self.attn_o, &self.bxq, &self.bxsc, (batch * nh * hd / 32) as u32)
+                .map_err(be)?;
+        }
+        self.gpu_mm_launch_from_x(o_w, batch, &self.attn_o, &self.y_batch)?;
+        Ok(())
+    }
+
+    /// Batched device FFN for one layer: `cur_batch` -> D2D `bx` -> router/top-k/shared gate+up on device
+    /// -> preloaded grouped routed experts -> shared SwiGLU/Q8/down -> per-row sigmoid gate combine ->
+    /// D2D `sc.out` to `y_batch`. No host loop, upload or sync.
+    fn ffn_batch_dev(&self, il: usize, batch: usize) -> Result<(), EngineError> {
+        let _p = phase::begin(phase::FFN);
+        let (Some(moe), Some(sc)) = (self.moe_ops.as_ref(), self.ex.as_ref()) else {
+            return Err(unsupported("qwen4exp: batch_dev needs the MoE kernels and scratch"));
+        };
+        let f = &self.layers[il].ffn;
+        let (Some(gb), Some(ub), Some(db)) = (f.gate_exps_gpu.as_ref(), f.up_exps_gpu.as_ref(), f.down_exps_gpu.as_ref()) else {
+            return Err(unsupported("qwen4exp: batch_dev needs device experts"));
+        };
+        let Some(gin) = f.gate_inp_dev.as_ref() else {
+            return Err(unsupported("qwen4exp: batch_dev needs the shared-expert gate input"));
+        };
+        self.bx
+            .copy_from_at_async(0, &self.cur_batch, 0, batch * self.n_embd * 4, &self.stream)
+            .map_err(be)?;
+        let router = f.router.as_ref().unwrap();
+        // Always quantize: the router/shared-expert/grouped-expert kernels may all read Q8, depending
+        // on their respective weight types (the preloaded grouped path reads bxq/bxsc directly).
+        self.kernels
+            .quant_q8(&self.stream, &self.bx, &self.bxq, &self.bxsc, (batch * self.n_embd / 32) as u32)
+            .map_err(be)?;
+        self.gpu_mm_launch(router, batch, &self.by)?;
+        moe.moe_topk_softmax(
+            &self.stream,
+            &self.by,
+            &sc.ids,
+            &sc.wts,
+            self.n_expert as u32,
+            self.n_used as u32,
+            1.0,
+            None,
+            batch as u32,
+        )
+        .map_err(be)?;
+        let n_ff = self.n_ff_sh;
+        let gs_buf = self.by.sub_buffer(0, batch * n_ff * 4).map_err(be)?;
+        let us_buf = self.by.sub_buffer(batch * n_ff * 4, batch * n_ff * 4).map_err(be)?;
+        self.gpu_mm_launch(&f.gate_sh, batch, &gs_buf)?;
+        self.gpu_mm_launch(&f.up_sh, batch, &us_buf)?;
+        self.routed_experts_batch_gpu_launch(
+            moe, sc, f, gb, ub, db, &[], &[], &[], batch, true,
+        )?;
+        self.ops
+            .swiglu_q8(&self.stream, &gs_buf, &us_buf, &self.bx, &self.bxq, &self.bxsc, (batch * n_ff) as u32)
+            .map_err(be)?;
+        self.gpu_mm_launch(&f.down_sh, batch, &self.by)?;
+        self.kernels
+            .dot_sig(&self.stream, &self.cur_batch, gin, &self.sg_batch, self.n_embd as u32, batch as u32)
+            .map_err(be)?;
+        moe.add_scaled_id(&self.stream, &sc.out, 0, &self.by, 0, &self.sg_batch, self.n_embd as u32, 0, 1, false, batch as u32)
+            .map_err(be)?;
+        self.y_batch
+            .copy_from_at_async(0, &sc.out, 0, batch * self.n_embd * 4, &self.stream)
+            .map_err(be)?;
+        Ok(())
     }
 
     /// One decoder layer on the device: HC mix -> sub-layer -> combine -> HC mix -> FFN -> combine.
@@ -3424,6 +3772,15 @@ impl Qwen4HipExec {
                     dim as u32, self.eps, n as u32, ba_rows as u32,
                 )
                 .map_err(be)?;
+            // The chunk kernel returns the raw recurrence output (with q/k norms folded in); the z-gated
+            // RMS norm + Q8 still runs on it before `ssm_out`, exactly like the step branch below.
+            let z = self.by.sub_buffer(conv_ch * 4, (n * q_rows - conv_ch) * 4).map_err(be)?;
+            self.hops
+                .gated_rms_norm_sig_q8_batch(
+                    &self.stream, &self.attn_q, &g.norm_w, &z, &self.bx, &self.bxq, &self.bxsc, vh as u32, dim as u32, self.eps,
+                    n as u32, q_rows as u32,
+                )
+                .map_err(be)?;
         } else if n >= 16 {
             // Whole-chunk GDN for prefill: one launch per stage (the kernels walk the token batch in
             // order, updating the recurrent state). Short chunks keep the per-token path below so
@@ -3514,8 +3871,14 @@ impl Qwen4HipExec {
         let flat: Vec<f32> = xs.iter().flat_map(|r| r.iter().copied()).collect();
         let (kpool, idim, nih, top_pool) = (self.kpool, self.idx_dim, self.idx_heads, self.idx_top_k / self.kpool.max(1));
         let has_idx = { let l = &self.layers[il]; l.mixer.idx_q.is_some() && l.mixer.idx_k.is_some() };
+        // The device-resident batch path skips the host indexer and clears its caches; a host chunk that
+        // starts later must not rebuild them in the middle of the sequence from an empty prefix. Treat
+        // that as stale and fall back to dense causal attention (exact within the device KV capacity).
+        let idx_fresh = !has_idx
+            || (self.st.idx_k[il].len() == pos0 * idim
+                && self.st.idx_p[il].len() == (pos0 / kpool.max(1)) * idim);
         let mut sels: Vec<Option<Vec<usize>>> = vec![None; n];
-        if has_idx {
+        if has_idx && idx_fresh {
             let (kraw, qraw, kn) = {
                 let l = &self.layers[il];
                 (
@@ -4080,6 +4443,182 @@ impl Qwen4HipExec {
         Ok(out)
     }
 
+    /// True when a text prefill chunk can run entirely on the device batch pipeline: routed experts and
+    /// the MoE kernels are resident, all layer weights/state needed by the path are on device, the chunk
+    /// is long enough for the grouped-expert kernels (n >= 8) and fits the device KV cache, RoPE is plain
+    /// text positions, the dense indexer covers the chunk, and the HC low-rank input widths are Q8-aligned.
+    fn batch_dev_eligible(&self, n: usize, pos0: usize) -> bool {
+        if !batch_dev_enabled() || !res_dev_enabled() || res_dev_host_mask() != 0 {
+            return false;
+        }
+        if self.moe_ops.is_none() || self.ex.is_none() {
+            return false;
+        }
+        if n < 8 || n > BATCH_MAX || self.hc == 0 || self.n_embd % 32 != 0 {
+            return false;
+        }
+        if self.rope_delta != 0 || pos0 + n > self.kv_cap {
+            return false;
+        }
+        for i in 0..n {
+            let p = (pos0 + i) as i32;
+            if self.st.rope_pos.get(pos0 + i).copied() != Some([p; 3]) {
+                return false;
+            }
+        }
+        let kpool = self.kpool.max(1);
+        let top_pool = self.idx_top_k / kpool;
+        let nv = (pos0 + n) / kpool;
+        if self.head.up.k % 32 != 0 || self.head.down.is_none() {
+            return false;
+        }
+        for (il, l) in self.layers.iter().enumerate() {
+            let f = &l.ffn;
+            if f.gate_exps_gpu.is_none()
+                || f.up_exps_gpu.is_none()
+                || f.down_exps_gpu.is_none()
+                || f.gate_inp_dev.is_none()
+                || f.router.is_none()
+            {
+                return false;
+            }
+            if l.ple_key.is_some() {
+                if self.ple_hash.is_none()
+                    || l.ple_key_dev.is_none()
+                    || l.ple_value_dev.is_none()
+                    || l.ple_norm_key_dev.is_none()
+                    || l.ple_norm_query_dev.is_none()
+                    || l.ple_norm_conv_dev.is_none()
+                    || l.ple_conv_dev.is_none()
+                    || l.ple_hist_dev.is_none()
+                {
+                    return false;
+                }
+            }
+            if l.hc_attn.up.k % 32 != 0 || l.hc_ffn.up.k % 32 != 0 {
+                return false;
+            }
+            if l.hc_attn.down_inject.is_none() || l.hc_ffn.down_inject.is_none() {
+                return false;
+            }
+            if l.mixer.qkvz.is_some() {
+                if l.mixer.gdn.is_none() || l.mixer.beta_alpha.is_none() || l.mixer.ssm_out.is_none() {
+                    return false;
+                }
+                if !self.ssm_dim.is_multiple_of(32) {
+                    return false;
+                }
+            } else {
+                if self.kv_dev.get(il).and_then(|k| k.as_ref()).is_none() {
+                    return false;
+                }
+                if l.mixer.q.is_none() || l.mixer.k.is_none() || l.mixer.v.is_none() || l.mixer.o.is_none() {
+                    return false;
+                }
+                if l.mixer.idx_q.is_some() && l.mixer.idx_k.is_some() && nv > top_pool {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Device-resident batched prefill: token/PLE embeddings and `pos_meta` are uploaded once after a
+    /// sync, every layer runs on the stream with no host round-trip, and only the final residual rows
+    /// and head hidden row are downloaded after one sync.
+    fn run_batch_dev(
+        &mut self,
+        toks: &[u32],
+        pos0: usize,
+        want_logits: bool,
+        collect_from: Option<usize>,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let n = toks.len();
+        let n_e = self.n_embd;
+        let hc = self.hc;
+        let ch = hc * n_e;
+        let mut res = vec![0f32; n * ch];
+        for (t, &tok) in toks.iter().enumerate() {
+            let emb = self.embed_row(tok);
+            for s in 0..hc {
+                res[t * ch + s * n_e..t * ch + (s + 1) * n_e].copy_from_slice(&emb);
+            }
+        }
+        let ple_on = self.ple_hash.is_some() && self.layers.iter().any(|l| l.ple_key.is_some());
+        let ple_embs: Option<Vec<Vec<f32>>> = if ple_on {
+            Some((0..n).map(|i| self.ple_embedding(&self.st.toks[..pos0 + i + 1])).collect())
+        } else {
+            None
+        };
+        if ple_on {
+            self.ple_sync_host_to_dev()?;
+        }
+        // Drain prior stream work before uploading to buffers queued kernels may still read.
+        self.sync()?;
+        self.pos_meta.upload(bytemuck::cast_slice(&[0u32, pos0 as u32, 0u32])).map_err(be)?;
+        self.res_batch.upload(bytemuck::cast_slice(&res[..n * ch])).map_err(be)?;
+        if let Some(pe) = &ple_embs {
+            let flat: Vec<f32> = pe.iter().flat_map(|r| r.iter().copied()).collect();
+            self.ple_emb_batch.upload(bytemuck::cast_slice(&flat[..n * n_e])).map_err(be)?;
+        }
+        for il in 0..self.layers.len() {
+            if self.layers[il].ple_key.is_some() {
+                self.ple_batch_dev(il, n)?;
+            }
+            let is_recr = self.layers[il].mixer.qkvz.is_some();
+            self.hc_mix_batch_dev(&self.layers[il].hc_attn, true, &self.res_batch, &self.cur_batch, &self.hc_inject, n)?;
+            if is_recr {
+                self.gdn_batch_dev(il, n)?;
+            } else {
+                self.attn_batch_dev(il, pos0, n)?;
+            }
+            self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
+            self.hc_mix_batch_dev(&self.layers[il].hc_ffn, true, &self.res_batch, &self.cur_batch, &self.hc_inject, n)?;
+            self.ffn_batch_dev(il, n)?;
+            self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
+        }
+        if ple_on {
+            self.ple_dev_hist_dirty = false;
+            self.ple_host_hist_dirty = true;
+        }
+        self.hc_mix_batch_dev(&self.head, false, &self.res_batch, &self.cur_batch, &self.hc_inject, n)?;
+        self.sync()?;
+        if self.h_last.len() != ch {
+            self.h_last.resize(ch, 0.0);
+        }
+        self.res_batch
+            .download_at((n - 1) * ch * 4, bytemuck::cast_slice_mut(&mut self.h_last))
+            .map_err(be)?;
+        let collected = match collect_from {
+            Some(f) if f < n => {
+                let rows = n - f;
+                let mut flat = vec![0f32; rows * ch];
+                self.res_batch
+                    .download_at(f * ch * 4, bytemuck::cast_slice_mut(&mut flat))
+                    .map_err(be)?;
+                flat.chunks_exact(ch).map(|r| r.to_vec()).collect()
+            }
+            _ => Vec::new(),
+        };
+        self.cur_batch
+            .download_at((n - 1) * n_e * 4, bytemuck::cast_slice_mut(&mut self.hidden))
+            .map_err(be)?;
+        if want_logits {
+            let _p = phase::begin(phase::HEAD);
+            self.logits = self.lm_head(&self.hidden)?;
+        }
+        // The device dense batch does not maintain the host indexer caches: invalidate them so a stale
+        // length can never be mistaken for a current selection by a later host sparse call.
+        for il in 0..self.layers.len() {
+            let l = &self.layers[il];
+            if l.mixer.idx_q.is_some() && l.mixer.idx_k.is_some() {
+                self.st.idx_k[il].clear();
+                self.st.idx_p[il].clear();
+            }
+        }
+        Ok(collected)
+    }
+
     fn run_batch(
         &mut self,
         toks: &[u32],
@@ -4108,6 +4647,9 @@ impl Qwen4HipExec {
             self.st.toks.push(tok);
             let p = (pos0 + i) as i64 + self.rope_delta;
             self.st.rope_pos.push([p as i32; 3]);
+        }
+        if self.batch_dev_eligible(n, pos0) {
+            return self.run_batch_dev(toks, pos0, want_logits, collect_from);
         }
         let n_e = self.n_embd;
         let mut res: Vec<Vec<f32>> = Vec::with_capacity(n);

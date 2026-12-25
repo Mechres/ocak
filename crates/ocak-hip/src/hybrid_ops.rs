@@ -630,7 +630,7 @@ void deltanet_chunk_f32(
     __shared__ float sk[DN_CH * 128u];
     __shared__ float sv[DN_CH * DN_RPW];
     __shared__ f32x2 sgb[DN_CH];
-    __shared__ float sgm[DN_CH];
+    __shared__ float sgl[DN_CH];
     __shared__ float sqn_[DN_CH];
     __shared__ float sks[DN_CH];
     __shared__ float sqs[DN_CH];
@@ -680,12 +680,14 @@ void deltanet_chunk_f32(
             u32 t = t0 + tid;
             float ab = alpha[(u64)t * ab_stride + h] + dt_b;
             float sp = (ab > 20.0f) ? ab : logf(1.0f + expf(ab));
-            sgb[tid] = { expf(sp * sa_h), 1.0f / (1.0f + expf(-beta[(u64)t * ab_stride + h])) };
+            // Keep log decay: a 16-token product of decays underflows to zero on real layers,
+            // and the WY ratios must not turn into 0/0 NaNs.
+            sgb[tid] = { sp * sa_h, 1.0f / (1.0f + expf(-beta[(u64)t * ab_stride + h])) };
         }
         lds_barrier();
         if (tid == 0u) {
-            float ga = 1.0f;
-            for (u32 tt = 0u; tt < nt; tt++) { ga *= sgb[tt].x; sgm[tt] = ga; }
+            float ga = 0.0f;
+            for (u32 tt = 0u; tt < nt; tt++) { ga += sgb[tt].x; sgl[tt] = ga; }
         }
         // q norms: cluster c handles token c.
         if (c < nt) {
@@ -728,9 +730,13 @@ void deltanet_chunk_f32(
             u32 t = tid / DN_CH;
             u32 u = tid % DN_CH;
             if (t < nt && u < nt) {
-                float ratio = sgm[t] / sgm[u];
-                if (u <= t) gKQ[t * DN_CH + u] *= ratio * sks[u];
-                sT[t * DN_CH + u] = (u < t) ? sgb[t].y * ratio * gKK[t * DN_CH + u] * sks[t] * sks[u] : 0.0f;
+                if (u <= t) {
+                    float ratio = expf(sgl[t] - sgl[u]);
+                    gKQ[t * DN_CH + u] *= ratio * sks[u];
+                    sT[t * DN_CH + u] = (u < t) ? sgb[t].y * ratio * gKK[t * DN_CH + u] * sks[t] * sks[u] : 0.0f;
+                } else {
+                    sT[t * DN_CH + u] = 0.0f;
+                }
             }
         }
         lds_barrier();
@@ -762,7 +768,7 @@ void deltanet_chunk_f32(
         for (u32 t = 0u; t < nt; t++) {
             float acc = 0.0f;
             for (u32 u = lane; u <= t; u += DN_CL) {
-                float rhs = sgb[u].y * (sv[u * DN_RPW + c] - sgm[u] * sks[u] * sP0[u * DN_RPW + c]);
+                float rhs = sgb[u].y * (sv[u * DN_RPW + c] - expf(sgl[u]) * sks[u] * sP0[u * DN_RPW + c]);
                 acc += sT[t * DN_CH + u] * rhs;
             }
             acc += __shfl_xor(acc, 4, 8); acc += __shfl_xor(acc, 2, 8); acc += __shfl_xor(acc, 1, 8);
@@ -774,15 +780,15 @@ void deltanet_chunk_f32(
             float acc = 0.0f;
             for (u32 u = lane; u <= t; u += DN_CL) acc += gKQ[t * DN_CH + u] * sU[u * DN_RPW + c];
             acc += __shfl_xor(acc, 4, 8); acc += __shfl_xor(acc, 2, 8); acc += __shfl_xor(acc, 1, 8);
-            if (lane == 0u) o[(u64)(t0 + t) * v_total + (u64)h * hd + j] = sqs[t] * (sgm[t] * sQ0[t * DN_RPW + c] + acc);
+            if (lane == 0u) o[(u64)(t0 + t) * v_total + (u64)h * hd + j] = sqs[t] * (expf(sgl[t]) * sQ0[t * DN_RPW + c] + acc);
         }
         // state: S = Gamma_last * S0 + sum_u (Gamma_last/Gamma_u) * U(u,c) * ks_u * k_u.
-        float gl = sgm[nt - 1u];
+        float gl = sgl[nt - 1u];
         #pragma unroll
         for (u32 r = 0u; r < DN_MAXR; r++) {
             u32 i = lane + DN_CL * r;
-            float acc = gl * s[r];
-            for (u32 u = 0u; u < nt; u++) acc += (gl / sgm[u]) * sU[u * DN_RPW + c] * sks[u] * sk[u * 128u + i];
+            float acc = expf(gl) * s[r];
+            for (u32 u = 0u; u < nt; u++) acc += expf(gl - sgl[u]) * sU[u * DN_RPW + c] * sks[u] * sk[u * 128u + i];
             s[r] = acc;
         }
         lds_barrier();

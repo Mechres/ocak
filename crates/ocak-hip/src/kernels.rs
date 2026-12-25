@@ -271,6 +271,51 @@ void hc_combine_f32(
     res[i] = __fmaf_rn(2.0f / (1.0f + __expf(-inject[s])), y[d], res[i]);
 }
 
+// Batched hyper-connection reduce over `batch` rows: mixed[t][d] = mean_s(xn[t][s*n+d] * sigmoid(gate[t][s*n+d])).
+extern "C" __global__ __launch_bounds__(256)
+void hc_reduce_batch_f32(
+    const float* __restrict__ xn,
+    const float* __restrict__ gate,
+    float* __restrict__ mixed,
+    u32 n,
+    u32 hc,
+    u32 batch
+) {
+    u32 d = blockIdx.x * 256u + threadIdx.x;
+    u32 t = blockIdx.y;
+    if (d >= n || t >= batch) return;
+    const float* xr = xn + (u64)t * hc * n;
+    const float* gr = gate + (u64)t * hc * n;
+    float acc = 0.0f;
+    for (u32 s = 0u; s < hc; s++) {
+        float g = gr[(u64)s * n + d];
+        acc = __fmaf_rn(xr[(u64)s * n + d], 1.0f / (1.0f + __expf(-g)), acc);
+    }
+    mixed[(u64)t * n + d] = acc * (1.0f / (float)hc);
+}
+
+// Batched hyper-connection combine over `batch` rows:
+// res[t][s*n+d] += y[t][d] * 2*sigmoid(inject[t][s]).
+extern "C" __global__ __launch_bounds__(256)
+void hc_combine_batch_f32(
+    float* __restrict__ res,
+    const float* __restrict__ y,
+    const float* __restrict__ inject,
+    u32 n,
+    u32 hc,
+    u32 batch
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    u32 t = blockIdx.y;
+    u32 total = n * hc;
+    if (i >= total || t >= batch) return;
+    u32 s = i / n;
+    u32 d = i - s * n;
+    u64 ro = (u64)t * hc * n;
+    float w = 2.0f / (1.0f + __expf(-inject[(u64)t * hc + s]));
+    res[ro + i] = __fmaf_rn(w, y[(u64)t * n + d], res[ro + i]);
+}
+
 // Batched sigmoid dot: out[t] = sigmoid(sum_i x[t*n+i] * w[i]) (shared-expert scalar gate).
 extern "C" __global__ __launch_bounds__(256)
 void dot_sig_f32(
@@ -2523,6 +2568,8 @@ pub struct HipKernels {
     hc_lo_q8: HipFunction,
     hc_reduce: HipFunction,
     hc_combine: HipFunction,
+    hc_reduce_batch: HipFunction,
+    hc_combine_batch: HipFunction,
     dot_sig: HipFunction,
     quant_q8_g256: HipFunction,
     qmv_f32: HipFunction,
@@ -2623,6 +2670,8 @@ impl HipKernels {
             hc_lo_q8: module.function("hc_lo_q8_f32")?,
             hc_reduce: module.function("hc_reduce_f32")?,
             hc_combine: module.function("hc_combine_f32")?,
+            hc_reduce_batch: module.function("hc_reduce_batch_f32")?,
+            hc_combine_batch: module.function("hc_combine_batch_f32")?,
             dot_sig: module.function("dot_sig_f32")?,
             quant_q8_g256: module.function("quant_q8_g256")?,
             qmv_f32: module.function("qmv_f32")?,
@@ -2877,6 +2926,63 @@ impl HipKernels {
         ];
         let total = n * hc;
         unsafe { self.hc_combine.launch(stream, (total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Batched hyper-connection reduce: `mixed[t][d] = mean_s(xn[t][s*n+d] * sigmoid(gate[t][s*n+d]))`.
+    pub fn hc_reduce_batch(
+        &self,
+        stream: &HipStream,
+        xn: &HipBuffer,
+        gate: &HipBuffer,
+        mixed: &HipBuffer,
+        n: u32,
+        hc: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut xp = xn.as_device_ptr();
+        let mut gp = gate.as_device_ptr();
+        let mut mp = mixed.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut b = batch;
+        let mut params: [*mut c_void; 6] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        unsafe { self.hc_reduce_batch.launch(stream, (n.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Batched hyper-connection combine: `res[t][s*n+d] += y[t][d] * 2*sigmoid(inject[t][s])`.
+    pub fn hc_combine_batch(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        y: &HipBuffer,
+        inject: &HipBuffer,
+        n: u32,
+        hc: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        let mut rp = res.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut jp = inject.as_device_ptr();
+        let mut nn = n;
+        let mut h = hc;
+        let mut b = batch;
+        let mut params: [*mut c_void; 6] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        let total = n * hc;
+        unsafe { self.hc_combine_batch.launch(stream, (total.div_ceil(256), batch, 1), (256, 1, 1), 0, &mut params) }
     }
 
     /// Shared-expert scalar gate: `out[t] = sigmoid(dot(x[t*n..], w))` for `batch` rows, one block each.
