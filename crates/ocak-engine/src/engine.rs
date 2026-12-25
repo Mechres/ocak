@@ -403,6 +403,13 @@ impl NativeEngine {
             && crate::dflash::has_dflash_for(&model_path);
         #[cfg(not(feature = "vulkan"))]
         let has_dflash = false;
+        #[cfg(feature = "vulkan")]
+        let self_drafts = match opts.backend {
+            BackendKind::Vulkan => crate::vk_exec::mask_drafts(&cfg),
+            _ => 0,
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let self_drafts = 0usize;
         let mut draft_cap = draft_cap;
         crate::exec::set_max_verify(if draft.is_some() {
             draft_cap + 1
@@ -412,6 +419,8 @@ impl NativeEngine {
             } else {
                 16
             }
+        } else if self_drafts > 0 {
+            self_drafts + 1
         } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && prompt_lookup_on {
             LOOKUP_MAX_DRAFTS_ADAPTIVE + 1
         } else {
@@ -867,7 +876,7 @@ impl NativeEngine {
         let drafter = self.draft.is_some() || self.dflash.is_some();
         #[cfg(not(feature = "vulkan"))]
         let drafter = self.draft.is_some();
-        (self.cfg.is_hybrid || drafter) && solo
+        (self.cfg.is_hybrid || drafter || self.exec.self_drafts() > 0) && solo
     }
 
     pub fn backend_name(&self) -> &str {
@@ -1338,7 +1347,7 @@ impl NativeEngine {
             && self.can_hand_over()
             && !self.native_mtp
             && !self.hybrid_pending
-            && (self.cfg.is_hybrid || self.draft.is_some())
+            && (self.cfg.is_hybrid || self.draft.is_some() || self.exec.self_drafts() > 0)
             && (self.solo_mtp_ok(req, false) || self.draft.is_some() || self.prompt_lookup || self.exec.self_drafts() > 0)
             && self.verify_cap > 0
             && !slot.done
@@ -1903,7 +1912,9 @@ impl NativeEngine {
             && self.verify_cap > 0;
         let mut use_self = self.exec.self_drafts() > 0;
         // Drafts also where plain steps are faster (to compare the two).
-        let self_always = std::env::var("OCAK_ZAYA_DRAFT").is_ok_and(|v| v == "always");
+        let self_always = ["OCAK_SELF_DRAFT", "OCAK_ZAYA_DRAFT"]
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| v == "always"));
         let lookup_cap = self.draft_cap.min(self.verify_cap);
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
         self.lookup_gate.new_turn();
@@ -2019,7 +2030,9 @@ impl NativeEngine {
             }
             if tokens.len() >= self.max_ctx {
                 let shift_on = std::env::var("OCAK_CONTEXT_SHIFT").map(|v| v != "0").unwrap_or(true);
-                if !shift_on || self.cfg.is_hybrid || has_images || self.max_ctx < 64 {
+                // A server reply ends where a slot would end it.
+                let as_slot = yield_now.is_some() && self.exec.self_drafts() > 0;
+                if !shift_on || as_slot || self.cfg.is_hybrid || has_images || self.max_ctx < 64 {
                     break;
                 }
                 // Context shifting: keep the head (system prompt / BOS) plus the most recent ~3/4 of
@@ -2135,7 +2148,10 @@ impl NativeEngine {
                         }
                     }
                     if self_now {
-                        match self.exec.self_draft(next_tok, pos, k) {
+                        // Near a full KV cache the drafting pass makes do with the pages there are.
+                        let reach = (pos + self.exec.self_draft_reach()).min(self.max_ctx - 1);
+                        let _ = ensure_page(&mut self.pager, &mut pages, reach);
+                        match self.exec.self_draft(next_tok, pos, k, &pages) {
                             Ok(d) => drafts = d,
                             Err(e) => {
                                 eprintln!("ocak: drafting failed ({e}); disabling for this turn");

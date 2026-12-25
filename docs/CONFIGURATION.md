@@ -137,6 +137,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_MMQ=0\|1` | on (off on AMD APUs without int8 dot product, i.e. Vega) | Disable (`0`) or force (`1`) the int8 prefill matmuls. Vega APUs lack hardware `sdot4` and default to the packed fp16 tiles while keeping int8 decode (`OCAK_QMV_INT8`). |
 | `OCAK_QMV_INT8=0` | on | Disable the int8 decode matvecs (K-quants, IQ formats, NVFP4, PTQ1_0, Q8_0, Q5_0, Q4_0). |
 | `OCAK_QMMT_MIN` | 9 (Intel Arc: 64) | Smallest batch that uses tiled matmuls. |
+| `OCAK_QMV_ROWS` | AMD with an int8 dot product: 1 | Matvecs for 2 to 16 tokens at once (checking drafts, concurrent chats) take 4 rows per subgroup. `0`: one row, and tiled matmuls from `OCAK_QMMT_MIN` tokens on. |
 | `OCAK_QMM_TN16` | auto (RDNA3+) | Dense int8 prefill GEMM tile width for non-`HAS_MIN` formats: `1` uses wider `TN=16` (`BN=256`, faster on AMD RDNA3/4), `0` keeps `TN=8` (`BN=128`, avoids VGPR spills on RDNA2). |
 | `OCAK_QMM_SPLITK` | 160 | Split-K workgroup target for small-`m` tiled int8 matmuls. |
 | `OCAK_IDX_SLICE` | 128 | Qwen4 `idx_score` scratch slice size in token rows (clamped `16..=16384`), bounding long-context score scratch to ~17 MiB at 128k. |
@@ -199,6 +200,9 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_DORY_KV` | Dory 2.0: `per_loop` (default from the file) keeps a KV cache for every loop, `last_loop` one that each loop overwrites: less than half the KV memory with 4 loops, slightly different results. |
 | `OCAK_DORY_PB=N` | Dory 2.0 on Vulkan: prefill chunk in tokens (16-2048, default 512). |
 | `OCAK_ZAYA_PB=N` | ZAYA1 on Vulkan: prefill chunk in tokens (32-2048, default 1024). |
+| `OCAK_SELF_DRAFT` | Nemotron-Labs-Diffusion on Vulkan: `0` turns off drafting with its masked-diffusion mode, `always` drafts even while plain steps are faster. |
+| `OCAK_SELF_DRAFTS=N` | Drafts per step (1-15) for it. By default the number follows how many were accepted lately. |
+| `OCAK_SELF_DRAFT_LORA=DIR` | Folder with `adapter_model.safetensors` and `adapter_config.json`, NVIDIA's adapter for the drafting pass. Default: `linear_spec_lora` beside the model, if there. `0`: do not use it. |
 | `OCAK_ZAYA_DRAFT` | ZAYA1.5-8B-Diffusion: `1` lets the model draft for itself with its diffusion heads, from the GGUF or from `draft-heads.safetensors` beside it (`OCAK_ZAYA_HEADS=PATH` for another place; 0.7 GiB of VRAM). Steps are timed, and it goes back to plain decoding while that is faster; `always` drafts regardless. Off by default. |
 | `OCAK_ZAYA_CANVAS=N`, `OCAK_ZAYA_DRAFTS=N` | Mask tokens per drafting pass (1-16, default 12) and tokens drafted from them (1-7, default 5). The model was trained with 16 and 7; on an RX 6700 XT that is 10% slower. |
 | `OCAK_DELTA_MLA_PB=N` | GigaChat 4 and Raon-1 on Vulkan: prefill chunk in tokens (16-2048, default 1024). Smaller chunks leave more VRAM for experts and read prompts more slowly. |

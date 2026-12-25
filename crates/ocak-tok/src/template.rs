@@ -520,6 +520,8 @@ pub struct JinjaTemplate {
     harmony: bool,
     /// GigaChat 4: thinking is switched by `reasoning`.
     giga: bool,
+    /// Without word from the client the model answers directly (Nemotron-Labs-Diffusion).
+    quiet: bool,
     bos: String,
     eos: String,
 }
@@ -681,10 +683,19 @@ impl JinjaTemplate {
             splits_on_think: source.contains("split('</think>')") || source.contains("split(\"</think>\")"),
             muse: source.contains("reasoning_effort_map") && source.contains("<|start|>assistant to="),
             giga: source.contains("｜GCML｜"),
+            quiet: source
+                .split_whitespace()
+                .collect::<String>()
+                .contains("enable_thinkingifenable_thinkingisdefinedelseFalse"),
             harmony: source.contains("<|channel|>analysis<|message|>") && source.contains("<|channel|>final<|message|>"),
             bos: bos.to_string(),
             eos: eos.to_string(),
         })
+    }
+
+    /// Whether the model reasons when a request does not say.
+    pub fn thinks_by_default(&self) -> bool {
+        !self.quiet
     }
 
     pub fn render(&self, messages: &[ChatMessage], add_generation_prompt: bool, enable_thinking: bool) -> Result<String, String> {

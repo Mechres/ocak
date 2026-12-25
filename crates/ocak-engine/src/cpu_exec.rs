@@ -743,6 +743,10 @@ impl CpuExec {
                             ops::rope_ext(&mut k, rf, n_kv, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
                         }
                     }
+                    let grow = c.query_scale(rope_pos as usize);
+                    if grow != 1.0 {
+                        q.iter_mut().for_each(|x| *x *= grow);
+                    }
                     let off = *kv_layer_idx * self.layer_stride;
                     if *writes_kv {
                         ops::kv_write(&k, &v, &mut self.kv, off, page_table, pos, kv_dim);
@@ -1263,6 +1267,10 @@ impl CpuExec {
                         }
                         let rope_pos = ((pos0 + t) as i64 + self.rope_delta) as usize;
                         ops::rope_ext(qt, rf, n_h, hd, *n_rot, rope_pos, *rope_base, c.rope_mode);
+                        let grow = c.query_scale(rope_pos);
+                        if grow != 1.0 {
+                            qt.iter_mut().for_each(|x| *x *= grow);
+                        }
                         if *writes_kv {
                             let kt = &mut k[t * kv_dim..(t + 1) * kv_dim];
                             let vt = &mut v[t * kv_dim..(t + 1) * kv_dim];

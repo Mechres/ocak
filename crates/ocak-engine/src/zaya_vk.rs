@@ -809,7 +809,7 @@ impl Executor for ZayaVkExec {
         }
     }
 
-    fn self_draft(&mut self, token: u32, pos: usize, n: usize) -> Result<Vec<u32>, EngineError> {
+    fn self_draft(&mut self, token: u32, pos: usize, n: usize, _pt: &[u32]) -> Result<Vec<u32>, EngineError> {
         if self.heads.is_none() || n == 0 || pos >= self.max_ctx {
             return Ok(Vec::new());
         }

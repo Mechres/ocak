@@ -119,7 +119,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
         .and_then(|v| v.get("type"))
         .and_then(|v| v.as_str())
         .map(|t| t != "disabled")
-        .unwrap_or(true);
+        .unwrap_or_else(|| st.thinks_by_default(&entry.id));
     let chat_msgs = anthropic_to_chat(&req, dialect);
     let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
     // A template that only thinks when asked (Qwen3.5) gets its reasoning block opened whenever thinking is on (the

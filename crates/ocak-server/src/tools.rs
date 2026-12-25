@@ -81,6 +81,8 @@ impl ToolDialect {
             Some(Self::Xing)
         } else if t.contains("<function name=") && t.contains("<param name=") {
             Some(Self::MiniCpm5)
+        } else if t.contains("truncate_history_thinking") && t.contains("<function=example_function_name>") {
+            Some(Self::Qwen4)
         } else {
             None
         }
@@ -2586,6 +2588,10 @@ mod tests {
     fn zyphra_calls() {
         let text = "I will look.\n\n<zyphra_tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n\
                     </zyphra_tool_call>\n";
+        assert_eq!(
+            ToolDialect::from_template(Some("truncate_history_thinking .. <tool_call>\n<function=example_function_name>")),
+            Some(ToolDialect::Qwen4)
+        );
         assert_eq!(
             ToolDialect::from_template(Some("..<zyphra_tool_call>..")),
             Some(ToolDialect::Zyphra)

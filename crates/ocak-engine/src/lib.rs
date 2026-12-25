@@ -38,6 +38,7 @@ pub mod qwen4_exec;
 pub mod qwen4_hip;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_vk;
+mod safetensors;
 pub mod sampler;
 #[cfg(feature = "vulkan")]
 mod seq_store;

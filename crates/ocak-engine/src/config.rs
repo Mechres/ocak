@@ -150,6 +150,14 @@ impl MoeConfig {
     }
 }
 
+/// How a model with masked-diffusion training drafts (`ModelConfig::mask_drafts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaskDrafts {
+    pub mask_token: u32,
+    /// Tokens of a block it was trained on, the known first one included.
+    pub block: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub arch: String,
@@ -204,6 +212,10 @@ pub struct ModelConfig {
     pub rope_mscale: f32,
     /// Per-frequency divisors synthesized for YaRN RoPE scaling (`rope.scaling.type == "yarn"`).
     pub rope_yarn_factors: Option<Vec<f32>>,
+    /// Queries grow with the position, Ministral 3: times `1 + scale * ln(1 + floor(pos / period))` as `(scale, period)`.
+    pub attn_temp: Option<(f32, usize)>,
+    /// Set for a causal model that can also fill in a block of mask tokens (Nemotron-Labs-Diffusion): it drafts for itself.
+    pub mask_drafts: Option<MaskDrafts>,
     /// Per-layer output multiplier (`layer_output_scale`, Gemma 4); empty when absent.
     pub layer_out_scale: Vec<f32>,
     /// Gated GELU (tanh) instead of SwiGLU in the FFN (Gemma).
@@ -293,7 +305,38 @@ impl TwoStreams {
     }
 }
 
+fn attn_temp(g: &GgufFile, arch: &str) -> Option<(f32, usize)> {
+    let scale = match arch {
+        "mistral3" => g.arch_f64("attention.temperature_scale")? as f32,
+        "dream" => 0.1, // left out by the converter
+        _ => return None,
+    };
+    let period = g.arch_u64("rope.scaling.original_context_length")? as usize;
+    (scale != 0.0 && period > 0).then_some((scale, period))
+}
+
+/// Only models whose outputs name the token at their own position while masked (`shift_logits` = false).
+fn mask_drafts(g: &GgufFile) -> Option<MaskDrafts> {
+    let mask_token = g.get_u64("tokenizer.ggml.mask_token_id")? as u32;
+    let (block, shifted) = if g.architecture() == Some("dream") {
+        (32, g.get_bool("diffusion.shift_logits").unwrap_or(true))
+    } else {
+        let shifted = g.get_bool("nemotron_labs.diffusion.shift_logits").unwrap_or(false);
+        (g.get_u64("nemotron_labs.diffusion.block_length")? as usize, shifted)
+    };
+    let known = g.tensor("token_embd.weight").is_some_and(|t| (mask_token as usize) < t.n_rows());
+    (!shifted && known && (2..=256).contains(&block)).then_some(MaskDrafts { mask_token, block })
+}
+
 impl ModelConfig {
+    /// What the query of the token at `pos` is multiplied by (`attn_temp`), 1 for almost every model and position.
+    pub fn query_scale(&self, pos: usize) -> f32 {
+        match self.attn_temp {
+            Some((scale, period)) => 1.0 + scale * ((1 + pos / period) as f32).ln(),
+            None => 1.0,
+        }
+    }
+
     /// Static architecture specification from `arch::ARCH_SPECS`.
     #[inline]
     pub fn spec(&self) -> &'static ArchSpec {
@@ -448,6 +491,11 @@ impl ModelConfig {
                 supported_arch_list()
             )));
         };
+        if arch == "dream" && mask_drafts(g).is_none() {
+            return Err(EngineError::Unsupported(
+                "Dream models generate by diffusion only; of the files labelled so, Nemotron-Labs-Diffusion works".into(),
+            ));
+        }
         let req = |s: &str| g.arch_u64(s).ok_or_else(|| EngineError::Unsupported(format!("missing {arch}.{s}")));
         let block_count = req("block_count")? as usize;
         if block_count > g.tensors.len() {
@@ -528,7 +576,9 @@ impl ModelConfig {
                     .unwrap_or(4096) as f32;
                 let beta_fast = g.arch_f64("rope.scaling.yarn_beta_fast").unwrap_or(32.0) as f32;
                 let beta_slow = g.arch_f64("rope.scaling.yarn_beta_slow").unwrap_or(1.0) as f32;
-                let log_mul = g.arch_f64("rope.scaling.yarn_log_multiplier").unwrap_or(0.0) as f32;
+                let log_mul = g
+                    .arch_f64("rope.scaling.yarn_log_multiplier")
+                    .unwrap_or(if arch == "dream" { 1.0 } else { 0.0 }) as f32;
                 let attn_factor = g
                     .arch_f64("rope.scaling.attn_factor")
                     .map(|v| v as f32)
@@ -1001,6 +1051,8 @@ impl ModelConfig {
                 1.0
             },
             rope_yarn_factors,
+            attn_temp: attn_temp(g, &arch),
+            mask_drafts: mask_drafts(g),
             n_deepstack: g.arch_u64("n_deepstack_layers").unwrap_or(0) as usize,
             rope_sections: g
                 .ints(&format!("{arch}.rope.dimension_sections"))

@@ -4,7 +4,7 @@ Hardware: AMD Ryzen 5 5600, Radeon RX 6700 XT 12 GB (RDNA 2, `gfx1031`), 32 GB R
 Mesa RADV (Vulkan) and ROCm (HIP). Measured on 2026-12-24/25 (idle GPU, one model per process, median of three runs after a
 warm-up run) at commit `09c09ab` (Vulkan) and `09ed683` (HIP). Exceptions: rows marked 2026-12-14 are from commit
 `a1b0e4b`, and Flint, SenseNova Loop, GigaChat 4, Raon-1, Relic-Y2K and LFM2.5-24B were measured once,
-earlier on 2026-12-24, and ZAYA1.5 on 2026-12-25. Command:
+earlier on 2026-12-24, ZAYA1.5 and Nemotron-Labs-Diffusion on 2026-12-25. Command:
 
 ```bash
 ocak bench --prompt-tokens 512 --decode-tokens 64 [--backend hip]
@@ -31,6 +31,7 @@ differences under ~5% as run-to-run clock/thermal noise.
 | MiniCPM5-2B Q4_K_M | `llama` | 1.45 GiB | 3437 | 184 | |
 | LFM2.5-2.6B Q4_K_M | `lfm2` | 1.56 GiB | 3348 | 184 | |
 | Gemma 4 E2B Q4_K_M (2026-12-14) | `gemma4` | 2.89 GiB | 2721 | 144 | |
+| Nemotron-Labs-Diffusion-3B Q4_K_M (143 without drafts) | `mistral3` | 2.21 GiB | 2567 | 320 | 95% |
 | Gemma 3 4B Q4_K_M | `gemma3` | 2.32 GiB | 2520 | 116 | |
 | MiniCPM5-15B-A2.5B Q4_K_M | `minicpm5_moe` (MoE) | 8.49 GiB | 2453 | 158 | |
 | Qwen3.5-4B Q4_K_M | `qwen35` | 2.55 GiB | 2275 | 106 | |
@@ -44,6 +45,7 @@ differences under ~5% as run-to-run clock/thermal noise.
 | LFM2.5-24B-A2B Q4_K_M (experts in VRAM + host; 112-142 in chat answers) | `lfm2moe` (MoE) | 13.53 GiB | 1245 | 150 | |
 | Qwopus3.5-9B Q4_K_M | `qwen35` | 5.24 GiB | 1187 | 63 | |
 | Qwen3-VL-8B Q4_K_M (2026-12-14) | `qwen3vl` | 4.68 GiB | 1135 | 67 | |
+| Nemotron-Labs-Diffusion-8B Q4_K_M (67 without drafts) | `dream` | 4.84 GiB | 1114 | 169 | 95% |
 | Ornith-1.5-9B Q4_K_M (2026-12-14) | `qwen35` | 5.38 GiB | 1122 | 122 | 98% |
 | Xing4.0-29B-A4B IQ3_M | `xing4_0` (MoE) | 12.92 GiB | 1054 | 56 | |
 | Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (experts in VRAM + host) | `nemotron_h_moe` (MoE) | 16.96 GiB | 1074 | 89 | |

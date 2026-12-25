@@ -359,6 +359,12 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("mistral3")
     },
     ArchSpec {
+        // Nemotron-Labs-Diffusion (a Ministral 3) as some converters label it. The Dream models themselves cannot decode
+        // token by token; `ModelConfig` turns them away.
+        use_rope_factors: true,
+        ..ArchSpec::base("dream")
+    },
+    ArchSpec {
         moe: MoeStyle::Custom,
         custom_exec: true,
         hip_supported: false,

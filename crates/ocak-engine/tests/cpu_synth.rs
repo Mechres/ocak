@@ -239,7 +239,7 @@ fn tokens() -> Vec<u32> {
     (0..21).map(|i| (i * 11 + 3) % V as u32).collect() // crosses a KV page boundary
 }
 
-fn logits_per_token(ex: &mut CpuExec) -> Vec<f32> {
+fn logits_per_token(ex: &mut dyn Executor) -> Vec<f32> {
     let toks = tokens();
     for (i, &t) in toks.iter().enumerate() {
         let last = i + 1 == toks.len();
@@ -257,7 +257,7 @@ fn logits_per_token(ex: &mut CpuExec) -> Vec<f32> {
     ex.logits().to_vec()
 }
 
-fn logits_batched(ex: &mut CpuExec) -> Vec<f32> {
+fn logits_batched(ex: &mut dyn Executor) -> Vec<f32> {
     ex.forward_batch(
         &tokens(),
         0,
@@ -1194,7 +1194,8 @@ fn glm4moe_cpu_vk_and_hip_match() {
     let _ = std::fs::remove_file(&path);
 }
 
-fn build_mistral3(path: &std::path::Path) {
+/// `nld`: as Nemotron-Labs-Diffusion, with queries that grow with the position and a mask token.
+fn build_mistral3(path: &std::path::Path, nld: bool) {
     let mut r = Rng(0x3333_7788_99AA_BBCC);
     let mut mat = |name: String, dims: &[u64]| {
         let n: u64 = dims.iter().product();
@@ -1229,7 +1230,7 @@ fn build_mistral3(path: &std::path::Path) {
     }
     ts.push(ones("output_norm.weight".into(), E));
     ts.push(mat("output.weight".into(), &[e, V as u64]));
-    let kvs = vec![
+    let mut kvs = vec![
         Kv::Str("general.architecture", "mistral3".into()),
         Kv::U32("mistral3.block_count", n_layer as u32),
         Kv::U32("mistral3.embedding_length", E as u32),
@@ -1243,13 +1244,24 @@ fn build_mistral3(path: &std::path::Path) {
         Kv::F32("mistral3.rope.freq_base", 1000000.0),
         Kv::F32("mistral3.attention.layer_norm_rms_epsilon", 1e-5),
     ];
+    if nld {
+        kvs.extend([
+            Kv::Str("mistral3.rope.scaling.type", "yarn".into()),
+            Kv::F32("mistral3.rope.scaling.factor", 16.0),
+            Kv::F32("mistral3.rope.scaling.yarn_log_multiplier", 1.0),
+            Kv::U32("mistral3.rope.scaling.original_context_length", 4),
+            Kv::F32("mistral3.attention.temperature_scale", 0.7),
+            Kv::U32("nemotron_labs.diffusion.block_length", 32),
+            Kv::U32("tokenizer.ggml.mask_token_id", 7),
+        ]);
+    }
     write_gguf(path, &kvs, &ts);
 }
 
 #[test]
 fn mistral3_cpu_vk_and_hip_match() {
     let path = std::env::temp_dir().join(format!("ocak-mistral3-synth-{}.gguf", std::process::id()));
-    build_mistral3(&path);
+    build_mistral3(&path, false);
     let g = Arc::new(GgufFile::open(&path).unwrap());
     let cfg = ModelConfig::from_gguf(&g).unwrap();
     assert!(cfg.rope_mode == 0 && cfg.moe.is_none() && cfg.attn_scale == Some(0.2));
@@ -1263,6 +1275,59 @@ fn mistral3_cpu_vk_and_hip_match() {
     assert!(err_cpu < 1e-5, "mistral3 CPU batched != per-token (err={err_cpu})");
 
     verify_vk_and_hip("mistral3", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The diffusion variant: growing queries on every path, and drafts that leave no trace in what follows.
+#[test]
+fn mask_drafting_mistral3_cpu_and_vk_match() {
+    let path = std::env::temp_dir().join(format!("ocak-nld-synth-{}.gguf", std::process::id()));
+    build_mistral3(&path, true);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert_eq!(cfg.attn_temp, Some((0.7, 4)));
+    assert_eq!(cfg.mask_drafts.map(|m| (m.mask_token, m.block)), Some((7, 32)));
+    assert!((cfg.query_scale(9) - (1.0 + 0.7 * 3f32.ln())).abs() < 1e-6 && cfg.query_scale(3) == 1.0);
+
+    let want = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    let batched = logits_batched(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    assert_logits_match("CPU batched", &want, &batched);
+    let mut plain = cfg.clone();
+    plain.attn_temp = None;
+    let other = logits_per_token(&mut CpuExec::new(g.clone(), plain, 4).unwrap());
+    assert!(
+        want.iter().zip(&other).any(|(a, b)| (a - b).abs() > 1e-3),
+        "the scale has no effect"
+    );
+
+    #[cfg(feature = "vulkan")]
+    {
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+            assert_logits_match("VK per token", &want, &logits_per_token(&mut vk));
+            assert_logits_match("VK batched", &want, &logits_batched(&mut vk));
+            let toks = tokens();
+            let (k, n) = (6, toks.len());
+            let out = |logits| Out { logits, hidden: false };
+            vk.forward_batch(&toks[..k], 0, &PT, out(false)).unwrap();
+            let drafts = vk.self_draft(toks[k], k, 3, &PT).unwrap();
+            assert_eq!(drafts.len(), 3);
+            assert_eq!(drafts, vk.self_draft(toks[k], k, 3, &PT).unwrap());
+            let (rows, _) = vk.forward_verify_logits(&toks[k..k + 3], k, &PT).unwrap().unwrap();
+            let mut cpu = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+            for (i, &t) in toks[..k + 3].iter().enumerate() {
+                cpu.forward(t, i, &PT, out(true)).unwrap();
+                if i >= k {
+                    // Not the argmax: two logits of this random model are almost equal.
+                    let far = |(a, b): (&f32, &f32)| (a - b).abs() > 0.02 * a.abs().max(1.0);
+                    assert!(!cpu.logits().iter().zip(&rows[i - k]).any(far), "VK verify, row {}", i - k);
+                }
+            }
+            vk.self_draft(toks[k + 3], k + 3, 3, &PT).unwrap();
+            vk.forward_batch(&toks[k + 3..n], k + 3, &PT, out(true)).unwrap();
+            assert_logits_match("VK after drafting", &want, vk.logits());
+        }
+    }
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1916,10 +1981,10 @@ fn zaya_cpu_and_vk_match() {
     let run = |e: &mut dyn Executor| {
         e.reset_recurrent().unwrap();
         e.forward_batch(&toks[..k], 0, &PT, out(false)).unwrap();
-        let first = e.self_draft(toks[k], k, 4).unwrap();
+        let first = e.self_draft(toks[k], k, 4, &PT).unwrap();
         let (rows, _) = e.forward_verify_logits(&wrong, k, &PT).unwrap().unwrap();
         e.restore_recurrent_to(1).unwrap();
-        let next = e.self_draft(toks[k + 2], k + 2, 4).unwrap();
+        let next = e.self_draft(toks[k + 2], k + 2, 4, &PT).unwrap();
         e.forward_batch(&toks[k + 2..], k + 2, &PT, out(true)).unwrap();
         (first, next, rows, e.logits().to_vec())
     };

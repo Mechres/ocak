@@ -5,6 +5,7 @@ use crate::fit::{CpuSplit, Rates};
 use ocak_gguf::{GgufFile, TensorInfo};
 use ocak_vk::{Buffer, Recorder, VkContext, WType};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 /// How much of the model's last layer FFN a batched forward computes. Only the rows that are
@@ -109,6 +110,17 @@ fn max_verify() -> usize {
         .max(DEFAULT_MAX_VERIFY)
 }
 const SLOW_PREFILL_CHUNK: usize = 16;
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+/// Most tokens a masked-diffusion model drafts for itself per step, 0 for other models.
+pub(crate) fn mask_drafts(cfg: &ModelConfig) -> usize {
+    let on = std::env::var("OCAK_SELF_DRAFT").map_or(true, |v| v != "0");
+    // More are rarely right, and the matvecs for up to 16 tokens are the fast ones.
+    cfg.mask_drafts.filter(|_| on).map_or(0, |m| (m.block - 1).min(15))
+}
 
 /// What the last layer's tail does with the residual stream.
 enum LastLayer<'a> {
@@ -542,6 +554,10 @@ pub struct VkExec {
     img_pos_buf: Buffer,
     /// End position of a bidirectional image block being prefilled (see `ModelConfig::image_bidirectional`); 0 otherwise.
     image_vis_end: u32,
+    /// The adapter of a masked-diffusion model's drafting pass, and whether this pass is one.
+    mask_lora: Option<MaskLora>,
+    drafting: bool,
+    draft_len: crate::draft_gate::DraftLength,
     /// The image batches being prefilled are audio (causal; see `Executor::set_media_audio`).
     media_audio: bool,
     /// Set while an image batch is recorded: `x` already holds the embeddings, RoPE uses `img_pos_buf`.
@@ -644,6 +660,83 @@ struct SlotScratch {
     dn_out: Buffer,
     bcx: Buffer,
     xn: Buffer,
+}
+
+/// `rec.qmm` in groups of 8 rows, which is faster than the prompt tiles for a small matrix.
+fn by_eight(rec: &mut Recorder<'_>, w: &WeightBuf, x: &Buffer, y: &Buffer, rows: u32) {
+    for at in (0..rows).step_by(8) {
+        let (from, to) = (at as u64 * w.k as u64, at as u64 * w.m as u64);
+        rec.qmm(w.ty, &w.buf, 0, x, from, y, to, w.k, w.m, (rows - at).min(8));
+    }
+}
+
+/// The low-rank adapter NVIDIA publishes for the drafting pass of its diffusion models (`linear_spec_lora`): it changes
+/// the attention outputs so that more drafts are right.
+struct MaskLora {
+    /// Per layer the two factors, the scale being part of the second.
+    layers: Vec<(WeightBuf, WeightBuf)>,
+    mid: Buffer,
+    out: Buffer,
+}
+
+impl MaskLora {
+    /// From `linear_spec_lora/` beside the model or the folder `OCAK_SELF_DRAFT_LORA` (`0` = do not use one).
+    fn load(ctx: &Arc<VkContext>, g: &GgufFile, cfg: &ModelConfig) -> Option<Self> {
+        let dir = match std::env::var_os("OCAK_SELF_DRAFT_LORA") {
+            Some(p) if p == "0" => return None,
+            Some(p) => std::path::PathBuf::from(p),
+            None => g.path.with_file_name("linear_spec_lora"),
+        };
+        let st = crate::safetensors::Safetensors::open(&dir.join("adapter_model.safetensors"))?;
+        match st.and_then(|st| Self::read(ctx, &st, &dir, cfg)) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("ocak: the drafting adapter is not used: {e}");
+                None
+            }
+        }
+    }
+
+    fn read(ctx: &Arc<VkContext>, st: &crate::safetensors::Safetensors, dir: &Path, cfg: &ModelConfig) -> Result<Self, String> {
+        let json = std::fs::read(dir.join("adapter_config.json")).map_err(|e| format!("adapter_config.json: {e}"))?;
+        let json: serde_json::Value = serde_json::from_slice(&json).map_err(|e| format!("adapter_config.json: {e}"))?;
+        let (Some(alpha), Some(rank)) = (json["lora_alpha"].as_f64(), json["r"].as_u64().filter(|r| (1..=4096).contains(r))) else {
+            return Err("adapter_config.json names no scale".into());
+        };
+        let (ne, na, rank) = (cfg.n_embd, cfg.n_head * cfg.head_dim, rank as usize);
+        let scale = (alpha / rank as f64) as f32;
+        let upload = |m: &crate::safetensors::Matrix, scale: f32| {
+            let vals: Vec<u16> = (0..m.rows * m.cols)
+                .map(|i| half::bf16::from_f32(m.at(i / m.cols, i % m.cols) * scale).to_bits())
+                .collect();
+            let buf = ctx
+                .create_device_buffer_from_slice(bytemuck::cast_slice(&vals))
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(WeightBuf {
+                buf: Arc::new(buf),
+                ty: WType::BF16,
+                k: m.cols as u32,
+                m: m.rows as u32,
+                hadamard: false,
+                gdn_v_perm: false,
+            })
+        };
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for i in 0..cfg.n_layer {
+            let name = |x: &str| format!("base_model.model.encoder.layers.{i}.self_attn.o_proj.lora_{x}.weight");
+            let (a, b) = (st.matrix(&name("A"))?, st.matrix(&name("B"))?);
+            if (a.rows, a.cols, b.rows, b.cols) != (rank, na, ne, rank) {
+                return Err("it belongs to a model of another size".into());
+            }
+            layers.push((upload(&a, 1.0)?, upload(&b, scale)?));
+        }
+        let rows = |n: usize| ctx.create_device_buffer((max_verify() * n * 4) as u64).map_err(|e| e.to_string());
+        Ok(Self {
+            layers,
+            mid: rows(rank)?,
+            out: rows(ne)?,
+        })
+    }
 }
 
 fn upload_f32(ctx: &Arc<VkContext>, g: &GgufFile, name: &str) -> Result<Buffer, EngineError> {
@@ -1831,6 +1924,7 @@ impl VkExec {
             ctx.upload_flush();
             g.unmap_pages();
         }
+        let mask_lora = (mask_drafts(&cfg) > 0).then(|| MaskLora::load(&ctx, &g, &cfg)).flatten();
         Ok(Self {
             stats_every,
             stats_tokens: 0,
@@ -1926,6 +2020,9 @@ impl VkExec {
             image_batch: None,
             slot_rows: Vec::new(),
             image_vis_end: 0,
+            mask_lora,
+            drafting: false,
+            draft_len: Default::default(),
             media_audio: false,
             rope_delta: 0,
             pending_image: None,
@@ -2211,7 +2308,9 @@ impl Executor for VkExec {
         let ne = c.n_embd as u32;
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
-        rec.set_attn_vis_end(self.image_vis_end);
+        if !self.drafting {
+            rec.set_attn_vis_end(self.image_vis_end);
+        }
         rec.set_defer_barriers(true);
         self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All)?;
         for t in 0..n as u64 {
@@ -2314,6 +2413,36 @@ impl Executor for VkExec {
         }
         rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
         Ok(())
+    }
+
+    fn self_drafts(&self) -> usize {
+        mask_drafts(&self.cfg).min(max_verify() - 1)
+    }
+
+    fn self_draft_reach(&self) -> usize {
+        self.self_drafts()
+    }
+
+    fn self_draft(&mut self, token: u32, pos: usize, n: usize, page_table: &[u32]) -> Result<Vec<u32>, EngineError> {
+        let Some(m) = self.cfg.mask_drafts else {
+            return Ok(Vec::new());
+        };
+        let room = (page_table.len() * ocak_kv::PAGE_TOKENS).saturating_sub(pos + 1);
+        let n = n.min(room);
+        let n = env_usize("OCAK_SELF_DRAFTS").map_or_else(|| self.draft_len.next(pos, n), |fixed| fixed.min(n));
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        // One step of diffusion: the known token and a mask for every token wanted, all of which see each other.
+        let block = n + 1;
+        let mut tokens = vec![m.mask_token; block];
+        tokens[0] = token;
+        // What this writes to the KV cache is overwritten by the verification.
+        (self.image_vis_end, self.drafting) = ((pos + block) as u32, true);
+        let r = self.forward_verify_argmax(&tokens, pos, page_table);
+        (self.image_vis_end, self.drafting) = (0, false);
+        let ids = r?.map_or(Vec::new(), |(ids, _)| ids);
+        Ok(ids.into_iter().skip(1).collect())
     }
 
     fn max_verify_drafts(&self) -> usize {
@@ -2810,6 +2939,7 @@ impl Executor for VkExec {
                     );
                 }
                 rec.barrier();
+                self.grow_queries(&mut rec, qd, slots.iter().map(|s| (s.pos as i64 + s.rope_delta) as usize));
                 let kv_buf = &self.kv[*kv_layer_idx];
                 for (b, s) in slots.iter().enumerate() {
                     rec.kv_write(
@@ -3832,6 +3962,24 @@ impl VkExec {
         }
     }
 
+    /// Applies `ModelConfig::query_scale` to the queries, one row of `qd` values per position.
+    fn grow_queries(&self, rec: &mut Recorder<'_>, qd: u32, pos: impl Iterator<Item = usize>) {
+        if self.cfg.attn_temp.is_none() {
+            return;
+        }
+        let scales: Vec<f32> = pos.map(|p| self.cfg.query_scale(p)).collect();
+        let mut row = 0;
+        for same in scales.chunk_by(|a, b| a == b) {
+            if same[0] != 1.0 {
+                rec.scale(&self.q, row * qd as u64, same.len() as u32 * qd, same[0]);
+            }
+            row += same.len() as u64;
+        }
+        if scales.iter().any(|s| *s != 1.0) {
+            rec.barrier();
+        }
+    }
+
     /// Attention output block shared by the decode paths: query/head gates, then the `wo` projection
     /// into `self.o`.
     #[allow(clippy::too_many_arguments)]
@@ -4330,6 +4478,7 @@ impl VkExec {
                         );
                     }
                     rec.barrier();
+                    self.grow_queries(&mut rec, wq.m, [rope_pos as usize].into_iter());
                     let kv_buf = &self.kv[*kv_layer_idx];
                     rec.kv_write(
                         &self.k,
@@ -5017,6 +5166,7 @@ impl VkExec {
                             );
                         }
                         rec.barrier();
+                        self.grow_queries(rec, qd, slot_rows.iter().map(|r| r.rope_pos as usize));
                         let kv_buf = &self.kv[*kv_layer_idx];
                         let pt = self.pt_for(*sliding_window);
                         if *writes_kv {
@@ -5091,6 +5241,8 @@ impl VkExec {
                             );
                         }
                         rec.barrier();
+                        let first = (pos0 as i64 + self.rope_delta) as usize;
+                        self.grow_queries(rec, qd, first..first + chunk.len());
                         let kv_buf = &self.kv[*kv_layer_idx];
                         if *writes_kv {
                             rec.kv_write_batch(
@@ -5144,7 +5296,7 @@ impl VkExec {
                                 *sliding_window,
                                 batch,
                             );
-                        } else if self.image_vis_end > 0 {
+                        } else if self.image_vis_end > 0 && !self.drafting {
                             // A small bidirectional image block: the split-K decode kernels are causal only.
                             rec.set_attn_sinks(attn_sinks.as_ref());
                             rec.attention_batch(
@@ -5168,6 +5320,8 @@ impl VkExec {
                             // split-K parallelism over long contexts.
                             rec.set_attn_sinks(attn_sinks.as_ref());
                             for b in 0..chunk.len() {
+                                // Each token of a drafting block sees the whole block.
+                                let last = self.image_vis_end.checked_sub(1).unwrap_or((pos0 + b) as u32);
                                 rec.attention_swa(
                                     &self.q,
                                     (b * qd as usize) as u64,
@@ -5180,7 +5334,7 @@ impl VkExec {
                                     nh,
                                     *n_head_kv,
                                     hd,
-                                    (pos0 + b) as u32,
+                                    last,
                                     *sliding_window,
                                 );
                             }
@@ -5198,7 +5352,19 @@ impl VkExec {
                     }
                     let (oin, ooff) = self.prepare_hadamard(rec, &self.attn, 0, wo.k, batch, wo.hadamard, None);
                     rec.qmm(wo.ty, &wo.buf, 0, oin, ooff, &self.o, 0, wo.k, wo.m, batch);
+                    let lora = self.mask_lora.as_ref().filter(|_| self.drafting);
+                    if let Some(lo) = lora {
+                        let (down, _) = &lo.layers[l_start + li];
+                        by_eight(rec, down, &self.attn, &lo.mid, batch);
+                    }
                     rec.barrier();
+                    if let Some(lo) = lora {
+                        let (_, up) = &lo.layers[l_start + li];
+                        by_eight(rec, up, &lo.mid, &lo.out, batch);
+                        rec.barrier();
+                        rec.add(&self.o, 0, &lo.out, 0, up.m * batch);
+                        rec.barrier();
+                    }
                     if let Some(b) = bo {
                         for t in 0..batch {
                             rec.add(&self.o, (t * wo.m) as u64, b, 0, wo.m);

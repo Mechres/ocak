@@ -745,6 +745,13 @@ impl AppState {
         self.templates.read().unwrap().get(id).is_some_and(|t| t.opens_think)
     }
 
+    /// Whether model `id` reasons when a request does not say.
+    pub(crate) fn thinks_by_default(&self, id: &str) -> bool {
+        let templates = self.templates.read().unwrap();
+        let jinja = templates.get(id).and_then(|t| t.jinja.as_ref());
+        jinja.is_none_or(|j| j.thinks_by_default())
+    }
+
     /// Tool-calling dialect of model `id`: template-detected dialect first, then architecture/family fallback.
     pub(crate) fn tool_dialect_for(&self, id: &str, fam: ocak_tok::TemplateFamily, arch: &str) -> crate::tools::ToolDialect {
         self.templates

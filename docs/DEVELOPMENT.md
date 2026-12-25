@@ -248,6 +248,17 @@ Decided against, or not possible here, with the reason:
   which is mostly reading weights; a pass takes 32 ms with 7 drafts, a plain step 5.2 ms. In one shader a workgroup reads
   only about 7 KB/us, so small matrices belong in the ordinary matmul kernels (the router as one shader took 46 us, as
   five dispatches 15).
+- **Nemotron-Labs-Diffusion (`mistral3` with `nemotron_labs.*` keys, or `dream`)**: the generic executors;
+  `ModelConfig::mask_drafts` switches on `VkExec::self_draft`. The drafting pass writes to the KV positions that the
+  verification then overwrites. Its tokens see each other because each row attends with the key count of the last one, so
+  no kernel had to change. Checked against NVIDIA's code (f32, CPU, blocks of 8, 128 greedy tokens): 3.58 and 4.64 tokens per step there, 3.5
+  and 5.3 here with Q4_K_M; with the adapter 3.69 and 5.08, 3.8 and 5.6. `dream` files come without the YaRN log multiplier
+  and the query scale, `config.rs` fills them in. The 8B sometimes writes a stray `</think>` in a direct answer, with and
+  without drafts; what stands before it is then shown as reasoning. Not implemented: answers by diffusion alone (`generate`
+  in NVIDIA's code), whose text differs from normal decoding.
+- **Ministral 3 query scale** (`attention.temperature_scale`, `ModelConfig::query_scale`): queries are multiplied by
+  `1 + scale * ln(1 + floor(pos / original context))`, on Vulkan and the CPU. HIP does not, so it is slightly off beyond the
+  original context (16K).
 - **GigaChat 4 (`gigachat4`)** and **Raon-1 (`raon1`)**: `delta_mla_exec.rs` (configuration, CPU reference) and
   `delta_mla_vk.rs`: DeltaNet layers (`gdp_step_kh`; `gdp_step_vd` with Raon's decay per channel and write gate) and MLA
   layers on `mla_attn` / `mla_mha_prefill`. `helmert_streams` mixes Raon's four residual streams, `gated_norm` is

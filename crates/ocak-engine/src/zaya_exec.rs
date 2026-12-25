@@ -292,56 +292,24 @@ impl DraftHeads {
             Some(p) => std::path::PathBuf::from(p),
             None => g.path.with_file_name("draft-heads.safetensors"),
         };
-        let file = std::fs::File::open(&path).ok()?;
-        Some(Self::read_safetensors(&file, c).map_err(|e| bad(format!("{}: {e}", path.display()))))
+        let st = crate::safetensors::Safetensors::open(&path)?;
+        Some(st.map_err(bad).and_then(|st| Self::read_safetensors(&st, c)))
     }
 
-    fn read_safetensors(file: &std::fs::File, c: &ZayaCfg) -> Result<Self, EngineError> {
-        use std::io::{Read, Seek, SeekFrom};
-        let read = |at: u64, n: usize| -> Result<Vec<u8>, EngineError> {
-            let mut f = file;
-            if at
-                .checked_add(n as u64)
-                .is_none_or(|end| f.metadata().map_or(true, |m| end > m.len()))
-            {
-                return Err(bad("the file is cut off"));
-            }
-            let mut buf = vec![0u8; n];
-            f.seek(SeekFrom::Start(at)).and_then(|_| f.read_exact(&mut buf)).map_err(bad)?;
-            Ok(buf)
-        };
-        let len = u64::from_le_bytes(read(0, 8)?.try_into().unwrap_or_default());
-        if len > 1 << 24 {
-            return Err(bad("not a safetensors file"));
-        }
-        let json: serde_json::Value = serde_json::from_slice(&read(8, len as usize)?).map_err(bad)?;
-        // Little-endian bf16 values and the shape of a tensor.
-        let tensor = |name: &str| -> Result<(Vec<u8>, usize, usize), EngineError> {
-            let t = &json[name];
-            let num = |v: &serde_json::Value| v.as_u64().filter(|v| *v < 1 << 40).map(|v| v as usize);
-            let (rows, cols) = (num(&t["shape"][0]), num(&t["shape"][1]));
-            let at = (num(&t["data_offsets"][0]), num(&t["data_offsets"][1]));
-            let (Some(rows), Some(cols), (Some(a), Some(b))) = (rows, cols, at) else {
-                return Err(bad(format!("no tensor {name}")));
-            };
-            if t["dtype"] != "BF16" || rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) != b.checked_sub(a) {
-                return Err(bad(format!("{name} is not a bf16 matrix")));
-            }
-            Ok((read(8 + len + a as u64, b - a)?, rows, cols))
-        };
-        let val = |raw: &[u8], i: usize| f32::from_bits((u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]) as u32) << 16);
+    fn read_safetensors(st: &crate::safetensors::Safetensors, c: &ZayaCfg) -> Result<Self, EngineError> {
+        let tensor = |name: &str| st.matrix(name).map_err(bad);
         let (out, w1, w2) = (
             tensor("diffusion_output_layer.weight")?,
             tensor("diffusion_markov_head.w1")?,
             tensor("diffusion_markov_head.w2")?,
         );
-        let (nv, rank) = (c.n_vocab, w1.2);
-        if out.2 != c.n_embd || w2.1 != rank || rank == 0 || [out.1, w1.1, w2.2].iter().any(|&n| n < nv) {
+        let (nv, rank) = (c.n_vocab, w1.cols);
+        if out.cols != c.n_embd || w2.rows != rank || rank == 0 || [out.rows, w1.rows, w2.cols].iter().any(|&n| n < nv) {
             return Err(bad("the sizes do not fit the model"));
         }
-        let by_row = |t: &(Vec<u8>, usize, usize)| {
-            head_mat(nv, t.2, |i, buf| {
-                buf.iter_mut().enumerate().for_each(|(j, v)| *v = val(&t.0, i * t.2 + j));
+        let by_row = |t: &crate::safetensors::Matrix| {
+            head_mat(nv, t.cols, |i, buf| {
+                buf.iter_mut().enumerate().for_each(|(j, v)| *v = t.at(i, j));
             })
         };
         Ok(Self {
@@ -349,7 +317,7 @@ impl DraftHeads {
             w1: by_row(&w1),
             // `[rank][vocab]` in the file.
             w2: head_mat(nv, rank, |i, buf| {
-                buf.iter_mut().enumerate().for_each(|(j, v)| *v = val(&w2.0, j * w2.2 + i));
+                buf.iter_mut().enumerate().for_each(|(j, v)| *v = w2.at(j, i));
             }),
         })
     }
@@ -790,7 +758,7 @@ impl Executor for ZayaCpuExec {
         }
     }
 
-    fn self_draft(&mut self, token: u32, pos: usize, n: usize) -> Result<Vec<u32>, EngineError> {
+    fn self_draft(&mut self, token: u32, pos: usize, n: usize, _pt: &[u32]) -> Result<Vec<u32>, EngineError> {
         if self.heads.is_none() || n == 0 || pos >= self.max_ctx {
             return Ok(Vec::new());
         }

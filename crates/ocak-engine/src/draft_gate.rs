@@ -91,9 +91,47 @@ impl DraftGate {
     }
 }
 
+/// How many tokens to draft where any number costs one pass but every token makes that pass a little longer: somewhat more
+/// than were accepted lately.
+#[derive(Debug)]
+pub(crate) struct DraftLength {
+    /// Accepted drafts per pass, recent passes counting more.
+    accepted: f32,
+    /// Position and drafts of the last pass.
+    last: Option<(usize, usize)>,
+}
+
+impl Default for DraftLength {
+    fn default() -> Self {
+        Self { accepted: 2.5, last: None }
+    }
+}
+
+impl DraftLength {
+    /// Drafts for the pass at `pos`, at most `cap`. How far `pos` has moved tells what became of the last ones.
+    pub fn next(&mut self, pos: usize, cap: usize) -> usize {
+        if let Some((at, n)) = self.last.take() {
+            if (at + 1..=at + n + 1).contains(&pos) {
+                let acc = pos - at - 1;
+                // All of them: more would have been right.
+                let acc = if acc == n { acc + 3 } else { acc };
+                self.accepted += 0.2 * (acc as f32 - self.accepted);
+            }
+        }
+        let n = match (1.6 * self.accepted + 1.0).round() as usize {
+            // From the 9th row on (one is the known token) all matvecs of a pass get slower at once.
+            8 | 9 => 7,
+            n => n.max(3),
+        };
+        let n = n.min(cap);
+        self.last = Some((pos, n));
+        n
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::DraftGate;
+    use super::{DraftGate, DraftLength};
 
     /// Seconds for `n` tokens of text whose drafted steps give `per_step(token index)` tokens, with the step times of Muse
     /// Glimmer 30B on a 12 GB card (plain 85 ms, drafted 220 ms).
@@ -143,5 +181,22 @@ mod tests {
             t += secs;
         }
         assert!(t < 1.2 * 600.0 * 0.032, "{t}");
+    }
+
+    #[test]
+    fn draft_length_follows_the_accepted_drafts() {
+        let mut l = DraftLength::default();
+        let mut run = |right: usize, steps: usize| {
+            let (mut pos, mut n) = (1000, 0);
+            for _ in 0..steps {
+                n = l.next(pos, 15);
+                pos += right.min(n) + 1;
+            }
+            n
+        };
+        assert_eq!(run(0, 40), 3);
+        assert_eq!(run(3, 40), 6);
+        assert_eq!(run(100, 40), 15);
+        assert_eq!(run(2, 40), 4);
     }
 }
