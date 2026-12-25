@@ -2726,6 +2726,52 @@ impl Qwen4HipExec {
         .map_err(be)
     }
 
+    /// `hc_mix_dev` whose leading `rms_norm_strided_q8` is fused with the preceding `hc_combine` of
+    /// `prev_y` (`hc_combine_norm_q8`): `res[s*n+d] += 2*sigmoid(inject[s])*prev_y[d]`, then RMSNorm(res)
+    /// with Q8 in one launch, then the rest of hc_mix (down matvec, hc_lo_q8, up matvec, hc_reduce_q8).
+    /// Replaces the separate `hc_combine_dev(res, prev_y)` + `hc_mix_dev(...)` pair on the FFN path.
+    /// `inject_dev` is read here and later overwritten by hc_lo_q8 in the same stream: keep this order.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_dev_after_combine(
+        &self,
+        hcw: &HipHc,
+        with_inject: bool,
+        res_dev: &HipBuffer,
+        prev_y: &HipBuffer,
+        inject_dev: &HipBuffer,
+        cur_dev: &HipBuffer,
+    ) -> Result<(), EngineError> {
+        let (n, hc) = (self.n_embd, self.hc);
+        let moe = self.moe_ops.as_ref().ok_or_else(|| unsupported("qwen4exp: res_dev needs the MoE kernels"))?;
+        // Fused hc_combine + per-stream RMS norm (each stream has its own weight slice) with the Q8 form
+        // written in the same launch: one kernel instead of hc norm launches + quant_q8 + hc_combine.
+        moe.hc_combine_norm_q8(&self.stream, res_dev, prev_y, inject_dev, &hcw.norm_dev, &self.xn, &self.xq, &self.xsc, n as u32, hc as u32, self.eps)
+            .map_err(be)?;
+        let down = match (hcw.down_inject.as_ref(), hcw.down.as_ref()) {
+            (Some(di), _) => di,
+            (None, Some(d)) => d,
+            (None, None) => return Err(unsupported("qwen4exp: hyper-connection has no down projection")),
+        };
+        self.mv_from_dev(down, &self.xn, &self.lo)?;
+        let rows = down.m as usize;
+        self.kernels
+            .hc_lo_q8(&self.stream, &self.lo, &self.x, inject_dev, &self.xq, &self.xsc, rows as u32, hc as u32, with_inject)
+            .map_err(be)?;
+        self.mv_from_dev(&hcw.up, &self.x, &self.gate)?;
+        // Reduce and Q8-quantize `cur_dev` in one launch; the sublayer matmul consumes xq/xsc directly.
+        moe.hc_reduce_q8(
+            &self.stream,
+            &self.xn,
+            &self.gate,
+            cur_dev,
+            &self.xq,
+            &self.xsc,
+            n as u32,
+            hc as u32,
+        )
+        .map_err(be)
+    }
+
     /// Updates the 4-stream residual on device: `res[s] += y * 2*sigmoid(inject[s])`.
     fn hc_combine_dev(&self, res_dev: &HipBuffer, y_dev: &HipBuffer, inject_dev: &HipBuffer) -> Result<(), EngineError> {
         self.kernels
@@ -3241,13 +3287,21 @@ impl Qwen4HipExec {
         } else if !self.full_attn_dev(il, pos, &self.cur_dev, &self.y_dev)? {
             return Err(unsupported("dense attention fell back inside the graph region"));
         }
-        self.hc_combine_dev(&self.res_dev, &self.y_dev, &self.inject_dev)?;
-        self.hc_mix_dev(&self.layers[il].hc_ffn, true, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+        // Fused: hc_combine(res, y_dev) folded into the FFN hc_mix's leading rms_norm (hc_combine_norm_q8).
+        self.hc_mix_dev_after_combine(
+            &self.layers[il].hc_ffn,
+            true,
+            &self.res_dev,
+            &self.y_dev,
+            &self.inject_dev,
+            &self.cur_dev,
+        )?;
         if !self.ffn_dev(il, &self.cur_dev)? {
             return Err(unsupported("FFN fell back inside the graph region"));
         }
-        let ffn_out = &self.ex.as_ref().unwrap().out;
-        self.hc_combine_dev(&self.res_dev, ffn_out, &self.inject_dev)
+        // ffn_dev folds the FFN epilogue (add_scaled_id + hc_combine) directly into res_dev; the next
+        // layer's hc_mix_dev then runs a plain rms_norm_strided_q8 on the already-updated res_dev.
+        Ok(())
     }
 
     /// Captures (once) all layers + the head mixer (+ output head when it lives in VRAM) into a graph
@@ -3472,7 +3526,9 @@ impl Qwen4HipExec {
         self.kernels
             .dot_sig(&self.stream, x_dev, gin, &self.sg_dev, self.n_embd as u32, 1)
             .map_err(be)?;
-        moe.add_scaled_id(&self.stream, &sc.out, 0, &self.lo, 0, &self.sg_dev, self.n_embd as u32, 0, 1, false, 1)
+        // Fused add_scaled_id + hc_combine: val = fma(sg[0], lo, sc.out); res[s*n+d] += 2*sigmoid(inject[s])*val.
+        // Writes the updated residual directly into res_dev (the following layer runs a plain rms_norm).
+        moe.hc_scaled_add_combine(&self.stream, &self.res_dev, &sc.out, &self.lo, &self.sg_dev, &self.inject_dev, self.n_embd as u32, self.hc as u32)
             .map_err(be)?;
         Ok(true)
     }
@@ -3634,7 +3690,15 @@ impl Qwen4HipExec {
                     ch[2]
                 );
             }
-            self.hc_mix_dev(&self.layers[il].hc_ffn, true, &self.res_dev, &self.cur_dev, &self.inject_dev)?;
+            // Fused: hc_combine(res, y_dev) folded into the FFN hc_mix's leading rms_norm (hc_combine_norm_q8).
+            self.hc_mix_dev_after_combine(
+                &self.layers[il].hc_ffn,
+                true,
+                &self.res_dev,
+                &self.y_dev,
+                &self.inject_dev,
+                &self.cur_dev,
+            )?;
             let done = if host_mask & 4 != 0 {
                 false
             } else {
@@ -3647,8 +3711,11 @@ impl Qwen4HipExec {
                 self.y_dev.upload(bytemuck::cast_slice(&block)).map_err(be)?;
             }
             let ffn_out = if done { &self.ex.as_ref().unwrap().out } else { &self.y_dev };
-            self.hc_combine_dev(&self.res_dev, ffn_out, &self.inject_dev)?;
-            if std::env::var("OCAK_QWEN4_RES_DUMP").is_ok() {
+            // Fused FFN epilogue writes res_dev directly; only the host fallback needs the explicit combine.
+            if !done {
+                self.hc_combine_dev(&self.res_dev, ffn_out, &self.inject_dev)?;
+            }
+            if !done && std::env::var("OCAK_QWEN4_RES_DUMP").is_ok() {
                 self.sync()?;
                 self.res_dev.download(bytemuck::cast_slice_mut(&mut res)).map_err(be)?;
                 let mut yh = vec![0f32; n];

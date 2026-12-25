@@ -517,6 +517,76 @@ void rms_norm_strided_q8_f32(
     }
 }
 
+// Combined hc_combine_f32 + rms_norm_strided_q8_f32.
+// res[s*n+d] += 2/(1+exp(-inject[s])) * y[d], then RMSNorm(res[s*n..]) * norm_w[s*n+d] with the Q8
+// form written in the same launch (bit-identical to hc_combine then rms_norm_strided_q8).
+// Grid: (hc,1,1), Block: (256,1,1); n must be a multiple of 32.
+extern "C" __global__ __launch_bounds__(256)
+void hc_combine_norm_q8_f32(
+    float* __restrict__ res,
+    const float* __restrict__ y,
+    const float* __restrict__ inject,
+    const float* __restrict__ norm_w,
+    float* __restrict__ out,
+    u32* __restrict__ xq,
+    f32x4* __restrict__ xsc,
+    u32 n,
+    u32 hc,
+    float eps
+) {
+    __shared__ float smem[8];
+    u32 s = blockIdx.x;
+    u32 lid = threadIdx.x;
+    if (s >= hc) return;
+    float* rr = res + (u64)s * n;
+    const float* wr = norm_w + (u64)s * n;
+    float* yr = out + (u64)s * n;
+    float gw = 2.0f / (1.0f + __expf(-inject[s]));
+    float ss = 0.0f;
+    for (u32 i = lid; i < n; i += 256u) {
+        float v = __fmaf_rn(gw, y[i], rr[i]);
+        rr[i] = v;
+        ss = __fmaf_rn(v, v, ss);
+    }
+    ss = wave32_sum_f32(ss);
+    if ((lid & 31u) == 0u) smem[lid >> 5] = ss;
+    lds_barrier();
+    if (lid < 8u) {
+        float v = smem[lid];
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[lid] = v;
+    }
+    lds_barrier();
+    float scale = rsqrtf(smem[0] / (float)n + eps);
+    for (u32 i = lid; i < n; i += 256u) {
+        float v = rr[i] * scale * wr[i];
+        yr[i] = v;
+        warp_quant_q8_block(v, lid & 31u, (s * n + i) >> 5, xq, xsc);
+    }
+}
+
+// Fused add_scaled_id_f32 (count=1, overwrite=false) + hc_combine_f32:
+// val[d] = fma(sg[0], shared[d], routed[d]); res[s*n+d] = fma(2/(1+exp(-inject[s])), val[d], res[s*n+d]).
+// Grid: (n.div_ceil(256),1,1), Block: (256,1,1).
+extern "C" __global__ __launch_bounds__(256)
+void hc_scaled_add_combine_f32(
+    float* __restrict__ res,
+    const float* __restrict__ routed,
+    const float* __restrict__ shared,
+    const float* __restrict__ sg,
+    const float* __restrict__ inject,
+    u32 n,
+    u32 hc
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n) return;
+    float val = __fmaf_rn(sg[0], shared[i], routed[i]);
+    for (u32 s = 0u; s < hc; s++) {
+        u32 idx = s * n + i;
+        res[idx] = __fmaf_rn(2.0f / (1.0f + __expf(-inject[s])), val, res[idx]);
+    }
+}
+
 // `hc_reduce_f32` + `quant_q8` fused: mixed[d] = mean_s(xn[s*n+d] * sigmoid(gate[s*n+d]))
 // and the same Q8 packed/scaled form written to xq/xsc. Bit-identical to the two separate kernels.
 // Grid: (n_blocks.div_ceil(32), 1, 1), Block: (256, 1, 1).
@@ -3968,9 +4038,11 @@ pub struct HipMoeOps {
     moe_cache_resolve: HipFunction,
     moe_cache_fill: HipFunction,
     add_scaled_f32: HipFunction,
+    hc_scaled_add_combine_f32: HipFunction,
     add_scaled_id_f32: HipFunction,
     add_scaled_exp_id_f32: HipFunction,
     rms_norm_strided_f32: HipFunction,
+    hc_combine_norm_q8_f32: HipFunction,
     rms_norm_strided_q8_f32: HipFunction,
     hc_reduce_q8_f32: HipFunction,
     hc_reduce_batch_q8_f32: HipFunction,
@@ -4055,9 +4127,11 @@ impl HipMoeOps {
             moe_cache_resolve: module.function("moe_cache_resolve")?,
             moe_cache_fill: module.function("moe_cache_fill")?,
             add_scaled_f32: module.function("add_scaled_f32")?,
+            hc_scaled_add_combine_f32: module.function("hc_scaled_add_combine_f32")?,
             add_scaled_id_f32: module.function("add_scaled_id_f32")?,
             add_scaled_exp_id_f32: module.function("add_scaled_exp_id_f32")?,
             rms_norm_strided_f32: module.function("rms_norm_strided_f32")?,
+            hc_combine_norm_q8_f32: module.function("hc_combine_norm_q8_f32")?,
             rms_norm_strided_q8_f32: module.function("rms_norm_strided_q8_f32")?,
             hc_reduce_q8_f32: module.function("hc_reduce_q8_f32")?,
             hc_reduce_batch_q8_f32: module.function("hc_reduce_batch_q8_f32")?,
@@ -4425,6 +4499,48 @@ impl HipMoeOps {
         }
     }
 
+    /// `add_scaled_id_f32` (count=1, overwrite=false) + `hc_combine_f32` fused: `val = fma(sg[0], shared, routed)`
+    /// then `res[s*n+d] += 2*sigmoid(inject[s])*val[d]`. Grid `(n.div_ceil(256),1,1)`, block `(256,1,1)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_scaled_add_combine(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        routed: &HipBuffer,
+        shared: &HipBuffer,
+        sg: &HipBuffer,
+        inject: &HipBuffer,
+        n: u32,
+        hc: u32,
+    ) -> Result<(), HipError> {
+        if n == 0 {
+            return Err(HipError::InvalidArg("hc_scaled_add_combine: n must be >0".into()));
+        }
+        if hc == 0 {
+            return Err(HipError::InvalidArg("hc_scaled_add_combine: hc must be >0".into()));
+        }
+        let mut rp = res.as_device_ptr();
+        let mut rp2 = routed.as_device_ptr();
+        let mut sh = shared.as_device_ptr();
+        let mut sp = sg.as_device_ptr();
+        let mut jp = inject.as_device_ptr();
+        let mut nm = n;
+        let mut hcw = hc;
+        let mut params: [*mut c_void; 7] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut rp2 as *mut _ as *mut c_void,
+            &mut sh as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut nm as *mut _ as *mut c_void,
+            &mut hcw as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.hc_scaled_add_combine_f32
+                .launch(stream, (n.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
     pub fn add_scaled_exp_id(
         &self,
         stream: &HipStream,
@@ -4576,6 +4692,55 @@ impl HipMoeOps {
             &mut ep as *mut _ as *mut c_void,
         ];
         unsafe { self.rms_norm_strided_q8_f32.launch(stream, (rows, 1, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// `hc_combine_f32` + `rms_norm_strided_q8_f32` fused: `res[s*n+d] += 2*sigmoid(inject[s])*y[d]`
+    /// then RMSNorm(res) * norm_w with the Q8 form written in one launch (bit-identical to the two
+    /// separate kernels). Grid `(hc,1,1)`, block `(256,1,1)`; `n` must be a multiple of 32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_norm_q8(
+        &self,
+        stream: &HipStream,
+        res: &HipBuffer,
+        y: &HipBuffer,
+        inject: &HipBuffer,
+        norm_w: &HipBuffer,
+        out: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        n: u32,
+        hc: u32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if n == 0 || n % 32 != 0 {
+            return Err(HipError::InvalidArg(format!("hc_combine_norm_q8: n={n} must be >0 and %32==0")));
+        }
+        if hc == 0 {
+            return Err(HipError::InvalidArg("hc_combine_norm_q8: hc must be >0".into()));
+        }
+        let mut rp = res.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut jp = inject.as_device_ptr();
+        let mut wp = norm_w.as_device_ptr();
+        let mut yp2 = out.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut nm = n;
+        let mut hcw = hc;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 10] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut jp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut yp2 as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut nm as *mut _ as *mut c_void,
+            &mut hcw as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe { self.hc_combine_norm_q8_f32.launch(stream, (hc, 1, 1), (256, 1, 1), 0, &mut params) }
     }
 
     /// Hyper-connection reduce that also writes the Q8 form of `mixed` (bit-identical to `hc_reduce_f32`
