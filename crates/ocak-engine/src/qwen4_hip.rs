@@ -655,6 +655,18 @@ pub struct Qwen4HipExec {
     idx_scores: Option<HipBuffer>,
     idx_ids: Option<HipBuffer>,
     idx_cnt: Option<HipBuffer>,
+    /// Device argmax scratch for verify (vocab parts + output index).
+    argmax_pv: HipBuffer,
+    argmax_pi: HipBuffer,
+    argmax_out: HipBuffer,
+    /// Verify input/output staging for the batched verify-argmax graph (up to 4 tokens).
+    verify_res: HipBuffer,
+    verify_ple: HipBuffer,
+    verify_pos: HipBuffer,
+    verify_hidden: HipBuffer,
+    verify_argmax: HipBuffer,
+    verify_graph: Option<(usize, HipGraphExec)>,
+    last_argmax: u32,
     /// `[0, pos, 0]` device buffer: position parameter of the graph-replayable kernels (RoPE reads
     /// `[1]+[2]`, attention/KV store read `[0]`).
     pos_meta: HipBuffer,
@@ -1474,6 +1486,14 @@ impl Qwen4HipExec {
         let y_dev = mk_f32(n_embd)?;
         let inject_dev = mk_f32(hc)?;
         let sg_dev = mk_f32(1)?;
+        let argmax_pv = mk_f32(256)?;
+        let argmax_pi = ctx.alloc_buffer(256 * 4).map_err(map_e)?;
+        let argmax_out = ctx.alloc_buffer(4).map_err(map_e)?;
+        let verify_res = mk_f32(4 * hc * n_embd)?;
+        let verify_ple = mk_f32(4 * n_embd)?;
+        let verify_pos = ctx.alloc_buffer(4 * 3 * 4).map_err(map_e)?;
+        let verify_hidden = mk_f32(4 * hc * n_embd)?;
+        let verify_argmax = ctx.alloc_buffer(4 * 4).map_err(map_e)?;
         let pos_meta = ctx.alloc_buffer(3 * 4).map_err(map_e)?;
 
         // Routed experts, three tiers: VRAM (`hipMalloc`) first, then pinned host-mapped GTT
@@ -1964,6 +1984,16 @@ impl Qwen4HipExec {
             idx_scores,
             idx_ids,
             idx_cnt,
+            argmax_pv,
+            argmax_pi,
+            argmax_out,
+            verify_res,
+            verify_ple,
+            verify_pos,
+            verify_hidden,
+            verify_argmax,
+            verify_graph: None,
+            last_argmax: 0,
             pos_meta,
             graph_exec: None,
         };
@@ -3432,7 +3462,7 @@ impl Qwen4HipExec {
 
     /// `step_emb` with the 4-stream residual resident in VRAM (OCAK_QWEN4_RES_DEV=1). PLE still runs on the
     /// host (syncing `res_dev` at its layers); GDN, Attention and FFN are device-in/device-out.
-    fn step_emb_dev(&mut self, emb: Vec<f32>, hist_tok: u32, pos: usize, rope: [i32; 3], want_logits: bool) -> Result<(), EngineError> {
+    fn step_emb_dev(&mut self, emb: Vec<f32>, hist_tok: u32, pos: usize, rope: [i32; 3], want_logits: bool, want_argmax: bool) -> Result<(), EngineError> {
         if pos > self.st.toks.len() {
             return Err(EngineError::Context("qwen4exp: position gap".into()));
         }
@@ -3636,6 +3666,17 @@ impl Qwen4HipExec {
             let mx = (0..n).fold(0f32, |a, d| a.max((mixed[d] - curh[d]).abs()));
             eprintln!("[res-debug] head maxdiff {mx:.6}");
         }
+        // Non-graph fallback: enqueue the output head on the device before the single readback sync.
+        // The graph path already did this in run_graphed.
+        if !graphed && (want_logits || want_argmax) && self.output_gpu.is_some() {
+            self.lm_head_dev(&self.cur_dev)?;
+        }
+        if want_argmax && self.output_gpu.is_some() {
+            let nv = (self.logit_buf.size() / 4) as u32;
+            self.ops
+                .argmax(&self.stream, &self.logit_buf, &self.argmax_pv, &self.argmax_pi, &self.argmax_out, nv)
+                .map_err(be)?;
+        }
         // One sync before reading anything back: the res/cur downloads are synchronous memcpys, not
         // ordered with this non-blocking stream.
         self.sync()?;
@@ -3647,12 +3688,24 @@ impl Qwen4HipExec {
         self.hidden.copy_from_slice(&cur);
         if want_logits {
             let _p = phase::begin(phase::HEAD);
-            if graphed && self.output_gpu.is_some() {
+            if self.output_gpu.is_some() {
                 let mut lg = vec![0f32; self.logit_buf.size() / 4];
                 self.logit_buf.download(bytemuck::cast_slice_mut(&mut lg)).map_err(be)?;
                 self.logits = lg;
             } else {
                 self.logits = self.lm_head(&cur)?;
+            }
+        }
+        if want_argmax {
+            if self.output_gpu.is_some() {
+                let mut idx = [0u32; 1];
+                self.argmax_out.download(bytemuck::cast_slice_mut(&mut idx)).map_err(be)?;
+                self.last_argmax = idx[0];
+            } else {
+                if !want_logits {
+                    self.logits = self.lm_head(&cur)?;
+                }
+                self.last_argmax = argmax_f32(&self.logits);
             }
         }
         Ok(())
@@ -5458,6 +5511,185 @@ impl Qwen4HipExec {
         Ok(())
     }
 
+    /// Fast verify-argmax path: runs all `n` verify tokens sequentially inside one cached graph,
+    /// recording per-token snapshots and device argmax, then syncs once. Each token uses the same
+    /// device kernel sequence as single-token decode, so argmax/rows match sequential decode.
+    /// Returns Ok(false) when the shape/state does not allow the graph (caller falls back to step loop).
+    fn run_verify_argmax_graph(&mut self, tokens: &[u32], pos0: usize) -> Result<bool, EngineError> {
+        let n = tokens.len();
+        if n < 2 || n > 4 || n > self.ver_cap + 1 {
+            return Ok(false);
+        }
+        if std::env::var_os("OCAK_HIP_PROFILE").is_some()
+            || res_dev_host_mask() != 0
+            || self.rope_delta != 0
+            || self.moe_ops.is_none()
+            || self.output_gpu.is_none()
+            || pos0 + n > self.kv_cap
+            || !self.kv_dev.iter().any(|k| k.is_some())
+        {
+            return Ok(false);
+        }
+        if !self.layers.iter().all(|l| l.ple_key.is_none() || l.ple_key_dev.is_some()) {
+            return Ok(false);
+        }
+        for i in 0..n - 1 {
+            if self.ver_snap_res.get(i).is_none() {
+                return Ok(false);
+            }
+            if self.ple_hash.is_some() && self.ver_snap_ple.get(i).is_none() {
+                return Ok(false);
+            }
+        }
+        for (il, l) in self.layers.iter().enumerate() {
+            if l.mixer.gdn.is_some()
+                && (self.ver_snap_conv[il].is_none() || self.ver_snap_ssm[il].is_none())
+            {
+                return Ok(false);
+            }
+        }
+        let (n_embd, hc, hc_n) = (self.n_embd, self.hc, self.hc * self.n_embd);
+        let need_capture = !matches!(self.verify_graph.as_ref(), Some((gn, _)) if *gn == n);
+        self.st.toks.truncate(pos0);
+        self.st.rope_pos.truncate(pos0);
+        let mut res_all = vec![0f32; n * hc_n];
+        let mut ple_all = vec![0f32; n * n_embd];
+        let mut pos_all = vec![0u32; n * 3];
+        for i in 0..n {
+            let tok = tokens[i];
+            self.st.toks.push(tok);
+            self.st.rope_pos.push([(pos0 + i) as i32; 3]);
+            let emb = self.embed_row(tok);
+            for s in 0..hc {
+                res_all[(i * hc + s) * n_embd..(i * hc + s + 1) * n_embd].copy_from_slice(&emb);
+            }
+            if self.ple_hash.is_some() {
+                let pe = self.ple_embedding(&self.st.toks);
+                ple_all[i * n_embd..(i + 1) * n_embd].copy_from_slice(&pe);
+            }
+            pos_all[i * 3 + 1] = (pos0 + i) as u32;
+        }
+        if self.ple_hash.is_some() {
+            self.ple_sync_host_to_dev()?;
+        }
+        // Previous step/snapshot copies may still be reading these buffers: drain before host uploads.
+        self.sync()?;
+        self.verify_res.upload(bytemuck::cast_slice(&res_all)).map_err(be)?;
+        if self.ple_hash.is_some() {
+            self.verify_ple.upload(bytemuck::cast_slice(&ple_all)).map_err(be)?;
+        }
+        self.verify_pos.upload(bytemuck::cast_slice(&pos_all)).map_err(be)?;
+        if need_capture {
+            let n_vocab = (self.logit_buf.size() / 4) as u32;
+            let exec = self
+                .stream
+                .capture_graph(|_s| {
+                    let mape = |e: EngineError| HipError::InvalidArg(e.to_string());
+                    let maph = |e: HipError| e;
+                    for i in 0..n {
+                        self.pos_meta
+                            .copy_from_at_async(0, &self.verify_pos, i * 12, 12, &self.stream)
+                            .map_err(maph)?;
+                        if self.ple_hash.is_some() {
+                            self.ple_emb
+                                .copy_from_at_async(0, &self.verify_ple, i * n_embd * 4, n_embd * 4, &self.stream)
+                                .map_err(maph)?;
+                        }
+                        self.res_dev
+                            .copy_from_at_async(0, &self.verify_res, i * hc_n * 4, hc_n * 4, &self.stream)
+                            .map_err(maph)?;
+                        for il in 0..self.layers.len() {
+                            if self.layers[il].ple_key.is_some() {
+                                self.ple_apply_dev_preuploaded(il).map_err(mape)?;
+                            }
+                            self.layer_dev(il, pos0 + i).map_err(mape)?;
+                        }
+                        self.hc_mix_dev(&self.head, false, &self.res_dev, &self.cur_dev, &self.inject_dev)
+                            .map_err(mape)?;
+                        self.lm_head_dev(&self.cur_dev).map_err(mape)?;
+                        self.ops
+                            .argmax(
+                                &self.stream,
+                                &self.logit_buf,
+                                &self.argmax_pv,
+                                &self.argmax_pi,
+                                &self.argmax_out,
+                                n_vocab,
+                            )
+                            .map_err(maph)?;
+                        self.verify_argmax
+                            .copy_from_at_async(i * 4, &self.argmax_out, 0, 4, &self.stream)
+                            .map_err(maph)?;
+                        self.verify_hidden
+                            .copy_from_at_async(i * hc_n * 4, &self.res_dev, 0, hc_n * 4, &self.stream)
+                            .map_err(maph)?;
+                        if i + 1 < n {
+                            for il in 0..self.layers.len() {
+                                if let Some(g) = self.layers[il].mixer.gdn.as_ref() {
+                                    let dc = self.ver_snap_conv[il].as_ref().unwrap();
+                                    let ds = self.ver_snap_ssm[il].as_ref().unwrap();
+                                    let cbytes = self.st.conv[il].len() * 4;
+                                    let sbytes = self.st.ssm[il].len() * 4;
+                                    dc.copy_from_at_async(i * cbytes, &g.conv, 0, cbytes, &self.stream)
+                                        .map_err(maph)?;
+                                    ds.copy_from_at_async(i * sbytes, &g.ssm, 0, sbytes, &self.stream)
+                                        .map_err(maph)?;
+                                }
+                            }
+                            self.ver_snap_res[i]
+                                .copy_from_at_async(0, &self.res_dev, 0, hc_n * 4, &self.stream)
+                                .map_err(maph)?;
+                            if self.ple_hash.is_some() {
+                                let il = self.layers.iter().position(|l| l.ple_hist_dev.is_some()).unwrap();
+                                let h = self.ple_hash.as_ref().unwrap();
+                                let bytes = (h.conv_kernel.saturating_sub(1) * h.ngram) * hc_n * 4;
+                                self.ver_snap_ple[i]
+                                    .copy_from_at_async(
+                                        0,
+                                        self.layers[il].ple_hist_dev.as_ref().unwrap(),
+                                        0,
+                                        bytes,
+                                        &self.stream,
+                                    )
+                                    .map_err(maph)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(be)?;
+            self.verify_graph = Some((n, exec));
+        }
+        self.verify_graph.as_ref().unwrap().1.launch(&self.stream).map_err(be)?;
+        self.sync()?;
+        if self.ple_hash.is_some() && self.layers.iter().any(|l| l.ple_key_dev.is_some()) {
+            self.ple_dev_hist_dirty = false;
+            self.ple_host_hist_dirty = true;
+        }
+        let mut argmax = vec![0u32; n];
+        self.verify_argmax.download(bytemuck::cast_slice_mut(&mut argmax)).map_err(be)?;
+        let mut hidden = vec![0f32; n * hc_n];
+        self.verify_hidden.download(bytemuck::cast_slice_mut(&mut hidden)).map_err(be)?;
+        let vrows: Vec<Vec<f32>> = hidden.chunks_exact(hc_n).map(|c| c.to_vec()).collect();
+        self.h_last.clear();
+        self.h_last.extend_from_slice(&vrows[n - 1]);
+        let mut cur = vec![0f32; n_embd];
+        self.cur_dev.download(bytemuck::cast_slice_mut(&mut cur)).map_err(be)?;
+        self.hidden.copy_from_slice(&cur);
+        self.ver = Some(HipVer {
+            conv_snaps: vec![Vec::new(); self.layers.len()],
+            ssm_snaps: vec![Vec::new(); self.layers.len()],
+            ple_snaps: vec![Vec::new(); n],
+            start_pos: pos0,
+            bt: n,
+            vlogits: Vec::new(),
+            vargmax: argmax,
+            vrows,
+            ple_dev: true,
+        });
+        Ok(true)
+    }
+
     /// `run_verify` on the sequential dev path (OCAK_QWEN4_RES_DEV=1): every token runs the same
     /// `step_emb_dev` as single-token decode, with D2D snapshots of the GDN state and `res_dev` after each
     /// token but the last, so verify rows are bit-identical to sequential decode by construction.
@@ -5474,15 +5706,20 @@ impl Qwen4HipExec {
                 return Err(EngineError::Context(format!("token id {t} out of range")));
             }
         }
+        if !want_logits && self.run_verify_argmax_graph(tokens, pos0)? {
+            return Ok(());
+        }
         let mut vrows = Vec::with_capacity(n);
         let mut vargmax = Vec::with_capacity(n);
         let mut vlogits = Vec::new();
         let mut ple_snaps: Vec<Vec<Vec<f32>>> = vec![Vec::new(); n];
         for i in 0..n {
-            self.step(tokens[i], pos0 + i, true)?;
-            vargmax.push(argmax_f32(&self.logits));
             if want_logits {
+                self.step(tokens[i], pos0 + i, true)?;
                 vlogits.push(self.logits.clone());
+                vargmax.push(argmax_f32(&self.logits));
+            } else {
+                vargmax.push(self.step_argmax(tokens[i], pos0 + i)?);
             }
             vrows.push(self.h_last.clone());
             if i + 1 < n {
@@ -5659,6 +5896,18 @@ impl Qwen4HipExec {
         self.step_emb(emb, token, pos, [p; 3], want_logits)
     }
 
+    /// Single-token decode step that only needs the argmax: runs the same device sequence as `step`
+    /// but leaves logits on the device and returns the device argmax.
+    fn step_argmax(&mut self, token: u32, pos: usize) -> Result<u32, EngineError> {
+        if token as usize >= self.tok_embd.info.ne[1] as usize {
+            return Err(EngineError::Context(format!("token id {token} out of range")));
+        }
+        let emb = self.embed_row(token);
+        let p = (pos as i64 + self.rope_delta) as i32;
+        self.step_emb_dev(emb, token, pos, [p; 3], false, true)?;
+        Ok(self.last_argmax)
+    }
+
     fn step_emb(&mut self, emb: Vec<f32>, hist_tok: u32, pos: usize, rope: [i32; 3], want_logits: bool) -> Result<(), EngineError> {
         if std::env::var("OCAK_QWEN4_RES_DUMP").is_ok() {
             // Post-prefill GDN state of layer 0: identical in the default and res_dev runs if the
@@ -5677,7 +5926,7 @@ impl Qwen4HipExec {
             }
         }
         if res_dev_enabled() && self.moe_ops.is_some() {
-            return self.step_emb_dev(emb, hist_tok, pos, rope, want_logits);
+            return self.step_emb_dev(emb, hist_tok, pos, rope, want_logits, false);
         }
         if pos > self.st.toks.len() {
             return Err(EngineError::Context("qwen4exp: position gap".into()));
@@ -5884,6 +6133,7 @@ impl Executor for Qwen4HipExec {
     fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
         let cap = want_drafts.clamp(1, self.max_verify_drafts());
         self.ver_cap = cap;
+        self.verify_graph = None;
         // Device snapshots: `cap` copies of every linear layer's conv and SSM state, so rollback is a
         // D2D copy instead of a PCIe round-trip. Allocated once, only when verify is actually used.
         if cap > 1 && self.ver_snap_conv.iter().all(|b| b.is_none()) {

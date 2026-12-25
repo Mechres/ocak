@@ -52,7 +52,7 @@ VRAM footprint inside the 12 GB budget.
   - **Stage 3D**: new `hc_reduce_q8_f32` in `moe_ops.rs` fuses hyper-connection reduce with Q8
     quantization of the sublayer input; `ffn_dev` leaves its result in `sc.out` instead of copying
     to `y_dev`; `hip_hc_reduce_q8_matches_unfused` asserts bitwise equality.
-- **Stage 3E (working tree)** — device sparse indexer/attention and host indexer rebuild:
+- `4143ab8` — **Stage 3E** — device sparse indexer/attention and host indexer rebuild:
   - New HIP kernels in `moe_ops.rs`: `idx_pool_f32`, `idx_score_f32`, `idx_topk_f32` and
     `qwen4_attn_sparse_f32`, with Rust wrappers `HipMoeOps::idx_pool`, `idx_score`, `idx_topk`
     and `qwen4_attn_sparse`.
@@ -66,6 +66,15 @@ VRAM footprint inside the 12 GB budget.
     from a valid prefix instead of falling back with empty caches.
   - `qwen4_hip_stage_ab.rs` accepts `OCAK_QWEN4_TEST_MAX_CTX`; new `qwen4_long_ab.rs` compares
     long-context HIP and Vulkan logits.
+- **Stage 3 follow-up (working tree)** — verify device argmax and batched verify graph:
+  - `step_emb_dev` has a device-argmax mode; `run_verify_dev` keeps logits on the device when
+    `want_logits=false` and downloads a single argmax word instead of the full vocabulary vector.
+  - `run_verify_argmax_graph` runs all verify tokens sequentially in one cached hipGraph (one sync
+    per verify), recording per-token GDN/PLE/residual snapshots and device argmaxes. The same device
+    kernel sequence as single-token decode is preserved; `qwen4_hip_mtp_check` stays
+    `maxdiff 0.0000`.
+  - Fallback path still uses `step_argmax` (device argmax) when the batched verify graph is not
+    eligible.
 
 ## Current verification status
 
@@ -73,7 +82,12 @@ Verified sequentially on RX 6700 XT (run-to-run GPU variance applies):
 
 - `qwen4_hip_parity`: **PARITY OK (text match)**.
 - `qwen4_hip_mtp_check`: verify/rollback **maxdiff 0.0000**, **HIP MTP CHECK OK** (41/60 draft
-  acceptance); also passes with `OCAK_QWEN4_STAGE_MIN=8` (forced staging).
+  acceptance); also passes with `OCAK_QWEN4_STAGE_MIN=8` (forced staging) and `OCAK_QWEN4_GPU_HEAD=0`.
+- Decode audit (16/64, after the verify follow-up): 729 stream syncs (was 791), D2H 47.7 MiB
+  (was 105.7 MiB); decode 44.9 tok/s, MTP 31/31.
+- Full bench (`--prompt-tokens 512 --decode-tokens 128`) after the verify follow-up: prefill
+  709–711 tok/s, decode **42.6–42.8 tok/s**, MTP 74/74 (two repeated runs; one earlier run was
+  569.6 / 34.3, consistent with the known run-to-run variance).
 - `cargo test --release -p ocak-hip hip_moe_ops_match_cpu`: **pass** (includes IQ1_M grouped and
   indexed Q8 paths).
 - `cargo test --release -p ocak-hip hip_hc_reduce_q8_matches_unfused`: **pass**.
