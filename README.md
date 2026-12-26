@@ -26,14 +26,17 @@ Latest code milestone: `d69682a` (Stage 4D), plus Stage 4C changes in the workin
   subwarp decode kernels, FFN preamble and shared-down+gate fusion, and PLE norm fusions. The main
   gates are `qwen4_hip_parity` (`PARITY OK`), `qwen4_hip_mtp_check` (`maxdiff 0.0000`, `HIP MTP CHECK
   OK`) and `ab_fix.sh` staged-vs-direct (`AB PASS`).
-- **Current measured snapshot** on the RX 6700 XT: full bench 512/128 at **745.0-751.8 tok/s
-  prefill**, **64.3-64.5 tok/s decode**, MTP **74/74**; decode audit 16/64: **186 stream syncs**,
+- **Current measured snapshot** on the RX 6700 XT: full bench 512/128 at **764.5-768.7 tok/s
+  prefill**, **70.6-70.8 tok/s decode**, MTP **74/74**; decode audit 16/64: **186 stream syncs**,
   **10,916 kernel launches**, **7.9 MiB D2H**; isolated 745-token prefill profile **990.7 ms**;
-  graph-off decode profile **2121.1 ms**.
-- **Escape hatches**: `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_VERIFY_BATCH=0`,
-  `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`, `OCAK_QWEN4_DENSE=1`,
-  `OCAK_QWEN4_STAGE_MIN=8`, `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_GPU_HEAD=0`,
-  `OCAK_HIP_PROFILE=1`, `HIP_AUDIT=1`.
+  graph-off decode profile **2085.6 ms**.
+- **Long-context Q8 KV**: device KV and MTP KV switch to packed 9-word Q8 blocks automatically when
+  `max_ctx > attention.indexer.top_k` (2048 in this model), cutting KV bytes to ~28% of f32 and
+  keeping 26/40 VRAM layers in place. `OCAK_QWEN4_KV_Q8=0` forces f32; `=1` forces Q8.
+- **Escape hatches**: `OCAK_QWEN4_KV_Q8=0`, `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`,
+  `OCAK_QWEN4_VERIFY_BATCH=0`, `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`,
+  `OCAK_QWEN4_HIP_GRAPH=0`, `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=8`, `OCAK_QWEN4_NO_STAGE=1`,
+  `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_HIP_PROFILE=1`, `HIP_AUDIT=1`.
 
 ## Progress on this project
 
@@ -148,17 +151,24 @@ Latest code milestone: `d69682a` (Stage 4D), plus Stage 4C changes in the workin
     102.6 ms to **68.5 ms**; isolated 745-token prefill profile total dropped from 1037.1 ms to
     **990.7 ms**.
   - Unit test `hip_qwen4_ple_fusions_match_unfused` asserts bitwise equality.
-- **Stage 4C (working tree): long-context device path beyond 4096**:
+- **Stage 4C (working tree): long-context device path beyond 4096 + Q8 KV**:
   - `DEV_KV_MAX = 5120`; `kv_cap = max_ctx.min(DEV_KV_MAX)` in `crates/ocak-engine/src/qwen4_hip.rs`
     (was 4096). Device KV/indexer allocations still precede the expert budget, so the 1536 MiB reserve
     is preserved and placement stays 26/40 VRAM (6928 MiB), 14 GTT, 0 CPU.
+  - Q8 KV layout: 32 values -> 8 int8 data words + one f32 scale word (9 words), identical to the
+    generic packed Q8 KV helpers in `dense_ops.rs` / `hybrid_ops.rs`. New `kv_store_q8_f32`,
+    `kv_store_q8_pos_f32`, and Q8 branches in `qwen4_attn_f32` (`hybrid_ops.rs`) and
+    `qwen4_attn_sparse_f32` (`moe_ops.rs`). `AttnDev.q8` selects the format for each cache.
+  - Auto policy: Q8 when `max_ctx > idx_top_k` (2048 here), f32 otherwise. `OCAK_QWEN4_KV_Q8=0` forces
+    f32, `=1` forces Q8. Long-context configs halve KV traffic and keep sparse attention on device.
   - New `idx_store_raw_f32` / `HipMoeOps::idx_store_raw_rows` writes raw indexer keys through `pos_meta`
     (single and batched) instead of a capture-time host offset. `full_attn_dev_parts`, `mtp_kv_only_dev`
     and the batched attention path use it, making the main decode graph, MTP draft graph and batched
     verify graph position-safe with the device indexer active.
   - New `idx_pool_posrows_f32` / `HipMoeOps::idx_pool_pos_rows` pools the block completed at each
     batched position using `pos_meta`.
-  - New unit tests `hip_idx_store_raw_pos_buf` and `hip_idx_pool_pos_rows_matches_pos_buf`.
+  - New unit tests `hip_qwen4_kv_q8_store_and_attn`, `hip_idx_store_raw_pos_buf`, and
+    `hip_idx_pool_pos_rows_matches_pos_buf`.
 - **Stage 4E follow-up (working tree): batched, bitwise-exact verify**:
   - `run_verify_argmax_graph` now runs 2..4 verify tokens as one batched device graph (`verify_batch_enqueue`),
     recording per-token rollback snapshots and per-token logits rows. `OCAK_QWEN4_VERIFY_BATCH=0` restores
@@ -182,44 +192,50 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
   (41/60 draft acceptance); also passes with `OCAK_QWEN4_STAGE_MIN=8` and with
   `OCAK_QWEN4_MTP_DEV=0`.
 - Staged vs direct bitwise A/B (`ab_fix.sh`): **MATCH** for `n = 8, 17, 46, 256, 512`, **AB PASS**.
-- Unit tests: `hip_hc_combine_norm_q8_matches_unfused`,
-  `hip_hc_scaled_add_combine_matches_unfused`, `hip_qmv1_q8_0_subwarp_matches_generic`,
-  `hip_qwen4_ffn_prep_matches_generic`, `hip_qwen4_sh_down_dotsig_matches_generic`,
-  `hip_qwen4_ple_fusions_match_unfused`, `hip_hc_reduce_q8_matches_unfused`,
-  `hip_hc_reduce_batch_q8_matches_unfused`, `hip_hc_lo_batch_q8_matches_unfused`,
-  `hip_moe_ops_match_cpu`, `hip_qwen4_indexer_and_sparse_attn_match_cpu`,
-  `hip_deltanet_chunk_matches_step`: **all pass** (fusion tests assert bitwise equality).
-- Full bench (`--prompt-tokens 512 --decode-tokens 128`): **751.8 / 64.3**, **745.8 / 64.5** and
-  **745.0 / 64.5** tok/s prefill/decode, MTP **74/74** every run. The Stage 3E baseline was
-  709-711 / 42.6-42.8; before batched verify the HIP path was 747.2-749.3 / 45.2.
-- Isolated prefill profile (`--prompt-tokens 512 --decode-tokens 0`, 745 tokens):
+- Unit tests: `hip_qwen4_kv_q8_store_and_attn`, `hip_qwen4_attn_matches_cpu`,
+  `hip_hc_combine_norm_q8_matches_unfused`, `hip_hc_scaled_add_combine_matches_unfused`,
+  `hip_qmv1_q8_0_subwarp_matches_generic`, `hip_qwen4_ffn_prep_matches_generic`,
+  `hip_qwen4_sh_down_dotsig_matches_generic`, `hip_qwen4_ple_fusions_match_unfused`,
+  `hip_hc_reduce_q8_matches_unfused`, `hip_hc_reduce_batch_q8_matches_unfused`,
+  `hip_hc_lo_batch_q8_matches_unfused`, `hip_moe_ops_match_cpu`,
+  `hip_qwen4_indexer_and_sparse_attn_match_cpu`, `hip_deltanet_chunk_matches_step`:
+  **all pass** (fusion tests assert bitwise equality).
+- Full bench (`--prompt-tokens 512 --decode-tokens 128`, default `max_ctx=2048`, auto f32 KV):
+  **768.7 / 70.8** and **764.5 / 70.6** tok/s prefill/decode, MTP **74/74** (one 598.2 / 64.5
+  system-load run). The Stage 3E baseline was 709-711 / 42.6-42.8; before batched verify the HIP path
+  was 747.2-749.3 / 45.2. Forced Q8 at short context (`OCAK_QWEN4_KV_Q8=1`) measured 745.4 / 67.8
+  with 33/60 `mtp_check` acceptance; the auto policy keeps f32 at 2048, so default short-context gates
+  are unchanged.
+- Isolated prefill profile (`--prompt-tokens 512 --decode-tokens 0`, 745 tokens, default f32 KV):
   **990.7 ms total** (baseline 1037.1 ms); `qmmg_iq3_s` 173.3 ms / 198 calls, `qwen4_attn_f32`
   74.1 ms / 30, `qmv1_bf16` 71.5 ms / 1,745, `deltanet_chunk_f32` 71.3 ms / 60, `qmm_q8_0`
-  68.5 ms / 840 (was 102.6 ms / 840).
-- Decode profile (`OCAK_HIP_PROFILE=1`, 16/64, graph-off): **2121.1 ms total** (baseline 2264.4
-  ms); leaders: `qmvid_q8_iq3_s_b32` 185.2 ms / 4,158, `qmv1_q6_k` 130.3 ms / 662, `qmv1_q5_k`
-  115.9 ms / 2,331, `qmv1_q8_0` 103.5 ms / 5,040, `qmv1_q8_0_sw8` 97.6 ms / 5,040,
-  `qmv1_bf16` 91.7 ms / 3,668, `qwen4_ffn_prep_f32` 70.9 ms / 2,520.
-- Decode audit 16/64 (`HIP_AUDIT=1`): **186 stream syncs** waiting 1.086 s (baseline 729),
-  **10,916 kernel launches**, H2D 8.59 GiB in 1180 calls / D2H **7.9 MiB** in 162 calls / D2D
-  314.1 MiB, decode 69.1 last-32 tok/s (66.4 table), MTP 31/31.
-- MTP profile (`OCAK_MTP_PROFILE=1`, 512/128): `draft=165.2ms`, `v2=1776.9ms`, `total=1984.8ms`,
-  MTP 74/74 (before batched verify, `v2` was 2684.3 ms and `total` 2892.4 ms).
+  68.5 ms / 840 (was 102.6 ms / 840). With Q8 KV forced at 745 tokens the profile was 996.5 ms
+  (`qwen4_attn_f32` 77.9 ms / 30).
+- Decode profile (`OCAK_HIP_PROFILE=1`, 16/64, graph-off, default f32 KV): **2085.6 ms total**
+  (baseline 2264.4 ms); `qmv1_q8_0` 103.0 ms / 5,040, `qmv1_q8_0_sw8` 97.7 ms / 5,040.
+- Decode audit 16/64 (`HIP_AUDIT=1`, default f32 KV): **186 stream syncs** waiting 1.073 s (baseline
+  729), **10,916 kernel launches**, H2D 8.59 GiB in 1180 calls / D2H **7.9 MiB** in 162 calls / D2D
+  314.1 MiB, decode 70.0 last-32 tok/s (67.3 table), MTP 31/31.
+- MTP profile (`OCAK_MTP_PROFILE=1`, 512/128, default f32 KV): `draft=156.4ms`, `v2=1608.3ms`,
+  `total=1804.5ms`, MTP 74/74, decode 70.9 tok/s (before batched verify, `v2` was 2684.3 ms and
+  `total` 2892.4 ms).
 - Placement: **26/40 VRAM layers (6928 MiB), 14 pinned GTT layers (4620 MiB), 0 on CPU**;
   staging `2 x 330 MiB (shared expert arena 660 MiB)`, 640 MiB expert cache with 35 slots per GTT
   layer.
-- Long-context checks:
+- Long-context checks (auto Q8 for `max_ctx > 2048`):
   - Stage 4C `qwen4_long_ab` (`AB_MAX_CTX=5000`, `OCAK_QWEN4_NO_STAGE=1`, `n=4100`): prefill exit 0,
-    `first64sum=328.516819`, argmax 1101; `AB_DECODE=1` exit 0, argmax 1101, top-16 overlap 15/16;
+    `first64sum=336.297882`, argmax 1101; `AB_DECODE=1` exit 0, `first64sum=335.095597`, argmax 1101;
     placement 26/40 VRAM (6928 MiB) both runs.
   - `ocak bench --prompt-tokens 4100 --decode-tokens 16` (prompt trimmed to 4164, `max_ctx=4180`):
-    exit 0, prefill 495.3 tok/s, decode 33.8 tok/s, MTP 7/7, placement 26/40 VRAM (batched verify).
+    exit 0, prefill 524.1 tok/s, decode 40.4 tok/s, MTP 7/7, placement 26/40 VRAM (an earlier Q8 run
+    was 506.2 / 46.4; f32 at the same shape was 495.3 / 33.8).
   - Batched-vs-sequential verify bitwise check at `n=4100`, `max_ctx=5000`, two consecutive verify
-    chunks: `cmp` of all 6 logits rows + 6 hidden rows exits 0.
+    chunks with Q8 KV: `cmp` of all 6 logits rows + 6 hidden rows exits 0.
+  - Host fallback past the device cap: `qwen4_long_ab` `n=5200`, `max_ctx=6000` exits 0 with
+    `first64sum=107.735078` (device KV covers 5120 positions, then dequantized host prefix continues).
   - Stage 3E HIP-vs-Vulkan reference at `n=2100`: same argmax (62), top-20 overlap 19/20,
     full-logit maxdiff 0.464; `n=4100` with `max_ctx=5000`: same argmax (1101), top-20 overlap
-    19/20. Device sparse attention now covers up to 5120 positions; the host path remains the
-    fallback beyond that.
+    19/20.
 
 Typical build and gate commands:
 

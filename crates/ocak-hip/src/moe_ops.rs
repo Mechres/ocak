@@ -4143,6 +4143,16 @@ void idx_topk_f32(
 
 // Sparse variant of qwen4_attn_f32: attends to complete kpool-blocks listed in ids[t][..cnt[t]]
 // plus the token's own incomplete tail block. Same math/summation order as the dense kernel.
+// Q8 KV layout: 32-value blocks of 8 int8 data words + 1 f32 scale word (9 words).
+__device__ __forceinline__ float moe_kv_q8_load_warp(const u32* __restrict__ kv, u64 row_base_words, u32 block, u32 lane) {
+    u64 blk = row_base_words + (u64)block * 9u;
+    u32 wreg = (lane < 9u) ? kv[blk + lane] : 0u;
+    u32 w = __shfl(wreg, (int)(lane >> 2u));
+    float scale = __uint_as_float(__shfl(wreg, 8));
+    i32 q = (i32)(i8)((w >> (8u * (lane & 3u))) & 0xFFu);
+    return (float)q * scale;
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void qwen4_attn_sparse_f32(
     const float* __restrict__ q,
@@ -4159,7 +4169,8 @@ void qwen4_attn_sparse_f32(
     u32 n_tokens,
     u32 kpool,
     u32 top,
-    float scale
+    float scale,
+    u32 kv_q8
 ) {
     __shared__ float sm_m[8];
     __shared__ float sm_l[8];
@@ -4194,12 +4205,15 @@ void qwen4_attn_sparse_f32(
         u32 p = (i < nsel)
             ? (ids[(u64)t * top + i / kpool] * kpool + (i % kpool))
             : (base + 1u - n_tail + (i - nsel));
+        u64 qbase = (u64)p * (u64)(n_kv * hd / 32u) * 9u;
+        u32 d0 = kvh * hd;
         const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
         float part = 0.0f;
         #pragma unroll
         for (u32 j = 0u; j < 8u; j++) {
             u32 d = lane + 32u * j;
-            if (d < hd) part = __fmaf_rn(qv[j], kp[d], part);
+            float kv = (kv_q8 != 0u) ? moe_kv_q8_load_warp((const u32*)kvk, qbase, (d0 >> 5u) + j, lane) : ((d < hd) ? kp[d] : 0.0f);
+            if (d < hd) part = __fmaf_rn(qv[j], kv, part);
         }
         float s = wave32_sum_f32(part);
         float m_new = fmaxf(m, s);
@@ -4210,7 +4224,8 @@ void qwen4_attn_sparse_f32(
         #pragma unroll
         for (u32 j = 0u; j < 8u; j++) {
             u32 d = lane + 32u * j;
-            if (d < hd) acc[j] = __fmaf_rn(acc[j], alpha, pe * vp[d]);
+            float vv = (kv_q8 != 0u) ? moe_kv_q8_load_warp((const u32*)kvv, qbase, (d0 >> 5u) + j, lane) : ((d < hd) ? vp[d] : 0.0f);
+            if (d < hd) acc[j] = __fmaf_rn(acc[j], alpha, pe * vv);
         }
         m = m_new;
     }
@@ -5345,6 +5360,7 @@ impl HipMoeOps {
         kpool: u32,
         top: u32,
         scale: f32,
+        kv_q8: bool,
     ) -> Result<(), HipError> {
         if n_heads == 0 || n_kv == 0 || !n_heads.is_multiple_of(n_kv) || head_dim == 0 || head_dim > 256 {
             return Err(HipError::InvalidArg(format!(
@@ -5372,7 +5388,8 @@ impl HipMoeOps {
         let mut kr = kpool;
         let mut tp = top;
         let mut sc = scale;
-        let mut params: [*mut c_void; 15] = [
+        let mut q8 = u32::from(kv_q8);
+        let mut params: [*mut c_void; 16] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
@@ -5388,6 +5405,7 @@ impl HipMoeOps {
             &mut kr as *mut _ as *mut c_void,
             &mut tp as *mut _ as *mut c_void,
             &mut sc as *mut _ as *mut c_void,
+            &mut q8 as *mut _ as *mut c_void,
         ];
         unsafe { self.qwen4_attn_sparse_f32.launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut params) }
     }

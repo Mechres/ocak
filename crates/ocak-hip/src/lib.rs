@@ -1260,7 +1260,7 @@ mod tests {
         let bv = ctx.buffer_from_slice(&v).unwrap();
         let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
         let scale = 1.0 / (hd as f32).sqrt();
-        hops.qwen4_attn(&stream, &bq, &bk, &bv, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32, ntok as u32, scale)
+        hops.qwen4_attn(&stream, &bq, &bk, &bv, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32, ntok as u32, scale, false)
             .unwrap();
         stream.synchronize().unwrap();
         let mut o = vec![0f32; ntok * nh * hd];
@@ -1268,7 +1268,7 @@ mod tests {
         // The graph-replay path: base position from a device buffer must be bit-identical.
         let bpos = ctx.buffer_from_slice(&[0u32, pos0 as u32, 0u32]).unwrap();
         let bo2 = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
-        hops.qwen4_attn(&stream, &bq, &bk, &bv, &bo2, Some(&bpos), nh as u32, nkv as u32, hd as u32, 0, ntok as u32, scale)
+        hops.qwen4_attn(&stream, &bq, &bk, &bv, &bo2, Some(&bpos), nh as u32, nkv as u32, hd as u32, 0, ntok as u32, scale, false)
             .unwrap();
         stream.synchronize().unwrap();
         let mut o2 = vec![0f32; ntok * nh * hd];
@@ -1289,6 +1289,91 @@ mod tests {
                     let want: f32 = (0..n_p).map(|p| ex[p] / sum * v[(p * nkv + kvh) * hd + d]).sum();
                     let got = o[(t * nh + h) * hd + d];
                     assert!((got - want).abs() < 2e-3 * (1.0 + want.abs()), "t{t} h{h} d{d}: {got} vs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hip_qwen4_kv_q8_store_and_attn() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(3141);
+        let (nh, nkv, hd, npos) = (16usize, 2usize, 256usize, 45usize);
+        let ntok = 3usize;
+        let pos0 = npos - ntok;
+        let row_vals = nkv * hd;
+        let row_words = (row_vals / 32) * 9;
+        let q: Vec<f32> = (0..ntok * nh * hd).map(|_| rng.f()).collect();
+        let k: Vec<f32> = (0..npos * row_vals).map(|_| rng.f()).collect();
+        let v: Vec<f32> = (0..npos * row_vals).map(|_| rng.f()).collect();
+        let bq = ctx.buffer_from_slice(&q).unwrap();
+        let bk = ctx.buffer_from_slice(&k).unwrap();
+        let bv = ctx.buffer_from_slice(&v).unwrap();
+        let bkq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+        let bvq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+        let bpos0 = ctx.buffer_from_slice(&[0u32, 0u32, 0u32]).unwrap();
+        hops.kv_store_q8(&stream, &bkq8, &bk, &bpos0, row_vals as u32, npos as u32).unwrap();
+        hops.kv_store_q8(&stream, &bvq8, &bv, &bpos0, row_vals as u32, npos as u32).unwrap();
+        stream.synchronize().unwrap();
+        let mut kw = vec![0u32; npos * row_words];
+        let mut vw = vec![0u32; npos * row_words];
+        bkq8.download(bytemuck::cast_slice_mut(&mut kw)).unwrap();
+        bvq8.download(bytemuck::cast_slice_mut(&mut vw)).unwrap();
+        let deq = |words: &[u32]| -> Vec<f32> {
+            let mut out = vec![0f32; npos * row_vals];
+            for p in 0..npos {
+                for b in 0..row_vals / 32 {
+                    let base = p * row_words + b * 9;
+                    let d = f32::from_bits(words[base + 8]);
+                    for w in 0..8 {
+                        let word = words[base + w];
+                        for kk in 0..4 {
+                            let qv = ((word >> (8 * kk)) & 0xFF) as u8 as i8;
+                            out[p * row_vals + b * 32 + w * 4 + kk] = qv as f32 * d;
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let kdeq = deq(&kw);
+        let vdeq = deq(&vw);
+        for i in 0..k.len() {
+            assert!((k[i] - kdeq[i]).abs() < 0.02, "k q8 err {i}: {} vs {}", k[i], kdeq[i]);
+            assert!((v[i] - vdeq[i]).abs() < 0.02, "v q8 err {i}: {} vs {}", v[i], vdeq[i]);
+        }
+        let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        hops.qwen4_attn(&stream, &bq, &bkq8, &bvq8, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32, ntok as u32, scale, true)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut o = vec![0f32; ntok * nh * hd];
+        bo.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
+        let group = nh / nkv;
+        for t in 0..ntok {
+            let n_p = pos0 + t + 1;
+            for h in 0..nh {
+                let kvh = h / group;
+                let sc: Vec<f32> = (0..n_p)
+                    .map(|p| {
+                        (0..hd)
+                            .map(|d| q[(t * nh + h) * hd + d] * kdeq[p * row_vals + kvh * hd + d])
+                            .sum::<f32>()
+                            * scale
+                    })
+                    .collect();
+                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let ex: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = ex.iter().sum();
+                for d in 0..hd {
+                    let want: f32 = (0..n_p)
+                        .map(|p| ex[p] / sum * vdeq[p * row_vals + kvh * hd + d])
+                        .sum();
+                    let got = o[(t * nh + h) * hd + d];
+                    assert!((got - want).abs() < 2e-3 * (1.0 + want.abs()), "q8 attn t{t} h{h} d{d}: {got} vs {want}");
                 }
             }
         }
@@ -1507,7 +1592,7 @@ mod tests {
         let bpos_a = ctx.buffer_from_slice(&[0u32, pos0b as u32, 0u32]).unwrap();
         moe.qwen4_attn_sparse(
             &stream, &bqa, &bka, &bva, &boa, &bida, &bcna, Some(&bpos_a),
-            nh2 as u32, nkv2 as u32, hd2 as u32, 0, ntok2 as u32, kpool as u32, top as u32, scale,
+            nh2 as u32, nkv2 as u32, hd2 as u32, 0, ntok2 as u32, kpool as u32, top as u32, scale, false,
         )
         .unwrap();
         stream.synchronize().unwrap();

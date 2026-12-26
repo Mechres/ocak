@@ -19,6 +19,48 @@ const BATCH_MAX: usize = 256;
 /// 5120: the cache buffers are allocated before the expert budget, so the 1536 MiB reserve is still
 /// subtracted and the 26/40 VRAM placement still fits on the 12 GB card.
 const DEV_KV_MAX: usize = 5120;
+/// Q8 device KV block: 32 values -> 8 int8 data words + one f32 scale word.
+const KV_Q8_WORDS_PER_BLOCK: usize = 9;
+
+/// True when the Qwen4 device KV cache uses packed 9-word Q8 blocks. Default: auto, Q8 when
+/// `max_ctx > idx_top_k` (long-context configurations); `OCAK_QWEN4_KV_Q8=0` forces f32 and
+/// `OCAK_QWEN4_KV_Q8=1` forces Q8.
+fn kv_q8_enabled(max_ctx: usize, idx_top_k: usize) -> bool {
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *V.get_or_init(|| match std::env::var("OCAK_QWEN4_KV_Q8").ok().as_deref() {
+        Some("0") | Some("false") | Some("FALSE") => Some(false),
+        Some("1") | Some("true") | Some("TRUE") => Some(true),
+        _ => None,
+    });
+    match env {
+        Some(v) => v,
+        None => max_ctx > idx_top_k,
+    }
+}
+
+fn kv_q8_row_words(row_vals: usize) -> usize {
+    (row_vals / 32) * KV_Q8_WORDS_PER_BLOCK
+}
+
+fn kv_q8_buffer_bytes(kv_cap: usize, row_vals: usize) -> usize {
+    kv_cap * kv_q8_row_words(row_vals) * 4
+}
+
+/// Host dequantizer for the device Q8 KV block layout (used for host fallback past `kv_cap`).
+fn dequant_kv_q8_row(words: &[u32], row_vals: usize, out: &mut [f32]) {
+    let blocks = row_vals / 32;
+    for b in 0..blocks {
+        let base = b * KV_Q8_WORDS_PER_BLOCK;
+        let d = f32::from_bits(words[base + 8]);
+        for w in 0..8 {
+            let word = words[base + w];
+            for k in 0..4 {
+                let q = ((word >> (8 * k)) & 0xFF) as u8 as i8;
+                out[b * 32 + w * 4 + k] = q as f32 * d;
+            }
+        }
+    }
+}
 
 fn unsupported(msg: impl Into<String>) -> EngineError {
     EngineError::Unsupported(msg.into())
@@ -456,13 +498,15 @@ struct IdxDev {
     k_norm: HipBuffer,
 }
 
-/// Device attention state of one full-attention layer: f32 KV cache plus the Q/K norm weights.
+/// Device attention state of one full-attention layer: f32 or Q8 KV cache plus the Q/K norm weights.
 struct AttnDev {
     kvk: HipBuffer,
     kvv: HipBuffer,
     q_norm: HipBuffer,
     k_norm: HipBuffer,
     idx: Option<IdxDev>,
+    /// `kvk`/`kvv` hold 9-word Q8 blocks (32 values each) instead of f32 rows.
+    q8: bool,
 }
 
 fn ex_q8_type(ty: HipWType) -> bool {
@@ -637,10 +681,12 @@ pub struct Qwen4HipExec {
     split_buf: HipBuffer,
     /// Q8 / beta-alpha batch scratch for the device GDN loop (`BATCH_MAX * 2*vh` floats).
     ba_batch: HipBuffer,
-    /// Per full-attention layer: device f32 KV cache and Q/K norm weights.
+    /// Per full-attention layer: device KV cache (f32 or Q8) and Q/K norm weights.
     kv_dev: Vec<Option<AttnDev>>,
     /// Tokens the device KV cache covers (`min(max_ctx, DEV_KV_MAX)`; beyond it the host sparse path runs).
     kv_cap: usize,
+    /// Device KV cache uses packed Q8 blocks (Stage 4C).
+    kv_q8: bool,
     /// Staging for batched attention q/o (`BATCH_MAX * n_heads * head_dim` floats each).
     attn_q: HipBuffer,
     attn_o: HipBuffer,
@@ -1463,7 +1509,13 @@ impl Qwen4HipExec {
             && top_pool > 0
             && max_ctx > idx_top_k;
         let idx_pool_rows = if idx_dev_on { kv_cap / kpool + 1 } else { 0 };
-        let kv_layer_bytes = kv_cap * n_head_kv * head_dim * 4;
+        let kv_row_vals = n_head_kv * head_dim;
+        let kv_q8 = kv_q8_enabled(max_ctx, idx_top_k) && res_dev_enabled() && res_dev_host_mask() == 0 && kv_row_vals % 32 == 0;
+        let kv_layer_bytes = if kv_q8 {
+            kv_q8_buffer_bytes(kv_cap, kv_row_vals)
+        } else {
+            kv_cap * kv_row_vals * 4
+        };
         let mut kv_dev: Vec<Option<AttnDev>> = Vec::with_capacity(n_layer);
         let mut idx_dev_ok = idx_dev_on;
         for i in 0..n_layer {
@@ -1505,7 +1557,7 @@ impl Qwen4HipExec {
                 ctx.buffer_from_slice(qn),
                 ctx.buffer_from_slice(kn),
             ) {
-                (Ok(kvk), Ok(kvv), Ok(q_norm), Ok(k_norm)) => kv_dev.push(Some(AttnDev { kvk, kvv, q_norm, k_norm, idx })),
+                (Ok(kvk), Ok(kvv), Ok(q_norm), Ok(k_norm)) => kv_dev.push(Some(AttnDev { kvk, kvv, q_norm, k_norm, idx, q8: kv_q8 })),
                 _ => {
                     eprintln!("ocak: qwen4exp HIP device KV cache does not fit; full attention stays on the host");
                     kv_dev.push(None);
@@ -2001,6 +2053,7 @@ impl Qwen4HipExec {
             ba_batch,
             kv_dev,
             kv_cap,
+            kv_q8,
             attn_q,
             attn_o,
             attn_g,
@@ -2271,14 +2324,26 @@ impl Qwen4HipExec {
         if need_idx && idx.is_none() {
             return None;
         }
-        let kv_bytes = self.kv_cap * self.n_head_kv * self.head_dim * 4;
+        let kv_row_vals = self.n_head_kv * self.head_dim;
+        let kv_bytes = if self.kv_q8 {
+            kv_q8_buffer_bytes(self.kv_cap, kv_row_vals)
+        } else {
+            self.kv_cap * kv_row_vals * 4
+        };
         match (
             self.ctx.alloc_buffer(kv_bytes),
             self.ctx.alloc_buffer(kv_bytes),
             self.ctx.buffer_from_slice(qn),
             self.ctx.buffer_from_slice(kn),
         ) {
-            (Ok(kvk), Ok(kvv), Ok(q_norm), Ok(k_norm)) => Some(AttnDev { kvk, kvv, q_norm, k_norm, idx }),
+            (Ok(kvk), Ok(kvv), Ok(q_norm), Ok(k_norm)) => Some(AttnDev {
+                kvk,
+                kvv,
+                q_norm,
+                k_norm,
+                idx,
+                q8: self.kv_q8,
+            }),
             _ => {
                 eprintln!("ocak: qwen4exp MTP device KV cache does not fit; MTP draft stays on the host");
                 None
@@ -2337,8 +2402,7 @@ impl Qwen4HipExec {
             )
             .map_err(be)?;
         let row = (nkv * hd) as u32;
-        self.hops.kv_store(&self.stream, &ad.kvk, &self.lo, &self.pos_meta, row, 1).map_err(be)?;
-        self.hops.kv_store(&self.stream, &ad.kvv, &self.gate, &self.pos_meta, row, 1).map_err(be)?;
+        self.kv_store_dev(ad, &self.lo, &self.gate, row, 1)?;
         if let Some(ix) = ad.idx.as_ref() {
             self.mv_from_dev(mixer.idx_k.as_ref().unwrap(), &self.cur_dev, &self.lo)?;
             moe.idx_store_raw(&self.stream, &ix.raw, &self.lo, &self.pos_meta, self.idx_dim as u32)
@@ -2943,6 +3007,70 @@ impl Qwen4HipExec {
         Ok(o)
     }
 
+    /// Store `batch` K/V rows starting at `pos_meta[1]` into the layer's device KV cache (f32 or Q8).
+    fn kv_store_dev(
+        &self,
+        ad: &AttnDev,
+        k: &HipBuffer,
+        v: &HipBuffer,
+        row: u32,
+        batch: u32,
+    ) -> Result<(), EngineError> {
+        if ad.q8 {
+            self.hops.kv_store_q8(&self.stream, &ad.kvk, k, &self.pos_meta, row, batch).map_err(be)?;
+            self.hops.kv_store_q8(&self.stream, &ad.kvv, v, &self.pos_meta, row, batch).map_err(be)
+        } else {
+            self.hops.kv_store(&self.stream, &ad.kvk, k, &self.pos_meta, row, batch).map_err(be)?;
+            self.hops.kv_store(&self.stream, &ad.kvv, v, &self.pos_meta, row, batch).map_err(be)
+        }
+    }
+
+    /// Download `positions` KV rows from the device cache into host f32 vectors, dequantizing Q8.
+    fn kv_download_prefix(
+        &self,
+        ad: &AttnDev,
+        positions: usize,
+        dst_k: &mut Vec<f32>,
+        dst_v: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
+        let row_vals = self.n_head_kv * self.head_dim;
+        if ad.q8 {
+            let row_words = kv_q8_row_words(row_vals);
+            let mut kw = vec![0u32; positions * row_words];
+            let mut vw = vec![0u32; positions * row_words];
+            ad.kvk
+                .download_at(0, bytemuck::cast_slice_mut(&mut kw))
+                .map_err(be)?;
+            ad.kvv
+                .download_at(0, bytemuck::cast_slice_mut(&mut vw))
+                .map_err(be)?;
+            dst_k.resize(positions * row_vals, 0.0);
+            dst_v.resize(positions * row_vals, 0.0);
+            for p in 0..positions {
+                dequant_kv_q8_row(
+                    &kw[p * row_words..(p + 1) * row_words],
+                    row_vals,
+                    &mut dst_k[p * row_vals..(p + 1) * row_vals],
+                );
+                dequant_kv_q8_row(
+                    &vw[p * row_words..(p + 1) * row_words],
+                    row_vals,
+                    &mut dst_v[p * row_vals..(p + 1) * row_vals],
+                );
+            }
+        } else {
+            dst_k.resize(positions * row_vals, 0.0);
+            dst_v.resize(positions * row_vals, 0.0);
+            ad.kvk
+                .download_at(0, bytemuck::cast_slice_mut(dst_k))
+                .map_err(be)?;
+            ad.kvv
+                .download_at(0, bytemuck::cast_slice_mut(dst_v))
+                .map_err(be)?;
+        }
+        Ok(())
+    }
+
     /// Appends token `pos`'s K/V to the layer's device KV cache (no-op without one or past its cap).
     /// Rollback needs no copy: attention reads only `0..=pos`, and re-appended tokens overwrite.
     fn kv_append_dev(&self, il: usize, pos: usize, kc: &[f32], vc: &[f32]) -> Result<(), EngineError> {
@@ -2952,9 +3080,21 @@ impl Qwen4HipExec {
         if pos >= self.kv_cap {
             return Ok(());
         }
-        let row = self.n_head_kv * self.head_dim * 4;
-        ad.kvk.upload_at(pos * row, bytemuck::cast_slice(kc)).map_err(be)?;
-        ad.kvv.upload_at(pos * row, bytemuck::cast_slice(vc)).map_err(be)
+        let row_vals = self.n_head_kv * self.head_dim;
+        if ad.q8 {
+            self.lo.upload(bytemuck::cast_slice(kc)).map_err(be)?;
+            self.gate.upload(bytemuck::cast_slice(vc)).map_err(be)?;
+            self.hops
+                .kv_store_q8_pos(&self.stream, &ad.kvk, &self.lo, pos as u32, row_vals as u32)
+                .map_err(be)?;
+            self.hops
+                .kv_store_q8_pos(&self.stream, &ad.kvv, &self.gate, pos as u32, row_vals as u32)
+                .map_err(be)
+        } else {
+            let row = row_vals * 4;
+            ad.kvk.upload_at(pos * row, bytemuck::cast_slice(kc)).map_err(be)?;
+            ad.kvv.upload_at(pos * row, bytemuck::cast_slice(vc)).map_err(be)
+        }
     }
 
     /// 8-warp Split-K attention for `n_tokens` consecutive tokens starting at `pos0` over the device KV
@@ -2987,6 +3127,7 @@ impl Qwen4HipExec {
                 pos0 as u32,
                 n_tokens as u32,
                 1.0 / (hd as f32).sqrt(),
+                ad.q8,
             )
             .map_err(be)?;
         Ok(true)
@@ -3584,8 +3725,7 @@ impl Qwen4HipExec {
             .rope_or_meta(&self.stream, &kb, nkv as u32, hd as u32, self.n_rot as u32, pos0 as u32, rope_pos_buf, self.rope_base, 1, batch as u32)
             .map_err(be)?;
         let row = (nkv * hd) as u32;
-        self.hops.kv_store(&self.stream, &ad.kvk, &kb, &self.pos_meta, row, batch as u32).map_err(be)?;
-        self.hops.kv_store(&self.stream, &ad.kvv, &vb, &self.pos_meta, row, batch as u32).map_err(be)?;
+        self.kv_store_dev(ad, &kb, &vb, row, batch as u32)?;
         if any_sparse && ad.idx.is_some() {
             let ids = self.idx_ids.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer ids"))?;
             let cnt = self.idx_cnt.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer cnt"))?;
@@ -3606,6 +3746,7 @@ impl Qwen4HipExec {
                 self.kpool as u32,
                 top_pool,
                 1.0f32 / (hd as f32).sqrt(),
+                ad.q8,
             )
             .map_err(be)?;
         } else {
@@ -3613,6 +3754,7 @@ impl Qwen4HipExec {
                 .qwen4_attn(
                     &self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta),
                     nh as u32, nkv as u32, hd as u32, pos0 as u32, batch as u32, 1.0 / (hd as f32).sqrt(),
+                    ad.q8,
                 )
                 .map_err(be)?;
         }
@@ -3923,8 +4065,7 @@ impl Qwen4HipExec {
             .rope_or_meta(&self.stream, &self.lo, nkv as u32, hd as u32, self.n_rot as u32, pos as u32, Some(&self.pos_meta), self.rope_base, 1, 1)
             .map_err(be)?;
         let row = (nkv * hd) as u32;
-        self.hops.kv_store(&self.stream, &ad.kvk, &self.lo, &self.pos_meta, row, 1).map_err(be)?;
-        self.hops.kv_store(&self.stream, &ad.kvv, &self.gate, &self.pos_meta, row, 1).map_err(be)?;
+        self.kv_store_dev(ad, &self.lo, &self.gate, row, 1)?;
         if use_idx {
             let ids = self.idx_ids.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer ids"))?;
             let cnt = self.idx_cnt.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer cnt"))?;
@@ -3945,11 +4086,12 @@ impl Qwen4HipExec {
                 self.kpool as u32,
                 top_pool,
                 1.0 / (hd as f32).sqrt(),
+                ad.q8,
             )
             .map_err(be)?;
         } else {
             self.hops
-                .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta), nh as u32, nkv as u32, hd as u32, pos as u32, 1, 1.0 / (hd as f32).sqrt())
+                .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta), nh as u32, nkv as u32, hd as u32, pos as u32, 1, 1.0 / (hd as f32).sqrt(), ad.q8)
                 .map_err(be)?;
         }
         let o_w = mixer.o.as_ref().unwrap();
@@ -4321,10 +4463,9 @@ impl Qwen4HipExec {
         let row = self.n_head_kv * self.head_dim;
         if self.st.kv_k[il].len() < prefix * row {
             self.sync()?;
-            let mut k = vec![0f32; prefix * row];
-            ad.kvk.download_at(0, bytemuck::cast_slice_mut(&mut k)).map_err(be)?;
-            let mut v = vec![0f32; prefix * row];
-            ad.kvv.download_at(0, bytemuck::cast_slice_mut(&mut v)).map_err(be)?;
+            let mut k = Vec::new();
+            let mut v = Vec::new();
+            self.kv_download_prefix(ad, prefix, &mut k, &mut v)?;
             self.st.kv_k[il] = k;
             self.st.kv_v[il] = v;
         }
@@ -4392,10 +4533,19 @@ impl Qwen4HipExec {
                     .rope(&self.stream, &self.lo, nkv as u32, hd as u32, self.n_rot as u32, pos as u32, self.rope_base, 1, 1)
                     .map_err(be)?;
                 let row = nkv * hd * 4;
-                ad.kvk.copy_from_at_async(pos * row, &self.lo, 0, row, &self.stream).map_err(be)?;
-                ad.kvv.copy_from_at_async(pos * row, &self.gate, 0, row, &self.stream).map_err(be)?;
+                if ad.q8 {
+                    self.hops
+                        .kv_store_q8_pos(&self.stream, &ad.kvk, &self.lo, pos as u32, (nkv * hd) as u32)
+                        .map_err(be)?;
+                    self.hops
+                        .kv_store_q8_pos(&self.stream, &ad.kvv, &self.gate, pos as u32, (nkv * hd) as u32)
+                        .map_err(be)?;
+                } else {
+                    ad.kvk.copy_from_at_async(pos * row, &self.lo, 0, row, &self.stream).map_err(be)?;
+                    ad.kvv.copy_from_at_async(pos * row, &self.gate, 0, row, &self.stream).map_err(be)?;
+                }
                 self.hops
-                    .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, None, nh as u32, nkv as u32, hd as u32, pos as u32, 1, 1.0 / (hd as f32).sqrt())
+                    .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, None, nh as u32, nkv as u32, hd as u32, pos as u32, 1, 1.0 / (hd as f32).sqrt(), ad.q8)
                     .map_err(be)?;
                 self.attn_gate_q8(il, 1, 0, &self.xq, &self.xsc)?;
                 let o_w = self.layers[il].mixer.o.as_ref().unwrap();
@@ -4423,10 +4573,11 @@ impl Qwen4HipExec {
         let row = nkv * hd;
         if self.st.kv_k[il].len() < (pos + 1) * row && self.st.kv_k[il].len() < self.kv_cap * row {
             if let Some(ad) = self.kv_dev[il].as_ref() {
-                self.st.kv_k[il].resize(self.kv_cap * row, 0.0);
-                self.st.kv_v[il].resize(self.kv_cap * row, 0.0);
-                ad.kvk.download(bytemuck::cast_slice_mut(&mut self.st.kv_k[il])).map_err(be)?;
-                ad.kvv.download(bytemuck::cast_slice_mut(&mut self.st.kv_v[il])).map_err(be)?;
+                let mut k = Vec::new();
+                let mut v = Vec::new();
+                self.kv_download_prefix(ad, self.kv_cap, &mut k, &mut v)?;
+                self.st.kv_k[il] = k;
+                self.st.kv_v[il] = v;
             }
         }
         let mut qfull = vec![0f32; q_rows];
@@ -5332,10 +5483,9 @@ impl Qwen4HipExec {
                 self.ops
                     .rope(&self.stream, &kb, nkv as u32, hd as u32, self.n_rot as u32, pos0 as u32, self.rope_base, 1, n as u32)
                     .map_err(be)?;
-                self.hops.kv_store(&self.stream, &ad.kvk, &kb, &self.pos_meta, (nkv * hd) as u32, n as u32).map_err(be)?;
-                self.hops.kv_store(&self.stream, &ad.kvv, &vb, &self.pos_meta, (nkv * hd) as u32, n as u32).map_err(be)?;
+                self.kv_store_dev(ad, &kb, &vb, (nkv * hd) as u32, n as u32)?;
                 self.hops
-                    .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta), nh as u32, nkv as u32, hd as u32, pos0 as u32, n as u32, 1.0 / (hd as f32).sqrt())
+                    .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta), nh as u32, nkv as u32, hd as u32, pos0 as u32, n as u32, 1.0 / (hd as f32).sqrt(), ad.q8)
                     .map_err(be)?;
                 self.hops
                     .mul_sigmoid(&self.stream, &self.attn_o, &self.attn_g, (n * nh * hd) as u32)

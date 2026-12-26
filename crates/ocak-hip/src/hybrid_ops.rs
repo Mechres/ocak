@@ -368,21 +368,32 @@ void ssm_conv_silu_snap_f32(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Qwen4 causal GQA attention over an f32 KV cache: 8-warp Split-K Flash Decoding.
+// 4. Qwen4 causal GQA attention over an f32 or Q8 KV cache: 8-warp Split-K Flash Decoding.
 //    Grid = (n_heads, n_tokens); token t attends to positions 0..=pos0+t. Each warp
 //    reduces a slice of the positions with an online softmax + DPP wave32 sums, and
 //    the 8 partial (m, l, acc) states merge in LDS. The per-(token, head) math does
 //    not depend on the grid, so a single-token launch and a batched one are bit-identical.
+//    Q8 KV layout: each 32-value block is 8 int8 data words + 1 f32 scale word (9 words);
+//    a position's row holds (n_kv * hd / 32) blocks.
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ float q4_kv_q8_load_warp(const u32* __restrict__ kv, u64 row_base_words, u32 block, u32 lane) {
+    u64 blk = row_base_words + (u64)block * 9u;
+    u32 wreg = (lane < 9u) ? kv[blk + lane] : 0u;
+    u32 w = __shfl(wreg, (int)(lane >> 2u));
+    float scale = __uint_as_float(__shfl(wreg, 8));
+    i32 q = (i32)(i8)((w >> (8u * (lane & 3u))) & 0xFFu);
+    return (float)q * scale;
+}
+
 #define QA_SPLITS 8u
 extern "C" __global__ __launch_bounds__(256)
 void qwen4_attn_f32(
     const float* __restrict__ q,     // [n_tokens, n_heads, hd]
-    const float* __restrict__ kvk,   // [n_pos, n_kv, hd]
-    const float* __restrict__ kvv,   // [n_pos, n_kv, hd]
+    const float* __restrict__ kvk,   // [n_pos, n_kv, hd] f32, or Q8 words when kv_q8
+    const float* __restrict__ kvv,   // [n_pos, n_kv, hd] f32, or Q8 words when kv_q8
     float* __restrict__ o,           // [n_tokens, n_heads, hd]
     const u32* __restrict__ pos_buf, // [1] base position of the launch (graph replay), or null
-    u32 n_heads, u32 n_kv, u32 hd, u32 pos0, u32 n_tokens, float scale
+    u32 n_heads, u32 n_kv, u32 hd, u32 pos0, u32 n_tokens, float scale, u32 kv_q8
 ) {
     __shared__ float sm_m[QA_SPLITS];
     __shared__ float sm_l[QA_SPLITS];
@@ -412,12 +423,16 @@ void qwen4_attn_f32(
     #pragma unroll
     for (u32 j = 0u; j < 8u; j++) acc[j] = 0.0f;
     for (u32 p = lo; p < hi; p++) {
+        u64 row_words = (u64)(n_kv * hd / 32u) * 9u;
+        u64 qbase = (u64)p * row_words;
+        u32 d0 = kvh * hd;
         const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
         float part = 0.0f;
         #pragma unroll
         for (u32 j = 0u; j < 8u; j++) {
             u32 d = lane + 32u * j;
-            if (d < hd) part = __fmaf_rn(qv[j], kp[d], part);
+            float kv = (kv_q8 != 0u) ? q4_kv_q8_load_warp((const u32*)kvk, qbase, (d0 >> 5u) + j, lane) : ((d < hd) ? kp[d] : 0.0f);
+            if (d < hd) part = __fmaf_rn(qv[j], kv, part);
         }
         float s = wave32_sum_f32(part);
         float m_new = fmaxf(m, s);
@@ -428,7 +443,8 @@ void qwen4_attn_f32(
         #pragma unroll
         for (u32 j = 0u; j < 8u; j++) {
             u32 d = lane + 32u * j;
-            if (d < hd) acc[j] = __fmaf_rn(acc[j], alpha, pe * vp[d]);
+            float vv = (kv_q8 != 0u) ? q4_kv_q8_load_warp((const u32*)kvv, qbase, (d0 >> 5u) + j, lane) : ((d < hd) ? vp[d] : 0.0f);
+            if (d < hd) acc[j] = __fmaf_rn(acc[j], alpha, pe * vv);
         }
         m = m_new;
     }
@@ -474,6 +490,66 @@ void kv_store_f32(
     if (i >= row) return;
     u32 b = blockIdx.y;
     dst[(u64)(pos_buf[1] + b) * row + i] = src[(u64)b * row + i];
+}
+
+// Store one 32-value block as 8 int8 data words + one f32 scale word (same layout as the generic
+// packed Q8 KV helpers in dense_ops/hybrid_ops).
+__device__ __forceinline__ void q4_kv_q8_store_block(u32* __restrict__ dst, const float* __restrict__ src) {
+    float v[32];
+    #pragma unroll
+    for (u32 j = 0u; j < 32u; j++) v[j] = src[j];
+    float amax = 0.0f;
+    #pragma unroll
+    for (u32 j = 0u; j < 32u; j++) amax = fmaxf(amax, fabsf(v[j]));
+    float d = fmaxf(amax / 127.0f, 1e-20f);
+    dst[8u] = (u32)__float_as_int(d);
+    #pragma unroll
+    for (u32 w = 0u; w < 8u; w++) {
+        u32 word = 0u;
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; k++) {
+            i32 q = __float2int_rn(v[w * 4u + k] / d);
+            q = min(127, max(-127, q));
+            word |= ((u32)q & 0xFFu) << (8u * k);
+        }
+        dst[w] = word;
+    }
+}
+
+// Q8 KV store for `batch` rows at `pos_buf[1] + t`: one thread per 32-value block.
+extern "C" __global__ __launch_bounds__(256)
+void kv_store_q8_f32(
+    u32* __restrict__ dst,
+    const float* __restrict__ src,
+    const u32* __restrict__ pos_buf,
+    u32 row,
+    u32 batch
+) {
+    u32 nblk = row >> 5u;
+    u32 bid = blockIdx.x * 256u + threadIdx.x;
+    u32 t = bid / nblk;
+    u32 blk = bid - t * nblk;
+    if (t >= batch) return;
+    u32 pos = pos_buf[1] + t;
+    u64 row_words = (u64)nblk * 9u;
+    q4_kv_q8_store_block(dst + (u64)pos * row_words + (u64)blk * 9u,
+                          src + ((u64)t * row + (u64)blk * 32u));
+}
+
+// Q8 KV store for one row at a scalar position (host fallback paths).
+extern "C" __global__ __launch_bounds__(256)
+void kv_store_q8_pos_f32(
+    u32* __restrict__ dst,
+    const float* __restrict__ src,
+    u32 pos,
+    u32 row
+) {
+    u32 nblk = row >> 5u;
+    u32 blk = blockIdx.x * 256u + threadIdx.x;
+    if (blk >= nblk) return;
+    u64 row_words = (u64)nblk * 9u;
+    q4_kv_q8_store_block(dst + (u64)pos * row_words + (u64)blk * 9u,
+                          src + (u64)blk * 32u);
 }
 
 // ---------------------------------------------------------------------------
@@ -1436,6 +1512,8 @@ pub struct HipHybridOps {
     deltanet_chunk_f32: HipFunction,
     qwen4_attn_f32: HipFunction,
     kv_store_f32: HipFunction,
+    kv_store_q8_f32: HipFunction,
+    kv_store_q8_pos_f32: HipFunction,
     gated_rms_norm_f32: HipFunction,
     gated_rms_norm_q8_f32: HipFunction,
     gated_rms_norm_sig_q8_f32: HipFunction,
@@ -1465,6 +1543,8 @@ impl HipHybridOps {
             deltanet_chunk_f32: module.function("deltanet_chunk_f32")?,
             qwen4_attn_f32: module.function("qwen4_attn_f32")?,
             kv_store_f32: module.function("kv_store_f32")?,
+            kv_store_q8_f32: module.function("kv_store_q8_f32")?,
+            kv_store_q8_pos_f32: module.function("kv_store_q8_pos_f32")?,
             gated_rms_norm_f32: module.function("gated_rms_norm_f32")?,
             gated_rms_norm_q8_f32: module.function("gated_rms_norm_q8_f32")?,
             gated_rms_norm_sig_q8_f32: module.function("gated_rms_norm_sig_q8_f32")?,
@@ -1877,6 +1957,7 @@ impl HipHybridOps {
         pos0: u32,
         n_tokens: u32,
         scale: f32,
+        kv_q8: bool,
     ) -> Result<(), HipError> {
         if n_heads == 0 || n_kv == 0 || !n_heads.is_multiple_of(n_kv) || head_dim == 0 || head_dim > 256 {
             return Err(HipError::InvalidArg(format!(
@@ -1897,7 +1978,8 @@ impl HipHybridOps {
         let mut p0 = pos0;
         let mut nt = n_tokens;
         let mut sc = scale;
-        let mut params: [*mut c_void; 11] = [
+        let mut q8 = u32::from(kv_q8);
+        let mut params: [*mut c_void; 12] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
@@ -1909,8 +1991,72 @@ impl HipHybridOps {
             &mut p0 as *mut _ as *mut c_void,
             &mut nt as *mut _ as *mut c_void,
             &mut sc as *mut _ as *mut c_void,
+            &mut q8 as *mut _ as *mut c_void,
         ];
         unsafe { self.qwen4_attn_f32.launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    /// Q8 KV store for `batch` rows at `pos_buf[1] + t`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store_q8(
+        &self,
+        stream: &HipStream,
+        dst: &HipBuffer,
+        src: &HipBuffer,
+        pos_buf: &HipBuffer,
+        row: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        if row == 0 || row % 32 != 0 || batch == 0 {
+            return Err(HipError::InvalidArg(format!("kv_store_q8 invalid row={row} batch={batch}")));
+        }
+        let mut dp = dst.as_device_ptr();
+        let mut sp = src.as_device_ptr();
+        let mut pp = pos_buf.as_device_ptr();
+        let mut r = row;
+        let mut b = batch;
+        let mut params: [*mut c_void; 5] = [
+            &mut dp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+        ];
+        let blocks = (batch as u64) * (row as u64 / 32u64);
+        unsafe {
+            self.kv_store_q8_f32
+                .launch(stream, (blocks.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
+    /// Q8 KV store for one row at a scalar position.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store_q8_pos(
+        &self,
+        stream: &HipStream,
+        dst: &HipBuffer,
+        src: &HipBuffer,
+        pos: u32,
+        row: u32,
+    ) -> Result<(), HipError> {
+        if row == 0 || row % 32 != 0 {
+            return Err(HipError::InvalidArg(format!("kv_store_q8_pos invalid row={row}")));
+        }
+        let mut dp = dst.as_device_ptr();
+        let mut sp = src.as_device_ptr();
+        let mut p = pos;
+        let mut r = row;
+        let mut params: [*mut c_void; 4] = [
+            &mut dp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut p as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+        ];
+        let blocks = row / 32;
+        unsafe {
+            self.kv_store_q8_pos_f32
+                .launch(stream, (blocks.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut params)
+        }
     }
 
     /// `dst[(pos+b)*row ..] = src[b*row ..]` for `batch` rows, with `pos` read from a device buffer: the
