@@ -69,6 +69,7 @@ fn main() {
         "two_streams",
         "helmert_streams",
         "gated_norm",
+        "token_prob",
         "glu_limited",
         "hc_gate_mix_quant",
         "hc_combine",

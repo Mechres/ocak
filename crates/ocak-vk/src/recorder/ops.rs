@@ -314,6 +314,28 @@ impl<'a> Recorder<'a> {
         self.argmax_at(x, x_off, out, 0, n);
     }
 
+    /// Probability of the best of `n` logits, token `ids[id_idx]`, as a float to `ids[out_idx]`. `cap`: the logits' soft
+    /// cap (0: none), not applied yet.
+    pub fn token_prob(&mut self, x: &Buffer, ids: &Buffer, id_idx: u32, out_idx: u32, n: u32, cap: f32) {
+        let parts = n.div_ceil(2048).clamp(1, 128);
+        let bytes = parts as u64 * 4;
+        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
+            self.barrier();
+            self.scratch_cursor = 0;
+        }
+        let at = off_u32(self.scratch_cursor / 4);
+        self.scratch_cursor += bytes.next_multiple_of(256);
+        let scratch = self.ctx.attn_scratch;
+        for (mode, groups) in [(0, parts), (1, 1)] {
+            let pc = [n, mode, at, parts, id_idx, out_idx, cap.to_bits()];
+            let p = &self.ctx.pipelines.token_prob;
+            self.dispatch_raw(p, &[x.buf, ids.buf, scratch], bytemuck::cast_slice(&pc), groups, 1, 1);
+            if mode == 0 {
+                self.dep_barrier();
+            }
+        }
+    }
+
     /// Argmax of x[x_off .. x_off + n] written to out word `out_idx`.
     pub fn argmax_at(&mut self, x: &Buffer, x_off: u64, out: &Buffer, out_idx: u32, n: u32) {
         // Two passes: partial maxima over up to 128 slices (in the attention scratch), then one
@@ -1390,14 +1412,14 @@ impl<'a> Recorder<'a> {
 
     /// GigaChat 4's gated RMS norm (`gated_norm.comp`) of `batch` rows of `x` from `row0` on, each the first `n` of
     /// `stride` values. `norm` is the weight, the gate's up `[16][n]` and down `[n][16]` matrix. `add`: add the result to
-    /// `out` instead of storing it. Rows of `out` have the stride of `x`.
+    /// `out`, whose rows have `out_stride` values, instead of storing it.
     #[allow(clippy::too_many_arguments)]
     pub fn gated_norm(
         &mut self,
         x: &Buffer,
         [w, up, down]: [&Buffer; 3],
         out: &Buffer,
-        (n, stride): (u32, u32),
+        (n, stride, out_stride): (u32, u32, u32),
         row0: u32,
         add: bool,
         eps: f32,
@@ -1407,7 +1429,7 @@ impl<'a> Recorder<'a> {
         self.dispatch_raw(
             &self.ctx.pipelines.gated_norm,
             &[x.buf, w.buf, up.buf, down.buf, out.buf],
-            bytemuck::cast_slice(&[n, stride, stride, row0, add as u32, eps.to_bits(), mul.to_bits()]),
+            bytemuck::cast_slice(&[n, stride, out_stride, row0, add as u32, eps.to_bits(), mul.to_bits()]),
             1,
             batch,
             1,

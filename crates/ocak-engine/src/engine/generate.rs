@@ -1414,7 +1414,12 @@ impl NativeEngine {
                     eval_len = pos + 1;
                     forced_tok = Some(tok);
                     self.lookup_gate.plain_step(t_step.elapsed().as_secs_f64());
-                    self.self_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
+                    if self_now {
+                        // The model was not sure of any draft.
+                        self.self_gate.drafted_step(t_step.elapsed().as_secs_f64(), 1);
+                    } else {
+                        self.self_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
+                    }
                     #[cfg(feature = "vulkan")]
                     if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
                         df.gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
@@ -1437,7 +1442,12 @@ impl NativeEngine {
             eval_len = pos + 1;
             logits_buf.copy_from_slice(self.exec.logits());
             self.lookup_gate.plain_step(t_step.elapsed().as_secs_f64());
-            self.self_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
+            if self_now {
+                // The model was not sure of any draft.
+                self.self_gate.drafted_step(t_step.elapsed().as_secs_f64(), 1);
+            } else {
+                self.self_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
+            }
             #[cfg(feature = "vulkan")]
             if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
                 df.gate.plain_step(t_step.elapsed().as_secs_f64(), 1);

@@ -292,6 +292,11 @@ Decided against, or not possible here, with the reason:
   tokens per depth: GigaChat KL 0.009 / 0.023 / 0.012 at 300 / 1500 / 4000 tokens (top-1 equal on 31-32), Raon 0.003 /
   0.003 / 0.006; our CPU 0.009 and 0.003 at 300. `delta_mla_cpu_and_vk_match` runs both on small synthetic models. The
   per-head key projection reads 128 of every 192 query values: its input stride is the key width, not the matrix width.
+  GigaChat's MTP head (`delta_mla_vk/mtp.rs`) drafts through `Executor::self_draft`, so the engine times drafted against
+  plain steps and prompt lookup stays available. The executor keeps the last 256 outputs on the GPU; the head catches up on
+  them when it drafts, in a KV cache of its own that may start anywhere. It uses the model's token tables: its own copies
+  in the file are the same tables in Q8_0. Verified rows go through the MLA layers one by one, because `mla_attn_batch`
+  splits the keys by the number of rows, which changes the rounding (greedy text would differ from plain decoding).
 - **Flint (`flint`)**, **Aion / Relic-Y2K (`aion`)** and **SenseNova Loop (`sensenova_loop`)**: `ArchSpec` entries on the
   generic executors. Same check: Loop KL 0.009-0.012, Relic 0.0003-0.001. Loop's two residual streams are `two_streams`.
   Flint Q4_K_M: 0.01-0.025 at 300 to 700 tokens, but 0.1-0.7 on windows that hold a few unstable tokens (KL above 1 on

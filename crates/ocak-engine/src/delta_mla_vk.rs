@@ -11,17 +11,20 @@ use ocak_vk::{Buffer, Recorder, VkContext, WType};
 
 use crate::delta_mla_exec::{cpu_experts, Delta, DeltaMlaCfg, Ffn, Layer, Mixer, Mla, Norm};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
-use crate::expert_cache::{copy_experts_first, CacheTotals, ExpertCache, MAX_IDS};
+use crate::expert_cache::{copy_experts_first, CacheTotals, ExpertCache, MAX_IDS, MAX_SLOTS};
 use crate::nemochonk_vk::{upload_experts, upload_f32, upload_weight, WeightBuf};
 use crate::seq_store::{RowSeq, SeqSet, SeqShape, SeqStore, PAGE_TOKENS};
 use crate::submit_pace::{SubmitPacer, MIN_ROWS};
 use crate::xing_exec::upload_wk_t;
 
+mod mtp;
+use mtp::MtpHead;
+
 fn be(e: impl std::fmt::Display) -> EngineError {
     EngineError::Backend(e.to_string())
 }
 
-/// Rows of one multi-slot step.
+/// Rows of one multi-slot step, or of one verify.
 const SLOT_ROWS: usize = 4;
 /// Rows from which the MLA layers rebuild per-head keys and values (see `mla_unabs_min_rows`).
 const UNABSORBED_ROWS: u32 = 80;
@@ -41,6 +44,23 @@ const MEAN: u32 = 8;
 struct VkNorm {
     w: Buffer,
     gate: Option<(Buffer, Buffer)>,
+}
+
+impl VkNorm {
+    fn load(ctx: &Arc<VkContext>, n: &Norm) -> Result<Self, EngineError> {
+        Ok(Self {
+            w: upload_f32(ctx, &n.w)?,
+            gate: match &n.gate {
+                Some((up, down)) => Some((upload_f32(ctx, up)?, upload_f32(ctx, down)?)),
+                None => None,
+            },
+        })
+    }
+}
+
+fn load_glu(ctx: &Arc<VkContext>, g: &GgufFile, t: &[TensorInfo; 3]) -> Result<[WeightBuf; 3], EngineError> {
+    let w = |i: usize| upload_weight(ctx, g, &t[i], false);
+    Ok([w(0)?, w(1)?, w(2)?])
 }
 
 struct VkDelta {
@@ -70,6 +90,29 @@ struct VkMla {
     k_t: Option<WeightBuf>,
     gate: WeightBuf,
     out: WeightBuf,
+}
+
+impl VkMla {
+    /// `unabsorbed`: also what rebuilding per-head keys and values needs.
+    fn load(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mla, unabsorbed: bool) -> Result<Self, EngineError> {
+        let weight = |t: &TensorInfo| upload_weight(ctx, g, t, false);
+        Ok(Self {
+            q_a: weight(&m.q_a)?,
+            q_norm: VkNorm::load(ctx, &m.q_norm)?,
+            q_b: weight(&m.q_b)?,
+            kv_a: weight(&m.kv_a)?,
+            kv_norm: VkNorm::load(ctx, &m.kv_norm)?,
+            k_b: weight(&m.k_b)?,
+            v_b: weight(&m.v_b)?,
+            k_t: if unabsorbed {
+                upload_wk_t(ctx, g, &m.k_b).map(|m| m.into_weight())
+            } else {
+                None
+            },
+            gate: weight(&m.gate)?,
+            out: weight(&m.out)?,
+        })
+    }
 }
 
 enum VkMixer {
@@ -185,9 +228,54 @@ pub struct DeltaMlaVkExec {
     b: Scratch,
     /// VRAM for one expert tensor of a layer outside VRAM.
     stage: Option<Buffer>,
+    /// The model's draft head (GigaChat 4), with what rolls a verify back.
+    mtp: Option<MtpHead>,
     last_logits: Vec<f32>,
     last_hidden: Vec<f32>,
 }
+
+/// What a chunk is run for, besides the states and caches it leaves behind.
+#[derive(Clone, Copy, Default)]
+struct Want {
+    logits: bool,
+    hidden: bool,
+    argmax: bool,
+    /// Logits or best tokens of every row (at most `SLOT_ROWS`), not just the last. Rows of the working sequence are then
+    /// a verify: the states between them are kept for a rollback.
+    all_rows: bool,
+    /// The draft head may continue from here.
+    draft: bool,
+}
+
+const NOTHING: Want = Want {
+    logits: false,
+    hidden: false,
+    argmax: false,
+    all_rows: false,
+    draft: false,
+};
+const ARGMAX: Want = Want { argmax: true, ..NOTHING };
+const ALL_LOGITS: Want = Want {
+    logits: true,
+    all_rows: true,
+    ..NOTHING
+};
+
+impl From<Out> for Want {
+    fn from(o: Out) -> Self {
+        Self {
+            logits: o.logits,
+            hidden: o.hidden,
+            ..NOTHING
+        }
+    }
+}
+
+/// Per verified token: its result, and an (unused, empty) hidden row.
+type Verified<T> = (Vec<T>, Vec<Vec<f32>>);
+
+/// Best tokens, and the logits of every row with `Want::all_rows`.
+type Results = (Vec<u32>, Vec<Vec<f32>>);
 
 fn kv_page(c: &DeltaMlaCfg) -> u64 {
     (PAGE_TOKENS * (c.latent + c.n_rot) * 2) as u64
@@ -231,7 +319,8 @@ fn place(bytes: &[u64], n_expert: usize, n_used: usize, stage: u64, mut vram: u6
     let per_expert = bytes.iter().max().copied().unwrap_or(0) / n_expert.max(1) as u64;
     let slots = |tiers: &[Tier], vram: u64| {
         let n = tiers.iter().filter(|t| **t == Tier::Host).count() as u64;
-        vram.checked_div(n * per_expert).map_or(0, |s| s.min(n_expert as u64) as usize)
+        vram.checked_div(n * per_expert)
+            .map_or(0, |s| s.min(n_expert.min(MAX_SLOTS) as u64) as usize)
     };
     while tiers.contains(&Tier::Host) && slots(&tiers, vram) < slot_target {
         let Some(i) = tiers.iter().rposition(|t| *t == Tier::Vram).filter(|i| bytes[*i] <= host) else {
@@ -275,16 +364,8 @@ impl DeltaMlaVkExec {
         let weight = |t: &TensorInfo| upload_weight(&ctx, &g, t, false);
         let floats = |v: &[f32]| upload_f32(&ctx, v);
         let mk = |n: usize| ctx.create_device_buffer((n.max(16) * 4) as u64).map_err(be);
-        let norm = |n: &Norm| -> Result<VkNorm, EngineError> {
-            Ok(VkNorm {
-                w: floats(&n.w)?,
-                gate: match &n.gate {
-                    Some((up, down)) => Some((floats(up)?, floats(down)?)),
-                    None => None,
-                },
-            })
-        };
-        let glu = |t: &[TensorInfo; 3]| -> Result<[WeightBuf; 3], EngineError> { Ok([weight(&t[0])?, weight(&t[1])?, weight(&t[2])?]) };
+        let norm = |n: &Norm| VkNorm::load(&ctx, n);
+        let glu = |t: &[TensorInfo; 3]| load_glu(&ctx, &g, t);
 
         // The table is only read a row at a time.
         let embd_t = c.mat(&g, "token_embd.weight", ne, c.n_vocab)?;
@@ -376,6 +457,7 @@ impl DeltaMlaVkExec {
         };
 
         // Everything but the experts, then their placement in what is left.
+        let mut mtp = MtpHead::load(&ctx, &g, c, &seq.work);
         let (mut layers, mut experts) = (Vec::new(), Vec::new());
         let (mut n_delta, mut n_mla) = (0, 0);
         for il in 0..c.n_layer() {
@@ -388,27 +470,7 @@ impl DeltaMlaVkExec {
                 }
                 Mixer::Mla(m) => {
                     n_mla += 1;
-                    let Mla {
-                        q_a, q_b, kv_a, k_b, v_b, ..
-                    } = &**m;
-                    let k_t = if unabsorbed {
-                        upload_wk_t(&ctx, &g, k_b).map(|m| m.into_weight())
-                    } else {
-                        None
-                    };
-                    let w = VkMla {
-                        q_a: weight(q_a)?,
-                        q_norm: norm(&m.q_norm)?,
-                        q_b: weight(q_b)?,
-                        kv_a: weight(kv_a)?,
-                        kv_norm: norm(&m.kv_norm)?,
-                        k_b: weight(k_b)?,
-                        v_b: weight(v_b)?,
-                        k_t,
-                        gate: weight(&m.gate)?,
-                        out: weight(&m.out)?,
-                    };
-                    VkMixer::Mla(Box::new(w), n_mla - 1)
+                    VkMixer::Mla(Box::new(VkMla::load(&ctx, &g, m, unabsorbed)?), n_mla - 1)
                 }
             };
             let routers = match &l.routers {
@@ -450,6 +512,7 @@ impl DeltaMlaVkExec {
         let reserve = (env("OCAK_VRAM_RESERVE_MB").unwrap_or(768) as u64) << 20;
         let bytes: Vec<u64> = experts.iter().map(|(_, t)| t.iter().map(|t| t.n_bytes).sum()).collect();
         let largest = experts.iter().flat_map(|(_, t)| t.iter().map(|t| t.n_bytes)).max().unwrap_or(0);
+        let raon = c.streams.is_some();
         let p = place(
             &bytes,
             c.n_expert,
@@ -457,7 +520,12 @@ impl DeltaMlaVkExec {
             largest,
             free_vram.saturating_sub(reserve),
             free_host.saturating_sub(1536 << 20),
-            env("OCAK_DELTA_MLA_CACHE_SLOTS").unwrap_or(24).min(c.n_expert),
+            // GigaChat on an RX 6700 XT, against 24: decoding 5-8 % faster (a verify looks up 24 experts at once), long prompts
+            // 3-4 % slower. Raon was not measured.
+            env("OCAK_DELTA_MLA_CACHE_SLOTS")
+                .unwrap_or(if raon { 24 } else { 48 })
+                .min(c.n_expert)
+                .min(MAX_SLOTS),
         );
         let stage = if p.stage > 0 {
             ctx.create_device_buffer(p.stage).ok()
@@ -486,6 +554,15 @@ impl DeltaMlaVkExec {
             if let VkFfn::Moe(m) = &mut layers[*il].ffn {
                 m.experts = Experts::Gpu { w, slices, in_host, cache };
             }
+        }
+        // Where the routed experts of all verified rows would not fit in the cache, they are read over PCIe: fewer drafts.
+        let cached = if p.tiers.contains(&Tier::Host) && p.slots > 0 {
+            p.slots
+        } else {
+            usize::MAX
+        };
+        if mtp.as_mut().is_some_and(|m| m.limit_rows(cached.min(MAX_IDS) / used) == 0) {
+            mtp = None;
         }
         let count = |t: Tier| p.tiers.iter().filter(|x| **x == t).count();
         eprintln!(
@@ -517,6 +594,7 @@ impl DeltaMlaVkExec {
             rows: Vec::new(),
             b,
             stage,
+            mtp,
         };
         exec.reset_recurrent()?;
         Ok(exec)
@@ -563,7 +641,7 @@ impl DeltaMlaVkExec {
     fn norm(&self, rec: &mut Recorder<'_>, n: &VkNorm, x: &Buffer, out: &Buffer, row0: u32, bt: u32, add: bool) {
         let (ne, eps) = (self.cfg.n_embd as u32, self.cfg.eps);
         match &n.gate {
-            Some((up, down)) => rec.gated_norm(x, [&n.w, up, down], out, (ne, ne), row0, add, eps, 1.0, bt),
+            Some((up, down)) => rec.gated_norm(x, [&n.w, up, down], out, (ne, ne, ne), row0, add, eps, 1.0, bt),
             None => {
                 debug_assert!(!add);
                 rec.rms_norm_batch(x, row0 as u64 * ne as u64, &n.w, 0, out, 0, ne, eps, bt);
@@ -575,7 +653,7 @@ impl DeltaMlaVkExec {
     fn latent_norm(&self, rec: &mut Recorder<'_>, w: &VkNorm, x: &Buffer, (n, stride): (usize, usize), mul: f32, bt: u32) {
         let (n, stride, eps) = (n as u32, stride as u32, self.cfg.latent_eps);
         match &w.gate {
-            Some((up, down)) => rec.gated_norm(x, [&w.w, up, down], x, (n, stride), 0, false, eps, mul, bt),
+            Some((up, down)) => rec.gated_norm(x, [&w.w, up, down], x, (n, stride, stride), 0, false, eps, mul, bt),
             None => {
                 debug_assert_eq!(mul, 1.0);
                 rec.rms_norm_batch_strided(x, 0, &w.w, 0, x, 0, n, stride, eps, bt);
@@ -583,7 +661,8 @@ impl DeltaMlaVkExec {
         }
     }
 
-    fn record_delta(&self, rec: &mut Recorder<'_>, w: &VkDelta, idx: usize, seqs: &[(&SeqSet, u32)], bt: u32) {
+    /// `snaps`: keeps the state after every row but the last there.
+    fn record_delta(&self, rec: &mut Recorder<'_>, w: &VkDelta, idx: usize, seqs: &[(&SeqSet, u32)], snaps: Option<&[SeqSet]>, bt: u32) {
         let (c, b) = (&self.cfg, &self.b);
         for (w, y) in w.qkv.iter().zip(&b.raw) {
             Self::proj(rec, w, &b.cur, y, bt);
@@ -599,10 +678,22 @@ impl DeltaMlaVkExec {
             Self::proj(rec, w, &b.low, &b.alpha, bt);
         }
         // (sequence, first row, rows)
-        let parts: Vec<_> = if seqs.is_empty() {
+        let parts: Vec<_> = if snaps.is_some() {
+            (0..bt).map(|t| (&self.seq.work, t, 1)).collect()
+        } else if seqs.is_empty() {
             vec![(&self.seq.work, 0, bt)]
         } else {
             seqs.iter().enumerate().map(|(t, (s, _))| (*s, t as u32, 1)).collect()
+        };
+        // The rows of a verify share a sequence: one after the other, with a copy of the state in between.
+        let keep = |rec: &mut Recorder<'_>, row: u32, of: &dyn Fn(&SeqSet) -> &Buffer| {
+            if let Some(to) = snaps.and_then(|s| s.get(row as usize)).filter(|_| row + 1 < bt) {
+                rec.barrier();
+                rec.copy_buf_region(of(&self.seq.work), 0, of(to), 0, of(to).size());
+            }
+            if snaps.is_some() {
+                rec.barrier();
+            }
         };
         let all = c.conv_channels() as u32;
         for &(s, row0, n) in &parts {
@@ -612,6 +703,7 @@ impl DeltaMlaVkExec {
                 rec.ssm_conv_silu_section(x, &w.conv, &s.conv[idx], &b.qkv, sec, c.d_conv as u32, row0, n);
                 ch0 += w1.m;
             }
+            keep(rec, row0, &|s| &s.conv[idx]);
         }
         rec.barrier();
         let (hv, d, v_dim) = (c.hv as u32, c.d_state as u32, c.v_dim as u32);
@@ -624,6 +716,7 @@ impl DeltaMlaVkExec {
                 }
                 None => rec.gdp_step_shared_keys(bufs, [hv, c.hk as u32, d, v_dim, 1], 1e-6, row0, n),
             }
+            keep(rec, row0, &|s| &s.state[idx]);
         }
         rec.barrier();
         rec.gated_rms_norm_sigmoid_batch(&b.y, &w.norm, &b.gate, &b.y, hv, v_dim, c.eps, bt);
@@ -661,11 +754,47 @@ impl DeltaMlaVkExec {
         }
     }
 
-    fn record_mla(&self, rec: &mut Recorder<'_>, w: &VkMla, idx: usize, seqs: &[(&SeqSet, u32)], pos0: u32, bt: u32) {
+    /// Rotates `n` rows of queries and stores their latents and rotary keys, for the positions from `pos`.
+    fn rope(&self, rec: &mut Recorder<'_>, q: &Buffer, kv_raw: &Buffer, kv: &Buffer, pos: u32, n: u32) {
+        let (c, y) = (&self.cfg, &self.cfg.yarn);
+        let (nh, key, nope, rot, lat) = (c.n_head as u32, c.key_dim as u32, c.nope() as u32, c.n_rot as u32, c.latent as u32);
+        let scale = (c.rope_base, c.kernel_rope_factor());
+        rec.rope_yarn_mla_batch(
+            q,
+            kv_raw,
+            kv,
+            nh,
+            key,
+            nope,
+            rot,
+            lat,
+            pos,
+            0,
+            scale.0,
+            scale.1,
+            y.low,
+            y.high,
+            y.rope_mscale,
+            n,
+        );
+    }
+
+    /// Rows of `seqs`, or else `bt` rows of `work` from `pos0`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_mla(&self, rec: &mut Recorder<'_>, w: &VkMla, idx: usize, seqs: &[(&SeqSet, u32)], work: &SeqSet, pos0: u32, bt: u32) {
         let (c, b) = (&self.cfg, &self.b);
         let (nh, key, nope, rot, lat) = (c.n_head as u32, c.key_dim as u32, c.nope() as u32, c.n_rot as u32, c.latent as u32);
         let kq = c.yarn.kq_scale;
         let width = c.latent + c.n_rot;
+        // The attention kernel splits the keys by the number of rows, which changes the rounding. The rows of a verify must
+        // come out as they would one at a time.
+        let each: Vec<_>;
+        let seqs = if seqs.is_empty() && (2..=SLOT_ROWS as u32).contains(&bt) {
+            each = (0..bt).map(|t| (work, pos0 + t)).collect();
+            &each[..]
+        } else {
+            seqs
+        };
         Self::proj(rec, &w.q_a, &b.cur, &b.q_a, bt);
         Self::proj(rec, &w.kv_a, &b.cur, &b.kv_raw, bt);
         Self::proj(rec, &w.gate, &b.cur, &b.gate, bt);
@@ -675,34 +804,12 @@ impl DeltaMlaVkExec {
         rec.barrier();
         Self::proj(rec, &w.q_b, &b.q_a, &b.q_full, bt);
         rec.barrier();
-        let rope = |rec: &mut Recorder<'_>, q: &Buffer, kv_raw: &Buffer, kv: &Buffer, pos: u32, n: u32| {
-            let y = &c.yarn;
-            let factor = c.kernel_rope_factor();
-            rec.rope_yarn_mla_batch(
-                q,
-                kv_raw,
-                kv,
-                nh,
-                key,
-                nope,
-                rot,
-                lat,
-                pos,
-                0,
-                c.rope_base,
-                factor,
-                y.low,
-                y.high,
-                y.rope_mscale,
-                n,
-            );
-        };
         let attend = |rec: &mut Recorder<'_>, q_lat: &Buffer, q: &Buffer, kv: &Buffer, out: &Buffer, pos: u32, n: u32| {
             rec.mla_attn_batch(q_lat, q, kv, out, nh, key, nope, rot, lat, pos, 0, kq, n);
         };
         if seqs.is_empty() {
-            let kv = &self.seq.work.kv[idx];
-            rope(rec, &b.q_full, &b.kv_raw, kv, pos0, bt);
+            let kv = &work.kv[idx];
+            self.rope(rec, &b.q_full, &b.kv_raw, kv, pos0, bt);
             rec.barrier();
             match &w.k_t {
                 Some(k_t) if bt >= UNABSORBED_ROWS => {
@@ -742,7 +849,7 @@ impl DeltaMlaVkExec {
             }
             rec.barrier();
             for (_, ((s, pos), r)) in rows() {
-                rope(rec, &r.q, &r.kv, &s.kv[idx], *pos, 1);
+                self.rope(rec, &r.q, &r.kv, &s.kv[idx], *pos, 1);
             }
             rec.barrier();
             for (_, (_, r)) in rows() {
@@ -762,6 +869,16 @@ impl DeltaMlaVkExec {
         rec.mul_sigmoid(&b.val, &b.gate, bt * w.gate.m);
         rec.barrier();
         Self::proj(rec, &w.out, &b.val, &b.upd, bt);
+    }
+
+    fn record_dense(&self, rec: &mut Recorder<'_>, [g, u, d]: &[WeightBuf; 3], bt: u32) {
+        let b = &self.b;
+        Self::proj(rec, g, &b.cur, &b.g, bt);
+        Self::proj(rec, u, &b.cur, &b.u, bt);
+        rec.barrier();
+        self.act(rec, &b.g, &b.u, &b.g, bt * g.m);
+        rec.barrier();
+        Self::proj(rec, d, &b.g, &b.upd, bt);
     }
 
     /// The routed experts of `b.ids` on `b.cur`, one result per row and expert in `b.e_out`.
@@ -909,47 +1026,51 @@ impl DeltaMlaVkExec {
         Ok(rec)
     }
 
-    /// Runs `tokens`; `all_rows`: logits of every row (at most `SLOT_ROWS`) into the returned vectors, else what `out` asks
-    /// of the last row, or its best token.
-    fn run_chunk(
-        &mut self,
-        tokens: &[u32],
-        pos0: usize,
-        out: Out,
-        argmax: bool,
-        all_rows: bool,
-    ) -> Result<(Option<u32>, Vec<Vec<f32>>), EngineError> {
+    /// Runs `tokens`; what is wanted of the last row only goes to `last_logits` and `last_hidden`.
+    fn run_chunk(&mut self, tokens: &[u32], pos0: usize, want: Want) -> Result<Results, EngineError> {
         if tokens.is_empty() {
-            return Ok((None, Vec::new()));
+            return Ok((Vec::new(), Vec::new()));
         }
+        let mut keep = 0;
         if self.rows.is_empty() {
             let end = pos0 + tokens.len();
             if end > self.max_ctx {
                 return Err(EngineError::Context(format!("pos {} >= max_ctx {}", end - 1, self.max_ctx)));
             }
             self.seq.ensure_cap(end)?;
+            if self.mtp.is_some() && (want.logits || want.hidden || want.argmax || want.draft) {
+                keep = tokens.len().min(mtp::KEPT_ROWS);
+            }
         }
         let mut last = (std::mem::take(&mut self.last_logits), std::mem::take(&mut self.last_hidden));
-        let r = self.run_rows(tokens, pos0, out, argmax, all_rows, (&mut last.0, &mut last.1));
+        let r = self.run_rows(tokens, pos0, want, keep, (&mut last.0, &mut last.1));
         (self.last_logits, self.last_hidden) = last;
+        if let Some(m) = self.mtp.as_mut().filter(|_| self.rows.is_empty()) {
+            let skip = tokens.len() - keep;
+            match &r {
+                Ok(_) => m.trail.record(pos0 + skip, &tokens[skip..]),
+                Err(_) => m.trail.clear(),
+            }
+        }
         r
     }
 
+    /// `keep`: how many of the last rows the draft head may need.
     fn run_rows(
         &self,
         tokens: &[u32],
         pos0: usize,
-        out: Out,
-        argmax: bool,
-        all_rows: bool,
+        want: Want,
+        keep: usize,
         (last_logits, last_hidden): (&mut [f32], &mut [f32]),
-    ) -> Result<(Option<u32>, Vec<Vec<f32>>), EngineError> {
+    ) -> Result<Results, EngineError> {
         let bt = tokens.len() as u32;
         let (c, b) = (&self.cfg, &self.b);
         let ne = c.n_embd as u32;
         let rows = tokens.len();
         let seqs = self.seq.of_rows(&self.rows);
-        let want_out = out.logits || out.hidden || argmax || all_rows;
+        let want_out = want.logits || want.hidden || want.argmax || keep > 0;
+        let snaps = self.mtp.as_ref().filter(|_| want.all_rows && seqs.is_empty()).map(|m| &m.snaps[..]);
         let mut rec = self.begin()?;
         rec.embed_batch(self.embd.ty, &self.embd.buf, tokens, &b.x, 0, ne);
         rec.barrier();
@@ -971,16 +1092,11 @@ impl DeltaMlaVkExec {
                 self.norm(&mut rec, &l.norms[part], &b.x, &b.cur, 0, bt, false);
                 rec.barrier();
                 match (&l.mixer, &l.ffn) {
-                    (VkMixer::Delta(w, idx), _) if part == 0 => self.record_delta(&mut rec, w, *idx, &seqs, bt),
-                    (VkMixer::Mla(w, idx), _) if part == 0 => self.record_mla(&mut rec, w, *idx, &seqs, pos0 as u32, bt),
-                    (_, VkFfn::Dense([g, u, d])) => {
-                        Self::proj(&mut rec, g, &b.cur, &b.g, bt);
-                        Self::proj(&mut rec, u, &b.cur, &b.u, bt);
-                        rec.barrier();
-                        self.act(&mut rec, &b.g, &b.u, &b.g, bt * g.m);
-                        rec.barrier();
-                        Self::proj(&mut rec, d, &b.g, &b.upd, bt);
+                    (VkMixer::Delta(w, idx), _) if part == 0 => self.record_delta(&mut rec, w, *idx, &seqs, snaps, bt),
+                    (VkMixer::Mla(w, idx), _) if part == 0 => {
+                        self.record_mla(&mut rec, w, *idx, &seqs, &self.seq.work, pos0 as u32, bt);
                     }
+                    (_, VkFfn::Dense(w)) => self.record_dense(&mut rec, w, bt),
                     (_, VkFfn::Moe(m)) => rec = self.record_moe(rec, m, bt)?,
                 }
                 rec.barrier();
@@ -1016,7 +1132,8 @@ impl DeltaMlaVkExec {
             }
         }
 
-        let (row0, n_out) = if all_rows { (0, bt) } else { (bt - 1, 1) };
+        let (row0, n_out) = if want.all_rows { (0, bt) } else { (bt - 1, 1) };
+        let n_vocab = c.n_vocab as u32;
         if want_out {
             if let (Some((s, coef)), Some((eps, magnitude))) = (&b.streams, c.streams) {
                 rec.helmert_streams(s, &b.x, &b.upd, coef, None, ne, MERGE | MEAN, eps, magnitude, bt);
@@ -1024,39 +1141,60 @@ impl DeltaMlaVkExec {
             }
             self.norm(&mut rec, &self.output_norm, &b.x, &b.cur, row0, n_out, false);
             rec.barrier();
-            if out.logits || argmax || all_rows {
+            if let Some(m) = self.mtp.as_ref().filter(|_| keep > 0) {
+                let n = keep as u32;
+                let mut hidden = &b.cur;
+                if n != n_out {
+                    self.norm(&mut rec, &self.output_norm, &b.x, &b.upd, bt - n, n, false);
+                    rec.barrier();
+                    hidden = &b.upd;
+                }
+                self.norm(&mut rec, &m.hnorm, hidden, &b.upd, 0, n, false);
+                rec.barrier();
+                m.store_hidden(&mut rec, &b.upd, pos0 + rows - keep, keep);
+            }
+            if want.logits || want.argmax {
                 Self::proj(&mut rec, self.output.as_ref().unwrap_or(&self.embd), &b.cur, &b.logits, n_out);
                 rec.barrier();
                 if c.logit_cap > 0.0 {
-                    rec.softcap(&b.logits, 0, n_out * c.n_vocab as u32, c.logit_cap);
+                    rec.softcap(&b.logits, 0, n_out * n_vocab, c.logit_cap);
                     rec.barrier();
                 }
             }
-            if argmax {
-                rec.argmax(&b.logits, 0, &b.argmax, c.n_vocab as u32);
+            if want.argmax {
+                for t in 0..n_out {
+                    rec.argmax_at(&b.logits, (t * n_vocab) as u64, &b.argmax, t, n_vocab);
+                }
                 rec.barrier();
             }
         }
-        let mut id = [0u32; 1];
-        let mut all = vec![0.0f32; if all_rows { rows * c.n_vocab } else { 0 }];
+        let mut ids = vec![0u32; if want.argmax { n_out as usize } else { 0 }];
+        let mut all = vec![0.0f32; if want.all_rows && want.logits { rows * c.n_vocab } else { 0 }];
         let mut reads: Vec<(&Buffer, u64, &mut [u8])> = Vec::new();
-        if out.hidden {
+        if want.hidden {
             reads.push((&b.cur, 0, bytemuck::cast_slice_mut(last_hidden)));
         }
-        if all_rows {
+        if !all.is_empty() {
             reads.push((&b.logits, 0, bytemuck::cast_slice_mut(&mut all)));
-        } else if out.logits {
+        } else if want.logits {
             reads.push((&b.logits, 0, bytemuck::cast_slice_mut(last_logits)));
         }
-        if argmax {
-            reads.push((&b.argmax, 0, bytemuck::cast_slice_mut(&mut id)));
+        if want.argmax {
+            reads.push((&b.argmax, 0, bytemuck::cast_slice_mut(&mut ids)));
         }
         if reads.is_empty() {
             rec.finish_and_wait().map_err(be)?;
         } else {
             rec.finish_and_read(&mut reads).map_err(be)?;
         }
-        Ok((argmax.then_some(id[0]), all.chunks(c.n_vocab).map(<[f32]>::to_vec).collect()))
+        Ok((ids, all.chunks(c.n_vocab).map(<[f32]>::to_vec).collect()))
+    }
+
+    /// The working sequence is another one from now on.
+    fn sequence_changed(&mut self) {
+        if let Some(m) = &mut self.mtp {
+            m.trail.clear();
+        }
     }
 
     fn caches(&self) -> impl Iterator<Item = &ExpertCache> {
@@ -1069,11 +1207,6 @@ impl DeltaMlaVkExec {
         })
     }
 }
-
-const NOTHING: Out = Out {
-    logits: false,
-    hidden: false,
-};
 
 impl Executor for DeltaMlaVkExec {
     fn name(&self) -> String {
@@ -1099,14 +1232,17 @@ impl Executor for DeltaMlaVkExec {
     }
 
     fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+        self.sequence_changed();
         self.seq.slot_swap(id)
     }
 
     fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+        self.sequence_changed();
         self.seq.slot_swap(id)
     }
 
     fn slot_state_free(&mut self, id: usize) {
+        self.sequence_changed();
         self.seq.slot_free(id);
     }
 
@@ -1125,7 +1261,7 @@ impl Executor for DeltaMlaVkExec {
         for g in steps.chunks(group) {
             self.rows = g.iter().map(RowSeq::of).collect();
             let tokens: Vec<u32> = g.iter().map(|s| s.token).collect();
-            let r = self.run_chunk(&tokens, 0, NOTHING, false, true);
+            let r = self.run_chunk(&tokens, 0, ALL_LOGITS);
             self.rows.clear();
             out.extend(r?.1);
         }
@@ -1137,6 +1273,7 @@ impl Executor for DeltaMlaVkExec {
     }
 
     fn unpark_sequence(&mut self, id: usize) -> Result<bool, EngineError> {
+        self.sequence_changed();
         self.seq.unpark(id)
     }
 
@@ -1149,26 +1286,60 @@ impl Executor for DeltaMlaVkExec {
     }
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        self.sequence_changed();
         self.seq.reset()
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
-        self.run_chunk(&[token], pos, out, false, false).map(drop)
+        self.run_chunk(&[token], pos, out.into()).map(drop)
     }
 
     fn forward_argmax(&mut self, token: u32, pos: usize, _page_table: &[u32]) -> Result<Option<u32>, EngineError> {
-        Ok(self.run_chunk(&[token], pos, NOTHING, true, false)?.0)
+        Ok(self.run_chunk(&[token], pos, ARGMAX)?.0.pop())
     }
 
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
         let mut off = 0;
         while off < tokens.len() {
             let end = (off + self.attn_pacer.rows(self.pb, pos0 + off)).min(tokens.len());
-            let want = if end == tokens.len() { out } else { NOTHING };
-            self.run_chunk(&tokens[off..end], pos0 + off, want, false, false)?;
+            let last = Want { draft: true, ..out.into() };
+            self.run_chunk(&tokens[off..end], pos0 + off, if end == tokens.len() { last } else { NOTHING })?;
             off = end;
         }
         Ok(())
+    }
+
+    fn self_drafts(&self) -> usize {
+        self.mtp.as_ref().map_or(0, |m| m.drafts())
+    }
+
+    fn self_draft(&mut self, token: u32, pos: usize, n: usize, _page_table: &[u32]) -> Result<Vec<u32>, EngineError> {
+        self.draft(token, pos, n)
+    }
+
+    fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        // Allocated with the head. Without one nothing is rolled back, and the first verify turns drafting off.
+        self.mtp
+            .as_ref()
+            .map_or(want_drafts.min(self.max_verify_drafts()), |m| want_drafts.min(m.drafts()))
+    }
+
+    fn forward_verify_argmax(&mut self, tokens: &[u32], pos0: usize, _pt: &[u32]) -> Result<Option<Verified<u32>>, EngineError> {
+        let r = self.verify(tokens, pos0, Want { all_rows: true, ..ARGMAX })?;
+        Ok(r.map(|(ids, _)| (ids, vec![Vec::new(); tokens.len()])))
+    }
+
+    fn forward_verify_logits(&mut self, tokens: &[u32], pos0: usize, _pt: &[u32]) -> Result<Option<Verified<Vec<f32>>>, EngineError> {
+        let r = self.verify(tokens, pos0, ALL_LOGITS)?;
+        Ok(r.map(|(_, logits)| (logits, vec![Vec::new(); tokens.len()])))
+    }
+
+    fn restore_recurrent(&mut self) -> Result<(), EngineError> {
+        self.restore_recurrent_to(0)
+    }
+
+    fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+        self.restore(k)
     }
 
     fn prefill_chunk_tokens(&self) -> usize {
@@ -1180,6 +1351,7 @@ impl Executor for DeltaMlaVkExec {
     }
 
     fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        self.sequence_changed();
         self.seq.import(data)
     }
 
@@ -1210,5 +1382,7 @@ mod tests {
         assert_eq!(tiers(6 * gb, 20 * gb, 24), (4, 6, 0, 32, gb / 2));
         assert_eq!(tiers(6 * gb, 2 * gb, 0), (5, 2, 3, 32, gb / 2));
         assert_eq!(tiers(0, 0, 24), (0, 0, 10, 0, gb / 2));
+        // More experts than the lookup takes are never cached.
+        assert_eq!(place(&[gb; 10], 192, 8, gb / 2, 9 * gb, 20 * gb, 192).slots, MAX_SLOTS);
     }
 }

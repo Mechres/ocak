@@ -43,6 +43,9 @@ pub fn read_counters(ctx: &VkContext, state: &Buffer, n_expert: usize, slots: u3
 
 /// Most expert ids one `resolve` call can map for the decode-sized paths (tokens x experts used per token).
 pub const MAX_IDS: usize = 32;
+/// Most experts one layer's cache can hold (the size of the resolve shader's workgroup).
+#[cfg(feature = "vulkan")]
+pub const MAX_SLOTS: usize = 128;
 /// Upper bound of one `resolve` call that the resolve shader supports (batched multi-slot decode: up to 16 tokens).
 pub const MAX_IDS_LIMIT: usize = 128;
 
@@ -126,8 +129,10 @@ pub struct ExpertCache {
 
 #[cfg(feature = "vulkan")]
 impl ExpertCache {
-    /// `slice_bytes[i]` is the per-expert size of tensor `i` (a multiple of 16). None when VRAM runs out.
+    /// `slice_bytes[i]` is the per-expert size of tensor `i` (a multiple of 16). At most `MAX_SLOTS` of `slots` are used.
+    /// None when VRAM runs out.
     pub fn new(ctx: &Arc<VkContext>, slice_bytes: &[u64], n_expert: usize, slots: usize) -> Option<Self> {
+        let slots = slots.min(MAX_SLOTS);
         if slice_bytes.iter().any(|b| b % 16 != 0) {
             return None;
         }

@@ -1,0 +1,35 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Probability of token ids[id_idx], the best one, under softmax(cap * tanh(x / cap)) (cap 0: softmax(x)), as a float to
+// ids[out_idx]. Two passes like argmax: mode 0 - workgroup g sums its slice; mode 1 - one workgroup adds the sums up.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer Ids { uint ids[]; };
+layout(set = 0, binding = 2) buffer Part { float part[]; };
+layout(push_constant) uniform PC { uint n; uint mode; uint part_off; uint n_parts; uint id_idx; uint out_idx; float cap; } pc;
+shared float s_sum[64];
+float capped(float v) {
+    return pc.cap > 0.0 ? pc.cap * tanh(clamp(v / pc.cap, -20.0, 20.0)) : v;
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float sum = 0.0;
+    if (pc.mode == 0u) {
+        uint per = (pc.n + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
+        uint lo = gl_WorkGroupID.x * per;
+        uint hi = min(pc.n, lo + per);
+        float top = capped(x[min(ids[pc.id_idx], pc.n - 1u)]);
+        for (uint i = lo + tid; i < hi; i += 256u) sum += exp(capped(x[i]) - top);
+    } else {
+        for (uint g = tid; g < pc.n_parts; g += 256u) sum += part[pc.part_off + g];
+    }
+    float t = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) s_sum[gl_SubgroupID] = t;
+    barrier();
+    if (tid == 0u) {
+        t = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) t += s_sum[s];
+        if (pc.mode == 0u) part[pc.part_off + gl_WorkGroupID.x] = t;
+        else ids[pc.out_idx] = floatBitsToUint(1.0 / t);
+    }
+}

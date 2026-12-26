@@ -2106,8 +2106,8 @@ fn zaya_bad_metadata_is_refused() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// GigaChat 4 (`gigachat4`) or Raon-1 mini (`raon1`), one dense layer and two with experts, the second one MLA. `heads` is
-/// the head count in the metadata.
+/// GigaChat 4 (`gigachat4`), with its draft head, or Raon-1 mini (`raon1`): one dense layer and two with experts, the second
+/// one MLA. `heads` is the head count in the metadata.
 fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
     let mut r = Rng(0x6167_4C4F_1122_3344);
     let mut ts = Vec::new();
@@ -2133,10 +2133,16 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
     mat("token_embd.weight".into(), &[E, V]);
     mat("output.weight".into(), &[E, V]);
     norm(&mut mat, "output_norm".into(), E);
-    for l in 0..3 {
+    for l in 0..if raon { 3 } else { 4 } {
         let p = |s: &str| format!("blk.{l}.{s}");
         for n in ["attn_norm", "ffn_norm"] {
             norm(&mut mat, p(n), E);
+        }
+        if l == 3 {
+            for n in ["enorm", "hnorm", "shared_head_norm"] {
+                norm(&mut mat, p(&format!("nextn.{n}")), E);
+            }
+            mat(p("nextn.eh_proj.weight"), &[2 * E, E]);
         }
         if raon {
             for s in ["attn", "ffn"] {
@@ -2149,7 +2155,7 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
                 norm(&mut mat, p(n), E);
             }
         }
-        if l == 1 {
+        if l == 1 || l == 3 {
             for (n, w) in [("attn_q_a_norm", q_rank), ("attn_kv_a_norm", latent)] {
                 norm(&mut mat, p(n), w);
             }
@@ -2193,7 +2199,7 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
             mat(p(&format!("ffn_up{s}.weight")), &[&[E, ff], n].concat());
             mat(p(&format!("ffn_down{s}.weight")), &[&[ff, E], n].concat());
         };
-        if l == 0 {
+        if l == 0 || l == 3 {
             glu("", ff_dense, &[]);
         } else {
             glu("_exps", ff, &[exps]);
@@ -2214,7 +2220,8 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
         vec![
             Kv::Str("general.architecture", "gigachat4".into()),
             Kv::Ints("gigachat4.attention.recurrent_layers", vec![1, 0, 1]),
-            Kv::Floats("gigachat4.swiglu_clamp_exp", vec![0.05; 3]),
+            Kv::Floats("gigachat4.swiglu_clamp_exp", vec![0.05; 4]),
+            Kv::U32("gigachat4.nextn_predict_layers", 1),
             Kv::F32("gigachat4.expert_weights_scale", 2.5),
             Kv::F32("gigachat4.rope.freq_base", 100000.0),
             Kv::F32("gigachat4.rope.scaling.factor", 32.0),
@@ -2223,7 +2230,7 @@ fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
         ]
     };
     for (k, v) in [
-        ("block_count", 3),
+        ("block_count", if raon { 3 } else { 4 }),
         ("context_length", 256),
         ("embedding_length", E as u32),
         ("feed_forward_length", ff_dense as u32),
@@ -2292,6 +2299,12 @@ fn delta_mla_cpu_and_vk_match() {
             vk.forward_batch(&toks[84..100], 84, &[], out(false)).unwrap();
             vk.forward_batch(&toks[100..], 100, &[], out(true)).unwrap();
             close("VK batched vs CPU", vk.logits());
+            if raon {
+                assert_eq!(vk.self_drafts(), 0);
+                assert!(vk.forward_verify_argmax(&toks[..2], 104, &[]).unwrap().is_none());
+            } else {
+                check_draft_head(&mut vk, &toks);
+            }
         }
         // Metadata that does not fit the tensors is an error.
         for heads in [0, 3, 8] {
@@ -2301,6 +2314,68 @@ fn delta_mla_cpu_and_vk_match() {
         }
         let _ = std::fs::remove_file(&path);
     }
+}
+
+/// GigaChat's draft head: the rows of a verify equal single steps to the bit, a rollback leaves nothing behind, and the
+/// drafts do not depend on how the text before them was run.
+#[cfg(feature = "vulkan")]
+fn check_draft_head(vk: &mut ocak_engine::delta_mla_vk::DeltaMlaVkExec, toks: &[u32]) {
+    let logits = Out {
+        logits: true,
+        hidden: false,
+    };
+    let best = |l: &[f32]| (0..l.len()).rev().max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32;
+    let n = 10;
+    vk.set_min_draft_prob(0.0);
+    vk.reset_recurrent().unwrap();
+    assert!(
+        vk.self_draft(toks[0], 0, 2, &[]).unwrap().is_empty(),
+        "drafts without any output to go by"
+    );
+    vk.forward_batch(&toks[..n], 0, &[], logits).unwrap();
+    let (mut single, mut drafts) = (Vec::new(), Vec::new());
+    for p in n..toks.len() {
+        drafts.push(vk.self_draft(toks[p], p, 2, &[]).unwrap());
+        assert_eq!(drafts[p - n].len(), 2);
+        vk.forward(toks[p], p, &[], logits).unwrap();
+        single.push(vk.logits().to_vec());
+    }
+    for kept in 1..=3 {
+        vk.reset_recurrent().unwrap();
+        vk.forward_batch(&toks[..n], 0, &[], logits).unwrap();
+        let mut p = n;
+        while p + 3 <= toks.len() {
+            // The head has not seen the last few verifies when it drafts.
+            if p % 5 < 2 {
+                assert_eq!(
+                    vk.self_draft(toks[p], p, 2, &[]).unwrap(),
+                    drafts[p - n],
+                    "drafts at {p}, {kept} kept"
+                );
+            }
+            let mut rows = toks[p..p + 3].to_vec();
+            for t in &mut rows[kept..] {
+                *t = (*t + 1) % V as u32;
+            }
+            if p % 2 == 0 {
+                let got = vk.forward_verify_logits(&rows, p, &[]).unwrap().unwrap().0;
+                for (i, l) in got.iter().take(kept).enumerate() {
+                    assert!(*l == single[p + i - n], "row {i} at {p}, {kept} kept");
+                }
+            } else {
+                let got = vk.forward_verify_argmax(&rows, p, &[]).unwrap().unwrap().0;
+                let want: Vec<u32> = (0..kept).map(|i| best(&single[p + i - n])).collect();
+                assert_eq!(got[..kept], want[..], "at {p}, {kept} kept");
+            }
+            vk.restore_recurrent_to(kept - 1).unwrap();
+            p += kept;
+        }
+        vk.forward(toks[p], p, &[], logits).unwrap();
+        assert!(vk.logits() == &single[p - n][..], "a step after a rollback, {kept} kept");
+    }
+    // Another sequence of the same length: nothing of this one is used.
+    vk.reset_recurrent().unwrap();
+    assert!(vk.self_draft(toks[50], 50, 2, &[]).unwrap().is_empty());
 }
 
 /// LFM2 MoE: short convolutions and attention, a leading dense layer, then sigmoid-routed experts with a selection bias.
