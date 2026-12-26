@@ -206,29 +206,24 @@ pub(crate) fn qmm_splitk_target(kblocks: u32, amd_apu: bool) -> u32 {
 /// Whether to use the wider TN=16 (BN=256) dense int8 GEMM variant for non-`HAS_MIN` formats.
 /// RDNA3/4 (larger VGPR file) gains 16–19% on IQ4_XS; RDNA2 (RX 6700 XT) spills VGPRs (-26..-45%),
 /// so default to TN=16 only on AMD RDNA3+ GPUs (overrideable with `OCAK_QMM_TN16=0|1`).
-pub(crate) fn use_qmm_tn16(vendor_id: u32, device_name: &str) -> bool {
+pub(crate) fn use_qmm_tn16(rdna3_plus: bool) -> bool {
     if let Ok(v) = std::env::var("OCAK_QMM_TN16") {
         return v != "0";
     }
-    vendor_id == 0x1002 && is_rdna3_plus(device_name)
+    rdna3_plus
 }
 
-/// Whether an AMD GPU's name is one of RDNA3 or later.
-fn is_rdna3_plus(device_name: &str) -> bool {
-    let up = device_name.to_ascii_uppercase();
-    [
-        "RX 7", "RX 8", "RX 9", "W7", "W8", "W9", "RADEON 7", "RADEON 8", "780M", "760M", "880M", "890M", "8050S", "8060S", "GFX11",
-        "GFX12",
-    ]
-    .iter()
-    .any(|p| up.contains(p))
+/// Whether the GPU is AMD's RDNA3 or later, the first with an int8 dot product of mixed signedness. The name does not
+/// tell: "AMD Radeon AI PRO R9700" is RDNA4, "AMD Radeon Graphics" can be anything.
+pub(crate) fn is_rdna3_plus(vendor_id: u32, mixed_sign_dot: bool) -> bool {
+    vendor_id == 0x1002 && mixed_sign_dot
 }
 
 /// Whether the dense int8 prefill matmuls (`qmmq_*`) run in 32-lane subgroups on a GPU that also has wider ones: AMD
 /// before RDNA3. RX 6700 XT, 512-token prompts: +3% (Q4_K 545 -> 503 us per call, Q6_K 816 -> 767, Q8_0 361 -> 331);
 /// an RDNA3 card (gfx1102) is 3-17% faster at its own width.
-pub(crate) fn pin_dense_matmuls(vendor_id: u32, device_name: &str) -> bool {
-    vendor_id == 0x1002 && !is_rdna3_plus(device_name)
+pub(crate) fn pin_dense_matmuls(vendor_id: u32, rdna3_plus: bool) -> bool {
+    vendor_id == 0x1002 && !rdna3_plus
 }
 
 /// Whether to use the integer-dot prefill matmul (`qmm_q8`) by default for this device. AMD APUs before RDNA2 (GCN 5 /
@@ -298,12 +293,10 @@ fn qmmt_default(vendor_id: u32, integrated: bool, any_width: bool) -> u32 {
 mod tests {
     #[test]
     fn dense_matmuls_pinned_before_rdna3() {
-        let pin = super::pin_dense_matmuls;
-        assert!(pin(0x1002, "AMD Radeon RX 6700 XT (RADV NAVI22)"));
-        assert!(pin(0x1002, "AMD Radeon RX 5700 (RADV NAVI10)"));
-        assert!(!pin(0x1002, "AMD Radeon RX 7600 (RADV NAVI33)"));
-        assert!(!pin(0x1002, "AMD Radeon Graphics (RADV GFX1102)"));
-        assert!(!pin(0x10de, "NVIDIA GeForce RTX 4090"));
+        let pin = |vendor, mixed_sign_dot| super::pin_dense_matmuls(vendor, super::is_rdna3_plus(vendor, mixed_sign_dot));
+        assert!(pin(0x1002, false));
+        assert!(!pin(0x1002, true));
+        assert!(!pin(0x10de, true));
     }
 
     #[test]
