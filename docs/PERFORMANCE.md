@@ -276,6 +276,7 @@ on HIP needs ~250 MiB of HIP overhead cut.
 | Decode matvec: two rows per 32-lane group (share activation loads) | no change per kernel | activation loads are not the limit (cached, overlapped) |
 | MTP draft head over only the first N vocab rows (BPE: low ids are common) | N=65536: ~+2-5% (within noise), acceptance 72 -> 69% | marginal, and acceptance would drop for text with high token ids (non-English, code) |
 | Fixed 3 MTP drafts per step | slower than 2 (Q2_K 41.0 vs 44.7) | third-draft acceptance too low for its drafter pass + verify row |
+| Qwen4: more layers fully in VRAM, smaller expert caches for the rest (`OCAK_QWEN4_GTT_EXPERTS_MB`, IQ4_XS, 12 GB, Dec 2026) | slower: 5 layers + 91 cached experts (default) 90 tok/s decode, 8 + 76 88, 11 + 57 84, 14 + 35 78, 16 + 16 49-64 | the caches serve most expert reads, a full layer spends the same VRAM on experts that are rarely used; prompts gain at most 4% at 4K tokens and nothing at 23K |
 | Fixed 2 drafts on low-acceptance text | IQ2_S story 46.7 vs 47.7 with 1 draft | replaced by the adaptive choice |
 | Decode Q3_K strided decoder (lane = 8 byte columns -> 8 weights of each of the 4 sub-blocks; each qs / hmask byte loaded once) | slower (155 -> 205 us at 5120x17408) | activation loads quadruple (4 segments x (uvec2 + scale)) and the per-lane scale decode diverges; the block decoder's redundant weight loads hit cache |
 | IQ1 decode with 32 rows per workgroup (amortize the 16 KB table copy) | no change (60 us either way) | the copy is not the bottleneck |
