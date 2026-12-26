@@ -68,6 +68,21 @@ pub(super) fn token_logprob(tokenizer: &Tokenizer, raw: &[f32], tok: u32, k: usi
     }
 }
 
+/// For a drafted position: the token that must come next because the reasoning limit is reached. Without one, `logits`
+/// keep only what the JSON grammar allows. Plain greedy has no `logits` here, and nothing to constrain.
+fn constrain(
+    tok: &Tokenizer,
+    gov: &mut Option<ThinkingGovernor>,
+    json: &mut Option<JsonGate>,
+    logits: Option<&mut Vec<f32>>,
+) -> Option<u32> {
+    let forced = gov.as_mut().and_then(|g| g.forced_next());
+    if let (None, Some(jg), Some(l)) = (forced, json, logits) {
+        jg.mask_logits(tok, l);
+    }
+    forced
+}
+
 /// Tokens per DFlash draft on a model that runs on the GPU alone. A verify of up to 8 rows reads each weight once and costs
 /// about two plain steps, one of 16 rows six (Muse Glimmer 30B IQ3_XXS: 31, 65 and 190 ms), so short drafts win over the
 /// drafter's full block of 15. With a part on the CPU (96 and 290 ms on Q4_K) the full block is better.
@@ -158,8 +173,7 @@ impl NativeEngine {
             && !slot.done
             && slot.pager_epoch == self.pager_epoch
             && slot.cache_keys.is_empty()
-            && !req.json_mode
-            && req.thinking.is_none()
+            && (!self.has_mtp() || !req.json_mode && req.thinking.is_none())
             && req.logprobs.is_none()
             && req.images.is_empty()
     }
@@ -522,8 +536,7 @@ impl NativeEngine {
             let n_tapped = taps.len().checked_div(feat_dim).unwrap_or(0);
             let prefix_ok = df.try_reuse_prefix(&tokens[..cache_n]);
             if !has_images
-                && !req.json_mode
-                && req.thinking.is_none()
+                // Drafted tokens have no log-probabilities.
                 && req.logprobs.is_none()
                 && self.verify_cap > 0
                 && prefix_ok
@@ -717,8 +730,6 @@ impl NativeEngine {
         let use_draft = self.draft.is_some();
         let mut use_lookup = self.mtp.is_none()
             && !self.native_mtp
-            && !req.json_mode
-            && req.thinking.is_none()
             && req.logprobs.is_none()
             && (self.prompt_lookup || use_draft || use_dflash || self.exec.self_drafts() > 0)
             && self.verify_cap > 0;
@@ -1033,8 +1044,10 @@ impl NativeEngine {
                             }
                             let mut acc = 0usize;
                             // Token chosen at position acc (argmax, rejection-sampled against DFlash Q, or target sample).
-                            let pick = |ls: &mut Vec<Vec<f32>>, i: usize, sampler: &mut crate::sampler::Sampler| -> (u32, bool) {
-                                if verify_greedy {
+                            let pick = |ls: &mut Vec<Vec<f32>>, i: usize, sampler: &mut Sampler, forced: Option<u32>| -> (u32, bool) {
+                                if let Some(f) = forced {
+                                    (f, f == drafts[i])
+                                } else if verify_greedy {
                                     (v[i], v[i] == drafts[i])
                                 } else if i < draft_dists.len() {
                                     sampler.verify_draft(&mut ls[i], drafts[i], &draft_dists[i])
@@ -1043,7 +1056,8 @@ impl NativeEngine {
                                     (tok, tok == drafts[i])
                                 }
                             };
-                            let (mut chosen, mut accepted) = pick(&mut ls, 0, &mut sampler);
+                            let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, ls.first_mut());
+                            let (mut chosen, mut accepted) = pick(&mut ls, 0, &mut sampler, forced);
                             while acc < nd && accepted {
                                 if acc >= 1 {
                                     chain_ema = 0.9 * chain_ema + 0.1;
@@ -1059,6 +1073,12 @@ impl NativeEngine {
                                 }
                                 sampler.accept(dt);
                                 let b2 = self.tokenizer.token_bytes_ref(dt);
+                                if let Some(tg) = &mut think_gov {
+                                    tg.observe(dt);
+                                }
+                                if let Some(jg) = &mut json_g {
+                                    jg.observe(dt, b2);
+                                }
                                 let p2 = detok.push(b2);
                                 gen_tokens.push(dt);
                                 stat_n += 1;
@@ -1114,7 +1134,8 @@ impl NativeEngine {
                                 }
                                 acc += 1;
                                 if acc < nd {
-                                    (chosen, accepted) = pick(&mut ls, acc, &mut sampler);
+                                    let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, ls.get_mut(acc));
+                                    (chosen, accepted) = pick(&mut ls, acc, &mut sampler, forced);
                                 }
                             }
                             if lookup_now {
