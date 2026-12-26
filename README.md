@@ -26,9 +26,9 @@ Latest code milestone: `d69682a` (Stage 4D), plus Stage 4C changes in the workin
   subwarp decode kernels, FFN preamble and shared-down+gate fusion, and PLE norm fusions. The main
   gates are `qwen4_hip_parity` (`PARITY OK`), `qwen4_hip_mtp_check` (`maxdiff 0.0000`, `HIP MTP CHECK
   OK`) and `ab_fix.sh` staged-vs-direct (`AB PASS`).
-- **Current measured snapshot** on the RX 6700 XT: full bench 512/128 at **764.5-768.7 tok/s
-  prefill**, **70.6-70.8 tok/s decode**, MTP **74/74**; decode audit 16/64: **186 stream syncs**,
-  **10,916 kernel launches**, **7.9 MiB D2H**; isolated 745-token prefill profile **990.7 ms**;
+- **Current measured snapshot** on the RX 6700 XT: full bench 512/128 at **809.3-809.5 tok/s
+  prefill**, **70.6 tok/s decode**, MTP **74/74**; decode audit 16/64: **186 stream syncs**,
+  **10,916 kernel launches**, **7.9 MiB D2H**; isolated 745-token prefill profile **865.3 ms**;
   graph-off decode profile **2085.6 ms**.
 - **Long-context Q8 KV**: device KV and MTP KV switch to packed 9-word Q8 blocks automatically when
   `max_ctx > attention.indexer.top_k` (2048 in this model), cutting KV bytes to ~28% of f32 and
@@ -190,6 +190,16 @@ Latest code milestone: `d69682a` (Stage 4D), plus Stage 4C changes in the workin
     `qwen4_hip_stage_ab.rs`, `qwen4_long_ab.rs`. Removed the temporary `ocak-hip/examples/chunk_det.rs`.
   - Unchanged/verified examples: `ocak bench` default remains ~70 tok/s decode at 745 context; `OCAK_HIP_PROFILE=1`
     now measures the real graph path instead of turning the graph off.
+- **Prefill follow-up (working tree): batched PLE projections and MTP warmup**:
+  - `ple_batch_dev` now projects all tokens' PLE key/value in two batched matmuls for full prefill chunks
+    (`batch >= 64`), instead of two per-token `qmv` calls per token. Small batches keep the per-token
+    path so their logits stay bit-identical to decode. The key weight is 8192 x 2048 BF16, so the old
+    path re-read it for every token (`qmv1_bf16` 71.5 ms / 1,745 calls).
+  - `mtp_warm_rows_dev` batches MTP warmup (`eh_proj`, HC mix, K/V + K norm/RoPE, indexer) in groups of
+    up to 128 tokens; `gpu_mm_launch_exact` runs projections in <=8-row `qmv` groups to keep per-row
+    arithmetic identical to the per-token warmup path. Per-token warmup remains for `< 64` rows.
+  - Isolated 745-token prefill profile: **990.7 ms -> 865.3 ms** (-12.7%). Full bench prefill:
+    **764.5-768.7 -> 809.3-809.5 tok/s**; MTP 74/74 restored.
 
 ## Current verification status
 
@@ -198,8 +208,8 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
 
 - `qwen4_hip_parity`: **PARITY OK (text match)** (`engine: HIP (qwen4exp)`).
 - `qwen4_hip_mtp_check`: verify rows 0..2 and rollback **maxdiff 0.0000**, **HIP MTP CHECK OK**
-  (41/60 draft acceptance); also passes with `OCAK_QWEN4_STAGE_MIN=8` and with
-  `OCAK_QWEN4_MTP_DEV=0`.
+  (41/60 draft acceptance); also passes with `OCAK_QWEN4_STAGE_MIN=8`, with
+  `OCAK_QWEN4_MTP_DEV=0`, and with `OCAK_QWEN4_VERIFY_BATCH=0`.
 - Staged vs direct bitwise A/B (`ab_fix.sh`): **MATCH** for `n = 8, 17, 46, 256, 512`, **AB PASS**.
 - Unit tests: `hip_qwen4_kv_q8_store_and_attn`, `hip_qwen4_attn_matches_cpu`,
   `hip_hc_combine_norm_q8_matches_unfused`, `hip_hc_scaled_add_combine_matches_unfused`,
@@ -210,23 +220,24 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
   `hip_qwen4_indexer_and_sparse_attn_match_cpu`, `hip_deltanet_chunk_matches_step`:
   **all pass** (fusion tests assert bitwise equality).
 - Full bench (`--prompt-tokens 512 --decode-tokens 128`, default `max_ctx=2048`, auto f32 KV):
-  **768.7 / 70.8** and **764.5 / 70.6** tok/s prefill/decode, MTP **74/74** (one 598.2 / 64.5
-  system-load run). The Stage 3E baseline was 709-711 / 42.6-42.8; before batched verify the HIP path
-  was 747.2-749.3 / 45.2. Forced Q8 at short context (`OCAK_QWEN4_KV_Q8=1`) measured 745.4 / 67.8
-  with 33/60 `mtp_check` acceptance; the auto policy keeps f32 at 2048, so default short-context gates
-  are unchanged.
+  **809.3 / 70.6** and **809.5 / 70.6** tok/s prefill/decode, MTP **74/74**. The Stage 3E baseline was
+  709-711 / 42.6-42.8; before batched verify the HIP path was 747.2-749.3 / 45.2. Forced Q8 at short
+  context (`OCAK_QWEN4_KV_Q8=1`) measured 745.4 / 67.8 with 33/60 `mtp_check` acceptance; the auto
+  policy keeps f32 at 2048, so default short-context gates are unchanged.
 - Isolated prefill profile (`--prompt-tokens 512 --decode-tokens 0`, 745 tokens, default f32 KV):
-  **990.7 ms total** (baseline 1037.1 ms); `qmmg_iq3_s` 173.3 ms / 198 calls, `qwen4_attn_f32`
-  74.1 ms / 30, `qmv1_bf16` 71.5 ms / 1,745, `deltanet_chunk_f32` 71.3 ms / 60, `qmm_q8_0`
-  68.5 ms / 840 (was 102.6 ms / 840). With Q8 KV forced at 745 tokens the profile was 996.5 ms
-  (`qwen4_attn_f32` 77.9 ms / 30).
+  **865.3 ms total** (Stage 4D baseline 990.7 ms, Stage 3 baseline 1037.1 ms); `qmmg_iq3_s`
+  172.8 ms / 198 calls, `deltanet_chunk_f32` 71.3 ms / 60, `qmm_q8_0` 68.6 ms / 840,
+  `qmm_bf16` 52.9 ms / 162, `qmm_q5_k` 53.4 ms / 111, `qmmg_iq2_s` 51.7 ms / 66,
+  `qwen4_attn_f32` 36.5 ms / 30, `rms_norm_strided_q8_f32` 35.2 ms / 980. `qmv1_bf16` is no longer
+  in the top-14 (was 71.5 ms / 1,745 calls). With Q8 KV forced at 745 tokens the pre-Q8-batch profile
+  was 996.5 ms (`qwen4_attn_f32` 77.9 ms / 30).
 - Decode profile (`OCAK_HIP_PROFILE=1`, 16/64, graph-off, default f32 KV): **2085.6 ms total**
   (baseline 2264.4 ms); `qmv1_q8_0` 103.0 ms / 5,040, `qmv1_q8_0_sw8` 97.7 ms / 5,040.
-- Decode audit 16/64 (`HIP_AUDIT=1`, default f32 KV): **186 stream syncs** waiting 1.073 s (baseline
+- Decode audit 16/64 (`HIP_AUDIT=1`, default f32 KV): **186 stream syncs** waiting 1.072 s (baseline
   729), **10,916 kernel launches**, H2D 8.59 GiB in 1180 calls / D2H **7.9 MiB** in 162 calls / D2D
-  314.1 MiB, decode 70.0 last-32 tok/s (67.3 table), MTP 31/31.
-- MTP profile (`OCAK_MTP_PROFILE=1`, 512/128, default f32 KV): `draft=156.4ms`, `v2=1608.3ms`,
-  `total=1804.5ms`, MTP 74/74, decode 70.9 tok/s (before batched verify, `v2` was 2684.3 ms and
+  314.1 MiB, decode 67.6 last-32 tok/s (65.0 table), MTP 31/31.
+- MTP profile (`OCAK_MTP_PROFILE=1`, 512/128, default f32 KV): `draft=154.9ms`, `v2=1734.4ms`,
+  `total=1928.9ms`, MTP 74/74, decode 66.4 tok/s (before batched verify, `v2` was 2684.3 ms and
   `total` 2892.4 ms).
 - Capture-safe profile: `OCAK_HIP_PROFILE=1` 16/64 runs the real decode/verify/MTP graphs (`hipGraph`
   899.1 ms / 63 calls, total 1106.4 ms, decode 69.8 last-32 tok/s, MTP 31/31). The old per-kernel eager
