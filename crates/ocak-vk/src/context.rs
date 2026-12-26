@@ -48,6 +48,8 @@ pub struct VkContext {
     pub(crate) use_tn16: bool,
     /// Whether batched prefill matmuls use the int8 dot-product kernel (`select::use_mmq_prefill`).
     pub(crate) use_mmq_prefill: bool,
+    /// Whether matvecs for several tokens take 4 rows per subgroup (`select::row_tiles`).
+    pub(crate) row_tiles: bool,
     /// Smallest batch for the tiled matmuls (`select::qmmt_min_batch`).
     pub(crate) qmmt_min: u32,
     pub(crate) pipelines: Pipelines,
@@ -587,20 +589,25 @@ impl VkContext {
                 chosen.info.subgroup_size,
                 chosen.info.vram_bytes,
             );
-            let use_tn16 = crate::select::use_qmm_tn16(vendor_id, &device_name);
             let radv = {
                 let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
                 instance.get_physical_device_properties2(phys, &mut props2);
                 p12.driver_id == vk::DriverId::MESA_RADV
             };
-            let int8_dot = {
+            let (int8_dot, mixed_sign_dot) = {
                 let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
                 instance.get_physical_device_properties2(phys, &mut props2);
-                p13.integer_dot_product4x8_bit_packed_signed_accelerated != 0
+                (
+                    p13.integer_dot_product4x8_bit_packed_signed_accelerated != 0,
+                    p13.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated != 0,
+                )
             };
+            let rdna3_plus = crate::select::is_rdna3_plus(vendor_id, mixed_sign_dot);
+            let use_tn16 = crate::select::use_qmm_tn16(rdna3_plus);
             let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
+            let row_tiles = crate::select::row_tiles(vendor_id, int8_dot);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
             // Integrated GPUs stage from system RAM into system RAM: 16 MiB saves 48 MiB of pinned RAM.
             let staging_size = if light {
@@ -671,7 +678,8 @@ impl VkContext {
             let sg_policy = match (sg_min_below_32, sg32_allowed) {
                 (true, true) if crate::select::qmm_any_width(vendor_id, !chosen.info.discrete) => Sg32Policy::AllButMatmuls,
                 (true, true) => Sg32Policy::All,
-                (false, true) => Sg32Policy::PrefillMatmuls,
+                (false, true) if crate::select::pin_dense_matmuls(vendor_id, rdna3_plus) => Sg32Policy::DenseMatmuls,
+                (false, true) => Sg32Policy::SparseAttn,
                 (true, false) => {
                     eprintln!("ocak: warning: {device_name} may run compute shaders with fewer than 32 lanes and cannot be pinned to 32; results may be wrong");
                     Sg32Policy::None
@@ -686,6 +694,23 @@ impl VkContext {
                 eprintln!(
                     "ocak: DeltaNet kernels use 16-lane clusters{}",
                     if dn16_pin {
+                        ", pinned to 16-lane subgroups"
+                    } else {
+                        " (this device cannot pin subgroups to 16 lanes; they run at its native width)"
+                    }
+                );
+            }
+            // `OCAK_VK_ATTN_SG16=1|2`: the same for the prompt attention kernels.
+            let attn16 = if light {
+                crate::pipelines::AttnSg16::Off
+            } else {
+                crate::pipelines::AttnSg16::from_env()
+            };
+            let attn16_pin = attn16 != crate::pipelines::AttnSg16::Off && sg16_allowed;
+            if attn16 != crate::pipelines::AttnSg16::Off {
+                eprintln!(
+                    "ocak: prompt attention uses its 16-lane builds{}",
+                    if attn16_pin {
                         ", pinned to 16-lane subgroups"
                     } else {
                         " (this device cannot pin subgroups to 16 lanes; they run at its native width)"
@@ -717,7 +742,7 @@ impl VkContext {
             // shaderIntegerDotProduct is a required Vulkan 1.3 feature (int8 dot matmul).
             let mut feat13 = vk::PhysicalDeviceVulkan13Features::default()
                 .shader_integer_dot_product(true)
-                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin);
+                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin || attn16_pin);
             let mut feat2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat12).push_next(&mut feat13);
             let mut mixed = MixedDotFeatures {
                 f16_acc32: 1,
@@ -773,6 +798,9 @@ impl VkContext {
                 vendor_id == 0x1002,
                 dn16,
                 dn16_pin,
+                attn16,
+                attn16_pin,
+                row_tiles || cfg!(test),
                 cache,
             );
             if cache != vk::PipelineCache::null() {
@@ -909,6 +937,7 @@ impl VkContext {
                 vram_bytes,
                 use_tn16,
                 use_mmq_prefill,
+                row_tiles,
                 qmmt_min,
                 pipelines,
                 iq_buf,
@@ -1383,10 +1412,12 @@ impl VkContext {
             defer_barriers: false,
             scratch_cursor: 0,
             attn_split: true,
+            held_merges: None,
             q8_cursor: 0,
             q8_cache: Vec::new(),
             mmq: mmq_enabled(),
             mmq_prefill: self.use_mmq_prefill,
+            row_tiles: self.row_tiles,
             flash_attn: true,
             attn_softcap: 0.0,
             attn_vis_end: 0,

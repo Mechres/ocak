@@ -36,13 +36,15 @@ flowchart TD
 
 | Executor | Models | Backend |
 | :--- | :--- | :--- |
-| `VkExec` | `llama`, `phi3`, `olmo2`, `gemma2`, `gemma3`, `gemma4`, `lfm2moe`, `spark2_5`, `qwen2`, `qwen3`, `qwen3moe`, `qwen3vl`, `qwen35`, `qwen35moe`, `glm4`, `glm4moe`, `mistral3`, `minicpm5_moe`, `bienenelfe1`, `muse-glimmer`, `nanbeige`, `gpt-oss`, `deepseek2`, `lfm2`, `lfm3` | Vulkan |
+| `VkExec` | `llama`, `phi3`, `olmo2`, `gemma2`, `gemma3`, `gemma4`, `diffusion-gemma`, `lfm2moe`, `spark2_5`, `qwen2`, `qwen3`, `qwen3moe`, `qwen3vl`, `qwen35`, `qwen35moe`, `glm4`, `glm4moe`, `mistral3`, `dream`, `minicpm5_moe`, `bienenelfe1`, `muse-glimmer`, `nanbeige`, `gpt-oss`, `deepseek2`, `lfm2`, `lfm3`, `flint`, `aion`, `sensenova_loop` | Vulkan |
 | `Qwen4VkExec` | `qwen4exp` | Vulkan (dense layers and routed experts on the GPU; experts split between VRAM and host-visible memory) |
 | `Qwen4HipExec` | `qwen4exp` | HIP (initial native ROCm executor) |
 | `Qwen4Exec` | `qwen4exp` | CPU (reference, also the fallback for layers whose experts fit nowhere) |
 | `NemotronHVkExec`, `NemotronHExec` | `nemotron_h_moe` | Vulkan (VRAM + GTT + CPU experts, Mamba-2 rollback) / CPU reference |
 | `NemoChonkVkExec`, `NemoChonkExec` | `nemochonk` | Vulkan (3-tier VRAM + GTT + parallel CPU-mmap experts) / CPU reference |
 | `Dory2VkExec`, `Dory2CpuExec` | `dory2` | Vulkan / CPU reference |
+| `ZayaVkExec`, `ZayaCpuExec` | `zaya1` | Vulkan / CPU reference |
+| `DeltaMlaVkExec`, `DeltaMlaCpuExec` | `gigachat4`, `raon1` | Vulkan (experts in VRAM, host memory or the file) / CPU reference |
 | `XingExec` | `xing4_0` | Vulkan (+ CPU for offloaded experts) |
 | `InklingExec` | `inkling2_loop` | Vulkan (+ host memory for experts that do not fit VRAM) |
 | `HipExec`, `XingHipExec`, `InklingHipExec` | dense / hybrid / MoE architectures with HIP support | HIP |
@@ -57,13 +59,17 @@ the GPU (`argmax`) so only a token id is read back. Prefill processes the prompt
 or 512 tokens for dense models (up to 2048 tokens for MoE models and `gpt-oss` when free VRAM
 allows, capped at 512 on integrated GPUs).
 
+DiffusionGemma does not decode token by token. After the prompt, `engine/canvas.rs` asks the executor for passes over a
+block of 256 tokens (`Executor::denoise`); each pass returns a guess, a random draw and the entropy per position, and
+`Denoiser` (`canvas.rs`) decides which draws stay. A finished block is run once more as ordinary text, which writes its KV.
+
 ## Kernels
 
 Matrix multiplications quantize activations to int8 and use integer dot-product instructions
 (`dotPacked4x8`), with one scale fix-up per weight block. Decode (1 to 8 tokens) uses matvec
 kernels; prefill uses tiled matmuls (64 rows × 128 tokens per workgroup) with split-K for
 small, deep matrices. All 24 weight formats the Vulkan backend accepts have a GPU path, from `F32`
-down to 1.58-bit `PTQ1_0` and native `MXFP4` (`Q4_1`, `Q8_1` and other unsupported GGML types are
+down to `Q2_0`, 1.58-bit `PTQ1_0` and native `MXFP4` (`Q4_1`, `Q8_1` and other unsupported GGML types are
 rejected at load on Vulkan). Attention uses flash-attention style
 kernels for prefill and split-K kernels for decode, where workgroups split the context and a
 grouped-query variant reads each K/V row once for all query heads that share it.
@@ -91,8 +97,8 @@ prefills the rest. Unused pages are evicted least-recently-used. Models with rec
 engine snapshots it (host memory, LRU, `OCAK_REC_SNAP_MB` budget) at page-aligned positions, every
 `OCAK_REC_SNAP_EVERY` tokens plus one just before the end of the prompt, and a later prompt resumes
 from the longest snapshot still covered by KV pages. A resumed run finishes the prompt in a smaller batch than a full prefill would, so floating-point rounding can differ slightly and a near-tie greedy token may differ between the two. Executors with their own position-indexed KV keep
-one state per request instead, for the next chat turn to resume from: Qwen4, Nemotron-H and Dory take it at the start of the
-prompt's final `<|im_start|>` turn (the next turn re-renders the generation header) once the text before it reaches
+one state per request instead, for the next chat turn to resume from: Qwen4, Nemotron-H, Dory, ZAYA1, GigaChat 4 and Raon-1 take it at the start of the
+prompt's final turn (`<|im_start|>`, or after GigaChat's last `<|message_sep|>`) (the next turn re-renders the generation header) once the text before it reaches
 `OCAK_LINEAR_SNAP_MIN` tokens, Inkling and NemoChonk at the end of
 the prompt (`[/INST]` prompts are a prefix of the next turn's). Xing's per-position KV resumes any common prefix of the
 previous sequence. Qwen4 also parks up to `OCAK_PARK_SEQS` earlier sequences in host memory (their whole caches and
@@ -134,14 +140,14 @@ those layers cannot roll back a multi-token verify.
 
 The server's batcher runs one model at a time. For dense models it keeps up to 8 requests in
 flight and advances all of them with one batched forward pass per step, admitting new requests
-between steps.
+between steps. A lone request that can use drafts runs on the single-request path until another one arrives.
 
 Hybrid models (Qwen3.5 / 3.8, LFM) on Vulkan and HIP also batch: every sequence owns a device copy of its
 recurrent state, the projections and FFN run batched across sequences, and only the recurrent
 step itself (conv + DeltaNet / ShortConv, which are inherently per sequence) runs once per slot on
 that slot's state. A lone request still takes the single-request path (MTP, prompt lookup, prefix
-snapshots); slots are used when another request for the model is already waiting, so a request
-that arrives mid-generation waits for that generation to finish. If the GPU has no memory for
+snapshots). When another request for the model arrives, the running one moves to a slot between
+two tokens, so the new one does not wait for its end. If the GPU has no memory for
 another sequence state, the request waits for a running one to finish. Qwen4 (`qwen4exp`, Vulkan) batches the
 same way, but its KV and sparse-indexer caches are per-layer contiguous buffers rather than engine pages, so each
 sequence owns a whole cache set (KV, indexer keys, DeltaNet states, PLE history, token history) that grows on its own

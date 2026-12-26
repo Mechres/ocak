@@ -23,6 +23,9 @@ step "Vulkan kernel tests on the 4-bit KV caches (OCAK_KV_QUANT=q4, k8v4)"
 OCAK_KV_QUANT=q4 cargo test --release -p ocak-vk
 OCAK_KV_QUANT=k8v4 cargo test --release -p ocak-vk
 
+step "Matmul tests with the wider tile, off by default before RDNA3 (OCAK_QMM_TN16=1)"
+OCAK_QMM_TN16=1 cargo test --release -p ocak-vk vk_qmm
+
 step "Long-context counting test (Vulkan)"
 cargo run --release --bin ocak -- count-test
 step "Long-context counting test (HIP)"

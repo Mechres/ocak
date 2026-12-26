@@ -1,3 +1,4 @@
+use crate::canvas::{sample_row, self_conditioning, CanvasGuess, CanvasStep, SOFT_MIN};
 use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out};
 use ocak_cpu::{gemm, gemv, ops};
@@ -73,6 +74,8 @@ struct Layer {
     ffn_norm: Vec<f32>,
     post_attn_norm: Option<Vec<f32>>,
     post_ffw_norm: Option<Vec<f32>>,
+    /// Two-stream routers (weight, bias) before the attention and before the FFN (`TwoStreams`).
+    routers: Option<[(Vec<f32>, Vec<f32>); 2]>,
     mixer: CpuMixer,
     /// Dense FFN matrices, or the stacked expert tensors (`[k, m, n_expert]`) of a routed-experts layer.
     gate: TensorInfo,
@@ -104,7 +107,21 @@ struct Ple {
     post_norm: Vec<f32>,
 }
 
+/// Rows whose logits `denoise` computes together.
+const CANVAS_ROWS: usize = 16;
+
+/// Self-conditioning of a canvas model.
+struct CpuCanvas {
+    pre_norm: Vec<f32>,
+    gate: TensorInfo,
+    up: TensorInfo,
+    down: TensorInfo,
+    /// The embedding each position expected in the last step.
+    soft: Vec<f32>,
+}
+
 pub struct CpuExec {
+    canvas: Option<CpuCanvas>,
     g: Arc<GgufFile>,
     cfg: ModelConfig,
     layers: Vec<Layer>,
@@ -186,7 +203,7 @@ impl CpuExec {
     pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize) -> Result<Self, EngineError> {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
-            let phys = i % cfg.n_layer_phys.max(1);
+            let phys = cfg.layer_src[i];
             let p = |s: &str| format!("blk.{phys}.{s}");
             let mixer = match kind {
                 LayerKind::FullAttn {
@@ -320,6 +337,18 @@ impl CpuExec {
                 } else {
                     None
                 },
+                routers: if cfg.two_streams(i).is_some() {
+                    let r = |s: &str| -> Result<_, EngineError> {
+                        let (w, b) = (f32t(&g, &p(&format!("{s}.weight")))?, f32t(&g, &p(&format!("{s}.bias")))?);
+                        if b.len() < 4 || w.len() != b.len() * 2 * cfg.n_embd {
+                            return Err(EngineError::Unsupported(p(&format!("{s} has the wrong size"))));
+                        }
+                        Ok((w, b))
+                    };
+                    Some([r("hc_attn_fn")?, r("hc_ffn_fn")?])
+                } else {
+                    None
+                },
                 mixer,
                 gate,
                 up,
@@ -391,7 +420,21 @@ impl CpuExec {
         } else {
             (None, None, Vec::new())
         };
+        let canvas = match &cfg.canvas {
+            Some(_) => {
+                let [norm, gate, up, down] = self_conditioning(&g, cfg.n_embd)?;
+                Some(CpuCanvas {
+                    pre_norm: g.tensor_to_f32(norm),
+                    gate: gate.clone(),
+                    up: up.clone(),
+                    down: down.clone(),
+                    soft: Vec::new(),
+                })
+            }
+            None => None,
+        };
         Ok(Self {
+            canvas,
             ple_tok,
             ple_model_proj,
             ple_proj_norm,
@@ -623,7 +666,17 @@ impl CpuExec {
         let mut up_ff = vec![0f32; c.n_ff];
         let mut act_ff = vec![0f32; c.n_ff];
 
+        // The two residual streams (`TwoStreams`) and the router's coefficients for the block being run.
+        let mut streams = Vec::new();
+        let mut route = [0f32; 6];
+
         for li in layers {
+            if let (Some((m, first)), Some([(w, b), _])) = (c.two_streams(li), &self.layers[li].routers) {
+                if first {
+                    streams = [&x[..], &x[..]].concat();
+                }
+                route = ops::two_stream_route(&streams, w, b, m.iterations, m.pre_scale, &mut x);
+            }
             if c.pre_norms {
                 ops::rms_norm(&x, &self.layers[li].attn_norm, &mut xn, c.eps);
             } else {
@@ -718,6 +771,10 @@ impl CpuExec {
                         if *writes_kv {
                             ops::rope_ext(&mut k, rf, n_kv, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
                         }
+                    }
+                    let grow = c.query_scale(rope_pos as usize);
+                    if grow != 1.0 {
+                        q.iter_mut().for_each(|x| *x *= grow);
                     }
                     let off = *kv_layer_idx * self.layer_stride;
                     if *writes_kv {
@@ -841,7 +898,12 @@ impl CpuExec {
                 let tmp = o.clone();
                 ops::rms_norm(&tmp, pan, &mut o, c.post_eps);
             }
-            ops::add(&mut x, &o);
+            if let (Some((m, _)), Some([_, (w, b)])) = (c.two_streams(li), &self.layers[li].routers) {
+                ops::two_stream_merge(&mut streams, &o, &route);
+                route = ops::two_stream_route(&streams, w, b, m.iterations, m.pre_scale, &mut x);
+            } else {
+                ops::add(&mut x, &o);
+            }
             if c.pre_norms {
                 ops::rms_norm(&x, &self.layers[li].ffn_norm, &mut xn, c.eps);
             } else {
@@ -869,7 +931,13 @@ impl CpuExec {
                 let tmp = o.clone();
                 ops::rms_norm(&tmp, pfn, &mut o, c.post_eps);
             }
-            ops::add(&mut x, &o);
+            if self.layers[li].routers.is_some() {
+                ops::two_stream_merge(&mut streams, &o, &route);
+                let (a, b) = streams.split_at(c.n_embd);
+                x.iter_mut().zip(a.iter().zip(b)).for_each(|(x, (a, b))| *x = 0.5 * (a + b));
+            } else {
+                ops::add(&mut x, &o);
+            }
             if let Some(ds) = image.and_then(|(_, d)| d.get(li)) {
                 ops::add(&mut x, ds);
             }
@@ -1108,7 +1176,12 @@ impl CpuExec {
     /// for the whole batch (`gemm`) instead of once per token. Norms, rope, KV writes, attention and the recurrent
     /// state updates stay per token (in order). Returns the hidden state of the last token.
     fn run_layers_batched(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32]) -> Result<Vec<f32>, EngineError> {
-        use rayon::prelude::*;
+        let x = self.embed_rows(tokens)?;
+        let x = self.layers_batched(x, pos0, page_table, false);
+        Ok(x[x.len() - self.cfg.n_embd..].to_vec())
+    }
+
+    fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
         let n = tokens.len();
         let e = self.cfg.n_embd;
         let mut x = vec![0f32; n * e];
@@ -1134,6 +1207,14 @@ impl CpuExec {
                 }
             }
         }
+        Ok(x)
+    }
+
+    /// `run_layers_batched` from the embeddings `x` to the output of every row. The rows of a `canvas` see each other.
+    fn layers_batched(&mut self, mut x: Vec<f32>, pos0: usize, page_table: &[u32], canvas: bool) -> Vec<f32> {
+        use rayon::prelude::*;
+        let e = self.cfg.n_embd;
+        let n = x.len() / e;
         let c = self.cfg.clone();
         let ff = c.n_ff;
         let mut xn = vec![0f32; n * e];
@@ -1141,9 +1222,19 @@ impl CpuExec {
         let mut gate_ff = vec![0f32; n * ff];
         let mut up_ff = vec![0f32; n * ff];
         let mut act_ff = vec![0f32; n * ff];
+        let mut streams = vec![0f32; if c.mhc.is_some() { n * 2 * e } else { 0 }];
+        let mut routes = vec![[0f32; 6]; n];
         for li in 0..c.n_layer {
             for t in 0..n {
-                let (xt, nt) = (&x[t * e..(t + 1) * e], &mut xn[t * e..(t + 1) * e]);
+                let (xt, nt) = (&mut x[t * e..(t + 1) * e], &mut xn[t * e..(t + 1) * e]);
+                if let (Some((m, first)), Some([(w, b), _])) = (c.two_streams(li), &self.layers[li].routers) {
+                    let st = &mut streams[t * 2 * e..(t + 1) * 2 * e];
+                    if first {
+                        st[..e].copy_from_slice(xt);
+                        st[e..].copy_from_slice(xt);
+                    }
+                    routes[t] = ops::two_stream_route(st, w, b, m.iterations, m.pre_scale, xt);
+                }
                 if c.pre_norms {
                     ops::rms_norm(xt, &self.layers[li].attn_norm, nt, c.eps);
                 } else {
@@ -1218,6 +1309,10 @@ impl CpuExec {
                         }
                         let rope_pos = ((pos0 + t) as i64 + self.rope_delta) as usize;
                         ops::rope_ext(qt, rf, n_h, hd, *n_rot, rope_pos, *rope_base, c.rope_mode);
+                        let grow = c.query_scale(rope_pos);
+                        if grow != 1.0 {
+                            qt.iter_mut().for_each(|x| *x *= grow);
+                        }
                         if *writes_kv {
                             let kt = &mut k[t * kv_dim..(t + 1) * kv_dim];
                             let vt = &mut v[t * kv_dim..(t + 1) * kv_dim];
@@ -1247,6 +1342,8 @@ impl CpuExec {
                     let kv = &self.kv;
                     let sk = attn_sinks.as_deref();
                     attn.par_chunks_mut(q_dim).enumerate().for_each(|(t, at)| {
+                        // The window of every canvas row is that of the first.
+                        let (pos, vis_end) = if canvas { (pos0, pos0 + n) } else { (pos0 + t, 0) };
                         ops::attention_swa_cap_vis_sinks(
                             &q[t * q_dim..(t + 1) * q_dim],
                             kv,
@@ -1256,8 +1353,8 @@ impl CpuExec {
                             n_h,
                             n_kv,
                             hd,
-                            pos0 + t,
-                            0,
+                            pos,
+                            vis_end,
                             *sliding_window,
                             c.attn_softcap,
                             sk,
@@ -1404,7 +1501,13 @@ impl CpuExec {
                     ops::rms_norm(&tmp, pan, ot, c.post_eps);
                 }
                 let xt = &mut x[t * e..(t + 1) * e];
-                ops::add(xt, ot);
+                if let (Some((m, _)), Some([_, (w, b)])) = (c.two_streams(li), &layer.routers) {
+                    let st = &mut streams[t * 2 * e..(t + 1) * 2 * e];
+                    ops::two_stream_merge(st, ot, &routes[t]);
+                    routes[t] = ops::two_stream_route(st, w, b, m.iterations, m.pre_scale, xt);
+                } else {
+                    ops::add(xt, ot);
+                }
                 let nt = &mut xn[t * e..(t + 1) * e];
                 if c.pre_norms {
                     ops::rms_norm(xt, &layer.ffn_norm, nt, c.eps);
@@ -1443,7 +1546,11 @@ impl CpuExec {
                 }
                 self.mm(&layer.down, &act_ff, &mut o, n);
             }
-            let sc = c.layer_out_scale.get(li).copied().unwrap_or(1.0);
+            let scales = match &c.canvas {
+                Some(cv) if canvas => &cv.out_scale,
+                _ => &c.layer_out_scale,
+            };
+            let sc = scales.get(li).copied().unwrap_or(1.0);
             for t in 0..n {
                 let ot = &mut o[t * e..(t + 1) * e];
                 if let Some(pfn) = &layer.post_ffw_norm {
@@ -1451,7 +1558,14 @@ impl CpuExec {
                     ops::rms_norm(&tmp, pfn, ot, c.post_eps);
                 }
                 let xt = &mut x[t * e..(t + 1) * e];
-                ops::add(xt, ot);
+                if layer.routers.is_some() {
+                    let st = &mut streams[t * 2 * e..(t + 1) * 2 * e];
+                    ops::two_stream_merge(st, ot, &routes[t]);
+                    let (a, b) = st.split_at(e);
+                    xt.iter_mut().zip(a.iter().zip(b)).for_each(|(x, (a, b))| *x = 0.5 * (a + b));
+                } else {
+                    ops::add(xt, ot);
+                }
                 if sc != 1.0 {
                     xt.iter_mut().for_each(|v| *v *= sc);
                 }
@@ -1461,7 +1575,7 @@ impl CpuExec {
                 }
             }
         }
-        Ok(x[(n - 1) * e..].to_vec())
+        x
     }
 
     /// Final norm and logits of the last hidden state `x`.
@@ -1724,6 +1838,72 @@ impl Executor for CpuExec {
         }
         self.finish(&xs[n - 1], out);
         Ok(())
+    }
+
+    fn denoise(&mut self, step: &CanvasStep, page_table: &[u32]) -> Result<CanvasGuess, EngineError> {
+        use rayon::prelude::*;
+        let mut x = self.embed_rows(step.tokens)?;
+        let Some(cv) = &self.canvas else {
+            return Err(EngineError::Unsupported("the model has no canvas".into()));
+        };
+        let (n, e, eps) = (step.tokens.len(), self.cfg.n_embd, self.cfg.eps);
+        if !step.first {
+            // What the last step expected here, through a small FFN.
+            let ff = cv.gate.n_rows();
+            let mut h = vec![0f32; n * e];
+            for (h, s) in h.chunks_exact_mut(e).zip(cv.soft.chunks_exact(e)) {
+                ops::rms_norm(s, &cv.pre_norm, h, eps);
+            }
+            let (mut gate, mut up, mut act) = (vec![0f32; n * ff], vec![0f32; n * ff], vec![0f32; n * ff]);
+            self.mm(&cv.gate, &h, &mut gate, n);
+            self.mm(&cv.up, &h, &mut up, n);
+            ops::geglu(&gate, &up, &mut act);
+            self.mm(&cv.down, &act, &mut h, n);
+            ops::add(&mut x, &h);
+        }
+        x.chunks_exact_mut(e).for_each(|r| embd_rms_norm(r, eps));
+        let x = self.layers_batched(x, step.pos, page_table, true);
+
+        let (nv, cap) = (self.cfg.n_vocab, self.cfg.logit_softcap);
+        let mut guess = CanvasGuess::default();
+        let mut soft = vec![0f32; n * e];
+        let rb = self.embd.row_bytes();
+        for (part, (x, soft)) in x.chunks(CANVAS_ROWS * e).zip(soft.chunks_mut(CANVAS_ROWS * e)).enumerate() {
+            let rows = x.len() / e;
+            let mut h = vec![0f32; rows * e];
+            for (h, x) in h.chunks_exact_mut(e).zip(x.chunks_exact(e)) {
+                ops::rms_norm(x, &self.out_norm, h, eps);
+            }
+            let mut p = vec![0f32; rows * nv];
+            self.mm(&self.output, &h, &mut p, rows);
+            let data = self.g.tensor_data(&self.embd);
+            let picks: Vec<_> = p
+                .par_chunks_mut(nv)
+                .zip(soft.par_chunks_mut(e))
+                .enumerate()
+                .map(|(r, (p, soft))| {
+                    if cap > 0.0 {
+                        p.iter_mut().for_each(|v| *v = (*v / cap).tanh() * cap);
+                    }
+                    let pick = sample_row(p, step, part * CANVAS_ROWS + r);
+                    let mut row = vec![0f32; e];
+                    for (v, &p) in p.iter().enumerate().filter(|(_, p)| **p >= SOFT_MIN) {
+                        dequantize_row(self.embd.ty, &data[v * rb..(v + 1) * rb], &mut row, e);
+                        soft.iter_mut().zip(&row).for_each(|(s, r)| *s += p * self.cfg.embd_scale * r);
+                    }
+                    pick
+                })
+                .collect();
+            for (best, drawn, entropy) in picks {
+                guess.best.push(best);
+                guess.drawn.push(drawn);
+                guess.entropy.push(entropy);
+            }
+        }
+        if let Some(cv) = &mut self.canvas {
+            cv.soft = soft;
+        }
+        Ok(guess)
     }
 
     fn forward_embd(&mut self, embd: &[f32], pos: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {

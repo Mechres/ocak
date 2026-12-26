@@ -1345,7 +1345,7 @@ impl Qwen4Mem {
             .ints("qwen4exp.attention.compress_ratios")
             .and_then(|v| v.iter().copied().find(|&r| r > 0))
             .unwrap_or(0) as u64;
-        let kv_buffer_page_bytes = ocak_vk_page_words(n_kv, hd) as u64 * 4;
+        let kv_buffer_page_bytes = crate::fit::kv_page_words(n_kv, hd) as u64 * 4;
         let mut page = n_full * kv_buffer_page_bytes;
         let mut raw_page_bytes = 0u64;
         if let Some(blocks) = 16u64.checked_div(kpool) {
@@ -1410,18 +1410,6 @@ impl Qwen4Mem {
     /// VRAM held regardless of where the routed experts live: dense weights, scratch and one staging layer.
     pub fn min_resident(&self) -> u64 {
         self.dense + self.scratch + self.expert_layer
-    }
-}
-
-/// Words of one 16-token KV page (same formula as `ocak_vk::kv_page_words`, kept here so non-Vulkan builds compile).
-fn ocak_vk_page_words(n_kv_heads: usize, head_dim: usize) -> usize {
-    #[cfg(feature = "vulkan")]
-    {
-        ocak_vk::kv_page_words(n_kv_heads, head_dim)
-    }
-    #[cfg(not(feature = "vulkan"))]
-    {
-        16 * 2 * n_kv_heads * head_dim.div_ceil(32) * 9
     }
 }
 

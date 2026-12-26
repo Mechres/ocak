@@ -39,6 +39,10 @@ jobs:
       - name: Warnings without GPU features
         run: RUSTFLAGS="-D warnings" cargo check --workspace --no-default-features
 
+      - name: Engine without GPU features
+        # On its own: in the workspace check above the server and the CLI turn the GPU features back on.
+        run: cargo check -p ocak-engine --no-default-features
+
       - name: Third-party licence list (release packages)
         run: python3 ci/third_party_licenses.py "$RUNNER_TEMP/licenses.txt"
 

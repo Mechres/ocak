@@ -160,11 +160,11 @@ fn audio_part_bytes(p: &Value) -> Result<Vec<u8>, String> {
 
 /// Decodes an audio file (WAV, MP3, FLAC, Ogg Vorbis / Opus, AAC-LC, ALAC, WebM) to 16 kHz mono samples, at most `MAX_AUDIO_SECONDS` long.
 pub(crate) fn decode_audio(bytes: &[u8]) -> Result<Vec<f32>, String> {
-    let pcm = ocak_engine::asr::decode_audio_mono_16k(bytes).map_err(|e| e.to_string())?;
+    let pcm = ocak_engine::audio::decode::decode_audio_mono_16k(bytes).map_err(|e| e.to_string())?;
     if pcm.is_empty() {
         return Err("empty audio clip".into());
     }
-    if pcm.len() > MAX_AUDIO_SECONDS * ocak_engine::audio_gemma::SAMPLE_RATE {
+    if pcm.len() > MAX_AUDIO_SECONDS * ocak_engine::audio::gemma::SAMPLE_RATE {
         return Err(format!("audio clips are limited to {MAX_AUDIO_SECONDS} s"));
     }
     Ok(pcm)

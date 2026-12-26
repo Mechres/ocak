@@ -930,17 +930,23 @@ impl<'a> Recorder<'a> {
             && head_dim.is_multiple_of(2)
             && n_heads.is_multiple_of(n_kv_heads.max(1))
             && group != 0
-            && self.prefill_build(head_dim, group).is_some()
+            && self.prefill_build(head_dim, group, u32::MAX).is_some()
     }
 
     /// The `attention_prefill` build for this head size and heads per KV head, with its query rows per workgroup: the
-    /// register-resident one made for exactly this head_dim, else a shared-memory one.
-    fn prefill_build(&self, head_dim: u32, group: u32) -> Option<(&'a PipelineBundle, u32)> {
+    /// register-resident one made for exactly this head_dim (and for `n_keys` tokens of context), else a shared-memory one.
+    fn prefill_build(&self, head_dim: u32, group: u32, n_keys: u32) -> Option<(&'a PipelineBundle, u32)> {
         let p = &self.ctx.pipelines;
         if head_dim > 256 && !attn_prefill_512_enabled() {
             return None;
         }
-        let reg = p.attention_prefill_q.iter().find(|(hd, _, rows)| *hd == head_dim && group <= *rows);
+        let fits = |b: &&'a (u32, PipelineBundle, u32)| b.0 == head_dim && group <= b.2;
+        let short = p
+            .attention_prefill_short
+            .iter()
+            .find(fits)
+            .filter(|_| n_keys <= crate::pipelines::PREFILL_SHORT_KEYS);
+        let reg = short.or_else(|| p.attention_prefill_q.iter().find(fits));
         if let Some((_, pipe, rows)) = reg {
             return Some((pipe, *rows));
         }
@@ -979,7 +985,11 @@ impl<'a> Recorder<'a> {
     ) {
         let group = n_heads / n_kv_heads.max(1);
         let shape_ok = group != 0 && n_heads.is_multiple_of(n_kv_heads) && head_dim.is_multiple_of(2);
-        let build = if shape_ok { self.prefill_build(head_dim, group) } else { None };
+        let build = if shape_ok {
+            self.prefill_build(head_dim, group, pos + batch)
+        } else {
+            None
+        };
         let Some((pipe, rows)) = build else {
             self.attention_batch(
                 q,
@@ -1248,6 +1258,7 @@ impl<'a> Recorder<'a> {
         );
         if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
             // Reusing scratch: make sure every earlier split/merge in this recording has finished.
+            self.run_held_merges();
             self.barrier();
             self.scratch_cursor = 0;
         }
@@ -1293,22 +1304,54 @@ impl<'a> Recorder<'a> {
                 1,
             ),
         }
-        self.dep_barrier();
         assert!(n_splits <= 1024, "attention_merge supports <= 1024 splits");
         let has_sinks = self.attn_sinks.is_some() as u32;
         let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
-        let pc2 = [scratch_off, off_u32(out_off), head_dim, n_splits, has_sinks];
-        self.dispatch_raw(
-            &self.ctx.pipelines.attention_merge,
-            &[scratch, out.buf, sinks_buf],
-            bytemuck::cast_slice(&pc2),
+        let merge = AttnMerge {
+            bufs: [scratch, out.buf, sinks_buf],
+            pc: [scratch_off, off_u32(out_off), head_dim, n_splits, has_sinks],
             n_heads,
-            head_dim.div_ceil(128),
-            1,
-        );
-        if let Some(bs) = kv_hadamard_v_bs(head_dim) {
+        };
+        let had = kv_hadamard_v_bs(head_dim);
+        if let (Some(held), None) = (&mut self.held_merges, had) {
+            held.push(merge);
+            return;
+        }
+        self.dep_barrier();
+        self.attention_merge(merge);
+        if let Some(bs) = had {
             self.dep_barrier();
             self.hadamard(out, out_off, None, out, out_off, n_heads * head_dim, bs, 1, true, None);
         }
+    }
+
+    fn attention_merge(&mut self, m: AttnMerge) {
+        self.dispatch_raw(
+            &self.ctx.pipelines.attention_merge,
+            &m.bufs,
+            bytemuck::cast_slice(&m.pc),
+            m.n_heads,
+            m.pc[2].div_ceil(128),
+            1,
+        );
+    }
+
+    /// Between this and `finish_attn_merges`, the split passes of several rows run side by side and their merges after
+    /// them, with one barrier instead of one per row. The rows must not read each other's output.
+    pub fn hold_attn_merges(&mut self) {
+        self.held_merges = Some(Vec::new());
+    }
+
+    pub fn finish_attn_merges(&mut self) {
+        self.run_held_merges();
+        self.held_merges = None;
+    }
+
+    fn run_held_merges(&mut self) {
+        let held = self.held_merges.as_mut().map(std::mem::take).unwrap_or_default();
+        if !held.is_empty() {
+            self.dep_barrier();
+        }
+        held.into_iter().for_each(|m| self.attention_merge(m));
     }
 }

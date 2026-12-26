@@ -12,8 +12,8 @@
 //!   27 LayerNorm blocks, GELU MLP, `post_ln`), a 4x4 average pool to 256 tokens, RMS norm times
 //!   `soft_emb_norm` and the input projection.
 
-use crate::asr::layer_norm;
 use crate::exec::EngineError;
+use crate::nn::layer_norm;
 use crate::vision::{dot, gelu_tanh, linear_rows, VisionEmbeds};
 use ocak_gguf::{GgufFile, TensorInfo};
 use rayon::prelude::*;
@@ -1089,8 +1089,8 @@ mod tests {
                 GemmaVisionEncoder::load(e.path()).unwrap_or_else(|er| panic!("{}: {er}", e.path().display()));
                 seen += 1;
             }
-            if crate::audio_gemma::GemmaAudioEncoder::kind_of(&g).is_some() {
-                crate::audio_gemma::GemmaAudioEncoder::from_gguf(Arc::clone(&g))
+            if crate::audio::gemma::GemmaAudioEncoder::kind_of(&g).is_some() {
+                crate::audio::gemma::GemmaAudioEncoder::from_gguf(Arc::clone(&g))
                     .unwrap_or_else(|er| panic!("{}: {er}", e.path().display()));
                 seen += 1;
             }

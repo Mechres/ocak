@@ -1,0 +1,38 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Residual with learned scales, then the RMS norm of the next block (ZAYA1):
+//   x = u * c * w[0..n] + x * w[n..2n] + w[2n..3n]  (with `add`; c = the row's c[] with `weighted`, else 1)
+//   o = x * rsqrt(mean(x^2) + eps) * w[3n..4n]
+// `add` 2: x counts as 0 before. Workgroup y = row: rows of n floats back to back. The reduction is the one of add_rms_norm.comp.
+layout(local_size_x = 512) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer U { float u[]; };
+layout(set = 0, binding = 2) readonly buffer W { float w[]; };
+layout(set = 0, binding = 3) readonly buffer C { float c[]; };
+layout(set = 0, binding = 4) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; float eps; uint add; uint weighted; uint row0; uint out0; } pc;
+shared float sm[16];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = pc.row0 + gl_WorkGroupID.y;
+    uint xo = row * pc.n;
+    uint oo = (pc.out0 + gl_WorkGroupID.y) * pc.n;
+    float cw = pc.weighted != 0u ? c[row] : 1.0;
+    float acc = 0.0;
+    for (uint i = tid; i < pc.n; i += 512u) {
+        float v = x[xo + i];
+        if (pc.add != 0u) {
+            v = (pc.add == 1u ? v * w[pc.n + i] : 0.0) + w[2u * pc.n + i];
+            if (cw != 0.0) v += u[xo + i] * cw * w[i];
+            x[xo + i] = v;
+        }
+        acc += v * v;
+    }
+    float s32 = subgroupClusteredAdd(acc, 32u);
+    if ((tid & 31u) == 0u) sm[tid >> 5] = s32;
+    barrier();
+    float tot = 0.0;
+    for (uint j = 0u; j < 16u; j++) tot += sm[j];
+    float scale = inversesqrt(tot / float(pc.n) + pc.eps);
+    for (uint i = tid; i < pc.n; i += 512u) o[oo + i] = x[xo + i] * scale * w[3u * pc.n + i];
+}

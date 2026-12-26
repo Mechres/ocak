@@ -1,3 +1,5 @@
+use crate::exec::NO_TOKEN;
+
 #[derive(Debug, Clone)]
 pub struct SamplerParams {
     pub temperature: f32,
@@ -45,6 +47,14 @@ pub struct Sampler {
     penalty_buf: Vec<u32>,
 }
 
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E3779B97F4A7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
 impl Sampler {
     pub fn new(p: SamplerParams) -> Self {
         // seed 0 = random, unless OCAK_SEED fixes it (reproducible sampled runs for testing).
@@ -76,13 +86,13 @@ impl Sampler {
         &self.p
     }
 
+    /// The state of the random numbers to come.
+    pub(crate) fn state(&self) -> u64 {
+        self.state
+    }
+
     fn next_u64(&mut self) -> u64 {
-        // splitmix64
-        self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-        z ^ (z >> 31)
+        splitmix64(&mut self.state)
     }
 
     fn next_f32(&mut self) -> f32 {
@@ -98,6 +108,9 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, logits: &mut [f32]) -> u32 {
+        if all_nan(logits) {
+            return NO_TOKEN;
+        }
         let mut p = self.p.clone();
         if !p.repeat_penalty.is_finite() || p.repeat_penalty <= 0.0 {
             p.repeat_penalty = 1.0;
@@ -291,6 +304,9 @@ impl Sampler {
     /// when `accepted` is true `token == draft_tok`; when false `token` is drawn from the exact residual
     /// `norm(max(0, P - Q))` so the marginal output distribution is identical to `sample(logits)`.
     pub fn verify_draft(&mut self, logits: &mut [f32], draft_tok: u32, draft_dist: &[(u32, f32)]) -> (u32, bool) {
+        if all_nan(logits) {
+            return (NO_TOKEN, false);
+        }
         if !self.p.temperature.is_finite() || self.p.temperature <= 0.0 || draft_dist.is_empty() {
             let tok = self.sample(logits);
             return (tok, tok == draft_tok);
@@ -472,6 +488,11 @@ impl Sampler {
     }
 }
 
+/// Whether NaN is why no logit is usable (a grammar mask adds `-inf` only).
+pub(crate) fn all_nan(logits: &[f32]) -> bool {
+    !logits.iter().any(|v| v.is_finite()) && logits.iter().any(|v| v.is_nan())
+}
+
 /// Maximum finite value in `logits` (or `-inf` when none is finite). Uses AVX2 when available.
 fn max_finite_f32(logits: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
@@ -490,7 +511,7 @@ fn max_finite_f32(logits: &[f32]) -> f32 {
 }
 
 /// First index attaining the maximum non-NaN value (or 0 when all values are `-inf`/NaN).
-fn argmax_f32(logits: &[f32]) -> u32 {
+pub(crate) fn argmax_f32(logits: &[f32]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && logits.len() >= 32 {
         let mx = unsafe { max_raw_avx2(logits) };
@@ -874,6 +895,21 @@ mod tests {
         let mut s = Sampler::new(p);
         s.accept(0);
         assert_eq!(s.sample(&mut [1.0, 5.0, f32::NAN]), 1);
+    }
+
+    #[test]
+    fn nan_logits_give_no_token() {
+        let (nan, masked) = (f32::NAN, f32::NEG_INFINITY);
+        for temperature in [0.0, 0.8] {
+            let mut s = Sampler::new(SamplerParams {
+                temperature,
+                ..Default::default()
+            });
+            assert_eq!(s.sample(&mut [nan; 40]), NO_TOKEN);
+            assert_eq!(s.sample(&mut [masked, nan, masked]), NO_TOKEN);
+            assert_eq!(s.sample(&mut [masked; 3]), 0, "a mask that allows nothing is no NaN");
+            assert_eq!(s.verify_draft(&mut [nan; 3], 0, &[(0, 1.0)]), (NO_TOKEN, false));
+        }
     }
 }
 

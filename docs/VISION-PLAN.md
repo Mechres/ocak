@@ -5,7 +5,7 @@ in the batching slots and with prompt-lookup speculation).
 
 ## What already exists (reuse)
 
-- `asr.rs` is the template: an `mmproj` GGUF is loaded by an encoder, the encoder output (`Vec<Vec<f32>>`, one
+- `audio/qwen3.rs` is the template: an `mmproj` GGUF is loaded by an encoder, the encoder output (`Vec<Vec<f32>>`, one
   `[n_embd]` per position) is fed to the decoder through `Executor::forward_embd` between prefix and suffix tokens
   (`NativeEngine::generate_multimodal_greedy`). Both Vulkan and HIP executors implement `forward_embd`.
 - `qwen3vl` is already a supported decoder architecture (ASR uses it), `catalog.rs` already flags `mmproj-*` files,

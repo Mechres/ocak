@@ -2,7 +2,7 @@
 //! convolutions and the output projections run on the CPU (well under a GFLOP per 30 s segment); the conformer blocks run
 //! on the GPU. Numerically the same pipeline as `GemmaAudioEncoder` (checked against it in the tests).
 
-use crate::audio_gemma::{rel_pos_table, GemmaAudioEncoder, GemmaAudioKind, EPS, MAX_PAST, SEGMENT_SAMPLES, SOFTCAP};
+use crate::audio::gemma::{rel_pos_table, GemmaAudioEncoder, GemmaAudioKind, EPS, MAX_PAST, SEGMENT_SAMPLES, SOFTCAP};
 use crate::exec::EngineError;
 use crate::vision::VisionEmbeds;
 use crate::vision_gemma_vk::{be, up_lin, up_vec, GemmaVkEncoder, VLin};

@@ -14,6 +14,18 @@ pub(crate) fn table_in_host(cfg: &ModelConfig, t: &TensorInfo) -> bool {
     gathered_only && t.n_bytes >= (64 << 20) && std::env::var("OCAK_EMBD_VRAM").is_err()
 }
 
+/// Words of one 16-token KV page (same formula as `ocak_vk::kv_page_words`, kept here so non-Vulkan builds compile).
+pub(crate) fn kv_page_words(n_kv_heads: usize, head_dim: usize) -> usize {
+    #[cfg(feature = "vulkan")]
+    {
+        ocak_vk::kv_page_words(n_kv_heads, head_dim)
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        16 * 2 * n_kv_heads * head_dim.div_ceil(32) * 9
+    }
+}
+
 /// What a dense model needs in VRAM on `VkExec`, which moves its last layers to host memory when that is too much.
 pub(crate) struct DenseLayout {
     /// Weights outside the layers, less the tables in host memory.
@@ -88,7 +100,7 @@ impl DenseLayout {
                         Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
                         _ => n_pages,
                     };
-                    (pages * ocak_vk::kv_page_words(nkv, hd)) as u64 * 4
+                    (pages * kv_page_words(nkv, hd)) as u64 * 4
                 })
                 .sum()
         };
@@ -133,16 +145,17 @@ impl DenseLayout {
         const SYNC: f64 = 150e-6;
         let ffn: u64 = self.ffn.iter().sum();
         let over = (self.fixed + reserve + self.layers.iter().sum::<u64>()).saturating_sub(free);
-        if over == 0 || ffn == 0 || self.ffn.contains(&0) || !n_ff.is_multiple_of(STEP) {
+        if over == 0 || ffn == 0 || self.ffn.contains(&0) {
             return None;
         }
+        // What does not divide by the step stays in VRAM.
         let steps = n_ff / STEP;
-        let host = (over * steps as u64).div_ceil(ffn) as usize;
+        let host = (over * n_ff as u64).div_ceil(ffn * STEP as u64) as usize;
         if host >= steps {
             return None; // not enough even with every FFN in host memory
         }
         // One layer, in seconds; `b` is one step's weights.
-        let b = ffn as f64 / (self.ffn.len() * steps) as f64;
+        let b = (ffn * STEP as u64) as f64 / (self.ffn.len() * n_ff) as f64;
         let (cpu, pcie) = (b / rates.cpu, b / rates.pcie);
         let own = (steps - host) as f64 * b / VRAM_RATE;
         // The GPU takes what it can read while the CPU works on the rest.
@@ -304,8 +317,11 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     let mut notes = Vec::new();
     // These executors place routed experts themselves: VRAM as far as it goes, the rest in host memory behind a VRAM
     // cache of hot experts.
-    let streamed =
-        matches!(backend, BackendKind::Vulkan) && (cfg.arch == "qwen4exp" || cfg.arch == "nemochonk" || cfg.arch.starts_with("nemotron_h"));
+    let streamed = matches!(backend, BackendKind::Vulkan)
+        && (cfg.arch == "qwen4exp"
+            || cfg.arch == "nemochonk"
+            || cfg.arch.starts_with("nemotron_h")
+            || crate::delta_mla_exec::is_delta_mla(&cfg.arch));
     // Where `VkExec` puts a dense model's layers.
     let dense = (matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() && !cfg.spec().custom_exec)
         .then(|| DenseLayout::new(g, &cfg, plan.swa_plan.as_ref(), plan.n_pages));

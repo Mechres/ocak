@@ -203,15 +203,22 @@ impl GpuDevice {
     }
 }
 
+/// Memory the GPU driver keeps for reuse after a model is unloaded (`GPUReclaim`, recent kernels) counts as available:
+/// the next model's host buffers come out of it, and the kernel takes it back under pressure. `MemAvailable` leaves it out.
 pub fn parse_meminfo(text: &str) -> HostMemory {
     let mut m = HostMemory::default();
+    let mut gpu_pool = 0u64;
     for line in text.lines() {
         let mut it = line.split_whitespace();
         match (it.next(), it.next().and_then(|v| v.parse::<u64>().ok())) {
             (Some("MemTotal:"), Some(kb)) => m.total_bytes = kb.saturating_mul(1024),
             (Some("MemAvailable:"), Some(kb)) => m.available_bytes = kb.saturating_mul(1024),
+            (Some("GPUReclaim:"), Some(kb)) => gpu_pool = kb.saturating_mul(1024),
             _ => {}
         }
+    }
+    if m.available_bytes > 0 {
+        m.available_bytes = m.available_bytes.saturating_add(gpu_pool).min(m.total_bytes.max(m.available_bytes));
     }
     m
 }
@@ -310,6 +317,8 @@ mod tests {
         let m = parse_meminfo("MemTotal:       1000 kB\nMemFree: 5 kB\nMemAvailable:    400 kB\n");
         assert_eq!(m.total_bytes, 1000 * 1024);
         assert_eq!(m.available_bytes, 400 * 1024);
+        let pool = |kb: u64| parse_meminfo(&format!("MemTotal: 1000 kB\nMemAvailable: 400 kB\nGPUReclaim: {kb} kB\n")).available_bytes;
+        assert_eq!((pool(300), pool(5000)), (700 * 1024, 1000 * 1024));
     }
 
     #[test]

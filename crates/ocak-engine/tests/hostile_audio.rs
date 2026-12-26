@@ -1,5 +1,5 @@
 //! Damaged audio uploads must end in an error (or in some sound), never in a crash, a panic or an endless loop.
-use ocak_engine::asr::decode_audio_mono_16k_hinted;
+use ocak_engine::audio::decode::decode_audio_mono_16k_hinted;
 
 fn wav() -> Vec<u8> {
     let data: Vec<u8> = (0..8000i32).flat_map(|i| (((i * 37) % 2000 - 1000) as i16).to_le_bytes()).collect();

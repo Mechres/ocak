@@ -1,0 +1,64 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// GigaChat 4's gated RMS norm, one row per workgroup y:
+//   v = rms_norm(x) * w,  out = mul * v * 2 * sigmoid(down * silu(up * v))    (rank-16 gate)
+// `add`: the result is added to `out`. x and out may be the same buffer.
+#define RANK 16u
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };   // [row][x_stride]
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };   // [n]
+layout(set = 0, binding = 2) readonly buffer U { float up[]; };  // [RANK][n]
+layout(set = 0, binding = 3) readonly buffer D { float dn[]; };  // [n][RANK]
+layout(set = 0, binding = 4) buffer O { float o[]; };            // [row][o_stride]
+layout(push_constant) uniform PC {
+    uint n;
+    uint x_stride;
+    uint o_stride;
+    uint row0;  // first row of x
+    uint add;
+    float eps;
+    float mul;
+} pc;
+shared float part[8][RANK + 1u];
+shared float h[RANK];
+shared float s_scale;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint xb = (pc.row0 + row) * pc.x_stride, ob = row * pc.o_stride;
+    float acc[RANK + 1u];
+    for (uint r = 0u; r <= RANK; r++) acc[r] = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float xv = x[xb + i], v = xv * w[i];
+        for (uint r = 0u; r < RANK; r++) acc[r] += up[r * pc.n + i] * v;
+        acc[RANK] += xv * xv;
+    }
+    for (uint r = 0u; r <= RANK; r++) {
+        float v = subgroupClusteredAdd(acc[r], 32u);
+        if ((tid & 31u) == 0u) part[tid >> 5][r] = v;
+    }
+    barrier();
+    if (tid == 0u) {
+        float sq = 0.0;
+        for (uint j = 0u; j < 8u; j++) sq += part[j][RANK];
+        s_scale = inversesqrt(sq / float(pc.n) + pc.eps);
+    }
+    if (tid >= 16u && tid < 16u + RANK) {
+        float v = 0.0;
+        for (uint j = 0u; j < 8u; j++) v += part[j][tid - 16u];
+        h[tid - 16u] = v;
+    }
+    barrier();
+    float scale = s_scale;
+    float g[RANK];
+    for (uint r = 0u; r < RANK; r++) {
+        float v = h[r] * scale;
+        g[r] = v / (1.0 + exp(-v));
+    }
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float s = 0.0;
+        for (uint r = 0u; r < RANK; r++) s += dn[i * RANK + r] * g[r];
+        float v = x[xb + i] * scale * w[i] * pc.mul * 2.0 / (1.0 + exp(-s));
+        o[ob + i] = pc.add != 0u ? o[ob + i] + v : v;
+    }
+}

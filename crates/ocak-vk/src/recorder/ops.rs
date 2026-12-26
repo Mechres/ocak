@@ -1334,6 +1334,100 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// SenseNova Loop's two residual streams (see `two_streams.comp`): what `flags` (`TWO_STREAMS_*`) says, for `batch`
+    /// rows of width `n`. `router` is the (weight, bias) of the next block's router.
+    #[allow(clippy::too_many_arguments)]
+    pub fn two_streams(
+        &mut self,
+        streams: &Buffer,
+        x: &Buffer,
+        out: &Buffer,
+        coef: &Buffer,
+        router: Option<(&Buffer, &Buffer)>,
+        n: u32,
+        flags: u32,
+        iterations: u32,
+        pre_scale: f32,
+        batch: u32,
+    ) {
+        let (w, b) = router.unwrap_or((out, out));
+        self.dispatch_raw(
+            &self.ctx.pipelines.two_streams,
+            &[streams.buf, x.buf, out.buf, coef.buf, w.buf, b.buf],
+            bytemuck::cast_slice(&[n, flags, iterations, pre_scale.to_bits()]),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// Raon-1's four residual streams (see `helmert_streams.comp`); `flags` as in `two_streams`. `router` is the weight
+    /// and the 17 bias + 4 scale values of the next block's router.
+    #[allow(clippy::too_many_arguments)]
+    pub fn helmert_streams(
+        &mut self,
+        streams: &Buffer,
+        x: &Buffer,
+        out: &Buffer,
+        coef: &Buffer,
+        router: Option<(&Buffer, &Buffer)>,
+        n: u32,
+        flags: u32,
+        eps: f32,
+        magnitude: f32,
+        batch: u32,
+    ) {
+        let (w, b) = router.unwrap_or((out, out));
+        self.dispatch_raw(
+            &self.ctx.pipelines.helmert_streams,
+            &[streams.buf, x.buf, out.buf, coef.buf, w.buf, b.buf],
+            bytemuck::cast_slice(&[n, flags, eps.to_bits(), magnitude.to_bits()]),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// GigaChat 4's gated RMS norm (`gated_norm.comp`) of `batch` rows of `x` from `row0` on, each the first `n` of
+    /// `stride` values. `norm` is the weight, the gate's up `[16][n]` and down `[n][16]` matrix. `add`: add the result to
+    /// `out` instead of storing it. Rows of `out` have the stride of `x`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_norm(
+        &mut self,
+        x: &Buffer,
+        [w, up, down]: [&Buffer; 3],
+        out: &Buffer,
+        (n, stride): (u32, u32),
+        row0: u32,
+        add: bool,
+        eps: f32,
+        mul: f32,
+        batch: u32,
+    ) {
+        self.dispatch_raw(
+            &self.ctx.pipelines.gated_norm,
+            &[x.buf, w.buf, up.buf, down.buf, out.buf],
+            bytemuck::cast_slice(&[n, stride, stride, row0, add as u32, eps.to_bits(), mul.to_bits()]),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// `out = act(gate, up)` over `n` values: SiTU with the bounds `a` and `lin`, or, for `lin == 0`, SwiGLU of inputs
+    /// clamped to `a` (`glu_limited.comp`).
+    pub fn glu_limited(&mut self, gate: &Buffer, up: &Buffer, out: &Buffer, n: u32, a: f32, lin: f32) {
+        let groups = n.div_ceil(256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.glu_limited,
+            &[gate.buf, up.buf, out.buf],
+            bytemuck::cast_slice(&[n, a.to_bits(), lin.to_bits()]),
+            groups.min(65535),
+            groups.div_ceil(65535),
+            1,
+        );
+    }
+
     /// `mixed[d] = mean_s xn[s][d] * sigmoid(gate[s][d])` over `hc` streams of `n` values.
     pub fn hc_gate_mix(&mut self, xn: &Buffer, gate: &Buffer, mixed: &Buffer, n: u32, hc: u32) {
         self.hc_gate_mix_batch(xn, gate, mixed, n, hc, 1);
@@ -1766,6 +1860,22 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Attention of one query row `q` (`[d]`) over the first `n` rows of `k` / `v`, without positions or mask (see
+    /// `attention_one.comp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_one(&mut self, q: &Buffer, k: &Buffer, v: &Buffer, out: &Buffer, n: u32, d: u32, head_dim: u32, scale: f32) {
+        assert!(head_dim <= 64 && head_dim.is_multiple_of(4) && (1..=2048).contains(&n) && d.is_multiple_of(head_dim));
+        let pc = [n, d, head_dim, scale.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.attention_one,
+            &[q.buf, k.buf, v.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            d / head_dim,
+            1,
+            1,
+        );
+    }
+
     /// GLU over `gl` (`n` rows of `2 * d`) followed by a causal depthwise convolution with `taps` taps per channel
     /// (`w`: `[d][taps]`), see `glu_dwconv.comp`.
     pub fn glu_dwconv(&mut self, gl: &Buffer, w: &Buffer, out: &Buffer, n: u32, d: u32, taps: u32) {
@@ -1783,6 +1893,319 @@ impl<'a> Recorder<'a> {
 
     pub fn bias_act(&mut self, y: &Buffer, y_off: u64, bias: &Buffer, n: u32, m: u32, gelu: bool) {
         self.bias_act_mode(y, y_off, bias, n, m, gelu as u32);
+    }
+
+    /// Conformer convolution over a GLU's input `gl` (`[n][2d]`): depthwise kernel `w` (`[d][taps]`, centred), bias, SiLU.
+    pub fn conformer_conv(&mut self, gl: &Buffer, w: &Buffer, bias: &Buffer, out: &Buffer, n: u32, d: u32, taps: u32) {
+        let pc = [n, d, taps];
+        let (gx, gy) = groups_1d(n * d, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.conformer_conv,
+            &[gl.buf, w.buf, bias.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
+            1,
+        );
+    }
+
+    /// A 3x3 convolution with stride 2 and padding 1 over `x` = `[h][w][c_in]`: depthwise, or `c_in` 1 for all `ch` outputs.
+    /// `act` (1 ReLU, 2 SiLU, 0 none) with the bias `bin` applies to the input. `k` = `[ch][3][3]`, `b` the output bias.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_s2(
+        &mut self,
+        x: &Buffer,
+        bin: &Buffer,
+        out: &Buffer,
+        k: &Buffer,
+        b: &Buffer,
+        h: u32,
+        w: u32,
+        ch: u32,
+        c_in: u32,
+        act: u32,
+    ) {
+        let pc = [h, w, ch, c_in, act];
+        let (gx, gy) = groups_1d(h.div_ceil(2) * w.div_ceil(2) * ch, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.conv2d_s2,
+            &[x.buf, bin.buf, out.buf, k.buf, b.buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
+            1,
+        );
+    }
+
+    /// `act(x + bin)` of `[h][w][ch]`, stored as `[h][ch][w]`.
+    pub fn conv2d_flat(&mut self, x: &Buffer, bin: &Buffer, out: &Buffer, h: u32, w: u32, ch: u32, act: u32) {
+        let pc = [h, w, ch, ch, act];
+        let (gx, gy) = groups_1d(h * w * ch, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.conv2d_flat,
+            &[x.buf, bin.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
+            1,
+        );
+    }
+
+    /// RMSNorm of the heads of `rows` rows, then rotary positions `pos..` unless `theta` is 0, in place. Row `r` has
+    /// `heads` heads from `x_off + r * stride` on; `w[w_off..]` is the norm's weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_norm_rope(
+        &mut self,
+        x: &Buffer,
+        x_off: u64,
+        stride: u32,
+        rows: u32,
+        heads: u32,
+        head_dim: u32,
+        w: &Buffer,
+        w_off: u32,
+        eps: f32,
+        theta: f32,
+        pos: u32,
+    ) {
+        assert!(head_dim.is_multiple_of(2));
+        let pc = [off_u32(x_off), stride, head_dim, w_off, eps.to_bits(), theta.to_bits(), pos];
+        self.dispatch_raw(
+            &self.ctx.pipelines.qk_norm_rope,
+            &[x.buf, w.buf],
+            bytemuck::cast_slice(&pc),
+            heads,
+            rows,
+            1,
+        );
+    }
+
+    /// `embed` of the token that `ids[idx]` holds (a valid one), written by an earlier dispatch.
+    pub fn embed_id(&mut self, ty: WType, table: &Buffer, ids: &Buffer, idx: u32, out: &Buffer, out_off: u64, k: u32) {
+        let pc = [ty.ggml().id(), idx, off_u32(out_off), k, ty.row_bytes(k), 1];
+        self.dispatch_raw(
+            &self.ctx.pipelines.embed,
+            &[table.buf, out.buf, self.ctx.iq_buf, ids.buf],
+            bytemuck::cast_slice(&pc),
+            k.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// Best token, drawn token, entropy and likely tokens of the canvas rows `row0..row0 + rows`, whose logits are at the
+    /// start of `logits` (canvas_sample.comp). `res`: 4 values per canvas row, `list`: `2 * CANVAS_LIST` per row here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canvas_sample(&mut self, [logits, res, list]: [&Buffer; 3], n_vocab: u32, temp: f32, seed: u32, row0: u32, rows: u32) {
+        assert!(list.size() >= rows as u64 * 8 * CANVAS_LIST as u64 && res.size() >= 16 * (row0 + rows) as u64);
+        let pc = [n_vocab, (1.0 / temp).to_bits(), seed, row0];
+        self.dispatch_raw(
+            &self.ctx.pipelines.canvas_sample,
+            &[logits.buf, res.buf, list.buf],
+            bytemuck::cast_slice(&pc),
+            rows,
+            1,
+            1,
+        );
+    }
+
+    /// The mean embedding (times `scale`) of the tokens `canvas_sample` listed for `rows` rows, into the rows
+    /// `row0..row0 + rows` of `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_soft(&mut self, ty: WType, [table, list, res, out]: [&Buffer; 4], k: u32, scale: f32, row0: u32, rows: u32) {
+        let pc = [ty.ggml().id(), row0, k, ty.row_bytes(k), scale.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.embed_soft,
+            &[table.buf, out.buf, self.ctx.iq_buf, list.buf, res.buf],
+            bytemuck::cast_slice(&pc),
+            k.div_ceil(256),
+            rows,
+            1,
+        );
+    }
+
+    /// Queries, keys and values of compressed convolutional attention for the rows `row0..row0 + n` of one sequence
+    /// (cca_mix.comp); `kv_base`: where the k and the v rows start in `x` and `out`, `canvas`: mask rows after the first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cca_mix(
+        &mut self,
+        [x, state, w, out]: [&Buffer; 4],
+        [heads, head_dim, n_rot]: [u32; 3],
+        theta: f32,
+        kv_base: [u32; 2],
+        row0: u32,
+        pos: u32,
+        canvas: u32,
+        n: u32,
+    ) {
+        assert!(head_dim <= 256);
+        let pc = [
+            heads,
+            head_dim,
+            n_rot,
+            theta.to_bits(),
+            kv_base[0],
+            kv_base[1],
+            row0,
+            pos,
+            n,
+            canvas,
+        ];
+        self.dispatch_raw(
+            &self.ctx.pipelines.cca_mix,
+            &[x.buf, state.buf, w.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            heads + 4,
+            n.div_ceil(8),
+            1,
+        );
+    }
+
+    /// The state after `n` tokens whose raw rows are in `x`; `snap` keeps what is needed to go back to one of them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cca_state(
+        &mut self,
+        x: &Buffer,
+        state: &Buffer,
+        snap: Option<&Buffer>,
+        [heads, head_dim]: [u32; 2],
+        kv_base: [u32; 2],
+        row0: u32,
+        n: u32,
+        canvas: u32,
+    ) {
+        let pc = [heads, head_dim, kv_base[0], kv_base[1], row0, n, canvas, snap.is_some() as u32];
+        self.dispatch_raw(
+            &self.ctx.pipelines.cca_state,
+            &[x.buf, state.buf, snap.unwrap_or(x).buf],
+            bytemuck::cast_slice(&pc),
+            ((heads + 4) * head_dim).div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// The expert of every row of router logits (`stride` values each) and the weight of its output, 0 for none
+    /// (zaya_route.comp).
+    pub fn zaya_route(&mut self, [logits, bias, ids, ws]: [&Buffer; 4], n_exp: u32, stride: u32, rows: u32) {
+        assert!(n_exp < stride);
+        let pc = [n_exp, stride, rows];
+        self.dispatch_raw(
+            &self.ctx.pipelines.zaya_route,
+            &[logits.buf, bias.buf, ids.buf, ws.buf],
+            bytemuck::cast_slice(&pc),
+            rows.div_ceil(64),
+            1,
+            1,
+        );
+    }
+
+    /// `x = u * weight * w0 + x * w1 + w2` (without `u`: only the norm), then `out = rmsnorm(x) * w3`, with the four
+    /// vectors back to back in `w` and one weight per row (`None`: 1), for the rows `row0..row0 + rows`. `fresh`: `x`
+    /// counts as 0 before.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scaled_residual_norm(
+        &mut self,
+        x: &Buffer,
+        u: Option<&Buffer>,
+        weights: Option<&Buffer>,
+        w: &Buffer,
+        out: &Buffer,
+        n: u32,
+        eps: f32,
+        fresh: bool,
+        [row0, out0, rows]: [u32; 3],
+    ) {
+        let pc = [
+            n,
+            eps.to_bits(),
+            if fresh { 2 } else { u.is_some() as u32 },
+            weights.is_some() as u32,
+            row0,
+            out0,
+        ];
+        self.dispatch_raw(
+            &self.ctx.pipelines.scaled_residual_norm,
+            &[x.buf, u.unwrap_or(w).buf, w.buf, weights.unwrap_or(w).buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            rows,
+            1,
+        );
+    }
+
+    /// `geglu_split` with a SiLU gate.
+    pub fn swiglu_split(&mut self, gu: &Buffer, out: &Buffer, rows: u32, ff: u32) {
+        let pc = [rows, ff];
+        self.dispatch_raw(
+            &self.ctx.pipelines.swiglu_split,
+            &[gu.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            (rows * ff).div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// `attention_one` for heads of up to 128 channels and grouped keys / values: `k` / `v` rows have `kd` channels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_one_wide(
+        &mut self,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        out: &Buffer,
+        n: u32,
+        d: u32,
+        kd: u32,
+        head_dim: u32,
+        scale: f32,
+    ) {
+        assert!(head_dim <= 128 && head_dim.is_multiple_of(4) && (1..=2048).contains(&n));
+        assert!(d.is_multiple_of(kd) && kd.is_multiple_of(head_dim));
+        let pc = [n, d, head_dim, scale.to_bits(), kd];
+        self.dispatch_raw(
+            &self.ctx.pipelines.attention_one_wide,
+            &[q.buf, k.buf, v.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            d / head_dim,
+            1,
+            1,
+        );
+    }
+
+    /// Head widths of `attention_bidir_wide` / `attention_rel`.
+    pub const WIDE_HEADS: [u32; 3] = [96, 128, 160];
+    pub const REL_HEADS: [u32; 1] = [128];
+
+    /// Bidirectional attention over fused qkv rows `[n][q | k | v]` for heads of 96, 128 or 160 channels.
+    pub fn attention_bidir_wide(&mut self, qkv: &Buffer, out: &Buffer, n: u32, heads: u32, head_dim: u32, scale: f32) {
+        if head_dim == 96 {
+            return self.attention_bidir(qkv, out, n, heads, head_dim, heads * head_dim, scale);
+        }
+        let pipe = match head_dim {
+            128 => &self.ctx.pipelines.attention_bidir_128,
+            160 => &self.ctx.pipelines.attention_bidir_160,
+            _ => panic!("attention_bidir_wide: unsupported head_dim {head_dim}"),
+        };
+        let pc = [n, heads * head_dim, scale.to_bits()];
+        self.dispatch_raw(pipe, &[qkv.buf, out.buf], bytemuck::cast_slice(&pc), heads, n.div_ceil(16), 1);
+    }
+
+    /// The same with relative positions: `p` = projected positions `n - 1` down to `1 - n` (`[2n - 1][d]`), `uv` =
+    /// `[content bias | position bias]`. Heads of 128 channels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_rel(&mut self, qkv: &Buffer, p: &Buffer, uv: &Buffer, out: &Buffer, n: u32, heads: u32, head_dim: u32, scale: f32) {
+        assert!(Self::REL_HEADS.contains(&head_dim));
+        let pc = [n, heads * head_dim, scale.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.attention_rel_128,
+            &[qkv.buf, out.buf, p.buf, uv.buf],
+            bytemuck::cast_slice(&pc),
+            heads,
+            n.div_ceil(16),
+            1,
+        );
     }
     /// `bias_act` with the activation by number: 0 none, 1 tanh GELU, 2 erf GELU.
     pub fn bias_act_mode(&mut self, y: &Buffer, y_off: u64, bias: &Buffer, n: u32, m: u32, act: u32) {
@@ -2159,6 +2582,30 @@ impl<'a> Recorder<'a> {
         self.dispatch_raw(
             &self.ctx.pipelines.gdp_step_kh,
             &[qkv.buf, alpha.buf, beta.buf, dt_bias.buf, ssm_a.buf, state.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            (n_heads * v_dim).div_ceil(32),
+            1,
+            1,
+        );
+    }
+
+    /// `gdp_step` for Raon-1: one step, a decay per key dimension from `alpha` and `dt_bias` (`[n_heads][d_state]`) down to
+    /// `exp(lower)`, and a write gate of its own (`rda`). `qkv` rows hold q, k `[n_heads][d_state]`, v `[n_heads][v_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_step_vector_decay(
+        &mut self,
+        [qkv, alpha, beta, dt_bias, ssm_a, state, out, rda]: [&Buffer; 8],
+        [n_heads, d_state, v_dim]: [u32; 3],
+        eps: f32,
+        lower: f32,
+        row0: u32,
+        batch: u32,
+    ) {
+        assert!(d_state <= 128 && v_dim.is_multiple_of(32), "gdp_step sizes");
+        let pc = [n_heads, d_state, v_dim, 1, eps.to_bits(), lower.to_bits(), batch, row0];
+        self.dispatch_raw(
+            &self.ctx.pipelines.gdp_step_vd,
+            &[qkv.buf, alpha.buf, beta.buf, dt_bias.buf, ssm_a.buf, state.buf, out.buf, rda.buf],
             bytemuck::cast_slice(&pc),
             (n_heads * v_dim).div_ceil(32),
             1,

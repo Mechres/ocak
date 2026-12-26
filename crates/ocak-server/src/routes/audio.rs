@@ -1,10 +1,11 @@
-//! Audio transcription (native Qwen3-ASR, or a llama-server bridge).
+//! Audio transcription (native Whisper and Qwen3-ASR, or a llama-server bridge).
 use crate::*;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use ocak_engine::audio::asr::{AsrSegment, Transcript};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -107,28 +108,77 @@ fn multipart_file(body: &[u8]) -> Option<(std::ops::Range<usize>, Option<String>
     first_file
 }
 
+/// `HH:MM:SS,mmm` (SRT) or `HH:MM:SS.mmm` (WebVTT).
+fn clock(s: f32, sep: char) -> String {
+    let ms = (s.max(0.0) as f64 * 1000.0).round() as u64;
+    let (h, m, s) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+    format!("{h:02}:{m:02}:{s:02}{sep}{:03}", ms % 1000)
+}
+
+/// The transcript in one of OpenAI's response formats.
+fn transcript_response(t: &Transcript, format: &str) -> Response {
+    let plain = |ct: &'static str, body: String| ([(axum::http::header::CONTENT_TYPE, ct)], body).into_response();
+    match format {
+        "text" => plain("text/plain; charset=utf-8", format!("{}\n", t.text)),
+        "srt" => {
+            let cue = |(i, s): (usize, &AsrSegment)| {
+                let n = i + 1;
+                format!("{n}\n{} --> {}\n{}\n\n", clock(s.start, ','), clock(s.end, ','), s.text)
+            };
+            plain("text/plain; charset=utf-8", t.segments.iter().enumerate().map(cue).collect())
+        }
+        "vtt" => {
+            let cue = |s: &AsrSegment| format!("{} --> {}\n{}\n\n", clock(s.start, '.'), clock(s.end, '.'), s.text);
+            let cues: String = t.segments.iter().map(cue).collect();
+            plain("text/vtt; charset=utf-8", format!("WEBVTT\n\n{cues}"))
+        }
+        "verbose_json" => {
+            let segs: Vec<_> = t
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(i, s)| json!({ "id": i, "start": s.start, "end": s.end, "text": s.text }))
+                .collect();
+            Json(json!({
+                "task": "transcribe", "language": t.language, "duration": t.duration, "text": t.text, "segments": segs,
+            }))
+            .into_response()
+        }
+        _ => Json(json!({ "text": t.text, "language": t.language })).into_response(),
+    }
+}
+
 pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
-    // The multipart `model` field picks the model; otherwise any ASR model in the catalog.
+    // The multipart `model` field picks the model; otherwise any speech model in the catalog. OpenAI's own names
+    // (`whisper-1`, `gpt-4o-transcribe`) mean "the speech model" too.
     let requested = multipart_field(&body, "model");
-    let entry = requested
-        .as_deref()
-        .and_then(|m| st.find_model(m))
-        .or_else(|| st.find_model("Qwen3-ASR-1.7B"))
-        .or_else(|| {
-            st.catalog()
-                .iter()
-                .find(|e| !e.is_mmproj && e.id.to_ascii_lowercase().contains("asr"))
-                .cloned()
-        });
+    let any_whisper = requested.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains("whisper"));
+    let entry = requested.as_deref().and_then(|m| st.find_model(m)).or_else(|| {
+        let catalog = st.catalog();
+        let speech = || catalog.iter().filter(|e| e.is_speech());
+        speech()
+            .find(|e| any_whisper && e.arch == "whisper")
+            .or_else(|| speech().next())
+            .cloned()
+    });
     let Some(entry) = entry else {
-        return oai_error(StatusCode::NOT_FOUND, "no ASR model found in the model catalog");
+        return oai_error(StatusCode::NOT_FOUND, "no speech-recognition model found in the model catalog");
     };
     // `find_model` falls back to a substring match (`model=qwen` finds a chat model): refuse anything that is not a
     // speech model before loading it would evict the active model.
-    if !entry.id.to_ascii_lowercase().contains("asr") {
+    if !entry.is_speech() {
         return oai_error(StatusCode::BAD_REQUEST, format!("`{}` is not a speech-recognition model", entry.id));
     }
+    let language = multipart_field(&body, "language");
+    let format = multipart_field(&body, "response_format").unwrap_or_else(|| "json".into());
+    if !matches!(format.as_str(), "json" | "text" | "verbose_json" | "srt" | "vtt") {
+        return oai_error(
+            StatusCode::BAD_REQUEST,
+            format!("response_format `{format}` is not one of json, text, verbose_json, srt, vtt"),
+        );
+    }
+    let standalone = ocak_gguf::catalog::is_speech_arch(&entry.arch);
     // Native path: the audio file, then the projector alongside the model. A WAV is found by its RIFF header (also
     // streamed ones whose size field is 0); anything else (MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM) is the
     // multipart `file` part, or the whole body when the request is not multipart.
@@ -153,15 +203,12 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
         (!body.is_empty()).then(|| (body.to_vec(), None))
     };
     if let Some((audio_bytes, ext_hint)) = audio {
-        let mmproj_path = entry.path.parent().and_then(|dir| {
-            std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
-                let p = e.path();
-                let n = p.file_name()?.to_str()?;
-                (n.starts_with("mmproj") && n.ends_with(".gguf")).then_some(p)
-            })
-        });
-        if let Some(mmproj) = mmproj_path {
-            if let Err(e) = st.ensure_asr(&entry, &mmproj).await {
+        let mmproj_path = ocak_engine::audio::asr::find_mmproj(&entry.path).filter(|_| !standalone);
+        if standalone || mmproj_path.is_some() {
+            if let Err(e) = st.ensure_asr(&entry, mmproj_path.as_deref()).await {
+                if standalone {
+                    return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+                }
                 tracing::warn!(error = %e, "native ASR load failed, falling back to bridge");
             } else {
                 let st_c = Arc::clone(&st);
@@ -174,7 +221,8 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
                     if aid != &model_id {
                         return Err("ASR model swapped".to_string());
                     }
-                    let out = eng.transcribe_audio(&audio_bytes, ext_hint.as_deref(), 256);
+                    let out = ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&audio_bytes, ext_hint.as_deref())
+                        .and_then(|samples| eng.transcribe(&samples, language.as_deref()));
                     match out {
                         Ok(text) => {
                             st_c.governor.blocking_lock().touch(&model_id, Instant::now());
@@ -198,12 +246,18 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
                     }
                 })
                 .await;
-                if let Ok(Ok(raw)) = res {
-                    let clean = raw.split("<asr_text>").nth(1).unwrap_or(&raw).trim().to_string();
-                    return Json(json!({ "text": clean, "raw": raw, "backend": "native-vk-qwen3a" })).into_response();
+                match res {
+                    Ok(Ok(t)) => return transcript_response(&t, &format),
+                    // Nothing else can run these models.
+                    Ok(Err(e)) if standalone => return oai_error(StatusCode::BAD_REQUEST, e),
+                    Err(e) if standalone => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                    _ => {}
                 }
             }
         }
+    }
+    if standalone {
+        return oai_error(StatusCode::BAD_REQUEST, "no audio file in the request");
     }
     let ct = headers
         .get("content-type")
@@ -257,6 +311,40 @@ mod tests {
         assert_eq!(multipart_field(&body(true), "model").as_deref(), Some("asr-1"));
         assert_eq!(multipart_field(&body(false), "language"), None);
         assert_eq!(multipart_field(b"no multipart here", "model"), None);
+    }
+
+    #[tokio::test]
+    async fn transcript_formats() {
+        let t = Transcript {
+            text: "Hi. Bye.".into(),
+            language: Some("en".into()),
+            segments: vec![
+                AsrSegment {
+                    start: 0.0,
+                    end: 1.5,
+                    text: "Hi.".into(),
+                },
+                AsrSegment {
+                    start: 3661.25,
+                    end: 3662.0,
+                    text: "Bye.".into(),
+                },
+            ],
+            duration: 3662.0,
+        };
+        let get = |f: &'static str| {
+            let r = transcript_response(&t, f);
+            async move { String::from_utf8(axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap() }
+        };
+        assert_eq!(
+            get("srt").await,
+            "1\n00:00:00,000 --> 00:00:01,500\nHi.\n\n2\n01:01:01,250 --> 01:01:02,000\nBye.\n\n"
+        );
+        assert!(get("vtt").await.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHi."));
+        assert_eq!(get("text").await, "Hi. Bye.\n");
+        assert!(get("json").await.contains(r#""text":"Hi. Bye.""#));
+        let v: serde_json::Value = serde_json::from_str(&get("verbose_json").await).unwrap();
+        assert_eq!(v["segments"][1]["start"], 3661.25);
     }
 
     #[test]

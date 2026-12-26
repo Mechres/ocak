@@ -549,7 +549,7 @@ impl GemmaAudioEncoder {
 pub enum AudioEncoder {
     Cpu(GemmaAudioEncoder),
     #[cfg(feature = "vulkan")]
-    Vk(crate::audio_gemma_vk::GemmaAudioVk),
+    Vk(crate::audio::gemma_vk::GemmaAudioVk),
 }
 
 impl AudioEncoder {
@@ -562,7 +562,7 @@ impl AudioEncoder {
         let cpu = GemmaAudioEncoder::from_gguf(Arc::clone(&g))?;
         #[cfg(feature = "vulkan")]
         if gpu && kind == GemmaAudioKind::Conformer {
-            match crate::audio_gemma_vk::GemmaAudioVk::from_cpu(cpu) {
+            match crate::audio::gemma_vk::GemmaAudioVk::from_cpu(cpu) {
                 Ok(v) => return Ok(Some(Self::Vk(v))),
                 Err(e) => {
                     eprintln!("ocak: Vulkan audio encoder unavailable ({e}); using the CPU encoder");
@@ -749,7 +749,7 @@ mod tests {
         };
         let _g = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let enc = GemmaAudioEncoder::load(parts[1]).unwrap();
-        let pcm = crate::asr::parse_wav_mono_16k(&std::fs::read(parts[2]).unwrap()).unwrap();
+        let pcm = crate::audio::decode::parse_wav_mono_16k(&std::fs::read(parts[2]).unwrap()).unwrap();
         let t0 = std::time::Instant::now();
         let clip = Arc::new(enc.encode(&pcm).unwrap());
         let enc_s = t0.elapsed().as_secs_f64();
@@ -812,7 +812,7 @@ mod tests {
         let parts: Vec<&str> = spec.split(',').collect();
         let enc = GemmaAudioEncoder::load(parts[0]).unwrap();
         let wav = std::fs::read(parts[1]).unwrap();
-        let pcm = crate::asr::parse_wav_mono_16k(&wav).unwrap();
+        let pcm = crate::audio::decode::parse_wav_mono_16k(&wav).unwrap();
         let t = std::time::Instant::now();
         let out = enc.encode(&pcm).unwrap();
         eprintln!("{:?}: {} tokens in {:.2}s", enc.kind, out.main.len(), t.elapsed().as_secs_f64());

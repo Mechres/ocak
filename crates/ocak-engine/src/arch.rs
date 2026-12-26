@@ -222,6 +222,21 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("gemma4")
     },
     ArchSpec {
+        // Google DiffusionGemma: the Gemma 4 26B MoE writing a block of tokens at once (see `canvas`).
+        layout: LayerLayout::Gemma4,
+        moe: MoeStyle::Gemma4Optional,
+        may_have_post_norms: true,
+        act_gelu: true,
+        scale_embd_sqrt: true,
+        use_rope_factors: true,
+        max_head_dim: 512,
+        v_norm_unweighted: true,
+        batched_decode: true,
+        hip_supported: false,
+        moe_vram_reserve_mb: 2048,
+        ..ArchSpec::base("diffusion-gemma")
+    },
+    ArchSpec {
         use_rope_sections: true,
         ..ArchSpec::base("qwen3vl")
     },
@@ -263,6 +278,16 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ffn_norm_suffix: "post_attention_norm.weight",
         supports_mtp_drafter: true,
         ..ArchSpec::base("qwen35")
+    },
+    ArchSpec {
+        // SenseNova Loop: the Qwen3.5 layers with a range of them run several times and two residual streams in that
+        // range (`ModelConfig::{layer_src, mhc}`).
+        layout: LayerLayout::DeltaNetHybrid,
+        attn_gate: AttnGateStyle::InterleavedQ,
+        ffn_norm_suffix: "post_attention_norm.weight",
+        supports_mtp_drafter: true,
+        hip_supported: false,
+        ..ArchSpec::base("sensenova_loop")
     },
     ArchSpec {
         layout: LayerLayout::DeltaNetHybrid,
@@ -349,6 +374,12 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("mistral3")
     },
     ArchSpec {
+        // Nemotron-Labs-Diffusion (a Ministral 3) as some converters label it. The Dream models themselves cannot decode
+        // token by token; `ModelConfig` turns them away.
+        use_rope_factors: true,
+        ..ArchSpec::base("dream")
+    },
+    ArchSpec {
         moe: MoeStyle::Custom,
         custom_exec: true,
         hip_supported: false,
@@ -366,6 +397,22 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         hip_supported: false,
         moe_vram_reserve_mb: 1024,
         ..ArchSpec::base("bienenelfe1")
+    },
+    ArchSpec {
+        // Flint 1.1 (40B, 2.5B active): 513-token sliding-window layers with RoPE, NoPE global layers, QK-norm, per-head
+        // attention sinks, 256 sigmoid-routed experts plus a shared one.
+        layout: LayerLayout::PeriodicSwa,
+        moe: MoeStyle::SigmoidShared,
+        nope_global: true,
+        hip_supported: false,
+        moe_vram_reserve_mb: 1024,
+        ..ArchSpec::base("flint")
+    },
+    ArchSpec {
+        // Aion 2.3B / Relic-Y2K 20B: Qwen3 with a sliding window on four of five layers, which have their own RoPE base.
+        layout: LayerLayout::PeriodicSwa,
+        hip_supported: false,
+        ..ArchSpec::base("aion")
     },
     ArchSpec {
         // Meta Muse Glimmer (30B, 1.5): dense; 3 sliding-window layers with interleaved RoPE per NoPE global layer,
@@ -391,6 +438,29 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         custom_exec: true,
         hip_supported: false,
         ..ArchSpec::base("dory2")
+    },
+    ArchSpec {
+        // Zyphra ZAYA1 / ZAYA1.5 (8B, 760M active): attention over convolved queries and keys, one expert per token,
+        // and draft heads in ZAYA1.5-8B-Diffusion (`zaya_exec.rs`).
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("zaya1")
+    },
+    ArchSpec {
+        // GigaChat 4 (37B, 4B active) and Raon-1 mini (29B, 4B active): gated delta attention, multi-head latent
+        // attention and routed experts (`delta_mla_exec.rs`).
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        allows_custom_rope_scaling: true,
+        ..ArchSpec::base("gigachat4")
+    },
+    ArchSpec {
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("raon1")
     },
     ArchSpec {
         // NVIDIA Nemotron-H (dense) and Nemotron 3 (MoE): Mamba2 + GQA without positional encoding + squared-ReLU FFN

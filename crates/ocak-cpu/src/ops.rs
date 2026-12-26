@@ -242,6 +242,50 @@ pub fn kv_index(page: usize, kv: usize, slot: usize, kv_dim: usize) -> usize {
     ((page * 2 + kv) * PAGE + slot) * kv_dim
 }
 
+/// `ln(1 + exp(x))`
+fn softplus(x: f32) -> f32 {
+    x.max(0.0) + (-x.abs()).exp().ln_1p()
+}
+
+/// Two-stream router (SenseNova Loop, see `TwoStreams` in ocak-engine): reads the streams `s = [a, b]` through the
+/// `[2n -> 8 or 4]` matrix `w` and bias `b`, writes the block's input `a * i0 + b * i1` to `x` and returns
+/// `[p0, p1, m00, m01, m10, m11]` for `two_stream_merge`.
+pub fn two_stream_route(s: &[f32], w: &[f32], b: &[f32], iterations: u32, pre_scale: f32, x: &mut [f32]) -> [f32; 6] {
+    let n = x.len();
+    let mean = s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32;
+    let scale = 1.0 / (mean + 1e-6).sqrt();
+    let r = |i: usize| w[i * 2 * n..(i + 1) * 2 * n].iter().zip(s).map(|(a, b)| a * b).sum::<f32>() * scale + b[i];
+    let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+    let (i0, i1) = (sig(r(0)) * pre_scale, sig(r(1)) * pre_scale);
+    for (i, v) in x.iter_mut().enumerate() {
+        *v = s[i] * i0 + s[n + i] * i1;
+    }
+    let mut c = [2.0 * sig(r(2)), 2.0 * sig(r(3)), 1.0, 0.0, 0.0, 1.0];
+    if b.len() >= 8 {
+        // Sinkhorn on a 2x2 matrix: only the log-ratios within the rows (d0, d1) and columns (ca, cb) matter.
+        let (mut d0, mut d1) = (r(4) - r(5), r(6) - r(7));
+        let (mut ca, mut cb) = (0.0, 0.0);
+        for _ in 0..iterations {
+            ca = softplus(-d1) - softplus(-d0);
+            cb = softplus(d1) - softplus(d0);
+            d0 = softplus(-cb) - softplus(-ca);
+            d1 = softplus(cb) - softplus(ca);
+        }
+        c[2..].copy_from_slice(&[sig(ca), sig(cb), sig(-ca), sig(-cb)]);
+    }
+    c
+}
+
+/// `[a, b] = [[c2, c3], [c4, c5]] * [a, b] + [c0, c1] * out` (see `two_stream_route`).
+pub fn two_stream_merge(s: &mut [f32], out: &[f32], c: &[f32; 6]) {
+    let (sa, sb) = s.split_at_mut(out.len());
+    for ((a, b), o) in sa.iter_mut().zip(sb).zip(out) {
+        let (x, y) = (*a, *b);
+        *a = x * c[2] + y * c[3] + o * c[0];
+        *b = x * c[4] + y * c[5] + o * c[1];
+    }
+}
+
 /// Writes one token's K and V into the paged cache slot of `pos`. `layer_off` is in f32 elements.
 pub fn kv_write(k: &[f32], v: &[f32], kv: &mut [f32], layer_off: usize, page_table: &[u32], pos: usize, kv_dim: usize) {
     let page = page_table[pos / PAGE] as usize;

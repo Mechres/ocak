@@ -167,16 +167,24 @@ enum Cmd {
         #[arg(long, default_value = "The capital of France is")]
         prompt: String,
     },
-    /// Transcribe a WAV file natively using Qwen3-ASR (qwen3a mmproj + Vulkan/HIP/CPU decoder)
+    /// Write down the speech in an audio file (WAV, MP3, FLAC, Ogg, M4A, WebM) with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR
     Asr {
+        /// The audio file
+        #[arg(value_name = "FILE", required_unless_present = "wav")]
+        file: Option<PathBuf>,
         #[arg(long)]
         model: Option<PathBuf>,
+        /// Audio projector of Qwen3-ASR (default: the mmproj file next to the model)
         #[arg(long)]
         mmproj: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        wav: Option<PathBuf>,
+        /// Spoken language as a two-letter code, e.g. `tr` (default: detect it; Whisper only)
         #[arg(long)]
-        wav: PathBuf,
-        #[arg(long, default_value_t = 128)]
-        max_tokens: usize,
+        language: Option<String>,
+        /// Print the time in front of every segment (Whisper only)
+        #[arg(long)]
+        timestamps: bool,
         #[arg(long, default_value = "vk")]
         backend: String,
     },
@@ -210,6 +218,9 @@ enum Cmd {
         /// Hugging Face token for gated or private repos.
         #[arg(long, env = "HF_TOKEN", hide_env_values = true)]
         token: Option<String>,
+        /// Also download the repository's DFlash drafter for this model (faster answers on Vulkan).
+        #[arg(long)]
+        drafter: bool,
     },
     /// Chat in the terminal with a model served by ocakd (starts a private ocakd when none is running)
     Chat {
@@ -859,33 +870,49 @@ async fn async_main(cli: Cli) -> Result<()> {
             );
         }
         Cmd::Asr {
+            file,
             model,
             mmproj,
             wav,
-            max_tokens,
+            language,
+            timestamps,
             backend,
         } => {
-            let base = default_models_dir().join("Qwen3-ASR-1.7B");
-            let model = model.unwrap_or_else(|| base.join("Qwen3-ASR-1.7B-Q8_0.gguf"));
-            let mmproj = mmproj.unwrap_or_else(|| base.join("mmproj-Qwen3-ASR-1.7B-Q8_0.gguf"));
+            let file = file.or(wav).ok_or_else(|| anyhow::anyhow!("no audio file given"))?;
+            let model = model.unwrap_or_else(|| default_models_dir().join("Qwen3-ASR-1.7B/Qwen3-ASR-1.7B-Q8_0.gguf"));
+            let mmproj = mmproj.or_else(|| ocak_engine::audio::asr::find_mmproj(&model));
             let bk = match backend.as_str() {
                 "cpu" => BackendKind::CpuAvx2,
                 "hip" => BackendKind::Hip,
                 "vk" | "vulkan" => BackendKind::Vulkan,
                 other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
             };
+            let bytes = std::fs::read(&file)?;
+            let ext = file.extension().and_then(|e| e.to_str());
+            let samples = ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&bytes, ext)?;
             let t0 = std::time::Instant::now();
-            let mut asr = ocak_engine::asr::Qwen3AsrEngine::load_with_backend(&model, &mmproj, bk)?;
-            eprintln!(
-                "Loaded Qwen3-ASR native (qwen3a + {}) in {} ms",
-                asr.decoder.backend_name(),
-                t0.elapsed().as_millis()
-            );
-            let bytes = std::fs::read(&wav)?;
+            let mut asr = ocak_engine::audio::asr::AsrEngine::load(&model, mmproj.as_deref(), bk)?;
+            let load = t0.elapsed().as_secs_f64();
             let t1 = std::time::Instant::now();
-            let text = asr.transcribe_wav(&bytes, max_tokens)?;
-            println!("{text}");
-            eprintln!("Transcribed {} bytes in {} ms", bytes.len(), t1.elapsed().as_millis());
+            let r = asr.transcribe(&samples, language.as_deref())?;
+            let took = t1.elapsed().as_secs_f64();
+            if let Some(report) = ocak_vk::take_gpu_profile_report() {
+                eprintln!("{report}");
+            }
+            if timestamps && !r.segments.is_empty() {
+                for s in &r.segments {
+                    println!("[{:7.2} - {:7.2}] {}", s.start, s.end, s.text);
+                }
+            } else {
+                println!("{}", r.text);
+            }
+            eprintln!(
+                "{:.1} s of audio in {took:.2} s ({:.0}x real time, {}, loaded in {load:.1} s){}",
+                r.duration,
+                r.duration as f64 / took.max(1e-3),
+                asr.backend_name(),
+                r.language.map(|l| format!(", language: {l}")).unwrap_or_default(),
+            );
         }
         Cmd::CountTest {
             models_dir,
@@ -1111,9 +1138,19 @@ async fn async_main(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Cmd::Pull { spec, models_dir, token } => {
+        Cmd::Pull {
+            spec,
+            models_dir,
+            token,
+            drafter,
+        } => {
             let dir = models_dir.unwrap_or_else(default_models_dir);
-            hf::pull(&spec, &dir, token)?;
+            let model = hf::pull(&spec, &dir, token.clone())?;
+            match hf::pull_drafter(&spec, &model, &dir, token, drafter) {
+                // The model itself is there: a failed look for its drafter is no error unless it was asked for.
+                Err(e) if !drafter => eprintln!("(could not check for a drafter: {e:#})"),
+                r => r?,
+            }
         }
         Cmd::Chat {
             model,

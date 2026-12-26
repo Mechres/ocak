@@ -1,0 +1,107 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Raon-1's four residual streams, one row per workgroup y. In this order, by `flags` (as in two_streams.comp):
+//   1 merge: s = comb * s + post * out, with the coefficients of the row's last route
+//   2 start: every stream = x
+//   4 route: x = sum of pre[i] * s[i], and the coefficients of the next merge: the combination matrix is
+//            I + sigmoid(eta) * (phi - I), phi a doubly stochastic matrix given by 9 Helmert coordinates
+//   8 mean:  x = mean of the streams
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer S { float s[]; };           // [row][4][n]
+layout(set = 0, binding = 1) buffer X { float x[]; };           // [row][n]
+layout(set = 0, binding = 2) readonly buffer O { float o[]; };  // [row][n]: the block's output
+layout(set = 0, binding = 3) buffer C { float coef[]; };        // [row][20]: post, comb[dst][src]
+layout(set = 0, binding = 4) readonly buffer W { float w[]; };  // [17][4n]
+layout(set = 0, binding = 5) readonly buffer B { float b[]; };  // base[17], scale[4]
+layout(push_constant) uniform PC {
+    uint n;
+    uint flags;
+    float eps;
+    float magnitude;
+} pc;
+#define NR 17u
+shared float part[8][NR + 1u];
+shared float z[NR + 1u];
+shared float pre[4];
+float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
+float helmert(uint i, uint j) {
+    float d = inversesqrt(float((j + 1u) * (j + 2u)));
+    return i <= j ? d : (i == j + 1u ? -float(j + 1u) * d : 0.0);
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint n = pc.n;
+    uint sb = row * 4u * n, xo = row * n, co = row * 20u;
+    bool merge = (pc.flags & 1u) != 0u, start = (pc.flags & 2u) != 0u;
+    bool route = (pc.flags & 4u) != 0u, mean = (pc.flags & 8u) != 0u;
+    float acc[NR + 1u];
+    for (uint r = 0u; r <= NR; r++) acc[r] = 0.0;
+    vec4 post = vec4(0.0);
+    mat4 comb = mat4(0.0);  // comb[src] = column of all destinations
+    if (merge) {
+        for (uint i = 0u; i < 4u; i++) {
+            post[i] = coef[co + i];
+            for (uint j = 0u; j < 4u; j++) comb[j][i] = coef[co + 4u + i * 4u + j];
+        }
+    }
+    for (uint i = tid; i < n; i += 256u) {
+        vec4 v = start ? vec4(x[xo + i]) : vec4(s[sb + i], s[sb + n + i], s[sb + 2u * n + i], s[sb + 3u * n + i]);
+        if (merge) v = comb * v + post * o[xo + i];
+        if (merge || start) {
+            for (uint j = 0u; j < 4u; j++) s[sb + j * n + i] = v[j];
+        }
+        if (mean) x[xo + i] = 0.25 * (v.x + v.y + v.z + v.w);
+        if (route) {
+            for (uint r = 0u; r < NR; r++) {
+                uint a = r * 4u * n + i;
+                acc[r] += dot(vec4(w[a], w[a + n], w[a + 2u * n], w[a + 3u * n]), v);
+            }
+            acc[NR] += dot(v, v);
+        }
+    }
+    if (!route) return;
+    for (uint r = 0u; r <= NR; r++) {
+        float v = subgroupClusteredAdd(acc[r], 32u);
+        if ((tid & 31u) == 0u) part[tid >> 5][r] = v;
+    }
+    barrier();
+    if (tid <= NR) {
+        float v = 0.0;
+        for (uint j = 0u; j < 8u; j++) v += part[j][tid];
+        z[tid] = v;
+    }
+    barrier();
+    if (tid == 0u) {
+        float rms = inversesqrt(z[NR] / float(4u * n) + pc.eps);
+        for (uint i = 0u; i < 4u; i++) {
+            pre[i] = sigmoid(z[i] * rms * b[17] + b[i]);
+            coef[co + i] = pc.magnitude * sigmoid(z[4u + i] * rms * b[18] + b[4u + i]);
+        }
+        float e[16];
+        float rho = 0.0;
+        for (uint d = 0u; d < 4u; d++) {
+            for (uint c = 0u; c < 4u; c++) {
+                float v = 0.0;
+                for (uint k = 0u; k < 3u; k++) {
+                    for (uint j = 0u; j < 3u; j++) {
+                        uint q = 8u + k * 3u + j;
+                        v += helmert(d, k) * helmert(c, j) * (z[q] * rms * b[19] + b[q]);
+                    }
+                }
+                e[d * 4u + c] = v;
+                rho = max(rho, -v / (d == c ? 0.625 : 0.125));
+            }
+        }
+        float eta = sigmoid(b[20]);
+        for (uint i = 0u; i < 16u; i++) {
+            float id = i % 5u == 0u ? 1.0 : 0.0;
+            float phi = 0.5 * id + 0.125 + e[i] / (1.0 + rho);
+            coef[co + 4u + i] = id + eta * (phi - id);
+        }
+    }
+    barrier();
+    for (uint i = tid; i < n; i += 256u) {
+        x[xo + i] = s[sb + i] * pre[0] + s[sb + n + i] * pre[1] + s[sb + 2u * n + i] * pre[2] + s[sb + 3u * n + i] * pre[3];
+    }
+}

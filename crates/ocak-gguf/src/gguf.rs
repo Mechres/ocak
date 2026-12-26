@@ -637,9 +637,55 @@ fn parse_header(b: &[u8], file_len: u64) -> R<Parsed> {
     }
 }
 
+/// Rows `row0..row0 + rows` of the matrix `t` as a tensor of their own (quantized rows are independent).
+fn row_view(t: &TensorInfo, name: String, row0: u64, rows: u64) -> TensorInfo {
+    let rb = t.row_bytes() as u64;
+    TensorInfo {
+        name,
+        ne: [t.ne[0], rows, 1, 1],
+        n_dims: 2,
+        ty: t.ty,
+        offset: t.offset + row0 * rb,
+        n_bytes: rows * rb,
+    }
+}
+
 impl GgufFile {
     fn rebuild_index(&mut self) {
         self.index = self.tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
+    }
+
+    /// Gated DeltaNet layers may store `attn_qkv` and `attn_gate` as one `attn_qkv_gate` tensor, and `ssm_beta` and
+    /// `ssm_alpha` as one `ssm_beta_alpha` (SenseNova Loop): exposed as row-range views under the separate names,
+    /// which the generic executors read. Qwen4 has both tensors too, but its executor reads them whole.
+    fn split_deltanet_views(&mut self) {
+        if !matches!(self.architecture(), Some("qwen35" | "qwen35moe" | "sensenova_loop")) {
+            return;
+        }
+        let heads = self.arch_u64("ssm.time_step_rank").unwrap_or(0);
+        let v_rows = heads.saturating_mul(self.arch_u64("ssm.state_size").unwrap_or(0));
+        let mut out = Vec::with_capacity(self.tensors.len() + 64);
+        for t in &self.tensors {
+            let (blk, [a, b], rows1) = match t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+                Some((i, "attn_qkv_gate.weight")) => (i, ["attn_qkv", "attn_gate"], v_rows),
+                Some((i, "ssm_beta_alpha.weight")) => (i, ["ssm_beta", "ssm_alpha"], heads),
+                _ => {
+                    out.push(t.clone());
+                    continue;
+                }
+            };
+            if rows1 == 0 || t.ne[1] <= rows1 || t.ne[2] != 1 || t.ne[3] != 1 || t.row_bytes() == 0 {
+                out.push(t.clone());
+                continue;
+            }
+            let rows0 = t.ne[1] - rows1;
+            out.push(row_view(t, format!("blk.{blk}.{a}.weight"), 0, rows0));
+            out.push(row_view(t, format!("blk.{blk}.{b}.weight"), rows0, rows1));
+        }
+        if out.len() != self.tensors.len() {
+            self.tensors = out;
+            self.rebuild_index();
+        }
     }
 
     /// Phi-3 and Spark X2.5 store fused `attn_qkv` (q, k, v rows stacked), Phi-3 also `ffn_up` (gate rows then up rows).
@@ -647,6 +693,7 @@ impl GgufFile {
     /// under the llama tensor names and the rest of the engine sees a plain llama layout.
     /// LongRoPE: `rope_factors_short` is published as `rope_freqs.weight` (see `select_longrope`).
     fn apply_arch_views(&mut self) {
+        self.split_deltanet_views();
         if !matches!(self.architecture(), Some("phi3" | "spark2_5")) {
             return;
         }
@@ -672,24 +719,14 @@ impl GgufFile {
             .filter(|(_, rest)| *rest == "ffn_gate.weight")
             .map(|(i, _)| i.to_string())
             .collect();
-        let view = |t: &TensorInfo, name: String, row0: u64, rows: u64| {
-            let rb = t.row_bytes() as u64;
-            let mut v = t.clone();
-            v.name = name;
-            v.ne = [t.ne[0], rows, 1, 1];
-            v.n_dims = 2;
-            v.offset = t.offset + row0 * rb;
-            v.n_bytes = rows * rb;
-            v
-        };
         let mut out = Vec::with_capacity(self.tensors.len() + 8);
         for t in &self.tensors {
             let blk = t.name.strip_prefix("blk.").and_then(|r| r.split_once('.'));
             match blk {
                 Some((i, "attn_qkv.weight")) if t.ne[1] == qkv_rows && t.ne[2] == 1 && t.ne[3] == 1 && t.row_bytes() > 0 => {
-                    out.push(view(t, format!("blk.{i}.attn_q.weight"), 0, q_rows));
-                    out.push(view(t, format!("blk.{i}.attn_k.weight"), q_rows, kv_rows));
-                    out.push(view(t, format!("blk.{i}.attn_v.weight"), q_rows + kv_rows, kv_rows));
+                    out.push(row_view(t, format!("blk.{i}.attn_q.weight"), 0, q_rows));
+                    out.push(row_view(t, format!("blk.{i}.attn_k.weight"), q_rows, kv_rows));
+                    out.push(row_view(t, format!("blk.{i}.attn_v.weight"), q_rows + kv_rows, kv_rows));
                 }
                 Some((i, "ffn_up.weight"))
                     if t.ne[1] % 2 == 0
@@ -701,8 +738,8 @@ impl GgufFile {
                 {
                     let half = t.ne[1] / 2;
                     // ggml_swiglu: silu(first half) * second half.
-                    out.push(view(t, format!("blk.{i}.ffn_gate.weight"), 0, half));
-                    out.push(view(t, format!("blk.{i}.ffn_up.weight"), half, half));
+                    out.push(row_view(t, format!("blk.{i}.ffn_gate.weight"), 0, half));
+                    out.push(row_view(t, format!("blk.{i}.ffn_up.weight"), half, half));
                 }
                 _ => out.push(t.clone()),
             }
@@ -960,6 +997,40 @@ mod tests {
         assert_eq!((t.n_cols(), t.n_rows(), t.row_bytes()), (4, 2, 16));
         assert_eq!(g.tensor_to_f32(t)[7], 7.0);
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn fused_deltanet_tensors_split_only_for_generic_executors() {
+        let file = |arch: &str| {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"GGUF");
+            b.extend_from_slice(&3u32.to_le_bytes());
+            b.extend_from_slice(&1u64.to_le_bytes()); // tensors
+            b.extend_from_slice(&2u64.to_le_bytes()); // kv
+            push_str(&mut b, "general.architecture");
+            b.extend_from_slice(&8u32.to_le_bytes());
+            push_str(&mut b, arch);
+            push_str(&mut b, &format!("{arch}.ssm.time_step_rank"));
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            push_str(&mut b, "blk.0.ssm_beta_alpha.weight");
+            b.extend_from_slice(&2u32.to_le_bytes());
+            b.extend_from_slice(&4u64.to_le_bytes());
+            b.extend_from_slice(&2u64.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // F32
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.resize(b.len().next_multiple_of(32) + 32, 0);
+            let p = std::env::temp_dir().join(format!("ocak-gguf-fused-{arch}-{}.gguf", std::process::id()));
+            std::fs::write(&p, &b).unwrap();
+            let g = GgufFile::open(&p).unwrap();
+            let _ = std::fs::remove_file(p);
+            let mut names: Vec<String> = g.tensors.iter().map(|t| t.name.clone()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(file("sensenova_loop"), ["blk.0.ssm_alpha.weight", "blk.0.ssm_beta.weight"]);
+        // Its executor reads the fused tensors.
+        assert_eq!(file("qwen4exp"), ["blk.0.ssm_beta_alpha.weight"]);
     }
 
     /// A file with `n_tok` tokens and one 8-element F32 tensor "w".

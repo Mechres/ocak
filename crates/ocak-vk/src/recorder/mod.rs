@@ -7,12 +7,17 @@ mod ops;
 use crate::*;
 use ash::vk;
 
+/// Most tokens per row `Recorder::canvas_sample` lists: those of at least probability `1 / CANVAS_LIST`.
+pub const CANVAS_LIST: u32 = 2048;
+
 pub struct Recorder<'a> {
     pub(crate) ctx: &'a VkContext,
     pub(crate) exec: std::sync::MutexGuard<'a, ExecState>,
     pub(crate) defer_barriers: bool,
     pub(crate) scratch_cursor: u64,
     pub(crate) attn_split: bool,
+    /// Merges of split attention put off by `hold_attn_merges` (`None`: each follows its own split pass).
+    pub(crate) held_merges: Option<Vec<AttnMerge>>,
     pub(crate) q8_cursor: u64,
     /// Recently int8-quantized activation blocks (up to 4 entries), reusable by back-to-back
     /// integer-dot matmuls on the same input: (x buffer, x_off, k, batch, q8 scratch byte offset).
@@ -20,6 +25,8 @@ pub struct Recorder<'a> {
     pub(crate) q8_cache: Vec<(vk::Buffer, u64, u32, u32, u64)>,
     pub(crate) mmq: bool,
     pub(crate) mmq_prefill: bool,
+    /// Matvecs for several tokens with 4 rows per subgroup (see `VkContext::row_tiles`).
+    pub(crate) row_tiles: bool,
     pub(crate) flash_attn: bool,
     /// Gemma 2 attention-logit soft-cap (`cap * tanh(score / cap)`); 0 disables it. Pushed to the plain and split
     /// attention shaders; the flash-style prefill kernel does not implement it, so prefill falls back to the plain one.
@@ -31,6 +38,13 @@ pub struct Recorder<'a> {
     /// Copy-queue point the next submission of this recording waits for, and main point it signals (0: none).
     pub(crate) sync_wait: u64,
     pub(crate) sync_signal: u64,
+}
+
+/// The second pass of split attention: buffers (partials, output, sinks), push constants and heads.
+pub(crate) struct AttnMerge {
+    pub(crate) bufs: [vk::Buffer; 3],
+    pub(crate) pc: [u32; 5],
+    pub(crate) n_heads: u32,
 }
 
 #[inline]

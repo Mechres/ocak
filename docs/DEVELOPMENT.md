@@ -18,6 +18,17 @@
 cargo build --release            # ocak and ocakd in target/release
 ```
 
+## Where things are in `ocak-engine`
+
+The engine and the two generic GPU executors are split by topic; the main file has the structs and the public interface.
+
+- `engine.rs` (loading, `NativeEngine`): `engine/generate.rs` (one request, the decode loop), `slots.rs` (several requests at
+  once), `prefix.rs` (snapshots, parked sequences, sliding-window leases), `memory.rs` (what fits: expert layers, KV pages,
+  context), `drafts.rs`, `images.rs`, `json.rs`, `kv_file.rs` (prefixes on disk), `canvas.rs` (DiffusionGemma), `tests.rs`.
+- `vk_exec.rs` (the `Executor` interface on Vulkan): `vk_exec/load.rs`, `layers.rs` (recording of all layers), `moe.rs`,
+  `kv.rs`, `canvas.rs`, `lora.rs`.
+- `hip_exec.rs`: `hip_exec/load.rs`, `decode.rs`, `prefill.rs`, `moe.rs`, `ops.rs`.
+
 ## Tests
 
 ```bash
@@ -179,6 +190,11 @@ Decided against, or not possible here, with the reason:
 - **Vulkan / HIP executor duplication**: both backends implement the same layer loop against different
   kernel APIs; a shared layer-graph description would remove it but touches every hot path and both
   benchmarks' tuning. Not done.
+- **Published builds have less optimized shaders than local ones** (checked on v0.19.0): the Windows release compiles
+  all shaders with `glslangValidator`, without an optimizer, and the Linux release uses Ubuntu's older `glslc`, whose
+  `-O` fails on the 32 mixed-float-dot shaders, so those stay unoptimized. On RADV this makes no difference (same speed
+  on 7 models, same results within rounding: the driver optimizes them itself). Not measured on AMD's Windows
+  driver, NVIDIA or Intel. If Windows speeds look low, try running `spirv-opt -O` on the shaders in the release build.
 - **Vision (Qwen3-VL)**: image requests draft with the executor's own MTP head (Qwen4: the drafter is warmed from the text after the last image, 82% of drafts accepted on a chart question against 87% on text; the separate `MtpDrafter` path still skips images), prompt-lookup speculation and slot batching work, and the GPU vision encoder is built for
   64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See docs/VISION-PLAN.md.
 - **Vision (Gemma 3 / Gemma 4)**: `vision_gemma.rs` (CPU reference for the `gemma4v`, `gemma4uv` and `gemma3`
@@ -191,7 +207,7 @@ Decided against, or not possible here, with the reason:
   by layer (every token's key and value first, then every token attends to the whole block, `attention_swa_cap_vis`),
   causal blocks and audio go token by token; checked with Gemma 3 4B and Gemma 4 E2B (pictures, JFK clip), not with
   the 12B+ models, which are too slow there.
-- **Audio (Gemma 4)**: `audio_gemma.rs` (CPU reference) and `audio_gemma_vk.rs` (the conformer blocks on Vulkan, cosine
+- **Audio (Gemma 4)**: `audio/gemma.rs` (CPU reference) and `audio/gemma_vk.rs` (the conformer blocks on Vulkan, cosine
   0.9998+ against the CPU; the log-mel, subsampling convolutions and output projections stay on the CPU): the `gemma4a` conformer (E2B / E4B: log-mel, two stride-2 convolutions,
   12 blocks of half-step FFN, chunked local attention with relative positions and a 50 soft cap, depthwise causal
   convolution) and the `gemma4ua` raw-frame embedder (12B), checked against libmtmd `mtmd_encode_chunk` embeddings
@@ -199,12 +215,26 @@ Decided against, or not possible here, with the reason:
   (`Executor::set_media_audio`), plain RoPE positions, `<|audio|>` expanded like the image placeholder. WAV through the
   built-in parser; MP3 / FLAC / Ogg Vorbis / AAC-LC / ALAC (MP4, raw ADTS) / WebM through `symphonia` and Opus (Ogg,
   WebM) through the pure-Rust `opus-decoder` on symphonia's packets, honouring the OpusHead pre-skip
-  (`asr::decode_audio_mono_16k`; checked against ffmpeg's libopus decode: 78 dB SNR, SILK bit-exact, and against
+  (`audio::decode::decode_audio_mono_16k`; checked against ffmpeg's libopus decode: 78 dB SNR, SILK bit-exact, and against
   ffmpeg's AAC / Vorbis decodes at 44 dB; fixtures in `crates/ocak-engine/tests/fixtures/audio`). Known limits: MP4
   edit lists are not applied (M4A keeps its ~23 ms encoder delay), HE-AAC with implicit (in-band) SBR decodes at the
   core rate without a warning, and `opus-decoder` panics in debug builds on some 60 ms CELT frames (an overflowing
   shift in the collapse mask; harmless in release, and caught either way). The Qwen3-ASR
   `/v1/audio/transcriptions` route reads the multipart `file` part (or a raw body) with any of these. Encoding: ~0.3 s per 30 s on Vulkan, ~3.3 s on the CPU.
+- **Whisper (`whisper`)**: `audio/whisper.rs` (CPU decoder, Vulkan decoder, windows and timestamp rules after OpenAI's code)
+  and `audio/encoder.rs` (the encoder, CPU and Vulkan, shared with Qwen3-ASR). Same text as whisper.cpp on short clips; on 20
+  minutes of an audiobook 96% of the book's words with no gaps. GPU against CPU: `audio::whisper::tests::gpu_matches_cpu` with
+  `OCAK_TEST_WHISPER_MODEL`. Not done: translation to English, word timestamps, the text of the last window as context,
+  and whisper.cpp's own `ggml-*.bin` files.
+- **Parakeet (`parakeet`)**: `audio/parakeet.rs` (LSTM predictor, joint network and greedy TDT decoding, always on the CPU) and
+  `audio/conformer.rs` (mel frames, strided convolutions and conformer blocks, CPU and Vulkan: `conv2d_s2.comp`,
+  `attention_rel.comp`, `conformer_conv.comp`). Pieces of 30 s cut in pauses: 20 to 60 s give the same accuracy, 120 s skipped
+  words. GPU against CPU: `audio::parakeet::tests::gpu_matches_cpu` with `OCAK_TEST_PARAKEET_MODEL`. Only v3 Q8_0 was tested. 
+- **Cohere Transcribe (`cohere_v2`)**: `audio/cohere.rs` (decoder with cross attention, CPU and Vulkan) on the same
+  `audio/conformer.rs` (`attention_rel.comp` without REL, `qk_norm_rope.comp`, `attention_one.comp` with WIDE). Sentence times
+  come from a forced alignment with the CTC head; transcribe.cpp's port was the reference for the prompt and the layers.
+  GPU against CPU: `audio::cohere::tests::gpu_matches_cpu` with `OCAK_TEST_COHERE_MODEL`. Not done: the "clean" transcript
+  style, word times and the 10 ms boundary head.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are
@@ -224,6 +254,49 @@ Decided against, or not possible here, with the reason:
   Checked against llama.cpp PR #32766 (CPU, Q4_K_M) with `depth-probe`: KL 0.002-0.006 and nearly the same loss at 3 to 6000
   tokens (BF16: 0.0002-0.0006, all top-1 equal), Vulkan against our CPU 0.0006-0.0011. Drafting with one loop (NVIDIA's self-speculation) is not implemented: a
   one-loop token costs 9 ms of the 21 ms of a four-loop one on an RX 6700 XT, which leaves next to nothing to win.
+- **ZAYA1 (`zaya1`)**: `zaya_exec.rs` (configuration, draft heads, CPU reference) and `zaya_vk.rs`. The state of a layer
+  is the raw q, k, v rows of the last two tokens. Checked against llama.cpp (CPU, Q4_K_M) with `depth-probe`, 32 tokens at
+  30, 1000 and 6000: median KL 0.008 on Vulkan and 0.012 on the CPU, mean 0.01-0.05. The router reacts to rounding: another
+  prefill chunk gives a mean of 0.02 against ourselves. A canvas (mask rows for drafting) shares a pass with the verified
+  tokens: its keys and values take the KV positions after the first token, its rows attend, then the verified tokens
+  overwrite them, so no attention kernel had to change (`Executor::self_draft`). Drafts and their logits match the CPU in
+  `zaya_cpu_and_vk_match`. Why drafting loses on an RX 6700 XT: 18 to 24 rows pick about 12 different experts per layer,
+  which is mostly reading weights; a pass takes 32 ms with 7 drafts, a plain step 5.2 ms. In one shader a workgroup reads
+  only about 7 KB/us, so small matrices belong in the ordinary matmul kernels (the router as one shader took 46 us, as
+  five dispatches 15).
+- **DiffusionGemma (`diffusion-gemma`)**: the Gemma 4 code of the generic executors with a second set of layer output
+  scales: the prompt and finished blocks use `enc_layer_output_scale`, a canvas `layer_output_scale`. A canvas pass writes
+  its K/V to the positions after the text, and every row attends to all of them. The sliding window of all rows is the one
+  of the first row; on the GPU it starts at a page, so up to 15 more keys are visible (exact on the CPU). The guess of the
+  last step is fed back as a mean of embeddings; only tokens with a probability of at least 1/2048 count
+  (`canvas::SOFT_MIN`), 1/65536 needed as many steps. The noise is a hash of seed, position and token, the same on the CPU
+  and in `canvas_sample.comp`. Experts in host memory: a canvas uses most of them, so the pass copies the listed ones to
+  VRAM layer by layer (`moe_stage_listed`) and there is no expert cache; more layers are resident instead. Tests:
+  `canvas_cpu_and_vk_match`, `vk_canvas_sample_and_soft_embedding`. The GGUF has only the canvas length, the other sampler
+  settings are the defaults of Google's release (`CanvasConfig`). Not compared with another implementation's logits.
+- **Nemotron-Labs-Diffusion (`mistral3` with `nemotron_labs.*` keys, or `dream`)**: the generic executors;
+  `ModelConfig::mask_drafts` switches on `VkExec::self_draft`. The drafting pass writes to the KV positions that the
+  verification then overwrites. Its tokens see each other because each row attends with the key count of the last one, so
+  no kernel had to change. Checked against NVIDIA's code (f32, CPU, blocks of 8, 128 greedy tokens): 3.58 and 4.64 tokens per step there, 3.5
+  and 5.3 here with Q4_K_M; with the adapter 3.69 and 5.08, 3.8 and 5.6. `dream` files come without the YaRN log multiplier
+  and the query scale, `config.rs` fills them in. The 8B sometimes writes a stray `</think>` in a direct answer, with and
+  without drafts; what stands before it is then shown as reasoning. Not implemented: answers by diffusion alone (`generate`
+  in NVIDIA's code), whose text differs from normal decoding.
+- **Ministral 3 query scale** (`attention.temperature_scale`, `ModelConfig::query_scale`): queries are multiplied by
+  `1 + scale * ln(1 + floor(pos / original context))`, on Vulkan and the CPU. HIP does not, so it is slightly off beyond the
+  original context (16K).
+- **GigaChat 4 (`gigachat4`)** and **Raon-1 (`raon1`)**: `delta_mla_exec.rs` (configuration, CPU reference) and
+  `delta_mla_vk.rs`: DeltaNet layers (`gdp_step_kh`; `gdp_step_vd` with Raon's decay per channel and write gate) and MLA
+  layers on `mla_attn` / `mla_mha_prefill`. `helmert_streams` mixes Raon's four residual streams, `gated_norm` is
+  GigaChat's norm, `glu_limited` both clamped activations. Checked against llama.cpp (CPU, Q4_K_M) with `depth-probe`, 32
+  tokens per depth: GigaChat KL 0.009 / 0.023 / 0.012 at 300 / 1500 / 4000 tokens (top-1 equal on 31-32), Raon 0.003 /
+  0.003 / 0.006; our CPU 0.009 and 0.003 at 300. `delta_mla_cpu_and_vk_match` runs both on small synthetic models. The
+  per-head key projection reads 128 of every 192 query values: its input stride is the key width, not the matrix width.
+- **Flint (`flint`)**, **Aion / Relic-Y2K (`aion`)** and **SenseNova Loop (`sensenova_loop`)**: `ArchSpec` entries on the
+  generic executors. Same check: Loop KL 0.009-0.012, Relic 0.0003-0.001. Loop's two residual streams are `two_streams`.
+  Flint Q4_K_M: 0.01-0.025 at 300 to 700 tokens, but 0.1-0.7 on windows that hold a few unstable tokens (KL above 1 on
+  each of them). Our exact CPU, integer CPU and Vulkan runs disagree with each other by as much on the same tokens, so
+  this looks like its router reacting to rounding; it was not confirmed with a higher-precision file (43 GB in Q8_0).
 - **Nemotron-H (`nemotron_h_moe`, `nemotron_h`)**: `nemotron_h_exec.rs` (CPU reference) and `nemotron_h_vk.rs`
   (Vulkan): Mamba2 layers with `mamba2_conv` (strided xBC input, conv bias) and `mamba2_scan` (one workgroup per head,
   the state in registers, the `D` skip and `silu(z)` gate fused; head_dim <= 64, d_state <= 128), no-RoPE GQA on the

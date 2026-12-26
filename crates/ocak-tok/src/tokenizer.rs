@@ -2,6 +2,7 @@ use ocak_gguf::GgufFile;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TokError {
@@ -56,8 +57,10 @@ pub struct Tokenizer {
     digits_first: bool,
     /// Pre-tokenizer letter class is `[\p{L}\p{M}]` (llama.cpp's `qwen35`), else `\p{L}`.
     marks_are_letters: bool,
-    /// Spark X2.5 splits (`pre_tokenize_spark`).
-    spark_pre: bool,
+    /// The pre-tokenizer of a vocabulary that has one of its own.
+    own_pre: Option<fn(&str) -> Vec<(usize, usize)>>,
+    /// Text is brought to Unicode's composed form (NFC) first.
+    nfc: bool,
     chat_template: Option<String>,
     /// Decoded bytes of every token, built on first use (JSON-mode masking reads all of them per
     /// generated token).
@@ -253,6 +256,13 @@ impl Tokenizer {
         }
 
         let pre = g.get_str("tokenizer.ggml.pre").unwrap_or("");
+        if pre == "flint" {
+            // Flint ends its turn by opening the next one.
+            eog.extend(["<|user|>", "<|observation|>"].iter().filter_map(|t| tok_to_id.get(*t)));
+        }
+        if pre == "gigachat4" {
+            eog.extend(tok_to_id.get("<|message_sep|>"));
+        }
         // llama.cpp defaults BOS on for SPM and for these llama3-style BPE vocabs when the GGUF has no
         // explicit `add_bos_token` (Llama 3.x files usually omit it; its chat layout relies on it).
         let bos_by_default = kind == VocabKind::Spm
@@ -275,14 +285,17 @@ impl Tokenizer {
             "tekken" | "pixtral" => Some(Cased {
                 digits: Digits::One,
                 contractions: false,
+                real_case: false,
             }),
             "tekken-num3" => Some(Cased {
                 digits: Digits::Right3,
                 contractions: false,
+                real_case: false,
             }),
-            "inkling2" | "gpt-4o" | "llama4" | "kanana2" | "talkie" => Some(Cased {
+            "inkling2" | "gpt-4o" | "llama4" | "kanana2" | "talkie" | "gigachat4" => Some(Cased {
                 digits: Digits::Left3,
                 contractions: true,
+                real_case: pre == "gigachat4",
             }),
             _ => None,
         };
@@ -333,7 +346,14 @@ impl Tokenizer {
             spm_prepend_first,
             digits_first,
             marks_are_letters,
-            spark_pre: pre == "spark2_5",
+            own_pre: match pre {
+                "spark2_5" => Some(pre_tokenize_spark),
+                "flint" => Some(pre_tokenize_flint),
+                "gpt-2" | "gpt2" => Some(pre_tokenize_gpt2),
+                "raon" => Some(pre_tokenize_raon),
+                _ => None,
+            },
+            nfc: pre == "raon",
             chat_template,
             bytes_table: std::sync::OnceLock::new(),
         })
@@ -709,10 +729,17 @@ impl Tokenizer {
         let has_merges = !self.merge_ranks.is_empty();
         let mut nodes: Vec<Node> = Vec::new();
         let mut heap: BinaryHeap<Cand> = BinaryHeap::new();
+        let composed: String;
+        let text = if self.nfc && !unicode_normalization::is_nfc(text) {
+            composed = text.nfc().collect();
+            &composed
+        } else {
+            text
+        };
         let pre = if let Some(c) = self.cased {
             pre_tokenize_cased(text, c)
-        } else if self.spark_pre {
-            pre_tokenize_spark(text)
+        } else if let Some(split) = self.own_pre {
+            split(text)
         } else {
             pre_tokenize_bpe(text, self.llama3_pre, self.marks_are_letters, self.digits_first)
         };
@@ -973,6 +1000,8 @@ struct Cased {
     digits: Digits,
     /// GPT-4o: a word may end in `(?i:'s|'t|'re|'ve|'m|'ll|'d)`.
     contractions: bool,
+    /// GigaChat 4: U and L (see `pre_tokenize_cased`) are told apart by Unicode category, not only in ASCII.
+    real_case: bool,
 }
 
 /// Hand-written pre-tokenizer matching llama.cpp's adaptation of Mistral's tekken and of GPT-4o's regex:
@@ -982,13 +1011,17 @@ struct Cased {
 /// `tekken-num3`: right-aligned groups of three, GPT-4o: left-aligned); GPT-4o words also take an English
 /// contraction suffix, tekken has none.
 fn pre_tokenize_cased(text: &str, cfg: Cased) -> Vec<(usize, usize)> {
+    use unicode_general_category::GeneralCategory as G;
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let byte_end = |idx: usize| if idx < n { chars[idx].0 } else { text.len() };
     let is_l = |i: usize| i < n && is_letter(chars[i].1, false);
     let is_lm = |i: usize| i < n && is_letter(chars[i].1, true);
-    let is_up = |i: usize| is_lm(i) && !chars[i].1.is_ascii_lowercase();
-    let is_lo = |i: usize| is_lm(i) && !chars[i].1.is_ascii_uppercase();
+    let cat = |i: usize| unicode_general_category::get_general_category(chars[i].1);
+    let is_up = |i: usize| is_lm(i) && !chars[i].1.is_ascii_lowercase() && (!cfg.real_case || cat(i) != G::LowercaseLetter);
+    let is_lo = |i: usize| {
+        is_lm(i) && !chars[i].1.is_ascii_uppercase() && (!cfg.real_case || !matches!(cat(i), G::UppercaseLetter | G::TitlecaseLetter))
+    };
     let is_n = |i: usize| i < n && chars[i].1.is_numeric();
     let is_ws = |i: usize| i < n && chars[i].1.is_whitespace();
     let is_nl = |i: usize| i < n && (chars[i].1 == '\r' || chars[i].1 == '\n');
@@ -1109,27 +1142,11 @@ fn pre_tokenize_cased(text: &str, cfg: Cased) -> Vec<(usize, usize)> {
 /// `[ascii punctuation][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ | ' '?[\p{P}\p{S}]+ | [\r\n] | \s+(?!\S) | \s+`.
 /// Text that nothing matches (control characters) stays together as one piece.
 fn pre_tokenize_spark(text: &str) -> Vec<(usize, usize)> {
-    use unicode_general_category::{get_general_category, GeneralCategory as G};
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let at = |i: usize| if i < n { chars[i].0 } else { text.len() };
     let is_cjk = |c: char| matches!(c, '\u{4E00}'..='\u{9FA5}' | '\u{3040}'..='\u{30FF}');
-    let is_punct = |c: char| {
-        matches!(
-            get_general_category(c),
-            G::ConnectorPunctuation
-                | G::DashPunctuation
-                | G::OpenPunctuation
-                | G::ClosePunctuation
-                | G::InitialPunctuation
-                | G::FinalPunctuation
-                | G::OtherPunctuation
-                | G::MathSymbol
-                | G::CurrencySymbol
-                | G::ModifierSymbol
-                | G::OtherSymbol
-        )
-    };
+    let is_punct = is_punct_or_symbol;
     let is_nl = |c: char| c == '\r' || c == '\n';
 
     let mut out = Vec::new();
@@ -1186,6 +1203,214 @@ fn pre_tokenize_spark(text: &str) -> Vec<(usize, usize)> {
         if unmatched < end {
             out.push((at(unmatched), at(end)));
         }
+    }
+    out
+}
+
+/// Flint 1.1's pre-tokenizer: numbers in groups of up to three digits, then runs of CJK ideographs and kana, then on the
+/// text in between `W1C? | W2C? | ' '?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+`, where W1 / W2 are
+/// `[^\r\n\p{L}\p{N}]?U*L+` / `[^\r\n\p{L}\p{N}]?U+L*`, U is a letter that is not lowercase or a mark, L one that is not
+/// uppercase or a mark, and C an English contraction. Text that nothing matches stays together as one piece.
+fn pre_tokenize_flint(text: &str) -> Vec<(usize, usize)> {
+    use unicode_general_category::{get_general_category, GeneralCategory as G};
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let at = |i: usize| if i < n { chars[i].0 } else { text.len() };
+    let is_cjk = |c: char| matches!(c, '\u{4E00}'..='\u{9FA5}' | '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}');
+    let is_nl = |c: char| c == '\r' || c == '\n';
+    let lower = |c: char| is_letter(c, true) && get_general_category(c) != G::UppercaseLetter;
+    let upper = |c: char| is_letter(c, true) && get_general_category(c) != G::LowercaseLetter;
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if chars[i].1.is_numeric() {
+            let e = (i..n.min(i + 3)).find(|&j| !chars[j].1.is_numeric()).unwrap_or(n.min(i + 3));
+            out.push((at(i), at(e)));
+            i = e;
+            continue;
+        }
+        let cjk = is_cjk(chars[i].1);
+        // The end of this piece: the next digit or change between CJK and other text.
+        let end = (i..n).find(|&j| chars[j].1.is_numeric() || is_cjk(chars[j].1) != cjk).unwrap_or(n);
+        if cjk {
+            out.push((at(i), at(end)));
+            i = end;
+            continue;
+        }
+        let run = |from: usize, f: &dyn Fn(char) -> bool| (from..end).find(|&j| !f(chars[j].1)).unwrap_or(end);
+        let contraction = |e: usize| -> usize {
+            let c = |k: usize| if e + k < end { chars[e + k].1.to_ascii_lowercase() } else { '\0' };
+            match (c(0), c(1), c(2)) {
+                ('\'', 's' | 't' | 'm' | 'd', _) => e + 2,
+                ('\'', 'r' | 'v', 'e') | ('\'', 'l', 'l') => e + 3,
+                _ => e,
+            }
+        };
+        let w1 = |s: usize| -> Option<usize> {
+            let u = run(s, &upper);
+            let from = if u < end && lower(chars[u].1) {
+                u
+            } else {
+                // Gives back characters until one of them can start L+.
+                (s..u).rev().find(|&k| lower(chars[k].1))?
+            };
+            Some(contraction(run(from, &lower).max(from + 1)))
+        };
+        let w2 = |s: usize| -> Option<usize> {
+            let u = run(s, &upper);
+            (u > s).then(|| contraction(run(u, &lower)))
+        };
+        let mut unmatched = i;
+        while i < end {
+            let c = chars[i].1;
+            let lead = !is_nl(c) && !is_letter(c, false);
+            let word = |alt: &dyn Fn(usize) -> Option<usize>| if lead { alt(i + 1).or_else(|| alt(i)) } else { alt(i) };
+            let sym = |k: usize| k < end && is_punct_or_symbol(chars[k].1);
+            let e = if let Some(e) = word(&w1).or_else(|| word(&w2)) {
+                e
+            } else if sym(i) || (c == ' ' && sym(i + 1)) {
+                run(run(i + 1, &is_punct_or_symbol), &is_nl)
+            } else if c.is_whitespace() {
+                let e = run(i, &|c| c.is_whitespace());
+                match (i..e).rev().find(|&k| is_nl(chars[k].1)) {
+                    Some(nl) => nl + 1,
+                    // The last space of a run stays with the text after it.
+                    None if e < end && e - i > 1 => e - 1,
+                    None => e,
+                }
+            } else {
+                i += 1;
+                continue;
+            };
+            if unmatched < i {
+                out.push((at(unmatched), at(i)));
+            }
+            out.push((at(i), at(e)));
+            i = e;
+            unmatched = e;
+        }
+        if unmatched < end {
+            out.push((at(unmatched), at(end)));
+        }
+    }
+    out
+}
+
+/// Raon-1's pre-tokenizer, which keeps words of a line together: `' '?C+ | ' '?W(' 'W)* | \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) |
+/// ' '?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+`, where C is a CJK ideograph or kana and W a run of other
+/// letters, each with its marks.
+fn pre_tokenize_raon(text: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let at = |i: usize| if i < n { chars[i].0 } else { text.len() };
+    let is_cjk = |c: char| matches!(c, '\u{4E00}'..='\u{9FA5}' | '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}');
+    let is_nl = |c: char| c == '\r' || c == '\n';
+    let letter = |c: char| is_letter(c, false) && !is_cjk(c);
+    let symbol = |c: char| !c.is_whitespace() && !is_letter(c, false) && !c.is_numeric();
+    let run = |from: usize, f: &dyn Fn(char) -> bool| (from..n).find(|&j| !f(chars[j].1)).unwrap_or(n);
+    // End of a word at `s`, or `s`.
+    let word = |s: usize| {
+        if s < n && letter(chars[s].1) {
+            run(s, &|c| is_letter(c, true) && !is_cjk(c))
+        } else {
+            s
+        }
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = chars[i].1;
+        let s = if c == ' ' && i + 1 < n && !chars[i + 1].1.is_whitespace() {
+            i + 1
+        } else {
+            i
+        };
+        let first = chars[s].1;
+        let e = if is_cjk(first) {
+            run(s, &is_cjk)
+        } else if letter(first) {
+            let mut e = word(s);
+            while e < n && chars[e].1 == ' ' && word(e + 1) > e + 1 {
+                e = word(e + 1);
+            }
+            e
+        } else if c.is_numeric() {
+            let digits = run(i, &|c| c.is_numeric()) - i;
+            i + if digits % 3 == 0 { 3 } else { digits % 3 }
+        } else if symbol(first) {
+            run(run(s, &symbol), &|c| is_nl(c) || c == '/')
+        } else {
+            // White space, of which a last space stays with the text after it.
+            let e = run(i, &|c| c.is_whitespace());
+            match (i..e).rev().find(|&k| is_nl(chars[k].1)) {
+                Some(nl) => nl + 1,
+                None if e < n && e - i > 1 => e - 1,
+                None => e,
+            }
+        };
+        out.push((at(i), at(e)));
+        i = e;
+    }
+    out
+}
+
+/// `\p{P}` or `\p{S}`.
+fn is_punct_or_symbol(c: char) -> bool {
+    use unicode_general_category::{get_general_category, GeneralCategory as G};
+    matches!(
+        get_general_category(c),
+        G::ConnectorPunctuation
+            | G::DashPunctuation
+            | G::OpenPunctuation
+            | G::ClosePunctuation
+            | G::InitialPunctuation
+            | G::FinalPunctuation
+            | G::OtherPunctuation
+            | G::MathSymbol
+            | G::CurrencySymbol
+            | G::ModifierSymbol
+            | G::OtherSymbol
+    )
+}
+
+/// GPT-2's pre-tokenizer: `'s|'t|'re|'ve|'m|'ll|'d | ' '?\p{L}+ | ' '?\p{N}+ | ' '?[^\s\p{L}\p{N}]+ | \s+(?!\S) | \s+`.
+fn pre_tokenize_gpt2(text: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let at = |i: usize| if i < n { chars[i].0 } else { text.len() };
+    let class = |c: char| {
+        if c.is_whitespace() {
+            0
+        } else if is_letter(c, false) {
+            1
+        } else if c.is_numeric() {
+            2
+        } else {
+            3
+        }
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = |k: usize| if i + k < n { chars[i + k].1 } else { '\0' };
+        let e = match (c(0), c(1), c(2)) {
+            ('\'', 's' | 't' | 'm' | 'd', _) => i + 2,
+            ('\'', 'r' | 'v', 'e') | ('\'', 'l', 'l') => i + 3,
+            _ => {
+                let s = if c(0) == ' ' && i + 1 < n && class(c(1)) != 0 { i + 1 } else { i };
+                let kind = class(chars[s].1);
+                let e = (s..n).find(|&j| class(chars[j].1) != kind).unwrap_or(n);
+                // The last space of a run stays with the text after it.
+                if kind == 0 && e < n && e - i > 1 {
+                    e - 1
+                } else {
+                    e
+                }
+            }
+        };
+        out.push((at(i), at(e)));
+        i = e;
     }
     out
 }
@@ -1350,6 +1575,7 @@ mod tekken_tests {
             Cased {
                 digits,
                 contractions: false,
+                real_case: false,
             },
         )
         .into_iter()
@@ -1378,6 +1604,7 @@ mod tekken_tests {
             Cased {
                 digits: Digits::Left3,
                 contractions: true,
+                real_case: false,
             },
         )
         .into_iter()
@@ -1406,5 +1633,37 @@ mod tekken_tests {
         assert_eq!(split("你好 world。ok"), ["你好", " world", "。", "ok"]);
         assert_eq!(split("foo.bar == -x"), ["foo", ".bar", " ==", " -", "x"]);
         assert_eq!(split("a \u{1}\u{2}1"), ["a", " ", "\u{1}\u{2}", "1"]);
+    }
+
+    #[test]
+    fn gigachat_and_raon_split_like_llama_cpp() {
+        let cfg = super::Cased {
+            digits: super::Digits::Left3,
+            contractions: true,
+            real_case: true,
+        };
+        let split = |t: &'static str| -> Vec<&str> { super::pre_tokenize_cased(t, cfg).into_iter().map(|(s, e)| &t[s..e]).collect() };
+        assert_eq!(split("ПриветМир it's 12345"), ["Привет", "Мир", " it's", " ", "123", "45"]);
+        let split = |t: &'static str| -> Vec<&str> { super::pre_tokenize_raon(t).into_iter().map(|(s, e)| &t[s..e]).collect() };
+        assert_eq!(
+            split("The cat sat, ok  now\n x"),
+            ["The cat sat", ",", " ok", " ", " now", "\n", " x"]
+        );
+        assert_eq!(split("12345 a漢字b"), ["12", "345", " a", "漢字", "b"]);
+        assert_eq!(split("a //\n\n  b"), ["a", " //\n\n", " ", " b"]);
+    }
+
+    #[test]
+    fn flint_and_gpt2_split_like_llama_cpp() {
+        let split = |t: &'static str| -> Vec<&str> { super::pre_tokenize_flint(t).into_iter().map(|(s, e)| &t[s..e]).collect() };
+        assert_eq!(split("It's helloWorld 12345"), ["It's", " hello", "World", " ", "123", "45"]);
+        assert_eq!(split("HTTPServer ÇOK iyi"), ["HTTPServer", " ÇOK", " iyi"]);
+        assert_eq!(split("a\n\n  b);\nx"), ["a", "\n\n", " ", " b", ");\n", "x"]);
+        assert_eq!(split("你好 world。ok"), ["你好", " world", "。ok"]);
+        let split = |t: &'static str| -> Vec<&str> { super::pre_tokenize_gpt2(t).into_iter().map(|(s, e)| &t[s..e]).collect() };
+        assert_eq!(
+            split("It's 12345  x\n\ny!?"),
+            ["It", "'s", " 12345", " ", " x", "\n", "\n", "y", "!?"]
+        );
     }
 }

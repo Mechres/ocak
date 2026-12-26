@@ -28,6 +28,7 @@ pub(crate) fn qmmt_index(ty: WType) -> usize {
         WType::Q5_0 => 21,
         WType::Q5_1 => 22,
         WType::MXFP4 => 23,
+        WType::Q2_0 => 24,
     }
 }
 
@@ -55,6 +56,7 @@ pub(crate) fn qmmq_index(ty: WType) -> Option<usize> {
         WType::Q4_0 => Some(18),
         WType::Q5_1 => Some(19),
         WType::MXFP4 => Some(20),
+        WType::Q2_0 => Some(21),
         _ => None,
     }
 }
@@ -121,6 +123,26 @@ pub(crate) const QMMT_BN: u32 = 128;
 pub(crate) const QMMQ_BN: u32 = 256;
 /// Column tile of the grouped variant (16 * TN with -DGROUPED).
 pub(crate) const QMMG_BN: u32 = 32;
+
+/// Formats with the several-token matvec that takes 4 rows per subgroup.
+pub(crate) fn qmvqr_index(ty: WType) -> Option<usize> {
+    match ty {
+        WType::Q4K => Some(0),
+        WType::Q5K => Some(1),
+        WType::Q6K => Some(2),
+        WType::Q8_0 => Some(3),
+        WType::Q2K => Some(4),
+        WType::Q3K => Some(5),
+        WType::NVFP4 => Some(6),
+        WType::Q5_0 => Some(7),
+        WType::Q4_0 => Some(8),
+        WType::Q5_1 => Some(9),
+        WType::MXFP4 => Some(10),
+        WType::Q2_0 => Some(11),
+        _ => None,
+    }
+}
+
 /// Tokens per workgroup in mla_attn_prefill.comp (its TOKS).
 pub(crate) const MLA_PREFILL_TOKS: u32 = 2;
 
@@ -159,12 +181,12 @@ pub fn idx_score_slice() -> u32 {
 /// Chunkwise-parallel DeltaNet for large prefill batches (deltanet_chunk_128;
 /// env OCAK_DELTANET_CHUNK=1 enables). Reassociates the recurrence within a chunk.
 /// Measured (daemon, 64K-token prefill, adjacent pairs): on 939.6/944.4 vs off
-/// 896.6/921.2 tok/s (+2.5..4.8%), but at 185K tokens the chunkwise recurrence
-/// degenerates (512 tok of `!` in reasoning) while sequential stays coherent -
-/// float drift in the recurrent state over extreme lengths. Off by default.
+/// 896.6/921.2 tok/s (+2.5..4.8%), but a 185K-token prompt gave 512 tok of `!`.
+/// Likely NaN: the product of a chunk's gates could underflow to 0 and was divided
+/// by; it is a sum of logs now. Off until that prompt is measured again (on in tests).
 pub(crate) fn deltanet_chunk() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_DELTANET_CHUNK").is_ok_and(|v| v != "0"))
+    *V.get_or_init(|| cfg!(test) || std::env::var("OCAK_DELTANET_CHUNK").is_ok_and(|v| v != "0"))
 }
 
 /// Split-K target workgroup count for small-m tiled matmuls (env `OCAK_QMM_SPLITK`).
@@ -184,20 +206,24 @@ pub(crate) fn qmm_splitk_target(kblocks: u32, amd_apu: bool) -> u32 {
 /// Whether to use the wider TN=16 (BN=256) dense int8 GEMM variant for non-`HAS_MIN` formats.
 /// RDNA3/4 (larger VGPR file) gains 16–19% on IQ4_XS; RDNA2 (RX 6700 XT) spills VGPRs (-26..-45%),
 /// so default to TN=16 only on AMD RDNA3+ GPUs (overrideable with `OCAK_QMM_TN16=0|1`).
-pub(crate) fn use_qmm_tn16(vendor_id: u32, device_name: &str) -> bool {
+pub(crate) fn use_qmm_tn16(rdna3_plus: bool) -> bool {
     if let Ok(v) = std::env::var("OCAK_QMM_TN16") {
         return v != "0";
     }
-    if vendor_id != 0x1002 {
-        return false;
-    }
-    let up = device_name.to_ascii_uppercase();
-    [
-        "RX 7", "RX 8", "RX 9", "W7", "W8", "W9", "RADEON 7", "RADEON 8", "780M", "760M", "880M", "890M", "8050S", "8060S", "GFX11",
-        "GFX12",
-    ]
-    .iter()
-    .any(|p| up.contains(p))
+    rdna3_plus
+}
+
+/// Whether the GPU is AMD's RDNA3 or later, the first with an int8 dot product of mixed signedness. The name does not
+/// tell: "AMD Radeon AI PRO R9700" is RDNA4, "AMD Radeon Graphics" can be anything.
+pub(crate) fn is_rdna3_plus(vendor_id: u32, mixed_sign_dot: bool) -> bool {
+    vendor_id == 0x1002 && mixed_sign_dot
+}
+
+/// Whether the dense int8 prefill matmuls (`qmmq_*`) run in 32-lane subgroups on a GPU that also has wider ones: AMD
+/// before RDNA3. RX 6700 XT, 512-token prompts: +3% (Q4_K 545 -> 503 us per call, Q6_K 816 -> 767, Q8_0 361 -> 331);
+/// an RDNA3 card (gfx1102) is 3-17% faster at its own width.
+pub(crate) fn pin_dense_matmuls(vendor_id: u32, rdna3_plus: bool) -> bool {
+    vendor_id == 0x1002 && !rdna3_plus
 }
 
 /// Whether to use the integer-dot prefill matmul (`qmm_q8`) by default for this device. AMD APUs before RDNA2 (GCN 5 /
@@ -212,6 +238,17 @@ pub(crate) fn use_mmq_prefill(vendor_id: u32, integrated: bool, int8_dot: bool) 
 
 fn use_mmq_prefill_default(vendor_id: u32, integrated: bool, int8_dot: bool) -> bool {
     vendor_id != 0x1002 || !integrated || int8_dot
+}
+
+/// Whether the int8 matvec for 2 to 8 tokens takes 4 rows per subgroup (`qmv_q8r.comp`), which reads the activations a
+/// quarter as often. RX 6700 XT, Q4_K, 5120 x 17408: 4 tokens 169 -> 147 us, 8 tokens 230 -> 177 us. It needs some 110
+/// registers per lane, far more than Intel has at 32 lanes, and is untested on NVIDIA, so only AMD GPUs with an int8 dot
+/// product use it unless `OCAK_QMV_ROWS` = 0 or 1 says otherwise.
+pub(crate) fn row_tiles(vendor_id: u32, int8_dot: bool) -> bool {
+    match std::env::var("OCAK_QMV_ROWS") {
+        Ok(v) => v != "0",
+        Err(_) => vendor_id == 0x1002 && int8_dot,
+    }
 }
 
 /// Smallest batch that uses the tiled prefill matmul (env `OCAK_QMMT_MIN`, default 9 = `qmv_q8` `MAXB + 1`).
@@ -254,6 +291,14 @@ fn qmmt_default(vendor_id: u32, integrated: bool, any_width: bool) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dense_matmuls_pinned_before_rdna3() {
+        let pin = |vendor, mixed_sign_dot| super::pin_dense_matmuls(vendor, super::is_rdna3_plus(vendor, mixed_sign_dot));
+        assert!(pin(0x1002, false));
+        assert!(!pin(0x1002, true));
+        assert!(!pin(0x10de, true));
+    }
+
     #[test]
     fn tiled_matmul_threshold_by_gpu() {
         let default = |v, i| super::qmmt_default(v, i, super::qmm_any_width_default(v, i));

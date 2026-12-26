@@ -3,7 +3,7 @@
 //!
 //! `cargo test --release -p ocak-engine --test hostile_models -- --ignored` corrupts it `OCAK_FUZZ_ITERS` times from
 //! `OCAK_FUZZ_SEED` on; the seed is printed before each file, so the last one names a crash.
-use ocak_engine::engine::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+use ocak_engine::engine::{BackendKind, EngineOptions, FinishReason, GenRequest, Generated, NativeEngine, ThinkingCfg};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[derive(Clone, Debug)]
@@ -396,6 +396,60 @@ fn gpt_oss_scales_rope_in_every_layer() {
     near(t[32], 1.0 + 0.1 * 32f64.ln());
 }
 
+/// The tiny model's greedy reply to "abc" with token `open` named `<|channel>` and `close` named `<channel|>`, on the
+/// single-request path and in a slot.
+fn channel_reply(open: usize, close: usize, json_mode: bool) -> ocak_engine::engine::GenResult {
+    let mut toks = Model::tiny().tokens();
+    (toks[open], toks[close]) = ("<|channel>".into(), "<channel|>".into());
+    let types = (0..toks.len()).map(|i| if i == open || i == close { 4 } else { 1 }).collect();
+    let m = Model::tiny()
+        .set("tokenizer.ggml.tokens", Kv::Strs(toks))
+        .set("tokenizer.ggml.token_type", Kv::Ints(types));
+    let p = std::env::temp_dir().join(format!("ocak-channel-{}.gguf", std::process::id()));
+    std::fs::write(&p, m.bytes()).unwrap();
+    let opts = EngineOptions {
+        backend: BackendKind::CpuAvx2,
+        max_ctx: 128,
+        kv_pages: 16,
+    };
+    let mut e = NativeEngine::load(&p, opts).unwrap();
+    std::fs::remove_file(&p).ok();
+    let req = GenRequest {
+        prompt: "abc".into(),
+        max_tokens: 6,
+        parse_special: true,
+        sampler: ocak_engine::SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode,
+        json_schema: None,
+        logprobs: Some(2),
+        thinking: None,
+        images: Vec::new(),
+    };
+    let solo = e.generate(&req, |_, _| true).unwrap();
+    let mut slots = vec![e.open_slot(req).unwrap()];
+    while !e.step_slots(&mut slots, |_, _, _| true).unwrap()[0] {}
+    assert_eq!(solo.tokens, e.close_slot(slots.remove(0)).tokens);
+    solo
+}
+
+/// Gemma 4 may start with a reasoning block, also an empty one. JSON comes after it, but only if the model wants the block.
+#[test]
+fn json_starts_after_the_models_own_channel() {
+    const SPACE: u32 = 3;
+    let free = channel_reply(40, 41, false);
+    let (wanted, runner_up) = (free.tokens[0], free.logprobs[0].top[1].0);
+    let close = free.tokens[2];
+    let json = channel_reply(wanted as usize, close as usize, true).tokens;
+    assert_eq!(json[..3], free.tokens[..3]);
+    assert!(json[3..].iter().all(|&t| t == SPACE), "not JSON: {json:?}");
+    let json = channel_reply(runner_up as usize, close as usize, true).tokens;
+    assert!(json.iter().all(|&t| t == SPACE), "not JSON: {json:?}");
+}
+
 #[test]
 fn tuned_models_run() {
     for (what, m) in tuned() {
@@ -410,6 +464,174 @@ fn tuned_models_run() {
     }
     let e = run(&m.bytes(), "ab<|extra|>", BackendKind::CpuAvx2).unwrap_err();
     assert!(e.contains("<|extra|>") && e.starts_with("generate:"), "{e}");
+}
+
+/// A tiny model and a greedy request as `ocakd` passes one without `max_tokens`. The model never ends its reply by
+/// itself: the end token's logit is always 0, below that of some other token.
+fn lone_request(mut m: Model, backend: BackendKind) -> (NativeEngine, GenRequest) {
+    let head = m.tensors.iter_mut().find(|t| t.name == "output.weight").unwrap();
+    head.data[2 * N_EMBD as usize..3 * N_EMBD as usize].fill(0.0);
+    let p = std::env::temp_dir().join(format!("ocak-lone-{}-{:?}.gguf", std::process::id(), std::thread::current().id()));
+    std::fs::write(&p, m.bytes()).unwrap();
+    let opts = EngineOptions {
+        backend,
+        max_ctx: 128,
+        kv_pages: 16,
+    };
+    let mut e = NativeEngine::load(&p, opts).unwrap();
+    std::fs::remove_file(&p).ok();
+    e.set_prompt_lookup(true);
+    let req = GenRequest {
+        prompt: "abc".into(),
+        max_tokens: usize::MAX,
+        parse_special: true,
+        sampler: ocak_engine::SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    (e, req)
+}
+
+/// Logits that are all NaN end a request with an error, not with token 0 up to the length limit. Here they begin after
+/// the first token of the reply, whose embedding is broken.
+fn nan_output_is_an_error(backend: BackendKind) {
+    let broken = |tokens: std::ops::Range<usize>| {
+        let mut m = Model::tiny();
+        let embd = m.tensors.iter_mut().find(|t| t.name == "token_embd.weight").unwrap();
+        embd.data[tokens.start * N_EMBD as usize..tokens.end * N_EMBD as usize].fill(f32::NAN);
+        lone_request(m, backend)
+    };
+    let (mut e, mut greedy) = lone_request(Model::tiny(), backend);
+    greedy.max_tokens = 8;
+    let first = e.generate(&greedy, |_, _| true).unwrap().tokens[0];
+    let (mut e, _) = broken(first as usize..first as usize + 1);
+    let mut sampled = greedy.clone();
+    (sampled.sampler.temperature, sampled.sampler.top_k) = (0.8, 1);
+    for req in [&greedy, &sampled] {
+        let mut got = Vec::new();
+        let r = e.generate(req, |t, _| {
+            got.push(t);
+            true
+        });
+        assert!(
+            matches!(r, Err(ocak_engine::EngineError::Nan)) && got == [first],
+            "{backend:?}: {got:?}"
+        );
+        // One sequence fails the call, two do not fail each other.
+        let mut slots = vec![e.open_slot(req.clone()).unwrap()];
+        e.step_slots(&mut slots, |_, _, _| true).unwrap();
+        assert!(matches!(
+            e.step_slots(&mut slots, |_, _, _| true),
+            Err(ocak_engine::EngineError::Nan)
+        ));
+        slots = (0..2).map(|_| e.open_slot(req.clone()).unwrap()).collect();
+        while !e.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
+        assert!(slots.into_iter().all(|s| e.close_slot(s).tokens == [first]));
+    }
+    // A prompt that breaks the model is not kept for the requests after it.
+    let (mut e, _) = broken(0..Model::tiny().tokens().len());
+    let long = GenRequest {
+        prompt: "abc".repeat(12).into(),
+        ..greedy
+    };
+    for _ in 0..2 {
+        assert!(matches!(e.generate(&long, |_, _| true), Err(ocak_engine::EngineError::Nan)));
+        let mut slots = vec![e.open_slot(long.clone()).unwrap()];
+        assert!(e.step_slots(&mut slots, |_, _, _| true).is_err());
+        e.close_slot(slots.remove(0));
+    }
+    assert_eq!(e.pager_stats().hits, 0, "{backend:?}");
+}
+
+#[test]
+fn nan_output_is_an_error_cpu() {
+    nan_output_is_an_error(BackendKind::CpuAvx2);
+}
+
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn nan_output_is_an_error_vulkan() {
+    nan_output_is_an_error(BackendKind::Vulkan);
+}
+
+/// With context shifting, a model that repeats itself would answer such a request forever.
+#[test]
+fn server_reply_ends_with_the_context() {
+    let (mut e, req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    let mut n = 0;
+    let on_chunk = |_: u32, _: &str| {
+        n += 1;
+        n < 400
+    };
+    let Generated::Done(r) = e.generate_yielding(&req, on_chunk, &|| false).unwrap() else {
+        panic!("moved to a slot");
+    };
+    assert_eq!(r.finish_reason, FinishReason::Length, "{} tokens", r.tokens.len());
+}
+
+/// The limit ends a reasoning block with the model's own tag, on the single-request path and in a slot.
+#[test]
+fn reasoning_limit_closes_the_block() {
+    const OPEN: usize = 40;
+    const CLOSE: usize = 41;
+    const LIMIT: usize = 3;
+    for (open, close) in [("<think>", "</think>"), ("<|channel>", "<channel|>")] {
+        let mut toks = Model::tiny().tokens();
+        (toks[OPEN], toks[CLOSE]) = (open.into(), close.into());
+        let types = (0..toks.len()).map(|i| if i == OPEN || i == CLOSE { 4 } else { 1 }).collect();
+        let m = Model::tiny()
+            .set("tokenizer.ggml.tokens", Kv::Strs(toks))
+            .set("tokenizer.ggml.token_type", Kv::Ints(types));
+        let (mut e, req) = lone_request(m, BackendKind::CpuAvx2);
+        let free = GenRequest {
+            prompt: format!("{open}abc").into(),
+            max_tokens: 2 * LIMIT,
+            ..req
+        };
+        let mut want = e.generate(&free, |_, _| true).unwrap().tokens;
+        want.truncate(LIMIT);
+        want.push(CLOSE as u32);
+        // JSON starts after the block, so it changes nothing inside.
+        for json_mode in [false, true] {
+            let req = GenRequest {
+                json_mode,
+                thinking: Some(ThinkingCfg { max_tokens: LIMIT }),
+                ..free.clone()
+            };
+            let solo = e.generate(&req, |_, _| true).unwrap();
+            let mut slots = vec![e.open_slot(req).unwrap()];
+            while !e.step_slots(&mut slots, |_, _, _| true).unwrap()[0] {}
+            for r in [solo, e.close_slot(slots.remove(0))] {
+                assert!(
+                    r.tokens.starts_with(&want),
+                    "{open}, JSON {json_mode}: {:?}, not {want:?}",
+                    r.tokens
+                );
+            }
+        }
+    }
+}
+
+/// Prompt lookup exists only on the single-request path.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn lone_dense_request_runs_where_it_can_draft() {
+    let (mut e, req) = lone_request(Model::tiny(), BackendKind::Vulkan);
+    assert!(e.slots_only_when_concurrent(&req));
+    let json = GenRequest {
+        json_mode: true,
+        ..req.clone()
+    };
+    assert!(!e.slots_only_when_concurrent(&json), "JSON is not drafted");
+    e.set_prompt_lookup(false);
+    assert!(!e.slots_only_when_concurrent(&req), "prompt lookup is off");
 }
 
 /// Tensors of other sizes than the metadata says must not make the GPU read past a buffer. A matrix brings its own row
@@ -528,14 +750,16 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
         }
     }
     if rng.below(2) == 0 {
-        const ARCHS: [&str; 19] = [
+        const ARCHS: [&str; 27] = [
             "qwen2",
             "qwen3",
             "gemma2",
             "gemma3",
             "gemma4",
+            "diffusion-gemma",
             "phi3",
             "mistral3",
+            "dream",
             "olmo2",
             "lfm2",
             "lfm2moe",
@@ -548,6 +772,12 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
             "deepseek2",
             "nemotron_h_moe",
             "dory2",
+            "zaya1",
+            "flint",
+            "aion",
+            "sensenova_loop",
+            "gigachat4",
+            "raon1",
         ];
         m = m.arch(ARCHS[rng.below(ARCHS.len())]);
     }

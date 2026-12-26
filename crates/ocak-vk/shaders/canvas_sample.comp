@@ -1,0 +1,103 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// One step of a diffusion canvas (`ocak-engine/src/canvas.rs`), one workgroup per row of logits: the best token, one
+// drawn from softmax(x * inv_temp) by adding Gumbel noise, the entropy, and the tokens of at least probability 1 / LIST
+// (at most LIST of them) with their probabilities, in an order that does not depend on timing.
+#define LIST 2048u
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer R { uint res[]; };   // [row][best, drawn, entropy, list length]
+layout(set = 0, binding = 2) writeonly buffer L { uint list[]; };  // [row][LIST tokens, LIST probabilities]
+layout(push_constant) uniform PC { uint n; float inv_temp; uint seed; uint row0; } pc;
+shared float s_val[64];
+shared uint s_idx[64];
+shared uint s_cnt[256];
+
+uint hash(uint v) {
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+// The largest value over the workgroup with its token, the first one of equals.
+void top(inout float v, inout uint idx) {
+    float m = subgroupMax(v);
+    uint i = subgroupMin(v == m ? idx : 0xFFFFFFFFu);
+    if (gl_SubgroupInvocationID == 0u) { s_val[gl_SubgroupID] = m; s_idx[gl_SubgroupID] = i; }
+    barrier();
+    v = s_val[0];
+    idx = s_idx[0];
+    for (uint s = 1u; s < gl_NumSubgroups; s++) {
+        if (s_val[s] > v || (s_val[s] == v && s_idx[s] < idx)) { v = s_val[s]; idx = s_idx[s]; }
+    }
+    barrier();
+}
+
+float total(float v) {
+    float t = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_val[gl_SubgroupID] = t;
+    barrier();
+    t = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) t += s_val[s];
+    barrier();
+    return t;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint base = row * pc.n;
+    float m = -3.4e38;
+    uint best = 0xFFFFFFFFu;
+    for (uint v = tid; v < pc.n; v += 256u) {
+        float y = x[base + v];
+        if (y > m) { m = y; best = v; }
+    }
+    top(m, best);
+
+    uint key = hash(pc.seed + pc.row0 + row);
+    float z = 0.0, s = 0.0, high = -3.4e38;
+    uint drawn = 0xFFFFFFFFu;
+    for (uint v = tid; v < pc.n; v += 256u) {
+        float d = (x[base + v] - m) * pc.inv_temp;
+        float e = exp(d);
+        z += e;
+        s += e * d;
+        float y = d - log(-log((float(hash(key ^ v) >> 9u) + 0.5) / 8388608.0));
+        if (y > high) { high = y; drawn = v; }
+    }
+    z = total(z);
+    s = total(s);
+    top(high, drawn);
+
+    float least = z / float(LIST);
+    uint n = 0u;
+    for (uint v = tid; v < pc.n; v += 256u) {
+        if (exp((x[base + v] - m) * pc.inv_temp) >= least) n++;
+    }
+    s_cnt[tid] = n;
+    barrier();
+    uint at = 0u, len = 0u;
+    for (uint t = 0u; t < 256u; t++) {
+        if (t < tid) at += s_cnt[t];
+        len += s_cnt[t];
+    }
+    uint lbase = row * 2u * LIST;
+    for (uint v = tid; v < pc.n; v += 256u) {
+        float e = exp((x[base + v] - m) * pc.inv_temp);
+        if (e >= least && at < LIST) {
+            list[lbase + at] = v;
+            list[lbase + LIST + at] = floatBitsToUint(e / z);
+            at++;
+        }
+    }
+    if (tid == 0u) {
+        // Without a best token every logit is NaN.
+        best = best < pc.n ? best : 0u;
+        uint r = 4u * (pc.row0 + row);
+        res[r] = best;
+        res[r + 1u] = drawn < pc.n ? drawn : best;
+        res[r + 2u] = floatBitsToUint(max(log(z) - s / z, 0.0));
+        res[r + 3u] = min(len, LIST);
+    }
+}

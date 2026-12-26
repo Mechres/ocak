@@ -1,16 +1,19 @@
 //! Native transformer engine: llama/qwen2/qwen3/gemma3 dense and Qwen3-MoE GGUF models on Vulkan or CPU.
 pub mod arch;
-pub mod asr;
-pub mod audio_gemma;
-#[cfg(feature = "vulkan")]
-pub mod audio_gemma_vk;
+pub mod audio;
+pub mod canvas;
 pub mod config;
 pub mod cpu_exec;
+pub mod delta_mla_exec;
+#[cfg(feature = "vulkan")]
+pub mod delta_mla_vk;
 #[cfg(feature = "vulkan")]
 pub mod dflash;
 pub mod dory2_exec;
 #[cfg(feature = "vulkan")]
 pub mod dory2_vk;
+mod draft_gate;
+pub mod drafter;
 pub mod engine;
 pub mod exec;
 pub mod expert_cache;
@@ -23,6 +26,7 @@ pub mod hip_exec;
 pub mod inkling_exec;
 #[cfg(feature = "hip")]
 pub mod inkling_hip;
+mod lookup;
 pub mod mtp;
 pub mod nemochonk_exec;
 #[cfg(feature = "vulkan")]
@@ -30,11 +34,13 @@ pub mod nemochonk_vk;
 pub mod nemotron_h_exec;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_h_vk;
+mod nn;
 pub mod qwen4_exec;
 #[cfg(feature = "hip")]
 pub mod qwen4_hip;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_vk;
+mod safetensors;
 pub mod sampler;
 #[cfg(feature = "vulkan")]
 mod seq_store;
@@ -56,6 +62,9 @@ pub mod vk_exec;
 pub mod xing_exec;
 #[cfg(feature = "hip")]
 pub mod xing_hip;
+pub mod zaya_exec;
+#[cfg(feature = "vulkan")]
+pub mod zaya_vk;
 
 pub use config::{is_native_arch, ModelConfig};
 pub use engine::{

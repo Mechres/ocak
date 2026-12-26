@@ -1,3 +1,5 @@
+use crate::canvas::{CanvasGuess, CanvasStep};
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("unsupported model: {0}")]
@@ -8,12 +10,21 @@ pub enum EngineError {
     Backend(String),
     #[error("context overflow: {0}")]
     Context(String),
+    /// A request the model cannot take, such as an unknown language.
+    #[error("{0}")]
+    Input(String),
     #[error("KV cache exhausted")]
     KvExhausted,
     /// No device memory for another hybrid sequence slot right now; retry once one finishes.
     #[error("all recurrent-state slots are in use")]
     SlotsBusy,
+    /// No logit is a number: the model's state is broken, and every further token would be token 0.
+    #[error("the model's output is not a number (NaN)")]
+    Nan,
 }
+
+/// What the sampler and the Vulkan argmax give instead of a token when no logit is a number.
+pub const NO_TOKEN: u32 = u32::MAX;
 
 impl EngineError {
     /// True when the GPU device (or the driver context) is gone: after a driver reset every further
@@ -33,7 +44,7 @@ impl EngineError {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Out {
     pub logits: bool,
     pub hidden: bool,
@@ -215,6 +226,26 @@ pub trait Executor: Send {
             Err(EngineError::Unsupported("multi-token rollback".into()))
         }
     }
+    /// Most tokens the model drafts for itself per step (`self_draft`); 0 for models that do not.
+    fn self_drafts(&self) -> usize {
+        0
+    }
+    /// Positions after `pos` that `self_draft` writes to in the KV cache; the caller provides their pages.
+    fn self_draft_reach(&self) -> usize {
+        0
+    }
+    /// Up to `n` tokens the model expects after `token` at `pos`, everything before `pos` being evaluated. The next
+    /// `forward_verify_*` also prepares the drafts of the step after it.
+    fn self_draft(&mut self, _token: u32, _pos: usize, _n: usize, _page_table: &[u32]) -> Result<Vec<u32>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// Runs a canvas (`ModelConfig::canvas`) through the model and keeps what the next step conditions on. The caller
+    /// provides the pages; the text takes the place of what this writes to the KV cache.
+    fn denoise(&mut self, _step: &CanvasStep, _page_table: &[u32]) -> Result<CanvasGuess, EngineError> {
+        Err(EngineError::Unsupported(
+            "canvas models are not implemented for this executor".into(),
+        ))
+    }
     /// Runs a continuous multi-slot decode batch across independent sequences (each with its own `pos` and `page_table`),
     /// returning one logits vector per slot when supported.
     fn forward_multi_slot(&mut self, _slots: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
@@ -339,6 +370,10 @@ pub trait Executor: Send {
         u32,
     )> {
         None
+    }
+    /// Whether the CPU computes a part of every step (neurons that did not fit into VRAM).
+    fn cpu_share(&self) -> bool {
+        false
     }
     /// Configure target layer indices whose residual-stream inputs (`inpL`) are captured during forward passes
     /// (for DFlash feature fusion). Pass an empty slice to disable.

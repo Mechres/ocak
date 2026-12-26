@@ -54,7 +54,7 @@ struct DFlash2Selector {
 
 pub struct DFlashDrafter {
     /// Decides step by step whether drafting pays; keeps what it learned from one turn to the next.
-    pub(crate) gate: DraftGate,
+    pub(crate) gate: crate::draft_gate::DraftGate,
     g: Arc<GgufFile>,
     ctx: Arc<VkContext>,
     /// Target model's shared token embedding and LM head weights.
@@ -142,6 +142,9 @@ fn upload_opt_f32(ctx: &Arc<VkContext>, g: &GgufFile, name: &str) -> Result<Opti
     }
 }
 
+/// VRAM left free next to the drafter's weights: its caches and scratch buffers take about 120 MiB of it.
+const VRAM_MARGIN: u64 = 512 << 20;
+
 fn upload_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Result<Wt, EngineError> {
     let ti = req_t(g, name)?;
     let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
@@ -166,13 +169,6 @@ fn upload_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Resul
     })
 }
 
-fn upload_opt_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Result<Option<Wt>, EngineError> {
-    match g.tensor(name) {
-        Some(_) => Ok(Some(upload_wt(ctx, g, name, gtt)?)),
-        None => Ok(None),
-    }
-}
-
 impl DFlashDrafter {
     /// Try to discover a `dflash-*.gguf` sibling next to `model_path` (or via `OCAK_DFLASH_MODEL`),
     /// and load it if it matches the target model's embedding dimension and vocabulary.
@@ -194,7 +190,7 @@ impl DFlashDrafter {
                 return None;
             }
         } else {
-            find_dflash_sibling(model_path)?
+            crate::drafter::find(model_path)?
         };
         let g = match GgufFile::open(&dflash_path) {
             Ok(g) => Arc::new(g),
@@ -274,28 +270,35 @@ impl DFlashDrafter {
             return Err(EngineError::Unsupported("dflash: invalid target_layers".into()));
         }
 
-        // Decide VRAM vs GTT placement for DFlash weights: put in VRAM only if there is ample free VRAM
-        // after the target model is already loaded; otherwise place in GTT so target layers stay resident.
+        // The target model is loaded by now. Each weight goes to VRAM while `VRAM_MARGIN` stays free, the rest to host
+        // memory: a drafter that is mostly in VRAM is nearly as fast as one that is all there.
         let wt_bytes: u64 = g
             .tensors
             .iter()
             .filter(|t| !t.name.starts_with("selector_predecessor") && !t.name.starts_with("selector_successor"))
             .map(|t| t.n_bytes)
             .sum();
-        let force_gtt = std::env::var("OCAK_DFLASH_GTT").is_ok_and(|v| v != "0");
         let free_vram = crate::gpu_mem::amd_telemetry(&ctx)
             .map(|t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes))
             .or_else(|| crate::gpu_mem::free_vram(&ctx))
             .unwrap_or(0);
-        let use_gtt = force_gtt || free_vram < wt_bytes + (768u64 << 20);
-        eprintln!(
-            "ocak: dflash weights ({:.2} GiB) -> {} (free VRAM {:.2} GiB)",
-            wt_bytes as f64 / (1u64 << 30) as f64,
-            if use_gtt { "host memory (GTT)" } else { "VRAM" },
-            free_vram as f64 / (1u64 << 30) as f64,
-        );
+        let mut room = if std::env::var("OCAK_DFLASH_GTT").is_ok_and(|v| v != "0") {
+            0
+        } else {
+            free_vram.saturating_sub(VRAM_MARGIN)
+        };
+        let mut in_vram = 0u64;
+        let mut weight = |name: &str| {
+            let n = req_t(&g, name)?.n_bytes;
+            let fits = n <= room;
+            if fits {
+                room -= n;
+                in_vram += n;
+            }
+            upload_wt(&ctx, &g, name, !fits)
+        };
 
-        let fc = upload_wt(&ctx, &g, "fc.weight", use_gtt)?;
+        let fc = weight("fc.weight")?;
         let enc_norm = upload_f32(&ctx, &g, "enc.output_norm.weight")?;
         let output_norm = upload_f32(&ctx, &g, "output_norm.weight")?;
         let dummy_factors = ctx.create_device_buffer(4).map_err(be)?;
@@ -307,19 +310,25 @@ impl DFlashDrafter {
             layers.push(DFlashLayer {
                 attn_norm: upload_f32(&ctx, &g, &p("attn_norm.weight"))?,
                 attn_conv_base: upload_opt_f32(&ctx, &g, &p("attn_conv_base"))?,
-                attn_conv_proj: upload_opt_wt(&ctx, &g, &p("attn_conv_proj.weight"), use_gtt)?,
-                wq: upload_wt(&ctx, &g, &p("attn_q.weight"), use_gtt)?,
-                wk: upload_wt(&ctx, &g, &p("attn_k.weight"), use_gtt)?,
-                wv: upload_wt(&ctx, &g, &p("attn_v.weight"), use_gtt)?,
-                wo: upload_wt(&ctx, &g, &p("attn_output.weight"), use_gtt)?,
+                attn_conv_proj: g
+                    .tensor(&p("attn_conv_proj.weight"))
+                    .map(|_| weight(&p("attn_conv_proj.weight")))
+                    .transpose()?,
+                wq: weight(&p("attn_q.weight"))?,
+                wk: weight(&p("attn_k.weight"))?,
+                wv: weight(&p("attn_v.weight"))?,
+                wo: weight(&p("attn_output.weight"))?,
                 q_norm: upload_opt_f32(&ctx, &g, &p("attn_q_norm.weight"))?,
                 k_norm: upload_opt_f32(&ctx, &g, &p("attn_k_norm.weight"))?,
                 ffn_norm: upload_f32(&ctx, &g, &p("ffn_norm.weight"))?,
                 ffn_conv_base: upload_opt_f32(&ctx, &g, &p("ffn_conv_base"))?,
-                ffn_conv_proj: upload_opt_wt(&ctx, &g, &p("ffn_conv_proj.weight"), use_gtt)?,
-                w_gate: upload_wt(&ctx, &g, &p("ffn_gate.weight"), use_gtt)?,
-                w_up: upload_wt(&ctx, &g, &p("ffn_up.weight"), use_gtt)?,
-                w_down: upload_wt(&ctx, &g, &p("ffn_down.weight"), use_gtt)?,
+                ffn_conv_proj: g
+                    .tensor(&p("ffn_conv_proj.weight"))
+                    .map(|_| weight(&p("ffn_conv_proj.weight")))
+                    .transpose()?,
+                w_gate: weight(&p("ffn_gate.weight"))?,
+                w_up: weight(&p("ffn_up.weight"))?,
+                w_down: weight(&p("ffn_down.weight"))?,
                 k_cache: ctx.create_device_buffer(kv_buf_bytes).map_err(be)?,
                 v_cache: ctx.create_device_buffer(kv_buf_bytes).map_err(be)?,
             });
@@ -329,7 +338,7 @@ impl DFlashDrafter {
             let rank = g.arch_u64("selector_rank").unwrap_or(256) as usize;
             let top_k = g.arch_u64("selector_top_k").unwrap_or(16) as usize;
             Some(DFlash2Selector {
-                hidden: upload_wt(&ctx, &g, "selector_hidden.weight", use_gtt)?,
+                hidden: weight("selector_hidden.weight")?,
                 prev_ti: req_t(&g, "selector_predecessor.weight")?.clone(),
                 next_ti: req_t(&g, "selector_successor.weight")?.clone(),
                 rank,
@@ -338,6 +347,13 @@ impl DFlashDrafter {
         } else {
             None
         };
+
+        eprintln!(
+            "ocak: dflash weights: {:.2} of {:.2} GiB in VRAM, the rest in host memory (VRAM was {:.2} GiB free)",
+            in_vram as f64 / (1u64 << 30) as f64,
+            wt_bytes as f64 / (1u64 << 30) as f64,
+            free_vram as f64 / (1u64 << 30) as f64,
+        );
 
         let max_b = block_size.max(INJECT_CHUNK);
         let mk = |n_f32: usize| ctx.create_device_buffer((n_f32.max(1) * 4) as u64).map_err(be);
@@ -412,7 +428,7 @@ impl DFlashDrafter {
             topk_vals_buf,
             ctx_pos: 0,
             ctx_len: 0,
-            gate: DraftGate::default(),
+            gate: Default::default(),
             cached_tokens: Vec::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
         })
@@ -1010,97 +1026,6 @@ impl DFlashDrafter {
     }
 }
 
-/// Whether to draft the next step. Drafting costs a drafter pass and a verify of many rows, which is slow when either runs
-/// from host memory: on Muse Glimmer 30B at 12 GB code goes at 27 tok/s with drafts and 11.5 without, prose at 7 and 12.
-/// So both ways are timed, and the slower one is only tried again now and then, ever more rarely while it stays slower.
-#[derive(Debug, Default)]
-pub(crate) struct DraftGate {
-    /// Without the drafter (plain steps and prompt lookup).
-    plain: Pace,
-    /// With it, since drafting resumed.
-    drafted: Pace,
-    /// Drafted steps since drafting resumed.
-    steps: u32,
-    /// Tokens to do without the drafter before trying it again.
-    plain_left: u32,
-    /// `plain_left` for the next time drafting turns out slower.
-    pause: u32,
-}
-
-/// Seconds and tokens of recent steps, older ones counting less.
-#[derive(Debug, Default)]
-struct Pace {
-    secs: f64,
-    tokens: f64,
-}
-
-impl Pace {
-    fn add(&mut self, secs: f64, tokens: usize, keep: f64) {
-        self.secs = keep * self.secs + secs;
-        self.tokens = keep * self.tokens + tokens as f64;
-    }
-
-    fn per_token(&self) -> f64 {
-        self.secs / self.tokens
-    }
-}
-
-impl DraftGate {
-    const MIN_PAUSE: u32 = 12;
-    const MAX_PAUSE: u32 = 96;
-
-    pub fn draft_now(&self) -> bool {
-        self.plain_left == 0
-    }
-
-    /// A new answer: drafting gets a fresh chance, after a few plain steps if those were never timed.
-    pub fn new_turn(&mut self) {
-        self.plain_left = if self.plain.tokens == 0.0 { 3 } else { 0 };
-        self.pause = Self::MIN_PAUSE;
-        self.resume();
-    }
-
-    fn resume(&mut self) {
-        (self.drafted, self.steps) = (Pace::default(), 0);
-    }
-
-    /// A step without the drafter that produced `tokens`.
-    pub fn plain_step(&mut self, mut secs: f64, tokens: usize) {
-        if self.plain.tokens > 0.0 {
-            // A single slow step (another program, a page fault) should not count for much.
-            secs = secs.min(4.0 * self.plain.per_token() * tokens as f64);
-        }
-        self.plain.add(secs, tokens, 0.9);
-        if self.plain_left > 0 {
-            self.plain_left = self.plain_left.saturating_sub(tokens as u32);
-            if self.plain_left == 0 {
-                self.resume();
-            }
-        }
-    }
-
-    /// A drafted step that produced `tokens` (at least one).
-    pub fn drafted_step(&mut self, secs: f64, tokens: usize) {
-        self.drafted.add(secs, tokens, 0.8);
-        self.steps += 1;
-        if self.plain.tokens == 0.0 {
-            return;
-        }
-        let ratio = self.drafted.per_token() / self.plain.per_token();
-        // Two steps show a clear loss, more are needed for a close one.
-        if (self.steps >= 2 && ratio > 2.0) || (self.steps >= 3 && ratio > 1.3) || (self.steps >= 8 && ratio > 1.1) {
-            // Where one try costs as much as many plain steps (fast plain steps, a long context), tries are rarer, from
-            // the first one on.
-            let lost = (self.drafted.secs / self.plain.per_token() - self.drafted.tokens).max(0.0);
-            self.pause = self.pause.max((8.0 * (lost - 4.0)) as u32);
-            self.plain_left = self.pause;
-            self.pause = (self.pause * 2).min(Self::MAX_PAUSE.max((16.0 * lost) as u32));
-        } else if self.steps >= 12 {
-            self.pause = Self::MIN_PAUSE;
-        }
-    }
-}
-
 /// True if a matching `dflash-*.gguf` sibling (or `OCAK_DFLASH_MODEL`) is available and DFlash is not disabled.
 pub fn has_dflash_for(model_path: &Path) -> bool {
     if std::env::var("OCAK_DFLASH").is_ok_and(|v| v == "0") {
@@ -1109,7 +1034,7 @@ pub fn has_dflash_for(model_path: &Path) -> bool {
     if let Ok(p) = std::env::var("OCAK_DFLASH_MODEL") {
         return std::path::Path::new(&p).exists();
     }
-    find_dflash_sibling(model_path).is_some()
+    crate::drafter::find(model_path).is_some()
 }
 
 /// How many positions right before `n` a ring of `cap` that was written up to `end` still holds, at most `window`.
@@ -1117,47 +1042,9 @@ fn window_left(n: usize, end: usize, cap: usize, window: usize) -> usize {
     n.saturating_sub(end.saturating_sub(cap)).min(window)
 }
 
-/// Whether a file name is a DFlash drafter's: `dflash-<model>-<quant>.gguf` or `<model>-DFlash2-<quant>.gguf`.
-fn is_drafter_name(lower: &str) -> bool {
-    lower.starts_with("dflash-") || lower.contains("-dflash")
-}
-
-/// Whether the drafter file `drafter` belongs to the model file stem `model` (both lower case). `<model>-dflash2-*` names
-/// the model it was made for, which the stem must start with; `dflash-*` has to contain the stem's first three parts
-/// (`Muse-Glimmer-1.5-30B-INT4-Q4_K` -> `dflash-Muse-Glimmer-1.5-30B-Q4_K_M`).
-fn drafter_fits(drafter: &str, model: &str) -> bool {
-    let name = drafter.strip_prefix("dflash-").unwrap_or(drafter);
-    if let Some((base, _)) = name.split_once("-dflash") {
-        return !base.is_empty()
-            && model
-                .strip_prefix(base)
-                .is_some_and(|r| r.is_empty() || r.starts_with(['-', '.', '_']));
-    }
-    let prefix = model.split('-').take(3).collect::<Vec<_>>().join("-");
-    drafter.starts_with("dflash-") && !prefix.is_empty() && name.contains(&prefix)
-}
-
-/// The drafter next to `model_path` that belongs to it, the smallest (fastest) file if there are several.
-fn find_dflash_sibling(model_path: &Path) -> Option<std::path::PathBuf> {
-    let dir = model_path.parent()?;
-    let stem = model_path.file_stem()?.to_str()?.to_ascii_lowercase();
-    if is_drafter_name(&stem) {
-        return None;
-    }
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-            name.ends_with(".gguf") && drafter_fits(&name, &stem)
-        })
-        .min_by_key(|p| (std::fs::metadata(p).map_or(u64::MAX, |m| m.len()), p.clone()))
-}
-
 #[cfg(test)]
-mod name_tests {
-    use super::{drafter_fits, window_left};
+mod window_tests {
+    use super::window_left;
 
     #[test]
     fn rewound_ring_keeps_what_was_not_overwritten() {
@@ -1166,75 +1053,5 @@ mod name_tests {
         assert_eq!(window_left(5000, 5000, 2080, 2048), 2048);
         assert_eq!(window_left(4500, 5000, 2080, 2048), 1580);
         assert_eq!(window_left(1000, 5000, 2080, 2048), 0);
-    }
-
-    #[test]
-    fn drafters_go_with_their_model() {
-        let muse = "dflash-muse-glimmer-1.5-30b-q4_k_m.gguf";
-        assert!(drafter_fits(muse, "muse-glimmer-1.5-30b-int4-q4_k"));
-        assert!(!drafter_fits(muse, "lfm3-1.7b-q4_k_m"));
-        for d in ["lfm3-1.7b-dflash2-q8_0.gguf", "dflash-lfm3-1.7b-dflash2-q8_0.gguf"] {
-            assert!(drafter_fits(d, "lfm3-1.7b-q4_k_m"));
-            assert!(drafter_fits(d, "lfm3-1.7b-ad-q6_k"));
-            assert!(drafter_fits(d, "lfm3-1.7b"));
-            assert!(!drafter_fits(d, "lfm3-vl-2b-q4_k_m"));
-            assert!(!drafter_fits(d, "lfm3-1.7bx-q4_k_m"));
-        }
-        assert!(!drafter_fits("lfm3-1.7b-q8_0.gguf", "lfm3-1.7b-q4_k_m"));
-    }
-}
-
-#[cfg(test)]
-mod gate_tests {
-    use super::DraftGate;
-
-    /// Seconds for `n` tokens of text whose drafted steps give `per_step(token index)` tokens, with the step times of Muse
-    /// Glimmer 30B on a 12 GB card (plain 85 ms, drafted 220 ms).
-    fn run(g: &mut DraftGate, n: usize, per_step: impl Fn(usize) -> usize) -> f64 {
-        let (mut done, mut t) = (0, 0.0);
-        g.new_turn();
-        while done < n {
-            let (secs, k) = if g.draft_now() { (0.220, per_step(done)) } else { (0.085, 1) };
-            if g.draft_now() {
-                g.drafted_step(secs, k);
-            } else {
-                g.plain_step(secs, k);
-            }
-            done += k;
-            t += secs;
-        }
-        t
-    }
-
-    #[test]
-    fn picks_the_faster_way() {
-        let mut g = DraftGate::default();
-        let (plain, code) = (400.0 * 0.085, 400.0 / 7.0 * 0.220);
-        // Code from the start, and prose from the start: close to the better way in both.
-        assert!(run(&mut g, 400, |_| 7) < 1.08 * code);
-        assert!(run(&mut g, 400, |_| 1) < 1.15 * plain);
-        // Prose that turns into code, and back.
-        let mixed = 200.0 * 0.085 + 200.0 / 7.0 * 0.220;
-        assert!(run(&mut g, 400, |i| if i < 200 { 1 } else { 7 }) < 1.4 * mixed);
-        assert!(run(&mut g, 400, |i| if i < 200 { 7 } else { 1 }) < 1.2 * mixed);
-    }
-
-    #[test]
-    fn expensive_tries_are_rare() {
-        // A 58K-token context on an RX 6900 XT: plain 32 ms, drafted 550 ms with little accepted.
-        let mut g = DraftGate::default();
-        g.new_turn();
-        let (mut done, mut t) = (0, 0.0);
-        while done < 600 {
-            let (secs, k) = if g.draft_now() { (0.550, 2) } else { (0.032, 1) };
-            if g.draft_now() {
-                g.drafted_step(secs, k);
-            } else {
-                g.plain_step(secs, k);
-            }
-            done += k;
-            t += secs;
-        }
-        assert!(t < 1.2 * 600.0 * 0.032, "{t}");
     }
 }

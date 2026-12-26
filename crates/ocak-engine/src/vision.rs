@@ -10,8 +10,8 @@
 //!   LayerNorm'd and projected to the decoder width
 //! - `v.post_ln`, then the patch merger (`mm.0`, GELU, `mm.2`) giving one decoder-width embedding per 2x2 patches.
 
-use crate::asr::layer_norm;
 use crate::exec::EngineError;
+use crate::nn::layer_norm;
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
 use rayon::prelude::*;

@@ -51,6 +51,7 @@ enum Kv {
     F32(&'static str, f32),
     Bool(&'static str, bool),
     Ints(&'static str, Vec<i32>),
+    Floats(&'static str, Vec<f32>),
     Strs(&'static str, Vec<String>),
 }
 
@@ -86,6 +87,15 @@ fn write_gguf(path: &std::path::Path, kvs: &[Kv], tensors: &[T]) {
                 push_str(&mut b, k);
                 b.extend_from_slice(&9u32.to_le_bytes());
                 b.extend_from_slice(&5u32.to_le_bytes());
+                b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                for x in v {
+                    b.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Kv::Floats(k, v) => {
+                push_str(&mut b, k);
+                b.extend_from_slice(&9u32.to_le_bytes());
+                b.extend_from_slice(&6u32.to_le_bytes());
                 b.extend_from_slice(&(v.len() as u64).to_le_bytes());
                 for x in v {
                     b.extend_from_slice(&x.to_le_bytes());
@@ -229,7 +239,7 @@ fn tokens() -> Vec<u32> {
     (0..21).map(|i| (i * 11 + 3) % V as u32).collect() // crosses a KV page boundary
 }
 
-fn logits_per_token(ex: &mut CpuExec) -> Vec<f32> {
+fn logits_per_token(ex: &mut dyn Executor) -> Vec<f32> {
     let toks = tokens();
     for (i, &t) in toks.iter().enumerate() {
         let last = i + 1 == toks.len();
@@ -247,7 +257,7 @@ fn logits_per_token(ex: &mut CpuExec) -> Vec<f32> {
     ex.logits().to_vec()
 }
 
-fn logits_batched(ex: &mut CpuExec) -> Vec<f32> {
+fn logits_batched(ex: &mut dyn Executor) -> Vec<f32> {
     ex.forward_batch(
         &tokens(),
         0,
@@ -853,7 +863,10 @@ fn gemma2_cpu_vk_and_hip_match() {
     let _ = std::fs::remove_file(&path);
 }
 
-fn build_gemma4_moe(path: &std::path::Path) {
+const CANVAS: usize = 32;
+
+/// With `canvas`: DiffusionGemma, the same layers with a second output scale, and self-conditioning.
+fn build_gemma4_moe(path: &std::path::Path, canvas: bool) {
     let mut r = Rng(0x445566778899AABB);
     let mut mat = |name: String, dims: &[u64]| {
         let n: u64 = dims.iter().product();
@@ -921,37 +934,56 @@ fn build_gemma4_moe(path: &std::path::Path) {
             data: vec![0.85],
             rotate: false,
         });
+        if canvas {
+            ts.push(norm(p("enc_layer_output_scale.weight"), 1, -1.0));
+        }
     }
     ts.push(norm("output_norm.weight".into(), E, 1.5));
     ts.push(mat("output.weight".into(), &[e, V as u64]));
-    let kvs = vec![
-        Kv::Str("general.architecture", "gemma4".into()),
-        Kv::U32("gemma4.block_count", n_layer as u32),
-        Kv::U32("gemma4.embedding_length", E as u32),
-        Kv::U32("gemma4.attention.head_count", NH as u32),
-        Kv::U32("gemma4.attention.head_count_kv", NKV as u32),
-        Kv::U32("gemma4.attention.key_length", hd_full as u32),
-        Kv::U32("gemma4.attention.key_length_swa", hd_swa as u32),
-        Kv::U32("gemma4.attention.sliding_window", 4),
-        Kv::Ints("gemma4.attention.sliding_window_pattern", pat.to_vec()),
-        Kv::U32("gemma4.attention.shared_kv_layers", 0),
-        Kv::U32("gemma4.feed_forward_length", FF as u32),
-        Kv::U32("gemma4.expert_count", n_exp as u32),
-        Kv::U32("gemma4.expert_used_count", 2),
-        Kv::U32("gemma4.expert_feed_forward_length", ff_exp as u32),
-        Kv::F32("gemma4.final_logit_softcapping", 30.0),
-        Kv::U32("gemma4.context_length", 256),
-        Kv::F32("gemma4.rope.freq_base", 1_000_000.0),
-        Kv::F32("gemma4.rope.freq_base_swa", 10_000.0),
-        Kv::F32("gemma4.attention.layer_norm_rms_epsilon", 1e-6),
+    if canvas {
+        ts.push(norm("self_cond_pre_norm.weight".into(), E, 1.0));
+        ts.push(mat("self_cond_gate.weight".into(), &[e, FF as u64]));
+        ts.push(mat("self_cond_up.weight".into(), &[e, FF as u64]));
+        ts.push(mat("self_cond_down.weight".into(), &[FF as u64, e]));
+    }
+    let mut kvs = vec![
+        Kv::U32("block_count", n_layer as u32),
+        Kv::U32("embedding_length", E as u32),
+        Kv::U32("attention.head_count", NH as u32),
+        Kv::U32("attention.head_count_kv", NKV as u32),
+        Kv::U32("attention.key_length", hd_full as u32),
+        Kv::U32("attention.key_length_swa", hd_swa as u32),
+        // 40 - 24 is a whole number of pages: a canvas starts its window at one on the GPU.
+        Kv::U32("attention.sliding_window", if canvas { 24 } else { 4 }),
+        Kv::Ints("attention.sliding_window_pattern", pat.to_vec()),
+        Kv::U32("attention.shared_kv_layers", 0),
+        Kv::U32("feed_forward_length", FF as u32),
+        Kv::U32("expert_count", n_exp as u32),
+        Kv::U32("expert_used_count", if canvas { 8 } else { 2 }),
+        Kv::U32("expert_feed_forward_length", ff_exp as u32),
+        Kv::F32("final_logit_softcapping", 30.0),
+        Kv::U32("context_length", 256),
+        Kv::F32("rope.freq_base", 1_000_000.0),
+        Kv::F32("rope.freq_base_swa", 10_000.0),
+        Kv::F32("attention.layer_norm_rms_epsilon", 1e-6),
     ];
+    let arch = if canvas { "diffusion-gemma" } else { "gemma4" };
+    for kv in &mut kvs {
+        if let Kv::U32(k, _) | Kv::F32(k, _) | Kv::Ints(k, _) = kv {
+            *k = Box::leak(format!("{arch}.{k}").into_boxed_str());
+        }
+    }
+    kvs.push(Kv::Str("general.architecture", arch.into()));
+    if canvas {
+        kvs.push(Kv::U32("diffusion.canvas_length", CANVAS as u32));
+    }
     write_gguf(path, &kvs, &ts);
 }
 
 #[test]
 fn gemma4_moe_cpu_vk_and_hip_match() {
     let path = std::env::temp_dir().join(format!("ocak-gemma4-moe-synth-{}.gguf", std::process::id()));
-    build_gemma4_moe(&path);
+    build_gemma4_moe(&path, false);
     let g = Arc::new(GgufFile::open(&path).unwrap());
     let cfg = ModelConfig::from_gguf(&g).unwrap();
     let m = cfg.moe.unwrap();
@@ -1005,6 +1037,58 @@ fn gemma4_moe_cpu_vk_and_hip_match() {
             let mut hip_ms = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, 2).unwrap();
             verify_hip_multi_slot(&g, &cfg, &mut hip_ms, "gemma4_moe_cached");
         }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A prompt and three steps of a canvas after it, then the text that takes its place; the logits after that. The second
+/// step is so hot that the third one is conditioned on almost the same mixture whatever the rounding.
+fn run_canvas(ex: &mut dyn Executor) -> (Vec<ocak_engine::canvas::CanvasGuess>, Vec<f32>) {
+    const PAGES: [u32; 5] = [2, 0, 3, 1, 4];
+    let out = |logits| Out { logits, hidden: false };
+    let toks = |n: usize, k: usize| -> Vec<u32> { (0..n).map(|i| ((i * k + 3) % V) as u32).collect() };
+    ex.forward_batch(&toks(39, 11), 0, &PAGES, out(false)).unwrap();
+    let guesses = [(7, 0.7, true), (13, 5.0, true), (17, 0.7, false)].map(|(k, temp, first)| {
+        let step = ocak_engine::canvas::CanvasStep {
+            tokens: &toks(CANVAS, k),
+            pos: 39,
+            temp,
+            first,
+            seed: 5,
+        };
+        ex.denoise(&step, &PAGES).unwrap()
+    });
+    ex.forward_batch(&toks(20, 3), 39, &PAGES, out(true)).unwrap();
+    (guesses.to_vec(), ex.logits().to_vec())
+}
+
+#[test]
+fn canvas_cpu_and_vk_match() {
+    let path = std::env::temp_dir().join(format!("ocak-canvas-synth-{}.gguf", std::process::id()));
+    build_gemma4_moe(&path, true);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    let c = cfg.canvas.as_ref().unwrap();
+    assert_eq!((c.len, c.max_steps, c.out_scale.len()), (CANVAS, 48, 4));
+    assert_ne!(c.out_scale, cfg.layer_out_scale);
+    let (a, logits) = run_canvas(&mut CpuExec::new(g.clone(), cfg.clone(), 5).unwrap());
+    assert_eq!(a[0].best.len(), CANVAS);
+    #[cfg(feature = "vulkan")]
+    for host_layers in [0, 2] {
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 5, host_layers, None) else {
+            break;
+        };
+        let (b, vk_logits) = run_canvas(&mut vk);
+        // So small a random model makes much of the rounding of the KV cache, and its tokens are nearly equally likely.
+        let off = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32;
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            let drawn = x.drawn.iter().zip(&y.drawn).filter(|(x, y)| x == y).count();
+            let (err, change) = (off(&x.entropy, &y.entropy), off(&a[0].entropy, &a[2].entropy));
+            eprintln!("canvas step {i} with {host_layers} host layers: entropy off by {err} of {change}, {drawn} drawn tokens agree");
+            assert!(err < 0.12 && err < change / 3.0 && drawn >= CANVAS * 7 / 8);
+        }
+        assert_logits_match("text after a canvas VK vs CPU", &logits, &vk_logits);
     }
     let _ = std::fs::remove_file(&path);
 }
@@ -1184,7 +1268,8 @@ fn glm4moe_cpu_vk_and_hip_match() {
     let _ = std::fs::remove_file(&path);
 }
 
-fn build_mistral3(path: &std::path::Path) {
+/// `nld`: as Nemotron-Labs-Diffusion, with queries that grow with the position and a mask token.
+fn build_mistral3(path: &std::path::Path, nld: bool) {
     let mut r = Rng(0x3333_7788_99AA_BBCC);
     let mut mat = |name: String, dims: &[u64]| {
         let n: u64 = dims.iter().product();
@@ -1219,7 +1304,7 @@ fn build_mistral3(path: &std::path::Path) {
     }
     ts.push(ones("output_norm.weight".into(), E));
     ts.push(mat("output.weight".into(), &[e, V as u64]));
-    let kvs = vec![
+    let mut kvs = vec![
         Kv::Str("general.architecture", "mistral3".into()),
         Kv::U32("mistral3.block_count", n_layer as u32),
         Kv::U32("mistral3.embedding_length", E as u32),
@@ -1233,13 +1318,24 @@ fn build_mistral3(path: &std::path::Path) {
         Kv::F32("mistral3.rope.freq_base", 1000000.0),
         Kv::F32("mistral3.attention.layer_norm_rms_epsilon", 1e-5),
     ];
+    if nld {
+        kvs.extend([
+            Kv::Str("mistral3.rope.scaling.type", "yarn".into()),
+            Kv::F32("mistral3.rope.scaling.factor", 16.0),
+            Kv::F32("mistral3.rope.scaling.yarn_log_multiplier", 1.0),
+            Kv::U32("mistral3.rope.scaling.original_context_length", 4),
+            Kv::F32("mistral3.attention.temperature_scale", 0.7),
+            Kv::U32("nemotron_labs.diffusion.block_length", 32),
+            Kv::U32("tokenizer.ggml.mask_token_id", 7),
+        ]);
+    }
     write_gguf(path, &kvs, &ts);
 }
 
 #[test]
 fn mistral3_cpu_vk_and_hip_match() {
     let path = std::env::temp_dir().join(format!("ocak-mistral3-synth-{}.gguf", std::process::id()));
-    build_mistral3(&path);
+    build_mistral3(&path, false);
     let g = Arc::new(GgufFile::open(&path).unwrap());
     let cfg = ModelConfig::from_gguf(&g).unwrap();
     assert!(cfg.rope_mode == 0 && cfg.moe.is_none() && cfg.attn_scale == Some(0.2));
@@ -1253,6 +1349,59 @@ fn mistral3_cpu_vk_and_hip_match() {
     assert!(err_cpu < 1e-5, "mistral3 CPU batched != per-token (err={err_cpu})");
 
     verify_vk_and_hip("mistral3", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The diffusion variant: growing queries on every path, and drafts that leave no trace in what follows.
+#[test]
+fn mask_drafting_mistral3_cpu_and_vk_match() {
+    let path = std::env::temp_dir().join(format!("ocak-nld-synth-{}.gguf", std::process::id()));
+    build_mistral3(&path, true);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert_eq!(cfg.attn_temp, Some((0.7, 4)));
+    assert_eq!(cfg.mask_drafts.map(|m| (m.mask_token, m.block)), Some((7, 32)));
+    assert!((cfg.query_scale(9) - (1.0 + 0.7 * 3f32.ln())).abs() < 1e-6 && cfg.query_scale(3) == 1.0);
+
+    let want = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    let batched = logits_batched(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    assert_logits_match("CPU batched", &want, &batched);
+    let mut plain = cfg.clone();
+    plain.attn_temp = None;
+    let other = logits_per_token(&mut CpuExec::new(g.clone(), plain, 4).unwrap());
+    assert!(
+        want.iter().zip(&other).any(|(a, b)| (a - b).abs() > 1e-3),
+        "the scale has no effect"
+    );
+
+    #[cfg(feature = "vulkan")]
+    {
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+            assert_logits_match("VK per token", &want, &logits_per_token(&mut vk));
+            assert_logits_match("VK batched", &want, &logits_batched(&mut vk));
+            let toks = tokens();
+            let (k, n) = (6, toks.len());
+            let out = |logits| Out { logits, hidden: false };
+            vk.forward_batch(&toks[..k], 0, &PT, out(false)).unwrap();
+            let drafts = vk.self_draft(toks[k], k, 3, &PT).unwrap();
+            assert_eq!(drafts.len(), 3);
+            assert_eq!(drafts, vk.self_draft(toks[k], k, 3, &PT).unwrap());
+            let (rows, _) = vk.forward_verify_logits(&toks[k..k + 3], k, &PT).unwrap().unwrap();
+            let mut cpu = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+            for (i, &t) in toks[..k + 3].iter().enumerate() {
+                cpu.forward(t, i, &PT, out(true)).unwrap();
+                if i >= k {
+                    // Not the argmax: two logits of this random model are almost equal.
+                    let far = |(a, b): (&f32, &f32)| (a - b).abs() > 0.02 * a.abs().max(1.0);
+                    assert!(!cpu.logits().iter().zip(&rows[i - k]).any(far), "VK verify, row {}", i - k);
+                }
+            }
+            vk.self_draft(toks[k + 3], k + 3, 3, &PT).unwrap();
+            vk.forward_batch(&toks[k + 3..n], k + 3, &PT, out(true)).unwrap();
+            assert_logits_match("VK after drafting", &want, vk.logits());
+        }
+    }
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1794,6 +1943,364 @@ fn dory2_bad_metadata_is_refused() {
         assert!(ocak_engine::dory2_vk::Dory2VkExec::new(g, 64).is_err(), "{pattern} {k_heads}");
     }
     let _ = std::fs::remove_file(&path);
+}
+
+/// A small ZAYA1 with draft heads: 3 layers, 4 query heads of 32, 4 experts. `conv_kernel` is the one in the metadata.
+fn build_zaya(path: &std::path::Path, conv_kernel: u32) {
+    let mut r = Rng(0x5A59_4131_1122_3344);
+    let mut ts = Vec::new();
+    let mut mat = |name: String, dims: &[usize], scale: f32| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| r.next() * scale).collect(),
+            rotate: false,
+        });
+    };
+    let [nh, hd, exps, ff, nr] = [4usize, 32, 4, 64, 32];
+    let qk = (nh + 2) * hd;
+    mat("token_embd.weight".into(), &[E, V], 1.0);
+    for n in ["output_norm.weight", "res_scale_in.weight", "res_scale_in.bias"] {
+        mat(n.into(), &[E], 1.0);
+    }
+    mat("tidar_output.weight".into(), &[E, V], 1.0);
+    for n in ["dspark_markov_w1.weight", "dspark_markov_w2.weight"] {
+        mat(n.into(), &[32, V], 0.5);
+    }
+    for l in 0..3 {
+        let mut m = |s: &str, dims: &[usize]| mat(format!("blk.{l}.{s}"), dims, 1.0);
+        for n in [
+            "attn_norm",
+            "ffn_norm",
+            "attn_res_scale_hs",
+            "attn_resid_scale",
+            "ffn_res_scale_hs",
+            "ffn_resid_scale",
+        ] {
+            m(&format!("{n}.weight"), &[E]);
+        }
+        m("attn_resid_scale.bias", &[E]);
+        m("ffn_resid_scale.bias", &[E]);
+        m("attn_q.weight", &[E, nh * hd]);
+        m("attn_k.weight", &[E, 2 * hd]);
+        m("attn_v.weight", &[E, 2 * hd]);
+        m("attn_output.weight", &[nh * hd, E]);
+        m("ssm_conv1d.weight", &[2, qk]);
+        m("ssm_conv1d.bias", &[qk]);
+        m("cca_conv_grp.weight", &[hd, hd, nh + 2, 2]);
+        m("cca_conv_grp.bias", &[qk]);
+        m("cca_temp.weight", &[2]);
+        m("ffn_gate_inp.weight", &[E, nr]);
+        if l > 0 {
+            m("ffn_router_eda.weight", &[nr]);
+        }
+        m("ffn_router_norm.weight", &[nr]);
+        for n in ["ffn_router_fc1", "ffn_router_fc2"] {
+            m(&format!("{n}.weight"), &[nr, nr]);
+            m(&format!("{n}.bias"), &[nr]);
+        }
+        m("ffn_gate_inp.bias", &[nr]);
+        m("ffn_router_out.weight", &[nr, exps + 1]);
+        m("exp_probs_b.bias", &[exps + 1]);
+        m("ffn_gate_up_exps.weight", &[E, 2 * ff, exps]);
+        m("ffn_down_exps.weight", &[ff, E, exps]);
+    }
+    let mut kvs = vec![
+        Kv::Str("general.architecture", "zaya1".into()),
+        Kv::F32("zaya1.attention.layer_norm_rms_epsilon", 1e-5),
+        Kv::F32("zaya1.rope.freq_base", 10000.0),
+    ];
+    for (k, v) in [
+        ("zaya1.block_count", 3),
+        ("zaya1.context_length", 256),
+        ("zaya1.embedding_length", E as u32),
+        ("zaya1.attention.head_count", nh as u32),
+        ("zaya1.attention.head_count_kv", 2),
+        ("zaya1.attention.key_length", hd as u32),
+        ("zaya1.attention.value_length", hd as u32),
+        ("zaya1.rope.dimension_count", hd as u32 / 2),
+        ("zaya1.expert_count", exps as u32),
+        ("zaya1.expert_used_count", 1),
+        ("zaya1.expert_feed_forward_length", ff as u32),
+        ("zaya1.ssm.conv_kernel", conv_kernel),
+        ("zaya1.router_hidden_size", nr as u32),
+    ] {
+        kvs.push(Kv::U32(k, v));
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+/// The Vulkan executor gives the CPU's logits and drafts: token by token, in batches, after a rejected draft, and next to
+/// a canvas, which must not change the tokens around it.
+#[test]
+fn zaya_cpu_and_vk_match() {
+    use ocak_engine::zaya_exec::ZayaCpuExec;
+    let path = std::env::temp_dir().join(format!("ocak-zaya-synth-{}.gguf", std::process::id()));
+    build_zaya(&path, 2);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let toks = tokens();
+    let n = toks.len();
+    let out = |logits| Out { logits, hidden: false };
+    let mut cpu = ZayaCpuExec::with_drafts(g.clone(), 64, true).unwrap();
+    for (i, &t) in toks.iter().enumerate() {
+        cpu.forward(t, i, &PT, out(true)).unwrap();
+    }
+    let want = cpu.logits().to_vec();
+    assert!(want.iter().all(|v| v.is_finite()));
+
+    // Prefix, drafts, a verification with a canvas of which only the first two tokens stay, the rest of the prompt.
+    let k = 6;
+    let wrong: Vec<u32> = toks[k..k + 2].iter().copied().chain([toks[1], toks[2]]).collect();
+    let run = |e: &mut dyn Executor| {
+        e.reset_recurrent().unwrap();
+        e.forward_batch(&toks[..k], 0, &PT, out(false)).unwrap();
+        let first = e.self_draft(toks[k], k, 4, &PT).unwrap();
+        let (rows, _) = e.forward_verify_logits(&wrong, k, &PT).unwrap().unwrap();
+        e.restore_recurrent_to(1).unwrap();
+        let next = e.self_draft(toks[k + 2], k + 2, 4, &PT).unwrap();
+        e.forward_batch(&toks[k + 2..], k + 2, &PT, out(true)).unwrap();
+        (first, next, rows, e.logits().to_vec())
+    };
+    let c = run(&mut cpu);
+    assert_eq!((c.0.len(), c.1.len()), (4, 4));
+    assert_logits_match("zaya CPU after a rejected draft", &want, &c.3);
+
+    #[cfg(feature = "vulkan")]
+    if ocak_vk::VkContext::new().is_ok() {
+        let mut vk = ocak_engine::zaya_vk::ZayaVkExec::with_drafts(g.clone(), 64, true).unwrap();
+        for (i, &t) in toks.iter().enumerate() {
+            vk.forward(t, i, &PT, out(true)).unwrap();
+        }
+        assert_logits_match("zaya VK per token vs CPU", &want, vk.logits());
+        vk.reset_recurrent().unwrap();
+        vk.forward_batch(&toks, 0, &PT, out(true)).unwrap();
+        assert_logits_match("zaya VK batched vs CPU", &want, vk.logits());
+        let v = run(&mut vk);
+        assert_eq!((&c.0, &c.1), (&v.0, &v.1), "drafts");
+        for (c, v) in c.2.iter().zip(&v.2) {
+            assert_logits_match("zaya VK verify vs CPU", c, v);
+        }
+        assert_logits_match("zaya VK after a rejected draft", &want, &v.3);
+        // The state exported right after a rejected draft is the one before it.
+        vk.reset_recurrent().unwrap();
+        vk.forward_batch(&toks[..k], 0, &PT, out(false)).unwrap();
+        vk.forward_verify_argmax(&wrong, k, &PT).unwrap().unwrap();
+        vk.restore_recurrent_to(1).unwrap();
+        let state = vk.export_linear_state().unwrap().unwrap();
+        vk.forward_batch(&toks[..4], k + 2, &PT, out(true)).unwrap();
+        assert!(!vk.import_linear_state(&state[1..]).unwrap());
+        assert!(vk.import_linear_state(&state).unwrap());
+        vk.forward_batch(&toks[k + 2..n], k + 2, &PT, out(true)).unwrap();
+        assert_logits_match("zaya VK resumed", &want, vk.logits());
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn zaya_bad_metadata_is_refused() {
+    let path = std::env::temp_dir().join(format!("ocak-zaya-bad-{}.gguf", std::process::id()));
+    build_zaya(&path, 3);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    assert!(ocak_engine::zaya_exec::ZayaCpuExec::new(g, 64).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+/// GigaChat 4 (`gigachat4`) or Raon-1 mini (`raon1`), one dense layer and two with experts, the second one MLA. `heads` is
+/// the head count in the metadata.
+fn build_delta_mla(path: &std::path::Path, raon: bool, heads: u32) {
+    let mut r = Rng(0x6167_4C4F_1122_3344);
+    let mut ts = Vec::new();
+    let mut mat = |name: String, dims: &[usize]| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| r.next()).collect(),
+            rotate: false,
+        });
+    };
+    let [d, rank, q_rank, latent, exps, ff, ff_dense] = [128usize, 16, 32, 512, 8, 32, 96];
+    let (hk, v_dim) = if raon { (NH, 128) } else { (NH / 2, 32) };
+    let (kd, vd) = (hk * d, NH * v_dim);
+    let norm = |mat: &mut dyn FnMut(String, &[usize]), name: String, n: usize| {
+        mat(format!("{name}.weight"), &[n]);
+        if !raon {
+            mat(format!("{name}_gate_up.weight"), &[n, rank]);
+            mat(format!("{name}_gate_down.weight"), &[rank, n]);
+        }
+    };
+    mat("token_embd.weight".into(), &[E, V]);
+    mat("output.weight".into(), &[E, V]);
+    norm(&mut mat, "output_norm".into(), E);
+    for l in 0..3 {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        for n in ["attn_norm", "ffn_norm"] {
+            norm(&mut mat, p(n), E);
+        }
+        if raon {
+            for s in ["attn", "ffn"] {
+                mat(p(&format!("hc_{s}_fn.weight")), &[4 * E, 17]);
+                mat(p(&format!("hc_{s}_base.weight")), &[17]);
+                mat(p(&format!("hc_{s}_scale.weight")), &[4]);
+            }
+        } else {
+            for n in ["post_attention_norm", "post_ffw_norm"] {
+                norm(&mut mat, p(n), E);
+            }
+        }
+        if l == 1 {
+            for (n, w) in [("attn_q_a_norm", q_rank), ("attn_kv_a_norm", latent)] {
+                norm(&mut mat, p(n), w);
+            }
+            for (n, dims) in [
+                ("attn_q_a", &[E, q_rank][..]),
+                ("attn_q_b", &[q_rank, NH * 192]),
+                ("attn_kv_a_mqa", &[E, latent + 64]),
+                ("attn_k_b", &[128, latent, NH]),
+                ("attn_v_b", &[latent, 128, NH]),
+                ("attn_gate", &[E, NH * 128]),
+                ("attn_output", &[NH * 128, E]),
+            ] {
+                mat(p(&format!("{n}.weight")), dims);
+            }
+        } else {
+            mat(p("ssm_a"), &[NH]);
+            mat(p("ssm_norm.weight"), &[v_dim]);
+            mat(p("ssm_beta.weight"), &[E, NH]);
+            if raon {
+                for (n, w) in [("q", kd), ("k", kd), ("v", vd)] {
+                    mat(p(&format!("attn_{n}.weight")), &[E, w]);
+                    mat(p(&format!("ssm_conv1d_{n}.weight")), &[4, 1, w]);
+                }
+                mat(p("ssm_f_a.weight"), &[E, rank * 2]);
+                mat(p("ssm_f_b.weight"), &[rank * 2, kd]);
+                mat(p("ssm_rda.weight"), &[E, NH]);
+                mat(p("ssm_dt.bias"), &[kd]);
+                mat(p("ssm_g.weight"), &[E, vd]);
+                mat(p("attn_output.weight"), &[vd, E]);
+            } else {
+                mat(p("attn_qkv.weight"), &[E, 2 * kd + vd]);
+                mat(p("ssm_conv1d.weight"), &[4, 2 * kd + vd]);
+                mat(p("ssm_alpha.weight"), &[E, NH]);
+                mat(p("ssm_dt.bias"), &[NH]);
+                mat(p("attn_gate.weight"), &[E, vd]);
+                mat(p("ssm_out.weight"), &[vd, E]);
+            }
+        }
+        let mut glu = |s: &str, ff: usize, n: &[usize]| {
+            mat(p(&format!("ffn_gate{s}.weight")), &[&[E, ff], n].concat());
+            mat(p(&format!("ffn_up{s}.weight")), &[&[E, ff], n].concat());
+            mat(p(&format!("ffn_down{s}.weight")), &[&[ff, E], n].concat());
+        };
+        if l == 0 {
+            glu("", ff_dense, &[]);
+        } else {
+            glu("_exps", ff, &[exps]);
+            glu("_shexp", ff, &[]);
+            mat(p("ffn_gate_inp.weight"), &[E, exps]);
+            mat(p("exp_probs_b.bias"), &[exps]);
+        }
+    }
+    let mut kvs = if raon {
+        vec![
+            Kv::Str("general.architecture", "raon1".into()),
+            Kv::Ints("raon1.attention.head_count_kv", vec![0, 1, 0]),
+            Kv::F32("raon1.kda.gate_lower_bound", -5.0),
+            Kv::F32("raon1.activation.situ_beta", 0.2),
+            Kv::F32("raon1.activation.situ_linear_beta", 0.1),
+        ]
+    } else {
+        vec![
+            Kv::Str("general.architecture", "gigachat4".into()),
+            Kv::Ints("gigachat4.attention.recurrent_layers", vec![1, 0, 1]),
+            Kv::Floats("gigachat4.swiglu_clamp_exp", vec![0.05; 3]),
+            Kv::F32("gigachat4.expert_weights_scale", 2.5),
+            Kv::F32("gigachat4.rope.freq_base", 100000.0),
+            Kv::F32("gigachat4.rope.scaling.factor", 32.0),
+            Kv::F32("gigachat4.rope.scaling.yarn_log_multiplier", 0.1),
+            Kv::F32("gigachat4.final_logit_softcapping", 0.5),
+        ]
+    };
+    for (k, v) in [
+        ("block_count", 3),
+        ("context_length", 256),
+        ("embedding_length", E as u32),
+        ("feed_forward_length", ff_dense as u32),
+        ("attention.head_count", heads),
+        ("attention.q_lora_rank", q_rank as u32),
+        ("attention.kv_lora_rank", latent as u32),
+        ("attention.key_length_mla", 192),
+        ("attention.value_length_mla", 128),
+        ("rope.dimension_count", 64),
+        ("leading_dense_block_count", 1),
+        ("expert_count", exps as u32),
+        ("expert_used_count", 3),
+        ("expert_shared_count", 1),
+        ("expert_feed_forward_length", ff as u32),
+        ("ssm.conv_kernel", 4),
+        ("ssm.time_step_rank", if raon { 2 * rank as u32 } else { NH as u32 }),
+        ("kda.head_dim", d as u32),
+        ("hyper_connection.count", 4),
+        ("ssm.group_count", hk as u32),
+        ("ssm.state_size", d as u32),
+        ("ssm.inner_size", vd as u32),
+    ] {
+        let k = format!("{}.{k}", if raon { "raon1" } else { "gigachat4" });
+        kvs.push(Kv::U32(k.leak(), v));
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn delta_mla_cpu_and_vk_match() {
+    for raon in [false, true] {
+        let path = std::env::temp_dir().join(format!("ocak-delta-mla-{raon}-{}.gguf", std::process::id()));
+        build_delta_mla(&path, raon, NH as u32);
+        let g = Arc::new(GgufFile::open(&path).unwrap());
+        // Long enough for every kind of prompt batch.
+        let toks: Vec<u32> = (0..104u32).map(|i| (i * 7 + i * i / 5) % V as u32).collect();
+        let out = |logits| Out { logits, hidden: false };
+        let mut cpu = ocak_engine::delta_mla_exec::DeltaMlaCpuExec::new(g.clone(), 128).unwrap();
+        for (i, &t) in toks.iter().enumerate() {
+            cpu.forward(t, i, &[], out(true)).unwrap();
+        }
+        let want = cpu.logits().to_vec();
+        assert!(want.iter().all(|v| v.is_finite()));
+        // These logits are small, so the tolerance follows their size.
+        #[cfg(feature = "vulkan")]
+        let close = |what: &str, got: &[f32]| {
+            let top = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let err = want.iter().zip(got).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            assert!(err <= 0.004 * top, "raon={raon} {what}: {err} of {top}");
+        };
+
+        #[cfg(feature = "vulkan")]
+        if ocak_vk::VkContext::new().is_ok() {
+            let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut vk = ocak_engine::delta_mla_vk::DeltaMlaVkExec::new(g.clone(), 128).unwrap();
+            for (i, &t) in toks.iter().enumerate() {
+                vk.forward(t, i, &[], out(true)).unwrap();
+            }
+            close("VK per token vs CPU", vk.logits());
+            // Batches of 84 (per-head keys), 16 (absorbed) and 4 rows, with the state after the first one restored.
+            vk.reset_recurrent().unwrap();
+            vk.forward_batch(&toks[..84], 0, &[], out(false)).unwrap();
+            let state = vk.export_linear_state().unwrap().unwrap();
+            vk.forward_batch(&toks[..4], 84, &[], out(true)).unwrap();
+            assert!(vk.import_linear_state(&state).unwrap());
+            vk.forward_batch(&toks[84..100], 84, &[], out(false)).unwrap();
+            vk.forward_batch(&toks[100..], 100, &[], out(true)).unwrap();
+            close("VK batched vs CPU", vk.logits());
+        }
+        // Metadata that does not fit the tensors is an error.
+        for heads in [0, 3, 8] {
+            build_delta_mla(&path, raon, heads);
+            let g = Arc::new(GgufFile::open(&path).unwrap());
+            assert!(ocak_engine::delta_mla_exec::DeltaMlaCpuExec::new(g, 64).is_err(), "{raon} {heads}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// LFM2 MoE: short convolutions and attention, a leading dense layer, then sigmoid-routed experts with a selection bias.

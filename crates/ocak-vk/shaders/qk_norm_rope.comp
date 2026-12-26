@@ -1,0 +1,33 @@
+#version 460
+// In place: RMSNorm of every head, then rotary positions over the pairs (i, i + hd / 2) unless theta is 0. Row r of the
+// heads starts at off + r * stride and has the position pos + r. One workgroup per head (x) and row (y).
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(push_constant) uniform PC { uint off; uint stride; uint hd; uint w_off; float eps; float theta; uint pos; } pc;
+shared float Sum[32];
+void main() {
+    uint i0 = gl_LocalInvocationID.x;
+    uint base = pc.off + gl_WorkGroupID.y * pc.stride + gl_WorkGroupID.x * pc.hd;
+    float s = 0.0;
+    for (uint i = i0; i < pc.hd; i += 32u) s += x[base + i] * x[base + i];
+    Sum[i0] = s;
+    barrier();
+    s = 0.0;
+    for (uint i = 0u; i < 32u; ++i) s += Sum[i];
+    s = inversesqrt(s / float(pc.hd) + pc.eps);
+    uint h2 = pc.hd / 2u;
+    for (uint i = i0; i < h2; i += 32u) {
+        float a = x[base + i] * s * w[pc.w_off + i];
+        float b = x[base + i + h2] * s * w[pc.w_off + i + h2];
+        float c = 1.0;
+        float n = 0.0;
+        if (pc.theta > 0.0) {
+            float r = float(pc.pos + gl_WorkGroupID.y) * pow(pc.theta, -float(2u * i) / float(pc.hd));
+            c = cos(r);
+            n = sin(r);
+        }
+        x[base + i] = a * c - b * n;
+        x[base + i + h2] = a * n + b * c;
+    }
+}

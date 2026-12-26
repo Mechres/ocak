@@ -1,0 +1,102 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// SenseNova Loop's two residual streams, one row per workgroup y. In this order, by `flags`:
+//   1 merge: [a, b] = mix * [a, b] + [p0, p1] * out, with the coefficients of the row's last route
+//   2 start: a = b = x
+//   4 route: x = a * i0 + b * i1 and the coefficients of the next merge (see `two_stream_route` in ocak-cpu)
+//   8 mean:  x = (a + b) / 2
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer S { float s[]; };           // [row][stream][n]
+layout(set = 0, binding = 1) buffer X { float x[]; };           // [row][n]
+layout(set = 0, binding = 2) readonly buffer O { float o[]; };  // [row][n]: the block's output
+layout(set = 0, binding = 3) buffer C { float coef[]; };        // [row][8]: p0, p1, mix
+layout(set = 0, binding = 4) readonly buffer W { float w[]; };  // [8 or 4][2n]
+layout(set = 0, binding = 5) readonly buffer B { float b[]; };
+layout(push_constant) uniform PC {
+    uint n;
+    uint flags;
+    uint iterations;  // 0: the mix is the identity
+    float pre_scale;
+} pc;
+shared float part[8][9];
+shared float total[9];
+shared float gate[2];
+float softplus(float v) { return max(v, 0.0) + log(1.0 + exp(-abs(v))); }
+float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint n = pc.n;
+    uint sa = row * 2u * n, sb = sa + n, xo = row * n, co = row * 8u;
+    bool merge = (pc.flags & 1u) != 0u, start = (pc.flags & 2u) != 0u;
+    bool route = (pc.flags & 4u) != 0u, mean = (pc.flags & 8u) != 0u;
+    uint nr = pc.iterations > 0u ? 8u : 4u;
+    float acc[9];
+    for (uint r = 0u; r < 9u; r++) acc[r] = 0.0;
+    float c[6];
+    for (uint i = 0u; i < 6u; i++) c[i] = merge ? coef[co + i] : 0.0;
+    for (uint i = tid; i < n; i += 256u) {
+        float a, d;
+        if (start) {
+            a = d = x[xo + i];
+        } else {
+            a = s[sa + i];
+            d = s[sb + i];
+        }
+        if (merge) {
+            float out_i = o[xo + i], a0 = a;
+            a = a0 * c[2] + d * c[3] + out_i * c[0];
+            d = a0 * c[4] + d * c[5] + out_i * c[1];
+        }
+        if (merge || start) {
+            s[sa + i] = a;
+            s[sb + i] = d;
+        }
+        if (mean) x[xo + i] = 0.5 * (a + d);
+        if (route) {
+            for (uint r = 0u; r < nr; r++) acc[r] += w[r * 2u * n + i] * a + w[r * 2u * n + n + i] * d;
+            acc[8] += a * a + d * d;
+        }
+    }
+    if (!route) return;
+    for (uint r = 0u; r < 9u; r++) {
+        float v = subgroupClusteredAdd(acc[r], 32u);
+        if ((tid & 31u) == 0u) part[tid >> 5][r] = v;
+    }
+    barrier();
+    if (tid < 9u) {
+        float v = 0.0;
+        for (uint j = 0u; j < 8u; j++) v += part[j][tid];
+        total[tid] = v;
+    }
+    barrier();
+    if (tid == 0u) {
+        float scale = inversesqrt(total[8] / float(2u * n) + 1e-6);
+        float r[8];
+        for (uint i = 0u; i < nr; i++) r[i] = total[i] * scale + b[i];
+        gate[0] = sigmoid(r[0]) * pc.pre_scale;
+        gate[1] = sigmoid(r[1]) * pc.pre_scale;
+        coef[co] = 2.0 * sigmoid(r[2]);
+        coef[co + 1u] = 2.0 * sigmoid(r[3]);
+        if (pc.iterations > 0u) {
+            float d0 = r[4] - r[5], d1 = r[6] - r[7], ca = 0.0, cb = 0.0;
+            for (uint k = 0u; k < pc.iterations; k++) {
+                ca = softplus(-d1) - softplus(-d0);
+                cb = softplus(d1) - softplus(d0);
+                d0 = softplus(-cb) - softplus(-ca);
+                d1 = softplus(cb) - softplus(ca);
+            }
+            coef[co + 2u] = sigmoid(ca);
+            coef[co + 3u] = sigmoid(cb);
+            coef[co + 4u] = sigmoid(-ca);
+            coef[co + 5u] = sigmoid(-cb);
+        } else {
+            coef[co + 2u] = 1.0;
+            coef[co + 3u] = 0.0;
+            coef[co + 4u] = 0.0;
+            coef[co + 5u] = 1.0;
+        }
+    }
+    barrier();
+    for (uint i = tid; i < n; i += 256u) x[xo + i] = s[sa + i] * gate[0] + s[sb + i] * gate[1];
+}

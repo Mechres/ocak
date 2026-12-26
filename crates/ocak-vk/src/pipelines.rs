@@ -36,6 +36,9 @@ pub(crate) const OVER_32K: &[(&str, u32)] = &[
     ("inkling_attn_split", INKLING_SPLIT_SHARED),
 ];
 
+/// Contexts up to this many tokens use `attention_prefill_short`.
+pub(crate) const PREFILL_SHORT_KEYS: u32 = 1536;
+
 /// Which `attention_prefill` builds keep the query rows in registers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttnQreg {
@@ -56,6 +59,26 @@ impl AttnQreg {
             Ok("full") => Self::Full,
             _ if radv => Self::Full,
             _ => Self::Light,
+        }
+    }
+}
+
+/// `OCAK_VK_ATTN_SG16`: prompt attention for 16-lane subgroups. Intel Xe runs out of registers in it at 32 lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttnSg16 {
+    Off,
+    /// The builds that reduce over at most 16 lanes.
+    On,
+    /// The same with packed fp16 multiply-adds for head sizes 256 and 512.
+    Packed,
+}
+
+impl AttnSg16 {
+    pub(crate) fn from_env() -> Self {
+        match std::env::var("OCAK_VK_ATTN_SG16").as_deref() {
+            Ok("1") => Self::On,
+            Ok("2") => Self::Packed,
+            _ => Self::Off,
         }
     }
 }
@@ -142,6 +165,11 @@ pub(crate) struct Pipelines {
     pub(crate) gated_rms_norm_sig: PipelineBundle,
     pub(crate) hc_lo: PipelineBundle,
     pub(crate) hc_gate_mix: PipelineBundle,
+    pub(crate) two_streams: PipelineBundle,
+    pub(crate) helmert_streams: PipelineBundle,
+    pub(crate) gated_norm: PipelineBundle,
+    pub(crate) glu_limited: PipelineBundle,
+    pub(crate) gdp_step_vd: PipelineBundle,
     pub(crate) hc_gate_mix_quant: PipelineBundle,
     pub(crate) ple_gate: PipelineBundle,
     pub(crate) ple_conv: PipelineBundle,
@@ -167,7 +195,23 @@ pub(crate) struct Pipelines {
     pub(crate) clamp: PipelineBundle,
     pub(crate) mul_cols_act: PipelineBundle,
     pub(crate) audio_local_attn: PipelineBundle,
+    pub(crate) attention_one: PipelineBundle,
+    pub(crate) attention_one_wide: PipelineBundle,
     pub(crate) glu_dwconv: PipelineBundle,
+    pub(crate) conv2d_s2: PipelineBundle,
+    pub(crate) conv2d_flat: PipelineBundle,
+    pub(crate) conformer_conv: PipelineBundle,
+    pub(crate) qk_norm_rope: PipelineBundle,
+    pub(crate) cca_mix: PipelineBundle,
+    pub(crate) cca_state: PipelineBundle,
+    pub(crate) zaya_route: PipelineBundle,
+    pub(crate) canvas_sample: PipelineBundle,
+    pub(crate) embed_soft: PipelineBundle,
+    pub(crate) scaled_residual_norm: PipelineBundle,
+    pub(crate) swiglu_split: PipelineBundle,
+    pub(crate) attention_rel_128: PipelineBundle,
+    pub(crate) attention_bidir_128: PipelineBundle,
+    pub(crate) attention_bidir_160: PipelineBundle,
     pub(crate) attention_bidir_64: PipelineBundle,
     pub(crate) attention_bidir_72: PipelineBundle,
     pub(crate) attention_bidir_96: PipelineBundle,
@@ -213,6 +257,7 @@ pub(crate) struct Pipelines {
     pub(crate) moe_group: PipelineBundle,
     pub(crate) moe_cache_resolve: PipelineBundle,
     pub(crate) moe_cache_fill: PipelineBundle,
+    pub(crate) moe_stage_listed: PipelineBundle,
     pub(crate) inkling_kv_store: PipelineBundle,
     pub(crate) inkling_attn_batch: PipelineBundle,
     pub(crate) inkling_attn_prefill: PipelineBundle,
@@ -239,11 +284,15 @@ pub(crate) struct Pipelines {
     pub(crate) attention_prefill_256_f2: Option<PipelineBundle>,
     /// Query rows, softmax and P in registers (`QREG`), for exactly this head_dim, with the query rows per workgroup.
     pub(crate) attention_prefill_q: Vec<(u32, PipelineBundle, u32)>,
+    /// The same for contexts of up to `PREFILL_SHORT_KEYS` tokens.
+    pub(crate) attention_prefill_short: Option<(u32, PipelineBundle, u32)>,
     pub(crate) argmax: PipelineBundle,
     pub(crate) sum_splits: PipelineBundle,
     pub(crate) quant_q8: PipelineBundle,
     /// Integer-dot tiled matmuls, indexed by qmmq_index.
     pub(crate) qmmq: Vec<PipelineBundle>,
+    /// The same with the smaller tile, for short prompts. Empty where `qmmq` has it already.
+    pub(crate) qmmq_short: Vec<PipelineBundle>,
     /// qmm_q8 -DACT256 (same order as qmmq) and its 256-group quantizer (OCAK_PREFILL_Q256).
     pub(crate) qmmq256: Vec<PipelineBundle>,
     pub(crate) quant_q8_256: PipelineBundle,
@@ -251,6 +300,10 @@ pub(crate) struct Pipelines {
     pub(crate) quant_swiglu_q8: PipelineBundle,
     /// Integer-dot small-batch matvecs, indexed by qmmq_index.
     pub(crate) qmvq: Vec<PipelineBundle>,
+    /// The same for several tokens, 4 rows per subgroup (`qmv_q8r.comp`); by `qmvqr_index`. Empty where they are not used.
+    pub(crate) qmvqr: Vec<PipelineBundle>,
+    /// `qmvqr` for 9 to 16 tokens.
+    pub(crate) qmvqr16: Vec<PipelineBundle>,
     /// Routed-expert integer-dot matvecs (`-DID`), in `qmv_id_batch` order.
     pub(crate) qmvqi: Vec<PipelineBundle>,
     /// Grouped (MoE) integer-dot matmuls, indexed by qmmq_index.
@@ -330,6 +383,11 @@ impl Pipelines {
             &self.gated_rms_norm_sig,
             &self.hc_lo,
             &self.hc_gate_mix,
+            &self.two_streams,
+            &self.helmert_streams,
+            &self.gated_norm,
+            &self.glu_limited,
+            &self.gdp_step_vd,
             &self.hc_gate_mix_quant,
             &self.ple_gate,
             &self.ple_conv,
@@ -355,7 +413,23 @@ impl Pipelines {
             &self.clamp,
             &self.mul_cols_act,
             &self.audio_local_attn,
+            &self.attention_one,
+            &self.attention_one_wide,
             &self.glu_dwconv,
+            &self.conv2d_s2,
+            &self.conv2d_flat,
+            &self.conformer_conv,
+            &self.qk_norm_rope,
+            &self.cca_mix,
+            &self.cca_state,
+            &self.zaya_route,
+            &self.canvas_sample,
+            &self.embed_soft,
+            &self.scaled_residual_norm,
+            &self.swiglu_split,
+            &self.attention_rel_128,
+            &self.attention_bidir_128,
+            &self.attention_bidir_160,
             &self.attention_bidir_64,
             &self.attention_bidir_72,
             &self.attention_bidir_96,
@@ -399,8 +473,11 @@ impl Pipelines {
         .chain(self.qmvm.iter())
         .chain(self.qmvi.iter())
         .chain(self.qmmq.iter())
+        .chain(self.qmmq_short.iter())
         .chain(self.qmmq256.iter())
         .chain(self.qmvq.iter())
+        .chain(self.qmvqr.iter())
+        .chain(self.qmvqr16.iter())
         .chain(self.qmvqi.iter())
         .chain(self.attention_prefill_128_f2.iter())
         .chain(self.mla_attn_prefill_f2.iter())
@@ -410,12 +487,14 @@ impl Pipelines {
         .chain(self.attention_prefill_256_f2.iter())
         .chain(self.attention_prefill_512.iter())
         .chain(self.attention_prefill_q.iter().map(|(_, p, _)| p))
+        .chain(self.attention_prefill_short.iter().map(|(_, p, _)| p))
         .chain(self.qmmqg.iter())
         .chain(std::iter::once(&self.quant_swiglu_q8))
         .chain([
             &self.moe_group,
             &self.moe_cache_resolve,
             &self.moe_cache_fill,
+            &self.moe_stage_listed,
             &self.inkling_kv_store,
             &self.inkling_attn_batch,
             &self.inkling_attn_prefill,
@@ -439,7 +518,10 @@ impl Pipelines {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sg32Policy {
     None,
-    PrefillMatmuls,
+    /// `attn_sparse`, which needs it for its once-per-wave lookups (-14%).
+    SparseAttn,
+    /// Also the dense int8 prefill matmuls (`select::pin_dense_matmuls`).
+    DenseMatmuls,
     All,
     /// All but the tiled matmuls (`qmm*`), for which the driver picks a width.
     AllButMatmuls,
@@ -537,6 +619,9 @@ impl Pipelines {
         pack16: bool,
         dn16: bool,
         dn16_pin: bool,
+        attn16: AttnSg16,
+        attn16_pin: bool,
+        row_tiles: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
         // The packed fp16 build of a module on AMD, where it was measured (GCN 5: up to 3.5x, RDNA2: 1.02-1.3x per prompt).
@@ -563,16 +648,18 @@ impl Pipelines {
                 Sg32Policy::All => true,
                 // They have no subgroup operations, so any width gives the same result.
                 Sg32Policy::AllButMatmuls => !name.starts_with("qmm"),
-                // Dense int8 prefill matmuls only: the grouped MoE ones (qmmqg_*) measured
-                // 1-2% slower pinned to wave32 (Xing / Inkling prefill).
-                // Native subgroup width measured faster on gfx1102 (bench 2048x8192x3072:
-                // Q4K/Q5K -6..-9%, IQ4_XS -3%, Q8_0 hc_down shape -17% vs wave32-pinned).
-                // `attn_sparse` needs it for its once-per-wave lookups (-14%).
-                Sg32Policy::PrefillMatmuls => name == "attn_sparse",
+                // Not the grouped MoE matmuls (qmmqg_*): 1-2% slower in 32 lanes (Xing / Inkling prefill).
+                Sg32Policy::DenseMatmuls => name == "attn_sparse" || (name.starts_with("qmmq") && !name.starts_with("qmmqg")),
+                Sg32Policy::SparseAttn => name == "attn_sparse",
                 Sg32Policy::None => false,
             };
             build_pipeline(device, spv, name, nb, pc, use_push_desc, if sg32 { 32 } else { 0 }, cache)
         };
+        macro_rules! qmmq_short {
+            ($($fmt:literal)*) => {
+                vec![$(bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_", $fmt, ".spv")), concat!("qmmq_short_", $fmt), 5, 40)?),*]
+            };
+        }
         // DeltaNet kernels with `OCAK_VK_DELTANET_SG16`: pinned to 16-lane subgroups where the driver allows it (Intel
         // Xe runs out of registers in them at SIMD32); all their reductions are 8- or 16-lane clusters then.
         let bp_dn = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
@@ -584,6 +671,14 @@ impl Pipelines {
                 0
             };
             build_pipeline(device, spv, name, nb, pc, use_push_desc, req, cache)
+        };
+        // Prompt attention with `OCAK_VK_ATTN_SG16`, likewise: every build it is used for reduces over 4 to 16 lanes.
+        let bp_attn = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
+            if attn16_pin {
+                build_pipeline(device, spv, name, nb, pc, use_push_desc, 16, cache)
+            } else {
+                bp(spv, name, nb, pc)
+            }
         };
         Ok(Pipelines {
             rms_norm: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm.spv")), "rms_norm", 3, 32)?,
@@ -734,6 +829,16 @@ impl Pipelines {
                 12,
             )?,
             hc_lo: bp(include_bytes!(concat!(env!("OUT_DIR"), "/hc_lo.spv")), "hc_lo", 3, 12)?,
+            helmert_streams: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/helmert_streams.spv")),
+                "helmert_streams",
+                6,
+                16,
+            )?,
+            gated_norm: bp(include_bytes!(concat!(env!("OUT_DIR"), "/gated_norm.spv")), "gated_norm", 5, 28)?,
+            glu_limited: bp(include_bytes!(concat!(env!("OUT_DIR"), "/glu_limited.spv")), "glu_limited", 3, 12)?,
+            gdp_step_vd: bp(include_bytes!(concat!(env!("OUT_DIR"), "/gdp_step_vd.spv")), "gdp_step_vd", 8, 32)?,
+            two_streams: bp(include_bytes!(concat!(env!("OUT_DIR"), "/two_streams.spv")), "two_streams", 6, 16)?,
             hc_gate_mix: bp(include_bytes!(concat!(env!("OUT_DIR"), "/hc_gate_mix.spv")), "hc_gate_mix", 3, 8)?,
             hc_gate_mix_quant: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/hc_gate_mix_quant.spv")),
@@ -804,13 +909,69 @@ impl Pipelines {
             )?,
             clamp: bp(include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")), "clamp", 1, 16)?,
             mul_cols_act: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mul_cols_act.spv")), "mul_cols_act", 2, 24)?,
+            attention_one: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_one.spv")),
+                "attention_one",
+                4,
+                16,
+            )?,
             audio_local_attn: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/audio_local_attn.spv")),
                 "audio_local_attn",
                 5,
                 16,
             )?,
+            attention_one_wide: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_one_wide.spv")),
+                "attention_one_wide",
+                4,
+                20,
+            )?,
             glu_dwconv: bp(include_bytes!(concat!(env!("OUT_DIR"), "/glu_dwconv.spv")), "glu_dwconv", 3, 12)?,
+            conformer_conv: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/conformer_conv.spv")),
+                "conformer_conv",
+                4,
+                12,
+            )?,
+            cca_mix: bp(include_bytes!(concat!(env!("OUT_DIR"), "/cca_mix.spv")), "cca_mix", 4, 40)?,
+            cca_state: bp(include_bytes!(concat!(env!("OUT_DIR"), "/cca_state.spv")), "cca_state", 3, 32)?,
+            zaya_route: bp(include_bytes!(concat!(env!("OUT_DIR"), "/zaya_route.spv")), "zaya_route", 4, 12)?,
+            canvas_sample: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/canvas_sample.spv")),
+                "canvas_sample",
+                3,
+                16,
+            )?,
+            embed_soft: bp(include_bytes!(concat!(env!("OUT_DIR"), "/embed_soft.spv")), "embed_soft", 5, 20)?,
+            scaled_residual_norm: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/scaled_residual_norm.spv")),
+                "scaled_residual_norm",
+                5,
+                24,
+            )?,
+            swiglu_split: bp(include_bytes!(concat!(env!("OUT_DIR"), "/swiglu_split.spv")), "swiglu_split", 2, 8)?,
+            qk_norm_rope: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope.spv")), "qk_norm_rope", 2, 28)?,
+            attention_rel_128: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_rel_128.spv")),
+                "attention_rel_128",
+                4,
+                12,
+            )?,
+            attention_bidir_128: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_bidir_128.spv")),
+                "attention_bidir_128",
+                2,
+                12,
+            )?,
+            attention_bidir_160: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_bidir_160.spv")),
+                "attention_bidir_160",
+                2,
+                12,
+            )?,
+            conv2d_s2: bp(include_bytes!(concat!(env!("OUT_DIR"), "/conv2d_s2.spv")), "conv2d_s2", 5, 20)?,
+            conv2d_flat: bp(include_bytes!(concat!(env!("OUT_DIR"), "/conv2d_flat.spv")), "conv2d_flat", 3, 20)?,
             attention_bidir_64: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_bidir_64.spv")),
                 "attention_bidir_64",
@@ -935,6 +1096,7 @@ impl Pipelines {
                 bp(pack16_spv!("qmmt_q5_0"), "qmmt_q5_0", 4, 36)?,
                 bp(pack16_spv!("qmmt_q5_1"), "qmmt_q5_1", 4, 36)?,
                 bp(pack16_spv!("qmmt_mxfp4"), "qmmt_mxfp4", 4, 36)?,
+                bp(pack16_spv!("qmmt_q2_0"), "qmmt_q2_0", 4, 36)?,
             ],
             qmmg: vec![
                 bp(pack16_spv!("qmmg_q4_k"), "qmmg_q4_k", 5, 52)?,
@@ -961,6 +1123,7 @@ impl Pipelines {
                 bp(pack16_spv!("qmmg_q5_0"), "qmmg_q5_0", 5, 52)?,
                 bp(pack16_spv!("qmmg_q5_1"), "qmmg_q5_1", 5, 52)?,
                 bp(pack16_spv!("qmmg_mxfp4"), "qmmg_mxfp4", 5, 52)?,
+                bp(pack16_spv!("qmmg_q2_0"), "qmmg_q2_0", 5, 52)?,
             ],
             qmvi: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q4_k.spv")), "qmvi_q4_k", 5, 32)?,
@@ -987,6 +1150,7 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q5_0.spv")), "qmvi_q5_0", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q5_1.spv")), "qmvi_q5_1", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_mxfp4.spv")), "qmvi_mxfp4", 5, 32)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q2_0.spv")), "qmvi_q2_0", 5, 32)?,
             ],
             qmvm: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_q4_k.spv")), "qmvm_q4_k", 4, 28)?,
@@ -1013,6 +1177,7 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_q5_0.spv")), "qmvm_q5_0", 4, 28)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_q5_1.spv")), "qmvm_q5_1", 4, 28)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_mxfp4.spv")), "qmvm_mxfp4", 4, 28)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_q2_0.spv")), "qmvm_q2_0", 4, 28)?,
             ],
             moe_group: bp(include_bytes!(concat!(env!("OUT_DIR"), "/moe_group.spv")), "moe_group", 2, 12)?,
             moe_cache_resolve: bp(
@@ -1020,6 +1185,12 @@ impl Pipelines {
                 "moe_cache_resolve",
                 4,
                 16,
+            )?,
+            moe_stage_listed: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/moe_stage_listed.spv")),
+                "moe_stage_listed",
+                5,
+                12,
             )?,
             moe_cache_fill: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/moe_cache_fill.spv")),
@@ -1086,7 +1257,7 @@ impl Pipelines {
                     )),
                 };
                 match build {
-                    Some((spv, name, rows)) => Some((bp(spv, name, 6, 28)?, rows)),
+                    Some((spv, name, rows)) => Some((bp_attn(spv, name, 6, 28)?, rows)),
                     None => None,
                 }
             },
@@ -1110,7 +1281,7 @@ impl Pipelines {
                     )),
                 };
                 match build {
-                    Some((spv, name, rows)) => Some((bp(spv, name, 6, 28)?, rows)),
+                    Some((spv, name, rows)) => Some((bp_attn(spv, name, 6, 28)?, rows)),
                     None => None,
                 }
             },
@@ -1140,7 +1311,7 @@ impl Pipelines {
             } else {
                 None
             },
-            attention_prefill_128: bp(
+            attention_prefill_128: bp_attn(
                 if pack16 {
                     kv_spv!("attention_prefill_128_p16")
                 } else {
@@ -1159,6 +1330,15 @@ impl Pipelines {
                 Some(bp(kv_spv!("attention_prefill_256_f2"), "attention_prefill_256_f2", 5, 52)?)
             } else {
                 None
+            },
+            attention_prefill_short: match qreg {
+                AttnQreg::Off => None,
+                _ if has_mixed_dot => Some((
+                    128,
+                    bp(kv_spv!("attention_prefill_128qs_f2"), "attention_prefill_128qs_f2", 5, 52)?,
+                    64,
+                )),
+                _ => None,
             },
             attention_prefill_q: match qreg {
                 AttnQreg::Off => vec![],
@@ -1223,6 +1403,22 @@ impl Pipelines {
                         64,
                     ),
                 ],
+                AttnQreg::Light if attn16 != AttnSg16::Off => {
+                    let packed = attn16 == AttnSg16::Packed;
+                    let (b256, rows) = if packed {
+                        let spv = kv_spv!("attention_prefill_256ql_p16");
+                        (bp_attn(spv, "attention_prefill_256ql_p16", 5, 52)?, 64)
+                    } else {
+                        (bp_attn(kv_spv!("attention_prefill_256ql"), "attention_prefill_256ql", 5, 52)?, 32)
+                    };
+                    // Not the light 512 build: it reduces over 32 lanes.
+                    let b512 = if packed {
+                        bp_attn(kv_spv!("attention_prefill_512q_p16"), "attention_prefill_512q_p16", 5, 52)?
+                    } else {
+                        bp_attn(kv_spv!("attention_prefill_512q"), "attention_prefill_512q", 5, 52)?
+                    };
+                    vec![(256, b256, rows), (512, b512, 64)]
+                }
                 AttnQreg::Light => vec![
                     (256, bp(kv_spv!("attention_prefill_256ql"), "attention_prefill_256ql", 5, 52)?, 32),
                     (512, bp(kv_spv!("attention_prefill_512ql"), "attention_prefill_512ql", 5, 52)?, 16),
@@ -1283,6 +1479,7 @@ impl Pipelines {
                 bp(qmm_spv!("/qmmq256_q4_0.spv", "/qmmq256_16_q4_0.spv"), "qmmq256_q4_0", 5, 40)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq256_q5_1.spv")), "qmmq256_q5_1", 5, 40)?,
                 bp(qmm_spv!("/qmmq256_mxfp4.spv", "/qmmq256_16_mxfp4.spv"), "qmmq256_mxfp4", 5, 40)?,
+                bp(qmm_spv!("/qmmq256_q2_0.spv", "/qmmq256_16_q2_0.spv"), "qmmq256_q2_0", 5, 40)?,
             ],
             qmmq: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_q4_k.spv")), "qmmq_q4_k", 5, 40)?,
@@ -1306,7 +1503,14 @@ impl Pipelines {
                 bp(qmm_spv!("/qmmq_q4_0.spv", "/qmmq16_q4_0.spv"), "qmmq_q4_0", 5, 40)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_q5_1.spv")), "qmmq_q5_1", 5, 40)?,
                 bp(qmm_spv!("/qmmq_mxfp4.spv", "/qmmq16_mxfp4.spv"), "qmmq_mxfp4", 5, 40)?,
+                bp(qmm_spv!("/qmmq_q2_0.spv", "/qmmq16_q2_0.spv"), "qmmq_q2_0", 5, 40)?,
             ],
+            qmmq_short: if use_tn16 {
+                qmmq_short!("q4_k" "q5_k" "q6_k" "q8_0" "q2_k" "q3_k" "iq4_nl" "iq4_xs" "iq3_s" "iq3_xxs" "iq2_xs" "iq2_s" "iq2_xxs"
+                    "iq1_s" "iq1_m" "nvfp4" "ptq1_0" "q5_0" "q4_0" "q5_1" "mxfp4" "q2_0")
+            } else {
+                Vec::new()
+            },
             qmvqi: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q4_k.spv")), "qmvqi_q4_k", 6, 44)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q6_k.spv")), "qmvqi_q6_k", 6, 44)?,
@@ -1334,7 +1538,54 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_iq1_m.spv")), "qmvqi_iq1_m", 6, 44)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_iq4_nl.spv")), "qmvqi_iq4_nl", 6, 44)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_mxfp4.spv")), "qmvqi_mxfp4", 6, 44)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q2_0.spv")), "qmvqi_q2_0", 6, 44)?,
             ],
+            qmvqr: if row_tiles {
+                vec![
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q4_k.spv")), "qmvqr_q4_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q5_k.spv")), "qmvqr_q5_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q6_k.spv")), "qmvqr_q6_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q8_0.spv")), "qmvqr_q8_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q2_k.spv")), "qmvqr_q2_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q3_k.spv")), "qmvqr_q3_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_nvfp4.spv")), "qmvqr_nvfp4", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q5_0.spv")), "qmvqr_q5_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q4_0.spv")), "qmvqr_q4_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q5_1.spv")), "qmvqr_q5_1", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_mxfp4.spv")), "qmvqr_mxfp4", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q2_0.spv")), "qmvqr_q2_0", 5, 32)?,
+                ]
+            } else {
+                Vec::new()
+            },
+            qmvqr16: if row_tiles {
+                vec![
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q4_k.spv")), "qmvqr16_q4_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q5_k.spv")), "qmvqr16_q5_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q6_k.spv")), "qmvqr16_q6_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q8_0.spv")), "qmvqr16_q8_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q2_k.spv")), "qmvqr16_q2_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q3_k.spv")), "qmvqr16_q3_k", 5, 32)?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_nvfp4.spv")),
+                        "qmvqr16_nvfp4",
+                        5,
+                        32,
+                    )?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q5_0.spv")), "qmvqr16_q5_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q4_0.spv")), "qmvqr16_q4_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q5_1.spv")), "qmvqr16_q5_1", 5, 32)?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_mxfp4.spv")),
+                        "qmvqr16_mxfp4",
+                        5,
+                        32,
+                    )?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q2_0.spv")), "qmvqr16_q2_0", 5, 32)?,
+                ]
+            } else {
+                Vec::new()
+            },
             qmvq: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q4_k.spv")), "qmvq_q4_k", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q5_k.spv")), "qmvq_q5_k", 5, 32)?,
@@ -1357,6 +1608,7 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q4_0.spv")), "qmvq_q4_0", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q5_1.spv")), "qmvq_q5_1", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_mxfp4.spv")), "qmvq_mxfp4", 5, 32)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q2_0.spv")), "qmvq_q2_0", 5, 32)?,
             ],
             qmmqg: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q4_k.spv")), "qmmqg_q4_k", 6, 52)?,
@@ -1390,6 +1642,7 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q4_0.spv")), "qmmqg_q4_0", 6, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q5_1.spv")), "qmmqg_q5_1", 6, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_mxfp4.spv")), "qmmqg_mxfp4", 6, 52)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q2_0.spv")), "qmmqg_q2_0", 6, 52)?,
             ],
         })
     }

@@ -38,6 +38,13 @@ uint u16at(uint o) { return (w32[o >> 2] >> ((o & 2u) << 3)) & 0xFFFFu; }
 // Per-byte (b - c) for packed bytes with b in [0, 127], c <= 0x7F: no cross-byte borrows.
 uint sub_bytes(uint x, uint c) { return ((x | 0x80808080u) - c) ^ 0x80808080u; }
 
+#ifdef Q2_0
+// The four 2-bit fields of byte b as bytes, minus 1 (weights -1, 0, 1, 2).
+uint q2_4(uint b) {
+    uint t = (b | (b << 12)) & 0x000F000Fu;
+    return sub_bytes((t | (t << 6)) & 0x03030303u, 0x01010101u);
+}
+#endif
 #ifdef PTQ1_0
 uint ptq_step4(inout uint lo, inout uint hi) {
     uint tl = lo + (lo << 1);
@@ -411,6 +418,14 @@ void dqi8(uint rb, uint k0, out uint q0, out uint q1, out float d, out float m) 
     } else {
         ptq_qh(tail, q0, q1);
     }
+#elif defined(Q2_0)
+    // 18-byte blocks of 64: f16 scale + 16 bytes of 2-bit codes (weight = code - 1), low bits first.
+    uint b = rb + (k0 >> 6) * 18u;
+    d = f16at(b);
+    m = 0.0;
+    uint v = u16at(b + 2u + ((k0 & 63u) >> 2));
+    q0 = q2_4(v & 0xFFu);
+    q1 = q2_4(v >> 8);
 #else
 #error "dequant_i8.glsl: unsupported weight format"
 #endif
@@ -421,7 +436,7 @@ void dqi8(uint rb, uint k0, out uint q0, out uint q1, out float d, out float m) 
 // dqi32(rb, blk, q, dm): whole 32-weight block `blk` of the row at rb for the decode matvec:
 // weights = d_h * q[i] - m_h with h = i / 4 (16-weight halves), dm = (d0, d1, m0, m1).
 // One address / scale computation and a few wide loads per block (decode is instruction-bound).
-#if defined(IQ2_XXS) || defined(IQ2_XS) || defined(IQ2_S) || defined(IQ3_XXS) || defined(IQ3_S) || defined(IQ1_S) || defined(IQ1_M) || defined(Q4_K) || defined(Q5_K) || defined(Q6_K) || defined(Q2_K) || defined(Q3_K) || defined(IQ4_XS) || defined(IQ4_NL) || defined(MXFP4) || defined(NVFP4) || defined(PTQ1_0) || defined(Q8_0) || defined(Q5_0) || defined(Q4_0) || defined(Q5_1)
+#if defined(IQ2_XXS) || defined(IQ2_XS) || defined(IQ2_S) || defined(IQ3_XXS) || defined(IQ3_S) || defined(IQ1_S) || defined(IQ1_M) || defined(Q4_K) || defined(Q5_K) || defined(Q6_K) || defined(Q2_K) || defined(Q3_K) || defined(IQ4_XS) || defined(IQ4_NL) || defined(MXFP4) || defined(NVFP4) || defined(PTQ1_0) || defined(Q8_0) || defined(Q5_0) || defined(Q4_0) || defined(Q5_1) || defined(Q2_0)
 #define HAS_DQI32
 // 1 -> 4 bytes expansion helpers
 uint byte_of(uint w4, uint i) { return (w4 >> (8u * i)) & 0xFFu; }
@@ -806,6 +821,15 @@ void dqi32(uint rb, uint blk, out uint q[8], out vec4 dm) {
                       int(TBL(1920u + ((ww >> 16) & 0xFu))), int(TBL(1920u + ((ww >> 24) & 0xFu))));
         q[wv + 4u] = pack4(int(TBL(1920u + ((ww >> 4) & 0xFu))), int(TBL(1920u + ((ww >> 12) & 0xFu))),
                            int(TBL(1920u + ((ww >> 20) & 0xFu))), int(TBL(1920u + (ww >> 28))));
+    }
+    dm = vec4(d, d, 0.0, 0.0);
+#elif defined(Q2_0)
+    // 18-byte blocks of 64: half a block here, two words of 2-bit codes.
+    uint b = rb + (blk >> 1) * 18u;
+    float d = f16at(b);
+    for (uint h = 0u; h < 2u; h++) {
+        uint ww = bytes4(b + 2u + (blk & 1u) * 8u + 4u * h);
+        for (uint i = 0u; i < 4u; i++) q[4u * h + i] = q2_4(byte_of(ww, i));
     }
     dm = vec4(d, d, 0.0, 0.0);
 #elif defined(MXFP4)

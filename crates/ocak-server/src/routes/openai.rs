@@ -432,7 +432,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             .as_ref()
             .and_then(|v| v.get("enable_thinking"))
             .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+            .unwrap_or_else(|| effort.is_some() || st.thinks_by_default(&entry.id));
     // A forced call is enforced by prefilling the reply with the open call, which only works when the reply starts
     // with the answer: a template that opens `<think>` on request (Qwen3.5) renders in non-thinking mode instead.
     let think_on_request = fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&model_id);

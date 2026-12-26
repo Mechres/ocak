@@ -1,0 +1,108 @@
+#version 460
+// Bidirectional attention over fused qkv rows [t][q | k | v] for wide heads (a multiple of 32, built per width), with an
+// online softmax. A workgroup handles 16 queries of one head against tiles of 64 keys; the channels go through shared
+// memory in parts of 32, so it stays below 32 KB. REL adds relative positions (Transformer-XL, Parakeet): the score of
+// query t and key s is (q + u) . k[s] + (q + v) . p[n - 1 - t + s].
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer QKV { float qkv[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+#ifdef REL
+layout(set = 0, binding = 2) readonly buffer P { float p[]; };   // [2n - 1][d]
+layout(set = 0, binding = 3) readonly buffer U { float uv[]; };  // [u | v]
+#endif
+layout(push_constant) uniform PC { uint n; uint d; float scale; } pc;
+const uint PARTS = HD / 32u;
+shared float A[16][32];
+shared float KV[64][32];
+#ifdef REL
+shared float B[16][32];
+shared float R[79][32];
+#endif
+shared float S[16][64];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x * HD;
+    uint q0 = gl_WorkGroupID.y * 16u;
+    uint stride = 3u * pc.d;
+    uint row = t >> 3;      // query row of the softmax / value phase (8 threads per row)
+    uint c = t & 7u;        // 4 channels of every part per thread
+    uint kc = t & 63u;      // key column of the score phase
+    uint qg = (t >> 6) * 8u;
+    float acc[HD / 8];
+    for (uint e = 0u; e < HD / 8u; ++e) acc[e] = 0.0;
+    float m = -1.0e30;
+    float l = 0.0;
+    uint n_tiles = (pc.n + 63u) >> 6;
+    for (uint kt = 0u; kt < n_tiles; ++kt) {
+        float sc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for (uint part = 0u; part < PARTS; ++part) {
+            uint ch = head + part * 32u;
+            barrier();
+            for (uint i = t; i < 16u * 32u; i += 128u) {
+                uint q = q0 + (i >> 5);
+                uint x = ch + (i & 31u);
+                float v = q < pc.n ? qkv[q * stride + x] : 0.0;
+#ifdef REL
+                A[i >> 5][i & 31u] = v + uv[x];
+                B[i >> 5][i & 31u] = v + uv[pc.d + x];
+#else
+                A[i >> 5][i & 31u] = v;
+#endif
+            }
+            for (uint i = t; i < 64u * 32u; i += 128u) {
+                uint s = kt * 64u + (i >> 5);
+                KV[i >> 5][i & 31u] = s < pc.n ? qkv[s * stride + pc.d + ch + (i & 31u)] : 0.0;
+            }
+#ifdef REL
+            // Row j of R is the relative position of query q0 + 15 - a and key kt * 64 + b with a + b = j.
+            for (uint i = t; i < 79u * 32u; i += 128u) {
+                int r = int(pc.n) - 1 - int(q0) - 15 + int(kt * 64u + (i >> 5));
+                R[i >> 5][i & 31u] = r >= 0 && r < int(2u * pc.n - 1u) ? p[uint(r) * pc.d + ch + (i & 31u)] : 0.0;
+            }
+#endif
+            barrier();
+            for (uint x = 0u; x < 32u; ++x) {
+                float k = KV[kc][x];
+                for (uint b = 0u; b < 8u; ++b) {
+                    sc[b] += A[qg + b][x] * k;
+#ifdef REL
+                    sc[b] += B[qg + b][x] * R[15u - qg - b + kc][x];
+#endif
+                }
+            }
+        }
+        bool valid = kt * 64u + kc < pc.n;
+        for (uint b = 0u; b < 8u; ++b) S[qg + b][kc] = valid ? sc[b] * pc.scale : -1.0e30;
+        barrier();
+        float top = -1.0e30;
+        for (uint j = 0u; j < 64u; ++j) top = max(top, S[row][j]);
+        float m_new = max(m, top);
+        float rescale = exp(m - m_new);
+        for (uint e = 0u; e < HD / 8u; ++e) acc[e] *= rescale;
+        l *= rescale;
+        m = m_new;
+        for (uint j = 0u; j < 64u; ++j) l += exp(S[row][j] - m);
+        for (uint part = 0u; part < PARTS; ++part) {
+            uint ch = head + part * 32u;
+            barrier();
+            for (uint i = t; i < 64u * 32u; i += 128u) {
+                uint s = kt * 64u + (i >> 5);
+                KV[i >> 5][i & 31u] = s < pc.n ? qkv[s * stride + 2u * pc.d + ch + (i & 31u)] : 0.0;
+            }
+            barrier();
+            vec4 a = vec4(0.0);
+            for (uint j = 0u; j < 64u; ++j) {
+                float w = exp(S[row][j] - m);
+                a += w * vec4(KV[j][c * 4u], KV[j][c * 4u + 1u], KV[j][c * 4u + 2u], KV[j][c * 4u + 3u]);
+            }
+            for (uint e = 0u; e < 4u; ++e) acc[part * 4u + e] += a[e];
+        }
+        // The next tile overwrites S.
+        barrier();
+    }
+    if (q0 + row < pc.n) {
+        for (uint part = 0u; part < PARTS; ++part) {
+            for (uint e = 0u; e < 4u; ++e) o[(q0 + row) * pc.d + head + part * 32u + c * 4u + e] = acc[part * 4u + e] / l;
+        }
+    }
+}

@@ -74,32 +74,38 @@ pub(crate) struct YarnConsts {
 
 impl XingConfig {
     pub(crate) fn yarn(&self) -> YarnConsts {
-        let n_rot = self.n_rot;
-        let yarn = self.rope_factor > 1.0;
-        // yarn_log_mul is already the true multiplier (see the config load).
-        let mscale = if yarn {
-            1.0 + 0.1 * self.yarn_log_mul * self.rope_factor.ln()
-        } else {
-            1.0
-        };
-        let kq_scale = mscale * mscale / (self.key_dim as f32).sqrt();
-        let corr_dim = |n_r: f32| -> f32 {
-            (n_rot as f32 * (self.rope_orig_ctx as f32 / (n_r * 2.0 * std::f32::consts::PI)).ln()) / (2.0 * self.rope_base.ln())
-        };
-        let low = corr_dim(self.yarn_beta_fast).floor().max(0.0);
-        let high = corr_dim(self.yarn_beta_slow).ceil().min((n_rot - 1) as f32);
-        let attn_factor = if yarn { 1.0 / (1.0 + 0.1 * self.rope_factor.ln()) } else { 1.0 };
-        let rope_mscale = if yarn {
-            (1.0 + 0.1 * self.rope_factor.ln()) * attn_factor
-        } else {
-            1.0
-        };
-        YarnConsts {
-            low,
-            high,
-            rope_mscale,
-            kq_scale,
-        }
+        yarn_consts(
+            (self.n_rot, self.key_dim),
+            self.rope_base,
+            (self.rope_factor, self.rope_orig_ctx as f32),
+            self.yarn_log_mul,
+            (self.yarn_beta_fast, self.yarn_beta_slow),
+        )
+    }
+}
+
+/// `scaling` is the factor (1: no YaRN) and the original context length, `betas` the fast and slow ones, `log_mul` the
+/// multiplier of the attention scale's `0.1 ln(factor)`.
+pub(crate) fn yarn_consts(
+    (n_rot, key_dim): (usize, usize),
+    base: f32,
+    (factor, orig_ctx): (f32, f32),
+    log_mul: f32,
+    betas: (f32, f32),
+) -> YarnConsts {
+    let yarn = factor > 1.0;
+    let mscale = if yarn { 1.0 + 0.1 * log_mul * factor.ln() } else { 1.0 };
+    let kq_scale = mscale * mscale / (key_dim as f32).sqrt();
+    let corr_dim = |n_r: f32| -> f32 { (n_rot as f32 * (orig_ctx / (n_r * 2.0 * std::f32::consts::PI)).ln()) / (2.0 * base.ln()) };
+    let low = corr_dim(betas.0).floor().max(0.0);
+    let high = corr_dim(betas.1).ceil().min((n_rot - 1) as f32);
+    let attn_factor = if yarn { 1.0 / (1.0 + 0.1 * factor.ln()) } else { 1.0 };
+    let rope_mscale = if yarn { (1.0 + 0.1 * factor.ln()) * attn_factor } else { 1.0 };
+    YarnConsts {
+        low,
+        high,
+        rope_mscale,
+        kq_scale,
     }
 }
 
@@ -183,7 +189,7 @@ fn f32v(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
 }
 
 #[cfg(feature = "vulkan")]
-struct VkMat {
+pub(crate) struct VkMat {
     buf: Buffer,
     ty: WType,
     k: u32,
@@ -191,6 +197,18 @@ struct VkMat {
     slice_bytes: u64,
     /// Lives in host-visible system memory (GTT) because VRAM ran out.
     in_gtt: bool,
+}
+
+#[cfg(feature = "vulkan")]
+impl VkMat {
+    pub(crate) fn into_weight(self) -> crate::nemochonk_vk::WeightBuf {
+        crate::nemochonk_vk::WeightBuf {
+            buf: self.buf,
+            ty: self.ty,
+            k: self.k,
+            m: self.m,
+        }
+    }
 }
 
 #[cfg(feature = "vulkan")]
@@ -246,7 +264,7 @@ fn mla_unabs_range(max_dim: usize) -> usize {
 /// Q8_0 rather than f16: half the VRAM (2.1 vs 4 MiB a layer), the int8 matmul is a little faster, and logits are
 /// as close to the fp32 CPU path (KL 0.004-0.008 vs 0.003-0.016 at 256-1024 tokens).
 #[cfg(feature = "vulkan")]
-fn upload_wk_t(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo) -> Option<VkMat> {
+pub(crate) fn upload_wk_t(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo) -> Option<VkMat> {
     let (cols, lat, nh) = (ti.ne[0] as usize, ti.ne[1] as usize, ti.ne[2].max(1) as usize);
     let raw = g.tensor_data(ti);
     let rb = ti.row_bytes();

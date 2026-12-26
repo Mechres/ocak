@@ -37,6 +37,7 @@ pub enum GgmlType {
     MXFP4,
     NVFP4,
     PTQ1_0,
+    Q2_0,
     Other(u32),
 }
 
@@ -75,6 +76,7 @@ impl GgmlType {
             30 => BF16,
             39 => MXFP4,
             40 => NVFP4,
+            42 => Q2_0,
             143 => PTQ1_0,
             o => Other(o),
         }
@@ -115,6 +117,7 @@ impl GgmlType {
             MXFP4 => 39,
             NVFP4 => 40,
             PTQ1_0 => 143,
+            Q2_0 => 42,
             Other(o) => o,
         }
     }
@@ -182,6 +185,7 @@ impl GgmlType {
             MXFP4 => (32, 17),
             NVFP4 => (64, 36),
             PTQ1_0 => (128, 28),
+            Q2_0 => (64, 18),
             Other(_) => return None,
         })
     }
@@ -223,6 +227,7 @@ impl GgmlType {
                 | MXFP4
                 | NVFP4
                 | PTQ1_0
+                | Q2_0
         )
     }
 }
@@ -898,6 +903,14 @@ pub fn dequantize_row(t: GgmlType, src: &[u8], dst: &mut [f32], n: usize) {
                 }
             }
         }
+        Q2_0 => {
+            for (b, out) in src.chunks_exact(18).zip(dst[..n].chunks_exact_mut(64)) {
+                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+                for (j, v) in out.iter_mut().enumerate() {
+                    *v = (((b[2 + j / 4] >> (2 * (j % 4))) & 3) as i32 - 1) as f32 * d;
+                }
+            }
+        }
         PTQ1_0 => {
             const POW3: [u8; 5] = [1, 3, 9, 27, 81];
             for (bi, b) in src.chunks_exact(28).take(n / 128).enumerate() {
@@ -1082,6 +1095,19 @@ mod tests {
         for i in 0..64 {
             assert!((x[i] - y[i]).abs() < 0.01, "{} {}", x[i], y[i]);
         }
+    }
+
+    #[test]
+    fn q2_0_codes_are_low_bits_first_minus_one() {
+        let mut b = vec![0x55u8; 18]; // code 1 everywhere = 0.0
+        b[..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        b[2] = 0b11_10_01_00;
+        b[17] = 0b00_00_00_11;
+        let mut out = [9f32; 64];
+        dequantize_row(GgmlType::Q2_0, &b, &mut out, 64);
+        assert_eq!(out[..5], [-0.5, 0.0, 0.5, 1.0, 0.0]);
+        assert_eq!(out[59..], [0.0, 1.0, -0.5, -0.5, -0.5]);
+        assert_eq!(GgmlType::from_u32(42).name(), "Q2_0");
     }
 
     #[test]

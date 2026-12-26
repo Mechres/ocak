@@ -360,9 +360,25 @@ fn header(parts: &[(String, u64, Option<String>)], repo: &str) -> Result<ocak_gg
     ocak_gguf::GgufFile::from_headers(out).map_err(|e| e.to_string())
 }
 
+/// `header`, read once per file version.
+fn cached_header(st: &AppState, repo: &str, parts: &[(String, u64, Option<String>)]) -> Result<Arc<ocak_gguf::GgufFile>, String> {
+    let key = format!("{repo}/{}@{}", parts[0].0, parts[0].2.as_deref().unwrap_or(""));
+    let headers = || st.downloads.headers.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = headers().iter().find(|h| h.0 == key) {
+        return Ok(h.1.clone());
+    }
+    let h = Arc::new(header(parts, repo)?);
+    let mut c = headers();
+    c.retain(|x| x.0 != key);
+    c.push((key, h.clone()));
+    let extra = c.len().saturating_sub(HEADER_CACHE);
+    c.drain(..extra);
+    Ok(h)
+}
+
 /// How each model file of a repository would load here with `ctx` tokens of context. One file's header is read
 /// (`exact`); the other quantizations of the same model are estimated from it by size. Files of other models are left
-/// out.
+/// out. `drafter` is the repository's DFlash drafter, if Ocak can use it with this model here.
 pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit::FreeMem) -> Result<Value, String> {
     if !valid_repo(repo) {
         return Err("invalid repository name".into());
@@ -396,27 +412,7 @@ pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit:
     else {
         return Ok(json!({ "repo": repo, "files": [] }));
     };
-    let key = format!("{repo}/{}@{}", reference[0].0, reference[0].2.as_deref().unwrap_or(""));
-    let cached = st
-        .downloads
-        .headers
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|h| h.0 == key)
-        .map(|h| h.1.clone());
-    let head = match cached {
-        Some(h) => h,
-        None => {
-            let h = Arc::new(header(reference, repo)?);
-            let mut c = st.downloads.headers.lock().unwrap();
-            c.retain(|x| x.0 != key);
-            c.push((key, h.clone()));
-            let extra = c.len().saturating_sub(HEADER_CACHE);
-            c.drain(..extra);
-            h
-        }
-    };
+    let head = cached_header(st, repo, reference)?;
     let stem = model_stem(&reference[0].0);
     let mut out = Vec::new();
     for m in models.iter().filter(|m| model_stem(&m[0].0) == stem) {
@@ -432,7 +428,16 @@ pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit:
             Err(e) => json!({ "path": m[0].0, "exact": exact, "error": e.to_string() }),
         });
     }
-    Ok(json!({ "repo": repo, "ctx": ctx, "files": out }))
+    let base = |p: &'_ str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let names: Vec<(String, u64)> = tree.iter().map(|f| (base(&f.0), f.1)).collect();
+    let drafter = ocak_engine::drafter::pick(names.iter().map(|(n, s)| (n.as_str(), *s)), &base(&reference[0].0))
+        .and_then(|name| tree.iter().find(|f| base(&f.0) == name))
+        .filter(|f| {
+            // Without its header there is no telling, so it is not offered.
+            cached_header(st, repo, std::slice::from_ref(f)).is_ok_and(|d| ocak_engine::drafter::usable(&head, &d, st.cfg.backend))
+        })
+        .map(|f| json!({ "path": f.0, "name": base(&f.0), "size": f.1 }));
+    Ok(json!({ "repo": repo, "ctx": ctx, "files": out, "drafter": drafter }))
 }
 
 /// Free bytes on the file system holding `dir` (an existing ancestor). Unix only; elsewhere the space check is skipped

@@ -1,0 +1,46 @@
+#version 460
+// The strided convolutions in front of a conformer. x = [h][w][c_in]; the input is act(x + bin[c]) for act 1 (ReLU) and
+// 2 (SiLU), x itself for 0.
+//   default: 3x3, stride 2, padding 1, one kernel per output channel (depthwise, or all reading the one input channel):
+//            o[h / 2][w / 2][ch] = b[c] + sum input * k[c][ky][kx]
+//   FLAT:    o[h][ch][w] = input, the rows that the projection after the convolutions reads.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer I { float bin[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+#ifndef FLAT
+layout(set = 0, binding = 3) readonly buffer K { float k[]; };
+layout(set = 0, binding = 4) readonly buffer B { float b[]; };
+#endif
+layout(push_constant) uniform PC { uint h; uint w; uint ch; uint c_in; uint act; } pc;
+float inp(uint y, uint xx, uint c) {
+    float v = x[(y * pc.w + xx) * pc.c_in + (pc.c_in == 1u ? 0u : c)];
+    if (pc.act == 0u) return v;
+    v += bin[c];
+    return pc.act == 1u ? max(v, 0.0) : v / (1.0 + exp(-v));
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u);
+#ifdef FLAT
+    if (i >= pc.h * pc.w * pc.ch) return;
+    uint f = i % pc.w;
+    uint c = i / pc.w % pc.ch;
+    o[i] = inp(i / (pc.w * pc.ch), f, c);
+#else
+    uint h2 = (pc.h + 1u) / 2u;
+    uint w2 = (pc.w + 1u) / 2u;
+    if (i >= h2 * w2 * pc.ch) return;
+    uint c = i % pc.ch;
+    int f = int(i / pc.ch % w2) * 2 - 1;
+    int t = int(i / pc.ch / w2) * 2 - 1;
+    float s = b[c];
+    for (int ky = 0; ky < 3; ++ky) {
+        for (int kx = 0; kx < 3; ++kx) {
+            int yy = t + ky;
+            int xx = f + kx;
+            if (yy >= 0 && yy < int(pc.h) && xx >= 0 && xx < int(pc.w)) s += inp(uint(yy), uint(xx), c) * k[c * 9u + uint(ky * 3 + kx)];
+        }
+    }
+    o[i] = s;
+#endif
+}

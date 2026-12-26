@@ -183,6 +183,12 @@ fn list_models(agent: &ureq::Agent, base: &str, key: &Option<String>) -> Result<
         .as_array()
         .map(|a| {
             a.iter()
+                // Speech-to-text models list only `audio`.
+                .filter(|m| {
+                    m["ocak"]["modalities"]
+                        .as_array()
+                        .is_none_or(|l| l.is_empty() || l.iter().any(|x| x == "text"))
+                })
                 .filter_map(|m| {
                     Some(ModelInfo {
                         id: m["id"].as_str()?.to_string(),

@@ -15,7 +15,7 @@ pub fn chat_prompt(tok: &Tokenizer, arch: &str, user: &str, think: bool) -> Opti
     tok.chat_template()?;
     let (fam, jinja) = crate::state::resolve_for(tok);
     let dialect = ToolDialect::from_template(tok.chat_template()).unwrap_or_else(|| ToolDialect::for_model(fam, arch));
-    let think = think || crate::tools::always_thinks(arch);
+    let think = think && jinja.as_ref().is_none_or(|j| j.thinks_by_default()) || crate::tools::always_thinks(arch);
     let msgs = [ChatMessage::new("user", user)];
     let effort = (!think).then_some("off");
     let mut prompt = ocak_tok::template::render_resolved_effort(fam, jinja.as_deref(), &msgs, true, think, effort);

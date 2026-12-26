@@ -68,7 +68,9 @@ impl SwaPlan {
         if window == 0 {
             return None;
         }
-        let n_leases = leases_from_env().unwrap_or(DEFAULT_LEASES).max(MIN_LEASES);
+        // A canvas model answers one request at a time.
+        let usual = if cfg.canvas.is_some() { MIN_LEASES } else { DEFAULT_LEASES };
+        let n_leases = leases_from_env().unwrap_or(usual).max(MIN_LEASES);
         let large = moe_batches && cfg.moe.is_some() && window <= SMALL_WINDOW;
         let chunk = if large { SWA_CHUNK_MOE } else { SWA_CHUNK };
         let plan = Self {
@@ -120,9 +122,6 @@ struct Retained {
     lease: usize,
     /// The tokens whose KV the ring holds (positions `0..tokens.len()`).
     tokens: Vec<u32>,
-    /// One past the last position written to the ring: past `tokens.len()` when a speculative verify wrote drafts
-    /// that were rejected (their keys overwrote ring slots all the same).
-    written: usize,
 }
 
 /// Lease bookkeeping: free leases, plus finished sequences' leases kept for adoption.
@@ -130,6 +129,10 @@ struct Retained {
 pub struct SwaLeases {
     free: Vec<usize>,
     retained: VecDeque<Retained>,
+    /// Per lease, one past the last position written to its ring since a sequence started it. Past the retained tokens
+    /// when a speculative verify wrote drafts that were rejected, or when the ring was adopted from a longer sequence:
+    /// their keys overwrote ring slots all the same.
+    written: Vec<usize>,
 }
 
 impl SwaLeases {
@@ -137,12 +140,15 @@ impl SwaLeases {
         Self {
             free: (0..n_leases).rev().collect(),
             retained: VecDeque::new(),
+            written: vec![0; n_leases],
         }
     }
 
     /// A lease for a new sequence: a free one, else the oldest retained one. `None` when all are in use.
     pub fn acquire(&mut self) -> Option<usize> {
-        self.free.pop().or_else(|| self.retained.pop_front().map(|r| r.lease))
+        let lease = self.free.pop().or_else(|| self.retained.pop_front().map(|r| r.lease))?;
+        self.written[lease] = 0;
+        Some(lease)
     }
 
     pub fn release(&mut self, lease: usize) {
@@ -157,9 +163,9 @@ impl SwaLeases {
 
     /// `retain` for a ring written up to position `written` (at least `tokens.len()`).
     pub fn retain_written(&mut self, lease: usize, tokens: Vec<u32>, written: usize) {
-        let written = written.max(tokens.len());
+        self.written[lease] = self.written[lease].max(written).max(tokens.len());
         // No cap: `acquire` takes the oldest retained lease whenever no free one is left.
-        self.retained.push_back(Retained { lease, tokens, written });
+        self.retained.push_back(Retained { lease, tokens });
     }
 
     /// Finds a retained lease whose ring still holds the window before the longest usable common prefix with
@@ -177,7 +183,7 @@ impl SwaLeases {
         for (i, r) in self.retained.iter().enumerate() {
             let lcp = r.tokens.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
             let k = (lcp / PAGE_TOKENS).min(matched_pages) * PAGE_TOKENS;
-            if k == 0 || !ring_holds_window(plan, r.written, k) {
+            if k == 0 || !ring_holds_window(plan, self.written[r.lease], k) {
                 continue;
             }
             if best.is_none_or(|(_, bk)| k > bk) {
@@ -300,6 +306,27 @@ mod tests {
         let b = l.acquire().unwrap();
         l.retain_written(b, seq, end + 4);
         assert_eq!(l.adopt(&p, &next, k / PAGE_TOKENS), None);
+    }
+
+    /// A long sequence overwrites the first pages of its ring. They stay lost after a shorter one continues in it.
+    #[test]
+    fn adopt_accounts_for_pages_overwritten_before_a_shorter_continuation() {
+        let p = plan();
+        let mut l = SwaLeases::new(1);
+        let a = l.acquire().unwrap();
+        let long: Vec<u32> = (0..1800).collect();
+        l.retain(a, long.clone());
+        let mut shorter = long[..1280].to_vec();
+        shorter.extend(5000..5010);
+        assert_eq!(l.adopt(&p, &shorter, 1280 / PAGE_TOKENS), Some((a, 1280)));
+        l.retain(a, shorter);
+        let mut other = long[..192].to_vec();
+        other.extend(9000..9050);
+        assert_eq!(l.adopt(&p, &other, 192 / PAGE_TOKENS), None);
+        // A new sequence writes the ring from the start.
+        assert_eq!(l.acquire(), Some(a));
+        l.retain(a, long[..500].to_vec());
+        assert_eq!(l.adopt(&p, &other, 192 / PAGE_TOKENS), Some((a, 192)));
     }
 
     #[test]

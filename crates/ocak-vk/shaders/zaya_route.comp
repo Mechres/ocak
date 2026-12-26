@@ -1,0 +1,32 @@
+#version 460
+// Expert of every row of ZAYA1, one invocation per row: p = softmax(logits); the best of p + bias over the first n_exp
+// classes, whose output weighs p. When the last class, "skip", is better, the weight is 0.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer L { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer B { float bias[]; };
+layout(set = 0, binding = 2) writeonly buffer Ids { uint ids[]; };
+layout(set = 0, binding = 3) writeonly buffer Ws { float ws[]; };
+layout(push_constant) uniform PC { uint n_exp; uint stride; uint rows; } pc;
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) return;
+    uint at = row * pc.stride;
+    float top = logits[at];
+    for (uint j = 1u; j <= pc.n_exp; ++j) top = max(top, logits[at + j]);
+    float sum = 0.0;
+    for (uint j = 0u; j <= pc.n_exp; ++j) sum += exp(logits[at + j] - top);
+    uint best = 0u;
+    float best_p = 0.0;
+    float best_s = -3.402823466e38;
+    for (uint j = 0u; j < pc.n_exp; ++j) {
+        float p = exp(logits[at + j] - top) / sum;
+        float s = p + bias[j];
+        if (s > best_s) {
+            best = j;
+            best_p = p;
+            best_s = s;
+        }
+    }
+    ids[row] = best;
+    ws[row] = exp(logits[at + pc.n_exp] - top) / sum + bias[pc.n_exp] > best_s ? 0.0 : best_p;
+}

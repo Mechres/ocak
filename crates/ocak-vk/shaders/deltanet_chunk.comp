@@ -32,7 +32,8 @@ layout(push_constant) uniform PC {
 shared float sq[CH * 128u];
 shared float sk[CH * 128u];
 shared float sv[CH * RPW];
-shared vec2 sgb[CH];    // (g, beta)
+shared vec2 sgb[CH];    // (log g, beta)
+shared float sgl[CH];   // log Gamma_t: Gamma_t itself can underflow to 0, no divisor
 shared float sgm[CH];   // Gamma_t = prod_{s<=t} g_s
 shared float sqn_[CH];  // raw q.q per token
 shared float sks[CH];   // k scales 1/sqrt(k.k+eps)
@@ -83,12 +84,12 @@ void main() {
             uint t = t0 + tid;
             float ab = alpha[t * pc.n_v_heads + h] + dt_b;
             float sp = (ab > 20.0) ? ab : log(1.0 + exp(ab));
-            sgb[tid] = vec2(exp(sp * sa_h), 1.0 / (1.0 + exp(-beta[t * pc.n_v_heads + h])));
+            sgb[tid] = vec2(sp * sa_h, 1.0 / (1.0 + exp(-beta[t * pc.n_v_heads + h])));
         }
         barrier();
         if (tid == 0u) {
-            float ga = 1.0;
-            for (uint tt = 0u; tt < nt; tt++) { ga *= sgb[tt].x; sgm[tt] = ga; }
+            float ga = 0.0;
+            for (uint tt = 0u; tt < nt; tt++) { ga += sgb[tt].x; sgl[tt] = ga; sgm[tt] = exp(ga); }
         }
         // q norms: cluster c handles token c (same lane order as the sequential norm pass).
         if (c < nt) {
@@ -129,7 +130,7 @@ void main() {
             uint t = tid / CH;
             uint u = tid % CH;
             if (t < nt && u < nt) {
-                float ratio = sgm[t] / sgm[u];
+                float ratio = exp(sgl[t] - sgl[u]);
                 if (u <= t) gKQ[t * CH + u] *= ratio * sks[u];
                 sT[t * CH + u] = (u < t) ? sgb[t].y * ratio * gKK[t * CH + u] * sks[t] * sks[u] : 0.0;
             }
@@ -181,7 +182,7 @@ void main() {
         for (uint r = 0u; r < MAXR; r++) {
             uint i = lane + CL * r;
             float acc = gl * s[r];
-            for (uint u = 0u; u < nt; u++) acc += (gl / sgm[u]) * sU[u * RPW + c] * sks[u] * sk[u * 128u + i];
+            for (uint u = 0u; u < nt; u++) acc += exp(sgl[nt - 1u] - sgl[u]) * sU[u * RPW + c] * sks[u] * sk[u * 128u + i];
             s[r] = acc;
         }
         barrier();

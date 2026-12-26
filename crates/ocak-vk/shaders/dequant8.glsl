@@ -97,6 +97,11 @@ void dq8(uint rb, uint k0, out float v[8]) {
     uint l = k0 & 31u;
     float d = f16at(b);
     for (uint i = 0u; i < 8u; i++) v[i] = d * float(int8_t(w[b + 2u + l + i]));
+#elif defined(Q2_0)
+    uint b = rb + (k0 >> 6) * 18u;
+    float d = f16at(b);
+    uint qo = b + 2u + ((k0 & 63u) >> 2);
+    for (uint i = 0u; i < 8u; i++) v[i] = d * float(int((uint(w[qo + (i >> 2)]) >> (2u * (i & 3u))) & 3u) - 1);
 #elif defined(PTQ1_0)
     uint b = rb + (k0 >> 7) * 28u;
     uint sub = k0 & 127u;
