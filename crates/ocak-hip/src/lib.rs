@@ -554,6 +554,63 @@ mod tests {
     }
 
     #[test]
+    fn hip_idx_pool_pos_rows_matches_pos_buf() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(4759);
+        let (kpool, dim, n_blocks, rows, n_rot) = (4usize, 128usize, 8usize, 4usize, 64usize);
+        let raw: Vec<f32> = (0..n_blocks * kpool * dim).map(|_| rng.f()).collect();
+        let w: Vec<f32> = (0..dim).map(|_| 0.25 + rng.f().abs()).collect();
+        let braw = ctx.buffer_from_slice(&raw).unwrap();
+        let bw = ctx.buffer_from_slice(&w).unwrap();
+        let bnew = ctx.alloc_buffer(n_blocks * dim * 4).unwrap();
+        let bref = ctx.alloc_buffer(n_blocks * dim * 4).unwrap();
+        bnew.zero().unwrap();
+        bref.zero().unwrap();
+        let pos0 = 13u32;
+        let bpos = ctx.buffer_from_slice(&[0u32, pos0, 0u32]).unwrap();
+        let bpos_ref = ctx.buffer_from_slice(&[0u32, 15u32, 0u32]).unwrap();
+        let (base, eps) = (1_000_000.0f32, 1e-6f32);
+        moe.idx_pool_pos_rows(
+            &stream,
+            &braw,
+            &bw,
+            &bnew,
+            &bpos,
+            rows as u32,
+            kpool as u32,
+            dim as u32,
+            n_rot as u32,
+            base,
+            eps,
+        )
+        .unwrap();
+        moe.idx_pool(
+            &stream,
+            &braw,
+            &bw,
+            &bref,
+            Some(&bpos_ref),
+            0,
+            1,
+            kpool as u32,
+            dim as u32,
+            n_rot as u32,
+            base,
+            eps,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let (mut a, mut b) = (vec![0f32; n_blocks * dim], vec![0f32; n_blocks * dim]);
+        bnew.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+        bref.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+        for i in 0..n_blocks * dim {
+            assert_eq!(a[i].to_bits(), b[i].to_bits(), "pooled[{i}] differs");
+        }
+    }
+
+    #[test]
     fn hip_qwen4_ffn_prep_matches_generic() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let kernels = HipKernels::compile(&ctx).unwrap();
@@ -750,6 +807,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hip_idx_store_raw_pos_buf() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(6113);
+        let (dim, rows) = (128usize, 64usize);
+        let raw = ctx.alloc_buffer(rows * dim * 4).unwrap();
+        raw.zero().unwrap();
+        let src0: Vec<f32> = (0..dim).map(|_| rng.f()).collect();
+        let src1: Vec<f32> = (0..dim).map(|_| rng.f()).collect();
+        let bsrc0 = ctx.buffer_from_slice(&src0).unwrap();
+        let bsrc1 = ctx.buffer_from_slice(&src1).unwrap();
+        let pos = ctx.buffer_from_slice(&[0u32, 42u32, 0u32]).unwrap();
+        moe.idx_store_raw(&stream, &raw, &bsrc0, &pos, dim as u32).unwrap();
+        stream.synchronize().unwrap();
+        pos.upload(bytemuck::cast_slice(&[0u32, 7u32, 0u32])).unwrap();
+        moe.idx_store_raw(&stream, &raw, &bsrc1, &pos, dim as u32).unwrap();
+        stream.synchronize().unwrap();
+        let mut out = vec![0f32; rows * dim];
+        raw.download(bytemuck::cast_slice_mut(&mut out)).unwrap();
+        for i in 0..dim {
+            assert_eq!(out[42 * dim + i].to_bits(), src0[i].to_bits());
+            assert_eq!(out[7 * dim + i].to_bits(), src1[i].to_bits());
+        }
+        assert!(out.iter().enumerate().all(|(k, &v)| {
+            let r = k / dim;
+            r == 42 || r == 7 || v == 0.0
+        }));
     }
 
     #[test]

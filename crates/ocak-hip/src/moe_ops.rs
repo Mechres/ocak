@@ -3884,6 +3884,20 @@ void inkling_attn_batch_f16(
 // Qwen4 sparse-attention indexer (Stage 3E)
 // ---------------------------------------------------------------------------
 
+// Graph-safe raw indexer key store: raw[(pos_buf[1] + blockIdx.y) * dim + i] = src[blockIdx.y * dim + i].
+extern "C" __global__ __launch_bounds__(256)
+void idx_store_raw_f32(
+    float* __restrict__ raw,
+    const float* __restrict__ src,
+    const u32* __restrict__ pos_buf,
+    u32 dim
+) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= dim) return;
+    u32 pos = pos_buf[1] + blockIdx.y;
+    raw[(u64)pos * dim + i] = src[(u64)blockIdx.y * dim + i];
+}
+
 // Pool one block of `kpool` raw indexer keys: mean -> RMSNorm with `w` -> split-halves RoPE at the
 // block's first position. Text-only positions (triple equal), matching qwen4_hip's text batch path.
 // If `pos_buf` is non-null, only pools the just-completed block at `pos_buf[1]` (graph-safe);
@@ -3910,6 +3924,56 @@ void idx_pool_f32(
     } else {
         b = b_lo + blockIdx.x;
     }
+    bool live = tid < dim;
+    float acc = 0.0f;
+    if (live) {
+        for (u32 m = 0u; m < kpool; m++) acc += raw[((u64)b * kpool + m) * dim + tid];
+        acc /= (float)kpool;
+    }
+    __shared__ float red[128];
+    __shared__ float buf[128];
+    red[tid] = live ? (acc * acc) : 0.0f;
+    lds_barrier();
+    for (u32 s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        lds_barrier();
+    }
+    float v = 0.0f;
+    if (live) v = acc * rsqrtf(red[0] / (float)dim + eps) * w[tid];
+    buf[tid] = v;
+    lds_barrier();
+    if (!live) return;
+    u32 half = n_rot >> 1u;
+    float o = v;
+    if (tid < n_rot) {
+        u32 i = (tid < half) ? tid : (tid - half);
+        float theta = (float)(b * kpool) * powf(base, -2.0f * (float)i / (float)n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        o = (tid < half) ? (buf[tid] * cs - buf[tid + half] * sn)
+                          : (buf[tid - half] * sn + buf[tid] * cs);
+    }
+    pooled[(u64)b * dim + tid] = o;
+}
+
+// Graph-safe batch variant of `idx_pool_f32`: block `t` pools the block completed at
+// `pos_buf[1] + t`, if `(pos_buf[1] + t + 1) % kpool == 0`. Grid: (rows,1,1), Block: (128,1,1).
+extern "C" __global__ __launch_bounds__(128)
+void idx_pool_posrows_f32(
+    const float* __restrict__ raw,
+    const float* __restrict__ w,
+    float* __restrict__ pooled,
+    const u32* __restrict__ pos_buf,
+    u32 kpool,
+    u32 dim,
+    u32 n_rot,
+    float base,
+    float eps
+) {
+    u32 tid = threadIdx.x;
+    u32 p = pos_buf[1] + blockIdx.x;
+    if ((p + 1u) % kpool != 0u) return;
+    u32 b = (p + 1u) / kpool - 1u;
     bool live = tid < dim;
     float acc = 0.0f;
     if (live) {
@@ -4212,7 +4276,9 @@ pub struct HipMoeOps {
     qmv1_q8_0_sw16: HipFunction,
     qwen4_ffn_prep_f32: HipFunction,
     qwen4_sh_down_dotsig_f32: HipFunction,
+    idx_store_raw_f32: HipFunction,
     idx_pool_f32: HipFunction,
+    idx_pool_posrows_f32: HipFunction,
     idx_score_f32: HipFunction,
     idx_topk_f32: HipFunction,
     qwen4_attn_sparse_f32: HipFunction,
@@ -4305,7 +4371,9 @@ impl HipMoeOps {
             qmv1_q8_0_sw16: module.function("qmv1_q8_0_sw16")?,
             qwen4_ffn_prep_f32: module.function("qwen4_ffn_prep_f32")?,
             qwen4_sh_down_dotsig_f32: module.function("qwen4_sh_down_dotsig_f32")?,
+            idx_store_raw_f32: module.function("idx_store_raw_f32")?,
             idx_pool_f32: module.function("idx_pool_f32")?,
+            idx_pool_posrows_f32: module.function("idx_pool_posrows_f32")?,
             idx_score_f32: module.function("idx_score_f32")?,
             idx_topk_f32: module.function("idx_topk_f32")?,
             qwen4_attn_sparse_f32: module.function("qwen4_attn_sparse_f32")?,
@@ -5032,6 +5100,48 @@ impl HipMoeOps {
         unsafe { self.hc_lo_batch_q8_f32.launch(stream, (grid_x, batch, 1), (256, 1, 1), 0, &mut params) }
     }
 
+    /// Graph-safe raw indexer key store: `raw[pos_buf[1] * dim ..] = src[..dim]`.
+    pub fn idx_store_raw(
+        &self,
+        stream: &HipStream,
+        raw: &HipBuffer,
+        src: &HipBuffer,
+        pos_buf: &HipBuffer,
+        dim: u32,
+    ) -> Result<(), HipError> {
+        self.idx_store_raw_rows(stream, raw, src, pos_buf, dim, 1)
+    }
+
+    /// Graph-safe raw indexer key store for `rows` consecutive positions:
+    /// `raw[(pos_buf[1] + t) * dim ..] = src[t * dim ..]`.
+    pub fn idx_store_raw_rows(
+        &self,
+        stream: &HipStream,
+        raw: &HipBuffer,
+        src: &HipBuffer,
+        pos_buf: &HipBuffer,
+        dim: u32,
+        rows: u32,
+    ) -> Result<(), HipError> {
+        if dim == 0 || rows == 0 {
+            return Ok(());
+        }
+        let mut rp = raw.as_device_ptr();
+        let mut sp = src.as_device_ptr();
+        let mut pb = pos_buf.as_device_ptr();
+        let mut dm = dim;
+        let mut params: [*mut c_void; 4] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut pb as *mut _ as *mut c_void,
+            &mut dm as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.idx_store_raw_f32
+                .launch(stream, (dim.div_ceil(256), rows, 1), (256, 1, 1), 0, &mut params)
+        }
+    }
+
     /// Pool `n_blocks` blocks of `kpool` raw indexer keys into normalized/roped pooled keys, or (when
     /// `pos_buf` is Some) pool just the block completed at `pos_buf[1]` for graph replay.
     #[allow(clippy::too_many_arguments)]
@@ -5079,6 +5189,52 @@ impl HipMoeOps {
             &mut ep as *mut _ as *mut c_void,
         ];
         unsafe { self.idx_pool_f32.launch(stream, (grid_x, 1, 1), (128, 1, 1), 0, &mut params) }
+    }
+
+    /// Graph-safe batch version of `idx_pool`: pools whatever block is completed at each of the
+    /// `rows` consecutive positions starting at `pos_buf[1]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_pool_pos_rows(
+        &self,
+        stream: &HipStream,
+        raw: &HipBuffer,
+        w: &HipBuffer,
+        pooled: &HipBuffer,
+        pos_buf: &HipBuffer,
+        rows: u32,
+        kpool: u32,
+        dim: u32,
+        n_rot: u32,
+        base: f32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        if dim == 0 || dim > 128 || kpool == 0 || n_rot > dim || rows == 0 {
+            return Ok(());
+        }
+        let mut rp = raw.as_device_ptr();
+        let mut wp = w.as_device_ptr();
+        let mut pp = pooled.as_device_ptr();
+        let mut pb = pos_buf.as_device_ptr();
+        let mut kp = kpool;
+        let mut dm = dim;
+        let mut nr = n_rot;
+        let mut bs = base;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 9] = [
+            &mut rp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut pb as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut dm as *mut _ as *mut c_void,
+            &mut nr as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.idx_pool_posrows_f32
+                .launch(stream, (rows, 1, 1), (128, 1, 1), 0, &mut params)
+        }
     }
 
     /// Score pooled indexer blocks for `n_tokens` starting at `pos0` (or `pos_buf[1]` for graph replay).

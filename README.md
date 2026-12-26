@@ -9,7 +9,7 @@ for a consumer 12 GB AMD card: **Radeon RX 6700 XT** (`gfx1031`, built as `gfx10
 to make Qwen4-35B-A3B prefill and decode fast and correct on native HIP while keeping the model's
 VRAM footprint inside the 12 GB budget.
 
-Latest code milestone: `d69682a` (Stage 4D).
+Latest code milestone: `d69682a` (Stage 4D), plus Stage 4C changes in the working tree.
 
 ## Key points
 
@@ -19,19 +19,19 @@ Latest code milestone: `d69682a` (Stage 4D).
   PLE n-gram table stays host-mmap.
 - **Native HIP executor**: device-resident 4-stream residual pipeline, full decode hipGraph, cached
   batched verify graph for both greedy and sampled verify, device sparse indexer/attention up to
-  4096 positions, chunkwise Gated DeltaNet prefill, and a device-resident MTP draft block with its own
+  5120 positions, chunkwise Gated DeltaNet prefill, and a device-resident MTP draft block with its own
   KV/indexer cache and cached draft graph.
 - **Lossless fusion policy**: fusions preserve the exact arithmetic and accumulation order of the
   kernels they replace. Bitwise unit tests cover the HC combine/norm/FFN-epilogue fusions, Q8_0
   subwarp decode kernels, FFN preamble and shared-down+gate fusion, and PLE norm fusions. The main
   gates are `qwen4_hip_parity` (`PARITY OK`), `qwen4_hip_mtp_check` (`maxdiff 0.0000`, `HIP MTP CHECK
   OK`) and `ab_fix.sh` staged-vs-direct (`AB PASS`).
-- **Current measured snapshot** on the RX 6700 XT: full bench 512/128 at **747.1-747.9 tok/s
-  prefill**, **45.1-45.3 tok/s decode**, MTP **74/74**; decode audit 16/64: **186 stream syncs**,
-  **12,916 kernel launches**, **7.9 MiB D2H**; isolated 745-token prefill profile **990.7 ms**;
+- **Current measured snapshot** on the RX 6700 XT: full bench 512/128 at **745.0-751.8 tok/s
+  prefill**, **64.3-64.5 tok/s decode**, MTP **74/74**; decode audit 16/64: **186 stream syncs**,
+  **10,916 kernel launches**, **7.9 MiB D2H**; isolated 745-token prefill profile **990.7 ms**;
   graph-off decode profile **2121.1 ms**.
-- **Escape hatches**: `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_RES_DEV=0`,
-  `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`, `OCAK_QWEN4_DENSE=1`,
+- **Escape hatches**: `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_VERIFY_BATCH=0`,
+  `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`, `OCAK_QWEN4_HIP_GRAPH=0`, `OCAK_QWEN4_DENSE=1`,
   `OCAK_QWEN4_STAGE_MIN=8`, `OCAK_QWEN4_NO_STAGE=1`, `OCAK_QWEN4_GPU_HEAD=0`,
   `OCAK_HIP_PROFILE=1`, `HIP_AUDIT=1`.
 
@@ -148,6 +148,29 @@ Latest code milestone: `d69682a` (Stage 4D).
     102.6 ms to **68.5 ms**; isolated 745-token prefill profile total dropped from 1037.1 ms to
     **990.7 ms**.
   - Unit test `hip_qwen4_ple_fusions_match_unfused` asserts bitwise equality.
+- **Stage 4C (working tree): long-context device path beyond 4096**:
+  - `DEV_KV_MAX = 5120`; `kv_cap = max_ctx.min(DEV_KV_MAX)` in `crates/ocak-engine/src/qwen4_hip.rs`
+    (was 4096). Device KV/indexer allocations still precede the expert budget, so the 1536 MiB reserve
+    is preserved and placement stays 26/40 VRAM (6928 MiB), 14 GTT, 0 CPU.
+  - New `idx_store_raw_f32` / `HipMoeOps::idx_store_raw_rows` writes raw indexer keys through `pos_meta`
+    (single and batched) instead of a capture-time host offset. `full_attn_dev_parts`, `mtp_kv_only_dev`
+    and the batched attention path use it, making the main decode graph, MTP draft graph and batched
+    verify graph position-safe with the device indexer active.
+  - New `idx_pool_posrows_f32` / `HipMoeOps::idx_pool_pos_rows` pools the block completed at each
+    batched position using `pos_meta`.
+  - New unit tests `hip_idx_store_raw_pos_buf` and `hip_idx_pool_pos_rows_matches_pos_buf`.
+- **Stage 4E follow-up (working tree): batched, bitwise-exact verify**:
+  - `run_verify_argmax_graph` now runs 2..4 verify tokens as one batched device graph (`verify_batch_enqueue`),
+    recording per-token rollback snapshots and per-token logits rows. `OCAK_QWEN4_VERIFY_BATCH=0` restores
+    the sequential per-token verify graph.
+  - `attn_batch_dev` gained an exact-verify mode using the single-token `rms_norm_heads` arithmetic and
+    dynamic `pos_meta` for RoPE/indexer/raw-key/pooling stores; `routed_experts_batch_gpu_launch` runs small
+    preloaded batches on the device without host sync (`routed_experts_gpu_launch_at`), and `cache_slot_ids`
+    is sized for a full batch.
+  - Batched vs sequential verify at long context (`n=4100`, `max_ctx=5000`, device sparse indexer active)
+    is bit-identical over two consecutive verify chunks (`cmp` of logits + hidden rows exits 0).
+  - Decode audit launches dropped from 12,916 to **10,916**; MTP profile `v2` dropped from 2684.3 ms to
+    **1776.9 ms** (`total` 2892.4 -> **1984.8 ms**); full bench decode rose from 45.2 to **64.3-64.5 tok/s**.
 
 ## Current verification status
 
@@ -166,9 +189,9 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
   `hip_hc_reduce_batch_q8_matches_unfused`, `hip_hc_lo_batch_q8_matches_unfused`,
   `hip_moe_ops_match_cpu`, `hip_qwen4_indexer_and_sparse_attn_match_cpu`,
   `hip_deltanet_chunk_matches_step`: **all pass** (fusion tests assert bitwise equality).
-- Full bench (`--prompt-tokens 512 --decode-tokens 128`): **747.1 / 45.1** and **747.9 / 45.3**
-  tok/s prefill/decode, MTP **74/74**; one system-load run gave 743.6 / 38.0. The Stage 3E
-  baseline was 709-711 / 42.6-42.8.
+- Full bench (`--prompt-tokens 512 --decode-tokens 128`): **751.8 / 64.3**, **745.8 / 64.5** and
+  **745.0 / 64.5** tok/s prefill/decode, MTP **74/74** every run. The Stage 3E baseline was
+  709-711 / 42.6-42.8; before batched verify the HIP path was 747.2-749.3 / 45.2.
 - Isolated prefill profile (`--prompt-tokens 512 --decode-tokens 0`, 745 tokens):
   **990.7 ms total** (baseline 1037.1 ms); `qmmg_iq3_s` 173.3 ms / 198 calls, `qwen4_attn_f32`
   74.1 ms / 30, `qmv1_bf16` 71.5 ms / 1,745, `deltanet_chunk_f32` 71.3 ms / 60, `qmm_q8_0`
@@ -177,21 +200,26 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
   ms); leaders: `qmvid_q8_iq3_s_b32` 185.2 ms / 4,158, `qmv1_q6_k` 130.3 ms / 662, `qmv1_q5_k`
   115.9 ms / 2,331, `qmv1_q8_0` 103.5 ms / 5,040, `qmv1_q8_0_sw8` 97.6 ms / 5,040,
   `qmv1_bf16` 91.7 ms / 3,668, `qwen4_ffn_prep_f32` 70.9 ms / 2,520.
-- Decode audit 16/64 (`HIP_AUDIT=1`): **186 stream syncs** waiting 1.306 s (baseline 729),
-  **12,916 kernel launches**, H2D 8.59 GiB in 1180 calls / D2H **7.9 MiB** in 162 calls / D2D
-  309.9 MiB, decode 55.9 last-32 tok/s (53.8 table), MTP 31/31.
-- MTP profile (`OCAK_MTP_PROFILE=1`, 512/128 after Stage 4B): `draft=164.9ms`, `v2=2684.3ms`,
-  `total=2892.4ms`, MTP 74/74 (`draft` was 249.3 ms and `total` 2980.7 ms before Stage 4B).
+- Decode audit 16/64 (`HIP_AUDIT=1`): **186 stream syncs** waiting 1.086 s (baseline 729),
+  **10,916 kernel launches**, H2D 8.59 GiB in 1180 calls / D2H **7.9 MiB** in 162 calls / D2D
+  314.1 MiB, decode 69.1 last-32 tok/s (66.4 table), MTP 31/31.
+- MTP profile (`OCAK_MTP_PROFILE=1`, 512/128): `draft=165.2ms`, `v2=1776.9ms`, `total=1984.8ms`,
+  MTP 74/74 (before batched verify, `v2` was 2684.3 ms and `total` 2892.4 ms).
 - Placement: **26/40 VRAM layers (6928 MiB), 14 pinned GTT layers (4620 MiB), 0 on CPU**;
   staging `2 x 330 MiB (shared expert arena 660 MiB)`, 640 MiB expert cache with 35 slots per GTT
   layer.
 - Long-context checks:
-  - Current `qwen4_long_ab` sanity (`n=2100`, `max_ctx=4096`, `OCAK_QWEN4_NO_STAGE=1`): exit 0,
-    `hip n=2100 logits=248320 first64sum=533.622819`.
+  - Stage 4C `qwen4_long_ab` (`AB_MAX_CTX=5000`, `OCAK_QWEN4_NO_STAGE=1`, `n=4100`): prefill exit 0,
+    `first64sum=328.516819`, argmax 1101; `AB_DECODE=1` exit 0, argmax 1101, top-16 overlap 15/16;
+    placement 26/40 VRAM (6928 MiB) both runs.
+  - `ocak bench --prompt-tokens 4100 --decode-tokens 16` (prompt trimmed to 4164, `max_ctx=4180`):
+    exit 0, prefill 495.3 tok/s, decode 33.8 tok/s, MTP 7/7, placement 26/40 VRAM (batched verify).
+  - Batched-vs-sequential verify bitwise check at `n=4100`, `max_ctx=5000`, two consecutive verify
+    chunks: `cmp` of all 6 logits rows + 6 hidden rows exits 0.
   - Stage 3E HIP-vs-Vulkan reference at `n=2100`: same argmax (62), top-20 overlap 19/20,
     full-logit maxdiff 0.464; `n=4100` with `max_ctx=5000`: same argmax (1101), top-20 overlap
-    19/20, full-logit maxdiff 1.186 (device sparse covers up to 4096 positions, then the host
-    path takes over).
+    19/20. Device sparse attention now covers up to 5120 positions; the host path remains the
+    fallback beyond that.
 
 Typical build and gate commands:
 

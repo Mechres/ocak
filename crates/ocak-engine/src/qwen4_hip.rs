@@ -15,6 +15,10 @@ use std::sync::Arc;
 
 /// Max rows per batched prefill pass (dense qmm scratch is sized for this).
 const BATCH_MAX: usize = 256;
+/// Largest number of positions the device KV/indexer caches cover. Stage 4C raised this from 4096 to
+/// 5120: the cache buffers are allocated before the expert budget, so the 1536 MiB reserve is still
+/// subtracted and the 26/40 VRAM placement still fits on the 12 GB card.
+const DEV_KV_MAX: usize = 5120;
 
 fn unsupported(msg: impl Into<String>) -> EngineError {
     EngineError::Unsupported(msg.into())
@@ -212,6 +216,15 @@ fn qmv_subwarp_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         !std::env::var("OCAK_QWEN4_QMV_SW").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// True when the 2..4-token verify chunk runs as one batched device graph (`OCAK_QWEN4_VERIFY_BATCH=0`
+/// falls back to the per-token sequential verify graph).
+fn verify_batch_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        !std::env::var("OCAK_QWEN4_VERIFY_BATCH").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
     })
 }
 
@@ -626,7 +639,7 @@ pub struct Qwen4HipExec {
     ba_batch: HipBuffer,
     /// Per full-attention layer: device f32 KV cache and Q/K norm weights.
     kv_dev: Vec<Option<AttnDev>>,
-    /// Tokens the device KV cache covers (`min(max_ctx, 2048)`; beyond it the host sparse path runs).
+    /// Tokens the device KV cache covers (`min(max_ctx, DEV_KV_MAX)`; beyond it the host sparse path runs).
     kv_cap: usize,
     /// Staging for batched attention q/o (`BATCH_MAX * n_heads * head_dim` floats each).
     attn_q: HipBuffer,
@@ -1438,10 +1451,10 @@ impl Qwen4HipExec {
         let sg_batch = mk_f32(BATCH_MAX)?;
         let hc_inp_batch = mk_f32(BATCH_MAX * max_hc_up_k)?;
         // Device KV cache of the full-attention layers, allocated before the expert budget. Up to
-        // `top_k` (2048) every causal position is selected, so dense attention is exact; up to 4096
-        // positions Stage 3E's device sparse indexer/attention handles the selection. Past `kv_cap`
-        // the host sparse path takes over after rebuilding its caches from the device buffers.
-        let kv_cap = max_ctx.min(4096);
+        // `top_k` (2048) every causal position is selected, so dense attention is exact; up to
+        // `DEV_KV_MAX` positions Stage 3E/4C's device sparse indexer/attention handles the selection.
+        // Past `kv_cap` the host sparse path takes over after rebuilding its caches from the device buffers.
+        let kv_cap = max_ctx.min(DEV_KV_MAX);
         let top_pool = if kpool > 0 { idx_top_k / kpool } else { 0 };
         let idx_dev_on = idx_heads > 0
             && idx_dim > 0
@@ -1865,7 +1878,8 @@ impl Qwen4HipExec {
                 }
             }
         }
-        let cache_slot_ids = ctx.alloc_buffer(crate::expert_cache::MAX_IDS * 4).map_err(map_e)?;
+        // Room for every routed id of a full batch (small-batch verify resolves per token at an offset).
+        let cache_slot_ids = ctx.alloc_buffer(BATCH_MAX * n_used * 4).map_err(map_e)?;
         let cache_misses = ctx.alloc_buffer((1 + 2 * crate::expert_cache::MAX_IDS) * 4).map_err(map_e)?;
         if audit::enabled() {
             for (il, l) in layers.iter().enumerate() {
@@ -2327,8 +2341,7 @@ impl Qwen4HipExec {
         self.hops.kv_store(&self.stream, &ad.kvv, &self.gate, &self.pos_meta, row, 1).map_err(be)?;
         if let Some(ix) = ad.idx.as_ref() {
             self.mv_from_dev(mixer.idx_k.as_ref().unwrap(), &self.cur_dev, &self.lo)?;
-            ix.raw
-                .copy_from_at_async(pos * self.idx_dim * 4, &self.lo, 0, self.idx_dim * 4, &self.stream)
+            moe.idx_store_raw(&self.stream, &ix.raw, &self.lo, &self.pos_meta, self.idx_dim as u32)
                 .map_err(be)?;
             moe.idx_pool(
                 &self.stream,
@@ -2393,25 +2406,21 @@ impl Qwen4HipExec {
             .map_err(be)
     }
 
-    /// Full device draft: captured once as a graph when the indexer cache is not in use (the raw-key
-    /// write offset depends on `pos` otherwise); one sync and one small residual download per draft.
+    /// Full device draft: captured once as a graph (all position-dependent work goes through
+    /// `pos_meta`, including the raw indexer key store); one sync and one small residual download
+    /// per draft.
     fn mtp_draft_dev(&self, m: &mut MtpHip, h: &[f32], emb: &[f32], pos: usize) -> Result<u32, EngineError> {
         self.mtp_dev_upload_input(m, h, emb, pos)?;
-        let use_graph = m.dev.as_ref().unwrap().ad.idx.is_none();
-        if use_graph {
-            if m.dev.as_ref().unwrap().graph.is_none() {
-                let exec = self
-                    .stream
-                    .capture_graph(|_s| {
-                        self.mtp_draft_enqueue(m, pos).map_err(|e| HipError::InvalidArg(e.to_string()))
-                    })
-                    .map_err(be)?;
-                m.dev.as_mut().unwrap().graph = Some(exec);
-            }
-            m.dev.as_ref().unwrap().graph.as_ref().unwrap().launch(&self.stream).map_err(be)?;
-        } else {
-            self.mtp_draft_enqueue(m, pos)?;
+        if m.dev.as_ref().unwrap().graph.is_none() {
+            let exec = self
+                .stream
+                .capture_graph(|_s| {
+                    self.mtp_draft_enqueue(m, pos).map_err(|e| HipError::InvalidArg(e.to_string()))
+                })
+                .map_err(be)?;
+            m.dev.as_mut().unwrap().graph = Some(exec);
         }
+        m.dev.as_ref().unwrap().graph.as_ref().unwrap().launch(&self.stream).map_err(be)?;
         self.sync()?;
         let mut idx = [0u32; 1];
         self.argmax_out.download(bytemuck::cast_slice_mut(&mut idx)).map_err(be)?;
@@ -3256,7 +3265,7 @@ impl Qwen4HipExec {
     /// Batched device PLE for one layer: the per-token n-gram embeddings are already in `ple_emb_batch`;
     /// each token runs the PLE projections/norms/gate/conv on the stream in order (history updates
     /// sequentially), updating `res_batch[t]` in place with no host uploads or syncs.
-    fn ple_batch_dev(&self, il: usize, batch: usize) -> Result<(), EngineError> {
+    fn ple_batch_dev(&self, il: usize, batch: usize, snap: bool) -> Result<(), EngineError> {
         let _p = phase::begin(phase::PLE);
         let l = &self.layers[il];
         let (n_embd, hc) = (self.n_embd, self.hc);
@@ -3304,6 +3313,14 @@ impl Qwen4HipExec {
             self.qops
                 .ple_conv(st, l.ple_hist_dev.as_ref().unwrap(), &self.ple_nrm_buf, l.ple_conv_dev.as_ref().unwrap(), &self.ple_g_buf, &res, ch as u32, kern as u32, dil as u32)
                 .map_err(be)?;
+            if snap && t + 1 < batch {
+                if let Some(snap_buf) = self.ver_snap_ple.get(t) {
+                    let bytes = (kern.saturating_sub(1) * dil) * ch * 4;
+                    snap_buf
+                        .copy_from_at_async(0, l.ple_hist_dev.as_ref().unwrap(), 0, bytes, &self.stream)
+                        .map_err(be)?;
+                }
+            }
         }
         Ok(())
     }
@@ -3311,7 +3328,7 @@ impl Qwen4HipExec {
     /// Batched device GDN for one layer: `cur_batch` (D2D-copied to `bx`, quantized when needed) ->
     /// qkvz/beta_alpha matmuls on device -> chunk/step/per-token recurrence -> gated norm + Q8 ->
     /// `ssm_out` qmm into `y_batch`. No host round-trip.
-    fn gdn_batch_dev(&self, il: usize, batch: usize) -> Result<(), EngineError> {
+    fn gdn_batch_dev(&self, il: usize, batch: usize, snap: bool) -> Result<(), EngineError> {
         let _p = phase::begin(phase::GDN);
         let l = &self.layers[il];
         let g = l.mixer.gdn.as_ref().ok_or_else(|| unsupported("qwen4exp: no GDN device state"))?;
@@ -3379,6 +3396,14 @@ impl Qwen4HipExec {
                 let xq_t = self.bxq.sub_buffer(t * value_dim, value_dim).map_err(be)?;
                 let xsc_t = self.bxsc.sub_buffer(t * (value_dim / 32) * 16, (value_dim / 32) * 16).map_err(be)?;
                 self.gdn_token_dev(il, &x_t, &z_t, &alpha_t, &beta_t, &normed_t, &xq_t, &xsc_t)?;
+                if snap && t + 1 < batch {
+                    if let (Some(dc), Some(ds)) = (self.ver_snap_conv[il].as_ref(), self.ver_snap_ssm[il].as_ref()) {
+                        let cbytes = self.st.conv[il].len() * 4;
+                        let sbytes = self.st.ssm[il].len() * 4;
+                        dc.copy_from_at_async(t * cbytes, &g.conv, 0, cbytes, &self.stream).map_err(be)?;
+                        ds.copy_from_at_async(t * sbytes, &g.ssm, 0, sbytes, &self.stream).map_err(be)?;
+                    }
+                }
             }
         }
         self.gpu_mm_launch(l.mixer.ssm_out.as_ref().unwrap(), batch, &self.y_batch)?;
@@ -3388,7 +3413,7 @@ impl Qwen4HipExec {
     /// Batched dense causal attention for one layer: `cur_batch` -> D2D `bx` -> Q/K/V qmm -> split ->
     /// per-head norms -> batched RoPE (`pos0`) -> KV store -> one Split-K attention launch -> gate/Q8 ->
     /// `o` qmm into `y_batch`. `pos_meta` holds `[0, pos0, 0]` and is uploaded once per chunk.
-    fn attn_batch_dev(&self, il: usize, pos0: usize, batch: usize) -> Result<(), EngineError> {
+    fn attn_batch_dev(&self, il: usize, pos0: usize, batch: usize, exact_heads: bool) -> Result<(), EngineError> {
         let _p = phase::begin(phase::ATTN);
         let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
         let l = &self.layers[il];
@@ -3414,20 +3439,18 @@ impl Qwen4HipExec {
             let idim = self.idx_dim;
             if let (Some(ik), Some(scratch)) = (idx_k_w, self.idx_scratch.as_ref()) {
                 self.gpu_mm_launch(ik, batch, scratch)?;
-                ix.raw
-                    .copy_from_at_async(pos0 * idim * 4, scratch, 0, batch * idim * 4, &self.stream)
+                moe.idx_store_raw_rows(&self.stream, &ix.raw, scratch, &self.pos_meta, idim as u32, batch as u32)
                     .map_err(be)?;
-                let b_lo = (pos0 / self.kpool) as u32;
-                let b_hi = ((pos0 + batch) / self.kpool) as u32;
-                if b_hi > b_lo {
-                    moe.idx_pool(
+                if exact_heads {
+                    // Verify graph: pool whichever block completes at each of the batch positions
+                    // using the device position buffer, so graph replay stays position-safe.
+                    moe.idx_pool_pos_rows(
                         &self.stream,
                         &ix.raw,
                         &ix.k_norm,
                         &ix.pooled,
-                        None,
-                        b_lo,
-                        b_hi - b_lo,
+                        &self.pos_meta,
+                        batch as u32,
                         self.kpool as u32,
                         idim as u32,
                         self.n_rot as u32,
@@ -3435,34 +3458,62 @@ impl Qwen4HipExec {
                         self.eps,
                     )
                     .map_err(be)?;
+                } else {
+                    let b_lo = (pos0 / self.kpool) as u32;
+                    let b_hi = ((pos0 + batch) / self.kpool) as u32;
+                    if b_hi > b_lo {
+                        moe.idx_pool(
+                            &self.stream,
+                            &ix.raw,
+                            &ix.k_norm,
+                            &ix.pooled,
+                            None,
+                            b_lo,
+                            b_hi - b_lo,
+                            self.kpool as u32,
+                            idim as u32,
+                            self.n_rot as u32,
+                            self.rope_base,
+                            self.eps,
+                        )
+                        .map_err(be)?;
+                    }
                 }
             }
             if any_sparse {
                 let iq = idx_q_w.ok_or_else(|| unsupported("qwen4exp: missing indexer q projection"))?;
                 let scratch = self.idx_scratch.as_ref().ok_or_else(|| unsupported("qwen4exp: missing indexer scratch"))?;
                 self.gpu_mm_launch(iq, batch, scratch)?;
-                moe.rms_norm_strided(
-                    &self.stream,
-                    scratch,
-                    0,
-                    idim as u32,
-                    &ix.q_norm,
-                    scratch,
-                    0,
-                    idim as u32,
-                    idim as u32,
-                    (batch * self.idx_heads) as u32,
-                    self.eps,
-                )
-                .map_err(be)?;
+                if exact_heads {
+                    self.ops
+                        .rms_norm_heads(&self.stream, scratch, &ix.q_norm, idim as u32, (batch * self.idx_heads) as u32, self.eps)
+                        .map_err(be)?;
+                } else {
+                    moe.rms_norm_strided(
+                        &self.stream,
+                        scratch,
+                        0,
+                        idim as u32,
+                        &ix.q_norm,
+                        scratch,
+                        0,
+                        idim as u32,
+                        idim as u32,
+                        (batch * self.idx_heads) as u32,
+                        self.eps,
+                    )
+                    .map_err(be)?;
+                }
+                let pos_buf = exact_heads.then_some(&self.pos_meta);
                 self.ops
-                    .rope(
+                    .rope_or_meta(
                         &self.stream,
                         scratch,
                         self.idx_heads as u32,
                         idim as u32,
                         self.n_rot as u32,
                         pos0 as u32,
+                        pos_buf,
                         self.rope_base,
                         1,
                         batch as u32,
@@ -3477,7 +3528,7 @@ impl Qwen4HipExec {
                     scratch,
                     &ix.pooled,
                     scores,
-                    None,
+                    pos_buf,
                     pos0 as u32,
                     batch as u32,
                     self.kpool as u32,
@@ -3493,7 +3544,7 @@ impl Qwen4HipExec {
                     scores,
                     ids,
                     cnt,
-                    None,
+                    pos_buf,
                     pos0 as u32,
                     batch as u32,
                     self.kpool as u32,
@@ -3511,15 +3562,26 @@ impl Qwen4HipExec {
         self.hops
             .split_qg(&self.stream, &self.by, &self.attn_q, &self.attn_g, nh as u32, hd as u32, batch as u32)
             .map_err(be)?;
-        moe.rms_norm_strided(&self.stream, &self.attn_q, 0, hd as u32, &ad.q_norm, &self.attn_q, 0, hd as u32, hd as u32, (batch * nh) as u32, self.eps)
-            .map_err(be)?;
-        moe.rms_norm_strided(&self.stream, &kb, 0, hd as u32, &ad.k_norm, &kb, 0, hd as u32, hd as u32, (batch * nkv) as u32, self.eps)
+        if exact_heads {
+            // Verify must match the per-token `rms_norm_heads` arithmetic exactly.
+            self.ops
+                .rms_norm_heads(&self.stream, &self.attn_q, &ad.q_norm, hd as u32, (batch * nh) as u32, self.eps)
+                .map_err(be)?;
+            self.ops
+                .rms_norm_heads(&self.stream, &kb, &ad.k_norm, hd as u32, (batch * nkv) as u32, self.eps)
+                .map_err(be)?;
+        } else {
+            moe.rms_norm_strided(&self.stream, &self.attn_q, 0, hd as u32, &ad.q_norm, &self.attn_q, 0, hd as u32, hd as u32, (batch * nh) as u32, self.eps)
+                .map_err(be)?;
+            moe.rms_norm_strided(&self.stream, &kb, 0, hd as u32, &ad.k_norm, &kb, 0, hd as u32, hd as u32, (batch * nkv) as u32, self.eps)
+                .map_err(be)?;
+        }
+        let rope_pos_buf = exact_heads.then_some(&self.pos_meta);
+        self.ops
+            .rope_or_meta(&self.stream, &self.attn_q, nh as u32, hd as u32, self.n_rot as u32, pos0 as u32, rope_pos_buf, self.rope_base, 1, batch as u32)
             .map_err(be)?;
         self.ops
-            .rope(&self.stream, &self.attn_q, nh as u32, hd as u32, self.n_rot as u32, pos0 as u32, self.rope_base, 1, batch as u32)
-            .map_err(be)?;
-        self.ops
-            .rope(&self.stream, &kb, nkv as u32, hd as u32, self.n_rot as u32, pos0 as u32, self.rope_base, 1, batch as u32)
+            .rope_or_meta(&self.stream, &kb, nkv as u32, hd as u32, self.n_rot as u32, pos0 as u32, rope_pos_buf, self.rope_base, 1, batch as u32)
             .map_err(be)?;
         let row = (nkv * hd) as u32;
         self.hops.kv_store(&self.stream, &ad.kvk, &kb, &self.pos_meta, row, batch as u32).map_err(be)?;
@@ -3770,8 +3832,7 @@ impl Qwen4HipExec {
             let kp = self.kpool as u32;
             // Keep this layer's raw/pooled indexer keys current for the token just processed.
             self.mv_from_dev(mixer.idx_k.as_ref().unwrap(), x_dev, &self.lo)?;
-            ix.raw
-                .copy_from_at_async(pos * self.idx_dim * 4, &self.lo, 0, self.idx_dim * 4, &self.stream)
+            moe.idx_store_raw(&self.stream, &ix.raw, &self.lo, &self.pos_meta, self.idx_dim as u32)
                 .map_err(be)?;
             moe.idx_pool(
                 &self.stream,
@@ -4707,6 +4768,51 @@ impl Qwen4HipExec {
         preloaded: bool,
         prepared: bool,
     ) -> Result<(), EngineError> {
+        let x_host = (!prepared).then_some(x);
+        self.routed_experts_gpu_launch_at(
+            moe,
+            sc,
+            f,
+            gb,
+            ub,
+            db,
+            idx,
+            wts,
+            preloaded,
+            x_host,
+            &self.x,
+            0,
+            &self.xq,
+            &self.xsc,
+            0,
+            0,
+        )
+    }
+
+    /// `routed_experts_gpu_launch` at a specific routed-id slot and output offset. Lets a small
+    /// multi-token batch run each token's expert matvecs on the same stream with no host round-trip:
+    /// `id_off`/`wts_off` index `sc.ids`/`sc.wts`, `x_buf`/`x_off` hold the f32 activation row,
+    /// `xq`/`xsc` hold its Q8 form, and `out_off` selects the `sc.out` row.
+    #[allow(clippy::too_many_arguments)]
+    fn routed_experts_gpu_launch_at(
+        &self,
+        moe: &HipMoeOps,
+        sc: &HipExScratch,
+        f: &HipFfn,
+        gb: &HipBuffer,
+        ub: &HipBuffer,
+        db: &HipBuffer,
+        idx: &[usize],
+        wts: &[f32],
+        preloaded: bool,
+        x_host: Option<&[f32]>,
+        x_buf: &HipBuffer,
+        x_off: u32,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        id_off: u32,
+        out_off: u32,
+    ) -> Result<(), EngineError> {
         let _p = phase::begin(phase::EXPERTS_GPU);
         let (e, ne, nu) = (self.n_embd, self.n_expert, self.n_used);
         let gate_m = &f.gate_exps;
@@ -4734,28 +4840,28 @@ impl Qwen4HipExec {
         // misses (all device-side, so the captured graph stays valid), then read from the slot pool.
         if let Some(cache) = f.cache.as_ref() {
             cache
-                .record(&self.stream, moe, &sc.ids, &self.cache_slot_ids, &self.cache_misses, count, self.n_expert as u32, &[gb, ub, db], &[g_slice, u_slice, d_slice])
+                .record_at(&self.stream, moe, &sc.ids, id_off, &self.cache_slot_ids, &self.cache_misses, count, self.n_expert as u32, &[gb, ub, db], &[g_slice, u_slice, d_slice])
                 .map_err(be)?;
         }
         let (wg, wu, wd, ex_ids) = match f.cache.as_ref() {
             Some(c) => (&c.bufs[0], &c.bufs[1], &c.bufs[2], &self.cache_slot_ids),
             None => (gb, ub, db, &sc.ids),
         };
-        if !prepared {
-            self.prepare_x(x, ex_q8_type(ty_g) || ex_q8_type(ty_u))?;
+        if let Some(xh) = x_host {
+            self.prepare_x(xh, ex_q8_type(ty_g) || ex_q8_type(ty_u))?;
         }
         let mut done = false;
         if ex_q8_type(ty_g) {
             done = moe
                 .qmv_id_q8_batch(
-                    &self.stream, ty_g, wg, &self.xq, &self.xsc, &self.iq_tbl, ex_ids, 0, count, &sc.gate, 0, k_gu, rows_gu, g_slice, 0,
+                    &self.stream, ty_g, wg, xq, xsc, &self.iq_tbl, ex_ids, id_off, count, &sc.gate, 0, k_gu, rows_gu, g_slice, 0,
                 )
                 .map_err(be)?;
         }
         if !done {
             audit::note_dispatch(format!("{ty_g:?}: qmv_id_q8_batch unavailable -> qmv_id_batch"));
             moe.qmv_id_batch(
-                &self.stream, ty_g, wg, &self.iq_tbl, ex_ids, 0, count, &self.x, 0, 0, &sc.gate, 0, k_gu, rows_gu, g_slice,
+                &self.stream, ty_g, wg, &self.iq_tbl, ex_ids, id_off, count, x_buf, x_off, 0, &sc.gate, 0, k_gu, rows_gu, g_slice,
             )
             .map_err(be)?;
         }
@@ -4763,14 +4869,14 @@ impl Qwen4HipExec {
         if ex_q8_type(ty_u) {
             done = moe
                 .qmv_id_q8_batch(
-                    &self.stream, ty_u, wu, &self.xq, &self.xsc, &self.iq_tbl, ex_ids, 0, count, &sc.up, 0, k_gu, rows_gu, u_slice, 0,
+                    &self.stream, ty_u, wu, xq, xsc, &self.iq_tbl, ex_ids, id_off, count, &sc.up, 0, k_gu, rows_gu, u_slice, 0,
                 )
                 .map_err(be)?;
         }
         if !done {
             audit::note_dispatch(format!("{ty_u:?}: qmv_id_q8_batch unavailable -> qmv_id_batch"));
             moe.qmv_id_batch(
-                &self.stream, ty_u, wu, &self.iq_tbl, ex_ids, 0, count, &self.x, 0, 0, &sc.up, 0, k_gu, rows_gu, u_slice,
+                &self.stream, ty_u, wu, &self.iq_tbl, ex_ids, id_off, count, x_buf, x_off, 0, &sc.up, 0, k_gu, rows_gu, u_slice,
             )
             .map_err(be)?;
         }
@@ -4784,18 +4890,18 @@ impl Qwen4HipExec {
                 .map_err(be)?;
             done = moe
                 .qmv_id_q8_batch(
-                    &self.stream, ty_d, wd, &sc.qbuf, &sc.qsc, &self.iq_tbl, ex_ids, 0, count, &sc.down, 0, k_d, rows_d, d_slice, k_d / 32,
+                    &self.stream, ty_d, wd, &sc.qbuf, &sc.qsc, &self.iq_tbl, ex_ids, id_off, count, &sc.down, 0, k_d, rows_d, d_slice, k_d / 32,
                 )
                 .map_err(be)?;
         }
         if !done {
             audit::note_dispatch(format!("{ty_d:?}: qmv_id_q8_batch unavailable -> qmv_id_batch"));
             moe.qmv_id_batch(
-                &self.stream, ty_d, wd, &self.iq_tbl, ex_ids, 0, count, &sc.act, 0, k_d, &sc.down, 0, k_d, rows_d, d_slice,
+                &self.stream, ty_d, wd, &self.iq_tbl, ex_ids, id_off, count, &sc.act, 0, k_d, &sc.down, 0, k_d, rows_d, d_slice,
             )
             .map_err(be)?;
         }
-        moe.add_scaled_id(&self.stream, &sc.out, 0, &sc.down, 0, &sc.wts, e as u32, 0, count, true, 1)
+        moe.add_scaled_id(&self.stream, &sc.out, out_off, &sc.down, 0, &sc.wts, e as u32, id_off, count, true, 1)
             .map_err(be)?;
         let _ = ne;
         Ok(())
@@ -5433,25 +5539,36 @@ impl Qwen4HipExec {
         if n < 8 {
             // Keep short batches (verify chunks) on the decode kernels so their logits match single-token steps.
             let k = gate_m.info.ne[0] as usize;
-            // The ids/weights of a device-routed batch are downloaded (a few words) so the decode kernels
-            // can be launched per token with the same values; exactness is preserved bit for bit.
-            let (ids_h, wts_h);
-            let (ids, wts) = if preloaded {
-                self.sync()?;
-                ids_h = {
-                    let mut v = vec![0u32; n * nu];
-                    sc.ids.download(bytemuck::cast_slice_mut(&mut v)).map_err(be)?;
-                    v
-                };
-                wts_h = {
-                    let mut v = vec![0f32; n * nu];
-                    sc.wts.download(bytemuck::cast_slice_mut(&mut v)).map_err(be)?;
-                    v
-                };
-                (&ids_h[..], &wts_h[..])
-            } else {
-                (ids, wts)
-            };
+            if preloaded {
+                // The batch's Q8 activation is in bxq/bxsc; run each token's routed experts on the same
+                // stream with no sync so the whole batch can be captured in one graph.
+                let xq_bytes = k;
+                let xsc_bytes = (k / 32) * 16;
+                for t in 0..n {
+                    let xq_t = self.bxq.sub_buffer(t * xq_bytes, xq_bytes).map_err(be)?;
+                    let xsc_t = self.bxsc.sub_buffer(t * xsc_bytes, xsc_bytes).map_err(be)?;
+                    self.routed_experts_gpu_launch_at(
+                        moe,
+                        sc,
+                        f,
+                        gb,
+                        ub,
+                        db,
+                        &[],
+                        &[],
+                        true,
+                        None,
+                        &self.bx,
+                        (t * e) as u32,
+                        &xq_t,
+                        &xsc_t,
+                        (t * nu) as u32,
+                        (t * e) as u32,
+                    )?;
+                }
+                return Ok(());
+            }
+            // Host-routed short batches: run each token's decode FFN and gather the routed sums.
             let mut out = vec![0f32; n * e];
             for t in 0..n {
                 let idx: Vec<usize> = ids[t * nu..(t + 1) * nu].iter().map(|&v| v as usize).collect();
@@ -5688,13 +5805,19 @@ impl Qwen4HipExec {
     /// is long enough for the grouped-expert kernels (n >= 8) and fits the device KV cache, RoPE is plain
     /// text positions, the dense indexer covers the chunk, and the HC low-rank input widths are Q8-aligned.
     fn batch_dev_eligible(&self, n: usize, pos0: usize) -> bool {
+        n >= 8 && n <= BATCH_MAX && self.batch_dev_common_eligible(n, pos0)
+    }
+
+    /// Shared eligibility for the device batch pipeline (also used by the batched verify graph, whose
+    /// chunks are 2..4 tokens and therefore run the per-token grouped-expert/GDN fallbacks).
+    fn batch_dev_common_eligible(&self, n: usize, pos0: usize) -> bool {
         if !batch_dev_enabled() || !res_dev_enabled() || res_dev_host_mask() != 0 {
             return false;
         }
         if self.moe_ops.is_none() || self.ex.is_none() {
             return false;
         }
-        if n < 8 || n > BATCH_MAX || self.hc == 0 || self.n_embd % 32 != 0 {
+        if n == 0 || n > BATCH_MAX || self.hc == 0 || self.n_embd % 32 != 0 {
             return false;
         }
         if self.rope_delta != 0 || pos0 + n > self.kv_cap {
@@ -5817,14 +5940,14 @@ impl Qwen4HipExec {
         }
         for il in 0..self.layers.len() {
             if self.layers[il].ple_key.is_some() {
-                self.ple_batch_dev(il, n)?;
+                self.ple_batch_dev(il, n, false)?;
             }
             let is_recr = self.layers[il].mixer.qkvz.is_some();
             self.hc_mix_batch_dev(&self.layers[il].hc_attn, true, &self.res_batch, &self.cur_batch, &self.hc_inject, n, true)?;
             if is_recr {
-                self.gdn_batch_dev(il, n)?;
+                self.gdn_batch_dev(il, n, false)?;
             } else {
-                self.attn_batch_dev(il, pos0, n)?;
+                self.attn_batch_dev(il, pos0, n, false)?;
             }
             self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
             self.hc_mix_batch_dev(&self.layers[il].hc_ffn, true, &self.res_batch, &self.cur_batch, &self.hc_inject, n, true)?;
@@ -6071,6 +6194,53 @@ impl Qwen4HipExec {
         Ok(())
     }
 
+    /// Enqueues a 2..4-token verify chunk as one batched device pass: every layer runs the batch
+    /// prefill kernels (which reduce to the exact single-token arithmetic for matvecs and attention
+    /// rows), with GDN/PLE state updated in token order and per-token rollback snapshots recorded.
+    fn verify_batch_enqueue(&self, pos0: usize, n: usize) -> Result<(), EngineError> {
+        let hc_n = self.hc * self.n_embd;
+        for il in 0..self.layers.len() {
+            if self.layers[il].ple_key.is_some() {
+                self.ple_batch_dev(il, n, true)?;
+            }
+            let is_recr = self.layers[il].mixer.qkvz.is_some();
+            self.hc_mix_batch_dev(&self.layers[il].hc_attn, true, &self.res_batch, &self.cur_batch, &self.hc_inject, n, true)?;
+            if is_recr {
+                self.gdn_batch_dev(il, n, true)?;
+            } else {
+                self.attn_batch_dev(il, pos0, n, true)?;
+            }
+            self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
+            self.hc_mix_batch_dev(&self.layers[il].hc_ffn, true, &self.res_batch, &self.cur_batch, &self.hc_inject, n, true)?;
+            self.ffn_batch_dev(il, n, None)?;
+            self.hc_combine_batch_dev(&self.res_batch, &self.y_batch, &self.hc_inject, n)?;
+        }
+        for i in 0..n - 1 {
+            self.ver_snap_res[i]
+                .copy_from_at_async(0, &self.res_batch, i * hc_n * 4, hc_n * 4, &self.stream)
+                .map_err(be)?;
+        }
+        // Leave `res_dev` holding the last token's residual, as the sequential verify path does.
+        self.res_dev
+            .copy_from_at_async(0, &self.res_batch, (n - 1) * hc_n * 4, hc_n * 4, &self.stream)
+            .map_err(be)?;
+        let n_vocab = self.logit_buf.size() / 4;
+        for i in 0..n {
+            let res_row = self.res_batch.sub_buffer(i * hc_n * 4, hc_n * 4).map_err(be)?;
+            self.hc_mix_dev(&self.head, false, &res_row, &self.cur_dev, &self.inject_dev)?;
+            let logits_row = self.verify_logits.sub_buffer(i * n_vocab * 4, n_vocab * 4).map_err(be)?;
+            self.lm_head_dev_to(&self.cur_dev, &logits_row)?;
+            self.ops
+                .argmax(&self.stream, &logits_row, &self.argmax_pv, &self.argmax_pi, &self.argmax_out, n_vocab as u32)
+                .map_err(be)?;
+            self.verify_argmax.copy_from_at_async(i * 4, &self.argmax_out, 0, 4, &self.stream).map_err(be)?;
+            self.verify_hidden
+                .copy_from_at_async(i * hc_n * 4, &self.res_batch, i * hc_n * 4, hc_n * 4, &self.stream)
+                .map_err(be)?;
+        }
+        Ok(())
+    }
+
     /// Fast verify path: runs all `n` verify tokens sequentially inside one cached graph, recording
     /// per-token snapshots, device argmax and every logits row (`verify_logits`), then syncs once.
     /// Each token uses the same device kernel sequence as single-token decode, so argmax/rows/logits
@@ -6136,13 +6306,34 @@ impl Qwen4HipExec {
         }
         // Previous step/snapshot copies may still be reading these buffers: drain before host uploads.
         self.sync()?;
-        self.verify_res.upload(bytemuck::cast_slice(&res_all)).map_err(be)?;
-        if self.ple_hash.is_some() {
-            self.verify_ple.upload(bytemuck::cast_slice(&ple_all)).map_err(be)?;
+        let batch_path = verify_batch_enabled() && self.batch_dev_common_eligible(n, pos0);
+        if batch_path {
+            self.res_batch.upload(bytemuck::cast_slice(&res_all)).map_err(be)?;
+            if self.ple_hash.is_some() {
+                self.ple_emb_batch.upload(bytemuck::cast_slice(&ple_all)).map_err(be)?;
+            }
+            // Grammar/batch path uses pos0 as the batch's first position.
+            self.pos_meta
+                .upload(bytemuck::cast_slice(&[0u32, pos0 as u32, 0u32]))
+                .map_err(be)?;
+        } else {
+            self.verify_res.upload(bytemuck::cast_slice(&res_all)).map_err(be)?;
+            if self.ple_hash.is_some() {
+                self.verify_ple.upload(bytemuck::cast_slice(&ple_all)).map_err(be)?;
+            }
+            self.verify_pos.upload(bytemuck::cast_slice(&pos_all)).map_err(be)?;
         }
-        self.verify_pos.upload(bytemuck::cast_slice(&pos_all)).map_err(be)?;
         let n_vocab = self.logit_buf.size() / 4;
-        if need_capture {
+        if need_capture && batch_path {
+            let exec = self
+                .stream
+                .capture_graph(|_s| {
+                    self.verify_batch_enqueue(pos0, n).map_err(|e| HipError::InvalidArg(e.to_string()))
+                })
+                .map_err(be)?;
+            self.verify_graph = Some((n, exec));
+        }
+        if need_capture && !batch_path {
             let n_vocab = n_vocab as u32;
             let exec = self
                 .stream
