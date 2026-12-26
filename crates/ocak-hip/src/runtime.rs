@@ -7,7 +7,7 @@ use crate::ffi::{
     HIP_PROP_R0600_GCN_ARCH_OFFSET, HIP_PROP_R0600_MIN_SIZE, HIP_STREAM_CAPTURE_MODE_RELAXED, HIP_STREAM_NON_BLOCKING,
 };
 use crate::rtc::Hiprtc;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -45,6 +45,8 @@ static CAPTURE_LOCK: RwLock<()> = RwLock::new(());
 
 thread_local! {
     static IN_CAPTURE: Cell<usize> = const { Cell::new(0) };
+    /// Timing events reused by the GPU-event per-kernel profiler (`OCAK_HIP_PROFILE_EVENTS=1`).
+    static PROFILE_EVENTS: RefCell<Option<(Arc<HipContext>, HipEvent, HipEvent)>> = const { RefCell::new(None) };
 }
 
 fn acquire_sync_mem_guard() -> Result<std::sync::RwLockReadGuard<'static, ()>, HipError> {
@@ -909,10 +911,20 @@ impl HipFunction {
         crate::audit::record_launch(&self.name, grid, block, shared_bytes);
         // A captured launch cannot synchronize; graph-level timing is recorded at HipGraphExec::launch.
         let prof = hip_profile_on() && !IN_CAPTURE.with(|c| c.get() > 0);
-        if prof {
+        // GPU-event mode (`OCAK_HIP_PROFILE_EVENTS=1`): time only the kernel span with a pair of
+        // timing events instead of wall clock around launch + sync.
+        let prof_events = prof && hip_profile_events_on() && ensure_profile_events(&self.ctx);
+        if prof && !prof_events {
             let _ = stream.synchronize();
         }
-        let t0 = prof.then(std::time::Instant::now);
+        let t0 = (prof && !prof_events).then(std::time::Instant::now);
+        if prof_events {
+            PROFILE_EVENTS.with(|cell| {
+                if let Some((_, start, _)) = cell.borrow().as_ref() {
+                    let _ = start.record(stream);
+                }
+            });
+        }
         let rc = unsafe {
             (self.ctx.api.module_launch_kernel)(
                 self.raw,
@@ -928,7 +940,17 @@ impl HipFunction {
                 ptr::null_mut(),
             )
         };
-        if prof {
+        if prof_events {
+            PROFILE_EVENTS.with(|cell| {
+                if let Some((_, start, end)) = cell.borrow().as_ref() {
+                    let _ = end.record(stream);
+                    let _ = end.synchronize();
+                    if let Ok(ms) = end.elapsed_ms(start) {
+                        hip_profile_add(&self.name, ms as f64 / 1000.0);
+                    }
+                }
+            });
+        } else if prof {
             let _ = stream.synchronize();
             if let Some(t0) = t0 {
                 hip_profile_add(&self.name, t0.elapsed().as_secs_f64());
@@ -952,6 +974,9 @@ fn hip_profile_on() -> bool {
                 v.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
                 let total: f64 = v.iter().map(|x| x.1 .1).sum();
                 eprintln!("[hip-profile] total {:.1} ms", total * 1e3);
+                if hip_profile_events_on() && std::env::var_os("OCAK_HIP_PROFILE_KERNELS").is_some() {
+                    eprintln!("[hip-profile] per-kernel times from GPU events (OCAK_HIP_PROFILE_EVENTS=1)");
+                }
                 for (n, (c, t)) in v.iter().take(14) {
                     eprintln!(
                         "[hip-profile] {:>9.1} ms {:>7} calls {:>8.1} us/call  {}",
@@ -965,6 +990,33 @@ fn hip_profile_on() -> bool {
             unsafe { atexit(report) };
         }
         on
+    })
+}
+
+/// Whether per-kernel GPU-event timing is requested (`OCAK_HIP_PROFILE_EVENTS=1` with `OCAK_HIP_PROFILE=1`).
+fn hip_profile_events_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("OCAK_HIP_PROFILE_EVENTS").is_ok_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Ensures this thread has a pair of timing events created on `ctx` for the GPU-event profiler.
+fn ensure_profile_events(ctx: &Arc<HipContext>) -> bool {
+    PROFILE_EVENTS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some((c, _, _)) = slot.as_ref() {
+            if Arc::ptr_eq(c, ctx) {
+                return true;
+            }
+        }
+        match (ctx.create_event(true), ctx.create_event(true)) {
+            (Ok(a), Ok(b)) => {
+                *slot = Some((Arc::clone(ctx), a, b));
+                true
+            }
+            _ => false,
+        }
     })
 }
 

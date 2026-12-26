@@ -2580,17 +2580,24 @@ impl Qwen4HipExec {
     /// per draft.
     fn mtp_draft_dev(&self, m: &mut MtpHip, h: &[f32], emb: &[f32], pos: usize) -> Result<u32, EngineError> {
         self.mtp_dev_upload_input(m, h, emb, pos)?;
-        if m.dev.as_ref().unwrap().graph.is_none() {
-            let exec = self
-                .stream
-                .capture_graph(|_s| {
-                    self.mtp_draft_enqueue(m, pos).map_err(|e| HipError::InvalidArg(e.to_string()))
-                })
-                .map_err(be)?;
-            m.dev.as_mut().unwrap().graph = Some(exec);
+        if hip_profile_kernels_only() {
+            // Per-kernel eager profiling: run the draft block directly so its kernels are timed
+            // individually instead of appearing as one hipGraph replay.
+            self.mtp_draft_enqueue(m, pos)?;
+            self.sync()?;
+        } else {
+            if m.dev.as_ref().unwrap().graph.is_none() {
+                let exec = self
+                    .stream
+                    .capture_graph(|_s| {
+                        self.mtp_draft_enqueue(m, pos).map_err(|e| HipError::InvalidArg(e.to_string()))
+                    })
+                    .map_err(be)?;
+                m.dev.as_mut().unwrap().graph = Some(exec);
+            }
+            m.dev.as_ref().unwrap().graph.as_ref().unwrap().launch(&self.stream).map_err(be)?;
+            self.sync()?;
         }
-        m.dev.as_ref().unwrap().graph.as_ref().unwrap().launch(&self.stream).map_err(be)?;
-        self.sync()?;
         let mut idx = [0u32; 1];
         self.argmax_out.download(bytemuck::cast_slice_mut(&mut idx)).map_err(be)?;
         let mut res = vec![0f32; self.hc * self.n_embd];
