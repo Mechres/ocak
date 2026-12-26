@@ -3,7 +3,7 @@
 //!
 //! `cargo test --release -p ocak-engine --test hostile_models -- --ignored` corrupts it `OCAK_FUZZ_ITERS` times from
 //! `OCAK_FUZZ_SEED` on; the seed is printed before each file, so the last one names a crash.
-use ocak_engine::engine::{BackendKind, EngineOptions, FinishReason, GenRequest, Generated, NativeEngine};
+use ocak_engine::engine::{BackendKind, EngineOptions, FinishReason, GenRequest, Generated, NativeEngine, ThinkingCfg};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[derive(Clone, Debug)]
@@ -466,13 +466,12 @@ fn tuned_models_run() {
     assert!(e.contains("<|extra|>") && e.starts_with("generate:"), "{e}");
 }
 
-/// The tiny model and a greedy request as `ocakd` passes one without `max_tokens`. The model never ends its reply by
+/// A tiny model and a greedy request as `ocakd` passes one without `max_tokens`. The model never ends its reply by
 /// itself: the end token's logit is always 0, below that of some other token.
-fn lone_request(backend: BackendKind) -> (NativeEngine, GenRequest) {
-    let mut m = Model::tiny();
+fn lone_request(mut m: Model, backend: BackendKind) -> (NativeEngine, GenRequest) {
     let head = m.tensors.iter_mut().find(|t| t.name == "output.weight").unwrap();
     head.data[2 * N_EMBD as usize..3 * N_EMBD as usize].fill(0.0);
-    let p = std::env::temp_dir().join(format!("ocak-lone-{}-{backend:?}.gguf", std::process::id()));
+    let p = std::env::temp_dir().join(format!("ocak-lone-{}-{:?}.gguf", std::process::id(), std::thread::current().id()));
     std::fs::write(&p, m.bytes()).unwrap();
     let opts = EngineOptions {
         backend,
@@ -503,7 +502,7 @@ fn lone_request(backend: BackendKind) -> (NativeEngine, GenRequest) {
 /// With context shifting, a model that repeats itself would answer such a request forever.
 #[test]
 fn server_reply_ends_with_the_context() {
-    let (mut e, req) = lone_request(BackendKind::CpuAvx2);
+    let (mut e, req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
     let mut n = 0;
     let on_chunk = |_: u32, _: &str| {
         n += 1;
@@ -515,11 +514,54 @@ fn server_reply_ends_with_the_context() {
     assert_eq!(r.finish_reason, FinishReason::Length, "{} tokens", r.tokens.len());
 }
 
+/// The limit ends a reasoning block with the model's own tag, on the single-request path and in a slot.
+#[test]
+fn reasoning_limit_closes_the_block() {
+    const OPEN: usize = 40;
+    const CLOSE: usize = 41;
+    const LIMIT: usize = 3;
+    for (open, close) in [("<think>", "</think>"), ("<|channel>", "<channel|>")] {
+        let mut toks = Model::tiny().tokens();
+        (toks[OPEN], toks[CLOSE]) = (open.into(), close.into());
+        let types = (0..toks.len()).map(|i| if i == OPEN || i == CLOSE { 4 } else { 1 }).collect();
+        let m = Model::tiny()
+            .set("tokenizer.ggml.tokens", Kv::Strs(toks))
+            .set("tokenizer.ggml.token_type", Kv::Ints(types));
+        let (mut e, req) = lone_request(m, BackendKind::CpuAvx2);
+        let free = GenRequest {
+            prompt: format!("{open}abc").into(),
+            max_tokens: 2 * LIMIT,
+            ..req
+        };
+        let mut want = e.generate(&free, |_, _| true).unwrap().tokens;
+        want.truncate(LIMIT);
+        want.push(CLOSE as u32);
+        // JSON starts after the block, so it changes nothing inside.
+        for json_mode in [false, true] {
+            let req = GenRequest {
+                json_mode,
+                thinking: Some(ThinkingCfg { max_tokens: LIMIT }),
+                ..free.clone()
+            };
+            let solo = e.generate(&req, |_, _| true).unwrap();
+            let mut slots = vec![e.open_slot(req).unwrap()];
+            while !e.step_slots(&mut slots, |_, _, _| true).unwrap()[0] {}
+            for r in [solo, e.close_slot(slots.remove(0))] {
+                assert!(
+                    r.tokens.starts_with(&want),
+                    "{open}, JSON {json_mode}: {:?}, not {want:?}",
+                    r.tokens
+                );
+            }
+        }
+    }
+}
+
 /// Prompt lookup exists only on the single-request path.
 #[test]
 #[ignore = "needs a Vulkan GPU"]
 fn lone_dense_request_runs_where_it_can_draft() {
-    let (mut e, req) = lone_request(BackendKind::Vulkan);
+    let (mut e, req) = lone_request(Model::tiny(), BackendKind::Vulkan);
     assert!(e.slots_only_when_concurrent(&req));
     let json = GenRequest {
         json_mode: true,
