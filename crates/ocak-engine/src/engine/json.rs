@@ -33,6 +33,8 @@ pub(super) struct JsonGate {
     g: JsonG,
     /// `</think>` id while the generation is still inside the reasoning block.
     wait_close: Option<u32>,
+    /// Nothing is written yet, and the prompt has not opened a reasoning block.
+    at_start: bool,
 }
 
 impl JsonGate {
@@ -48,16 +50,29 @@ impl JsonGate {
         Self {
             g,
             wait_close: think_close.filter(|_| prompt_in_think),
+            at_start: !prompt_in_think,
         }
     }
 
-    pub(super) fn mask_logits(&self, tok: &Tokenizer, logits: &mut [f32]) {
+    pub(super) fn mask_logits(&mut self, tok: &Tokenizer, logits: &mut [f32]) {
+        // Gemma 4 opens a reasoning block itself, after a tool result an empty one even with thinking off. Without it the
+        // model wrote only whitespace.
+        if self.at_start {
+            if let (Some(open), Some(close)) = (tok.token_id("<|channel>"), tok.token_id("<channel|>")) {
+                if argmax_f32(logits) == open {
+                    logits.fill(f32::NEG_INFINITY);
+                    logits[open as usize] = 0.0;
+                    self.wait_close = Some(close);
+                }
+            }
+        }
         if self.wait_close.is_none() {
             self.g.mask_logits(tok, logits);
         }
     }
 
     pub(super) fn observe(&mut self, id: u32, bytes: &[u8]) {
+        self.at_start = false;
         match self.wait_close {
             Some(close) => {
                 if id == close {

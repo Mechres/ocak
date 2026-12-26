@@ -396,6 +396,60 @@ fn gpt_oss_scales_rope_in_every_layer() {
     near(t[32], 1.0 + 0.1 * 32f64.ln());
 }
 
+/// The tiny model's greedy reply to "abc" with token `open` named `<|channel>` and `close` named `<channel|>`, on the
+/// single-request path and in a slot.
+fn channel_reply(open: usize, close: usize, json_mode: bool) -> ocak_engine::engine::GenResult {
+    let mut toks = Model::tiny().tokens();
+    (toks[open], toks[close]) = ("<|channel>".into(), "<channel|>".into());
+    let types = (0..toks.len()).map(|i| if i == open || i == close { 4 } else { 1 }).collect();
+    let m = Model::tiny()
+        .set("tokenizer.ggml.tokens", Kv::Strs(toks))
+        .set("tokenizer.ggml.token_type", Kv::Ints(types));
+    let p = std::env::temp_dir().join(format!("ocak-channel-{}.gguf", std::process::id()));
+    std::fs::write(&p, m.bytes()).unwrap();
+    let opts = EngineOptions {
+        backend: BackendKind::CpuAvx2,
+        max_ctx: 128,
+        kv_pages: 16,
+    };
+    let mut e = NativeEngine::load(&p, opts).unwrap();
+    std::fs::remove_file(&p).ok();
+    let req = GenRequest {
+        prompt: "abc".into(),
+        max_tokens: 6,
+        parse_special: true,
+        sampler: ocak_engine::SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode,
+        json_schema: None,
+        logprobs: Some(2),
+        thinking: None,
+        images: Vec::new(),
+    };
+    let solo = e.generate(&req, |_, _| true).unwrap();
+    let mut slots = vec![e.open_slot(req).unwrap()];
+    while !e.step_slots(&mut slots, |_, _, _| true).unwrap()[0] {}
+    assert_eq!(solo.tokens, e.close_slot(slots.remove(0)).tokens);
+    solo
+}
+
+/// Gemma 4 may start with a reasoning block, also an empty one. JSON comes after it, but only if the model wants the block.
+#[test]
+fn json_starts_after_the_models_own_channel() {
+    const SPACE: u32 = 3;
+    let free = channel_reply(40, 41, false);
+    let (wanted, runner_up) = (free.tokens[0], free.logprobs[0].top[1].0);
+    let close = free.tokens[2];
+    let json = channel_reply(wanted as usize, close as usize, true).tokens;
+    assert_eq!(json[..3], free.tokens[..3]);
+    assert!(json[3..].iter().all(|&t| t == SPACE), "not JSON: {json:?}");
+    let json = channel_reply(runner_up as usize, close as usize, true).tokens;
+    assert!(json.iter().all(|&t| t == SPACE), "not JSON: {json:?}");
+}
+
 #[test]
 fn tuned_models_run() {
     for (what, m) in tuned() {

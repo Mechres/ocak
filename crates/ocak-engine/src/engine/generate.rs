@@ -774,7 +774,7 @@ impl NativeEngine {
             } else if let Some(forced) = think_gov.as_mut().and_then(|g| g.forced_next()) {
                 forced
             } else {
-                if let Some(jg) = &json_g {
+                if let Some(jg) = &mut json_g {
                     jg.mask_logits(&self.tokenizer, &mut logits_buf);
                 }
                 sampler.sample(&mut logits_buf)

@@ -4,7 +4,7 @@ use crate::exec::{EngineError, Executor, Out, SlotStep};
 #[cfg(feature = "hip")]
 use crate::hip_exec::HipExec;
 use crate::lookup::{lookup_draft, LookupGate};
-use crate::sampler::{Sampler, SamplerParams};
+use crate::sampler::{argmax_f32, Sampler, SamplerParams};
 use crate::stop::StopFilter;
 #[cfg(feature = "vulkan")]
 use crate::vk_exec::VkExec;
