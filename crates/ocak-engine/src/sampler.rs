@@ -498,7 +498,7 @@ fn max_finite_f32(logits: &[f32]) -> f32 {
 }
 
 /// First index attaining the maximum non-NaN value (or 0 when all values are `-inf`/NaN).
-fn argmax_f32(logits: &[f32]) -> u32 {
+pub(crate) fn argmax_f32(logits: &[f32]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && logits.len() >= 32 {
         let mx = unsafe { max_raw_avx2(logits) };
