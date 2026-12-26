@@ -142,6 +142,9 @@ fn upload_opt_f32(ctx: &Arc<VkContext>, g: &GgufFile, name: &str) -> Result<Opti
     }
 }
 
+/// VRAM left free next to the drafter's weights: its caches and scratch buffers take about 120 MiB of it.
+const VRAM_MARGIN: u64 = 512 << 20;
+
 fn upload_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Result<Wt, EngineError> {
     let ti = req_t(g, name)?;
     let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
@@ -164,13 +167,6 @@ fn upload_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Resul
         k: ti.n_cols() as u32,
         m: ti.n_rows() as u32,
     })
-}
-
-fn upload_opt_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Result<Option<Wt>, EngineError> {
-    match g.tensor(name) {
-        Some(_) => Ok(Some(upload_wt(ctx, g, name, gtt)?)),
-        None => Ok(None),
-    }
 }
 
 impl DFlashDrafter {
@@ -274,28 +270,35 @@ impl DFlashDrafter {
             return Err(EngineError::Unsupported("dflash: invalid target_layers".into()));
         }
 
-        // Decide VRAM vs GTT placement for DFlash weights: put in VRAM only if there is ample free VRAM
-        // after the target model is already loaded; otherwise place in GTT so target layers stay resident.
+        // The target model is loaded by now. Each weight goes to VRAM while `VRAM_MARGIN` stays free, the rest to host
+        // memory: a drafter that is mostly in VRAM is nearly as fast as one that is all there.
         let wt_bytes: u64 = g
             .tensors
             .iter()
             .filter(|t| !t.name.starts_with("selector_predecessor") && !t.name.starts_with("selector_successor"))
             .map(|t| t.n_bytes)
             .sum();
-        let force_gtt = std::env::var("OCAK_DFLASH_GTT").is_ok_and(|v| v != "0");
         let free_vram = crate::gpu_mem::amd_telemetry(&ctx)
             .map(|t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes))
             .or_else(|| crate::gpu_mem::free_vram(&ctx))
             .unwrap_or(0);
-        let use_gtt = force_gtt || free_vram < wt_bytes + (768u64 << 20);
-        eprintln!(
-            "ocak: dflash weights ({:.2} GiB) -> {} (free VRAM {:.2} GiB)",
-            wt_bytes as f64 / (1u64 << 30) as f64,
-            if use_gtt { "host memory (GTT)" } else { "VRAM" },
-            free_vram as f64 / (1u64 << 30) as f64,
-        );
+        let mut room = if std::env::var("OCAK_DFLASH_GTT").is_ok_and(|v| v != "0") {
+            0
+        } else {
+            free_vram.saturating_sub(VRAM_MARGIN)
+        };
+        let mut in_vram = 0u64;
+        let mut weight = |name: &str| {
+            let n = req_t(&g, name)?.n_bytes;
+            let fits = n <= room;
+            if fits {
+                room -= n;
+                in_vram += n;
+            }
+            upload_wt(&ctx, &g, name, !fits)
+        };
 
-        let fc = upload_wt(&ctx, &g, "fc.weight", use_gtt)?;
+        let fc = weight("fc.weight")?;
         let enc_norm = upload_f32(&ctx, &g, "enc.output_norm.weight")?;
         let output_norm = upload_f32(&ctx, &g, "output_norm.weight")?;
         let dummy_factors = ctx.create_device_buffer(4).map_err(be)?;
@@ -307,19 +310,25 @@ impl DFlashDrafter {
             layers.push(DFlashLayer {
                 attn_norm: upload_f32(&ctx, &g, &p("attn_norm.weight"))?,
                 attn_conv_base: upload_opt_f32(&ctx, &g, &p("attn_conv_base"))?,
-                attn_conv_proj: upload_opt_wt(&ctx, &g, &p("attn_conv_proj.weight"), use_gtt)?,
-                wq: upload_wt(&ctx, &g, &p("attn_q.weight"), use_gtt)?,
-                wk: upload_wt(&ctx, &g, &p("attn_k.weight"), use_gtt)?,
-                wv: upload_wt(&ctx, &g, &p("attn_v.weight"), use_gtt)?,
-                wo: upload_wt(&ctx, &g, &p("attn_output.weight"), use_gtt)?,
+                attn_conv_proj: g
+                    .tensor(&p("attn_conv_proj.weight"))
+                    .map(|_| weight(&p("attn_conv_proj.weight")))
+                    .transpose()?,
+                wq: weight(&p("attn_q.weight"))?,
+                wk: weight(&p("attn_k.weight"))?,
+                wv: weight(&p("attn_v.weight"))?,
+                wo: weight(&p("attn_output.weight"))?,
                 q_norm: upload_opt_f32(&ctx, &g, &p("attn_q_norm.weight"))?,
                 k_norm: upload_opt_f32(&ctx, &g, &p("attn_k_norm.weight"))?,
                 ffn_norm: upload_f32(&ctx, &g, &p("ffn_norm.weight"))?,
                 ffn_conv_base: upload_opt_f32(&ctx, &g, &p("ffn_conv_base"))?,
-                ffn_conv_proj: upload_opt_wt(&ctx, &g, &p("ffn_conv_proj.weight"), use_gtt)?,
-                w_gate: upload_wt(&ctx, &g, &p("ffn_gate.weight"), use_gtt)?,
-                w_up: upload_wt(&ctx, &g, &p("ffn_up.weight"), use_gtt)?,
-                w_down: upload_wt(&ctx, &g, &p("ffn_down.weight"), use_gtt)?,
+                ffn_conv_proj: g
+                    .tensor(&p("ffn_conv_proj.weight"))
+                    .map(|_| weight(&p("ffn_conv_proj.weight")))
+                    .transpose()?,
+                w_gate: weight(&p("ffn_gate.weight"))?,
+                w_up: weight(&p("ffn_up.weight"))?,
+                w_down: weight(&p("ffn_down.weight"))?,
                 k_cache: ctx.create_device_buffer(kv_buf_bytes).map_err(be)?,
                 v_cache: ctx.create_device_buffer(kv_buf_bytes).map_err(be)?,
             });
@@ -329,7 +338,7 @@ impl DFlashDrafter {
             let rank = g.arch_u64("selector_rank").unwrap_or(256) as usize;
             let top_k = g.arch_u64("selector_top_k").unwrap_or(16) as usize;
             Some(DFlash2Selector {
-                hidden: upload_wt(&ctx, &g, "selector_hidden.weight", use_gtt)?,
+                hidden: weight("selector_hidden.weight")?,
                 prev_ti: req_t(&g, "selector_predecessor.weight")?.clone(),
                 next_ti: req_t(&g, "selector_successor.weight")?.clone(),
                 rank,
@@ -338,6 +347,13 @@ impl DFlashDrafter {
         } else {
             None
         };
+
+        eprintln!(
+            "ocak: dflash weights: {:.2} of {:.2} GiB in VRAM, the rest in host memory (VRAM was {:.2} GiB free)",
+            in_vram as f64 / (1u64 << 30) as f64,
+            wt_bytes as f64 / (1u64 << 30) as f64,
+            free_vram as f64 / (1u64 << 30) as f64,
+        );
 
         let max_b = block_size.max(INJECT_CHUNK);
         let mk = |n_f32: usize| ctx.create_device_buffer((n_f32.max(1) * 4) as u64).map_err(be);

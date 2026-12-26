@@ -1171,6 +1171,10 @@ impl Executor for VkExec {
         ))
     }
 
+    fn cpu_share(&self) -> bool {
+        self.layers.iter().any(|l| l.cpu_ffn.is_some())
+    }
+
     fn set_layer_taps(&mut self, layers: &[usize], max_rows: usize) {
         self.tap_layers = layers.to_vec();
         self.tap_max_rows = max_rows;

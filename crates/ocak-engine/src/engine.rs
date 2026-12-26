@@ -36,7 +36,7 @@ mod prefix;
 mod slots;
 
 use drafts::{draft_tokens_per_step, load_draft_model, load_foreign_mtp};
-use generate::{token_logprob, SoloState, HYBRID_DFLASH_DRAFTS, LOOKUP_MAX_DRAFTS, LOOKUP_MAX_DRAFTS_ADAPTIVE, MAX_VERIFY_SPAN};
+use generate::{token_logprob, SoloState, LOOKUP_MAX_DRAFTS, LOOKUP_MAX_DRAFTS_ADAPTIVE, MAX_VERIFY_SPAN, SHORT_DFLASH_DRAFTS};
 use images::ImageSpan;
 pub use images::{audio_pad_token, image_pad_token};
 use json::JsonGate;
@@ -410,7 +410,7 @@ impl NativeEngine {
             draft_cap + 1
         } else if has_dflash {
             if cfg.is_hybrid {
-                HYBRID_DFLASH_DRAFTS + 1
+                SHORT_DFLASH_DRAFTS + 1
             } else {
                 MAX_VERIFY_SPAN
             }
@@ -691,8 +691,8 @@ impl NativeEngine {
         let dflash = if mtp.is_none() && !native_mtp && draft.is_none() && has_dflash {
             exec.dflash_gpu_shared().and_then(|shared| {
                 let mut df = crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, shared)?;
-                if cfg.is_hybrid {
-                    df.short_drafts(HYBRID_DFLASH_DRAFTS);
+                if cfg.is_hybrid || (n_cpu_moe == 0 && !exec.cpu_share()) {
+                    df.short_drafts(SHORT_DFLASH_DRAFTS);
                 }
                 exec.set_layer_taps(df.target_layers(), df.sliding_window());
                 draft_cap = df.max_drafts();

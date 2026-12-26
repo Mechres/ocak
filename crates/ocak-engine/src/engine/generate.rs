@@ -68,9 +68,13 @@ pub(super) fn token_logprob(tokenizer: &Tokenizer, raw: &[f32], tok: u32, k: usi
     }
 }
 
-/// Tokens per DFlash draft on LFM3. A plain step of this small model costs no more than two or three more rows in a verify,
-/// and a verify of up to 8 rows reads each weight once, so short drafts win over the drafter's full block of 15.
-pub(super) const HYBRID_DFLASH_DRAFTS: usize = 7;
+/// Tokens per DFlash draft on a model that runs on the GPU alone. A verify of up to 8 rows reads each weight once and costs
+/// about two plain steps, one of 16 rows six (Muse Glimmer 30B IQ3_XXS: 31, 65 and 190 ms), so short drafts win over the
+/// drafter's full block of 15. With a part on the CPU (96 and 290 ms on Q4_K) the full block is better.
+pub(super) const SHORT_DFLASH_DRAFTS: usize = 7;
+
+/// From this many matching tokens on, prompt lookup drafts instead of the DFlash drafter.
+const COPY_MATCH: usize = 5;
 
 /// Default drafted tokens per prompt-lookup step (and starting length for adaptive lookup).
 pub(super) const LOOKUP_MAX_DRAFTS: usize = 3;
@@ -908,9 +912,15 @@ impl NativeEngine {
             let t_step = Instant::now();
             // Drafting with DFlash only while it is faster than going without (`DraftGate`).
             #[cfg(feature = "vulkan")]
-            let dflash_now = use_dflash && self.dflash.as_ref().is_some_and(|d| d.gate.draft_now());
+            let dflash_wants = use_dflash && self.dflash.as_ref().is_some_and(|d| d.gate.draft_now());
             #[cfg(not(feature = "vulkan"))]
-            let dflash_now = false;
+            let dflash_wants = false;
+            // A copied passage: drafts from prompt lookup cost nothing and are nearly always right.
+            let copying = use_dflash && use_lookup && self.prompt_lookup && lk_cool == 0 && {
+                let len = lookup_draft(&tokens, 1).1;
+                len >= COPY_MATCH && self.lookup_gate.worth(len)
+            };
+            let dflash_now = dflash_wants && !copying;
             let self_now = use_self && (self_always || self.self_gate.draft_now());
             let drafter_now = dflash_now || self_now;
             let lookup_now = use_lookup && !use_mtp && (self.prompt_lookup || use_draft || drafter_now) && {
@@ -1146,7 +1156,8 @@ impl NativeEngine {
                                     let secs = t_step.elapsed().as_secs_f64();
                                     if dflash_now {
                                         df.gate.drafted_step(secs, acc + 1);
-                                    } else {
+                                    } else if !copying {
+                                        // Copying is as fast with the drafter as without, it says nothing about it.
                                         df.gate.plain_step(secs, acc + 1);
                                     }
                                 }

@@ -365,6 +365,10 @@ pub trait Executor: Send {
     )> {
         None
     }
+    /// Whether the CPU computes a part of every step (neurons that did not fit into VRAM).
+    fn cpu_share(&self) -> bool {
+        false
+    }
     /// Configure target layer indices whose residual-stream inputs (`inpL`) are captured during forward passes
     /// (for DFlash feature fusion). Pass an empty slice to disable.
     fn set_layer_taps(&mut self, _layers: &[usize], _max_rows: usize) {}
