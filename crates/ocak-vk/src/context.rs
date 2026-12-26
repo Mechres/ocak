@@ -696,6 +696,23 @@ impl VkContext {
                     }
                 );
             }
+            // `OCAK_VK_ATTN_SG16=1|2`: the same for the prompt attention kernels.
+            let attn16 = if light {
+                crate::pipelines::AttnSg16::Off
+            } else {
+                crate::pipelines::AttnSg16::from_env()
+            };
+            let attn16_pin = attn16 != crate::pipelines::AttnSg16::Off && sg16_allowed;
+            if attn16 != crate::pipelines::AttnSg16::Off {
+                eprintln!(
+                    "ocak: prompt attention uses its 16-lane builds{}",
+                    if attn16_pin {
+                        ", pinned to 16-lane subgroups"
+                    } else {
+                        " (this device cannot pin subgroups to 16 lanes; they run at its native width)"
+                    }
+                );
+            }
             let prio = [1.0f32];
             let has_timeline = {
                 let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -721,7 +738,7 @@ impl VkContext {
             // shaderIntegerDotProduct is a required Vulkan 1.3 feature (int8 dot matmul).
             let mut feat13 = vk::PhysicalDeviceVulkan13Features::default()
                 .shader_integer_dot_product(true)
-                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin);
+                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin || attn16_pin);
             let mut feat2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat12).push_next(&mut feat13);
             let mut mixed = MixedDotFeatures {
                 f16_acc32: 1,
@@ -777,6 +794,8 @@ impl VkContext {
                 vendor_id == 0x1002,
                 dn16,
                 dn16_pin,
+                attn16,
+                attn16_pin,
                 row_tiles || cfg!(test),
                 cache,
             );

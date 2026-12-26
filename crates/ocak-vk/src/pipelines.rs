@@ -63,6 +63,26 @@ impl AttnQreg {
     }
 }
 
+/// `OCAK_VK_ATTN_SG16`: prompt attention for 16-lane subgroups. Intel Xe runs out of registers in it at 32 lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttnSg16 {
+    Off,
+    /// The builds that reduce over at most 16 lanes.
+    On,
+    /// The same with packed fp16 multiply-adds for head sizes 256 and 512.
+    Packed,
+}
+
+impl AttnSg16 {
+    pub(crate) fn from_env() -> Self {
+        match std::env::var("OCAK_VK_ATTN_SG16").as_deref() {
+            Ok("1") => Self::On,
+            Ok("2") => Self::Packed,
+            _ => Self::Off,
+        }
+    }
+}
+
 pub(crate) struct PipelineBundle {
     pub(crate) name: &'static str,
     pub(crate) layout: vk::PipelineLayout,
@@ -596,6 +616,8 @@ impl Pipelines {
         pack16: bool,
         dn16: bool,
         dn16_pin: bool,
+        attn16: AttnSg16,
+        attn16_pin: bool,
         row_tiles: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
@@ -641,6 +663,14 @@ impl Pipelines {
                 0
             };
             build_pipeline(device, spv, name, nb, pc, use_push_desc, req, cache)
+        };
+        // Prompt attention with `OCAK_VK_ATTN_SG16`, likewise: every build it is used for reduces over 4 to 16 lanes.
+        let bp_attn = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
+            if attn16_pin {
+                build_pipeline(device, spv, name, nb, pc, use_push_desc, 16, cache)
+            } else {
+                bp(spv, name, nb, pc)
+            }
         };
         Ok(Pipelines {
             rms_norm: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm.spv")), "rms_norm", 3, 32)?,
@@ -1215,7 +1245,7 @@ impl Pipelines {
                     )),
                 };
                 match build {
-                    Some((spv, name, rows)) => Some((bp(spv, name, 6, 28)?, rows)),
+                    Some((spv, name, rows)) => Some((bp_attn(spv, name, 6, 28)?, rows)),
                     None => None,
                 }
             },
@@ -1239,7 +1269,7 @@ impl Pipelines {
                     )),
                 };
                 match build {
-                    Some((spv, name, rows)) => Some((bp(spv, name, 6, 28)?, rows)),
+                    Some((spv, name, rows)) => Some((bp_attn(spv, name, 6, 28)?, rows)),
                     None => None,
                 }
             },
@@ -1269,7 +1299,7 @@ impl Pipelines {
             } else {
                 None
             },
-            attention_prefill_128: bp(
+            attention_prefill_128: bp_attn(
                 if pack16 {
                     kv_spv!("attention_prefill_128_p16")
                 } else {
@@ -1361,6 +1391,22 @@ impl Pipelines {
                         64,
                     ),
                 ],
+                AttnQreg::Light if attn16 != AttnSg16::Off => {
+                    let packed = attn16 == AttnSg16::Packed;
+                    let (b256, rows) = if packed {
+                        let spv = kv_spv!("attention_prefill_256ql_p16");
+                        (bp_attn(spv, "attention_prefill_256ql_p16", 5, 52)?, 64)
+                    } else {
+                        (bp_attn(kv_spv!("attention_prefill_256ql"), "attention_prefill_256ql", 5, 52)?, 32)
+                    };
+                    // Not the light 512 build: it reduces over 32 lanes.
+                    let b512 = if packed {
+                        bp_attn(kv_spv!("attention_prefill_512q_p16"), "attention_prefill_512q_p16", 5, 52)?
+                    } else {
+                        bp_attn(kv_spv!("attention_prefill_512q"), "attention_prefill_512q", 5, 52)?
+                    };
+                    vec![(256, b256, rows), (512, b512, 64)]
+                }
                 AttnQreg::Light => vec![
                     (256, bp(kv_spv!("attention_prefill_256ql"), "attention_prefill_256ql", 5, 52)?, 32),
                     (512, bp(kv_spv!("attention_prefill_512ql"), "attention_prefill_512ql", 5, 52)?, 16),
