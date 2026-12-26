@@ -1295,6 +1295,170 @@ mod tests {
     }
 
     #[test]
+    fn hip_qwen4_attn_split_matches_reference() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(2718);
+        let (nh, nkv, hd) = (16usize, 2usize, 256usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let group = nh / nkv;
+        let nsplits = HipHybridOps::QWEN4_ATTN_SPLITS as usize;
+        for &(npos, ntok) in &[(5usize, 3usize), (300usize, 3usize)] {
+            let pos0 = npos - ntok;
+            let q: Vec<f32> = (0..ntok * nh * hd).map(|_| rng.f()).collect();
+            let k: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+            let v: Vec<f32> = (0..npos * nkv * hd).map(|_| rng.f()).collect();
+            let bq = ctx.buffer_from_slice(&q).unwrap();
+            let bk = ctx.buffer_from_slice(&k).unwrap();
+            let bv = ctx.buffer_from_slice(&v).unwrap();
+            let mut want = vec![0f32; ntok * nh * hd];
+            for t in 0..ntok {
+                let n_p = pos0 + t + 1;
+                for h in 0..nh {
+                    let kvh = h / group;
+                    let sc: Vec<f32> = (0..n_p)
+                        .map(|p| (0..hd).map(|d| q[(t * nh + h) * hd + d] * k[(p * nkv + kvh) * hd + d]).sum::<f32>() * scale)
+                        .collect();
+                    let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let ex: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+                    let sum: f32 = ex.iter().sum();
+                    for d in 0..hd {
+                        want[(t * nh + h) * hd + d] = (0..n_p).map(|p| ex[p] / sum * v[(p * nkv + kvh) * hd + d]).sum();
+                    }
+                }
+            }
+            let scratch = ctx.alloc_buffer(ntok * nh * nsplits * (hd + 2) * 4).unwrap();
+            let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+            hops.qwen4_attn_split(
+                &stream, &bq, &bk, &bv, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32, ntok as u32,
+                scale, false, &scratch, nsplits as u32,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut o = vec![0f32; ntok * nh * hd];
+            bo.download(bytemuck::cast_slice_mut(&mut o)).unwrap();
+            for i in 0..o.len() {
+                assert!(
+                    (o[i] - want[i]).abs() < 2e-3 * (1.0 + want[i].abs()),
+                    "npos={npos} got {} want {}",
+                    o[i],
+                    want[i]
+                );
+            }
+            // A batched split launch must be bit-identical to single-token split launches.
+            for t in 0..ntok {
+                let bq_t = bq.sub_buffer(t * nh * hd * 4, nh * hd * 4).unwrap();
+                let bpos_t = ctx.buffer_from_slice(&[0u32, (pos0 + t) as u32, 0u32]).unwrap();
+                let bo_t = ctx.alloc_buffer(nh * hd * 4).unwrap();
+                hops.qwen4_attn_split(
+                    &stream, &bq_t, &bk, &bv, &bo_t, Some(&bpos_t), nh as u32, nkv as u32, hd as u32, 0, 1,
+                    scale, false, &scratch, nsplits as u32,
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut ot = vec![0f32; nh * hd];
+                bo_t.download(bytemuck::cast_slice_mut(&mut ot)).unwrap();
+                for i in 0..nh * hd {
+                    assert_eq!(
+                        ot[i].to_bits(),
+                        o[t * nh * hd + i].to_bits(),
+                        "npos={npos} t={t} i={i}: single {} vs batch {}",
+                        ot[i],
+                        o[t * nh * hd + i]
+                    );
+                }
+            }
+            // Q8 KV split path matches the single-block Q8 kernel within reduction order.
+            let row_vals = nkv * hd;
+            let row_words = (row_vals / 32) * 9;
+            let bkq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+            let bvq8 = ctx.alloc_buffer(npos * row_words * 4).unwrap();
+            let bpos0 = ctx.buffer_from_slice(&[0u32, 0u32, 0u32]).unwrap();
+            hops.kv_store_q8(&stream, &bkq8, &bk, &bpos0, row_vals as u32, npos as u32).unwrap();
+            hops.kv_store_q8(&stream, &bvq8, &bv, &bpos0, row_vals as u32, npos as u32).unwrap();
+            let bo_ref = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+            hops.qwen4_attn(
+                &stream, &bq, &bkq8, &bvq8, &bo_ref, None, nh as u32, nkv as u32, hd as u32, pos0 as u32,
+                ntok as u32, scale, true,
+            )
+            .unwrap();
+            let bo_q8 = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+            hops.qwen4_attn_split(
+                &stream, &bq, &bkq8, &bvq8, &bo_q8, None, nh as u32, nkv as u32, hd as u32, pos0 as u32,
+                ntok as u32, scale, true, &scratch, nsplits as u32,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut o_ref = vec![0f32; ntok * nh * hd];
+            let mut o_q8 = vec![0f32; ntok * nh * hd];
+            bo_ref.download(bytemuck::cast_slice_mut(&mut o_ref)).unwrap();
+            bo_q8.download(bytemuck::cast_slice_mut(&mut o_q8)).unwrap();
+            for i in 0..o_ref.len() {
+                assert!(
+                    (o_q8[i] - o_ref[i]).abs() < 2e-3 * (1.0 + o_ref[i].abs()),
+                    "npos={npos} q8 split {} vs single {}",
+                    o_q8[i],
+                    o_ref[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn hip_qwen4_attn_bench() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        ctx.synchronize().ok();
+        let hops = HipHybridOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let (nh, nkv, hd) = (16usize, 2usize, 256usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        for &(npos, ntok) in &[(58usize, 1usize), (745, 1), (2048, 1), (4096, 1), (745, 3)] {
+            let pos0 = npos - ntok;
+            let q: Vec<f32> = (0..ntok * nh * hd).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+            let k: Vec<f32> = (0..npos * nkv * hd).map(|i| ((i % 29) as f32 - 14.0) * 0.01).collect();
+            let v: Vec<f32> = (0..npos * nkv * hd).map(|i| ((i % 23) as f32 - 11.0) * 0.01).collect();
+            let bq = ctx.buffer_from_slice(&q).unwrap();
+            let bk = ctx.buffer_from_slice(&k).unwrap();
+            let bv = ctx.buffer_from_slice(&v).unwrap();
+            let bo = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+            let scratch = ctx.alloc_buffer(ntok * nh * 16 * (hd + 2) * 4).unwrap();
+            for &splits in &[1u32, 4, 8, 16] {
+                let run = || {
+                    if splits > 1 {
+                        hops.qwen4_attn_split(
+                            &stream, &bq, &bk, &bv, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32,
+                            ntok as u32, scale, false, &scratch, splits,
+                        )
+                        .unwrap();
+                    } else {
+                        hops.qwen4_attn(
+                            &stream, &bq, &bk, &bv, &bo, None, nh as u32, nkv as u32, hd as u32, pos0 as u32,
+                            ntok as u32, scale, false,
+                        )
+                        .unwrap();
+                    }
+                };
+                run();
+                stream.synchronize().unwrap();
+                let n = 50usize;
+                let e0 = ctx.create_event(true).unwrap();
+                let e1 = ctx.create_event(true).unwrap();
+                e0.record(&stream).unwrap();
+                for _ in 0..n {
+                    run();
+                }
+                e1.record(&stream).unwrap();
+                e1.synchronize().unwrap();
+                let ms = e1.elapsed_ms(&e0).unwrap();
+                eprintln!("qwen4_attn npos={npos} ntok={ntok} splits={splits}: {:.1} us/launch", ms * 1000.0 / n as f32);
+            }
+        }
+    }
+
+    #[test]
     fn hip_qwen4_kv_q8_store_and_attn() {
         let Some((_g, ctx)) = try_ctx() else { return };
         ctx.synchronize().ok();

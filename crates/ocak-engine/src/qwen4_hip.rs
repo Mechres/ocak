@@ -701,6 +701,8 @@ pub struct Qwen4HipExec {
     attn_g: HipBuffer,
     /// Batched prefill K/V staging (`BATCH_MAX * 2 * n_kv * head_dim` floats).
     attn_kv: HipBuffer,
+    /// Partial softmax states for block-split decode attention (`n_tokens <= 4`).
+    attn_split: HipBuffer,
     /// `res_dev` pipeline (OCAK_QWEN4_RES_DEV=1): the 4-stream residual, the mixed vector, the shared-expert
     /// gate scalar, and the inject tail all stay in VRAM between layers.
     res_dev: HipBuffer,
@@ -1589,6 +1591,7 @@ impl Qwen4HipExec {
         let attn_o = mk_f32(BATCH_MAX * n_head * head_dim)?;
         let attn_g = mk_f32(BATCH_MAX * n_head * head_dim)?;
         let attn_kv = mk_f32(BATCH_MAX * 2 * n_head_kv * head_dim)?;
+        let attn_split = mk_f32(4 * n_head * HipHybridOps::QWEN4_ATTN_MAX_SPLITS as usize * (head_dim + 2))?;
         // res_dev pipeline buffers (allocated before the expert budget, like every other device buffer).
         let res_dev = mk_f32(hc * n_embd)?;
         let cur_dev = mk_f32(n_embd)?;
@@ -2065,6 +2068,7 @@ impl Qwen4HipExec {
             attn_o,
             attn_g,
             attn_kv,
+            attn_split,
             res_dev,
             cur_dev,
             y_dev,
@@ -3228,6 +3232,66 @@ impl Qwen4HipExec {
     /// cache (one launch for the whole chunk). None when the layer has no device cache or the range
     /// exceeds its capacity. Single-token and verify calls use `n_tokens = 1`, which the kernel computes
     /// identically to a batched launch.
+    /// Runs dense Qwen4 attention over a device KV cache into `attn_o`. Decode/verify/MTP-sized
+    /// launches (`n_tokens <= 4`) use block-level Split-K when `OCAK_QWEN4_ATTN_SPLIT` is not `0`
+    /// (`<= 16` can pick the split count); larger prefill batches use the single-block kernel.
+    fn qwen4_attn_dev(&self, ad: &AttnDev, pos_buf: Option<&HipBuffer>, pos0: u32, n_tokens: u32) -> Result<(), EngineError> {
+        let (nh, nkv, hd) = (self.n_head as u32, self.n_head_kv as u32, self.head_dim as u32);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let n_splits = if n_tokens <= 4 {
+            match std::env::var("OCAK_QWEN4_ATTN_SPLIT") {
+                Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => 1u32,
+                Ok(v) => v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| (2..=HipHybridOps::QWEN4_ATTN_MAX_SPLITS).contains(&n))
+                    .unwrap_or(HipHybridOps::QWEN4_ATTN_SPLITS),
+                Err(_) => HipHybridOps::QWEN4_ATTN_SPLITS,
+            }
+        } else {
+            1u32
+        };
+        if n_splits > 1 {
+            return self
+                .hops
+                .qwen4_attn_split(
+                    &self.stream,
+                    &self.attn_q,
+                    &ad.kvk,
+                    &ad.kvv,
+                    &self.attn_o,
+                    pos_buf,
+                    nh,
+                    nkv,
+                    hd,
+                    pos0,
+                    n_tokens,
+                    scale,
+                    ad.q8,
+                    &self.attn_split,
+                    n_splits,
+                )
+                .map_err(be);
+        }
+        self.hops
+            .qwen4_attn(
+                &self.stream,
+                &self.attn_q,
+                &ad.kvk,
+                &ad.kvv,
+                &self.attn_o,
+                pos_buf,
+                nh,
+                nkv,
+                hd,
+                pos0,
+                n_tokens,
+                scale,
+                ad.q8,
+            )
+            .map_err(be)
+    }
+
     /// Launches 8-warp Split-K attention for `n_tokens` consecutive tokens starting at `pos0` over the
     /// device KV cache, leaving the result in `attn_o` (no sync). False when the layer has no device
     /// cache or the range exceeds its capacity.
@@ -3238,25 +3302,8 @@ impl Qwen4HipExec {
         if pos0 + n_tokens > self.kv_cap {
             return Ok(false);
         }
-        let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
         self.attn_q.upload(bytemuck::cast_slice(qh)).map_err(be)?;
-        self.hops
-            .qwen4_attn(
-                &self.stream,
-                &self.attn_q,
-                &ad.kvk,
-                &ad.kvv,
-                &self.attn_o,
-                None,
-                nh as u32,
-                nkv as u32,
-                hd as u32,
-                pos0 as u32,
-                n_tokens as u32,
-                1.0 / (hd as f32).sqrt(),
-                ad.q8,
-            )
-            .map_err(be)?;
+        self.qwen4_attn_dev(ad, None, pos0 as u32, n_tokens as u32)?;
         Ok(true)
     }
 
@@ -3947,13 +3994,7 @@ impl Qwen4HipExec {
             )
             .map_err(be)?;
         } else {
-            self.hops
-                .qwen4_attn(
-                    &self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta),
-                    nh as u32, nkv as u32, hd as u32, pos0 as u32, batch as u32, 1.0 / (hd as f32).sqrt(),
-                    ad.q8,
-                )
-                .map_err(be)?;
+            self.qwen4_attn_dev(ad, Some(&self.pos_meta), pos0 as u32, batch as u32)?;
         }
         self.hops
             .mul_sigmoid(&self.stream, &self.attn_o, &self.attn_g, (batch * nh * hd) as u32)
@@ -4287,9 +4328,7 @@ impl Qwen4HipExec {
             )
             .map_err(be)?;
         } else {
-            self.hops
-                .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta), nh as u32, nkv as u32, hd as u32, pos as u32, 1, 1.0 / (hd as f32).sqrt(), ad.q8)
-                .map_err(be)?;
+            self.qwen4_attn_dev(ad, Some(&self.pos_meta), pos as u32, 1)?;
         }
         let o_w = mixer.o.as_ref().unwrap();
         self.attn_gate_q8_w(o_w, 1, 0, &self.xq, &self.xsc)?;
@@ -4741,9 +4780,7 @@ impl Qwen4HipExec {
                     ad.kvk.copy_from_at_async(pos * row, &self.lo, 0, row, &self.stream).map_err(be)?;
                     ad.kvv.copy_from_at_async(pos * row, &self.gate, 0, row, &self.stream).map_err(be)?;
                 }
-                self.hops
-                    .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, None, nh as u32, nkv as u32, hd as u32, pos as u32, 1, 1.0 / (hd as f32).sqrt(), ad.q8)
-                    .map_err(be)?;
+                self.qwen4_attn_dev(ad, None, pos as u32, 1)?;
                 self.attn_gate_q8(il, 1, 0, &self.xq, &self.xsc)?;
                 let o_w = self.layers[il].mixer.o.as_ref().unwrap();
                 self.mv_from_dev(o_w, &self.attn_o, &self.xn)?;
@@ -5681,9 +5718,7 @@ impl Qwen4HipExec {
                     .rope(&self.stream, &kb, nkv as u32, hd as u32, self.n_rot as u32, pos0 as u32, self.rope_base, 1, n as u32)
                     .map_err(be)?;
                 self.kv_store_dev(ad, &kb, &vb, (nkv * hd) as u32, n as u32)?;
-                self.hops
-                    .qwen4_attn(&self.stream, &self.attn_q, &ad.kvk, &ad.kvv, &self.attn_o, Some(&self.pos_meta), nh as u32, nkv as u32, hd as u32, pos0 as u32, n as u32, 1.0 / (hd as f32).sqrt(), ad.q8)
-                    .map_err(be)?;
+                self.qwen4_attn_dev(ad, Some(&self.pos_meta), pos0 as u32, n as u32)?;
                 self.hops
                     .mul_sigmoid(&self.stream, &self.attn_o, &self.attn_g, (n * nh * hd) as u32)
                     .map_err(be)?;

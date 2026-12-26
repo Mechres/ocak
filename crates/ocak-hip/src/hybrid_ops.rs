@@ -386,6 +386,7 @@ __device__ __forceinline__ float q4_kv_q8_load_warp(const u32* __restrict__ kv, 
 }
 
 #define QA_SPLITS 8u
+#define QA_MAX_BLOCK_SPLITS 16u
 extern "C" __global__ __launch_bounds__(256)
 void qwen4_attn_f32(
     const float* __restrict__ q,     // [n_tokens, n_heads, hd]
@@ -393,7 +394,9 @@ void qwen4_attn_f32(
     const float* __restrict__ kvv,   // [n_pos, n_kv, hd] f32, or Q8 words when kv_q8
     float* __restrict__ o,           // [n_tokens, n_heads, hd]
     const u32* __restrict__ pos_buf, // [1] base position of the launch (graph replay), or null
-    u32 n_heads, u32 n_kv, u32 hd, u32 pos0, u32 n_tokens, float scale, u32 kv_q8
+    u32 n_heads, u32 n_kv, u32 hd, u32 pos0, u32 n_tokens, float scale, u32 kv_q8,
+    float* __restrict__ scratch,     // [n_tokens][n_heads][n_splits][hd + 2] partials when n_splits > 1
+    u32 n_splits
 ) {
     __shared__ float sm_m[QA_SPLITS];
     __shared__ float sm_l[QA_SPLITS];
@@ -401,6 +404,7 @@ void qwen4_attn_f32(
 
     u32 h = blockIdx.x;
     u32 t = blockIdx.y;
+    u32 split = blockIdx.z;
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
     u32 base = pos_buf ? pos_buf[1] : pos0;
@@ -414,9 +418,15 @@ void qwen4_attn_f32(
         u32 d = lane + 32u * j;
         qv[j] = (d < hd) ? qp[d] * scale : 0.0f;
     }
-    u32 per = (n_pos + QA_SPLITS - 1u) / QA_SPLITS;
-    u32 lo = warp * per;
-    u32 hi = min(n_pos, lo + per);
+    // Block-level split-K: block `split` owns positions [split_lo, split_hi), and its 8 warps
+    // split that range again. With n_splits == 1 this is the original single-block kernel.
+    u32 per_split = (n_pos + n_splits - 1u) / n_splits;
+    u32 split_lo = split * per_split;
+    u32 split_hi = min(n_pos, split_lo + per_split);
+    u32 split_n = (split_hi > split_lo) ? (split_hi - split_lo) : 0u;
+    u32 per = (split_n + QA_SPLITS - 1u) / QA_SPLITS;
+    u32 lo = split_lo + warp * per;
+    u32 hi = min(split_hi, lo + per);
     float m = -3.402823466e38f;
     float l = 0.0f;
     float acc[8];
@@ -466,16 +476,66 @@ void qwen4_attn_f32(
         wk[w] = (sm_l[w] > 0.0f) ? __expf(sm_m[w] - gm) : 0.0f;
         L += sm_l[w] * wk[w];
     }
-    float* op = o + ((u64)t * n_heads + h) * hd;
-    #pragma unroll
-    for (u32 j = 0u; j < 8u; j++) {
-        u32 d = lane + 32u * j;
-        if (d < hd) {
-            float sum = 0.0f;
-            for (u32 w = 0u; w < QA_SPLITS; w++) sum = __fmaf_rn(sm_acc[w][d], wk[w], sum);
-            op[d] = sum / L;
+    if (n_splits == 1u) {
+        float* op = o + ((u64)t * n_heads + h) * hd;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            if (d < hd) {
+                float sum = 0.0f;
+                for (u32 w = 0u; w < QA_SPLITS; w++) sum = __fmaf_rn(sm_acc[w][d], wk[w], sum);
+                op[d] = sum / L;
+            }
+        }
+    } else {
+        u64 stride = (u64)hd + 2u;
+        float* dst = scratch + (((u64)t * n_heads + h) * n_splits + split) * stride;
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 d = lane + 32u * j;
+            if (d < hd) {
+                float sum = 0.0f;
+                for (u32 w = 0u; w < QA_SPLITS; w++) sum = __fmaf_rn(sm_acc[w][d], wk[w], sum);
+                dst[d] = sum;
+            }
+        }
+        if (threadIdx.x == 0u) {
+            dst[hd] = gm;
+            dst[hd + 1u] = L;
         }
     }
+}
+
+// Merges the `n_splits` partial (unnormalized numerator, max, sum) states of one (token, head).
+extern "C" __global__ __launch_bounds__(256)
+void qwen4_attn_merge_f32(
+    const float* __restrict__ scratch,
+    float* __restrict__ o,
+    u32 n_heads, u32 hd, u32 n_splits
+) {
+    u32 h = blockIdx.x;
+    u32 t = blockIdx.y;
+    u32 d = threadIdx.x;
+    if (d >= hd) return;
+    u64 stride = (u64)hd + 2u;
+    const float* base = scratch + (((u64)t * n_heads + h) * n_splits) * stride;
+    float gm = -3.402823466e38f;
+    for (u32 s = 0u; s < n_splits; s++) {
+        const float* p = base + (u64)s * stride;
+        if (p[hd + 1u] > 0.0f) gm = fmaxf(gm, p[hd]);
+    }
+    float L = 0.0f;
+    float wk[QA_MAX_BLOCK_SPLITS];
+    for (u32 s = 0u; s < n_splits; s++) {
+        const float* p = base + (u64)s * stride;
+        float l = p[hd + 1u];
+        float w = (l > 0.0f) ? __expf(p[hd] - gm) : 0.0f;
+        wk[s] = w;
+        L += l * w;
+    }
+    float sum = 0.0f;
+    for (u32 s = 0u; s < n_splits; s++) sum = __fmaf_rn(base[(u64)s * stride + d], wk[s], sum);
+    o[((u64)t * n_heads + h) * hd + d] = sum / L;
 }
 
 // KV append at a device-read position (graph replay safe): dst[pos[0]*row + i] = src[i].
@@ -1511,6 +1571,7 @@ pub struct HipHybridOps {
     deltanet_step_tok_snap_f32: HipFunction,
     deltanet_chunk_f32: HipFunction,
     qwen4_attn_f32: HipFunction,
+    qwen4_attn_merge_f32: HipFunction,
     kv_store_f32: HipFunction,
     kv_store_q8_f32: HipFunction,
     kv_store_q8_pos_f32: HipFunction,
@@ -1542,6 +1603,7 @@ impl HipHybridOps {
             deltanet_step_tok_snap_f32: module.function("deltanet_step_tok_snap_f32")?,
             deltanet_chunk_f32: module.function("deltanet_chunk_f32")?,
             qwen4_attn_f32: module.function("qwen4_attn_f32")?,
+            qwen4_attn_merge_f32: module.function("qwen4_attn_merge_f32")?,
             kv_store_f32: module.function("kv_store_f32")?,
             kv_store_q8_f32: module.function("kv_store_q8_f32")?,
             kv_store_q8_pos_f32: module.function("kv_store_q8_pos_f32")?,
@@ -1940,6 +2002,11 @@ impl HipHybridOps {
     /// Dense causal GQA attention over an f32 KV cache: `q[n_heads, hd]`, `kv{n_k,v}[n_pos, n_kv, hd]`,
     /// `o[n_heads, hd]`. One warp per query head, `scale` applied to q.
     #[allow(clippy::too_many_arguments)]
+    /// Number of position splits used by decode-sized `qwen4_attn_split` launches.
+    pub const QWEN4_ATTN_SPLITS: u32 = 8;
+    /// Maximum `n_splits` accepted by `qwen4_attn_split` (the kernel's `QA_MAX_BLOCK_SPLITS`).
+    pub const QWEN4_ATTN_MAX_SPLITS: u32 = 16;
+
     /// Causal GQA attention over an f32 KV cache for `n_tokens` consecutive tokens starting at `pos0`
     /// (token `t` attends to `0..=pos0+t`): 8-warp Split-K Flash Decoding per (head, token).
     #[allow(clippy::too_many_arguments)]
@@ -1958,6 +2025,90 @@ impl HipHybridOps {
         n_tokens: u32,
         scale: f32,
         kv_q8: bool,
+    ) -> Result<(), HipError> {
+        self.qwen4_attn_impl(
+            stream, q, kvk, kvv, o, pos_buf, n_heads, n_kv, head_dim, pos0, n_tokens, scale, kv_q8, None, 1,
+        )
+    }
+
+    /// Causal GQA attention with block-level Split-K: each (token, head) is split over `n_splits`
+    /// workgroups (up to 16) whose partial softmax states are merged through `scratch`
+    /// (`n_tokens * n_heads * n_splits * (head_dim + 2)` floats). The per-token arithmetic depends
+    /// only on its position, so single-token and batched launches stay bit-identical.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_attn_split(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kvk: &HipBuffer,
+        kvv: &HipBuffer,
+        o: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        pos0: u32,
+        n_tokens: u32,
+        scale: f32,
+        kv_q8: bool,
+        scratch: &HipBuffer,
+        n_splits: u32,
+    ) -> Result<(), HipError> {
+        if n_splits <= 1 {
+            return self.qwen4_attn(
+                stream, q, kvk, kvv, o, pos_buf, n_heads, n_kv, head_dim, pos0, n_tokens, scale, kv_q8,
+            );
+        }
+        if n_splits > Self::QWEN4_ATTN_MAX_SPLITS {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_split n_splits={n_splits} > {}",
+                Self::QWEN4_ATTN_MAX_SPLITS
+            )));
+        }
+        let need = n_tokens as usize * n_heads as usize * n_splits as usize * (head_dim as usize + 2) * 4;
+        if scratch.size() < need {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_split scratch {} bytes < required {need}",
+                scratch.size()
+            )));
+        }
+        self.qwen4_attn_impl(
+            stream,
+            q,
+            kvk,
+            kvv,
+            o,
+            pos_buf,
+            n_heads,
+            n_kv,
+            head_dim,
+            pos0,
+            n_tokens,
+            scale,
+            kv_q8,
+            Some(scratch),
+            n_splits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qwen4_attn_impl(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kvk: &HipBuffer,
+        kvv: &HipBuffer,
+        o: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        pos0: u32,
+        n_tokens: u32,
+        scale: f32,
+        kv_q8: bool,
+        scratch: Option<&HipBuffer>,
+        n_splits: u32,
     ) -> Result<(), HipError> {
         if n_heads == 0 || n_kv == 0 || !n_heads.is_multiple_of(n_kv) || head_dim == 0 || head_dim > 256 {
             return Err(HipError::InvalidArg(format!(
@@ -1979,7 +2130,9 @@ impl HipHybridOps {
         let mut nt = n_tokens;
         let mut sc = scale;
         let mut q8 = u32::from(kv_q8);
-        let mut params: [*mut c_void; 12] = [
+        let mut sp = scratch.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut ns = n_splits;
+        let mut params: [*mut c_void; 14] = [
             &mut qp as *mut _ as *mut c_void,
             &mut kp as *mut _ as *mut c_void,
             &mut vp as *mut _ as *mut c_void,
@@ -1992,8 +2145,33 @@ impl HipHybridOps {
             &mut nt as *mut _ as *mut c_void,
             &mut sc as *mut _ as *mut c_void,
             &mut q8 as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
         ];
-        unsafe { self.qwen4_attn_f32.launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut params) }
+        unsafe {
+            self.qwen4_attn_f32
+                .launch(stream, (n_heads, n_tokens, n_splits), (256, 1, 1), 0, &mut params)?
+        };
+        if n_splits > 1 {
+            let sp = scratch.expect("split attention without scratch");
+            let mut sp_ptr = sp.as_device_ptr();
+            let mut op = o.as_device_ptr();
+            let mut nh = n_heads;
+            let mut hd = head_dim;
+            let mut ns = n_splits;
+            let mut merge_params: [*mut c_void; 5] = [
+                &mut sp_ptr as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut nh as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut ns as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.qwen4_attn_merge_f32
+                    .launch(stream, (n_heads, n_tokens, 1), (256, 1, 1), 0, &mut merge_params)?
+            };
+        }
+        Ok(())
     }
 
     /// Q8 KV store for `batch` rows at `pos_buf[1] + t`.
