@@ -109,6 +109,71 @@ impl Model {
         }
     }
 
+    /// A tiny Qwen3.5 with an MTP head. Every `interval`-th layer has attention, the others are recurrent.
+    fn tiny_mtp(interval: u32) -> Self {
+        let mut m = Self::tiny().arch("qwen35");
+        for (k, v) in [
+            ("block_count", 3),
+            ("nextn_predict_layers", 1),
+            ("full_attention_interval", interval),
+            ("ssm.group_count", 2),
+            ("ssm.time_step_rank", 2),
+            ("ssm.state_size", 8),
+            ("ssm.conv_kernel", 4),
+        ] {
+            m = m.set(&format!("qwen35.{k}"), Kv::U32(v));
+        }
+        let attention = [
+            ("attn_q.weight", vec![N_EMBD, 64]),
+            ("attn_k.weight", vec![N_EMBD, 16]),
+            ("attn_v.weight", vec![N_EMBD, 16]),
+            ("attn_output.weight", vec![32, N_EMBD]),
+            ("attn_q_norm.weight", vec![8]),
+            ("attn_k_norm.weight", vec![8]),
+        ];
+        let recurrent = [
+            ("attn_qkv.weight", vec![N_EMBD, 48]),
+            ("attn_gate.weight", vec![N_EMBD, 16]),
+            ("ssm_alpha.weight", vec![N_EMBD, 2]),
+            ("ssm_beta.weight", vec![N_EMBD, 2]),
+            ("ssm_out.weight", vec![16, N_EMBD]),
+            ("ssm_conv1d.weight", vec![4, 48]),
+            ("ssm_dt.bias", vec![2]),
+            ("ssm_a", vec![2]),
+            ("ssm_norm.weight", vec![8]),
+        ];
+        let both = [
+            ("attn_norm.weight", vec![N_EMBD]),
+            ("post_attention_norm.weight", vec![N_EMBD]),
+            ("ffn_gate.weight", vec![N_EMBD, 64]),
+            ("ffn_up.weight", vec![N_EMBD, 64]),
+            ("ffn_down.weight", vec![64, N_EMBD]),
+        ];
+        let head = [
+            ("nextn.eh_proj.weight", vec![2 * N_EMBD, N_EMBD]),
+            ("nextn.enorm.weight", vec![N_EMBD]),
+            ("nextn.hnorm.weight", vec![N_EMBD]),
+        ];
+        m.tensors.retain(|t| !t.name.starts_with("blk."));
+        let mut rng = Rng(7);
+        for i in 0..3 {
+            let mixer = if i == 2 || (i + 1) % interval == 0 {
+                &attention[..]
+            } else {
+                &recurrent[..]
+            };
+            for (n, ne) in both.iter().chain(mixer).chain(if i == 2 { &head[..] } else { &[] }) {
+                let len: u64 = ne.iter().product();
+                m.tensors.push(Tensor {
+                    name: format!("blk.{i}.{n}"),
+                    ne: ne.clone(),
+                    data: (0..len).map(|_| (rng.below(2001) as f32 - 1000.0) / 5000.0).collect(),
+                });
+            }
+        }
+        m
+    }
+
     fn set(mut self, key: &str, v: Kv) -> Self {
         match self.kv.iter_mut().find(|(k, _)| k == key) {
             Some(e) => e.1 = v,
@@ -632,6 +697,60 @@ fn lone_dense_request_runs_where_it_can_draft() {
     assert!(!e.slots_only_when_concurrent(&json), "JSON is not drafted");
     e.set_prompt_lookup(false);
     assert!(!e.slots_only_when_concurrent(&req), "prompt lookup is off");
+}
+
+/// An MTP head drafts neither for JSON mode nor with a reasoning limit, so such a request has no reason to leave the
+/// slots. `interval` 1 is a dense model, 2 one with a recurrent layer.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn mtp_models_keep_undrafted_requests_in_slots() {
+    for interval in [1, 2] {
+        let opts = EngineOptions {
+            backend: BackendKind::Vulkan,
+            max_ctx: 128,
+            kv_pages: 16,
+        };
+        let p = std::env::temp_dir().join(format!("ocak-mtp-{interval}-{}.gguf", std::process::id()));
+        std::fs::write(&p, Model::tiny_mtp(interval).bytes()).unwrap();
+        let mut e = NativeEngine::load(&p, opts).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert!(e.has_mtp());
+        let plain = GenRequest {
+            prompt: "abc".into(),
+            max_tokens: 9,
+            parse_special: true,
+            sampler: Default::default(),
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let json = GenRequest {
+            json_mode: true,
+            ..plain.clone()
+        };
+        let limit = GenRequest {
+            thinking: Some(ocak_engine::ThinkingCfg { max_tokens: 9 }),
+            ..plain.clone()
+        };
+        for (what, req, drafted) in [("plain", plain, true), ("JSON", json, false), ("limit", limit, false)] {
+            let slot = e.open_slot(req.clone()).unwrap();
+            assert_eq!(
+                e.can_resume_solo(&slot, &req),
+                drafted,
+                "{what}, interval {interval}: back from a slot"
+            );
+            e.close_slot(slot);
+            let hybrid = interval > 1;
+            assert_eq!(
+                e.slots_only_when_concurrent(&req),
+                drafted || hybrid,
+                "{what}, interval {interval}: start"
+            );
+        }
+    }
 }
 
 /// Tensors of other sizes than the metadata says must not make the GPU read past a buffer. A matrix brings its own row
