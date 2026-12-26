@@ -1389,6 +1389,7 @@ impl VkContext {
             defer_barriers: false,
             scratch_cursor: 0,
             attn_split: true,
+            held_merges: None,
             q8_cursor: 0,
             q8_cache: Vec::new(),
             mmq: mmq_enabled(),

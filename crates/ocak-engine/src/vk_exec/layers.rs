@@ -994,6 +994,7 @@ impl VkExec {
                             rec.barrier();
                         }
                         rec.set_attn_sinks(attn_sinks.as_ref());
+                        rec.hold_attn_merges();
                         for (b, r) in slot_rows.iter().enumerate() {
                             rec.attention_swa(
                                 &self.q,
@@ -1011,6 +1012,7 @@ impl VkExec {
                                 *sliding_window,
                             );
                         }
+                        rec.finish_attn_merges();
                     } else {
                         if let (Some(_), Some(sec)) = (image_n_ds, c.rope_sections) {
                             rec.rope_imrope_batch(
@@ -1146,6 +1148,7 @@ impl VkExec {
                             // Small batches (speculative verify): per-token decode attention keeps
                             // split-K parallelism over long contexts.
                             rec.set_attn_sinks(attn_sinks.as_ref());
+                            rec.hold_attn_merges();
                             for b in 0..chunk.len() {
                                 // Each token of a drafting block sees the whole block.
                                 let last = self.image_vis_end.checked_sub(1).unwrap_or((pos0 + b) as u32);
@@ -1165,6 +1168,7 @@ impl VkExec {
                                     *sliding_window,
                                 );
                             }
+                            rec.finish_attn_merges();
                         }
                     }
                     rec.set_attn_sinks(None);
