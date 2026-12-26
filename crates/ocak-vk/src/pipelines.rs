@@ -291,6 +291,8 @@ pub(crate) struct Pipelines {
     pub(crate) quant_q8: PipelineBundle,
     /// Integer-dot tiled matmuls, indexed by qmmq_index.
     pub(crate) qmmq: Vec<PipelineBundle>,
+    /// The same with the smaller tile, for short prompts. Empty where `qmmq` has it already.
+    pub(crate) qmmq_short: Vec<PipelineBundle>,
     /// qmm_q8 -DACT256 (same order as qmmq) and its 256-group quantizer (OCAK_PREFILL_Q256).
     pub(crate) qmmq256: Vec<PipelineBundle>,
     pub(crate) quant_q8_256: PipelineBundle,
@@ -471,6 +473,7 @@ impl Pipelines {
         .chain(self.qmvm.iter())
         .chain(self.qmvi.iter())
         .chain(self.qmmq.iter())
+        .chain(self.qmmq_short.iter())
         .chain(self.qmmq256.iter())
         .chain(self.qmvq.iter())
         .chain(self.qmvqr.iter())
@@ -652,6 +655,11 @@ impl Pipelines {
             };
             build_pipeline(device, spv, name, nb, pc, use_push_desc, if sg32 { 32 } else { 0 }, cache)
         };
+        macro_rules! qmmq_short {
+            ($($fmt:literal)*) => {
+                vec![$(bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_", $fmt, ".spv")), concat!("qmmq_short_", $fmt), 5, 40)?),*]
+            };
+        }
         // DeltaNet kernels with `OCAK_VK_DELTANET_SG16`: pinned to 16-lane subgroups where the driver allows it (Intel
         // Xe runs out of registers in them at SIMD32); all their reductions are 8- or 16-lane clusters then.
         let bp_dn = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
@@ -1497,6 +1505,12 @@ impl Pipelines {
                 bp(qmm_spv!("/qmmq_mxfp4.spv", "/qmmq16_mxfp4.spv"), "qmmq_mxfp4", 5, 40)?,
                 bp(qmm_spv!("/qmmq_q2_0.spv", "/qmmq16_q2_0.spv"), "qmmq_q2_0", 5, 40)?,
             ],
+            qmmq_short: if use_tn16 {
+                qmmq_short!("q4_k" "q5_k" "q6_k" "q8_0" "q2_k" "q3_k" "iq4_nl" "iq4_xs" "iq3_s" "iq3_xxs" "iq2_xs" "iq2_s" "iq2_xxs"
+                    "iq1_s" "iq1_m" "nvfp4" "ptq1_0" "q5_0" "q4_0" "q5_1" "mxfp4" "q2_0")
+            } else {
+                Vec::new()
+            },
             qmvqi: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q4_k.spv")), "qmvqi_q4_k", 6, 44)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q6_k.spv")), "qmvqi_q6_k", 6, 44)?,

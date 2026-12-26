@@ -2573,8 +2573,8 @@ fn vk_qmm_tiled_matches_qmv() {
 fn vk_qmm_int8_matches_qmv() {
     let c = VkContext::new().expect("vulkan init");
     // m and batch not multiples of the 64x128 tile; k spans two 256-blocks. The second shape
-    // (small m, large k) takes the split-K path.
-    for (k, m, batch) in [(512usize, 70usize, 150usize), (4608, 48, 200)] {
+    // (small m, large k) takes the split-K path; the others are short prompts (one narrow tile).
+    for (k, m, batch) in [(512usize, 70usize, 150usize), (4608, 48, 200), (512, 70, 75), (4608, 48, 128)] {
         let mut s = 0x0BAD_F00Du64;
         let mut next_u8 = || -> u8 {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
