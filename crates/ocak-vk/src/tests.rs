@@ -492,7 +492,11 @@ fn vk_recurrent_batch_matches_cpu() {
     let nt2 = 300usize;
     let cc2 = (2 * nkh + nvh) * hd;
     let qkv2: Vec<f32> = (0..nt2 * cc2).map(|_| rng.f()).collect();
-    let alpha2: Vec<f32> = (0..nt2 * nvh).map(|_| rng.f()).collect();
+    let mut alpha2: Vec<f32> = (0..nt2 * nvh).map(|_| rng.f()).collect();
+    // One token forgets everything: its gate, exp(-120), is 0 in f32.
+    for h in 0..nvh {
+        alpha2[40 * nvh + h] = -120.0 / ssm_a[h];
+    }
     let beta2: Vec<f32> = (0..nt2 * nvh).map(|_| rng.f()).collect();
     let st0b: Vec<f32> = (0..nvh * hd * hd).map(|_| rng.f() * 0.1).collect();
     let mut st2 = st0b.clone();
