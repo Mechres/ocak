@@ -317,6 +317,7 @@
   .dl-repo .rh .t { font-weight:700; font-size:15px; overflow-wrap:anywhere; }
   .dl-repo .rh a { font-size:12px; color:var(--acc); white-space:nowrap; text-decoration:none; }
   .dl-repo .proj { display:flex; gap:8px; align-items:center; font-size:12.5px; color:var(--mut); margin:4px 0 12px; padding:9px 11px; border:1px dashed var(--border2); border-radius:10px; }
+  .dl-repo .proj[hidden] { display:none; }
   .dl-repo .proj input { width:auto; }
   .dl-repo td .acts button { padding:4px 11px; }
   .dl-repo .hint4, .dl-empty { color:var(--faint); font-size:13px; padding:18px 4px; line-height:1.5; }
@@ -2317,11 +2318,12 @@ function planBadge(e) {
     + 'Context: ' + (e.exact ? '' : 'about ') + f.ctx + ' of ' + f.requested_ctx + ' tokens asked.' + (f.notes.length ? '\n' + f.notes.join('\n') : '');
   return b;
 }
-async function loadFits(repo, cells) {
+async function loadFits(repo, cells, onDrafter) {
   let r;
   try { r = await api('/v1/ocak/hf/fit?repo=' + encodeURIComponent(repo)); } catch { return; }
   if (dlRepoName !== repo) return;
   for (const e of r.files) { const c = cells.get(e.path); if (c) c.replaceChildren(planBadge(e)); }
+  if (r.drafter) onDrafter(r.drafter);
 }
 async function showRepo(repo) {
   dlRepoName = repo;
@@ -2336,12 +2338,36 @@ async function showRepo(repo) {
   const a = el('a'); a.href = 'https://huggingface.co/' + repo; a.target = '_blank'; a.rel = 'noopener noreferrer';
   a.append('Hugging Face ', icon('ext')); a.style.display = 'inline-flex'; a.style.gap = '4px'; a.style.alignItems = 'center';
   head.append(el('div', 't', repo), a);
-  const models = r.files.filter(f => f.kind !== 'mmproj').sort((x, y) => x.size - y.size);
+  // Drafters are offered with their model; in a repository of their own they are the list.
+  const isModel = f => f.kind === 'model' || f.kind === 'split';
+  const models = r.files.filter(r.files.some(isModel) ? isModel : f => f.kind !== 'mmproj').sort((x, y) => x.size - y.size);
   const projs = r.files.filter(f => f.kind === 'mmproj');
   const pick = ['F16', 'BF16', 'Q8_0', 'F32'].map(q => projs.find(p => p.quant === q)).find(Boolean) || projs[0];
   const out = [head];
   let projBox = null;
   const fitCells = new Map();
+  let drafter = null, draftBox = null;
+  const draftLab = el('label', 'proj'); draftLab.hidden = true;
+  const download = async (b, files) => {
+    b.disabled = true;
+    try { await api('/v1/ocak/hf/download', { method: 'POST', body: JSON.stringify({ repo, files }) }); $('status').textContent = ''; refreshJobs(); showRepo(repo); }
+    catch (e) { b.disabled = false; alert2(e.message); }
+  };
+  const busy = new Set(dlJobsCache.filter(j => ['queued', 'running', 'verifying'].includes(j.state)).flatMap(j => j.files.map(f => f.name)));
+  const showDrafter = d => {
+    const have = r.files.some(f => f.path === d.path && f.downloaded), now = busy.has(d.name);
+    const what = d.name + ', ' + fmtGB(d.size);
+    draftLab.hidden = false;
+    if (have || now) { draftLab.append(el('span', null, 'Drafter ' + d.name + (have ? ' already downloaded.' : ' is downloading.'))); return; }
+    drafter = d;
+    draftBox = el('input'); draftBox.type = 'checkbox'; draftBox.checked = true;
+    draftLab.append(draftBox, el('span', null, 'Also download the drafter (' + what + '): a small helper that makes answers faster, most of all code. It takes about its size in extra memory.'));
+    if (models.some(f => f.downloaded)) {
+      const b = el('button', null, 'Only the drafter'); b.type = 'button'; b.style.flexShrink = '0';
+      b.onclick = e => { e.preventDefault(); download(b, [d.path]); };
+      draftLab.append(b);
+    }
+  };
   if (pick) {
     const lab = el('label', 'proj');
     projBox = el('input'); projBox.type = 'checkbox'; projBox.checked = !pick.downloaded; projBox.disabled = pick.downloaded;
@@ -2350,13 +2376,13 @@ async function showRepo(repo) {
       : 'Also download the vision projector (' + pick.name + ', ' + fmtGB(pick.size) + '): needed for images, and audio on Gemma 4.'));
     out.push(lab);
   }
+  out.push(draftLab);
   if (!models.length) out.push(el('div', 'hint4', 'This repository has no GGUF model files.'));
   else {
     const t = el('table'); const th = el('thead'); const hr = el('tr');
     for (const h of ['Quant', 'Size', '', '']) hr.append(el('th', null, h));
     th.append(hr); t.append(th);
     const tb = el('tbody');
-    const busy = new Set(dlJobsCache.filter(j => ['queued', 'running', 'verifying'].includes(j.state)).flatMap(j => j.files.map(f => f.name)));
     for (const f of models) {
       const tr = el('tr');
       const q = el('td', 'name'); q.append(f.quant || f.name);
@@ -2372,12 +2398,11 @@ async function showRepo(repo) {
       else if (busy.has(String(f.path).split('/').pop())) acts.append(el('span', 'tag', 'downloading'));
       else {
         const b = el('button', 'primary', 'Download');
-        b.onclick = async () => {
-          b.disabled = true;
+        b.onclick = () => {
           const files = [f.path];
           if (pick && projBox && projBox.checked && !pick.downloaded) files.push(pick.path);
-          try { await api('/v1/ocak/hf/download', { method: 'POST', body: JSON.stringify({ repo, files }) }); $('status').textContent = ''; refreshJobs(); showRepo(repo); }
-          catch (e) { b.disabled = false; alert2(e.message); }
+          if (drafter && draftBox.checked) files.push(drafter.path);
+          download(b, files);
         };
         acts.append(b);
       }
@@ -2391,7 +2416,7 @@ async function showRepo(repo) {
   }
   out.push(el('div', 'hint4', 'Saved to ' + (r.dir || 'the models folder') + '. Downloads resume where they stopped and are checked against the published SHA-256.'));
   panel.replaceChildren(...out);
-  if (fitCells.size) loadFits(repo, fitCells);
+  if (fitCells.size) loadFits(repo, fitCells, showDrafter);
 }
 function alert2(msg) {
   // A message at the top of the downloads list (no browser dialogs).
@@ -2431,7 +2456,7 @@ function renderJobs(r) {
     if (['queued', 'running', 'verifying'].includes(j.state)) {
       const c = el('button', null, 'Cancel'); c.onclick = () => api('/v1/ocak/hf/downloads/' + j.id + '/cancel', { method: 'POST' }).then(refreshJobs).catch(() => {}); btns.append(c);
     } else if (j.state === 'done') {
-      const model = j.files.map(f => f.model).find(m => !/^mmproj/i.test(m));
+      const model = j.files.map(f => f.model).find(m => !/^mmproj|^dflash-|-dflash/i.test(m));
       if (model) { const u = el('button', 'primary', 'Use in chat'); u.onclick = () => { pickModel(model); showTab('chat'); }; btns.append(u); }
     } else {
       // The server keeps the file list and the partial files: resuming needs no search, only the download itself.

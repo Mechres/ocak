@@ -312,6 +312,54 @@ pub fn pull(spec: &str, dest_dir: &Path, token: Option<String>) -> Result<PathBu
     first.ok_or_else(|| anyhow!("nothing to download"))
 }
 
+/// The DFlash drafter in the repository of the model just pulled to `model`: downloaded next to it if `take`, else mentioned.
+pub fn pull_drafter(spec: &str, model: &Path, dest_dir: &Path, token: Option<String>, take: bool) -> Result<()> {
+    let Spec::Repo { repo, .. } = parse_spec(spec)? else {
+        if take {
+            bail!("--drafter needs a Hugging Face repository (owner/repo), not a URL");
+        }
+        return Ok(());
+    };
+    let agent = agent();
+    let token = token.filter(|t| !t.is_empty());
+    let files = list_repo(&agent, &repo, token.as_deref())?;
+    let name = model.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let found = ocak_engine::drafter::pick(files.iter().map(|f| (base_name(&f.path), f.size)), name)
+        .and_then(|n| files.iter().find(|f| base_name(&f.path) == n));
+    let Some(f) = found else {
+        if take {
+            bail!("no DFlash drafter for {name} in {repo}");
+        }
+        return Ok(());
+    };
+    let there = dest_dir.join(base_name(&f.path)).metadata().is_ok_and(|m| m.len() == f.size);
+    if there && !take {
+        return Ok(());
+    }
+    // A drafter of another model, or for a model Ocak cannot draft for, would only take up space.
+    let d = remote_model(&format!("{repo}/{}", f.path), token.clone())?;
+    if !ocak_engine::drafter::usable(&ocak_gguf::GgufFile::open(model)?, &d, ocak_engine::BackendKind::Vulkan) {
+        if take {
+            bail!("Ocak cannot use {} with {name}", f.path);
+        }
+        return Ok(());
+    }
+    if !take {
+        eprintln!(
+            "This model has a drafter ({}) that makes answers faster on Vulkan, most of all code. To get it:\n  ocak pull {spec} --drafter",
+            human(f.size)
+        );
+        return Ok(());
+    }
+    let dl = Download {
+        url: format!("https://huggingface.co/{repo}/resolve/main/{}", f.path),
+        name: base_name(&f.path).to_string(),
+        size: f.size,
+        sha: f.sha256.clone(),
+    };
+    download(&agent, token.as_deref(), dest_dir, dl).map(|_| ())
+}
+
 /// Downloads one file into `dest_dir`, resuming a partial `.part` file, and returns its final path.
 fn download(agent: &ureq::Agent, token: Option<&str>, dest_dir: &Path, d: Download) -> Result<PathBuf> {
     let Download { url, name, size, sha } = d;

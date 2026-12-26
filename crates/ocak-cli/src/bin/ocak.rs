@@ -218,6 +218,9 @@ enum Cmd {
         /// Hugging Face token for gated or private repos.
         #[arg(long, env = "HF_TOKEN", hide_env_values = true)]
         token: Option<String>,
+        /// Also download the repository's DFlash drafter for this model (faster answers on Vulkan).
+        #[arg(long)]
+        drafter: bool,
     },
     /// Chat in the terminal with a model served by ocakd (starts a private ocakd when none is running)
     Chat {
@@ -1135,9 +1138,19 @@ async fn async_main(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Cmd::Pull { spec, models_dir, token } => {
+        Cmd::Pull {
+            spec,
+            models_dir,
+            token,
+            drafter,
+        } => {
             let dir = models_dir.unwrap_or_else(default_models_dir);
-            hf::pull(&spec, &dir, token)?;
+            let model = hf::pull(&spec, &dir, token.clone())?;
+            match hf::pull_drafter(&spec, &model, &dir, token, drafter) {
+                // The model itself is there: a failed look for its drafter is no error unless it was asked for.
+                Err(e) if !drafter => eprintln!("(could not check for a drafter: {e:#})"),
+                r => r?,
+            }
         }
         Cmd::Chat {
             model,

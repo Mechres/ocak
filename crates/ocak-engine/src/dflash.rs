@@ -190,7 +190,7 @@ impl DFlashDrafter {
                 return None;
             }
         } else {
-            find_dflash_sibling(model_path)?
+            crate::drafter::find(model_path)?
         };
         let g = match GgufFile::open(&dflash_path) {
             Ok(g) => Arc::new(g),
@@ -1034,7 +1034,7 @@ pub fn has_dflash_for(model_path: &Path) -> bool {
     if let Ok(p) = std::env::var("OCAK_DFLASH_MODEL") {
         return std::path::Path::new(&p).exists();
     }
-    find_dflash_sibling(model_path).is_some()
+    crate::drafter::find(model_path).is_some()
 }
 
 /// How many positions right before `n` a ring of `cap` that was written up to `end` still holds, at most `window`.
@@ -1042,47 +1042,9 @@ fn window_left(n: usize, end: usize, cap: usize, window: usize) -> usize {
     n.saturating_sub(end.saturating_sub(cap)).min(window)
 }
 
-/// Whether a file name is a DFlash drafter's: `dflash-<model>-<quant>.gguf` or `<model>-DFlash2-<quant>.gguf`.
-fn is_drafter_name(lower: &str) -> bool {
-    lower.starts_with("dflash-") || lower.contains("-dflash")
-}
-
-/// Whether the drafter file `drafter` belongs to the model file stem `model` (both lower case). `<model>-dflash2-*` names
-/// the model it was made for, which the stem must start with; `dflash-*` has to contain the stem's first three parts
-/// (`Muse-Glimmer-1.5-30B-INT4-Q4_K` -> `dflash-Muse-Glimmer-1.5-30B-Q4_K_M`).
-fn drafter_fits(drafter: &str, model: &str) -> bool {
-    let name = drafter.strip_prefix("dflash-").unwrap_or(drafter);
-    if let Some((base, _)) = name.split_once("-dflash") {
-        return !base.is_empty()
-            && model
-                .strip_prefix(base)
-                .is_some_and(|r| r.is_empty() || r.starts_with(['-', '.', '_']));
-    }
-    let prefix = model.split('-').take(3).collect::<Vec<_>>().join("-");
-    drafter.starts_with("dflash-") && !prefix.is_empty() && name.contains(&prefix)
-}
-
-/// The drafter next to `model_path` that belongs to it, the smallest (fastest) file if there are several.
-fn find_dflash_sibling(model_path: &Path) -> Option<std::path::PathBuf> {
-    let dir = model_path.parent()?;
-    let stem = model_path.file_stem()?.to_str()?.to_ascii_lowercase();
-    if is_drafter_name(&stem) {
-        return None;
-    }
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-            name.ends_with(".gguf") && drafter_fits(&name, &stem)
-        })
-        .min_by_key(|p| (std::fs::metadata(p).map_or(u64::MAX, |m| m.len()), p.clone()))
-}
-
 #[cfg(test)]
-mod name_tests {
-    use super::{drafter_fits, window_left};
+mod window_tests {
+    use super::window_left;
 
     #[test]
     fn rewound_ring_keeps_what_was_not_overwritten() {
@@ -1091,20 +1053,5 @@ mod name_tests {
         assert_eq!(window_left(5000, 5000, 2080, 2048), 2048);
         assert_eq!(window_left(4500, 5000, 2080, 2048), 1580);
         assert_eq!(window_left(1000, 5000, 2080, 2048), 0);
-    }
-
-    #[test]
-    fn drafters_go_with_their_model() {
-        let muse = "dflash-muse-glimmer-1.5-30b-q4_k_m.gguf";
-        assert!(drafter_fits(muse, "muse-glimmer-1.5-30b-int4-q4_k"));
-        assert!(!drafter_fits(muse, "lfm3-1.7b-q4_k_m"));
-        for d in ["lfm3-1.7b-dflash2-q8_0.gguf", "dflash-lfm3-1.7b-dflash2-q8_0.gguf"] {
-            assert!(drafter_fits(d, "lfm3-1.7b-q4_k_m"));
-            assert!(drafter_fits(d, "lfm3-1.7b-ad-q6_k"));
-            assert!(drafter_fits(d, "lfm3-1.7b"));
-            assert!(!drafter_fits(d, "lfm3-vl-2b-q4_k_m"));
-            assert!(!drafter_fits(d, "lfm3-1.7bx-q4_k_m"));
-        }
-        assert!(!drafter_fits("lfm3-1.7b-q8_0.gguf", "lfm3-1.7b-q4_k_m"));
     }
 }

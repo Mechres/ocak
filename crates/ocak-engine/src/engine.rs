@@ -392,10 +392,7 @@ impl NativeEngine {
         };
         // The executor sizes its verify buffers at construction: give it room for the drafts.
         #[cfg(feature = "vulkan")]
-        let has_dflash = draft.is_none()
-            && (!cfg.is_hybrid || cfg.arch == "lfm3")
-            && matches!(opts.backend, BackendKind::Vulkan)
-            && crate::dflash::has_dflash_for(&model_path);
+        let has_dflash = draft.is_none() && crate::drafter::supported(&cfg, opts.backend) && crate::dflash::has_dflash_for(&model_path);
         #[cfg(not(feature = "vulkan"))]
         let has_dflash = false;
         #[cfg(feature = "vulkan")]
