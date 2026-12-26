@@ -245,6 +245,16 @@ impl ToolChoice {
         }
     }
 
+    /// Checks that a named tool exists among the declared tools.
+    pub fn validate(&self, tools: &[ToolDef]) -> Result<(), String> {
+        if let Self::Named(name) = self {
+            if !tools.iter().any(|t| &t.name == name) {
+                return Err(format!("tool_choice refers to unknown tool `{name}`"));
+            }
+        }
+        Ok(())
+    }
+
     /// Assistant-turn prefill that forces the call when the reply starts with the answer (not
     /// inside an open reasoning block): a named tool gets `<tool_call>` plus its name, so the model
     /// can only write the arguments; "required" gets the bare tag and the model picks the tool.
@@ -2109,6 +2119,9 @@ mod tests {
             json!({"type": "function", "function": {"name": "f"}}),
             json!({"type": "function", "function": {"name": "g"}}),
         ]);
+        assert!(ToolChoice::Named("g".into()).validate(&tools).is_ok());
+        let err = ToolChoice::Named("missing".into()).validate(&tools).unwrap_err();
+        assert!(err.contains("missing"), "{err}");
         assert_eq!(ToolChoice::Named("g".into()).filter(tools.clone()).len(), 1);
         assert!(ToolChoice::None.filter(tools).is_empty());
     }

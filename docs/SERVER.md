@@ -189,7 +189,8 @@ generated; tool calls follow when the model emits them. `tool_choice`:
 - `"none"`: tools are left out of the prompt.
 - `"required"` / `{"type": "any"}`: the reply is started as a tool call, the model picks the tool.
 - a named function / tool: the reply is started as a call to that tool, so the model only writes
-  the arguments.
+the arguments. The name must match one of the declared `tools`; otherwise the request is rejected
+with `400 invalid_request_error`.
 
 Forcing works by pre-filling the start of the reply, so it applies when the reply begins with the
 answer; when the template opens a reasoning block first, a "must call" instruction is used

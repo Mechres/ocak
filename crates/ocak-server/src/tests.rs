@@ -1087,6 +1087,49 @@ async fn document_estimate_counts_without_loading_the_model() {
 }
 
 #[tokio::test]
+async fn named_tool_choice_must_reference_a_declared_tool() {
+    let dir = std::env::temp_dir().join(format!("ocak-tool-choice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+
+    let openai = json!({
+        "model": "tiny",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "known"}}],
+        "tool_choice": {"type": "function", "function": {"name": "missing"}}
+    });
+    let (st, body) = call(&app, "POST", "/v1/chat/completions", Some(openai)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+    assert!(v["error"]["message"].as_str().unwrap().contains("missing"), "{body}");
+
+    let anthropic = json!({
+        "model": "tiny",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"name": "known", "input_schema": {"type": "object"}}],
+        "tool_choice": {"type": "tool", "name": "missing"}
+    });
+    let (st, body) = call(&app, "POST", "/v1/messages", Some(anthropic.clone())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+    assert!(v["error"]["message"].as_str().unwrap().contains("missing"), "{body}");
+
+    let (st, body) = call(&app, "POST", "/v1/messages/count_tokens", Some(anthropic)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn attachments_round_trip_by_content_hash() {
     let dir = std::env::temp_dir().join(format!("ocak-att-http-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
