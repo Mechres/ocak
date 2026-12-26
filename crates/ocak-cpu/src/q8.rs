@@ -121,6 +121,7 @@ pub fn supported(ty: GgmlType) -> bool {
         )
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub fn enabled() -> bool {
     use std::sync::OnceLock;
@@ -131,6 +132,12 @@ pub fn enabled() -> bool {
             && is_x86_feature_detected!("fma")
             && is_x86_feature_detected!("f16c")
     })
+}
+
+/// The int8 kernels need AVX2.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn enabled() -> bool {
+    false
 }
 
 #[cfg(target_arch = "x86_64")]
