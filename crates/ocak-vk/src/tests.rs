@@ -2919,6 +2919,71 @@ fn vk_split_decode_attention_matches_cpu() {
     }
 }
 
+/// Merges put off until every row's split pass has run (drafts, several requests) against each right after its own. The
+/// rows need more scratch than there is, so it is reused while merges wait.
+#[test]
+fn vk_held_attention_merges_match_bitwise() {
+    let c = ctx();
+    let mut rng = Lcg(77);
+    let (nh, nkv, hd, n_tok) = (16usize, 4usize, 128usize, 900usize);
+    let kv_dim = nkv * hd;
+    let n_pages = n_tok.div_ceil(16);
+    let up = |v: &[f32]| {
+        let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let mut rand = |n: usize| (0..n).map(|_| rng.f()).collect::<Vec<f32>>();
+    let (bk, bv) = (up(&rand(n_tok * kv_dim)), up(&rand(n_tok * kv_dim)));
+    let bpt = c.create_device_buffer((n_pages * 4) as u64).unwrap();
+    c.upload(&bpt, 0, bytemuck::cast_slice(&(0..n_pages as u32).collect::<Vec<_>>()))
+        .unwrap();
+    let bkv = c.create_device_buffer((n_pages * kv_page_words(nkv, hd) * 4) as u64).unwrap();
+    let mut rec = c.begin();
+    rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd as u32, n_tok as u32);
+    rec.finish_and_wait().unwrap();
+    // How many rows fill the scratch.
+    let one = up(&rand(nh * hd));
+    let mut rec = c.begin();
+    rec.attention(&one, 0, &bkv, 0, &bpt, 0, &one, 0, nh as u32, nkv as u32, hd as u32, 700);
+    let rows = (c.attn_scratch_bytes / rec.scratch_cursor) as usize + 3;
+    rec.finish_and_wait().unwrap();
+    let q = rand(rows * nh * hd);
+    let run = |hold: bool| {
+        let (bq, bo) = (up(&q), c.create_device_buffer((q.len() * 4) as u64).unwrap());
+        let mut rec = c.begin();
+        rec.set_defer_barriers(true);
+        if hold {
+            rec.hold_attn_merges();
+        }
+        for r in 0..rows {
+            let off = (r * nh * hd) as u64;
+            rec.attention(
+                &bq,
+                off,
+                &bkv,
+                0,
+                &bpt,
+                0,
+                &bo,
+                off,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                (700 + r % 200) as u32,
+            );
+        }
+        if hold {
+            rec.finish_attn_merges();
+        }
+        rec.finish_and_wait().unwrap();
+        let mut o = vec![0f32; q.len()];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut o)).unwrap();
+        o
+    };
+    assert_eq!(run(false), run(true), "{rows} rows");
+}
+
 /// The expert cache (moe_cache_resolve + moe_cache_fill) against a CPU model of the same LRU policy: slot
 /// assignment must match and every id's slot must hold exactly that expert's data afterwards.
 #[test]

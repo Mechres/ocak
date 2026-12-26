@@ -16,6 +16,8 @@ pub struct Recorder<'a> {
     pub(crate) defer_barriers: bool,
     pub(crate) scratch_cursor: u64,
     pub(crate) attn_split: bool,
+    /// Merges of split attention put off by `hold_attn_merges` (`None`: each follows its own split pass).
+    pub(crate) held_merges: Option<Vec<AttnMerge>>,
     pub(crate) q8_cursor: u64,
     /// Recently int8-quantized activation blocks (up to 4 entries), reusable by back-to-back
     /// integer-dot matmuls on the same input: (x buffer, x_off, k, batch, q8 scratch byte offset).
@@ -36,6 +38,13 @@ pub struct Recorder<'a> {
     /// Copy-queue point the next submission of this recording waits for, and main point it signals (0: none).
     pub(crate) sync_wait: u64,
     pub(crate) sync_signal: u64,
+}
+
+/// The second pass of split attention: buffers (partials, output, sinks), push constants and heads.
+pub(crate) struct AttnMerge {
+    pub(crate) bufs: [vk::Buffer; 3],
+    pub(crate) pc: [u32; 5],
+    pub(crate) n_heads: u32,
 }
 
 #[inline]
