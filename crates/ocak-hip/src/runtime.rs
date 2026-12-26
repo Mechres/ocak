@@ -43,10 +43,20 @@ fn preferred_gpu() -> Option<String> {
 /// `hipErrorStreamCaptureImplicit (906)`.
 static CAPTURE_LOCK: RwLock<()> = RwLock::new(());
 
+/// Number of launch event pairs recorded before waiting and accumulating them.
+const PROFILE_EVENT_PAIRS: usize = 256;
+
+/// Reusable timing events and pending launch names for the GPU-event per-kernel profiler.
+struct ProfileEvents {
+    ctx: Arc<HipContext>,
+    events: Vec<HipEvent>,
+    pending: Vec<(String, usize)>,
+}
+
 thread_local! {
     static IN_CAPTURE: Cell<usize> = const { Cell::new(0) };
     /// Timing events reused by the GPU-event per-kernel profiler (`OCAK_HIP_PROFILE_EVENTS=1`).
-    static PROFILE_EVENTS: RefCell<Option<(Arc<HipContext>, HipEvent, HipEvent)>> = const { RefCell::new(None) };
+    static PROFILE_EVENTS: RefCell<Option<ProfileEvents>> = const { RefCell::new(None) };
 }
 
 fn acquire_sync_mem_guard() -> Result<std::sync::RwLockReadGuard<'static, ()>, HipError> {
@@ -651,6 +661,7 @@ unsafe impl Send for HipStream {}
 
 impl HipStream {
     pub fn synchronize(&self) -> Result<(), HipError> {
+        flush_profile_events();
         if !crate::audit::enabled() {
             return self.ctx.api.check(unsafe { (self.ctx.api.stream_sync)(self.raw) });
         }
@@ -911,17 +922,23 @@ impl HipFunction {
         crate::audit::record_launch(&self.name, grid, block, shared_bytes);
         // A captured launch cannot synchronize; graph-level timing is recorded at HipGraphExec::launch.
         let prof = hip_profile_on() && !IN_CAPTURE.with(|c| c.get() > 0);
-        // GPU-event mode (`OCAK_HIP_PROFILE_EVENTS=1`): time only the kernel span with a pair of
-        // timing events instead of wall clock around launch + sync.
+        // GPU-event mode (`OCAK_HIP_PROFILE_EVENTS=1`): time only the kernel span with timing
+        // events, batched so the GPU stays busy instead of idling between host submissions.
         let prof_events = prof && hip_profile_events_on() && ensure_profile_events(&self.ctx);
         if prof && !prof_events {
             let _ = stream.synchronize();
         }
         let t0 = (prof && !prof_events).then(std::time::Instant::now);
         if prof_events {
+            if PROFILE_EVENTS.with(|cell| {
+                cell.borrow().as_ref().is_some_and(|pe| pe.pending.len() >= PROFILE_EVENT_PAIRS)
+            }) {
+                flush_profile_events();
+            }
             PROFILE_EVENTS.with(|cell| {
-                if let Some((_, start, _)) = cell.borrow().as_ref() {
-                    let _ = start.record(stream);
+                if let Some(pe) = cell.borrow().as_ref() {
+                    let p = pe.pending.len();
+                    let _ = pe.events[2 * p].record(stream);
                 }
             });
         }
@@ -942,12 +959,11 @@ impl HipFunction {
         };
         if prof_events {
             PROFILE_EVENTS.with(|cell| {
-                if let Some((_, start, end)) = cell.borrow().as_ref() {
-                    let _ = end.record(stream);
-                    let _ = end.synchronize();
-                    if let Ok(ms) = end.elapsed_ms(start) {
-                        hip_profile_add(&self.name, ms as f64 / 1000.0);
-                    }
+                let mut slot = cell.borrow_mut();
+                if let Some(pe) = slot.as_mut() {
+                    let p = pe.pending.len();
+                    let _ = pe.events[2 * p + 1].record(stream);
+                    pe.pending.push((self.name.clone(), p));
                 }
             });
         } else if prof {
@@ -977,7 +993,8 @@ fn hip_profile_on() -> bool {
                 if hip_profile_events_on() && std::env::var_os("OCAK_HIP_PROFILE_KERNELS").is_some() {
                     eprintln!("[hip-profile] per-kernel times from GPU events (OCAK_HIP_PROFILE_EVENTS=1)");
                 }
-                for (n, (c, t)) in v.iter().take(14) {
+                let top = std::env::var("OCAK_HIP_PROFILE_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(14);
+                for (n, (c, t)) in v.iter().take(top) {
                     eprintln!(
                         "[hip-profile] {:>9.1} ms {:>7} calls {:>8.1} us/call  {}",
                         t * 1e3,
@@ -1001,23 +1018,45 @@ fn hip_profile_events_on() -> bool {
     })
 }
 
-/// Ensures this thread has a pair of timing events created on `ctx` for the GPU-event profiler.
+/// Ensures this thread has a pool of timing events created on `ctx` for the GPU-event profiler.
 fn ensure_profile_events(ctx: &Arc<HipContext>) -> bool {
     PROFILE_EVENTS.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if let Some((c, _, _)) = slot.as_ref() {
-            if Arc::ptr_eq(c, ctx) {
+        if let Some(pe) = slot.as_ref() {
+            if Arc::ptr_eq(&pe.ctx, ctx) {
                 return true;
             }
         }
-        match (ctx.create_event(true), ctx.create_event(true)) {
-            (Ok(a), Ok(b)) => {
-                *slot = Some((Arc::clone(ctx), a, b));
-                true
+        let mut events = Vec::with_capacity(2 * PROFILE_EVENT_PAIRS);
+        for _ in 0..2 * PROFILE_EVENT_PAIRS {
+            match ctx.create_event(true) {
+                Ok(e) => events.push(e),
+                Err(_) => return false,
             }
-            _ => false,
         }
+        *slot = Some(ProfileEvents {
+            ctx: Arc::clone(ctx),
+            events,
+            pending: Vec::with_capacity(PROFILE_EVENT_PAIRS),
+        });
+        true
     })
+}
+
+/// Waits for all recorded launch event pairs and adds their GPU durations to the profile.
+fn flush_profile_events() {
+    PROFILE_EVENTS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(pe) = slot.as_mut() else { return };
+        for (name, p) in pe.pending.drain(..) {
+            let start = &pe.events[2 * p];
+            let end = &pe.events[2 * p + 1];
+            let _ = end.synchronize();
+            if let Ok(ms) = end.elapsed_ms(start) {
+                hip_profile_add(&name, ms as f64 / 1000.0);
+            }
+        }
+    });
 }
 
 fn hip_profile_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, f64)>> {
