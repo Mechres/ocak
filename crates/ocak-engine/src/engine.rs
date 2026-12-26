@@ -36,7 +36,7 @@ mod prefix;
 mod slots;
 
 use drafts::{draft_tokens_per_step, load_draft_model, load_foreign_mtp};
-use generate::{token_logprob, SoloState, HYBRID_DFLASH_DRAFTS, LOOKUP_MAX_DRAFTS, LOOKUP_MAX_DRAFTS_ADAPTIVE};
+use generate::{token_logprob, SoloState, HYBRID_DFLASH_DRAFTS, LOOKUP_MAX_DRAFTS, LOOKUP_MAX_DRAFTS_ADAPTIVE, MAX_VERIFY_SPAN};
 use images::ImageSpan;
 pub use images::{audio_pad_token, image_pad_token};
 use json::JsonGate;
@@ -412,7 +412,7 @@ impl NativeEngine {
             if cfg.is_hybrid {
                 HYBRID_DFLASH_DRAFTS + 1
             } else {
-                16
+                MAX_VERIFY_SPAN
             }
         } else if self_drafts > 0 {
             self_drafts + 1
