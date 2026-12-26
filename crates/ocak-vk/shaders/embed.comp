@@ -51,7 +51,8 @@ void main() {
     for (uint j = 0u; j < n; j++) {
     uint tok = list[2u * LIST * b_idx + j];
 #else
-    uint tok = (pc.batch == 0u) ? pc.token : toks[pc.token + b_idx];
+    // An argmax without a result gives 0xFFFFFFFF: stay inside the table.
+    uint tok = (pc.batch == 0u) ? pc.token : min(toks[pc.token + b_idx], uint(w.length()) / pc.row_bytes - 1u);
 #endif
     uint rbase = tok * pc.row_bytes;
     float val = 0.0;

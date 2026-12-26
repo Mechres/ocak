@@ -18,7 +18,13 @@ pub enum EngineError {
     /// No device memory for another hybrid sequence slot right now; retry once one finishes.
     #[error("all recurrent-state slots are in use")]
     SlotsBusy,
+    /// No logit is a number: the model's state is broken, and every further token would be token 0.
+    #[error("the model's output is not a number (NaN)")]
+    Nan,
 }
+
+/// What the sampler and the Vulkan argmax give instead of a token when no logit is a number.
+pub const NO_TOKEN: u32 = u32::MAX;
 
 impl EngineError {
     /// True when the GPU device (or the driver context) is gone: after a driver reset every further

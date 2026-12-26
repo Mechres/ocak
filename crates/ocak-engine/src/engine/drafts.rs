@@ -118,9 +118,9 @@ impl NativeEngine {
     /// Draft for the pair (`h`, `tok`) at drafter slot `pos` (the drafter's own or the executor's).
     pub(super) fn dr_draft(&mut self, h: &[f32], tok: u32, pos: usize) -> Option<u32> {
         if let Some(m) = self.mtp.as_mut() {
-            m.draft_token(h, tok, pos).ok()
+            m.draft_token(h, tok, pos).ok().filter(|&t| t != NO_TOKEN)
         } else if self.native_mtp {
-            self.exec.mtp_draft(Some(h), tok, pos).ok()
+            self.exec.mtp_draft(Some(h), tok, pos).ok().filter(|&t| t != NO_TOKEN)
         } else {
             None
         }
@@ -129,9 +129,9 @@ impl NativeEngine {
     /// Next chained draft from the previous draft's own state.
     pub(super) fn dr_chain(&mut self, tok: u32, pos: usize) -> Option<u32> {
         if let Some(m) = self.mtp.as_mut() {
-            m.draft_token_chain(tok, pos).ok()
+            m.draft_token_chain(tok, pos).ok().filter(|&t| t != NO_TOKEN)
         } else if self.native_mtp {
-            self.exec.mtp_draft(None, tok, pos).ok()
+            self.exec.mtp_draft(None, tok, pos).ok().filter(|&t| t != NO_TOKEN)
         } else {
             None
         }

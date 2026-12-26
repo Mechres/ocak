@@ -1,6 +1,6 @@
 use crate::config::ModelConfig;
 use crate::cpu_exec::CpuExec;
-use crate::exec::{EngineError, Executor, Out, SlotStep};
+use crate::exec::{EngineError, Executor, Out, SlotStep, NO_TOKEN};
 #[cfg(feature = "hip")]
 use crate::hip_exec::HipExec;
 use crate::lookup::{lookup_draft, LookupGate};

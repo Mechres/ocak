@@ -566,10 +566,10 @@ impl NativeEngine {
         // snapshots never reuse a prefix, so registering would only pin pages until evicted.
         if has_images {
             if !self.cfg.is_hybrid {
-                self.pager.insert_prefix(&cache_keys, &pages);
+                self.cache_prompt(&cache_keys, &pages);
             }
         } else if !self.cfg.is_hybrid || self.rec_ok {
-            self.pager.insert_prefix(&tokens, &pages);
+            self.cache_prompt(&tokens, &pages);
         }
 
         let mut sampler = Sampler::new(req.sampler.clone());
@@ -778,6 +778,10 @@ impl NativeEngine {
                 }
                 sampler.sample(&mut logits_buf)
             };
+            if next_tok == NO_TOKEN {
+                self.pager.release(&pages);
+                return Err(EngineError::Nan);
+            }
             if let (Some(k), Some(raw)) = (req.logprobs, &raw_logits) {
                 lp_out.push(token_logprob(&self.tokenizer, raw, next_tok, k));
             }
@@ -970,7 +974,7 @@ impl NativeEngine {
                         let reach = (pos + self.exec.self_draft_reach()).min(self.max_ctx - 1);
                         let _ = ensure_page(&mut self.pager, &mut pages, reach);
                         match self.exec.self_draft(next_tok, pos, k, &pages) {
-                            Ok(d) => drafts = d,
+                            Ok(d) => drafts = d.into_iter().take_while(|&t| t != NO_TOKEN).collect(),
                             Err(e) => {
                                 eprintln!("ocak: drafting failed ({e}); disabling for this turn");
                                 use_self = false;
