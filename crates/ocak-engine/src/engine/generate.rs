@@ -78,8 +78,8 @@ pub(super) const LOOKUP_MAX_DRAFTS: usize = 3;
 /// (`1 + 7 = 8` fits in a single `qmv_q8` / `qmvm` `MAXB = 8` pass with 0 recurrent snapshot VRAM).
 pub(super) const LOOKUP_MAX_DRAFTS_ADAPTIVE: usize = 7;
 
-/// Most positions a speculative verify writes past the tokens it keeps (1 + up to 3 drafts).
-const MAX_VERIFY_SPAN: usize = 4;
+/// Most positions a speculative verify writes past the tokens it keeps (1 + up to 15 drafts, with DFlash).
+pub(super) const MAX_VERIFY_SPAN: usize = 16;
 
 impl NativeEngine {
     /// Generates completion tokens with Radix KV prefix reuse and calls `on_chunk` for each decoded UTF-8 piece.
