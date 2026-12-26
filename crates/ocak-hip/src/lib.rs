@@ -2645,6 +2645,137 @@ mod tests {
     }
 
     #[test]
+    fn hip_qmmg_skips_dead_columns_bitwise() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let iq_tbl = ctx.buffer_from_slice(&ocak_gguf::iq_tables::packed_gpu_table()).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(7711);
+        let (k, m, n_groups) = (512usize, 40usize, 8usize);
+        // Uneven per-group counts: empty group, counts below/at/above one 32-column tile.
+        let counts = [0usize, 1, 3, 7, 8, 17, 33, 11];
+        let n_tokens: usize = counts.iter().sum();
+        let cap = n_tokens;
+        for (ty, hty) in [
+            (GgmlType::IQ3S, HipWType::IQ3S),
+            (GgmlType::IQ3XXS, HipWType::IQ3XXS),
+            (GgmlType::IQ2XXS, HipWType::IQ2XXS),
+            (GgmlType::IQ2XS, HipWType::IQ2XS),
+            (GgmlType::IQ2S, HipWType::IQ2S),
+            (GgmlType::IQ1M, HipWType::IQ1M),
+            (GgmlType::Q8_0, HipWType::Q8_0),
+            (GgmlType::Q6K, HipWType::Q6K),
+            (GgmlType::Q4K, HipWType::Q4K),
+            (GgmlType::NVFP4, HipWType::NVFP4),
+        ] {
+            let rb = ty.row_bytes(k).unwrap();
+            let slice_bytes = rb * m;
+            let mut w_all = Vec::with_capacity(slice_bytes * n_groups);
+            for _ in 0..n_groups {
+                w_all.extend_from_slice(&rand_weights(ty, k, m, &mut rng));
+            }
+            let bw = ctx.buffer_from_slice(&w_all).unwrap();
+            let x: Vec<f32> = (0..n_tokens * k).map(|_| rng.f()).collect();
+            let bx = ctx.buffer_from_slice(&x).unwrap();
+            let bxq = ctx.alloc_buffer(n_tokens * k).unwrap();
+            let bxsc = ctx.alloc_buffer((n_tokens * k / 32) * 16).unwrap();
+            kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (n_tokens * k / 32) as u32).unwrap();
+            // Dequantized reference per (group, row, token).
+            let mut row_f32 = vec![0f32; k];
+            let mut dots = vec![0f32; n_groups * m * n_tokens];
+            for g in 0..n_groups {
+                for r in 0..m {
+                    let off = g * slice_bytes + r * rb;
+                    ocak_gguf::quant::dequantize_row(ty, &w_all[off..off + rb], &mut row_f32, k);
+                    for t in 0..n_tokens {
+                        dots[(g * m + r) * n_tokens + t] =
+                            row_f32.iter().zip(&x[t * k..(t + 1) * k]).map(|(a, b)| a * b).sum();
+                    }
+                }
+            }
+            for x_div in [1usize, 2usize] {
+                let mut entries: Vec<Vec<u32>> = Vec::new();
+                let mut tok = 0usize;
+                for &c in &counts {
+                    entries.push((0..c).map(|j| ((tok + j) * x_div + (j % x_div)) as u32).collect());
+                    tok += c;
+                }
+                let max_entry = entries.iter().flatten().copied().max().unwrap_or(0) as usize;
+                let y_rows = max_entry + 1;
+                let mut list = vec![0u32; n_groups + n_groups * cap];
+                for (g, ents) in entries.iter().enumerate() {
+                    list[g] = ents.len() as u32;
+                    for (j, &e) in ents.iter().enumerate() {
+                        list[n_groups + g * cap + j] = e;
+                    }
+                }
+                let blist = ctx.buffer_from_slice(&list).unwrap();
+                let prev_gate = std::env::var("OCAK_HIP_QMMG_GATE").ok();
+                let mut outs = Vec::new();
+                for gate in ["0", "1"] {
+                    std::env::set_var("OCAK_HIP_QMMG_GATE", gate);
+                    let by = ctx.alloc_buffer(y_rows * m * 4).unwrap();
+                    let ok = moe
+                        .qmm_grouped_q8(
+                            &stream,
+                            hty,
+                            &bw,
+                            &bxq,
+                            &bxsc,
+                            &iq_tbl,
+                            slice_bytes as u64,
+                            x_div as u32,
+                            &by,
+                            0,
+                            k as u32,
+                            m as u32,
+                            n_groups as u32,
+                            Some(&blist),
+                            n_tokens as u32,
+                        )
+                        .unwrap();
+                    assert!(ok, "{hty:?} qmm_grouped_q8 unavailable");
+                    stream.synchronize().unwrap();
+                    let mut out = vec![0f32; y_rows * m];
+                    by.download(bytemuck::cast_slice_mut(&mut out)).unwrap();
+                    outs.push(out);
+                }
+                match prev_gate {
+                    Some(v) => std::env::set_var("OCAK_HIP_QMMG_GATE", v),
+                    None => std::env::remove_var("OCAK_HIP_QMMG_GATE"),
+                }
+                for (i, (a, b)) in outs[0].iter().zip(&outs[1]).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{hty:?} x_div={x_div} gate mismatch at {i}: {a} vs {b}");
+                }
+                let mut scale = 0f32;
+                for (g, ents) in entries.iter().enumerate() {
+                    for &e in ents {
+                        let t = e as usize / x_div;
+                        for r in 0..m {
+                            scale = scale.max(dots[(g * m + r) * n_tokens + t].abs());
+                        }
+                    }
+                }
+                let scale = scale.max(1e-3);
+                for (g, ents) in entries.iter().enumerate() {
+                    for &e in ents {
+                        let t = e as usize / x_div;
+                        for r in 0..m {
+                            let got = outs[1][e as usize * m + r];
+                            let ref_v = dots[(g * m + r) * n_tokens + t];
+                            assert!(
+                                (got - ref_v).abs() < 0.02 * scale,
+                                "{hty:?} x_div={x_div} g={g} entry={e} row={r}: got={got} ref={ref_v} scale={scale}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn offline_rtc_cache_and_gfx_arch_validation() {
         // gfx_arch validation
         assert!(rtc::validate_gfx_arch("gfx1031").is_ok());

@@ -1358,7 +1358,7 @@ void NAME( \
     const u8* __restrict__ w, const u32* __restrict__ xq, const f32x4* __restrict__ xsc, \
     float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ list, \
     u32 y_off, u32 k, u32 m, u32 row_bytes, u32 x_div, u64 slice_bytes, \
-    u32 n_groups, u32 cols, u32 use_list, u32 cap \
+    u32 n_groups, u32 cols, u32 use_list, u32 cap, u32 skip_dead \
 ) { \
     __shared__ __align__(16) u32 ws[8 * 68]; /* [k word][row], rows skewed 4 words: 16-byte reads, conflict-free */ \
     __shared__ u32 xs[32 * 9]; \
@@ -1368,6 +1368,7 @@ void NAME( \
     u32 col0 = blockIdx.z * 32u; \
     u32 cnt = (use_list != 0u) ? list[g] : cols; \
     if (col0 >= cnt) return; \
+    u32 ncol = min(cnt - col0, 32u); \
     u32 lid = threadIdx.x; \
     u32 row0 = blockIdx.x * 64u; \
     u32 ld_row = lid >> 2; u32 ld_part = lid & 3u; \
@@ -1379,6 +1380,7 @@ void NAME( \
     u32 entry_ld = (use_list != 0u) ? list[n_groups + g * cap + c_clamped] : (c_clamped * n_groups + g); \
     u32 xblk0 = (entry_ld / x_div) * kblocks; \
     u32 tx = lid & 15u; u32 ty = lid >> 4; \
+    bool active = (skip_dead == 0u) || ((ty * 2u) < ncol); \
     float acc[2][4]; \
     _Pragma("unroll") \
     for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
@@ -1401,30 +1403,32 @@ void NAME( \
             xd = xsc[xblk0 + kb + 1u].x; \
         } \
         lds_barrier(); \
-        i32 ia[2][4]; \
-        u32 wv[4][8]; \
-        _Pragma("unroll") \
-        for (u32 w_ = 0u; w_ < 8u; w_++) { \
-            u32x4 t_ = *(const u32x4*)&ws[w_ * 68u + tx * 4u]; \
-            wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
-        } \
-        _Pragma("unroll") \
-        for (u32 j = 0u; j < 2u; j++) { \
-            const u32* xp = &xs[(ty * 2u + j) * 9u]; \
+        if (active) { \
+            i32 ia[2][4]; \
+            u32 wv[4][8]; \
             _Pragma("unroll") \
-            for (u32 i = 0u; i < 4u; i++) { \
-                const u32* wp = wv[i]; \
-                i32 s = sdot4_zero(wp[0], xp[0]); \
-                s = sdot4(wp[1], xp[1], s); s = sdot4(wp[2], xp[2], s); s = sdot4(wp[3], xp[3], s); \
-                s = sdot4(wp[4], xp[4], s); s = sdot4(wp[5], xp[5], s); s = sdot4(wp[6], xp[6], s); \
-                ia[j][i] = sdot4(wp[7], xp[7], s); \
+            for (u32 w_ = 0u; w_ < 8u; w_++) { \
+                u32x4 t_ = *(const u32x4*)&ws[w_ * 68u + tx * 4u]; \
+                wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
             } \
-        } \
-        _Pragma("unroll") \
-        for (u32 j = 0u; j < 2u; j++) { \
-            float dx = xsd[ty * 2u + j]; \
             _Pragma("unroll") \
-            for (u32 i = 0u; i < 4u; i++) acc[j][i] = __fmaf_rn(wsd[tx * 4u + i] * dx, (float)ia[j][i], acc[j][i]); \
+            for (u32 j = 0u; j < 2u; j++) { \
+                const u32* xp = &xs[(ty * 2u + j) * 9u]; \
+                _Pragma("unroll") \
+                for (u32 i = 0u; i < 4u; i++) { \
+                    const u32* wp = wv[i]; \
+                    i32 s = sdot4_zero(wp[0], xp[0]); \
+                    s = sdot4(wp[1], xp[1], s); s = sdot4(wp[2], xp[2], s); s = sdot4(wp[3], xp[3], s); \
+                    s = sdot4(wp[4], xp[4], s); s = sdot4(wp[5], xp[5], s); s = sdot4(wp[6], xp[6], s); \
+                    ia[j][i] = sdot4(wp[7], xp[7], s); \
+                } \
+            } \
+            _Pragma("unroll") \
+            for (u32 j = 0u; j < 2u; j++) { \
+                float dx = xsd[ty * 2u + j]; \
+                _Pragma("unroll") \
+                for (u32 i = 0u; i < 4u; i++) acc[j][i] = __fmaf_rn(wsd[tx * 4u + i] * dx, (float)ia[j][i], acc[j][i]); \
+            } \
         } \
         lds_barrier(); \
     } \
@@ -1448,7 +1452,7 @@ void NAME( \
     const u8* __restrict__ w, const u32* __restrict__ xq, const f32x4* __restrict__ xsc, \
     float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ list, \
     u32 y_off, u32 k, u32 m, u32 row_bytes, u32 x_div, u64 slice_bytes, \
-    u32 n_groups, u32 cols, u32 use_list, u32 cap \
+    u32 n_groups, u32 cols, u32 use_list, u32 cap, u32 skip_dead \
 ) { \
     __shared__ __align__(16) u32 ws[8 * 68]; /* [k word][row], rows skewed 4 words: 16-byte reads, conflict-free */ \
     __shared__ u32 xs[32 * 9]; \
@@ -1458,6 +1462,7 @@ void NAME( \
     u32 col0 = blockIdx.z * 32u; \
     u32 cnt = (use_list != 0u) ? list[g] : cols; \
     if (col0 >= cnt) return; \
+    u32 ncol = min(cnt - col0, 32u); \
     u32 lid = threadIdx.x; \
     u32 row0 = blockIdx.x * 64u; \
     u32 ld_row = lid >> 2; u32 ld_part = lid & 3u; \
@@ -1469,6 +1474,7 @@ void NAME( \
     u32 entry_ld = (use_list != 0u) ? list[n_groups + g * cap + c_clamped] : (c_clamped * n_groups + g); \
     u32 xblk0 = (entry_ld / x_div) * kblocks; \
     u32 tx = lid & 15u; u32 ty = lid >> 4; \
+    bool active = (skip_dead == 0u) || ((ty * 2u) < ncol); \
     float acc[2][4]; \
     _Pragma("unroll") \
     for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
@@ -1491,25 +1497,27 @@ void NAME( \
             xd = xsc[xblk0 + kb + 1u].x; \
         } \
         lds_barrier(); \
-        u32 wv[4][8]; \
-        _Pragma("unroll") \
-        for (u32 w_ = 0u; w_ < 8u; w_++) { \
-            u32x4 t_ = *(const u32x4*)&ws[w_ * 68u + tx * 4u]; \
-            wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
-        } \
-        _Pragma("unroll") \
-        for (u32 j = 0u; j < 2u; j++) { \
-            const u32* xp = &xs[(ty * 2u + j) * 9u]; \
-            float dx = xsd[ty * 2u + j]; \
+        if (active) { \
+            u32 wv[4][8]; \
             _Pragma("unroll") \
-            for (u32 i = 0u; i < 4u; i++) { \
-                const u32* wp = wv[i]; \
-                i32 s0 = sdot4_zero(wp[0], xp[0]); \
-                s0 = sdot4(wp[1], xp[1], s0); s0 = sdot4(wp[2], xp[2], s0); s0 = sdot4(wp[3], xp[3], s0); \
-                i32 s1 = sdot4_zero(wp[4], xp[4]); \
-                s1 = sdot4(wp[5], xp[5], s1); s1 = sdot4(wp[6], xp[6], s1); s1 = sdot4(wp[7], xp[7], s1); \
-                float d0 = wsd[tx * 4u + i], d1 = wsd[64u + tx * 4u + i]; \
-                acc[j][i] = __fmaf_rn(dx, __fmaf_rn(d0, (float)s0, d1 * (float)s1), acc[j][i]); \
+            for (u32 w_ = 0u; w_ < 8u; w_++) { \
+                u32x4 t_ = *(const u32x4*)&ws[w_ * 68u + tx * 4u]; \
+                wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
+            } \
+            _Pragma("unroll") \
+            for (u32 j = 0u; j < 2u; j++) { \
+                const u32* xp = &xs[(ty * 2u + j) * 9u]; \
+                float dx = xsd[ty * 2u + j]; \
+                _Pragma("unroll") \
+                for (u32 i = 0u; i < 4u; i++) { \
+                    const u32* wp = wv[i]; \
+                    i32 s0 = sdot4_zero(wp[0], xp[0]); \
+                    s0 = sdot4(wp[1], xp[1], s0); s0 = sdot4(wp[2], xp[2], s0); s0 = sdot4(wp[3], xp[3], s0); \
+                    i32 s1 = sdot4_zero(wp[4], xp[4]); \
+                    s1 = sdot4(wp[5], xp[5], s1); s1 = sdot4(wp[6], xp[6], s1); s1 = sdot4(wp[7], xp[7], s1); \
+                    float d0 = wsd[tx * 4u + i], d1 = wsd[64u + tx * 4u + i]; \
+                    acc[j][i] = __fmaf_rn(dx, __fmaf_rn(d0, (float)s0, d1 * (float)s1), acc[j][i]); \
+                } \
             } \
         } \
         lds_barrier(); \
@@ -1535,7 +1543,7 @@ void NAME( \
     const u8* __restrict__ w, const u32* __restrict__ xq, const f32x4* __restrict__ xsc, \
     float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ list, \
     u32 y_off, u32 k, u32 m, u32 row_bytes, u32 x_div, u64 slice_bytes, \
-    u32 n_groups, u32 cols, u32 use_list, u32 cap \
+    u32 n_groups, u32 cols, u32 use_list, u32 cap, u32 skip_dead \
 ) { \
     __shared__ __align__(16) u32 ws[2][8 * 68]; /* [k word][row], rows skewed 4 words: 16-byte reads, conflict-free */ \
     __shared__ u32 xs[2][32 * 9]; \
@@ -1545,6 +1553,7 @@ void NAME( \
     u32 col0 = blockIdx.z * 32u; \
     u32 cnt = (use_list != 0u) ? list[g] : cols; \
     if (col0 >= cnt) return; \
+    u32 ncol = min(cnt - col0, 32u); \
     u32 lid = threadIdx.x; \
     u32 row0 = blockIdx.x * 64u; \
     u32 ld_row = lid >> 2; u32 ld_part = lid & 3u; \
@@ -1556,6 +1565,7 @@ void NAME( \
     u32 entry_ld = (use_list != 0u) ? list[n_groups + g * cap + c_clamped] : (c_clamped * n_groups + g); \
     u32 xblk0 = (entry_ld / x_div) * kblocks; \
     u32 tx = lid & 15u; u32 ty = lid >> 4; \
+    bool active = (skip_dead == 0u) || ((ty * 2u) < ncol); \
     float acc[2][4]; \
     _Pragma("unroll") \
     for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
@@ -1586,27 +1596,29 @@ void NAME( \
             xwb = xq[(xblk0 + kb + 3u) * 8u + x_word]; xdb = xsc[xblk0 + kb + 3u].x; \
         } \
         lds_barrier(); \
-        _Pragma("unroll") \
-        for (u32 half_ = 0u; half_ < 2u; half_++) { \
-            u32 wv[4][8]; \
+        if (active) { \
             _Pragma("unroll") \
-            for (u32 w_ = 0u; w_ < 8u; w_++) { \
-                u32x4 t_ = *(const u32x4*)&ws[half_][w_ * 68u + tx * 4u]; \
-                wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
-            } \
-            _Pragma("unroll") \
-            for (u32 j = 0u; j < 2u; j++) { \
-                const u32* xp = &xs[half_][(ty * 2u + j) * 9u]; \
-                float dx = xsd[half_][ty * 2u + j]; \
+            for (u32 half_ = 0u; half_ < 2u; half_++) { \
+                u32 wv[4][8]; \
                 _Pragma("unroll") \
-                for (u32 i = 0u; i < 4u; i++) { \
-                    const u32* wp = wv[i]; \
-                    i32 s0 = sdot4_zero(wp[0], xp[0]); \
-                    s0 = sdot4(wp[1], xp[1], s0); s0 = sdot4(wp[2], xp[2], s0); s0 = sdot4(wp[3], xp[3], s0); \
-                    i32 s1 = sdot4_zero(wp[4], xp[4]); \
-                    s1 = sdot4(wp[5], xp[5], s1); s1 = sdot4(wp[6], xp[6], s1); s1 = sdot4(wp[7], xp[7], s1); \
-                    float d0 = wsd[half_][tx * 4u + i], d1 = wsd[half_][64u + tx * 4u + i]; \
-                    acc[j][i] = __fmaf_rn(dx, __fmaf_rn(d0, (float)s0, d1 * (float)s1), acc[j][i]); \
+                for (u32 w_ = 0u; w_ < 8u; w_++) { \
+                    u32x4 t_ = *(const u32x4*)&ws[half_][w_ * 68u + tx * 4u]; \
+                    wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
+                } \
+                _Pragma("unroll") \
+                for (u32 j = 0u; j < 2u; j++) { \
+                    const u32* xp = &xs[half_][(ty * 2u + j) * 9u]; \
+                    float dx = xsd[half_][ty * 2u + j]; \
+                    _Pragma("unroll") \
+                    for (u32 i = 0u; i < 4u; i++) { \
+                        const u32* wp = wv[i]; \
+                        i32 s0 = sdot4_zero(wp[0], xp[0]); \
+                        s0 = sdot4(wp[1], xp[1], s0); s0 = sdot4(wp[2], xp[2], s0); s0 = sdot4(wp[3], xp[3], s0); \
+                        i32 s1 = sdot4_zero(wp[4], xp[4]); \
+                        s1 = sdot4(wp[5], xp[5], s1); s1 = sdot4(wp[6], xp[6], s1); s1 = sdot4(wp[7], xp[7], s1); \
+                        float d0 = wsd[half_][tx * 4u + i], d1 = wsd[half_][64u + tx * 4u + i]; \
+                        acc[j][i] = __fmaf_rn(dx, __fmaf_rn(d0, (float)s0, d1 * (float)s1), acc[j][i]); \
+                    } \
                 } \
             } \
         } \
@@ -1632,7 +1644,7 @@ void NAME( \
     const u8* __restrict__ w, const u32* __restrict__ xq, const f32x4* __restrict__ xsc, \
     float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ list, \
     u32 y_off, u32 k, u32 m, u32 row_bytes, u32 x_div, u64 slice_bytes, \
-    u32 n_groups, u32 cols, u32 use_list, u32 cap \
+    u32 n_groups, u32 cols, u32 use_list, u32 cap, u32 skip_dead \
 ) { \
     __shared__ __align__(16) u32 ws[8 * 68]; /* [k word][row], rows skewed 4 words: 16-byte reads, conflict-free */ \
     __shared__ u32 xs[32 * 9]; \
@@ -1644,6 +1656,7 @@ void NAME( \
     u32 col0 = blockIdx.z * 32u; \
     u32 cnt = (use_list != 0u) ? list[g] : cols; \
     if (col0 >= cnt) return; \
+    u32 ncol = min(cnt - col0, 32u); \
     u32 lid = threadIdx.x; \
     u32 row0 = blockIdx.x * 64u; \
     u32 ld_row = lid >> 2; u32 ld_part = lid & 3u; \
@@ -1655,6 +1668,7 @@ void NAME( \
     u32 entry_ld = (use_list != 0u) ? list[n_groups + g * cap + c_clamped] : (c_clamped * n_groups + g); \
     u32 xblk0 = (entry_ld / x_div) * kblocks; \
     u32 tx = lid & 15u; u32 ty = lid >> 4; \
+    bool active = (skip_dead == 0u) || ((ty * 2u) < ncol); \
     float acc[2][4]; \
     _Pragma("unroll") \
     for (u32 j = 0u; j < 2u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
@@ -1667,24 +1681,26 @@ void NAME( \
         xs[x_col * 9u + x_word] = xq[(xblk0 + kb) * 8u + x_word]; \
         if (x_word == 0u) { f32x4 sc = xsc[xblk0 + kb]; xsd[x_col] = sc.x; xsm[x_col] = -(sc.y + sc.z); } \
         lds_barrier(); \
-        u32 wv[4][8]; \
-        _Pragma("unroll") \
-        for (u32 w_ = 0u; w_ < 8u; w_++) { \
-            u32x4 t_ = *(const u32x4*)&ws[w_ * 68u + tx * 4u]; \
-            wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
-        } \
-        _Pragma("unroll") \
-        for (u32 j = 0u; j < 2u; j++) { \
-            const u32* xp = &xs[(ty * 2u + j) * 9u]; \
-            float dx = xsd[ty * 2u + j], sx = xsm[ty * 2u + j]; \
+        if (active) { \
+            u32 wv[4][8]; \
             _Pragma("unroll") \
-            for (u32 i = 0u; i < 4u; i++) { \
-                const u32* wp = wv[i]; \
-                i32 s = sdot4_zero(wp[0], xp[0]); \
-                s = sdot4(wp[1], xp[1], s); s = sdot4(wp[2], xp[2], s); s = sdot4(wp[3], xp[3], s); \
-                s = sdot4(wp[4], xp[4], s); s = sdot4(wp[5], xp[5], s); s = sdot4(wp[6], xp[6], s); \
-                s = sdot4(wp[7], xp[7], s); \
-                acc[j][i] = __fmaf_rn(wsd[tx * 4u + i] * dx, (float)s, __fmaf_rn(wsm[tx * 4u + i], sx, acc[j][i])); \
+            for (u32 w_ = 0u; w_ < 8u; w_++) { \
+                u32x4 t_ = *(const u32x4*)&ws[w_ * 68u + tx * 4u]; \
+                wv[0][w_] = t_.x; wv[1][w_] = t_.y; wv[2][w_] = t_.z; wv[3][w_] = t_.w; \
+            } \
+            _Pragma("unroll") \
+            for (u32 j = 0u; j < 2u; j++) { \
+                const u32* xp = &xs[(ty * 2u + j) * 9u]; \
+                float dx = xsd[ty * 2u + j], sx = xsm[ty * 2u + j]; \
+                _Pragma("unroll") \
+                for (u32 i = 0u; i < 4u; i++) { \
+                    const u32* wp = wv[i]; \
+                    i32 s = sdot4_zero(wp[0], xp[0]); \
+                    s = sdot4(wp[1], xp[1], s); s = sdot4(wp[2], xp[2], s); s = sdot4(wp[3], xp[3], s); \
+                    s = sdot4(wp[4], xp[4], s); s = sdot4(wp[5], xp[5], s); s = sdot4(wp[6], xp[6], s); \
+                    s = sdot4(wp[7], xp[7], s); \
+                    acc[j][i] = __fmaf_rn(wsd[tx * 4u + i] * dx, (float)s, __fmaf_rn(wsm[tx * 4u + i], sx, acc[j][i])); \
+                } \
             } \
         } \
         lds_barrier(); \
@@ -5807,6 +5823,8 @@ impl HipMoeOps {
     /// Fast tiled int8-dot (`sdot4`) grouped matmul for quantized MoE/MLA projections when
     /// `x_stride == k` and `xq`/`xsc` are pre-quantized via `HipKernels::quant_q8`.
     /// Returns `Ok(true)` if dispatched, `Ok(false)` if format should fall back to `qmm_grouped`.
+    /// Threads whose columns are all past the group's count skip the dot products; the result is
+    /// bit-identical. `OCAK_HIP_QMMG_GATE=0` restores computing the full 32-column tile (A/B only).
     pub fn qmm_grouped_q8(
         &self,
         stream: &HipStream,
@@ -5856,7 +5874,11 @@ impl HipMoeOps {
         let mut cl = cols;
         let mut ul = list.is_some() as u32;
         let mut cp = cols;
-        let mut params: [*mut c_void; 16] = [
+        let mut sd = match std::env::var("OCAK_HIP_QMMG_GATE") {
+            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => 0u32,
+            _ => 1u32,
+        };
+        let mut params: [*mut c_void; 17] = [
             &mut wp as *mut _ as *mut c_void,
             &mut xqp as *mut _ as *mut c_void,
             &mut xsp as *mut _ as *mut c_void,
@@ -5873,6 +5895,7 @@ impl HipMoeOps {
             &mut cl as *mut _ as *mut c_void,
             &mut ul as *mut _ as *mut c_void,
             &mut cp as *mut _ as *mut c_void,
+            &mut sd as *mut _ as *mut c_void,
         ];
         unsafe { func.launch(stream, (m.div_ceil(64), n_groups, cols.div_ceil(32)), (256, 1, 1), 0, &mut params) }?;
         Ok(true)
