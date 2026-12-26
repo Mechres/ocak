@@ -213,16 +213,10 @@ pub(crate) fn use_qmm_tn16(rdna3_plus: bool) -> bool {
     rdna3_plus
 }
 
-/// Whether the GPU is AMD's RDNA3 or later, by its name.
-pub(crate) fn is_rdna3_plus(vendor_id: u32, device_name: &str) -> bool {
-    let up = device_name.to_ascii_uppercase();
-    let named = [
-        "RX 7", "RX 8", "RX 9", "W7", "W8", "W9", "RADEON 7", "RADEON 8", "780M", "760M", "880M", "890M", "8050S", "8060S", "GFX11",
-        "GFX12",
-    ]
-    .iter()
-    .any(|p| up.contains(p));
-    vendor_id == 0x1002 && named
+/// Whether the GPU is AMD's RDNA3 or later, the first with an int8 dot product of mixed signedness. The name does not
+/// tell: "AMD Radeon AI PRO R9700" is RDNA4, "AMD Radeon Graphics" can be anything.
+pub(crate) fn is_rdna3_plus(vendor_id: u32, mixed_sign_dot: bool) -> bool {
+    vendor_id == 0x1002 && mixed_sign_dot
 }
 
 /// Whether the dense int8 prefill matmuls (`qmmq_*`) run in 32-lane subgroups on a GPU that also has wider ones: AMD
@@ -299,12 +293,10 @@ fn qmmt_default(vendor_id: u32, integrated: bool, any_width: bool) -> u32 {
 mod tests {
     #[test]
     fn dense_matmuls_pinned_before_rdna3() {
-        let pin = |vendor, name| super::pin_dense_matmuls(vendor, super::is_rdna3_plus(vendor, name));
-        assert!(pin(0x1002, "AMD Radeon RX 6700 XT (RADV NAVI22)"));
-        assert!(pin(0x1002, "AMD Radeon RX 5700 (RADV NAVI10)"));
-        assert!(!pin(0x1002, "AMD Radeon RX 7600 (RADV NAVI33)"));
-        assert!(!pin(0x1002, "AMD Radeon Graphics (RADV GFX1102)"));
-        assert!(!pin(0x10de, "NVIDIA GeForce RTX 4090"));
+        let pin = |vendor, mixed_sign_dot| super::pin_dense_matmuls(vendor, super::is_rdna3_plus(vendor, mixed_sign_dot));
+        assert!(pin(0x1002, false));
+        assert!(!pin(0x1002, true));
+        assert!(!pin(0x10de, true));
     }
 
     #[test]

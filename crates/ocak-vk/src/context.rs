@@ -595,13 +595,16 @@ impl VkContext {
                 instance.get_physical_device_properties2(phys, &mut props2);
                 p12.driver_id == vk::DriverId::MESA_RADV
             };
-            let int8_dot = {
+            let (int8_dot, mixed_sign_dot) = {
                 let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
                 instance.get_physical_device_properties2(phys, &mut props2);
-                p13.integer_dot_product4x8_bit_packed_signed_accelerated != 0
+                (
+                    p13.integer_dot_product4x8_bit_packed_signed_accelerated != 0,
+                    p13.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated != 0,
+                )
             };
-            let rdna3_plus = crate::select::is_rdna3_plus(vendor_id, &device_name);
+            let rdna3_plus = crate::select::is_rdna3_plus(vendor_id, mixed_sign_dot);
             let use_tn16 = crate::select::use_qmm_tn16(rdna3_plus);
             let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
             let row_tiles = crate::select::row_tiles(vendor_id, int8_dot);
