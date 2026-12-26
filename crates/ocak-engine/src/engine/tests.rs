@@ -1,0 +1,1509 @@
+use super::{
+    copy_slot_to_host, evaluated_history, fit_prompt_tokens, parked_lru_index, slot_park_match, vacant_park_id, EngineError, Executor, Out,
+    ParkedSeq,
+};
+
+fn draft_slot() -> super::ActiveSlot {
+    super::ActiveSlot {
+        max_tokens: 32,
+        stopf: super::StopFilter::new(&["END".into()]),
+        tokens: vec![1],
+        eval_len: 1,
+        pages: vec![],
+        pager_epoch: 0,
+        logits: vec![],
+        sampler: super::Sampler::new(Default::default()),
+        detok: super::IncrementalDetokenizer::new(),
+        json_g: None,
+        think_gov: None,
+        gen_tokens: vec![],
+        full_text: String::new(),
+        finish: super::FinishReason::Length,
+        prompt_len: 1,
+        cache_n: 0,
+        prefill_eval_n: 1,
+        prompt_ms: 0.0,
+        t_dec: std::time::Instant::now(),
+        done: false,
+        rec_slot: Some(0),
+        swa_lease: None,
+        swa_written: 0,
+        park_snap: None,
+        lp_k: None,
+        logprobs: vec![],
+        rope_delta: 0,
+        cache_keys: vec![],
+        mtp_ok: true,
+        mtp_paused: false,
+        solo_mtp_pos: None,
+        mtp_h: vec![1.0],
+        mtp_pos: 7,
+        mtp_ema: 0.8,
+        mtp_step: 0,
+        forced_tok: None,
+        mtp_drafted: 0,
+        mtp_accepted: 0,
+    }
+}
+
+#[test]
+fn slot_mtp_eog_flushes_partial_stop_once() {
+    let mut s = draft_slot();
+    let (piece, stopped) = s.stopf.push("hello EN");
+    assert!(!stopped);
+    s.full_text.push_str(&piece);
+    let mut streamed = piece;
+    s.finish_eog(2, &mut |i, t, p| {
+        assert_eq!((i, t, p), (2, 0, "EN"));
+        streamed.push_str(p);
+        true
+    });
+    assert!(s.done && matches!(s.finish, super::FinishReason::Stop));
+    assert_eq!(streamed, "hello EN");
+    assert_eq!(streamed, s.full_text);
+    assert!(s.drain_tail().is_empty());
+}
+
+#[test]
+fn slot_mtp_never_flushes_matched_stop() {
+    let mut s = draft_slot();
+    assert_eq!(s.stopf.push("EN"), (String::new(), false));
+    assert_eq!(s.stopf.push("Dhidden"), (String::new(), true));
+    s.finish_eog(0, &mut |_, _, _| panic!("leaked a stop sequence"));
+    assert!(s.full_text.is_empty());
+}
+
+#[test]
+fn slot_mtp_interleaving_pauses_only_live_drafters() {
+    let mut slots = [draft_slot(), draft_slot()];
+    super::invalidate_interleaved(&mut slots, &[0], false);
+    assert!(slots[0].mtp_ok);
+    super::invalidate_interleaved(&mut slots, &[0], true);
+    assert!(!slots[0].mtp_ok && slots[0].mtp_paused && slots[0].mtp_h.is_empty());
+    assert!(slots[1].mtp_ok);
+    super::invalidate_interleaved(&mut slots, &[0, 1], false);
+    super::invalidate_interleaved(&mut slots, &[1], false);
+    assert!(slots.iter().all(|s| !s.mtp_ok && s.mtp_paused && s.mtp_h.is_empty()));
+    slots[0].disable_drafter();
+    assert!(!slots[0].mtp_paused && slots[0].mtp_pos == 0);
+}
+
+#[test]
+fn slot_history_never_includes_an_unevaluated_tail() {
+    let tokens = [1, 2, 3, 4];
+    assert_eq!(evaluated_history(&tokens, 3, 3), Some(&tokens[..3]));
+    assert_eq!(evaluated_history(&tokens, 4, 3), Some(&tokens[..]));
+    assert_eq!(evaluated_history(&tokens, 3, 4), None);
+    assert_eq!(evaluated_history(&tokens, 0, 0), None);
+    assert_eq!(evaluated_history(&tokens, 5, 0), None);
+}
+
+#[test]
+fn slot_parking_restores_working_state_on_success_refusal_and_error() {
+    struct Swaps {
+        work: usize,
+        slot: usize,
+        result: Option<bool>,
+    }
+    impl Executor for Swaps {
+        fn name(&self) -> String {
+            "test".into()
+        }
+        fn forward(&mut self, _: u32, _: usize, _: &[u32], _: Out) -> Result<(), EngineError> {
+            unreachable!()
+        }
+        fn logits(&self) -> &[f32] {
+            &[]
+        }
+        fn hidden(&self) -> &[f32] {
+            &[]
+        }
+        fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+            assert_eq!(id, 7);
+            std::mem::swap(&mut self.work, &mut self.slot);
+            Ok(())
+        }
+        fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+            self.slot_state_load(id)
+        }
+        fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
+            assert_eq!((id, len, self.work), (2, 4096, 4096));
+            self.result.ok_or_else(|| EngineError::Backend("copy failed".into()))
+        }
+    }
+    for result in [Some(true), Some(false), None] {
+        let mut exec = Swaps {
+            work: 16,
+            slot: 4096,
+            result,
+        };
+        assert_eq!(copy_slot_to_host(&mut exec, 7, 2, 4096).ok(), result);
+        assert_eq!((exec.work, exec.slot), (16, 4096));
+    }
+}
+
+#[test]
+fn slot_parking_recycles_indices_without_overwriting_solo() {
+    let mut entries = vec![parked(0, &[1], 1, false), parked(2, &[2], 2, true)];
+    assert_eq!(vacant_park_id(&entries), 1);
+    entries.push(parked(1, &[3], 3, true));
+    assert_eq!(vacant_park_id(&entries), 3);
+    assert_eq!(vacant_park_id(&[]), 0);
+}
+
+fn parked(id: usize, tokens: &[u32], used: u64, slot: bool) -> ParkedSeq {
+    ParkedSeq {
+        id,
+        len: tokens.len(),
+        tokens: tokens.to_vec(),
+        snap: None,
+        used,
+        slot,
+    }
+}
+
+#[test]
+fn slot_prefix_matches_longest_exact_history_only() {
+    let parked = vec![
+        parked(1, &[1, 2, 3], 1, true),
+        parked(2, &[1, 2, 3, 4, 5], 2, true),
+        parked(3, &[1, 9], 3, true),
+        parked(4, &[1, 2, 3, 4, 5], 4, false),
+    ];
+    assert_eq!(slot_park_match(&parked, &[1, 2, 3, 4, 5, 6]), Some((5, 1)));
+    assert_eq!(slot_park_match(&parked, &[1, 2, 3, 9]), Some((3, 0)));
+    assert_eq!(slot_park_match(&parked, &[1, 2, 9]), None);
+    assert_eq!(slot_park_match(&parked, &[9, 1, 2]), None);
+    // The final input token is left to the forward pass, so an exact full-length match is not reusable.
+    assert_eq!(slot_park_match(&parked, &[1, 2, 3, 4, 5]), Some((3, 0)));
+}
+
+#[test]
+fn slot_prefix_ignores_solo_parked_entries() {
+    let parked = vec![parked(7, &[10, 11, 12, 13], 1, false)];
+    assert_eq!(slot_park_match(&parked, &[10, 11, 12, 13, 14]), None);
+}
+
+#[test]
+fn parked_lru_is_shared_and_oldest_first() {
+    let parked = vec![parked(1, &[1], 9, false), parked(2, &[2], 3, true), parked(3, &[3], 5, true)];
+    assert_eq!(parked_lru_index(&parked), Some(1));
+    assert_eq!(parked_lru_index(&parked[1..]), Some(0));
+}
+
+/// Per-layer KV sizing leaves uniform models exactly as they were and shrinks Gemma 4 (skipped without the models).
+#[test]
+fn per_layer_kv_page_bytes() {
+    use super::kv_page_bytes;
+    let home = std::env::var("HOME").unwrap_or_default();
+    for (file, shrinks) in [("Qwen3-4B-Q4_K_M.gguf", false), ("gemma-4-12b-it-Q4_K_M.gguf", true)] {
+        let path = std::path::PathBuf::from(&home).join("models").join(file);
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            continue;
+        }
+        let g = ocak_gguf::GgufFile::open(&path).unwrap();
+        let cfg = crate::config::ModelConfig::from_gguf(&g).unwrap();
+        for q8 in [true, false] {
+            let (uniform, exact) = (kv_page_bytes(&cfg, q8, 18, false), kv_page_bytes(&cfg, q8, 18, true));
+            if shrinks {
+                // 40 sliding-window layers of 8 x 256 and 8 global ones of 1 x 512, against 48 x (8 x 512).
+                assert!(exact * 2 < uniform, "{file} q8={q8}: {exact} vs {uniform}");
+            } else {
+                assert_eq!(exact, uniform, "{file} q8={q8}");
+            }
+        }
+    }
+}
+
+#[test]
+fn vulkan_kv_cap_keeps_buffers_under_4_gib() {
+    use super::{cap_kv_pages_for_vulkan, PAGE_TOKENS, VK_MAX_KV_BYTES};
+    // Qwen3-4B Q8 KV: 1,327,104 bytes per 16-token page. A 32k context with twice-the-context pages is
+    // 5 GiB and must be cut down to what fits; one full context (2048 pages) still fits.
+    let pb = 1_327_104u64;
+    let (pages, ctx) = cap_kv_pages_for_vulkan(4096, 32768, pb);
+    assert_eq!(ctx, 32768);
+    assert!(pages as u64 * pb <= VK_MAX_KV_BYTES && pages >= 32768 / PAGE_TOKENS + 16, "{pages}");
+    // Below the limit nothing changes.
+    assert_eq!(cap_kv_pages_for_vulkan(2048, 16384, pb), (2048, 16384));
+    // A model whose pages are so large that one 32k context cannot fit gets a shorter context.
+    let big = 8 * 1024 * 1024u64; // 8 MiB per page
+    let (pages, ctx) = cap_kv_pages_for_vulkan(4096, 32768, big);
+    assert!((2048..32768).contains(&ctx), "{ctx}");
+    assert!(
+        pages as u64 * big <= VK_MAX_KV_BYTES || pages <= ctx / PAGE_TOKENS + 16,
+        "{pages} {ctx}"
+    );
+}
+
+#[test]
+fn fit_prompt_keeps_head_and_tail() {
+    let toks: Vec<u32> = (0..100).collect();
+    let (kept, dropped) = fit_prompt_tokens(&toks, 21, 1);
+    assert_eq!(dropped, 80);
+    assert_eq!(kept.len(), 20);
+    assert_eq!(&kept[..5], &[0, 1, 2, 3, 4]);
+    assert_eq!(&kept[5..], (85..100).collect::<Vec<_>>().as_slice());
+}
+
+#[test]
+fn fit_prompt_leaves_short_prompts_alone() {
+    let toks: Vec<u32> = (0..10).collect();
+    assert_eq!(fit_prompt_tokens(&toks, 2048, 512), (toks, 0));
+}
+
+#[test]
+fn fit_prompt_reserves_output_room_when_trimming() {
+    let toks: Vec<u32> = (0..100).collect();
+    let (kept, dropped) = fit_prompt_tokens(&toks, 64, super::trim_reserve(usize::MAX, 64));
+    assert_eq!(kept.len(), 64 - 8);
+    assert_eq!(dropped, 100 - 56);
+    assert_eq!(*kept.last().unwrap(), 99);
+}
+
+#[test]
+#[ignore = "needs a ChatML model via OCAK_TEST_MODEL"]
+fn smart_trim_keeps_system_and_last_turn() {
+    use super::{BackendKind, EngineOptions, NativeEngine};
+    let path = std::env::var("OCAK_TEST_MODEL").expect("set OCAK_TEST_MODEL");
+    let eng = NativeEngine::load(
+        &path,
+        EngineOptions {
+            backend: BackendKind::CpuAvx2,
+            max_ctx: 64,
+            kv_pages: 64,
+        },
+    )
+    .unwrap();
+    let prompt = format!(
+        "<|im_start|>system\nSYS<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n\
+         <|im_start|>assistant\nOK<|im_end|>\n<|im_start|>user\nLAST<|im_end|>\n<|im_start|>assistant\n",
+        "filler ".repeat(300)
+    );
+    let ids = eng.tokenizer.encode(&prompt, true, true);
+    let (kept, _) = eng.fit_prompt_tokens_smart(&ids, 1, eng.max_ctx);
+    let text = eng.tokenizer.decode(&kept);
+    assert!(kept.len() <= 63, "kept {} tokens", kept.len());
+    assert!(text.contains("SYS"), "system message lost: {text}");
+    assert!(text.contains("LAST"), "last user turn lost: {text}");
+    assert!(!text.contains("filler"), "middle turn not dropped: {text}");
+}
+
+/// Phi-3 stores fused QKV and gate/up tensors: the loader must expose them as llama-style row views,
+/// publish the short LongRoPE factors as `rope_freqs.weight` (long ones for large contexts), and the
+/// config must carry the attention factor. Skips when the model is not present.
+#[test]
+fn phi3_fused_tensors_become_llama_views() {
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let path = std::path::Path::new(&home).join("models-sweep/Phi-3.5-mini-instruct-Q4_K_M.gguf");
+    let Ok(mut g) = ocak_gguf::GgufFile::open(&path) else { return };
+    let cfg = crate::config::ModelConfig::from_gguf(&g).unwrap();
+    for (name, rows) in [
+        ("attn_q", 3072),
+        ("attn_k", 3072),
+        ("attn_v", 3072),
+        ("ffn_gate", 8192),
+        ("ffn_up", 8192),
+    ] {
+        let t = g
+            .tensor(&format!("blk.0.{name}.weight"))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!((t.ne[0], t.ne[1]), (3072, rows), "{name}");
+    }
+    assert!(g.tensor("blk.0.attn_qkv.weight").is_none());
+    assert!((cfg.rope_mscale - 1.19).abs() < 0.01, "mscale {}", cfg.rope_mscale);
+    let table = cfg.rope_factor_table(&g).unwrap();
+    assert_eq!(table.len(), cfg.n_rot / 2 + 1);
+    assert_eq!(*table.last().unwrap(), cfg.rope_mscale);
+    let short = table[0];
+    g.select_longrope();
+    let long = cfg.rope_factor_table(&g).unwrap()[0];
+    assert_ne!(short, long, "long and short LongRoPE factors should differ");
+}
+
+/// OLMo 2 (no pre-norms, whole-vector QK-norm, post-norms) and Gemma 2 (attention/final soft-caps,
+/// alternating local/global layers) configs. Skips when the models are not present.
+#[test]
+fn olmo2_and_gemma2_configs() {
+    use crate::config::{LayerKind, ModelConfig};
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let dir = std::path::Path::new(&home).join("models-sweep");
+    if let Ok(g) = ocak_gguf::GgufFile::open(dir.join("OLMo-2-0425-1B-Instruct-Q4_K_M.gguf")) {
+        let c = ModelConfig::from_gguf(&g).unwrap();
+        assert!(!c.pre_norms && c.has_post_norms);
+        assert!(matches!(c.layer_kinds[0], LayerKind::FullAttn { qk_norm: true, .. }));
+        assert_eq!(c.attn_softcap, 0.0);
+    }
+    if let Ok(g) = ocak_gguf::GgufFile::open(dir.join("gemma-2-2b-it-Q4_K_M.gguf")) {
+        let c = ModelConfig::from_gguf(&g).unwrap();
+        assert!(c.pre_norms && c.has_post_norms && c.act_gelu);
+        assert_eq!((c.attn_softcap, c.logit_softcap), (50.0, 30.0));
+        let sw: Vec<usize> = c
+            .layer_kinds
+            .iter()
+            .map(|k| match k {
+                LayerKind::FullAttn { sliding_window, .. } => *sliding_window,
+                _ => usize::MAX,
+            })
+            .collect();
+        assert_eq!(&sw[..4], &[4096, 0, 4096, 0], "local layers come first");
+        assert!(matches!(c.layer_kinds[0], LayerKind::FullAttn { qk_norm: false, .. }));
+    }
+}
+
+/// Disk prefix cache: pages saved by `clear_kv` and restored by a fresh engine must give the
+/// same result as an in-memory prefix hit. Skips when the model is not present.
+#[test]
+fn disk_kv_cache_restores_like_memory_hit() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_MODEL").unwrap_or_else(|_| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf"));
+    if !std::path::Path::new(&model).exists() {
+        eprintln!("skipping: {model} not found");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ocak-diskkv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = dir.join("kv.json");
+    let opts = EngineOptions {
+        backend: BackendKind::Vulkan,
+        max_ctx: 1024,
+        kv_pages: 128,
+    };
+    let req = GenRequest {
+        prompt: ("The quick brown fox jumps over the lazy dog. ".repeat(12) + "Count from one to ten:").into(),
+        parse_special: false,
+        max_tokens: 24,
+        sampler: SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    let (mem_text, mem_cache_n) = {
+        let mut a = NativeEngine::load(&model, opts.clone()).unwrap();
+        a.set_kv_cache_file(Some(cache.clone()));
+        a.generate(&req, |_, _| true).unwrap();
+        let r = a.generate(&req, |_, _| true).unwrap();
+        assert!(r.timings.cache_n >= 64, "in-memory prefix hit expected, got {}", r.timings.cache_n);
+        a.clear_kv();
+        (r.text, r.timings.cache_n)
+    };
+    let mut b = NativeEngine::load(&model, opts).unwrap();
+    b.set_kv_cache_file(Some(cache.clone()));
+    let r = b.generate(&req, |_, _| true).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(r.timings.cache_n, mem_cache_n, "restored prefix length");
+    assert_eq!(r.text, mem_text);
+}
+
+/// Hybrid prefix reuse: a second prompt that extends the first resumes from a recurrent-state
+/// snapshot and must produce exactly the text a full prefill gives. Skips without the model.
+#[test]
+fn hybrid_prefix_reuse_matches_full_prefill() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+    if !std::path::Path::new(&model).exists() {
+        eprintln!("skipping: {model} not found");
+        return;
+    }
+    let opts = EngineOptions {
+        backend: if std::env::var("OCAK_TEST_HIP").is_ok() {
+            BackendKind::Hip
+        } else {
+            BackendKind::Vulkan
+        },
+        max_ctx: 2048,
+        kv_pages: 160,
+    };
+    let mk = |prompt: String| GenRequest {
+        prompt: prompt.into(),
+        parse_special: false,
+        max_tokens: 24,
+        sampler: SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    let base = "The quick brown fox jumps over the lazy dog. ".repeat(40);
+    let first = mk(base.clone() + "Count from one to ten:");
+    let second = mk(base + "Count from one to ten: one two three. Now continue counting:");
+    let mut a = NativeEngine::load(&model, opts.clone()).unwrap();
+    a.set_rec_snap_min(0);
+    assert!(a.rec_ok, "recurrent snapshots should be enabled for a hybrid model");
+    a.generate(&first, |_, _| true).unwrap();
+    let reused = a.generate(&second, |_, _| true).unwrap();
+    assert!(
+        reused.timings.cache_n >= 256,
+        "expected a snapshot hit, got cache_n={}",
+        reused.timings.cache_n
+    );
+    let mut b = NativeEngine::load(&model, opts).unwrap();
+    // Same prefill segmentation as the resumed run, so both end with identical small-batch kernels.
+    b.set_rec_snap_min(0);
+    let full = b.generate(&second, |_, _| true).unwrap();
+    assert_eq!(full.timings.cache_n, 0);
+    assert_eq!(reused.text, full.text, "resumed generation differs from full prefill");
+}
+
+/// Qwen4: a follow-up turn that extends the whole previous sequence resumes the live linear state in place. Its
+/// first-token log-probs must match the run without MTP and prompt lookup, also when turn 1 ended on an accepted MTP
+/// draft of the end-of-turn token (the verify ran it, so the state has to be rolled back; without the rollback the
+/// token is fed twice). Text equality is no oracle here: Qwen4's verify matches decoding only to ~1e-3, so greedy
+/// text can flip at near-ties. An embeddings call between the turns overwrites the state and the position-indexed
+/// KV, so the follow-up must not resume. Needs OCAK_QWEN4_TEST_MODEL (with its mtp-*.gguf sibling) and a GPU.
+#[test]
+#[ignore = "needs OCAK_QWEN4_TEST_MODEL and a GPU"]
+fn qwen4_follow_up_turn_resumes_like_plain_decoding() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let Ok(model) = std::env::var("OCAK_QWEN4_TEST_MODEL") else {
+        eprintln!("skipping: OCAK_QWEN4_TEST_MODEL not set");
+        return;
+    };
+    let opts = EngineOptions {
+        backend: BackendKind::Vulkan,
+        max_ctx: 2048,
+        kv_pages: 160,
+    };
+    let mk = |prompt: String, max_tokens: usize| GenRequest {
+        prompt: prompt.into(),
+        parse_special: true,
+        max_tokens,
+        sampler: SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    let turn = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    let follow = |p1: &str, r1: &str| format!("{p1}{r1}<|im_end|>\n{}", turn("Now say that in French."));
+    let questions = [
+        "Reply with one word: what colour is the sky on a clear day?",
+        "What is 2 + 2? Answer with the number only.",
+        "Name the capital of France in one word.",
+        "Say hello.",
+        "What is the opposite of cold? One word.",
+    ];
+    // Per question: (turn 1, turn 2's cache hit, turn 2's first-token top log-probs). Turn 2 asks for log-probs,
+    // which turns speculation off for it, so only turn 1's handling of the state differs between the runs.
+    let run = |e: &mut NativeEngine| -> Vec<(String, usize, Vec<(u32, f32)>)> {
+        let mut out = Vec::new();
+        for q in &questions {
+            e.clear_kv();
+            let p1 = turn(q);
+            let r1 = e.generate(&mk(p1.clone(), 48), |_, _| true).unwrap();
+            assert_eq!(
+                r1.finish_reason,
+                super::FinishReason::Stop,
+                "turn 1 should end on its own: {:?}",
+                r1.text
+            );
+            let mut req = mk(follow(&p1, &r1.text), 1);
+            req.logprobs = Some(8);
+            let r2 = e.generate(&req, |_, _| true).unwrap();
+            let top = r2.logprobs[0].top.iter().map(|(t, _, l)| (*t, *l)).collect();
+            out.push((r1.text, r2.timings.cache_n, top));
+        }
+        out
+    };
+    // int8 decode activations make one-token decoding and the batched verify / prefill paths round differently,
+    // and Qwen4's routing amplifies that (~0.6 nat on these prompts); with f32 activations all paths agree to
+    // ~0.06 nat, so a token fed twice stands out. Override via the atomic guard rather than OCAK_QMV_INT8 so
+    // earlier GPU tests in the same process do not freeze the OnceLock, and restore on drop.
+    #[cfg(feature = "vulkan")]
+    let _qmv_f32 = ocak_vk::override_qmv_int8(false);
+    let mut e = NativeEngine::load(&model, opts).unwrap();
+    assert!(e.native_mtp, "the test needs the MTP head next to the model");
+    let with_mtp = run(&mut e);
+    let rollbacks = e.verify_stop_rollbacks;
+
+    // An embeddings call between the turns: the follow-up starts over instead of resuming on its state.
+    e.clear_kv();
+    let p1 = turn(questions[0]);
+    let r1 = e.generate(&mk(p1.clone(), 48), |_, _| true).unwrap();
+    e.embed_text("Completely unrelated text about mountains, rivers and the weather in spring.")
+        .unwrap();
+    let r2 = e.generate(&mk(follow(&p1, &r1.text), 4), |_, _| true).unwrap();
+    assert_eq!(r2.timings.cache_n, 0, "resumed on the state an embeddings call overwrote");
+
+    e.native_mtp = false;
+    e.prompt_lookup = false;
+    let plain = run(&mut e);
+    eprintln!("rollbacks after a verified stop: {rollbacks}");
+    let mut worst = 0f32;
+    for ((m1, mc, mt), (p1, pc, pt)) in with_mtp.iter().zip(&plain) {
+        assert_eq!(m1, p1, "turn 1 differs with MTP on");
+        assert!(*mc > 0 && mc == pc, "follow-up should resume in place in both runs ({mc} vs {pc})");
+        // Largest log-prob gap over the plain run's two most likely tokens (a token missing from the MTP run's
+        // list counts with that list's smallest log-prob). The tail of the list is noisier than the head.
+        let floor = mt.last().map_or(f32::NEG_INFINITY, |x| x.1);
+        let d = pt
+            .iter()
+            .take(2)
+            .map(|(t, l)| (mt.iter().find(|x| x.0 == *t).map_or(floor, |x| x.1) - l).abs())
+            .fold(0f32, f32::max);
+        eprintln!(
+            "{m1:?} (cache_n {mc}): max |d logprob| {d:.4}; top {:?} vs {:?}",
+            &mt[..2],
+            &pt[..2]
+        );
+        worst = worst.max(d);
+    }
+    eprintln!("largest first-token log-prob gap: {worst:.4}");
+    assert!(worst < 0.3, "a resumed follow-up after an MTP turn is off by {worst:.3} nat");
+    assert!(
+        rollbacks > 0,
+        "no reply ended on an accepted MTP draft: the rollback path was not exercised"
+    );
+}
+
+/// Prompt-lookup speculation is lossless: greedy output equals plain decoding, and on text
+/// that repeats the prompt it accepts drafts. Skips without the model.
+#[test]
+fn prompt_lookup_matches_plain_decoding() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_LOOKUP_MODEL").unwrap_or_else(|_| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf"));
+    if !std::path::Path::new(&model).exists() {
+        eprintln!("skipping: {model} not found");
+        return;
+    }
+    let backend = if std::env::var("OCAK_TEST_HIP").is_ok() {
+        BackendKind::Hip
+    } else {
+        BackendKind::Vulkan
+    };
+    let opts = EngineOptions {
+        backend,
+        max_ctx: 2048,
+        kv_pages: 160,
+    };
+    let req = GenRequest {
+        prompt: "Repeat this list exactly: alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa.\nalpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa.\nalpha, beta, gamma, delta, epsilon, zeta, eta,".into(),
+        parse_special: false,
+        max_tokens: 64,
+        sampler: SamplerParams { temperature: 0.0, ..Default::default() },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    let mut eng = NativeEngine::load(&model, opts).unwrap();
+    let with = eng.generate(&req, |_, _| true).unwrap();
+    eng.clear_kv();
+    eng.set_prompt_lookup(false);
+    let without = eng.generate(&req, |_, _| true).unwrap();
+    eprintln!(
+        "lookup {:.1} tok/s (drafted {}, accepted {}), plain {:.1} tok/s",
+        with.timings.predicted_per_second, with.timings.mtp_drafted, with.timings.mtp_accepted, without.timings.predicted_per_second
+    );
+    assert_eq!(with.text, without.text, "lookup changed the output");
+    if eng.exec.max_verify_drafts() > 0 {
+        assert!(with.timings.mtp_drafted > 0, "no lookup drafts were verified");
+        assert!(with.timings.mtp_accepted > 0, "no lookup draft was accepted on repeating text");
+    } else {
+        assert_eq!(with.timings.mtp_drafted, 0);
+    }
+    assert_eq!(without.timings.mtp_drafted, 0);
+}
+
+/// Qwen3 (dense), Gemma 3 and Gemma 4 answer a trivial question on the Vulkan, HIP and CPU executors, and Gemma
+/// keeps working past its sliding window (counting prompt longer than the 1024-token window of the 4B).
+/// Skips the models that are not present.
+/// Draft-model speculation is lossless: greedy and seeded-sampled output equal plain decoding.
+#[test]
+fn draft_model_matches_plain_decoding() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let target = format!("{home}/models/Qwen3-4B-Q4_K_M.gguf");
+    let draft = format!("{home}/models/Qwen3-1.7B-Q4_K_M.gguf");
+    if !std::path::Path::new(&target).exists() || !std::path::Path::new(&draft).exists() {
+        eprintln!("skipping: {target} or {draft} not found");
+        return;
+    }
+    let opts = EngineOptions {
+        backend: BackendKind::Vulkan,
+        max_ctx: 2048,
+        kv_pages: 160,
+    };
+    let mut eng = NativeEngine::load(&target, opts.clone()).unwrap();
+    eng.set_prompt_lookup(false);
+    let mk = |temp: f32| GenRequest {
+        prompt: "Write a short paragraph explaining why the sky is blue.".into(),
+        parse_special: false,
+        max_tokens: 96,
+        sampler: SamplerParams {
+            temperature: temp,
+            seed: 7,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    let plain_greedy = eng.generate(&mk(0.0), |_, _| true).unwrap();
+    eng.clear_kv();
+    let plain_sampled = eng.generate(&mk(0.7), |_, _| true).unwrap();
+    eng.clear_kv();
+    eng.attach_draft_model(&draft, opts).unwrap();
+    let spec_greedy = eng.generate(&mk(0.0), |_, _| true).unwrap();
+    eng.clear_kv();
+    let spec_sampled = eng.generate(&mk(0.7), |_, _| true).unwrap();
+    eprintln!(
+        "draft greedy: drafted {} accepted {}; sampled: drafted {} accepted {}",
+        spec_greedy.timings.mtp_drafted,
+        spec_greedy.timings.mtp_accepted,
+        spec_sampled.timings.mtp_drafted,
+        spec_sampled.timings.mtp_accepted
+    );
+    assert_eq!(plain_greedy.tokens, spec_greedy.tokens, "draft model changed the greedy output");
+    assert_eq!(
+        plain_sampled.tokens, spec_sampled.tokens,
+        "draft model changed the seeded sampled output"
+    );
+    assert!(spec_greedy.timings.mtp_drafted > 0, "no draft tokens were verified");
+    assert!(spec_greedy.timings.mtp_accepted > 0, "no draft token was accepted");
+}
+
+#[test]
+fn qwen3_and_gemma3_basic_generation() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cases = [
+        (
+            "Qwen3-1.7B-Q4_K_M.gguf",
+            "<|im_start|>user\nWhat is the capital of France? Answer in one word.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        ),
+        (
+            "gemma-3-4b-it-Q4_K_M.gguf",
+            "<start_of_turn>user\nWhat is the capital of France? Answer in one word.<end_of_turn>\n<start_of_turn>model\n",
+        ),
+        ("gemma-4-E2B-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
+        ("gemma-4-E4B-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
+        ("gemma-4-12b-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
+        ("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
+        ("gemma-4-31B-it-Q4_K_M.gguf", "<|turn>user\nWhat is the capital of France? Answer in one word.<turn|>\n<|turn>model\n"),
+        (
+            "gemma-3-27b-it-Q4_K_M.gguf",
+            "<start_of_turn>user\nWhat is the capital of France? Answer in one word.<end_of_turn>\n<start_of_turn>model\n",
+        ),
+        (
+            "gemma-3-1b-it-Q4_K_M.gguf",
+            "<start_of_turn>user\nWhat is the capital of France? Answer in one word.<end_of_turn>\n<start_of_turn>model\n",
+        ),
+    ];
+    for (file, prompt) in cases {
+        let path = format!("{home}/models/{file}");
+        if !std::path::Path::new(&path).exists() {
+            eprintln!("skipping {file}: not found");
+            continue;
+        }
+        for backend in [BackendKind::Vulkan, BackendKind::Hip, BackendKind::CpuAvx2] {
+            // The 12B on the CPU runs at ~1 token/s, and the 26B / 31B do not fit in memory next to a second copy
+            // (HIP loads them on Vulkan anyway): Vulkan only.
+            let big = ["12b", "26B", "27b", "31B"].iter().any(|n| file.contains(n));
+            if big && backend != BackendKind::Vulkan {
+                continue;
+            }
+            let Ok(mut eng) = NativeEngine::load(
+                &path,
+                EngineOptions {
+                    backend,
+                    max_ctx: 4096,
+                    kv_pages: 320,
+                },
+            ) else {
+                continue;
+            };
+            let mk = |p: String, n: usize| GenRequest {
+                prompt: p.into(),
+                parse_special: true,
+                max_tokens: n,
+                sampler: SamplerParams {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+                stop: Vec::new(),
+                json_mode: false,
+                json_schema: None,
+                logprobs: None,
+                thinking: None,
+                images: Vec::new(),
+            };
+            let r = eng.generate(&mk(prompt.to_string(), 8), |_, _| true).unwrap();
+            assert!(r.text.contains("Paris"), "{file} on {backend:?}: {:?}", r.text);
+            if file.contains("gemma-3-4b") && backend != BackendKind::CpuAvx2 {
+                let long = format!("Counting: {},", (1..=450).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+                eng.clear_kv();
+                let r = eng.generate(&mk(long, 12), |_, _| true).unwrap();
+                assert!(
+                    r.text.trim_start().starts_with("451, 452"),
+                    "{file} on {backend:?} long: {:?}",
+                    r.text
+                );
+            }
+        }
+    }
+}
+
+/// Qwen3-MoE (experts partly in host memory on a 12 GB card): batched slots and prompt-lookup drafts must give
+/// the greedy text of plain single-sequence decoding. One engine only: the model is large. Skips when absent.
+#[test]
+fn qwen3moe_slots_and_lookup_match_plain() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_MOE_MODEL").unwrap_or_else(|_| format!("{home}/models/Qwen3-30B-A3B-Q4_K_M.gguf"));
+    if !std::path::Path::new(&model).exists() {
+        eprintln!("skipping: {model} not found");
+        return;
+    }
+    let mut eng = NativeEngine::load(
+        &model,
+        EngineOptions {
+            backend: BackendKind::Vulkan,
+            max_ctx: 2048,
+            kv_pages: 192,
+        },
+    )
+    .unwrap();
+    let mk = |p: &str| GenRequest {
+        prompt: p.to_string().into(),
+        parse_special: true,
+        max_tokens: 24,
+        sampler: SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    let chat = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    let prompts = [
+        chat("List the first five prime numbers."),
+        chat("Repeat exactly: alpha beta gamma delta alpha beta gamma delta alpha beta gamma"),
+        chat("What is the capital of Italy? One word."),
+    ];
+    eng.set_prompt_lookup(false);
+    let want: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|p| {
+            eng.clear_kv();
+            eng.generate(&mk(p), |_, _| true).unwrap().tokens
+        })
+        .collect();
+    // Prompt lookup on (verify batches of 2-4 tokens).
+    eng.set_prompt_lookup(true);
+    for (p, w) in prompts.iter().zip(&want) {
+        eng.clear_kv();
+        let got = eng.generate(&mk(p), |_, _| true).unwrap();
+        assert_eq!(&got.tokens, w, "lookup changed the output");
+    }
+    // Three concurrent slots.
+    eng.clear_kv();
+    let mut slots: Vec<_> = prompts.iter().map(|p| eng.open_slot(mk(p)).unwrap()).collect();
+    while !eng.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
+    for (s, w) in slots.into_iter().zip(&want) {
+        assert_eq!(&eng.close_slot(s).tokens, w, "slot differs from solo decoding");
+    }
+}
+
+/// A dense model with part of every FFN on the CPU (`fit::CpuSplit`) must give the text it gives from VRAM: alone,
+/// with prompt-lookup drafts and in slots, where the GPU reads the host-memory part. One model per decode path (Gemma 4
+/// steps through the batched one). Skips absent models.
+#[test]
+fn cpu_split_matches_vram() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::fit::CpuSplit;
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mk = |p: &str| GenRequest {
+        prompt: p.to_string().into(),
+        parse_special: true,
+        max_tokens: 20,
+        sampler: SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    // Continuations without close calls, which the rounding of another kernel could tip over.
+    let prompts = [
+        "Counting: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,",
+        "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta",
+        "Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday, Monday, Tuesday,",
+    ];
+    for (name, split) in [
+        ("Qwen3-1.7B-Q4_K_M.gguf", CpuSplit { host: 2560, pcie: 768 }),
+        ("Qwen3-1.7B-Q4_K_M.gguf", CpuSplit { host: 256, pcie: 0 }),
+        ("gemma-4-E4B-it-Q4_K_M.gguf", CpuSplit { host: 3072, pcie: 1024 }),
+    ] {
+        let model = format!("{home}/models/{name}");
+        if !std::path::Path::new(&model).exists() {
+            eprintln!("skipping: {model} not found");
+            continue;
+        }
+        let load = |split: Option<CpuSplit>| {
+            crate::vk_exec::TEST_CPU_SPLIT.set(split);
+            let e = NativeEngine::load(
+                &model,
+                EngineOptions {
+                    backend: BackendKind::Vulkan,
+                    max_ctx: 2048,
+                    kv_pages: 192,
+                },
+            );
+            crate::vk_exec::TEST_CPU_SPLIT.set(None);
+            e.unwrap()
+        };
+        let solo = |eng: &mut NativeEngine| -> Vec<Vec<u32>> {
+            prompts
+                .iter()
+                .map(|p| {
+                    eng.clear_kv();
+                    eng.generate(&mk(p), |_, _| true).unwrap().tokens
+                })
+                .collect()
+        };
+        let mut eng = load(None);
+        eng.set_prompt_lookup(false);
+        let want = solo(&mut eng);
+        drop(eng);
+        let mut eng = load(Some(split));
+        for lookup in [false, true] {
+            eng.set_prompt_lookup(lookup);
+            assert_eq!(solo(&mut eng), want, "{name} {split:?} lookup={lookup}");
+        }
+        eng.clear_kv();
+        let mut slots: Vec<_> = prompts.iter().map(|p| eng.open_slot(mk(p)).unwrap()).collect();
+        while !eng.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
+        for (s, w) in slots.into_iter().zip(&want) {
+            assert_eq!(&eng.close_slot(s).tokens, w, "{name} {split:?} slot");
+        }
+    }
+}
+
+/// Greedy output with prompt lookup on and off must be identical on a hybrid model with a long
+/// repetitive prompt (rollback of recurrent state after rejected drafts).
+#[test]
+fn prompt_lookup_lossless_on_hybrid_repetitive_prompt() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+    if !std::path::Path::new(&model).exists() {
+        return;
+    }
+    let backend = if std::env::var("OCAK_TEST_HIP").is_ok() {
+        BackendKind::Hip
+    } else {
+        BackendKind::Vulkan
+    };
+    let opts = EngineOptions {
+        backend,
+        max_ctx: 2048,
+        kv_pages: 160,
+    };
+    let base = "The quick brown fox jumps over the lazy dog. ".repeat(40);
+    let req = GenRequest {
+        prompt: (base + "Count from one to ten: one two three. Now continue counting:").into(),
+        parse_special: false,
+        max_tokens: 24,
+        sampler: SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    let mut eng = NativeEngine::load(&model, opts).unwrap();
+    eng.set_prompt_lookup(false);
+    let plain = eng.generate(&req, |_, _| true).unwrap();
+    eng.clear_kv();
+    eng.set_prompt_lookup(true);
+    let spec = eng.generate(&req, |_, _| true).unwrap();
+    eprintln!("drafted {} accepted {}", spec.timings.mtp_drafted, spec.timings.mtp_accepted);
+    assert_eq!(plain.text, spec.text);
+    assert_eq!(plain.tokens, spec.tokens);
+}
+
+/// Hybrid multi-slot decoding: three sequences of different lengths, the third opened while
+/// the others are mid-decode, must each produce the tokens of their solo `generate` run.
+#[test]
+fn hybrid_multi_slot_matches_solo_generate() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+    let prompts = [
+        "Write the first five prime numbers separated by commas:".to_string(),
+        "The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is".to_string(),
+        "Once upon a time ".repeat(30) + "there was a",
+    ];
+    multi_slot_matches_solo(&model, &prompts, 2048, 256);
+}
+
+#[test]
+#[ignore = "requires an exclusive Vulkan GPU and OCAK_QWEN4_TEST_MODEL with MTP"]
+fn qwen4_slot_mtp_matches_plain_and_streams() {
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let model = std::env::var("OCAK_QWEN4_TEST_MODEL").expect("set OCAK_QWEN4_TEST_MODEL");
+    let mut engine = NativeEngine::load(
+        &model,
+        EngineOptions {
+            backend: BackendKind::Vulkan,
+            max_ctx: 4096,
+            kv_pages: 512,
+        },
+    )
+    .unwrap();
+    engine.set_prompt_lookup(false);
+    assert!(engine.native_mtp && super::slot_mtp_enabled());
+    for (temp, cancel) in [(0.0, false), (0.7, false), (0.0, true)] {
+        let mut run = |enabled| {
+            engine.clear_kv();
+            engine.native_mtp = enabled;
+            let req = GenRequest {
+                prompt: "<|im_start|>user\nCount from 1 to 100.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".into(),
+                parse_special: true,
+                max_tokens: 96,
+                sampler: SamplerParams {
+                    temperature: temp,
+                    seed: 1234,
+                    ..Default::default()
+                },
+                stop: Vec::new(),
+                json_mode: false,
+                json_schema: None,
+                logprobs: None,
+                thinking: None,
+                images: Vec::new(),
+            };
+            let mut slot = engine.open_slot(req).unwrap();
+            let mut text = String::new();
+            let mut count = 0;
+            while !slot.done {
+                engine
+                    .step_slots(std::slice::from_mut(&mut slot), |_, _, p| {
+                        text.push_str(p);
+                        count += 1;
+                        !cancel || count < 7
+                    })
+                    .unwrap();
+            }
+            let r = engine.close_slot(slot);
+            assert_eq!(matches!(r.finish_reason, super::FinishReason::Cancelled), cancel);
+            assert_eq!(r.text, text);
+            assert_eq!(r.timings.mtp_drafted > 0, enabled);
+            r.tokens
+        };
+        let reference = run(false);
+        assert_eq!(run(true), reference);
+    }
+}
+
+#[test]
+#[ignore = "requires an exclusive Vulkan GPU and OCAK_QWEN4_TEST_MODEL"]
+fn qwen4_slot_mtp_concurrency_parity() {
+    let model = std::env::var("OCAK_QWEN4_TEST_MODEL").expect("set OCAK_QWEN4_TEST_MODEL");
+    let prompts: Vec<_> = (1..=8)
+        .map(|i| format!("<|im_start|>user\nCount from {i} to 100.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+        .collect();
+    for n in [2, 4, 8] {
+        multi_slot_matches_solo(&model, &prompts[..n], 4096, 2048);
+    }
+}
+
+/// Qwen4 (`qwen4exp`) slots through the engine (`open_slot` / `step_slots`, as the server runs concurrent requests)
+/// must produce the tokens of solo runs. Needs `OCAK_QWEN4_TEST_MODEL`.
+#[test]
+#[ignore = "needs a Qwen4 GGUF"]
+fn qwen4_multi_slot_matches_solo_generate() {
+    let Ok(model) = std::env::var("OCAK_QWEN4_TEST_MODEL") else {
+        return;
+    };
+    let chat = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    let prompts = [chat("Count to 2."), chat("Count to 3."), chat("Count to 4.")];
+    multi_slot_matches_solo(&model, &prompts, 4096, 512);
+}
+
+/// Like the server with a request arriving while another streams: the second prompt is evaluated in chunks between
+/// the first slot's decode steps (`begin_slot_chunked` / `advance_prefill`); both must match their solo runs.
+#[test]
+#[ignore = "needs a Qwen4 GGUF"]
+fn qwen4_chunked_slot_matches_solo_generate() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let Ok(model) = std::env::var("OCAK_QWEN4_TEST_MODEL") else {
+        return;
+    };
+    let chat = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    let prompts = [chat("Count to 2."), chat("Count to 4."), chat("Count to 3.")];
+    let mk = |p: &str| GenRequest {
+        prompt: p.to_string().into(),
+        parse_special: true,
+        max_tokens: 24,
+        sampler: SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    let opts = EngineOptions {
+        backend: BackendKind::Vulkan,
+        max_ctx: 4096,
+        kv_pages: 512,
+    };
+    let mut eng = NativeEngine::load(&model, opts).unwrap();
+    eng.set_prompt_lookup(false);
+    let want: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|p| {
+            eng.clear_kv();
+            eng.generate(&mk(p), |_, _| true).unwrap().tokens
+        })
+        .collect();
+    eng.clear_kv();
+    // Two slots decode together while the third prompt is evaluated in chunks between their steps.
+    let mut live = vec![eng.open_slot(mk(&prompts[0])).unwrap(), eng.open_slot(mk(&prompts[1])).unwrap()];
+    let mut ids = vec![0usize, 1];
+    let mut pending = Some(eng.begin_slot_chunked(mk(&prompts[2])).unwrap());
+    let mut got: Vec<Option<Vec<u32>>> = vec![None, None, None];
+    while !live.is_empty() || pending.is_some() {
+        if !live.is_empty() {
+            let fin = eng.step_slots(&mut live, |_, _, _| true).unwrap();
+            for i in (0..fin.len()).rev() {
+                if fin[i] {
+                    got[ids.remove(i)] = Some(eng.close_slot(live.remove(i)).tokens);
+                }
+            }
+        }
+        if let Some(mut p) = pending.take() {
+            if eng.advance_prefill(&mut p, 4).unwrap() {
+                live.push(eng.finish_slot(p).unwrap());
+                ids.push(2);
+            } else {
+                pending = Some(p);
+            }
+        }
+    }
+    for (i, w) in want.iter().enumerate() {
+        assert_eq!(got[i].as_ref(), Some(w), "slot {i} differs from its solo run");
+    }
+}
+
+/// Gemma 4 decodes several slots as one batch through its batched layer loop: prompts past the
+/// sliding window (512 on E2B/E4B) and long enough for split-K attention must still match solo runs.
+#[test]
+fn gemma4_multi_slot_matches_solo_generate() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_GEMMA4_MODEL").unwrap_or_else(|_| format!("{home}/models/gemma-4-E4B-it-Q4_K_M.gguf"));
+    let facts: String = (1..=120).map(|i| format!("Item {i} costs {} coins. ", i * 7 % 50 + 3)).collect();
+    // Six slots: the 26B-A4B's 8 experts per token exceed one expert-cache lookup (32 ids) past four.
+    let prompts = [
+        "Write the first five prime numbers separated by commas:".to_string(),
+        format!("{facts}\nQuestion: how much does item 17 cost? Answer:"),
+        "List three colors of the rainbow:".to_string(),
+        "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n".to_string(),
+        "The three largest planets of the solar system are".to_string(),
+        "Once upon a time ".repeat(150) + "there was a",
+    ];
+    multi_slot_matches_solo(&model, &prompts, 4096, 1024);
+}
+
+/// A single-request run handed over to a slot after any number of tokens (drafts in flight, stop strings, a second
+/// slot joining) must give the tokens and the streamed text of an uninterrupted run, and leave a reusable prefix.
+/// `OCAK_TEST_HANDOVER_MODEL` picks another model, e.g. one with a DFlash drafter.
+#[test]
+fn hand_over_to_slot_matches_uninterrupted_run() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, Generated, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let models = match std::env::var("OCAK_TEST_HANDOVER_MODEL") {
+        Ok(m) => vec![m],
+        // Plain KV pages, and a sliding-window ring.
+        // A hybrid model too: its recurrent state moves along.
+        Err(_) => ["Qwen3-1.7B-Q4_K_M.gguf", "gemma-3-4b-it-Q4_K_M.gguf", "Qwen3.5-4B-Q4_K_M.gguf"]
+            .iter()
+            .map(|f| format!("{home}/models/{f}"))
+            .collect(),
+    };
+    for model in models.iter().filter(|m| std::path::Path::new(m.as_str()).exists()) {
+        let mut eng = NativeEngine::load(
+            model,
+            EngineOptions {
+                backend: BackendKind::Vulkan,
+                max_ctx: 4096,
+                kv_pages: 256,
+            },
+        )
+        .unwrap();
+        eng.set_prompt_lookup(true);
+        let mk = |p: &str, temperature: f32, stop: &[&str]| GenRequest {
+            prompt: p.to_string().into(),
+            parse_special: false,
+            max_tokens: 64,
+            sampler: SamplerParams {
+                temperature,
+                seed: 7,
+                ..Default::default()
+            },
+            stop: stop.iter().map(|s| s.to_string()).collect(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let list: String = (1..=120).map(|i| format!("Item {i} costs {} coins.\n", i * 7 % 50 + 3)).collect();
+        let cases = [
+            mk(&list, 0.0, &[]),
+            mk(&list, 0.8, &[]),
+            mk("def fibonacci(n):\n    \"\"\"Return the n-th number.\"\"\"\n", 0.0, &["return"]),
+        ];
+        for (c, req) in cases.iter().enumerate() {
+            eng.clear_kv();
+            let want = eng.generate(req, |_, _| true).unwrap();
+            for after in [1usize, 2, 5, 16, 40] {
+                eng.clear_kv();
+                let streamed = std::cell::RefCell::new(String::new());
+                let calls = std::cell::Cell::new(0usize);
+                let g = eng
+                    .generate_yielding(
+                        req,
+                        |_, p| {
+                            streamed.borrow_mut().push_str(p);
+                            calls.set(calls.get() + 1);
+                            true
+                        },
+                        &|| calls.get() >= after,
+                    )
+                    .unwrap();
+                let got = match g {
+                    Generated::Done(r) => r,
+                    Generated::Slot(s) => {
+                        let mut slots = vec![*s];
+                        while !eng
+                            .step_slots(&mut slots, |_, _, p| {
+                                streamed.borrow_mut().push_str(p);
+                                true
+                            })
+                            .unwrap()[0]
+                        {}
+                        eng.close_slot(slots.remove(0))
+                    }
+                };
+                let at = format!("{model}, case {c}, after {after}");
+                assert_eq!(got.tokens, want.tokens, "tokens: {at}");
+                assert_eq!(got.text, want.text, "text: {at}");
+                assert_eq!(*streamed.borrow(), want.text, "streamed: {at}");
+                assert_eq!(got.finish_reason, want.finish_reason, "finish: {at}");
+                assert_eq!(got.stop_sequence, want.stop_sequence, "stop: {at}");
+            }
+        }
+        // Back and forth: a few steps in a slot, then on the single-request path again, where the model drafts there.
+        let mut back = 0;
+        for req in &cases {
+            eng.clear_kv();
+            let want = eng.generate(req, |_, _| true).unwrap();
+            eng.clear_kv();
+            let streamed = std::cell::RefCell::new(String::new());
+            let calls = std::cell::Cell::new(0usize);
+            let mut on = |_: u32, p: &str| {
+                streamed.borrow_mut().push_str(p);
+                calls.set(calls.get() + 1);
+                true
+            };
+            let mut g = eng.generate_yielding(req, &mut on, &|| calls.get() >= 6).unwrap();
+            let got = loop {
+                let s = match g {
+                    Generated::Done(r) => break r,
+                    Generated::Slot(s) => *s,
+                };
+                let mut slots = vec![s];
+                let mut done = false;
+                for _ in 0..4 {
+                    done = eng.step_slots(&mut slots, |_, t, p| on(t, p)).unwrap()[0];
+                    if done {
+                        break;
+                    }
+                }
+                let s = slots.remove(0);
+                if done || !eng.can_resume_solo(&s, req) {
+                    let mut slots = vec![s];
+                    while !eng.step_slots(&mut slots, |_, t, p| on(t, p)).unwrap()[0] {}
+                    break eng.close_slot(slots.remove(0));
+                }
+                back += 1;
+                let until = calls.get() + 9;
+                g = eng.resume_solo(s, req, &mut on, &|| calls.get() >= until).unwrap();
+            };
+            assert_eq!(got.tokens, want.tokens, "{model}: tokens after going back and forth");
+            assert_eq!(got.text, want.text, "{model}: text after going back and forth");
+            assert_eq!(*streamed.borrow(), want.text, "{model}: streamed text after going back and forth");
+        }
+        eprintln!("{model}: {back} returns to the single-request path");
+        // The next turn reuses what the handed-over sequence left behind, as after an uninterrupted run.
+        eng.clear_kv();
+        let next = mk(&format!("{list}{}", eng.generate(&cases[0], |_, _| true).unwrap().text), 0.0, &[]);
+        let want = eng.generate(&next, |_, _| true).unwrap();
+        eng.clear_kv();
+        let Generated::Slot(first) = eng.generate_yielding(&cases[0], |_, _| true, &|| true).unwrap() else {
+            panic!("did not yield");
+        };
+        let mut slots = vec![*first, eng.open_slot(mk("Once upon a time", 0.0, &[])).unwrap()];
+        while !eng.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
+        for s in slots {
+            eng.close_slot(s);
+        }
+        let got = eng.generate(&next, |_, _| true).unwrap();
+        eprintln!("{model}: next turn reuses {} tokens", got.timings.cache_n);
+        assert_eq!(got.timings.cache_n, want.timings.cache_n, "{model}: prefix reuse after a hand-over");
+        assert_eq!(got.tokens, want.tokens, "{model}: turn after a hand-over");
+    }
+}
+
+/// Sequences of different lengths, the last opened while the others are mid-decode, stepped
+/// together with `step_slots`: each must produce the tokens of its solo `generate` run.
+fn multi_slot_matches_solo(model: &str, prompts: &[String], max_ctx: usize, kv_pages: usize) {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    if !std::path::Path::new(model).exists() {
+        return;
+    }
+    let backend = if std::env::var("OCAK_TEST_HIP").is_ok() {
+        BackendKind::Hip
+    } else {
+        BackendKind::Vulkan
+    };
+    let opts = EngineOptions {
+        backend,
+        max_ctx,
+        kv_pages,
+    };
+    let mk = |p: &str| GenRequest {
+        prompt: p.to_string().into(),
+        parse_special: p.contains("<|im_start|>"),
+        max_tokens: 24,
+        sampler: SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+    };
+    let mut solo = NativeEngine::load(model, opts.clone()).unwrap();
+    solo.set_prompt_lookup(false);
+    let want: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|p| {
+            solo.clear_kv();
+            solo.generate(&mk(p), |_, _| true).unwrap().tokens
+        })
+        .collect();
+    let solo_backend = solo.backend_name().to_string();
+    drop(solo);
+    // Freed VRAM shows up late: a HIP load right after the solo engine may fall back to Vulkan, whose
+    // greedy text can differ from HIP's. Reload until both runs use the same backend.
+    let mut eng = NativeEngine::load(model, opts.clone()).unwrap();
+    for _ in 0..5 {
+        if eng.backend_name() == solo_backend {
+            break;
+        }
+        drop(eng);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        eng = NativeEngine::load(model, opts.clone()).unwrap();
+    }
+    assert_eq!(eng.backend_name(), solo_backend, "slot engine loaded on another backend");
+    assert!(eng.supports_multi_slot(), "multi-slot should be supported");
+    let mut last = prompts.len() - 1;
+    let mut slots = Vec::new();
+    for (i, p) in prompts[..last].iter().enumerate() {
+        match eng.open_slot(mk(p)) {
+            Ok(s) => slots.push(s),
+            // No device memory for another sequence (large models): fewer slots, the last one opened mid-decode.
+            Err(super::EngineError::SlotsBusy) if i >= 2 => {
+                eprintln!("{i} slots fit");
+                last = i - 1;
+                let s = slots.pop().unwrap();
+                eng.close_slot(s);
+                break;
+            }
+            Err(e) => panic!("slot {i}: {e}"),
+        }
+    }
+    let mut order: Vec<usize> = (0..last).collect();
+    let mut done: Vec<Option<Vec<u32>>> = vec![None; prompts.len()];
+    let mut steps = 0;
+    while !slots.is_empty() {
+        let fin = eng.step_slots(&mut slots, |_, _, _| true).unwrap();
+        steps += 1;
+        if steps == 6 {
+            slots.push(eng.open_slot(mk(&prompts[last])).unwrap());
+            order.push(last);
+            continue;
+        }
+        for i in (0..fin.len()).rev() {
+            if fin[i] {
+                let id = order.remove(i);
+                let r = eng.close_slot(slots.remove(i));
+                done[id] = Some(r.tokens);
+            }
+        }
+    }
+    for (i, w) in want.iter().enumerate().take(last + 1) {
+        assert_eq!(done[i].as_ref().unwrap(), w, "slot {i} differs from solo generate");
+    }
+}
+
+/// Aggregate decode throughput of N concurrent hybrid slots (manual benchmark).
+#[test]
+#[ignore = "benchmark"]
+fn hybrid_multi_slot_throughput() {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+    use crate::sampler::SamplerParams;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/Qwen3.5-4B-Q4_K_M.gguf"));
+    let backend = if std::env::var("OCAK_TEST_HIP").is_ok() {
+        BackendKind::Hip
+    } else {
+        BackendKind::Vulkan
+    };
+    let mut eng = NativeEngine::load(
+        &model,
+        EngineOptions {
+            backend,
+            max_ctx: 2048,
+            kv_pages: 512,
+        },
+    )
+    .unwrap();
+    // OCAK_TEST_SLOTS=4 (or 1,4,8) picks the slot counts; default 1, 2, 4, 8.
+    let counts: Vec<usize> = std::env::var("OCAK_TEST_SLOTS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![1, 2, 4, 8]);
+    for n in counts {
+        let mut slots: Vec<_> = (0..n)
+            .map(|i| {
+                eng.open_slot(GenRequest {
+                    prompt: format!("Story number {i}: once upon a time").into(),
+                    parse_special: false,
+                    max_tokens: 96,
+                    sampler: SamplerParams {
+                        temperature: 0.0,
+                        ..Default::default()
+                    },
+                    stop: Vec::new(),
+                    json_mode: false,
+                    json_schema: None,
+                    logprobs: None,
+                    thinking: None,
+                    images: Vec::new(),
+                })
+                .unwrap()
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let mut total = 0usize;
+        while !slots.is_empty() {
+            let fin = eng.step_slots(&mut slots, |_, _, _| true).unwrap();
+            for i in (0..fin.len()).rev() {
+                if fin[i] {
+                    total += eng.close_slot(slots.remove(i)).tokens.len();
+                }
+            }
+        }
+        eprintln!("slots={n}: {:.1} tok/s aggregate", total as f64 / t.elapsed().as_secs_f64());
+    }
+}
+
+/// Prints the derived expert-offload count for the local MoE models (no GPU needed).
+#[test]
+#[ignore = "manual: needs MoE models in ~/models"]
+fn n_cpu_moe_derivation_report() {
+    use super::{choose_n_cpu_moe, vram_total_free, BackendKind};
+    let home = std::env::var("HOME").unwrap_or_default();
+    for m in ["Xing4.0-29B-A4B-IQ3_XXS", "Xing4.0-29B-A4B-IQ3_M", "Inkling-2-Mini-UD-Q4_K_XL"] {
+        let p = format!("{home}/models/{m}.gguf");
+        let Ok(g) = ocak_gguf::GgufFile::open(&p) else { continue };
+        let cfg = crate::config::ModelConfig::from_gguf(&g).unwrap();
+        let free = vram_total_free();
+        eprintln!(
+            "{m}: free {:?} MiB -> {} (default {})",
+            free.map(|f| f >> 20),
+            choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, free, false),
+            choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, None, false)
+        );
+        for gib in [8u64, 10, 11, 16, 20, 24] {
+            eprintln!(
+                "  with {gib} GiB free -> {}",
+                choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, Some(gib << 30), false)
+            );
+        }
+    }
+}

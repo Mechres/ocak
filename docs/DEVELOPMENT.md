@@ -18,6 +18,17 @@
 cargo build --release            # ocak and ocakd in target/release
 ```
 
+## Where things are in `ocak-engine`
+
+The engine and the two generic GPU executors are split by topic; the main file has the structs and the public interface.
+
+- `engine.rs` (loading, `NativeEngine`): `engine/generate.rs` (one request, the decode loop), `slots.rs` (several requests at
+  once), `prefix.rs` (snapshots, parked sequences, sliding-window leases), `memory.rs` (what fits: expert layers, KV pages,
+  context), `drafts.rs`, `images.rs`, `json.rs`, `kv_file.rs` (prefixes on disk), `canvas.rs` (DiffusionGemma), `tests.rs`.
+- `vk_exec.rs` (the `Executor` interface on Vulkan): `vk_exec/load.rs`, `layers.rs` (recording of all layers), `moe.rs`,
+  `kv.rs`, `canvas.rs`, `lora.rs`.
+- `hip_exec.rs`: `hip_exec/load.rs`, `decode.rs`, `prefill.rs`, `moe.rs`, `ops.rs`.
+
 ## Tests
 
 ```bash
