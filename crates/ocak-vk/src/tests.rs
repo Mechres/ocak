@@ -63,7 +63,15 @@ fn rand_weights(ty: WType, k: usize, m: usize, rng: &mut Lcg) -> Vec<u8> {
                 blk[108..110].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
             }
         }
-        WType::IQ2XXS | WType::IQ2XS | WType::IQ2S | WType::IQ3XXS | WType::IQ3S | WType::IQ1S | WType::IQ4NL | WType::IQ4XS => {
+        WType::IQ2XXS
+        | WType::IQ2XS
+        | WType::IQ2S
+        | WType::IQ3XXS
+        | WType::IQ3S
+        | WType::IQ1S
+        | WType::IQ4NL
+        | WType::IQ4XS
+        | WType::Q2_0 => {
             for blk in v.chunks_exact_mut(bb) {
                 blk[0..2].copy_from_slice(&f16::from_f32(rng.f() * 0.05).to_le_bytes());
             }
@@ -133,6 +141,7 @@ fn vk_qmv_all_types_match_cpu() {
         WType::MXFP4,
         WType::NVFP4,
         WType::PTQ1_0,
+        WType::Q2_0,
     ] {
         // K = 192 (6 blocks of 32, not a whole 256 superblock) is Bienenelfe's expert down projection.
         let ks: &[usize] = if ty.ggml().block().is_none_or(|(b, _)| b == 32) {
@@ -628,6 +637,7 @@ fn vk_matvec_batch_matches_single_bitwise() {
         WType::IQ2S,
         WType::Q2K,
         WType::PTQ1_0,
+        WType::Q2_0,
         WType::BF16,
         WType::F16,
         WType::F32,
@@ -1971,6 +1981,7 @@ fn vk_small_batch_bench() {
         WType::IQ4NL,
         WType::NVFP4,
         WType::PTQ1_0,
+        WType::Q2_0,
     ] {
         let rb = wt.row_bytes(k as u32) as usize;
         let raw: Vec<u8> = (0..m * rb).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8 & 0x3F).collect();
@@ -2154,6 +2165,7 @@ fn vk_qmm_grouped_matches_qmv() {
         WType::Q8_0,
         WType::NVFP4,
         WType::PTQ1_0,
+        WType::Q2_0,
         WType::Q6K,
         WType::IQ2S,
         WType::IQ2XXS,
@@ -2387,6 +2399,7 @@ fn vk_qmv_id_matches_classic() {
         WType::Q3K,
         WType::IQ4NL,
         WType::PTQ1_0,
+        WType::Q2_0,
     ] {
         let slice = m * wt.row_bytes(k as u32) as usize;
         let raw: Vec<u8> = (0..n_exp * slice).map(|_| next_u8() & 0x3F).collect();
@@ -2425,6 +2438,7 @@ fn vk_qmv_id_matches_classic() {
                 | WType::IQ1M
                 | WType::Q3K
                 | WType::IQ4NL
+                | WType::Q2_0
         );
         for sl in 0..count {
             let e = ids[2 + sl] as u64;
@@ -2462,7 +2476,11 @@ fn vk_qmv_id_matches_classic() {
         let mut yb = vec![0f32; count * m];
         c.download(&by_a, 0, bytemuck::cast_slice_mut(&mut ya)).unwrap();
         c.download(&by_b, 0, bytemuck::cast_slice_mut(&mut yb)).unwrap();
-        let (abs, rel) = if int8 { (1.0, 5e-3) } else { (1e-3, 1e-4) };
+        let (abs, rel) = match wt {
+            WType::Q2_0 => (1e-3, 1e-4),
+            _ if int8 => (1.0, 5e-3),
+            _ => (1e-3, 1e-4),
+        };
         for i in 0..count * m {
             assert!(
                 (ya[i] - yb[i]).abs() <= abs + rel * yb[i].abs(),
@@ -2595,6 +2613,7 @@ fn vk_qmm_int8_matches_qmv() {
             WType::IQ1M,
             WType::NVFP4,
             WType::PTQ1_0,
+            WType::Q2_0,
             WType::Q5_0,
             WType::Q4_0,
             WType::Q5_1,
@@ -2676,6 +2695,7 @@ fn vk_qmv_int8_matches_classic() {
         WType::IQ1M,
         WType::NVFP4,
         WType::PTQ1_0,
+        WType::Q2_0,
         WType::Q5_0,
         WType::Q4_0,
         WType::Q5_1,

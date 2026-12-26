@@ -508,7 +508,8 @@ macro_rules! dispatch_row {
             | GgmlType::IQ4XS
             | GgmlType::MXFP4
             | GgmlType::NVFP4
-            | GgmlType::PTQ1_0 => dot_iq_generic($ty, $w, $x),
+            | GgmlType::PTQ1_0
+            | GgmlType::Q2_0 => dot_iq_generic($ty, $w, $x),
             t => panic!("cpu gemv: unsupported type {}", t.name()),
         }
     };
@@ -552,6 +553,7 @@ pub fn supported(ty: GgmlType) -> bool {
             | GgmlType::MXFP4
             | GgmlType::NVFP4
             | GgmlType::PTQ1_0
+            | GgmlType::Q2_0
     )
 }
 
@@ -726,7 +728,7 @@ mod tests {
 
     fn scale_offsets(ty: GgmlType) -> &'static [usize] {
         match ty {
-            GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => &[0],
+            GgmlType::Q2_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => &[0],
             GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
             GgmlType::Q4K | GgmlType::Q5K => &[0, 2],
             GgmlType::Q2K => &[80, 82],
@@ -818,6 +820,7 @@ mod tests {
             GgmlType::IQ4XS,
             GgmlType::MXFP4,
             GgmlType::NVFP4,
+            GgmlType::Q2_0,
         ] {
             let (k, m) = (512usize, 37usize);
             let w = random_rows(ty, k, m, &mut rng);
@@ -863,6 +866,7 @@ mod tests {
             GgmlType::MXFP4,
             GgmlType::NVFP4,
             GgmlType::PTQ1_0,
+            GgmlType::Q2_0,
             GgmlType::IQ1S,
             GgmlType::IQ1M,
         ] {
@@ -901,6 +905,7 @@ mod tests {
             GgmlType::IQ4NL,
             GgmlType::IQ4XS,
             GgmlType::PTQ1_0,
+            GgmlType::Q2_0,
         ] {
             assert!(crate::q8::has_dot4(ty), "{ty:?}");
             let (k, m, n) = (1024usize, 37usize, 8usize);
@@ -931,6 +936,7 @@ mod tests {
             GgmlType::IQ4NL,
             GgmlType::IQ4XS,
             GgmlType::PTQ1_0,
+            GgmlType::Q2_0,
             GgmlType::F16,
         ] {
             let (k, m, n) = (512usize, 70usize, 9usize); // two four-token groups and a remainder

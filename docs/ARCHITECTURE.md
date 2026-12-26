@@ -69,7 +69,7 @@ Matrix multiplications quantize activations to int8 and use integer dot-product 
 (`dotPacked4x8`), with one scale fix-up per weight block. Decode (1 to 8 tokens) uses matvec
 kernels; prefill uses tiled matmuls (64 rows × 128 tokens per workgroup) with split-K for
 small, deep matrices. All 24 weight formats the Vulkan backend accepts have a GPU path, from `F32`
-down to 1.58-bit `PTQ1_0` and native `MXFP4` (`Q4_1`, `Q8_1` and other unsupported GGML types are
+down to `Q2_0`, 1.58-bit `PTQ1_0` and native `MXFP4` (`Q4_1`, `Q8_1` and other unsupported GGML types are
 rejected at load on Vulkan). Attention uses flash-attention style
 kernels for prefill and split-K kernels for decode, where workgroups split the context and a
 grouped-query variant reads each K/V row once for all query heads that share it.

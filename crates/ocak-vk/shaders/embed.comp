@@ -230,6 +230,10 @@ void main() {
         uint b = rbase + i * 2u;
         uint bits = (uint(w[b]) | (uint(w[b + 1u]) << 8)) << 16;
         val = uintBitsToFloat(bits);
+    } else if (pc.ty == 42u) { // Q2_0
+        uint b = rbase + (i >> 6) * 18u;
+        uint p = i & 63u;
+        val = f16_at(b) * float(int((uint(w[b + 2u + (p >> 2)]) >> (2u * (p & 3u))) & 3u) - 1);
     } else if (pc.ty == 143u) { // PTQ1_0
         uint blk = i >> 7;
         uint sub = i & 127u;

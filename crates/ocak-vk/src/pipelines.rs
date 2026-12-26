@@ -1088,6 +1088,7 @@ impl Pipelines {
                 bp(pack16_spv!("qmmt_q5_0"), "qmmt_q5_0", 4, 36)?,
                 bp(pack16_spv!("qmmt_q5_1"), "qmmt_q5_1", 4, 36)?,
                 bp(pack16_spv!("qmmt_mxfp4"), "qmmt_mxfp4", 4, 36)?,
+                bp(pack16_spv!("qmmt_q2_0"), "qmmt_q2_0", 4, 36)?,
             ],
             qmmg: vec![
                 bp(pack16_spv!("qmmg_q4_k"), "qmmg_q4_k", 5, 52)?,
@@ -1114,6 +1115,7 @@ impl Pipelines {
                 bp(pack16_spv!("qmmg_q5_0"), "qmmg_q5_0", 5, 52)?,
                 bp(pack16_spv!("qmmg_q5_1"), "qmmg_q5_1", 5, 52)?,
                 bp(pack16_spv!("qmmg_mxfp4"), "qmmg_mxfp4", 5, 52)?,
+                bp(pack16_spv!("qmmg_q2_0"), "qmmg_q2_0", 5, 52)?,
             ],
             qmvi: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q4_k.spv")), "qmvi_q4_k", 5, 32)?,
@@ -1140,6 +1142,7 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q5_0.spv")), "qmvi_q5_0", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q5_1.spv")), "qmvi_q5_1", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_mxfp4.spv")), "qmvi_mxfp4", 5, 32)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q2_0.spv")), "qmvi_q2_0", 5, 32)?,
             ],
             qmvm: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_q4_k.spv")), "qmvm_q4_k", 4, 28)?,
@@ -1166,6 +1169,7 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_q5_0.spv")), "qmvm_q5_0", 4, 28)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_q5_1.spv")), "qmvm_q5_1", 4, 28)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_mxfp4.spv")), "qmvm_mxfp4", 4, 28)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_q2_0.spv")), "qmvm_q2_0", 4, 28)?,
             ],
             moe_group: bp(include_bytes!(concat!(env!("OUT_DIR"), "/moe_group.spv")), "moe_group", 2, 12)?,
             moe_cache_resolve: bp(
@@ -1467,6 +1471,7 @@ impl Pipelines {
                 bp(qmm_spv!("/qmmq256_q4_0.spv", "/qmmq256_16_q4_0.spv"), "qmmq256_q4_0", 5, 40)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq256_q5_1.spv")), "qmmq256_q5_1", 5, 40)?,
                 bp(qmm_spv!("/qmmq256_mxfp4.spv", "/qmmq256_16_mxfp4.spv"), "qmmq256_mxfp4", 5, 40)?,
+                bp(qmm_spv!("/qmmq256_q2_0.spv", "/qmmq256_16_q2_0.spv"), "qmmq256_q2_0", 5, 40)?,
             ],
             qmmq: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_q4_k.spv")), "qmmq_q4_k", 5, 40)?,
@@ -1490,6 +1495,7 @@ impl Pipelines {
                 bp(qmm_spv!("/qmmq_q4_0.spv", "/qmmq16_q4_0.spv"), "qmmq_q4_0", 5, 40)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_q5_1.spv")), "qmmq_q5_1", 5, 40)?,
                 bp(qmm_spv!("/qmmq_mxfp4.spv", "/qmmq16_mxfp4.spv"), "qmmq_mxfp4", 5, 40)?,
+                bp(qmm_spv!("/qmmq_q2_0.spv", "/qmmq16_q2_0.spv"), "qmmq_q2_0", 5, 40)?,
             ],
             qmvqi: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q4_k.spv")), "qmvqi_q4_k", 6, 44)?,
@@ -1518,6 +1524,7 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_iq1_m.spv")), "qmvqi_iq1_m", 6, 44)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_iq4_nl.spv")), "qmvqi_iq4_nl", 6, 44)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_mxfp4.spv")), "qmvqi_mxfp4", 6, 44)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q2_0.spv")), "qmvqi_q2_0", 6, 44)?,
             ],
             qmvqr: if row_tiles {
                 vec![
@@ -1532,6 +1539,7 @@ impl Pipelines {
                     bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q4_0.spv")), "qmvqr_q4_0", 5, 32)?,
                     bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q5_1.spv")), "qmvqr_q5_1", 5, 32)?,
                     bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_mxfp4.spv")), "qmvqr_mxfp4", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr_q2_0.spv")), "qmvqr_q2_0", 5, 32)?,
                 ]
             } else {
                 Vec::new()
@@ -1559,6 +1567,7 @@ impl Pipelines {
                         5,
                         32,
                     )?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqr16_q2_0.spv")), "qmvqr16_q2_0", 5, 32)?,
                 ]
             } else {
                 Vec::new()
@@ -1585,6 +1594,7 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q4_0.spv")), "qmvq_q4_0", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q5_1.spv")), "qmvq_q5_1", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_mxfp4.spv")), "qmvq_mxfp4", 5, 32)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvq_q2_0.spv")), "qmvq_q2_0", 5, 32)?,
             ],
             qmmqg: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q4_k.spv")), "qmmqg_q4_k", 6, 52)?,
@@ -1618,6 +1628,7 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q4_0.spv")), "qmmqg_q4_0", 6, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q5_1.spv")), "qmmqg_q5_1", 6, 52)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_mxfp4.spv")), "qmmqg_mxfp4", 6, 52)?,
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q2_0.spv")), "qmmqg_q2_0", 6, 52)?,
             ],
         })
     }

@@ -103,7 +103,7 @@ impl<'a> Recorder<'a> {
             WType::IQ4XS => (&self.ctx.pipelines.qmv_iq4_xs, true),
             WType::NVFP4 => (&self.ctx.pipelines.qmv_nvfp4, false),
             WType::PTQ1_0 => (&self.ctx.pipelines.qmv_ptq1_0, false),
-            WType::MXFP4 => {
+            WType::MXFP4 | WType::Q2_0 => {
                 let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
                 let p = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
                 self.dispatch_raw(
