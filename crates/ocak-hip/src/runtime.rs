@@ -815,8 +815,20 @@ impl HipGraphExec {
             .api
             .graph_launch
             .ok_or_else(|| HipError::Symbol("hipGraphLaunch unavailable".into()))?;
+        let prof = hip_profile_on() && !IN_CAPTURE.with(|c| c.get() > 0);
+        if prof {
+            let _ = stream.synchronize();
+        }
+        let t0 = prof.then(std::time::Instant::now);
         crate::audit::record_graph_launch();
-        self.ctx.api.check(unsafe { launch(self.raw, stream.raw) })
+        let rc = self.ctx.api.check(unsafe { launch(self.raw, stream.raw) });
+        if prof {
+            let _ = stream.synchronize();
+            if let Some(t0) = t0 {
+                hip_profile_add("hipGraph", t0.elapsed().as_secs_f64());
+            }
+        }
+        rc
     }
 }
 
@@ -895,7 +907,8 @@ impl HipFunction {
             return Ok(()); // an empty grid is a no-op (the driver would reject it)
         }
         crate::audit::record_launch(&self.name, grid, block, shared_bytes);
-        let prof = hip_profile_on();
+        // A captured launch cannot synchronize; graph-level timing is recorded at HipGraphExec::launch.
+        let prof = hip_profile_on() && !IN_CAPTURE.with(|c| c.get() > 0);
         if prof {
             let _ = stream.synchronize();
         }

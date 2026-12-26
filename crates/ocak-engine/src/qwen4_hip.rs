@@ -252,6 +252,13 @@ fn mtp_experts_enabled() -> bool {
     })
 }
 
+/// True when per-kernel eager profiling is requested (`OCAK_HIP_PROFILE=1` plus
+/// `OCAK_HIP_PROFILE_KERNELS=1`). Plain `OCAK_HIP_PROFILE=1` is capture-safe and reports whole graph
+/// launches as `hipGraph`; only the eager kernel breakdown disables graph capture.
+fn hip_profile_kernels_only() -> bool {
+    std::env::var_os("OCAK_HIP_PROFILE").is_some() && std::env::var_os("OCAK_HIP_PROFILE_KERNELS").is_some()
+}
+
 /// True when small-K Q8_0 decode matvecs use the subwarp-specialized kernels (`OCAK_QWEN4_QMV_SW=0`
 /// falls back to the generic `qmv1_q8_0`).
 fn qmv_subwarp_enabled() -> bool {
@@ -2248,7 +2255,7 @@ impl Qwen4HipExec {
         mtp_dev_enabled()
             && res_dev_enabled()
             && hip_graph_enabled()
-            && std::env::var_os("OCAK_HIP_PROFILE").is_none()
+            && !hip_profile_kernels_only()
             && res_dev_host_mask() == 0
             && self.moe_ops.is_some()
             && self.ex.is_some()
@@ -4216,7 +4223,7 @@ impl Qwen4HipExec {
             && res_dev_host_mask() == 0
             && self.kv_dev.iter().any(|k| k.is_some())
             && pos < self.kv_cap
-            && std::env::var_os("OCAK_HIP_PROFILE").is_none()
+            && !hip_profile_kernels_only()
             && self.layers.iter().all(|l| l.ple_key.is_none() || l.ple_key_dev.is_some())
             && {
                 let t = rope;
@@ -6402,7 +6409,7 @@ impl Qwen4HipExec {
         if n < 2 || n > 4 || n > self.ver_cap + 1 {
             return Ok(false);
         }
-        if std::env::var_os("OCAK_HIP_PROFILE").is_some()
+        if hip_profile_kernels_only()
             || res_dev_host_mask() != 0
             || self.rope_delta != 0
             || self.moe_ops.is_none()

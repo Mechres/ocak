@@ -36,7 +36,7 @@ Latest code milestone: `d69682a` (Stage 4D), plus Stage 4C changes in the workin
 - **Escape hatches**: `OCAK_QWEN4_KV_Q8=0`, `OCAK_QWEN4_MTP_DEV=0`, `OCAK_QWEN4_QMV_SW=0`,
   `OCAK_QWEN4_VERIFY_BATCH=0`, `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`,
   `OCAK_QWEN4_HIP_GRAPH=0`, `OCAK_QWEN4_DENSE=1`, `OCAK_QWEN4_STAGE_MIN=8`, `OCAK_QWEN4_NO_STAGE=1`,
-  `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_HIP_PROFILE=1`, `HIP_AUDIT=1`.
+  `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_HIP_PROFILE=1`, `OCAK_HIP_PROFILE_KERNELS=1`, `HIP_AUDIT=1`.
 
 ## Progress on this project
 
@@ -181,6 +181,15 @@ Latest code milestone: `d69682a` (Stage 4D), plus Stage 4C changes in the workin
     is bit-identical over two consecutive verify chunks (`cmp` of logits + hidden rows exits 0).
   - Decode audit launches dropped from 12,916 to **10,916**; MTP profile `v2` dropped from 2684.3 ms to
     **1776.9 ms** (`total` 2892.4 -> **1984.8 ms**); full bench decode rose from 45.2 to **64.3-64.5 tok/s**.
+- **Stage 4F (working tree): housekeeping**:
+  - `OCAK_HIP_PROFILE=1` is now capture-safe: `HipFunction::launch` skips per-launch synchronization while
+    inside `capture_graph`, and `HipGraphExec::launch` times whole graph replays as `hipGraph`. Qwen4 graph
+    gates only disable capture for the explicit eager per-kernel mode
+    `OCAK_HIP_PROFILE=1 OCAK_HIP_PROFILE_KERNELS=1`.
+  - Kept verification harnesses: `qwen4_hip_parity.rs`, `qwen4_hip_mtp_check.rs`, `qwen4_hip_logits.rs`,
+    `qwen4_hip_stage_ab.rs`, `qwen4_long_ab.rs`. Removed the temporary `ocak-hip/examples/chunk_det.rs`.
+  - Unchanged/verified examples: `ocak bench` default remains ~70 tok/s decode at 745 context; `OCAK_HIP_PROFILE=1`
+    now measures the real graph path instead of turning the graph off.
 
 ## Current verification status
 
@@ -219,6 +228,13 @@ Verified sequentially on the RX 6700 XT (run-to-run GPU variance applies; logs u
 - MTP profile (`OCAK_MTP_PROFILE=1`, 512/128, default f32 KV): `draft=156.4ms`, `v2=1608.3ms`,
   `total=1804.5ms`, MTP 74/74, decode 70.9 tok/s (before batched verify, `v2` was 2684.3 ms and
   `total` 2892.4 ms).
+- Capture-safe profile: `OCAK_HIP_PROFILE=1` 16/64 runs the real decode/verify/MTP graphs (`hipGraph`
+  899.1 ms / 63 calls, total 1106.4 ms, decode 69.8 last-32 tok/s, MTP 31/31). The old per-kernel eager
+  breakdown is `OCAK_HIP_PROFILE=1 OCAK_HIP_PROFILE_KERNELS=1` (total 2094.8 ms).
+- Fresh long-context HIP vs Vulkan (`qwen4_long_ab`, same binary):
+  - `n=2100`, `max_ctx=4096`: same argmax (62), top-20 overlap 19/20, top-20 maxdiff 0.4358, full-logit maxdiff 0.9632.
+  - `n=4100`, `max_ctx=5000`: same argmax (1101), top-20 overlap 20/20, top-20 maxdiff 1.0109, full-logit maxdiff 2.0650.
+  - Depth probe (`ocak depth-probe --backend hip/vk`, depths 1000/4000/5000, 4 steps each): KL 0.0192 / 0.0047 / 0.0072, same top-1 3/4, 4/4, 4/4; mean NLL HIP 3.029 / 0.610 / 0.590 vs VK 3.004 / 0.602 / 0.570.
 - Placement: **26/40 VRAM layers (6928 MiB), 14 pinned GTT layers (4620 MiB), 0 on CPU**;
   staging `2 x 330 MiB (shared expert arena 660 MiB)`, 640 MiB expert cache with 35 slots per GTT
   layer.
