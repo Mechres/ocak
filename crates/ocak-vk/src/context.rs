@@ -589,7 +589,6 @@ impl VkContext {
                 chosen.info.subgroup_size,
                 chosen.info.vram_bytes,
             );
-            let use_tn16 = crate::select::use_qmm_tn16(vendor_id, &device_name);
             let radv = {
                 let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
@@ -602,6 +601,8 @@ impl VkContext {
                 instance.get_physical_device_properties2(phys, &mut props2);
                 p13.integer_dot_product4x8_bit_packed_signed_accelerated != 0
             };
+            let rdna3_plus = crate::select::is_rdna3_plus(vendor_id, &device_name);
+            let use_tn16 = crate::select::use_qmm_tn16(rdna3_plus);
             let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
             let row_tiles = crate::select::row_tiles(vendor_id, int8_dot);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
@@ -674,7 +675,7 @@ impl VkContext {
             let sg_policy = match (sg_min_below_32, sg32_allowed) {
                 (true, true) if crate::select::qmm_any_width(vendor_id, !chosen.info.discrete) => Sg32Policy::AllButMatmuls,
                 (true, true) => Sg32Policy::All,
-                (false, true) if crate::select::pin_dense_matmuls(vendor_id, &device_name) => Sg32Policy::DenseMatmuls,
+                (false, true) if crate::select::pin_dense_matmuls(vendor_id, rdna3_plus) => Sg32Policy::DenseMatmuls,
                 (false, true) => Sg32Policy::SparseAttn,
                 (true, false) => {
                     eprintln!("ocak: warning: {device_name} may run compute shaders with fewer than 32 lanes and cannot be pinned to 32; results may be wrong");
