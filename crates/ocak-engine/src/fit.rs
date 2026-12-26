@@ -14,6 +14,18 @@ pub(crate) fn table_in_host(cfg: &ModelConfig, t: &TensorInfo) -> bool {
     gathered_only && t.n_bytes >= (64 << 20) && std::env::var("OCAK_EMBD_VRAM").is_err()
 }
 
+/// Words of one 16-token KV page (same formula as `ocak_vk::kv_page_words`, kept here so non-Vulkan builds compile).
+pub(crate) fn kv_page_words(n_kv_heads: usize, head_dim: usize) -> usize {
+    #[cfg(feature = "vulkan")]
+    {
+        ocak_vk::kv_page_words(n_kv_heads, head_dim)
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        16 * 2 * n_kv_heads * head_dim.div_ceil(32) * 9
+    }
+}
+
 /// What a dense model needs in VRAM on `VkExec`, which moves its last layers to host memory when that is too much.
 pub(crate) struct DenseLayout {
     /// Weights outside the layers, less the tables in host memory.
@@ -88,7 +100,7 @@ impl DenseLayout {
                         Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
                         _ => n_pages,
                     };
-                    (pages * ocak_vk::kv_page_words(nkv, hd)) as u64 * 4
+                    (pages * kv_page_words(nkv, hd)) as u64 * 4
                 })
                 .sum()
         };
