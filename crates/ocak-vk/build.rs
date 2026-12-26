@@ -286,6 +286,13 @@ fn main() {
             "shaders/attention_prefill.comp",
             &["-DHDMAX=512", "-DQREG", "-DLR=32u", "-DR=16u", "-DBK=4u"],
         ),
+        // For 16-lane subgroups on Intel Xe (`OCAK_VK_ATTN_SG16=2`). Mesa's compiler for an Iris Xe: 130 spills, estimated
+        // cost per query row and key 0.24 of the 256ql build at 32 lanes (1061 spills), which is 0.36 at 16 (170).
+        (
+            "attention_prefill_256ql_p16",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DQREG", "-DLR=16u", "-DR=64u", "-DBK=8u", "-DPACK16"],
+        ),
         // AMD without the mixed-float dot: packed fp16 multiply-adds (see `pack16_spv!` in pipelines.rs).
         (
             "attention_prefill_128_p16",
@@ -534,6 +541,7 @@ fn main() {
         "attention_prefill_512q",
         "attention_prefill_256ql",
         "attention_prefill_512ql",
+        "attention_prefill_256ql_p16",
         "attention_prefill_128_p16",
         "attention_prefill_128q_p16",
         "attention_prefill_256q_p16",
