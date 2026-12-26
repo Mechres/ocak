@@ -412,13 +412,12 @@ fn tuned_models_run() {
     assert!(e.contains("<|extra|>") && e.starts_with("generate:"), "{e}");
 }
 
-/// The tiny model and a greedy request as `ocakd` passes one without `max_tokens`. The model never ends its reply by
+/// A tiny model and a greedy request as `ocakd` passes one without `max_tokens`. The model never ends its reply by
 /// itself: the end token's logit is always 0, below that of some other token.
-fn lone_request(backend: BackendKind) -> (NativeEngine, GenRequest) {
-    let mut m = Model::tiny();
+fn lone_request(mut m: Model, backend: BackendKind) -> (NativeEngine, GenRequest) {
     let head = m.tensors.iter_mut().find(|t| t.name == "output.weight").unwrap();
     head.data[2 * N_EMBD as usize..3 * N_EMBD as usize].fill(0.0);
-    let p = std::env::temp_dir().join(format!("ocak-lone-{}-{backend:?}.gguf", std::process::id()));
+    let p = std::env::temp_dir().join(format!("ocak-lone-{}-{:?}.gguf", std::process::id(), std::thread::current().id()));
     std::fs::write(&p, m.bytes()).unwrap();
     let opts = EngineOptions {
         backend,
@@ -446,10 +445,72 @@ fn lone_request(backend: BackendKind) -> (NativeEngine, GenRequest) {
     (e, req)
 }
 
+/// Logits that are all NaN end a request with an error, not with token 0 up to the length limit. Here they begin after
+/// the first token of the reply, whose embedding is broken.
+fn nan_output_is_an_error(backend: BackendKind) {
+    let broken = |tokens: std::ops::Range<usize>| {
+        let mut m = Model::tiny();
+        let embd = m.tensors.iter_mut().find(|t| t.name == "token_embd.weight").unwrap();
+        embd.data[tokens.start * N_EMBD as usize..tokens.end * N_EMBD as usize].fill(f32::NAN);
+        lone_request(m, backend)
+    };
+    let (mut e, mut greedy) = lone_request(Model::tiny(), backend);
+    greedy.max_tokens = 8;
+    let first = e.generate(&greedy, |_, _| true).unwrap().tokens[0];
+    let (mut e, _) = broken(first as usize..first as usize + 1);
+    let mut sampled = greedy.clone();
+    (sampled.sampler.temperature, sampled.sampler.top_k) = (0.8, 1);
+    for req in [&greedy, &sampled] {
+        let mut got = Vec::new();
+        let r = e.generate(req, |t, _| {
+            got.push(t);
+            true
+        });
+        assert!(
+            matches!(r, Err(ocak_engine::EngineError::Nan)) && got == [first],
+            "{backend:?}: {got:?}"
+        );
+        // One sequence fails the call, two do not fail each other.
+        let mut slots = vec![e.open_slot(req.clone()).unwrap()];
+        e.step_slots(&mut slots, |_, _, _| true).unwrap();
+        assert!(matches!(
+            e.step_slots(&mut slots, |_, _, _| true),
+            Err(ocak_engine::EngineError::Nan)
+        ));
+        slots = (0..2).map(|_| e.open_slot(req.clone()).unwrap()).collect();
+        while !e.step_slots(&mut slots, |_, _, _| true).unwrap().iter().all(|&d| d) {}
+        assert!(slots.into_iter().all(|s| e.close_slot(s).tokens == [first]));
+    }
+    // A prompt that breaks the model is not kept for the requests after it.
+    let (mut e, _) = broken(0..Model::tiny().tokens().len());
+    let long = GenRequest {
+        prompt: "abc".repeat(12).into(),
+        ..greedy
+    };
+    for _ in 0..2 {
+        assert!(matches!(e.generate(&long, |_, _| true), Err(ocak_engine::EngineError::Nan)));
+        let mut slots = vec![e.open_slot(long.clone()).unwrap()];
+        assert!(e.step_slots(&mut slots, |_, _, _| true).is_err());
+        e.close_slot(slots.remove(0));
+    }
+    assert_eq!(e.pager_stats().hits, 0, "{backend:?}");
+}
+
+#[test]
+fn nan_output_is_an_error_cpu() {
+    nan_output_is_an_error(BackendKind::CpuAvx2);
+}
+
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn nan_output_is_an_error_vulkan() {
+    nan_output_is_an_error(BackendKind::Vulkan);
+}
+
 /// With context shifting, a model that repeats itself would answer such a request forever.
 #[test]
 fn server_reply_ends_with_the_context() {
-    let (mut e, req) = lone_request(BackendKind::CpuAvx2);
+    let (mut e, req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
     let mut n = 0;
     let on_chunk = |_: u32, _: &str| {
         n += 1;
@@ -465,7 +526,7 @@ fn server_reply_ends_with_the_context() {
 #[test]
 #[ignore = "needs a Vulkan GPU"]
 fn lone_dense_request_runs_where_it_can_draft() {
-    let (mut e, req) = lone_request(BackendKind::Vulkan);
+    let (mut e, req) = lone_request(Model::tiny(), BackendKind::Vulkan);
     assert!(e.slots_only_when_concurrent(&req));
     let json = GenRequest {
         json_mode: true,

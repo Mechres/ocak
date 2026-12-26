@@ -246,6 +246,13 @@ impl RecSnapCache {
 }
 
 impl NativeEngine {
+    /// Keeps the prompt's pages for later requests, unless its logits are NaN: such pages would break those too.
+    pub(super) fn cache_prompt(&mut self, keys: &[u32], pages: &[u32]) {
+        if !crate::sampler::all_nan(self.exec.logits()) {
+            self.pager.insert_prefix(keys, pages);
+        }
+    }
+
     /// Picks the SWA ring lease for a sequence over `tokens` that matched `cache_n` tokens (`pages`) in the radix
     /// tree, returning (lease, resume position). A retained lease whose ring still holds the window before the
     /// match is adopted (resuming at its end); otherwise the match is dropped and the sequence prefills from

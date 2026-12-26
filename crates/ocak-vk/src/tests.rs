@@ -558,6 +558,12 @@ fn vk_argmax_first_max() {
         let mut out = [0u32; 1];
         c.download(&bo, 0, bytemuck::cast_slice_mut(&mut out)).unwrap();
         assert_eq!(out[0] as usize, a.min(b.min(n - 1)), "argmax n={n}");
+        c.upload(&bx, 0, bytemuck::cast_slice(&vec![f32::NAN; n])).unwrap();
+        let mut rec = c.begin();
+        rec.argmax(&bx, 0, &bo, n as u32);
+        rec.finish_and_wait().unwrap();
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut out)).unwrap();
+        assert_eq!(out[0], u32::MAX, "argmax of NaN n={n}");
     }
 }
 

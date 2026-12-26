@@ -124,7 +124,12 @@ impl ActiveSlot {
     }
 
     pub(super) fn finish_eog(&mut self, i: usize, emit: &mut impl FnMut(usize, u32, &str) -> bool) {
-        self.finish = FinishReason::Stop;
+        self.end(FinishReason::Stop, i, emit);
+    }
+
+    /// Ends the reply, with the text held back so far.
+    fn end(&mut self, why: FinishReason, i: usize, emit: &mut impl FnMut(usize, u32, &str) -> bool) {
+        self.finish = why;
         self.done = true;
         let tail = self.drain_tail();
         if !tail.is_empty() {
@@ -550,9 +555,9 @@ impl NativeEngine {
         }
         let prefill_eval_n = prompt_len - cache_n;
         if has_images {
-            self.pager.insert_prefix(&cache_keys, &pages);
+            self.cache_prompt(&cache_keys, &pages);
         } else if !self.cfg.is_hybrid || self.rec_ok {
-            self.pager.insert_prefix(&tokens, &pages);
+            self.cache_prompt(&tokens, &pages);
         }
 
         let mut sampler = Sampler::new(req.sampler.clone());
@@ -644,6 +649,16 @@ impl NativeEngine {
                 }
                 s.sampler.sample(&mut s.logits)
             };
+            if next_tok == NO_TOKEN {
+                s.eval_len = 0; // keeps it out of the prefix cache
+                if n_slots < 2 {
+                    return Err(EngineError::Nan);
+                }
+                // As without KV pages below: the other sequences go on.
+                eprintln!("ocak: {}: one of {n_slots} replies ends early", EngineError::Nan);
+                s.end(FinishReason::Length, i, &mut on_token);
+                continue;
+            }
             if let (Some(k), Some(raw)) = (s.lp_k, &raw_logits) {
                 s.logprobs.push(token_logprob(&self.tokenizer, raw, next_tok, k));
             }
@@ -701,12 +716,7 @@ impl NativeEngine {
                 if n_slots < 2 {
                     return Err(EngineError::KvExhausted);
                 }
-                s.finish = FinishReason::Length;
-                s.done = true;
-                let tail = s.drain_tail();
-                if !tail.is_empty() {
-                    let _ = on_token(i, 0, &tail);
-                }
+                s.end(FinishReason::Length, i, &mut on_token);
                 continue;
             }
             need_fwd.push(i);
