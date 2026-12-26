@@ -575,10 +575,9 @@ impl NativeEngine {
         let in_think = self.prompt_in_think(&tokens);
         let json_g = req
             .json_mode
-            .then(|| JsonGate::new(in_think, self.tokenizer.token_id("</think>"), req.json_schema.as_deref()));
+            .then(|| JsonGate::new(in_think, self.think_tokens().map(|(_, close)| close), req.json_schema.as_deref()));
         let think_gov = req.thinking.as_ref().and_then(|tc| {
-            let open = self.tokenizer.token_id("<think>")?;
-            let close = self.tokenizer.token_id("</think>")?;
+            let (open, close) = self.think_tokens()?;
             Some(ThinkingGovernor::new(open, close, tc.max_tokens).starting_in_thinking(in_think))
         });
 
