@@ -834,13 +834,15 @@ impl NativeEngine {
         self.pager.stats()
     }
 
-    /// The tokens that open and close a reasoning block.
+    /// The tokens that open and close a reasoning block: `<think>`, or Gemma 4's thinking channel.
     fn think_tokens(&self) -> Option<(u32, u32)> {
-        Some((self.tokenizer.token_id("<think>")?, self.tokenizer.token_id("</think>")?))
+        [("<think>", "</think>"), ("<|channel>", "<channel|>")]
+            .iter()
+            .find_map(|(open, close)| Some((self.tokenizer.token_id(open)?, self.tokenizer.token_id(close)?)))
     }
 
-    /// Whether the prompt ends inside an open `<think>` block (opened by the chat template for
-    /// the model to continue), i.e. its last `<think>` comes after its last `</think>`.
+    /// Whether the prompt ends inside an open reasoning block (opened by the chat template for
+    /// the model to continue), i.e. its last opening token comes after its last closing one.
     fn prompt_in_think(&self, tokens: &[u32]) -> bool {
         let Some((open, close)) = self.think_tokens() else {
             return false;
