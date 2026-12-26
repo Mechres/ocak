@@ -38,10 +38,29 @@ pub(crate) struct AnthropicReq {
     pub(crate) thinking: Option<Value>,
 }
 
-pub(crate) fn anthropic_to_chat(req: &AnthropicReq, dialect: tools::ToolDialect) -> Vec<ChatMessage> {
+fn invalid_request(message: impl std::fmt::Display) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": message.to_string() } })),
+    )
+        .into_response()
+}
+
+fn prepare_tools(req: &AnthropicReq) -> Result<(tools::ToolChoice, Vec<tools::ToolDef>), String> {
     let choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
-    let tool_defs = choice.filter(tools::extract_anthropic_tools(&req.tools));
-    let mut msgs = tools::anthropic_messages_to_chat(req.system.as_ref(), &req.messages, &tool_defs, dialect);
+    let all_tools = tools::extract_anthropic_tools(&req.tools);
+    choice.validate(&all_tools)?;
+    let tool_defs = choice.filter(all_tools);
+    Ok((choice, tool_defs))
+}
+
+pub(crate) fn anthropic_to_chat(
+    req: &AnthropicReq,
+    dialect: tools::ToolDialect,
+    choice: &tools::ToolChoice,
+    tool_defs: &[tools::ToolDef],
+) -> Vec<ChatMessage> {
+    let mut msgs = tools::anthropic_messages_to_chat(req.system.as_ref(), &req.messages, tool_defs, dialect);
     choice.instruct(&mut msgs);
     msgs
 }
@@ -71,12 +90,13 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
             .into_response();
     }
     if let Err(e) = tools::check_stop_sequences(&req.stop_sequences) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": e } })),
-        )
-            .into_response();
+        return invalid_request(e);
     }
+    let (tool_choice, tool_defs) = match prepare_tools(&req) {
+        Ok(v) => v,
+        Err(e) => return invalid_request(e),
+    };
+    let has_tools = !tool_defs.is_empty();
     let (fam, _multi_slot) = match st.ensure_native(&entry).await {
         Ok(m) => m,
         Err(e) => {
@@ -104,8 +124,6 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
         Vec::new()
     };
     let dialect = st.tool_dialect_for(&entry.id, fam, &entry.arch);
-    let tool_defs = tools::ToolChoice::parse(req.tool_choice.as_ref()).filter(tools::extract_anthropic_tools(&req.tools));
-    let has_tools = !tool_defs.is_empty();
     // `thinking: {"type": "enabled", "budget_tokens": N}` caps the reasoning block.
     let think_budget = req
         .thinking
@@ -120,8 +138,7 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
         .and_then(|v| v.as_str())
         .map(|t| t != "disabled")
         .unwrap_or_else(|| st.thinks_by_default(&entry.id));
-    let chat_msgs = anthropic_to_chat(&req, dialect);
-    let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
+    let chat_msgs = anthropic_to_chat(&req, dialect, &tool_choice, &tool_defs);
     // A template that only thinks when asked (Qwen3.5) gets its reasoning block opened whenever thinking is on (the
     // default; same rule as /v1/chat/completions), except when a forced call must be prefilled at the reply's start.
     let think_on_request = fam == ocak_tok::TemplateFamily::ChatMl && st.template_opens_think(&entry.id);
@@ -562,7 +579,11 @@ pub(crate) async fn anthropic_count_tokens(State(st): State<Arc<AppState>>, Json
         )
             .into_response();
     };
-    let chat_msgs = anthropic_to_chat(&req, tools::ToolDialect::Hermes);
+    let (tool_choice, tool_defs) = match prepare_tools(&req) {
+        Ok(v) => v,
+        Err(e) => return invalid_request(e),
+    };
+    let chat_msgs = anthropic_to_chat(&req, tools::ToolDialect::Hermes, &tool_choice, &tool_defs);
     let text: String = chat_msgs
         .iter()
         .map(|m| crate::vision::plain_tool_tags(&m.content))

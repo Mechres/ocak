@@ -347,6 +347,13 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     if let Err(e) = crate::tools::check_stop_sequences(&req.stop) {
         return oai_error(StatusCode::BAD_REQUEST, e);
     }
+    let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
+    let all_tools = tools::extract_openai_tools(&req.tools);
+    if let Err(e) = tool_choice.validate(&all_tools) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
+    let tool_defs = tool_choice.filter(all_tools);
+    let has_tools = !tool_defs.is_empty();
     let (fam, multi_slot) = match st.ensure_native(&entry).await {
         Ok(m) => m,
         Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -407,9 +414,6 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let model_id = entry.id.clone();
-    let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
-    let tool_defs = tool_choice.filter(tools::extract_openai_tools(&req.tools));
-    let has_tools = !tool_defs.is_empty();
     let dialect = st.tool_dialect_for(&entry.id, fam, &entry.arch);
     let mut chat_msgs = tools::openai_to_chat(&req.messages, &tool_defs, dialect);
     tool_choice.instruct(&mut chat_msgs);
