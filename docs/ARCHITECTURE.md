@@ -133,8 +133,8 @@ current n-gram in the prompt and output so far proposes following tokens (3 on r
 Nemotron-H with Mamba-2 state rollback, adaptive 3–7 on pure-attention Vulkan models), which go through the same
 verify and rollback path. It costs no extra model pass, helps most on code editing and agent work where output
 repeats input, and backs off for a while after several fully rejected proposals. JSON mode and reasoning budgets
-disable it. Hybrid models with ShortConv layers (LFM) draft one token on Vulkan and do not use it on HIP, where
-those layers cannot roll back a multi-token verify.
+apply to every drafted token; log-probabilities disable it. Hybrid models with ShortConv layers (LFM) draft one token
+on Vulkan and do not use it on HIP, where those layers cannot roll back a multi-token verify.
 
 ## Batching
 

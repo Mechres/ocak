@@ -789,8 +789,8 @@ impl NativeEngine {
         // So do prompt lookup and a model's own drafts. An image request would not move to a slot from there.
         let lookup = (self.prompt_lookup || self.exec.self_drafts() > 0)
             && self.verify_cap > 0
-            && !req.json_mode
-            && req.thinking.is_none()
+            // An MTP head drafts neither for JSON mode nor with a reasoning limit.
+            && (!self.has_mtp() || !req.json_mode && req.thinking.is_none())
             && req.logprobs.is_none()
             && req.images.is_empty();
         (self.cfg.is_hybrid || drafter || lookup) && solo

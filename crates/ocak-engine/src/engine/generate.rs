@@ -173,8 +173,7 @@ impl NativeEngine {
             && !slot.done
             && slot.pager_epoch == self.pager_epoch
             && slot.cache_keys.is_empty()
-            && !req.json_mode
-            && req.thinking.is_none()
+            && (!self.has_mtp() || !req.json_mode && req.thinking.is_none())
             && req.logprobs.is_none()
             && req.images.is_empty()
     }
@@ -537,8 +536,7 @@ impl NativeEngine {
             let n_tapped = taps.len().checked_div(feat_dim).unwrap_or(0);
             let prefix_ok = df.try_reuse_prefix(&tokens[..cache_n]);
             if !has_images
-                && !req.json_mode
-                && req.thinking.is_none()
+                // Drafted tokens have no log-probabilities.
                 && req.logprobs.is_none()
                 && self.verify_cap > 0
                 && prefix_ok
@@ -732,8 +730,6 @@ impl NativeEngine {
         let use_draft = self.draft.is_some();
         let mut use_lookup = self.mtp.is_none()
             && !self.native_mtp
-            && !req.json_mode
-            && req.thinking.is_none()
             && req.logprobs.is_none()
             && (self.prompt_lookup || use_draft || use_dflash || self.exec.self_drafts() > 0)
             && self.verify_cap > 0;

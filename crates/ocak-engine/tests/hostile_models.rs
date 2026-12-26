@@ -690,11 +690,11 @@ fn reasoning_limit_closes_the_block() {
 fn lone_dense_request_runs_where_it_can_draft() {
     let (mut e, req) = lone_request(Model::tiny(), BackendKind::Vulkan);
     assert!(e.slots_only_when_concurrent(&req));
-    let json = GenRequest {
-        json_mode: true,
+    let logprobs = GenRequest {
+        logprobs: Some(1),
         ..req.clone()
     };
-    assert!(!e.slots_only_when_concurrent(&json), "JSON is not drafted");
+    assert!(!e.slots_only_when_concurrent(&logprobs), "log-probabilities are not drafted");
     e.set_prompt_lookup(false);
     assert!(!e.slots_only_when_concurrent(&req), "prompt lookup is off");
 }
@@ -750,6 +750,93 @@ fn mtp_models_keep_undrafted_requests_in_slots() {
                 "{what}, interval {interval}: start"
             );
         }
+    }
+}
+
+/// Drafts save time only: with a JSON grammar or a reasoning limit the reply is the one without them.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn drafts_keep_the_grammar_and_the_reasoning_limit() {
+    let mut toks = Model::tiny().tokens();
+    let json = ["{", "}", "\"", ":", ",", "[", "]", "1", "2", " ", "true", "\\"];
+    toks.splice(30..42, json.map(String::from));
+    toks.splice(62..64, ["<think>", "</think>"].map(String::from));
+    let mut m = Model::tiny().set("tokenizer.ggml.tokens", Kv::Strs(toks));
+    if let Kv::Ints(t) = &mut m.kv.iter_mut().find(|(k, _)| k == "tokenizer.ggml.token_type").unwrap().1 {
+        t[62..].fill(4);
+    }
+    let load = |m: &Model| {
+        let p = std::env::temp_dir().join(format!("ocak-drafts-{}.gguf", std::process::id()));
+        std::fs::write(&p, m.bytes()).unwrap();
+        let opts = EngineOptions {
+            backend: BackendKind::Vulkan,
+            max_ctx: 256,
+            kv_pages: 64,
+        };
+        let e = NativeEngine::load(&p, opts).unwrap();
+        std::fs::remove_file(&p).ok();
+        e
+    };
+    let mut e = load(&m);
+    // The same model, but it drafts for itself as Nemotron-Labs-Diffusion does.
+    let own = m.set("tokenizer.ggml.mask_token_id", Kv::U32(0));
+    let mut own = load(&own.set("nemotron_labs.diffusion.block_length", Kv::U32(8)));
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"a": {"type": "array", "items": {"type": "integer"}, "minItems": 20, "maxItems": 40}},
+        "required": ["a"],
+        "additionalProperties": false
+    });
+    let schema = std::sync::Arc::new(schema);
+    for (what, json_mode, json_schema, limit) in [
+        ("JSON", true, None, None),
+        ("schema", true, Some(schema.clone()), None),
+        ("reasoning limit", false, None, Some(9)),
+        ("JSON after limited reasoning", true, Some(schema), Some(9)),
+    ] {
+        let (mut drafted, mut accepted, mut own_drafted, mut cut) = (0, 0, 0, 0);
+        for (seed, temperature) in (1..9).flat_map(|s| [(s, 0.0), (s, 0.9)]) {
+            let req = GenRequest {
+                prompt: format!(
+                    "{}{}",
+                    "1,1,2,1,2,".repeat(seed as usize),
+                    if limit.is_some() { "<think>" } else { "" }
+                )
+                .into(),
+                max_tokens: 80,
+                parse_special: true,
+                sampler: ocak_engine::SamplerParams {
+                    temperature,
+                    seed,
+                    top_k: 6,
+                    ..Default::default()
+                },
+                stop: Vec::new(),
+                json_mode,
+                json_schema: json_schema.clone(),
+                logprobs: None,
+                thinking: limit.map(|max_tokens| ocak_engine::ThinkingCfg { max_tokens }),
+                images: Vec::new(),
+            };
+            let reply = |e: &mut NativeEngine, lookup| {
+                e.clear_kv();
+                e.set_prompt_lookup(lookup);
+                e.generate(&req, |_, _| true).unwrap()
+            };
+            let (plain, r, o) = (reply(&mut e, false), reply(&mut e, true), reply(&mut own, false));
+            assert_eq!(r.tokens, plain.tokens, "{what}, seed {seed}, temperature {temperature}");
+            assert_eq!(o.tokens, plain.tokens, "own drafts: {what}, seed {seed}, temperature {temperature}");
+            own_drafted += o.timings.mtp_drafted;
+            drafted += r.timings.mtp_drafted;
+            accepted += r.timings.mtp_accepted;
+            cut += usize::from(limit.is_some_and(|n| r.tokens.get(n) == Some(&63)));
+        }
+        // Prompt lookup always tries a match of 32 tokens. Whether it tries a shorter one depends on how long the steps
+        // take, and JSON without a schema does not repeat itself that long here.
+        assert!(accepted > 0 || what == "JSON", "{what}: {accepted} of {drafted} drafts kept");
+        assert!(own_drafted > 0, "{what}: no drafts of its own");
+        assert!(limit.is_none() || cut > 0, "{what}: no reply reached it");
+        eprintln!("{what}: {accepted} of {drafted} drafts kept, {own_drafted} own drafts, reasoning cut {cut} times");
     }
 }
 
