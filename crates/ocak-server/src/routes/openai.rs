@@ -837,6 +837,10 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
     let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, "model not found");
     };
+    // Request checks first: an invalid request must not load (and so swap out) a model before its 400.
+    if let Err(e) = crate::tools::check_stop_sequences(&req.stop) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
     let prompt = match &req.prompt {
         Value::String(s) => s.clone(),
         Value::Array(a) => match a.first() {
