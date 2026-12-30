@@ -538,6 +538,8 @@ pub struct JinjaTemplate {
     /// `<|start|>assistant<|channel|>analysis|final|commentary<|message|>...<|end|>`.
     neutrino: bool,
     harmony: bool,
+    /// Mistral 5 / NemoChonk: `reasoning_effort` must be one of `low`, `high`, `max` (anything else raises).
+    nemochonk_effort: bool,
     /// GigaChat 4: thinking is switched by `reasoning`.
     giga: bool,
     /// Without word from the client the model answers directly (Nemotron-Labs-Diffusion).
@@ -726,6 +728,7 @@ impl JinjaTemplate {
                 .contains("enable_thinkingifenable_thinkingisdefinedelseFalse"),
             neutrino: source.contains("suppress_thinking"),
             harmony: source.contains("<|channel|>analysis<|message|>") && source.contains("<|channel|>final<|message|>"),
+            nemochonk_effort: source.contains("reasoning_effort must be low, high or max"),
             bos: bos.to_string(),
             eos: eos.to_string(),
         })
@@ -835,6 +838,14 @@ impl JinjaTemplate {
             (_, true, None) if !enable_thinking => (Some("low"), Some("<|channel|>final<|message|>")),
             (_, true, Some("xhigh")) => (Some("high"), None),
             (_, true, Some(e)) if !matches!(e, "low" | "medium" | "high") => (None, None),
+            (_, _, e) if self.nemochonk_effort => match e {
+                Some("off" | "none") => (Some("low"), None),
+                None if !enable_thinking => (Some("low"), None),
+                Some("medium") => (Some("high"), None),
+                Some("xhigh") => (Some("max"), None),
+                Some(v @ ("low" | "high" | "max")) => (Some(v), None),
+                _ => (None, None),
+            },
             (_, _, e) => (e, None),
         };
         // GigaChat 4's name for the switch.
@@ -1284,6 +1295,21 @@ mod jinja_tests {
         assert_eq!(t.render(&m, true, true).unwrap(), "default|True");
         assert_eq!(t.render_with(&m, true, false, Some("off")).unwrap(), "effort=off|False");
         assert_eq!(t.render_with(&m, true, true, Some("xhigh")).unwrap(), "effort=xhigh|True");
+    }
+
+    #[test]
+    fn nemochonk_reasoning_effort_maps_off_and_no_think_to_low() {
+        let src = "{%- set effort = reasoning_effort | default('high', true) -%}\
+                   {%- if effort not in ['low', 'high', 'max'] -%}\
+                   {{- raise_exception('reasoning_effort must be low, high or max') -}}\
+                   {%- endif -%}[EFFORT={{ effort }}]";
+        let t = JinjaTemplate::new(src, "", "").unwrap();
+        let m = [ChatMessage::new("user", "hi")];
+        assert_eq!(t.render(&m, true, true).unwrap(), "[EFFORT=high]");
+        assert_eq!(t.render(&m, true, false).unwrap(), "[EFFORT=low]");
+        assert_eq!(t.render_with(&m, true, false, Some("off")).unwrap(), "[EFFORT=low]");
+        assert_eq!(t.render_with(&m, true, true, Some("medium")).unwrap(), "[EFFORT=high]");
+        assert_eq!(t.render_with(&m, true, true, Some("xhigh")).unwrap(), "[EFFORT=max]");
     }
 
     #[test]

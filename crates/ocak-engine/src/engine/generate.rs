@@ -600,7 +600,7 @@ impl NativeEngine {
         let json_g = self.reply_gate(req, &tokens, in_think);
         let think_gov = req.thinking.as_ref().and_then(|tc| self.think_governor(tc, in_think));
 
-        let hidden = if use_mtp { self.exec.hidden().to_vec() } else { Vec::new() };
+        let hidden = if use_mtp { self.exec.mtp_hidden().to_vec() } else { Vec::new() };
         let st = SoloState {
             tokens,
             eval_len: prompt_len,

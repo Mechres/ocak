@@ -718,7 +718,7 @@ impl NativeEngine {
                 mtp = None;
             }
         }
-        if mtp.is_none() {
+        if mtp.is_none() && !exec.native_mtp() {
             #[cfg(feature = "hip")]
             let room = {
                 // amdgpu evicts to GTT instead of failing an allocation, so check free VRAM first.
