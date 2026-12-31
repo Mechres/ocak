@@ -42,6 +42,11 @@ impl EngineError {
         ];
         matches!(self, EngineError::Backend(m) if MARKERS.iter().any(|k| m.contains(k)))
     }
+
+    /// True when Vulkan had no GPU memory left for the call. The device itself still works.
+    pub fn is_out_of_device_memory(&self) -> bool {
+        matches!(self, EngineError::Backend(m) if m.contains("ERROR_OUT_OF_DEVICE_MEMORY"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
