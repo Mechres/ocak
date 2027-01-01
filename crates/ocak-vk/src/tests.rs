@@ -2151,7 +2151,7 @@ fn vk_attention_prefill_matches_batch() {
         ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
     };
     // (n_heads, n_kv_heads, head_dim, pos0, n_tok, sliding_window, softcap, vis_end)
-    for &(nh, nkv, hd, pos0, ntok, sw, softcap, vis) in &[
+    let shapes = [
         (16u32, 4u32, 128u32, 37u32, 75u32, 0u32, 0.0f32, 0u32),
         (8, 8, 64, 0, 40, 0, 0.0, 0),
         (16, 2, 256, 300, 50, 0, 0.0, 0),
@@ -2177,7 +2177,10 @@ fn vk_attention_prefill_matches_batch() {
         (64, 8, 64, 700, 100, 0, 0.0, 0),
         (64, 8, 64, 700, 100, 333, 0.0, 0),
         (12, 4, 256, 1000, 90, 201, 0.0, 0),
-    ] {
+    ];
+    // Values as large as Qwen3-1.7B's too: with their scale they have to stay within fp16.
+    let cases = shapes.iter().flat_map(|&s| [(s, 1.0f32), (s, 2000.0)]);
+    for ((nh, nkv, hd, pos0, ntok, sw, softcap, vis), large) in cases {
         let sinks = hd == 64 && pos0 == 700; // gpt-oss
         let n_ctx = (pos0 + ntok) as usize;
         let n_pages = n_ctx.div_ceil(16);
@@ -2185,7 +2188,7 @@ fn vk_attention_prefill_matches_batch() {
         let kv_dim = (nkv * hd) as usize;
         let pt: Vec<u32> = (0..n_pages as u32).rev().collect();
         let kf: Vec<f32> = (0..n_ctx * kv_dim).map(|_| rnd()).collect();
-        let vf: Vec<f32> = (0..n_ctx * kv_dim).map(|_| rnd()).collect();
+        let vf: Vec<f32> = (0..n_ctx * kv_dim).map(|_| rnd() * large).collect();
         let bk = c.create_device_buffer((kf.len() * 4) as u64).unwrap();
         let bv = c.create_device_buffer((vf.len() * 4) as u64).unwrap();
         c.upload(&bk, 0, bytemuck::cast_slice(&kf)).unwrap();
@@ -2226,10 +2229,10 @@ fn vk_attention_prefill_matches_batch() {
             o1[qv.len()..] == guard[..],
             "attention_prefill wrote past its output: nh={nh} hd={hd} ntok={ntok}"
         );
-        let maxerr = o1.iter().zip(&o2).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        let maxerr = o1.iter().zip(&o2).fold(0f32, |a, (x, y)| a.max((x - y).abs())) / large;
         assert!(
-            maxerr < 2e-3,
-            "attention_prefill mismatch nh={nh} nkv={nkv} hd={hd} pos0={pos0} ntok={ntok} sw={sw} softcap={softcap}: max err {maxerr}"
+            maxerr < 2e-3 && o1.iter().all(|v| v.is_finite()),
+            "attention_prefill mismatch V up to {large} nh={nh} nkv={nkv} hd={hd} pos0={pos0} ntok={ntok} sw={sw} softcap={softcap}: max err {maxerr}"
         );
     }
 }

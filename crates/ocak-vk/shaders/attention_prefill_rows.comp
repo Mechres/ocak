@@ -92,9 +92,17 @@ layout(push_constant) uniform PC {
 #endif
 #define HWK (HD / 32u * KF(W))
 #define HWV (HD / 32u * VF(W))
-// The weights times the scale of V stay far from fp16's smallest steps with this factor.
+// The weights times the scale of V stay far from fp16's smallest steps with this factor, and below its largest value: the
+// scale is the largest value of a block / 127 with 8 bits, / 8 with 4 and about the values themselves with 2. So every
+// format takes V up to about 8000.
 #ifdef FDOT2
+#if defined(KV_V2)
+#define PSC 8.0
+#elif defined(KV_V4)
+#define PSC 64.0
+#else
 #define PSC 1024.0
+#endif
 #else
 #define PSC 1.0
 #endif
