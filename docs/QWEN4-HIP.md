@@ -1329,22 +1329,37 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
   bases in shared, vs GQA8 542 ms. Sparse prefill is compute-bound; register-resident GQA8 beats
   shared-tile LDS traffic. Reverted.
 
+### `4386d94` Native MTP default: 3 drafts, EMA threshold 0.5
+
+- Native-MTP executors (Qwen4 HIP and Qwen4 VK) now default to 3 drafts instead of 2
+  (`engine.rs` native-MTP reserve) and the adaptive chain threshold drops from 0.65 to 0.5
+  (`generate.rs`, initial `chain_ema` 0.6 now starts chained; backoff on low acceptance remains).
+  `OCAK_MTP_DRAFTS` / `OCAK_MTP_EMA_THRESH` still override.
+- **Measured (graphed 512/128, event profile)**:
+  - IQ4: total 1687-1733 -> **1525.5 ms** (31x `verify_batch4` + 1x `verify_batch3`, 95/95
+    accepted); verify labels 1100 -> 916.6 ms; draft 118.7 -> 153.3 ms.
+  - IQ3: total 1683.2 -> **1535.6 ms** (95/95 accepted); decode 89.7 -> 98.4 tok/s.
+  - VK IQ4 check with new default: 95/95 accepted (decode column 109.4 tok/s, host-noisy).
+- **Validation**: IQ3 + IQ4 `qwen4_hip_parity` `PARITY OK`; `qwen4_hip_mtp_check` rows/rollback
+  `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK`; `ocak-engine --lib` 281 passed / 54 ignored.
+
 ### Verification and current status
 
-- Gates at `7605c82`: fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 66 passed /
-  9 ignored; `ocak-engine` qwen4 18 passed / 10 ignored; IQ3 MTP check `maxdiff 0.0000`, 45/60,
-  `HIP MTP CHECK OK` (parity IQ3 + IQ4 `PARITY OK` at `f7e1245`). (Default rustc 1.101 clippy has
-  new lints in unrelated crates; keep CI gates on 1.97.0.)
+- Gates at `4386d94`: fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 66 passed /
+  9 ignored; `ocak-engine` 281 passed / 54 ignored; IQ3 + IQ4 parity `PARITY OK`; IQ3 MTP check
+  `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK`. (Default rustc 1.101 clippy has new lints in
+  unrelated crates; keep CI gates on 1.97.0.)
 - **Open PR**: https://github.com/Mechres/ocak/pull/179.
 - **Prefill 6200**: IQ4 4.77 s (1313 tok/s), IQ3 4.72 s (1326 tok/s) with PLE prefetch, vs VK
   4.76 s (1316 tok/s).
-- **Decode verify gap**: ~1096 ms vs VK 843 ms. Eager profile (IQ4, prompt 1 / decode 128; note
+- **Decode verify gap**: verify labels ~917 ms vs VK 843 ms; graphed total 1525.5 ms (3 drafts). Eager profile (IQ4, prompt 1 / decode 128; note
   sub-50 us values are host/dispatch-inflated): `moe_cache_fill` 352 ms raw on the cache stream
   (`OCAK_QWEN4_CACHE_OVERLAP=0` costs +149 ms graphed, so overlap works), `qmv2/3_q8_0` ~417 ms
   (`ssm_out` 8.9 MB near bandwidth ceiling; small matrices latency-bound), `qmvid_q8_iq4_xs_b32`
   (4-row blocks `bc70bbc`) 217 ms + `qmvid_q8_q4_k` 115 ms (~250 GB/s), `qmv2/3_q5_k` 105 ms,
   `qmv1_q6_k` output head 86 ms (bandwidth ceiling), HC ops ~170 ms (mostly tiny-op inflation),
   q6_k hc_up 157 -> 60 ms with `3416eac`. No dedup port, no row-tiled dense qmv.
-- **Next targets**: monitor PR #179 / push pending commits; sparse remainder 542 vs VK 461 ms
-  (blocked on GQA8 177 VGPR; split-attend tiled variant tried and reverted); decode verify large
-  matvecs already near VRAM bandwidth; DeltaNet ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
+- **Next targets**: monitor PR #179 / push pending commits; decode verify gap now ~74 ms
+  (batch4 at ~28.8 ms/call, marginal ~5 ms/token); sparse remainder 542 vs VK 461 ms (blocked on
+  GQA8 177 VGPR; split-attend tiled variant tried and reverted); DeltaNet ~1.05x VK (leave);
+  Q4_K gap ~27 ms (low upside).
