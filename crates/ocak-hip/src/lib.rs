@@ -4768,6 +4768,41 @@ mod tests {
             bn.download(bytemuck::cast_slice_mut(&mut n)).unwrap();
             let maxdiff = o.iter().zip(&n).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(maxdiff < 2e-4, "gqa4 q8={q8} maxdiff {maxdiff}");
+            let s_g8 = ctx.alloc_buffer(sc_size).unwrap();
+            let b8 = ctx.alloc_buffer(ntok * nh * hd * 4).unwrap();
+            moe.qwen4_attn_sparse_split_gqa8(
+                &stream,
+                &bq,
+                bkvk,
+                bkvv,
+                &b8,
+                &bids,
+                &bcnt,
+                None,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0,
+                ntok as u32,
+                kpool as u32,
+                top as u32,
+                scale,
+                q8,
+                &s_g8,
+                splits,
+                0,
+            )
+            .unwrap();
+            hops.qwen4_attn_merge(&stream, &s_g8, &b8, nh as u32, hd as u32, ntok as u32, splits)
+                .unwrap();
+            stream.synchronize().unwrap();
+            let mut n8 = vec![0f32; ntok * nh * hd];
+            b8.download(bytemuck::cast_slice_mut(&mut n8)).unwrap();
+            for (i, (a, b)) in n.iter().zip(&n8).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "gqa8 vs gqa4 q8={q8} bit mismatch at {i}: {a} vs {b}");
+            }
+            let maxdiff8 = o.iter().zip(&n8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(maxdiff8 < 2e-4, "gqa8 q8={q8} maxdiff {maxdiff8}");
         }
     }
 
