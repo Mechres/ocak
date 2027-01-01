@@ -217,7 +217,11 @@ pub(crate) fn clean_text(s: &str) -> String {
     s.chars().filter(|&c| !is_placeholder(c)).collect()
 }
 
-pub(crate) const MAX_IMAGES: usize = 8;
+/// Images, audio clips and videos a client may send in one request. The pages of scanned PDFs have their own limit
+/// (`documents::MAX_SCAN_PAGES`).
+pub(crate) const MAX_MEDIA: usize = 32;
+/// Marks an image part as a page of a scanned PDF.
+pub(crate) const SCAN_PAGE: &str = "ocak_scan_page";
 const MAX_ENCODED_BYTES: usize = 32 << 20;
 const MAX_PIXELS: u64 = 64 << 20;
 /// Longest side. A 1 x 20,000,000 image is within the pixel cap but its resize intermediates are gigabytes.
@@ -371,21 +375,11 @@ fn collect_results_first<'a>(content: &'a Value, out: &mut Vec<&'a Value>) {
     }
 }
 
-/// How many images, audio clips and videos the messages carry (they share the per-request limit).
-pub(crate) fn count_media(messages: &[Value]) -> usize {
-    let mut parts = Vec::new();
-    for m in messages {
-        if let Some(c) = m.get("content") {
-            collect(c, &mut parts);
-        }
-    }
-    parts.len()
-}
-
 /// Encoded images, audio clips and videos of all messages, in the order their markers appear in the rendered prompt
 /// (`tool_results_first`: the Anthropic route with a structured tool dialect, which moves tool results ahead of the
 /// message text).
 pub(crate) fn extract_media(messages: &[Value], tool_results_first: bool) -> Result<Vec<Media>, String> {
+    const MAX_PARTS: usize = MAX_MEDIA + crate::documents::MAX_SCAN_PAGES;
     let mut parts = Vec::new();
     for m in messages {
         if let Some(c) = m.get("content") {
@@ -394,13 +388,14 @@ pub(crate) fn extract_media(messages: &[Value], tool_results_first: bool) -> Res
             } else {
                 collect(c, &mut parts);
             }
-            if parts.len() > MAX_IMAGES {
+            if parts.len() > MAX_PARTS {
                 break; // already over the cap: stop before walking the rest of a hostile request
             }
         }
     }
-    if parts.len() > MAX_IMAGES {
-        return Err(format!("at most {MAX_IMAGES} images, audio clips and videos per request"));
+    let sent = parts.iter().filter(|p| p.get(SCAN_PAGE).is_none()).count();
+    if sent > MAX_MEDIA || parts.len() > MAX_PARTS {
+        return Err(format!("at most {MAX_MEDIA} images, audio clips and videos per request"));
     }
     parts
         .into_iter()

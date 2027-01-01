@@ -4,7 +4,7 @@ use ocak_engine::vision::VisionEmbeds;
 use std::sync::Arc;
 
 /// Memory for cached outputs. A screenshot at 512 tokens is 5 to 10 MB.
-const MAX_BYTES: usize = 256 << 20;
+const MAX_BYTES: usize = 512 << 20;
 /// This many stay whatever their size (a long video alone can be over the limit).
 const MIN_ENTRIES: usize = 4;
 
@@ -59,7 +59,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_with_eight_pictures_finds_all_of_them() {
+    fn a_chat_with_many_pictures_finds_all_of_them() {
         let mut c = VisionCache::default();
         c.keep(media(&["a", "b", "c", "d", "e", "f", "g", "h"]));
         assert!("abcdefgh".chars().all(|k| c.get(&k.to_string()).is_some()));

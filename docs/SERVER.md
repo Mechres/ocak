@@ -150,9 +150,9 @@ keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP (
 on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up; Muse Glimmer's
 1.9B-parameter encoder takes ~1.1 s for a 286-token image and ~2.6 s for 512, ~1.5 s / ~3.6 s when the decoder has filled
 VRAM and its weights stay in host memory, versus ~25 s / ~47 s on 12 CPU threads; Inkling-2's ~0.2 s for 256 tokens) and
-its output is cached per image (the most recent ones, up to 256 MB of RAM); the KV pages of a prompt with an image are cached as well (keyed by the picture's
+its output is cached per image (the most recent ones, up to 512 MB of RAM); the KV pages of a prompt with an image are cached as well (keyed by the picture's
 content), so a conversation that keeps sending the same picture pays once. Images must be base64: OpenAI `image_url` / `input_image` with a `data:` URL, Anthropic `image` with a
-`base64` source; remote URLs are refused (400) rather than fetched. PNG and JPEG, up to 8 images per request.
+`base64` source; remote URLs are refused (400) rather than fetched. PNG and JPEG, up to 32 images per request.
 Each image is scaled (aspect ratio kept, sides multiples of 32; 48 for Gemma 4, 28 for Muse Glimmer; Inkling-2-Mini and Neutrino-2 keep the picture's size,
 padded to multiples of 40) to at most `--vision-max-tokens` decoder tokens (default 512), so latency is bounded; streaming, `n`, sampling and stop sequences work as for text. MTP
 heads draft for image requests too. Output matches `llama-mtmd-cli` for greedy decoding on the same image.
@@ -316,13 +316,13 @@ A picture takes about 70 decoder tokens and a second of sound 12, so 12 s are ab
 pictures get no slices, so small text is hard to read: send a still picture for that. Without
 `MiniCPM-o-5_5-audio-F16.gguf` the model only sees the pictures. On an RX 6700 XT, 12 s of video take about 2 s to prepare
 and 3 minutes about 12 s; the last few videos, pictures and clips are remembered for the next turn. Pictures, clips and videos
-share the limit of 8 per request. The server never fetches a URL.
+share the limit of 32 per request. The server never fetches a URL.
 
 **Documents (every model).** Chat messages can carry documents: OpenAI `file` parts
 (`{"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,..."}}`), Responses-style
 `input_file` parts, and Anthropic `document` blocks (`base64` or `text` sources). The server extracts their text and puts
 it in the message as `<document name="...">...</document>`, so native and bridged models read it like typed text. PDF
-(the text layer, with `[page N]` markers; a scanned PDF, which has none, is sent to a vision model as the image of each page, the first 8: JPEG scans pass through, Flate / LZW pixel data in gray, RGB, CMYK or indexed colour is re-encoded as PNG; CCITT fax, JBIG2 and JPEG 2000 scans are a 400 naming the format, and a model without image input is a 400 saying so); Word / Excel / PowerPoint (DOCX with
+(the text layer, with `[page N]` markers; a scanned PDF, which has none, is sent to a vision model as the image of each page: the first 8, or as many as fit in a quarter of the context, up to 32 per request (apart from the 32 images). JPEG scans pass through, Flate / LZW pixel data in gray, RGB, CMYK or indexed colour is re-encoded as PNG; CCITT fax, JBIG2 and JPEG 2000 scans are a 400 naming the format, and a model without image input is a 400 saying so); Word / Excel / PowerPoint (DOCX with
 tables, XLSX as `[sheet NAME]` blocks of tab-separated rows with stored values, PPTX as `[slide N]` blocks with speaker
 notes) and the OpenDocument equivalents (ODT, ODS, ODP); EPUB (chapters in reading order); RTF (code pages, Unicode);
 HTML (converted to readable text); UTF-8 / UTF-16 text files (plain text, Markdown, CSV, JSON, source code...). Legacy

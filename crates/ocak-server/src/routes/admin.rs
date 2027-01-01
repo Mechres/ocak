@@ -243,8 +243,8 @@ pub(crate) async fn ocak_doc_estimate(State(st): State<Arc<AppState>>, Json(req)
         "type": "file",
         "file": { "filename": req.get("filename").cloned().unwrap_or(json!("document")), "file_data": req.get("file_data").cloned().unwrap_or(Value::Null) }
     } ] })];
-    let images_ok = crate::documents::takes_images(&st, &entry.id);
-    if let Err(e) = crate::documents::expand_documents_async(&mut messages, images_ok).await {
+    let scan_pages = crate::documents::scan_pages(&st, &entry.id);
+    if let Err(e) = crate::documents::expand_documents_async(&mut messages, scan_pages).await {
         return err(StatusCode::BAD_REQUEST, e);
     }
     // A scanned PDF becomes text markers and page images: `tokens` is the text, the images cost at most
