@@ -2879,8 +2879,6 @@ DEFINE_QMVB_NOMIN(qmv3_q2_0, dqi32_q2_0, 3u)
 DEFINE_QMM_NOMIN(qmm_q2_0, dqi8_q2_0)
 "#;
 
-/// Whether the opt-in wide 256-thread/row BF16 matvec is enabled (`OCAK_HIP_QMV_BF16_WG=1`).
-/// Off by default because its reduction tree is not bitwise-identical to the exact 32-lane path.
 /// Rows per workgroup for batch-2/3 qmv kernels; `OCAK_HIP_QMV_ROWS` overrides (1..=4, default 2).
 fn qmv_batch_rows() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -2900,6 +2898,8 @@ fn qmv_batch_subwarp_enabled() -> bool {
     *V.get_or_init(|| !std::env::var("OCAK_HIP_QMV_BATCH_SW").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
 }
 
+/// Whether the opt-in wide 256-thread/row BF16 matvec is enabled (`OCAK_HIP_QMV_BF16_WG=1`).
+/// Off by default because its reduction tree is not bitwise-identical to the exact 32-lane path.
 fn bf16_wg_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {

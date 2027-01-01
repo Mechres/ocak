@@ -5928,8 +5928,6 @@ pub const INK_ATTN_SPLITS: u32 = 32;
 /// Floats of split-partial scratch the split-K decode attention needs per query head.
 pub const INK_ATTN_PART_FLOATS_PER_HEAD: usize = INK_ATTN_SPLITS as usize * 130;
 
-/// True when the double-buffered two-kblock grouped kernels are used (`OCAK_HIP_QMMG_X2=0`
-/// falls back to the single-kblock ones).
 /// Rows per workgroup (threadIdx.y extent) for `qmvid_q8_iq4_xs_b32`; `OCAK_HIP_QMVID_IQ4XS_ROWS`
 /// overrides (1..=16, default 4: VGPR 46 allows ~20 warps/CU, reached with 4-warp blocks).
 fn qmvid_iq4xs_rows() -> u32 {
@@ -5950,6 +5948,8 @@ fn qmvid_q4k_sw16_enabled() -> bool {
     *V.get_or_init(|| !std::env::var("OCAK_HIP_QMVID_Q4K_SW").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
 }
 
+/// True when the double-buffered two-kblock grouped kernels are used (`OCAK_HIP_QMMG_X2=0`
+/// falls back to the single-kblock ones).
 fn qmmg_x2_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("OCAK_HIP_QMMG_X2").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
