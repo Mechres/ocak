@@ -268,10 +268,10 @@ pub(crate) async fn anthropic_messages(
     }
     let input_tokens = input_tokens.unwrap_or(0);
     // A forced call begins in the prompt or under a grammar.
-    let call_token = st
-        .call_token_for(&entry.id, dialect)
+    let call_tokens = st
+        .call_tokens_for(&entry.id, dialect)
         .filter(|_| has_tools && call_prefix.is_empty() && forced_call.is_none());
-    let marked = call_token.is_some();
+    let marked = call_tokens.is_some();
     let greq = GenRequest {
         prompt: prompt.into(),
         parse_special: true,
@@ -292,7 +292,7 @@ pub(crate) async fn anthropic_messages(
             .map(|m| ThinkingCfg { max_tokens: m }),
         images,
         hiddens: None,
-        call_token,
+        call_tokens,
     };
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
     // Opaque `signature` for thinking blocks: clients echo it back unchanged; ocak never needs

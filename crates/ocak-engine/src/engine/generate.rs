@@ -675,7 +675,7 @@ impl NativeEngine {
             prompt_ms,
             t_dec: Instant::now(),
             sampler,
-            detok: IncrementalDetokenizer::marking(req.call_token),
+            detok: IncrementalDetokenizer::marking(req.call_tokens),
             json_g,
             think_gov,
             stopf: StopFilter::new(&req.stop),

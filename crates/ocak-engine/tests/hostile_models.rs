@@ -313,7 +313,7 @@ fn run(bytes: &[u8], prompt: &str, backend: BackendKind) -> Result<usize, String
             thinking: None,
             images: Vec::new(),
             hiddens: None,
-            call_token: None,
+            call_tokens: None,
         };
         e.generate(&req, |_, _| {
             n += 1;
@@ -500,7 +500,7 @@ fn channel_reply(open: usize, close: usize, json_mode: bool) -> ocak_engine::eng
         thinking: None,
         images: Vec::new(),
         hiddens: None,
-        call_token: None,
+        call_tokens: None,
     };
     let solo = e.generate(&req, |_, _| true).unwrap();
     let mut slots = vec![e.open_slot(req).unwrap()];
@@ -645,7 +645,7 @@ fn lone_request(mut m: Model, backend: BackendKind) -> (NativeEngine, GenRequest
         thinking: None,
         images: Vec::new(),
         hiddens: None,
-        call_token: None,
+        call_tokens: None,
     };
     (e, req)
 }
@@ -868,7 +868,7 @@ fn mtp_models_leave_the_slots_to_draft() {
             thinking: None,
             images: Vec::new(),
             hiddens: None,
-            call_token: None,
+            call_tokens: None,
         };
         let json = GenRequest {
             json_mode: true,
@@ -997,7 +997,7 @@ fn drafts_keep_the_grammar_and_the_reasoning_limit() {
                 thinking: limit.map(|max_tokens| ocak_engine::ThinkingCfg { max_tokens }),
                 images: Vec::new(),
                 hiddens: None,
-                call_token: None,
+                call_tokens: None,
             };
             let reply = |e: &mut NativeEngine, lookup| {
                 e.clear_kv();
@@ -1106,7 +1106,7 @@ fn qwen35_reads_images() {
                 thinking: None,
                 images: vec![picture(seed)],
                 hiddens: None,
-                call_token: None,
+                call_tokens: None,
             };
             e.generate(&req, |_, _| true).unwrap()
         };

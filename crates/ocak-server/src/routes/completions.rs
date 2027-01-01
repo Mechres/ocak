@@ -189,7 +189,7 @@ fn request(job: &Job, sampler: SamplerParams, max_tokens: Option<usize>, logprob
         thinking: None,
         images: Vec::new(),
         hiddens: None,
-        call_token: None,
+        call_tokens: None,
     }
 }
 

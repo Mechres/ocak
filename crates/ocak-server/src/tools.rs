@@ -130,7 +130,7 @@ impl ToolDialect {
     }
 
     /// The text a tool call starts with in the model's output (the streamed answer stops before it).
-    fn open_tag(self) -> &'static str {
+    pub(crate) fn open_tag(self) -> &'static str {
         match self {
             Self::Gemma4 => "<|tool_call>",
             Self::MiniCpm5 => "<function",
@@ -144,12 +144,21 @@ impl ToolDialect {
         }
     }
 
-    /// The token of Gemma 4's or Qwen4's opening tag, if the vocabulary has it as one.
-    pub(crate) fn call_token(tok: &ocak_tok::Tokenizer) -> Option<u32> {
+    /// The tokens of Gemma 4's or Qwen4's tags around a call, if the vocabulary has each as one.
+    pub(crate) fn call_tokens(tok: &ocak_tok::Tokenizer) -> Option<[u32; 2]> {
+        let id = |tag: &str| tok.token_id(tag).filter(|&id| tok.is_special(id));
         [Self::Gemma4, Self::Qwen4]
             .iter()
-            .filter_map(|d| tok.token_id(d.open_tag()))
-            .find(|&id| tok.is_special(id))
+            .find_map(|d| Some([id(d.open_tag())?, id(d.close_tag())?]))
+    }
+
+    /// The end of a call of the dialects with `call_tokens`.
+    pub(crate) fn close_tag(self) -> &'static str {
+        if self == Self::Gemma4 {
+            "<tool_call|>"
+        } else {
+            "</tool_call>"
+        }
     }
 
     /// Dialects whose history is kept as structured messages for the model's own renderer.
@@ -948,7 +957,7 @@ pub struct ToolCallGate {
 }
 
 impl ToolCallGate {
-    /// `marked`: the request has a `call_token`.
+    /// `marked`: the request has a `call_tokens`.
     pub fn new(has_tools: bool, dialect: ToolDialect, marked: bool) -> Self {
         Self {
             guard: crate::call_guard::CallGuard::new(marked, dialect),
@@ -1521,7 +1530,7 @@ struct GemmaArgs<'a> {
     i: usize,
 }
 
-const GEMMA_QUOTE: &str = "<|\"|>";
+pub(crate) const GEMMA_QUOTE: &str = "<|\"|>";
 
 impl GemmaArgs<'_> {
     fn ws(&mut self) {
@@ -1608,7 +1617,7 @@ impl GemmaArgs<'_> {
 }
 
 /// `call:NAME{key:value,..}` (the body of a Gemma 4 `<|tool_call>`).
-fn parse_gemma_call(body: &str, id_prefix: &str) -> Option<ParsedToolCall> {
+pub(crate) fn parse_gemma_call(body: &str, id_prefix: &str) -> Option<ParsedToolCall> {
     let rest = body.trim().strip_prefix("call:")?;
     let brace = rest.find('{').unwrap_or(rest.len());
     let name = rest[..brace].trim();
@@ -2090,10 +2099,10 @@ fn enforce_strict_calls(calls: &mut [ParsedToolCall], tools: &[ToolDef]) {
 
 /// Parses the tool calls of a model reply written in `dialect`, returning `(remaining_text, calls)`.
 /// `tools` are the request's tool definitions (used to type Xing's untyped parameter text and enforce `strict: true`).
-/// `parse_tool_calls` for a reply as the engine wrote it. `marked`: the request had a `call_token`, so a call spelled in
+/// `parse_tool_calls` for a reply as the engine wrote it. `marked`: the request had a `call_tokens`, so a call spelled in
 /// ordinary tokens is text.
 pub fn parse_reply(text: &str, marked: bool, id_prefix: &str, dialect: ToolDialect, tools: &[ToolDef]) -> (String, Vec<ParsedToolCall>) {
-    let mut guard = crate::call_guard::CallGuard::new(marked, dialect);
+    let mut guard = crate::call_guard::CallGuard::new(marked, dialect).with_tools(tools);
     let text = guard.push(text) + &guard.flush();
     let (clean, calls) = parse_tool_calls(&text, id_prefix, dialect, tools);
     (plain(&clean), calls)
@@ -2139,6 +2148,9 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
         ToolDialect::Harmony => parse_harmony_text(text, id_prefix),
         ToolDialect::Gemma4 => parse_tagged(text, "<|tool_call>", "<tool_call|>", &|b| parse_gemma_call(b, id_prefix)),
     };
+    for c in &mut calls {
+        crate::call_guard::plain_strings(&mut c.arguments);
+    }
     enforce_strict_calls(&mut calls, tools);
     if !calls.is_empty() && clean.contains("```") {
         return (drop_empty_fences(&clean), calls);

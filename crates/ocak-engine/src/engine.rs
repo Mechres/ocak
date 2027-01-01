@@ -232,9 +232,9 @@ pub struct GenRequest {
     /// needs them. A token's comes when the token after it is computed, so a reply cut off by its length lacks the last.
     /// Such a request runs alone and without drafts.
     pub hiddens: Option<std::sync::mpsc::Sender<(u32, Vec<f32>)>>,
-    /// The token that opens a tool call: its text gets `ocak_tok::tokenizer::CALL_MARK` in front, which tells a call from
-    /// the same text in ordinary tokens.
-    pub call_token: Option<u32>,
+    /// The tokens that open and close a tool call: their text gets `ocak_tok::tokenizer::CALL_MARK` in front, which tells a
+    /// call from the same text in ordinary tokens.
+    pub call_tokens: Option<[u32; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1322,7 +1322,7 @@ impl NativeEngine {
             thinking: None,
             images: Vec::new(),
             hiddens: None,
-            call_token: None,
+            call_tokens: None,
         };
         let _ = self.exec.set_rope_delta(0);
         self.kept_logits = Some(Vec::new());

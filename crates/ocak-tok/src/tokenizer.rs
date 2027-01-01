@@ -130,7 +130,7 @@ fn gpt2_char_to_byte_lut() -> &'static [u16; 324] {
 pub const LITERAL_OPEN: char = '\u{E000}';
 /// Closes a literal span.
 pub const LITERAL_CLOSE: char = '\u{E001}';
-/// Stands before the opening tag of a tool call that the model wrote as its own token (`IncrementalDetokenizer::marking`).
+/// Stands before the opening and the closing tag of a tool call that the model wrote as one token (`IncrementalDetokenizer::marking`).
 pub const CALL_MARK: char = '\u{E018}';
 
 /// Removes literal-span fences, returning the clean text and the byte ranges (in the clean text)
@@ -1735,8 +1735,8 @@ fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool, digits_fi
 #[derive(Default)]
 pub struct IncrementalDetokenizer {
     buf: Vec<u8>,
-    /// `push_token` puts `CALL_MARK` before the text of this token.
-    call_token: Option<u32>,
+    /// `push_token` puts `CALL_MARK` before the text of these tokens.
+    call_tokens: Option<[u32; 2]>,
 }
 
 impl IncrementalDetokenizer {
@@ -1744,17 +1744,17 @@ impl IncrementalDetokenizer {
         Self::default()
     }
 
-    /// Marks the token that opens a tool call.
-    pub fn marking(call_token: Option<u32>) -> Self {
+    /// Marks the tokens that open and close a tool call.
+    pub fn marking(call_tokens: Option<[u32; 2]>) -> Self {
         Self {
-            call_token,
+            call_tokens,
             ..Self::default()
         }
     }
 
     /// `push` for the token `id` with the text `bytes`.
     pub fn push_token(&mut self, id: u32, bytes: &[u8]) -> String {
-        if self.call_token == Some(id) {
+        if self.call_tokens.is_some_and(|t| t.contains(&id)) {
             let mut marked = CALL_MARK.to_string().into_bytes();
             marked.extend_from_slice(bytes);
             return self.push(&marked);

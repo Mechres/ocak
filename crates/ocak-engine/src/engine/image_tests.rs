@@ -371,7 +371,7 @@ fn request(prompt: &str, images: &[Arc<VisionEmbeds>]) -> GenRequest {
         thinking: None,
         images: images.to_vec(),
         hiddens: None,
-        call_token: None,
+        call_tokens: None,
     }
 }
 

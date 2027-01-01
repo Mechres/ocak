@@ -609,7 +609,7 @@ impl NativeEngine {
             pager_epoch: self.pager_epoch,
             logits: self.exec.logits().to_vec(),
             sampler,
-            detok: IncrementalDetokenizer::marking(req.call_token),
+            detok: IncrementalDetokenizer::marking(req.call_tokens),
             json_g,
             think_gov,
             gen_tokens: Vec::new(),

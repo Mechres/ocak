@@ -578,10 +578,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         None => (None, None),
     };
     // A forced call begins in the prompt or under a grammar.
-    let call_token = st
-        .call_token_for(&entry.id, dialect)
+    let call_tokens = st
+        .call_tokens_for(&entry.id, dialect)
         .filter(|_| has_tools && call_prefix.is_empty() && forced_call.is_none());
-    let marked = call_token.is_some();
+    let marked = call_tokens.is_some();
     let greq = GenRequest {
         prompt: prompt.into(),
         parse_special: true,
@@ -605,7 +605,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             .map(|m| ThinkingCfg { max_tokens: m }),
         images,
         hiddens,
-        call_token,
+        call_tokens,
     };
 
     if req.stream {
